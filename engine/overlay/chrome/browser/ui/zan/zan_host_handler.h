@@ -6,6 +6,7 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
@@ -50,6 +51,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   raw_ptr<ZanShellWebContentsTag> tag_;
   raw_ptr<TabStripModel> observed_model_ = nullptr;
   int64_t revision_ = 0;
+  base::WeakPtrFactory<ZanHostHandler> weak_factory_{this};
 };
 
 }  // namespace zan

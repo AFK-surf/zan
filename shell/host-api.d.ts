@@ -20,9 +20,17 @@ export interface ZanTab {
   splitId: string | null;
 }
 
+export interface ZanProfileInfo {
+  id: string;
+  name: string;
+  active: boolean;
+  isDefault: boolean;
+}
+
 export interface ZanSnapshot {
   revision: number;
   activeTabId: number;
+  profile?: ZanProfileInfo;
   sidebar: ZanSidebarState;
   tabs: ZanTab[];
 }
@@ -81,6 +89,14 @@ export interface ZanAPI {
    */
   openOverlay?(req: ZanOverlayRequest): Promise<boolean>;
   closeOverlay?(): Promise<boolean>;
+  /**
+   * Optional multi-profile host methods (advertised via connect().capabilities.includes("profiles")).
+   * Backed by Chromium ProfileManager + ProfileAttributesStorage for full Cookie/Storage/Extension isolation.
+   */
+  listProfiles?(): Promise<ZanProfileInfo[]>;
+  createProfile?(name: string): Promise<ZanProfileInfo>;
+  renameProfile?(id: string, name: string): Promise<boolean>;
+  switchProfile?(id: string): Promise<boolean>;
 }
 
 declare global {

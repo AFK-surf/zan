@@ -22,6 +22,7 @@ import type {
   ZanCmdKScope,
   ZanHostInfo,
   ZanOverlayRequest,
+  ZanProfileInfo,
   ZanSnapshot,
   ZanTab,
 } from "./types";
@@ -507,6 +508,9 @@ export function useZanShell() {
   const [hostInfo, setHostInfo] = useState<ZanHostInfo | null>(null);
   const [hostError, setHostError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<ZanSnapshot | null>(null);
+  const [profiles, setProfiles] = useState<ZanProfileInfo[]>([
+    { id: "Default", name: "Default", active: true, isDefault: true },
+  ]);
   const [rawData, setRawData] = useState<PersistedShellData>(() => loadPersistedData(bridge.isNativeHost));
   // Per-window activeSpaceId lives strictly in sessionStorage (never written to shared localStorage)
   // so two windows switching Spaces never overwrite each other or trigger a storage ping-pong loop.
@@ -727,6 +731,14 @@ export function useZanShell() {
       .then((info) => {
         if (!alive) return;
         setHostInfo(info);
+        if (info.capabilities.includes("profiles") && typeof bridge.listProfiles === "function") {
+          void bridge
+            .listProfiles()
+            .then((list) => {
+              if (alive && Array.isArray(list) && list.length > 0) setProfiles(list);
+            })
+            .catch(() => {});
+        }
         return bridge.getSnapshot();
       })
       .then((snap) => {
@@ -746,7 +758,72 @@ export function useZanShell() {
     };
   }, [bridge, applyHostSnapshot]);
 
+  const showToast = useCallback((next: Omit<ToastState, "id">) => {
+    setToast({ ...next, id: Date.now() });
+  }, []);
+
   const hasOverlayHost = Boolean(hostInfo?.capabilities.includes("overlay"));
+  const hasProfileHost = Boolean(hostInfo?.capabilities.includes("profiles"));
+
+  const activeProfile: ZanProfileInfo = useMemo(() => {
+    if (snapshot?.profile) return snapshot.profile;
+    return profiles.find((p) => p.active) || profiles[0] || { id: "Default", name: "Default", active: true, isDefault: true };
+  }, [snapshot?.profile, profiles]);
+
+  const refreshProfiles = useCallback(async () => {
+    if (!hasProfileHost || typeof bridge.listProfiles !== "function") return;
+    try {
+      const list = await bridge.listProfiles();
+      if (Array.isArray(list) && list.length > 0) setProfiles(list);
+    } catch {
+      // ignore
+    }
+  }, [hasProfileHost, bridge]);
+
+  const createProfile = useCallback(
+    async (name: string): Promise<ZanProfileInfo | null> => {
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      if (!hasProfileHost || typeof bridge.createProfile !== "function") {
+        showToast({
+          kind: "info",
+          title: "Multi-profile requires engine v0.3+",
+          subtitle: "Current Chromium host supports a single Profile.",
+        });
+        return null;
+      }
+      try {
+        const created = await bridge.createProfile(trimmed);
+        await refreshProfiles();
+        showToast({ kind: "success", title: `Created profile "${created.name}"` });
+        return created;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not create profile", subtitle: String(err) });
+        return null;
+      }
+    },
+    [hasProfileHost, bridge, refreshProfiles, showToast],
+  );
+
+  const switchProfile = useCallback(
+    async (profileId: string): Promise<boolean> => {
+      if (!profileId || profileId === activeProfile.id) return true;
+      if (!hasProfileHost || typeof bridge.switchProfile !== "function") return false;
+      try {
+        const ok = await bridge.switchProfile(profileId);
+        if (ok) {
+          await refreshProfiles();
+          return true;
+        }
+        showToast({ kind: "error", title: "Could not switch profile" });
+        return false;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not switch profile", subtitle: String(err) });
+        return false;
+      }
+    },
+    [activeProfile.id, hasProfileHost, bridge, refreshProfiles, showToast],
+  );
 
   const openCmdK = useCallback(
     (req?: Partial<Omit<ZanOverlayRequest, "kind">>) => {
@@ -779,10 +856,6 @@ export function useZanShell() {
     const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast, toastHovered]);
-
-  const showToast = useCallback((next: Omit<ToastState, "id">) => {
-    setToast({ ...next, id: Date.now() });
-  }, []);
 
   // Reconcile Chromium snapshot tabs with Farview metadata.
   // Stamp each tab's owning Space once when first observed so switching Spaces isolates tabs strictly.
@@ -1282,24 +1355,28 @@ export function useZanShell() {
     setSidebarMode("createSpace");
   }, [data.spaces.length]);
 
-  const finishCreateSpace = useCallback((name: string, theme: SpaceTheme) => {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    const newSpace: SpaceItem = {
-      id: `space-${Date.now()}`,
-      name: trimmed,
-      theme,
-    };
-    saveSessionActiveSpaceId(newSpace.id);
-    setData((prev) => ({
-      ...prev,
-      spaces: [...prev.spaces, newSpace],
-      activeSpaceId: newSpace.id,
-    }));
-    setDraftSpaceTheme(null);
-    setThemePreview(null);
-    setSidebarMode("tabs");
-  }, []);
+  const finishCreateSpace = useCallback(
+    (name: string, theme: SpaceTheme) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const newSpace: SpaceItem = {
+        id: `space-${Date.now()}`,
+        name: trimmed,
+        theme,
+      };
+      saveSessionActiveSpaceId(newSpace.id);
+      setData((prev) => ({
+        ...prev,
+        spaces: [...prev.spaces, newSpace],
+        activeSpaceId: newSpace.id,
+      }));
+      setWindowSpaceId(newSpace.id);
+      setDraftSpaceTheme(null);
+      setThemePreview(null);
+      setSidebarMode("tabs");
+    },
+    [setData],
+  );
 
   const cancelCreateSpace = useCallback(() => {
     setDraftSpaceTheme(null);
@@ -1658,6 +1735,12 @@ export function useZanShell() {
     isNativeHost: bridge.isNativeHost,
     surface,
     hasOverlayHost,
+    hasProfileHost,
+    profiles,
+    activeProfile,
+    createProfile,
+    switchProfile,
+    refreshProfiles,
     hostInfo,
     hostError,
     snapshot,

@@ -23,6 +23,8 @@ source_set("zan") {
   ]
   deps = [
     "//chrome/app:command_ids",
+    "//chrome/browser:browser_process",
+    "//chrome/browser/profiles",
     "//chrome/browser/profiles:profile",
     "//chrome/browser/ui:browser_commands",
     "//chrome/browser/ui:browser_tabstrip",
@@ -30,6 +32,7 @@ source_set("zan") {
     "//chrome/browser/ui/tabs",
     "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tab_strip",
+    "//chrome/common:constants",
     "//components/split_tabs",
     "//components/tabs:public",
     "//components/version_info",

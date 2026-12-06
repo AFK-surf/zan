@@ -253,7 +253,10 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                         onClick={() => shell.selectSpace(sp.id)}
                       >
                         <span className="zan-library-name">{sp.name}{isActive ? " (Active)" : ""}</span>
-                        <span className="zan-library-sub">{count} {count === 1 ? "tab" : "tabs"}</span>
+                        <span className="zan-library-sub">
+                          {count} {count === 1 ? "tab" : "tabs"}
+                          {` · ${shell.activeProfile.name}`}
+                        </span>
                       </button>
                       <button
                         type="button"
