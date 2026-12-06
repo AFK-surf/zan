@@ -1,10 +1,11 @@
-import type { MouseEvent } from "react";
+import { useLayoutEffect, useRef, useState, type MouseEvent } from "react";
 import type { ZanExtensionAction } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import {
   extensionBadgeLabel,
   extensionMonogram,
-  MAX_INLINE_PINNED_EXTENSIONS,
+  DEFAULT_EXTENSION_STRIP_WIDTH,
+  maxInlinePinnedExtensions,
   pinnedExtensions,
 } from "../core/extensions";
 import { ShellIcon } from "./Icons";
@@ -56,7 +57,27 @@ function extensionTitle(ext: ZanExtensionAction): string {
  */
 export function ExtensionsStrip({ shell }: { shell: ZanShellStore }) {
   if (!shell.hasExtensionsHost || shell.extensions.length === 0) return null;
-  const pinned = pinnedExtensions(shell.extensions).slice(0, MAX_INLINE_PINNED_EXTENSIONS);
+  return <ExtensionsStripInner shell={shell} />;
+}
+
+function ExtensionsStripInner({ shell }: { shell: ZanShellStore }) {
+  const stripRef = useRef<HTMLDivElement>(null);
+  const [stripWidth, setStripWidth] = useState<number>(DEFAULT_EXTENSION_STRIP_WIDTH);
+
+  // Fit pinned icons to the real strip width (sidebar resize / sidebar-only mode) and always
+  // keep one slot for the Extensions button; overflow stays reachable in the popover.
+  useLayoutEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    const measure = () => setStripWidth(el.clientWidth);
+    measure();
+    if (typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const pinned = pinnedExtensions(shell.extensions).slice(0, maxInlinePinnedExtensions(stripWidth));
   const isOpen = shell.overlay.kind === "extensions";
 
   const openPanel = (e: MouseEvent<HTMLButtonElement>) => {
@@ -66,7 +87,7 @@ export function ExtensionsStrip({ shell }: { shell: ZanShellStore }) {
   };
 
   return (
-    <div className="zan-ext-strip" role="toolbar" aria-label="Pinned extensions">
+    <div ref={stripRef} className="zan-ext-strip" role="toolbar" aria-label="Pinned extensions">
       {pinned.map((ext) => (
         <button
           key={ext.id}

@@ -28,6 +28,7 @@
 #include "components/tabs/public/tab_interface.h"
 #include "components/version_info/version_info.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
 #include "ui/base/page_transition_types.h"
@@ -319,6 +320,14 @@ bool ZanHostHandler::HandleExtensionsInvoke(int request_id,
   }
   std::string error;
   if (method == "triggerExtensionAction") {
+    // ExecuteUserAction() grants activeTab, so require a real gesture verified
+    // in the browser process. Consume (not just check) it so one click cannot
+    // be replayed into several triggers.
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
     error = extensions_->TriggerAction(*id);
   } else {
     auto pinned = params.FindBool("pinned");

@@ -23,8 +23,11 @@ import { createMockZanBridge, getZanBridge, wrapNativeZanBridge } from "./bridge
 import {
   applyPinned,
   extensionBadgeLabel,
+  DEFAULT_EXTENSION_STRIP_WIDTH,
+  EXTENSION_STRIP_SLOT,
   hostSupportsExtensions,
   loadExtensions,
+  maxInlinePinnedExtensions,
   normalizeExtensionList,
   openExtensionsManager,
   pinnedExtensions,
@@ -470,6 +473,9 @@ describe("Chrome extensions bridge (capability \"extensions\")", () => {
   it("degrades honestly on v0.2.2 hosts: no list, no fake extensions, only chrome://extensions", async () => {
     const legacy = createMockZanBridge({ legacyHost: true });
     const info = await legacy.connect();
+    // Exactly the 7 capabilities real engine v0.2.2 advertises: profiles and extensions both off.
+    expect(info.capabilities).toEqual(["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"]);
+    expect(info.capabilities).not.toContain("profiles");
     expect(info.capabilities).not.toContain("extensions");
     expect(hostSupportsExtensions(info, legacy)).toBe(false);
     expect(legacy.listExtensions).toBeUndefined();
@@ -546,6 +552,23 @@ describe("Chrome extensions bridge (capability \"extensions\")", () => {
       ["setExtensionPinned", { id: AD, pinned: false }],
       ["openExtensionsPage", undefined],
     ]);
+  });
+
+  it("never lets pinned icons push the Extensions button out of a 240px sidebar", () => {
+    // 240px sidebar - 8px*2 padding = 224px usable.
+    expect(DEFAULT_EXTENSION_STRIP_WIDTH).toBe(224);
+    const fit = maxInlinePinnedExtensions(224);
+    expect(fit).toBe(5);
+    const used = (n: number) => n * EXTENSION_STRIP_SLOT + 32; // n icons (+gap each) + puzzle button
+    expect(used(fit)).toBeLessThanOrEqual(224);
+    expect(used(6)).toBeGreaterThan(224); // the old fixed cap of 6 overflowed by 12px
+    for (let w = 0; w <= 640; w += 7) {
+      const n = maxInlinePinnedExtensions(w);
+      if (n > 0) expect(used(n)).toBeLessThanOrEqual(w);
+    }
+    expect(maxInlinePinnedExtensions(360)).toBe(9);
+    expect(maxInlinePinnedExtensions(20)).toBe(0);
+    expect(maxInlinePinnedExtensions(Number.NaN)).toBe(0);
   });
 
   it("validates host payloads and keeps UI helpers bounded", () => {

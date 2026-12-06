@@ -111,8 +111,10 @@ const PERSONAL_DEMO_TABS: ZanTab[] = [
 ];
 
 export interface MockZanBridgeOptions {
-  /** Simulate an engine v0.2.2 host: no "extensions" capability and no extension methods. */
+  /** Simulate an engine v0.2.2 host: no "profiles"/"extensions" capabilities and no extension methods. */
   legacyHost?: boolean;
+  /** Preview-only stress fixture (?ext=many): 8 extensions, all pinned, to check strip overflow. */
+  manyExtensions?: boolean;
 }
 
 function mockExtensionIcon(bg: string, glyph: string): string {
@@ -194,6 +196,17 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
     tabsByProfile[activeProfileId] = next;
   };
   let extensions: ZanExtensionAction[] = createDemoExtensions();
+  if (options.manyExtensions) {
+    const extra = ["Tab Notes", "Color Picker", "Translate Lens", "Page Ruler", "Cookie Jar"].map((name, i) => ({
+      id: String.fromCharCode(97 + i).repeat(32),
+      name,
+      iconDataUrl: mockExtensionIcon(["#E37400", "#9334E6", "#12B5CB", "#188038", "#B06000"][i], "M10 16h12M16 10v12"),
+      pinned: true,
+      enabled: true,
+      hasPopup: true,
+    }));
+    extensions = [...extensions.map((e) => ({ ...e, pinned: true })), ...extra];
+  }
   const triggeredExtensionIds: string[] = [];
   const extensionListeners = new Set<(list: ZanExtensionAction[]) => void>();
   const listeners = new Set<(snap: ZanSnapshot) => void>();
@@ -251,8 +264,9 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         hostProtocol: 1,
         chromiumVersion: "159.0.8154.59",
         shellDir: "preview-mock",
+        // Real engine v0.2.2 advertises exactly these 7 (no "profiles", no "extensions").
         capabilities: options.legacyHost
-          ? ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles"]
+          ? ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"]
           : ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "extensions"],
       };
     },
@@ -594,7 +608,9 @@ export function getZanBridge(): ZanBridge {
   // Standalone preview: ?host=v0.2.2 previews the legacy host contract (no "extensions" capability).
   const legacyHost =
     typeof window !== "undefined" && new URLSearchParams(window.location.search).get("host") === "v0.2.2";
-  return createMockZanBridge({ legacyHost });
+  const manyExtensions =
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("ext") === "many";
+  return createMockZanBridge({ legacyHost, manyExtensions });
 }
 
 export { createMockZanBridge };

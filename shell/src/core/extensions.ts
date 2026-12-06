@@ -2,8 +2,19 @@ import type { ZanAPI, ZanExtensionAction, ZanHostInfo } from "../../host-api";
 
 export const EXTENSIONS_CAPABILITY = "extensions";
 
-/** Max pinned icons drawn inline in the sidebar strip; the rest live in the Extensions popover. */
-export const MAX_INLINE_PINNED_EXTENSIONS = 6;
+/** Strip slot: 32px button + 2px gap (see .zan-ext-strip / .zan-ext-btn). */
+export const EXTENSION_STRIP_SLOT = 34;
+/** Default sidebar 240px minus 8px+8px padding. */
+export const DEFAULT_EXTENSION_STRIP_WIDTH = 224;
+
+/**
+ * How many pinned icons fit inline next to the always-visible Extensions (puzzle) button.
+ * Overflowing pinned actions stay reachable in the Extensions popover.
+ */
+export function maxInlinePinnedExtensions(usableWidth: number): number {
+  if (!Number.isFinite(usableWidth) || usableWidth <= 0) return 0;
+  return Math.max(0, Math.floor((usableWidth - EXTENSION_STRIP_SLOT) / EXTENSION_STRIP_SLOT));
+}
 
 type ExtensionsBridge = Pick<
   ZanAPI,
