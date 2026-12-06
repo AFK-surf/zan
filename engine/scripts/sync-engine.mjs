@@ -65,7 +65,8 @@ try {
 
   if (ext === ".zip") {
     if (process.platform === "win32") {
-      execFileSync("tar", ["-xf", archivePath, "-C", extractDir], { stdio: "inherit" });
+      const winTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+      execFileSync(fs.existsSync(winTar) ? winTar : "tar", ["-xf", archivePath, "-C", extractDir], { stdio: "inherit" });
     } else {
       execFileSync("unzip", ["-q", archivePath, "-d", extractDir], { stdio: "inherit" });
     }
