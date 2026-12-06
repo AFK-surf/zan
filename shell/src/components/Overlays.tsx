@@ -135,7 +135,8 @@ export function ShellOverlays({
                   </div>
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
                     {(() => {
-                      if (shell.siteSecurity) {
+                      if (shell.hasWindowControlsHost) {
+                        if (!shell.siteSecurity) return "Checking connection…";
                         const lvl = shell.siteSecurity.securityLevel;
                         if (lvl === "secure") {
                           return shell.siteSecurity.certIssuer
@@ -556,18 +557,20 @@ export function ShellOverlays({
               >
                 Copy path
               </button>
-              <button
-                type="button"
-                className="zan-btn-secondary"
-                style={{ width: "auto", padding: "0 12px" }}
-                onClick={() => {
-                  shell.setCaptureSheet((s) => ({ ...s, open: false }));
-                  shell.setSidebarMode("library");
-                  shell.setLibrarySection("media");
-                }}
-              >
-                Reveal
-              </button>
+              {!shell.hasPagePrimitivesHost && (
+                <button
+                  type="button"
+                  className="zan-btn-secondary"
+                  style={{ width: "auto", padding: "0 12px" }}
+                  onClick={() => {
+                    shell.setCaptureSheet((s) => ({ ...s, open: false }));
+                    shell.setSidebarMode("library");
+                    shell.setLibrarySection("media");
+                  }}
+                >
+                  Reveal
+                </button>
+              )}
             </div>
           </div>
         </div>

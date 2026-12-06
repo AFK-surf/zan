@@ -43,11 +43,13 @@ import {
 import {
   BOOST_STYLE_KEY,
   buildBoostCss,
+  exactWebHostname,
   formatByteSize,
   hostSupportsBrowserData,
   hostSupportsPagePrimitives,
   hostSupportsTabMeta,
   hostSupportsWindowControls,
+  isDirectOpenableBookmarkUrl,
   mapDownloadEntryToLibraryFile,
   mapNativeBookmark,
   mapNativeClosedTab,
@@ -617,7 +619,7 @@ export function useZanShell() {
   activeSpaceIdRef.current = data.activeSpaceId;
   const [tabFolderById, setTabFolderById] = useState<Record<number, string>>({});
   const [tabAudioById, setTabAudioById] = useState<Record<number, { playing: boolean; muted: boolean }>>({});
-  const [tabReaderById, setTabReaderById] = useState<Record<number, boolean>>({});
+  const [tabReaderUrlById, setTabReaderUrlById] = useState<Record<number, string>>({});
 
   // UI transient state (honoring URL view / surface params synchronously on mount — 0 first-frame flash)
   const initialView = initialUrlParam("view");
@@ -823,11 +825,14 @@ export function useZanShell() {
   const [nativeClosedTabs, setNativeClosedTabs] = useState<ArchivedTabItem[]>([]);
   const historyQuerySeqRef = useRef(0);
 
-  // 2E native windowControls state (TLS site security, same-profile windows)
-  const [siteSecurity, setSiteSecurity] = useState<ZanSiteSecurityInfo | null>(null);
+  // 2E native windowControls state (TLS site security bound to tabId+url, same-profile windows)
+  const [siteSecurityEntry, setSiteSecurityEntry] = useState<{
+    tabId: number;
+    url: string;
+    info: ZanSiteSecurityInfo;
+  } | null>(null);
   const [windowsList, setWindowsList] = useState<ZanWindowInfo[]>([]);
   const securitySeqRef = useRef(0);
-  const lastThemeHexRef = useRef<string>("");
 
   const refreshNativeBookmarks = useCallback(async () => {
     if (!hasBrowserDataHost || typeof bridge.listBookmarks !== "function") return;
@@ -1226,10 +1231,10 @@ export function useZanShell() {
         playingAudio: audio.playing,
         muted: audio.muted,
         unloaded: hasTabMetaHost ? Boolean(t.discarded) : false,
-        readerMode: Boolean(tabReaderById[t.id]),
+        readerMode: tabReaderUrlById[t.id] === t.url,
       };
     });
-  }, [rawTabs, hasTabMetaHost, data.spaces, data.folders, data.favorites, data.tabMetaByUrl, data.activeSpaceId, tabSpaceById, tabFolderById, tabAudioById, tabReaderById]);
+  }, [rawTabs, hasTabMetaHost, data.spaces, data.folders, data.favorites, data.tabMetaByUrl, data.activeSpaceId, tabSpaceById, tabFolderById, tabAudioById, tabReaderUrlById]);
 
   const activeTab = useMemo(() => tabs.find((t) => t.active) || tabs[0] || null, [tabs]);
 
@@ -1341,7 +1346,7 @@ export function useZanShell() {
   const closeTab = useCallback(
     async (id: number, kind: "closed" | "archived" = "closed") => {
       const target = tabs.find((t) => t.id === id);
-      if (target && target.url && target.url !== "chrome://newtab/") {
+      if (!hasBrowserDataHost && target && target.url && target.url !== "chrome://newtab/") {
         const entry: ArchivedTabItem = {
           id: `${kind}-${Date.now()}-${target.id}`,
           title: target.title || shellUrlParts(target.url).host || "Untitled",
@@ -1370,6 +1375,24 @@ export function useZanShell() {
       await bridge.navigate(resolved, id);
     },
     [bridge, recordHistory],
+  );
+
+  // Open an existing bookmark/history URL directly without sending non-HTTP schemes to web search.
+  const openExactUrl = useCallback(
+    async (rawUrl: string, inNewTab = false) => {
+      if (!isDirectOpenableBookmarkUrl(rawUrl)) {
+        showToast({
+          kind: "info",
+          title: "Unsupported link scheme",
+          subtitle: "Only http(s) bookmarks can be opened from the Command Bar.",
+        });
+        return;
+      }
+      recordHistory(rawUrl);
+      if (inNewTab) await bridge.createTab(rawUrl);
+      else await bridge.navigate(rawUrl);
+    },
+    [bridge, recordHistory, showToast],
   );
 
   const setTabPinned = useCallback(
@@ -1692,8 +1715,12 @@ export function useZanShell() {
       setDraftSpaceTheme(null);
       setThemePreview(null);
       setSidebarMode("tabs");
+      if (hasWindowControlsHost && typeof bridge.setWindowThemeColor === "function") {
+        const hex = theme.points[0]?.hex;
+        if (hex) void bridge.setWindowThemeColor(hex).catch(() => {});
+      }
     },
-    [setData],
+    [setData, hasWindowControlsHost, bridge],
   );
 
   const cancelCreateSpace = useCallback(() => {
@@ -1702,12 +1729,24 @@ export function useZanShell() {
     setSidebarMode("tabs");
   }, []);
 
-  const updateSpace = useCallback((spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme">>) => {
-    setData((prev) => ({
-      ...prev,
-      spaces: prev.spaces.map((s) => (s.id === spaceId ? { ...s, ...patch } : s)),
-    }));
-  }, []);
+  const updateSpace = useCallback(
+    (spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme">>) => {
+      setData((prev) => ({
+        ...prev,
+        spaces: prev.spaces.map((s) => (s.id === spaceId ? { ...s, ...patch } : s)),
+      }));
+      if (
+        patch.theme &&
+        spaceId === activeSpaceIdRef.current &&
+        hasWindowControlsHost &&
+        typeof bridge.setWindowThemeColor === "function"
+      ) {
+        const hex = patch.theme.points[0]?.hex;
+        if (hex) void bridge.setWindowThemeColor(hex).catch(() => {});
+      }
+    },
+    [hasWindowControlsHost, bridge],
+  );
 
   const deleteSpace = useCallback((spaceId: string) => {
     setData((prev) => {
@@ -1723,12 +1762,18 @@ export function useZanShell() {
 
   // === Boosts, Bookmarks, Audio, Reader, Zoom, Downloads, Window Controls ===
   const applyBoostToTab = useCallback(
-    async (tabId: number, boost: SiteBoost | null) => {
-      if (!hasPagePrimitivesHost) return;
+    async (tabId: number, expectedHost: string, boost: SiteBoost | null) => {
+      if (!hasPagePrimitivesHost || !expectedHost) return;
       if (boost && boost.enabled && typeof bridge.injectStyle === "function") {
         const css = buildBoostCss(boost);
         if (css) {
           await bridge.injectStyle(tabId, css, BOOST_STYLE_KEY).catch(() => {});
+          // Guard against in-flight cross-site navigation: verify committed URL still matches expectedHost.
+          const fresh = await bridge.getSnapshot().catch(() => null);
+          const freshTab = fresh?.tabs.find((t) => t.id === tabId);
+          if (freshTab && exactWebHostname(freshTab.url) !== expectedHost && typeof bridge.removeStyle === "function") {
+            await bridge.removeStyle(tabId, BOOST_STYLE_KEY).catch(() => {});
+          }
           return;
         }
       }
@@ -1741,15 +1786,17 @@ export function useZanShell() {
 
   const saveBoost = useCallback(
     (boost: SiteBoost) => {
+      const normalizedHost = boost.host.trim().toLowerCase();
+      const nextBoost = { ...boost, host: normalizedHost };
       setData((prev) => {
-        const exists = prev.boosts.some((b) => b.host === boost.host);
+        const exists = prev.boosts.some((b) => b.host === normalizedHost);
         return {
           ...prev,
-          boosts: exists ? prev.boosts.map((b) => (b.host === boost.host ? boost : b)) : [boost, ...prev.boosts],
+          boosts: exists ? prev.boosts.map((b) => (b.host === normalizedHost ? nextBoost : b)) : [nextBoost, ...prev.boosts],
         };
       });
-      if (hasPagePrimitivesHost && activeTab && isPeekableUrl(activeTab.url) && shellUrlParts(activeTab.url).host === boost.host) {
-        void applyBoostToTab(activeTab.id, boost);
+      if (hasPagePrimitivesHost && activeTab && exactWebHostname(activeTab.url) === normalizedHost) {
+        void applyBoostToTab(activeTab.id, normalizedHost, nextBoost);
       }
     },
     [hasPagePrimitivesHost, activeTab, applyBoostToTab],
@@ -1758,6 +1805,7 @@ export function useZanShell() {
   const toggleBookmarkActive = useCallback(async () => {
     if (!activeTab || !activeTab.url || activeTab.url.startsWith("chrome://")) return;
     if (hasBrowserDataHost && typeof bridge.toggleBookmark === "function") {
+      const wasBookmarked = nativeBookmarks.some((b) => b.url === activeTab.url);
       try {
         const res = await bridge.toggleBookmark(
           activeTab.url,
@@ -1765,6 +1813,14 @@ export function useZanShell() {
           "",
         );
         await refreshNativeBookmarks();
+        if (res.bookmarked === wasBookmarked) {
+          showToast({
+            kind: "info",
+            title: "Bookmarks cannot be modified",
+            subtitle: "Bookmark editing may be disabled by policy.",
+          });
+          return;
+        }
         showToast({
           kind: "success",
           title: res.bookmarked ? "Saved to Bookmarks" : "Removed bookmark",
@@ -1789,7 +1845,7 @@ export function useZanShell() {
       };
       return { ...prev, bookmarks: [next, ...prev.bookmarks] };
     });
-  }, [activeTab, activeSpace, hasBrowserDataHost, bridge, refreshNativeBookmarks, showToast]);
+  }, [activeTab, activeSpace, hasBrowserDataHost, nativeBookmarks, bridge, refreshNativeBookmarks, showToast]);
 
   const toggleTabMute = useCallback(
     (tabId: number) => {
@@ -1835,14 +1891,15 @@ export function useZanShell() {
 
   const toggleReaderMode = useCallback(
     async (tabId?: number) => {
-      const id = tabId ?? activeTab?.id;
-      if (id === undefined) return;
-      const enabling = !tabReaderById[id];
+      const target = tabId !== undefined ? tabs.find((t) => t.id === tabId) : activeTab;
+      if (!target) return;
+      const id = target.id;
+      const enabling = tabReaderUrlById[id] !== target.url;
       if (hasPagePrimitivesHost && typeof bridge.injectStyle === "function" && typeof bridge.removeStyle === "function") {
         try {
           if (enabling) {
             await bridge.injectStyle(id, NATIVE_READER_CSS, READER_STYLE_KEY);
-            setTabReaderById((prev) => ({ ...prev, [id]: true }));
+            setTabReaderUrlById((prev) => ({ ...prev, [id]: target.url }));
             if (typeof bridge.extractReadableText === "function") {
               const extracted = await bridge.extractReadableText(id).catch(() => null);
               if (extracted && extracted.wordCount > 0) {
@@ -1855,7 +1912,11 @@ export function useZanShell() {
             }
           } else {
             await bridge.removeStyle(id, READER_STYLE_KEY);
-            setTabReaderById((prev) => ({ ...prev, [id]: false }));
+            setTabReaderUrlById((prev) => {
+              const next = { ...prev };
+              delete next[id];
+              return next;
+            });
           }
         } catch (err) {
           showToast({
@@ -1866,9 +1927,14 @@ export function useZanShell() {
         }
         return;
       }
-      setTabReaderById((prev) => ({ ...prev, [id]: enabling }));
+      setTabReaderUrlById((prev) => {
+        if (enabling) return { ...prev, [id]: target.url };
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     },
-    [activeTab?.id, tabReaderById, hasPagePrimitivesHost, bridge, showToast],
+    [tabs, activeTab, tabReaderUrlById, hasPagePrimitivesHost, bridge, showToast],
   );
 
   const copyCleanUrl = useCallback(
@@ -1926,9 +1992,7 @@ export function useZanShell() {
 
   const reopenClosedTab = useCallback(
     async (item?: ArchivedTabItem) => {
-      const effectiveList = hasBrowserDataHost
-        ? [...nativeClosedTabs, ...data.archivedTabs.filter((a) => !nativeClosedTabs.some((n) => n.url === a.url))]
-        : data.archivedTabs;
+      const effectiveList = hasBrowserDataHost ? nativeClosedTabs : data.archivedTabs;
       const target = item || effectiveList[0];
       if (!target) return;
       if (target.nativeSessionId && hasBrowserDataHost && typeof bridge.restoreClosedTab === "function") {
@@ -1937,6 +2001,8 @@ export function useZanShell() {
           await refreshNativeClosedTabs();
           return;
         }
+        showToast({ kind: "info", title: "Could not restore closed tab" });
+        return;
       }
       setData((prev) => ({
         ...prev,
@@ -1944,7 +2010,7 @@ export function useZanShell() {
       }));
       await createTab(target.url);
     },
-    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs, bridge, refreshNativeClosedTabs, createTab],
+    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs, bridge, refreshNativeClosedTabs, showToast, createTab],
   );
 
   const clearArchivedTabs = useCallback(() => {
@@ -2046,7 +2112,10 @@ export function useZanShell() {
     if (!hasWindowControlsHost || !activeTab || typeof bridge.openPageInfo !== "function") return;
     setOverlay({ kind: "none" });
     try {
-      await bridge.openPageInfo(activeTab.id);
+      const ok = await bridge.openPageInfo(activeTab.id);
+      if (!ok) {
+        showToast({ kind: "info", title: "Site info unavailable for this page" });
+      }
     } catch (err) {
       showToast({ kind: "error", title: "Could not open site info", subtitle: String(err) });
     }
@@ -2108,41 +2177,34 @@ export function useZanShell() {
     [hasWindowControlsHost, bridge, refreshWindows, showToast],
   );
 
-  // Sync active tab's real Chromium TLS security state (2E)
+  // Sync active tab's real Chromium TLS security state (2E); clear immediately on tab/URL switch.
   useEffect(() => {
+    setSiteSecurityEntry(null);
     if (!hasWindowControlsHost || !activeTab || typeof bridge.getSiteSecurityInfo !== "function") {
-      setSiteSecurity(null);
       return;
     }
+    const targetTabId = activeTab.id;
+    const targetUrl = activeTab.url;
     const seq = ++securitySeqRef.current;
     void bridge
-      .getSiteSecurityInfo(activeTab.id)
+      .getSiteSecurityInfo(targetTabId)
       .then((info) => {
-        if (securitySeqRef.current === seq) setSiteSecurity(info);
+        if (securitySeqRef.current === seq && info && info.url === targetUrl) {
+          setSiteSecurityEntry({ tabId: targetTabId, url: targetUrl, info });
+        }
       })
       .catch(() => {
-        if (securitySeqRef.current === seq) setSiteSecurity(null);
+        if (securitySeqRef.current === seq) setSiteSecurityEntry(null);
       });
   }, [hasWindowControlsHost, activeTab?.id, activeTab?.url, activeTab?.loading, bridge]);
 
-  // Sync Space primary theme color to native Chromium window frame (2E)
+  // Sync site Boost CSS (both apply when enabled and remove when disabled/unmatched) on http(s) tabs (2D)
   useEffect(() => {
-    if (surface !== "shell" || !hasWindowControlsHost || typeof bridge.setWindowThemeColor !== "function") return;
-    const hex = effectiveTheme.points[0]?.hex || "";
-    if (!hex || hex === lastThemeHexRef.current) return;
-    lastThemeHexRef.current = hex;
-    void bridge.setWindowThemeColor(hex).catch(() => {});
-  }, [surface, hasWindowControlsHost, effectiveTheme, bridge]);
-
-  // Auto-apply enabled site Boost CSS when navigating/switching tabs in native host (2D)
-  useEffect(() => {
-    if (surface !== "shell" || !hasPagePrimitivesHost || !activeTab || activeTab.loading || !isPeekableUrl(activeTab.url)) return;
-    const host = shellUrlParts(activeTab.url).host;
-    if (!host) return;
-    const boost = data.boosts.find((b) => b.host === host && b.enabled) || null;
-    if (boost) {
-      void applyBoostToTab(activeTab.id, boost);
-    }
+    if (surface !== "shell" || !hasPagePrimitivesHost || !activeTab || activeTab.loading) return;
+    const exactHost = exactWebHostname(activeTab.url);
+    if (!exactHost) return;
+    const boost = data.boosts.find((b) => b.host.toLowerCase() === exactHost) || null;
+    void applyBoostToTab(activeTab.id, exactHost, boost && boost.enabled ? boost : null);
   }, [surface, hasPagePrimitivesHost, activeTab?.id, activeTab?.url, activeTab?.loading, data.boosts, applyBoostToTab]);
 
   // Unified Action Dispatcher (used by Command Palette, Menus, Keyboard Shortcuts)
@@ -2236,8 +2298,12 @@ export function useZanShell() {
           await clearTodayTabs();
           break;
         case "toggle_boosts": {
-          const host = activeTab ? shellUrlParts(activeTab.url).host : "notes.example.com";
-          setOverlay({ kind: "boosts", host: host || "notes.example.com" });
+          const exactHost = activeTab ? exactWebHostname(activeTab.url) : "";
+          if (bridge.isNativeHost && !exactHost) {
+            showToast({ kind: "info", title: "Boosts unavailable on this page", subtitle: "Only http(s) pages can be boosted." });
+            break;
+          }
+          setOverlay({ kind: "boosts", host: exactHost || "notes.example.com" });
           break;
         }
         case "toggle_reader_mode":
@@ -2400,14 +2466,20 @@ export function useZanShell() {
   const effectiveBookmarks = hasBrowserDataHost ? nativeBookmarks : data.bookmarks;
   const effectiveHistory = hasBrowserDataHost ? nativeHistory : data.history;
   const effectiveDownloads = hasBrowserDataHost ? nativeDownloads : data.downloads;
-  const effectiveArchivedTabs = useMemo(() => {
-    if (!hasBrowserDataHost) return data.archivedTabs;
-    const seen = new Set(nativeClosedTabs.map((n) => n.url));
-    return [...nativeClosedTabs, ...data.archivedTabs.filter((a) => !seen.has(a.url))];
-  }, [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs]);
+  const effectiveArchivedTabs = hasBrowserDataHost ? nativeClosedTabs : data.archivedTabs;
+
+  const siteSecurity: ZanSiteSecurityInfo | null =
+    siteSecurityEntry &&
+    activeTab &&
+    siteSecurityEntry.tabId === activeTab.id &&
+    siteSecurityEntry.url === activeTab.url &&
+    siteSecurityEntry.info.url === activeTab.url
+      ? siteSecurityEntry.info
+      : null;
 
   const isBookmarked = Boolean(activeTab && effectiveBookmarks.some((b) => b.url === activeTab.url));
-  const activeBoost = data.boosts.find((b) => b.host === activeHost && b.enabled) || null;
+  const activeBoostHost = activeTab ? exactWebHostname(activeTab.url) : "";
+  const activeBoost = data.boosts.find((b) => b.host.toLowerCase() === activeBoostHost && b.enabled) || null;
   const otherWindows = useMemo(
     () => windowsList.filter((w) => !w.current && w.type === "normal"),
     [windowsList],
@@ -2513,6 +2585,7 @@ export function useZanShell() {
     createTab,
     closeTab,
     navigate,
+    openExactUrl,
     setTabPinned,
     toggleSplit,
     executeCommand,

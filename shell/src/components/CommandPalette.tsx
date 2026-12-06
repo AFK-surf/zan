@@ -40,7 +40,12 @@ export function CommandPalette({
     if (initialQuery) el.select();
   }, [initialQuery]);
 
-  // Query real Chromium HistoryService as the user types in Cmd+K (2C browserData)
+  // Refresh real Chromium Bookmarks & query HistoryService in Cmd+K (2C browserData)
+  useEffect(() => {
+    if (!shell.hasBrowserDataHost) return;
+    void shell.refreshNativeBookmarks();
+  }, [shell.hasBrowserDataHost, shell.refreshNativeBookmarks]);
+
   useEffect(() => {
     if (!shell.hasBrowserDataHost) return;
     const tid = window.setTimeout(() => {
@@ -147,6 +152,10 @@ export function CommandPalette({
         break;
       case "bookmark":
       case "history":
+        if (row.url) {
+          await shell.openExactUrl(row.url, intent === "newTab");
+        }
+        break;
       case "navigateUrl":
       case "searchWeb":
         if (row.url) {

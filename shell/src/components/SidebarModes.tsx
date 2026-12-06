@@ -352,15 +352,17 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                 <EmptySection icon={activeSec.icon} line={activeSec.emptyLine} />
               ) : (
                 <>
-                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                    <button
-                      type="button"
-                      onClick={shell.clearArchivedTabs}
-                      style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)", padding: "2px 6px" }}
-                    >
-                      Clear all
-                    </button>
-                  </div>
+                  {!shell.hasBrowserDataHost && (
+                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        onClick={shell.clearArchivedTabs}
+                        style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)", padding: "2px 6px" }}
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                  )}
                   {archived.map((item) => (
                     <button
                       key={item.id}

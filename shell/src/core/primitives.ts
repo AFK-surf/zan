@@ -30,6 +30,25 @@ nav, aside, footer, [role="banner"], [role="navigation"], [role="complementary"]
 }
 `.trim();
 
+export function exactWebHostname(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function isDirectOpenableBookmarkUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export function hostSupportsTabMeta(info: ZanHostInfo | null): boolean {
   return Boolean(info?.capabilities.includes("tabMeta"));
 }

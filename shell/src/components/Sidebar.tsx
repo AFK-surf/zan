@@ -438,18 +438,18 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                     shell.siteSecurity?.securityLevel === "dangerous"
                       ? "var(--danger, #e5484d)"
                       : shell.siteSecurity?.securityLevel === "warning" ||
-                          (!shell.siteSecurity && urlInfo.security === "http")
+                          (!shell.hasWindowControlsHost && urlInfo.security === "http")
                         ? "var(--warning)"
                         : undefined,
                 }}
               >
                 <ShellIcon
                   name={
-                    shell.siteSecurity
-                      ? shell.siteSecurity.securityLevel === "secure"
+                    shell.hasWindowControlsHost
+                      ? shell.siteSecurity?.securityLevel === "secure"
                         ? "lock"
-                        : shell.siteSecurity.securityLevel === "dangerous" ||
-                            shell.siteSecurity.securityLevel === "warning"
+                        : shell.siteSecurity?.securityLevel === "dangerous" ||
+                            shell.siteSecurity?.securityLevel === "warning"
                           ? "shield"
                           : "globe"
                       : urlInfo.security === "https"

@@ -36,11 +36,13 @@ import {
 } from "./extensions";
 import {
   buildBoostCss,
+  exactWebHostname,
   formatByteSize,
   hostSupportsBrowserData,
   hostSupportsPagePrimitives,
   hostSupportsTabMeta,
   hostSupportsWindowControls,
+  isDirectOpenableBookmarkUrl,
   mapDownloadEntryToLibraryFile,
   mapNativeBookmark,
   mapNativeClosedTab,
@@ -842,6 +844,16 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(css).toContain(".ads, #banner { display: none !important; }");
     expect(css).not.toContain(".bad");
     expect(css).toContain("h1 { letter-spacing: -0.02em; }");
+
+    // Exact hostname preserves www. and rejects non-HTTP(S); bookmark guard rejects mailto:/data:/javascript:
+    expect(exactWebHostname("https://www.example.com/a")).toBe("www.example.com");
+    expect(exactWebHostname("https://example.com/a")).toBe("example.com");
+    expect(exactWebHostname("chrome://settings")).toBe("");
+    expect(isDirectOpenableBookmarkUrl("https://example.com")).toBe(true);
+    expect(isDirectOpenableBookmarkUrl("http://127.0.0.1:8080/a")).toBe(true);
+    expect(isDirectOpenableBookmarkUrl("mailto:lin@example.com")).toBe(false);
+    expect(isDirectOpenableBookmarkUrl("data:text/plain,secret")).toBe(false);
+    expect(isDirectOpenableBookmarkUrl("javascript:alert(1)")).toBe(false);
   });
 
   it("maps native Chromium downloads, bookmarks, history, and recently closed entries", () => {
