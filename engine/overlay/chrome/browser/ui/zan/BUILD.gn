@@ -24,8 +24,8 @@ source_set("zan") {
   deps = [
     "//chrome/app:command_ids",
     "//chrome/browser/profiles:profile",
-    "//chrome/browser/ui:browser_list",
-    "//chrome/browser/ui:browser_navigator_params_headers",
+    "//chrome/browser/ui:browser_commands",
+    "//chrome/browser/ui:browser_tabstrip",
     "//chrome/browser/ui/browser_window",
     "//chrome/browser/ui/tabs",
     "//chrome/browser/ui/tabs:tab_enums",
