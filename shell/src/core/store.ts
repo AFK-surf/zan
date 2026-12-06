@@ -24,6 +24,7 @@ import type {
   ZanOverlayRequest,
   ZanProfileInfo,
   ZanSnapshot,
+  ZanSpaceHandoff,
   ZanTab,
 } from "./types";
 import { getZanBridge, type ZanBridge } from "./bridge";
@@ -686,24 +687,53 @@ export function useZanShell() {
   const pendingCollapseRef = useRef<{ target: boolean; seq: number } | null>(null);
   const collapseTimersRef = useRef<number[]>([]);
 
-  const applyHostSnapshot = useCallback((incoming: ZanSnapshot) => {
-    const pending = pendingCollapseRef.current;
-    if (pending) {
-      if (incoming.sidebar.collapsed === pending.target) {
-        pendingCollapseRef.current = null;
-        for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
-        collapseTimersRef.current = [];
-        setSnapshot(incoming);
+  const applyIncomingSpaceHandoff = useCallback(
+    (handoff?: ZanSpaceHandoff) => {
+      if (!handoff || !handoff.id || !handoff.name) return;
+      const incomingTheme: SpaceTheme =
+        handoff.theme && typeof handoff.theme === "object" && Array.isArray((handoff.theme as SpaceTheme).points)
+          ? (handoff.theme as SpaceTheme)
+          : createSpaceDefaultTheme(rawData.spaces.length);
+      setData((prev) => {
+        const exists = prev.spaces.some((s) => s.id === handoff.id);
+        const nextSpaces = exists
+          ? prev.spaces.map((s) =>
+              s.id === handoff.id ? { ...s, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId } : s,
+            )
+          : [...prev.spaces, { id: handoff.id, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId }];
+        return { ...prev, spaces: nextSpaces };
+      });
+      saveSessionActiveSpaceId(handoff.id);
+      setWindowSpaceId(handoff.id);
+      setSidebarMode("tabs");
+    },
+    [rawData.spaces.length, setData],
+  );
+
+  const applyHostSnapshot = useCallback(
+    (incoming: ZanSnapshot) => {
+      if (incoming.pendingSpaceHandoff) {
+        applyIncomingSpaceHandoff(incoming.pendingSpaceHandoff);
+      }
+      const pending = pendingCollapseRef.current;
+      if (pending) {
+        if (incoming.sidebar.collapsed === pending.target) {
+          pendingCollapseRef.current = null;
+          for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
+          collapseTimersRef.current = [];
+          setSnapshot(incoming);
+          return;
+        }
+        setSnapshot({
+          ...incoming,
+          sidebar: { ...incoming.sidebar, collapsed: pending.target },
+        });
         return;
       }
-      setSnapshot({
-        ...incoming,
-        sidebar: { ...incoming.sidebar, collapsed: pending.target },
-      });
-      return;
-    }
-    setSnapshot(incoming);
-  }, []);
+      setSnapshot(incoming);
+    },
+    [applyIncomingSpaceHandoff],
+  );
 
   // Connect to Zan host (real Chromium or Mock)
   useEffect(() => {
@@ -711,6 +741,10 @@ export function useZanShell() {
     const unsubSnap = bridge.on("snapshot", (snap) => {
       if (!alive) return;
       applyHostSnapshot(snap);
+    });
+    const unsubHandoff = bridge.on("profileSpaceHandoff", (space) => {
+      if (!alive) return;
+      applyIncomingSpaceHandoff(space);
     });
     const unsubOverlay = bridge.on("overlay", (req) => {
       if (!alive) return;
@@ -757,11 +791,12 @@ export function useZanShell() {
     return () => {
       alive = false;
       unsubSnap();
+      unsubHandoff();
       unsubOverlay();
       for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
       collapseTimersRef.current = [];
     };
-  }, [bridge, applyHostSnapshot]);
+  }, [bridge, applyHostSnapshot, applyIncomingSpaceHandoff]);
 
   const showToast = useCallback((next: Omit<ToastState, "id">) => {
     setToast({ ...next, id: Date.now() });
@@ -811,11 +846,11 @@ export function useZanShell() {
   );
 
   const switchProfile = useCallback(
-    async (profileId: string): Promise<boolean> => {
+    async (profileId: string, space?: ZanSpaceHandoff): Promise<boolean> => {
       if (!profileId || profileId === activeProfile.id) return true;
       if (!hasProfileHost || typeof bridge.switchProfile !== "function") return false;
       try {
-        const ok = await bridge.switchProfile(profileId);
+        const ok = await bridge.switchProfile(profileId, space);
         if (ok) {
           await refreshProfiles();
           return true;
@@ -1349,9 +1384,12 @@ export function useZanShell() {
       const targetSpace = rawData.spaces.find((s) => s.id === spaceId);
       const targetProfileId = targetSpace?.profileId || activeProfile.id || "Default";
       if (hasProfileHost && targetProfileId !== activeProfile.id) {
-        void switchProfile(targetProfileId).then((ok) => {
-          // In native Chromium multi-window mode, switching profiles focuses/opens that profile's window;
-          // do NOT switch the source window to a foreign-profile Space (keeps source window cookies honest).
+        const handoff: ZanSpaceHandoff | undefined = targetSpace
+          ? { id: targetSpace.id, name: targetSpace.name, theme: targetSpace.theme, profileId: targetProfileId }
+          : undefined;
+        void switchProfile(targetProfileId, handoff).then((ok) => {
+          // In native Chromium multi-window mode, the target profile window receives and activates handoff;
+          // keep source window on its own profile Space so cookies and UI stay honest.
           if (ok && !bridge.isNativeHost) {
             saveSessionActiveSpaceId(spaceId);
             setWindowSpaceId(spaceId);
@@ -1388,9 +1426,21 @@ export function useZanShell() {
         profileId: boundProfileId,
       };
       if (isForeignNativeProfile) {
-        // Keep source window on its own profile Space; focus target profile window once confirmed.
-        setData((prev) => ({ ...prev, spaces: [...prev.spaces, newSpace] }));
-        void switchProfile(boundProfileId);
+        // Hand the new Space directly to the target profile window; only clear form once confirmed.
+        const handoff: ZanSpaceHandoff = {
+          id: newSpace.id,
+          name: newSpace.name,
+          theme: newSpace.theme,
+          profileId: boundProfileId,
+        };
+        void switchProfile(boundProfileId, handoff).then((ok) => {
+          if (ok) {
+            setDraftSpaceTheme(null);
+            setThemePreview(null);
+            setSidebarMode("tabs");
+          }
+        });
+        return;
       } else {
         saveSessionActiveSpaceId(newSpace.id);
         setData((prev) => ({

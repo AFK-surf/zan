@@ -7,6 +7,7 @@ import type {
   ZanProfileInfo,
   ZanSidebarState,
   ZanSnapshot,
+  ZanSpaceHandoff,
   ZanTab,
 } from "../../host-api";
 
@@ -19,6 +20,7 @@ export type {
   ZanProfileInfo,
   ZanSidebarState,
   ZanSnapshot,
+  ZanSpaceHandoff,
   ZanTab,
 };
 

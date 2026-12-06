@@ -426,7 +426,13 @@ describe("MockZanBridge contract parity with host-api.d.ts", () => {
     const workSnap = await bridge.getSnapshot();
     expect(workSnap.profile?.id).toBe("Default");
 
-    await bridge.switchProfile!("Profile 1");
+    let receivedHandoffId = "";
+    const unsub = bridge.on("profileSpaceHandoff", (sp) => {
+      receivedHandoffId = sp.id;
+    });
+    await bridge.switchProfile!("Profile 1", { id: "space-handoff", name: "Personal Space", profileId: "Profile 1" });
+    unsub();
+    expect(receivedHandoffId).toBe("space-handoff");
     const personalSnap = await bridge.getSnapshot();
     expect(personalSnap.profile?.id).toBe("Profile 1");
     expect(personalSnap.tabs.every((t) => !workSnap.tabs.some((w) => w.id === t.id))).toBe(true);

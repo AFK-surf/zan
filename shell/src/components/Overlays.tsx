@@ -99,10 +99,21 @@ export function ShellOverlays({
                 hasProfileHost={shell.hasProfileHost}
                 onSelectProfile={(profileId) => {
                   if (!shell.hasProfileHost) return;
-                  shell.updateSpace(sp.id, { profileId });
-                  if (sp.id === shell.activeSpace?.id) {
-                    void shell.switchProfile(profileId);
+                  if (profileId === (sp.profileId || shell.activeProfile.id || "Default")) return;
+                  if (shell.isNativeHost && profileId !== shell.activeProfile.id) {
+                    // Hand Space over to target profile window and only commit binding after switch succeeds.
+                    void shell
+                      .switchProfile(profileId, { id: sp.id, name: sp.name, theme: sp.theme, profileId })
+                      .then((ok) => {
+                        if (ok) close();
+                      });
+                    return;
                   }
+                  void shell.switchProfile(profileId).then((ok) => {
+                    if (ok) {
+                      shell.updateSpace(sp.id, { profileId });
+                    }
+                  });
                 }}
                 onCreateProfile={shell.createProfile}
                 onRename={(name) => shell.updateSpace(sp.id, { name })}

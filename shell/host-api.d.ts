@@ -27,10 +27,18 @@ export interface ZanProfileInfo {
   isDefault: boolean;
 }
 
+export interface ZanSpaceHandoff {
+  id: string;
+  name: string;
+  theme?: unknown;
+  profileId: string;
+}
+
 export interface ZanSnapshot {
   revision: number;
   activeTabId: number;
   profile?: ZanProfileInfo;
+  pendingSpaceHandoff?: ZanSpaceHandoff;
   sidebar: ZanSidebarState;
   tabs: ZanTab[];
 }
@@ -71,6 +79,7 @@ export interface ZanAPI {
   invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   on(event: "snapshot", listener: (snap: ZanSnapshot) => void): () => void;
   on(event: "overlay", listener: (req: ZanOverlayRequest | null) => void): () => void;
+  on(event: "profileSpaceHandoff", listener: (space: ZanSpaceHandoff) => void): () => void;
   on(event: "*", listener: (ev: { type: string; payload: unknown }) => void): () => void;
   activateTab(id: number): Promise<boolean>;
   createTab(url?: string): Promise<boolean>;
@@ -96,7 +105,7 @@ export interface ZanAPI {
   listProfiles?(): Promise<ZanProfileInfo[]>;
   createProfile?(name: string): Promise<ZanProfileInfo>;
   renameProfile?(id: string, name: string): Promise<boolean>;
-  switchProfile?(id: string): Promise<boolean>;
+  switchProfile?(id: string, space?: ZanSpaceHandoff): Promise<boolean>;
 }
 
 declare global {

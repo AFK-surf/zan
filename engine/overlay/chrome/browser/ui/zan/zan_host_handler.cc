@@ -1,10 +1,13 @@
 #include "chrome/browser/ui/zan/zan_host_handler.h"
 
+#include <algorithm>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/no_destructor.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
@@ -113,11 +116,25 @@ ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm,
   return nullptr;
 }
 
+std::map<base::FilePath, base::DictValue>& PendingSpaceHandoffs() {
+  static base::NoDestructor<std::map<base::FilePath, base::DictValue>> map;
+  return *map;
+}
+
+std::vector<ZanHostHandler*>& ActiveHandlers() {
+  static base::NoDestructor<std::vector<ZanHostHandler*>> handlers;
+  return *handlers;
+}
+
 }  // namespace
 
-ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {}
+ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {
+  ActiveHandlers().push_back(this);
+}
 
 ZanHostHandler::~ZanHostHandler() {
+  auto& list = ActiveHandlers();
+  list.erase(std::remove(list.begin(), list.end(), this), list.end());
   StopObserving();
 }
 
@@ -208,10 +225,17 @@ std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
 base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue snap;
   snap.Set("revision", static_cast<int>(++revision_));
-  snap.Set("profile",
-           SerializeCurrentProfile(tag_ && tag_->browser()
-                                       ? tag_->browser()->GetProfile()
-                                       : nullptr));
+  Profile* current_profile =
+      tag_ && tag_->browser() ? tag_->browser()->GetProfile() : nullptr;
+  snap.Set("profile", SerializeCurrentProfile(current_profile));
+  if (current_profile) {
+    auto& pending = PendingSpaceHandoffs();
+    auto it = pending.find(current_profile->GetPath());
+    if (it != pending.end()) {
+      snap.Set("pendingSpaceHandoff", std::move(it->second));
+      pending.erase(it);
+    }
+  }
 
   base::DictValue sidebar;
   if (tag_ && tag_->state_controller()) {
@@ -555,17 +579,47 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       Reject(request_id, "profile_not_found");
       return;
     }
+    const base::FilePath target_path = entry->GetPath();
+    const base::DictValue* handoff_space = params.FindDict("space");
+    if (handoff_space) {
+      PendingSpaceHandoffs()[target_path] = handoff_space->Clone();
+    }
     profiles::SwitchToProfile(
-        entry->GetPath(), /*always_create=*/false,
+        target_path, /*always_create=*/false,
         base::BindOnce(
             [](base::WeakPtr<ZanHostHandler> self, int req_id,
-               BrowserWindowInterface* switched) {
-              if (!self) {
+               base::FilePath path, BrowserWindowInterface* switched) {
+              if (!switched) {
+                PendingSpaceHandoffs().erase(path);
+                if (self) {
+                  self->Resolve(req_id, base::Value(false));
+                }
                 return;
               }
-              self->Resolve(req_id, base::Value(switched != nullptr));
+              // If the target profile already has a live ZanShellView, push the handoff immediately.
+              // Otherwise BuildSnapshot() will deliver and consume it on the new window's first snapshot.
+              auto& pending = PendingSpaceHandoffs();
+              auto it = pending.find(path);
+              if (it != pending.end()) {
+                for (ZanHostHandler* handler : ActiveHandlers()) {
+                  if (handler && handler->IsJavascriptAllowed() &&
+                      handler->tag_ && handler->tag_->browser() &&
+                      handler->tag_->browser()->GetProfile() &&
+                      handler->tag_->browser()->GetProfile()->GetPath() == path) {
+                    handler->CallJavascriptFunction(
+                        "window.__zanEmit",
+                        base::Value("profileSpaceHandoff"),
+                        base::Value(std::move(it->second)));
+                    pending.erase(it);
+                    break;
+                  }
+                }
+              }
+              if (self) {
+                self->Resolve(req_id, base::Value(true));
+              }
             },
-            weak_factory_.GetWeakPtr(), request_id));
+            weak_factory_.GetWeakPtr(), request_id, target_path));
     return;
   }
 
