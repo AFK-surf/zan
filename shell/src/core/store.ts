@@ -36,14 +36,29 @@ import {
 } from "./theme";
 
 const STORAGE_KEY = "zan.shell.v1";
+const TAB_SPACE_SESSION_KEY = "zan.shell.tabSpaces.v1";
+const ACTIVE_WINDOW_KEY = "zan.shell.activeWindowId.v1";
 const CMD_BUS_CHANNEL = "zan-shell-cmd";
 const CMD_BUS_STORAGE_KEY = "zan.shell.cmd.v1";
+const CURRENT_SCHEMA_VERSION = 2;
+
+const LEGACY_DEMO_BOOKMARK_IDS = new Set(["bm-1", "bm-2", "bm-3"]);
+const LEGACY_DEMO_HISTORY_URLS = new Set([
+  "https://gridbyexample.com/examples/",
+  "https://developer.mozilla.org/en-US/docs/Web/CSS/grid",
+  "https://wpt.fyi/results/css",
+]);
+const LEGACY_DEMO_ARCHIVED_IDS = new Set(["arch-1", "arch-2"]);
+const LEGACY_DEMO_DOWNLOAD_IDS = new Set(["dl-1", "dl-2", "dl-3"]);
+const LEGACY_DEMO_FAVORITE_IDS = new Set(["fav-github", "fav-linear", "fav-figma", "fav-wiki"]);
+const LEGACY_DEMO_FOLDER_IDS = new Set(["research"]);
+const LEGACY_DEMO_BOOST_HOSTS = new Set(["notes.example.com", "drafts.csswg.org"]);
 
 export type ShellSurfaceCommandInput =
-  | { type: "runAction"; actionId: string }
-  | { type: "selectSpace"; spaceId: string };
+  | { type: "runAction"; actionId: string; targetWindowId?: string }
+  | { type: "selectSpace"; spaceId: string; targetWindowId?: string };
 
-export type ShellSurfaceCommand = ShellSurfaceCommandInput & { id: string };
+export type ShellSurfaceCommand = ShellSurfaceCommandInput & { id: string; targetWindowId: string };
 
 const OVERLAY_FORWARDED_ACTIONS = new Set([
   "library",
@@ -92,9 +107,115 @@ export function reconcileTabSpaceMap(
   return next;
 }
 
+export function loadSessionTabSpaces(): Record<number, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.sessionStorage.getItem(TAB_SPACE_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<number, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const id = Number(k);
+      if (Number.isFinite(id) && typeof v === "string" && v) {
+        out[id] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveSessionTabSpaces(map: Record<number, string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(TAB_SPACE_SESSION_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, base: PersistedShellData): PersistedShellData {
+  const needsSeedStrip = (parsed.schemaVersion ?? 1) < CURRENT_SCHEMA_VERSION;
+  const folders = Array.isArray(parsed.folders)
+    ? needsSeedStrip
+      ? parsed.folders.filter((f) => !LEGACY_DEMO_FOLDER_IDS.has(f.id))
+      : parsed.folders
+    : base.folders;
+  const favorites = Array.isArray(parsed.favorites)
+    ? needsSeedStrip
+      ? parsed.favorites.filter((f) => !LEGACY_DEMO_FAVORITE_IDS.has(f.id))
+      : parsed.favorites
+    : base.favorites;
+  const boosts = Array.isArray(parsed.boosts)
+    ? needsSeedStrip
+      ? parsed.boosts.filter((b) => !LEGACY_DEMO_BOOST_HOSTS.has(b.host))
+      : parsed.boosts
+    : base.boosts;
+  const bookmarks = Array.isArray(parsed.bookmarks)
+    ? needsSeedStrip
+      ? parsed.bookmarks.filter((b) => !LEGACY_DEMO_BOOKMARK_IDS.has(b.id))
+      : parsed.bookmarks
+    : base.bookmarks;
+  const history = Array.isArray(parsed.history)
+    ? needsSeedStrip
+      ? parsed.history.filter((h) => !LEGACY_DEMO_HISTORY_URLS.has(h.url))
+      : parsed.history
+    : base.history;
+  const archivedTabs = Array.isArray(parsed.archivedTabs)
+    ? needsSeedStrip
+      ? parsed.archivedTabs.filter((a) => !LEGACY_DEMO_ARCHIVED_IDS.has(a.id))
+      : parsed.archivedTabs
+    : base.archivedTabs;
+  const downloads = Array.isArray(parsed.downloads)
+    ? needsSeedStrip
+      ? parsed.downloads.filter((d) => !LEGACY_DEMO_DOWNLOAD_IDS.has(d.id))
+      : parsed.downloads
+    : base.downloads;
+  const tabMetaByUrl =
+    parsed.tabMetaByUrl && typeof parsed.tabMetaByUrl === "object"
+      ? needsSeedStrip
+        ? Object.fromEntries(
+            Object.entries(parsed.tabMetaByUrl).filter(
+              ([url]) =>
+                url !== "https://notes.example.com/designing-for-reading" &&
+                url !== "https://drafts.csswg.org/css-grid-3/" &&
+                url !== "https://soma.fm/groovesalad",
+            ),
+          )
+        : parsed.tabMetaByUrl
+      : base.tabMetaByUrl;
+
+  return {
+    ...base,
+    ...parsed,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    spaces: Array.isArray(parsed.spaces) && parsed.spaces.length > 0 ? parsed.spaces : base.spaces,
+    folders,
+    favorites,
+    boosts,
+    bookmarks,
+    history,
+    archivedTabs,
+    downloads,
+    tabMetaByUrl,
+    pageZoomByHost:
+      parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
+  };
+}
+
 export function dispatchShellSurfaceCommand(cmd: ShellSurfaceCommandInput): ShellSurfaceCommand {
+  let targetWindowId = cmd.targetWindowId || "";
+  if (!targetWindowId && typeof window !== "undefined") {
+    try {
+      targetWindowId = window.localStorage.getItem(ACTIVE_WINDOW_KEY) || "";
+    } catch {
+      targetWindowId = "";
+    }
+  }
   const payload = {
     ...cmd,
+    targetWindowId,
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   } as ShellSurfaceCommand;
   if (typeof window === "undefined") return payload;
@@ -134,6 +255,7 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
   // Real Chromium profiles start clean without fake demo history, downloads, or archived tabs.
   if (isNativeHost) {
     return {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       spaces,
       activeSpaceId: "work",
       folders: [],
@@ -152,6 +274,7 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
   }
 
   return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     spaces,
     activeSpaceId: "work",
     folders: [
@@ -318,9 +441,14 @@ function loadPersistedData(isNativeHost: boolean): PersistedShellData {
       return forcedAppearance ? { ...base, appearanceOverride: forcedAppearance } : base;
     }
     const parsed = JSON.parse(raw) as Partial<PersistedShellData>;
+    if (isNativeHost) {
+      const migrated = migrateLegacyNativeData(parsed, base);
+      return forcedAppearance ? { ...migrated, appearanceOverride: forcedAppearance } : migrated;
+    }
     return {
       ...base,
       ...parsed,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       appearanceOverride: forcedAppearance || parsed.appearanceOverride || base.appearanceOverride,
       spaces: Array.isArray(parsed.spaces) && parsed.spaces.length > 0 ? parsed.spaces : base.spaces,
       folders: Array.isArray(parsed.folders) ? parsed.folders : base.folders,
@@ -360,9 +488,21 @@ export function useZanShell() {
   const [snapshot, setSnapshot] = useState<ZanSnapshot | null>(null);
   const [data, setData] = useState<PersistedShellData>(() => loadPersistedData(bridge.isNativeHost));
 
-  // Runtime per-tab metadata keyed by Chromium tab.id
-  const [tabSpaceById, setTabSpaceById] = useState<Record<number, string>>({});
-  const tabSpaceMemoryRef = useRef<Record<number, string>>({});
+  // Unique per-window ID so cross-WebView overlay commands target ONLY the owning shell window
+  const windowIdRef = useRef<string>("");
+  if (!windowIdRef.current) {
+    windowIdRef.current = `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+  const windowId = windowIdRef.current;
+  const overlayTargetWindowIdRef = useRef<string>(initialUrlParam("targetWindowId") || "");
+
+  // Runtime per-tab metadata keyed by Chromium tab.id (persisted in sessionStorage across reloadShell())
+  const initialSessionSpaces = useRef<Record<number, string> | null>(null);
+  if (initialSessionSpaces.current === null) {
+    initialSessionSpaces.current = loadSessionTabSpaces();
+  }
+  const [tabSpaceById, setTabSpaceById] = useState<Record<number, string>>(() => initialSessionSpaces.current || {});
+  const tabSpaceMemoryRef = useRef<Record<number, string>>(initialSessionSpaces.current || {});
   const activeSpaceIdRef = useRef<string>(data.activeSpaceId);
   activeSpaceIdRef.current = data.activeSpaceId;
   const [tabFolderById, setTabFolderById] = useState<Record<number, string>>({});
@@ -443,6 +583,30 @@ export function useZanShell() {
     return () => window.removeEventListener("storage", onStorage);
   }, [bridge.isNativeHost]);
 
+  // Track most recently focused shell window so unaddressed overlays target strictly one window
+  useEffect(() => {
+    if (surface !== "shell" || typeof window === "undefined") return;
+    const markActive = () => {
+      try {
+        window.localStorage.setItem(ACTIVE_WINDOW_KEY, windowId);
+      } catch {
+        // ignore
+      }
+    };
+    markActive();
+    window.addEventListener("focus", markActive);
+    window.addEventListener("pointerdown", markActive, true);
+    const onVis = () => {
+      if (document.visibilityState === "visible") markActive();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("focus", markActive);
+      window.removeEventListener("pointerdown", markActive, true);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [surface, windowId]);
+
   // Connect to Zan host (real Chromium or Mock)
   useEffect(() => {
     let alive = true;
@@ -457,6 +621,9 @@ export function useZanShell() {
         return;
       }
       if (req.kind === "cmdk") {
+        if (req.targetWindowId) {
+          overlayTargetWindowIdRef.current = req.targetWindowId;
+        }
         setOverlay({
           kind: "cmdk",
           intent: req.intent || "command",
@@ -498,14 +665,14 @@ export function useZanShell() {
       // When the Chromium host provides a window-level floating overlay Widget, delegate to it
       // so Cmd+K floats centered across BrowserView instead of clipping inside the sidebar WebView.
       if (surface === "shell" && hasOverlayHost && typeof bridge.openOverlay === "function") {
-        void bridge.openOverlay({ kind: "cmdk", intent, scope, initialQuery }).catch(() => {
+        void bridge.openOverlay({ kind: "cmdk", intent, scope, initialQuery, targetWindowId: windowId }).catch(() => {
           setOverlay({ kind: "cmdk", intent, scope, initialQuery, seq: Date.now() });
         });
         return;
       }
       setOverlay({ kind: "cmdk", intent, scope, initialQuery, seq: Date.now() });
     },
-    [surface, hasOverlayHost, bridge],
+    [surface, hasOverlayHost, bridge, windowId],
   );
 
   const closeCmdK = useCallback(() => {
@@ -542,6 +709,7 @@ export function useZanShell() {
       fallbackSpaceId,
     );
     tabSpaceMemoryRef.current = reconciled;
+    saveSessionTabSpaces(reconciled);
     setTabSpaceById((prev) => {
       const prevKeys = Object.keys(prev);
       const nextKeys = Object.keys(reconciled);
@@ -756,6 +924,13 @@ export function useZanShell() {
   const setSidebarCollapsed = useCallback(
     async (collapsed: boolean) => {
       await bridge.setSidebarCollapsed(collapsed);
+      // v0.2.2 host resolves setSidebarCollapsed without pushing a snapshot; refresh explicitly.
+      try {
+        const fresh = await bridge.getSnapshot();
+        setSnapshot(fresh);
+      } catch {
+        setSnapshot((prev) => (prev ? { ...prev, sidebar: { ...prev.sidebar, collapsed } } : prev));
+      }
     },
     [bridge],
   );
@@ -917,6 +1092,7 @@ export function useZanShell() {
     (tabId: number, spaceId: string) => {
       const tab = tabs.find((t) => t.id === tabId);
       tabSpaceMemoryRef.current = { ...tabSpaceMemoryRef.current, [tabId]: spaceId };
+      saveSessionTabSpaces(tabSpaceMemoryRef.current);
       setTabSpaceById((prev) => ({ ...prev, [tabId]: spaceId }));
       setTabFolderById((prev) => ({ ...prev, [tabId]: "" }));
       if (tab) {
@@ -956,7 +1132,11 @@ export function useZanShell() {
   const selectSpace = useCallback(
     (spaceId: string) => {
       if (surface === "overlay") {
-        dispatchShellSurfaceCommand({ type: "selectSpace", spaceId });
+        dispatchShellSurfaceCommand({
+          type: "selectSpace",
+          spaceId,
+          targetWindowId: overlayTargetWindowIdRef.current || undefined,
+        });
       }
       setData((prev) => ({ ...prev, activeSpaceId: spaceId }));
       setSidebarMode("tabs");
@@ -1139,7 +1319,11 @@ export function useZanShell() {
       // When running inside a dedicated floating Cmd+K overlay WebView (?surface=overlay),
       // forward sidebar/shell-state commands to the main sidebar WebView over the cross-surface bus.
       if (surface === "overlay" && OVERLAY_FORWARDED_ACTIONS.has(actionId)) {
-        dispatchShellSurfaceCommand({ type: "runAction", actionId });
+        dispatchShellSurfaceCommand({
+          type: "runAction",
+          actionId,
+          targetWindowId: overlayTargetWindowIdRef.current || undefined,
+        });
         setOverlay({ kind: "none" });
         return;
       }
@@ -1294,6 +1478,8 @@ export function useZanShell() {
     if (surface !== "shell" || typeof window === "undefined") return;
     const handleCommand = (cmd: ShellSurfaceCommand | null) => {
       if (!cmd || !cmd.id || handledCmdIdsRef.current.has(cmd.id)) return;
+      // Execute strictly in the targeted window so multi-window shells never duplicate destructive commands.
+      if (!cmd.targetWindowId || cmd.targetWindowId !== windowId) return;
       handledCmdIdsRef.current.add(cmd.id);
       if (handledCmdIdsRef.current.size > 64) {
         handledCmdIdsRef.current = new Set([...handledCmdIdsRef.current].slice(-32));
@@ -1328,7 +1514,7 @@ export function useZanShell() {
       window.removeEventListener("storage", onStorage);
       ch?.close();
     };
-  }, [surface]);
+  }, [surface, windowId]);
 
   const isBookmarked = Boolean(activeTab && data.bookmarks.some((b) => b.url === activeTab.url));
   const activeHost = activeTab ? shellUrlParts(activeTab.url).host : "";

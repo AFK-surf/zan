@@ -187,6 +187,7 @@ export type ActiveOverlay =
   | { kind: "shortcuts" };
 
 export interface PersistedShellData {
+  schemaVersion?: number;
   spaces: SpaceItem[];
   activeSpaceId: string;
   folders: FolderItem[];

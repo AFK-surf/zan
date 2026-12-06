@@ -20,7 +20,7 @@ import {
 import { spaceCarouselWidth, spaceDotMetrics } from "./spaceDots";
 import { buildActionCatalog, buildCommandPaletteRows, evaluateSafeCalc } from "./commandRank";
 import { getZanBridge, wrapNativeZanBridge } from "./bridge";
-import { computeMoveTabIndex, defaultPersistedData, reconcileTabSpaceMap } from "./store";
+import { computeMoveTabIndex, defaultPersistedData, migrateLegacyNativeData, reconcileTabSpaceMap } from "./store";
 import type { SpaceItem } from "./types";
 
 describe("Farview Shell 3 theme & contrast invariants", () => {
@@ -370,5 +370,29 @@ describe("MockZanBridge contract parity with host-api.d.ts", () => {
       isNativeHost: true,
     });
     expect(nativeActions.some((act) => act.id === "toggle_peek" || act.id === "toggle_boosts" || act.id === "toggle_reader_mode")).toBe(false);
+  });
+
+  it("migrates legacy v1 native persisted data by stripping demo seeds while keeping user data", () => {
+    const legacyPreview = defaultPersistedData(false);
+    // Simulate a user who upgraded from v1 (no schemaVersion) and added one bookmark & one history item
+    const legacySaved = {
+      ...legacyPreview,
+      schemaVersion: undefined,
+      bookmarks: [
+        ...legacyPreview.bookmarks,
+        { id: "bm-user-1", title: "My Docs", url: "https://mydocs.example", folder: "Work", createdAt: 99 },
+      ],
+      history: [
+        ...legacyPreview.history,
+        { url: "https://myvisit.example", title: "My Visit", host: "myvisit.example", visitCount: 1, lastVisit: 99 },
+      ],
+    };
+    const migrated = migrateLegacyNativeData(legacySaved, defaultPersistedData(true));
+    expect(migrated.schemaVersion).toBe(2);
+    expect(migrated.bookmarks.map((b) => b.id)).toEqual(["bm-user-1"]);
+    expect(migrated.history.map((h) => h.url)).toEqual(["https://myvisit.example"]);
+    expect(migrated.archivedTabs).toEqual([]);
+    expect(migrated.downloads).toEqual([]);
+    expect(migrated.boosts).toEqual([]);
   });
 });

@@ -53,6 +53,7 @@ export interface ZanOverlayRequest {
   intent: ZanCmdKIntent;
   scope?: ZanCmdKScope;
   initialQuery?: string;
+  targetWindowId?: string;
 }
 
 export interface ZanAPI {

@@ -48,6 +48,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   const sidebarRef = useRef<HTMLElement>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const suppressClickRef = useRef<boolean>(false);
+  const pointerDownRef = useRef<boolean>(false);
 
   const activeSpaceId = shell.activeSpace?.id || "work";
   const activeTab = shell.activeTab;
@@ -175,12 +176,12 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   }, []);
 
   // Cancel drag with smooth 100ms ease-home
-  const cancelDragHome = useCallback((immediateClickReset = false) => {
+  const cancelDragHome = useCallback(() => {
     const cur = dragRef.current;
     if (!cur || !cur.active) {
       dragRef.current = null;
       dropRef.current = null;
-      suppressClickRef.current = false;
+      if (!pointerDownRef.current) suppressClickRef.current = false;
       setDrag(null);
       setDropTarget(null);
       return;
@@ -195,9 +196,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     dropRef.current = null;
     setDrag(returningState);
     setDropTarget(null);
-    if (immediateClickReset) {
-      suppressClickRef.current = false;
-    } else {
+    // Keep suppressClickRef=true while the pointer is still held down (e.g. Escape mid-drag)
+    // so the subsequent pointerup/click of THIS cancelled gesture is swallowed, and clear it in onUp.
+    if (!pointerDownRef.current) {
       window.setTimeout(() => {
         suppressClickRef.current = false;
       }, 40);
@@ -232,8 +233,16 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     };
 
     const onUp = () => {
+      pointerDownRef.current = false;
       const cur = dragRef.current;
-      if (!cur || cur.returning) return;
+      if (!cur || cur.returning) {
+        if (suppressClickRef.current) {
+          window.setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 40);
+        }
+        return;
+      }
       if (!cur.active) {
         dragRef.current = null;
         return;
@@ -257,7 +266,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       if (e.key === "Escape" && dragRef.current?.active) {
         e.preventDefault();
         e.stopPropagation();
-        cancelDragHome(true);
+        cancelDragHome();
       }
     };
 
@@ -282,6 +291,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     }
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest("button")) return;
+    pointerDownRef.current = true;
     const rect = e.currentTarget.getBoundingClientRect();
     dragRef.current = {
       tab,

@@ -113,7 +113,13 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
 export function LibraryView({ shell }: { shell: ZanShellStore }) {
   const [query, setQuery] = useState("");
   const q = query.trim().toLowerCase();
-  const activeSec = LIBRARY_SECTIONS.find((s) => s.key === shell.librarySection) || LIBRARY_SECTIONS[1];
+  const visibleSections = useMemo(
+    () => (shell.isNativeHost ? LIBRARY_SECTIONS.filter((s) => s.key !== "boosts") : LIBRARY_SECTIONS),
+    [shell.isNativeHost],
+  );
+  const effectiveSection =
+    shell.isNativeHost && shell.librarySection === "boosts" ? "downloads" : shell.librarySection;
+  const activeSec = visibleSections.find((s) => s.key === effectiveSection) || visibleSections[1] || visibleSections[0];
 
   const files = useMemo(() => {
     return shell.data.downloads.filter((f) => {
@@ -140,8 +146,8 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
       <div className="zan-library">
         {/* Left section rail */}
         <div className="zan-library-rail" role="tablist" aria-label="Library sections">
-          {LIBRARY_SECTIONS.map((sec) => {
-            const active = shell.librarySection === sec.key;
+          {visibleSections.map((sec) => {
+            const active = effectiveSection === sec.key;
             return (
               <button
                 key={sec.key}
@@ -266,7 +272,7 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
               })
             )}
 
-            {shell.librarySection === "boosts" && (
+            {!shell.isNativeHost && effectiveSection === "boosts" && (
               boosts.length === 0 ? (
                 <EmptySection icon={activeSec.icon} line={activeSec.emptyLine} />
               ) : (
