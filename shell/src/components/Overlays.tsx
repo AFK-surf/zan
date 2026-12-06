@@ -4,6 +4,7 @@ import type { ZanShellStore } from "../core/store";
 import { FOLDER_COLOR_PALETTE, shellUrlParts } from "../core/theme";
 import { ShellIcon, SiteTile } from "./Icons";
 import { SpaceThemeEditor } from "./SpaceThemeEditor";
+import { ExtensionsPopover } from "./Extensions";
 
 function clampPosition(x: number, y: number, w: number, h: number) {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -204,6 +205,15 @@ export function ShellOverlays({
         </>
       )}
 
+      {/* Extensions Popover */}
+      {shell.overlay.kind === "extensions" && (
+        <ExtensionsPopover
+          shell={shell}
+          pos={clampPosition(shell.overlay.anchor.x, shell.overlay.anchor.y, 300, 120 + 40 * Math.max(1, shell.extensions.length))}
+          onClose={close}
+        />
+      )}
+
       {/* More Menu */}
       {shell.overlay.kind === "moreMenu" && (
         <>
@@ -249,7 +259,15 @@ export function ShellOverlays({
                   <span className="zan-menu-item-label">Find in page</span>
                   <span className="zan-menu-item-shortcut">{isMac ? "⌘F" : "Ctrl+F"}</span>
                 </button>
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_extensions")}>
+                <button
+                  type="button"
+                  className="zan-menu-item"
+                  onClick={() =>
+                    shell.hasExtensionsHost
+                      ? shell.openExtensionsPanel({ x: sidebarOnly ? 8 : Math.max(8, shell.data.sidebarWidth - 300), y: 84 })
+                      : shell.runAction("open_extensions")
+                  }
+                >
                   <ShellIcon name="puzzle" size={15} />
                   <span className="zan-menu-item-label">Extensions</span>
                 </button>

@@ -1,6 +1,7 @@
 import type {
   ZanAPI,
   ZanAllowedCommand,
+  ZanExtensionAction,
   ZanHostInfo,
   ZanOverlayRequest,
   ZanProfileInfo,
@@ -109,7 +110,55 @@ const PERSONAL_DEMO_TABS: ZanTab[] = [
   },
 ];
 
-function createMockZanBridge(): ZanBridge {
+export interface MockZanBridgeOptions {
+  /** Simulate an engine v0.2.2 host: no "extensions" capability and no extension methods. */
+  legacyHost?: boolean;
+}
+
+function mockExtensionIcon(bg: string, glyph: string): string {
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">` +
+    `<rect x="2" y="2" width="28" height="28" rx="8" fill="${bg}"/>` +
+    `<path d="${glyph}" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `</svg>`;
+  return `data:image/svg+xml;base64,${btoa(svg)}`;
+}
+
+/** Demo extensions for standalone preview only; never shown when a native host is attached. */
+export function createDemoExtensions(): ZanExtensionAction[] {
+  return [
+    {
+      id: "cjpalhdlnbpafiamejdnhcphjbkeiagm",
+      name: "Ad Shield",
+      iconDataUrl: mockExtensionIcon("#D93025", "M16 7l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10v-5z"),
+      badgeText: "12",
+      badgeColor: "#D93025",
+      pinned: true,
+      enabled: true,
+      hasPopup: true,
+    },
+    {
+      id: "aeblfdkhhhdcdjpifhhbdiojplfjncoa",
+      name: "Vault Passwords",
+      iconDataUrl: mockExtensionIcon("#1A73E8", "M11 15v-3a5 5 0 0110 0v3M10 15h12v8H10z"),
+      pinned: true,
+      enabled: true,
+      hasPopup: true,
+    },
+    {
+      id: "eimadpbcbfnmbkopoojfekhnkhdbieeh",
+      name: "Night Reader",
+      iconDataUrl: mockExtensionIcon("#3C4043", "M21 19a7 7 0 01-8-10 7 7 0 108 10z"),
+      pinned: false,
+      enabled: true,
+      hasPopup: false,
+    },
+  ];
+}
+
+export type MockZanBridge = ZanBridge & { readonly triggeredExtensionIds: readonly string[] };
+
+function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge {
   let revision = 1;
   let nextTabId = 400;
   let nextProfileSeq = 2;
@@ -144,6 +193,9 @@ function createMockZanBridge(): ZanBridge {
   const setActiveTabs = (next: ZanTab[]) => {
     tabsByProfile[activeProfileId] = next;
   };
+  let extensions: ZanExtensionAction[] = createDemoExtensions();
+  const triggeredExtensionIds: string[] = [];
+  const extensionListeners = new Set<(list: ZanExtensionAction[]) => void>();
   const listeners = new Set<(snap: ZanSnapshot) => void>();
   const overlayListeners = new Set<(req: ZanOverlayRequest | null) => void>();
   const anyListeners = new Set<(ev: { type: string; payload: unknown }) => void>();
@@ -176,6 +228,21 @@ function createMockZanBridge(): ZanBridge {
     for (const fn of anyListeners) fn({ type: "snapshot", payload: snap });
   };
 
+  const extensionsSnapshot = (): ZanExtensionAction[] => {
+    // Native order: pinned (in pin order) first, then the rest by name.
+    const pinned = extensions.filter((e) => e.pinned);
+    const rest = extensions
+      .filter((e) => !e.pinned)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return [...pinned, ...rest].map((e) => ({ ...e }));
+  };
+
+  const emitExtensions = () => {
+    const list = extensionsSnapshot();
+    for (const fn of extensionListeners) fn(list);
+    for (const fn of anyListeners) fn({ type: "extensions", payload: list });
+  };
+
   const api: ZanBridge = {
     isNativeHost: false,
     protocol: 1,
@@ -184,7 +251,9 @@ function createMockZanBridge(): ZanBridge {
         hostProtocol: 1,
         chromiumVersion: "159.0.8154.59",
         shellDir: "preview-mock",
-        capabilities: ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles"],
+        capabilities: options.legacyHost
+          ? ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles"]
+          : ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "extensions"],
       };
     },
     async getSnapshot(): Promise<ZanSnapshot> {
@@ -194,12 +263,18 @@ function createMockZanBridge(): ZanBridge {
       return true as T;
     },
     on(
-      event: "snapshot" | "overlay" | "*",
+      event: "snapshot" | "overlay" | "extensions" | "*",
       listener:
         | ((snap: ZanSnapshot) => void)
         | ((req: ZanOverlayRequest | null) => void)
+        | ((list: ZanExtensionAction[]) => void)
         | ((ev: { type: string; payload: unknown }) => void),
     ): () => void {
+      if (event === "extensions") {
+        const fn = listener as (list: ZanExtensionAction[]) => void;
+        extensionListeners.add(fn);
+        return () => extensionListeners.delete(fn);
+      }
       if (event === "snapshot") {
         const fn = listener as (snap: ZanSnapshot) => void;
         listeners.add(fn);
@@ -340,6 +415,7 @@ function createMockZanBridge(): ZanBridge {
     },
     async executeCommand(command: ZanAllowedCommand): Promise<boolean> {
       if (command === "newTab") return api.createTab();
+      if (command === "openExtensions") return api.createTab("chrome://extensions/");
       if (command === "closeTab") {
         const active = getActiveTabs().find((t) => t.active);
         return active ? api.closeTab(active.id) : false;
@@ -403,9 +479,44 @@ function createMockZanBridge(): ZanBridge {
       emit();
       return true;
     },
+    async listExtensions(): Promise<ZanExtensionAction[]> {
+      return extensionsSnapshot();
+    },
+    async triggerExtensionAction(id: string): Promise<boolean> {
+      const target = extensions.find((e) => e.id === id);
+      if (!target) throw new Error("extension_not_found");
+      triggeredExtensionIds.push(id);
+      if (!target.hasPopup) {
+        // Popup-less actions fire action.onClicked; the demo toggles its badge like a real toggle extension.
+        extensions = extensions.map((e) =>
+          e.id === id ? { ...e, badgeText: e.badgeText ? undefined : "ON", badgeColor: e.badgeText ? undefined : "#188038" } : e,
+        );
+        emitExtensions();
+      }
+      return true;
+    },
+    async setExtensionPinned(id: string, pinned: boolean): Promise<boolean> {
+      const target = extensions.find((e) => e.id === id);
+      if (!target) throw new Error("extension_not_found");
+      if (target.pinned === pinned) return true;
+      // Re-append so a newly pinned action lands at the end of the pinned run.
+      extensions = [...extensions.filter((e) => e.id !== id), { ...target, pinned }];
+      emitExtensions();
+      return true;
+    },
+    async openExtensionsPage(): Promise<boolean> {
+      return api.createTab("chrome://extensions/");
+    },
   };
 
-  return api;
+  if (options.legacyHost) {
+    delete api.listExtensions;
+    delete api.triggerExtensionAction;
+    delete api.setExtensionPinned;
+    delete api.openExtensionsPage;
+  }
+
+  return Object.assign(api, { triggeredExtensionIds });
 }
 
 export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
@@ -418,7 +529,7 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
     getSnapshot: () => raw.getSnapshot(),
     invoke: <T = unknown>(method: string, params?: Record<string, unknown>) => raw.invoke<T>(method, params),
     on: ((
-      event: "snapshot" | "overlay" | "*",
+      event: "snapshot" | "overlay" | "extensions" | "*",
       listener:
         | ((snap: ZanSnapshot) => void)
         | ((req: ZanOverlayRequest | null) => void)
@@ -456,6 +567,23 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
       typeof raw.switchProfile === "function"
         ? raw.switchProfile(id)
         : raw.invoke<boolean>("switchProfile", { id }),
+    // Extension methods are only called after connect() advertises "extensions" (see core/extensions.ts).
+    listExtensions: () =>
+      typeof raw.listExtensions === "function"
+        ? raw.listExtensions()
+        : raw.invoke<ZanExtensionAction[]>("listExtensions"),
+    triggerExtensionAction: (id: string) =>
+      typeof raw.triggerExtensionAction === "function"
+        ? raw.triggerExtensionAction(id)
+        : raw.invoke<boolean>("triggerExtensionAction", { id }),
+    setExtensionPinned: (id: string, pinned: boolean) =>
+      typeof raw.setExtensionPinned === "function"
+        ? raw.setExtensionPinned(id, pinned)
+        : raw.invoke<boolean>("setExtensionPinned", { id, pinned }),
+    openExtensionsPage: () =>
+      typeof raw.openExtensionsPage === "function"
+        ? raw.openExtensionsPage()
+        : raw.invoke<boolean>("openExtensionsPage"),
   };
 }
 
@@ -463,5 +591,10 @@ export function getZanBridge(): ZanBridge {
   if (typeof window !== "undefined" && window.zan && typeof window.zan.connect === "function") {
     return wrapNativeZanBridge(window.zan);
   }
-  return createMockZanBridge();
+  // Standalone preview: ?host=v0.2.2 previews the legacy host contract (no "extensions" capability).
+  const legacyHost =
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("host") === "v0.2.2";
+  return createMockZanBridge({ legacyHost });
 }
+
+export { createMockZanBridge };
