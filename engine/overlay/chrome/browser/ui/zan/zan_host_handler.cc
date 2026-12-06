@@ -289,6 +289,9 @@ bool ZanHostHandler::HandleBrowserShortcut(const std::string& action) {
   if (action == "toggle_sidebar") {
     if (auto* ctrl = tag_->state_controller()) {
       ctrl->RequestCollapse(!ctrl->IsCollapsed());
+      base::DictValue payload;
+      payload.Set("action", action);
+      EmitEvent("shortcut", base::Value(std::move(payload)));
       return true;
     }
     return false;
@@ -480,7 +483,14 @@ bool ZanHostHandler::HandleExtensionsInvoke(int request_id,
       Reject(request_id, "user_gesture_required");
       return true;
     }
+    const bool toolbar_was_hidden =
+        tag_ && tag_->browser() &&
+        IsTopToolbarHiddenForBrowser(tag_->browser());
     error = extensions_->TriggerAction(*id);
+    if (error.empty() && toolbar_was_hidden && tag_ && tag_->browser() &&
+        !IsTopToolbarHiddenForBrowser(tag_->browser())) {
+      PushSnapshot();
+    }
   } else {
     auto pinned = params.FindBool("pinned");
     if (!pinned) {

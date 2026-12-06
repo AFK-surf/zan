@@ -172,16 +172,28 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "zan::TryHandleBrow
     )
 );
 
-patchFile("chrome/browser/ui/views/frame/browser_view.cc", "zan::IsTopToolbarHiddenForBrowser", (src) =>
-  src
-    .replace(
-      '#include "chrome/browser/ui/views/frame/browser_view.h"',
-      '#include "chrome/browser/ui/views/frame/browser_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"'
-    )
-    .replace(
+patchFile(
+  "chrome/browser/ui/views/frame/browser_view.cc",
+  "ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser",
+  (src) => {
+    let out = src;
+    if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+      out = out.replace(
+        '#include "chrome/browser/ui/views/frame/browser_view.h"',
+        '#include "chrome/browser/ui/views/frame/browser_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"'
+      );
+    }
+    if (out.includes("if (zan::IsTopToolbarHiddenForBrowser(browser_)) {")) {
+      return out.replace(
+        "if (zan::IsTopToolbarHiddenForBrowser(browser_)) {",
+        "if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {"
+      );
+    }
+    return out.replace(
       "bool BrowserView::IsToolbarVisible() const {",
-      "bool BrowserView::IsToolbarVisible() const {\n  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {\n    return false;\n  }"
-    )
+      "bool BrowserView::IsToolbarVisible() const {\n  if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {\n    return false;\n  }"
+    );
+  }
 );
 
 patchFile(

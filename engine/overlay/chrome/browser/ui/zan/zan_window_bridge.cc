@@ -3,11 +3,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/no_destructor.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
@@ -17,6 +19,7 @@
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_window.h"
+#include "chrome/browser/ssl/chrome_security_state_util.h"
 #include "chrome/browser/themes/theme_service.h"
 #include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -28,7 +31,6 @@
 #include "chrome/browser/ui/views/page_info/page_info_bubble_specification.h"
 #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
-#include "components/security_state/content/content_utils.h"
 #include "components/security_state/core/security_state.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/web_contents.h"
@@ -44,6 +46,25 @@
 namespace zan {
 
 namespace {
+
+std::set<int>& LittleArcWindowIds() {
+  static base::NoDestructor<std::set<int>> ids;
+  return *ids;
+}
+
+void PruneClosedLittleArcWindows() {
+  auto& ids = LittleArcWindowIds();
+  if (ids.empty()) {
+    return;
+  }
+  std::set<int> live;
+  for (BrowserWindowInterface* bwi : GetAllBrowserWindowInterfaces()) {
+    if (bwi) {
+      live.insert(bwi->GetSessionID().id());
+    }
+  }
+  std::erase_if(ids, [&live](int id) { return !live.contains(id); });
+}
 
 std::optional<SkColor> ParseHexColor(const std::string& raw) {
   std::string s = raw;
@@ -148,7 +169,7 @@ base::DictValue GetSiteSecurityInfo(content::WebContents* wc) {
     return out;
   }
   std::unique_ptr<security_state::VisibleSecurityState> state =
-      security_state::GetVisibleSecurityState(wc);
+      chrome_security_state::GetVisibleSecurityState(wc);
   if (!state) {
     return out;
   }
@@ -235,7 +256,10 @@ std::string OpenLittleArc(Profile* profile, const std::string& raw_url) {
   if (popup->GetWindow()) {
     popup->GetWindow()->Show();
   }
-  return base::NumberToString(popup->GetSessionID().id());
+  const int id = popup->GetSessionID().id();
+  PruneClosedLittleArcWindows();
+  LittleArcWindowIds().insert(id);
+  return base::NumberToString(id);
 }
 
 bool PromoteWindowToMain(BrowserWindowInterface* current,
@@ -243,6 +267,7 @@ bool PromoteWindowToMain(BrowserWindowInterface* current,
   if (!current || !current->GetProfile()) {
     return false;
   }
+  PruneClosedLittleArcWindows();
   Profile* profile = current->GetProfile();
 
   BrowserWindowInterface* source = current;
@@ -258,6 +283,7 @@ bool PromoteWindowToMain(BrowserWindowInterface* current,
     }
   }
   if (!source || source->GetType() == BrowserWindowInterface::TYPE_NORMAL ||
+      !LittleArcWindowIds().contains(source->GetSessionID().id()) ||
       !source->GetTabStripModel()) {
     return false;
   }
@@ -285,7 +311,9 @@ bool PromoteWindowToMain(BrowserWindowInterface* current,
     return false;
   }
 
+  const int source_id = source->GetSessionID().id();
   chrome::MoveTabsToExistingWindow(source, target, {active_idx});
+  LittleArcWindowIds().erase(source_id);
   if (target->GetWindow()) {
     target->GetWindow()->Show();
     target->GetWindow()->Activate();

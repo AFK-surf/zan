@@ -119,7 +119,9 @@ base::DictValue SerializeDownloadItem(download::DownloadItem* item) {
   d.Set("receivedBytes", static_cast<double>(item->GetReceivedBytes()));
   d.Set("totalBytes", static_cast<double>(item->GetTotalBytes()));
   d.Set("paused", item->IsPaused());
-  d.Set("canOpen", item->CanOpenDownload());
+  d.Set("canOpen",
+        item->GetState() == download::DownloadItem::COMPLETE &&
+            item->CanOpenDownload());
   d.Set("startTimeMs", item->GetStartTime().InMillisecondsFSinceUnixEpoch());
   return d;
 }
