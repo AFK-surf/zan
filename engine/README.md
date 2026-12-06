@@ -1,17 +1,17 @@
 # Zan Engine
 
-Prebuilt Chromium (`//chrome`) base with a thin pure-C ABI bridge (`bridge/include/zan_engine.h`).
+Prebuilt Chromium (`//chrome`) host built from upstream `chrome` target with a minimal patch queue.
 
 ## Layout
 
-- `VERSION` — Pinned Chromium Stable version tag.
-- `gn/` — Minimal GN profiles (`common.gn`, `mac.gn`, `win.gn`) with `is_debug = false`, `symbol_level = 0`, and `proprietary_codecs = true`.
+- `VERSION` — Pinned Chromium Stable version (`159.0.8154.59`, commit `feb46ee808abee961e9321277b70b55697d3f8ad`).
+- `gn/` — Minimal GN profiles (`common.gn`, `mac.gn`, `win.gn`) merged via `scripts/gen-args.mjs` and verified with `gn gen --fail-on-unused-args`.
 - `patches/` — Ordered patch queue applied cleanly on top of upstream Chromium `src/`.
-- `bridge/include/zan_engine.h` — Pure C ABI contract shared by the engine and `shell/`.
-- `scripts/sync-engine.mjs` — Pulls the pinned prebuilt archive from R2 and verifies SHA-256.
+- `scripts/gen-args.mjs` — Merges `common.gn` + platform `.gn` into an `args.gn` file.
+- `scripts/sync-engine.mjs` — Stream-downloads the pinned host archive from R2, verifies SHA-256, and atomically switches `.engine/`.
 
-## Packaging Contract
+## Platform Build Requirements (M159)
 
-- Export only pure C ABI types across the engine boundary (no C++ STL types).
-- **macOS (`darwin-arm64`)**: Framework and internal dylibs use `@rpath`; sign all Mach-O binaries (ad-hoc or team Developer ID); split `.dSYM` into a separate archive; delete `out/` after packaging on local build machines.
-- **Windows (`win32-x64`)**: Ship `zan_engine.dll`, import library `zan_engine.dll.lib`, `ffmpeg.dll`, `icudtl.dat`, `*.pak`, `locales/`, `v8_context_snapshot.bin`, and ANGLE/D3D runtime DLLs; split `.pdb` into a separate archive.
+- **macOS (`darwin-arm64`)**: Official SDK is `27.0` (`is_official_build = false` allows newer Xcode SDKs such as `27.2` with `treat_warnings_as_errors = false`). Preserve Framework version directories, symlinks, Helper `.app` bundles, `librenderer.dylib`, and per-helper entitlements; sign inside-out; delete `out/` after packaging and verification.
+- **Windows (`win32-x64`)**: Visual Studio 2026 (`>= 18.0.0`, C++ Desktop + ATL/MFC), Windows SDK `10.0.28000.2270`, Debugging Tools `>= 10.0.26100.3323`. Set `DEPOT_TOOLS_WIN_TOOLCHAIN=0`, enable `git config --global core.longpaths true`, exclude checkout dir from Defender. Package from upstream release layout (`chrome.exe`, `chrome.dll`, `chrome_elf.dll`, `chrome_renderer.dll`, `.pak`, ICU, ANGLE).
+- **Symbols**: Step 1 PoC uses `symbol_level = 0` for fast build verification. For crash-symbolized team releases, build with `symbol_level = 1` and archive `.dSYM` / `.pdb` separately.
