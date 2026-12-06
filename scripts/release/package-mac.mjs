@@ -55,8 +55,11 @@ const requireNotarization = args.includes("--require-notarization") || process.e
 const signIdentity = process.env.ZAN_MACOS_SIGN_IDENTITY || "-";
 const signKeychain = process.env.ZAN_MACOS_KEYCHAIN || "";
 const notaryProfile = process.env.ZAN_MACOS_NOTARY_PROFILE || "";
+const provisioningProfileSrc = process.env.ZAN_MACOS_PROVISIONING_PROFILE || "";
 const isDeveloperId = signIdentity !== "-";
-const entitlementsPath = path.join(scriptDir, "entitlements-mac.plist");
+const helperEntitlementsPath = path.join(scriptDir, "entitlements-mac.plist");
+const browserEntitlementsPath = path.join(scriptDir, "entitlements-mac-browser.plist");
+const launcherEntitlementsPath = path.join(scriptDir, "entitlements-mac-launcher.plist");
 
 if (requireSigning && !isDeveloperId) {
   console.error("ERROR: --require-signing set, but ZAN_MACOS_SIGN_IDENTITY is not configured (refusing ad-hoc build).");
@@ -83,16 +86,152 @@ function writeSha256(filePath) {
   return hex;
 }
 
-function codesignTarget(targetPath, { withJitEntitlements = false, hardenedRuntime = true } = {}) {
+function codesignTarget(targetPath, { entitlements = "", withJitEntitlements = false, hardenedRuntime = true } = {}) {
+  const resolvedEntitlements = entitlements || (withJitEntitlements ? helperEntitlementsPath : "");
   const signArgs = ["--force", "--sign", signIdentity];
   if (isDeveloperId) {
     if (hardenedRuntime) signArgs.push("--options", "runtime");
     signArgs.push("--timestamp");
     if (signKeychain) signArgs.push("--keychain", signKeychain);
-    if (withJitEntitlements) signArgs.push("--entitlements", entitlementsPath);
+    if (resolvedEntitlements) signArgs.push("--entitlements", resolvedEntitlements);
   }
   signArgs.push(targetPath);
   run("codesign", signArgs);
+}
+
+function patchInfoPlistStrings(appPath) {
+  const resourcesDir = path.join(appPath, "Contents", "Resources");
+  if (!fs.existsSync(resourcesDir)) return;
+  const brandKeys = new Set([
+    "CFBundleName",
+    "CFBundleDisplayName",
+    "CFBundleGetInfoString",
+  ]);
+  for (const entry of fs.readdirSync(resourcesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.endsWith(".lproj")) continue;
+    const stringsPath = path.join(resourcesDir, entry.name, "InfoPlist.strings");
+    if (!fs.existsSync(stringsPath)) continue;
+    let parsed;
+    try {
+      const rawJson = execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", stringsPath], {
+        encoding: "utf8",
+      });
+      parsed = JSON.parse(rawJson);
+    } catch {
+      continue;
+    }
+    let changed = false;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v !== "string") continue;
+      if (brandKeys.has(k) || (k.startsWith("NS") && k.endsWith("UsageDescription"))) {
+        const next = v.replace(/\bChromium\b/g, "Zan");
+        if (next !== v) {
+          parsed[k] = next;
+          changed = true;
+        }
+      }
+    }
+    if (!changed) continue;
+    const tmpJson = `${stringsPath}.tmp.json`;
+    fs.writeFileSync(tmpJson, JSON.stringify(parsed));
+    try {
+      run("/usr/bin/plutil", ["-convert", "binary1", "-o", stringsPath, tmpJson], { stdio: "ignore" });
+      run("/usr/bin/plutil", ["-lint", stringsPath], { stdio: "ignore" });
+    } finally {
+      fs.rmSync(tmpJson, { force: true });
+    }
+  }
+}
+
+function stripUpstreamUrlSchemes(plistPath) {
+  run("python3", [
+    "-c",
+    `
+import plistlib, sys
+p = sys.argv[1]
+with open(p, "rb") as f:
+    data = plistlib.load(f)
+url_types = data.get("CFBundleURLTypes")
+if not isinstance(url_types, list):
+    sys.exit(0)
+blocked = {"chromium", "chrome"}
+next_types = []
+for item in url_types:
+    if not isinstance(item, dict) or not isinstance(item.get("CFBundleURLSchemes"), list):
+        next_types.append(item)
+        continue
+    filtered = [s for s in item["CFBundleURLSchemes"] if str(s).lower() not in blocked]
+    if filtered:
+        updated = dict(item)
+        updated["CFBundleURLSchemes"] = filtered
+        next_types.append(updated)
+data["CFBundleURLTypes"] = next_types
+with open(p, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_XML)
+`,
+    plistPath,
+  ]);
+  run("/usr/bin/plutil", ["-lint", plistPath], { stdio: "ignore" });
+}
+
+function prepareTouchIdEntitlements(appPath, stageRoot) {
+  if (!provisioningProfileSrc) {
+    console.log(
+      "Note: ZAN_MACOS_PROVISIONING_PROFILE not set; omitting restricted keychain-access-groups to keep Developer ID launch AMFI-safe.",
+    );
+    return browserEntitlementsPath;
+  }
+  if (!fs.existsSync(provisioningProfileSrc)) {
+    throw new Error(`ZAN_MACOS_PROVISIONING_PROFILE does not exist: ${provisioningProfileSrc}`);
+  }
+  const teamId = process.env.ZAN_MACOS_TEAM_ID || "";
+  if (!/^[A-Z0-9]{10}$/.test(teamId)) {
+    throw new Error(`ZAN_MACOS_PROVISIONING_PROFILE requires a 10-char ZAN_MACOS_TEAM_ID, got "${teamId}"`);
+  }
+  const decodedXml = execFileSync("security", ["cms", "-D", "-i", provisioningProfileSrc], {
+    encoding: "utf8",
+  });
+  const tmpProfileXml = path.join(stageRoot, "profile-decoded.plist");
+  fs.writeFileSync(tmpProfileXml, decodedXml);
+  const mergedPlist = path.join(stageRoot, "entitlements-mac-browser-touchid.plist");
+  const expectedAppId = `${teamId}.surf.afk.zan`;
+  const expectedGroup = `${teamId}.surf.afk.zan.webauthn`;
+
+  run("python3", [
+    "-c",
+    `
+import plistlib, sys
+profile_path, base_path, out_path, team_id, expected_app_id, expected_group = sys.argv[1:7]
+with open(profile_path, "rb") as f:
+    prof = plistlib.load(f)
+ent = prof.get("Entitlements") or {}
+allowed_app_id = ent.get("com.apple.application-identifier", "")
+allowed_groups = ent.get("keychain-access-groups") or []
+app_id_ok = allowed_app_id in (expected_app_id, f"{team_id}.*")
+group_ok = expected_group in allowed_groups or f"{team_id}.*" in allowed_groups
+if not app_id_ok or not group_ok:
+    raise SystemExit(
+        f"Provisioning profile does not authorize {expected_app_id} and {expected_group} "
+        f"(got appId={allowed_app_id!r}, groups={allowed_groups!r})"
+    )
+with open(base_path, "rb") as f:
+    merged = plistlib.load(f)
+merged["com.apple.application-identifier"] = expected_app_id
+merged["keychain-access-groups"] = [expected_group]
+with open(out_path, "wb") as f:
+    plistlib.dump(merged, f, fmt=plistlib.FMT_XML)
+`,
+    tmpProfileXml,
+    browserEntitlementsPath,
+    mergedPlist,
+    teamId,
+    expectedAppId,
+    expectedGroup,
+  ]);
+  run("/usr/bin/plutil", ["-lint", mergedPlist], { stdio: "ignore" });
+  fs.copyFileSync(provisioningProfileSrc, path.join(appPath, "Contents", "embedded.provisionprofile"));
+  console.log(`Embedded provisioning profile and enabled WebAuthn keychain-access-group ${expectedGroup}.`);
+  return mergedPlist;
 }
 
 function sleepSync(seconds) {
@@ -228,6 +367,12 @@ try {
   setPlist("CFBundleIdentifier", "surf.afk.zan");
   setPlist("CrProductDirName", "Zan");
   setPlist("CFBundleShortVersionString", version);
+  stripUpstreamUrlSchemes(plistPath);
+  patchInfoPlistStrings(appPath);
+
+  const effectiveBrowserEntitlements = isDeveloperId
+    ? prepareTouchIdEntitlements(appPath, stageRoot)
+    : browserEntitlementsPath;
 
   // 6. Sign inside-out with role-scoped entitlements (no JIT exception on launcher / crashpad / tools)
   console.log(`Signing Zan.app (${isDeveloperId ? "Developer ID" : "ad-hoc"}) ...`);
@@ -294,12 +439,27 @@ try {
 
   const chromiumBin = path.join(appPath, "Contents", "MacOS", "Chromium");
   if (fs.existsSync(chromiumBin)) {
-    codesignTarget(chromiumBin, { withJitEntitlements: true });
+    codesignTarget(chromiumBin, { entitlements: effectiveBrowserEntitlements });
   }
-  // ZanLauncher only resolves paths and execv's Chromium — no JIT or unsigned-memory entitlements.
-  codesignTarget(launcherOut, { withJitEntitlements: false });
-  codesignTarget(appPath, { withJitEntitlements: false });
+  // ZanLauncher only resolves paths and execv's Chromium — hardware TCC entitlements only, no JIT/unsigned-memory.
+  codesignTarget(launcherOut, { entitlements: launcherEntitlementsPath });
+  codesignTarget(appPath, { entitlements: launcherEntitlementsPath });
   run("codesign", ["--verify", "--deep", "--strict", appPath]);
+  if (isDeveloperId && fs.existsSync(chromiumBin)) {
+    const binEnt = execFileSync("sh", ["-c", 'codesign -d --entitlements - --xml "$1" 2>/dev/null', "--", chromiumBin], {
+      encoding: "utf8",
+    });
+    for (const reqKey of [
+      "com.apple.security.device.camera",
+      "com.apple.security.device.audio-input",
+      "com.apple.security.personal-information.location",
+      "com.apple.security.device.bluetooth",
+    ]) {
+      if (!binEnt.includes(reqKey)) {
+        throw new Error(`Signed Chromium binary is missing required entitlement ${reqKey}`);
+      }
+    }
+  }
   if (requireSigning) {
     const expectedTeam = process.env.ZAN_MACOS_TEAM_ID || "";
     if (!/^[A-Z0-9]{10}$/.test(expectedTeam)) {
