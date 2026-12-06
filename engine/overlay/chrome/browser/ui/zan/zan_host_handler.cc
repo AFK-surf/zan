@@ -7,7 +7,6 @@
 #include "base/functional/bind.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/app/chrome_command_ids.h"
-#include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -226,9 +225,9 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     Reject(request_id, "host_unavailable");
     return;
   }
-  Browser* browser = tag_->browser()->GetBrowserForMigrationOnly();
-  TabStripModel* model = tag_->browser()->GetTabStripModel();
-  if (!browser || !model) {
+  BrowserWindowInterface* browser = tag_->browser();
+  TabStripModel* model = browser->GetTabStripModel();
+  if (!model) {
     Reject(request_id, "host_unavailable");
     return;
   }
