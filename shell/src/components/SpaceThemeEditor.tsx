@@ -447,7 +447,7 @@ export function SpaceThemeEditor({
         <div className="zan-profile-section">
           <div className="zan-profile-section-head">
             <span className="zan-profile-section-label">Profile</span>
-            {onCreateProfile && !addingProfile && (
+            {hasProfileHost && onCreateProfile && !addingProfile && (
               <button
                 type="button"
                 className="zan-profile-add-btn"
@@ -457,7 +457,7 @@ export function SpaceThemeEditor({
               </button>
             )}
           </div>
-          {addingProfile && onCreateProfile ? (
+          {hasProfileHost && addingProfile && onCreateProfile ? (
             <div className="zan-profile-create-row">
               <input
                 className="zan-field"
@@ -501,7 +501,8 @@ export function SpaceThemeEditor({
             <select
               className="zan-profile-select"
               aria-label="Space profile"
-              value={profileId || "Default"}
+              disabled={!hasProfileHost}
+              value={hasProfileHost ? profileId || "Default" : profiles[0]?.id || "Default"}
               onChange={(e) => onSelectProfile(e.target.value)}
             >
               {profiles.map((p) => (
@@ -515,7 +516,7 @@ export function SpaceThemeEditor({
           <span className="zan-profile-hint">
             {hasProfileHost
               ? "Separate cookies, logins, and extensions per Profile."
-              : "Profile binding saved; full cookie isolation activates on engine v0.3+."}
+              : "Multi-profile Spaces require engine v0.3+ (current host runs a single Profile)."}
           </span>
         </div>
       )}

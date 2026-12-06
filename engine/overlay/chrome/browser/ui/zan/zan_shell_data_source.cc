@@ -338,9 +338,23 @@ std::string CleanRequestPath(const GURL& url) {
   return path;
 }
 
+scoped_refptr<base::RefCountedMemory> BuiltinShellFile(const std::string& path) {
+  if (path == "index.html") {
+    return base::MakeRefCounted<base::RefCountedString>(std::string(kBuiltinIndexHtml));
+  }
+  if (path == "style.css") {
+    return base::MakeRefCounted<base::RefCountedString>(std::string(kBuiltinStyleCss));
+  }
+  if (path == "app.js") {
+    return base::MakeRefCounted<base::RefCountedString>(std::string(kBuiltinAppJs));
+  }
+  return nullptr;
+}
+
 scoped_refptr<base::RefCountedMemory> ReadShellFileOnPool(
     base::FilePath shell_dir,
-    std::string rel_path) {
+    std::string rel_path,
+    bool fallback_to_builtin) {
   if (rel_path.empty() || rel_path.find("..") != std::string::npos ||
       rel_path.find('\\') != std::string::npos ||
       rel_path.find(':') != std::string::npos) {
@@ -348,18 +362,18 @@ scoped_refptr<base::RefCountedMemory> ReadShellFileOnPool(
   }
   base::FilePath canonical_root = base::MakeAbsoluteFilePath(shell_dir);
   if (canonical_root.empty()) {
-    return nullptr;
+    return fallback_to_builtin ? BuiltinShellFile(rel_path) : nullptr;
   }
   base::FilePath candidate = canonical_root.AppendASCII(rel_path);
   base::FilePath canonical_target = base::MakeAbsoluteFilePath(candidate);
   if (canonical_target.empty() ||
       (!canonical_root.IsParent(canonical_target) &&
        canonical_root != canonical_target)) {
-    return nullptr;
+    return fallback_to_builtin ? BuiltinShellFile(rel_path) : nullptr;
   }
   std::string contents;
   if (!base::ReadFileToString(canonical_target, &contents)) {
-    return nullptr;
+    return fallback_to_builtin ? BuiltinShellFile(rel_path) : nullptr;
   }
   return base::MakeRefCounted<base::RefCountedString>(std::move(contents));
 }
@@ -390,27 +404,13 @@ void ZanShellDataSource::StartDataRequest(
   if (!shell_dir_.empty()) {
     base::ThreadPool::PostTaskAndReplyWithResult(
         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
-        base::BindOnce(&ReadShellFileOnPool, shell_dir_, path),
+        base::BindOnce(&ReadShellFileOnPool, shell_dir_, path,
+                       /*fallback_to_builtin=*/true),
         std::move(callback));
     return;
   }
 
-  if (path == "index.html") {
-    std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
-        std::string(kBuiltinIndexHtml)));
-    return;
-  }
-  if (path == "style.css") {
-    std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
-        std::string(kBuiltinStyleCss)));
-    return;
-  }
-  if (path == "app.js") {
-    std::move(callback).Run(base::MakeRefCounted<base::RefCountedString>(
-        std::string(kBuiltinAppJs)));
-    return;
-  }
-  std::move(callback).Run(nullptr);
+  std::move(callback).Run(BuiltinShellFile(path));
 }
 
 std::string ZanShellDataSource::GetMimeType(const GURL& url) {

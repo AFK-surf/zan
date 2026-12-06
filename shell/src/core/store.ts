@@ -789,46 +789,45 @@ export function useZanShell() {
     async (name: string): Promise<ZanProfileInfo | null> => {
       const trimmed = name.trim();
       if (!trimmed) return null;
-      if (hasProfileHost && typeof bridge.createProfile === "function") {
-        try {
-          const created = await bridge.createProfile(trimmed);
-          await refreshProfiles();
-          showToast({ kind: "success", title: `Created profile "${created.name}"` });
-          return created;
-        } catch (err) {
-          showToast({ kind: "error", title: "Could not create profile", subtitle: String(err) });
-          return null;
-        }
+      if (!hasProfileHost || typeof bridge.createProfile !== "function") {
+        showToast({
+          kind: "info",
+          title: "Multi-profile requires engine v0.3+",
+          subtitle: "Current Chromium host supports a single Profile.",
+        });
+        return null;
       }
-      // Fallback when host lacks "profiles" capability (e.g. engine v0.2.2)
-      const localId = `profile-${Date.now()}`;
-      const localProfile: ZanProfileInfo = { id: localId, name: trimmed, active: false, isDefault: false };
-      setProfiles((prev) => [...prev, localProfile]);
-      showToast({
-        kind: "info",
-        title: `Saved profile "${trimmed}"`,
-        subtitle: "Cookie isolation activates with engine v0.3+",
-      });
-      return localProfile;
+      try {
+        const created = await bridge.createProfile(trimmed);
+        await refreshProfiles();
+        showToast({ kind: "success", title: `Created profile "${created.name}"` });
+        return created;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not create profile", subtitle: String(err) });
+        return null;
+      }
     },
     [hasProfileHost, bridge, refreshProfiles, showToast],
   );
 
   const switchProfile = useCallback(
-    async (profileId: string) => {
-      if (!profileId || profileId === activeProfile.id) return;
-      if (hasProfileHost && typeof bridge.switchProfile === "function") {
-        try {
-          const ok = await bridge.switchProfile(profileId);
-          if (ok) {
-            await refreshProfiles();
-          }
-        } catch {
-          // ignore
+    async (profileId: string): Promise<boolean> => {
+      if (!profileId || profileId === activeProfile.id) return true;
+      if (!hasProfileHost || typeof bridge.switchProfile !== "function") return false;
+      try {
+        const ok = await bridge.switchProfile(profileId);
+        if (ok) {
+          await refreshProfiles();
+          return true;
         }
+        showToast({ kind: "error", title: "Could not switch profile" });
+        return false;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not switch profile", subtitle: String(err) });
+        return false;
       }
     },
-    [activeProfile.id, hasProfileHost, bridge, refreshProfiles],
+    [activeProfile.id, hasProfileHost, bridge, refreshProfiles, showToast],
   );
 
   const openCmdK = useCallback(
@@ -1348,15 +1347,24 @@ export function useZanShell() {
         return;
       }
       const targetSpace = rawData.spaces.find((s) => s.id === spaceId);
-      const targetProfileId = targetSpace?.profileId || "Default";
+      const targetProfileId = targetSpace?.profileId || activeProfile.id || "Default";
       if (hasProfileHost && targetProfileId !== activeProfile.id) {
-        void switchProfile(targetProfileId);
+        void switchProfile(targetProfileId).then((ok) => {
+          // In native Chromium multi-window mode, switching profiles focuses/opens that profile's window;
+          // do NOT switch the source window to a foreign-profile Space (keeps source window cookies honest).
+          if (ok && !bridge.isNativeHost) {
+            saveSessionActiveSpaceId(spaceId);
+            setWindowSpaceId(spaceId);
+            setSidebarMode("tabs");
+          }
+        });
+        return;
       }
       saveSessionActiveSpaceId(spaceId);
       setWindowSpaceId(spaceId);
       setSidebarMode("tabs");
     },
-    [surface, rawData.spaces, hasProfileHost, activeProfile.id, switchProfile],
+    [surface, rawData.spaces, hasProfileHost, activeProfile.id, switchProfile, bridge.isNativeHost],
   );
 
   const startCreateSpace = useCallback(() => {
@@ -1370,27 +1378,35 @@ export function useZanShell() {
     (name: string, theme: SpaceTheme, profileId?: string) => {
       const trimmed = name.trim();
       if (!trimmed) return;
-      const boundProfileId = profileId || activeProfile.id || "Default";
+      const boundProfileId = hasProfileHost ? profileId || activeProfile.id || "Default" : activeProfile.id || "Default";
+      const isForeignNativeProfile =
+        bridge.isNativeHost && hasProfileHost && boundProfileId !== activeProfile.id;
       const newSpace: SpaceItem = {
         id: `space-${Date.now()}`,
         name: trimmed,
         theme,
         profileId: boundProfileId,
       };
-      saveSessionActiveSpaceId(newSpace.id);
-      setData((prev) => ({
-        ...prev,
-        spaces: [...prev.spaces, newSpace],
-        activeSpaceId: newSpace.id,
-      }));
-      if (hasProfileHost && boundProfileId !== activeProfile.id) {
+      if (isForeignNativeProfile) {
+        // Keep source window on its own profile Space; focus target profile window once confirmed.
+        setData((prev) => ({ ...prev, spaces: [...prev.spaces, newSpace] }));
         void switchProfile(boundProfileId);
+      } else {
+        saveSessionActiveSpaceId(newSpace.id);
+        setData((prev) => ({
+          ...prev,
+          spaces: [...prev.spaces, newSpace],
+          activeSpaceId: newSpace.id,
+        }));
+        if (hasProfileHost && boundProfileId !== activeProfile.id) {
+          void switchProfile(boundProfileId);
+        }
       }
       setDraftSpaceTheme(null);
       setThemePreview(null);
       setSidebarMode("tabs");
     },
-    [activeProfile.id, hasProfileHost, switchProfile, setData],
+    [activeProfile.id, hasProfileHost, bridge.isNativeHost, switchProfile, setData],
   );
 
   const cancelCreateSpace = useCallback(() => {

@@ -79,13 +79,13 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
         <div className="zan-profile-section" style={{ width: "100%", paddingTop: 0, borderTop: 0 }}>
           <div className="zan-profile-section-head">
             <span className="zan-profile-section-label">Profile</span>
-            {!addingProfile && (
+            {shell.hasProfileHost && !addingProfile && (
               <button type="button" className="zan-profile-add-btn" onClick={() => setAddingProfile(true)}>
                 + New
               </button>
             )}
           </div>
-          {addingProfile ? (
+          {shell.hasProfileHost && addingProfile ? (
             <div className="zan-profile-create-row">
               <input
                 className="zan-field"
@@ -115,7 +115,8 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
             <select
               className="zan-profile-select"
               aria-label="Profile for new Space"
-              value={selectedProfileId}
+              disabled={!shell.hasProfileHost}
+              value={shell.hasProfileHost ? selectedProfileId : shell.activeProfile.id || "Default"}
               onChange={(e) => setSelectedProfileId(e.target.value)}
             >
               {shell.profiles.map((p) => (
@@ -125,6 +126,9 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
                 </option>
               ))}
             </select>
+          )}
+          {!shell.hasProfileHost && (
+            <span className="zan-profile-hint">Multi-profile requires engine v0.3+.</span>
           )}
         </div>
 

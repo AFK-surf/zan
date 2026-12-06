@@ -98,8 +98,9 @@ export function ShellOverlays({
                 profileId={sp.profileId || "Default"}
                 hasProfileHost={shell.hasProfileHost}
                 onSelectProfile={(profileId) => {
+                  if (!shell.hasProfileHost) return;
                   shell.updateSpace(sp.id, { profileId });
-                  if (sp.id === shell.activeSpace?.id && shell.hasProfileHost) {
+                  if (sp.id === shell.activeSpace?.id) {
                     void shell.switchProfile(profileId);
                   }
                 }}

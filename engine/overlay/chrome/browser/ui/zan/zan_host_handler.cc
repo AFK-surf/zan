@@ -13,6 +13,7 @@
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_window.h"
+#include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -65,19 +66,19 @@ int ResolveAllowedCommand(const std::string& command) {
 base::DictValue SerializeProfileEntry(const ProfileAttributesEntry* entry,
                                       const base::FilePath& current_path) {
   base::DictValue dict;
-  const base::FilePath base_name = entry->GetPath().BaseName();
-  dict.Set("id", base_name.AsUTF8Unsafe());
+  const std::string id = entry->GetPath().BaseName().AsUTF8Unsafe();
+  dict.Set("id", id);
   dict.Set("name", base::UTF16ToUTF8(entry->GetName()));
   dict.Set("active", entry->GetPath() == current_path);
-  dict.Set("isDefault", base_name == base::FilePath(chrome::kInitialProfile));
+  dict.Set("isDefault", id == chrome::kInitialProfile);
   return dict;
 }
 
 base::DictValue SerializeCurrentProfile(Profile* profile) {
   base::DictValue dict;
   if (!profile) {
-    dict.Set("id", "Default");
-    dict.Set("name", "Default");
+    dict.Set("id", chrome::kInitialProfile);
+    dict.Set("name", chrome::kInitialProfile);
     dict.Set("active", true);
     dict.Set("isDefault", true);
     return dict;
@@ -90,11 +91,11 @@ base::DictValue SerializeCurrentProfile(Profile* profile) {
       return SerializeProfileEntry(entry, current_path);
     }
   }
-  const base::FilePath base_name = current_path.BaseName();
-  dict.Set("id", base_name.AsUTF8Unsafe());
-  dict.Set("name", base_name.AsUTF8Unsafe());
+  const std::string id = current_path.BaseName().AsUTF8Unsafe();
+  dict.Set("id", id);
+  dict.Set("name", id);
   dict.Set("active", true);
-  dict.Set("isDefault", base_name == base::FilePath(chrome::kInitialProfile));
+  dict.Set("isDefault", id == chrome::kInitialProfile);
   return dict;
 }
 
@@ -486,6 +487,10 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
   }
 
   if (method == "createProfile") {
+    if (!profiles::IsProfileCreationAllowed()) {
+      Reject(request_id, "profile_creation_disallowed");
+      return;
+    }
     const std::string* raw_name = params.FindString("name");
     std::string name = raw_name ? *raw_name : "";
     if (name.empty()) {
@@ -554,7 +559,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
         entry->GetPath(), /*always_create=*/false,
         base::BindOnce(
             [](base::WeakPtr<ZanHostHandler> self, int req_id,
-               Browser* switched) {
+               BrowserWindowInterface* switched) {
               if (!self) {
                 return;
               }
