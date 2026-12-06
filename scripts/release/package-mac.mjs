@@ -83,10 +83,11 @@ function writeSha256(filePath) {
   return hex;
 }
 
-function codesignTarget(targetPath, { withJitEntitlements = false } = {}) {
+function codesignTarget(targetPath, { withJitEntitlements = false, hardenedRuntime = true } = {}) {
   const signArgs = ["--force", "--sign", signIdentity];
   if (isDeveloperId) {
-    signArgs.push("--options", "runtime", "--timestamp");
+    if (hardenedRuntime) signArgs.push("--options", "runtime");
+    signArgs.push("--timestamp");
     if (signKeychain) signArgs.push("--keychain", signKeychain);
     if (withJitEntitlements) signArgs.push("--entitlements", entitlementsPath);
   }
@@ -94,10 +95,81 @@ function codesignTarget(targetPath, { withJitEntitlements = false } = {}) {
   run("codesign", signArgs);
 }
 
-function verifyTeamIdentifier(targetPath) {
-  const info = execFileSync("codesign", ["-dvv", targetPath], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  // codesign -dvv prints metadata to stderr, so capture via combined check
-  return info;
+function sleepSync(seconds) {
+  if (seconds <= 0) return;
+  execFileSync("/bin/sleep", [String(seconds)], { stdio: "ignore" });
+}
+
+function notarySubmitWithRetry(targetPath) {
+  let verdictRaw = "";
+  for (const waitSec of [0, 10, 30]) {
+    sleepSync(waitSec);
+    try {
+      verdictRaw = execFileSync(
+        "xcrun",
+        [
+          "notarytool",
+          "submit",
+          targetPath,
+          "--keychain-profile",
+          notaryProfile,
+          "--keychain",
+          signKeychain,
+          "--wait",
+          "--output-format",
+          "json",
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+      );
+      break;
+    } catch (err) {
+      const stdout = err && typeof err.stdout === "string" ? err.stdout : "";
+      if (stdout.includes('"status"')) {
+        verdictRaw = stdout;
+        break;
+      }
+      console.warn(`notarytool submit failed with no verdict for ${path.basename(targetPath)}; retrying...`);
+      verdictRaw = "";
+    }
+  }
+  console.log(`notarytool (${path.basename(targetPath)}): ${verdictRaw.trim()}`);
+  let parsed = {};
+  try {
+    parsed = JSON.parse(verdictRaw);
+  } catch {
+    // handled below
+  }
+  if (parsed.status !== "Accepted") {
+    if (parsed.id) {
+      try {
+        run("xcrun", [
+          "notarytool",
+          "log",
+          parsed.id,
+          "--keychain-profile",
+          notaryProfile,
+          "--keychain",
+          signKeychain,
+        ]);
+      } catch {
+        // best-effort log fetch
+      }
+    }
+    throw new Error(`Apple notarization failed for ${path.basename(targetPath)}: ${parsed.status || "no verdict"}`);
+  }
+}
+
+function stapleWithRetry(targetPath) {
+  for (const waitSec of [0, 10, 30, 60]) {
+    sleepSync(waitSec);
+    try {
+      run("xcrun", ["stapler", "staple", targetPath]);
+      return;
+    } catch {
+      console.warn(`stapler staple failed for ${path.basename(targetPath)}; retrying...`);
+    }
+  }
+  throw new Error(`Could not staple notarization ticket to ${path.basename(targetPath)}`);
 }
 
 // 1. Build shell/public unless --skip-build
@@ -205,6 +277,18 @@ try {
       }
     }
 
+    // Sign any standalone executables or dylibs directly inside the versioned framework dir
+    // (e.g. app_mode_loader) before sealing the framework bundle itself.
+    const fwName = path.basename(fwBundle, ".framework");
+    for (const entry of fs.readdirSync(versionDir)) {
+      if (entry === fwName) continue;
+      const full = path.join(versionDir, entry);
+      const st = fs.lstatSync(full);
+      if (st.isFile() && (entry.endsWith(".dylib") || entry.endsWith(".so") || (st.mode & 0o111) !== 0)) {
+        codesignTarget(full, { withJitEntitlements: false });
+      }
+    }
+
     codesignTarget(fwBundle, { withJitEntitlements: false });
   }
 
@@ -228,9 +312,28 @@ try {
   }
   console.log("Verified Zan.app signature (--deep --strict).");
 
+  // 7. Stage-1 notarization: notarize & staple Zan.app BEFORE building .tar.gz and .dmg
+  // so both the dragged-out Zan.app and the archive carry an offline Gatekeeper ticket.
+  const shouldNotarize = isDeveloperId && Boolean(notaryProfile) && Boolean(signKeychain);
+  if (requireNotarization && !shouldNotarize) {
+    throw new Error("Notarization required, but Developer ID / notary profile / keychain missing.");
+  }
+  if (shouldNotarize) {
+    const appZipPath = path.join(stageRoot, "Zan-notarize.zip");
+    console.log("Stage 1: submitting Zan.app for Apple notarization ...");
+    run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appPath, appZipPath]);
+    try {
+      notarySubmitWithRetry(appZipPath);
+    } finally {
+      fs.rmSync(appZipPath, { force: true });
+    }
+    stapleWithRetry(appPath);
+    run("spctl", ["--assess", "--type", "execute", "-vv", appPath]);
+  }
+
   fs.mkdirSync(outDir, { recursive: true });
 
-  // 7. Create .tar.gz archive
+  // 8. Create .tar.gz archive (contains the stapled Zan.app when notarized)
   const tarPath = path.join(outDir, `Zan-${version}-darwin-arm64.tar.gz`);
   run("tar", ["-C", stageRoot, "-czf", tarPath, "Zan.app"], {
     env: { ...process.env, COPYFILE_DISABLE: "1" },
@@ -239,7 +342,7 @@ try {
   console.log(`Packaged: ${tarPath}`);
   console.log(`SHA-256:  ${tarSha}`);
 
-  // 8. Create drag-to-Applications .dmg (and sign + notarize + staple when Developer ID configured)
+  // 9. Stage-2 DMG: package stapled Zan.app + /Applications, sign, notarize, staple, and Gatekeeper-verify
   if (!skipDmg) {
     const dmgStage = path.join(stageRoot, "dmg-root");
     fs.mkdirSync(dmgStage, { recursive: true });
@@ -257,28 +360,37 @@ try {
       "-ov",
       "-format",
       "UDZO",
+      "-imagekey",
+      "zlib-level=9",
       dmgPath,
     ]);
+    run("hdiutil", ["verify", dmgPath]);
 
     if (isDeveloperId) {
-      codesignTarget(dmgPath, { withJitEntitlements: false });
-      run("codesign", ["--verify", dmgPath]);
-      if (notaryProfile && signKeychain) {
-        console.log(`Submitting ${path.basename(dmgPath)} for Apple notarization ...`);
-        run("xcrun", [
-          "notarytool",
-          "submit",
-          dmgPath,
-          "--keychain-profile",
-          notaryProfile,
-          "--keychain",
-          signKeychain,
-          "--wait",
-        ]);
-        run("xcrun", ["stapler", "staple", dmgPath]);
-        run("xcrun", ["stapler", "validate", dmgPath]);
-      } else if (requireNotarization) {
-        throw new Error("Notarization required, but notary profile/keychain missing.");
+      codesignTarget(dmgPath, { withJitEntitlements: false, hardenedRuntime: false });
+      run("codesign", ["--verify", "--strict", "-vv", dmgPath]);
+      if (shouldNotarize) {
+        console.log(`Stage 2: submitting ${path.basename(dmgPath)} for Apple notarization ...`);
+        notarySubmitWithRetry(dmgPath);
+        stapleWithRetry(dmgPath);
+        run("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-vv", dmgPath]);
+
+        // Mount final DMG and confirm the inner Zan.app carries its offline ticket and passes Gatekeeper.
+        const verifyMount = path.join(stageRoot, "dmg-verify-mnt");
+        fs.mkdirSync(verifyMount, { recursive: true });
+        run("hdiutil", ["attach", dmgPath, "-nobrowse", "-readonly", "-mountpoint", verifyMount]);
+        try {
+          const mountedApp = path.join(verifyMount, "Zan.app");
+          run("xcrun", ["stapler", "validate", mountedApp]);
+          run("codesign", ["--verify", "--deep", "--strict", mountedApp]);
+          run("spctl", ["--assess", "--type", "execute", "-vv", mountedApp]);
+        } finally {
+          try {
+            run("hdiutil", ["detach", verifyMount, "-force"]);
+          } catch {
+            // ignore
+          }
+        }
       }
     }
 
