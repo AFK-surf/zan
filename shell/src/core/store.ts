@@ -507,14 +507,46 @@ export function useZanShell() {
   const [hostInfo, setHostInfo] = useState<ZanHostInfo | null>(null);
   const [hostError, setHostError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<ZanSnapshot | null>(null);
-  const [data, setData] = useState<PersistedShellData>(() => {
-    const loaded = loadPersistedData(bridge.isNativeHost);
+  const [rawData, setRawData] = useState<PersistedShellData>(() => loadPersistedData(bridge.isNativeHost));
+  // Per-window activeSpaceId lives strictly in sessionStorage (never written to shared localStorage)
+  // so two windows switching Spaces never overwrite each other or trigger a storage ping-pong loop.
+  const [windowSpaceId, setWindowSpaceId] = useState<string>(() => {
     const sessionSpace = loadSessionActiveSpaceId();
-    if (sessionSpace && loaded.spaces.some((s) => s.id === sessionSpace)) {
-      return { ...loaded, activeSpaceId: sessionSpace };
+    if (sessionSpace && rawData.spaces.some((s) => s.id === sessionSpace)) {
+      return sessionSpace;
     }
-    return loaded;
+    return rawData.activeSpaceId || rawData.spaces[0]?.id || "work";
   });
+  const skipNextSaveRef = useRef<boolean>(false);
+
+  const effectiveActiveSpaceId = useMemo(
+    () => (rawData.spaces.some((s) => s.id === windowSpaceId) ? windowSpaceId : rawData.spaces[0]?.id || "work"),
+    [rawData.spaces, windowSpaceId],
+  );
+
+  const data: PersistedShellData = useMemo(
+    () => (rawData.activeSpaceId === effectiveActiveSpaceId ? rawData : { ...rawData, activeSpaceId: effectiveActiveSpaceId }),
+    [rawData, effectiveActiveSpaceId],
+  );
+
+  const setData = useCallback(
+    (updater: PersistedShellData | ((prev: PersistedShellData) => PersistedShellData)) => {
+      setRawData((prevRaw) => {
+        const prevEffective =
+          prevRaw.activeSpaceId === activeSpaceIdRef.current
+            ? prevRaw
+            : { ...prevRaw, activeSpaceId: activeSpaceIdRef.current };
+        const next = typeof updater === "function" ? updater(prevEffective) : updater;
+        if (next.activeSpaceId && next.activeSpaceId !== activeSpaceIdRef.current) {
+          saveSessionActiveSpaceId(next.activeSpaceId);
+          setWindowSpaceId(next.activeSpaceId);
+        }
+        // Keep shared localStorage activeSpaceId stable so per-window Space switches never echo across windows.
+        return { ...next, activeSpaceId: prevRaw.activeSpaceId };
+      });
+    },
+    [],
+  );
 
   // Unique per-window ID so cross-WebView overlay commands target ONLY the owning shell window
   const windowIdRef = useRef<string>("");
@@ -596,23 +628,21 @@ export function useZanShell() {
     return () => mq.removeEventListener("change", listener);
   }, []);
 
-  // Persist data changes & keep multi-WebView surfaces (sidebar + floating Cmd+K overlay) in sync
+  // Persist shared data changes (skip echoing back external storage events!)
   useEffect(() => {
-    savePersistedData(data);
-  }, [data]);
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+    savePersistedData(rawData);
+  }, [rawData]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onStorage = (e: StorageEvent) => {
       if (e.key !== STORAGE_KEY) return;
-      const reloaded = loadPersistedData(bridge.isNativeHost);
-      // Preserve THIS window's own activeSpaceId across cross-window localStorage updates.
-      setData((prev) => {
-        const keepSpace = reloaded.spaces.some((s) => s.id === prev.activeSpaceId)
-          ? prev.activeSpaceId
-          : reloaded.activeSpaceId;
-        return { ...reloaded, activeSpaceId: keepSpace };
-      });
+      skipNextSaveRef.current = true;
+      setRawData(loadPersistedData(bridge.isNativeHost));
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -642,12 +672,36 @@ export function useZanShell() {
     };
   }, [surface, windowId]);
 
+  // Track pending sidebar collapse transition so stale pre-animation host snapshots
+  // cannot overwrite the requested target before Chromium finishes animating (~300-500ms).
+  const pendingCollapseRef = useRef<{ target: boolean; seq: number } | null>(null);
+  const collapseTimersRef = useRef<number[]>([]);
+
+  const applyHostSnapshot = useCallback((incoming: ZanSnapshot) => {
+    const pending = pendingCollapseRef.current;
+    if (pending) {
+      if (incoming.sidebar.collapsed === pending.target) {
+        pendingCollapseRef.current = null;
+        for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
+        collapseTimersRef.current = [];
+        setSnapshot(incoming);
+        return;
+      }
+      setSnapshot({
+        ...incoming,
+        sidebar: { ...incoming.sidebar, collapsed: pending.target },
+      });
+      return;
+    }
+    setSnapshot(incoming);
+  }, []);
+
   // Connect to Zan host (real Chromium or Mock)
   useEffect(() => {
     let alive = true;
     const unsubSnap = bridge.on("snapshot", (snap) => {
       if (!alive) return;
-      setSnapshot(snap);
+      applyHostSnapshot(snap);
     });
     const unsubOverlay = bridge.on("overlay", (req) => {
       if (!alive) return;
@@ -677,7 +731,7 @@ export function useZanShell() {
       })
       .then((snap) => {
         if (!alive || !snap) return;
-        setSnapshot(snap);
+        applyHostSnapshot(snap);
       })
       .catch((err) => {
         if (!alive) return;
@@ -687,8 +741,10 @@ export function useZanShell() {
       alive = false;
       unsubSnap();
       unsubOverlay();
+      for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
+      collapseTimersRef.current = [];
     };
-  }, [bridge]);
+  }, [bridge, applyHostSnapshot]);
 
   const hasOverlayHost = Boolean(hostInfo?.capabilities.includes("overlay"));
 
@@ -958,19 +1014,51 @@ export function useZanShell() {
 
   const setSidebarCollapsed = useCallback(
     async (collapsed: boolean) => {
+      const seq = (pendingCollapseRef.current?.seq ?? 0) + 1;
+      for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
+      collapseTimersRef.current = [];
+      pendingCollapseRef.current = { target: collapsed, seq };
+      setSnapshot((prev) => (prev ? { ...prev, sidebar: { ...prev.sidebar, collapsed } } : prev));
+
       const ok = await bridge.setSidebarCollapsed(collapsed);
-      if (ok !== false) {
-        // v0.2.2 host applies RequestCollapse asynchronously without pushing a snapshot;
-        // update immediately for responsive toggle, then reconcile with host once settled.
-        setSnapshot((prev) => (prev ? { ...prev, sidebar: { ...prev.sidebar, collapsed } } : prev));
+      if (pendingCollapseRef.current?.seq !== seq) return;
+      if (ok === false) {
+        pendingCollapseRef.current = null;
+        void bridge
+          .getSnapshot()
+          .then((fresh) => setSnapshot(fresh))
+          .catch(() => {});
+        return;
       }
+
+      // v0.2.2 host animates RequestCollapse asynchronously (~300-500ms) without pushing a snapshot;
+      // poll briefly until the host reaches the requested target, keeping the latest click authoritative.
       if (typeof window !== "undefined") {
-        window.setTimeout(() => {
-          void bridge
-            .getSnapshot()
-            .then((fresh) => setSnapshot(fresh))
-            .catch(() => {});
-        }, 180);
+        const scheduleCheck = (delayMs: number, isFinal: boolean) => {
+          const tid = window.setTimeout(() => {
+            if (pendingCollapseRef.current?.seq !== seq) return;
+            void bridge
+              .getSnapshot()
+              .then((fresh) => {
+                if (pendingCollapseRef.current?.seq !== seq) return;
+                if (fresh.sidebar.collapsed === collapsed) {
+                  pendingCollapseRef.current = null;
+                  for (const t of collapseTimersRef.current) window.clearTimeout(t);
+                  collapseTimersRef.current = [];
+                  setSnapshot(fresh);
+                } else if (isFinal) {
+                  pendingCollapseRef.current = null;
+                  setSnapshot(fresh);
+                }
+              })
+              .catch(() => {});
+          }, delayMs);
+          collapseTimersRef.current.push(tid);
+        };
+        scheduleCheck(150, false);
+        scheduleCheck(350, false);
+        scheduleCheck(650, false);
+        scheduleCheck(1050, true);
       }
     },
     [bridge],
@@ -1181,7 +1269,7 @@ export function useZanShell() {
         return;
       }
       saveSessionActiveSpaceId(spaceId);
-      setData((prev) => ({ ...prev, activeSpaceId: spaceId }));
+      setWindowSpaceId(spaceId);
       setSidebarMode("tabs");
     },
     [surface],
