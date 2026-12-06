@@ -55,7 +55,6 @@ const requireNotarization = args.includes("--require-notarization") || process.e
 const signIdentity = process.env.ZAN_MACOS_SIGN_IDENTITY || "-";
 const signKeychain = process.env.ZAN_MACOS_KEYCHAIN || "";
 const notaryProfile = process.env.ZAN_MACOS_NOTARY_PROFILE || "";
-const provisioningProfileSrc = process.env.ZAN_MACOS_PROVISIONING_PROFILE || "";
 const isDeveloperId = signIdentity !== "-";
 const helperEntitlementsPath = path.join(scriptDir, "entitlements-mac.plist");
 const browserEntitlementsPath = path.join(scriptDir, "entitlements-mac-browser.plist");
@@ -102,11 +101,8 @@ function codesignTarget(targetPath, { entitlements = "", withJitEntitlements = f
 function patchInfoPlistStrings(appPath) {
   const resourcesDir = path.join(appPath, "Contents", "Resources");
   if (!fs.existsSync(resourcesDir)) return;
-  const brandKeys = new Set([
-    "CFBundleName",
-    "CFBundleDisplayName",
-    "CFBundleGetInfoString",
-  ]);
+  // Preserve CFBundleGetInfoString ("The Chromium Authors") attribution; only update display name and TCC prompts.
+  const brandKeys = new Set(["CFBundleName", "CFBundleDisplayName"]);
   for (const entry of fs.readdirSync(resourcesDir, { withFileTypes: true })) {
     if (!entry.isDirectory() || !entry.name.endsWith(".lproj")) continue;
     const stringsPath = path.join(resourcesDir, entry.name, "InfoPlist.strings");
@@ -123,8 +119,15 @@ function patchInfoPlistStrings(appPath) {
     let changed = false;
     for (const [k, v] of Object.entries(parsed)) {
       if (typeof v !== "string") continue;
-      if (brandKeys.has(k) || (k.startsWith("NS") && k.endsWith("UsageDescription"))) {
+      if (brandKeys.has(k)) {
         const next = v.replace(/\bChromium\b/g, "Zan");
+        if (next !== v) {
+          parsed[k] = next;
+          changed = true;
+        }
+      } else if (k.startsWith("NS") && k.endsWith("UsageDescription")) {
+        // Match Chromium even with inflected suffixes (e.g. Estonian/Hungarian/Finnish Chromiumi/Chromiumin).
+        const next = v.replace(/Chromium/g, "Zan");
         if (next !== v) {
           parsed[k] = next;
           changed = true;
@@ -172,66 +175,6 @@ with open(p, "wb") as f:
     plistPath,
   ]);
   run("/usr/bin/plutil", ["-lint", plistPath], { stdio: "ignore" });
-}
-
-function prepareTouchIdEntitlements(appPath, stageRoot) {
-  if (!provisioningProfileSrc) {
-    console.log(
-      "Note: ZAN_MACOS_PROVISIONING_PROFILE not set; omitting restricted keychain-access-groups to keep Developer ID launch AMFI-safe.",
-    );
-    return browserEntitlementsPath;
-  }
-  if (!fs.existsSync(provisioningProfileSrc)) {
-    throw new Error(`ZAN_MACOS_PROVISIONING_PROFILE does not exist: ${provisioningProfileSrc}`);
-  }
-  const teamId = process.env.ZAN_MACOS_TEAM_ID || "";
-  if (!/^[A-Z0-9]{10}$/.test(teamId)) {
-    throw new Error(`ZAN_MACOS_PROVISIONING_PROFILE requires a 10-char ZAN_MACOS_TEAM_ID, got "${teamId}"`);
-  }
-  const decodedXml = execFileSync("security", ["cms", "-D", "-i", provisioningProfileSrc], {
-    encoding: "utf8",
-  });
-  const tmpProfileXml = path.join(stageRoot, "profile-decoded.plist");
-  fs.writeFileSync(tmpProfileXml, decodedXml);
-  const mergedPlist = path.join(stageRoot, "entitlements-mac-browser-touchid.plist");
-  const expectedAppId = `${teamId}.surf.afk.zan`;
-  const expectedGroup = `${teamId}.surf.afk.zan.webauthn`;
-
-  run("python3", [
-    "-c",
-    `
-import plistlib, sys
-profile_path, base_path, out_path, team_id, expected_app_id, expected_group = sys.argv[1:7]
-with open(profile_path, "rb") as f:
-    prof = plistlib.load(f)
-ent = prof.get("Entitlements") or {}
-allowed_app_id = ent.get("com.apple.application-identifier", "")
-allowed_groups = ent.get("keychain-access-groups") or []
-app_id_ok = allowed_app_id in (expected_app_id, f"{team_id}.*")
-group_ok = expected_group in allowed_groups or f"{team_id}.*" in allowed_groups
-if not app_id_ok or not group_ok:
-    raise SystemExit(
-        f"Provisioning profile does not authorize {expected_app_id} and {expected_group} "
-        f"(got appId={allowed_app_id!r}, groups={allowed_groups!r})"
-    )
-with open(base_path, "rb") as f:
-    merged = plistlib.load(f)
-merged["com.apple.application-identifier"] = expected_app_id
-merged["keychain-access-groups"] = [expected_group]
-with open(out_path, "wb") as f:
-    plistlib.dump(merged, f, fmt=plistlib.FMT_XML)
-`,
-    tmpProfileXml,
-    browserEntitlementsPath,
-    mergedPlist,
-    teamId,
-    expectedAppId,
-    expectedGroup,
-  ]);
-  run("/usr/bin/plutil", ["-lint", mergedPlist], { stdio: "ignore" });
-  fs.copyFileSync(provisioningProfileSrc, path.join(appPath, "Contents", "embedded.provisionprofile"));
-  console.log(`Embedded provisioning profile and enabled WebAuthn keychain-access-group ${expectedGroup}.`);
-  return mergedPlist;
 }
 
 function sleepSync(seconds) {
@@ -370,9 +313,6 @@ try {
   stripUpstreamUrlSchemes(plistPath);
   patchInfoPlistStrings(appPath);
 
-  const effectiveBrowserEntitlements = isDeveloperId
-    ? prepareTouchIdEntitlements(appPath, stageRoot)
-    : browserEntitlementsPath;
 
   // 6. Sign inside-out with role-scoped entitlements (no JIT exception on launcher / crashpad / tools)
   console.log(`Signing Zan.app (${isDeveloperId ? "Developer ID" : "ad-hoc"}) ...`);
@@ -439,7 +379,7 @@ try {
 
   const chromiumBin = path.join(appPath, "Contents", "MacOS", "Chromium");
   if (fs.existsSync(chromiumBin)) {
-    codesignTarget(chromiumBin, { entitlements: effectiveBrowserEntitlements });
+    codesignTarget(chromiumBin, { entitlements: browserEntitlementsPath });
   }
   // ZanLauncher only resolves paths and execv's Chromium — hardware TCC entitlements only, no JIT/unsigned-memory.
   codesignTarget(launcherOut, { entitlements: launcherEntitlementsPath });

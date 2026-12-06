@@ -104,7 +104,7 @@ Section "Install" SecMain
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationName" "${APP_NAME}"
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationDescription" "Zan Browser"
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationIcon" "$INSTDIR\chrome.exe,0"
-  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\shell\open\command" "" '"$INSTDIR\chrome.exe" --zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data" -- "%1"'
+  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\shell\open\command" "" '"$INSTDIR\chrome.exe" --zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data" --single-argument %1'
 
   WriteRegStr HKCU "${CLIENT_KEY}" "" "${APP_NAME}"
   WriteRegStr HKCU "${CLIENT_KEY}\DefaultIcon" "" "$INSTDIR\chrome.exe,0"
@@ -127,11 +127,23 @@ Section "Install" SecMain
 SectionEnd
 
 Section "Uninstall"
-  Delete "$DESKTOP\${APP_NAME}.lnk"
-  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
-  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
-  RMDir "$SMPROGRAMS\${APP_NAME}"
+  ; Only remove shared shortcuts and default-browser registry entries if this instance still owns InstallLocation.
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  StrCmp $0 "" remove_shared
+  StrCmp $0 "$INSTDIR" remove_shared skip_shared
 
+  remove_shared:
+    Delete "$DESKTOP\${APP_NAME}.lnk"
+    Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+    Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
+    RMDir "$SMPROGRAMS\${APP_NAME}"
+    DeleteRegValue HKCU "Software\RegisteredApplications" "${APP_NAME}"
+    DeleteRegKey HKCU "${CLIENT_KEY}"
+    DeleteRegKey HKCU "Software\Classes\${PROGID_HTML}"
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+
+  skip_shared:
   ; Remove ONLY files and empty subdirectories recorded in the Zan install manifest (never recursive RMDir /r)
   !ifdef UNINSTALL_MANIFEST
     !include "${UNINSTALL_MANIFEST}"
@@ -143,10 +155,4 @@ Section "Uninstall"
   Delete "$INSTDIR\${ZAN_MARKER}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
-
-  DeleteRegValue HKCU "Software\RegisteredApplications" "${APP_NAME}"
-  DeleteRegKey HKCU "${CLIENT_KEY}"
-  DeleteRegKey HKCU "Software\Classes\${PROGID_HTML}"
-  DeleteRegKey HKCU "${UNINSTALL_KEY}"
-  System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 SectionEnd
