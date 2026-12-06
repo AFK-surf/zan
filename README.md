@@ -58,6 +58,14 @@ node scripts/release/package-win.mjs --version 0.3.0
 
 Tagging `v*` or running **Actions → Release Zan** builds and publishes macOS arm64 (signed & notarized via AFK's Mac Studio `tartelet` runner when `KEYCHAIN_PASSWORD_AFK` is configured) and Windows x64 (`Zan-Setup-*.exe` + portable `.zip`) to GitHub Releases with `SHA256SUMS.txt`.
 
+## Website (`site/`)
+
+`site/` is the zero-build download page, deployed to Cloudflare Pages by `.github/workflows/pages.yml` on changes to `site/**` (or manually). Set the repo secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (and optionally the variable `CF_PAGES_PROJECT`, default `zan-browser`); without them the workflow only runs `node scripts/site/check.mjs`.
+
+- Download buttons point at `releases/latest`. To link exact assets, edit `site/downloads.json` (`version`, `macos.url`, `windows.url`); the page reads it at load time.
+- Screenshots are real renders of `shell/public`. Regenerate them with `node scripts/site/capture-shell.mjs` (needs `playwright-core`, a Chromium headless shell via `CHROME`, and `cwebp`).
+- Local preview: `npx wrangler pages dev site` or any static server rooted at `site/`.
+
 ## Rebuilding the Engine (Maintainers Only)
 
 Only needed when changing `engine/overlay/` C++ bridge code or bumping `engine/VERSION`:
