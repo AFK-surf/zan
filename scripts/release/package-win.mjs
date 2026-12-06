@@ -145,7 +145,9 @@ async function ensureWinHostCache() {
     }
 
     if (process.platform === "win32") {
-      run("tar", ["-xf", zipPath, "-C", unpackDir]);
+      // Git Bash puts GNU tar before System32; GNU tar treats "D:\..." as a remote host and cannot unzip .zip.
+      const winTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+      run(fs.existsSync(winTar) ? winTar : "tar", ["-xf", zipPath, "-C", unpackDir]);
     } else {
       run("unzip", ["-q", zipPath, "-d", unpackDir]);
     }
