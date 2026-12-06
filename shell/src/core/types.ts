@@ -4,6 +4,7 @@ import type {
   ZanCmdKScope,
   ZanHostInfo,
   ZanOverlayRequest,
+  ZanProfileInfo,
   ZanSidebarState,
   ZanSnapshot,
   ZanTab,
@@ -15,6 +16,7 @@ export type {
   ZanCmdKScope,
   ZanHostInfo,
   ZanOverlayRequest,
+  ZanProfileInfo,
   ZanSidebarState,
   ZanSnapshot,
   ZanTab,
@@ -45,6 +47,8 @@ export interface SpaceItem {
   id: string;
   name: string;
   theme: SpaceTheme;
+  /** Bound Chromium Profile ID ("Default", "Profile 1", etc.). */
+  profileId?: string;
 }
 
 export interface FolderItem {

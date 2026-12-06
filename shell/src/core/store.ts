@@ -22,6 +22,7 @@ import type {
   ZanCmdKScope,
   ZanHostInfo,
   ZanOverlayRequest,
+  ZanProfileInfo,
   ZanSnapshot,
   ZanTab,
 } from "./types";
@@ -268,9 +269,14 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
   const aurora = SPACE_THEME_PRESETS.find((p) => p.key === "aurora")?.theme || spaceThemeFromAccent("#AF52DE");
 
   const spaces: SpaceItem[] = [
-    { id: "work", name: "Work", theme: { ...sunset, intensity: 0.32 } },
-    { id: "life", name: "Life", theme: { ...mint, intensity: 0.34 } },
-    { id: "lab", name: "Lab", theme: { ...aurora, intensity: 0.38 } },
+    { id: "work", name: "Work", theme: { ...sunset, intensity: 0.32 }, profileId: "Default" },
+    {
+      id: "life",
+      name: "Life",
+      theme: { ...mint, intensity: 0.34 },
+      profileId: isNativeHost ? "Default" : "Profile 1",
+    },
+    { id: "lab", name: "Lab", theme: { ...aurora, intensity: 0.38 }, profileId: "Default" },
   ];
 
   // Real Chromium profiles start clean without fake demo history, downloads, or archived tabs.
@@ -507,6 +513,9 @@ export function useZanShell() {
   const [hostInfo, setHostInfo] = useState<ZanHostInfo | null>(null);
   const [hostError, setHostError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<ZanSnapshot | null>(null);
+  const [profiles, setProfiles] = useState<ZanProfileInfo[]>([
+    { id: "Default", name: "Default", active: true, isDefault: true },
+  ]);
   const [rawData, setRawData] = useState<PersistedShellData>(() => loadPersistedData(bridge.isNativeHost));
   // Per-window activeSpaceId lives strictly in sessionStorage (never written to shared localStorage)
   // so two windows switching Spaces never overwrite each other or trigger a storage ping-pong loop.
@@ -727,6 +736,14 @@ export function useZanShell() {
       .then((info) => {
         if (!alive) return;
         setHostInfo(info);
+        if (info.capabilities.includes("profiles") && typeof bridge.listProfiles === "function") {
+          void bridge
+            .listProfiles()
+            .then((list) => {
+              if (alive && Array.isArray(list) && list.length > 0) setProfiles(list);
+            })
+            .catch(() => {});
+        }
         return bridge.getSnapshot();
       })
       .then((snap) => {
@@ -746,7 +763,73 @@ export function useZanShell() {
     };
   }, [bridge, applyHostSnapshot]);
 
+  const showToast = useCallback((next: Omit<ToastState, "id">) => {
+    setToast({ ...next, id: Date.now() });
+  }, []);
+
   const hasOverlayHost = Boolean(hostInfo?.capabilities.includes("overlay"));
+  const hasProfileHost = Boolean(hostInfo?.capabilities.includes("profiles"));
+
+  const activeProfile: ZanProfileInfo = useMemo(() => {
+    if (snapshot?.profile) return snapshot.profile;
+    return profiles.find((p) => p.active) || profiles[0] || { id: "Default", name: "Default", active: true, isDefault: true };
+  }, [snapshot?.profile, profiles]);
+
+  const refreshProfiles = useCallback(async () => {
+    if (!hasProfileHost || typeof bridge.listProfiles !== "function") return;
+    try {
+      const list = await bridge.listProfiles();
+      if (Array.isArray(list) && list.length > 0) setProfiles(list);
+    } catch {
+      // ignore
+    }
+  }, [hasProfileHost, bridge]);
+
+  const createProfile = useCallback(
+    async (name: string): Promise<ZanProfileInfo | null> => {
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      if (hasProfileHost && typeof bridge.createProfile === "function") {
+        try {
+          const created = await bridge.createProfile(trimmed);
+          await refreshProfiles();
+          showToast({ kind: "success", title: `Created profile "${created.name}"` });
+          return created;
+        } catch (err) {
+          showToast({ kind: "error", title: "Could not create profile", subtitle: String(err) });
+          return null;
+        }
+      }
+      // Fallback when host lacks "profiles" capability (e.g. engine v0.2.2)
+      const localId = `profile-${Date.now()}`;
+      const localProfile: ZanProfileInfo = { id: localId, name: trimmed, active: false, isDefault: false };
+      setProfiles((prev) => [...prev, localProfile]);
+      showToast({
+        kind: "info",
+        title: `Saved profile "${trimmed}"`,
+        subtitle: "Cookie isolation activates with engine v0.3+",
+      });
+      return localProfile;
+    },
+    [hasProfileHost, bridge, refreshProfiles, showToast],
+  );
+
+  const switchProfile = useCallback(
+    async (profileId: string) => {
+      if (!profileId || profileId === activeProfile.id) return;
+      if (hasProfileHost && typeof bridge.switchProfile === "function") {
+        try {
+          const ok = await bridge.switchProfile(profileId);
+          if (ok) {
+            await refreshProfiles();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [activeProfile.id, hasProfileHost, bridge, refreshProfiles],
+  );
 
   const openCmdK = useCallback(
     (req?: Partial<Omit<ZanOverlayRequest, "kind">>) => {
@@ -779,10 +862,6 @@ export function useZanShell() {
     const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast, toastHovered]);
-
-  const showToast = useCallback((next: Omit<ToastState, "id">) => {
-    setToast({ ...next, id: Date.now() });
-  }, []);
 
   // Reconcile Chromium snapshot tabs with Farview metadata.
   // Stamp each tab's owning Space once when first observed so switching Spaces isolates tabs strictly.
@@ -1268,11 +1347,16 @@ export function useZanShell() {
         });
         return;
       }
+      const targetSpace = rawData.spaces.find((s) => s.id === spaceId);
+      const targetProfileId = targetSpace?.profileId || "Default";
+      if (hasProfileHost && targetProfileId !== activeProfile.id) {
+        void switchProfile(targetProfileId);
+      }
       saveSessionActiveSpaceId(spaceId);
       setWindowSpaceId(spaceId);
       setSidebarMode("tabs");
     },
-    [surface],
+    [surface, rawData.spaces, hasProfileHost, activeProfile.id, switchProfile],
   );
 
   const startCreateSpace = useCallback(() => {
@@ -1282,24 +1366,32 @@ export function useZanShell() {
     setSidebarMode("createSpace");
   }, [data.spaces.length]);
 
-  const finishCreateSpace = useCallback((name: string, theme: SpaceTheme) => {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    const newSpace: SpaceItem = {
-      id: `space-${Date.now()}`,
-      name: trimmed,
-      theme,
-    };
-    saveSessionActiveSpaceId(newSpace.id);
-    setData((prev) => ({
-      ...prev,
-      spaces: [...prev.spaces, newSpace],
-      activeSpaceId: newSpace.id,
-    }));
-    setDraftSpaceTheme(null);
-    setThemePreview(null);
-    setSidebarMode("tabs");
-  }, []);
+  const finishCreateSpace = useCallback(
+    (name: string, theme: SpaceTheme, profileId?: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const boundProfileId = profileId || activeProfile.id || "Default";
+      const newSpace: SpaceItem = {
+        id: `space-${Date.now()}`,
+        name: trimmed,
+        theme,
+        profileId: boundProfileId,
+      };
+      saveSessionActiveSpaceId(newSpace.id);
+      setData((prev) => ({
+        ...prev,
+        spaces: [...prev.spaces, newSpace],
+        activeSpaceId: newSpace.id,
+      }));
+      if (hasProfileHost && boundProfileId !== activeProfile.id) {
+        void switchProfile(boundProfileId);
+      }
+      setDraftSpaceTheme(null);
+      setThemePreview(null);
+      setSidebarMode("tabs");
+    },
+    [activeProfile.id, hasProfileHost, switchProfile, setData],
+  );
 
   const cancelCreateSpace = useCallback(() => {
     setDraftSpaceTheme(null);
@@ -1307,7 +1399,7 @@ export function useZanShell() {
     setSidebarMode("tabs");
   }, []);
 
-  const updateSpace = useCallback((spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme">>) => {
+  const updateSpace = useCallback((spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme" | "profileId">>) => {
     setData((prev) => ({
       ...prev,
       spaces: prev.spaces.map((s) => (s.id === spaceId ? { ...s, ...patch } : s)),
@@ -1658,6 +1750,12 @@ export function useZanShell() {
     isNativeHost: bridge.isNativeHost,
     surface,
     hasOverlayHost,
+    hasProfileHost,
+    profiles,
+    activeProfile,
+    createProfile,
+    switchProfile,
+    refreshProfiles,
     hostInfo,
     hostError,
     snapshot,

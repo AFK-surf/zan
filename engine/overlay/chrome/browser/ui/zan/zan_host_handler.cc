@@ -7,6 +7,12 @@
 #include "base/functional/bind.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/browser_process.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_attributes_entry.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/profiles/profile_window.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -15,6 +21,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/common/chrome_constants.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/version_info/version_info.h"
@@ -53,6 +60,56 @@ int ResolveAllowedCommand(const std::string& command) {
   if (command == "openSettings") return IDC_OPTIONS;
   if (command == "find") return IDC_FIND;
   return 0;
+}
+
+base::DictValue SerializeProfileEntry(const ProfileAttributesEntry* entry,
+                                      const base::FilePath& current_path) {
+  base::DictValue dict;
+  const base::FilePath base_name = entry->GetPath().BaseName();
+  dict.Set("id", base_name.AsUTF8Unsafe());
+  dict.Set("name", base::UTF16ToUTF8(entry->GetName()));
+  dict.Set("active", entry->GetPath() == current_path);
+  dict.Set("isDefault", base_name == base::FilePath(chrome::kInitialProfile));
+  return dict;
+}
+
+base::DictValue SerializeCurrentProfile(Profile* profile) {
+  base::DictValue dict;
+  if (!profile) {
+    dict.Set("id", "Default");
+    dict.Set("name", "Default");
+    dict.Set("active", true);
+    dict.Set("isDefault", true);
+    return dict;
+  }
+  const base::FilePath current_path = profile->GetPath();
+  if (ProfileManager* pm = g_browser_process ? g_browser_process->profile_manager() : nullptr) {
+    ProfileAttributesEntry* entry =
+        pm->GetProfileAttributesStorage().GetProfileAttributesWithPath(current_path);
+    if (entry) {
+      return SerializeProfileEntry(entry, current_path);
+    }
+  }
+  const base::FilePath base_name = current_path.BaseName();
+  dict.Set("id", base_name.AsUTF8Unsafe());
+  dict.Set("name", base_name.AsUTF8Unsafe());
+  dict.Set("active", true);
+  dict.Set("isDefault", base_name == base::FilePath(chrome::kInitialProfile));
+  return dict;
+}
+
+ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm,
+                                             const std::string& id) {
+  if (!pm || id.empty()) {
+    return nullptr;
+  }
+  for (ProfileAttributesEntry* entry :
+       pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+    if (entry && entry->GetPath().BaseName().AsUTF8Unsafe() == id) {
+      return entry;
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -150,6 +207,10 @@ std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
 base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue snap;
   snap.Set("revision", static_cast<int>(++revision_));
+  snap.Set("profile",
+           SerializeCurrentProfile(tag_ && tag_->browser()
+                                       ? tag_->browser()->GetProfile()
+                                       : nullptr));
 
   base::DictValue sidebar;
   if (tag_ && tag_->state_controller()) {
@@ -239,7 +300,8 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     info.Set("shellDir", GetShellDir().AsUTF8Unsafe());
     base::ListValue caps;
     for (const char* cap :
-         {"tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"}) {
+         {"tabs", "split", "pin", "navigate", "commands", "sidebar", "reload",
+          "profiles"}) {
       caps.Append(cap);
     }
     info.Set("capabilities", std::move(caps));
@@ -398,6 +460,107 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     Resolve(request_id, base::Value(true));
     web_ui()->GetWebContents()->GetController().Reload(
         content::ReloadType::BYPASSING_CACHE, false);
+    return;
+  }
+
+  if (method == "listProfiles") {
+    ProfileManager* pm =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    base::ListValue list;
+    const base::FilePath current_path =
+        browser->GetProfile() ? browser->GetProfile()->GetPath()
+                              : base::FilePath();
+    if (pm) {
+      for (ProfileAttributesEntry* entry :
+           pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+        if (!entry || entry->IsOmitted()) {
+          continue;
+        }
+        list.Append(SerializeProfileEntry(entry, current_path));
+      }
+    } else {
+      list.Append(SerializeCurrentProfile(browser->GetProfile()));
+    }
+    Resolve(request_id, base::Value(std::move(list)));
+    return;
+  }
+
+  if (method == "createProfile") {
+    const std::string* raw_name = params.FindString("name");
+    std::string name = raw_name ? *raw_name : "";
+    if (name.empty()) {
+      Reject(request_id, "missing_profile_name");
+      return;
+    }
+    if (!g_browser_process || !g_browser_process->profile_manager()) {
+      Reject(request_id, "profile_manager_unavailable");
+      return;
+    }
+    ProfileManager::CreateMultiProfileAsync(
+        base::UTF8ToUTF16(name), /*icon_index=*/0, /*is_hidden=*/false,
+        base::BindOnce(
+            [](base::WeakPtr<ZanHostHandler> self, int req_id,
+               Profile* created) {
+              if (!self) {
+                return;
+              }
+              if (!created) {
+                self->Reject(req_id, "create_profile_failed");
+                return;
+              }
+              base::DictValue info = SerializeCurrentProfile(created);
+              info.Set("active", false);
+              self->Resolve(req_id, base::Value(std::move(info)));
+            },
+            weak_factory_.GetWeakPtr(), request_id));
+    return;
+  }
+
+  if (method == "renameProfile") {
+    const std::string* id = params.FindString("id");
+    const std::string* name = params.FindString("name");
+    if (!id || !name || name->empty()) {
+      Reject(request_id, "invalid_profile_rename");
+      return;
+    }
+    ProfileManager* pm =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    ProfileAttributesEntry* entry = FindProfileEntryById(pm, *id);
+    if (!entry) {
+      Reject(request_id, "profile_not_found");
+      return;
+    }
+    entry->SetLocalProfileName(base::UTF8ToUTF16(*name),
+                               /*is_default_name=*/false);
+    PushSnapshot();
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "switchProfile") {
+    const std::string* id = params.FindString("id");
+    if (!id || id->empty()) {
+      Reject(request_id, "missing_profile_id");
+      return;
+    }
+    ProfileManager* pm =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    ProfileAttributesEntry* entry = FindProfileEntryById(pm, *id);
+    if (!entry) {
+      Reject(request_id, "profile_not_found");
+      return;
+    }
+    profiles::SwitchToProfile(
+        entry->GetPath(), /*always_create=*/false,
+        base::BindOnce(
+            [](base::WeakPtr<ZanHostHandler> self, int req_id,
+               Browser* switched) {
+              if (!self) {
+                return;
+              }
+              self->Resolve(req_id, base::Value(switched != nullptr));
+            },
+            weak_factory_.GetWeakPtr(), request_id));
     return;
   }
 

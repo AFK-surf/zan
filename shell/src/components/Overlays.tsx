@@ -94,6 +94,16 @@ export function ShellOverlays({
               <SpaceThemeEditor
                 theme={shell.themePreview?.spaceId === sp.id ? shell.themePreview.theme : sp.theme}
                 spaceName={sp.name}
+                profiles={shell.profiles}
+                profileId={sp.profileId || "Default"}
+                hasProfileHost={shell.hasProfileHost}
+                onSelectProfile={(profileId) => {
+                  shell.updateSpace(sp.id, { profileId });
+                  if (sp.id === shell.activeSpace?.id && shell.hasProfileHost) {
+                    void shell.switchProfile(profileId);
+                  }
+                }}
+                onCreateProfile={shell.createProfile}
                 onRename={(name) => shell.updateSpace(sp.id, { name })}
                 onPreview={(theme) => shell.setThemePreview({ spaceId: sp.id, theme })}
                 onCommit={(theme) => shell.updateSpace(sp.id, { theme })}

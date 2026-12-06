@@ -413,4 +413,28 @@ describe("MockZanBridge contract parity with host-api.d.ts", () => {
     expect(migratedReal.history.length).toBe(1);
     expect(migratedReal.history[0]?.url).toBe("https://developer.mozilla.org/en-US/docs/Web/CSS/grid");
   });
+
+  it("supports multi-profile listing, creation, renaming, and isolated per-profile tab switching in MockZanBridge", async () => {
+    const bridge = getZanBridge();
+    const info = await bridge.connect();
+    expect(info.capabilities).toContain("profiles");
+
+    const initialProfiles = await bridge.listProfiles!();
+    expect(initialProfiles.length).toBeGreaterThanOrEqual(2);
+    expect(initialProfiles.find((p) => p.active)?.id).toBe("Default");
+
+    const workSnap = await bridge.getSnapshot();
+    expect(workSnap.profile?.id).toBe("Default");
+
+    await bridge.switchProfile!("Profile 1");
+    const personalSnap = await bridge.getSnapshot();
+    expect(personalSnap.profile?.id).toBe("Profile 1");
+    expect(personalSnap.tabs.every((t) => !workSnap.tabs.some((w) => w.id === t.id))).toBe(true);
+
+    const created = await bridge.createProfile!("Client A");
+    expect(created.name).toBe("Client A");
+    await bridge.renameProfile!(created.id, "Client Alpha");
+    const after = await bridge.listProfiles!();
+    expect(after.find((p) => p.id === created.id)?.name).toBe("Client Alpha");
+  });
 });

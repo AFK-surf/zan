@@ -80,6 +80,10 @@ constexpr char kHostApiJs[] = R"JS(
     executeCommand: (command) => invoke('executeCommand', { command }),
     setSidebarCollapsed: (collapsed) => invoke('setSidebarCollapsed', { collapsed }),
     reloadShell: () => invoke('reloadShell'),
+    listProfiles: () => invoke('listProfiles'),
+    createProfile: (name) => invoke('createProfile', { name }),
+    renameProfile: (id, name) => invoke('renameProfile', { id, name }),
+    switchProfile: (id) => invoke('switchProfile', { id }),
   });
 })();
 )JS";

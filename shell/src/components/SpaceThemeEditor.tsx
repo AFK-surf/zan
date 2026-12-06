@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from "react";
-import type { SpaceTheme, SpaceThemeMode } from "../core/types";
+import type { SpaceTheme, SpaceThemeMode, ZanProfileInfo } from "../core/types";
 import {
   clamp01,
   SPACE_THEME_MAX_POINTS,
@@ -14,6 +14,11 @@ interface SpaceThemeEditorProps {
   theme: SpaceTheme;
   spaceName?: string;
   onRename?: (name: string) => void;
+  profiles?: ZanProfileInfo[];
+  profileId?: string;
+  hasProfileHost?: boolean;
+  onSelectProfile?: (profileId: string) => void;
+  onCreateProfile?: (name: string) => Promise<ZanProfileInfo | null>;
   onPreview: (theme: SpaceTheme) => void;
   onCommit: (theme: SpaceTheme) => void;
   onClose?: () => void;
@@ -26,6 +31,11 @@ export function SpaceThemeEditor({
   theme,
   spaceName,
   onRename,
+  profiles,
+  profileId,
+  hasProfileHost,
+  onSelectProfile,
+  onCreateProfile,
   onPreview,
   onCommit,
   onClose,
@@ -34,6 +44,8 @@ export function SpaceThemeEditor({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [page, setPage] = useState(0);
   const [nameDraft, setNameDraft] = useState(spaceName || "");
+  const [addingProfile, setAddingProfile] = useState(false);
+  const [newProfileName, setNewProfileName] = useState("");
   const canvasRef = useRef<HTMLDivElement>(null);
   const dialRef = useRef<HTMLDivElement>(null);
 
@@ -430,6 +442,83 @@ export function SpaceThemeEditor({
           </div>
         </div>
       </div>
+
+      {!embedded && profiles && profiles.length > 0 && onSelectProfile && (
+        <div className="zan-profile-section">
+          <div className="zan-profile-section-head">
+            <span className="zan-profile-section-label">Profile</span>
+            {onCreateProfile && !addingProfile && (
+              <button
+                type="button"
+                className="zan-profile-add-btn"
+                onClick={() => setAddingProfile(true)}
+              >
+                + New
+              </button>
+            )}
+          </div>
+          {addingProfile && onCreateProfile ? (
+            <div className="zan-profile-create-row">
+              <input
+                className="zan-field"
+                autoFocus
+                value={newProfileName}
+                placeholder="Profile name (e.g. Work)"
+                aria-label="New profile name"
+                onChange={(e) => setNewProfileName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && newProfileName.trim()) {
+                    e.preventDefault();
+                    void onCreateProfile(newProfileName.trim()).then((created) => {
+                      if (created) onSelectProfile(created.id);
+                      setNewProfileName("");
+                      setAddingProfile(false);
+                    });
+                  } else if (e.key === "Escape") {
+                    setAddingProfile(false);
+                    setNewProfileName("");
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="zan-btn-primary"
+                style={{ width: "auto", height: 32, padding: "0 10px" }}
+                disabled={!newProfileName.trim()}
+                onClick={() => {
+                  if (!newProfileName.trim()) return;
+                  void onCreateProfile(newProfileName.trim()).then((created) => {
+                    if (created) onSelectProfile(created.id);
+                    setNewProfileName("");
+                    setAddingProfile(false);
+                  });
+                }}
+              >
+                Add
+              </button>
+            </div>
+          ) : (
+            <select
+              className="zan-profile-select"
+              aria-label="Space profile"
+              value={profileId || "Default"}
+              onChange={(e) => onSelectProfile(e.target.value)}
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                  {p.isDefault ? " (Default)" : ""}
+                </option>
+              ))}
+            </select>
+          )}
+          <span className="zan-profile-hint">
+            {hasProfileHost
+              ? "Separate cookies, logins, and extensions per Profile."
+              : "Profile binding saved; full cookie isolation activates on engine v0.3+."}
+          </span>
+        </div>
+      )}
     </div>
   );
 

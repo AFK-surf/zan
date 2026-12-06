@@ -767,12 +767,17 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               <button
                 type="button"
                 className="zan-space-name-pill"
-                title="Customize Space theme"
+                title={`Customize ${shell.activeSpace?.name || "Space"} (Profile: ${shell.activeProfile.name})`}
                 onClick={() =>
                   shell.activeSpace && shell.setOverlay({ kind: "spaceTheme", spaceId: shell.activeSpace.id })
                 }
               >
                 <span className="zan-space-name-text">{shell.activeSpace?.name || "Work"}</span>
+                {!shell.activeProfile.isDefault && (
+                  <span className="zan-space-profile-tag" title={`Profile: ${shell.activeProfile.name}`}>
+                    {shell.activeProfile.name}
+                  </span>
+                )}
               </button>
 
               {dotsWidth > 0 && (

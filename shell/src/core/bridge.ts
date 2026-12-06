@@ -3,6 +3,7 @@ import type {
   ZanAllowedCommand,
   ZanHostInfo,
   ZanOverlayRequest,
+  ZanProfileInfo,
   ZanSnapshot,
   ZanTab,
 } from "../../host-api";
@@ -85,21 +86,80 @@ const DEMO_TABS: ZanTab[] = [
   },
 ];
 
+const PERSONAL_DEMO_TABS: ZanTab[] = [
+  {
+    id: 301,
+    index: 0,
+    title: "Personal Calendar",
+    url: "https://calendar.example.com",
+    pinned: true,
+    active: true,
+    loading: false,
+    splitId: null,
+  },
+  {
+    id: 302,
+    index: 1,
+    title: "Weekend Reading List",
+    url: "https://books.example.com/reading",
+    pinned: false,
+    active: false,
+    loading: false,
+    splitId: null,
+  },
+];
+
 function createMockZanBridge(): ZanBridge {
   let revision = 1;
-  let nextTabId = 200;
+  let nextTabId = 400;
+  let nextProfileSeq = 2;
   let collapsed = false;
   let width = 240;
-  let tabs: ZanTab[] = DEMO_TABS.map((t) => ({ ...t }));
+  let activeProfileId = "Default";
+  let profiles: ZanProfileInfo[] = [
+    { id: "Default", name: "Work", active: true, isDefault: true },
+    { id: "Profile 1", name: "Personal", active: false, isDefault: false },
+  ];
+  const tabsByProfile: Record<string, ZanTab[]> = {
+    Default: DEMO_TABS.map((t) => ({ ...t })),
+    "Profile 1": PERSONAL_DEMO_TABS.map((t) => ({ ...t })),
+  };
+  const getActiveTabs = (): ZanTab[] => {
+    if (!tabsByProfile[activeProfileId]) {
+      tabsByProfile[activeProfileId] = [
+        {
+          id: nextTabId++,
+          index: 0,
+          title: "New Tab",
+          url: "chrome://newtab/",
+          pinned: false,
+          active: true,
+          loading: false,
+          splitId: null,
+        },
+      ];
+    }
+    return tabsByProfile[activeProfileId];
+  };
+  const setActiveTabs = (next: ZanTab[]) => {
+    tabsByProfile[activeProfileId] = next;
+  };
   const listeners = new Set<(snap: ZanSnapshot) => void>();
   const overlayListeners = new Set<(req: ZanOverlayRequest | null) => void>();
   const anyListeners = new Set<(ev: { type: string; payload: unknown }) => void>();
 
+  const getCurrentProfile = (): ZanProfileInfo => {
+    const found = profiles.find((p) => p.id === activeProfileId) || profiles[0];
+    return { ...found, active: true };
+  };
+
   const getSnapshotNow = (): ZanSnapshot => {
+    const tabs = getActiveTabs();
     const active = tabs.find((t) => t.active) || tabs[0];
     return {
       revision,
       activeTabId: active ? active.id : -1,
+      profile: getCurrentProfile(),
       sidebar: {
         collapsed,
         width,
@@ -124,7 +184,7 @@ function createMockZanBridge(): ZanBridge {
         hostProtocol: 1,
         chromiumVersion: "159.0.8154.59",
         shellDir: "preview-mock",
-        capabilities: ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"],
+        capabilities: ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles"],
       };
     },
     async getSnapshot(): Promise<ZanSnapshot> {
@@ -155,8 +215,9 @@ function createMockZanBridge(): ZanBridge {
       return () => anyListeners.delete(fn);
     },
     async activateTab(id: number): Promise<boolean> {
+      const tabs = getActiveTabs();
       if (!tabs.some((t) => t.id === id)) return false;
-      tabs = tabs.map((t) => ({ ...t, active: t.id === id }));
+      setActiveTabs(tabs.map((t) => ({ ...t, active: t.id === id })));
       emit();
       return true;
     },
@@ -164,10 +225,10 @@ function createMockZanBridge(): ZanBridge {
       const resolved = url ? resolveNavigationInput(url) : "chrome://newtab/";
       const { host } = shellUrlParts(resolved);
       const id = nextTabId++;
-      tabs = tabs.map((t) => ({ ...t, active: false }));
-      tabs.push({
+      const next = getActiveTabs().map((t) => ({ ...t, active: false }));
+      next.push({
         id,
-        index: tabs.length,
+        index: next.length,
         title: resolved === "chrome://newtab/" ? "New Tab" : host || resolved,
         url: resolved,
         pinned: false,
@@ -175,10 +236,12 @@ function createMockZanBridge(): ZanBridge {
         loading: false,
         splitId: null,
       });
+      setActiveTabs(next);
       emit();
       return true;
     },
     async closeTab(id: number): Promise<boolean> {
+      let tabs = [...getActiveTabs()];
       const idx = tabs.findIndex((t) => t.id === id);
       if (idx < 0) return false;
       const wasActive = tabs[idx].active;
@@ -202,29 +265,33 @@ function createMockZanBridge(): ZanBridge {
         const nextIdx = Math.min(idx, tabs.length - 1);
         tabs[nextIdx] = { ...tabs[nextIdx], active: true };
       }
+      setActiveTabs(tabs);
       emit();
       return true;
     },
     async moveTab(id: number, toIndex: number): Promise<boolean> {
+      const tabs = [...getActiveTabs()];
       const from = tabs.findIndex((t) => t.id === id);
       if (from < 0) return false;
       const clamped = Math.max(0, Math.min(tabs.length - 1, toIndex));
       const [item] = tabs.splice(from, 1);
       tabs.splice(clamped, 0, item);
+      setActiveTabs(tabs);
       emit();
       return true;
     },
     async setTabPinned(id: number, pinned: boolean): Promise<boolean> {
-      tabs = tabs.map((t) => (t.id === id ? { ...t, pinned } : t));
+      setActiveTabs(getActiveTabs().map((t) => (t.id === id ? { ...t, pinned } : t)));
       emit();
       return true;
     },
     async toggleSplit(id: number): Promise<boolean> {
+      const tabs = [...getActiveTabs()];
       const target = tabs.find((t) => t.id === id);
       if (!target) return false;
       if (target.splitId) {
         const sid = target.splitId;
-        tabs = tabs.map((t) => (t.splitId === sid ? { ...t, splitId: null } : t));
+        setActiveTabs(tabs.map((t) => (t.splitId === sid ? { ...t, splitId: null } : t)));
         emit();
         return true;
       }
@@ -246,22 +313,27 @@ function createMockZanBridge(): ZanBridge {
       }
       const sid = `split-${Date.now()}`;
       const partnerId = partner.id;
-      tabs = tabs.map((t) => ({
-        ...t,
-        splitId: t.id === active.id || t.id === partnerId ? sid : null,
-      }));
+      setActiveTabs(
+        tabs.map((t) => ({
+          ...t,
+          splitId: t.id === active.id || t.id === partnerId ? sid : null,
+        })),
+      );
       emit();
       return true;
     },
     async navigate(url: string, id?: number): Promise<boolean> {
       const resolved = resolveNavigationInput(url);
       const { host } = shellUrlParts(resolved);
+      const tabs = getActiveTabs();
       const targetId = id ?? tabs.find((t) => t.active)?.id;
       if (targetId === undefined) return false;
-      tabs = tabs.map((t) =>
-        t.id === targetId
-          ? { ...t, url: resolved, title: host || resolved, loading: false }
-          : t,
+      setActiveTabs(
+        tabs.map((t) =>
+          t.id === targetId
+            ? { ...t, url: resolved, title: host || resolved, loading: false }
+            : t,
+        ),
       );
       emit();
       return true;
@@ -269,16 +341,16 @@ function createMockZanBridge(): ZanBridge {
     async executeCommand(command: ZanAllowedCommand): Promise<boolean> {
       if (command === "newTab") return api.createTab();
       if (command === "closeTab") {
-        const active = tabs.find((t) => t.active);
+        const active = getActiveTabs().find((t) => t.active);
         return active ? api.closeTab(active.id) : false;
       }
       if (command === "reload") {
-        const active = tabs.find((t) => t.active);
+        const active = getActiveTabs().find((t) => t.active);
         if (active) {
-          tabs = tabs.map((t) => (t.id === active.id ? { ...t, loading: true } : t));
+          setActiveTabs(getActiveTabs().map((t) => (t.id === active.id ? { ...t, loading: true } : t)));
           emit();
           setTimeout(() => {
-            tabs = tabs.map((t) => (t.id === active.id ? { ...t, loading: false } : t));
+            setActiveTabs(getActiveTabs().map((t) => (t.id === active.id ? { ...t, loading: false } : t)));
             emit();
           }, 450);
         }
@@ -293,6 +365,42 @@ function createMockZanBridge(): ZanBridge {
     },
     async reloadShell(): Promise<boolean> {
       if (typeof window !== "undefined") window.location.reload();
+      return true;
+    },
+    async listProfiles(): Promise<ZanProfileInfo[]> {
+      return profiles.map((p) => ({ ...p, active: p.id === activeProfileId }));
+    },
+    async createProfile(name: string): Promise<ZanProfileInfo> {
+      const trimmed = name.trim() || `Profile ${nextProfileSeq}`;
+      const id = `Profile ${nextProfileSeq++}`;
+      const created: ZanProfileInfo = { id, name: trimmed, active: false, isDefault: false };
+      profiles = [...profiles, created];
+      tabsByProfile[id] = [
+        {
+          id: nextTabId++,
+          index: 0,
+          title: `${trimmed} — New Tab`,
+          url: "chrome://newtab/",
+          pinned: false,
+          active: true,
+          loading: false,
+          splitId: null,
+        },
+      ];
+      return created;
+    },
+    async renameProfile(id: string, name: string): Promise<boolean> {
+      const trimmed = name.trim();
+      if (!trimmed || !profiles.some((p) => p.id === id)) return false;
+      profiles = profiles.map((p) => (p.id === id ? { ...p, name: trimmed } : p));
+      emit();
+      return true;
+    },
+    async switchProfile(id: string): Promise<boolean> {
+      if (!profiles.some((p) => p.id === id)) return false;
+      activeProfileId = id;
+      profiles = profiles.map((p) => ({ ...p, active: p.id === id }));
+      emit();
       return true;
     },
   };
@@ -332,6 +440,22 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
         : raw.invoke<boolean>("openOverlay", req as unknown as Record<string, unknown>),
     closeOverlay: () =>
       typeof raw.closeOverlay === "function" ? raw.closeOverlay() : raw.invoke<boolean>("closeOverlay"),
+    listProfiles: () =>
+      typeof raw.listProfiles === "function"
+        ? raw.listProfiles()
+        : raw.invoke<ZanProfileInfo[]>("listProfiles"),
+    createProfile: (name: string) =>
+      typeof raw.createProfile === "function"
+        ? raw.createProfile(name)
+        : raw.invoke<ZanProfileInfo>("createProfile", { name }),
+    renameProfile: (id: string, name: string) =>
+      typeof raw.renameProfile === "function"
+        ? raw.renameProfile(id, name)
+        : raw.invoke<boolean>("renameProfile", { id, name }),
+    switchProfile: (id: string) =>
+      typeof raw.switchProfile === "function"
+        ? raw.switchProfile(id)
+        : raw.invoke<boolean>("switchProfile", { id }),
   };
 }
 
