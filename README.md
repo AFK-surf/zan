@@ -48,8 +48,8 @@ Build standalone double-clickable installers directly from the pinned R2 Chromiu
 
 ```bash
 # macOS arm64 (Zan.app + drag-to-Applications .dmg + .tar.gz + SHA-256)
-# Optional AFK Developer ID signing & notarization:
-#   KEYCHAIN_PASSWORD_AFK=... bash scripts/release/configure-afk-signing.sh
+# Optional AFK Developer ID signing & notarization (source so ZAN_MACOS_* exports reach package-mac.mjs):
+#   KEYCHAIN_PASSWORD_AFK=... source scripts/release/configure-afk-signing.sh
 node scripts/release/package-mac.mjs --version 0.3.0
 
 # Windows x64 (one-click NSIS Zan-Setup-<ver>-win32-x64.exe + portable .zip + SHA-256)

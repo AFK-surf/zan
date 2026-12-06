@@ -4,11 +4,13 @@
  *
  * Uses the pinned prebuilt Chromium M159 host from engine-manifest.json (zero Chromium compilation),
  * embeds shell/public into Zan.app/Contents/Resources/zan-shell, compiles a native arm64 Mach-O
- * ZanLauncher that injects --zan-shell-dir, signs inside-out (AFK Developer ID when configured,
- * ad-hoc otherwise), optionally notarizes & staples the DMG, and emits SHA-256 checksums.
+ * ZanLauncher that injects --zan-shell-dir and --user-data-dir (dedicated Zan profile root),
+ * signs inside-out with scoped entitlements (AFK Developer ID when configured, ad-hoc otherwise),
+ * notarizes & staples the DMG when configured, and verifies TeamIdentifier when --require-signing is set.
  *
  * Usage:
- *   node scripts/release/package-mac.mjs [--version 0.3.0] [--out-dir dist/mac] [--skip-build]
+ *   node scripts/release/package-mac.mjs [--version 0.3.0] [--out-dir dist/darwin-arm64] [--skip-build]
+ *     [--require-signing] [--require-notarization]
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -22,6 +24,7 @@ if (process.platform !== "darwin") {
   process.exit(1);
 }
 
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
 const shellDir = path.join(rootDir, "shell");
@@ -37,16 +40,32 @@ function readFlag(name, fallback = "") {
   return prefixed ? prefixed.slice(name.length + 1) : fallback;
 }
 
-const version = (readFlag("--version", shellPkg.version || "0.3.0") || "0.3.0").replace(/^v/, "");
+const rawVersion = (readFlag("--version", process.env.ZAN_VERSION || shellPkg.version || "0.3.0") || "0.3.0").replace(/^v/, "");
+if (!SEMVER_RE.test(rawVersion)) {
+  console.error(`Invalid version format "${rawVersion}" (expected semver like 0.3.0 or 0.3.0-rc.1)`);
+  process.exit(1);
+}
+const version = rawVersion;
 const outDir = path.resolve(rootDir, readFlag("--out-dir", "dist/darwin-arm64"));
 const skipBuild = args.includes("--skip-build");
 const skipDmg = args.includes("--skip-dmg");
+const requireSigning = args.includes("--require-signing") || process.env.ZAN_REQUIRE_SIGNING === "1";
+const requireNotarization = args.includes("--require-notarization") || process.env.ZAN_REQUIRE_NOTARIZATION === "1";
 
 const signIdentity = process.env.ZAN_MACOS_SIGN_IDENTITY || "-";
 const signKeychain = process.env.ZAN_MACOS_KEYCHAIN || "";
 const notaryProfile = process.env.ZAN_MACOS_NOTARY_PROFILE || "";
 const isDeveloperId = signIdentity !== "-";
 const entitlementsPath = path.join(scriptDir, "entitlements-mac.plist");
+
+if (requireSigning && !isDeveloperId) {
+  console.error("ERROR: --require-signing set, but ZAN_MACOS_SIGN_IDENTITY is not configured (refusing ad-hoc build).");
+  process.exit(1);
+}
+if (requireNotarization && (!isDeveloperId || !notaryProfile || !signKeychain)) {
+  console.error("ERROR: --require-notarization set, but Developer ID / notary profile / keychain are not configured.");
+  process.exit(1);
+}
 
 function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
@@ -64,15 +83,21 @@ function writeSha256(filePath) {
   return hex;
 }
 
-function codesignTarget(targetPath, { withEntitlements = false } = {}) {
+function codesignTarget(targetPath, { withJitEntitlements = false } = {}) {
   const signArgs = ["--force", "--sign", signIdentity];
   if (isDeveloperId) {
     signArgs.push("--options", "runtime", "--timestamp");
     if (signKeychain) signArgs.push("--keychain", signKeychain);
-    if (withEntitlements) signArgs.push("--entitlements", entitlementsPath);
+    if (withJitEntitlements) signArgs.push("--entitlements", entitlementsPath);
   }
   signArgs.push(targetPath);
   run("codesign", signArgs);
+}
+
+function verifyTeamIdentifier(targetPath) {
+  const info = execFileSync("codesign", ["-dvv", targetPath], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  // codesign -dvv prints metadata to stderr, so capture via combined check
+  return info;
 }
 
 // 1. Build shell/public unless --skip-build
@@ -109,14 +134,14 @@ try {
   fs.mkdirSync(bundledShellDir, { recursive: true });
   run("ditto", [shellPublicDir, bundledShellDir]);
 
-  // 4. Compile native arm64 Mach-O ZanLauncher that injects --zan-shell-dir
+  // 4. Compile native arm64 Mach-O ZanLauncher (injects --zan-shell-dir & dedicated --user-data-dir)
   const launcherSrc = path.join(scriptDir, "zan-launcher-mac.c");
   const launcherOut = path.join(appPath, "Contents", "MacOS", "ZanLauncher");
   console.log("Compiling native arm64 ZanLauncher ...");
   run("clang", ["-O2", "-Wall", "-Wextra", "-arch", "arm64", launcherSrc, "-o", launcherOut]);
   fs.chmodSync(launcherOut, 0o755);
 
-  // 5. Patch Info.plist for Zan branding & ZanLauncher executable
+  // 5. Patch Info.plist for Zan branding, ZanLauncher executable, and dedicated CrProductDirName
   const plistPath = path.join(appPath, "Contents", "Info.plist");
   const setPlist = (key, value) => {
     try {
@@ -129,9 +154,10 @@ try {
   setPlist("CFBundleName", "Zan");
   setPlist("CFBundleDisplayName", "Zan");
   setPlist("CFBundleIdentifier", "surf.afk.zan");
+  setPlist("CrProductDirName", "Zan");
   setPlist("CFBundleShortVersionString", version);
 
-  // 6. Sign inside-out (Libraries, Helpers, XPCServices, Framework, Chromium, ZanLauncher, Zan.app)
+  // 6. Sign inside-out with role-scoped entitlements (no JIT exception on launcher / crashpad / tools)
   console.log(`Signing Zan.app (${isDeveloperId ? "Developer ID" : "ad-hoc"}) ...`);
   const fwContainer = path.join(appPath, "Contents", "Frameworks");
   const fwBundle = fs
@@ -150,7 +176,7 @@ try {
         const full = path.join(libDir, entry);
         const st = fs.lstatSync(full);
         if (st.isFile() && (entry.endsWith(".dylib") || (st.mode & 0o111) !== 0)) {
-          codesignTarget(full);
+          codesignTarget(full, { withJitEntitlements: false });
         }
       }
     }
@@ -160,10 +186,11 @@ try {
       for (const entry of fs.readdirSync(helpersDir)) {
         const full = path.join(helpersDir, entry);
         const st = fs.lstatSync(full);
+        const needsJit = entry.includes("Renderer") || entry.includes("GPU") || entry === "Chromium Helper.app";
         if (st.isDirectory() && entry.endsWith(".app")) {
-          codesignTarget(full, { withEntitlements: true });
+          codesignTarget(full, { withJitEntitlements: needsJit });
         } else if (st.isFile() && (st.mode & 0o111) !== 0) {
-          codesignTarget(full, { withEntitlements: true });
+          codesignTarget(full, { withJitEntitlements: false });
         }
       }
     }
@@ -173,21 +200,28 @@ try {
       for (const entry of fs.readdirSync(xpcDir)) {
         const full = path.join(xpcDir, entry);
         if (entry.endsWith(".xpc") && fs.lstatSync(full).isDirectory()) {
-          codesignTarget(full);
+          codesignTarget(full, { withJitEntitlements: false });
         }
       }
     }
 
-    codesignTarget(fwBundle);
+    codesignTarget(fwBundle, { withJitEntitlements: false });
   }
 
   const chromiumBin = path.join(appPath, "Contents", "MacOS", "Chromium");
   if (fs.existsSync(chromiumBin)) {
-    codesignTarget(chromiumBin, { withEntitlements: true });
+    codesignTarget(chromiumBin, { withJitEntitlements: true });
   }
-  codesignTarget(launcherOut, { withEntitlements: true });
-  codesignTarget(appPath, { withEntitlements: true });
+  // ZanLauncher only resolves paths and execv's Chromium — no JIT or unsigned-memory entitlements.
+  codesignTarget(launcherOut, { withJitEntitlements: false });
+  codesignTarget(appPath, { withJitEntitlements: false });
   run("codesign", ["--verify", "--deep", "--strict", appPath]);
+  if (requireSigning) {
+    const details = execFileSync("sh", ["-c", 'codesign -dvv "$1" 2>&1', "--", appPath], { encoding: "utf8" });
+    if (!/TeamIdentifier=[A-Z0-9]{10}/.test(details)) {
+      throw new Error(`Expected valid 10-char TeamIdentifier on Zan.app, got:\n${details}`);
+    }
+  }
   console.log("Verified Zan.app signature (--deep --strict).");
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -201,7 +235,7 @@ try {
   console.log(`Packaged: ${tarPath}`);
   console.log(`SHA-256:  ${tarSha}`);
 
-  // 8. Create drag-to-Applications .dmg (and notarize + staple if AFK Developer ID + notary profile configured)
+  // 8. Create drag-to-Applications .dmg (and sign + notarize + staple when Developer ID configured)
   if (!skipDmg) {
     const dmgStage = path.join(stageRoot, "dmg-root");
     fs.mkdirSync(dmgStage, { recursive: true });
@@ -223,7 +257,8 @@ try {
     ]);
 
     if (isDeveloperId) {
-      codesignTarget(dmgPath);
+      codesignTarget(dmgPath, { withJitEntitlements: false });
+      run("codesign", ["--verify", dmgPath]);
       if (notaryProfile && signKeychain) {
         console.log(`Submitting ${path.basename(dmgPath)} for Apple notarization ...`);
         run("xcrun", [
@@ -238,6 +273,8 @@ try {
         ]);
         run("xcrun", ["stapler", "staple", dmgPath]);
         run("xcrun", ["stapler", "validate", dmgPath]);
+      } else if (requireNotarization) {
+        throw new Error("Notarization required, but notary profile/keychain missing.");
       }
     }
 

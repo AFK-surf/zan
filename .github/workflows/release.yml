@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.3.0; defaults to shell/package.json version)"
+        description: "Release version (semver, e.g. 0.3.0; defaults to shell/package.json version)"
         type: string
         default: ""
       publish_release:
@@ -15,12 +15,12 @@ on:
         type: boolean
         default: true
       use_afk_signing:
-        description: "Build & sign macOS DMG on AFK Mac Studio runner with Developer ID keychain"
+        description: "Build & sign macOS DMG on AFK Mac Studio runner with Developer ID keychain (always required on v* tags)"
         type: boolean
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   NSIS_VER: "3.11"
@@ -42,17 +42,24 @@ jobs:
           cache: npm
           cache-dependency-path: shell/package-lock.json
 
-      - name: Resolve version
+      - name: Resolve & validate version
         id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
             RAW="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            RAW="${{ inputs.version }}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            RAW="${INPUT_VERSION}"
           else
             RAW="$(node -p "require('./shell/package.json').version")"
           fi
           VER="${RAW#v}"
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release version '${VER}' (expected semver)" >&2
+            exit 1
+          fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
 
@@ -73,11 +80,14 @@ jobs:
   macos-arm64:
     name: macOS arm64 (DMG + AFK Signing)
     needs: test-shell
-    runs-on: ${{ inputs.use_afk_signing == false && fromJSON('["macos-14"]') || fromJSON('["self-hosted","tartelet"]') }}
+    # Formal v* tag pushes ALWAYS run on AFK Mac Studio tartelet runner with Developer ID signing & notarization.
+    # Un-signed macos-14 smoke builds are only allowed on manual workflow_dispatch with use_afk_signing=false.
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.use_afk_signing == false) && fromJSON('["macos-14"]') || fromJSON('["self-hosted","tartelet"]') }}
     timeout-minutes: 20
     env:
-      KEYCHAIN_PASSWORD_AFK: ${{ secrets.KEYCHAIN_PASSWORD_AFK }}
+      ZAN_VERSION: ${{ needs.test-shell.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
+      REQUIRE_AFK_SIGNING: ${{ (github.event_name == 'push' || inputs.use_afk_signing != false) && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -92,15 +102,25 @@ jobs:
           path: shell/public
 
       - name: Configure AFK Developer ID signing & notarization
-        if: env.KEYCHAIN_PASSWORD_AFK != ''
+        if: env.REQUIRE_AFK_SIGNING == '1'
+        env:
+          KEYCHAIN_PASSWORD_AFK: ${{ secrets.KEYCHAIN_PASSWORD_AFK }}
+          ZAN_REQUIRE_SIGNING: "1"
+          ZAN_REQUIRE_NOTARIZATION: "1"
         run: bash scripts/release/configure-afk-signing.sh
 
       - name: Package Zan.app & Zan.dmg
         run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${REQUIRE_AFK_SIGNING}" == "1" ]]; then
+            EXTRA_ARGS+=(--require-signing --require-notarization)
+          fi
           node scripts/release/package-mac.mjs \
-            --version "${{ needs.test-shell.outputs.version }}" \
+            --version "${ZAN_VERSION}" \
             --out-dir dist/darwin-arm64 \
-            --skip-build
+            --skip-build \
+            "${EXTRA_ARGS[@]}"
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
@@ -115,6 +135,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     env:
+      ZAN_VERSION: ${{ needs.test-shell.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
     steps:
       - uses: actions/checkout@v4
@@ -151,8 +172,13 @@ jobs:
           cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
 
       - name: Package Windows one-click Setup.exe & portable zip
+        shell: bash
         run: |
-          node scripts/release/package-win.mjs --version "${{ needs.test-shell.outputs.version }}" --out-dir dist/win32-x64 --skip-build
+          set -euo pipefail
+          node scripts/release/package-win.mjs \
+            --version "${ZAN_VERSION}" \
+            --out-dir dist/win32-x64 \
+            --skip-build
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
@@ -164,10 +190,14 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [test-shell, macos-arm64, windows-x64]
-    if: github.ref_type == 'tag' || inputs.publish_release == true
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
@@ -183,6 +213,7 @@ jobs:
 
       - name: Assemble SHA256SUMS.txt
         run: |
+          set -euo pipefail
           cd release-assets
           cat *.sha256 > SHA256SUMS.txt
           ls -lh
@@ -192,14 +223,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.test-shell.outputs.tag }}
           VER: ${{ needs.test-shell.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [[ "${TAG_SHA}" != "${TARGET_SHA}" ]]; then
+              echo "ERROR: tag ${TAG} already points to ${TAG_SHA}, refusing to attach artifacts built from ${TARGET_SHA}" >&2
+              exit 1
+            fi
+          fi
           ENGINE_VER="$(node -p "require('./engine-manifest.json').engineVersion")"
-          NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; Developer ID signed & notarized when built with AFK signing keychain)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (per-user install, no UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER")
+          NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; AFK Developer ID signed & notarized)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (per-user install, no UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n- **Commit**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER" "$TARGET_SHA")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
             gh release create "$TAG" release-assets/* \
+              --target "$TARGET_SHA" \
               --title "Zan ${VER}" \
               --notes "$NOTES"
           fi

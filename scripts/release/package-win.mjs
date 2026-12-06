@@ -2,9 +2,11 @@
 /**
  * Package standalone Windows x64 portable zip + one-click NSIS installer (Zan-Setup-<ver>-win32-x64.exe).
  *
- * Downloads the pinned win32-x64 Chromium M159 host from engine-manifest.json (SHA-256 verified),
- * embeds shell/public into zan-shell/, writes windowless Launch Zan.vbs & zan.cmd launchers,
- * produces Zan-<version>-win32-x64.zip, and invokes makensis to build Zan-Setup-<version>-win32-x64.exe.
+ * Downloads the pinned win32-x64 Chromium M159 host from engine-manifest.json (SHA-256 verified,
+ * staged on the same volume as .engine/ to avoid cross-drive renameSync failures on Windows),
+ * embeds shell/public into zan-shell/, writes windowless Launch Zan.vbs & zan.cmd launchers with
+ * dedicated %LOCALAPPDATA%\Zan\User Data directory, produces Zan-<version>-win32-x64.zip,
+ * and invokes makensis to build Zan-Setup-<version>-win32-x64.exe.
  *
  * Usage:
  *   node scripts/release/package-win.mjs [--version 0.3.0] [--out-dir dist/win32-x64] [--skip-build] [--skip-installer]
@@ -18,6 +20,7 @@ import { pipeline } from "node:stream/promises";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
 const shellDir = path.join(rootDir, "shell");
@@ -33,7 +36,12 @@ function readFlag(name, fallback = "") {
   return prefixed ? prefixed.slice(name.length + 1) : fallback;
 }
 
-const version = (readFlag("--version", shellPkg.version || "0.3.0") || "0.3.0").replace(/^v/, "");
+const rawVersion = (readFlag("--version", process.env.ZAN_VERSION || shellPkg.version || "0.3.0") || "0.3.0").replace(/^v/, "");
+if (!SEMVER_RE.test(rawVersion)) {
+  console.error(`Invalid version format "${rawVersion}" (expected semver like 0.3.0 or 0.3.0-rc.1)`);
+  process.exit(1);
+}
+const version = rawVersion;
 const outDir = path.resolve(rootDir, readFlag("--out-dir", "dist/win32-x64"));
 const skipBuild = args.includes("--skip-build");
 const skipInstaller = args.includes("--skip-installer");
@@ -99,7 +107,8 @@ async function ensureWinHostCache() {
   if (!entry?.url || !entry?.sha256) {
     throw new Error("win32-x64 artifact is missing in engine-manifest.json");
   }
-  const cacheDir = path.join(rootDir, ".engine", manifest.engineVersion, "win32-x64");
+  const engineRoot = path.join(rootDir, ".engine", manifest.engineVersion);
+  const cacheDir = path.join(engineRoot, "win32-x64");
   const marker = path.join(cacheDir, ".sha256");
   if (fs.existsSync(marker) && fs.readFileSync(marker, "utf8").trim() === entry.sha256) {
     console.log(`Using cached win32-x64 host ${manifest.engineVersion}`);
@@ -112,8 +121,9 @@ async function ensureWinHostCache() {
   const headers = {};
   if (process.env.ZAN_R2_TOKEN) headers.Authorization = `Bearer ${process.env.ZAN_R2_TOKEN}`;
 
-  fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
-  const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-sync-"));
+  // Stage inside engineRoot (same volume as cacheDir) so renameSync never fails across drives on Windows.
+  fs.mkdirSync(engineRoot, { recursive: true });
+  const tmpStage = fs.mkdtempSync(path.join(engineRoot, ".stage-win32-x64-"));
   const zipPath = path.join(tmpStage, "host.zip");
   const unpackDir = path.join(tmpStage, "unpacked");
   fs.mkdirSync(unpackDir, { recursive: true });
@@ -140,8 +150,20 @@ async function ensureWinHostCache() {
       run("unzip", ["-q", zipPath, "-d", unpackDir]);
     }
     fs.writeFileSync(path.join(unpackDir, ".sha256"), `${entry.sha256}\n`);
-    fs.rmSync(cacheDir, { recursive: true, force: true });
-    fs.renameSync(unpackDir, cacheDir);
+
+    const backupDir = `${cacheDir}.old-${process.pid}`;
+    if (fs.existsSync(cacheDir)) {
+      fs.renameSync(cacheDir, backupDir);
+    }
+    try {
+      fs.renameSync(unpackDir, cacheDir);
+    } catch (err) {
+      if (fs.existsSync(backupDir) && !fs.existsSync(cacheDir)) {
+        fs.renameSync(backupDir, cacheDir);
+      }
+      throw err;
+    }
+    fs.rmSync(backupDir, { recursive: true, force: true });
     return cacheDir;
   } finally {
     fs.rmSync(tmpStage, { recursive: true, force: true });
@@ -171,33 +193,39 @@ try {
   copyTree(chromeRoot, payloadDir);
   copyTree(shellPublicDir, path.join(payloadDir, "zan-shell"));
 
-  // Windowless launcher for portable zip users (no flashing cmd window)
+  // Windowless launcher for portable zip users (dedicated Zan User Data dir, no flashing cmd window)
   fs.writeFileSync(
     path.join(payloadDir, "Launch Zan.vbs"),
     [
       'Set fso = CreateObject("Scripting.FileSystemObject")',
       'dir = fso.GetParentFolderName(WScript.ScriptFullName)',
       'Set sh = CreateObject("WScript.Shell")',
-      'sh.Run """" & dir & "\\chrome.exe"" --zan-shell-dir=""" & dir & "\\zan-shell""", 1, False',
+      'localApp = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%")',
+      'userData = localApp & "\\Zan\\User Data"',
+      'sh.Run """" & dir & "\\chrome.exe"" --zan-shell-dir=""" & dir & "\\zan-shell"" --user-data-dir=""" & userData & """", 1, False',
       "",
     ].join("\r\n"),
   );
   fs.writeFileSync(
     path.join(payloadDir, "zan.cmd"),
-    '@echo off\r\nstart "" "%~dp0chrome.exe" --zan-shell-dir="%~dp0zan-shell" %*\r\n',
+    '@echo off\r\nstart "" "%~dp0chrome.exe" --zan-shell-dir="%~dp0zan-shell" --user-data-dir="%LOCALAPPDATA%\\Zan\\User Data" %*\r\n',
   );
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  // 3. Create portable zip
+  // 3. Create portable zip (pass paths via env to avoid any PowerShell string interpolation)
   const zipOut = path.join(outDir, `Zan-${version}-win32-x64.zip`);
   fs.rmSync(zipOut, { force: true });
   if (process.platform === "win32") {
-    run("powershell", [
-      "-NoProfile",
-      "-Command",
-      `Compress-Archive -Path '${payloadDir}\\*' -DestinationPath '${zipOut}' -Force`,
-    ]);
+    run(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        "Compress-Archive -Path (Join-Path $env:ZAN_ZIP_SRC '*') -DestinationPath $env:ZAN_ZIP_DST -Force",
+      ],
+      { env: { ...process.env, ZAN_ZIP_SRC: payloadDir, ZAN_ZIP_DST: zipOut } },
+    );
   } else {
     run("zip", ["-rq", zipOut, "Zan"], { cwd: stageRoot });
   }

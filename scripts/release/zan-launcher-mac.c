@@ -7,8 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static bool has_shell_dir_flag(int argc, char** argv) {
-  const char* prefix = "--zan-shell-dir";
+static bool has_flag(int argc, char** argv, const char* prefix) {
   size_t plen = strlen(prefix);
   for (int i = 1; i < argc; i++) {
     if (strncmp(argv[i], prefix, plen) == 0 &&
@@ -52,8 +51,16 @@ int main(int argc, char** argv) {
   char shell_flag[PATH_MAX + 32];
   snprintf(shell_flag, sizeof(shell_flag), "--zan-shell-dir=%s/Resources/zan-shell", contents_dir);
 
-  bool inject_flag = !has_shell_dir_flag(argc, argv);
-  int new_argc = argc + (inject_flag ? 1 : 0);
+  const char* home = getenv("HOME");
+  char user_data_flag[PATH_MAX + 64];
+  bool inject_user_data = false;
+  if (home && home[0] != '\0' && !has_flag(argc, argv, "--user-data-dir")) {
+    snprintf(user_data_flag, sizeof(user_data_flag), "--user-data-dir=%s/Library/Application Support/Zan", home);
+    inject_user_data = true;
+  }
+
+  bool inject_shell = !has_flag(argc, argv, "--zan-shell-dir");
+  int new_argc = argc + (inject_shell ? 1 : 0) + (inject_user_data ? 1 : 0);
   char** new_argv = (char**)calloc((size_t)new_argc + 1, sizeof(char*));
   if (!new_argv) {
     fprintf(stderr, "ZanLauncher: out of memory\n");
@@ -62,8 +69,11 @@ int main(int argc, char** argv) {
 
   int idx = 0;
   new_argv[idx++] = chromium_bin;
-  if (inject_flag) {
+  if (inject_shell) {
     new_argv[idx++] = shell_flag;
+  }
+  if (inject_user_data) {
+    new_argv[idx++] = user_data_flag;
   }
   for (int i = 1; i < argc; i++) {
     new_argv[idx++] = argv[i];
