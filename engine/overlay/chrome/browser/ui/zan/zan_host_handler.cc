@@ -125,15 +125,15 @@ ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm,
 
 }  // namespace
 
-ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag)
-    : tag_(tag),
-      data_bridge_(std::make_unique<ZanDataBridge>(base::BindRepeating(
-          [](base::WeakPtr<ZanHostHandler> self, base::ListValue list) {
-            if (self) {
-              self->EmitEvent("downloads", base::Value(std::move(list)));
-            }
-          },
-          weak_factory_.GetWeakPtr()))) {}
+ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {
+  data_bridge_ = std::make_unique<ZanDataBridge>(base::BindRepeating(
+      [](base::WeakPtr<ZanHostHandler> self, base::ListValue list) {
+        if (self) {
+          self->EmitEvent("downloads", base::Value(std::move(list)));
+        }
+      },
+      weak_factory_.GetWeakPtr()));
+}
 
 ZanHostHandler::~ZanHostHandler() {
   StopObserving();
