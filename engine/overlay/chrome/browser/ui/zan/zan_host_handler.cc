@@ -265,7 +265,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     if (url && !url->empty()) {
       chrome::AddTabAt(browser, ResolveNavigationUrl(*url), -1, true);
     } else {
-      chrome::NewTab(browser);
+      chrome::ExecuteCommand(browser, IDC_NEW_TAB);
     }
     Resolve(request_id, base::Value(true));
     return;
