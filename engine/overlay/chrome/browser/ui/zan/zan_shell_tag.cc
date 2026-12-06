@@ -1,5 +1,7 @@
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 
+#include <utility>
+
 namespace zan {
 
 WEB_CONTENTS_USER_DATA_KEY_IMPL(ZanShellWebContentsTag);
@@ -10,11 +12,13 @@ ZanShellWebContentsTag::ZanShellWebContentsTag(
     tabs::VerticalTabStripStateController* state_controller,
     ZanShellSurface surface,
     ZanOverlayWidget* overlay,
-    ZanPeekWidget* peek)
+    ZanPeekWidget* peek,
+    std::string window_id)
     : content::WebContentsUserData<ZanShellWebContentsTag>(*contents),
       browser_(browser),
       state_controller_(state_controller),
       surface_(surface),
+      window_id_(std::move(window_id)),
       overlay_(overlay),
       peek_(peek) {}
 

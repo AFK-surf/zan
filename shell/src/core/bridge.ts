@@ -121,6 +121,7 @@ function createMockZanBridge(): ZanBridge {
   let width = 240;
   let activeProfileId = "Default";
   let peek: ZanPeekState = { ...CLOSED_PEEK };
+  const mockWindowId = `mock-win-${Math.random().toString(36).slice(2, 8)}`;
   let profiles: ZanProfileInfo[] = [
     { id: "Default", name: "Work", active: true, isDefault: true },
     { id: "Profile 1", name: "Personal", active: false, isDefault: false },
@@ -210,6 +211,7 @@ function createMockZanBridge(): ZanBridge {
         hostProtocol: 1,
         chromiumVersion: "159.0.8154.59",
         shellDir: "preview-mock",
+        windowId: mockWindowId,
         capabilities: ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "peek"],
       };
     },

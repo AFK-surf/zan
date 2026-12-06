@@ -21,7 +21,13 @@ import { spaceCarouselWidth, spaceDotMetrics } from "./spaceDots";
 import { buildActionCatalog, buildCommandPaletteRows, evaluateSafeCalc } from "./commandRank";
 import { getZanBridge, wrapNativeZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
-import { computeMoveTabIndex, defaultPersistedData, migrateLegacyNativeData, reconcileTabSpaceMap } from "./store";
+import {
+  computeMoveTabIndex,
+  defaultPersistedData,
+  migrateLegacyNativeData,
+  reconcileTabSpaceMap,
+  resolveShellWindowId,
+} from "./store";
 import type { SpaceItem } from "./types";
 
 describe("Farview Shell 3 theme & contrast invariants", () => {
@@ -623,5 +629,23 @@ describe("Arc Peek (host capability \"peek\")", () => {
     await withMethods.openPeek!("https://example.net/");
     expect(direct).toBe("https://example.net/");
     expect(calls.length).toBe(4);
+  });
+
+});
+
+describe("host-authoritative window routing", () => {
+  it("prefers connect().windowId over the locally generated window ID", async () => {
+    expect(resolveShellWindowId("zan-win-1", "win-local")).toBe("zan-win-1");
+    expect(resolveShellWindowId(undefined, "win-local")).toBe("win-local");
+    expect(resolveShellWindowId(null, "win-local")).toBe("win-local");
+    expect(resolveShellWindowId("  ", "win-local")).toBe("win-local");
+
+    const a = await getZanBridge().connect();
+    const b = await getZanBridge().connect();
+    expect(a.windowId).toBeTruthy();
+    expect(a.windowId).not.toBe(b.windowId);
+    // Two windows of one Profile each match only their own host window ID.
+    expect(resolveShellWindowId(a.windowId, "win-a-local")).toBe(a.windowId);
+    expect(resolveShellWindowId(b.windowId, "win-a-local")).not.toBe(a.windowId);
   });
 });

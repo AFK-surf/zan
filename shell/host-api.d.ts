@@ -53,6 +53,11 @@ export interface ZanHostInfo {
   chromiumVersion: string;
   shellDir: string;
   capabilities: string[];
+  /**
+   * Host-authoritative ID of the Chromium browser window this surface belongs to
+   * (shared by its sidebar and floating overlay). Used as `targetWindowId`.
+   */
+  windowId?: string;
 }
 
 export type ZanAllowedCommand =

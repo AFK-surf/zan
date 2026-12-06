@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHELL_VIEW_H_
 
 #include <memory>
+#include <string>
 
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/controls/webview/webview.h"
@@ -30,6 +31,19 @@ class ZanShellView : public views::WebView {
   ZanShellView& operator=(const ZanShellView&) = delete;
   ~ZanShellView() override;
 
+  // Stable, process-unique ID of this browser window's shell ("zan-win-N"),
+  // returned by connect() as `windowId` and stamped on overlay requests as
+  // `targetWindowId` so overlay commands route to exactly this window.
+  const std::string& window_id() const { return window_id_; }
+
+  // Public entry for host-side triggers outside the sidebar page (e.g. the
+  // base engine's page-focus Cmd+K / Cmd+L / Cmd+T accelerators): opens this
+  // window's floating Cmd+K overlay. `intent`: "command" | "navigate" |
+  // "newTab"; `scope`: "all" | "tabs". Returns false if it cannot be shown.
+  bool ShowCommandOverlay(const std::string& intent,
+                          const std::string& scope,
+                          const std::string& initial_query = std::string());
+
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
   int reserved_top_caption_height() const {
@@ -41,6 +55,7 @@ class ZanShellView : public views::WebView {
 
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
+  const std::string window_id_;
 
   // `overlay_` holds a raw pointer to `peek_`, so it is declared (and thus
   // destroyed) after it.

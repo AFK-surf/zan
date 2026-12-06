@@ -349,6 +349,9 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       caps.Append("peek");
     }
     info.Set("capabilities", std::move(caps));
+    if (!tag_->window_id().empty()) {
+      info.Set("windowId", tag_->window_id());
+    }
     Resolve(request_id, base::Value(std::move(info)));
     return;
   }
@@ -517,6 +520,9 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       if (const std::string* value = params.FindString(key)) {
         request.Set(key, *value);
       }
+    }
+    if (!request.FindString("targetWindowId") && !tag_->window_id().empty()) {
+      request.Set("targetWindowId", tag_->window_id());
     }
     if (!overlay->Show(std::move(request))) {
       Reject(request_id, "overlay_unavailable");

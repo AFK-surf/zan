@@ -1,5 +1,10 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 
+#include <cstdint>
+
+#include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
+
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -14,23 +19,33 @@
 
 namespace zan {
 
+namespace {
+
+std::string NextWindowId() {
+  // UI-thread only (views are created on the UI thread).
+  static uint64_t next_id = 0;
+  return base::StrCat({"zan-win-", base::NumberToString(++next_id)});
+}
+
+}  // namespace
+
 ZanShellView::ZanShellView(
     BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller)
-    : views::WebView(browser->GetProfile()) {
+    : views::WebView(browser->GetProfile()), window_id_(NextWindowId()) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
   SetAcceleratorHandling(views::WebContentsAcceleratorHandling::kEnabled);
 
   peek_ = std::make_unique<ZanPeekWidget>(this, browser);
   overlay_ = std::make_unique<ZanOverlayWidget>(this, browser, state_controller,
-                                                peek_.get());
+                                                peek_.get(), window_id_);
 
   content::WebContents* wc = GetWebContents(GURL(kZanShellUrl));
   if (wc) {
     ZanShellWebContentsTag::CreateForWebContents(
         wc, browser, state_controller, ZanShellSurface::kSidebar,
-        overlay_.get(), peek_.get());
+        overlay_.get(), peek_.get(), window_id_);
     views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
         wc, SK_ColorTRANSPARENT);
     LoadInitialURL(GURL(kZanShellUrl));
@@ -47,6 +62,12 @@ ZanShellView::~ZanShellView() {
   }
   overlay_.reset();
   peek_.reset();
+}
+
+bool ZanShellView::ShowCommandOverlay(const std::string& intent,
+                                      const std::string& scope,
+                                      const std::string& initial_query) {
+  return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
 }
 
 void ZanShellView::SetToolbarHeightInset(int toolbar_height) {

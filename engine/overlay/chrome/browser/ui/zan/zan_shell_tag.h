@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SHELL_TAG_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHELL_TAG_H_
 
+#include <string>
+
 #include "base/memory/raw_ptr.h"
 #include "content/public/browser/web_contents_user_data.h"
 
@@ -41,6 +43,9 @@ class ZanShellWebContentsTag
     return state_controller_;
   }
   ZanShellSurface surface() const { return surface_; }
+  // Host-authoritative, per-browser-window ID shared by the sidebar and the
+  // overlay surface of the same window (see ZanShellView::window_id()).
+  const std::string& window_id() const { return window_id_; }
   ZanOverlayWidget* overlay() const { return overlay_; }
   ZanPeekWidget* peek() const { return peek_; }
   void ClearNativeSurfaces();
@@ -58,11 +63,13 @@ class ZanShellWebContentsTag
       tabs::VerticalTabStripStateController* state_controller,
       ZanShellSurface surface = ZanShellSurface::kSidebar,
       ZanOverlayWidget* overlay = nullptr,
-      ZanPeekWidget* peek = nullptr);
+      ZanPeekWidget* peek = nullptr,
+      std::string window_id = std::string());
 
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   ZanShellSurface surface_;
+  std::string window_id_;
   raw_ptr<ZanOverlayWidget> overlay_;
   raw_ptr<ZanPeekWidget> peek_;
   int top_caption_inset_ = 0;

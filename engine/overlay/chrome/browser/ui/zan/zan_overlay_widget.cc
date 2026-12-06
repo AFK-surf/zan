@@ -59,11 +59,13 @@ ZanOverlayWidget::ZanOverlayWidget(
     views::View* anchor_view,
     BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller,
-    ZanPeekWidget* peek)
+    ZanPeekWidget* peek,
+    std::string window_id)
     : anchor_view_(anchor_view),
       browser_(browser),
       state_controller_(state_controller),
-      peek_(peek) {}
+      peek_(peek),
+      window_id_(std::move(window_id)) {}
 
 ZanOverlayWidget::~ZanOverlayWidget() {
   DestroyWidget();
@@ -120,6 +122,8 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
   if (!initial_query.empty()) {
     request.Set("initialQuery", initial_query);
   }
+  // Route forwarded overlay commands to exactly this window's sidebar.
+  request.Set("targetWindowId", window_id_);
   return Show(std::move(request));
 }
 
@@ -181,7 +185,7 @@ void ZanOverlayWidget::EnsureWidget(const base::DictValue& initial_request) {
   // ZanHostHandler to whatever tag is present when the WebUI is created.
   ZanShellWebContentsTag::CreateForWebContents(
       wc, browser_.get(), state_controller_.get(), ZanShellSurface::kOverlay,
-      this, peek_.get());
+      this, peek_.get(), window_id_);
   views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
       wc, SK_ColorTRANSPARENT);
   web_view->LoadInitialURL(url);

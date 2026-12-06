@@ -47,7 +47,8 @@ class ZanOverlayWidget : public views::WidgetObserver {
   ZanOverlayWidget(views::View* anchor_view,
                    BrowserWindowInterface* browser,
                    tabs::VerticalTabStripStateController* state_controller,
-                   ZanPeekWidget* peek);
+                   ZanPeekWidget* peek,
+                   std::string window_id);
   ZanOverlayWidget(const ZanOverlayWidget&) = delete;
   ZanOverlayWidget& operator=(const ZanOverlayWidget&) = delete;
   ~ZanOverlayWidget() override;
@@ -99,6 +100,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   raw_ptr<ZanPeekWidget> peek_;
+  const std::string window_id_;
 
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::WebView> web_view_ = nullptr;

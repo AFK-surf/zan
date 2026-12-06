@@ -227,6 +227,17 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
   };
 }
 
+/**
+ * The window ID a shell surface matches overlay commands against. A host-
+ * authoritative `connect().windowId` (one per Chromium browser window, shared
+ * by its sidebar and overlay surfaces) always wins over the locally generated
+ * fallback, so routing never depends on the last-focused-window hint in
+ * localStorage.
+ */
+export function resolveShellWindowId(hostWindowId: string | null | undefined, localWindowId: string): string {
+  return hostWindowId && hostWindowId.trim() ? hostWindowId : localWindowId;
+}
+
 export function dispatchShellSurfaceCommand(cmd: ShellSurfaceCommandInput): ShellSurfaceCommand {
   let targetWindowId = cmd.targetWindowId || "";
   if (!targetWindowId && typeof window !== "undefined") {
@@ -558,7 +569,9 @@ export function useZanShell() {
   if (!windowIdRef.current) {
     windowIdRef.current = `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   }
-  const windowId = windowIdRef.current;
+  const windowId = resolveShellWindowId(hostInfo?.windowId, windowIdRef.current);
+  const hostWindowIdRef = useRef<string>("");
+  hostWindowIdRef.current = hostInfo?.windowId || "";
   const overlayTargetWindowIdRef = useRef<string>(initialUrlParam("targetWindowId") || "");
 
   // Runtime per-tab metadata keyed by Chromium tab.id (persisted in sessionStorage across reloadShell())
@@ -1402,7 +1415,7 @@ export function useZanShell() {
         dispatchShellSurfaceCommand({
           type: "selectSpace",
           spaceId,
-          targetWindowId: overlayTargetWindowIdRef.current || undefined,
+          targetWindowId: overlayTargetWindowIdRef.current || hostWindowIdRef.current || undefined,
         });
         return;
       }
@@ -1596,7 +1609,7 @@ export function useZanShell() {
         dispatchShellSurfaceCommand({
           type: "runAction",
           actionId,
-          targetWindowId: overlayTargetWindowIdRef.current || undefined,
+          targetWindowId: overlayTargetWindowIdRef.current || hostWindowIdRef.current || undefined,
         });
         setOverlay({ kind: "none" });
         return;
