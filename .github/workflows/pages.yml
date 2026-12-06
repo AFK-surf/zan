@@ -1,0 +1,72 @@
+name: Site (Cloudflare Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "scripts/site/**"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "scripts/site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  site:
+    name: Check & deploy site
+    runs-on: ubuntu-latest
+    env:
+      CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'zan-browser' }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Static checks
+        run: node scripts/site/check.mjs site
+
+      - name: Decide whether to deploy
+        id: gate
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Pull request: static checks only." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" ]]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; skipping the Cloudflare Pages deploy."
+            echo "Cloudflare secrets not configured: deploy skipped, static checks passed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure Pages project exists
+        if: steps.gate.outputs.deploy == 'true'
+        run: |
+          if ! npx --yes wrangler@4 pages project list 2>/dev/null | grep -qw "${CF_PAGES_PROJECT}"; then
+            npx --yes wrangler@4 pages project create "${CF_PAGES_PROJECT}" --production-branch=main
+          fi
+
+      - name: Deploy to Cloudflare Pages
+        if: steps.gate.outputs.deploy == 'true'
+        run: |
+          npx --yes wrangler@4 pages deploy site \
+            --project-name="${CF_PAGES_PROJECT}" \
+            --branch="${GITHUB_REF_NAME}" \
+            --commit-hash="${GITHUB_SHA}" \
+            --commit-dirty=true | tee deploy.log
+          url="$(grep -Eo 'https://[A-Za-z0-9.-]+\.pages\.dev' deploy.log | tail -1 || true)"
+          if [[ -n "${url}" ]]; then echo "Deployed: ${url}" >> "$GITHUB_STEP_SUMMARY"; fi

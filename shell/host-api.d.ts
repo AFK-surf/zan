@@ -48,6 +48,28 @@ export interface ZanSnapshot {
   peek?: ZanPeekState;
 }
 
+/**
+ * A Chrome extension toolbar action (advertised via connect().capabilities.includes("extensions")).
+ * Backed by Chromium M159 ToolbarActionsModel + extensions::ExtensionAction for the active tab.
+ */
+export interface ZanExtensionAction {
+  /** Extension id (32 chars a-p). */
+  id: string;
+  name: string;
+  /** PNG data URL of the action icon at 2x, without the native badge overlay. */
+  iconDataUrl?: string;
+  /** Badge text for the active tab (chrome.action.setBadgeText or DNR match count). */
+  badgeText?: string;
+  /** Badge background as #RRGGBB; absent means the shell's default badge color. */
+  badgeColor?: string;
+  /** Pinned to the toolbar (shared with Chromium's native pin state). */
+  pinned: boolean;
+  /** Whether the action is enabled on the active tab. */
+  enabled: boolean;
+  /** Whether triggering opens a popup (otherwise it fires action.onClicked). */
+  hasPopup: boolean;
+}
+
 export interface ZanHostInfo {
   hostProtocol: number;
   chromiumVersion: string;
@@ -89,6 +111,8 @@ export interface ZanAPI {
   invoke<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   on(event: "snapshot", listener: (snap: ZanSnapshot) => void): () => void;
   on(event: "overlay", listener: (req: ZanOverlayRequest | null) => void): () => void;
+  /** Fired by hosts with the "extensions" capability whenever actions, pins, icons or badges change. */
+  on(event: "extensions", listener: (actions: ZanExtensionAction[]) => void): () => void;
   on(event: "*", listener: (ev: { type: string; payload: unknown }) => void): () => void;
   activateTab(id: number): Promise<boolean>;
   createTab(url?: string): Promise<boolean>;
@@ -129,6 +153,17 @@ export interface ZanAPI {
   createProfile?(name: string): Promise<ZanProfileInfo>;
   renameProfile?(id: string, name: string): Promise<boolean>;
   switchProfile?(id: string): Promise<boolean>;
+  /**
+   * Optional Chrome extension methods (advertised via connect().capabilities.includes("extensions")).
+   * Hosts without the capability (e.g. engine v0.2.2) only support executeCommand("openExtensions").
+   */
+  listExtensions?(): Promise<ZanExtensionAction[]>;
+  /** Runs the native action: opens the real MV3 popup anchored in the browser toolbar, or fires onClicked. */
+  triggerExtensionAction?(id: string): Promise<boolean>;
+  /** Persists the pin state through ToolbarActionsModel::SetActionVisibility. */
+  setExtensionPinned?(id: string, pinned: boolean): Promise<boolean>;
+  /** Opens chrome://extensions (IDC_MANAGE_EXTENSIONS). */
+  openExtensionsPage?(): Promise<boolean>;
 }
 
 declare global {

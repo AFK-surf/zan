@@ -19,8 +19,21 @@ import {
 } from "./theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "./spaceDots";
 import { buildActionCatalog, buildCommandPaletteRows, evaluateSafeCalc } from "./commandRank";
-import { getZanBridge, wrapNativeZanBridge } from "./bridge";
+import { createMockZanBridge, getZanBridge, wrapNativeZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
+import {
+  applyPinned,
+  extensionBadgeLabel,
+  DEFAULT_EXTENSION_STRIP_WIDTH,
+  EXTENSION_STRIP_SLOT,
+  hostSupportsExtensions,
+  loadExtensions,
+  maxInlinePinnedExtensions,
+  normalizeExtensionList,
+  openExtensionsManager,
+  pinnedExtensions,
+} from "./extensions";
+import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
   computeMoveTabIndex,
   defaultPersistedData,
@@ -647,5 +660,151 @@ describe("host-authoritative window routing", () => {
     // Two windows of one Profile each match only their own host window ID.
     expect(resolveShellWindowId(a.windowId, "win-a-local")).toBe(a.windowId);
     expect(resolveShellWindowId(b.windowId, "win-a-local")).not.toBe(a.windowId);
+  });
+});
+
+describe("Chrome extensions bridge (capability \"extensions\")", () => {
+  const AD = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
+  const VAULT = "aeblfdkhhhdcdjpifhhbdiojplfjncoa";
+  const NIGHT = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
+
+  it("advertises extensions and lists pinned-first demo actions with badge/icon", async () => {
+    const bridge = createMockZanBridge();
+    const info = await bridge.connect();
+    expect(info.capabilities).toContain("extensions");
+    expect(hostSupportsExtensions(info, bridge)).toBe(true);
+    const list = await loadExtensions(bridge, info);
+    expect(list.map((e) => e.id)).toEqual([AD, VAULT, NIGHT]);
+    expect(pinnedExtensions(list).map((e) => e.id)).toEqual([AD, VAULT]);
+    expect(list[0]).toMatchObject({ name: "Ad Shield", badgeText: "12", badgeColor: "#D93025", hasPopup: true });
+    for (const e of list) expect(e.iconDataUrl?.startsWith("data:image/")).toBe(true);
+  });
+
+  it("degrades honestly on v0.2.2 hosts: no list, no fake extensions, only chrome://extensions", async () => {
+    const legacy = createMockZanBridge({ legacyHost: true });
+    const info = await legacy.connect();
+    // Exactly the 7 capabilities real engine v0.2.2 advertises: profiles and extensions both off.
+    expect(info.capabilities).toEqual(["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"]);
+    expect(info.capabilities).not.toContain("profiles");
+    expect(info.capabilities).not.toContain("extensions");
+    expect(hostSupportsExtensions(info, legacy)).toBe(false);
+    expect(legacy.listExtensions).toBeUndefined();
+    expect(await loadExtensions(legacy, info)).toEqual([]);
+
+    const before = (await legacy.getSnapshot()).tabs.length;
+    expect(await openExtensionsManager(legacy, info)).toBe(true);
+    const snap = await legacy.getSnapshot();
+    expect(snap.tabs.length).toBe(before + 1);
+    expect(snap.tabs.find((t) => t.active)?.url).toBe("chrome://extensions/");
+
+    // A capability-less host never has listExtensions invoked even if the method exists.
+    const calls: string[] = [];
+    const sneaky = { ...createMockZanBridge(), listExtensions: async () => { calls.push("list"); return []; } };
+    expect(await loadExtensions(sneaky, { ...info, capabilities: ["tabs"] })).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it("pin toggles persist through the host and emit an extensions event in native order", async () => {
+    const bridge = createMockZanBridge();
+    const events: ZanExtensionAction[][] = [];
+    const unsub = bridge.on("extensions", (list) => events.push(list));
+    expect(await bridge.setExtensionPinned!(NIGHT, true)).toBe(true);
+    expect(events.at(-1)!.filter((e) => e.pinned).map((e) => e.id)).toEqual([AD, VAULT, NIGHT]);
+    expect(await bridge.setExtensionPinned!(AD, false)).toBe(true);
+    const latest = await bridge.listExtensions!();
+    expect(latest.map((e) => [e.id, e.pinned])).toEqual([
+      [VAULT, true],
+      [NIGHT, true],
+      [AD, false],
+    ]);
+    unsub();
+    await bridge.setExtensionPinned!(AD, true);
+    expect(events.length).toBe(2);
+    await expect(bridge.setExtensionPinned!("p".repeat(32), true)).rejects.toThrow("extension_not_found");
+  });
+
+  it("trigger runs popup actions and fires onClicked (badge toggle) for popup-less actions", async () => {
+    const bridge = createMockZanBridge();
+    const events: ZanExtensionAction[][] = [];
+    bridge.on("extensions", (list) => events.push(list));
+    expect(await bridge.triggerExtensionAction!(AD)).toBe(true);
+    expect(events.length).toBe(0); // popup actions do not mutate state
+    expect(await bridge.triggerExtensionAction!(NIGHT)).toBe(true);
+    expect(events.at(-1)!.find((e) => e.id === NIGHT)).toMatchObject({ badgeText: "ON", badgeColor: "#188038" });
+    expect(await bridge.triggerExtensionAction!(NIGHT)).toBe(true);
+    expect(events.at(-1)!.find((e) => e.id === NIGHT)?.badgeText).toBeUndefined();
+    expect(bridge.triggeredExtensionIds).toEqual([AD, NIGHT, NIGHT]);
+    await expect(bridge.triggerExtensionAction!("p".repeat(32))).rejects.toThrow("extension_not_found");
+  });
+
+  it("routes native extension calls through window.zan methods or invoke() fallbacks", async () => {
+    const mock = getZanBridge();
+    const invoked: Array<[string, Record<string, unknown> | undefined]> = [];
+    const native = Object.freeze({
+      ...mock,
+      invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+        invoked.push([method, params]);
+        return (method === "listExtensions" ? [] : true) as T;
+      },
+      listExtensions: undefined,
+      triggerExtensionAction: undefined,
+      setExtensionPinned: undefined,
+      openExtensionsPage: undefined,
+    }) as unknown as ZanAPI;
+    const wrapped = wrapNativeZanBridge(native);
+    await wrapped.listExtensions!();
+    await wrapped.triggerExtensionAction!(AD);
+    await wrapped.setExtensionPinned!(AD, false);
+    await wrapped.openExtensionsPage!();
+    expect(invoked).toEqual([
+      ["listExtensions", undefined],
+      ["triggerExtensionAction", { id: AD }],
+      ["setExtensionPinned", { id: AD, pinned: false }],
+      ["openExtensionsPage", undefined],
+    ]);
+  });
+
+  it("never lets pinned icons push the Extensions button out of a 240px sidebar", () => {
+    // 240px sidebar - 8px*2 padding = 224px usable.
+    expect(DEFAULT_EXTENSION_STRIP_WIDTH).toBe(224);
+    const fit = maxInlinePinnedExtensions(224);
+    expect(fit).toBe(5);
+    const used = (n: number) => n * EXTENSION_STRIP_SLOT + 32; // n icons (+gap each) + puzzle button
+    expect(used(fit)).toBeLessThanOrEqual(224);
+    expect(used(6)).toBeGreaterThan(224); // the old fixed cap of 6 overflowed by 12px
+    for (let w = 0; w <= 640; w += 7) {
+      const n = maxInlinePinnedExtensions(w);
+      if (n > 0) expect(used(n)).toBeLessThanOrEqual(w);
+    }
+    expect(maxInlinePinnedExtensions(360)).toBe(9);
+    expect(maxInlinePinnedExtensions(20)).toBe(0);
+    expect(maxInlinePinnedExtensions(Number.NaN)).toBe(0);
+  });
+
+  it("validates host payloads and keeps UI helpers bounded", () => {
+    const list = normalizeExtensionList([
+      { id: AD, name: "Ad Shield", pinned: true, enabled: true, hasPopup: true, badgeText: "1234567", badgeColor: "#ff0000" },
+      { id: AD, name: "dup" },
+      { id: "not-an-id", name: "bad" },
+      { id: VAULT, name: "", iconDataUrl: "javascript:alert(1)", badgeColor: "red" },
+      null,
+    ]);
+    expect(list.map((e) => e.id)).toEqual([AD, VAULT]);
+    expect(list[1]).toEqual({ id: VAULT, name: VAULT, pinned: false, enabled: true, hasPopup: false });
+    expect(normalizeExtensionList({})).toEqual([]);
+    expect(extensionBadgeLabel(list[0].badgeText)).toBe("1234");
+    expect(extensionBadgeLabel(undefined)).toBe("");
+
+    const base = normalizeExtensionList([
+      { id: AD, name: "A", pinned: true },
+      { id: VAULT, name: "B", pinned: false },
+      { id: NIGHT, name: "C", pinned: false },
+    ]);
+    expect(applyPinned(base, NIGHT, true).map((e) => e.id)).toEqual([AD, NIGHT, VAULT]);
+    expect(applyPinned(base, AD, false).map((e) => [e.id, e.pinned])).toEqual([
+      [AD, false],
+      [VAULT, false],
+      [NIGHT, false],
+    ]);
   });
 });

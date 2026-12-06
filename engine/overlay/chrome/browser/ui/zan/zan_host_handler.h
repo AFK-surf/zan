@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_HOST_HANDLER_H_
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -15,6 +16,7 @@
 
 namespace zan {
 
+class ZanExtensionsBridge;
 class ZanShellWebContentsTag;
 
 class ZanHostHandler : public content::WebUIMessageHandler,
@@ -49,6 +51,10 @@ class ZanHostHandler : public content::WebUIMessageHandler,
 
   base::DictValue BuildSnapshot();
   void PushSnapshot();
+  void PushExtensions();
+  bool HandleExtensionsInvoke(int request_id,
+                              const std::string& method,
+                              const base::DictValue& params);
   std::optional<int> FindTabIndexById(int tab_id) const;
 
   raw_ptr<ZanShellWebContentsTag> tag_;
@@ -58,6 +64,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   // before the sidebar WebContents that owns this handler.
   base::CallbackListSubscription peek_state_subscription_;
   base::CallbackListSubscription overlay_request_subscription_;
+  std::unique_ptr<ZanExtensionsBridge> extensions_;
   int64_t revision_ = 0;
   base::WeakPtrFactory<ZanHostHandler> weak_factory_{this};
 };

@@ -2,6 +2,7 @@ import type {
   ZanAllowedCommand,
   ZanCmdKIntent,
   ZanCmdKScope,
+  ZanExtensionAction,
   ZanHostInfo,
   ZanOverlayRequest,
   ZanPeekState,
@@ -15,6 +16,7 @@ export type {
   ZanAllowedCommand,
   ZanCmdKIntent,
   ZanCmdKScope,
+  ZanExtensionAction,
   ZanHostInfo,
   ZanOverlayRequest,
   ZanPeekState,
@@ -188,7 +190,8 @@ export type ActiveOverlay =
   | { kind: "tabContext"; anchor: ContextMenuAnchor }
   | { kind: "folderSettings"; folderId: string; anchor: { x: number; y: number } }
   | { kind: "boosts"; host: string }
-  | { kind: "shortcuts" };
+  | { kind: "shortcuts" }
+  | { kind: "extensions"; anchor: { x: number; y: number } };
 
 export interface PersistedShellData {
   schemaVersion?: number;

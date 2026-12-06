@@ -20,6 +20,7 @@
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/zan/zan_extensions_bridge.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
@@ -29,6 +30,7 @@
 #include "components/tabs/public/tab_interface.h"
 #include "components/version_info/version_info.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
 #include "ui/base/page_transition_types.h"
@@ -124,6 +126,7 @@ ZanHostHandler::~ZanHostHandler() {
 }
 
 void ZanHostHandler::StopObserving() {
+  extensions_.reset();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -175,6 +178,10 @@ void ZanHostHandler::OnJavascriptAllowed() {
     if (observed_model_) {
       observed_model_->AddObserver(this);
     }
+    extensions_ = std::make_unique<ZanExtensionsBridge>(
+        tag_->browser(),
+        base::BindRepeating(&ZanHostHandler::PushExtensions,
+                            weak_factory_.GetWeakPtr()));
   }
   SubscribeToNativeSurfaces();
 }
@@ -194,11 +201,18 @@ void ZanHostHandler::OnTabStripModelChanged(
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
   PushSnapshot();
+  if (extensions_ && selection.active_tab_changed()) {
+    extensions_->NotifyActiveTabChanged();
+  }
 }
 
 void ZanHostHandler::OnTabChangedAt(tabs::TabInterface* tab,
                                     TabChangeType change_type) {
   PushSnapshot();
+  // Navigations reset per-tab badges/icons; refresh for the visible tab only.
+  if (extensions_ && tab && tab->IsActivated()) {
+    extensions_->NotifyActiveTabChanged();
+  }
 }
 
 void ZanHostHandler::OnTabPinnedStateChanged(tabs::TabInterface* tab,
@@ -309,6 +323,66 @@ void ZanHostHandler::PushSnapshot() {
                          base::Value(BuildSnapshot()));
 }
 
+void ZanHostHandler::PushExtensions() {
+  if (!IsJavascriptAllowed() || !extensions_) {
+    return;
+  }
+  CallJavascriptFunction("window.__zanEmit", base::Value("extensions"),
+                         base::Value(extensions_->ListActions()));
+}
+
+bool ZanHostHandler::HandleExtensionsInvoke(int request_id,
+                                            const std::string& method,
+                                            const base::DictValue& params) {
+  if (method != "listExtensions" && method != "triggerExtensionAction" &&
+      method != "setExtensionPinned" && method != "openExtensionsPage") {
+    return false;
+  }
+  if (!extensions_) {
+    Reject(request_id, "extensions_unavailable");
+    return true;
+  }
+  if (method == "listExtensions") {
+    Resolve(request_id, base::Value(extensions_->ListActions()));
+    return true;
+  }
+  if (method == "openExtensionsPage") {
+    extensions_->OpenExtensionsPage();
+    Resolve(request_id, base::Value(true));
+    return true;
+  }
+  const std::string* id = params.FindString("id");
+  if (!id || id->empty()) {
+    Reject(request_id, "missing_extension_id");
+    return true;
+  }
+  std::string error;
+  if (method == "triggerExtensionAction") {
+    // ExecuteUserAction() grants activeTab, so require a real gesture verified
+    // in the browser process. Consume (not just check) it so one click cannot
+    // be replayed into several triggers.
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
+    error = extensions_->TriggerAction(*id);
+  } else {
+    auto pinned = params.FindBool("pinned");
+    if (!pinned) {
+      Reject(request_id, "invalid_extension_pin");
+      return true;
+    }
+    error = extensions_->SetPinned(*id, *pinned);
+  }
+  if (!error.empty()) {
+    Reject(request_id, error);
+    return true;
+  }
+  Resolve(request_id, base::Value(true));
+  return true;
+}
+
 void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
   if (args.size() < 2 || !args[0].is_int() || !args[1].is_string()) {
     return;
@@ -339,7 +413,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     base::ListValue caps;
     for (const char* cap :
          {"tabs", "split", "pin", "navigate", "commands", "sidebar", "reload",
-          "profiles"}) {
+          "profiles", "extensions"}) {
       caps.Append(cap);
     }
     if (tag_->overlay()) {
@@ -711,6 +785,10 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
               self->Resolve(req_id, base::Value(switched != nullptr));
             },
             weak_factory_.GetWeakPtr(), request_id));
+    return;
+  }
+
+  if (HandleExtensionsInvoke(request_id, method, params)) {
     return;
   }
 

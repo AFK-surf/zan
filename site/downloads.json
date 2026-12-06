@@ -1,0 +1,11 @@
+{
+  "version": "",
+  "macos": {
+    "url": "https://github.com/AFK-surf/zan/releases/latest",
+    "label": "Apple Silicon, DMG"
+  },
+  "windows": {
+    "url": "https://github.com/AFK-surf/zan/releases/latest",
+    "label": "x64, Installer"
+  }
+}

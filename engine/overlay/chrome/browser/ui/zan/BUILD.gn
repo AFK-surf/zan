@@ -5,6 +5,8 @@ source_set("zan") {
     "zan_switches.h",
   ]
   sources = [
+    "zan_extensions_bridge.cc",
+    "zan_extensions_bridge.h",
     "zan_host_handler.cc",
     "zan_host_handler.h",
     "zan_overlay_widget.cc",
@@ -26,6 +28,7 @@ source_set("zan") {
     "//ui/views/controls/webview",
   ]
   deps = [
+    "//base:i18n",
     "//cc/paint",
     "//chrome/app:command_ids",
     "//chrome/browser:browser_process",
@@ -34,15 +37,20 @@ source_set("zan") {
     "//chrome/browser/ui:browser_commands",
     "//chrome/browser/ui:browser_tabstrip",
     "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/extensions",
     "//chrome/browser/ui/navigator",
     "//chrome/browser/ui/tabs",
     "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tab_strip",
+    "//chrome/browser/ui/toolbar",
     "//chrome/common:constants",
+    "//components/sessions",
     "//components/split_tabs",
     "//components/tabs:public",
     "//components/version_info",
     "//content/public/common",
+    "//extensions/browser",
+    "//extensions/common",
     "//services/network/public/mojom",
     "//skia",
     "//ui/base",

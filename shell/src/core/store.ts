@@ -20,6 +20,7 @@ import type {
   ZanAllowedCommand,
   ZanCmdKIntent,
   ZanCmdKScope,
+  ZanExtensionAction,
   ZanHostInfo,
   ZanOverlayRequest,
   ZanProfileInfo,
@@ -28,6 +29,13 @@ import type {
 } from "./types";
 import { getZanBridge, type ZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
+import {
+  applyPinned,
+  hostSupportsExtensions,
+  loadExtensions,
+  normalizeExtensionList,
+  openExtensionsManager,
+} from "./extensions";
 import {
   cleanTrackingUrl,
   createSpaceDefaultTheme,
@@ -903,6 +911,105 @@ export function useZanShell() {
     [activeProfile.id, hasProfileHost, bridge, refreshProfiles, showToast],
   );
 
+  // Chrome extensions (host capability "extensions"; v0.2.2 hosts get an empty list, never fakes).
+  const hasExtensionsHost = hostSupportsExtensions(hostInfo, bridge);
+  const [extensions, setExtensions] = useState<ZanExtensionAction[]>([]);
+
+  const refreshExtensions = useCallback(async () => {
+    try {
+      setExtensions(await loadExtensions(bridge, hostInfo));
+    } catch {
+      // keep the last known list
+    }
+  }, [bridge, hostInfo]);
+
+  useEffect(() => {
+    if (!hasExtensionsHost) {
+      setExtensions([]);
+      return;
+    }
+    let alive = true;
+    const unsub = bridge.on("extensions", (list) => {
+      if (alive) setExtensions(normalizeExtensionList(list));
+    });
+    void loadExtensions(bridge, hostInfo)
+      .then((list) => {
+        if (alive) setExtensions(list);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, [hasExtensionsHost, bridge, hostInfo]);
+
+  const openExtensionsPage = useCallback(async () => {
+    setOverlay({ kind: "none" });
+    try {
+      await openExtensionsManager(bridge, hostInfo);
+    } catch (err) {
+      showToast({ kind: "error", title: "Could not open Extensions", subtitle: String(err) });
+    }
+  }, [bridge, hostInfo, showToast]);
+
+  const openExtensionsPanel = useCallback(
+    (anchor: { x: number; y: number }) => {
+      if (!hasExtensionsHost) {
+        void openExtensionsPage();
+        return;
+      }
+      void refreshExtensions();
+      setOverlay((prev) => (prev.kind === "extensions" ? { kind: "none" } : { kind: "extensions", anchor }));
+    },
+    [hasExtensionsHost, openExtensionsPage, refreshExtensions],
+  );
+
+  const triggerExtension = useCallback(
+    async (id: string): Promise<boolean> => {
+      if (!hasExtensionsHost || typeof bridge.triggerExtensionAction !== "function") return false;
+      const ext = extensions.find((e) => e.id === id);
+      // Close our popover first so the native popup (anchored in the toolbar) gets focus.
+      setOverlay({ kind: "none" });
+      try {
+        const ok = await bridge.triggerExtensionAction(id);
+        if (ok && !bridge.isNativeHost && ext?.hasPopup) {
+          showToast({
+            kind: "info",
+            title: `${ext.name} popup`,
+            subtitle: "Opens as the real MV3 popup in the Zan host.",
+          });
+        }
+        return ok;
+      } catch (err) {
+        showToast({ kind: "error", title: `Could not run ${ext?.name || "extension"}`, subtitle: String(err) });
+        return false;
+      }
+    },
+    [hasExtensionsHost, bridge, extensions, showToast],
+  );
+
+  const setExtensionPinned = useCallback(
+    async (id: string, pinned: boolean): Promise<boolean> => {
+      if (!hasExtensionsHost || typeof bridge.setExtensionPinned !== "function") return false;
+      setExtensions((prev) => applyPinned(prev, id, pinned));
+      try {
+        const ok = await bridge.setExtensionPinned(id, pinned);
+        if (!ok) await refreshExtensions();
+        return ok;
+      } catch (err) {
+        await refreshExtensions();
+        const reason = err instanceof Error ? err.message : String(err);
+        showToast({
+          kind: "error",
+          title: pinned ? "Could not pin extension" : "Could not unpin extension",
+          subtitle: reason === "pin_forced_by_policy" ? "Pinned by your administrator." : reason,
+        });
+        return false;
+      }
+    },
+    [hasExtensionsHost, bridge, refreshExtensions, showToast],
+  );
+
   const openCmdK = useCallback(
     (req?: Partial<Omit<ZanOverlayRequest, "kind">>) => {
       const intent: ZanCmdKIntent = req?.intent ?? "command";
@@ -1709,7 +1816,7 @@ export function useZanShell() {
           await executeCommand("toggleDevTools");
           break;
         case "open_extensions":
-          await executeCommand("openExtensions");
+          await openExtensionsPage();
           break;
         case "open_settings":
           await executeCommand("openSettings");
@@ -1761,6 +1868,7 @@ export function useZanShell() {
       triggerCapture,
       reloadShell,
       openCmdK,
+      openExtensionsPage,
       surface,
       bridge.isNativeHost,
       hasPeekHost,
@@ -1830,6 +1938,13 @@ export function useZanShell() {
     hasOverlayHost,
     hasProfileHost,
     hasPeekHost,
+    hasExtensionsHost,
+    extensions,
+    refreshExtensions,
+    openExtensionsPanel,
+    openExtensionsPage,
+    triggerExtension,
+    setExtensionPinned,
     profiles,
     activeProfile,
     createProfile,

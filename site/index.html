@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zan Browser</title>
+  <meta name="description" content="Download Zan for macOS (Apple Silicon) or Windows (x64).">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="stage">
+    <h1 class="mark">Zan</h1>
+    <div class="downloads" role="group" aria-label="Download Zan">
+      <a class="dl" data-platform="macos" href="https://github.com/AFK-surf/zan/releases/latest">
+        <span class="dl-title">Download for macOS</span>
+        <span class="dl-sub" data-label>Apple Silicon, DMG</span>
+      </a>
+      <a class="dl" data-platform="windows" href="https://github.com/AFK-surf/zan/releases/latest">
+        <span class="dl-title">Download for Windows</span>
+        <span class="dl-sub" data-label>x64, Installer</span>
+      </a>
+    </div>
+    <p class="version" hidden></p>
+  </main>
+  <footer class="foot">
+    <a href="https://github.com/AFK-surf/zan/releases">Releases</a>
+  </footer>
+</body>
+</html>
