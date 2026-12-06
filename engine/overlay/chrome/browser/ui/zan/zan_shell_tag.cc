@@ -7,12 +7,23 @@ WEB_CONTENTS_USER_DATA_KEY_IMPL(ZanShellWebContentsTag);
 ZanShellWebContentsTag::ZanShellWebContentsTag(
     content::WebContents* contents,
     BrowserWindowInterface* browser,
-    tabs::VerticalTabStripStateController* state_controller)
+    tabs::VerticalTabStripStateController* state_controller,
+    ZanShellSurface surface,
+    ZanOverlayWidget* overlay,
+    ZanPeekWidget* peek)
     : content::WebContentsUserData<ZanShellWebContentsTag>(*contents),
       browser_(browser),
-      state_controller_(state_controller) {}
+      state_controller_(state_controller),
+      surface_(surface),
+      overlay_(overlay),
+      peek_(peek) {}
 
 ZanShellWebContentsTag::~ZanShellWebContentsTag() = default;
+
+void ZanShellWebContentsTag::ClearNativeSurfaces() {
+  overlay_ = nullptr;
+  peek_ = nullptr;
+}
 
 void ZanShellWebContentsTag::SetCaptionInsets(int top, int leading) {
   top_caption_inset_ = top;

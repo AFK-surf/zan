@@ -20,6 +20,7 @@ import {
 import { spaceCarouselWidth, spaceDotMetrics } from "./spaceDots";
 import { buildActionCatalog, buildCommandPaletteRows, evaluateSafeCalc } from "./commandRank";
 import { getZanBridge, wrapNativeZanBridge } from "./bridge";
+import { describePeekError, isPeekableUrl } from "./peek";
 import { computeMoveTabIndex, defaultPersistedData, migrateLegacyNativeData, reconcileTabSpaceMap } from "./store";
 import type { SpaceItem } from "./types";
 
@@ -437,5 +438,190 @@ describe("MockZanBridge contract parity with host-api.d.ts", () => {
     await bridge.renameProfile!(created.id, "Client Alpha");
     const after = await bridge.listProfiles!();
     expect(after.find((p) => p.id === created.id)?.name).toBe("Client Alpha");
+  });
+
+});
+
+describe("Arc Peek (host capability \"peek\")", () => {
+  const catalogCtx = {
+    activeTab: null,
+    spaces: defaultPersistedData(true).spaces,
+    activeSpaceId: "work",
+    tabs: [],
+    bookmarks: [],
+    history: [],
+    closedCount: 0,
+    isMac: true,
+    sidebarCollapsed: false,
+    bookmarksBarVisible: false,
+    dark: false,
+  };
+
+  it("only allows http(s) URLs into Peek, mirroring ZanPeekWidget::IsAllowedUrl", () => {
+    expect(isPeekableUrl("https://example.com/a?b=1")).toBe(true);
+    expect(isPeekableUrl("http://localhost:8080/")).toBe(true);
+    for (const bad of [
+      "javascript:alert(1)",
+      "JavaScript:alert(1)",
+      "file:///etc/passwd",
+      "chrome://settings/",
+      "chrome://zan-shell.top-chrome/",
+      "data:text/html,hi",
+      "blob:https://example.com/uuid",
+      "about:blank",
+      "example.com",
+      "",
+      null,
+      undefined,
+    ]) {
+      expect(isPeekableUrl(bad)).toBe(false);
+    }
+    expect(describePeekError(new Error("active_tab_already_split"))).toMatch(/Split View/);
+    expect(describePeekError(new Error("something_else"))).toBe("something_else");
+  });
+
+  it("re-enables Peek actions in native hosts only when the host advertises \"peek\"", () => {
+    const v022 = buildActionCatalog({ ...catalogCtx, isNativeHost: true, canPeek: false });
+    expect(v022.some((a) => a.id === "toggle_peek")).toBe(false);
+    const withPeek = buildActionCatalog({ ...catalogCtx, isNativeHost: true, canPeek: true });
+    expect(withPeek.some((a) => a.id === "toggle_peek")).toBe(true);
+    // Boosts / Reader stay preview-only regardless of Peek support.
+    expect(withPeek.some((a) => a.id === "toggle_boosts" || a.id === "toggle_reader_mode")).toBe(false);
+    const preview = buildActionCatalog({ ...catalogCtx, isNativeHost: false });
+    expect(preview.some((a) => a.id === "toggle_peek")).toBe(true);
+  });
+
+  it("MockZanBridge opens, renavigates and closes Peek through the snapshot", async () => {
+    const bridge = getZanBridge();
+    const info = await bridge.connect();
+    expect(info.capabilities).toContain("peek");
+    const seen: boolean[] = [];
+    const off = bridge.on("snapshot", (snap) => seen.push(Boolean(snap.peek?.open)));
+
+    const before = await bridge.getSnapshot();
+    expect(before.peek).toEqual({ open: false, url: "", title: "", loading: false });
+    expect(await bridge.closePeek!()).toBe(false);
+
+    await expect(bridge.openPeek!("javascript:alert(1)")).rejects.toThrow("peek_url_not_allowed");
+    await expect(bridge.openPeek!("file:///etc/passwd")).rejects.toThrow("peek_url_not_allowed");
+    await expect(bridge.openPeek!("chrome://settings/")).rejects.toThrow("peek_url_not_allowed");
+    expect((await bridge.getSnapshot()).peek?.open).toBe(false);
+
+    expect(await bridge.openPeek!("https://example.com/article")).toBe(true);
+    let snap = await bridge.getSnapshot();
+    expect(snap.peek).toMatchObject({ open: true, url: "https://example.com/article", title: "example.com" });
+    // Peek is not a tab: the tab strip is untouched.
+    expect(snap.tabs.length).toBe(before.tabs.length);
+    expect(snap.activeTabId).toBe(before.activeTabId);
+
+    expect(await bridge.openPeek!("https://example.org/next")).toBe(true);
+    snap = await bridge.getSnapshot();
+    expect(snap.peek?.url).toBe("https://example.org/next");
+
+    expect(await bridge.closePeek!()).toBe(true);
+    snap = await bridge.getSnapshot();
+    expect(snap.peek?.open).toBe(false);
+    expect(seen).toEqual([true, true, false]);
+    off();
+  });
+
+  it("MockZanBridge promotes Peek to a new active tab right after the active tab", async () => {
+    const bridge = getZanBridge();
+    const before = await bridge.getSnapshot();
+    const activeIdx = before.tabs.findIndex((t) => t.active);
+    await expect(bridge.promotePeekToTab!()).rejects.toThrow("peek_not_open");
+
+    await bridge.openPeek!("https://example.com/promote");
+    expect(await bridge.promotePeekToTab!()).toBe(true);
+    const after = await bridge.getSnapshot();
+    expect(after.peek?.open).toBe(false);
+    expect(after.tabs.length).toBe(before.tabs.length + 1);
+    const promoted = after.tabs[activeIdx + 1];
+    expect(promoted.url).toBe("https://example.com/promote");
+    expect(promoted.active).toBe(true);
+    expect(after.activeTabId).toBe(promoted.id);
+    expect(after.tabs.filter((t) => t.active).length).toBe(1);
+  });
+
+  it("MockZanBridge opens Peek in Split View next to the active tab and refuses an already-split tab", async () => {
+    const bridge = getZanBridge();
+    const before = await bridge.getSnapshot();
+    const active = before.tabs.find((t) => t.active)!;
+
+    await bridge.openPeek!("https://example.com/split");
+    expect(await bridge.openPeekInSplit!()).toBe(true);
+    const after = await bridge.getSnapshot();
+    expect(after.peek?.open).toBe(false);
+    const activeAfter = after.tabs.find((t) => t.id === active.id)!;
+    const partner = after.tabs.find((t) => t.url === "https://example.com/split")!;
+    expect(activeAfter.active).toBe(true);
+    expect(partner.active).toBe(false);
+    expect(activeAfter.splitId).not.toBeNull();
+    expect(partner.splitId).toBe(activeAfter.splitId);
+    expect(partner.index).toBe(activeAfter.index + 1);
+
+    // A tab can only belong to one split: Peek stays open and nothing changes.
+    await bridge.openPeek!("https://example.com/second");
+    await expect(bridge.openPeekInSplit!()).rejects.toThrow("active_tab_already_split");
+    const unchanged = await bridge.getSnapshot();
+    expect(unchanged.peek?.open).toBe(true);
+    expect(unchanged.tabs.length).toBe(after.tabs.length);
+  });
+
+  it("MockZanBridge discards Peek when switching Profiles", async () => {
+    const bridge = getZanBridge();
+    await bridge.openPeek!("https://example.com/work-only");
+    await bridge.switchProfile!("Profile 1");
+    expect((await bridge.getSnapshot()).peek?.open).toBe(false);
+  });
+
+  it("forwards Peek calls from a frozen native window.zan, via invoke() when the methods are absent", async () => {
+    const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+    const mock = getZanBridge();
+    const frozenNative = Object.freeze({
+      protocol: mock.protocol,
+      connect: mock.connect,
+      getSnapshot: mock.getSnapshot,
+      invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+        calls.push([method, params]);
+        return true as T;
+      },
+      on: mock.on,
+      activateTab: mock.activateTab,
+      createTab: mock.createTab,
+      closeTab: mock.closeTab,
+      moveTab: mock.moveTab,
+      setTabPinned: mock.setTabPinned,
+      toggleSplit: mock.toggleSplit,
+      navigate: mock.navigate,
+      executeCommand: mock.executeCommand,
+      setSidebarCollapsed: mock.setSidebarCollapsed,
+      reloadShell: mock.reloadShell,
+    });
+    const wrapped = wrapNativeZanBridge(frozenNative);
+    await wrapped.openPeek!("https://example.com/");
+    await wrapped.closePeek!();
+    await wrapped.promotePeekToTab!();
+    await wrapped.openPeekInSplit!();
+    expect(calls).toEqual([
+      ["openPeek", { url: "https://example.com/" }],
+      ["closePeek", undefined],
+      ["promotePeekToTab", undefined],
+      ["openPeekInSplit", undefined],
+    ]);
+
+    let direct = "";
+    const withMethods = wrapNativeZanBridge(
+      Object.freeze({
+        ...frozenNative,
+        openPeek: async (url: string) => {
+          direct = url;
+          return true;
+        },
+      }),
+    );
+    await withMethods.openPeek!("https://example.net/");
+    expect(direct).toBe("https://example.net/");
+    expect(calls.length).toBe(4);
   });
 });

@@ -27,12 +27,25 @@ export interface ZanProfileInfo {
   isDefault: boolean;
 }
 
+/**
+ * Native Arc Peek state (present when connect().capabilities.includes("peek")).
+ * The previewed page is a real Chromium WebContents in the current Profile,
+ * shown in a floating card above BrowserView (not an <iframe>).
+ */
+export interface ZanPeekState {
+  open: boolean;
+  url: string;
+  title: string;
+  loading: boolean;
+}
+
 export interface ZanSnapshot {
   revision: number;
   activeTabId: number;
   profile?: ZanProfileInfo;
   sidebar: ZanSidebarState;
   tabs: ZanTab[];
+  peek?: ZanPeekState;
 }
 
 export interface ZanHostInfo {
@@ -89,6 +102,20 @@ export interface ZanAPI {
    */
   openOverlay?(req: ZanOverlayRequest): Promise<boolean>;
   closeOverlay?(): Promise<boolean>;
+  /**
+   * Optional native Arc Peek host methods (advertised via connect().capabilities.includes("peek")).
+   * Only http:// and https:// URLs are accepted (rejects with "peek_url_not_allowed").
+   */
+  openPeek?(url: string): Promise<boolean>;
+  /** Resolves whether a Peek was open. */
+  closePeek?(): Promise<boolean>;
+  /** Moves the Peek page (same WebContents and history) into a new active tab next to the current one. */
+  promotePeekToTab?(): Promise<boolean>;
+  /**
+   * Moves the Peek page into a native M159 Split View next to the active tab.
+   * Rejects with "active_tab_already_split" when the active tab is already in a split (Peek stays open).
+   */
+  openPeekInSplit?(): Promise<boolean>;
   /**
    * Optional multi-profile host methods (advertised via connect().capabilities.includes("profiles")).
    * Backed by Chromium ProfileManager + ProfileAttributesStorage for full Cookie/Storage/Extension isolation.

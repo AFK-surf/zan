@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ZanCmdKIntent, ZanCmdKScope } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import { buildCommandPaletteRows, looksLikeUrl, type CommandPaletteRow } from "../core/commandRank";
+import { isPeekableUrl } from "../core/peek";
 import { shellPaletteSelectedFill } from "../core/theme";
 import { ShellIcon, SiteTile } from "./Icons";
 
@@ -58,6 +59,7 @@ export function CommandPalette({
           bookmarksBarVisible: shell.data.bookmarksBarVisible,
           dark: shell.dark,
           isNativeHost: shell.isNativeHost,
+          canPeek: shell.hasPeekHost,
         },
         8,
       ),
@@ -77,6 +79,7 @@ export function CommandPalette({
       shell.data.bookmarksBarVisible,
       shell.dark,
       shell.isNativeHost,
+      shell.hasPeekHost,
     ],
   );
 
@@ -94,7 +97,29 @@ export function CommandPalette({
     }
   }, [safeIdx]);
 
-  const executeRow = async (row: CommandPaletteRow) => {
+  // Arc: Shift+Enter / Shift+Click previews a page result in Peek instead of opening it.
+  const canPeekRow = (row: CommandPaletteRow | undefined): row is CommandPaletteRow & { url: string } =>
+    Boolean(
+      shell.hasPeekHost &&
+        row?.url &&
+        (row.kind === "switchTab" ||
+          row.kind === "bookmark" ||
+          row.kind === "history" ||
+          row.kind === "navigateUrl" ||
+          row.kind === "searchWeb") &&
+        isPeekableUrl(row.url),
+    );
+
+  const peekRow = async (row: CommandPaletteRow & { url: string }) => {
+    onClose();
+    await shell.openPeek(row.url);
+  };
+
+  const executeRow = async (row: CommandPaletteRow, opts?: { peek?: boolean }) => {
+    if (opts?.peek && canPeekRow(row)) {
+      await peekRow(row);
+      return;
+    }
     onClose();
     switch (row.kind) {
       case "switchTab":
@@ -138,11 +163,11 @@ export function CommandPalette({
   const trimmedQuery = query.trim();
   const leadingUrl = scope === "all" && trimmedQuery && looksLikeUrl(trimmedQuery) ? trimmedQuery : "";
 
-  const submitPalette = () => {
+  const submitPalette = (peek = false) => {
     if (scope === "tabs") {
       // Tab-only search must never send unmatched queries out to a web search engine.
       const chosenTab = rows[safeIdx];
-      if (chosenTab) void executeRow(chosenTab);
+      if (chosenTab) void executeRow(chosenTab, { peek });
       return;
     }
     if (!trimmedQuery && !userNavigated && intent === "navigate") {
@@ -151,7 +176,7 @@ export function CommandPalette({
     }
     const chosen = rows[safeIdx];
     if (chosen) {
-      void executeRow(chosen);
+      void executeRow(chosen, { peek });
     } else if (trimmedQuery) {
       onClose();
       if (intent === "newTab") void shell.createTab(trimmedQuery);
@@ -241,7 +266,7 @@ export function CommandPalette({
                   setSelectedIndex(0);
                 } else if (e.key === "Enter") {
                   e.preventDefault();
-                  submitPalette();
+                  submitPalette(e.shiftKey);
                 } else if (e.key === "ArrowDown") {
                   e.preventDefault();
                   setUserNavigated(true);
@@ -321,7 +346,7 @@ export function CommandPalette({
                           setUserNavigated(true);
                         }
                       }}
-                      onClick={() => void executeRow(row)}
+                      onClick={(e) => void executeRow(row, { peek: e.shiftKey })}
                     >
                       {showsSite ? (
                         <SiteTile url={row.url || ""} size={18} isNativeHost={shell.isNativeHost} />
@@ -416,6 +441,7 @@ export function CommandPalette({
               <span>⌘L Edit URL</span>
               <span>⌘T New Tab</span>
               <span>⇧⌘A Tabs</span>
+              {shell.hasPeekHost && <span>⇧↵ Peek</span>}
               <span>Esc Close</span>
             </div>
           )}

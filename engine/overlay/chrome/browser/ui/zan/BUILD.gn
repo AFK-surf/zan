@@ -7,6 +7,10 @@ source_set("zan") {
   sources = [
     "zan_host_handler.cc",
     "zan_host_handler.h",
+    "zan_overlay_widget.cc",
+    "zan_overlay_widget.h",
+    "zan_peek_widget.cc",
+    "zan_peek_widget.h",
     "zan_shell_data_source.cc",
     "zan_shell_data_source.h",
     "zan_shell_tag.cc",
@@ -22,6 +26,7 @@ source_set("zan") {
     "//ui/views/controls/webview",
   ]
   deps = [
+    "//cc/paint",
     "//chrome/app:command_ids",
     "//chrome/browser:browser_process",
     "//chrome/browser/profiles",
@@ -40,6 +45,13 @@ source_set("zan") {
     "//services/network/public/mojom",
     "//skia",
     "//ui/base",
+    "//ui/color:color_headers",
+    "//ui/events",
+    "//ui/events:event_constants",
+    "//ui/events:events_base",
+    "//ui/gfx",
+    "//ui/gfx/geometry",
+    "//ui/views",
     "//url",
   ]
 }

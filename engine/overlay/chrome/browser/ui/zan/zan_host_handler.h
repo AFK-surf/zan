@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
@@ -40,6 +41,8 @@ class ZanHostHandler : public content::WebUIMessageHandler,
 
  private:
   void StopObserving();
+  void SubscribeToNativeSurfaces();
+  void EmitOverlayRequest(const base::Value& request);
   void HandleInvoke(const base::ListValue& args);
   void Resolve(int request_id, base::Value result);
   void Reject(int request_id, const std::string& message);
@@ -50,6 +53,11 @@ class ZanHostHandler : public content::WebUIMessageHandler,
 
   raw_ptr<ZanShellWebContentsTag> tag_;
   raw_ptr<TabStripModel> observed_model_ = nullptr;
+  // Both are safe to outlive their lists (CallbackListSubscription unbinds
+  // through a WeakPtr), which matters because the surfaces are destroyed
+  // before the sidebar WebContents that owns this handler.
+  base::CallbackListSubscription peek_state_subscription_;
+  base::CallbackListSubscription overlay_request_subscription_;
   int64_t revision_ = 0;
   base::WeakPtrFactory<ZanHostHandler> weak_factory_{this};
 };

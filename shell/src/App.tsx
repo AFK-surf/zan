@@ -77,7 +77,7 @@ export function App() {
         }
         if (shell.peekUrl) {
           e.preventDefault();
-          shell.setPeekUrl(null);
+          void shell.closePeek();
           return;
         }
         if (shell.sidebarMode !== "tabs") {
