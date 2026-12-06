@@ -47,6 +47,8 @@ export interface CommandActionContext {
   bookmarksBarVisible: boolean;
   dark: boolean;
   isNativeHost: boolean;
+  /** Host advertises the "peek" capability (native ZanPeekWidget or MockZanBridge). */
+  canPeek?: boolean;
 }
 
 function mod(isMac: boolean, key: string): string {
@@ -151,6 +153,7 @@ interface ActionSpec {
 
 export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const { isMac, activeTab, spaces, activeSpaceId, tabs, closedCount, sidebarCollapsed, bookmarksBarVisible, dark, isNativeHost } = ctx;
+  const canPeek = ctx.canPeek ?? !isNativeHost;
   const activeSpace = spaces.find((s) => s.id === activeSpaceId);
   const spaceName = activeSpace?.name || "Space";
   const todayClearable = tabs.filter((t) => t.spaceId === activeSpaceId && !t.pinned && !t.favoriteId && !t.folderId && !t.active).length;
@@ -158,7 +161,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const list: ActionSpec[] = [
     { id: "new_tab", title: "New tab", subtitle: `Open a blank tab in ${spaceName}`, shortcut: mod(isMac, "T"), icon: "plus", keywords: "new tab open blank" },
     { id: "toggle_split_view", title: activeTab?.splitId ? "Close split view" : "Open split view", subtitle: "Show two pages side by side", shortcut: shiftMod(isMac, "\\"), icon: "panel-right", keywords: "split view dual pane side by side" },
-    ...(!isNativeHost
+    ...(canPeek
       ? [
           { id: "toggle_peek", title: "Open Peek preview", subtitle: "Preview a link without leaving this page", shortcut: shiftMod(isMac, "P"), icon: "external-link", keywords: "peek preview floating modal" },
         ]

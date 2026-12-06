@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { SiteBoost, ShellTab } from "../core/types";
 import type { ZanShellStore } from "../core/store";
+import { isPeekableUrl } from "../core/peek";
 import { FOLDER_COLOR_PALETTE, shellUrlParts } from "../core/theme";
 import { ShellIcon, SiteTile } from "./Icons";
 import { SpaceThemeEditor } from "./SpaceThemeEditor";
@@ -240,18 +241,18 @@ export function ShellOverlays({
                   <span className="zan-menu-item-label">{shell.activeTab?.splitId ? "Close split view" : "Open split view"}</span>
                   <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘\\" : "Ctrl+Shift+\\"}</span>
                 </button>
+                {shell.hasPeekHost && (
+                  <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_peek")}>
+                    <ShellIcon name="external-link" size={15} />
+                    <span className="zan-menu-item-label">{shell.peekUrl ? "Close Peek" : "Open Peek preview"}</span>
+                    <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘P" : "Ctrl+Shift+P"}</span>
+                  </button>
+                )}
                 {!shell.isNativeHost && (
-                  <>
-                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_peek")}>
-                      <ShellIcon name="external-link" size={15} />
-                      <span className="zan-menu-item-label">Open Peek preview</span>
-                      <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘P" : "Ctrl+Shift+P"}</span>
-                    </button>
-                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("capture_screenshot")}>
-                      <ShellIcon name="camera" size={15} />
-                      <span className="zan-menu-item-label">Capture screenshot</span>
-                    </button>
-                  </>
+                  <button type="button" className="zan-menu-item" onClick={() => shell.runAction("capture_screenshot")}>
+                    <ShellIcon name="camera" size={15} />
+                    <span className="zan-menu-item-label">Capture screenshot</span>
+                  </button>
                 )}
                 <div className="zan-menu-sep" />
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("find")}>
@@ -317,8 +318,8 @@ export function ShellOverlays({
                         <ShellIcon name="panel-right" size={15} />
                         <span className="zan-menu-item-label">{tab.splitId ? "Close Split View" : "Open in Split View"}</span>
                       </button>
-                      {!shell.isNativeHost && (
-                        <button type="button" className="zan-menu-item" onClick={() => { close(); shell.setPeekUrl(tab.url); }}>
+                      {shell.hasPeekHost && isPeekableUrl(tab.url) && (
+                        <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.openPeek(tab.url); }}>
                           <ShellIcon name="external-link" size={15} />
                           <span className="zan-menu-item-label">Open in Peek</span>
                         </button>
@@ -375,6 +376,12 @@ export function ShellOverlays({
                         <ShellIcon name="external-link" size={15} />
                         <span className="zan-menu-item-label">Open {fav.title}</span>
                       </button>
+                      {shell.hasPeekHost && isPeekableUrl(fav.url) && (
+                        <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.openPeek(fav.url); }}>
+                          <ShellIcon name="external-link" size={15} />
+                          <span className="zan-menu-item-label">Open in Peek</span>
+                        </button>
+                      )}
                       <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.copyCleanUrl(fav.url); }}>
                         <ShellIcon name="copy" size={15} />
                         <span className="zan-menu-item-label">Copy URL</span>
@@ -427,7 +434,8 @@ export function ShellOverlays({
                 ["Reopen closed tab", isMac ? "⇧⌘T" : "Ctrl+Shift+T"],
                 ["Toggle sidebar", isMac ? "⌘S" : "Ctrl+S"],
                 ["Split view", isMac ? "⇧⌘\\" : "Ctrl+Shift+\\"],
-                ["Peek preview", isMac ? "⇧⌘P" : "Ctrl+Shift+P"],
+                ...(shell.hasPeekHost ? [["Peek preview", isMac ? "⇧⌘P" : "Ctrl+Shift+P"]] : []),
+                ...(shell.hasPeekHost ? [["Peek a link or result", isMac ? "⇧ Click / ⇧↵" : "Shift+Click / Shift+Enter"]] : []),
                 ["Search all tabs", isMac ? "⇧⌘A" : "Ctrl+Shift+A"],
                 ["Copy clean URL", isMac ? "⇧⌘C" : "Ctrl+Shift+C"],
                 ["Boosts editor", isMac ? "⇧⌘E" : "Ctrl+Shift+E"],

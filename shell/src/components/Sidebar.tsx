@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FolderItem, ShellTab } from "../core/types";
 import type { ZanShellStore } from "../core/store";
+import { isPeekableUrl } from "../core/peek";
 import { isBlankOrNewTabUrl, shellUrlParts } from "../core/theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "../core/spaceDots";
 import { ShellIcon, SiteTile } from "./Icons";
@@ -511,7 +512,14 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                     className={`zan-fav-tile${isActive ? " is-active" : ""}`}
                     title={fav.title}
                     aria-label={fav.title}
-                    onClick={() => void shell.selectFavorite(fav)}
+                    onClick={(e) => {
+                      // Arc: Shift+Click previews the Favorite in Peek.
+                      if (e.shiftKey && shell.hasPeekHost && isPeekableUrl(fav.url)) {
+                        void shell.openPeek(fav.url);
+                        return;
+                      }
+                      void shell.selectFavorite(fav);
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       shell.setOverlay({
@@ -934,14 +942,23 @@ function TabRow({
             onLeave();
           }}
           onPointerDown={onPointerDown}
-          onClick={() => {
+          onClick={(e) => {
             if (suppressClickRef.current) return;
             onLeave();
+            // Arc: Shift+Click previews the tab's page in Peek without switching tabs.
+            if (e.shiftKey && shell.hasPeekHost && isPeekableUrl(tab.url)) {
+              void shell.openPeek(tab.url);
+              return;
+            }
             void shell.activateTab(tab.id);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
+              if (e.key === "Enter" && e.shiftKey && shell.hasPeekHost && isPeekableUrl(tab.url)) {
+                void shell.openPeek(tab.url);
+                return;
+              }
               void shell.activateTab(tab.id);
             }
           }}

@@ -28,6 +28,7 @@ import type {
   ZanTab,
 } from "./types";
 import { getZanBridge, type ZanBridge } from "./bridge";
+import { describePeekError, isPeekableUrl } from "./peek";
 import {
   applyPinned,
   hostSupportsExtensions,
@@ -232,6 +233,17 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
     pageZoomByHost:
       parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
   };
+}
+
+/**
+ * The window ID a shell surface matches overlay commands against. A host-
+ * authoritative `connect().windowId` (one per Chromium browser window, shared
+ * by its sidebar and overlay surfaces) always wins over the locally generated
+ * fallback, so routing never depends on the last-focused-window hint in
+ * localStorage.
+ */
+export function resolveShellWindowId(hostWindowId: string | null | undefined, localWindowId: string): string {
+  return hostWindowId && hostWindowId.trim() ? hostWindowId : localWindowId;
 }
 
 export function dispatchShellSurfaceCommand(cmd: ShellSurfaceCommandInput): ShellSurfaceCommand {
@@ -565,7 +577,9 @@ export function useZanShell() {
   if (!windowIdRef.current) {
     windowIdRef.current = `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   }
-  const windowId = windowIdRef.current;
+  const windowId = resolveShellWindowId(hostInfo?.windowId, windowIdRef.current);
+  const hostWindowIdRef = useRef<string>("");
+  hostWindowIdRef.current = hostInfo?.windowId || "";
   const overlayTargetWindowIdRef = useRef<string>(initialUrlParam("targetWindowId") || "");
 
   // Runtime per-tab metadata keyed by Chromium tab.id (persisted in sessionStorage across reloadShell())
@@ -620,9 +634,6 @@ export function useZanShell() {
     format: "PNG",
     sizeLabel: "1.4 MB",
   });
-  const [peekUrl, setPeekUrl] = useState<string | null>(() =>
-    initialView === "peek" ? "https://drafts.csswg.org/css-grid-3/" : null,
-  );
   const [splitRatio, setSplitRatio] = useState<number>(0.5);
   const [panesSwapped, setPanesSwapped] = useState<boolean>(false);
   const [miniPlayerDismissed, setMiniPlayerDismissed] = useState<boolean>(false);
@@ -772,6 +783,73 @@ export function useZanShell() {
 
   const hasOverlayHost = Boolean(hostInfo?.capabilities.includes("overlay"));
   const hasProfileHost = Boolean(hostInfo?.capabilities.includes("profiles"));
+  // Arc Peek is host-backed everywhere (native ZanPeekWidget or MockZanBridge).
+  // Hosts without "peek" (e.g. engine v0.2.2) keep every Peek entry point hidden.
+  const hasPeekHost = Boolean(hostInfo?.capabilities.includes("peek")) && typeof bridge.openPeek === "function";
+  const peekUrl: string | null = hasPeekHost && snapshot?.peek?.open ? snapshot.peek.url || null : null;
+
+  const openPeek = useCallback(
+    async (rawUrl: string): Promise<boolean> => {
+      if (!hasPeekHost || typeof bridge.openPeek !== "function") return false;
+      if (!isPeekableUrl(rawUrl)) {
+        showToast({ kind: "info", title: "Can't preview this page", subtitle: describePeekError("peek_url_not_allowed") });
+        return false;
+      }
+      try {
+        return await bridge.openPeek(rawUrl);
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not open Peek", subtitle: describePeekError(err) });
+        return false;
+      }
+    },
+    [hasPeekHost, bridge, showToast],
+  );
+
+  const closePeek = useCallback(async (): Promise<boolean> => {
+    if (!hasPeekHost || typeof bridge.closePeek !== "function") return false;
+    try {
+      return await bridge.closePeek();
+    } catch {
+      return false;
+    }
+  }, [hasPeekHost, bridge]);
+
+  const promotePeekToTab = useCallback(async (): Promise<boolean> => {
+    if (!hasPeekHost || typeof bridge.promotePeekToTab !== "function") return false;
+    try {
+      return await bridge.promotePeekToTab();
+    } catch (err) {
+      showToast({ kind: "error", title: "Could not open Peek as a tab", subtitle: describePeekError(err) });
+      return false;
+    }
+  }, [hasPeekHost, bridge, showToast]);
+
+  const openPeekInSplit = useCallback(async (): Promise<boolean> => {
+    if (!hasPeekHost || typeof bridge.openPeekInSplit !== "function") return false;
+    try {
+      return await bridge.openPeekInSplit();
+    } catch (err) {
+      showToast({ kind: "info", title: "Could not open Peek in Split View", subtitle: describePeekError(err) });
+      return false;
+    }
+  }, [hasPeekHost, bridge, showToast]);
+
+  // Back-compat setter used by preview components: a URL opens Peek, null closes it.
+  const setPeekUrl = useCallback(
+    (url: string | null) => {
+      if (url) void openPeek(url);
+      else void closePeek();
+    },
+    [openPeek, closePeek],
+  );
+
+  // Honor ?view=peek once the host reports Peek support (preview deep link).
+  const initialPeekRequestedRef = useRef(false);
+  useEffect(() => {
+    if (initialView !== "peek" || initialPeekRequestedRef.current || !hasPeekHost || !snapshot) return;
+    initialPeekRequestedRef.current = true;
+    void openPeek("https://drafts.csswg.org/css-grid-3/");
+  }, [initialView, hasPeekHost, snapshot, openPeek]);
 
   const activeProfile: ZanProfileInfo = useMemo(() => {
     if (snapshot?.profile) return snapshot.profile;
@@ -1179,10 +1257,10 @@ export function useZanShell() {
     async (id?: number) => {
       const targetId = id ?? activeTab?.id;
       if (targetId === undefined) return;
-      setPeekUrl(null);
+      if (peekUrl) await closePeek();
       await bridge.toggleSplit(targetId);
     },
-    [bridge, activeTab],
+    [bridge, activeTab, peekUrl, closePeek],
   );
 
   const executeCommand = useCallback(
@@ -1444,7 +1522,7 @@ export function useZanShell() {
         dispatchShellSurfaceCommand({
           type: "selectSpace",
           spaceId,
-          targetWindowId: overlayTargetWindowIdRef.current || undefined,
+          targetWindowId: overlayTargetWindowIdRef.current || hostWindowIdRef.current || undefined,
         });
         return;
       }
@@ -1638,16 +1716,20 @@ export function useZanShell() {
         dispatchShellSurfaceCommand({
           type: "runAction",
           actionId,
-          targetWindowId: overlayTargetWindowIdRef.current || undefined,
+          targetWindowId: overlayTargetWindowIdRef.current || hostWindowIdRef.current || undefined,
         });
         setOverlay({ kind: "none" });
         return;
       }
       // Guard preview-only features that have no Chromium host backing yet.
+      // Peek is gated by the host "peek" capability instead of the host kind.
+      if (actionId === "toggle_peek" && !hasPeekHost) {
+        setOverlay({ kind: "none" });
+        return;
+      }
       if (
         bridge.isNativeHost &&
         (actionId === "capture_screenshot" ||
-          actionId === "toggle_peek" ||
           actionId === "toggle_boosts" ||
           actionId === "toggle_reader_mode" ||
           actionId === "toggle_bookmarks_bar")
@@ -1667,8 +1749,16 @@ export function useZanShell() {
           await toggleSplit();
           break;
         case "toggle_peek":
-          if (peekUrl) setPeekUrl(null);
-          else setPeekUrl(activeTab?.url || "https://drafts.csswg.org/css-grid-3/");
+          if (peekUrl) {
+            await closePeek();
+          } else if (activeTab && isPeekableUrl(activeTab.url)) {
+            await openPeek(activeTab.url);
+          } else if (!bridge.isNativeHost) {
+            // Standalone preview on a blank tab: show the demo article in Peek.
+            await openPeek("https://drafts.csswg.org/css-grid-3/");
+          } else {
+            showToast({ kind: "info", title: "Nothing to preview", subtitle: describePeekError("peek_url_not_allowed") });
+          }
           break;
         case "pin_tab":
           if (activeTab) await setTabPinned(activeTab.id, !activeTab.pinned);
@@ -1781,6 +1871,9 @@ export function useZanShell() {
       openExtensionsPage,
       surface,
       bridge.isNativeHost,
+      hasPeekHost,
+      openPeek,
+      closePeek,
     ],
   );
 
@@ -1844,6 +1937,7 @@ export function useZanShell() {
     surface,
     hasOverlayHost,
     hasProfileHost,
+    hasPeekHost,
     hasExtensionsHost,
     extensions,
     refreshExtensions,
@@ -1891,6 +1985,11 @@ export function useZanShell() {
     setCaptureSheet,
     peekUrl,
     setPeekUrl,
+    peekState: snapshot?.peek ?? null,
+    openPeek,
+    closePeek,
+    promotePeekToTab,
+    openPeekInSplit,
     splitRatio,
     setSplitRatio,
     panesSwapped,

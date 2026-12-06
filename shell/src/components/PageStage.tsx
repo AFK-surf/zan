@@ -93,7 +93,14 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
               key={bm.id}
               type="button"
               className="zan-bookmark-chip"
-              onClick={() => void shell.navigate(bm.url)}
+              onClick={(e) => {
+                // Arc: Shift+Click previews the bookmark in Peek.
+                if (e.shiftKey && shell.hasPeekHost) {
+                  void shell.openPeek(bm.url);
+                  return;
+                }
+                void shell.navigate(bm.url);
+              }}
             >
               <SiteTile url={bm.url} size={14} isNativeHost={shell.isNativeHost} />
               <span>{bm.title.length > 24 ? `${bm.title.slice(0, 23)}…` : bm.title}</span>
@@ -160,18 +167,18 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
 
         {/* Arc Peek Overlay */}
         {shell.pageLayout === "peek" && shell.peekUrl && (
-          <div className="zan-peek-veil" onClick={() => shell.setPeekUrl(null)}>
+          <div className="zan-peek-veil" onClick={() => void shell.closePeek()}>
             <div className="zan-peek-frame" onClick={(e) => e.stopPropagation()}>
               <div className="zan-peek-card">
                 <PreviewDocument
                   tab={{
                     id: -1,
                     index: 0,
-                    title: shellUrlParts(shell.peekUrl).host,
+                    title: shell.peekState?.title || shellUrlParts(shell.peekUrl).host,
                     url: shell.peekUrl,
                     pinned: false,
                     active: true,
-                    loading: false,
+                    loading: Boolean(shell.peekState?.loading),
                     splitId: null,
                     spaceId: shell.activeSpace?.id || "work",
                     folderId: "",
@@ -192,7 +199,7 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
                   className="zan-peek-rail-btn is-close"
                   title="Close Peek (Esc)"
                   aria-label="Close Peek"
-                  onClick={() => shell.setPeekUrl(null)}
+                  onClick={() => void shell.closePeek()}
                 >
                   <ShellIcon name="close" size={16} />
                 </button>
@@ -201,11 +208,7 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
                   className="zan-peek-rail-btn"
                   title="Expand to full tab"
                   aria-label="Expand to full tab"
-                  onClick={() => {
-                    const u = shell.peekUrl!;
-                    shell.setPeekUrl(null);
-                    void shell.createTab(u);
-                  }}
+                  onClick={() => void shell.promotePeekToTab()}
                 >
                   <ShellIcon name="external-link" size={15} />
                 </button>
@@ -214,10 +217,7 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
                   className="zan-peek-rail-btn"
                   title="Open in Split View"
                   aria-label="Open in Split View"
-                  onClick={() => {
-                    shell.setPeekUrl(null);
-                    void shell.toggleSplit();
-                  }}
+                  onClick={() => void shell.openPeekInSplit()}
                 >
                   <ShellIcon name="panel-right" size={15} />
                 </button>
@@ -340,14 +340,16 @@ function PreviewDocument({
         </p>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          <button
-            type="button"
-            className="zan-btn-secondary"
-            style={{ width: "auto", padding: "0 12px" }}
-            onClick={() => shell.setPeekUrl("https://drafts.csswg.org/css-grid-3/")}
-          >
-            Preview link in Peek
-          </button>
+          {shell.hasPeekHost && (
+            <button
+              type="button"
+              className="zan-btn-secondary"
+              style={{ width: "auto", padding: "0 12px" }}
+              onClick={() => void shell.openPeek("https://drafts.csswg.org/css-grid-3/")}
+            >
+              Preview link in Peek
+            </button>
+          )}
           <button
             type="button"
             className="zan-btn-secondary"

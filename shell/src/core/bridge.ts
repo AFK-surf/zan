@@ -4,11 +4,15 @@ import type {
   ZanExtensionAction,
   ZanHostInfo,
   ZanOverlayRequest,
+  ZanPeekState,
   ZanProfileInfo,
   ZanSnapshot,
   ZanTab,
 } from "../../host-api";
+import { isPeekableUrl } from "./peek";
 import { resolveNavigationInput, shellUrlParts } from "./theme";
+
+const CLOSED_PEEK: ZanPeekState = { open: false, url: "", title: "", loading: false };
 
 export interface ZanBridge extends ZanAPI {
   readonly isNativeHost: boolean;
@@ -167,6 +171,8 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
   let collapsed = false;
   let width = 240;
   let activeProfileId = "Default";
+  let peek: ZanPeekState = { ...CLOSED_PEEK };
+  const mockWindowId = `mock-win-${Math.random().toString(36).slice(2, 8)}`;
   let profiles: ZanProfileInfo[] = [
     { id: "Default", name: "Work", active: true, isDefault: true },
     { id: "Profile 1", name: "Personal", active: false, isDefault: false },
@@ -231,7 +237,28 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         captionInset: { top: 0, left: 80 },
       },
       tabs: tabs.map((t, idx) => ({ ...t, index: idx })),
+      peek: { ...peek },
     };
+  };
+
+  // Inserts a promoted Peek page right after the active tab (mirrors ZanPeekWidget).
+  const insertAfterActive = (url: string, title: string, activate: boolean): ZanTab => {
+    const tabs = getActiveTabs();
+    const activeIdx = Math.max(0, tabs.findIndex((t) => t.active));
+    const created: ZanTab = {
+      id: nextTabId++,
+      index: activeIdx + 1,
+      title,
+      url,
+      pinned: false,
+      active: activate,
+      loading: false,
+      splitId: null,
+    };
+    const next = tabs.map((t) => (activate ? { ...t, active: false } : { ...t }));
+    next.splice(activeIdx + 1, 0, created);
+    setActiveTabs(next);
+    return created;
   };
 
   const emit = () => {
@@ -264,10 +291,11 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         hostProtocol: 1,
         chromiumVersion: "159.0.8154.59",
         shellDir: "preview-mock",
-        // Real engine v0.2.2 advertises exactly these 7 (no "profiles", no "extensions").
+        windowId: mockWindowId,
+        // Real engine v0.2.2 advertises exactly these 7 (no "profiles", no "extensions", no "peek").
         capabilities: options.legacyHost
           ? ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"]
-          : ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "extensions"],
+          : ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "extensions", "peek"],
       };
     },
     async getSnapshot(): Promise<ZanSnapshot> {
@@ -486,9 +514,45 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
       emit();
       return true;
     },
+    async openPeek(url: string): Promise<boolean> {
+      if (!isPeekableUrl(url)) throw new Error("peek_url_not_allowed");
+      const { host } = shellUrlParts(url);
+      peek = { open: true, url, title: host || url, loading: false };
+      emit();
+      return true;
+    },
+    async closePeek(): Promise<boolean> {
+      if (!peek.open) return false;
+      peek = { ...CLOSED_PEEK };
+      emit();
+      return true;
+    },
+    async promotePeekToTab(): Promise<boolean> {
+      if (!peek.open) throw new Error("peek_not_open");
+      insertAfterActive(peek.url, peek.title, true);
+      peek = { ...CLOSED_PEEK };
+      emit();
+      return true;
+    },
+    async openPeekInSplit(): Promise<boolean> {
+      if (!peek.open) throw new Error("peek_not_open");
+      const active = getActiveTabs().find((t) => t.active);
+      if (!active) throw new Error("tab_not_found");
+      if (active.splitId) throw new Error("active_tab_already_split");
+      const created = insertAfterActive(peek.url, peek.title, false);
+      const sid = `split-${Date.now()}-${created.id}`;
+      setActiveTabs(
+        getActiveTabs().map((t) => (t.id === active.id || t.id === created.id ? { ...t, splitId: sid } : t)),
+      );
+      peek = { ...CLOSED_PEEK };
+      emit();
+      return true;
+    },
     async switchProfile(id: string): Promise<boolean> {
       if (!profiles.some((p) => p.id === id)) return false;
       activeProfileId = id;
+      // Peek belongs to the window's Profile; switching Profiles discards it.
+      peek = { ...CLOSED_PEEK };
       profiles = profiles.map((p) => ({ ...p, active: p.id === id }));
       emit();
       return true;
@@ -565,6 +629,17 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
         : raw.invoke<boolean>("openOverlay", req as unknown as Record<string, unknown>),
     closeOverlay: () =>
       typeof raw.closeOverlay === "function" ? raw.closeOverlay() : raw.invoke<boolean>("closeOverlay"),
+    openPeek: (url: string) =>
+      typeof raw.openPeek === "function" ? raw.openPeek(url) : raw.invoke<boolean>("openPeek", { url }),
+    closePeek: () => (typeof raw.closePeek === "function" ? raw.closePeek() : raw.invoke<boolean>("closePeek")),
+    promotePeekToTab: () =>
+      typeof raw.promotePeekToTab === "function"
+        ? raw.promotePeekToTab()
+        : raw.invoke<boolean>("promotePeekToTab"),
+    openPeekInSplit: () =>
+      typeof raw.openPeekInSplit === "function"
+        ? raw.openPeekInSplit()
+        : raw.invoke<boolean>("openPeekInSplit"),
     listProfiles: () =>
       typeof raw.listProfiles === "function"
         ? raw.listProfiles()

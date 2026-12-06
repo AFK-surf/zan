@@ -21,6 +21,8 @@
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/zan/zan_extensions_bridge.h"
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/common/chrome_constants.h"
@@ -129,6 +131,38 @@ void ZanHostHandler::StopObserving() {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+  peek_state_subscription_ = {};
+  overlay_request_subscription_ = {};
+}
+
+void ZanHostHandler::SubscribeToNativeSurfaces() {
+  if (!tag_) {
+    return;
+  }
+  if (ZanPeekWidget* peek = tag_->peek()) {
+    peek_state_subscription_ =
+        peek->RegisterStateChangedCallback(base::BindRepeating(
+            &ZanHostHandler::PushSnapshot, base::Unretained(this)));
+  }
+  ZanOverlayWidget* overlay = tag_->overlay();
+  if (overlay && tag_->surface() == ZanShellSurface::kOverlay) {
+    overlay_request_subscription_ =
+        overlay->RegisterRequestCallback(base::BindRepeating(
+            &ZanHostHandler::EmitOverlayRequest, base::Unretained(this)));
+    // Replay an open request that arrived while this page was (re)loading.
+    if (std::optional<base::DictValue> pending =
+            overlay->TakePendingRequest()) {
+      EmitOverlayRequest(base::Value(std::move(*pending)));
+    }
+  }
+}
+
+void ZanHostHandler::EmitOverlayRequest(const base::Value& request) {
+  if (!IsJavascriptAllowed()) {
+    return;
+  }
+  CallJavascriptFunction("window.__zanEmit", base::Value("overlay"),
+                         request.Clone());
 }
 
 void ZanHostHandler::RegisterMessages() {
@@ -149,6 +183,7 @@ void ZanHostHandler::OnJavascriptAllowed() {
         base::BindRepeating(&ZanHostHandler::PushExtensions,
                             weak_factory_.GetWeakPtr()));
   }
+  SubscribeToNativeSurfaces();
 }
 
 void ZanHostHandler::OnJavascriptDisallowed() {
@@ -274,6 +309,9 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
   }
   snap.Set("activeTabId", active_tab_id);
   snap.Set("tabs", std::move(tabs_list));
+  if (ZanPeekWidget* peek = tag_ ? tag_->peek() : nullptr) {
+    snap.Set("peek", peek->SerializeState());
+  }
   return snap;
 }
 
@@ -378,7 +416,16 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
           "profiles", "extensions"}) {
       caps.Append(cap);
     }
+    if (tag_->overlay()) {
+      caps.Append("overlay");
+    }
+    if (tag_->peek()) {
+      caps.Append("peek");
+    }
     info.Set("capabilities", std::move(caps));
+    if (!tag_->window_id().empty()) {
+      info.Set("windowId", tag_->window_id());
+    }
     Resolve(request_id, base::Value(std::move(info)));
     return;
   }
@@ -527,6 +574,105 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     }
     tag_->state_controller()->RequestCollapse(*collapsed);
     Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "openOverlay") {
+    ZanOverlayWidget* overlay = tag_->overlay();
+    const std::string* kind = params.FindString("kind");
+    if (!overlay) {
+      Reject(request_id, "overlay_unavailable");
+      return;
+    }
+    if (!kind || *kind != "cmdk") {
+      Reject(request_id, "invalid_overlay_request");
+      return;
+    }
+    base::DictValue request;
+    request.Set("kind", "cmdk");
+    for (const char* key : {"intent", "scope", "initialQuery", "targetWindowId"}) {
+      if (const std::string* value = params.FindString(key)) {
+        request.Set(key, *value);
+      }
+    }
+    if (!request.FindString("targetWindowId") && !tag_->window_id().empty()) {
+      request.Set("targetWindowId", tag_->window_id());
+    }
+    if (!overlay->Show(std::move(request))) {
+      Reject(request_id, "overlay_unavailable");
+      return;
+    }
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "closeOverlay") {
+    ZanOverlayWidget* overlay = tag_->overlay();
+    // Resolve before hiding: hiding emits the reset event to this very page
+    // when it is the overlay surface.
+    Resolve(request_id, base::Value(overlay && overlay->IsShowing()));
+    if (overlay) {
+      overlay->Hide();
+    }
+    return;
+  }
+
+  if (method == "openPeek") {
+    ZanPeekWidget* peek = tag_->peek();
+    const std::string* raw_url = params.FindString("url");
+    if (!peek) {
+      Reject(request_id, "peek_unavailable");
+      return;
+    }
+    const GURL url = raw_url ? GURL(*raw_url) : GURL();
+    if (!ZanPeekWidget::IsAllowedUrl(url)) {
+      Reject(request_id, "peek_url_not_allowed");
+      return;
+    }
+    if (!peek->Open(url)) {
+      Reject(request_id, "peek_unavailable");
+      return;
+    }
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "closePeek") {
+    ZanPeekWidget* peek = tag_->peek();
+    Resolve(request_id, base::Value(peek && peek->Close()));
+    return;
+  }
+
+  if (method == "promotePeekToTab") {
+    ZanPeekWidget* peek = tag_->peek();
+    if (!peek || !peek->IsOpen()) {
+      Reject(request_id, "peek_not_open");
+      return;
+    }
+    Resolve(request_id, base::Value(peek->PromoteToTab()));
+    return;
+  }
+
+  if (method == "openPeekInSplit") {
+    ZanPeekWidget* peek = tag_->peek();
+    if (!peek || !peek->IsOpen()) {
+      Reject(request_id, "peek_not_open");
+      return;
+    }
+    switch (peek->PromoteToSplit()) {
+      case ZanPeekWidget::PromoteResult::kOk:
+        Resolve(request_id, base::Value(true));
+        return;
+      case ZanPeekWidget::PromoteResult::kNotOpen:
+        Reject(request_id, "peek_not_open");
+        return;
+      case ZanPeekWidget::PromoteResult::kNoActiveTab:
+        Reject(request_id, "tab_not_found");
+        return;
+      case ZanPeekWidget::PromoteResult::kActiveTabAlreadySplit:
+        Reject(request_id, "active_tab_already_split");
+        return;
+    }
     return;
   }
 
