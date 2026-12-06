@@ -15,7 +15,7 @@ namespace zan {
 ZanShellView::ZanShellView(
     Browser* browser,
     tabs::VerticalTabStripStateController* state_controller)
-    : views::WebView(browser->profile()) {
+    : views::WebView(browser->GetProfile()) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
   SetAcceleratorHandling(views::WebContentsAcceleratorHandling::kEnabled);
