@@ -21,6 +21,7 @@ class ZanShellDataSource : public content::URLDataSource {
       const content::WebContents::Getter& wc_getter,
       content::URLDataSource::GotDataCallback callback) override;
   std::string GetMimeType(const GURL& url) override;
+  bool ShouldServeMimeTypeAsContentTypeHeader() override;
   bool AllowCaching() override;
   std::string GetContentSecurityPolicy(
       network::mojom::CSPDirectiveName directive) override;

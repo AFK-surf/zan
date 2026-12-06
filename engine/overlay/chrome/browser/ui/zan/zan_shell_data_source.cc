@@ -439,6 +439,10 @@ std::string ZanShellDataSource::GetMimeType(const GURL& url) {
   return "application/octet-stream";
 }
 
+bool ZanShellDataSource::ShouldServeMimeTypeAsContentTypeHeader() {
+  return true;
+}
+
 bool ZanShellDataSource::AllowCaching() {
   return false;
 }
