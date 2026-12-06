@@ -1,0 +1,18 @@
+{
+  "engineVersion": "0.1.0-m159.0.8154.59",
+  "chromiumVersion": "159.0.8154.59",
+  "chromiumCommit": "feb46ee808abee961e9321277b70b55697d3f8ad",
+  "r2BaseUrl": "",
+  "artifacts": {
+    "darwin-arm64": {
+      "url": "",
+      "sha256": "",
+      "symbolsUrl": ""
+    },
+    "win32-x64": {
+      "url": "",
+      "sha256": "",
+      "symbolsUrl": ""
+    }
+  }
+}

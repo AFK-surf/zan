@@ -1,0 +1,16 @@
+.DS_Store
+Thumbs.db
+.cache/
+.engine/
+dist/
+out/
+build/
+node_modules/
+*.tar.zst
+*.tar.gz
+*.zip
+*.dSYM/
+*.pdb
+*.log
+.env
+.env.*

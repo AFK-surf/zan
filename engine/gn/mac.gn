@@ -1,0 +1,3 @@
+target_os = "mac"
+target_cpu = "arm64"
+use_thin_lto = false
