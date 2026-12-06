@@ -70,6 +70,14 @@ export function hostSupportsPagePrimitives(info: ZanHostInfo | null, bridge: Zan
   );
 }
 
+export function hostSupportsScopedBoost(info: ZanHostInfo | null, bridge: ZanBridge): boolean {
+  return Boolean(
+    info?.capabilities.includes("scopedStyle") &&
+      typeof bridge.injectStyle === "function" &&
+      typeof bridge.removeStyle === "function",
+  );
+}
+
 export function hostSupportsWindowControls(info: ZanHostInfo | null, bridge: ZanBridge): boolean {
   return Boolean(
     info?.capabilities.includes("windowControls") &&

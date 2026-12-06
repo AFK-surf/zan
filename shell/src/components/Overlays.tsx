@@ -203,17 +203,17 @@ export function ShellOverlays({
                   <ShellIcon name="star" size={15} filled={shell.isBookmarked} />
                   <span className="zan-menu-item-label">{shell.isBookmarked ? "Remove bookmark" : "Bookmark this page"}</span>
                 </button>
+                {(!shell.isNativeHost || shell.hasScopedBoostHost) && (
+                  <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_boosts")}>
+                    <ShellIcon name="sparkles" size={15} />
+                    <span className="zan-menu-item-label">Customize site style (Boost)</span>
+                  </button>
+                )}
                 {(!shell.isNativeHost || shell.hasPagePrimitivesHost) && (
-                  <>
-                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_boosts")}>
-                      <ShellIcon name="sparkles" size={15} />
-                      <span className="zan-menu-item-label">Customize site style (Boost)</span>
-                    </button>
-                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_reader_mode")}>
-                      <ShellIcon name="file-text" size={15} />
-                      <span className="zan-menu-item-label">Reader mode</span>
-                    </button>
-                  </>
+                  <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_reader_mode")}>
+                    <ShellIcon name="file-text" size={15} />
+                    <span className="zan-menu-item-label">Reader mode</span>
+                  </button>
                 )}
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_devtools")}>
                   <ShellIcon name="terminal" size={15} />

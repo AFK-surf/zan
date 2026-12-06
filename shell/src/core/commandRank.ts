@@ -51,6 +51,7 @@ export interface CommandActionContext {
   canPeek?: boolean;
   canTabMeta?: boolean;
   canPagePrimitives?: boolean;
+  canBoosts?: boolean;
   canWindowControls?: boolean;
   topToolbarVisible?: boolean;
 }
@@ -160,6 +161,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const canPeek = ctx.canPeek ?? !isNativeHost;
   const canTabMeta = ctx.canTabMeta ?? !isNativeHost;
   const canPagePrimitives = ctx.canPagePrimitives ?? !isNativeHost;
+  const canBoosts = ctx.canBoosts ?? !isNativeHost;
   const canWindowControls = ctx.canWindowControls ?? false;
   const topToolbarVisible = ctx.topToolbarVisible ?? true;
   const activeSpace = spaces.find((s) => s.id === activeSpaceId);
@@ -182,9 +184,13 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
     { id: "new_folder", title: "New tab folder", subtitle: `Create folder in ${spaceName}`, shortcut: "", icon: "folder", keywords: "new folder group organize" },
     { id: "library", title: "Library", subtitle: "Media, Downloads, Spaces, Boosts and Archived Tabs", shortcut: "", icon: "layout-grid", keywords: "library downloads media boosts archived closed" },
     { id: "today_clear", title: "Sweep Today tabs", subtitle: todayClearable > 0 ? `Close ${todayClearable} inactive tabs in ${spaceName}` : `Close Today tabs in ${spaceName}`, shortcut: "", icon: "archive", keywords: "sweep clear archive today tabs" },
-    ...(canPagePrimitives
+    ...(canBoosts
       ? [
           { id: "toggle_boosts", title: "Customize site style (Boost)", subtitle: "Change colors, fonts and CSS for this site", shortcut: shiftMod(isMac, "E"), icon: "sparkles", keywords: "boost style theme font css customize" },
+        ]
+      : []),
+    ...(canPagePrimitives
+      ? [
           { id: "toggle_reader_mode", title: "Reader mode", subtitle: "Read this article without clutter", shortcut: altMod(isMac, "R"), icon: "file-text", keywords: "reader mode article reading" },
           { id: "capture_screenshot", title: "Capture screenshot", subtitle: "Save a PNG of the visible page", shortcut: "", icon: "camera", keywords: "capture screenshot png snap image" },
         ]

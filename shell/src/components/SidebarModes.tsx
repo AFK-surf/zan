@@ -113,7 +113,7 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
 export function LibraryView({ shell }: { shell: ZanShellStore }) {
   const [query, setQuery] = useState("");
   const q = query.trim().toLowerCase();
-  const canBoosts = !shell.isNativeHost || shell.hasPagePrimitivesHost;
+  const canBoosts = !shell.isNativeHost || shell.hasScopedBoostHost;
   const visibleSections = useMemo(
     () => (canBoosts ? LIBRARY_SECTIONS : LIBRARY_SECTIONS.filter((s) => s.key !== "boosts")),
     [canBoosts],

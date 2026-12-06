@@ -41,12 +41,11 @@ import {
   openExtensionsManager,
 } from "./extensions";
 import {
-  BOOST_STYLE_KEY,
-  buildBoostCss,
   exactWebHostname,
   formatByteSize,
   hostSupportsBrowserData,
   hostSupportsPagePrimitives,
+  hostSupportsScopedBoost,
   hostSupportsTabMeta,
   hostSupportsWindowControls,
   isDirectOpenableBookmarkUrl,
@@ -812,6 +811,7 @@ export function useZanShell() {
   const hasTabMetaHost = hostSupportsTabMeta(hostInfo);
   const hasBrowserDataHost = hostSupportsBrowserData(hostInfo, bridge);
   const hasPagePrimitivesHost = hostSupportsPagePrimitives(hostInfo, bridge);
+  const hasScopedBoostHost = hostSupportsScopedBoost(hostInfo, bridge);
   const hasWindowControlsHost = hostSupportsWindowControls(hostInfo, bridge);
   // Arc Peek is host-backed everywhere (native ZanPeekWidget or MockZanBridge).
   // Hosts without "peek" (e.g. engine v0.2.2) keep every Peek entry point hidden.
@@ -1715,12 +1715,8 @@ export function useZanShell() {
       setDraftSpaceTheme(null);
       setThemePreview(null);
       setSidebarMode("tabs");
-      if (hasWindowControlsHost && typeof bridge.setWindowThemeColor === "function") {
-        const hex = theme.points[0]?.hex;
-        if (hex) void bridge.setWindowThemeColor(hex).catch(() => {});
-      }
     },
-    [setData, hasWindowControlsHost, bridge],
+    [setData],
   );
 
   const cancelCreateSpace = useCallback(() => {
@@ -1729,24 +1725,12 @@ export function useZanShell() {
     setSidebarMode("tabs");
   }, []);
 
-  const updateSpace = useCallback(
-    (spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme">>) => {
-      setData((prev) => ({
-        ...prev,
-        spaces: prev.spaces.map((s) => (s.id === spaceId ? { ...s, ...patch } : s)),
-      }));
-      if (
-        patch.theme &&
-        spaceId === activeSpaceIdRef.current &&
-        hasWindowControlsHost &&
-        typeof bridge.setWindowThemeColor === "function"
-      ) {
-        const hex = patch.theme.points[0]?.hex;
-        if (hex) void bridge.setWindowThemeColor(hex).catch(() => {});
-      }
-    },
-    [hasWindowControlsHost, bridge],
-  );
+  const updateSpace = useCallback((spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme">>) => {
+    setData((prev) => ({
+      ...prev,
+      spaces: prev.spaces.map((s) => (s.id === spaceId ? { ...s, ...patch } : s)),
+    }));
+  }, []);
 
   const deleteSpace = useCallback((spaceId: string) => {
     setData((prev) => {
@@ -1761,51 +1745,21 @@ export function useZanShell() {
   }, []);
 
   // === Boosts, Bookmarks, Audio, Reader, Zoom, Downloads, Window Controls ===
-  const applyBoostToTab = useCallback(
-    async (tabId: number, expectedHost: string, boost: SiteBoost | null) => {
-      if (!hasPagePrimitivesHost || !expectedHost) return;
-      if (boost && boost.enabled && typeof bridge.injectStyle === "function") {
-        const css = buildBoostCss(boost);
-        if (css) {
-          await bridge.injectStyle(tabId, css, BOOST_STYLE_KEY).catch(() => {});
-          // Guard against in-flight cross-site navigation: verify committed URL still matches expectedHost.
-          const fresh = await bridge.getSnapshot().catch(() => null);
-          const freshTab = fresh?.tabs.find((t) => t.id === tabId);
-          if (freshTab && exactWebHostname(freshTab.url) !== expectedHost && typeof bridge.removeStyle === "function") {
-            await bridge.removeStyle(tabId, BOOST_STYLE_KEY).catch(() => {});
-          }
-          return;
-        }
-      }
-      if (typeof bridge.removeStyle === "function") {
-        await bridge.removeStyle(tabId, BOOST_STYLE_KEY).catch(() => {});
-      }
-    },
-    [hasPagePrimitivesHost, bridge],
-  );
-
-  const saveBoost = useCallback(
-    (boost: SiteBoost) => {
-      const normalizedHost = boost.host.trim().toLowerCase();
-      const nextBoost = { ...boost, host: normalizedHost };
-      setData((prev) => {
-        const exists = prev.boosts.some((b) => b.host === normalizedHost);
-        return {
-          ...prev,
-          boosts: exists ? prev.boosts.map((b) => (b.host === normalizedHost ? nextBoost : b)) : [nextBoost, ...prev.boosts],
-        };
-      });
-      if (hasPagePrimitivesHost && activeTab && exactWebHostname(activeTab.url) === normalizedHost) {
-        void applyBoostToTab(activeTab.id, normalizedHost, nextBoost);
-      }
-    },
-    [hasPagePrimitivesHost, activeTab, applyBoostToTab],
-  );
+  const saveBoost = useCallback((boost: SiteBoost) => {
+    const normalizedHost = boost.host.trim().toLowerCase();
+    const nextBoost = { ...boost, host: normalizedHost };
+    setData((prev) => {
+      const exists = prev.boosts.some((b) => b.host === normalizedHost);
+      return {
+        ...prev,
+        boosts: exists ? prev.boosts.map((b) => (b.host === normalizedHost ? nextBoost : b)) : [nextBoost, ...prev.boosts],
+      };
+    });
+  }, []);
 
   const toggleBookmarkActive = useCallback(async () => {
     if (!activeTab || !activeTab.url || activeTab.url.startsWith("chrome://")) return;
     if (hasBrowserDataHost && typeof bridge.toggleBookmark === "function") {
-      const wasBookmarked = nativeBookmarks.some((b) => b.url === activeTab.url);
       try {
         const res = await bridge.toggleBookmark(
           activeTab.url,
@@ -1813,17 +1767,9 @@ export function useZanShell() {
           "",
         );
         await refreshNativeBookmarks();
-        if (res.bookmarked === wasBookmarked) {
-          showToast({
-            kind: "info",
-            title: "Bookmarks cannot be modified",
-            subtitle: "Bookmark editing may be disabled by policy.",
-          });
-          return;
-        }
         showToast({
-          kind: "success",
-          title: res.bookmarked ? "Saved to Bookmarks" : "Removed bookmark",
+          kind: res.bookmarked ? "success" : "info",
+          title: res.bookmarked ? "Saved to Bookmarks" : "Bookmarks updated",
           subtitle: shellUrlParts(activeTab.url).host,
         });
       } catch (err) {
@@ -1845,7 +1791,7 @@ export function useZanShell() {
       };
       return { ...prev, bookmarks: [next, ...prev.bookmarks] };
     });
-  }, [activeTab, activeSpace, hasBrowserDataHost, nativeBookmarks, bridge, refreshNativeBookmarks, showToast]);
+  }, [activeTab, activeSpace, hasBrowserDataHost, bridge, refreshNativeBookmarks, showToast]);
 
   const toggleTabMute = useCallback(
     (tabId: number) => {
@@ -1992,7 +1938,7 @@ export function useZanShell() {
 
   const reopenClosedTab = useCallback(
     async (item?: ArchivedTabItem) => {
-      const effectiveList = hasBrowserDataHost ? nativeClosedTabs : data.archivedTabs;
+      const effectiveList = hasBrowserDataHost ? [...nativeClosedTabs, ...data.archivedTabs] : data.archivedTabs;
       const target = item || effectiveList[0];
       if (!target) return;
       if (target.nativeSessionId && hasBrowserDataHost && typeof bridge.restoreClosedTab === "function") {
@@ -2198,15 +2144,6 @@ export function useZanShell() {
       });
   }, [hasWindowControlsHost, activeTab?.id, activeTab?.url, activeTab?.loading, bridge]);
 
-  // Sync site Boost CSS (both apply when enabled and remove when disabled/unmatched) on http(s) tabs (2D)
-  useEffect(() => {
-    if (surface !== "shell" || !hasPagePrimitivesHost || !activeTab || activeTab.loading) return;
-    const exactHost = exactWebHostname(activeTab.url);
-    if (!exactHost) return;
-    const boost = data.boosts.find((b) => b.host.toLowerCase() === exactHost) || null;
-    void applyBoostToTab(activeTab.id, exactHost, boost && boost.enabled ? boost : null);
-  }, [surface, hasPagePrimitivesHost, activeTab?.id, activeTab?.url, activeTab?.loading, data.boosts, applyBoostToTab]);
-
   // Unified Action Dispatcher (used by Command Palette, Menus, Keyboard Shortcuts)
   const runAction = useCallback(
     async (actionId: string) => {
@@ -2230,10 +2167,12 @@ export function useZanShell() {
       if (
         bridge.isNativeHost &&
         !hasPagePrimitivesHost &&
-        (actionId === "capture_screenshot" ||
-          actionId === "toggle_boosts" ||
-          actionId === "toggle_reader_mode")
+        (actionId === "capture_screenshot" || actionId === "toggle_reader_mode")
       ) {
+        setOverlay({ kind: "none" });
+        return;
+      }
+      if (bridge.isNativeHost && actionId === "toggle_boosts" && !hasScopedBoostHost) {
         setOverlay({ kind: "none" });
         return;
       }
@@ -2403,6 +2342,7 @@ export function useZanShell() {
       bridge.isNativeHost,
       hasPeekHost,
       hasPagePrimitivesHost,
+      hasScopedBoostHost,
       hasWindowControlsHost,
       openPeek,
       closePeek,
@@ -2466,7 +2406,11 @@ export function useZanShell() {
   const effectiveBookmarks = hasBrowserDataHost ? nativeBookmarks : data.bookmarks;
   const effectiveHistory = hasBrowserDataHost ? nativeHistory : data.history;
   const effectiveDownloads = hasBrowserDataHost ? nativeDownloads : data.downloads;
-  const effectiveArchivedTabs = hasBrowserDataHost ? nativeClosedTabs : data.archivedTabs;
+  // Preserve pre-v0.3.0 local archived entries below native TabRestore rows; new closes only write natively.
+  const effectiveArchivedTabs = useMemo(
+    () => (hasBrowserDataHost ? [...nativeClosedTabs, ...data.archivedTabs] : data.archivedTabs),
+    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs],
+  );
 
   const siteSecurity: ZanSiteSecurityInfo | null =
     siteSecurityEntry &&
@@ -2496,6 +2440,7 @@ export function useZanShell() {
     hasTabMetaHost,
     hasBrowserDataHost,
     hasPagePrimitivesHost,
+    hasScopedBoostHost,
     hasWindowControlsHost,
     extensions,
     refreshExtensions,

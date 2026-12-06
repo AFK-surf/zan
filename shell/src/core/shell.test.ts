@@ -974,11 +974,12 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
         canPeek: true,
         canTabMeta: true,
         canPagePrimitives: true,
+        canBoosts: false,
         canWindowControls: true,
         topToolbarVisible: true,
       }).map((a) => a.id),
     );
-    expect(v030Ids.has("toggle_boosts")).toBe(true);
+    expect(v030Ids.has("toggle_boosts")).toBe(false);
     expect(v030Ids.has("toggle_reader_mode")).toBe(true);
     expect(v030Ids.has("capture_screenshot")).toBe(true);
     expect(v030Ids.has("duplicate_tab")).toBe(true);
