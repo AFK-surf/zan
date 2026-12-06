@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FolderItem, ShellTab } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import { shellUrlParts } from "../core/theme";
@@ -20,13 +20,34 @@ type DropTarget =
   | { kind: "today"; beforeTabId?: number }
   | null;
 
+interface PointerDragState {
+  tab: ShellTab;
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+  originLeft: number;
+  originTop: number;
+  originWidth: number;
+  active: boolean;
+  returning: boolean;
+}
+
+const TAB_DRAG_SLOP = 4;
+
 export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: SidebarProps) {
   const [addressHovered, setAddressHovered] = useState(false);
   const [dividerHovered, setDividerHovered] = useState(false);
   const [miniHovered, setMiniHovered] = useState(false);
-  const [draggingTabId, setDraggingTabId] = useState<number | null>(null);
+  const [drag, setDrag] = useState<PointerDragState | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget>(null);
+  const [closingStage, setClosingStage] = useState<Record<number, "fade" | "collapse">>({});
+
+  const dragRef = useRef<PointerDragState | null>(null);
+  const dropRef = useRef<DropTarget>(null);
+  const sidebarRef = useRef<HTMLElement>(null);
   const hoverTimerRef = useRef<number | null>(null);
+  const suppressClickRef = useRef<boolean>(false);
 
   const activeSpaceId = shell.activeSpace?.id || "work";
   const activeTab = shell.activeTab;
@@ -55,45 +76,224 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
 
   const todayClearable = useMemo(() => todayTabs.filter((t) => !t.active).length, [todayTabs]);
 
-  const scheduleHoverPreview = (tab: ShellTab | null, y: number) => {
-    if (!onHoverTab || sidebarOnly) return;
-    if (hoverTimerRef.current) {
-      window.clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
+  const scheduleHoverPreview = useCallback(
+    (tab: ShellTab | null, y: number) => {
+      if (!onHoverTab || sidebarOnly) return;
+      if (hoverTimerRef.current) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      if (!tab) {
+        onHoverTab(null, 0);
+        return;
+      }
+      hoverTimerRef.current = window.setTimeout(() => {
+        if (!dragRef.current?.active) onHoverTab(tab, y);
+      }, 480);
+    },
+    [onHoverTab, sidebarOnly],
+  );
+
+  // 2-phase pointer close matching Farview: 80ms fade-out -> 140ms height collapse -> closeTab
+  const closeTabAnimated = useCallback(
+    (tabId: number) => {
+      if (closingStage[tabId]) return;
+      const reduced =
+        typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      if (reduced) {
+        void shell.closeTab(tabId);
+        return;
+      }
+      setClosingStage((prev) => ({ ...prev, [tabId]: "fade" }));
+      window.setTimeout(() => {
+        setClosingStage((prev) => ({ ...prev, [tabId]: "collapse" }));
+      }, 80);
+      window.setTimeout(() => {
+        void shell.closeTab(tabId);
+        setClosingStage((prev) => {
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        });
+      }, 220);
+    },
+    [closingStage, shell],
+  );
+
+  // Hit-test pointer position against sidebar drop zones
+  const computeDropTarget = useCallback((clientX: number, clientY: number, heldTabId: number): DropTarget => {
+    const sb = sidebarRef.current;
+    if (!sb) return null;
+    const sbRect = sb.getBoundingClientRect();
+    if (clientX < sbRect.left - 40 || clientX > sbRect.right + 40) return null;
+
+    const favEl = sb.querySelector<HTMLElement>("[data-drop-favorites]");
+    if (favEl) {
+      const r = favEl.getBoundingClientRect();
+      if (clientY >= r.top - 4 && clientY <= r.bottom + 4) {
+        return { kind: "favorites" };
+      }
     }
-    if (!tab) {
-      onHoverTab(null, 0);
+
+    const folderEls = sb.querySelectorAll<HTMLElement>("[data-drop-folder]");
+    for (const el of folderEls) {
+      const r = el.getBoundingClientRect();
+      if (clientY >= r.top && clientY <= r.bottom) {
+        return { kind: "folder", folderId: el.dataset.dropFolder || "" };
+      }
+    }
+
+    const rowEls = sb.querySelectorAll<HTMLElement>("[data-drop-tab]");
+    for (const el of rowEls) {
+      const tid = Number(el.dataset.dropTab);
+      if (tid === heldTabId) continue;
+      const r = el.getBoundingClientRect();
+      if (clientY >= r.top - 2 && clientY <= r.bottom + 2) {
+        const container = el.dataset.dropContainer;
+        const folderId = el.dataset.dropFolderId || "";
+        if (container === "folder" && folderId) {
+          return { kind: "folder", folderId };
+        }
+        if (container === "pinned") {
+          return { kind: "pinned", beforeTabId: tid };
+        }
+        return { kind: "today", beforeTabId: tid };
+      }
+    }
+
+    const divEl = sb.querySelector<HTMLElement>("[data-drop-divider]");
+    if (divEl) {
+      const r = divEl.getBoundingClientRect();
+      if (clientY >= r.top - 4 && clientY <= r.bottom + 4) {
+        return clientY < r.top + r.height / 2 ? { kind: "pinned" } : { kind: "today" };
+      }
+      if (clientY > r.bottom) {
+        return { kind: "today" };
+      }
+    }
+    return null;
+  }, []);
+
+  // Cancel drag with smooth 100ms ease-home
+  const cancelDragHome = useCallback(() => {
+    const cur = dragRef.current;
+    if (!cur || !cur.active) {
+      dragRef.current = null;
+      dropRef.current = null;
+      setDrag(null);
+      setDropTarget(null);
       return;
     }
-    hoverTimerRef.current = window.setTimeout(() => {
-      onHoverTab(tab, y);
-    }, 480);
-  };
-
-  const handleDragStart = (tabId: number) => (e: React.DragEvent) => {
-    setDraggingTabId(tabId);
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", String(tabId));
-    scheduleHoverPreview(null, 0);
-  };
-
-  const handleDragEnd = () => {
-    setDraggingTabId(null);
+    const returningState: PointerDragState = {
+      ...cur,
+      curX: cur.startX,
+      curY: cur.startY,
+      returning: true,
+    };
+    dragRef.current = returningState;
+    dropRef.current = null;
+    setDrag(returningState);
     setDropTarget(null);
-  };
+    window.setTimeout(() => {
+      dragRef.current = null;
+      setDrag(null);
+    }, 110);
+  }, []);
 
-  const commitDrop = async (target: DropTarget) => {
-    if (draggingTabId !== null && target) {
-      await shell.moveTabToContainer(draggingTabId, target);
+  // Global pointer listeners while dragging a tab
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur || cur.returning) return;
+      const dx = e.clientX - cur.startX;
+      const dy = e.clientY - cur.startY;
+      let active = cur.active;
+      if (!active && Math.hypot(dx, dy) >= TAB_DRAG_SLOP) {
+        active = true;
+        suppressClickRef.current = true;
+        scheduleHoverPreview(null, 0);
+      }
+      const next: PointerDragState = { ...cur, curX: e.clientX, curY: e.clientY, active };
+      dragRef.current = next;
+      if (active) {
+        setDrag(next);
+        const target = computeDropTarget(e.clientX, e.clientY, cur.tab.id);
+        dropRef.current = target;
+        setDropTarget(target);
+      }
+    };
+
+    const onUp = () => {
+      const cur = dragRef.current;
+      if (!cur || cur.returning) return;
+      if (!cur.active) {
+        dragRef.current = null;
+        return;
+      }
+      const target = dropRef.current;
+      if (target) {
+        dragRef.current = null;
+        dropRef.current = null;
+        setDrag(null);
+        setDropTarget(null);
+        void shell.moveTabToContainer(cur.tab.id, target);
+      } else {
+        cancelDragHome();
+      }
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 40);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && dragRef.current?.active) {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelDragHome();
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [computeDropTarget, cancelDragHome, scheduleHoverPreview, shell]);
+
+  const startTabPointerDown = (tab: ShellTab) => (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      scheduleHoverPreview(null, 0);
+      closeTabAnimated(tab.id);
+      return;
     }
-    setDraggingTabId(null);
-    setDropTarget(null);
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    dragRef.current = {
+      tab,
+      startX: e.clientX,
+      startY: e.clientY,
+      curX: e.clientX,
+      curY: e.clientY,
+      originLeft: rect.left,
+      originTop: rect.top,
+      originWidth: rect.width,
+      active: false,
+      returning: false,
+    };
   };
 
   const dotsWidth = spaceCarouselWidth(shell.data.spaces, activeSpaceId);
 
   return (
     <aside
+      ref={sidebarRef}
       className="zan-sidebar"
       style={{ width: sidebarOnly ? undefined : shell.data.sidebarWidth }}
       aria-label="Sidebar"
@@ -192,7 +392,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         <LibraryView shell={shell} />
       ) : (
         <>
-          {/* 2a. Address Capsule (shows host only; press opens Command Palette) */}
+          {/* 2a. Address Capsule */}
           <div
             className="zan-address-capsule"
             onMouseEnter={() => setAddressHovered(true)}
@@ -299,16 +499,8 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           {/* 2b. Favorites Grid (up to 4 per row) */}
           {shell.data.favorites.length > 0 && (
             <div
+              data-drop-favorites="true"
               className={`zan-favorites-grid${dropTarget?.kind === "favorites" ? " is-drop-target" : ""}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDropTarget({ kind: "favorites" });
-              }}
-              onDragLeave={() => setDropTarget((cur) => (cur?.kind === "favorites" ? null : cur))}
-              onDrop={(e) => {
-                e.preventDefault();
-                void commitDrop({ kind: "favorites" });
-              }}
             >
               {shell.data.favorites.map((fav) => {
                 const matchedTab = shell.tabs.find((t) => t.id === fav.tabId || t.url === fav.url);
@@ -355,8 +547,10 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               return (
                 <div key={folder.id} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                   <div
+                    data-drop-folder={folder.id}
                     role="button"
                     tabIndex={0}
+                    aria-expanded={!folder.collapsed}
                     className={`zan-row${isDropFolder ? " is-drop-target" : ""}`}
                     onClick={() => shell.toggleFolder(folder.id)}
                     onKeyDown={(e) => {
@@ -373,15 +567,6 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                         anchor: { x: e.clientX, y: e.clientY },
                       });
                     }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDropTarget({ kind: "folder", folderId: folder.id });
-                    }}
-                    onDragLeave={() => setDropTarget((cur) => (cur?.kind === "folder" && cur.folderId === folder.id ? null : cur))}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      void commitDrop({ kind: "folder", folderId: folder.id });
-                    }}
                   >
                     <span className={`zan-folder-chevron${!folder.collapsed ? " is-open" : ""}`}>
                       <ShellIcon name="chevron-right" size={12} />
@@ -392,29 +577,29 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                     </span>
                   </div>
 
-                  {!folder.collapsed &&
-                    children.map((tab) => (
-                      <TabRow
-                        key={tab.id}
-                        tab={tab}
-                        shell={shell}
-                        indented
-                        isDragging={draggingTabId === tab.id}
-                        isDropBefore={dropTarget?.kind === "folder" && dropTarget.folderId === folder.id && false}
-                        onDragStart={handleDragStart(tab.id)}
-                        onDragEnd={handleDragEnd}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          setDropTarget({ kind: "folder", folderId: folder.id });
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          void commitDrop({ kind: "folder", folderId: folder.id });
-                        }}
-                        onHover={(y) => scheduleHoverPreview(tab, y)}
-                        onLeave={() => scheduleHoverPreview(null, 0)}
-                      />
-                    ))}
+                  {/* Smooth Grid Accordion for folder children */}
+                  <div className={`zan-folder-accordion${folder.collapsed ? " is-collapsed" : ""}`}>
+                    <div className="zan-folder-accordion-inner">
+                      {children.map((tab) => (
+                        <TabRow
+                          key={tab.id}
+                          tab={tab}
+                          shell={shell}
+                          container="folder"
+                          folderId={folder.id}
+                          indented
+                          closingPhase={closingStage[tab.id]}
+                          isHeld={Boolean(drag?.active && drag.tab.id === tab.id)}
+                          isDropBefore={false}
+                          suppressClickRef={suppressClickRef}
+                          onPointerDown={startTabPointerDown(tab)}
+                          onClosePointer={() => closeTabAnimated(tab.id)}
+                          onHover={(y) => scheduleHoverPreview(tab, y)}
+                          onLeave={() => scheduleHoverPreview(null, 0)}
+                        />
+                      ))}
+                    </div>
+                  </div>
                 </div>
               );
             })}
@@ -425,18 +610,13 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 key={tab.id}
                 tab={tab}
                 shell={shell}
-                isDragging={draggingTabId === tab.id}
+                container="pinned"
+                closingPhase={closingStage[tab.id]}
+                isHeld={Boolean(drag?.active && drag.tab.id === tab.id)}
                 isDropBefore={dropTarget?.kind === "pinned" && dropTarget.beforeTabId === tab.id}
-                onDragStart={handleDragStart(tab.id)}
-                onDragEnd={handleDragEnd}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDropTarget({ kind: "pinned", beforeTabId: tab.id });
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  void commitDrop({ kind: "pinned", beforeTabId: tab.id });
-                }}
+                suppressClickRef={suppressClickRef}
+                onPointerDown={startTabPointerDown(tab)}
+                onClosePointer={() => closeTabAnimated(tab.id)}
                 onHover={(y) => scheduleHoverPreview(tab, y)}
                 onLeave={() => scheduleHoverPreview(null, 0)}
               />
@@ -444,25 +624,17 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
 
             {/* Today Divider (hover reveals Clear button; drop above pins tab) */}
             <div
-              className={`zan-today-divider${dividerHovered && todayClearable > 0 ? " has-clear" : ""}`}
+              data-drop-divider="true"
+              className={`zan-today-divider${dividerHovered && todayClearable > 0 && !drag?.active ? " has-clear" : ""}`}
               onMouseEnter={() => setDividerHovered(true)}
               onMouseLeave={() => setDividerHovered(false)}
-              onDragOver={(e) => {
-                e.preventDefault();
-                const rect = e.currentTarget.getBoundingClientRect();
-                setDropTarget(e.clientY < rect.top + rect.height / 2 ? { kind: "pinned" } : { kind: "today" });
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                void commitDrop(dropTarget);
-              }}
             >
               {dropTarget?.kind === "pinned" && dropTarget.beforeTabId === undefined && (
                 <span className="zan-drop-line is-top" />
               )}
               <span className="zan-today-label">Today</span>
               <span className="zan-today-rule" />
-              {dividerHovered && todayClearable > 0 && (
+              {dividerHovered && todayClearable > 0 && !drag?.active && (
                 <button
                   type="button"
                   className="zan-today-clear-btn"
@@ -494,25 +666,20 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 key={tab.id}
                 tab={tab}
                 shell={shell}
-                isDragging={draggingTabId === tab.id}
+                container="today"
+                closingPhase={closingStage[tab.id]}
+                isHeld={Boolean(drag?.active && drag.tab.id === tab.id)}
                 isDropBefore={dropTarget?.kind === "today" && dropTarget.beforeTabId === tab.id}
-                onDragStart={handleDragStart(tab.id)}
-                onDragEnd={handleDragEnd}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDropTarget({ kind: "today", beforeTabId: tab.id });
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  void commitDrop({ kind: "today", beforeTabId: tab.id });
-                }}
+                suppressClickRef={suppressClickRef}
+                onPointerDown={startTabPointerDown(tab)}
+                onClosePointer={() => closeTabAnimated(tab.id)}
                 onHover={(y) => scheduleHoverPreview(tab, y)}
                 onLeave={() => scheduleHoverPreview(null, 0)}
               />
             ))}
           </div>
 
-          {/* 2d. Mini Media Player (Arc Now Playing card) */}
+          {/* 2d. Mini Media Player */}
           {shell.miniPlayer.visible && (
             <div
               className="zan-mini-player-wrap"
@@ -669,6 +836,24 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           </footer>
         </>
       )}
+
+      {/* Lifted 1:1 Pointer Drag Ghost Card (outside scroll clip) */}
+      {drag && drag.active && (
+        <div
+          className={`zan-tab-drag-ghost${drag.returning ? " is-returning" : ""}`}
+          style={{
+            left: drag.originLeft,
+            top: drag.originTop,
+            width: drag.originWidth,
+            transform: `translate3d(0, ${drag.curY - drag.startY}px, 0) scale(${drag.returning ? 1 : 1.02})`,
+          }}
+        >
+          <SiteTile url={drag.tab.url} size={16} isNativeHost={shell.isNativeHost} />
+          <span className="zan-row-title-wrap">
+            <span className="zan-row-title">{drag.tab.title || shellUrlParts(drag.tab.url).host || "New Tab"}</span>
+          </span>
+        </div>
+      )}
     </aside>
   );
 }
@@ -676,13 +861,15 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
 interface TabRowProps {
   tab: ShellTab;
   shell: ZanShellStore;
+  container: "folder" | "pinned" | "today";
+  folderId?: string;
   indented?: boolean;
-  isDragging: boolean;
+  closingPhase?: "fade" | "collapse";
+  isHeld: boolean;
   isDropBefore: boolean;
-  onDragStart: (e: React.DragEvent) => void;
-  onDragEnd: () => void;
-  onDragOver: (e: React.DragEvent) => void;
-  onDrop: (e: React.DragEvent) => void;
+  suppressClickRef: React.MutableRefObject<boolean>;
+  onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void;
+  onClosePointer: () => void;
   onHover: (y: number) => void;
   onLeave: () => void;
 }
@@ -690,117 +877,125 @@ interface TabRowProps {
 function TabRow({
   tab,
   shell,
+  container,
+  folderId,
   indented = false,
-  isDragging,
+  closingPhase,
+  isHeld,
   isDropBefore,
-  onDragStart,
-  onDragEnd,
-  onDragOver,
-  onDrop,
+  suppressClickRef,
+  onPointerDown,
+  onClosePointer,
   onHover,
   onLeave,
 }: TabRowProps) {
   const [hovered, setHovered] = useState(false);
   const title = tab.title || shellUrlParts(tab.url).host || "New Tab";
 
+  const slotClass = [
+    "zan-tab-slot",
+    closingPhase === "fade" ? "is-closing-fade" : "",
+    closingPhase === "collapse" ? "is-closing-collapse" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <div
-      role="listitem"
-      draggable
-      tabIndex={0}
-      aria-current={tab.active ? "page" : undefined}
-      className={[
-        "zan-row",
-        tab.active ? "is-active" : "",
-        indented ? "is-indented" : "",
-        hovered ? "has-hover-close" : "",
-        tab.playingAudio ? "has-audio" : "",
-        isDragging ? "is-dragging" : "",
-      ]
-        .filter(Boolean)
-        .join(" ")}
-      onMouseEnter={(e) => {
-        setHovered(true);
-        onHover(e.currentTarget.getBoundingClientRect().top);
-      }}
-      onMouseLeave={() => {
-        setHovered(false);
-        onLeave();
-      }}
-      onMouseDown={(e) => {
-        if (e.button === 1) {
-          e.preventDefault();
-          void shell.closeTab(tab.id);
-        }
-      }}
-      onClick={() => {
-        onLeave();
-        void shell.activateTab(tab.id);
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          void shell.activateTab(tab.id);
-        }
-      }}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        onLeave();
-        shell.setOverlay({
-          kind: "tabContext",
-          anchor: { x: e.clientX, y: e.clientY, tabId: tab.id },
-        });
-      }}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
-      onDragOver={onDragOver}
-      onDrop={onDrop}
-    >
-      {isDropBefore && <span className="zan-drop-line is-top" />}
-
-      {tab.splitId && <span className="zan-split-pill" title="In split view" />}
-
-      <SiteTile url={tab.url} size={16} loading={tab.loading} isNativeHost={shell.isNativeHost} />
-
-      <span className="zan-row-title-wrap">
-        <span className="zan-row-title">{title}</span>
-      </span>
-
-      {tab.playingAudio && (
-        <button
-          type="button"
-          className="zan-row-action-btn is-audio"
-          title={tab.muted ? `Unmute ${title}` : `Mute ${title}`}
-          aria-label={tab.muted ? `Unmute ${title}` : `Mute ${title}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            shell.toggleTabMute(tab.id);
+    <div className={slotClass}>
+      <div className="zan-tab-slot-inner">
+        <div
+          role="listitem"
+          tabIndex={0}
+          data-drop-tab={tab.id}
+          data-drop-container={container}
+          data-drop-folder-id={folderId || ""}
+          aria-current={tab.active ? "page" : undefined}
+          className={[
+            "zan-row",
+            tab.active ? "is-active" : "",
+            indented ? "is-indented" : "",
+            hovered && !isHeld ? "has-hover-close" : "",
+            tab.playingAudio ? "has-audio" : "",
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          style={isHeld ? { opacity: 0, cursor: "grabbing" } : undefined}
+          onMouseEnter={(e) => {
+            setHovered(true);
+            onHover(e.currentTarget.getBoundingClientRect().top);
           }}
-        >
-          <span className="zan-row-action-face">
-            <ShellIcon name={tab.muted ? "volume-mute" : "volume"} size={12} />
-          </span>
-        </button>
-      )}
-
-      {/* Hover-revealed close button: conditionally mounted (NEVER opacity: 0 clickable) */}
-      {hovered && (
-        <button
-          type="button"
-          className="zan-row-action-btn is-close"
-          title={`Close ${title}`}
-          aria-label={`Close ${title}`}
-          onClick={(e) => {
-            e.stopPropagation();
+          onMouseLeave={() => {
+            setHovered(false);
             onLeave();
-            void shell.closeTab(tab.id);
+          }}
+          onPointerDown={onPointerDown}
+          onClick={() => {
+            if (suppressClickRef.current) return;
+            onLeave();
+            void shell.activateTab(tab.id);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              void shell.activateTab(tab.id);
+            }
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            onLeave();
+            shell.setOverlay({
+              kind: "tabContext",
+              anchor: { x: e.clientX, y: e.clientY, tabId: tab.id },
+            });
           }}
         >
-          <span className="zan-row-action-face">
-            <ShellIcon name="close" size={12} />
+          {isDropBefore && <span className="zan-drop-line is-top" />}
+
+          {tab.splitId && <span className="zan-split-pill" title="In split view" />}
+
+          <SiteTile url={tab.url} size={16} loading={tab.loading} isNativeHost={shell.isNativeHost} />
+
+          <span className="zan-row-title-wrap">
+            <span className="zan-row-title">{title}</span>
           </span>
-        </button>
-      )}
+
+          {tab.playingAudio && !isHeld && (
+            <button
+              type="button"
+              className="zan-row-action-btn is-audio"
+              title={tab.muted ? `Unmute ${title}` : `Mute ${title}`}
+              aria-label={tab.muted ? `Unmute ${title}` : `Mute ${title}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                shell.toggleTabMute(tab.id);
+              }}
+            >
+              <span className="zan-row-action-face">
+                <ShellIcon name={tab.muted ? "volume-mute" : "volume"} size={12} />
+              </span>
+            </button>
+          )}
+
+          {/* Hover-revealed close button: conditionally mounted (NEVER opacity: 0 clickable) */}
+          {hovered && !isHeld && (
+            <button
+              type="button"
+              className="zan-row-action-btn is-close"
+              title={`Close ${title}`}
+              aria-label={`Close ${title}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onLeave();
+                onClosePointer();
+              }}
+            >
+              <span className="zan-row-action-face">
+                <ShellIcon name="close" size={12} />
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

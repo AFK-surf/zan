@@ -15,6 +15,7 @@ import { ShellIcon } from "./components/Icons";
 
 export function App() {
   const shell = useZanShell();
+  const [built, setBuilt] = useState(false);
   const [viewportW, setViewportW] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
@@ -29,6 +30,13 @@ export function App() {
     () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent),
     [],
   );
+
+  // Mark frame as built after first paint so initial mount is 0ms instant (epistemic silence)
+  // while every subsequent user interaction plays calibrated Farview motion.
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => setBuilt(true));
+    return () => window.cancelAnimationFrame(id);
+  }, []);
 
   // Only split needs async host toggle when requested via ?view=split
   useEffect(() => {
@@ -175,9 +183,13 @@ export function App() {
     <div
       className={[
         "zan-root",
+        built ? "is-built" : "",
+        shell.themePreview ? "is-theme-editing" : "",
         shell.dark ? "theme-dark" : "theme-light",
         sidebarOnly ? "mode-sidebar-only" : "mode-full-window",
-      ].join(" ")}
+      ]
+        .filter(Boolean)
+        .join(" ")}
       style={rootStyle}
     >
       {/* Procedural noise grain overlay */}

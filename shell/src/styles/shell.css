@@ -161,8 +161,11 @@ input:focus-visible,
   height: 100%;
   display: flex;
   color: var(--ink);
-  transition: background var(--mo-key) var(--ease-std);
   overflow: hidden;
+}
+
+.zan-root.is-built:not(.is-theme-editing) {
+  transition: background var(--mo-key) var(--ease-std);
 }
 
 .zan-grain-layer {
@@ -636,6 +639,78 @@ input:focus-visible,
   transform: scale(0.95);
 }
 
+/* 2-phase pointer tab close (80ms fade-out, then 140ms height collapse) */
+.zan-tab-slot {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 150ms var(--ease-out), opacity 80ms var(--ease-out);
+  flex-shrink: 0;
+}
+
+.zan-tab-slot.is-closing-fade {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.zan-tab-slot.is-closing-collapse {
+  opacity: 0;
+  grid-template-rows: 0fr;
+  margin-top: -2px;
+  pointer-events: none;
+}
+
+.zan-tab-slot-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Smooth Folder Expand/Collapse Accordion (180ms open / 120ms close) */
+.zan-folder-accordion {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 180ms var(--ease-out), opacity 160ms var(--ease-out);
+}
+
+.zan-folder-accordion.is-collapsed {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition: grid-template-rows 120ms var(--ease-out), opacity 80ms var(--ease-out);
+}
+
+.zan-folder-accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+/* Pointer Drag Ghost (1:1 lifted copy over entire sidebar, scale 1.02 + shadow) */
+.zan-tab-drag-ghost {
+  position: fixed;
+  z-index: 80;
+  pointer-events: none;
+  height: var(--sp-32);
+  border-radius: var(--sp-10);
+  padding: 0 var(--sp-8);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  background: var(--card);
+  border: 0.5px solid var(--tab-active-edge);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.10);
+  color: var(--ink);
+  transform-origin: center center;
+  will-change: transform;
+  animation: zanGhostLift var(--mo-key) var(--ease-out) forwards;
+}
+
+.zan-tab-drag-ghost.is-returning {
+  transition: transform var(--mo-key) var(--ease-out), opacity var(--mo-key) var(--ease-out);
+}
+
 /* Drop insertion 2pt accent line */
 .zan-drop-line {
   position: absolute;
@@ -889,6 +964,10 @@ input:focus-visible,
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.zan-root.is-built .zan-mode-layer {
+  animation: zanModeEnter var(--mo-dialog) var(--ease-out);
 }
 
 /* Create a Space */
@@ -1203,6 +1282,25 @@ input:focus-visible,
   box-shadow: var(--glass-shadow);
   padding: var(--sp-6);
   color: var(--ink);
+}
+
+.zan-root.is-built .zan-popover-panel,
+.zan-root.is-built .zan-menu-panel,
+.zan-root.is-built .zan-capture-sheet {
+  animation: zanPopoverSpring var(--mo-pop) var(--ease-emil);
+}
+
+.zan-root.is-built .zan-palette-wrap {
+  animation: zanPaletteIn var(--mo-key) var(--ease-out);
+}
+
+.zan-root.is-built.mode-sidebar-only .zan-palette-wrap {
+  animation: zanPopoverSpring var(--mo-key) var(--ease-out);
+}
+
+.zan-leaving {
+  pointer-events: none !important;
+  animation: zanPopOut var(--mo-pop-out) var(--ease-out) forwards !important;
 }
 
 .zan-glass-card {
@@ -1675,7 +1773,10 @@ input:focus-visible,
   display: flex;
   align-items: center;
   justify-content: center;
-  animation: zanFadeIn 140ms var(--ease-out);
+}
+
+.zan-root.is-built .zan-peek-veil {
+  animation: zanFadeIn 90ms var(--ease-out);
 }
 
 .zan-peek-frame {
@@ -1684,7 +1785,14 @@ input:focus-visible,
   height: 92%;
   display: flex;
   gap: var(--sp-12);
-  animation: zanPopIn 220ms var(--ease-emil);
+}
+
+.zan-root.is-built .zan-peek-card {
+  animation: zanPeekBloom 240ms var(--ease-emil);
+}
+
+.zan-root.is-built .zan-peek-rail {
+  animation: zanPeekRailIn 180ms var(--ease-emil) 65ms both;
 }
 
 .zan-peek-card {
@@ -1833,9 +1941,36 @@ input:focus-visible,
   to { opacity: 1; transform: scale(1); }
 }
 
+@keyframes zanPopoverSpring {
+  0% { opacity: 0; transform: scale(0.965); }
+  72% { opacity: 1; transform: scale(1.006); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes zanPopOut {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.975); }
+}
+
 @keyframes zanPaletteIn {
-  from { opacity: 0; transform: translateX(-50%) scale(0.98) translateY(-4px); }
+  from { opacity: 0; transform: translateX(-50%) scale(0.975) translateY(-4px); }
   to { opacity: 1; transform: translateX(-50%) scale(1) translateY(0); }
+}
+
+@keyframes zanPeekBloom {
+  0% { opacity: 0; transform: scale(0.94) translateY(10px); }
+  68% { opacity: 1; transform: scale(1.008) translateY(0); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes zanPeekRailIn {
+  0% { opacity: 0; transform: translateX(-8px) scale(0.92); }
+  100% { opacity: 1; transform: translateX(0) scale(1); }
+}
+
+@keyframes zanGhostLift {
+  from { transform: scale(1); }
+  to { transform: scale(1.02); }
 }
 
 @keyframes zanModeEnter {
@@ -1858,5 +1993,9 @@ input:focus-visible,
     transition-duration: 120ms !important;
   }
   @keyframes zanPopIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes zanPopoverSpring { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes zanPaletteIn { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes zanPeekBloom { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes zanPeekRailIn { from { opacity: 0; } to { opacity: 1; } }
   @keyframes zanModeEnter { from { opacity: 0; } to { opacity: 1; } }
 }
