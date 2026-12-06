@@ -64,6 +64,11 @@ export function App() {
       const key = e.key.toLowerCase();
 
       if (e.key === "Escape") {
+        if (shell.overlay.kind === "cmdk") {
+          e.preventDefault();
+          shell.closeCmdK();
+          return;
+        }
         if (shell.overlay.kind !== "none") {
           e.preventDefault();
           shell.setThemePreview(null);
@@ -87,21 +92,20 @@ export function App() {
 
       if (key === "l" && !e.shiftKey) {
         e.preventDefault();
-        shell.setOverlay({
-          kind: "palette",
-          mode: "omnibox",
+        shell.openCmdK({
+          intent: "navigate",
+          scope: "all",
           initialQuery: isBlankOrNewTabUrl(shell.activeTab?.url) ? "" : shell.activeTab?.url || "",
-          seq: Date.now(),
         });
       } else if (key === "k" && !e.shiftKey) {
         e.preventDefault();
-        shell.setOverlay({ kind: "palette", mode: "commandBar", initialQuery: "", seq: Date.now() });
+        shell.openCmdK({ intent: "command", scope: "all", initialQuery: "" });
       } else if (key === "a" && e.shiftKey) {
         e.preventDefault();
-        shell.setOverlay({ kind: "palette", mode: "tabSearch", initialQuery: "", seq: Date.now() });
+        shell.openCmdK({ intent: "command", scope: "tabs", initialQuery: "" });
       } else if (key === "t" && !e.shiftKey) {
         e.preventDefault();
-        void shell.createTab();
+        shell.openCmdK({ intent: "newTab", scope: "all", initialQuery: "" });
       } else if (key === "t" && e.shiftKey) {
         e.preventDefault();
         void shell.reopenClosedTab();
@@ -175,11 +179,42 @@ export function App() {
   };
 
   const rootStyle = {
-    background: frameBg,
+    background: shell.surface === "overlay" ? "transparent" : frameBg,
     "--frame-base": frameBase,
     "--space-accent": spaceAccent,
     "--fav-active-ring": favRing,
   } as React.CSSProperties;
+
+  // Dedicated window-level floating Cmd+K surface (?surface=overlay or ?surface=cmdk)
+  // Mounted by Chromium over BrowserView so Cmd+K / Cmd+L / Cmd+T float full-width above web contents.
+  if (shell.surface === "overlay") {
+    return (
+      <div
+        className={[
+          "zan-root",
+          "is-surface-overlay",
+          built ? "is-built" : "",
+          shell.dark ? "theme-dark" : "theme-light",
+        ]
+          .filter(Boolean)
+          .join(" ")}
+        style={rootStyle}
+      >
+        {shell.overlay.kind === "cmdk" && (
+          <CommandPalette
+            key={`${shell.overlay.intent}:${shell.overlay.scope}:${shell.overlay.seq}`}
+            shell={shell}
+            intent={shell.overlay.intent}
+            initialScope={shell.overlay.scope}
+            initialQuery={shell.overlay.initialQuery}
+            isMac={isMac}
+            compact={viewportW < 520}
+            onClose={shell.closeCmdK}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -231,16 +266,17 @@ export function App() {
         </>
       )}
 
-      {/* Command Palette (Cmd+L / Cmd+K / Cmd+Shift+A) */}
-      {shell.overlay.kind === "palette" && (
+      {/* Unified Cmd+K Command Bar (⌘K / ⌘L / Address Bar / ⌘T / ⇧⌘A) */}
+      {shell.overlay.kind === "cmdk" && (
         <CommandPalette
-          key={`${shell.overlay.mode}:${shell.overlay.seq ?? 0}`}
+          key={`${shell.overlay.intent}:${shell.overlay.scope}:${shell.overlay.seq}`}
           shell={shell}
-          mode={shell.overlay.mode}
+          intent={shell.overlay.intent}
+          initialScope={shell.overlay.scope}
           initialQuery={shell.overlay.initialQuery}
           isMac={isMac}
           compact={sidebarOnly || viewportW < 640}
-          onClose={() => shell.setOverlay({ kind: "none" })}
+          onClose={shell.closeCmdK}
         />
       )}
 

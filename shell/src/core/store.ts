@@ -18,7 +18,10 @@ import type {
   SpaceTheme,
   ToastState,
   ZanAllowedCommand,
+  ZanCmdKIntent,
+  ZanCmdKScope,
   ZanHostInfo,
+  ZanOverlayRequest,
   ZanSnapshot,
   ZanTab,
 } from "./types";
@@ -263,14 +266,27 @@ export function useZanShell() {
   const [tabAudioById, setTabAudioById] = useState<Record<number, { playing: boolean; muted: boolean }>>({});
   const [tabReaderById, setTabReaderById] = useState<Record<number, boolean>>({});
 
-  // UI transient state (honoring URL view param synchronously on mount — 0 first-frame flash)
+  // UI transient state (honoring URL view / surface params synchronously on mount — 0 first-frame flash)
   const initialView = initialUrlParam("view");
+  const rawSurface = initialUrlParam("surface");
+  const surface: "shell" | "overlay" =
+    rawSurface === "overlay" || rawSurface === "cmdk" ? "overlay" : "shell";
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() =>
     initialView === "create" ? "createSpace" : initialView === "library" ? "library" : "tabs",
   );
   const [librarySection, setLibrarySection] = useState<LibrarySection>("downloads");
   const [overlay, setOverlay] = useState<ActiveOverlay>(() => {
-    if (initialView === "palette") return { kind: "palette", mode: "commandBar" };
+    if (surface === "overlay") {
+      const intentParam = initialUrlParam("intent");
+      const intent: ZanCmdKIntent =
+        intentParam === "navigate" || intentParam === "newTab" ? intentParam : "command";
+      const scope: ZanCmdKScope = initialUrlParam("scope") === "tabs" ? "tabs" : "all";
+      const q = initialUrlParam("q") || "";
+      return { kind: "cmdk", intent, scope, initialQuery: q, seq: 1 };
+    }
+    if (initialView === "palette") {
+      return { kind: "cmdk", intent: "command", scope: "all", initialQuery: "", seq: 1 };
+    }
     if (initialView === "spaceTheme") return { kind: "spaceTheme", spaceId: data.activeSpaceId };
     return { kind: "none" };
   });
@@ -309,17 +325,43 @@ export function useZanShell() {
     return () => mq.removeEventListener("change", listener);
   }, []);
 
-  // Persist data changes
+  // Persist data changes & keep multi-WebView surfaces (sidebar + floating Cmd+K overlay) in sync
   useEffect(() => {
     savePersistedData(data);
   }, [data]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== STORAGE_KEY) return;
+      setData(loadPersistedData());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
   // Connect to Zan host (real Chromium or Mock)
   useEffect(() => {
     let alive = true;
-    const unsub = bridge.on("snapshot", (snap) => {
+    const unsubSnap = bridge.on("snapshot", (snap) => {
       if (!alive) return;
       setSnapshot(snap);
+    });
+    const unsubOverlay = bridge.on("overlay", (req) => {
+      if (!alive) return;
+      if (!req) {
+        setOverlay({ kind: "none" });
+        return;
+      }
+      if (req.kind === "cmdk") {
+        setOverlay({
+          kind: "cmdk",
+          intent: req.intent || "command",
+          scope: req.scope || "all",
+          initialQuery: req.initialQuery || "",
+          seq: Date.now(),
+        });
+      }
     });
     bridge
       .connect()
@@ -338,9 +380,37 @@ export function useZanShell() {
       });
     return () => {
       alive = false;
-      unsub();
+      unsubSnap();
+      unsubOverlay();
     };
   }, [bridge]);
+
+  const hasOverlayHost = Boolean(hostInfo?.capabilities.includes("overlay"));
+
+  const openCmdK = useCallback(
+    (req?: Partial<Omit<ZanOverlayRequest, "kind">>) => {
+      const intent: ZanCmdKIntent = req?.intent ?? "command";
+      const scope: ZanCmdKScope = req?.scope ?? "all";
+      const initialQuery = req?.initialQuery ?? "";
+      // When the Chromium host provides a window-level floating overlay Widget, delegate to it
+      // so Cmd+K floats centered across BrowserView instead of clipping inside the sidebar WebView.
+      if (surface === "shell" && hasOverlayHost && typeof bridge.openOverlay === "function") {
+        void bridge.openOverlay({ kind: "cmdk", intent, scope, initialQuery }).catch(() => {
+          setOverlay({ kind: "cmdk", intent, scope, initialQuery, seq: Date.now() });
+        });
+        return;
+      }
+      setOverlay({ kind: "cmdk", intent, scope, initialQuery, seq: Date.now() });
+    },
+    [surface, hasOverlayHost, bridge],
+  );
+
+  const closeCmdK = useCallback(() => {
+    if (surface === "overlay" && hasOverlayHost && typeof bridge.closeOverlay === "function") {
+      void bridge.closeOverlay();
+    }
+    setOverlay({ kind: "none" });
+  }, [surface, hasOverlayHost, bridge]);
 
   // Toast auto-dismiss (5s, pauses while hovered)
   useEffect(() => {
@@ -983,7 +1053,7 @@ export function useZanShell() {
           await reopenClosedTab();
           break;
         case "search_all_tabs":
-          setOverlay({ kind: "palette", mode: "tabSearch" });
+          openCmdK({ intent: "command", scope: "tabs", initialQuery: "" });
           break;
         case "toggle_sidebar":
           await setSidebarCollapsed(!(snapshot?.sidebar.collapsed ?? false));
@@ -1046,6 +1116,7 @@ export function useZanShell() {
       toggleAppearance,
       triggerCapture,
       reloadShell,
+      openCmdK,
     ],
   );
 
@@ -1057,6 +1128,8 @@ export function useZanShell() {
   return {
     bridge,
     isNativeHost: bridge.isNativeHost,
+    surface,
+    hasOverlayHost,
     hostInfo,
     hostError,
     snapshot,
@@ -1077,6 +1150,8 @@ export function useZanShell() {
     setLibrarySection,
     overlay,
     setOverlay,
+    openCmdK,
+    closeCmdK,
     themePreview,
     setThemePreview,
     draftSpaceTheme,

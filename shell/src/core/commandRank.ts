@@ -1,4 +1,11 @@
-import type { BookmarkItem, HistoryItem, PaletteMode, ShellTab, SpaceItem } from "./types";
+import type {
+  BookmarkItem,
+  HistoryItem,
+  ShellTab,
+  SpaceItem,
+  ZanCmdKIntent,
+  ZanCmdKScope,
+} from "./types";
 import { cleanTrackingUrl, isNavigableUrlLike, shellUrlParts } from "./theme";
 
 export type CommandRowKind =
@@ -193,7 +200,8 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
 }
 
 export function buildCommandPaletteRows(
-  mode: PaletteMode,
+  intent: ZanCmdKIntent,
+  scope: ZanCmdKScope,
   rawQuery: string,
   ctx: CommandActionContext,
   limit = 8,
@@ -201,12 +209,42 @@ export function buildCommandPaletteRows(
   const trimmed = rawQuery.trim();
   const q = trimmed.toLowerCase();
   const rows: CommandPaletteRow[] = [];
+  const openActionLabel = intent === "newTab" ? "Open in New Tab" : "Open";
+  const searchActionLabel = intent === "newTab" ? "Search in New Tab" : "Search";
 
   const matches = (fields: string[]) => !q || fields.some((f) => f.toLowerCase().includes(q));
 
+  // Scope: Tabs only (⇧⌘A / Search Tabs filter chip inside unified Cmd+K)
+  if (scope === "tabs") {
+    const tabMatches = ctx.tabs.filter((t) => {
+      const sp = ctx.spaces.find((s) => s.id === t.spaceId)?.name || "";
+      return matches([t.title, t.url, sp]);
+    });
+    // Put non-active tabs first so switching is one Enter away
+    const ordered = [...tabMatches].sort((a, b) => Number(a.active) - Number(b.active));
+    for (const t of ordered.slice(0, limit)) {
+      const sp = ctx.spaces.find((s) => s.id === t.spaceId);
+      rows.push({
+        key: `tab:${t.id}`,
+        kind: "switchTab",
+        id: String(t.id),
+        title: t.title || shellUrlParts(t.url).host || "New Tab",
+        detail: sp ? sp.name : shellUrlParts(t.url).host,
+        actionLabel: t.active ? "Current Tab" : "Switch to Tab",
+        shortcut: "",
+        iconName: "globe",
+        url: t.url,
+        tabId: t.id,
+      });
+    }
+    return rows;
+  }
+
+  // Unified Cmd+K (serves ⌘K, ⌘L / Address Bar, and ⌘T / + New tab through one entry)
+
   // 1. Inline calculator (when query is an arithmetic expression)
   const calc = evaluateSafeCalc(trimmed);
-  if (calc !== null && mode !== "tabSearch") {
+  if (calc !== null) {
     rows.push({
       key: `calc:${trimmed}`,
       kind: "calc",
@@ -220,28 +258,46 @@ export function buildCommandPaletteRows(
     });
   }
 
-  // 2. Direct URL first in omnibox mode when input looks like a URL
-  if (mode === "omnibox" && trimmed && looksLikeUrl(trimmed)) {
+  // 2. Direct URL row first whenever input looks like a navigable URL (works in ALL intents)
+  const isUrlQuery = Boolean(trimmed && looksLikeUrl(trimmed));
+  if (isUrlQuery) {
     rows.push({
       key: `url:${trimmed}`,
       kind: "navigateUrl",
       id: trimmed,
       title: trimmed,
-      detail: "",
-      actionLabel: "Open",
+      detail: intent === "newTab" ? "Open in new tab" : "",
+      actionLabel: openActionLabel,
       shortcut: "",
       iconName: "globe",
       url: trimmed,
     });
   }
 
-  // 3. Open tabs (in omnibox mode, skip the already-active tab so we never suggest "Switch to Tab" for it)
+  // 2b. When opened via ⌘T / + New tab with an empty query, lead with "New tab" so Enter is 100% WYSIWYG
+  if (intent === "newTab" && !trimmed) {
+    const newTabAction = buildActionCatalog(ctx).find((a) => a.id === "new_tab");
+    if (newTabAction) {
+      rows.push({
+        key: `act:${newTabAction.id}`,
+        kind: "action",
+        id: newTabAction.id,
+        title: newTabAction.title,
+        detail: newTabAction.subtitle,
+        actionLabel: "",
+        shortcut: newTabAction.shortcut,
+        iconName: newTabAction.icon,
+      });
+    }
+  }
+
+  // 3. Matching Open Tabs (never suggest "Switch to Tab" for the already-active tab when editing its URL)
   const tabMatches = ctx.tabs.filter((t) => {
-    if (mode === "omnibox" && ctx.activeTab && t.id === ctx.activeTab.id) return false;
+    if (ctx.activeTab && t.id === ctx.activeTab.id) return false;
     const sp = ctx.spaces.find((s) => s.id === t.spaceId)?.name || "";
     return matches([t.title, t.url, sp]);
   });
-  const maxTabs = mode === "tabSearch" ? limit : q ? 4 : 3;
+  const maxTabs = q ? 3 : 2;
   for (const t of tabMatches.slice(0, maxTabs)) {
     const sp = ctx.spaces.find((s) => s.id === t.spaceId);
     rows.push({
@@ -258,14 +314,31 @@ export function buildCommandPaletteRows(
     });
   }
 
-  if (mode === "tabSearch") {
-    return rows.slice(0, limit);
+  // 4. Matching Actions / Commands (unified across ⌘K, ⌘L, and ⌘T)
+  const actions = buildActionCatalog(ctx);
+  const matchingActions = actions.filter(
+    (a) => matches([a.title, a.subtitle, a.keywords]) && !rows.some((r) => r.kind === "action" && r.id === a.id),
+  );
+  const maxActions = isUrlQuery ? 0 : q ? 4 : intent === "command" ? 4 : 3;
+  for (const a of matchingActions.slice(0, maxActions)) {
+    if (rows.length >= limit - (trimmed && !isUrlQuery ? 1 : 0)) break;
+    rows.push({
+      key: `act:${a.id}`,
+      kind: "action",
+      id: a.id,
+      title: a.title,
+      detail: a.subtitle,
+      actionLabel: "",
+      shortcut: a.shortcut,
+      iconName: a.icon,
+    });
   }
 
-  // 4. Spaces (in commandBar or when matched by query)
-  if (mode === "commandBar" || q.length > 0) {
+  // 5. Matching Spaces (unified across all intents)
+  if (!isUrlQuery) {
     for (const sp of ctx.spaces) {
-      if (sp.id === ctx.activeSpaceId && mode === "omnibox") continue;
+      if (rows.length >= limit - (trimmed ? 1 : 0)) break;
+      if (sp.id === ctx.activeSpaceId && !q) continue;
       if (!matches([sp.name, "space"])) continue;
       rows.push({
         key: `space:${sp.id}`,
@@ -282,82 +355,51 @@ export function buildCommandPaletteRows(
     }
   }
 
-  // 5. Actions (Command Bar leads with actions; Omnibox mixes matching actions)
-  const actions = buildActionCatalog(ctx);
-  const matchingActions = actions.filter((a) => matches([a.title, a.subtitle, a.keywords]));
-  const maxActions = mode === "commandBar" ? limit : q ? 2 : 0;
-  for (const a of matchingActions.slice(0, maxActions)) {
+  // 6. Matching Bookmarks & History (unified across all intents — ⌘K, ⌘L, ⌘T all find bookmarks & history)
+  for (const bm of ctx.bookmarks) {
+    if (rows.length >= limit - (trimmed && !isUrlQuery ? 1 : 0)) break;
+    if (!matches([bm.title, bm.url, bm.folder])) continue;
+    if (rows.some((r) => r.url === bm.url)) continue;
     rows.push({
-      key: `act:${a.id}`,
-      kind: "action",
-      id: a.id,
-      title: a.title,
-      detail: a.subtitle,
-      actionLabel: "",
-      shortcut: a.shortcut,
-      iconName: a.icon,
+      key: `bm:${bm.id}`,
+      kind: "bookmark",
+      id: bm.id,
+      title: bm.title,
+      detail: shellUrlParts(bm.url).host,
+      actionLabel: openActionLabel,
+      shortcut: "",
+      iconName: "bookmark",
+      url: bm.url,
+    });
+  }
+  for (const h of ctx.history) {
+    if (rows.length >= limit - (trimmed && !isUrlQuery ? 1 : 0)) break;
+    if (!matches([h.title, h.url, h.host])) continue;
+    if (rows.some((r) => r.url === h.url)) continue;
+    rows.push({
+      key: `hist:${h.url}`,
+      kind: "history",
+      id: h.url,
+      title: h.title,
+      detail: h.host,
+      actionLabel: openActionLabel,
+      shortcut: "",
+      iconName: "clock",
+      url: h.url,
     });
   }
 
-  // 6. Bookmarks & History in omnibox mode
-  if (mode === "omnibox") {
-    for (const bm of ctx.bookmarks) {
-      if (rows.length >= limit - 1) break;
-      if (!matches([bm.title, bm.url, bm.folder])) continue;
-      if (rows.some((r) => r.url === bm.url)) continue;
-      rows.push({
-        key: `bm:${bm.id}`,
-        kind: "bookmark",
-        id: bm.id,
-        title: bm.title,
-        detail: shellUrlParts(bm.url).host,
-        actionLabel: "Open",
-        shortcut: "",
-        iconName: "bookmark",
-        url: bm.url,
-      });
-    }
-    for (const h of ctx.history) {
-      if (rows.length >= limit - 1) break;
-      if (!matches([h.title, h.url, h.host])) continue;
-      if (rows.some((r) => r.url === h.url)) continue;
-      rows.push({
-        key: `hist:${h.url}`,
-        kind: "history",
-        id: h.url,
-        title: h.title,
-        detail: h.host,
-        actionLabel: "Open",
-        shortcut: "",
-        iconName: "clock",
-        url: h.url,
-      });
-    }
-  }
-
-  // 7. Search fallback when query is non-empty
-  if (trimmed && !looksLikeUrl(trimmed)) {
+  // 7. Web Search fallback when query is non-empty and not a URL
+  if (trimmed && !isUrlQuery) {
     rows.push({
       key: `search:${trimmed}`,
       kind: "searchWeb",
       id: trimmed,
       title: `Search Google for "${trimmed}"`,
-      detail: "",
-      actionLabel: "Search",
+      detail: intent === "newTab" ? "Open in new tab" : "",
+      actionLabel: searchActionLabel,
       shortcut: "",
       iconName: "search",
-      url: trimmed,
-    });
-  } else if (trimmed && looksLikeUrl(trimmed) && mode === "commandBar") {
-    rows.push({
-      key: `url:${trimmed}`,
-      kind: "navigateUrl",
-      id: trimmed,
-      title: `Open ${trimmed}`,
-      detail: "",
-      actionLabel: "Open",
-      shortcut: "",
-      iconName: "globe",
       url: trimmed,
     });
   }

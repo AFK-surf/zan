@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { PaletteMode } from "../core/types";
+import type { ZanCmdKIntent, ZanCmdKScope } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import { buildCommandPaletteRows, looksLikeUrl, type CommandPaletteRow } from "../core/commandRank";
 import { shellPaletteSelectedFill } from "../core/theme";
@@ -7,15 +7,25 @@ import { ShellIcon, SiteTile } from "./Icons";
 
 interface CommandPaletteProps {
   shell: ZanShellStore;
-  mode: PaletteMode;
+  intent: ZanCmdKIntent;
+  initialScope?: ZanCmdKScope;
   initialQuery?: string;
   isMac: boolean;
   compact: boolean;
   onClose: () => void;
 }
 
-export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact, onClose }: CommandPaletteProps) {
+export function CommandPalette({
+  shell,
+  intent,
+  initialScope = "all",
+  initialQuery = "",
+  isMac,
+  compact,
+  onClose,
+}: CommandPaletteProps) {
   const [query, setQuery] = useState(initialQuery);
+  const [scope, setScope] = useState<ZanCmdKScope>(initialScope);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [userNavigated, setUserNavigated] = useState(false);
   const [hintsOpen, setHintsOpen] = useState(false);
@@ -32,7 +42,8 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
   const rows = useMemo(
     () =>
       buildCommandPaletteRows(
-        mode,
+        intent,
+        scope,
         query,
         {
           activeTab: shell.activeTab,
@@ -51,7 +62,8 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
         8,
       ),
     [
-      mode,
+      intent,
+      scope,
       query,
       shell.activeTab,
       shell.data.spaces,
@@ -95,7 +107,10 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
       case "history":
       case "navigateUrl":
       case "searchWeb":
-        if (row.url) await shell.navigate(row.url);
+        if (row.url) {
+          if (intent === "newTab") await shell.createTab(row.url);
+          else await shell.navigate(row.url);
+        }
         break;
       case "calc":
         if (row.calcResult) {
@@ -114,17 +129,17 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
   };
 
   const placeholder =
-    mode === "tabSearch"
+    scope === "tabs"
       ? "Search open tabs…"
-      : mode === "commandBar"
-        ? "Type a command or search…"
-        : "Search or Enter URL…";
+      : intent === "newTab"
+        ? "Search, enter URL, or run command in new tab…"
+        : "Search, enter URL, or type a command…";
 
   const trimmedQuery = query.trim();
-  const leadingUrl = mode === "omnibox" && trimmedQuery && looksLikeUrl(trimmedQuery) ? trimmedQuery : "";
+  const leadingUrl = scope === "all" && trimmedQuery && looksLikeUrl(trimmedQuery) ? trimmedQuery : "";
 
   const submitPalette = () => {
-    if (mode === "omnibox" && !trimmedQuery && !userNavigated) {
+    if (!trimmedQuery && !userNavigated && intent === "navigate") {
       onClose();
       return;
     }
@@ -133,7 +148,8 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
       void executeRow(chosen);
     } else if (trimmedQuery) {
       onClose();
-      void shell.navigate(trimmedQuery);
+      if (intent === "newTab") void shell.createTab(trimmedQuery);
+      else void shell.navigate(trimmedQuery);
     } else {
       onClose();
     }
@@ -145,7 +161,7 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
       <div
         className={`zan-glass-panel zan-palette-wrap${compact ? " is-compact" : ""}`}
         role="dialog"
-        aria-label={mode === "commandBar" ? "Command Bar" : mode === "tabSearch" ? "Search Tabs" : "Address Bar"}
+        aria-label={scope === "tabs" ? "Search Tabs" : intent === "newTab" ? "New Tab Command Bar" : "Command Bar"}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Escape") {
@@ -163,13 +179,42 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
               submitPalette();
             }}
           >
-            <span style={{ width: 22, height: 22, display: "inline-flex", alignItems: "center", justifyContent: "center", color: "var(--ink-secondary)", flexShrink: 0 }}>
+            <span
+              style={{
+                width: 22,
+                height: 22,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                color: "var(--ink-secondary)",
+                flexShrink: 0,
+              }}
+            >
               {leadingUrl ? (
                 <SiteTile url={leadingUrl} size={18} isNativeHost={shell.isNativeHost} />
+              ) : intent === "newTab" && !trimmedQuery && scope === "all" ? (
+                <ShellIcon name="plus" size={compact ? 16 : 18} />
               ) : (
                 <ShellIcon name="search" size={compact ? 16 : 18} />
               )}
             </span>
+
+            {scope === "tabs" && (
+              <button
+                type="button"
+                className="zan-palette-scope-chip"
+                title="Clear Tabs filter (Backspace)"
+                onClick={() => {
+                  setScope("all");
+                  setSelectedIndex(0);
+                  inputRef.current?.focus();
+                }}
+              >
+                <span>Tabs</span>
+                <ShellIcon name="close" size={11} />
+              </button>
+            )}
+
             <input
               ref={inputRef}
               className="zan-palette-input"
@@ -184,7 +229,11 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
-                if (e.key === "Enter") {
+                if (e.key === "Backspace" && !query && scope === "tabs") {
+                  e.preventDefault();
+                  setScope("all");
+                  setSelectedIndex(0);
+                } else if (e.key === "Enter") {
                   e.preventDefault();
                   submitPalette();
                 } else if (e.key === "ArrowDown") {
@@ -205,6 +254,11 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
                 }
               }}
             />
+
+            {!compact && intent === "newTab" && (
+              <span className="zan-palette-intent-pill">New Tab</span>
+            )}
+
             {!compact && (
               <button
                 type="button"
@@ -239,7 +293,10 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
                 {rows.map((row, idx) => {
                   const isSel = idx === safeIdx;
                   const showsSite =
-                    (row.kind === "switchTab" || row.kind === "bookmark" || row.kind === "history" || row.kind === "navigateUrl") &&
+                    (row.kind === "switchTab" ||
+                      row.kind === "bookmark" ||
+                      row.kind === "history" ||
+                      row.kind === "navigateUrl") &&
                     Boolean(row.url);
                   return (
                     <button
@@ -261,29 +318,39 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
                       onClick={() => void executeRow(row)}
                     >
                       {showsSite ? (
-                        <SiteTile url={row.url!} size={compact ? 18 : 22} isNativeHost={shell.isNativeHost} />
-                      ) : row.kind === "switchSpace" && row.spaceColor ? (
+                        <SiteTile url={row.url || ""} size={18} isNativeHost={shell.isNativeHost} />
+                      ) : row.kind === "switchSpace" ? (
                         <span
-                          className="zan-mono-tile"
                           style={{
-                            width: compact ? 20 : 24,
-                            height: compact ? 20 : 24,
-                            background: isSel ? "rgba(255,255,255,0.22)" : shellPaletteSelectedFill(row.spaceColor),
-                            color: "#ffffff",
+                            width: 18,
+                            height: 18,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
                           }}
                         >
-                          <ShellIcon name="layers" size={13} />
+                          <span
+                            style={{
+                              width: 10,
+                              height: 10,
+                              borderRadius: 999,
+                              background: isSel ? "#FFFFFF" : row.spaceColor || "var(--accent)",
+                            }}
+                          />
                         </span>
                       ) : (
                         <span
-                          className="zan-mono-tile"
                           style={{
-                            width: compact ? 20 : 24,
-                            height: compact ? 20 : 24,
-                            ...(isSel ? { background: "rgba(255,255,255,0.22)", color: "#ffffff" } : {}),
+                            width: 18,
+                            height: 18,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            flexShrink: 0,
                           }}
                         >
-                          <ShellIcon name={row.iconName} size={13} />
+                          <ShellIcon name={row.iconName} size={16} />
                         </span>
                       )}
 
@@ -293,16 +360,18 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
                       </span>
 
                       <span className="zan-palette-row-trail">
-                        {row.shortcut ? (
-                          <span>{row.shortcut}</span>
-                        ) : (row.kind === "switchTab" || isSel) && row.actionLabel ? (
-                          <>
-                            {!compact && <span>{row.actionLabel}</span>}
-                            <span className="zan-palette-arrow-pill">
-                              <ShellIcon name="arrow-right" size={12} />
-                            </span>
-                          </>
-                        ) : null}
+                        {!compact && row.actionLabel && <span>{row.actionLabel}</span>}
+                        {!compact && row.shortcut && <span className="zan-kbd">{row.shortcut}</span>}
+                        {(row.kind === "switchTab" ||
+                          row.kind === "navigateUrl" ||
+                          row.kind === "bookmark" ||
+                          row.kind === "history" ||
+                          row.kind === "searchWeb" ||
+                          row.kind === "switchSpace") && (
+                          <span className="zan-palette-arrow-pill">
+                            <ShellIcon name="arrow-right" size={13} />
+                          </span>
+                        )}
                       </span>
                     </button>
                   );
@@ -313,9 +382,13 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact,
 
           {hintsOpen && !compact && (
             <div className="zan-palette-hints">
-              <span><span className="zan-kbd">↑</span> <span className="zan-kbd">↓</span> Move</span>
-              <span><span className="zan-kbd">↩</span> Open</span>
-              <span><span className="zan-kbd">Esc</span> Close</span>
+              <span>↑↓ Navigate</span>
+              <span>↵ Open / Run</span>
+              <span>⌘K Unified Bar</span>
+              <span>⌘L Edit URL</span>
+              <span>⌘T New Tab</span>
+              <span>⇧⌘A Tabs</span>
+              <span>Esc Close</span>
             </div>
           )}
         </div>

@@ -1358,6 +1358,49 @@ input:focus-visible,
   gap: var(--sp-8);
 }
 
+.zan-root.is-surface-overlay {
+  background: transparent;
+}
+
+.zan-root.is-surface-overlay .zan-overlay-backdrop {
+  background: rgba(10, 14, 24, 0.14);
+}
+
+.zan-palette-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0.5px solid var(--separator);
+  background: var(--card-secondary);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.zan-palette-scope-chip:hover {
+  background: var(--hover-fill);
+}
+
+.zan-palette-intent-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0.5px solid var(--separator);
+  background: var(--card-secondary);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
+}
+
 .zan-palette-input {
   flex: 1;
   min-width: 0;

@@ -66,11 +66,10 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
               className="zan-address-capsule"
               style={{ width: "min(520px, 100%)", padding: "0 12px", justifyContent: "center", gap: 6 }}
               onClick={() =>
-                shell.setOverlay({
-                  kind: "palette",
-                  mode: "omnibox",
+                shell.openCmdK({
+                  intent: "navigate",
+                  scope: "all",
                   initialQuery: isBlankOrNewTabUrl(primaryTab?.url) ? "" : primaryTab?.url || "",
-                  seq: Date.now(),
                 })
               }
             >
@@ -252,7 +251,7 @@ function PreviewDocument({
           type="button"
           className="zan-address-capsule"
           style={{ width: "min(460px, 100%)", height: 42, padding: "0 14px", gap: 10 }}
-          onClick={() => shell.setOverlay({ kind: "palette", mode: "omnibox" })}
+          onClick={() => shell.openCmdK({ intent: "navigate", scope: "all", initialQuery: "" })}
         >
           <ShellIcon name="search" size={16} />
           <span style={{ color: "var(--ink-secondary)", fontSize: 14 }}>Search or enter URL…</span>

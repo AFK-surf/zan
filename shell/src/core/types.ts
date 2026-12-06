@@ -1,6 +1,24 @@
-import type { ZanAllowedCommand, ZanHostInfo, ZanSidebarState, ZanSnapshot, ZanTab } from "../../host-api";
+import type {
+  ZanAllowedCommand,
+  ZanCmdKIntent,
+  ZanCmdKScope,
+  ZanHostInfo,
+  ZanOverlayRequest,
+  ZanSidebarState,
+  ZanSnapshot,
+  ZanTab,
+} from "../../host-api";
 
-export type { ZanAllowedCommand, ZanHostInfo, ZanSidebarState, ZanSnapshot, ZanTab };
+export type {
+  ZanAllowedCommand,
+  ZanCmdKIntent,
+  ZanCmdKScope,
+  ZanHostInfo,
+  ZanOverlayRequest,
+  ZanSidebarState,
+  ZanSnapshot,
+  ZanTab,
+};
 
 export type SpaceThemeMode = "auto" | "light" | "dark";
 
@@ -127,7 +145,6 @@ export interface MiniPlayerState {
 
 export type SidebarMode = "tabs" | "createSpace" | "library";
 export type LibrarySection = "media" | "downloads" | "spaces" | "boosts" | "archived";
-export type PaletteMode = "omnibox" | "commandBar" | "tabSearch";
 export type PageLayout = "single" | "split" | "peek";
 export type PaneSurface = "web" | "reader" | "start";
 
@@ -160,7 +177,7 @@ export interface ContextMenuAnchor {
 
 export type ActiveOverlay =
   | { kind: "none" }
-  | { kind: "palette"; mode: PaletteMode; initialQuery?: string; seq?: number }
+  | { kind: "cmdk"; intent: ZanCmdKIntent; scope: ZanCmdKScope; initialQuery?: string; seq: number }
   | { kind: "spaceTheme"; spaceId: string }
   | { kind: "siteControls" }
   | { kind: "moreMenu" }

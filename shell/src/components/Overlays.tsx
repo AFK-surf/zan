@@ -194,7 +194,7 @@ export function ShellOverlays({
           >
             <div className="zan-glass-card">
               <div className="zan-menu-list">
-                <button type="button" className="zan-menu-item" onClick={() => shell.setOverlay({ kind: "palette", mode: "commandBar" })}>
+                <button type="button" className="zan-menu-item" onClick={() => shell.openCmdK({ intent: "command", scope: "all", initialQuery: "" })}>
                   <ShellIcon name="command" size={15} />
                   <span className="zan-menu-item-label">Command Bar</span>
                   <span className="zan-menu-item-shortcut">{isMac ? "⌘K" : "Ctrl+K"}</span>

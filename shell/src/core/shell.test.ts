@@ -93,7 +93,7 @@ describe("URL & monogram utilities", () => {
     expect(isBlankOrNewTabUrl("https://github.com")).toBe(false);
   });
 
-  it("omits the already-active tab from omnibox Switch to Tab suggestions", () => {
+  it("omits the already-active tab and still exposes unified actions, bookmarks, and history across all Cmd+K intents", () => {
     const spaces: SpaceItem[] = [{ id: "work", name: "Work", theme: SPACE_THEME_PRESETS[0].theme }];
     const activeTab = {
       id: 1,
@@ -113,27 +113,70 @@ describe("URL & monogram utilities", () => {
       readerMode: false,
     };
     const otherTab = { ...activeTab, id: 2, index: 1, title: "GitHub", url: "https://github.com", active: false };
-    const rows = buildCommandPaletteRows(
-      "omnibox",
+    const ctx = {
+      activeTab,
+      spaces,
+      activeSpaceId: "work",
+      tabs: [activeTab, otherTab],
+      bookmarks: [
+        {
+          id: "bm-1",
+          title: "WebKit Blog",
+          url: "https://webkit.org/blog",
+          folder: "Reading",
+          createdAt: 1,
+        },
+      ],
+      history: [
+        {
+          url: "https://developer.mozilla.org/en-US/",
+          title: "MDN Web Docs",
+          host: "developer.mozilla.org",
+          visitCount: 5,
+          lastVisit: 1,
+        },
+      ],
+      closedCount: 0,
+      isMac: true,
+      sidebarCollapsed: false,
+      bookmarksBarVisible: false,
+      dark: false,
+      isNativeHost: false,
+    };
+
+    // ⌘L (navigate intent) with active URL: URL first, no redundant active-tab Switch to Tab
+    const navRows = buildCommandPaletteRows(
+      "navigate",
+      "all",
       "https://notes.example.com/designing-for-reading",
-      {
-        activeTab,
-        spaces,
-        activeSpaceId: "work",
-        tabs: [activeTab, otherTab],
-        bookmarks: [],
-        history: [],
-        closedCount: 0,
-        isMac: true,
-        sidebarCollapsed: false,
-        bookmarksBarVisible: false,
-        dark: false,
-        isNativeHost: false,
-      },
+      ctx,
       8,
     );
-    expect(rows.some((r) => r.kind === "switchTab" && r.tabId === 1)).toBe(false);
-    expect(rows[0]?.kind).toBe("navigateUrl");
+    expect(navRows.some((r) => r.kind === "switchTab" && r.tabId === 1)).toBe(false);
+    expect(navRows[0]?.kind).toBe("navigateUrl");
+
+    // ⌘L (navigate intent) typing a command name finds unified actions
+    const navCmdRows = buildCommandPaletteRows("navigate", "all", "split", ctx, 8);
+    expect(navCmdRows.some((r) => r.kind === "action" && r.id === "toggle_split_view")).toBe(true);
+
+    // ⌘K (command intent) finds bookmarks and history too
+    const cmdBmRows = buildCommandPaletteRows("command", "all", "webkit", ctx, 8);
+    expect(cmdBmRows.some((r) => r.kind === "bookmark" && r.id === "bm-1")).toBe(true);
+    const cmdHistRows = buildCommandPaletteRows("command", "all", "mdn", ctx, 8);
+    expect(cmdHistRows.some((r) => r.kind === "history" && r.url === "https://developer.mozilla.org/en-US/")).toBe(true);
+
+    // ⌘T (newTab intent) with empty query puts "New tab" at row 0 (WYSIWYG Enter), and labels URLs for new tab
+    const newTabEmptyRows = buildCommandPaletteRows("newTab", "all", "", ctx, 8);
+    expect(newTabEmptyRows[0]?.kind).toBe("action");
+    expect(newTabEmptyRows[0]?.id).toBe("new_tab");
+    const newTabRows = buildCommandPaletteRows("newTab", "all", "linear.app", ctx, 8);
+    expect(newTabRows[0]?.kind).toBe("navigateUrl");
+    expect(newTabRows[0]?.actionLabel).toBe("Open in New Tab");
+
+    // ⇧⌘A (tabs scope) returns only open tabs, non-active first
+    const tabScopeRows = buildCommandPaletteRows("command", "tabs", "", ctx, 8);
+    expect(tabScopeRows.every((r) => r.kind === "switchTab")).toBe(true);
+    expect(tabScopeRows[0]?.tabId).toBe(2);
   });
 });
 
@@ -174,7 +217,8 @@ describe("Command Palette ranking & safe calculator", () => {
   it("ranks open tabs, actions, and calculator results", () => {
     const spaces: SpaceItem[] = [{ id: "work", name: "Work", theme: SPACE_THEME_PRESETS[0].theme }];
     const rows = buildCommandPaletteRows(
-      "commandBar",
+      "command",
+      "all",
       "split",
       {
         activeTab: null,

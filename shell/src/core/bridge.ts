@@ -1,4 +1,11 @@
-import type { ZanAPI, ZanAllowedCommand, ZanHostInfo, ZanSnapshot, ZanTab } from "../../host-api";
+import type {
+  ZanAPI,
+  ZanAllowedCommand,
+  ZanHostInfo,
+  ZanOverlayRequest,
+  ZanSnapshot,
+  ZanTab,
+} from "../../host-api";
 import { resolveNavigationInput, shellUrlParts } from "./theme";
 
 export interface ZanBridge extends ZanAPI {
@@ -85,6 +92,7 @@ function createMockZanBridge(): ZanBridge {
   let width = 240;
   let tabs: ZanTab[] = DEMO_TABS.map((t) => ({ ...t }));
   const listeners = new Set<(snap: ZanSnapshot) => void>();
+  const overlayListeners = new Set<(req: ZanOverlayRequest | null) => void>();
   const anyListeners = new Set<(ev: { type: string; payload: unknown }) => void>();
 
   const getSnapshotNow = (): ZanSnapshot => {
@@ -125,11 +133,22 @@ function createMockZanBridge(): ZanBridge {
     async invoke<T = unknown>(): Promise<T> {
       return true as T;
     },
-    on(event: "snapshot" | "*", listener: ((snap: ZanSnapshot) => void) | ((ev: { type: string; payload: unknown }) => void)): () => void {
+    on(
+      event: "snapshot" | "overlay" | "*",
+      listener:
+        | ((snap: ZanSnapshot) => void)
+        | ((req: ZanOverlayRequest | null) => void)
+        | ((ev: { type: string; payload: unknown }) => void),
+    ): () => void {
       if (event === "snapshot") {
         const fn = listener as (snap: ZanSnapshot) => void;
         listeners.add(fn);
         return () => listeners.delete(fn);
+      }
+      if (event === "overlay") {
+        const fn = listener as (req: ZanOverlayRequest | null) => void;
+        overlayListeners.add(fn);
+        return () => overlayListeners.delete(fn);
       }
       const fn = listener as (ev: { type: string; payload: unknown }) => void;
       anyListeners.add(fn);
@@ -283,7 +302,19 @@ function createMockZanBridge(): ZanBridge {
 
 export function getZanBridge(): ZanBridge {
   if (typeof window !== "undefined" && window.zan && typeof window.zan.connect === "function") {
-    return Object.assign(Object.create(window.zan), { isNativeHost: true }) as ZanBridge;
+    const raw = window.zan;
+    const wrapped = Object.assign(Object.create(raw), {
+      isNativeHost: true,
+      openOverlay(req: ZanOverlayRequest): Promise<boolean> {
+        if (typeof raw.openOverlay === "function") return raw.openOverlay(req);
+        return raw.invoke<boolean>("openOverlay", req as unknown as Record<string, unknown>);
+      },
+      closeOverlay(): Promise<boolean> {
+        if (typeof raw.closeOverlay === "function") return raw.closeOverlay();
+        return raw.invoke<boolean>("closeOverlay");
+      },
+    });
+    return wrapped as ZanBridge;
   }
   return createMockZanBridge();
 }

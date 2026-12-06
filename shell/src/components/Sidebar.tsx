@@ -424,12 +424,12 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               type="button"
               className={`zan-address-trigger${addressHovered ? " is-hovered" : ""}`}
               aria-label="Address bar"
+              title="Edit URL or open Command Bar (⌘L / ⌘K)"
               onClick={() =>
-                shell.setOverlay({
-                  kind: "palette",
-                  mode: "omnibox",
+                shell.openCmdK({
+                  intent: "navigate",
+                  scope: "all",
                   initialQuery: isBlankOrNewTabUrl(activeTab?.url) ? "" : activeTab?.url || "",
-                  seq: Date.now(),
                 })
               }
             >
@@ -623,11 +623,12 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               )}
             </div>
 
-            {/* + New tab row */}
+            {/* + New tab row (routes through unified Cmd+K with newTab intent) */}
             <button
               type="button"
               className="zan-row"
-              onClick={() => void shell.createTab()}
+              title="New tab (⌘T)"
+              onClick={() => shell.openCmdK({ intent: "newTab", scope: "all", initialQuery: "" })}
             >
               <span style={{ width: 16, height: 16, display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
                 <ShellIcon name="plus" size={15} />
@@ -792,7 +793,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 className="zan-frame-icon-btn"
                 title="Search tabs (⇧⌘A)"
                 aria-label="Search tabs"
-                onClick={() => shell.setOverlay({ kind: "palette", mode: "tabSearch" })}
+                onClick={() => shell.openCmdK({ intent: "command", scope: "tabs", initialQuery: "" })}
               >
                 <span className="zan-frame-icon-face">
                   <ShellIcon name="search" size={15} />
