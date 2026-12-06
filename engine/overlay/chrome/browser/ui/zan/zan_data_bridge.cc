@@ -13,12 +13,15 @@
 #include "chrome/browser/sessions/tab_restore_service_factory.h"
 #include "chrome/browser/ui/browser_live_tab_context.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "components/bookmarks/browser/bookmark_client.h"
 #include "components/bookmarks/browser/bookmark_model.h"
 #include "components/bookmarks/browser/bookmark_node.h"
 #include "components/bookmarks/common/bookmark_metrics.h"
+#include "components/bookmarks/common/bookmark_pref_names.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/history_types.h"
 #include "components/keyed_service/core/service_access_type.h"
+#include "components/prefs/pref_service.h"
 #include "components/sessions/core/session_id.h"
 #include "components/sessions/core/tab_restore_service.h"
 #include "components/sessions/core/tab_restore_types.h"
@@ -219,7 +222,7 @@ void ZanDataBridge::QueryHistory(Profile* profile,
                                  const std::string& query,
                                  int limit,
                                  HistoryResultCallback callback) {
-  if (!profile) {
+  if (!profile || profile->IsOffTheRecord()) {
     std::move(callback).Run(base::ListValue());
     return;
   }
@@ -277,7 +280,9 @@ base::DictValue ZanDataBridge::ToggleBookmark(Profile* profile,
                                               const std::string& folder) {
   base::DictValue res;
   res.Set("bookmarked", false);
-  if (!profile) {
+  if (!profile || !profile->GetPrefs() ||
+      !profile->GetPrefs()->GetBoolean(
+          bookmarks::prefs::kEditBookmarksEnabled)) {
     return res;
   }
   GURL url(raw_url);
@@ -291,6 +296,12 @@ base::DictValue ZanDataBridge::ToggleBookmark(Profile* profile,
   }
   if (const bookmarks::BookmarkNode* existing =
           model->GetMostRecentlyAddedUserNodeForURL(url)) {
+    if (model->is_permanent_node(existing) ||
+        (model->client() && model->client()->IsNodeManaged(existing))) {
+      res.Set("bookmarked", true);
+      res.Set("id", base::NumberToString(existing->id()));
+      return res;
+    }
     model->Remove(existing, bookmarks::metrics::BookmarkEditSource::kUser,
                   FROM_HERE);
     res.Set("bookmarked", false);
@@ -305,7 +316,7 @@ base::DictValue ZanDataBridge::ToggleBookmark(Profile* profile,
       parent = match;
     }
   }
-  if (!parent) {
+  if (!parent || (model->client() && model->client()->IsNodeManaged(parent))) {
     return res;
   }
   const bookmarks::BookmarkNode* added = model->AddURL(
@@ -319,7 +330,9 @@ base::DictValue ZanDataBridge::ToggleBookmark(Profile* profile,
 }
 
 bool ZanDataBridge::RemoveBookmark(Profile* profile, const std::string& id) {
-  if (!profile || id.empty()) {
+  if (!profile || id.empty() || !profile->GetPrefs() ||
+      !profile->GetPrefs()->GetBoolean(
+          bookmarks::prefs::kEditBookmarksEnabled)) {
     return false;
   }
   int64_t parsed = 0;
@@ -333,7 +346,8 @@ bool ZanDataBridge::RemoveBookmark(Profile* profile, const std::string& id) {
   }
   const bookmarks::BookmarkNode* target =
       FindNodeById(model->root_node(), parsed);
-  if (!target || !target->is_url()) {
+  if (!target || !target->is_url() || model->is_permanent_node(target) ||
+      (model->client() && model->client()->IsNodeManaged(target))) {
     return false;
   }
   model->Remove(target, bookmarks::metrics::BookmarkEditSource::kUser,
@@ -353,7 +367,8 @@ bool ZanDataBridge::OpenDownload(Profile* profile, uint32_t id) {
     return false;
   }
   download::DownloadItem* item = profile->GetDownloadManager()->GetDownload(id);
-  if (!item || !item->CanOpenDownload()) {
+  if (!item || item->GetState() != download::DownloadItem::COMPLETE ||
+      !item->CanOpenDownload()) {
     return false;
   }
   item->OpenDownload();
@@ -365,7 +380,7 @@ bool ZanDataBridge::ShowDownloadInFolder(Profile* profile, uint32_t id) {
     return false;
   }
   download::DownloadItem* item = profile->GetDownloadManager()->GetDownload(id);
-  if (!item) {
+  if (!item || !item->CanShowInFolder()) {
     return false;
   }
   item->ShowDownloadInShell();

@@ -184,4 +184,54 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "zan::IsTopToolbarHid
     )
 );
 
+patchFile(
+  "chrome/browser/webauthn/chrome_web_authentication_delegate.cc",
+  "ZAN_TOUCHID_KEYCHAIN_GROUP",
+  (src) =>
+    src.replace(
+      '  constexpr char kKeychainAccessGroup[] =\n      MAC_TEAM_IDENTIFIER_STRING "." MAC_BUNDLE_IDENTIFIER_STRING ".webauthn";',
+      '  constexpr char kKeychainAccessGroup[] =\n      "D9AAN3VJK8.surf.afk.zan.webauthn";  // ZAN_TOUCHID_KEYCHAIN_GROUP'
+    )
+);
+
+patchFile(
+  "chrome/browser/extensions/api/messaging/launch_context_posix.cc",
+  "ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK",
+  (src) =>
+    src
+      .replace(
+        '#include "net/base/file_stream.h"',
+        '#include "base/base_paths.h"\n#include "build/build_config.h"\n#include "net/base/file_stream.h"'
+      )
+      .replace(
+        '  if (result.empty()) {\n    error_message = "Can\'t find native messaging host " + host_name;\n  }',
+        `#if BUILDFLAG(IS_MAC)
+  // ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK
+  if (result.empty() && allow_user_level_hosts) {
+    base::FilePath home_dir;
+    if (base::PathService::Get(base::DIR_HOME, &home_dir)) {
+      base::FilePath candidate =
+          home_dir.AppendASCII("Library/Application Support/Google/Chrome/NativeMessagingHosts")
+              .Append(host_name + ".json");
+      if (base::PathExists(candidate)) {
+        result = candidate;
+      }
+    }
+  }
+  if (result.empty()) {
+    base::FilePath candidate =
+        base::FilePath("/Library/Google/Chrome/NativeMessagingHosts")
+            .Append(host_name + ".json");
+    if (base::PathExists(candidate)) {
+      result = candidate;
+    }
+  }
+#endif
+
+  if (result.empty()) {
+    error_message = "Can't find native messaging host " + host_name;
+  }`
+      )
+);
+
 console.log("All Zan overlays and hooks applied.");

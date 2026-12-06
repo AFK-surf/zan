@@ -19,8 +19,9 @@ bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible);
 bool SetWindowThemeColor(Profile* profile, const std::string& rgb_hex);
 base::DictValue GetSiteSecurityInfo(content::WebContents* wc);
 bool OpenPageInfo(BrowserWindowInterface* browser, content::WebContents* wc);
-bool OpenLittleArc(Profile* profile, const std::string& raw_url);
-bool PromoteWindowToMain(BrowserWindowInterface* browser);
+std::string OpenLittleArc(Profile* profile, const std::string& raw_url);
+bool PromoteWindowToMain(BrowserWindowInterface* current,
+                         const std::string& source_window_id);
 void OpenNewWindow(Profile* current_profile,
                    const std::string& profile_id,
                    base::OnceCallback<void(bool)> callback);

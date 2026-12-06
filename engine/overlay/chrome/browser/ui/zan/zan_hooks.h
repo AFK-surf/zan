@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_HOOKS_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_HOOKS_H_
 
+#include <cstdint>
 #include <string>
 
 #include "base/functional/callback.h"
@@ -24,9 +25,10 @@ void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser,
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser);
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser);
 
-void RegisterShortcutHandler(const BrowserWindowInterface* browser,
-                             ShortcutHandler handler);
-void UnregisterShortcutHandler(const BrowserWindowInterface* browser);
+uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
+                                 ShortcutHandler handler);
+void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
+                               uint64_t token);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id);
 

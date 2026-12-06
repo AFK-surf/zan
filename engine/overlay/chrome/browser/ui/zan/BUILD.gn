@@ -12,6 +12,7 @@ source_set("zan_hooks") {
   ]
   deps = [
     "//chrome/app:command_ids",
+    "//chrome/browser/ui/browser_window",
   ]
 }
 
@@ -80,6 +81,9 @@ source_set("zan") {
     "//components/download/public/common:public",
     "//components/history/core/browser",
     "//components/keyed_service/core",
+    "//components/prefs",
+    "//components/security_state/content",
+    "//components/security_state/core",
     "//components/sessions",
     "//components/sessions:session_id",
     "//components/split_tabs",

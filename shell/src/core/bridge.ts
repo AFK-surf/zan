@@ -1,13 +1,23 @@
 import type {
   ZanAPI,
   ZanAllowedCommand,
+  ZanBookmarkEntry,
+  ZanCaptureResult,
+  ZanClosedTabEntry,
+  ZanDownloadEntry,
   ZanExtensionAction,
+  ZanHistoryEntry,
   ZanHostInfo,
   ZanOverlayRequest,
   ZanPeekState,
   ZanProfileInfo,
+  ZanReadableTextResult,
+  ZanShortcutEvent,
+  ZanSiteSecurityInfo,
   ZanSnapshot,
   ZanTab,
+  ZanToggleBookmarkResult,
+  ZanWindowInfo,
 } from "../../host-api";
 import { isPeekableUrl } from "./peek";
 import { resolveNavigationInput, shellUrlParts } from "./theme";
@@ -215,6 +225,8 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
   }
   const triggeredExtensionIds: string[] = [];
   const extensionListeners = new Set<(list: ZanExtensionAction[]) => void>();
+  const shortcutListeners = new Set<(ev: ZanShortcutEvent) => void>();
+  const downloadListeners = new Set<(list: ZanDownloadEntry[]) => void>();
   const listeners = new Set<(snap: ZanSnapshot) => void>();
   const overlayListeners = new Set<(req: ZanOverlayRequest | null) => void>();
   const anyListeners = new Set<(ev: { type: string; payload: unknown }) => void>();
@@ -305,17 +317,29 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
       return true as T;
     },
     on(
-      event: "snapshot" | "overlay" | "extensions" | "*",
+      event: "snapshot" | "overlay" | "extensions" | "shortcut" | "downloads" | "*",
       listener:
         | ((snap: ZanSnapshot) => void)
         | ((req: ZanOverlayRequest | null) => void)
         | ((list: ZanExtensionAction[]) => void)
+        | ((ev: ZanShortcutEvent) => void)
+        | ((list: ZanDownloadEntry[]) => void)
         | ((ev: { type: string; payload: unknown }) => void),
     ): () => void {
       if (event === "extensions") {
         const fn = listener as (list: ZanExtensionAction[]) => void;
         extensionListeners.add(fn);
         return () => extensionListeners.delete(fn);
+      }
+      if (event === "shortcut") {
+        const fn = listener as (ev: ZanShortcutEvent) => void;
+        shortcutListeners.add(fn);
+        return () => shortcutListeners.delete(fn);
+      }
+      if (event === "downloads") {
+        const fn = listener as (list: ZanDownloadEntry[]) => void;
+        downloadListeners.add(fn);
+        return () => downloadListeners.delete(fn);
       }
       if (event === "snapshot") {
         const fn = listener as (snap: ZanSnapshot) => void;
@@ -607,10 +631,13 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
     getSnapshot: () => raw.getSnapshot(),
     invoke: <T = unknown>(method: string, params?: Record<string, unknown>) => raw.invoke<T>(method, params),
     on: ((
-      event: "snapshot" | "overlay" | "extensions" | "*",
+      event: "snapshot" | "overlay" | "extensions" | "shortcut" | "downloads" | "*",
       listener:
         | ((snap: ZanSnapshot) => void)
         | ((req: ZanOverlayRequest | null) => void)
+        | ((list: ZanExtensionAction[]) => void)
+        | ((ev: ZanShortcutEvent) => void)
+        | ((list: ZanDownloadEntry[]) => void)
         | ((ev: { type: string; payload: unknown }) => void),
     ) => raw.on(event as "*", listener as (ev: { type: string; payload: unknown }) => void)) as ZanAPI["on"],
     activateTab: (id: number) => raw.activateTab(id),
@@ -673,6 +700,118 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
       typeof raw.openExtensionsPage === "function"
         ? raw.openExtensionsPage()
         : raw.invoke<boolean>("openExtensionsPage"),
+    setTabMuted: (id: number, muted: boolean) =>
+      typeof raw.setTabMuted === "function"
+        ? raw.setTabMuted(id, muted)
+        : raw.invoke<boolean>("setTabMuted", { id, muted }),
+    setTabZoom: (id: number, percent: number) =>
+      typeof raw.setTabZoom === "function"
+        ? raw.setTabZoom(id, percent)
+        : raw.invoke<boolean>("setTabZoom", { id, percent }),
+    duplicateTab: (id?: number) =>
+      typeof raw.duplicateTab === "function"
+        ? raw.duplicateTab(id)
+        : raw.invoke<boolean>("duplicateTab", id !== undefined ? { id } : {}),
+    discardTab: (id?: number) =>
+      typeof raw.discardTab === "function"
+        ? raw.discardTab(id)
+        : raw.invoke<boolean>("discardTab", id !== undefined ? { id } : {}),
+    queryHistory: (query?: string, limit?: number) =>
+      typeof raw.queryHistory === "function"
+        ? raw.queryHistory(query, limit)
+        : raw.invoke<ZanHistoryEntry[]>("queryHistory", { query: query ?? "", limit: limit ?? 50 }),
+    listBookmarks: () =>
+      typeof raw.listBookmarks === "function"
+        ? raw.listBookmarks()
+        : raw.invoke<ZanBookmarkEntry[]>("listBookmarks"),
+    toggleBookmark: (url: string, title?: string, folder?: string) =>
+      typeof raw.toggleBookmark === "function"
+        ? raw.toggleBookmark(url, title, folder)
+        : raw.invoke<ZanToggleBookmarkResult>("toggleBookmark", {
+            url,
+            title: title ?? "",
+            folder: folder ?? "",
+          }),
+    removeBookmark: (id: string) =>
+      typeof raw.removeBookmark === "function"
+        ? raw.removeBookmark(id)
+        : raw.invoke<boolean>("removeBookmark", { id }),
+    listDownloads: () =>
+      typeof raw.listDownloads === "function"
+        ? raw.listDownloads()
+        : raw.invoke<ZanDownloadEntry[]>("listDownloads"),
+    openDownload: (id: number) =>
+      typeof raw.openDownload === "function"
+        ? raw.openDownload(id)
+        : raw.invoke<boolean>("openDownload", { id }),
+    showDownloadInFolder: (id: number) =>
+      typeof raw.showDownloadInFolder === "function"
+        ? raw.showDownloadInFolder(id)
+        : raw.invoke<boolean>("showDownloadInFolder", { id }),
+    cancelDownload: (id: number) =>
+      typeof raw.cancelDownload === "function"
+        ? raw.cancelDownload(id)
+        : raw.invoke<boolean>("cancelDownload", { id }),
+    listRecentlyClosed: (limit?: number) =>
+      typeof raw.listRecentlyClosed === "function"
+        ? raw.listRecentlyClosed(limit)
+        : raw.invoke<ZanClosedTabEntry[]>("listRecentlyClosed", { limit: limit ?? 25 }),
+    restoreClosedTab: (sessionId: number) =>
+      typeof raw.restoreClosedTab === "function"
+        ? raw.restoreClosedTab(sessionId)
+        : raw.invoke<boolean>("restoreClosedTab", { sessionId }),
+    injectStyle: (tabId: number, css: string, key: string) =>
+      typeof raw.injectStyle === "function"
+        ? raw.injectStyle(tabId, css, key)
+        : raw.invoke<boolean>("injectStyle", { tabId, css, key }),
+    removeStyle: (tabId: number, key: string) =>
+      typeof raw.removeStyle === "function"
+        ? raw.removeStyle(tabId, key)
+        : raw.invoke<boolean>("removeStyle", { tabId, key }),
+    extractReadableText: (tabId?: number) =>
+      typeof raw.extractReadableText === "function"
+        ? raw.extractReadableText(tabId)
+        : raw.invoke<ZanReadableTextResult>("extractReadableText", tabId !== undefined ? { tabId } : {}),
+    captureVisibleTab: (tabId?: number) =>
+      typeof raw.captureVisibleTab === "function"
+        ? raw.captureVisibleTab(tabId)
+        : raw.invoke<ZanCaptureResult>("captureVisibleTab", tabId !== undefined ? { tabId } : {}),
+    setTopToolbarVisible: (visible: boolean) =>
+      typeof raw.setTopToolbarVisible === "function"
+        ? raw.setTopToolbarVisible(visible)
+        : raw.invoke<boolean>("setTopToolbarVisible", { visible }),
+    setWindowThemeColor: (rgbHex: string) =>
+      typeof raw.setWindowThemeColor === "function"
+        ? raw.setWindowThemeColor(rgbHex)
+        : raw.invoke<boolean>("setWindowThemeColor", { rgbHex }),
+    getSiteSecurityInfo: (tabId?: number) =>
+      typeof raw.getSiteSecurityInfo === "function"
+        ? raw.getSiteSecurityInfo(tabId)
+        : raw.invoke<ZanSiteSecurityInfo>("getSiteSecurityInfo", tabId !== undefined ? { tabId } : {}),
+    openPageInfo: (tabId?: number) =>
+      typeof raw.openPageInfo === "function"
+        ? raw.openPageInfo(tabId)
+        : raw.invoke<boolean>("openPageInfo", tabId !== undefined ? { tabId } : {}),
+    openLittleArc: (url?: string) =>
+      typeof raw.openLittleArc === "function"
+        ? raw.openLittleArc(url)
+        : raw.invoke<string>("openLittleArc", url ? { url } : {}),
+    promoteWindowToMain: (sourceWindowId?: string) =>
+      typeof raw.promoteWindowToMain === "function"
+        ? raw.promoteWindowToMain(sourceWindowId)
+        : raw.invoke<boolean>("promoteWindowToMain", sourceWindowId ? { sourceWindowId } : {}),
+    newWindow: (profileId?: string) =>
+      typeof raw.newWindow === "function"
+        ? raw.newWindow(profileId)
+        : raw.invoke<boolean>("newWindow", profileId ? { profileId } : {}),
+    listWindows: () =>
+      typeof raw.listWindows === "function"
+        ? raw.listWindows()
+        : raw.invoke<ZanWindowInfo[]>("listWindows"),
+    moveTabToWindow: (tabId: number, targetWindowId: string) =>
+      typeof raw.moveTabToWindow === "function"
+        ? raw.moveTabToWindow(tabId, targetWindowId)
+        : raw.invoke<boolean>("moveTabToWindow", { tabId, targetWindowId }),
   };
 }
 

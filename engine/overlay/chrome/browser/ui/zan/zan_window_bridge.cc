@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -27,12 +28,10 @@
 #include "chrome/browser/ui/views/page_info/page_info_bubble_specification.h"
 #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "components/security_state/content/content_utils.h"
+#include "components/security_state/core/security_state.h"
 #include "components/tabs/public/tab_interface.h"
-#include "content/public/browser/navigation_controller.h"
-#include "content/public/browser/navigation_entry.h"
-#include "content/public/browser/ssl_status.h"
 #include "content/public/browser/web_contents.h"
-#include "net/cert/cert_status_flags.h"
 #include "net/cert/x509_certificate.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/base_window.h"
@@ -78,6 +77,21 @@ const char* WindowTypeToString(BrowserWindowInterface::Type type) {
   }
 }
 
+const char* SecurityLevelToString(security_state::SecurityLevel level) {
+  switch (level) {
+    case security_state::SECURE:
+      return "secure";
+    case security_state::WARNING:
+      return "warning";
+    case security_state::DANGEROUS:
+      return "dangerous";
+    case security_state::NONE:
+    case security_state::SECURITY_LEVEL_COUNT:
+      return "none";
+  }
+  return "none";
+}
+
 GURL ResolveUrlOrDefault(const std::string& raw) {
   if (raw.empty()) {
     return GURL("chrome://newtab/");
@@ -92,7 +106,7 @@ GURL ResolveUrlOrDefault(const std::string& raw) {
 }  // namespace
 
 bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible) {
-  if (!browser) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return false;
   }
   SetTopToolbarHiddenForBrowser(browser, !visible);
@@ -133,61 +147,51 @@ base::DictValue GetSiteSecurityInfo(content::WebContents* wc) {
   if (!wc) {
     return out;
   }
-  const GURL url = wc->GetLastCommittedURL();
+  std::unique_ptr<security_state::VisibleSecurityState> state =
+      security_state::GetVisibleSecurityState(wc);
+  if (!state) {
+    return out;
+  }
+  const GURL& url = state->url;
   out.Set("url", url.spec());
   out.Set("host", std::string(url.host()));
   out.Set("scheme", std::string(url.scheme()));
 
-  bool secure = false;
-  std::string level = "none";
-  std::string subject;
-  std::string issuer;
-  double expiry_ms = 0;
-
   if (url.SchemeIs("chrome") || url.SchemeIs("chrome-extension")) {
-    secure = true;
-    level = "internal";
-  } else if (content::NavigationEntry* entry =
-                 wc->GetController().GetVisibleEntry()) {
-    const content::SSLStatus& ssl = entry->GetSSL();
-    if (url.SchemeIsCryptographic() && ssl.certificate) {
-      subject = ssl.certificate->subject().GetDisplayName();
-      issuer = ssl.certificate->issuer().GetDisplayName();
-      expiry_ms =
-          ssl.certificate->valid_expiry().InMillisecondsFSinceUnixEpoch();
-      if (net::IsCertStatusError(ssl.cert_status)) {
-        secure = false;
-        level = "dangerous";
-      } else if (ssl.content_status &
-                 content::SSLStatus::RAN_INSECURE_CONTENT) {
-        secure = false;
-        level = "warning";
-      } else {
-        secure = true;
-        level = "secure";
-      }
-    } else if (url.SchemeIs("http")) {
-      secure = false;
-      level = "warning";
-    }
+    out.Set("secure", true);
+    out.Set("securityLevel", "internal");
+    return out;
   }
 
-  out.Set("secure", secure);
-  out.Set("securityLevel", level);
-  if (!subject.empty()) {
-    out.Set("certSubject", subject);
-  }
-  if (!issuer.empty()) {
-    out.Set("certIssuer", issuer);
-  }
-  if (expiry_ms > 0) {
-    out.Set("validExpiryMs", expiry_ms);
+  const security_state::SecurityLevel level =
+      security_state::GetSecurityLevel(*state);
+  out.Set("secure", level == security_state::SECURE);
+  out.Set("securityLevel", SecurityLevelToString(level));
+
+  if (state->certificate) {
+    std::string subject = state->certificate->subject().GetDisplayName();
+    std::string issuer = state->certificate->issuer().GetDisplayName();
+    double expiry_ms =
+        state->certificate->valid_expiry().InMillisecondsFSinceUnixEpoch();
+    if (!subject.empty()) {
+      out.Set("certSubject", subject);
+    }
+    if (!issuer.empty()) {
+      out.Set("certIssuer", issuer);
+    }
+    if (expiry_ms > 0) {
+      out.Set("validExpiryMs", expiry_ms);
+    }
   }
   return out;
 }
 
 bool OpenPageInfo(BrowserWindowInterface* browser, content::WebContents* wc) {
-  if (!browser || !wc || !browser->GetWindow()) {
+  if (!browser || !wc || !browser->GetWindow() ||
+      !browser->GetTabStripModel()) {
+    return false;
+  }
+  if (browser->GetTabStripModel()->GetActiveWebContents() != wc) {
     return false;
   }
   const GURL url = wc->GetLastCommittedURL();
@@ -215,9 +219,9 @@ bool OpenPageInfo(BrowserWindowInterface* browser, content::WebContents* wc) {
   return true;
 }
 
-bool OpenLittleArc(Profile* profile, const std::string& raw_url) {
+std::string OpenLittleArc(Profile* profile, const std::string& raw_url) {
   if (!profile) {
-    return false;
+    return std::string();
   }
   BrowserWindowCreateParams params =
       BrowserWindowCreateParams::CreateForAppPopup(
@@ -225,20 +229,39 @@ bool OpenLittleArc(Profile* profile, const std::string& raw_url) {
           gfx::Rect(0, 0, 920, 680), profile, /*user_gesture=*/true);
   BrowserWindowInterface* popup = CreateBrowserWindow(std::move(params));
   if (!popup) {
-    return false;
+    return std::string();
   }
   chrome::AddTabAt(popup, ResolveUrlOrDefault(raw_url), -1, true);
   if (popup->GetWindow()) {
     popup->GetWindow()->Show();
   }
-  return true;
+  return base::NumberToString(popup->GetSessionID().id());
 }
 
-bool PromoteWindowToMain(BrowserWindowInterface* browser) {
-  if (!browser || !browser->GetTabStripModel() || !browser->GetProfile()) {
+bool PromoteWindowToMain(BrowserWindowInterface* current,
+                         const std::string& source_window_id) {
+  if (!current || !current->GetProfile()) {
     return false;
   }
-  TabStripModel* src_model = browser->GetTabStripModel();
+  Profile* profile = current->GetProfile();
+
+  BrowserWindowInterface* source = current;
+  if (!source_window_id.empty()) {
+    source = nullptr;
+    for (BrowserWindowInterface* candidate : GetAllBrowserWindowInterfaces()) {
+      if (candidate && candidate->GetProfile() == profile &&
+          base::NumberToString(candidate->GetSessionID().id()) ==
+              source_window_id) {
+        source = candidate;
+        break;
+      }
+    }
+  }
+  if (!source || source->GetType() == BrowserWindowInterface::TYPE_NORMAL ||
+      !source->GetTabStripModel()) {
+    return false;
+  }
+  TabStripModel* src_model = source->GetTabStripModel();
   const int active_idx = src_model->active_index();
   if (active_idx < 0 || active_idx >= src_model->count()) {
     return false;
@@ -246,36 +269,26 @@ bool PromoteWindowToMain(BrowserWindowInterface* browser) {
 
   BrowserWindowInterface* target = nullptr;
   for (BrowserWindowInterface* candidate : GetAllBrowserWindowInterfaces()) {
-    if (candidate && candidate != browser &&
-        candidate->GetProfile() == browser->GetProfile() &&
-        candidate->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
+    if (candidate && candidate != source &&
+        candidate->GetProfile() == profile &&
+        candidate->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+        candidate->GetTabStripModel()) {
       target = candidate;
       break;
     }
   }
   if (!target) {
-    BrowserWindowCreateParams params(browser->GetProfile(),
-                                     /*from_user_gesture=*/true);
+    BrowserWindowCreateParams params(profile, /*from_user_gesture=*/true);
     target = CreateBrowserWindow(std::move(params));
   }
   if (!target || !target->GetTabStripModel()) {
     return false;
   }
 
-  std::unique_ptr<content::WebContents> moved =
-      src_model->DetachWebContentsAtForInsertion(active_idx);
-  if (!moved) {
-    return false;
-  }
-  target->GetTabStripModel()->InsertWebContentsAt(
-      target->GetTabStripModel()->count(), std::move(moved),
-      AddTabTypes::ADD_ACTIVE);
+  chrome::MoveTabsToExistingWindow(source, target, {active_idx});
   if (target->GetWindow()) {
     target->GetWindow()->Show();
     target->GetWindow()->Activate();
-  }
-  if (src_model->empty() && browser->GetWindow()) {
-    browser->GetWindow()->Close();
   }
   return true;
 }
@@ -324,29 +337,28 @@ void OpenNewWindow(Profile* current_profile,
 
 base::ListValue ListWindows(BrowserWindowInterface* current) {
   base::ListValue out;
+  if (!current || !current->GetProfile()) {
+    return out;
+  }
+  Profile* profile = current->GetProfile();
   for (BrowserWindowInterface* bwi : GetAllBrowserWindowInterfaces()) {
-    if (!bwi) {
+    if (!bwi || bwi->GetProfile() != profile || !bwi->GetWindow() ||
+        !bwi->GetTabStripModel() || bwi->GetTabStripModel()->count() <= 0) {
       continue;
     }
     base::DictValue item;
     item.Set("id", base::NumberToString(bwi->GetSessionID().id()));
     item.Set("type", WindowTypeToString(bwi->GetType()));
     item.Set("current", bwi == current);
-    item.Set("focused", bwi->GetWindow() ? bwi->GetWindow()->IsActive() : false);
-    int tab_count = 0;
+    item.Set("focused", bwi->GetWindow()->IsActive());
+    TabStripModel* model = bwi->GetTabStripModel();
+    item.Set("tabCount", model->count());
     std::string active_title;
-    if (TabStripModel* model = bwi->GetTabStripModel()) {
-      tab_count = model->count();
-      if (content::WebContents* wc = model->GetActiveWebContents()) {
-        active_title = base::UTF16ToUTF8(wc->GetTitle());
-      }
+    if (content::WebContents* wc = model->GetActiveWebContents()) {
+      active_title = base::UTF16ToUTF8(wc->GetTitle());
     }
-    item.Set("tabCount", tab_count);
     item.Set("activeTabTitle", active_title);
-    if (bwi->GetProfile()) {
-      item.Set("profileId",
-               bwi->GetProfile()->GetPath().BaseName().AsUTF8Unsafe());
-    }
+    item.Set("profileId", profile->GetPath().BaseName().AsUTF8Unsafe());
     out.Append(std::move(item));
   }
   return out;
@@ -375,25 +387,19 @@ bool MoveTabToWindow(BrowserWindowInterface* source,
   BrowserWindowInterface* target = nullptr;
   for (BrowserWindowInterface* candidate : GetAllBrowserWindowInterfaces()) {
     if (candidate && candidate != source &&
+        candidate->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+        candidate->GetProfile() == source->GetProfile() &&
         base::NumberToString(candidate->GetSessionID().id()) ==
             target_window_id) {
       target = candidate;
       break;
     }
   }
-  if (!target || !target->GetTabStripModel() ||
-      target->GetProfile() != source->GetProfile()) {
+  if (!target || !target->GetTabStripModel()) {
     return false;
   }
 
-  std::unique_ptr<content::WebContents> moved =
-      src_model->DetachWebContentsAtForInsertion(src_index);
-  if (!moved) {
-    return false;
-  }
-  target->GetTabStripModel()->InsertWebContentsAt(
-      target->GetTabStripModel()->count(), std::move(moved),
-      AddTabTypes::ADD_ACTIVE);
+  chrome::MoveTabsToExistingWindow(source, target, {src_index});
   if (target->GetWindow()) {
     target->GetWindow()->Show();
     target->GetWindow()->Activate();

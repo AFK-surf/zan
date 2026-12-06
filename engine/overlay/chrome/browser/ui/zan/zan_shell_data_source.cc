@@ -117,7 +117,7 @@ constexpr char kHostApiJs[] = R"JS(
     getSiteSecurityInfo: (tabId) => invoke('getSiteSecurityInfo', tabId === undefined ? {} : { tabId }),
     openPageInfo: (tabId) => invoke('openPageInfo', tabId === undefined ? {} : { tabId }),
     openLittleArc: (url = '') => invoke('openLittleArc', { url }),
-    promoteWindowToMain: () => invoke('promoteWindowToMain'),
+    promoteWindowToMain: (sourceWindowId = '') => invoke('promoteWindowToMain', sourceWindowId ? { sourceWindowId } : {}),
     newWindow: (profileId = '') => invoke('newWindow', { profileId }),
     listWindows: () => invoke('listWindows'),
     moveTabToWindow: (tabId, targetWindowId) => invoke('moveTabToWindow', { tabId, targetWindowId }),

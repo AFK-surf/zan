@@ -74,6 +74,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   base::CallbackListSubscription overlay_request_subscription_;
   std::unique_ptr<ZanExtensionsBridge> extensions_;
   std::unique_ptr<ZanDataBridge> data_bridge_;
+  uint64_t shortcut_token_ = 0;
   int64_t revision_ = 0;
   base::WeakPtrFactory<ZanHostHandler> weak_factory_{this};
 };

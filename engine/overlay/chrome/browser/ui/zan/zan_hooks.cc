@@ -5,22 +5,29 @@
 
 #include "base/no_destructor.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 
 namespace zan {
 
 namespace {
 
+struct RegisteredShortcut {
+  uint64_t token = 0;
+  ShortcutHandler handler;
+};
+
 int g_bypass_depth = 0;
+uint64_t g_next_shortcut_token = 1;
 
 std::map<const BrowserWindowInterface*, bool>& ToolbarHiddenMap() {
   static base::NoDestructor<std::map<const BrowserWindowInterface*, bool>> map;
   return *map;
 }
 
-std::map<const BrowserWindowInterface*, ShortcutHandler>& ShortcutHandlerMap() {
+std::map<const BrowserWindowInterface*, RegisteredShortcut>& ShortcutHandlerMap() {
   static base::NoDestructor<
-      std::map<const BrowserWindowInterface*, ShortcutHandler>>
+      std::map<const BrowserWindowInterface*, RegisteredShortcut>>
       map;
   return *map;
 }
@@ -56,14 +63,15 @@ ScopedBypassShortcutIntercept::~ScopedBypassShortcutIntercept() {
 
 void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser,
                                    bool hidden) {
-  if (!browser) {
+  if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return;
   }
   ToolbarHiddenMap()[browser] = hidden;
 }
 
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
-  if (!browser || !IsShellEnabled()) {
+  if (!browser || !IsShellEnabled() ||
+      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return false;
   }
   auto it = ToolbarHiddenMap().find(browser);
@@ -80,19 +88,25 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   ToolbarHiddenMap().erase(browser);
 }
 
-void RegisterShortcutHandler(const BrowserWindowInterface* browser,
-                             ShortcutHandler handler) {
+uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
+                                 ShortcutHandler handler) {
   if (!browser) {
-    return;
+    return 0;
   }
-  ShortcutHandlerMap()[browser] = std::move(handler);
+  const uint64_t token = g_next_shortcut_token++;
+  ShortcutHandlerMap()[browser] = RegisteredShortcut{token, std::move(handler)};
+  return token;
 }
 
-void UnregisterShortcutHandler(const BrowserWindowInterface* browser) {
-  if (!browser) {
+void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
+                               uint64_t token) {
+  if (!browser || token == 0) {
     return;
   }
-  ShortcutHandlerMap().erase(browser);
+  auto it = ShortcutHandlerMap().find(browser);
+  if (it != ShortcutHandlerMap().end() && it->second.token == token) {
+    ShortcutHandlerMap().erase(it);
+  }
 }
 
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
@@ -105,10 +119,10 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
     return false;
   }
   auto it = ShortcutHandlerMap().find(browser);
-  if (it == ShortcutHandlerMap().end() || !it->second) {
+  if (it == ShortcutHandlerMap().end() || !it->second.handler) {
     return false;
   }
-  return it->second.Run(action);
+  return it->second.handler.Run(action);
 }
 
 }  // namespace zan

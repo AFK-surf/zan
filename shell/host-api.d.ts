@@ -290,8 +290,8 @@ export interface ZanAPI {
   setWindowThemeColor?(rgbHex: string): Promise<boolean>;
   getSiteSecurityInfo?(tabId?: number): Promise<ZanSiteSecurityInfo>;
   openPageInfo?(tabId?: number): Promise<boolean>;
-  openLittleArc?(url?: string): Promise<boolean>;
-  promoteWindowToMain?(): Promise<boolean>;
+  openLittleArc?(url?: string): Promise<string>;
+  promoteWindowToMain?(sourceWindowId?: string): Promise<boolean>;
   newWindow?(profileId?: string): Promise<boolean>;
   listWindows?(): Promise<ZanWindowInfo[]>;
   moveTabToWindow?(tabId: number, targetWindowId: string): Promise<boolean>;

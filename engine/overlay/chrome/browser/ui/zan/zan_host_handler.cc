@@ -137,9 +137,6 @@ ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {
 
 ZanHostHandler::~ZanHostHandler() {
   StopObserving();
-  if (tag_ && tag_->browser() && tag_->surface() == ZanShellSurface::kSidebar) {
-    ClearTopToolbarStateForBrowser(tag_->browser());
-  }
 }
 
 void ZanHostHandler::StopObserving() {
@@ -151,8 +148,9 @@ void ZanHostHandler::StopObserving() {
   if (data_bridge_) {
     data_bridge_->StopObservingDownloads();
   }
-  if (tag_ && tag_->browser() && tag_->surface() == ZanShellSurface::kSidebar) {
-    UnregisterShortcutHandler(tag_->browser());
+  if (shortcut_token_ != 0 && tag_ && tag_->browser()) {
+    UnregisterShortcutHandler(tag_->browser(), shortcut_token_);
+    shortcut_token_ = 0;
   }
   peek_state_subscription_ = {};
   overlay_request_subscription_ = {};
@@ -210,7 +208,7 @@ void ZanHostHandler::OnJavascriptAllowed() {
       if (data_bridge_) {
         data_bridge_->StartObservingDownloads(browser->GetProfile());
       }
-      RegisterShortcutHandler(
+      shortcut_token_ = RegisterShortcutHandler(
           browser,
           base::BindRepeating(
               [](base::WeakPtr<ZanHostHandler> self,
@@ -288,39 +286,40 @@ bool ZanHostHandler::HandleBrowserShortcut(const std::string& action) {
   if (!tag_ || !tag_->browser() || !IsJavascriptAllowed()) {
     return false;
   }
-  if (ZanOverlayWidget* overlay = tag_->overlay()) {
-    if (action == "focus_location") {
-      std::string initial;
-      if (TabStripModel* model = tag_->browser()->GetTabStripModel()) {
-        if (content::WebContents* wc = model->GetActiveWebContents()) {
-          const GURL& url = wc->GetLastCommittedURL();
-          if (url.is_valid() && url.spec() != "about:blank" &&
-              url.spec() != "chrome://newtab/") {
-            initial = url.spec();
-          }
+  if (action == "toggle_sidebar") {
+    if (auto* ctrl = tag_->state_controller()) {
+      ctrl->RequestCollapse(!ctrl->IsCollapsed());
+      return true;
+    }
+    return false;
+  }
+  ZanOverlayWidget* overlay = tag_->overlay();
+  if (!overlay) {
+    return false;
+  }
+  if (action == "focus_location") {
+    std::string initial;
+    if (TabStripModel* model = tag_->browser()->GetTabStripModel()) {
+      if (content::WebContents* wc = model->GetActiveWebContents()) {
+        const GURL& url = wc->GetLastCommittedURL();
+        if (url.is_valid() && url.spec() != "about:blank" &&
+            url.spec() != "chrome://newtab/") {
+          initial = url.spec();
         }
       }
-      if (overlay->ShowFromHost("navigate", "all", initial)) {
-        return true;
-      }
-    } else if (action == "command_palette") {
-      if (overlay->ShowFromHost("command", "all")) {
-        return true;
-      }
-    } else if (action == "new_tab") {
-      if (overlay->ShowFromHost("newTab", "all")) {
-        return true;
-      }
-    } else if (action == "search_tabs") {
-      if (overlay->ShowFromHost("command", "tabs")) {
-        return true;
-      }
     }
+    return overlay->ShowFromHost("navigate", "all", initial);
   }
-  base::DictValue payload;
-  payload.Set("action", action);
-  EmitEvent("shortcut", base::Value(std::move(payload)));
-  return true;
+  if (action == "command_palette") {
+    return overlay->ShowFromHost("command", "all");
+  }
+  if (action == "new_tab") {
+    return overlay->ShowFromHost("newTab", "all");
+  }
+  if (action == "search_tabs") {
+    return overlay->ShowFromHost("command", "tabs");
+  }
+  return false;
 }
 
 std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
@@ -1026,6 +1025,11 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
   }
 
   if (method == "openDownload") {
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
     auto id = params.FindInt("id");
     if (!id || *id < 0) {
       Reject(request_id, "invalid_download_id");
@@ -1132,6 +1136,10 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
       Reject(request_id, "tab_not_found");
       return true;
     }
+    if (wc != model->GetActiveWebContents()) {
+      Reject(request_id, "tab_not_active");
+      return true;
+    }
     CaptureVisibleTab(profile, wc, make_page_cb());
     return true;
   }
@@ -1183,7 +1191,10 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
   }
 
   if (method == "promoteWindowToMain") {
-    Resolve(request_id, base::Value(PromoteWindowToMain(browser)));
+    const std::string* src_id = params.FindString("sourceWindowId");
+    Resolve(request_id,
+            base::Value(PromoteWindowToMain(
+                browser, src_id ? *src_id : std::string())));
     return true;
   }
 

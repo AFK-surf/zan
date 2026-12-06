@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
@@ -17,15 +18,20 @@
 #include "chrome/browser/download/download_prefs.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/chrome_isolated_world_ids.h"
+#include "chrome/common/pref_names.h"
+#include "components/prefs/pref_service.h"
 #include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
+#include "content/public/browser/visibility.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "ui/gfx/codec/png_codec.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/size.h"
 #include "url/gurl.h"
+#include "url/origin.h"
+#include "url/url_constants.h"
 
 namespace zan {
 
@@ -61,11 +67,28 @@ CaptureWriteResult EncodeAndSavePngOnPool(SkBitmap bitmap,
 
   base::Time::Exploded now;
   base::Time::Now().LocalExplode(&now);
-  std::string filename = base::StringPrintf(
-      "zan-capture-%04d%02d%02d-%02d%02d%02d-%03d.png", now.year, now.month,
+  std::string base_name = base::StringPrintf(
+      "zan-capture-%04d%02d%02d-%02d%02d%02d-%03d", now.year, now.month,
       now.day_of_month, now.hour, now.minute, now.second, now.millisecond);
-  base::FilePath full_path = download_dir.AppendASCII(filename);
-  if (!base::WriteFile(full_path, *encoded)) {
+
+  base::File file;
+  std::string filename;
+  base::FilePath full_path;
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    filename = attempt == 0 ? base_name + ".png"
+                            : base::StringPrintf("%s-%d.png", base_name.c_str(),
+                                                 attempt);
+    full_path = download_dir.AppendASCII(filename);
+    file.Initialize(full_path,
+                    base::File::FLAG_CREATE | base::File::FLAG_WRITE);
+    if (file.IsValid()) {
+      break;
+    }
+    if (file.error_details() != base::File::FILE_ERROR_EXISTS) {
+      break;
+    }
+  }
+  if (!file.IsValid() || !file.WriteAtCurrentPosAndCheck(*encoded)) {
     out.error = "write_capture_failed";
     return out;
   }
@@ -85,8 +108,18 @@ bool IsScriptableWebUrl(const content::WebContents* wc) {
   if (!wc) {
     return false;
   }
-  const GURL& url = wc->GetLastCommittedURL();
-  return url.is_valid() && url.SchemeIsHTTPOrHTTPS();
+  content::RenderFrameHost* rfh =
+      const_cast<content::WebContents*>(wc)->GetPrimaryMainFrame();
+  if (!rfh || !rfh->IsRenderFrameLive() || rfh->IsErrorDocument()) {
+    return false;
+  }
+  const GURL& committed_url = rfh->GetLastCommittedURL();
+  if (!committed_url.is_valid() || !committed_url.SchemeIsHTTPOrHTTPS()) {
+    return false;
+  }
+  const url::Origin& origin = rfh->GetLastCommittedOrigin();
+  return !origin.opaque() && (origin.scheme() == url::kHttpScheme ||
+                              origin.scheme() == url::kHttpsScheme);
 }
 
 void InjectStyle(content::WebContents* wc,
@@ -134,7 +167,11 @@ void InjectStyle(content::WebContents* wc,
       base::UTF8ToUTF16(script),
       base::BindOnce(
           [](PageResultCallback cb, base::Value val) {
-            std::move(cb).Run(true, base::Value(val.is_bool() ? val.GetBool() : true));
+            if (val.is_bool() && val.GetBool()) {
+              std::move(cb).Run(true, base::Value(true));
+            } else {
+              std::move(cb).Run(false, base::Value("inject_style_failed"));
+            }
           },
           std::move(callback)),
       ISOLATED_WORLD_ID_CHROME_INTERNAL);
@@ -177,7 +214,8 @@ void RemoveStyle(content::WebContents* wc,
       base::UTF8ToUTF16(script),
       base::BindOnce(
           [](PageResultCallback cb, base::Value val) {
-            std::move(cb).Run(true, base::Value(val.is_bool() ? val.GetBool() : false));
+            std::move(cb).Run(
+                true, base::Value(val.is_bool() ? val.GetBool() : false));
           },
           std::move(callback)),
       ISOLATED_WORLD_ID_CHROME_INTERNAL);
@@ -253,6 +291,15 @@ void CaptureVisibleTab(Profile* profile,
     std::move(callback).Run(false, base::Value("tab_not_found"));
     return;
   }
+  if (profile->GetPrefs() &&
+      profile->GetPrefs()->GetBoolean(prefs::kDisableScreenshots)) {
+    std::move(callback).Run(false, base::Value("screenshots_disabled"));
+    return;
+  }
+  if (wc->GetVisibility() != content::Visibility::VISIBLE) {
+    std::move(callback).Run(false, base::Value("tab_not_visible"));
+    return;
+  }
   if (!IsScriptableWebUrl(wc)) {
     std::move(callback).Run(false, base::Value("restricted_url"));
     return;
@@ -290,7 +337,8 @@ void CaptureVisibleTab(Profile* profile,
                       dict.Set("width", res.width);
                       dict.Set("height", res.height);
                       dict.Set("sizeBytes", res.size_bytes);
-                      std::move(inner_cb).Run(true, base::Value(std::move(dict)));
+                      std::move(inner_cb).Run(true,
+                                              base::Value(std::move(dict)));
                     },
                     std::move(cb)));
           },

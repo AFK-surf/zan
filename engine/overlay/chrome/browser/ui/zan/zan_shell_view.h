@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "base/memory/raw_ptr.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/controls/webview/webview.h"
 
@@ -53,6 +54,7 @@ class ZanShellView : public views::WebView {
  private:
   void SyncInsetsToTag();
 
+  raw_ptr<BrowserWindowInterface> browser_;
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
   const std::string window_id_;
