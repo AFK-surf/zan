@@ -4,7 +4,7 @@
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/controls/webview/webview.h"
 
-class Browser;
+class BrowserWindowInterface;
 
 namespace tabs {
 class VerticalTabStripStateController;
@@ -16,7 +16,7 @@ class ZanShellView : public views::WebView {
   METADATA_HEADER(ZanShellView, views::WebView)
 
  public:
-  ZanShellView(Browser* browser,
+  ZanShellView(BrowserWindowInterface* browser,
                tabs::VerticalTabStripStateController* state_controller);
   ZanShellView(const ZanShellView&) = delete;
   ZanShellView& operator=(const ZanShellView&) = delete;

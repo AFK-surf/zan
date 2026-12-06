@@ -4,7 +4,7 @@
 #include "base/memory/raw_ptr.h"
 #include "content/public/browser/web_contents_user_data.h"
 
-class Browser;
+class BrowserWindowInterface;
 
 namespace tabs {
 class VerticalTabStripStateController;
@@ -19,7 +19,7 @@ class ZanShellWebContentsTag
  public:
   ~ZanShellWebContentsTag() override;
 
-  Browser* browser() const { return browser_; }
+  BrowserWindowInterface* browser() const { return browser_; }
   tabs::VerticalTabStripStateController* state_controller() const {
     return state_controller_;
   }
@@ -33,10 +33,10 @@ class ZanShellWebContentsTag
 
   ZanShellWebContentsTag(
       content::WebContents* contents,
-      Browser* browser,
+      BrowserWindowInterface* browser,
       tabs::VerticalTabStripStateController* state_controller);
 
-  raw_ptr<Browser> browser_;
+  raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;

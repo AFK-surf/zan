@@ -6,7 +6,7 @@ WEB_CONTENTS_USER_DATA_KEY_IMPL(ZanShellWebContentsTag);
 
 ZanShellWebContentsTag::ZanShellWebContentsTag(
     content::WebContents* contents,
-    Browser* browser,
+    BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller)
     : content::WebContentsUserData<ZanShellWebContentsTag>(*contents),
       browser_(browser),

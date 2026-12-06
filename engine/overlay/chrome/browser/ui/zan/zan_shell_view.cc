@@ -1,7 +1,7 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/browser.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "content/public/browser/web_contents.h"
@@ -13,7 +13,7 @@
 namespace zan {
 
 ZanShellView::ZanShellView(
-    Browser* browser,
+    BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller)
     : views::WebView(browser->GetProfile()) {
   SetID(kZanShellViewId);

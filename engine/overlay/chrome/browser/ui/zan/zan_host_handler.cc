@@ -10,6 +10,7 @@
 #include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
@@ -79,7 +80,7 @@ void ZanHostHandler::RegisterMessages() {
 void ZanHostHandler::OnJavascriptAllowed() {
   StopObserving();
   if (tag_ && tag_->browser()) {
-    observed_model_ = tag_->browser()->tab_strip_model();
+    observed_model_ = tag_->browser()->GetTabStripModel();
     if (observed_model_) {
       observed_model_->AddObserver(this);
     }
@@ -137,7 +138,7 @@ std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
   if (!tag_ || !tag_->browser()) {
     return std::nullopt;
   }
-  TabStripModel* model = tag_->browser()->tab_strip_model();
+  TabStripModel* model = tag_->browser()->GetTabStripModel();
   for (int i = 0; i < model->count(); ++i) {
     tabs::TabInterface* tab = model->GetTabAtIndex(i);
     if (tab && static_cast<int>(tab->GetHandle().raw_value()) == tab_id) {
@@ -168,7 +169,7 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
   base::ListValue tabs_list;
   int active_tab_id = -1;
   if (tag_ && tag_->browser()) {
-    TabStripModel* model = tag_->browser()->tab_strip_model();
+    TabStripModel* model = tag_->browser()->GetTabStripModel();
     const int active_index = model->active_index();
     for (int i = 0; i < model->count(); ++i) {
       tabs::TabInterface* tab = model->GetTabAtIndex(i);
@@ -225,8 +226,12 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     Reject(request_id, "host_unavailable");
     return;
   }
-  Browser* browser = tag_->browser();
-  TabStripModel* model = browser->tab_strip_model();
+  Browser* browser = tag_->browser()->GetBrowserForMigrationOnly();
+  TabStripModel* model = tag_->browser()->GetTabStripModel();
+  if (!browser || !model) {
+    Reject(request_id, "host_unavailable");
+    return;
+  }
 
   if (method == "connect") {
     base::DictValue info;
