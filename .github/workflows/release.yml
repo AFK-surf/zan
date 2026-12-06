@@ -46,8 +46,14 @@ jobs:
         id: ver
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_AFK_SIGN: ${{ inputs.use_afk_signing }}
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH}" == "true" && "${INPUT_AFK_SIGN}" == "false" ]]; then
+            echo "ERROR: refusing to publish an unsigned GitHub Release (set publish_release=false for unsigned smoke builds, or use_afk_signing=true to publish)." >&2
+            exit 1
+          fi
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
             RAW="${GITHUB_REF_NAME}"
           elif [[ -n "${INPUT_VERSION}" ]]; then
@@ -112,15 +118,19 @@ jobs:
       - name: Package Zan.app & Zan.dmg
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
           if [[ "${REQUIRE_AFK_SIGNING}" == "1" ]]; then
-            EXTRA_ARGS+=(--require-signing --require-notarization)
+            node scripts/release/package-mac.mjs \
+              --version "${ZAN_VERSION}" \
+              --out-dir dist/darwin-arm64 \
+              --skip-build \
+              --require-signing \
+              --require-notarization
+          else
+            node scripts/release/package-mac.mjs \
+              --version "${ZAN_VERSION}" \
+              --out-dir dist/darwin-arm64 \
+              --skip-build
           fi
-          node scripts/release/package-mac.mjs \
-            --version "${ZAN_VERSION}" \
-            --out-dir dist/darwin-arm64 \
-            --skip-build \
-            "${EXTRA_ARGS[@]}"
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
@@ -190,7 +200,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [test-shell, macos-arm64, windows-x64]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.use_afk_signing == true)
     permissions:
       contents: write
     runs-on: ubuntu-latest

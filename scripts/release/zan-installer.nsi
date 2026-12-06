@@ -1,7 +1,8 @@
 ; Zan Windows One-Click Installer (NSIS 3.11+)
 ; Per-user one-click install directly to %LOCALAPPDATA%\Programs\Zan (no UAC elevation required).
 ; Uses dedicated %LOCALAPPDATA%\Zan\User Data directory so Zan never collides with Chromium profiles.
-; Built via: makensis -DVERSION=0.3.0 -DSTAGEDIR=... -DOUTFILE=... scripts/release/zan-installer.nsi
+; Safe uninstall: refuses non-empty foreign /D= targets and deletes ONLY Zan's manifest files (no RMDir /r).
+; Built via: makensis -DVERSION=0.3.0 -DSTAGEDIR=... -DUNINSTALL_MANIFEST=... -DOUTFILE=... scripts/release/zan-installer.nsi
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
@@ -36,6 +37,25 @@ SetCompressor /SOLID lzma
 
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+  ; Refuse to install into an existing non-empty directory that does not belong to Zan (protects /D=... misuse).
+  IfFileExists "$INSTDIR\${ZAN_MARKER}" allow_install
+  FindFirst $0 $1 "$INSTDIR\*.*"
+  StrCmp $1 "" done_check
+  check_next:
+    StrCmp $1 "." next_entry
+    StrCmp $1 ".." next_entry
+    FindClose $0
+    MessageBox MB_ICONSTOP|MB_OK "Target directory $INSTDIR is not empty and is not an existing ${APP_NAME} installation. Aborting to protect existing files."
+    Abort
+  next_entry:
+    FindNext $0 $1
+    StrCmp $1 "" done_check check_next
+  done_check:
+    FindClose $0
+  allow_install:
+FunctionEnd
+
 Function LaunchZan
   Exec '"$INSTDIR\chrome.exe" --zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data"'
 FunctionEnd
@@ -45,7 +65,7 @@ Section "Install" SecMain
   SetOverwrite on
   File /r "${STAGEDIR}\*.*"
 
-  ; Stamp ownership marker so uninstall only ever cleans Zan's dedicated install directory
+  ; Stamp ownership marker for upgrade verification
   FileOpen $9 "$INSTDIR\${ZAN_MARKER}" w
   FileWrite $9 "zan=${VERSION}$\r$\n"
   FileClose $9
@@ -83,13 +103,17 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  ; Only clean the dedicated Zan installation folder if the Zan ownership marker is present
-  IfFileExists "$INSTDIR\${ZAN_MARKER}" 0 skip_dir_clean
-    RMDir /r "$INSTDIR\zan-shell"
-    Delete "$INSTDIR\${ZAN_MARKER}"
-    Delete "$INSTDIR\Uninstall.exe"
-    RMDir /r "$INSTDIR"
-  skip_dir_clean:
+  ; Remove ONLY files and empty subdirectories recorded in the Zan install manifest (never recursive RMDir /r)
+  !ifdef UNINSTALL_MANIFEST
+    !include "${UNINSTALL_MANIFEST}"
+  !else
+    Delete "$INSTDIR\chrome.exe"
+    Delete "$INSTDIR\Launch Zan.vbs"
+    Delete "$INSTDIR\zan.cmd"
+  !endif
+  Delete "$INSTDIR\${ZAN_MARKER}"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
 SectionEnd

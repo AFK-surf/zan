@@ -233,18 +233,43 @@ try {
   console.log(`Packaged portable zip: ${zipOut}`);
   console.log(`SHA-256:               ${zipSha}`);
 
-  // 4. Build one-click NSIS installer (.exe)
+  // 4. Build one-click NSIS installer (.exe) with exact generated uninstall manifest (zero RMDir /r)
   if (!skipInstaller) {
     const makensis = findMakensis();
     if (!makensis) {
       throw new Error("makensis not found (install NSIS 3.x or pass --skip-installer for portable zip only)");
     }
+
+    const manifestLines = [];
+    const relDirs = [];
+    const walkManifest = (curDir, relBase) => {
+      for (const entry of fs.readdirSync(curDir, { withFileTypes: true })) {
+        const rel = relBase ? `${relBase}\\${entry.name}` : entry.name;
+        const full = path.join(curDir, entry.name);
+        if (entry.isDirectory()) {
+          walkManifest(full, rel);
+          relDirs.push(rel);
+        } else {
+          manifestLines.push(`Delete "$INSTDIR\\${rel}"`);
+        }
+      }
+    };
+    walkManifest(payloadDir, "");
+    // Sort directories deepest-first so non-recursive RMDir cleans nested Zan folders cleanly
+    relDirs.sort((a, b) => b.split("\\").length - a.split("\\").length);
+    for (const d of relDirs) {
+      manifestLines.push(`RMDir "$INSTDIR\\${d}"`);
+    }
+    const manifestPath = path.join(stageRoot, "uninstall-manifest.nsh");
+    fs.writeFileSync(manifestPath, `${manifestLines.join("\r\n")}\r\n`);
+
     const exeOut = path.join(outDir, `Zan-Setup-${version}-win32-x64.exe`);
     fs.rmSync(exeOut, { force: true });
     console.log(`Building Windows one-click installer (${path.basename(exeOut)}) ...`);
     run(makensis, [
       `-DVERSION=${version}`,
       `-DSTAGEDIR=${payloadDir}`,
+      `-DUNINSTALL_MANIFEST=${manifestPath}`,
       `-DOUTFILE=${exeOut}`,
       path.join(scriptDir, "zan-installer.nsi"),
     ]);

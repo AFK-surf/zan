@@ -186,7 +186,7 @@ try {
       for (const entry of fs.readdirSync(helpersDir)) {
         const full = path.join(helpersDir, entry);
         const st = fs.lstatSync(full);
-        const needsJit = entry.includes("Renderer") || entry.includes("GPU") || entry === "Chromium Helper.app";
+        const needsJit = entry.includes("Renderer") || entry.includes("GPU");
         if (st.isDirectory() && entry.endsWith(".app")) {
           codesignTarget(full, { withJitEntitlements: needsJit });
         } else if (st.isFile() && (st.mode & 0o111) !== 0) {
@@ -217,9 +217,13 @@ try {
   codesignTarget(appPath, { withJitEntitlements: false });
   run("codesign", ["--verify", "--deep", "--strict", appPath]);
   if (requireSigning) {
+    const expectedTeam = process.env.ZAN_MACOS_TEAM_ID || "";
+    if (!/^[A-Z0-9]{10}$/.test(expectedTeam)) {
+      throw new Error(`Expected 10-char ZAN_MACOS_TEAM_ID when --require-signing is set, got "${expectedTeam}"`);
+    }
     const details = execFileSync("sh", ["-c", 'codesign -dvv "$1" 2>&1', "--", appPath], { encoding: "utf8" });
-    if (!/TeamIdentifier=[A-Z0-9]{10}/.test(details)) {
-      throw new Error(`Expected valid 10-char TeamIdentifier on Zan.app, got:\n${details}`);
+    if (!details.includes(`TeamIdentifier=${expectedTeam}`)) {
+      throw new Error(`Expected TeamIdentifier=${expectedTeam} on Zan.app, got:\n${details}`);
     }
   }
   console.log("Verified Zan.app signature (--deep --strict).");
