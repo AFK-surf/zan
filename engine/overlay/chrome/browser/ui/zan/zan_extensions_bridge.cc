@@ -200,7 +200,21 @@ std::string ZanExtensionsBridge::TriggerAction(const std::string& id) {
   }
   // Ensure the native toolbar is visible and laid out before anchoring a
   // real MV3 popup so ExtensionsToolbarDesktop never anchors off-screen.
-  if (IsTopToolbarHiddenForBrowser(browser_)) {
+  Profile* profile = browser_->GetProfile();
+  TabStripModel* tab_strip = browser_->GetTabStripModel();
+  content::WebContents* active_wc =
+      tab_strip ? tab_strip->GetActiveWebContents() : nullptr;
+  const int tab_id = sessions::SessionTabHelper::IdForTab(active_wc).id();
+  const extensions::Extension* extension =
+      profile ? extensions::ExtensionRegistry::Get(profile)->GetExtensionById(
+                    id, extensions::ExtensionRegistry::ENABLED)
+              : nullptr;
+  extensions::ExtensionAction* action =
+      extension ? extensions::ExtensionActionManager::Get(profile)
+                      ->GetExtensionAction(*extension)
+                : nullptr;
+  if (action && action->HasPopup(tab_id) &&
+      IsTopToolbarHiddenForBrowser(browser_)) {
     SetTopToolbarVisible(browser_, true);
   }
   // kMenuEntry: same path as clicking the entry in Chrome's Extensions menu.

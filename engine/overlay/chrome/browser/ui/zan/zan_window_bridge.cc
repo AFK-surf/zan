@@ -28,8 +28,10 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/page_info/page_info_bubble_specification.h"
 #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
+#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "components/security_state/core/security_state.h"
 #include "components/tabs/public/tab_interface.h"
@@ -130,16 +132,16 @@ bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible) {
   if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return false;
   }
-  SetTopToolbarHiddenForBrowser(browser, !visible);
-  if (ui::BaseWindow* win = browser->GetWindow()) {
-    if (views::Widget* widget =
-            views::Widget::GetWidgetForNativeWindow(win->GetNativeWindow())) {
-      if (views::View* root = widget->GetRootView()) {
-        root->InvalidateLayout();
-        widget->LayoutRootViewIfNecessary();
-      }
-    }
+  BrowserView* bv = BrowserView::GetBrowserViewForBrowser(browser);
+  if (!bv || !bv->GetWidget()) {
+    return false;
   }
+  SetTopToolbarHiddenForBrowser(browser, !visible);
+  if (ToolbarView* toolbar = bv->toolbar()) {
+    toolbar->InvalidateLayout();
+  }
+  bv->InvalidateLayout();
+  bv->GetWidget()->LayoutRootViewIfNecessary();
   return true;
 }
 

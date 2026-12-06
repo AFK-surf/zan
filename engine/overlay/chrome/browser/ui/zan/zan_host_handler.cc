@@ -22,6 +22,7 @@
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/zan/zan_data_bridge.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_bridge.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -374,7 +375,11 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue win_info;
   win_info.Set("id", browser ? base::NumberToString(browser->GetSessionID().id())
                              : std::string());
-  win_info.Set("topToolbarVisible", !IsTopToolbarHiddenForBrowser(browser));
+  BrowserView* bv =
+      browser ? BrowserView::GetBrowserViewForBrowser(browser) : nullptr;
+  win_info.Set("topToolbarVisible",
+               bv ? bv->IsToolbarVisible()
+                  : !IsTopToolbarHiddenForBrowser(browser));
   snap.Set("window", std::move(win_info));
 
   base::DictValue sidebar;
