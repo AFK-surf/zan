@@ -16,6 +16,7 @@
 
 namespace zan {
 
+class ZanDataBridge;
 class ZanExtensionsBridge;
 class ZanShellWebContentsTag;
 
@@ -48,6 +49,8 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   void HandleInvoke(const base::ListValue& args);
   void Resolve(int request_id, base::Value result);
   void Reject(int request_id, const std::string& message);
+  void EmitEvent(const std::string& type, base::Value payload);
+  bool HandleBrowserShortcut(const std::string& action);
 
   base::DictValue BuildSnapshot();
   void PushSnapshot();
@@ -55,7 +58,12 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   bool HandleExtensionsInvoke(int request_id,
                               const std::string& method,
                               const base::DictValue& params);
+  bool HandlePrimitivesInvoke(int request_id,
+                              const std::string& method,
+                              const base::DictValue& params);
   std::optional<int> FindTabIndexById(int tab_id) const;
+  content::WebContents* ResolveTargetWebContents(
+      const base::DictValue& params) const;
 
   raw_ptr<ZanShellWebContentsTag> tag_;
   raw_ptr<TabStripModel> observed_model_ = nullptr;
@@ -65,6 +73,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   base::CallbackListSubscription peek_state_subscription_;
   base::CallbackListSubscription overlay_request_subscription_;
   std::unique_ptr<ZanExtensionsBridge> extensions_;
+  std::unique_ptr<ZanDataBridge> data_bridge_;
   int64_t revision_ = 0;
   base::WeakPtrFactory<ZanHostHandler> weak_factory_{this};
 };

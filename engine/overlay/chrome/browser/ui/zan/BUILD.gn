@@ -1,3 +1,20 @@
+source_set("zan_hooks") {
+  public = [
+    "zan_hooks.h",
+    "zan_switches.h",
+  ]
+  sources = [
+    "zan_hooks.cc",
+    "zan_switches.cc",
+  ]
+  public_deps = [
+    "//base",
+  ]
+  deps = [
+    "//chrome/app:command_ids",
+  ]
+}
+
 source_set("zan") {
   public = [
     "zan_shell_ui.h",
@@ -5,12 +22,16 @@ source_set("zan") {
     "zan_switches.h",
   ]
   sources = [
+    "zan_data_bridge.cc",
+    "zan_data_bridge.h",
     "zan_extensions_bridge.cc",
     "zan_extensions_bridge.h",
     "zan_host_handler.cc",
     "zan_host_handler.h",
     "zan_overlay_widget.cc",
     "zan_overlay_widget.h",
+    "zan_page_bridge.cc",
+    "zan_page_bridge.h",
     "zan_peek_widget.cc",
     "zan_peek_widget.h",
     "zan_shell_data_source.cc",
@@ -19,9 +40,13 @@ source_set("zan") {
     "zan_shell_tag.h",
     "zan_shell_ui.cc",
     "zan_shell_view.cc",
-    "zan_switches.cc",
+    "zan_tab_meta.cc",
+    "zan_tab_meta.h",
+    "zan_window_bridge.cc",
+    "zan_window_bridge.h",
   ]
   public_deps = [
+    ":zan_hooks",
     "//base",
     "//content/public/browser",
     "//ui/base/metadata",
@@ -32,8 +57,13 @@ source_set("zan") {
     "//cc/paint",
     "//chrome/app:command_ids",
     "//chrome/browser:browser_process",
+    "//chrome/browser/bookmarks",
+    "//chrome/browser/history",
     "//chrome/browser/profiles",
     "//chrome/browser/profiles:profile",
+    "//chrome/browser/resource_coordinator:mojo_bindings",
+    "//chrome/browser/sessions",
+    "//chrome/browser/themes",
     "//chrome/browser/ui:browser_commands",
     "//chrome/browser/ui:browser_tabstrip",
     "//chrome/browser/ui/browser_window",
@@ -43,22 +73,34 @@ source_set("zan") {
     "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tab_strip",
     "//chrome/browser/ui/toolbar",
+    "//chrome/browser/ui/views/page_info",
     "//chrome/common:constants",
+    "//components/bookmarks/browser",
+    "//components/bookmarks/common",
+    "//components/download/public/common:public",
+    "//components/history/core/browser",
+    "//components/keyed_service/core",
     "//components/sessions",
+    "//components/sessions:session_id",
     "//components/split_tabs",
     "//components/tabs:public",
     "//components/version_info",
+    "//components/viz/common",
+    "//components/zoom",
     "//content/public/common",
     "//extensions/browser",
     "//extensions/common",
+    "//net",
     "//services/network/public/mojom",
     "//skia",
+    "//third_party/blink/public/common:headers",
     "//ui/base",
     "//ui/color:color_headers",
     "//ui/events",
     "//ui/events:event_constants",
     "//ui/events:events_base",
     "//ui/gfx",
+    "//ui/gfx/codec",
     "//ui/gfx/geometry",
     "//ui/views",
     "//url",

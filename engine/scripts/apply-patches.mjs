@@ -153,4 +153,35 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "za
   return out;
 });
 
+patchFile("chrome/browser/ui/BUILD.gn", '"//chrome/browser/ui/zan:zan_hooks"', (src) =>
+  src.replace(
+    '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [',
+    '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [\n      "//chrome/browser/ui/zan:zan_hooks",'
+  )
+);
+
+patchFile("chrome/browser/ui/browser_command_controller.cc", "zan::TryHandleBrowserShortcut", (src) =>
+  src
+    .replace(
+      '#include "chrome/browser/ui/browser_command_controller.h"',
+      '#include "chrome/browser/ui/browser_command_controller.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"'
+    )
+    .replace(
+      "void BrowserCommandController::HandleCommandWithDisposition(\n    int id,\n    ui::mojom::WindowOpenDisposition disposition,\n    base::TimeTicks time_stamp) {\n  DCHECK(IsCommandEnabled(id)) << \"Invalid/disabled command \" << id;",
+      "void BrowserCommandController::HandleCommandWithDisposition(\n    int id,\n    ui::mojom::WindowOpenDisposition disposition,\n    base::TimeTicks time_stamp) {\n  DCHECK(IsCommandEnabled(id)) << \"Invalid/disabled command \" << id;\n  if (zan::TryHandleBrowserShortcut(browser_, id)) {\n    return;\n  }"
+    )
+);
+
+patchFile("chrome/browser/ui/views/frame/browser_view.cc", "zan::IsTopToolbarHiddenForBrowser", (src) =>
+  src
+    .replace(
+      '#include "chrome/browser/ui/views/frame/browser_view.h"',
+      '#include "chrome/browser/ui/views/frame/browser_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"'
+    )
+    .replace(
+      "bool BrowserView::IsToolbarVisible() const {",
+      "bool BrowserView::IsToolbarVisible() const {\n  if (zan::IsTopToolbarHiddenForBrowser(browser_)) {\n    return false;\n  }"
+    )
+);
+
 console.log("All Zan overlays and hooks applied.");

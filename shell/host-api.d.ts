@@ -9,6 +9,11 @@ export interface ZanSidebarState {
   captionInset: ZanCaptionInset;
 }
 
+export interface ZanWindowState {
+  id: string;
+  topToolbarVisible: boolean;
+}
+
 export interface ZanTab {
   id: number;
   index: number;
@@ -18,6 +23,13 @@ export interface ZanTab {
   active: boolean;
   loading: boolean;
   splitId: string | null;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  audible?: boolean;
+  muted?: boolean;
+  favIconUrl?: string;
+  zoomPercent?: number;
+  discarded?: boolean;
 }
 
 export interface ZanProfileInfo {
@@ -43,6 +55,7 @@ export interface ZanSnapshot {
   revision: number;
   activeTabId: number;
   profile?: ZanProfileInfo;
+  window?: ZanWindowState;
   sidebar: ZanSidebarState;
   tabs: ZanTab[];
   peek?: ZanPeekState;
@@ -104,6 +117,95 @@ export interface ZanOverlayRequest {
   targetWindowId?: string;
 }
 
+export type ZanShortcutAction =
+  | "focus_location"
+  | "command_palette"
+  | "new_tab"
+  | "search_tabs"
+  | "toggle_sidebar";
+
+export interface ZanShortcutEvent {
+  action: ZanShortcutAction;
+}
+
+export interface ZanHistoryEntry {
+  url: string;
+  title: string;
+  visitCount: number;
+  lastVisitMs: number;
+}
+
+export interface ZanBookmarkEntry {
+  id: string;
+  title: string;
+  url: string;
+  folder: string;
+  dateAddedMs: number;
+}
+
+export interface ZanToggleBookmarkResult {
+  bookmarked: boolean;
+  id?: string;
+}
+
+export interface ZanDownloadEntry {
+  id: number;
+  url: string;
+  filename: string;
+  path: string;
+  state: "in_progress" | "complete" | "cancelled" | "interrupted" | "unknown";
+  receivedBytes: number;
+  totalBytes: number;
+  paused: boolean;
+  canOpen: boolean;
+  startTimeMs: number;
+}
+
+export interface ZanClosedTabEntry {
+  sessionId: number;
+  url: string;
+  title: string;
+  timestampMs: number;
+}
+
+export interface ZanReadableTextResult {
+  title: string;
+  url: string;
+  byline: string;
+  excerpt: string;
+  text: string;
+  wordCount: number;
+}
+
+export interface ZanCaptureResult {
+  path: string;
+  filename: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+}
+
+export interface ZanSiteSecurityInfo {
+  url: string;
+  host: string;
+  scheme: string;
+  secure: boolean;
+  securityLevel: "secure" | "warning" | "dangerous" | "internal" | "none";
+  certSubject?: string;
+  certIssuer?: string;
+  validExpiryMs?: number;
+}
+
+export interface ZanWindowInfo {
+  id: string;
+  type: "normal" | "popup" | "app" | "app_popup" | "devtools" | "pip" | "other";
+  current: boolean;
+  focused: boolean;
+  tabCount: number;
+  activeTabTitle: string;
+  profileId?: string;
+}
+
 export interface ZanAPI {
   readonly protocol: number;
   connect(): Promise<ZanHostInfo>;
@@ -113,6 +215,8 @@ export interface ZanAPI {
   on(event: "overlay", listener: (req: ZanOverlayRequest | null) => void): () => void;
   /** Fired by hosts with the "extensions" capability whenever actions, pins, icons or badges change. */
   on(event: "extensions", listener: (actions: ZanExtensionAction[]) => void): () => void;
+  on(event: "shortcut", listener: (ev: ZanShortcutEvent) => void): () => void;
+  on(event: "downloads", listener: (list: ZanDownloadEntry[]) => void): () => void;
   on(event: "*", listener: (ev: { type: string; payload: unknown }) => void): () => void;
   activateTab(id: number): Promise<boolean>;
   createTab(url?: string): Promise<boolean>;
@@ -164,6 +268,33 @@ export interface ZanAPI {
   setExtensionPinned?(id: string, pinned: boolean): Promise<boolean>;
   /** Opens chrome://extensions (IDC_MANAGE_EXTENSIONS). */
   openExtensionsPage?(): Promise<boolean>;
+  setTabMuted?(id: number, muted: boolean): Promise<boolean>;
+  setTabZoom?(id: number, percent: number): Promise<boolean>;
+  duplicateTab?(id?: number): Promise<boolean>;
+  discardTab?(id?: number): Promise<boolean>;
+  queryHistory?(query?: string, limit?: number): Promise<ZanHistoryEntry[]>;
+  listBookmarks?(): Promise<ZanBookmarkEntry[]>;
+  toggleBookmark?(url: string, title?: string, folder?: string): Promise<ZanToggleBookmarkResult>;
+  removeBookmark?(id: string): Promise<boolean>;
+  listDownloads?(): Promise<ZanDownloadEntry[]>;
+  openDownload?(id: number): Promise<boolean>;
+  showDownloadInFolder?(id: number): Promise<boolean>;
+  cancelDownload?(id: number): Promise<boolean>;
+  listRecentlyClosed?(limit?: number): Promise<ZanClosedTabEntry[]>;
+  restoreClosedTab?(sessionId: number): Promise<boolean>;
+  injectStyle?(tabId: number, css: string, key: string): Promise<boolean>;
+  removeStyle?(tabId: number, key: string): Promise<boolean>;
+  extractReadableText?(tabId?: number): Promise<ZanReadableTextResult>;
+  captureVisibleTab?(tabId?: number): Promise<ZanCaptureResult>;
+  setTopToolbarVisible?(visible: boolean): Promise<boolean>;
+  setWindowThemeColor?(rgbHex: string): Promise<boolean>;
+  getSiteSecurityInfo?(tabId?: number): Promise<ZanSiteSecurityInfo>;
+  openPageInfo?(tabId?: number): Promise<boolean>;
+  openLittleArc?(url?: string): Promise<boolean>;
+  promoteWindowToMain?(): Promise<boolean>;
+  newWindow?(profileId?: string): Promise<boolean>;
+  listWindows?(): Promise<ZanWindowInfo[]>;
+  moveTabToWindow?(tabId: number, targetWindowId: string): Promise<boolean>;
 }
 
 declare global {
