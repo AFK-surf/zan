@@ -5,6 +5,7 @@ import { isBlankOrNewTabUrl, shellUrlParts } from "../core/theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "../core/spaceDots";
 import { ShellIcon, SiteTile } from "./Icons";
 import { CreateSpaceView, LibraryView } from "./SidebarModes";
+import { ExtensionsStrip } from "./Extensions";
 
 interface SidebarProps {
   shell: ZanShellStore;
@@ -490,6 +491,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               </span>
             </button>
           </div>
+
+          {/* 2a'. Pinned Chrome extensions + Extensions popover entry (host capability "extensions") */}
+          <ExtensionsStrip shell={shell} />
 
           {/* 2b. Favorites Grid (up to 4 per row) */}
           {shell.data.favorites.length > 0 && (

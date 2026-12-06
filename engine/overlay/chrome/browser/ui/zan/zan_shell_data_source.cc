@@ -84,6 +84,10 @@ constexpr char kHostApiJs[] = R"JS(
     createProfile: (name) => invoke('createProfile', { name }),
     renameProfile: (id, name) => invoke('renameProfile', { id, name }),
     switchProfile: (id) => invoke('switchProfile', { id }),
+    listExtensions: () => invoke('listExtensions'),
+    triggerExtensionAction: (id) => invoke('triggerExtensionAction', { id }),
+    setExtensionPinned: (id, pinned) => invoke('setExtensionPinned', { id, pinned }),
+    openExtensionsPage: () => invoke('openExtensionsPage'),
   });
 })();
 )JS";
