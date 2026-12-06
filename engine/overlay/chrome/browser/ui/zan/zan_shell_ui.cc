@@ -25,9 +25,11 @@ ZanShellUI::ZanShellUI(content::WebUI* web_ui)
   content::URLDataSource::Add(wc->GetBrowserContext(),
                               std::make_unique<ZanShellDataSource>(GetShellDir()));
 
-  if (auto* tag = ZanShellWebContentsTag::FromWebContents(wc)) {
-    web_ui->AddMessageHandler(std::make_unique<ZanHostHandler>(tag));
-  }
+  // Always register ZanHostHandler so an untagged tab navigating to
+  // chrome://zan-shell.top-chrome/ gets a clean "host_unavailable" rejection
+  // instead of hitting WebUIImpl's NOTREACHED on unhandled chrome.send().
+  web_ui->AddMessageHandler(
+      std::make_unique<ZanHostHandler>(ZanShellWebContentsTag::FromWebContents(wc)));
 }
 
 ZanShellUI::~ZanShellUI() = default;
