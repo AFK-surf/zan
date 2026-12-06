@@ -4,7 +4,7 @@ Prebuilt Chromium (`//chrome`) host built from upstream `chrome` target with a m
 
 ## Layout
 
-- `VERSION` — Pinned Chromium Stable version (`159.0.8154.59`, commit `feb46ee808abee961e9321277b70b55697d3f8ad`).
+- `VERSION` — Single source of truth for the pinned Chromium Stable version (commit SHA recorded in `engine-manifest.json`).
 - `gn/` — Minimal GN profiles (`common.gn`, `mac.gn`, `win.gn`) merged via `scripts/gen-args.mjs` and verified with `gn gen --fail-on-unused-args`.
 - `patches/` — Ordered patch queue applied cleanly on top of upstream Chromium `src/`.
 - `scripts/gen-args.mjs` — Merges `common.gn` + platform `.gn` into an `args.gn` file.

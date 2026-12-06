@@ -4,7 +4,7 @@ Arc-inspired desktop browser built on a prebuilt Chromium (`//chrome`) host and 
 
 ## Architecture (Host Inversion)
 
-- `engine/` — Chromium version pin (`159.0.8154.59`), patch queue, GN profiles, and build/sync scripts. Never stores Chromium source code in Git.
+- `engine/` — Chromium version pin (`engine/VERSION`), patch queue, GN profiles, and build/sync scripts. Never stores Chromium source code in Git.
   - Produces a complete, self-contained prebuilt host (`Zan.app` on macOS, `zan.exe` + `chrome.dll` + `chrome_elf.dll` + `chrome_renderer.dll` on Windows) preserving Chromium's native multi-process launcher, sandbox, Helpers, `BrowserView`, `TabStripModel`, native Split View, and Chrome Extension / Autofill subsystems.
   - Exposes a versioned Mojo bridge exclusively to the privileged sidebar WebUI (never to ordinary web pages).
 - `shell/` — Arc UI (Sidebar, Spaces, Split View controls, Command Bar) developed as a hot-reloadable WebUI bundle. Teammates sync the prebuilt host from Cloudflare R2 and iterate on `shell/` with zero Chromium compilation.
