@@ -350,20 +350,33 @@ try {
     fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
 
     const dmgPath = path.join(outDir, `Zan-${version}-darwin-arm64.dmg`);
-    fs.rmSync(dmgPath, { force: true });
-    run("hdiutil", [
-      "create",
-      "-volname",
-      `Zan ${version}`,
-      "-srcfolder",
-      dmgStage,
-      "-ov",
-      "-format",
-      "UDZO",
-      "-imagekey",
-      "zlib-level=9",
-      dmgPath,
-    ]);
+    let dmgCreated = false;
+    for (const waitSec of [0, 5, 10, 15]) {
+      sleepSync(waitSec);
+      fs.rmSync(dmgPath, { force: true });
+      try {
+        run("hdiutil", [
+          "create",
+          "-volname",
+          `Zan ${version}`,
+          "-srcfolder",
+          dmgStage,
+          "-ov",
+          "-format",
+          "UDZO",
+          "-imagekey",
+          "zlib-level=9",
+          dmgPath,
+        ]);
+        dmgCreated = true;
+        break;
+      } catch {
+        console.warn("hdiutil create failed (often transient Resource busy on macOS CI); retrying...");
+      }
+    }
+    if (!dmgCreated) {
+      throw new Error(`hdiutil create failed after retries for ${path.basename(dmgPath)}`);
+    }
     run("hdiutil", ["verify", dmgPath]);
 
     if (isDeveloperId) {
