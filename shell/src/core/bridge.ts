@@ -300,21 +300,44 @@ function createMockZanBridge(): ZanBridge {
   return api;
 }
 
+export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
+  return {
+    isNativeHost: true,
+    get protocol() {
+      return raw.protocol;
+    },
+    connect: () => raw.connect(),
+    getSnapshot: () => raw.getSnapshot(),
+    invoke: <T = unknown>(method: string, params?: Record<string, unknown>) => raw.invoke<T>(method, params),
+    on: ((
+      event: "snapshot" | "overlay" | "*",
+      listener:
+        | ((snap: ZanSnapshot) => void)
+        | ((req: ZanOverlayRequest | null) => void)
+        | ((ev: { type: string; payload: unknown }) => void),
+    ) => raw.on(event as "*", listener as (ev: { type: string; payload: unknown }) => void)) as ZanAPI["on"],
+    activateTab: (id: number) => raw.activateTab(id),
+    createTab: (url?: string) => raw.createTab(url),
+    closeTab: (id: number) => raw.closeTab(id),
+    moveTab: (id: number, toIndex: number) => raw.moveTab(id, toIndex),
+    setTabPinned: (id: number, pinned: boolean) => raw.setTabPinned(id, pinned),
+    toggleSplit: (id: number) => raw.toggleSplit(id),
+    navigate: (url: string, id?: number) => raw.navigate(url, id),
+    executeCommand: (command: ZanAllowedCommand) => raw.executeCommand(command),
+    setSidebarCollapsed: (collapsed: boolean) => raw.setSidebarCollapsed(collapsed),
+    reloadShell: () => raw.reloadShell(),
+    openOverlay: (req: ZanOverlayRequest) =>
+      typeof raw.openOverlay === "function"
+        ? raw.openOverlay(req)
+        : raw.invoke<boolean>("openOverlay", req as unknown as Record<string, unknown>),
+    closeOverlay: () =>
+      typeof raw.closeOverlay === "function" ? raw.closeOverlay() : raw.invoke<boolean>("closeOverlay"),
+  };
+}
+
 export function getZanBridge(): ZanBridge {
   if (typeof window !== "undefined" && window.zan && typeof window.zan.connect === "function") {
-    const raw = window.zan;
-    const wrapped = Object.assign(Object.create(raw), {
-      isNativeHost: true,
-      openOverlay(req: ZanOverlayRequest): Promise<boolean> {
-        if (typeof raw.openOverlay === "function") return raw.openOverlay(req);
-        return raw.invoke<boolean>("openOverlay", req as unknown as Record<string, unknown>);
-      },
-      closeOverlay(): Promise<boolean> {
-        if (typeof raw.closeOverlay === "function") return raw.closeOverlay();
-        return raw.invoke<boolean>("closeOverlay");
-      },
-    });
-    return wrapped as ZanBridge;
+    return wrapNativeZanBridge(window.zan);
   }
   return createMockZanBridge();
 }

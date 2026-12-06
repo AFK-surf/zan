@@ -122,11 +122,17 @@ export function ShellOverlays({
                     {shell.activeHost || "New Tab"}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                    {shellUrlParts(shell.activeTab?.url || "").security === "https"
-                      ? "Connection is secure"
-                      : shellUrlParts(shell.activeTab?.url || "").security === "http"
-                        ? "Connection is not secure"
-                        : "Internal page"}
+                    {(() => {
+                      const sec = shellUrlParts(shell.activeTab?.url || "").security;
+                      if (shell.isNativeHost) {
+                        return sec === "https" ? "HTTPS" : sec === "http" ? "HTTP" : "Internal page";
+                      }
+                      return sec === "https"
+                        ? "Connection is secure"
+                        : sec === "http"
+                          ? "Connection is not secure"
+                          : "Internal page";
+                    })()}
                   </div>
                 </div>
                 <button type="button" className="zan-capsule-btn" aria-label="Close" onClick={close}>
@@ -136,24 +142,26 @@ export function ShellOverlays({
 
               <div className="zan-menu-sep" style={{ margin: 0 }} />
 
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 34 }}>
-                <span style={{ fontSize: 13 }}>Page zoom</span>
-                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                  <button type="button" className="zan-capsule-btn" aria-label="Zoom out" onClick={() => shell.adjustZoom(-10)}>
-                    <span className="zan-capsule-btn-face"><ShellIcon name="minus" size={13} /></span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => shell.adjustZoom("reset")}
-                    style={{ fontSize: 12, fontWeight: 500, minWidth: 42, textAlign: "center", fontVariantNumeric: "tabular-nums" }}
-                  >
-                    {shell.activeZoom}%
-                  </button>
-                  <button type="button" className="zan-capsule-btn" aria-label="Zoom in" onClick={() => shell.adjustZoom(10)}>
-                    <span className="zan-capsule-btn-face"><ShellIcon name="plus" size={13} /></span>
-                  </button>
+              {!shell.isNativeHost && (
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 34 }}>
+                  <span style={{ fontSize: 13 }}>Page zoom</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <button type="button" className="zan-capsule-btn" aria-label="Zoom out" onClick={() => shell.adjustZoom(-10)}>
+                      <span className="zan-capsule-btn-face"><ShellIcon name="minus" size={13} /></span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => shell.adjustZoom("reset")}
+                      style={{ fontSize: 12, fontWeight: 500, minWidth: 42, textAlign: "center", fontVariantNumeric: "tabular-nums" }}
+                    >
+                      {shell.activeZoom}%
+                    </button>
+                    <button type="button" className="zan-capsule-btn" aria-label="Zoom in" onClick={() => shell.adjustZoom(10)}>
+                      <span className="zan-capsule-btn-face"><ShellIcon name="plus" size={13} /></span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                 <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.copyCleanUrl(); }}>
@@ -164,14 +172,18 @@ export function ShellOverlays({
                   <ShellIcon name="star" size={15} filled={shell.isBookmarked} />
                   <span className="zan-menu-item-label">{shell.isBookmarked ? "Remove bookmark" : "Bookmark this page"}</span>
                 </button>
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_boosts")}>
-                  <ShellIcon name="sparkles" size={15} />
-                  <span className="zan-menu-item-label">Customize site style (Boost)</span>
-                </button>
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_reader_mode")}>
-                  <ShellIcon name="file-text" size={15} />
-                  <span className="zan-menu-item-label">Reader mode</span>
-                </button>
+                {!shell.isNativeHost && (
+                  <>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_boosts")}>
+                      <ShellIcon name="sparkles" size={15} />
+                      <span className="zan-menu-item-label">Customize site style (Boost)</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_reader_mode")}>
+                      <ShellIcon name="file-text" size={15} />
+                      <span className="zan-menu-item-label">Reader mode</span>
+                    </button>
+                  </>
+                )}
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_devtools")}>
                   <ShellIcon name="terminal" size={15} />
                   <span className="zan-menu-item-label">Developer tools</span>
@@ -209,16 +221,18 @@ export function ShellOverlays({
                   <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘\\" : "Ctrl+Shift+\\"}</span>
                 </button>
                 {!shell.isNativeHost && (
-                  <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_peek")}>
-                    <ShellIcon name="external-link" size={15} />
-                    <span className="zan-menu-item-label">Open Peek preview</span>
-                    <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘P" : "Ctrl+Shift+P"}</span>
-                  </button>
+                  <>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_peek")}>
+                      <ShellIcon name="external-link" size={15} />
+                      <span className="zan-menu-item-label">Open Peek preview</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘P" : "Ctrl+Shift+P"}</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("capture_screenshot")}>
+                      <ShellIcon name="camera" size={15} />
+                      <span className="zan-menu-item-label">Capture screenshot</span>
+                    </button>
+                  </>
                 )}
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("capture_screenshot")}>
-                  <ShellIcon name="camera" size={15} />
-                  <span className="zan-menu-item-label">Capture screenshot</span>
-                </button>
                 <div className="zan-menu-sep" />
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("find")}>
                   <ShellIcon name="search" size={15} />
@@ -365,8 +379,7 @@ export function ShellOverlays({
         <>
           <div className="zan-overlay-backdrop" onMouseDown={close} />
           <div
-            className="zan-glass-panel zan-popover-panel"
-            style={{ left: "50%", top: "50%", transform: "translate(-50%, -50%)", width: "min(360px, calc(100vw - 16px))" }}
+            className="zan-glass-panel zan-popover-panel zan-shortcuts-modal"
             role="dialog"
             aria-label="Keyboard shortcuts"
           >

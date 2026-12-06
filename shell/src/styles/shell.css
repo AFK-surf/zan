@@ -1518,6 +1518,55 @@ input:focus-visible,
   color: var(--ink-secondary);
 }
 
+.zan-palette-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.zan-palette-empty-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 0.5px solid var(--separator);
+  background: var(--card-secondary);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.zan-palette-empty-btn:hover {
+  background: var(--row-hover);
+}
+
+.zan-shortcuts-modal {
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(360px, calc(100vw - 16px));
+}
+
+.zan-root.is-built .zan-shortcuts-modal {
+  animation: zanModalCenterIn var(--mo-pop) var(--ease-emil);
+}
+
+.zan-root.mode-sidebar-only .zan-shortcuts-modal {
+  left: 8px;
+  right: 8px;
+  top: 12px;
+  transform: none;
+  width: auto;
+}
+
+.zan-root.is-built.mode-sidebar-only .zan-shortcuts-modal {
+  animation: zanPopoverSpring var(--mo-pop) var(--ease-emil);
+}
+
 .zan-kbd {
   display: inline-flex;
   align-items: center;
@@ -2010,6 +2059,12 @@ input:focus-visible,
   100% { opacity: 1; transform: scale(1); }
 }
 
+@keyframes zanModalCenterIn {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.965); }
+  72% { opacity: 1; transform: translate(-50%, -50%) scale(1.006); }
+  100% { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
 @keyframes zanPopOut {
   from { opacity: 1; transform: scale(1); }
   to { opacity: 0; transform: scale(0.975); }
@@ -2050,13 +2105,26 @@ input:focus-visible,
   to { width: 80%; }
 }
 
+@keyframes zanReducedPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 120ms !important;
     transition-duration: 120ms !important;
   }
+  .zan-spinner {
+    animation: zanReducedPulse 1.6s ease-in-out infinite !important;
+  }
+  .zan-loading-bar {
+    animation: none !important;
+    width: 65%;
+  }
   @keyframes zanPopIn { from { opacity: 0; } to { opacity: 1; } }
   @keyframes zanPopoverSpring { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes zanModalCenterIn { from { opacity: 0; } to { opacity: 1; } }
   @keyframes zanPaletteIn { from { opacity: 0; } to { opacity: 1; } }
   @keyframes zanPeekBloom { from { opacity: 0; } to { opacity: 1; } }
   @keyframes zanPeekRailIn { from { opacity: 0; } to { opacity: 1; } }

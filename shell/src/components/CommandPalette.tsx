@@ -139,6 +139,12 @@ export function CommandPalette({
   const leadingUrl = scope === "all" && trimmedQuery && looksLikeUrl(trimmedQuery) ? trimmedQuery : "";
 
   const submitPalette = () => {
+    if (scope === "tabs") {
+      // Tab-only search must never send unmatched queries out to a web search engine.
+      const chosenTab = rows[safeIdx];
+      if (chosenTab) void executeRow(chosenTab);
+      return;
+    }
     if (!trimmedQuery && !userNavigated && intent === "navigate") {
       onClose();
       return;
@@ -286,7 +292,7 @@ export function CommandPalette({
             )}
           </form>
 
-          {rows.length > 0 && (
+          {rows.length > 0 ? (
             <>
               <div className="zan-palette-rule" />
               <div className="zan-palette-rows" role="listbox">
@@ -378,6 +384,28 @@ export function CommandPalette({
                 })}
               </div>
             </>
+          ) : (
+            scope === "tabs" && (
+              <>
+                <div className="zan-palette-rule" />
+                <div className="zan-palette-empty" role="status">
+                  <span>No matching open tabs</span>
+                  {!compact && (
+                    <button
+                      type="button"
+                      className="zan-palette-empty-btn"
+                      onClick={() => {
+                        setScope("all");
+                        setSelectedIndex(0);
+                        inputRef.current?.focus();
+                      }}
+                    >
+                      Search everywhere
+                    </button>
+                  )}
+                </div>
+              </>
+            )
           )}
 
           {hintsOpen && !compact && (

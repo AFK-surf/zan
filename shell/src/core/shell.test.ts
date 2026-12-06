@@ -18,8 +18,9 @@ import {
   spaceThemeRemovePoint,
 } from "./theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "./spaceDots";
-import { buildCommandPaletteRows, evaluateSafeCalc } from "./commandRank";
-import { getZanBridge } from "./bridge";
+import { buildActionCatalog, buildCommandPaletteRows, evaluateSafeCalc } from "./commandRank";
+import { getZanBridge, wrapNativeZanBridge } from "./bridge";
+import { computeMoveTabIndex, defaultPersistedData, reconcileTabSpaceMap } from "./store";
 import type { SpaceItem } from "./types";
 
 describe("Farview Shell 3 theme & contrast invariants", () => {
@@ -265,5 +266,109 @@ describe("MockZanBridge contract parity with host-api.d.ts", () => {
     await bridge.closeTab(created.id);
     const snap3 = await bridge.getSnapshot();
     expect(snap3.tabs.length).toBe(initialCount);
+  });
+
+  it("wraps a frozen native window.zan with overlay methods without throwing", async () => {
+    const mock = getZanBridge();
+    let overlayOpened = false;
+    let overlayClosed = false;
+    const frozenNative = Object.freeze({
+      protocol: mock.protocol,
+      connect: mock.connect,
+      getSnapshot: mock.getSnapshot,
+      invoke: mock.invoke,
+      on: mock.on,
+      activateTab: mock.activateTab,
+      createTab: mock.createTab,
+      closeTab: mock.closeTab,
+      moveTab: mock.moveTab,
+      setTabPinned: mock.setTabPinned,
+      toggleSplit: mock.toggleSplit,
+      navigate: mock.navigate,
+      executeCommand: mock.executeCommand,
+      setSidebarCollapsed: mock.setSidebarCollapsed,
+      reloadShell: mock.reloadShell,
+      openOverlay: async () => {
+        overlayOpened = true;
+        return true;
+      },
+      closeOverlay: async () => {
+        overlayClosed = true;
+        return true;
+      },
+    });
+    const wrapped = wrapNativeZanBridge(frozenNative);
+    expect(wrapped.isNativeHost).toBe(true);
+    await wrapped.openOverlay!({ kind: "cmdk", intent: "navigate" });
+    await wrapped.closeOverlay!();
+    expect(overlayOpened).toBe(true);
+    expect(overlayClosed).toBe(true);
+  });
+
+  it("isolates tabs to their birth Space across Space switches and starts native profiles clean", () => {
+    const nativeDefaults = defaultPersistedData(true);
+    expect(nativeDefaults.history).toEqual([]);
+    expect(nativeDefaults.archivedTabs).toEqual([]);
+    expect(nativeDefaults.downloads).toEqual([]);
+    expect(nativeDefaults.bookmarks).toEqual([]);
+
+    const valid = new Set(["work", "life", "lab"]);
+    const map1 = reconcileTabSpaceMap(
+      [
+        { id: 1, url: "https://a.example" },
+        { id: 2, url: "https://b.example" },
+      ],
+      {},
+      {},
+      "work",
+      valid,
+      "work",
+    );
+    expect(map1).toEqual({ 1: "work", 2: "work" });
+
+    // Switching activeSpaceId to "life" keeps tabs 1 & 2 isolated in "work"
+    const map2 = reconcileTabSpaceMap(
+      [
+        { id: 1, url: "https://a.example" },
+        { id: 2, url: "https://b.example" },
+        { id: 3, url: "https://c.example" },
+      ],
+      map1,
+      {},
+      "life",
+      valid,
+      "work",
+    );
+    expect(map2).toEqual({ 1: "work", 2: "work", 3: "life" });
+  });
+
+  it("computes exact tab reorder indices for downward and upward moves and gates preview-only actions in native host", async () => {
+    // [A(0), B(1), C(2)]: move A before C -> toIndex 1 -> [B, A, C]
+    expect(computeMoveTabIndex(0, 2)).toBe(1);
+    // [A(0), B(1), C(2)]: move C before A -> toIndex 0 -> [C, A, B]
+    expect(computeMoveTabIndex(2, 0)).toBe(0);
+
+    const bridge = getZanBridge();
+    const s0 = await bridge.getSnapshot();
+    const [a, b, c] = s0.tabs;
+    await bridge.moveTab(a.id, computeMoveTabIndex(a.index, c.index));
+    const s1 = await bridge.getSnapshot();
+    expect(s1.tabs.slice(0, 3).map((t) => t.id)).toEqual([b.id, a.id, c.id]);
+
+    const nativeActions = buildActionCatalog({
+      activeTab: null,
+      spaces: defaultPersistedData(true).spaces,
+      activeSpaceId: "work",
+      tabs: [],
+      bookmarks: [],
+      history: [],
+      closedCount: 0,
+      isMac: true,
+      sidebarCollapsed: false,
+      bookmarksBarVisible: false,
+      dark: false,
+      isNativeHost: true,
+    });
+    expect(nativeActions.some((act) => act.id === "toggle_peek" || act.id === "toggle_boosts" || act.id === "toggle_reader_mode")).toBe(false);
   });
 });

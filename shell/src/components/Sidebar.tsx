@@ -175,11 +175,12 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   }, []);
 
   // Cancel drag with smooth 100ms ease-home
-  const cancelDragHome = useCallback(() => {
+  const cancelDragHome = useCallback((immediateClickReset = false) => {
     const cur = dragRef.current;
     if (!cur || !cur.active) {
       dragRef.current = null;
       dropRef.current = null;
+      suppressClickRef.current = false;
       setDrag(null);
       setDropTarget(null);
       return;
@@ -194,6 +195,13 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     dropRef.current = null;
     setDrag(returningState);
     setDropTarget(null);
+    if (immediateClickReset) {
+      suppressClickRef.current = false;
+    } else {
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 40);
+    }
     window.setTimeout(() => {
       dragRef.current = null;
       setDrag(null);
@@ -249,7 +257,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       if (e.key === "Escape" && dragRef.current?.active) {
         e.preventDefault();
         e.stopPropagation();
-        cancelDragHome();
+        cancelDragHome(true);
       }
     };
 
@@ -312,9 +320,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           <button
             type="button"
             className="zan-frame-icon-btn"
-            title="Hide sidebar (⌘S)"
-            aria-label="Hide sidebar"
-            onClick={() => void shell.setSidebarCollapsed(true)}
+            title={shell.snapshot?.sidebar.collapsed ? "Show sidebar (⌘S)" : "Hide sidebar (⌘S)"}
+            aria-label={shell.snapshot?.sidebar.collapsed ? "Show sidebar" : "Hide sidebar"}
+            onClick={() => void shell.setSidebarCollapsed(!(shell.snapshot?.sidebar.collapsed ?? false))}
           >
             <span className="zan-frame-icon-face">
               <ShellIcon name="panel-left" size={16} />
@@ -434,7 +442,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               }
             >
               <span className="zan-address-host">{urlInfo.host || "Search or enter URL"}</span>
-              {shell.activeZoom !== 100 && (
+              {!shell.isNativeHost && shell.activeZoom !== 100 && (
                 <span className="zan-address-zoom-pill">{shell.activeZoom}%</span>
               )}
             </button>
