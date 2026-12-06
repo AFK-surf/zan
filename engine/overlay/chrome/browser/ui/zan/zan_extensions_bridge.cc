@@ -17,6 +17,8 @@
 #include "chrome/browser/ui/extensions/extensions_container.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/extension_action.h"
@@ -195,6 +197,25 @@ std::string ZanExtensionsBridge::TriggerAction(const std::string& id) {
   ToolbarActionViewModel* view_model = container->GetActionForId(id);
   if (!view_model) {
     return "extension_not_found";
+  }
+  // Ensure the native toolbar is visible and laid out before anchoring a
+  // real MV3 popup so ExtensionsToolbarDesktop never anchors off-screen.
+  Profile* profile = browser_->GetProfile();
+  TabStripModel* tab_strip = browser_->GetTabStripModel();
+  content::WebContents* active_wc =
+      tab_strip ? tab_strip->GetActiveWebContents() : nullptr;
+  const int tab_id = sessions::SessionTabHelper::IdForTab(active_wc).id();
+  const extensions::Extension* extension =
+      profile ? extensions::ExtensionRegistry::Get(profile)->GetExtensionById(
+                    id, extensions::ExtensionRegistry::ENABLED)
+              : nullptr;
+  extensions::ExtensionAction* action =
+      extension ? extensions::ExtensionActionManager::Get(profile)
+                      ->GetExtensionAction(*extension)
+                : nullptr;
+  if (action && action->HasPopup(tab_id) &&
+      IsTopToolbarHiddenForBrowser(browser_)) {
+    SetTopToolbarVisible(browser_, true);
   }
   // kMenuEntry: same path as clicking the entry in Chrome's Extensions menu.
   // ExtensionsToolbarDesktop pops an unpinned action out into the toolbar and

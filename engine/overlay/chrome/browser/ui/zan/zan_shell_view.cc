@@ -1,16 +1,14 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 
-#include <cstdint>
-
-#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
-
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "components/sessions/core/session_id.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -19,20 +17,12 @@
 
 namespace zan {
 
-namespace {
-
-std::string NextWindowId() {
-  // UI-thread only (views are created on the UI thread).
-  static uint64_t next_id = 0;
-  return base::StrCat({"zan-win-", base::NumberToString(++next_id)});
-}
-
-}  // namespace
-
 ZanShellView::ZanShellView(
     BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller)
-    : views::WebView(browser->GetProfile()), window_id_(NextWindowId()) {
+    : views::WebView(browser->GetProfile()),
+      browser_(browser),
+      window_id_(base::NumberToString(browser->GetSessionID().id())) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
   SetAcceleratorHandling(views::WebContentsAcceleratorHandling::kEnabled);
@@ -53,8 +43,7 @@ ZanShellView::ZanShellView(
 }
 
 ZanShellView::~ZanShellView() {
-  // The sidebar WebContents (and its tag) is destroyed by views::WebView after
-  // this body; drop its pointers to the surfaces destroyed first.
+  ClearTopToolbarStateForBrowser(browser_);
   if (content::WebContents* wc = web_contents()) {
     if (auto* tag = ZanShellWebContentsTag::FromWebContents(wc)) {
       tag->ClearNativeSurfaces();

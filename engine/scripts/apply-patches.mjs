@@ -153,4 +153,97 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "za
   return out;
 });
 
+patchFile("chrome/browser/ui/BUILD.gn", '"//chrome/browser/ui/zan:zan_hooks"', (src) =>
+  src.replace(
+    '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [',
+    '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [\n      "//chrome/browser/ui/zan:zan_hooks",'
+  )
+);
+
+patchFile("chrome/browser/ui/browser_command_controller.cc", "zan::TryHandleBrowserShortcut", (src) =>
+  src
+    .replace(
+      '#include "chrome/browser/ui/browser_command_controller.h"',
+      '#include "chrome/browser/ui/browser_command_controller.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"'
+    )
+    .replace(
+      "void BrowserCommandController::HandleCommandWithDisposition(\n    int id,\n    ui::mojom::WindowOpenDisposition disposition,\n    base::TimeTicks time_stamp) {\n  DCHECK(IsCommandEnabled(id)) << \"Invalid/disabled command \" << id;",
+      "void BrowserCommandController::HandleCommandWithDisposition(\n    int id,\n    ui::mojom::WindowOpenDisposition disposition,\n    base::TimeTicks time_stamp) {\n  DCHECK(IsCommandEnabled(id)) << \"Invalid/disabled command \" << id;\n  if (zan::TryHandleBrowserShortcut(browser_, id)) {\n    return;\n  }"
+    )
+);
+
+patchFile(
+  "chrome/browser/ui/views/frame/browser_view.cc",
+  "ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser",
+  (src) => {
+    let out = src;
+    if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+      out = out.replace(
+        '#include "chrome/browser/ui/views/frame/browser_view.h"',
+        '#include "chrome/browser/ui/views/frame/browser_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"'
+      );
+    }
+    if (out.includes("if (zan::IsTopToolbarHiddenForBrowser(browser_)) {")) {
+      return out.replace(
+        "if (zan::IsTopToolbarHiddenForBrowser(browser_)) {",
+        "if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {"
+      );
+    }
+    return out.replace(
+      "bool BrowserView::IsToolbarVisible() const {",
+      "bool BrowserView::IsToolbarVisible() const {\n  if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {\n    return false;\n  }"
+    );
+  }
+);
+
+patchFile(
+  "chrome/browser/webauthn/chrome_web_authentication_delegate.cc",
+  "ZAN_TOUCHID_KEYCHAIN_GROUP",
+  (src) =>
+    src.replace(
+      '  constexpr char kKeychainAccessGroup[] =\n      MAC_TEAM_IDENTIFIER_STRING "." MAC_BUNDLE_IDENTIFIER_STRING ".webauthn";',
+      '  constexpr char kKeychainAccessGroup[] =\n      "D9AAN3VJK8.surf.afk.zan.webauthn";  // ZAN_TOUCHID_KEYCHAIN_GROUP'
+    )
+);
+
+patchFile(
+  "chrome/browser/extensions/api/messaging/launch_context_posix.cc",
+  "ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK",
+  (src) =>
+    src
+      .replace(
+        '#include "net/base/file_stream.h"',
+        '#include "base/base_paths.h"\n#include "build/build_config.h"\n#include "net/base/file_stream.h"'
+      )
+      .replace(
+        '  if (result.empty()) {\n    error_message = "Can\'t find native messaging host " + host_name;\n  }',
+        `#if BUILDFLAG(IS_MAC)
+  // ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK
+  if (result.empty() && allow_user_level_hosts) {
+    base::FilePath home_dir;
+    if (base::PathService::Get(base::DIR_HOME, &home_dir)) {
+      base::FilePath candidate =
+          home_dir.AppendASCII("Library/Application Support/Google/Chrome/NativeMessagingHosts")
+              .Append(host_name + ".json");
+      if (base::PathExists(candidate)) {
+        result = candidate;
+      }
+    }
+  }
+  if (result.empty()) {
+    base::FilePath candidate =
+        base::FilePath("/Library/Google/Chrome/NativeMessagingHosts")
+            .Append(host_name + ".json");
+    if (base::PathExists(candidate)) {
+      result = candidate;
+    }
+  }
+#endif
+
+  if (result.empty()) {
+    error_message = "Can't find native messaging host " + host_name;
+  }`
+      )
+);
+
 console.log("All Zan overlays and hooks applied.");

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
@@ -20,11 +21,17 @@
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/zan/zan_data_bridge.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_bridge.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
+#include "chrome/browser/ui/zan/zan_page_bridge.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_tab_meta.h"
+#include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/common/chrome_constants.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
@@ -119,7 +126,15 @@ ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm,
 
 }  // namespace
 
-ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {}
+ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {
+  data_bridge_ = std::make_unique<ZanDataBridge>(base::BindRepeating(
+      [](base::WeakPtr<ZanHostHandler> self, base::ListValue list) {
+        if (self) {
+          self->EmitEvent("downloads", base::Value(std::move(list)));
+        }
+      },
+      weak_factory_.GetWeakPtr()));
+}
 
 ZanHostHandler::~ZanHostHandler() {
   StopObserving();
@@ -130,6 +145,13 @@ void ZanHostHandler::StopObserving() {
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
+  }
+  if (data_bridge_) {
+    data_bridge_->StopObservingDownloads();
+  }
+  if (shortcut_token_ != 0 && tag_ && tag_->browser()) {
+    UnregisterShortcutHandler(tag_->browser(), shortcut_token_);
+    shortcut_token_ = 0;
   }
   peek_state_subscription_ = {};
   overlay_request_subscription_ = {};
@@ -174,14 +196,28 @@ void ZanHostHandler::RegisterMessages() {
 void ZanHostHandler::OnJavascriptAllowed() {
   StopObserving();
   if (tag_ && tag_->browser()) {
-    observed_model_ = tag_->browser()->GetTabStripModel();
+    BrowserWindowInterface* browser = tag_->browser();
+    observed_model_ = browser->GetTabStripModel();
     if (observed_model_) {
       observed_model_->AddObserver(this);
     }
     extensions_ = std::make_unique<ZanExtensionsBridge>(
-        tag_->browser(),
+        browser,
         base::BindRepeating(&ZanHostHandler::PushExtensions,
                             weak_factory_.GetWeakPtr()));
+    if (tag_->surface() == ZanShellSurface::kSidebar) {
+      if (data_bridge_) {
+        data_bridge_->StartObservingDownloads(browser->GetProfile());
+      }
+      shortcut_token_ = RegisterShortcutHandler(
+          browser,
+          base::BindRepeating(
+              [](base::WeakPtr<ZanHostHandler> self,
+                 const std::string& action) {
+                return self ? self->HandleBrowserShortcut(action) : false;
+              },
+              weak_factory_.GetWeakPtr()));
+    }
   }
   SubscribeToNativeSurfaces();
 }
@@ -240,6 +276,56 @@ void ZanHostHandler::Reject(int request_id, const std::string& message) {
                          base::Value(false), base::Value(message));
 }
 
+void ZanHostHandler::EmitEvent(const std::string& type, base::Value payload) {
+  if (!tag_ || !IsJavascriptAllowed()) {
+    return;
+  }
+  CallJavascriptFunction("window.__zanEmit", base::Value(type), payload);
+}
+
+bool ZanHostHandler::HandleBrowserShortcut(const std::string& action) {
+  if (!tag_ || !tag_->browser() || !IsJavascriptAllowed()) {
+    return false;
+  }
+  if (action == "toggle_sidebar") {
+    if (auto* ctrl = tag_->state_controller()) {
+      ctrl->RequestCollapse(!ctrl->IsCollapsed());
+      base::DictValue payload;
+      payload.Set("action", action);
+      EmitEvent("shortcut", base::Value(std::move(payload)));
+      return true;
+    }
+    return false;
+  }
+  ZanOverlayWidget* overlay = tag_->overlay();
+  if (!overlay) {
+    return false;
+  }
+  if (action == "focus_location") {
+    std::string initial;
+    if (TabStripModel* model = tag_->browser()->GetTabStripModel()) {
+      if (content::WebContents* wc = model->GetActiveWebContents()) {
+        const GURL& url = wc->GetLastCommittedURL();
+        if (url.is_valid() && url.spec() != "about:blank" &&
+            url.spec() != "chrome://newtab/") {
+          initial = url.spec();
+        }
+      }
+    }
+    return overlay->ShowFromHost("navigate", "all", initial);
+  }
+  if (action == "command_palette") {
+    return overlay->ShowFromHost("command", "all");
+  }
+  if (action == "new_tab") {
+    return overlay->ShowFromHost("newTab", "all");
+  }
+  if (action == "search_tabs") {
+    return overlay->ShowFromHost("command", "tabs");
+  }
+  return false;
+}
+
 std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
   if (!tag_ || !tag_->browser()) {
     return std::nullopt;
@@ -254,12 +340,47 @@ std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
   return std::nullopt;
 }
 
+content::WebContents* ZanHostHandler::ResolveTargetWebContents(
+    const base::DictValue& params) const {
+  if (!tag_ || !tag_->browser()) {
+    return nullptr;
+  }
+  TabStripModel* model = tag_->browser()->GetTabStripModel();
+  if (!model) {
+    return nullptr;
+  }
+  int idx = model->active_index();
+  std::optional<int> id = params.FindInt("tabId");
+  if (!id) {
+    id = params.FindInt("id");
+  }
+  if (id) {
+    auto found = FindTabIndexById(*id);
+    if (!found) {
+      return nullptr;
+    }
+    idx = *found;
+  }
+  return (idx >= 0 && idx < model->count()) ? model->GetWebContentsAt(idx)
+                                            : nullptr;
+}
+
 base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue snap;
   snap.Set("revision", static_cast<int>(++revision_));
-  Profile* current_profile =
-      tag_ && tag_->browser() ? tag_->browser()->GetProfile() : nullptr;
+  BrowserWindowInterface* browser = tag_ ? tag_->browser() : nullptr;
+  Profile* current_profile = browser ? browser->GetProfile() : nullptr;
   snap.Set("profile", SerializeCurrentProfile(current_profile));
+
+  base::DictValue win_info;
+  win_info.Set("id", browser ? base::NumberToString(browser->GetSessionID().id())
+                             : std::string());
+  BrowserView* bv =
+      browser ? BrowserView::GetBrowserViewForBrowser(browser) : nullptr;
+  win_info.Set("topToolbarVisible",
+               bv ? bv->IsToolbarVisible()
+                  : !IsTopToolbarHiddenForBrowser(browser));
+  snap.Set("window", std::move(win_info));
 
   base::DictValue sidebar;
   if (tag_ && tag_->state_controller()) {
@@ -304,6 +425,7 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
       } else {
         entry.Set("splitId", base::Value());
       }
+      PopulateTabMeta(wc, entry);
       tabs_list.Append(std::move(entry));
     }
   }
@@ -366,7 +488,14 @@ bool ZanHostHandler::HandleExtensionsInvoke(int request_id,
       Reject(request_id, "user_gesture_required");
       return true;
     }
+    const bool toolbar_was_hidden =
+        tag_ && tag_->browser() &&
+        IsTopToolbarHiddenForBrowser(tag_->browser());
     error = extensions_->TriggerAction(*id);
+    if (error.empty() && toolbar_was_hidden && tag_ && tag_->browser() &&
+        !IsTopToolbarHiddenForBrowser(tag_->browser())) {
+      PushSnapshot();
+    }
   } else {
     auto pinned = params.FindBool("pinned");
     if (!pinned) {
@@ -413,7 +542,8 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     base::ListValue caps;
     for (const char* cap :
          {"tabs", "split", "pin", "navigate", "commands", "sidebar", "reload",
-          "profiles", "extensions"}) {
+          "profiles", "extensions", "tabMeta", "shortcuts", "browserData",
+          "pagePrimitives", "windowControls"}) {
       caps.Append(cap);
     }
     if (tag_->overlay()) {
@@ -452,6 +582,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     if (url && !url->empty()) {
       chrome::AddTabAt(browser, ResolveNavigationUrl(*url), -1, true);
     } else {
+      ScopedBypassShortcutIntercept bypass;
       chrome::ExecuteCommand(browser, IDC_NEW_TAB);
     }
     Resolve(request_id, base::Value(true));
@@ -561,6 +692,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       Reject(request_id, "command_not_allowed");
       return;
     }
+    ScopedBypassShortcutIntercept bypass;
     chrome::ExecuteCommand(browser, idc);
     Resolve(request_id, base::Value(true));
     return;
@@ -792,7 +924,327 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     return;
   }
 
+  if (HandlePrimitivesInvoke(request_id, method, params)) {
+    return;
+  }
+
   Reject(request_id, "unknown_method:" + method);
+}
+
+bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
+                                            const std::string& method,
+                                            const base::DictValue& params) {
+  BrowserWindowInterface* browser = tag_->browser();
+  TabStripModel* model = browser->GetTabStripModel();
+  Profile* profile = browser->GetProfile();
+
+  if (method == "setTabMuted") {
+    auto muted = params.FindBool("muted");
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!muted || !wc) {
+      Reject(request_id, "invalid_mute_args");
+      return true;
+    }
+    SetTabMuted(wc, *muted);
+    PushSnapshot();
+    Resolve(request_id, base::Value(true));
+    return true;
+  }
+
+  if (method == "setTabZoom") {
+    auto percent = params.FindInt("percent");
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!percent || !wc) {
+      Reject(request_id, "invalid_zoom_args");
+      return true;
+    }
+    bool ok = SetTabZoom(wc, *percent);
+    PushSnapshot();
+    Resolve(request_id, base::Value(ok));
+    return true;
+  }
+
+  if (method == "duplicateTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(*id)
+                  : std::optional<int>(model->active_index());
+    if (!idx || *idx < 0 || *idx >= model->count()) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    Resolve(request_id, base::Value(DuplicateTabAtIndex(browser, *idx)));
+    return true;
+  }
+
+  if (method == "discardTab") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    bool ok = DiscardTabContents(wc);
+    PushSnapshot();
+    Resolve(request_id, base::Value(ok));
+    return true;
+  }
+
+  if (method == "queryHistory") {
+    const std::string* q = params.FindString("query");
+    int limit = params.FindInt("limit").value_or(50);
+    data_bridge_->QueryHistory(
+        profile, q ? *q : std::string(), limit,
+        base::BindOnce(
+            [](base::WeakPtr<ZanHostHandler> self, int req_id,
+               base::ListValue rows) {
+              if (self) {
+                self->Resolve(req_id, base::Value(std::move(rows)));
+              }
+            },
+            weak_factory_.GetWeakPtr(), request_id));
+    return true;
+  }
+
+  if (method == "listBookmarks") {
+    Resolve(request_id, base::Value(data_bridge_->ListBookmarks(profile)));
+    return true;
+  }
+
+  if (method == "toggleBookmark") {
+    const std::string* url = params.FindString("url");
+    if (!url || url->empty()) {
+      Reject(request_id, "missing_url");
+      return true;
+    }
+    const std::string* title = params.FindString("title");
+    const std::string* folder = params.FindString("folder");
+    Resolve(request_id,
+            base::Value(data_bridge_->ToggleBookmark(
+                profile, *url, title ? *title : std::string(),
+                folder ? *folder : std::string())));
+    return true;
+  }
+
+  if (method == "removeBookmark") {
+    const std::string* id = params.FindString("id");
+    if (!id || id->empty()) {
+      Reject(request_id, "missing_bookmark_id");
+      return true;
+    }
+    Resolve(request_id, base::Value(data_bridge_->RemoveBookmark(profile, *id)));
+    return true;
+  }
+
+  if (method == "listDownloads") {
+    Resolve(request_id, base::Value(data_bridge_->ListDownloads(profile)));
+    return true;
+  }
+
+  if (method == "openDownload") {
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
+    auto id = params.FindInt("id");
+    if (!id || *id < 0) {
+      Reject(request_id, "invalid_download_id");
+      return true;
+    }
+    Resolve(request_id, base::Value(data_bridge_->OpenDownload(
+                            profile, static_cast<uint32_t>(*id))));
+    return true;
+  }
+
+  if (method == "showDownloadInFolder") {
+    auto id = params.FindInt("id");
+    if (!id || *id < 0) {
+      Reject(request_id, "invalid_download_id");
+      return true;
+    }
+    Resolve(request_id, base::Value(data_bridge_->ShowDownloadInFolder(
+                            profile, static_cast<uint32_t>(*id))));
+    return true;
+  }
+
+  if (method == "cancelDownload") {
+    auto id = params.FindInt("id");
+    if (!id || *id < 0) {
+      Reject(request_id, "invalid_download_id");
+      return true;
+    }
+    Resolve(request_id, base::Value(data_bridge_->CancelDownload(
+                            profile, static_cast<uint32_t>(*id))));
+    return true;
+  }
+
+  if (method == "listRecentlyClosed") {
+    int limit = params.FindInt("limit").value_or(25);
+    Resolve(request_id,
+            base::Value(data_bridge_->ListRecentlyClosed(profile, limit)));
+    return true;
+  }
+
+  if (method == "restoreClosedTab") {
+    auto session_id = params.FindInt("sessionId");
+    if (!session_id) {
+      Reject(request_id, "missing_session_id");
+      return true;
+    }
+    Resolve(request_id,
+            base::Value(data_bridge_->RestoreClosedTab(browser, *session_id)));
+    return true;
+  }
+
+  auto make_page_cb = [this, request_id]() -> PageResultCallback {
+    return base::BindOnce(
+        [](base::WeakPtr<ZanHostHandler> self, int req_id, bool ok,
+           base::Value val) {
+          if (!self) {
+            return;
+          }
+          if (ok) {
+            self->Resolve(req_id, std::move(val));
+          } else {
+            self->Reject(req_id,
+                         val.is_string() ? val.GetString() : "page_error");
+          }
+        },
+        weak_factory_.GetWeakPtr(), request_id);
+  };
+
+  if (method == "injectStyle") {
+    const std::string* css = params.FindString("css");
+    const std::string* key = params.FindString("key");
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!css || !key || key->empty() || !wc) {
+      Reject(request_id, "invalid_style_args");
+      return true;
+    }
+    InjectStyle(wc, *css, *key, make_page_cb());
+    return true;
+  }
+
+  if (method == "removeStyle") {
+    const std::string* key = params.FindString("key");
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!key || key->empty() || !wc) {
+      Reject(request_id, "invalid_style_args");
+      return true;
+    }
+    RemoveStyle(wc, *key, make_page_cb());
+    return true;
+  }
+
+  if (method == "extractReadableText") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    ExtractReadableText(wc, make_page_cb());
+    return true;
+  }
+
+  if (method == "captureVisibleTab") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    if (wc != model->GetActiveWebContents()) {
+      Reject(request_id, "tab_not_active");
+      return true;
+    }
+    CaptureVisibleTab(profile, wc, make_page_cb());
+    return true;
+  }
+
+  if (method == "setTopToolbarVisible") {
+    auto visible = params.FindBool("visible");
+    if (!visible) {
+      Reject(request_id, "missing_visible");
+      return true;
+    }
+    bool ok = SetTopToolbarVisible(browser, *visible);
+    PushSnapshot();
+    Resolve(request_id, base::Value(ok));
+    return true;
+  }
+
+  if (method == "setWindowThemeColor") {
+    const std::string* rgb = params.FindString("rgbHex");
+    bool ok = SetWindowThemeColor(profile, rgb ? *rgb : std::string());
+    Resolve(request_id, base::Value(ok));
+    return true;
+  }
+
+  if (method == "getSiteSecurityInfo") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    Resolve(request_id, base::Value(GetSiteSecurityInfo(wc)));
+    return true;
+  }
+
+  if (method == "openPageInfo") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    Resolve(request_id, base::Value(OpenPageInfo(browser, wc)));
+    return true;
+  }
+
+  if (method == "openLittleArc") {
+    const std::string* url = params.FindString("url");
+    Resolve(request_id,
+            base::Value(OpenLittleArc(profile, url ? *url : std::string())));
+    return true;
+  }
+
+  if (method == "promoteWindowToMain") {
+    const std::string* src_id = params.FindString("sourceWindowId");
+    Resolve(request_id,
+            base::Value(PromoteWindowToMain(
+                browser, src_id ? *src_id : std::string())));
+    return true;
+  }
+
+  if (method == "newWindow") {
+    const std::string* prof_id = params.FindString("profileId");
+    OpenNewWindow(
+        profile, prof_id ? *prof_id : std::string(),
+        base::BindOnce(
+            [](base::WeakPtr<ZanHostHandler> self, int req_id, bool ok) {
+              if (self) {
+                self->Resolve(req_id, base::Value(ok));
+              }
+            },
+            weak_factory_.GetWeakPtr(), request_id));
+    return true;
+  }
+
+  if (method == "listWindows") {
+    Resolve(request_id, base::Value(ListWindows(browser)));
+    return true;
+  }
+
+  if (method == "moveTabToWindow") {
+    auto tab_id = params.FindInt("tabId");
+    const std::string* target_id = params.FindString("targetWindowId");
+    if (!tab_id || !target_id || target_id->empty()) {
+      Reject(request_id, "invalid_move_window_args");
+      return true;
+    }
+    Resolve(request_id,
+            base::Value(MoveTabToWindow(browser, *tab_id, *target_id)));
+    return true;
+  }
+
+  return false;
 }
 
 }  // namespace zan
