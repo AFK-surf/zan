@@ -5,7 +5,6 @@ import type {
   ZanOverlayRequest,
   ZanProfileInfo,
   ZanSnapshot,
-  ZanSpaceHandoff,
   ZanTab,
 } from "../../host-api";
 import { resolveNavigationInput, shellUrlParts } from "./theme";
@@ -147,7 +146,6 @@ function createMockZanBridge(): ZanBridge {
   };
   const listeners = new Set<(snap: ZanSnapshot) => void>();
   const overlayListeners = new Set<(req: ZanOverlayRequest | null) => void>();
-  const handoffListeners = new Set<(space: ZanSpaceHandoff) => void>();
   const anyListeners = new Set<(ev: { type: string; payload: unknown }) => void>();
 
   const getCurrentProfile = (): ZanProfileInfo => {
@@ -196,11 +194,10 @@ function createMockZanBridge(): ZanBridge {
       return true as T;
     },
     on(
-      event: "snapshot" | "overlay" | "profileSpaceHandoff" | "*",
+      event: "snapshot" | "overlay" | "*",
       listener:
         | ((snap: ZanSnapshot) => void)
         | ((req: ZanOverlayRequest | null) => void)
-        | ((space: ZanSpaceHandoff) => void)
         | ((ev: { type: string; payload: unknown }) => void),
     ): () => void {
       if (event === "snapshot") {
@@ -212,11 +209,6 @@ function createMockZanBridge(): ZanBridge {
         const fn = listener as (req: ZanOverlayRequest | null) => void;
         overlayListeners.add(fn);
         return () => overlayListeners.delete(fn);
-      }
-      if (event === "profileSpaceHandoff") {
-        const fn = listener as (space: ZanSpaceHandoff) => void;
-        handoffListeners.add(fn);
-        return () => handoffListeners.delete(fn);
       }
       const fn = listener as (ev: { type: string; payload: unknown }) => void;
       anyListeners.add(fn);
@@ -404,14 +396,11 @@ function createMockZanBridge(): ZanBridge {
       emit();
       return true;
     },
-    async switchProfile(id: string, space?: ZanSpaceHandoff): Promise<boolean> {
+    async switchProfile(id: string): Promise<boolean> {
       if (!profiles.some((p) => p.id === id)) return false;
       activeProfileId = id;
       profiles = profiles.map((p) => ({ ...p, active: p.id === id }));
       emit();
-      if (space) {
-        for (const fn of handoffListeners) fn(space);
-      }
       return true;
     },
   };
@@ -429,11 +418,10 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
     getSnapshot: () => raw.getSnapshot(),
     invoke: <T = unknown>(method: string, params?: Record<string, unknown>) => raw.invoke<T>(method, params),
     on: ((
-      event: "snapshot" | "overlay" | "profileSpaceHandoff" | "*",
+      event: "snapshot" | "overlay" | "*",
       listener:
         | ((snap: ZanSnapshot) => void)
         | ((req: ZanOverlayRequest | null) => void)
-        | ((space: ZanSpaceHandoff) => void)
         | ((ev: { type: string; payload: unknown }) => void),
     ) => raw.on(event as "*", listener as (ev: { type: string; payload: unknown }) => void)) as ZanAPI["on"],
     activateTab: (id: number) => raw.activateTab(id),
@@ -464,10 +452,10 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
       typeof raw.renameProfile === "function"
         ? raw.renameProfile(id, name)
         : raw.invoke<boolean>("renameProfile", { id, name }),
-    switchProfile: (id: string, space?: ZanSpaceHandoff) =>
+    switchProfile: (id: string) =>
       typeof raw.switchProfile === "function"
-        ? raw.switchProfile(id, space)
-        : raw.invoke<boolean>("switchProfile", space ? { id, space } : { id }),
+        ? raw.switchProfile(id)
+        : raw.invoke<boolean>("switchProfile", { id }),
   };
 }
 

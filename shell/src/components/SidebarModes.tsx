@@ -28,9 +28,6 @@ function fileIcon(ext: string): string {
 
 export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
   const [name, setName] = useState("");
-  const [selectedProfileId, setSelectedProfileId] = useState(shell.activeProfile.id || "Default");
-  const [addingProfile, setAddingProfile] = useState(false);
-  const [newProfileName, setNewProfileName] = useState("");
   const [themeOpen, setThemeOpen] = useState(false);
   const draft = shell.draftSpaceTheme || shell.effectiveTheme;
   const frontAccent = draft.points[0]?.hex || "#007AFF";
@@ -41,7 +38,7 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
         className="zan-create-space"
         onSubmit={(e) => {
           e.preventDefault();
-          if (name.trim()) shell.finishCreateSpace(name, draft, selectedProfileId);
+          if (name.trim()) shell.finishCreateSpace(name, draft);
         }}
       >
         {/* 3 fanned tab cards previewing the new Space color */}
@@ -75,62 +72,6 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
           placeholder="Name this Space"
           aria-label="Space name"
         />
-
-        <div className="zan-profile-section" style={{ width: "100%", paddingTop: 0, borderTop: 0 }}>
-          <div className="zan-profile-section-head">
-            <span className="zan-profile-section-label">Profile</span>
-            {shell.hasProfileHost && !addingProfile && (
-              <button type="button" className="zan-profile-add-btn" onClick={() => setAddingProfile(true)}>
-                + New
-              </button>
-            )}
-          </div>
-          {shell.hasProfileHost && addingProfile ? (
-            <div className="zan-profile-create-row">
-              <input
-                className="zan-field"
-                value={newProfileName}
-                placeholder="New profile name"
-                aria-label="New profile name"
-                onChange={(e) => setNewProfileName(e.target.value)}
-              />
-              <button
-                type="button"
-                className="zan-btn-secondary"
-                style={{ width: "auto", height: 32, padding: "0 10px" }}
-                disabled={!newProfileName.trim()}
-                onClick={() => {
-                  if (!newProfileName.trim()) return;
-                  void shell.createProfile(newProfileName.trim()).then((created) => {
-                    if (created) setSelectedProfileId(created.id);
-                    setNewProfileName("");
-                    setAddingProfile(false);
-                  });
-                }}
-              >
-                Add
-              </button>
-            </div>
-          ) : (
-            <select
-              className="zan-profile-select"
-              aria-label="Profile for new Space"
-              disabled={!shell.hasProfileHost}
-              value={shell.hasProfileHost ? selectedProfileId : shell.activeProfile.id || "Default"}
-              onChange={(e) => setSelectedProfileId(e.target.value)}
-            >
-              {shell.profiles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                  {p.isDefault ? " (Default)" : ""}
-                </option>
-              ))}
-            </select>
-          )}
-          {!shell.hasProfileHost && (
-            <span className="zan-profile-hint">Multi-profile requires engine v0.3+.</span>
-          )}
-        </div>
 
         <button
           type="button"
@@ -297,7 +238,6 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
               spaces.map((sp) => {
                 const count = shell.tabs.filter((t) => t.spaceId === sp.id).length;
                 const isActive = sp.id === shell.activeSpace?.id;
-                const prof = shell.profiles.find((p) => p.id === (sp.profileId || "Default"));
                 return (
                   <div key={sp.id} className="zan-library-card">
                     <div className="zan-library-card-row">
@@ -315,7 +255,7 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                         <span className="zan-library-name">{sp.name}{isActive ? " (Active)" : ""}</span>
                         <span className="zan-library-sub">
                           {count} {count === 1 ? "tab" : "tabs"}
-                          {prof ? ` · ${prof.name}` : ""}
+                          {` · ${shell.activeProfile.name}`}
                         </span>
                       </button>
                       <button

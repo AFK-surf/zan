@@ -1,13 +1,10 @@
 #include "chrome/browser/ui/zan/zan_host_handler.h"
 
-#include <algorithm>
-#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "base/functional/bind.h"
-#include "base/no_destructor.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
@@ -116,29 +113,11 @@ ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm,
   return nullptr;
 }
 
-std::map<BrowserWindowInterface*, base::DictValue>& PendingSpaceHandoffs() {
-  static base::NoDestructor<std::map<BrowserWindowInterface*, base::DictValue>>
-      map;
-  return *map;
-}
-
-std::vector<ZanHostHandler*>& ActiveHandlers() {
-  static base::NoDestructor<std::vector<ZanHostHandler*>> handlers;
-  return *handlers;
-}
-
 }  // namespace
 
-ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {
-  ActiveHandlers().push_back(this);
-}
+ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {}
 
 ZanHostHandler::~ZanHostHandler() {
-  if (tag_ && tag_->browser()) {
-    PendingSpaceHandoffs().erase(tag_->browser());
-  }
-  auto& list = ActiveHandlers();
-  list.erase(std::remove(list.begin(), list.end(), this), list.end());
   StopObserving();
 }
 
@@ -229,18 +208,9 @@ std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
 base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue snap;
   snap.Set("revision", static_cast<int>(++revision_));
-  BrowserWindowInterface* current_browser = tag_ ? tag_->browser() : nullptr;
   Profile* current_profile =
-      current_browser ? current_browser->GetProfile() : nullptr;
+      tag_ && tag_->browser() ? tag_->browser()->GetProfile() : nullptr;
   snap.Set("profile", SerializeCurrentProfile(current_profile));
-  if (current_browser) {
-    auto& pending = PendingSpaceHandoffs();
-    auto it = pending.find(current_browser);
-    if (it != pending.end()) {
-      snap.Set("pendingSpaceHandoff", std::move(it->second));
-      pending.erase(it);
-    }
-  }
 
   base::DictValue sidebar;
   if (tag_ && tag_->state_controller()) {
@@ -584,48 +554,17 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       Reject(request_id, "profile_not_found");
       return;
     }
-    const base::FilePath target_path = entry->GetPath();
-    std::optional<base::DictValue> handoff_copy;
-    if (const base::DictValue* handoff_space = params.FindDict("space")) {
-      handoff_copy = handoff_space->Clone();
-    }
     profiles::SwitchToProfile(
-        target_path, /*always_create=*/false,
+        entry->GetPath(), /*always_create=*/false,
         base::BindOnce(
             [](base::WeakPtr<ZanHostHandler> self, int req_id,
-               std::optional<base::DictValue> handoff,
                BrowserWindowInterface* switched) {
-              if (!switched) {
-                if (self) {
-                  self->Resolve(req_id, base::Value(false));
-                }
+              if (!self) {
                 return;
               }
-              // Target strictly the exact activated BrowserWindowInterface* (never a background window
-              // of the same Profile). If its ZanShellView is already live, emit immediately; otherwise
-              // store under the exact BrowserWindowInterface* for its first BuildSnapshot().
-              if (handoff.has_value()) {
-                bool delivered = false;
-                for (ZanHostHandler* handler : ActiveHandlers()) {
-                  if (handler && handler->IsJavascriptAllowed() &&
-                      handler->tag_ && handler->tag_->browser() == switched) {
-                    handler->CallJavascriptFunction(
-                        "window.__zanEmit",
-                        base::Value("profileSpaceHandoff"),
-                        base::Value(std::move(*handoff)));
-                    delivered = true;
-                    break;
-                  }
-                }
-                if (!delivered) {
-                  PendingSpaceHandoffs()[switched] = std::move(*handoff);
-                }
-              }
-              if (self) {
-                self->Resolve(req_id, base::Value(true));
-              }
+              self->Resolve(req_id, base::Value(switched != nullptr));
             },
-            weak_factory_.GetWeakPtr(), request_id, std::move(handoff_copy)));
+            weak_factory_.GetWeakPtr(), request_id));
     return;
   }
 

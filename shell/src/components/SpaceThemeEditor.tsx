@@ -15,9 +15,9 @@ interface SpaceThemeEditorProps {
   spaceName?: string;
   onRename?: (name: string) => void;
   profiles?: ZanProfileInfo[];
-  profileId?: string;
+  activeProfileId?: string;
   hasProfileHost?: boolean;
-  onSelectProfile?: (profileId: string) => void;
+  onSwitchProfile?: (profileId: string) => void;
   onCreateProfile?: (name: string) => Promise<ZanProfileInfo | null>;
   onPreview: (theme: SpaceTheme) => void;
   onCommit: (theme: SpaceTheme) => void;
@@ -32,9 +32,9 @@ export function SpaceThemeEditor({
   spaceName,
   onRename,
   profiles,
-  profileId,
+  activeProfileId,
   hasProfileHost,
-  onSelectProfile,
+  onSwitchProfile,
   onCreateProfile,
   onPreview,
   onCommit,
@@ -443,10 +443,10 @@ export function SpaceThemeEditor({
         </div>
       </div>
 
-      {!embedded && profiles && profiles.length > 0 && onSelectProfile && (
+      {!embedded && profiles && profiles.length > 0 && onSwitchProfile && (
         <div className="zan-profile-section">
           <div className="zan-profile-section-head">
-            <span className="zan-profile-section-label">Profile</span>
+            <span className="zan-profile-section-label">Window Profile</span>
             {hasProfileHost && onCreateProfile && !addingProfile && (
               <button
                 type="button"
@@ -470,7 +470,7 @@ export function SpaceThemeEditor({
                   if (e.key === "Enter" && newProfileName.trim()) {
                     e.preventDefault();
                     void onCreateProfile(newProfileName.trim()).then((created) => {
-                      if (created) onSelectProfile(created.id);
+                      if (created) onSwitchProfile(created.id);
                       setNewProfileName("");
                       setAddingProfile(false);
                     });
@@ -488,7 +488,7 @@ export function SpaceThemeEditor({
                 onClick={() => {
                   if (!newProfileName.trim()) return;
                   void onCreateProfile(newProfileName.trim()).then((created) => {
-                    if (created) onSelectProfile(created.id);
+                    if (created) onSwitchProfile(created.id);
                     setNewProfileName("");
                     setAddingProfile(false);
                   });
@@ -500,10 +500,10 @@ export function SpaceThemeEditor({
           ) : (
             <select
               className="zan-profile-select"
-              aria-label="Space profile"
+              aria-label="Switch window profile"
               disabled={!hasProfileHost}
-              value={hasProfileHost ? profileId || "Default" : profiles[0]?.id || "Default"}
-              onChange={(e) => onSelectProfile(e.target.value)}
+              value={hasProfileHost ? activeProfileId || "Default" : profiles[0]?.id || "Default"}
+              onChange={(e) => onSwitchProfile(e.target.value)}
             >
               {profiles.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -515,8 +515,8 @@ export function SpaceThemeEditor({
           )}
           <span className="zan-profile-hint">
             {hasProfileHost
-              ? "Separate cookies, logins, and extensions per Profile."
-              : "Multi-profile Spaces require engine v0.3+ (current host runs a single Profile)."}
+              ? "Each Profile runs in its own window with isolated cookies, logins, Spaces, and extensions."
+              : "Multi-profile requires engine v0.3+ (current host runs a single Profile)."}
           </span>
         </div>
       )}

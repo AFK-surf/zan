@@ -7,7 +7,6 @@ import type {
   ZanProfileInfo,
   ZanSidebarState,
   ZanSnapshot,
-  ZanSpaceHandoff,
   ZanTab,
 } from "../../host-api";
 
@@ -20,7 +19,6 @@ export type {
   ZanProfileInfo,
   ZanSidebarState,
   ZanSnapshot,
-  ZanSpaceHandoff,
   ZanTab,
 };
 
@@ -49,8 +47,6 @@ export interface SpaceItem {
   id: string;
   name: string;
   theme: SpaceTheme;
-  /** Bound Chromium Profile ID ("Default", "Profile 1", etc.). */
-  profileId?: string;
 }
 
 export interface FolderItem {

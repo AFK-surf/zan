@@ -83,7 +83,7 @@ constexpr char kHostApiJs[] = R"JS(
     listProfiles: () => invoke('listProfiles'),
     createProfile: (name) => invoke('createProfile', { name }),
     renameProfile: (id, name) => invoke('renameProfile', { id, name }),
-    switchProfile: (id, space) => invoke('switchProfile', space ? { id, space } : { id }),
+    switchProfile: (id) => invoke('switchProfile', { id }),
   });
 })();
 )JS";

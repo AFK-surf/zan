@@ -24,7 +24,6 @@ import type {
   ZanOverlayRequest,
   ZanProfileInfo,
   ZanSnapshot,
-  ZanSpaceHandoff,
   ZanTab,
 } from "./types";
 import { getZanBridge, type ZanBridge } from "./bridge";
@@ -270,14 +269,9 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
   const aurora = SPACE_THEME_PRESETS.find((p) => p.key === "aurora")?.theme || spaceThemeFromAccent("#AF52DE");
 
   const spaces: SpaceItem[] = [
-    { id: "work", name: "Work", theme: { ...sunset, intensity: 0.32 }, profileId: "Default" },
-    {
-      id: "life",
-      name: "Life",
-      theme: { ...mint, intensity: 0.34 },
-      profileId: isNativeHost ? "Default" : "Profile 1",
-    },
-    { id: "lab", name: "Lab", theme: { ...aurora, intensity: 0.38 }, profileId: "Default" },
+    { id: "work", name: "Work", theme: { ...sunset, intensity: 0.32 } },
+    { id: "life", name: "Life", theme: { ...mint, intensity: 0.34 } },
+    { id: "lab", name: "Lab", theme: { ...aurora, intensity: 0.38 } },
   ];
 
   // Real Chromium profiles start clean without fake demo history, downloads, or archived tabs.
@@ -687,66 +681,24 @@ export function useZanShell() {
   const pendingCollapseRef = useRef<{ target: boolean; seq: number } | null>(null);
   const collapseTimersRef = useRef<number[]>([]);
 
-  const applyIncomingSpaceHandoff = useCallback(
-    (handoff?: ZanSpaceHandoff) => {
-      if (!handoff || !handoff.id || !handoff.name) return;
-      const incomingTheme: SpaceTheme =
-        handoff.theme && typeof handoff.theme === "object" && Array.isArray((handoff.theme as SpaceTheme).points)
-          ? (handoff.theme as SpaceTheme)
-          : createSpaceDefaultTheme(rawData.spaces.length);
-      let resolvedSpaceId = handoff.id;
-      setData((prev) => {
-        const existing = prev.spaces.find((s) => s.id === handoff.id);
-        // Never overwrite an unrelated built-in default Space (e.g. target profile's own "work")
-        // when another profile hands off a Space with the same default ID.
-        if (existing && (existing.id === "work" || existing.id === "life" || existing.id === "lab") && existing.name !== handoff.name) {
-          resolvedSpaceId = `${handoff.id}-imported-${Date.now()}`;
-          return {
-            ...prev,
-            spaces: [
-              ...prev.spaces,
-              { id: resolvedSpaceId, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId },
-            ],
-          };
-        }
-        const nextSpaces = existing
-          ? prev.spaces.map((s) =>
-              s.id === handoff.id ? { ...s, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId } : s,
-            )
-          : [...prev.spaces, { id: handoff.id, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId }];
-        return { ...prev, spaces: nextSpaces };
-      });
-      saveSessionActiveSpaceId(resolvedSpaceId);
-      setWindowSpaceId(resolvedSpaceId);
-      setSidebarMode("tabs");
-    },
-    [rawData.spaces.length, setData],
-  );
-
-  const applyHostSnapshot = useCallback(
-    (incoming: ZanSnapshot) => {
-      if (incoming.pendingSpaceHandoff) {
-        applyIncomingSpaceHandoff(incoming.pendingSpaceHandoff);
-      }
-      const pending = pendingCollapseRef.current;
-      if (pending) {
-        if (incoming.sidebar.collapsed === pending.target) {
-          pendingCollapseRef.current = null;
-          for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
-          collapseTimersRef.current = [];
-          setSnapshot(incoming);
-          return;
-        }
-        setSnapshot({
-          ...incoming,
-          sidebar: { ...incoming.sidebar, collapsed: pending.target },
-        });
+  const applyHostSnapshot = useCallback((incoming: ZanSnapshot) => {
+    const pending = pendingCollapseRef.current;
+    if (pending) {
+      if (incoming.sidebar.collapsed === pending.target) {
+        pendingCollapseRef.current = null;
+        for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
+        collapseTimersRef.current = [];
+        setSnapshot(incoming);
         return;
       }
-      setSnapshot(incoming);
-    },
-    [applyIncomingSpaceHandoff],
-  );
+      setSnapshot({
+        ...incoming,
+        sidebar: { ...incoming.sidebar, collapsed: pending.target },
+      });
+      return;
+    }
+    setSnapshot(incoming);
+  }, []);
 
   // Connect to Zan host (real Chromium or Mock)
   useEffect(() => {
@@ -754,10 +706,6 @@ export function useZanShell() {
     const unsubSnap = bridge.on("snapshot", (snap) => {
       if (!alive) return;
       applyHostSnapshot(snap);
-    });
-    const unsubHandoff = bridge.on("profileSpaceHandoff", (space) => {
-      if (!alive) return;
-      applyIncomingSpaceHandoff(space);
     });
     const unsubOverlay = bridge.on("overlay", (req) => {
       if (!alive) return;
@@ -804,12 +752,11 @@ export function useZanShell() {
     return () => {
       alive = false;
       unsubSnap();
-      unsubHandoff();
       unsubOverlay();
       for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
       collapseTimersRef.current = [];
     };
-  }, [bridge, applyHostSnapshot, applyIncomingSpaceHandoff]);
+  }, [bridge, applyHostSnapshot]);
 
   const showToast = useCallback((next: Omit<ToastState, "id">) => {
     setToast({ ...next, id: Date.now() });
@@ -859,11 +806,11 @@ export function useZanShell() {
   );
 
   const switchProfile = useCallback(
-    async (profileId: string, space?: ZanSpaceHandoff): Promise<boolean> => {
+    async (profileId: string): Promise<boolean> => {
       if (!profileId || profileId === activeProfile.id) return true;
       if (!hasProfileHost || typeof bridge.switchProfile !== "function") return false;
       try {
-        const ok = await bridge.switchProfile(profileId, space);
+        const ok = await bridge.switchProfile(profileId);
         if (ok) {
           await refreshProfiles();
           return true;
@@ -1394,34 +1341,11 @@ export function useZanShell() {
         });
         return;
       }
-      const targetSpace = rawData.spaces.find((s) => s.id === spaceId);
-      const targetProfileId = targetSpace?.profileId || activeProfile.id || "Default";
-      if (hasProfileHost && targetProfileId !== activeProfile.id) {
-        const isBuiltin = targetSpace && (targetSpace.id === "work" || targetSpace.id === "life" || targetSpace.id === "lab");
-        const handoff: ZanSpaceHandoff | undefined = targetSpace
-          ? {
-              id: isBuiltin ? `${targetSpace.id}-from-${activeProfile.id}` : targetSpace.id,
-              name: targetSpace.name,
-              theme: targetSpace.theme,
-              profileId: targetProfileId,
-            }
-          : undefined;
-        void switchProfile(targetProfileId, handoff).then((ok) => {
-          // In native Chromium multi-window mode, the target profile window receives and activates handoff;
-          // keep source window on its own profile Space so cookies and UI stay honest.
-          if (ok && !bridge.isNativeHost) {
-            saveSessionActiveSpaceId(spaceId);
-            setWindowSpaceId(spaceId);
-            setSidebarMode("tabs");
-          }
-        });
-        return;
-      }
       saveSessionActiveSpaceId(spaceId);
       setWindowSpaceId(spaceId);
       setSidebarMode("tabs");
     },
-    [surface, rawData.spaces, hasProfileHost, activeProfile.id, switchProfile, bridge.isNativeHost],
+    [surface],
   );
 
   const startCreateSpace = useCallback(() => {
@@ -1432,50 +1356,26 @@ export function useZanShell() {
   }, [data.spaces.length]);
 
   const finishCreateSpace = useCallback(
-    (name: string, theme: SpaceTheme, profileId?: string) => {
+    (name: string, theme: SpaceTheme) => {
       const trimmed = name.trim();
       if (!trimmed) return;
-      const boundProfileId = hasProfileHost ? profileId || activeProfile.id || "Default" : activeProfile.id || "Default";
-      const isForeignNativeProfile =
-        bridge.isNativeHost && hasProfileHost && boundProfileId !== activeProfile.id;
       const newSpace: SpaceItem = {
         id: `space-${Date.now()}`,
         name: trimmed,
         theme,
-        profileId: boundProfileId,
       };
-      if (isForeignNativeProfile) {
-        // Hand the new Space directly to the target profile window; only clear form once confirmed.
-        const handoff: ZanSpaceHandoff = {
-          id: newSpace.id,
-          name: newSpace.name,
-          theme: newSpace.theme,
-          profileId: boundProfileId,
-        };
-        void switchProfile(boundProfileId, handoff).then((ok) => {
-          if (ok) {
-            setDraftSpaceTheme(null);
-            setThemePreview(null);
-            setSidebarMode("tabs");
-          }
-        });
-        return;
-      } else {
-        saveSessionActiveSpaceId(newSpace.id);
-        setData((prev) => ({
-          ...prev,
-          spaces: [...prev.spaces, newSpace],
-          activeSpaceId: newSpace.id,
-        }));
-        if (hasProfileHost && boundProfileId !== activeProfile.id) {
-          void switchProfile(boundProfileId);
-        }
-      }
+      saveSessionActiveSpaceId(newSpace.id);
+      setData((prev) => ({
+        ...prev,
+        spaces: [...prev.spaces, newSpace],
+        activeSpaceId: newSpace.id,
+      }));
+      setWindowSpaceId(newSpace.id);
       setDraftSpaceTheme(null);
       setThemePreview(null);
       setSidebarMode("tabs");
     },
-    [activeProfile.id, hasProfileHost, bridge.isNativeHost, switchProfile, setData],
+    [setData],
   );
 
   const cancelCreateSpace = useCallback(() => {
@@ -1484,7 +1384,7 @@ export function useZanShell() {
     setSidebarMode("tabs");
   }, []);
 
-  const updateSpace = useCallback((spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme" | "profileId">>) => {
+  const updateSpace = useCallback((spaceId: string, patch: Partial<Pick<SpaceItem, "name" | "theme">>) => {
     setData((prev) => ({
       ...prev,
       spaces: prev.spaces.map((s) => (s.id === spaceId ? { ...s, ...patch } : s)),
