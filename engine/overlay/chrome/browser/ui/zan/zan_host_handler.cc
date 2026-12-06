@@ -116,8 +116,9 @@ ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm,
   return nullptr;
 }
 
-std::map<base::FilePath, base::DictValue>& PendingSpaceHandoffs() {
-  static base::NoDestructor<std::map<base::FilePath, base::DictValue>> map;
+std::map<BrowserWindowInterface*, base::DictValue>& PendingSpaceHandoffs() {
+  static base::NoDestructor<std::map<BrowserWindowInterface*, base::DictValue>>
+      map;
   return *map;
 }
 
@@ -133,6 +134,9 @@ ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {
 }
 
 ZanHostHandler::~ZanHostHandler() {
+  if (tag_ && tag_->browser()) {
+    PendingSpaceHandoffs().erase(tag_->browser());
+  }
   auto& list = ActiveHandlers();
   list.erase(std::remove(list.begin(), list.end(), this), list.end());
   StopObserving();
@@ -225,12 +229,13 @@ std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
 base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue snap;
   snap.Set("revision", static_cast<int>(++revision_));
+  BrowserWindowInterface* current_browser = tag_ ? tag_->browser() : nullptr;
   Profile* current_profile =
-      tag_ && tag_->browser() ? tag_->browser()->GetProfile() : nullptr;
+      current_browser ? current_browser->GetProfile() : nullptr;
   snap.Set("profile", SerializeCurrentProfile(current_profile));
-  if (current_profile) {
+  if (current_browser) {
     auto& pending = PendingSpaceHandoffs();
-    auto it = pending.find(current_profile->GetPath());
+    auto it = pending.find(current_browser);
     if (it != pending.end()) {
       snap.Set("pendingSpaceHandoff", std::move(it->second));
       pending.erase(it);
@@ -580,46 +585,47 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       return;
     }
     const base::FilePath target_path = entry->GetPath();
-    const base::DictValue* handoff_space = params.FindDict("space");
-    if (handoff_space) {
-      PendingSpaceHandoffs()[target_path] = handoff_space->Clone();
+    std::optional<base::DictValue> handoff_copy;
+    if (const base::DictValue* handoff_space = params.FindDict("space")) {
+      handoff_copy = handoff_space->Clone();
     }
     profiles::SwitchToProfile(
         target_path, /*always_create=*/false,
         base::BindOnce(
             [](base::WeakPtr<ZanHostHandler> self, int req_id,
-               base::FilePath path, BrowserWindowInterface* switched) {
+               std::optional<base::DictValue> handoff,
+               BrowserWindowInterface* switched) {
               if (!switched) {
-                PendingSpaceHandoffs().erase(path);
                 if (self) {
                   self->Resolve(req_id, base::Value(false));
                 }
                 return;
               }
-              // If the target profile already has a live ZanShellView, push the handoff immediately.
-              // Otherwise BuildSnapshot() will deliver and consume it on the new window's first snapshot.
-              auto& pending = PendingSpaceHandoffs();
-              auto it = pending.find(path);
-              if (it != pending.end()) {
+              // Target strictly the exact activated BrowserWindowInterface* (never a background window
+              // of the same Profile). If its ZanShellView is already live, emit immediately; otherwise
+              // store under the exact BrowserWindowInterface* for its first BuildSnapshot().
+              if (handoff.has_value()) {
+                bool delivered = false;
                 for (ZanHostHandler* handler : ActiveHandlers()) {
                   if (handler && handler->IsJavascriptAllowed() &&
-                      handler->tag_ && handler->tag_->browser() &&
-                      handler->tag_->browser()->GetProfile() &&
-                      handler->tag_->browser()->GetProfile()->GetPath() == path) {
+                      handler->tag_ && handler->tag_->browser() == switched) {
                     handler->CallJavascriptFunction(
                         "window.__zanEmit",
                         base::Value("profileSpaceHandoff"),
-                        base::Value(std::move(it->second)));
-                    pending.erase(it);
+                        base::Value(std::move(*handoff)));
+                    delivered = true;
                     break;
                   }
+                }
+                if (!delivered) {
+                  PendingSpaceHandoffs()[switched] = std::move(*handoff);
                 }
               }
               if (self) {
                 self->Resolve(req_id, base::Value(true));
               }
             },
-            weak_factory_.GetWeakPtr(), request_id, target_path));
+            weak_factory_.GetWeakPtr(), request_id, std::move(handoff_copy)));
     return;
   }
 

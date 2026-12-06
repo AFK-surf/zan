@@ -694,17 +694,30 @@ export function useZanShell() {
         handoff.theme && typeof handoff.theme === "object" && Array.isArray((handoff.theme as SpaceTheme).points)
           ? (handoff.theme as SpaceTheme)
           : createSpaceDefaultTheme(rawData.spaces.length);
+      let resolvedSpaceId = handoff.id;
       setData((prev) => {
-        const exists = prev.spaces.some((s) => s.id === handoff.id);
-        const nextSpaces = exists
+        const existing = prev.spaces.find((s) => s.id === handoff.id);
+        // Never overwrite an unrelated built-in default Space (e.g. target profile's own "work")
+        // when another profile hands off a Space with the same default ID.
+        if (existing && (existing.id === "work" || existing.id === "life" || existing.id === "lab") && existing.name !== handoff.name) {
+          resolvedSpaceId = `${handoff.id}-imported-${Date.now()}`;
+          return {
+            ...prev,
+            spaces: [
+              ...prev.spaces,
+              { id: resolvedSpaceId, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId },
+            ],
+          };
+        }
+        const nextSpaces = existing
           ? prev.spaces.map((s) =>
               s.id === handoff.id ? { ...s, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId } : s,
             )
           : [...prev.spaces, { id: handoff.id, name: handoff.name, theme: incomingTheme, profileId: handoff.profileId }];
         return { ...prev, spaces: nextSpaces };
       });
-      saveSessionActiveSpaceId(handoff.id);
-      setWindowSpaceId(handoff.id);
+      saveSessionActiveSpaceId(resolvedSpaceId);
+      setWindowSpaceId(resolvedSpaceId);
       setSidebarMode("tabs");
     },
     [rawData.spaces.length, setData],
@@ -1384,8 +1397,14 @@ export function useZanShell() {
       const targetSpace = rawData.spaces.find((s) => s.id === spaceId);
       const targetProfileId = targetSpace?.profileId || activeProfile.id || "Default";
       if (hasProfileHost && targetProfileId !== activeProfile.id) {
+        const isBuiltin = targetSpace && (targetSpace.id === "work" || targetSpace.id === "life" || targetSpace.id === "lab");
         const handoff: ZanSpaceHandoff | undefined = targetSpace
-          ? { id: targetSpace.id, name: targetSpace.name, theme: targetSpace.theme, profileId: targetProfileId }
+          ? {
+              id: isBuiltin ? `${targetSpace.id}-from-${activeProfile.id}` : targetSpace.id,
+              name: targetSpace.name,
+              theme: targetSpace.theme,
+              profileId: targetProfileId,
+            }
           : undefined;
         void switchProfile(targetProfileId, handoff).then((ok) => {
           // In native Chromium multi-window mode, the target profile window receives and activates handoff;

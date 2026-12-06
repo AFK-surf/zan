@@ -101,11 +101,17 @@ export function ShellOverlays({
                   if (!shell.hasProfileHost) return;
                   if (profileId === (sp.profileId || shell.activeProfile.id || "Default")) return;
                   if (shell.isNativeHost && profileId !== shell.activeProfile.id) {
-                    // Hand Space over to target profile window and only commit binding after switch succeeds.
+                    // Use a non-colliding ID if rebinding a built-in default Space so the target profile's
+                    // own default Space is never overwritten; commit the source binding ONLY after switch succeeds.
+                    const isBuiltin = sp.id === "work" || sp.id === "life" || sp.id === "lab";
+                    const handoffId = isBuiltin ? `${sp.id}-from-${shell.activeProfile.id}` : sp.id;
                     void shell
-                      .switchProfile(profileId, { id: sp.id, name: sp.name, theme: sp.theme, profileId })
+                      .switchProfile(profileId, { id: handoffId, name: sp.name, theme: sp.theme, profileId })
                       .then((ok) => {
-                        if (ok) close();
+                        if (ok) {
+                          shell.updateSpace(sp.id, { profileId });
+                          close();
+                        }
                       });
                     return;
                   }
