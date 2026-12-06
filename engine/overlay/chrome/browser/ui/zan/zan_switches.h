@@ -1,0 +1,20 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_SWITCHES_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_SWITCHES_H_
+
+#include "base/files/file_path.h"
+
+namespace zan {
+
+inline constexpr char kZanShellDirSwitch[] = "zan-shell-dir";
+inline constexpr char kDisableZanShellSwitch[] = "disable-zan-shell";
+inline constexpr char kZanShellHost[] = "zan-shell.top-chrome";
+inline constexpr char kZanShellUrl[] = "chrome://zan-shell.top-chrome/";
+inline constexpr int kZanShellViewId = 0x5A414E01;
+inline constexpr int kZanHostProtocolVersion = 1;
+
+bool IsShellEnabled();
+base::FilePath GetShellDir();
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_SWITCHES_H_

@@ -10,8 +10,8 @@
       "symbolsUrl": ""
     },
     "win32-x64": {
-      "url": "",
-      "sha256": "",
+      "url": "0.1.0-m159.0.8154.59/zan-host-159.0.8154.59-win32-x64.zip",
+      "sha256": "415bd9107e236f8a639afa6f6db292a5b7ef41027426efe82830ea8f82fa6374",
       "symbolsUrl": ""
     }
   }

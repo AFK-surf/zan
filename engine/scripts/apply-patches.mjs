@@ -1,0 +1,156 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const chromiumSrc = process.argv[2];
+if (!chromiumSrc || !fs.existsSync(path.join(chromiumSrc, "chrome", "VERSION"))) {
+  console.error("Usage: node engine/scripts/apply-patches.mjs <path/to/chromium/src>");
+  process.exit(1);
+}
+
+const engineDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const overlayDir = path.join(engineDir, "overlay");
+
+function copyTree(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyTree(srcPath, dstPath);
+    } else {
+      const next = fs.readFileSync(srcPath);
+      if (fs.existsSync(dstPath) && fs.readFileSync(dstPath).equals(next)) {
+        continue;
+      }
+      fs.writeFileSync(dstPath, next);
+      console.log(`overlay: ${path.relative(chromiumSrc, dstPath)}`);
+    }
+  }
+}
+
+function patchFile(relPath, marker, transform) {
+  const fullPath = path.join(chromiumSrc, relPath);
+  const original = fs.readFileSync(fullPath, "utf8");
+  if (original.includes(marker)) {
+    console.log(`already patched: ${relPath}`);
+    return;
+  }
+  const updated = transform(original);
+  if (updated === original || !updated.includes(marker)) {
+    throw new Error(`Failed to apply Zan hook to ${relPath}`);
+  }
+  fs.writeFileSync(fullPath, updated, "utf8");
+  console.log(`patched: ${relPath}`);
+}
+
+copyTree(overlayDir, chromiumSrc);
+
+patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_TABS", (src) =>
+  src.replace(
+    "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, false);",
+    "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, true);  // ZAN_DEFAULT_VERTICAL_TABS"
+  )
+);
+
+patchFile("chrome/browser/ui/webui/chrome_web_ui_configs.cc", "ZanShellUIConfig", (src) =>
+  src
+    .replace(
+      '#include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"',
+      '#include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"\n#include "chrome/browser/ui/zan/zan_shell_ui.h"'
+    )
+    .replace(
+      "map.AddWebUIConfig(std::make_unique<WebUIToolbarConfig>());",
+      "map.AddWebUIConfig(std::make_unique<WebUIToolbarConfig>());\n  map.AddWebUIConfig(std::make_unique<zan::ZanShellUIConfig>());"
+    )
+);
+
+patchFile("chrome/browser/ui/webui/BUILD.gn", '"//chrome/browser/ui/zan"', (src) =>
+  src.replace(
+    '"//chrome/browser/ui/webui/about",',
+    '"//chrome/browser/ui/webui/about",\n    "//chrome/browser/ui/zan",'
+  )
+);
+
+patchFile("chrome/browser/ui/views/frame/BUILD.gn", '"//chrome/browser/ui/zan"', (src) =>
+  src.replace(
+    '    "//chrome/browser/ui/web_applications",\n    "//ui/base/dragdrop:types",',
+    '    "//chrome/browser/ui/web_applications",\n    "//chrome/browser/ui/zan",\n    "//ui/base/dragdrop:types",'
+  )
+);
+
+patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "zan::ZanShellView", (src) => {
+  let out = src.replace(
+    '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
+    '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"'
+  );
+
+  out = out.replace(
+    "  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(",
+    `  if (zan::IsShellEnabled()) {
+    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(
+        browser_view->browser(), state_controller_));
+    zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
+  }
+
+  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(`
+  );
+
+  out = out.replace(
+    "  if (resize_area_->GetVisible() && IsHitInView(resize_area_, point)) {\n    return false;\n  }",
+    `  if (resize_area_->GetVisible() && IsHitInView(resize_area_, point)) {
+    return false;
+  }
+
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    if (zan_shell->GetVisible()) {
+      if (point.y() < zan_shell->reserved_top_caption_height()) {
+        return true;
+      }
+      if (IsHitInView(zan_shell, point)) {
+        return false;
+      }
+    }
+  }`
+  );
+
+  out = out.replace(
+    "  top_button_container_->SetToolbarHeightForLayout(toolbar_height);",
+    `  top_button_container_->SetToolbarHeightForLayout(toolbar_height);
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    zan_shell->SetToolbarHeightInset(toolbar_height);
+  }`
+  );
+
+  out = out.replace(
+    "  top_button_container_->SetCaptionButtonWidthForLayout(caption_button_width);",
+    `  top_button_container_->SetCaptionButtonWidthForLayout(caption_button_width);
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    zan_shell->SetCaptionWidthInset(caption_button_width);
+  }`
+  );
+
+  out = out.replace(
+    "  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,",
+    `  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    const int top_y = zan_shell->reserved_top_caption_height();
+    const int shell_w = std::max(0, bounds().width() - resize_area_width_);
+    const int shell_h = std::max(0, bounds().height() - top_y);
+    zan_shell->SetBoundsRect(gfx::Rect(0, top_y, shell_w, shell_h));
+    zan_shell->SetVisible(true);
+  }
+
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`
+  );
+
+  return out;
+});
+
+console.log("All Zan overlays and hooks applied.");

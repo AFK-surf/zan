@@ -90,6 +90,17 @@ try {
     throw err;
   }
   fs.rmSync(oldDir, { recursive: true, force: true });
+  if (process.platform === "win32") {
+    try {
+      execFileSync(
+        "icacls",
+        [cacheDir, "/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"],
+        { stdio: "ignore" }
+      );
+    } catch {
+      console.warn("Warning: failed to grant AppContainer RX ACL on Windows host cache.");
+    }
+  }
   console.log(`Synced Zan host ${manifest.engineVersion} (${platformKey}) to ${cacheDir}`);
 } finally {
   fs.rmSync(stageDir, { recursive: true, force: true });

@@ -1,0 +1,384 @@
+#include "chrome/browser/ui/zan/zan_host_handler.h"
+
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/functional/bind.h"
+#include "base/strings/utf_string_conversions.h"
+#include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/ui/browser.h"
+#include "chrome/browser/ui/browser_commands.h"
+#include "chrome/browser/ui/browser_tabstrip.h"
+#include "chrome/browser/ui/tabs/split_tab_metrics.h"
+#include "chrome/browser/ui/tabs/tab_enums.h"
+#include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/zan/zan_shell_tag.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+#include "components/split_tabs/split_tab_visual_data.h"
+#include "components/tabs/public/tab_interface.h"
+#include "components/version_info/version_info.h"
+#include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_ui.h"
+#include "ui/base/page_transition_types.h"
+#include "url/gurl.h"
+
+namespace zan {
+
+namespace {
+
+GURL ResolveNavigationUrl(const std::string& raw) {
+  if (raw.empty()) {
+    return GURL("chrome://newtab/");
+  }
+  GURL parsed(raw);
+  if (parsed.is_valid() && parsed.has_scheme()) {
+    return parsed;
+  }
+  if (raw.find(' ') == std::string::npos && raw.find('.') != std::string::npos) {
+    return GURL("https://" + raw);
+  }
+  return GURL("https://www.google.com/search?q=" + raw);
+}
+
+int ResolveAllowedCommand(const std::string& command) {
+  if (command == "back") return IDC_BACK;
+  if (command == "forward") return IDC_FORWARD;
+  if (command == "reload") return IDC_RELOAD;
+  if (command == "newTab") return IDC_NEW_TAB;
+  if (command == "closeTab") return IDC_CLOSE_TAB;
+  if (command == "toggleDevTools") return IDC_DEV_TOOLS;
+  if (command == "openExtensions") return IDC_MANAGE_EXTENSIONS;
+  if (command == "openSettings") return IDC_OPTIONS;
+  if (command == "find") return IDC_FIND;
+  return 0;
+}
+
+}  // namespace
+
+ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {}
+
+ZanHostHandler::~ZanHostHandler() = default;
+
+void ZanHostHandler::RegisterMessages() {
+  web_ui()->RegisterMessageCallback(
+      "zan.invoke", base::BindRepeating(&ZanHostHandler::HandleInvoke,
+                                        base::Unretained(this)));
+}
+
+void ZanHostHandler::OnJavascriptAllowed() {
+  if (tag_ && tag_->browser()) {
+    tab_strip_observation_.Observe(tag_->browser()->tab_strip_model());
+  }
+}
+
+void ZanHostHandler::OnJavascriptDisallowed() {
+  tab_strip_observation_.Reset();
+}
+
+void ZanHostHandler::OnTabStripModelChanged(
+    TabStripModel* tab_strip_model,
+    const TabStripModelChange& change,
+    const TabStripSelectionChange& selection) {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnTabChangedAt(tabs::TabInterface* tab,
+                                    TabChangeType change_type) {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnTabPinnedStateChanged(tabs::TabInterface* tab,
+                                             int index) {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnSplitTabChanged(const SplitTabChange& change) {
+  PushSnapshot();
+}
+
+void ZanHostHandler::Resolve(int request_id, base::Value result) {
+  if (!IsJavascriptAllowed()) {
+    return;
+  }
+  CallJavascriptFunction("window.__zanResolve", base::Value(request_id),
+                         base::Value(true), result);
+}
+
+void ZanHostHandler::Reject(int request_id, const std::string& message) {
+  if (!IsJavascriptAllowed()) {
+    return;
+  }
+  CallJavascriptFunction("window.__zanResolve", base::Value(request_id),
+                         base::Value(false), base::Value(message));
+}
+
+std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
+  if (!tag_ || !tag_->browser()) {
+    return std::nullopt;
+  }
+  TabStripModel* model = tag_->browser()->tab_strip_model();
+  for (int i = 0; i < model->count(); ++i) {
+    tabs::TabInterface* tab = model->GetTabAtIndex(i);
+    if (tab && static_cast<int>(tab->GetHandle().raw_value()) == tab_id) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+base::DictValue ZanHostHandler::BuildSnapshot() {
+  base::DictValue snap;
+  snap.Set("revision", static_cast<int>(++revision_));
+
+  base::DictValue sidebar;
+  if (tag_ && tag_->state_controller()) {
+    sidebar.Set("collapsed", tag_->state_controller()->IsCollapsed());
+    sidebar.Set("width", tag_->state_controller()->GetUncollapsedWidth());
+  } else {
+    sidebar.Set("collapsed", false);
+    sidebar.Set("width", 240);
+  }
+  base::DictValue caption_inset;
+  caption_inset.Set("top", tag_ ? tag_->top_caption_inset() : 0);
+  caption_inset.Set("left", tag_ ? tag_->leading_caption_inset() : 0);
+  sidebar.Set("captionInset", std::move(caption_inset));
+  snap.Set("sidebar", std::move(sidebar));
+
+  base::ListValue tabs_list;
+  int active_tab_id = -1;
+  if (tag_ && tag_->browser()) {
+    TabStripModel* model = tag_->browser()->tab_strip_model();
+    const int active_index = model->active_index();
+    for (int i = 0; i < model->count(); ++i) {
+      tabs::TabInterface* tab = model->GetTabAtIndex(i);
+      content::WebContents* wc = model->GetWebContentsAt(i);
+      if (!tab || !wc) {
+        continue;
+      }
+      const int id = static_cast<int>(tab->GetHandle().raw_value());
+      const bool active = (i == active_index);
+      if (active) {
+        active_tab_id = id;
+      }
+      base::DictValue entry;
+      entry.Set("id", id);
+      entry.Set("index", i);
+      entry.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
+      entry.Set("url", wc->GetLastCommittedURL().spec());
+      entry.Set("pinned", model->IsTabPinned(i));
+      entry.Set("active", active);
+      entry.Set("loading", wc->IsLoading());
+      if (auto split = model->GetSplitForTab(i); split.has_value()) {
+        entry.Set("splitId", split->ToString());
+      } else {
+        entry.Set("splitId", base::Value());
+      }
+      tabs_list.Append(std::move(entry));
+    }
+  }
+  snap.Set("activeTabId", active_tab_id);
+  snap.Set("tabs", std::move(tabs_list));
+  return snap;
+}
+
+void ZanHostHandler::PushSnapshot() {
+  if (!IsJavascriptAllowed()) {
+    return;
+  }
+  CallJavascriptFunction("window.__zanEmit", base::Value("snapshot"),
+                         base::Value(BuildSnapshot()));
+}
+
+void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
+  if (args.size() < 2 || !args[0].is_int() || !args[1].is_string()) {
+    return;
+  }
+  AllowJavascript();
+  const int request_id = args[0].GetInt();
+  const std::string& method = args[1].GetString();
+  const base::DictValue empty_params;
+  const base::DictValue& params =
+      (args.size() >= 3 && args[2].is_dict()) ? args[2].GetDict() : empty_params;
+
+  if (!tag_ || !tag_->browser()) {
+    Reject(request_id, "host_unavailable");
+    return;
+  }
+  Browser* browser = tag_->browser();
+  TabStripModel* model = browser->tab_strip_model();
+
+  if (method == "connect") {
+    base::DictValue info;
+    info.Set("hostProtocol", kZanHostProtocolVersion);
+    info.Set("chromiumVersion", std::string(version_info::GetVersionNumber()));
+    info.Set("shellDir", GetShellDir().AsUTF8Unsafe());
+    base::ListValue caps;
+    for (const char* cap :
+         {"tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"}) {
+      caps.Append(cap);
+    }
+    info.Set("capabilities", std::move(caps));
+    Resolve(request_id, base::Value(std::move(info)));
+    return;
+  }
+
+  if (method == "getSnapshot") {
+    Resolve(request_id, base::Value(BuildSnapshot()));
+    return;
+  }
+
+  if (method == "activateTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(*id) : std::nullopt;
+    if (!idx) {
+      Reject(request_id, "tab_not_found");
+      return;
+    }
+    model->ActivateTabAt(*idx);
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "createTab") {
+    const std::string* url = params.FindString("url");
+    if (url && !url->empty()) {
+      chrome::AddTabAt(browser, ResolveNavigationUrl(*url), -1, true);
+    } else {
+      chrome::NewTab(browser);
+    }
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "closeTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(*id) : std::nullopt;
+    if (!idx) {
+      Reject(request_id, "tab_not_found");
+      return;
+    }
+    model->CloseWebContentsAt(
+        *idx, TabCloseTypes::CLOSE_USER_GESTURE |
+                  TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "moveTab") {
+    auto id = params.FindInt("id");
+    auto to_index = params.FindInt("toIndex");
+    auto idx = id ? FindTabIndexById(*id) : std::nullopt;
+    if (!idx || !to_index || *to_index < 0 || *to_index >= model->count()) {
+      Reject(request_id, "invalid_move");
+      return;
+    }
+    model->MoveWebContentsAt(*idx, *to_index, false);
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "setTabPinned") {
+    auto id = params.FindInt("id");
+    auto pinned = params.FindBool("pinned");
+    auto idx = id ? FindTabIndexById(*id) : std::nullopt;
+    if (!idx || !pinned) {
+      Reject(request_id, "invalid_pin");
+      return;
+    }
+    model->SetTabPinned(*idx, *pinned);
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "toggleSplit") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(*id) : std::nullopt;
+    if (!idx) {
+      Reject(request_id, "tab_not_found");
+      return;
+    }
+    if (auto split = model->GetSplitForTab(*idx); split.has_value()) {
+      model->RemoveSplit(*split);
+      Resolve(request_id, base::Value(true));
+      return;
+    }
+    const int active = model->active_index();
+    int partner = *idx;
+    if (partner == active) {
+      if (model->count() < 2) {
+        chrome::AddTabAt(browser, GURL("chrome://newtab/"), -1, false);
+      }
+      partner = (active + 1 < model->count()) ? active + 1 : active - 1;
+    }
+    if (partner >= 0 && partner < model->count() && partner != active) {
+      model->AddToNewSplit({partner}, split_tabs::SplitTabVisualData(),
+                           split_tabs::SplitTabCreatedSource::kToolbarButton);
+      Resolve(request_id, base::Value(true));
+      return;
+    }
+    Reject(request_id, "cannot_split");
+    return;
+  }
+
+  if (method == "navigate") {
+    const std::string* raw_url = params.FindString("url");
+    if (!raw_url) {
+      Reject(request_id, "missing_url");
+      return;
+    }
+    int idx = model->active_index();
+    if (auto id = params.FindInt("id")) {
+      if (auto found = FindTabIndexById(*id)) {
+        idx = *found;
+      }
+    }
+    content::WebContents* wc =
+        (idx >= 0 && idx < model->count()) ? model->GetWebContentsAt(idx)
+                                           : nullptr;
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return;
+    }
+    wc->GetController().LoadURL(ResolveNavigationUrl(*raw_url),
+                                content::Referrer(), ui::PAGE_TRANSITION_TYPED,
+                                std::string());
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "executeCommand") {
+    const std::string* cmd = params.FindString("command");
+    const int idc = cmd ? ResolveAllowedCommand(*cmd) : 0;
+    if (idc == 0) {
+      Reject(request_id, "command_not_allowed");
+      return;
+    }
+    chrome::ExecuteCommand(browser, idc);
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "setSidebarCollapsed") {
+    auto collapsed = params.FindBool("collapsed");
+    if (!collapsed || !tag_->state_controller()) {
+      Reject(request_id, "invalid_sidebar_state");
+      return;
+    }
+    tag_->state_controller()->RequestCollapse(*collapsed);
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "reloadShell") {
+    Resolve(request_id, base::Value(true));
+    web_ui()->GetWebContents()->GetController().Reload(
+        content::ReloadType::BYPASSING_CACHE, false);
+    return;
+  }
+
+  Reject(request_id, "unknown_method:" + method);
+}
+
+}  // namespace zan

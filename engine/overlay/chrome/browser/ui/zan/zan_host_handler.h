@@ -1,0 +1,57 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_HOST_HANDLER_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_HOST_HANDLER_H_
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+#include "base/memory/raw_ptr.h"
+#include "base/scoped_observation.h"
+#include "base/values.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "content/public/browser/web_ui_message_handler.h"
+
+namespace zan {
+
+class ZanShellWebContentsTag;
+
+class ZanHostHandler : public content::WebUIMessageHandler,
+                       public TabStripModelObserver {
+ public:
+  explicit ZanHostHandler(ZanShellWebContentsTag* tag);
+  ZanHostHandler(const ZanHostHandler&) = delete;
+  ZanHostHandler& operator=(const ZanHostHandler&) = delete;
+  ~ZanHostHandler() override;
+
+  void RegisterMessages() override;
+  void OnJavascriptAllowed() override;
+  void OnJavascriptDisallowed() override;
+
+  void OnTabStripModelChanged(
+      TabStripModel* tab_strip_model,
+      const TabStripModelChange& change,
+      const TabStripSelectionChange& selection) override;
+  void OnTabChangedAt(tabs::TabInterface* tab,
+                      TabChangeType change_type) override;
+  void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
+  void OnSplitTabChanged(const SplitTabChange& change) override;
+
+ private:
+  void HandleInvoke(const base::ListValue& args);
+  void Resolve(int request_id, base::Value result);
+  void Reject(int request_id, const std::string& message);
+
+  base::DictValue BuildSnapshot();
+  void PushSnapshot();
+  std::optional<int> FindTabIndexById(int tab_id) const;
+
+  raw_ptr<ZanShellWebContentsTag> tag_;
+  base::ScopedObservation<TabStripModel, TabStripModelObserver>
+      tab_strip_observation_{this};
+  int64_t revision_ = 0;
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_HOST_HANDLER_H_

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Zan Sidebar</title>
+  <link rel="stylesheet" href="/style.css" />
+  <script src="/host-api.js"></script>
+</head>
+<body>
+  <div id="app">
+    <div id="caption-spacer" class="caption-spacer"></div>
+    <header class="topbar">
+      <div class="nav-group">
+        <button data-cmd="back" title="Back">←</button>
+        <button data-cmd="forward" title="Forward">→</button>
+        <button data-cmd="reload" title="Reload Page">↻</button>
+      </div>
+      <div class="nav-group">
+        <button data-cmd="openExtensions" title="Extensions">🧩</button>
+        <button id="btn-reload-shell" title="Hot Reload Sidebar UI">⚡</button>
+      </div>
+    </header>
+
+    <form id="url-form" class="url-bar">
+      <input id="url-input" type="text" placeholder="Search or enter URL..." autocomplete="off" spellcheck="false" />
+    </form>
+
+    <section class="section" id="pinned-section" hidden>
+      <div class="section-header">Pinned</div>
+      <div id="pinned-list" class="tab-list"></div>
+    </section>
+
+    <section class="section grow">
+      <div class="section-header">
+        <span>Today</span>
+        <button id="btn-new-tab" class="icon-btn" title="New Tab">+</button>
+      </div>
+      <div id="tab-list" class="tab-list"></div>
+    </section>
+
+    <footer id="footer" class="footer">Connecting...</footer>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

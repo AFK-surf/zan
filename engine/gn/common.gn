@@ -7,3 +7,5 @@ treat_warnings_as_errors = false
 proprietary_codecs = true
 ffmpeg_branding = "Chrome"
 enable_remoting = false
+cc_wrapper = ""
+use_remoteexec = false

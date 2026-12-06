@@ -1,0 +1,42 @@
+source_set("zan") {
+  public = [
+    "zan_shell_ui.h",
+    "zan_shell_view.h",
+    "zan_switches.h",
+  ]
+  sources = [
+    "zan_host_handler.cc",
+    "zan_host_handler.h",
+    "zan_shell_data_source.cc",
+    "zan_shell_data_source.h",
+    "zan_shell_tag.cc",
+    "zan_shell_tag.h",
+    "zan_shell_ui.cc",
+    "zan_shell_view.cc",
+    "zan_switches.cc",
+  ]
+  public_deps = [
+    "//base",
+    "//content/public/browser",
+    "//ui/base/metadata",
+    "//ui/views/controls/webview",
+  ]
+  deps = [
+    "//chrome/app:command_ids",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/ui:browser_list",
+    "//chrome/browser/ui:browser_navigator_params_headers",
+    "//chrome/browser/ui/browser_window",
+    "//chrome/browser/ui/tabs",
+    "//chrome/browser/ui/tabs:tab_enums",
+    "//chrome/browser/ui/tabs:tab_strip",
+    "//components/split_tabs",
+    "//components/tabs:public",
+    "//components/version_info",
+    "//content/public/common",
+    "//services/network/public/mojom",
+    "//skia",
+    "//ui/base",
+    "//url",
+  ]
+}
