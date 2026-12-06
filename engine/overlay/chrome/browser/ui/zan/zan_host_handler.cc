@@ -59,7 +59,16 @@ int ResolveAllowedCommand(const std::string& command) {
 
 ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {}
 
-ZanHostHandler::~ZanHostHandler() = default;
+ZanHostHandler::~ZanHostHandler() {
+  StopObserving();
+}
+
+void ZanHostHandler::StopObserving() {
+  if (observed_model_) {
+    observed_model_->RemoveObserver(this);
+    observed_model_ = nullptr;
+  }
+}
 
 void ZanHostHandler::RegisterMessages() {
   web_ui()->RegisterMessageCallback(
@@ -68,13 +77,23 @@ void ZanHostHandler::RegisterMessages() {
 }
 
 void ZanHostHandler::OnJavascriptAllowed() {
+  StopObserving();
   if (tag_ && tag_->browser()) {
-    tab_strip_observation_.Observe(tag_->browser()->tab_strip_model());
+    observed_model_ = tag_->browser()->tab_strip_model();
+    if (observed_model_) {
+      observed_model_->AddObserver(this);
+    }
   }
 }
 
 void ZanHostHandler::OnJavascriptDisallowed() {
-  tab_strip_observation_.Reset();
+  StopObserving();
+}
+
+void ZanHostHandler::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
+  if (observed_model_ == tab_strip_model) {
+    observed_model_ = nullptr;
+  }
 }
 
 void ZanHostHandler::OnTabStripModelChanged(

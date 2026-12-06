@@ -6,7 +6,6 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
-#include "base/scoped_observation.h"
 #include "base/values.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
@@ -36,8 +35,10 @@ class ZanHostHandler : public content::WebUIMessageHandler,
                       TabChangeType change_type) override;
   void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
   void OnSplitTabChanged(const SplitTabChange& change) override;
+  void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
 
  private:
+  void StopObserving();
   void HandleInvoke(const base::ListValue& args);
   void Resolve(int request_id, base::Value result);
   void Reject(int request_id, const std::string& message);
@@ -47,8 +48,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   std::optional<int> FindTabIndexById(int tab_id) const;
 
   raw_ptr<ZanShellWebContentsTag> tag_;
-  base::ScopedObservation<TabStripModel, TabStripModelObserver>
-      tab_strip_observation_{this};
+  raw_ptr<TabStripModel> observed_model_ = nullptr;
   int64_t revision_ = 0;
 };
 
