@@ -1,12 +1,12 @@
 {
-  "engineVersion": "0.2.0-m159.0.8154.59",
+  "engineVersion": "0.2.1-m159.0.8154.59",
   "chromiumVersion": "159.0.8154.59",
   "chromiumCommit": "feb46ee808abee961e9321277b70b55697d3f8ad",
   "r2BaseUrl": "https://pub-a8365f3a4c89469281ad9e896e8ba74d.r2.dev",
   "artifacts": {
     "darwin-arm64": {
-      "url": "0.2.0-m159.0.8154.59/zan-host-159.0.8154.59-darwin-arm64.tar.gz",
-      "sha256": "57fbabb880a56d5267e67aca9b0968b3f06da94acc9315686c9bf00e134c6cb5",
+      "url": "0.2.1-m159.0.8154.59/zan-host-159.0.8154.59-darwin-arm64.tar.gz",
+      "sha256": "6f2c29f2ca4d738d6ba854da548875794ac7dae1e4e9ecb71df31b567bb7fa83",
       "symbolsUrl": ""
     },
     "win32-x64": {
