@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   cleanTrackingUrl,
   contrastRatio,
+  isBlankOrNewTabUrl,
+  isNavigableUrlLike,
   resolveNavigationInput,
   shellPaletteSelectedFill,
   shellSiteLetterGround,
@@ -76,9 +78,62 @@ describe("URL & monogram utilities", () => {
     expect(shellSiteMonogram(shellTileHost("en.wikipedia.org"))).toBe("W");
   });
 
-  it("resolves URLs and search queries", () => {
+  it("resolves URLs and search queries without false positives on version numbers", () => {
+    expect(isNavigableUrlLike("linear.app")).toBe(true);
+    expect(isNavigableUrlLike("localhost:5173")).toBe(true);
+    expect(isNavigableUrlLike("127.0.0.1:8080/api")).toBe(true);
+    expect(isNavigableUrlLike("v0.2.2")).toBe(false);
+    expect(isNavigableUrlLike("3.14")).toBe(false);
     expect(resolveNavigationInput("linear.app")).toBe("https://linear.app");
+    expect(resolveNavigationInput("localhost:3000")).toBe("http://localhost:3000");
+    expect(resolveNavigationInput("v0.2.2")).toContain("google.com/search?q=v0.2.2");
     expect(resolveNavigationInput("chromium m159")).toContain("google.com/search?q=chromium");
+    expect(isBlankOrNewTabUrl("about:blank")).toBe(true);
+    expect(isBlankOrNewTabUrl("chrome://newtab/")).toBe(true);
+    expect(isBlankOrNewTabUrl("https://github.com")).toBe(false);
+  });
+
+  it("omits the already-active tab from omnibox Switch to Tab suggestions", () => {
+    const spaces: SpaceItem[] = [{ id: "work", name: "Work", theme: SPACE_THEME_PRESETS[0].theme }];
+    const activeTab = {
+      id: 1,
+      index: 0,
+      title: "Designing for Reading",
+      url: "https://notes.example.com/designing-for-reading",
+      pinned: true,
+      active: true,
+      loading: false,
+      splitId: null,
+      spaceId: "work",
+      folderId: "",
+      favoriteId: "",
+      playingAudio: false,
+      muted: false,
+      unloaded: false,
+      readerMode: false,
+    };
+    const otherTab = { ...activeTab, id: 2, index: 1, title: "GitHub", url: "https://github.com", active: false };
+    const rows = buildCommandPaletteRows(
+      "omnibox",
+      "https://notes.example.com/designing-for-reading",
+      {
+        activeTab,
+        spaces,
+        activeSpaceId: "work",
+        tabs: [activeTab, otherTab],
+        bookmarks: [],
+        history: [],
+        closedCount: 0,
+        isMac: true,
+        sidebarCollapsed: false,
+        bookmarksBarVisible: false,
+        dark: false,
+        isNativeHost: false,
+      },
+      8,
+    );
+    expect(rows.some((r) => r.kind === "switchTab" && r.tabId === 1)).toBe(false);
+    expect(rows[0]?.kind).toBe("navigateUrl");
   });
 });
 

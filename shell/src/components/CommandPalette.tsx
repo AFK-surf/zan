@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PaletteMode } from "../core/types";
 import type { ZanShellStore } from "../core/store";
-import { buildCommandPaletteRows, type CommandPaletteRow } from "../core/commandRank";
+import { buildCommandPaletteRows, looksLikeUrl, type CommandPaletteRow } from "../core/commandRank";
 import { shellPaletteSelectedFill } from "../core/theme";
 import { ShellIcon, SiteTile } from "./Icons";
 
@@ -10,14 +10,17 @@ interface CommandPaletteProps {
   mode: PaletteMode;
   initialQuery?: string;
   isMac: boolean;
+  compact: boolean;
   onClose: () => void;
 }
 
-export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose }: CommandPaletteProps) {
+export function CommandPalette({ shell, mode, initialQuery = "", isMac, compact, onClose }: CommandPaletteProps) {
   const [query, setQuery] = useState(initialQuery);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [userNavigated, setUserNavigated] = useState(false);
   const [hintsOpen, setHintsOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const rowRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -47,7 +50,22 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose 
         },
         8,
       ),
-    [mode, query, shell.activeTab, shell.data.spaces, shell.activeSpace?.id, shell.tabs, shell.data.bookmarks, shell.data.history, shell.data.archivedTabs.length, isMac, shell.snapshot?.sidebar.collapsed, shell.data.bookmarksBarVisible, shell.dark, shell.isNativeHost],
+    [
+      mode,
+      query,
+      shell.activeTab,
+      shell.data.spaces,
+      shell.activeSpace?.id,
+      shell.tabs,
+      shell.data.bookmarks,
+      shell.data.history,
+      shell.data.archivedTabs.length,
+      isMac,
+      shell.snapshot?.sidebar.collapsed,
+      shell.data.bookmarksBarVisible,
+      shell.dark,
+      shell.isNativeHost,
+    ],
   );
 
   const safeIdx = Math.min(selectedIndex, Math.max(0, rows.length - 1));
@@ -55,6 +73,14 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose 
     () => shellPaletteSelectedFill(shell.effectiveTheme.points[0]?.hex || "#007AFF"),
     [shell.effectiveTheme],
   );
+
+  // Scroll highlighted row into view during keyboard navigation
+  useEffect(() => {
+    const el = rowRefs.current[safeIdx];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }, [safeIdx]);
 
   const executeRow = async (row: CommandPaletteRow) => {
     onClose();
@@ -94,30 +120,55 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose 
         ? "Type a command or search…"
         : "Search or Enter URL…";
 
+  const trimmedQuery = query.trim();
+  const leadingUrl = mode === "omnibox" && trimmedQuery && looksLikeUrl(trimmedQuery) ? trimmedQuery : "";
+
+  const submitPalette = () => {
+    if (mode === "omnibox" && !trimmedQuery && !userNavigated) {
+      onClose();
+      return;
+    }
+    const chosen = rows[safeIdx];
+    if (chosen) {
+      void executeRow(chosen);
+    } else if (trimmedQuery) {
+      onClose();
+      void shell.navigate(trimmedQuery);
+    } else {
+      onClose();
+    }
+  };
+
   return (
     <>
       <div className="zan-overlay-backdrop" onMouseDown={onClose} />
       <div
-        className="zan-glass-panel zan-palette-wrap"
+        className={`zan-glass-panel zan-palette-wrap${compact ? " is-compact" : ""}`}
         role="dialog"
         aria-label={mode === "commandBar" ? "Command Bar" : mode === "tabSearch" ? "Search Tabs" : "Address Bar"}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          }
+        }}
       >
         <div className="zan-glass-card">
           <form
             className="zan-palette-field-row"
             onSubmit={(e) => {
               e.preventDefault();
-              const chosen = rows[safeIdx];
-              if (chosen) {
-                void executeRow(chosen);
-              } else if (query.trim()) {
-                onClose();
-                void shell.navigate(query.trim());
-              }
+              submitPalette();
             }}
           >
-            <span style={{ width: 24, height: 24, display: "inline-flex", alignItems: "center", justifyContent: "center", color: "var(--ink-secondary)", flexShrink: 0 }}>
-              <ShellIcon name="search" size={18} />
+            <span style={{ width: 22, height: 22, display: "inline-flex", alignItems: "center", justifyContent: "center", color: "var(--ink-secondary)", flexShrink: 0 }}>
+              {leadingUrl ? (
+                <SiteTile url={leadingUrl} size={18} isNativeHost={shell.isNativeHost} />
+              ) : (
+                <ShellIcon name="search" size={compact ? 16 : 18} />
+              )}
             </span>
             <input
               ref={inputRef}
@@ -129,44 +180,56 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose 
               onChange={(e) => {
                 setQuery(e.target.value);
                 setSelectedIndex(0);
+                setUserNavigated(false);
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return;
-                if (e.key === "Escape") {
+                if (e.key === "Enter") {
                   e.preventDefault();
-                  onClose();
+                  submitPalette();
                 } else if (e.key === "ArrowDown") {
                   e.preventDefault();
+                  setUserNavigated(true);
                   setSelectedIndex((i) => (rows.length ? (i + 1) % rows.length : 0));
                 } else if (e.key === "ArrowUp") {
                   e.preventDefault();
+                  setUserNavigated(true);
                   setSelectedIndex((i) => (rows.length ? (i - 1 + rows.length) % rows.length : 0));
+                } else if (e.key === "Tab") {
+                  // Keep Tab inside the palette (cycles rows instead of leaking focus behind backdrop)
+                  e.preventDefault();
+                  if (rows.length > 0) {
+                    setUserNavigated(true);
+                    setSelectedIndex((i) => (e.shiftKey ? (i - 1 + rows.length) % rows.length : (i + 1) % rows.length));
+                  }
                 }
               }}
             />
-            <button
-              type="button"
-              title="Keyboard hints"
-              aria-label="Keyboard hints"
-              onClick={() => {
-                setHintsOpen((v) => !v);
-                inputRef.current?.focus();
-              }}
-              style={{
-                width: 30,
-                height: 30,
-                borderRadius: 999,
-                border: "0.5px solid var(--separator)",
-                background: hintsOpen ? "var(--card-secondary)" : "var(--card)",
-                color: "var(--ink-secondary)",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <ShellIcon name="info" size={14} />
-            </button>
+            {!compact && (
+              <button
+                type="button"
+                title="Keyboard hints"
+                aria-label="Keyboard hints"
+                onClick={() => {
+                  setHintsOpen((v) => !v);
+                  inputRef.current?.focus();
+                }}
+                style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 999,
+                  border: "0.5px solid var(--separator)",
+                  background: hintsOpen ? "var(--card-secondary)" : "var(--card)",
+                  color: "var(--ink-secondary)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <ShellIcon name="info" size={14} />
+              </button>
+            )}
           </form>
 
           {rows.length > 0 && (
@@ -176,48 +239,57 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose 
                 {rows.map((row, idx) => {
                   const isSel = idx === safeIdx;
                   const showsSite =
-                    (row.kind === "switchTab" || row.kind === "bookmark" || row.kind === "history") && Boolean(row.url);
+                    (row.kind === "switchTab" || row.kind === "bookmark" || row.kind === "history" || row.kind === "navigateUrl") &&
+                    Boolean(row.url);
                   return (
                     <button
                       key={row.key}
+                      ref={(el) => {
+                        rowRefs.current[idx] = el;
+                      }}
                       type="button"
                       role="option"
                       aria-selected={isSel}
                       className={`zan-palette-row${isSel ? " is-selected" : ""}`}
                       style={{ background: isSel ? selectedFill : "transparent" }}
                       onMouseMove={() => {
-                        if (selectedIndex !== idx) setSelectedIndex(idx);
+                        if (selectedIndex !== idx) {
+                          setSelectedIndex(idx);
+                          setUserNavigated(true);
+                        }
                       }}
                       onClick={() => void executeRow(row)}
                     >
                       {showsSite ? (
-                        <SiteTile url={row.url!} size={22} isNativeHost={shell.isNativeHost} />
+                        <SiteTile url={row.url!} size={compact ? 18 : 22} isNativeHost={shell.isNativeHost} />
                       ) : row.kind === "switchSpace" && row.spaceColor ? (
                         <span
                           className="zan-mono-tile"
                           style={{
+                            width: compact ? 20 : 24,
+                            height: compact ? 20 : 24,
                             background: isSel ? "rgba(255,255,255,0.22)" : shellPaletteSelectedFill(row.spaceColor),
                             color: "#ffffff",
                           }}
                         >
-                          <ShellIcon name="layers" size={14} />
+                          <ShellIcon name="layers" size={13} />
                         </span>
                       ) : (
                         <span
                           className="zan-mono-tile"
-                          style={
-                            isSel
-                              ? { background: "rgba(255,255,255,0.22)", color: "#ffffff" }
-                              : undefined
-                          }
+                          style={{
+                            width: compact ? 20 : 24,
+                            height: compact ? 20 : 24,
+                            ...(isSel ? { background: "rgba(255,255,255,0.22)", color: "#ffffff" } : {}),
+                          }}
                         >
-                          <ShellIcon name={row.iconName} size={14} />
+                          <ShellIcon name={row.iconName} size={13} />
                         </span>
                       )}
 
                       <span className="zan-palette-row-main">
                         <span className="zan-palette-row-title">{row.title}</span>
-                        {row.detail && <span className="zan-palette-row-detail">{row.detail}</span>}
+                        {!compact && row.detail && <span className="zan-palette-row-detail">{row.detail}</span>}
                       </span>
 
                       <span className="zan-palette-row-trail">
@@ -225,7 +297,7 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose 
                           <span>{row.shortcut}</span>
                         ) : (row.kind === "switchTab" || isSel) && row.actionLabel ? (
                           <>
-                            <span>{row.actionLabel}</span>
+                            {!compact && <span>{row.actionLabel}</span>}
                             <span className="zan-palette-arrow-pill">
                               <ShellIcon name="arrow-right" size={12} />
                             </span>
@@ -239,7 +311,7 @@ export function CommandPalette({ shell, mode, initialQuery = "", isMac, onClose 
             </>
           )}
 
-          {hintsOpen && (
+          {hintsOpen && !compact && (
             <div className="zan-palette-hints">
               <span><span className="zan-kbd">↑</span> <span className="zan-kbd">↓</span> Move</span>
               <span><span className="zan-kbd">↩</span> Open</span>

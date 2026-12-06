@@ -160,6 +160,10 @@ export function ShellOverlays({
                   <ShellIcon name="copy" size={15} />
                   <span className="zan-menu-item-label">Copy clean URL</span>
                 </button>
+                <button type="button" className="zan-menu-item" onClick={() => { shell.toggleBookmarkActive(); close(); }}>
+                  <ShellIcon name="star" size={15} filled={shell.isBookmarked} />
+                  <span className="zan-menu-item-label">{shell.isBookmarked ? "Remove bookmark" : "Bookmark this page"}</span>
+                </button>
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_boosts")}>
                   <ShellIcon name="sparkles" size={15} />
                   <span className="zan-menu-item-label">Customize site style (Boost)</span>

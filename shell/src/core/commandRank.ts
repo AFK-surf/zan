@@ -1,5 +1,5 @@
 import type { BookmarkItem, HistoryItem, PaletteMode, ShellTab, SpaceItem } from "./types";
-import { cleanTrackingUrl, shellUrlParts } from "./theme";
+import { cleanTrackingUrl, isNavigableUrlLike, shellUrlParts } from "./theme";
 
 export type CommandRowKind =
   | "switchTab"
@@ -55,20 +55,7 @@ function altMod(isMac: boolean, key: string): string {
 }
 
 export function looksLikeUrl(trimmed: string): boolean {
-  const lower = trimmed.toLowerCase();
-  if (
-    lower.startsWith("http://") ||
-    lower.startsWith("https://") ||
-    lower.startsWith("chrome://") ||
-    lower.startsWith("file://") ||
-    lower.startsWith("about:") ||
-    lower.startsWith("localhost") ||
-    lower.startsWith("127.0.0.1")
-  ) {
-    return true;
-  }
-  if (/\s/.test(trimmed)) return false;
-  return trimmed.includes(".") && !trimmed.startsWith(".") && !trimmed.endsWith(".");
+  return isNavigableUrlLike(trimmed);
 }
 
 // Safe arithmetic expression evaluator (no eval/Function, CSP-compliant)
@@ -248,8 +235,9 @@ export function buildCommandPaletteRows(
     });
   }
 
-  // 3. Open tabs
+  // 3. Open tabs (in omnibox mode, skip the already-active tab so we never suggest "Switch to Tab" for it)
   const tabMatches = ctx.tabs.filter((t) => {
+    if (mode === "omnibox" && ctx.activeTab && t.id === ctx.activeTab.id) return false;
     const sp = ctx.spaces.find((s) => s.id === t.spaceId)?.name || "";
     return matches([t.title, t.url, sp]);
   });

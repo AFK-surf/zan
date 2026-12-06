@@ -3,6 +3,7 @@ import { useZanShell } from "./core/store";
 import {
   buildSpaceFrameBackground,
   getGrainTileDataUrl,
+  isBlankOrNewTabUrl,
   shellFavoriteActiveRing,
   shellSpaceFrameStops,
 } from "./core/theme";
@@ -89,14 +90,15 @@ export function App() {
         shell.setOverlay({
           kind: "palette",
           mode: "omnibox",
-          initialQuery: shell.activeTab?.url === "chrome://newtab/" ? "" : shell.activeTab?.url || "",
+          initialQuery: isBlankOrNewTabUrl(shell.activeTab?.url) ? "" : shell.activeTab?.url || "",
+          seq: Date.now(),
         });
       } else if (key === "k" && !e.shiftKey) {
         e.preventDefault();
-        shell.setOverlay({ kind: "palette", mode: "commandBar" });
+        shell.setOverlay({ kind: "palette", mode: "commandBar", initialQuery: "", seq: Date.now() });
       } else if (key === "a" && e.shiftKey) {
         e.preventDefault();
-        shell.setOverlay({ kind: "palette", mode: "tabSearch" });
+        shell.setOverlay({ kind: "palette", mode: "tabSearch", initialQuery: "", seq: Date.now() });
       } else if (key === "t" && !e.shiftKey) {
         e.preventDefault();
         void shell.createTab();
@@ -232,10 +234,12 @@ export function App() {
       {/* Command Palette (Cmd+L / Cmd+K / Cmd+Shift+A) */}
       {shell.overlay.kind === "palette" && (
         <CommandPalette
+          key={`${shell.overlay.mode}:${shell.overlay.seq ?? 0}`}
           shell={shell}
           mode={shell.overlay.mode}
           initialQuery={shell.overlay.initialQuery}
           isMac={isMac}
+          compact={sidebarOnly || viewportW < 640}
           onClose={() => shell.setOverlay({ kind: "none" })}
         />
       )}

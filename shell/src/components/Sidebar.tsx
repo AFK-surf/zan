@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FolderItem, ShellTab } from "../core/types";
 import type { ZanShellStore } from "../core/store";
-import { shellUrlParts } from "../core/theme";
+import { isBlankOrNewTabUrl, shellUrlParts } from "../core/theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "../core/spaceDots";
 import { ShellIcon, SiteTile } from "./Icons";
 import { CreateSpaceView, LibraryView } from "./SidebarModes";
@@ -422,13 +422,14 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
 
             <button
               type="button"
-              className="zan-address-trigger"
+              className={`zan-address-trigger${addressHovered ? " is-hovered" : ""}`}
               aria-label="Address bar"
               onClick={() =>
                 shell.setOverlay({
                   kind: "palette",
                   mode: "omnibox",
-                  initialQuery: activeTab?.url === "chrome://newtab/" ? "" : activeTab?.url || "",
+                  initialQuery: isBlankOrNewTabUrl(activeTab?.url) ? "" : activeTab?.url || "",
+                  seq: Date.now(),
                 })
               }
             >
@@ -438,44 +439,20 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               )}
             </button>
 
-            {addressHovered && (
+            {addressHovered && !isBlankOrNewTabUrl(activeTab?.url) && (
               <div className="zan-address-hover-actions">
                 <button
                   type="button"
                   className="zan-capsule-btn"
                   title="Copy clean URL (⇧⌘C)"
                   aria-label="Copy clean URL"
-                  onClick={() => void shell.copyCleanUrl()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void shell.copyCleanUrl();
+                  }}
                 >
                   <span className="zan-capsule-btn-face">
                     <ShellIcon name="copy" size={13} />
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`zan-capsule-btn${shell.isBookmarked ? " is-starred" : ""}`}
-                  title={shell.isBookmarked ? "Remove bookmark" : "Bookmark this page (⌘D)"}
-                  aria-label="Bookmark this page"
-                  onClick={shell.toggleBookmarkActive}
-                >
-                  <span className="zan-capsule-btn-face">
-                    <ShellIcon name="star" size={13} filled={shell.isBookmarked} />
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`zan-capsule-btn${shell.activeBoost ? " is-boosted" : ""}`}
-                  title="Customize site style (Boost)"
-                  aria-label="Boost"
-                  onClick={() =>
-                    shell.setOverlay({
-                      kind: "boosts",
-                      host: shell.activeHost || "notes.example.com",
-                    })
-                  }
-                >
-                  <span className="zan-capsule-btn-face">
-                    <ShellIcon name="sparkles" size={13} />
                   </span>
                 </button>
               </div>

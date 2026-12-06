@@ -1,7 +1,7 @@
 import React, { useRef } from "react";
 import type { ShellTab, SiteBoost } from "../core/types";
 import type { ZanShellStore } from "../core/store";
-import { shellUrlParts } from "../core/theme";
+import { isBlankOrNewTabUrl, shellUrlParts } from "../core/theme";
 import { ShellIcon, SiteTile } from "./Icons";
 
 export function PageStage({ shell }: { shell: ZanShellStore }) {
@@ -64,10 +64,21 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
             <button
               type="button"
               className="zan-address-capsule"
-              style={{ width: "min(520px, 100%)", padding: "0 12px", justifyContent: "center" }}
-              onClick={() => shell.setOverlay({ kind: "palette", mode: "omnibox", initialQuery: primaryTab?.url || "" })}
+              style={{ width: "min(520px, 100%)", padding: "0 12px", justifyContent: "center", gap: 6 }}
+              onClick={() =>
+                shell.setOverlay({
+                  kind: "palette",
+                  mode: "omnibox",
+                  initialQuery: isBlankOrNewTabUrl(primaryTab?.url) ? "" : primaryTab?.url || "",
+                  seq: Date.now(),
+                })
+              }
             >
-              <span className="zan-address-host" style={{ textAlign: "center" }}>
+              <ShellIcon
+                name={shellUrlParts(primaryTab?.url || "").security === "https" ? "lock" : "globe"}
+                size={12}
+              />
+              <span className="zan-address-host" style={{ flex: "0 1 auto", textAlign: "center" }}>
                 {shellUrlParts(primaryTab?.url || "").host || "Search or enter URL"}
               </span>
             </button>

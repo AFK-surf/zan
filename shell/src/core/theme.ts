@@ -345,14 +345,38 @@ export function cleanTrackingUrl(rawUrl: string): string {
   }
 }
 
+export function isNavigableUrlLike(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /^about:/i.test(trimmed)) {
+    return true;
+  }
+  if (/^localhost(?::\d+)?(?:[/?#]|$)/i.test(trimmed)) return true;
+  if (/^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(trimmed)) return true;
+  // Hostname with a valid alphabetic TLD (>= 2 letters), e.g. github.com, linear.app/inbox
+  // Rejects version numbers like v0.2.2 or decimals like 3.14
+  const hostPart = trimmed.split(/[/?#]/)[0].replace(/:\d+$/, "");
+  if (!hostPart.includes(".") || hostPart.startsWith(".") || hostPart.endsWith(".")) return false;
+  const labels = hostPart.split(".");
+  const tld = labels[labels.length - 1];
+  return /^[a-zA-Z]{2,24}$/.test(tld) && labels.every((l) => /^[a-zA-Z0-9-]+$/.test(l) && !l.startsWith("-") && !l.endsWith("-"));
+}
+
+export function isBlankOrNewTabUrl(url?: string | null): boolean {
+  const u = (url || "").trim().toLowerCase();
+  return !u || u === "about:blank" || u === "chrome://newtab" || u === "chrome://newtab/";
+}
+
 export function resolveNavigationInput(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "chrome://newtab/";
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || trimmed.startsWith("about:")) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /^about:/i.test(trimmed)) {
     return trimmed;
   }
-  if (!/\s/.test(trimmed) && (trimmed.includes(".") || trimmed.startsWith("localhost"))) {
-    return `https://${trimmed}`;
+  if (isNavigableUrlLike(trimmed)) {
+    return /^localhost(?::\d+)?(?:[/?#]|$)/i.test(trimmed) || /^(?:\d{1,3}\.){3}\d{1,3}/.test(trimmed)
+      ? `http://${trimmed}`
+      : `https://${trimmed}`;
   }
   return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
 }

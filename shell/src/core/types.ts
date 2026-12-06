@@ -160,7 +160,7 @@ export interface ContextMenuAnchor {
 
 export type ActiveOverlay =
   | { kind: "none" }
-  | { kind: "palette"; mode: PaletteMode; initialQuery?: string }
+  | { kind: "palette"; mode: PaletteMode; initialQuery?: string; seq?: number }
   | { kind: "spaceTheme"; spaceId: string }
   | { kind: "siteControls" }
   | { kind: "moreMenu" }
