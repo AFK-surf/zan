@@ -169,7 +169,7 @@ export function ShellOverlays({
 
               {(!shell.isNativeHost || shell.hasTabMetaHost) && (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 34 }}>
-                  <span style={{ fontSize: 13 }}>Page zoom</span>
+                  <span style={{ fontSize: 13, whiteSpace: "nowrap" }}>Zoom</span>
                   <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                     <button type="button" className="zan-capsule-btn" aria-label="Zoom out" onClick={() => shell.adjustZoom(-10)}>
                       <span className="zan-capsule-btn-face"><ShellIcon name="minus" size={13} /></span>
@@ -192,7 +192,7 @@ export function ShellOverlays({
                 {shell.hasWindowControlsHost && (
                   <button type="button" className="zan-menu-item" onClick={() => void shell.openPageInfo()}>
                     <ShellIcon name="lock" size={15} />
-                    <span className="zan-menu-item-label">Site permissions &amp; certificate…</span>
+                    <span className="zan-menu-item-label">Site permissions…</span>
                   </button>
                 )}
                 <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.copyCleanUrl(); }}>

@@ -48,12 +48,12 @@ import {
   hostSupportsScopedBoost,
   hostSupportsTabMeta,
   hostSupportsWindowControls,
-  isDirectOpenableBookmarkUrl,
   mapDownloadEntryToLibraryFile,
   mapNativeBookmark,
   mapNativeClosedTab,
   mapNativeHistory,
   NATIVE_READER_CSS,
+  openDirectSavedUrl,
   READER_STYLE_KEY,
 } from "./primitives";
 import {
@@ -1377,20 +1377,26 @@ export function useZanShell() {
     [bridge, recordHistory],
   );
 
-  // Open an existing bookmark/history URL directly without sending non-HTTP schemes to web search.
+  // Open an existing bookmark/history/archived URL directly without sending non-HTTP schemes to web search.
   const openExactUrl = useCallback(
-    async (rawUrl: string, inNewTab = false) => {
-      if (!isDirectOpenableBookmarkUrl(rawUrl)) {
-        showToast({
-          kind: "info",
-          title: "Unsupported link scheme",
-          subtitle: "Only http(s) bookmarks can be opened from the Command Bar.",
-        });
-        return;
+    async (rawUrl: string, inNewTab = false): Promise<boolean> => {
+      const outcome = await openDirectSavedUrl(rawUrl, (u) =>
+        inNewTab ? bridge.createTab(u) : bridge.navigate(u),
+      );
+      if (!outcome.opened) {
+        if (outcome.reason === "unsupported_scheme") {
+          showToast({
+            kind: "info",
+            title: "Unsupported link scheme",
+            subtitle: "Only http(s) links can be opened directly.",
+          });
+        } else {
+          showToast({ kind: "error", title: "Could not open link" });
+        }
+        return false;
       }
       recordHistory(rawUrl);
-      if (inNewTab) await bridge.createTab(rawUrl);
-      else await bridge.navigate(rawUrl);
+      return true;
     },
     [bridge, recordHistory, showToast],
   );
@@ -1950,13 +1956,15 @@ export function useZanShell() {
         showToast({ kind: "info", title: "Could not restore closed tab" });
         return;
       }
-      setData((prev) => ({
-        ...prev,
-        archivedTabs: prev.archivedTabs.filter((a) => a.id !== target.id),
-      }));
-      await createTab(target.url);
+      const opened = await openExactUrl(target.url, true);
+      if (opened) {
+        setData((prev) => ({
+          ...prev,
+          archivedTabs: prev.archivedTabs.filter((a) => a.id !== target.id),
+        }));
+      }
     },
-    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs, bridge, refreshNativeClosedTabs, showToast, createTab],
+    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs, bridge, refreshNativeClosedTabs, showToast, openExactUrl],
   );
 
   const clearArchivedTabs = useCallback(() => {

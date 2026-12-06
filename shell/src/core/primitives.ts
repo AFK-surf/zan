@@ -49,6 +49,21 @@ export function isDirectOpenableBookmarkUrl(rawUrl: string): boolean {
   }
 }
 
+export async function openDirectSavedUrl(
+  rawUrl: string,
+  openFn: (url: string) => Promise<boolean>,
+): Promise<{ opened: boolean; reason?: "unsupported_scheme" | "host_rejected" | "host_error" }> {
+  if (!isDirectOpenableBookmarkUrl(rawUrl)) {
+    return { opened: false, reason: "unsupported_scheme" };
+  }
+  try {
+    const ok = await openFn(rawUrl);
+    return ok ? { opened: true } : { opened: false, reason: "host_rejected" };
+  } catch {
+    return { opened: false, reason: "host_error" };
+  }
+}
+
 export function hostSupportsTabMeta(info: ZanHostInfo | null): boolean {
   return Boolean(info?.capabilities.includes("tabMeta"));
 }

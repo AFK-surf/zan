@@ -47,6 +47,7 @@ import {
   mapNativeBookmark,
   mapNativeClosedTab,
   mapNativeHistory,
+  openDirectSavedUrl,
 } from "./primitives";
 import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
@@ -854,6 +855,31 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(isDirectOpenableBookmarkUrl("mailto:lin@example.com")).toBe(false);
     expect(isDirectOpenableBookmarkUrl("data:text/plain,secret")).toBe(false);
     expect(isDirectOpenableBookmarkUrl("javascript:alert(1)")).toBe(false);
+  });
+
+  it("opens saved archive/bookmark URLs directly and preserves entries on unsupported scheme or host failure", async () => {
+    const openedUrls: string[] = [];
+    const okRes = await openDirectSavedUrl("https://example.com/doc", async (u) => {
+      openedUrls.push(u);
+      return true;
+    });
+    expect(okRes).toEqual({ opened: true });
+    expect(openedUrls).toEqual(["https://example.com/doc"]);
+
+    const badScheme = await openDirectSavedUrl("data:text/plain,private-note", async (u) => {
+      openedUrls.push(u);
+      return true;
+    });
+    expect(badScheme).toEqual({ opened: false, reason: "unsupported_scheme" });
+    expect(openedUrls).toEqual(["https://example.com/doc"]);
+
+    const hostFalse = await openDirectSavedUrl("https://example.com/fail", async () => false);
+    expect(hostFalse).toEqual({ opened: false, reason: "host_rejected" });
+
+    const hostErr = await openDirectSavedUrl("https://example.com/boom", async () => {
+      throw new Error("ipc_error");
+    });
+    expect(hostErr).toEqual({ opened: false, reason: "host_error" });
   });
 
   it("maps native Chromium downloads, bookmarks, history, and recently closed entries", () => {
