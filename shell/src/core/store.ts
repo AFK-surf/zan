@@ -37,16 +37,17 @@ import {
 
 const STORAGE_KEY = "zan.shell.v1";
 const TAB_SPACE_SESSION_KEY = "zan.shell.tabSpaces.v1";
+const ACTIVE_SPACE_SESSION_KEY = "zan.shell.activeSpace.v1";
 const ACTIVE_WINDOW_KEY = "zan.shell.activeWindowId.v1";
 const CMD_BUS_CHANNEL = "zan-shell-cmd";
 const CMD_BUS_STORAGE_KEY = "zan.shell.cmd.v1";
 const CURRENT_SCHEMA_VERSION = 2;
 
 const LEGACY_DEMO_BOOKMARK_IDS = new Set(["bm-1", "bm-2", "bm-3"]);
-const LEGACY_DEMO_HISTORY_URLS = new Set([
-  "https://gridbyexample.com/examples/",
-  "https://developer.mozilla.org/en-US/docs/Web/CSS/grid",
-  "https://wpt.fyi/results/css",
+const LEGACY_DEMO_HISTORY_FINGERPRINTS = new Set([
+  "https://gridbyexample.com/examples/|Grid by Example|14",
+  "https://developer.mozilla.org/en-US/docs/Web/CSS/grid|grid - CSS | MDN|6",
+  "https://wpt.fyi/results/css|WPT Dashboard: css|9",
 ]);
 const LEGACY_DEMO_ARCHIVED_IDS = new Set(["arch-1", "arch-2"]);
 const LEGACY_DEMO_DOWNLOAD_IDS = new Set(["dl-1", "dl-2", "dl-3"]);
@@ -135,6 +136,24 @@ export function saveSessionTabSpaces(map: Record<number, string>): void {
   }
 }
 
+function loadSessionActiveSpaceId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(ACTIVE_SPACE_SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionActiveSpaceId(spaceId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(ACTIVE_SPACE_SESSION_KEY, spaceId);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, base: PersistedShellData): PersistedShellData {
   const needsSeedStrip = (parsed.schemaVersion ?? 1) < CURRENT_SCHEMA_VERSION;
   const folders = Array.isArray(parsed.folders)
@@ -159,7 +178,9 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
     : base.bookmarks;
   const history = Array.isArray(parsed.history)
     ? needsSeedStrip
-      ? parsed.history.filter((h) => !LEGACY_DEMO_HISTORY_URLS.has(h.url))
+      ? parsed.history.filter(
+          (h) => !LEGACY_DEMO_HISTORY_FINGERPRINTS.has(`${h.url}|${h.title}|${h.visitCount}`),
+        )
       : parsed.history
     : base.history;
   const archivedTabs = Array.isArray(parsed.archivedTabs)
@@ -486,7 +507,14 @@ export function useZanShell() {
   const [hostInfo, setHostInfo] = useState<ZanHostInfo | null>(null);
   const [hostError, setHostError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<ZanSnapshot | null>(null);
-  const [data, setData] = useState<PersistedShellData>(() => loadPersistedData(bridge.isNativeHost));
+  const [data, setData] = useState<PersistedShellData>(() => {
+    const loaded = loadPersistedData(bridge.isNativeHost);
+    const sessionSpace = loadSessionActiveSpaceId();
+    if (sessionSpace && loaded.spaces.some((s) => s.id === sessionSpace)) {
+      return { ...loaded, activeSpaceId: sessionSpace };
+    }
+    return loaded;
+  });
 
   // Unique per-window ID so cross-WebView overlay commands target ONLY the owning shell window
   const windowIdRef = useRef<string>("");
@@ -577,7 +605,14 @@ export function useZanShell() {
     if (typeof window === "undefined") return;
     const onStorage = (e: StorageEvent) => {
       if (e.key !== STORAGE_KEY) return;
-      setData(loadPersistedData(bridge.isNativeHost));
+      const reloaded = loadPersistedData(bridge.isNativeHost);
+      // Preserve THIS window's own activeSpaceId across cross-window localStorage updates.
+      setData((prev) => {
+        const keepSpace = reloaded.spaces.some((s) => s.id === prev.activeSpaceId)
+          ? prev.activeSpaceId
+          : reloaded.activeSpaceId;
+        return { ...reloaded, activeSpaceId: keepSpace };
+      });
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
@@ -923,13 +958,19 @@ export function useZanShell() {
 
   const setSidebarCollapsed = useCallback(
     async (collapsed: boolean) => {
-      await bridge.setSidebarCollapsed(collapsed);
-      // v0.2.2 host resolves setSidebarCollapsed without pushing a snapshot; refresh explicitly.
-      try {
-        const fresh = await bridge.getSnapshot();
-        setSnapshot(fresh);
-      } catch {
+      const ok = await bridge.setSidebarCollapsed(collapsed);
+      if (ok !== false) {
+        // v0.2.2 host applies RequestCollapse asynchronously without pushing a snapshot;
+        // update immediately for responsive toggle, then reconcile with host once settled.
         setSnapshot((prev) => (prev ? { ...prev, sidebar: { ...prev.sidebar, collapsed } } : prev));
+      }
+      if (typeof window !== "undefined") {
+        window.setTimeout(() => {
+          void bridge
+            .getSnapshot()
+            .then((fresh) => setSnapshot(fresh))
+            .catch(() => {});
+        }, 180);
       }
     },
     [bridge],
@@ -1137,7 +1178,9 @@ export function useZanShell() {
           spaceId,
           targetWindowId: overlayTargetWindowIdRef.current || undefined,
         });
+        return;
       }
+      saveSessionActiveSpaceId(spaceId);
       setData((prev) => ({ ...prev, activeSpaceId: spaceId }));
       setSidebarMode("tabs");
     },
@@ -1159,6 +1202,7 @@ export function useZanShell() {
       name: trimmed,
       theme,
     };
+    saveSessionActiveSpaceId(newSpace.id);
     setData((prev) => ({
       ...prev,
       spaces: [...prev.spaces, newSpace],

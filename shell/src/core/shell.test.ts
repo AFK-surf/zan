@@ -394,5 +394,23 @@ describe("MockZanBridge contract parity with host-api.d.ts", () => {
     expect(migrated.archivedTabs).toEqual([]);
     expect(migrated.downloads).toEqual([]);
     expect(migrated.boosts).toEqual([]);
+
+    // Real user visit to MDN CSS Grid URL (visitCount=1) must NOT be stripped as a demo seed
+    const realVisitMdn = {
+      ...defaultPersistedData(true),
+      schemaVersion: undefined,
+      history: [
+        {
+          url: "https://developer.mozilla.org/en-US/docs/Web/CSS/grid",
+          title: "developer.mozilla.org",
+          host: "developer.mozilla.org",
+          visitCount: 1,
+          lastVisit: 123,
+        },
+      ],
+    };
+    const migratedReal = migrateLegacyNativeData(realVisitMdn, defaultPersistedData(true));
+    expect(migratedReal.history.length).toBe(1);
+    expect(migratedReal.history[0]?.url).toBe("https://developer.mozilla.org/en-US/docs/Web/CSS/grid");
   });
 });
