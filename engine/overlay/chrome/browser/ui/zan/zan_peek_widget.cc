@@ -14,6 +14,8 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -63,6 +65,9 @@ constexpr int kBarHorizontalPadding = 12;
 constexpr int kBarButtonSpacing = 6;
 constexpr SkColor kVeilColor = SkColorSetARGB(0x47, 0x0A, 0x0E, 0x18);
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
+constexpr char16_t kSplitTooltip[] = u"Open next to the current tab in Split View";
+constexpr char16_t kSplitDisabledTooltip[] =
+    u"Current tab is already in Split View";
 
 }  // namespace
 
@@ -92,14 +97,12 @@ class ZanPeekRootView : public views::View {
     open_as_tab_->SetTooltipText(u"Open this page as a tab");
     split_ = card_->AddChildView(std::make_unique<views::MdTextButton>(
         std::move(on_split), u"Split View"));
-    split_->SetTooltipText(u"Open next to the current tab in Split View");
+    split_->SetTooltipText(kSplitTooltip);
     close_ = card_->AddChildView(
         std::make_unique<views::MdTextButton>(on_close_, u"Close"));
     close_->SetTooltipText(u"Close Peek (Esc)");
 
     web_view_ = card_->AddChildView(std::move(web_view));
-    web_view_->holder()->SetNativeViewCornerRadii(gfx::RoundedCornersF(
-        0, 0, kCardCornerRadius - 1, kCardCornerRadius - 1));
 
     AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
   }
@@ -110,6 +113,21 @@ class ZanPeekRootView : public views::View {
   views::WebView* web_view() { return web_view_; }
 
   void SetTitle(std::u16string_view title) { title_->SetText(title); }
+
+  // A tab can only belong to one split, so the button is disabled (with an
+  // explanation) instead of failing silently when the active tab is split.
+  void SetSplitEnabled(bool enabled) {
+    split_->SetEnabled(enabled);
+    split_->SetTooltipText(enabled ? kSplitTooltip : kSplitDisabledTooltip);
+  }
+
+  // NativeViewHost can only clip once its native view is attached to the
+  // widget (before that SetNativeViewCornerRadii() returns false), so this is
+  // called after the widget is shown with the WebContents attached.
+  void ApplyWebViewCornerRadii() {
+    web_view_->holder()->SetNativeViewCornerRadii(gfx::RoundedCornersF(
+        0, 0, kCardCornerRadius - 1, kCardCornerRadius - 1));
+  }
 
   // views::View:
   void Layout(PassKey) override {
@@ -372,8 +390,12 @@ void ZanPeekWidget::ShowAndFocus() {
     paint_as_active_lock_ = browser_widget->LockPaintAsActive();
   }
   SyncBounds();
+  UpdateControls();
   widget_->Show();
   widget_->Activate();
+  if (root_view_) {
+    root_view_->ApplyWebViewCornerRadii();
+  }
   if (web_view_) {
     web_view_->RequestFocus();
   }
@@ -506,7 +528,24 @@ void ZanPeekWidget::NotifyStateChanged() {
   if (root_view_ && contents_) {
     root_view_->SetTitle(contents_->GetTitle());
   }
+  UpdateControls();
   state_changed_callbacks_.Notify();
+}
+
+bool ZanPeekWidget::CanPromoteToSplit() const {
+  TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
+  if (!model) {
+    return false;
+  }
+  const int active = model->active_index();
+  return active != TabStripModel::kNoTab &&
+         !model->GetSplitForTab(active).has_value();
+}
+
+void ZanPeekWidget::UpdateControls() {
+  if (root_view_) {
+    root_view_->SetSplitEnabled(CanPromoteToSplit());
+  }
 }
 
 void ZanPeekWidget::CloseIfFocusMovedToBrowser() {
@@ -526,13 +565,12 @@ content::WebContents* ZanPeekWidget::OpenURLFromTab(
     const content::OpenURLParams& params,
     base::OnceCallback<void(content::NavigationHandle&)>
         navigation_handle_callback) {
-  if (source != contents_.get()) {
+  // Same trust boundary as Open(): a Peek page may only reach http(s), in
+  // place or in any other disposition.
+  if (source != contents_.get() || !IsAllowedUrl(params.url)) {
     return nullptr;
   }
   if (params.disposition == WindowOpenDisposition::kCurrentTab) {
-    if (!IsAllowedUrl(params.url)) {
-      return nullptr;
-    }
     content::NavigationController::LoadURLParams load_params(params);
     base::WeakPtr<content::NavigationHandle> handle =
         source->GetController().LoadURLWithParams(load_params);
@@ -541,12 +579,29 @@ content::WebContents* ZanPeekWidget::OpenURLFromTab(
     }
     return source;
   }
-  // New tab / window dispositions (Cmd/Ctrl+click, middle click) open in the
-  // browser window as regular tabs.
-  if (browser_) {
-    browser_->OpenGURL(params.url, params.disposition);
+  // Cmd/Ctrl+click, middle click and window.open-style navigations open as
+  // real tabs/popups of this browser window. Everything else (new window, off
+  // the record, save-to-disk, ...) is refused.
+  if (!browser_ ||
+      (params.disposition != WindowOpenDisposition::kNewForegroundTab &&
+       params.disposition != WindowOpenDisposition::kNewBackgroundTab &&
+       params.disposition != WindowOpenDisposition::kNewPopup)) {
+    return nullptr;
   }
-  return nullptr;
+  // FillNavigateParamsFromOpenURLParams() keeps the renderer context
+  // (initiator origin/frame/process, referrer, is_renderer_initiated, user
+  // gesture, post data, source SiteInstance) exactly as Chrome's own tab
+  // delegate does, instead of a browser-initiated OpenGURL().
+  NavigateParams nav_params(browser_.get(), params.url, params.transition);
+  nav_params.FillNavigateParamsFromOpenURLParams(params);
+  // The Peek WebContents is not a tab of this window; don't let the navigator
+  // treat it as the source tab for placement/opener bookkeeping.
+  nav_params.source_contents = nullptr;
+  base::WeakPtr<content::NavigationHandle> handle = ::Navigate(&nav_params);
+  if (handle && navigation_handle_callback) {
+    std::move(navigation_handle_callback).Run(*handle);
+  }
+  return nav_params.navigated_or_inserted_contents;
 }
 
 content::WebContents* ZanPeekWidget::AddNewContents(

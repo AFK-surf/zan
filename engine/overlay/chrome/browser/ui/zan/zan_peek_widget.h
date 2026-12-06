@@ -128,6 +128,8 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   // ownership to the caller.
   std::unique_ptr<content::WebContents> TakeContents();
   void CloseIfFocusMovedToBrowser();
+  bool CanPromoteToSplit() const;
+  void UpdateControls();
   void DeletePending();
   void NotifyStateChanged();
 

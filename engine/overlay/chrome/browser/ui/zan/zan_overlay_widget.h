@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
@@ -55,6 +56,15 @@ class ZanOverlayWidget : public views::WidgetObserver {
   // (`{kind:"cmdk", intent, scope?, initialQuery?, targetWindowId?}`) to the
   // overlay page. Returns false when the browser window is not available.
   bool Show(base::DictValue request);
+
+  // Entry point for host-side triggers that are not the sidebar page, e.g.
+  // the base engine's (2B) browser accelerators for Cmd+K / Cmd+L / Cmd+T
+  // while a web page has focus. `intent` is "command" | "navigate" | "newTab"
+  // (anything else falls back to "command"), `scope` is "all" | "tabs", and
+  // `initial_query` pre-fills the palette (e.g. the active URL for Cmd+L).
+  bool ShowFromHost(const std::string& intent,
+                    const std::string& scope,
+                    const std::string& initial_query = std::string());
 
   // Hides the overlay and tells the overlay page to reset. Returns whether it
   // was showing. Never destroys the WebContents, so it is safe to call from

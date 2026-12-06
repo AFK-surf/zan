@@ -107,6 +107,22 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   return true;
 }
 
+bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
+                                    const std::string& scope,
+                                    const std::string& initial_query) {
+  base::DictValue request;
+  request.Set("kind", "cmdk");
+  request.Set("intent", (intent == "navigate" || intent == "newTab")
+                            ? intent
+                            : std::string("command"));
+  request.Set("scope", scope == "tabs" ? std::string("tabs")
+                                       : std::string("all"));
+  if (!initial_query.empty()) {
+    request.Set("initialQuery", initial_query);
+  }
+  return Show(std::move(request));
+}
+
 bool ZanOverlayWidget::Hide() {
   if (!IsShowing()) {
     return false;
