@@ -4,84 +4,31 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zan Browser</title>
-  <meta name="description" content="Zan is a desktop browser for macOS and Windows with tabs in a vertical sidebar, organised into Spaces. Built on Chromium M159.">
+  <meta name="description" content="Download Zan for macOS (Apple Silicon) or Windows (x64).">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
-  <meta property="og:title" content="Zan Browser">
-  <meta property="og:description" content="Tabs in a sidebar, organised into Spaces. Built on Chromium M159 for macOS and Windows.">
-  <meta property="og:image" content="/assets/shell-light.webp">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="bar wrap">
-    <a class="mark" href="/" aria-label="Zan home">Zan</a>
-    <a class="bar-link" href="https://github.com/AFK-surf/zan/releases">Releases</a>
-  </header>
-
-  <main>
-    <section class="hero wrap">
-      <h1>Tabs in a sidebar, organised into&nbsp;Spaces.</h1>
-      <p class="lede">Zan is a desktop browser for macOS and Windows, built on Chromium&nbsp;M159. Sites and Chrome extensions work as they do in Chrome.</p>
-
-      <div class="downloads" role="group" aria-label="Download Zan">
-        <a class="dl" data-platform="macos" href="https://github.com/AFK-surf/zan/releases/latest">
-          <span class="dl-title">Download for macOS</span>
-          <span class="dl-sub" data-label>Apple Silicon, DMG</span>
-        </a>
-        <a class="dl" data-platform="windows" href="https://github.com/AFK-surf/zan/releases/latest">
-          <span class="dl-title">Download for Windows</span>
-          <span class="dl-sub" data-label>x64, one-click installer</span>
-        </a>
-      </div>
-
-      <ul class="notes">
-        <li>The Mac app is signed and notarized with the AFK Developer&nbsp;ID.</li>
-        <li>The Windows installer sets Zan up for the current user, with no administrator prompt.</li>
-        <li class="version" hidden></li>
-      </ul>
-    </section>
-
-    <figure class="shot wrap">
-      <div class="shot-frame">
-        <picture>
-          <source srcset="/assets/shell-compact-dark.webp" media="(max-width: 720px) and (prefers-color-scheme: dark)" width="1440" height="1560">
-          <source srcset="/assets/shell-compact-light.webp" media="(max-width: 720px)" width="1440" height="1560">
-          <source srcset="/assets/shell-dark.webp" media="(prefers-color-scheme: dark)" width="2560" height="1600">
-          <img src="/assets/shell-light.webp" width="2560" height="1600" alt="Zan window: a sidebar with favorites, a Research folder, today’s tabs and a media player beside an open article.">
-        </picture>
-      </div>
-      <figcaption>The Zan shell rendered from <code>shell/public</code>. In the app, the page area is Chromium’s own web content.</figcaption>
-    </figure>
-
-    <section class="built wrap" aria-labelledby="built-title">
-      <h2 id="built-title">How it is built</h2>
-      <dl>
-        <div>
-          <dt>Chromium M159 underneath</dt>
-          <dd>A prebuilt <code>//chrome</code> host keeps Chromium’s multi-process sandbox, autofill and tab model. Zan changes five existing files, about 35 lines.</dd>
-        </div>
-        <div>
-          <dt>Vertical Spaces</dt>
-          <dd>Each Space has its own pinned favorites, folders, tabs and gradient theme, in a sidebar instead of a tab strip.</dd>
-        </div>
-        <div>
-          <dt>Split View and MV3 extensions</dt>
-          <dd>Two pages side by side with Chromium’s native Split View. Manifest V3 extensions install and run unchanged.</dd>
-        </div>
-        <div>
-          <dt>A shell that reloads in place</dt>
-          <dd>The sidebar is a web bundle talking to the browser over <code>window.zan</code>. Edit it and reload the interface without restarting Chromium.</dd>
-        </div>
-      </dl>
-    </section>
+  <main class="stage">
+    <h1 class="mark">Zan</h1>
+    <div class="downloads" role="group" aria-label="Download Zan">
+      <a class="dl" data-platform="macos" href="https://github.com/AFK-surf/zan/releases/latest">
+        <span class="dl-title">Download for macOS</span>
+        <span class="dl-sub" data-label>Apple Silicon, DMG</span>
+      </a>
+      <a class="dl" data-platform="windows" href="https://github.com/AFK-surf/zan/releases/latest">
+        <span class="dl-title">Download for Windows</span>
+        <span class="dl-sub" data-label>x64, Installer</span>
+      </a>
+    </div>
+    <p class="version" hidden></p>
   </main>
-
-  <footer class="foot wrap">
-    <span>Zan</span>
-    <a href="https://github.com/AFK-surf/zan/releases">All releases and checksums</a>
+  <footer class="foot">
+    <a href="https://github.com/AFK-surf/zan/releases">Releases</a>
   </footer>
 </body>
 </html>

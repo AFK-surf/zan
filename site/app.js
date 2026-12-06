@@ -21,8 +21,8 @@
         if (typeof item.label === "string" && item.label) el.querySelector("[data-label]").textContent = item.label;
       });
       if (typeof cfg.version === "string" && cfg.version) {
-        var v = document.querySelector(".notes .version");
-        v.textContent = "Current version " + cfg.version + ".";
+        var v = document.querySelector(".version");
+        v.textContent = "Version " + cfg.version;
         v.hidden = false;
       }
     })
