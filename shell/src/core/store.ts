@@ -6,6 +6,8 @@ import type {
   CaptureSheetState,
   FavoriteItem,
   FolderItem,
+  HistoryItem,
+  LibraryFile,
   LibrarySection,
   MiniPlayerState,
   PageLayout,
@@ -24,8 +26,10 @@ import type {
   ZanHostInfo,
   ZanOverlayRequest,
   ZanProfileInfo,
+  ZanSiteSecurityInfo,
   ZanSnapshot,
   ZanTab,
+  ZanWindowInfo,
 } from "./types";
 import { getZanBridge, type ZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
@@ -36,6 +40,21 @@ import {
   normalizeExtensionList,
   openExtensionsManager,
 } from "./extensions";
+import {
+  BOOST_STYLE_KEY,
+  buildBoostCss,
+  formatByteSize,
+  hostSupportsBrowserData,
+  hostSupportsPagePrimitives,
+  hostSupportsTabMeta,
+  hostSupportsWindowControls,
+  mapDownloadEntryToLibraryFile,
+  mapNativeBookmark,
+  mapNativeClosedTab,
+  mapNativeHistory,
+  NATIVE_READER_CSS,
+  READER_STYLE_KEY,
+} from "./primitives";
 import {
   cleanTrackingUrl,
   createSpaceDefaultTheme,
@@ -82,6 +101,11 @@ const OVERLAY_FORWARDED_ACTIONS = new Set([
   "toggle_bookmark",
   "toggle_bookmarks_bar",
   "toggle_dark_chrome",
+  "toggle_top_toolbar",
+  "open_little_arc",
+  "new_window",
+  "duplicate_tab",
+  "discard_tab",
   "reopen_tab",
   "shortcuts",
   "capture_screenshot",
@@ -783,10 +807,111 @@ export function useZanShell() {
 
   const hasOverlayHost = Boolean(hostInfo?.capabilities.includes("overlay"));
   const hasProfileHost = Boolean(hostInfo?.capabilities.includes("profiles"));
+  const hasTabMetaHost = hostSupportsTabMeta(hostInfo);
+  const hasBrowserDataHost = hostSupportsBrowserData(hostInfo, bridge);
+  const hasPagePrimitivesHost = hostSupportsPagePrimitives(hostInfo, bridge);
+  const hasWindowControlsHost = hostSupportsWindowControls(hostInfo, bridge);
   // Arc Peek is host-backed everywhere (native ZanPeekWidget or MockZanBridge).
   // Hosts without "peek" (e.g. engine v0.2.2) keep every Peek entry point hidden.
   const hasPeekHost = Boolean(hostInfo?.capabilities.includes("peek")) && typeof bridge.openPeek === "function";
   const peekUrl: string | null = hasPeekHost && snapshot?.peek?.open ? snapshot.peek.url || null : null;
+
+  // 2C native browserData state (real Chromium Bookmarks / History / Downloads / TabRestore)
+  const [nativeBookmarks, setNativeBookmarks] = useState<BookmarkItem[]>([]);
+  const [nativeHistory, setNativeHistory] = useState<HistoryItem[]>([]);
+  const [nativeDownloads, setNativeDownloads] = useState<LibraryFile[]>([]);
+  const [nativeClosedTabs, setNativeClosedTabs] = useState<ArchivedTabItem[]>([]);
+  const historyQuerySeqRef = useRef(0);
+
+  // 2E native windowControls state (TLS site security, same-profile windows)
+  const [siteSecurity, setSiteSecurity] = useState<ZanSiteSecurityInfo | null>(null);
+  const [windowsList, setWindowsList] = useState<ZanWindowInfo[]>([]);
+  const securitySeqRef = useRef(0);
+  const lastThemeHexRef = useRef<string>("");
+
+  const refreshNativeBookmarks = useCallback(async () => {
+    if (!hasBrowserDataHost || typeof bridge.listBookmarks !== "function") return;
+    try {
+      const list = await bridge.listBookmarks();
+      if (Array.isArray(list)) setNativeBookmarks(list.map(mapNativeBookmark));
+    } catch {
+      // keep last known list
+    }
+  }, [hasBrowserDataHost, bridge]);
+
+  const searchHostHistory = useCallback(
+    async (query = "") => {
+      if (!hasBrowserDataHost || typeof bridge.queryHistory !== "function") return;
+      const seq = ++historyQuerySeqRef.current;
+      try {
+        const rows = await bridge.queryHistory(query, query.trim() ? 30 : 60);
+        if (historyQuerySeqRef.current === seq && Array.isArray(rows)) {
+          setNativeHistory(rows.map(mapNativeHistory));
+        }
+      } catch {
+        // ignore transient query errors
+      }
+    },
+    [hasBrowserDataHost, bridge],
+  );
+
+  const refreshNativeClosedTabs = useCallback(async () => {
+    if (!hasBrowserDataHost || typeof bridge.listRecentlyClosed !== "function") return;
+    try {
+      const rows = await bridge.listRecentlyClosed(30);
+      if (Array.isArray(rows)) {
+        const spaceId = activeSpaceIdRef.current || "work";
+        setNativeClosedTabs(rows.map((r) => mapNativeClosedTab(r, spaceId)));
+      }
+    } catch {
+      // ignore
+    }
+  }, [hasBrowserDataHost, bridge]);
+
+  const refreshNativeDownloads = useCallback(async () => {
+    if (!hasBrowserDataHost || typeof bridge.listDownloads !== "function") return;
+    try {
+      const rows = await bridge.listDownloads();
+      if (Array.isArray(rows)) setNativeDownloads(rows.map(mapDownloadEntryToLibraryFile));
+    } catch {
+      // ignore
+    }
+  }, [hasBrowserDataHost, bridge]);
+
+  const refreshWindows = useCallback(async () => {
+    if (!hasWindowControlsHost || typeof bridge.listWindows !== "function") return;
+    try {
+      const list = await bridge.listWindows();
+      if (Array.isArray(list)) setWindowsList(list);
+    } catch {
+      // ignore
+    }
+  }, [hasWindowControlsHost, bridge]);
+
+  useEffect(() => {
+    if (!hasBrowserDataHost) return;
+    let alive = true;
+    const unsubDownloads = bridge.on("downloads", (list) => {
+      if (alive && Array.isArray(list)) {
+        setNativeDownloads(list.map(mapDownloadEntryToLibraryFile));
+      }
+    });
+    void refreshNativeBookmarks();
+    void searchHostHistory("");
+    void refreshNativeDownloads();
+    void refreshNativeClosedTabs();
+    return () => {
+      alive = false;
+      unsubDownloads();
+    };
+  }, [
+    hasBrowserDataHost,
+    bridge,
+    refreshNativeBookmarks,
+    searchHostHistory,
+    refreshNativeDownloads,
+    refreshNativeClosedTabs,
+  ]);
 
   const openPeek = useCallback(
     async (rawUrl: string): Promise<boolean> => {
@@ -1084,10 +1209,15 @@ export function useZanShell() {
       }
       const rawFolder = tabFolderById[t.id] !== undefined ? tabFolderById[t.id] : urlMeta?.folderId || "";
       const folderId = rawFolder && validFolderIds.has(rawFolder) ? rawFolder : "";
-      const audio = tabAudioById[t.id] ?? {
-        playing: Boolean(urlMeta?.playingAudio),
-        muted: Boolean(urlMeta?.muted),
-      };
+      const audio = hasTabMetaHost
+        ? {
+            playing: Boolean(t.audible),
+            muted: Boolean(t.muted),
+          }
+        : tabAudioById[t.id] ?? {
+            playing: Boolean(urlMeta?.playingAudio),
+            muted: Boolean(urlMeta?.muted),
+          };
       return {
         ...t,
         spaceId,
@@ -1095,11 +1225,11 @@ export function useZanShell() {
         favoriteId: matchedFav ? matchedFav.id : "",
         playingAudio: audio.playing,
         muted: audio.muted,
-        unloaded: false,
+        unloaded: hasTabMetaHost ? Boolean(t.discarded) : false,
         readerMode: Boolean(tabReaderById[t.id]),
       };
     });
-  }, [rawTabs, data.spaces, data.folders, data.favorites, data.tabMetaByUrl, data.activeSpaceId, tabSpaceById, tabFolderById, tabAudioById, tabReaderById]);
+  }, [rawTabs, hasTabMetaHost, data.spaces, data.folders, data.favorites, data.tabMetaByUrl, data.activeSpaceId, tabSpaceById, tabFolderById, tabAudioById, tabReaderById]);
 
   const activeTab = useMemo(() => tabs.find((t) => t.active) || tabs[0] || null, [tabs]);
 
@@ -1226,8 +1356,11 @@ export function useZanShell() {
         }));
       }
       await bridge.closeTab(id);
+      if (hasBrowserDataHost) {
+        window.setTimeout(() => void refreshNativeClosedTabs(), 120);
+      }
     },
-    [bridge, tabs],
+    [bridge, tabs, hasBrowserDataHost, refreshNativeClosedTabs],
   );
 
   const navigate = useCallback(
@@ -1588,19 +1721,60 @@ export function useZanShell() {
     });
   }, []);
 
-  // === Boosts, Bookmarks, Audio, Reader, Zoom ===
-  const saveBoost = useCallback((boost: SiteBoost) => {
-    setData((prev) => {
-      const exists = prev.boosts.some((b) => b.host === boost.host);
-      return {
-        ...prev,
-        boosts: exists ? prev.boosts.map((b) => (b.host === boost.host ? boost : b)) : [boost, ...prev.boosts],
-      };
-    });
-  }, []);
+  // === Boosts, Bookmarks, Audio, Reader, Zoom, Downloads, Window Controls ===
+  const applyBoostToTab = useCallback(
+    async (tabId: number, boost: SiteBoost | null) => {
+      if (!hasPagePrimitivesHost) return;
+      if (boost && boost.enabled && typeof bridge.injectStyle === "function") {
+        const css = buildBoostCss(boost);
+        if (css) {
+          await bridge.injectStyle(tabId, css, BOOST_STYLE_KEY).catch(() => {});
+          return;
+        }
+      }
+      if (typeof bridge.removeStyle === "function") {
+        await bridge.removeStyle(tabId, BOOST_STYLE_KEY).catch(() => {});
+      }
+    },
+    [hasPagePrimitivesHost, bridge],
+  );
 
-  const toggleBookmarkActive = useCallback(() => {
+  const saveBoost = useCallback(
+    (boost: SiteBoost) => {
+      setData((prev) => {
+        const exists = prev.boosts.some((b) => b.host === boost.host);
+        return {
+          ...prev,
+          boosts: exists ? prev.boosts.map((b) => (b.host === boost.host ? boost : b)) : [boost, ...prev.boosts],
+        };
+      });
+      if (hasPagePrimitivesHost && activeTab && isPeekableUrl(activeTab.url) && shellUrlParts(activeTab.url).host === boost.host) {
+        void applyBoostToTab(activeTab.id, boost);
+      }
+    },
+    [hasPagePrimitivesHost, activeTab, applyBoostToTab],
+  );
+
+  const toggleBookmarkActive = useCallback(async () => {
     if (!activeTab || !activeTab.url || activeTab.url.startsWith("chrome://")) return;
+    if (hasBrowserDataHost && typeof bridge.toggleBookmark === "function") {
+      try {
+        const res = await bridge.toggleBookmark(
+          activeTab.url,
+          activeTab.title || shellUrlParts(activeTab.url).host,
+          "",
+        );
+        await refreshNativeBookmarks();
+        showToast({
+          kind: "success",
+          title: res.bookmarked ? "Saved to Bookmarks" : "Removed bookmark",
+          subtitle: shellUrlParts(activeTab.url).host,
+        });
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not update bookmark", subtitle: String(err) });
+      }
+      return;
+    }
     setData((prev) => {
       const existing = prev.bookmarks.find((b) => b.url === activeTab.url);
       if (existing) {
@@ -1615,20 +1789,87 @@ export function useZanShell() {
       };
       return { ...prev, bookmarks: [next, ...prev.bookmarks] };
     });
-  }, [activeTab, activeSpace]);
+  }, [activeTab, activeSpace, hasBrowserDataHost, bridge, refreshNativeBookmarks, showToast]);
 
-  const toggleTabMute = useCallback((tabId: number) => {
-    setTabAudioById((prev) => {
-      const cur = prev[tabId] || { playing: true, muted: false };
-      return { ...prev, [tabId]: { ...cur, muted: !cur.muted } };
-    });
-  }, []);
+  const toggleTabMute = useCallback(
+    (tabId: number) => {
+      if (hasTabMetaHost && typeof bridge.setTabMuted === "function") {
+        const cur = tabs.find((t) => t.id === tabId);
+        void bridge.setTabMuted(tabId, !cur?.muted).catch(() => {});
+        return;
+      }
+      setTabAudioById((prev) => {
+        const cur = prev[tabId] || { playing: true, muted: false };
+        return { ...prev, [tabId]: { ...cur, muted: !cur.muted } };
+      });
+    },
+    [hasTabMetaHost, bridge, tabs],
+  );
 
-  const toggleReaderMode = useCallback((tabId?: number) => {
-    const id = tabId ?? activeTab?.id;
-    if (id === undefined) return;
-    setTabReaderById((prev) => ({ ...prev, [id]: !prev[id] }));
-  }, [activeTab]);
+  const duplicateTab = useCallback(
+    async (tabId?: number) => {
+      const targetId = tabId ?? activeTab?.id;
+      if (targetId === undefined) return;
+      if (hasTabMetaHost && typeof bridge.duplicateTab === "function") {
+        await bridge.duplicateTab(targetId).catch(() => {});
+        return;
+      }
+      const target = tabs.find((t) => t.id === targetId);
+      if (target?.url) await createTab(target.url);
+    },
+    [activeTab?.id, hasTabMetaHost, bridge, tabs, createTab],
+  );
+
+  const discardTab = useCallback(
+    async (tabId: number) => {
+      if (!hasTabMetaHost || typeof bridge.discardTab !== "function") return;
+      try {
+        const ok = await bridge.discardTab(tabId);
+        if (ok) showToast({ kind: "info", title: "Tab put to sleep" });
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not sleep tab", subtitle: String(err) });
+      }
+    },
+    [hasTabMetaHost, bridge, showToast],
+  );
+
+  const toggleReaderMode = useCallback(
+    async (tabId?: number) => {
+      const id = tabId ?? activeTab?.id;
+      if (id === undefined) return;
+      const enabling = !tabReaderById[id];
+      if (hasPagePrimitivesHost && typeof bridge.injectStyle === "function" && typeof bridge.removeStyle === "function") {
+        try {
+          if (enabling) {
+            await bridge.injectStyle(id, NATIVE_READER_CSS, READER_STYLE_KEY);
+            setTabReaderById((prev) => ({ ...prev, [id]: true }));
+            if (typeof bridge.extractReadableText === "function") {
+              const extracted = await bridge.extractReadableText(id).catch(() => null);
+              if (extracted && extracted.wordCount > 0) {
+                showToast({
+                  kind: "info",
+                  title: "Reader mode enabled",
+                  subtitle: `${extracted.wordCount} words`,
+                });
+              }
+            }
+          } else {
+            await bridge.removeStyle(id, READER_STYLE_KEY);
+            setTabReaderById((prev) => ({ ...prev, [id]: false }));
+          }
+        } catch (err) {
+          showToast({
+            kind: "info",
+            title: "Reader mode unavailable",
+            subtitle: String(err).includes("restricted_url") ? "Only available on http(s) pages." : String(err),
+          });
+        }
+        return;
+      }
+      setTabReaderById((prev) => ({ ...prev, [id]: enabling }));
+    },
+    [activeTab?.id, tabReaderById, hasPagePrimitivesHost, bridge, showToast],
+  );
 
   const copyCleanUrl = useCallback(
     async (rawUrl?: string) => {
@@ -1644,17 +1885,66 @@ export function useZanShell() {
     [activeTab, showToast],
   );
 
+  const openDownload = useCallback(
+    async (id: number) => {
+      if (!hasBrowserDataHost || typeof bridge.openDownload !== "function") return;
+      try {
+        const ok = await bridge.openDownload(id);
+        if (!ok) showToast({ kind: "info", title: "Download cannot be opened yet" });
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not open download", subtitle: String(err) });
+      }
+    },
+    [hasBrowserDataHost, bridge, showToast],
+  );
+
+  const showDownloadInFolder = useCallback(
+    async (id: number) => {
+      if (!hasBrowserDataHost || typeof bridge.showDownloadInFolder !== "function") return;
+      try {
+        const ok = await bridge.showDownloadInFolder(id);
+        if (!ok) showToast({ kind: "info", title: "File is no longer available in folder" });
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not show file", subtitle: String(err) });
+      }
+    },
+    [hasBrowserDataHost, bridge, showToast],
+  );
+
+  const cancelDownload = useCallback(
+    async (id: number) => {
+      if (!hasBrowserDataHost || typeof bridge.cancelDownload !== "function") return;
+      try {
+        await bridge.cancelDownload(id);
+        await refreshNativeDownloads();
+      } catch {
+        // ignore
+      }
+    },
+    [hasBrowserDataHost, bridge, refreshNativeDownloads],
+  );
+
   const reopenClosedTab = useCallback(
     async (item?: ArchivedTabItem) => {
-      const target = item || data.archivedTabs[0];
+      const effectiveList = hasBrowserDataHost
+        ? [...nativeClosedTabs, ...data.archivedTabs.filter((a) => !nativeClosedTabs.some((n) => n.url === a.url))]
+        : data.archivedTabs;
+      const target = item || effectiveList[0];
       if (!target) return;
+      if (target.nativeSessionId && hasBrowserDataHost && typeof bridge.restoreClosedTab === "function") {
+        const ok = await bridge.restoreClosedTab(target.nativeSessionId).catch(() => false);
+        if (ok) {
+          await refreshNativeClosedTabs();
+          return;
+        }
+      }
       setData((prev) => ({
         ...prev,
         archivedTabs: prev.archivedTabs.filter((a) => a.id !== target.id),
       }));
       await createTab(target.url);
     },
-    [data.archivedTabs, createTab],
+    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs, bridge, refreshNativeClosedTabs, createTab],
   );
 
   const clearArchivedTabs = useCallback(() => {
@@ -1672,8 +1962,21 @@ export function useZanShell() {
     });
   }, [data.archivedTabs, showToast]);
 
+  const activeHost = activeTab ? shellUrlParts(activeTab.url).host : "";
+  const activeZoom =
+    hasTabMetaHost && typeof activeTab?.zoomPercent === "number"
+      ? activeTab.zoomPercent
+      : activeHost
+        ? data.pageZoomByHost[activeHost] ?? 100
+        : 100;
+
   const adjustZoom = useCallback(
     (delta: number | "reset") => {
+      if (hasTabMetaHost && activeTab && typeof bridge.setTabZoom === "function") {
+        const next = delta === "reset" ? 100 : Math.max(50, Math.min(200, activeZoom + delta));
+        void bridge.setTabZoom(activeTab.id, next).catch(() => {});
+        return;
+      }
       const host = activeTab ? shellUrlParts(activeTab.url).host : "";
       if (!host) return;
       setData((prev) => {
@@ -1682,7 +1985,7 @@ export function useZanShell() {
         return { ...prev, pageZoomByHost: { ...prev.pageZoomByHost, [host]: next } };
       });
     },
-    [activeTab],
+    [hasTabMetaHost, activeTab, activeZoom, bridge],
   );
 
   const toggleAppearance = useCallback(() => {
@@ -1692,7 +1995,28 @@ export function useZanShell() {
     });
   }, [dark]);
 
-  const triggerCapture = useCallback(() => {
+  const triggerCapture = useCallback(async () => {
+    if (hasPagePrimitivesHost && activeTab && typeof bridge.captureVisibleTab === "function") {
+      try {
+        const res = await bridge.captureVisibleTab(activeTab.id);
+        setCaptureSheet({
+          open: true,
+          filename: res.filename,
+          path: res.path,
+          width: res.width,
+          height: res.height,
+          format: "PNG",
+          sizeLabel: formatByteSize(res.sizeBytes),
+        });
+      } catch (err) {
+        showToast({
+          kind: "info",
+          title: "Could not capture page",
+          subtitle: String(err).includes("restricted_url") ? "Only http(s) pages can be captured." : String(err),
+        });
+      }
+      return;
+    }
     const host = activeTab ? shellUrlParts(activeTab.url).host || "page" : "page";
     const stamp = new Date().toISOString().slice(0, 16).replace("T", "-at-").replace(":", ".");
     const filename = `${host}-${stamp}.png`;
@@ -1705,7 +2029,121 @@ export function useZanShell() {
       format: "PNG",
       sizeLabel: "1.4 MB",
     });
-  }, [activeTab]);
+  }, [hasPagePrimitivesHost, activeTab, bridge, showToast]);
+
+  const topToolbarVisible = snapshot?.window?.topToolbarVisible ?? true;
+
+  const toggleTopToolbar = useCallback(async () => {
+    if (!hasWindowControlsHost || typeof bridge.setTopToolbarVisible !== "function") return;
+    try {
+      await bridge.setTopToolbarVisible(!topToolbarVisible);
+    } catch (err) {
+      showToast({ kind: "error", title: "Could not toggle toolbar", subtitle: String(err) });
+    }
+  }, [hasWindowControlsHost, bridge, topToolbarVisible, showToast]);
+
+  const openPageInfo = useCallback(async () => {
+    if (!hasWindowControlsHost || !activeTab || typeof bridge.openPageInfo !== "function") return;
+    setOverlay({ kind: "none" });
+    try {
+      await bridge.openPageInfo(activeTab.id);
+    } catch (err) {
+      showToast({ kind: "error", title: "Could not open site info", subtitle: String(err) });
+    }
+  }, [hasWindowControlsHost, activeTab, bridge, showToast]);
+
+  const openLittleArc = useCallback(
+    async (rawUrl?: string) => {
+      if (!hasWindowControlsHost || typeof bridge.openLittleArc !== "function") return "";
+      try {
+        const target = rawUrl || (activeTab && isPeekableUrl(activeTab.url) ? activeTab.url : "");
+        const winId = await bridge.openLittleArc(target);
+        if (winId) {
+          showToast({
+            kind: "info",
+            title: "Opened in Little Arc",
+            actionLabel: "Move to Main",
+            onAction: () => {
+              if (typeof bridge.promoteWindowToMain === "function") {
+                void bridge.promoteWindowToMain(winId);
+              }
+              setToast(null);
+            },
+          });
+        }
+        return winId;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not open Little Arc", subtitle: String(err) });
+        return "";
+      }
+    },
+    [hasWindowControlsHost, bridge, activeTab, showToast],
+  );
+
+  const newWindow = useCallback(
+    async (profileId?: string) => {
+      if (!hasWindowControlsHost || typeof bridge.newWindow !== "function") return false;
+      try {
+        return await bridge.newWindow(profileId ?? activeProfile.id);
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not open new window", subtitle: String(err) });
+        return false;
+      }
+    },
+    [hasWindowControlsHost, bridge, activeProfile.id, showToast],
+  );
+
+  const moveTabToWindow = useCallback(
+    async (tabId: number, targetWindowId: string) => {
+      if (!hasWindowControlsHost || typeof bridge.moveTabToWindow !== "function") return false;
+      try {
+        const ok = await bridge.moveTabToWindow(tabId, targetWindowId);
+        if (ok) await refreshWindows();
+        return ok;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not move tab", subtitle: String(err) });
+        return false;
+      }
+    },
+    [hasWindowControlsHost, bridge, refreshWindows, showToast],
+  );
+
+  // Sync active tab's real Chromium TLS security state (2E)
+  useEffect(() => {
+    if (!hasWindowControlsHost || !activeTab || typeof bridge.getSiteSecurityInfo !== "function") {
+      setSiteSecurity(null);
+      return;
+    }
+    const seq = ++securitySeqRef.current;
+    void bridge
+      .getSiteSecurityInfo(activeTab.id)
+      .then((info) => {
+        if (securitySeqRef.current === seq) setSiteSecurity(info);
+      })
+      .catch(() => {
+        if (securitySeqRef.current === seq) setSiteSecurity(null);
+      });
+  }, [hasWindowControlsHost, activeTab?.id, activeTab?.url, activeTab?.loading, bridge]);
+
+  // Sync Space primary theme color to native Chromium window frame (2E)
+  useEffect(() => {
+    if (surface !== "shell" || !hasWindowControlsHost || typeof bridge.setWindowThemeColor !== "function") return;
+    const hex = effectiveTheme.points[0]?.hex || "";
+    if (!hex || hex === lastThemeHexRef.current) return;
+    lastThemeHexRef.current = hex;
+    void bridge.setWindowThemeColor(hex).catch(() => {});
+  }, [surface, hasWindowControlsHost, effectiveTheme, bridge]);
+
+  // Auto-apply enabled site Boost CSS when navigating/switching tabs in native host (2D)
+  useEffect(() => {
+    if (surface !== "shell" || !hasPagePrimitivesHost || !activeTab || activeTab.loading || !isPeekableUrl(activeTab.url)) return;
+    const host = shellUrlParts(activeTab.url).host;
+    if (!host) return;
+    const boost = data.boosts.find((b) => b.host === host && b.enabled) || null;
+    if (boost) {
+      void applyBoostToTab(activeTab.id, boost);
+    }
+  }, [surface, hasPagePrimitivesHost, activeTab?.id, activeTab?.url, activeTab?.loading, data.boosts, applyBoostToTab]);
 
   // Unified Action Dispatcher (used by Command Palette, Menus, Keyboard Shortcuts)
   const runAction = useCallback(
@@ -1729,10 +2167,21 @@ export function useZanShell() {
       }
       if (
         bridge.isNativeHost &&
+        !hasPagePrimitivesHost &&
         (actionId === "capture_screenshot" ||
           actionId === "toggle_boosts" ||
-          actionId === "toggle_reader_mode" ||
-          actionId === "toggle_bookmarks_bar")
+          actionId === "toggle_reader_mode")
+      ) {
+        setOverlay({ kind: "none" });
+        return;
+      }
+      if (bridge.isNativeHost && actionId === "toggle_bookmarks_bar") {
+        setOverlay({ kind: "none" });
+        return;
+      }
+      if (
+        !hasWindowControlsHost &&
+        (actionId === "toggle_top_toolbar" || actionId === "open_little_arc" || actionId === "new_window")
       ) {
         setOverlay({ kind: "none" });
         return;
@@ -1792,10 +2241,25 @@ export function useZanShell() {
           break;
         }
         case "toggle_reader_mode":
-          toggleReaderMode();
+          await toggleReaderMode();
           break;
         case "toggle_bookmark":
-          toggleBookmarkActive();
+          await toggleBookmarkActive();
+          break;
+        case "toggle_top_toolbar":
+          await toggleTopToolbar();
+          break;
+        case "open_little_arc":
+          await openLittleArc();
+          break;
+        case "new_window":
+          await newWindow();
+          break;
+        case "duplicate_tab":
+          await duplicateTab();
+          break;
+        case "discard_tab":
+          if (activeTab) await discardTab(activeTab.id);
           break;
         case "toggle_bookmarks_bar":
           setData((prev) => ({ ...prev, bookmarksBarVisible: !prev.bookmarksBarVisible }));
@@ -1837,7 +2301,7 @@ export function useZanShell() {
           setOverlay({ kind: "shortcuts" });
           break;
         case "capture_screenshot":
-          triggerCapture();
+          await triggerCapture();
           break;
         case "reload_shell":
           await reloadShell();
@@ -1872,8 +2336,15 @@ export function useZanShell() {
       surface,
       bridge.isNativeHost,
       hasPeekHost,
+      hasPagePrimitivesHost,
+      hasWindowControlsHost,
       openPeek,
       closePeek,
+      toggleTopToolbar,
+      openLittleArc,
+      newWindow,
+      duplicateTab,
+      discardTab,
     ],
   );
 
@@ -1926,10 +2397,21 @@ export function useZanShell() {
     };
   }, [surface, windowId]);
 
-  const isBookmarked = Boolean(activeTab && data.bookmarks.some((b) => b.url === activeTab.url));
-  const activeHost = activeTab ? shellUrlParts(activeTab.url).host : "";
+  const effectiveBookmarks = hasBrowserDataHost ? nativeBookmarks : data.bookmarks;
+  const effectiveHistory = hasBrowserDataHost ? nativeHistory : data.history;
+  const effectiveDownloads = hasBrowserDataHost ? nativeDownloads : data.downloads;
+  const effectiveArchivedTabs = useMemo(() => {
+    if (!hasBrowserDataHost) return data.archivedTabs;
+    const seen = new Set(nativeClosedTabs.map((n) => n.url));
+    return [...nativeClosedTabs, ...data.archivedTabs.filter((a) => !seen.has(a.url))];
+  }, [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs]);
+
+  const isBookmarked = Boolean(activeTab && effectiveBookmarks.some((b) => b.url === activeTab.url));
   const activeBoost = data.boosts.find((b) => b.host === activeHost && b.enabled) || null;
-  const activeZoom = activeHost ? data.pageZoomByHost[activeHost] ?? 100 : 100;
+  const otherWindows = useMemo(
+    () => windowsList.filter((w) => !w.current && w.type === "normal"),
+    [windowsList],
+  );
 
   return {
     bridge,
@@ -1939,6 +2421,10 @@ export function useZanShell() {
     hasProfileHost,
     hasPeekHost,
     hasExtensionsHost,
+    hasTabMetaHost,
+    hasBrowserDataHost,
+    hasPagePrimitivesHost,
+    hasWindowControlsHost,
     extensions,
     refreshExtensions,
     openExtensionsPanel,
@@ -1950,6 +2436,28 @@ export function useZanShell() {
     createProfile,
     switchProfile,
     refreshProfiles,
+    effectiveBookmarks,
+    effectiveHistory,
+    effectiveDownloads,
+    effectiveArchivedTabs,
+    searchHostHistory,
+    refreshNativeBookmarks,
+    refreshNativeDownloads,
+    refreshNativeClosedTabs,
+    openDownload,
+    showDownloadInFolder,
+    cancelDownload,
+    siteSecurity,
+    topToolbarVisible,
+    toggleTopToolbar,
+    openPageInfo,
+    openLittleArc,
+    newWindow,
+    otherWindows,
+    refreshWindows,
+    moveTabToWindow,
+    duplicateTab,
+    discardTab,
     hostInfo,
     hostError,
     snapshot,

@@ -40,6 +40,15 @@ export function CommandPalette({
     if (initialQuery) el.select();
   }, [initialQuery]);
 
+  // Query real Chromium HistoryService as the user types in Cmd+K (2C browserData)
+  useEffect(() => {
+    if (!shell.hasBrowserDataHost) return;
+    const tid = window.setTimeout(() => {
+      void shell.searchHostHistory(query);
+    }, query.trim() ? 100 : 0);
+    return () => window.clearTimeout(tid);
+  }, [shell.hasBrowserDataHost, shell.searchHostHistory, query]);
+
   const rows = useMemo(
     () =>
       buildCommandPaletteRows(
@@ -51,15 +60,19 @@ export function CommandPalette({
           spaces: shell.data.spaces,
           activeSpaceId: shell.activeSpace?.id || "work",
           tabs: shell.tabs,
-          bookmarks: shell.data.bookmarks,
-          history: shell.data.history,
-          closedCount: shell.data.archivedTabs.length,
+          bookmarks: shell.effectiveBookmarks,
+          history: shell.effectiveHistory,
+          closedCount: shell.effectiveArchivedTabs.length,
           isMac,
           sidebarCollapsed: shell.snapshot?.sidebar.collapsed ?? false,
           bookmarksBarVisible: shell.data.bookmarksBarVisible,
           dark: shell.dark,
           isNativeHost: shell.isNativeHost,
           canPeek: shell.hasPeekHost,
+          canTabMeta: shell.hasTabMetaHost,
+          canPagePrimitives: shell.hasPagePrimitivesHost || !shell.isNativeHost,
+          canWindowControls: shell.hasWindowControlsHost,
+          topToolbarVisible: shell.topToolbarVisible,
         },
         8,
       ),
@@ -71,15 +84,19 @@ export function CommandPalette({
       shell.data.spaces,
       shell.activeSpace?.id,
       shell.tabs,
-      shell.data.bookmarks,
-      shell.data.history,
-      shell.data.archivedTabs.length,
+      shell.effectiveBookmarks,
+      shell.effectiveHistory,
+      shell.effectiveArchivedTabs.length,
       isMac,
       shell.snapshot?.sidebar.collapsed,
       shell.data.bookmarksBarVisible,
       shell.dark,
       shell.isNativeHost,
       shell.hasPeekHost,
+      shell.hasTabMetaHost,
+      shell.hasPagePrimitivesHost,
+      shell.hasWindowControlsHost,
+      shell.topToolbarVisible,
     ],
   );
 

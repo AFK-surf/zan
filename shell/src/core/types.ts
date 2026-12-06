@@ -2,28 +2,36 @@ import type {
   ZanAllowedCommand,
   ZanCmdKIntent,
   ZanCmdKScope,
+  ZanDownloadEntry,
   ZanExtensionAction,
   ZanHostInfo,
   ZanOverlayRequest,
   ZanPeekState,
   ZanProfileInfo,
+  ZanReadableTextResult,
   ZanSidebarState,
+  ZanSiteSecurityInfo,
   ZanSnapshot,
   ZanTab,
+  ZanWindowInfo,
 } from "../../host-api";
 
 export type {
   ZanAllowedCommand,
   ZanCmdKIntent,
   ZanCmdKScope,
+  ZanDownloadEntry,
   ZanExtensionAction,
   ZanHostInfo,
   ZanOverlayRequest,
   ZanPeekState,
   ZanProfileInfo,
+  ZanReadableTextResult,
   ZanSidebarState,
+  ZanSiteSecurityInfo,
   ZanSnapshot,
   ZanTab,
+  ZanWindowInfo,
 };
 
 export type SpaceThemeMode = "auto" | "light" | "dark";
@@ -102,6 +110,9 @@ export interface SiteBoost {
 
 export interface LibraryFile {
   id: string;
+  nativeDownloadId?: number;
+  canOpen?: boolean;
+  filePath?: string;
   name: string;
   ext: string;
   sizeLabel: string;
@@ -114,6 +125,7 @@ export interface LibraryFile {
 
 export interface ArchivedTabItem {
   id: string;
+  nativeSessionId?: number;
   title: string;
   url: string;
   spaceId: string;

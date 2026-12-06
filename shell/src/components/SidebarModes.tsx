@@ -113,21 +113,22 @@ export function CreateSpaceView({ shell }: { shell: ZanShellStore }) {
 export function LibraryView({ shell }: { shell: ZanShellStore }) {
   const [query, setQuery] = useState("");
   const q = query.trim().toLowerCase();
+  const canBoosts = !shell.isNativeHost || shell.hasPagePrimitivesHost;
   const visibleSections = useMemo(
-    () => (shell.isNativeHost ? LIBRARY_SECTIONS.filter((s) => s.key !== "boosts") : LIBRARY_SECTIONS),
-    [shell.isNativeHost],
+    () => (canBoosts ? LIBRARY_SECTIONS : LIBRARY_SECTIONS.filter((s) => s.key !== "boosts")),
+    [canBoosts],
   );
   const effectiveSection =
-    shell.isNativeHost && shell.librarySection === "boosts" ? "downloads" : shell.librarySection;
+    !canBoosts && shell.librarySection === "boosts" ? "downloads" : shell.librarySection;
   const activeSec = visibleSections.find((s) => s.key === effectiveSection) || visibleSections[1] || visibleSections[0];
 
   const files = useMemo(() => {
-    return shell.data.downloads.filter((f) => {
+    return shell.effectiveDownloads.filter((f) => {
       if (shell.librarySection === "media" && !isMediaFile(f)) return false;
       if (!q) return true;
       return [f.name, f.sourceHost, f.ext].some((v) => v.toLowerCase().includes(q));
     });
-  }, [shell.data.downloads, shell.librarySection, q]);
+  }, [shell.effectiveDownloads, shell.librarySection, q]);
 
   const spaces = useMemo(() => {
     return shell.data.spaces.filter((sp) => !q || sp.name.toLowerCase().includes(q));
@@ -138,8 +139,8 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
   }, [shell.data.boosts, q]);
 
   const archived = useMemo(() => {
-    return shell.data.archivedTabs.filter((a) => !q || a.title.toLowerCase().includes(q) || a.url.toLowerCase().includes(q));
-  }, [shell.data.archivedTabs, q]);
+    return shell.effectiveArchivedTabs.filter((a) => !q || a.title.toLowerCase().includes(q) || a.url.toLowerCase().includes(q));
+  }, [shell.effectiveArchivedTabs, q]);
 
   return (
     <div className="zan-mode-layer">
@@ -223,6 +224,44 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                         <span className="zan-library-name" title={f.name}>{f.name}</span>
                         <span className="zan-library-sub">{f.state === "in_progress" ? f.stateLabel : f.sizeLabel}</span>
                       </div>
+                      {f.nativeDownloadId !== undefined && (
+                        <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                          {f.state === "in_progress" ? (
+                            <button
+                              type="button"
+                              className="zan-capsule-btn"
+                              title="Cancel download"
+                              aria-label={`Cancel ${f.name}`}
+                              onClick={() => void shell.cancelDownload(f.nativeDownloadId!)}
+                            >
+                              <span className="zan-capsule-btn-face"><ShellIcon name="close" size={13} /></span>
+                            </button>
+                          ) : (
+                            <>
+                              {f.canOpen && (
+                                <button
+                                  type="button"
+                                  className="zan-capsule-btn"
+                                  title="Open file"
+                                  aria-label={`Open ${f.name}`}
+                                  onClick={() => void shell.openDownload(f.nativeDownloadId!)}
+                                >
+                                  <span className="zan-capsule-btn-face"><ShellIcon name="external-link" size={13} /></span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="zan-capsule-btn"
+                                title="Show in folder"
+                                aria-label={`Show ${f.name} in folder`}
+                                onClick={() => void shell.showDownloadInFolder(f.nativeDownloadId!)}
+                              >
+                                <span className="zan-capsule-btn-face"><ShellIcon name="folder" size={13} /></span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                     {f.state === "in_progress" && (
                       <div className="zan-mini-player-track" style={{ margin: 0 }}>
@@ -275,7 +314,7 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
               })
             )}
 
-            {!shell.isNativeHost && effectiveSection === "boosts" && (
+            {canBoosts && effectiveSection === "boosts" && (
               boosts.length === 0 ? (
                 <EmptySection icon={activeSec.icon} line={activeSec.emptyLine} />
               ) : (

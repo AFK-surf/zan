@@ -14,6 +14,7 @@ import {
   SPACE_THEME_PRESETS,
   spaceThemeAddPoint,
   spaceThemeColorAt,
+  spaceThemeFromAccent,
   spaceThemeMovePoint,
   spaceThemeRemovePoint,
 } from "./theme";
@@ -33,6 +34,18 @@ import {
   openExtensionsManager,
   pinnedExtensions,
 } from "./extensions";
+import {
+  buildBoostCss,
+  formatByteSize,
+  hostSupportsBrowserData,
+  hostSupportsPagePrimitives,
+  hostSupportsTabMeta,
+  hostSupportsWindowControls,
+  mapDownloadEntryToLibraryFile,
+  mapNativeBookmark,
+  mapNativeClosedTab,
+  mapNativeHistory,
+} from "./primitives";
 import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
   computeMoveTabIndex,
@@ -805,6 +818,217 @@ describe("Chrome extensions bridge (capability \"extensions\")", () => {
       [AD, false],
       [VAULT, false],
       [NIGHT, false],
+    ]);
+  });
+});
+
+describe("v0.3.0 host primitives wiring (2A–2E)", () => {
+  it("builds safe Boost CSS and rejects malformed color/selector payloads", () => {
+    const css = buildBoostCss({
+      host: "example.com",
+      enabled: true,
+      bgTint: "#faf6ee",
+      textTint: "red; } body { display:none",
+      fontFamily: "serif",
+      fontScale: 1.15,
+      invertDark: true,
+      zappedSelectors: [".ads", ".bad { color: red }", "#banner"],
+      customCss: "h1 { letter-spacing: -0.02em; }",
+    });
+    expect(css).toContain("background-color: #faf6ee !important;");
+    expect(css).not.toContain("display:none");
+    expect(css).toContain("font-size: 115% !important;");
+    expect(css).toContain("invert(0.92)");
+    expect(css).toContain(".ads, #banner { display: none !important; }");
+    expect(css).not.toContain(".bad");
+    expect(css).toContain("h1 { letter-spacing: -0.02em; }");
+  });
+
+  it("maps native Chromium downloads, bookmarks, history, and recently closed entries", () => {
+    const complete = mapDownloadEntryToLibraryFile({
+      id: 42,
+      url: "https://cdn.example.com/archive.tar.gz",
+      filename: "archive.tar.gz",
+      path: "/Users/lin/Downloads/archive.tar.gz",
+      state: "complete",
+      receivedBytes: 1536 * 1024,
+      totalBytes: 1536 * 1024,
+      paused: false,
+      canOpen: true,
+      startTimeMs: 1700000000000,
+    });
+    expect(complete).toMatchObject({
+      id: "dl-42",
+      nativeDownloadId: 42,
+      canOpen: true,
+      ext: "GZ",
+      state: "completed",
+      progress: 1,
+      sourceHost: "cdn.example.com",
+    });
+    expect(complete.sizeLabel).toBe("1.50 MB");
+
+    const inProg = mapDownloadEntryToLibraryFile({
+      id: 43,
+      url: "https://cdn.example.com/file.dmg",
+      filename: "file.dmg",
+      path: "/Users/lin/Downloads/file.dmg",
+      state: "in_progress",
+      receivedBytes: 256 * 1024,
+      totalBytes: 1024 * 1024,
+      paused: false,
+      canOpen: false,
+      startTimeMs: 1700000000000,
+    });
+    expect(inProg.state).toBe("in_progress");
+    expect(inProg.progress).toBe(0.25);
+    expect(inProg.stateLabel).toContain("25%");
+    expect(formatByteSize(512)).toBe("512 B");
+
+    expect(
+      mapNativeBookmark({
+        id: "7",
+        title: "Docs",
+        url: "https://docs.example.com",
+        folder: "Bookmarks Bar",
+        dateAddedMs: 1234,
+      }),
+    ).toEqual({
+      id: "7",
+      title: "Docs",
+      url: "https://docs.example.com",
+      folder: "Bookmarks Bar",
+      createdAt: 1234,
+    });
+
+    expect(
+      mapNativeHistory({
+        url: "https://news.example.com/a",
+        title: "Article",
+        visitCount: 5,
+        lastVisitMs: 5678,
+      }),
+    ).toMatchObject({
+      url: "https://news.example.com/a",
+      host: "news.example.com",
+      visitCount: 5,
+      lastVisit: 5678,
+    });
+
+    expect(
+      mapNativeClosedTab({ sessionId: 99, url: "https://a.example.com", title: "A", timestampMs: 999 }, "work"),
+    ).toMatchObject({
+      id: "native-closed-99",
+      nativeSessionId: 99,
+      spaceId: "work",
+      kind: "closed",
+    });
+  });
+
+  it("gates 2A–2E Command Palette actions strictly by host capabilities (v0.2.2 vs v0.3.0)", () => {
+    const baseCtx = {
+      activeTab: null,
+      spaces: [{ id: "work", name: "Work", theme: spaceThemeFromAccent("#007AFF") }],
+      activeSpaceId: "work",
+      tabs: [],
+      bookmarks: [],
+      history: [],
+      closedCount: 0,
+      isMac: true,
+      sidebarCollapsed: false,
+      bookmarksBarVisible: false,
+      dark: false,
+      isNativeHost: true,
+    };
+
+    const legacyIds = new Set(
+      buildActionCatalog({
+        ...baseCtx,
+        canPeek: false,
+        canTabMeta: false,
+        canPagePrimitives: false,
+        canWindowControls: false,
+      }).map((a) => a.id),
+    );
+    expect(legacyIds.has("toggle_boosts")).toBe(false);
+    expect(legacyIds.has("capture_screenshot")).toBe(false);
+    expect(legacyIds.has("toggle_top_toolbar")).toBe(false);
+    expect(legacyIds.has("open_little_arc")).toBe(false);
+    expect(legacyIds.has("duplicate_tab")).toBe(false);
+
+    const v030Ids = new Set(
+      buildActionCatalog({
+        ...baseCtx,
+        canPeek: true,
+        canTabMeta: true,
+        canPagePrimitives: true,
+        canWindowControls: true,
+        topToolbarVisible: true,
+      }).map((a) => a.id),
+    );
+    expect(v030Ids.has("toggle_boosts")).toBe(true);
+    expect(v030Ids.has("toggle_reader_mode")).toBe(true);
+    expect(v030Ids.has("capture_screenshot")).toBe(true);
+    expect(v030Ids.has("duplicate_tab")).toBe(true);
+    expect(v030Ids.has("discard_tab")).toBe(true);
+    expect(v030Ids.has("toggle_top_toolbar")).toBe(true);
+    expect(v030Ids.has("open_little_arc")).toBe(true);
+    expect(v030Ids.has("new_window")).toBe(true);
+  });
+
+  it("forwards 2A–2E native calls through wrapNativeZanBridge via invoke() fallback", async () => {
+    const invoked: Array<[string, unknown]> = [];
+    const native = Object.freeze({
+      protocol: 1,
+      connect: async () => ({
+        protocol: 1,
+        host: "chromium",
+        version: "159.0.8154.59",
+        capabilities: ["tabs", "tabMeta", "browserData", "pagePrimitives", "windowControls"],
+      }),
+      getSnapshot: async () => ({ revision: 1, activeTabId: 1, sidebar: { collapsed: false }, tabs: [] }),
+      on: () => () => {},
+      invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+        invoked.push([method, params]);
+        if (method === "openLittleArc") return "42" as T;
+        if (method === "listBookmarks" || method === "listDownloads" || method === "listWindows" || method === "queryHistory") {
+          return [] as T;
+        }
+        return true as T;
+      },
+    }) as unknown as ZanAPI;
+    const wrapped = wrapNativeZanBridge(native);
+    const info = await wrapped.connect();
+    expect(hostSupportsTabMeta(info)).toBe(true);
+    expect(hostSupportsBrowserData(info, wrapped)).toBe(true);
+    expect(hostSupportsPagePrimitives(info, wrapped)).toBe(true);
+    expect(hostSupportsWindowControls(info, wrapped)).toBe(true);
+
+    await wrapped.setTabMuted!(1, true);
+    await wrapped.setTabZoom!(1, 125);
+    await wrapped.queryHistory!("docs", 20);
+    await wrapped.listBookmarks!();
+    await wrapped.listDownloads!();
+    await wrapped.openDownload!(7);
+    await wrapped.injectStyle!(1, "body{}", "zan-boost");
+    await wrapped.setTopToolbarVisible!(false);
+    await wrapped.setWindowThemeColor!("#007AFF");
+    const winId = await wrapped.openLittleArc!("https://example.com");
+    await wrapped.promoteWindowToMain!(winId);
+
+    expect(winId).toBe("42");
+    expect(invoked).toEqual([
+      ["setTabMuted", { id: 1, muted: true }],
+      ["setTabZoom", { id: 1, percent: 125 }],
+      ["queryHistory", { query: "docs", limit: 20 }],
+      ["listBookmarks", undefined],
+      ["listDownloads", undefined],
+      ["openDownload", { id: 7 }],
+      ["injectStyle", { tabId: 1, css: "body{}", key: "zan-boost" }],
+      ["setTopToolbarVisible", { visible: false }],
+      ["setWindowThemeColor", { rgbHex: "#007AFF" }],
+      ["openLittleArc", { url: "https://example.com" }],
+      ["promoteWindowToMain", { sourceWindowId: "42" }],
     ]);
   });
 });

@@ -345,6 +345,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             className="zan-frame-icon-btn"
             title="Back (⌘[)"
             aria-label="Back"
+            disabled={shell.hasTabMetaHost && activeTab?.canGoBack === false}
             onClick={() => void shell.executeCommand("back")}
           >
             <span className="zan-frame-icon-face">
@@ -356,6 +357,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             className="zan-frame-icon-btn"
             title="Forward (⌘])"
             aria-label="Forward"
+            disabled={shell.hasTabMetaHost && activeTab?.canGoForward === false}
             onClick={() => void shell.executeCommand("forward")}
           >
             <span className="zan-frame-icon-face">
@@ -431,10 +433,31 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             >
               <span
                 className="zan-capsule-btn-face"
-                style={{ color: urlInfo.security === "http" ? "var(--warning)" : undefined }}
+                style={{
+                  color:
+                    shell.siteSecurity?.securityLevel === "dangerous"
+                      ? "var(--danger, #e5484d)"
+                      : shell.siteSecurity?.securityLevel === "warning" ||
+                          (!shell.siteSecurity && urlInfo.security === "http")
+                        ? "var(--warning)"
+                        : undefined,
+                }}
               >
                 <ShellIcon
-                  name={urlInfo.security === "https" ? "lock" : urlInfo.security === "http" ? "shield" : "globe"}
+                  name={
+                    shell.siteSecurity
+                      ? shell.siteSecurity.securityLevel === "secure"
+                        ? "lock"
+                        : shell.siteSecurity.securityLevel === "dangerous" ||
+                            shell.siteSecurity.securityLevel === "warning"
+                          ? "shield"
+                          : "globe"
+                      : urlInfo.security === "https"
+                        ? "lock"
+                        : urlInfo.security === "http"
+                          ? "shield"
+                          : "globe"
+                  }
                   size={12}
                 />
               </span>
@@ -454,7 +477,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               }
             >
               <span className="zan-address-host">{urlInfo.host || "Search or enter URL"}</span>
-              {!shell.isNativeHost && shell.activeZoom !== 100 && (
+              {(!shell.isNativeHost || shell.hasTabMetaHost) && shell.activeZoom !== 100 && (
                 <span className="zan-address-zoom-pill">{shell.activeZoom}%</span>
               )}
             </button>
@@ -928,7 +951,7 @@ function TabRow({
             tab.active ? "is-active" : "",
             indented ? "is-indented" : "",
             hovered && !isHeld ? "has-hover-close" : "",
-            tab.playingAudio ? "has-audio" : "",
+            tab.playingAudio || tab.muted ? "has-audio" : "",
           ]
             .filter(Boolean)
             .join(" ")}
@@ -965,6 +988,7 @@ function TabRow({
           onContextMenu={(e) => {
             e.preventDefault();
             onLeave();
+            void shell.refreshWindows();
             shell.setOverlay({
               kind: "tabContext",
               anchor: { x: e.clientX, y: e.clientY, tabId: tab.id },
@@ -975,13 +999,19 @@ function TabRow({
 
           {tab.splitId && <span className="zan-split-pill" title="In split view" />}
 
-          <SiteTile url={tab.url} size={16} loading={tab.loading} isNativeHost={shell.isNativeHost} />
+          <SiteTile
+            url={tab.url}
+            size={16}
+            loading={tab.loading}
+            isNativeHost={shell.isNativeHost}
+            favIconUrl={tab.favIconUrl}
+          />
 
           <span className="zan-row-title-wrap">
             <span className="zan-row-title">{title}</span>
           </span>
 
-          {tab.playingAudio && !isHeld && (
+          {(tab.playingAudio || tab.muted) && !isHeld && (
             <button
               type="button"
               className="zan-row-action-btn is-audio"
