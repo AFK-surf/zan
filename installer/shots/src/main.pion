@@ -1,0 +1,111 @@
+// Renders 2x Retina Apple Metal offscreen PNG snapshots of all 4 installer phases
+// (Ready Light/Dark, Installing Light, Done Dark, Error Light) at exact 480x344.
+
+import "film"
+import "host"
+import "lg"
+import "ui"
+import "view"
+import "zan_installer_ui"
+
+pub fn main(_world : World) -> Int {
+  host::install()
+  let out_dir = "shots"
+
+  let worker = ui::Worker::inline(zan_installer_ui::handle_cmd_test_sim)
+
+  let ready_cfg = zan_installer_ui::InstallerConfig::default()
+  let ok1 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(false))
+      zan_installer_ui::build_installer_view(root, ready_cfg, worker)
+    },
+    path="\{out_dir}/installer-ready-light.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=false,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let ok2 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(true))
+      zan_installer_ui::build_installer_view(root, ready_cfg, worker)
+    },
+    path="\{out_dir}/installer-ready-dark.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=true,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let installing_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Installing,
+    initial_progress: 0.64,
+    initial_stage: "Unpacking Zan engine",
+    initial_detail: "Extracting Chromium M159 & verifying SHA-256",
+  }
+  let ok3 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(false))
+      zan_installer_ui::build_installer_view(root, installing_cfg, worker)
+    },
+    path="\{out_dir}/installer-installing-light.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=false,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let done_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Done,
+    initial_progress: 1.0,
+  }
+  let ok4 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(true))
+      zan_installer_ui::build_installer_view(root, done_cfg, worker)
+    },
+    path="\{out_dir}/installer-done-dark.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=true,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  let error_cfg = zan_installer_ui::InstallerConfig::{
+    ..ready_cfg,
+    initial_phase: zan_installer_ui::InstallPhase::Failed,
+    initial_error: "Destination folder is read-only. Close running Zan windows or choose Options.",
+  }
+  let ok5 = film::picture(
+    fn(root : view::View) -> Unit {
+      lg::set_dark(Some(false))
+      zan_installer_ui::build_installer_view(root, error_cfg, worker)
+    },
+    path="\{out_dir}/installer-error-light.png",
+    w=480.0,
+    h=344.0,
+    scale=2.0,
+    dark=false,
+    window_corner=16.0,
+    theme=lg::ui_theme,
+  )
+
+  worker.close()
+  if ok1 && ok2 && ok3 && ok4 && ok5 {
+    0
+  } else {
+    1
+  }
+}

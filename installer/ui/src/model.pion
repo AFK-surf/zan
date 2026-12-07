@@ -1,0 +1,138 @@
+// Pure installer state machine, worker protocol, and pipe line parser.
+// Shared identically across native Windows/macOS runs, deterministic ui::Tester
+// unit tests, and native Metal offscreen visual verification shots.
+
+#derive(Eq)
+pub enum InstallPhase {
+  Ready
+  Installing
+  Done
+  Failed
+}
+
+pub struct InstallerConfig {
+  pub version : String
+  pub engine_label : String
+  pub default_dir : String
+  pub initial_desktop : Bool
+  pub initial_default_browser : Bool
+  pub initial_phase : InstallPhase
+  pub initial_progress : Double
+  pub initial_stage : String
+  pub initial_detail : String
+  pub initial_error : String
+}
+
+pub fn InstallerConfig::default() -> InstallerConfig {
+  InstallerConfig::{
+    version: "0.3.4",
+    engine_label: "Chromium M159",
+    default_dir: "%LOCALAPPDATA%\\Programs\\Zan",
+    initial_desktop: true,
+    initial_default_browser: false,
+    initial_phase: InstallPhase::Ready,
+    initial_progress: 0.0,
+    initial_stage: "Preparing installation",
+    initial_detail: "Fast, quiet install to your user folder.",
+    initial_error: "",
+  }
+}
+
+pub enum InstallerCmd {
+  StartInstall(String, Bool, Bool)
+  LaunchZan(String)
+  CancelInstall
+}
+
+pub enum InstallerEv {
+  Progress(Double, String, String)
+  Completed(String)
+  Failed(String)
+  LaunchSucceeded
+  LaunchFailed(String)
+}
+
+/// Pure deterministic worker handler ONLY for ui::Tester unit tests and offscreen previews.
+/// Production `handle_cmd_native` NEVER calls this function.
+pub fn handle_cmd_test_sim(cmd : InstallerCmd, emit : (InstallerEv) -> Unit) -> Unit {
+  match cmd {
+    InstallerCmd::StartInstall(dir, _desktop, _def_browser) => {
+      emit(InstallerEv::Progress(0.35, "Unpacking Zan engine", "Extracting Chromium M159 payload"))
+      emit(InstallerEv::Progress(0.85, "Registering Windows integration", "Shortcuts, AppContainer ACL & Default Browser"))
+      emit(InstallerEv::Completed(dir))
+    }
+    InstallerCmd::LaunchZan(_dir) => emit(InstallerEv::LaunchSucceeded)
+    InstallerCmd::CancelInstall => ()
+  }
+}
+
+/// Parses a tab-separated progress line emitted by `zan-setup --install-pipe`:
+///   `PROGRESS\t<0..100>\t<stage>\t<detail>`
+///   `DONE\t<install_dir>`
+///   `ERROR\t<message>`
+pub fn parse_pipe_line(line : String) -> Option[InstallerEv] {
+  let parts = split_tabs(line)
+  if parts.length() == 0 {
+    return None
+  }
+  let tag = parts[0]
+  if tag == "PROGRESS" && parts.length() >= 4 {
+    let pct_int = parse_nonneg_int(parts[1])
+    let clamped = if pct_int > 100 { 100 } else { pct_int }
+    Some(InstallerEv::Progress(clamped.to_double() / 100.0, parts[2], parts[3]))
+  } else if tag == "DONE" && parts.length() >= 2 && parts[1] != "" {
+    Some(InstallerEv::Completed(parts[1]))
+  } else if tag == "ERROR" && parts.length() >= 2 && parts[1] != "" {
+    Some(InstallerEv::Failed(parts[1]))
+  } else {
+    None
+  }
+}
+
+fn slice_utf8(src : Bytes, start : Int, end : Int) -> String {
+  if start >= end {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  let mut i = start
+  while i < end {
+    sb.write_byte(src[i])
+    i += 1
+  }
+  sb.to_string()
+}
+
+fn split_tabs(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let src = s.to_bytes()
+  let n = src.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    if src[i].to_int() == 9 {
+      out.push(slice_utf8(src, start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+  if start <= n {
+    out.push(slice_utf8(src, start, n))
+  }
+  out
+}
+
+fn parse_nonneg_int(s : String) -> Int {
+  let mut acc = 0
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let ch = s.code_unit_at(i)
+    if ch >= 48 && ch <= 57 {
+      acc = acc * 10 + (ch - 48)
+    } else {
+      return acc
+    }
+    i += 1
+  }
+  acc
+}
