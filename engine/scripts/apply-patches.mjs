@@ -1093,4 +1093,53 @@ patchFile(
   }
 );
 
+patchFile(
+  "tools/grit/grit/node/message.py",
+  "ZAN_UI_BRANDING_STRINGS",
+  (src) => {
+    let out = replaceOnce(
+      src,
+      "_ELLIPSIS_SYMBOL = '\\u2026'  # Ellipsis",
+      `_ELLIPSIS_SYMBOL = '\\u2026'  # Ellipsis
+
+# ZAN_UI_BRANDING_STRINGS
+# Rebrand user-facing "Chromium" UI strings to "Zan" across all locales at grit
+# translation output time (preserving original .xtb fingerprint IDs and keeping
+# Chromium Authors copyright, Chromium open source project attribution,
+# ChromiumOS, and developer/URL references intact).
+_ZAN_BRAND_SKIP_NAMES = frozenset({
+  'IDS_ABOUT_VERSION_COMPANY_NAME',
+  'IDS_ABOUT_VERSION_COPYRIGHT',
+  'IDS_PRODUCT_OS_NAME',
+  'IDS_SHORT_PRODUCT_OS_NAME',
+  'IDS_INSTALLED_PRODUCT_OS_NAME',
+  'IDS_ABOUT_CROS_VERSION_LICENSE',
+  'IDS_ABOUT_CROS_WITH_LINUX_VERSION_LICENSE',
+  'IDS_INTERNAL_DEBUG_PAGES_DISABLED_BODY',
+})
+_ZAN_BRAND_PATTERN = re.compile(
+  r'(?<![A-Za-z_.>])Chromium'
+  r'(?!(?:OS\\b|\\s+OS\\b|\\s+Authors\\b|\\s+open\\s+source|\\s+developers|\\.[a-z]|<))'
+)
+
+
+def _ApplyZanBranding(name, msg):
+  if name in _ZAN_BRAND_SKIP_NAMES or 'COPYRIGHT' in name or 'CREDITS' in name:
+    return msg
+  return _ZAN_BRAND_PATTERN.sub('Zan', msg)`,
+      "grit_message_py:branding_helper"
+    );
+    out = replaceOnce(
+      out,
+      "    return msg.replace('[GRITLANGCODE]', lang)",
+      `    msg = msg.replace('[GRITLANGCODE]', lang)
+    if 'Chromium' in msg:
+      msg = _ApplyZanBranding(self.attrs.get('name', ''), msg)
+    return msg`,
+      "grit_message_py:apply_in_translate"
+    );
+    return out;
+  }
+);
+
 console.log("All Zan overlays and hooks applied.");
