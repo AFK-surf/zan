@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 export const EXPECTED_MACOS_TEAM_ID = "D9AAN3VJK8";
 export const EXPECTED_MACOS_BUNDLE_ID = "surf.afk.zan";
 export const EXPECTED_WEBAUTHN_KEYCHAIN_GROUP = `${EXPECTED_MACOS_TEAM_ID}.${EXPECTED_MACOS_BUNDLE_ID}.webauthn`;
+export const ICLOUD_PASSKEY_ENTITLEMENT = "com.apple.developer.web-browser.public-key-credential";
 export const LAUNCHER_TRAMPOLINE_MARKER = "ZAN_LAUNCHER_TRAMPOLINE_V1";
 
 export function binaryHasLauncherTrampoline(binaryPath) {
@@ -120,9 +121,12 @@ if not profile_cert_shas:
 if expected_cert_shas and not (expected_cert_shas & set(profile_cert_shas)):
     raise SystemExit("Provisioning profile DeveloperCertificates do not include the active Developer ID signing certificate")
 
+has_icloud_passkey = ent.get("com.apple.developer.web-browser.public-key-credential") is True
+
 print(json.dumps({
     "appId": expected_app_id,
     "group": expected_group,
+    "hasICloudPasskey": has_icloud_passkey,
     "name": str(data.get("Name") or ""),
     "uuid": str(data.get("UUID") or ""),
     "expirationDate": exp_utc.isoformat(),
@@ -140,18 +144,24 @@ print(json.dumps({
   return JSON.parse(verifiedJson);
 }
 
-export function buildTouchIdBrowserEntitlements(srcEntitlementsPath, dstEntitlementsPath, { appId, group }) {
+export function buildTouchIdBrowserEntitlements(
+  srcEntitlementsPath,
+  dstEntitlementsPath,
+  { appId, group, hasICloudPasskey = false },
+) {
   execFileSync(
     "python3",
     [
       "-c",
       `
 import plistlib, sys
-src, dst, app_id, group = sys.argv[1:5]
+src, dst, app_id, group, icloud_flag = sys.argv[1:6]
 with open(src, "rb") as f:
     ent = plistlib.load(f)
 ent["com.apple.application-identifier"] = app_id
 ent["keychain-access-groups"] = [group]
+if icloud_flag == "1":
+    ent["com.apple.developer.web-browser.public-key-credential"] = True
 with open(dst, "wb") as f:
     plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
 `,
@@ -159,6 +169,7 @@ with open(dst, "wb") as f:
       dstEntitlementsPath,
       appId,
       group,
+      hasICloudPasskey ? "1" : "0",
     ],
     { stdio: "inherit" },
   );

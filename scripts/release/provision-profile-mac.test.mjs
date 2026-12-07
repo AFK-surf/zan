@@ -8,6 +8,7 @@ import {
   binaryHasLauncherTrampoline,
   buildTouchIdBrowserEntitlements,
   EXPECTED_MACOS_TEAM_ID,
+  ICLOUD_PASSKEY_ENTITLEMENT,
   LAUNCHER_TRAMPOLINE_MARKER,
   validateProvisionProfilePlistXml,
 } from "./provision-profile-mac.mjs";
@@ -18,11 +19,15 @@ function makeProfileXml({
   expirationDate = "2030-01-01T00:00:00Z",
   appId = `${EXPECTED_MACOS_TEAM_ID}.surf.afk.zan`,
   keychainGroups = [`${EXPECTED_MACOS_TEAM_ID}.*`],
+  hasICloudPasskey = false,
   certBytes = Buffer.from("fake-dev-id-cert-der"),
 } = {}) {
   const certB64 = certBytes ? certBytes.toString("base64") : "";
   const groupsXml = keychainGroups.map((g) => `<string>${g}</string>`).join("");
   const certsXml = certBytes ? `<data>${certB64}</data>` : "";
+  const icloudXml = hasICloudPasskey
+    ? `<key>${ICLOUD_PASSKEY_ENTITLEMENT}</key><true/>`
+    : "";
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -44,6 +49,7 @@ function makeProfileXml({
     <string>${appId}</string>
     <key>keychain-access-groups</key>
     <array>${groupsXml}</array>
+    ${icloudXml}
   </dict>
 </dict>
 </plist>`;
@@ -66,6 +72,7 @@ test("validateProvisionProfilePlistXml accepts valid Developer ID profile with e
 
   const exactXml = makeProfileXml({
     keychainGroups: [`${EXPECTED_MACOS_TEAM_ID}.surf.afk.zan.webauthn`],
+    hasICloudPasskey: true,
     certBytes,
   });
   const resExact = validateProvisionProfilePlistXml(exactXml, {
@@ -73,6 +80,8 @@ test("validateProvisionProfilePlistXml accepts valid Developer ID profile with e
     nowIso: "2026-12-07T00:00:00Z",
   });
   assert.equal(resExact.group, `${EXPECTED_MACOS_TEAM_ID}.surf.afk.zan.webauthn`);
+  assert.equal(res.hasICloudPasskey, false);
+  assert.equal(resExact.hasICloudPasskey, true);
 });
 
 test("validateProvisionProfilePlistXml rejects wrong team, non-Developer-ID, expired, mismatched appId/group/cert", () => {
@@ -138,6 +147,16 @@ test("binaryHasLauncherTrampoline and buildTouchIdBrowserEntitlements work clean
     assert.ok(out.includes("com.apple.application-identifier"));
     assert.ok(out.includes(`${EXPECTED_MACOS_TEAM_ID}.surf.afk.zan.webauthn`));
     assert.ok(out.includes("com.apple.security.cs.allow-jit"));
+    assert.ok(!out.includes(ICLOUD_PASSKEY_ENTITLEMENT));
+
+    const dstEntICloud = path.join(tmpDir, "merged-icloud.plist");
+    buildTouchIdBrowserEntitlements(srcEnt, dstEntICloud, {
+      appId: `${EXPECTED_MACOS_TEAM_ID}.surf.afk.zan`,
+      group: `${EXPECTED_MACOS_TEAM_ID}.surf.afk.zan.webauthn`,
+      hasICloudPasskey: true,
+    });
+    const outICloud = fs.readFileSync(dstEntICloud, "utf8");
+    assert.ok(outICloud.includes(ICLOUD_PASSKEY_ENTITLEMENT));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
