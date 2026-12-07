@@ -93,7 +93,7 @@ func CheckInstallWritable(appPath string) error {
 // Set requireTeamID=false ONLY in unit tests with ad-hoc or unsigned fixtures.
 func VerifyStagedApp(stagedAppPath, expectedTreeSHA string, requireTeamID bool) error {
 	if expectedTreeSHA != "" {
-		got, err := tree.HashDir(stagedAppPath)
+		got, err := tree.HashDirForPlatform(stagedAppPath, "darwin-arm64")
 		if err != nil {
 			return fmt.Errorf("hash staged app: %w", err)
 		}
@@ -184,7 +184,8 @@ func RenameSwapAtomically(pathA, pathB string) error {
 }
 
 // ApplyStagedMacApp performs the locked, verified, same-volume RENAME_SWAP on macOS.
-func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, requireTeamID bool) error {
+// callerPID (if > 0) is the waiting ZanLauncher PID for cold-start fallback apply (P1-4).
+func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, callerPID int, requireTeamID bool) error {
 	lock, ok, err := state.TryLock(p.ApplyLockFile)
 	if err != nil {
 		return err
@@ -198,12 +199,20 @@ func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, requireTea
 		return err
 	}
 	exclude := map[int]bool{os.Getpid(): true}
+	if callerPID > 0 {
+		exclude[callerPID] = true
+	}
 	busy, pids, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
 	if err != nil {
 		return err
 	}
 	if busy {
 		return fmt.Errorf("%w: pids=%v", ErrBundleBusy, pids)
+	}
+
+	// P1-3: Ensure root bundle directory has standard 0755 permissions (not MkdirTemp 0700).
+	if err := os.Chmod(pending.StagedPath, 0o755); err != nil {
+		return fmt.Errorf("chmod staged app 0755: %w", err)
 	}
 
 	// Re-verify staged treeSha256 (+ codesign if required) to prevent TOCTOU tampering.
@@ -230,10 +239,26 @@ func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, requireTea
 			_ = os.RemoveAll(swapCandidate)
 			return fmt.Errorf("cross-volume ditto failed: %w: %s", err, strings.TrimSpace(string(out)))
 		}
+		_ = os.Chmod(swapCandidate, 0o755)
 		if err := VerifyStagedApp(swapCandidate, pending.TreeSHA256, requireTeamID); err != nil {
 			_ = os.RemoveAll(swapCandidate)
 			return err
 		}
+	}
+	_ = os.Chmod(swapCandidate, 0o755)
+
+	// P1-5: Re-check bundle-wide processes RIGHT before atomic RENAME_SWAP after codesign verify
+	// (prevents swapping out a bundle if another process started before apply.lock existed).
+	if busy2, pids2, err := HasProcessesInsideBundle(pending.InstallPath, exclude); err != nil || busy2 {
+		if sameVol {
+			_ = os.Rename(swapCandidate, pending.StagedPath)
+		} else {
+			_ = os.RemoveAll(swapCandidate)
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w (post-verify): pids=%v", ErrBundleBusy, pids2)
 	}
 
 	// Atomic kernel swap: InstallPath <-> swapCandidate (old app moves into swapCandidate).
@@ -270,7 +295,7 @@ func WaitForBundleIdleAndApply(p state.Paths, pending state.PendingAppUpdate, wa
 		}
 		busy, _, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
 		if err == nil && !busy {
-			return ApplyStagedMacApp(p, pending, requireTeamID)
+			return ApplyStagedMacApp(p, pending, 0, requireTeamID)
 		}
 		time.Sleep(1 * time.Second)
 	}

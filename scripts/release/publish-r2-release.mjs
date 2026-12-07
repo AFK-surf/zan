@@ -49,15 +49,16 @@ function readFlag(name, fallback = "") {
 const version = readFlag("--version", "").replace(/^v/, "");
 const assetsDir = path.resolve(rootDir, readFlag("--assets-dir", "release-assets"));
 const shellDir = path.resolve(rootDir, readFlag("--shell-dir", "shell/public"));
-const minBinaryVersion = readFlag("--min-binary-version", version).replace(/^v/, "");
+const explicitMinBinaryVersion = readFlag("--min-binary-version", "").replace(/^v/, "");
 const keyId = readFlag("--key-id", process.env.ZAN_UPDATE_KEY_ID || "zan-rel-2026-01");
 const privKeyFile = readFlag("--priv-key-file", "");
 const maxDeltaBases = Number(readFlag("--max-delta-bases", "3")) || 3;
 const dryRun = args.includes("--dry-run");
 const allowSameVersion = args.includes("--allow-same-version");
 const allowOverwriteDev = args.includes("--allow-overwrite-dev");
+const renewLatestOnly = args.includes("--renew-latest-only");
 
-if (!/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(version)) {
+if (!renewLatestOnly && !/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(version)) {
   console.error(`Invalid --version "${version}"`);
   process.exit(1);
 }
@@ -169,6 +170,39 @@ try {
   console.log("Building zan-release-tool ...");
   run("go", ["build", "-trimpath", "-o", toolBin, "./cmd/zan-release-tool"], { cwd: updaterDir });
 
+  // P1-2: Renewal mode — refreshes publishedAt/expiresAt on live latest.json ONLY (never touches immutable releases/*).
+  if (renewLatestOnly) {
+    const liveEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/latest.json`);
+    const liveManifest = decodeEnvelopeManifest(liveEnv);
+    if (!liveManifest || !liveManifest.version) {
+      throw new Error(`Could not fetch live latest.json from ${PUBLIC_BASE_URL}/latest.json`);
+    }
+    const prevEnvPath = path.join(workDir, "prev-latest.json");
+    fs.writeFileSync(prevEnvPath, JSON.stringify(liveEnv));
+    delete liveManifest.publishedAt;
+    delete liveManifest.expiresAt;
+    const unsignedPath = path.join(workDir, "renew-unsigned.json");
+    const signedPath = path.join(workDir, "latest.json");
+    fs.writeFileSync(unsignedPath, JSON.stringify(liveManifest, null, 2));
+    const signArgs = [
+      "build-manifest",
+      "--in",
+      unsignedPath,
+      "--prev-envelope",
+      prevEnvPath,
+      "--allow-same-version",
+      "--key-id",
+      keyId,
+      "--out",
+      signedPath,
+    ];
+    if (privKeyFile) signArgs.push("--priv-key-file", privKeyFile);
+    run(toolBin, signArgs);
+    r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
+    console.log(`Renewed latest.json TTL for Zan ${liveManifest.version} successfully.`);
+    process.exit(0);
+  }
+
   // 2. Locate release assets
   const macDmg = path.join(assetsDir, `Zan-${version}-darwin-arm64.dmg`);
   const macTar = path.join(assetsDir, `Zan-${version}-darwin-arm64.tar.gz`);
@@ -190,21 +224,22 @@ try {
   );
   console.log(`Layer A shell archive: ${shellPack.size} bytes (${shellPack.sha256})`);
 
-  // 4. Unpack current release bundles & compute canonical treeSha256
+  // 4. Unpack current release bundles & compute platform-aware canonical treeSha256 (P0-2)
   const curMacDir = extractArchive(toolBin, macTar, path.join(workDir, "cur-mac"));
   const curWinDir = extractArchive(toolBin, winZip, path.join(workDir, "cur-win"));
-  const curMacTree = runCapture(toolBin, ["tree-hash", "--dir", curMacDir]);
-  const curWinTree = runCapture(toolBin, ["tree-hash", "--dir", curWinDir]);
+  const curMacTree = runCapture(toolBin, ["tree-hash", "--platform", "darwin-arm64", "--dir", curMacDir]);
+  const curWinTree = runCapture(toolBin, ["tree-hash", "--platform", "win32-x64", "--dir", curWinDir]);
   console.log(`Current treeSha256 darwin-arm64: ${curMacTree}`);
   console.log(`Current treeSha256 win32-x64:    ${curWinTree}`);
 
-  // 5. Fetch live latest.json (for monotonic check + recent base versions for Layer B .zdelta)
+  // 5. Fetch live latest.json (for monotonic check + recent base versions + Layer A minBinaryVersion detection)
   const prevEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/latest.json`);
   const prevEnvPath = path.join(workDir, "prev-latest.json");
   const baseVersions = [];
+  let prevManifest = null;
   if (prevEnv) {
     fs.writeFileSync(prevEnvPath, JSON.stringify(prevEnv));
-    const prevManifest = decodeEnvelopeManifest(prevEnv);
+    prevManifest = decodeEnvelopeManifest(prevEnv);
     if (prevManifest && prevManifest.version && prevManifest.version !== version) {
       baseVersions.push(prevManifest);
       // Also collect recent ancestors from prior manifest's delta list (up to maxDeltaBases)
@@ -216,6 +251,30 @@ try {
           const oldM = decodeEnvelopeManifest(oldEnv);
           if (oldM && oldM.version === d.fromVersion) baseVersions.push(oldM);
         }
+      }
+    }
+  }
+
+  // P1-1: Auto-resolve minBinaryVersion so shell-only releases activate Layer A (~126 KB) automatically.
+  let minBinaryVersion = explicitMinBinaryVersion;
+  if (!minBinaryVersion) {
+    minBinaryVersion = version;
+    if (prevManifest && prevManifest.engineVersion === engineManifest.engineVersion && prevManifest.minBinaryVersion) {
+      const prevTag = `v${prevManifest.version}`;
+      try {
+        // Verify tag exists and no native binary/packaging/engine files changed since prevTag.
+        runCapture("git", ["rev-parse", "-q", "--verify", `refs/tags/${prevTag}`], { cwd: rootDir });
+        const nativeDiff = runCapture(
+          "git",
+          ["diff", "--name-only", `${prevTag}..HEAD`, "--", "updater/", "scripts/release/", "engine-manifest.json"],
+          { cwd: rootDir },
+        );
+        if (nativeDiff === "") {
+          minBinaryVersion = prevManifest.minBinaryVersion;
+          console.log(`Shell-only release detected since ${prevTag}: inheriting minBinaryVersion=${minBinaryVersion} (Layer A enabled)`);
+        }
+      } catch {
+        // Previous tag not in local git history; conservatively require Layer B (minBinaryVersion = version).
       }
     }
   }
@@ -240,7 +299,7 @@ try {
         const baseArchPath = path.join(workDir, `base-${platKey}-${baseVer}${isMac ? ".tar.gz" : ".zip"}`);
         await downloadFile(`${PUBLIC_BASE_URL}/${basePlat.archive.url}`, baseArchPath, basePlat.archive.sha256);
         const baseExtract = extractArchive(toolBin, baseArchPath, path.join(workDir, `base-dir-${platKey}-${baseVer}`));
-        const baseTree = runCapture(toolBin, ["tree-hash", "--dir", baseExtract]);
+        const baseTree = runCapture(toolBin, ["tree-hash", "--platform", platKey, "--dir", baseExtract]);
         if (basePlat.treeSha256 && baseTree !== basePlat.treeSha256) {
           console.warn(`Skipping delta for ${platKey} ${baseVer}: extracted treeSha256 mismatch`);
           continue;

@@ -91,7 +91,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
       - uses: actions/setup-node@v4
@@ -128,7 +128,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
       - name: Download built shell/public
@@ -192,7 +192,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
       - name: Download built shell/public
@@ -258,7 +258,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
       - name: Download built shell/public

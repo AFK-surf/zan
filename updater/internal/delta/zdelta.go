@@ -77,11 +77,11 @@ type BuildStats struct {
 // Unchanged files are emitted as zero-byte OpCopy references; changed files >= 32 KiB
 // use ZBSDIFF1 binary patches (falling back to OpAdd if the patch is not smaller).
 func BuildDelta(oldDir, newDir, platform, fromVer, toVer, outPath string) (*BuildStats, error) {
-	oldSnap, err := tree.ScanDir(oldDir)
+	oldSnap, err := tree.ScanDirForPlatform(oldDir, platform)
 	if err != nil {
 		return nil, fmt.Errorf("scan old tree: %w", err)
 	}
-	newSnap, err := tree.ScanDir(newDir)
+	newSnap, err := tree.ScanDirForPlatform(newDir, platform)
 	if err != nil {
 		return nil, fmt.Errorf("scan new tree: %w", err)
 	}
@@ -359,6 +359,11 @@ func ApplyDelta(oldDir, deltaPath, dstDir, expectedToTreeSHA256 string) (*DeltaM
 	seenLower := make(map[string]string, len(dm.Entries))
 	byPayload := make(map[string]DeltaEntry)
 	for _, e := range dm.Entries {
+		switch e.Op {
+		case OpDir, OpSymlink, OpCopy, OpPatch, OpAdd:
+		default:
+			return nil, fmt.Errorf("unknown delta op %q for %s", e.Op, e.Path)
+		}
 		if err := tree.ValidateRelPath(e.Path); err != nil {
 			return nil, fmt.Errorf("delta entry path: %w", err)
 		}
@@ -484,8 +489,8 @@ func ApplyDelta(oldDir, deltaPath, dstDir, expectedToTreeSHA256 string) (*DeltaM
 		return nil, fmt.Errorf("delta missing %d payload entries", len(byPayload)-len(appliedPayloads))
 	}
 
-	// Final canonical treeSha256 verification across entire reconstructed tree.
-	actualTreeSHA, err := tree.HashDir(dstDir)
+	// Final canonical treeSha256 verification across entire reconstructed tree (platform-aware for P0-2).
+	actualTreeSHA, err := tree.HashDirForPlatform(dstDir, dm.Platform)
 	if err != nil {
 		return nil, fmt.Errorf("hash reconstructed tree: %w", err)
 	}
@@ -583,7 +588,7 @@ func applyFilePatchVerified(oldPath, expectedOldSHA, patchPath string, patchSize
 		return err
 	}
 	h := sha256.New()
-	n, patchErr := Bspatch(oldF, oldSt.Size(), patchF, patchSize, io.MultiWriter(dstF, h))
+	n, patchErr := BspatchExpected(oldF, oldSt.Size(), patchF, patchSize, io.MultiWriter(dstF, h), expectedNewSize)
 	closeErr := dstF.Close()
 	if patchErr != nil {
 		return patchErr

@@ -29,10 +29,6 @@ func main() {
 	instDir := filepath.Dir(exe)
 
 	appDir, activeDirName := resolveActiveAppDir(instDir)
-	if activeDirName != "" {
-		// Opportunistically clean up unlocked old app-* directories and ZanLauncher.exe.old.
-		platform.CleanupOldWindowsVersions(instDir, activeDirName)
-	}
 
 	chromeExe := filepath.Join(appDir, "chrome.exe")
 	bundledShell := filepath.Join(appDir, "zan-shell")
@@ -50,6 +46,10 @@ func main() {
 	}
 
 	paths := state.NewPaths(userDataDir)
+	if activeDirName != "" {
+		// P0-3: Only clean old app-* when NO browser instance is running and apply/check locks are free.
+		platform.CleanupOldWindowsVersions(paths, instDir, activeDirName)
+	}
 	var bv state.BundleVersion
 	_ = state.ReadJSON(versionFile, &bv)
 	if bv.Version == "" {

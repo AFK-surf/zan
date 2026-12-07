@@ -460,10 +460,11 @@ try {
 
   // 8. Compute canonical treeSha256 from stapled Zan.app (P1-7) & create .tar.gz archive
   if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
-    const treeHash = execFileSync("go", ["run", "./cmd/zan-release-tool", "tree-hash", "--dir", appPath], {
-      cwd: updaterDir,
-      encoding: "utf8",
-    }).trim();
+    const treeHash = execFileSync(
+      "go",
+      ["run", "./cmd/zan-release-tool", "tree-hash", "--platform", "darwin-arm64", "--dir", appPath],
+      { cwd: updaterDir, encoding: "utf8" },
+    ).trim();
     fs.writeFileSync(path.join(outDir, `Zan-${version}-darwin-arm64.tree-sha256`), `${treeHash}\n`);
     console.log(`Tree SHA-256: ${treeHash}`);
   }

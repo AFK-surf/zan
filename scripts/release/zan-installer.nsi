@@ -81,13 +81,14 @@ Section "Install" SecMain
   SetOverwrite on
   File /r "${STAGEDIR}\*.*"
 
-  ; Install fixed ZanLauncher.exe at $INSTDIR root (rename running exe to .old if needed)
+  ; Install fixed ZanLauncher.exe and stable zan.ico at $INSTDIR root (P1-6: icons survive app-* cleanup)
   SetOutPath "$INSTDIR"
   IfFileExists "$INSTDIR\ZanLauncher.exe" 0 write_launcher
     Delete "$INSTDIR\ZanLauncher.exe.old"
     Rename "$INSTDIR\ZanLauncher.exe" "$INSTDIR\ZanLauncher.exe.old"
   write_launcher:
   File "${STAGEDIR}\ZanLauncher.exe"
+  File "${STAGEDIR}\zan.ico"
 
   ; Write current.json pointer for ZanLauncher.exe
   FileOpen $8 "$INSTDIR\current.json" w
@@ -105,11 +106,11 @@ Section "Install" SecMain
   ; Write uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ; Start Menu & Desktop shortcuts point to fixed ZanLauncher.exe
+  ; Start Menu & Desktop shortcuts point to fixed ZanLauncher.exe + stable zan.ico (P1-6)
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\ZanLauncher.exe" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe" 0
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\ZanLauncher.exe" "" "$INSTDIR\zan.ico" 0
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\ZanLauncher.exe" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe" 0
+  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\ZanLauncher.exe" "" "$INSTDIR\zan.ico" 0
 
   ; Register in Add/Remove Programs (HKCU)
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
@@ -118,7 +119,7 @@ Section "Install" SecMain
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\zan.ico,0"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
@@ -128,18 +129,18 @@ Section "Install" SecMain
   ; Register Zan as a Windows Default Browser option (HKCU per-user Capabilities + ZanHTML ProgID)
   ; P0-3: ZanLauncher.exe preserves everything after --single-argument verbatim.
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}" "" "Zan HTML Document"
-  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\DefaultIcon" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
+  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\DefaultIcon" "" "$INSTDIR\zan.ico,0"
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationName" "${APP_NAME}"
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationDescription" "Zan Browser"
-  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationIcon" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
+  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationIcon" "$INSTDIR\zan.ico,0"
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\shell\open\command" "" '"$INSTDIR\ZanLauncher.exe" --single-argument %1'
 
   WriteRegStr HKCU "${CLIENT_KEY}" "" "${APP_NAME}"
-  WriteRegStr HKCU "${CLIENT_KEY}\DefaultIcon" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
+  WriteRegStr HKCU "${CLIENT_KEY}\DefaultIcon" "" "$INSTDIR\zan.ico,0"
   WriteRegStr HKCU "${CLIENT_KEY}\shell\open\command" "" '"$INSTDIR\ZanLauncher.exe"'
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationName" "${APP_NAME}"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationDescription" "Zan Browser"
-  WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationIcon" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
+  WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationIcon" "$INSTDIR\zan.ico,0"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities\Startmenu" "StartMenuInternet" "${APP_NAME}"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities\URLAssociations" "http" "${PROGID_HTML}"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities\URLAssociations" "https" "${PROGID_HTML}"
@@ -195,6 +196,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\ZanLauncher.exe"
   Delete "$INSTDIR\ZanLauncher.exe.old"
+  Delete "$INSTDIR\zan.ico"
   Delete "$INSTDIR\current.json"
   Delete "$INSTDIR\${ZAN_MARKER}"
   Delete "$INSTDIR\Uninstall.exe"

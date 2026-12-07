@@ -93,7 +93,7 @@ func runCheck(args []string) error {
 		bv.Platform = runtimePlatform()
 	}
 
-	cleanupOldInstallArtifacts(instRoot)
+	cleanupOldInstallArtifacts(paths, instRoot)
 
 	cfg := client.Config{
 		Paths:                paths,
@@ -124,6 +124,7 @@ func runCheck(args []string) error {
 func runApply(args []string) (int, error) {
 	fs := flag.NewFlagSet("apply", flag.ExitOnError)
 	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
+	callerPID := fs.Int("caller-pid", 0, "Waiting ZanLauncher PID to exclude from bundle-busy check")
 	_ = fs.Parse(args)
 
 	paths := state.NewPaths(*userData)
@@ -134,7 +135,7 @@ func runApply(args []string) (int, error) {
 		}
 		return 1, err
 	}
-	if err := applyPendingNow(paths, pending); err != nil {
+	if err := applyPendingNow(paths, pending, *callerPID); err != nil {
 		return 1, err
 	}
 	return 0, nil

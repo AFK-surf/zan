@@ -45,8 +45,16 @@ func TestMacOS_AtomicRenameSwapAndApply(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := ApplyStagedMacApp(paths, pending, false); err != nil {
+	// Simulate MkdirTemp 0700 on stagedPath to assert P1-3 restores 0755 on swapped Zan.app.
+	_ = os.Chmod(stagedPath, 0o700)
+
+	if err := ApplyStagedMacApp(paths, pending, os.Getppid(), false); err != nil {
 		t.Fatalf("ApplyStagedMacApp failed: %v", err)
+	}
+
+	st, err := os.Stat(appPath)
+	if err != nil || st.Mode().Perm() != 0o755 {
+		t.Fatalf("expected swapped Zan.app mode 0755 (P1-3), got %o (err=%v)", st.Mode().Perm(), err)
 	}
 
 	gotVer, err := os.ReadFile(filepath.Join(appPath, "Contents", "ver"))

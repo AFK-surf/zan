@@ -157,6 +157,18 @@ func TestVerifyEnvelope_AntiFreezeAndRollback(t *testing.T) {
 	if _, err := VerifyEnvelope([]byte(badEnv), pinned, Watermark{}, now.Add(2*time.Hour)); !errors.Is(err, ErrUntrustedManifest) {
 		t.Fatalf("expected missing domain separation to fail, got %v", err)
 	}
+
+	// P2: Future publishedAt (> now + 10m) and excessive TTL (> 60d) MUST be rejected.
+	mFuture := sampleManifest("0.3.3", now.Add(24*time.Hour), now.Add(10*24*time.Hour))
+	_, futBytes, _ := BuildEnvelope(mFuture, map[string]ed25519.PrivateKey{"zan-rel-1": relPriv})
+	if _, err := VerifyEnvelope(futBytes, pinned, Watermark{}, now); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected future publishedAt to fail, got %v", err)
+	}
+	mLongTTL := sampleManifest("0.3.3", now, now.Add(90*24*time.Hour))
+	_, longBytes, _ := BuildEnvelope(mLongTTL, map[string]ed25519.PrivateKey{"zan-rel-1": relPriv})
+	if _, err := VerifyEnvelope(longBytes, pinned, Watermark{}, now); !errors.Is(err, ErrInvalidManifest) {
+		t.Fatalf("expected >60d TTL to fail, got %v", err)
+	}
 }
 
 func TestValidateRelativeURLAndSemver(t *testing.T) {

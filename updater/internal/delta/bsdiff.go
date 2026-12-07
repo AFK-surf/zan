@@ -546,6 +546,12 @@ func searchSA(I []int32, oldBytes, target []byte) (int, int) {
 // Bspatch applies a ZBSDIFF1 patch in strict streaming mode using O(1) memory (~12 MB),
 // reading oldFile via io.ReaderAt and writing reconstructed bytes directly to out.
 func Bspatch(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, patchSize int64, out io.Writer) (int64, error) {
+	return BspatchExpected(oldFile, oldSize, patchFile, patchSize, out, -1)
+}
+
+// BspatchExpected applies a ZBSDIFF1 patch and, when expectedNewSize >= 0, enforces
+// header.newSize == expectedNewSize before decoding any stream (prevents zip-bomb/overflow).
+func BspatchExpected(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, patchSize int64, out io.Writer, expectedNewSize int64) (int64, error) {
 	if patchSize < bsdiffHeaderLen {
 		return 0, errors.New("corrupt zbsdiff: truncated header")
 	}
@@ -559,8 +565,11 @@ func Bspatch(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, patchSiz
 	newSize := int64(binary.LittleEndian.Uint64(hdr[8:16]))
 	ctrlLen := int64(binary.LittleEndian.Uint64(hdr[16:24]))
 	diffLen := int64(binary.LittleEndian.Uint64(hdr[24:32]))
-	if newSize < 0 || ctrlLen < 0 || diffLen < 0 || bsdiffHeaderLen+ctrlLen+diffLen > patchSize {
+	if newSize < 0 || ctrlLen < 0 || diffLen < 0 || ctrlLen > patchSize-bsdiffHeaderLen || diffLen > patchSize-bsdiffHeaderLen-ctrlLen {
 		return 0, errors.New("corrupt zbsdiff: invalid section lengths")
+	}
+	if expectedNewSize >= 0 && newSize != expectedNewSize {
+		return 0, fmt.Errorf("corrupt zbsdiff: header newSize %d != expected %d", newSize, expectedNewSize)
 	}
 	extraLen := patchSize - bsdiffHeaderLen - ctrlLen - diffLen
 
@@ -605,7 +614,9 @@ func Bspatch(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, patchSiz
 		copyLen := int64(binary.LittleEndian.Uint64(ctrlRaw[8:16]))
 		seekDelta := int64(binary.LittleEndian.Uint64(ctrlRaw[16:24]))
 
-		if addLen < 0 || copyLen < 0 || newPos+addLen+copyLen > newSize {
+		// Overflow-safe bounds check (never add addLen+copyLen before subtracting from remaining).
+		remaining := newSize - newPos
+		if addLen < 0 || copyLen < 0 || addLen > remaining || copyLen > remaining-addLen {
 			return newPos, errors.New("corrupt zbsdiff: out-of-bounds ctrl lengths")
 		}
 

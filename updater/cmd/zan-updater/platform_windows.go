@@ -28,7 +28,7 @@ func makeWindowsActivator(p state.Paths, installRoot string) func(stagedDir, ver
 	}
 }
 
-func applyPendingNow(_ state.Paths, _ state.PendingAppUpdate) error {
+func applyPendingNow(_ state.Paths, _ state.PendingAppUpdate, _ int) error {
 	return nil
 }
 
@@ -36,9 +36,9 @@ func waitAndApplyOnExit(_ state.Paths, _ state.PendingAppUpdate, _ int) error {
 	return nil
 }
 
-func cleanupOldInstallArtifacts(installRoot string) {
+func cleanupOldInstallArtifacts(p state.Paths, installRoot string) {
 	var ptr platform.WindowsCurrentPointer
 	if err := state.ReadJSON(filepath.Join(installRoot, "current.json"), &ptr); err == nil && ptr.AppDir != "" {
-		platform.CleanupOldWindowsVersions(installRoot, ptr.AppDir)
+		platform.CleanupOldWindowsVersions(p, installRoot, ptr.AppDir)
 	}
 }

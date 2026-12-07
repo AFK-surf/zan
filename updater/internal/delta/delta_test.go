@@ -108,3 +108,33 @@ func TestZDelta_BuildApplyAndTamperRejection(t *testing.T) {
 		t.Fatal("expected ApplyDelta to fail when base file was tampered")
 	}
 }
+
+func TestBspatchExpected_RejectsSizeMismatchAndWin32DeltaParity(t *testing.T) {
+	oldData := []byte("hello world 0123456789")
+	newData := []byte("hello zan   0123456789")
+	var patch bytes.Buffer
+	if err := Bsdiff(oldData, newData, &patch); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := BspatchExpected(bytes.NewReader(oldData), int64(len(oldData)), bytes.NewReader(patch.Bytes()), int64(patch.Len()), &out, 999); err == nil {
+		t.Fatal("expected BspatchExpected to reject header.newSize != expectedNewSize")
+	}
+
+	// P0-2: Windows delta built on Unix (0755 chrome.exe) applies cleanly against 0644 base.
+	oldWin := t.TempDir()
+	newWin := t.TempDir()
+	_ = os.WriteFile(filepath.Join(oldWin, "chrome.exe"), bytes.Repeat([]byte("A"), 40000), 0o755)
+	_ = os.WriteFile(filepath.Join(newWin, "chrome.exe"), bytes.Repeat([]byte("B"), 40000), 0o755)
+	deltaFile := filepath.Join(t.TempDir(), "win.zdelta")
+	stats, err := BuildDelta(oldWin, newWin, "win32-x64", "0.3.0", "0.3.1", deltaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Windows client where Lstat reports 0644 on base files.
+	_ = os.Chmod(filepath.Join(oldWin, "chrome.exe"), 0o644)
+	dstWin := t.TempDir()
+	if _, err := ApplyDelta(oldWin, deltaFile, dstWin, stats.ToTreeSHA); err != nil {
+		t.Fatalf("win32-x64 ApplyDelta failed on 0644 base: %v", err)
+	}
+}

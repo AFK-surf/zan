@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -46,13 +47,31 @@ type Snapshot struct {
 	TreeSHA256 string
 }
 
-// ScanDir walks root deterministically, enforcing all P1-7 invariants:
-//   - UTF-8 byte-ordered POSIX relative paths
-//   - Only directories, regular files, and safe relative symlinks staying within root
-//   - Hardlink rejection on Unix (nlink > 1)
-//   - Case-insensitive path collision rejection
-//   - Ignores mtime and xattrs; hashes exec bit + content SHA-256 for files
+// ScanOptions customizes canonical tree hashing across OS targets.
+type ScanOptions struct {
+	// IgnoreExecBit forces Executable=false on all regular files (required for win32-x64
+	// because Windows NTFS / Go os.Lstat never exposes POSIX 0111 executable bits).
+	IgnoreExecBit bool
+}
+
+// IgnoreExecBitForPlatform returns true for Windows targets where POSIX exec bits do not exist.
+func IgnoreExecBitForPlatform(plat string) bool {
+	p := strings.ToLower(strings.TrimSpace(plat))
+	return strings.HasPrefix(p, "win32") || strings.HasPrefix(p, "windows")
+}
+
+// ScanDir walks root using the host OS default exec-bit policy.
 func ScanDir(root string) (*Snapshot, error) {
+	return ScanDirWithOptions(root, ScanOptions{IgnoreExecBit: runtime.GOOS == "windows"})
+}
+
+// ScanDirForPlatform walks root using the canonical policy for target platform (e.g. "win32-x64", "darwin-arm64").
+func ScanDirForPlatform(root, plat string) (*Snapshot, error) {
+	return ScanDirWithOptions(root, ScanOptions{IgnoreExecBit: IgnoreExecBitForPlatform(plat)})
+}
+
+// ScanDirWithOptions walks root deterministically, enforcing all P1-7 & P0-2 invariants.
+func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 	info, err := os.Lstat(root)
 	if err != nil {
 		return nil, err
@@ -114,10 +133,11 @@ func ScanDir(root string) (*Snapshot, error) {
 			if err != nil {
 				return err
 			}
+			execBit := !opts.IgnoreExecBit && (mode&0o111 != 0)
 			entries = append(entries, Entry{
 				Path:       rel,
 				Type:       TypeFile,
-				Executable: mode&0o111 != 0,
+				Executable: execBit,
 				Size:       size,
 				SHA256:     digest,
 			})
@@ -140,15 +160,15 @@ func ScanDir(root string) (*Snapshot, error) {
 		byPath[e.Path] = e
 		switch e.Type {
 		case TypeDir:
-			fmt.Fprintf(h, "D\t%s\n", e.Path)
+			fmt.Fprintf(h, "D\t%d:%s\n", len(e.Path), e.Path)
 		case TypeSymlink:
-			fmt.Fprintf(h, "L\t%s\t%s\n", e.Path, e.LinkTarget)
+			fmt.Fprintf(h, "L\t%d:%s\t%d:%s\n", len(e.Path), e.Path, len(e.LinkTarget), e.LinkTarget)
 		case TypeFile:
 			execBit := "0"
 			if e.Executable {
 				execBit = "1"
 			}
-			fmt.Fprintf(h, "F\t%s\t%s\t%d\t%s\n", e.Path, execBit, e.Size, e.SHA256)
+			fmt.Fprintf(h, "F\t%d:%s\t%s\t%d\t%s\n", len(e.Path), e.Path, execBit, e.Size, e.SHA256)
 		}
 	}
 
@@ -159,9 +179,18 @@ func ScanDir(root string) (*Snapshot, error) {
 	}, nil
 }
 
-// HashDir returns the canonical treeSha256 for root.
+// HashDir returns the canonical treeSha256 for root using host defaults.
 func HashDir(root string) (string, error) {
 	snap, err := ScanDir(root)
+	if err != nil {
+		return "", err
+	}
+	return snap.TreeSHA256, nil
+}
+
+// HashDirForPlatform returns the canonical treeSha256 for root matching target platform.
+func HashDirForPlatform(root, plat string) (string, error) {
+	snap, err := ScanDirForPlatform(root, plat)
 	if err != nil {
 		return "", err
 	}
@@ -183,27 +212,55 @@ func HashFile(filePath string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// ValidateRelPath rejects absolute paths, empty segments, backslashes, NUL bytes, and "..".
+// ValidateRelPath rejects absolute paths, empty segments, backslashes, control chars,
+// colons/ADS/drive letters, Windows reserved device names, and "..".
 func ValidateRelPath(rel string) error {
-	if rel == "" || strings.HasPrefix(rel, "/") || strings.ContainsRune(rel, '\\') || strings.ContainsRune(rel, 0) {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.ContainsAny(rel, "\\:\r\n\t\x00") {
 		return fmt.Errorf("invalid relative path %q", rel)
+	}
+	for _, r := range rel {
+		if r < 0x20 {
+			return fmt.Errorf("control character in path %q", rel)
+		}
 	}
 	for _, seg := range strings.Split(rel, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("unsafe path segment in %q", rel)
 		}
+		if isWindowsReservedName(seg) {
+			return fmt.Errorf("reserved Windows device name in %q", rel)
+		}
 	}
 	return nil
 }
 
+func isWindowsReservedName(seg string) bool {
+	base := seg
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(strings.TrimRight(base, " ")) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
 // ValidateSymlinkTarget ensures symlinks are relative, never contain ".." segments,
-// and resolve strictly within the bundle root.
+// colons/control chars, and resolve strictly within the bundle root.
 func ValidateSymlinkTarget(linkRelPath, rawTarget string) error {
-	if rawTarget == "" || strings.HasPrefix(rawTarget, "/") || strings.ContainsRune(rawTarget, '\\') || strings.ContainsRune(rawTarget, 0) {
+	if rawTarget == "" || strings.HasPrefix(rawTarget, "/") || strings.ContainsAny(rawTarget, "\\:\r\n\t\x00") {
 		return fmt.Errorf("unsafe symlink %q -> %q", linkRelPath, rawTarget)
 	}
+	for _, r := range rawTarget {
+		if r < 0x20 {
+			return fmt.Errorf("control character in symlink target %q -> %q", linkRelPath, rawTarget)
+		}
+	}
 	for _, seg := range strings.Split(rawTarget, "/") {
-		if seg == ".." || seg == "" {
+		if seg == ".." || seg == "" || isWindowsReservedName(seg) {
 			return fmt.Errorf("disallowed symlink target %q -> %q", linkRelPath, rawTarget)
 		}
 	}

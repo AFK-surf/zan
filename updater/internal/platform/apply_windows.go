@@ -149,9 +149,9 @@ func ActivateWindowsVersionedApp(p state.Paths, instDir, stagedDir, version, exp
 		return err
 	}
 
-	// 2. Verify canonical treeSha256.
+	// 2. Verify canonical treeSha256 (platform-aware win32-x64 — P0-2).
 	if expectedTreeSHA != "" {
-		got, err := tree.HashDir(stagedDir)
+		got, err := tree.HashDirForPlatform(stagedDir, "win32-x64")
 		if err != nil {
 			return err
 		}
@@ -177,6 +177,12 @@ func ActivateWindowsVersionedApp(p state.Paths, instDir, stagedDir, version, exp
 		_ = swapRunningWindowsExe(newLauncher, rootLauncher)
 	}
 
+	// 4b. Refresh stable INSTDIR\zan.ico if present in the new version (P1-6).
+	newIco := filepath.Join(targetDir, "zan.ico")
+	if rawIco, err := os.ReadFile(newIco); err == nil {
+		_ = state.WriteFileAtomic(filepath.Join(instDir, "zan.ico"), rawIco, 0o644)
+	}
+
 	// 5. Atomically update INSTDIR\current.json so next launch boots app-<ver>\chrome.exe.
 	ptr := WindowsCurrentPointer{
 		Version:   version,
@@ -187,8 +193,11 @@ func ActivateWindowsVersionedApp(p state.Paths, instDir, stagedDir, version, exp
 		return err
 	}
 
-	// 6. Best-effort update HKCU DisplayVersion and icon paths so icons survive old app-* cleanup.
-	iconVal := filepath.Join(targetDir, "chrome.exe") + ",0"
+	// 6. Best-effort update HKCU DisplayVersion and stable icon paths (P1-6: INSTDIR\zan.ico survives app-* cleanup).
+	iconVal := filepath.Join(instDir, "zan.ico") + ",0"
+	if _, err := os.Stat(filepath.Join(instDir, "zan.ico")); err != nil {
+		iconVal = filepath.Join(targetDir, "chrome.exe") + ",0"
+	}
 	_ = exec.Command(
 		"reg", "add",
 		`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan`,
@@ -199,16 +208,18 @@ func ActivateWindowsVersionedApp(p state.Paths, instDir, stagedDir, version, exp
 		`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan`,
 		"/v", "DisplayIcon", "/t", "REG_SZ", "/d", iconVal, "/f",
 	).Run()
-	_ = exec.Command(
-		"reg", "add",
+	for _, regKey := range []string{
 		`HKCU\Software\Classes\ZanHTML\DefaultIcon`,
-		"/ve", "/t", "REG_SZ", "/d", iconVal, "/f",
-	).Run()
-	_ = exec.Command(
-		"reg", "add",
 		`HKCU\Software\Clients\StartMenuInternet\Zan\DefaultIcon`,
-		"/ve", "/t", "REG_SZ", "/d", iconVal, "/f",
-	).Run()
+	} {
+		_ = exec.Command("reg", "add", regKey, "/ve", "/t", "REG_SZ", "/d", iconVal, "/f").Run()
+	}
+	for _, appIcon := range []struct{ key, val string }{
+		{`HKCU\Software\Classes\ZanHTML\Application`, "ApplicationIcon"},
+		{`HKCU\Software\Clients\StartMenuInternet\Zan\Capabilities`, "ApplicationIcon"},
+	} {
+		_ = exec.Command("reg", "add", appIcon.key, "/v", appIcon.val, "/t", "REG_SZ", "/d", iconVal, "/f").Run()
+	}
 
 	_ = os.Remove(p.PendingFile)
 	_ = os.Remove(p.ShellActiveFile)
@@ -240,9 +251,31 @@ func swapRunningWindowsExe(newExe, dstExe string) error {
 	return nil
 }
 
-// CleanupOldWindowsVersions deletes unlocked old app-* directories and ZanLauncher.exe.old
-// while preserving activeAppDir.
-func CleanupOldWindowsVersions(instDir, activeAppDir string) {
+// CleanupOldWindowsVersions deletes old app-* directories ONLY when no Zan browser instance
+// is running AND both apply/check locks are acquired, preventing partial deletion of a running
+// older version's unlocked DLLs/paks or an active .staging-app-* build (P0-3).
+func CleanupOldWindowsVersions(p state.Paths, instDir, activeAppDir string) {
+	probe := OSProbe{}
+	if probe.HasActiveBrowserInstance(p.UserDataDir) {
+		return
+	}
+	applyLock, ok1, err1 := state.TryLock(p.ApplyLockFile)
+	if err1 != nil || !ok1 {
+		return
+	}
+	defer applyLock.Unlock()
+
+	checkLock, ok2, err2 := state.TryLock(p.CheckLockFile)
+	if err2 != nil || !ok2 {
+		return
+	}
+	defer checkLock.Unlock()
+
+	// Re-check browser liveness after acquiring locks.
+	if probe.HasActiveBrowserInstance(p.UserDataDir) {
+		return
+	}
+
 	_ = os.Remove(filepath.Join(instDir, "ZanLauncher.exe.old"))
 	entries, err := os.ReadDir(instDir)
 	if err != nil {

@@ -99,7 +99,7 @@ export function UpdateBanner() {
         aria-label="Dismiss update notice"
         onClick={() => setDismissedKey(notice.key)}
       >
-        <ShellIcon name="x" size={12} />
+        <ShellIcon name="close" size={12} />
       </button>
     </div>
   );

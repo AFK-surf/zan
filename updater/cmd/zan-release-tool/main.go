@@ -102,11 +102,20 @@ func cmdShellPack(args []string) error {
 func cmdTreeHash(args []string) error {
 	fs := flag.NewFlagSet("tree-hash", flag.ExitOnError)
 	dir := fs.String("dir", "", "Bundle root directory")
+	plat := fs.String("platform", "", "Target platform (e.g. darwin-arm64 or win32-x64)")
 	_ = fs.Parse(args)
 	if *dir == "" {
 		return errors.New("--dir is required")
 	}
-	h, err := tree.HashDir(*dir)
+	var (
+		h   string
+		err error
+	)
+	if *plat != "" {
+		h, err = tree.HashDirForPlatform(*dir, *plat)
+	} else {
+		h, err = tree.HashDir(*dir)
+	}
 	if err != nil {
 		return err
 	}

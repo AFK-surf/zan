@@ -241,6 +241,12 @@ func VerifyEnvelope(rawEnvelope []byte, pinned []keys.PinnedKey, wm Watermark, n
 	if !expAt.After(pubAt) {
 		return nil, fmt.Errorf("%w: expiresAt must be after publishedAt", ErrInvalidManifest)
 	}
+	if expAt.Sub(pubAt) > 60*24*time.Hour {
+		return nil, fmt.Errorf("%w: manifest TTL exceeds 60 days", ErrInvalidManifest)
+	}
+	if pubAt.After(now.Add(10 * time.Minute)) {
+		return nil, fmt.Errorf("%w: publishedAt is in the future", ErrInvalidManifest)
+	}
 	if now.After(expAt) {
 		return nil, fmt.Errorf("%w: expired at %s", ErrManifestExpired, expAt.Format(time.RFC3339))
 	}
@@ -342,10 +348,8 @@ func ValidateSchema(m *Manifest) error {
 		if pa.Archive.Size <= 0 {
 			return fmt.Errorf("%w: %s archive.size must be positive", ErrInvalidManifest, plat)
 		}
-		if pa.TreeSHA256 != "" {
-			if err := ValidateSHA256(pa.TreeSHA256); err != nil {
-				return fmt.Errorf("%w: %s treeSha256: %v", ErrInvalidManifest, plat, err)
-			}
+		if err := ValidateSHA256(pa.TreeSHA256); err != nil {
+			return fmt.Errorf("%w: %s treeSha256: %v", ErrInvalidManifest, plat, err)
 		}
 		for i, d := range pa.Deltas {
 			if _, err := ParseSemver(d.FromVersion); err != nil {

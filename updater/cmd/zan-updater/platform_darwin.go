@@ -25,15 +25,15 @@ func makeWindowsActivator(_ state.Paths, _ string) func(stagedDir, version, expe
 	return nil
 }
 
-func applyPendingNow(p state.Paths, pending state.PendingAppUpdate) error {
-	return platform.ApplyStagedMacApp(p, pending, true)
+func applyPendingNow(p state.Paths, pending state.PendingAppUpdate, callerPID int) error {
+	return platform.ApplyStagedMacApp(p, pending, callerPID, true)
 }
 
 func waitAndApplyOnExit(p state.Paths, pending state.PendingAppUpdate, watchPID int) error {
 	return platform.WaitForBundleIdleAndApply(p, pending, watchPID, 24*time.Hour, true)
 }
 
-func cleanupOldInstallArtifacts(installRoot string) {
+func cleanupOldInstallArtifacts(_ state.Paths, installRoot string) {
 	if installRoot != "" {
 		platform.CleanupOldBackups(installRoot)
 	}

@@ -336,6 +336,11 @@ func stageLayerB(
 	if err != nil {
 		return nil, err
 	}
+	// P1-3: MkdirTemp creates 0700; set 0755 so swapped /Applications/Zan.app is readable by all local users.
+	if err := os.Chmod(stagedDir, 0o755); err != nil {
+		_ = os.RemoveAll(stagedDir)
+		return nil, err
+	}
 	keepStaged := false
 	defer func() {
 		if !keepStaged {
@@ -352,7 +357,7 @@ func stageLayerB(
 	// Attempt Layer B .zdelta binary patch if a matching delta for bundle.Version exists
 	// and is below the 80% full-archive threshold.
 	if chosen := findEligibleDelta(plat, cfg.Bundle.Version); chosen != nil {
-		localTreeSHA, hashErr := tree.HashDir(cfg.BundleDir)
+		localTreeSHA, hashErr := tree.HashDirForPlatform(cfg.BundleDir, cfg.Bundle.Platform)
 		if hashErr == nil && localTreeSHA == chosen.FromTreeSHA256 {
 			deltaTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, chosen.URL, chosen.SHA256, chosen.Size, cfg.AllowInsecureTestHTTP)
 			if dlErr == nil {
@@ -392,7 +397,7 @@ func stageLayerB(
 			return nil, fmt.Errorf("extract full archive: %w", extErr)
 		}
 		if plat.TreeSHA256 != "" {
-			gotTree, err := tree.HashDir(stagedDir)
+			gotTree, err := tree.HashDirForPlatform(stagedDir, cfg.Bundle.Platform)
 			if err != nil {
 				return nil, err
 			}
@@ -403,6 +408,7 @@ func stageLayerB(
 		usedMethod = "full"
 		downloadedBytes = plat.Archive.Size
 	}
+	_ = os.Chmod(stagedDir, 0o755)
 
 	// Platform-specific verification (macOS codesign --verify --deep --strict + TeamID).
 	if cfg.VerifyStagedApp != nil {

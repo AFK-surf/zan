@@ -198,6 +198,11 @@ try {
     path.join(payloadDir, "zan-version.json"),
     `${JSON.stringify({ version, engineVersion: manifest.engineVersion, platform: "win32-x64" }, null, 2)}\n`,
   );
+  // P1-6: Embed stable zan.ico so Windows shortcuts & ProgID icons survive app-* version rotation.
+  const zanIcoSrc = path.join(scriptDir, "zan.ico");
+  if (fs.existsSync(zanIcoSrc)) {
+    fs.copyFileSync(zanIcoSrc, path.join(payloadDir, "zan.ico"));
+  }
 
   // Compile Windows native GUI ZanLauncher.exe (-H=windowsgui, zero console flash) and zan-updater.exe
   const updaterDir = path.join(rootDir, "updater");
@@ -240,10 +245,11 @@ try {
   fs.mkdirSync(outDir, { recursive: true });
 
   if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
-    const treeHash = execFileSync("go", ["run", "./cmd/zan-release-tool", "tree-hash", "--dir", payloadDir], {
-      cwd: updaterDir,
-      encoding: "utf8",
-    }).trim();
+    const treeHash = execFileSync(
+      "go",
+      ["run", "./cmd/zan-release-tool", "tree-hash", "--platform", "win32-x64", "--dir", payloadDir],
+      { cwd: updaterDir, encoding: "utf8" },
+    ).trim();
     fs.writeFileSync(path.join(outDir, `Zan-${version}-win32-x64.tree-sha256`), `${treeHash}\n`);
     console.log(`Tree SHA-256: ${treeHash}`);
   }
