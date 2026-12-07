@@ -101,6 +101,30 @@ export function hostSupportsWindowControls(info: ZanHostInfo | null, bridge: Zan
   );
 }
 
+export function hostSupportsDownloadControls(info: ZanHostInfo | null, bridge: ZanBridge): boolean {
+  return Boolean(
+    info?.capabilities.includes("downloadControls") &&
+      typeof bridge.pauseDownload === "function" &&
+      typeof bridge.resumeDownload === "function",
+  );
+}
+
+export function hostSupportsPopupBlocker(info: ZanHostInfo | null, bridge: ZanBridge): boolean {
+  return Boolean(
+    info?.capabilities.includes("popupBlocker") &&
+      typeof bridge.listBlockedPopups === "function" &&
+      typeof bridge.allowBlockedPopup === "function",
+  );
+}
+
+export function hostSupportsNavHistory(info: ZanHostInfo | null, bridge: ZanBridge): boolean {
+  return Boolean(
+    info?.capabilities.includes("navHistory") &&
+      typeof bridge.listNavHistory === "function" &&
+      typeof bridge.goToNavIndex === "function",
+  );
+}
+
 export function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
@@ -128,8 +152,10 @@ export function mapDownloadEntryToLibraryFile(entry: ZanDownloadEntry): LibraryF
         : entry.state === "cancelled"
           ? "cancelled"
           : "failed";
-  const stateLabel =
-    state === "in_progress"
+  const isDangerous = Boolean(entry.isDangerous);
+  const stateLabel = isDangerous
+    ? "Blocked · Review in Downloads"
+    : state === "in_progress"
       ? entry.paused
         ? "Paused"
         : total > 0
@@ -144,7 +170,11 @@ export function mapDownloadEntryToLibraryFile(entry: ZanDownloadEntry): LibraryF
   return {
     id: `dl-${entry.id}`,
     nativeDownloadId: entry.id,
-    canOpen: Boolean(entry.canOpen),
+    canOpen: Boolean(entry.canOpen) && !isDangerous,
+    paused: Boolean(entry.paused),
+    canResume: Boolean(entry.canResume),
+    isDangerous,
+    dangerType: entry.dangerType,
     filePath: entry.path,
     name: filename,
     ext,

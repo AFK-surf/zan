@@ -18,6 +18,7 @@
 #include "components/bookmarks/browser/bookmark_node.h"
 #include "components/bookmarks/common/bookmark_metrics.h"
 #include "components/bookmarks/common/bookmark_pref_names.h"
+#include "components/download/public/common/download_danger_type.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/history_types.h"
 #include "components/keyed_service/core/service_access_type.h"
@@ -119,6 +120,10 @@ base::DictValue SerializeDownloadItem(download::DownloadItem* item) {
   d.Set("receivedBytes", static_cast<double>(item->GetReceivedBytes()));
   d.Set("totalBytes", static_cast<double>(item->GetTotalBytes()));
   d.Set("paused", item->IsPaused());
+  d.Set("canResume", item->CanResume());
+  d.Set("isDangerous", item->IsDangerous());
+  d.Set("dangerType", std::string(download::GetDownloadDangerTypeString(
+                          item->GetDangerType())));
   d.Set("canOpen",
         item->GetState() == download::DownloadItem::COMPLETE &&
             item->CanOpenDownload());
@@ -398,6 +403,30 @@ bool ZanDataBridge::CancelDownload(Profile* profile, uint32_t id) {
     return false;
   }
   item->Cancel(/*user_cancel=*/true);
+  return true;
+}
+
+bool ZanDataBridge::PauseDownload(Profile* profile, uint32_t id) {
+  if (!profile || !profile->GetDownloadManager()) {
+    return false;
+  }
+  download::DownloadItem* item = profile->GetDownloadManager()->GetDownload(id);
+  if (!item || item->GetState() != download::DownloadItem::IN_PROGRESS) {
+    return false;
+  }
+  item->Pause();
+  return true;
+}
+
+bool ZanDataBridge::ResumeDownload(Profile* profile, uint32_t id) {
+  if (!profile || !profile->GetDownloadManager()) {
+    return false;
+  }
+  download::DownloadItem* item = profile->GetDownloadManager()->GetDownload(id);
+  if (!item || !item->CanResume()) {
+    return false;
+  }
+  item->Resume(/*user_resume=*/true);
   return true;
 }
 

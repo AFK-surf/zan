@@ -48,6 +48,8 @@ class ZanDataBridge : public content::DownloadManager::Observer,
   bool OpenDownload(Profile* profile, uint32_t id);
   bool ShowDownloadInFolder(Profile* profile, uint32_t id);
   bool CancelDownload(Profile* profile, uint32_t id);
+  bool PauseDownload(Profile* profile, uint32_t id);
+  bool ResumeDownload(Profile* profile, uint32_t id);
 
   base::ListValue ListRecentlyClosed(Profile* profile, int limit);
   bool RestoreClosedTab(BrowserWindowInterface* browser, int session_id);

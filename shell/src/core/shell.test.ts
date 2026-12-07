@@ -40,7 +40,10 @@ import {
   exactWebHostname,
   formatByteSize,
   hostSupportsBrowserData,
+  hostSupportsDownloadControls,
+  hostSupportsNavHistory,
   hostSupportsPagePrimitives,
+  hostSupportsPopupBlocker,
   hostSupportsTabMeta,
   hostSupportsWindowControls,
   isDirectOpenableBookmarkUrl,
@@ -52,6 +55,7 @@ import {
 } from "./primitives";
 import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
+  buildTabMetaSlotsByUrl,
   computeMoveTabIndex,
   computeMoveTabIndexAfter,
   defaultPersistedData,
@@ -1193,5 +1197,147 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(resolveNavigationInput("mailto:lin@example.com")).toBe("mailto:lin@example.com");
     expect(resolveNavigationInput("tel:+15550100")).toBe("tel:+15550100");
     expect(resolveNavigationInput("view-source:https://example.com")).toBe("view-source:https://example.com");
+  });
+
+  it("preserves same-URL tabs across different Spaces across restarts via ordered URL slots (Wave 6-B)", () => {
+    const validSpaces = new Set(["work", "life", "lab"]);
+    const slots = buildTabMetaSlotsByUrl([
+      { url: "https://github.com/org/repo", spaceId: "work", folderId: "research" },
+      { url: "https://github.com/org/repo", spaceId: "life", folderId: "" },
+      { url: "chrome://newtab/", spaceId: "lab", folderId: "" },
+    ]);
+    expect(slots["https://github.com/org/repo"]).toEqual([
+      { spaceId: "work", folderId: "research" },
+      { spaceId: "life" },
+    ]);
+    expect(slots["chrome://newtab/"]).toBeUndefined();
+
+    // Cold restart: Chromium assigns fresh tab IDs (501, 502) and prevMap is empty.
+    const restored = reconcileTabSpaceMap(
+      [
+        { id: 501, url: "https://github.com/org/repo" },
+        { id: 502, url: "https://github.com/org/repo" },
+      ],
+      {},
+      { "https://github.com/org/repo": { spaceId: "work" } },
+      "lab",
+      validSpaces,
+      "work",
+      slots,
+    );
+    expect(restored).toEqual({ 501: "work", 502: "life" });
+
+    // Opening a brand-new 3rd duplicate tab while activeSpace is "lab" stays in "lab" instead of collapsing into "work".
+    const withThird = reconcileTabSpaceMap(
+      [
+        { id: 501, url: "https://github.com/org/repo" },
+        { id: 502, url: "https://github.com/org/repo" },
+        { id: 503, url: "https://github.com/org/repo" },
+      ],
+      restored,
+      { "https://github.com/org/repo": { spaceId: "work" } },
+      "lab",
+      validSpaces,
+      "work",
+      slots,
+    );
+    expect(withThird).toEqual({ 501: "work", 502: "life", 503: "lab" });
+  });
+
+  it("maps dangerous and paused/resumable download fields and bridges Wave 6-B RPCs", async () => {
+    const dangerous = mapDownloadEntryToLibraryFile({
+      id: 7,
+      url: "https://downloads.example.com/setup.exe",
+      filename: "setup.exe",
+      path: "/tmp/setup.exe",
+      state: "in_progress",
+      receivedBytes: 1024,
+      totalBytes: 2048,
+      paused: false,
+      canResume: false,
+      isDangerous: true,
+      dangerType: "DANGEROUS_FILE",
+      canOpen: true,
+      startTimeMs: 1,
+    });
+    expect(dangerous.isDangerous).toBe(true);
+    expect(dangerous.canOpen).toBe(false);
+    expect(dangerous.stateLabel).toContain("Blocked");
+    expect(dangerous.dangerType).toBe("DANGEROUS_FILE");
+
+    const paused = mapDownloadEntryToLibraryFile({
+      id: 8,
+      url: "https://downloads.example.com/archive.zip",
+      filename: "archive.zip",
+      path: "/tmp/archive.zip",
+      state: "in_progress",
+      receivedBytes: 512,
+      totalBytes: 1024,
+      paused: true,
+      canResume: true,
+      isDangerous: false,
+      canOpen: false,
+      startTimeMs: 2,
+    });
+    expect(paused.paused).toBe(true);
+    expect(paused.canResume).toBe(true);
+    expect(paused.stateLabel).toBe("Paused");
+
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const rawHost: ZanAPI = {
+      protocol: 1,
+      connect: async () => ({
+        hostProtocol: 1,
+        chromiumVersion: "159.0.8154.59",
+        shellDir: "/shell",
+        capabilities: ["browserData", "downloadControls", "popupBlocker", "navHistory"],
+      }),
+      getSnapshot: async () => ({
+        revision: 1,
+        activeTabId: 1,
+        sidebar: { collapsed: false, width: 240, captionInset: { top: 0, left: 0 } },
+        tabs: [],
+      }),
+      invoke: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "listBlockedPopups") return [{ id: 11, url: "https://popup.example" }] as T;
+        if (method === "listNavHistory") return { currentIndex: 1, entries: [{ index: 0, title: "Home", url: "https://example.com" }] } as T;
+        return true as T;
+      },
+      on: () => () => {},
+      activateTab: async () => true,
+      createTab: async () => true,
+      closeTab: async () => true,
+      moveTab: async () => true,
+      setTabPinned: async () => true,
+      toggleSplit: async () => true,
+      navigate: async () => true,
+      executeCommand: async () => true,
+      setSidebarCollapsed: async () => true,
+      reloadShell: async () => true,
+    };
+    const wrapped = wrapNativeZanBridge(rawHost);
+    const info = await wrapped.connect();
+    expect(hostSupportsDownloadControls(info, wrapped)).toBe(true);
+    expect(hostSupportsPopupBlocker(info, wrapped)).toBe(true);
+    expect(hostSupportsNavHistory(info, wrapped)).toBe(true);
+
+    await wrapped.pauseDownload!(8);
+    await wrapped.resumeDownload!(8);
+    expect(await wrapped.listBlockedPopups!(1)).toEqual([{ id: 11, url: "https://popup.example" }]);
+    await wrapped.allowBlockedPopup!(11, 1);
+    expect(await wrapped.listNavHistory!(1)).toEqual({
+      currentIndex: 1,
+      entries: [{ index: 0, title: "Home", url: "https://example.com" }],
+    });
+    await wrapped.goToNavIndex!(0, 1);
+    expect(calls.map((c) => c.method)).toEqual([
+      "pauseDownload",
+      "resumeDownload",
+      "listBlockedPopups",
+      "allowBlockedPopup",
+      "listNavHistory",
+      "goToNavIndex",
+    ]);
   });
 });

@@ -198,7 +198,7 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                 <EmptySection icon={activeSec.icon} line={activeSec.emptyLine} />
               ) : (
                 files.map((f) => (
-                  <div key={f.id} className="zan-library-card">
+                  <div key={f.id} className={`zan-library-card${f.isDangerous ? " is-dangerous" : ""}`}>
                     {f.previewColor && (
                       <div
                         style={{
@@ -217,27 +217,74 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                       </div>
                     )}
                     <div className="zan-library-card-row">
-                      <span className="zan-mono-tile">
-                        <ShellIcon name={fileIcon(f.ext)} size={14} />
+                      <span
+                        className="zan-mono-tile"
+                        style={f.isDangerous ? { color: "var(--danger)", background: "var(--danger-bg)" } : undefined}
+                      >
+                        <ShellIcon name={f.isDangerous ? "alert-triangle" : fileIcon(f.ext)} size={14} />
                       </span>
                       <div className="zan-library-meta">
                         <span className="zan-library-name" title={f.name}>{f.name}</span>
-                        <span className="zan-library-sub">{f.state === "in_progress" ? f.stateLabel : f.sizeLabel}</span>
+                        <span
+                          className="zan-library-sub"
+                          style={f.isDangerous ? { color: "var(--danger)", fontWeight: 500 } : undefined}
+                        >
+                          {f.isDangerous || f.state === "in_progress" ? f.stateLabel : f.sizeLabel}
+                        </span>
                       </div>
                       {f.nativeDownloadId !== undefined && (
                         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-                          {f.state === "in_progress" ? (
+                          {f.isDangerous ? (
                             <button
                               type="button"
-                              className="zan-capsule-btn"
-                              title="Cancel download"
-                              aria-label={`Cancel ${f.name}`}
-                              onClick={() => void shell.cancelDownload(f.nativeDownloadId!)}
+                              className="zan-danger-review-btn"
+                              title="Review blocked download in Chromium Downloads"
+                              onClick={() => void shell.executeCommand("openDownloads")}
                             >
-                              <span className="zan-capsule-btn-face"><ShellIcon name="close" size={13} /></span>
+                              Review
                             </button>
+                          ) : f.state === "in_progress" ? (
+                            <>
+                              {shell.hasDownloadControlsHost && (
+                                <button
+                                  type="button"
+                                  className="zan-capsule-btn"
+                                  title={f.paused ? "Resume download" : "Pause download"}
+                                  aria-label={f.paused ? `Resume ${f.name}` : `Pause ${f.name}`}
+                                  onClick={() =>
+                                    void (f.paused
+                                      ? shell.resumeDownload(f.nativeDownloadId!)
+                                      : shell.pauseDownload(f.nativeDownloadId!))
+                                  }
+                                >
+                                  <span className="zan-capsule-btn-face">
+                                    <ShellIcon name={f.paused ? "play" : "pause"} size={12} />
+                                  </span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="zan-capsule-btn"
+                                title="Cancel download"
+                                aria-label={`Cancel ${f.name}`}
+                                onClick={() => void shell.cancelDownload(f.nativeDownloadId!)}
+                              >
+                                <span className="zan-capsule-btn-face"><ShellIcon name="close" size={13} /></span>
+                              </button>
+                            </>
                           ) : (
                             <>
+                              {f.state === "failed" && f.canResume && shell.hasDownloadControlsHost && (
+                                <button
+                                  type="button"
+                                  className="zan-capsule-btn"
+                                  title="Resume download"
+                                  aria-label={`Resume ${f.name}`}
+                                  onClick={() => void shell.resumeDownload(f.nativeDownloadId!)}
+                                >
+                                  <span className="zan-capsule-btn-face"><ShellIcon name="play" size={12} /></span>
+                                </button>
+                              )}
                               {f.canOpen && (
                                 <button
                                   type="button"
@@ -263,7 +310,7 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                         </div>
                       )}
                     </div>
-                    {f.state === "in_progress" && (
+                    {f.state === "in_progress" && !f.isDangerous && (
                       <div className="zan-mini-player-track" style={{ margin: 0 }}>
                         <div className="zan-mini-player-fill" style={{ width: `${Math.round(f.progress * 100)}%`, background: "var(--accent)", opacity: 1 }} />
                       </div>
@@ -385,6 +432,19 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
               )
             )}
           </div>
+
+          {(effectiveSection === "downloads" || effectiveSection === "archived") && (
+            <button
+              type="button"
+              className="zan-library-footer-link"
+              onClick={() =>
+                void shell.executeCommand(effectiveSection === "downloads" ? "openDownloads" : "openHistory")
+              }
+            >
+              <ShellIcon name="external-link" size={13} />
+              <span>{effectiveSection === "downloads" ? "Open Downloads Manager" : "Open Full History"}</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

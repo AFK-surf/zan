@@ -9,9 +9,11 @@
 #include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/values.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "components/blocked_content/url_list_manager.h"
 #include "content/public/browser/web_ui_message_handler.h"
 
 namespace zan {
@@ -21,7 +23,8 @@ class ZanExtensionsBridge;
 class ZanShellWebContentsTag;
 
 class ZanHostHandler : public content::WebUIMessageHandler,
-                       public TabStripModelObserver {
+                       public TabStripModelObserver,
+                       public blocked_content::UrlListManager::Observer {
  public:
   explicit ZanHostHandler(ZanShellWebContentsTag* tag);
   ZanHostHandler(const ZanHostHandler&) = delete;
@@ -42,8 +45,14 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   void OnSplitTabChanged(const SplitTabChange& change) override;
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
 
+  // blocked_content::UrlListManager::Observer:
+  void BlockedUrlAdded(int32_t id, const GURL& url) override;
+  void OnUrlListManagerDestroying(
+      blocked_content::UrlListManager* manager) override;
+
  private:
   void StopObserving();
+  void UpdatePopupBlockerObservation();
   void SubscribeToNativeSurfaces();
   void EmitOverlayRequest(const base::Value& request);
   void HandleInvoke(const base::ListValue& args);
@@ -71,6 +80,9 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   // before the sidebar WebContents that owns this handler.
   base::CallbackListSubscription peek_state_subscription_;
   base::CallbackListSubscription overlay_request_subscription_;
+  base::ScopedObservation<blocked_content::UrlListManager,
+                          blocked_content::UrlListManager::Observer>
+      popup_blocker_observation_{this};
   std::unique_ptr<ZanExtensionsBridge> extensions_;
   std::unique_ptr<ZanDataBridge> data_bridge_;
   int64_t revision_ = 0;

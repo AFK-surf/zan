@@ -52,6 +52,40 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   const hoverTimerRef = useRef<number | null>(null);
   const suppressClickRef = useRef<boolean>(false);
   const pointerDownRef = useRef<boolean>(false);
+  const navHoldTimerRef = useRef<number | null>(null);
+  const suppressNavClickRef = useRef<boolean>(false);
+
+  const clearNavHoldTimer = useCallback(() => {
+    if (navHoldTimerRef.current !== null) {
+      window.clearTimeout(navHoldTimerRef.current);
+      navHoldTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearNavHoldTimer(), [clearNavHoldTimer]);
+
+  const openNavHistoryAt = useCallback(
+    (direction: "back" | "forward", anchor: { x: number; y: number }) => {
+      if (!shell.hasNavHistoryHost) return;
+      shell.setOverlay({ kind: "navHistory", direction, anchor });
+    },
+    [shell],
+  );
+
+  const startNavHold = useCallback(
+    (direction: "back" | "forward") => (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (e.button !== 0 || !shell.hasNavHistoryHost) return;
+      clearNavHoldTimer();
+      suppressNavClickRef.current = false;
+      const rect = e.currentTarget.getBoundingClientRect();
+      navHoldTimerRef.current = window.setTimeout(() => {
+        navHoldTimerRef.current = null;
+        suppressNavClickRef.current = true;
+        openNavHistoryAt(direction, { x: rect.left, y: rect.bottom + 4 });
+      }, 420);
+    },
+    [shell.hasNavHistoryHost, clearNavHoldTimer, openNavHistoryAt],
+  );
 
   const activeSpaceId = shell.activeSpace?.id || "work";
   const activeTab = shell.activeTab;
@@ -398,10 +432,27 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           <button
             type="button"
             className="zan-frame-icon-btn"
-            title="Back (⌘[)"
+            title={shell.hasNavHistoryHost ? "Back (⌘[, hold or right-click for history)" : "Back (⌘[)"}
             aria-label="Back"
             disabled={shell.hasTabMetaHost && activeTab?.canGoBack === false}
-            onClick={() => void shell.executeCommand("back")}
+            onPointerDown={startNavHold("back")}
+            onPointerUp={clearNavHoldTimer}
+            onPointerLeave={clearNavHoldTimer}
+            onPointerCancel={clearNavHoldTimer}
+            onContextMenu={(e) => {
+              if (!shell.hasNavHistoryHost) return;
+              e.preventDefault();
+              clearNavHoldTimer();
+              const rect = e.currentTarget.getBoundingClientRect();
+              openNavHistoryAt("back", { x: rect.left, y: rect.bottom + 4 });
+            }}
+            onClick={() => {
+              if (suppressNavClickRef.current) {
+                suppressNavClickRef.current = false;
+                return;
+              }
+              void shell.executeCommand("back");
+            }}
           >
             <span className="zan-frame-icon-face">
               <ShellIcon name="chevron-left" size={16} />
@@ -410,10 +461,27 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           <button
             type="button"
             className="zan-frame-icon-btn"
-            title="Forward (⌘])"
+            title={shell.hasNavHistoryHost ? "Forward (⌘], hold or right-click for history)" : "Forward (⌘])"}
             aria-label="Forward"
             disabled={shell.hasTabMetaHost && activeTab?.canGoForward === false}
-            onClick={() => void shell.executeCommand("forward")}
+            onPointerDown={startNavHold("forward")}
+            onPointerUp={clearNavHoldTimer}
+            onPointerLeave={clearNavHoldTimer}
+            onPointerCancel={clearNavHoldTimer}
+            onContextMenu={(e) => {
+              if (!shell.hasNavHistoryHost) return;
+              e.preventDefault();
+              clearNavHoldTimer();
+              const rect = e.currentTarget.getBoundingClientRect();
+              openNavHistoryAt("forward", { x: rect.left, y: rect.bottom + 4 });
+            }}
+            onClick={() => {
+              if (suppressNavClickRef.current) {
+                suppressNavClickRef.current = false;
+                return;
+              }
+              void shell.executeCommand("forward");
+            }}
           >
             <span className="zan-frame-icon-face">
               <ShellIcon name="chevron-right" size={16} />
@@ -559,6 +627,24 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 <span className="zan-address-zoom-pill">{shell.activeZoom}%</span>
               )}
             </button>
+
+            {shell.hasPopupBlockerHost && (activeTab?.blockedPopupCount ?? 0) > 0 && (
+              <button
+                type="button"
+                className="zan-address-popup-pill"
+                title={`${activeTab?.blockedPopupCount} blocked ${activeTab?.blockedPopupCount === 1 ? "pop-up" : "pop-ups"}`}
+                aria-label={`${activeTab?.blockedPopupCount} blocked pop-ups`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  shell.setOverlay(
+                    shell.overlay.kind === "blockedPopups" ? { kind: "none" } : { kind: "blockedPopups" },
+                  );
+                }}
+              >
+                <ShellIcon name="alert-triangle" size={11} />
+                <span>{activeTab?.blockedPopupCount}</span>
+              </button>
+            )}
 
             {addressHovered && !isBlankOrNewTabUrl(activeTab?.url) && (
               <div className="zan-address-hover-actions">

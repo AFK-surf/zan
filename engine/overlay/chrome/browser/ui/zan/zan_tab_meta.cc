@@ -7,6 +7,7 @@
 #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
 #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
 #include "chrome/browser/ui/browser_commands.h"
+#include "components/blocked_content/popup_blocker_tab_helper.h"
 #include "components/zoom/zoom_controller.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
@@ -45,6 +46,13 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
                 ::mojom::LifecycleUnitState::DISCARDED;
   }
   entry.Set("discarded", discarded);
+
+  int blocked_popups = 0;
+  if (auto* popup_helper =
+          blocked_content::PopupBlockerTabHelper::FromWebContents(wc)) {
+    blocked_popups = static_cast<int>(popup_helper->GetBlockedPopupsCount());
+  }
+  entry.Set("blockedPopupCount", blocked_popups);
 }
 
 bool SetTabMuted(content::WebContents* wc, bool muted) {

@@ -1,6 +1,7 @@
 import type {
   ZanAPI,
   ZanAllowedCommand,
+  ZanBlockedPopup,
   ZanBookmarkEntry,
   ZanCaptureResult,
   ZanClosedTabEntry,
@@ -8,6 +9,7 @@ import type {
   ZanExtensionAction,
   ZanHistoryEntry,
   ZanHostInfo,
+  ZanNavHistoryResult,
   ZanOverlayRequest,
   ZanPeekState,
   ZanProfileInfo,
@@ -488,6 +490,9 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
     async executeCommand(command: ZanAllowedCommand): Promise<boolean> {
       if (command === "newTab") return api.createTab();
       if (command === "openExtensions") return api.createTab("chrome://extensions/");
+      if (command === "openDownloads") return api.createTab("chrome://downloads/");
+      if (command === "openBookmarks") return api.createTab("chrome://bookmarks/");
+      if (command === "openHistory") return api.createTab("chrome://history/");
       if (command === "closeTab") {
         const active = getActiveTabs().find((t) => t.active);
         return active ? api.closeTab(active.id) : false;
@@ -758,6 +763,30 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
       typeof raw.cancelDownload === "function"
         ? raw.cancelDownload(id)
         : raw.invoke<boolean>("cancelDownload", { id }),
+    pauseDownload: (id: number) =>
+      typeof raw.pauseDownload === "function"
+        ? raw.pauseDownload(id)
+        : raw.invoke<boolean>("pauseDownload", { id }),
+    resumeDownload: (id: number) =>
+      typeof raw.resumeDownload === "function"
+        ? raw.resumeDownload(id)
+        : raw.invoke<boolean>("resumeDownload", { id }),
+    listBlockedPopups: (tabId?: number) =>
+      typeof raw.listBlockedPopups === "function"
+        ? raw.listBlockedPopups(tabId)
+        : raw.invoke<ZanBlockedPopup[]>("listBlockedPopups", tabId !== undefined ? { tabId } : {}),
+    allowBlockedPopup: (popupId: number, tabId?: number) =>
+      typeof raw.allowBlockedPopup === "function"
+        ? raw.allowBlockedPopup(popupId, tabId)
+        : raw.invoke<boolean>("allowBlockedPopup", tabId !== undefined ? { popupId, tabId } : { popupId }),
+    listNavHistory: (tabId?: number) =>
+      typeof raw.listNavHistory === "function"
+        ? raw.listNavHistory(tabId)
+        : raw.invoke<ZanNavHistoryResult>("listNavHistory", tabId !== undefined ? { tabId } : {}),
+    goToNavIndex: (index: number, tabId?: number) =>
+      typeof raw.goToNavIndex === "function"
+        ? raw.goToNavIndex(index, tabId)
+        : raw.invoke<boolean>("goToNavIndex", tabId !== undefined ? { index, tabId } : { index }),
     listRecentlyClosed: (limit?: number) =>
       typeof raw.listRecentlyClosed === "function"
         ? raw.listRecentlyClosed(limit)

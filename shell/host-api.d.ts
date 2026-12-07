@@ -32,6 +32,7 @@ export interface ZanTab {
   favIconUrl?: string;
   zoomPercent?: number;
   discarded?: boolean;
+  blockedPopupCount?: number;
 }
 
 export interface ZanProfileInfo {
@@ -110,6 +111,9 @@ export type ZanAllowedCommand =
   | "toggleDevTools"
   | "openExtensions"
   | "openSettings"
+  | "openDownloads"
+  | "openBookmarks"
+  | "openHistory"
   | "find";
 
 export type ZanCmdKIntent = "command" | "navigate" | "newTab";
@@ -163,8 +167,27 @@ export interface ZanDownloadEntry {
   receivedBytes: number;
   totalBytes: number;
   paused: boolean;
+  canResume?: boolean;
+  isDangerous?: boolean;
+  dangerType?: string;
   canOpen: boolean;
   startTimeMs: number;
+}
+
+export interface ZanBlockedPopup {
+  id: number;
+  url: string;
+}
+
+export interface ZanNavHistoryEntry {
+  index: number;
+  title: string;
+  url: string;
+}
+
+export interface ZanNavHistoryResult {
+  currentIndex: number;
+  entries: ZanNavHistoryEntry[];
 }
 
 export interface ZanClosedTabEntry {
@@ -286,6 +309,12 @@ export interface ZanAPI {
   openDownload?(id: number): Promise<boolean>;
   showDownloadInFolder?(id: number): Promise<boolean>;
   cancelDownload?(id: number): Promise<boolean>;
+  pauseDownload?(id: number): Promise<boolean>;
+  resumeDownload?(id: number): Promise<boolean>;
+  listBlockedPopups?(tabId?: number): Promise<ZanBlockedPopup[]>;
+  allowBlockedPopup?(popupId: number, tabId?: number): Promise<boolean>;
+  listNavHistory?(tabId?: number): Promise<ZanNavHistoryResult>;
+  goToNavIndex?(index: number, tabId?: number): Promise<boolean>;
   listRecentlyClosed?(limit?: number): Promise<ZanClosedTabEntry[]>;
   restoreClosedTab?(sessionId: number): Promise<boolean>;
   injectStyle?(tabId: number, css: string, key: string): Promise<boolean>;
