@@ -7,12 +7,36 @@
     "darwin-arm64": {
       "url": "0.3.1-m159.0.8154.59/zan-host-159.0.8154.59-darwin-arm64.tar.gz",
       "sha256": "270c664988eb6ab6109a764a17ef5ed880727e543a5d78e8f72f84f0fe288028",
-      "symbolsUrl": ""
+      "treeSha256": "40b5e8fc416bb39dc2c38d07ebc977403d09951cba458fa8ca57ac5af8312511",
+      "symbolsUrl": "",
+      "deltas": [
+        {
+          "fromEngineVersion": "0.3.0-m159.0.8154.59",
+          "fromTreeSha256": "6052020293d8636228264e6de2281d37fc68ecf59a7e169568895e715c81d688",
+          "toTreeSha256": "40b5e8fc416bb39dc2c38d07ebc977403d09951cba458fa8ca57ac5af8312511",
+          "url": "0.3.1-m159.0.8154.59/deltas/darwin-arm64-from-0.3.0-m159.0.8154.59.zdelta",
+          "sha256": "30001fe9ed6f14dfde49251242a0ded51784112201bc0778864385f96ae01f75",
+          "size": 52343465,
+          "format": "zdelta-v1"
+        }
+      ]
     },
     "win32-x64": {
       "url": "0.3.1-m159.0.8154.59/zan-host-159.0.8154.59-win32-x64.zip",
       "sha256": "42d663db66d32589e05d134d4e0a795de4abc010fd16908b272e6ca8c17b2c5d",
-      "symbolsUrl": ""
+      "treeSha256": "1809e4cc09cbe09dbaeaa6fa9b7a5978c6651ec0887d8b46a4512c2607fb2a9f",
+      "symbolsUrl": "",
+      "deltas": [
+        {
+          "fromEngineVersion": "0.3.0-m159.0.8154.59",
+          "fromTreeSha256": "dd0f685678a48d938013f824226afb8da4a2c278c329db1b54599bac3e33c710",
+          "toTreeSha256": "1809e4cc09cbe09dbaeaa6fa9b7a5978c6651ec0887d8b46a4512c2607fb2a9f",
+          "url": "0.3.1-m159.0.8154.59/deltas/win32-x64-from-0.3.0-m159.0.8154.59.zdelta",
+          "sha256": "6f2613e21ac63da885b4404ca0892b16f2209a995ff55cd4a184ccc5ba50aa6b",
+          "size": 23663764,
+          "format": "zdelta-v1"
+        }
+      ]
     }
   }
 }
