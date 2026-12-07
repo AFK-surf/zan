@@ -80,6 +80,8 @@ class ZanHostHandler : public content::WebUIMessageHandler,
                                       content::WebContents* new_contents);
   void SubscribeToNativeSurfaces();
   void EmitOverlayRequest(const base::Value& request);
+  void EmitSharedStateChange(uintptr_t origin_id,
+                             const base::DictValue& payload);
   void HandleInvoke(const base::ListValue& args);
   void Resolve(int request_id, base::Value result);
   void Reject(int request_id, const std::string& message);
@@ -105,6 +107,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   // before the sidebar WebContents that owns this handler.
   base::CallbackListSubscription peek_state_subscription_;
   base::CallbackListSubscription overlay_request_subscription_;
+  base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription will_discard_subscription_;
   base::ScopedObservation<blocked_content::UrlListManager,
                           blocked_content::UrlListManager::Observer>

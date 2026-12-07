@@ -45,6 +45,8 @@ source_set("zan") {
     "zan_page_bridge.h",
     "zan_peek_widget.cc",
     "zan_peek_widget.h",
+    "zan_shared_store.cc",
+    "zan_shared_store.h",
     "zan_shell_data_source.cc",
     "zan_shell_data_source.h",
     "zan_shell_tag.cc",

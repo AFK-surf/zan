@@ -32,6 +32,7 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_page_bridge.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
+#include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
@@ -210,6 +211,7 @@ void ZanHostHandler::StopObserving() {
   }
   peek_state_subscription_ = {};
   overlay_request_subscription_ = {};
+  shared_store_subscription_ = {};
 }
 
 void ZanHostHandler::UpdateActiveTabObservers() {
@@ -308,6 +310,14 @@ void ZanHostHandler::SubscribeToNativeSurfaces() {
       EmitOverlayRequest(base::Value(std::move(*pending)));
     }
   }
+  if (tag_->browser() && tag_->browser()->GetProfile() &&
+      !tag_->browser()->GetProfile()->IsOffTheRecord() &&
+      !tag_->browser()->GetProfile()->IsGuestSession()) {
+    shared_store_subscription_ =
+        ZanSharedStore::GetInstance()->RegisterChangeCallback(
+            base::BindRepeating(&ZanHostHandler::EmitSharedStateChange,
+                                base::Unretained(this)));
+  }
 }
 
 void ZanHostHandler::EmitOverlayRequest(const base::Value& request) {
@@ -316,6 +326,16 @@ void ZanHostHandler::EmitOverlayRequest(const base::Value& request) {
   }
   CallJavascriptFunction("window.__zanEmit", base::Value("overlay"),
                          request.Clone());
+}
+
+void ZanHostHandler::EmitSharedStateChange(uintptr_t origin_id,
+                                           const base::DictValue& payload) {
+  if (!IsJavascriptAllowed() ||
+      origin_id == reinterpret_cast<uintptr_t>(this)) {
+    return;
+  }
+  CallJavascriptFunction("window.__zanEmit", base::Value("sharedState"),
+                         base::Value(payload.Clone()));
 }
 
 void ZanHostHandler::RegisterMessages() {
@@ -672,6 +692,10 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
           "nativePages", "pagePrimitives", "windowControls", "tabTearOff",
           "pwaInstall", "pipControls"}) {
       caps.Append(cap);
+    }
+    if (browser->GetProfile() && !browser->GetProfile()->IsOffTheRecord() &&
+        !browser->GetProfile()->IsGuestSession()) {
+      caps.Append("sharedStore");
     }
     if (tag_->overlay()) {
       caps.Append("overlay");
@@ -1175,6 +1199,89 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
               self->Resolve(req_id, base::Value(switched != nullptr));
             },
             weak_factory_.GetWeakPtr(), request_id));
+    return;
+  }
+
+  if (method == "readSharedState" || method == "writeGlobalState" ||
+      method == "writeProfileState" || method == "deleteProfileState") {
+    Profile* prof = browser->GetProfile();
+    if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession()) {
+      Reject(request_id, "off_the_record_disallowed");
+      return;
+    }
+    const std::string host_pid = prof->GetPath().BaseName().AsUTF8Unsafe();
+    if (method == "readSharedState") {
+      const std::string* requested = params.FindString("profileId");
+      const std::string target_pid =
+          (requested && !requested->empty()) ? *requested : host_pid;
+      ZanSharedStore::GetInstance()->ReadState(
+          target_pid,
+          base::BindOnce(
+              [](base::WeakPtr<ZanHostHandler> self, int req_id,
+                 base::DictValue state) {
+                if (!self) {
+                  return;
+                }
+                self->Resolve(req_id, base::Value(std::move(state)));
+              },
+              weak_factory_.GetWeakPtr(), request_id));
+      return;
+    }
+
+    auto make_write_cb = [&](int req_id) {
+      return base::BindOnce(
+          [](base::WeakPtr<ZanHostHandler> self, int rid, bool ok,
+             uint64_t ver, std::string err, base::DictValue applied_patch) {
+            if (!self) {
+              return;
+            }
+            if (!ok) {
+              self->Reject(rid, err.empty() ? "shared_store_write_failed" : err);
+              return;
+            }
+            base::DictValue res;
+            res.Set("ok", true);
+            res.Set("version", static_cast<double>(ver));
+            if (!applied_patch.empty()) {
+              res.Set("data", std::move(applied_patch));
+            }
+            self->Resolve(rid, base::Value(std::move(res)));
+          },
+          weak_factory_.GetWeakPtr(), req_id);
+    };
+
+    if (method == "writeGlobalState") {
+      const base::DictValue* data = params.FindDict("data");
+      if (!data) {
+        Reject(request_id, "missing_global_data");
+        return;
+      }
+      ZanSharedStore::GetInstance()->WriteGlobal(
+          data->Clone(), reinterpret_cast<uintptr_t>(this),
+          make_write_cb(request_id));
+      return;
+    }
+
+    if (method == "writeProfileState") {
+      const std::string* id = params.FindString("profileId");
+      const base::DictValue* data = params.FindDict("data");
+      if (!id || !ZanSharedStore::IsSafeProfileId(*id) || !data) {
+        Reject(request_id, "invalid_profile_state_args");
+        return;
+      }
+      ZanSharedStore::GetInstance()->WriteProfile(
+          *id, data->Clone(), reinterpret_cast<uintptr_t>(this),
+          make_write_cb(request_id));
+      return;
+    }
+
+    const std::string* id = params.FindString("profileId");
+    if (!id || !ZanSharedStore::IsSafeProfileId(*id)) {
+      Reject(request_id, "invalid_profile_id");
+      return;
+    }
+    ZanSharedStore::GetInstance()->DeleteProfile(
+        *id, reinterpret_cast<uintptr_t>(this), make_write_cb(request_id));
     return;
   }
 
