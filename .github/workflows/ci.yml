@@ -5,6 +5,7 @@ on:
     paths:
       - "updater/**"
       - "shell/**"
+      - "engine/scripts/**"
       - "scripts/release/**"
       - ".github/workflows/ci.yml"
   push:
@@ -12,6 +13,7 @@ on:
     paths:
       - "updater/**"
       - "shell/**"
+      - "engine/scripts/**"
       - "scripts/release/**"
 
 permissions:
@@ -37,6 +39,20 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" ./cmd/zan-launcher
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" ./cmd/zan-updater
           GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" ./cmd/zan-updater
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Test Incremental Engine Sync & Script Syntax
+        run: |
+          node --check engine/scripts/sync-engine.mjs
+          node --check engine/scripts/build-engine-delta.mjs
+          node --check scripts/release/package-mac.mjs
+          node --check scripts/release/package-win.mjs
+          node --check scripts/release/publish-r2-release.mjs
+          node --check shell/scripts/dev-watch.mjs
+          node --test engine/scripts/sync-engine.test.mjs
 
   shell:
     name: Shell Tests & Build

@@ -9,7 +9,8 @@
     "preview": "vite preview --port 4173",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "host": "node scripts/dev.mjs"
+    "host": "node scripts/dev.mjs",
+    "host:dev": "node scripts/dev-watch.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",

@@ -15,9 +15,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
@@ -48,6 +46,17 @@ const skipInstaller = args.includes("--skip-installer");
 
 function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
+}
+
+function runAsync(cmd, cmdArgs, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, cmdArgs, { stdio: "inherit", ...opts });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${cmd} exited with code ${code ?? "null"} (signal ${signal ?? "none"})`));
+    });
+  });
 }
 
 function sha256File(filePath) {
@@ -107,69 +116,13 @@ async function ensureWinHostCache() {
   if (!entry?.url || !entry?.sha256) {
     throw new Error("win32-x64 artifact is missing in engine-manifest.json");
   }
-  const engineRoot = path.join(rootDir, ".engine", manifest.engineVersion);
-  const cacheDir = path.join(engineRoot, "win32-x64");
-  const marker = path.join(cacheDir, ".sha256");
-  if (fs.existsSync(marker) && fs.readFileSync(marker, "utf8").trim() === entry.sha256) {
-    console.log(`Using cached win32-x64 host ${manifest.engineVersion}`);
-    return cacheDir;
-  }
-
-  const archiveUrl = entry.url.startsWith("http")
-    ? entry.url
-    : `${manifest.r2BaseUrl.replace(/\/$/, "")}/${entry.url.replace(/^\//, "")}`;
-  const headers = {};
-  if (process.env.ZAN_R2_TOKEN) headers.Authorization = `Bearer ${process.env.ZAN_R2_TOKEN}`;
-
-  // Stage inside engineRoot (same volume as cacheDir) so renameSync never fails across drives on Windows.
-  fs.mkdirSync(engineRoot, { recursive: true });
-  const tmpStage = fs.mkdtempSync(path.join(engineRoot, ".stage-win32-x64-"));
-  const zipPath = path.join(tmpStage, "host.zip");
-  const unpackDir = path.join(tmpStage, "unpacked");
-  fs.mkdirSync(unpackDir, { recursive: true });
-  try {
-    console.log(`Downloading ${archiveUrl} ...`);
-    const res = await fetch(archiveUrl, { headers });
-    if (!res.ok || !res.body) {
-      throw new Error(`Download failed: HTTP ${res.status} ${res.statusText}`);
-    }
-    const hash = crypto.createHash("sha256");
-    const out = fs.createWriteStream(zipPath);
-    const readable = Readable.fromWeb(res.body);
-    readable.on("data", (chunk) => hash.update(chunk));
-    await pipeline(readable, out);
-
-    const actual = hash.digest("hex");
-    if (actual !== entry.sha256) {
-      throw new Error(`SHA-256 mismatch for win32-x64 host: expected ${entry.sha256}, got ${actual}`);
-    }
-
-    if (process.platform === "win32") {
-      // Git Bash puts GNU tar before System32; GNU tar treats "D:\..." as a remote host and cannot unzip .zip.
-      const winTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
-      run(fs.existsSync(winTar) ? winTar : "tar", ["-xf", zipPath, "-C", unpackDir]);
-    } else {
-      run("unzip", ["-q", zipPath, "-d", unpackDir]);
-    }
-    fs.writeFileSync(path.join(unpackDir, ".sha256"), `${entry.sha256}\n`);
-
-    const backupDir = `${cacheDir}.old-${process.pid}`;
-    if (fs.existsSync(cacheDir)) {
-      fs.renameSync(cacheDir, backupDir);
-    }
-    try {
-      fs.renameSync(unpackDir, cacheDir);
-    } catch (err) {
-      if (fs.existsSync(backupDir) && !fs.existsSync(cacheDir)) {
-        fs.renameSync(backupDir, cacheDir);
-      }
-      throw err;
-    }
-    fs.rmSync(backupDir, { recursive: true, force: true });
-    return cacheDir;
-  } finally {
-    fs.rmSync(tmpStage, { recursive: true, force: true });
-  }
+  const cacheDir = path.join(rootDir, ".engine", manifest.engineVersion, "win32-x64");
+  run(process.execPath, [
+    path.join(rootDir, "engine", "scripts", "sync-engine.mjs"),
+    "--platform",
+    "win32-x64",
+  ]);
+  return cacheDir;
 }
 
 // 1. Build shell/public unless --skip-build
@@ -254,28 +207,37 @@ try {
     console.log(`Tree SHA-256: ${treeHash}`);
   }
 
-  // 3. Create portable zip (pass paths via env to avoid any PowerShell string interpolation)
+  // 3 & 4. Create portable zip and one-click NSIS installer (.exe) concurrently.
+  // Both read from the immutable payloadDir, so running them in parallel takes the zip off the critical path.
   const zipOut = path.join(outDir, `Zan-${version}-win32-x64.zip`);
   fs.rmSync(zipOut, { force: true });
-  if (process.platform === "win32") {
-    run(
-      "powershell",
-      [
-        "-NoProfile",
-        "-Command",
-        "Compress-Archive -Path (Join-Path $env:ZAN_ZIP_SRC '*') -DestinationPath $env:ZAN_ZIP_DST -Force",
-      ],
-      { env: { ...process.env, ZAN_ZIP_SRC: payloadDir, ZAN_ZIP_DST: zipOut } },
-    );
-  } else {
-    run("zip", ["-rq", zipOut, "Zan"], { cwd: stageRoot });
-  }
-  const zipSha = writeSha256(zipOut);
-  console.log(`Packaged portable zip: ${zipOut}`);
-  console.log(`SHA-256:               ${zipSha}`);
+  const zipPromise = (async () => {
+    if (process.platform === "win32") {
+      const winTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+      if (fs.existsSync(winTar)) {
+        // Native libarchive tar.exe is 3-5x faster than PowerShell Compress-Archive.
+        await runAsync(winTar, ["-a", "-cf", zipOut, "-C", stageRoot, "Zan"]);
+      } else {
+        await runAsync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-Command",
+            "Compress-Archive -Path (Join-Path $env:ZAN_ZIP_SRC '*') -DestinationPath $env:ZAN_ZIP_DST -Force",
+          ],
+          { env: { ...process.env, ZAN_ZIP_SRC: payloadDir, ZAN_ZIP_DST: zipOut } },
+        );
+      }
+    } else {
+      await runAsync("zip", ["-rq", zipOut, "Zan"], { cwd: stageRoot });
+    }
+    const zipSha = writeSha256(zipOut);
+    console.log(`Packaged portable zip: ${zipOut}`);
+    console.log(`SHA-256:               ${zipSha}`);
+  })();
 
-  // 4. Build one-click NSIS installer (.exe) with Squirrel-style versioned layout (app-<version>\)
-  if (!skipInstaller) {
+  const nsisPromise = (async () => {
+    if (skipInstaller) return;
     const makensis = findMakensis();
     if (!makensis) {
       throw new Error("makensis not found (install NSIS 3.x or pass --skip-installer for portable zip only)");
@@ -284,16 +246,22 @@ try {
     const exeOut = path.join(outDir, `Zan-Setup-${version}-win32-x64.exe`);
     fs.rmSync(exeOut, { force: true });
     console.log(`Building Windows one-click installer (${path.basename(exeOut)}) ...`);
-    run(makensis, [
+    const nsisArgs = [
       `-DVERSION=${version}`,
       `-DSTAGEDIR=${payloadDir}`,
       `-DOUTFILE=${exeOut}`,
-      path.join(scriptDir, "zan-installer.nsi"),
-    ]);
+    ];
+    if (process.env.ZAN_NSIS_SOLID_LZMA === "1") {
+      nsisArgs.push("-DZAN_SOLID_LZMA");
+    }
+    nsisArgs.push(path.join(scriptDir, "zan-installer.nsi"));
+    await runAsync(makensis, nsisArgs);
     const exeSha = writeSha256(exeOut);
     console.log(`Packaged installer:    ${exeOut}`);
     console.log(`SHA-256:               ${exeSha}`);
-  }
+  })();
+
+  await Promise.all([zipPromise, nsisPromise]);
 } finally {
   fs.rmSync(stageRoot, { recursive: true, force: true });
 }

@@ -1,0 +1,67 @@
+name: Release Shell (Layer A Fast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semver higher than live latest.json (e.g. 0.3.2; defaults to shell/package.json)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Build, test, and verify manifest without uploading to R2"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-shell:
+    name: Build, Test & Publish Layer A Shell (~30s)
+    environment: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: shell/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: updater/go.mod
+          cache-dependency-path: updater/go.sum
+
+      - name: Test & build shell
+        working-directory: shell
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Publish Layer A shell archive & signed latest.json
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          VER="${INPUT_VERSION:-$(node -p "require('./shell/package.json').version")}"
+          VER="${VER#v}"
+          if [[ "${INPUT_DRY_RUN}" != "true" && ( -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" || -z "${ZAN_UPDATE_SIGNING_KEY}" ) ]]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, or ZAN_UPDATE_SIGNING_KEY in 'release' environment." >&2
+            exit 1
+          fi
+          EXTRA_ARGS=()
+          if [[ "${INPUT_DRY_RUN}" == "true" ]]; then
+            EXTRA_ARGS+=(--dry-run)
+          fi
+          node scripts/release/publish-r2-release.mjs \
+            --shell-only \
+            --version "${VER}" \
+            --shell-dir shell/public \
+            "${EXTRA_ARGS[@]}"

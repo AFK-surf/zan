@@ -137,6 +137,14 @@ jobs:
           name: zan-shell-public
           path: shell/public
 
+      - name: Cache Chromium host engine (.engine)
+        uses: actions/cache@v4
+        with:
+          path: .engine
+          key: zan-engine-darwin-arm64-${{ hashFiles('engine-manifest.json') }}
+          restore-keys: |
+            zan-engine-darwin-arm64-
+
       - name: Import AFK Developer ID signing keychain
         if: env.REQUIRE_AFK_SIGNING == '1'
         env:
@@ -200,6 +208,14 @@ jobs:
         with:
           name: zan-shell-public
           path: shell/public
+
+      - name: Cache Chromium host engine (.engine)
+        uses: actions/cache@v4
+        with:
+          path: .engine
+          key: zan-engine-win32-x64-${{ hashFiles('engine-manifest.json') }}
+          restore-keys: |
+            zan-engine-win32-x64-
 
       - name: Cache NSIS ${{ env.NSIS_VER }}
         id: nsis-cache

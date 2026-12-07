@@ -16,7 +16,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 if (process.platform !== "darwin") {
@@ -460,7 +460,8 @@ try {
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  // 8. Compute canonical treeSha256 from stapled Zan.app (P1-7) & create .tar.gz archive
+  // 8 & 9. Compute canonical treeSha256 from stapled Zan.app (P1-7), then run .tar.gz archive creation
+  // concurrently with Stage-2 DMG creation & notarization (Zan.app is read-only after Stage-1 staple).
   if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
     const treeHash = execFileSync(
       "go",
@@ -471,21 +472,38 @@ try {
     console.log(`Tree SHA-256: ${treeHash}`);
   }
   const tarPath = path.join(outDir, `Zan-${version}-darwin-arm64.tar.gz`);
-  run("tar", ["-C", stageRoot, "-czf", tarPath, "Zan.app"], {
-    env: { ...process.env, COPYFILE_DISABLE: "1" },
+  const tarPromise = new Promise((resolve, reject) => {
+    const child = spawn("tar", ["-C", stageRoot, "-czf", tarPath, "Zan.app"], {
+      stdio: "inherit",
+      env: { ...process.env, COPYFILE_DISABLE: "1", GZIP: process.env.ZAN_TAR_GZIP || "-4" },
+    });
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      if (code !== 0) {
+        reject(new Error(`tar exited with code ${code ?? "null"} (signal ${signal ?? "none"})`));
+        return;
+      }
+      const tarSha = writeSha256(tarPath);
+      console.log(`Packaged: ${tarPath}`);
+      console.log(`SHA-256:  ${tarSha}`);
+      resolve();
+    });
   });
-  const tarSha = writeSha256(tarPath);
-  console.log(`Packaged: ${tarPath}`);
-  console.log(`SHA-256:  ${tarSha}`);
 
   // 9. Stage-2 DMG: package stapled Zan.app + /Applications, sign, notarize, staple, and Gatekeeper-verify
   if (!skipDmg) {
     const dmgStage = path.join(stageRoot, "dmg-root");
     fs.mkdirSync(dmgStage, { recursive: true });
-    run("ditto", [appPath, path.join(dmgStage, "Zan.app")]);
+    try {
+      // APFS copy-on-write clone is near-instant (~50ms) and avoids duplicating ~500 MB on disk.
+      run("cp", ["-cR", appPath, path.join(dmgStage, "Zan.app")]);
+    } catch {
+      run("ditto", [appPath, path.join(dmgStage, "Zan.app")]);
+    }
     fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
 
     const dmgPath = path.join(outDir, `Zan-${version}-darwin-arm64.dmg`);
+    const dmgZlibLevel = process.env.ZAN_DMG_ZLIB_LEVEL || "4";
     let dmgCreated = false;
     for (const waitSec of [0, 5, 10, 15]) {
       sleepSync(waitSec);
@@ -501,7 +519,7 @@ try {
           "-format",
           "UDZO",
           "-imagekey",
-          "zlib-level=9",
+          `zlib-level=${dmgZlibLevel}`,
           dmgPath,
         ]);
         dmgCreated = true;
@@ -547,6 +565,7 @@ try {
     console.log(`Packaged: ${dmgPath}`);
     console.log(`SHA-256:  ${dmgSha}`);
   }
+  await tarPromise;
 } finally {
   fs.rmSync(stageRoot, { recursive: true, force: true });
 }
