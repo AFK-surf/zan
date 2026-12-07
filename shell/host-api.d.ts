@@ -12,6 +12,8 @@ export interface ZanSidebarState {
 export interface ZanWindowState {
   id: string;
   topToolbarVisible: boolean;
+  incognito?: boolean;
+  guest?: boolean;
 }
 
 export interface ZanTab {
@@ -37,6 +39,9 @@ export interface ZanProfileInfo {
   name: string;
   active: boolean;
   isDefault: boolean;
+  isOffTheRecord?: boolean;
+  isIncognito?: boolean;
+  isGuest?: boolean;
 }
 
 /**
@@ -101,6 +106,7 @@ export type ZanAllowedCommand =
   | "reload"
   | "newTab"
   | "closeTab"
+  | "restoreTab"
   | "toggleDevTools"
   | "openExtensions"
   | "openSettings"

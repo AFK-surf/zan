@@ -10,6 +10,7 @@
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_commands.h"
@@ -23,6 +24,8 @@
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/extension_action.h"
 #include "extensions/browser/extension_action_manager.h"
+#include "extensions/browser/extension_host.h"
+#include "extensions/browser/extension_host_registry.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/common/extension.h"
 #include "third_party/skia/include/core/SkColor.h"
@@ -62,6 +65,12 @@ ZanExtensionsBridge::ZanExtensionsBridge(BrowserWindowInterface* browser,
   model_ = profile ? ToolbarActionsModel::Get(profile) : nullptr;
   if (model_) {
     observation_.Observe(model_.get());
+  }
+  if (profile) {
+    if (auto* host_registry =
+            extensions::ExtensionHostRegistry::Get(profile)) {
+      host_registry_observation_.Observe(host_registry);
+    }
   }
 }
 
@@ -213,9 +222,18 @@ std::string ZanExtensionsBridge::TriggerAction(const std::string& id) {
       extension ? extensions::ExtensionActionManager::Get(profile)
                       ->GetExtensionAction(*extension)
                 : nullptr;
-  if (action && action->HasPopup(tab_id) &&
-      IsTopToolbarHiddenForBrowser(browser_)) {
-    SetTopToolbarVisible(browser_, true);
+  const bool has_popup = action && action->HasPopup(tab_id);
+  const bool was_hidden = IsTopToolbarHiddenForBrowser(browser_);
+  if (has_popup && (was_hidden || !temp_toolbar_action_id_.empty())) {
+    if (was_hidden) {
+      SetTopToolbarVisible(browser_, true);
+    }
+    temp_toolbar_action_id_ = id;
+    temp_toolbar_fallback_timer_.Start(
+        FROM_HERE, base::Seconds(2),
+        base::BindOnce(
+            &ZanExtensionsBridge::RestoreTemporaryToolbarIfPopupClosed,
+            weak_factory_.GetWeakPtr()));
   }
   // kMenuEntry: same path as clicking the entry in Chrome's Extensions menu.
   // ExtensionsToolbarDesktop pops an unpinned action out into the toolbar and
@@ -223,6 +241,45 @@ std::string ZanExtensionsBridge::TriggerAction(const std::string& id) {
   view_model->ExecuteUserAction(
       ToolbarActionViewModel::InvocationSource::kMenuEntry);
   return std::string();
+}
+
+void ZanExtensionsBridge::CancelTemporaryToolbarReveal() {
+  temp_toolbar_action_id_.clear();
+  temp_toolbar_fallback_timer_.Stop();
+}
+
+void ZanExtensionsBridge::OnExtensionHostDestroyed(
+    content::BrowserContext* browser_context,
+    extensions::ExtensionHost* host) {
+  if (temp_toolbar_action_id_.empty() || !host || !browser_ ||
+      browser_context != browser_->GetProfile() ||
+      host->extension_id() != temp_toolbar_action_id_) {
+    return;
+  }
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&ZanExtensionsBridge::RestoreTemporaryToolbarIfPopupClosed,
+                     weak_factory_.GetWeakPtr()));
+}
+
+void ZanExtensionsBridge::OnExtensionHostRegistryShutdown(
+    extensions::ExtensionHostRegistry* registry) {
+  host_registry_observation_.Reset();
+  CancelTemporaryToolbarReveal();
+}
+
+void ZanExtensionsBridge::RestoreTemporaryToolbarIfPopupClosed() {
+  if (temp_toolbar_action_id_.empty() || !browser_) {
+    return;
+  }
+  ExtensionsContainer* container = ExtensionsContainer::From(*browser_);
+  ToolbarActionViewModel* view_model =
+      container ? container->GetActionForId(temp_toolbar_action_id_) : nullptr;
+  if (view_model && view_model->IsShowingPopup()) {
+    return;
+  }
+  CancelTemporaryToolbarReveal();
+  SetTopToolbarVisible(browser_, false);
 }
 
 std::string ZanExtensionsBridge::SetPinned(const std::string& id,

@@ -462,6 +462,29 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         )}
       </div>
 
+      {/* 1b. Persistent Incognito / Guest session indicator */}
+      {(shell.snapshot?.window?.incognito ||
+        shell.snapshot?.profile?.isIncognito ||
+        shell.snapshot?.window?.guest ||
+        shell.snapshot?.profile?.isGuest) && (
+        <div
+          className="zan-session-badge"
+          role="status"
+          aria-label={
+            shell.snapshot?.window?.guest || shell.snapshot?.profile?.isGuest
+              ? "Guest window"
+              : "Incognito window"
+          }
+        >
+          <ShellIcon name="lock" size={12} />
+          <span>
+            {shell.snapshot?.window?.guest || shell.snapshot?.profile?.isGuest
+              ? "Guest"
+              : "Incognito"}
+          </span>
+        </div>
+      )}
+
       {/* 2. Sidebar Mode Host: Tabs vs Create Space vs Library */}
       {shell.sidebarMode === "createSpace" ? (
         <CreateSpaceView shell={shell} />

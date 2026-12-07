@@ -11,7 +11,11 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "cc/paint/paint_flags.h"
+#include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/file_select_helper.h"
+#include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
@@ -21,6 +25,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
+#include "content/public/browser/file_select_listener.h"
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
@@ -341,7 +346,7 @@ bool ZanPeekWidget::EnsureWidget() {
       base::BindRepeating(
           [](base::WeakPtr<ZanPeekWidget> self) {
             if (self) {
-              self->Close();
+              self->RequestClose();
             }
           },
           weak),
@@ -457,7 +462,7 @@ void ZanPeekWidget::DeletePending() {
   contents.swap(pending_contents_);
 }
 
-bool ZanPeekWidget::PromoteToTab() {
+bool ZanPeekWidget::PromoteToTab(bool activate) {
   TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
   if (!contents_ || !model) {
     return false;
@@ -468,10 +473,40 @@ bool ZanPeekWidget::PromoteToTab() {
   std::unique_ptr<content::WebContents> contents = TakeContents();
   // Wrapping into a TabModel runs TabFeatures::Init, which attaches every tab
   // helper (autofill, password manager, extensions, find, sessions, ...).
+  int add_types = AddTabTypes::ADD_FORCE_INDEX;
+  if (activate) {
+    add_types |= AddTabTypes::ADD_ACTIVE;
+  }
   model->AddWebContents(std::move(contents), index, ui::PAGE_TRANSITION_LINK,
-                        AddTabTypes::ADD_ACTIVE | AddTabTypes::ADD_FORCE_INDEX);
+                        add_types);
   Close();
   return true;
+}
+
+bool ZanPeekWidget::RequestClose() {
+  if (!widget_ && !contents_) {
+    return false;
+  }
+  if (browser_ && contents_ && contents_->NeedToFireBeforeUnload()) {
+    // Promote to an active real tab and invoke native tab close so Chromium's
+    // UnloadController shows the standard beforeunload confirmation dialog
+    // instead of silently discarding half-filled forms.
+    BrowserWindowInterface* browser = browser_.get();
+    if (PromoteToTab(/*activate=*/true)) {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(
+              [](base::WeakPtr<ZanPeekWidget> self,
+                 BrowserWindowInterface* bwi) {
+                if (self && bwi) {
+                  chrome::ExecuteCommand(bwi, IDC_CLOSE_TAB);
+                }
+              },
+              weak_factory_.GetWeakPtr(), browser));
+      return true;
+    }
+  }
+  return Close();
 }
 
 ZanPeekWidget::PromoteResult ZanPeekWidget::PromoteToSplit() {
@@ -554,8 +589,14 @@ void ZanPeekWidget::CloseIfFocusMovedToBrowser() {
   }
   // Switching to another application keeps Peek; clicking back into this
   // browser window (sidebar, toolbar, another pane) dismisses it like Arc.
+  // If the page has an active beforeunload handler (unsaved form/editor),
+  // preserve it as a background tab instead of silently discarding user input.
   if (views::Widget* browser_widget = GetBrowserWidget();
       browser_widget && browser_widget->IsActive()) {
+    if (contents_ && contents_->NeedToFireBeforeUnload()) {
+      PromoteToTab(/*activate=*/false);
+      return;
+    }
     Close();
   }
 }
@@ -657,6 +698,73 @@ bool ZanPeekWidget::HandleKeyboardEvent(
   }
   return unhandled_keyboard_event_handler_.HandleKeyboardEvent(
       event, widget_->GetFocusManager());
+}
+
+void ZanPeekWidget::RunFileChooser(
+    content::RenderFrameHost* render_frame_host,
+    scoped_refptr<content::FileSelectListener> listener,
+    const blink::mojom::FileChooserParams& params) {
+  if (!render_frame_host ||
+      content::WebContents::FromRenderFrameHost(render_frame_host) !=
+          contents_.get()) {
+    if (listener) {
+      listener->FileSelectionCanceled();
+    }
+    return;
+  }
+  // Promote the live WebContents to a real tab first so OS file sheets never
+  // trigger Peek blur-dismissal and the full Browser delegate owns the tab.
+  if (!PromoteToTab(/*activate=*/true)) {
+    if (listener) {
+      listener->FileSelectionCanceled();
+    }
+    return;
+  }
+  FileSelectHelper::RunFileChooser(render_frame_host, std::move(listener),
+                                   params);
+}
+
+void ZanPeekWidget::EnumerateDirectory(
+    content::WebContents* web_contents,
+    scoped_refptr<content::FileSelectListener> listener,
+    const base::FilePath& path) {
+  if (!web_contents || web_contents != contents_.get()) {
+    if (listener) {
+      listener->FileSelectionCanceled();
+    }
+    return;
+  }
+  if (!PromoteToTab(/*activate=*/true)) {
+    if (listener) {
+      listener->FileSelectionCanceled();
+    }
+    return;
+  }
+  FileSelectHelper::EnumerateDirectory(web_contents, std::move(listener), path);
+}
+
+void ZanPeekWidget::RequestMediaAccessPermission(
+    content::WebContents* web_contents,
+    const content::MediaStreamRequest& request,
+    content::MediaResponseCallback callback) {
+  if (!web_contents || web_contents != contents_.get()) {
+    MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest(
+        web_contents, request, std::move(callback));
+    return;
+  }
+  // Promoting into TabStripModel runs TabFeatures::Init, attaching the
+  // PermissionRequestManager needed for native camera/mic permission prompts.
+  PromoteToTab(/*activate=*/true);
+  MediaCaptureDevicesDispatcher::GetInstance()->ProcessMediaAccessRequest(
+      web_contents, request, std::move(callback));
+}
+
+bool ZanPeekWidget::CheckMediaAccessPermission(
+    content::RenderFrameHost* render_frame_host,
+    const url::Origin& security_origin,
+    blink::mojom::MediaStreamType type) {
+  return MediaCaptureDevicesDispatcher::GetInstance()
+      ->CheckMediaAccessPermission(render_frame_host, security_origin, type);
 }
 
 void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,
