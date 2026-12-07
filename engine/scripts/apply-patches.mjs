@@ -118,7 +118,7 @@ patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_API_KEYS_I
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_WIN_DEPS", (src) => {
+patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V2", (src) => {
   let out = src;
   if (!out.includes('"//chrome/browser/ui/zan",')) {
     out = replaceOnce(
@@ -128,11 +128,19 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_WIN_DEPS", (src) 
       "frame_build_gn:zan_dep"
     );
   }
+  if (!out.includes("ZAN_FRAME_WIN_DEPS")) {
+    out = replaceOnce(
+      out,
+      '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [',
+      '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [\n      # ZAN_FRAME_WIN_DEPS\n      "//chrome/browser/ui/zan:zan_switches",\n      "//ui/events",',
+      "frame_build_gn:win_impl_deps"
+    );
+  }
   out = replaceOnce(
     out,
-    '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [',
-    '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [\n      # ZAN_FRAME_WIN_DEPS\n      "//chrome/browser/ui/zan:zan_switches",\n      "//ui/events",',
-    "frame_build_gn:win_impl_deps"
+    'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [',
+    'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [\n    # ZAN_FRAME_DEPS_V2\n    "//chrome/browser/ui/zan:zan_hooks",',
+    "frame_build_gn:multi_contents_view_deps"
   );
   return out;
 });
@@ -565,14 +573,43 @@ patchFile(
 
 patchFile(
   "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
-  "ZAN_COMPACT_TOPBAR_WIN_V3",
+  "ZAN_COMPACT_TOPBAR_WIN_V4",
   (src) => {
-    if (src.includes("ZAN_COMPACT_TOPBAR_WIN_V2")) {
-      let out = replaceOnce(
-        src,
+    let out = src;
+
+    // Upgrade V1 -> V2 (adds views metadata) and fall through into V2 -> V3 -> V4.
+    if (
+      out.includes("// ZAN_COMPACT_TOPBAR_WIN\n") &&
+      !out.includes("ZAN_COMPACT_TOPBAR_WIN_V2") &&
+      !out.includes("ZAN_COMPACT_TOPBAR_WIN_V3")
+    ) {
+      out = replaceOnce(
+        out,
+        "// ZAN_COMPACT_TOPBAR_WIN\n",
+        "// ZAN_COMPACT_TOPBAR_WIN_V2\n",
+        "frame_view_win_cc:upgrade_v1_to_v2_marker"
+      );
+      out = replaceOnce(
+        out,
+        "class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {\n public:",
+        "class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {\n  METADATA_HEADER(ZanCompactTopbarView, views::View)\n\n public:",
+        "frame_view_win_cc:upgrade_metadata_header"
+      );
+      out = replaceOnce(
+        out,
+        "  int trailing_inset_ = 0;\n};\n\nclass BrowserFrameViewWin::ZanCompactHoverMonitor",
+        "  int trailing_inset_ = 0;\n};\n\nBEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)\nEND_METADATA\n\nclass BrowserFrameViewWin::ZanCompactHoverMonitor",
+        "frame_view_win_cc:upgrade_begin_metadata"
+      );
+    }
+
+    // Upgrade V2 -> V4 (adds keyboard Alt+Shift+Y / Esc + touch edge reveal).
+    if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V2")) {
+      out = replaceOnce(
+        out,
         "// ZAN_COMPACT_TOPBAR_WIN_V2",
-        "// ZAN_COMPACT_TOPBAR_WIN_V3",
-        "frame_view_win_cc:upgrade_v2_to_v3_marker"
+        "// ZAN_COMPACT_TOPBAR_WIN_V4",
+        "frame_view_win_cc:upgrade_v2_to_v4_marker"
       );
       if (!out.includes('#include "ui/events/keycodes/keyboard_codes.h"')) {
         out = replaceOnce(
@@ -601,7 +638,10 @@ patchFile(
     }`,
         `    if (event.type() == ui::EventType::kKeyPressed) {
       const ui::KeyEvent* key = event.AsKeyEvent();
-      if (key->key_code() == ui::VKEY_T && key->IsAltDown() &&
+      if (key->is_repeat()) {
+        return;
+      }
+      if (key->key_code() == ui::VKEY_Y && key->IsAltDown() &&
           key->IsShiftDown() && !key->IsControlDown()) {
         hide_timer_.Stop();
         frame_view_->SetZanCompactTopbarRevealed(
@@ -658,30 +698,30 @@ patchFile(
       return out;
     }
 
-    if (src.includes("ZAN_COMPACT_TOPBAR_WIN")) {
-      let out = replaceOnce(
-        src,
-        "// ZAN_COMPACT_TOPBAR_WIN",
+    // Upgrade V3 -> V4 (avoids Alt+Shift+T IDC_FOCUS_TOOLBAR conflict + ignores repeats).
+    if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V3")) {
+      out = replaceOnce(
+        out,
         "// ZAN_COMPACT_TOPBAR_WIN_V3",
-        "frame_view_win_cc:upgrade_marker"
+        "// ZAN_COMPACT_TOPBAR_WIN_V4",
+        "frame_view_win_cc:upgrade_v3_to_v4_marker"
       );
       out = replaceOnce(
         out,
-        "class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {\n public:",
-        "class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {\n  METADATA_HEADER(ZanCompactTopbarView, views::View)\n\n public:",
-        "frame_view_win_cc:upgrade_metadata_header"
-      );
-      out = replaceOnce(
-        out,
-        "  int trailing_inset_ = 0;\n};\n\nclass BrowserFrameViewWin::ZanCompactHoverMonitor",
-        "  int trailing_inset_ = 0;\n};\n\nBEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)\nEND_METADATA\n\nclass BrowserFrameViewWin::ZanCompactHoverMonitor",
-        "frame_view_win_cc:upgrade_begin_metadata"
+        `      const ui::KeyEvent* key = event.AsKeyEvent();
+      if (key->key_code() == ui::VKEY_T && key->IsAltDown() &&`,
+        `      const ui::KeyEvent* key = event.AsKeyEvent();
+      if (key->is_repeat()) {
+        return;
+      }
+      if (key->key_code() == ui::VKEY_Y && key->IsAltDown() &&`,
+        "frame_view_win_cc:upgrade_v3_key_handler"
       );
       return out;
     }
 
-    let out = replaceOnce(
-      src,
+    out = replaceOnce(
+      out,
       '#include "chrome/browser/ui/views/frame/browser_view.h"',
       `#include "base/functional/bind.h"
 #include "base/timer/timer.h"
@@ -707,9 +747,9 @@ constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);
 
 }  // namespace
 
-// ZAN_COMPACT_TOPBAR_WIN_V3
+// ZAN_COMPACT_TOPBAR_WIN_V4
 // Floating auto-reveal compact titlebar strip shown on top-edge hover,
-// touch-edge gesture, or Alt+Shift+T keyboard toggle when Zan hides the
+// touch-edge gesture, or Alt+Shift+Y keyboard toggle when Zan hides the
 // permanent top toolbar on Windows. Painted to its own layer inside
 // BrowserFrameViewWin (between ClientView and caption_button_container_)
 // so it overlays WebContents without reflowing the page while preserving
@@ -808,7 +848,7 @@ class BrowserFrameViewWin::ZanCompactHoverMonitor : public ui::EventObserver {
       return;
     }
     // Subscribe to mouse moves/presses, touch edge presses/moves, and keyboard
-    // Alt+Shift+T / Esc triggers (kMouseDragged is omitted so text-selection
+    // Alt+Shift+Y / Esc triggers (kMouseDragged is omitted so text-selection
     // drags to the top edge never pop the bar, and kMouseExited is omitted so
     // Windows 11 Snap Layouts over Maximize never hides caption buttons).
     monitor_ = views::EventMonitor::CreateWindowMonitor(
@@ -832,7 +872,10 @@ class BrowserFrameViewWin::ZanCompactHoverMonitor : public ui::EventObserver {
     }
     if (event.type() == ui::EventType::kKeyPressed) {
       const ui::KeyEvent* key = event.AsKeyEvent();
-      if (key->key_code() == ui::VKEY_T && key->IsAltDown() &&
+      if (key->is_repeat()) {
+        return;
+      }
+      if (key->key_code() == ui::VKEY_Y && key->IsAltDown() &&
           key->IsShiftDown() && !key->IsControlDown()) {
         hide_timer_.Stop();
         frame_view_->SetZanCompactTopbarRevealed(
@@ -1400,6 +1443,8 @@ patchFile(
       out,
       `  if (!IsInSplitView()) {
     GetActiveContentsContainerView()->SetRoundedCorners(radii);
+    GetInactiveContentsContainerView()->SetRoundedCorners(
+        gfx::RoundedCornersF());
   }`,
       `  if (!IsInSplitView()) {
     const bool zan_inset =
@@ -1407,6 +1452,8 @@ patchFile(
         browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
     GetActiveContentsContainerView()->SetRoundedCorners(
         zan_inset ? gfx::RoundedCornersF(10.0f) : radii);
+    GetInactiveContentsContainerView()->SetRoundedCorners(
+        gfx::RoundedCornersF());
   }`,
       "multi_contents_view:set_background_radii"
     );
@@ -1428,8 +1475,9 @@ patchFile(
   if (IsInSplitView()) {
     available_space.Inset(split_view_insets_);
   }`,
-      `  // ZAN_ARC_INSET_FRAME_V1: Arc-style Space-tinted frame inset & rounded
-  // web contents in normal non-fullscreen Zan windows.
+      `  // ZAN_ARC_INSET_FRAME_V1: Arc-style frame inset & rounded web contents
+  // in normal non-fullscreen Zan windows (background color follows ThemeService
+  // user color set on Space switch).
   const bool zan_inset =
       zan::IsShellEnabled() && browser_view_ &&
       browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
@@ -1468,7 +1516,18 @@ patchFile(
       `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
   if (zan::IsShellEnabled() && browser_view_ &&
       browser_view_->GetIsNormalType()) {
-    UpdateContentsBorderAndOverlay();
+    const bool is_in_split = IsInSplitView();
+    const bool zan_inset = !browser_view_->IsFullscreen();
+    constexpr gfx::RoundedCornersF kZanInsetCorners{10.0f};
+    for (auto& contents_container_view : contents_container_views_) {
+      const bool is_active =
+          contents_container_view->contents_view() == GetActiveContentsView();
+      contents_container_view->SetRoundedCorners(
+          is_in_split
+              ? (zan_inset ? kZanInsetCorners : kSplitViewContentRoundedCorners)
+              : (is_active ? (zan_inset ? kZanInsetCorners : GetBackgroundRadii())
+                           : gfx::RoundedCornersF()));
+    }
   }
   if (!target_content_bounds_) {`,
       "multi_contents_view:before_apply_layout_corners"
@@ -1507,6 +1566,45 @@ patchFile(
   }
 }`,
       "multi_contents_view:update_corners"
+    );
+    return out;
+  }
+);
+
+patchFile(
+  "chrome/app/chrome_main_delegate.cc",
+  "ZAN_AUTO_PIP_FEATURE_V1",
+  (src) => {
+    let out = replaceOnce(
+      src,
+      '#include "base/command_line.h"',
+      '#include "base/base_switches.h"\n#include "base/command_line.h"',
+      "chrome_main_delegate:base_switches_include"
+    );
+    out = replaceOnce(
+      out,
+      "  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);",
+      `  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
+  // ZAN_AUTO_PIP_FEATURE_V1: Enable browser-initiated automatic Picture-in-Picture
+  // for playing videos on tab switch unless Zan shell or the feature is disabled.
+  if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
+    auto* mutable_cl = base::CommandLine::ForCurrentProcess();
+    const std::string disabled =
+        mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
+    const std::string enabled =
+        mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
+    constexpr char kAutoPipFeature[] =
+        "BrowserInitiatedAutomaticPictureInPicture";
+    if (disabled.find(kAutoPipFeature) == std::string::npos &&
+        enabled.find(kAutoPipFeature) == std::string::npos) {
+      mutable_cl->RemoveSwitch(switches::kEnableFeatures);
+      mutable_cl->AppendSwitchASCII(
+          switches::kEnableFeatures,
+          enabled.empty() ? std::string(kAutoPipFeature)
+                          : enabled + "," + kAutoPipFeature);
+    }
+  }`,
+      "chrome_main_delegate:enable_auto_pip_feature"
     );
     return out;
   }

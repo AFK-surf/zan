@@ -37,7 +37,7 @@ interface PointerDragState {
 
 const TAB_DRAG_SLOP = 4;
 const TAB_TEAR_OFF_MARGIN = 56;
-const SPACE_SWIPE_COOLDOWN_MS = 380;
+const SPACE_SWIPE_IDLE_MS = 160;
 
 function parseTabUnreadTitle(raw: string): { displayTitle: string; unreadCount: string | null } {
   const m = raw.match(/^\((\d{1,3}\+?)\)\s+(.+)$/);
@@ -64,7 +64,8 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   const pointerDownRef = useRef<boolean>(false);
   const navHoldTimerRef = useRef<number | null>(null);
   const suppressNavClickRef = useRef<boolean>(false);
-  const lastSpaceSwipeRef = useRef<number>(0);
+  const spaceSwipeLockedRef = useRef<boolean>(false);
+  const spaceSwipeIdleTimerRef = useRef<number | null>(null);
 
   const clearNavHoldTimer = useCallback(() => {
     if (navHoldTimerRef.current !== null) {
@@ -82,7 +83,13 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     }
   }, [clearNavHoldTimer]);
 
-  useEffect(() => () => clearNavHoldTimer(), [clearNavHoldTimer]);
+  useEffect(() => () => {
+    clearNavHoldTimer();
+    if (spaceSwipeIdleTimerRef.current !== null) {
+      window.clearTimeout(spaceSwipeIdleTimerRef.current);
+      spaceSwipeIdleTimerRef.current = null;
+    }
+  }, [clearNavHoldTimer]);
 
   const openNavHistoryAt = useCallback(
     (direction: "back" | "forward", anchor: { x: number; y: number }) => {
@@ -452,14 +459,22 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         if (shell.sidebarMode !== "tabs" || shell.data.spaces.length < 2) return;
         const absX = Math.abs(e.deltaX);
         const absY = Math.abs(e.deltaY);
-        if (absX < 32 || absX <= absY * 1.5) return;
-        const now = Date.now();
-        if (now - lastSpaceSwipeRef.current < SPACE_SWIPE_COOLDOWN_MS) return;
+        if (absX < 8 || absX <= absY * 1.5) return;
+        // Keep the gesture locked across the entire trackpad inertia tail; unlock
+        // only after horizontal wheel events have been idle for SPACE_SWIPE_IDLE_MS.
+        if (spaceSwipeIdleTimerRef.current !== null) {
+          window.clearTimeout(spaceSwipeIdleTimerRef.current);
+        }
+        spaceSwipeIdleTimerRef.current = window.setTimeout(() => {
+          spaceSwipeLockedRef.current = false;
+          spaceSwipeIdleTimerRef.current = null;
+        }, SPACE_SWIPE_IDLE_MS);
+        if (spaceSwipeLockedRef.current || absX < 32) return;
         const curIdx = shell.data.spaces.findIndex((s) => s.id === activeSpaceId);
         if (curIdx < 0) return;
         const nextIdx = e.deltaX > 0 ? curIdx + 1 : curIdx - 1;
         if (nextIdx >= 0 && nextIdx < shell.data.spaces.length) {
-          lastSpaceSwipeRef.current = now;
+          spaceSwipeLockedRef.current = true;
           shell.selectSpace(shell.data.spaces[nextIdx].id);
         }
       }}
@@ -1045,6 +1060,20 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                       <ShellIcon name={shell.miniPlayer.muted ? "volume-mute" : "volume"} size={14} />
                     </span>
                   </button>
+                  {shell.hasPipControlsHost && (
+                    <button
+                      type="button"
+                      className={`zan-capsule-btn${shell.miniPlayer.inPip ? " is-active" : ""}`}
+                      title={shell.miniPlayer.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}
+                      aria-label={shell.miniPlayer.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}
+                      aria-pressed={shell.miniPlayer.inPip}
+                      onClick={() => void shell.toggleTabPictureInPicture(shell.miniPlayer.tabId)}
+                    >
+                      <span className="zan-capsule-btn-face">
+                        <ShellIcon name="pip" size={14} />
+                      </span>
+                    </button>
+                  )}
                 </div>
                 <div className="zan-mini-player-track">
                   <div className="zan-mini-player-fill" style={{ width: `${Math.round(shell.miniPlayer.progress * 100)}%` }} />

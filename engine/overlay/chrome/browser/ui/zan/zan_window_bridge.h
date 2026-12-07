@@ -32,6 +32,9 @@ bool MoveTabToWindow(BrowserWindowInterface* source,
 std::string DetachTabToNewWindow(BrowserWindowInterface* source, int tab_id);
 bool CanInstallPwa(BrowserWindowInterface* browser);
 bool InstallPwa(BrowserWindowInterface* browser);
+bool ToggleTabPictureInPicture(content::WebContents* wc);
+bool GetAutoPipEnabled(Profile* profile);
+bool SetAutoPipEnabled(Profile* profile, bool enabled);
 
 }  // namespace zan
 

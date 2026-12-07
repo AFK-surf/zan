@@ -168,6 +168,7 @@ describe("URL & monogram utilities", () => {
       favoriteId: "",
       playingAudio: false,
       muted: false,
+      inPip: false,
       unloaded: false,
       readerMode: false,
     };
@@ -1554,6 +1555,7 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       favoriteId: "",
       playingAudio: false,
       muted: false,
+      inPip: false,
       unloaded: false,
       readerMode: false,
       splitId: "split-1",
@@ -1579,12 +1581,28 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       isNativeHost: true,
       canSplitControls: true,
       pwaInstallable: true,
+      canPipControls: true,
     });
     expect(actionsWithSplitAndPwa.some((a) => a.id === "swap_split_panes")).toBe(true);
     expect(actionsWithSplitAndPwa.some((a) => a.id === "reset_split_ratio")).toBe(true);
     expect(actionsWithSplitAndPwa.some((a) => a.id === "install_pwa")).toBe(true);
+    expect(actionsWithSplitAndPwa.some((a) => a.id === "toggle_pip")).toBe(true);
 
-    // wrapNativeZanBridge forwards all 7 Wave 7 methods via invoke() fallback
+    // Mock PiP toggle & Auto PiP setting
+    expect(info.capabilities).toContain("pipControls");
+    expect(snap.window?.autoPipEnabled).toBe(true);
+    await mock.setAutoPipEnabled!(false);
+    snap = await mock.getSnapshot();
+    expect(snap.window?.autoPipEnabled).toBe(false);
+    const pipTargetId = snap.tabs[0].id;
+    await mock.toggleTabPictureInPicture!(pipTargetId);
+    snap = await mock.getSnapshot();
+    expect(snap.tabs.find((t) => t.id === pipTargetId)?.inPip).toBe(true);
+    await mock.toggleTabPictureInPicture!(pipTargetId);
+    snap = await mock.getSnapshot();
+    expect(snap.tabs.find((t) => t.id === pipTargetId)?.inPip).toBe(false);
+
+    // wrapNativeZanBridge forwards all Wave 7 + PiP methods via invoke() fallback
     const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
     const fakeNative = Object.freeze({
       protocol: 1,
@@ -1614,6 +1632,8 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     await wrapped.setDisabledGlobalShortcuts!(["command_palette"]);
     await wrapped.detachTabToNewWindow!(101);
     await wrapped.installPwa!();
+    await wrapped.toggleTabPictureInPicture!(101);
+    await wrapped.setAutoPipEnabled!(false);
     expect(calls.map((c) => c.method)).toEqual([
       "setSidebarWidth",
       "setSidebarExpandOnHover",
@@ -1622,6 +1642,8 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       "setDisabledGlobalShortcuts",
       "detachTabToNewWindow",
       "installPwa",
+      "toggleTabPictureInPicture",
+      "setAutoPipEnabled",
     ]);
   });
 });

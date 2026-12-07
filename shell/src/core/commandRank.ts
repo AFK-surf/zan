@@ -62,6 +62,7 @@ export interface CommandActionContext {
   canNativePages?: boolean;
   canSplitControls?: boolean;
   pwaInstallable?: boolean;
+  canPipControls?: boolean;
   topToolbarVisible?: boolean;
   shortcuts?: ZanShortcutMap;
 }
@@ -172,6 +173,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const canNativePages = ctx.canNativePages ?? !isNativeHost;
   const canSplitControls = ctx.canSplitControls ?? !isNativeHost;
   const pwaInstallable = ctx.pwaInstallable ?? false;
+  const canPipControls = ctx.canPipControls ?? false;
   const topToolbarVisible = ctx.topToolbarVisible ?? true;
   const sc = ctx.shortcuts ?? DEFAULT_SHORTCUTS;
   const activeSpace = spaces.find((s) => s.id === activeSpaceId);
@@ -190,6 +192,18 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
     ...(pwaInstallable
       ? [
           { id: "install_pwa", title: "Install app (PWA)", subtitle: "Install this site as a standalone app", shortcut: "", icon: "download", keywords: "install pwa web app desktop" },
+        ]
+      : []),
+    ...(canPipControls && activeTab
+      ? [
+          {
+            id: "toggle_pip",
+            title: activeTab.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture",
+            subtitle: activeTab.inPip ? "Return floating video back to this tab" : "Pop out playing video into a floating window",
+            shortcut: "",
+            icon: "pip",
+            keywords: "pip picture in picture video float mini player",
+          },
         ]
       : []),
     ...(canPeek

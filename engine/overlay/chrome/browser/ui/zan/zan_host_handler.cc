@@ -192,6 +192,8 @@ ZanHostHandler::~ZanHostHandler() {
 
 void ZanHostHandler::StopObserving() {
   popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
+  pip_observation_.Reset();
   extensions_.reset();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
@@ -204,8 +206,9 @@ void ZanHostHandler::StopObserving() {
   overlay_request_subscription_ = {};
 }
 
-void ZanHostHandler::UpdatePopupBlockerObservation() {
+void ZanHostHandler::UpdateActiveTabObservers() {
   popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
   if (!observed_model_) {
     return;
   }
@@ -218,6 +221,10 @@ void ZanHostHandler::UpdatePopupBlockerObservation() {
       helper && helper->manager()) {
     popup_blocker_observation_.Observe(helper->manager());
   }
+  if (auto* banner_mgr =
+          webapps::AppBannerManager::FromWebContents(active_wc)) {
+    app_banner_observation_.Observe(banner_mgr);
+  }
 }
 
 void ZanHostHandler::BlockedUrlAdded(int32_t id, const GURL& url) {
@@ -227,6 +234,24 @@ void ZanHostHandler::BlockedUrlAdded(int32_t id, const GURL& url) {
 void ZanHostHandler::OnUrlListManagerDestroying(
     blocked_content::UrlListManager* manager) {
   popup_blocker_observation_.Reset();
+}
+
+void ZanHostHandler::OnInstallableWebAppStatusUpdated(
+    webapps::InstallableWebAppCheckResult result,
+    base::optional_ref<const webapps::WebAppBannerData> data) {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnInstall() {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnEnterPictureInPicture() {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnExitPictureInPicture() {
+  PushSnapshot();
 }
 
 void ZanHostHandler::SubscribeToNativeSurfaces() {
@@ -272,7 +297,10 @@ void ZanHostHandler::OnJavascriptAllowed() {
     observed_model_ = browser->GetTabStripModel();
     if (observed_model_) {
       observed_model_->AddObserver(this);
-      UpdatePopupBlockerObservation();
+      UpdateActiveTabObservers();
+    }
+    if (auto* pip_mgr = PictureInPictureWindowManager::GetInstance()) {
+      pip_observation_.Observe(pip_mgr);
     }
     extensions_ = std::make_unique<ZanExtensionsBridge>(
         browser,
@@ -292,6 +320,8 @@ void ZanHostHandler::OnJavascriptDisallowed() {
 }
 
 void ZanHostHandler::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
+  popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
   if (observed_model_ == tab_strip_model) {
     observed_model_ = nullptr;
   }
@@ -302,8 +332,9 @@ void ZanHostHandler::OnTabStripModelChanged(
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
   if (selection.active_tab_changed() ||
-      change.type() == TabStripModelChange::kReplaced) {
-    UpdatePopupBlockerObservation();
+      change.type() == TabStripModelChange::kReplaced ||
+      change.type() == TabStripModelChange::kRemoved) {
+    UpdateActiveTabObservers();
   }
   PushSnapshot();
   if (extensions_ && selection.active_tab_changed()) {
@@ -410,6 +441,7 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
                current_profile && current_profile->IsIncognitoProfile());
   win_info.Set("guest", current_profile && current_profile->IsGuestSession());
   win_info.Set("pwaInstallable", CanInstallPwa(browser));
+  win_info.Set("autoPipEnabled", GetAutoPipEnabled(current_profile));
   snap.Set("window", std::move(win_info));
 
   base::DictValue sidebar;
@@ -581,7 +613,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
           "extensions", "tabMeta", "shortcuts", "globalShortcuts",
           "browserData", "downloadControls", "popupBlocker", "navHistory",
           "nativePages", "pagePrimitives", "windowControls", "tabTearOff",
-          "pwaInstall"}) {
+          "pwaInstall", "pipControls"}) {
       caps.Append(cap);
     }
     if (tag_->overlay()) {
@@ -1553,6 +1585,35 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
       return true;
     }
     Resolve(request_id, base::Value(InstallPwa(browser)));
+    return true;
+  }
+
+  if (method == "toggleTabPictureInPicture") {
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    bool ok = ToggleTabPictureInPicture(wc);
+    PushSnapshot();
+    Resolve(request_id, base::Value(ok));
+    return true;
+  }
+
+  if (method == "setAutoPipEnabled") {
+    auto enabled = params.FindBool("enabled");
+    if (!enabled) {
+      Reject(request_id, "missing_enabled");
+      return true;
+    }
+    bool ok = SetAutoPipEnabled(profile, *enabled);
+    PushSnapshot();
+    Resolve(request_id, base::Value(ok));
     return true;
   }
 

@@ -102,6 +102,7 @@ export interface ShellTab extends ZanTab {
   favoriteId: string;
   playingAudio: boolean;
   muted: boolean;
+  inPip: boolean;
   unloaded: boolean;
   readerMode: boolean;
 }
@@ -172,6 +173,7 @@ export interface MiniPlayerState {
   url: string;
   playing: boolean;
   muted: boolean;
+  inPip: boolean;
   progress: number;
 }
 
@@ -245,4 +247,5 @@ export interface PersistedShellData {
   pageZoomByHost: Record<string, number>;
   shortcuts?: Partial<ZanShortcutMap>;
   disabledGlobalShortcuts?: ZanGlobalShortcutId[];
+  autoPipEnabled?: boolean;
 }

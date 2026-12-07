@@ -15,6 +15,8 @@
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
@@ -34,8 +36,14 @@
 #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_types.h"
 #include "components/security_state/core/security_state.h"
 #include "components/tabs/public/tab_interface.h"
+#include "components/webapps/browser/banners/app_banner_manager.h"
+#include "components/webapps/browser/banners/installable_web_app_check_result.h"
+#include "content/public/browser/media_session.h"
 #include "content/public/browser/web_contents.h"
 #include "net/cert/x509_certificate.h"
 #include "third_party/skia/include/core/SkColor.h"
@@ -474,7 +482,8 @@ std::string DetachTabToNewWindow(BrowserWindowInterface* source, int tab_id) {
     indices_to_move.push_back(src_index);
   }
   if (indices_to_move.empty() ||
-      static_cast<int>(indices_to_move.size()) >= src_model->count()) {
+      static_cast<int>(indices_to_move.size()) >= src_model->count() ||
+      !chrome::CanMoveTabsToNewWindow(source, indices_to_move)) {
     return std::string();
   }
 
@@ -493,18 +502,78 @@ std::string DetachTabToNewWindow(BrowserWindowInterface* source, int tab_id) {
 }
 
 bool CanInstallPwa(BrowserWindowInterface* browser) {
-  if (!browser) {
+  if (!browser || !browser->GetTabStripModel() ||
+      !chrome::IsCommandEnabled(browser, IDC_INSTALL_PWA)) {
     return false;
   }
-  return chrome::IsCommandEnabled(browser, IDC_INSTALL_PWA);
+  content::WebContents* wc =
+      browser->GetTabStripModel()->GetActiveWebContents();
+  if (!wc) {
+    return false;
+  }
+  auto* manager = webapps::AppBannerManager::FromWebContents(wc);
+  if (!manager) {
+    return false;
+  }
+  return manager->GetInstallableWebAppCheckResult() ==
+         webapps::InstallableWebAppCheckResult::kYes_Promotable;
 }
 
 bool InstallPwa(BrowserWindowInterface* browser) {
-  if (!browser || !chrome::IsCommandEnabled(browser, IDC_INSTALL_PWA)) {
+  if (!CanInstallPwa(browser)) {
     return false;
   }
   ScopedBypassShortcutIntercept bypass;
   chrome::ExecuteCommand(browser, IDC_INSTALL_PWA);
+  return true;
+}
+
+bool ToggleTabPictureInPicture(content::WebContents* wc) {
+  if (!wc) {
+    return false;
+  }
+  if (wc->HasPictureInPictureVideo() || wc->HasPictureInPictureDocument()) {
+    if (content::MediaSession* ms = content::MediaSession::GetIfExists(wc)) {
+      ms->ExitPictureInPicture();
+    } else if (auto* manager = PictureInPictureWindowManager::GetInstance()) {
+      manager->ExitPictureInPictureSoon();
+    }
+    return true;
+  }
+  content::MediaSession* ms = content::MediaSession::Get(wc);
+  if (!ms) {
+    return false;
+  }
+  ms->EnterPictureInPicture();
+  return true;
+}
+
+bool GetAutoPipEnabled(Profile* profile) {
+  if (!profile) {
+    return false;
+  }
+  HostContentSettingsMap* map =
+      HostContentSettingsMapFactory::GetForProfile(profile);
+  if (!map) {
+    return false;
+  }
+  return map->GetDefaultContentSetting(
+             ContentSettingsType::AUTO_PICTURE_IN_PICTURE) ==
+         CONTENT_SETTING_ALLOW;
+}
+
+bool SetAutoPipEnabled(Profile* profile, bool enabled) {
+  if (!profile) {
+    return false;
+  }
+  HostContentSettingsMap* map =
+      HostContentSettingsMapFactory::GetForProfile(profile);
+  if (!map) {
+    return false;
+  }
+  map->SetDefaultContentSetting(
+      ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
+      enabled ? CONTENT_SETTING_ALLOW : CONTENT_SETTING_BLOCK);
   return true;
 }
 

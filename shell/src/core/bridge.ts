@@ -183,6 +183,7 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
   let collapsed = false;
   let width = 240;
   let expandOnHover = true;
+  let autoPipEnabled = true;
   let splitRatio = 0.5;
   let disabledGlobalShortcuts: string[] = [];
   let activeProfileId = "Default";
@@ -248,6 +249,12 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
       revision,
       activeTabId: active ? active.id : -1,
       profile: getCurrentProfile(),
+      window: {
+        id: mockWindowId,
+        topToolbarVisible: false,
+        pwaInstallable: false,
+        autoPipEnabled,
+      },
       sidebar: {
         collapsed,
         width,
@@ -330,6 +337,7 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
               "globalShortcuts",
               "tabTearOff",
               "pwaInstall",
+              "pipControls",
             ],
       };
     },
@@ -589,6 +597,24 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
       return `mock-win-${Date.now()}`;
     },
     async installPwa(): Promise<boolean> {
+      return true;
+    },
+    async toggleTabPictureInPicture(tabId?: number): Promise<boolean> {
+      const tabs = getActiveTabs();
+      const target = tabId !== undefined ? tabs.find((t) => t.id === tabId) : tabs.find((t) => t.active);
+      if (!target) return false;
+      const nextPip = !target.inPip;
+      setActiveTabs(
+        tabs.map((t) =>
+          t.id === target.id ? { ...t, inPip: nextPip } : nextPip ? { ...t, inPip: false } : t,
+        ),
+      );
+      emit();
+      return true;
+    },
+    async setAutoPipEnabled(enabled: boolean): Promise<boolean> {
+      autoPipEnabled = Boolean(enabled);
+      emit();
       return true;
     },
     async reloadShell(): Promise<boolean> {
@@ -950,6 +976,14 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
       typeof raw.installPwa === "function"
         ? raw.installPwa()
         : raw.invoke<boolean>("installPwa"),
+    toggleTabPictureInPicture: (tabId?: number) =>
+      typeof raw.toggleTabPictureInPicture === "function"
+        ? raw.toggleTabPictureInPicture(tabId)
+        : raw.invoke<boolean>("toggleTabPictureInPicture", tabId !== undefined ? { tabId } : {}),
+    setAutoPipEnabled: (enabled: boolean) =>
+      typeof raw.setAutoPipEnabled === "function"
+        ? raw.setAutoPipEnabled(enabled)
+        : raw.invoke<boolean>("setAutoPipEnabled", { enabled }),
   };
 }
 

@@ -1236,7 +1236,11 @@ export function useZanShell() {
   const hasGlobalShortcutsHost = Boolean(hostInfo?.capabilities.includes("globalShortcuts")) && typeof bridge.setDisabledGlobalShortcuts === "function";
   const hasTabTearOffHost = Boolean(hostInfo?.capabilities.includes("tabTearOff")) && typeof bridge.detachTabToNewWindow === "function";
   const hasPwaInstallHost = Boolean(hostInfo?.capabilities.includes("pwaInstall")) && typeof bridge.installPwa === "function";
+  const hasPipControlsHost =
+    Boolean(hostInfo?.capabilities.includes("pipControls")) &&
+    typeof bridge.toggleTabPictureInPicture === "function";
   const pwaInstallable = Boolean(hasPwaInstallHost && snapshot?.window?.pwaInstallable);
+  const autoPipEnabled = data.autoPipEnabled ?? snapshot?.window?.autoPipEnabled ?? true;
   const sidebarExpandOnHover = snapshot?.sidebar.expandOnHover ?? true;
   // Arc Peek is host-backed everywhere (native ZanPeekWidget or MockZanBridge).
   // Hosts without "peek" (e.g. engine v0.2.2) keep every Peek entry point hidden.
@@ -1712,6 +1716,7 @@ export function useZanShell() {
         favoriteId: matchedFav ? matchedFav.id : "",
         playingAudio: audio.playing,
         muted: audio.muted,
+        inPip: Boolean(t.inPip),
         unloaded: hasTabMetaHost ? Boolean(t.discarded) : false,
         readerMode: tabReaderUrlById[t.id] === t.url,
       };
@@ -1768,9 +1773,9 @@ export function useZanShell() {
   const dark =
     effectiveTheme.mode === "dark" ? true : effectiveTheme.mode === "light" ? false : baseDark;
 
-  // Mini Media Player derived from playing tab
+  // Mini Media Player derived from active PiP or playing audio tab
   const miniPlayer: MiniPlayerState = useMemo(() => {
-    const playingTab = tabs.find((t) => t.playingAudio);
+    const playingTab = tabs.find((t) => t.inPip) || tabs.find((t) => t.playingAudio);
     if (!playingTab || miniPlayerDismissed) {
       return {
         visible: false,
@@ -1781,6 +1786,7 @@ export function useZanShell() {
         url: "",
         playing: false,
         muted: false,
+        inPip: false,
         progress: 0,
       };
     }
@@ -1793,6 +1799,7 @@ export function useZanShell() {
       url: playingTab.url,
       playing: miniPlayerPlaying,
       muted: playingTab.muted,
+      inPip: playingTab.inPip,
       progress: 0.42,
     };
   }, [tabs, miniPlayerDismissed, miniPlayerPlaying]);
@@ -2843,6 +2850,8 @@ export function useZanShell() {
         if (winId) {
           await refreshWindows();
           showToast({ kind: "info", title: "Moved to new window" });
+        } else {
+          showToast({ kind: "info", title: "Can't detach the only tab in this window" });
         }
         return winId;
       } catch (err) {
@@ -2919,6 +2928,39 @@ export function useZanShell() {
       return false;
     }
   }, [hasPwaInstallHost, bridge, showToast]);
+
+  useEffect(() => {
+    if (!hasPipControlsHost || typeof bridge.setAutoPipEnabled !== "function") return;
+    void bridge.setAutoPipEnabled(autoPipEnabled).catch(() => {});
+  }, [hasPipControlsHost, bridge, autoPipEnabled]);
+
+  const setAutoPipEnabled = useCallback(
+    async (enabled: boolean) => {
+      const next = Boolean(enabled);
+      setData((prev) => ({ ...prev, autoPipEnabled: next }));
+      if (!hasPipControlsHost || typeof bridge.setAutoPipEnabled !== "function") return next;
+      try {
+        await bridge.setAutoPipEnabled(next);
+      } catch {
+        // local state kept; host will re-sync on next mount
+      }
+      return next;
+    },
+    [hasPipControlsHost, bridge, setData],
+  );
+
+  const toggleTabPictureInPicture = useCallback(
+    async (tabId?: number) => {
+      if (!hasPipControlsHost || typeof bridge.toggleTabPictureInPicture !== "function") return false;
+      try {
+        return await bridge.toggleTabPictureInPicture(tabId);
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not toggle Picture-in-Picture", subtitle: String(err) });
+        return false;
+      }
+    },
+    [hasPipControlsHost, bridge, showToast],
+  );
 
   // Sync active tab's real Chromium TLS security state (2E); clear immediately on tab/URL switch.
   useEffect(() => {
@@ -3010,6 +3052,9 @@ export function useZanShell() {
           break;
         case "install_pwa":
           await installPwa();
+          break;
+        case "toggle_pip":
+          if (activeTab) await toggleTabPictureInPicture(activeTab.id);
           break;
         case "toggle_peek":
           if (peekUrl) {
@@ -3174,7 +3219,9 @@ export function useZanShell() {
     hasGlobalShortcutsHost,
     hasTabTearOffHost,
     hasPwaInstallHost,
+    hasPipControlsHost,
     pwaInstallable,
+    autoPipEnabled,
     sidebarExpandOnHover,
     disabledGlobalShortcuts,
     setGlobalShortcutEnabled,
@@ -3184,6 +3231,8 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
+    setAutoPipEnabled,
+    toggleTabPictureInPicture,
       hasNativePagesHost,
       openPeek,
       closePeek,
@@ -3195,6 +3244,7 @@ export function useZanShell() {
       swapSplitPanes,
       setHostSplitRatio,
       installPwa,
+      toggleTabPictureInPicture,
     ],
   );
 
@@ -3295,7 +3345,9 @@ export function useZanShell() {
     hasGlobalShortcutsHost,
     hasTabTearOffHost,
     hasPwaInstallHost,
+    hasPipControlsHost,
     pwaInstallable,
+    autoPipEnabled,
     sidebarExpandOnHover,
     disabledGlobalShortcuts,
     setGlobalShortcutEnabled,
@@ -3305,6 +3357,8 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
+    setAutoPipEnabled,
+    toggleTabPictureInPicture,
     extensions,
     refreshExtensions,
     openExtensionsPanel,

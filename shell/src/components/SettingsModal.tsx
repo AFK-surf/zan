@@ -432,6 +432,27 @@ export function SettingsModal({
                 </>
               )}
 
+              {shell.hasPipControlsHost && (
+                <div className="zan-settings-row">
+                  <div className="zan-settings-row-info">
+                    <span className="zan-settings-row-title">Auto Picture-in-Picture</span>
+                    <span className="zan-settings-row-desc">Pop out playing videos when switching tabs</span>
+                  </div>
+                  <div className="zan-settings-row-actions">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={shell.autoPipEnabled}
+                      aria-label="Auto Picture-in-Picture"
+                      className={`zan-switch${shell.autoPipEnabled ? " is-on" : ""}`}
+                      onClick={() => void shell.setAutoPipEnabled(!shell.autoPipEnabled)}
+                    >
+                      <span className="zan-switch-knob" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {shell.hasWindowControlsHost && (
                 <div className="zan-settings-row">
                   <div className="zan-settings-row-info">

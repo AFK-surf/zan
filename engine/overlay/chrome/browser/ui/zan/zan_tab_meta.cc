@@ -25,6 +25,8 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
   entry.Set("canGoForward", nav.CanGoForward());
   entry.Set("audible", wc->IsCurrentlyAudible());
   entry.Set("muted", wc->IsAudioMuted());
+  entry.Set("inPip", wc->HasPictureInPictureVideo() ||
+                         wc->HasPictureInPictureDocument());
 
   const GURL& url = wc->GetLastCommittedURL();
   if (url.is_valid() && (url.SchemeIsHTTPOrHTTPS())) {

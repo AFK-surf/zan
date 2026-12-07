@@ -461,6 +461,12 @@ export function ShellOverlays({
                           </button>
                         </>
                       )}
+                      {shell.hasPipControlsHost && (tab.playingAudio || tab.inPip || isPeekableUrl(tab.url)) && (
+                        <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.toggleTabPictureInPicture(tab.id); }}>
+                          <ShellIcon name="pip" size={15} />
+                          <span className="zan-menu-item-label">{tab.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}</span>
+                        </button>
+                      )}
                       {shell.hasWindowControlsHost && isPeekableUrl(tab.url) && (
                         <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.openLittleArc(tab.url); }}>
                           <ShellIcon name="external-link" size={15} />
@@ -473,7 +479,7 @@ export function ShellOverlays({
                           <span className="zan-menu-item-label">Swap Split Panes</span>
                         </button>
                       )}
-                      {shell.hasTabTearOffHost && shell.tabs.length > 1 && (
+                      {shell.hasTabTearOffHost && shell.tabs.length > (tab.splitId ? 2 : 1) && (
                         <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.detachTabToNewWindow(tab.id); }}>
                           <ShellIcon name="external-link" size={15} />
                           <span className="zan-menu-item-label">Move to New Window</span>

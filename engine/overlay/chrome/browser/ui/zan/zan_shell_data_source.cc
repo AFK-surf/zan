@@ -134,6 +134,8 @@ constexpr char kHostApiJs[] = R"JS(
     moveTabToWindow: (tabId, targetWindowId) => invoke('moveTabToWindow', { tabId, targetWindowId }),
     detachTabToNewWindow: (tabId) => invoke('detachTabToNewWindow', { tabId }),
     installPwa: () => invoke('installPwa'),
+    toggleTabPictureInPicture: (tabId) => invoke('toggleTabPictureInPicture', tabId === undefined ? {} : { tabId }),
+    setAutoPipEnabled: (enabled) => invoke('setAutoPipEnabled', { enabled }),
   });
 })();
 )JS";

@@ -16,6 +16,7 @@ export interface ZanWindowState {
   incognito?: boolean;
   guest?: boolean;
   pwaInstallable?: boolean;
+  autoPipEnabled?: boolean;
 }
 
 export interface ZanTab {
@@ -31,6 +32,7 @@ export interface ZanTab {
   canGoForward?: boolean;
   audible?: boolean;
   muted?: boolean;
+  inPip?: boolean;
   favIconUrl?: string;
   zoomPercent?: number;
   discarded?: boolean;
@@ -340,6 +342,8 @@ export interface ZanAPI {
   moveTabToWindow?(tabId: number, targetWindowId: string): Promise<boolean>;
   detachTabToNewWindow?(tabId: number): Promise<string>;
   installPwa?(): Promise<boolean>;
+  toggleTabPictureInPicture?(tabId?: number): Promise<boolean>;
+  setAutoPipEnabled?(enabled: boolean): Promise<boolean>;
 }
 
 declare global {

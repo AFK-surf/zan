@@ -10,10 +10,13 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "base/types/optional_ref.h"
 #include "base/values.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "components/blocked_content/url_list_manager.h"
+#include "components/webapps/browser/banners/app_banner_manager.h"
 #include "content/public/browser/web_ui_message_handler.h"
 
 namespace zan {
@@ -24,7 +27,9 @@ class ZanShellWebContentsTag;
 
 class ZanHostHandler : public content::WebUIMessageHandler,
                        public TabStripModelObserver,
-                       public blocked_content::UrlListManager::Observer {
+                       public blocked_content::UrlListManager::Observer,
+                       public webapps::AppBannerManager::Observer,
+                       public PictureInPictureWindowManager::Observer {
  public:
   explicit ZanHostHandler(ZanShellWebContentsTag* tag);
   ZanHostHandler(const ZanHostHandler&) = delete;
@@ -50,9 +55,19 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   void OnUrlListManagerDestroying(
       blocked_content::UrlListManager* manager) override;
 
+  // webapps::AppBannerManager::Observer:
+  void OnInstallableWebAppStatusUpdated(
+      webapps::InstallableWebAppCheckResult result,
+      base::optional_ref<const webapps::WebAppBannerData> data) override;
+  void OnInstall() override;
+
+  // PictureInPictureWindowManager::Observer:
+  void OnEnterPictureInPicture() override;
+  void OnExitPictureInPicture() override;
+
  private:
   void StopObserving();
-  void UpdatePopupBlockerObservation();
+  void UpdateActiveTabObservers();
   void SubscribeToNativeSurfaces();
   void EmitOverlayRequest(const base::Value& request);
   void HandleInvoke(const base::ListValue& args);
@@ -83,6 +98,12 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   base::ScopedObservation<blocked_content::UrlListManager,
                           blocked_content::UrlListManager::Observer>
       popup_blocker_observation_{this};
+  base::ScopedObservation<webapps::AppBannerManager,
+                          webapps::AppBannerManager::Observer>
+      app_banner_observation_{this};
+  base::ScopedObservation<PictureInPictureWindowManager,
+                          PictureInPictureWindowManager::Observer>
+      pip_observation_{this};
   std::unique_ptr<ZanExtensionsBridge> extensions_;
   std::unique_ptr<ZanDataBridge> data_bridge_;
   int64_t revision_ = 0;
