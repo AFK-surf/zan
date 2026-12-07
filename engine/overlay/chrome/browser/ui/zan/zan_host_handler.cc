@@ -6,8 +6,10 @@
 
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
@@ -33,6 +35,8 @@
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/common/chrome_constants.h"
+#include "components/omnibox/browser/autocomplete_classifier.h"
+#include "components/omnibox/browser/autocomplete_match.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/version_info/version_info.h"
@@ -40,6 +44,7 @@
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
+#include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "ui/base/page_transition_types.h"
 #include "url/gurl.h"
 
@@ -47,18 +52,42 @@ namespace zan {
 
 namespace {
 
-GURL ResolveNavigationUrl(const std::string& raw) {
-  if (raw.empty()) {
-    return GURL("chrome://newtab/");
+struct ResolvedNavigation {
+  GURL url;
+  ui::PageTransition transition = ui::PAGE_TRANSITION_TYPED;
+};
+
+ResolvedNavigation ResolveNavigationUrl(Profile* profile,
+                                        const std::string& raw) {
+  std::string trimmed;
+  base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &trimmed);
+  if (trimmed.empty()) {
+    return {GURL("chrome://newtab/"), ui::PAGE_TRANSITION_TYPED};
   }
-  GURL parsed(raw);
+  if (profile) {
+    if (AutocompleteClassifier* classifier =
+            AutocompleteClassifierFactory::GetForProfile(profile)) {
+      AutocompleteMatch match;
+      classifier->Classify(base::UTF8ToUTF16(trimmed),
+                           /*in_keyword_mode=*/false,
+                           /*allow_exact_keyword_match=*/true,
+                           metrics::OmniboxEventProto::OTHER, &match,
+                           /*alternate_nav_url=*/nullptr);
+      if (match.destination_url.is_valid()) {
+        return {match.destination_url, match.transition};
+      }
+    }
+  }
+  GURL parsed(trimmed);
   if (parsed.is_valid() && parsed.has_scheme()) {
-    return parsed;
+    return {parsed, ui::PAGE_TRANSITION_TYPED};
   }
-  if (raw.find(' ') == std::string::npos && raw.find('.') != std::string::npos) {
-    return GURL("https://" + raw);
+  if (trimmed.find(' ') == std::string::npos &&
+      trimmed.find('.') != std::string::npos) {
+    return {GURL("https://" + trimmed), ui::PAGE_TRANSITION_TYPED};
   }
-  return GURL("https://www.google.com/search?q=" + raw);
+  return {GURL("https://www.google.com/search?q=" + trimmed),
+          ui::PAGE_TRANSITION_GENERATED};
 }
 
 int ResolveAllowedCommand(const std::string& command) {
@@ -67,6 +96,7 @@ int ResolveAllowedCommand(const std::string& command) {
   if (command == "reload") return IDC_RELOAD;
   if (command == "newTab") return IDC_NEW_TAB;
   if (command == "closeTab") return IDC_CLOSE_TAB;
+  if (command == "restoreTab") return IDC_RESTORE_TAB;
   if (command == "toggleDevTools") return IDC_DEV_TOOLS;
   if (command == "openExtensions") return IDC_MANAGE_EXTENSIONS;
   if (command == "openSettings") return IDC_OPTIONS;
@@ -92,6 +122,9 @@ base::DictValue SerializeCurrentProfile(Profile* profile) {
     dict.Set("name", chrome::kInitialProfile);
     dict.Set("active", true);
     dict.Set("isDefault", true);
+    dict.Set("isOffTheRecord", false);
+    dict.Set("isIncognito", false);
+    dict.Set("isGuest", false);
     return dict;
   }
   const base::FilePath current_path = profile->GetPath();
@@ -99,7 +132,11 @@ base::DictValue SerializeCurrentProfile(Profile* profile) {
     ProfileAttributesEntry* entry =
         pm->GetProfileAttributesStorage().GetProfileAttributesWithPath(current_path);
     if (entry) {
-      return SerializeProfileEntry(entry, current_path);
+      dict = SerializeProfileEntry(entry, current_path);
+      dict.Set("isOffTheRecord", profile->IsOffTheRecord());
+      dict.Set("isIncognito", profile->IsIncognitoProfile());
+      dict.Set("isGuest", profile->IsGuestSession());
+      return dict;
     }
   }
   const std::string id = current_path.BaseName().AsUTF8Unsafe();
@@ -107,6 +144,9 @@ base::DictValue SerializeCurrentProfile(Profile* profile) {
   dict.Set("name", id);
   dict.Set("active", true);
   dict.Set("isDefault", id == chrome::kInitialProfile);
+  dict.Set("isOffTheRecord", profile->IsOffTheRecord());
+  dict.Set("isIncognito", profile->IsIncognitoProfile());
+  dict.Set("isGuest", profile->IsGuestSession());
   return dict;
 }
 
@@ -325,6 +365,9 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
   win_info.Set("topToolbarVisible",
                bv ? bv->IsToolbarVisible()
                   : !IsTopToolbarHiddenForBrowser(browser));
+  win_info.Set("incognito",
+               current_profile && current_profile->IsIncognitoProfile());
+  win_info.Set("guest", current_profile && current_profile->IsGuestSession());
   snap.Set("window", std::move(win_info));
 
   base::DictValue sidebar;
@@ -486,9 +529,9 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     info.Set("shellDir", GetShellDir().AsUTF8Unsafe());
     base::ListValue caps;
     for (const char* cap :
-         {"tabs", "split", "pin", "navigate", "commands", "sidebar", "reload",
-          "profiles", "extensions", "tabMeta", "shortcuts", "browserData",
-          "pagePrimitives", "windowControls"}) {
+         {"tabs", "split", "pin", "navigate", "omnibox", "commands", "sidebar",
+          "reload", "profiles", "extensions", "tabMeta", "shortcuts",
+          "browserData", "pagePrimitives", "windowControls"}) {
       caps.Append(cap);
     }
     if (tag_->overlay()) {
@@ -525,7 +568,9 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
   if (method == "createTab") {
     const std::string* url = params.FindString("url");
     if (url && !url->empty()) {
-      chrome::AddTabAt(browser, ResolveNavigationUrl(*url), -1, true);
+      chrome::AddTabAt(browser,
+                       ResolveNavigationUrl(browser->GetProfile(), *url).url,
+                       -1, true);
     } else {
       ScopedBypassShortcutIntercept bypass;
       chrome::ExecuteCommand(browser, IDC_NEW_TAB);
@@ -586,15 +631,38 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       Resolve(request_id, base::Value(true));
       return;
     }
-    const int active = model->active_index();
+    int active = model->active_index();
+    if (active < 0 || active >= model->count()) {
+      Reject(request_id, "cannot_split");
+      return;
+    }
+    // TabStripModel::AddToSplitImpl enforces CHECK(!tab->IsSplit()) on both
+    // members. Refuse cleanly if the active tab is already part of a split.
+    if (model->GetSplitForTab(active).has_value()) {
+      Reject(request_id, "active_tab_already_split");
+      return;
+    }
     int partner = *idx;
     if (partner == active) {
-      if (model->count() < 2) {
-        chrome::AddTabAt(browser, GURL("chrome://newtab/"), -1, false);
+      partner = TabStripModel::kNoTab;
+      if (active + 1 < model->count() &&
+          !model->GetSplitForTab(active + 1).has_value()) {
+        partner = active + 1;
+      } else if (active - 1 >= 0 &&
+                 !model->GetSplitForTab(active - 1).has_value()) {
+        partner = active - 1;
+      } else {
+        content::WebContents* created =
+            chrome::AddTabAt(browser, GURL("chrome://newtab/"), -1, false);
+        active = model->active_index();
+        partner = created ? model->GetIndexOfWebContents(created)
+                          : TabStripModel::kNoTab;
       }
-      partner = (active + 1 < model->count()) ? active + 1 : active - 1;
     }
-    if (partner >= 0 && partner < model->count() && partner != active) {
+    if (active >= 0 && active < model->count() && partner >= 0 &&
+        partner < model->count() && partner != active &&
+        !model->GetSplitForTab(active).has_value() &&
+        !model->GetSplitForTab(partner).has_value()) {
       model->AddToNewSplit({partner}, split_tabs::SplitTabVisualData(),
                            split_tabs::SplitTabCreatedSource::kToolbarButton);
       Resolve(request_id, base::Value(true));
@@ -623,8 +691,9 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       Reject(request_id, "tab_not_found");
       return;
     }
-    wc->GetController().LoadURL(ResolveNavigationUrl(*raw_url),
-                                content::Referrer(), ui::PAGE_TRANSITION_TYPED,
+    const ResolvedNavigation nav =
+        ResolveNavigationUrl(browser->GetProfile(), *raw_url);
+    wc->GetController().LoadURL(nav.url, content::Referrer(), nav.transition,
                                 std::string());
     Resolve(request_id, base::Value(true));
     return;
@@ -716,7 +785,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
 
   if (method == "closePeek") {
     ZanPeekWidget* peek = tag_->peek();
-    Resolve(request_id, base::Value(peek && peek->Close()));
+    Resolve(request_id, base::Value(peek && peek->RequestClose()));
     return;
   }
 
@@ -1109,6 +1178,9 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
     if (!visible) {
       Reject(request_id, "missing_visible");
       return true;
+    }
+    if (extensions_) {
+      extensions_->CancelTemporaryToolbarReveal();
     }
     bool ok = SetTopToolbarVisible(browser, *visible);
     PushSnapshot();

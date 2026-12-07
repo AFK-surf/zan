@@ -59,6 +59,7 @@ import {
 import {
   cleanTrackingUrl,
   createSpaceDefaultTheme,
+  isNavigableUrlLike,
   resolveNavigationInput,
   shellUrlParts,
   spaceThemeFromAccent,
@@ -812,6 +813,7 @@ export function useZanShell() {
 
   const hasOverlayHost = Boolean(hostInfo?.capabilities.includes("overlay"));
   const hasProfileHost = Boolean(hostInfo?.capabilities.includes("profiles"));
+  const hasOmniboxHost = Boolean(hostInfo?.capabilities.includes("omnibox"));
   const hasTabMetaHost = hostSupportsTabMeta(hostInfo);
   const hasBrowserDataHost = hostSupportsBrowserData(hostInfo, bridge);
   const hasPagePrimitivesHost = hostSupportsPagePrimitives(hostInfo, bridge);
@@ -1340,11 +1342,18 @@ export function useZanShell() {
 
   const createTab = useCallback(
     async (url?: string) => {
-      const resolved = url ? resolveNavigationInput(url) : undefined;
-      if (resolved) recordHistory(resolved);
-      await bridge.createTab(resolved);
+      const trimmed = url?.trim();
+      if (!trimmed) {
+        await bridge.createTab(undefined);
+        return;
+      }
+      const payload = hasOmniboxHost ? trimmed : resolveNavigationInput(trimmed);
+      if (!hasOmniboxHost || isNavigableUrlLike(trimmed)) {
+        recordHistory(resolveNavigationInput(trimmed));
+      }
+      await bridge.createTab(payload);
     },
-    [bridge, recordHistory],
+    [bridge, hasOmniboxHost, recordHistory],
   );
 
   const closeTab = useCallback(
@@ -1374,11 +1383,14 @@ export function useZanShell() {
 
   const navigate = useCallback(
     async (raw: string, id?: number) => {
-      const resolved = resolveNavigationInput(raw);
-      recordHistory(resolved);
-      await bridge.navigate(resolved, id);
+      const trimmed = raw.trim();
+      const payload = hasOmniboxHost ? trimmed : resolveNavigationInput(trimmed);
+      if (!hasOmniboxHost || isNavigableUrlLike(trimmed)) {
+        recordHistory(resolveNavigationInput(trimmed));
+      }
+      await bridge.navigate(payload, id);
     },
-    [bridge, recordHistory],
+    [bridge, hasOmniboxHost, recordHistory],
   );
 
   // Open an existing bookmark/history/archived URL directly without sending non-HTTP schemes to web search.
@@ -1424,9 +1436,22 @@ export function useZanShell() {
       const targetId = id ?? activeTab?.id;
       if (targetId === undefined) return;
       if (peekUrl) await closePeek();
-      await bridge.toggleSplit(targetId);
+      try {
+        await bridge.toggleSplit(targetId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast({
+          kind: "info",
+          title: msg.includes("active_tab_already_split")
+            ? "Current tab is already in Split View"
+            : "Could not split tab",
+          subtitle: msg.includes("active_tab_already_split")
+            ? "Exit the current Split View before pairing another tab."
+            : undefined,
+        });
+      }
     },
-    [bridge, activeTab, peekUrl, closePeek],
+    [bridge, activeTab, peekUrl, closePeek, showToast],
   );
 
   const executeCommand = useCallback(
@@ -1961,6 +1986,19 @@ export function useZanShell() {
 
   const reopenClosedTab = useCallback(
     async (item?: ArchivedTabItem) => {
+      // Unspecified restore (Cmd/Ctrl+Shift+T, Command Palette): prefer native
+      // IDC_RESTORE_TAB so closed windows and tab groups restore faithfully.
+      if (!item && bridge.isNativeHost) {
+        try {
+          const ok = await bridge.executeCommand("restoreTab");
+          if (ok) {
+            if (hasBrowserDataHost) await refreshNativeClosedTabs();
+            return;
+          }
+        } catch {
+          // Older hosts without "restoreTab" fall back to restoreClosedTab below.
+        }
+      }
       const effectiveList = hasBrowserDataHost ? [...nativeClosedTabs, ...data.archivedTabs] : data.archivedTabs;
       const target = item || effectiveList[0];
       if (!target) return;
@@ -2124,13 +2162,16 @@ export function useZanShell() {
     async (profileId?: string) => {
       if (!hasWindowControlsHost || typeof bridge.newWindow !== "function") return false;
       try {
-        return await bridge.newWindow(profileId ?? activeProfile.id);
+        // Pass empty string for plain New Window so the host preserves the
+        // current Profile (including Incognito and Guest windows). Only pass a
+        // profileId when explicitly opening a specific profile.
+        return await bridge.newWindow(profileId ?? "");
       } catch (err) {
         showToast({ kind: "error", title: "Could not open new window", subtitle: String(err) });
         return false;
       }
     },
-    [hasWindowControlsHost, bridge, activeProfile.id, showToast],
+    [hasWindowControlsHost, bridge, showToast],
   );
 
   const moveTabToWindow = useCallback(

@@ -437,7 +437,10 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         return true;
       }
       const active = tabs.find((t) => t.active) || tabs[0];
-      let partner = target.id === active.id ? tabs.find((t) => t.id !== active.id) : target;
+      if (active.splitId) {
+        throw new Error("active_tab_already_split");
+      }
+      let partner = target.id === active.id ? tabs.find((t) => t.id !== active.id && !t.splitId) : target;
       if (!partner) {
         const createdId = nextTabId++;
         partner = {
@@ -452,12 +455,15 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         };
         tabs.push(partner);
       }
+      if (partner.splitId) {
+        throw new Error("cannot_split");
+      }
       const sid = `split-${Date.now()}`;
       const partnerId = partner.id;
       setActiveTabs(
         tabs.map((t) => ({
           ...t,
-          splitId: t.id === active.id || t.id === partnerId ? sid : null,
+          splitId: t.id === active.id || t.id === partnerId ? sid : t.splitId,
         })),
       );
       emit();

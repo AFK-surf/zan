@@ -74,8 +74,15 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   bool Close();
 
   // Moves the Peek page (same WebContents, history and state) into the tab
-  // strip right after the active tab, activates it and closes Peek.
-  bool PromoteToTab();
+  // strip right after the active tab, optionally activating it, and closes
+  // Peek.
+  bool PromoteToTab(bool activate = true);
+
+  // User-initiated dismissal (Close button, backdrop click, Esc): if the page
+  // has an active beforeunload handler (unsaved form/editor), promotes it to an
+  // active tab and invokes native tab close confirmation instead of silently
+  // discarding user input.
+  bool RequestClose();
 
   // Moves the Peek page into the tab strip and puts it in a native Split View
   // next to the active tab, then closes Peek.
@@ -111,6 +118,20 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void CloseContents(content::WebContents* source) override;
   bool HandleKeyboardEvent(content::WebContents* source,
                            const input::NativeWebKeyboardEvent& event) override;
+  void RunFileChooser(content::RenderFrameHost* render_frame_host,
+                      scoped_refptr<content::FileSelectListener> listener,
+                      const blink::mojom::FileChooserParams& params) override;
+  void EnumerateDirectory(content::WebContents* web_contents,
+                          scoped_refptr<content::FileSelectListener> listener,
+                          const base::FilePath& path) override;
+  void RequestMediaAccessPermission(
+      content::WebContents* web_contents,
+      const content::MediaStreamRequest& request,
+      content::MediaResponseCallback callback) override;
+  bool CheckMediaAccessPermission(
+      content::RenderFrameHost* render_frame_host,
+      const url::Origin& security_origin,
+      blink::mojom::MediaStreamType type) override;
 
   // views::WidgetObserver:
   void OnWidgetBoundsChanged(views::Widget* widget,

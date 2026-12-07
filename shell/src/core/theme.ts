@@ -348,10 +348,14 @@ export function cleanTrackingUrl(rawUrl: string): string {
 export function isNavigableUrlLike(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return false;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /^about:/i.test(trimmed)) {
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
+    /^(?:about|mailto|tel|data|view-source):/i.test(trimmed)
+  ) {
     return true;
   }
   if (/^localhost(?::\d+)?(?:[/?#]|$)/i.test(trimmed)) return true;
+  if (/^\[[0-9a-fA-F:]+\](?::\d+)?(?:[/?#]|$)/.test(trimmed)) return true;
   if (/^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(trimmed)) return true;
   // Hostname with a valid alphabetic TLD (>= 2 letters), e.g. github.com, linear.app/inbox
   // Rejects version numbers like v0.2.2 or decimals like 3.14
@@ -370,11 +374,16 @@ export function isBlankOrNewTabUrl(url?: string | null): boolean {
 export function resolveNavigationInput(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "chrome://newtab/";
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) || /^about:/i.test(trimmed)) {
+  if (
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
+    /^(?:about|mailto|tel|data|view-source):/i.test(trimmed)
+  ) {
     return trimmed;
   }
   if (isNavigableUrlLike(trimmed)) {
-    return /^localhost(?::\d+)?(?:[/?#]|$)/i.test(trimmed) || /^(?:\d{1,3}\.){3}\d{1,3}/.test(trimmed)
+    return /^localhost(?::\d+)?(?:[/?#]|$)/i.test(trimmed) ||
+      /^\[[0-9a-fA-F:]+\]/.test(trimmed) ||
+      /^(?:\d{1,3}\.){3}\d{1,3}/.test(trimmed)
       ? `http://${trimmed}`
       : `https://${trimmed}`;
   }

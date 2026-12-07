@@ -467,6 +467,7 @@ export function SpaceThemeEditor({
                 aria-label="New profile name"
                 onChange={(e) => setNewProfileName(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter" && newProfileName.trim()) {
                     e.preventDefault();
                     void onCreateProfile(newProfileName.trim()).then((created) => {

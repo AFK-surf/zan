@@ -1167,4 +1167,31 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(clampDragGhostX(-200)).toBe(-18);
     expect(clampDragGhostX(20)).toBe(5);
   });
+
+  it("rejects splitting a third tab when the active tab is already split (Wave 6 P0-1)", async () => {
+    const bridge = createMockZanBridge();
+    await bridge.connect();
+    await bridge.createTab("https://one.example");
+    await bridge.createTab("https://two.example");
+    const snap = await bridge.getSnapshot();
+    expect(snap.tabs.length).toBeGreaterThanOrEqual(3);
+    const active = snap.tabs.find((t) => t.active)!;
+    const otherTabs = snap.tabs.filter((t) => t.id !== active.id);
+    // Split active with otherTabs[0]
+    await bridge.toggleSplit(otherTabs[0].id);
+    const afterSplit = await bridge.getSnapshot();
+    expect(afterSplit.tabs.find((t) => t.id === active.id)?.splitId).toBeTruthy();
+    // Attempting to split active with a third unsplit tab must reject cleanly instead of clobbering/crashing
+    await expect(bridge.toggleSplit(otherTabs[1].id)).rejects.toThrow("active_tab_already_split");
+    // Unsplitting an already-split member still works
+    await expect(bridge.toggleSplit(otherTabs[0].id)).resolves.toBe(true);
+  });
+
+  it("handles IPv6 brackets and mailto/tel/view-source schemes in fallback resolveNavigationInput (Wave 6 P0-7)", () => {
+    expect(resolveNavigationInput("[::1]:8080/health")).toBe("http://[::1]:8080/health");
+    expect(resolveNavigationInput("[2001:db8::1]")).toBe("http://[2001:db8::1]");
+    expect(resolveNavigationInput("mailto:lin@example.com")).toBe("mailto:lin@example.com");
+    expect(resolveNavigationInput("tel:+15550100")).toBe("tel:+15550100");
+    expect(resolveNavigationInput("view-source:https://example.com")).toBe("view-source:https://example.com");
+  });
 });

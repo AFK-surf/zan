@@ -307,6 +307,25 @@ input:focus-visible,
   color: var(--ink);
 }
 
+/* Persistent Incognito / Guest window indicator */
+.zan-session-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  margin: 0 10px 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--ink);
+  background: var(--wash-strong);
+  border: 1px solid var(--hairline);
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 /* Address Capsule (32pt tall, rounded 10pt) */
 .zan-address-capsule {
   position: relative;
