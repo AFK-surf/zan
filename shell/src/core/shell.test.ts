@@ -80,6 +80,17 @@ import {
   shortcutBindingFromKeyEvent,
 } from "./shortcuts";
 import type { SpaceItem } from "./types";
+import {
+  applyPendingTabPlacements,
+  mergeArchivedTabLists,
+  normalizeAutoArchiveHours,
+  normalizePlacementUrlKey,
+  PENDING_PLACEMENT_TTL_MS,
+  pruneArchivedTabs,
+  reconcileTabActivity,
+  selectAutoArchiveCandidates,
+  type PendingTabPlacement,
+} from "./autoArchive";
 
 describe("Farview Shell 3 theme & contrast invariants", () => {
   it("enforces >= 4.5:1 contrast for primary and secondary frame inks in light & dark", () => {
@@ -1730,5 +1741,268 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
       (globalThis as unknown as { XMLHttpRequest: unknown }).XMLHttpRequest = origXhr;
     }
+  });
+});
+
+describe("Today auto-archive & two-frame Chromium tab placement", () => {
+  const mkTab = (overrides: Partial<{
+    id: number;
+    url: string;
+    active: boolean;
+    pinned: boolean;
+    favoriteId: string;
+    folderId: string;
+    playingAudio: boolean;
+    inPip: boolean;
+    splitId: string | null;
+    spaceId: string;
+  }> = {}) => ({
+    id: 1,
+    index: 0,
+    title: "Tab",
+    url: "https://example.com/a",
+    active: false,
+    pinned: false,
+    audible: false,
+    muted: false,
+    loading: false,
+    discarded: false,
+    canGoBack: false,
+    canGoForward: false,
+    splitId: null,
+    spaceId: "work",
+    folderId: "",
+    favoriteId: "",
+    playingAudio: false,
+    inPip: false,
+    unloaded: false,
+    readerMode: false,
+    ...overrides,
+  });
+
+  it("selects only idle Today tabs while protecting active, pinned, favorite, folder, audio, PiP, split, and internal tabs", () => {
+    const now = 1_700_000_000_000;
+    const stale = now - 13 * 60 * 60 * 1000;
+    const fresh = now - 2 * 60 * 60 * 1000;
+    const tabs = [
+      mkTab({ id: 1, url: "https://example.com/active", active: true }),
+      mkTab({ id: 2, url: "https://example.com/stale-today" }),
+      mkTab({ id: 3, url: "https://example.com/fresh-today" }),
+      mkTab({ id: 4, url: "https://example.com/pinned", pinned: true }),
+      mkTab({ id: 5, url: "https://example.com/fav", favoriteId: "fav-1" }),
+      mkTab({ id: 6, url: "https://example.com/folder", folderId: "f-1" }),
+      mkTab({ id: 7, url: "https://example.com/audio", playingAudio: true }),
+      mkTab({ id: 8, url: "https://example.com/pip", inPip: true }),
+      mkTab({ id: 9, url: "https://example.com/split", splitId: "sp-1" }),
+      mkTab({ id: 10, url: "chrome://settings/" }),
+    ];
+    const byId: Record<number, number> = {
+      1: stale, 2: stale, 3: fresh, 4: stale, 5: stale, 6: stale, 7: stale, 8: stale, 9: stale, 10: stale,
+    };
+    const candidates = selectAutoArchiveCandidates(tabs, byId, {}, now, 12);
+    expect(candidates.map((t) => t.id)).toEqual([2]);
+    expect(selectAutoArchiveCandidates(tabs, byId, {}, now, 0)).toEqual([]);
+    expect(normalizeAutoArchiveHours(999)).toBe(12);
+
+    // Always keeps at least 1 tab open even when every tab is stale and unprotected
+    const allStale = [
+      mkTab({ id: 21, url: "https://a.example/", active: false }),
+      mkTab({ id: 22, url: "https://b.example/", active: false }),
+    ];
+    expect(selectAutoArchiveCandidates(allStale, { 21: stale, 22: stale }, {}, now, 12).map((t) => t.id)).toEqual([21]);
+  });
+
+  it("preserves overnight timestamps on cold-start hydration, stamps departed active tabs, and starts new runtime tabs fresh", () => {
+    const now = 1_700_000_000_000;
+    const overnight = now - 14 * 60 * 60 * 1000;
+    const t1 = mkTab({ id: 1, url: "https://a.example/", active: true });
+    const t2 = mkTab({ id: 2, url: "https://b.example/", active: false });
+
+    // Cold-start hydration inherits overnight timestamp for inactive tab 2
+    const r1 = reconcileTabActivity([t1, t2], null, {}, { "https://b.example/": overnight }, now, true);
+    expect(r1.nextById[1]).toBe(now);
+    expect(r1.nextById[2]).toBe(overnight);
+
+    // Switching away from tab 1 stamps departure time so overnight-active tab is not archived immediately
+    const later = now + 5 * 60_000;
+    const r2 = reconcileTabActivity(
+      [{ ...t1, active: false }, { ...t2, active: true }],
+      1,
+      { 1: overnight, 2: overnight },
+      { "https://a.example/": overnight, "https://b.example/": overnight },
+      later,
+      false,
+    );
+    expect(r2.nextById[1]).toBe(later);
+    expect(r2.urlUpdates["https://a.example/"]).toBe(later);
+
+    // Newly opened runtime background tab (isColdStartRestore=false) starts fresh at `later`
+    const t3 = mkTab({ id: 3, url: "https://b.example/", active: false });
+    const r3 = reconcileTabActivity(
+      [{ ...t1, active: true }, t3],
+      1,
+      { 1: later },
+      { "https://b.example/": overnight },
+      later,
+      false,
+    );
+    expect(r3.nextById[3]).toBe(later);
+  });
+
+  it("prunes archived entries older than 30 days and deduplicates native TabRestore within 10s", () => {
+    const now = 1_700_000_000_000;
+    const oldTs = now - 31 * 24 * 60 * 60 * 1000;
+    const recentTs = now - 2_000;
+    const pruned = pruneArchivedTabs(
+      [
+        { id: "old", title: "Old", url: "https://old.example/", spaceId: "work", archivedAt: oldTs, kind: "archived" },
+        { id: "new", title: "New", url: "https://new.example/", spaceId: "work", archivedAt: recentTs, kind: "archived" },
+      ],
+      now,
+    );
+    expect(pruned.map((p) => p.id)).toEqual(["new"]);
+
+    const merged = mergeArchivedTabLists(
+      [
+        {
+          id: "native-dup",
+          title: "New",
+          url: "https://new.example/",
+          spaceId: "work",
+          archivedAt: recentTs + 500,
+          kind: "closed",
+          nativeSessionId: 42,
+        },
+        {
+          id: "native-other",
+          title: "Other",
+          url: "https://other.example/",
+          spaceId: "work",
+          archivedAt: now,
+          kind: "closed",
+          nativeSessionId: 43,
+        },
+      ],
+      pruned,
+    );
+    expect(merged.map((m) => m.id)).toEqual(["native-other", "new"]);
+    // Twin merge preserves nativeSessionId so non-http(s) tabs (e.g., file://) restore natively
+    expect(merged.find((m) => m.id === "new")?.nativeSessionId).toBe(42);
+
+    // Native load migration prunes archived entries older than 30 days
+    const migrated = migrateLegacyNativeData(
+      {
+        schemaVersion: 2,
+        archivedTabs: [
+          { id: "old", title: "Old", url: "https://old.example/", spaceId: "work", archivedAt: Date.now() - 31 * 86400 * 1000, kind: "archived" },
+          { id: "fresh", title: "Fresh", url: "https://fresh.example/", spaceId: "work", archivedAt: Date.now() - 1000, kind: "archived" },
+        ],
+      },
+      defaultPersistedData(true),
+    );
+    expect(migrated.archivedTabs.map((a) => a.id)).toEqual(["fresh"]);
+  });
+
+  it("handles real Chromium two-frame createTab (empty URL frame 1 -> real URL frame 2), prevents post-settle hijack, and expires stale entries after 15s TTL", () => {
+    const t0 = 1_700_000_000_000;
+    const validSpaces = new Set(["work", "life"]);
+    const validFolders = new Set(["f-docs"]);
+    const awaiting = new Set<number>();
+    const pending = new Map<string, PendingTabPlacement[]>([
+      [
+        normalizePlacementUrlKey("https://Docs.Example.com/guide/"),
+        [{ spaceId: "life", folderId: "f-docs", pinned: true, enqueuedAt: t0 }],
+      ],
+    ]);
+
+    // Frame 1 (real Chromium): new tab #42 appears with url="" -> immediately claims placement
+    // on frame 1 (no flicker, survives 302 redirects & slow loads, and empties queue so unrelated tabs are safe)
+    const nextSpaces1: Record<number, string> = { 1: "work", 42: "work" };
+    const nextFolders1: Record<number, string> = { 1: "", 42: "" };
+    const r1 = applyPendingTabPlacements({
+      rawTabs: [
+        { id: 1, url: "https://existing.example/", pinned: false },
+        { id: 42, url: "", pinned: false },
+      ],
+      prevTabIds: new Set([1]),
+      awaitingUrlTabIds: awaiting,
+      pendingByUrl: pending,
+      nextSpaces: nextSpaces1,
+      nextFolders: nextFolders1,
+      validSpaceIds: validSpaces,
+      validFolderIds: validFolders,
+      nowMs: t0 + 10,
+    });
+    expect(nextSpaces1[42]).toBe("life");
+    expect(nextFolders1[42]).toBe("f-docs");
+    expect(r1.tabsToPin).toEqual([42]);
+    expect(pending.size).toBe(0);
+
+    // An unrelated fast tab #43 opened 700ms later while #42 is still loading stays in active Space "work"
+    const nextSpaces2: Record<number, string> = { 1: "work", 42: "life", 43: "work" };
+    const nextFolders2: Record<number, string> = { 1: "", 42: "f-docs", 43: "" };
+    applyPendingTabPlacements({
+      rawTabs: [
+        { id: 1, url: "https://existing.example/", pinned: false },
+        { id: 42, url: "", pinned: false },
+        { id: 43, url: "https://unrelated.example/", pinned: false },
+      ],
+      prevTabIds: new Set([1, 42]),
+      awaitingUrlTabIds: awaiting,
+      pendingByUrl: pending,
+      nextSpaces: nextSpaces2,
+      nextFolders: nextFolders2,
+      validSpaceIds: validSpaces,
+      validFolderIds: validFolders,
+      nowMs: t0 + 700,
+    });
+    expect(nextSpaces2[42]).toBe("life");
+    expect(nextSpaces2[43]).toBe("work");
+
+    // Stale queued placement expires after PENDING_PLACEMENT_TTL_MS (15s) and never hijacks future tabs
+    pending.set(normalizePlacementUrlKey("https://stale.example/"), [
+      { spaceId: "life", folderId: "", enqueuedAt: t0 },
+    ]);
+    const nextSpaces3: Record<number, string> = { 1: "work", 99: "work" };
+    const nextFolders3: Record<number, string> = { 1: "", 99: "" };
+    applyPendingTabPlacements({
+      rawTabs: [
+        { id: 1, url: "https://existing.example/", pinned: false },
+        { id: 99, url: "https://stale.example/", pinned: false },
+      ],
+      prevTabIds: new Set([1]),
+      awaitingUrlTabIds: awaiting,
+      pendingByUrl: pending,
+      nextSpaces: nextSpaces3,
+      nextFolders: nextFolders3,
+      validSpaceIds: validSpaces,
+      validFolderIds: validFolders,
+      nowMs: t0 + PENDING_PLACEMENT_TTL_MS + 1,
+    });
+    expect(nextSpaces3[99]).toBe("work");
+    expect(pending.size).toBe(0);
+
+    // Unrelated tab arriving with a non-matching URL while another URL is queued is NOT hijacked
+    pending.set(normalizePlacementUrlKey("https://expected.example/"), [
+      { spaceId: "life", folderId: "", enqueuedAt: t0 },
+    ]);
+    const nextSpaces4: Record<number, string> = { 1: "work", 77: "work" };
+    const nextFolders4: Record<number, string> = { 1: "", 77: "" };
+    applyPendingTabPlacements({
+      rawTabs: [
+        { id: 1, url: "https://existing.example/", pinned: false },
+        { id: 77, url: "https://unrelated.example/", pinned: false },
+      ],
+      prevTabIds: new Set([1]),
+      awaitingUrlTabIds: awaiting,
+      pendingByUrl: pending,
+      nextSpaces: nextSpaces4,
+      nextFolders: nextFolders4,
+      validSpaceIds: validSpaces,
+      validFolderIds: validFolders,
+      nowMs: t0 + 50,
+    });
+    expect(nextSpaces4[77]).toBe("work");
+    expect(pending.size).toBe(1);
   });
 });
