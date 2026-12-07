@@ -1,0 +1,116 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_SHARED_STORE_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_SHARED_STORE_H_
+
+#include <cstdint>
+#include <string>
+
+#include "base/callback_list.h"
+#include "base/containers/flat_map.h"
+#include "base/files/file_path.h"
+#include "base/functional/callback.h"
+#include "base/memory/scoped_refptr.h"
+#include "base/no_destructor.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/values.h"
+
+namespace zan {
+
+// Process-wide single-writer store for Zan shell state split by ownership:
+//   <User Data>/Zan/global.json         (Spaces w/ profileId, ATC rules, global prefs)
+//   <User Data>/Zan/profiles/<id>.json  (per-Profile Arc Favorites, Folders, Archived, Boosts, tabMetaByUrl)
+// All file reads, patch merges, 8 MiB size checks, and atomic writes run in strict
+// FIFO order on a single BLOCK_SHUTDOWN sequenced task runner so concurrent windows
+// editing disjoint keys (or migrating concurrently) never clobber each other on disk,
+// and read/parse errors stay distinct from missing files ("ok" | "not_found" | "error").
+class ZanSharedStore {
+ public:
+  using ReadCallback = base::OnceCallback<void(base::DictValue)>;
+  using WriteCallback = base::OnceCallback<void(bool ok,
+                                                uint64_t version,
+                                                std::string error,
+                                                base::DictValue applied_patch)>;
+  using ChangeCallbackList =
+      base::RepeatingCallbackList<void(uintptr_t, const base::DictValue&)>;
+
+  static ZanSharedStore* GetInstance();
+  static bool IsSafeProfileId(const std::string& profile_id);
+
+  void ReadState(const std::string& profile_id, ReadCallback callback);
+  void WriteGlobal(base::DictValue patch,
+                   uintptr_t origin_id,
+                   WriteCallback callback);
+  void WriteProfile(const std::string& profile_id,
+                    base::DictValue patch,
+                    uintptr_t origin_id,
+                    WriteCallback callback);
+  void DeleteProfile(const std::string& profile_id,
+                     uintptr_t origin_id,
+                     WriteCallback callback);
+
+  base::CallbackListSubscription RegisterChangeCallback(
+      ChangeCallbackList::CallbackType callback);
+
+ private:
+  friend class base::NoDestructor<ZanSharedStore>;
+
+  enum class FileStatus { kOk, kNotFound, kError };
+
+  struct IoReadResult {
+    IoReadResult();
+    IoReadResult(IoReadResult&&);
+    IoReadResult& operator=(IoReadResult&&);
+    ~IoReadResult();
+    FileStatus global_status = FileStatus::kNotFound;
+    base::DictValue global;
+    std::string profile_id;
+    FileStatus profile_status = FileStatus::kNotFound;
+    base::DictValue profile;
+  };
+
+  struct IoWriteResult {
+    IoWriteResult();
+    IoWriteResult(IoWriteResult&&);
+    IoWriteResult& operator=(IoWriteResult&&);
+    ~IoWriteResult();
+    bool ok = false;
+    std::string error;
+    base::DictValue effective_patch;
+    bool global_updated = false;
+    base::DictValue updated_global_patch;
+  };
+
+  ZanSharedStore();
+  ~ZanSharedStore();
+
+  static const char* StatusToString(FileStatus status);
+  base::FilePath ResolveRootDir();
+
+  // Sequence-confined helpers — ONLY invoked on `io_runner_`.
+  void EnsureGlobalLoadedOnIo(const base::FilePath& root);
+  void EnsureProfileLoadedOnIo(const base::FilePath& root,
+                               const std::string& profile_id);
+  IoReadResult ReadOnIo(base::FilePath root, std::string profile_id);
+  IoWriteResult WriteGlobalOnIo(base::FilePath root, base::DictValue patch);
+  IoWriteResult WriteProfileOnIo(base::FilePath root,
+                                 std::string profile_id,
+                                 base::DictValue patch);
+  IoWriteResult DeleteProfileOnIo(base::FilePath root, std::string profile_id);
+
+  scoped_refptr<base::SequencedTaskRunner> io_runner_;
+  base::FilePath root_dir_;
+
+  // UI-thread-only state:
+  uint64_t version_ = 0;
+  ChangeCallbackList change_callbacks_;
+
+  // `io_runner_`-only authoritative state (single-threaded, lock-free):
+  bool io_global_loaded_ = false;
+  FileStatus io_global_status_ = FileStatus::kNotFound;
+  base::DictValue io_global_;
+  base::flat_map<std::string, FileStatus> io_profile_status_;
+  base::flat_map<std::string, base::DictValue> io_profiles_;
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_SHARED_STORE_H_
