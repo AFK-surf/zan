@@ -1,16 +1,92 @@
 import { useEffect, useState } from "react";
 import { ShellIcon } from "./Icons";
 
-interface UpdateStatusPayload {
+export interface UpdateStatusPayload {
   state?: string;
+  currentVersion?: string;
+  bundleVersion?: string;
   availableVersion?: string;
   layer?: string;
   downloadedBytes?: number;
+  fullArchiveBytes?: number;
+  checkedAt?: string;
   message?: string;
 }
 
 const POLL_INTERVAL_MS = 60_000;
 const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+
+function safeVersion(v: unknown): string {
+  return typeof v === "string" && VERSION_RE.test(v) ? v : "";
+}
+
+export async function fetchUpdateStatus(): Promise<UpdateStatusPayload | null> {
+  if (typeof fetch !== "function") return null;
+  try {
+    const res = await fetch("/update-status.json", { cache: "no-store" });
+    if (!res.ok) return null;
+    const parsed = (await res.json()) as UpdateStatusPayload;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function describeUpdateStatus(
+  payload: UpdateStatusPayload | null,
+  chromiumVersion?: string,
+): {
+  title: string;
+  detail: string;
+  tone: "ready" | "info" | "warn";
+} {
+  const curVer = safeVersion(payload?.currentVersion) || safeVersion(payload?.bundleVersion);
+  const versionLabel = curVer ? `Zan ${curVer}` : "Zan";
+  const engineSuffix = chromiumVersion ? ` · Chromium ${chromiumVersion}` : "";
+
+  if (!payload || typeof payload.state !== "string") {
+    return {
+      title: `${versionLabel} — updater idle`,
+      detail: `Checks automatically on launch${engineSuffix}`,
+      tone: "info",
+    };
+  }
+
+  const availVer = safeVersion(payload.availableVersion);
+  if (payload.state === "staged_shell" || payload.state === "staged_app") {
+    return {
+      title: availVer ? `Update ${availVer} ready` : "Update ready",
+      detail: "Quit & reopen Zan to apply",
+      tone: "ready",
+    };
+  }
+  if (payload.state === "manifest_expired") {
+    return {
+      title: "Update check expired",
+      detail: "Unable to verify latest release signature",
+      tone: "warn",
+    };
+  }
+  if (payload.state === "up_to_date") {
+    return {
+      title: `${versionLabel} is up to date`,
+      detail: payload.checkedAt ? `Last checked ${payload.checkedAt.replace("T", " ").replace("Z", " UTC")}` : `Up to date${engineSuffix}`,
+      tone: "info",
+    };
+  }
+  if (payload.state === "error") {
+    return {
+      title: "Update check failed",
+      detail: payload.message || "Could not reach update feed",
+      tone: "warn",
+    };
+  }
+  return {
+    title: `${versionLabel}${availVer ? ` → ${availVer}` : ""}`,
+    detail: payload.message || `Status: ${payload.state}${engineSuffix}`,
+    tone: "info",
+  };
+}
 
 export function formatUpdateNotice(payload: UpdateStatusPayload | null): {
   key: string;
@@ -20,10 +96,7 @@ export function formatUpdateNotice(payload: UpdateStatusPayload | null): {
 } | null {
   if (!payload || typeof payload.state !== "string") return null;
   if (payload.state === "staged_shell" || payload.state === "staged_app") {
-    const ver =
-      typeof payload.availableVersion === "string" && VERSION_RE.test(payload.availableVersion)
-        ? payload.availableVersion
-        : "";
+    const ver = safeVersion(payload.availableVersion);
     const kb =
       typeof payload.downloadedBytes === "number" && payload.downloadedBytes > 0
         ? payload.downloadedBytes < 1024 * 1024
@@ -61,14 +134,8 @@ export function UpdateBanner() {
   useEffect(() => {
     let cancelled = false;
     const poll = async () => {
-      try {
-        const res = await fetch("/update-status.json", { cache: "no-store" });
-        if (!res.ok) return;
-        const parsed = (await res.json()) as UpdateStatusPayload;
-        if (!cancelled) setStatus(parsed);
-      } catch {
-        // Standalone dev preview or first launch before updater writes update-status.json.
-      }
+      const parsed = await fetchUpdateStatus();
+      if (!cancelled && parsed) setStatus(parsed);
     };
     void poll();
     const id = window.setInterval(poll, POLL_INTERVAL_MS);

@@ -263,6 +263,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
         ]
       : []),
     { id: "open_zan_settings", title: "Zan settings & shortcuts", subtitle: "Configure keyboard shortcuts & Zan preferences", shortcut: formatShortcutBinding(sc.open_settings, isMac), icon: "settings", keywords: "zan settings shortcuts keybindings preferences" },
+    { id: "check_for_updates", title: "Check for updates", subtitle: "Inspect Zan version & staged update status", shortcut: "", icon: "download", keywords: "update upgrade version release check autoupdate" },
     { id: "open_settings", title: "Chromium settings", subtitle: "Open chrome://settings browser preferences", shortcut: "", icon: "settings", keywords: "chromium browser settings preferences options" },
     { id: "toggle_dark_chrome", title: dark ? "Light appearance" : "Dark appearance", subtitle: "Switch light and dark appearance", shortcut: formatShortcutBinding(sc.toggle_appearance, isMac), icon: dark ? "sun" : "moon", keywords: "dark light mode theme appearance" },
     { id: "reload", title: "Reload page", subtitle: "Load this page again", shortcut: mod(isMac, "R"), icon: "refresh", keywords: "reload refresh page" },

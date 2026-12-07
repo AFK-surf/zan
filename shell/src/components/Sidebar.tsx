@@ -472,14 +472,23 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       }}
     >
       {/* 1. Top Navigation Row (40pt) */}
-      <div className="zan-top-row">
-        {showTrafficLights && (
-          <div className="zan-traffic-lights" aria-hidden="true">
-            <span className="zan-tl red" />
-            <span className="zan-tl yellow" />
-            <span className="zan-tl green" />
-          </div>
-        )}
+      {(() => {
+        const captionLeft = !showTrafficLights
+          ? Math.max(0, Math.round(shell.snapshot?.sidebar.captionInset.left ?? 0))
+          : 0;
+        const insetPad = captionLeft > 0 ? Math.max(0, captionLeft - 8) : 0;
+        return (
+          <div
+            className={`zan-top-row${captionLeft > 0 ? " has-caption-inset" : ""}`}
+            style={insetPad > 0 ? { paddingLeft: insetPad } : undefined}
+          >
+            {showTrafficLights && (
+              <div className="zan-traffic-lights" aria-hidden="true">
+                <span className="zan-tl red" />
+                <span className="zan-tl yellow" />
+                <span className="zan-tl green" />
+              </div>
+            )}
 
         <div className="zan-nav-group">
           {(() => {
@@ -603,7 +612,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             )}
           </div>
         )}
-      </div>
+          </div>
+        );
+      })()}
 
       {/* 1b. Persistent Incognito / Guest session indicator */}
       {(shell.snapshot?.window?.incognito ||

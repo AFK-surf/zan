@@ -239,6 +239,17 @@ input:focus-visible,
   gap: var(--sp-2);
 }
 
+/* Native macOS traffic-light clearance: keep all 6 top-row buttons clear of the
+   ~74pt caption inset without clipping at the 240pt default sidebar width. */
+.zan-top-row.has-caption-inset .zan-frame-icon-btn {
+  width: 25px;
+}
+
+.zan-top-row.has-caption-inset .zan-frame-icon-face {
+  width: 24px;
+  height: 28px;
+}
+
 .zan-traffic-lights {
   display: flex;
   align-items: center;

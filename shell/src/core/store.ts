@@ -39,6 +39,7 @@ import type {
   ZanTab,
   ZanWindowInfo,
 } from "./types";
+import { describeUpdateStatus, fetchUpdateStatus, type UpdateStatusPayload } from "../components/UpdateBanner";
 import { getZanBridge, type ZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
 import {
@@ -1262,6 +1263,8 @@ export function useZanShell() {
     info: ZanSiteSecurityInfo;
   } | null>(null);
   const [windowsList, setWindowsList] = useState<ZanWindowInfo[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusPayload | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const securitySeqRef = useRef(0);
 
   const refreshNativeBookmarks = useCallback(async () => {
@@ -2943,6 +2946,23 @@ export function useZanShell() {
     [hasPipControlsHost, bridge, showToast],
   );
 
+  const checkForUpdates = useCallback(async () => {
+    setCheckingUpdates(true);
+    try {
+      const next = await fetchUpdateStatus();
+      setUpdateStatus(next);
+      const summary = describeUpdateStatus(next, hostInfo?.chromiumVersion);
+      showToast({
+        kind: summary.tone === "ready" ? "success" : summary.tone === "warn" ? "warning" : "info",
+        title: summary.title,
+        subtitle: summary.detail,
+      });
+      return next;
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, [hostInfo?.chromiumVersion, showToast]);
+
   const toggleTabPictureInPicture = useCallback(
     async (tabId?: number) => {
       if (!hasPipControlsHost || typeof bridge.toggleTabPictureInPicture !== "function") return false;
@@ -3046,6 +3066,9 @@ export function useZanShell() {
           break;
         case "install_pwa":
           await installPwa();
+          break;
+        case "check_for_updates":
+          await checkForUpdates();
           break;
         case "toggle_pip":
           if (activeTab) await toggleTabPictureInPicture(activeTab.id);
@@ -3225,6 +3248,9 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
+    updateStatus,
+    checkingUpdates,
+    checkForUpdates,
     setAutoPipMode,
     toggleTabPictureInPicture,
       hasNativePagesHost,
@@ -3238,6 +3264,7 @@ export function useZanShell() {
       swapSplitPanes,
       setHostSplitRatio,
       installPwa,
+      checkForUpdates,
       toggleTabPictureInPicture,
     ],
   );
@@ -3351,6 +3378,9 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
+    updateStatus,
+    checkingUpdates,
+    checkForUpdates,
     setAutoPipMode,
     toggleTabPictureInPicture,
     extensions,
