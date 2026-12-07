@@ -74,6 +74,7 @@ export interface SpaceItem {
   id: string;
   name: string;
   theme: SpaceTheme;
+  sourceArcId?: string;
 }
 
 export interface FolderItem {
@@ -82,6 +83,7 @@ export interface FolderItem {
   name: string;
   color: string;
   collapsed: boolean;
+  sourceArcId?: string;
 }
 
 export interface FavoriteItem {
@@ -89,6 +91,14 @@ export interface FavoriteItem {
   title: string;
   url: string;
   tabId?: number;
+}
+
+export interface SavedPinItem {
+  id: string;
+  title: string;
+  url: string;
+  spaceId: string;
+  folderId: string;
 }
 
 export interface TabMeta {
@@ -240,6 +250,7 @@ export interface PersistedShellData {
   activeSpaceId: string;
   folders: FolderItem[];
   favorites: FavoriteItem[];
+  savedPins?: SavedPinItem[];
   tabMetaByUrl: Record<string, Omit<TabMeta, "favoriteId">>;
   boosts: SiteBoost[];
   bookmarks: BookmarkItem[];

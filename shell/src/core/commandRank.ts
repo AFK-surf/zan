@@ -178,7 +178,17 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const sc = ctx.shortcuts ?? DEFAULT_SHORTCUTS;
   const activeSpace = spaces.find((s) => s.id === activeSpaceId);
   const spaceName = activeSpace?.name || "Space";
-  const todayClearable = tabs.filter((t) => t.spaceId === activeSpaceId && !t.pinned && !t.favoriteId && !t.folderId && !t.active).length;
+  const todayClearable = tabs.filter(
+    (t) =>
+      t.spaceId === activeSpaceId &&
+      !t.pinned &&
+      !t.favoriteId &&
+      !t.folderId &&
+      !t.active &&
+      !t.playingAudio &&
+      !t.inPip &&
+      !t.splitId,
+  ).length;
 
   const list: ActionSpec[] = [
     { id: "new_tab", title: "New tab", subtitle: `Open a blank tab in ${spaceName}`, shortcut: formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.new_tab, isMac), icon: "plus", keywords: "new tab open blank" },

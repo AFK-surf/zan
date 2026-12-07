@@ -2771,7 +2771,7 @@ input:focus-visible,
   gap: 6px;
   padding: 12px 10px;
   border-radius: var(--sp-8);
-  border: 1px dashed var(--sep-strong);
+  border: 1px dashed var(--separator-strong);
   background: var(--row-hover);
   text-align: center;
   transition: border-color 140ms ease, background-color 140ms ease;
@@ -2853,7 +2853,7 @@ input:focus-visible,
   gap: 5px;
   padding: 2px 7px;
   border-radius: 999px;
-  background: var(--surface-elevated);
+  background: var(--tab-active-bg);
   font-size: 11px;
   color: var(--ink);
 }
@@ -2925,7 +2925,7 @@ input:focus-visible,
   height: 22px;
   padding: 0 7px;
   border-radius: 6px;
-  background: var(--tab-hover);
+  background: var(--row-hover);
   border: 1px solid var(--separator);
   font-size: 11px;
   font-weight: 500;
@@ -3068,4 +3068,12 @@ input:focus-visible,
   color: var(--accent-text);
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   flex-shrink: 0;
+}
+
+.zan-row.is-saved-pin {
+  opacity: 0.84;
+}
+
+.zan-row.is-saved-pin:hover {
+  opacity: 1;
 }

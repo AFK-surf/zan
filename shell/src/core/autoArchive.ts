@@ -87,7 +87,7 @@ export function pruneArchivedTabs(
     if (!item || typeof item.url !== "string" || !item.url) continue;
     const ts = typeof item.archivedAt === "number" && Number.isFinite(item.archivedAt) ? item.archivedAt : nowMs;
     if (ts >= cutoff) {
-      out.push(item);
+      out.push(ts === item.archivedAt ? item : { ...item, archivedAt: ts });
       if (out.length >= MAX_ARCHIVED_TABS) break;
     }
   }

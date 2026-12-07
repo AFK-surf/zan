@@ -1926,59 +1926,215 @@ describe("Wave 8A: Today 12h auto-archive, 30d retention & Arc migration importe
     });
 
     const preview = parseArcSidebarJson(sampleArc);
-    expect(preview.favorites.map((f) => f.url)).toEqual(["https://linear.app"]);
+    expect(preview.favorites.map((f) => f.url)).toEqual(["https://linear.app/"]);
     expect(preview.spaces.map((s) => s.name)).toEqual(["Engineering", "Reading"]);
     expect(preview.spaces[0].accentHex).toBe("#3366CC");
     expect(preview.totalFolders).toBe(1);
     expect(preview.totalPinnedTabs).toBe(3);
     expect(preview.totalUnpinnedTabs).toBe(1);
+    expect(preview.skippedNonHttp).toBe(1);
 
     const baseData = defaultPersistedData(true);
-    baseData.tabMetaByUrl["https://react.dev"] = { spaceId: "work", folderId: "" };
+    baseData.tabMetaByUrl["https://react.dev/"] = { spaceId: "work", folderId: "" };
     const first = mergeArcImportIntoShellData(baseData, preview, { nowMs: 1_700_000_000_000 });
     expect(first.spacesAdded).toBe(2);
     expect(first.foldersAdded).toBe(1);
     expect(first.favoritesAdded).toBe(1);
+    expect(first.savedPinsAdded).toBe(3);
     expect(first.bookmarksAdded).toBe(3);
-    expect(first.addedBookmarks.map((b) => b.url)).toEqual([
-      "https://react.dev",
-      "https://github.com/AFK-surf/zan",
-      "https://paulgraham.com",
-    ]);
-    // Existing user tabMetaByUrl assignment is preserved (not clobbered by Arc folder import)
-    expect(first.nextData.tabMetaByUrl["https://react.dev"].spaceId).toBe("work");
-    expect(first.nextData.bookmarks.some((b) => b.url === "https://news.ycombinator.com")).toBe(false);
+    // Existing user tabMetaByUrl is never clobbered or polluted by Arc imports
+    expect(first.nextData.tabMetaByUrl["https://react.dev/"].spaceId).toBe("work");
+    expect(first.nextData.tabMetaByUrl["https://github.com/AFK-surf/zan"]).toBeUndefined();
+    expect(first.nextData.savedPins?.length).toBe(3);
 
-    // Second merge is strictly idempotent (zero duplicates)
-    const second = mergeArcImportIntoShellData(first.nextData, preview, { nowMs: 1_700_000_000_001 });
+    // Second merge is strictly idempotent even if the user renamed an imported Space
+    const renamed: typeof first.nextData = {
+      ...first.nextData,
+      spaces: first.nextData.spaces.map((s) => (s.name === "Engineering" ? { ...s, name: "Eng Renamed" } : s)),
+    };
+    const second = mergeArcImportIntoShellData(renamed, preview, { nowMs: 1_700_000_000_001 });
     expect(second.spacesAdded).toBe(0);
     expect(second.foldersAdded).toBe(0);
     expect(second.favoritesAdded).toBe(0);
+    expect(second.savedPinsAdded).toBe(0);
     expect(second.bookmarksAdded).toBe(0);
     expect(second.skippedDuplicates).toBeGreaterThan(0);
 
-    // Optional includeUnpinned adds the unpinned tab cleanly
+    // Optional includeUnpinned adds the unpinned tab cleanly into savedPins & bookmarks
     const withUnpinned = mergeArcImportIntoShellData(first.nextData, preview, {
       includeUnpinned: true,
       nowMs: 1_700_000_000_002,
     });
-    expect(withUnpinned.bookmarksAdded).toBe(1);
-    expect(withUnpinned.nextData.bookmarks.some((b) => b.url === "https://news.ycombinator.com")).toBe(true);
+    expect(withUnpinned.savedPinsAdded).toBe(1);
+    expect(withUnpinned.nextData.savedPins?.some((p) => p.url === "https://news.ycombinator.com/")).toBe(true);
 
-    // Native skipBookmarks mode imports Spaces/Folders/Favorites without writing invisible local bookmarks
-    const nativeDeferred = mergeArcImportIntoShellData(baseData, preview, {
+    // Native skipBookmarks mode still persists ALL Spaces, Folders, Favorites & savedPins with zero loss
+    const nativeMode = mergeArcImportIntoShellData(baseData, preview, {
       skipBookmarks: true,
       nowMs: 1_700_000_000_003,
     });
-    expect(nativeDeferred.spacesAdded).toBe(2);
-    expect(nativeDeferred.foldersAdded).toBe(1);
-    expect(nativeDeferred.favoritesAdded).toBe(1);
-    expect(nativeDeferred.bookmarksAdded).toBe(0);
-    expect(nativeDeferred.bookmarksDeferred).toBe(3);
-    expect(nativeDeferred.nextData.bookmarks).toEqual([]);
+    expect(nativeMode.spacesAdded).toBe(2);
+    expect(nativeMode.foldersAdded).toBe(1);
+    expect(nativeMode.favoritesAdded).toBe(1);
+    expect(nativeMode.savedPinsAdded).toBe(3);
+    expect(nativeMode.bookmarksAdded).toBe(0);
+    expect(nativeMode.nextData.bookmarks).toEqual([]);
+    expect(nativeMode.nextData.savedPins?.length).toBe(3);
 
     // Invalid JSON rejected cleanly
     expect(() => parseArcSidebarJson("{not json")).toThrow();
+  });
+
+  it("handles adversarial Arc fixtures (Display P3, splitView, nested folders, case-sensitive URLs, empty folders, 15k depth)", () => {
+    // 1. Display P3 extended-range floats, splitView, nested folders, case-sensitive URLs,
+    // leading sentinel in containerIDs, short topApps id, explicit empty folder, non-string titles,
+    // multi-profile same-name Spaces, and 14 Favorites (>12 overflow into savedPins).
+    const favItems: unknown[] = [];
+    const favChildIds: string[] = [];
+    for (let i = 1; i <= 14; i++) {
+      const id = `f-${i}`;
+      favChildIds.push(id);
+      favItems.push(id, { id, parentID: "top1", data: { tab: { savedURL: `https://fav${i}.example.com`, savedTitle: `Fav ${i}` } } });
+    }
+    const adversarial = JSON.stringify({
+      sidebar: {
+        containers: [
+          {
+            topAppsContainerIDs: ["default", "top1"],
+            spaces: [
+              "sp-p3",
+              {
+                id: "sp-p3",
+                title: "Design",
+                containerIDs: ["global", "pinned", "p3-pin", "unpinned", "p3-unpin"],
+                customInfo: {
+                  windowTheme: {
+                    background: {
+                      single: {
+                        _0: {
+                          style: {
+                            color: {
+                              _0: {
+                                blendedSingleColor: { _0: { red: 1.042, green: 0.22, blue: -0.02 } },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              "sp-grad",
+              {
+                id: "sp-grad",
+                title: 12345, // malformed non-string title must not throw
+                newContainerIDs: [{ pinned: {} }, "grad-pin"],
+                customInfo: {
+                  windowTheme: {
+                    background: {
+                      single: {
+                        _0: {
+                          style: {
+                            color: {
+                              _0: {
+                                primaryColors: [{ red: 0.1, green: 0.5, blue: 0.9 }],
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+            items: [
+              "top1",
+              { id: "top1", childrenIds: favChildIds },
+              ...favItems,
+              "p3-pin",
+              { id: "p3-pin", childrenIds: ["sv-1", "fl-root", "fl-empty", "yt-a", "yt-b", "yt-a", "note-1"] },
+              "sv-1",
+              { id: "sv-1", parentID: "p3-pin", childrenIds: ["sv-left", "sv-right"], data: { splitView: {} } },
+              "sv-left",
+              { id: "sv-left", parentID: "sv-1", data: { tab: { savedURL: "https://left.example.com", savedTitle: "Left" } } },
+              "sv-right",
+              { id: "sv-right", parentID: "sv-1", data: { tab: { savedURL: "https://right.example.com", savedTitle: "Right" } } },
+              "fl-root",
+              { id: "fl-root", parentID: "p3-pin", title: "Frontend", childrenIds: ["fl-sub"], data: { list: {} } },
+              "fl-sub",
+              { id: "fl-sub", parentID: "fl-root", title: "React", childrenIds: ["sub-tab"], data: { list: {} } },
+              "sub-tab",
+              { id: "sub-tab", parentID: "fl-sub", data: { tab: { savedURL: "https://react.dev/learn", savedTitle: "Learn" } } },
+              "fl-empty",
+              { id: "fl-empty", parentID: "p3-pin", title: "Empty", childrenIds: [], data: { list: {} } },
+              "orphan-tab",
+              { id: "orphan-tab", parentID: "fl-empty", data: { tab: { savedURL: "https://orphan.example.com", savedTitle: "Orphan" } } },
+              "yt-a",
+              { id: "yt-a", parentID: "p3-pin", data: { tab: { savedURL: "https://youtube.com/watch?v=AbCdEf", savedTitle: "Video A" } } },
+              "yt-b",
+              { id: "yt-b", parentID: "p3-pin", data: { tab: { savedURL: "https://youtube.com/watch?v=abcdef", savedTitle: "Video B" } } },
+              "note-1",
+              { id: "note-1", parentID: "p3-pin", title: "My Note", data: { arcNote: {} } },
+            ],
+          },
+        ],
+      },
+    });
+
+    const parsed = parseArcSidebarJson(adversarial);
+    expect(parsed.favorites.length).toBe(14);
+    expect(parsed.spaces[0].accentHex).toBe("#FF3800"); // Display P3 red clamped cleanly, NOT #013800
+    expect(parsed.spaces[1].accentHex).toBe("#1A80E6"); // primaryColors fallback
+    expect(parsed.spaces[1].name).toBe("Arc Space 2"); // malformed numeric title safely defaulted
+    // SplitView flattened into pinnedTabs; NO fake "Folder" created; duplicate yt-a deduped; both case-sensitive YouTube IDs kept
+    expect(parsed.spaces[0].folders.map((f) => f.name)).toEqual(["Frontend", "Frontend / React", "Empty"]);
+    expect(parsed.spaces[0].folders.find((f) => f.name === "Empty")?.tabs).toEqual([]); // orphan NOT resurrected
+    expect(parsed.spaces[0].pinnedTabs.map((t) => t.url)).toEqual([
+      "https://left.example.com/",
+      "https://right.example.com/",
+      "https://youtube.com/watch?v=AbCdEf",
+      "https://youtube.com/watch?v=abcdef",
+    ]);
+    expect(parsed.skippedNonHttp).toBe(1);
+
+    // Merging preserves all 14 favorites (12 in top grid + 2 overflow in "Arc Favorites" savedPins)
+    const merged = mergeArcImportIntoShellData(defaultPersistedData(true), parsed, {
+      skipBookmarks: true,
+      nowMs: 1_700_000_000_100,
+    });
+    expect(merged.favoritesAdded).toBe(12);
+    expect(merged.nextData.folders.some((f) => f.name === "Arc Favorites")).toBe(true);
+    expect(merged.nextData.savedPins?.some((p) => p.url === "https://fav13.example.com/")).toBe(true);
+    expect(merged.nextData.savedPins?.some((p) => p.url === "https://fav14.example.com/")).toBe(true);
+    expect(merged.nextData.savedPins?.some((p) => p.url === "https://youtube.com/watch?v=AbCdEf")).toBe(true);
+    expect(merged.nextData.savedPins?.some((p) => p.url === "https://youtube.com/watch?v=abcdef")).toBe(true);
+
+    // 2. Deep 15,000-node nested folder chain must NOT throw RangeError (iterative traversal)
+    const deepItems: unknown[] = ["deep-pin", { id: "deep-pin", childrenIds: ["n-0"] }];
+    for (let i = 0; i < 15000; i++) {
+      deepItems.push(`n-${i}`, {
+        id: `n-${i}`,
+        title: `L${i}`,
+        childrenIds: i < 14999 ? [`n-${i + 1}`] : ["leaf"],
+        data: { list: {} },
+      });
+    }
+    deepItems.push("leaf", { id: "leaf", data: { tab: { savedURL: "https://deep.example.com", savedTitle: "Deep" } } });
+    const deepParsed = parseArcSidebarJson(
+      JSON.stringify({
+        sidebar: {
+          containers: [
+            {
+              spaces: ["sp-deep", { id: "sp-deep", title: "Deep", containerIDs: ["pinned", "deep-pin"] }],
+              items: deepItems,
+            },
+          ],
+        },
+      }),
+    );
+    expect(deepParsed.totalPinnedTabs).toBe(1);
   });
 
   it("exposes Import from Arc in Cmd+K action catalog", () => {

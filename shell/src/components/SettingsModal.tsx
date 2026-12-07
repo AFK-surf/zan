@@ -22,6 +22,7 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const ARC_COPY_CMD_MAC = 'pbcopy < ~/Library/Application\\ Support/Arc/StorableSidebar.json';
+const ARC_COPY_CMD_WIN = 'Get-Content (Get-ChildItem "$env:LOCALAPPDATA\\Packages\\TheBrowserCompany.Arc_*\\LocalCache\\Local\\Arc\\StorableSidebar.json" | Select-Object -First 1) -Raw | Set-Clipboard';
 const ARC_PATH_WIN = "%LOCALAPPDATA%\\Packages\\TheBrowserCompany.Arc_*\\LocalCache\\Local\\Arc\\StorableSidebar.json";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: ZanSettingsTab; label: string }> = [
@@ -178,6 +179,7 @@ export function SettingsModal({
       const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : SETTINGS_TABS.length - 1)) % SETTINGS_TABS.length;
       const nextTab = SETTINGS_TABS[nextIdx].id;
       setRecordingId(null);
+      setNotice("");
       setTab(nextTab);
       tabRefs.current[nextTab]?.focus();
     }
@@ -272,6 +274,7 @@ export function SettingsModal({
                 className={`zan-settings-tab${tab === t.id ? " is-active" : ""}`}
                 onClick={() => {
                   setRecordingId(null);
+                  setNotice("");
                   setTab(t.id);
                 }}
                 onKeyDown={handleTabKeyDown}
@@ -613,7 +616,7 @@ export function SettingsModal({
                   <button
                     type="button"
                     className="zan-settings-link-btn"
-                    onClick={() => openChromiumPage(() => void shell.openExactUrl("chrome://password-manager/passwords", true))}
+                    onClick={() => openChromiumPage(() => void shell.bridge.createTab("chrome://password-manager/passwords"))}
                   >
                     <ShellIcon name="lock" size={12} />
                     <span>Passwords</span>
@@ -700,7 +703,7 @@ export function SettingsModal({
                         Choose file…
                       </button>
                     )}
-                    {isMac && (
+                    {isMac ? (
                       <button
                         type="button"
                         className="zan-settings-chip-btn"
@@ -711,6 +714,18 @@ export function SettingsModal({
                         }}
                       >
                         Copy macOS command
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="zan-settings-chip-btn"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(ARC_COPY_CMD_WIN).catch(() => {});
+                          setNotice("Copied PowerShell command — run in PowerShell, then press Ctrl+V below.");
+                          arcTextareaRef.current?.focus();
+                        }}
+                      >
+                        Copy PowerShell command
                       </button>
                     )}
                     <button
@@ -772,7 +787,10 @@ export function SettingsModal({
                       {arcPreview.spaces.length === 1 ? "Space" : "Spaces"} ·{" "}
                       <strong>{arcPreview.favorites.length}</strong> Favorites ·{" "}
                       <strong>{arcPreview.totalFolders}</strong> Folders ·{" "}
-                      <strong>{arcPreview.totalPinnedTabs}</strong> Pinned tabs
+                      <strong>{arcPreview.totalPinnedTabs}</strong> Pinned &amp; folder tabs
+                      {arcPreview.skippedNonHttp > 0
+                        ? ` (${arcPreview.skippedNonHttp} non-web items such as Arc Notes / local files skipped)`
+                        : ""}
                     </div>
                     <div className="zan-arc-space-pills">
                       {arcPreview.spaces.slice(0, 8).map((sp, i) => (
@@ -785,7 +803,7 @@ export function SettingsModal({
                         </span>
                       ))}
                     </div>
-                    {!shell.hasBrowserDataHost && arcPreview.totalUnpinnedTabs > 0 && (
+                    {arcPreview.totalUnpinnedTabs > 0 && (
                       <label className="zan-arc-checkbox">
                         <input
                           type="checkbox"
@@ -793,7 +811,7 @@ export function SettingsModal({
                           onChange={(e) => setArcIncludeUnpinned(e.target.checked)}
                         />
                         <span>
-                          Also import {arcPreview.totalUnpinnedTabs} unpinned Today tabs as bookmarks
+                          Also import {arcPreview.totalUnpinnedTabs} unpinned Today tabs as saved pins
                         </span>
                       </label>
                     )}
@@ -830,14 +848,10 @@ export function SettingsModal({
                   <div className="zan-arc-success" role="status">
                     Imported <strong>{arcResult.spacesAdded}</strong> spaces,{" "}
                     <strong>{arcResult.favoritesAdded}</strong> favorites,{" "}
-                    <strong>{arcResult.foldersAdded}</strong> folders
-                    {arcResult.bookmarksAdded > 0 ? (
-                      <>
-                        , <strong>{arcResult.bookmarksAdded}</strong> bookmarks
-                      </>
-                    ) : null}
-                    {arcResult.bookmarksDeferred > 0
-                      ? ` (${arcResult.bookmarksDeferred} pinned/folder bookmarks will import once native bookmark-folder import ships in the next engine update)`
+                    <strong>{arcResult.foldersAdded}</strong> folders,{" "}
+                    <strong>{arcResult.savedPinsAdded}</strong> pinned &amp; folder tabs
+                    {arcResult.skippedNonHttp > 0
+                      ? ` · ${arcResult.skippedNonHttp} non-web items skipped`
                       : ""}
                     {arcResult.skippedDuplicates > 0
                       ? ` · ${arcResult.skippedDuplicates} duplicates skipped.`

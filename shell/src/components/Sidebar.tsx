@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FolderItem, ShellTab } from "../core/types";
+import type { FolderItem, SavedPinItem, ShellTab } from "../core/types";
+import { canonicalUrlKey } from "../core/arcImport";
 import type { ZanShellStore } from "../core/store";
 import { isPeekableUrl } from "../core/peek";
 import { formatShortcutBinding } from "../core/shortcuts";
@@ -143,7 +144,15 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     [spaceTabs, folderIds],
   );
 
-  const todayClearable = useMemo(() => todayTabs.filter((t) => !t.active).length, [todayTabs]);
+  const spaceSavedPins = useMemo(
+    () => (shell.data.savedPins || []).filter((p) => p.spaceId === activeSpaceId),
+    [shell.data.savedPins, activeSpaceId],
+  );
+
+  const todayClearable = useMemo(
+    () => todayTabs.filter((t) => !t.active && !t.playingAudio && !t.inPip && !t.splitId).length,
+    [todayTabs],
+  );
 
   const scheduleHoverPreview = useCallback(
     (tab: ShellTab | null, y: number) => {
@@ -792,7 +801,10 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               className={`zan-favorites-grid${dropTarget?.kind === "favorites" ? " is-drop-target" : ""}`}
             >
               {shell.data.favorites.map((fav) => {
-                const matchedTab = shell.tabs.find((t) => t.id === fav.tabId || t.url === fav.url);
+                const favKey = canonicalUrlKey(fav.url);
+                const matchedTab = shell.tabs.find(
+                  (t) => t.id === fav.tabId || canonicalUrlKey(t.url) === favKey,
+                );
                 const isActive = Boolean(matchedTab?.active);
                 return (
                   <button
@@ -873,7 +885,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                     </span>
                   </div>
 
-                  {/* Smooth Grid Accordion for folder children */}
+                  {/* Smooth Grid Accordion for folder children (live tabs + persisted saved pins) */}
                   <div className={`zan-folder-accordion${folder.collapsed ? " is-collapsed" : ""}`}>
                     <div className="zan-folder-accordion-inner">
                       {children.map((tab) => (
@@ -895,13 +907,52 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                           onLeave={() => scheduleHoverPreview(null, 0)}
                         />
                       ))}
+                      {spaceSavedPins
+                        .filter(
+                          (pin: SavedPinItem) =>
+                            pin.folderId === folder.id &&
+                            !children.some((t) => canonicalUrlKey(t.url) === canonicalUrlKey(pin.url)),
+                        )
+                        .map((pin: SavedPinItem) => (
+                          <div
+                            key={pin.id}
+                            role="button"
+                            tabIndex={0}
+                            className="zan-row is-indented is-saved-pin"
+                            title={`${pin.title}\n${pin.url}`}
+                            onClick={() => void shell.openSavedPin(pin)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                void shell.openSavedPin(pin);
+                              }
+                            }}
+                          >
+                            <SiteTile url={pin.url} size={16} isNativeHost={shell.isNativeHost} />
+                            <span className="zan-row-title-wrap">
+                              <span className="zan-row-title">{pin.title}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="zan-row-close"
+                              title="Remove saved pin"
+                              aria-label={`Remove ${pin.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                shell.removeSavedPin(pin.id);
+                              }}
+                            >
+                              <ShellIcon name="close" size={12} />
+                            </button>
+                          </div>
+                        ))}
                     </div>
                   </div>
                 </div>
               );
             })}
 
-            {/* Top-level Pinned Tabs */}
+            {/* Top-level Pinned Tabs (live + persisted saved pins) */}
             {pinnedTabs.map((tab) => (
               <TabRow
                 key={tab.id}
@@ -927,6 +978,46 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 onLeave={() => scheduleHoverPreview(null, 0)}
               />
             ))}
+            {spaceSavedPins
+              .filter(
+                (pin: SavedPinItem) =>
+                  (!pin.folderId || !folderIds.has(pin.folderId)) &&
+                  !pinnedTabs.some((t) => canonicalUrlKey(t.url) === canonicalUrlKey(pin.url)) &&
+                  !shell.data.favorites.some((f) => canonicalUrlKey(f.url) === canonicalUrlKey(pin.url)),
+              )
+              .map((pin: SavedPinItem) => (
+                <div
+                  key={pin.id}
+                  role="button"
+                  tabIndex={0}
+                  className="zan-row is-saved-pin"
+                  title={`${pin.title}\n${pin.url}`}
+                  onClick={() => void shell.openSavedPin(pin)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      void shell.openSavedPin(pin);
+                    }
+                  }}
+                >
+                  <SiteTile url={pin.url} size={16} isNativeHost={shell.isNativeHost} />
+                  <span className="zan-row-title-wrap">
+                    <span className="zan-row-title">{pin.title}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="zan-row-close"
+                    title="Remove saved pin"
+                    aria-label={`Remove ${pin.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      shell.removeSavedPin(pin.id);
+                    }}
+                  >
+                    <ShellIcon name="close" size={12} />
+                  </button>
+                </div>
+              ))}
 
             {/* Today Divider (hover reveals Clear button; drop above pins tab) */}
             <div
