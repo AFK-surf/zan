@@ -1,17 +1,17 @@
 {
-  "engineVersion": "0.3.0-m159.0.8154.59",
+  "engineVersion": "0.3.1-m159.0.8154.59",
   "chromiumVersion": "159.0.8154.59",
   "chromiumCommit": "feb46ee808abee961e9321277b70b55697d3f8ad",
   "r2BaseUrl": "https://pub-a8365f3a4c89469281ad9e896e8ba74d.r2.dev",
   "artifacts": {
     "darwin-arm64": {
-      "url": "0.3.0-m159.0.8154.59/zan-host-159.0.8154.59-darwin-arm64.tar.gz",
-      "sha256": "52562eba61db796b3e0db5eafd517dfa4f9fc54eeb712080de6529bfe47913e8",
+      "url": "0.3.1-m159.0.8154.59/zan-host-159.0.8154.59-darwin-arm64.tar.gz",
+      "sha256": "270c664988eb6ab6109a764a17ef5ed880727e543a5d78e8f72f84f0fe288028",
       "symbolsUrl": ""
     },
     "win32-x64": {
-      "url": "0.3.0-m159.0.8154.59/zan-host-159.0.8154.59-win32-x64.zip",
-      "sha256": "b23bd162f6ada7932d74072bcd045470d97cac963fac6b3ba6fc2a146fef88d2",
+      "url": "0.3.1-m159.0.8154.59/zan-host-159.0.8154.59-win32-x64.zip",
+      "sha256": "42d663db66d32589e05d134d4e0a795de4abc010fd16908b272e6ca8c17b2c5d",
       "symbolsUrl": ""
     }
   }
