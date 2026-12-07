@@ -50,7 +50,7 @@ fn ensure_embed_started() -> Unit {
   embed_started.v = true
   host::install()
   ui::embed_start(
-    fn(wid : Int, _kind : String) -> (view::View) -> Unit {
+    fn(wid : Int, kind : String) -> (view::View) -> Unit {
       let store = match stores_by_wid.get(wid) {
         Some(existing) => existing
         None => {
@@ -67,8 +67,14 @@ fn ensure_embed_started() -> Unit {
           created
         }
       }
-      fn(root : view::View) -> Unit {
-        build_sidebar_view(root, store)
+      if kind == "overlay" {
+        fn(root : view::View) -> Unit {
+          build_overlay_view(root, store)
+        }
+      } else {
+        fn(root : view::View) -> Unit {
+          build_sidebar_view(root, store)
+        }
       }
     },
     theme=lg::ui_theme,

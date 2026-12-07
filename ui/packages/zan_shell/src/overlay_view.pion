@@ -1,0 +1,717 @@
+// Native GPU transparent Cmd+K Command Palette & Settings overlay for Zan
+// (`ui/packages/zan_shell/src/overlay_view.pion`).
+// Zero React, zero WebUI, pure Apple Two-Layer content-surface tokens
+// via `lg::surface_in(root)`.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn lower_ascii_byte(b : Byte) -> Byte {
+  let n = b.to_int()
+  if n >= 65 && n <= 90 {
+    (n + 32).to_byte()
+  } else {
+    b
+  }
+}
+
+fn contains_ci(haystack : String, needle : String) -> Bool {
+  if needle == "" {
+    return true
+  }
+  let hb = haystack.to_bytes()
+  let nb = needle.to_bytes()
+  let hlen = hb.length()
+  let nlen = nb.length()
+  if nlen > hlen {
+    return false
+  }
+  let mut i = 0
+  while i <= hlen - nlen {
+    let mut j = 0
+    let mut matched = true
+    while j < nlen {
+      if lower_ascii_byte(hb[i + j]) != lower_ascii_byte(nb[j]) {
+        matched = false
+        break
+      }
+      j = j + 1
+    }
+    if matched {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn trim_ws(s : String) -> String {
+  s.trim()
+}
+
+#derive(Eq)
+enum PaletteEntry {
+  Cmd(String, String)
+  Tab(Int, String, String)
+}
+
+fn palette_entry_key(entry : PaletteEntry) -> String {
+  match entry {
+    Cmd(id, _) => "cmd:\{id}"
+    Tab(tid, _, _) => "tab:\{tid}"
+  }
+}
+
+fn palette_entry_label(entry : PaletteEntry) -> String {
+  match entry {
+    Cmd(_, label) => label
+    Tab(_, title, _) => title
+  }
+}
+
+fn palette_entry_hint(entry : PaletteEntry) -> String {
+  match entry {
+    Cmd(_, _) => "Command"
+    Tab(_, _, url) => url
+  }
+}
+
+fn close_overlay(store : SidebarStore) -> Unit {
+  (store.invoke)("overlayClose", "{}")
+}
+
+fn execute_palette_entry(store : SidebarStore, entry : PaletteEntry) -> Unit {
+  match entry {
+    Cmd(id, _) => {
+      if id == "newTab" {
+        (store.invoke)("createTab", "{}")
+        close_overlay(store)
+      } else if id == "reload" {
+        (store.invoke)("executeCommand", json_obj_str("command", "reload"))
+        close_overlay(store)
+      } else if id == "toggleSidebar" {
+        (store.invoke)("toggleSidebar", "{}")
+        close_overlay(store)
+      } else if id == "settings" {
+        store.overlay_intent.set("settings")
+      }
+    }
+    Tab(tid, _, _) => {
+      (store.invoke)("activateTab", json_obj_int("id", tid))
+      close_overlay(store)
+    }
+  }
+}
+
+fn visible_palette_entries(store : SidebarStore) -> Array[PaletteEntry] {
+  let q = trim_ws(store.overlay_query_field.text())
+  let ov_scope = store.overlay_scope.get()
+  let intent = store.overlay_intent.get()
+  let snap = store.snapshot.get()
+  let out : Array[PaletteEntry] = []
+
+  // Quick browser commands are included in general Command Palette (`command` + `all`).
+  if ov_scope != "tabs" && intent == "command" {
+    let cmds : Array[(String, String)] = [
+      ("newTab", "New Tab"),
+      ("reload", "Reload"),
+      ("toggleSidebar", "Toggle Sidebar"),
+      ("settings", "Settings"),
+    ]
+    for c in cmds {
+      if q == "" || contains_ci(c.1, q) || contains_ci(c.0, q) {
+        out.push(PaletteEntry::Cmd(c.0, c.1))
+      }
+    }
+  }
+
+  let mut tab_count = 0
+  let max_tabs = if ov_scope == "tabs" { 10 } else { 6 }
+  for t in snap.tabs {
+    if tab_count >= max_tabs {
+      break
+    }
+    let title = tab_display_title(t)
+    if q == "" || contains_ci(title, q) || contains_ci(t.url, q) {
+      out.push(PaletteEntry::Tab(t.id, title, t.url))
+      tab_count = tab_count + 1
+    }
+  }
+  out
+}
+
+fn clamped_selected_index(store : SidebarStore, len : Int) -> Int {
+  if len <= 0 {
+    return -1
+  }
+  let idx = store.overlay_selected_index.get()
+  let intent = store.overlay_intent.get()
+  let ov_scope = store.overlay_scope.get()
+  if idx < 0 {
+    if ov_scope != "tabs" && (intent == "navigate" || intent == "newTab") {
+      return -1
+    }
+    return 0
+  }
+  if idx >= len {
+    len - 1
+  } else {
+    idx
+  }
+}
+
+fn submit_overlay_query(store : SidebarStore, raw : String) -> Unit {
+  let q = trim_ws(raw)
+  let intent = store.overlay_intent.get()
+  let ov_scope = store.overlay_scope.get()
+  let entries = visible_palette_entries(store)
+  let idx = clamped_selected_index(store, entries.length())
+
+  // 1. Tab search (`scope == "tabs"`): NEVER send local tab titles to `navigate`!
+  if ov_scope == "tabs" {
+    if idx >= 0 && idx < entries.length() {
+      execute_palette_entry(store, entries[idx])
+    }
+    return
+  }
+
+  // 2. New Tab (`intent == "newTab"`): if the user explicitly highlighted a result
+  // with Arrow keys (`idx >= 0`), execute it; otherwise open a new tab (blank or URL).
+  if intent == "newTab" {
+    if idx >= 0 && idx < entries.length() {
+      execute_palette_entry(store, entries[idx])
+      return
+    }
+    if q == "" {
+      (store.invoke)("createTab", "{}")
+    } else {
+      (store.invoke)("createTab", json_obj_str("url", q))
+    }
+    close_overlay(store)
+    return
+  }
+
+  // 3. Address bar (`intent == "navigate"`): if the user explicitly highlighted a
+  // matching tab with Arrow keys (`idx >= 0`), activate it; otherwise navigate to URL/search.
+  if intent == "navigate" {
+    if idx >= 0 && idx < entries.length() {
+      execute_palette_entry(store, entries[idx])
+      return
+    }
+    if q == "" {
+      close_overlay(store)
+      return
+    }
+    (store.invoke)("navigate", json_obj_str("url", q))
+    close_overlay(store)
+    return
+  }
+
+  // 4. General Command Palette (`intent == "command"`): execute matching command/tab first;
+  // fall back to `navigate` only when query matches no command or open tab.
+  if idx >= 0 && idx < entries.length() {
+    execute_palette_entry(store, entries[idx])
+    return
+  }
+  if q == "" {
+    close_overlay(store)
+    return
+  }
+  (store.invoke)("navigate", json_obj_str("url", q))
+  close_overlay(store)
+}
+
+fn attach_ax_button(v : view::View, label_fn : () -> String, selected_fn? : () -> Bool) -> Unit {
+  match selected_fn {
+    Some(sel_fn) => {
+      let _ = v.says(fn() {
+        Some(
+          view::said(
+            view::Role::Button,
+            label=label_fn(),
+            selected=sel_fn(),
+            actions=[view::Action::Activate],
+          ),
+        )
+      })
+    }
+    None => {
+      let _ = v.says(fn() {
+        Some(
+          view::said(
+            view::Role::Button,
+            label=label_fn(),
+            actions=[view::Action::Activate],
+          ),
+        )
+      })
+    }
+  }
+}
+
+fn build_palette_body(parent : view::View, root : view::View, store : SidebarStore) -> Unit {
+  <ui::Col in={parent} gap={10.0} shown_by=>{store.overlay_intent.get() != "settings"}>
+    <ui::Row height={24.0} align={.Middle} rigid>
+      <ui::Text
+        text_by=>{
+          let ov_scope = store.overlay_scope.get()
+          let intent = store.overlay_intent.get()
+          if ov_scope == "tabs" {
+            "Search Open Tabs"
+          } else if intent == "navigate" {
+            "Go to URL or Search"
+          } else if intent == "newTab" {
+            "Open New Tab"
+          } else {
+            "Command Palette"
+          }
+        }
+        size={13.0}
+        weight={600}
+        color_by=>{lg::surface_in(root).ink}
+      />
+      <ui::Row fill />
+      <ui::Text
+        text="↑↓ Select · ↵ Run · ESC Close"
+        size={11.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_tertiary}
+      />
+    </ui::Row>
+
+    <ui::Col height={64.0} rigid>
+      <lg::TextField
+        field={store.overlay_query_field}
+        placeholder="Search tabs, commands, or enter URL..."
+        label="Command Palette Input"
+        clearable
+        on_submit={fn(text : String) -> Unit { submit_overlay_query(store, text) }}
+      />
+    </ui::Col>
+
+    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
+
+    // Selectable commands + filtered open tabs (keyboard arrows + VoiceOver AXButton)
+    <ui::Col
+      gap={4.0}
+      children={fn(list_box : view::View) -> Unit {
+        let entry_cache : Map[String, signals::Signal[PaletteEntry]] = Map::new()
+        let index_cache : Map[String, signals::Signal[Int]] = Map::new()
+        let entry_keys = fn() -> Array[String] {
+          let entries = visible_palette_entries(store)
+          let keys : Array[String] = []
+          let seen : Map[String, Bool] = Map::new()
+          let mut i = 0
+          while i < entries.length() {
+            let e = entries[i]
+            let k = palette_entry_key(e)
+            keys.push(k)
+            seen[k] = true
+            match entry_cache.get(k) {
+              Some(sig) => sig.set(e)
+              None => {
+                entry_cache[k] = signals::signal(e)
+              }
+            }
+            match index_cache.get(k) {
+              Some(isig) => isig.set(i)
+              None => {
+                index_cache[k] = signals::signal(i)
+              }
+            }
+            i = i + 1
+          }
+          // Evict stale closed-tab entries so long-lived sessions never retain closed titles/URLs.
+          let stale : Array[String] = []
+          for ck in entry_cache.keys() {
+            if !seen.contains(ck) {
+              stale.push(ck)
+            }
+          }
+          for ck in stale {
+            entry_cache.remove(ck)
+            index_cache.remove(ck)
+          }
+          keys
+        }
+        list_box.each(
+          entry_keys,
+          fn(k : String) -> String { k },
+          fn(slot : view::View, key_sig : signals::Signal[String]) -> Unit {
+            let k = key_sig.get()
+            let esig = match entry_cache.get(k) {
+              Some(sig) => sig
+              None => signals::signal(PaletteEntry::Cmd("newTab", "New Tab"))
+            }
+            let isig = match index_cache.get(k) {
+              Some(sig) => sig
+              None => signals::signal(0)
+            }
+            let is_sel = fn() -> Bool {
+              let total = visible_palette_entries(store).length()
+              clamped_selected_index(store, total) == isig.get()
+            }
+            <ui::Row
+              in={slot}
+              height={34.0}
+              radius={8.0}
+              pad_x={10.0}
+              align={.Middle}
+              gap={8.0}
+              rigid
+              bg_by=>{
+                let s = lg::surface_in(root)
+                if is_sel() { s.row_selected } else { 0x00000000L }
+              }
+              on_press=>{ execute_palette_entry(store, esig.get()) }
+              ref_view={fn(v) {
+                attach_ax_button(
+                  v,
+                  fn() { palette_entry_label(esig.get()) },
+                  selected_fn=is_sel,
+                )
+              }}
+            >
+              <ui::Text
+                text_by=>{palette_entry_label(esig.get())}
+                size={13.0}
+                weight={500}
+                color_by=>{lg::surface_in(root).ink}
+              />
+              <ui::Row fill />
+              <ui::Text
+                text_by=>{palette_entry_hint(esig.get())}
+                size={11.0}
+                weight={400}
+                color_by=>{lg::surface_in(root).ink_tertiary}
+              />
+            </ui::Row>
+          },
+        )
+      }}
+    />
+
+    <ui::Row
+      height={28.0}
+      align={.Middle}
+      rigid
+      shown_by=>{store.overlay_scope.get() == "tabs" && visible_palette_entries(store).length() == 0}
+    >
+      <ui::Text
+        text="No matching open tabs"
+        size={12.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_tertiary}
+      />
+    </ui::Row>
+  </ui::Col>
+}
+
+fn build_settings_body(parent : view::View, root : view::View, store : SidebarStore) -> Unit {
+  <ui::Col in={parent} gap={14.0} shown_by=>{store.overlay_intent.get() == "settings"}>
+    <ui::Row height={28.0} align={.Middle} rigid>
+      <ui::Text
+        text="Zan Settings"
+        size={16.0}
+        weight={600}
+        color_by=>{lg::surface_in(root).ink}
+      />
+      <ui::Row fill />
+      <ui::Row
+        height={28.0}
+        radius={8.0}
+        pad_x={10.0}
+        align={.Middle}
+        rigid
+        bg_by=>{lg::surface_in(root).row_selected}
+        on_press=>{ close_overlay(store) }
+        ref_view={fn(v) { attach_ax_button(v, fn() { "Done" }) }}
+      >
+        <ui::Text text="Done" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
+      </ui::Row>
+    </ui::Row>
+
+    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
+
+    // Appearance & Window Chrome
+    <ui::Col gap={8.0} rigid>
+      <ui::Text
+        text="Appearance & Chrome"
+        size={12.0}
+        weight={600}
+        color_by=>{lg::surface_in(root).ink_secondary}
+      />
+      <ui::Row height={36.0} align={.Middle} rigid>
+        <ui::Text
+          text="Top Address Toolbar"
+          size={13.0}
+          weight={500}
+          color_by=>{lg::surface_in(root).ink}
+        />
+        <ui::Row fill />
+        <ui::Row
+          height={30.0}
+          radius={8.0}
+          pad_x={12.0}
+          align={.Middle}
+          rigid
+          bg_by=>{lg::surface_in(root).row_selected}
+          on_press=>{
+            let next = !store.top_toolbar_visible.get()
+            (store.invoke)("setTopToolbarVisible", json_obj_bool("visible", next))
+          }
+          ref_view={fn(v) {
+            attach_ax_button(
+              v,
+              fn() {
+                if store.top_toolbar_visible.get() {
+                  "Top Address Toolbar: Shown"
+                } else {
+                  "Top Address Toolbar: Hidden"
+                }
+              },
+              selected_fn=fn() { store.top_toolbar_visible.get() },
+            )
+          }}
+        >
+          <ui::Text
+            text_by=>{if store.top_toolbar_visible.get() { "Shown" } else { "Hidden" }}
+            size={12.0}
+            weight={600}
+            color_by=>{lg::surface_in(root).ink}
+          />
+        </ui::Row>
+      </ui::Row>
+
+      <ui::Row height={36.0} align={.Middle} gap={8.0} rigid>
+        <ui::Text
+          text="Sidebar Width"
+          size={13.0}
+          weight={500}
+          color_by=>{lg::surface_in(root).ink}
+        />
+        <ui::Row fill />
+        <ui::Row
+          height={30.0}
+          radius={8.0}
+          pad_x={10.0}
+          align={.Middle}
+          rigid
+          bg_by=>{
+            let s = lg::surface_in(root)
+            if store.sidebar_width.get() <= 225 { s.row_selected } else { 0x00000000L }
+          }
+          on_press=>{ (store.invoke)("setSidebarWidth", json_obj_int("width", 220)) }
+          ref_view={fn(v) {
+            attach_ax_button(
+              v,
+              fn() { "Sidebar Width 220px" },
+              selected_fn=fn() { store.sidebar_width.get() <= 225 },
+            )
+          }}
+        >
+          <ui::Text text="220px" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink} />
+        </ui::Row>
+        <ui::Row
+          height={30.0}
+          radius={8.0}
+          pad_x={10.0}
+          align={.Middle}
+          rigid
+          bg_by=>{
+            let s = lg::surface_in(root)
+            let w = store.sidebar_width.get()
+            if w > 225 && w < 265 { s.row_selected } else { 0x00000000L }
+          }
+          on_press=>{ (store.invoke)("setSidebarWidth", json_obj_int("width", 240)) }
+          ref_view={fn(v) {
+            attach_ax_button(
+              v,
+              fn() { "Sidebar Width 240px" },
+              selected_fn=fn() {
+                let w = store.sidebar_width.get()
+                w > 225 && w < 265
+              },
+            )
+          }}
+        >
+          <ui::Text text="240px" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink} />
+        </ui::Row>
+        <ui::Row
+          height={30.0}
+          radius={8.0}
+          pad_x={10.0}
+          align={.Middle}
+          rigid
+          bg_by=>{
+            let s = lg::surface_in(root)
+            if store.sidebar_width.get() >= 265 { s.row_selected } else { 0x00000000L }
+          }
+          on_press=>{ (store.invoke)("setSidebarWidth", json_obj_int("width", 280)) }
+          ref_view={fn(v) {
+            attach_ax_button(
+              v,
+              fn() { "Sidebar Width 280px" },
+              selected_fn=fn() { store.sidebar_width.get() >= 265 },
+            )
+          }}
+        >
+          <ui::Text text="280px" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink} />
+        </ui::Row>
+      </ui::Row>
+    </ui::Col>
+
+    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
+
+    // Active Profile status
+    <ui::Row height={28.0} align={.Middle} rigid>
+      <ui::Text
+        text_by=>{"Active Profile: \{store.active_profile_id.get()}"}
+        size={12.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_secondary}
+      />
+      <ui::Row fill />
+      <ui::Text
+        text="Pion + Invar Native GPU"
+        size={11.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_tertiary}
+      />
+    </ui::Row>
+  </ui::Col>
+}
+
+/// Builds the transparent native GPU overlay (Cmd+K Command Palette & Settings) inside `root`.
+pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
+  root.ground(fn() { 0x00000000L })
+  let ov_scroll = view::Scroll::new()
+
+  // Reset highlighted selection to mode default whenever query text changes.
+  let last_q = signals::ref_new("")
+  root.reacts(
+    fn() -> String { store.overlay_query_field.text() },
+    fn(q : String) -> Unit {
+      if q != last_q.v {
+        last_q.v = q
+        store.overlay_selected_index.set(
+          default_overlay_selected_index(store.overlay_intent.get(), store.overlay_scope.get()),
+        )
+        ov_scroll.put(0.0)
+      }
+    },
+  )
+
+  // Keep the keyboard-selected result row scrolled inside the visible card viewport
+  // (including short 400x320 windows).
+  root.reacts(
+    fn() -> (Int, Double) { (store.overlay_selected_index.get(), ui::window_size_now().1) },
+    fn(pair : (Int, Double)) -> Unit {
+      let idx = pair.0
+      if idx < 0 {
+        ov_scroll.put(0.0)
+        return
+      }
+      let win_h = pair.1
+      let card_h = if win_h - 56.0 > 520.0 {
+        520.0
+      } else if win_h - 56.0 < 160.0 {
+        160.0
+      } else {
+        win_h - 56.0
+      }
+      let vp_h = card_h - 36.0
+      // Palette header + TextField + separator = 119px; each row + gap = 38px.
+      let row_top = 119.0 + idx.to_double() * 38.0
+      let row_bottom = row_top + 34.0
+      let cur = ov_scroll.drawn_now()
+      if row_bottom > cur + vp_h {
+        ov_scroll.put(row_bottom - vp_h + 6.0)
+      } else if row_top < cur {
+        let target = row_top - 6.0
+        ov_scroll.put(if target > 0.0 { target } else { 0.0 })
+      }
+    },
+  )
+
+  let _ = root.on_key(fn(ev : view::Key) -> Bool {
+    if ev.code == ui::key_escape {
+      close_overlay(store)
+      return true
+    }
+    if store.overlay_intent.get() != "settings" {
+      if ev.code == ui::key_code_down {
+        let len = visible_palette_entries(store).length()
+        if len > 0 {
+          let cur = clamped_selected_index(store, len)
+          let next = if cur < 0 {
+            0
+          } else if cur + 1 < len {
+            cur + 1
+          } else {
+            0
+          }
+          store.overlay_selected_index.set(next)
+        }
+        return true
+      }
+      if ev.code == ui::key_code_up {
+        let len = visible_palette_entries(store).length()
+        if len > 0 {
+          let cur = clamped_selected_index(store, len)
+          let next = if cur <= 0 { len - 1 } else { cur - 1 }
+          store.overlay_selected_index.set(next)
+        }
+        return true
+      }
+    }
+    false
+  })
+
+  // Dim scrim uses Invar RRGGBBAA format (`0x00000052L` = ~32% opaque black).
+  <ui::Col
+    in={root}
+    fill
+    align={.Middle}
+    pad_x={16.0}
+    pad_y={28.0}
+    bg={0x00000052L}
+    on_press=>{ close_overlay(store) }
+  >
+    <ui::Col
+      width_by=>{
+        let avail = ui::window_size_now().0 - 32.0
+        if avail > 560.0 {
+          Some(560.0)
+        } else if avail < 260.0 {
+          Some(260.0)
+        } else {
+          Some(avail)
+        }
+      }
+      max_height={520.0}
+      radius={16.0}
+      pad={18.0}
+      gap={10.0}
+      clip
+      bg_by=>{lg::surface_in(root).canvas}
+      on_press=>{ () }
+    >
+      <ui::Scroll
+        scroll={ov_scroll}
+        children={fn(sc : view::View) -> Unit {
+          <ui::Col in={sc} gap={10.0}>
+            <ui::Col
+              children={fn(inner : view::View) -> Unit {
+                build_palette_body(inner, root, store)
+                build_settings_body(inner, root, store)
+              }}
+            />
+          </ui::Col>
+        }}
+      />
+    </ui::Col>
+  </ui::Col>
+}

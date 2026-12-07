@@ -31,3 +31,12 @@ frameworks = [
   "CoreVideo",
   "WebKit",
 ]
+
+[link.windows]
+# Invar's win_app.c embeds `/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup` for
+# standalone EXEs; override to `_DllMainCRTStartup` when linking the cdylib DLL.
+flags = ["-Wl,/ENTRY:_DllMainCRTStartup"]
+
+[link.test.windows]
+# Restore EXE CRT entry point for `pionc test` runner binaries on Windows.
+flags = ["-Wl,/ENTRY:mainCRTStartup"]

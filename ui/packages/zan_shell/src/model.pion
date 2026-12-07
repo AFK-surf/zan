@@ -35,6 +35,25 @@ pub struct FavoriteItem {
 }
 
 #derive(Eq)
+pub struct OverlayState {
+  pub open : Bool
+  pub seq : Int
+  pub intent : String
+  pub ov_scope : String
+  pub initial_query : String
+}
+
+pub fn OverlayState::closed() -> OverlayState {
+  OverlayState::{
+    open: false,
+    seq: 0,
+    intent: "command",
+    ov_scope: "all",
+    initial_query: "",
+  }
+}
+
+#derive(Eq)
 pub struct SidebarSnapshot {
   pub window_id : String
   pub active_profile_id : String
@@ -43,8 +62,11 @@ pub struct SidebarSnapshot {
   pub active_url : String
   pub can_go_back : Bool
   pub can_go_forward : Bool
+  pub top_toolbar_visible : Bool
+  pub sidebar_width : Int
   pub top_inset : Int
   pub leading_inset : Int
+  pub overlay : OverlayState
   pub spaces : Array[SpaceItem]
   pub favorites : Array[FavoriteItem]
   pub tabs : Array[TabItem]
@@ -59,8 +81,11 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     active_url: "",
     can_go_back: false,
     can_go_forward: false,
+    top_toolbar_visible: false,
+    sidebar_width: 240,
     top_inset: 0,
     leading_inset: 0,
+    overlay: OverlayState::closed(),
     spaces: [],
     favorites: [],
     tabs: [],
@@ -174,6 +199,17 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         }
         _ => ()
       }
+      let overlay = match root.get("overlay") {
+        Some(codec::Json::Object(om)) =>
+          OverlayState::{
+            open: json_bool(om, "open", false),
+            seq: json_int(om, "seq", 0),
+            intent: json_str(om, "intent", "command"),
+            ov_scope: json_str(om, "scope", "all"),
+            initial_query: json_str(om, "initialQuery", ""),
+          }
+        _ => OverlayState::closed()
+      }
       SidebarSnapshot::{
         window_id: json_str(root, "windowId", ""),
         active_profile_id: json_str(root, "activeProfileId", ""),
@@ -182,8 +218,11 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         active_url: json_str(root, "activeUrl", ""),
         can_go_back: json_bool(root, "canGoBack", false),
         can_go_forward: json_bool(root, "canGoForward", false),
+        top_toolbar_visible: json_bool(root, "topToolbarVisible", false),
+        sidebar_width: json_int(root, "sidebarWidth", 240),
         top_inset: json_int(root, "topInset", 0),
         leading_inset: json_int(root, "leadingInset", 0),
+        overlay,
         spaces,
         favorites,
         tabs,
@@ -226,6 +265,13 @@ pub fn json_obj_int(key : String, v : Int) -> String {
   codec::Json::object(m).stringify()
 }
 
+/// Encodes a single-bool JSON object `{"<k>": true|false}` safely via `codec::Json`.
+pub fn json_obj_bool(key : String, v : Bool) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set(key, if v { codec::Json::True } else { codec::Json::False })
+  codec::Json::object(m).stringify()
+}
+
 /// Encodes `{"intent": ..., "scope": ...}` for `openCommandOverlay`.
 pub fn json_obj_overlay(intent : String, ov_scope : String) -> String {
   let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
@@ -251,6 +297,15 @@ pub struct SidebarStore {
   pub active_space_id : signals::Signal[String]
   pub can_go_back : signals::Signal[Bool]
   pub can_go_forward : signals::Signal[Bool]
+  pub top_toolbar_visible : signals::Signal[Bool]
+  pub sidebar_width : signals::Signal[Int]
+  pub overlay_open : signals::Signal[Bool]
+  pub overlay_intent : signals::Signal[String]
+  pub overlay_scope : signals::Signal[String]
+  pub overlay_selected_index : signals::Signal[Int]
+  pub last_overlay_seq : signals::Ref[Int]
+  pub overlay_profile_id : signals::Ref[String]
+  pub overlay_query_field : ui::Field
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
   pub unpinned_ids : signals::Signal[Array[Int]]
@@ -283,6 +338,15 @@ pub fn SidebarStore::new(
     active_space_id: signals::signal(""),
     can_go_back: signals::signal(false),
     can_go_forward: signals::signal(false),
+    top_toolbar_visible: signals::signal(false),
+    sidebar_width: signals::signal(240),
+    overlay_open: signals::signal(false),
+    overlay_intent: signals::signal("command"),
+    overlay_scope: signals::signal("all"),
+    overlay_selected_index: signals::signal(0),
+    last_overlay_seq: signals::ref_new(-1),
+    overlay_profile_id: signals::ref_new(""),
+    overlay_query_field: ui::Field::new(),
     tab_count: signals::signal(0),
     pinned_ids: signals::signal([]),
     unpinned_ids: signals::signal([]),
@@ -341,6 +405,14 @@ pub fn SidebarStore::favorite_signal(self : SidebarStore, fid : String) -> signa
       self.favorite_signals[fid] = sig
       sig
     }
+  }
+}
+
+pub fn default_overlay_selected_index(intent : String, ov_scope : String) -> Int {
+  if ov_scope != "tabs" && (intent == "navigate" || intent == "newTab") {
+    -1
+  } else {
+    0
   }
 }
 
@@ -429,6 +501,39 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   self.active_space_id.set(snap.active_space_id)
   self.can_go_back.set(snap.can_go_back)
   self.can_go_forward.set(snap.can_go_forward)
+  self.top_toolbar_visible.set(snap.top_toolbar_visible)
+  if snap.sidebar_width >= 160 {
+    self.sidebar_width.set(snap.sidebar_width)
+  }
+  let was_open = self.overlay_open.get()
+  self.overlay_open.set(snap.overlay.open)
+  if snap.overlay.open && (!was_open || snap.overlay.seq != self.last_overlay_seq.v) {
+    self.last_overlay_seq.v = snap.overlay.seq
+    self.overlay_profile_id.v = snap.active_profile_id
+    self.overlay_intent.set(snap.overlay.intent)
+    self.overlay_scope.set(snap.overlay.ov_scope)
+    self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
+    self.overlay_query_field.set(snap.overlay.initial_query)
+    if snap.overlay.intent != "settings" {
+      self.overlay_query_field.focus()
+      if snap.overlay.initial_query != "" {
+        self.overlay_query_field.set_selection(0, snap.overlay.initial_query.length())
+      }
+    }
+  } else if snap.overlay.open && snap.active_profile_id != self.overlay_profile_id.v {
+    // Active Profile changed while the overlay stayed open: clear the previous
+    // Profile's unsubmitted draft so it can NEVER be submitted into Profile B.
+    self.overlay_profile_id.v = snap.active_profile_id
+    self.overlay_query_field.set("")
+    self.overlay_selected_index.set(
+      default_overlay_selected_index(self.overlay_intent.get(), self.overlay_scope.get()),
+    )
+  } else if !snap.overlay.open {
+    self.overlay_profile_id.v = snap.active_profile_id
+    self.overlay_intent.set(snap.overlay.intent)
+    self.overlay_scope.set(snap.overlay.ov_scope)
+    self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
+  }
   self.tab_count.set(snap.tabs.length())
   self.pinned_ids.set(next_pinned)
   self.unpinned_ids.set(next_unpinned)

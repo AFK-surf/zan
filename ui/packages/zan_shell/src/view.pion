@@ -123,7 +123,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   <ui::Col in={root} fill pad_x={10.0} pad_y={8.0} gap={10.0}>
     // 1. Top traffic-light caption strip + Back / Forward / Reload navigation controls
     <ui::Row height={36.0} align={.Middle} gap={4.0} rigid>
-      <ui::Row fill />
+      <ui::Row fill height={36.0} moves_window />
       <lg::Button
         flat
         ghost
@@ -319,8 +319,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       </ui::Scroll>
     </ui::Col>
 
-    // 7. Quiet footer bar
-    <ui::Row height={28.0} align={.Middle} pad_x={4.0} rigid>
+    // 7. Quiet footer bar + Settings trigger
+    <ui::Row height={32.0} align={.Middle} pad_x={4.0} gap={6.0} rigid>
       <ui::Text
         text_by=>{
           let n = store.tab_count.get()
@@ -340,6 +340,21 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         weight={500}
         color_by=>{lg::surface_in(root).ink_tertiary}
       />
+      <ui::Row
+        height={26.0}
+        radius={7.0}
+        pad_x={7.0}
+        align={.Middle}
+        rigid
+        on_press=>{ (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all")) }
+      >
+        <ui::Text
+          text="⚙"
+          size={13.0}
+          weight={500}
+          color_by=>{lg::surface_in(root).ink_secondary}
+        />
+      </ui::Row>
     </ui::Row>
   </ui::Col>
 }

@@ -67,7 +67,7 @@ jobs:
           else
             echo "shell=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/zan_invar_abi\.h|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view)|\.github/workflows/ci\.yml)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -547,3 +547,156 @@ jobs:
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
+
+  native-ui-win:
+    name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Configure Git LF
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore bootstrapped Windows pionc toolchain
+        id: pion-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .pion/out/pionc_win_s3.exe
+            .pion/out/qbe.exe
+          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Checkout pinned AFK-surf/pion (bootstrap only)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ steps.deps.outputs.pion_rev }}
+          path: .pion
+          persist-credentials: false
+
+      - name: Checkout pinned AFK-surf/pion runtime headers (cached toolchain)
+        if: steps.pion-cache.outputs.cache-hit == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ steps.deps.outputs.pion_rev }}
+          path: .pion-rt
+          sparse-checkout: runtime
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Setup MSYS2 for pion bootstrap
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          cache: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python
+            gzip
+            diffutils
+
+      - name: Bootstrap pinned pionc_win_s3.exe (Windows amd64_win)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -eu
+          OUT_DIR="$PWD/.pion/out"
+          RT_DIR="$PWD/.pion/runtime"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$OUT_DIR"
+          CC=gcc sh .pion/scripts/build-qbe.sh "$OUT_DIR/qbe.exe"
+          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+            -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
+          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+            -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
+          ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/seed.ssa"
+          "$OUT_DIR/qbe.exe" -t amd64_win -o "$TMP_DIR/pionc0.s" "$TMP_DIR/seed.ssa"
+          gcc -Wa,-mbig-obj -c "$TMP_DIR/pionc0.s" -o "$TMP_DIR/pionc0.o"
+          gcc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$TMP_DIR/pionc0.exe"
+          (cd .pion && PION_QBE="$OUT_DIR/qbe.exe" PION_TARGET=amd64_win PION_CACHE_DIR="$TMP_DIR/cas" \
+            "$TMP_DIR/pionc0.exe" build --emit-ssa "$TMP_DIR/s3.ssa" --emit-obj "$TMP_DIR/s3.o" compiler/src/core compiler/src/cli)
+          test -s "$TMP_DIR/s3.o"
+          gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
+          "$OUT_DIR/pionc_win_s3.exe" --version
+
+      - name: Save bootstrapped Windows pionc toolchain
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .pion/out/pionc_win_s3.exe
+            .pion/out/qbe.exe
+          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Checkout pinned Invar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ui/deps
+          git clone --filter=blob:none https://github.com/AFK-surf/invar.git ui/deps/invar
+          git -C ui/deps/invar fetch origin "${{ steps.deps.outputs.invar_rev }}"
+          git -C ui/deps/invar checkout "${{ steps.deps.outputs.invar_rev }}"
+          (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+
+      - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "CC=C:\Program Files\LLVM\bin\clang.exe"
+          set "CXX=C:\Program Files\LLVM\bin\clang++.exe"
+          set "PION_WIN_ABI=msvc"
+          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
+          set "PION_QBE=%CD%\.pion\out\qbe.exe"
+          set "PION_RT_LIB="
+          if not exist "%CD%\.pion\runtime\pion_rt.c" (
+            xcopy /E /I /Y "%CD%\.pion-rt\runtime" "%CD%\.pion\runtime" >nul
+            if errorlevel 1 exit /b 1
+          )
+          set "CPATH=%CD%\.pion\runtime"
+          set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
+          mkdir ui\out 2>nul
+          "%PIONC%" test ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan_invar_shell.dll
+          "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
+          if errorlevel 1 exit /b 1
+          dumpbin /headers ui\out\zan_invar_shell.dll | findstr /I "entry point subsystem characteristics"
+          set "MBUI_NO_DCOMP=1"
+          set "MBUI_ALLOW_OPAQUE_CLEAR="
+          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --expect-clear-fail
+          if errorlevel 1 exit /b 1
+          set "MBUI_NO_DCOMP="
+          set "MBUI_ALLOW_OPAQUE_CLEAR=1"
+          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
+          set "RC=%ERRORLEVEL%"
+          if not "%RC%"=="0" (
+            echo win_embed_smoke failed with RC=%RC%
+            for %%D in ("C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe") do if exist %%D (
+              %%D -g -c "r; .exr -1; kp; q" ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
+            )
+            exit /b %RC%
+          )

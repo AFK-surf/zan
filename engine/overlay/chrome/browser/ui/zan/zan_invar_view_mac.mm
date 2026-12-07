@@ -6,13 +6,36 @@
 
 namespace zan {
 
-void AttachInvarNativeViewPlatform(views::NativeViewHost* host,
+bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view) {
-  if (!host || !native_view) {
-    return;
+  if (!host || !native_view || !host->GetWidget()) {
+    return false;
   }
   NSView* ns_view = (__bridge NSView*)native_view;
   host->Attach(gfx::NativeView(ns_view));
+  return true;
+}
+
+void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
+                                       void* /*native_view*/) {}
+
+void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
+                                   void* /*native_view*/) {
+  if (host) {
+    host->Detach();
+  }
+}
+
+void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
+                                  void* native_view) {
+  if (!native_view) {
+    return;
+  }
+  NSView* box = (__bridge NSView*)native_view;
+  NSView* target = box.subviews.lastObject ?: box;
+  if (target.window) {
+    [target.window makeFirstResponder:target];
+  }
 }
 
 }  // namespace zan

@@ -8,6 +8,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define ZAN_INVAR_EXPORT __declspec(dllexport)
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
+  (void)reserved;
+  if (reason == DLL_PROCESS_ATTACH) {
+    DisableThreadLibraryCalls(hinst);
+  }
+  return TRUE;
+}
+#else
+#define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
+#endif
+
 #define ZAN_MAX_SURFACES 32
 
 typedef struct ZanHostSlot {
@@ -45,7 +60,7 @@ static char* copy_n_cstr(const char* ptr, uint32_t len) {
   return buf;
 }
 
-int32_t zan_invar_init(uint32_t abi_version) {
+ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
   if (abi_version != ZAN_INVAR_ABI_VERSION) {
     return -1;
   }
@@ -53,7 +68,7 @@ int32_t zan_invar_init(uint32_t abi_version) {
   return zan_pion_init();
 }
 
-int32_t zan_invar_attach(const char* surface_kind,
+ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
                          uint32_t kind_len,
                          int32_t clear_bg,
                          const ZanInvarHostVtable* vtable,
@@ -77,7 +92,7 @@ int32_t zan_invar_attach(const char* surface_kind,
   return sid;
 }
 
-void* zan_invar_native_view(int32_t surface_id) {
+ZAN_INVAR_EXPORT void* zan_invar_native_view(int32_t surface_id) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
       !g_hosts[surface_id].active) {
     return NULL;
@@ -85,7 +100,7 @@ void* zan_invar_native_view(int32_t surface_id) {
   return zan_pion_container(surface_id);
 }
 
-void zan_invar_push_snapshot(int32_t surface_id,
+ZAN_INVAR_EXPORT void zan_invar_push_snapshot(int32_t surface_id,
                              const char* json,
                              uint32_t json_len) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
@@ -100,7 +115,7 @@ void zan_invar_push_snapshot(int32_t surface_id,
   free(copy);
 }
 
-void zan_invar_invoke_reply(int32_t surface_id,
+ZAN_INVAR_EXPORT void zan_invar_invoke_reply(int32_t surface_id,
                             uint64_t req_id,
                             int32_t ok,
                             const char* json,
@@ -117,7 +132,7 @@ void zan_invar_invoke_reply(int32_t surface_id,
   free(copy);
 }
 
-void zan_invar_set_insets(int32_t surface_id,
+ZAN_INVAR_EXPORT void zan_invar_set_insets(int32_t surface_id,
                           int32_t top_inset,
                           int32_t leading_inset) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
@@ -127,7 +142,7 @@ void zan_invar_set_insets(int32_t surface_id,
   zan_pion_set_insets(surface_id, top_inset, leading_inset);
 }
 
-void zan_invar_detach(int32_t surface_id) {
+ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES) {
     return;
   }
@@ -137,7 +152,7 @@ void zan_invar_detach(int32_t surface_id) {
   zan_pion_detach(surface_id);
 }
 
-void zan_invar_tick(void) {
+ZAN_INVAR_EXPORT void zan_invar_tick(void) {
   zan_pion_tick();
 }
 
