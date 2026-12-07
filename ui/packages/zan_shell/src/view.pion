@@ -1,0 +1,345 @@
+// Arc / Farview-aligned pure Pion + Invar native GPU sidebar view for Zan.
+// Zero React, zero WebUI, pure Apple Two-Layer content surface
+// semantic tokens via `lg::surface_in(root)` and O(1) fine-grained Signals.
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+// Trailing navigation buttons (Back, Forward, Reload) + right padding + safety margin.
+// The draggable caption region strictly covers ONLY the empty leading strip to their left.
+let nav_cluster_reserved_w : Double = 114.0
+
+fn compute_drag_rect_size(win_w : Double, top_inset : Int) -> (Double, Double) {
+  let effective_w = if win_w > 0.0 { win_w } else { 240.0 }
+  let drag_w = if effective_w > nav_cluster_reserved_w {
+    effective_w - nav_cluster_reserved_w
+  } else {
+    0.0
+  }
+  let inset_h = top_inset.to_double()
+  let drag_h = if inset_h > 36.0 { inset_h } else { 36.0 }
+  (drag_w, drag_h)
+}
+
+fn build_tab_row(
+  parent : view::View,
+  root : view::View,
+  store : SidebarStore,
+  tab_id : Int,
+) -> Unit {
+  let tab_sig = store.tab_signal(tab_id)
+  let active = fn() -> Bool { store.active_tab_id.get() == tab_id }
+  let title_of = fn() -> String { tab_display_title(tab_sig.get()) }
+  let dot_color = fn() -> Int64 {
+    let s = lg::surface_in(root)
+    let t = tab_sig.get()
+    if t.loading {
+      s.accent
+    } else if t.audible && !t.muted {
+      0xFF34C759L
+    } else if active() {
+      s.accent
+    } else {
+      s.ink_tertiary
+    }
+  }
+
+  <ui::Row
+    in={parent}
+    height={38.0}
+    radius={9.0}
+    pad_x={8.0}
+    gap={6.0}
+    align={.Middle}
+    rigid
+    bg_by=>{
+      let s = lg::surface_in(root)
+      if active() { s.row_selected } else { 0x00000000L }
+    }
+  >
+    <ui::Row
+      fill
+      align={.Middle}
+      gap={8.0}
+      on_press=>{ (store.invoke)("activateTab", json_obj_int("id", tab_id)) }
+    >
+      <ui::Row
+        width={6.0}
+        height={6.0}
+        radius={3.0}
+        rigid
+        bg_by=>{dot_color()}
+      />
+      <ui::Text
+        text_by=>{title_of()}
+        size={13.0}
+        weight={500}
+        color_by=>{
+          let s = lg::surface_in(root)
+          if active() { s.ink } else { s.ink_secondary }
+        }
+      />
+    </ui::Row>
+    <lg::Button
+      flat
+      ghost
+      height={28.0}
+      pad_x={8.0}
+      label_by=>{"Close \{title_of()}"}
+      on_press=>{ (store.invoke)("closeTab", json_obj_int("id", tab_id)) }
+    >
+      <ui::Text
+        text="×"
+        size={13.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_tertiary}
+      />
+    </lg::Button>
+  </ui::Row>
+}
+
+/// Builds the full reactive native GPU sidebar inside `root`.
+pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
+  root.ground(fn() { lg::surface_in(root).sidebar })
+
+  // Keep Chromium's draggable region strictly synced to the empty leading top strip,
+  // excluding Back/Forward/Reload controls and updating reactively on sidebar resize.
+  let last_drag_w = signals::ref_new(-1.0)
+  let last_drag_h = signals::ref_new(-1.0)
+  root.reacts(
+    fn() -> (Double, Int) { (ui::window_size_now().0, store.top_inset.get()) },
+    fn(pair : (Double, Int)) -> Unit {
+      let (drag_w, drag_h) = compute_drag_rect_size(pair.0, pair.1)
+      if drag_w != last_drag_w.v || drag_h != last_drag_h.v {
+        last_drag_w.v = drag_w
+        last_drag_h.v = drag_h
+        (store.set_drag_rect)(0.0, 0.0, drag_w, drag_h)
+      }
+    },
+  )
+
+  <ui::Col in={root} fill pad_x={10.0} pad_y={8.0} gap={10.0}>
+    // 1. Top traffic-light caption strip + Back / Forward / Reload navigation controls
+    <ui::Row height={36.0} align={.Middle} gap={4.0} rigid>
+      <ui::Row fill />
+      <lg::Button
+        flat
+        ghost
+        height={28.0}
+        pad_x={7.0}
+        label="Back"
+        disabled_by=>{!store.can_go_back.get()}
+        on_press=>{ (store.invoke)("executeCommand", json_obj_str("command", "back")) }
+      >
+        <ui::Text text="‹" size={16.0} weight={500} color_by=>{lg::surface_in(root).ink} />
+      </lg::Button>
+      <lg::Button
+        flat
+        ghost
+        height={28.0}
+        pad_x={7.0}
+        label="Forward"
+        disabled_by=>{!store.can_go_forward.get()}
+        on_press=>{ (store.invoke)("executeCommand", json_obj_str("command", "forward")) }
+      >
+        <ui::Text text="›" size={16.0} weight={500} color_by=>{lg::surface_in(root).ink} />
+      </lg::Button>
+      <lg::Button
+        flat
+        ghost
+        height={28.0}
+        pad_x={7.0}
+        label="Reload"
+        on_press=>{ (store.invoke)("executeCommand", json_obj_str("command", "reload")) }
+      >
+        <ui::Text text="↻" size={14.0} weight={500} color_by=>{lg::surface_in(root).ink} />
+      </lg::Button>
+    </ui::Row>
+
+    // 2. Interactive URL / Search pill (native macOS Chinese IME + focused Return submit)
+    <ui::Col height={64.0} rigid>
+      <lg::TextField
+        field={store.url_field}
+        placeholder="Search or enter URL"
+        label="Address Bar"
+        clearable
+        on_submit={fn(text : String) -> Unit { store.submit_url_text(text) }}
+      />
+    </ui::Col>
+
+    // 3. Spaces switcher (Profile-backed Route D switcher, shown when spaces exist)
+    <ui::Row
+      height={34.0}
+      align={.Middle}
+      gap={6.0}
+      rigid
+      shown_by=>{store.space_ids.get().length() > 0}
+      children={fn(sp_row : view::View) -> Unit {
+        sp_row.each(
+          fn() -> Array[String] { store.space_ids.get() },
+          fn(sid : String) -> String { "sp-\{sid}" },
+          fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
+            let sid = sid_sig.get()
+            let sp_sig = store.space_signal(sid)
+            let sp_active = fn() -> Bool {
+              let cur_space = store.active_space_id.get()
+              if cur_space != "" {
+                cur_space == sid
+              } else {
+                let sp = sp_sig.get()
+                sp.profile_id != "" && sp.profile_id == store.active_profile_id.get()
+              }
+            }
+            <ui::Row
+              in={slot}
+              height={28.0}
+              radius={8.0}
+              pad_x={10.0}
+              align={.Middle}
+              rigid
+              bg_by=>{
+                let s = lg::surface_in(root)
+                if sp_active() { s.row_selected } else { 0x00000000L }
+              }
+              on_press=>{
+                let sp = sp_sig.get()
+                let target_pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+                (store.invoke)("showProfileInWindow", json_obj_space_switch(target_pid, sp.id))
+              }
+            >
+              <ui::Text
+                text_by=>{sp_sig.get().name}
+                size={12.0}
+                weight={600}
+                color_by=>{
+                  let s = lg::surface_in(root)
+                  if sp_active() { s.ink } else { s.ink_secondary }
+                }
+              />
+            </ui::Row>
+          },
+        )
+      }}
+    />
+
+    // 4. Per-Profile Arc Favorites strip (scoped strictly to the active Profile)
+    <ui::Col
+      gap={6.0}
+      rigid
+      shown_by=>{store.favorite_ids.get().length() > 0}
+      children={fn(fav_col : view::View) -> Unit {
+        fav_col.each(
+          fn() -> Array[String] { store.favorite_ids.get() },
+          fn(fid : String) -> String { "fav-\{fid}" },
+          fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
+            let fid = fid_sig.get()
+            let fav_sig = store.favorite_signal(fid)
+            <ui::Row
+              in={slot}
+              height={32.0}
+              radius={8.0}
+              pad_x={10.0}
+              align={.Middle}
+              rigid
+              bg_by=>{lg::surface_in(root).row_selected}
+              on_press=>{
+                let f = fav_sig.get()
+                if f.url != "" {
+                  (store.invoke)("createTab", json_obj_str("url", f.url))
+                }
+              }
+            >
+              <ui::Text
+                text_by=>{favorite_chip_title(fav_sig.get())}
+                size={12.0}
+                weight={500}
+                color_by=>{lg::surface_in(root).ink}
+              />
+            </ui::Row>
+          },
+        )
+      }}
+    />
+
+    // 5. Primary actions: + New Tab & Command Palette (Cmd+K)
+    <ui::Row gap={6.0} rigid>
+      <lg::Button
+        flat
+        height={32.0}
+        pad_x={10.0}
+        label="New Tab"
+        on_press=>{ (store.invoke)("createTab", "{}") }
+      >
+        <ui::Text text="+ New Tab" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
+      </lg::Button>
+      <lg::Button
+        flat
+        ghost
+        height={32.0}
+        pad_x={10.0}
+        label="Command Palette"
+        on_press=>{ (store.invoke)("openCommandOverlay", json_obj_overlay("command", "all")) }
+      >
+        <ui::Text text="⌘K" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
+      </lg::Button>
+    </ui::Row>
+
+    // 6. Keyed Pinned & Open Tabs list
+    <ui::Col fill>
+      <ui::Scroll>
+        <ui::Col gap={4.0}>
+          <ui::Col
+            gap={2.0}
+            children={fn(pinned_box : view::View) -> Unit {
+              pinned_box.each(
+                fn() -> Array[Int] { store.pinned_ids.get() },
+                fn(tid : Int) -> String { "pin-\{tid}" },
+                fn(slot : view::View, tid_sig : signals::Signal[Int]) -> Unit {
+                  build_tab_row(slot, root, store, tid_sig.get())
+                },
+              )
+            }}
+          />
+          <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
+          <ui::Col
+            gap={2.0}
+            children={fn(today_box : view::View) -> Unit {
+              today_box.each(
+                fn() -> Array[Int] { store.unpinned_ids.get() },
+                fn(tid : Int) -> String { "tab-\{tid}" },
+                fn(slot : view::View, tid_sig : signals::Signal[Int]) -> Unit {
+                  build_tab_row(slot, root, store, tid_sig.get())
+                },
+              )
+            }}
+          />
+        </ui::Col>
+      </ui::Scroll>
+    </ui::Col>
+
+    // 7. Quiet footer bar
+    <ui::Row height={28.0} align={.Middle} pad_x={4.0} rigid>
+      <ui::Text
+        text_by=>{
+          let n = store.tab_count.get()
+          if n == 1 { "1 tab" } else { "\{n} tabs" }
+        }
+        size={11.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_tertiary}
+      />
+      <ui::Row fill />
+      <ui::Text
+        text_by=>{
+          let pid = store.active_profile_id.get()
+          if pid != "" { pid } else { "Zan GPU" }
+        }
+        size={11.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_tertiary}
+      />
+    </ui::Row>
+  </ui::Col>
+}

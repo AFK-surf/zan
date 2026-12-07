@@ -250,6 +250,8 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
     active_profile_ = target_profile;
     SetHostContentVisible(true);
     host_widget->Activate();
+    ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
+        host_, active_profile_);
     return true;
   }
 
@@ -276,6 +278,8 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
       mw->Activate();
     }
   }
+  ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
+      host_, active_profile_);
   return true;
 }
 
@@ -292,6 +296,8 @@ bool ZanWindowGroup::CloseProfileMember(Profile* target_profile) {
     HideMember(member);
     active_profile_ = host_->GetProfile();
     SetHostContentVisible(true);
+    ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
+        host_, active_profile_);
   }
   // Keep `member` tracked in `members_` until `OnBrowserClosed` fires so a
   // `beforeunload` cancellation cannot leave an untracked duplicate Browser.
@@ -354,6 +360,8 @@ void ZanWindowGroup::OnBrowserClosed(BrowserWindowInterface* browser) {
       if (active_profile_ == closing_profile && host_) {
         active_profile_ = host_->GetProfile();
         SetHostContentVisible(true);
+        ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
+            host_, active_profile_);
       }
       break;
     }
@@ -463,6 +471,18 @@ ZanWindowGroup* ZanWindowGroupManager::GetOrCreateGroup(
   ZanWindowGroup* raw = group.get();
   groups_.emplace(host, std::move(group));
   return raw;
+}
+
+base::CallbackListSubscription
+ZanWindowGroupManager::RegisterActiveProfileChangedCallback(
+    ActiveProfileChangedCallbackList::CallbackType callback) {
+  return active_profile_changed_callbacks_.Add(std::move(callback));
+}
+
+void ZanWindowGroupManager::NotifyActiveProfileChanged(
+    BrowserWindowInterface* host,
+    Profile* active_profile) {
+  active_profile_changed_callbacks_.Notify(host, active_profile);
 }
 
 void ZanWindowGroupManager::OnBrowserClosed(BrowserWindowInterface* browser) {

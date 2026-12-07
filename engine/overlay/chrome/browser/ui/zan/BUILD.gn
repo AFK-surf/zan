@@ -39,6 +39,11 @@ source_set("zan") {
     "zan_extensions_bridge.h",
     "zan_host_handler.cc",
     "zan_host_handler.h",
+    "zan_invar_abi.h",
+    "zan_invar_loader.cc",
+    "zan_invar_loader.h",
+    "zan_invar_sidebar.cc",
+    "zan_invar_sidebar.h",
     "zan_overlay_widget.cc",
     "zan_overlay_widget.h",
     "zan_page_bridge.cc",
@@ -145,8 +150,13 @@ source_set("zan") {
     "//url",
   ]
   if (is_mac) {
-    sources += [ "zan_window_group_mac.mm" ]
+    sources += [
+      "zan_invar_view_mac.mm",
+      "zan_window_group_mac.mm",
+    ]
     frameworks = [ "Cocoa.framework" ]
+  } else {
+    sources += [ "zan_invar_view_stub.cc" ]
   }
   if (is_win) {
     sources += [ "zan_window_group_win.cc" ]

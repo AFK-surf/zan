@@ -6,6 +6,7 @@ on:
       - "updater/**"
       - "installer/**"
       - "shell/**"
+      - "ui/**"
       - "engine/scripts/**"
       - "engine/overlay/**"
       - "scripts/release/**"
@@ -16,6 +17,7 @@ on:
       - "updater/**"
       - "installer/**"
       - "shell/**"
+      - "ui/**"
       - "engine/scripts/**"
       - "engine/overlay/**"
       - "scripts/release/**"
@@ -31,6 +33,7 @@ jobs:
       updater: ${{ steps.filter.outputs.updater }}
       installer: ${{ steps.filter.outputs.installer }}
       shell: ${{ steps.filter.outputs.shell }}
+      ui: ${{ steps.filter.outputs.ui }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,6 +46,7 @@ jobs:
             echo "updater=true" >> "$GITHUB_OUTPUT"
             echo "installer=true" >> "$GITHUB_OUTPUT"
             echo "shell=true" >> "$GITHUB_OUTPUT"
+            echo "ui=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"
@@ -62,6 +66,11 @@ jobs:
             echo "shell=true" >> "$GITHUB_OUTPUT"
           else
             echo "shell=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/zan_invar_abi\.h|\.github/workflows/ci\.yml)'; then
+            echo "ui=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ui=false" >> "$GITHUB_OUTPUT"
           fi
 
   updater:
@@ -429,3 +438,68 @@ jobs:
           npm ci
           npm test
           npm run build
+
+  native-ui:
+    name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Pion toolchain cache (macOS arm64)
+        id: pion-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .pion/out/pionc2
+            .pion/out/qbe
+            .pion/out/libpionrt.a
+          key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Bootstrap Pion toolchain (Stage 0 -> Stage 2)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/AFK-surf/pion.git .pion
+          git -C .pion checkout "${{ steps.deps.outputs.pion_rev }}"
+          OUT_DIR="$PWD/.pion/out"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$OUT_DIR"
+          export PION_QBE="$OUT_DIR/qbe"
+          export PION_RT_LIB="$OUT_DIR/libpionrt.a"
+          sh .pion/scripts/build-qbe.sh "$PION_QBE"
+          sh .pion/scripts/build-runtime.sh --out-dir "$OUT_DIR" --cli
+          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/pionc-seed.ssa"
+          "$PION_QBE" -t arm64_apple --obj -o "$TMP_DIR/pionc0.o" "$TMP_DIR/pionc-seed.ssa"
+          cc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$OUT_DIR/pionc0"
+          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pionc0" build -o "$OUT_DIR/pionc1" .pion/compiler/src/core .pion/compiler/src/cli
+          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pionc1" build -o "$OUT_DIR/pionc2" .pion/compiler/src/core .pion/compiler/src/cli
+          rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
+
+      - name: Checkout pinned Invar
+        run: |
+          set -euo pipefail
+          mkdir -p ui/deps
+          git clone --filter=blob:none https://github.com/AFK-surf/invar.git ui/deps/invar
+          git -C ui/deps/invar fetch origin "${{ steps.deps.outputs.invar_rev }}"
+          git -C ui/deps/invar checkout "${{ steps.deps.outputs.invar_rev }}"
+
+      - name: Run Pion+Invar tests, build cdylib, and run AppKit smoke
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+        run: |
+          chmod +x "$PIONC" "$PION_QBE"
+          bash ui/scripts/verify-native-ui.sh

@@ -1,0 +1,103 @@
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+
+#include "base/files/file_path.h"
+#include "base/logging.h"
+#include "build/build_config.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+namespace zan {
+
+namespace {
+
+template <typename Fn>
+bool ResolveSymbol(void* lib, const char* name, Fn* out) {
+#if BUILDFLAG(IS_WIN)
+  void* sym =
+      reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
+#else
+  void* sym = dlsym(lib, name);
+#endif
+  if (!sym) {
+    LOG(ERROR) << "[zan-invar] missing required symbol: " << name;
+    return false;
+  }
+  *out = reinterpret_cast<Fn>(sym);
+  return true;
+}
+
+}  // namespace
+
+ZanInvarLoader::ZanInvarLoader() = default;
+ZanInvarLoader::~ZanInvarLoader() = default;
+
+// static
+ZanInvarLoader* ZanInvarLoader::Get() {
+  static base::NoDestructor<ZanInvarLoader> instance;
+  return instance.get();
+}
+
+bool ZanInvarLoader::EnsureLoaded() {
+  if (attempted_) {
+    return loaded_;
+  }
+  attempted_ = true;
+
+  const base::FilePath lib_path = GetInvarLibraryPath();
+  if (lib_path.empty()) {
+    LOG(ERROR) << "[zan-invar] empty library path";
+    return false;
+  }
+
+#if BUILDFLAG(IS_WIN)
+  HMODULE mod = LoadLibraryW(lib_path.value().c_str());
+  if (!mod) {
+    LOG(ERROR) << "[zan-invar] LoadLibraryW failed for " << lib_path.AsUTF8Unsafe()
+               << " (err=" << GetLastError() << ")";
+    return false;
+  }
+  lib_handle_ = static_cast<void*>(mod);
+#else
+  void* handle = dlopen(lib_path.value().c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    const char* err = dlerror();
+    LOG(ERROR) << "[zan-invar] dlopen failed for " << lib_path.value() << ": "
+               << (err ? err : "unknown error");
+    return false;
+  }
+  lib_handle_ = handle;
+#endif
+
+  const bool symbols_ok =
+      ResolveSymbol(lib_handle_, "zan_invar_init", &init_) &&
+      ResolveSymbol(lib_handle_, "zan_invar_attach", &attach_) &&
+      ResolveSymbol(lib_handle_, "zan_invar_native_view", &native_view_) &&
+      ResolveSymbol(lib_handle_, "zan_invar_push_snapshot", &push_snapshot_) &&
+      ResolveSymbol(lib_handle_, "zan_invar_invoke_reply", &invoke_reply_) &&
+      ResolveSymbol(lib_handle_, "zan_invar_set_insets", &set_insets_) &&
+      ResolveSymbol(lib_handle_, "zan_invar_detach", &detach_) &&
+      ResolveSymbol(lib_handle_, "zan_invar_tick", &tick_);
+  if (!symbols_ok) {
+    // Intentionally never dlclose/FreeLibrary.
+    return false;
+  }
+
+  const int32_t init_rc = init_(ZAN_INVAR_ABI_VERSION);
+  if (init_rc <= 0) {
+    LOG(ERROR) << "[zan-invar] zan_invar_init failed with rc=" << init_rc
+               << " (expected ABI v" << ZAN_INVAR_ABI_VERSION << ")";
+    return false;
+  }
+
+  loaded_ = true;
+  LOG(INFO) << "[zan-invar] loaded native GPU shell from "
+            << lib_path.AsUTF8Unsafe();
+  return true;
+}
+
+}  // namespace zan

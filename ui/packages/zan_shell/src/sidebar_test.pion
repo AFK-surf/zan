@@ -1,0 +1,184 @@
+// Deterministic headless ui::Tester + lg::assert_apple_ui tests for Zan's
+// native GPU sidebar (`ui/packages/zan_shell`):
+// - JSON snapshot parsing (Unicode/CJK titles, Spaces, per-Profile Favorites, tabs)
+// - Multi-surface isolation (3 independent windows)
+// - Real key_enter submission (focused submits once; unfocused submits zero!)
+// - Draft preservation across unchanged snapshots while focused
+// - Dynamic drag rect excluding Back/Forward/Reload and updating on width resize
+// - Tab switch, Space switch, Favorite launch, + New Tab, Close Tab, Back/Reload, Cmd+K
+// - Light & Dark Apple UI layout/contrast assertions at 240x800
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn sample_snapshot_json() -> String {
+  "{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":102,\"activeUrl\":\"https://example.com/docs\",\"canGoBack\":true,\"canGoForward\":false,\"topInset\":38,\"leadingInset\":72,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-pers\",\"name\":\"Personal\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"fav-2\",\"title\":\"Mail\",\"url\":\"https://mail.example.com\"}],\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true,\"loading\":false,\"audible\":false,\"muted\":false},{\"id\":102,\"title\":\"Example Docs · 文档\",\"url\":\"https://example.com/docs\",\"pinned\":false,\"loading\":false,\"audible\":true,\"muted\":false},{\"id\":103,\"title\":\"\",\"url\":\"https://news.example.com\",\"pinned\":false,\"loading\":true,\"audible\":false,\"muted\":false}]}"
+}
+
+test "parse_snapshot_json decodes spaces, per-profile favorites, tabs, CJK title, and fallbacks" {
+  let snap = parse_snapshot_json(sample_snapshot_json())
+  debug_assert(snap.window_id == "win-1", "window_id")
+  debug_assert(snap.active_profile_id == "Default", "active_profile_id")
+  debug_assert(snap.active_space_id == "sp-work", "active_space_id")
+  debug_assert(snap.active_tab_id == 102, "active_tab_id")
+  debug_assert(snap.active_url == "https://example.com/docs", "active_url")
+  debug_assert(snap.can_go_back, "can_go_back")
+  debug_assert(!snap.can_go_forward, "!can_go_forward")
+  debug_assert(snap.top_inset == 38, "top_inset")
+  debug_assert(snap.spaces.length() == 2, "spaces.length")
+  debug_assert(snap.favorites.length() == 2, "favorites.length")
+  debug_assert(snap.tabs.length() == 3, "tabs.length")
+  debug_assert(tab_display_title(snap.tabs[0]) == "Pinned Mail", "tab 0 title")
+  debug_assert(tab_display_title(snap.tabs[1]) == "Example Docs · 文档", "tab 1 CJK title")
+  debug_assert(tab_display_title(snap.tabs[2]) == "https://news.example.com", "tab 2 fallback url")
+}
+
+test "multi-window SidebarStore instances stay strictly isolated with O(1) tab lookup" {
+  let calls : Array[String] = []
+  let s1 = SidebarStore::new(1, fn(m, p) { calls.push("w1:\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let s2 = SidebarStore::new(2, fn(m, p) { calls.push("w2:\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let s3 = SidebarStore::new(3, fn(m, p) { calls.push("w3:\{m}:\{p}") }, fn(_, _, _, _) { () })
+  s1.apply_snapshot(parse_snapshot_json("{\"windowId\":\"1\",\"activeProfileId\":\"Default\",\"activeTabId\":10,\"activeUrl\":\"https://a.test\",\"tabs\":[{\"id\":10,\"title\":\"Alpha\",\"url\":\"https://a.test\"}]}"))
+  s2.apply_snapshot(parse_snapshot_json("{\"windowId\":\"2\",\"activeProfileId\":\"Profile 1\",\"activeTabId\":20,\"activeUrl\":\"https://b.test\",\"tabs\":[{\"id\":20,\"title\":\"Beta\",\"url\":\"https://b.test\"}]}"))
+  s3.apply_snapshot(parse_snapshot_json("{\"windowId\":\"3\",\"activeProfileId\":\"Profile 2\",\"activeTabId\":30,\"activeUrl\":\"https://c.test\",\"tabs\":[{\"id\":30,\"title\":\"Gamma\",\"url\":\"https://c.test\"}]}"))
+  debug_assert(s1.snapshot.get().active_tab_id == 10, "s1 active")
+  debug_assert(s2.snapshot.get().active_tab_id == 20, "s2 active")
+  debug_assert(s3.snapshot.get().active_tab_id == 30, "s3 active")
+  debug_assert(s1.url_field.text() == "https://a.test", "s1 url")
+  debug_assert(s2.url_field.text() == "https://b.test", "s2 url")
+  debug_assert(s3.url_field.text() == "https://c.test", "s3 url")
+  debug_assert(s1.tab_by_id(10) != None, "s1 tab map hit")
+  debug_assert(s1.tab_by_id(20) == None, "s1 tab map isolated")
+}
+
+test "drag rect excludes trailing nav controls and tracks sidebar width dynamically" {
+  let (w240, h38) = compute_drag_rect_size(240.0, 38)
+  debug_assert(w240 > 0.0 && w240 < 140.0, "240px drag width excludes Reload at x=210")
+  debug_assert(h38 == 38.0, "drag height follows top inset")
+  let (w320, _) = compute_drag_rect_size(320.0, 38)
+  debug_assert(w320 > w240 + 70.0, "drag width grows on wider sidebar")
+}
+
+test "sidebar Light & Dark at 240x800 pass Apple UI gates, Return submit, draft preservation, and Space/Favorite actions" {
+  let calls : Array[String] = []
+  let last_drag_w : signals::Ref[Double] = signals::ref_new(-1.0)
+  let store = SidebarStore::new(
+    1,
+    fn(method : String, params : String) -> Unit {
+      calls.push("\{method}:\{params}")
+    },
+    fn(_x : Double, _y : Double, w : Double, _h : Double) -> Unit {
+      last_drag_w.v = w
+    },
+  )
+  store.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
+
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  debug_assert(last_drag_w.v > 0.0 && last_drag_w.v < 140.0, "reported drag width excludes nav buttons")
+  lg::assert_apple_ui(t, label="zan-sidebar-light")
+
+  // Unfocused Return must NOT fire navigate!
+  let nav_before_unfocused = calls.length()
+  t.key(ui::key_enter)
+  debug_assert(calls.length() == nav_before_unfocused, "unfocused Return must not fire navigate")
+
+  // Switch Space (Profile 1) & open Favorite
+  t.tap_text("Personal")
+  debug_assert(
+    calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-pers\"}"),
+    "space switch dispatches showProfileInWindow",
+  )
+  t.tap_text("Docs")
+  debug_assert(
+    calls.contains("createTab:{\"url\":\"https://docs.example.com\"}"),
+    "favorite click opens tab",
+  )
+
+  // Switch tab
+  t.tap_text("Pinned Mail")
+  debug_assert(calls.contains("activateTab:{\"id\":101}"), "activateTab 101")
+
+  // Create tab & Command Palette
+  t.tap_text("+ New Tab")
+  debug_assert(calls.contains("createTab:{}"), "createTab")
+  t.tap_text("⌘K")
+  debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"command\",\"scope\":\"all\"}"), "openCommandOverlay")
+
+  // Back & Reload
+  t.tap_text("‹")
+  debug_assert(calls.contains("executeCommand:{\"command\":\"back\"}"), "back command")
+  t.tap_text("↻")
+  debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "reload command")
+
+  // Close tab (taps first visible ×)
+  t.tap_text("×")
+  debug_assert(calls.contains("closeTab:{\"id\":101}"), "closeTab 101")
+
+  // Focused address bar Chinese IME draft survives snapshot push AND submits via real key_enter!
+  store.url_field.focus()
+  t.draw()
+  store.url_field.set("你好Zandraft")
+  store.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
+  debug_assert(store.url_field.text() == "你好Zandraft", "snapshot must not wipe focused draft")
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("navigate:{\"url\":\"你好Zandraft\"}"), "focused real Return fires navigate")
+
+  // Dark mode gate
+  t.set_dark(true)
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-sidebar-dark")
+}
+
+test "drafts stay scoped to (profile, tab), legacy spaces default to Default, and closed signals are evicted" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(1, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+
+  // 1. Type draft in Default:11, push same-tab snapshot -> preserved; switch to Profile 2:33 blank -> cleared!
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":11,\"activeUrl\":\"\",\"tabs\":[{\"id\":11,\"title\":\"A\",\"url\":\"\"}]}"))
+  store.url_field.set("你好Zandraft")
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":11,\"activeUrl\":\"\",\"tabs\":[{\"id\":11,\"title\":\"A updated\",\"url\":\"\"}]}"))
+  debug_assert(store.url_field.text() == "你好Zandraft", "same-tab snapshot preserves draft")
+
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Profile 2\",\"activeTabId\":33,\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":33,\"title\":\"Blank\",\"url\":\"about:blank\"}]}"))
+  debug_assert(store.url_field.text() == "", "switching to Profile 2 blank tab clears Default draft")
+
+  // Switching back to Default:11 restores Default:11's own draft!
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":11,\"activeUrl\":\"\",\"tabs\":[{\"id\":11,\"title\":\"A\",\"url\":\"\"}]}"))
+  debug_assert(store.url_field.text() == "你好Zandraft", "returning to Default:11 restores its draft")
+
+  // 2. Legacy space without profileId defaults to "Default" even while activeProfileId is "Profile 1"!
+  let legacy_snap = parse_snapshot_json("{\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"work\",\"spaces\":[{\"id\":\"home\",\"name\":\"Home\"},{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Profile 1\"}],\"tabs\":[]}")
+  debug_assert(legacy_snap.spaces[0].profile_id == "Default", "legacy space without profileId resolves to Default")
+  store.apply_snapshot(legacy_snap)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=800.0, theme=lg::ui_theme)
+  t.draw()
+  t.tap_text("Home")
+  debug_assert(
+    calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"home\"}"),
+    "clicking legacy Home in Profile 1 targets Default",
+  )
+
+  // 3. Cache eviction: opening 25 tabs then closing down to 2 evicts all 23 stale tab signals!
+  let mut big_tabs = "["
+  let mut i = 1
+  while i <= 25 {
+    if i > 1 {
+      big_tabs = "\{big_tabs},"
+    }
+    big_tabs = "\{big_tabs}{\"id\":\{i},\"title\":\"T\{i}\",\"url\":\"https://t\{i}.test\"}"
+    i = i + 1
+  }
+  big_tabs = "\{big_tabs}]"
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.test\",\"tabs\":\{big_tabs}}"))
+  debug_assert(store.tab_signals.length() == 25, "25 live tab signals")
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.test\",\"tabs\":[{\"id\":1,\"title\":\"T1\",\"url\":\"https://t1.test\"},{\"id\":2,\"title\":\"T2\",\"url\":\"https://t2.test\"}]}"))
+  debug_assert(store.tab_signals.length() == 2, "closed tab signals evicted back to baseline 2")
+}

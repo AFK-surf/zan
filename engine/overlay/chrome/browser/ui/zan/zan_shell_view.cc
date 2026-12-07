@@ -8,11 +8,13 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
+#include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/navigation_handle.h"
@@ -25,6 +27,7 @@
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/draggable_region.h"
 #include "ui/gfx/geometry/point.h"
+#include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/resize_area_delegate.h"
 #include "ui/views/controls/webview/web_contents_set_background_color.h"
 #include "url/gurl.h"
@@ -81,6 +84,21 @@ ZanShellView::ZanShellView(
       base::BindRepeating(&ZanShellView::HandleBrowserShortcut,
                           base::Unretained(this)));
 
+  if (IsInvarUiEnabled()) {
+    invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
+    invar_sidebar_ = std::make_unique<ZanInvarSidebar>(
+        this, browser, state_controller, invar_host_, window_id_);
+    if (!invar_sidebar_->Init()) {
+      invar_sidebar_.reset();
+      // Fail open so the user always retains a usable address bar if the
+      // native GPU shell library is unavailable. Retry in AddedToWidget() in
+      // case BrowserView has not registered its toolbar hook yet.
+      needs_fallback_toolbar_ = true;
+      SetTopToolbarVisible(browser_, true);
+    }
+    return;
+  }
+
   content::WebContents* wc = GetWebContents(GURL(kZanShellUrl));
   if (wc) {
     ZanShellWebContentsTag::CreateForWebContents(
@@ -94,6 +112,8 @@ ZanShellView::ZanShellView(
 }
 
 ZanShellView::~ZanShellView() {
+  invar_sidebar_.reset();
+  invar_host_ = nullptr;
   if (shortcut_token_ != 0 && browser_) {
     UnregisterShortcutHandler(browser_, shortcut_token_);
     shortcut_token_ = 0;
@@ -140,6 +160,37 @@ bool ZanShellView::IsPointInDraggableRegion(
     const gfx::Point& point_in_shell_view) const {
   return draggable_region_.contains(point_in_shell_view.x(),
                                     point_in_shell_view.y());
+}
+
+void ZanShellView::SetDraggableRegion(SkRegion region) {
+  draggable_region_ = std::move(region);
+}
+
+void ZanShellView::Layout(PassKey) {
+  LayoutSuperclass<views::WebView>(this);
+  if (invar_host_) {
+    invar_host_->SetBoundsRect(GetContentsBounds());
+  }
+}
+
+void ZanShellView::AddedToWidget() {
+  views::WebView::AddedToWidget();
+  if (invar_sidebar_) {
+    if (!invar_sidebar_->OnAddedToWidget()) {
+      invar_sidebar_.reset();
+      needs_fallback_toolbar_ = true;
+    }
+  }
+  if (needs_fallback_toolbar_) {
+    SetTopToolbarVisible(browser_, true);
+  }
+}
+
+void ZanShellView::RemovedFromWidget() {
+  if (invar_sidebar_) {
+    invar_sidebar_->OnRemovedFromWidget();
+  }
+  views::WebView::RemovedFromWidget();
 }
 
 void ZanShellView::DraggableRegionsChanged(
@@ -196,6 +247,9 @@ void ZanShellView::DidFinishNavigation(
 }
 
 void ZanShellView::SyncInsetsToTag() {
+  if (invar_sidebar_) {
+    invar_sidebar_->SetInsets(top_caption_inset_, leading_caption_inset_);
+  }
   if (content::WebContents* wc = web_contents()) {
     if (auto* tag = ZanShellWebContentsTag::FromWebContents(wc)) {
       tag->SetCaptionInsets(top_caption_inset_, leading_caption_inset_);
@@ -219,7 +273,16 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   }
   if (action == "focus_location") {
     std::string initial;
-    if (TabStripModel* model = browser_->GetTabStripModel()) {
+    BrowserWindowInterface* active_browser = browser_;
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+        if (BrowserWindowInterface* member = group->active_member()) {
+          active_browser = member;
+        }
+      }
+    }
+    if (TabStripModel* model =
+            active_browser ? active_browser->GetTabStripModel() : nullptr) {
       if (content::WebContents* wc = model->GetActiveWebContents()) {
         const GURL& url = wc->GetLastCommittedURL();
         if (url.is_valid() && url.spec() != "about:blank" &&

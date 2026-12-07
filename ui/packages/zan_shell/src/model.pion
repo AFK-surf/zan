@@ -1,0 +1,515 @@
+// Pure fine-grained reactive state model and JSON snapshot decoder for the Zan
+// native GPU sidebar (`ui/packages/zan_shell`).
+// Every browser window owns its own independent `SidebarStore` instance — ZERO
+// shared single-window globals — and per-tab / per-field Signals keep signal
+// fan-out strictly O(1) even with hundreds of open tabs.
+
+import "codec"
+import "collections"
+import "signals"
+import "ui"
+
+#derive(Eq)
+pub struct TabItem {
+  pub id : Int
+  pub title : String
+  pub url : String
+  pub pinned : Bool
+  pub loading : Bool
+  pub audible : Bool
+  pub muted : Bool
+}
+
+#derive(Eq)
+pub struct SpaceItem {
+  pub id : String
+  pub name : String
+  pub profile_id : String
+}
+
+#derive(Eq)
+pub struct FavoriteItem {
+  pub id : String
+  pub title : String
+  pub url : String
+}
+
+#derive(Eq)
+pub struct SidebarSnapshot {
+  pub window_id : String
+  pub active_profile_id : String
+  pub active_space_id : String
+  pub active_tab_id : Int
+  pub active_url : String
+  pub can_go_back : Bool
+  pub can_go_forward : Bool
+  pub top_inset : Int
+  pub leading_inset : Int
+  pub spaces : Array[SpaceItem]
+  pub favorites : Array[FavoriteItem]
+  pub tabs : Array[TabItem]
+}
+
+pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
+  SidebarSnapshot::{
+    window_id: "",
+    active_profile_id: "",
+    active_space_id: "",
+    active_tab_id: -1,
+    active_url: "",
+    can_go_back: false,
+    can_go_forward: false,
+    top_inset: 0,
+    leading_inset: 0,
+    spaces: [],
+    favorites: [],
+    tabs: [],
+  }
+}
+
+pub fn TabItem::empty(id : Int) -> TabItem {
+  TabItem::{
+    id,
+    title: "",
+    url: "",
+    pinned: false,
+    loading: false,
+    audible: false,
+    muted: false,
+  }
+}
+
+fn json_str(m : collections::OrderedMap[String, codec::Json], key : String, fallback : String) -> String {
+  match m.get(key) {
+    Some(codec::Json::String(s)) => s
+    _ => fallback
+  }
+}
+
+fn json_int(m : collections::OrderedMap[String, codec::Json], key : String, fallback : Int) -> Int {
+  match m.get(key) {
+    Some(codec::Json::Number(d, _)) => d.to_int()
+    _ => fallback
+  }
+}
+
+fn json_bool(m : collections::OrderedMap[String, codec::Json], key : String, fallback : Bool) -> Bool {
+  match m.get(key) {
+    Some(codec::Json::True) => true
+    Some(codec::Json::False) => false
+    _ => fallback
+  }
+}
+
+/// Parses a Chromium `ZanInvarSidebar::BuildSnapshot()` JSON payload.
+pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(root)) => {
+      let spaces : Array[SpaceItem] = []
+      match root.get("spaces") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(sm) => {
+                let sid = json_str(sm, "id", "")
+                let sname = json_str(sm, "name", "")
+                let raw_pid = json_str(sm, "profileId", "")
+                let pid = if raw_pid != "" { raw_pid } else { "Default" }
+                if sid != "" || sname != "" {
+                  spaces.push(SpaceItem::{
+                    id: sid,
+                    name: if sname != "" { sname } else { sid },
+                    profile_id: pid,
+                  })
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let favorites : Array[FavoriteItem] = []
+      match root.get("favorites") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(fm) => {
+                let fid = json_str(fm, "id", "")
+                let ftitle = json_str(fm, "title", "")
+                let furl = json_str(fm, "url", "")
+                if furl != "" {
+                  favorites.push(FavoriteItem::{
+                    id: if fid != "" { fid } else { furl },
+                    title: if ftitle != "" { ftitle } else { furl },
+                    url: furl,
+                  })
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let tabs : Array[TabItem] = []
+      match root.get("tabs") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(tm) => {
+                tabs.push(TabItem::{
+                  id: json_int(tm, "id", -1),
+                  title: json_str(tm, "title", ""),
+                  url: json_str(tm, "url", ""),
+                  pinned: json_bool(tm, "pinned", false),
+                  loading: json_bool(tm, "loading", false),
+                  audible: json_bool(tm, "audible", false),
+                  muted: json_bool(tm, "muted", false),
+                })
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      SidebarSnapshot::{
+        window_id: json_str(root, "windowId", ""),
+        active_profile_id: json_str(root, "activeProfileId", ""),
+        active_space_id: json_str(root, "activeSpaceId", ""),
+        active_tab_id: json_int(root, "activeTabId", -1),
+        active_url: json_str(root, "activeUrl", ""),
+        can_go_back: json_bool(root, "canGoBack", false),
+        can_go_forward: json_bool(root, "canGoForward", false),
+        top_inset: json_int(root, "topInset", 0),
+        leading_inset: json_int(root, "leadingInset", 0),
+        spaces,
+        favorites,
+        tabs,
+      }
+    }
+    _ => SidebarSnapshot::empty()
+  }
+}
+
+/// Formats a concise display label for a tab row.
+pub fn tab_display_title(t : TabItem) -> String {
+  if t.title != "" {
+    return t.title
+  }
+  if t.url == "" || t.url == "chrome://newtab/" || t.url == "about:blank" {
+    return "New Tab"
+  }
+  t.url
+}
+
+/// Formats a short single-line chip label for a favorite item.
+pub fn favorite_chip_title(f : FavoriteItem) -> String {
+  if f.title != "" {
+    return f.title
+  }
+  f.url
+}
+
+/// Encodes a single-string JSON object `{"<k>": "<v>"}` safely via `codec::Json`.
+pub fn json_obj_str(key : String, v : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set(key, codec::Json::string(v))
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes a single-int JSON object `{"<k>": <n>}` safely via `codec::Json`.
+pub fn json_obj_int(key : String, v : Int) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set(key, codec::Json::number(v.to_double()))
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"intent": ..., "scope": ...}` for `openCommandOverlay`.
+pub fn json_obj_overlay(intent : String, ov_scope : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("intent", codec::Json::string(intent))
+  m.set("scope", codec::Json::string(ov_scope))
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"id": profile_id, "spaceId": space_id}` for `showProfileInWindow`.
+pub fn json_obj_space_switch(profile_id : String, space_id : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::string(profile_id))
+  m.set("spaceId", codec::Json::string(space_id))
+  codec::Json::object(m).stringify()
+}
+
+/// Per-surface fine-grained reactive sidebar state (one instance per Chromium window).
+pub struct SidebarStore {
+  pub surface_id : Int
+  pub snapshot : signals::Signal[SidebarSnapshot]
+  pub active_tab_id : signals::Signal[Int]
+  pub active_profile_id : signals::Signal[String]
+  pub active_space_id : signals::Signal[String]
+  pub can_go_back : signals::Signal[Bool]
+  pub can_go_forward : signals::Signal[Bool]
+  pub tab_count : signals::Signal[Int]
+  pub pinned_ids : signals::Signal[Array[Int]]
+  pub unpinned_ids : signals::Signal[Array[Int]]
+  pub space_ids : signals::Signal[Array[String]]
+  pub favorite_ids : signals::Signal[Array[String]]
+  pub tabs_by_id : signals::Ref[Map[Int, TabItem]]
+  pub tab_signals : Map[Int, signals::Signal[TabItem]]
+  pub space_signals : Map[String, signals::Signal[SpaceItem]]
+  pub favorite_signals : Map[String, signals::Signal[FavoriteItem]]
+  pub drafts_by_target : Map[String, String]
+  pub current_target_key : signals::Ref[String]
+  pub top_inset : signals::Signal[Int]
+  pub leading_inset : signals::Signal[Int]
+  pub last_synced_url : signals::Ref[String]
+  pub url_field : ui::Field
+  pub invoke : (String, String) -> Unit
+  pub set_drag_rect : (Double, Double, Double, Double) -> Unit
+}
+
+pub fn SidebarStore::new(
+  surface_id : Int,
+  invoke : (String, String) -> Unit,
+  set_drag_rect : (Double, Double, Double, Double) -> Unit,
+) -> SidebarStore {
+  SidebarStore::{
+    surface_id,
+    snapshot: signals::signal(SidebarSnapshot::empty()),
+    active_tab_id: signals::signal(-1),
+    active_profile_id: signals::signal(""),
+    active_space_id: signals::signal(""),
+    can_go_back: signals::signal(false),
+    can_go_forward: signals::signal(false),
+    tab_count: signals::signal(0),
+    pinned_ids: signals::signal([]),
+    unpinned_ids: signals::signal([]),
+    space_ids: signals::signal([]),
+    favorite_ids: signals::signal([]),
+    tabs_by_id: signals::ref_new(Map::new()),
+    tab_signals: Map::new(),
+    space_signals: Map::new(),
+    favorite_signals: Map::new(),
+    drafts_by_target: Map::new(),
+    current_target_key: signals::ref_new(""),
+    top_inset: signals::signal(0),
+    leading_inset: signals::signal(0),
+    last_synced_url: signals::ref_new(""),
+    url_field: ui::Field::new(),
+    invoke,
+    set_drag_rect,
+  }
+}
+
+pub fn SidebarStore::tab_by_id(self : SidebarStore, tab_id : Int) -> Option[TabItem] {
+  self.tabs_by_id.v.get(tab_id)
+}
+
+pub fn SidebarStore::tab_signal(self : SidebarStore, tab_id : Int) -> signals::Signal[TabItem] {
+  match self.tab_signals.get(tab_id) {
+    Some(sig) => sig
+    None => {
+      let initial = match self.tabs_by_id.v.get(tab_id) {
+        Some(t) => t
+        None => TabItem::empty(tab_id)
+      }
+      let sig = signals::signal(initial)
+      self.tab_signals[tab_id] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::space_signal(self : SidebarStore, sid : String) -> signals::Signal[SpaceItem] {
+  match self.space_signals.get(sid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "" })
+      self.space_signals[sid] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::favorite_signal(self : SidebarStore, fid : String) -> signals::Signal[FavoriteItem] {
+  match self.favorite_signals.get(fid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(FavoriteItem::{ id: fid, title: "Favorite", url: "" })
+      self.favorite_signals[fid] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  let index : Map[Int, TabItem] = Map::new()
+  let next_pinned : Array[Int] = []
+  let next_unpinned : Array[Int] = []
+  for t in snap.tabs {
+    index[t.id] = t
+    if t.pinned {
+      next_pinned.push(t.id)
+    } else {
+      next_unpinned.push(t.id)
+    }
+    match self.tab_signals.get(t.id) {
+      Some(sig) => sig.set(t)
+      None => {
+        self.tab_signals[t.id] = signals::signal(t)
+      }
+    }
+  }
+  self.tabs_by_id.v = index
+  // Evict closed tabs from fine-grained signal cache so long-lived windows stay O(live tabs).
+  let stale_tabs : Array[Int] = []
+  for tid in self.tab_signals.keys() {
+    if !index.contains(tid) {
+      stale_tabs.push(tid)
+    }
+  }
+  for tid in stale_tabs {
+    self.tab_signals.remove(tid)
+  }
+
+  let next_spaces : Array[String] = []
+  let seen_spaces : Map[String, Bool] = Map::new()
+  for sp in snap.spaces {
+    next_spaces.push(sp.id)
+    seen_spaces[sp.id] = true
+    match self.space_signals.get(sp.id) {
+      Some(sig) => sig.set(sp)
+      None => {
+        self.space_signals[sp.id] = signals::signal(sp)
+      }
+    }
+  }
+  let stale_spaces : Array[String] = []
+  for sid in self.space_signals.keys() {
+    if !seen_spaces.contains(sid) {
+      stale_spaces.push(sid)
+    }
+  }
+  for sid in stale_spaces {
+    self.space_signals.remove(sid)
+  }
+
+  let next_favs : Array[String] = []
+  let seen_favs : Map[String, Bool] = Map::new()
+  let mut fav_count = 0
+  for fav in snap.favorites {
+    if fav_count >= 8 {
+      break
+    }
+    next_favs.push(fav.id)
+    seen_favs[fav.id] = true
+    fav_count = fav_count + 1
+    match self.favorite_signals.get(fav.id) {
+      Some(sig) => sig.set(fav)
+      None => {
+        self.favorite_signals[fav.id] = signals::signal(fav)
+      }
+    }
+  }
+  let stale_favs : Array[String] = []
+  for fid in self.favorite_signals.keys() {
+    if !seen_favs.contains(fid) {
+      stale_favs.push(fid)
+    }
+  }
+  for fid in stale_favs {
+    self.favorite_signals.remove(fid)
+  }
+
+  self.snapshot.set(snap)
+  self.active_tab_id.set(snap.active_tab_id)
+  self.active_profile_id.set(snap.active_profile_id)
+  self.active_space_id.set(snap.active_space_id)
+  self.can_go_back.set(snap.can_go_back)
+  self.can_go_forward.set(snap.can_go_forward)
+  self.tab_count.set(snap.tabs.length())
+  self.pinned_ids.set(next_pinned)
+  self.unpinned_ids.set(next_unpinned)
+  self.space_ids.set(next_spaces)
+  self.favorite_ids.set(next_favs)
+
+  if snap.top_inset > 0 {
+    self.top_inset.set(snap.top_inset)
+  }
+  if snap.leading_inset > 0 {
+    self.leading_inset.set(snap.leading_inset)
+  }
+  let shown = if snap.active_url == "chrome://newtab/" || snap.active_url == "about:blank" {
+    ""
+  } else {
+    snap.active_url
+  }
+  let next_target = "\{snap.active_profile_id}:\{snap.active_tab_id}"
+  if next_target != self.current_target_key.v {
+    // Save any unsubmitted draft under the previous (profile, tab) before switching,
+    // so switching Profiles/tabs NEVER leaks an old draft into the new target.
+    let prev_target = self.current_target_key.v
+    if prev_target != "" {
+      let cur_text = self.url_field.text()
+      if cur_text != self.last_synced_url.v {
+        self.drafts_by_target[prev_target] = cur_text
+      } else {
+        self.drafts_by_target.remove(prev_target)
+      }
+    }
+    self.current_target_key.v = next_target
+    self.last_synced_url.v = shown
+    let next_text = match self.drafts_by_target.get(next_target) {
+      Some(saved) => saved
+      None => shown
+    }
+    if self.url_field.text() != next_text {
+      self.url_field.set(next_text)
+    }
+  } else if !self.url_field.focused() && shown != self.last_synced_url.v {
+    // Same (profile, tab): preserve focused draft; sync only when URL actually changed.
+    self.last_synced_url.v = shown
+    if self.url_field.text() != shown {
+      self.url_field.set(shown)
+    }
+  }
+  // Evict closed tabs' drafts for the active Profile so drafts_by_target stays bounded.
+  let prefix = "\{snap.active_profile_id}:"
+  let stale_drafts : Array[String] = []
+  for dk in self.drafts_by_target.keys() {
+    if dk != next_target && dk.starts_with(prefix) {
+      let mut alive = false
+      for t in snap.tabs {
+        if dk == "\{prefix}\{t.id}" {
+          alive = true
+          break
+        }
+      }
+      if !alive {
+        stale_drafts.push(dk)
+      }
+    }
+  }
+  for dk in stale_drafts {
+    self.drafts_by_target.remove(dk)
+  }
+}
+
+pub fn SidebarStore::apply_insets(self : SidebarStore, top : Int, leading : Int) -> Unit {
+  self.top_inset.set(top)
+  self.leading_inset.set(leading)
+}
+
+pub fn SidebarStore::submit_url_text(self : SidebarStore, raw : String) -> Unit {
+  if self.current_target_key.v != "" {
+    self.drafts_by_target.remove(self.current_target_key.v)
+  }
+  self.last_synced_url.v = raw
+  (self.invoke)("navigate", json_obj_str("url", raw))
+}
+
+pub fn SidebarStore::submit_url(self : SidebarStore) -> Unit {
+  self.submit_url_text(self.url_field.text())
+}

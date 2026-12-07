@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+PIONC="${PIONC:-pionc}"
+
+# 1. Verify zero Glass::liquid anywhere in Zan native UI packages (macOS/Windows Apple Two-Layer rule).
+if grep -rn "Glass::liquid" "$ROOT/ui/packages"; then
+  echo "ERROR: Glass::liquid found in ui/packages (forbidden on sidebar/content surfaces)" >&2
+  exit 1
+fi
+
+# 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
+(cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
+
+# 3. Build macOS cdylib and run the real AppKit ABI/IME/Return/Draft/DragRect/AX smoke test.
+if [ "$(uname -s)" = "Darwin" ]; then
+  mkdir -p "$ROOT/ui/out"
+  DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
+  (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell)
+  TMP_BIN="$(mktemp -t zan_appkit_smoke)"
+  trap 'rm -f "$TMP_BIN"' EXIT
+  clang -fobjc-arc -O2 -framework Cocoa \
+    -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
+    "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN"
+  "$TMP_BIN" "$DYLIB"
+fi

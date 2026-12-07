@@ -29,11 +29,13 @@ class VerticalTabStripStateController;
 }
 
 namespace views {
+class NativeViewHost;
 class ResizeAreaDelegate;
 }
 
 namespace zan {
 
+class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
 
@@ -72,8 +74,14 @@ class ZanShellView : public views::WebView {
   }
 
   // Returns true if `point_in_shell_view` (in this view's DIP coordinates)
-  // falls inside an `app-region: drag` region reported by the sidebar page.
+  // falls inside an `app-region: drag` region reported by the sidebar surface.
   bool IsPointInDraggableRegion(const gfx::Point& point_in_shell_view) const;
+  void SetDraggableRegion(SkRegion region);
+
+  // views::View:
+  void Layout(PassKey) override;
+  void AddedToWidget() override;
+  void RemovedFromWidget() override;
 
   // content::WebContentsDelegate:
   void DraggableRegionsChanged(
@@ -106,9 +114,13 @@ class ZanShellView : public views::WebView {
   SkRegion draggable_region_;
 
   // `overlay_` holds a raw pointer to `peek_`, so it is declared (and thus
-  // destroyed) after it.
+  // destroyed) after it. `invar_sidebar_` borrows `invar_host_` (a child View),
+  // so it is torn down before `~View()` deletes children.
   std::unique_ptr<ZanPeekWidget> peek_;
   std::unique_ptr<ZanOverlayWidget> overlay_;
+  raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
+  std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
+  bool needs_fallback_toolbar_ = false;
 };
 
 }  // namespace zan
