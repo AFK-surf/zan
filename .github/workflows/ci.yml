@@ -48,11 +48,13 @@ jobs:
         run: |
           node --check engine/scripts/sync-engine.mjs
           node --check engine/scripts/build-engine-delta.mjs
+          node --check engine/scripts/apply-patches.mjs
+          node --check scripts/release/provision-profile-mac.mjs
           node --check scripts/release/package-mac.mjs
           node --check scripts/release/package-win.mjs
           node --check scripts/release/publish-r2-release.mjs
           node --check shell/scripts/dev-watch.mjs
-          node --test engine/scripts/sync-engine.test.mjs
+          node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs scripts/release/provision-profile-mac.test.mjs
 
   shell:
     name: Shell Tests & Build

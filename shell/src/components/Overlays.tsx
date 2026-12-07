@@ -7,7 +7,7 @@ import { ShellIcon, SiteTile } from "./Icons";
 import { SpaceThemeEditor } from "./SpaceThemeEditor";
 import { ExtensionsPopover } from "./Extensions";
 import { SettingsModal } from "./SettingsModal";
-import { formatShortcutBinding } from "../core/shortcuts";
+import { formatShortcutBinding, GLOBAL_BROWSER_SHORTCUTS } from "../core/shortcuts";
 
 function clampPosition(x: number, y: number, w: number, h: number) {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -535,20 +535,21 @@ export function ShellOverlays({
               </div>
               <div className="zan-menu-sep" style={{ margin: 0 }} />
               {[
-                ["Address Bar", formatShortcutBinding(shell.shortcuts.focus_location, isMac) || "Off"],
-                ["Command Bar", formatShortcutBinding(shell.shortcuts.command_palette, isMac) || "Off"],
-                ["New tab", formatShortcutBinding(shell.shortcuts.new_tab, isMac) || "Off"],
+                ["Address Bar", formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.focus_location, isMac)],
+                ["Command Bar", formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.command_palette, isMac)],
+                ["New tab", formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.new_tab, isMac)],
                 ["Close tab", isMac ? "⌘W" : "Ctrl+W"],
                 ["Reopen closed tab", formatShortcutBinding(shell.shortcuts.reopen_tab, isMac) || "Off"],
                 ["Toggle sidebar", formatShortcutBinding(shell.shortcuts.toggle_sidebar, isMac) || "Off"],
                 ["Split view", formatShortcutBinding(shell.shortcuts.toggle_split, isMac) || "Off"],
-                ...(shell.hasPeekHost ? [["Peek preview", isMac ? "⇧⌘P" : "Ctrl+Shift+P"]] : []),
+                ...(shell.hasPeekHost ? [["Peek preview", formatShortcutBinding(shell.shortcuts.toggle_peek, isMac) || "Off"]] : []),
                 ...(shell.hasPeekHost ? [["Peek a link or result", isMac ? "⇧ Click / ⇧↵" : "Shift+Click / Shift+Enter"]] : []),
-                ["Search all tabs", formatShortcutBinding(shell.shortcuts.search_tabs, isMac) || "Off"],
+                ["Search all tabs", formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.search_tabs, isMac)],
                 ["Copy clean URL", formatShortcutBinding(shell.shortcuts.copy_url, isMac) || "Off"],
-                ["Boosts editor", isMac ? "⇧⌘E" : "Ctrl+Shift+E"],
+                ["Boosts editor", formatShortcutBinding(shell.shortcuts.toggle_boosts, isMac) || "Off"],
                 ["Dark / Light mode", formatShortcutBinding(shell.shortcuts.toggle_appearance, isMac) || "Off"],
                 ["Zan settings", formatShortcutBinding(shell.shortcuts.open_settings, isMac) || "Off"],
+                ["Shortcuts help", formatShortcutBinding(shell.shortcuts.show_shortcuts, isMac) || "Off"],
               ].map(([label, keys]) => (
                 <div key={label} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 26 }}>
                   <span style={{ fontSize: 13, color: "var(--ink)" }}>{label}</span>

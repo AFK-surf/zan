@@ -73,6 +73,8 @@ import {
   DEFAULT_SHORTCUTS,
   findShortcutConflict,
   formatShortcutBinding,
+  getReservedShortcutReason,
+  GLOBAL_BROWSER_SHORTCUTS,
   matchesShortcutEvent,
   normalizeShortcutMap,
   shortcutBindingFromKeyEvent,
@@ -1473,7 +1475,7 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(matchesShortcutEvent(cmdS, disabled.toggle_sidebar, true)).toBe(false);
     expect(formatShortcutBinding(disabled.toggle_sidebar, true)).toBe("");
 
-    // Recording & conflict detection.
+    // Recording & conflict detection (including Boosts / Bookmarks Bar / Peek / Shortcuts).
     const captured = shortcutBindingFromKeyEvent(
       { key: "|", code: "Backslash", metaKey: true, ctrlKey: false, shiftKey: true, altKey: false },
       true,
@@ -1481,10 +1483,30 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(captured).toEqual({ key: "\\", shift: true, alt: false });
     expect(findShortcutConflict(DEFAULT_SHORTCUTS, "toggle_sidebar", captured!)).toBe("toggle_split");
     expect(
+      findShortcutConflict(DEFAULT_SHORTCUTS, "toggle_split", { key: "e", shift: true, alt: false }),
+    ).toBe("toggle_boosts");
+    expect(
       shortcutBindingFromKeyEvent(
         { key: "Meta", code: "MetaLeft", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false },
         true,
       ),
     ).toBeNull();
+
+    // Non-QWERTY layouts (e.g. Dvorak Cmd+T has key="t", code="KeyK") must match logical key, not physical KeyK.
+    const dvorakCmdT = { key: "t", code: "KeyK", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false };
+    expect(matchesShortcutEvent(dvorakCmdT, GLOBAL_BROWSER_SHORTCUTS.new_tab, true)).toBe(true);
+    expect(matchesShortcutEvent(dvorakCmdT, GLOBAL_BROWSER_SHORTCUTS.command_palette, true)).toBe(false);
+
+    // macOS Option+Cmd+S produces key="ß", code="KeyS" — must fall back to physical KeyS.
+    const optCmdS = { key: "ß", code: "KeyS", metaKey: true, ctrlKey: false, shiftKey: false, altKey: true };
+    expect(shortcutBindingFromKeyEvent(optCmdS, true)).toEqual({ key: "s", shift: false, alt: true });
+
+    // Reserved OS/editing & browser-managed global chords must be blocked and sanitized.
+    expect(getReservedShortcutReason({ key: "c", shift: false, alt: false }, true)).toContain("Copy");
+    expect(getReservedShortcutReason({ key: "k", shift: false, alt: false }, true)).toContain("Command Bar");
+    expect(getReservedShortcutReason({ key: "1", shift: false, alt: false }, true)).toContain("tab 1");
+    expect(getReservedShortcutReason({ key: "\\", shift: false, alt: false }, true)).toBeNull();
+    const sanitized = normalizeShortcutMap({ copy_url: { key: "c", shift: false, alt: false } });
+    expect(sanitized.copy_url).toEqual(DEFAULT_SHORTCUTS.copy_url);
   });
 });

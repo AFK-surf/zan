@@ -18,6 +18,16 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  binaryHasLauncherTrampoline,
+  buildTouchIdBrowserEntitlements,
+  decodeProvisionProfileCms,
+  EXPECTED_MACOS_BUNDLE_ID,
+  EXPECTED_MACOS_TEAM_ID,
+  getSigningIdentityCertSha256s,
+  LAUNCHER_TRAMPOLINE_MARKER,
+  validateProvisionProfilePlistXml,
+} from "./provision-profile-mac.mjs";
 
 if (process.platform !== "darwin") {
   console.error("package-mac.mjs must run on macOS.");
@@ -51,10 +61,10 @@ const skipBuild = args.includes("--skip-build");
 const skipDmg = args.includes("--skip-dmg");
 const requireSigning = args.includes("--require-signing") || process.env.ZAN_REQUIRE_SIGNING === "1";
 const requireNotarization = args.includes("--require-notarization") || process.env.ZAN_REQUIRE_NOTARIZATION === "1";
+const requireTouchId = args.includes("--require-touchid") || process.env.ZAN_REQUIRE_TOUCHID === "1";
 const provisionProfileArg = readFlag("--provision-profile", process.env.ZAN_MACOS_PROVISION_PROFILE || "");
 const provisionProfilePath = provisionProfileArg ? path.resolve(provisionProfileArg) : "";
-const expectedBundleId = "surf.afk.zan";
-const expectedWebAuthnKeychainGroupSuffix = `${expectedBundleId}.webauthn`;
+const expectedBundleId = EXPECTED_MACOS_BUNDLE_ID;
 
 const signIdentity = process.env.ZAN_MACOS_SIGN_IDENTITY || "-";
 const signKeychain = process.env.ZAN_MACOS_KEYCHAIN || "";
@@ -314,7 +324,12 @@ try {
     fs.chmodSync(updaterOut, 0o755);
   }
 
-  // 5. Patch Info.plist for Zan branding, ZanLauncher executable, and dedicated CrProductDirName
+  // 5. Patch Info.plist for Zan branding, executable selection, and dedicated CrProductDirName.
+  // When the pinned Chromium binary contains ZAN_LAUNCHER_TRAMPOLINE_V1, Chromium itself is
+  // CFBundleExecutable (and trampolines once to ZanLauncher for updater/shell setup) so macOS AMFI
+  // binds Contents/embedded.provisionprofile directly to the browser executable (Apple TN3125).
+  const chromiumBin = path.join(appPath, "Contents", "MacOS", "Chromium");
+  const chromiumHasTrampoline = binaryHasLauncherTrampoline(chromiumBin);
   const plistPath = path.join(appPath, "Contents", "Info.plist");
   const setPlist = (key, value) => {
     try {
@@ -323,99 +338,61 @@ try {
       run("/usr/libexec/PlistBuddy", ["-c", `Add :${key} string "${value}"`, plistPath], { stdio: "ignore" });
     }
   };
-  setPlist("CFBundleExecutable", "ZanLauncher");
+  setPlist("CFBundleExecutable", chromiumHasTrampoline ? "Chromium" : "ZanLauncher");
   setPlist("CFBundleName", "Zan");
   setPlist("CFBundleDisplayName", "Zan");
-  setPlist("CFBundleIdentifier", "surf.afk.zan");
+  setPlist("CFBundleIdentifier", expectedBundleId);
   setPlist("CrProductDirName", "Zan");
   setPlist("CFBundleShortVersionString", version);
   stripUpstreamUrlSchemes(plistPath);
   patchInfoPlistStrings(appPath);
 
   // 5b. Optional Touch ID provisioning profile: ONLY attach restricted keychain-access-groups
-  // when a valid Apple-signed Developer ID provisioning profile matching our Team + Bundle ID
-  // is present (attaching keychain-access-groups without a matching embedded.provisionprofile
-  // causes macOS AMFI to SIGKILL the browser on launch).
+  // when (a) a Developer ID build has a matching provisioning profile AND (b) Chromium is
+  // CFBundleExecutable via ZAN_LAUNCHER_TRAMPOLINE_V1 (macOS AMFI rejects restricted entitlements
+  // on secondary non-CFBundleExecutable Mach-O binaries in Contents/MacOS).
   let effectiveBrowserEntitlementsPath = browserEntitlementsPath;
   let embeddedTouchIdKeychainGroup = "";
+  if (requireTouchId && (!provisionProfilePath || !isDeveloperId)) {
+    throw new Error("--require-touchid requires Developer ID signing and --provision-profile.");
+  }
   if (provisionProfilePath) {
     if (!fs.existsSync(provisionProfilePath)) {
       throw new Error(`Provisioning profile not found: ${provisionProfilePath}`);
     }
     if (!isDeveloperId) {
       console.warn("Skipping --provision-profile on ad-hoc build (requires Developer ID signing).");
+    } else if (!chromiumHasTrampoline) {
+      const msg =
+        `Engine ${manifest.engineVersion} predates ${LAUNCHER_TRAMPOLINE_MARKER} ` +
+        `(CFBundleExecutable is ZanLauncher, not Chromium). Per Apple TN3125, skipping ` +
+        `restricted Touch ID entitlements to prevent AMFI SIGKILL until engine is rebuilt.`;
+      if (requireTouchId) {
+        throw new Error(msg);
+      }
+      console.warn(`WARNING: ${msg}`);
     } else {
-      const expectedTeam = process.env.ZAN_MACOS_TEAM_ID || "D9AAN3VJK8";
-      const expectedAppId = `${expectedTeam}.${expectedBundleId}`;
-      const expectedGroup = `${expectedTeam}.${expectedWebAuthnKeychainGroupSuffix}`;
-      const cmsXml = execFileSync("/usr/bin/security", ["cms", "-D", "-i", provisionProfilePath], {
-        encoding: "utf8",
+      const expectedTeam = process.env.ZAN_MACOS_TEAM_ID || EXPECTED_MACOS_TEAM_ID;
+      const cmsXml = decodeProvisionProfileCms(provisionProfilePath);
+      const signingCertSha256s = getSigningIdentityCertSha256s(signIdentity, signKeychain);
+      const verified = validateProvisionProfilePlistXml(cmsXml, {
+        expectedTeam,
+        expectedBundleId,
+        signingCertSha256s,
       });
-      const verifiedJson = execFileSync(
-        "python3",
-        [
-          "-c",
-          `
-import datetime, json, plistlib, sys
-expected_team, expected_app_id, expected_group = sys.argv[1:4]
-data = plistlib.loads(sys.stdin.buffer.read())
-teams = data.get("TeamIdentifier") or []
-if expected_team not in teams:
-    raise SystemExit(f"Provisioning profile TeamIdentifier {teams!r} does not contain {expected_team}")
-exp = data.get("ExpirationDate")
-if isinstance(exp, datetime.datetime):
-    now = datetime.datetime.now(datetime.timezone.utc)
-    exp_utc = exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)
-    if exp_utc <= now:
-        raise SystemExit(f"Provisioning profile expired at {exp_utc.isoformat()}")
-ent = data.get("Entitlements") or {}
-app_id = str(ent.get("com.apple.application-identifier") or "")
-if app_id not in (expected_app_id, f"{expected_team}.*"):
-    raise SystemExit(f"Provisioning profile application-identifier {app_id!r} does not match {expected_app_id}")
-groups = [str(g) for g in (ent.get("keychain-access-groups") or [])]
-def matches(pat, target):
-    return pat == target or (pat.endswith(".*") and target.startswith(pat[:-1]))
-if not any(matches(g, expected_group) for g in groups):
-    raise SystemExit(f"Provisioning profile keychain-access-groups {groups!r} does not allow {expected_group}")
-print(json.dumps({"appId": expected_app_id, "group": expected_group, "name": data.get("Name", "")}))
-`,
-          expectedTeam,
-          expectedAppId,
-          expectedGroup,
-        ],
-        { input: cmsXml, encoding: "utf8" },
-      ).trim();
-      const verified = JSON.parse(verifiedJson);
       const embeddedDest = path.join(appPath, "Contents", "embedded.provisionprofile");
       fs.copyFileSync(provisionProfilePath, embeddedDest);
       fs.chmodSync(embeddedDest, 0o644);
 
       const mergedPlistPath = path.join(stageRoot, "entitlements-mac-browser-touchid.plist");
-      execFileSync(
-        "python3",
-        [
-          "-c",
-          `
-import plistlib, sys
-src, dst, app_id, group = sys.argv[1:5]
-with open(src, "rb") as f:
-    ent = plistlib.load(f)
-ent["com.apple.application-identifier"] = app_id
-ent["keychain-access-groups"] = [group]
-with open(dst, "wb") as f:
-    plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
-`,
-          browserEntitlementsPath,
-          mergedPlistPath,
-          verified.appId,
-          verified.group,
-        ],
-      );
-      run("/usr/bin/plutil", ["-lint", mergedPlistPath], { stdio: "ignore" });
+      buildTouchIdBrowserEntitlements(browserEntitlementsPath, mergedPlistPath, {
+        appId: verified.appId,
+        group: verified.group,
+      });
       effectiveBrowserEntitlementsPath = mergedPlistPath;
       embeddedTouchIdKeychainGroup = verified.group;
       console.log(
-        `Embedded verified Developer ID provisioning profile "${verified.name}" -> enabling Touch ID keychain group ${verified.group}.`,
+        `Embedded verified Developer ID provisioning profile "${verified.name}" (expires ${verified.expirationDate}) -> enabling Touch ID keychain group ${verified.group}.`,
       );
     }
   }
@@ -484,10 +461,6 @@ with open(dst, "wb") as f:
     codesignTarget(fwBundle, { withJitEntitlements: false });
   }
 
-  const chromiumBin = path.join(appPath, "Contents", "MacOS", "Chromium");
-  if (fs.existsSync(chromiumBin)) {
-    codesignTarget(chromiumBin, { entitlements: effectiveBrowserEntitlementsPath });
-  }
   // P1-11: Sign zan-updater with the same AFK TeamID + Hardened Runtime (no JIT entitlements)
   // so macOS App Management permits atomic swap of /Applications/Zan.app.
   if (fs.existsSync(updaterOut)) {
@@ -495,7 +468,16 @@ with open(dst, "wb") as f:
   }
   // ZanLauncher only resolves paths and execv's Chromium — hardware TCC entitlements only, no JIT/unsigned-memory.
   codesignTarget(launcherOut, { entitlements: launcherEntitlementsPath });
-  codesignTarget(appPath, { entitlements: launcherEntitlementsPath });
+  if (chromiumHasTrampoline) {
+    // Chromium is CFBundleExecutable: signing Zan.app seals Chromium as the bundle's main executable
+    // with identifier "surf.afk.zan" and binds Contents/embedded.provisionprofile directly to it.
+    codesignTarget(appPath, { entitlements: effectiveBrowserEntitlementsPath });
+  } else {
+    if (fs.existsSync(chromiumBin)) {
+      codesignTarget(chromiumBin, { entitlements: effectiveBrowserEntitlementsPath });
+    }
+    codesignTarget(appPath, { entitlements: launcherEntitlementsPath });
+  }
   run("codesign", ["--verify", "--deep", "--strict", appPath]);
   if (isDeveloperId && fs.existsSync(chromiumBin)) {
     const binEnt = execFileSync("sh", ["-c", 'codesign -d --entitlements - --xml "$1" 2>/dev/null', "--", chromiumBin], {

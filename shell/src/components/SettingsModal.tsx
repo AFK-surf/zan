@@ -1,15 +1,21 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ZanShellStore } from "../core/store";
 import {
   DEFAULT_SHORTCUTS,
   findShortcutConflict,
   formatShortcutBinding,
+  getReservedShortcutReason,
   shortcutBindingFromKeyEvent,
   shortcutChordKey,
+  ZAN_GLOBAL_SHORTCUT_CATALOG,
   ZAN_SHORTCUT_CATALOG,
+  type ZanShortcutBinding,
   type ZanShortcutId,
 } from "../core/shortcuts";
 import { ShellIcon } from "./Icons";
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function SettingsModal({
   shell,
@@ -24,15 +30,92 @@ export function SettingsModal({
   const [recordingId, setRecordingId] = useState<ZanShortcutId | null>(null);
   const [notice, setNotice] = useState<string>("");
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const shortcutsTabRef = useRef<HTMLButtonElement | null>(null);
+  const generalTabRef = useRef<HTMLButtonElement | null>(null);
+
+  // Move focus into the dialog on mount and restore focus to the opener on unmount.
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+    return () => {
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, []);
+
+  // Keep Tab / Shift+Tab focus trapped inside the modal dialog and close on Escape when not recording.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || recordingId) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const root = dialogRef.current;
+      if (!root) return;
+      const focusables = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null,
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (e.shiftKey) {
+        if (!active || active === first || !root.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !root.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, recordingId]);
+
+  const applyShortcutBinding = useCallback(
+    (targetId: ZanShortcutId, next: ZanShortcutBinding, customSuccessNotice?: string) => {
+      const reservedReason = getReservedShortcutReason(next, isMac);
+      if (reservedReason) {
+        setNotice(reservedReason);
+        return false;
+      }
+      const conflictId = findShortcutConflict(shell.shortcuts, targetId, next);
+      let reassignedLabel = "";
+      if (conflictId) {
+        const conflictMeta = ZAN_SHORTCUT_CATALOG.find((c) => c.id === conflictId);
+        reassignedLabel = conflictMeta?.label || conflictId;
+        shell.setShortcutBinding(conflictId, { key: "", shift: false, alt: false });
+      }
+      shell.setShortcutBinding(targetId, next);
+      if (customSuccessNotice) {
+        setNotice(reassignedLabel ? `${customSuccessNotice} (Unassigned "${reassignedLabel}".)` : customSuccessNotice);
+      } else if (reassignedLabel) {
+        setNotice(`Reassigned from "${reassignedLabel}".`);
+      } else {
+        setNotice(`Bound to ${formatShortcutBinding(next, isMac)}.`);
+      }
+      return true;
+    },
+    [isMac, shell],
+  );
+
   useEffect(() => {
     if (!recordingId) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       if (e.key === "Escape") {
         setRecordingId(null);
-        setNotice("");
+        setNotice("Cancelled shortcut recording.");
         return;
       }
       if (e.key === "Backspace" || e.key === "Delete") {
@@ -46,40 +129,53 @@ export function SettingsModal({
         setNotice(isMac ? "Press ⌘ + key (or Esc to cancel)" : "Press Ctrl + key (or Esc to cancel)");
         return;
       }
-      const conflictId = findShortcutConflict(shell.shortcuts, recordingId, next);
-      if (conflictId) {
-        const conflictMeta = ZAN_SHORTCUT_CATALOG.find((c) => c.id === conflictId);
-        shell.setShortcutBinding(conflictId, { key: "", shift: false, alt: false });
-        setNotice(`Reassigned from "${conflictMeta?.label || conflictId}".`);
-      } else {
-        setNotice("");
+      if (applyShortcutBinding(recordingId, next)) {
+        setRecordingId(null);
       }
-      shell.setShortcutBinding(recordingId, next);
-      setRecordingId(null);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingId, isMac, shell]);
+  }, [applyShortcutBinding, recordingId, isMac, shell]);
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      const nextTab = tab === "shortcuts" ? "general" : "shortcuts";
+      setRecordingId(null);
+      setTab(nextTab);
+      (nextTab === "shortcuts" ? shortcutsTabRef.current : generalTabRef.current)?.focus();
+    }
+  };
 
   const sidebarBinding = shell.shortcuts.toggle_sidebar;
   const sidebarUsesSaveChord = shortcutChordKey(sidebarBinding) === "s";
+  const recordingMeta = recordingId ? ZAN_SHORTCUT_CATALOG.find((c) => c.id === recordingId) : null;
 
   return (
     <>
       <div className="zan-overlay-backdrop" onMouseDown={onClose} />
       <div
+        ref={dialogRef}
         className="zan-glass-panel zan-settings-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Zan Settings"
+        aria-labelledby="zan-settings-title"
       >
         <div className="zan-glass-card zan-settings-card">
           <div className="zan-settings-header">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <ShellIcon name="settings" size={16} />
-              <span style={{ fontSize: 14, fontWeight: 600 }}>Zan Settings</span>
+              <span id="zan-settings-title" style={{ fontSize: 14, fontWeight: 600 }}>
+                Zan Settings
+              </span>
             </div>
-            <button type="button" className="zan-capsule-btn" aria-label="Close settings" onClick={onClose}>
+            <button
+              ref={closeBtnRef}
+              type="button"
+              className="zan-capsule-btn"
+              aria-label="Close settings"
+              onClick={onClose}
+            >
               <span className="zan-capsule-btn-face">
                 <ShellIcon name="close" size={14} />
               </span>
@@ -88,38 +184,60 @@ export function SettingsModal({
 
           <div className="zan-settings-tabs" role="tablist" aria-label="Settings sections">
             <button
+              ref={shortcutsTabRef}
+              id="zan-settings-tab-shortcuts"
               type="button"
               role="tab"
               aria-selected={tab === "shortcuts"}
+              aria-controls="zan-settings-panel-shortcuts"
+              tabIndex={tab === "shortcuts" ? 0 : -1}
               className={`zan-settings-tab${tab === "shortcuts" ? " is-active" : ""}`}
               onClick={() => setTab("shortcuts")}
+              onKeyDown={handleTabKeyDown}
             >
               Shortcuts
             </button>
             <button
+              ref={generalTabRef}
+              id="zan-settings-tab-general"
               type="button"
               role="tab"
               aria-selected={tab === "general"}
+              aria-controls="zan-settings-panel-general"
+              tabIndex={tab === "general" ? 0 : -1}
               className={`zan-settings-tab${tab === "general" ? " is-active" : ""}`}
-              onClick={() => setTab("general")}
+              onClick={() => {
+                setRecordingId(null);
+                setTab("general");
+              }}
+              onKeyDown={handleTabKeyDown}
             >
               General
             </button>
           </div>
 
           {tab === "shortcuts" ? (
-            <div className="zan-settings-body">
+            <div
+              id="zan-settings-panel-shortcuts"
+              role="tabpanel"
+              aria-labelledby="zan-settings-tab-shortcuts"
+              className="zan-settings-body"
+            >
               {sidebarUsesSaveChord && (
                 <div className="zan-settings-tip">
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <strong>{isMac ? "⌘S" : "Ctrl+S"}</strong> currently toggles the sidebar instead of saving pages.
+                    In the sidebar, <strong>{isMac ? "⌘S" : "Ctrl+S"}</strong> toggles collapse instead of saving pages.
                   </div>
                   <button
                     type="button"
                     className="zan-settings-chip-btn"
                     onClick={() => {
-                      shell.setShortcutBinding("toggle_sidebar", { key: "\\", shift: false, alt: false });
-                      setNotice(`Toggle sidebar moved to ${isMac ? "⌘\\" : "Ctrl+\\"}. ${isMac ? "⌘S" : "Ctrl+S"} now saves pages.`);
+                      setRecordingId(null);
+                      applyShortcutBinding(
+                        "toggle_sidebar",
+                        { key: "\\", shift: false, alt: false },
+                        `Toggle sidebar moved to ${isMac ? "⌘\\" : "Ctrl+\\"}.`,
+                      );
                     }}
                   >
                     Use {isMac ? "⌘\\" : "Ctrl+\\"}
@@ -127,13 +245,15 @@ export function SettingsModal({
                 </div>
               )}
 
-              {notice && (
-                <div className="zan-settings-notice" role="status">
-                  {notice}
-                </div>
-              )}
+              <div className="zan-settings-notice" role="status" aria-live="polite">
+                {notice ||
+                  (recordingMeta
+                    ? `Recording "${recordingMeta.label}": press ${isMac ? "⌘" : "Ctrl"}+key, Backspace to disable, or Esc to cancel.`
+                    : "")}
+              </div>
 
               <div className="zan-settings-list">
+                <div className="zan-settings-section-label">Sidebar shortcuts</div>
                 {ZAN_SHORTCUT_CATALOG.map((item) => {
                   const binding = shell.shortcuts[item.id];
                   const isRecording = recordingId === item.id;
@@ -149,6 +269,7 @@ export function SettingsModal({
                           type="button"
                           className={`zan-shortcut-record-btn${isRecording ? " is-recording" : ""}${!formatted ? " is-off" : ""}`}
                           aria-label={`Change shortcut for ${item.label}`}
+                          aria-pressed={isRecording}
                           onClick={() => {
                             setNotice("");
                             setRecordingId(isRecording ? null : item.id);
@@ -165,6 +286,7 @@ export function SettingsModal({
                             onClick={() => {
                               setRecordingId(null);
                               shell.setShortcutBinding(item.id, { key: "", shift: false, alt: false });
+                              setNotice(`Disabled "${item.label}".`);
                             }}
                           >
                             <span className="zan-capsule-btn-face">
@@ -176,6 +298,21 @@ export function SettingsModal({
                     </div>
                   );
                 })}
+
+                <div className="zan-settings-section-label">Global shortcuts (managed by Chromium)</div>
+                {ZAN_GLOBAL_SHORTCUT_CATALOG.map((item) => (
+                  <div key={item.id} className="zan-settings-row is-readonly">
+                    <div className="zan-settings-row-info">
+                      <span className="zan-settings-row-title">{item.label}</span>
+                      <span className="zan-settings-row-desc">{item.description}</span>
+                    </div>
+                    <div className="zan-settings-row-actions">
+                      <span className="zan-shortcut-fixed-badge" title="Handled globally by Chromium">
+                        {formatShortcutBinding(item.binding, isMac)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
               </div>
 
               <div className="zan-settings-footer">
@@ -185,7 +322,7 @@ export function SettingsModal({
                   onClick={() => {
                     setRecordingId(null);
                     shell.resetShortcuts();
-                    setNotice("Shortcuts reset to defaults.");
+                    setNotice("Sidebar shortcuts reset to defaults.");
                   }}
                 >
                   Reset defaults
@@ -204,13 +341,18 @@ export function SettingsModal({
               </div>
             </div>
           ) : (
-            <div className="zan-settings-body">
+            <div
+              id="zan-settings-panel-general"
+              role="tabpanel"
+              aria-labelledby="zan-settings-tab-general"
+              className="zan-settings-body"
+            >
               <div className="zan-settings-row">
                 <div className="zan-settings-row-info">
                   <span className="zan-settings-row-title">Appearance</span>
                   <span className="zan-settings-row-desc">Choose Zan sidebar theme mode</span>
                 </div>
-                <div style={{ display: "flex", gap: 4 }}>
+                <div className="zan-settings-row-actions">
                   {(["system", "light", "dark"] as const).map((mode) => (
                     <button
                       key={mode}
@@ -230,16 +372,18 @@ export function SettingsModal({
                     <span className="zan-settings-row-title">Native top toolbar</span>
                     <span className="zan-settings-row-desc">Show Chromium address bar above pages</span>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={shell.topToolbarVisible}
-                    aria-label="Native top toolbar"
-                    className={`zan-switch${shell.topToolbarVisible ? " is-on" : ""}`}
-                    onClick={() => void shell.toggleTopToolbar()}
-                  >
-                    <span className="zan-switch-knob" />
-                  </button>
+                  <div className="zan-settings-row-actions">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={shell.topToolbarVisible}
+                      aria-label="Native top toolbar"
+                      className={`zan-switch${shell.topToolbarVisible ? " is-on" : ""}`}
+                      onClick={() => void shell.toggleTopToolbar()}
+                    >
+                      <span className="zan-switch-knob" />
+                    </button>
+                  </div>
                 </div>
               )}
 

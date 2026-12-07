@@ -2673,14 +2673,32 @@ input:focus-visible,
 
 .zan-settings-notice {
   font-size: 11px;
+  line-height: 1.35;
   color: var(--accent-text);
   padding: 2px 4px;
+}
+
+.zan-settings-notice:empty {
+  display: none;
+}
+
+.zan-settings-section-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-secondary);
+  padding: 6px 4px 2px;
+}
+
+.zan-settings-section-label:first-child {
+  padding-top: 0;
 }
 
 .zan-settings-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   overflow-y: auto;
   max-height: 330px;
   padding-right: 2px;
@@ -2691,14 +2709,19 @@ input:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 8px;
+  padding: 7px 9px;
   border-radius: var(--sp-8);
   background: var(--row-hover);
+}
+
+.zan-settings-row.is-readonly {
+  opacity: 0.82;
 }
 
 .zan-settings-row-info {
   display: flex;
   flex-direction: column;
+  gap: 1px;
   min-width: 0;
   flex: 1;
 }
@@ -2707,17 +2730,13 @@ input:focus-visible,
   font-size: 12px;
   font-weight: 500;
   color: var(--ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.3;
 }
 
 .zan-settings-row-desc {
   font-size: 11px;
   color: var(--ink-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.3;
 }
 
 .zan-settings-row-actions {
@@ -2725,6 +2744,37 @@ input:focus-visible,
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.zan-shortcut-fixed-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--tab-hover);
+  border: 1px solid var(--separator);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+/* Stack settings rows cleanly inside narrow 240-320px native sidebars so titles never clip */
+@media (max-width: 340px) {
+  .zan-settings-tip {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .zan-settings-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .zan-settings-row-actions {
+    justify-content: flex-end;
+  }
 }
 
 .zan-shortcut-record-btn {

@@ -373,6 +373,8 @@ int main(int argc, char** argv) {
   }
   new_argv[idx] = NULL;
 
+  // Signal Chromium's ZAN_LAUNCHER_TRAMPOLINE_V1 entry point not to trampoline back.
+  setenv("ZAN_LAUNCHER_DONE", "1", 1);
   execv(chromium_bin, new_argv);
   perror("ZanLauncher: execv Chromium failed");
   return 127;

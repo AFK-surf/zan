@@ -7,7 +7,12 @@ import type {
   ZanCmdKScope,
 } from "./types";
 import { cleanTrackingUrl, isNavigableUrlLike, shellUrlParts } from "./theme";
-import { DEFAULT_SHORTCUTS, formatShortcutBinding, type ZanShortcutMap } from "./shortcuts";
+import {
+  DEFAULT_SHORTCUTS,
+  formatShortcutBinding,
+  GLOBAL_BROWSER_SHORTCUTS,
+  type ZanShortcutMap,
+} from "./shortcuts";
 
 export type CommandRowKind =
   | "switchTab"
@@ -61,10 +66,6 @@ export interface CommandActionContext {
 
 function mod(isMac: boolean, key: string): string {
   return isMac ? `⌘${key}` : `Ctrl+${key}`;
-}
-
-function shiftMod(isMac: boolean, key: string): string {
-  return isMac ? `⇧⌘${key}` : `Ctrl+Shift+${key}`;
 }
 
 function altMod(isMac: boolean, key: string): string {
@@ -174,11 +175,11 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const todayClearable = tabs.filter((t) => t.spaceId === activeSpaceId && !t.pinned && !t.favoriteId && !t.folderId && !t.active).length;
 
   const list: ActionSpec[] = [
-    { id: "new_tab", title: "New tab", subtitle: `Open a blank tab in ${spaceName}`, shortcut: formatShortcutBinding(sc.new_tab, isMac), icon: "plus", keywords: "new tab open blank" },
+    { id: "new_tab", title: "New tab", subtitle: `Open a blank tab in ${spaceName}`, shortcut: formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.new_tab, isMac), icon: "plus", keywords: "new tab open blank" },
     { id: "toggle_split_view", title: activeTab?.splitId ? "Close split view" : "Open split view", subtitle: "Show two pages side by side", shortcut: formatShortcutBinding(sc.toggle_split, isMac), icon: "panel-right", keywords: "split view dual pane side by side" },
     ...(canPeek
       ? [
-          { id: "toggle_peek", title: "Open Peek preview", subtitle: "Preview a link without leaving this page", shortcut: shiftMod(isMac, "P"), icon: "external-link", keywords: "peek preview floating modal" },
+          { id: "toggle_peek", title: "Open Peek preview", subtitle: "Preview a link without leaving this page", shortcut: formatShortcutBinding(sc.toggle_peek, isMac), icon: "external-link", keywords: "peek preview floating modal" },
         ]
       : []),
     { id: "pin_tab", title: activeTab?.pinned ? "Unpin active tab" : "Pin active tab", subtitle: activeTab?.pinned ? "Move back to Today" : "Keep at top of sidebar", shortcut: formatShortcutBinding(sc.pin_tab, isMac), icon: "pin", keywords: "pin unpin tab" },
@@ -191,7 +192,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
     { id: "today_clear", title: "Sweep Today tabs", subtitle: todayClearable > 0 ? `Close ${todayClearable} inactive tabs in ${spaceName}` : `Close Today tabs in ${spaceName}`, shortcut: "", icon: "archive", keywords: "sweep clear archive today tabs" },
     ...(canBoosts
       ? [
-          { id: "toggle_boosts", title: "Customize site style (Boost)", subtitle: "Change colors, fonts and CSS for this site", shortcut: shiftMod(isMac, "E"), icon: "sparkles", keywords: "boost style theme font css customize" },
+          { id: "toggle_boosts", title: "Customize site style (Boost)", subtitle: "Change colors, fonts and CSS for this site", shortcut: formatShortcutBinding(sc.toggle_boosts, isMac), icon: "sparkles", keywords: "boost style theme font css customize" },
         ]
       : []),
     ...(canPagePrimitives
@@ -216,11 +217,11 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
     { id: "toggle_bookmark", title: "Bookmark this page", subtitle: "Save or remove this page in Bookmarks", shortcut: formatShortcutBinding(sc.toggle_bookmark, isMac), icon: "bookmark", keywords: "bookmark star save" },
     ...(!isNativeHost
       ? [
-          { id: "toggle_bookmarks_bar", title: bookmarksBarVisible ? "Hide bookmarks bar" : "Show bookmarks bar", subtitle: "Show or hide bookmarks strip", shortcut: shiftMod(isMac, "B"), icon: "bookmark", keywords: "bookmarks bar strip" },
+          { id: "toggle_bookmarks_bar", title: bookmarksBarVisible ? "Hide bookmarks bar" : "Show bookmarks bar", subtitle: "Show or hide bookmarks strip", shortcut: formatShortcutBinding(sc.toggle_bookmarks_bar, isMac), icon: "bookmark", keywords: "bookmarks bar strip" },
         ]
       : []),
     { id: "reopen_tab", title: "Reopen closed tab", subtitle: closedCount > 0 ? `${closedCount} recently closed` : "Restore last closed tab", shortcut: formatShortcutBinding(sc.reopen_tab, isMac), icon: "undo", keywords: "reopen restore undo closed tab" },
-    { id: "search_all_tabs", title: "Search all tabs", subtitle: "Find any open tab across Spaces", shortcut: formatShortcutBinding(sc.search_tabs, isMac), icon: "search", keywords: "search all tabs switch find" },
+    { id: "search_all_tabs", title: "Search all tabs", subtitle: "Find any open tab across Spaces", shortcut: formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.search_tabs, isMac), icon: "search", keywords: "search all tabs switch find" },
     { id: "toggle_sidebar", title: sidebarCollapsed ? "Show sidebar" : "Hide sidebar", subtitle: "Show or hide the sidebar", shortcut: formatShortcutBinding(sc.toggle_sidebar, isMac), icon: "panel-left", keywords: "sidebar toggle hide show" },
     { id: "find", title: "Find in page", subtitle: "Search text on the current page", shortcut: mod(isMac, "F"), icon: "search", keywords: "find search text page" },
     { id: "toggle_devtools", title: "Developer tools", subtitle: "Elements, Console and Network", shortcut: isMac ? "⌥⌘I" : "Ctrl+Shift+I", icon: "terminal", keywords: "devtools inspector console network f12" },
@@ -239,7 +240,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
     { id: "back", title: "Back", subtitle: "Previous page", shortcut: isMac ? "⌘[" : "Alt+Left", icon: "chevron-left", keywords: "back previous history" },
     { id: "forward", title: "Forward", subtitle: "Next page", shortcut: isMac ? "⌘]" : "Alt+Right", icon: "chevron-right", keywords: "forward next history" },
     { id: "close_tab", title: "Close tab", subtitle: "Close active tab", shortcut: mod(isMac, "W"), icon: "close", keywords: "close tab" },
-    { id: "shortcuts", title: "Keyboard shortcuts", subtitle: "Show all keyboard shortcuts", shortcut: mod(isMac, "/"), icon: "command", keywords: "keyboard shortcuts hotkeys help" },
+    { id: "shortcuts", title: "Keyboard shortcuts", subtitle: "Show all keyboard shortcuts", shortcut: formatShortcutBinding(sc.show_shortcuts, isMac), icon: "command", keywords: "keyboard shortcuts hotkeys help" },
   ];
 
   if (isNativeHost) {
