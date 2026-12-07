@@ -48,6 +48,7 @@ import {
   Sun,
   Terminal,
   Trash2,
+  UsersRound,
   Undo2,
   Video,
   Volume2,
@@ -112,6 +113,7 @@ const ICON_MAP: Record<string, React.ComponentType<{ size?: number; strokeWidth?
   "alert-circle": AlertCircle,
   "alert-triangle": AlertTriangle,
   "check-circle": CheckCircle2,
+  users: UsersRound,
 };
 
 export function ShellIcon({

@@ -295,3 +295,16 @@ export function formatShortcutBinding(binding: ZanShortcutBinding | undefined, i
   parts.push(displayKey);
   return parts.join("+");
 }
+
+/**
+ * Splits a binding into individual keycap labels for rendering (e.g. macOS `["⇧", "⌘", "D"]`,
+ * Windows/Linux `["Ctrl", "Shift", "D"]`). Returns `[]` for disabled bindings.
+ */
+export function shortcutKeycaps(binding: ZanShortcutBinding | undefined, isMac: boolean): string[] {
+  if (!binding || !binding.key) return [];
+  const displayKey = binding.key.length === 1 ? binding.key.toUpperCase() : binding.key;
+  if (isMac) {
+    return [...(binding.alt ? ["⌥"] : []), ...(binding.shift ? ["⇧"] : []), "⌘", displayKey];
+  }
+  return ["Ctrl", ...(binding.alt ? ["Alt"] : []), ...(binding.shift ? ["Shift"] : []), displayKey];
+}

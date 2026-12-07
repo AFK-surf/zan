@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeTopRowCaptionPadding, describeUpdateStatus, fetchUpdateStatus, formatUpdateNotice } from "../core/updateStatus";
+import { computeTopRowCaptionPadding, describeUpdateStatus, fetchUpdateStatus, formatUpdateNotice, summarizeUpdateMeta } from "../core/updateStatus";
 import {
   cleanTrackingUrl,
   contrastRatio,
@@ -22,6 +22,7 @@ import {
 import { spaceCarouselWidth, spaceDotMetrics } from "./spaceDots";
 import { buildActionCatalog, buildCommandPaletteRows, evaluateSafeCalc } from "./commandRank";
 import { createMockZanBridge, getZanBridge, wrapNativeZanBridge } from "./bridge";
+import { normalizeProfileName, PROFILE_NAME_MAX, profileMonogram, profileNameError, sortProfilesForSettings } from "./profiles";
 import { describePeekError, isPeekableUrl } from "./peek";
 import {
   applyPinned,
@@ -73,6 +74,7 @@ import {
   DEFAULT_SHORTCUTS,
   findShortcutConflict,
   formatShortcutBinding,
+  shortcutKeycaps,
   getReservedShortcutReason,
   GLOBAL_BROWSER_SHORTCUTS,
   matchesShortcutEvent,
@@ -507,6 +509,30 @@ describe("MockZanBridge contract parity with host-api.d.ts", () => {
     await bridge.renameProfile!(created.id, "Client Alpha");
     const after = await bridge.listProfiles!();
     expect(after.find((p) => p.id === created.id)?.name).toBe("Client Alpha");
+    // Blank and unknown-profile renames are refused without touching the list.
+    expect(await bridge.renameProfile!(created.id, "   ")).toBe(false);
+    expect(await bridge.renameProfile!("Profile 404", "Ghost")).toBe(false);
+    expect((await bridge.listProfiles!()).find((p) => p.id === created.id)?.name).toBe("Client Alpha");
+  });
+
+  it("validates, orders and labels profiles for the Settings Profiles section", () => {
+    const profiles = [
+      { id: "Default", name: "Work", active: false, isDefault: true },
+      { id: "Profile 1", name: "Personal", active: true, isDefault: false },
+      { id: "Profile 2", name: "Client A", active: false, isDefault: false },
+      { id: "Guest", name: "Guest", active: false, isDefault: false, isGuest: true },
+    ];
+    expect(normalizeProfileName("  Client   B \n")).toBe("Client B");
+    expect(normalizeProfileName("x".repeat(80)).length).toBe(PROFILE_NAME_MAX);
+    expect(profileNameError("   ", profiles)).toBe("Enter a name");
+    expect(profileNameError("client a", profiles)).toContain("already exists");
+    // Renaming a profile to its own name (or a case change) is not a duplicate.
+    expect(profileNameError("CLIENT A", profiles, "Profile 2")).toBe("");
+    expect(profileNameError("Research", profiles)).toBe("");
+    expect(sortProfilesForSettings(profiles, "Profile 1").map((p) => p.id)).toEqual(["Profile 1", "Profile 2", "Default"]);
+    expect(profileMonogram("Client A")).toBe("CA");
+    expect(profileMonogram("work")).toBe("W");
+    expect(profileMonogram("  ")).toBe("?");
   });
 
 });
@@ -1486,6 +1512,10 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     const disabled = normalizeShortcutMap({ toggle_sidebar: { key: "" } });
     expect(matchesShortcutEvent(cmdS, disabled.toggle_sidebar, true)).toBe(false);
     expect(formatShortcutBinding(disabled.toggle_sidebar, true)).toBe("");
+    expect(shortcutKeycaps(defaults.toggle_sidebar, true)).toEqual(["⌘", "S"]);
+    expect(shortcutKeycaps({ key: "d", shift: true, alt: true }, true)).toEqual(["⌥", "⇧", "⌘", "D"]);
+    expect(shortcutKeycaps({ key: "d", shift: true, alt: true }, false)).toEqual(["Ctrl", "Alt", "Shift", "D"]);
+    expect(shortcutKeycaps(disabled.toggle_sidebar, true)).toEqual([]);
 
     // Recording & conflict detection (including Boosts / Bookmarks Bar / Peek / Shortcuts).
     const captured = shortcutBindingFromKeyEvent(
@@ -1613,6 +1643,18 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(describeUpdateStatus({ state: "readonly_install" }).tone).toBe("warn");
     expect(describeUpdateStatus({ state: "permission_required" }).tone).toBe("warn");
     expect(describeUpdateStatus({ state: "manifest_expired" }).tone).toBe("warn");
+    const meta = summarizeUpdateMeta(
+      { state: "up_to_date", currentVersion: "0.3.3", checkedAt: "2026-12-07T11:00:00Z" },
+      "159.0.8154.59",
+    );
+    expect(meta.version).toBe("0.3.3");
+    expect(meta.engine).toBe("159.0.8154.59");
+    expect(meta.checkedAt).not.toBe("");
+    expect(summarizeUpdateMeta({ currentVersion: "<script>", checkedAt: "nope" }, "evil<b>")).toEqual({
+      version: "",
+      engine: "",
+      checkedAt: "",
+    });
     expect(describeUpdateStatus({ state: "error", message: "x".repeat(120) }).detail.length).toBeLessThanOrEqual(72);
     expect(computeTopRowCaptionPadding({ showTrafficLights: false, captionInset: { top: 0, left: 74 } })).toEqual({
       hasCaptionInset: true,

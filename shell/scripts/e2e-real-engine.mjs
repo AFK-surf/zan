@@ -278,106 +278,286 @@ try {
     overlayCdp = new CdpClient(overlayTarget.webSocketDebuggerUrl);
     await overlayCdp.connect();
 
-    // Wait for Settings dialog + real update status text inside the overlay!
-    const modalMetrics = await waitFor(
-      () =>
-        overlayCdp.eval(`(() => {
-          const modal = document.querySelector(".zan-settings-modal");
-          const card = document.querySelector(".zan-settings-card");
-          if (!modal || !card) return null;
-          const text = modal.innerText || "";
-          if (!text.includes("Zan 0.3.3 is up to date")) return null;
-          const mRect = modal.getBoundingClientRect();
-          const mStyle = getComputedStyle(modal);
-          const cStyle = getComputedStyle(card);
-          const rootStyle = getComputedStyle(document.querySelector(".zan-root"));
-          const buttons = Array.from(modal.querySelectorAll(".zan-settings-tab, .zan-settings-chip-btn, .zan-settings-link-btn"));
-          const vCenters = buttons.map((btn) => {
-            const bRect = btn.getBoundingClientRect();
-            const range = document.createRange();
-            const textNodes = [];
-            const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
-            let n;
-            while ((n = walker.nextNode())) {
-              if (n.textContent && n.textContent.trim()) textNodes.push(n);
-            }
-            if (textNodes.length === 0) return { label: btn.innerText.trim(), deltaY: 0 };
-            range.selectNodeContents(textNodes[0]);
-            const tRect = range.getBoundingClientRect();
-            const bMid = bRect.top + bRect.height / 2;
-            const tMid = tRect.top + tRect.height / 2;
-            return { label: btn.innerText.trim(), deltaY: Number((tMid - bMid).toFixed(2)) };
-          });
-          return {
-            modalWidth: Math.round(mRect.width),
-            modalBorderRadius: mStyle.borderRadius,
-            cardBorderRadius: cStyle.borderRadius,
-            vars: {
-              separatorStrong: rootStyle.getPropertyValue("--separator-strong").trim(),
-              rowHover: rootStyle.getPropertyValue("--row-hover").trim(),
-              tabActiveBg: rootStyle.getPropertyValue("--tab-active-bg").trim(),
-            },
-            hasUpdateStatus: text.includes("Zan 0.3.3 is up to date"),
-            quickLinkCount: modal.querySelectorAll(".zan-settings-quick-links button").length,
-            maxAbsDeltaY: Math.max(...vCenters.map((v) => Math.abs(v.deltaY))),
-            vCenters,
-          };
-        })()`),
+    // Wait for the two-column Settings dialog to mount inside the real overlay WebContents.
+    await waitFor(
+      () => overlayCdp.eval(`Boolean(document.querySelector(".zan-settings-modal .zan-settings-nav") && document.querySelector("#zan-settings-panel-general"))`),
       10000,
-      "Settings modal with real XHR update status",
+      "Settings dialog (General) in overlay",
     );
-    console.log("MODAL_GENERAL_METRICS:", JSON.stringify(modalMetrics));
+    // Let the open animation settle before measuring/capturing.
+    await new Promise((r) => setTimeout(r, 450));
 
-    if (modalMetrics.modalWidth < 500) {
-      throw new Error(`Expected wide overlay settings modal (>=500px), got ${modalMetrics.modalWidth}px`);
-    }
-    if (modalMetrics.modalBorderRadius === "0px") {
-      throw new Error(`Outer .zan-settings-modal still has square corners (borderRadius=${modalMetrics.modalBorderRadius})`);
-    }
-    if (!modalMetrics.vars.separatorStrong || !modalMetrics.vars.rowHover || !modalMetrics.vars.tabActiveBg) {
-      throw new Error(`Missing CSS vars: ${JSON.stringify(modalMetrics.vars)}`);
-    }
-    if (modalMetrics.maxAbsDeltaY > 1.0) {
-      throw new Error(`Button vertical centering exceeded 1px: ${JSON.stringify(modalMetrics.vCenters)}`);
-    }
+    // Layout + a11y invariants measured in the live engine for the currently visible section.
+    const measureSection = (label) =>
+      overlayCdp.eval(`(() => {
+        const modal = document.querySelector(".zan-settings-modal");
+        if (!modal) return null;
+        const mRect = modal.getBoundingClientRect();
+        const active = document.activeElement;
+        const focusVisible = Array.from(modal.querySelectorAll(":focus-visible")).map((el) => el.className || el.tagName);
+        const modalStyle = getComputedStyle(modal);
+        if (modalStyle.outlineStyle !== "none" && parseFloat(modalStyle.outlineWidth) > 0) {
+          focusVisible.push("dialog-outline:" + modalStyle.outlineStyle + " " + modalStyle.outlineWidth);
+        }
+        const scroll = modal.querySelector(".zan-settings-scroll");
+        const issues = [];
+        // Rows: title/description block must not overlap the trailing control.
+        for (const row of modal.querySelectorAll(".zan-settings-row")) {
+          const info = row.querySelector(".zan-settings-row-info");
+          const ctrl = row.querySelector(".zan-settings-row-control");
+          if (!info || !ctrl) continue;
+          const a = info.getBoundingClientRect();
+          const b = ctrl.getBoundingClientRect();
+          const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+          const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+          if (overlapX > 0.5 && overlapY > 0.5) issues.push("overlap:" + info.innerText.split("\\n")[0]);
+        }
+        // Text must never be clipped horizontally inside the dialog.
+        for (const el of modal.querySelectorAll(".zan-settings-row-title, .zan-settings-row-desc, .zan-settings-pane-title, .zan-settings-nav-label, .zan-settings-segment, .zan-settings-btn, .zan-keycap, .zan-settings-update-fact dd, .zan-settings-appearance-label")) {
+          if (el.scrollWidth > el.clientWidth + 1) issues.push("clipped:" + el.innerText);
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && (r.left < mRect.left - 0.5 || r.right > mRect.right + 0.5)) issues.push("outside:" + el.innerText);
+        }
+        if (scroll && scroll.scrollWidth > scroll.clientWidth + 1) issues.push("horizontal-scroll");
+        const centers = Array.from(modal.querySelectorAll(".zan-settings-nav-item, .zan-settings-segment, .zan-settings-btn")).map((btn) => {
+          const bRect = btn.getBoundingClientRect();
+          const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
+          let n;
+          while ((n = walker.nextNode())) {
+            if (n.textContent && n.textContent.trim() && n.parentElement && n.parentElement.getClientRects().length) break;
+          }
+          if (!n) return { label: btn.innerText.trim(), deltaY: 0 };
+          const range = document.createRange();
+          range.selectNodeContents(n);
+          const tRect = range.getBoundingClientRect();
+          return { label: btn.innerText.trim(), deltaY: Number((tRect.top + tRect.height / 2 - (bRect.top + bRect.height / 2)).toFixed(2)) };
+        });
+        return {
+          section: ${JSON.stringify(label)},
+          modalWidth: Math.round(mRect.width),
+          modalHeight: Math.round(mRect.height),
+          modalBorderRadius: getComputedStyle(modal).borderRadius,
+          activeIsDialog: active === modal,
+          focusVisible,
+          theme: document.querySelector(".zan-root").classList.contains("theme-dark") ? "dark" : "light",
+          issues,
+          maxAbsDeltaY: Math.max(0, ...centers.map((c) => Math.abs(c.deltaY))),
+          centers,
+        };
+      })()`);
+
+    const assertSection = (m) => {
+      console.log("SECTION_METRICS:", JSON.stringify(m));
+      if (m.issues.length) throw new Error(`Layout issues in ${m.section}: ${JSON.stringify(m.issues)}`);
+      if (m.maxAbsDeltaY > 1.0) throw new Error(`Text vertical centering exceeded 1px in ${m.section}: ${JSON.stringify(m.centers)}`);
+    };
 
     const shotHashes = new Set();
-    if (shotsDir) {
-      const s1 = await overlayCdp.screenshot(path.join(shotsDir, "01-real-overlay-settings-general.png"));
-      console.log("SHOT_1:", JSON.stringify(s1));
-      shotHashes.add(s1.sha256);
-    }
+    const shoot = async (name) => {
+      if (!shotsDir) return;
+      const s = await overlayCdp.screenshot(path.join(shotsDir, name));
+      console.log("SHOT:", JSON.stringify(s));
+      if (shotHashes.has(s.sha256)) throw new Error(`Duplicate SHA-256 screenshot: ${name}`);
+      shotHashes.add(s.sha256);
+    };
+    const openSection = async (id) => {
+      await overlayCdp.eval(`document.querySelector("#zan-settings-tab-${id}")?.click()`);
+      await waitFor(
+        () => overlayCdp.eval(`Boolean(document.querySelector("#zan-settings-panel-${id}"))`),
+        5000,
+        `${id} settings section`,
+      );
+      await new Promise((r) => setTimeout(r, 120));
+    };
 
-    // Switch to Shortcuts tab & verify centering + capture distinct screenshot
-    await overlayCdp.eval(`document.querySelector("#zan-settings-tab-shortcuts")?.click()`);
-    await waitFor(
-      () => overlayCdp.eval(`Boolean(document.querySelector("#zan-settings-panel-shortcuts"))`),
-      5000,
-      "Shortcuts tab panel",
-    );
-    if (shotsDir) {
-      const s2 = await overlayCdp.screenshot(path.join(shotsDir, "02-real-overlay-settings-shortcuts.png"));
-      console.log("SHOT_2:", JSON.stringify(s2));
-      if (shotHashes.has(s2.sha256)) {
-        throw new Error("Duplicate SHA-256 hash detected between General and Shortcuts screenshots!");
-      }
-      shotHashes.add(s2.sha256);
+    const general = await measureSection("light-general");
+    assertSection(general);
+    if (general.modalWidth < 700) throw new Error(`Expected two-column settings (>=700px), got ${general.modalWidth}px`);
+    if (general.modalBorderRadius === "0px") throw new Error("Settings dialog lost its rounded corners");
+    if (!general.activeIsDialog || general.focusVisible.length) {
+      throw new Error(`Opening Settings must not paint a focus ring: ${JSON.stringify(general)}`);
     }
+    if (await overlayCdp.eval(`document.querySelector(".zan-settings-modal").innerText.includes("Sidebar width")`)) {
+      throw new Error("Sidebar width must not be a Settings option (resize by dragging the sidebar edge)");
+    }
+    const archiveRow = await overlayCdp.eval(`(() => {
+      const row = Array.from(document.querySelectorAll(".zan-settings-row")).find((r) => r.innerText.includes("Auto-archive Today tabs"));
+      if (!row) return null;
+      return Array.from(row.querySelectorAll(".zan-settings-segment")).map((b) => b.innerText + (b.getAttribute("aria-checked") === "true" ? "*" : ""));
+    })()`);
+    console.log("AUTO_ARCHIVE_ROW:", JSON.stringify(archiveRow));
+    if (!archiveRow || archiveRow.length !== 5 || !archiveRow.some((l) => l.endsWith("*"))) {
+      throw new Error(`Auto-archive Today tabs row missing or has no selection: ${JSON.stringify(archiveRow)}`);
+    }
+    await shoot("01-real-settings-light-general.png");
 
-    // Switch back to General and click "Passwords" quick link -> verify real Chromium opens chrome://password-manager/passwords!
-    await overlayCdp.eval(`document.querySelector("#zan-settings-tab-general")?.click()`);
+    // ---- Profiles: real create / rename / Escape / empty-name guard against Chromium ProfileManager ----
+    const pressKey = async (key, code, vk) => {
+      await overlayCdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk });
+      await overlayCdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
+    };
+    const nativeProfileNames = async () =>
+      (await sidebarCdp.eval(`window.zan.listProfiles()`)).filter((p) => !p.isGuest).map((p) => p.name);
+    const waitForProfileInput = () =>
+      waitFor(() => overlayCdp.eval(`document.activeElement?.classList.contains("zan-settings-input")`), 4000, "focused profile name input");
+
+    await openSection("profiles");
+    const initialProfiles = await nativeProfileNames();
+    console.log("NATIVE_PROFILES_INITIAL:", JSON.stringify(initialProfiles));
     await waitFor(
-      () => overlayCdp.eval(`Boolean(document.querySelector("#zan-settings-panel-general"))`),
+      () => overlayCdp.eval(`Boolean(document.querySelector(".zan-settings-profile.is-active .zan-settings-badge"))`),
       5000,
-      "General tab panel",
+      "Active profile badge",
     );
+
+    // Empty name must not submit.
+    await overlayCdp.eval(`document.querySelector(".zan-settings-add-row").click()`);
+    await waitForProfileInput();
+    await pressKey("Enter", "Enter", 13);
+    const emptyErr = await waitFor(
+      () => overlayCdp.eval(`document.querySelector(".zan-settings-field-error")?.innerText || null`),
+      3000,
+      "empty profile name error",
+    );
+    if (emptyErr !== "Enter a name") throw new Error(`Unexpected empty-name error: ${emptyErr}`);
+    if ((await nativeProfileNames()).length !== initialProfiles.length) throw new Error("Empty profile name was submitted");
+
+    // Create "Client A" through the inline editor.
+    await overlayCdp.send("Input.insertText", { text: "Client A" });
+    await pressKey("Enter", "Enter", 13);
+    await waitFor(async () => (await nativeProfileNames()).includes("Client A"), 15000, "native profile Client A created");
+    await waitFor(
+      () => overlayCdp.eval(`!document.querySelector(".zan-settings-input") && document.querySelector(".zan-settings-profiles").innerText.includes("Client A")`),
+      8000,
+      "Client A row rendered",
+    );
+
+    // Rename it to "Research" (input preselects the old name).
+    await overlayCdp.eval(`document.querySelector('[aria-label="Rename profile Client A"]').click()`);
+    await waitForProfileInput();
+    await overlayCdp.send("Input.insertText", { text: "Research" });
+    await pressKey("Enter", "Enter", 13);
+    await waitFor(async () => {
+      const names = await nativeProfileNames();
+      return names.includes("Research") && !names.includes("Client A");
+    }, 8000, "native profile renamed to Research");
+    await waitFor(
+      () => overlayCdp.eval(`!document.querySelector(".zan-settings-input") && document.querySelector(".zan-settings-profiles").innerText.includes("Research")`),
+      8000,
+      "Research row rendered",
+    );
+
+    // Escape cancels inline rename without closing Settings.
+    await overlayCdp.eval(`document.querySelector('[aria-label="Rename profile Research"]').click()`);
+    await waitForProfileInput();
+    assertSection(await measureSection("light-profiles-renaming"));
+    await shoot("02b-real-settings-light-profiles-renaming.png");
+    await pressKey("Escape", "Escape", 27);
+    await new Promise((r) => setTimeout(r, 150));
+    const afterEsc = await overlayCdp.eval(`({ modal: Boolean(document.querySelector(".zan-settings-modal")), editing: Boolean(document.querySelector(".zan-settings-input")) })`);
+    if (!afterEsc.modal || afterEsc.editing) throw new Error(`Escape in rename should only cancel editing: ${JSON.stringify(afterEsc)}`);
+    const switchButtons = await overlayCdp.eval(`Array.from(document.querySelectorAll('[aria-label^="Switch to profile"]')).map((b) => b.getAttribute("aria-label"))`);
+    console.log("PROFILE_SWITCH_BUTTONS:", JSON.stringify(switchButtons));
+    if (!switchButtons.includes("Switch to profile Research")) throw new Error("Expected a Switch button for the inactive profile");
+    if (await overlayCdp.eval(`/delete/i.test(document.querySelector(".zan-settings-profiles").innerText)`)) {
+      throw new Error("Profiles must not show a Delete action (no native deleteProfile)");
+    }
+    await overlayCdp.eval(`document.activeElement?.blur()`);
+    assertSection(await measureSection("light-profiles"));
+    await shoot("02-real-settings-light-profiles.png");
+
+    await openSection("shortcuts");
+    assertSection(await measureSection("light-shortcuts"));
+    await shoot("03-real-settings-light-shortcuts.png");
+
+    await openSection("browser");
+    const updText = await waitFor(
+      () =>
+        overlayCdp.eval(`(() => {
+          const t = document.querySelector(".zan-settings-update-title");
+          return t && t.innerText.includes("Zan 0.3.3 is up to date") ? document.querySelector(".zan-settings-update").innerText : null;
+        })()`),
+      8000,
+      "real chrome:// XHR update status in Browser & Updates",
+    );
+    console.log("UPDATE_CARD:", JSON.stringify(updText));
+    const linkLabels = await overlayCdp.eval(
+      `Array.from(document.querySelectorAll(".zan-settings-quick-links .zan-settings-link .zan-settings-row-title")).map((n) => n.innerText)`,
+    );
+    console.log("CHROMIUM_LINKS:", JSON.stringify(linkLabels));
+    if (linkLabels.length !== 6 || new Set(linkLabels).size !== 6) throw new Error(`Expected 6 unique Chromium links, got ${JSON.stringify(linkLabels)}`);
+    if (await overlayCdp.eval(`document.querySelector(".zan-settings-modal").innerText.includes("Open Chromium Settings")`)) {
+      throw new Error("Duplicate 'Open Chromium Settings' entry is back");
+    }
+    assertSection(await measureSection("light-browser"));
+    await shoot("04-real-settings-light-browser.png");
+
+    // Dark appearance through the real Appearance picker.
+    await openSection("general");
     await overlayCdp.eval(`(() => {
-      const btns = Array.from(document.querySelectorAll(".zan-settings-quick-links button"));
+      const opt = Array.from(document.querySelectorAll(".zan-settings-appearance-option")).find((b) => b.innerText.includes("Dark"));
+      if (!opt) throw new Error("Dark appearance option not found");
+      opt.click();
+      opt.blur();
+    })()`);
+    await waitFor(() => overlayCdp.eval(`document.querySelector(".zan-root").classList.contains("theme-dark")`), 5000, "dark theme");
+    await new Promise((r) => setTimeout(r, 200));
+    assertSection(await measureSection("dark-general"));
+    await shoot("05-real-settings-dark-general.png");
+
+    await openSection("profiles");
+    assertSection(await measureSection("dark-profiles"));
+    await shoot("06-real-settings-dark-profiles.png");
+
+    await openSection("shortcuts");
+    // Show the recording state on "Reopen closed tab".
+    await overlayCdp.eval(`(() => {
+      const btn = Array.from(document.querySelectorAll(".zan-settings-keycap-btn")).find((b) => (b.getAttribute("aria-label") || "").includes("Reopen closed tab"));
+      btn.click();
+      btn.blur();
+    })()`);
+    await new Promise((r) => setTimeout(r, 120));
+    assertSection(await measureSection("dark-shortcuts-recording"));
+    await shoot("07-real-settings-dark-shortcuts-recording.png");
+    await overlayCdp.eval(`(() => {
+      const rec = document.querySelector(".zan-settings-keycap-btn.is-recording");
+      rec?.click();
+      rec?.blur();
+      const sc = document.querySelector(".zan-settings-scroll");
+      sc.scrollTop = sc.scrollHeight;
+    })()`);
+    await new Promise((r) => setTimeout(r, 150));
+    assertSection(await measureSection("dark-shortcuts-global"));
+    await shoot("08-real-settings-dark-shortcuts-global.png");
+
+    await openSection("browser");
+    assertSection(await measureSection("dark-browser"));
+    await shoot("09-real-settings-dark-browser.png");
+
+    // Narrow window fallback (single column + top tab strip).
+    await overlayCdp.send("Emulation.setDeviceMetricsOverride", { width: 420, height: 640, deviceScaleFactor: 1, mobile: false });
+    await new Promise((r) => setTimeout(r, 200));
+    assertSection(await measureSection("dark-browser-narrow"));
+    await shoot("10-real-settings-dark-browser-narrow-420.png");
+    // 240px sidebar-width fallback: Shortcuts must still stack cleanly without clipping.
+    await overlayCdp.send("Emulation.setDeviceMetricsOverride", { width: 240, height: 640, deviceScaleFactor: 1, mobile: false });
+    await openSection("shortcuts");
+    assertSection(await measureSection("dark-shortcuts-240"));
+    await shoot("11-real-settings-dark-shortcuts-narrow-240.png");
+    await openSection("profiles");
+    assertSection(await measureSection("dark-profiles-240"));
+    await shoot("12-real-settings-dark-profiles-narrow-240.png");
+    await openSection("browser");
+    await overlayCdp.send("Emulation.clearDeviceMetricsOverride");
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Click "Passwords" -> verify real Chromium opens chrome://password-manager/passwords!
+    await overlayCdp.eval(`(() => {
+      const btns = Array.from(document.querySelectorAll(".zan-settings-quick-links .zan-settings-link"));
       const pw = btns.find((b) => b.innerText.includes("Passwords"));
       if (!pw) throw new Error("Passwords button not found");
       pw.click();
     })()`);
-
     const pwTab = await waitFor(
       () =>
         sidebarCdp.eval(`(async () => {
@@ -391,8 +571,8 @@ try {
 
     const errors = [...sidebarCdp.consoleErrors, ...overlayCdp.consoleErrors];
     console.log("CONSOLE_ERRORS:", JSON.stringify(errors));
-    if (errors.some((e) => e.includes('URL scheme "chrome" is not supported'))) {
-      throw new Error(`chrome:// fetch error still occurred: ${JSON.stringify(errors)}`);
+    if (errors.length) {
+      throw new Error(`Console errors in sidebar/overlay WebContents: ${JSON.stringify(errors)}`);
     }
     console.log("ALL REAL CHROMIUM 0.3.3 SETTINGS CHECKS PASSED!");
   } else if (mode === "archive") {
