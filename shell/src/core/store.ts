@@ -75,6 +75,8 @@ import {
 
 const STORAGE_KEY = "zan.shell.v1";
 const TAB_SLOTS_STORAGE_KEY = "zan.shell.tabSlots.v1";
+const TAB_SLOTS_PRESENCE_CHANNEL = "zan-shell-slots-presence";
+const TAB_SLOTS_LOCK_PREFIX = "zan-tab-slot-win:";
 const TAB_SPACE_SESSION_KEY = "zan.shell.tabSpaces.v1";
 const TAB_FOLDER_SESSION_KEY = "zan.shell.tabFolders.v1";
 const ACTIVE_SPACE_SESSION_KEY = "zan.shell.activeSpace.v1";
@@ -139,46 +141,18 @@ export function reconcileTabSpaceMap(
   activeSpaceId: string,
   validSpaceIds: Set<string>,
   fallbackSpaceId: string,
-  tabMetaSlotsByUrl: Record<string, ReadonlyArray<TabSpaceSlot>> = {},
 ): Record<number, string> {
   const next: Record<number, string> = {};
-  const remainingSlots = new Map<string, TabSpaceSlot[]>();
-  for (const [url, slots] of Object.entries(tabMetaSlotsByUrl)) {
-    if (Array.isArray(slots) && slots.length > 0) {
-      remainingSlots.set(
-        url,
-        slots.filter((s) => s && typeof s.spaceId === "string" && validSpaceIds.has(s.spaceId)),
-      );
-    }
-  }
-  // Pass 1: preserve existing tab.id assignments and claim their matching URL slot.
   for (const t of rawTabs) {
     const existing = prevMap[t.id];
     if (existing && validSpaceIds.has(existing)) {
       next[t.id] = existing;
-      const queue = remainingSlots.get(t.url);
-      if (queue && queue.length > 0) {
-        const matchIdx = queue.findIndex((s) => s.spaceId === existing);
-        if (matchIdx >= 0) queue.splice(matchIdx, 1);
-      }
-    }
-  }
-  // Pass 2: assign newly observed / restored tabs from remaining ordered slots per URL,
-  // falling back to legacy tabMetaByUrl only when no slot entry exists for that URL.
-  for (const t of rawTabs) {
-    if (next[t.id]) continue;
-    const queue = remainingSlots.get(t.url);
-    if (queue && queue.length > 0) {
-      const slot = queue.shift()!;
-      next[t.id] = slot.spaceId;
       continue;
     }
-    if (!Object.prototype.hasOwnProperty.call(tabMetaSlotsByUrl, t.url)) {
-      const fromUrl = tabMetaByUrl[t.url]?.spaceId;
-      if (fromUrl && validSpaceIds.has(fromUrl)) {
-        next[t.id] = fromUrl;
-        continue;
-      }
+    const fromUrl = tabMetaByUrl[t.url]?.spaceId;
+    if (fromUrl && validSpaceIds.has(fromUrl)) {
+      next[t.id] = fromUrl;
+      continue;
     }
     next[t.id] = validSpaceIds.has(activeSpaceId) ? activeSpaceId : fallbackSpaceId;
   }
@@ -222,16 +196,16 @@ function readTabSlotsStore(): PersistedTabSlotsStore {
   }
 }
 
-function writeTabSlotsStore(store: PersistedTabSlotsStore): void {
+function writeTabSlotsStore(store: PersistedTabSlotsStore, liveWindowIds?: ReadonlySet<string>): void {
   if (typeof window === "undefined") return;
   try {
-    // Prune oldest closed window records beyond 12 to keep storage bounded.
+    // Prune oldest non-live (closed or dead) window records beyond 12 so SIGTERM/crash records never accumulate.
     const entries = Object.entries(store.windows);
     if (entries.length > 12) {
-      const closed = entries
-        .filter(([, rec]) => rec?.closed)
+      const prunable = entries
+        .filter(([k, rec]) => rec?.closed || (liveWindowIds ? !liveWindowIds.has(k) : true))
         .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
-      for (const [key] of closed) {
+      for (const [key] of prunable) {
         if (Object.keys(store.windows).length <= 12) break;
         delete store.windows[key];
       }
@@ -254,32 +228,187 @@ function cloneSlotsToPool(slots: Record<string, TabSpaceSlot[]>): Map<string, Ta
   return pool;
 }
 
-export function claimColdStartSlotPool(windowId: string): Map<string, TabSpaceSlot[]> {
+function countUrlMultisetOverlap(
+  snapshotUrls: ReadonlyArray<string>,
+  savedSlots: Record<string, TabSpaceSlot[]>,
+): number {
+  const counts = new Map<string, number>();
+  for (const url of snapshotUrls) {
+    if (!url || url === "about:blank" || url === "chrome://newtab/") continue;
+    counts.set(url, (counts.get(url) || 0) + 1);
+  }
+  let overlap = 0;
+  for (const [url, snapCount] of counts.entries()) {
+    const saved = savedSlots[url];
+    if (Array.isArray(saved) && saved.length > 0) {
+      overlap += Math.min(snapCount, saved.length);
+    }
+  }
+  return overlap;
+}
+
+async function discoverLiveWindowIds(
+  selfWindowId: string,
+  info: ZanHostInfo,
+  bridge: ZanBridge,
+): Promise<Set<string>> {
+  const live = new Set<string>();
+  let usedNativeWindows = false;
+  if (info.capabilities.includes("windowControls") && typeof bridge.listWindows === "function") {
+    try {
+      const list = await bridge.listWindows();
+      if (Array.isArray(list) && list.length > 0) {
+        usedNativeWindows = true;
+        for (const w of list) {
+          if (w && typeof w.id === "string" && w.id && w.id !== selfWindowId) {
+            live.add(w.id);
+          }
+        }
+      }
+    } catch {
+      // fall through to browser lock / channel presence
+    }
+  }
+  let usedLocks = false;
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.query === "function") {
+    try {
+      const state = await navigator.locks.query();
+      usedLocks = true;
+      for (const held of state.held || []) {
+        if (held.name && held.name.startsWith(TAB_SLOTS_LOCK_PREFIX)) {
+          const id = held.name.slice(TAB_SLOTS_LOCK_PREFIX.length);
+          if (id && id !== selfWindowId) live.add(id);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  // Fallback for non-secure test origins (e.g. plain HTTP) where navigator.locks is unavailable
+  // and mock listWindows() returns [].
+  if (!usedNativeWindows && !usedLocks && typeof BroadcastChannel === "function") {
+    await new Promise<void>((resolve) => {
+      let ch: BroadcastChannel | null = null;
+      try {
+        ch = new BroadcastChannel(TAB_SLOTS_PRESENCE_CHANNEL);
+        ch.onmessage = (ev) => {
+          const msg = ev.data as { type?: string; windowId?: string } | null;
+          if (msg?.type === "alive" && typeof msg.windowId === "string" && msg.windowId && msg.windowId !== selfWindowId) {
+            live.add(msg.windowId);
+          }
+        };
+        ch.postMessage({ type: "who", from: selfWindowId });
+      } catch {
+        resolve();
+        return;
+      }
+      window.setTimeout(() => {
+        try {
+          ch?.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 30);
+    });
+  }
+  return live;
+}
+
+function startWindowSlotPresence(selfWindowId: string): () => void {
+  let released = false;
+  let releaseLock: (() => void) | null = null;
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    try {
+      void navigator.locks
+        .request(TAB_SLOTS_LOCK_PREFIX + selfWindowId, () => {
+          if (released) return Promise.resolve();
+          return new Promise<void>((res) => {
+            releaseLock = res;
+          });
+        })
+        .catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+  let ch: BroadcastChannel | null = null;
+  if (typeof BroadcastChannel === "function") {
+    try {
+      ch = new BroadcastChannel(TAB_SLOTS_PRESENCE_CHANNEL);
+      ch.onmessage = (ev) => {
+        const msg = ev.data as { type?: string; from?: string } | null;
+        if (msg?.type === "who" && msg.from !== selfWindowId) {
+          ch?.postMessage({ type: "alive", windowId: selfWindowId });
+        }
+      };
+    } catch {
+      ch = null;
+    }
+  }
+  return () => {
+    released = true;
+    releaseLock?.();
+    releaseLock = null;
+    try {
+      ch?.close();
+    } catch {
+      // ignore
+    }
+    ch = null;
+  };
+}
+
+export function claimColdStartSlotPool(
+  windowId: string,
+  snapshotUrls: ReadonlyArray<string>,
+  liveWindowIds: ReadonlySet<string> = new Set(),
+): Map<string, TabSpaceSlot[]> {
   const store = readTabSlotsStore();
-  const exact = store.windows[windowId];
-  if (exact && exact.slots && Object.keys(exact.slots).length > 0) {
-    exact.closed = false;
-    exact.updatedAt = Date.now();
-    writeTabSlotsStore(store);
-    return cloneSlotsToPool(exact.slots);
+  let bestKey: string | null = null;
+  let bestOverlap = 0;
+  let bestExact = false;
+  let bestUpdatedAt = -1;
+
+  for (const [key, rec] of Object.entries(store.windows)) {
+    if (!rec || !rec.slots || Object.keys(rec.slots).length === 0) continue;
+    // Never steal slots belonging to another currently live window.
+    if (key !== windowId && liveWindowIds.has(key)) continue;
+    const overlap = countUrlMultisetOverlap(snapshotUrls, rec.slots);
+    if (overlap <= 0) continue;
+    const isExact = key === windowId;
+    const updatedAt = rec.updatedAt || 0;
+    if (
+      overlap > bestOverlap ||
+      (overlap === bestOverlap && isExact && !bestExact) ||
+      (overlap === bestOverlap && isExact === bestExact && updatedAt > bestUpdatedAt)
+    ) {
+      bestKey = key;
+      bestOverlap = overlap;
+      bestExact = isExact;
+      bestUpdatedAt = updatedAt;
+    }
   }
-  // Never steal slots from another currently live window; only claim closed windows from prior sessions.
-  const closedCandidates = Object.entries(store.windows)
-    .filter(([k, rec]) => k !== windowId && rec?.closed && rec.slots && Object.keys(rec.slots).length > 0)
-    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
-  if (closedCandidates.length > 0) {
-    const [oldKey, rec] = closedCandidates[0];
-    delete store.windows[oldKey];
-    writeTabSlotsStore(store);
-    return cloneSlotsToPool(rec.slots);
+
+  if (!bestKey) return new Map();
+  const claimedSlots = store.windows[bestKey].slots;
+  if (bestKey !== windowId) {
+    delete store.windows[bestKey];
+  } else {
+    store.windows[bestKey].closed = false;
+    store.windows[bestKey].updatedAt = Date.now();
   }
-  return new Map();
+  const keepLive = new Set(liveWindowIds);
+  keepLive.add(windowId);
+  writeTabSlotsStore(store, keepLive);
+  return cloneSlotsToPool(claimedSlots);
 }
 
 export function saveWindowTabSlots(
   windowId: string,
   slots: Record<string, TabSpaceSlot[]>,
   closed = false,
+  liveWindowIds?: ReadonlySet<string>,
 ): void {
   if (!windowId) return;
   const store = readTabSlotsStore();
@@ -288,6 +417,18 @@ export function saveWindowTabSlots(
     return;
   }
   store.windows[windowId] = { updatedAt: Date.now(), closed, slots };
+  const keepLive = new Set(liveWindowIds || []);
+  if (!closed) keepLive.add(windowId);
+  writeTabSlotsStore(store, keepLive);
+}
+
+export function markWindowTabSlotsClosed(windowId: string): void {
+  if (!windowId) return;
+  const store = readTabSlotsStore();
+  const prev = store.windows[windowId];
+  if (!prev || prev.closed) return;
+  prev.closed = true;
+  prev.updatedAt = Date.now();
   writeTabSlotsStore(store);
 }
 
@@ -866,6 +1007,9 @@ export function useZanShell() {
   const restoreClaimedRef = useRef<boolean>(false);
   const restoreActiveRef = useRef<boolean>(!hasInitialSessionTabsRef.current);
   const restoreSettleTimerRef = useRef<number | null>(null);
+  const liveWindowIdsRef = useRef<Set<string>>(new Set());
+  const liveDiscoveryDoneRef = useRef<boolean>(false);
+  const [liveDiscoveryReady, setLiveDiscoveryReady] = useState<boolean>(false);
   const [restoreSettledSeq, setRestoreSettledSeq] = useState<number>(0);
   const [tabAudioById, setTabAudioById] = useState<Record<number, { playing: boolean; muted: boolean }>>({});
   const [tabReaderUrlById, setTabReaderUrlById] = useState<Record<number, string>>({});
@@ -1020,10 +1164,22 @@ export function useZanShell() {
         });
       }
     });
+    let stopPresence: (() => void) | null = null;
     bridge
       .connect()
-      .then((info) => {
-        if (!alive) return;
+      .then(async (info) => {
+        if (!alive) return null;
+        if (surface === "shell") {
+          const resolvedWinId = resolveShellWindowId(info.windowId, windowIdRef.current);
+          liveWindowIdsRef.current = await discoverLiveWindowIds(resolvedWinId, info, bridge);
+          if (!alive) return null;
+          stopPresence = startWindowSlotPresence(resolvedWinId);
+          liveDiscoveryDoneRef.current = true;
+          setLiveDiscoveryReady(true);
+        } else {
+          liveDiscoveryDoneRef.current = true;
+          setLiveDiscoveryReady(true);
+        }
         setHostInfo(info);
         if (info.capabilities.includes("profiles") && typeof bridge.listProfiles === "function") {
           void bridge
@@ -1045,12 +1201,13 @@ export function useZanShell() {
       });
     return () => {
       alive = false;
+      stopPresence?.();
       unsubSnap();
       unsubOverlay();
       for (const tid of collapseTimersRef.current) window.clearTimeout(tid);
       collapseTimersRef.current = [];
     };
-  }, [bridge, applyHostSnapshot]);
+  }, [bridge, applyHostSnapshot, surface]);
 
   const showToast = useCallback((next: Omit<ToastState, "id">) => {
     setToast({ ...next, id: Date.now() });
@@ -1447,15 +1604,21 @@ export function useZanShell() {
   }, []);
 
   // Reconcile Chromium snapshot tabs with Farview metadata.
-  // Cold-start restore consumes per-window saved URL slots once (surviving incremental snapshots),
+  // Cold-start restore consumes per-window saved URL slots once (matched by URL overlap against
+  // dead/closed prior windows, surviving Browser.close empty snapshots, SIGTERM, and incremental batches),
   // after which every newly opened tab lands cleanly in the active Space.
   const rawTabs: ZanTab[] = snapshot?.tabs ?? [];
   useEffect(() => {
     if (rawTabs.length === 0) return;
+    if (surface === "shell" && (!hostInfo || !liveDiscoveryDoneRef.current)) return;
     if (surface === "shell" && hostInfo && !restoreClaimedRef.current) {
       restoreClaimedRef.current = true;
       if (restoreActiveRef.current) {
-        restorePoolRef.current = claimColdStartSlotPool(windowId);
+        restorePoolRef.current = claimColdStartSlotPool(
+          windowId,
+          rawTabs.map((t) => t.url),
+          liveWindowIdsRef.current,
+        );
       }
     }
     const validSpaceIds = new Set(data.spaces.map((s) => s.id));
@@ -1502,7 +1665,7 @@ export function useZanShell() {
         }, 2500);
       }
     }
-  }, [rawTabs, surface, hostInfo, windowId, data.spaces, data.folders, data.tabMetaByUrl, finishColdStartRestore]);
+  }, [rawTabs, surface, hostInfo, liveDiscoveryReady, windowId, data.spaces, data.folders, data.tabMetaByUrl, finishColdStartRestore]);
 
   const tabs: ShellTab[] = useMemo(() => {
     const validSpaceIds = new Set(data.spaces.map((s) => s.id));
@@ -1546,17 +1709,21 @@ export function useZanShell() {
   liveTabsRef.current = tabs;
 
   // Persist ONLY this window's live open-tab Space/Folder slots into a dedicated per-window key
-  // (never inside shared STORAGE_KEY, so other windows never receive storage-event ping-pong).
+  // (never inside shared STORAGE_KEY, and never overwriting with an empty teardown snapshot on Browser.close).
   useEffect(() => {
-    if (surface !== "shell" || !hostInfo || restoreActiveRef.current) return;
-    saveWindowTabSlots(windowId, buildLiveWindowTabSlots(tabs), false);
+    if (surface !== "shell" || !hostInfo || restoreActiveRef.current || tabs.length === 0) return;
+    saveWindowTabSlots(windowId, buildLiveWindowTabSlots(tabs), false, liveWindowIdsRef.current);
   }, [surface, hostInfo, windowId, tabs, restoreSettledSeq]);
 
-  // Mark this window's slot record as closed on unload so a cold browser restart can reclaim it.
+  // Mark this window's slot record as closed on unload without overwriting slots during teardown or mid-restore.
   useEffect(() => {
     if (surface !== "shell" || !hostInfo || typeof window === "undefined") return;
     const markClosed = () => {
-      saveWindowTabSlots(windowId, buildLiveWindowTabSlots(liveTabsRef.current), true);
+      if (restoreActiveRef.current || liveTabsRef.current.length === 0) {
+        markWindowTabSlotsClosed(windowId);
+        return;
+      }
+      saveWindowTabSlots(windowId, buildLiveWindowTabSlots(liveTabsRef.current), true, liveWindowIdsRef.current);
     };
     window.addEventListener("pagehide", markClosed);
     window.addEventListener("beforeunload", markClosed);

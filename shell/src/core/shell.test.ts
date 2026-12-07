@@ -57,13 +57,16 @@ import {
 import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
   buildLiveWindowTabSlots,
+  claimColdStartSlotPool,
   computeMoveTabIndex,
   computeMoveTabIndexAfter,
   defaultPersistedData,
+  markWindowTabSlotsClosed,
   migrateLegacyNativeData,
   reconcileTabSpaceMap,
   reconcileTabsWithRestorePool,
   resolveShellWindowId,
+  saveWindowTabSlots,
 } from "./store";
 import { clampDragGhostX, computeTabDropTarget } from "./tabDrag";
 import type { SpaceItem } from "./types";
@@ -1273,6 +1276,54 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     );
     expect(runtime.spaces[504]).toBe("lab");
     expect(runtime.folders[504]).toBe("");
+  });
+
+  it("claims cold-start window slots by URL overlap across SIGTERM/unclosed exits without stealing live windows", () => {
+    const bag = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => bag.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          bag.set(k, v);
+        },
+        removeItem: (k: string) => {
+          bag.delete(k);
+        },
+      },
+    };
+    try {
+      // Simulate two windows exiting via SIGTERM (closed stays false) with distinct URLs.
+      saveWindowTabSlots("win-old-1", { "https://x.example/": [{ spaceId: "life" }] }, false);
+      saveWindowTabSlots("win-old-2", { "https://y.example/": [{ spaceId: "lab" }] }, false);
+
+      // Live sibling window must NEVER be stolen even if URLs match.
+      const blocked = claimColdStartSlotPool("win-new-live", ["https://x.example/"], new Set(["win-old-1"]));
+      expect(blocked.size).toBe(0);
+
+      // Unrelated blank/new window (0 URL overlap) must NOT claim or delete saved records.
+      const unrelated = claimColdStartSlotPool("win-new-blank", ["https://z.example/"], new Set());
+      expect(unrelated.size).toBe(0);
+
+      // Multi-window restart with new windowIds disambiguates strictly by URL overlap (even with closed=false).
+      const pool1 = claimColdStartSlotPool("win-restart-1", ["https://x.example/"], new Set(["win-restart-2"]));
+      expect(pool1.get("https://x.example/")).toEqual([{ spaceId: "life" }]);
+
+      const pool2 = claimColdStartSlotPool("win-restart-2", ["https://y.example/"], new Set(["win-restart-1"]));
+      expect(pool2.get("https://y.example/")).toEqual([{ spaceId: "lab" }]);
+
+      // markWindowTabSlotsClosed preserves existing slots instead of wiping them on empty teardown snapshots.
+      saveWindowTabSlots("win-restart-1", { "https://x.example/": [{ spaceId: "life" }] }, false);
+      markWindowTabSlotsClosed("win-restart-1");
+      const afterClose = claimColdStartSlotPool("win-restart-3", ["https://x.example/"], new Set());
+      expect(afterClose.get("https://x.example/")).toEqual([{ spaceId: "life" }]);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 
   it("maps dangerous, insecure, and paused/resumable download fields and gates nativePages by capability", async () => {

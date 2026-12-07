@@ -841,17 +841,18 @@ function BoostsPopover({ shell, host, onClose }: { shell: ZanShellStore; host: s
 
 function BlockedPopupsPopover({ shell, onClose }: { shell: ZanShellStore; onClose: () => void }) {
   const [popups, setPopups] = useState<ZanBlockedPopup[] | null>(null);
+  const { listBlockedPopups } = shell;
   const tabId = shell.activeTab?.id;
 
   useEffect(() => {
     let alive = true;
-    void shell.listBlockedPopups(tabId).then((list) => {
+    void listBlockedPopups(tabId).then((list) => {
       if (alive) setPopups(list);
     });
     return () => {
       alive = false;
     };
-  }, [shell, tabId]);
+  }, [listBlockedPopups, tabId]);
 
   return (
     <>
@@ -916,11 +917,14 @@ function NavHistoryPopover({
 }) {
   const [entries, setEntries] = useState<ZanNavHistoryEntry[] | null>(null);
   const menuListRef = useRef<HTMLDivElement>(null);
+  const hasAutoFocusedRef = useRef(false);
+  const { listNavHistory } = shell;
   const tabId = shell.activeTab?.id;
 
   useEffect(() => {
     let alive = true;
-    void shell.listNavHistory(tabId).then((res) => {
+    hasAutoFocusedRef.current = false;
+    void listNavHistory(tabId).then((res) => {
       if (!alive) return;
       if (!res) {
         setEntries([]);
@@ -935,10 +939,11 @@ function NavHistoryPopover({
     return () => {
       alive = false;
     };
-  }, [shell, tabId, direction]);
+  }, [listNavHistory, tabId, direction]);
 
   useEffect(() => {
-    if (!entries || entries.length === 0) return;
+    if (hasAutoFocusedRef.current || !entries || entries.length === 0) return;
+    hasAutoFocusedRef.current = true;
     const first = menuListRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
     first?.focus();
   }, [entries]);
