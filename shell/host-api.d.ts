@@ -124,14 +124,23 @@ export type ZanAllowedCommand =
 
 export type ZanCmdKIntent = "command" | "navigate" | "newTab";
 export type ZanCmdKScope = "all" | "tabs";
+export type ZanSettingsTab = "general" | "shortcuts";
 
-export interface ZanOverlayRequest {
-  kind: "cmdk";
-  intent: ZanCmdKIntent;
-  scope?: ZanCmdKScope;
-  initialQuery?: string;
-  targetWindowId?: string;
-}
+export type ZanOverlayRequest =
+  | {
+      kind: "cmdk";
+      intent: ZanCmdKIntent;
+      scope?: ZanCmdKScope;
+      initialQuery?: string;
+      targetWindowId?: string;
+    }
+  | {
+      kind: "cmdk";
+      intent: "settings";
+      scope?: ZanSettingsTab;
+      initialQuery?: string;
+      targetWindowId?: string;
+    };
 
 export type ZanShortcutAction =
   | "focus_location"

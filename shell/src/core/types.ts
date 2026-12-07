@@ -221,7 +221,7 @@ export type ActiveOverlay =
   | { kind: "folderSettings"; folderId: string; anchor: { x: number; y: number } }
   | { kind: "boosts"; host: string }
   | { kind: "shortcuts" }
-  | { kind: "settings" }
+  | { kind: "settings"; initialTab?: "general" | "shortcuts" }
   | { kind: "extensions"; anchor: { x: number; y: number } }
   | { kind: "blockedPopups" }
   | { kind: "navHistory"; direction: "back" | "forward"; anchor: { x: number; y: number } };

@@ -154,7 +154,10 @@ export function CommandPalette({
       await peekRow(row);
       return;
     }
-    onClose();
+    const transitionsInOverlay = row.kind === "action" && row.id === "open_zan_settings";
+    if (!transitionsInOverlay) {
+      onClose();
+    }
     switch (row.kind) {
       case "switchTab":
         if (row.tabId !== undefined) await shell.activateTab(row.tabId);
