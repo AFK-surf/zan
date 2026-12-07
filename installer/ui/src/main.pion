@@ -1,0 +1,48 @@
+// Standalone native GPU entry point for the Arc-style Zan Windows Installer.
+// Uses frameless inset window (hostapi::window_setup(..., inset=true)) with
+// window_hold() + window_show() so the window appears centered with zero flash.
+
+import "host"
+import "hostapi"
+import "lg"
+import "ui"
+import "view"
+
+pub fn main(world : World) -> Int {
+  host::install()
+  ui::enable_drive()
+  hostapi::window_setup(480.0, 344.0, 480.0, 344.0, inset=true)
+  hostapi::window_hold()
+
+  let engine_exe = hostapi::env("ZAN_INSTALL_ENGINE")
+  let env_ver = hostapi::env("ZAN_INSTALL_VERSION")
+  let env_dir = hostapi::env("ZAN_INSTALL_DIR")
+  let env_desktop = hostapi::env("ZAN_INSTALL_DESKTOP")
+  let env_default_browser = hostapi::env("ZAN_INSTALL_DEFAULT_BROWSER")
+  let base_cfg = InstallerConfig::default()
+  let cfg = InstallerConfig::{
+    ..base_cfg,
+    version: if env_ver != "" { env_ver } else { base_cfg.version },
+    default_dir: if env_dir != "" { env_dir } else { base_cfg.default_dir },
+    initial_desktop: env_desktop != "0",
+    initial_default_browser: env_default_browser == "1",
+  }
+
+  let (worker, ctx) : (ui::Worker[InstallerCmd, InstallerEv], ui::WorkerCtx[InstallerCmd, InstallerEv]) = ui::Worker::pair()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      ctx.run_loop(fn(cmd : InstallerCmd, emit : (InstallerEv) -> Unit) -> Unit {
+        handle_cmd_native(engine_exe, cmd, emit)
+      })
+    })
+    ui::on_before_frame(fn() -> Unit { hostapi::window_show() })
+    ui::run(
+      "Install Zan",
+      fn(root : view::View) -> Unit { build_installer_view(root, cfg, worker) },
+      theme=lg::ui_theme,
+    )
+    cancel_active_engine()
+    worker.close()
+  })
+  0
+}

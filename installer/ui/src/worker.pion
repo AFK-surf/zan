@@ -1,0 +1,132 @@
+// Background OS thread worker bridging Pion + Invar GPU UI to the Go `ZANSFX02`
+// `zan-setup.exe --install-pipe` engine via pipe_bridge.c (zero render-thread IO).
+
+extern "C" fn c_zan_pipe_start(
+  engine : Ptr,
+  engine_len : Int,
+  dir : Ptr,
+  dir_len : Int,
+  create_desktop : Int,
+  set_default_browser : Int,
+) -> Int64 = "zan_pipe_start"
+
+extern "C" fn c_zan_pipe_cancel() -> Unit = "zan_pipe_cancel"
+
+extern "C" fn c_zan_pipe_read_line(handle : Int64, out_buf : Ptr, cap : Int) -> Int = "zan_pipe_read_line"
+
+extern "C" fn c_zan_pipe_finish(handle : Int64) -> Int = "zan_pipe_finish"
+
+extern "C" fn c_zan_launch_installed(dir : Ptr, dir_len : Int) -> Int = "zan_launch_installed"
+
+/// Streams live progress lines from `engine_exe --install-pipe` on the background worker thread.
+/// Strict terminal-state rule:
+///   - `Completed` is emitted ONLY when BOTH a valid `DONE\t<dir>` line arrived AND process exited 0.
+///   - Non-zero exit ALWAYS emits `Failed` (even if an earlier `DONE` line was written).
+///   - Exit 0 without a `DONE` line emits `Failed`.
+pub fn run_engine_pipe(
+  engine_exe : String,
+  dir : String,
+  create_desktop : Bool,
+  set_default_browser : Bool,
+  emit : (InstallerEv) -> Unit,
+) -> Int {
+  if engine_exe == "" {
+    emit(InstallerEv::Failed("Installer engine path is missing. Please re-run Zan Setup."))
+    return -1
+  }
+  let eng_bytes = engine_exe.to_bytes()
+  let dir_bytes = dir.to_bytes()
+  let handle = c_zan_pipe_start(
+    bytes_data_ptr(eng_bytes),
+    eng_bytes.length(),
+    bytes_data_ptr(dir_bytes),
+    dir_bytes.length(),
+    if create_desktop { 1 } else { 0 },
+    if set_default_browser { 1 } else { 0 },
+  )
+  if handle == 0L {
+    emit(InstallerEv::Failed("Could not launch installer engine: \{engine_exe}"))
+    return -1
+  }
+
+  let buf = Bytes::new(65536)
+  let mut pending_done = ""
+  let mut last_error = ""
+  let mut line_overflow = false
+  while true {
+    let n = c_zan_pipe_read_line(handle, bytes_data_ptr(buf), 65536)
+    if n == -2 {
+      line_overflow = true
+      break
+    }
+    if n < 0 {
+      break
+    }
+    if n > 0 {
+      let line = slice_utf8(buf, 0, n)
+      match parse_pipe_line(line) {
+        Some(InstallerEv::Progress(pct, st, det)) => emit(InstallerEv::Progress(pct, st, det))
+        Some(InstallerEv::Completed(done_dir)) => pending_done = done_dir
+        Some(InstallerEv::Failed(msg)) => last_error = msg
+        _ => ()
+      }
+    }
+  }
+  let code = c_zan_pipe_finish(handle)
+  if line_overflow {
+    emit(InstallerEv::Failed("Installer engine sent an oversized protocol line."))
+    return if code != 0 { code } else { -2 }
+  }
+  if code != 0 {
+    let msg = if last_error != "" {
+      last_error
+    } else {
+      "Installer engine exited with code \{code}."
+    }
+    emit(InstallerEv::Failed(msg))
+    return code
+  }
+  if last_error != "" {
+    emit(InstallerEv::Failed(last_error))
+    return 1
+  }
+  if pending_done == "" {
+    emit(InstallerEv::Failed("Installer engine exited without confirming completion."))
+    return 1
+  }
+  emit(InstallerEv::Completed(pending_done))
+  0
+}
+
+/// Terminates any in-flight installer engine subprocess safely from UI cancel/close.
+pub fn cancel_active_engine() -> Unit {
+  c_zan_pipe_cancel()
+}
+
+/// Native background-thread command handler wired to `ui::Worker::pair()`.
+/// Production NEVER falls back to any test simulator.
+pub fn handle_cmd_native(
+  engine_exe : String,
+  cmd : InstallerCmd,
+  emit : (InstallerEv) -> Unit,
+) -> Unit {
+  match cmd {
+    InstallerCmd::StartInstall(dir, create_desktop, set_default_browser) => {
+      if engine_exe == "" {
+        emit(InstallerEv::Failed("Installer engine path is not configured. Please launch Zan Setup directly."))
+      } else {
+        let _ = run_engine_pipe(engine_exe, dir, create_desktop, set_default_browser, emit)
+      }
+    }
+    InstallerCmd::LaunchZan(dir) => {
+      let db = dir.to_bytes()
+      let ok = c_zan_launch_installed(bytes_data_ptr(db), db.length())
+      if ok != 0 {
+        emit(InstallerEv::LaunchSucceeded)
+      } else {
+        emit(InstallerEv::LaunchFailed("Could not launch Zan from \{dir}. Please open Zan from the Start Menu."))
+      }
+    }
+    InstallerCmd::CancelInstall => c_zan_pipe_cancel()
+  }
+}

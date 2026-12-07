@@ -1,0 +1,225 @@
+// Deterministic UI + Apple Two-Layer Liquid Glass + Craft audit tests for Zan Installer UI.
+
+import "hostapi"
+import "lg"
+import "ui"
+import "view"
+
+test "pipe protocol parser decodes PROGRESS, DONE, and ERROR cleanly" {
+  match parse_pipe_line("PROGRESS\t64\tUnpacking Zan engine\tExtracting chrome.dll") {
+    Some(InstallerEv::Progress(pct, st, det)) => {
+      debug_assert(pct > 0.63 && pct < 0.65, "64% parsed")
+      debug_assert(st == "Unpacking Zan engine", "stage parsed")
+      debug_assert(det == "Extracting chrome.dll", "detail parsed")
+    }
+    _ => debug_assert(false, "expected Progress")
+  }
+  match parse_pipe_line("DONE\tC:\\Users\\lin\\AppData\\Local\\Zan") {
+    Some(InstallerEv::Completed(dir)) => debug_assert(dir == "C:\\Users\\lin\\AppData\\Local\\Zan", "done dir")
+    _ => debug_assert(false, "expected Completed")
+  }
+  debug_assert(parse_pipe_line("DONE\t").is_none(), "empty DONE rejected")
+  match parse_pipe_line("ERROR\tDisk full") {
+    Some(InstallerEv::Failed(msg)) => debug_assert(msg == "Disk full", "error msg")
+    _ => debug_assert(false, "expected Failed")
+  }
+  debug_assert(parse_pipe_line("UNKNOWN").is_none(), "unknown tag ignored")
+}
+
+test "all 4 phases pass Apple UI audit in BOTH light and dark at exact 480x344 window size" {
+  for dark in [false, true] {
+    lg::set_dark(Some(dark))
+    let suffix = if dark { "dark" } else { "light" }
+    let worker = ui::Worker::inline(handle_cmd_test_sim)
+
+    // 1. Ready -> Install -> Done
+    let cfg = InstallerConfig::default()
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_installer_view(root, cfg, worker) },
+      w=480.0,
+      h=344.0,
+      theme=lg::ui_theme,
+    )
+    debug_assert(t.find("Install Zan").is_some(), "hero title shown")
+    debug_assert(t.find("Create Desktop shortcut").is_some(), "desktop toggle shown")
+    debug_assert(t.find("Open Default Apps settings after install").is_some(), "default browser toggle shown")
+    lg::assert_apple_ui(t, label="installer_ready_\{suffix}")
+
+    t.click(view::Role::Button, label="Install Zan")
+    t.frame(ms=16.0)
+    debug_assert(t.find("Zan is installed and ready").is_some(), "done headline shown")
+    debug_assert(t.find("Launch Zan").is_some(), "launch CTA shown")
+    lg::assert_apple_ui(t, label="installer_done_\{suffix}")
+    t.dispose()
+
+    // 2. Installing at exact 480x344
+    let installing_cfg = InstallerConfig::{
+      ..InstallerConfig::default(),
+      initial_phase: InstallPhase::Installing,
+      initial_progress: 0.64,
+      initial_stage: "Unpacking Zan engine",
+      initial_detail: "Extracting Chromium M159 & verifying SHA-256",
+    }
+    let t1 = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_installer_view(root, installing_cfg, worker) },
+      w=480.0,
+      h=344.0,
+      theme=lg::ui_theme,
+    )
+    debug_assert(t1.find("Unpacking Zan engine").is_some(), "installing stage shown")
+    debug_assert(t1.find("64%").is_some(), "64% badge shown")
+    lg::assert_apple_ui(t1, label="installer_installing_\{suffix}")
+    t1.dispose()
+
+    // 3. Failed at exact 480x344
+    let error_cfg = InstallerConfig::{
+      ..InstallerConfig::default(),
+      initial_phase: InstallPhase::Failed,
+      initial_error: "Destination folder is read-only. Close running Zan windows or choose Options.",
+    }
+    let t2 = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_installer_view(root, error_cfg, worker) },
+      w=480.0,
+      h=344.0,
+      theme=lg::ui_theme,
+    )
+    debug_assert(t2.find("Installation did not complete").is_some(), "error title shown")
+    debug_assert(t2.find("Try Again").is_some(), "retry button shown")
+    debug_assert(t2.find("Options").is_some(), "options recovery button shown")
+    lg::assert_apple_ui(t2, label="installer_error_\{suffix}")
+    t2.dispose()
+
+    worker.close()
+  }
+  lg::set_dark(None)
+}
+
+test "cancel emits window_act(3) close and Launch failure transitions to Failed without closing" {
+  let mut last_act = -1
+  // Test Cancel sends window_act(3) (wrap Tester's installed host AFTER Tester::tree)
+  let worker1 = ui::Worker::inline(handle_cmd_test_sim)
+  let t1 = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_installer_view(root, InstallerConfig::default(), worker1) },
+    w=480.0,
+    h=344.0,
+    theme=lg::ui_theme,
+  )
+  let prev1 = hostapi::host()
+  hostapi::set_host(hostapi::Host::{
+    ..prev1,
+    window_act: fn(what : Int) -> Unit { last_act = what },
+  })
+  t1.click(view::Role::Button, label="Cancel")
+  t1.frame(ms=16.0)
+  debug_assert(last_act == 3, "Cancel must call hostapi::window_act(3) close, got \{last_act}")
+  hostapi::set_host(prev1)
+  t1.dispose()
+  worker1.close()
+
+  // Test Launch failure transitions to Failed, does NOT close window,
+  // and clicking Try Again retries LaunchZan (2 Launch, 0 StartInstall)!
+  last_act = -1
+  let mut launch_calls = 0
+  let mut install_calls = 0
+  let worker2 = ui::Worker::inline(fn(cmd : InstallerCmd, emit : (InstallerEv) -> Unit) -> Unit {
+    match cmd {
+      InstallerCmd::StartInstall(_, _, _) => {
+        install_calls += 1
+        handle_cmd_test_sim(cmd, emit)
+      }
+      InstallerCmd::LaunchZan(_) => {
+        launch_calls += 1
+        if launch_calls == 1 {
+          emit(InstallerEv::LaunchFailed("Could not launch ZanLauncher.exe"))
+        } else {
+          emit(InstallerEv::LaunchSucceeded)
+        }
+      }
+      _ => handle_cmd_test_sim(cmd, emit)
+    }
+  })
+  let done_cfg = InstallerConfig::{ ..InstallerConfig::default(), initial_phase: InstallPhase::Done }
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_installer_view(root, done_cfg, worker2) },
+    w=480.0,
+    h=344.0,
+    theme=lg::ui_theme,
+  )
+  let prev2 = hostapi::host()
+  hostapi::set_host(hostapi::Host::{
+    ..prev2,
+    window_act: fn(what : Int) -> Unit { last_act = what },
+  })
+  t2.click(view::Role::Button, label="Launch Zan")
+  t2.frame(ms=16.0)
+  debug_assert(launch_calls == 1, "launch invoked once")
+  debug_assert(install_calls == 0, "no install on launch")
+  debug_assert(last_act == -1, "launch failure must NOT close window")
+  debug_assert(t2.find("Could not launch Zan").is_some(), "launch failure shows launch-specific headline")
+
+  t2.click(view::Role::Button, label="Try Again")
+  t2.frame(ms=16.0)
+  debug_assert(launch_calls == 2, "Try Again after launch failure retries LaunchZan")
+  debug_assert(install_calls == 0, "Try Again after launch failure must NOT reinstall")
+  debug_assert(last_act == 3, "second launch success closes window via window_act(3)")
+  hostapi::set_host(prev2)
+  t2.dispose()
+  worker2.close()
+}
+
+test "production handle_cmd_native NEVER reports Completed when engine is missing" {
+  let mut got_completed = false
+  let mut failed_msg = ""
+  handle_cmd_native(
+    "",
+    InstallerCmd::StartInstall("/tmp/zan-test-dir", true, false),
+    fn(ev : InstallerEv) -> Unit {
+      match ev {
+        InstallerEv::Completed(_) => got_completed = true
+        InstallerEv::Failed(msg) => failed_msg = msg
+        _ => ()
+      }
+    },
+  )
+  debug_assert(!got_completed, "production worker with empty engine must NEVER emit Completed")
+  debug_assert(failed_msg != "", "production worker with empty engine must emit Failed")
+}
+
+test "native pipe_bridge handles missing engine and real subprocess strict terminal state" {
+  // 1. Missing binary fails cleanly
+  let mut failed_msg = ""
+  let code = run_engine_pipe(
+    "/nonexistent/zan-setup-missing-binary",
+    "/tmp/zan-test-dir",
+    true,
+    false,
+    fn(ev : InstallerEv) -> Unit {
+      match ev {
+        InstallerEv::Failed(msg) => failed_msg = msg
+        _ => ()
+      }
+    },
+  )
+  debug_assert(code != 0, "missing engine returns non-zero")
+  debug_assert(failed_msg != "", "missing engine emits Failed event")
+
+  // 2. Exit 0 without DONE line MUST emit Failed (never silent success)
+  let mut got_done_on_true = false
+  let mut err_on_true = ""
+  let code_true = run_engine_pipe(
+    "/usr/bin/true",
+    "/tmp/zan-test-dir",
+    true,
+    false,
+    fn(ev : InstallerEv) -> Unit {
+      match ev {
+        InstallerEv::Completed(_) => got_done_on_true = true
+        InstallerEv::Failed(m) => err_on_true = m
+        _ => ()
+      }
+    },
+  )
+  debug_assert(code_true != 0, "exit 0 without DONE must fail")
+  debug_assert(!got_done_on_true, "must not emit Completed without DONE")
+  debug_assert(err_on_true != "", "must explain missing completion")
+}

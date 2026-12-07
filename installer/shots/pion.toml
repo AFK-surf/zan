@@ -1,0 +1,27 @@
+[package]
+name = "zan_installer_shots"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+host = { path = "../deps/invar/packages/host" }
+film = { path = "../deps/invar/packages/film" }
+view = { path = "../deps/invar/packages/view" }
+ui = { path = "../deps/invar/packages/ui" }
+lg = { path = "../deps/invar/packages/lg" }
+zan_installer_ui = { path = "../ui" }
+
+[link.macos]
+frameworks = [
+  "Foundation",
+  "Cocoa",
+  "Metal",
+  "QuartzCore",
+  "CoreText",
+  "CoreGraphics",
+  "ImageIO",
+  "AVFoundation",
+  "CoreMedia",
+  "CoreVideo",
+  "WebKit",
+]

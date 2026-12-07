@@ -13,6 +13,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/AFK-surf/zan/updater/internal/installer"
 	"github.com/AFK-surf/zan/updater/internal/state"
 	"github.com/AFK-surf/zan/updater/internal/tree"
 )
@@ -183,7 +184,13 @@ func ActivateWindowsVersionedApp(p state.Paths, instDir, stagedDir, version, exp
 		_ = state.WriteFileAtomic(filepath.Join(instDir, "zan.ico"), rawIco, 0o644)
 	}
 
-	// 5. Atomically update INSTDIR\current.json so next launch boots app-<ver>\chrome.exe.
+	// 5. Record version ownership in .zan-installed BEFORE flipping current.json
+	// so Launcher cleanup and Uninstall.exe share one ownership manifest with SFX.
+	if err := installer.RecordOwnedVersion(instDir, version, appDirName); err != nil {
+		return fmt.Errorf("record owned version %s: %w", version, err)
+	}
+
+	// 5b. Atomically update INSTDIR\current.json so next launch boots app-<ver>\chrome.exe.
 	ptr := WindowsCurrentPointer{
 		Version:   version,
 		AppDir:    appDirName,
@@ -277,16 +284,47 @@ func CleanupOldWindowsVersions(p state.Paths, instDir, activeAppDir string) {
 	}
 
 	_ = os.Remove(filepath.Join(instDir, "ZanLauncher.exe.old"))
+	manifest, hasMarker, err := installer.ReadMarker(instDir)
+	if err != nil {
+		return
+	}
+	allowedOwned := map[string]bool{}
+	strictManifest := hasMarker && manifest.Format == "zan-manifest-v1"
+	if strictManifest {
+		for _, d := range manifest.OwnedAppDirs {
+			allowedOwned[d] = true
+		}
+		if manifest.AppDir != "" {
+			allowedOwned[manifest.AppDir] = true
+		}
+	}
 	entries, err := os.ReadDir(instDir)
 	if err != nil {
 		return
 	}
 	for _, de := range entries {
 		name := de.Name()
-		if !de.IsDir() {
+		if !de.IsDir() || name == activeAppDir {
 			continue
 		}
-		if (strings.HasPrefix(name, "app-") && name != activeAppDir) || strings.HasPrefix(name, ".staging-app-") {
+		if strings.HasPrefix(name, ".staging-app-") {
+			_ = os.RemoveAll(filepath.Join(instDir, name))
+			continue
+		}
+		if !strings.HasPrefix(name, "app-") {
+			continue
+		}
+		if strictManifest {
+			// Only remove directories explicitly owned in the .zan-installed manifest.
+			if allowedOwned[name] {
+				_ = os.RemoveAll(filepath.Join(instDir, name))
+			}
+			continue
+		}
+		// Legacy pre-manifest install: only remove app-<digit>... version dirs,
+		// never user-created folders like app-user-notes.
+		ver := strings.TrimPrefix(name, "app-")
+		if len(ver) > 0 && ver[0] >= '0' && ver[0] <= '9' && installer.ValidateVersion(ver) == nil {
 			_ = os.RemoveAll(filepath.Join(instDir, name))
 		}
 	}
