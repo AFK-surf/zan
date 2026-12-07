@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -80,7 +82,13 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 		return nil, fmt.Errorf("%s is not a directory", root)
 	}
 
+	type hashJob struct {
+		entryIdx int
+		fullPath string
+		linfo    os.FileInfo
+	}
 	var entries []Entry
+	var hashJobs []hashJob
 	seenLower := make(map[string]string)
 
 	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, walkErr error) error {
@@ -129,17 +137,12 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 			if err := checkNoHardlink(linfo, rel); err != nil {
 				return err
 			}
-			digest, size, err := HashFile(full)
-			if err != nil {
-				return err
-			}
 			execBit := !opts.IgnoreExecBit && (mode&0o111 != 0)
+			hashJobs = append(hashJobs, hashJob{entryIdx: len(entries), fullPath: full, linfo: linfo})
 			entries = append(entries, Entry{
 				Path:       rel,
 				Type:       TypeFile,
 				Executable: execBit,
-				Size:       size,
-				SHA256:     digest,
 			})
 		default:
 			return fmt.Errorf("unsupported non-regular filesystem entry %q (mode %s)", rel, mode.String())
@@ -148,6 +151,52 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	if len(hashJobs) > 0 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 8 {
+			workers = 8
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(hashJobs) {
+			workers = len(hashJobs)
+		}
+		var (
+			nextIdx  atomic.Int64
+			firstErr error
+			errOnce  sync.Once
+			failed   atomic.Bool
+			wg       sync.WaitGroup
+		)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 256*1024)
+				for !failed.Load() {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(hashJobs) {
+						return
+					}
+					job := hashJobs[i]
+					digest, size, hErr := hashFileVerifiedBuf(job.fullPath, job.linfo, buf)
+					if hErr != nil {
+						failed.Store(true)
+						errOnce.Do(func() { firstErr = hErr })
+						return
+					}
+					entries[job.entryIdx].Size = size
+					entries[job.entryIdx].SHA256 = digest
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -199,13 +248,27 @@ func HashDirForPlatform(root, plat string) (string, error) {
 
 // HashFile computes the streaming SHA-256 hex digest and byte length of a file.
 func HashFile(filePath string) (string, int64, error) {
+	return hashFileVerifiedBuf(filePath, nil, nil)
+}
+
+func hashFileVerifiedBuf(filePath string, expected os.FileInfo, buf []byte) (string, int64, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
+	if expected != nil {
+		st, err := f.Stat()
+		if err != nil {
+			return "", 0, err
+		}
+		if !os.SameFile(expected, st) {
+			return "", 0, fmt.Errorf("file changed during scan: %s", filePath)
+		}
+	}
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	// Wrap *os.File as plain io.Reader so io.CopyBuffer uses buf instead of *os.File.WriteTo (Go 1.22+).
+	n, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf)
 	if err != nil {
 		return "", 0, err
 	}

@@ -10,7 +10,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/AFK-surf/zan/updater/internal/tree"
 	"github.com/klauspost/compress/zstd"
@@ -397,7 +400,8 @@ func ApplyDelta(oldDir, deltaPath, dstDir, expectedToTreeSHA256 string) (*DeltaM
 		return nil, err
 	}
 
-	// Pass 1: Create directories, symlinks, and zero-byte copies from oldDir.
+	// Pass 1: Create directories and symlinks sequentially, then copy unchanged files in parallel.
+	var copyEntries []DeltaEntry
 	for _, e := range dm.Entries {
 		dstPath := filepath.Join(dstDir, filepath.FromSlash(e.Path))
 		switch e.Op {
@@ -413,10 +417,56 @@ func ApplyDelta(oldDir, deltaPath, dstDir, expectedToTreeSHA256 string) (*DeltaM
 				return nil, err
 			}
 		case OpCopy:
-			srcPath := filepath.Join(oldDir, filepath.FromSlash(e.FromPath))
-			if err := copyFileVerified(srcPath, dstPath, e.Executable, e.ToSHA256, e.ToSize); err != nil {
-				return nil, fmt.Errorf("copy %s from %s: %w", e.Path, e.FromPath, err)
+			if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+				return nil, err
 			}
+			copyEntries = append(copyEntries, e)
+		}
+	}
+	if len(copyEntries) > 0 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 8 {
+			workers = 8
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(copyEntries) {
+			workers = len(copyEntries)
+		}
+		var (
+			nextIdx  atomic.Int64
+			firstErr error
+			errOnce  sync.Once
+			failed   atomic.Bool
+			wg       sync.WaitGroup
+		)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 256*1024)
+				for !failed.Load() {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(copyEntries) {
+						return
+					}
+					e := copyEntries[i]
+					srcPath := filepath.Join(oldDir, filepath.FromSlash(e.FromPath))
+					dstPath := filepath.Join(dstDir, filepath.FromSlash(e.Path))
+					if err := copyFileVerifiedBuf(srcPath, dstPath, e.Executable, e.ToSHA256, e.ToSize, buf); err != nil {
+						failed.Store(true)
+						errOnce.Do(func() {
+							firstErr = fmt.Errorf("copy %s from %s: %w", e.Path, e.FromPath, err)
+						})
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
 		}
 	}
 
@@ -500,10 +550,7 @@ func ApplyDelta(oldDir, deltaPath, dstDir, expectedToTreeSHA256 string) (*DeltaM
 	return &dm, nil
 }
 
-func copyFileVerified(srcPath, dstPath string, executable bool, expectedSHA string, expectedSize int64) error {
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-		return err
-	}
+func copyFileVerifiedBuf(srcPath, dstPath string, executable bool, expectedSHA string, expectedSize int64, buf []byte) error {
 	sf, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -518,7 +565,9 @@ func copyFileVerified(srcPath, dstPath string, executable bool, expectedSHA stri
 		return err
 	}
 	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(df, h), sf)
+	// Wrap *os.File as plain io.Reader so io.CopyBuffer uses our 256 KiB buf
+	// instead of *os.File.WriteTo's internal 32 KiB allocation (Go 1.22+).
+	n, copyErr := io.CopyBuffer(io.MultiWriter(df, h), struct{ io.Reader }{sf}, buf)
 	closeErr := df.Close()
 	if copyErr != nil {
 		return copyErr

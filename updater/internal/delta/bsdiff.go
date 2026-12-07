@@ -15,12 +15,72 @@ import (
 const (
 	bsdiffMagic     = "ZBSDIFF1"
 	bsdiffHeaderLen = 32
-	patchChunkSize  = 64 * 1024
+	patchChunkSize  = 256 * 1024
+	oldCacheBlkBits = 16
+	oldCacheBlkSize = 1 << oldCacheBlkBits // 64 KiB aligned blocks
+	oldCacheSlots   = 512                  // 32 MiB cap (2x maxSuffixWindow -> ~100% hit rate)
 	fastBlockSize   = 16 * 1024
 	// MaxWindowBytes caps qsufsort memory on huge binaries (~464 MB Chromium Framework)
 	// by partitioning non-identical spans into bounded windows so CI stays fast and under ~2 GB RAM.
 	maxSuffixWindow = 16 * 1024 * 1024
 )
+
+type oldCacheSlot struct {
+	blk   int64
+	n     int
+	valid bool
+	data  []byte
+}
+
+// cachedReaderAt wraps an io.ReaderAt with a lazily-allocated direct-mapped
+// 64 KiB block cache (up to 32 MiB total). Because Bsdiff partitions diffs into
+// 16 MiB suffix windows, bspatch's forward/backward seeks stay inside the cache
+// so each block of oldFile is pread(2)'d at most once while keeping memory O(1).
+type cachedReaderAt struct {
+	r     io.ReaderAt
+	slots [oldCacheSlots]oldCacheSlot
+}
+
+func newCachedReaderAt(r io.ReaderAt) *cachedReaderAt {
+	return &cachedReaderAt{r: r}
+}
+
+func (c *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("cachedReaderAt: negative offset")
+	}
+	total := 0
+	for len(p) > 0 {
+		blk := off >> oldCacheBlkBits
+		blkOff := int(off & (oldCacheBlkSize - 1))
+		slot := &c.slots[uint64(blk)&(oldCacheSlots-1)]
+		if !slot.valid || slot.blk != blk {
+			if slot.data == nil {
+				slot.data = make([]byte, oldCacheBlkSize)
+			}
+			n, err := c.r.ReadAt(slot.data, blk<<oldCacheBlkBits)
+			if err != nil && err != io.EOF {
+				slot.valid = false
+				return total, err
+			}
+			slot.blk = blk
+			slot.n = n
+			slot.valid = true
+		}
+		if blkOff >= slot.n {
+			return total, io.EOF
+		}
+		avail := slot.n - blkOff
+		if avail > len(p) {
+			avail = len(p)
+		}
+		copy(p[:avail], slot.data[blkOff:blkOff+avail])
+		p = p[avail:]
+		off += int64(avail)
+		total += avail
+	}
+	return total, nil
+}
 
 type ctrlTuple struct {
 	addLen    int64
@@ -543,7 +603,8 @@ func searchSA(I []int32, oldBytes, target []byte) (int, int) {
 	return y, int(I[en])
 }
 
-// Bspatch applies a ZBSDIFF1 patch in strict streaming mode using O(1) memory (~12 MB),
+// Bspatch applies a ZBSDIFF1 patch in strict streaming mode using bounded O(1) memory
+// (~44 MB peak, including up to 32 MiB of lazily-allocated 64 KiB read-cache blocks),
 // reading oldFile via io.ReaderAt and writing reconstructed bytes directly to out.
 func Bspatch(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, patchSize int64, out io.Writer) (int64, error) {
 	return BspatchExpected(oldFile, oldSize, patchFile, patchSize, out, -1)
@@ -596,6 +657,8 @@ func BspatchExpected(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, 
 	ctrlR := bufio.NewReaderSize(ctrlZ, patchChunkSize)
 	diffR := bufio.NewReaderSize(diffZ, patchChunkSize)
 	extraR := bufio.NewReaderSize(extraZ, patchChunkSize)
+	bw := bufio.NewWriterSize(out, patchChunkSize)
+	cachedOld := newCachedReaderAt(oldFile)
 
 	diffChunk := make([]byte, patchChunkSize)
 	oldChunk := make([]byte, patchChunkSize)
@@ -642,14 +705,14 @@ func BspatchExpected(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, 
 				}
 				nRead := overlapEnd - overlapStart
 				ob := oldChunk[:nRead]
-				if _, err := oldFile.ReadAt(ob, oldPos+overlapStart); err != nil && err != io.EOF {
+				if _, err := cachedOld.ReadAt(ob, oldPos+overlapStart); err != nil && err != io.EOF {
 					return newPos, fmt.Errorf("read old file at %d: %w", oldPos+overlapStart, err)
 				}
 				for i := int64(0); i < nRead; i++ {
 					buf[overlapStart+i] += ob[i]
 				}
 			}
-			if _, err := out.Write(buf); err != nil {
+			if _, err := bw.Write(buf); err != nil {
 				return newPos, err
 			}
 			oldPos += step
@@ -658,7 +721,7 @@ func BspatchExpected(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, 
 		}
 
 		if copyLen > 0 {
-			if _, err := io.CopyN(out, extraR, copyLen); err != nil {
+			if _, err := io.CopyN(bw, extraR, copyLen); err != nil {
 				return newPos, fmt.Errorf("corrupt zbsdiff extra stream: %w", err)
 			}
 			newPos += copyLen
@@ -666,5 +729,8 @@ func BspatchExpected(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, 
 		oldPos += seekDelta
 	}
 
+	if err := bw.Flush(); err != nil {
+		return newPos, err
+	}
 	return newPos, nil
 }
