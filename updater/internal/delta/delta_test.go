@@ -13,6 +13,7 @@ import (
 )
 
 func TestBsdiffAndStreamingBspatch_Roundtrip(t *testing.T) {
+	t.Parallel()
 	// Simulate a 2 MB Mach-O binary where header changes slightly, middle shifts by 40 bytes,
 	// and a 64 KB code signature blob at the end is completely replaced.
 	oldData := make([]byte, 2*1024*1024)
@@ -48,6 +49,7 @@ func TestBsdiffAndStreamingBspatch_Roundtrip(t *testing.T) {
 }
 
 func TestZDelta_BuildApplyAndTamperRejection(t *testing.T) {
+	t.Parallel()
 	oldDir := t.TempDir()
 	newDir := t.TempDir()
 
@@ -112,6 +114,7 @@ func TestZDelta_BuildApplyAndTamperRejection(t *testing.T) {
 }
 
 func TestBspatchExpected_RejectsSizeMismatchAndWin32DeltaParity(t *testing.T) {
+	t.Parallel()
 	oldData := []byte("hello world 0123456789")
 	newData := []byte("hello zan   0123456789")
 	var patch bytes.Buffer
@@ -156,6 +159,7 @@ func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func TestCachedReaderAt_EdgeCases(t *testing.T) {
+	t.Parallel()
 	// Spanning multiple 64 KiB blocks + non-aligned tail.
 	data := make([]byte, 3*oldCacheBlkSize+1234)
 	if _, err := rand.Read(data); err != nil {
@@ -217,7 +221,9 @@ func fillDeterministic(buf []byte, seed uint64) {
 }
 
 func TestBsdiff_LargeBinaryUnalignedShiftAndSymmetricWindow(t *testing.T) {
+	t.Parallel()
 	t.Run("cdc_unaligned_mid_insert", func(t *testing.T) {
+		t.Parallel()
 		// 20 MiB (> maxSuffixWindow = 16 MiB) binary with a 2 MiB + 13 B unaligned
 		// insertion at 1 MiB. Fixed 16 KiB grid hashing misses all anchors after +13 B
 		// and 0-margin 16 MiB windows drop 2 MiB at the chunk boundary (~4.00 MiB patch);
@@ -258,6 +264,7 @@ func TestBsdiff_LargeBinaryUnalignedShiftAndSymmetricWindow(t *testing.T) {
 	})
 
 	t.Run("symmetric_window_relocated_gap", func(t *testing.T) {
+		t.Parallel()
 		// 20 MiB binary with a 2 MiB + 37 B insertion followed by a 17 MiB (> maxSuffixWindow)
 		// region where 1 byte every 2 KiB is mutated (so ZERO CDC anchors exist inside it,
 		// forcing flushGap across multiple chunks with a 2 MiB shift). Without the symmetric
@@ -305,11 +312,13 @@ func TestBsdiff_LargeBinaryUnalignedShiftAndSymmetricWindow(t *testing.T) {
 }
 
 func TestBsdiff_ExhaustedOldTailAndPrepend(t *testing.T) {
+	t.Parallel()
 	const oldSize = 18 * 1024 * 1024
 	oldData := make([]byte, oldSize)
 	fillDeterministic(oldData, 10)
 
 	t.Run("trailing_append_past_old_eof", func(t *testing.T) {
+		t.Parallel()
 		tail := make([]byte, 8*1024*1024)
 		fillDeterministic(tail, 11)
 		newData := make([]byte, 0, oldSize+len(tail))
@@ -331,6 +340,7 @@ func TestBsdiff_ExhaustedOldTailAndPrepend(t *testing.T) {
 	})
 
 	t.Run("prepend_before_old_start", func(t *testing.T) {
+		t.Parallel()
 		head := make([]byte, 4*1024*1024+19)
 		fillDeterministic(head, 12)
 		newData := make([]byte, 0, oldSize+len(head))
