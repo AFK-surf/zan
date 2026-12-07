@@ -87,13 +87,14 @@ jobs:
           node --check engine/scripts/build-engine-delta.mjs
           node --check engine/scripts/apply-patches.mjs
           node --check engine/scripts/verify-m159-patches.mjs
+          node --check engine/scripts/probe-window-group.mjs
           node --check scripts/release/provision-profile-mac.mjs
           node --check scripts/release/package-mac.mjs
           node --check scripts/release/package-win.mjs
           node --check scripts/release/publish-r2-release.mjs
           node --check shell/scripts/dev-watch.mjs
           node --check shell/scripts/e2e-real-engine.mjs
-          node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs
+          node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs
 
   shell:
     name: Shell Tests & Build

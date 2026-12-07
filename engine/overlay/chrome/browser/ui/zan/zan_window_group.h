@@ -1,0 +1,120 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_GROUP_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_GROUP_H_
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "base/containers/flat_map.h"
+#include "base/memory/raw_ptr.h"
+#include "base/no_destructor.h"
+#include "base/scoped_multi_source_observation.h"
+#include "base/scoped_observation.h"
+#include "base/values.h"
+#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "ui/gfx/geometry/rect.h"
+#include "ui/views/view_observer.h"
+#include "ui/views/widget/widget_observer.h"
+#include "url/gurl.h"
+
+class BrowserWindowInterface;
+class Profile;
+
+namespace views {
+class View;
+class Widget;
+}  // namespace views
+
+namespace zan {
+
+// Platform hooks implemented in zan_window_group_mac.mm /
+// zan_window_group_win.cc. Returns false if OS-level parenting failed so the
+// caller can abort before hiding the host viewport.
+bool AttachAndConfigureMemberWindowPlatform(views::Widget* member_widget,
+                                            views::Widget* host_widget);
+void SyncMemberWindowBoundsPlatform(views::Widget* member_widget,
+                                    views::Widget* host_widget,
+                                    const gfx::Rect& bounds_in_screen);
+bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
+                                    views::Widget* host_widget);
+
+// Route D single-window multi-Profile container:
+// One top-level host Browser owns the sole ZanShellView sidebar, while
+// lazily-created member Browsers for other Profiles are reparented as
+// frameless child Widgets aligned 1:1 to the host's content container.
+class ZanWindowGroup : public views::WidgetObserver,
+                       public views::ViewObserver {
+ public:
+  explicit ZanWindowGroup(BrowserWindowInterface* host);
+  ZanWindowGroup(const ZanWindowGroup&) = delete;
+  ZanWindowGroup& operator=(const ZanWindowGroup&) = delete;
+  ~ZanWindowGroup() override;
+
+  BrowserWindowInterface* host() const { return host_; }
+  Profile* active_profile() const { return active_profile_; }
+  BrowserWindowInterface* active_member() const;
+
+  bool ShowProfile(Profile* target_profile, const GURL& initial_url);
+  bool CloseProfileMember(Profile* target_profile);
+  void OnBrowserClosed(BrowserWindowInterface* browser);
+  base::DictValue BuildDebugState() const;
+
+  // views::WidgetObserver:
+  void OnWidgetBoundsChanged(views::Widget* widget,
+                             const gfx::Rect& new_bounds) override;
+  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible) override;
+  void OnWidgetDestroying(views::Widget* widget) override;
+
+  // views::ViewObserver:
+  void OnViewBoundsChanged(views::View* observed_view) override;
+  void OnViewIsDeleting(views::View* observed_view) override;
+
+ private:
+  views::Widget* GetHostWidget() const;
+  gfx::Rect GetHostContentBoundsInScreen() const;
+  BrowserWindowInterface* EnsureMember(Profile* member_profile,
+                                       const GURL& initial_url);
+  void SyncActiveMemberBounds();
+  void HideMember(BrowserWindowInterface* member);
+  void SetHostContentVisible(bool visible);
+  void DestroyAllMembers();
+
+  raw_ptr<BrowserWindowInterface> host_ = nullptr;
+  raw_ptr<Profile> active_profile_ = nullptr;
+  raw_ptr<views::View> host_contents_container_ = nullptr;
+  std::vector<raw_ptr<views::View>> hidden_host_web_views_;
+  base::flat_map<Profile*, raw_ptr<BrowserWindowInterface>> members_;
+  base::ScopedObservation<views::Widget, views::WidgetObserver>
+      host_widget_observation_{this};
+  base::ScopedMultiSourceObservation<views::View, views::ViewObserver>
+      view_observations_{this};
+};
+
+// Process-wide registry mapping each top-level host Browser to its
+// ZanWindowGroup. Zero overhead when single-Profile (groups are created lazily
+// on first ShowProfile call for a host).
+class ZanWindowGroupManager : public BrowserCollectionObserver {
+ public:
+  static ZanWindowGroupManager* GetInstance();
+
+  ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const;
+  ZanWindowGroup* GetOrCreateGroup(BrowserWindowInterface* host);
+
+  // BrowserCollectionObserver:
+  void OnBrowserClosed(BrowserWindowInterface* browser) override;
+
+ private:
+  friend class base::NoDestructor<ZanWindowGroupManager>;
+  ZanWindowGroupManager();
+  ~ZanWindowGroupManager() override;
+
+  base::flat_map<BrowserWindowInterface*, std::unique_ptr<ZanWindowGroup>>
+      groups_;
+  base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
+      browser_collection_observation_{this};
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_GROUP_H_

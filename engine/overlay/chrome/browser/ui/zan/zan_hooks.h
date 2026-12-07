@@ -6,8 +6,10 @@
 #include <string>
 
 #include "base/functional/callback.h"
+#include "base/memory/stack_allocated.h"
 
 class BrowserWindowInterface;
+class Profile;
 
 namespace zan {
 
@@ -37,6 +39,27 @@ void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
                                     std::set<std::string> disabled_actions);
 bool IsBrowserShortcutDisabled(const BrowserWindowInterface* browser,
                                const std::string& action);
+
+// Route D single-window multi-Profile membership tracking.
+// Member browsers are reparented as frameless content-area child widgets of a
+// host browser; they render no sidebar, no top toolbar, and no OS window chrome.
+class ScopedPendingMemberProfile {
+  STACK_ALLOCATED();
+
+ public:
+  explicit ScopedPendingMemberProfile(const Profile* profile);
+  ScopedPendingMemberProfile(const ScopedPendingMemberProfile&) = delete;
+  ScopedPendingMemberProfile& operator=(const ScopedPendingMemberProfile&) =
+      delete;
+  ~ScopedPendingMemberProfile();
+
+ private:
+  const Profile* prev_profile_;
+};
+
+void RegisterMemberBrowser(const BrowserWindowInterface* browser);
+void UnregisterMemberBrowser(const BrowserWindowInterface* browser);
+bool IsMemberBrowser(const BrowserWindowInterface* browser);
 
 }  // namespace zan
 

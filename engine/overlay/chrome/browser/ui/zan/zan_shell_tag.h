@@ -16,6 +16,7 @@ namespace zan {
 
 class ZanOverlayWidget;
 class ZanPeekWidget;
+class ZanShellView;
 
 // Which host-owned Zan surface a tagged WebContents renders.
 enum class ZanShellSurface {
@@ -48,6 +49,7 @@ class ZanShellWebContentsTag
   const std::string& window_id() const { return window_id_; }
   ZanOverlayWidget* overlay() const { return overlay_; }
   ZanPeekWidget* peek() const { return peek_; }
+  ZanShellView* shell_view() const { return shell_view_; }
   void ClearNativeSurfaces();
 
   void SetCaptionInsets(int top, int leading);
@@ -64,7 +66,8 @@ class ZanShellWebContentsTag
       ZanShellSurface surface = ZanShellSurface::kSidebar,
       ZanOverlayWidget* overlay = nullptr,
       ZanPeekWidget* peek = nullptr,
-      std::string window_id = std::string());
+      std::string window_id = std::string(),
+      ZanShellView* shell_view = nullptr);
 
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
@@ -72,6 +75,7 @@ class ZanShellWebContentsTag
   std::string window_id_;
   raw_ptr<ZanOverlayWidget> overlay_;
   raw_ptr<ZanPeekWidget> peek_;
+  raw_ptr<ZanShellView> shell_view_;
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
 
