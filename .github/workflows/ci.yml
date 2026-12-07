@@ -86,16 +86,69 @@ jobs:
           go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Test & Vet Go Updater & Installer
         working-directory: updater
         run: |
+          set -euo pipefail
           go vet ./...
-          go test -race ./...
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" ./cmd/zan-launcher
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" ./cmd/zan-updater
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" ./cmd/zan-setup
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" ./cmd/zan-setup-pack
-          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" ./cmd/zan-updater
+          # Run every package and concurrent delta test (incl. zdelta ApplyDelta goroutines) under -race.
+          # The two 18-20 MiB bsdiff window-math tests invoke strictly single-threaded bsdiff.go
+          # (zstd concurrency=1, zero goroutines) where -race adds ~90s of shadow-memory overhead;
+          # run them at full native speed right after with -count=1 so zero test coverage is lost.
+          go test -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./...
+          go test -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$'
+
+      - name: Cross-Compile Go Binaries & Test Scripts in Parallel
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/cross-build"
+          log_dir="$RUNNER_TEMP/updater-logs"
+          mkdir -p "$out_dir" "$log_dir"
+          (
+            cd updater
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-launcher.exe" ./cmd/zan-launcher > "$log_dir/build-launcher.log" 2>&1 & p1=$!
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater.exe" ./cmd/zan-updater > "$log_dir/build-updater-win.log" 2>&1 & p2=$!
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o "$out_dir/zan-setup.exe" ./cmd/zan-setup > "$log_dir/build-setup.log" 2>&1 & p3=$!
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-setup-pack.exe" ./cmd/zan-setup-pack > "$log_dir/build-setup-pack.log" 2>&1 & p4=$!
+            GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "$out_dir/zan-updater-darwin-arm64" ./cmd/zan-updater > "$log_dir/build-updater-mac.log" 2>&1 & p5=$!
+            rc=0
+            for pair in "zan-launcher.exe:$p1:build-launcher.log" "zan-updater.exe:$p2:build-updater-win.log" "zan-setup.exe:$p3:build-setup.log" "zan-setup-pack.exe:$p4:build-setup-pack.log" "zan-updater-darwin-arm64:$p5:build-updater-mac.log"; do
+              IFS=: read -r label pid lf <<< "$pair"
+              if ! wait "$pid"; then
+                echo "::error::go build $label failed"
+                cat "$log_dir/$lf"
+                rc=1
+              fi
+            done
+            exit "$rc"
+          ) & p_go=$!
+          (
+            node --check engine/scripts/sync-engine.mjs
+            node --check engine/scripts/build-engine-delta.mjs
+            node --check engine/scripts/apply-patches.mjs
+            node --check engine/scripts/verify-m159-patches.mjs
+            node --check engine/scripts/probe-window-group.mjs
+            node --check scripts/release/provision-profile-mac.mjs
+            node --check scripts/release/package-mac.mjs
+            node --check scripts/release/package-win.mjs
+            node --check scripts/release/package-win-sfx.mjs
+            node --check scripts/release/publish-r2-release.mjs
+            node --check shell/scripts/dev-watch.mjs
+            node --check shell/scripts/e2e-real-engine.mjs
+            node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs
+          ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
+          rc=0
+          wait "$p_go" || rc=1
+          if ! wait "$p_node"; then
+            echo "::error::Node script checks/tests failed"
+            rc=1
+          fi
+          cat "$log_dir/node-scripts.log"
+          exit "$rc"
 
       - name: Installer UI Static Glass Gate (0 Glass::liquid)
         run: |
@@ -104,26 +157,6 @@ jobs:
             exit 1
           fi
           echo "STATIC_GLASS_GATE_PASS"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Test Incremental Engine Sync & Script Syntax
-        run: |
-          node --check engine/scripts/sync-engine.mjs
-          node --check engine/scripts/build-engine-delta.mjs
-          node --check engine/scripts/apply-patches.mjs
-          node --check engine/scripts/verify-m159-patches.mjs
-          node --check engine/scripts/probe-window-group.mjs
-          node --check scripts/release/provision-profile-mac.mjs
-          node --check scripts/release/package-mac.mjs
-          node --check scripts/release/package-win.mjs
-          node --check scripts/release/package-win-sfx.mjs
-          node --check scripts/release/publish-r2-release.mjs
-          node --check shell/scripts/dev-watch.mjs
-          node --check shell/scripts/e2e-real-engine.mjs
-          node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs
 
   win-installer-smoke:
     name: Windows Single-File Pion+Invar SFX E2E Smoke
@@ -238,7 +271,18 @@ jobs:
 
       - name: Fetch WebView2 SDK header for Invar Windows host
         shell: bash
-        run: (cd installer/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+        run: |
+          (cd installer/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+          echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache Windows Pion CAS
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ env.PION_REV }}-${{ env.INVAR_REV }}-${{ hashFiles('installer/ui/**') }}
+          restore-keys: |
+            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ env.PION_REV }}-${{ env.INVAR_REV }}-
+            zan-win-pion-cas-v1-${{ env.PION_REV }}-${{ env.INVAR_REV }}-
 
       - name: Test & Build Real Windows Pion+Invar zan-setup-ui.exe (MSVC D3D11)
         shell: cmd
