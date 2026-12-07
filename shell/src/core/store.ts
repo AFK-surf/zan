@@ -39,6 +39,7 @@ import type {
   ZanTab,
   ZanWindowInfo,
 } from "./types";
+import { describeUpdateStatus, fetchUpdateStatus, type UpdateStatusPayload } from "./updateStatus";
 import { getZanBridge, type ZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
 import {
@@ -128,6 +129,7 @@ const OVERLAY_FORWARDED_ACTIONS = new Set([
   "reopen_tab",
   "shortcuts",
   "open_zan_settings",
+  "check_for_updates",
   "capture_screenshot",
   "copy_url",
   "favorite_tab",
@@ -1262,6 +1264,10 @@ export function useZanShell() {
     info: ZanSiteSecurityInfo;
   } | null>(null);
   const [windowsList, setWindowsList] = useState<ZanWindowInfo[]>([]);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusPayload | null>(null);
+  const updateStatusRef = useRef<UpdateStatusPayload | null>(null);
+  updateStatusRef.current = updateStatus;
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const securitySeqRef = useRef(0);
 
   const refreshNativeBookmarks = useCallback(async () => {
@@ -2943,6 +2949,40 @@ export function useZanShell() {
     [hasPipControlsHost, bridge, showToast],
   );
 
+  // Single source of truth for /update-status.json (shared by UpdateBanner, Settings, Cmd+K).
+  useEffect(() => {
+    if (surface !== "shell") return;
+    let cancelled = false;
+    const poll = async () => {
+      const next = await fetchUpdateStatus();
+      if (!cancelled && next) setUpdateStatus(next);
+    };
+    void poll();
+    const id = window.setInterval(poll, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [surface]);
+
+  const checkForUpdates = useCallback(async () => {
+    setCheckingUpdates(true);
+    try {
+      const next = await fetchUpdateStatus();
+      const effective = next ?? updateStatusRef.current;
+      if (next) setUpdateStatus(next);
+      const summary = describeUpdateStatus(effective, hostInfo?.chromiumVersion);
+      showToast({
+        kind: summary.tone === "ready" ? "success" : summary.tone === "warn" ? "warning" : "info",
+        title: summary.title,
+        subtitle: summary.detail,
+      });
+      return effective;
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, [hostInfo?.chromiumVersion, showToast]);
+
   const toggleTabPictureInPicture = useCallback(
     async (tabId?: number) => {
       if (!hasPipControlsHost || typeof bridge.toggleTabPictureInPicture !== "function") return false;
@@ -3046,6 +3086,9 @@ export function useZanShell() {
           break;
         case "install_pwa":
           await installPwa();
+          break;
+        case "check_for_updates":
+          await checkForUpdates();
           break;
         case "toggle_pip":
           if (activeTab) await toggleTabPictureInPicture(activeTab.id);
@@ -3225,6 +3268,9 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
+    updateStatus,
+    checkingUpdates,
+    checkForUpdates,
     setAutoPipMode,
     toggleTabPictureInPicture,
       hasNativePagesHost,
@@ -3238,6 +3284,7 @@ export function useZanShell() {
       swapSplitPanes,
       setHostSplitRatio,
       installPwa,
+      checkForUpdates,
       toggleTabPictureInPicture,
     ],
   );
@@ -3351,6 +3398,9 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
+    updateStatus,
+    checkingUpdates,
+    checkForUpdates,
     setAutoPipMode,
     toggleTabPictureInPicture,
     extensions,

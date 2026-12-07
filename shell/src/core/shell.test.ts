@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatUpdateNotice } from "../components/UpdateBanner";
+import { computeTopRowCaptionPadding, describeUpdateStatus, formatUpdateNotice } from "../core/updateStatus";
 import {
   cleanTrackingUrl,
   contrastRatio,
@@ -1587,6 +1587,38 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(actionsWithSplitAndPwa.some((a) => a.id === "reset_split_ratio")).toBe(true);
     expect(actionsWithSplitAndPwa.some((a) => a.id === "install_pwa")).toBe(true);
     expect(actionsWithSplitAndPwa.some((a) => a.id === "toggle_pip")).toBe(true);
+    expect(actionsWithSplitAndPwa.some((a) => a.id === "check_for_updates")).toBe(true);
+
+    // Update status formatting & macOS captionInset clearance branches
+    const upToDate = describeUpdateStatus(
+      { state: "up_to_date", currentVersion: "0.3.3", checkedAt: "2026-12-07T11:00:00Z" },
+      "159.0.8154.59",
+    );
+    expect(upToDate.title).toBe("Zan 0.3.3 is up to date");
+    expect(upToDate.tone).toBe("info");
+    const staged = describeUpdateStatus({ state: "staged_app", availableVersion: "0.3.4" });
+    expect(staged.title).toBe("Update 0.3.4 ready");
+    expect(staged.tone).toBe("ready");
+    expect(describeUpdateStatus({ state: "readonly_install" }).tone).toBe("warn");
+    expect(describeUpdateStatus({ state: "permission_required" }).tone).toBe("warn");
+    expect(describeUpdateStatus({ state: "manifest_expired" }).tone).toBe("warn");
+    expect(describeUpdateStatus({ state: "error", message: "x".repeat(120) }).detail.length).toBeLessThanOrEqual(72);
+    expect(computeTopRowCaptionPadding({ showTrafficLights: false, captionInset: { top: 0, left: 74 } })).toEqual({
+      hasCaptionInset: true,
+      paddingLeft: 66,
+    });
+    expect(computeTopRowCaptionPadding({ showTrafficLights: false, captionInset: { top: 38, left: 74 } })).toEqual({
+      hasCaptionInset: false,
+      paddingLeft: 0,
+    });
+    expect(computeTopRowCaptionPadding({ showTrafficLights: true, captionInset: { top: 0, left: 80 } })).toEqual({
+      hasCaptionInset: false,
+      paddingLeft: 0,
+    });
+    expect(computeTopRowCaptionPadding({ showTrafficLights: false, captionInset: { top: 0, left: 0 } })).toEqual({
+      hasCaptionInset: false,
+      paddingLeft: 0,
+    });
 
     // Mock PiP toggle & Auto PiP 3-state mode (defaults to Chromium "ask")
     expect(info.capabilities).toContain("pipControls");

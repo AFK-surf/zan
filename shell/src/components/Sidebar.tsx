@@ -6,6 +6,7 @@ import { formatShortcutBinding } from "../core/shortcuts";
 import { isBlankOrNewTabUrl, shellUrlParts } from "../core/theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "../core/spaceDots";
 import { clampDragGhostX, computeTabDropTarget, type TabDropTarget } from "../core/tabDrag";
+import { computeTopRowCaptionPadding } from "../core/updateStatus";
 import { ShellIcon, SiteTile } from "./Icons";
 import { CreateSpaceView, LibraryView } from "./SidebarModes";
 import { ExtensionsStrip } from "./Extensions";
@@ -472,14 +473,23 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       }}
     >
       {/* 1. Top Navigation Row (40pt) */}
-      <div className="zan-top-row">
-        {showTrafficLights && (
-          <div className="zan-traffic-lights" aria-hidden="true">
-            <span className="zan-tl red" />
-            <span className="zan-tl yellow" />
-            <span className="zan-tl green" />
-          </div>
-        )}
+      {(() => {
+        const { hasCaptionInset, paddingLeft } = computeTopRowCaptionPadding({
+          showTrafficLights,
+          captionInset: shell.snapshot?.sidebar.captionInset,
+        });
+        return (
+          <div
+            className={`zan-top-row${hasCaptionInset ? " has-caption-inset" : ""}`}
+            style={paddingLeft > 0 ? { paddingLeft } : undefined}
+          >
+            {showTrafficLights && (
+              <div className="zan-traffic-lights" aria-hidden="true">
+                <span className="zan-tl red" />
+                <span className="zan-tl yellow" />
+                <span className="zan-tl green" />
+              </div>
+            )}
 
         <div className="zan-nav-group">
           {(() => {
@@ -534,7 +544,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           </button>
           <button
             type="button"
-            className="zan-frame-icon-btn"
+            className="zan-frame-icon-btn zan-top-row-forward"
             title={shell.hasNavHistoryHost ? "Forward (⌘], hold or right-click for history)" : "Forward (⌘])"}
             aria-label="Forward"
             disabled={shell.hasTabMetaHost && activeTab?.canGoForward === false}
@@ -579,7 +589,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           <div className="zan-nav-group">
             <button
               type="button"
-              className={`zan-frame-icon-btn${activeTab?.splitId ? " is-active" : ""}`}
+              className={`zan-frame-icon-btn zan-top-row-split${activeTab?.splitId ? " is-active" : ""}`}
               title="Split view (⇧⌘\)"
               aria-label="Split view"
               onClick={() => void shell.toggleSplit()}
@@ -591,7 +601,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             {shell.isNativeHost && (
               <button
                 type="button"
-                className="zan-frame-icon-btn"
+                className="zan-frame-icon-btn zan-top-row-hot-reload"
                 title="Hot reload Zan shell"
                 aria-label="Hot reload shell"
                 onClick={() => void shell.reloadShell()}
@@ -603,7 +613,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             )}
           </div>
         )}
-      </div>
+          </div>
+        );
+      })()}
 
       {/* 1b. Persistent Incognito / Guest session indicator */}
       {(shell.snapshot?.window?.incognito ||
@@ -1074,7 +1086,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             </div>
           )}
 
-          <UpdateBanner />
+          <UpdateBanner status={shell.updateStatus} />
 
           {/* 2e. Bottom Arc Space Carousel Bar */}
           <footer className="zan-space-bar" aria-label="Spaces">

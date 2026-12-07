@@ -13,6 +13,7 @@ import {
   type ZanShortcutId,
 } from "../core/shortcuts";
 import { ShellIcon } from "./Icons";
+import { describeUpdateStatus } from "../core/updateStatus";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -480,6 +481,28 @@ export function SettingsModal({
                   </div>
                 </div>
               )}
+
+              {(() => {
+                const upd = describeUpdateStatus(shell.updateStatus, shell.hostInfo?.chromiumVersion);
+                return (
+                  <div className="zan-settings-row">
+                    <div className="zan-settings-row-info">
+                      <span className="zan-settings-row-title">Updates</span>
+                      <span className="zan-settings-row-desc">{upd.title}</span>
+                    </div>
+                    <div className="zan-settings-row-actions">
+                      <button
+                        type="button"
+                        className="zan-settings-chip-btn"
+                        disabled={shell.checkingUpdates}
+                        onClick={() => void shell.checkForUpdates()}
+                      >
+                        {shell.checkingUpdates ? "Refreshing…" : "Refresh"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="zan-settings-footer" style={{ marginTop: "auto" }}>
                 <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
