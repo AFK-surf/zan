@@ -42,9 +42,10 @@ export type {
   ZanWindowInfo,
 };
 
+import type { AutoArchiveHours } from "./autoArchive";
 import type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap } from "./shortcuts";
 
-export type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
+export type { AutoArchiveHours, ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
 
 export type SpaceThemeMode = "auto" | "light" | "dark";
 
@@ -249,4 +250,5 @@ export interface PersistedShellData {
   pageZoomByHost: Record<string, number>;
   shortcuts?: Partial<ZanShortcutMap>;
   disabledGlobalShortcuts?: ZanGlobalShortcutId[];
+  autoArchiveHours?: AutoArchiveHours;
 }

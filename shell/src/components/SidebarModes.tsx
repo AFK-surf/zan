@@ -3,6 +3,7 @@ import type { LibraryFile, LibrarySection } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import { ShellIcon, SiteTile } from "./Icons";
 import { SpaceThemeEditor } from "./SpaceThemeEditor";
+import { formatAutoArchiveLabel } from "../core/autoArchive";
 
 const LIBRARY_SECTIONS: Array<{ key: LibrarySection; label: string; icon: string; placeholder: string; emptyLine: string }> = [
   { key: "media", label: "Media", icon: "image", placeholder: "Search Media", emptyLine: "Pictures, video and sound you download show up here." },
@@ -397,22 +398,25 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
             )}
 
             {shell.librarySection === "archived" && (
-              archived.length === 0 ? (
-                <EmptySection icon={activeSec.icon} line={activeSec.emptyLine} />
-              ) : (
-                <>
-                  {!shell.hasBrowserDataHost && (
-                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                      <button
-                        type="button"
-                        onClick={shell.clearArchivedTabs}
-                        style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)", padding: "2px 6px" }}
-                      >
-                        Clear all
-                      </button>
-                    </div>
+              <>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, padding: "0 2px" }}>
+                  <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                    Auto-archive: {formatAutoArchiveLabel(shell.autoArchiveHours)} · Kept 30d
+                  </span>
+                  {shell.data.archivedTabs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={shell.clearArchivedTabs}
+                      style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)", padding: "2px 6px" }}
+                    >
+                      {shell.hasBrowserDataHost ? "Clear 30d archive" : "Clear archived"}
+                    </button>
                   )}
-                  {archived.map((item) => (
+                </div>
+                {archived.length === 0 ? (
+                  <EmptySection icon={activeSec.icon} line={activeSec.emptyLine} />
+                ) : (
+                  archived.map((item) => (
                     <button
                       key={item.id}
                       type="button"
@@ -424,14 +428,16 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                         <SiteTile url={item.url} size={18} isNativeHost={shell.isNativeHost} />
                         <div className="zan-library-meta">
                           <span className="zan-library-name">{item.title}</span>
-                          <span className="zan-library-sub">Restore</span>
+                          <span className="zan-library-sub">
+                            {item.kind === "archived" ? "Archived · Restore" : "Closed · Restore"}
+                          </span>
                         </div>
                         <ShellIcon name="undo" size={14} />
                       </div>
                     </button>
-                  ))}
-                </>
-              )
+                  ))
+                )}
+              </>
             )}
           </div>
 

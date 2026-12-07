@@ -40,6 +40,20 @@ import type {
   ZanWindowInfo,
 } from "./types";
 import { describeUpdateStatus, fetchUpdateStatus, type UpdateStatusPayload } from "./updateStatus";
+import {
+  applyPendingTabPlacements,
+  compactTabActivityMap,
+  DEFAULT_AUTO_ARCHIVE_HOURS,
+  isTabProtectedFromArchive,
+  mergeArchivedTabLists,
+  normalizeAutoArchiveHours,
+  normalizePlacementUrlKey,
+  pruneArchivedTabs,
+  reconcileTabActivity,
+  selectAutoArchiveCandidates,
+  type AutoArchiveHours,
+  type PendingTabPlacement,
+} from "./autoArchive";
 import { getZanBridge, type ZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
 import {
@@ -72,6 +86,7 @@ import {
 import {
   cleanTrackingUrl,
   createSpaceDefaultTheme,
+  isBlankOrNewTabUrl,
   isNavigableUrlLike,
   resolveNavigationInput,
   shellUrlParts,
@@ -82,6 +97,8 @@ import { normalizeShortcutMap } from "./shortcuts";
 
 const STORAGE_KEY = "zan.shell.v1";
 const TAB_SLOTS_STORAGE_KEY = "zan.shell.tabSlots.v1";
+const TAB_ACTIVITY_STORAGE_KEY = "zan.shell.tabActivity.v1";
+const SESSION_TAB_ACTIVITY_KEY = "zan.shell.tabActivityById.v1";
 const TAB_SLOTS_PRESENCE_CHANNEL = "zan-shell-slots-presence";
 const TAB_SLOTS_LOCK_PREFIX = "zan-tab-slot-win:";
 const TAB_SPACE_SESSION_KEY = "zan.shell.tabSpaces.v1";
@@ -605,11 +622,12 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
         )
       : parsed.history
     : base.history;
-  const archivedTabs = Array.isArray(parsed.archivedTabs)
+  const rawArchivedTabs = Array.isArray(parsed.archivedTabs)
     ? needsSeedStrip
       ? parsed.archivedTabs.filter((a) => !LEGACY_DEMO_ARCHIVED_IDS.has(a.id))
       : parsed.archivedTabs
     : base.archivedTabs;
+  const archivedTabs = pruneArchivedTabs(rawArchivedTabs, Date.now());
   const downloads = Array.isArray(parsed.downloads)
     ? needsSeedStrip
       ? parsed.downloads.filter((d) => !LEGACY_DEMO_DOWNLOAD_IDS.has(d.id))
@@ -644,6 +662,7 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
     tabMetaByUrl,
     pageZoomByHost:
       parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
+    autoArchiveHours: normalizeAutoArchiveHours(parsed.autoArchiveHours),
   };
 }
 
@@ -724,6 +743,7 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
       appearanceOverride: "system",
       sidebarWidth: 240,
       pageZoomByHost: {},
+      autoArchiveHours: DEFAULT_AUTO_ARCHIVE_HOURS,
     };
   }
 
@@ -881,6 +901,7 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
     appearanceOverride: "system",
     sidebarWidth: 240,
     pageZoomByHost: {},
+    autoArchiveHours: DEFAULT_AUTO_ARCHIVE_HOURS,
   };
 }
 
@@ -910,10 +931,14 @@ function loadPersistedData(isNativeHost: boolean): PersistedShellData {
       boosts: Array.isArray(parsed.boosts) ? parsed.boosts : base.boosts,
       bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : base.bookmarks,
       history: Array.isArray(parsed.history) ? parsed.history : base.history,
-      archivedTabs: Array.isArray(parsed.archivedTabs) ? parsed.archivedTabs : base.archivedTabs,
+      archivedTabs: pruneArchivedTabs(
+        Array.isArray(parsed.archivedTabs) ? parsed.archivedTabs : base.archivedTabs,
+        Date.now(),
+      ),
       downloads: Array.isArray(parsed.downloads) ? parsed.downloads : base.downloads,
       tabMetaByUrl: parsed.tabMetaByUrl && typeof parsed.tabMetaByUrl === "object" ? parsed.tabMetaByUrl : base.tabMetaByUrl,
       pageZoomByHost: parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
+      autoArchiveHours: normalizeAutoArchiveHours(parsed.autoArchiveHours),
     };
   } catch {
     const base = defaultPersistedData(isNativeHost);
@@ -927,6 +952,64 @@ function savePersistedData(data: PersistedShellData) {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   } catch {
     // ignore quota errors
+  }
+}
+
+function loadTabActivityMap(): Record<string, number> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(TAB_ACTIVITY_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return compactTabActivityMap(parsed as Record<string, number>);
+  } catch {
+    return {};
+  }
+}
+
+function saveTabActivityMap(updates: Record<string, number>) {
+  if (typeof window === "undefined") return;
+  try {
+    // Merge with latest on-disk entries (keeping max timestamp per URL) so multi-window writes never clobber.
+    const existing = loadTabActivityMap();
+    for (const [url, ts] of Object.entries(updates)) {
+      if (typeof ts === "number" && Number.isFinite(ts) && (existing[url] === undefined || ts > existing[url])) {
+        existing[url] = ts;
+      }
+    }
+    window.localStorage.setItem(TAB_ACTIVITY_STORAGE_KEY, JSON.stringify(compactTabActivityMap(existing)));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function loadSessionTabActivityById(): Record<number, number> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_TAB_ACTIVITY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<number, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const id = Number(k);
+      if (Number.isInteger(id) && typeof v === "number" && Number.isFinite(v)) {
+        out[id] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionTabActivityById(map: Record<number, number>) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(SESSION_TAB_ACTIVITY_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
   }
 }
 
@@ -1011,6 +1094,8 @@ export function useZanShell() {
   activeSpaceIdRef.current = data.activeSpaceId;
   const [tabFolderById, setTabFolderById] = useState<Record<number, string>>(() => initialSessionFolders.current || {});
   const tabFolderMemoryRef = useRef<Record<number, string>>(initialSessionFolders.current || {});
+  const pendingTabPlacementRef = useRef<Map<string, PendingTabPlacement[]>>(new Map());
+  const awaitingUrlTabIdsRef = useRef<Set<number>>(new Set());
   const restorePoolRef = useRef<Map<string, TabSpaceSlot[]> | null>(null);
   const restoreClaimedRef = useRef<boolean>(false);
   const restoreActiveRef = useRef<boolean>(!hasInitialSessionTabsRef.current);
@@ -1683,6 +1768,7 @@ export function useZanShell() {
     const validFolderIds = new Set(data.folders.map((f) => f.id));
     const fallbackSpaceId = data.spaces[0]?.id || "work";
     const activePool = restoreActiveRef.current ? restorePoolRef.current : null;
+    const prevTabIds = new Set(Object.keys(tabSpaceMemoryRef.current).map(Number));
     const { spaces: nextSpaces, folders: nextFolders } = reconcileTabsWithRestorePool(
       rawTabs,
       tabSpaceMemoryRef.current,
@@ -1694,6 +1780,22 @@ export function useZanShell() {
       validFolderIds,
       fallbackSpaceId,
     );
+    // Apply explicit placement for newly created tabs (e.g., Undo auto-archive Space restoration),
+    // handling real Chromium's two-frame createTab lifecycle (empty-URL frame 1 -> committed URL frame 2).
+    const { tabsToPin } = applyPendingTabPlacements({
+      rawTabs,
+      prevTabIds,
+      awaitingUrlTabIds: awaitingUrlTabIdsRef.current,
+      pendingByUrl: pendingTabPlacementRef.current,
+      nextSpaces,
+      nextFolders,
+      validSpaceIds,
+      validFolderIds,
+      nowMs: Date.now(),
+    });
+    for (const pinTabId of tabsToPin) {
+      void bridge.setTabPinned(pinTabId, true);
+    }
     tabSpaceMemoryRef.current = nextSpaces;
     tabFolderMemoryRef.current = nextFolders;
     saveSessionTabSpaces(nextSpaces);
@@ -1909,29 +2011,79 @@ export function useZanShell() {
     [bridge, hasOmniboxHost, recordHistory, finishColdStartRestore],
   );
 
+  const queueTabPlacement = useCallback(
+    (url: string, placement: { spaceId: string; folderId: string; pinned?: boolean }) => {
+      const key = normalizePlacementUrlKey(url);
+      if (!key) return;
+      const list = pendingTabPlacementRef.current.get(key) || [];
+      list.push({ ...placement, enqueuedAt: Date.now() });
+      pendingTabPlacementRef.current.set(key, list);
+    },
+    [],
+  );
+
+  const refreshClosedTimerRef = useRef<number | null>(null);
+  const scheduleRefreshNativeClosedTabs = useCallback(() => {
+    if (!hasBrowserDataHost || typeof window === "undefined") return;
+    if (refreshClosedTimerRef.current !== null) {
+      window.clearTimeout(refreshClosedTimerRef.current);
+    }
+    refreshClosedTimerRef.current = window.setTimeout(() => {
+      refreshClosedTimerRef.current = null;
+      void refreshNativeClosedTabs();
+    }, 120);
+  }, [hasBrowserDataHost, refreshNativeClosedTabs]);
+
+  useEffect(() => () => {
+    if (refreshClosedTimerRef.current !== null) {
+      window.clearTimeout(refreshClosedTimerRef.current);
+      refreshClosedTimerRef.current = null;
+    }
+  }, []);
+
   const closeTab = useCallback(
-    async (id: number, kind: "closed" | "archived" = "closed") => {
+    async (id: number, kind: "closed" | "archived" = "closed"): Promise<string | null> => {
       const target = tabs.find((t) => t.id === id);
-      if (!hasBrowserDataHost && target && target.url && target.url !== "chrome://newtab/") {
+      const closed = await bridge.closeTab(id);
+      if (closed === false) {
+        return null;
+      }
+      // On real Chromium, CloseWebContentsAt resolves immediately even when a beforeunload dialog
+      // intercepts closing and keeps the tab alive. Verify the tab actually disappeared before
+      // persisting an archived row or reporting success.
+      if (bridge.isNativeHost) {
+        await new Promise((r) => window.setTimeout(r, 120));
+        const liveSnap = await bridge.getSnapshot().catch(() => null);
+        if (liveSnap && liveSnap.tabs.some((t) => t.id === id)) {
+          return null;
+        }
+      }
+      let archivedId: string | null = null;
+      if (
+        (kind === "archived" || !hasBrowserDataHost) &&
+        target &&
+        target.url &&
+        !isBlankOrNewTabUrl(target.url)
+      ) {
+        const now = Date.now();
+        archivedId = `${kind}-${now}-${target.id}`;
         const entry: ArchivedTabItem = {
-          id: `${kind}-${Date.now()}-${target.id}`,
+          id: archivedId,
           title: target.title || shellUrlParts(target.url).host || "Untitled",
           url: target.url,
           spaceId: target.spaceId,
-          archivedAt: Date.now(),
+          archivedAt: now,
           kind,
         };
         setData((prev) => ({
           ...prev,
-          archivedTabs: [entry, ...prev.archivedTabs].slice(0, 80),
+          archivedTabs: pruneArchivedTabs([entry, ...prev.archivedTabs], now),
         }));
       }
-      await bridge.closeTab(id);
-      if (hasBrowserDataHost) {
-        window.setTimeout(() => void refreshNativeClosedTabs(), 120);
-      }
+      scheduleRefreshNativeClosedTabs();
+      return archivedId;
     },
-    [bridge, tabs, hasBrowserDataHost, refreshNativeClosedTabs],
+    [bridge, tabs, hasBrowserDataHost, scheduleRefreshNativeClosedTabs],
   );
 
   const navigate = useCallback(
@@ -2266,25 +2418,60 @@ export function useZanShell() {
   // === Clear Today Tabs + Undo Toast ===
   const clearTodayTabs = useCallback(async () => {
     const toClose = tabs.filter(
-      (t) => t.spaceId === data.activeSpaceId && !t.pinned && !t.favoriteId && !t.folderId && !t.active,
+      (t) =>
+        t.spaceId === data.activeSpaceId &&
+        !t.pinned &&
+        !t.favoriteId &&
+        !t.folderId &&
+        !t.active &&
+        !t.playingAudio &&
+        !t.inPip &&
+        !t.splitId,
     );
     if (toClose.length === 0) return;
-    const saved = toClose.map((t) => ({ title: t.title, url: t.url, spaceId: t.spaceId }));
+    const saved: Array<{ archivedId: string | null; title: string; url: string; spaceId: string }> = [];
     for (const t of toClose) {
-      await closeTab(t.id, "archived");
+      try {
+        const archivedId = await closeTab(t.id, "archived");
+        if (archivedId) {
+          saved.push({ archivedId, title: t.title, url: t.url, spaceId: t.spaceId });
+        }
+      } catch {
+        // continue clearing remaining tabs
+      }
     }
+    if (saved.length === 0) return;
     showToast({
       kind: "info",
       title: `Cleared ${saved.length} Today ${saved.length === 1 ? "tab" : "tabs"}`,
+      subtitle: "Saved in Library → Archived for 30 days",
       actionLabel: "Undo",
       onAction: () => {
-        for (const item of saved) {
-          void bridge.createTab(item.url);
+        const restoreNow = Date.now();
+        const prevActiveId = tabsRef.current.find((t) => t.active)?.id;
+        const restoredIds = new Set(saved.map((s) => s.archivedId).filter((x): x is string => Boolean(x)));
+        const updates: Record<string, number> = {};
+        void (async () => {
+          for (const item of saved) {
+            updates[item.url] = restoreNow;
+            queueTabPlacement(item.url, { spaceId: item.spaceId, folderId: "" });
+            await bridge.createTab(item.url).catch(() => {});
+          }
+          if (prevActiveId !== undefined) {
+            await bridge.activateTab(prevActiveId).catch(() => {});
+          }
+        })();
+        saveTabActivityMap(updates);
+        if (restoredIds.size > 0) {
+          setData((prev) => ({
+            ...prev,
+            archivedTabs: prev.archivedTabs.filter((a) => !restoredIds.has(a.id)),
+          }));
         }
         setToast(null);
       },
     });
-  }, [tabs, data.activeSpaceId, closeTab, showToast, bridge]);
+  }, [tabs, data.activeSpaceId, closeTab, showToast, bridge, queueTabPlacement]);
 
   // === Spaces ===
   const selectSpace = useCallback(
@@ -2645,17 +2832,29 @@ export function useZanShell() {
           // Older hosts without "restoreTab" fall back to restoreClosedTab below.
         }
       }
-      const effectiveList = hasBrowserDataHost ? [...nativeClosedTabs, ...data.archivedTabs] : data.archivedTabs;
+      const effectiveList = hasBrowserDataHost
+        ? mergeArchivedTabLists(nativeClosedTabs, data.archivedTabs)
+        : data.archivedTabs;
       const target = item || effectiveList[0];
       if (!target) return;
+      if (target.spaceId) {
+        queueTabPlacement(target.url, { spaceId: target.spaceId, folderId: "" });
+      }
       if (target.nativeSessionId && hasBrowserDataHost && typeof bridge.restoreClosedTab === "function") {
         const ok = await bridge.restoreClosedTab(target.nativeSessionId).catch(() => false);
         if (ok) {
+          setData((prev) => ({
+            ...prev,
+            archivedTabs: prev.archivedTabs.filter((a) => a.id !== target.id),
+          }));
           await refreshNativeClosedTabs();
           return;
         }
-        showToast({ kind: "info", title: "Could not restore closed tab" });
-        return;
+        // If native TabRestore session expired, fall through to direct URL open when possible.
+        if (!target.id.startsWith("archived-")) {
+          showToast({ kind: "info", title: "Could not restore closed tab" });
+          return;
+        }
       }
       const opened = await openExactUrl(target.url, true);
       if (opened) {
@@ -2665,7 +2864,7 @@ export function useZanShell() {
         }));
       }
     },
-    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs, bridge, refreshNativeClosedTabs, showToast, openExactUrl],
+    [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs, bridge, refreshNativeClosedTabs, showToast, openExactUrl, queueTabPlacement],
   );
 
   const clearArchivedTabs = useCallback(() => {
@@ -2998,6 +3197,137 @@ export function useZanShell() {
       window.clearInterval(id);
     };
   }, [surface, overlay.kind]);
+
+  // === Today Auto-Archive (default 12h idle) + 30-day Recently Cleaned ===
+  const autoArchiveHours = normalizeAutoArchiveHours(data.autoArchiveHours);
+  const tabLastActiveByIdRef = useRef<Record<number, number> | null>(null);
+  if (tabLastActiveByIdRef.current === null) {
+    tabLastActiveByIdRef.current = loadSessionTabActivityById();
+  }
+  const hasHydratedTabActivityRef = useRef<boolean>(false);
+  const lastActiveTabIdRef = useRef<number | null>(null);
+  const tabsRef = useRef<ShellTab[]>(tabs);
+  tabsRef.current = tabs;
+  const tabLastActiveByUrlRef = useRef<Record<string, number> | null>(null);
+  if (tabLastActiveByUrlRef.current === null) {
+    tabLastActiveByUrlRef.current = loadTabActivityMap();
+  }
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
+
+  const setAutoArchiveHours = useCallback(
+    (hours: AutoArchiveHours) => {
+      setData((prev) => ({ ...prev, autoArchiveHours: normalizeAutoArchiveHours(hours) }));
+    },
+    [setData],
+  );
+
+  // Track last-active timestamp for open tabs (stored in dedicated TAB_ACTIVITY_STORAGE_KEY
+  // + per-tab sessionStorage so cold-start restarts & reloadShell() both preserve idle timestamps).
+  useEffect(() => {
+    if (surface !== "shell" || tabs.length === 0) return;
+    const now = Date.now();
+    // Even when a single-batch cold start finishes restore synchronously in the earlier useEffect,
+    // the very first non-empty tabs hydration MUST inherit persisted URL timestamps.
+    const isColdStartHydration = !hasHydratedTabActivityRef.current || restoreActiveRef.current;
+    const res = reconcileTabActivity(
+      tabs,
+      lastActiveTabIdRef.current,
+      tabLastActiveByIdRef.current || {},
+      tabLastActiveByUrlRef.current || {},
+      now,
+      isColdStartHydration,
+    );
+    hasHydratedTabActivityRef.current = true;
+    tabLastActiveByIdRef.current = res.nextById;
+    lastActiveTabIdRef.current = res.nextActiveTabId;
+    saveSessionTabActivityById(res.nextById);
+    if (res.hasUrlUpdate) {
+      const merged = compactTabActivityMap({
+        ...(tabLastActiveByUrlRef.current || {}),
+        ...res.urlUpdates,
+      });
+      tabLastActiveByUrlRef.current = merged;
+      saveTabActivityMap(res.urlUpdates);
+    }
+  }, [surface, tabs]);
+
+  // Periodically sweep idle Today tabs older than autoArchiveHours (skips audio, PiP, pinned, favorite, folder, split, active).
+  useEffect(() => {
+    if (surface !== "shell" || autoArchiveHours <= 0) return;
+    let cancelled = false;
+    const sweepIdle = async () => {
+      if (cancelled || restoreActiveRef.current) return;
+      const now = Date.now();
+      const currentActive = tabsRef.current.find((t) => t.active);
+      if (currentActive && tabLastActiveByIdRef.current) {
+        tabLastActiveByIdRef.current[currentActive.id] = now;
+      }
+      const candidates = selectAutoArchiveCandidates(
+        tabsRef.current,
+        tabLastActiveByIdRef.current || {},
+        tabLastActiveByUrlRef.current || {},
+        now,
+        autoArchiveHours,
+      );
+      if (candidates.length === 0) return;
+      const saved: Array<{ id: number; archivedId: string; title: string; url: string; spaceId: string }> = [];
+      for (const tab of candidates) {
+        if (cancelled) return;
+        const live = tabsRef.current.find((t) => t.id === tab.id);
+        if (!live || isTabProtectedFromArchive(live) || tabsRef.current.length <= 1) continue;
+        try {
+          const archivedId = await closeTabRef.current(live.id, "archived");
+          if (archivedId) {
+            saved.push({ id: live.id, archivedId, title: live.title, url: live.url, spaceId: live.spaceId });
+          }
+        } catch {
+          // continue sweeping remaining idle tabs
+        }
+      }
+      if (!cancelled && saved.length > 0) {
+        showToast({
+          kind: "info",
+          title: `Auto-archived ${saved.length} idle Today ${saved.length === 1 ? "tab" : "tabs"}`,
+          subtitle: "Kept in Library → Archived for 30 days",
+          actionLabel: "Undo",
+          onAction: () => {
+            const restoreNow = Date.now();
+            const prevActiveId = tabsRef.current.find((t) => t.active)?.id;
+            const restoredIds = new Set(saved.map((s) => s.archivedId));
+            const updates: Record<string, number> = {};
+            void (async () => {
+              for (const item of saved) {
+                updates[item.url] = restoreNow;
+                queueTabPlacement(item.url, { spaceId: item.spaceId, folderId: "" });
+                await bridge.createTab(item.url).catch(() => {});
+              }
+              if (prevActiveId !== undefined) {
+                await bridge.activateTab(prevActiveId).catch(() => {});
+              }
+            })();
+            tabLastActiveByUrlRef.current = compactTabActivityMap({
+              ...(tabLastActiveByUrlRef.current || {}),
+              ...updates,
+            });
+            saveTabActivityMap(updates);
+            setData((prev) => ({
+              ...prev,
+              archivedTabs: prev.archivedTabs.filter((a) => !restoredIds.has(a.id)),
+            }));
+            setToast(null);
+          },
+        });
+      }
+    };
+    const initialTimer = window.setTimeout(() => void sweepIdle(), 10_000);
+    const intervalId = window.setInterval(() => void sweepIdle(), 5 * 60_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [surface, autoArchiveHours, restoreSettledSeq, bridge, showToast, queueTabPlacement]);
 
   const checkForUpdates = useCallback(async () => {
     setCheckingUpdates(true);
@@ -3376,9 +3706,9 @@ export function useZanShell() {
   const effectiveBookmarks = hasBrowserDataHost ? nativeBookmarks : data.bookmarks;
   const effectiveHistory = hasBrowserDataHost ? nativeHistory : data.history;
   const effectiveDownloads = hasBrowserDataHost ? nativeDownloads : data.downloads;
-  // Preserve pre-v0.3.0 local archived entries below native TabRestore rows; new closes only write natively.
+  // Merge native TabRestore rows with 30-day persisted archived tabs, deduplicating closes within 10s.
   const effectiveArchivedTabs = useMemo(
-    () => (hasBrowserDataHost ? [...nativeClosedTabs, ...data.archivedTabs] : data.archivedTabs),
+    () => (hasBrowserDataHost ? mergeArchivedTabLists(nativeClosedTabs, data.archivedTabs) : data.archivedTabs),
     [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs],
   );
 
@@ -3436,6 +3766,8 @@ export function useZanShell() {
     updateStatus,
     checkingUpdates,
     checkForUpdates,
+    autoArchiveHours,
+    setAutoArchiveHours,
     setAutoPipMode,
     toggleTabPictureInPicture,
     extensions,

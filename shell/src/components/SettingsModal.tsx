@@ -13,6 +13,7 @@ import {
   type ZanShortcutId,
 } from "../core/shortcuts";
 import { ShellIcon } from "./Icons";
+import { AUTO_ARCHIVE_OPTIONS } from "../core/autoArchive";
 import { describeUpdateStatus } from "../core/updateStatus";
 
 const FOCUSABLE_SELECTOR =
@@ -491,6 +492,26 @@ export function SettingsModal({
                   </div>
                 </div>
               )}
+
+              <div className="zan-settings-row">
+                <div className="zan-settings-row-info">
+                  <span className="zan-settings-row-title">Auto-archive Today tabs</span>
+                  <span className="zan-settings-row-desc">Clean idle unpinned tabs (kept 30d in Library)</span>
+                </div>
+                <div className="zan-settings-row-actions">
+                  {AUTO_ARCHIVE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={shell.autoArchiveHours === opt.value}
+                      className={`zan-settings-chip-btn${shell.autoArchiveHours === opt.value ? " is-selected" : ""}`}
+                      onClick={() => shell.setAutoArchiveHours(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               {(() => {
                 const upd = describeUpdateStatus(shell.updateStatus, shell.hostInfo?.chromiumVersion);
