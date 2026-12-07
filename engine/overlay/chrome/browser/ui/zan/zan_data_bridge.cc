@@ -119,13 +119,20 @@ base::DictValue SerializeDownloadItem(download::DownloadItem* item) {
   d.Set("state", DownloadStateToString(item->GetState()));
   d.Set("receivedBytes", static_cast<double>(item->GetReceivedBytes()));
   d.Set("totalBytes", static_cast<double>(item->GetTotalBytes()));
+  const bool is_dangerous = item->IsDangerous();
+  const bool is_insecure = item->IsInsecure();
   d.Set("paused", item->IsPaused());
   d.Set("canResume", item->CanResume());
-  d.Set("isDangerous", item->IsDangerous());
-  d.Set("dangerType", std::string(download::GetDownloadDangerTypeString(
-                          item->GetDangerType())));
+  d.Set("isDangerous", is_dangerous || is_insecure);
+  d.Set("isInsecure", is_insecure);
+  d.Set("dangerType",
+        is_insecure && !is_dangerous
+            ? std::string("INSECURE_DOWNLOAD")
+            : std::string(download::GetDownloadDangerTypeString(
+                  item->GetDangerType())));
   d.Set("canOpen",
-        item->GetState() == download::DownloadItem::COMPLETE &&
+        !is_dangerous && !is_insecure &&
+            item->GetState() == download::DownloadItem::COMPLETE &&
             item->CanOpenDownload());
   d.Set("startTimeMs", item->GetStartTime().InMillisecondsFSinceUnixEpoch());
   return d;

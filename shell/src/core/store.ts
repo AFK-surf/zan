@@ -48,6 +48,7 @@ import {
   formatByteSize,
   hostSupportsBrowserData,
   hostSupportsDownloadControls,
+  hostSupportsNativePages,
   hostSupportsNavHistory,
   hostSupportsPagePrimitives,
   hostSupportsPopupBlocker,
@@ -73,7 +74,9 @@ import {
 } from "./theme";
 
 const STORAGE_KEY = "zan.shell.v1";
+const TAB_SLOTS_STORAGE_KEY = "zan.shell.tabSlots.v1";
 const TAB_SPACE_SESSION_KEY = "zan.shell.tabSpaces.v1";
+const TAB_FOLDER_SESSION_KEY = "zan.shell.tabFolders.v1";
 const ACTIVE_SPACE_SESSION_KEY = "zan.shell.activeSpace.v1";
 const ACTIVE_WINDOW_KEY = "zan.shell.activeWindowId.v1";
 const CMD_BUS_CHANNEL = "zan-shell-cmd";
@@ -182,31 +185,200 @@ export function reconcileTabSpaceMap(
   return next;
 }
 
-export function buildTabMetaSlotsByUrl(
+export function buildLiveWindowTabSlots(
   tabs: ReadonlyArray<{ url: string; spaceId: string; folderId: string }>,
-  existing: Record<string, TabSpaceSlot[]> = {},
-  maxUrls = 200,
 ): Record<string, TabSpaceSlot[]> {
-  const grouped = new Map<string, TabSpaceSlot[]>();
+  const out: Record<string, TabSpaceSlot[]> = {};
   for (const t of tabs) {
     if (!t.url || t.url === "about:blank" || t.url === "chrome://newtab/") continue;
-    const list = grouped.get(t.url) || [];
+    const list = out[t.url] || (out[t.url] = []);
     list.push(t.folderId ? { spaceId: t.spaceId, folderId: t.folderId } : { spaceId: t.spaceId });
-    grouped.set(t.url, list);
   }
-  const merged: Record<string, TabSpaceSlot[]> = { ...existing };
-  for (const [url, slots] of grouped.entries()) {
-    merged[url] = slots;
+  return out;
+}
+
+interface WindowTabSlotsRecord {
+  updatedAt: number;
+  closed?: boolean;
+  slots: Record<string, TabSpaceSlot[]>;
+}
+
+interface PersistedTabSlotsStore {
+  windows: Record<string, WindowTabSlotsRecord>;
+}
+
+function readTabSlotsStore(): PersistedTabSlotsStore {
+  if (typeof window === "undefined") return { windows: {} };
+  try {
+    const raw = window.localStorage.getItem(TAB_SLOTS_STORAGE_KEY);
+    if (!raw) return { windows: {} };
+    const parsed = JSON.parse(raw) as Partial<PersistedTabSlotsStore>;
+    if (!parsed || typeof parsed.windows !== "object" || !parsed.windows) {
+      return { windows: {} };
+    }
+    return { windows: { ...parsed.windows } };
+  } catch {
+    return { windows: {} };
   }
-  const keys = Object.keys(merged);
-  if (keys.length > maxUrls) {
-    const activeUrls = new Set(grouped.keys());
-    for (const k of keys) {
-      if (Object.keys(merged).length <= maxUrls) break;
-      if (!activeUrls.has(k)) delete merged[k];
+}
+
+function writeTabSlotsStore(store: PersistedTabSlotsStore): void {
+  if (typeof window === "undefined") return;
+  try {
+    // Prune oldest closed window records beyond 12 to keep storage bounded.
+    const entries = Object.entries(store.windows);
+    if (entries.length > 12) {
+      const closed = entries
+        .filter(([, rec]) => rec?.closed)
+        .sort((a, b) => (a[1]?.updatedAt || 0) - (b[1]?.updatedAt || 0));
+      for (const [key] of closed) {
+        if (Object.keys(store.windows).length <= 12) break;
+        delete store.windows[key];
+      }
+    }
+    window.localStorage.setItem(TAB_SLOTS_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function cloneSlotsToPool(slots: Record<string, TabSpaceSlot[]>): Map<string, TabSpaceSlot[]> {
+  const pool = new Map<string, TabSpaceSlot[]>();
+  for (const [url, list] of Object.entries(slots)) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    const valid = list
+      .filter((s) => s && typeof s.spaceId === "string" && s.spaceId.length > 0)
+      .map((s) => (s.folderId ? { spaceId: s.spaceId, folderId: s.folderId } : { spaceId: s.spaceId }));
+    if (valid.length > 0) pool.set(url, valid);
+  }
+  return pool;
+}
+
+export function claimColdStartSlotPool(windowId: string): Map<string, TabSpaceSlot[]> {
+  const store = readTabSlotsStore();
+  const exact = store.windows[windowId];
+  if (exact && exact.slots && Object.keys(exact.slots).length > 0) {
+    exact.closed = false;
+    exact.updatedAt = Date.now();
+    writeTabSlotsStore(store);
+    return cloneSlotsToPool(exact.slots);
+  }
+  // Never steal slots from another currently live window; only claim closed windows from prior sessions.
+  const closedCandidates = Object.entries(store.windows)
+    .filter(([k, rec]) => k !== windowId && rec?.closed && rec.slots && Object.keys(rec.slots).length > 0)
+    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  if (closedCandidates.length > 0) {
+    const [oldKey, rec] = closedCandidates[0];
+    delete store.windows[oldKey];
+    writeTabSlotsStore(store);
+    return cloneSlotsToPool(rec.slots);
+  }
+  return new Map();
+}
+
+export function saveWindowTabSlots(
+  windowId: string,
+  slots: Record<string, TabSpaceSlot[]>,
+  closed = false,
+): void {
+  if (!windowId) return;
+  const store = readTabSlotsStore();
+  const prev = store.windows[windowId];
+  if (prev && Boolean(prev.closed) === closed && JSON.stringify(prev.slots) === JSON.stringify(slots)) {
+    return;
+  }
+  store.windows[windowId] = { updatedAt: Date.now(), closed, slots };
+  writeTabSlotsStore(store);
+}
+
+export function reconcileTabsWithRestorePool(
+  rawTabs: ReadonlyArray<{ id: number; url: string }>,
+  prevSpaces: Record<number, string>,
+  prevFolders: Record<number, string>,
+  restorePool: Map<string, TabSpaceSlot[]> | null,
+  legacyTabMetaByUrl: Record<string, { spaceId: string; folderId?: string }>,
+  activeSpaceId: string,
+  validSpaceIds: Set<string>,
+  validFolderIds: Set<string>,
+  fallbackSpaceId: string,
+): { spaces: Record<number, string>; folders: Record<number, string> } {
+  const nextSpaces: Record<number, string> = {};
+  const nextFolders: Record<number, string> = {};
+  const defaultSpace = validSpaceIds.has(activeSpaceId) ? activeSpaceId : fallbackSpaceId;
+
+  // Pass 1: preserve existing tab.id assignments verbatim.
+  for (const t of rawTabs) {
+    const existing = prevSpaces[t.id];
+    if (existing && validSpaceIds.has(existing)) {
+      nextSpaces[t.id] = existing;
+      const existingFolder = prevFolders[t.id];
+      if (existingFolder !== undefined) {
+        nextFolders[t.id] = existingFolder && validFolderIds.has(existingFolder) ? existingFolder : "";
+      }
     }
   }
-  return merged;
+
+  // Pass 2: assign unseen tabs. Cold-start restore consumes from restorePool once
+  // (bringing both spaceId and folderId per slot); live runtime tabs always land in activeSpaceId.
+  for (const t of rawTabs) {
+    if (nextSpaces[t.id]) continue;
+    if (restorePool) {
+      const queue = restorePool.get(t.url);
+      if (queue && queue.length > 0) {
+        let matched: TabSpaceSlot | undefined;
+        while (queue.length > 0 && !matched) {
+          const cand = queue.shift()!;
+          if (validSpaceIds.has(cand.spaceId)) matched = cand;
+        }
+        if (queue.length === 0) restorePool.delete(t.url);
+        if (matched) {
+          nextSpaces[t.id] = matched.spaceId;
+          nextFolders[t.id] =
+            matched.folderId && validFolderIds.has(matched.folderId) ? matched.folderId : "";
+          continue;
+        }
+      }
+      // One-time upgrade fallback for users upgrading from v0.3.1 who only had tabMetaByUrl.
+      const legacy = legacyTabMetaByUrl[t.url];
+      if (legacy && validSpaceIds.has(legacy.spaceId)) {
+        nextSpaces[t.id] = legacy.spaceId;
+        nextFolders[t.id] =
+          legacy.folderId && validFolderIds.has(legacy.folderId) ? legacy.folderId : "";
+        continue;
+      }
+    }
+    nextSpaces[t.id] = defaultSpace;
+    nextFolders[t.id] = "";
+  }
+  return { spaces: nextSpaces, folders: nextFolders };
+}
+
+function loadSessionTabFolders(): Record<number, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.sessionStorage.getItem(TAB_FOLDER_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<number, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const id = Number(k);
+      if (Number.isFinite(id) && typeof v === "string") {
+        out[id] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionTabFolders(map: Record<number, string>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(TAB_FOLDER_SESSION_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function loadSessionTabSpaces(): Record<number, string> {
@@ -321,10 +493,6 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
     archivedTabs,
     downloads,
     tabMetaByUrl,
-    tabMetaSlotsByUrl:
-      parsed.tabMetaSlotsByUrl && typeof parsed.tabMetaSlotsByUrl === "object"
-        ? parsed.tabMetaSlotsByUrl
-        : base.tabMetaSlotsByUrl,
     pageZoomByHost:
       parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
   };
@@ -398,7 +566,6 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
       folders: [],
       favorites: [],
       tabMetaByUrl: {},
-      tabMetaSlotsByUrl: {},
       boosts: [],
       bookmarks: [],
       history: [],
@@ -597,10 +764,6 @@ function loadPersistedData(isNativeHost: boolean): PersistedShellData {
       archivedTabs: Array.isArray(parsed.archivedTabs) ? parsed.archivedTabs : base.archivedTabs,
       downloads: Array.isArray(parsed.downloads) ? parsed.downloads : base.downloads,
       tabMetaByUrl: parsed.tabMetaByUrl && typeof parsed.tabMetaByUrl === "object" ? parsed.tabMetaByUrl : base.tabMetaByUrl,
-      tabMetaSlotsByUrl:
-        parsed.tabMetaSlotsByUrl && typeof parsed.tabMetaSlotsByUrl === "object"
-          ? parsed.tabMetaSlotsByUrl
-          : base.tabMetaSlotsByUrl,
       pageZoomByHost: parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
     };
   } catch {
@@ -688,11 +851,22 @@ export function useZanShell() {
   if (initialSessionSpaces.current === null) {
     initialSessionSpaces.current = loadSessionTabSpaces();
   }
+  const initialSessionFolders = useRef<Record<number, string> | null>(null);
+  if (initialSessionFolders.current === null) {
+    initialSessionFolders.current = loadSessionTabFolders();
+  }
+  const hasInitialSessionTabsRef = useRef<boolean>(Object.keys(initialSessionSpaces.current || {}).length > 0);
   const [tabSpaceById, setTabSpaceById] = useState<Record<number, string>>(() => initialSessionSpaces.current || {});
   const tabSpaceMemoryRef = useRef<Record<number, string>>(initialSessionSpaces.current || {});
   const activeSpaceIdRef = useRef<string>(data.activeSpaceId);
   activeSpaceIdRef.current = data.activeSpaceId;
-  const [tabFolderById, setTabFolderById] = useState<Record<number, string>>({});
+  const [tabFolderById, setTabFolderById] = useState<Record<number, string>>(() => initialSessionFolders.current || {});
+  const tabFolderMemoryRef = useRef<Record<number, string>>(initialSessionFolders.current || {});
+  const restorePoolRef = useRef<Map<string, TabSpaceSlot[]> | null>(null);
+  const restoreClaimedRef = useRef<boolean>(false);
+  const restoreActiveRef = useRef<boolean>(!hasInitialSessionTabsRef.current);
+  const restoreSettleTimerRef = useRef<number | null>(null);
+  const [restoreSettledSeq, setRestoreSettledSeq] = useState<number>(0);
   const [tabAudioById, setTabAudioById] = useState<Record<number, { playing: boolean; muted: boolean }>>({});
   const [tabReaderUrlById, setTabReaderUrlById] = useState<Record<number, string>>({});
 
@@ -890,6 +1064,7 @@ export function useZanShell() {
   const hasDownloadControlsHost = hostSupportsDownloadControls(hostInfo, bridge);
   const hasPopupBlockerHost = hostSupportsPopupBlocker(hostInfo, bridge);
   const hasNavHistoryHost = hostSupportsNavHistory(hostInfo, bridge);
+  const hasNativePagesHost = hostSupportsNativePages(hostInfo);
   const hasPagePrimitivesHost = hostSupportsPagePrimitives(hostInfo, bridge);
   const hasScopedBoostHost = hostSupportsScopedBoost(hostInfo, bridge);
   const hasWindowControlsHost = hostSupportsWindowControls(hostInfo, bridge);
@@ -1252,61 +1427,98 @@ export function useZanShell() {
     return () => window.clearTimeout(timer);
   }, [toast, toastHovered]);
 
+  const finishColdStartRestore = useCallback(() => {
+    if (restoreSettleTimerRef.current !== null) {
+      window.clearTimeout(restoreSettleTimerRef.current);
+      restoreSettleTimerRef.current = null;
+    }
+    if (restoreActiveRef.current) {
+      restoreActiveRef.current = false;
+      restorePoolRef.current = null;
+      setRestoreSettledSeq((n) => n + 1);
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (restoreSettleTimerRef.current !== null) {
+      window.clearTimeout(restoreSettleTimerRef.current);
+      restoreSettleTimerRef.current = null;
+    }
+  }, []);
+
   // Reconcile Chromium snapshot tabs with Farview metadata.
-  // Stamp each tab's owning Space once when first observed so switching Spaces isolates tabs strictly.
+  // Cold-start restore consumes per-window saved URL slots once (surviving incremental snapshots),
+  // after which every newly opened tab lands cleanly in the active Space.
   const rawTabs: ZanTab[] = snapshot?.tabs ?? [];
   useEffect(() => {
     if (rawTabs.length === 0) return;
+    if (surface === "shell" && hostInfo && !restoreClaimedRef.current) {
+      restoreClaimedRef.current = true;
+      if (restoreActiveRef.current) {
+        restorePoolRef.current = claimColdStartSlotPool(windowId);
+      }
+    }
     const validSpaceIds = new Set(data.spaces.map((s) => s.id));
+    const validFolderIds = new Set(data.folders.map((f) => f.id));
     const fallbackSpaceId = data.spaces[0]?.id || "work";
-    const reconciled = reconcileTabSpaceMap(
+    const activePool = restoreActiveRef.current ? restorePoolRef.current : null;
+    const { spaces: nextSpaces, folders: nextFolders } = reconcileTabsWithRestorePool(
       rawTabs,
       tabSpaceMemoryRef.current,
+      tabFolderMemoryRef.current,
+      activePool,
       data.tabMetaByUrl,
       activeSpaceIdRef.current,
       validSpaceIds,
+      validFolderIds,
       fallbackSpaceId,
-      data.tabMetaSlotsByUrl,
     );
-    tabSpaceMemoryRef.current = reconciled;
-    saveSessionTabSpaces(reconciled);
+    tabSpaceMemoryRef.current = nextSpaces;
+    tabFolderMemoryRef.current = nextFolders;
+    saveSessionTabSpaces(nextSpaces);
+    saveSessionTabFolders(nextFolders);
     setTabSpaceById((prev) => {
       const prevKeys = Object.keys(prev);
-      const nextKeys = Object.keys(reconciled);
-      if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[Number(k)] === reconciled[Number(k)])) {
+      const nextKeys = Object.keys(nextSpaces);
+      if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[Number(k)] === nextSpaces[Number(k)])) {
         return prev;
       }
-      return reconciled;
+      return nextSpaces;
     });
-  }, [rawTabs, data.spaces, data.tabMetaByUrl, data.tabMetaSlotsByUrl]);
+    setTabFolderById((prev) => {
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(nextFolders);
+      if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[Number(k)] === nextFolders[Number(k)])) {
+        return prev;
+      }
+      return nextFolders;
+    });
+    if (restoreActiveRef.current && restoreClaimedRef.current) {
+      if (!restorePoolRef.current || restorePoolRef.current.size === 0) {
+        finishColdStartRestore();
+      } else if (restoreSettleTimerRef.current === null && typeof window !== "undefined") {
+        restoreSettleTimerRef.current = window.setTimeout(() => {
+          finishColdStartRestore();
+        }, 2500);
+      }
+    }
+  }, [rawTabs, surface, hostInfo, windowId, data.spaces, data.folders, data.tabMetaByUrl, finishColdStartRestore]);
 
   const tabs: ShellTab[] = useMemo(() => {
     const validSpaceIds = new Set(data.spaces.map((s) => s.id));
     const validFolderIds = new Set(data.folders.map((f) => f.id));
     const fallbackSpaceId = data.spaces[0]?.id || "work";
-    // Compute fallback slot assignments consistently when tabSpaceById has not yet flushed.
-    const slotPreview = reconcileTabSpaceMap(
-      rawTabs,
-      { ...tabSpaceMemoryRef.current, ...tabSpaceById },
-      data.tabMetaByUrl,
-      data.activeSpaceId,
-      validSpaceIds,
-      fallbackSpaceId,
-      data.tabMetaSlotsByUrl,
-    );
     return rawTabs.map((t) => {
       const urlMeta = data.tabMetaByUrl[t.url];
       const matchedFav = data.favorites.find((f) => f.tabId === t.id || (f.url && f.url === t.url));
-      const rawSpace = tabSpaceById[t.id] || tabSpaceMemoryRef.current[t.id] || slotPreview[t.id] || data.activeSpaceId;
+      const rawSpace = tabSpaceById[t.id] || tabSpaceMemoryRef.current[t.id] || data.activeSpaceId;
       const spaceId = validSpaceIds.has(rawSpace) ? rawSpace : fallbackSpaceId;
-      if (!tabSpaceMemoryRef.current[t.id]) {
-        tabSpaceMemoryRef.current[t.id] = spaceId;
-      }
-      const slotForSpace = data.tabMetaSlotsByUrl?.[t.url]?.find((s) => s.spaceId === spaceId);
       const rawFolder =
         tabFolderById[t.id] !== undefined
           ? tabFolderById[t.id]
-          : slotForSpace?.folderId ?? (urlMeta?.spaceId === spaceId ? urlMeta.folderId : "") ?? "";
+          : tabFolderMemoryRef.current[t.id] !== undefined
+            ? tabFolderMemoryRef.current[t.id]
+            : "";
       const folderId = rawFolder && validFolderIds.has(rawFolder) ? rawFolder : "";
       const audio = hasTabMetaHost
         ? {
@@ -1328,19 +1540,31 @@ export function useZanShell() {
         readerMode: tabReaderUrlById[t.id] === t.url,
       };
     });
-  }, [rawTabs, hasTabMetaHost, data.spaces, data.folders, data.favorites, data.tabMetaByUrl, data.tabMetaSlotsByUrl, data.activeSpaceId, tabSpaceById, tabFolderById, tabAudioById, tabReaderUrlById]);
+  }, [rawTabs, hasTabMetaHost, data.spaces, data.folders, data.favorites, data.tabMetaByUrl, data.activeSpaceId, tabSpaceById, tabFolderById, tabAudioById, tabReaderUrlById]);
 
-  // Persist ordered per-URL Space/Folder slots so duplicate URLs across Spaces survive restarts.
+  const liveTabsRef = useRef<ShellTab[]>(tabs);
+  liveTabsRef.current = tabs;
+
+  // Persist ONLY this window's live open-tab Space/Folder slots into a dedicated per-window key
+  // (never inside shared STORAGE_KEY, so other windows never receive storage-event ping-pong).
   useEffect(() => {
-    if (surface !== "shell" || tabs.length === 0) return;
-    setData((prev) => {
-      const nextSlots = buildTabMetaSlotsByUrl(tabs, prev.tabMetaSlotsByUrl || {});
-      if (JSON.stringify(nextSlots) === JSON.stringify(prev.tabMetaSlotsByUrl || {})) {
-        return prev;
-      }
-      return { ...prev, tabMetaSlotsByUrl: nextSlots };
-    });
-  }, [surface, tabs, setData]);
+    if (surface !== "shell" || !hostInfo || restoreActiveRef.current) return;
+    saveWindowTabSlots(windowId, buildLiveWindowTabSlots(tabs), false);
+  }, [surface, hostInfo, windowId, tabs, restoreSettledSeq]);
+
+  // Mark this window's slot record as closed on unload so a cold browser restart can reclaim it.
+  useEffect(() => {
+    if (surface !== "shell" || !hostInfo || typeof window === "undefined") return;
+    const markClosed = () => {
+      saveWindowTabSlots(windowId, buildLiveWindowTabSlots(liveTabsRef.current), true);
+    };
+    window.addEventListener("pagehide", markClosed);
+    window.addEventListener("beforeunload", markClosed);
+    return () => {
+      window.removeEventListener("pagehide", markClosed);
+      window.removeEventListener("beforeunload", markClosed);
+    };
+  }, [surface, hostInfo, windowId]);
 
   const activeTab = useMemo(() => tabs.find((t) => t.active) || tabs[0] || null, [tabs]);
 
@@ -1442,6 +1666,7 @@ export function useZanShell() {
 
   const createTab = useCallback(
     async (url?: string) => {
+      finishColdStartRestore();
       const trimmed = url?.trim();
       if (!trimmed) {
         await bridge.createTab(undefined);
@@ -1453,7 +1678,7 @@ export function useZanShell() {
       }
       await bridge.createTab(payload);
     },
-    [bridge, hasOmniboxHost, recordHistory],
+    [bridge, hasOmniboxHost, recordHistory, finishColdStartRestore],
   );
 
   const closeTab = useCallback(
@@ -1555,8 +1780,12 @@ export function useZanShell() {
   );
 
   const executeCommand = useCallback(
-    async (cmd: ZanAllowedCommand) => {
-      await bridge.executeCommand(cmd);
+    async (cmd: ZanAllowedCommand): Promise<boolean> => {
+      try {
+        return await bridge.executeCommand(cmd);
+      } catch {
+        return false;
+      }
     },
     [bridge],
   );
@@ -1731,7 +1960,10 @@ export function useZanShell() {
         removeFavorite(tab.favoriteId);
       }
 
+      finishColdStartRestore();
       if (target.kind === "folder" && target.folderId) {
+        tabFolderMemoryRef.current = { ...tabFolderMemoryRef.current, [tabId]: target.folderId! };
+        saveSessionTabFolders(tabFolderMemoryRef.current);
         setTabFolderById((prev) => ({ ...prev, [tabId]: target.folderId! }));
         setData((prev) => ({
           ...prev,
@@ -1743,6 +1975,8 @@ export function useZanShell() {
         }));
         if (!tab.pinned) await bridge.setTabPinned(tabId, true);
       } else if (target.kind === "pinned") {
+        tabFolderMemoryRef.current = { ...tabFolderMemoryRef.current, [tabId]: "" };
+        saveSessionTabFolders(tabFolderMemoryRef.current);
         setTabFolderById((prev) => ({ ...prev, [tabId]: "" }));
         setData((prev) => ({
           ...prev,
@@ -1750,6 +1984,8 @@ export function useZanShell() {
         }));
         if (!tab.pinned) await bridge.setTabPinned(tabId, true);
       } else {
+        tabFolderMemoryRef.current = { ...tabFolderMemoryRef.current, [tabId]: "" };
+        saveSessionTabFolders(tabFolderMemoryRef.current);
         setTabFolderById((prev) => ({ ...prev, [tabId]: "" }));
         setData((prev) => ({
           ...prev,
@@ -1776,14 +2012,17 @@ export function useZanShell() {
         }
       }
     },
-    [tabs, bridge, toggleFavoriteTab, removeFavorite],
+    [tabs, bridge, toggleFavoriteTab, removeFavorite, finishColdStartRestore],
   );
 
   const moveTabToSpace = useCallback(
     (tabId: number, spaceId: string) => {
+      finishColdStartRestore();
       const tab = tabs.find((t) => t.id === tabId);
       tabSpaceMemoryRef.current = { ...tabSpaceMemoryRef.current, [tabId]: spaceId };
+      tabFolderMemoryRef.current = { ...tabFolderMemoryRef.current, [tabId]: "" };
       saveSessionTabSpaces(tabSpaceMemoryRef.current);
+      saveSessionTabFolders(tabFolderMemoryRef.current);
       setTabSpaceById((prev) => ({ ...prev, [tabId]: spaceId }));
       setTabFolderById((prev) => ({ ...prev, [tabId]: "" }));
       if (tab) {
@@ -1793,7 +2032,7 @@ export function useZanShell() {
         }));
       }
     },
-    [tabs],
+    [tabs, finishColdStartRestore],
   );
 
   // === Clear Today Tabs + Undo Toast ===
@@ -1830,11 +2069,12 @@ export function useZanShell() {
         });
         return;
       }
+      finishColdStartRestore();
       saveSessionActiveSpaceId(spaceId);
       setWindowSpaceId(spaceId);
       setSidebarMode("tabs");
     },
-    [surface],
+    [surface, finishColdStartRestore],
   );
 
   const startCreateSpace = useCallback(() => {
@@ -2431,6 +2671,13 @@ export function useZanShell() {
         setOverlay({ kind: "none" });
         return;
       }
+      if (
+        !hasNativePagesHost &&
+        (actionId === "open_downloads" || actionId === "open_bookmarks" || actionId === "open_history")
+      ) {
+        setOverlay({ kind: "none" });
+        return;
+      }
       setOverlay({ kind: "none" });
       switch (actionId) {
         case "new_tab":
@@ -2597,6 +2844,7 @@ export function useZanShell() {
       hasPagePrimitivesHost,
       hasScopedBoostHost,
       hasWindowControlsHost,
+      hasNativePagesHost,
       openPeek,
       closePeek,
       toggleTopToolbar,
@@ -2695,6 +2943,7 @@ export function useZanShell() {
     hasDownloadControlsHost,
     hasPopupBlockerHost,
     hasNavHistoryHost,
+    hasNativePagesHost,
     hasPagePrimitivesHost,
     hasScopedBoostHost,
     hasWindowControlsHost,

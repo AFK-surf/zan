@@ -309,7 +309,7 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         // Real engine v0.2.2 advertises exactly these 7 (no "profiles", no "extensions", no "peek").
         capabilities: options.legacyHost
           ? ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"]
-          : ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "extensions", "peek"],
+          : ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "extensions", "peek", "nativePages"],
       };
     },
     async getSnapshot(): Promise<ZanSnapshot> {

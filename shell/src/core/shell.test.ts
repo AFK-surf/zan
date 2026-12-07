@@ -41,6 +41,7 @@ import {
   formatByteSize,
   hostSupportsBrowserData,
   hostSupportsDownloadControls,
+  hostSupportsNativePages,
   hostSupportsNavHistory,
   hostSupportsPagePrimitives,
   hostSupportsPopupBlocker,
@@ -55,12 +56,13 @@ import {
 } from "./primitives";
 import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
-  buildTabMetaSlotsByUrl,
+  buildLiveWindowTabSlots,
   computeMoveTabIndex,
   computeMoveTabIndexAfter,
   defaultPersistedData,
   migrateLegacyNativeData,
   reconcileTabSpaceMap,
+  reconcileTabsWithRestorePool,
   resolveShellWindowId,
 } from "./store";
 import { clampDragGhostX, computeTabDropTarget } from "./tabDrag";
@@ -1199,52 +1201,81 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(resolveNavigationInput("view-source:https://example.com")).toBe("view-source:https://example.com");
   });
 
-  it("preserves same-URL tabs across different Spaces across restarts via ordered URL slots (Wave 6-B)", () => {
+  it("preserves same-URL tabs across Spaces and folders across incremental cold-start batches without hijacking runtime tabs (Wave 6-B)", () => {
     const validSpaces = new Set(["work", "life", "lab"]);
-    const slots = buildTabMetaSlotsByUrl([
+    const validFolders = new Set(["research", "docs"]);
+    const liveSlots = buildLiveWindowTabSlots([
       { url: "https://github.com/org/repo", spaceId: "work", folderId: "research" },
+      { url: "https://github.com/org/repo", spaceId: "work", folderId: "docs" },
       { url: "https://github.com/org/repo", spaceId: "life", folderId: "" },
       { url: "chrome://newtab/", spaceId: "lab", folderId: "" },
     ]);
-    expect(slots["https://github.com/org/repo"]).toEqual([
-      { spaceId: "work", folderId: "research" },
-      { spaceId: "life" },
-    ]);
-    expect(slots["chrome://newtab/"]).toBeUndefined();
-
-    // Cold restart: Chromium assigns fresh tab IDs (501, 502) and prevMap is empty.
-    const restored = reconcileTabSpaceMap(
-      [
-        { id: 501, url: "https://github.com/org/repo" },
-        { id: 502, url: "https://github.com/org/repo" },
+    expect(liveSlots).toEqual({
+      "https://github.com/org/repo": [
+        { spaceId: "work", folderId: "research" },
+        { spaceId: "work", folderId: "docs" },
+        { spaceId: "life" },
       ],
+    });
+
+    // Cold-start incremental restore: batch 1 delivers tab 501, batch 2 delivers 502 & 503.
+    const pool = new Map(Object.entries(liveSlots).map(([k, v]) => [k, v.map((s) => ({ ...s }))]));
+    const batch1 = reconcileTabsWithRestorePool(
+      [{ id: 501, url: "https://github.com/org/repo" }],
       {},
-      { "https://github.com/org/repo": { spaceId: "work" } },
+      {},
+      pool,
+      {},
       "lab",
       validSpaces,
+      validFolders,
       "work",
-      slots,
     );
-    expect(restored).toEqual({ 501: "work", 502: "life" });
+    expect(batch1.spaces).toEqual({ 501: "work" });
+    expect(batch1.folders).toEqual({ 501: "research" });
+    expect(pool.get("https://github.com/org/repo")?.length).toBe(2);
 
-    // Opening a brand-new 3rd duplicate tab while activeSpace is "lab" stays in "lab" instead of collapsing into "work".
-    const withThird = reconcileTabSpaceMap(
+    const batch2 = reconcileTabsWithRestorePool(
       [
         { id: 501, url: "https://github.com/org/repo" },
         { id: 502, url: "https://github.com/org/repo" },
         { id: 503, url: "https://github.com/org/repo" },
       ],
-      restored,
-      { "https://github.com/org/repo": { spaceId: "work" } },
+      batch1.spaces,
+      batch1.folders,
+      pool,
+      {},
       "lab",
       validSpaces,
+      validFolders,
       "work",
-      slots,
     );
-    expect(withThird).toEqual({ 501: "work", 502: "life", 503: "lab" });
+    expect(batch2.spaces).toEqual({ 501: "work", 502: "work", 503: "life" });
+    expect(batch2.folders).toEqual({ 501: "research", 502: "docs", 503: "" });
+    expect(pool.size).toBe(0);
+
+    // After restore finishes (pool === null), opening a brand-new tab at the same URL in "lab" stays in "lab".
+    const runtime = reconcileTabsWithRestorePool(
+      [
+        { id: 501, url: "https://github.com/org/repo" },
+        { id: 502, url: "https://github.com/org/repo" },
+        { id: 503, url: "https://github.com/org/repo" },
+        { id: 504, url: "https://github.com/org/repo" },
+      ],
+      batch2.spaces,
+      batch2.folders,
+      null,
+      { "https://github.com/org/repo": { spaceId: "work", folderId: "research" } },
+      "lab",
+      validSpaces,
+      validFolders,
+      "work",
+    );
+    expect(runtime.spaces[504]).toBe("lab");
+    expect(runtime.folders[504]).toBe("");
   });
 
-  it("maps dangerous and paused/resumable download fields and bridges Wave 6-B RPCs", async () => {
+  it("maps dangerous, insecure, and paused/resumable download fields and gates nativePages by capability", async () => {
     const dangerous = mapDownloadEntryToLibraryFile({
       id: 7,
       url: "https://downloads.example.com/setup.exe",
@@ -1264,6 +1295,26 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(dangerous.canOpen).toBe(false);
     expect(dangerous.stateLabel).toContain("Blocked");
     expect(dangerous.dangerType).toBe("DANGEROUS_FILE");
+
+    const insecure = mapDownloadEntryToLibraryFile({
+      id: 9,
+      url: "http://downloads.example.com/report.zip",
+      filename: "report.zip",
+      path: "/tmp/report.zip",
+      state: "in_progress",
+      receivedBytes: 200,
+      totalBytes: 400,
+      paused: false,
+      canResume: false,
+      isDangerous: false,
+      isInsecure: true,
+      dangerType: "INSECURE_DOWNLOAD",
+      canOpen: true,
+      startTimeMs: 3,
+    });
+    expect(insecure.isDangerous).toBe(true);
+    expect(insecure.canOpen).toBe(false);
+    expect(insecure.stateLabel).toContain("Blocked");
 
     const paused = mapDownloadEntryToLibraryFile({
       id: 8,
@@ -1290,7 +1341,7 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
         hostProtocol: 1,
         chromiumVersion: "159.0.8154.59",
         shellDir: "/shell",
-        capabilities: ["browserData", "downloadControls", "popupBlocker", "navHistory"],
+        capabilities: ["browserData", "downloadControls", "popupBlocker", "navHistory", "nativePages"],
       }),
       getSnapshot: async () => ({
         revision: 1,
@@ -1321,6 +1372,8 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(hostSupportsDownloadControls(info, wrapped)).toBe(true);
     expect(hostSupportsPopupBlocker(info, wrapped)).toBe(true);
     expect(hostSupportsNavHistory(info, wrapped)).toBe(true);
+    expect(hostSupportsNativePages(info)).toBe(true);
+    expect(hostSupportsNativePages({ ...info, capabilities: ["browserData"] })).toBe(false);
 
     await wrapped.pauseDownload!(8);
     await wrapped.resumeDownload!(8);

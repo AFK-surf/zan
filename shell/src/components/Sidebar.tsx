@@ -62,6 +62,15 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     }
   }, []);
 
+  const endNavHold = useCallback(() => {
+    clearNavHoldTimer();
+    if (suppressNavClickRef.current) {
+      window.setTimeout(() => {
+        suppressNavClickRef.current = false;
+      }, 0);
+    }
+  }, [clearNavHoldTimer]);
+
   useEffect(() => () => clearNavHoldTimer(), [clearNavHoldTimer]);
 
   const openNavHistoryAt = useCallback(
@@ -81,6 +90,15 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       navHoldTimerRef.current = window.setTimeout(() => {
         navHoldTimerRef.current = null;
         suppressNavClickRef.current = true;
+        window.addEventListener(
+          "pointerup",
+          () => {
+            window.setTimeout(() => {
+              suppressNavClickRef.current = false;
+            }, 0);
+          },
+          { once: true },
+        );
         openNavHistoryAt(direction, { x: rect.left, y: rect.bottom + 4 });
       }, 420);
     },
@@ -436,9 +454,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             aria-label="Back"
             disabled={shell.hasTabMetaHost && activeTab?.canGoBack === false}
             onPointerDown={startNavHold("back")}
-            onPointerUp={clearNavHoldTimer}
+            onPointerUp={endNavHold}
             onPointerLeave={clearNavHoldTimer}
-            onPointerCancel={clearNavHoldTimer}
+            onPointerCancel={endNavHold}
             onContextMenu={(e) => {
               if (!shell.hasNavHistoryHost) return;
               e.preventDefault();
@@ -446,11 +464,12 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               const rect = e.currentTarget.getBoundingClientRect();
               openNavHistoryAt("back", { x: rect.left, y: rect.bottom + 4 });
             }}
-            onClick={() => {
-              if (suppressNavClickRef.current) {
+            onClick={(e) => {
+              if (e.detail > 0 && suppressNavClickRef.current) {
                 suppressNavClickRef.current = false;
                 return;
               }
+              suppressNavClickRef.current = false;
               void shell.executeCommand("back");
             }}
           >
@@ -465,9 +484,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             aria-label="Forward"
             disabled={shell.hasTabMetaHost && activeTab?.canGoForward === false}
             onPointerDown={startNavHold("forward")}
-            onPointerUp={clearNavHoldTimer}
+            onPointerUp={endNavHold}
             onPointerLeave={clearNavHoldTimer}
-            onPointerCancel={clearNavHoldTimer}
+            onPointerCancel={endNavHold}
             onContextMenu={(e) => {
               if (!shell.hasNavHistoryHost) return;
               e.preventDefault();
@@ -475,11 +494,12 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               const rect = e.currentTarget.getBoundingClientRect();
               openNavHistoryAt("forward", { x: rect.left, y: rect.bottom + 4 });
             }}
-            onClick={() => {
-              if (suppressNavClickRef.current) {
+            onClick={(e) => {
+              if (e.detail > 0 && suppressNavClickRef.current) {
                 suppressNavClickRef.current = false;
                 return;
               }
+              suppressNavClickRef.current = false;
               void shell.executeCommand("forward");
             }}
           >

@@ -169,6 +169,7 @@ export interface ZanDownloadEntry {
   paused: boolean;
   canResume?: boolean;
   isDangerous?: boolean;
+  isInsecure?: boolean;
   dangerType?: string;
   canOpen: boolean;
   startTimeMs: number;

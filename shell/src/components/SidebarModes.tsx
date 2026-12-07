@@ -235,14 +235,16 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                       {f.nativeDownloadId !== undefined && (
                         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
                           {f.isDangerous ? (
-                            <button
-                              type="button"
-                              className="zan-danger-review-btn"
-                              title="Review blocked download in Chromium Downloads"
-                              onClick={() => void shell.executeCommand("openDownloads")}
-                            >
-                              Review
-                            </button>
+                            shell.hasNativePagesHost && (
+                              <button
+                                type="button"
+                                className="zan-danger-review-btn"
+                                title="Review blocked download in Chromium Downloads"
+                                onClick={() => void shell.executeCommand("openDownloads")}
+                              >
+                                Review
+                              </button>
+                            )
                           ) : f.state === "in_progress" ? (
                             <>
                               {shell.hasDownloadControlsHost && (
@@ -433,7 +435,7 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
             )}
           </div>
 
-          {(effectiveSection === "downloads" || effectiveSection === "archived") && (
+          {shell.hasNativePagesHost && (effectiveSection === "downloads" || effectiveSection === "archived") && (
             <button
               type="button"
               className="zan-library-footer-link"

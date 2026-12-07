@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SiteBoost, ShellTab, ZanBlockedPopup, ZanNavHistoryEntry } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import { isPeekableUrl } from "../core/peek";
@@ -327,22 +327,26 @@ export function ShellOverlays({
                   <ShellIcon name="terminal" size={15} />
                   <span className="zan-menu-item-label">Developer tools</span>
                 </button>
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_downloads")}>
-                  <ShellIcon name="download" size={15} />
-                  <span className="zan-menu-item-label">Downloads</span>
-                  <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘J" : "Ctrl+J"}</span>
-                </button>
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_bookmarks")}>
-                  <ShellIcon name="bookmark" size={15} />
-                  <span className="zan-menu-item-label">Bookmarks manager</span>
-                  <span className="zan-menu-item-shortcut">{isMac ? "⌥⌘B" : "Ctrl+Shift+O"}</span>
-                </button>
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_history")}>
-                  <ShellIcon name="clock" size={15} />
-                  <span className="zan-menu-item-label">Full history</span>
-                  <span className="zan-menu-item-shortcut">{isMac ? "⌘Y" : "Ctrl+H"}</span>
-                </button>
-                <div className="zan-menu-sep" />
+                {shell.hasNativePagesHost && (
+                  <>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_downloads")}>
+                      <ShellIcon name="download" size={15} />
+                      <span className="zan-menu-item-label">Downloads</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘J" : "Ctrl+J"}</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_bookmarks")}>
+                      <ShellIcon name="bookmark" size={15} />
+                      <span className="zan-menu-item-label">Bookmarks manager</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⌥⌘B" : "Ctrl+Shift+O"}</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_history")}>
+                      <ShellIcon name="clock" size={15} />
+                      <span className="zan-menu-item-label">Full history</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⌘Y" : "Ctrl+H"}</span>
+                    </button>
+                    <div className="zan-menu-sep" />
+                  </>
+                )}
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_settings")}>
                   <ShellIcon name="settings" size={15} />
                   <span className="zan-menu-item-label">Settings</span>
@@ -854,7 +858,7 @@ function BlockedPopupsPopover({ shell, onClose }: { shell: ZanShellStore; onClos
       <div className="zan-overlay-backdrop" onMouseDown={onClose} />
       <div
         className="zan-glass-panel zan-popover-panel"
-        style={{ left: 8, top: 84, width: 292 }}
+        style={{ left: 8, top: 84, width: "min(292px, calc(100vw - 16px))" }}
         role="dialog"
         aria-label="Blocked pop-ups"
       >
@@ -911,6 +915,7 @@ function NavHistoryPopover({
   onClose: () => void;
 }) {
   const [entries, setEntries] = useState<ZanNavHistoryEntry[] | null>(null);
+  const menuListRef = useRef<HTMLDivElement>(null);
   const tabId = shell.activeTab?.id;
 
   useEffect(() => {
@@ -932,18 +937,44 @@ function NavHistoryPopover({
     };
   }, [shell, tabId, direction]);
 
+  useEffect(() => {
+    if (!entries || entries.length === 0) return;
+    const first = menuListRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    first?.focus();
+  }, [entries]);
+
+  const onMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(menuListRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') || []);
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  };
+
   const pos = clampPosition(anchor.x, anchor.y, 260, 260);
   return (
     <>
       <div className="zan-overlay-backdrop" onMouseDown={onClose} />
       <div
         className="zan-glass-panel zan-menu-panel"
-        style={{ ...pos, width: 260 }}
+        style={{ ...pos, width: "min(260px, calc(100vw - 16px))" }}
         role="menu"
         aria-label={direction === "back" ? "Back history" : "Forward history"}
+        onKeyDown={onMenuKeyDown}
       >
         <div className="zan-glass-card">
-          <div className="zan-menu-list" style={{ maxHeight: 280, overflowY: "auto" }}>
+          <div ref={menuListRef} className="zan-menu-list" style={{ maxHeight: 280, overflowY: "auto" }}>
             {entries === null ? (
               <div style={{ padding: "8px 10px", fontSize: 12, color: "var(--ink-secondary)" }}>Loading…</div>
             ) : entries.length === 0 ? (
@@ -955,6 +986,7 @@ function NavHistoryPopover({
                 <button
                   key={e.index}
                   type="button"
+                  role="menuitem"
                   className="zan-menu-item"
                   title={e.url}
                   onClick={() => {

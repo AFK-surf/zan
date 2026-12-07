@@ -125,6 +125,10 @@ export function hostSupportsNavHistory(info: ZanHostInfo | null, bridge: ZanBrid
   );
 }
 
+export function hostSupportsNativePages(info: ZanHostInfo | null): boolean {
+  return Boolean(info?.capabilities.includes("nativePages"));
+}
+
 export function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
@@ -152,7 +156,7 @@ export function mapDownloadEntryToLibraryFile(entry: ZanDownloadEntry): LibraryF
         : entry.state === "cancelled"
           ? "cancelled"
           : "failed";
-  const isDangerous = Boolean(entry.isDangerous);
+  const isDangerous = Boolean(entry.isDangerous || entry.isInsecure);
   const stateLabel = isDangerous
     ? "Blocked · Review in Downloads"
     : state === "in_progress"

@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_host_handler.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -569,7 +570,7 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
          {"tabs", "split", "pin", "navigate", "omnibox", "commands", "sidebar",
           "reload", "profiles", "extensions", "tabMeta", "shortcuts",
           "browserData", "downloadControls", "popupBlocker", "navHistory",
-          "pagePrimitives", "windowControls"}) {
+          "nativePages", "pagePrimitives", "windowControls"}) {
       caps.Append(cap);
     }
     if (tag_->overlay()) {
@@ -1187,6 +1188,11 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
     auto* helper = blocked_content::PopupBlockerTabHelper::FromWebContents(wc);
     if (!helper) {
       Reject(request_id, "popup_helper_unavailable");
+      return true;
+    }
+    const auto requests = helper->GetBlockedPopupRequests();
+    if (!requests.contains(*popup_id)) {
+      Reject(request_id, "popup_not_found");
       return true;
     }
     helper->ShowBlockedPopup(

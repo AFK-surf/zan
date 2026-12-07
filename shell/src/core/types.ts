@@ -229,7 +229,6 @@ export interface PersistedShellData {
   folders: FolderItem[];
   favorites: FavoriteItem[];
   tabMetaByUrl: Record<string, Omit<TabMeta, "favoriteId">>;
-  tabMetaSlotsByUrl?: Record<string, TabSpaceSlot[]>;
   boosts: SiteBoost[];
   bookmarks: BookmarkItem[];
   history: HistoryItem[];
