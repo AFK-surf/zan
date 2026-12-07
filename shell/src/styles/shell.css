@@ -191,6 +191,33 @@ input:focus-visible,
   padding: var(--sp-4) var(--sp-8) var(--sp-4) var(--sp-8);
   gap: var(--sp-6);
   min-width: 0;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+/* Interactive controls inside the draggable sidebar explicitly opt out so clicks,
+ * tab pointer dragging, text inputs, and scrolling never trigger OS window dragging. */
+.zan-sidebar button,
+.zan-sidebar input,
+.zan-sidebar textarea,
+.zan-sidebar select,
+.zan-sidebar a,
+.zan-sidebar [role="button"],
+.zan-sidebar [role="listitem"],
+.zan-address-capsule,
+.zan-favorites-grid,
+.zan-ext-strip,
+.zan-mini-player-wrap,
+.zan-update-banner,
+.zan-space-dots-vp,
+.zan-space-name-pill,
+.zan-mode-layer,
+.zan-tab-drag-ghost,
+.zan-popover-panel,
+.zan-cmdk,
+.zan-resize-handle {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 
 .zan-root.mode-sidebar-only .zan-sidebar {
@@ -455,7 +482,8 @@ input:focus-visible,
   background: var(--separator-strong);
 }
 
-/* Scrollable Tab List Area */
+/* Scrollable Tab List Area (no-drag so wheel scrolling & scrollbar thumb always work;
+ * empty space below Today tabs uses .zan-sidebar-drag-spacer with app-region: drag) */
 .zan-tab-scroll {
   flex: 1;
   min-height: 0;
@@ -468,6 +496,16 @@ input:focus-visible,
   padding: var(--sp-2) var(--sp-8) var(--sp-6) var(--sp-8);
   scrollbar-width: thin;
   scrollbar-color: var(--separator-strong) transparent;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.zan-sidebar-drag-spacer {
+  flex: 1 0 28px;
+  min-height: 28px;
+  margin-right: 6px;
+  -webkit-app-region: drag;
+  app-region: drag;
 }
 
 .zan-tab-scroll::-webkit-scrollbar {
@@ -711,7 +749,12 @@ input:focus-visible,
 }
 
 .zan-tab-drag-ghost.is-returning {
-  transition: transform var(--mo-key) var(--ease-out), opacity var(--mo-key) var(--ease-out);
+  animation: none;
+  scale: 1;
+  transition:
+    transform var(--mo-key) var(--ease-out),
+    scale var(--mo-key) var(--ease-out),
+    opacity var(--mo-key) var(--ease-out);
 }
 
 /* Drop insertion 2pt accent line */
@@ -725,10 +768,10 @@ input:focus-visible,
   pointer-events: none;
   z-index: 5;
 }
-.zan-drop-line.is-top { top: -1px; }
-.zan-drop-line.is-bottom { bottom: -1px; }
+.zan-drop-line.is-top { top: 0; }
+.zan-drop-line.is-bottom { bottom: 0; }
 
-/* Today Divider */
+/* Today Divider (blank rail is draggable; hover Clear button stays no-drag) */
 .zan-today-divider {
   position: relative;
   display: flex;
@@ -736,6 +779,8 @@ input:focus-visible,
   gap: var(--sp-8);
   padding: var(--sp-6) var(--sp-8);
   flex-shrink: 0;
+  -webkit-app-region: drag;
+  app-region: drag;
 }
 
 .zan-today-label {
@@ -2163,8 +2208,8 @@ input:focus-visible,
 }
 
 @keyframes zanGhostLift {
-  from { transform: scale(1); }
-  to { transform: scale(1.02); }
+  from { scale: 1; }
+  to { scale: 1.02; }
 }
 
 @keyframes zanModeEnter {
