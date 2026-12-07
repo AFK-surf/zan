@@ -785,7 +785,7 @@ export function SettingsModal({
                         </span>
                       ))}
                     </div>
-                    {arcPreview.totalUnpinnedTabs > 0 && (
+                    {!shell.hasBrowserDataHost && arcPreview.totalUnpinnedTabs > 0 && (
                       <label className="zan-arc-checkbox">
                         <input
                           type="checkbox"
@@ -830,10 +830,17 @@ export function SettingsModal({
                   <div className="zan-arc-success" role="status">
                     Imported <strong>{arcResult.spacesAdded}</strong> spaces,{" "}
                     <strong>{arcResult.favoritesAdded}</strong> favorites,{" "}
-                    <strong>{arcResult.foldersAdded}</strong> folders,{" "}
-                    <strong>{arcResult.bookmarksAdded}</strong> bookmarks
+                    <strong>{arcResult.foldersAdded}</strong> folders
+                    {arcResult.bookmarksAdded > 0 ? (
+                      <>
+                        , <strong>{arcResult.bookmarksAdded}</strong> bookmarks
+                      </>
+                    ) : null}
+                    {arcResult.bookmarksDeferred > 0
+                      ? ` (${arcResult.bookmarksDeferred} pinned/folder bookmarks will import once native bookmark-folder import ships in the next engine update)`
+                      : ""}
                     {arcResult.skippedDuplicates > 0
-                      ? ` (${arcResult.skippedDuplicates} duplicates skipped).`
+                      ? ` · ${arcResult.skippedDuplicates} duplicates skipped.`
                       : "."}
                   </div>
                 )}

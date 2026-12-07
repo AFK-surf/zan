@@ -42,6 +42,7 @@ export interface ArcMergeResult {
   foldersAdded: number;
   favoritesAdded: number;
   bookmarksAdded: number;
+  bookmarksDeferred: number;
   skippedDuplicates: number;
 }
 
@@ -377,10 +378,11 @@ function buildSpaceThemeFromAccent(accentHex: string | undefined, index: number)
 export function mergeArcImportIntoShellData(
   prev: PersistedShellData,
   preview: ArcImportPreview,
-  options?: { includeUnpinned?: boolean; nowMs?: number },
+  options?: { includeUnpinned?: boolean; skipBookmarks?: boolean; nowMs?: number },
 ): ArcMergeResult {
   const nowMs = options?.nowMs ?? Date.now();
   const includeUnpinned = Boolean(options?.includeUnpinned);
+  const skipBookmarks = Boolean(options?.skipBookmarks);
 
   const spaces: SpaceItem[] = [...prev.spaces];
   const folders: FolderItem[] = [...prev.folders];
@@ -403,8 +405,32 @@ export function mergeArcImportIntoShellData(
   let foldersAdded = 0;
   let favoritesAdded = 0;
   let bookmarksAdded = 0;
+  let bookmarksDeferred = 0;
   let skippedDuplicates = 0;
   const addedBookmarks: BookmarkItem[] = [];
+
+  const recordBookmark = (title: string, url: string, folder: string) => {
+    if (skipBookmarks) {
+      bookmarksDeferred++;
+      return;
+    }
+    const key = normalizeUrlKey(url);
+    if (bookmarkUrlSet.has(key)) {
+      skippedDuplicates++;
+      return;
+    }
+    bookmarkUrlSet.add(key);
+    const bm: BookmarkItem = {
+      id: `arc-bm-${nowMs}-${bookmarksAdded}`,
+      title,
+      url,
+      folder,
+      createdAt: nowMs,
+    };
+    bookmarks.push(bm);
+    addedBookmarks.push(bm);
+    bookmarksAdded++;
+  };
 
   // 1. Merge Favorites (capped at 12 slots for the top grid)
   for (const fav of preview.favorites) {
@@ -415,19 +441,7 @@ export function mergeArcImportIntoShellData(
     }
     if (favorites.length >= 12) {
       // Spill overflow favorites into Bookmarks so nothing is lost.
-      if (!bookmarkUrlSet.has(key)) {
-        bookmarkUrlSet.add(key);
-        const bm: BookmarkItem = {
-          id: `arc-bm-${nowMs}-${bookmarksAdded}`,
-          title: fav.title,
-          url: fav.url,
-          folder: "Arc Favorites",
-          createdAt: nowMs,
-        };
-        bookmarks.push(bm);
-        addedBookmarks.push(bm);
-        bookmarksAdded++;
-      }
+      recordBookmark(fav.title, fav.url, "Arc Favorites");
       continue;
     }
     favUrlSet.add(key);
@@ -481,22 +495,7 @@ export function mergeArcImportIntoShellData(
         if (!tabMetaByUrl[tab.url]) {
           tabMetaByUrl[tab.url] = { spaceId: targetSpace.id, folderId: targetFolder.id };
         }
-        const bKey = normalizeUrlKey(tab.url);
-        if (!bookmarkUrlSet.has(bKey)) {
-          bookmarkUrlSet.add(bKey);
-          const bm: BookmarkItem = {
-            id: `arc-bm-${nowMs}-${bookmarksAdded}`,
-            title: tab.title,
-            url: tab.url,
-            folder: `${targetSpace.name} / ${arcFolder.name}`,
-            createdAt: nowMs,
-          };
-          bookmarks.push(bm);
-          addedBookmarks.push(bm);
-          bookmarksAdded++;
-        } else {
-          skippedDuplicates++;
-        }
+        recordBookmark(tab.title, tab.url, `${targetSpace.name} / ${arcFolder.name}`);
       }
     }
 
@@ -507,22 +506,7 @@ export function mergeArcImportIntoShellData(
       if (!tabMetaByUrl[tab.url]) {
         tabMetaByUrl[tab.url] = { spaceId: targetSpace.id, folderId: "" };
       }
-      const bKey = normalizeUrlKey(tab.url);
-      if (!bookmarkUrlSet.has(bKey)) {
-        bookmarkUrlSet.add(bKey);
-        const bm: BookmarkItem = {
-          id: `arc-bm-${nowMs}-${bookmarksAdded}`,
-          title: tab.title,
-          url: tab.url,
-          folder: targetSpace.name,
-          createdAt: nowMs,
-        };
-        bookmarks.push(bm);
-        addedBookmarks.push(bm);
-        bookmarksAdded++;
-      } else {
-        skippedDuplicates++;
-      }
+      recordBookmark(tab.title, tab.url, targetSpace.name);
     }
   });
 
@@ -540,6 +524,7 @@ export function mergeArcImportIntoShellData(
     foldersAdded,
     favoritesAdded,
     bookmarksAdded,
+    bookmarksDeferred,
     skippedDuplicates,
   };
 }

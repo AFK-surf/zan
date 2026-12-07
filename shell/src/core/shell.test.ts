@@ -1965,6 +1965,18 @@ describe("Wave 8A: Today 12h auto-archive, 30d retention & Arc migration importe
     expect(withUnpinned.bookmarksAdded).toBe(1);
     expect(withUnpinned.nextData.bookmarks.some((b) => b.url === "https://news.ycombinator.com")).toBe(true);
 
+    // Native skipBookmarks mode imports Spaces/Folders/Favorites without writing invisible local bookmarks
+    const nativeDeferred = mergeArcImportIntoShellData(baseData, preview, {
+      skipBookmarks: true,
+      nowMs: 1_700_000_000_003,
+    });
+    expect(nativeDeferred.spacesAdded).toBe(2);
+    expect(nativeDeferred.foldersAdded).toBe(1);
+    expect(nativeDeferred.favoritesAdded).toBe(1);
+    expect(nativeDeferred.bookmarksAdded).toBe(0);
+    expect(nativeDeferred.bookmarksDeferred).toBe(3);
+    expect(nativeDeferred.nextData.bookmarks).toEqual([]);
+
     // Invalid JSON rejected cleanly
     expect(() => parseArcSidebarJson("{not json")).toThrow();
   });

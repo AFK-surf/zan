@@ -966,10 +966,17 @@ function loadTabActivityMap(): Record<string, number> {
   }
 }
 
-function saveTabActivityMap(map: Record<string, number>) {
+function saveTabActivityMap(updates: Record<string, number>) {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(TAB_ACTIVITY_STORAGE_KEY, JSON.stringify(compactTabActivityMap(map)));
+    // Merge with latest on-disk entries (keeping max timestamp per URL) so multi-window writes never clobber.
+    const existing = loadTabActivityMap();
+    for (const [url, ts] of Object.entries(updates)) {
+      if (typeof ts === "number" && Number.isFinite(ts) && (existing[url] === undefined || ts > existing[url])) {
+        existing[url] = ts;
+      }
+    }
+    window.localStorage.setItem(TAB_ACTIVITY_STORAGE_KEY, JSON.stringify(compactTabActivityMap(existing)));
   } catch {
     // ignore quota errors
   }
@@ -3211,50 +3218,27 @@ export function useZanShell() {
   // === Arc Migration Importer ===
   const importArcSidebar = useCallback(
     async (preview: ArcImportPreview, options?: { includeUnpinned?: boolean }): Promise<ArcMergeResult> => {
-      const merged = mergeArcImportIntoShellData(dataRef.current, preview, options);
+      // On native Chromium (hasBrowserDataHost), do NOT call toggleBookmark() during import:
+      // listBookmarks() is capped at 500 entries and toggleBookmark() removes existing URLs
+      // and flattens folders. Import Spaces, Folders, Favorites, and tabMetaByUrl safely now,
+      // and defer native bookmark creation cleanly until a dedicated idempotent addBookmarks() host API lands.
+      const merged = mergeArcImportIntoShellData(dataRef.current, preview, {
+        ...options,
+        skipBookmarks: hasBrowserDataHost,
+      });
       setData(merged.nextData);
 
-      let nativeBookmarksAdded = merged.bookmarksAdded;
-      if (
-        hasBrowserDataHost &&
-        merged.addedBookmarks.length > 0 &&
-        typeof bridge.toggleBookmark === "function"
-      ) {
-        const existingNative =
-          typeof bridge.listBookmarks === "function"
-            ? await bridge.listBookmarks().catch(() => nativeBookmarks)
-            : nativeBookmarks;
-        const existingSet = new Set(
-          existingNative.map((b) => b.url.trim().replace(/\/+$/, "").toLowerCase()),
-        );
-        let written = 0;
-        for (const bm of merged.addedBookmarks) {
-          const key = bm.url.trim().replace(/\/+$/, "").toLowerCase();
-          if (existingSet.has(key)) continue;
-          existingSet.add(key);
-          try {
-            await bridge.toggleBookmark(bm.url, bm.title, bm.folder);
-            written++;
-          } catch {
-            // continue importing remaining entries
-          }
-        }
-        nativeBookmarksAdded = written;
-        await refreshNativeBookmarks();
-      }
-
-      const finalResult: ArcMergeResult = {
-        ...merged,
-        bookmarksAdded: nativeBookmarksAdded,
-      };
       showToast({
         kind: "success",
-        title: `Imported from Arc: ${finalResult.spacesAdded} spaces, ${finalResult.favoritesAdded} favorites`,
-        subtitle: `${finalResult.foldersAdded} folders · ${finalResult.bookmarksAdded} bookmarks`,
+        title: `Imported from Arc: ${merged.spacesAdded} spaces, ${merged.favoritesAdded} favorites`,
+        subtitle:
+          merged.bookmarksDeferred > 0
+            ? `${merged.foldersAdded} folders · ${merged.bookmarksDeferred} bookmarks deferred (pending native folder import)`
+            : `${merged.foldersAdded} folders · ${merged.bookmarksAdded} bookmarks`,
       });
-      return finalResult;
+      return merged;
     },
-    [setData, hasBrowserDataHost, bridge, nativeBookmarks, refreshNativeBookmarks, showToast],
+    [setData, hasBrowserDataHost, showToast],
   );
 
   const checkForUpdates = useCallback(async () => {
