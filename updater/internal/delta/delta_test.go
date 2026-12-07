@@ -201,3 +201,55 @@ func TestCachedReaderAt_EdgeCases(t *testing.T) {
 		t.Fatalf("expected %v, got %v", wantErr, err)
 	}
 }
+
+func TestBsdiff_LargeBinaryUnalignedShiftAndSymmetricWindow(t *testing.T) {
+	// 22 MiB (> maxSuffixWindow = 16 MiB) binary exercising both:
+	// 1. Gear CDC alignment-independent anchor recovery across a non-aligned 512 KiB + 37 B insertion;
+	// 2. Symmetric +-4 MiB old window capturing a 1 MiB negative/positive relocation inside a changed gap.
+	const total = 22 * 1024 * 1024
+	oldData := make([]byte, total)
+	if _, err := rand.Read(oldData); err != nil {
+		t.Fatal(err)
+	}
+
+	insert := make([]byte, 512*1024+37)
+	if _, err := rand.Read(insert); err != nil {
+		t.Fatal(err)
+	}
+	// Construct newData: prefix(1M) + insert(512K+37) + middle(18M, with periodic 1-byte reloc tweaks in first 9M) + swapped 1M blocks + tail(1M)
+	newData := make([]byte, 0, total+len(insert))
+	newData = append(newData, oldData[:1*1024*1024]...)
+	newData = append(newData, insert...)
+	// 10 MiB region where 1 byte every 2 KiB changes (simulates Mach-O relocations so CDC won't match here,
+	// forcing the >maxSuffixWindow flushGap symmetric window path with a >512 KiB shift!).
+	relocRegion := append([]byte(nil), oldData[1*1024*1024:11*1024*1024]...)
+	for i := 0; i < len(relocRegion); i += 2048 {
+		relocRegion[i] ^= 0x01
+	}
+	newData = append(newData, relocRegion...)
+	// 8 MiB untouched region shifted by +512 KiB + 37 B (must hit Gear CDC anchors with ~0 bytes!)
+	newData = append(newData, oldData[11*1024*1024:19*1024*1024]...)
+	// Swap two 1 MiB blocks to test negative offset seeks inside symmetric window
+	newData = append(newData, oldData[20*1024*1024:21*1024*1024]...)
+	newData = append(newData, oldData[19*1024*1024:20*1024*1024]...)
+	newData = append(newData, oldData[21*1024*1024:]...)
+
+	var patchBuf bytes.Buffer
+	if err := Bsdiff(oldData, newData, &patchBuf); err != nil {
+		t.Fatalf("Bsdiff large failed: %v", err)
+	}
+	// Expect < 1.5 MiB for 512 KiB truly new random data + 5K 1-byte diffs + metadata
+	// (old fixed-grid + 0-margin window would explode to > 10 MiB).
+	if patchBuf.Len() > 1536*1024 {
+		t.Fatalf("expected compact patch (<1.5 MiB) on shifted 22 MiB binary, got %d bytes", patchBuf.Len())
+	}
+
+	var out bytes.Buffer
+	n, err := Bspatch(bytes.NewReader(oldData), int64(len(oldData)), bytes.NewReader(patchBuf.Bytes()), int64(patchBuf.Len()), &out)
+	if err != nil {
+		t.Fatalf("Bspatch large failed: %v", err)
+	}
+	if n != int64(len(newData)) || !bytes.Equal(out.Bytes(), newData) {
+		t.Fatalf("large roundtrip mismatch: len=%d want=%d", n, len(newData))
+	}
+}

@@ -20,10 +20,64 @@ const (
 	oldCacheBlkSize = 1 << oldCacheBlkBits // 64 KiB aligned blocks
 	oldCacheSlots   = 512                  // 32 MiB cap (2x maxSuffixWindow -> ~100% hit rate)
 	fastBlockSize   = 16 * 1024
+	cdcMinChunk     = 4 * 1024
+	cdcMaxChunk     = 64 * 1024
+	cdcMask         = uint64(0x00003fff00000000) // ~16 KiB average chunk (14 bits in upper half of Gear hash)
+	cdcMaxHits      = 4
 	// MaxWindowBytes caps qsufsort memory on huge binaries (~464 MB Chromium Framework)
 	// by partitioning non-identical spans into bounded windows so CI stays fast and under ~2 GB RAM.
 	maxSuffixWindow = 16 * 1024 * 1024
+	subNewChunkMax  = 8 * 1024 * 1024
+	subOldMargin    = 4 * 1024 * 1024
 )
+
+var gearTable = func() [256]uint64 {
+	// Deterministic SplitMix64 table for content-defined chunking (CDC).
+	var tbl [256]uint64
+	z := uint64(0x9e3779b97f4a7c15)
+	for i := range tbl {
+		z += 0x9e3779b97f4a7c15
+		x := z
+		x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+		x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+		tbl[i] = x ^ (x >> 31)
+	}
+	return tbl
+}()
+
+type cdcChunkHit struct {
+	off int
+	ln  int
+}
+
+func nextCDCCut(data []byte, start int) int {
+	rem := len(data) - start
+	if rem <= cdcMinChunk {
+		return len(data)
+	}
+	limit := start + cdcMaxChunk
+	if limit > len(data) {
+		limit = len(data)
+	}
+	var fp uint64
+	i := start + cdcMinChunk
+	// Seed Gear rolling state with the 64 bytes leading into cdcMinChunk so
+	// boundary decisions are content-defined even right at cdcMinChunk.
+	seedStart := i - 64
+	if seedStart < start {
+		seedStart = start
+	}
+	for j := seedStart; j < i; j++ {
+		fp = (fp << 1) + gearTable[data[j]]
+	}
+	for ; i < limit; i++ {
+		fp = (fp << 1) + gearTable[data[i]]
+		if (fp & cdcMask) == 0 {
+			return i + 1
+		}
+	}
+	return limit
+}
 
 type oldCacheSlot struct {
 	blk   int64
@@ -137,7 +191,7 @@ func Bsdiff(oldBytes, newBytes []byte, w io.Writer) error {
 }
 
 func zstdCompress(src []byte) ([]byte, error) {
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		return nil, err
 	}
@@ -159,8 +213,9 @@ func hashBlock(b []byte) uint64 {
 	return h.Sum64()
 }
 
-// encodeDeltaStreams finds identical 16 KiB block runs in O(N) time and emits zero-diff
-// instructions for them, delegating changed gaps to suffix-array bsdiff.
+// encodeDeltaStreams finds identical content-defined (Gear CDC) runs in O(N) time
+// regardless of arbitrary byte shifts and emits zero-diff instructions for them,
+// delegating changed gaps to symmetric-window suffix-array bsdiff.
 func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *bytes.Buffer) error {
 	if len(newBytes) == 0 {
 		return nil
@@ -177,13 +232,20 @@ func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *b
 		return nil
 	}
 
-	// Build 16 KiB block index over oldBytes (first occurrence + periodic stride).
-	oldIdx := make(map[uint64]int, len(oldBytes)/fastBlockSize+1)
-	for pos := 0; pos+fastBlockSize <= len(oldBytes); pos += fastBlockSize {
-		h := hashBlock(oldBytes[pos : pos+fastBlockSize])
-		if _, exists := oldIdx[h]; !exists {
-			oldIdx[h] = pos
+	// Build content-defined (Gear CDC) chunk index over oldBytes so arbitrary
+	// non-aligned linker shifts still hit identical anchors.
+	oldIdx := make(map[uint64][]cdcChunkHit, len(oldBytes)/fastBlockSize+1)
+	for pos := 0; pos < len(oldBytes); {
+		cut := nextCDCCut(oldBytes, pos)
+		ln := cut - pos
+		if ln >= cdcMinChunk {
+			h := hashBlock(oldBytes[pos:cut])
+			hits := oldIdx[h]
+			if len(hits) < cdcMaxHits {
+				oldIdx[h] = append(hits, cdcChunkHit{off: pos, ln: ln})
+			}
 		}
+		pos = cut
 	}
 
 	// Track our current virtual oldPos in the bspatch decoder state.
@@ -209,28 +271,32 @@ func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *b
 		if oldEnd < oldStart {
 			oldEnd = oldStart + len(newSlice)
 		}
-		if oldEnd < oldStart+len(newSlice) {
-			oldEnd = oldStart + len(newSlice)
-		}
 		if oldEnd > len(oldBytes) {
 			oldEnd = len(oldBytes)
 		}
+		oldSpan := oldEnd - oldStart
 
-		// Sub-chunk if the changed gap itself exceeds maxSuffixWindow.
+		// Sub-chunk into 8 MiB new slices with symmetric +-4 MiB old search margin
+		// (keeping total old window <= 16 MiB = maxSuffixWindow so RAM stays bounded
+		// while capturing both positive and negative linker shifts up to 4 MiB).
 		subNewOff := 0
 		for subNewOff < len(newSlice) {
 			subNewLen := len(newSlice) - subNewOff
-			if subNewLen > maxSuffixWindow {
-				subNewLen = maxSuffixWindow
+			if subNewLen > subNewChunkMax {
+				subNewLen = subNewChunkMax
 			}
-			subOldStart := oldStart + subNewOff
+			mappedOld := oldStart + subNewOff
+			if oldSpan > 0 && len(newSlice) > 0 {
+				mappedOld = oldStart + int(int64(subNewOff)*int64(oldSpan)/int64(len(newSlice)))
+			}
+			subOldStart := mappedOld - subOldMargin
+			if subOldStart < 0 {
+				subOldStart = 0
+			}
 			if subOldStart > len(oldBytes) {
 				subOldStart = len(oldBytes)
 			}
-			subOldEnd := subOldStart + subNewLen + 256*1024
-			if subOldEnd > oldEnd && oldEnd > subOldStart {
-				subOldEnd = oldEnd
-			}
+			subOldEnd := mappedOld + subNewLen + subOldMargin
 			if subOldEnd > len(oldBytes) {
 				subOldEnd = len(oldBytes)
 			}
@@ -254,11 +320,35 @@ func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *b
 		}
 	}
 
-	for newPos+fastBlockSize <= len(newBytes) {
-		h := hashBlock(newBytes[newPos : newPos+fastBlockSize])
-		oldMatch, ok := oldIdx[h]
-		if !ok || !bytes.Equal(oldBytes[oldMatch:oldMatch+fastBlockSize], newBytes[newPos:newPos+fastBlockSize]) {
-			newPos += fastBlockSize / 2
+	for newPos < len(newBytes) {
+		cut := nextCDCCut(newBytes, newPos)
+		ln := cut - newPos
+		if ln < cdcMinChunk {
+			newPos = cut
+			continue
+		}
+		h := hashBlock(newBytes[newPos:cut])
+		hits := oldIdx[h]
+		oldMatch := -1
+		bestDist := int(^uint(0) >> 1)
+		for _, hit := range hits {
+			if hit.ln != ln {
+				continue
+			}
+			if !bytes.Equal(oldBytes[hit.off:hit.off+ln], newBytes[newPos:cut]) {
+				continue
+			}
+			dist := hit.off - gapOldHint
+			if dist < 0 {
+				dist = -dist
+			}
+			if dist < bestDist {
+				bestDist = dist
+				oldMatch = hit.off
+			}
+		}
+		if oldMatch < 0 {
+			newPos = cut
 			continue
 		}
 
@@ -270,8 +360,8 @@ func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *b
 			matchNewStart--
 			matchOldStart--
 		}
-		matchNewEnd := newPos + fastBlockSize
-		matchOldEnd := oldMatch + fastBlockSize
+		matchNewEnd := cut
+		matchOldEnd := oldMatch + ln
 		for matchNewEnd < len(newBytes) && matchOldEnd < len(oldBytes) &&
 			newBytes[matchNewEnd] == oldBytes[matchOldEnd] {
 			matchNewEnd++
