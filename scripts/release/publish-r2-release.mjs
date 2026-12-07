@@ -57,7 +57,6 @@ const dryRun = args.includes("--dry-run");
 const allowSameVersion = args.includes("--allow-same-version");
 const allowOverwriteDev = args.includes("--allow-overwrite-dev");
 const renewLatestOnly = args.includes("--renew-latest-only");
-const shellOnly = args.includes("--shell-only");
 
 if (!renewLatestOnly && !/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/.test(version)) {
   console.error(`Invalid --version "${version}"`);
@@ -232,83 +231,6 @@ try {
     run(toolBin, signArgs);
     r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
     console.log(`Renewed latest.json TTL for Zan ${liveManifest.version} successfully.`);
-    process.exit(0);
-  }
-
-  // Layer A fast path: publish a shell-only hotfix (~125 KB) without re-packaging 400 MB binaries,
-  // preserving the cryptographically verified platforms/minBinaryVersion from live latest.json.
-  if (shellOnly) {
-    const liveEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/latest.json`);
-    if (!liveEnv) {
-      throw new Error(`--shell-only requires an existing live latest.json at ${PUBLIC_BASE_URL}/latest.json`);
-    }
-    const prevEnvPath = path.join(workDir, "prev-latest.json");
-    fs.writeFileSync(prevEnvPath, JSON.stringify(liveEnv));
-    const prevManifest = verifyEnvelopeWithTool(toolBin, prevEnvPath, { allowExpired: true });
-    if (prevManifest.engineVersion !== engineManifest.engineVersion) {
-      throw new Error(
-        `Refusing --shell-only publish: live engineVersion (${prevManifest.engineVersion}) != repo engine-manifest.json (${engineManifest.engineVersion}); run full Release Zan instead.`,
-      );
-    }
-
-    const shellTarName = `zan-shell-${version}.tar.gz`;
-    const shellTarPath = path.join(workDir, shellTarName);
-    const shellPack = JSON.parse(
-      runCapture(toolBin, ["shell-pack", "--shell-dir", shellDir, "--out", shellTarPath]),
-    );
-    console.log(`Layer A shell-only archive: ${shellPack.size} bytes (${shellPack.sha256})`);
-
-    const unsignedManifest = {
-      schemaVersion: 1,
-      channel: prevManifest.channel || "stable",
-      version,
-      engineVersion: prevManifest.engineVersion,
-      minBinaryVersion: prevManifest.minBinaryVersion || prevManifest.version,
-      rolloutPercent: 100,
-      shell: {
-        url: `releases/${version}/${shellTarName}`,
-        sha256: shellPack.sha256,
-        size: shellPack.size,
-        engineVersion: prevManifest.engineVersion,
-      },
-      platforms: prevManifest.platforms,
-    };
-
-    const unsignedPath = path.join(workDir, "unsigned-shell-manifest.json");
-    const signedPath = path.join(workDir, "latest.json");
-    fs.writeFileSync(unsignedPath, JSON.stringify(unsignedManifest, null, 2));
-
-    const signArgs = [
-      "build-manifest",
-      "--in",
-      unsignedPath,
-      "--prev-envelope",
-      prevEnvPath,
-      "--key-id",
-      keyId,
-      "--out",
-      signedPath,
-    ];
-    if (privKeyFile) signArgs.push("--priv-key-file", privKeyFile);
-    if (allowSameVersion) signArgs.push("--allow-same-version");
-    run(toolBin, signArgs);
-
-    const immutableObjects = [
-      { key: `releases/${version}/${shellTarName}`, file: shellTarPath, ct: "application/gzip" },
-      { key: `releases/${version}/manifest.json`, file: signedPath, ct: "application/json; charset=utf-8" },
-    ];
-    if (!dryRun && !allowOverwriteDev) {
-      for (const obj of immutableObjects) {
-        if (await remoteObjectExists(obj.key)) {
-          throw new Error(`Refusing to overwrite existing immutable R2 object: ${obj.key}`);
-        }
-      }
-    }
-    for (const obj of immutableObjects) {
-      r2Put(obj.key, obj.file, obj.ct, "public, max-age=31536000, immutable");
-    }
-    r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
-    console.log(`Published Layer A shell-only Zan ${version} to R2 (${R2_BUCKET}) successfully.`);
     process.exit(0);
   }
 
