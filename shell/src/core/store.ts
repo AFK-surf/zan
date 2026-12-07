@@ -129,6 +129,7 @@ const OVERLAY_FORWARDED_ACTIONS = new Set([
   "reopen_tab",
   "shortcuts",
   "open_zan_settings",
+  "check_for_updates",
   "capture_screenshot",
   "copy_url",
   "favorite_tab",
@@ -1264,6 +1265,8 @@ export function useZanShell() {
   } | null>(null);
   const [windowsList, setWindowsList] = useState<ZanWindowInfo[]>([]);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusPayload | null>(null);
+  const updateStatusRef = useRef<UpdateStatusPayload | null>(null);
+  updateStatusRef.current = updateStatus;
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const securitySeqRef = useRef(0);
 
@@ -2966,7 +2969,7 @@ export function useZanShell() {
     setCheckingUpdates(true);
     try {
       const next = await fetchUpdateStatus();
-      const effective = next ?? updateStatus;
+      const effective = next ?? updateStatusRef.current;
       if (next) setUpdateStatus(next);
       const summary = describeUpdateStatus(effective, hostInfo?.chromiumVersion);
       showToast({
@@ -2978,7 +2981,7 @@ export function useZanShell() {
     } finally {
       setCheckingUpdates(false);
     }
-  }, [hostInfo?.chromiumVersion, showToast, updateStatus]);
+  }, [hostInfo?.chromiumVersion, showToast]);
 
   const toggleTabPictureInPicture = useCallback(
     async (tabId?: number) => {
