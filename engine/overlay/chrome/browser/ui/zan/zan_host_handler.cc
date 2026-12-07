@@ -34,9 +34,11 @@
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
+#include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
+#include "chrome/browser/ui/zan/zan_window_group.h"
 #include "chrome/common/chrome_constants.h"
 #include "chrome/common/pref_names.h"
 #include "components/blocked_content/popup_blocker_tab_helper.h"
@@ -893,9 +895,16 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       return;
     }
     const int clamped = std::clamp(*width, 180, 420);
-    tag_->state_controller()->SetUncollapsedWidth(clamped);
+    if (!tag_->state_controller()->IsCollapsed() && tag_->shell_view() &&
+        tag_->shell_view()->ResizeSidebarToWidth(clamped)) {
+      // OnResize updates both target_collapse_state_.uncollapsed_width and
+      // state_controller_->SetUncollapsedWidth(...) and triggers layout.
+    } else {
+      tag_->state_controller()->SetUncollapsedWidth(clamped);
+    }
     PushSnapshot();
-    Resolve(request_id, base::Value(clamped));
+    Resolve(request_id,
+            base::Value(tag_->state_controller()->GetUncollapsedWidth()));
     return;
   }
 
@@ -1282,6 +1291,92 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     }
     ZanSharedStore::GetInstance()->DeleteProfile(
         *id, reinterpret_cast<uintptr_t>(this), make_write_cb(request_id));
+  if (method == "showProfileInWindow" || method == "closeProfileMember" ||
+      method == "windowGroupState") {
+    Profile* host_profile = browser->GetProfile();
+    if (!host_profile || host_profile->IsOffTheRecord() ||
+        host_profile->IsGuestSession()) {
+      Reject(request_id, "off_the_record_disallowed");
+      return;
+    }
+
+    if (method == "showProfileInWindow") {
+      const std::string* id = params.FindString("id");
+      if (!id || id->empty()) {
+        Reject(request_id, "missing_profile_id");
+        return;
+      }
+      const std::string* raw_url = params.FindString("url");
+      GURL initial_url =
+          (raw_url && !raw_url->empty())
+              ? ResolveNavigationUrl(host_profile, *raw_url).url
+              : GURL();
+      ProfileManager* pm =
+          g_browser_process ? g_browser_process->profile_manager() : nullptr;
+      ProfileAttributesEntry* entry = FindProfileEntryById(pm, *id);
+      if (!entry) {
+        Reject(request_id, "profile_not_found");
+        return;
+      }
+      const uint64_t seq = ++show_profile_seq_;
+      pm->LoadProfileByPath(
+          entry->GetPath(), /*incognito=*/false,
+          base::BindOnce(
+              [](base::WeakPtr<ZanHostHandler> self, int req_id, uint64_t seq,
+                 GURL url, Profile* loaded) {
+                if (!self || !self->tag_ || !self->tag_->browser()) {
+                  return;
+                }
+                if (seq != self->show_profile_seq_) {
+                  // Superseded by a newer profile switch request.
+                  self->Resolve(req_id, base::Value(false));
+                  return;
+                }
+                if (!loaded) {
+                  self->Reject(req_id, "profile_load_failed");
+                  return;
+                }
+                ZanWindowGroup* group =
+                    ZanWindowGroupManager::GetInstance()->GetOrCreateGroup(
+                        self->tag_->browser());
+                const bool ok = group && group->ShowProfile(loaded, url);
+                self->Resolve(req_id, base::Value(ok));
+              },
+              weak_factory_.GetWeakPtr(), request_id, seq,
+              std::move(initial_url)));
+      return;
+    }
+
+    if (method == "closeProfileMember") {
+      const std::string* id = params.FindString("id");
+      if (!id || id->empty()) {
+        Reject(request_id, "missing_profile_id");
+        return;
+      }
+      ProfileManager* pm =
+          g_browser_process ? g_browser_process->profile_manager() : nullptr;
+      ProfileAttributesEntry* entry = FindProfileEntryById(pm, *id);
+      Profile* loaded =
+          entry ? pm->GetProfileByPath(entry->GetPath()) : nullptr;
+      ZanWindowGroup* group =
+          ZanWindowGroupManager::GetInstance()->GetGroupForHost(browser);
+      const bool ok = group && loaded && group->CloseProfileMember(loaded);
+      Resolve(request_id, base::Value(ok));
+      return;
+    }
+
+    ZanWindowGroup* group =
+        ZanWindowGroupManager::GetInstance()->GetGroupForHost(browser);
+    if (!group) {
+      base::DictValue d;
+      d.Set("hostProfileId", host_profile->GetPath().BaseName().AsUTF8Unsafe());
+      d.Set("activeProfileId",
+            host_profile->GetPath().BaseName().AsUTF8Unsafe());
+      d.Set("members", base::ListValue());
+      Resolve(request_id, base::Value(std::move(d)));
+      return;
+    }
+    Resolve(request_id, base::Value(group->BuildDebugState()));
     return;
   }
 

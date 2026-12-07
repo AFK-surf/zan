@@ -163,7 +163,7 @@ patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_CRASH_BUBB
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V2", (src) => {
+patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V3", (src) => {
   let out = src;
   if (!out.includes('"//chrome/browser/ui/zan",')) {
     out = replaceOnce(
@@ -173,31 +173,56 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V2", (src) =
       "frame_build_gn:zan_dep"
     );
   }
-  if (!out.includes("ZAN_FRAME_WIN_DEPS")) {
+  if (!out.includes("ZAN_FRAME_WIN_DEPS_V2")) {
+    if (out.includes("ZAN_FRAME_WIN_DEPS")) {
+      out = replaceOnce(
+        out,
+        '      # ZAN_FRAME_WIN_DEPS\n      "//chrome/browser/ui/zan:zan_switches",',
+        '      # ZAN_FRAME_WIN_DEPS_V2\n      "//chrome/browser/ui/zan:zan_hooks",\n      "//chrome/browser/ui/zan:zan_switches",',
+        "frame_build_gn:upgrade_win_impl_deps"
+      );
+    } else {
+      out = replaceOnce(
+        out,
+        '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [',
+        '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [\n      # ZAN_FRAME_WIN_DEPS_V2\n      "//chrome/browser/ui/zan:zan_hooks",\n      "//chrome/browser/ui/zan:zan_switches",\n      "//ui/events",',
+        "frame_build_gn:win_impl_deps"
+      );
+    }
+  }
+  if (out.includes("# ZAN_FRAME_DEPS_V2")) {
     out = replaceOnce(
       out,
-      '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [',
-      '  source_set("browser_frame_view_win_impl") {\n    sources = [ "browser_frame_view_win.cc" ]\n    public_deps = [ ":browser_frame_view_win" ]\n\n    deps = [\n      # ZAN_FRAME_WIN_DEPS\n      "//chrome/browser/ui/zan:zan_switches",\n      "//ui/events",',
-      "frame_build_gn:win_impl_deps"
+      "# ZAN_FRAME_DEPS_V2",
+      "# ZAN_FRAME_DEPS_V3",
+      "frame_build_gn:upgrade_marker_v2_to_v3"
+    );
+  } else {
+    out = replaceOnce(
+      out,
+      'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [',
+      'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [\n    # ZAN_FRAME_DEPS_V3\n    "//chrome/browser/ui/zan:zan_hooks",',
+      "frame_build_gn:multi_contents_view_deps"
     );
   }
-  out = replaceOnce(
-    out,
-    'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [',
-    'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [\n    # ZAN_FRAME_DEPS_V2\n    "//chrome/browser/ui/zan:zan_hooks",',
-    "frame_build_gn:multi_contents_view_deps"
-  );
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "IsPointInDraggableRegion", (src) => {
+patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V2", (src) => {
   let out = src;
   if (!out.includes('#include "chrome/browser/ui/zan/zan_shell_view.h"')) {
     out = replaceOnce(
       out,
       '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
-      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
       "vts:includes"
+    );
+  } else if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/zan/zan_shell_view.h"',
+      '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"',
+      "vts:include_zan_hooks"
     );
   }
 
@@ -205,15 +230,32 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "Is
     out = replaceOnce(
       out,
       "  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(",
-      `  if (zan::IsShellEnabled()) {
+      `  if (zan::IsShellEnabled() && !zan::IsMemberBrowser(browser_view->browser())) {
     auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(
-        browser_view->browser(), state_controller_));
+        browser_view->browser(), state_controller_, this));
     zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
   }
 
   shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(`,
       "vts:add_zan_shell"
     );
+  } else {
+    if (out.includes("  if (zan::IsShellEnabled()) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(")) {
+      out = replaceOnce(
+        out,
+        "  if (zan::IsShellEnabled()) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(",
+        "  if (zan::IsShellEnabled() && !zan::IsMemberBrowser(browser_view->browser())) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(",
+        "vts:skip_shell_for_member"
+      );
+    }
+    if (out.includes("browser_view->browser(), state_controller_));")) {
+      out = replaceOnce(
+        out,
+        "browser_view->browser(), state_controller_));",
+        "browser_view->browser(), state_controller_, this));",
+        "vts:pass_resize_delegate"
+      );
+    }
   }
 
   const oldHitBlock = `  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
@@ -242,18 +284,51 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "Is
     }
   }`;
 
-  if (out.includes(oldHitBlock)) {
-    out = replaceOnce(out, oldHitBlock, newHitBlock, "vts:upgrade_draggable_region");
-  } else {
-    out = replaceOnce(
-      out,
-      "  if (resize_area_->GetVisible() && IsHitInView(resize_area_, point)) {\n    return false;\n  }",
-      `  if (resize_area_->GetVisible() && IsHitInView(resize_area_, point)) {
+  if (!out.includes("IsPointInDraggableRegion")) {
+    if (out.includes(oldHitBlock)) {
+      out = replaceOnce(out, oldHitBlock, newHitBlock, "vts:upgrade_draggable_region");
+    } else {
+      out = replaceOnce(
+        out,
+        "  if (resize_area_->GetVisible() && IsHitInView(resize_area_, point)) {\n    return false;\n  }",
+        `  if (resize_area_->GetVisible() && IsHitInView(resize_area_, point)) {
     return false;
   }
 
 ${newHitBlock}`,
-      "vts:caption_hit_test"
+        "vts:caption_hit_test"
+      );
+    }
+  }
+
+  // ZAN_VTS_MEMBER_BROWSER_V2: reparented Route D member browsers render only
+  // WebContents inside the host's content rect (zero sidebar width).
+  if (out.includes("ZAN_VTS_MEMBER_BROWSER_V1")) {
+    out = replaceOnce(
+      out,
+      "ZAN_VTS_MEMBER_BROWSER_V1",
+      "ZAN_VTS_MEMBER_BROWSER_V2",
+      "vts:upgrade_member_v1_to_v2"
+    );
+  } else {
+    out = replaceOnce(
+      out,
+      "gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {",
+      `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V2
+    return gfx::Size(0, 0);
+  }`,
+      "vts:member_min_size"
+    );
+    out = replaceOnce(
+      out,
+      "gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(\n    const views::SizeBounds& available_size) const {",
+      `gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
+    const views::SizeBounds& available_size) const {
+  if (zan::IsMemberBrowser(browser_view()->browser())) {
+    return gfx::Size(0, 0);
+  }`,
+      "vts:member_pref_size"
     );
   }
 
@@ -287,7 +362,14 @@ ${newHitBlock}`,
     out = replaceOnce(
       out,
       "  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,",
-      `  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+      `  if (zan::IsMemberBrowser(browser_view()->browser())) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    resize_area_->SetVisible(false);
+    return;
+  }
+
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
           GetViewByID(zan::kZanShellViewId))) {
     top_button_container_->SetVisible(false);
     content_area_view_->SetVisible(false);
@@ -300,6 +382,24 @@ ${newHitBlock}`,
 
   resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`,
       "vts:layout_zan_shell"
+    );
+  } else if (!out.includes("resize_area_->SetVisible(false);")) {
+    out = replaceOnce(
+      out,
+      `  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    top_button_container_->SetVisible(false);`,
+      `  if (zan::IsMemberBrowser(browser_view()->browser())) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    resize_area_->SetVisible(false);
+    return;
+  }
+
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    top_button_container_->SetVisible(false);`,
+      "vts:upgrade_member_layout"
     );
   }
 
@@ -331,47 +431,48 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "zan::TryHandleBrow
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE5_PREHANDLE_KBD", (src) => {
+patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V1", (src) => {
   let out = src;
-  if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
-    out = replaceOnce(
-      out,
-      '#include "chrome/browser/ui/views/frame/browser_view.h"',
-      '#include "chrome/browser/ui/views/frame/browser_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
-      "browser_view:include_zan_hooks"
-    );
-  }
-  if (!out.includes('#include "chrome/browser/ui/zan/zan_switches.h"')) {
-    out = replaceOnce(
-      out,
-      '#include "chrome/browser/ui/zan/zan_hooks.h"',
-      '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
-      "browser_view:include_zan_switches"
-    );
-  }
+  if (!out.includes("ZAN_WAVE5_PREHANDLE_KBD")) {
+    if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+      out = replaceOnce(
+        out,
+        '#include "chrome/browser/ui/views/frame/browser_view.h"',
+        '#include "chrome/browser/ui/views/frame/browser_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
+        "browser_view:include_zan_hooks"
+      );
+    }
+    if (!out.includes('#include "chrome/browser/ui/zan/zan_switches.h"')) {
+      out = replaceOnce(
+        out,
+        '#include "chrome/browser/ui/zan/zan_hooks.h"',
+        '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+        "browser_view:include_zan_switches"
+      );
+    }
 
-  if (out.includes("if (zan::IsTopToolbarHiddenForBrowser(browser_)) {")) {
-    out = replaceOnce(
-      out,
-      "if (zan::IsTopToolbarHiddenForBrowser(browser_)) {",
-      "if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {",
-      "browser_view:upgrade_toolbar_visible"
-    );
-  } else if (!out.includes("ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)")) {
-    out = replaceOnce(
-      out,
-      "bool BrowserView::IsToolbarVisible() const {",
-      "bool BrowserView::IsToolbarVisible() const {\n  if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {\n    return false;\n  }",
-      "browser_view:is_toolbar_visible"
-    );
-  }
+    if (out.includes("if (zan::IsTopToolbarHiddenForBrowser(browser_)) {")) {
+      out = replaceOnce(
+        out,
+        "if (zan::IsTopToolbarHiddenForBrowser(browser_)) {",
+        "if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {",
+        "browser_view:upgrade_toolbar_visible"
+      );
+    } else if (!out.includes("ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)")) {
+      out = replaceOnce(
+        out,
+        "bool BrowserView::IsToolbarVisible() const {",
+        "bool BrowserView::IsToolbarVisible() const {\n  if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {\n    return false;\n  }",
+        "browser_view:is_toolbar_visible"
+      );
+    }
 
-  // Offset FindBar below the Windows compact auto-reveal topbar so FindBar
-  // never overlaps the revealed caption buttons (- [] X).
-  out = replaceOnce(
-    out,
-    "  contents_bounds.Inset(gfx::Insets::TLBR(0, 0, 0, gfx::scrollbar_size()));\n  return multi_contents_view_->GetMirroredRect(contents_bounds);",
-    `#if BUILDFLAG(IS_WIN)
+    // Offset FindBar below the Windows compact auto-reveal topbar so FindBar
+    // never overlaps the revealed caption buttons (- [] X).
+    out = replaceOnce(
+      out,
+      "  contents_bounds.Inset(gfx::Insets::TLBR(0, 0, 0, gfx::scrollbar_size()));\n  return multi_contents_view_->GetMirroredRect(contents_bounds);",
+      `#if BUILDFLAG(IS_WIN)
   if (ShouldDrawVerticalTabStrip() &&
       zan::IsTopToolbarHiddenForBrowser(browser_) && !IsFullscreen()) {
     contents_bounds.Inset(gfx::Insets::TLBR(zan::kZanCompactTopbarHeight, 0, 0,
@@ -381,19 +482,19 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE5_PREHANDLE_
 #endif
   contents_bounds.Inset(gfx::Insets::TLBR(0, 0, 0, gfx::scrollbar_size()));
   return multi_contents_view_->GetMirroredRect(contents_bounds);`,
-    "browser_view:find_bar_compact_offset"
-  );
+      "browser_view:find_bar_compact_offset"
+    );
 
-  // Intercept Ctrl+K (Win/Linux) and Cmd+K (macOS) preemptively ONLY on
-  // internal/blank pages (NTP, chrome://, about:blank) so web apps like
-  // Google Docs, Gmail, Slack, GitHub, Notion, Linear, and VS Code Web keep
-  // first-dibs on Ctrl/Cmd+K; when a web page does not preventDefault(),
-  // Chromium's non-reserved IDC_FOCUS_SEARCH accelerator routes through
-  // BrowserCommandController::HandleCommandWithDisposition to Zan's overlay.
-  out = replaceOnce(
-    out,
-    "  content::KeyboardEventProcessingResult result =\n      browser_widget_->PreHandleKeyboardEvent(event);",
-    `  // ZAN_WAVE5_PREHANDLE_KBD
+    // Intercept Ctrl+K (Win/Linux) and Cmd+K (macOS) preemptively ONLY on
+    // internal/blank pages (NTP, chrome://, about:blank) so web apps like
+    // Google Docs, Gmail, Slack, GitHub, Notion, Linear, and VS Code Web keep
+    // first-dibs on Ctrl/Cmd+K; when a web page does not preventDefault(),
+    // Chromium's non-reserved IDC_FOCUS_SEARCH accelerator routes through
+    // BrowserCommandController::HandleCommandWithDisposition to Zan's overlay.
+    out = replaceOnce(
+      out,
+      "  content::KeyboardEventProcessingResult result =\n      browser_widget_->PreHandleKeyboardEvent(event);",
+      `  // ZAN_WAVE5_PREHANDLE_KBD
   if (zan::IsShellEnabled() &&
       event.GetType() == blink::WebInputEvent::Type::kRawKeyDown &&
       !IsFullscreen()) {
@@ -427,7 +528,42 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE5_PREHANDLE_
 
   content::KeyboardEventProcessingResult result =
       browser_widget_->PreHandleKeyboardEvent(event);`,
-    "browser_view:pre_handle_cmdk"
+      "browser_view:pre_handle_cmdk"
+    );
+  }
+
+  // ZAN_WAVE9_MEMBER_LAYOUT_V1: Route D member browsers have no OS caption
+  // buttons (macOS traffic lights / Windows caption controls), so clear frame
+  // exclusions in BrowserLayoutParams to eliminate the 32px top & 86px left
+  // caption reservation and match the host web viewport 1:1.
+  out = replaceOnce(
+    out,
+    `  SetLayoutManager(BrowserViewLayout::CreateLayout(
+      std::make_unique<BrowserViewLayoutDelegateImpl>(*this), browser(),
+      std::move(layout_views)));`,
+    `  // ZAN_WAVE9_MEMBER_LAYOUT_V1
+  class ZanMemberBrowserViewLayoutDelegate final
+      : public BrowserViewLayoutDelegateImpl {
+   public:
+    using BrowserViewLayoutDelegateImpl::BrowserViewLayoutDelegateImpl;
+    BrowserLayoutParams GetBrowserLayoutParams(
+        bool use_browser_bounds) const override {
+      BrowserLayoutParams params =
+          BrowserViewLayoutDelegateImpl::GetBrowserLayoutParams(
+              use_browser_bounds);
+      params.leading_exclusion = {};
+      params.trailing_exclusion = {};
+      return params;
+    }
+  };
+  std::unique_ptr<BrowserViewLayoutDelegate> zan_layout_delegate =
+      zan::IsMemberBrowser(browser())
+          ? std::unique_ptr<BrowserViewLayoutDelegate>(
+                std::make_unique<ZanMemberBrowserViewLayoutDelegate>(*this))
+          : std::make_unique<BrowserViewLayoutDelegateImpl>(*this);
+  SetLayoutManager(BrowserViewLayout::CreateLayout(
+      std::move(zan_layout_delegate), browser(), std::move(layout_views)));`,
+    "browser_view:member_layout_delegate"
   );
 
   return out;
@@ -618,11 +754,11 @@ patchFile(
 
 patchFile(
   "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
-  "ZAN_COMPACT_TOPBAR_WIN_V4",
+  "ZAN_COMPACT_TOPBAR_WIN_V5",
   (src) => {
     let out = src;
 
-    // Upgrade V1 -> V2 (adds views metadata) and fall through into V2 -> V3 -> V4.
+    // Upgrade V1 -> V2 (adds views metadata) and fall through into V2 -> V4 -> V5.
     if (
       out.includes("// ZAN_COMPACT_TOPBAR_WIN\n") &&
       !out.includes("ZAN_COMPACT_TOPBAR_WIN_V2") &&
@@ -648,7 +784,7 @@ patchFile(
       );
     }
 
-    // Upgrade V2 -> V4 (adds keyboard Alt+Shift+Y / Esc + touch edge reveal).
+    // Upgrade V2 -> V4 (adds keyboard Alt+Shift+Y / Esc + touch edge reveal) and fall through to V5.
     if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V2")) {
       out = replaceOnce(
         out,
@@ -740,10 +876,9 @@ patchFile(
     }`,
         "frame_view_win_cc:upgrade_v2_touch_handler"
       );
-      return out;
     }
 
-    // Upgrade V3 -> V4 (avoids Alt+Shift+T IDC_FOCUS_TOOLBAR conflict + ignores repeats).
+    // Upgrade V3 -> V4 (avoids Alt+Shift+T IDC_FOCUS_TOOLBAR conflict + ignores repeats) and fall through to V5.
     if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V3")) {
       out = replaceOnce(
         out,
@@ -762,6 +897,71 @@ patchFile(
       if (key->key_code() == ui::VKEY_Y && key->IsAltDown() &&`,
         "frame_view_win_cc:upgrade_v3_key_handler"
       );
+    }
+
+    // Upgrade V4 -> V5 (frameless, non-draggable, captionless Route D member browsers on Windows).
+    // Fail loud on every missing anchor (no silent skips).
+    if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V4")) {
+      out = replaceOnce(
+        out,
+        "// ZAN_COMPACT_TOPBAR_WIN_V4",
+        "// ZAN_COMPACT_TOPBAR_WIN_V5",
+        "frame_view_win_cc:upgrade_v4_to_v5_marker"
+      );
+      if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+        out = replaceOnce(
+          out,
+          '#include "chrome/browser/ui/zan/zan_switches.h"',
+          '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+          "frame_view_win_cc:upgrade_v4_zan_hooks"
+        );
+      }
+      out = replaceOnce(
+        out,
+        "  if (zan::IsShellEnabled() && GetWidget()) {",
+        "  if (zan::IsShellEnabled() && GetWidget() &&\n      (!GetBrowserView() || !zan::IsMemberBrowser(GetBrowserView()->browser()))) {",
+        "frame_view_win_cc:upgrade_v4_member_hover"
+      );
+      out = replaceOnce(
+        out,
+        "void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {\n  if (!IsZanCompactTopbarMode()) {\n    revealed = false;\n  }",
+        "void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {\n  if (!IsZanCompactTopbarMode() ||\n      (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser()))) {\n    revealed = false;\n  }",
+        "frame_view_win_cc:upgrade_v4_member_reveal"
+      );
+      out = replaceOnce(
+        out,
+        "int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {",
+        `int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
+    return HTCLIENT;
+  }`,
+        "frame_view_win_cc:upgrade_v4_member_hittest"
+      );
+      out = replaceOnce(
+        out,
+        'void BrowserFrameViewWin::LayoutCaptionButtons() {\n  TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");',
+        `void BrowserFrameViewWin::LayoutCaptionButtons() {
+  TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
+
+  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
+    caption_button_container_->SetVisible(false);
+    if (zan_compact_topbar_) {
+      zan_compact_topbar_->SetVisible(false);
+    }
+    return;
+  }`,
+        "frame_view_win_cc:upgrade_v4_member_captions"
+      );
+      out = replaceOnce(
+        out,
+        "void BrowserFrameViewWin::LayoutClientView() {\n  client_view_bounds_ = GetLocalBounds();",
+        `void BrowserFrameViewWin::LayoutClientView() {
+  client_view_bounds_ = GetLocalBounds();
+  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
+    return;
+  }`,
+        "frame_view_win_cc:upgrade_v4_member_client_view"
+      );
       return out;
     }
 
@@ -771,6 +971,7 @@ patchFile(
       `#include "base/functional/bind.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "ui/events/event.h"
 #include "ui/events/event_observer.h"
@@ -792,7 +993,7 @@ constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);
 
 }  // namespace
 
-// ZAN_COMPACT_TOPBAR_WIN_V4
+// ZAN_COMPACT_TOPBAR_WIN_V5
 // Floating auto-reveal compact titlebar strip shown on top-edge hover,
 // touch-edge gesture, or Alt+Shift+Y keyboard toggle when Zan hides the
 // permanent top toolbar on Windows. Painted to its own layer inside
@@ -1129,7 +1330,8 @@ BrowserFrameViewWin::~BrowserFrameViewWin() {
       `void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {`,
       `void BrowserFrameViewWin::AddedToWidget() {
   BrowserFrameView::AddedToWidget();
-  if (zan::IsShellEnabled() && GetWidget()) {
+  if (zan::IsShellEnabled() && GetWidget() &&
+      (!GetBrowserView() || !zan::IsMemberBrowser(GetBrowserView()->browser()))) {
     zan_compact_hover_monitor_ = std::make_unique<ZanCompactHoverMonitor>(this);
     zan_compact_hover_monitor_->Start(GetWidget()->GetNativeWindow());
   }
@@ -1164,7 +1366,8 @@ gfx::Rect BrowserFrameViewWin::GetZanCompactTopbarBounds() const {
 }
 
 void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {
-  if (!IsZanCompactTopbarMode()) {
+  if (!IsZanCompactTopbarMode() ||
+      (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser()))) {
     revealed = false;
   }
   if (zan_compact_revealed_ == revealed) {
@@ -1211,6 +1414,16 @@ void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {`,
 
     out = replaceOnce(
       out,
+      "int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {",
+      `int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
+    return HTCLIENT;
+  }`,
+      "frame_view_win_cc:member_hittest"
+    );
+
+    out = replaceOnce(
+      out,
       `void BrowserFrameViewWin::LayoutCaptionButtons() {
   TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
 
@@ -1232,6 +1445,14 @@ void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {`,
 }`,
       `void BrowserFrameViewWin::LayoutCaptionButtons() {
   TRACE_EVENT0("views.frame", "BrowserFrameViewWin::LayoutCaptionButtons");
+
+  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
+    caption_button_container_->SetVisible(false);
+    if (zan_compact_topbar_) {
+      zan_compact_topbar_->SetVisible(false);
+    }
+    return;
+  }
 
   const gfx::Size preferred_size =
       caption_button_container_->GetPreferredSize();
@@ -1273,6 +1494,17 @@ void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {`,
                                        height);
 }`,
       "frame_view_win_cc:layout_caption_buttons"
+    );
+
+    out = replaceOnce(
+      out,
+      "void BrowserFrameViewWin::LayoutClientView() {\n  client_view_bounds_ = GetLocalBounds();",
+      `void BrowserFrameViewWin::LayoutClientView() {
+  client_view_bounds_ = GetLocalBounds();
+  if (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser())) {
+    return;
+  }`,
+      "frame_view_win_cc:member_client_view"
     );
 
     return out;

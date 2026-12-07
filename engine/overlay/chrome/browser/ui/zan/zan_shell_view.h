@@ -28,6 +28,10 @@ namespace tabs {
 class VerticalTabStripStateController;
 }
 
+namespace views {
+class ResizeAreaDelegate;
+}
+
 namespace zan {
 
 class ZanOverlayWidget;
@@ -41,7 +45,8 @@ class ZanShellView : public views::WebView {
 
  public:
   ZanShellView(BrowserWindowInterface* browser,
-               tabs::VerticalTabStripStateController* state_controller);
+               tabs::VerticalTabStripStateController* state_controller,
+               views::ResizeAreaDelegate* resize_delegate = nullptr);
   ZanShellView(const ZanShellView&) = delete;
   ZanShellView& operator=(const ZanShellView&) = delete;
   ~ZanShellView() override;
@@ -61,6 +66,7 @@ class ZanShellView : public views::WebView {
 
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
+  bool ResizeSidebarToWidth(int width);
   int reserved_top_caption_height() const {
     return leading_caption_inset_ > 0 ? top_caption_inset_ : 0;
   }
@@ -92,6 +98,7 @@ class ZanShellView : public views::WebView {
 
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
+  raw_ptr<views::ResizeAreaDelegate> resize_delegate_ = nullptr;
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
   const std::string window_id_;

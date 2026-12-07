@@ -25,6 +25,7 @@
 #include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/gfx/draggable_region.h"
 #include "ui/gfx/geometry/point.h"
+#include "ui/views/controls/resize_area_delegate.h"
 #include "ui/views/controls/webview/web_contents_set_background_color.h"
 #include "url/gurl.h"
 
@@ -57,10 +58,12 @@ bool IsCommandPaletteShortcut(const input::NativeWebKeyboardEvent& event) {
 
 ZanShellView::ZanShellView(
     BrowserWindowInterface* browser,
-    tabs::VerticalTabStripStateController* state_controller)
+    tabs::VerticalTabStripStateController* state_controller,
+    views::ResizeAreaDelegate* resize_delegate)
     : views::WebView(browser->GetProfile()),
       browser_(browser),
       state_controller_(state_controller),
+      resize_delegate_(resize_delegate),
       window_id_(base::NumberToString(browser->GetSessionID().id())) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
@@ -82,7 +85,7 @@ ZanShellView::ZanShellView(
   if (wc) {
     ZanShellWebContentsTag::CreateForWebContents(
         wc, browser, state_controller, ZanShellSurface::kSidebar,
-        overlay_.get(), peek_.get(), window_id_);
+        overlay_.get(), peek_.get(), window_id_, this);
     views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
         wc, SK_ColorTRANSPARENT);
     wc->SetSupportsDraggableRegions(true);
@@ -114,6 +117,18 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
 void ZanShellView::SetToolbarHeightInset(int toolbar_height) {
   top_caption_inset_ = toolbar_height;
   SyncInsetsToTag();
+}
+
+bool ZanShellView::ResizeSidebarToWidth(int width) {
+  if (!resize_delegate_ || !parent()) {
+    return false;
+  }
+  const int current_width = parent()->width();
+  if (current_width <= 0) {
+    return false;
+  }
+  resize_delegate_->OnResize(width - current_width, /*done_resizing=*/true);
+  return true;
 }
 
 void ZanShellView::SetCaptionWidthInset(int caption_width) {

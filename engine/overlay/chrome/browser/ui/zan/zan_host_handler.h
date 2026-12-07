@@ -121,6 +121,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   std::unique_ptr<ZanExtensionsBridge> extensions_;
   std::unique_ptr<ZanDataBridge> data_bridge_;
   int64_t revision_ = 0;
+  uint64_t show_profile_seq_ = 0;
   base::WeakPtrFactory<ZanHostHandler> weak_factory_{this};
 };
 

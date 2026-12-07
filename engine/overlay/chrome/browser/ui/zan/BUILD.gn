@@ -57,6 +57,8 @@ source_set("zan") {
     "zan_tab_meta.h",
     "zan_window_bridge.cc",
     "zan_window_bridge.h",
+    "zan_window_group.cc",
+    "zan_window_group.h",
   ]
   public_deps = [
     ":zan_hooks",
@@ -96,6 +98,7 @@ source_set("zan") {
     "//chrome/browser/ui/tabs:tab_strip",
     "//chrome/browser/ui/toolbar",
     "//chrome/browser/ui/views/frame:browser_view_header",
+    "//chrome/browser/ui/views/frame:contents_web_view",
     "//chrome/browser/ui/views/page_info",
     "//chrome/browser/ui/views/toolbar",
     "//chrome/common:constants",
@@ -141,7 +144,16 @@ source_set("zan") {
     "//ui/views",
     "//url",
   ]
+  if (is_mac) {
+    sources += [ "zan_window_group_mac.mm" ]
+    frameworks = [ "Cocoa.framework" ]
+  }
   if (is_win) {
-    libs = [ "dwmapi.lib" ]
+    sources += [ "zan_window_group_win.cc" ]
+    deps += [ "//ui/display" ]
+    libs = [
+      "comctl32.lib",
+      "dwmapi.lib",
+    ]
   }
 }

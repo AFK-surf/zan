@@ -40,6 +40,16 @@ DisabledShortcutsMap() {
   return *map;
 }
 
+std::set<const BrowserWindowInterface*>& MemberBrowsers() {
+  static base::NoDestructor<std::set<const BrowserWindowInterface*>> set;
+  return *set;
+}
+
+const Profile*& PendingMemberProfile() {
+  static const Profile* profile = nullptr;
+  return profile;
+}
+
 const char* MapCommandIdToAction(int command_id) {
   switch (command_id) {
     case IDC_FOCUS_LOCATION:
@@ -82,6 +92,9 @@ bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface* browser) {
       browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
     return false;
   }
+  if (IsMemberBrowser(browser)) {
+    return true;
+  }
   auto it = ToolbarHiddenMap().find(browser);
   if (it != ToolbarHiddenMap().end()) {
     return it->second;
@@ -95,6 +108,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   }
   ToolbarHiddenMap().erase(browser);
   DisabledShortcutsMap().erase(browser);
+  MemberBrowsers().erase(browser);
 }
 
 void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
@@ -153,6 +167,40 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
     return false;
   }
   return it->second.handler.Run(action);
+}
+
+ScopedPendingMemberProfile::ScopedPendingMemberProfile(const Profile* profile)
+    : prev_profile_(PendingMemberProfile()) {
+  PendingMemberProfile() = profile;
+}
+
+ScopedPendingMemberProfile::~ScopedPendingMemberProfile() {
+  PendingMemberProfile() = prev_profile_;
+}
+
+void RegisterMemberBrowser(const BrowserWindowInterface* browser) {
+  if (browser) {
+    MemberBrowsers().insert(browser);
+  }
+}
+
+void UnregisterMemberBrowser(const BrowserWindowInterface* browser) {
+  if (browser) {
+    MemberBrowsers().erase(browser);
+  }
+}
+
+bool IsMemberBrowser(const BrowserWindowInterface* browser) {
+  // O(1) zero-overhead hot path in single-Profile mode (no command-line check).
+  const Profile* pending = PendingMemberProfile();
+  const auto& members = MemberBrowsers();
+  if (!browser || (!pending && members.empty())) {
+    return false;
+  }
+  if (members.contains(browser)) {
+    return true;
+  }
+  return pending && browser->GetProfile() == pending;
 }
 
 }  // namespace zan
