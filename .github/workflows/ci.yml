@@ -1,0 +1,58 @@
+name: CI (Shell & Updater)
+
+on:
+  pull_request:
+    paths:
+      - "updater/**"
+      - "shell/**"
+      - "scripts/release/**"
+      - ".github/workflows/ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "updater/**"
+      - "shell/**"
+      - "scripts/release/**"
+
+permissions:
+  contents: read
+
+jobs:
+  updater:
+    name: Go Updater Tests & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: updater/go.mod
+          cache-dependency-path: updater/go.sum
+
+      - name: Test & Vet Go Updater
+        working-directory: updater
+        run: |
+          go vet ./...
+          go test -race ./...
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" ./cmd/zan-launcher
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" ./cmd/zan-updater
+          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w" ./cmd/zan-updater
+
+  shell:
+    name: Shell Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: shell/package-lock.json
+
+      - name: Test & Build Shell
+        working-directory: shell
+        run: |
+          npm ci
+          npm test
+          npm run build

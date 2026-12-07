@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatUpdateNotice } from "../components/UpdateBanner";
 import {
   cleanTrackingUrl,
   contrastRatio,
@@ -1069,5 +1070,34 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       ["openLittleArc", { url: "https://example.com" }],
       ["promoteWindowToMain", { sourceWindowId: "42" }],
     ]);
+  });
+
+  it("formats staged update and expired-feed notices safely without accepting malformed version strings", () => {
+    expect(formatUpdateNotice(null)).toBeNull();
+    expect(formatUpdateNotice({ state: "up_to_date" })).toBeNull();
+
+    const shellNotice = formatUpdateNotice({
+      state: "staged_shell",
+      availableVersion: "0.3.1",
+      layer: "shell",
+      downloadedBytes: 128611,
+    });
+    expect(shellNotice).toEqual({
+      key: "staged_shell:0.3.1",
+      title: "Update 0.3.1 ready",
+      detail: "Shell delta · 126 KB · Quit & reopen",
+      tone: "ready",
+    });
+
+    const malformed = formatUpdateNotice({
+      state: "staged_app",
+      availableVersion: "<img src=x onerror=alert(1)>",
+      layer: "delta",
+      downloadedBytes: 920784,
+    });
+    expect(malformed?.title).toBe("Update ready");
+    expect(malformed?.detail).toBe("Incremental · 899 KB · Quit & reopen");
+
+    expect(formatUpdateNotice({ state: "manifest_expired" })?.tone).toBe("warn");
   });
 });

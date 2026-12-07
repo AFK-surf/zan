@@ -282,18 +282,33 @@ try {
   console.log(`Cloning ${path.basename(hostAppSrc)} -> Zan.app ...`);
   run("ditto", [hostAppSrc, appPath]);
 
-  // 3. Embed built shell/public into Zan.app/Contents/Resources/zan-shell
+  // 3. Embed built shell/public into Zan.app/Contents/Resources/zan-shell + zan-version.json
   const bundledShellDir = path.join(appPath, "Contents", "Resources", "zan-shell");
   fs.rmSync(bundledShellDir, { recursive: true, force: true });
   fs.mkdirSync(bundledShellDir, { recursive: true });
   run("ditto", [shellPublicDir, bundledShellDir]);
+  fs.writeFileSync(
+    path.join(appPath, "Contents", "Resources", "zan-version.json"),
+    `${JSON.stringify({ version, engineVersion: manifest.engineVersion, platform: "darwin-arm64" }, null, 2)}\n`,
+  );
 
-  // 4. Compile native arm64 Mach-O ZanLauncher (injects --zan-shell-dir & dedicated --user-data-dir)
+  // 4. Compile native arm64 Mach-O ZanLauncher and Go zan-updater
   const launcherSrc = path.join(scriptDir, "zan-launcher-mac.c");
   const launcherOut = path.join(appPath, "Contents", "MacOS", "ZanLauncher");
   console.log("Compiling native arm64 ZanLauncher ...");
   run("clang", ["-O2", "-Wall", "-Wextra", "-arch", "arm64", launcherSrc, "-o", launcherOut]);
   fs.chmodSync(launcherOut, 0o755);
+
+  const updaterDir = path.join(rootDir, "updater");
+  const updaterOut = path.join(appPath, "Contents", "MacOS", "zan-updater");
+  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
+    console.log("Compiling arm64 zan-updater ...");
+    run("go", ["build", "-trimpath", "-ldflags", "-s -w", "-o", updaterOut, "./cmd/zan-updater"], {
+      cwd: updaterDir,
+      env: { ...process.env, GOOS: "darwin", GOARCH: "arm64", CGO_ENABLED: "0" },
+    });
+    fs.chmodSync(updaterOut, 0o755);
+  }
 
   // 5. Patch Info.plist for Zan branding, ZanLauncher executable, and dedicated CrProductDirName
   const plistPath = path.join(appPath, "Contents", "Info.plist");
@@ -381,6 +396,11 @@ try {
   if (fs.existsSync(chromiumBin)) {
     codesignTarget(chromiumBin, { entitlements: browserEntitlementsPath });
   }
+  // P1-11: Sign zan-updater with the same AFK TeamID + Hardened Runtime (no JIT entitlements)
+  // so macOS App Management permits atomic swap of /Applications/Zan.app.
+  if (fs.existsSync(updaterOut)) {
+    codesignTarget(updaterOut, { withJitEntitlements: false, hardenedRuntime: true });
+  }
   // ZanLauncher only resolves paths and execv's Chromium — hardware TCC entitlements only, no JIT/unsigned-memory.
   codesignTarget(launcherOut, { entitlements: launcherEntitlementsPath });
   codesignTarget(appPath, { entitlements: launcherEntitlementsPath });
@@ -409,6 +429,11 @@ try {
     if (!details.includes(`TeamIdentifier=${expectedTeam}`)) {
       throw new Error(`Expected TeamIdentifier=${expectedTeam} on Zan.app, got:\n${details}`);
     }
+    // P1-11: Assert stable Designated Requirement across versions so TCC & Keychain ACLs survive upgrades.
+    const dr = execFileSync("sh", ["-c", 'codesign -d -r- "$1" 2>&1', "--", appPath], { encoding: "utf8" });
+    if (!dr.includes('identifier "surf.afk.zan"') || !dr.includes(`"${expectedTeam}"`)) {
+      throw new Error(`Unstable Designated Requirement on Zan.app (expected surf.afk.zan + ${expectedTeam}):\n${dr}`);
+    }
   }
   console.log("Verified Zan.app signature (--deep --strict).");
 
@@ -433,7 +458,16 @@ try {
 
   fs.mkdirSync(outDir, { recursive: true });
 
-  // 8. Create .tar.gz archive (contains the stapled Zan.app when notarized)
+  // 8. Compute canonical treeSha256 from stapled Zan.app (P1-7) & create .tar.gz archive
+  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
+    const treeHash = execFileSync(
+      "go",
+      ["run", "./cmd/zan-release-tool", "tree-hash", "--platform", "darwin-arm64", "--dir", appPath],
+      { cwd: updaterDir, encoding: "utf8" },
+    ).trim();
+    fs.writeFileSync(path.join(outDir, `Zan-${version}-darwin-arm64.tree-sha256`), `${treeHash}\n`);
+    console.log(`Tree SHA-256: ${treeHash}`);
+  }
   const tarPath = path.join(outDir, `Zan-${version}-darwin-arm64.tar.gz`);
   run("tar", ["-C", stageRoot, "-czf", tarPath, "Zan.app"], {
     env: { ...process.env, COPYFILE_DISABLE: "1" },

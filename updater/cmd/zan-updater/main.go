@@ -1,0 +1,282 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/AFK-surf/zan/updater/internal/client"
+	"github.com/AFK-surf/zan/updater/internal/platform"
+	"github.com/AFK-surf/zan/updater/internal/state"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: zan-updater <check|apply|verify-boot|prepare-shell|status> [flags]")
+		os.Exit(2)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+	var err error
+	switch sub {
+	case "check":
+		err = runCheck(args)
+	case "apply":
+		code, applyErr := runApply(args)
+		if applyErr != nil {
+			fmt.Fprintln(os.Stderr, "zan-updater apply:", applyErr)
+		}
+		os.Exit(code)
+	case "verify-boot":
+		err = runVerifyBoot(args)
+	case "prepare-shell":
+		err = runPrepareShell(args)
+	case "status":
+		err = runStatus(args)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", sub)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "zan-updater %s: %v\n", sub, err)
+		os.Exit(1)
+	}
+}
+
+func runCheck(args []string) error {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
+	bundleDir := fs.String("bundle-dir", "", "Active app bundle directory")
+	installRoot := fs.String("install-root", "", "Install root directory (Zan.app on macOS, INSTDIR on Windows)")
+	versionFile := fs.String("version-file", "", "Path to zan-version.json")
+	baseURL := fs.String("base-url", "", "Optional override base URL")
+	minInterval := fs.Duration("min-interval", 4*time.Hour, "Minimum interval between background checks")
+	force := fs.Bool("force", false, "Ignore min-interval")
+	watchPID := fs.Int("watch-pid", 0, "Browser PID to watch for exit-time swap (macOS)")
+	startupDelay := fs.Duration("startup-delay", 0, "Initial delay before contacting update feed")
+	_ = fs.Parse(args)
+
+	if *startupDelay > 0 {
+		time.Sleep(*startupDelay)
+	}
+
+	paths := state.NewPaths(*userData)
+	lock, ok, err := state.TryLock(paths.CheckLockFile)
+	if err != nil || !ok {
+		return err
+	}
+	defer lock.Unlock()
+
+	if !*force && *minInterval > 0 {
+		if st, err := state.LoadClientState(paths); err == nil && st.LastCheckAt != "" {
+			if last, parseErr := time.Parse(time.RFC3339, st.LastCheckAt); parseErr == nil {
+				if time.Since(last) < *minInterval {
+					return nil
+				}
+			}
+		}
+	}
+
+	bDir, instRoot, verFile := resolveBundleLocations(*bundleDir, *installRoot, *versionFile)
+	var bv state.BundleVersion
+	if err := state.ReadJSON(verFile, &bv); err != nil {
+		return fmt.Errorf("read %s: %w", verFile, err)
+	}
+	if bv.Platform == "" {
+		bv.Platform = runtimePlatform()
+	}
+
+	cleanupOldInstallArtifacts(paths, instRoot)
+
+	cfg := client.Config{
+		Paths:                paths,
+		Bundle:               bv,
+		BundleDir:            bDir,
+		InstallRoot:          instRoot,
+		CheckInstallWritable: makeWritableChecker(instRoot),
+		VerifyStagedApp:      makeStagedVerifier(),
+		ActivateWindowsApp:   makeWindowsActivator(paths, instRoot),
+	}
+	if *baseURL != "" {
+		cfg.BaseURLs = []string{*baseURL}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	res, err := client.CheckAndStage(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if res != nil && res.Pending != nil && *watchPID > 0 {
+		_ = waitAndApplyOnExit(paths, *res.Pending, *watchPID)
+	}
+	return nil
+}
+
+func runApply(args []string) (int, error) {
+	fs := flag.NewFlagSet("apply", flag.ExitOnError)
+	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
+	callerPID := fs.Int("caller-pid", 0, "Waiting ZanLauncher PID to exclude from bundle-busy check")
+	_ = fs.Parse(args)
+
+	paths := state.NewPaths(*userData)
+	var pending state.PendingAppUpdate
+	if err := state.ReadJSON(paths.PendingFile, &pending); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 2, nil
+		}
+		return 1, err
+	}
+	if err := applyPendingNow(paths, pending, *callerPID); err != nil {
+		return 1, err
+	}
+	return 0, nil
+}
+
+func runVerifyBoot(args []string) error {
+	fs := flag.NewFlagSet("verify-boot", flag.ExitOnError)
+	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
+	shellVer := fs.String("shell-version", "", "Layer A shell version being verified")
+	pid := fs.Int("pid", 0, "Browser PID to monitor")
+	hold := fs.Duration("hold", 8*time.Second, "Minimum survival duration to mark shell healthy")
+	_ = fs.Parse(args)
+
+	if *pid <= 0 || *shellVer == "" {
+		return errors.New("verify-boot requires --pid and --shell-version")
+	}
+	paths := state.NewPaths(*userData)
+	return platform.VerifyBoot(paths, *shellVer, *pid, *hold, platform.OSProbe{})
+}
+
+func runPrepareShell(args []string) error {
+	fs := flag.NewFlagSet("prepare-shell", flag.ExitOnError)
+	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
+	bundledShell := fs.String("bundled-shell-dir", "", "Bundled zan-shell directory inside app")
+	versionFile := fs.String("version-file", "", "Path to zan-version.json")
+	_ = fs.Parse(args)
+
+	if *bundledShell == "" {
+		return errors.New("prepare-shell requires --bundled-shell-dir")
+	}
+	paths := state.NewPaths(*userData)
+	var bv state.BundleVersion
+	if *versionFile != "" {
+		_ = state.ReadJSON(*versionFile, &bv)
+	}
+	if bv.Version == "" {
+		bv.Version = "0.0.0"
+	}
+
+	selectedDir, selectedVer, usedLayerA, incremented := platform.ResolveShellSelection(
+		paths, bv, *bundledShell, platform.OSProbe{},
+	)
+	runtimeDir, err := platform.MaterializeShellRuntime(paths, selectedDir)
+	if err != nil {
+		runtimeDir = selectedDir
+	}
+
+	verifyVer := ""
+	if usedLayerA && incremented {
+		verifyVer = selectedVer
+	}
+	fmt.Printf("SHELL_DIR=%s\nVERIFY_VER=%s\n", runtimeDir, verifyVer)
+	return nil
+}
+
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
+	_ = fs.Parse(args)
+
+	paths := state.NewPaths(*userData)
+	var st state.UpdateStatus
+	if err := state.ReadJSON(paths.StatusFile, &st); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Println(`{"state":"idle"}`)
+			return nil
+		}
+		return err
+	}
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(raw))
+	return nil
+}
+
+func runtimePlatform() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "darwin-" + runtime.GOARCH
+	case "windows":
+		if runtime.GOARCH == "amd64" {
+			return "win32-x64"
+		}
+		return "win32-" + runtime.GOARCH
+	default:
+		return runtime.GOOS + "-" + runtime.GOARCH
+	}
+}
+
+func defaultUserDataDir() string {
+	home, _ := os.UserHomeDir()
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Zan")
+	case "windows":
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			return filepath.Join(local, "Zan", "User Data")
+		}
+		return filepath.Join(home, "AppData", "Local", "Zan", "User Data")
+	default:
+		return filepath.Join(home, ".config", "zan")
+	}
+}
+
+func resolveBundleLocations(bundleDir, installRoot, versionFile string) (string, string, string) {
+	exe, err := os.Executable()
+	if err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+	}
+	exeDir := filepath.Dir(exe)
+	if runtime.GOOS == "darwin" {
+		// Zan.app/Contents/MacOS/zan-updater -> Zan.app
+		if bundleDir == "" && strings.HasSuffix(exeDir, filepath.Join("Contents", "MacOS")) {
+			bundleDir = filepath.Dir(filepath.Dir(exeDir))
+		}
+		if installRoot == "" {
+			installRoot = bundleDir
+		}
+		if versionFile == "" && bundleDir != "" {
+			versionFile = filepath.Join(bundleDir, "Contents", "Resources", "zan-version.json")
+		}
+		return bundleDir, installRoot, versionFile
+	}
+	// Windows: INSTDIR\app-<ver>\zan-updater.exe
+	if bundleDir == "" {
+		bundleDir = exeDir
+	}
+	if installRoot == "" {
+		base := filepath.Base(bundleDir)
+		if strings.HasPrefix(base, "app-") {
+			installRoot = filepath.Dir(bundleDir)
+		} else {
+			installRoot = bundleDir
+		}
+	}
+	if versionFile == "" {
+		versionFile = filepath.Join(bundleDir, "zan-version.json")
+	}
+	return bundleDir, installRoot, versionFile
+}
