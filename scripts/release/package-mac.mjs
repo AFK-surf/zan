@@ -430,8 +430,10 @@ try {
       throw new Error(`Expected TeamIdentifier=${expectedTeam} on Zan.app, got:\n${details}`);
     }
     // P1-11: Assert stable Designated Requirement across versions so TCC & Keychain ACLs survive upgrades.
+    // Note: Apple's `codesign -d -r-` prints alphanumeric OU values unquoted (`subject.OU] = D9AAN3VJK8`).
     const dr = execFileSync("sh", ["-c", 'codesign -d -r- "$1" 2>&1', "--", appPath], { encoding: "utf8" });
-    if (!dr.includes('identifier "surf.afk.zan"') || !dr.includes(`"${expectedTeam}"`)) {
+    const teamOuRe = new RegExp(`certificate leaf\\[subject\\.OU\\]\\s*=\\s*"?${expectedTeam}"?\\b`);
+    if (!dr.includes('identifier "surf.afk.zan"') || !teamOuRe.test(dr) || /\bcdhash\b/.test(dr)) {
       throw new Error(`Unstable Designated Requirement on Zan.app (expected surf.afk.zan + ${expectedTeam}):\n${dr}`);
     }
   }
