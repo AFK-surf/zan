@@ -13,7 +13,7 @@ import {
   type ZanShortcutId,
 } from "../core/shortcuts";
 import { ShellIcon } from "./Icons";
-import { describeUpdateStatus } from "./UpdateBanner";
+import { describeUpdateStatus } from "../core/updateStatus";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -497,7 +497,7 @@ export function SettingsModal({
                         disabled={shell.checkingUpdates}
                         onClick={() => void shell.checkForUpdates()}
                       >
-                        {shell.checkingUpdates ? "Checking…" : "Check now"}
+                        {shell.checkingUpdates ? "Refreshing…" : "Refresh"}
                       </button>
                     </div>
                   </div>

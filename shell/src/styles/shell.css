@@ -239,8 +239,8 @@ input:focus-visible,
   gap: var(--sp-2);
 }
 
-/* Native macOS traffic-light clearance: keep all 6 top-row buttons clear of the
-   ~74pt caption inset without clipping at the 240pt default sidebar width. */
+/* Native macOS traffic-light clearance: keep top-row buttons clear of the ~74pt
+   caption inset with zero horizontal overflow across the full 180..420pt width range. */
 .zan-top-row.has-caption-inset .zan-frame-icon-btn {
   width: 25px;
 }
@@ -248,6 +248,19 @@ input:focus-visible,
 .zan-top-row.has-caption-inset .zan-frame-icon-face {
   width: 24px;
   height: 28px;
+}
+
+@media (max-width: 235px) {
+  .zan-top-row.has-caption-inset .zan-top-row-hot-reload {
+    display: none;
+  }
+}
+
+@media (max-width: 209px) {
+  .zan-top-row.has-caption-inset .zan-top-row-forward,
+  .zan-top-row.has-caption-inset .zan-top-row-split {
+    display: none;
+  }
 }
 
 .zan-traffic-lights {

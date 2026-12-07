@@ -39,7 +39,7 @@ import type {
   ZanTab,
   ZanWindowInfo,
 } from "./types";
-import { describeUpdateStatus, fetchUpdateStatus, type UpdateStatusPayload } from "../components/UpdateBanner";
+import { describeUpdateStatus, fetchUpdateStatus, type UpdateStatusPayload } from "./updateStatus";
 import { getZanBridge, type ZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
 import {
@@ -2946,22 +2946,39 @@ export function useZanShell() {
     [hasPipControlsHost, bridge, showToast],
   );
 
+  // Single source of truth for /update-status.json (shared by UpdateBanner, Settings, Cmd+K).
+  useEffect(() => {
+    if (surface !== "shell") return;
+    let cancelled = false;
+    const poll = async () => {
+      const next = await fetchUpdateStatus();
+      if (!cancelled && next) setUpdateStatus(next);
+    };
+    void poll();
+    const id = window.setInterval(poll, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [surface]);
+
   const checkForUpdates = useCallback(async () => {
     setCheckingUpdates(true);
     try {
       const next = await fetchUpdateStatus();
-      setUpdateStatus(next);
-      const summary = describeUpdateStatus(next, hostInfo?.chromiumVersion);
+      const effective = next ?? updateStatus;
+      if (next) setUpdateStatus(next);
+      const summary = describeUpdateStatus(effective, hostInfo?.chromiumVersion);
       showToast({
         kind: summary.tone === "ready" ? "success" : summary.tone === "warn" ? "warning" : "info",
         title: summary.title,
         subtitle: summary.detail,
       });
-      return next;
+      return effective;
     } finally {
       setCheckingUpdates(false);
     }
-  }, [hostInfo?.chromiumVersion, showToast]);
+  }, [hostInfo?.chromiumVersion, showToast, updateStatus]);
 
   const toggleTabPictureInPicture = useCallback(
     async (tabId?: number) => {
