@@ -261,7 +261,11 @@ try {
     console.log(`SHA-256:               ${exeSha}`);
   })();
 
-  await Promise.all([zipPromise, nsisPromise]);
+  const results = await Promise.allSettled([zipPromise, nsisPromise]);
+  const firstErr = results.find((r) => r.status === "rejected");
+  if (firstErr) {
+    throw firstErr.reason;
+  }
 } finally {
   fs.rmSync(stageRoot, { recursive: true, force: true });
 }

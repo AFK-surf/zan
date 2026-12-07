@@ -472,14 +472,22 @@ try {
     console.log(`Tree SHA-256: ${treeHash}`);
   }
   const tarPath = path.join(outDir, `Zan-${version}-darwin-arm64.tar.gz`);
+  const tarGzipLevel = process.env.ZAN_TAR_GZIP_LEVEL || "4";
+  let tarChild = null;
   const tarPromise = new Promise((resolve, reject) => {
-    const child = spawn("tar", ["-C", stageRoot, "-czf", tarPath, "Zan.app"], {
-      stdio: "inherit",
-      env: { ...process.env, COPYFILE_DISABLE: "1", GZIP: process.env.ZAN_TAR_GZIP || "-4" },
-    });
-    child.on("error", reject);
-    child.on("close", (code, signal) => {
+    // macOS /usr/bin/tar is bsdtar, which ignores the GZIP env var; pass --options gzip:compression-level=<N>.
+    tarChild = spawn(
+      "tar",
+      ["-C", stageRoot, "--options", `gzip:compression-level=${tarGzipLevel}`, "-czf", tarPath, "Zan.app"],
+      {
+        stdio: "inherit",
+        env: { ...process.env, COPYFILE_DISABLE: "1" },
+      },
+    );
+    tarChild.on("error", reject);
+    tarChild.on("close", (code, signal) => {
       if (code !== 0) {
+        fs.rmSync(tarPath, { force: true });
         reject(new Error(`tar exited with code ${code ?? "null"} (signal ${signal ?? "none"})`));
         return;
       }
@@ -491,81 +499,89 @@ try {
   });
 
   // 9. Stage-2 DMG: package stapled Zan.app + /Applications, sign, notarize, staple, and Gatekeeper-verify
-  if (!skipDmg) {
-    const dmgStage = path.join(stageRoot, "dmg-root");
-    fs.mkdirSync(dmgStage, { recursive: true });
-    try {
-      // APFS copy-on-write clone is near-instant (~50ms) and avoids duplicating ~500 MB on disk.
-      run("cp", ["-cR", appPath, path.join(dmgStage, "Zan.app")]);
-    } catch {
-      run("ditto", [appPath, path.join(dmgStage, "Zan.app")]);
-    }
-    fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
-
-    const dmgPath = path.join(outDir, `Zan-${version}-darwin-arm64.dmg`);
-    const dmgZlibLevel = process.env.ZAN_DMG_ZLIB_LEVEL || "4";
-    let dmgCreated = false;
-    for (const waitSec of [0, 5, 10, 15]) {
-      sleepSync(waitSec);
-      fs.rmSync(dmgPath, { force: true });
+  try {
+    if (!skipDmg) {
+      const dmgStage = path.join(stageRoot, "dmg-root");
+      fs.mkdirSync(dmgStage, { recursive: true });
       try {
-        run("hdiutil", [
-          "create",
-          "-volname",
-          `Zan ${version}`,
-          "-srcfolder",
-          dmgStage,
-          "-ov",
-          "-format",
-          "UDZO",
-          "-imagekey",
-          `zlib-level=${dmgZlibLevel}`,
-          dmgPath,
-        ]);
-        dmgCreated = true;
-        break;
+        // APFS copy-on-write clone is near-instant (~50ms) and avoids duplicating ~500 MB on disk.
+        run("cp", ["-cR", appPath, path.join(dmgStage, "Zan.app")]);
       } catch {
-        console.warn("hdiutil create failed (often transient Resource busy on macOS CI); retrying...");
+        run("ditto", [appPath, path.join(dmgStage, "Zan.app")]);
       }
-    }
-    if (!dmgCreated) {
-      throw new Error(`hdiutil create failed after retries for ${path.basename(dmgPath)}`);
-    }
-    run("hdiutil", ["verify", dmgPath]);
+      fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
 
-    if (isDeveloperId) {
-      codesignTarget(dmgPath, { withJitEntitlements: false, hardenedRuntime: false });
-      run("codesign", ["--verify", "--strict", "-vv", dmgPath]);
-      if (shouldNotarize) {
-        console.log(`Stage 2: submitting ${path.basename(dmgPath)} for Apple notarization ...`);
-        notarySubmitWithRetry(dmgPath);
-        stapleWithRetry(dmgPath);
-        run("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-vv", dmgPath]);
-
-        // Mount final DMG and confirm the inner Zan.app carries its offline ticket and passes Gatekeeper.
-        const verifyMount = path.join(stageRoot, "dmg-verify-mnt");
-        fs.mkdirSync(verifyMount, { recursive: true });
-        run("hdiutil", ["attach", dmgPath, "-nobrowse", "-readonly", "-mountpoint", verifyMount]);
+      const dmgPath = path.join(outDir, `Zan-${version}-darwin-arm64.dmg`);
+      const dmgZlibLevel = process.env.ZAN_DMG_ZLIB_LEVEL || "4";
+      let dmgCreated = false;
+      for (const waitSec of [0, 5, 10, 15]) {
+        sleepSync(waitSec);
+        fs.rmSync(dmgPath, { force: true });
         try {
-          const mountedApp = path.join(verifyMount, "Zan.app");
-          run("xcrun", ["stapler", "validate", mountedApp]);
-          run("codesign", ["--verify", "--deep", "--strict", mountedApp]);
-          run("spctl", ["--assess", "--type", "execute", "-vv", mountedApp]);
-        } finally {
+          run("hdiutil", [
+            "create",
+            "-volname",
+            `Zan ${version}`,
+            "-srcfolder",
+            dmgStage,
+            "-ov",
+            "-format",
+            "UDZO",
+            "-imagekey",
+            `zlib-level=${dmgZlibLevel}`,
+            dmgPath,
+          ]);
+          dmgCreated = true;
+          break;
+        } catch {
+          console.warn("hdiutil create failed (often transient Resource busy on macOS CI); retrying...");
+        }
+      }
+      if (!dmgCreated) {
+        throw new Error(`hdiutil create failed after retries for ${path.basename(dmgPath)}`);
+      }
+      run("hdiutil", ["verify", dmgPath]);
+
+      if (isDeveloperId) {
+        codesignTarget(dmgPath, { withJitEntitlements: false, hardenedRuntime: false });
+        run("codesign", ["--verify", "--strict", "-vv", dmgPath]);
+        if (shouldNotarize) {
+          console.log(`Stage 2: submitting ${path.basename(dmgPath)} for Apple notarization ...`);
+          notarySubmitWithRetry(dmgPath);
+          stapleWithRetry(dmgPath);
+          run("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-vv", dmgPath]);
+
+          // Mount final DMG and confirm the inner Zan.app carries its offline ticket and passes Gatekeeper.
+          const verifyMount = path.join(stageRoot, "dmg-verify-mnt");
+          fs.mkdirSync(verifyMount, { recursive: true });
+          run("hdiutil", ["attach", dmgPath, "-nobrowse", "-readonly", "-mountpoint", verifyMount]);
           try {
-            run("hdiutil", ["detach", verifyMount, "-force"]);
-          } catch {
-            // ignore
+            const mountedApp = path.join(verifyMount, "Zan.app");
+            run("xcrun", ["stapler", "validate", mountedApp]);
+            run("codesign", ["--verify", "--deep", "--strict", mountedApp]);
+            run("spctl", ["--assess", "--type", "execute", "-vv", mountedApp]);
+          } finally {
+            try {
+              run("hdiutil", ["detach", verifyMount, "-force"]);
+            } catch {
+              // ignore
+            }
           }
         }
       }
-    }
 
-    const dmgSha = writeSha256(dmgPath);
-    console.log(`Packaged: ${dmgPath}`);
-    console.log(`SHA-256:  ${dmgSha}`);
+      const dmgSha = writeSha256(dmgPath);
+      console.log(`Packaged: ${dmgPath}`);
+      console.log(`SHA-256:  ${dmgSha}`);
+    }
+    await tarPromise;
+  } catch (err) {
+    if (tarChild && tarChild.exitCode === null) {
+      tarChild.kill("SIGTERM");
+    }
+    await tarPromise.catch(() => {});
+    throw err;
   }
-  await tarPromise;
 } finally {
   fs.rmSync(stageRoot, { recursive: true, force: true });
 }

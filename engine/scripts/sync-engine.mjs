@@ -69,6 +69,19 @@ async function downloadAndVerify(url, dstPath, expectedSha) {
   }
 }
 
+function newestGoMtime(dir) {
+  let max = 0;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      max = Math.max(max, newestGoMtime(full));
+    } else if (ent.isFile() && (ent.name.endsWith(".go") || ent.name === "go.mod")) {
+      max = Math.max(max, fs.statSync(full).mtimeMs);
+    }
+  }
+  return max;
+}
+
 function ensureReleaseTool() {
   const updaterDir = path.join(rootDir, "updater");
   if (!fs.existsSync(path.join(updaterDir, "go.mod"))) {
@@ -77,25 +90,21 @@ function ensureReleaseTool() {
   const toolsDir = path.join(engineBaseDir, ".tools");
   const binName = process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool";
   const toolBin = path.join(toolsDir, binName);
-  const srcMtimes = [
-    path.join(updaterDir, "cmd", "zan-release-tool", "main.go"),
-    path.join(updaterDir, "internal", "delta", "zdelta.go"),
-    path.join(updaterDir, "internal", "delta", "bsdiff.go"),
-  ]
-    .filter((p) => fs.existsSync(p))
-    .map((p) => fs.statSync(p).mtimeMs);
-  const newestSrc = srcMtimes.length ? Math.max(...srcMtimes) : 0;
+  const newestSrc = newestGoMtime(updaterDir);
   if (fs.existsSync(toolBin) && fs.statSync(toolBin).mtimeMs >= newestSrc) {
     return toolBin;
   }
   fs.mkdirSync(toolsDir, { recursive: true });
+  const tmpBin = `${toolBin}.tmp-${process.pid}-${Date.now()}`;
   try {
-    execFileSync("go", ["build", "-trimpath", "-o", toolBin, "./cmd/zan-release-tool"], {
+    execFileSync("go", ["build", "-trimpath", "-o", tmpBin, "./cmd/zan-release-tool"], {
       cwd: updaterDir,
       stdio: "pipe",
     });
+    fs.renameSync(tmpBin, toolBin);
     return toolBin;
   } catch {
+    fs.rmSync(tmpBin, { force: true });
     return null;
   }
 }
@@ -116,6 +125,13 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
       return false;
     }
 
+    if (entry.treeSha256 && d.toTreeSha256 && d.toTreeSha256 !== entry.treeSha256) {
+      console.warn(
+        `Skipping delta from ${d.fromEngineVersion}: toTreeSha256 (${d.toTreeSha256}) does not match artifact treeSha256 (${entry.treeSha256}).`,
+      );
+      continue;
+    }
+
     const deltaUrl = resolveArtifactUrl(d.url);
     const deltaPath = path.join(stageDir, "engine.zdelta");
     const sizeNote = typeof d.size === "number" && d.size > 0 ? ` (${(d.size / (1024 * 1024)).toFixed(2)} MB)` : "";
@@ -125,7 +141,7 @@ async function tryIncrementalDeltaSync(stageDir, extractDir) {
     try {
       await downloadAndVerify(deltaUrl, deltaPath, d.sha256);
       const applyArgs = ["apply-delta", "--old-dir", baseDir, "--delta", deltaPath, "--out-dir", extractDir];
-      const expectedTree = d.toTreeSha256 || entry.treeSha256 || "";
+      const expectedTree = entry.treeSha256 || d.toTreeSha256 || "";
       if (expectedTree) {
         applyArgs.push("--expected-tree-sha256", expectedTree);
       }
@@ -174,7 +190,7 @@ try {
   }
 
   fs.writeFileSync(path.join(extractDir, ".sha256"), `${entry.sha256}\n`);
-  if (entry.treeSha256) {
+  if (syncedByDelta && entry.treeSha256) {
     fs.writeFileSync(path.join(extractDir, ".tree-sha256"), `${entry.treeSha256}\n`);
   }
 
