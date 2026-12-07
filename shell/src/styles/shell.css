@@ -2623,297 +2623,1170 @@ input:focus-visible,
   background: var(--wash-hover);
 }
 
-/* Zan Settings Modal (240px sidebar-safe & full-window centered via ZanOverlayWidget) */
+/* ============================================================================
+ * Zan Settings — two-column settings window (nav + grouped cards).
+ * Centered ~760x548 on the ZanOverlayWidget / full window; collapses to a
+ * top tab strip + single column inside narrow (240-560px) sidebar surfaces.
+ * ============================================================================ */
+
 .zan-settings-modal {
+  --sg-nav-bg: rgba(238, 238, 242, 0.88);
+  --sg-pane-bg: #f8f8fa;
+  --sg-border: rgba(0, 0, 0, 0.12);
+  --sg-divider: rgba(0, 0, 0, 0.07);
+  --sg-group-bg: #ffffff;
+  --sg-group-border: rgba(0, 0, 0, 0.07);
+  --sg-group-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  --sg-hairline: rgba(0, 0, 0, 0.075);
+  --sg-nav-hover: rgba(0, 0, 0, 0.04);
+  --sg-nav-active: rgba(0, 0, 0, 0.07);
+  --sg-control-hover: rgba(0, 0, 0, 0.045);
+  --sg-seg-track: rgba(0, 0, 0, 0.055);
+  --sg-seg-active: #ffffff;
+  --sg-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  --sg-btn-bg: #ffffff;
+  --sg-btn-border: rgba(0, 0, 0, 0.12);
+  --sg-btn-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+  --sg-cap-bg: linear-gradient(180deg, #ffffff 0%, #f3f3f6 100%);
+  --sg-cap-border: rgba(0, 0, 0, 0.12);
+  --sg-cap-shadow: 0 1px 0 rgba(0, 0, 0, 0.08);
+  --sg-tint: color-mix(in srgb, var(--accent) 9%, transparent);
+  --sg-tint-strong: color-mix(in srgb, var(--accent) 15%, transparent);
+  --sg-focus: color-mix(in srgb, var(--accent) 72%, transparent);
+  --sg-shadow: 0 28px 70px rgba(0, 0, 0, 0.20), 0 6px 18px rgba(0, 0, 0, 0.08);
+
   position: fixed;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: min(460px, calc(100vw - 16px));
-  max-height: min(580px, calc(100vh - 24px));
-  border-radius: var(--sp-20);
   z-index: 60;
+  width: min(760px, calc(100vw - 32px));
+  height: min(548px, calc(100vh - 32px));
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  border-radius: 16px;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--sg-nav-bg);
+  backdrop-filter: blur(30px) saturate(1.7);
+  -webkit-backdrop-filter: blur(30px) saturate(1.7);
+  border: 0.5px solid var(--sg-border);
+  box-shadow: var(--sg-shadow);
+  outline: none;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.zan-root.theme-dark .zan-settings-modal {
+  --sg-nav-bg: rgba(38, 39, 44, 0.86);
+  --sg-pane-bg: #1c1d21;
+  --sg-border: rgba(255, 255, 255, 0.12);
+  --sg-divider: rgba(255, 255, 255, 0.07);
+  --sg-group-bg: rgba(255, 255, 255, 0.045);
+  --sg-group-border: rgba(255, 255, 255, 0.07);
+  --sg-group-shadow: none;
+  --sg-hairline: rgba(255, 255, 255, 0.075);
+  --sg-nav-hover: rgba(255, 255, 255, 0.05);
+  --sg-nav-active: rgba(255, 255, 255, 0.09);
+  --sg-control-hover: rgba(255, 255, 255, 0.07);
+  --sg-seg-track: rgba(255, 255, 255, 0.07);
+  --sg-seg-active: rgba(255, 255, 255, 0.17);
+  --sg-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0.5px 0 rgba(255, 255, 255, 0.10);
+  --sg-btn-bg: rgba(255, 255, 255, 0.08);
+  --sg-btn-border: rgba(255, 255, 255, 0.10);
+  --sg-btn-shadow: none;
+  --sg-cap-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.07) 100%);
+  --sg-cap-border: rgba(255, 255, 255, 0.10);
+  --sg-cap-shadow: 0 1px 0 rgba(0, 0, 0, 0.45);
+  --sg-tint: color-mix(in srgb, var(--accent) 14%, transparent);
+  --sg-tint-strong: color-mix(in srgb, var(--accent) 24%, transparent);
+  --sg-shadow: 0 30px 80px rgba(0, 0, 0, 0.55), 0 6px 20px rgba(0, 0, 0, 0.30);
+}
+
+.zan-root.is-built .zan-settings-modal {
+  animation: zanModalCenterIn var(--mo-dialog) var(--ease-emil);
+}
+
+.zan-root.is-surface-overlay .zan-settings-backdrop {
+  background: rgba(10, 14, 24, 0.18);
+}
+
+.zan-root.is-surface-overlay.theme-dark .zan-settings-backdrop {
+  background: rgba(0, 0, 0, 0.32);
+}
+
+/* The dialog surface takes programmatic focus on open: never paint a ring on it. */
+.zan-root .zan-settings-modal:focus,
+.zan-root .zan-settings-modal:focus-visible {
+  outline: none;
+}
+
+.zan-settings-modal button:focus-visible {
+  outline: 2px solid var(--sg-focus);
+  outline-offset: 2px;
+}
+
+/* ---- Navigation column ---- */
+
+.zan-settings-nav {
   display: flex;
   flex-direction: column;
+  gap: 14px;
+  padding: 20px 12px 14px;
+  border-right: 0.5px solid var(--sg-divider);
+  min-width: 0;
 }
 
-.is-surface-overlay .zan-settings-modal {
-  width: min(580px, calc(100vw - 32px));
-  max-height: min(640px, calc(100vh - 40px));
+.zan-settings-nav-title {
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--ink);
 }
 
-.zan-settings-card {
-  padding: 12px;
+.zan-settings-nav-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  max-height: inherit;
-  min-height: 0;
+  gap: 2px;
 }
 
-.zan-settings-header {
+.zan-settings-nav-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.zan-settings-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 3px;
-  border-radius: var(--sp-8);
-  background: var(--row-hover);
-}
-
-.zan-settings-tab {
-  flex: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 26px;
-  line-height: 1;
-  border-radius: 6px;
-  font-size: 12px;
+  gap: 9px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 13px;
   font-weight: 500;
+  line-height: 1;
   color: var(--ink-secondary);
+  text-align: left;
+  transition: background var(--mo-hover-out) var(--ease-std), color var(--mo-hover-out) var(--ease-std);
 }
 
-.zan-settings-tab.is-active {
-  background: var(--tab-active-bg);
+.zan-settings-nav-item:hover {
+  background: var(--sg-nav-hover);
   color: var(--ink);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  transition-duration: var(--mo-hover-in);
 }
 
-.zan-settings-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.zan-settings-tip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--sp-8);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  font-size: 11px;
-  line-height: 1.35;
+.zan-settings-nav-item.is-active {
+  background: var(--sg-nav-active);
   color: var(--ink);
 }
 
-.zan-settings-notice {
-  font-size: 11px;
-  line-height: 1.35;
-  color: var(--accent-text);
-  padding: 2px 4px;
+.zan-settings-nav-icon {
+  flex-shrink: 0;
+  color: var(--ink-tertiary);
 }
 
-.zan-settings-notice:empty {
+.zan-settings-nav-item.is-active .zan-settings-nav-icon {
+  color: var(--accent);
+}
+
+.zan-settings-nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zan-settings-nav-label-short {
   display: none;
 }
 
-.zan-settings-section-label {
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--ink-secondary);
-  padding: 6px 4px 2px;
-}
+/* ---- Content pane ---- */
 
-.zan-settings-section-label:first-child {
-  padding-top: 0;
-}
-
-.zan-settings-list {
+.zan-settings-pane {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  min-width: 0;
+  min-height: 0;
+  background: var(--sg-pane-bg);
+}
+
+.zan-settings-pane-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 22px 18px 14px 32px;
+  border-bottom: 0.5px solid transparent;
+  transition: border-color var(--mo-hover-out) var(--ease-std);
+  flex-shrink: 0;
+}
+
+.zan-settings-pane-header.is-scrolled {
+  border-bottom-color: var(--sg-divider);
+}
+
+.zan-settings-pane-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.zan-settings-pane-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.zan-settings-pane-subtitle {
+  margin: 0;
+  max-width: 440px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+
+.zan-settings-close {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 999px;
+  color: var(--ink-tertiary);
+  transition: background var(--mo-hover-out) var(--ease-std), color var(--mo-hover-out) var(--ease-std);
+}
+
+.zan-settings-close:hover {
+  background: var(--sg-control-hover);
+  color: var(--ink);
+}
+
+.zan-settings-scroll {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  max-height: 400px;
-  padding-right: 2px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--separator-strong) transparent;
+  padding: 6px 32px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
 }
 
-.is-surface-overlay .zan-settings-list {
-  max-height: 460px;
+.zan-settings-pane-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding: 10px 18px 10px 32px;
+  border-top: 0.5px solid var(--sg-divider);
+  flex-shrink: 0;
 }
 
-.zan-settings-quick-links {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+.zan-settings-status {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink-tertiary);
 }
 
-@media (max-width: 360px) {
-  .zan-settings-quick-links {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.zan-settings-status.is-active {
+  color: var(--accent-text);
 }
 
-.zan-settings-quick-links .zan-settings-link-btn {
-  justify-content: flex-start;
-  padding: 7px 9px;
-  border-radius: var(--sp-8);
-  background: var(--row-hover);
+/* ---- Grouped cards ---- */
+
+.zan-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
 }
 
-.zan-settings-quick-links .zan-settings-link-btn:hover {
-  background: var(--wash-hover);
+.zan-settings-group-label {
+  margin: 0;
+  padding: 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ink-secondary);
+}
+
+.zan-settings-group {
+  background: var(--sg-group-bg);
+  border: 0.5px solid var(--sg-group-border);
+  border-radius: 12px;
+  box-shadow: var(--sg-group-shadow);
+  overflow: hidden;
 }
 
 .zan-settings-row {
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 9px;
-  border-radius: var(--sp-8);
-  background: var(--row-hover);
+  gap: 16px;
+  min-height: 52px;
+  padding: 9px 14px;
 }
 
-.zan-settings-row.is-readonly {
-  opacity: 0.82;
+.zan-settings-group > * + *::before,
+.zan-settings-quick-links > .zan-settings-link:nth-child(n + 4)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 0;
+  border-top: 0.5px solid var(--sg-hairline);
+  pointer-events: none;
+}
+
+.zan-settings-group > * + * {
+  position: relative;
 }
 
 .zan-settings-row-info {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-  flex: 1;
+  gap: 2px;
 }
 
 .zan-settings-row-title {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink);
+  font-size: 13px;
+  font-weight: 400;
   line-height: 1.3;
+  color: var(--ink);
 }
 
 .zan-settings-row-desc {
-  font-size: 11px;
-  color: var(--ink-secondary);
-  line-height: 1.3;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--ink-tertiary);
 }
 
-.zan-settings-row-actions {
+.zan-settings-row-control {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 10px;
   flex-shrink: 0;
 }
 
-.zan-shortcut-fixed-badge {
+.zan-settings-modal .zan-switch.is-on {
+  background: var(--accent);
+}
+
+/* ---- Segmented control ---- */
+
+.zan-settings-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--sg-seg-track);
+}
+
+.zan-settings-segment {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  padding: 0 7px;
+  height: 24px;
+  min-width: 44px;
+  padding: 0 10px;
   border-radius: 6px;
-  background: var(--row-hover);
-  border: 1px solid var(--separator);
-  font-size: 11px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+  transition: background var(--mo-select) var(--ease-std), color var(--mo-select) var(--ease-std);
+}
+
+.zan-settings-segment:hover:not(.is-selected) {
+  color: var(--ink);
+}
+
+.zan-settings-segment.is-selected {
+  background: var(--sg-seg-active);
+  box-shadow: var(--sg-seg-shadow);
+  color: var(--ink);
+}
+
+/* ---- Buttons ---- */
+
+.zan-settings-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--ink);
+  background: var(--sg-btn-bg);
+  border: 0.5px solid var(--sg-btn-border);
+  box-shadow: var(--sg-btn-shadow);
+  flex-shrink: 0;
+  transition: background var(--mo-hover-out) var(--ease-std);
+}
+
+.zan-settings-btn:hover:not(:disabled) {
+  background-image: linear-gradient(var(--sg-control-hover), var(--sg-control-hover));
+}
+
+.zan-settings-btn:disabled {
+  color: var(--ink-tertiary);
+  cursor: default;
+}
+
+.zan-settings-btn.is-tinted {
+  color: var(--accent-text);
+  background: var(--sg-tint);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.zan-settings-btn.is-tinted:hover {
+  background: var(--sg-tint-strong);
+  background-image: none;
+}
+
+.zan-settings-spin {
+  animation: zanSpin 900ms linear infinite;
+}
+
+/* ---- Appearance picker ---- */
+
+.zan-settings-appearance {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  padding: 16px 16px 14px;
+}
+
+.zan-settings-appearance-option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  border-radius: 10px;
+}
+
+.zan-settings-modal .zan-settings-appearance-option:focus-visible {
+  outline-offset: 4px;
+}
+
+.zan-settings-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  max-width: 132px;
+  aspect-ratio: 132 / 80;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 0 0 0.5px var(--sg-group-border), 0 1px 3px rgba(0, 0, 0, 0.10);
+  transition: box-shadow var(--mo-select) var(--ease-std);
+}
+
+.zan-settings-appearance-option:hover .zan-settings-thumb {
+  box-shadow: 0 0 0 0.5px var(--sg-group-border), 0 2px 8px rgba(0, 0, 0, 0.14);
+}
+
+.zan-settings-appearance-option.is-selected .zan-settings-thumb {
+  box-shadow: 0 0 0 2px var(--sg-pane-bg), 0 0 0 4px var(--accent);
+}
+
+.zan-settings-thumb-scene {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  gap: 5px;
+  padding: 7px 7px 0 7px;
+  --th-frame: #e5e6eb;
+  --th-rail: rgba(0, 0, 0, 0.13);
+  --th-page: #ffffff;
+  --th-ink: rgba(0, 0, 0, 0.12);
+  background: var(--th-frame);
+}
+
+.zan-settings-thumb-scene.is-dark {
+  --th-frame: #2a2b31;
+  --th-rail: rgba(255, 255, 255, 0.20);
+  --th-page: #3b3c43;
+  --th-ink: rgba(255, 255, 255, 0.16);
+}
+
+.zan-settings-thumb-rail {
+  width: 26%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 3px;
+}
+
+.zan-settings-thumb-rail i {
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--th-rail);
+}
+
+.zan-settings-thumb-rail i:first-child {
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.zan-settings-thumb-rail i:nth-child(3) {
+  width: 70%;
+}
+
+.zan-settings-thumb-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 8px 0;
+  border-radius: 5px 5px 0 0;
+  background: var(--th-page);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.zan-settings-thumb-page i {
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--th-ink);
+}
+
+.zan-settings-thumb-page i:first-child {
+  width: 55%;
+  height: 6px;
+}
+
+.zan-settings-thumb-page i:nth-child(3) {
+  width: 72%;
+}
+
+.zan-settings-thumb-half {
+  position: absolute;
+  inset: 0;
+  clip-path: polygon(58% 0, 100% 0, 100% 100%, 42% 100%);
+}
+
+.zan-settings-appearance-label {
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   color: var(--ink-secondary);
 }
 
-/* Stack settings rows cleanly inside narrow 240-320px native sidebars so titles never clip */
-@media (max-width: 340px) {
-  .zan-settings-tip {
-    flex-direction: column;
-    align-items: flex-start;
+.zan-settings-appearance-option.is-selected .zan-settings-appearance-label {
+  color: var(--ink);
+}
+
+/* ---- Shortcuts ---- */
+
+.zan-settings-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px 11px 14px;
+  border-radius: 12px;
+  background: var(--sg-tint);
+}
+
+.zan-settings-callout-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--accent);
+}
+
+.zan-settings-callout-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.zan-settings-callout-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.zan-settings-callout-desc {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+}
+
+.zan-settings-group.is-shortcuts .zan-settings-row {
+  min-height: 48px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.zan-settings-keycaps {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  transition: opacity var(--mo-select) var(--ease-std);
+}
+
+.zan-settings-keycaps.is-muted {
+  opacity: 0.4;
+}
+
+.zan-keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  background: var(--sg-cap-bg);
+  border: 0.5px solid var(--sg-cap-border);
+  box-shadow: var(--sg-cap-shadow);
+}
+
+.zan-keycap.is-wide {
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.zan-settings-keycap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 84px;
+  height: 30px;
+  padding: 0 4px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  transition: background var(--mo-hover-out) var(--ease-std), border-color var(--mo-hover-out) var(--ease-std);
+}
+
+.zan-settings-keycap-btn:hover {
+  background: var(--sg-control-hover);
+  transition-duration: var(--mo-hover-in);
+}
+
+.zan-settings-keycap-btn.is-off {
+  justify-content: center;
+  border: 1px dashed var(--sg-btn-border);
+}
+
+.zan-settings-keycap-btn.is-recording {
+  justify-content: center;
+  border-color: var(--accent);
+  background: var(--sg-tint);
+  box-shadow: 0 0 0 3px var(--sg-tint);
+  animation: zanSettingsRecordPulse 1400ms var(--ease-std) infinite;
+}
+
+.zan-settings-keycap-prompt {
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--ink-tertiary);
+}
+
+.zan-settings-keycap-btn.is-recording .zan-settings-keycap-prompt {
+  color: var(--accent-text);
+}
+
+@keyframes zanSettingsRecordPulse {
+  0%, 100% { box-shadow: 0 0 0 3px var(--sg-tint); }
+  50% { box-shadow: 0 0 0 5px var(--sg-tint); }
+}
+
+/* Disable (×) stays out of the hit-test path until the row is hovered or keyboard-focused. */
+.zan-settings-clear-btn {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  color: var(--ink-tertiary);
+  visibility: hidden;
+}
+
+.zan-settings-row:hover .zan-settings-clear-btn,
+.zan-settings-row:focus-within .zan-settings-clear-btn {
+  visibility: visible;
+}
+
+.zan-settings-clear-btn:hover {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
+/* ---- Browser & Updates ---- */
+
+.zan-settings-update-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+}
+
+.zan-settings-update-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--positive);
+  background: color-mix(in srgb, var(--positive) 13%, transparent);
+}
+
+.zan-settings-update-badge.tone-ready {
+  color: var(--accent);
+  background: var(--sg-tint-strong);
+}
+
+.zan-settings-update-badge.tone-warn {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+
+.zan-settings-update-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.zan-settings-update-facts {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+  padding: 10px 14px 12px;
+}
+
+.zan-settings-update-fact {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.zan-settings-update-fact dt {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--ink-tertiary);
+}
+
+.zan-settings-update-fact dd {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zan-settings-group.zan-settings-quick-links {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.zan-settings-quick-links > .zan-settings-link::before {
+  content: none;
+}
+
+.zan-settings-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 50px;
+  padding: 8px 10px 8px 14px;
+  text-align: left;
+  transition: background var(--mo-hover-out) var(--ease-std);
+}
+
+.zan-settings-link .zan-settings-row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zan-settings-link:hover {
+  background: var(--sg-control-hover);
+  transition-duration: var(--mo-hover-in);
+}
+
+.zan-settings-modal .zan-settings-link:focus-visible {
+  outline-offset: -2px;
+  border-radius: 12px;
+}
+
+.zan-settings-link-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+  background: var(--sg-seg-track);
+}
+
+.zan-settings-link-arrow {
+  flex-shrink: 0;
+  color: var(--ink-tertiary);
+  opacity: 0;
+  transform: translateX(-3px);
+  transition: opacity var(--mo-hover-out) var(--ease-std), transform var(--mo-hover-out) var(--ease-out);
+}
+
+.zan-settings-link:hover .zan-settings-link-arrow,
+.zan-settings-link:focus-visible .zan-settings-link-arrow {
+  opacity: 1;
+  transform: none;
+}
+
+/* ---- Profiles ---- */
+
+.zan-settings-btn.is-ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--ink-secondary);
+}
+
+.zan-settings-btn.is-ghost:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+.zan-settings-btn.is-tinted:disabled {
+  color: var(--accent-text);
+  opacity: 0.5;
+}
+
+.zan-settings-profile {
+  gap: 12px;
+}
+
+.zan-settings-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-secondary);
+  background: var(--sg-seg-track);
+}
+
+.zan-settings-profile.is-active .zan-settings-avatar {
+  color: var(--accent-text);
+  background: var(--sg-tint-strong);
+}
+
+.zan-settings-avatar.is-new {
+  color: var(--accent-text);
+  background: transparent;
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.zan-settings-profile-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.zan-settings-profile-name .zan-settings-row-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.zan-settings-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 7px 0 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--positive);
+  background: color-mix(in srgb, var(--positive) 13%, transparent);
+}
+
+.zan-settings-add-row {
+  width: 100%;
+  min-height: 48px;
+  text-align: left;
+  transition: background var(--mo-hover-out) var(--ease-std);
+}
+
+.zan-settings-add-row .zan-settings-row-title {
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.zan-settings-add-row:hover:not(:disabled) {
+  background: var(--sg-control-hover);
+  transition-duration: var(--mo-hover-in);
+}
+
+.zan-settings-modal .zan-settings-add-row:focus-visible {
+  outline-offset: -2px;
+  border-radius: 12px;
+}
+
+.zan-settings-profile-editor {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.zan-settings-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 0.5px solid var(--sg-btn-border);
+  background: var(--sg-pane-bg);
+  font-size: 13px;
+  color: var(--ink);
+  outline: none;
+  user-select: text;
+  transition: border-color var(--mo-hover-out) var(--ease-std), box-shadow var(--mo-hover-out) var(--ease-std);
+}
+
+.zan-settings-input::placeholder {
+  color: var(--ink-tertiary);
+}
+
+.zan-settings-modal .zan-settings-input:focus,
+.zan-settings-modal .zan-settings-input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--sg-tint);
+}
+
+.zan-settings-input.is-invalid {
+  border-color: var(--danger);
+}
+
+.zan-settings-field-error {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--danger);
+}
+
+.zan-settings-footnote {
+  margin: -12px 2px 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-tertiary);
+}
+
+/* ---- Narrow surfaces: 240-560px sidebars and small windows ---- */
+
+@media (max-width: 600px) {
+  .zan-settings-modal {
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    border-radius: 14px;
+  }
+
+  .zan-settings-nav {
+    gap: 8px;
+    padding: 12px 10px 8px;
+    border-right: 0;
+    border-bottom: 0.5px solid var(--sg-divider);
+  }
+
+  .zan-settings-nav-list {
+    flex-direction: row;
+    gap: 2px;
+  }
+
+  .zan-settings-nav-item {
+    flex: 1 1 auto;
+    justify-content: center;
+    min-width: 0;
+    height: 28px;
+    padding: 0 8px;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .zan-settings-pane-header {
+    padding: 14px 10px 10px 16px;
+  }
+
+  .zan-settings-pane-title {
+    font-size: 16px;
+  }
+
+  .zan-settings-scroll {
+    padding: 4px 12px 18px;
+    gap: 18px;
+  }
+
+  .zan-settings-pane-footer {
+    padding: 8px 10px 8px 16px;
+  }
+
+  .zan-settings-nav-title {
+    display: none;
+  }
+
+  .zan-settings-group.zan-settings-quick-links {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .zan-settings-quick-links > .zan-settings-link:nth-child(n + 3)::before {
+    content: "";
+  }
+}
+
+@media (max-width: 420px) {
+  .zan-settings-nav-icon {
+    display: none;
+  }
+
+  .zan-settings-nav-label-long {
+    display: none;
+  }
+
+  .zan-settings-nav-label-short {
+    display: inline;
   }
 
   .zan-settings-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
   }
 
-  .zan-settings-row-actions {
-    justify-content: flex-end;
+  .zan-settings-row-info {
+    flex-basis: 140px;
+  }
+
+  .zan-settings-row-control {
+    margin-left: auto;
+  }
+
+  .zan-settings-pane-subtitle {
+    display: none;
+  }
+
+  .zan-settings-callout {
+    flex-wrap: wrap;
+  }
+
+  .zan-settings-callout-text {
+    flex-basis: 120px;
+  }
+
+  .zan-settings-callout .zan-settings-btn {
+    margin-left: 25px;
+  }
+
+  .zan-settings-status:not(.is-active) {
+    visibility: hidden;
+  }
+
+  .zan-settings-update-main {
+    flex-wrap: wrap;
+  }
+
+  .zan-settings-profile > .zan-settings-row-info {
+    flex: 1 1 calc(100% - 44px);
+  }
+
+  .zan-settings-profile-editor {
+    flex-wrap: wrap;
+  }
+
+  .zan-settings-profile-editor .zan-settings-input {
+    flex-basis: 100%;
+  }
+
+  .zan-settings-appearance {
+    gap: 8px;
+    padding: 12px;
   }
 }
 
-.zan-shortcut-record-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 24px;
-  min-width: 48px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--separator-strong);
-  background: var(--tab-active-bg);
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-  color: var(--ink);
+/* 240-340px sidebars: four sections only fit as icons (names stay as aria-labels). */
+@media (max-width: 340px) {
+  .zan-settings-nav-icon {
+    display: inline-block;
+  }
+
+  .zan-settings-nav-label {
+    display: none;
+  }
+
+  .zan-settings-nav-item {
+    padding: 0;
+  }
 }
 
-.zan-shortcut-record-btn.is-recording {
-  border-color: var(--accent);
-  color: var(--accent-text);
-  background: color-mix(in srgb, var(--accent) 14%, var(--tab-active-bg));
+@media (max-height: 420px) {
+  .zan-settings-modal {
+    height: calc(100vh - 16px);
+  }
+
+  .zan-settings-pane-subtitle {
+    display: none;
+  }
 }
 
-.zan-shortcut-record-btn.is-off {
-  color: var(--ink-secondary);
-  font-weight: 400;
-}
-
-.zan-settings-chip-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  color: var(--ink);
-  background: var(--tab-active-bg);
-  border: 1px solid var(--separator-strong);
-  flex-shrink: 0;
-}
-
-.zan-settings-chip-btn.is-selected {
-  border-color: var(--accent);
-  color: var(--accent-text);
-  background: color-mix(in srgb, var(--accent) 14%, var(--tab-active-bg));
-}
-
-.zan-settings-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 6px;
-  border-top: 0.5px solid var(--separator);
-}
-
-.zan-settings-link-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  color: var(--ink-secondary);
-  padding: 5px 7px;
-  border-radius: 6px;
-}
-
-.zan-settings-link-btn:hover {
-  color: var(--ink);
-  background: var(--row-hover);
+@media (prefers-reduced-motion: reduce) {
+  .zan-settings-keycap-btn.is-recording,
+  .zan-settings-spin {
+    animation: none;
+  }
 }
 
 .zan-address-pwa-pill {

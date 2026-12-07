@@ -96,6 +96,23 @@ export async function fetchUpdateStatus(): Promise<UpdateStatusPayload | null> {
   return parseUpdateStatusText(await readTextViaXhr(url));
 }
 
+/** Structured version facts for the Settings update card (no free-form joining). */
+export function summarizeUpdateMeta(
+  payload: UpdateStatusPayload | null,
+  chromiumVersion?: string,
+): { version: string; engine: string; checkedAt: string } {
+  const version = safeVersion(payload?.currentVersion) || safeVersion(payload?.bundleVersion);
+  const engine = typeof chromiumVersion === "string" && /^[0-9.]+$/.test(chromiumVersion) ? chromiumVersion : "";
+  let checkedAt = "";
+  if (typeof payload?.checkedAt === "string") {
+    const d = new Date(payload.checkedAt);
+    if (!Number.isNaN(d.getTime())) {
+      checkedAt = d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    }
+  }
+  return { version, engine, checkedAt };
+}
+
 export function describeUpdateStatus(
   payload: UpdateStatusPayload | null,
   chromiumVersion?: string,

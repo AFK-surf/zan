@@ -40,6 +40,7 @@ import type {
   ZanWindowInfo,
 } from "./types";
 import { describeUpdateStatus, fetchUpdateStatus, type UpdateStatusPayload } from "./updateStatus";
+import { normalizeProfileName } from "./profiles";
 import {
   applyPendingTabPlacements,
   compactTabActivityMap,
@@ -1553,6 +1554,27 @@ export function useZanShell() {
       } catch (err) {
         showToast({ kind: "error", title: "Could not create profile", subtitle: String(err) });
         return null;
+      }
+    },
+    [hasProfileHost, bridge, refreshProfiles, showToast],
+  );
+
+  const renameProfile = useCallback(
+    async (profileId: string, name: string): Promise<boolean> => {
+      const trimmed = normalizeProfileName(name);
+      if (!profileId || !trimmed) return false;
+      if (!hasProfileHost || typeof bridge.renameProfile !== "function") return false;
+      try {
+        const ok = await bridge.renameProfile(profileId, trimmed);
+        if (ok) {
+          await refreshProfiles();
+          return true;
+        }
+        showToast({ kind: "error", title: "Could not rename profile" });
+        return false;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not rename profile", subtitle: String(err) });
+        return false;
       }
     },
     [hasProfileHost, bridge, refreshProfiles, showToast],
@@ -3779,6 +3801,7 @@ export function useZanShell() {
     profiles,
     activeProfile,
     createProfile,
+    renameProfile,
     switchProfile,
     refreshProfiles,
     effectiveBookmarks,

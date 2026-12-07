@@ -1,23 +1,199 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { AUTO_ARCHIVE_OPTIONS } from "../core/autoArchive";
+import { normalizeProfileName, profileMonogram, profileNameError, sortProfilesForSettings } from "../core/profiles";
 import type { ZanShellStore } from "../core/store";
 import {
-  DEFAULT_SHORTCUTS,
   findShortcutConflict,
   formatShortcutBinding,
   getReservedShortcutReason,
   shortcutBindingFromKeyEvent,
   shortcutChordKey,
+  shortcutKeycaps,
   ZAN_GLOBAL_SHORTCUT_CATALOG,
   ZAN_SHORTCUT_CATALOG,
   type ZanShortcutBinding,
   type ZanShortcutId,
 } from "../core/shortcuts";
 import { ShellIcon } from "./Icons";
-import { AUTO_ARCHIVE_OPTIONS } from "../core/autoArchive";
-import { describeUpdateStatus } from "../core/updateStatus";
+import { describeUpdateStatus, summarizeUpdateMeta } from "../core/updateStatus";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+type SettingsSection = "general" | "profiles" | "shortcuts" | "browser";
+
+const SECTIONS: readonly { id: SettingsSection; label: string; shortLabel: string; icon: string; title: string; subtitle: string }[] = [
+  {
+    id: "general",
+    label: "General",
+    shortLabel: "General",
+    icon: "sliders",
+    title: "General",
+    subtitle: "Appearance, sidebar behavior and the browser window.",
+  },
+  {
+    id: "profiles",
+    label: "Profiles",
+    shortLabel: "Profiles",
+    icon: "users",
+    title: "Profiles",
+    subtitle: "Each profile keeps its own Spaces, history, cookies, passwords and extensions.",
+  },
+  {
+    id: "shortcuts",
+    label: "Shortcuts",
+    shortLabel: "Shortcuts",
+    icon: "command",
+    title: "Keyboard Shortcuts",
+    subtitle: "Sidebar shortcuts apply while the sidebar has focus. Global shortcuts work anywhere in Zan.",
+  },
+  {
+    id: "browser",
+    label: "Browser & Updates",
+    shortLabel: "Browser",
+    icon: "globe",
+    title: "Browser & Updates",
+    subtitle: "Version status, playback behavior and built-in Chromium pages.",
+  },
+];
+
+const OFF_BINDING: ZanShortcutBinding = { key: "", shift: false, alt: false };
+
+/* ---------------------------------------------------------------------------
+ * Small presentational primitives (grouped card, row, segmented control, keycaps)
+ * ------------------------------------------------------------------------- */
+
+function SettingsGroup({ label, children, className }: { label?: string; children: ReactNode; className?: string }) {
+  return (
+    <section className="zan-settings-section">
+      {label && <h3 className="zan-settings-group-label">{label}</h3>}
+      <div className={`zan-settings-group${className ? ` ${className}` : ""}`}>{children}</div>
+    </section>
+  );
+}
+
+function SettingsRow({
+  title,
+  desc,
+  children,
+  className,
+}: {
+  title: string;
+  desc?: string;
+  children?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={`zan-settings-row${className ? ` ${className}` : ""}`}>
+      <div className="zan-settings-row-info">
+        <span className="zan-settings-row-title">{title}</span>
+        {desc && <span className="zan-settings-row-desc">{desc}</span>}
+      </div>
+      {children && <div className="zan-settings-row-control">{children}</div>}
+    </div>
+  );
+}
+
+function Segmented<T extends string | number>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: readonly { value: T; label: string }[];
+  value: T | null;
+  onChange: (next: T) => void;
+}) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const selectedIdx = options.findIndex((o) => o.value === value);
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const delta = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!delta) return;
+    e.preventDefault();
+    const next = (idx + delta + options.length) % options.length;
+    onChange(options[next].value);
+    refs.current[next]?.focus();
+  };
+  return (
+    <div className="zan-settings-segmented" role="radiogroup" aria-label={label}>
+      {options.map((opt, idx) => {
+        const selected = idx === selectedIdx;
+        return (
+          <button
+            key={String(opt.value)}
+            ref={(el) => {
+              refs.current[idx] = el;
+            }}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            tabIndex={selected || (selectedIdx < 0 && idx === 0) ? 0 : -1}
+            className={`zan-settings-segment${selected ? " is-selected" : ""}`}
+            onClick={() => onChange(opt.value)}
+            onKeyDown={(e) => onKeyDown(e, idx)}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Switch({ checked, label, onChange }: { checked: boolean; label: string; onChange: (next: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className={`zan-switch${checked ? " is-on" : ""}`}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="zan-switch-knob" />
+    </button>
+  );
+}
+
+function Keycaps({ keys, muted }: { keys: string[]; muted?: boolean }) {
+  return (
+    <span className={`zan-settings-keycaps${muted ? " is-muted" : ""}`} aria-hidden="true">
+      {keys.map((k, i) => (
+        <kbd key={`${k}:${i}`} className={`zan-keycap${k.length > 1 ? " is-wide" : ""}`}>
+          {k}
+        </kbd>
+      ))}
+    </span>
+  );
+}
+
+function AppearanceThumb({ mode }: { mode: "system" | "light" | "dark" }) {
+  const scene = (tone: "light" | "dark") => (
+    <span className={`zan-settings-thumb-scene is-${tone}`}>
+      <span className="zan-settings-thumb-rail">
+        <i />
+        <i />
+        <i />
+      </span>
+      <span className="zan-settings-thumb-page">
+        <i />
+        <i />
+        <i />
+      </span>
+    </span>
+  );
+  return (
+    <span className={`zan-settings-thumb is-${mode}`} aria-hidden="true">
+      {mode === "dark" ? scene("dark") : scene("light")}
+      {mode === "system" && <span className="zan-settings-thumb-half">{scene("dark")}</span>}
+    </span>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * Settings dialog
+ * ------------------------------------------------------------------------- */
 
 export function SettingsModal({
   shell,
@@ -30,14 +206,18 @@ export function SettingsModal({
   initialTab?: "general" | "shortcuts";
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"general" | "shortcuts">(initialTab ?? "general");
+  const [section, setSection] = useState<SettingsSection>(initialTab ?? "general");
   const [recordingId, setRecordingId] = useState<ZanShortcutId | null>(null);
   const [notice, setNotice] = useState<string>("");
+  const [scrolled, setScrolled] = useState(false);
+  // Inline profile editor: id "" = creating a new profile, otherwise renaming that profile.
+  const [profileDraft, setProfileDraft] = useState<{ id: string; value: string; touched: boolean } | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const profileInputRef = useRef<HTMLInputElement | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const generalTabRef = useRef<HTMLButtonElement | null>(null);
-  const shortcutsTabRef = useRef<HTMLButtonElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const navRefs = useRef<Partial<Record<SettingsSection, HTMLButtonElement | null>>>({});
 
   const openChromiumPage = useCallback(
     (action: () => void | Promise<void>) => {
@@ -47,10 +227,11 @@ export function SettingsModal({
     [onClose],
   );
 
-  // Move focus into the dialog on mount and restore focus to the opener on unmount.
+  // Focus the dialog surface itself (no visible ring) so keyboard users land inside the modal
+  // without the close button lighting up on open; restore focus to the opener on unmount.
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeBtnRef.current?.focus();
+    dialogRef.current?.focus({ preventScroll: true });
     return () => {
       if (opener && opener.isConnected) {
         opener.focus();
@@ -71,14 +252,14 @@ export function SettingsModal({
       const root = dialogRef.current;
       if (!root) return;
       const focusables = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (el) => el.offsetParent !== null,
+        (el) => el.offsetParent !== null && getComputedStyle(el).visibility !== "hidden",
       );
       if (focusables.length === 0) return;
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       const active = document.activeElement as HTMLElement | null;
       if (e.shiftKey) {
-        if (!active || active === first || !root.contains(active)) {
+        if (!active || active === first || active === root || !root.contains(active)) {
           e.preventDefault();
           last.focus();
         }
@@ -103,7 +284,7 @@ export function SettingsModal({
       if (conflictId) {
         const conflictMeta = ZAN_SHORTCUT_CATALOG.find((c) => c.id === conflictId);
         reassignedLabel = conflictMeta?.label || conflictId;
-        shell.setShortcutBinding(conflictId, { key: "", shift: false, alt: false });
+        shell.setShortcutBinding(conflictId, OFF_BINDING);
       }
       shell.setShortcutBinding(targetId, next);
       if (customSuccessNotice) {
@@ -131,7 +312,7 @@ export function SettingsModal({
         return;
       }
       if (e.key === "Backspace" || e.key === "Delete") {
-        shell.setShortcutBinding(recordingId, { key: "", shift: false, alt: false });
+        shell.setShortcutBinding(recordingId, OFF_BINDING);
         setRecordingId(null);
         setNotice("Shortcut disabled.");
         return;
@@ -149,458 +330,560 @@ export function SettingsModal({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [applyShortcutBinding, recordingId, isMac, shell]);
 
-  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-      e.preventDefault();
-      const nextTab = tab === "shortcuts" ? "general" : "shortcuts";
-      setRecordingId(null);
-      setTab(nextTab);
-      (nextTab === "shortcuts" ? shortcutsTabRef.current : generalTabRef.current)?.focus();
+  useEffect(() => {
+    if (!profileDraft) return;
+    const input = profileInputRef.current;
+    if (input && document.activeElement !== input) {
+      input.focus();
+      input.select();
     }
+  }, [profileDraft?.id, profileDraft === null]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const submitProfileDraft = useCallback(async () => {
+    if (!profileDraft || profileBusy) return;
+    const name = normalizeProfileName(profileDraft.value);
+    const existing = shell.profiles.some((p) => p.id === shell.activeProfile.id)
+      ? shell.profiles
+      : [shell.activeProfile, ...shell.profiles];
+    if (profileNameError(profileDraft.value, existing, profileDraft.id || undefined)) {
+      setProfileDraft({ ...profileDraft, touched: true });
+      return;
+    }
+    const current = existing.find((p) => p.id === profileDraft.id);
+    if (current && current.name === name) {
+      setProfileDraft(null);
+      return;
+    }
+    setProfileBusy(true);
+    try {
+      const ok = profileDraft.id ? await shell.renameProfile(profileDraft.id, name) : Boolean(await shell.createProfile(name));
+      if (ok) setProfileDraft(null);
+    } finally {
+      setProfileBusy(false);
+    }
+  }, [profileBusy, profileDraft, shell]);
+
+  const switchToProfile = useCallback(
+    async (profileId: string) => {
+      setProfileBusy(true);
+      try {
+        if (await shell.switchProfile(profileId)) onClose();
+      } finally {
+        setProfileBusy(false);
+      }
+    },
+    [onClose, shell],
+  );
+
+  const goToSection = useCallback((next: SettingsSection, focus = false) => {
+    setProfileDraft(null);
+    setRecordingId(null);
+    setNotice("");
+    setSection(next);
+    setScrolled(false);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    if (focus) navRefs.current[next]?.focus();
+  }, []);
+
+  const handleNavKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    const idx = SECTIONS.findIndex((s) => s.id === section);
+    let nextIdx = -1;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") nextIdx = (idx + 1) % SECTIONS.length;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") nextIdx = (idx - 1 + SECTIONS.length) % SECTIONS.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = SECTIONS.length - 1;
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    goToSection(SECTIONS[nextIdx].id, true);
   };
 
-  const sidebarBinding = shell.shortcuts.toggle_sidebar;
-  const sidebarUsesSaveChord = shortcutChordKey(sidebarBinding) === "s";
+  const meta = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
+  const mod = isMac ? "⌘" : "Ctrl+";
+
+  /* ------------------------------ General ------------------------------ */
+  const renderGeneral = () => {
+    return (
+      <>
+        <SettingsGroup label="Appearance">
+          <div className="zan-settings-appearance" role="radiogroup" aria-label="Appearance">
+            {(["system", "light", "dark"] as const).map((mode) => {
+              const selected = shell.data.appearanceOverride === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`zan-settings-appearance-option${selected ? " is-selected" : ""}`}
+                  onClick={() => shell.setData((prev) => ({ ...prev, appearanceOverride: mode }))}
+                >
+                  <AppearanceThumb mode={mode} />
+                  <span className="zan-settings-appearance-label">{mode === "system" ? "System" : mode === "light" ? "Light" : "Dark"}</span>
+                </button>
+              );
+            })}
+          </div>
+        </SettingsGroup>
+
+        {(shell.hasSidebarControlsHost || shell.hasWindowControlsHost) && (
+          <SettingsGroup label="Sidebar & Window">
+            {shell.hasSidebarControlsHost && (
+              <SettingsRow title="Expand sidebar on hover" desc="Reveal the collapsed sidebar when the pointer reaches the left edge">
+                <Switch
+                  checked={shell.sidebarExpandOnHover}
+                  label="Expand sidebar on hover"
+                  onChange={(next) => void shell.setSidebarExpandOnHover(next)}
+                />
+              </SettingsRow>
+            )}
+            {shell.hasWindowControlsHost && (
+              <SettingsRow title="Native top toolbar" desc="Show the Chromium address bar above pages">
+                <Switch checked={shell.topToolbarVisible} label="Native top toolbar" onChange={() => void shell.toggleTopToolbar()} />
+              </SettingsRow>
+            )}
+          </SettingsGroup>
+        )}
+
+        <SettingsGroup label="Tabs">
+          <SettingsRow title="Auto-archive Today tabs" desc="Move idle unpinned Today tabs to Library, kept there for 30 days">
+            <Segmented
+              label="Auto-archive Today tabs"
+              value={shell.autoArchiveHours}
+              options={AUTO_ARCHIVE_OPTIONS}
+              onChange={(hours) => shell.setAutoArchiveHours(hours)}
+            />
+          </SettingsRow>
+        </SettingsGroup>
+      </>
+    );
+  };
+
+  /* ------------------------------ Profiles ------------------------------ */
+  const renderProfiles = () => {
+    const activeId = shell.activeProfile.id;
+    const list = sortProfilesForSettings(
+      shell.profiles.some((p) => p.id === activeId) ? shell.profiles : [shell.activeProfile, ...shell.profiles],
+      activeId,
+    );
+    const spaceNames = shell.data.spaces.map((sp) => sp.name).filter(Boolean);
+    const canManage = shell.hasProfileHost;
+    const draftError = profileDraft ? profileNameError(profileDraft.value, list, profileDraft.id || undefined) : "";
+    const showDraftError = Boolean(profileDraft && profileDraft.touched && draftError);
+    const editor = (placeholder: string, submitLabel: string) => (
+      <div className="zan-settings-profile-editor">
+        <input
+          ref={profileInputRef}
+          className={`zan-settings-input${showDraftError ? " is-invalid" : ""}`}
+          value={profileDraft?.value ?? ""}
+          placeholder={placeholder}
+          maxLength={50}
+          aria-label={placeholder}
+          aria-invalid={showDraftError}
+          disabled={profileBusy}
+          onChange={(e) => setProfileDraft((d) => (d ? { ...d, value: e.target.value, touched: true } : d))}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void submitProfileDraft();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              setProfileDraft(null);
+            }
+          }}
+        />
+        <button type="button" className="zan-settings-btn is-tinted" disabled={profileBusy || Boolean(draftError)} onClick={() => void submitProfileDraft()}>
+          {submitLabel}
+        </button>
+        <button type="button" className="zan-settings-btn is-ghost" disabled={profileBusy} onClick={() => setProfileDraft(null)}>
+          Cancel
+        </button>
+      </div>
+    );
+    return (
+      <>
+        <SettingsGroup label="Your profiles" className="zan-settings-profiles">
+          {list.map((p) => {
+            const isActive = p.id === activeId;
+            const isEditing = profileDraft?.id === p.id;
+            return (
+              <div key={p.id} className={`zan-settings-row zan-settings-profile${isActive ? " is-active" : ""}`}>
+                <span className="zan-settings-avatar" aria-hidden="true">
+                  {profileMonogram(p.name)}
+                </span>
+                {isEditing ? (
+                  <div className="zan-settings-row-info">
+                    {editor("Profile name", "Save")}
+                    {showDraftError && <span className="zan-settings-field-error">{draftError}</span>}
+                  </div>
+                ) : (
+                  <>
+                    <div className="zan-settings-row-info">
+                      <span className="zan-settings-profile-name">
+                        <span className="zan-settings-row-title">{p.name}</span>
+                        {isActive && (
+                          <span className="zan-settings-badge">
+                            <ShellIcon name="check" size={11} />
+                            Active
+                          </span>
+                        )}
+                      </span>
+                      {isActive && spaceNames.length > 0 ? (
+                        <span className="zan-settings-row-desc">Spaces: {spaceNames.join(", ")}</span>
+                      ) : p.isDefault ? (
+                        <span className="zan-settings-row-desc">Default profile</span>
+                      ) : null}
+                    </div>
+                    {canManage && (
+                      <div className="zan-settings-row-control">
+                        {!isActive && (
+                          <button
+                            type="button"
+                            className="zan-settings-btn"
+                            aria-label={`Switch to profile ${p.name}`}
+                            disabled={profileBusy}
+                            onClick={() => void switchToProfile(p.id)}
+                          >
+                            Switch
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="zan-settings-btn is-ghost"
+                          aria-label={`Rename profile ${p.name}`}
+                          disabled={profileBusy}
+                          onClick={() => setProfileDraft({ id: p.id, value: p.name, touched: false })}
+                        >
+                          Rename
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            );
+          })}
+          {canManage &&
+            (profileDraft && !profileDraft.id ? (
+              <div className="zan-settings-row zan-settings-profile">
+                <span className="zan-settings-avatar is-new" aria-hidden="true">
+                  <ShellIcon name="plus" size={14} />
+                </span>
+                <div className="zan-settings-row-info">
+                  {editor("New profile name", "Create")}
+                  {showDraftError && <span className="zan-settings-field-error">{draftError}</span>}
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="zan-settings-row zan-settings-profile zan-settings-add-row"
+                disabled={profileBusy}
+                onClick={() => setProfileDraft({ id: "", value: "", touched: false })}
+              >
+                <span className="zan-settings-avatar is-new" aria-hidden="true">
+                  <ShellIcon name="plus" size={14} />
+                </span>
+                <span className="zan-settings-row-title">New profile</span>
+              </button>
+            ))}
+        </SettingsGroup>
+        <p className="zan-settings-footnote">
+          {canManage
+            ? "Switching opens that profile in its own window."
+            : "This host runs a single profile. Multiple profiles need the Zan Chromium engine."}
+        </p>
+      </>
+    );
+  };
+
+  /* ----------------------------- Shortcuts ----------------------------- */
+  const sidebarUsesSaveChord = shortcutChordKey(shell.shortcuts.toggle_sidebar) === "s";
   const recordingMeta = recordingId ? ZAN_SHORTCUT_CATALOG.find((c) => c.id === recordingId) : null;
+  const shortcutStatus =
+    notice ||
+    (recordingMeta
+      ? `Recording "${recordingMeta.label}": press ${isMac ? "⌘" : "Ctrl"}+key, Backspace to disable, or Esc to cancel.`
+      : "");
+
+  const renderShortcuts = () => (
+    <>
+      {sidebarUsesSaveChord && (
+        <div className="zan-settings-callout">
+          <ShellIcon name="info" size={15} className="zan-settings-callout-icon" />
+          <div className="zan-settings-callout-text">
+            <span className="zan-settings-callout-title">{mod}S collapses the sidebar</span>
+            <span className="zan-settings-callout-desc">While the sidebar has focus it replaces Save Page. Move it to keep saving pages.</span>
+          </div>
+          <button
+            type="button"
+            className="zan-settings-btn is-tinted"
+            onClick={() => {
+              setRecordingId(null);
+              applyShortcutBinding("toggle_sidebar", { key: "\\", shift: false, alt: false }, `Toggle sidebar moved to ${mod}\\.`);
+            }}
+          >
+            Use {mod}\
+          </button>
+        </div>
+      )}
+
+      <SettingsGroup label="Sidebar" className="is-shortcuts">
+        {ZAN_SHORTCUT_CATALOG.filter((item) => !(shell.isNativeHost && item.id === "toggle_bookmarks_bar")).map((item) => {
+          const binding = shell.shortcuts[item.id];
+          const isRecording = recordingId === item.id;
+          const keys = shortcutKeycaps(binding, isMac);
+          return (
+            <SettingsRow key={item.id} title={item.label} desc={item.description} className={isRecording ? "is-recording" : ""}>
+              {keys.length > 0 && !isRecording && (
+                <button
+                  type="button"
+                  className="zan-settings-clear-btn"
+                  title={`Disable ${item.label} shortcut`}
+                  aria-label={`Disable ${item.label} shortcut`}
+                  onClick={() => {
+                    setRecordingId(null);
+                    shell.setShortcutBinding(item.id, OFF_BINDING);
+                    setNotice(`Disabled "${item.label}".`);
+                  }}
+                >
+                  <ShellIcon name="close" size={12} />
+                </button>
+              )}
+              <button
+                type="button"
+                className={`zan-settings-keycap-btn${isRecording ? " is-recording" : ""}${keys.length === 0 ? " is-off" : ""}`}
+                aria-label={`Change shortcut for ${item.label}${keys.length ? ` (currently ${formatShortcutBinding(binding, isMac)})` : " (off)"}`}
+                aria-pressed={isRecording}
+                onClick={() => {
+                  setNotice("");
+                  setRecordingId(isRecording ? null : item.id);
+                }}
+              >
+                {isRecording ? (
+                  <span className="zan-settings-keycap-prompt">Type shortcut…</span>
+                ) : keys.length ? (
+                  <Keycaps keys={keys} />
+                ) : (
+                  <span className="zan-settings-keycap-prompt">Off</span>
+                )}
+              </button>
+            </SettingsRow>
+          );
+        })}
+      </SettingsGroup>
+
+      <SettingsGroup label="Global" className="is-shortcuts">
+        {ZAN_GLOBAL_SHORTCUT_CATALOG.map((item) => {
+          const isDisabled = shell.disabledGlobalShortcuts.includes(item.id);
+          const formatted = formatShortcutBinding(item.binding, isMac);
+          return (
+            <SettingsRow key={item.id} title={item.label} desc={item.description}>
+              <Keycaps keys={shortcutKeycaps(item.binding, isMac)} muted={isDisabled} />
+              {shell.hasGlobalShortcutsHost && (
+                <Switch
+                  checked={!isDisabled}
+                  label={`Enable Zan override for ${item.label}`}
+                  onChange={() => {
+                    shell.setGlobalShortcutEnabled(item.id, isDisabled);
+                    setNotice(
+                      isDisabled ? `Enabled Zan ${item.label} (${formatted}).` : `Yielded ${formatted} to native Chromium / webpages.`,
+                    );
+                  }}
+                />
+              )}
+            </SettingsRow>
+          );
+        })}
+      </SettingsGroup>
+    </>
+  );
+
+  /* -------------------------- Browser & Updates -------------------------- */
+  const renderBrowser = () => {
+    const upd = describeUpdateStatus(shell.updateStatus, shell.hostInfo?.chromiumVersion);
+    const updMeta = summarizeUpdateMeta(shell.updateStatus, shell.hostInfo?.chromiumVersion);
+    const updSubtitle = upd.tone === "info" ? "Updates install automatically in the background." : upd.detail;
+    const facts = [
+      { label: "Version", value: updMeta.version ? `Zan ${updMeta.version}` : "" },
+      { label: "Engine", value: updMeta.engine ? `Chromium ${updMeta.engine}` : "" },
+      { label: "Last checked", value: updMeta.checkedAt },
+    ].filter((f) => f.value);
+    const links = [
+      { label: "Settings", icon: "sliders", run: () => shell.executeCommand("openSettings") },
+      { label: "Extensions", icon: "puzzle", run: () => shell.openExtensionsPage() },
+      { label: "Passwords", icon: "lock", run: () => shell.bridge.createTab("chrome://password-manager/passwords") },
+      { label: "Downloads", icon: "download", run: () => shell.executeCommand("openDownloads") },
+      { label: "Bookmarks", icon: "bookmark", run: () => shell.executeCommand("openBookmarks") },
+      { label: "History", icon: "clock", run: () => shell.executeCommand("openHistory") },
+    ];
+    return (
+      <>
+        <SettingsGroup label="Updates" className="zan-settings-update">
+          <div className="zan-settings-update-main">
+            <span className={`zan-settings-update-badge tone-${upd.tone}`}>
+              <ShellIcon name={upd.tone === "warn" ? "alert-triangle" : upd.tone === "ready" ? "download" : "check-circle"} size={18} />
+            </span>
+            <div className="zan-settings-row-info">
+              <span className="zan-settings-update-title">{upd.title}</span>
+              <span className="zan-settings-row-desc">{updSubtitle}</span>
+            </div>
+            <button
+              type="button"
+              className="zan-settings-btn"
+              disabled={shell.checkingUpdates}
+              onClick={() => void shell.checkForUpdates()}
+            >
+              <ShellIcon name="refresh" size={13} className={shell.checkingUpdates ? "zan-settings-spin" : undefined} />
+              <span>{shell.checkingUpdates ? "Refreshing…" : "Refresh"}</span>
+            </button>
+          </div>
+          {facts.length > 0 && (
+            <dl className="zan-settings-update-facts">
+              {facts.map((f) => (
+                <div key={f.label} className="zan-settings-update-fact">
+                  <dt>{f.label}</dt>
+                  <dd>{f.value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </SettingsGroup>
+
+        {shell.hasPipControlsHost && (
+          <SettingsGroup label="Playback">
+            <SettingsRow title="Auto Picture-in-Picture" desc="Pop playing videos out when you switch tabs">
+              <Segmented
+                label="Auto Picture-in-Picture"
+                value={shell.autoPipMode}
+                options={[
+                  { value: "ask", label: "Ask" },
+                  { value: "allow", label: "Always" },
+                  { value: "block", label: "Off" },
+                ]}
+                onChange={(mode) => void shell.setAutoPipMode(mode)}
+              />
+            </SettingsRow>
+          </SettingsGroup>
+        )}
+
+        <SettingsGroup label="Chromium pages" className="zan-settings-quick-links">
+          {links.map((link) => (
+            <button
+              key={link.label}
+              type="button"
+              className="zan-settings-link"
+              title={link.label === "Settings" ? "Open Chromium settings" : `Open Chromium ${link.label.toLowerCase()}`}
+              onClick={() => openChromiumPage(() => void link.run())}
+            >
+              <span className="zan-settings-link-icon">
+                <ShellIcon name={link.icon} size={15} />
+              </span>
+              <span className="zan-settings-row-info">
+                <span className="zan-settings-row-title">{link.label}</span>
+              </span>
+              <ShellIcon name="arrow-right" size={13} className="zan-settings-link-arrow" />
+            </button>
+          ))}
+        </SettingsGroup>
+      </>
+    );
+  };
 
   return (
     <>
-      <div className="zan-overlay-backdrop" onMouseDown={onClose} />
+      <div className="zan-overlay-backdrop zan-settings-backdrop" onMouseDown={onClose} />
       <div
         ref={dialogRef}
-        className="zan-glass-panel zan-settings-modal"
+        className="zan-settings-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="zan-settings-title"
+        tabIndex={-1}
       >
-        <div className="zan-glass-card zan-settings-card">
-          <div className="zan-settings-header">
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <ShellIcon name="settings" size={16} />
-              <span id="zan-settings-title" style={{ fontSize: 14, fontWeight: 600 }}>
-                Zan Settings
-              </span>
+        <nav className="zan-settings-nav" aria-label="Settings sections">
+          <div id="zan-settings-title" className="zan-settings-nav-title">
+            Zan Settings
+          </div>
+          <div className="zan-settings-nav-list" role="tablist" aria-orientation="vertical" aria-label="Settings sections">
+            {SECTIONS.map((s) => {
+              const active = s.id === section;
+              return (
+                <button
+                  key={s.id}
+                  ref={(el) => {
+                    navRefs.current[s.id] = el;
+                  }}
+                  id={`zan-settings-tab-${s.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  aria-controls={`zan-settings-panel-${s.id}`}
+                  aria-label={s.label}
+                  tabIndex={active ? 0 : -1}
+                  className={`zan-settings-nav-item${active ? " is-active" : ""}`}
+                  onClick={() => goToSection(s.id)}
+                  onKeyDown={handleNavKeyDown}
+                >
+                  <ShellIcon name={s.icon} size={15} className="zan-settings-nav-icon" />
+                  <span className="zan-settings-nav-label">
+                    <span className="zan-settings-nav-label-long">{s.label}</span>
+                    <span className="zan-settings-nav-label-short">{s.shortLabel}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <div
+          id={`zan-settings-panel-${section}`}
+          role="tabpanel"
+          aria-labelledby={`zan-settings-tab-${section}`}
+          className="zan-settings-pane"
+        >
+          <header className={`zan-settings-pane-header${scrolled ? " is-scrolled" : ""}`}>
+            <div className="zan-settings-pane-heading">
+              <h2 className="zan-settings-pane-title">{meta.title}</h2>
+              <p className="zan-settings-pane-subtitle">{meta.subtitle}</p>
             </div>
-            <button
-              ref={closeBtnRef}
-              type="button"
-              className="zan-capsule-btn"
-              aria-label="Close settings"
-              onClick={onClose}
-            >
-              <span className="zan-capsule-btn-face">
-                <ShellIcon name="close" size={14} />
-              </span>
+            <button type="button" className="zan-settings-close" aria-label="Close settings" onClick={onClose}>
+              <ShellIcon name="close" size={14} />
             </button>
+          </header>
+
+          <div
+            ref={scrollRef}
+            className="zan-settings-scroll"
+            onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
+          >
+            {section === "general"
+              ? renderGeneral()
+              : section === "profiles"
+                ? renderProfiles()
+                : section === "shortcuts"
+                  ? renderShortcuts()
+                  : renderBrowser()}
           </div>
 
-          <div className="zan-settings-tabs" role="tablist" aria-label="Settings sections">
-            <button
-              ref={generalTabRef}
-              id="zan-settings-tab-general"
-              type="button"
-              role="tab"
-              aria-selected={tab === "general"}
-              aria-controls="zan-settings-panel-general"
-              tabIndex={tab === "general" ? 0 : -1}
-              className={`zan-settings-tab${tab === "general" ? " is-active" : ""}`}
-              onClick={() => {
-                setRecordingId(null);
-                setTab("general");
-              }}
-              onKeyDown={handleTabKeyDown}
-            >
-              General
-            </button>
-            <button
-              ref={shortcutsTabRef}
-              id="zan-settings-tab-shortcuts"
-              type="button"
-              role="tab"
-              aria-selected={tab === "shortcuts"}
-              aria-controls="zan-settings-panel-shortcuts"
-              tabIndex={tab === "shortcuts" ? 0 : -1}
-              className={`zan-settings-tab${tab === "shortcuts" ? " is-active" : ""}`}
-              onClick={() => setTab("shortcuts")}
-              onKeyDown={handleTabKeyDown}
-            >
-              Shortcuts
-            </button>
-          </div>
-
-          {tab === "shortcuts" ? (
-            <div
-              id="zan-settings-panel-shortcuts"
-              role="tabpanel"
-              aria-labelledby="zan-settings-tab-shortcuts"
-              className="zan-settings-body"
-            >
-              {sidebarUsesSaveChord && (
-                <div className="zan-settings-tip">
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    In the sidebar, <strong>{isMac ? "⌘S" : "Ctrl+S"}</strong> toggles collapse instead of saving pages.
-                  </div>
-                  <button
-                    type="button"
-                    className="zan-settings-chip-btn"
-                    onClick={() => {
-                      setRecordingId(null);
-                      applyShortcutBinding(
-                        "toggle_sidebar",
-                        { key: "\\", shift: false, alt: false },
-                        `Toggle sidebar moved to ${isMac ? "⌘\\" : "Ctrl+\\"}.`,
-                      );
-                    }}
-                  >
-                    Use {isMac ? "⌘\\" : "Ctrl+\\"}
-                  </button>
-                </div>
-              )}
-
-              <div className="zan-settings-notice" role="status" aria-live="polite">
-                {notice ||
-                  (recordingMeta
-                    ? `Recording "${recordingMeta.label}": press ${isMac ? "⌘" : "Ctrl"}+key, Backspace to disable, or Esc to cancel.`
-                    : "")}
-              </div>
-
-              <div className="zan-settings-list">
-                <div className="zan-settings-section-label">Sidebar shortcuts (when sidebar focused)</div>
-                {ZAN_SHORTCUT_CATALOG.filter(
-                  (item) => !(shell.isNativeHost && item.id === "toggle_bookmarks_bar"),
-                ).map((item) => {
-                  const binding = shell.shortcuts[item.id];
-                  const isRecording = recordingId === item.id;
-                  const formatted = formatShortcutBinding(binding, isMac);
-                  return (
-                    <div key={item.id} className="zan-settings-row">
-                      <div className="zan-settings-row-info">
-                        <span className="zan-settings-row-title">{item.label}</span>
-                        <span className="zan-settings-row-desc">{item.description}</span>
-                      </div>
-                      <div className="zan-settings-row-actions">
-                        <button
-                          type="button"
-                          className={`zan-shortcut-record-btn${isRecording ? " is-recording" : ""}${!formatted ? " is-off" : ""}`}
-                          aria-label={`Change shortcut for ${item.label}`}
-                          aria-pressed={isRecording}
-                          onClick={() => {
-                            setNotice("");
-                            setRecordingId(isRecording ? null : item.id);
-                          }}
-                        >
-                          {isRecording ? "Press keys…" : formatted || "Off"}
-                        </button>
-                        {formatted && (
-                          <button
-                            type="button"
-                            className="zan-capsule-btn"
-                            title={`Disable ${item.label} shortcut`}
-                            aria-label={`Disable ${item.label} shortcut`}
-                            onClick={() => {
-                              setRecordingId(null);
-                              shell.setShortcutBinding(item.id, { key: "", shift: false, alt: false });
-                              setNotice(`Disabled "${item.label}".`);
-                            }}
-                          >
-                            <span className="zan-capsule-btn-face">
-                              <ShellIcon name="close" size={12} />
-                            </span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                <div className="zan-settings-section-label">Global shortcuts (Chromium-wide)</div>
-                {ZAN_GLOBAL_SHORTCUT_CATALOG.map((item) => {
-                  const isDisabled = shell.disabledGlobalShortcuts.includes(item.id);
-                  return (
-                    <div key={item.id} className={`zan-settings-row${shell.hasGlobalShortcutsHost ? "" : " is-readonly"}`}>
-                      <div className="zan-settings-row-info">
-                        <span className="zan-settings-row-title">{item.label}</span>
-                        <span className="zan-settings-row-desc">{item.description}</span>
-                      </div>
-                      <div className="zan-settings-row-actions">
-                        <span className="zan-shortcut-fixed-badge" title="Global browser accelerator">
-                          {formatShortcutBinding(item.binding, isMac)}
-                        </span>
-                        {shell.hasGlobalShortcutsHost && (
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={!isDisabled}
-                            aria-label={`Enable Zan override for ${item.label}`}
-                            className={`zan-switch${!isDisabled ? " is-on" : ""}`}
-                            onClick={() => {
-                              shell.setGlobalShortcutEnabled(item.id, isDisabled);
-                              setNotice(
-                                isDisabled
-                                  ? `Enabled Zan ${item.label} (${formatShortcutBinding(item.binding, isMac)}).`
-                                  : `Yielded ${formatShortcutBinding(item.binding, isMac)} to native Chromium / webpages.`,
-                              );
-                            }}
-                          >
-                            <span className="zan-switch-knob" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="zan-settings-footer">
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => {
-                    setRecordingId(null);
-                    shell.resetShortcuts();
-                    setNotice("Sidebar shortcuts reset to defaults.");
-                  }}
-                >
-                  Reset defaults
-                </button>
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => {
-                    onClose();
-                    void shell.executeCommand("openSettings");
-                  }}
-                >
-                  <ShellIcon name="external-link" size={12} />
-                  <span>Chromium Settings</span>
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div
-              id="zan-settings-panel-general"
-              role="tabpanel"
-              aria-labelledby="zan-settings-tab-general"
-              className="zan-settings-body"
-            >
-              <div className="zan-settings-row">
-                <div className="zan-settings-row-info">
-                  <span className="zan-settings-row-title">Appearance</span>
-                  <span className="zan-settings-row-desc">Choose Zan sidebar theme mode</span>
-                </div>
-                <div className="zan-settings-row-actions">
-                  {(["system", "light", "dark"] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={`zan-settings-chip-btn${shell.data.appearanceOverride === mode ? " is-selected" : ""}`}
-                      onClick={() => shell.setData((prev) => ({ ...prev, appearanceOverride: mode }))}
-                    >
-                      {mode[0].toUpperCase() + mode.slice(1)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {shell.hasSidebarControlsHost && (
-                <>
-                  <div className="zan-settings-row">
-                    <div className="zan-settings-row-info">
-                      <span className="zan-settings-row-title">Expand sidebar on hover</span>
-                      <span className="zan-settings-row-desc">Reveal collapsed sidebar on left-edge hover</span>
-                    </div>
-                    <div className="zan-settings-row-actions">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={shell.sidebarExpandOnHover}
-                        aria-label="Expand sidebar on hover"
-                        className={`zan-switch${shell.sidebarExpandOnHover ? " is-on" : ""}`}
-                        onClick={() => void shell.setSidebarExpandOnHover(!shell.sidebarExpandOnHover)}
-                      >
-                        <span className="zan-switch-knob" />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="zan-settings-row">
-                    <div className="zan-settings-row-info">
-                      <span className="zan-settings-row-title">Sidebar width</span>
-                      <span className="zan-settings-row-desc">Drag right edge or pick a preset</span>
-                    </div>
-                    <div className="zan-settings-row-actions">
-                      {[220, 240, 280, 320].map((w) => (
-                        <button
-                          key={w}
-                          type="button"
-                          className={`zan-settings-chip-btn${Math.abs((shell.snapshot?.sidebar.width ?? shell.data.sidebarWidth) - w) < 10 ? " is-selected" : ""}`}
-                          onClick={() => void shell.setSidebarWidth(w)}
-                        >
-                          {w}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {shell.hasPipControlsHost && (
-                <div className="zan-settings-row">
-                  <div className="zan-settings-row-info">
-                    <span className="zan-settings-row-title">Auto Picture-in-Picture</span>
-                    <span className="zan-settings-row-desc">Pop out playing videos when switching tabs</span>
-                  </div>
-                  <div className="zan-settings-row-actions">
-                    {(
-                      [
-                        { value: "ask", label: "Ask" },
-                        { value: "allow", label: "Always" },
-                        { value: "block", label: "Off" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        aria-pressed={shell.autoPipMode === opt.value}
-                        className={`zan-settings-chip-btn${shell.autoPipMode === opt.value ? " is-selected" : ""}`}
-                        onClick={() => void shell.setAutoPipMode(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {shell.hasWindowControlsHost && (
-                <div className="zan-settings-row">
-                  <div className="zan-settings-row-info">
-                    <span className="zan-settings-row-title">Native top toolbar</span>
-                    <span className="zan-settings-row-desc">Show Chromium address bar above pages</span>
-                  </div>
-                  <div className="zan-settings-row-actions">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={shell.topToolbarVisible}
-                      aria-label="Native top toolbar"
-                      className={`zan-switch${shell.topToolbarVisible ? " is-on" : ""}`}
-                      onClick={() => void shell.toggleTopToolbar()}
-                    >
-                      <span className="zan-switch-knob" />
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="zan-settings-row">
-                <div className="zan-settings-row-info">
-                  <span className="zan-settings-row-title">Auto-archive Today tabs</span>
-                  <span className="zan-settings-row-desc">Clean idle unpinned tabs (kept 30d in Library)</span>
-                </div>
-                <div className="zan-settings-row-actions">
-                  {AUTO_ARCHIVE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      aria-pressed={shell.autoArchiveHours === opt.value}
-                      className={`zan-settings-chip-btn${shell.autoArchiveHours === opt.value ? " is-selected" : ""}`}
-                      onClick={() => shell.setAutoArchiveHours(opt.value)}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {(() => {
-                const upd = describeUpdateStatus(shell.updateStatus, shell.hostInfo?.chromiumVersion);
-                return (
-                  <div className="zan-settings-row">
-                    <div className="zan-settings-row-info">
-                      <span className="zan-settings-row-title">Updates</span>
-                      <span className="zan-settings-row-desc">{upd.title}</span>
-                    </div>
-                    <div className="zan-settings-row-actions">
-                      <button
-                        type="button"
-                        className="zan-settings-chip-btn"
-                        disabled={shell.checkingUpdates}
-                        onClick={() => void shell.checkForUpdates()}
-                      >
-                        {shell.checkingUpdates ? "Refreshing…" : "Refresh"}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              <div className="zan-settings-section-label">Chromium &amp; Extensions</div>
-              <div className="zan-settings-quick-links">
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => openChromiumPage(() => void shell.executeCommand("openSettings"))}
-                >
-                  <ShellIcon name="sliders" size={12} />
-                  <span>Chromium Settings</span>
-                </button>
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => openChromiumPage(() => void shell.openExtensionsPage())}
-                >
-                  <ShellIcon name="puzzle" size={12} />
-                  <span>Extensions</span>
-                </button>
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => openChromiumPage(() => void shell.bridge.createTab("chrome://password-manager/passwords"))}
-                >
-                  <ShellIcon name="lock" size={12} />
-                  <span>Passwords</span>
-                </button>
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => openChromiumPage(() => void shell.executeCommand("openDownloads"))}
-                >
-                  <ShellIcon name="download" size={12} />
-                  <span>Downloads</span>
-                </button>
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => openChromiumPage(() => void shell.executeCommand("openBookmarks"))}
-                >
-                  <ShellIcon name="bookmark" size={12} />
-                  <span>Bookmarks</span>
-                </button>
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => openChromiumPage(() => void shell.executeCommand("openHistory"))}
-                >
-                  <ShellIcon name="clock" size={12} />
-                  <span>History</span>
-                </button>
-              </div>
-
-              <div className="zan-settings-footer" style={{ marginTop: "auto" }}>
-                <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                  Default sidebar toggle: {formatShortcutBinding(DEFAULT_SHORTCUTS.toggle_sidebar, isMac)}
-                </span>
-                <button
-                  type="button"
-                  className="zan-settings-link-btn"
-                  onClick={() => openChromiumPage(() => void shell.executeCommand("openSettings"))}
-                >
-                  <ShellIcon name="external-link" size={12} />
-                  <span>Open Chromium Settings</span>
-                </button>
-              </div>
-            </div>
+          {section === "shortcuts" && (
+            <footer className="zan-settings-pane-footer">
+              <span className={`zan-settings-status${shortcutStatus ? " is-active" : ""}`} role="status" aria-live="polite">
+                {shortcutStatus || "Click a shortcut to record a new one."}
+              </span>
+              <button
+                type="button"
+                className="zan-settings-btn"
+                onClick={() => {
+                  setRecordingId(null);
+                  shell.resetShortcuts();
+                  setNotice("Sidebar shortcuts reset to defaults.");
+                }}
+              >
+                Reset defaults
+              </button>
+            </footer>
           )}
         </div>
       </div>
