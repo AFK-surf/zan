@@ -166,6 +166,7 @@ jobs:
               --skip-build \
               --require-signing \
               --require-notarization \
+              --require-touchid \
               ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}
           else
             node scripts/release/package-mac.mjs \

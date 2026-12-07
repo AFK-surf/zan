@@ -358,3 +358,37 @@ export function applyPendingTabPlacements(opts: {
 
   return { tabsToPin };
 }
+
+/**
+ * Progressive backoff delays (total 1600ms) for verifying that a native Chromium
+ * CloseWebContentsAt() actually closed the tab. Fast tabs resolve on the first
+ * 60ms poll; tabs with pagehide/non-blocking beforeunload handlers (180-1200ms)
+ * still resolve as closed instead of dropping their Recently Cleaned record,
+ * while tabs cancelled by a beforeunload prompt remain present after 1600ms.
+ */
+export const NATIVE_CLOSE_VERIFY_DELAYS_MS: readonly number[] = [60, 120, 220, 400, 800];
+
+export async function waitForNativeTabGone(
+  getSnapshot: () => Promise<{ tabs: readonly { id: number }[] } | null>,
+  tabId: number,
+  opts?: {
+    delaysMs?: readonly number[];
+    sleep?: (ms: number) => Promise<void>;
+  },
+): Promise<boolean> {
+  const delays = opts?.delaysMs ?? NATIVE_CLOSE_VERIFY_DELAYS_MS;
+  const sleep =
+    opts?.sleep ?? ((ms: number) => new Promise<void>((resolve) => globalThis.setTimeout(resolve, ms)));
+  for (const delay of delays) {
+    await sleep(delay);
+    const snap = await getSnapshot().catch(() => null);
+    if (!snap) {
+      // Snapshot unavailable (e.g. window tearing down): treat close as succeeded.
+      return true;
+    }
+    if (!snap.tabs.some((t) => t.id === tabId)) {
+      return true;
+    }
+  }
+  return false;
+}
