@@ -1,15 +1,25 @@
 #!/usr/bin/env node
-// Static checks for the zero-build Cloudflare Pages site in site/.
-// Usage: node scripts/site/check.mjs [siteDir]
+// Static checks for the Cloudflare Pages site in site/public + Functions in site/functions/.
+// Usage: node scripts/site/check.mjs [sitePublicDir]
 import fs from "node:fs";
 import path from "node:path";
 
-const siteDir = path.resolve(process.argv[2] || "site");
+const siteDir = path.resolve(process.argv[2] || "site/public");
+const siteRoot = path.basename(siteDir) === "public" ? path.dirname(siteDir) : siteDir;
 const errors = [];
 const read = (f) => fs.readFileSync(path.join(siteDir, f), "utf8");
+const SAFE_R2_PATH_RE = /^\/r\/releases\/[A-Za-z0-9._/-]+$/;
 
-for (const f of ["index.html", "style.css", "app.js", "downloads.json", "_headers", "favicon.svg"]) {
+for (const f of ["index.html", "style.css", "app.js", "downloads.json", "_headers", "favicon.svg", "404.html"]) {
   if (!fs.existsSync(path.join(siteDir, f))) errors.push(`missing ${f}`);
+}
+for (const f of ["wrangler.toml", "functions/r/[[path]].js"]) {
+  if (!fs.existsSync(path.join(siteRoot, f))) errors.push(`missing ${f} under ${siteRoot}`);
+}
+
+function isValidDownloadUrl(url) {
+  if (typeof url !== "string" || url.includes("..")) return false;
+  return SAFE_R2_PATH_RE.test(url) || url.startsWith("https://");
 }
 
 if (errors.length === 0) {
@@ -19,7 +29,7 @@ if (errors.length === 0) {
 
   for (const m of html.matchAll(/\b(?:src|href|srcset)="([^"]+)"/g)) {
     const ref = m[1];
-    if (/^(https?:|mailto:|#)/.test(ref) || ref === "/") continue;
+    if (/^(https?:|mailto:|#)/.test(ref) || ref === "/" || SAFE_R2_PATH_RE.test(ref)) continue;
     const file = path.join(siteDir, ref.replace(/^\//, "").split(/[?#]/)[0]);
     if (!fs.existsSync(file)) errors.push(`index.html references missing ${ref}`);
   }
@@ -34,7 +44,9 @@ if (errors.length === 0) {
     if (typeof cfg.version !== "string") errors.push("downloads.json: version must be a string (empty to hide)");
     for (const key of ["macos", "windows"]) {
       const url = cfg[key] && cfg[key].url;
-      if (typeof url !== "string" || !url.startsWith("https://")) errors.push(`downloads.json: ${key}.url must be an https:// URL`);
+      if (!isValidDownloadUrl(url)) {
+        errors.push(`downloads.json: ${key}.url must be a same-origin /r/releases/... path or https:// URL`);
+      }
     }
   }
 
@@ -46,7 +58,7 @@ const bytes = fs.readdirSync(siteDir, { recursive: true })
   .map((f) => path.join(siteDir, f))
   .filter((f) => fs.statSync(f).isFile())
   .reduce((n, f) => n + fs.statSync(f).size, 0);
-if (bytes > 2 * 1024 * 1024) errors.push(`site/ is ${(bytes / 1048576).toFixed(2)} MB (limit 2 MB)`);
+if (bytes > 2 * 1024 * 1024) errors.push(`site/public is ${(bytes / 1048576).toFixed(2)} MB (limit 2 MB)`);
 
 if (errors.length) {
   for (const e of errors) console.error(`site check: ${e}`);

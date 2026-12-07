@@ -37,7 +37,10 @@ jobs:
           node-version: 20
 
       - name: Static checks
-        run: node scripts/site/check.mjs site
+        run: node scripts/site/check.mjs site/public
+
+      - name: R2 proxy unit tests
+        run: node --test site/test/r2-proxy.test.mjs
 
       - name: Decide whether to deploy
         id: gate
@@ -62,8 +65,9 @@ jobs:
 
       - name: Deploy to Cloudflare Pages
         if: steps.gate.outputs.deploy == 'true'
+        working-directory: site
         run: |
-          npx --yes wrangler@4 pages deploy site \
+          npx --yes wrangler@4 pages deploy public \
             --project-name="${CF_PAGES_PROJECT}" \
             --branch="${GITHUB_REF_NAME}" \
             --commit-hash="${GITHUB_SHA}" \
