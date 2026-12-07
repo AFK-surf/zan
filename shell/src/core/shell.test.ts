@@ -40,7 +40,11 @@ import {
   exactWebHostname,
   formatByteSize,
   hostSupportsBrowserData,
+  hostSupportsDownloadControls,
+  hostSupportsNativePages,
+  hostSupportsNavHistory,
   hostSupportsPagePrimitives,
+  hostSupportsPopupBlocker,
   hostSupportsTabMeta,
   hostSupportsWindowControls,
   isDirectOpenableBookmarkUrl,
@@ -52,12 +56,17 @@ import {
 } from "./primitives";
 import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
+  buildLiveWindowTabSlots,
+  claimColdStartSlotPool,
   computeMoveTabIndex,
   computeMoveTabIndexAfter,
   defaultPersistedData,
+  markWindowTabSlotsClosed,
   migrateLegacyNativeData,
   reconcileTabSpaceMap,
+  reconcileTabsWithRestorePool,
   resolveShellWindowId,
+  saveWindowTabSlots,
 } from "./store";
 import { clampDragGhostX, computeTabDropTarget } from "./tabDrag";
 import type { SpaceItem } from "./types";
@@ -1193,5 +1202,246 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(resolveNavigationInput("mailto:lin@example.com")).toBe("mailto:lin@example.com");
     expect(resolveNavigationInput("tel:+15550100")).toBe("tel:+15550100");
     expect(resolveNavigationInput("view-source:https://example.com")).toBe("view-source:https://example.com");
+  });
+
+  it("preserves same-URL tabs across Spaces and folders across incremental cold-start batches without hijacking runtime tabs (Wave 6-B)", () => {
+    const validSpaces = new Set(["work", "life", "lab"]);
+    const validFolders = new Set(["research", "docs"]);
+    const liveSlots = buildLiveWindowTabSlots([
+      { url: "https://github.com/org/repo", spaceId: "work", folderId: "research" },
+      { url: "https://github.com/org/repo", spaceId: "work", folderId: "docs" },
+      { url: "https://github.com/org/repo", spaceId: "life", folderId: "" },
+      { url: "chrome://newtab/", spaceId: "lab", folderId: "" },
+    ]);
+    expect(liveSlots).toEqual({
+      "https://github.com/org/repo": [
+        { spaceId: "work", folderId: "research" },
+        { spaceId: "work", folderId: "docs" },
+        { spaceId: "life" },
+      ],
+    });
+
+    // Cold-start incremental restore: batch 1 delivers tab 501, batch 2 delivers 502 & 503.
+    const pool = new Map(Object.entries(liveSlots).map(([k, v]) => [k, v.map((s) => ({ ...s }))]));
+    const batch1 = reconcileTabsWithRestorePool(
+      [{ id: 501, url: "https://github.com/org/repo" }],
+      {},
+      {},
+      pool,
+      {},
+      "lab",
+      validSpaces,
+      validFolders,
+      "work",
+    );
+    expect(batch1.spaces).toEqual({ 501: "work" });
+    expect(batch1.folders).toEqual({ 501: "research" });
+    expect(pool.get("https://github.com/org/repo")?.length).toBe(2);
+
+    const batch2 = reconcileTabsWithRestorePool(
+      [
+        { id: 501, url: "https://github.com/org/repo" },
+        { id: 502, url: "https://github.com/org/repo" },
+        { id: 503, url: "https://github.com/org/repo" },
+      ],
+      batch1.spaces,
+      batch1.folders,
+      pool,
+      {},
+      "lab",
+      validSpaces,
+      validFolders,
+      "work",
+    );
+    expect(batch2.spaces).toEqual({ 501: "work", 502: "work", 503: "life" });
+    expect(batch2.folders).toEqual({ 501: "research", 502: "docs", 503: "" });
+    expect(pool.size).toBe(0);
+
+    // After restore finishes (pool === null), opening a brand-new tab at the same URL in "lab" stays in "lab".
+    const runtime = reconcileTabsWithRestorePool(
+      [
+        { id: 501, url: "https://github.com/org/repo" },
+        { id: 502, url: "https://github.com/org/repo" },
+        { id: 503, url: "https://github.com/org/repo" },
+        { id: 504, url: "https://github.com/org/repo" },
+      ],
+      batch2.spaces,
+      batch2.folders,
+      null,
+      { "https://github.com/org/repo": { spaceId: "work", folderId: "research" } },
+      "lab",
+      validSpaces,
+      validFolders,
+      "work",
+    );
+    expect(runtime.spaces[504]).toBe("lab");
+    expect(runtime.folders[504]).toBe("");
+  });
+
+  it("claims cold-start window slots by URL overlap across SIGTERM/unclosed exits without stealing live windows", () => {
+    const bag = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => bag.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          bag.set(k, v);
+        },
+        removeItem: (k: string) => {
+          bag.delete(k);
+        },
+      },
+    };
+    try {
+      // Simulate two windows exiting via SIGTERM (closed stays false) with distinct URLs.
+      saveWindowTabSlots("win-old-1", { "https://x.example/": [{ spaceId: "life" }] }, false);
+      saveWindowTabSlots("win-old-2", { "https://y.example/": [{ spaceId: "lab" }] }, false);
+
+      // Live sibling window must NEVER be stolen even if URLs match.
+      const blocked = claimColdStartSlotPool("win-new-live", ["https://x.example/"], new Set(["win-old-1"]));
+      expect(blocked.size).toBe(0);
+
+      // Unrelated blank/new window (0 URL overlap) must NOT claim or delete saved records.
+      const unrelated = claimColdStartSlotPool("win-new-blank", ["https://z.example/"], new Set());
+      expect(unrelated.size).toBe(0);
+
+      // Multi-window restart with new windowIds disambiguates strictly by URL overlap (even with closed=false).
+      const pool1 = claimColdStartSlotPool("win-restart-1", ["https://x.example/"], new Set(["win-restart-2"]));
+      expect(pool1.get("https://x.example/")).toEqual([{ spaceId: "life" }]);
+
+      const pool2 = claimColdStartSlotPool("win-restart-2", ["https://y.example/"], new Set(["win-restart-1"]));
+      expect(pool2.get("https://y.example/")).toEqual([{ spaceId: "lab" }]);
+
+      // markWindowTabSlotsClosed preserves existing slots instead of wiping them on empty teardown snapshots.
+      saveWindowTabSlots("win-restart-1", { "https://x.example/": [{ spaceId: "life" }] }, false);
+      markWindowTabSlotsClosed("win-restart-1");
+      const afterClose = claimColdStartSlotPool("win-restart-3", ["https://x.example/"], new Set());
+      expect(afterClose.get("https://x.example/")).toEqual([{ spaceId: "life" }]);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+
+  it("maps dangerous, insecure, and paused/resumable download fields and gates nativePages by capability", async () => {
+    const dangerous = mapDownloadEntryToLibraryFile({
+      id: 7,
+      url: "https://downloads.example.com/setup.exe",
+      filename: "setup.exe",
+      path: "/tmp/setup.exe",
+      state: "in_progress",
+      receivedBytes: 1024,
+      totalBytes: 2048,
+      paused: false,
+      canResume: false,
+      isDangerous: true,
+      dangerType: "DANGEROUS_FILE",
+      canOpen: true,
+      startTimeMs: 1,
+    });
+    expect(dangerous.isDangerous).toBe(true);
+    expect(dangerous.canOpen).toBe(false);
+    expect(dangerous.stateLabel).toContain("Blocked");
+    expect(dangerous.dangerType).toBe("DANGEROUS_FILE");
+
+    const insecure = mapDownloadEntryToLibraryFile({
+      id: 9,
+      url: "http://downloads.example.com/report.zip",
+      filename: "report.zip",
+      path: "/tmp/report.zip",
+      state: "in_progress",
+      receivedBytes: 200,
+      totalBytes: 400,
+      paused: false,
+      canResume: false,
+      isDangerous: false,
+      isInsecure: true,
+      dangerType: "INSECURE_DOWNLOAD",
+      canOpen: true,
+      startTimeMs: 3,
+    });
+    expect(insecure.isDangerous).toBe(true);
+    expect(insecure.canOpen).toBe(false);
+    expect(insecure.stateLabel).toContain("Blocked");
+
+    const paused = mapDownloadEntryToLibraryFile({
+      id: 8,
+      url: "https://downloads.example.com/archive.zip",
+      filename: "archive.zip",
+      path: "/tmp/archive.zip",
+      state: "in_progress",
+      receivedBytes: 512,
+      totalBytes: 1024,
+      paused: true,
+      canResume: true,
+      isDangerous: false,
+      canOpen: false,
+      startTimeMs: 2,
+    });
+    expect(paused.paused).toBe(true);
+    expect(paused.canResume).toBe(true);
+    expect(paused.stateLabel).toBe("Paused");
+
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const rawHost: ZanAPI = {
+      protocol: 1,
+      connect: async () => ({
+        hostProtocol: 1,
+        chromiumVersion: "159.0.8154.59",
+        shellDir: "/shell",
+        capabilities: ["browserData", "downloadControls", "popupBlocker", "navHistory", "nativePages"],
+      }),
+      getSnapshot: async () => ({
+        revision: 1,
+        activeTabId: 1,
+        sidebar: { collapsed: false, width: 240, captionInset: { top: 0, left: 0 } },
+        tabs: [],
+      }),
+      invoke: async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "listBlockedPopups") return [{ id: 11, url: "https://popup.example" }] as T;
+        if (method === "listNavHistory") return { currentIndex: 1, entries: [{ index: 0, title: "Home", url: "https://example.com" }] } as T;
+        return true as T;
+      },
+      on: () => () => {},
+      activateTab: async () => true,
+      createTab: async () => true,
+      closeTab: async () => true,
+      moveTab: async () => true,
+      setTabPinned: async () => true,
+      toggleSplit: async () => true,
+      navigate: async () => true,
+      executeCommand: async () => true,
+      setSidebarCollapsed: async () => true,
+      reloadShell: async () => true,
+    };
+    const wrapped = wrapNativeZanBridge(rawHost);
+    const info = await wrapped.connect();
+    expect(hostSupportsDownloadControls(info, wrapped)).toBe(true);
+    expect(hostSupportsPopupBlocker(info, wrapped)).toBe(true);
+    expect(hostSupportsNavHistory(info, wrapped)).toBe(true);
+    expect(hostSupportsNativePages(info)).toBe(true);
+    expect(hostSupportsNativePages({ ...info, capabilities: ["browserData"] })).toBe(false);
+
+    await wrapped.pauseDownload!(8);
+    await wrapped.resumeDownload!(8);
+    expect(await wrapped.listBlockedPopups!(1)).toEqual([{ id: 11, url: "https://popup.example" }]);
+    await wrapped.allowBlockedPopup!(11, 1);
+    expect(await wrapped.listNavHistory!(1)).toEqual({
+      currentIndex: 1,
+      entries: [{ index: 0, title: "Home", url: "https://example.com" }],
+    });
+    await wrapped.goToNavIndex!(0, 1);
+    expect(calls.map((c) => c.method)).toEqual([
+      "pauseDownload",
+      "resumeDownload",
+      "listBlockedPopups",
+      "allowBlockedPopup",
+      "listNavHistory",
+      "goToNavIndex",
+    ]);
   });
 });

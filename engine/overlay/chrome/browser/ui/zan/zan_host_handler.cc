@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_host_handler.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,16 +36,19 @@
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/common/chrome_constants.h"
+#include "components/blocked_content/popup_blocker_tab_helper.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/version_info/version_info.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_ui.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
 #include "ui/base/page_transition_types.h"
 #include "url/gurl.h"
 
@@ -100,6 +104,9 @@ int ResolveAllowedCommand(const std::string& command) {
   if (command == "toggleDevTools") return IDC_DEV_TOOLS;
   if (command == "openExtensions") return IDC_MANAGE_EXTENSIONS;
   if (command == "openSettings") return IDC_OPTIONS;
+  if (command == "openDownloads") return IDC_SHOW_DOWNLOADS;
+  if (command == "openBookmarks") return IDC_SHOW_BOOKMARK_MANAGER;
+  if (command == "openHistory") return IDC_SHOW_HISTORY;
   if (command == "find") return IDC_FIND;
   return 0;
 }
@@ -181,6 +188,7 @@ ZanHostHandler::~ZanHostHandler() {
 }
 
 void ZanHostHandler::StopObserving() {
+  popup_blocker_observation_.Reset();
   extensions_.reset();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
@@ -191,6 +199,31 @@ void ZanHostHandler::StopObserving() {
   }
   peek_state_subscription_ = {};
   overlay_request_subscription_ = {};
+}
+
+void ZanHostHandler::UpdatePopupBlockerObservation() {
+  popup_blocker_observation_.Reset();
+  if (!observed_model_) {
+    return;
+  }
+  content::WebContents* active_wc = observed_model_->GetActiveWebContents();
+  if (!active_wc) {
+    return;
+  }
+  if (auto* helper =
+          blocked_content::PopupBlockerTabHelper::FromWebContents(active_wc);
+      helper && helper->manager()) {
+    popup_blocker_observation_.Observe(helper->manager());
+  }
+}
+
+void ZanHostHandler::BlockedUrlAdded(int32_t id, const GURL& url) {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnUrlListManagerDestroying(
+    blocked_content::UrlListManager* manager) {
+  popup_blocker_observation_.Reset();
 }
 
 void ZanHostHandler::SubscribeToNativeSurfaces() {
@@ -236,6 +269,7 @@ void ZanHostHandler::OnJavascriptAllowed() {
     observed_model_ = browser->GetTabStripModel();
     if (observed_model_) {
       observed_model_->AddObserver(this);
+      UpdatePopupBlockerObservation();
     }
     extensions_ = std::make_unique<ZanExtensionsBridge>(
         browser,
@@ -264,6 +298,10 @@ void ZanHostHandler::OnTabStripModelChanged(
     TabStripModel* tab_strip_model,
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
+  if (selection.active_tab_changed() ||
+      change.type() == TabStripModelChange::kReplaced) {
+    UpdatePopupBlockerObservation();
+  }
   PushSnapshot();
   if (extensions_ && selection.active_tab_changed()) {
     extensions_->NotifyActiveTabChanged();
@@ -531,7 +569,8 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     for (const char* cap :
          {"tabs", "split", "pin", "navigate", "omnibox", "commands", "sidebar",
           "reload", "profiles", "extensions", "tabMeta", "shortcuts",
-          "browserData", "pagePrimitives", "windowControls"}) {
+          "browserData", "downloadControls", "popupBlocker", "navHistory",
+          "nativePages", "pagePrimitives", "windowControls"}) {
       caps.Append(cap);
     }
     if (tag_->overlay()) {
@@ -1088,6 +1127,123 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
     }
     Resolve(request_id, base::Value(data_bridge_->CancelDownload(
                             profile, static_cast<uint32_t>(*id))));
+    return true;
+  }
+
+  if (method == "pauseDownload") {
+    auto id = params.FindInt("id");
+    if (!id || *id < 0) {
+      Reject(request_id, "invalid_download_id");
+      return true;
+    }
+    Resolve(request_id, base::Value(data_bridge_->PauseDownload(
+                            profile, static_cast<uint32_t>(*id))));
+    return true;
+  }
+
+  if (method == "resumeDownload") {
+    auto id = params.FindInt("id");
+    if (!id || *id < 0) {
+      Reject(request_id, "invalid_download_id");
+      return true;
+    }
+    Resolve(request_id, base::Value(data_bridge_->ResumeDownload(
+                            profile, static_cast<uint32_t>(*id))));
+    return true;
+  }
+
+  if (method == "listBlockedPopups") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    base::ListValue out;
+    if (auto* helper =
+            blocked_content::PopupBlockerTabHelper::FromWebContents(wc)) {
+      for (const auto& [popup_id, popup_url] :
+           helper->GetBlockedPopupRequests()) {
+        base::DictValue item;
+        item.Set("id", popup_id);
+        item.Set("url", popup_url.spec());
+        out.Append(std::move(item));
+      }
+    }
+    Resolve(request_id, base::Value(std::move(out)));
+    return true;
+  }
+
+  if (method == "allowBlockedPopup") {
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    auto popup_id = params.FindInt("popupId");
+    if (!wc || !popup_id) {
+      Reject(request_id, "invalid_popup_request");
+      return true;
+    }
+    auto* helper = blocked_content::PopupBlockerTabHelper::FromWebContents(wc);
+    if (!helper) {
+      Reject(request_id, "popup_helper_unavailable");
+      return true;
+    }
+    const auto requests = helper->GetBlockedPopupRequests();
+    if (!requests.contains(*popup_id)) {
+      Reject(request_id, "popup_not_found");
+      return true;
+    }
+    helper->ShowBlockedPopup(
+        *popup_id, ui::mojom::WindowOpenDisposition::kNewForegroundTab);
+    PushSnapshot();
+    Resolve(request_id, base::Value(true));
+    return true;
+  }
+
+  if (method == "listNavHistory") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    auto& nav = wc->GetController();
+    const int count = nav.GetEntryCount();
+    const int current = nav.GetCurrentEntryIndex();
+    const int start = std::max(0, current - 15);
+    const int end = std::min(count - 1, current + 15);
+    base::ListValue entries;
+    for (int i = start; i <= end; ++i) {
+      if (content::NavigationEntry* entry = nav.GetEntryAtIndex(i)) {
+        base::DictValue item;
+        item.Set("index", i);
+        item.Set("title", base::UTF16ToUTF8(entry->GetTitleForDisplay()));
+        item.Set("url", entry->GetVirtualURL().spec());
+        entries.Append(std::move(item));
+      }
+    }
+    base::DictValue out;
+    out.Set("currentIndex", current);
+    out.Set("entries", std::move(entries));
+    Resolve(request_id, base::Value(std::move(out)));
+    return true;
+  }
+
+  if (method == "goToNavIndex") {
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    auto index = params.FindInt("index");
+    if (!wc || !index) {
+      Reject(request_id, "invalid_nav_index");
+      return true;
+    }
+    auto& nav = wc->GetController();
+    if (*index < 0 || *index >= nav.GetEntryCount()) {
+      Reject(request_id, "nav_index_out_of_range");
+      return true;
+    }
+    nav.GoToIndex(*index);
+    Resolve(request_id, base::Value(true));
     return true;
   }
 

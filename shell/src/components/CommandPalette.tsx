@@ -78,6 +78,7 @@ export function CommandPalette({
           canPagePrimitives: shell.hasPagePrimitivesHost || !shell.isNativeHost,
           canBoosts: shell.hasScopedBoostHost || !shell.isNativeHost,
           canWindowControls: shell.hasWindowControlsHost,
+          canNativePages: shell.hasNativePagesHost,
           topToolbarVisible: shell.topToolbarVisible,
         },
         8,
@@ -103,6 +104,7 @@ export function CommandPalette({
       shell.hasPagePrimitivesHost,
       shell.hasScopedBoostHost,
       shell.hasWindowControlsHost,
+      shell.hasNativePagesHost,
       shell.topToolbarVisible,
     ],
   );

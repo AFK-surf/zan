@@ -2539,3 +2539,62 @@ input:focus-visible,
   background: var(--row-hover);
   color: var(--ink);
 }
+
+.zan-address-popup-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  flex-shrink: 0;
+}
+
+.zan-address-popup-pill:hover {
+  background: color-mix(in srgb, var(--warning) 24%, transparent);
+}
+
+.zan-library-card.is-dangerous {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--separator));
+  background: color-mix(in srgb, var(--danger-bg) 55%, var(--tab-active-bg));
+}
+
+.zan-danger-review-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--danger);
+  background: var(--danger-bg);
+  flex-shrink: 0;
+}
+
+.zan-danger-review-btn:hover {
+  background: color-mix(in srgb, var(--danger) 24%, transparent);
+}
+
+.zan-library-footer-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  margin-top: 4px;
+  border-radius: var(--sp-8);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  background: var(--row-hover);
+  flex-shrink: 0;
+}
+
+.zan-library-footer-link:hover {
+  color: var(--ink);
+  background: var(--wash-hover);
+}

@@ -1,10 +1,13 @@
 import type {
   ZanAllowedCommand,
+  ZanBlockedPopup,
   ZanCmdKIntent,
   ZanCmdKScope,
   ZanDownloadEntry,
   ZanExtensionAction,
   ZanHostInfo,
+  ZanNavHistoryEntry,
+  ZanNavHistoryResult,
   ZanOverlayRequest,
   ZanPeekState,
   ZanProfileInfo,
@@ -18,11 +21,14 @@ import type {
 
 export type {
   ZanAllowedCommand,
+  ZanBlockedPopup,
   ZanCmdKIntent,
   ZanCmdKScope,
   ZanDownloadEntry,
   ZanExtensionAction,
   ZanHostInfo,
+  ZanNavHistoryEntry,
+  ZanNavHistoryResult,
   ZanOverlayRequest,
   ZanPeekState,
   ZanProfileInfo,
@@ -112,6 +118,10 @@ export interface LibraryFile {
   id: string;
   nativeDownloadId?: number;
   canOpen?: boolean;
+  paused?: boolean;
+  canResume?: boolean;
+  isDangerous?: boolean;
+  dangerType?: string;
   filePath?: string;
   name: string;
   ext: string;
@@ -203,7 +213,14 @@ export type ActiveOverlay =
   | { kind: "folderSettings"; folderId: string; anchor: { x: number; y: number } }
   | { kind: "boosts"; host: string }
   | { kind: "shortcuts" }
-  | { kind: "extensions"; anchor: { x: number; y: number } };
+  | { kind: "extensions"; anchor: { x: number; y: number } }
+  | { kind: "blockedPopups" }
+  | { kind: "navHistory"; direction: "back" | "forward"; anchor: { x: number; y: number } };
+
+export interface TabSpaceSlot {
+  spaceId: string;
+  folderId?: string;
+}
 
 export interface PersistedShellData {
   schemaVersion?: number;

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { SiteBoost, ShellTab } from "../core/types";
+import { useEffect, useRef, useState } from "react";
+import type { SiteBoost, ShellTab, ZanBlockedPopup, ZanNavHistoryEntry } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import { isPeekableUrl } from "../core/peek";
 import { FOLDER_COLOR_PALETTE, shellUrlParts } from "../core/theme";
@@ -234,6 +234,21 @@ export function ShellOverlays({
         />
       )}
 
+      {/* Blocked Pop-ups Popover */}
+      {shell.overlay.kind === "blockedPopups" && (
+        <BlockedPopupsPopover shell={shell} onClose={close} />
+      )}
+
+      {/* Back / Forward Navigation History Menu */}
+      {shell.overlay.kind === "navHistory" && (
+        <NavHistoryPopover
+          shell={shell}
+          direction={shell.overlay.direction}
+          anchor={shell.overlay.anchor}
+          onClose={close}
+        />
+      )}
+
       {/* More Menu */}
       {shell.overlay.kind === "moreMenu" && (
         <>
@@ -312,6 +327,26 @@ export function ShellOverlays({
                   <ShellIcon name="terminal" size={15} />
                   <span className="zan-menu-item-label">Developer tools</span>
                 </button>
+                {shell.hasNativePagesHost && (
+                  <>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_downloads")}>
+                      <ShellIcon name="download" size={15} />
+                      <span className="zan-menu-item-label">Downloads</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘J" : "Ctrl+J"}</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_bookmarks")}>
+                      <ShellIcon name="bookmark" size={15} />
+                      <span className="zan-menu-item-label">Bookmarks manager</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⌥⌘B" : "Ctrl+Shift+O"}</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_history")}>
+                      <ShellIcon name="clock" size={15} />
+                      <span className="zan-menu-item-label">Full history</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⌘Y" : "Ctrl+H"}</span>
+                    </button>
+                    <div className="zan-menu-sep" />
+                  </>
+                )}
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_settings")}>
                   <ShellIcon name="settings" size={15} />
                   <span className="zan-menu-item-label">Settings</span>
@@ -798,6 +833,183 @@ function BoostsPopover({ shell, host, onClose }: { shell: ZanShellStore; host: s
             value={draft.fontScale}
             onChange={(e) => commit({ ...draft, fontScale: Number(e.target.value), enabled: true })}
           />
+        </div>
+      </div>
+    </>
+  );
+}
+
+function BlockedPopupsPopover({ shell, onClose }: { shell: ZanShellStore; onClose: () => void }) {
+  const [popups, setPopups] = useState<ZanBlockedPopup[] | null>(null);
+  const { listBlockedPopups } = shell;
+  const tabId = shell.activeTab?.id;
+
+  useEffect(() => {
+    let alive = true;
+    void listBlockedPopups(tabId).then((list) => {
+      if (alive) setPopups(list);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [listBlockedPopups, tabId]);
+
+  return (
+    <>
+      <div className="zan-overlay-backdrop" onMouseDown={onClose} />
+      <div
+        className="zan-glass-panel zan-popover-panel"
+        style={{ left: 8, top: 84, width: "min(292px, calc(100vw - 16px))" }}
+        role="dialog"
+        aria-label="Blocked pop-ups"
+      >
+        <div className="zan-glass-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600 }}>
+              <ShellIcon name="alert-triangle" size={14} />
+              Pop-ups blocked
+            </span>
+            <button type="button" className="zan-capsule-btn" aria-label="Close" onClick={onClose}>
+              <span className="zan-capsule-btn-face"><ShellIcon name="close" size={14} /></span>
+            </button>
+          </div>
+          {popups === null ? (
+            <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>Loading…</div>
+          ) : popups.length === 0 ? (
+            <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>No blocked pop-ups on this page.</div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 220, overflowY: "auto" }}>
+              {popups.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="zan-menu-item"
+                  title={p.url}
+                  onClick={() => {
+                    void shell.allowBlockedPopup(p.id, tabId).then(() => onClose());
+                  }}
+                >
+                  <ShellIcon name="external-link" size={14} />
+                  <span className="zan-menu-item-label" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {shellUrlParts(p.url).host || p.url}
+                  </span>
+                  <span style={{ fontSize: 11, color: "var(--accent-text)", fontWeight: 500, flexShrink: 0 }}>Allow</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function NavHistoryPopover({
+  shell,
+  direction,
+  anchor,
+  onClose,
+}: {
+  shell: ZanShellStore;
+  direction: "back" | "forward";
+  anchor: { x: number; y: number };
+  onClose: () => void;
+}) {
+  const [entries, setEntries] = useState<ZanNavHistoryEntry[] | null>(null);
+  const menuListRef = useRef<HTMLDivElement>(null);
+  const hasAutoFocusedRef = useRef(false);
+  const { listNavHistory } = shell;
+  const tabId = shell.activeTab?.id;
+
+  useEffect(() => {
+    let alive = true;
+    hasAutoFocusedRef.current = false;
+    void listNavHistory(tabId).then((res) => {
+      if (!alive) return;
+      if (!res) {
+        setEntries([]);
+        return;
+      }
+      const filtered =
+        direction === "back"
+          ? res.entries.filter((e) => e.index < res.currentIndex).reverse()
+          : res.entries.filter((e) => e.index > res.currentIndex);
+      setEntries(filtered);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [listNavHistory, tabId, direction]);
+
+  useEffect(() => {
+    if (hasAutoFocusedRef.current || !entries || entries.length === 0) return;
+    hasAutoFocusedRef.current = true;
+    const first = menuListRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]');
+    first?.focus();
+  }, [entries]);
+
+  const onMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(menuListRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') || []);
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  };
+
+  const pos = clampPosition(anchor.x, anchor.y, 260, 260);
+  return (
+    <>
+      <div className="zan-overlay-backdrop" onMouseDown={onClose} />
+      <div
+        className="zan-glass-panel zan-menu-panel"
+        style={{ ...pos, width: "min(260px, calc(100vw - 16px))" }}
+        role="menu"
+        aria-label={direction === "back" ? "Back history" : "Forward history"}
+        onKeyDown={onMenuKeyDown}
+      >
+        <div className="zan-glass-card">
+          <div ref={menuListRef} className="zan-menu-list" style={{ maxHeight: 280, overflowY: "auto" }}>
+            {entries === null ? (
+              <div style={{ padding: "8px 10px", fontSize: 12, color: "var(--ink-secondary)" }}>Loading…</div>
+            ) : entries.length === 0 ? (
+              <div style={{ padding: "8px 10px", fontSize: 12, color: "var(--ink-secondary)" }}>
+                {direction === "back" ? "No previous pages" : "No forward pages"}
+              </div>
+            ) : (
+              entries.map((e) => (
+                <button
+                  key={e.index}
+                  type="button"
+                  role="menuitem"
+                  className="zan-menu-item"
+                  title={e.url}
+                  onClick={() => {
+                    onClose();
+                    void shell.goToNavIndex(e.index, tabId);
+                  }}
+                >
+                  <SiteTile url={e.url} size={15} isNativeHost={shell.isNativeHost} />
+                  <span
+                    className="zan-menu-item-label"
+                    style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  >
+                    {e.title || shellUrlParts(e.url).host || e.url}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
         </div>
       </div>
     </>

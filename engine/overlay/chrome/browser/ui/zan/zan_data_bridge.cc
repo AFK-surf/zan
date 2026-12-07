@@ -18,6 +18,7 @@
 #include "components/bookmarks/browser/bookmark_node.h"
 #include "components/bookmarks/common/bookmark_metrics.h"
 #include "components/bookmarks/common/bookmark_pref_names.h"
+#include "components/download/public/common/download_danger_type.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/history/core/browser/history_types.h"
 #include "components/keyed_service/core/service_access_type.h"
@@ -118,9 +119,20 @@ base::DictValue SerializeDownloadItem(download::DownloadItem* item) {
   d.Set("state", DownloadStateToString(item->GetState()));
   d.Set("receivedBytes", static_cast<double>(item->GetReceivedBytes()));
   d.Set("totalBytes", static_cast<double>(item->GetTotalBytes()));
+  const bool is_dangerous = item->IsDangerous();
+  const bool is_insecure = item->IsInsecure();
   d.Set("paused", item->IsPaused());
+  d.Set("canResume", item->CanResume());
+  d.Set("isDangerous", is_dangerous || is_insecure);
+  d.Set("isInsecure", is_insecure);
+  d.Set("dangerType",
+        is_insecure && !is_dangerous
+            ? std::string("INSECURE_DOWNLOAD")
+            : std::string(download::GetDownloadDangerTypeString(
+                  item->GetDangerType())));
   d.Set("canOpen",
-        item->GetState() == download::DownloadItem::COMPLETE &&
+        !is_dangerous && !is_insecure &&
+            item->GetState() == download::DownloadItem::COMPLETE &&
             item->CanOpenDownload());
   d.Set("startTimeMs", item->GetStartTime().InMillisecondsFSinceUnixEpoch());
   return d;
@@ -398,6 +410,30 @@ bool ZanDataBridge::CancelDownload(Profile* profile, uint32_t id) {
     return false;
   }
   item->Cancel(/*user_cancel=*/true);
+  return true;
+}
+
+bool ZanDataBridge::PauseDownload(Profile* profile, uint32_t id) {
+  if (!profile || !profile->GetDownloadManager()) {
+    return false;
+  }
+  download::DownloadItem* item = profile->GetDownloadManager()->GetDownload(id);
+  if (!item || item->GetState() != download::DownloadItem::IN_PROGRESS) {
+    return false;
+  }
+  item->Pause();
+  return true;
+}
+
+bool ZanDataBridge::ResumeDownload(Profile* profile, uint32_t id) {
+  if (!profile || !profile->GetDownloadManager()) {
+    return false;
+  }
+  download::DownloadItem* item = profile->GetDownloadManager()->GetDownload(id);
+  if (!item || !item->CanResume()) {
+    return false;
+  }
+  item->Resume(/*user_resume=*/true);
   return true;
 }
 
