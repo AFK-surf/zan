@@ -1,0 +1,7 @@
+name = "zan-browser"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "public"
+
+[[r2_buckets]]
+binding = "ZAN_RELEASES"
+bucket_name = "zan-releases"
