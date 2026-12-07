@@ -8,8 +8,11 @@
 #include "base/callback_list.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/process/kill.h"
 #include "base/scoped_multi_source_observation.h"
+#include "base/time/time.h"
 #include "base/values.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
 
@@ -38,7 +41,8 @@ class ZanPeekWidget;
 // later Cmd+K / Cmd+L / Cmd+T opens instantly.
 //
 // Owned by the sidebar `ZanShellView` of the same browser window.
-class ZanOverlayWidget : public views::WidgetObserver {
+class ZanOverlayWidget : public views::WidgetObserver,
+                         public content::WebContentsObserver {
  public:
   // Receives `ZanOverlayRequest` dicts, or a none Value when the overlay hides.
   using RequestCallbackList =
@@ -87,12 +91,18 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetDestroying(views::Widget* widget) override;
 
+  // content::WebContentsObserver:
+  void PrimaryMainFrameRenderProcessGone(
+      base::TerminationStatus status) override;
+  void DidFinishNavigation(content::NavigationHandle* navigation_handle) override;
+
  private:
   views::Widget* GetBrowserWidget() const;
   void EnsureWidget(const base::DictValue& initial_request);
   void DestroyWidget();
   void DetachTagFromSurfaces();
   void SyncBounds();
+  void ApplyWindowCorners();
   void Dispatch(base::Value payload);
   void HideIfFocusMovedToBrowser();
 
@@ -106,6 +116,11 @@ class ZanOverlayWidget : public views::WidgetObserver {
   raw_ptr<views::WebView> web_view_ = nullptr;
   raw_ptr<views::Widget> browser_widget_ = nullptr;
   std::unique_ptr<views::Widget::PaintAsActiveLock> paint_as_active_lock_;
+
+  base::TimeTicks show_grace_until_;
+  base::TimeTicks last_show_time_;
+  std::string last_show_signature_;
+  bool unhealthy_ = false;
 
   RequestCallbackList request_callbacks_;
   std::optional<base::DictValue> pending_request_;

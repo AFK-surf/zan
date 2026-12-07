@@ -50,7 +50,6 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   void Resolve(int request_id, base::Value result);
   void Reject(int request_id, const std::string& message);
   void EmitEvent(const std::string& type, base::Value payload);
-  bool HandleBrowserShortcut(const std::string& action);
 
   base::DictValue BuildSnapshot();
   void PushSnapshot();
@@ -74,7 +73,6 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   base::CallbackListSubscription overlay_request_subscription_;
   std::unique_ptr<ZanExtensionsBridge> extensions_;
   std::unique_ptr<ZanDataBridge> data_bridge_;
-  uint64_t shortcut_token_ = 0;
   int64_t revision_ = 0;
   base::WeakPtrFactory<ZanHostHandler> weak_factory_{this};
 };

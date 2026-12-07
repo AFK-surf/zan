@@ -14,7 +14,7 @@ bool IsShellEnabled() {
 
 bool IsTopToolbarHiddenByDefault() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return IsShellEnabled() && cmd->HasSwitch(kZanHideToolbarSwitch);
+  return IsShellEnabled() && !cmd->HasSwitch(kZanShowToolbarSwitch);
 }
 
 base::FilePath GetShellDir() {

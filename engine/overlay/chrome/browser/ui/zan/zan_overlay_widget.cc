@@ -8,17 +8,24 @@
 #include "base/strings/escape.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/views/controls/webview/web_contents_set_background_color.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
 #include "url/gurl.h"
+
+#if BUILDFLAG(IS_WIN)
+#include <dwmapi.h>
+#include "ui/views/win/hwnd_util.h"
+#endif
 
 namespace zan {
 
@@ -28,6 +35,19 @@ namespace {
 // handing focus to a freshly opened Peek) before treating a deactivation as
 // "the user clicked back into the browser".
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
+// Grace window after Show() so Win32 HWND foreground handoff never dismisses
+// a freshly opened overlay.
+constexpr base::TimeDelta kShowActivationGrace = base::Milliseconds(300);
+// Deduplicates identical Show() calls arriving within the same keystroke.
+constexpr base::TimeDelta kDuplicateShowWindow = base::Milliseconds(150);
+
+std::string RequestSignature(const base::DictValue& request) {
+  const std::string* intent = request.FindString("intent");
+  const std::string* scope = request.FindString("scope");
+  const std::string* q = request.FindString("initialQuery");
+  return (intent ? *intent : "") + "|" + (scope ? *scope : "") + "|" +
+         (q ? *q : "");
+}
 
 void AppendQueryParam(std::string& url,
                       const char* key,
@@ -82,14 +102,43 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     return false;
   }
 
-  if (!widget_) {
-    EnsureWidget(request);
-    if (!widget_) {
+  // Fail-open if the overlay WebUI crashed or hit an error page: tear down
+  // any zombie widget and let the caller fall back to Chromium's native
+  // command (e.g. native Ctrl+T / Ctrl+L), while clearing `unhealthy_` so a
+  // later press can retry recreation cleanly.
+  if (unhealthy_) {
+    unhealthy_ = false;
+    DestroyWidget();
+    return false;
+  }
+  if (widget_) {
+    content::WebContents* wc = web_view_ ? web_view_->web_contents() : nullptr;
+    if (!wc || wc->IsCrashed()) {
+      DestroyWidget();
       return false;
     }
-  } else {
+  }
+
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const std::string sig = RequestSignature(request);
+  const bool duplicate_burst =
+      IsShowing() && sig == last_show_signature_ &&
+      (now - last_show_time_) < kDuplicateShowWindow;
+
+  if (!widget_) {
+    EnsureWidget(request);
+    content::WebContents* wc = web_view_ ? web_view_->web_contents() : nullptr;
+    if (!widget_ || !wc || wc->IsCrashed()) {
+      DestroyWidget();
+      return false;
+    }
+  } else if (!duplicate_burst) {
     Dispatch(base::Value(std::move(request)));
   }
+
+  last_show_time_ = now;
+  last_show_signature_ = sig;
+  show_grace_until_ = now + kShowActivationGrace;
 
   if (!paint_as_active_lock_) {
     // Keep the browser frame painted active while the overlay owns focus, as
@@ -167,6 +216,9 @@ void ZanOverlayWidget::EnsureWidget(const base::DictValue& initial_request) {
   params.name = "ZanOverlayWidget";
   params.parent = browser_widget->GetNativeView();
   params.context = browser_widget->GetNativeWindow();
+  // Provide initial screen bounds at creation time so mixed-DPI monitors on
+  // Windows create the HWND on the browser's monitor with the right scale.
+  params.bounds = browser_widget->GetClientAreaBoundsInScreen();
   params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
   params.activatable = views::Widget::InitParams::Activatable::kYes;
   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
@@ -188,6 +240,7 @@ void ZanOverlayWidget::EnsureWidget(const base::DictValue& initial_request) {
       this, peek_.get(), window_id_);
   views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
       wc, SK_ColorTRANSPARENT);
+  Observe(wc);
   web_view->LoadInitialURL(url);
   web_view_ = widget_->SetContentsView(std::move(web_view));
 
@@ -199,6 +252,7 @@ void ZanOverlayWidget::EnsureWidget(const base::DictValue& initial_request) {
 }
 
 void ZanOverlayWidget::DestroyWidget() {
+  Observe(nullptr);
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
   paint_as_active_lock_.reset();
@@ -223,6 +277,26 @@ void ZanOverlayWidget::SyncBounds() {
   // Cover the whole client area; the overlay page draws its own dimmed
   // backdrop (click-to-dismiss) and centers the 640px palette with CSS.
   widget_->SetBounds(browser_widget->GetClientAreaBoundsInScreen());
+  ApplyWindowCorners();
+}
+
+void ZanOverlayWidget::ApplyWindowCorners() {
+#if BUILDFLAG(IS_WIN)
+  views::Widget* browser_widget = GetBrowserWidget();
+  if (!widget_ || !browser_widget) {
+    return;
+  }
+  HWND hwnd = views::HWNDForWidget(widget_.get());
+  if (!hwnd) {
+    return;
+  }
+  const bool square =
+      browser_widget->IsMaximized() || browser_widget->IsFullscreen();
+  const DWM_WINDOW_CORNER_PREFERENCE pref =
+      square ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
+  DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref,
+                        sizeof(pref));
+#endif
 }
 
 void ZanOverlayWidget::Dispatch(base::Value payload) {
@@ -241,6 +315,17 @@ void ZanOverlayWidget::Dispatch(base::Value payload) {
 
 void ZanOverlayWidget::HideIfFocusMovedToBrowser() {
   if (!IsShowing() || widget_->IsActive()) {
+    return;
+  }
+  const base::TimeTicks now = base::TimeTicks::Now();
+  if (now < show_grace_until_) {
+    // Re-check right after the grace window expires so a legitimate click back
+    // into the browser during Show() handoff is never silently dropped.
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&ZanOverlayWidget::HideIfFocusMovedToBrowser,
+                       weak_factory_.GetWeakPtr()),
+        (show_grace_until_ - now) + base::Milliseconds(16));
     return;
   }
   views::Widget* browser_widget = GetBrowserWidget();
@@ -262,7 +347,12 @@ void ZanOverlayWidget::OnWidgetBoundsChanged(views::Widget* widget,
 
 void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
                                                  bool active) {
-  if (widget != widget_.get() || active) {
+  if (!IsShowing()) {
+    return;
+  }
+  const bool overlay_deactivated = (widget == widget_.get() && !active);
+  const bool browser_activated = (widget == browser_widget_ && active);
+  if (!overlay_deactivated && !browser_activated) {
     return;
   }
   // Never hide re-entrantly from inside the activation notification; the
@@ -284,12 +374,34 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == widget_.get()) {
     // Closed natively (e.g. by the OS). Keep the Widget object (client-owned)
     // but stop observing it; the next Show() recreates everything.
+    Observe(nullptr);
     widget_observations_.RemoveObservation(widget);
     DetachTagFromSurfaces();
     web_view_ = nullptr;
     paint_as_active_lock_.reset();
     base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
         FROM_HERE, std::move(widget_));
+  }
+}
+
+void ZanOverlayWidget::PrimaryMainFrameRenderProcessGone(
+    base::TerminationStatus status) {
+  // Never leave a full-window transparent overlay trapping input/Esc if its
+  // renderer crashes; tear down immediately and fail open on the next trigger.
+  unhealthy_ = true;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&ZanOverlayWidget::DestroyWidget,
+                                weak_factory_.GetWeakPtr()));
+}
+
+void ZanOverlayWidget::DidFinishNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (navigation_handle && navigation_handle->IsInPrimaryMainFrame() &&
+      navigation_handle->IsErrorPage()) {
+    unhealthy_ = true;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&ZanOverlayWidget::DestroyWidget,
+                                  weak_factory_.GetWeakPtr()));
   }
 }
 

@@ -43,6 +43,7 @@
 #include "ui/views/bubble/bubble_dialog_delegate_view.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/window/non_client_view.h"
 #include "url/gurl.h"
 
 namespace zan {
@@ -141,6 +142,9 @@ bool SetTopToolbarVisible(BrowserWindowInterface* browser, bool visible) {
     toolbar->InvalidateLayout();
   }
   bv->InvalidateLayout();
+  if (views::NonClientView* ncv = bv->GetWidget()->non_client_view()) {
+    ncv->InvalidateLayout();
+  }
   bv->GetWidget()->LayoutRootViewIfNecessary();
   return true;
 }

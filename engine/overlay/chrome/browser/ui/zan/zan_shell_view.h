@@ -1,14 +1,28 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_SHELL_VIEW_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHELL_VIEW_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/memory/raw_ptr.h"
+#include "base/process/kill.h"
+#include "content/public/browser/keyboard_event_processing_result.h"
+#include "third_party/blink/public/mojom/page/draggable_region.mojom-forward.h"
+#include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/controls/webview/webview.h"
 
 class BrowserWindowInterface;
+
+namespace gfx {
+class Point;
+}
+
+namespace input {
+struct NativeWebKeyboardEvent;
+}
 
 namespace tabs {
 class VerticalTabStripStateController;
@@ -51,13 +65,38 @@ class ZanShellView : public views::WebView {
     return leading_caption_inset_ > 0 ? top_caption_inset_ : 0;
   }
 
+  // Returns true if `point_in_shell_view` (in this view's DIP coordinates)
+  // falls inside an `app-region: drag` region reported by the sidebar page.
+  bool IsPointInDraggableRegion(const gfx::Point& point_in_shell_view) const;
+
+  // content::WebContentsDelegate:
+  void DraggableRegionsChanged(
+      const std::vector<blink::mojom::DraggableRegionPtr>& regions,
+      content::WebContents* contents) override;
+  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
+      content::WebContents* source,
+      const input::NativeWebKeyboardEvent& event) override;
+
+ protected:
+  // content::WebContentsObserver:
+  void PrimaryPageChanged(content::Page& page) override;
+  void RenderFrameDeleted(content::RenderFrameHost* render_frame_host) override;
+  void PrimaryMainFrameRenderProcessGone(
+      base::TerminationStatus status) override;
+  void DidFinishNavigation(
+      content::NavigationHandle* navigation_handle) override;
+
  private:
   void SyncInsetsToTag();
+  bool HandleBrowserShortcut(const std::string& action);
 
   raw_ptr<BrowserWindowInterface> browser_;
+  raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
   const std::string window_id_;
+  uint64_t shortcut_token_ = 0;
+  SkRegion draggable_region_;
 
   // `overlay_` holds a raw pointer to `peek_`, so it is declared (and thus
   // destroyed) after it.
