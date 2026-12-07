@@ -53,11 +53,13 @@ import {
 import type { ZanAPI, ZanExtensionAction } from "../../host-api";
 import {
   computeMoveTabIndex,
+  computeMoveTabIndexAfter,
   defaultPersistedData,
   migrateLegacyNativeData,
   reconcileTabSpaceMap,
   resolveShellWindowId,
 } from "./store";
+import { clampDragGhostX, computeTabDropTarget } from "./tabDrag";
 import type { SpaceItem } from "./types";
 
 describe("Farview Shell 3 theme & contrast invariants", () => {
@@ -1099,5 +1101,70 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(malformed?.detail).toBe("Incremental · 899 KB · Quit & reopen");
 
     expect(formatUpdateNotice({ state: "manifest_expired" })?.tone).toBe("warn");
+  });
+
+  it("computes midpoint before/after tab drop targets and end-of-list indices accurately", () => {
+    const baseInput = {
+      sidebarRect: { left: 0, right: 240 },
+      favoritesRect: { top: 80, bottom: 132 },
+      folders: [{ folderId: "research", top: 140, bottom: 172 }],
+      rows: [
+        { tabId: 10, container: "pinned" as const, top: 180, bottom: 212 },
+        { tabId: 11, container: "pinned" as const, top: 214, bottom: 246 },
+        { tabId: 20, container: "today" as const, top: 290, bottom: 322 },
+        { tabId: 21, container: "today" as const, top: 324, bottom: 356 },
+        { tabId: 22, container: "today" as const, top: 358, bottom: 390 },
+      ],
+      dividerRect: { top: 254, bottom: 282 },
+    };
+
+    // Dragging tab 20 onto top half of tab 21 inserts before tab 21
+    expect(computeTabDropTarget({ ...baseInput, clientX: 120, clientY: 332, heldTabId: 20 })).toEqual({
+      kind: "today",
+      beforeTabId: 21,
+      indicatorTabId: 21,
+      indicatorEdge: "before",
+    });
+
+    // Dragging tab 20 onto bottom half of tab 21 moves it after tab 21 (before tab 22)
+    expect(computeTabDropTarget({ ...baseInput, clientX: 120, clientY: 350, heldTabId: 20 })).toEqual({
+      kind: "today",
+      beforeTabId: 22,
+      indicatorTabId: 21,
+      indicatorEdge: "after",
+    });
+
+    // Dragging tab 20 onto bottom half of last tab 22 appends after tab 22
+    expect(computeTabDropTarget({ ...baseInput, clientX: 120, clientY: 382, heldTabId: 20 })).toEqual({
+      kind: "today",
+      afterTabId: 22,
+      indicatorTabId: 22,
+      indicatorEdge: "after",
+    });
+
+    // Dropping in blank space below Today tabs also appends after last Today tab
+    expect(computeTabDropTarget({ ...baseInput, clientX: 120, clientY: 500, heldTabId: 20 })).toEqual({
+      kind: "today",
+      afterTabId: 22,
+      indicatorTabId: 22,
+      indicatorEdge: "after",
+    });
+
+    // Hovering held tab's own empty slot is a clean no-op
+    expect(computeTabDropTarget({ ...baseInput, clientX: 120, clientY: 305, heldTabId: 20 })).toBeNull();
+
+    // Dragging far outside sidebar cancels drop target
+    expect(computeTabDropTarget({ ...baseInput, clientX: 320, clientY: 350, heldTabId: 20 })).toBeNull();
+
+    // Verify move index math for afterTabId (both forward and backward moves)
+    expect(computeMoveTabIndex(0, 2)).toBe(1);
+    expect(computeMoveTabIndexAfter(0, 2)).toBe(2);
+    expect(computeMoveTabIndexAfter(2, 0)).toBe(1);
+    expect(computeMoveTabIndexAfter(1, 0)).toBe(1);
+
+    // Ghost X damping stays within +/-18px
+    expect(clampDragGhostX(200)).toBe(18);
+    expect(clampDragGhostX(-200)).toBe(-18);
+    expect(clampDragGhostX(20)).toBe(5);
   });
 });

@@ -4,6 +4,7 @@ import type { ZanShellStore } from "../core/store";
 import { isPeekableUrl } from "../core/peek";
 import { isBlankOrNewTabUrl, shellUrlParts } from "../core/theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "../core/spaceDots";
+import { clampDragGhostX, computeTabDropTarget, type TabDropTarget } from "../core/tabDrag";
 import { ShellIcon, SiteTile } from "./Icons";
 import { CreateSpaceView, LibraryView } from "./SidebarModes";
 import { ExtensionsStrip } from "./Extensions";
@@ -16,15 +17,11 @@ interface SidebarProps {
   onHoverTab?: (tab: ShellTab | null, anchorY: number) => void;
 }
 
-type DropTarget =
-  | { kind: "favorites" }
-  | { kind: "folder"; folderId: string }
-  | { kind: "pinned"; beforeTabId?: number }
-  | { kind: "today"; beforeTabId?: number }
-  | null;
+type DropTarget = TabDropTarget;
 
 interface PointerDragState {
   tab: ShellTab;
+  pointerId: number;
   startX: number;
   startY: number;
   curX: number;
@@ -47,8 +44,11 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   const [closingStage, setClosingStage] = useState<Record<number, "fade" | "collapse">>({});
 
   const dragRef = useRef<PointerDragState | null>(null);
+  const dragCaptureElRef = useRef<HTMLElement | null>(null);
   const dropRef = useRef<DropTarget>(null);
   const sidebarRef = useRef<HTMLElement>(null);
+  const scrollAreaRef = useRef<HTMLDivElement>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const suppressClickRef = useRef<boolean>(false);
   const pointerDownRef = useRef<boolean>(false);
@@ -124,63 +124,70 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     [closingStage, shell],
   );
 
+  const releaseDragCapture = useCallback((pointerId?: number) => {
+    const el = dragCaptureElRef.current;
+    dragCaptureElRef.current = null;
+    if (el && pointerId !== undefined) {
+      try {
+        if (typeof el.hasPointerCapture !== "function" || el.hasPointerCapture(pointerId)) {
+          el.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Element may already be detached or capture already released.
+      }
+    }
+    if (autoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+    if (typeof document !== "undefined") {
+      document.body.style.cursor = "";
+    }
+  }, []);
+
   // Hit-test pointer position against sidebar drop zones
   const computeDropTarget = useCallback((clientX: number, clientY: number, heldTabId: number): DropTarget => {
     const sb = sidebarRef.current;
     if (!sb) return null;
     const sbRect = sb.getBoundingClientRect();
-    if (clientX < sbRect.left - 40 || clientX > sbRect.right + 40) return null;
-
     const favEl = sb.querySelector<HTMLElement>("[data-drop-favorites]");
-    if (favEl) {
-      const r = favEl.getBoundingClientRect();
-      if (clientY >= r.top - 4 && clientY <= r.bottom + 4) {
-        return { kind: "favorites" };
-      }
-    }
-
-    const folderEls = sb.querySelectorAll<HTMLElement>("[data-drop-folder]");
-    for (const el of folderEls) {
+    const favRect = favEl ? favEl.getBoundingClientRect() : null;
+    const folders = Array.from(sb.querySelectorAll<HTMLElement>("[data-drop-folder]")).map((el) => {
       const r = el.getBoundingClientRect();
-      if (clientY >= r.top && clientY <= r.bottom) {
-        return { kind: "folder", folderId: el.dataset.dropFolder || "" };
-      }
-    }
-
-    const rowEls = sb.querySelectorAll<HTMLElement>("[data-drop-tab]");
-    for (const el of rowEls) {
-      const tid = Number(el.dataset.dropTab);
-      if (tid === heldTabId) continue;
+      return { folderId: el.dataset.dropFolder || "", top: r.top, bottom: r.bottom };
+    });
+    const rows = Array.from(sb.querySelectorAll<HTMLElement>("[data-drop-tab]")).map((el) => {
       const r = el.getBoundingClientRect();
-      if (clientY >= r.top - 2 && clientY <= r.bottom + 2) {
-        const container = el.dataset.dropContainer;
-        const folderId = el.dataset.dropFolderId || "";
-        if (container === "folder" && folderId) {
-          return { kind: "folder", folderId };
-        }
-        if (container === "pinned") {
-          return { kind: "pinned", beforeTabId: tid };
-        }
-        return { kind: "today", beforeTabId: tid };
-      }
-    }
-
+      const rawContainer = el.dataset.dropContainer;
+      const container: "folder" | "pinned" | "today" =
+        rawContainer === "folder" || rawContainer === "pinned" ? rawContainer : "today";
+      return {
+        tabId: Number(el.dataset.dropTab),
+        container,
+        folderId: el.dataset.dropFolderId || undefined,
+        top: r.top,
+        bottom: r.bottom,
+      };
+    });
     const divEl = sb.querySelector<HTMLElement>("[data-drop-divider]");
-    if (divEl) {
-      const r = divEl.getBoundingClientRect();
-      if (clientY >= r.top - 4 && clientY <= r.bottom + 4) {
-        return clientY < r.top + r.height / 2 ? { kind: "pinned" } : { kind: "today" };
-      }
-      if (clientY > r.bottom) {
-        return { kind: "today" };
-      }
-    }
-    return null;
+    const dividerRect = divEl ? divEl.getBoundingClientRect() : null;
+
+    return computeTabDropTarget({
+      clientX,
+      clientY,
+      heldTabId,
+      sidebarRect: { left: sbRect.left, right: sbRect.right },
+      favoritesRect: favRect ? { top: favRect.top, bottom: favRect.bottom } : null,
+      folders,
+      rows,
+      dividerRect: dividerRect ? { top: dividerRect.top, bottom: dividerRect.bottom } : null,
+    });
   }, []);
 
   // Cancel drag with smooth 100ms ease-home
   const cancelDragHome = useCallback(() => {
     const cur = dragRef.current;
+    releaseDragCapture(cur?.pointerId);
     if (!cur || !cur.active) {
       dragRef.current = null;
       dropRef.current = null;
@@ -210,13 +217,38 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       dragRef.current = null;
       setDrag(null);
     }, 110);
-  }, []);
+  }, [releaseDragCapture]);
 
   // Global pointer listeners while dragging a tab
   useEffect(() => {
+    const stepAutoScroll = () => {
+      autoScrollRafRef.current = null;
+      const cur = dragRef.current;
+      const scrollEl = scrollAreaRef.current;
+      if (!cur || !cur.active || cur.returning || !scrollEl) return;
+      const r = scrollEl.getBoundingClientRect();
+      const edge = 28;
+      let delta = 0;
+      if (cur.curY < r.top + edge && scrollEl.scrollTop > 0) {
+        delta = -Math.max(2, Math.round(((r.top + edge - cur.curY) / edge) * 9));
+      } else if (
+        cur.curY > r.bottom - edge &&
+        scrollEl.scrollTop + scrollEl.clientHeight < scrollEl.scrollHeight
+      ) {
+        delta = Math.max(2, Math.round(((cur.curY - (r.bottom - edge)) / edge) * 9));
+      }
+      if (delta !== 0) {
+        scrollEl.scrollTop += delta;
+        const target = computeDropTarget(cur.curX, cur.curY, cur.tab.id);
+        dropRef.current = target;
+        setDropTarget(target);
+        autoScrollRafRef.current = window.requestAnimationFrame(stepAutoScroll);
+      }
+    };
+
     const onMove = (e: PointerEvent) => {
       const cur = dragRef.current;
-      if (!cur || cur.returning) return;
+      if (!cur || cur.returning || e.pointerId !== cur.pointerId) return;
       const dx = e.clientX - cur.startX;
       const dy = e.clientY - cur.startY;
       let active = cur.active;
@@ -224,6 +256,17 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         active = true;
         suppressClickRef.current = true;
         scheduleHoverPreview(null, 0);
+        const cap = dragCaptureElRef.current;
+        if (cap) {
+          try {
+            cap.setPointerCapture(cur.pointerId);
+          } catch {
+            // ignore if pointer capture is unavailable
+          }
+        }
+        if (typeof document !== "undefined") {
+          document.body.style.cursor = "grabbing";
+        }
       }
       const next: PointerDragState = { ...cur, curX: e.clientX, curY: e.clientY, active };
       dragRef.current = next;
@@ -232,12 +275,20 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         const target = computeDropTarget(e.clientX, e.clientY, cur.tab.id);
         dropRef.current = target;
         setDropTarget(target);
+        if (autoScrollRafRef.current === null && scrollAreaRef.current) {
+          const r = scrollAreaRef.current.getBoundingClientRect();
+          if (e.clientY < r.top + 28 || e.clientY > r.bottom - 28) {
+            autoScrollRafRef.current = window.requestAnimationFrame(stepAutoScroll);
+          }
+        }
       }
     };
 
-    const onUp = () => {
-      pointerDownRef.current = false;
+    const onUp = (e: PointerEvent) => {
       const cur = dragRef.current;
+      if (cur && e.pointerId !== cur.pointerId) return;
+      pointerDownRef.current = false;
+      releaseDragCapture(cur?.pointerId);
       if (!cur || cur.returning) {
         if (suppressClickRef.current) {
           window.setTimeout(() => {
@@ -278,12 +329,13 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     window.addEventListener("pointercancel", onUp);
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
+      releaseDragCapture(dragRef.current?.pointerId);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [computeDropTarget, cancelDragHome, scheduleHoverPreview, shell]);
+  }, [computeDropTarget, cancelDragHome, releaseDragCapture, scheduleHoverPreview, shell]);
 
   const startTabPointerDown = (tab: ShellTab) => (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 1) {
@@ -295,9 +347,11 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest("button")) return;
     pointerDownRef.current = true;
+    dragCaptureElRef.current = e.currentTarget;
     const rect = e.currentTarget.getBoundingClientRect();
     dragRef.current = {
       tab,
+      pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       curX: e.clientX,
@@ -570,7 +624,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           )}
 
           {/* 2c. Scrollable Folders, Pinned Tabs, Today Divider & Today Tabs */}
-          <div className="zan-tab-scroll" role="list" aria-label="Tabs">
+          <div ref={scrollAreaRef} className="zan-tab-scroll" role="list" aria-label="Tabs">
             {/* Folders */}
             {spaceFolders.map((folder: FolderItem) => {
               const children = spaceTabs.filter((t) => !t.favoriteId && t.folderId === folder.id);
@@ -622,6 +676,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                           closingPhase={closingStage[tab.id]}
                           isHeld={Boolean(drag?.active && drag.tab.id === tab.id)}
                           isDropBefore={false}
+                          isDropAfter={false}
                           suppressClickRef={suppressClickRef}
                           onPointerDown={startTabPointerDown(tab)}
                           onClosePointer={() => closeTabAnimated(tab.id)}
@@ -644,7 +699,16 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 container="pinned"
                 closingPhase={closingStage[tab.id]}
                 isHeld={Boolean(drag?.active && drag.tab.id === tab.id)}
-                isDropBefore={dropTarget?.kind === "pinned" && dropTarget.beforeTabId === tab.id}
+                isDropBefore={
+                  dropTarget?.kind === "pinned" &&
+                  dropTarget.indicatorTabId === tab.id &&
+                  dropTarget.indicatorEdge === "before"
+                }
+                isDropAfter={
+                  dropTarget?.kind === "pinned" &&
+                  dropTarget.indicatorTabId === tab.id &&
+                  dropTarget.indicatorEdge === "after"
+                }
                 suppressClickRef={suppressClickRef}
                 onPointerDown={startTabPointerDown(tab)}
                 onClosePointer={() => closeTabAnimated(tab.id)}
@@ -660,7 +724,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               onMouseEnter={() => setDividerHovered(true)}
               onMouseLeave={() => setDividerHovered(false)}
             >
-              {dropTarget?.kind === "pinned" && dropTarget.beforeTabId === undefined && (
+              {dropTarget?.kind === "pinned" && dropTarget.indicatorTabId === undefined && (
                 <span className="zan-drop-line is-top" />
               )}
               <span className="zan-today-label">Today</span>
@@ -701,7 +765,16 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 container="today"
                 closingPhase={closingStage[tab.id]}
                 isHeld={Boolean(drag?.active && drag.tab.id === tab.id)}
-                isDropBefore={dropTarget?.kind === "today" && dropTarget.beforeTabId === tab.id}
+                isDropBefore={
+                  dropTarget?.kind === "today" &&
+                  dropTarget.indicatorTabId === tab.id &&
+                  dropTarget.indicatorEdge === "before"
+                }
+                isDropAfter={
+                  dropTarget?.kind === "today" &&
+                  dropTarget.indicatorTabId === tab.id &&
+                  dropTarget.indicatorEdge === "after"
+                }
                 suppressClickRef={suppressClickRef}
                 onPointerDown={startTabPointerDown(tab)}
                 onClosePointer={() => closeTabAnimated(tab.id)}
@@ -709,6 +782,9 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 onLeave={() => scheduleHoverPreview(null, 0)}
               />
             ))}
+
+            {/* Blank area below Today tabs acts as native OS window drag handle */}
+            <div className="zan-sidebar-drag-spacer" aria-hidden="true" />
           </div>
 
           {/* 2d. Mini Media Player */}
@@ -884,7 +960,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
             left: drag.originLeft,
             top: drag.originTop,
             width: drag.originWidth,
-            transform: `translate3d(0, ${drag.curY - drag.startY}px, 0) scale(${drag.returning ? 1 : 1.02})`,
+            transform: `translate3d(${drag.returning ? 0 : clampDragGhostX(drag.curX - drag.startX)}px, ${drag.curY - drag.startY}px, 0)`,
           }}
         >
           <SiteTile url={drag.tab.url} size={16} isNativeHost={shell.isNativeHost} />
@@ -906,6 +982,7 @@ interface TabRowProps {
   closingPhase?: "fade" | "collapse";
   isHeld: boolean;
   isDropBefore: boolean;
+  isDropAfter: boolean;
   suppressClickRef: React.MutableRefObject<boolean>;
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void;
   onClosePointer: () => void;
@@ -922,6 +999,7 @@ function TabRow({
   closingPhase,
   isHeld,
   isDropBefore,
+  isDropAfter,
   suppressClickRef,
   onPointerDown,
   onClosePointer,
@@ -945,6 +1023,7 @@ function TabRow({
         <div
           role="listitem"
           tabIndex={0}
+          draggable={false}
           data-drop-tab={tab.id}
           data-drop-container={container}
           data-drop-folder-id={folderId || ""}
@@ -999,6 +1078,7 @@ function TabRow({
           }}
         >
           {isDropBefore && <span className="zan-drop-line is-top" />}
+          {isDropAfter && <span className="zan-drop-line is-bottom" />}
 
           {tab.splitId && <span className="zan-split-pill" title="In split view" />}
 

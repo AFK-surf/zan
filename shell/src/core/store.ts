@@ -118,6 +118,10 @@ export function computeMoveTabIndex(fromIndex: number, beforeIndex: number): num
   return fromIndex < beforeIndex ? beforeIndex - 1 : beforeIndex;
 }
 
+export function computeMoveTabIndexAfter(fromIndex: number, afterIndex: number): number {
+  return fromIndex < afterIndex ? afterIndex : afterIndex + 1;
+}
+
 export function reconcileTabSpaceMap(
   rawTabs: ReadonlyArray<{ id: number; url: string }>,
   prevMap: Record<number, string>,
@@ -1582,7 +1586,12 @@ export function useZanShell() {
   const moveTabToContainer = useCallback(
     async (
       tabId: number,
-      target: { kind: "favorites" | "folder" | "pinned" | "today"; folderId?: string; beforeTabId?: number },
+      target: {
+        kind: "favorites" | "folder" | "pinned" | "today";
+        folderId?: string;
+        beforeTabId?: number;
+        afterTabId?: number;
+      },
     ) => {
       const tab = tabs.find((t) => t.id === tabId);
       if (!tab) return;
@@ -1628,6 +1637,14 @@ export function useZanShell() {
         const destTab = tabs.find((t) => t.id === target.beforeTabId);
         if (destTab) {
           const toIndex = computeMoveTabIndex(tab.index, destTab.index);
+          if (toIndex !== tab.index) {
+            await bridge.moveTab(tabId, toIndex);
+          }
+        }
+      } else if (target.afterTabId !== undefined && target.afterTabId !== tabId) {
+        const destTab = tabs.find((t) => t.id === target.afterTabId);
+        if (destTab) {
+          const toIndex = computeMoveTabIndexAfter(tab.index, destTab.index);
           if (toIndex !== tab.index) {
             await bridge.moveTab(tabId, toIndex);
           }
