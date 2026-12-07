@@ -49,6 +49,11 @@ export interface CommandActionContext {
   isNativeHost: boolean;
   /** Host advertises the "peek" capability (native ZanPeekWidget or MockZanBridge). */
   canPeek?: boolean;
+  canTabMeta?: boolean;
+  canPagePrimitives?: boolean;
+  canBoosts?: boolean;
+  canWindowControls?: boolean;
+  topToolbarVisible?: boolean;
 }
 
 function mod(isMac: boolean, key: string): string {
@@ -154,6 +159,11 @@ interface ActionSpec {
 export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const { isMac, activeTab, spaces, activeSpaceId, tabs, closedCount, sidebarCollapsed, bookmarksBarVisible, dark, isNativeHost } = ctx;
   const canPeek = ctx.canPeek ?? !isNativeHost;
+  const canTabMeta = ctx.canTabMeta ?? !isNativeHost;
+  const canPagePrimitives = ctx.canPagePrimitives ?? !isNativeHost;
+  const canBoosts = ctx.canBoosts ?? !isNativeHost;
+  const canWindowControls = ctx.canWindowControls ?? false;
+  const topToolbarVisible = ctx.topToolbarVisible ?? true;
   const activeSpace = spaces.find((s) => s.id === activeSpaceId);
   const spaceName = activeSpace?.name || "Space";
   const todayClearable = tabs.filter((t) => t.spaceId === activeSpaceId && !t.pinned && !t.favoriteId && !t.folderId && !t.active).length;
@@ -174,10 +184,28 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
     { id: "new_folder", title: "New tab folder", subtitle: `Create folder in ${spaceName}`, shortcut: "", icon: "folder", keywords: "new folder group organize" },
     { id: "library", title: "Library", subtitle: "Media, Downloads, Spaces, Boosts and Archived Tabs", shortcut: "", icon: "layout-grid", keywords: "library downloads media boosts archived closed" },
     { id: "today_clear", title: "Sweep Today tabs", subtitle: todayClearable > 0 ? `Close ${todayClearable} inactive tabs in ${spaceName}` : `Close Today tabs in ${spaceName}`, shortcut: "", icon: "archive", keywords: "sweep clear archive today tabs" },
-    ...(!isNativeHost
+    ...(canBoosts
       ? [
           { id: "toggle_boosts", title: "Customize site style (Boost)", subtitle: "Change colors, fonts and CSS for this site", shortcut: shiftMod(isMac, "E"), icon: "sparkles", keywords: "boost style theme font css customize" },
+        ]
+      : []),
+    ...(canPagePrimitives
+      ? [
           { id: "toggle_reader_mode", title: "Reader mode", subtitle: "Read this article without clutter", shortcut: altMod(isMac, "R"), icon: "file-text", keywords: "reader mode article reading" },
+          { id: "capture_screenshot", title: "Capture screenshot", subtitle: "Save a PNG of the visible page", shortcut: "", icon: "camera", keywords: "capture screenshot png snap image" },
+        ]
+      : []),
+    ...(canTabMeta
+      ? [
+          { id: "duplicate_tab", title: "Duplicate tab", subtitle: "Open a copy of the active tab", shortcut: "", icon: "plus", keywords: "duplicate clone copy tab" },
+          { id: "discard_tab", title: "Sleep active tab", subtitle: "Unload tab from memory to save RAM", shortcut: "", icon: "moon", keywords: "sleep discard unload memory ram tab" },
+        ]
+      : []),
+    ...(canWindowControls
+      ? [
+          { id: "toggle_top_toolbar", title: topToolbarVisible ? "Hide top toolbar" : "Show top toolbar", subtitle: "Toggle Chromium's native top bar", shortcut: "", icon: "sliders", keywords: "toolbar top bar hide show chrome minimal" },
+          { id: "open_little_arc", title: "Open in Little Arc", subtitle: "Open current page in a quick popup window", shortcut: "", icon: "external-link", keywords: "little arc popup quick window" },
+          { id: "new_window", title: "New window", subtitle: "Open a new browser window", shortcut: mod(isMac, "N"), icon: "layers", keywords: "new window browser" },
         ]
       : []),
     { id: "toggle_bookmark", title: "Bookmark this page", subtitle: "Save or remove this page in Bookmarks", shortcut: mod(isMac, "D"), icon: "bookmark", keywords: "bookmark star save" },

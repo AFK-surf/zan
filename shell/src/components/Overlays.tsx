@@ -135,6 +135,19 @@ export function ShellOverlays({
                   </div>
                   <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
                     {(() => {
+                      if (shell.hasWindowControlsHost) {
+                        if (!shell.siteSecurity) return "Checking connection…";
+                        const lvl = shell.siteSecurity.securityLevel;
+                        if (lvl === "secure") {
+                          return shell.siteSecurity.certIssuer
+                            ? `Connection is secure · ${shell.siteSecurity.certIssuer}`
+                            : "Connection is secure";
+                        }
+                        if (lvl === "dangerous") return "Dangerous site";
+                        if (lvl === "warning") return "Connection is not secure";
+                        if (lvl === "internal") return "Internal page";
+                        return "Page";
+                      }
                       const sec = shellUrlParts(shell.activeTab?.url || "").security;
                       if (shell.isNativeHost) {
                         return sec === "https" ? "HTTPS" : sec === "http" ? "HTTP" : "Internal page";
@@ -154,9 +167,9 @@ export function ShellOverlays({
 
               <div className="zan-menu-sep" style={{ margin: 0 }} />
 
-              {!shell.isNativeHost && (
+              {(!shell.isNativeHost || shell.hasTabMetaHost) && (
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 34 }}>
-                  <span style={{ fontSize: 13 }}>Page zoom</span>
+                  <span style={{ fontSize: 13, whiteSpace: "nowrap" }}>Zoom</span>
                   <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                     <button type="button" className="zan-capsule-btn" aria-label="Zoom out" onClick={() => shell.adjustZoom(-10)}>
                       <span className="zan-capsule-btn-face"><ShellIcon name="minus" size={13} /></span>
@@ -176,25 +189,31 @@ export function ShellOverlays({
               )}
 
               <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                {shell.hasWindowControlsHost && (
+                  <button type="button" className="zan-menu-item" onClick={() => void shell.openPageInfo()}>
+                    <ShellIcon name="lock" size={15} />
+                    <span className="zan-menu-item-label">Site permissions…</span>
+                  </button>
+                )}
                 <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.copyCleanUrl(); }}>
                   <ShellIcon name="copy" size={15} />
                   <span className="zan-menu-item-label">Copy clean URL</span>
                 </button>
-                <button type="button" className="zan-menu-item" onClick={() => { shell.toggleBookmarkActive(); close(); }}>
+                <button type="button" className="zan-menu-item" onClick={() => { void shell.toggleBookmarkActive(); close(); }}>
                   <ShellIcon name="star" size={15} filled={shell.isBookmarked} />
                   <span className="zan-menu-item-label">{shell.isBookmarked ? "Remove bookmark" : "Bookmark this page"}</span>
                 </button>
-                {!shell.isNativeHost && (
-                  <>
-                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_boosts")}>
-                      <ShellIcon name="sparkles" size={15} />
-                      <span className="zan-menu-item-label">Customize site style (Boost)</span>
-                    </button>
-                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_reader_mode")}>
-                      <ShellIcon name="file-text" size={15} />
-                      <span className="zan-menu-item-label">Reader mode</span>
-                    </button>
-                  </>
+                {(!shell.isNativeHost || shell.hasScopedBoostHost) && (
+                  <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_boosts")}>
+                    <ShellIcon name="sparkles" size={15} />
+                    <span className="zan-menu-item-label">Customize site style (Boost)</span>
+                  </button>
+                )}
+                {(!shell.isNativeHost || shell.hasPagePrimitivesHost) && (
+                  <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_reader_mode")}>
+                    <ShellIcon name="file-text" size={15} />
+                    <span className="zan-menu-item-label">Reader mode</span>
+                  </button>
                 )}
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_devtools")}>
                   <ShellIcon name="terminal" size={15} />
@@ -248,11 +267,28 @@ export function ShellOverlays({
                     <span className="zan-menu-item-shortcut">{isMac ? "⇧⌘P" : "Ctrl+Shift+P"}</span>
                   </button>
                 )}
-                {!shell.isNativeHost && (
+                {(!shell.isNativeHost || shell.hasPagePrimitivesHost) && (
                   <button type="button" className="zan-menu-item" onClick={() => shell.runAction("capture_screenshot")}>
                     <ShellIcon name="camera" size={15} />
                     <span className="zan-menu-item-label">Capture screenshot</span>
                   </button>
+                )}
+                {shell.hasWindowControlsHost && (
+                  <>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_little_arc")}>
+                      <ShellIcon name="external-link" size={15} />
+                      <span className="zan-menu-item-label">Open in Little Arc</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("new_window")}>
+                      <ShellIcon name="layers" size={15} />
+                      <span className="zan-menu-item-label">New window</span>
+                      <span className="zan-menu-item-shortcut">{isMac ? "⌘N" : "Ctrl+N"}</span>
+                    </button>
+                    <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_top_toolbar")}>
+                      <ShellIcon name="sliders" size={15} />
+                      <span className="zan-menu-item-label">{shell.topToolbarVisible ? "Hide top toolbar" : "Show top toolbar"}</span>
+                    </button>
+                  </>
                 )}
                 <div className="zan-menu-sep" />
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("find")}>
@@ -360,10 +396,39 @@ export function ShellOverlays({
                         <ShellIcon name="copy" size={15} />
                         <span className="zan-menu-item-label">Copy Clean URL</span>
                       </button>
-                      <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.createTab(tab.url); }}>
+                      <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.duplicateTab(tab.id); }}>
                         <ShellIcon name="plus" size={15} />
                         <span className="zan-menu-item-label">Duplicate Tab</span>
                       </button>
+                      {shell.hasTabMetaHost && (
+                        <>
+                          <button type="button" className="zan-menu-item" onClick={() => { close(); shell.toggleTabMute(tab.id); }}>
+                            <ShellIcon name={tab.muted ? "volume" : "volume-mute"} size={15} />
+                            <span className="zan-menu-item-label">{tab.muted ? "Unmute Tab" : "Mute Tab"}</span>
+                          </button>
+                          <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.discardTab(tab.id); }}>
+                            <ShellIcon name="moon" size={15} />
+                            <span className="zan-menu-item-label">Sleep Tab</span>
+                          </button>
+                        </>
+                      )}
+                      {shell.hasWindowControlsHost && isPeekableUrl(tab.url) && (
+                        <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.openLittleArc(tab.url); }}>
+                          <ShellIcon name="external-link" size={15} />
+                          <span className="zan-menu-item-label">Open in Little Arc</span>
+                        </button>
+                      )}
+                      {shell.hasWindowControlsHost && shell.otherWindows.slice(0, 3).map((win) => (
+                        <button
+                          key={win.id}
+                          type="button"
+                          className="zan-menu-item"
+                          onClick={() => { close(); void shell.moveTabToWindow(tab.id, win.id); }}
+                        >
+                          <ShellIcon name="arrow-right" size={15} />
+                          <span className="zan-menu-item-label">Move to {win.activeTabTitle || `Window ${win.id}`}</span>
+                        </button>
+                      ))}
                       <button type="button" className="zan-menu-item is-danger" onClick={() => { close(); void shell.closeTab(tab.id); }}>
                         <ShellIcon name="close" size={15} />
                         <span className="zan-menu-item-label">Close Tab</span>
@@ -492,18 +557,20 @@ export function ShellOverlays({
               >
                 Copy path
               </button>
-              <button
-                type="button"
-                className="zan-btn-secondary"
-                style={{ width: "auto", padding: "0 12px" }}
-                onClick={() => {
-                  shell.setCaptureSheet((s) => ({ ...s, open: false }));
-                  shell.setSidebarMode("library");
-                  shell.setLibrarySection("media");
-                }}
-              >
-                Reveal
-              </button>
+              {!shell.hasPagePrimitivesHost && (
+                <button
+                  type="button"
+                  className="zan-btn-secondary"
+                  style={{ width: "auto", padding: "0 12px" }}
+                  onClick={() => {
+                    shell.setCaptureSheet((s) => ({ ...s, open: false }));
+                    shell.setSidebarMode("library");
+                    shell.setLibrarySection("media");
+                  }}
+                >
+                  Reveal
+                </button>
+              )}
             </div>
           </div>
         </div>

@@ -141,13 +141,15 @@ export function SiteTile({
   size = 16,
   loading = false,
   isNativeHost = false,
+  favIconUrl,
 }: {
   url: string;
   size?: number;
   loading?: boolean;
   isNativeHost?: boolean;
+  favIconUrl?: string;
 }) {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState("");
 
   if (loading) {
     return (
@@ -167,13 +169,14 @@ export function SiteTile({
   const radius = size <= 16 ? 4 : size <= 24 ? 6 : 8;
   const fontSize = size <= 16 ? 10 : size <= 20 ? 11 : 12;
 
-  const canUseChromeFavicon =
-    isNativeHost &&
-    !imgFailed &&
-    (url.startsWith("https://") || url.startsWith("http://"));
+  const candidateSrc =
+    favIconUrl ||
+    (url.startsWith("https://") || url.startsWith("http://")
+      ? `chrome://favicon2/?size=32&scaleFactor=2x&allowGoogleServerFallback=0&pageUrl=${encodeURIComponent(url)}`
+      : "");
+  const canUseChromeFavicon = isNativeHost && Boolean(candidateSrc) && failedSrc !== candidateSrc;
 
   if (canUseChromeFavicon) {
-    const src = `chrome://favicon2/?size=32&scaleFactor=2x&pageUrl=${encodeURIComponent(url)}`;
     return (
       <span
         className="zan-site-tile"
@@ -184,7 +187,7 @@ export function SiteTile({
           background: "var(--mono-tile-bg)",
         }}
       >
-        <img src={src} alt="" onError={() => setImgFailed(true)} />
+        <img src={candidateSrc} alt="" onError={() => setFailedSrc(candidateSrc)} />
       </span>
     );
   }
