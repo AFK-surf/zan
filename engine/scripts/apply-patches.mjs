@@ -565,8 +565,30 @@ patchFile(
 
 patchFile(
   "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
-  "ZAN_COMPACT_TOPBAR_WIN",
+  "ZAN_COMPACT_TOPBAR_WIN_V2",
   (src) => {
+    if (src.includes("ZAN_COMPACT_TOPBAR_WIN")) {
+      let out = replaceOnce(
+        src,
+        "// ZAN_COMPACT_TOPBAR_WIN",
+        "// ZAN_COMPACT_TOPBAR_WIN_V2",
+        "frame_view_win_cc:upgrade_marker"
+      );
+      out = replaceOnce(
+        out,
+        "class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {\n public:",
+        "class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {\n  METADATA_HEADER(ZanCompactTopbarView, views::View)\n\n public:",
+        "frame_view_win_cc:upgrade_metadata_header"
+      );
+      out = replaceOnce(
+        out,
+        "  int trailing_inset_ = 0;\n};\n\nclass BrowserFrameViewWin::ZanCompactHoverMonitor",
+        "  int trailing_inset_ = 0;\n};\n\nBEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)\nEND_METADATA\n\nclass BrowserFrameViewWin::ZanCompactHoverMonitor",
+        "frame_view_win_cc:upgrade_begin_metadata"
+      );
+      return out;
+    }
+
     let out = replaceOnce(
       src,
       '#include "chrome/browser/ui/views/frame/browser_view.h"',
@@ -593,13 +615,15 @@ constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);
 
 }  // namespace
 
-// ZAN_COMPACT_TOPBAR_WIN
+// ZAN_COMPACT_TOPBAR_WIN_V2
 // Floating auto-reveal compact titlebar strip shown on top-edge hover when
 // Zan hides the permanent top toolbar on Windows. Painted to its own layer
 // inside BrowserFrameViewWin (between ClientView and caption_button_container_)
 // so it overlays WebContents without reflowing the page while preserving
 // native HTCAPTION dragging and Windows 11 Snap Layouts.
 class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {
+  METADATA_HEADER(ZanCompactTopbarView, views::View)
+
  public:
   ZanCompactTopbarView() {
     SetPaintToLayer();
@@ -673,6 +697,9 @@ class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {
   std::u16string last_title_;
   int trailing_inset_ = 0;
 };
+
+BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)
+END_METADATA
 
 class BrowserFrameViewWin::ZanCompactHoverMonitor : public ui::EventObserver {
  public:
