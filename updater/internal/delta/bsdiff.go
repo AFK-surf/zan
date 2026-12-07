@@ -19,13 +19,14 @@ const (
 	oldCacheBlkBits = 16
 	oldCacheBlkSize = 1 << oldCacheBlkBits // 64 KiB aligned blocks
 	oldCacheSlots   = 512                  // 32 MiB cap (2x maxSuffixWindow -> ~100% hit rate)
-	fastBlockSize   = 16 * 1024
+	cdcAvgChunkHint = 16 * 1024            // initial map capacity hint (~16 KiB average CDC chunk)
 	cdcMinChunk     = 4 * 1024
 	cdcMaxChunk     = 64 * 1024
 	cdcMask         = uint64(0x00003fff00000000) // ~16 KiB average chunk (14 bits in upper half of Gear hash)
 	cdcMaxHits      = 4
-	// MaxWindowBytes caps qsufsort memory on huge binaries (~464 MB Chromium Framework)
-	// by partitioning non-identical spans into bounded windows so CI stays fast and under ~2 GB RAM.
+	// maxSuffixWindow caps each qsufsort slice on huge binaries (~464 MB Chromium Framework)
+	// so suffix-array memory stays bounded per window (total release-tool peak RSS ~3.5 GB
+	// including old/new buffers and zstd encoder) instead of suffix-sorting the full binary.
 	maxSuffixWindow = 16 * 1024 * 1024
 	subNewChunkMax  = 8 * 1024 * 1024
 	subOldMargin    = 4 * 1024 * 1024
@@ -190,6 +191,12 @@ func Bsdiff(oldBytes, newBytes []byte, w io.Writer) error {
 	return nil
 }
 
+// zstdCompress compresses a ZBSDIFF1 substream with SpeedBestCompression.
+// On real Chromium Framework deltas (e.g. 0.3.2 -> 0.3.3 darwin-arm64) this saves
+// ~3.35 MB (-17%) over SpeedDefault at ~1.5x generation CPU while keeping decoder
+// window size (8 MiB) and client apply-delta RAM unchanged. On synthetic sparse
+// diff streams it can occasionally be slightly larger than SpeedDefault, which is
+// an acceptable tradeoff for real binary release deltas.
 func zstdCompress(src []byte) ([]byte, error) {
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1))
 	if err != nil {
@@ -234,7 +241,7 @@ func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *b
 
 	// Build content-defined (Gear CDC) chunk index over oldBytes so arbitrary
 	// non-aligned linker shifts still hit identical anchors.
-	oldIdx := make(map[uint64][]cdcChunkHit, len(oldBytes)/fastBlockSize+1)
+	oldIdx := make(map[uint64][]cdcChunkHit, len(oldBytes)/cdcAvgChunkHint+1)
 	for pos := 0; pos < len(oldBytes); {
 		cut := nextCDCCut(oldBytes, pos)
 		ln := cut - pos
@@ -276,6 +283,14 @@ func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *b
 		}
 		oldSpan := oldEnd - oldStart
 
+		// If oldBytes is already exhausted at EOF, skip suffix-sorting the tail repeatedly
+		// and emit pure extra bytes directly (matches O(N) fast path for pure appends).
+		if oldSpan == 0 && oldStart >= len(oldBytes) {
+			writeCtrl(ctrlBuf, 0, int64(len(newSlice)), 0)
+			extraBuf.Write(newSlice)
+			return
+		}
+
 		// Sub-chunk into 8 MiB new slices with symmetric +-4 MiB old search margin
 		// (keeping total old window <= 16 MiB = maxSuffixWindow so RAM stays bounded
 		// while capturing both positive and negative linker shifts up to 4 MiB).
@@ -285,7 +300,7 @@ func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *b
 			if subNewLen > subNewChunkMax {
 				subNewLen = subNewChunkMax
 			}
-			mappedOld := oldStart + subNewOff
+			mappedOld := oldStart
 			if oldSpan > 0 && len(newSlice) > 0 {
 				mappedOld = oldStart + int(int64(subNewOff)*int64(oldSpan)/int64(len(newSlice)))
 			}
