@@ -652,8 +652,8 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
                  !model->GetSplitForTab(active - 1).has_value()) {
         partner = active - 1;
       } else {
-        content::WebContents* created =
-            chrome::AddTabAt(browser, GURL("chrome://newtab/"), -1, false);
+        content::WebContents* created = chrome::AddAndReturnTabAt(
+            browser, GURL("chrome://newtab/"), -1, false);
         active = model->active_index();
         partner = created ? model->GetIndexOfWebContents(created)
                           : TabStripModel::kNoTab;
