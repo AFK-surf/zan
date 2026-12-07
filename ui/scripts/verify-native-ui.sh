@@ -10,6 +10,18 @@ if grep -rn "Glass::liquid" "$ROOT/ui/packages"; then
   exit 1
 fi
 
+# 1b. Run pure C++20 per-window TabSlotHydrator unit tests (-Wall -Wextra -Werror).
+CXX_BIN="${CXX:-clang++}"
+if command -v "$CXX_BIN" >/dev/null 2>&1; then
+  SLOTS_BIN="$(mktemp -t zan_tab_slots_test)"
+  "$CXX_BIN" -std=c++20 -Wall -Wextra -Werror \
+    -I"$ROOT/engine/overlay" \
+    "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_tab_slots.cc" \
+    "$ROOT/ui/scripts/tab_slots_test.cc" -o "$SLOTS_BIN"
+  "$SLOTS_BIN"
+  rm -f "$SLOTS_BIN"
+fi
+
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
 (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
 

@@ -1,6 +1,9 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 
+#include <array>
 #include <cmath>
+#include <map>
+#include <set>
 #include <utility>
 
 #include "base/compiler_specific.h"
@@ -9,8 +12,13 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
+#include "base/no_destructor.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/time/time.h"
+#include "base/uuid.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
@@ -18,9 +26,12 @@
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
@@ -29,21 +40,28 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
+#include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "components/sessions/content/session_tab_helper.h"
+#include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/skia/include/core/SkRect.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace zan {
 
@@ -131,7 +149,333 @@ std::string EffectiveSpaceProfileId(const base::DictValue& sp) {
   return "Default";
 }
 
+base::DictValue MakeCollectionUpsertPatch(const std::string& field,
+                                          base::DictValue item) {
+  base::ListValue upserts;
+  upserts.Append(std::move(item));
+  base::DictValue op;
+  op.Set("upsert", std::move(upserts));
+  base::DictValue ops;
+  ops.Set(field, std::move(op));
+  base::DictValue patch;
+  patch.Set("__ops", std::move(ops));
+  return patch;
+}
+
+base::DictValue MakeCollectionRemovePatch(const std::string& field,
+                                          const std::string& id) {
+  base::ListValue removes;
+  removes.Append(id);
+  base::DictValue op;
+  op.Set("remove", std::move(removes));
+  base::DictValue ops;
+  ops.Set(field, std::move(op));
+  base::DictValue patch;
+  patch.Set("__ops", std::move(ops));
+  return patch;
+}
+
+bool IsBlankOrInternalNewTab(const std::string& url) {
+  return url.empty() || url == "about:blank" || url == "chrome://newtab/" ||
+         url == "chrome://newtab";
+}
+
+// Deterministic FNV-1a 64-bit ID for Favorites keyed by URL so rapid double-clicks
+// before an async read resolves converge to a single record in ZanSharedStore.
+std::string FavoriteIdForUrl(const std::string& url) {
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : url) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  std::array<uint8_t, 8> bytes{};
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = static_cast<uint8_t>((h >> ((7u - i) * 8u)) & 0xFFu);
+  }
+  return "fav-" + base::ToLowerASCII(base::HexEncode(bytes));
+}
+
+// Decodes Chromium LocalStorage blink::mojom::KeyValue byte arrays
+// (StorageFormat::UTF16 = 0, StorageFormat::Latin1 = 1).
+std::string DecodeLocalStorageBytes(const std::vector<uint8_t>& raw) {
+  if (raw.empty()) {
+    return std::string();
+  }
+  const uint8_t tag = raw[0];
+  if (tag == 0u && ((raw.size() - 1u) % 2u) == 0u) {
+    if (raw.size() == 1u) {
+      return std::string();
+    }
+    std::u16string u16;
+    u16.reserve((raw.size() - 1u) / 2u);
+    for (size_t i = 1u; i + 1u < raw.size(); i += 2u) {
+      char16_t ch = static_cast<char16_t>(
+          static_cast<uint16_t>(raw[i]) |
+          (static_cast<uint16_t>(raw[i + 1u]) << 8));
+      u16.push_back(ch);
+    }
+    return base::UTF16ToUTF8(u16);
+  }
+  if (tag == 1u) {
+    std::string out;
+    out.reserve(raw.size() - 1u);
+    for (size_t i = 1u; i < raw.size(); ++i) {
+      const uint8_t b = raw[i];
+      if (b < 0x80u) {
+        out.push_back(static_cast<char>(b));
+      } else {
+        out.push_back(static_cast<char>(0xC0u | (b >> 6)));
+        out.push_back(static_cast<char>(0x80u | (b & 0x3Fu)));
+      }
+    }
+    return out;
+  }
+  return std::string(raw.begin(), raw.end());
+}
+
+// Finds any live TYPE_NORMAL browser belonging to `profile` (for safe async
+// rollback/restore even if the originating sidebar switched Profiles or closed).
+BrowserWindowInterface* FindLiveBrowserForProfile(Profile* profile) {
+  if (!profile) {
+    return nullptr;
+  }
+  BrowserWindowInterface* found = nullptr;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach(
+        [&found, profile](BrowserWindowInterface* b) {
+          if (b && b->GetProfile() == profile &&
+              b->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
+            found = b;
+            return false;
+          }
+          return true;
+        },
+        BrowserCollection::Order::kActivation);
+  }
+  return found;
+}
+
+std::set<std::string>& LiveSidebarWindowIds() {
+  static base::NoDestructor<std::set<std::string>> ids;
+  return *ids;
+}
+
+// Synchronously tracks stale persisted window IDs already claimed by a window
+// in this process so two concurrent windows can NEVER claim the same record
+// while the async disk removal is still in flight.
+std::set<std::string>& ClaimedLegacyWindowIds() {
+  static base::NoDestructor<std::set<std::string>> ids;
+  return *ids;
+}
+
+std::set<std::string> UnavailableSlotWindowIds() {
+  std::set<std::string> out = LiveSidebarWindowIds();
+  const auto& claimed = ClaimedLegacyWindowIds();
+  out.insert(claimed.begin(), claimed.end());
+  return out;
+}
+
+base::flat_map<BrowserWindowInterface*, ZanInvarSidebar*>&
+LiveSidebarsByHost() {
+  static base::NoDestructor<
+      base::flat_map<BrowserWindowInterface*, ZanInvarSidebar*>>
+      map;
+  return *map;
+}
+
+ZanInvarSidebar* FindSidebarForBrowser(BrowserWindowInterface* browser) {
+  if (!browser) {
+    return nullptr;
+  }
+  auto& map = LiveSidebarsByHost();
+  if (auto it = map.find(browser); it != map.end()) {
+    return it->second;
+  }
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    for (const auto& [host, sidebar] : map) {
+      if (ZanWindowGroup* group = mgr->GetGroupForHost(host);
+          group && group->active_member() == browser) {
+        return sidebar;
+      }
+    }
+  }
+  return nullptr;
+}
+
+// Reopens a URL in `profile`, preferring `preferred_browser` when alive and
+// matching `profile`, else any live browser for `profile`, else activating
+// `profile` in an open Zan host window. Returns (WebContents*, target_browser).
+std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
+    Profile* profile,
+    const std::string& url,
+    bool foreground,
+    BrowserWindowInterface* preferred_browser = nullptr) {
+  if (!profile) {
+    return {nullptr, nullptr};
+  }
+  const GURL resolved = ResolveNavUrl(profile, url).url;
+  BrowserWindowInterface* target = nullptr;
+  if (preferred_browser && preferred_browser->GetProfile() == profile &&
+      preferred_browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
+    target = preferred_browser;
+  } else {
+    target = FindLiveBrowserForProfile(profile);
+  }
+  if (target) {
+    return {chrome::AddAndReturnTabAt(target, resolved, -1, foreground),
+            target};
+  }
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    BrowserWindowInterface* any_host = nullptr;
+    collection->ForEach(
+        [&any_host](BrowserWindowInterface* b) {
+          if (b && b->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+              !IsMemberBrowser(b)) {
+            any_host = b;
+            return false;
+          }
+          return true;
+        },
+        BrowserCollection::Order::kActivation);
+    if (any_host) {
+      if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+        if (ZanWindowGroup* group = mgr->GetOrCreateGroup(any_host)) {
+          if (group->ShowProfile(profile, resolved)) {
+            BrowserWindowInterface* active =
+                group->active_member() ? group->active_member() : any_host;
+            content::WebContents* wc =
+                (active && active->GetTabStripModel())
+                    ? active->GetTabStripModel()->GetActiveWebContents()
+                    : nullptr;
+            return {wc, active};
+          }
+        }
+      }
+    }
+  }
+  return {nullptr, nullptr};
+}
+
+std::map<std::string, WindowTabSlotsRecord> ParseWindowTabSlotsDict(
+    const base::DictValue& dict) {
+  std::map<std::string, WindowTabSlotsRecord> out;
+  for (const auto [wid, rec_val] : dict) {
+    const base::DictValue* rec_dict = rec_val.GetIfDict();
+    if (!rec_dict) {
+      continue;
+    }
+    WindowTabSlotsRecord rec;
+    rec.updated_at_ms =
+        static_cast<int64_t>(rec_dict->FindDouble("updatedAt").value_or(0.0));
+    rec.closed = rec_dict->FindBool("closed").value_or(false);
+    if (const base::DictValue* slots_dict = rec_dict->FindDict("slots")) {
+      for (const auto [url, list_val] : *slots_dict) {
+        const base::ListValue* list = list_val.GetIfList();
+        if (!list) {
+          continue;
+        }
+        std::vector<TabSlotEntry> entries;
+        entries.reserve(list->size());
+        for (const base::Value& sv : *list) {
+          const base::DictValue* sd = sv.GetIfDict();
+          if (!sd) {
+            continue;
+          }
+          TabSlotEntry entry;
+          if (const std::string* sp = sd->FindString("spaceId")) {
+            entry.space_id = *sp;
+          }
+          if (const std::string* fl = sd->FindString("folderId")) {
+            entry.folder_id = *fl;
+          }
+          entries.push_back(std::move(entry));
+        }
+        if (!entries.empty()) {
+          rec.slots.emplace(url, std::move(entries));
+        }
+      }
+    }
+    out.emplace(wid, std::move(rec));
+  }
+  return out;
+}
+
+std::map<std::string, TabSlotEntry> ParseLegacyMetaMap(
+    const base::DictValue& dict) {
+  std::map<std::string, TabSlotEntry> out;
+  for (const auto [url, val] : dict) {
+    const base::DictValue* md = val.GetIfDict();
+    if (!md) {
+      continue;
+    }
+    TabSlotEntry entry;
+    if (const std::string* sp = md->FindString("spaceId")) {
+      entry.space_id = *sp;
+    }
+    if (const std::string* fl = md->FindString("folderId")) {
+      entry.folder_id = *fl;
+    }
+    out.emplace(url, std::move(entry));
+  }
+  return out;
+}
+
+base::DictValue SerializeWindowTabSlotsRecord(
+    const WindowTabSlotsRecord& rec) {
+  base::DictValue slots_dict;
+  for (const auto& [url, entries] : rec.slots) {
+    base::ListValue list;
+    for (const TabSlotEntry& e : entries) {
+      base::DictValue item;
+      if (!e.space_id.empty()) {
+        item.Set("spaceId", e.space_id);
+      }
+      if (!e.folder_id.empty()) {
+        item.Set("folderId", e.folder_id);
+      }
+      list.Append(std::move(item));
+    }
+    slots_dict.Set(url, std::move(list));
+  }
+  base::DictValue out;
+  out.Set("updatedAt", static_cast<double>(rec.updated_at_ms));
+  out.Set("closed", rec.closed);
+  out.Set("slots", std::move(slots_dict));
+  return out;
+}
+
 }  // namespace
+
+class ZanInvarSidebar::PendingArchiveObserver
+    : public content::WebContentsObserver {
+ public:
+  PendingArchiveObserver(content::WebContents* wc,
+                         ZanInvarSidebar* owner,
+                         int tab_id)
+      : content::WebContentsObserver(wc), owner_(owner), tab_id_(tab_id) {}
+
+  void BeforeUnloadFired(bool proceed) override {
+    if (!proceed && owner_) {
+      owner_->CancelPendingArchive(tab_id_);
+    }
+  }
+
+  void BeforeUnloadDialogCancelled() override {
+    if (owner_) {
+      owner_->CancelPendingArchive(tab_id_);
+    }
+  }
+
+ private:
+  raw_ptr<ZanInvarSidebar> owner_;
+  int tab_id_;
+};
+
+ZanInvarSidebar::PendingArchive::PendingArchive() = default;
+ZanInvarSidebar::PendingArchive::PendingArchive(PendingArchive&&) = default;
+ZanInvarSidebar::PendingArchive& ZanInvarSidebar::PendingArchive::operator=(
+    PendingArchive&&) = default;
+ZanInvarSidebar::PendingArchive::~PendingArchive() = default;
 
 // static
 const ZanInvarHostVtable& ZanInvarSidebar::GetHostVtable() {
@@ -155,9 +499,30 @@ ZanInvarSidebar::ZanInvarSidebar(
       browser_(browser),
       state_controller_(state_controller),
       host_view_(host_view),
-      window_id_(std::move(window_id)) {}
+      window_id_(std::move(window_id)) {
+  if (!window_id_.empty()) {
+    LiveSidebarWindowIds().insert(window_id_);
+  }
+  if (browser_) {
+    LiveSidebarsByHost()[browser_] = this;
+  }
+}
 
 ZanInvarSidebar::~ZanInvarSidebar() {
+  const std::string pid = GetActiveProfileId();
+  // Only persist window slot state on close when the Profile store is ready
+  // (never create a bare Profile JSON while legacy migration is still pending
+  // or failed, which would flip profileStatus to "ok" and block recovery!).
+  if (profile_store_ready_ && !pid.empty() &&
+      cached_favorites_profile_id_ == pid) {
+    PersistTabSlots(pid, /*closed=*/true);
+  }
+  if (browser_) {
+    LiveSidebarsByHost().erase(browser_);
+  }
+  if (!window_id_.empty()) {
+    LiveSidebarWindowIds().erase(window_id_);
+  }
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -210,6 +575,9 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
   Profile* prof = active ? active->GetProfile() : nullptr;
   if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession()) {
     cached_favorites_.clear();
+    cached_folders_.clear();
+    cached_archived_tabs_.clear();
+    cached_tab_meta_by_url_.clear();
     cached_favorites_profile_id_.clear();
     return;
   }
@@ -240,8 +608,8 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       cached_spaces_.clear();
     }
   }
-  // Only apply favorites if this read still matches the active Profile so
-  // switching Profiles never flashes stale Favorites from the old Profile.
+  // Only apply per-Profile collections if this read still matches the active
+  // Profile so switching Profiles never flashes stale items from the old Profile.
   if (profile_id == GetActiveProfileId()) {
     cached_favorites_profile_id_ = profile_id;
     if (const base::DictValue* prof = state.FindDict("profile")) {
@@ -250,12 +618,413 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       } else {
         cached_favorites_.clear();
       }
+      if (const base::ListValue* folders = prof->FindList("folders")) {
+        cached_folders_ = folders->Clone();
+      } else {
+        cached_folders_.clear();
+      }
+      if (const base::ListValue* archived = prof->FindList("archivedTabs")) {
+        cached_archived_tabs_ = archived->Clone();
+      } else {
+        cached_archived_tabs_.clear();
+      }
+      if (const base::DictValue* meta = prof->FindDict("tabMetaByUrl")) {
+        cached_tab_meta_by_url_ = meta->Clone();
+      } else {
+        cached_tab_meta_by_url_.clear();
+      }
+      if (const base::DictValue* win_slots =
+              prof->FindDict("tabSlotsByWindow")) {
+        cached_tab_slots_by_window_ = win_slots->Clone();
+      } else {
+        cached_tab_slots_by_window_.clear();
+      }
     } else {
       cached_favorites_.clear();
+      cached_folders_.clear();
+      cached_archived_tabs_.clear();
+      cached_tab_meta_by_url_.clear();
+      cached_tab_slots_by_window_.clear();
+    }
+    const std::string* profile_status = state.FindString("profileStatus");
+    const bool is_not_found =
+        profile_status && *profile_status == "not_found";
+    const bool is_ok = profile_status && *profile_status == "ok";
+    if (is_ok) {
+      profile_store_ready_ = true;
+    } else if (is_not_found) {
+      // Keep profile_store_ready_ = false until legacy migration finishes (or
+      // confirms no legacy data exists), so closing the window after a failed
+      // migration NEVER creates a bare Profile JSON that blocks future recovery.
+      profile_store_ready_ = false;
+      if (!legacy_migration_checked_profiles_.contains(profile_id)) {
+        legacy_migration_checked_profiles_.insert(profile_id);
+        if (BrowserWindowInterface* active = GetActiveBrowser()) {
+          MaybeMigrateLegacyLocalStorage(active->GetProfile(), profile_id);
+        }
+      }
     }
   }
   ReconcileActiveSpaceId();
+  HydrateTabPlacements();
   PushSnapshot();
+}
+
+void ZanInvarSidebar::MaybeMigrateLegacyLocalStorage(
+    Profile* profile,
+    const std::string& profile_id,
+    bool use_fallback_origin) {
+  if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession() ||
+      !ZanSharedStore::IsSafeProfileId(profile_id)) {
+    return;
+  }
+  content::StoragePartition* partition = profile->GetDefaultStoragePartition();
+  storage::mojom::LocalStorageControl* control =
+      partition ? partition->GetLocalStorageControl() : nullptr;
+  if (!control) {
+    return;
+  }
+  auto area = std::make_unique<mojo::Remote<blink::mojom::StorageArea>>();
+  auto* raw_area = area.get();
+  // Real v0.3.3 / M159 Zan sidebar WebUI uses kZanShellUrl
+  // ("chrome://zan-shell.top-chrome/"). Fall back once to "chrome://zan-shell/"
+  // only if no zan.shell.v1 record exists under the primary origin.
+  const GURL origin_url =
+      use_fallback_origin ? GURL("chrome://zan-shell/") : GURL(kZanShellUrl);
+  const blink::StorageKey key =
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(origin_url));
+  control->BindStorageArea(key, raw_area->BindNewPipeAndPassReceiver());
+  (*raw_area)->GetAll(
+      mojo::NullRemote(),
+      base::BindOnce(&ZanInvarSidebar::OnLegacyLocalStorageLoaded,
+                     weak_factory_.GetWeakPtr(), profile_id,
+                     use_fallback_origin, std::move(area)));
+}
+
+void ZanInvarSidebar::OnLegacyLocalStorageLoaded(
+    std::string profile_id,
+    bool use_fallback_origin,
+    std::unique_ptr<mojo::Remote<blink::mojom::StorageArea>> /*area*/,
+    std::vector<blink::mojom::KeyValuePtr> data) {
+  auto* store = ZanSharedStore::GetInstance();
+  if (!store || !ZanSharedStore::IsSafeProfileId(profile_id)) {
+    return;
+  }
+  std::string raw_json;
+  std::string raw_tab_slots;
+  for (const auto& kv : data) {
+    if (!kv) {
+      continue;
+    }
+    const std::string key_str = DecodeLocalStorageBytes(kv->key);
+    if (key_str == "zan.shell.v1") {
+      raw_json = DecodeLocalStorageBytes(kv->value);
+    } else if (key_str == "zan.shell.tabSlots.v1") {
+      raw_tab_slots = DecodeLocalStorageBytes(kv->value);
+    }
+  }
+  if (raw_json.empty()) {
+    if (!use_fallback_origin && g_browser_process &&
+        g_browser_process->profile_manager()) {
+      for (Profile* loaded :
+           g_browser_process->profile_manager()->GetLoadedProfiles()) {
+        if (loaded && ProfileIdFor(loaded) == profile_id) {
+          MaybeMigrateLegacyLocalStorage(loaded, profile_id,
+                                         /*use_fallback_origin=*/true);
+          return;
+        }
+      }
+    }
+    // Neither primary nor fallback origin holds legacy zan.shell.v1 data:
+    // this is a genuine fresh Profile, safe to persist window tab slots.
+    if (profile_id == GetActiveProfileId()) {
+      profile_store_ready_ = true;
+    }
+    return;
+  }
+  std::optional<base::DictValue> parsed = base::JSONReader::ReadDict(
+      raw_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+  if (!parsed) {
+    return;
+  }
+
+  base::DictValue global_patch;
+  if (const base::ListValue* spaces = parsed->FindList("spaces")) {
+    base::ListValue migrated_spaces;
+    for (const base::Value& item : *spaces) {
+      const base::DictValue* sp = item.GetIfDict();
+      if (!sp) {
+        continue;
+      }
+      base::DictValue copy = sp->Clone();
+      if (!copy.FindString("profileId") ||
+          copy.FindString("profileId")->empty()) {
+        copy.Set("profileId", profile_id);
+      }
+      migrated_spaces.Append(std::move(copy));
+    }
+    if (!migrated_spaces.empty()) {
+      global_patch.Set("spaces", std::move(migrated_spaces));
+      global_patch.Set("__mergeSpaces", true);
+    }
+  }
+  if (const base::ListValue* atc = parsed->FindList("atcRules")) {
+    global_patch.Set("atcRules", atc->Clone());
+  }
+
+  base::DictValue profile_patch;
+  if (const base::ListValue* favs = parsed->FindList("favorites")) {
+    profile_patch.Set("favorites", favs->Clone());
+  } else {
+    profile_patch.Set("favorites", base::ListValue());
+  }
+  if (const base::ListValue* folders = parsed->FindList("folders")) {
+    profile_patch.Set("folders", folders->Clone());
+  } else {
+    profile_patch.Set("folders", base::ListValue());
+  }
+  if (const base::ListValue* archived = parsed->FindList("archivedTabs")) {
+    profile_patch.Set("archivedTabs", archived->Clone());
+  } else {
+    profile_patch.Set("archivedTabs", base::ListValue());
+  }
+  if (const base::DictValue* meta = parsed->FindDict("tabMetaByUrl")) {
+    profile_patch.Set("tabMetaByUrl", meta->Clone());
+  } else {
+    profile_patch.Set("tabMetaByUrl", base::DictValue());
+  }
+  if (!raw_tab_slots.empty()) {
+    // Parse exact v0.3.3 `zan.shell.tabSlots.v1` schema:
+    //   {"windows": {"<wid>": {"updatedAt": ..., "closed": ..., "slots": {"<url>": [...]}}}}
+    // Refuse to mark migrated if a non-empty legacy tabSlots blob fails parsing.
+    std::optional<base::DictValue> slots_root = base::JSONReader::ReadDict(
+        raw_tab_slots, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
+    const base::DictValue* windows_dict =
+        slots_root ? slots_root->FindDict("windows") : nullptr;
+    if (!windows_dict) {
+      legacy_migration_checked_profiles_.erase(profile_id);
+      return;
+    }
+    profile_patch.Set("tabSlotsByWindow", windows_dict->Clone());
+  }
+  if (const base::ListValue* boosts = parsed->FindList("boosts")) {
+    profile_patch.Set("boosts", boosts->Clone());
+  }
+  profile_patch.Set("migratedFromLegacyLocalStorage", true);
+
+  auto write_profile_step = base::BindOnce(
+      [](base::WeakPtr<ZanInvarSidebar> self, std::string pid,
+         base::DictValue p_patch, bool global_ok, uint64_t /*ver*/,
+         std::string /*err*/, base::DictValue /*applied*/) {
+        if (!global_ok) {
+          // Global write failed (e.g. unreadable global.json): NEVER mark
+          // profile migrated so recovery retries cleanly on next refresh/launch.
+          if (self) {
+            self->legacy_migration_checked_profiles_.erase(pid);
+          }
+          return;
+        }
+        auto* s = ZanSharedStore::GetInstance();
+        if (!s) {
+          return;
+        }
+        s->WriteProfile(
+            pid, std::move(p_patch),
+            self ? reinterpret_cast<uintptr_t>(self.get()) : 0,
+            base::BindOnce(
+                [](base::WeakPtr<ZanInvarSidebar> inner_self,
+                   std::string inner_pid, bool prof_ok, uint64_t /*ver*/,
+                   std::string /*err*/, base::DictValue /*applied*/) {
+                  if (!prof_ok && inner_self) {
+                    inner_self->legacy_migration_checked_profiles_.erase(
+                        inner_pid);
+                  }
+                },
+                self, pid));
+      },
+      weak_factory_.GetWeakPtr(), profile_id, std::move(profile_patch));
+
+  if (!global_patch.empty()) {
+    store->WriteGlobal(std::move(global_patch),
+                       reinterpret_cast<uintptr_t>(this),
+                       std::move(write_profile_step));
+  } else {
+    std::move(write_profile_step)
+        .Run(true, 0, std::string(), base::DictValue());
+  }
+}
+
+void ZanInvarSidebar::HydrateTabPlacements() {
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  if (!model) {
+    return;
+  }
+  if (!tab_slot_hydrator_.loaded()) {
+    if (!profile_store_ready_) {
+      return;
+    }
+    std::vector<std::string> snapshot_urls;
+    snapshot_urls.reserve(static_cast<size_t>(model->count()));
+    for (int i = 0; i < model->count(); ++i) {
+      if (content::WebContents* wc = model->GetWebContentsAt(i)) {
+        snapshot_urls.push_back(wc->GetVisibleURL().spec());
+      }
+    }
+    auto claimed_wid = tab_slot_hydrator_.Load(
+        window_id_, snapshot_urls, UnavailableSlotWindowIds(),
+        ParseWindowTabSlotsDict(cached_tab_slots_by_window_),
+        ParseLegacyMetaMap(cached_tab_meta_by_url_));
+    if (claimed_wid && *claimed_wid != window_id_) {
+      // Record synchronously in-process BEFORE async disk removal so a second
+      // window reading the same snapshot can NEVER double-claim `*claimed_wid`.
+      ClaimedLegacyWindowIds().insert(*claimed_wid);
+      const std::string pid = GetActiveProfileId();
+      if (auto* store = ZanSharedStore::GetInstance();
+          store && ZanSharedStore::IsSafeProfileId(pid)) {
+        base::ListValue removes;
+        removes.Append(*claimed_wid);
+        base::DictValue op;
+        op.Set("remove", std::move(removes));
+        base::DictValue ops;
+        ops.Set("tabSlotsByWindow", std::move(op));
+        base::DictValue patch;
+        patch.Set("__ops", std::move(ops));
+        store->WriteProfile(
+            pid, std::move(patch), reinterpret_cast<uintptr_t>(this),
+            base::BindOnce([](bool, uint64_t, std::string, base::DictValue) {}));
+      }
+    }
+    if (!tab_slot_hydrator_.loaded()) {
+      return;
+    }
+  }
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc) {
+      continue;
+    }
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    if (tid <= 0) {
+      continue;
+    }
+    auto it = tab_placements_.find(tid);
+    if (it != tab_placements_.end() && it->second.hydrated) {
+      continue;
+    }
+    const std::string url = wc->GetVisibleURL().spec();
+    if (IsBlankOrInternalNewTab(url)) {
+      // Do NOT mark a still-blank tab as hydrated: SessionRestore may populate
+      // its saved URL moments later in OnTabChangedAt, which must consume its
+      // persisted folder/space slot.
+      continue;
+    }
+    TabPlacement placement;
+    placement.space_id =
+        (it != tab_placements_.end() && !it->second.space_id.empty())
+            ? it->second.space_id
+            : active_space_id_;
+    placement.last_url = url;
+    if (auto restored = tab_slot_hydrator_.ConsumeNextForUrl(url)) {
+      if (!restored->space_id.empty()) {
+        placement.space_id = restored->space_id;
+      }
+      placement.folder_id = restored->folder_id;
+    }
+    placement.hydrated = true;
+    committed_tab_placements_[tid] = placement;
+    tab_placements_[tid] = std::move(placement);
+  }
+}
+
+void ZanInvarSidebar::PersistTabSlots(const std::string& profile_id,
+                                      bool closed,
+                                      ZanSharedStore::WriteCallback on_done) {
+  auto* store = ZanSharedStore::GetInstance();
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  TabStripModel* model =
+      active_browser ? active_browser->GetTabStripModel() : nullptr;
+  if (!profile_store_ready_ || !store || !model || window_id_.empty() ||
+      !ZanSharedStore::IsSafeProfileId(profile_id) ||
+      GetActiveProfileId() != profile_id) {
+    if (on_done) {
+      std::move(on_done).Run(false, 0, "profile_store_not_ready",
+                             base::DictValue());
+    }
+    return;
+  }
+  std::vector<LiveTabSlotInput> live_tabs;
+  live_tabs.reserve(static_cast<size_t>(model->count()));
+  for (int i = 0; i < model->count(); ++i) {
+    content::WebContents* wc = model->GetWebContentsAt(i);
+    if (!wc) {
+      continue;
+    }
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    const std::string url = wc->GetVisibleURL().spec();
+    if (tid <= 0 || IsBlankOrInternalNewTab(url)) {
+      continue;
+    }
+    LiveTabSlotInput item;
+    item.tab_id = tid;
+    item.url = url;
+    if (auto it = tab_placements_.find(tid); it != tab_placements_.end()) {
+      item.space_id = it->second.space_id;
+      item.folder_id = it->second.folder_id;
+    } else {
+      item.space_id = active_space_id_;
+    }
+    live_tabs.push_back(std::move(item));
+  }
+
+  WindowTabSlotsRecord rec;
+  rec.updated_at_ms =
+      static_cast<int64_t>(base::Time::Now().InMillisecondsFSinceUnixEpoch());
+  rec.closed = closed;
+  rec.slots = TabSlotHydrator::BuildWindowSlots(live_tabs);
+
+  // Merge ONLY this window's key via __ops.tabSlotsByWindow so multiple windows
+  // of the same Profile never overwrite each other's saved slot maps.
+  base::DictValue upserts;
+  upserts.Set(window_id_, SerializeWindowTabSlotsRecord(rec));
+  base::DictValue op;
+  op.Set("upsert", std::move(upserts));
+
+  auto existing_map = ParseWindowTabSlotsDict(cached_tab_slots_by_window_);
+  existing_map[window_id_] = rec;
+  auto prune_ids = TabSlotHydrator::SelectPrunableWindowIds(
+      existing_map, window_id_, 12, LiveSidebarWindowIds());
+  if (!prune_ids.empty()) {
+    base::ListValue removes;
+    for (const std::string& pid_rm : prune_ids) {
+      removes.Append(pid_rm);
+    }
+    op.Set("remove", std::move(removes));
+  }
+
+  base::DictValue ops;
+  ops.Set("tabSlotsByWindow", std::move(op));
+  base::DictValue patch;
+  patch.Set("__ops", std::move(ops));
+  store->WriteProfile(
+      profile_id, std::move(patch), reinterpret_cast<uintptr_t>(this),
+      on_done ? std::move(on_done)
+              : base::BindOnce(
+                    [](bool, uint64_t, std::string, base::DictValue) {}));
+}
+
+void ZanInvarSidebar::CancelPendingArchive(int tab_id) {
+  auto it = pending_archives_.find(tab_id);
+  if (it == pending_archives_.end()) {
+    return;
+  }
+  PendingArchive pending = std::move(it->second);
+  pending_archives_.erase(it);
+  // User cancelled beforeunload: never write a ghost archive record, and clear
+  // pending entry so a later unrelated close will not archive it either.
+  Reply(pending.reply_surface_id, pending.req_id, false,
+        base::Value("tab_close_cancelled"));
 }
 
 void ZanInvarSidebar::ReconcileActiveSpaceId() {
@@ -294,11 +1063,20 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     return;
   }
   RebindActiveTabStripObserver();
-  // Clear cached favorites from previous Profile immediately until the new
-  // Profile's ZanSharedStore read resolves, preventing cross-Profile bleed.
+  // Clear cached per-Profile collections from previous Profile immediately
+  // until the new Profile's ZanSharedStore read resolves, preventing bleed.
   if (cached_favorites_profile_id_ != GetActiveProfileId()) {
     cached_favorites_.clear();
+    cached_folders_.clear();
+    cached_archived_tabs_.clear();
+    cached_tab_meta_by_url_.clear();
+    cached_tab_slots_by_window_.clear();
+    tab_slot_hydrator_.Reset();
+    tab_placements_.clear();
+    committed_tab_placements_.clear();
+    restoring_archive_ids_.clear();
     cached_favorites_profile_id_.clear();
+    profile_store_ready_ = false;
   }
   ReconcileActiveSpaceId();
   RefreshSharedStoreState();
@@ -338,6 +1116,24 @@ bool ZanInvarSidebar::Init() {
                 const std::string* scope = payload.FindString("scope");
                 const std::string* changed_pid =
                     payload.FindString("profileId");
+                if (scope && *scope == "deleteSpace") {
+                  if (const base::DictValue* data = payload.FindDict("data")) {
+                    const std::string* del_sid =
+                        data->FindString("deletedSpaceId");
+                    const std::string* fb_sid =
+                        data->FindString("fallbackSpaceId");
+                    if (del_sid && fb_sid && !del_sid->empty()) {
+                      if (self->active_space_id_ == *del_sid) {
+                        self->active_space_id_ = *fb_sid;
+                      }
+                      for (auto& [tid, pl] : self->tab_placements_) {
+                        if (pl.space_id == *del_sid) {
+                          pl.space_id = *fb_sid;
+                        }
+                      }
+                    }
+                  }
+                }
                 if (scope && *scope == "profile" && changed_pid &&
                     *changed_pid != self->GetActiveProfileId()) {
                   return;
@@ -467,13 +1263,148 @@ void ZanInvarSidebar::PushSnapshot() {
 
 void ZanInvarSidebar::OnTabStripModelChanged(
     TabStripModel* /*tab_strip_model*/,
-    const TabStripModelChange& /*change*/,
+    const TabStripModelChange& change,
     const TabStripSelectionChange& /*selection*/) {
+  if (change.type() == TabStripModelChange::kInserted) {
+    for (const auto& inserted : change.GetInsert()->contents) {
+      if (!inserted.contents) {
+        continue;
+      }
+      const int tid =
+          sessions::SessionTabHelper::IdForTab(inserted.contents).id();
+      if (tid > 0 && !tab_placements_.contains(tid)) {
+        const std::string url = inserted.contents->GetVisibleURL().spec();
+        if (!tab_slot_hydrator_.loaded() && profile_store_ready_ &&
+            !IsBlankOrInternalNewTab(url)) {
+          HydrateTabPlacements();
+        }
+        if (tab_placements_.contains(tid)) {
+          continue;
+        }
+        TabPlacement pl;
+        pl.space_id = active_space_id_;
+        pl.last_url = url;
+        if (tab_slot_hydrator_.loaded() && !IsBlankOrInternalNewTab(url)) {
+          if (auto restored = tab_slot_hydrator_.ConsumeNextForUrl(url)) {
+            if (!restored->space_id.empty()) {
+              pl.space_id = restored->space_id;
+            }
+            pl.folder_id = restored->folder_id;
+          }
+          pl.hydrated = true;
+          committed_tab_placements_[tid] = pl;
+        }
+        tab_placements_[tid] = std::move(pl);
+      }
+    }
+  }
+  if (change.type() == TabStripModelChange::kRemoved) {
+    for (const auto& removed : change.GetRemove()->contents) {
+      if (!removed.contents) {
+        continue;
+      }
+      const int tid =
+          sessions::SessionTabHelper::IdForTab(removed.contents).id();
+      tab_placements_.erase(tid);
+      committed_tab_placements_.erase(tid);
+      auto it = pending_archives_.find(tid);
+      if (it == pending_archives_.end()) {
+        continue;
+      }
+      PendingArchive pending = std::move(it->second);
+      pending_archives_.erase(it);
+      pending.observer.reset();
+      if (IsBlankOrInternalNewTab(pending.url)) {
+        Reply(pending.reply_surface_id, pending.req_id, true,
+              base::Value(true));
+        continue;
+      }
+      auto* store = ZanSharedStore::GetInstance();
+      if (!store) {
+        Reply(pending.reply_surface_id, pending.req_id, false,
+              base::Value("profile_store_unavailable"));
+        continue;
+      }
+      base::DictValue archived;
+      archived.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
+      archived.Set("url", pending.url);
+      archived.Set("title",
+                   pending.title.empty() ? pending.url : pending.title);
+      if (!pending.space_id.empty()) {
+        archived.Set("spaceId", pending.space_id);
+      }
+      archived.Set("archivedAt",
+                   base::Time::Now().InMillisecondsFSinceUnixEpoch());
+      store->WriteProfile(
+          pending.profile_id,
+          MakeCollectionUpsertPatch("archivedTabs", std::move(archived)),
+          reinterpret_cast<uintptr_t>(this),
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+                 base::FilePath restore_profile_path, std::string restore_url,
+                 bool ok, uint64_t /*ver*/, std::string err,
+                 base::DictValue /*applied*/) {
+                if (!ok) {
+                  // Roll back in the original Profile even if the user switched
+                  // Profiles or closed the member window while writing.
+                  if (ProfileManager* pm = g_browser_process
+                                               ? g_browser_process->profile_manager()
+                                               : nullptr) {
+                    if (Profile* rp = pm->GetProfileByPath(restore_profile_path)) {
+                      ReopenUrlInProfile(rp, restore_url, /*foreground=*/false);
+                    }
+                  }
+                  if (self) {
+                    self->Reply(sid, rid, false,
+                                base::Value(err.empty() ? "archive_write_failed"
+                                                        : err));
+                  }
+                  return;
+                }
+                if (self) {
+                  self->Reply(sid, rid, true, base::Value(true));
+                }
+              },
+              weak_factory_.GetWeakPtr(), pending.reply_surface_id,
+              pending.req_id, pending.profile_path, pending.url));
+    }
+  }
   PushSnapshot();
 }
 
-void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* /*tab*/,
+void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
                                      TabChangeType /*change_type*/) {
+  // If a placed tab navigated from URL X to URL Y, keep its runtime `tab_id`
+  // placement AND persist the updated per-window slot map so Profile roundtrip
+  // or restart restores it at URL Y.
+  if (tab && tab->GetContents()) {
+    content::WebContents* wc = tab->GetContents();
+    const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+    const std::string url = wc->GetVisibleURL().spec();
+    if (tid > 0 && !IsBlankOrInternalNewTab(url)) {
+      if (!tab_slot_hydrator_.loaded() && profile_store_ready_) {
+        HydrateTabPlacements();
+      }
+      auto it = tab_placements_.find(tid);
+      if (it != tab_placements_.end() && it->second.last_url != url) {
+        it->second.last_url = url;
+        if (!it->second.hydrated && tab_slot_hydrator_.loaded()) {
+          if (auto restored = tab_slot_hydrator_.ConsumeNextForUrl(url)) {
+            if (!restored->space_id.empty()) {
+              it->second.space_id = restored->space_id;
+            }
+            it->second.folder_id = restored->folder_id;
+          }
+          it->second.hydrated = true;
+          committed_tab_placements_[tid] = it->second;
+        }
+        const std::string pid = GetActiveProfileId();
+        if (!pid.empty() && cached_favorites_profile_id_ == pid) {
+          PersistTabSlots(pid);
+        }
+      }
+    }
+  }
   PushSnapshot();
 }
 
@@ -778,6 +1709,659 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "duplicateTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(model, *id)
+                  : std::optional<int>(model->active_index());
+    if (!idx || *idx < 0 || *idx >= model->count()) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    const bool ok = DuplicateTabAtIndex(active_browser, *idx);
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    return;
+  }
+
+  if (method == "toggleSplit") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(model, *id)
+                  : std::optional<int>(model->active_index());
+    if (!idx || *idx < 0 || *idx >= model->count()) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    if (auto split = model->GetSplitForTab(*idx); split.has_value()) {
+      model->RemoveSplit(*split);
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
+    int active = model->active_index();
+    if (active < 0 || active >= model->count() ||
+        model->GetSplitForTab(active).has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("cannot_split"));
+      return;
+    }
+    int partner = *idx;
+    if (partner == active) {
+      partner = TabStripModel::kNoTab;
+      if (active + 1 < model->count() &&
+          !model->GetSplitForTab(active + 1).has_value()) {
+        partner = active + 1;
+      } else if (active - 1 >= 0 &&
+                 !model->GetSplitForTab(active - 1).has_value()) {
+        partner = active - 1;
+      } else {
+        content::WebContents* created = chrome::AddAndReturnTabAt(
+            active_browser, GURL("chrome://newtab/"), -1, false);
+        active = model->active_index();
+        partner = created ? model->GetIndexOfWebContents(created)
+                          : TabStripModel::kNoTab;
+      }
+    }
+    if (active >= 0 && active < model->count() && partner >= 0 &&
+        partner < model->count() && partner != active &&
+        !model->GetSplitForTab(active).has_value() &&
+        !model->GetSplitForTab(partner).has_value()) {
+      model->AddToNewSplit({partner}, split_tabs::SplitTabVisualData(),
+                           split_tabs::SplitTabCreatedSource::kToolbarButton);
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
+    Reply(reply_surface_id, req_id, false, base::Value("cannot_split"));
+    return;
+  }
+
+  if (method == "swapSplitPanes") {
+    int idx = model->active_index();
+    if (auto id = params.FindInt("id")) {
+      if (auto found = FindTabIndexById(model, *id)) {
+        idx = *found;
+      } else {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+    }
+    if (idx < 0 || idx >= model->count()) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    auto split = model->GetSplitForTab(idx);
+    if (!split.has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("not_in_split"));
+      return;
+    }
+    model->ReverseTabsInSplit(*split);
+    PushSnapshot();
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "setSidebarExpandOnHover") {
+    auto enabled = params.FindBool("enabled");
+    if (!enabled || !state_controller_) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_hover"));
+      return;
+    }
+    state_controller_->SetExpandOnHoverEnabled(*enabled);
+    PushSnapshot();
+    Reply(reply_surface_id, req_id, true, base::Value(*enabled));
+    return;
+  }
+
+  if (method == "addFavorite" || method == "removeFavorite" ||
+      method == "createFolder" || method == "toggleFolderCollapsed" ||
+      method == "deleteFolder" || method == "moveTabToFolder" ||
+      method == "archiveTab" || method == "restoreArchivedTab") {
+    Profile* prof = active_browser->GetProfile();
+    const std::string pid = ProfileIdFor(prof);
+    auto* store = ZanSharedStore::GetInstance();
+    if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession() ||
+        !ZanSharedStore::IsSafeProfileId(pid) || !store) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("profile_store_unavailable"));
+      return;
+    }
+    // Block all Profile mutations while legacy migration is still pending or
+    // failed (e.g. corrupt global.json), so user actions can never create a
+    // bare profiles/<id>.json that flips profileStatus to "ok" and seals off
+    // recovery on the next launch.
+    if (!profile_store_ready_) {
+      Reply(reply_surface_id, req_id, false, base::Value("profile_not_ready"));
+      return;
+    }
+    auto send_write_reply = base::BindOnce(
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+           bool ok, uint64_t /*ver*/, std::string err,
+           base::DictValue /*applied*/) {
+          if (!self) {
+            return;
+          }
+          self->Reply(sid, rid, ok,
+                      ok ? base::Value(true) : base::Value(std::move(err)));
+        },
+        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+
+    if (method == "addFavorite") {
+      std::string url;
+      std::string title;
+      if (const std::string* u = params.FindString("url")) {
+        url = *u;
+      }
+      if (const std::string* t = params.FindString("title")) {
+        title = *t;
+      }
+      if (url.empty()) {
+        const int aidx = model->active_index();
+        if (aidx >= 0 && aidx < model->count()) {
+          if (content::WebContents* wc = model->GetWebContentsAt(aidx)) {
+            url = wc->GetVisibleURL().spec();
+            if (title.empty()) {
+              title = base::UTF16ToUTF8(wc->GetTitle());
+            }
+          }
+        }
+      }
+      if (IsBlankOrInternalNewTab(url)) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+        return;
+      }
+      if (cached_favorites_profile_id_ != pid) {
+        Reply(reply_surface_id, req_id, false, base::Value("profile_not_ready"));
+        return;
+      }
+      for (const base::Value& item : cached_favorites_) {
+        if (const base::DictValue* d = item.GetIfDict()) {
+          if (const std::string* eu = d->FindString("url");
+              eu && *eu == url) {
+            Reply(reply_surface_id, req_id, true, base::Value(true));
+            return;
+          }
+        }
+      }
+      if (cached_favorites_.size() >= 8u) {
+        Reply(reply_surface_id, req_id, false, base::Value("favorites_full"));
+        return;
+      }
+      base::DictValue fav;
+      fav.Set("id", FavoriteIdForUrl(url));
+      fav.Set("url", url);
+      fav.Set("title", title.empty() ? url : title);
+      store->WriteProfile(
+          pid, MakeCollectionUpsertPatch("favorites", std::move(fav)),
+          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
+      return;
+    }
+
+    if (method == "removeFavorite") {
+      const std::string* id = params.FindString("id");
+      if (!id || id->empty()) {
+        Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
+        return;
+      }
+      store->WriteProfile(pid, MakeCollectionRemovePatch("favorites", *id),
+                          reinterpret_cast<uintptr_t>(this),
+                          std::move(send_write_reply));
+      return;
+    }
+
+    if (method == "createFolder") {
+      const std::string* raw_name = params.FindString("name");
+      std::string name = raw_name ? *raw_name : std::string();
+      base::TrimWhitespaceASCII(name, base::TRIM_ALL, &name);
+      if (name.empty()) {
+        Reply(reply_surface_id, req_id, false, base::Value("missing_name"));
+        return;
+      }
+      const std::string* req_space = params.FindString("spaceId");
+      const std::string space_id =
+          (req_space && !req_space->empty()) ? *req_space : active_space_id_;
+      base::DictValue folder;
+      folder.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
+      folder.Set("name", name);
+      if (!space_id.empty()) {
+        folder.Set("spaceId", space_id);
+      }
+      folder.Set("collapsed", false);
+      store->WriteProfile(
+          pid, MakeCollectionUpsertPatch("folders", std::move(folder)),
+          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
+      return;
+    }
+
+    if (method == "toggleFolderCollapsed") {
+      const std::string* id = params.FindString("id");
+      auto collapsed = params.FindBool("collapsed");
+      if (!id || id->empty() || !collapsed ||
+          cached_favorites_profile_id_ != pid) {
+        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
+        return;
+      }
+      std::optional<base::DictValue> updated;
+      for (const base::Value& item : cached_folders_) {
+        if (const base::DictValue* d = item.GetIfDict()) {
+          if (const std::string* fid = d->FindString("id"); fid && *fid == *id) {
+            base::DictValue copy = d->Clone();
+            copy.Set("collapsed", *collapsed);
+            updated = std::move(copy);
+            break;
+          }
+        }
+      }
+      if (!updated) {
+        Reply(reply_surface_id, req_id, false, base::Value("folder_not_found"));
+        return;
+      }
+      store->WriteProfile(
+          pid, MakeCollectionUpsertPatch("folders", std::move(*updated)),
+          reinterpret_cast<uintptr_t>(this), std::move(send_write_reply));
+      return;
+    }
+
+    if (method == "deleteFolder") {
+      const std::string* id = params.FindString("id");
+      if (!id || id->empty()) {
+        Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
+        return;
+      }
+      base::DictValue patch = MakeCollectionRemovePatch("folders", *id);
+      if (cached_favorites_profile_id_ == pid) {
+        base::DictValue meta_upserts;
+        for (const auto [url_key, meta_val] : cached_tab_meta_by_url_) {
+          const base::DictValue* md = meta_val.GetIfDict();
+          const std::string* fid = md ? md->FindString("folderId") : nullptr;
+          if (fid && *fid == *id) {
+            base::DictValue copy = md->Clone();
+            copy.Set("folderId", "");
+            meta_upserts.Set(url_key, std::move(copy));
+          }
+        }
+        if (!meta_upserts.empty()) {
+          base::DictValue meta_op;
+          meta_op.Set("upsert", std::move(meta_upserts));
+          if (base::DictValue* ops = patch.FindDict("__ops")) {
+            ops->Set("tabMetaByUrl", std::move(meta_op));
+          }
+        }
+      }
+      for (auto& [tid, pl] : tab_placements_) {
+        if (pl.folder_id == *id) {
+          pl.folder_id.clear();
+        }
+      }
+      store->WriteProfile(pid, std::move(patch),
+                          reinterpret_cast<uintptr_t>(this),
+                          std::move(send_write_reply));
+      PersistTabSlots(pid);
+      PushSnapshot();
+      return;
+    }
+
+    if (method == "moveTabToFolder") {
+      auto id = params.FindInt("id");
+      auto idx = id ? FindTabIndexById(model, *id)
+                    : std::optional<int>(model->active_index());
+      if (!idx || *idx < 0 || *idx >= model->count()) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      content::WebContents* wc = model->GetWebContentsAt(*idx);
+      const int tid = wc ? sessions::SessionTabHelper::IdForTab(wc).id() : -1;
+      const std::string url = wc ? wc->GetVisibleURL().spec() : std::string();
+      if (tid <= 0 || IsBlankOrInternalNewTab(url)) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+        return;
+      }
+      const std::string* req_folder = params.FindString("folderId");
+      const std::string folder_id = req_folder ? *req_folder : std::string();
+      const std::string* req_space = params.FindString("spaceId");
+      std::string space_id =
+          (req_space && !req_space->empty()) ? *req_space : active_space_id_;
+      if (space_id.empty() && !folder_id.empty() &&
+          cached_favorites_profile_id_ == pid) {
+        for (const base::Value& fitem : cached_folders_) {
+          if (const base::DictValue* fd = fitem.GetIfDict()) {
+            const std::string* fid = fd->FindString("id");
+            const std::string* fsp = fd->FindString("spaceId");
+            if (fid && *fid == folder_id && fsp && !fsp->empty()) {
+              space_id = *fsp;
+              break;
+            }
+          }
+        }
+      }
+      // Update placement by runtime tab instance ID, persist atomically, and
+      // only advance committed_tab_placements_ once disk write commits. If
+      // sequential writes fail, the latest failure rolls back to the last
+      // disk-committed placement (never an uncommitted in-flight placement).
+      if (!committed_tab_placements_.contains(tid)) {
+        if (auto pit = tab_placements_.find(tid); pit != tab_placements_.end()) {
+          committed_tab_placements_[tid] = pit->second;
+        }
+      }
+      const TabPlacement next_placement{space_id, folder_id, url, true};
+      const uint64_t write_seq = ++placement_write_seq_;
+      tab_placements_[tid] = next_placement;
+      PushSnapshot();
+      PersistTabSlots(
+          pid, /*closed=*/false,
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+                 int tab_id, uint64_t seq, TabPlacement applied_placement,
+                 bool ok, uint64_t /*ver*/, std::string err,
+                 base::DictValue /*applied*/) {
+                if (!self) {
+                  return;
+                }
+                if (!ok) {
+                  if (seq == self->placement_write_seq_) {
+                    if (auto cit = self->committed_tab_placements_.find(tab_id);
+                        cit != self->committed_tab_placements_.end()) {
+                      self->tab_placements_[tab_id] = cit->second;
+                    } else {
+                      self->tab_placements_.erase(tab_id);
+                    }
+                    self->PushSnapshot();
+                  }
+                  self->Reply(sid, rid, false,
+                              base::Value(err.empty() ? "disk_write_failed"
+                                                      : err));
+                  return;
+                }
+                self->committed_tab_placements_[tab_id] =
+                    std::move(applied_placement);
+                self->Reply(sid, rid, true, base::Value(true));
+              },
+              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, tid,
+              write_seq, next_placement));
+      return;
+    }
+
+    if (method == "archiveTab") {
+      auto id = params.FindInt("id");
+      auto idx = id ? FindTabIndexById(model, *id)
+                    : std::optional<int>(model->active_index());
+      if (!idx || *idx < 0 || *idx >= model->count()) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      content::WebContents* wc = model->GetWebContentsAt(*idx);
+      const int tid = wc ? sessions::SessionTabHelper::IdForTab(wc).id() : -1;
+      const std::string url = wc ? wc->GetVisibleURL().spec() : std::string();
+      const std::string title =
+          wc ? base::UTF16ToUTF8(wc->GetTitle()) : std::string();
+      if (tid <= 0) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      std::string space_id = active_space_id_;
+      if (auto pit = tab_placements_.find(tid);
+          pit != tab_placements_.end() && !pit->second.space_id.empty()) {
+        space_id = pit->second.space_id;
+      }
+      // Register pending archive with a WebContentsObserver BEFORE requesting
+      // close: BeforeUnloadDialogCancelled/BeforeUnloadFired(false) immediately
+      // cancels with zero ghost archive, while user confirmation even >1.6s
+      // later still triggers OnTabStripModelChanged(kRemoved) and archives it.
+      PendingArchive pending;
+      pending.tab_id = tid;
+      pending.profile_id = pid;
+      pending.profile_path = prof->GetPath();
+      pending.url = url;
+      pending.title = title;
+      pending.space_id = space_id;
+      pending.reply_surface_id = reply_surface_id;
+      pending.req_id = req_id;
+      pending.observer = std::make_unique<PendingArchiveObserver>(wc, this, tid);
+      pending_archives_[tid] = std::move(pending);
+      model->CloseWebContentsAt(
+          *idx, TabCloseTypes::CLOSE_USER_GESTURE |
+                    TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+      return;
+    }
+
+    if (method == "restoreArchivedTab") {
+      const std::string* id = params.FindString("id");
+      if (!id || id->empty() || cached_favorites_profile_id_ != pid) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("archived_not_found"));
+        return;
+      }
+      if (restoring_archive_ids_.contains(*id)) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("restore_in_progress"));
+        return;
+      }
+      std::string url;
+      base::DictValue archived_backup;
+      for (const base::Value& item : cached_archived_tabs_) {
+        if (const base::DictValue* d = item.GetIfDict()) {
+          if (const std::string* aid = d->FindString("id");
+              aid && *aid == *id) {
+            if (const std::string* u = d->FindString("url")) {
+              url = *u;
+            }
+            archived_backup = d->Clone();
+            break;
+          }
+        }
+      }
+      if (url.empty()) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("archived_not_found"));
+        return;
+      }
+      restoring_archive_ids_.insert(*id);
+      // Remove from archivedTabs FIRST; verify __removed_archivedTabs proves
+      // THIS call actually claimed the record (zero double-open across rapid
+      // double-click or concurrent windows), and re-insert if no browser exists
+      // to open the restored tab so the archive item is never lost.
+      store->WriteProfile(
+          pid, MakeCollectionRemovePatch("archivedTabs", *id),
+          reinterpret_cast<uintptr_t>(this),
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+                 std::string restore_pid, base::FilePath restore_profile_path,
+                 std::string archive_id, std::string restore_url,
+                 base::DictValue backup_item, bool ok, uint64_t /*ver*/,
+                 std::string err, base::DictValue applied) {
+                if (self) {
+                  self->restoring_archive_ids_.erase(archive_id);
+                }
+                if (!ok) {
+                  if (self) {
+                    self->Reply(sid, rid, false, base::Value(std::move(err)));
+                  }
+                  return;
+                }
+                bool actually_removed = false;
+                if (const base::ListValue* removed =
+                        applied.FindList("__removed_archivedTabs")) {
+                  for (const base::Value& rv : *removed) {
+                    if (const std::string* rstr = rv.GetIfString();
+                        rstr && *rstr == archive_id) {
+                      actually_removed = true;
+                      break;
+                    }
+                  }
+                }
+                if (!actually_removed) {
+                  if (self) {
+                    self->Reply(sid, rid, false,
+                                base::Value("archived_not_found"));
+                  }
+                  return;
+                }
+                std::string archived_space_id;
+                if (const std::string* sp =
+                        backup_item.FindString("spaceId");
+                    sp && !sp->empty()) {
+                  archived_space_id = *sp;
+                }
+                content::WebContents* created_wc = nullptr;
+                BrowserWindowInterface* target_browser = nullptr;
+                if (ProfileManager* pm = g_browser_process
+                                             ? g_browser_process->profile_manager()
+                                             : nullptr) {
+                  if (Profile* rp = pm->GetProfileByPath(restore_profile_path)) {
+                    BrowserWindowInterface* preferred =
+                        self ? self->GetActiveBrowser() : nullptr;
+                    auto reopened = ReopenUrlInProfile(
+                        rp, restore_url, /*foreground=*/true, preferred);
+                    created_wc = reopened.first;
+                    target_browser = reopened.second;
+                  }
+                }
+                if (!created_wc) {
+                  // Target Profile closed while WriteProfile was in flight:
+                  // put the archived item back so it is never silently lost.
+                  if (auto* s = ZanSharedStore::GetInstance()) {
+                    s->WriteProfile(
+                        restore_pid,
+                        MakeCollectionUpsertPatch("archivedTabs",
+                                                  std::move(backup_item)),
+                        0,
+                        base::BindOnce([](bool, uint64_t, std::string,
+                                          base::DictValue) {}));
+                  }
+                  if (self) {
+                    self->Reply(sid, rid, false,
+                                base::Value("profile_window_closed"));
+                  }
+                  return;
+                }
+                // Apply restored spaceId to the ACTUAL sidebar owning
+                // `target_browser` (even if the initiating window closed while
+                // WriteProfile was in flight and another window opened the tab).
+                if (!archived_space_id.empty()) {
+                  ZanInvarSidebar* target_sidebar =
+                      FindSidebarForBrowser(target_browser);
+                  if (!target_sidebar && self &&
+                      self->GetActiveBrowser() == target_browser) {
+                    target_sidebar = self.get();
+                  }
+                  if (target_sidebar) {
+                    const int new_tid =
+                        sessions::SessionTabHelper::IdForTab(created_wc).id();
+                    if (new_tid > 0) {
+                      TabPlacement restored_pl{archived_space_id, std::string(),
+                                               restore_url, true};
+                      target_sidebar->committed_tab_placements_[new_tid] =
+                          restored_pl;
+                      target_sidebar->tab_placements_[new_tid] =
+                          std::move(restored_pl);
+                      target_sidebar->PersistTabSlots(restore_pid);
+                      target_sidebar->PushSnapshot();
+                    }
+                  }
+                }
+                if (self) {
+                  self->Reply(sid, rid, true, base::Value(true));
+                }
+              },
+              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, pid,
+              prof->GetPath(), *id, url, std::move(archived_backup)));
+      return;
+    }
+  }
+
+  if (method == "createSpace" || method == "deleteSpace") {
+    Profile* host_profile = browser_->GetProfile();
+    auto* store = ZanSharedStore::GetInstance();
+    if (!host_profile || host_profile->IsOffTheRecord() ||
+        host_profile->IsGuestSession() || !store) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("global_store_unavailable"));
+      return;
+    }
+    auto send_write_reply = base::BindOnce(
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+           bool ok, uint64_t /*ver*/, std::string err,
+           base::DictValue /*applied*/) {
+          if (!self) {
+            return;
+          }
+          self->Reply(sid, rid, ok,
+                      ok ? base::Value(true) : base::Value(std::move(err)));
+        },
+        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+    if (method == "createSpace") {
+      const std::string* raw_name = params.FindString("name");
+      std::string name = raw_name ? *raw_name : std::string();
+      base::TrimWhitespaceASCII(name, base::TRIM_ALL, &name);
+      if (name.empty()) {
+        Reply(reply_surface_id, req_id, false, base::Value("missing_name"));
+        return;
+      }
+      const std::string* req_pid = params.FindString("profileId");
+      const std::string pid =
+          (req_pid && ZanSharedStore::IsSafeProfileId(*req_pid))
+              ? *req_pid
+              : GetActiveProfileId();
+      base::DictValue sp;
+      sp.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
+      sp.Set("name", name);
+      sp.Set("profileId", pid.empty() ? "Default" : pid);
+      store->WriteGlobal(MakeCollectionUpsertPatch("spaces", std::move(sp)),
+                         reinterpret_cast<uintptr_t>(this),
+                         std::move(send_write_reply));
+      return;
+    }
+    const std::string* id = params.FindString("id");
+    if (!id || id->empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
+      return;
+    }
+    // Delegate atomically to ZanSharedStore::DeleteSpace on the FIFO io_runner_
+    // so concurrent windows cannot delete the last Space and re-homing always
+    // updates the Space's ACTUAL owner Profile on disk.
+    store->DeleteSpace(*id, reinterpret_cast<uintptr_t>(this),
+                       std::move(send_write_reply));
+    return;
+  }
+
+  if (method == "createProfile") {
+    if (!profiles::IsProfileCreationAllowed()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("profile_creation_disallowed"));
+      return;
+    }
+    const std::string* raw_name = params.FindString("name");
+    std::string name = raw_name ? *raw_name : std::string();
+    base::TrimWhitespaceASCII(name, base::TRIM_ALL, &name);
+    if (name.empty()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("missing_profile_name"));
+      return;
+    }
+    ProfileManager* pm =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    if (!pm) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("profile_manager_unavailable"));
+      return;
+    }
+    ProfileManager::CreateMultiProfileAsync(
+        base::UTF8ToUTF16(name), /*icon_index=*/0, /*is_hidden=*/false,
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+               Profile* created) {
+              if (!self) {
+                return;
+              }
+              if (!created) {
+                self->Reply(sid, rid, false,
+                            base::Value("create_profile_failed"));
+                return;
+              }
+              self->PushSnapshot();
+              base::DictValue info;
+              info.Set("id", ProfileIdFor(created));
+              self->Reply(sid, rid, true, base::Value(std::move(info)));
+            },
+            weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+    return;
+  }
+
   Reply(reply_surface_id, req_id, false, base::Value("unknown_method"));
 }
 
@@ -841,6 +2425,27 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
                    : !IsTopToolbarHiddenForBrowser(browser_));
   snap.Set("sidebarWidth",
            state_controller_ ? state_controller_->GetUncollapsedWidth() : 240);
+  snap.Set("sidebarExpandOnHover",
+           state_controller_ ? state_controller_->IsExpandOnHoverEnabled()
+                             : false);
+
+  base::ListValue profiles_out;
+  if (ProfileManager* pm =
+          g_browser_process ? g_browser_process->profile_manager() : nullptr) {
+    for (ProfileAttributesEntry* entry :
+         pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+      if (!entry || entry->IsOmitted()) {
+        continue;
+      }
+      const std::string pid = entry->GetPath().BaseName().AsUTF8Unsafe();
+      base::DictValue out;
+      out.Set("id", pid);
+      out.Set("name", base::UTF16ToUTF8(entry->GetName()));
+      out.Set("active", pid == active_profile_id);
+      profiles_out.Append(std::move(out));
+    }
+  }
+  snap.Set("profiles", std::move(profiles_out));
 
   base::ListValue spaces_out;
   for (const base::Value& item : cached_spaces_) {
@@ -880,10 +2485,79 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   }
   snap.Set("favorites", std::move(favorites_out));
 
+  base::ListValue folders_out;
+  base::ListValue archived_out;
+  if (cached_favorites_profile_id_ == active_profile_id) {
+    for (const base::Value& item : cached_folders_) {
+      if (const base::DictValue* f = item.GetIfDict()) {
+        const std::string* id = f->FindString("id");
+        const std::string* name = f->FindString("name");
+        if (!id || id->empty()) {
+          continue;
+        }
+        base::DictValue out;
+        out.Set("id", *id);
+        out.Set("name", (name && !name->empty()) ? *name : *id);
+        if (const std::string* sp = f->FindString("spaceId");
+            sp && !sp->empty()) {
+          out.Set("spaceId", *sp);
+        }
+        out.Set("collapsed", f->FindBool("collapsed").value_or(false));
+        base::ListValue items_out;
+        if (const base::ListValue* items = f->FindList("items")) {
+          for (const base::Value& child : *items) {
+            if (const base::DictValue* cd = child.GetIfDict()) {
+              const std::string* curl = cd->FindString("url");
+              if (!curl || curl->empty()) {
+                continue;
+              }
+              base::DictValue ci;
+              if (const std::string* cid = cd->FindString("id")) {
+                ci.Set("id", *cid);
+              }
+              if (const std::string* ctitle = cd->FindString("title")) {
+                ci.Set("title", *ctitle);
+              }
+              ci.Set("url", *curl);
+              items_out.Append(std::move(ci));
+            }
+          }
+        }
+        out.Set("items", std::move(items_out));
+        folders_out.Append(std::move(out));
+      }
+    }
+    size_t archived_emitted = 0;
+    for (const base::Value& item : cached_archived_tabs_) {
+      if (archived_emitted >= 200u) {
+        break;
+      }
+      if (const base::DictValue* a = item.GetIfDict()) {
+        const std::string* id = a->FindString("id");
+        const std::string* url = a->FindString("url");
+        if (!id || id->empty() || !url || url->empty()) {
+          continue;
+        }
+        base::DictValue out;
+        out.Set("id", *id);
+        if (const std::string* title = a->FindString("title")) {
+          out.Set("title", *title);
+        }
+        out.Set("url", *url);
+        archived_out.Append(std::move(out));
+        archived_emitted++;
+      }
+    }
+  }
+  snap.Set("folders", std::move(folders_out));
+  snap.Set("archivedTotalCount", static_cast<int>(archived_out.size()));
+  snap.Set("archivedTabs", std::move(archived_out));
+
   base::ListValue tabs;
   int active_tab_id = -1;
   bool can_go_back = false;
   bool can_go_forward = false;
+  bool split_active = false;
   std::string active_url;
 
   if (BrowserWindowInterface* active_browser = GetActiveBrowser()) {
@@ -895,17 +2569,31 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           continue;
         }
         const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+        const bool in_split = model->GetSplitForTab(i).has_value();
         base::DictValue entry;
         entry.Set("id", tab_id);
         entry.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
         const std::string url = wc->GetVisibleURL().spec();
         entry.Set("url", url);
         entry.Set("pinned", model->IsTabPinned(i));
+        entry.Set("inSplit", in_split);
         entry.Set("loading", wc->IsLoading());
+        if (auto pit = tab_placements_.find(tab_id);
+            pit != tab_placements_.end()) {
+          if (!pit->second.space_id.empty()) {
+            entry.Set("spaceId", pit->second.space_id);
+          }
+          if (!pit->second.folder_id.empty()) {
+            entry.Set("folderId", pit->second.folder_id);
+          }
+        } else if (!active_space_id_.empty()) {
+          entry.Set("spaceId", active_space_id_);
+        }
         PopulateTabMeta(wc, entry);
         if (i == active_index) {
           active_tab_id = tab_id;
           active_url = url;
+          split_active = in_split;
           can_go_back = wc->GetController().CanGoBack();
           can_go_forward = wc->GetController().CanGoForward();
         }
@@ -916,6 +2604,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
 
   snap.Set("activeTabId", active_tab_id);
   snap.Set("activeUrl", active_url);
+  snap.Set("splitActive", split_active);
   snap.Set("canGoBack", can_go_back);
   snap.Set("canGoForward", can_go_forward);
   snap.Set("tabs", std::move(tabs));

@@ -46,6 +46,12 @@ class ZanSharedStore {
   void DeleteProfile(const std::string& profile_id,
                      uintptr_t origin_id,
                      WriteCallback callback);
+  // Atomically deletes a Space on the FIFO io_runner_: refuses deleting the
+  // last Space even across concurrent windows, and re-homes folders/tabMeta/
+  // tabSlotsByWindow in the Space's ACTUAL owner Profile before updating global.
+  void DeleteSpace(const std::string& space_id,
+                   uintptr_t origin_id,
+                   WriteCallback callback);
 
   base::CallbackListSubscription RegisterChangeCallback(
       ChangeCallbackList::CallbackType callback);
@@ -95,6 +101,7 @@ class ZanSharedStore {
                                  std::string profile_id,
                                  base::DictValue patch);
   IoWriteResult DeleteProfileOnIo(base::FilePath root, std::string profile_id);
+  IoWriteResult DeleteSpaceOnIo(base::FilePath root, std::string space_id);
 
   scoped_refptr<base::SequencedTaskRunner> io_runner_;
   base::FilePath root_dir_;

@@ -31,6 +31,10 @@ let stores_by_wid : Map[Int, SidebarStore] = Map::new()
 fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
   let req = next_req_id.v
   next_req_id.v = req + 1L
+  match stores_by_wid.get(surface_id) {
+    Some(store) => store.track_invoke(req, method)
+    None => ()
+  }
   let m_bytes = method.to_bytes()
   let p_bytes = params_json.to_bytes()
   c_zan_bridge_invoke_json(
@@ -125,12 +129,20 @@ pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> U
 }
 
 pub extern "C" fn zan_pion_invoke_reply(
-  _surface_id : Int,
-  _req_id : Int64,
-  _ok : Int,
-  _json_cstr : Ptr,
+  surface_id : Int,
+  req_id : Int64,
+  ok : Int,
+  json_cstr : Ptr,
 ) -> Unit {
-  ()
+  match stores_by_wid.get(surface_id) {
+    Some(store) => {
+      let raw = cstr_to_str(json_cstr)
+      ui::in_window(surface_id, fn() -> Unit {
+        store.handle_invoke_reply(req_id, ok != 0, raw)
+      })
+    }
+    None => ()
+  }
 }
 
 pub extern "C" fn zan_pion_set_insets(
