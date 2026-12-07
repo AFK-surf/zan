@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeTopRowCaptionPadding, describeUpdateStatus, formatUpdateNotice } from "../core/updateStatus";
+import { computeTopRowCaptionPadding, describeUpdateStatus, fetchUpdateStatus, formatUpdateNotice } from "../core/updateStatus";
 import {
   cleanTrackingUrl,
   contrastRatio,
@@ -1680,5 +1680,55 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       "toggleTabPictureInPicture",
       "setAutoPipMode",
     ]);
+  });
+
+  it("fetchUpdateStatus uses XMLHttpRequest on chrome:// WebUI and falls back when fetch rejects", async () => {
+    const origWindow = globalThis.window;
+    const origFetch = globalThis.fetch;
+    const origXhr = globalThis.XMLHttpRequest;
+    const xhrRequests: string[] = [];
+
+    class FakeXhr {
+      status = 200;
+      responseText = "";
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      open(_method: string, url: string) {
+        xhrRequests.push(url);
+      }
+      send() {
+        this.responseText = JSON.stringify({ state: "up_to_date", currentVersion: "0.3.3" });
+        this.onload?.();
+      }
+    }
+
+    try {
+      // 1) chrome:// WebUI skips fetch() completely and reads via XMLHttpRequest
+      (globalThis as unknown as { window: unknown }).window = { location: { protocol: "chrome:" } };
+      (globalThis as unknown as { XMLHttpRequest: unknown }).XMLHttpRequest = FakeXhr;
+      let fetchCalls = 0;
+      (globalThis as unknown as { fetch: unknown }).fetch = async () => {
+        fetchCalls++;
+        throw new TypeError('Fetch API cannot load chrome://zan-shell.top-chrome/update-status.json. URL scheme "chrome" is not supported.');
+      };
+      const chromeRes = await fetchUpdateStatus();
+      expect(fetchCalls).toBe(0);
+      expect(xhrRequests).toEqual(["/update-status.json"]);
+      expect(chromeRes?.state).toBe("up_to_date");
+      expect(chromeRes?.currentVersion).toBe("0.3.3");
+
+      // 2) non-chrome protocol falls back to XHR if fetch throws
+      xhrRequests.length = 0;
+      (globalThis as unknown as { window: unknown }).window = { location: { protocol: "http:" } };
+      const fallbackRes = await fetchUpdateStatus();
+      expect(fetchCalls).toBe(1);
+      expect(xhrRequests).toEqual(["/update-status.json"]);
+      expect(fallbackRes?.currentVersion).toBe("0.3.3");
+    } finally {
+      (globalThis as unknown as { window: unknown }).window = origWindow;
+      (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+      (globalThis as unknown as { XMLHttpRequest: unknown }).XMLHttpRequest = origXhr;
+    }
   });
 });

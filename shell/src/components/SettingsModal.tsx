@@ -21,20 +21,30 @@ const FOCUSABLE_SELECTOR =
 export function SettingsModal({
   shell,
   isMac,
+  initialTab,
   onClose,
 }: {
   shell: ZanShellStore;
   isMac: boolean;
+  initialTab?: "general" | "shortcuts";
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"shortcuts" | "general">("shortcuts");
+  const [tab, setTab] = useState<"general" | "shortcuts">(initialTab ?? "general");
   const [recordingId, setRecordingId] = useState<ZanShortcutId | null>(null);
   const [notice, setNotice] = useState<string>("");
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const shortcutsTabRef = useRef<HTMLButtonElement | null>(null);
   const generalTabRef = useRef<HTMLButtonElement | null>(null);
+  const shortcutsTabRef = useRef<HTMLButtonElement | null>(null);
+
+  const openChromiumPage = useCallback(
+    (action: () => void | Promise<void>) => {
+      onClose();
+      void action();
+    },
+    [onClose],
+  );
 
   // Move focus into the dialog on mount and restore focus to the opener on unmount.
   useEffect(() => {
@@ -185,20 +195,6 @@ export function SettingsModal({
 
           <div className="zan-settings-tabs" role="tablist" aria-label="Settings sections">
             <button
-              ref={shortcutsTabRef}
-              id="zan-settings-tab-shortcuts"
-              type="button"
-              role="tab"
-              aria-selected={tab === "shortcuts"}
-              aria-controls="zan-settings-panel-shortcuts"
-              tabIndex={tab === "shortcuts" ? 0 : -1}
-              className={`zan-settings-tab${tab === "shortcuts" ? " is-active" : ""}`}
-              onClick={() => setTab("shortcuts")}
-              onKeyDown={handleTabKeyDown}
-            >
-              Shortcuts
-            </button>
-            <button
               ref={generalTabRef}
               id="zan-settings-tab-general"
               type="button"
@@ -214,6 +210,20 @@ export function SettingsModal({
               onKeyDown={handleTabKeyDown}
             >
               General
+            </button>
+            <button
+              ref={shortcutsTabRef}
+              id="zan-settings-tab-shortcuts"
+              type="button"
+              role="tab"
+              aria-selected={tab === "shortcuts"}
+              aria-controls="zan-settings-panel-shortcuts"
+              tabIndex={tab === "shortcuts" ? 0 : -1}
+              className={`zan-settings-tab${tab === "shortcuts" ? " is-active" : ""}`}
+              onClick={() => setTab("shortcuts")}
+              onKeyDown={handleTabKeyDown}
+            >
+              Shortcuts
             </button>
           </div>
 
@@ -504,6 +514,58 @@ export function SettingsModal({
                 );
               })()}
 
+              <div className="zan-settings-section-label">Chromium &amp; Extensions</div>
+              <div className="zan-settings-quick-links">
+                <button
+                  type="button"
+                  className="zan-settings-link-btn"
+                  onClick={() => openChromiumPage(() => void shell.executeCommand("openSettings"))}
+                >
+                  <ShellIcon name="sliders" size={12} />
+                  <span>Chromium Settings</span>
+                </button>
+                <button
+                  type="button"
+                  className="zan-settings-link-btn"
+                  onClick={() => openChromiumPage(() => void shell.openExtensionsPage())}
+                >
+                  <ShellIcon name="puzzle" size={12} />
+                  <span>Extensions</span>
+                </button>
+                <button
+                  type="button"
+                  className="zan-settings-link-btn"
+                  onClick={() => openChromiumPage(() => void shell.bridge.createTab("chrome://password-manager/passwords"))}
+                >
+                  <ShellIcon name="lock" size={12} />
+                  <span>Passwords</span>
+                </button>
+                <button
+                  type="button"
+                  className="zan-settings-link-btn"
+                  onClick={() => openChromiumPage(() => void shell.executeCommand("openDownloads"))}
+                >
+                  <ShellIcon name="download" size={12} />
+                  <span>Downloads</span>
+                </button>
+                <button
+                  type="button"
+                  className="zan-settings-link-btn"
+                  onClick={() => openChromiumPage(() => void shell.executeCommand("openBookmarks"))}
+                >
+                  <ShellIcon name="bookmark" size={12} />
+                  <span>Bookmarks</span>
+                </button>
+                <button
+                  type="button"
+                  className="zan-settings-link-btn"
+                  onClick={() => openChromiumPage(() => void shell.executeCommand("openHistory"))}
+                >
+                  <ShellIcon name="clock" size={12} />
+                  <span>History</span>
+                </button>
+              </div>
+
               <div className="zan-settings-footer" style={{ marginTop: "auto" }}>
                 <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
                   Default sidebar toggle: {formatShortcutBinding(DEFAULT_SHORTCUTS.toggle_sidebar, isMac)}
@@ -511,10 +573,7 @@ export function SettingsModal({
                 <button
                   type="button"
                   className="zan-settings-link-btn"
-                  onClick={() => {
-                    onClose();
-                    void shell.executeCommand("openSettings");
-                  }}
+                  onClick={() => openChromiumPage(() => void shell.executeCommand("openSettings"))}
                 >
                   <ShellIcon name="external-link" size={12} />
                   <span>Open Chromium Settings</span>

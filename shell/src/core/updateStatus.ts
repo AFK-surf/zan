@@ -40,16 +40,60 @@ export function computeTopRowCaptionPadding(opts: {
   return { hasCaptionInset: true, paddingLeft: Math.max(0, left - 8) };
 }
 
-export async function fetchUpdateStatus(): Promise<UpdateStatusPayload | null> {
-  if (typeof fetch !== "function") return null;
+function readTextViaXhr(url: string): Promise<string | null> {
+  if (typeof XMLHttpRequest !== "function") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open("GET", url, true);
+      xhr.onload = () => {
+        if ((xhr.status >= 200 && xhr.status < 300) || (xhr.status === 0 && xhr.responseText)) {
+          resolve(xhr.responseText);
+        } else {
+          resolve(null);
+        }
+      };
+      xhr.onerror = () => resolve(null);
+      xhr.onabort = () => resolve(null);
+      xhr.send();
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function parseUpdateStatusText(text: string | null): UpdateStatusPayload | null {
+  if (!text) return null;
   try {
-    const res = await fetch("/update-status.json", { cache: "no-store" });
-    if (!res.ok) return null;
-    const parsed = (await res.json()) as UpdateStatusPayload;
+    const parsed = JSON.parse(text) as UpdateStatusPayload;
     return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
+}
+
+export async function fetchUpdateStatus(): Promise<UpdateStatusPayload | null> {
+  const url = "/update-status.json";
+  const isChromeProtocol =
+    typeof window !== "undefined" && window.location?.protocol === "chrome:";
+
+  // Chromium WebUI rejects fetch() on chrome:// URLs ("URL scheme 'chrome' is not supported"),
+  // while XMLHttpRequest is handled directly by ZanShellDataSource.
+  if (isChromeProtocol) {
+    return parseUpdateStatusText(await readTextViaXhr(url));
+  }
+
+  if (typeof fetch === "function") {
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return null;
+      const parsed = (await res.json()) as UpdateStatusPayload;
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return parseUpdateStatusText(await readTextViaXhr(url));
+    }
+  }
+  return parseUpdateStatusText(await readTextViaXhr(url));
 }
 
 export function describeUpdateStatus(

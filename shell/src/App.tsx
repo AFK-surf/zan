@@ -10,6 +10,7 @@ import {
 import type { ShellTab } from "./core/types";
 import { Sidebar } from "./components/Sidebar";
 import { CommandPalette } from "./components/CommandPalette";
+import { SettingsModal } from "./components/SettingsModal";
 import { ShellOverlays } from "./components/Overlays";
 import { PageStage } from "./components/PageStage";
 import { ShellIcon } from "./components/Icons";
@@ -140,7 +141,7 @@ export function App() {
         shell.toggleAppearance();
       } else if (matchesShortcutEvent(e, sc.open_settings, isMac)) {
         e.preventDefault();
-        shell.setOverlay({ kind: "settings" });
+        shell.openSettings("general");
       } else if (matchesShortcutEvent(e, sc.show_shortcuts, isMac)) {
         e.preventDefault();
         shell.setOverlay({ kind: "shortcuts" });
@@ -214,6 +215,15 @@ export function App() {
             initialQuery={shell.overlay.initialQuery}
             isMac={isMac}
             compact={viewportW < 520}
+            onClose={shell.closeCmdK}
+          />
+        )}
+        {shell.overlay.kind === "settings" && (
+          <SettingsModal
+            key={`settings:${shell.overlay.initialTab ?? "general"}`}
+            shell={shell}
+            isMac={isMac}
+            initialTab={shell.overlay.initialTab}
             onClose={shell.closeCmdK}
           />
         )}

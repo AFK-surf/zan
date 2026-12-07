@@ -128,7 +128,6 @@ const OVERLAY_FORWARDED_ACTIONS = new Set([
   "discard_tab",
   "reopen_tab",
   "shortcuts",
-  "open_zan_settings",
   "check_for_updates",
   "capture_screenshot",
   "copy_url",
@@ -1035,6 +1034,11 @@ export function useZanShell() {
   const [overlay, setOverlay] = useState<ActiveOverlay>(() => {
     if (surface === "overlay") {
       const intentParam = initialUrlParam("intent");
+      if (intentParam === "settings") {
+        const scopeParam = initialUrlParam("scope");
+        const initialTab = scopeParam === "shortcuts" ? "shortcuts" : "general";
+        return { kind: "settings", initialTab };
+      }
       const intent: ZanCmdKIntent =
         intentParam === "navigate" || intentParam === "newTab" ? intentParam : "command";
       const scope: ZanCmdKScope = initialUrlParam("scope") === "tabs" ? "tabs" : "all";
@@ -1043,6 +1047,10 @@ export function useZanShell() {
     }
     if (initialView === "palette") {
       return { kind: "cmdk", intent: "command", scope: "all", initialQuery: "", seq: 1 };
+    }
+    if (initialView === "settings") {
+      const scopeParam = initialUrlParam("scope");
+      return { kind: "settings", initialTab: scopeParam === "shortcuts" ? "shortcuts" : "general" };
     }
     if (initialView === "spaceTheme") return { kind: "spaceTheme", spaceId: data.activeSpaceId };
     return { kind: "none" };
@@ -1164,10 +1172,18 @@ export function useZanShell() {
         if (req.targetWindowId) {
           overlayTargetWindowIdRef.current = req.targetWindowId;
         }
+        if (req.intent === "settings") {
+          const initialTab = req.scope === "shortcuts" ? "shortcuts" : "general";
+          setOverlay({ kind: "settings", initialTab });
+          return;
+        }
+        const intent: ZanCmdKIntent =
+          req.intent === "navigate" || req.intent === "newTab" ? req.intent : "command";
+        const scope: ZanCmdKScope = req.scope === "tabs" ? "tabs" : "all";
         setOverlay({
           kind: "cmdk",
-          intent: req.intent || "command",
-          scope: req.scope || "all",
+          intent,
+          scope,
           initialQuery: req.initialQuery || "",
           seq: Date.now(),
         });
@@ -1578,8 +1594,9 @@ export function useZanShell() {
 
   const openCmdK = useCallback(
     (req?: Partial<Omit<ZanOverlayRequest, "kind">>) => {
-      const intent: ZanCmdKIntent = req?.intent ?? "command";
-      const scope: ZanCmdKScope = req?.scope ?? "all";
+      const intent: ZanCmdKIntent =
+        req?.intent === "navigate" || req?.intent === "newTab" ? req.intent : "command";
+      const scope: ZanCmdKScope = req?.scope === "tabs" ? "tabs" : "all";
       const initialQuery = req?.initialQuery ?? "";
       // When the Chromium host provides a window-level floating overlay Widget, delegate to it
       // so Cmd+K floats centered across BrowserView instead of clipping inside the sidebar WebView.
@@ -1590,6 +1607,23 @@ export function useZanShell() {
         return;
       }
       setOverlay({ kind: "cmdk", intent, scope, initialQuery, seq: Date.now() });
+    },
+    [surface, hasOverlayHost, bridge, windowId],
+  );
+
+  const openSettings = useCallback(
+    (initialTab: "general" | "shortcuts" = "general") => {
+      // Reuse the window-level ZanOverlayWidget so Settings renders wide & centered over BrowserView
+      // instead of squeezing inside the 240px native sidebar WebView.
+      if (surface === "shell" && hasOverlayHost && typeof bridge.openOverlay === "function") {
+        void bridge
+          .openOverlay({ kind: "cmdk", intent: "settings", scope: initialTab, initialQuery: "", targetWindowId: windowId })
+          .catch(() => {
+            setOverlay({ kind: "settings", initialTab });
+          });
+        return;
+      }
+      setOverlay({ kind: "settings", initialTab });
     },
     [surface, hasOverlayHost, bridge, windowId],
   );
@@ -2951,7 +2985,7 @@ export function useZanShell() {
 
   // Single source of truth for /update-status.json (shared by UpdateBanner, Settings, Cmd+K).
   useEffect(() => {
-    if (surface !== "shell") return;
+    if (surface !== "shell" && overlay.kind !== "settings") return;
     let cancelled = false;
     const poll = async () => {
       const next = await fetchUpdateStatus();
@@ -2963,7 +2997,7 @@ export function useZanShell() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [surface]);
+  }, [surface, overlay.kind]);
 
   const checkForUpdates = useCallback(async () => {
     setCheckingUpdates(true);
@@ -3186,7 +3220,7 @@ export function useZanShell() {
           await executeCommand("openSettings");
           break;
         case "open_zan_settings":
-          setOverlay({ kind: "settings" });
+          openSettings("general");
           break;
         case "open_downloads":
           await executeCommand("openDownloads");
@@ -3244,6 +3278,7 @@ export function useZanShell() {
       triggerCapture,
       reloadShell,
       openCmdK,
+      openSettings,
       openExtensionsPage,
       surface,
       bridge.isNativeHost,
@@ -3466,6 +3501,7 @@ export function useZanShell() {
     overlay,
     setOverlay,
     openCmdK,
+    openSettings,
     closeCmdK,
     themePreview,
     setThemePreview,
