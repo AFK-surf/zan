@@ -565,7 +565,9 @@ func copyFileVerifiedBuf(srcPath, dstPath string, executable bool, expectedSHA s
 		return err
 	}
 	h := sha256.New()
-	n, copyErr := io.CopyBuffer(io.MultiWriter(df, h), sf, buf)
+	// Wrap *os.File as plain io.Reader so io.CopyBuffer uses our 256 KiB buf
+	// instead of *os.File.WriteTo's internal 32 KiB allocation (Go 1.22+).
+	n, copyErr := io.CopyBuffer(io.MultiWriter(df, h), struct{ io.Reader }{sf}, buf)
 	closeErr := df.Close()
 	if copyErr != nil {
 		return copyErr

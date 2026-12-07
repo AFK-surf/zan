@@ -85,6 +85,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 	type hashJob struct {
 		entryIdx int
 		fullPath string
+		linfo    os.FileInfo
 	}
 	var entries []Entry
 	var hashJobs []hashJob
@@ -137,7 +138,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 				return err
 			}
 			execBit := !opts.IgnoreExecBit && (mode&0o111 != 0)
-			hashJobs = append(hashJobs, hashJob{entryIdx: len(entries), fullPath: full})
+			hashJobs = append(hashJobs, hashJob{entryIdx: len(entries), fullPath: full, linfo: linfo})
 			entries = append(entries, Entry{
 				Path:       rel,
 				Type:       TypeFile,
@@ -181,7 +182,7 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 						return
 					}
 					job := hashJobs[i]
-					digest, size, hErr := hashFileBuf(job.fullPath, buf)
+					digest, size, hErr := hashFileVerifiedBuf(job.fullPath, job.linfo, buf)
 					if hErr != nil {
 						failed.Store(true)
 						errOnce.Do(func() { firstErr = hErr })
@@ -247,22 +248,27 @@ func HashDirForPlatform(root, plat string) (string, error) {
 
 // HashFile computes the streaming SHA-256 hex digest and byte length of a file.
 func HashFile(filePath string) (string, int64, error) {
-	return hashFileBuf(filePath, nil)
+	return hashFileVerifiedBuf(filePath, nil, nil)
 }
 
-func hashFileBuf(filePath string, buf []byte) (string, int64, error) {
+func hashFileVerifiedBuf(filePath string, expected os.FileInfo, buf []byte) (string, int64, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
-	h := sha256.New()
-	var n int64
-	if len(buf) > 0 {
-		n, err = io.CopyBuffer(h, f, buf)
-	} else {
-		n, err = io.Copy(h, f)
+	if expected != nil {
+		st, err := f.Stat()
+		if err != nil {
+			return "", 0, err
+		}
+		if !os.SameFile(expected, st) {
+			return "", 0, fmt.Errorf("file changed during scan: %s", filePath)
+		}
 	}
+	h := sha256.New()
+	// Wrap *os.File as plain io.Reader so io.CopyBuffer uses buf instead of *os.File.WriteTo (Go 1.22+).
+	n, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf)
 	if err != nil {
 		return "", 0, err
 	}

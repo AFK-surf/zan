@@ -603,7 +603,8 @@ func searchSA(I []int32, oldBytes, target []byte) (int, int) {
 	return y, int(I[en])
 }
 
-// Bspatch applies a ZBSDIFF1 patch in strict streaming mode using O(1) memory (~12 MB),
+// Bspatch applies a ZBSDIFF1 patch in strict streaming mode using bounded O(1) memory
+// (~44 MB peak, including up to 32 MiB of lazily-allocated 64 KiB read-cache blocks),
 // reading oldFile via io.ReaderAt and writing reconstructed bytes directly to out.
 func Bspatch(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, patchSize int64, out io.Writer) (int64, error) {
 	return BspatchExpected(oldFile, oldSize, patchFile, patchSize, out, -1)
