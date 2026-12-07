@@ -102,19 +102,64 @@ patchFile("chrome/browser/ui/startup/BUILD.gn", '"//chrome/browser/ui/zan:zan_sw
   )
 );
 
-patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_API_KEYS_INFOBAR", (src) => {
-  let out = replaceOnce(
-    src,
-    '#include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"',
-    '#include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
-    "infobar_utils:include_zan_switches"
-  );
-  out = replaceOnce(
-    out,
-    "  if (!google_apis::HasAPIKeyConfigured()) {",
-    "  if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR",
-    "infobar_utils:suppress_api_keys"
-  );
+patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_CRASH_BUBBLE_V2", (src) => {
+  let out = src;
+  if (!out.includes("ZAN_SUPPRESS_API_KEYS_INFOBAR")) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"',
+      '#include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+      "infobar_utils:include_zan_switches"
+    );
+    out = replaceOnce(
+      out,
+      "  if (!google_apis::HasAPIKeyConfigured()) {",
+      "  if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR",
+      "infobar_utils:suppress_api_keys"
+    );
+  }
+  if (!out.includes('#include "chrome/browser/sessions/exit_type_service.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/zan/zan_switches.h"',
+      '#include "chrome/browser/sessions/exit_type_service.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+      "infobar_utils:include_exit_type_service"
+    );
+  }
+  // Zan hides Chromium's AppMenuButton in compact chrome; showing the upstream
+  // SessionCrashedBubble hits CHECK(element) in AppMenuButton::GetAnchor on every
+  // relaunch after an unclean exit (SIGKILL/crash), causing a permanent crash loop.
+  // When suppressing the bubble, also acknowledge the crash via CrashedLock so
+  // ExitTypeService and SessionService resume normal session persistence.
+  const v2Snippet = [
+    "  // ZAN_SUPPRESS_CRASH_BUBBLE_V2",
+    "  const bool zan_has_unclean_exit =",
+    "      !is_web_app && HasPendingUncleanExit(browser->GetProfile());",
+    "  const bool zan_suppress_crash_bubble = zan::IsTopToolbarHiddenByDefault();",
+    "  const bool should_display_bubble =",
+    "      zan_has_unclean_exit && !zan_suppress_crash_bubble;",
+    "  if (zan_has_unclean_exit && zan_suppress_crash_bubble) {",
+    "    if (auto* exit_type_service =",
+    "            ExitTypeService::GetInstanceForProfile(browser->GetProfile())) {",
+    "      (void)exit_type_service->CreateCrashedLock();",
+    "    }",
+    "  }",
+  ].join("\n");
+  if (out.includes("ZAN_SUPPRESS_CRASH_BUBBLE_V1")) {
+    out = replaceOnce(
+      out,
+      "  const bool should_display_bubble =\n      !is_web_app && !zan::IsShellEnabled() &&  // ZAN_SUPPRESS_CRASH_BUBBLE_V1\n      HasPendingUncleanExit(browser->GetProfile());",
+      v2Snippet,
+      "infobar_utils:upgrade_crash_bubble_v1_to_v2"
+    );
+  } else {
+    out = replaceOnce(
+      out,
+      "  const bool should_display_bubble =\n      !is_web_app && HasPendingUncleanExit(browser->GetProfile());",
+      v2Snippet,
+      "infobar_utils:suppress_crash_bubble"
+    );
+  }
   return out;
 });
 

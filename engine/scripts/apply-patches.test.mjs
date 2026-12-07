@@ -15,7 +15,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/webui/chrome_web_ui_configs.cc": "// ZanShellUIConfig\n",
   "chrome/browser/ui/webui/BUILD.gn": '"//chrome/browser/ui/zan"\n',
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
-  "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_API_KEYS_INFOBAR\n",
+  "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// IsPointInDraggableRegion\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// zan::TryHandleBrowserShortcut\n",
@@ -274,4 +274,78 @@ test("apply-patches.mjs upgrades Windows compact topbar V3 -> V4 cleanly", () =>
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("apply-patches.mjs suppresses and acknowledges crash bubble across cold, main-patched, and V1-patched infobar_utils.cc", () => {
+  const coldInfobar = `
+#include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"
+
+void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
+  if (!google_apis::HasAPIKeyConfigured()) {
+    GoogleApiKeysInfoBarDelegate::Create();
+  }
+  const bool should_display_bubble =
+      !is_web_app && HasPendingUncleanExit(browser->GetProfile());
+}
+`;
+  const mainPatchedInfobar = `
+#include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+
+void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
+  if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR
+    GoogleApiKeysInfoBarDelegate::Create();
+  }
+  const bool should_display_bubble =
+      !is_web_app && HasPendingUncleanExit(browser->GetProfile());
+}
+`;
+  const v1PatchedInfobar = `
+#include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+
+void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
+  if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR
+    GoogleApiKeysInfoBarDelegate::Create();
+  }
+  const bool should_display_bubble =
+      !is_web_app && !zan::IsShellEnabled() &&  // ZAN_SUPPRESS_CRASH_BUBBLE_V1
+      HasPendingUncleanExit(browser->GetProfile());
+}
+`;
+  const commonStubs = {
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V2\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V4\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+  };
+  const outputs = [];
+  for (const initial of [coldInfobar, mainPatchedInfobar, v1PatchedInfobar]) {
+    const dir = createFixtureTree({
+      ...commonStubs,
+      "chrome/browser/ui/startup/infobar_utils.cc": initial,
+    });
+    try {
+      runApply(dir);
+      const out = fs.readFileSync(path.join(dir, "chrome/browser/ui/startup/infobar_utils.cc"), "utf8");
+      assert.ok(out.includes('#include "chrome/browser/sessions/exit_type_service.h"'));
+      assert.ok(out.includes('#include "chrome/browser/ui/zan/zan_switches.h"'));
+      assert.ok(out.includes("ZAN_SUPPRESS_API_KEYS_INFOBAR"));
+      assert.ok(out.includes("ZAN_SUPPRESS_CRASH_BUBBLE_V2"));
+      assert.ok(out.includes("zan::IsTopToolbarHiddenByDefault()"));
+      assert.ok(out.includes("ExitTypeService::GetInstanceForProfile(browser->GetProfile())"));
+      assert.ok(out.includes("CreateCrashedLock()"));
+      outputs.push(out);
+
+      // Second pass is idempotent
+      const log2 = runApply(dir);
+      assert.ok(log2.includes("already patched: chrome/browser/ui/startup/infobar_utils.cc"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  assert.strictEqual(outputs[1], outputs[0], "main-patched upgrade must be byte-identical to cold patch");
+  assert.strictEqual(outputs[2], outputs[0], "V1-patched upgrade must be byte-identical to cold patch");
 });

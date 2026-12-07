@@ -190,10 +190,15 @@ ZanHostHandler::~ZanHostHandler() {
   StopObserving();
 }
 
-void ZanHostHandler::StopObserving() {
+void ZanHostHandler::ResetActiveTabObservers() {
   Observe(nullptr);
   popup_blocker_observation_.Reset();
   app_banner_observation_.Reset();
+  will_discard_subscription_ = {};
+}
+
+void ZanHostHandler::StopObserving() {
+  ResetActiveTabObservers();
   pip_observation_.Reset();
   extensions_.reset();
   if (observed_model_) {
@@ -208,17 +213,27 @@ void ZanHostHandler::StopObserving() {
 }
 
 void ZanHostHandler::UpdateActiveTabObservers() {
-  Observe(nullptr);
-  popup_blocker_observation_.Reset();
-  app_banner_observation_.Reset();
+  ResetActiveTabObservers();
   if (!observed_model_) {
     return;
   }
-  content::WebContents* active_wc = observed_model_->GetActiveWebContents();
+  const int active_index = observed_model_->active_index();
+  if (active_index < 0 || active_index >= observed_model_->count()) {
+    return;
+  }
+  tabs::TabInterface* active_tab = observed_model_->GetTabAtIndex(active_index);
+  if (!active_tab) {
+    return;
+  }
+  content::WebContents* active_wc = active_tab->GetContents();
   if (!active_wc) {
     return;
   }
   Observe(active_wc);
+  will_discard_subscription_ =
+      active_tab->RegisterWillDiscardContents(base::BindRepeating(
+          &ZanHostHandler::OnActiveTabWillDiscardContents,
+          base::Unretained(this)));
   if (auto* helper =
           blocked_content::PopupBlockerTabHelper::FromWebContents(active_wc);
       helper && helper->manager()) {
@@ -230,10 +245,20 @@ void ZanHostHandler::UpdateActiveTabObservers() {
   }
 }
 
-void ZanHostHandler::WebContentsDestroyed() {
+void ZanHostHandler::OnActiveTabWillDiscardContents(
+    tabs::TabInterface* tab,
+    content::WebContents* old_contents,
+    content::WebContents* new_contents) {
+  // Detach observers tied to the outgoing WebContents/TabFeatures before
+  // discard tears down AppBannerManagerDesktop or PopupBlockerTabHelper.
+  // OnTabStripModelChanged(kReplaced) will re-attach if the tab remains active.
+  Observe(nullptr);
   popup_blocker_observation_.Reset();
   app_banner_observation_.Reset();
-  Observe(nullptr);
+}
+
+void ZanHostHandler::WebContentsDestroyed() {
+  ResetActiveTabObservers();
 }
 
 void ZanHostHandler::BlockedUrlAdded(int32_t id, const GURL& url) {
@@ -329,11 +354,33 @@ void ZanHostHandler::OnJavascriptDisallowed() {
 }
 
 void ZanHostHandler::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
-  Observe(nullptr);
-  popup_blocker_observation_.Reset();
-  app_banner_observation_.Reset();
+  ResetActiveTabObservers();
   if (observed_model_ == tab_strip_model) {
     observed_model_ = nullptr;
+  }
+}
+
+void ZanHostHandler::OnTabWillBeRemoved(tabs::TabInterface* tab, int index) {
+  if (!tab) {
+    return;
+  }
+  // TabStripModel::RemoveTabFromIndexImpl calls DestroyTabFeatures() — which
+  // destroys AppBannerManagerDesktop (an ObserverList with check_empty=true) —
+  // BEFORE OnTabStripModelChanged and BEFORE WebContentsDestroyed. Reset our
+  // active-tab observations eagerly before TabFeatures tear down.
+  content::WebContents* tab_wc = tab->GetContents();
+  if (!tab_wc) {
+    return;
+  }
+  bool matches_observed = (tab_wc == web_contents());
+  if (!matches_observed && app_banner_observation_.IsObserving()) {
+    if (auto* banner_mgr = webapps::AppBannerManager::FromWebContents(tab_wc);
+        banner_mgr && app_banner_observation_.IsObservingSource(banner_mgr)) {
+      matches_observed = true;
+    }
+  }
+  if (matches_observed) {
+    ResetActiveTabObservers();
   }
 }
 

@@ -46,6 +46,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
       TabStripModel* tab_strip_model,
       const TabStripModelChange& change,
       const TabStripSelectionChange& selection) override;
+  void OnTabWillBeRemoved(tabs::TabInterface* tab, int index) override;
   void OnTabChangedAt(tabs::TabInterface* tab,
                       TabChangeType change_type) override;
   void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
@@ -72,7 +73,11 @@ class ZanHostHandler : public content::WebUIMessageHandler,
 
  private:
   void StopObserving();
+  void ResetActiveTabObservers();
   void UpdateActiveTabObservers();
+  void OnActiveTabWillDiscardContents(tabs::TabInterface* tab,
+                                      content::WebContents* old_contents,
+                                      content::WebContents* new_contents);
   void SubscribeToNativeSurfaces();
   void EmitOverlayRequest(const base::Value& request);
   void HandleInvoke(const base::ListValue& args);
@@ -100,6 +105,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   // before the sidebar WebContents that owns this handler.
   base::CallbackListSubscription peek_state_subscription_;
   base::CallbackListSubscription overlay_request_subscription_;
+  base::CallbackListSubscription will_discard_subscription_;
   base::ScopedObservation<blocked_content::UrlListManager,
                           blocked_content::UrlListManager::Observer>
       popup_blocker_observation_{this};
