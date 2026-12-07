@@ -2408,3 +2408,67 @@ input:focus-visible,
   font-size: var(--tx-footnote);
   color: var(--ink-secondary);
 }
+
+.zan-update-banner {
+  margin: var(--sp-4) var(--sp-8) 0;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--sp-8);
+  background: var(--row-hover);
+  border: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zan-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent, #22c55e);
+  flex-shrink: 0;
+}
+
+.zan-update-banner.is-warn .zan-update-dot {
+  background: #f59e0b;
+}
+
+.zan-update-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.zan-update-title {
+  font-size: var(--tx-footnote);
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zan-update-detail {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zan-update-dismiss {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-tertiary);
+  flex-shrink: 0;
+}
+
+.zan-update-dismiss:hover {
+  background: var(--row-hover);
+  color: var(--ink);
+}

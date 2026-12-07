@@ -194,26 +194,59 @@ try {
   console.log("Staging Windows payload ...");
   copyTree(chromeRoot, payloadDir);
   copyTree(shellPublicDir, path.join(payloadDir, "zan-shell"));
+  fs.writeFileSync(
+    path.join(payloadDir, "zan-version.json"),
+    `${JSON.stringify({ version, engineVersion: manifest.engineVersion, platform: "win32-x64" }, null, 2)}\n`,
+  );
 
-  // Windowless launcher for portable zip users (dedicated Zan User Data dir, no flashing cmd window)
+  // Compile Windows native GUI ZanLauncher.exe (-H=windowsgui, zero console flash) and zan-updater.exe
+  const updaterDir = path.join(rootDir, "updater");
+  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
+    console.log("Compiling win32-x64 ZanLauncher.exe & zan-updater.exe ...");
+    run(
+      "go",
+      ["build", "-trimpath", "-ldflags", "-H=windowsgui -s -w", "-o", path.join(payloadDir, "ZanLauncher.exe"), "./cmd/zan-launcher"],
+      { cwd: updaterDir, env: { ...process.env, GOOS: "windows", GOARCH: "amd64", CGO_ENABLED: "0" } },
+    );
+    run(
+      "go",
+      ["build", "-trimpath", "-ldflags", "-s -w", "-o", path.join(payloadDir, "zan-updater.exe"), "./cmd/zan-updater"],
+      { cwd: updaterDir, env: { ...process.env, GOOS: "windows", GOARCH: "amd64", CGO_ENABLED: "0" } },
+    );
+  }
+
+  // Windowless launcher for portable zip users (delegates to ZanLauncher.exe when present)
   fs.writeFileSync(
     path.join(payloadDir, "Launch Zan.vbs"),
     [
       'Set fso = CreateObject("Scripting.FileSystemObject")',
       'dir = fso.GetParentFolderName(WScript.ScriptFullName)',
       'Set sh = CreateObject("WScript.Shell")',
-      'localApp = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%")',
-      'userData = localApp & "\\Zan\\User Data"',
-      'sh.Run """" & dir & "\\chrome.exe"" --zan-shell-dir=""" & dir & "\\zan-shell"" --user-data-dir=""" & userData & """", 1, False',
+      'If fso.FileExists(dir & "\\ZanLauncher.exe") Then',
+      '  sh.Run """" & dir & "\\ZanLauncher.exe""", 1, False',
+      'Else',
+      '  localApp = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%")',
+      '  userData = localApp & "\\Zan\\User Data"',
+      '  sh.Run """" & dir & "\\chrome.exe"" --zan-shell-dir=""" & dir & "\\zan-shell"" --user-data-dir=""" & userData & """", 1, False',
+      'End If',
       "",
     ].join("\r\n"),
   );
   fs.writeFileSync(
     path.join(payloadDir, "zan.cmd"),
-    '@echo off\r\nstart "" "%~dp0chrome.exe" --zan-shell-dir="%~dp0zan-shell" --user-data-dir="%LOCALAPPDATA%\\Zan\\User Data" %*\r\n',
+    '@echo off\r\nif exist "%~dp0ZanLauncher.exe" (\r\n  start "" "%~dp0ZanLauncher.exe" %*\r\n) else (\r\n  start "" "%~dp0chrome.exe" --zan-shell-dir="%~dp0zan-shell" --user-data-dir="%LOCALAPPDATA%\\Zan\\User Data" %*\r\n)\r\n',
   );
 
   fs.mkdirSync(outDir, { recursive: true });
+
+  if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
+    const treeHash = execFileSync("go", ["run", "./cmd/zan-release-tool", "tree-hash", "--dir", payloadDir], {
+      cwd: updaterDir,
+      encoding: "utf8",
+    }).trim();
+    fs.writeFileSync(path.join(outDir, `Zan-${version}-win32-x64.tree-sha256`), `${treeHash}\n`);
+    console.log(`Tree SHA-256: ${treeHash}`);
+  }
 
   // 3. Create portable zip (pass paths via env to avoid any PowerShell string interpolation)
   const zipOut = path.join(outDir, `Zan-${version}-win32-x64.zip`);
@@ -235,35 +268,12 @@ try {
   console.log(`Packaged portable zip: ${zipOut}`);
   console.log(`SHA-256:               ${zipSha}`);
 
-  // 4. Build one-click NSIS installer (.exe) with exact generated uninstall manifest (zero RMDir /r)
+  // 4. Build one-click NSIS installer (.exe) with Squirrel-style versioned layout (app-<version>\)
   if (!skipInstaller) {
     const makensis = findMakensis();
     if (!makensis) {
       throw new Error("makensis not found (install NSIS 3.x or pass --skip-installer for portable zip only)");
     }
-
-    const manifestLines = [];
-    const relDirs = [];
-    const walkManifest = (curDir, relBase) => {
-      for (const entry of fs.readdirSync(curDir, { withFileTypes: true })) {
-        const rel = relBase ? `${relBase}\\${entry.name}` : entry.name;
-        const full = path.join(curDir, entry.name);
-        if (entry.isDirectory()) {
-          walkManifest(full, rel);
-          relDirs.push(rel);
-        } else {
-          manifestLines.push(`Delete "$INSTDIR\\${rel}"`);
-        }
-      }
-    };
-    walkManifest(payloadDir, "");
-    // Sort directories deepest-first so non-recursive RMDir cleans nested Zan folders cleanly
-    relDirs.sort((a, b) => b.split("\\").length - a.split("\\").length);
-    for (const d of relDirs) {
-      manifestLines.push(`RMDir "$INSTDIR\\${d}"`);
-    }
-    const manifestPath = path.join(stageRoot, "uninstall-manifest.nsh");
-    fs.writeFileSync(manifestPath, `${manifestLines.join("\r\n")}\r\n`);
 
     const exeOut = path.join(outDir, `Zan-Setup-${version}-win32-x64.exe`);
     fs.rmSync(exeOut, { force: true });
@@ -271,7 +281,6 @@ try {
     run(makensis, [
       `-DVERSION=${version}`,
       `-DSTAGEDIR=${payloadDir}`,
-      `-DUNINSTALL_MANIFEST=${manifestPath}`,
       `-DOUTFILE=${exeOut}`,
       path.join(scriptDir, "zan-installer.nsi"),
     ]);

@@ -7,6 +7,7 @@ import { spaceCarouselWidth, spaceDotMetrics } from "../core/spaceDots";
 import { ShellIcon, SiteTile } from "./Icons";
 import { CreateSpaceView, LibraryView } from "./SidebarModes";
 import { ExtensionsStrip } from "./Extensions";
+import { UpdateBanner } from "./UpdateBanner";
 
 interface SidebarProps {
   shell: ZanShellStore;
@@ -783,6 +784,8 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
               </div>
             </div>
           )}
+
+          <UpdateBanner />
 
           {/* 2e. Bottom Arc Space Carousel Bar */}
           <footer className="zan-space-bar" aria-label="Spaces">

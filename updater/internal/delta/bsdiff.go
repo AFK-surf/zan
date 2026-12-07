@@ -1,0 +1,659 @@
+package delta
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+const (
+	bsdiffMagic     = "ZBSDIFF1"
+	bsdiffHeaderLen = 32
+	patchChunkSize  = 64 * 1024
+	fastBlockSize   = 16 * 1024
+	// MaxWindowBytes caps qsufsort memory on huge binaries (~464 MB Chromium Framework)
+	// by partitioning non-identical spans into bounded windows so CI stays fast and under ~2 GB RAM.
+	maxSuffixWindow = 16 * 1024 * 1024
+)
+
+type ctrlTuple struct {
+	addLen    int64
+	copyLen   int64
+	seekDelta int64
+}
+
+// Bsdiff computes a ZBSDIFF1 binary delta transforming oldBytes into newBytes and writes it to w.
+// It uses a fast block-anchor pass for unchanged regions (critical for re-signed Mach-O / PE binaries)
+// combined with qsufsort-based byte-subtraction bsdiff on changed windows.
+func Bsdiff(oldBytes, newBytes []byte, w io.Writer) error {
+	var (
+		ctrlBuf  bytes.Buffer
+		diffBuf  bytes.Buffer
+		extraBuf bytes.Buffer
+	)
+
+	if err := encodeDeltaStreams(oldBytes, newBytes, &ctrlBuf, &diffBuf, &extraBuf); err != nil {
+		return err
+	}
+
+	ctrlZst, err := zstdCompress(ctrlBuf.Bytes())
+	if err != nil {
+		return err
+	}
+	diffZst, err := zstdCompress(diffBuf.Bytes())
+	if err != nil {
+		return err
+	}
+	extraZst, err := zstdCompress(extraBuf.Bytes())
+	if err != nil {
+		return err
+	}
+
+	var hdr [bsdiffHeaderLen]byte
+	copy(hdr[0:8], bsdiffMagic)
+	binary.LittleEndian.PutUint64(hdr[8:16], uint64(len(newBytes)))
+	binary.LittleEndian.PutUint64(hdr[16:24], uint64(len(ctrlZst)))
+	binary.LittleEndian.PutUint64(hdr[24:32], uint64(len(diffZst)))
+
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := w.Write(ctrlZst); err != nil {
+		return err
+	}
+	if _, err := w.Write(diffZst); err != nil {
+		return err
+	}
+	if _, err := w.Write(extraZst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func zstdCompress(src []byte) ([]byte, error) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Close()
+	return enc.EncodeAll(src, make([]byte, 0, len(src)/2+64)), nil
+}
+
+func writeCtrl(w *bytes.Buffer, addLen, copyLen, seekDelta int64) {
+	var b [24]byte
+	binary.LittleEndian.PutUint64(b[0:8], uint64(addLen))
+	binary.LittleEndian.PutUint64(b[8:16], uint64(copyLen))
+	binary.LittleEndian.PutUint64(b[16:24], uint64(seekDelta))
+	w.Write(b[:])
+}
+
+func hashBlock(b []byte) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(b)
+	return h.Sum64()
+}
+
+// encodeDeltaStreams finds identical 16 KiB block runs in O(N) time and emits zero-diff
+// instructions for them, delegating changed gaps to suffix-array bsdiff.
+func encodeDeltaStreams(oldBytes, newBytes []byte, ctrlBuf, diffBuf, extraBuf *bytes.Buffer) error {
+	if len(newBytes) == 0 {
+		return nil
+	}
+	if len(oldBytes) == 0 {
+		writeCtrl(ctrlBuf, 0, int64(len(newBytes)), 0)
+		extraBuf.Write(newBytes)
+		return nil
+	}
+
+	// Small files go straight to exact suffix-array bsdiff.
+	if len(oldBytes) <= maxSuffixWindow && len(newBytes) <= maxSuffixWindow {
+		bsdiffWindow(oldBytes, newBytes, 0, ctrlBuf, diffBuf, extraBuf)
+		return nil
+	}
+
+	// Build 16 KiB block index over oldBytes (first occurrence + periodic stride).
+	oldIdx := make(map[uint64]int, len(oldBytes)/fastBlockSize+1)
+	for pos := 0; pos+fastBlockSize <= len(oldBytes); pos += fastBlockSize {
+		h := hashBlock(oldBytes[pos : pos+fastBlockSize])
+		if _, exists := oldIdx[h]; !exists {
+			oldIdx[h] = pos
+		}
+	}
+
+	// Track our current virtual oldPos in the bspatch decoder state.
+	var decoderOldPos int64
+	newPos := 0
+	gapNewStart := 0
+	gapOldHint := 0
+
+	flushGap := func(gapNewEnd, nextOldPos int) {
+		if gapNewEnd <= gapNewStart {
+			return
+		}
+		newSlice := newBytes[gapNewStart:gapNewEnd]
+		// Select a bounded window around gapOldHint..nextOldPos in oldBytes.
+		oldStart := gapOldHint
+		if oldStart < 0 {
+			oldStart = 0
+		}
+		if oldStart > len(oldBytes) {
+			oldStart = len(oldBytes)
+		}
+		oldEnd := nextOldPos
+		if oldEnd < oldStart {
+			oldEnd = oldStart + len(newSlice)
+		}
+		if oldEnd < oldStart+len(newSlice) {
+			oldEnd = oldStart + len(newSlice)
+		}
+		if oldEnd > len(oldBytes) {
+			oldEnd = len(oldBytes)
+		}
+
+		// Sub-chunk if the changed gap itself exceeds maxSuffixWindow.
+		subNewOff := 0
+		for subNewOff < len(newSlice) {
+			subNewLen := len(newSlice) - subNewOff
+			if subNewLen > maxSuffixWindow {
+				subNewLen = maxSuffixWindow
+			}
+			subOldStart := oldStart + subNewOff
+			if subOldStart > len(oldBytes) {
+				subOldStart = len(oldBytes)
+			}
+			subOldEnd := subOldStart + subNewLen + 256*1024
+			if subOldEnd > oldEnd && oldEnd > subOldStart {
+				subOldEnd = oldEnd
+			}
+			if subOldEnd > len(oldBytes) {
+				subOldEnd = len(oldBytes)
+			}
+			if subOldEnd-subOldStart > maxSuffixWindow {
+				subOldEnd = subOldStart + maxSuffixWindow
+			}
+
+			// Seek decoderOldPos to subOldStart.
+			if decoderOldPos != int64(subOldStart) {
+				writeCtrl(ctrlBuf, 0, 0, int64(subOldStart)-decoderOldPos)
+				decoderOldPos = int64(subOldStart)
+			}
+			endRel := bsdiffWindow(
+				oldBytes[subOldStart:subOldEnd],
+				newSlice[subNewOff:subNewOff+subNewLen],
+				0,
+				ctrlBuf, diffBuf, extraBuf,
+			)
+			decoderOldPos = int64(subOldStart) + endRel
+			subNewOff += subNewLen
+		}
+	}
+
+	for newPos+fastBlockSize <= len(newBytes) {
+		h := hashBlock(newBytes[newPos : newPos+fastBlockSize])
+		oldMatch, ok := oldIdx[h]
+		if !ok || !bytes.Equal(oldBytes[oldMatch:oldMatch+fastBlockSize], newBytes[newPos:newPos+fastBlockSize]) {
+			newPos += fastBlockSize / 2
+			continue
+		}
+
+		// Extend match backward and forward byte-by-byte.
+		matchNewStart := newPos
+		matchOldStart := oldMatch
+		for matchNewStart > gapNewStart && matchOldStart > 0 &&
+			newBytes[matchNewStart-1] == oldBytes[matchOldStart-1] {
+			matchNewStart--
+			matchOldStart--
+		}
+		matchNewEnd := newPos + fastBlockSize
+		matchOldEnd := oldMatch + fastBlockSize
+		for matchNewEnd < len(newBytes) && matchOldEnd < len(oldBytes) &&
+			newBytes[matchNewEnd] == oldBytes[matchOldEnd] {
+			matchNewEnd++
+			matchOldEnd++
+		}
+
+		// Flush any gap before this identical run.
+		flushGap(matchNewStart, matchOldStart)
+
+		// Emit exact zero-diff run.
+		runLen := int64(matchNewEnd - matchNewStart)
+		if decoderOldPos != int64(matchOldStart) {
+			writeCtrl(ctrlBuf, 0, 0, int64(matchOldStart)-decoderOldPos)
+			decoderOldPos = int64(matchOldStart)
+		}
+		writeCtrl(ctrlBuf, runLen, 0, 0)
+		writeZeroes(diffBuf, runLen)
+		decoderOldPos += runLen
+
+		newPos = matchNewEnd
+		gapNewStart = matchNewEnd
+		gapOldHint = matchOldEnd
+	}
+
+	flushGap(len(newBytes), len(oldBytes))
+	return nil
+}
+
+var zeroChunk [patchChunkSize]byte
+
+func writeZeroes(w *bytes.Buffer, n int64) {
+	for n > 0 {
+		step := int64(len(zeroChunk))
+		if step > n {
+			step = n
+		}
+		w.Write(zeroChunk[:step])
+		n -= step
+	}
+}
+
+// bsdiffWindow runs Colin Percival's exact qsufsort + bsdiff encoder on a single window,
+// returning the final relative oldPos left in the decoder.
+func bsdiffWindow(oldBytes, newBytes []byte, startOldPos int64, ctrlBuf, diffBuf, extraBuf *bytes.Buffer) int64 {
+	oldSize := len(oldBytes)
+	newSize := len(newBytes)
+	if newSize == 0 {
+		return startOldPos
+	}
+	if oldSize == 0 {
+		writeCtrl(ctrlBuf, 0, int64(newSize), 0)
+		extraBuf.Write(newBytes)
+		return startOldPos
+	}
+
+	I := qsufsort(oldBytes)
+
+	var (
+		scan, pos, length int
+		lastScan, lastPos int
+		lastOffset        int
+		decoderOldPos     = startOldPos
+	)
+
+	for scan < newSize {
+		oldScore := 0
+		scan += length
+		for scsc := scan; scan < newSize; scan++ {
+			length, pos = searchSA(I, oldBytes, newBytes[scan:])
+			for ; scsc < scan+length; scsc++ {
+				if scsc+lastOffset < oldSize && oldBytes[scsc+lastOffset] == newBytes[scsc] {
+					oldScore++
+				}
+			}
+			if (length == oldScore && length != 0) || length > oldScore+8 {
+				break
+			}
+			if scan+lastOffset < oldSize && oldBytes[scan+lastOffset] == newBytes[scan] {
+				oldScore--
+			}
+		}
+
+		if length != oldScore || scan == newSize {
+			s, Sf, lenf := 0, 0, 0
+			for i := 0; lastScan+i < scan && lastPos+i < oldSize; {
+				if oldBytes[lastPos+i] == newBytes[lastScan+i] {
+					s++
+				}
+				i++
+				if s*2-i > Sf*2-lenf {
+					Sf = s
+					lenf = i
+				}
+			}
+
+			lenb := 0
+			if scan < newSize {
+				s, Sb := 0, 0
+				for i := 1; scan >= lastScan+i && pos >= i; i++ {
+					if oldBytes[pos-i] == newBytes[scan-i] {
+						s++
+					}
+					if s*2-i > Sb*2-lenb {
+						Sb = s
+						lenb = i
+					}
+				}
+			}
+
+			if lastScan+lenf > scan-lenb {
+				overlap := (lastScan + lenf) - (scan - lenb)
+				s, Ss, lens := 0, 0, 0
+				for i := 0; i < overlap; i++ {
+					if newBytes[lastScan+lenf-overlap+i] == oldBytes[lastPos+lenf-overlap+i] {
+						s++
+					}
+					if newBytes[scan-lenb+i] == oldBytes[pos-lenb+i] {
+						s--
+					}
+					if s > Ss {
+						Ss = s
+						lens = i + 1
+					}
+				}
+				lenf += lens - overlap
+				lenb -= lens
+			}
+
+			addLen := int64(lenf)
+			copyLen := int64((scan - lenb) - (lastScan + lenf))
+			targetOldAfter := int64(pos - lenb)
+
+			// Ensure decoderOldPos aligns with lastPos before applying addLen.
+			if decoderOldPos != int64(lastPos) {
+				writeCtrl(ctrlBuf, 0, 0, int64(lastPos)-decoderOldPos)
+				decoderOldPos = int64(lastPos)
+			}
+			seekDelta := targetOldAfter - (int64(lastPos) + addLen)
+			writeCtrl(ctrlBuf, addLen, copyLen, seekDelta)
+
+			for i := 0; i < lenf; i++ {
+				diffBuf.WriteByte(newBytes[lastScan+i] - oldBytes[lastPos+i])
+			}
+			if copyLen > 0 {
+				extraBuf.Write(newBytes[lastScan+lenf : scan-lenb])
+			}
+
+			decoderOldPos = targetOldAfter
+			lastScan = scan - lenb
+			lastPos = pos - lenb
+			lastOffset = pos - scan
+		}
+	}
+	return decoderOldPos
+}
+
+// qsufsort constructs the suffix array I (length len(old)+1) using Larsson-Sadakane qsufsort.
+func qsufsort(old []byte) []int32 {
+	n := len(old)
+	I := make([]int32, n+1)
+	V := make([]int32, n+1)
+	var buckets [256]int32
+
+	for _, b := range old {
+		buckets[b]++
+	}
+	for i := 1; i < 256; i++ {
+		buckets[i] += buckets[i-1]
+	}
+	for i := 255; i > 0; i-- {
+		buckets[i] = buckets[i-1]
+	}
+	buckets[0] = 0
+
+	for i, b := range old {
+		buckets[b]++
+		I[buckets[b]] = int32(i)
+	}
+	I[0] = int32(n)
+	for i, b := range old {
+		V[i] = buckets[b]
+	}
+	V[n] = 0
+
+	for i := 1; i < 256; i++ {
+		if buckets[i] == buckets[i-1]+1 {
+			I[buckets[i]] = -1
+		}
+	}
+	I[0] = -1
+
+	for h := int32(1); I[0] != -int32(n+1); h += h {
+		var length int32
+		var i int32
+		for i < int32(n+1) {
+			if I[i] < 0 {
+				length -= I[i]
+				i -= I[i]
+			} else {
+				if length != 0 {
+					I[i-length] = -length
+				}
+				length = V[I[i]] + 1 - i
+				splitSA(I, V, i, length, h)
+				i += length
+				length = 0
+			}
+		}
+		if length != 0 {
+			I[i-length] = -length
+		}
+	}
+
+	for i := int32(0); i < int32(n+1); i++ {
+		I[V[i]] = i
+	}
+	return I
+}
+
+func splitSA(I, V []int32, start, length, h int32) {
+	if length < 16 {
+		for k := start; k < start+length; {
+			j := int32(1)
+			x := V[I[k]+h]
+			for i := int32(1); k+i < start+length; i++ {
+				if V[I[k+i]+h] < x {
+					x = V[I[k+i]+h]
+					j = 0
+				}
+				if V[I[k+i]+h] == x {
+					I[k+j], I[k+i] = I[k+i], I[k+j]
+					j++
+				}
+			}
+			for i := int32(0); i < j; i++ {
+				V[I[k+i]] = k + j - 1
+			}
+			if j == 1 {
+				I[k] = -1
+			}
+			k += j
+		}
+		return
+	}
+
+	x := V[I[start+length/2]+h]
+	var jj, kk int32
+	for i := start; i < start+length; i++ {
+		if V[I[i]+h] < x {
+			jj++
+		}
+		if V[I[i]+h] == x {
+			kk++
+		}
+	}
+	jj += start
+	kk += jj
+
+	i := start
+	j := int32(0)
+	k := int32(0)
+	for i < jj {
+		if V[I[i]+h] < x {
+			i++
+		} else if V[I[i]+h] == x {
+			I[i], I[jj+j] = I[jj+j], I[i]
+			j++
+		} else {
+			I[i], I[kk+k] = I[kk+k], I[i]
+			k++
+		}
+	}
+	for jj+j < kk {
+		if V[I[jj+j]+h] == x {
+			j++
+		} else {
+			I[jj+j], I[kk+k] = I[kk+k], I[jj+j]
+			k++
+		}
+	}
+
+	if jj > start {
+		splitSA(I, V, start, jj-start, h)
+	}
+	for i = 0; i < kk-jj; i++ {
+		V[I[jj+i]] = kk - 1
+	}
+	if jj == kk-1 {
+		I[jj] = -1
+	}
+	if start+length > kk {
+		splitSA(I, V, kk, start+length-kk, h)
+	}
+}
+
+func matchLen(a, b []byte) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func searchSA(I []int32, oldBytes, target []byte) (int, int) {
+	st := 0
+	en := len(oldBytes)
+	for en-st >= 2 {
+		mid := st + (en-st)/2
+		off := int(I[mid])
+		cmpLen := len(oldBytes) - off
+		if len(target) < cmpLen {
+			cmpLen = len(target)
+		}
+		if bytes.Compare(oldBytes[off:off+cmpLen], target[:cmpLen]) < 0 {
+			st = mid
+		} else {
+			en = mid
+		}
+	}
+	x := matchLen(oldBytes[I[st]:], target)
+	y := matchLen(oldBytes[I[en]:], target)
+	if x > y {
+		return x, int(I[st])
+	}
+	return y, int(I[en])
+}
+
+// Bspatch applies a ZBSDIFF1 patch in strict streaming mode using O(1) memory (~12 MB),
+// reading oldFile via io.ReaderAt and writing reconstructed bytes directly to out.
+func Bspatch(oldFile io.ReaderAt, oldSize int64, patchFile io.ReaderAt, patchSize int64, out io.Writer) (int64, error) {
+	if patchSize < bsdiffHeaderLen {
+		return 0, errors.New("corrupt zbsdiff: truncated header")
+	}
+	var hdr [bsdiffHeaderLen]byte
+	if _, err := patchFile.ReadAt(hdr[:], 0); err != nil {
+		return 0, err
+	}
+	if string(hdr[0:8]) != bsdiffMagic {
+		return 0, fmt.Errorf("corrupt zbsdiff: invalid magic %q", string(hdr[0:8]))
+	}
+	newSize := int64(binary.LittleEndian.Uint64(hdr[8:16]))
+	ctrlLen := int64(binary.LittleEndian.Uint64(hdr[16:24]))
+	diffLen := int64(binary.LittleEndian.Uint64(hdr[24:32]))
+	if newSize < 0 || ctrlLen < 0 || diffLen < 0 || bsdiffHeaderLen+ctrlLen+diffLen > patchSize {
+		return 0, errors.New("corrupt zbsdiff: invalid section lengths")
+	}
+	extraLen := patchSize - bsdiffHeaderLen - ctrlLen - diffLen
+
+	ctrlSec := io.NewSectionReader(patchFile, bsdiffHeaderLen, ctrlLen)
+	diffSec := io.NewSectionReader(patchFile, bsdiffHeaderLen+ctrlLen, diffLen)
+	extraSec := io.NewSectionReader(patchFile, bsdiffHeaderLen+ctrlLen+diffLen, extraLen)
+
+	ctrlZ, err := zstd.NewReader(ctrlSec, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return 0, err
+	}
+	defer ctrlZ.Close()
+	diffZ, err := zstd.NewReader(diffSec, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return 0, err
+	}
+	defer diffZ.Close()
+	extraZ, err := zstd.NewReader(extraSec, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return 0, err
+	}
+	defer extraZ.Close()
+
+	ctrlR := bufio.NewReaderSize(ctrlZ, patchChunkSize)
+	diffR := bufio.NewReaderSize(diffZ, patchChunkSize)
+	extraR := bufio.NewReaderSize(extraZ, patchChunkSize)
+
+	diffChunk := make([]byte, patchChunkSize)
+	oldChunk := make([]byte, patchChunkSize)
+
+	var (
+		oldPos  int64
+		newPos  int64
+		ctrlRaw [24]byte
+	)
+
+	for newPos < newSize {
+		if _, err := io.ReadFull(ctrlR, ctrlRaw[:]); err != nil {
+			return newPos, fmt.Errorf("corrupt zbsdiff ctrl stream: %w", err)
+		}
+		addLen := int64(binary.LittleEndian.Uint64(ctrlRaw[0:8]))
+		copyLen := int64(binary.LittleEndian.Uint64(ctrlRaw[8:16]))
+		seekDelta := int64(binary.LittleEndian.Uint64(ctrlRaw[16:24]))
+
+		if addLen < 0 || copyLen < 0 || newPos+addLen+copyLen > newSize {
+			return newPos, errors.New("corrupt zbsdiff: out-of-bounds ctrl lengths")
+		}
+
+		rem := addLen
+		for rem > 0 {
+			step := int64(len(diffChunk))
+			if step > rem {
+				step = rem
+			}
+			buf := diffChunk[:step]
+			if _, err := io.ReadFull(diffR, buf); err != nil {
+				return newPos, fmt.Errorf("corrupt zbsdiff diff stream: %w", err)
+			}
+			// Add corresponding bytes from oldFile where oldPos+i is within [0, oldSize).
+			if oldPos < oldSize && oldPos+step > 0 {
+				overlapStart := int64(0)
+				if oldPos < 0 {
+					overlapStart = -oldPos
+				}
+				overlapEnd := step
+				if oldPos+overlapEnd > oldSize {
+					overlapEnd = oldSize - oldPos
+				}
+				nRead := overlapEnd - overlapStart
+				ob := oldChunk[:nRead]
+				if _, err := oldFile.ReadAt(ob, oldPos+overlapStart); err != nil && err != io.EOF {
+					return newPos, fmt.Errorf("read old file at %d: %w", oldPos+overlapStart, err)
+				}
+				for i := int64(0); i < nRead; i++ {
+					buf[overlapStart+i] += ob[i]
+				}
+			}
+			if _, err := out.Write(buf); err != nil {
+				return newPos, err
+			}
+			oldPos += step
+			newPos += step
+			rem -= step
+		}
+
+		if copyLen > 0 {
+			if _, err := io.CopyN(out, extraR, copyLen); err != nil {
+				return newPos, fmt.Errorf("corrupt zbsdiff extra stream: %w", err)
+			}
+			newPos += copyLen
+		}
+		oldPos += seekDelta
+	}
+
+	return newPos, nil
+}

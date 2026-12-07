@@ -1,14 +1,17 @@
 ; Zan Windows One-Click Installer (NSIS 3.11+)
 ; Per-user one-click install directly to %LOCALAPPDATA%\Programs\Zan (no UAC elevation required).
-; Uses dedicated %LOCALAPPDATA%\Zan\User Data directory so Zan never collides with Chromium profiles.
-; Safe uninstall: refuses non-empty foreign /D= targets and deletes ONLY Zan's manifest files (no RMDir /r).
-; Built via: makensis -DVERSION=0.3.0 -DSTAGEDIR=... -DUNINSTALL_MANIFEST=... -DOUTFILE=... scripts/release/zan-installer.nsi
+; Uses Squirrel/Velopack-style versioned layout (P1-12):
+;   $INSTDIR\ZanLauncher.exe      (fixed entrypoint; forwards --single-argument verbatim)
+;   $INSTDIR\app-<VERSION>\       (immutable versioned app tree with AppContainer RX ACL)
+;   $INSTDIR\current.json         (atomic pointer to active app-<VERSION>)
+; Migrates legacy v0.3.0 flat installs cleanly when .zan-installed + root chrome.exe exist (P1-D).
+; Built via: makensis -DVERSION=0.3.1 -DSTAGEDIR=... -DUNINSTALL_MANIFEST=... -DOUTFILE=... scripts/release/zan-installer.nsi
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.3.0"
+  !define VERSION "0.3.1"
 !endif
 
 !define APP_NAME "Zan"
@@ -17,6 +20,7 @@
 !define CLIENT_KEY "Software\Clients\StartMenuInternet\Zan"
 !define PROGID_HTML "ZanHTML"
 !define ZAN_MARKER ".zan-installed"
+!define APP_SUBDIR "app-${VERSION}"
 
 Name "${APP_NAME} ${VERSION}"
 OutFile "${OUTFILE}"
@@ -59,30 +63,53 @@ Function .onInit
 FunctionEnd
 
 Function LaunchZan
-  Exec '"$INSTDIR\chrome.exe" --zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data"'
+  Exec '"$INSTDIR\ZanLauncher.exe"'
 FunctionEnd
 
 Section "Install" SecMain
-  SetOutPath "$INSTDIR"
+  ; P1-D: Migrate legacy v0.3.0 flat installation before laying down app-<VERSION>\.
+  IfFileExists "$INSTDIR\${ZAN_MARKER}" 0 skip_legacy_migrate
+  IfFileExists "$INSTDIR\chrome.exe" 0 skip_legacy_migrate
+  IfFileExists "$INSTDIR\Uninstall.exe" 0 skip_legacy_migrate
+    DetailPrint "Migrating previous Zan installation to versioned layout..."
+    ExecWait '"$INSTDIR\Uninstall.exe" /S _?=$INSTDIR'
+    Delete "$INSTDIR\Uninstall.exe"
+  skip_legacy_migrate:
+
+  ; Install versioned app tree into $INSTDIR\app-<VERSION>\
+  SetOutPath "$INSTDIR\${APP_SUBDIR}"
   SetOverwrite on
   File /r "${STAGEDIR}\*.*"
 
-  ; Stamp ownership marker for upgrade verification
+  ; Install fixed ZanLauncher.exe at $INSTDIR root (rename running exe to .old if needed)
+  SetOutPath "$INSTDIR"
+  IfFileExists "$INSTDIR\ZanLauncher.exe" 0 write_launcher
+    Delete "$INSTDIR\ZanLauncher.exe.old"
+    Rename "$INSTDIR\ZanLauncher.exe" "$INSTDIR\ZanLauncher.exe.old"
+  write_launcher:
+  File "${STAGEDIR}\ZanLauncher.exe"
+
+  ; Write current.json pointer for ZanLauncher.exe
+  FileOpen $8 "$INSTDIR\current.json" w
+  FileWrite $8 '{"version":"${VERSION}","appDir":"${APP_SUBDIR}"}$\r$\n'
+  FileClose $8
+
+  ; Stamp ownership marker for upgrade & safe uninstall verification
   FileOpen $9 "$INSTDIR\${ZAN_MARKER}" w
-  FileWrite $9 "zan=${VERSION}$\r$\n"
+  FileWrite $9 "zan=${VERSION}$\r$\nlayout=versioned-v1$\r$\n"
   FileClose $9
 
-  ; Grant AppContainer RX ACL required by Chromium renderer sandbox on Windows
-  nsExec::ExecToLog 'icacls "$INSTDIR" /grant *S-1-15-2-1:(OI)(CI)(RX) *S-1-15-2-2:(OI)(CI)(RX) /T /Q'
+  ; P1-13: Grant AppContainer RX ACL required by Chromium renderer sandbox on Windows
+  nsExec::ExecToLog 'icacls "$INSTDIR\${APP_SUBDIR}" /grant *S-1-15-2-1:(OI)(CI)(RX) *S-1-15-2-2:(OI)(CI)(RX) /T /Q'
 
   ; Write uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ; Start Menu & Desktop shortcuts (launch chrome.exe directly with Zan shell & dedicated User Data dir)
+  ; Start Menu & Desktop shortcuts point to fixed ZanLauncher.exe
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\chrome.exe" '--zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data"' "$INSTDIR\chrome.exe" 0
+  CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\ZanLauncher.exe" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe" 0
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\chrome.exe" '--zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data"' "$INSTDIR\chrome.exe" 0
+  CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\ZanLauncher.exe" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe" 0
 
   ; Register in Add/Remove Programs (HKCU)
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
@@ -91,7 +118,7 @@ Section "Install" SecMain
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\chrome.exe,0"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
@@ -99,19 +126,20 @@ Section "Install" SecMain
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" "$0"
 
   ; Register Zan as a Windows Default Browser option (HKCU per-user Capabilities + ZanHTML ProgID)
+  ; P0-3: ZanLauncher.exe preserves everything after --single-argument verbatim.
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}" "" "Zan HTML Document"
-  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\DefaultIcon" "" "$INSTDIR\chrome.exe,0"
+  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\DefaultIcon" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationName" "${APP_NAME}"
   WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationDescription" "Zan Browser"
-  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationIcon" "$INSTDIR\chrome.exe,0"
-  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\shell\open\command" "" '"$INSTDIR\chrome.exe" --zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data" --single-argument %1'
+  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\Application" "ApplicationIcon" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
+  WriteRegStr HKCU "Software\Classes\${PROGID_HTML}\shell\open\command" "" '"$INSTDIR\ZanLauncher.exe" --single-argument %1'
 
   WriteRegStr HKCU "${CLIENT_KEY}" "" "${APP_NAME}"
-  WriteRegStr HKCU "${CLIENT_KEY}\DefaultIcon" "" "$INSTDIR\chrome.exe,0"
-  WriteRegStr HKCU "${CLIENT_KEY}\shell\open\command" "" '"$INSTDIR\chrome.exe" --zan-shell-dir="$INSTDIR\zan-shell" --user-data-dir="$LOCALAPPDATA\Zan\User Data"'
+  WriteRegStr HKCU "${CLIENT_KEY}\DefaultIcon" "" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
+  WriteRegStr HKCU "${CLIENT_KEY}\shell\open\command" "" '"$INSTDIR\ZanLauncher.exe"'
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationName" "${APP_NAME}"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationDescription" "Zan Browser"
-  WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationIcon" "$INSTDIR\chrome.exe,0"
+  WriteRegStr HKCU "${CLIENT_KEY}\Capabilities" "ApplicationIcon" "$INSTDIR\${APP_SUBDIR}\chrome.exe,0"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities\Startmenu" "StartMenuInternet" "${APP_NAME}"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities\URLAssociations" "http" "${PROGID_HTML}"
   WriteRegStr HKCU "${CLIENT_KEY}\Capabilities\URLAssociations" "https" "${PROGID_HTML}"
@@ -144,14 +172,30 @@ Section "Uninstall"
     System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 
   skip_shared:
-  ; Remove ONLY files and empty subdirectories recorded in the Zan install manifest (never recursive RMDir /r)
-  !ifdef UNINSTALL_MANIFEST
-    !include "${UNINSTALL_MANIFEST}"
-  !else
-    Delete "$INSTDIR\chrome.exe"
-    Delete "$INSTDIR\Launch Zan.vbs"
-    Delete "$INSTDIR\zan.cmd"
-  !endif
+  ; P1-12: Only remove Zan-owned versioned directories (app-* and .staging-app-*) after verifying .zan-installed marker.
+  IfFileExists "$INSTDIR\${ZAN_MARKER}" 0 skip_versioned_dirs
+    FindFirst $1 $2 "$INSTDIR\app-*"
+    loop_app_dirs:
+      StrCmp $2 "" done_app_dirs
+      RMDir /r "$INSTDIR\$2"
+      FindNext $1 $2
+      Goto loop_app_dirs
+    done_app_dirs:
+    FindClose $1
+
+    FindFirst $1 $2 "$INSTDIR\.staging-app-*"
+    loop_stage_dirs:
+      StrCmp $2 "" done_stage_dirs
+      RMDir /r "$INSTDIR\$2"
+      FindNext $1 $2
+      Goto loop_stage_dirs
+    done_stage_dirs:
+    FindClose $1
+  skip_versioned_dirs:
+
+  Delete "$INSTDIR\ZanLauncher.exe"
+  Delete "$INSTDIR\ZanLauncher.exe.old"
+  Delete "$INSTDIR\current.json"
   Delete "$INSTDIR\${ZAN_MARKER}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

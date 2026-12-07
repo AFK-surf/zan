@@ -1,0 +1,605 @@
+package client
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/AFK-surf/zan/updater/internal/delta"
+	"github.com/AFK-surf/zan/updater/internal/keys"
+	"github.com/AFK-surf/zan/updater/internal/manifest"
+	"github.com/AFK-surf/zan/updater/internal/platform"
+	"github.com/AFK-surf/zan/updater/internal/state"
+	"github.com/AFK-surf/zan/updater/internal/tree"
+)
+
+const (
+	// DeltaFallbackRatioPct switches to full archive download if delta is >= 80% of full archive.
+	DeltaFallbackRatioPct = 80
+	maxManifestHTTPBytes  = 2 * 1024 * 1024
+)
+
+// Config configures an update check + staging run.
+type Config struct {
+	Paths                 state.Paths
+	Bundle                state.BundleVersion
+	BundleDir             string // macOS: .../Zan.app; Windows: INSTDIR\app-<ver>
+	InstallRoot           string // macOS: .../Zan.app; Windows: INSTDIR
+	BaseURLs              []string
+	PinnedKeys            []keys.PinnedKey
+	AllowInsecureTestHTTP bool // unit tests only (httptest.NewServer)
+	Now                   func() time.Time
+	HTTPClient            *http.Client
+
+	// VerifyStagedApp is called after Layer B reconstruction to validate OS-specific
+	// code signatures (e.g., macOS codesign --verify --deep --strict + TeamID) or
+	// promote Windows versioned directories.
+	VerifyStagedApp func(stagedDir, expectedTreeSHA string) error
+	// ActivateWindowsApp optionally promotes a staged Windows app-<ver>\ directory immediately.
+	ActivateWindowsApp func(stagedDir, version, expectedTreeSHA string) error
+	// CheckInstallWritable checks read-only / permission constraints before Layer B staging.
+	CheckInstallWritable func() error
+}
+
+// CheckResult summarizes the outcome of a single CheckAndStage call.
+type CheckResult struct {
+	Status  state.UpdateStatus
+	Pending *state.PendingAppUpdate
+}
+
+// CheckAndStage fetches the signed latest.json envelope, enforces anti-freeze/anti-rollback/
+// two-tier revocation rules, handles signed shell kill-switches, and stages either:
+//   - Layer A (~150 KB shell-only incremental update), or
+//   - Layer B (.zdelta binary incremental update with automatic full-archive fallback).
+func CheckAndStage(ctx context.Context, cfg Config) (*CheckResult, error) {
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+
+	baseURLs := cfg.BaseURLs
+	if len(baseURLs) == 0 {
+		baseURLs = keys.DefaultBaseURLs()
+	}
+	pinned := cfg.PinnedKeys
+	if len(pinned) == 0 {
+		var err error
+		pinned, err = keys.DefaultKeys()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = newSafeHTTPClient(cfg.AllowInsecureTestHTTP)
+	}
+
+	clientSt, err := state.LoadClientState(cfg.Paths)
+	if err != nil {
+		return nil, err
+	}
+
+	effectiveVer := platform.EffectiveVersion(cfg.Paths, cfg.Bundle)
+	writeStat := func(st state.UpdateStatus) {
+		st.CurrentVersion = effectiveVer
+		st.BundleVersion = cfg.Bundle.Version
+		st.CheckedAt = now.Format(time.RFC3339)
+		_ = state.WriteStatus(cfg.Paths, st)
+	}
+
+	// 1. Fetch latest.json envelope from pinned base URLs with automatic failover.
+	rawEnv, activeBaseURL, err := fetchLatestEnvelope(ctx, httpClient, baseURLs, cfg.AllowInsecureTestHTTP)
+	if err != nil {
+		st := state.UpdateStatus{State: "error", Message: fmt.Sprintf("check failed: %v", err)}
+		writeStat(st)
+		return &CheckResult{Status: st}, err
+	}
+
+	// 2. Verify Ed25519 signature, domain separation, two-tier revocation, expiry, and watermark.
+	wm := manifest.Watermark{
+		HighWaterVersion: clientSt.HighWaterVersion,
+		RevokedKeyIds:    make(map[string]bool, len(clientSt.RevokedKeyIds)),
+	}
+	if clientSt.HighWaterPublishedAt != "" {
+		if t, parseErr := time.Parse(time.RFC3339, clientSt.HighWaterPublishedAt); parseErr == nil {
+			wm.HighWaterPublishedAt = t
+		}
+	}
+	for _, id := range clientSt.RevokedKeyIds {
+		wm.RevokedKeyIds[id] = true
+	}
+
+	vr, err := manifest.VerifyEnvelope(rawEnv, pinned, wm, now)
+	if err != nil {
+		if errors.Is(err, manifest.ErrManifestExpired) {
+			// P2: Expired manifest sets status cleanly without clearing already-staged updates.
+			st := state.UpdateStatus{
+				State:   "manifest_expired",
+				Message: "Update feed metadata expired; unable to verify updates.",
+			}
+			writeStat(st)
+			return &CheckResult{Status: st}, err
+		}
+		st := state.UpdateStatus{State: "error", Message: fmt.Sprintf("manifest rejected: %v", err)}
+		writeStat(st)
+		return &CheckResult{Status: st}, err
+	}
+
+	// Persist monotonic high watermark and merged root-authorized revocations.
+	clientSt.HighWaterVersion = vr.Manifest.Version
+	clientSt.HighWaterPublishedAt = vr.PublishedAt.Format(time.RFC3339)
+	clientSt.LastCheckAt = now.Format(time.RFC3339)
+	revokedSlice := make([]string, 0, len(vr.MergedRevoked))
+	for id := range vr.MergedRevoked {
+		revokedSlice = append(revokedSlice, id)
+	}
+	slices.Sort(revokedSlice)
+	clientSt.RevokedKeyIds = revokedSlice
+	if err := state.WriteJSONAtomic(cfg.Paths.StateFile, clientSt); err != nil {
+		return nil, err
+	}
+
+	m := vr.Manifest
+
+	// 3. P0-4 Remote Kill-Switch for Layer A: enforce shellUpdatesPaused / shellDenylist
+	// even if no newer release exists.
+	enforceShellKillSwitch(cfg.Paths, m)
+	// Recompute effective version after any kill-switch eviction.
+	effectiveVer = platform.EffectiveVersion(cfg.Paths, cfg.Bundle)
+
+	// 4. Global pause or rollout bucketing check.
+	if m.Paused || (m.RolloutPercent < 100 && clientSt.DeviceBucket >= m.RolloutPercent) {
+		st := state.UpdateStatus{
+			State:   "up_to_date",
+			Message: "No update active for this channel.",
+		}
+		writeStat(st)
+		return &CheckResult{Status: st}, nil
+	}
+
+	// 5. Strict semver comparison against effective version (P2).
+	cmp, err := manifest.CompareSemver(m.Version, effectiveVer)
+	if err != nil {
+		return nil, err
+	}
+	if cmp <= 0 {
+		st := state.UpdateStatus{State: "up_to_date", Message: fmt.Sprintf("Zan %s is up to date.", effectiveVer)}
+		writeStat(st)
+		return &CheckResult{Status: st}, nil
+	}
+
+	plat, hasPlatform := m.Platforms[cfg.Bundle.Platform]
+	if !hasPlatform {
+		return nil, fmt.Errorf("manifest missing platform %q", cfg.Bundle.Platform)
+	}
+
+	// 6. Decide Layer A (Shell-only ~150 KB) vs Layer B (Binary delta / full app).
+	bundleVsMinBin, err := manifest.CompareSemver(cfg.Bundle.Version, m.MinBinaryVersion)
+	if err != nil {
+		return nil, err
+	}
+	shellDenied := slices.Contains(m.ShellDenylist, m.Version)
+	canLayerA := m.Shell != nil &&
+		!m.ShellUpdatesPaused &&
+		!shellDenied &&
+		m.Shell.EngineVersion == cfg.Bundle.EngineVersion &&
+		bundleVsMinBin >= 0
+
+	if canLayerA {
+		return stageLayerA(ctx, httpClient, activeBaseURL, cfg, m, plat, writeStat, now)
+	}
+
+	return stageLayerB(ctx, httpClient, activeBaseURL, cfg, m, plat, writeStat, now)
+}
+
+func enforceShellKillSwitch(p state.Paths, m *manifest.Manifest) {
+	var active state.ShellActive
+	if err := state.ReadJSON(p.ShellActiveFile, &active); err != nil {
+		return
+	}
+	if m.ShellUpdatesPaused || slices.Contains(m.ShellDenylist, active.Version) {
+		_ = os.Remove(p.ShellActiveFile)
+		_ = os.RemoveAll(filepath.Join(p.ShellVersions, active.Version))
+	}
+}
+
+func stageLayerA(
+	ctx context.Context,
+	httpClient *http.Client,
+	baseURL string,
+	cfg Config,
+	m *manifest.Manifest,
+	plat manifest.PlatformArtifact,
+	writeStat func(state.UpdateStatus),
+	now time.Time,
+) (*CheckResult, error) {
+	tmpFile, err := downloadVerified(ctx, httpClient, baseURL, m.Shell.URL, m.Shell.SHA256, m.Shell.Size, cfg.AllowInsecureTestHTTP)
+	if err != nil {
+		st := state.UpdateStatus{State: "error", AvailableVersion: m.Version, Message: fmt.Sprintf("shell download failed: %v", err)}
+		writeStat(st)
+		return &CheckResult{Status: st}, err
+	}
+	defer os.Remove(tmpFile)
+
+	if err := os.MkdirAll(cfg.Paths.ShellVersions, 0o700); err != nil {
+		return nil, err
+	}
+	stageDir, err := os.MkdirTemp(cfg.Paths.ShellVersions, ".stage-"+m.Version+"-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageDir)
+
+	if err := tree.ExtractShellTarGz(tmpFile, stageDir); err != nil {
+		return nil, fmt.Errorf("extract shell update: %w", err)
+	}
+
+	finalDir := filepath.Join(cfg.Paths.ShellVersions, m.Version)
+	_ = os.RemoveAll(finalDir)
+	if err := os.Rename(stageDir, finalDir); err != nil {
+		return nil, err
+	}
+
+	active := state.ShellActive{
+		Version:       m.Version,
+		EngineVersion: m.Shell.EngineVersion,
+		SHA256:        m.Shell.SHA256,
+		PendingVerify: true,
+		BootFailures:  0,
+		InstalledAt:   now.Format(time.RFC3339),
+	}
+	if err := state.WriteJSONAtomic(cfg.Paths.ShellActiveFile, active); err != nil {
+		return nil, err
+	}
+
+	st := state.UpdateStatus{
+		State:            "staged_shell",
+		AvailableVersion: m.Version,
+		Layer:            "shell",
+		DownloadedBytes:  m.Shell.Size,
+		FullArchiveBytes: plat.Archive.Size,
+		Message:          fmt.Sprintf("Update %s ready (shell delta %d KB) · Quit and reopen Zan", m.Version, (m.Shell.Size+1023)/1024),
+	}
+	writeStat(st)
+	return &CheckResult{Status: st}, nil
+}
+
+func stageLayerB(
+	ctx context.Context,
+	httpClient *http.Client,
+	baseURL string,
+	cfg Config,
+	m *manifest.Manifest,
+	plat manifest.PlatformArtifact,
+	writeStat func(state.UpdateStatus),
+	now time.Time,
+) (*CheckResult, error) {
+	// Skip if already staged for this exact version and treeSha256.
+	var existing state.PendingAppUpdate
+	if err := state.ReadJSON(cfg.Paths.PendingFile, &existing); err == nil &&
+		existing.Version == m.Version &&
+		existing.TreeSHA256 == plat.TreeSHA256 {
+		if _, err := os.Stat(existing.StagedPath); err == nil {
+			st := state.UpdateStatus{
+				State:            "staged_app",
+				AvailableVersion: m.Version,
+				Layer:            existing.Method,
+				DownloadedBytes:  existing.DownloadedBytes,
+				FullArchiveBytes: existing.FullArchiveBytes,
+				Message:          fmt.Sprintf("Update %s ready · Quit and reopen Zan", m.Version),
+			}
+			writeStat(st)
+			return &CheckResult{Status: st, Pending: &existing}, nil
+		}
+	}
+
+	if cfg.CheckInstallWritable != nil {
+		if err := cfg.CheckInstallWritable(); err != nil {
+			stState := "permission_required"
+			if strings.Contains(err.Error(), "read-only") || strings.Contains(err.Error(), "translocated") {
+				stState = "readonly_install"
+			}
+			st := state.UpdateStatus{
+				State:            stState,
+				AvailableVersion: m.Version,
+				Message:          err.Error(),
+			}
+			writeStat(st)
+			return &CheckResult{Status: st}, err
+		}
+	}
+
+	// Determine staging root (Windows installed mode stages inside INSTDIR\.staging-app-<ver>\
+	// so ACL + atomic rename stay on the same NTFS volume).
+	var stageParent string
+	if cfg.Bundle.Platform == "win32-x64" && cfg.ActivateWindowsApp != nil && cfg.InstallRoot != "" {
+		stageParent = cfg.InstallRoot
+	} else {
+		stageParent = cfg.Paths.StagedDir
+	}
+	if err := os.MkdirAll(stageParent, 0o700); err != nil {
+		return nil, err
+	}
+	stagedDir, err := os.MkdirTemp(stageParent, ".staging-app-"+m.Version+"-")
+	if err != nil {
+		return nil, err
+	}
+	keepStaged := false
+	defer func() {
+		if !keepStaged {
+			_ = os.RemoveAll(stagedDir)
+		}
+	}()
+
+	var (
+		usedMethod      string
+		downloadedBytes int64
+		reconstructed   bool
+	)
+
+	// Attempt Layer B .zdelta binary patch if a matching delta for bundle.Version exists
+	// and is below the 80% full-archive threshold.
+	if chosen := findEligibleDelta(plat, cfg.Bundle.Version); chosen != nil {
+		localTreeSHA, hashErr := tree.HashDir(cfg.BundleDir)
+		if hashErr == nil && localTreeSHA == chosen.FromTreeSHA256 {
+			deltaTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, chosen.URL, chosen.SHA256, chosen.Size, cfg.AllowInsecureTestHTTP)
+			if dlErr == nil {
+				_, applyErr := delta.ApplyDelta(cfg.BundleDir, deltaTmp, stagedDir, plat.TreeSHA256)
+				_ = os.Remove(deltaTmp)
+				if applyErr == nil {
+					usedMethod = "delta"
+					downloadedBytes = chosen.Size
+					reconstructed = true
+				} else {
+					// Clean partial staging dir before full-archive fallback.
+					_ = os.RemoveAll(stagedDir)
+					_ = os.MkdirAll(stagedDir, 0o755)
+				}
+			}
+		}
+	}
+
+	// Automatic fallback to full archive (.tar.gz / .zip) if delta unavailable or failed.
+	if !reconstructed {
+		archTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, plat.Archive.URL, plat.Archive.SHA256, plat.Archive.Size, cfg.AllowInsecureTestHTTP)
+		if dlErr != nil {
+			st := state.UpdateStatus{State: "error", AvailableVersion: m.Version, Message: fmt.Sprintf("archive download failed: %v", dlErr)}
+			writeStat(st)
+			return &CheckResult{Status: st}, dlErr
+		}
+		var extErr error
+		if strings.HasSuffix(plat.Archive.URL, ".tar.gz") {
+			extErr = ExtractTarGzBundle(archTmp, stagedDir)
+		} else if strings.HasSuffix(plat.Archive.URL, ".zip") {
+			extErr = ExtractZipBundle(archTmp, stagedDir)
+		} else {
+			extErr = fmt.Errorf("unsupported archive format: %s", plat.Archive.URL)
+		}
+		_ = os.Remove(archTmp)
+		if extErr != nil {
+			return nil, fmt.Errorf("extract full archive: %w", extErr)
+		}
+		if plat.TreeSHA256 != "" {
+			gotTree, err := tree.HashDir(stagedDir)
+			if err != nil {
+				return nil, err
+			}
+			if gotTree != plat.TreeSHA256 {
+				return nil, fmt.Errorf("full archive treeSha256 mismatch: got %s want %s", gotTree, plat.TreeSHA256)
+			}
+		}
+		usedMethod = "full"
+		downloadedBytes = plat.Archive.Size
+	}
+
+	// Platform-specific verification (macOS codesign --verify --deep --strict + TeamID).
+	if cfg.VerifyStagedApp != nil {
+		if err := cfg.VerifyStagedApp(stagedDir, plat.TreeSHA256); err != nil {
+			return nil, err
+		}
+	}
+
+	// Windows versioned directory mode: promote INSTDIR\app-<ver>\ + current.json immediately!
+	if cfg.ActivateWindowsApp != nil {
+		if err := cfg.ActivateWindowsApp(stagedDir, m.Version, plat.TreeSHA256); err != nil {
+			return nil, err
+		}
+		keepStaged = true
+		st := state.UpdateStatus{
+			State:            "staged_app",
+			AvailableVersion: m.Version,
+			Layer:            usedMethod,
+			DownloadedBytes:  downloadedBytes,
+			FullArchiveBytes: plat.Archive.Size,
+			Message:          fmt.Sprintf("Update %s ready · Quit and reopen Zan", m.Version),
+		}
+		writeStat(st)
+		return &CheckResult{Status: st}, nil
+	}
+
+	// macOS: move stagedDir to deterministic path under UserData/updates/staged/<ver>/Zan.app
+	// and write pending.json for exit-time RENAME_SWAP.
+	finalStage := filepath.Join(cfg.Paths.StagedDir, m.Version, "Zan.app")
+	if err := os.MkdirAll(filepath.Dir(finalStage), 0o700); err != nil {
+		return nil, err
+	}
+	_ = os.RemoveAll(finalStage)
+	if err := os.Rename(stagedDir, finalStage); err != nil {
+		return nil, err
+	}
+	keepStaged = true
+
+	pending := state.PendingAppUpdate{
+		Version:          m.Version,
+		FromVersion:      cfg.Bundle.Version,
+		EngineVersion:    m.EngineVersion,
+		TreeSHA256:       plat.TreeSHA256,
+		StagedPath:       finalStage,
+		InstallPath:      cfg.InstallRoot,
+		Method:           usedMethod,
+		DownloadedBytes:  downloadedBytes,
+		FullArchiveBytes: plat.Archive.Size,
+		ReadyAt:          now.Format(time.RFC3339),
+	}
+	if err := state.WriteJSONAtomic(cfg.Paths.PendingFile, pending); err != nil {
+		return nil, err
+	}
+
+	st := state.UpdateStatus{
+		State:            "staged_app",
+		AvailableVersion: m.Version,
+		Layer:            usedMethod,
+		DownloadedBytes:  downloadedBytes,
+		FullArchiveBytes: plat.Archive.Size,
+		Message:          fmt.Sprintf("Update %s ready · Quit and reopen Zan", m.Version),
+	}
+	writeStat(st)
+	return &CheckResult{Status: st, Pending: &pending}, nil
+}
+
+func findEligibleDelta(plat manifest.PlatformArtifact, fromBundleVersion string) *manifest.DeltaArtifact {
+	maxDeltaBytes := (plat.Archive.Size * DeltaFallbackRatioPct) / 100
+	for i := range plat.Deltas {
+		d := &plat.Deltas[i]
+		if d.FromVersion == fromBundleVersion && d.Format == delta.DeltaFormatV1 && d.Size < maxDeltaBytes {
+			return d
+		}
+	}
+	return nil
+}
+
+func newSafeHTTPClient(allowInsecureTestHTTP bool) *http.Client {
+	return &http.Client{
+		Timeout: 10 * time.Minute,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			orig := via[0].URL
+			if !allowInsecureTestHTTP && req.URL.Scheme != "https" {
+				return errors.New("refusing redirect to non-HTTPS URL")
+			}
+			if req.URL.Host != orig.Host {
+				return fmt.Errorf("refusing cross-host redirect %s -> %s", orig.Host, req.URL.Host)
+			}
+			return nil
+		},
+	}
+}
+
+func fetchLatestEnvelope(ctx context.Context, httpClient *http.Client, baseURLs []string, allowInsecure bool) ([]byte, string, error) {
+	var lastErr error
+	for _, rawBase := range baseURLs {
+		base := strings.TrimRight(rawBase, "/")
+		if err := validateBaseURL(base, allowInsecure); err != nil {
+			lastErr = err
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/latest.json", nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Cache-Control", "no-cache")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxManifestHTTPBytes+1))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("GET %s/latest.json: HTTP %d", base, resp.StatusCode)
+			continue
+		}
+		if len(body) > maxManifestHTTPBytes {
+			lastErr = errors.New("latest.json exceeds maximum allowed size")
+			continue
+		}
+		return body, base, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no release base URLs configured")
+	}
+	return nil, "", lastErr
+}
+
+func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, relPath, expectedSHA string, expectedSize int64, allowInsecure bool) (string, error) {
+	if err := manifest.ValidateRelativeURL(relPath); err != nil {
+		return "", err
+	}
+	if err := validateBaseURL(baseURL, allowInsecure); err != nil {
+		return "", err
+	}
+	fullURL := strings.TrimRight(baseURL, "/") + "/" + relPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET %s: HTTP %d", fullURL, resp.StatusCode)
+	}
+
+	tmp, err := os.CreateTemp("", "zan-dl-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		tmp.Close()
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, expectedSize+1))
+	if err != nil {
+		return "", err
+	}
+	if n != expectedSize {
+		return "", fmt.Errorf("download size mismatch for %s: got %d want %d", relPath, n, expectedSize)
+	}
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	if gotSHA != expectedSHA {
+		return "", fmt.Errorf("download sha256 mismatch for %s: got %s want %s", relPath, gotSHA, expectedSHA)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return tmpPath, nil
+}
+
+func validateBaseURL(raw string, allowInsecure bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid base URL %q", raw)
+	}
+	if !allowInsecure && u.Scheme != "https" {
+		return fmt.Errorf("refusing non-HTTPS base URL %q", raw)
+	}
+	return nil
+}
