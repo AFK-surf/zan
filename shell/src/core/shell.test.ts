@@ -7,6 +7,7 @@ import {
   mergeArchivedTabLists,
   normalizeAutoArchiveHours,
   pruneArchivedTabs,
+  reconcileTabActivity,
   selectAutoArchiveCandidates,
 } from "./autoArchive";
 import { mergeArcImportIntoShellData, parseArcSidebarJson } from "./arcImport";
@@ -1799,6 +1800,62 @@ describe("Wave 8A: Today 12h auto-archive, 30d retention & Arc migration importe
     expect(normalizeAutoArchiveHours(999)).toBe(12);
     expect(normalizeAutoArchiveHours(0)).toBe(0);
     expect(Object.keys(compactTabActivityMap({ a: 1, b: 2, c: 3 }, 2))).toEqual(["c", "b"]);
+
+    // P1-1 regression: leaving an overnight-active tab A stamps nowMs on departure so A is NOT archived 5 min later.
+    const morning = now;
+    const prevNight = now - 14 * 60 * 60 * 1000;
+    const afterSwitch = reconcileTabActivity(
+      [
+        mkTab({ id: 1, url: "https://overnight-a.example", active: false }),
+        mkTab({ id: 2, url: "https://morning-b.example", active: true }),
+      ],
+      1, // previously active overnight tab A
+      { 1: prevNight, 2: prevNight },
+      { "https://overnight-a.example": prevNight },
+      morning,
+      false,
+    );
+    expect(afterSwitch.nextById[1]).toBe(morning);
+    expect(afterSwitch.nextActiveTabId).toBe(2);
+    expect(
+      selectAutoArchiveCandidates(
+        [
+          mkTab({ id: 1, url: "https://overnight-a.example", active: false }),
+          mkTab({ id: 2, url: "https://morning-b.example", active: true }),
+        ],
+        afterSwitch.nextById,
+        { "https://overnight-a.example": prevNight, ...afterSwitch.urlUpdates },
+        morning + 5 * 60 * 1000,
+        12,
+      ),
+    ).toEqual([]);
+
+    // P1-2 regression: newly opened background tab / Undo-restored tab after restore settles
+    // does NOT inherit stale persisted URL timestamp; cold-start restore DOES inherit it.
+    const bgOpen = reconcileTabActivity(
+      [
+        mkTab({ id: 2, url: "https://morning-b.example", active: true }),
+        mkTab({ id: 99, url: "https://stale-url.example", active: false }),
+      ],
+      2,
+      { 2: morning },
+      { "https://stale-url.example": prevNight },
+      morning,
+      false, // post-restore
+    );
+    expect(bgOpen.nextById[99]).toBe(morning);
+    const coldRestore = reconcileTabActivity(
+      [
+        mkTab({ id: 2, url: "https://morning-b.example", active: true }),
+        mkTab({ id: 99, url: "https://stale-url.example", active: false }),
+      ],
+      null,
+      {},
+      { "https://stale-url.example": prevNight },
+      morning,
+      true, // cold-start restore
+    );
+    expect(coldRestore.nextById[99]).toBe(prevNight);
   });
 
   it("parses Arc StorableSidebar.json (legacy containerIDs & newContainerIDs) and merges idempotently", () => {
@@ -1847,7 +1904,7 @@ describe("Wave 8A: Today 12h auto-archive, 30d retention & Arc migration importe
               "fav-bad",
               { id: "fav-bad", parentID: "top-apps-container", data: { tab: { savedURL: "javascript:alert(1)", savedTitle: "XSS" } } },
               "sp1-pinned",
-              { id: "sp1-pinned", childrenIds: ["fl-1", "pin-1"] },
+              { id: "sp1-pinned", childrenIds: ["fl-1", "fl-1", "pin-1"] },
               "fl-1",
               { id: "fl-1", parentID: "sp1-pinned", title: "Docs", childrenIds: ["doc-1"], data: { list: {} } },
               "doc-1",
@@ -1877,11 +1934,19 @@ describe("Wave 8A: Today 12h auto-archive, 30d retention & Arc migration importe
     expect(preview.totalUnpinnedTabs).toBe(1);
 
     const baseData = defaultPersistedData(true);
+    baseData.tabMetaByUrl["https://react.dev"] = { spaceId: "work", folderId: "" };
     const first = mergeArcImportIntoShellData(baseData, preview, { nowMs: 1_700_000_000_000 });
     expect(first.spacesAdded).toBe(2);
     expect(first.foldersAdded).toBe(1);
     expect(first.favoritesAdded).toBe(1);
     expect(first.bookmarksAdded).toBe(3);
+    expect(first.addedBookmarks.map((b) => b.url)).toEqual([
+      "https://react.dev",
+      "https://github.com/AFK-surf/zan",
+      "https://paulgraham.com",
+    ]);
+    // Existing user tabMetaByUrl assignment is preserved (not clobbered by Arc folder import)
+    expect(first.nextData.tabMetaByUrl["https://react.dev"].spaceId).toBe("work");
     expect(first.nextData.bookmarks.some((b) => b.url === "https://news.ycombinator.com")).toBe(false);
 
     // Second merge is strictly idempotent (zero duplicates)

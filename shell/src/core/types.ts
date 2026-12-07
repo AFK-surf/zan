@@ -253,5 +253,4 @@ export interface PersistedShellData {
   shortcuts?: Partial<ZanShortcutMap>;
   disabledGlobalShortcuts?: ZanGlobalShortcutId[];
   autoArchiveHours?: AutoArchiveHours;
-  tabLastActiveByUrl?: Record<string, number>;
 }

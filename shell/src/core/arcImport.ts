@@ -37,6 +37,7 @@ export interface ArcImportPreview {
 
 export interface ArcMergeResult {
   nextData: PersistedShellData;
+  addedBookmarks: BookmarkItem[];
   spacesAdded: number;
   foldersAdded: number;
   favoritesAdded: number;
@@ -313,10 +314,12 @@ export function parseArcSidebarJson(rawText: string): ArcImportPreview {
     if (pinnedId) {
       const visited = new Set<string>([pinnedId]);
       for (const cid of getChildIds(pinnedId)) {
+        if (visited.has(cid)) continue;
         const item = itemById.get(cid);
         if (!item) continue;
         const tab = extractTabFromItem(item);
         if (tab) {
+          visited.add(cid);
           pinnedTabs.push(tab);
           continue;
         }
@@ -401,6 +404,7 @@ export function mergeArcImportIntoShellData(
   let favoritesAdded = 0;
   let bookmarksAdded = 0;
   let skippedDuplicates = 0;
+  const addedBookmarks: BookmarkItem[] = [];
 
   // 1. Merge Favorites (capped at 12 slots for the top grid)
   for (const fav of preview.favorites) {
@@ -413,13 +417,15 @@ export function mergeArcImportIntoShellData(
       // Spill overflow favorites into Bookmarks so nothing is lost.
       if (!bookmarkUrlSet.has(key)) {
         bookmarkUrlSet.add(key);
-        bookmarks.push({
+        const bm: BookmarkItem = {
           id: `arc-bm-${nowMs}-${bookmarksAdded}`,
           title: fav.title,
           url: fav.url,
           folder: "Arc Favorites",
           createdAt: nowMs,
-        });
+        };
+        bookmarks.push(bm);
+        addedBookmarks.push(bm);
         bookmarksAdded++;
       }
       continue;
@@ -472,17 +478,21 @@ export function mergeArcImportIntoShellData(
       }
 
       for (const tab of arcFolder.tabs) {
-        tabMetaByUrl[tab.url] = { spaceId: targetSpace.id, folderId: targetFolder.id };
+        if (!tabMetaByUrl[tab.url]) {
+          tabMetaByUrl[tab.url] = { spaceId: targetSpace.id, folderId: targetFolder.id };
+        }
         const bKey = normalizeUrlKey(tab.url);
         if (!bookmarkUrlSet.has(bKey)) {
           bookmarkUrlSet.add(bKey);
-          bookmarks.push({
+          const bm: BookmarkItem = {
             id: `arc-bm-${nowMs}-${bookmarksAdded}`,
             title: tab.title,
             url: tab.url,
             folder: `${targetSpace.name} / ${arcFolder.name}`,
             createdAt: nowMs,
-          });
+          };
+          bookmarks.push(bm);
+          addedBookmarks.push(bm);
           bookmarksAdded++;
         } else {
           skippedDuplicates++;
@@ -500,13 +510,15 @@ export function mergeArcImportIntoShellData(
       const bKey = normalizeUrlKey(tab.url);
       if (!bookmarkUrlSet.has(bKey)) {
         bookmarkUrlSet.add(bKey);
-        bookmarks.push({
+        const bm: BookmarkItem = {
           id: `arc-bm-${nowMs}-${bookmarksAdded}`,
           title: tab.title,
           url: tab.url,
           folder: targetSpace.name,
           createdAt: nowMs,
-        });
+        };
+        bookmarks.push(bm);
+        addedBookmarks.push(bm);
         bookmarksAdded++;
       } else {
         skippedDuplicates++;
@@ -523,6 +535,7 @@ export function mergeArcImportIntoShellData(
       bookmarks,
       tabMetaByUrl,
     },
+    addedBookmarks,
     spacesAdded,
     foldersAdded,
     favoritesAdded,

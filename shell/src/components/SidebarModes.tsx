@@ -409,7 +409,7 @@ export function LibraryView({ shell }: { shell: ZanShellStore }) {
                       onClick={shell.clearArchivedTabs}
                       style={{ fontSize: 11, fontWeight: 500, color: "var(--ink-secondary)", padding: "2px 6px" }}
                     >
-                      Clear archived
+                      {shell.hasBrowserDataHost ? "Clear 30d archive" : "Clear archived"}
                     </button>
                   )}
                 </div>

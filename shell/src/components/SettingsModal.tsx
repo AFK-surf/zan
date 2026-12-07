@@ -50,8 +50,10 @@ export function SettingsModal({
   const [arcPreview, setArcPreview] = useState<ArcImportPreview | null>(null);
   const [arcError, setArcError] = useState<string>("");
   const [arcIncludeUnpinned, setArcIncludeUnpinned] = useState<boolean>(false);
+  const [arcImporting, setArcImporting] = useState<boolean>(false);
   const [arcResult, setArcResult] = useState<ArcMergeResult | null>(null);
   const [arcDragging, setArcDragging] = useState<boolean>(false);
+  const arcTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -572,7 +574,9 @@ export function SettingsModal({
                     <div className="zan-settings-row">
                       <div className="zan-settings-row-info">
                         <span className="zan-settings-row-title">Updates</span>
-                        <span className="zan-settings-row-desc">{upd.title}</span>
+                        <span className="zan-settings-row-desc">
+                          {upd.detail ? `${upd.title} · ${upd.detail}` : upd.title}
+                        </span>
                       </div>
                       <div className="zan-settings-row-actions">
                         <button
@@ -687,20 +691,23 @@ export function SettingsModal({
                       : ARC_PATH_WIN}
                   </div>
                   <div className="zan-arc-dropzone-actions">
-                    <button
-                      type="button"
-                      className="zan-settings-chip-btn"
-                      onClick={() => fileInputRef.current?.click()}
-                    >
-                      Choose file…
-                    </button>
+                    {!(shell.isNativeHost && shell.surface === "overlay") && (
+                      <button
+                        type="button"
+                        className="zan-settings-chip-btn"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        Choose file…
+                      </button>
+                    )}
                     {isMac && (
                       <button
                         type="button"
                         className="zan-settings-chip-btn"
                         onClick={() => {
                           void navigator.clipboard?.writeText(ARC_COPY_CMD_MAC).catch(() => {});
-                          setNotice("Copied macOS command — run in Terminal, then click Paste JSON.");
+                          setNotice("Copied macOS command — run in Terminal, then press ⌘V in the box below.");
+                          arcTextareaRef.current?.focus();
                         }}
                       >
                         Copy macOS command
@@ -713,25 +720,31 @@ export function SettingsModal({
                         void navigator.clipboard
                           ?.readText()
                           .then((txt) => parseArcText(txt))
-                          .catch(() => setArcError("Clipboard read blocked — paste directly into the box below."));
+                          .catch(() => {
+                            setArcError("Press ⌘V / Ctrl+V directly into the box below to paste.");
+                            arcTextareaRef.current?.focus();
+                          });
                       }}
                     >
                       Paste JSON
                     </button>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".json,application/json"
-                      style={{ display: "none" }}
-                      onChange={(e) => {
-                        void handleArcFile(e.target.files?.[0]);
-                        e.target.value = "";
-                      }}
-                    />
+                    {!(shell.isNativeHost && shell.surface === "overlay") && (
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          void handleArcFile(e.target.files?.[0]);
+                          e.target.value = "";
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
 
                 <textarea
+                  ref={arcTextareaRef}
                   className="zan-arc-textarea"
                   aria-label="Arc StorableSidebar.json content"
                   placeholder="Or paste StorableSidebar.json here…"
@@ -788,15 +801,26 @@ export function SettingsModal({
                       <button
                         type="button"
                         className="zan-settings-chip-btn is-selected"
+                        disabled={arcImporting}
                         onClick={() => {
-                          const res = shell.importArcSidebar(arcPreview, {
-                            includeUnpinned: arcIncludeUnpinned,
-                          });
-                          setArcResult(res);
+                          setArcImporting(true);
                           setNotice("");
+                          void shell
+                            .importArcSidebar(arcPreview, {
+                              includeUnpinned: arcIncludeUnpinned,
+                            })
+                            .then((res) => {
+                              setArcResult(res);
+                            })
+                            .catch((err) => {
+                              setArcError(err instanceof Error ? err.message : "Arc import failed.");
+                            })
+                            .finally(() => {
+                              setArcImporting(false);
+                            });
                         }}
                       >
-                        Import into Zan
+                        {arcImporting ? "Importing…" : "Import into Zan"}
                       </button>
                     </div>
                   </div>

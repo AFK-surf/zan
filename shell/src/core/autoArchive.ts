@@ -132,3 +132,79 @@ export function compactTabActivityMap(
   entries.sort((a, b) => b[1] - a[1]);
   return Object.fromEntries(entries.slice(0, maxEntries));
 }
+
+export interface TabActivityReconcileResult {
+  nextById: Record<number, number>;
+  nextActiveTabId: number | null;
+  urlUpdates: Record<string, number>;
+  hasUrlUpdate: boolean;
+}
+
+/**
+ * Pure per-tab activity tracker fixing two subtle auto-archive hazards:
+ * 1. Switching away from an overnight-active tab stamps `nowMs` on the tab being left,
+ *    so leaving a tab that was open all night never causes it to be archived 5 minutes later.
+ * 2. Persisted URL timestamps are ONLY inherited during cold-start session restore
+ *    (`isColdStartRestore = true`); newly opened background tabs and Undo-restored tabs
+ *    always start fresh at `nowMs`.
+ */
+export function reconcileTabActivity(
+  tabs: ReadonlyArray<ShellTab>,
+  prevActiveTabId: number | null,
+  prevById: Readonly<Record<number, number>>,
+  persistedByUrl: Readonly<Record<string, number>>,
+  nowMs: number,
+  isColdStartRestore: boolean,
+): TabActivityReconcileResult {
+  const nextById: Record<number, number> = {};
+  const urlUpdates: Record<string, number> = {};
+  let hasUrlUpdate = false;
+  let nextActiveTabId: number | null = null;
+
+  const liveIds = new Set(tabs.map((t) => t.id));
+  for (const [idStr, ts] of Object.entries(prevById)) {
+    const id = Number(idStr);
+    if (liveIds.has(id)) nextById[id] = ts;
+  }
+
+  for (const t of tabs) {
+    if (t.active) {
+      nextActiveTabId = t.id;
+      break;
+    }
+  }
+
+  const stampUrl = (url: string, force: boolean) => {
+    if (!url || isBlankOrNewTabUrl(url)) return;
+    const prevTs = persistedByUrl[url];
+    if (force || prevTs === undefined || nowMs - prevTs >= 60_000) {
+      urlUpdates[url] = nowMs;
+      hasUrlUpdate = true;
+    }
+  };
+
+  // 1. If the user just switched away from a previously active tab, record its departure time as nowMs.
+  if (prevActiveTabId !== null && prevActiveTabId !== nextActiveTabId) {
+    const departed = tabs.find((t) => t.id === prevActiveTabId);
+    if (departed) {
+      nextById[departed.id] = nowMs;
+      stampUrl(departed.url, true);
+    }
+  }
+
+  // 2. Update the active tab and initialize any newly discovered inactive tabs.
+  for (const t of tabs) {
+    if (t.active) {
+      nextById[t.id] = nowMs;
+      stampUrl(t.url, false);
+    } else if (nextById[t.id] === undefined) {
+      const inherited = isColdStartRestore && t.url ? persistedByUrl[t.url] : undefined;
+      nextById[t.id] = inherited ?? nowMs;
+      if (inherited === undefined) {
+        stampUrl(t.url, true);
+      }
+    }
+  }
+
+  return { nextById, nextActiveTabId, urlUpdates, hasUrlUpdate };
+}
