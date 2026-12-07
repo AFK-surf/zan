@@ -20,8 +20,43 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      updater: ${{ steps.filter.outputs.updater }}
+      shell: ${{ steps.filter.outputs.shell }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
+            echo "updater=true" >> "$GITHUB_OUTPUT"
+            echo "shell=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"
+          echo "Changed files:"
+          echo "${CHANGED}"
+          if echo "${CHANGED}" | grep -qE '^(updater/|engine/scripts/|scripts/release/|\.github/workflows/ci\.yml)'; then
+            echo "updater=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updater=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "${CHANGED}" | grep -qE '^(shell/|\.github/workflows/ci\.yml)'; then
+            echo "shell=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "shell=false" >> "$GITHUB_OUTPUT"
+          fi
+
   updater:
     name: Go Updater Tests & Cross-Compile
+    needs: changes
+    if: needs.changes.outputs.updater == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,15 +84,19 @@ jobs:
           node --check engine/scripts/sync-engine.mjs
           node --check engine/scripts/build-engine-delta.mjs
           node --check engine/scripts/apply-patches.mjs
+          node --check engine/scripts/verify-m159-patches.mjs
           node --check scripts/release/provision-profile-mac.mjs
           node --check scripts/release/package-mac.mjs
           node --check scripts/release/package-win.mjs
           node --check scripts/release/publish-r2-release.mjs
           node --check shell/scripts/dev-watch.mjs
+          node --check shell/scripts/e2e-real-engine.mjs
           node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs scripts/release/provision-profile-mac.test.mjs
 
   shell:
     name: Shell Tests & Build
+    needs: changes
+    if: needs.changes.outputs.shell == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +110,7 @@ jobs:
       - name: Test & Build Shell
         working-directory: shell
         run: |
+          node --check scripts/e2e-real-engine.mjs
           npm ci
           npm test
           npm run build
