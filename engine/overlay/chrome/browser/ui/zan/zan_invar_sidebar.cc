@@ -24,11 +24,13 @@
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
+#include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
@@ -369,7 +371,11 @@ bool ZanInvarSidebar::OnAddedToWidget() {
                << surface_id_;
     return false;
   }
-  AttachInvarNativeViewPlatform(host_view_, native_view);
+  if (!AttachInvarNativeViewPlatform(host_view_, native_view)) {
+    LOG(ERROR) << "[zan-invar] platform attach failed for sidebar surface "
+               << surface_id_;
+    return false;
+  }
   attached_to_host_view_ = true;
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   PushSnapshot();
@@ -378,9 +384,61 @@ bool ZanInvarSidebar::OnAddedToWidget() {
 
 void ZanInvarSidebar::OnRemovedFromWidget() {
   if (attached_to_host_view_ && host_view_) {
-    host_view_->Detach();
+    void* native_view =
+        (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())
+            ? ZanInvarLoader::Get()->native_view()(surface_id_)
+            : nullptr;
+    DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;
   }
+}
+
+void ZanInvarSidebar::OnHostBoundsChanged() {
+  if (!attached_to_host_view_ || !host_view_ || surface_id_ <= 0 ||
+      !ZanInvarLoader::Get()->is_loaded()) {
+    return;
+  }
+  void* native_view = ZanInvarLoader::Get()->native_view()(surface_id_);
+  if (native_view) {
+    SyncInvarNativeViewBoundsPlatform(host_view_, native_view);
+  }
+}
+
+base::DictValue ZanInvarSidebar::BuildOverlaySnapshot(
+    const base::DictValue& overlay_request,
+    bool open) const {
+  base::DictValue snap = BuildSnapshot();
+  base::DictValue ov;
+  ov.Set("open", open);
+  if (const std::string* intent = overlay_request.FindString("intent")) {
+    ov.Set("intent", *intent);
+  } else {
+    ov.Set("intent", "command");
+  }
+  if (const std::string* scope = overlay_request.FindString("scope")) {
+    ov.Set("scope", *scope);
+  } else {
+    ov.Set("scope", "all");
+  }
+  if (const std::string* q = overlay_request.FindString("initialQuery")) {
+    ov.Set("initialQuery", *q);
+  } else {
+    ov.Set("initialQuery", "");
+  }
+  if (auto seq = overlay_request.FindInt("seq")) {
+    ov.Set("seq", *seq);
+  } else {
+    ov.Set("seq", 0);
+  }
+  snap.Set("overlay", std::move(ov));
+  return snap;
+}
+
+void ZanInvarSidebar::HandleOverlayInvokeJson(uint64_t req_id,
+                                              int32_t reply_surface_id,
+                                              const std::string& method,
+                                              const std::string& params_json) {
+  HandleInvokeJson(req_id, reply_surface_id, method, params_json);
 }
 
 void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
@@ -402,6 +460,9 @@ void ZanInvarSidebar::PushSnapshot() {
   }
   ZanInvarLoader::Get()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+  if (shell_view_) {
+    shell_view_->NotifyOverlaySnapshotUpdated();
+  }
 }
 
 void ZanInvarSidebar::OnTabStripModelChanged(
@@ -447,7 +508,7 @@ void ZanInvarSidebar::OnInvokeJsonThunk(void* host_ctx,
   std::string p =
       (params_json && params_len > 0) ? std::string(params_json, params_len)
                                       : std::string("{}");
-  self->HandleInvokeJson(req_id, m, p);
+  self->HandleInvokeJson(req_id, self->surface_id_, m, p);
 }
 
 // static
@@ -471,16 +532,17 @@ void ZanInvarSidebar::OnUnhandledKeyThunk(void* host_ctx,
 }
 
 void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
+                                       int32_t reply_surface_id,
                                        const std::string& method,
                                        const std::string& params_json) {
   BrowserWindowInterface* active_browser = GetActiveBrowser();
   if (!browser_ || !active_browser) {
-    Reply(req_id, false, base::Value("no_browser"));
+    Reply(reply_surface_id, req_id, false, base::Value("no_browser"));
     return;
   }
   TabStripModel* model = active_browser->GetTabStripModel();
   if (!model) {
-    Reply(req_id, false, base::Value("no_tab_strip"));
+    Reply(reply_surface_id, req_id, false, base::Value("no_tab_strip"));
     return;
   }
 
@@ -490,7 +552,33 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   const base::DictValue& params = parsed ? *parsed : empty_params;
 
   if (method == "getSnapshot") {
-    Reply(req_id, true, base::Value(BuildSnapshot()));
+    Reply(reply_surface_id, req_id, true, base::Value(BuildSnapshot()));
+    return;
+  }
+
+  if (method == "setTopToolbarVisible") {
+    auto visible = params.FindBool("visible");
+    if (!visible) {
+      Reply(reply_surface_id, req_id, false, base::Value("missing_visible"));
+      return;
+    }
+    // Always target the top-level host browser (member browsers always hide
+    // their own top toolbar by Route D design).
+    const bool ok = SetTopToolbarVisible(browser_, *visible);
+    PushSnapshot();
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    return;
+  }
+
+  if (method == "setSidebarWidth") {
+    auto width = params.FindInt("width");
+    if (!width || *width < 160 || *width > 520) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_width"));
+      return;
+    }
+    const bool ok = shell_view_ && shell_view_->ResizeSidebarToWidth(*width);
+    PushSnapshot();
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
   }
 
@@ -498,12 +586,13 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     Profile* host_profile = browser_->GetProfile();
     if (!host_profile || host_profile->IsOffTheRecord() ||
         host_profile->IsGuestSession()) {
-      Reply(req_id, false, base::Value("off_the_record_disallowed"));
+      Reply(reply_surface_id, req_id, false,
+            base::Value("off_the_record_disallowed"));
       return;
     }
     const std::string* id = params.FindString("id");
     if (!id || id->empty()) {
-      Reply(req_id, false, base::Value("missing_profile_id"));
+      Reply(reply_surface_id, req_id, false, base::Value("missing_profile_id"));
       return;
     }
     std::string requested_space_id;
@@ -520,24 +609,26 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         g_browser_process ? g_browser_process->profile_manager() : nullptr;
     ProfileAttributesEntry* entry = FindProfileEntryById(pm, *id);
     if (!entry) {
-      Reply(req_id, false, base::Value("profile_not_found"));
+      Reply(reply_surface_id, req_id, false, base::Value("profile_not_found"));
       return;
     }
     const uint64_t seq = ++show_profile_seq_;
     pm->LoadProfileByPath(
         entry->GetPath(), /*incognito=*/false,
         base::BindOnce(
-            [](base::WeakPtr<ZanInvarSidebar> self, uint64_t rid, uint64_t seq,
-               std::string requested_space_id, GURL url, Profile* loaded) {
+            [](base::WeakPtr<ZanInvarSidebar> self, int32_t reply_sid,
+               uint64_t rid, uint64_t seq, std::string requested_space_id,
+               GURL url, Profile* loaded) {
               if (!self || !self->browser_) {
                 return;
               }
               if (seq != self->show_profile_seq_) {
-                self->Reply(rid, true, base::Value(false));
+                self->Reply(reply_sid, rid, true, base::Value(false));
                 return;
               }
               if (!loaded) {
-                self->Reply(rid, false, base::Value("profile_load_failed"));
+                self->Reply(reply_sid, rid, false,
+                            base::Value("profile_load_failed"));
                 return;
               }
               ZanWindowGroup* group =
@@ -551,9 +642,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               self->ReconcileActiveSpaceId();
               self->RefreshSharedStoreState();
               self->PushSnapshot();
-              self->Reply(rid, ok, base::Value(ok));
+              self->Reply(reply_sid, rid, ok, base::Value(ok));
             },
-            weak_factory_.GetWeakPtr(), req_id, seq,
+            weak_factory_.GetWeakPtr(), reply_surface_id, req_id, seq,
             std::move(requested_space_id), std::move(initial_url)));
     return;
   }
@@ -562,11 +653,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     auto id = params.FindInt("id");
     auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
     if (!idx) {
-      Reply(req_id, false, base::Value("tab_not_found"));
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
       return;
     }
     model->ActivateTabAt(*idx);
-    Reply(req_id, true, base::Value(true));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -580,7 +671,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       ScopedBypassShortcutIntercept bypass;
       chrome::ExecuteCommand(active_browser, IDC_NEW_TAB);
     }
-    Reply(req_id, true, base::Value(true));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -588,20 +679,20 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     auto id = params.FindInt("id");
     auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
     if (!idx) {
-      Reply(req_id, false, base::Value("tab_not_found"));
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
       return;
     }
     model->CloseWebContentsAt(
         *idx, TabCloseTypes::CLOSE_USER_GESTURE |
                   TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
-    Reply(req_id, true, base::Value(true));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
   if (method == "navigate") {
     const std::string* raw_url = params.FindString("url");
     if (!raw_url) {
-      Reply(req_id, false, base::Value("missing_url"));
+      Reply(reply_surface_id, req_id, false, base::Value("missing_url"));
       return;
     }
     int idx = model->active_index();
@@ -614,14 +705,14 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         (idx >= 0 && idx < model->count()) ? model->GetWebContentsAt(idx)
                                            : nullptr;
     if (!wc) {
-      Reply(req_id, false, base::Value("tab_not_found"));
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
       return;
     }
     const ResolvedNav nav =
         ResolveNavUrl(active_browser->GetProfile(), *raw_url);
     wc->GetController().LoadURL(nav.url, content::Referrer(), nav.transition,
                                 std::string());
-    Reply(req_id, true, base::Value(true));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -629,22 +720,22 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const std::string* cmd = params.FindString("command");
     const int cmd_id = cmd ? ResolveCommandId(*cmd) : 0;
     if (cmd_id == 0) {
-      Reply(req_id, false, base::Value("unknown_command"));
+      Reply(reply_surface_id, req_id, false, base::Value("unknown_command"));
       return;
     }
     ScopedBypassShortcutIntercept bypass;
     chrome::ExecuteCommand(active_browser, cmd_id);
-    Reply(req_id, true, base::Value(true));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
   if (method == "toggleSidebar") {
     if (state_controller_) {
       state_controller_->RequestCollapse(!state_controller_->IsCollapsed());
-      Reply(req_id, true, base::Value(true));
+      Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }
-    Reply(req_id, false, base::Value("no_state_controller"));
+    Reply(reply_surface_id, req_id, false, base::Value("no_state_controller"));
     return;
   }
 
@@ -657,7 +748,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         shell_view_->ShowCommandOverlay(
             intent ? *intent : "command", scope ? *scope : "all",
             query ? *query : std::string());
-    Reply(req_id, ok, base::Value(ok));
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
   }
 
@@ -666,11 +757,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     auto pinned = params.FindBool("pinned");
     auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
     if (!idx || !pinned) {
-      Reply(req_id, false, base::Value("invalid_pin"));
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_pin"));
       return;
     }
     model->SetTabPinned(*idx, *pinned);
-    Reply(req_id, true, base::Value(true));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -679,15 +770,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     auto muted = params.FindBool("muted");
     auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
     if (!idx || !muted) {
-      Reply(req_id, false, base::Value("invalid_mute"));
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_mute"));
       return;
     }
     const bool ok = SetTabMuted(model->GetWebContentsAt(*idx), *muted);
-    Reply(req_id, ok, base::Value(ok));
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
   }
 
-  Reply(req_id, false, base::Value("unknown_method"));
+  Reply(reply_surface_id, req_id, false, base::Value("unknown_method"));
 }
 
 void ZanInvarSidebar::HandleSetDragRects(const ZanInvarRect* rects,
@@ -720,16 +811,18 @@ void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,
   // in embedded mode; keep hook ready for Stage 2 custom keybindings.
 }
 
-void ZanInvarSidebar::Reply(uint64_t req_id,
+void ZanInvarSidebar::Reply(int32_t target_surface_id,
+                            uint64_t req_id,
                             bool ok,
                             const base::Value& value) {
-  if (req_id == 0 || surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded()) {
+  if (req_id == 0 || target_surface_id <= 0 ||
+      !ZanInvarLoader::Get()->is_loaded()) {
     return;
   }
   std::optional<std::string> encoded = base::WriteJson(value);
   const std::string payload = encoded ? *encoded : std::string("null");
   ZanInvarLoader::Get()->invoke_reply()(
-      surface_id_, req_id, ok ? 1 : 0, payload.data(),
+      target_surface_id, req_id, ok ? 1 : 0, payload.data(),
       static_cast<uint32_t>(payload.size()));
 }
 
@@ -741,6 +834,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("activeSpaceId", active_space_id_);
   snap.Set("topInset", top_inset_);
   snap.Set("leadingInset", leading_inset_);
+  BrowserView* host_bv =
+      browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
+  snap.Set("topToolbarVisible",
+           host_bv ? host_bv->IsToolbarVisible()
+                   : !IsTopToolbarHiddenForBrowser(browser_));
+  snap.Set("sidebarWidth",
+           state_controller_ ? state_controller_->GetUncollapsedWidth() : 240);
 
   base::ListValue spaces_out;
   for (const base::Value& item : cached_spaces_) {
@@ -838,7 +938,11 @@ std::optional<int> ZanInvarSidebar::FindTabIndexById(TabStripModel* model,
 
 void ZanInvarSidebar::DetachSurface() {
   if (attached_to_host_view_ && host_view_) {
-    host_view_->Detach();
+    void* native_view =
+        (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())
+            ? ZanInvarLoader::Get()->native_view()(surface_id_)
+            : nullptr;
+    DetachInvarNativeViewPlatform(host_view_, native_view);
     attached_to_host_view_ = false;
   }
   if (surface_id_ > 0) {

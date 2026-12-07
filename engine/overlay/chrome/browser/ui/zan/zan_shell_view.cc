@@ -90,11 +90,19 @@ ZanShellView::ZanShellView(
         this, browser, state_controller, invar_host_, window_id_);
     if (!invar_sidebar_->Init()) {
       invar_sidebar_.reset();
+      // Release shortcut interception so Cmd+L / Cmd+T / Cmd+K fall through to
+      // Chromium's native commands rather than opening a legacy WebUI overlay.
+      if (shortcut_token_ != 0 && browser_) {
+        UnregisterShortcutHandler(browser_, shortcut_token_);
+        shortcut_token_ = 0;
+      }
       // Fail open so the user always retains a usable address bar if the
       // native GPU shell library is unavailable. Retry in AddedToWidget() in
       // case BrowserView has not registered its toolbar hook yet.
       needs_fallback_toolbar_ = true;
       SetTopToolbarVisible(browser_, true);
+    } else if (overlay_) {
+      overlay_->SetInvarSidebar(invar_sidebar_.get());
     }
     return;
   }
@@ -112,6 +120,9 @@ ZanShellView::ZanShellView(
 }
 
 ZanShellView::~ZanShellView() {
+  if (overlay_) {
+    overlay_->SetInvarSidebar(nullptr);
+  }
   invar_sidebar_.reset();
   invar_host_ = nullptr;
   if (shortcut_token_ != 0 && browser_) {
@@ -132,6 +143,12 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
                                       const std::string& scope,
                                       const std::string& initial_query) {
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
+}
+
+void ZanShellView::NotifyOverlaySnapshotUpdated() {
+  if (overlay_) {
+    overlay_->OnSidebarSnapshotUpdated();
+  }
 }
 
 void ZanShellView::SetToolbarHeightInset(int toolbar_height) {
@@ -171,13 +188,23 @@ void ZanShellView::Layout(PassKey) {
   if (invar_host_) {
     invar_host_->SetBoundsRect(GetContentsBounds());
   }
+  if (invar_sidebar_) {
+    invar_sidebar_->OnHostBoundsChanged();
+  }
 }
 
 void ZanShellView::AddedToWidget() {
   views::WebView::AddedToWidget();
   if (invar_sidebar_) {
     if (!invar_sidebar_->OnAddedToWidget()) {
+      if (overlay_) {
+        overlay_->SetInvarSidebar(nullptr);
+      }
       invar_sidebar_.reset();
+      if (shortcut_token_ != 0 && browser_) {
+        UnregisterShortcutHandler(browser_, shortcut_token_);
+        shortcut_token_ = 0;
+      }
       needs_fallback_toolbar_ = true;
     }
   }

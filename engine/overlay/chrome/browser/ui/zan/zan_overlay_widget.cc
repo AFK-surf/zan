@@ -4,19 +4,24 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/json/json_writer.h"
 #include "base/location.h"
+#include "base/logging.h"
 #include "base/strings/escape.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/skia/include/core/SkColor.h"
+#include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/web_contents_set_background_color.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
@@ -96,9 +101,109 @@ views::Widget* ZanOverlayWidget::GetBrowserWidget() const {
   return widget ? widget->GetTopLevelWidget() : nullptr;
 }
 
+// static
+const ZanInvarHostVtable& ZanOverlayWidget::GetInvarVtable() {
+  static constexpr ZanInvarHostVtable kVtable = {
+      sizeof(ZanInvarHostVtable),
+      0u,
+      &ZanOverlayWidget::OnInvarInvokeJsonThunk,
+      &ZanOverlayWidget::OnInvarSetDragRectsThunk,
+      &ZanOverlayWidget::OnInvarUnhandledKeyThunk,
+  };
+  return kVtable;
+}
+
+// static
+void ZanOverlayWidget::OnInvarInvokeJsonThunk(void* host_ctx,
+                                              uint64_t req_id,
+                                              const char* method,
+                                              uint32_t method_len,
+                                              const char* params_json,
+                                              uint32_t params_len) {
+  if (!host_ctx || !method) {
+    return;
+  }
+  auto* self = static_cast<ZanOverlayWidget*>(host_ctx);
+  std::string m(method, method_len);
+  std::string p =
+      (params_json && params_len > 0) ? std::string(params_json, params_len)
+                                      : std::string("{}");
+  self->HandleInvarInvoke(req_id, m, p);
+}
+
+// static
+void ZanOverlayWidget::OnInvarSetDragRectsThunk(void* /*host_ctx*/,
+                                                const ZanInvarRect* /*rects*/,
+                                                uint32_t /*count*/) {}
+
+// static
+void ZanOverlayWidget::OnInvarUnhandledKeyThunk(void* /*host_ctx*/,
+                                                uint32_t /*key_code*/,
+                                                uint32_t /*mods*/) {}
+
+void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
+  if (!sidebar && invar_surface_id_ > 0) {
+    DestroyWidget();
+  }
+  invar_sidebar_ = sidebar;
+}
+
+void ZanOverlayWidget::OnSidebarSnapshotUpdated() {
+  if (IsShowing() && invar_surface_id_ > 0) {
+    PushInvarOverlayState(last_overlay_request_, /*open=*/true);
+  }
+}
+
+void ZanOverlayWidget::PushInvarOverlayState(const base::DictValue& request,
+                                             bool open) {
+  if (!invar_sidebar_ || invar_surface_id_ <= 0 ||
+      !ZanInvarLoader::Get()->is_loaded()) {
+    return;
+  }
+  base::DictValue req_with_seq = request.Clone();
+  req_with_seq.Set("seq", static_cast<int>(overlay_open_seq_));
+  std::optional<std::string> encoded =
+      base::WriteJson(invar_sidebar_->BuildOverlaySnapshot(req_with_seq, open));
+  if (!encoded) {
+    return;
+  }
+  ZanInvarLoader::Get()->push_snapshot()(
+      invar_surface_id_, encoded->data(),
+      static_cast<uint32_t>(encoded->size()));
+}
+
+void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
+                                         const std::string& method,
+                                         const std::string& params_json) {
+  if (method == "overlayClose") {
+    Hide();
+    if (req_id != 0 && invar_surface_id_ > 0 &&
+        ZanInvarLoader::Get()->is_loaded()) {
+      constexpr char kTrue[] = "true";
+      ZanInvarLoader::Get()->invoke_reply()(invar_surface_id_, req_id, 1, kTrue,
+                                            sizeof(kTrue) - 1);
+    }
+    return;
+  }
+  if (invar_sidebar_) {
+    invar_sidebar_->HandleOverlayInvokeJson(req_id, invar_surface_id_, method,
+                                            params_json);
+  }
+}
+
 bool ZanOverlayWidget::Show(base::DictValue request) {
   views::Widget* browser_widget = GetBrowserWidget();
   if (!browser_ || !browser_widget || !browser_widget->IsVisible()) {
+    return false;
+  }
+
+  const bool use_invar = invar_sidebar_ != nullptr && IsInvarUiEnabled() &&
+                         ZanInvarLoader::Get()->is_loaded();
+  if (IsInvarUiEnabled() && !use_invar) {
+    // Never fall back to creating a legacy chrome://zan-shell WebUI overlay
+    // when --zan-invar-ui is active and the native GPU library/sidebar failed;
+    // return false so Chromium runs its native Cmd+L / Cmd+T / Ctrl+K command.
+    DestroyWidget();
     return false;
   }
 
@@ -111,7 +216,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     DestroyWidget();
     return false;
   }
-  if (widget_) {
+  if (widget_ && !use_invar) {
     content::WebContents* wc = web_view_ ? web_view_->web_contents() : nullptr;
     if (!wc || wc->IsCrashed()) {
       DestroyWidget();
@@ -127,13 +232,29 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
 
   if (!widget_) {
     EnsureWidget(request);
-    content::WebContents* wc = web_view_ ? web_view_->web_contents() : nullptr;
-    if (!widget_ || !wc || wc->IsCrashed()) {
-      DestroyWidget();
-      return false;
+    if (use_invar) {
+      if (!widget_ || invar_surface_id_ <= 0 || !invar_attached_) {
+        DestroyWidget();
+        return false;
+      }
+      ++overlay_open_seq_;
+      last_overlay_request_ = request.Clone();
+      PushInvarOverlayState(last_overlay_request_, /*open=*/true);
+    } else {
+      content::WebContents* wc = web_view_ ? web_view_->web_contents() : nullptr;
+      if (!widget_ || !wc || wc->IsCrashed()) {
+        DestroyWidget();
+        return false;
+      }
     }
   } else if (!duplicate_burst) {
-    Dispatch(base::Value(std::move(request)));
+    if (use_invar) {
+      ++overlay_open_seq_;
+      last_overlay_request_ = request.Clone();
+      PushInvarOverlayState(last_overlay_request_, /*open=*/true);
+    } else {
+      Dispatch(base::Value(std::move(request)));
+    }
   }
 
   last_show_time_ = now;
@@ -149,7 +270,13 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   SyncBounds();
   widget_->Show();
   widget_->Activate();
-  if (web_view_) {
+  if (use_invar && invar_host_ && invar_surface_id_ > 0) {
+    invar_host_->RequestFocus();
+    void* nv = ZanInvarLoader::Get()->native_view()(invar_surface_id_);
+    if (nv) {
+      FocusInvarNativeViewPlatform(invar_host_, nv);
+    }
+  } else if (web_view_) {
     web_view_->RequestFocus();
     if (content::WebContents* wc = web_view_->web_contents()) {
       wc->Focus();
@@ -163,7 +290,8 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
                                     const std::string& initial_query) {
   base::DictValue request;
   request.Set("kind", "cmdk");
-  request.Set("intent", (intent == "navigate" || intent == "newTab")
+  request.Set("intent", (intent == "navigate" || intent == "newTab" ||
+                         intent == "settings")
                             ? intent
                             : std::string("command"));
   request.Set("scope", scope == "tabs" ? std::string("tabs")
@@ -182,9 +310,26 @@ bool ZanOverlayWidget::Hide() {
   }
   widget_->Hide();
   paint_as_active_lock_.reset();
-  // Lets the overlay page reset its Cmd+K state so the next open starts fresh.
-  Dispatch(base::Value());
+  if (invar_surface_id_ > 0) {
+    PushInvarOverlayState(base::DictValue(), /*open=*/false);
+    // Defer tearing down the native GPU overlay surface until after any
+    // synchronous guest invoke callback unwinds, so hidden overlays hold zero
+    // native window slots and zero GPU swapchain VRAM.
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&ZanOverlayWidget::ReleaseHiddenInvarOverlay,
+                       weak_factory_.GetWeakPtr()));
+  } else {
+    // Lets the overlay page reset its Cmd+K state so the next open starts fresh.
+    Dispatch(base::Value());
+  }
   return true;
+}
+
+void ZanOverlayWidget::ReleaseHiddenInvarOverlay() {
+  if (!IsShowing() && invar_surface_id_ > 0) {
+    DestroyWidget();
+  }
 }
 
 bool ZanOverlayWidget::IsShowing() const {
@@ -225,6 +370,45 @@ void ZanOverlayWidget::EnsureWidget(const base::DictValue& initial_request) {
   widget_->Init(std::move(params));
   widget_->SetVisibilityChangedAnimationsEnabled(false);
 
+  if (invar_sidebar_ != nullptr && IsInvarUiEnabled() &&
+      ZanInvarLoader::Get()->is_loaded()) {
+    ZanInvarLoader* loader = ZanInvarLoader::Get();
+    constexpr char kKind[] = "overlay";
+    invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
+                                         /*clear_bg=*/1, &GetInvarVtable(),
+                                         this);
+    if (invar_surface_id_ <= 0) {
+      LOG(ERROR) << "[zan-invar] overlay attach failed";
+      widget_.reset();
+      return;
+    }
+    void* native_view = loader->native_view()(invar_surface_id_);
+    if (!native_view) {
+      LOG(ERROR) << "[zan-invar] overlay native_view returned null";
+      loader->detach()(invar_surface_id_);
+      invar_surface_id_ = -1;
+      widget_.reset();
+      return;
+    }
+    invar_host_ =
+        widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
+    if (!AttachInvarNativeViewPlatform(invar_host_, native_view)) {
+      LOG(ERROR) << "[zan-invar] overlay platform attach failed";
+      loader->detach()(invar_surface_id_);
+      invar_surface_id_ = -1;
+      invar_host_ = nullptr;
+      widget_.reset();
+      return;
+    }
+    invar_attached_ = true;
+    widget_observations_.AddObservation(widget_.get());
+    if (!widget_observations_.IsObservingSource(browser_widget)) {
+      browser_widget_ = browser_widget;
+      widget_observations_.AddObservation(browser_widget);
+    }
+    return;
+  }
+
   auto web_view = std::make_unique<views::WebView>(profile);
   web_view->SetBackground(nullptr);
   const GURL url = BuildOverlayUrl(initial_request);
@@ -256,6 +440,20 @@ void ZanOverlayWidget::DestroyWidget() {
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
   paint_as_active_lock_.reset();
+  if (invar_attached_ && invar_host_) {
+    void* nv = (invar_surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())
+                   ? ZanInvarLoader::Get()->native_view()(invar_surface_id_)
+                   : nullptr;
+    DetachInvarNativeViewPlatform(invar_host_, nv);
+    invar_attached_ = false;
+  }
+  if (invar_surface_id_ > 0) {
+    if (ZanInvarLoader::Get()->is_loaded()) {
+      ZanInvarLoader::Get()->detach()(invar_surface_id_);
+    }
+    invar_surface_id_ = -1;
+  }
+  invar_host_ = nullptr;
   DetachTagFromSurfaces();
   web_view_ = nullptr;
   pending_request_.reset();
@@ -275,9 +473,17 @@ void ZanOverlayWidget::SyncBounds() {
     return;
   }
   // Cover the whole client area; the overlay page draws its own dimmed
-  // backdrop (click-to-dismiss) and centers the 640px palette with CSS.
+  // backdrop (click-to-dismiss) and centers the palette card.
   widget_->SetBounds(browser_widget->GetClientAreaBoundsInScreen());
+  widget_->LayoutRootViewIfNecessary();
   ApplyWindowCorners();
+  if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 &&
+      ZanInvarLoader::Get()->is_loaded()) {
+    void* nv = ZanInvarLoader::Get()->native_view()(invar_surface_id_);
+    if (nv) {
+      SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
+    }
+  }
 }
 
 void ZanOverlayWidget::ApplyWindowCorners() {
@@ -376,6 +582,20 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
     // but stop observing it; the next Show() recreates everything.
     Observe(nullptr);
     widget_observations_.RemoveObservation(widget);
+    if (invar_attached_ && invar_host_) {
+      void* nv = (invar_surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())
+                     ? ZanInvarLoader::Get()->native_view()(invar_surface_id_)
+                     : nullptr;
+      DetachInvarNativeViewPlatform(invar_host_, nv);
+      invar_attached_ = false;
+    }
+    if (invar_surface_id_ > 0) {
+      if (ZanInvarLoader::Get()->is_loaded()) {
+        ZanInvarLoader::Get()->detach()(invar_surface_id_);
+      }
+      invar_surface_id_ = -1;
+    }
+    invar_host_ = nullptr;
     DetachTagFromSurfaces();
     web_view_ = nullptr;
     paint_as_active_lock_.reset();

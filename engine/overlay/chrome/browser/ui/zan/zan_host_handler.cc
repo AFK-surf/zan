@@ -578,11 +578,13 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue win_info;
   win_info.Set("id", browser ? base::NumberToString(browser->GetSessionID().id())
                              : std::string());
-  BrowserView* bv =
-      browser ? BrowserView::GetBrowserViewForBrowser(browser) : nullptr;
+  BrowserWindowInterface* host_browser = tag_ ? tag_->browser() : nullptr;
+  BrowserView* host_bv =
+      host_browser ? BrowserView::GetBrowserViewForBrowser(host_browser)
+                   : nullptr;
   win_info.Set("topToolbarVisible",
-               bv ? bv->IsToolbarVisible()
-                  : !IsTopToolbarHiddenForBrowser(browser));
+               host_bv ? host_bv->IsToolbarVisible()
+                       : !IsTopToolbarHiddenForBrowser(host_browser));
   win_info.Set("incognito",
                current_profile && current_profile->IsIncognitoProfile());
   win_info.Set("guest", current_profile && current_profile->IsGuestSession());
@@ -1819,7 +1821,8 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
     if (extensions_) {
       extensions_->CancelTemporaryToolbarReveal();
     }
-    bool ok = SetTopToolbarVisible(browser, *visible);
+    BrowserWindowInterface* host_browser = tag_ ? tag_->browser() : nullptr;
+    bool ok = host_browser && SetTopToolbarVisible(host_browser, *visible);
     PushSnapshot();
     Resolve(request_id, base::Value(ok));
     return true;

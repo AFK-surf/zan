@@ -28,8 +28,14 @@ namespace zan {
 
 class ZanShellView;
 
-void AttachInvarNativeViewPlatform(views::NativeViewHost* host,
+bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
+void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
+                                       void* native_view);
+void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
+                                   void* native_view);
+void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
+                                  void* native_view);
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +
 // Invar sidebar surface. Zero WebContents, zero renderer process, zero React.
@@ -47,8 +53,15 @@ class ZanInvarSidebar : public TabStripModelObserver {
   bool Init();
   bool OnAddedToWidget();
   void OnRemovedFromWidget();
+  void OnHostBoundsChanged();
   void SetInsets(int top_inset, int leading_inset);
   void PushSnapshot();
+  base::DictValue BuildOverlaySnapshot(const base::DictValue& overlay_request,
+                                       bool open) const;
+  void HandleOverlayInvokeJson(uint64_t req_id,
+                               int32_t reply_surface_id,
+                               const std::string& method,
+                               const std::string& params_json);
 
   // TabStripModelObserver:
   void OnTabStripModelChanged(
@@ -88,11 +101,15 @@ class ZanInvarSidebar : public TabStripModelObserver {
                               Profile* active_profile);
 
   void HandleInvokeJson(uint64_t req_id,
+                        int32_t reply_surface_id,
                         const std::string& method,
                         const std::string& params_json);
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
   void HandleUnhandledKey(uint32_t key_code, uint32_t mods);
-  void Reply(uint64_t req_id, bool ok, const base::Value& value);
+  void Reply(int32_t target_surface_id,
+             uint64_t req_id,
+             bool ok,
+             const base::Value& value);
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
   void DetachSurface();

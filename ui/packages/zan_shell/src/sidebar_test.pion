@@ -182,3 +182,163 @@ test "drafts stay scoped to (profile, tab), legacy spaces default to Default, an
   store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.test\",\"tabs\":[{\"id\":1,\"title\":\"T1\",\"url\":\"https://t1.test\"},{\"id\":2,\"title\":\"T2\",\"url\":\"https://t2.test\"}]}"))
   debug_assert(store.tab_signals.length() == 2, "closed tab signals evicted back to baseline 2")
 }
+
+test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, tab search, Cmd+L select-all, Cmd+T empty, cross-profile draft isolation, AX buttons, and small window" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(2, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let tabs_json = "[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true},{\"id\":102,\"title\":\"Private budget\",\"url\":\"https://docs.example.com/budget\",\"pinned\":false}]"
+
+  // 1. General Command Palette Light Apple UI + Escape while focused + Arrow Down + Return
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"activeUrl\":\"https://docs.example.com/budget\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-overlay-palette-light")
+
+  // VoiceOver AX buttons exist in Command Palette
+  debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "Reload AXButton exposed")
+  debug_assert(t.query(view::Role::Button, label="Private budget") is Some(_), "Tab AXButton exposed")
+
+  // Escape while query field is focused closes overlay
+  store.overlay_query_field.focus()
+  t.key(ui::key_escape)
+  debug_assert(calls.contains("overlayClose:{}"), "Escape emits overlayClose")
+
+  // Arrow Down selects Reload (index 1 after New Tab) -> Return runs executeCommand reload, 0 navigate!
+  calls.clear()
+  store.overlay_query_field.set("")
+  store.overlay_selected_index.set(0)
+  t.key(ui::key_code_down)
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "Arrow Down + Enter runs Reload")
+  debug_assert(!calls.contains("navigate:{\"url\":\"Reload\"}"), "Reload never sent to navigate")
+
+  // Typing "Reload" + Enter runs Reload command, NOT navigate
+  calls.clear()
+  store.overlay_query_field.set("Reload")
+  t.draw()
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "typing Reload + Enter executes command")
+
+  // Typing unmatched Chinese URL + Enter submits navigate + overlayClose
+  calls.clear()
+  store.overlay_query_field.set("你好CmdK")
+  t.draw()
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("navigate:{\"url\":\"你好CmdK\"}"), "unmatched query submits navigate")
+  debug_assert(calls.contains("overlayClose:{}"), "navigate closes overlay")
+
+  // 2. Tab Search (`scope=tabs`): matching title activates tab, unmatched NEVER navigates!
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://mail.example.com\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+  store.overlay_query_field.set("Private budget")
+  t.draw()
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("activateTab:{\"id\":102}"), "scope=tabs Enter activates matching tab")
+  debug_assert(!calls.contains("navigate:{\"url\":\"Private budget\"}"), "scope=tabs NEVER sends title to navigate")
+  calls.clear()
+  store.overlay_query_field.set("DefinitelyNotATab")
+  t.draw()
+  t.key(ui::key_enter)
+  debug_assert(calls.length() == 0, "scope=tabs with no match emits zero calls")
+
+  // 3. Cmd+L (`intent=navigate`): direct typing replaces prefilled URL -> navigate;
+  // explicit Arrow Down highlights matching tab -> Enter activates that tab!
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://old.example/path\"},\"tabs\":\{tabs_json}}"))
+  debug_assert(store.overlay_query_field.has_selection(), "Cmd+L prefilled URL is selected")
+  store.overlay_query_field.insert("new.example")
+  t.draw()
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("navigate:{\"url\":\"new.example\"}"), "Cmd+L direct typing navigates cleanly")
+
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":31,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+  store.overlay_query_field.set("example")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("activateTab:{\"id\":102}"), "Cmd+L Arrow Down + Enter activates highlighted tab 102")
+  debug_assert(!calls.contains("navigate:{\"url\":\"example\"}"), "Cmd+L Arrow-selected Enter must not navigate")
+
+  // 4. Cmd+T (`intent=newTab`): empty Enter opens blank tab; Arrow Down + Enter activates highlighted tab!
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+  t.draw()
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("createTab:{}"), "empty Cmd+T Enter opens new tab")
+  debug_assert(calls.contains("overlayClose:{}"), "empty Cmd+T Enter closes overlay")
+
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":41,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+  store.overlay_query_field.set("example")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("activateTab:{\"id\":102}"), "Cmd+T Arrow Down + Enter activates highlighted tab 102")
+  debug_assert(!calls.contains("createTab:{\"url\":\"example\"}"), "Cmd+T Arrow-selected Enter must not createTab with query")
+
+  // 5. Cross-Profile draft isolation: Profile A draft cleared when activeProfileId switches to Profile 1!
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+  store.overlay_query_field.set("Draft A")
+  // Same-Profile passive refresh preserves Draft A
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":true,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
+  debug_assert(store.overlay_query_field.text() == "Draft A", "same-profile passive snapshot preserves draft")
+  // Cross-Profile switch clears Draft A so it can NEVER submit to Profile 1!
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Profile 1\",\"activeTabId\":201,\"activeUrl\":\"https://work.example\",\"topToolbarVisible\":true,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}"))
+  debug_assert(store.overlay_query_field.text() == "", "cross-profile switch clears Profile A draft")
+
+  // 6. Settings: same-seq passive refresh preserves local Settings view + AXButton click works + Light & Dark Apple UI!
+  calls.clear()
+  store.overlay_intent.set("settings")
+  store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Profile 1\",\"activeTabId\":201,\"activeUrl\":\"https://work.example\",\"topToolbarVisible\":true,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}"))
+  debug_assert(store.overlay_intent.get() == "settings", "same-seq live snapshot preserves local Settings view")
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-overlay-settings-light")
+  debug_assert(t.query(view::Role::Button, label="Done") is Some(_), "Settings Done AXButton exposed")
+  t.click(view::Role::Button, label="Top Address Toolbar: Shown")
+  debug_assert(calls.contains("setTopToolbarVisible:{\"visible\":false}"), "Settings AXButton toggles top toolbar")
+  t.click(view::Role::Button, label="Sidebar Width 280px")
+  debug_assert(calls.contains("setSidebarWidth:{\"width\":280}"), "Settings AXButton sets sidebar width")
+
+  t.set_dark(true)
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-overlay-settings-dark")
+
+  // 7. Small window (400x320) with 10 tabs: Arrow Down to row 10 scrolls row 10 into visible viewport!
+  let mut ten_tabs = "["
+  let mut ti = 1
+  while ti <= 10 {
+    if ti > 1 {
+      ten_tabs = "\{ten_tabs},"
+    }
+    ten_tabs = "\{ten_tabs}{\"id\":\{ti},\"title\":\"SmallTab \{ti}\",\"url\":\"https://t\{ti}.example\"}"
+    ti = ti + 1
+  }
+  ten_tabs = "\{ten_tabs}]"
+  let small_store = SidebarStore::new(3, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  small_store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-s\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{ten_tabs}}"))
+  let t_small = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, small_store) },
+    w=400.0,
+    h=320.0,
+    theme=lg::ui_theme,
+  )
+  t_small.draw()
+  let mut k = 0
+  while k < 9 {
+    t_small.key(ui::key_code_down)
+    t_small.draw()
+    k = k + 1
+  }
+  let row10 = t_small.get(view::Role::Button, label="SmallTab 10")
+  let (_, r10y, _, r10h) = row10.rect
+  debug_assert(r10y >= 0.0 && r10y + r10h <= 320.0, "row 10 scrolled into 400x320 viewport")
+}

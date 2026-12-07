@@ -12,6 +12,7 @@
 #include "base/scoped_multi_source_observation.h"
 #include "base/time/time.h"
 #include "base/values.h"
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
@@ -23,12 +24,14 @@ class VerticalTabStripStateController;
 }
 
 namespace views {
+class NativeViewHost;
 class View;
 class WebView;
 }  // namespace views
 
 namespace zan {
 
+class ZanInvarSidebar;
 class ZanPeekWidget;
 
 // Window-level floating Cmd+K surface.
@@ -77,6 +80,8 @@ class ZanOverlayWidget : public views::WidgetObserver,
   bool Hide();
 
   bool IsShowing() const;
+  void SetInvarSidebar(ZanInvarSidebar* sidebar);
+  void OnSidebarSnapshotUpdated();
 
   // Called by the overlay page's `ZanHostHandler` once its JavaScript is
   // allowed. Requests that arrive while nothing is subscribed are kept in
@@ -97,10 +102,29 @@ class ZanOverlayWidget : public views::WidgetObserver,
   void DidFinishNavigation(content::NavigationHandle* navigation_handle) override;
 
  private:
+  static const ZanInvarHostVtable& GetInvarVtable();
+  static void OnInvarInvokeJsonThunk(void* host_ctx,
+                                     uint64_t req_id,
+                                     const char* method,
+                                     uint32_t method_len,
+                                     const char* params_json,
+                                     uint32_t params_len);
+  static void OnInvarSetDragRectsThunk(void* host_ctx,
+                                       const ZanInvarRect* rects,
+                                       uint32_t count);
+  static void OnInvarUnhandledKeyThunk(void* host_ctx,
+                                       uint32_t key_code,
+                                       uint32_t mods);
+
   views::Widget* GetBrowserWidget() const;
   void EnsureWidget(const base::DictValue& initial_request);
   void DestroyWidget();
+  void ReleaseHiddenInvarOverlay();
   void DetachTagFromSurfaces();
+  void PushInvarOverlayState(const base::DictValue& request, bool open);
+  void HandleInvarInvoke(uint64_t req_id,
+                         const std::string& method,
+                         const std::string& params_json);
   void SyncBounds();
   void ApplyWindowCorners();
   void Dispatch(base::Value payload);
@@ -114,6 +138,12 @@ class ZanOverlayWidget : public views::WidgetObserver,
 
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::WebView> web_view_ = nullptr;
+  raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
+  raw_ptr<ZanInvarSidebar> invar_sidebar_ = nullptr;
+  int32_t invar_surface_id_ = -1;
+  bool invar_attached_ = false;
+  uint64_t overlay_open_seq_ = 0;
+  base::DictValue last_overlay_request_;
   raw_ptr<views::Widget> browser_widget_ = nullptr;
   std::unique_ptr<views::Widget::PaintAsActiveLock> paint_as_active_lock_;
 

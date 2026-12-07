@@ -155,15 +155,17 @@ source_set("zan") {
       "zan_window_group_mac.mm",
     ]
     frameworks = [ "Cocoa.framework" ]
-  } else {
-    sources += [ "zan_invar_view_stub.cc" ]
-  }
-  if (is_win) {
-    sources += [ "zan_window_group_win.cc" ]
+  } else if (is_win) {
+    sources += [
+      "zan_invar_view_win.cc",
+      "zan_window_group_win.cc",
+    ]
     deps += [ "//ui/display" ]
     libs = [
       "comctl32.lib",
       "dwmapi.lib",
     ]
+  } else {
+    sources += [ "zan_invar_view_stub.cc" ]
   }
 }

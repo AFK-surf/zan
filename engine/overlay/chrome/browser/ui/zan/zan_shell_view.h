@@ -65,6 +65,7 @@ class ZanShellView : public views::WebView {
   bool ShowCommandOverlay(const std::string& intent,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
+  void NotifyOverlaySnapshotUpdated();
 
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
