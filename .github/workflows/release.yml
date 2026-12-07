@@ -244,6 +244,30 @@ jobs:
             --out-dir dist/win32-x64 \
             --skip-build
 
+      - name: Smoke test Windows Setup.exe silent install & uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $smokeDir = Join-Path $env:RUNNER_TEMP "zan-nsis-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          $setup = (Resolve-Path "dist/win32-x64/Zan-Setup-$($env:ZAN_VERSION)-win32-x64.exe").Path
+          Write-Host "Installing $setup silently to $smokeDir ..."
+          & cmd /c """$setup"" /S /D=$smokeDir"
+          if ($LASTEXITCODE -ne 0) { throw "Setup.exe failed with exit code $LASTEXITCODE" }
+          foreach ($rel in @("app-$($env:ZAN_VERSION)\chrome.exe", "ZanLauncher.exe", "current.json", ".zan-installed", "Uninstall.exe")) {
+            $full = Join-Path $smokeDir $rel
+            if (-not (Test-Path $full)) { throw "Missing expected installed file: $full" }
+          }
+          Write-Host "Uninstalling silently from $smokeDir ..."
+          $uninst = Join-Path $smokeDir "Uninstall.exe"
+          & cmd /c """$uninst"" /S _?=$smokeDir"
+          if ($LASTEXITCODE -ne 0) { throw "Uninstall.exe failed with exit code $LASTEXITCODE" }
+          if (Test-Path (Join-Path $smokeDir "app-$($env:ZAN_VERSION)\chrome.exe")) {
+            throw "Uninstall left app-$($env:ZAN_VERSION)\chrome.exe behind"
+          }
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          Write-Host "Windows NSIS Setup.exe silent install & uninstall smoke test PASSED."
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:

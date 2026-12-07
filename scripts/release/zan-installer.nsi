@@ -83,7 +83,7 @@ Section "Install" SecMain
     Delete "$INSTDIR\Uninstall.exe"
   skip_legacy_migrate:
 
-  ; Install versioned app tree into $INSTDIR\app-<VERSION>\
+  ; Install versioned app tree into $INSTDIR\app-<VERSION>
   SetOutPath "$INSTDIR\${APP_SUBDIR}"
   SetOverwrite on
   File /r "${STAGEDIR}\*.*"

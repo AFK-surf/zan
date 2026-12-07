@@ -93,7 +93,7 @@ jobs:
           node --check scripts/release/publish-r2-release.mjs
           node --check shell/scripts/dev-watch.mjs
           node --check shell/scripts/e2e-real-engine.mjs
-          node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs scripts/release/provision-profile-mac.test.mjs
+          node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs
 
   shell:
     name: Shell Tests & Build

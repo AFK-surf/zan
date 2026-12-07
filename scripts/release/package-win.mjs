@@ -243,6 +243,16 @@ try {
       throw new Error("makensis not found (install NSIS 3.x or pass --skip-installer for portable zip only)");
     }
 
+    const nsiFile = path.join(scriptDir, "zan-installer.nsi");
+    const nsiLines = fs.readFileSync(nsiFile, "utf8").split(/\r?\n/);
+    for (let i = 0; i < nsiLines.length; i++) {
+      const t = nsiLines[i].trim();
+      if ((t.startsWith(";") || t.startsWith("#")) && /\\\s*$/.test(nsiLines[i])) {
+        throw new Error(
+          `NSIS script ${nsiFile}:${i + 1} has a comment ending with '\\' (swallows next instruction)`,
+        );
+      }
+    }
     const exeOut = path.join(outDir, `Zan-Setup-${version}-win32-x64.exe`);
     fs.rmSync(exeOut, { force: true });
     console.log(`Building Windows one-click installer (${path.basename(exeOut)}) ...`);
@@ -254,7 +264,7 @@ try {
     if (process.env.ZAN_NSIS_SOLID_LZMA === "1") {
       nsisArgs.push("-DZAN_SOLID_LZMA");
     }
-    nsisArgs.push(path.join(scriptDir, "zan-installer.nsi"));
+    nsisArgs.push(nsiFile);
     await runAsync(makensis, nsisArgs);
     const exeSha = writeSha256(exeOut);
     console.log(`Packaged installer:    ${exeOut}`);
