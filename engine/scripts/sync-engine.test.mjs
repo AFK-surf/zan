@@ -72,7 +72,33 @@ test("sync-engine.mjs upgrades cached base engine incrementally via .zdelta and 
       { encoding: "utf8" },
     );
     const deltaMeta = JSON.parse(deltaJson);
+    assert.match(deltaMeta.fromTreeSha256, /^[0-9a-f]{64}$/, "fromTreeSha256 must be a valid 64-hex SHA-256");
+    assert.match(deltaMeta.toTreeSha256, /^[0-9a-f]{64}$/, "toTreeSha256 must be a valid 64-hex SHA-256");
+    assert.match(deltaMeta.sha256, /^[0-9a-f]{64}$/, "delta sha256 must be a valid 64-hex SHA-256");
     assert.ok(deltaMeta.size > 0 && deltaMeta.size < fs.statSync(fullTar).size, "delta must be smaller than full tar.gz");
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [
+            buildDeltaScript,
+            "--from-dir",
+            v0Dir,
+            "--to-dir",
+            v1SrcDir,
+            "--platform",
+            platform,
+            "--from-version",
+            "0.3.0-test",
+            "--to-version",
+            "0.3.1-test",
+            "--out",
+            path.join(tmp, "should-fail.zdelta"),
+          ],
+          { stdio: "pipe" },
+        ),
+      "build-engine-delta.mjs must refuse directories containing .sha256 cache markers",
+    );
 
     const files = {
       "/0.3.1-test/host.tar.gz": fullTar,

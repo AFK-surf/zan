@@ -45,6 +45,18 @@ if (!fromDir || !toDir || !platform || !fromVersion || !toVersion || !outPath) {
   process.exit(2);
 }
 
+for (const [label, dir] of [
+  ["--from-dir", fromDir],
+  ["--to-dir", toDir],
+]) {
+  for (const marker of [".sha256", ".tree-sha256"]) {
+    if (fs.existsSync(path.join(dir, marker))) {
+      console.error(`Refusing ${label} (${dir}): contains cache marker ${marker}; pass a clean extracted host tree.`);
+      process.exit(1);
+    }
+  }
+}
+
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-engine-delta-"));
 try {
   const toolBin = path.join(tmpDir, process.platform === "win32" ? "zan-release-tool.exe" : "zan-release-tool");
@@ -73,10 +85,15 @@ try {
     { encoding: "utf8" },
   );
   const stats = JSON.parse(raw);
+  const fromTreeSha256 = stats.FromTreeSHA || stats.FromTreeSHA256 || "";
+  const toTreeSha256 = stats.ToTreeSHA || stats.ToTreeSHA256 || "";
+  if (!/^[0-9a-f]{64}$/.test(fromTreeSha256) || !/^[0-9a-f]{64}$/.test(toTreeSha256)) {
+    throw new Error(`Unexpected tree SHA output from zan-release-tool delta: ${raw}`);
+  }
   const manifestEntry = {
     fromEngineVersion: fromVersion,
-    fromTreeSha256: stats.FromTreeSHA256,
-    toTreeSha256: stats.ToTreeSHA256,
+    fromTreeSha256,
+    toTreeSha256,
     url: r2Url,
     sha256: stats.DeltaSHA256,
     size: stats.DeltaSize,
