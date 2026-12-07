@@ -13,6 +13,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
@@ -438,6 +439,72 @@ bool MoveTabToWindow(BrowserWindowInterface* source,
     target->GetWindow()->Show();
     target->GetWindow()->Activate();
   }
+  return true;
+}
+
+std::string DetachTabToNewWindow(BrowserWindowInterface* source, int tab_id) {
+  if (!source || !source->GetProfile() || !source->GetTabStripModel()) {
+    return std::string();
+  }
+  TabStripModel* src_model = source->GetTabStripModel();
+  if (src_model->count() <= 1) {
+    return std::string();
+  }
+  int src_index = -1;
+  for (int i = 0; i < src_model->count(); ++i) {
+    if (tabs::TabInterface* tab = src_model->GetTabAtIndex(i)) {
+      if (static_cast<int>(tab->GetHandle().raw_value()) == tab_id) {
+        src_index = i;
+        break;
+      }
+    }
+  }
+  if (src_index < 0) {
+    return std::string();
+  }
+
+  std::vector<int> indices_to_move;
+  if (auto split = src_model->GetSplitForTab(src_index); split.has_value()) {
+    for (int i = 0; i < src_model->count(); ++i) {
+      if (src_model->GetSplitForTab(i) == split) {
+        indices_to_move.push_back(i);
+      }
+    }
+  } else {
+    indices_to_move.push_back(src_index);
+  }
+  if (indices_to_move.empty() ||
+      static_cast<int>(indices_to_move.size()) >= src_model->count()) {
+    return std::string();
+  }
+
+  BrowserWindowCreateParams params(source->GetProfile(),
+                                   /*from_user_gesture=*/true);
+  BrowserWindowInterface* target = CreateBrowserWindow(std::move(params));
+  if (!target || !target->GetTabStripModel()) {
+    return std::string();
+  }
+  chrome::MoveTabsToExistingWindow(source, target, indices_to_move);
+  if (target->GetWindow()) {
+    target->GetWindow()->Show();
+    target->GetWindow()->Activate();
+  }
+  return base::NumberToString(target->GetSessionID().id());
+}
+
+bool CanInstallPwa(BrowserWindowInterface* browser) {
+  if (!browser) {
+    return false;
+  }
+  return chrome::IsCommandEnabled(browser, IDC_INSTALL_PWA);
+}
+
+bool InstallPwa(BrowserWindowInterface* browser) {
+  if (!browser || !chrome::IsCommandEnabled(browser, IDC_INSTALL_PWA)) {
+    return false;
+  }
+  ScopedBypassShortcutIntercept bypass;
+  chrome::ExecuteCommand(browser, IDC_INSTALL_PWA);
   return true;
 }
 

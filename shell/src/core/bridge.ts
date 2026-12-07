@@ -182,6 +182,9 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
   let nextProfileSeq = 2;
   let collapsed = false;
   let width = 240;
+  let expandOnHover = true;
+  let splitRatio = 0.5;
+  let disabledGlobalShortcuts: string[] = [];
   let activeProfileId = "Default";
   let peek: ZanPeekState = { ...CLOSED_PEEK };
   const mockWindowId = `mock-win-${Math.random().toString(36).slice(2, 8)}`;
@@ -248,6 +251,7 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
       sidebar: {
         collapsed,
         width,
+        expandOnHover,
         captionInset: { top: 0, left: 80 },
       },
       tabs: tabs.map((t, idx) => ({ ...t, index: idx })),
@@ -309,7 +313,24 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         // Real engine v0.2.2 advertises exactly these 7 (no "profiles", no "extensions", no "peek").
         capabilities: options.legacyHost
           ? ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload"]
-          : ["tabs", "split", "pin", "navigate", "commands", "sidebar", "reload", "profiles", "extensions", "peek", "nativePages"],
+          : [
+              "tabs",
+              "split",
+              "splitControls",
+              "pin",
+              "navigate",
+              "commands",
+              "sidebar",
+              "sidebarControls",
+              "reload",
+              "profiles",
+              "extensions",
+              "peek",
+              "nativePages",
+              "globalShortcuts",
+              "tabTearOff",
+              "pwaInstall",
+            ],
       };
     },
     async getSnapshot(): Promise<ZanSnapshot> {
@@ -516,6 +537,60 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
       emit();
       return true;
     },
+    async setSidebarWidth(nextWidth: number): Promise<number> {
+      width = Math.max(180, Math.min(420, Math.round(nextWidth)));
+      emit();
+      return width;
+    },
+    async setSidebarExpandOnHover(enabled: boolean): Promise<boolean> {
+      expandOnHover = Boolean(enabled);
+      emit();
+      return expandOnHover;
+    },
+    async swapSplitPanes(id?: number): Promise<boolean> {
+      const tabs = getActiveTabs();
+      const target = id !== undefined ? tabs.find((t) => t.id === id) : tabs.find((t) => t.active);
+      if (!target?.splitId) return false;
+      const indices = tabs
+        .map((t, i) => (t.splitId === target.splitId ? i : -1))
+        .filter((i) => i >= 0);
+      if (indices.length < 2) return false;
+      const next = [...tabs];
+      const [a, b] = indices;
+      [next[a], next[b]] = [next[b], next[a]];
+      setActiveTabs(next);
+      emit();
+      return true;
+    },
+    async setSplitRatio(ratio: number): Promise<number> {
+      splitRatio = Math.max(0.2, Math.min(0.8, ratio));
+      return splitRatio;
+    },
+    async setDisabledGlobalShortcuts(actions: string[]): Promise<boolean> {
+      disabledGlobalShortcuts = [...actions];
+      void disabledGlobalShortcuts;
+      return true;
+    },
+    async detachTabToNewWindow(tabId: number): Promise<string> {
+      const tabs = getActiveTabs();
+      if (tabs.length <= 1) return "";
+      const target = tabs.find((t) => t.id === tabId);
+      if (!target) return "";
+      const removeIds = target.splitId
+        ? new Set(tabs.filter((t) => t.splitId === target.splitId).map((t) => t.id))
+        : new Set([target.id]);
+      if (removeIds.size >= tabs.length) return "";
+      const remaining = tabs.filter((t) => !removeIds.has(t.id));
+      if (!remaining.some((t) => t.active) && remaining.length > 0) {
+        remaining[0] = { ...remaining[0], active: true };
+      }
+      setActiveTabs(remaining);
+      emit();
+      return `mock-win-${Date.now()}`;
+    },
+    async installPwa(): Promise<boolean> {
+      return true;
+    },
     async reloadShell(): Promise<boolean> {
       if (typeof window !== "undefined") window.location.reload();
       return true;
@@ -660,6 +735,26 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
     navigate: (url: string, id?: number) => raw.navigate(url, id),
     executeCommand: (command: ZanAllowedCommand) => raw.executeCommand(command),
     setSidebarCollapsed: (collapsed: boolean) => raw.setSidebarCollapsed(collapsed),
+    setSidebarWidth: (width: number) =>
+      typeof raw.setSidebarWidth === "function"
+        ? raw.setSidebarWidth(width)
+        : raw.invoke<number>("setSidebarWidth", { width }),
+    setSidebarExpandOnHover: (enabled: boolean) =>
+      typeof raw.setSidebarExpandOnHover === "function"
+        ? raw.setSidebarExpandOnHover(enabled)
+        : raw.invoke<boolean>("setSidebarExpandOnHover", { enabled }),
+    swapSplitPanes: (id?: number) =>
+      typeof raw.swapSplitPanes === "function"
+        ? raw.swapSplitPanes(id)
+        : raw.invoke<boolean>("swapSplitPanes", id !== undefined ? { id } : {}),
+    setSplitRatio: (ratio: number, id?: number) =>
+      typeof raw.setSplitRatio === "function"
+        ? raw.setSplitRatio(ratio, id)
+        : raw.invoke<number>("setSplitRatio", id !== undefined ? { ratio, id } : { ratio }),
+    setDisabledGlobalShortcuts: (actions: string[]) =>
+      typeof raw.setDisabledGlobalShortcuts === "function"
+        ? raw.setDisabledGlobalShortcuts(actions)
+        : raw.invoke<boolean>("setDisabledGlobalShortcuts", { actions }),
     reloadShell: () => raw.reloadShell(),
     openOverlay: (req: ZanOverlayRequest) =>
       typeof raw.openOverlay === "function"
@@ -847,6 +942,14 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
       typeof raw.moveTabToWindow === "function"
         ? raw.moveTabToWindow(tabId, targetWindowId)
         : raw.invoke<boolean>("moveTabToWindow", { tabId, targetWindowId }),
+    detachTabToNewWindow: (tabId: number) =>
+      typeof raw.detachTabToNewWindow === "function"
+        ? raw.detachTabToNewWindow(tabId)
+        : raw.invoke<string>("detachTabToNewWindow", { tabId }),
+    installPwa: () =>
+      typeof raw.installPwa === "function"
+        ? raw.installPwa()
+        : raw.invoke<boolean>("installPwa"),
   };
 }
 

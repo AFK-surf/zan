@@ -1509,4 +1509,119 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     const sanitized = normalizeShortcutMap({ copy_url: { key: "c", shift: false, alt: false } });
     expect(sanitized.copy_url).toEqual(DEFAULT_SHORTCUTS.copy_url);
   });
+
+  it("supports Wave 7 sidebar controls, split swap/ratio, tab tear-off (preserving splits), global shortcut toggles & PWA install", async () => {
+    const mock = createMockZanBridge();
+    const info = await mock.connect();
+    expect(info.capabilities).toContain("splitControls");
+    expect(info.capabilities).toContain("sidebarControls");
+    expect(info.capabilities).toContain("globalShortcuts");
+    expect(info.capabilities).toContain("tabTearOff");
+    expect(info.capabilities).toContain("pwaInstall");
+
+    // Sidebar width clamping & expand-on-hover toggle
+    expect(await mock.setSidebarWidth!(500)).toBe(420);
+    expect(await mock.setSidebarWidth!(120)).toBe(180);
+    expect(await mock.setSidebarExpandOnHover!(false)).toBe(false);
+    let snap = await mock.getSnapshot();
+    expect(snap.sidebar.width).toBe(180);
+    expect(snap.sidebar.expandOnHover).toBe(false);
+
+    // Split view swap & ratio clamping
+    await mock.toggleSplit(snap.tabs[0].id);
+    snap = await mock.getSnapshot();
+    const splitTabsBefore = snap.tabs.filter((t) => t.splitId !== null).map((t) => t.id);
+    expect(splitTabsBefore.length).toBe(2);
+    expect(await mock.swapSplitPanes!()).toBe(true);
+    snap = await mock.getSnapshot();
+    const splitTabsAfter = snap.tabs.filter((t) => t.splitId !== null).map((t) => t.id);
+    expect(splitTabsAfter).toEqual([splitTabsBefore[1], splitTabsBefore[0]]);
+    expect(await mock.setSplitRatio!(0.95)).toBe(0.8);
+    expect(await mock.setSplitRatio!(0.05)).toBe(0.2);
+
+    // Detaching a split tab moves the entire split pair together cleanly
+    const countBeforeDetach = snap.tabs.length;
+    const newWinId = await mock.detachTabToNewWindow!(splitTabsAfter[0]);
+    expect(newWinId.length).toBeGreaterThan(0);
+    snap = await mock.getSnapshot();
+    expect(snap.tabs.length).toBe(countBeforeDetach - 2);
+
+    // Command catalog gates Wave 7 actions by split & pwaInstallable state
+    const activeSplitTab = {
+      ...snap.tabs[0],
+      spaceId: "work",
+      folderId: "",
+      favoriteId: "",
+      playingAudio: false,
+      muted: false,
+      unloaded: false,
+      readerMode: false,
+      splitId: "split-1",
+    };
+    const actionsWithSplitAndPwa = buildActionCatalog({
+      activeTab: activeSplitTab,
+      spaces: [
+        {
+          id: "work",
+          name: "Work",
+          theme: { points: [{ x: 0.5, y: 0.5, hex: "#007AFF" }], mode: "auto", grain: 0, intensity: 1 },
+        },
+      ],
+      activeSpaceId: "work",
+      tabs: [activeSplitTab],
+      bookmarks: [],
+      history: [],
+      closedCount: 0,
+      isMac: true,
+      sidebarCollapsed: false,
+      bookmarksBarVisible: false,
+      dark: false,
+      isNativeHost: true,
+      canSplitControls: true,
+      pwaInstallable: true,
+    });
+    expect(actionsWithSplitAndPwa.some((a) => a.id === "swap_split_panes")).toBe(true);
+    expect(actionsWithSplitAndPwa.some((a) => a.id === "reset_split_ratio")).toBe(true);
+    expect(actionsWithSplitAndPwa.some((a) => a.id === "install_pwa")).toBe(true);
+
+    // wrapNativeZanBridge forwards all 7 Wave 7 methods via invoke() fallback
+    const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+    const fakeNative = Object.freeze({
+      protocol: 1,
+      connect: async () => info,
+      getSnapshot: async () => snap,
+      invoke: async (method: string, params?: Record<string, unknown>) => {
+        calls.push({ method, params });
+        return true;
+      },
+      on: () => () => {},
+      activateTab: async () => true,
+      createTab: async () => true,
+      closeTab: async () => true,
+      moveTab: async () => true,
+      setTabPinned: async () => true,
+      toggleSplit: async () => true,
+      navigate: async () => true,
+      executeCommand: async () => true,
+      setSidebarCollapsed: async () => true,
+      reloadShell: async () => true,
+    });
+    const wrapped = wrapNativeZanBridge(fakeNative as unknown as Window["zan"]);
+    await wrapped.setSidebarWidth!(280);
+    await wrapped.setSidebarExpandOnHover!(true);
+    await wrapped.swapSplitPanes!(101);
+    await wrapped.setSplitRatio!(0.5, 101);
+    await wrapped.setDisabledGlobalShortcuts!(["command_palette"]);
+    await wrapped.detachTabToNewWindow!(101);
+    await wrapped.installPwa!();
+    expect(calls.map((c) => c.method)).toEqual([
+      "setSidebarWidth",
+      "setSidebarExpandOnHover",
+      "swapSplitPanes",
+      "setSplitRatio",
+      "setDisabledGlobalShortcuts",
+      "detachTabToNewWindow",
+      "installPwa",
+    ]);
+  });
 });

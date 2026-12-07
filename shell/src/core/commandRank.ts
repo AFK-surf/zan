@@ -60,6 +60,8 @@ export interface CommandActionContext {
   canBoosts?: boolean;
   canWindowControls?: boolean;
   canNativePages?: boolean;
+  canSplitControls?: boolean;
+  pwaInstallable?: boolean;
   topToolbarVisible?: boolean;
   shortcuts?: ZanShortcutMap;
 }
@@ -168,6 +170,8 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const canBoosts = ctx.canBoosts ?? !isNativeHost;
   const canWindowControls = ctx.canWindowControls ?? false;
   const canNativePages = ctx.canNativePages ?? !isNativeHost;
+  const canSplitControls = ctx.canSplitControls ?? !isNativeHost;
+  const pwaInstallable = ctx.pwaInstallable ?? false;
   const topToolbarVisible = ctx.topToolbarVisible ?? true;
   const sc = ctx.shortcuts ?? DEFAULT_SHORTCUTS;
   const activeSpace = spaces.find((s) => s.id === activeSpaceId);
@@ -177,6 +181,17 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const list: ActionSpec[] = [
     { id: "new_tab", title: "New tab", subtitle: `Open a blank tab in ${spaceName}`, shortcut: formatShortcutBinding(GLOBAL_BROWSER_SHORTCUTS.new_tab, isMac), icon: "plus", keywords: "new tab open blank" },
     { id: "toggle_split_view", title: activeTab?.splitId ? "Close split view" : "Open split view", subtitle: "Show two pages side by side", shortcut: formatShortcutBinding(sc.toggle_split, isMac), icon: "panel-right", keywords: "split view dual pane side by side" },
+    ...(canSplitControls && activeTab?.splitId
+      ? [
+          { id: "swap_split_panes", title: "Swap split panes", subtitle: "Reverse left and right split view tabs", shortcut: "", icon: "arrow-right", keywords: "swap reverse split panes flip" },
+          { id: "reset_split_ratio", title: "Reset split view 50/50", subtitle: "Restore equal split pane widths", shortcut: "", icon: "sliders", keywords: "reset equal split ratio 50" },
+        ]
+      : []),
+    ...(pwaInstallable
+      ? [
+          { id: "install_pwa", title: "Install app (PWA)", subtitle: "Install this site as a standalone app", shortcut: "", icon: "download", keywords: "install pwa web app desktop" },
+        ]
+      : []),
     ...(canPeek
       ? [
           { id: "toggle_peek", title: "Open Peek preview", subtitle: "Preview a link without leaving this page", shortcut: formatShortcutBinding(sc.toggle_peek, isMac), icon: "external-link", keywords: "peek preview floating modal" },

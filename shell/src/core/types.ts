@@ -40,9 +40,9 @@ export type {
   ZanWindowInfo,
 };
 
-import type { ZanShortcutBinding, ZanShortcutId, ZanShortcutMap } from "./shortcuts";
+import type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap } from "./shortcuts";
 
-export type { ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
+export type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
 
 export type SpaceThemeMode = "auto" | "light" | "dark";
 
@@ -244,4 +244,5 @@ export interface PersistedShellData {
   sidebarWidth: number;
   pageZoomByHost: Record<string, number>;
   shortcuts?: Partial<ZanShortcutMap>;
+  disabledGlobalShortcuts?: ZanGlobalShortcutId[];
 }

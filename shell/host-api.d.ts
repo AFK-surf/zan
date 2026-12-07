@@ -6,6 +6,7 @@ export interface ZanCaptionInset {
 export interface ZanSidebarState {
   collapsed: boolean;
   width: number;
+  expandOnHover?: boolean;
   captionInset: ZanCaptionInset;
 }
 
@@ -14,6 +15,7 @@ export interface ZanWindowState {
   topToolbarVisible: boolean;
   incognito?: boolean;
   guest?: boolean;
+  pwaInstallable?: boolean;
 }
 
 export interface ZanTab {
@@ -257,6 +259,11 @@ export interface ZanAPI {
   navigate(url: string, id?: number): Promise<boolean>;
   executeCommand(command: ZanAllowedCommand): Promise<boolean>;
   setSidebarCollapsed(collapsed: boolean): Promise<boolean>;
+  setSidebarWidth?(width: number): Promise<number>;
+  setSidebarExpandOnHover?(enabled: boolean): Promise<boolean>;
+  swapSplitPanes?(id?: number): Promise<boolean>;
+  setSplitRatio?(ratio: number, id?: number): Promise<number>;
+  setDisabledGlobalShortcuts?(actions: string[]): Promise<boolean>;
   reloadShell(): Promise<boolean>;
   /**
    * Optional window-level overlay host methods (advertised via connect().capabilities.includes("overlay")).
@@ -331,6 +338,8 @@ export interface ZanAPI {
   newWindow?(profileId?: string): Promise<boolean>;
   listWindows?(): Promise<ZanWindowInfo[]>;
   moveTabToWindow?(tabId: number, targetWindowId: string): Promise<boolean>;
+  detachTabToNewWindow?(tabId: number): Promise<string>;
+  installPwa?(): Promise<boolean>;
 }
 
 declare global {

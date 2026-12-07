@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_HOOKS_H_
 
 #include <cstdint>
+#include <set>
 #include <string>
 
 #include "base/functional/callback.h"
@@ -31,6 +32,11 @@ void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
                                uint64_t token);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id);
+
+void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
+                                    std::set<std::string> disabled_actions);
+bool IsBrowserShortcutDisabled(const BrowserWindowInterface* browser,
+                               const std::string& action);
 
 }  // namespace zan
 

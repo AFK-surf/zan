@@ -33,3 +33,13 @@ test("apply-patches.mjs contains pure-C ZAN_LAUNCHER_TRAMPOLINE_V1 patch for chr
   const chromeMainIdx = applyPatchesSrc.indexOf("int rv = ChromeMain(argc, argv);", maybeIdx);
   assert.ok(maybeIdx > 0 && chromeMainIdx > maybeIdx);
 });
+
+test("apply-patches.mjs contains Arc Inset Frame and Windows compact topbar V3 keyboard/touch patches", () => {
+  assert.ok(applyPatchesSrc.includes('"chrome/browser/ui/views/frame/multi_contents_view.cc"'));
+  assert.ok(applyPatchesSrc.includes('"ZAN_ARC_INSET_FRAME_V1"'));
+  assert.ok(applyPatchesSrc.includes("gfx::Insets::TLBR(zan_top_inset, 6, 6, 6)"));
+  assert.ok(applyPatchesSrc.includes("kZanInsetCorners{10.0f}"));
+  assert.ok(applyPatchesSrc.includes('"ZAN_COMPACT_TOPBAR_WIN_V3"'));
+  assert.ok(applyPatchesSrc.includes("ui::EventType::kTouchPressed"));
+  assert.ok(applyPatchesSrc.includes("ui::VKEY_T"));
+});

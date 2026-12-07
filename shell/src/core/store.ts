@@ -25,6 +25,7 @@ import type {
   ZanCmdKIntent,
   ZanCmdKScope,
   ZanExtensionAction,
+  ZanGlobalShortcutId,
   ZanHostInfo,
   ZanNavHistoryResult,
   ZanOverlayRequest,
@@ -1230,6 +1231,13 @@ export function useZanShell() {
   const hasPagePrimitivesHost = hostSupportsPagePrimitives(hostInfo, bridge);
   const hasScopedBoostHost = hostSupportsScopedBoost(hostInfo, bridge);
   const hasWindowControlsHost = hostSupportsWindowControls(hostInfo, bridge);
+  const hasSplitControlsHost = Boolean(hostInfo?.capabilities.includes("splitControls")) && typeof bridge.swapSplitPanes === "function";
+  const hasSidebarControlsHost = Boolean(hostInfo?.capabilities.includes("sidebarControls")) && typeof bridge.setSidebarWidth === "function";
+  const hasGlobalShortcutsHost = Boolean(hostInfo?.capabilities.includes("globalShortcuts")) && typeof bridge.setDisabledGlobalShortcuts === "function";
+  const hasTabTearOffHost = Boolean(hostInfo?.capabilities.includes("tabTearOff")) && typeof bridge.detachTabToNewWindow === "function";
+  const hasPwaInstallHost = Boolean(hostInfo?.capabilities.includes("pwaInstall")) && typeof bridge.installPwa === "function";
+  const pwaInstallable = Boolean(hasPwaInstallHost && snapshot?.window?.pwaInstallable);
+  const sidebarExpandOnHover = snapshot?.sidebar.expandOnHover ?? true;
   // Arc Peek is host-backed everywhere (native ZanPeekWidget or MockZanBridge).
   // Hosts without "peek" (e.g. engine v0.2.2) keep every Peek entry point hidden.
   const hasPeekHost = Boolean(hostInfo?.capabilities.includes("peek")) && typeof bridge.openPeek === "function";
@@ -2632,6 +2640,30 @@ export function useZanShell() {
     [data.shortcuts],
   );
 
+  const disabledGlobalShortcuts: ZanGlobalShortcutId[] = useMemo(
+    () => (Array.isArray(data.disabledGlobalShortcuts) ? data.disabledGlobalShortcuts : []),
+    [data.disabledGlobalShortcuts],
+  );
+
+  const setGlobalShortcutEnabled = useCallback(
+    (id: ZanGlobalShortcutId, enabled: boolean) => {
+      setData((prev) => {
+        const cur = new Set<ZanGlobalShortcutId>(
+          Array.isArray(prev.disabledGlobalShortcuts) ? prev.disabledGlobalShortcuts : [],
+        );
+        if (enabled) cur.delete(id);
+        else cur.add(id);
+        return { ...prev, disabledGlobalShortcuts: Array.from(cur) };
+      });
+    },
+    [setData],
+  );
+
+  useEffect(() => {
+    if (!hasGlobalShortcutsHost || typeof bridge.setDisabledGlobalShortcuts !== "function") return;
+    void bridge.setDisabledGlobalShortcuts(disabledGlobalShortcuts).catch(() => {});
+  }, [hasGlobalShortcutsHost, bridge, disabledGlobalShortcuts]);
+
   const setShortcutBinding = useCallback(
     (id: ZanShortcutId, binding: ZanShortcutBinding) => {
       setData((prev) => ({
@@ -2646,6 +2678,7 @@ export function useZanShell() {
     setData((prev) => {
       const next = { ...prev };
       delete next.shortcuts;
+      delete next.disabledGlobalShortcuts;
       return next;
     });
   }, [setData]);
@@ -2802,6 +2835,91 @@ export function useZanShell() {
     [hasWindowControlsHost, bridge, refreshWindows, showToast],
   );
 
+  const detachTabToNewWindow = useCallback(
+    async (tabId: number) => {
+      if (!hasTabTearOffHost || typeof bridge.detachTabToNewWindow !== "function") return "";
+      try {
+        const winId = await bridge.detachTabToNewWindow(tabId);
+        if (winId) {
+          await refreshWindows();
+          showToast({ kind: "info", title: "Moved to new window" });
+        }
+        return winId;
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not open tab in new window", subtitle: String(err) });
+        return "";
+      }
+    },
+    [hasTabTearOffHost, bridge, refreshWindows, showToast],
+  );
+
+  const setSidebarWidth = useCallback(
+    async (nextWidth: number) => {
+      const clamped = Math.max(180, Math.min(420, Math.round(nextWidth)));
+      setData((prev) => ({ ...prev, sidebarWidth: clamped }));
+      if (!hasSidebarControlsHost || typeof bridge.setSidebarWidth !== "function") return clamped;
+      try {
+        return await bridge.setSidebarWidth(clamped);
+      } catch {
+        return clamped;
+      }
+    },
+    [hasSidebarControlsHost, bridge, setData],
+  );
+
+  const setSidebarExpandOnHover = useCallback(
+    async (enabled: boolean) => {
+      if (!hasSidebarControlsHost || typeof bridge.setSidebarExpandOnHover !== "function") return enabled;
+      try {
+        return await bridge.setSidebarExpandOnHover(enabled);
+      } catch {
+        return enabled;
+      }
+    },
+    [hasSidebarControlsHost, bridge],
+  );
+
+  const swapSplitPanes = useCallback(
+    async (id?: number) => {
+      if (!hasSplitControlsHost || typeof bridge.swapSplitPanes !== "function") {
+        setPanesSwapped((v) => !v);
+        return true;
+      }
+      try {
+        return await bridge.swapSplitPanes(id);
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not swap split panes", subtitle: String(err) });
+        return false;
+      }
+    },
+    [hasSplitControlsHost, bridge, showToast],
+  );
+
+  const setHostSplitRatio = useCallback(
+    async (ratio: number, id?: number) => {
+      const clamped = Math.max(0.2, Math.min(0.8, ratio));
+      setSplitRatio(clamped);
+      if (!hasSplitControlsHost || typeof bridge.setSplitRatio !== "function") return clamped;
+      try {
+        return await bridge.setSplitRatio(clamped, id);
+      } catch {
+        return clamped;
+      }
+    },
+    [hasSplitControlsHost, bridge],
+  );
+
+  const installPwa = useCallback(async () => {
+    if (!hasPwaInstallHost || typeof bridge.installPwa !== "function") return false;
+    setOverlay({ kind: "none" });
+    try {
+      return await bridge.installPwa();
+    } catch (err) {
+      showToast({ kind: "error", title: "Could not install app", subtitle: String(err) });
+      return false;
+    }
+  }, [hasPwaInstallHost, bridge, showToast]);
+
   // Sync active tab's real Chromium TLS security state (2E); clear immediately on tab/URL switch.
   useEffect(() => {
     setSiteSecurityEntry(null);
@@ -2883,6 +3001,15 @@ export function useZanShell() {
           break;
         case "toggle_split_view":
           await toggleSplit();
+          break;
+        case "swap_split_panes":
+          await swapSplitPanes();
+          break;
+        case "reset_split_ratio":
+          await setHostSplitRatio(0.5);
+          break;
+        case "install_pwa":
+          await installPwa();
           break;
         case "toggle_peek":
           if (peekUrl) {
@@ -3042,6 +3169,21 @@ export function useZanShell() {
       hasPagePrimitivesHost,
       hasScopedBoostHost,
       hasWindowControlsHost,
+    hasSplitControlsHost,
+    hasSidebarControlsHost,
+    hasGlobalShortcutsHost,
+    hasTabTearOffHost,
+    hasPwaInstallHost,
+    pwaInstallable,
+    sidebarExpandOnHover,
+    disabledGlobalShortcuts,
+    setGlobalShortcutEnabled,
+    detachTabToNewWindow,
+    setSidebarWidth,
+    setSidebarExpandOnHover,
+    swapSplitPanes,
+    setHostSplitRatio,
+    installPwa,
       hasNativePagesHost,
       openPeek,
       closePeek,
@@ -3050,6 +3192,9 @@ export function useZanShell() {
       newWindow,
       duplicateTab,
       discardTab,
+      swapSplitPanes,
+      setHostSplitRatio,
+      installPwa,
     ],
   );
 
@@ -3145,6 +3290,21 @@ export function useZanShell() {
     hasPagePrimitivesHost,
     hasScopedBoostHost,
     hasWindowControlsHost,
+    hasSplitControlsHost,
+    hasSidebarControlsHost,
+    hasGlobalShortcutsHost,
+    hasTabTearOffHost,
+    hasPwaInstallHost,
+    pwaInstallable,
+    sidebarExpandOnHover,
+    disabledGlobalShortcuts,
+    setGlobalShortcutEnabled,
+    detachTabToNewWindow,
+    setSidebarWidth,
+    setSidebarExpandOnHover,
+    swapSplitPanes,
+    setHostSplitRatio,
+    installPwa,
     extensions,
     refreshExtensions,
     openExtensionsPanel,
