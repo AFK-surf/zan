@@ -27,9 +27,10 @@ node shell/scripts/dev.mjs --shell-dir ./path/to/dist
 
 - `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ overlay (`engine/overlay/chrome/browser/ui/zan/`), idempotent patcher (`engine/scripts/apply-patches.mjs`), GN profile generator (`engine/scripts/gen-args.mjs`), and R2 sync (`engine/scripts/sync-engine.mjs`). Chromium source is never committed to Git.
   - Preserves Chromium's native multi-process launcher, sandbox, Helpers, `BrowserView`, `TabStripModel`, native M159 Split View, `ExtensionsToolbarDesktop` (full Chrome Extension MV3 support), and Autofill anchors.
-  - Patches only **5 existing Chromium `.cc`/`BUILD.gn` files (~35 lines, 0 `.h` files)** so incremental host rebuilds stay under ~20s on macOS and ~3–5 min on GCP Windows warm snapshots.
-  - Mounts `chrome://zan-shell.top-chrome/` inside `VerticalTabStripRegionView` and gates all host control via `ZanShellWebContentsTag` (`WebContentsUserData`). Ordinary tabs navigating to that URL receive `"host_unavailable"` with zero tab-strip observation or control.
-- `shell/` — Hot-reloadable Arc UI starter (`shell/public/`, TypeScript host contract `shell/host-api.d.ts`, `shell/scripts/dev.mjs`, `shell/README.md`).
+  - Keeps custom C++ logic primarily in `engine/overlay/chrome/browser/ui/zan/` alongside an idempotent patcher (`engine/scripts/apply-patches.mjs`, budgeted to ≤ 22 upstream Chromium files and verifiable cold/2×-idempotent via `node engine/scripts/verify-m159-patches.mjs`) so incremental host rebuilds stay ~1 min on macOS and ~4 min on ephemeral GCP Windows snapshots.
+  - Mounts `chrome://zan-shell.top-chrome/` inside `VerticalTabStripRegionView` (plus window-level `ZanOverlayWidget` and `ZanPeekWidget`) and gates all host control via `ZanShellWebContentsTag` (`WebContentsUserData`). Ordinary tabs navigating to that URL receive `"host_unavailable"` with zero tab-strip observation or control.
+- `shell/` — Hot-reloadable Arc UI starter (`shell/public/`, TypeScript host contract `shell/host-api.d.ts`, `shell/scripts/dev.mjs`, real-engine E2E harness `shell/scripts/e2e-real-engine.mjs`, `shell/README.md`).
+- `AGENTS.md` — Repository development, patch-budget, review, and release rules.
 - `engine-manifest.json` — Locks the prebuilt host version and per-platform SHA-256 checksums.
 
 ## Host API (`window.zan`, Protocol v1)
