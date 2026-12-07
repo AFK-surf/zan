@@ -69,6 +69,14 @@ import {
   saveWindowTabSlots,
 } from "./store";
 import { clampDragGhostX, computeTabDropTarget } from "./tabDrag";
+import {
+  DEFAULT_SHORTCUTS,
+  findShortcutConflict,
+  formatShortcutBinding,
+  matchesShortcutEvent,
+  normalizeShortcutMap,
+  shortcutBindingFromKeyEvent,
+} from "./shortcuts";
 import type { SpaceItem } from "./types";
 
 describe("Farview Shell 3 theme & contrast invariants", () => {
@@ -1443,5 +1451,40 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       "listNavHistory",
       "goToNavIndex",
     ]);
+  });
+
+  it("supports configurable keyboard shortcuts and yields Cmd/Ctrl+S to Save Page when rebound or disabled", () => {
+    const defaults = normalizeShortcutMap(undefined);
+    expect(formatShortcutBinding(defaults.toggle_sidebar, true)).toBe("⌘S");
+    expect(formatShortcutBinding(defaults.toggle_sidebar, false)).toBe("Ctrl+S");
+
+    const cmdS = { key: "s", code: "KeyS", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false };
+    const cmdBackslash = { key: "\\", code: "Backslash", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false };
+    expect(matchesShortcutEvent(cmdS, defaults.toggle_sidebar, true)).toBe(true);
+
+    // Rebinding toggle_sidebar to Cmd+\ yields Cmd+S cleanly to native Save Page.
+    const rebound = normalizeShortcutMap({ toggle_sidebar: { key: "\\", shift: false, alt: false } });
+    expect(matchesShortcutEvent(cmdS, rebound.toggle_sidebar, true)).toBe(false);
+    expect(matchesShortcutEvent(cmdBackslash, rebound.toggle_sidebar, true)).toBe(true);
+    expect(formatShortcutBinding(rebound.toggle_sidebar, true)).toBe("⌘\\");
+
+    // Disabling a shortcut makes it never match and format as empty.
+    const disabled = normalizeShortcutMap({ toggle_sidebar: { key: "" } });
+    expect(matchesShortcutEvent(cmdS, disabled.toggle_sidebar, true)).toBe(false);
+    expect(formatShortcutBinding(disabled.toggle_sidebar, true)).toBe("");
+
+    // Recording & conflict detection.
+    const captured = shortcutBindingFromKeyEvent(
+      { key: "|", code: "Backslash", metaKey: true, ctrlKey: false, shiftKey: true, altKey: false },
+      true,
+    );
+    expect(captured).toEqual({ key: "\\", shift: true, alt: false });
+    expect(findShortcutConflict(DEFAULT_SHORTCUTS, "toggle_sidebar", captured!)).toBe("toggle_split");
+    expect(
+      shortcutBindingFromKeyEvent(
+        { key: "Meta", code: "MetaLeft", metaKey: true, ctrlKey: false, shiftKey: false, altKey: false },
+        true,
+      ),
+    ).toBeNull();
   });
 });

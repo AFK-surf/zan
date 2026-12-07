@@ -1076,6 +1076,18 @@ patchFile(
 );
 
 patchFile(
+  "components/os_crypt/common/keychain_password_mac.mm",
+  "ZAN_MAC_KEYCHAIN_SERVICE_NAME",
+  (src) =>
+    replaceOnce(
+      src,
+      'const char kDefaultServiceName[] = "Chromium Safe Storage";\nconst char kDefaultAccountName[] = "Chromium";',
+      'const char kDefaultServiceName[] = "Zan Safe Storage";  // ZAN_MAC_KEYCHAIN_SERVICE_NAME\nconst char kDefaultAccountName[] = "Zan";',
+      "os_crypt:zan_keychain_service"
+    )
+);
+
+patchFile(
   "chrome/browser/extensions/api/messaging/launch_context_posix.cc",
   "ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK",
   (src) => {

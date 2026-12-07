@@ -51,6 +51,10 @@ const skipBuild = args.includes("--skip-build");
 const skipDmg = args.includes("--skip-dmg");
 const requireSigning = args.includes("--require-signing") || process.env.ZAN_REQUIRE_SIGNING === "1";
 const requireNotarization = args.includes("--require-notarization") || process.env.ZAN_REQUIRE_NOTARIZATION === "1";
+const provisionProfileArg = readFlag("--provision-profile", process.env.ZAN_MACOS_PROVISION_PROFILE || "");
+const provisionProfilePath = provisionProfileArg ? path.resolve(provisionProfileArg) : "";
+const expectedBundleId = "surf.afk.zan";
+const expectedWebAuthnKeychainGroupSuffix = `${expectedBundleId}.webauthn`;
 
 const signIdentity = process.env.ZAN_MACOS_SIGN_IDENTITY || "-";
 const signKeychain = process.env.ZAN_MACOS_KEYCHAIN || "";
@@ -328,6 +332,94 @@ try {
   stripUpstreamUrlSchemes(plistPath);
   patchInfoPlistStrings(appPath);
 
+  // 5b. Optional Touch ID provisioning profile: ONLY attach restricted keychain-access-groups
+  // when a valid Apple-signed Developer ID provisioning profile matching our Team + Bundle ID
+  // is present (attaching keychain-access-groups without a matching embedded.provisionprofile
+  // causes macOS AMFI to SIGKILL the browser on launch).
+  let effectiveBrowserEntitlementsPath = browserEntitlementsPath;
+  let embeddedTouchIdKeychainGroup = "";
+  if (provisionProfilePath) {
+    if (!fs.existsSync(provisionProfilePath)) {
+      throw new Error(`Provisioning profile not found: ${provisionProfilePath}`);
+    }
+    if (!isDeveloperId) {
+      console.warn("Skipping --provision-profile on ad-hoc build (requires Developer ID signing).");
+    } else {
+      const expectedTeam = process.env.ZAN_MACOS_TEAM_ID || "D9AAN3VJK8";
+      const expectedAppId = `${expectedTeam}.${expectedBundleId}`;
+      const expectedGroup = `${expectedTeam}.${expectedWebAuthnKeychainGroupSuffix}`;
+      const cmsXml = execFileSync("/usr/bin/security", ["cms", "-D", "-i", provisionProfilePath], {
+        encoding: "utf8",
+      });
+      const verifiedJson = execFileSync(
+        "python3",
+        [
+          "-c",
+          `
+import datetime, json, plistlib, sys
+expected_team, expected_app_id, expected_group = sys.argv[1:4]
+data = plistlib.loads(sys.stdin.buffer.read())
+teams = data.get("TeamIdentifier") or []
+if expected_team not in teams:
+    raise SystemExit(f"Provisioning profile TeamIdentifier {teams!r} does not contain {expected_team}")
+exp = data.get("ExpirationDate")
+if isinstance(exp, datetime.datetime):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    exp_utc = exp if exp.tzinfo else exp.replace(tzinfo=datetime.timezone.utc)
+    if exp_utc <= now:
+        raise SystemExit(f"Provisioning profile expired at {exp_utc.isoformat()}")
+ent = data.get("Entitlements") or {}
+app_id = str(ent.get("com.apple.application-identifier") or "")
+if app_id not in (expected_app_id, f"{expected_team}.*"):
+    raise SystemExit(f"Provisioning profile application-identifier {app_id!r} does not match {expected_app_id}")
+groups = [str(g) for g in (ent.get("keychain-access-groups") or [])]
+def matches(pat, target):
+    return pat == target or (pat.endswith(".*") and target.startswith(pat[:-1]))
+if not any(matches(g, expected_group) for g in groups):
+    raise SystemExit(f"Provisioning profile keychain-access-groups {groups!r} does not allow {expected_group}")
+print(json.dumps({"appId": expected_app_id, "group": expected_group, "name": data.get("Name", "")}))
+`,
+          expectedTeam,
+          expectedAppId,
+          expectedGroup,
+        ],
+        { input: cmsXml, encoding: "utf8" },
+      ).trim();
+      const verified = JSON.parse(verifiedJson);
+      const embeddedDest = path.join(appPath, "Contents", "embedded.provisionprofile");
+      fs.copyFileSync(provisionProfilePath, embeddedDest);
+      fs.chmodSync(embeddedDest, 0o644);
+
+      const mergedPlistPath = path.join(stageRoot, "entitlements-mac-browser-touchid.plist");
+      execFileSync(
+        "python3",
+        [
+          "-c",
+          `
+import plistlib, sys
+src, dst, app_id, group = sys.argv[1:5]
+with open(src, "rb") as f:
+    ent = plistlib.load(f)
+ent["com.apple.application-identifier"] = app_id
+ent["keychain-access-groups"] = [group]
+with open(dst, "wb") as f:
+    plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
+`,
+          browserEntitlementsPath,
+          mergedPlistPath,
+          verified.appId,
+          verified.group,
+        ],
+      );
+      run("/usr/bin/plutil", ["-lint", mergedPlistPath], { stdio: "ignore" });
+      effectiveBrowserEntitlementsPath = mergedPlistPath;
+      embeddedTouchIdKeychainGroup = verified.group;
+      console.log(
+        `Embedded verified Developer ID provisioning profile "${verified.name}" -> enabling Touch ID keychain group ${verified.group}.`,
+      );
+    }
+  }
+
 
   // 6. Sign inside-out with role-scoped entitlements (no JIT exception on launcher / crashpad / tools)
   console.log(`Signing Zan.app (${isDeveloperId ? "Developer ID" : "ad-hoc"}) ...`);
@@ -394,7 +486,7 @@ try {
 
   const chromiumBin = path.join(appPath, "Contents", "MacOS", "Chromium");
   if (fs.existsSync(chromiumBin)) {
-    codesignTarget(chromiumBin, { entitlements: browserEntitlementsPath });
+    codesignTarget(chromiumBin, { entitlements: effectiveBrowserEntitlementsPath });
   }
   // P1-11: Sign zan-updater with the same AFK TeamID + Hardened Runtime (no JIT entitlements)
   // so macOS App Management permits atomic swap of /Applications/Zan.app.
@@ -418,6 +510,17 @@ try {
       if (!binEnt.includes(reqKey)) {
         throw new Error(`Signed Chromium binary is missing required entitlement ${reqKey}`);
       }
+    }
+    if (embeddedTouchIdKeychainGroup) {
+      if (!binEnt.includes(embeddedTouchIdKeychainGroup)) {
+        throw new Error(
+          `Signed Chromium binary is missing Touch ID keychain-access-group ${embeddedTouchIdKeychainGroup}`,
+        );
+      }
+      // Post-sign AMFI launch smoke test: catches any restricted-entitlement / profile mismatch
+      // that would cause macOS AMFI to SIGKILL the browser on launch.
+      const verOut = execFileSync(chromiumBin, ["--version"], { encoding: "utf8", timeout: 15000 }).trim();
+      console.log(`AMFI post-sign launch smoke passed (${verOut}).`);
     }
   }
   if (requireSigning) {

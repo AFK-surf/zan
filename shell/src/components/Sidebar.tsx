@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { FolderItem, ShellTab } from "../core/types";
 import type { ZanShellStore } from "../core/store";
 import { isPeekableUrl } from "../core/peek";
+import { formatShortcutBinding } from "../core/shortcuts";
 import { isBlankOrNewTabUrl, shellUrlParts } from "../core/theme";
 import { spaceCarouselWidth, spaceDotMetrics } from "../core/spaceDots";
 import { clampDragGhostX, computeTabDropTarget, type TabDropTarget } from "../core/tabDrag";
@@ -436,17 +437,26 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         )}
 
         <div className="zan-nav-group">
-          <button
-            type="button"
-            className="zan-frame-icon-btn"
-            title={shell.snapshot?.sidebar.collapsed ? "Show sidebar (⌘S)" : "Hide sidebar (⌘S)"}
-            aria-label={shell.snapshot?.sidebar.collapsed ? "Show sidebar" : "Hide sidebar"}
-            onClick={() => void shell.setSidebarCollapsed(!(shell.snapshot?.sidebar.collapsed ?? false))}
-          >
-            <span className="zan-frame-icon-face">
-              <ShellIcon name="panel-left" size={16} />
-            </span>
-          </button>
+          {(() => {
+            const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+            const sbHint = formatShortcutBinding(shell.shortcuts.toggle_sidebar, isMac);
+            const sbTitle = shell.snapshot?.sidebar.collapsed
+              ? sbHint ? `Show sidebar (${sbHint})` : "Show sidebar"
+              : sbHint ? `Hide sidebar (${sbHint})` : "Hide sidebar";
+            return (
+              <button
+                type="button"
+                className="zan-frame-icon-btn"
+                title={sbTitle}
+                aria-label={shell.snapshot?.sidebar.collapsed ? "Show sidebar" : "Hide sidebar"}
+                onClick={() => void shell.setSidebarCollapsed(!(shell.snapshot?.sidebar.collapsed ?? false))}
+              >
+                <span className="zan-frame-icon-face">
+                  <ShellIcon name="panel-left" size={16} />
+                </span>
+              </button>
+            );
+          })()}
           <button
             type="button"
             className="zan-frame-icon-btn"

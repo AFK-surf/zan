@@ -40,6 +40,10 @@ export type {
   ZanWindowInfo,
 };
 
+import type { ZanShortcutBinding, ZanShortcutId, ZanShortcutMap } from "./shortcuts";
+
+export type { ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
+
 export type SpaceThemeMode = "auto" | "light" | "dark";
 
 export interface SpaceThemePoint {
@@ -213,6 +217,7 @@ export type ActiveOverlay =
   | { kind: "folderSettings"; folderId: string; anchor: { x: number; y: number } }
   | { kind: "boosts"; host: string }
   | { kind: "shortcuts" }
+  | { kind: "settings" }
   | { kind: "extensions"; anchor: { x: number; y: number } }
   | { kind: "blockedPopups" }
   | { kind: "navHistory"; direction: "back" | "forward"; anchor: { x: number; y: number } };
@@ -238,4 +243,5 @@ export interface PersistedShellData {
   appearanceOverride: "system" | "light" | "dark";
   sidebarWidth: number;
   pageZoomByHost: Record<string, number>;
+  shortcuts?: Partial<ZanShortcutMap>;
 }

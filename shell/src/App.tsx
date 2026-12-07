@@ -13,6 +13,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ShellOverlays } from "./components/Overlays";
 import { PageStage } from "./components/PageStage";
 import { ShellIcon } from "./components/Icons";
+import { matchesShortcutEvent } from "./core/shortcuts";
 
 export function App() {
   const shell = useZanShell();
@@ -88,37 +89,39 @@ export function App() {
         return;
       }
 
+      if (shell.overlay.kind === "settings") return;
       if (!meta) return;
 
-      if (key === "l" && !e.shiftKey) {
+      const sc = shell.shortcuts;
+      if (matchesShortcutEvent(e, sc.focus_location, isMac)) {
         e.preventDefault();
         shell.openCmdK({
           intent: "navigate",
           scope: "all",
           initialQuery: isBlankOrNewTabUrl(shell.activeTab?.url) ? "" : shell.activeTab?.url || "",
         });
-      } else if (key === "k" && !e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.command_palette, isMac)) {
         e.preventDefault();
         shell.openCmdK({ intent: "command", scope: "all", initialQuery: "" });
-      } else if (key === "a" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.search_tabs, isMac)) {
         e.preventDefault();
         shell.openCmdK({ intent: "command", scope: "tabs", initialQuery: "" });
-      } else if (key === "t" && !e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.new_tab, isMac)) {
         e.preventDefault();
         shell.openCmdK({ intent: "newTab", scope: "all", initialQuery: "" });
-      } else if (key === "t" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.reopen_tab, isMac)) {
         e.preventDefault();
         void shell.reopenClosedTab();
-      } else if (key === "s" && !e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_sidebar, isMac)) {
         e.preventDefault();
         void shell.setSidebarCollapsed(!(shell.snapshot?.sidebar.collapsed ?? false));
-      } else if (key === "c" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.copy_url, isMac)) {
         e.preventDefault();
         void shell.copyCleanUrl();
-      } else if (key === "d" && !e.shiftKey && !e.altKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_bookmark, isMac)) {
         e.preventDefault();
         shell.toggleBookmarkActive();
-      } else if (key === "d" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.pin_tab, isMac)) {
         e.preventDefault();
         if (shell.activeTab) void shell.setTabPinned(shell.activeTab.id, !shell.activeTab.pinned);
       } else if (key === "e" && e.shiftKey) {
@@ -127,15 +130,18 @@ export function App() {
       } else if (key === "b" && e.shiftKey) {
         e.preventDefault();
         void shell.runAction("toggle_bookmarks_bar");
-      } else if (key === "\\" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_split, isMac)) {
         e.preventDefault();
         void shell.toggleSplit();
       } else if (key === "p" && e.shiftKey) {
         e.preventDefault();
         void shell.runAction("toggle_peek");
-      } else if (key === "l" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_appearance, isMac)) {
         e.preventDefault();
         shell.toggleAppearance();
+      } else if (matchesShortcutEvent(e, sc.open_settings, isMac)) {
+        e.preventDefault();
+        shell.setOverlay({ kind: "settings" });
       } else if (key === "/") {
         e.preventDefault();
         shell.setOverlay({ kind: "shortcuts" });

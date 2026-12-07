@@ -6,6 +6,8 @@ import { FOLDER_COLOR_PALETTE, shellUrlParts } from "../core/theme";
 import { ShellIcon, SiteTile } from "./Icons";
 import { SpaceThemeEditor } from "./SpaceThemeEditor";
 import { ExtensionsPopover } from "./Extensions";
+import { SettingsModal } from "./SettingsModal";
+import { formatShortcutBinding } from "../core/shortcuts";
 
 function clampPosition(x: number, y: number, w: number, h: number) {
   const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -347,10 +349,16 @@ export function ShellOverlays({
                     <div className="zan-menu-sep" />
                   </>
                 )}
-                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_settings")}>
+                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_zan_settings")}>
                   <ShellIcon name="settings" size={15} />
-                  <span className="zan-menu-item-label">Settings</span>
-                  <span className="zan-menu-item-shortcut">{isMac ? "⌘," : "Ctrl+,"}</span>
+                  <span className="zan-menu-item-label">Zan settings</span>
+                  <span className="zan-menu-item-shortcut">
+                    {formatShortcutBinding(shell.shortcuts.open_settings, isMac)}
+                  </span>
+                </button>
+                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_settings")}>
+                  <ShellIcon name="sliders" size={15} />
+                  <span className="zan-menu-item-label">Chromium settings</span>
                 </button>
                 <div className="zan-menu-sep" />
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("toggle_dark_chrome")}>
@@ -527,28 +535,43 @@ export function ShellOverlays({
               </div>
               <div className="zan-menu-sep" style={{ margin: 0 }} />
               {[
-                ["Address Bar", isMac ? "⌘L" : "Ctrl+L"],
-                ["Command Bar", isMac ? "⌘K" : "Ctrl+K"],
-                ["New tab", isMac ? "⌘T" : "Ctrl+T"],
+                ["Address Bar", formatShortcutBinding(shell.shortcuts.focus_location, isMac) || "Off"],
+                ["Command Bar", formatShortcutBinding(shell.shortcuts.command_palette, isMac) || "Off"],
+                ["New tab", formatShortcutBinding(shell.shortcuts.new_tab, isMac) || "Off"],
                 ["Close tab", isMac ? "⌘W" : "Ctrl+W"],
-                ["Reopen closed tab", isMac ? "⇧⌘T" : "Ctrl+Shift+T"],
-                ["Toggle sidebar", isMac ? "⌘S" : "Ctrl+S"],
-                ["Split view", isMac ? "⇧⌘\\" : "Ctrl+Shift+\\"],
+                ["Reopen closed tab", formatShortcutBinding(shell.shortcuts.reopen_tab, isMac) || "Off"],
+                ["Toggle sidebar", formatShortcutBinding(shell.shortcuts.toggle_sidebar, isMac) || "Off"],
+                ["Split view", formatShortcutBinding(shell.shortcuts.toggle_split, isMac) || "Off"],
                 ...(shell.hasPeekHost ? [["Peek preview", isMac ? "⇧⌘P" : "Ctrl+Shift+P"]] : []),
                 ...(shell.hasPeekHost ? [["Peek a link or result", isMac ? "⇧ Click / ⇧↵" : "Shift+Click / Shift+Enter"]] : []),
-                ["Search all tabs", isMac ? "⇧⌘A" : "Ctrl+Shift+A"],
-                ["Copy clean URL", isMac ? "⇧⌘C" : "Ctrl+Shift+C"],
+                ["Search all tabs", formatShortcutBinding(shell.shortcuts.search_tabs, isMac) || "Off"],
+                ["Copy clean URL", formatShortcutBinding(shell.shortcuts.copy_url, isMac) || "Off"],
                 ["Boosts editor", isMac ? "⇧⌘E" : "Ctrl+Shift+E"],
-                ["Dark / Light mode", isMac ? "⇧⌘L" : "Ctrl+Shift+L"],
+                ["Dark / Light mode", formatShortcutBinding(shell.shortcuts.toggle_appearance, isMac) || "Off"],
+                ["Zan settings", formatShortcutBinding(shell.shortcuts.open_settings, isMac) || "Off"],
               ].map(([label, keys]) => (
                 <div key={label} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", height: 26 }}>
                   <span style={{ fontSize: 13, color: "var(--ink)" }}>{label}</span>
                   <span className="zan-kbd">{keys}</span>
                 </div>
               ))}
+              <div className="zan-menu-sep" style={{ margin: "2px 0" }} />
+              <button
+                type="button"
+                className="zan-menu-item"
+                onClick={() => shell.setOverlay({ kind: "settings" })}
+              >
+                <ShellIcon name="settings" size={14} />
+                <span className="zan-menu-item-label">Customize shortcuts…</span>
+              </button>
             </div>
           </div>
         </>
+      )}
+
+      {/* Zan Settings Modal */}
+      {shell.overlay.kind === "settings" && (
+        <SettingsModal shell={shell} isMac={isMac} onClose={close} />
       )}
 
       {/* Capture Sheet (bottom-right) */}

@@ -29,6 +29,9 @@ import type {
   ZanNavHistoryResult,
   ZanOverlayRequest,
   ZanProfileInfo,
+  ZanShortcutBinding,
+  ZanShortcutId,
+  ZanShortcutMap,
   ZanSiteSecurityInfo,
   ZanSnapshot,
   ZanTab,
@@ -72,6 +75,7 @@ import {
   spaceThemeFromAccent,
   SPACE_THEME_PRESETS,
 } from "./theme";
+import { normalizeShortcutMap } from "./shortcuts";
 
 const STORAGE_KEY = "zan.shell.v1";
 const TAB_SLOTS_STORAGE_KEY = "zan.shell.tabSlots.v1";
@@ -121,6 +125,7 @@ const OVERLAY_FORWARDED_ACTIONS = new Set([
   "discard_tab",
   "reopen_tab",
   "shortcuts",
+  "open_zan_settings",
   "capture_screenshot",
   "copy_url",
   "favorite_tab",
@@ -2622,6 +2627,29 @@ export function useZanShell() {
     });
   }, [data.archivedTabs, showToast]);
 
+  const shortcuts: ZanShortcutMap = useMemo(
+    () => normalizeShortcutMap(data.shortcuts),
+    [data.shortcuts],
+  );
+
+  const setShortcutBinding = useCallback(
+    (id: ZanShortcutId, binding: ZanShortcutBinding) => {
+      setData((prev) => ({
+        ...prev,
+        shortcuts: { ...(prev.shortcuts || {}), [id]: binding },
+      }));
+    },
+    [setData],
+  );
+
+  const resetShortcuts = useCallback(() => {
+    setData((prev) => {
+      const next = { ...prev };
+      delete next.shortcuts;
+      return next;
+    });
+  }, [setData]);
+
   const activeHost = activeTab ? shellUrlParts(activeTab.url).host : "";
   const activeZoom =
     hasTabMetaHost && typeof activeTab?.zoomPercent === "number"
@@ -2948,6 +2976,9 @@ export function useZanShell() {
         case "open_settings":
           await executeCommand("openSettings");
           break;
+        case "open_zan_settings":
+          setOverlay({ kind: "settings" });
+          break;
         case "open_downloads":
           await executeCommand("openDownloads");
           break;
@@ -3158,6 +3189,9 @@ export function useZanShell() {
     snapshot,
     data,
     setData,
+    shortcuts,
+    setShortcutBinding,
+    resetShortcuts,
     tabs,
     activeTab,
     activeSpace,

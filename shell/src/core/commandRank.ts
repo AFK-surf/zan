@@ -7,6 +7,7 @@ import type {
   ZanCmdKScope,
 } from "./types";
 import { cleanTrackingUrl, isNavigableUrlLike, shellUrlParts } from "./theme";
+import { DEFAULT_SHORTCUTS, formatShortcutBinding, type ZanShortcutMap } from "./shortcuts";
 
 export type CommandRowKind =
   | "switchTab"
@@ -55,6 +56,7 @@ export interface CommandActionContext {
   canWindowControls?: boolean;
   canNativePages?: boolean;
   topToolbarVisible?: boolean;
+  shortcuts?: ZanShortcutMap;
 }
 
 function mod(isMac: boolean, key: string): string {
@@ -166,21 +168,22 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
   const canWindowControls = ctx.canWindowControls ?? false;
   const canNativePages = ctx.canNativePages ?? !isNativeHost;
   const topToolbarVisible = ctx.topToolbarVisible ?? true;
+  const sc = ctx.shortcuts ?? DEFAULT_SHORTCUTS;
   const activeSpace = spaces.find((s) => s.id === activeSpaceId);
   const spaceName = activeSpace?.name || "Space";
   const todayClearable = tabs.filter((t) => t.spaceId === activeSpaceId && !t.pinned && !t.favoriteId && !t.folderId && !t.active).length;
 
   const list: ActionSpec[] = [
-    { id: "new_tab", title: "New tab", subtitle: `Open a blank tab in ${spaceName}`, shortcut: mod(isMac, "T"), icon: "plus", keywords: "new tab open blank" },
-    { id: "toggle_split_view", title: activeTab?.splitId ? "Close split view" : "Open split view", subtitle: "Show two pages side by side", shortcut: shiftMod(isMac, "\\"), icon: "panel-right", keywords: "split view dual pane side by side" },
+    { id: "new_tab", title: "New tab", subtitle: `Open a blank tab in ${spaceName}`, shortcut: formatShortcutBinding(sc.new_tab, isMac), icon: "plus", keywords: "new tab open blank" },
+    { id: "toggle_split_view", title: activeTab?.splitId ? "Close split view" : "Open split view", subtitle: "Show two pages side by side", shortcut: formatShortcutBinding(sc.toggle_split, isMac), icon: "panel-right", keywords: "split view dual pane side by side" },
     ...(canPeek
       ? [
           { id: "toggle_peek", title: "Open Peek preview", subtitle: "Preview a link without leaving this page", shortcut: shiftMod(isMac, "P"), icon: "external-link", keywords: "peek preview floating modal" },
         ]
       : []),
-    { id: "pin_tab", title: activeTab?.pinned ? "Unpin active tab" : "Pin active tab", subtitle: activeTab?.pinned ? "Move back to Today" : "Keep at top of sidebar", shortcut: shiftMod(isMac, "D"), icon: "pin", keywords: "pin unpin tab" },
+    { id: "pin_tab", title: activeTab?.pinned ? "Unpin active tab" : "Pin active tab", subtitle: activeTab?.pinned ? "Move back to Today" : "Keep at top of sidebar", shortcut: formatShortcutBinding(sc.pin_tab, isMac), icon: "pin", keywords: "pin unpin tab" },
     { id: "favorite_tab", title: activeTab?.favoriteId ? "Remove from Favorites" : "Add to Favorites", subtitle: "Pin to top Favorites grid", shortcut: altMod(isMac, "D"), icon: "star", keywords: "favorite star top grid" },
-    { id: "copy_url", title: "Copy clean URL", subtitle: activeTab ? shellUrlParts(cleanTrackingUrl(activeTab.url)).host : "", shortcut: shiftMod(isMac, "C"), icon: "copy", keywords: "copy clean url link utm" },
+    { id: "copy_url", title: "Copy clean URL", subtitle: activeTab ? shellUrlParts(cleanTrackingUrl(activeTab.url)).host : "", shortcut: formatShortcutBinding(sc.copy_url, isMac), icon: "copy", keywords: "copy clean url link utm" },
     { id: "space_theme", title: "Customize Space theme", subtitle: `Recolor or rename ${spaceName}`, shortcut: "", icon: "palette", keywords: "space theme color gradient grain rename" },
     { id: "new_space", title: "New Space", subtitle: "Create a new Space workspace", shortcut: "", icon: "layers", keywords: "new space workspace create" },
     { id: "new_folder", title: "New tab folder", subtitle: `Create folder in ${spaceName}`, shortcut: "", icon: "folder", keywords: "new folder group organize" },
@@ -210,15 +213,15 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
           { id: "new_window", title: "New window", subtitle: "Open a new browser window", shortcut: mod(isMac, "N"), icon: "layers", keywords: "new window browser" },
         ]
       : []),
-    { id: "toggle_bookmark", title: "Bookmark this page", subtitle: "Save or remove this page in Bookmarks", shortcut: mod(isMac, "D"), icon: "bookmark", keywords: "bookmark star save" },
+    { id: "toggle_bookmark", title: "Bookmark this page", subtitle: "Save or remove this page in Bookmarks", shortcut: formatShortcutBinding(sc.toggle_bookmark, isMac), icon: "bookmark", keywords: "bookmark star save" },
     ...(!isNativeHost
       ? [
           { id: "toggle_bookmarks_bar", title: bookmarksBarVisible ? "Hide bookmarks bar" : "Show bookmarks bar", subtitle: "Show or hide bookmarks strip", shortcut: shiftMod(isMac, "B"), icon: "bookmark", keywords: "bookmarks bar strip" },
         ]
       : []),
-    { id: "reopen_tab", title: "Reopen closed tab", subtitle: closedCount > 0 ? `${closedCount} recently closed` : "Restore last closed tab", shortcut: shiftMod(isMac, "T"), icon: "undo", keywords: "reopen restore undo closed tab" },
-    { id: "search_all_tabs", title: "Search all tabs", subtitle: "Find any open tab across Spaces", shortcut: shiftMod(isMac, "A"), icon: "search", keywords: "search all tabs switch find" },
-    { id: "toggle_sidebar", title: sidebarCollapsed ? "Show sidebar" : "Hide sidebar", subtitle: "Show or hide the sidebar", shortcut: mod(isMac, "S"), icon: "panel-left", keywords: "sidebar toggle hide show" },
+    { id: "reopen_tab", title: "Reopen closed tab", subtitle: closedCount > 0 ? `${closedCount} recently closed` : "Restore last closed tab", shortcut: formatShortcutBinding(sc.reopen_tab, isMac), icon: "undo", keywords: "reopen restore undo closed tab" },
+    { id: "search_all_tabs", title: "Search all tabs", subtitle: "Find any open tab across Spaces", shortcut: formatShortcutBinding(sc.search_tabs, isMac), icon: "search", keywords: "search all tabs switch find" },
+    { id: "toggle_sidebar", title: sidebarCollapsed ? "Show sidebar" : "Hide sidebar", subtitle: "Show or hide the sidebar", shortcut: formatShortcutBinding(sc.toggle_sidebar, isMac), icon: "panel-left", keywords: "sidebar toggle hide show" },
     { id: "find", title: "Find in page", subtitle: "Search text on the current page", shortcut: mod(isMac, "F"), icon: "search", keywords: "find search text page" },
     { id: "toggle_devtools", title: "Developer tools", subtitle: "Elements, Console and Network", shortcut: isMac ? "⌥⌘I" : "Ctrl+Shift+I", icon: "terminal", keywords: "devtools inspector console network f12" },
     { id: "open_extensions", title: "Extensions", subtitle: "Manage Chrome extensions", shortcut: "", icon: "puzzle", keywords: "extensions addons plugins chrome" },
@@ -229,8 +232,9 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
           { id: "open_history", title: "Open Full History", subtitle: "Browse full Chromium browsing history", shortcut: isMac ? "⌘Y" : "Ctrl+H", icon: "clock", keywords: "history browsing recent pages" },
         ]
       : []),
-    { id: "open_settings", title: "Open settings", subtitle: "Browser & Zan preferences", shortcut: mod(isMac, ","), icon: "settings", keywords: "settings preferences options" },
-    { id: "toggle_dark_chrome", title: dark ? "Light appearance" : "Dark appearance", subtitle: "Switch light and dark appearance", shortcut: shiftMod(isMac, "L"), icon: dark ? "sun" : "moon", keywords: "dark light mode theme appearance" },
+    { id: "open_zan_settings", title: "Zan settings & shortcuts", subtitle: "Configure keyboard shortcuts & Zan preferences", shortcut: formatShortcutBinding(sc.open_settings, isMac), icon: "settings", keywords: "zan settings shortcuts keybindings preferences" },
+    { id: "open_settings", title: "Chromium settings", subtitle: "Open chrome://settings browser preferences", shortcut: "", icon: "settings", keywords: "chromium browser settings preferences options" },
+    { id: "toggle_dark_chrome", title: dark ? "Light appearance" : "Dark appearance", subtitle: "Switch light and dark appearance", shortcut: formatShortcutBinding(sc.toggle_appearance, isMac), icon: dark ? "sun" : "moon", keywords: "dark light mode theme appearance" },
     { id: "reload", title: "Reload page", subtitle: "Load this page again", shortcut: mod(isMac, "R"), icon: "refresh", keywords: "reload refresh page" },
     { id: "back", title: "Back", subtitle: "Previous page", shortcut: isMac ? "⌘[" : "Alt+Left", icon: "chevron-left", keywords: "back previous history" },
     { id: "forward", title: "Forward", subtitle: "Next page", shortcut: isMac ? "⌘]" : "Alt+Right", icon: "chevron-right", keywords: "forward next history" },
