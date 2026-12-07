@@ -214,8 +214,11 @@ input:focus-visible,
 .zan-space-name-pill,
 .zan-mode-layer,
 .zan-tab-drag-ghost,
+.zan-overlay-backdrop,
+.zan-menu-panel,
+.zan-glass-panel,
 .zan-popover-panel,
-.zan-cmdk,
+.zan-palette-wrap,
 .zan-resize-handle {
   -webkit-app-region: no-drag;
   app-region: no-drag;
@@ -772,7 +775,7 @@ input:focus-visible,
 .zan-drop-line.is-top { top: 0; }
 .zan-drop-line.is-bottom { bottom: 0; }
 
-/* Today Divider (blank rail is draggable; hover Clear button stays no-drag) */
+/* Today Divider (kept no-drag so hover-revealed Clear button works on Windows) */
 .zan-today-divider {
   position: relative;
   display: flex;
@@ -780,8 +783,6 @@ input:focus-visible,
   gap: var(--sp-8);
   padding: var(--sp-6) var(--sp-8);
   flex-shrink: 0;
-  -webkit-app-region: drag;
-  app-region: drag;
 }
 
 .zan-today-label {
