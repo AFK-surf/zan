@@ -148,15 +148,25 @@ jobs:
         run: bash scripts/release/configure-afk-signing.sh import
 
       - name: Package, sign, and notarize Zan.app & Zan.dmg
+        env:
+          MACOS_PROVISION_PROFILE_B64: ${{ secrets.MACOS_PROVISION_PROFILE_B64 }}
         run: |
           set -euo pipefail
+          PROFILE_ARGS=()
+          if [[ "${REQUIRE_AFK_SIGNING}" == "1" && -n "${MACOS_PROVISION_PROFILE_B64:-}" ]]; then
+            PROFILE_PATH="${RUNNER_TEMP}/zan-devid.provisionprofile"
+            printf '%s' "${MACOS_PROVISION_PROFILE_B64}" | base64 --decode > "${PROFILE_PATH}"
+            chmod 600 "${PROFILE_PATH}"
+            PROFILE_ARGS=(--provision-profile "${PROFILE_PATH}")
+          fi
           if [[ "${REQUIRE_AFK_SIGNING}" == "1" ]]; then
             node scripts/release/package-mac.mjs \
               --version "${ZAN_VERSION}" \
               --out-dir dist/darwin-arm64 \
               --skip-build \
               --require-signing \
-              --require-notarization
+              --require-notarization \
+              ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}
           else
             node scripts/release/package-mac.mjs \
               --version "${ZAN_VERSION}" \
@@ -166,7 +176,9 @@ jobs:
 
       - name: Cleanup AFK signing keychain
         if: always() && env.REQUIRE_AFK_SIGNING == '1'
-        run: bash scripts/release/configure-afk-signing.sh cleanup
+        run: |
+          rm -f "${RUNNER_TEMP}/zan-devid.provisionprofile"
+          bash scripts/release/configure-afk-signing.sh cleanup
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4

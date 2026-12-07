@@ -13,6 +13,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ShellOverlays } from "./components/Overlays";
 import { PageStage } from "./components/PageStage";
 import { ShellIcon } from "./components/Icons";
+import { GLOBAL_BROWSER_SHORTCUTS, matchesShortcutEvent } from "./core/shortcuts";
 
 export function App() {
   const shell = useZanShell();
@@ -60,8 +61,8 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return;
+      if (shell.overlay.kind === "settings") return;
       const meta = isMac ? e.metaKey : e.ctrlKey;
-      const key = e.key.toLowerCase();
 
       if (e.key === "Escape") {
         if (shell.overlay.kind === "cmdk") {
@@ -90,53 +91,57 @@ export function App() {
 
       if (!meta) return;
 
-      if (key === "l" && !e.shiftKey) {
+      const sc = shell.shortcuts;
+      if (matchesShortcutEvent(e, GLOBAL_BROWSER_SHORTCUTS.focus_location, isMac)) {
         e.preventDefault();
         shell.openCmdK({
           intent: "navigate",
           scope: "all",
           initialQuery: isBlankOrNewTabUrl(shell.activeTab?.url) ? "" : shell.activeTab?.url || "",
         });
-      } else if (key === "k" && !e.shiftKey) {
+      } else if (matchesShortcutEvent(e, GLOBAL_BROWSER_SHORTCUTS.command_palette, isMac)) {
         e.preventDefault();
         shell.openCmdK({ intent: "command", scope: "all", initialQuery: "" });
-      } else if (key === "a" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, GLOBAL_BROWSER_SHORTCUTS.search_tabs, isMac)) {
         e.preventDefault();
         shell.openCmdK({ intent: "command", scope: "tabs", initialQuery: "" });
-      } else if (key === "t" && !e.shiftKey) {
+      } else if (matchesShortcutEvent(e, GLOBAL_BROWSER_SHORTCUTS.new_tab, isMac)) {
         e.preventDefault();
         shell.openCmdK({ intent: "newTab", scope: "all", initialQuery: "" });
-      } else if (key === "t" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.reopen_tab, isMac)) {
         e.preventDefault();
         void shell.reopenClosedTab();
-      } else if (key === "s" && !e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_sidebar, isMac)) {
         e.preventDefault();
         void shell.setSidebarCollapsed(!(shell.snapshot?.sidebar.collapsed ?? false));
-      } else if (key === "c" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.copy_url, isMac)) {
         e.preventDefault();
         void shell.copyCleanUrl();
-      } else if (key === "d" && !e.shiftKey && !e.altKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_bookmark, isMac)) {
         e.preventDefault();
         shell.toggleBookmarkActive();
-      } else if (key === "d" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.pin_tab, isMac)) {
         e.preventDefault();
         if (shell.activeTab) void shell.setTabPinned(shell.activeTab.id, !shell.activeTab.pinned);
-      } else if (key === "e" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_boosts, isMac)) {
         e.preventDefault();
         void shell.runAction("toggle_boosts");
-      } else if (key === "b" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_bookmarks_bar, isMac)) {
         e.preventDefault();
         void shell.runAction("toggle_bookmarks_bar");
-      } else if (key === "\\" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_split, isMac)) {
         e.preventDefault();
         void shell.toggleSplit();
-      } else if (key === "p" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_peek, isMac)) {
         e.preventDefault();
         void shell.runAction("toggle_peek");
-      } else if (key === "l" && e.shiftKey) {
+      } else if (matchesShortcutEvent(e, sc.toggle_appearance, isMac)) {
         e.preventDefault();
         shell.toggleAppearance();
-      } else if (key === "/") {
+      } else if (matchesShortcutEvent(e, sc.open_settings, isMac)) {
+        e.preventDefault();
+        shell.setOverlay({ kind: "settings" });
+      } else if (matchesShortcutEvent(e, sc.show_shortcuts, isMac)) {
         e.preventDefault();
         shell.setOverlay({ kind: "shortcuts" });
       }

@@ -80,6 +80,7 @@ export function CommandPalette({
           canWindowControls: shell.hasWindowControlsHost,
           canNativePages: shell.hasNativePagesHost,
           topToolbarVisible: shell.topToolbarVisible,
+          shortcuts: shell.shortcuts,
         },
         8,
       ),
@@ -106,6 +107,7 @@ export function CommandPalette({
       shell.hasWindowControlsHost,
       shell.hasNativePagesHost,
       shell.topToolbarVisible,
+      shell.shortcuts,
     ],
   );
 
