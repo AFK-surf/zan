@@ -58,4 +58,9 @@ const launchArgs = [
 console.log(`Launching Zan host: ${bin}`);
 console.log(`Shell dir (hot reload): ${shellDir}`);
 const child = spawn(bin, launchArgs, { stdio: "inherit" });
+const forwardSignal = (sig) => {
+  if (!child.killed) child.kill(sig);
+};
+process.on("SIGINT", () => forwardSignal("SIGINT"));
+process.on("SIGTERM", () => forwardSignal("SIGTERM"));
 child.on("exit", (code) => process.exit(code ?? 0));
