@@ -1,0 +1,33 @@
+[package]
+name = "zan_shell"
+version = "0.1.0"
+license = "MIT"
+
+[link]
+c_sources = ["src/zan_invar_bridge.c"]
+cc_flags = ["-O2", "-I../../../engine/overlay/chrome/browser/ui/zan"]
+
+[dependencies]
+codec = { path = "../../deps/invar/packages/codec" }
+collections = { path = "../../deps/invar/packages/collections" }
+host = { path = "../../deps/invar/packages/host" }
+hostapi = { path = "../../deps/invar/packages/hostapi" }
+signals = { path = "../../deps/invar/packages/signals" }
+view = { path = "../../deps/invar/packages/view" }
+ui = { path = "../../deps/invar/packages/ui" }
+lg = { path = "../../deps/invar/packages/lg" }
+
+[link.macos]
+frameworks = [
+  "Foundation",
+  "Cocoa",
+  "Metal",
+  "QuartzCore",
+  "CoreText",
+  "CoreGraphics",
+  "ImageIO",
+  "AVFoundation",
+  "CoreMedia",
+  "CoreVideo",
+  "WebKit",
+]

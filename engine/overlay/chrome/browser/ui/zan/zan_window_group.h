@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/containers/flat_map.h"
 #include "base/memory/raw_ptr.h"
 #include "base/no_destructor.h"
@@ -96,10 +97,17 @@ class ZanWindowGroup : public views::WidgetObserver,
 // on first ShowProfile call for a host).
 class ZanWindowGroupManager : public BrowserCollectionObserver {
  public:
+  using ActiveProfileChangedCallbackList =
+      base::RepeatingCallbackList<void(BrowserWindowInterface*, Profile*)>;
+
   static ZanWindowGroupManager* GetInstance();
 
   ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const;
   ZanWindowGroup* GetOrCreateGroup(BrowserWindowInterface* host);
+  base::CallbackListSubscription RegisterActiveProfileChangedCallback(
+      ActiveProfileChangedCallbackList::CallbackType callback);
+  void NotifyActiveProfileChanged(BrowserWindowInterface* host,
+                                  Profile* active_profile);
 
   // BrowserCollectionObserver:
   void OnBrowserClosed(BrowserWindowInterface* browser) override;
@@ -111,6 +119,7 @@ class ZanWindowGroupManager : public BrowserCollectionObserver {
 
   base::flat_map<BrowserWindowInterface*, std::unique_ptr<ZanWindowGroup>>
       groups_;
+  ActiveProfileChangedCallbackList active_profile_changed_callbacks_;
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};
 };

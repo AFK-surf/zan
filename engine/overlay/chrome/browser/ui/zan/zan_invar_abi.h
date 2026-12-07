@@ -1,0 +1,73 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_INVAR_ABI_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_ABI_H_
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Versioned C ABI boundary between Chromium's Zan C++ host and the native GPU
+// Pion + Invar shell cdylib (`libzan_invar_shell.dylib` / `zan_invar_shell.dll`).
+//
+// Hard invariants:
+// 1. Threading: EVERY exported function and EVERY host vtable callback runs
+//    strictly on the Chromium browser UI/main thread.
+// 2. Ownership: All `const char*` and `const ZanInvarRect*` pointers passed in
+//    either direction are borrowed for the synchronous duration of the call
+//    only; the callee MUST copy any bytes it retains.
+// 3. Lifetime: The host NEVER unloads (`dlclose` / `FreeLibrary`) the guest
+//    library for the lifetime of the browser process.
+// 4. Detach ordering: Before calling `zan_invar_detach(surface_id)`, the host
+//    MUST detach the native view from its parent (`NativeViewHost::Detach()`).
+
+#define ZAN_INVAR_ABI_VERSION 1u
+
+typedef struct ZanInvarRect {
+  float x;
+  float y;
+  float w;
+  float h;
+} ZanInvarRect;
+
+typedef struct ZanInvarHostVtable {
+  uint32_t struct_size;
+  uint32_t reserved;
+  void (*invoke_json)(void* host_ctx,
+                      uint64_t req_id,
+                      const char* method,
+                      uint32_t method_len,
+                      const char* params_json,
+                      uint32_t params_len);
+  void (*set_drag_rects)(void* host_ctx,
+                         const ZanInvarRect* rects,
+                         uint32_t count);
+  void (*on_unhandled_key)(void* host_ctx, uint32_t key_code, uint32_t mods);
+} ZanInvarHostVtable;
+
+typedef int32_t (*zan_invar_init_fn)(uint32_t abi_version);
+typedef int32_t (*zan_invar_attach_fn)(const char* surface_kind,
+                                       uint32_t kind_len,
+                                       int32_t clear_bg,
+                                       const ZanInvarHostVtable* vtable,
+                                       void* host_ctx);
+typedef void* (*zan_invar_native_view_fn)(int32_t surface_id);
+typedef void (*zan_invar_push_snapshot_fn)(int32_t surface_id,
+                                           const char* json,
+                                           uint32_t json_len);
+typedef void (*zan_invar_invoke_reply_fn)(int32_t surface_id,
+                                          uint64_t req_id,
+                                          int32_t ok,
+                                          const char* json,
+                                          uint32_t json_len);
+typedef void (*zan_invar_set_insets_fn)(int32_t surface_id,
+                                        int32_t top_inset,
+                                        int32_t leading_inset);
+typedef void (*zan_invar_detach_fn)(int32_t surface_id);
+typedef void (*zan_invar_tick_fn)(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_INVAR_ABI_H_

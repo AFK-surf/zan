@@ -1,0 +1,181 @@
+// Versioned C ABI bridge between Chromium's ZanInvarLoader/ZanInvarSidebar
+// and the pure Pion + Invar native GPU browser shell (`zan_shell`).
+// All calls run strictly on the Chromium browser UI/main thread.
+
+#include "zan_invar_abi.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ZAN_MAX_SURFACES 32
+
+typedef struct ZanHostSlot {
+  int active;
+  ZanInvarHostVtable vtable;
+  void* host_ctx;
+} ZanHostSlot;
+
+static ZanHostSlot g_hosts[ZAN_MAX_SURFACES];
+
+// Implemented in Pion (`src/entry.pion`).
+extern int32_t zan_pion_init(void);
+extern int32_t zan_pion_attach(const char* kind_cstr, int32_t clear_bg);
+extern void* zan_pion_container(int32_t surface_id);
+extern void zan_pion_push_snapshot(int32_t surface_id, const char* json_cstr);
+extern void zan_pion_invoke_reply(int32_t surface_id,
+                                  int64_t req_id,
+                                  int32_t ok,
+                                  const char* json_cstr);
+extern void zan_pion_set_insets(int32_t surface_id,
+                                int32_t top_inset,
+                                int32_t leading_inset);
+extern void zan_pion_detach(int32_t surface_id);
+extern void zan_pion_tick(void);
+
+static char* copy_n_cstr(const char* ptr, uint32_t len) {
+  char* buf = (char*)malloc((size_t)len + 1u);
+  if (!buf) {
+    return NULL;
+  }
+  if (ptr && len > 0u) {
+    memcpy(buf, ptr, (size_t)len);
+  }
+  buf[len] = '\0';
+  return buf;
+}
+
+int32_t zan_invar_init(uint32_t abi_version) {
+  if (abi_version != ZAN_INVAR_ABI_VERSION) {
+    return -1;
+  }
+  memset(g_hosts, 0, sizeof(g_hosts));
+  return zan_pion_init();
+}
+
+int32_t zan_invar_attach(const char* surface_kind,
+                         uint32_t kind_len,
+                         int32_t clear_bg,
+                         const ZanInvarHostVtable* vtable,
+                         void* host_ctx) {
+  if (!vtable || vtable->struct_size < sizeof(ZanInvarHostVtable)) {
+    return -1;
+  }
+  char* kind_cstr = copy_n_cstr(surface_kind ? surface_kind : "sidebar",
+                                surface_kind ? kind_len : 7u);
+  if (!kind_cstr) {
+    return -1;
+  }
+  int32_t sid = zan_pion_attach(kind_cstr, clear_bg);
+  free(kind_cstr);
+  if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
+    return -1;
+  }
+  g_hosts[sid].active = 1;
+  g_hosts[sid].vtable = *vtable;
+  g_hosts[sid].host_ctx = host_ctx;
+  return sid;
+}
+
+void* zan_invar_native_view(int32_t surface_id) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return NULL;
+  }
+  return zan_pion_container(surface_id);
+}
+
+void zan_invar_push_snapshot(int32_t surface_id,
+                             const char* json,
+                             uint32_t json_len) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active || !json) {
+    return;
+  }
+  char* copy = copy_n_cstr(json, json_len);
+  if (!copy) {
+    return;
+  }
+  zan_pion_push_snapshot(surface_id, copy);
+  free(copy);
+}
+
+void zan_invar_invoke_reply(int32_t surface_id,
+                            uint64_t req_id,
+                            int32_t ok,
+                            const char* json,
+                            uint32_t json_len) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return;
+  }
+  char* copy = copy_n_cstr(json ? json : "null", json ? json_len : 4u);
+  if (!copy) {
+    return;
+  }
+  zan_pion_invoke_reply(surface_id, (int64_t)req_id, ok, copy);
+  free(copy);
+}
+
+void zan_invar_set_insets(int32_t surface_id,
+                          int32_t top_inset,
+                          int32_t leading_inset) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return;
+  }
+  zan_pion_set_insets(surface_id, top_inset, leading_inset);
+}
+
+void zan_invar_detach(int32_t surface_id) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES) {
+    return;
+  }
+  // Clear host vtable BEFORE calling into Pion teardown so no callback can
+  // reach a destroyed C++ ZanInvarSidebar instance.
+  memset(&g_hosts[surface_id], 0, sizeof(g_hosts[surface_id]));
+  zan_pion_detach(surface_id);
+}
+
+void zan_invar_tick(void) {
+  zan_pion_tick();
+}
+
+// ---- Pion -> Chromium Host callbacks ----
+
+void zan_bridge_invoke_json(int32_t surface_id,
+                            int64_t req_id,
+                            const char* method_utf8,
+                            int32_t method_len,
+                            const char* params_utf8,
+                            int32_t params_len) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active || !g_hosts[surface_id].vtable.invoke_json) {
+    return;
+  }
+  g_hosts[surface_id].vtable.invoke_json(
+      g_hosts[surface_id].host_ctx, (uint64_t)req_id,
+      method_utf8 ? method_utf8 : "",
+      method_len > 0 ? (uint32_t)method_len : 0u,
+      params_utf8 ? params_utf8 : "{}",
+      params_len > 0 ? (uint32_t)params_len : 0u);
+}
+
+void zan_bridge_set_drag_rect(int32_t surface_id,
+                              double x,
+                              double y,
+                              double w,
+                              double h) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active ||
+      !g_hosts[surface_id].vtable.set_drag_rects) {
+    return;
+  }
+  ZanInvarRect r;
+  r.x = (float)x;
+  r.y = (float)y;
+  r.w = (float)w;
+  r.h = (float)h;
+  g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx, &r,
+                                            (w > 0.0 && h > 0.0) ? 1u : 0u);
+}

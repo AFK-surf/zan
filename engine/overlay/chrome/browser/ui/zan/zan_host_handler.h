@@ -73,6 +73,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
 
  private:
   void StopObserving();
+  void RebindActiveTabStripObserver();
   void ResetActiveTabObservers();
   void UpdateActiveTabObservers();
   void OnActiveTabWillDiscardContents(tabs::TabInterface* tab,
@@ -108,6 +109,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   base::CallbackListSubscription peek_state_subscription_;
   base::CallbackListSubscription overlay_request_subscription_;
   base::CallbackListSubscription shared_store_subscription_;
+  base::CallbackListSubscription window_group_subscription_;
   base::CallbackListSubscription will_discard_subscription_;
   base::ScopedObservation<blocked_content::UrlListManager,
                           blocked_content::UrlListManager::Observer>

@@ -177,6 +177,21 @@ ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm,
   return nullptr;
 }
 
+BrowserWindowInterface* ResolveActiveMemberOrHost(
+    BrowserWindowInterface* host) {
+  if (!host) {
+    return nullptr;
+  }
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(host)) {
+      if (BrowserWindowInterface* member = group->active_member()) {
+        return member;
+      }
+    }
+  }
+  return host;
+}
+
 }  // namespace
 
 ZanHostHandler::ZanHostHandler(ZanShellWebContentsTag* tag) : tag_(tag) {
@@ -214,6 +229,26 @@ void ZanHostHandler::StopObserving() {
   peek_state_subscription_ = {};
   overlay_request_subscription_ = {};
   shared_store_subscription_ = {};
+  window_group_subscription_ = {};
+}
+
+void ZanHostHandler::RebindActiveTabStripObserver() {
+  BrowserWindowInterface* active =
+      tag_ ? ResolveActiveMemberOrHost(tag_->browser()) : nullptr;
+  TabStripModel* next_model = active ? active->GetTabStripModel() : nullptr;
+  if (observed_model_ == next_model) {
+    return;
+  }
+  ResetActiveTabObservers();
+  if (observed_model_) {
+    observed_model_->RemoveObserver(this);
+    observed_model_ = nullptr;
+  }
+  if (next_model) {
+    observed_model_ = next_model;
+    observed_model_->AddObserver(this);
+    UpdateActiveTabObservers();
+  }
 }
 
 void ZanHostHandler::UpdateActiveTabObservers() {
@@ -349,22 +384,46 @@ void ZanHostHandler::RegisterMessages() {
 void ZanHostHandler::OnJavascriptAllowed() {
   StopObserving();
   if (tag_ && tag_->browser()) {
-    BrowserWindowInterface* browser = tag_->browser();
-    observed_model_ = browser->GetTabStripModel();
-    if (observed_model_) {
-      observed_model_->AddObserver(this);
-      UpdateActiveTabObservers();
+    BrowserWindowInterface* host_browser = tag_->browser();
+    BrowserWindowInterface* active_browser =
+        ResolveActiveMemberOrHost(host_browser);
+    RebindActiveTabStripObserver();
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      window_group_subscription_ = mgr->RegisterActiveProfileChangedCallback(
+          base::BindRepeating(
+              [](base::WeakPtr<ZanHostHandler> self,
+                 BrowserWindowInterface* host, Profile* /*active_profile*/) {
+                if (!self || !self->tag_ || self->tag_->browser() != host) {
+                  return;
+                }
+                self->RebindActiveTabStripObserver();
+                if (BrowserWindowInterface* active =
+                        ResolveActiveMemberOrHost(host)) {
+                  self->extensions_ = std::make_unique<ZanExtensionsBridge>(
+                      active,
+                      base::BindRepeating(&ZanHostHandler::PushExtensions,
+                                          self->weak_factory_.GetWeakPtr()));
+                  if (self->tag_->surface() == ZanShellSurface::kSidebar &&
+                      self->data_bridge_) {
+                    self->data_bridge_->StopObservingDownloads();
+                    self->data_bridge_->StartObservingDownloads(
+                        active->GetProfile());
+                  }
+                }
+                self->PushSnapshot();
+              },
+              weak_factory_.GetWeakPtr()));
     }
     if (auto* pip_mgr = PictureInPictureWindowManager::GetInstance()) {
       pip_observation_.Observe(pip_mgr);
     }
-    extensions_ = std::make_unique<ZanExtensionsBridge>(
-        browser,
-        base::BindRepeating(&ZanHostHandler::PushExtensions,
-                            weak_factory_.GetWeakPtr()));
-    if (tag_->surface() == ZanShellSurface::kSidebar) {
-      if (data_bridge_) {
-        data_bridge_->StartObservingDownloads(browser->GetProfile());
+    if (active_browser) {
+      extensions_ = std::make_unique<ZanExtensionsBridge>(
+          active_browser,
+          base::BindRepeating(&ZanHostHandler::PushExtensions,
+                              weak_factory_.GetWeakPtr()));
+      if (tag_->surface() == ZanShellSurface::kSidebar && data_bridge_) {
+        data_bridge_->StartObservingDownloads(active_browser->GetProfile());
       }
     }
   }
@@ -463,10 +522,15 @@ void ZanHostHandler::EmitEvent(const std::string& type, base::Value payload) {
 }
 
 std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
-  if (!tag_ || !tag_->browser()) {
+  BrowserWindowInterface* browser =
+      tag_ ? ResolveActiveMemberOrHost(tag_->browser()) : nullptr;
+  if (!browser) {
     return std::nullopt;
   }
-  TabStripModel* model = tag_->browser()->GetTabStripModel();
+  TabStripModel* model = browser->GetTabStripModel();
+  if (!model) {
+    return std::nullopt;
+  }
   for (int i = 0; i < model->count(); ++i) {
     tabs::TabInterface* tab = model->GetTabAtIndex(i);
     if (tab && static_cast<int>(tab->GetHandle().raw_value()) == tab_id) {
@@ -478,10 +542,12 @@ std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {
 
 content::WebContents* ZanHostHandler::ResolveTargetWebContents(
     const base::DictValue& params) const {
-  if (!tag_ || !tag_->browser()) {
+  BrowserWindowInterface* browser =
+      tag_ ? ResolveActiveMemberOrHost(tag_->browser()) : nullptr;
+  if (!browser) {
     return nullptr;
   }
-  TabStripModel* model = tag_->browser()->GetTabStripModel();
+  TabStripModel* model = browser->GetTabStripModel();
   if (!model) {
     return nullptr;
   }
@@ -504,7 +570,8 @@ content::WebContents* ZanHostHandler::ResolveTargetWebContents(
 base::DictValue ZanHostHandler::BuildSnapshot() {
   base::DictValue snap;
   snap.Set("revision", static_cast<int>(++revision_));
-  BrowserWindowInterface* browser = tag_ ? tag_->browser() : nullptr;
+  BrowserWindowInterface* browser =
+      tag_ ? ResolveActiveMemberOrHost(tag_->browser()) : nullptr;
   Profile* current_profile = browser ? browser->GetProfile() : nullptr;
   snap.Set("profile", SerializeCurrentProfile(current_profile));
 
@@ -544,8 +611,7 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
 
   base::ListValue tabs_list;
   int active_tab_id = -1;
-  if (tag_ && tag_->browser()) {
-    TabStripModel* model = tag_->browser()->GetTabStripModel();
+  if (TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr) {
     const int active_index = model->active_index();
     for (int i = 0; i < model->count(); ++i) {
       tabs::TabInterface* tab = model->GetTabAtIndex(i);
@@ -673,8 +739,9 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     Reject(request_id, "host_unavailable");
     return;
   }
-  BrowserWindowInterface* browser = tag_->browser();
-  TabStripModel* model = browser->GetTabStripModel();
+  BrowserWindowInterface* host_browser = tag_->browser();
+  BrowserWindowInterface* browser = ResolveActiveMemberOrHost(host_browser);
+  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
   if (!model) {
     Reject(request_id, "host_unavailable");
     return;
@@ -1291,9 +1358,12 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     }
     ZanSharedStore::GetInstance()->DeleteProfile(
         *id, reinterpret_cast<uintptr_t>(this), make_write_cb(request_id));
+    return;
+  }
+
   if (method == "showProfileInWindow" || method == "closeProfileMember" ||
       method == "windowGroupState") {
-    Profile* host_profile = browser->GetProfile();
+    Profile* host_profile = host_browser->GetProfile();
     if (!host_profile || host_profile->IsOffTheRecord() ||
         host_profile->IsGuestSession()) {
       Reject(request_id, "off_the_record_disallowed");
@@ -1359,14 +1429,14 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       Profile* loaded =
           entry ? pm->GetProfileByPath(entry->GetPath()) : nullptr;
       ZanWindowGroup* group =
-          ZanWindowGroupManager::GetInstance()->GetGroupForHost(browser);
+          ZanWindowGroupManager::GetInstance()->GetGroupForHost(host_browser);
       const bool ok = group && loaded && group->CloseProfileMember(loaded);
       Resolve(request_id, base::Value(ok));
       return;
     }
 
     ZanWindowGroup* group =
-        ZanWindowGroupManager::GetInstance()->GetGroupForHost(browser);
+        ZanWindowGroupManager::GetInstance()->GetGroupForHost(host_browser);
     if (!group) {
       base::DictValue d;
       d.Set("hostProfileId", host_profile->GetPath().BaseName().AsUTF8Unsafe());
@@ -1394,9 +1464,13 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
 bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
                                             const std::string& method,
                                             const base::DictValue& params) {
-  BrowserWindowInterface* browser = tag_->browser();
-  TabStripModel* model = browser->GetTabStripModel();
-  Profile* profile = browser->GetProfile();
+  BrowserWindowInterface* browser =
+      tag_ ? ResolveActiveMemberOrHost(tag_->browser()) : nullptr;
+  TabStripModel* model = browser ? browser->GetTabStripModel() : nullptr;
+  Profile* profile = browser ? browser->GetProfile() : nullptr;
+  if (!browser || !model || !profile) {
+    return false;
+  }
 
   if (method == "setTabMuted") {
     auto muted = params.FindBool("muted");

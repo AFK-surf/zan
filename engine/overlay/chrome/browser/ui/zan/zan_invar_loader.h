@@ -1,0 +1,52 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_
+
+#include "base/memory/raw_ptr_exclusion.h"
+#include "base/no_destructor.h"
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+
+namespace zan {
+
+// Process-wide loader for the native GPU Pion + Invar shell cdylib.
+// Lazily loaded ONLY when `--zan-invar-ui` is enabled, and NEVER unloaded
+// (ObjC classes / Windows FLS slots registered by the cdylib must stay mapped).
+class ZanInvarLoader {
+ public:
+  static ZanInvarLoader* Get();
+
+  ZanInvarLoader(const ZanInvarLoader&) = delete;
+  ZanInvarLoader& operator=(const ZanInvarLoader&) = delete;
+
+  bool EnsureLoaded();
+  bool is_loaded() const { return loaded_; }
+
+  zan_invar_attach_fn attach() const { return attach_; }
+  zan_invar_native_view_fn native_view() const { return native_view_; }
+  zan_invar_push_snapshot_fn push_snapshot() const { return push_snapshot_; }
+  zan_invar_invoke_reply_fn invoke_reply() const { return invoke_reply_; }
+  zan_invar_set_insets_fn set_insets() const { return set_insets_; }
+  zan_invar_detach_fn detach() const { return detach_; }
+  zan_invar_tick_fn tick() const { return tick_; }
+
+ private:
+  friend class base::NoDestructor<ZanInvarLoader>;
+  ZanInvarLoader();
+  ~ZanInvarLoader();
+
+  bool attempted_ = false;
+  bool loaded_ = false;
+  RAW_PTR_EXCLUSION void* lib_handle_ = nullptr;
+
+  zan_invar_init_fn init_ = nullptr;
+  zan_invar_attach_fn attach_ = nullptr;
+  zan_invar_native_view_fn native_view_ = nullptr;
+  zan_invar_push_snapshot_fn push_snapshot_ = nullptr;
+  zan_invar_invoke_reply_fn invoke_reply_ = nullptr;
+  zan_invar_set_insets_fn set_insets_ = nullptr;
+  zan_invar_detach_fn detach_ = nullptr;
+  zan_invar_tick_fn tick_ = nullptr;
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_INVAR_LOADER_H_

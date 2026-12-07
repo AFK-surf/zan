@@ -1,0 +1,151 @@
+// C ABI guest entry points exported into `libzan_invar_shell.dylib`
+// (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
+
+import "host"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+extern "C" fn c_zan_bridge_invoke_json(
+  surface_id : Int,
+  req_id : Int64,
+  method_ptr : Ptr,
+  method_len : Int,
+  params_ptr : Ptr,
+  params_len : Int,
+) -> Unit = "zan_bridge_invoke_json"
+
+extern "C" fn c_zan_bridge_set_drag_rect(
+  surface_id : Int,
+  x : Double,
+  y : Double,
+  w : Double,
+  h : Double,
+) -> Unit = "zan_bridge_set_drag_rect"
+
+let embed_started : signals::Ref[Bool] = signals::ref_new(false)
+let next_req_id : signals::Ref[Int64] = signals::ref_new(1L)
+let stores_by_wid : Map[Int, SidebarStore] = Map::new()
+
+fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
+  let req = next_req_id.v
+  next_req_id.v = req + 1L
+  let m_bytes = method.to_bytes()
+  let p_bytes = params_json.to_bytes()
+  c_zan_bridge_invoke_json(
+    surface_id,
+    req,
+    bytes_data_ptr(m_bytes),
+    m_bytes.length(),
+    bytes_data_ptr(p_bytes),
+    p_bytes.length(),
+  )
+}
+
+fn ensure_embed_started() -> Unit {
+  if embed_started.v {
+    return
+  }
+  embed_started.v = true
+  host::install()
+  ui::embed_start(
+    fn(wid : Int, _kind : String) -> (view::View) -> Unit {
+      let store = match stores_by_wid.get(wid) {
+        Some(existing) => existing
+        None => {
+          let created = SidebarStore::new(
+            wid,
+            fn(method : String, params : String) -> Unit {
+              invoke_host(wid, method, params)
+            },
+            fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
+              c_zan_bridge_set_drag_rect(wid, x, y, w, h)
+            },
+          )
+          stores_by_wid[wid] = created
+          created
+        }
+      }
+      fn(root : view::View) -> Unit {
+        build_sidebar_view(root, store)
+      }
+    },
+    theme=lg::ui_theme,
+  )
+}
+
+pub extern "C" fn zan_pion_init() -> Int {
+  ensure_embed_started()
+  1
+}
+
+pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
+  ensure_embed_started()
+  let kind = cstr_to_str(kind_cstr)
+  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0)
+  if wid <= 0 {
+    return -1
+  }
+  if !stores_by_wid.contains(wid) {
+    stores_by_wid[wid] = SidebarStore::new(
+      wid,
+      fn(method : String, params : String) -> Unit {
+        invoke_host(wid, method, params)
+      },
+      fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
+        c_zan_bridge_set_drag_rect(wid, x, y, w, h)
+      },
+    )
+  }
+  wid
+}
+
+pub extern "C" fn zan_pion_container(surface_id : Int) -> Ptr {
+  ui::embed_container(surface_id)
+}
+
+pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) => {
+      let raw = cstr_to_str(json_cstr)
+      let snap = parse_snapshot_json(raw)
+      ui::in_window(surface_id, fn() -> Unit {
+        store.apply_snapshot(snap)
+      })
+    }
+    None => ()
+  }
+}
+
+pub extern "C" fn zan_pion_invoke_reply(
+  _surface_id : Int,
+  _req_id : Int64,
+  _ok : Int,
+  _json_cstr : Ptr,
+) -> Unit {
+  ()
+}
+
+pub extern "C" fn zan_pion_set_insets(
+  surface_id : Int,
+  top_inset : Int,
+  leading_inset : Int,
+) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) =>
+      ui::in_window(surface_id, fn() -> Unit {
+        store.apply_insets(top_inset, leading_inset)
+      })
+    None => ()
+  }
+}
+
+pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
+  ui::embed_detach(surface_id)
+  stores_by_wid.remove(surface_id)
+}
+
+pub extern "C" fn zan_pion_tick() -> Unit {
+  ui::embed_tick()
+}
