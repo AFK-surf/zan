@@ -1,6 +1,7 @@
 #include "chrome/browser/ui/zan/zan_host_handler.h"
 
 #include <algorithm>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,9 +37,11 @@
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/common/chrome_constants.h"
+#include "chrome/common/pref_names.h"
 #include "components/blocked_content/popup_blocker_tab_helper.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
+#include "components/prefs/pref_service.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/version_info/version_info.h"
@@ -188,7 +191,10 @@ ZanHostHandler::~ZanHostHandler() {
 }
 
 void ZanHostHandler::StopObserving() {
+  Observe(nullptr);
   popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
+  pip_observation_.Reset();
   extensions_.reset();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
@@ -201,8 +207,10 @@ void ZanHostHandler::StopObserving() {
   overlay_request_subscription_ = {};
 }
 
-void ZanHostHandler::UpdatePopupBlockerObservation() {
+void ZanHostHandler::UpdateActiveTabObservers() {
+  Observe(nullptr);
   popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
   if (!observed_model_) {
     return;
   }
@@ -210,11 +218,22 @@ void ZanHostHandler::UpdatePopupBlockerObservation() {
   if (!active_wc) {
     return;
   }
+  Observe(active_wc);
   if (auto* helper =
           blocked_content::PopupBlockerTabHelper::FromWebContents(active_wc);
       helper && helper->manager()) {
     popup_blocker_observation_.Observe(helper->manager());
   }
+  if (auto* banner_mgr =
+          webapps::AppBannerManager::FromWebContents(active_wc)) {
+    app_banner_observation_.Observe(banner_mgr);
+  }
+}
+
+void ZanHostHandler::WebContentsDestroyed() {
+  popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
+  Observe(nullptr);
 }
 
 void ZanHostHandler::BlockedUrlAdded(int32_t id, const GURL& url) {
@@ -224,6 +243,24 @@ void ZanHostHandler::BlockedUrlAdded(int32_t id, const GURL& url) {
 void ZanHostHandler::OnUrlListManagerDestroying(
     blocked_content::UrlListManager* manager) {
   popup_blocker_observation_.Reset();
+}
+
+void ZanHostHandler::OnInstallableWebAppStatusUpdated(
+    webapps::InstallableWebAppCheckResult result,
+    base::optional_ref<const webapps::WebAppBannerData> data) {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnInstall() {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnEnterPictureInPicture() {
+  PushSnapshot();
+}
+
+void ZanHostHandler::OnExitPictureInPicture() {
+  PushSnapshot();
 }
 
 void ZanHostHandler::SubscribeToNativeSurfaces() {
@@ -269,7 +306,10 @@ void ZanHostHandler::OnJavascriptAllowed() {
     observed_model_ = browser->GetTabStripModel();
     if (observed_model_) {
       observed_model_->AddObserver(this);
-      UpdatePopupBlockerObservation();
+      UpdateActiveTabObservers();
+    }
+    if (auto* pip_mgr = PictureInPictureWindowManager::GetInstance()) {
+      pip_observation_.Observe(pip_mgr);
     }
     extensions_ = std::make_unique<ZanExtensionsBridge>(
         browser,
@@ -289,6 +329,9 @@ void ZanHostHandler::OnJavascriptDisallowed() {
 }
 
 void ZanHostHandler::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
+  Observe(nullptr);
+  popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
   if (observed_model_ == tab_strip_model) {
     observed_model_ = nullptr;
   }
@@ -299,8 +342,9 @@ void ZanHostHandler::OnTabStripModelChanged(
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
   if (selection.active_tab_changed() ||
-      change.type() == TabStripModelChange::kReplaced) {
-    UpdatePopupBlockerObservation();
+      change.type() == TabStripModelChange::kReplaced ||
+      change.type() == TabStripModelChange::kRemoved) {
+    UpdateActiveTabObservers();
   }
   PushSnapshot();
   if (extensions_ && selection.active_tab_changed()) {
@@ -406,6 +450,8 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
   win_info.Set("incognito",
                current_profile && current_profile->IsIncognitoProfile());
   win_info.Set("guest", current_profile && current_profile->IsGuestSession());
+  win_info.Set("pwaInstallable", CanInstallPwa(browser));
+  win_info.Set("autoPipMode", GetAutoPipMode(current_profile));
   snap.Set("window", std::move(win_info));
 
   base::DictValue sidebar;
@@ -416,6 +462,11 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
     sidebar.Set("collapsed", false);
     sidebar.Set("width", 240);
   }
+  sidebar.Set("expandOnHover",
+              current_profile && current_profile->GetPrefs()
+                  ? current_profile->GetPrefs()->GetBoolean(
+                        prefs::kVerticalTabsExpandOnHoverEnabled)
+                  : true);
   base::DictValue caption_inset;
   caption_inset.Set("top", tag_ ? tag_->top_caption_inset() : 0);
   caption_inset.Set("left", tag_ ? tag_->leading_caption_inset() : 0);
@@ -567,10 +618,12 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     info.Set("shellDir", GetShellDir().AsUTF8Unsafe());
     base::ListValue caps;
     for (const char* cap :
-         {"tabs", "split", "pin", "navigate", "omnibox", "commands", "sidebar",
-          "reload", "profiles", "extensions", "tabMeta", "shortcuts",
+         {"tabs", "split", "splitControls", "pin", "navigate", "omnibox",
+          "commands", "sidebar", "sidebarControls", "reload", "profiles",
+          "extensions", "tabMeta", "shortcuts", "globalShortcuts",
           "browserData", "downloadControls", "popupBlocker", "navHistory",
-          "nativePages", "pagePrimitives", "windowControls"}) {
+          "nativePages", "pagePrimitives", "windowControls", "tabTearOff",
+          "pwaInstall", "pipControls"}) {
       caps.Append(cap);
     }
     if (tag_->overlay()) {
@@ -758,6 +811,111 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       return;
     }
     tag_->state_controller()->RequestCollapse(*collapsed);
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "setSidebarWidth") {
+    auto width = params.FindInt("width");
+    if (!width || !tag_->state_controller()) {
+      Reject(request_id, "invalid_sidebar_width");
+      return;
+    }
+    const int clamped = std::clamp(*width, 180, 420);
+    tag_->state_controller()->SetUncollapsedWidth(clamped);
+    PushSnapshot();
+    Resolve(request_id, base::Value(clamped));
+    return;
+  }
+
+  if (method == "setSidebarExpandOnHover") {
+    auto enabled = params.FindBool("enabled");
+    if (!enabled || !tag_->state_controller()) {
+      Reject(request_id, "invalid_sidebar_hover");
+      return;
+    }
+    tag_->state_controller()->SetExpandOnHoverEnabled(*enabled);
+    PushSnapshot();
+    Resolve(request_id, base::Value(*enabled));
+    return;
+  }
+
+  if (method == "swapSplitPanes") {
+    int idx = model->active_index();
+    if (auto id = params.FindInt("id")) {
+      if (auto found = FindTabIndexById(*id)) {
+        idx = *found;
+      } else {
+        Reject(request_id, "tab_not_found");
+        return;
+      }
+    }
+    if (idx < 0 || idx >= model->count()) {
+      Reject(request_id, "tab_not_found");
+      return;
+    }
+    auto split = model->GetSplitForTab(idx);
+    if (!split.has_value()) {
+      Reject(request_id, "not_in_split");
+      return;
+    }
+    model->ReverseTabsInSplit(*split);
+    PushSnapshot();
+    Resolve(request_id, base::Value(true));
+    return;
+  }
+
+  if (method == "setSplitRatio") {
+    auto ratio = params.FindDouble("ratio");
+    if (!ratio) {
+      Reject(request_id, "invalid_split_ratio");
+      return;
+    }
+    int idx = model->active_index();
+    if (auto id = params.FindInt("id")) {
+      if (auto found = FindTabIndexById(*id)) {
+        idx = *found;
+      } else {
+        Reject(request_id, "tab_not_found");
+        return;
+      }
+    }
+    if (idx < 0 || idx >= model->count()) {
+      Reject(request_id, "tab_not_found");
+      return;
+    }
+    auto split = model->GetSplitForTab(idx);
+    if (!split.has_value()) {
+      Reject(request_id, "not_in_split");
+      return;
+    }
+    const double clamped = std::clamp(*ratio, 0.2, 0.8);
+    model->UpdateSplitRatio(*split, clamped);
+    Resolve(request_id, base::Value(clamped));
+    return;
+  }
+
+  if (method == "setDisabledGlobalShortcuts") {
+    const base::ListValue* actions = params.FindList("actions");
+    if (!actions) {
+      Reject(request_id, "invalid_shortcuts");
+      return;
+    }
+    static constexpr const char* kAllowed[] = {
+        "command_palette", "focus_location", "new_tab", "search_tabs",
+        "toggle_sidebar"};
+    std::set<std::string> disabled;
+    for (const base::Value& v : *actions) {
+      if (!v.is_string()) continue;
+      const std::string& name = v.GetString();
+      for (const char* allowed : kAllowed) {
+        if (name == allowed) {
+          disabled.insert(name);
+          break;
+        }
+      }
+    }
+    SetDisabledShortcutsForBrowser(browser, std::move(disabled));
     Resolve(request_id, base::Value(true));
     return;
   }
@@ -1414,6 +1572,57 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
     }
     Resolve(request_id,
             base::Value(MoveTabToWindow(browser, *tab_id, *target_id)));
+    return true;
+  }
+
+  if (method == "detachTabToNewWindow") {
+    auto tab_id = params.FindInt("tabId");
+    if (!tab_id) {
+      tab_id = params.FindInt("id");
+    }
+    if (!tab_id) {
+      Reject(request_id, "invalid_detach_args");
+      return true;
+    }
+    Resolve(request_id, base::Value(DetachTabToNewWindow(browser, *tab_id)));
+    return true;
+  }
+
+  if (method == "installPwa") {
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
+    Resolve(request_id, base::Value(InstallPwa(browser)));
+    return true;
+  }
+
+  if (method == "toggleTabPictureInPicture") {
+    content::RenderFrameHost* rfh = web_ui()->GetRenderFrameHost();
+    if (!rfh || !rfh->ConsumeTransientUserActivation()) {
+      Reject(request_id, "user_gesture_required");
+      return true;
+    }
+    content::WebContents* wc = ResolveTargetWebContents(params);
+    if (!wc) {
+      Reject(request_id, "tab_not_found");
+      return true;
+    }
+    bool ok = ToggleTabPictureInPicture(wc);
+    PushSnapshot();
+    Resolve(request_id, base::Value(ok));
+    return true;
+  }
+
+  if (method == "setAutoPipMode") {
+    const std::string* mode = params.FindString("mode");
+    if (!mode || !SetAutoPipMode(profile, *mode)) {
+      Reject(request_id, "invalid_auto_pip_mode");
+      return true;
+    }
+    PushSnapshot();
+    Resolve(request_id, base::Value(true));
     return true;
   }
 

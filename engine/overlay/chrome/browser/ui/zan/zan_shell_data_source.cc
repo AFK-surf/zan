@@ -79,6 +79,11 @@ constexpr char kHostApiJs[] = R"JS(
     navigate: (url, id) => invoke('navigate', id === undefined ? { url } : { url, id }),
     executeCommand: (command) => invoke('executeCommand', { command }),
     setSidebarCollapsed: (collapsed) => invoke('setSidebarCollapsed', { collapsed }),
+    setSidebarWidth: (width) => invoke('setSidebarWidth', { width }),
+    setSidebarExpandOnHover: (enabled) => invoke('setSidebarExpandOnHover', { enabled }),
+    swapSplitPanes: (id) => invoke('swapSplitPanes', id === undefined ? {} : { id }),
+    setSplitRatio: (ratio, id) => invoke('setSplitRatio', id === undefined ? { ratio } : { ratio, id }),
+    setDisabledGlobalShortcuts: (actions) => invoke('setDisabledGlobalShortcuts', { actions }),
     reloadShell: () => invoke('reloadShell'),
     openOverlay: (req) => invoke('openOverlay', req || {}),
     closeOverlay: () => invoke('closeOverlay'),
@@ -127,6 +132,10 @@ constexpr char kHostApiJs[] = R"JS(
     newWindow: (profileId = '') => invoke('newWindow', { profileId }),
     listWindows: () => invoke('listWindows'),
     moveTabToWindow: (tabId, targetWindowId) => invoke('moveTabToWindow', { tabId, targetWindowId }),
+    detachTabToNewWindow: (tabId) => invoke('detachTabToNewWindow', { tabId }),
+    installPwa: () => invoke('installPwa'),
+    toggleTabPictureInPicture: (tabId) => invoke('toggleTabPictureInPicture', tabId === undefined ? {} : { tabId }),
+    setAutoPipMode: (mode) => invoke('setAutoPipMode', { mode }),
   });
 })();
 )JS";

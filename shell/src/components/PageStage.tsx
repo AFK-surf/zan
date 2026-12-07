@@ -185,6 +185,7 @@ export function PageStage({ shell }: { shell: ZanShellStore }) {
                     favoriteId: "",
                     playingAudio: false,
                     muted: false,
+                    inPip: false,
                     unloaded: false,
                     readerMode: false,
                   }}

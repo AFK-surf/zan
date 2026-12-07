@@ -1,5 +1,6 @@
 import type {
   ZanAllowedCommand,
+  ZanAutoPipMode,
   ZanBlockedPopup,
   ZanCmdKIntent,
   ZanCmdKScope,
@@ -21,6 +22,7 @@ import type {
 
 export type {
   ZanAllowedCommand,
+  ZanAutoPipMode,
   ZanBlockedPopup,
   ZanCmdKIntent,
   ZanCmdKScope,
@@ -40,9 +42,9 @@ export type {
   ZanWindowInfo,
 };
 
-import type { ZanShortcutBinding, ZanShortcutId, ZanShortcutMap } from "./shortcuts";
+import type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap } from "./shortcuts";
 
-export type { ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
+export type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
 
 export type SpaceThemeMode = "auto" | "light" | "dark";
 
@@ -102,6 +104,7 @@ export interface ShellTab extends ZanTab {
   favoriteId: string;
   playingAudio: boolean;
   muted: boolean;
+  inPip: boolean;
   unloaded: boolean;
   readerMode: boolean;
 }
@@ -172,6 +175,7 @@ export interface MiniPlayerState {
   url: string;
   playing: boolean;
   muted: boolean;
+  inPip: boolean;
   progress: number;
 }
 
@@ -244,4 +248,5 @@ export interface PersistedShellData {
   sidebarWidth: number;
   pageZoomByHost: Record<string, number>;
   shortcuts?: Partial<ZanShortcutMap>;
+  disabledGlobalShortcuts?: ZanGlobalShortcutId[];
 }

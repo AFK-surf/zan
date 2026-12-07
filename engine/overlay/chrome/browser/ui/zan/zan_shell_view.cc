@@ -140,6 +140,7 @@ content::KeyboardEventProcessingResult ZanShellView::PreHandleKeyboardEvent(
     content::WebContents* source,
     const input::NativeWebKeyboardEvent& event) {
   if (IsShellEnabled() && IsCommandPaletteShortcut(event) &&
+      !IsBrowserShortcutDisabled(browser_, "command_palette") &&
       ShowCommandOverlay("command", "all")) {
     return content::KeyboardEventProcessingResult::HANDLED;
   }

@@ -32,9 +32,18 @@ interface PointerDragState {
   originWidth: number;
   active: boolean;
   returning: boolean;
+  tearOff?: boolean;
 }
 
 const TAB_DRAG_SLOP = 4;
+const TAB_TEAR_OFF_MARGIN = 56;
+const SPACE_SWIPE_IDLE_MS = 160;
+
+function parseTabUnreadTitle(raw: string): { displayTitle: string; unreadCount: string | null } {
+  const m = raw.match(/^\((\d{1,3}\+?)\)\s+(.+)$/);
+  if (!m) return { displayTitle: raw, unreadCount: null };
+  return { displayTitle: m[2], unreadCount: m[1] };
+}
 
 export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: SidebarProps) {
   const [addressHovered, setAddressHovered] = useState(false);
@@ -55,6 +64,8 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   const pointerDownRef = useRef<boolean>(false);
   const navHoldTimerRef = useRef<number | null>(null);
   const suppressNavClickRef = useRef<boolean>(false);
+  const spaceSwipeLockedRef = useRef<boolean>(false);
+  const lastHorizontalWheelTsRef = useRef<number>(0);
 
   const clearNavHoldTimer = useCallback(() => {
     if (navHoldTimerRef.current !== null) {
@@ -321,14 +332,21 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           document.body.style.cursor = "grabbing";
         }
       }
-      const next: PointerDragState = { ...cur, curX: e.clientX, curY: e.clientY, active };
+      const sbRect = sidebarRef.current?.getBoundingClientRect();
+      const canTearOff =
+        shell.hasTabTearOffHost &&
+        (shell.snapshot?.tabs.length ?? 0) > 1 &&
+        Boolean(
+          sbRect && (e.clientX > sbRect.right + TAB_TEAR_OFF_MARGIN || e.clientX < sbRect.left - TAB_TEAR_OFF_MARGIN),
+        );
+      const next: PointerDragState = { ...cur, curX: e.clientX, curY: e.clientY, active, tearOff: active && canTearOff };
       dragRef.current = next;
       if (active) {
         setDrag(next);
-        const target = computeDropTarget(e.clientX, e.clientY, cur.tab.id);
+        const target = canTearOff ? null : computeDropTarget(e.clientX, e.clientY, cur.tab.id);
         dropRef.current = target;
         setDropTarget(target);
-        if (autoScrollRafRef.current === null && scrollAreaRef.current) {
+        if (!canTearOff && autoScrollRafRef.current === null && scrollAreaRef.current) {
           const r = scrollAreaRef.current.getBoundingClientRect();
           if (e.clientY < r.top + 28 || e.clientY > r.bottom - 28) {
             autoScrollRafRef.current = window.requestAnimationFrame(stepAutoScroll);
@@ -355,7 +373,13 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         return;
       }
       const target = dropRef.current;
-      if (target) {
+      if (cur.tearOff) {
+        dragRef.current = null;
+        dropRef.current = null;
+        setDrag(null);
+        setDropTarget(null);
+        void shell.detachTabToNewWindow(cur.tab.id);
+      } else if (target) {
         dragRef.current = null;
         dropRef.current = null;
         setDrag(null);
@@ -425,6 +449,27 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       className="zan-sidebar"
       style={{ width: sidebarOnly ? undefined : shell.data.sidebarWidth }}
       aria-label="Sidebar"
+      onWheel={(e) => {
+        if (shell.sidebarMode !== "tabs" || shell.data.spaces.length < 2) return;
+        const absX = Math.abs(e.deltaX);
+        const absY = Math.abs(e.deltaY);
+        if (absX < 8 || absX <= absY * 1.5) return;
+        // Compare native event timestamps (immune to main-thread re-render jank):
+        // unlock only after a genuine pause > SPACE_SWIPE_IDLE_MS between horizontal events.
+        const ts = e.timeStamp;
+        if (lastHorizontalWheelTsRef.current === 0 || ts - lastHorizontalWheelTsRef.current > SPACE_SWIPE_IDLE_MS) {
+          spaceSwipeLockedRef.current = false;
+        }
+        lastHorizontalWheelTsRef.current = ts;
+        if (spaceSwipeLockedRef.current || absX < 32) return;
+        const curIdx = shell.data.spaces.findIndex((s) => s.id === activeSpaceId);
+        if (curIdx < 0) return;
+        const nextIdx = e.deltaX > 0 ? curIdx + 1 : curIdx - 1;
+        if (nextIdx >= 0 && nextIdx < shell.data.spaces.length) {
+          spaceSwipeLockedRef.current = true;
+          shell.selectSpace(shell.data.spaces[nextIdx].id);
+        }
+      }}
     >
       {/* 1. Top Navigation Row (40pt) */}
       <div className="zan-top-row">
@@ -657,6 +702,21 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                 <span className="zan-address-zoom-pill">{shell.activeZoom}%</span>
               )}
             </button>
+
+            {shell.pwaInstallable && (
+              <button
+                type="button"
+                className="zan-address-pwa-pill"
+                title="Install app (PWA)"
+                aria-label="Install app"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void shell.installPwa();
+                }}
+              >
+                <ShellIcon name="download" size={11} />
+              </button>
+            )}
 
             {shell.hasPopupBlockerHost && (activeTab?.blockedPopupCount ?? 0) > 0 && (
               <button
@@ -992,6 +1052,20 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
                       <ShellIcon name={shell.miniPlayer.muted ? "volume-mute" : "volume"} size={14} />
                     </span>
                   </button>
+                  {shell.hasPipControlsHost && (
+                    <button
+                      type="button"
+                      className={`zan-capsule-btn${shell.miniPlayer.inPip ? " is-active" : ""}`}
+                      title={shell.miniPlayer.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}
+                      aria-label={shell.miniPlayer.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}
+                      aria-pressed={shell.miniPlayer.inPip}
+                      onClick={() => void shell.toggleTabPictureInPicture(shell.miniPlayer.tabId)}
+                    >
+                      <span className="zan-capsule-btn-face">
+                        <ShellIcon name="pip" size={14} />
+                      </span>
+                    </button>
+                  )}
                 </div>
                 <div className="zan-mini-player-track">
                   <div className="zan-mini-player-fill" style={{ width: `${Math.round(shell.miniPlayer.progress * 100)}%` }} />
@@ -1094,7 +1168,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
       {/* Lifted 1:1 Pointer Drag Ghost Card (outside scroll clip) */}
       {drag && drag.active && (
         <div
-          className={`zan-tab-drag-ghost${drag.returning ? " is-returning" : ""}`}
+          className={`zan-tab-drag-ghost${drag.returning ? " is-returning" : ""}${drag.tearOff ? " is-tear-off" : ""}`}
           style={{
             left: drag.originLeft,
             top: drag.originTop,
@@ -1106,6 +1180,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
           <span className="zan-row-title-wrap">
             <span className="zan-row-title">{drag.tab.title || shellUrlParts(drag.tab.url).host || "New Tab"}</span>
           </span>
+          {drag.tearOff && <span className="zan-tearoff-badge">New window</span>}
         </div>
       )}
     </aside>
@@ -1146,7 +1221,8 @@ function TabRow({
   onLeave,
 }: TabRowProps) {
   const [hovered, setHovered] = useState(false);
-  const title = tab.title || shellUrlParts(tab.url).host || "New Tab";
+  const rawTitle = tab.title || shellUrlParts(tab.url).host || "New Tab";
+  const { displayTitle: title, unreadCount } = parseTabUnreadTitle(rawTitle);
 
   const slotClass = [
     "zan-tab-slot",
@@ -1232,6 +1308,12 @@ function TabRow({
           <span className="zan-row-title-wrap">
             <span className="zan-row-title">{title}</span>
           </span>
+
+          {unreadCount && !hovered && !isHeld && (
+            <span className="zan-tab-unread-badge" aria-label={`${unreadCount} unread`}>
+              {unreadCount}
+            </span>
+          )}
 
           {(tab.playingAudio || tab.muted) && !isHeld && (
             <button

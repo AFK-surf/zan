@@ -29,6 +29,12 @@ base::ListValue ListWindows(BrowserWindowInterface* current);
 bool MoveTabToWindow(BrowserWindowInterface* source,
                      int tab_id,
                      const std::string& target_window_id);
+std::string DetachTabToNewWindow(BrowserWindowInterface* source, int tab_id);
+bool CanInstallPwa(BrowserWindowInterface* browser);
+bool InstallPwa(BrowserWindowInterface* browser);
+bool ToggleTabPictureInPicture(content::WebContents* wc);
+std::string GetAutoPipMode(Profile* profile);
+bool SetAutoPipMode(Profile* profile, const std::string& mode);
 
 }  // namespace zan
 

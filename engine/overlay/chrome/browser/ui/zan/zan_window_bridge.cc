@@ -13,7 +13,10 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
@@ -33,8 +36,14 @@
 #include "chrome/browser/ui/views/page_info/page_info_bubble_view.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_types.h"
 #include "components/security_state/core/security_state.h"
 #include "components/tabs/public/tab_interface.h"
+#include "components/webapps/browser/banners/app_banner_manager.h"
+#include "components/webapps/browser/banners/installable_web_app_check_result.h"
+#include "content/public/browser/media_session.h"
 #include "content/public/browser/web_contents.h"
 #include "net/cert/x509_certificate.h"
 #include "third_party/skia/include/core/SkColor.h"
@@ -438,6 +447,148 @@ bool MoveTabToWindow(BrowserWindowInterface* source,
     target->GetWindow()->Show();
     target->GetWindow()->Activate();
   }
+  return true;
+}
+
+std::string DetachTabToNewWindow(BrowserWindowInterface* source, int tab_id) {
+  if (!source || !source->GetProfile() || !source->GetTabStripModel()) {
+    return std::string();
+  }
+  TabStripModel* src_model = source->GetTabStripModel();
+  if (src_model->count() <= 1) {
+    return std::string();
+  }
+  int src_index = -1;
+  for (int i = 0; i < src_model->count(); ++i) {
+    if (tabs::TabInterface* tab = src_model->GetTabAtIndex(i)) {
+      if (static_cast<int>(tab->GetHandle().raw_value()) == tab_id) {
+        src_index = i;
+        break;
+      }
+    }
+  }
+  if (src_index < 0) {
+    return std::string();
+  }
+
+  std::vector<int> indices_to_move;
+  if (auto split = src_model->GetSplitForTab(src_index); split.has_value()) {
+    for (int i = 0; i < src_model->count(); ++i) {
+      if (src_model->GetSplitForTab(i) == split) {
+        indices_to_move.push_back(i);
+      }
+    }
+  } else {
+    indices_to_move.push_back(src_index);
+  }
+  if (indices_to_move.empty() ||
+      static_cast<int>(indices_to_move.size()) >= src_model->count() ||
+      !chrome::CanMoveTabsToNewWindow(source, indices_to_move)) {
+    return std::string();
+  }
+
+  BrowserWindowCreateParams params(source->GetProfile(),
+                                   /*from_user_gesture=*/true);
+  BrowserWindowInterface* target = CreateBrowserWindow(std::move(params));
+  if (!target || !target->GetTabStripModel()) {
+    return std::string();
+  }
+  chrome::MoveTabsToExistingWindow(source, target, indices_to_move);
+  if (target->GetWindow()) {
+    target->GetWindow()->Show();
+    target->GetWindow()->Activate();
+  }
+  return base::NumberToString(target->GetSessionID().id());
+}
+
+bool CanInstallPwa(BrowserWindowInterface* browser) {
+  if (!browser || !browser->GetTabStripModel() ||
+      !chrome::IsCommandEnabled(browser, IDC_INSTALL_PWA)) {
+    return false;
+  }
+  content::WebContents* wc =
+      browser->GetTabStripModel()->GetActiveWebContents();
+  if (!wc) {
+    return false;
+  }
+  auto* manager = webapps::AppBannerManager::FromWebContents(wc);
+  if (!manager) {
+    return false;
+  }
+  return manager->GetInstallableWebAppCheckResult() ==
+         webapps::InstallableWebAppCheckResult::kYes_Promotable;
+}
+
+bool InstallPwa(BrowserWindowInterface* browser) {
+  if (!CanInstallPwa(browser)) {
+    return false;
+  }
+  ScopedBypassShortcutIntercept bypass;
+  chrome::ExecuteCommand(browser, IDC_INSTALL_PWA);
+  return true;
+}
+
+bool ToggleTabPictureInPicture(content::WebContents* wc) {
+  if (!wc) {
+    return false;
+  }
+  if (wc->HasPictureInPictureVideo() || wc->HasPictureInPictureDocument()) {
+    if (content::MediaSession* ms = content::MediaSession::GetIfExists(wc)) {
+      ms->ExitPictureInPicture();
+    } else if (auto* manager = PictureInPictureWindowManager::GetInstance()) {
+      manager->ExitPictureInPictureSoon();
+    }
+    return true;
+  }
+  content::MediaSession* ms = content::MediaSession::Get(wc);
+  if (!ms) {
+    return false;
+  }
+  ms->EnterPictureInPicture();
+  return true;
+}
+
+std::string GetAutoPipMode(Profile* profile) {
+  if (!profile) {
+    return "ask";
+  }
+  HostContentSettingsMap* map =
+      HostContentSettingsMapFactory::GetForProfile(profile);
+  if (!map) {
+    return "ask";
+  }
+  switch (map->GetDefaultContentSetting(
+      ContentSettingsType::AUTO_PICTURE_IN_PICTURE)) {
+    case CONTENT_SETTING_ALLOW:
+      return "allow";
+    case CONTENT_SETTING_BLOCK:
+      return "block";
+    default:
+      return "ask";
+  }
+}
+
+bool SetAutoPipMode(Profile* profile, const std::string& mode) {
+  if (!profile) {
+    return false;
+  }
+  ContentSetting setting = CONTENT_SETTING_DEFAULT;
+  if (mode == "allow") {
+    setting = CONTENT_SETTING_ALLOW;
+  } else if (mode == "block") {
+    setting = CONTENT_SETTING_BLOCK;
+  } else if (mode == "ask") {
+    setting = CONTENT_SETTING_ASK;
+  } else {
+    return false;
+  }
+  HostContentSettingsMap* map =
+      HostContentSettingsMapFactory::GetForProfile(profile);
+  if (!map) {
+    return false;
+  }
+  map->SetDefaultContentSetting(ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
+                                setting);
   return true;
 }
 

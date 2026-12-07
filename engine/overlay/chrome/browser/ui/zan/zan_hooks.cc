@@ -32,6 +32,14 @@ std::map<const BrowserWindowInterface*, RegisteredShortcut>& ShortcutHandlerMap(
   return *map;
 }
 
+std::map<const BrowserWindowInterface*, std::set<std::string>>&
+DisabledShortcutsMap() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, std::set<std::string>>>
+      map;
+  return *map;
+}
+
 const char* MapCommandIdToAction(int command_id) {
   switch (command_id) {
     case IDC_FOCUS_LOCATION:
@@ -86,6 +94,28 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
     return;
   }
   ToolbarHiddenMap().erase(browser);
+  DisabledShortcutsMap().erase(browser);
+}
+
+void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
+                                    std::set<std::string> disabled_actions) {
+  if (!browser) {
+    return;
+  }
+  if (disabled_actions.empty()) {
+    DisabledShortcutsMap().erase(browser);
+  } else {
+    DisabledShortcutsMap()[browser] = std::move(disabled_actions);
+  }
+}
+
+bool IsBrowserShortcutDisabled(const BrowserWindowInterface* browser,
+                               const std::string& action) {
+  if (!browser || action.empty()) {
+    return false;
+  }
+  auto it = DisabledShortcutsMap().find(browser);
+  return it != DisabledShortcutsMap().end() && it->second.contains(action);
 }
 
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
@@ -115,7 +145,7 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
     return false;
   }
   const char* action = MapCommandIdToAction(command_id);
-  if (!action) {
+  if (!action || IsBrowserShortcutDisabled(browser, action)) {
     return false;
   }
   auto it = ShortcutHandlerMap().find(browser);

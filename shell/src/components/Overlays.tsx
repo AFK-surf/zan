@@ -194,7 +194,13 @@ export function ShellOverlays({
                 {shell.hasWindowControlsHost && (
                   <button type="button" className="zan-menu-item" onClick={() => void shell.openPageInfo()}>
                     <ShellIcon name="lock" size={15} />
-                    <span className="zan-menu-item-label">Site permissions…</span>
+                    <span className="zan-menu-item-label">Cookies, site data & permissions…</span>
+                  </button>
+                )}
+                {shell.pwaInstallable && (
+                  <button type="button" className="zan-menu-item" onClick={() => void shell.installPwa()}>
+                    <ShellIcon name="download" size={15} />
+                    <span className="zan-menu-item-label">Install app (PWA)…</span>
                   </button>
                 )}
                 <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.copyCleanUrl(); }}>
@@ -455,10 +461,28 @@ export function ShellOverlays({
                           </button>
                         </>
                       )}
+                      {shell.hasPipControlsHost && (tab.playingAudio || tab.inPip) && (
+                        <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.toggleTabPictureInPicture(tab.id); }}>
+                          <ShellIcon name="pip" size={15} />
+                          <span className="zan-menu-item-label">{tab.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}</span>
+                        </button>
+                      )}
                       {shell.hasWindowControlsHost && isPeekableUrl(tab.url) && (
                         <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.openLittleArc(tab.url); }}>
                           <ShellIcon name="external-link" size={15} />
                           <span className="zan-menu-item-label">Open in Little Arc</span>
+                        </button>
+                      )}
+                      {shell.hasSplitControlsHost && tab.splitId && (
+                        <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.swapSplitPanes(tab.id); }}>
+                          <ShellIcon name="arrow-right" size={15} />
+                          <span className="zan-menu-item-label">Swap Split Panes</span>
+                        </button>
+                      )}
+                      {shell.hasTabTearOffHost && shell.tabs.length > (tab.splitId ? 2 : 1) && (
+                        <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.detachTabToNewWindow(tab.id); }}>
+                          <ShellIcon name="external-link" size={15} />
+                          <span className="zan-menu-item-label">Move to New Window</span>
                         </button>
                       )}
                       {shell.hasWindowControlsHost && shell.otherWindows.slice(0, 3).map((win) => (

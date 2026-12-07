@@ -301,20 +301,42 @@ export function SettingsModal({
                   );
                 })}
 
-                <div className="zan-settings-section-label">Global shortcuts (managed by Chromium)</div>
-                {ZAN_GLOBAL_SHORTCUT_CATALOG.map((item) => (
-                  <div key={item.id} className="zan-settings-row is-readonly">
-                    <div className="zan-settings-row-info">
-                      <span className="zan-settings-row-title">{item.label}</span>
-                      <span className="zan-settings-row-desc">{item.description}</span>
+                <div className="zan-settings-section-label">Global shortcuts (Chromium-wide)</div>
+                {ZAN_GLOBAL_SHORTCUT_CATALOG.map((item) => {
+                  const isDisabled = shell.disabledGlobalShortcuts.includes(item.id);
+                  return (
+                    <div key={item.id} className={`zan-settings-row${shell.hasGlobalShortcutsHost ? "" : " is-readonly"}`}>
+                      <div className="zan-settings-row-info">
+                        <span className="zan-settings-row-title">{item.label}</span>
+                        <span className="zan-settings-row-desc">{item.description}</span>
+                      </div>
+                      <div className="zan-settings-row-actions">
+                        <span className="zan-shortcut-fixed-badge" title="Global browser accelerator">
+                          {formatShortcutBinding(item.binding, isMac)}
+                        </span>
+                        {shell.hasGlobalShortcutsHost && (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={!isDisabled}
+                            aria-label={`Enable Zan override for ${item.label}`}
+                            className={`zan-switch${!isDisabled ? " is-on" : ""}`}
+                            onClick={() => {
+                              shell.setGlobalShortcutEnabled(item.id, isDisabled);
+                              setNotice(
+                                isDisabled
+                                  ? `Enabled Zan ${item.label} (${formatShortcutBinding(item.binding, isMac)}).`
+                                  : `Yielded ${formatShortcutBinding(item.binding, isMac)} to native Chromium / webpages.`,
+                              );
+                            }}
+                          >
+                            <span className="zan-switch-knob" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="zan-settings-row-actions">
-                      <span className="zan-shortcut-fixed-badge" title="Handled globally by Chromium">
-                        {formatShortcutBinding(item.binding, isMac)}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               <div className="zan-settings-footer">
@@ -367,6 +389,76 @@ export function SettingsModal({
                   ))}
                 </div>
               </div>
+
+              {shell.hasSidebarControlsHost && (
+                <>
+                  <div className="zan-settings-row">
+                    <div className="zan-settings-row-info">
+                      <span className="zan-settings-row-title">Expand sidebar on hover</span>
+                      <span className="zan-settings-row-desc">Reveal collapsed sidebar on left-edge hover</span>
+                    </div>
+                    <div className="zan-settings-row-actions">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={shell.sidebarExpandOnHover}
+                        aria-label="Expand sidebar on hover"
+                        className={`zan-switch${shell.sidebarExpandOnHover ? " is-on" : ""}`}
+                        onClick={() => void shell.setSidebarExpandOnHover(!shell.sidebarExpandOnHover)}
+                      >
+                        <span className="zan-switch-knob" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="zan-settings-row">
+                    <div className="zan-settings-row-info">
+                      <span className="zan-settings-row-title">Sidebar width</span>
+                      <span className="zan-settings-row-desc">Drag right edge or pick a preset</span>
+                    </div>
+                    <div className="zan-settings-row-actions">
+                      {[220, 240, 280, 320].map((w) => (
+                        <button
+                          key={w}
+                          type="button"
+                          className={`zan-settings-chip-btn${Math.abs((shell.snapshot?.sidebar.width ?? shell.data.sidebarWidth) - w) < 10 ? " is-selected" : ""}`}
+                          onClick={() => void shell.setSidebarWidth(w)}
+                        >
+                          {w}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {shell.hasPipControlsHost && (
+                <div className="zan-settings-row">
+                  <div className="zan-settings-row-info">
+                    <span className="zan-settings-row-title">Auto Picture-in-Picture</span>
+                    <span className="zan-settings-row-desc">Pop out playing videos when switching tabs</span>
+                  </div>
+                  <div className="zan-settings-row-actions">
+                    {(
+                      [
+                        { value: "ask", label: "Ask" },
+                        { value: "allow", label: "Always" },
+                        { value: "block", label: "Off" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={shell.autoPipMode === opt.value}
+                        className={`zan-settings-chip-btn${shell.autoPipMode === opt.value ? " is-selected" : ""}`}
+                        onClick={() => void shell.setAutoPipMode(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {shell.hasWindowControlsHost && (
                 <div className="zan-settings-row">
