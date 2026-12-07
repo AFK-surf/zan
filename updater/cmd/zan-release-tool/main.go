@@ -15,13 +15,14 @@ import (
 
 	"github.com/AFK-surf/zan/updater/internal/client"
 	"github.com/AFK-surf/zan/updater/internal/delta"
+	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/tree"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: zan-release-tool <keygen|shell-pack|tree-hash|delta|apply-delta|build-manifest> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: zan-release-tool <keygen|shell-pack|tree-hash|delta|apply-delta|extract-archive|verify-envelope|build-manifest> [flags]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
@@ -40,6 +41,8 @@ func main() {
 		err = cmdApplyDelta(args)
 	case "extract-archive":
 		err = cmdExtractArchive(args)
+	case "verify-envelope":
+		err = cmdVerifyEnvelope(args)
 	case "build-manifest":
 		err = cmdBuildManifest(args)
 	default:
@@ -185,6 +188,33 @@ func cmdExtractArchive(args []string) error {
 	return fmt.Errorf("unsupported archive format: %s", *archivePath)
 }
 
+func cmdVerifyEnvelope(args []string) error {
+	fs := flag.NewFlagSet("verify-envelope", flag.ExitOnError)
+	inPath := fs.String("in", "", "Path to signed envelope JSON (latest.json or manifest.json)")
+	allowExpired := fs.Bool("allow-expired", false, "Allow expired manifest (for TTL renewal verification only)")
+	_ = fs.Parse(args)
+	if *inPath == "" {
+		return errors.New("--in is required")
+	}
+	raw, err := os.ReadFile(*inPath)
+	if err != nil {
+		return err
+	}
+	pinned, err := keys.DefaultKeys()
+	if err != nil {
+		return err
+	}
+	vr, err := manifest.VerifyEnvelopeWithOptions(raw, pinned, manifest.Watermark{}, time.Now().UTC(), manifest.VerifyOptions{
+		AllowExpired: *allowExpired,
+	})
+	if err != nil {
+		return err
+	}
+	// Output the cryptographically verified raw manifest JSON to stdout.
+	fmt.Println(string(vr.RawBytes))
+	return nil
+}
+
 func cmdBuildManifest(args []string) error {
 	fs := flag.NewFlagSet("build-manifest", flag.ExitOnError)
 	inManifest := fs.String("in", "", "Input unsigned Manifest JSON path")
@@ -208,15 +238,18 @@ func cmdBuildManifest(args []string) error {
 	if err := json.Unmarshal(rawIn, &m); err != nil {
 		return err
 	}
+	// Preserve explicit rolloutPercent: 0 (P2); only default to 100 when omitted from JSON.
+	var rawMap map[string]json.RawMessage
+	_ = json.Unmarshal(rawIn, &rawMap)
+	if _, hasRollout := rawMap["rolloutPercent"]; !hasRollout {
+		m.RolloutPercent = 100
+	}
 	now := time.Now().UTC()
 	if m.SchemaVersion == 0 {
 		m.SchemaVersion = manifest.SchemaVersion
 	}
 	if m.Channel == "" {
 		m.Channel = manifest.ChannelStable
-	}
-	if m.RolloutPercent == 0 {
-		m.RolloutPercent = 100
 	}
 	if m.PublishedAt == "" {
 		m.PublishedAt = now.Format(time.RFC3339)

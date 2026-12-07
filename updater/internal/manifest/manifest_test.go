@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -168,6 +169,22 @@ func TestVerifyEnvelope_AntiFreezeAndRollback(t *testing.T) {
 	_, longBytes, _ := BuildEnvelope(mLongTTL, map[string]ed25519.PrivateKey{"zan-rel-1": relPriv})
 	if _, err := VerifyEnvelope(longBytes, pinned, Watermark{}, now); !errors.Is(err, ErrInvalidManifest) {
 		t.Fatalf("expected >60d TTL to fail, got %v", err)
+	}
+
+	// Renewal verification: AllowExpired accepts a validly signed expired manifest,
+	// but MUST reject a tampered latest.json payload (prevents R2 signing oracle).
+	if _, err := VerifyEnvelopeWithOptions(expBytes, pinned, Watermark{}, now, VerifyOptions{AllowExpired: true}); err != nil {
+		t.Fatalf("expected AllowExpired on validly signed expired manifest to succeed, got %v", err)
+	}
+	tamperedManifest := sampleManifest("0.3.1", now.Add(-15*24*time.Hour), now.Add(-time.Minute))
+	tamperedManifest.Shell.SHA256 = strings.Repeat("f", 64)
+	tamperedRaw, _ := json.Marshal(tamperedManifest)
+	var origEnv Envelope
+	_ = json.Unmarshal(expBytes, &origEnv)
+	origEnv.Signed = base64.StdEncoding.EncodeToString(tamperedRaw)
+	tamperedEnvBytes, _ := json.Marshal(origEnv)
+	if _, err := VerifyEnvelopeWithOptions(tamperedEnvBytes, pinned, Watermark{}, now, VerifyOptions{AllowExpired: true}); !errors.Is(err, ErrUntrustedManifest) {
+		t.Fatalf("expected tampered latest.json to fail renewal verification with ErrUntrustedManifest, got %v", err)
 	}
 }
 

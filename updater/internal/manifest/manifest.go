@@ -153,9 +153,21 @@ func BuildEnvelope(m *Manifest, signers map[string]ed25519.PrivateKey) (*Envelop
 	return env, append(out, '\n'), nil
 }
 
+// VerifyOptions controls optional checks during envelope verification.
+type VerifyOptions struct {
+	// AllowExpired skips the expiresAt check (used ONLY by offline/CI manifest TTL renewal
+	// to verify the existing signed manifest before re-signing a fresh TTL).
+	AllowExpired bool
+}
+
 // VerifyEnvelope validates envelope signatures, two-tier revocation rules, schema,
 // expiration (anti-freeze), and monotonic watermark (anti-metadata-rollback).
 func VerifyEnvelope(rawEnvelope []byte, pinned []keys.PinnedKey, wm Watermark, now time.Time) (*VerifyResult, error) {
+	return VerifyEnvelopeWithOptions(rawEnvelope, pinned, wm, now, VerifyOptions{})
+}
+
+// VerifyEnvelopeWithOptions performs full cryptographic, schema, revocation, and watermark checks.
+func VerifyEnvelopeWithOptions(rawEnvelope []byte, pinned []keys.PinnedKey, wm Watermark, now time.Time, opts VerifyOptions) (*VerifyResult, error) {
 	var env Envelope
 	if err := json.Unmarshal(rawEnvelope, &env); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
@@ -247,7 +259,7 @@ func VerifyEnvelope(rawEnvelope []byte, pinned []keys.PinnedKey, wm Watermark, n
 	if pubAt.After(now.Add(10 * time.Minute)) {
 		return nil, fmt.Errorf("%w: publishedAt is in the future", ErrInvalidManifest)
 	}
-	if now.After(expAt) {
+	if !opts.AllowExpired && now.After(expAt) {
 		return nil, fmt.Errorf("%w: expired at %s", ErrManifestExpired, expAt.Format(time.RFC3339))
 	}
 

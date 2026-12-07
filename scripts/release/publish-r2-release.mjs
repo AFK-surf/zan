@@ -88,9 +88,17 @@ function sha256AndSize(filePath) {
   return { sha256: h.digest("hex"), size };
 }
 
-function decodeEnvelopeManifest(env) {
-  if (!env || typeof env.signed !== "string") return null;
-  return JSON.parse(Buffer.from(env.signed, "base64").toString("utf8"));
+function verifyEnvelopeWithTool(toolBin, envPath, { allowExpired = false } = {}) {
+  const verifyArgs = ["verify-envelope", "--in", envPath];
+  if (allowExpired) verifyArgs.push("--allow-expired");
+  return JSON.parse(runCapture(toolBin, verifyArgs));
+}
+
+function stripTimestamps(manifestObj) {
+  const clone = structuredClone(manifestObj);
+  delete clone.publishedAt;
+  delete clone.expiresAt;
+  return JSON.stringify(clone);
 }
 
 async function fetchJsonOptional(url) {
@@ -170,15 +178,38 @@ try {
   console.log("Building zan-release-tool ...");
   run("go", ["build", "-trimpath", "-o", toolBin, "./cmd/zan-release-tool"], { cwd: updaterDir });
 
-  // P1-2: Renewal mode — refreshes publishedAt/expiresAt on live latest.json ONLY (never touches immutable releases/*).
+  // P1-2 + Review P1: Renewal mode — cryptographically verifies live latest.json AND cross-checks
+  // against immutable releases/<ver>/manifest.json BEFORE re-signing a fresh TTL (prevents R2 signing oracle).
   if (renewLatestOnly) {
     const liveEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/latest.json`);
-    const liveManifest = decodeEnvelopeManifest(liveEnv);
-    if (!liveManifest || !liveManifest.version) {
+    if (!liveEnv) {
       throw new Error(`Could not fetch live latest.json from ${PUBLIC_BASE_URL}/latest.json`);
     }
     const prevEnvPath = path.join(workDir, "prev-latest.json");
     fs.writeFileSync(prevEnvPath, JSON.stringify(liveEnv));
+
+    // 1. Verify Ed25519 signature against pinned keys (allows expired TTL only, rejects any tamper).
+    const liveManifest = verifyEnvelopeWithTool(toolBin, prevEnvPath, { allowExpired: true });
+    if (Array.isArray(liveManifest.revokedKeyIds) && liveManifest.revokedKeyIds.length > 0) {
+      throw new Error(
+        "Refusing automated release-key renewal for manifest with revokedKeyIds; renew manually with offline root key.",
+      );
+    }
+
+    // 2. Cross-check against immutable signed releases/<ver>/manifest.json (non-timestamp fields must match).
+    const immEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/releases/${liveManifest.version}/manifest.json`);
+    if (!immEnv) {
+      throw new Error(`Missing immutable releases/${liveManifest.version}/manifest.json for renewal verification`);
+    }
+    const immEnvPath = path.join(workDir, "immutable-manifest.json");
+    fs.writeFileSync(immEnvPath, JSON.stringify(immEnv));
+    const immManifest = verifyEnvelopeWithTool(toolBin, immEnvPath, { allowExpired: true });
+    if (stripTimestamps(liveManifest) !== stripTimestamps(immManifest)) {
+      throw new Error(
+        `Refusing renewal: latest.json payload diverges from signed immutable releases/${liveManifest.version}/manifest.json`,
+      );
+    }
+
     delete liveManifest.publishedAt;
     delete liveManifest.expiresAt;
     const unsignedPath = path.join(workDir, "renew-unsigned.json");
@@ -232,24 +263,28 @@ try {
   console.log(`Current treeSha256 darwin-arm64: ${curMacTree}`);
   console.log(`Current treeSha256 win32-x64:    ${curWinTree}`);
 
-  // 5. Fetch live latest.json (for monotonic check + recent base versions + Layer A minBinaryVersion detection)
+  // 5. Fetch & cryptographically verify live latest.json before trusting minBinaryVersion or base versions.
   const prevEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/latest.json`);
   const prevEnvPath = path.join(workDir, "prev-latest.json");
   const baseVersions = [];
   let prevManifest = null;
   if (prevEnv) {
     fs.writeFileSync(prevEnvPath, JSON.stringify(prevEnv));
-    prevManifest = decodeEnvelopeManifest(prevEnv);
+    prevManifest = verifyEnvelopeWithTool(toolBin, prevEnvPath, { allowExpired: true });
     if (prevManifest && prevManifest.version && prevManifest.version !== version) {
       baseVersions.push(prevManifest);
-      // Also collect recent ancestors from prior manifest's delta list (up to maxDeltaBases)
+      // Also collect recent ancestors from prior signed manifests (up to maxDeltaBases)
       const macDeltas = prevManifest.platforms?.["darwin-arm64"]?.deltas || [];
       for (const d of macDeltas) {
         if (baseVersions.length >= maxDeltaBases) break;
         if (d.fromVersion && d.fromVersion !== version && !baseVersions.some((b) => b.version === d.fromVersion)) {
           const oldEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/releases/${d.fromVersion}/manifest.json`);
-          const oldM = decodeEnvelopeManifest(oldEnv);
-          if (oldM && oldM.version === d.fromVersion) baseVersions.push(oldM);
+          if (oldEnv) {
+            const oldPath = path.join(workDir, `old-manifest-${d.fromVersion}.json`);
+            fs.writeFileSync(oldPath, JSON.stringify(oldEnv));
+            const oldM = verifyEnvelopeWithTool(toolBin, oldPath, { allowExpired: true });
+            if (oldM && oldM.version === d.fromVersion) baseVersions.push(oldM);
+          }
         }
       }
     }
