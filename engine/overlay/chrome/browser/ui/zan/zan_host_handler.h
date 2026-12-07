@@ -17,6 +17,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "components/blocked_content/url_list_manager.h"
 #include "components/webapps/browser/banners/app_banner_manager.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_ui_message_handler.h"
 
 namespace zan {
@@ -26,6 +27,7 @@ class ZanExtensionsBridge;
 class ZanShellWebContentsTag;
 
 class ZanHostHandler : public content::WebUIMessageHandler,
+                       public content::WebContentsObserver,
                        public TabStripModelObserver,
                        public blocked_content::UrlListManager::Observer,
                        public webapps::AppBannerManager::Observer,
@@ -60,6 +62,9 @@ class ZanHostHandler : public content::WebUIMessageHandler,
       webapps::InstallableWebAppCheckResult result,
       base::optional_ref<const webapps::WebAppBannerData> data) override;
   void OnInstall() override;
+
+  // content::WebContentsObserver:
+  void WebContentsDestroyed() override;
 
   // PictureInPictureWindowManager::Observer:
   void OnEnterPictureInPicture() override;

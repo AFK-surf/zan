@@ -10,13 +10,15 @@ export interface ZanSidebarState {
   captionInset: ZanCaptionInset;
 }
 
+export type ZanAutoPipMode = "ask" | "allow" | "block";
+
 export interface ZanWindowState {
   id: string;
   topToolbarVisible: boolean;
   incognito?: boolean;
   guest?: boolean;
   pwaInstallable?: boolean;
-  autoPipEnabled?: boolean;
+  autoPipMode?: ZanAutoPipMode;
 }
 
 export interface ZanTab {
@@ -343,7 +345,7 @@ export interface ZanAPI {
   detachTabToNewWindow?(tabId: number): Promise<string>;
   installPwa?(): Promise<boolean>;
   toggleTabPictureInPicture?(tabId?: number): Promise<boolean>;
-  setAutoPipEnabled?(enabled: boolean): Promise<boolean>;
+  setAutoPipMode?(mode: ZanAutoPipMode): Promise<boolean>;
 }
 
 declare global {

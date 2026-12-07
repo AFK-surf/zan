@@ -194,7 +194,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
           { id: "install_pwa", title: "Install app (PWA)", subtitle: "Install this site as a standalone app", shortcut: "", icon: "download", keywords: "install pwa web app desktop" },
         ]
       : []),
-    ...(canPipControls && activeTab
+    ...(canPipControls && activeTab && (activeTab.playingAudio || activeTab.inPip)
       ? [
           {
             id: "toggle_pip",

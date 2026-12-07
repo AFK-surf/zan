@@ -439,16 +439,23 @@ export function SettingsModal({
                     <span className="zan-settings-row-desc">Pop out playing videos when switching tabs</span>
                   </div>
                   <div className="zan-settings-row-actions">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={shell.autoPipEnabled}
-                      aria-label="Auto Picture-in-Picture"
-                      className={`zan-switch${shell.autoPipEnabled ? " is-on" : ""}`}
-                      onClick={() => void shell.setAutoPipEnabled(!shell.autoPipEnabled)}
-                    >
-                      <span className="zan-switch-knob" />
-                    </button>
+                    {(
+                      [
+                        { value: "ask", label: "Ask" },
+                        { value: "allow", label: "Always" },
+                        { value: "block", label: "Off" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={shell.autoPipMode === opt.value}
+                        className={`zan-settings-chip-btn${shell.autoPipMode === opt.value ? " is-selected" : ""}`}
+                        onClick={() => void shell.setAutoPipMode(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
               )}

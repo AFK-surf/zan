@@ -1,5 +1,6 @@
 import type {
   ZanAllowedCommand,
+  ZanAutoPipMode,
   ZanBlockedPopup,
   ZanCmdKIntent,
   ZanCmdKScope,
@@ -21,6 +22,7 @@ import type {
 
 export type {
   ZanAllowedCommand,
+  ZanAutoPipMode,
   ZanBlockedPopup,
   ZanCmdKIntent,
   ZanCmdKScope,
@@ -247,5 +249,4 @@ export interface PersistedShellData {
   pageZoomByHost: Record<string, number>;
   shortcuts?: Partial<ZanShortcutMap>;
   disabledGlobalShortcuts?: ZanGlobalShortcutId[];
-  autoPipEnabled?: boolean;
 }

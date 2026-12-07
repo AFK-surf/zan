@@ -21,6 +21,7 @@ import type {
   TabSpaceSlot,
   ToastState,
   ZanAllowedCommand,
+  ZanAutoPipMode,
   ZanBlockedPopup,
   ZanCmdKIntent,
   ZanCmdKScope,
@@ -1240,7 +1241,7 @@ export function useZanShell() {
     Boolean(hostInfo?.capabilities.includes("pipControls")) &&
     typeof bridge.toggleTabPictureInPicture === "function";
   const pwaInstallable = Boolean(hasPwaInstallHost && snapshot?.window?.pwaInstallable);
-  const autoPipEnabled = data.autoPipEnabled ?? snapshot?.window?.autoPipEnabled ?? true;
+  const autoPipMode: ZanAutoPipMode = snapshot?.window?.autoPipMode ?? "ask";
   const sidebarExpandOnHover = snapshot?.sidebar.expandOnHover ?? true;
   // Arc Peek is host-backed everywhere (native ZanPeekWidget or MockZanBridge).
   // Hosts without "peek" (e.g. engine v0.2.2) keep every Peek entry point hidden.
@@ -2929,24 +2930,17 @@ export function useZanShell() {
     }
   }, [hasPwaInstallHost, bridge, showToast]);
 
-  useEffect(() => {
-    if (!hasPipControlsHost || typeof bridge.setAutoPipEnabled !== "function") return;
-    void bridge.setAutoPipEnabled(autoPipEnabled).catch(() => {});
-  }, [hasPipControlsHost, bridge, autoPipEnabled]);
-
-  const setAutoPipEnabled = useCallback(
-    async (enabled: boolean) => {
-      const next = Boolean(enabled);
-      setData((prev) => ({ ...prev, autoPipEnabled: next }));
-      if (!hasPipControlsHost || typeof bridge.setAutoPipEnabled !== "function") return next;
+  const setAutoPipMode = useCallback(
+    async (mode: ZanAutoPipMode) => {
+      if (!hasPipControlsHost || typeof bridge.setAutoPipMode !== "function") return false;
       try {
-        await bridge.setAutoPipEnabled(next);
-      } catch {
-        // local state kept; host will re-sync on next mount
+        return await bridge.setAutoPipMode(mode);
+      } catch (err) {
+        showToast({ kind: "error", title: "Could not update Auto Picture-in-Picture", subtitle: String(err) });
+        return false;
       }
-      return next;
     },
-    [hasPipControlsHost, bridge, setData],
+    [hasPipControlsHost, bridge, showToast],
   );
 
   const toggleTabPictureInPicture = useCallback(
@@ -3221,7 +3215,7 @@ export function useZanShell() {
     hasPwaInstallHost,
     hasPipControlsHost,
     pwaInstallable,
-    autoPipEnabled,
+    autoPipMode,
     sidebarExpandOnHover,
     disabledGlobalShortcuts,
     setGlobalShortcutEnabled,
@@ -3231,7 +3225,7 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
-    setAutoPipEnabled,
+    setAutoPipMode,
     toggleTabPictureInPicture,
       hasNativePagesHost,
       openPeek,
@@ -3347,7 +3341,7 @@ export function useZanShell() {
     hasPwaInstallHost,
     hasPipControlsHost,
     pwaInstallable,
-    autoPipEnabled,
+    autoPipMode,
     sidebarExpandOnHover,
     disabledGlobalShortcuts,
     setGlobalShortcutEnabled,
@@ -3357,7 +3351,7 @@ export function useZanShell() {
     swapSplitPanes,
     setHostSplitRatio,
     installPwa,
-    setAutoPipEnabled,
+    setAutoPipMode,
     toggleTabPictureInPicture,
     extensions,
     refreshExtensions,

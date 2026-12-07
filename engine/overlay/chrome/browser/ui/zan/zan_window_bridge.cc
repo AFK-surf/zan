@@ -548,22 +548,38 @@ bool ToggleTabPictureInPicture(content::WebContents* wc) {
   return true;
 }
 
-bool GetAutoPipEnabled(Profile* profile) {
+std::string GetAutoPipMode(Profile* profile) {
   if (!profile) {
-    return false;
+    return "ask";
   }
   HostContentSettingsMap* map =
       HostContentSettingsMapFactory::GetForProfile(profile);
   if (!map) {
-    return false;
+    return "ask";
   }
-  return map->GetDefaultContentSetting(
-             ContentSettingsType::AUTO_PICTURE_IN_PICTURE) ==
-         CONTENT_SETTING_ALLOW;
+  switch (map->GetDefaultContentSetting(
+      ContentSettingsType::AUTO_PICTURE_IN_PICTURE)) {
+    case CONTENT_SETTING_ALLOW:
+      return "allow";
+    case CONTENT_SETTING_BLOCK:
+      return "block";
+    default:
+      return "ask";
+  }
 }
 
-bool SetAutoPipEnabled(Profile* profile, bool enabled) {
+bool SetAutoPipMode(Profile* profile, const std::string& mode) {
   if (!profile) {
+    return false;
+  }
+  ContentSetting setting = CONTENT_SETTING_DEFAULT;
+  if (mode == "allow") {
+    setting = CONTENT_SETTING_ALLOW;
+  } else if (mode == "block") {
+    setting = CONTENT_SETTING_BLOCK;
+  } else if (mode == "ask") {
+    setting = CONTENT_SETTING_ASK;
+  } else {
     return false;
   }
   HostContentSettingsMap* map =
@@ -571,9 +587,8 @@ bool SetAutoPipEnabled(Profile* profile, bool enabled) {
   if (!map) {
     return false;
   }
-  map->SetDefaultContentSetting(
-      ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
-      enabled ? CONTENT_SETTING_ALLOW : CONTENT_SETTING_BLOCK);
+  map->SetDefaultContentSetting(ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
+                                setting);
   return true;
 }
 

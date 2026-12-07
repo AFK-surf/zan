@@ -461,7 +461,7 @@ export function ShellOverlays({
                           </button>
                         </>
                       )}
-                      {shell.hasPipControlsHost && (tab.playingAudio || tab.inPip || isPeekableUrl(tab.url)) && (
+                      {shell.hasPipControlsHost && (tab.playingAudio || tab.inPip) && (
                         <button type="button" className="zan-menu-item" onClick={() => { close(); void shell.toggleTabPictureInPicture(tab.id); }}>
                           <ShellIcon name="pip" size={15} />
                           <span className="zan-menu-item-label">{tab.inPip ? "Exit Picture-in-Picture" : "Picture-in-Picture"}</span>

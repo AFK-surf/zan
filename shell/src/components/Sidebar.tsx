@@ -65,7 +65,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
   const navHoldTimerRef = useRef<number | null>(null);
   const suppressNavClickRef = useRef<boolean>(false);
   const spaceSwipeLockedRef = useRef<boolean>(false);
-  const spaceSwipeIdleTimerRef = useRef<number | null>(null);
+  const lastHorizontalWheelTsRef = useRef<number>(0);
 
   const clearNavHoldTimer = useCallback(() => {
     if (navHoldTimerRef.current !== null) {
@@ -83,13 +83,7 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
     }
   }, [clearNavHoldTimer]);
 
-  useEffect(() => () => {
-    clearNavHoldTimer();
-    if (spaceSwipeIdleTimerRef.current !== null) {
-      window.clearTimeout(spaceSwipeIdleTimerRef.current);
-      spaceSwipeIdleTimerRef.current = null;
-    }
-  }, [clearNavHoldTimer]);
+  useEffect(() => () => clearNavHoldTimer(), [clearNavHoldTimer]);
 
   const openNavHistoryAt = useCallback(
     (direction: "back" | "forward", anchor: { x: number; y: number }) => {
@@ -460,15 +454,13 @@ export function Sidebar({ shell, sidebarOnly, showTrafficLights, onHoverTab }: S
         const absX = Math.abs(e.deltaX);
         const absY = Math.abs(e.deltaY);
         if (absX < 8 || absX <= absY * 1.5) return;
-        // Keep the gesture locked across the entire trackpad inertia tail; unlock
-        // only after horizontal wheel events have been idle for SPACE_SWIPE_IDLE_MS.
-        if (spaceSwipeIdleTimerRef.current !== null) {
-          window.clearTimeout(spaceSwipeIdleTimerRef.current);
-        }
-        spaceSwipeIdleTimerRef.current = window.setTimeout(() => {
+        // Compare native event timestamps (immune to main-thread re-render jank):
+        // unlock only after a genuine pause > SPACE_SWIPE_IDLE_MS between horizontal events.
+        const ts = e.timeStamp;
+        if (lastHorizontalWheelTsRef.current === 0 || ts - lastHorizontalWheelTsRef.current > SPACE_SWIPE_IDLE_MS) {
           spaceSwipeLockedRef.current = false;
-          spaceSwipeIdleTimerRef.current = null;
-        }, SPACE_SWIPE_IDLE_MS);
+        }
+        lastHorizontalWheelTsRef.current = ts;
         if (spaceSwipeLockedRef.current || absX < 32) return;
         const curIdx = shell.data.spaces.findIndex((s) => s.id === activeSpaceId);
         if (curIdx < 0) return;

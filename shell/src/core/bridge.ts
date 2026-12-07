@@ -1,6 +1,7 @@
 import type {
   ZanAPI,
   ZanAllowedCommand,
+  ZanAutoPipMode,
   ZanBlockedPopup,
   ZanBookmarkEntry,
   ZanCaptureResult,
@@ -183,7 +184,7 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
   let collapsed = false;
   let width = 240;
   let expandOnHover = true;
-  let autoPipEnabled = true;
+  let autoPipMode: ZanAutoPipMode = "ask";
   let splitRatio = 0.5;
   let disabledGlobalShortcuts: string[] = [];
   let activeProfileId = "Default";
@@ -253,7 +254,7 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
         id: mockWindowId,
         topToolbarVisible: false,
         pwaInstallable: false,
-        autoPipEnabled,
+        autoPipMode,
       },
       sidebar: {
         collapsed,
@@ -612,8 +613,9 @@ function createMockZanBridge(options: MockZanBridgeOptions = {}): MockZanBridge 
       emit();
       return true;
     },
-    async setAutoPipEnabled(enabled: boolean): Promise<boolean> {
-      autoPipEnabled = Boolean(enabled);
+    async setAutoPipMode(mode: ZanAutoPipMode): Promise<boolean> {
+      if (mode !== "ask" && mode !== "allow" && mode !== "block") return false;
+      autoPipMode = mode;
       emit();
       return true;
     },
@@ -980,10 +982,10 @@ export function wrapNativeZanBridge(raw: ZanAPI): ZanBridge {
       typeof raw.toggleTabPictureInPicture === "function"
         ? raw.toggleTabPictureInPicture(tabId)
         : raw.invoke<boolean>("toggleTabPictureInPicture", tabId !== undefined ? { tabId } : {}),
-    setAutoPipEnabled: (enabled: boolean) =>
-      typeof raw.setAutoPipEnabled === "function"
-        ? raw.setAutoPipEnabled(enabled)
-        : raw.invoke<boolean>("setAutoPipEnabled", { enabled }),
+    setAutoPipMode: (mode: ZanAutoPipMode) =>
+      typeof raw.setAutoPipMode === "function"
+        ? raw.setAutoPipMode(mode)
+        : raw.invoke<boolean>("setAutoPipMode", { mode }),
   };
 }
 

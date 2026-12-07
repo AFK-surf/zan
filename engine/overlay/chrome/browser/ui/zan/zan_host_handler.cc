@@ -191,6 +191,7 @@ ZanHostHandler::~ZanHostHandler() {
 }
 
 void ZanHostHandler::StopObserving() {
+  Observe(nullptr);
   popup_blocker_observation_.Reset();
   app_banner_observation_.Reset();
   pip_observation_.Reset();
@@ -207,6 +208,7 @@ void ZanHostHandler::StopObserving() {
 }
 
 void ZanHostHandler::UpdateActiveTabObservers() {
+  Observe(nullptr);
   popup_blocker_observation_.Reset();
   app_banner_observation_.Reset();
   if (!observed_model_) {
@@ -216,6 +218,7 @@ void ZanHostHandler::UpdateActiveTabObservers() {
   if (!active_wc) {
     return;
   }
+  Observe(active_wc);
   if (auto* helper =
           blocked_content::PopupBlockerTabHelper::FromWebContents(active_wc);
       helper && helper->manager()) {
@@ -225,6 +228,12 @@ void ZanHostHandler::UpdateActiveTabObservers() {
           webapps::AppBannerManager::FromWebContents(active_wc)) {
     app_banner_observation_.Observe(banner_mgr);
   }
+}
+
+void ZanHostHandler::WebContentsDestroyed() {
+  popup_blocker_observation_.Reset();
+  app_banner_observation_.Reset();
+  Observe(nullptr);
 }
 
 void ZanHostHandler::BlockedUrlAdded(int32_t id, const GURL& url) {
@@ -320,6 +329,7 @@ void ZanHostHandler::OnJavascriptDisallowed() {
 }
 
 void ZanHostHandler::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
+  Observe(nullptr);
   popup_blocker_observation_.Reset();
   app_banner_observation_.Reset();
   if (observed_model_ == tab_strip_model) {
@@ -441,7 +451,7 @@ base::DictValue ZanHostHandler::BuildSnapshot() {
                current_profile && current_profile->IsIncognitoProfile());
   win_info.Set("guest", current_profile && current_profile->IsGuestSession());
   win_info.Set("pwaInstallable", CanInstallPwa(browser));
-  win_info.Set("autoPipEnabled", GetAutoPipEnabled(current_profile));
+  win_info.Set("autoPipMode", GetAutoPipMode(current_profile));
   snap.Set("window", std::move(win_info));
 
   base::DictValue sidebar;
@@ -1605,15 +1615,14 @@ bool ZanHostHandler::HandlePrimitivesInvoke(int request_id,
     return true;
   }
 
-  if (method == "setAutoPipEnabled") {
-    auto enabled = params.FindBool("enabled");
-    if (!enabled) {
-      Reject(request_id, "missing_enabled");
+  if (method == "setAutoPipMode") {
+    const std::string* mode = params.FindString("mode");
+    if (!mode || !SetAutoPipMode(profile, *mode)) {
+      Reject(request_id, "invalid_auto_pip_mode");
       return true;
     }
-    bool ok = SetAutoPipEnabled(profile, *enabled);
     PushSnapshot();
-    Resolve(request_id, base::Value(ok));
+    Resolve(request_id, base::Value(true));
     return true;
   }
 

@@ -1573,19 +1573,21 @@ patchFile(
 
 patchFile(
   "chrome/app/chrome_main_delegate.cc",
-  "ZAN_AUTO_PIP_FEATURE_V1",
+  "ZAN_AUTO_PIP_FEATURE_V2",
   (src) => {
-    let out = replaceOnce(
-      src,
-      '#include "base/command_line.h"',
-      '#include "base/base_switches.h"\n#include "base/command_line.h"',
-      "chrome_main_delegate:base_switches_include"
-    );
-    out = replaceOnce(
-      out,
-      "  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);",
-      `  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
-  // ZAN_AUTO_PIP_FEATURE_V1: Enable browser-initiated automatic Picture-in-Picture
+    let out = src;
+    if (out.includes("ZAN_AUTO_PIP_FEATURE_V1")) {
+      if (!out.includes('#include "base/strings/string_split.h"')) {
+        out = replaceOnce(
+          out,
+          '#include "base/command_line.h"',
+          '#include "base/command_line.h"\n#include "base/strings/string_split.h"',
+          "chrome_main_delegate:upgrade_v1_string_split"
+        );
+      }
+      out = replaceOnce(
+        out,
+        `  // ZAN_AUTO_PIP_FEATURE_V1: Enable browser-initiated automatic Picture-in-Picture
   // for playing videos on tab switch unless Zan shell or the feature is disabled.
   if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
     auto* mutable_cl = base::CommandLine::ForCurrentProcess();
@@ -1602,6 +1604,81 @@ patchFile(
           switches::kEnableFeatures,
           enabled.empty() ? std::string(kAutoPipFeature)
                           : enabled + "," + kAutoPipFeature);
+    }
+  }`,
+        `  // ZAN_AUTO_PIP_FEATURE_V2: Enable browser-initiated automatic Picture-in-Picture
+  // for playing videos on tab switch unless Zan shell or the feature is disabled.
+  if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
+    auto* mutable_cl = base::CommandLine::ForCurrentProcess();
+    constexpr std::string_view kAutoPipFeature =
+        "BrowserInitiatedAutomaticPictureInPicture";
+    auto has_feature_token = [](const std::string& list,
+                                std::string_view target) {
+      for (std::string_view token : base::SplitStringPiece(
+               list, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+        const size_t sep = token.find_first_of(":<");
+        if (token.substr(0, sep) == target) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const std::string disabled =
+        mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
+    const std::string enabled =
+        mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
+    if (!has_feature_token(disabled, kAutoPipFeature) &&
+        !has_feature_token(enabled, kAutoPipFeature)) {
+      mutable_cl->RemoveSwitch(switches::kEnableFeatures);
+      mutable_cl->AppendSwitchASCII(
+          switches::kEnableFeatures,
+          enabled.empty() ? std::string(kAutoPipFeature)
+                          : enabled + "," + std::string(kAutoPipFeature));
+    }
+  }`,
+        "chrome_main_delegate:upgrade_v1_to_v2"
+      );
+      return out;
+    }
+
+    out = replaceOnce(
+      out,
+      '#include "base/command_line.h"',
+      '#include "base/base_switches.h"\n#include "base/command_line.h"\n#include "base/strings/string_split.h"',
+      "chrome_main_delegate:base_switches_include"
+    );
+    out = replaceOnce(
+      out,
+      "  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);",
+      `  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
+  // ZAN_AUTO_PIP_FEATURE_V2: Enable browser-initiated automatic Picture-in-Picture
+  // for playing videos on tab switch unless Zan shell or the feature is disabled.
+  if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
+    auto* mutable_cl = base::CommandLine::ForCurrentProcess();
+    constexpr std::string_view kAutoPipFeature =
+        "BrowserInitiatedAutomaticPictureInPicture";
+    auto has_feature_token = [](const std::string& list,
+                                std::string_view target) {
+      for (std::string_view token : base::SplitStringPiece(
+               list, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+        const size_t sep = token.find_first_of(":<");
+        if (token.substr(0, sep) == target) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const std::string disabled =
+        mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
+    const std::string enabled =
+        mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
+    if (!has_feature_token(disabled, kAutoPipFeature) &&
+        !has_feature_token(enabled, kAutoPipFeature)) {
+      mutable_cl->RemoveSwitch(switches::kEnableFeatures);
+      mutable_cl->AppendSwitchASCII(
+          switches::kEnableFeatures,
+          enabled.empty() ? std::string(kAutoPipFeature)
+                          : enabled + "," + std::string(kAutoPipFeature));
     }
   }`,
       "chrome_main_delegate:enable_auto_pip_feature"

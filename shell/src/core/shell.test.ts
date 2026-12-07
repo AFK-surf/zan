@@ -1553,7 +1553,7 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       spaceId: "work",
       folderId: "",
       favoriteId: "",
-      playingAudio: false,
+      playingAudio: true,
       muted: false,
       inPip: false,
       unloaded: false,
@@ -1588,12 +1588,15 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     expect(actionsWithSplitAndPwa.some((a) => a.id === "install_pwa")).toBe(true);
     expect(actionsWithSplitAndPwa.some((a) => a.id === "toggle_pip")).toBe(true);
 
-    // Mock PiP toggle & Auto PiP setting
+    // Mock PiP toggle & Auto PiP 3-state mode (defaults to Chromium "ask")
     expect(info.capabilities).toContain("pipControls");
-    expect(snap.window?.autoPipEnabled).toBe(true);
-    await mock.setAutoPipEnabled!(false);
+    expect(snap.window?.autoPipMode).toBe("ask");
+    await mock.setAutoPipMode!("allow");
     snap = await mock.getSnapshot();
-    expect(snap.window?.autoPipEnabled).toBe(false);
+    expect(snap.window?.autoPipMode).toBe("allow");
+    await mock.setAutoPipMode!("block");
+    snap = await mock.getSnapshot();
+    expect(snap.window?.autoPipMode).toBe("block");
     const pipTargetId = snap.tabs[0].id;
     await mock.toggleTabPictureInPicture!(pipTargetId);
     snap = await mock.getSnapshot();
@@ -1633,7 +1636,7 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
     await wrapped.detachTabToNewWindow!(101);
     await wrapped.installPwa!();
     await wrapped.toggleTabPictureInPicture!(101);
-    await wrapped.setAutoPipEnabled!(false);
+    await wrapped.setAutoPipMode!("allow");
     expect(calls.map((c) => c.method)).toEqual([
       "setSidebarWidth",
       "setSidebarExpandOnHover",
@@ -1643,7 +1646,7 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       "detachTabToNewWindow",
       "installPwa",
       "toggleTabPictureInPicture",
-      "setAutoPipEnabled",
+      "setAutoPipMode",
     ]);
   });
 });

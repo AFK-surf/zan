@@ -233,8 +233,9 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(winCc.includes("ui::EventType::kTouchPressed"));
 
     const mainDel = fs.readFileSync(path.join(dir, "chrome/app/chrome_main_delegate.cc"), "utf8");
-    assert.ok(mainDel.includes("ZAN_AUTO_PIP_FEATURE_V1"));
+    assert.ok(mainDel.includes("ZAN_AUTO_PIP_FEATURE_V2"));
     assert.ok(mainDel.includes("BrowserInitiatedAutomaticPictureInPicture"));
+    assert.ok(mainDel.includes("base::SplitStringPiece"));
     assert.ok(mainDel.includes('#include "base/base_switches.h"'));
 
     const exeMac = fs.readFileSync(path.join(dir, "chrome/app/chrome_exe_main_mac.c"), "utf8");
@@ -259,7 +260,7 @@ test("apply-patches.mjs upgrades Windows compact topbar V3 -> V4 cleanly", () =>
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V2\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
-    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V1\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   });
