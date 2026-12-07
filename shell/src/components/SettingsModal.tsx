@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ZanShellStore } from "../core/store";
+import type { ZanSettingsTab } from "../core/types";
 import {
   DEFAULT_SHORTCUTS,
   findShortcutConflict,
@@ -12,29 +13,59 @@ import {
   type ZanShortcutBinding,
   type ZanShortcutId,
 } from "../core/shortcuts";
+import { AUTO_ARCHIVE_OPTIONS } from "../core/autoArchive";
+import { parseArcSidebarJson, type ArcImportPreview, type ArcMergeResult } from "../core/arcImport";
 import { ShellIcon } from "./Icons";
 import { describeUpdateStatus } from "../core/updateStatus";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+const ARC_COPY_CMD_MAC = 'pbcopy < ~/Library/Application\\ Support/Arc/StorableSidebar.json';
+const ARC_PATH_WIN = "%LOCALAPPDATA%\\Packages\\TheBrowserCompany.Arc_*\\LocalCache\\Local\\Arc\\StorableSidebar.json";
+
+const SETTINGS_TABS: ReadonlyArray<{ id: ZanSettingsTab; label: string }> = [
+  { id: "general", label: "General" },
+  { id: "shortcuts", label: "Shortcuts" },
+  { id: "import", label: "Import" },
+];
+
 export function SettingsModal({
   shell,
   isMac,
+  initialTab = "general",
   onClose,
 }: {
   shell: ZanShellStore;
   isMac: boolean;
+  initialTab?: ZanSettingsTab;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"shortcuts" | "general">("shortcuts");
+  const [tab, setTab] = useState<ZanSettingsTab>(initialTab);
   const [recordingId, setRecordingId] = useState<ZanShortcutId | null>(null);
   const [notice, setNotice] = useState<string>("");
 
+  // Arc Migration Importer state
+  const [arcText, setArcText] = useState<string>("");
+  const [arcPreview, setArcPreview] = useState<ArcImportPreview | null>(null);
+  const [arcError, setArcError] = useState<string>("");
+  const [arcIncludeUnpinned, setArcIncludeUnpinned] = useState<boolean>(false);
+  const [arcResult, setArcResult] = useState<ArcMergeResult | null>(null);
+  const [arcDragging, setArcDragging] = useState<boolean>(false);
+
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const shortcutsTabRef = useRef<HTMLButtonElement | null>(null);
-  const generalTabRef = useRef<HTMLButtonElement | null>(null);
+  const tabRefs = useRef<Record<ZanSettingsTab, HTMLButtonElement | null>>({
+    general: null,
+    shortcuts: null,
+    import: null,
+  });
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setTab(initialTab);
+    setRecordingId(null);
+  }, [initialTab]);
 
   // Move focus into the dialog on mount and restore focus to the opener on unmount.
   useEffect(() => {
@@ -141,11 +172,51 @@ export function SettingsModal({
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
       e.preventDefault();
-      const nextTab = tab === "shortcuts" ? "general" : "shortcuts";
+      const idx = SETTINGS_TABS.findIndex((t) => t.id === tab);
+      const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : SETTINGS_TABS.length - 1)) % SETTINGS_TABS.length;
+      const nextTab = SETTINGS_TABS[nextIdx].id;
       setRecordingId(null);
       setTab(nextTab);
-      (nextTab === "shortcuts" ? shortcutsTabRef.current : generalTabRef.current)?.focus();
+      tabRefs.current[nextTab]?.focus();
     }
+  };
+
+  const parseArcText = useCallback((raw: string) => {
+    setArcText(raw);
+    setArcResult(null);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setArcPreview(null);
+      setArcError("");
+      return;
+    }
+    try {
+      const parsed = parseArcSidebarJson(trimmed);
+      setArcPreview(parsed);
+      setArcError("");
+    } catch (err) {
+      setArcPreview(null);
+      setArcError(err instanceof Error ? err.message : "Could not parse Arc StorableSidebar.json.");
+    }
+  }, []);
+
+  const handleArcFile = useCallback(
+    async (file: File | undefined) => {
+      if (!file) return;
+      try {
+        const text = await file.text();
+        parseArcText(text);
+      } catch (err) {
+        setArcPreview(null);
+        setArcError(err instanceof Error ? err.message : "Failed to read file.");
+      }
+    },
+    [parseArcText],
+  );
+
+  const openChromiumPage = (action: () => void) => {
+    onClose();
+    action();
   };
 
   const sidebarBinding = shell.shortcuts.toggle_sidebar;
@@ -184,40 +255,31 @@ export function SettingsModal({
           </div>
 
           <div className="zan-settings-tabs" role="tablist" aria-label="Settings sections">
-            <button
-              ref={shortcutsTabRef}
-              id="zan-settings-tab-shortcuts"
-              type="button"
-              role="tab"
-              aria-selected={tab === "shortcuts"}
-              aria-controls="zan-settings-panel-shortcuts"
-              tabIndex={tab === "shortcuts" ? 0 : -1}
-              className={`zan-settings-tab${tab === "shortcuts" ? " is-active" : ""}`}
-              onClick={() => setTab("shortcuts")}
-              onKeyDown={handleTabKeyDown}
-            >
-              Shortcuts
-            </button>
-            <button
-              ref={generalTabRef}
-              id="zan-settings-tab-general"
-              type="button"
-              role="tab"
-              aria-selected={tab === "general"}
-              aria-controls="zan-settings-panel-general"
-              tabIndex={tab === "general" ? 0 : -1}
-              className={`zan-settings-tab${tab === "general" ? " is-active" : ""}`}
-              onClick={() => {
-                setRecordingId(null);
-                setTab("general");
-              }}
-              onKeyDown={handleTabKeyDown}
-            >
-              General
-            </button>
+            {SETTINGS_TABS.map((t) => (
+              <button
+                key={t.id}
+                ref={(el) => {
+                  tabRefs.current[t.id] = el;
+                }}
+                id={`zan-settings-tab-${t.id}`}
+                type="button"
+                role="tab"
+                aria-selected={tab === t.id}
+                aria-controls={`zan-settings-panel-${t.id}`}
+                tabIndex={tab === t.id ? 0 : -1}
+                className={`zan-settings-tab${tab === t.id ? " is-active" : ""}`}
+                onClick={() => {
+                  setRecordingId(null);
+                  setTab(t.id);
+                }}
+                onKeyDown={handleTabKeyDown}
+              >
+                {t.label}
+              </button>
+            ))}
           </div>
 
-          {tab === "shortcuts" ? (
+          {tab === "shortcuts" && (
             <div
               id="zan-settings-panel-shortcuts"
               role="tabpanel"
@@ -355,169 +417,415 @@ export function SettingsModal({
                 <button
                   type="button"
                   className="zan-settings-link-btn"
-                  onClick={() => {
-                    onClose();
-                    void shell.executeCommand("openSettings");
-                  }}
+                  onClick={() => openChromiumPage(() => void shell.executeCommand("openSettings"))}
                 >
                   <ShellIcon name="external-link" size={12} />
                   <span>Chromium Settings</span>
                 </button>
               </div>
             </div>
-          ) : (
+          )}
+
+          {tab === "general" && (
             <div
               id="zan-settings-panel-general"
               role="tabpanel"
               aria-labelledby="zan-settings-tab-general"
               className="zan-settings-body"
             >
-              <div className="zan-settings-row">
-                <div className="zan-settings-row-info">
-                  <span className="zan-settings-row-title">Appearance</span>
-                  <span className="zan-settings-row-desc">Choose Zan sidebar theme mode</span>
-                </div>
-                <div className="zan-settings-row-actions">
-                  {(["system", "light", "dark"] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={`zan-settings-chip-btn${shell.data.appearanceOverride === mode ? " is-selected" : ""}`}
-                      onClick={() => shell.setData((prev) => ({ ...prev, appearanceOverride: mode }))}
-                    >
-                      {mode[0].toUpperCase() + mode.slice(1)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {shell.hasSidebarControlsHost && (
-                <>
-                  <div className="zan-settings-row">
-                    <div className="zan-settings-row-info">
-                      <span className="zan-settings-row-title">Expand sidebar on hover</span>
-                      <span className="zan-settings-row-desc">Reveal collapsed sidebar on left-edge hover</span>
-                    </div>
-                    <div className="zan-settings-row-actions">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={shell.sidebarExpandOnHover}
-                        aria-label="Expand sidebar on hover"
-                        className={`zan-switch${shell.sidebarExpandOnHover ? " is-on" : ""}`}
-                        onClick={() => void shell.setSidebarExpandOnHover(!shell.sidebarExpandOnHover)}
-                      >
-                        <span className="zan-switch-knob" />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="zan-settings-row">
-                    <div className="zan-settings-row-info">
-                      <span className="zan-settings-row-title">Sidebar width</span>
-                      <span className="zan-settings-row-desc">Drag right edge or pick a preset</span>
-                    </div>
-                    <div className="zan-settings-row-actions">
-                      {[220, 240, 280, 320].map((w) => (
-                        <button
-                          key={w}
-                          type="button"
-                          className={`zan-settings-chip-btn${Math.abs((shell.snapshot?.sidebar.width ?? shell.data.sidebarWidth) - w) < 10 ? " is-selected" : ""}`}
-                          onClick={() => void shell.setSidebarWidth(w)}
-                        >
-                          {w}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {shell.hasPipControlsHost && (
+              <div className="zan-settings-list">
                 <div className="zan-settings-row">
                   <div className="zan-settings-row-info">
-                    <span className="zan-settings-row-title">Auto Picture-in-Picture</span>
-                    <span className="zan-settings-row-desc">Pop out playing videos when switching tabs</span>
+                    <span className="zan-settings-row-title">Appearance</span>
+                    <span className="zan-settings-row-desc">Choose Zan sidebar theme mode</span>
                   </div>
                   <div className="zan-settings-row-actions">
-                    {(
-                      [
-                        { value: "ask", label: "Ask" },
-                        { value: "allow", label: "Always" },
-                        { value: "block", label: "Off" },
-                      ] as const
-                    ).map((opt) => (
+                    {(["system", "light", "dark"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={`zan-settings-chip-btn${shell.data.appearanceOverride === mode ? " is-selected" : ""}`}
+                        onClick={() => shell.setData((prev) => ({ ...prev, appearanceOverride: mode }))}
+                      >
+                        {mode[0].toUpperCase() + mode.slice(1)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="zan-settings-row">
+                  <div className="zan-settings-row-info">
+                    <span className="zan-settings-row-title">Auto-archive Today tabs</span>
+                    <span className="zan-settings-row-desc">
+                      Clean idle Today tabs (skips audio, PiP, pinned &amp; split); kept 30d in Library
+                    </span>
+                  </div>
+                  <div className="zan-settings-row-actions">
+                    {AUTO_ARCHIVE_OPTIONS.map((opt) => (
                       <button
                         key={opt.value}
                         type="button"
-                        aria-pressed={shell.autoPipMode === opt.value}
-                        className={`zan-settings-chip-btn${shell.autoPipMode === opt.value ? " is-selected" : ""}`}
-                        onClick={() => void shell.setAutoPipMode(opt.value)}
+                        aria-pressed={shell.autoArchiveHours === opt.value}
+                        className={`zan-settings-chip-btn${shell.autoArchiveHours === opt.value ? " is-selected" : ""}`}
+                        onClick={() => shell.setAutoArchiveHours(opt.value)}
                       >
                         {opt.label}
                       </button>
                     ))}
                   </div>
                 </div>
-              )}
 
-              {shell.hasWindowControlsHost && (
-                <div className="zan-settings-row">
-                  <div className="zan-settings-row-info">
-                    <span className="zan-settings-row-title">Native top toolbar</span>
-                    <span className="zan-settings-row-desc">Show Chromium address bar above pages</span>
-                  </div>
-                  <div className="zan-settings-row-actions">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={shell.topToolbarVisible}
-                      aria-label="Native top toolbar"
-                      className={`zan-switch${shell.topToolbarVisible ? " is-on" : ""}`}
-                      onClick={() => void shell.toggleTopToolbar()}
-                    >
-                      <span className="zan-switch-knob" />
-                    </button>
-                  </div>
-                </div>
-              )}
+                {shell.hasSidebarControlsHost && (
+                  <>
+                    <div className="zan-settings-row">
+                      <div className="zan-settings-row-info">
+                        <span className="zan-settings-row-title">Expand sidebar on hover</span>
+                        <span className="zan-settings-row-desc">Reveal collapsed sidebar on left-edge hover</span>
+                      </div>
+                      <div className="zan-settings-row-actions">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={shell.sidebarExpandOnHover}
+                          aria-label="Expand sidebar on hover"
+                          className={`zan-switch${shell.sidebarExpandOnHover ? " is-on" : ""}`}
+                          onClick={() => void shell.setSidebarExpandOnHover(!shell.sidebarExpandOnHover)}
+                        >
+                          <span className="zan-switch-knob" />
+                        </button>
+                      </div>
+                    </div>
 
-              {(() => {
-                const upd = describeUpdateStatus(shell.updateStatus, shell.hostInfo?.chromiumVersion);
-                return (
+                    <div className="zan-settings-row">
+                      <div className="zan-settings-row-info">
+                        <span className="zan-settings-row-title">Sidebar width</span>
+                        <span className="zan-settings-row-desc">Drag right edge or pick a preset</span>
+                      </div>
+                      <div className="zan-settings-row-actions">
+                        {[220, 240, 280, 320].map((w) => (
+                          <button
+                            key={w}
+                            type="button"
+                            className={`zan-settings-chip-btn${Math.abs((shell.snapshot?.sidebar.width ?? shell.data.sidebarWidth) - w) < 10 ? " is-selected" : ""}`}
+                            onClick={() => void shell.setSidebarWidth(w)}
+                          >
+                            {w}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {shell.hasPipControlsHost && (
                   <div className="zan-settings-row">
                     <div className="zan-settings-row-info">
-                      <span className="zan-settings-row-title">Updates</span>
-                      <span className="zan-settings-row-desc">{upd.title}</span>
+                      <span className="zan-settings-row-title">Auto Picture-in-Picture</span>
+                      <span className="zan-settings-row-desc">Pop out playing videos when switching tabs</span>
+                    </div>
+                    <div className="zan-settings-row-actions">
+                      {(
+                        [
+                          { value: "ask", label: "Ask" },
+                          { value: "allow", label: "Always" },
+                          { value: "block", label: "Off" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={shell.autoPipMode === opt.value}
+                          className={`zan-settings-chip-btn${shell.autoPipMode === opt.value ? " is-selected" : ""}`}
+                          onClick={() => void shell.setAutoPipMode(opt.value)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {shell.hasWindowControlsHost && (
+                  <div className="zan-settings-row">
+                    <div className="zan-settings-row-info">
+                      <span className="zan-settings-row-title">Native top toolbar</span>
+                      <span className="zan-settings-row-desc">Show Chromium address bar above pages</span>
                     </div>
                     <div className="zan-settings-row-actions">
                       <button
                         type="button"
-                        className="zan-settings-chip-btn"
-                        disabled={shell.checkingUpdates}
-                        onClick={() => void shell.checkForUpdates()}
+                        role="switch"
+                        aria-checked={shell.topToolbarVisible}
+                        aria-label="Native top toolbar"
+                        className={`zan-switch${shell.topToolbarVisible ? " is-on" : ""}`}
+                        onClick={() => void shell.toggleTopToolbar()}
                       >
-                        {shell.checkingUpdates ? "Refreshing…" : "Refresh"}
+                        <span className="zan-switch-knob" />
                       </button>
                     </div>
                   </div>
-                );
-              })()}
+                )}
 
-              <div className="zan-settings-footer" style={{ marginTop: "auto" }}>
+                {(() => {
+                  const upd = describeUpdateStatus(shell.updateStatus, shell.hostInfo?.chromiumVersion);
+                  return (
+                    <div className="zan-settings-row">
+                      <div className="zan-settings-row-info">
+                        <span className="zan-settings-row-title">Updates</span>
+                        <span className="zan-settings-row-desc">{upd.title}</span>
+                      </div>
+                      <div className="zan-settings-row-actions">
+                        <button
+                          type="button"
+                          className="zan-settings-chip-btn"
+                          disabled={shell.checkingUpdates}
+                          onClick={() => void shell.checkForUpdates()}
+                        >
+                          {shell.checkingUpdates ? "Refreshing…" : "Refresh"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <div className="zan-settings-section-label">Chromium &amp; Extensions</div>
+                <div className="zan-settings-quick-links">
+                  <button
+                    type="button"
+                    className="zan-settings-link-btn"
+                    onClick={() => openChromiumPage(() => void shell.executeCommand("openSettings"))}
+                  >
+                    <ShellIcon name="sliders" size={12} />
+                    <span>Chromium Settings</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="zan-settings-link-btn"
+                    onClick={() => openChromiumPage(() => void shell.openExtensionsPage())}
+                  >
+                    <ShellIcon name="puzzle" size={12} />
+                    <span>Extensions</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="zan-settings-link-btn"
+                    onClick={() => openChromiumPage(() => void shell.openExactUrl("chrome://password-manager/passwords", true))}
+                  >
+                    <ShellIcon name="lock" size={12} />
+                    <span>Passwords</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="zan-settings-link-btn"
+                    onClick={() => openChromiumPage(() => void shell.executeCommand("openDownloads"))}
+                  >
+                    <ShellIcon name="download" size={12} />
+                    <span>Downloads</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="zan-settings-link-btn"
+                    onClick={() => openChromiumPage(() => void shell.executeCommand("openBookmarks"))}
+                  >
+                    <ShellIcon name="bookmark" size={12} />
+                    <span>Bookmarks</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="zan-settings-link-btn"
+                    onClick={() => openChromiumPage(() => void shell.executeCommand("openHistory"))}
+                  >
+                    <ShellIcon name="clock" size={12} />
+                    <span>History</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="zan-settings-footer">
                 <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
                   Default sidebar toggle: {formatShortcutBinding(DEFAULT_SHORTCUTS.toggle_sidebar, isMac)}
                 </span>
                 <button
                   type="button"
                   className="zan-settings-link-btn"
-                  onClick={() => {
-                    onClose();
-                    void shell.executeCommand("openSettings");
+                  onClick={() => setTab("import")}
+                >
+                  <ShellIcon name="layers" size={12} />
+                  <span>Import from Arc</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === "import" && (
+            <div
+              id="zan-settings-panel-import"
+              role="tabpanel"
+              aria-labelledby="zan-settings-tab-import"
+              className="zan-settings-body"
+            >
+              <div className="zan-settings-list">
+                <div className="zan-settings-section-label">Migrate from Arc Browser</div>
+                <div
+                  className={`zan-arc-dropzone${arcDragging ? " is-dragging" : ""}`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setArcDragging(true);
+                  }}
+                  onDragLeave={() => setArcDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setArcDragging(false);
+                    const f = e.dataTransfer?.files?.[0];
+                    void handleArcFile(f);
                   }}
                 >
-                  <ShellIcon name="external-link" size={12} />
-                  <span>Open Chromium Settings</span>
+                  <div className="zan-arc-dropzone-title">Drop Arc StorableSidebar.json here</div>
+                  <div className="zan-arc-dropzone-hint">
+                    {isMac
+                      ? "~/Library/Application Support/Arc/StorableSidebar.json"
+                      : ARC_PATH_WIN}
+                  </div>
+                  <div className="zan-arc-dropzone-actions">
+                    <button
+                      type="button"
+                      className="zan-settings-chip-btn"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      Choose file…
+                    </button>
+                    {isMac && (
+                      <button
+                        type="button"
+                        className="zan-settings-chip-btn"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(ARC_COPY_CMD_MAC).catch(() => {});
+                          setNotice("Copied macOS command — run in Terminal, then click Paste JSON.");
+                        }}
+                      >
+                        Copy macOS command
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="zan-settings-chip-btn"
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.readText()
+                          .then((txt) => parseArcText(txt))
+                          .catch(() => setArcError("Clipboard read blocked — paste directly into the box below."));
+                      }}
+                    >
+                      Paste JSON
+                    </button>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        void handleArcFile(e.target.files?.[0]);
+                        e.target.value = "";
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <textarea
+                  className="zan-arc-textarea"
+                  aria-label="Arc StorableSidebar.json content"
+                  placeholder="Or paste StorableSidebar.json here…"
+                  rows={3}
+                  value={arcText}
+                  onChange={(e) => parseArcText(e.target.value)}
+                />
+
+                {notice && (
+                  <div className="zan-settings-notice" role="status" aria-live="polite">
+                    {notice}
+                  </div>
+                )}
+
+                {arcError && (
+                  <div className="zan-arc-error" role="alert">
+                    {arcError}
+                  </div>
+                )}
+
+                {arcPreview && (
+                  <div className="zan-arc-preview">
+                    <div className="zan-arc-preview-summary">
+                      Found <strong>{arcPreview.spaces.length}</strong>{" "}
+                      {arcPreview.spaces.length === 1 ? "Space" : "Spaces"} ·{" "}
+                      <strong>{arcPreview.favorites.length}</strong> Favorites ·{" "}
+                      <strong>{arcPreview.totalFolders}</strong> Folders ·{" "}
+                      <strong>{arcPreview.totalPinnedTabs}</strong> Pinned tabs
+                    </div>
+                    <div className="zan-arc-space-pills">
+                      {arcPreview.spaces.slice(0, 8).map((sp, i) => (
+                        <span key={`${sp.name}-${i}`} className="zan-arc-space-pill">
+                          <span
+                            className="zan-swatch-dot"
+                            style={{ background: sp.accentHex || "var(--accent)" }}
+                          />
+                          <span>{sp.name}</span>
+                        </span>
+                      ))}
+                    </div>
+                    {arcPreview.totalUnpinnedTabs > 0 && (
+                      <label className="zan-arc-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={arcIncludeUnpinned}
+                          onChange={(e) => setArcIncludeUnpinned(e.target.checked)}
+                        />
+                        <span>
+                          Also import {arcPreview.totalUnpinnedTabs} unpinned Today tabs as bookmarks
+                        </span>
+                      </label>
+                    )}
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="zan-settings-chip-btn is-selected"
+                        onClick={() => {
+                          const res = shell.importArcSidebar(arcPreview, {
+                            includeUnpinned: arcIncludeUnpinned,
+                          });
+                          setArcResult(res);
+                          setNotice("");
+                        }}
+                      >
+                        Import into Zan
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {arcResult && (
+                  <div className="zan-arc-success" role="status">
+                    Imported <strong>{arcResult.spacesAdded}</strong> spaces,{" "}
+                    <strong>{arcResult.favoritesAdded}</strong> favorites,{" "}
+                    <strong>{arcResult.foldersAdded}</strong> folders,{" "}
+                    <strong>{arcResult.bookmarksAdded}</strong> bookmarks
+                    {arcResult.skippedDuplicates > 0
+                      ? ` (${arcResult.skippedDuplicates} duplicates skipped).`
+                      : "."}
+                  </div>
+                )}
+              </div>
+
+              <div className="zan-settings-footer">
+                <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                  Safe &amp; idempotent — re-importing skips existing items
+                </span>
+                <button
+                  type="button"
+                  className="zan-settings-link-btn"
+                  onClick={() => openChromiumPage(() => void shell.executeCommand("openBookmarks"))}
+                >
+                  <ShellIcon name="bookmark" size={12} />
+                  <span>Open Bookmarks</span>
                 </button>
               </div>
             </div>

@@ -2623,17 +2623,22 @@ input:focus-visible,
   background: var(--wash-hover);
 }
 
-/* Zan Settings Modal (240px sidebar-safe & full-window centered) */
+/* Zan Settings Modal (240px sidebar-safe & full-window centered via ZanOverlayWidget) */
 .zan-settings-modal {
   position: fixed;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: min(420px, calc(100vw - 16px));
-  max-height: min(560px, calc(100vh - 24px));
+  width: min(460px, calc(100vw - 16px));
+  max-height: min(580px, calc(100vh - 24px));
   z-index: 60;
   display: flex;
   flex-direction: column;
+}
+
+.is-surface-overlay .zan-settings-modal {
+  width: min(580px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 40px));
 }
 
 .zan-settings-card {
@@ -2724,8 +2729,147 @@ input:focus-visible,
   flex-direction: column;
   gap: 5px;
   overflow-y: auto;
-  max-height: 330px;
+  max-height: 400px;
   padding-right: 2px;
+}
+
+.is-surface-overlay .zan-settings-list {
+  max-height: 460px;
+}
+
+.zan-settings-quick-links {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 360px) {
+  .zan-settings-quick-links {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.zan-settings-quick-links .zan-settings-link-btn {
+  justify-content: flex-start;
+  padding: 7px 9px;
+  border-radius: var(--sp-8);
+  background: var(--row-hover);
+}
+
+.zan-settings-quick-links .zan-settings-link-btn:hover {
+  background: var(--wash-hover);
+}
+
+.zan-arc-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 10px;
+  border-radius: var(--sp-8);
+  border: 1px dashed var(--sep-strong);
+  background: var(--row-hover);
+  text-align: center;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.zan-arc-dropzone.is-dragging {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.zan-arc-dropzone-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.zan-arc-dropzone-hint {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--ink-secondary);
+  word-break: break-all;
+}
+
+.zan-arc-dropzone-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.zan-arc-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: var(--sp-8);
+  border: 1px solid rgba(128, 128, 128, 0.24);
+  background: var(--row-hover);
+  color: var(--ink);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  padding: 7px 9px;
+  resize: vertical;
+  min-height: 56px;
+}
+
+.zan-arc-error {
+  font-size: 11px;
+  line-height: 1.35;
+  color: #e5484d;
+  padding: 6px 8px;
+  border-radius: var(--sp-8);
+  background: rgba(229, 72, 77, 0.12);
+}
+
+.zan-arc-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--sp-8);
+  background: var(--row-hover);
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.zan-arc-preview-summary {
+  line-height: 1.4;
+}
+
+.zan-arc-space-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.zan-arc-space-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-elevated);
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.zan-arc-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.zan-arc-success {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink);
+  padding: 8px 10px;
+  border-radius: var(--sp-8);
+  background: color-mix(in srgb, #22c55e 16%, transparent);
 }
 
 .zan-settings-row {

@@ -362,6 +362,10 @@ export function ShellOverlays({
                     {formatShortcutBinding(shell.shortcuts.open_settings, isMac)}
                   </span>
                 </button>
+                <button type="button" className="zan-menu-item" onClick={() => shell.runAction("import_from_arc")}>
+                  <ShellIcon name="layers" size={15} />
+                  <span className="zan-menu-item-label">Import from Arc…</span>
+                </button>
                 <button type="button" className="zan-menu-item" onClick={() => shell.runAction("open_settings")}>
                   <ShellIcon name="sliders" size={15} />
                   <span className="zan-menu-item-label">Chromium settings</span>
@@ -584,7 +588,10 @@ export function ShellOverlays({
               <button
                 type="button"
                 className="zan-menu-item"
-                onClick={() => shell.setOverlay({ kind: "settings" })}
+                onClick={() => {
+                  close();
+                  shell.openSettings("shortcuts");
+                }}
               >
                 <ShellIcon name="settings" size={14} />
                 <span className="zan-menu-item-label">Customize shortcuts…</span>
@@ -596,7 +603,12 @@ export function ShellOverlays({
 
       {/* Zan Settings Modal */}
       {shell.overlay.kind === "settings" && (
-        <SettingsModal shell={shell} isMac={isMac} onClose={close} />
+        <SettingsModal
+          shell={shell}
+          isMac={isMac}
+          initialTab={shell.overlay.initialTab}
+          onClose={close}
+        />
       )}
 
       {/* Capture Sheet (bottom-right) */}

@@ -31,6 +31,7 @@ import type {
   ZanNavHistoryResult,
   ZanOverlayRequest,
   ZanProfileInfo,
+  ZanSettingsTab,
   ZanShortcutBinding,
   ZanShortcutId,
   ZanShortcutMap,
@@ -40,6 +41,16 @@ import type {
   ZanWindowInfo,
 } from "./types";
 import { describeUpdateStatus, fetchUpdateStatus, type UpdateStatusPayload } from "./updateStatus";
+import {
+  compactTabActivityMap,
+  DEFAULT_AUTO_ARCHIVE_HOURS,
+  mergeArchivedTabLists,
+  normalizeAutoArchiveHours,
+  pruneArchivedTabs,
+  selectAutoArchiveCandidates,
+  type AutoArchiveHours,
+} from "./autoArchive";
+import { mergeArcImportIntoShellData, type ArcImportPreview, type ArcMergeResult } from "./arcImport";
 import { getZanBridge, type ZanBridge } from "./bridge";
 import { describePeekError, isPeekableUrl } from "./peek";
 import {
@@ -72,6 +83,7 @@ import {
 import {
   cleanTrackingUrl,
   createSpaceDefaultTheme,
+  isBlankOrNewTabUrl,
   isNavigableUrlLike,
   resolveNavigationInput,
   shellUrlParts,
@@ -128,7 +140,6 @@ const OVERLAY_FORWARDED_ACTIONS = new Set([
   "discard_tab",
   "reopen_tab",
   "shortcuts",
-  "open_zan_settings",
   "check_for_updates",
   "capture_screenshot",
   "copy_url",
@@ -606,11 +617,14 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
         )
       : parsed.history
     : base.history;
-  const archivedTabs = Array.isArray(parsed.archivedTabs)
-    ? needsSeedStrip
-      ? parsed.archivedTabs.filter((a) => !LEGACY_DEMO_ARCHIVED_IDS.has(a.id))
-      : parsed.archivedTabs
-    : base.archivedTabs;
+  const archivedTabs = pruneArchivedTabs(
+    Array.isArray(parsed.archivedTabs)
+      ? needsSeedStrip
+        ? parsed.archivedTabs.filter((a) => !LEGACY_DEMO_ARCHIVED_IDS.has(a.id))
+        : parsed.archivedTabs
+      : base.archivedTabs,
+    Date.now(),
+  );
   const downloads = Array.isArray(parsed.downloads)
     ? needsSeedStrip
       ? parsed.downloads.filter((d) => !LEGACY_DEMO_DOWNLOAD_IDS.has(d.id))
@@ -645,6 +659,11 @@ export function migrateLegacyNativeData(parsed: Partial<PersistedShellData>, bas
     tabMetaByUrl,
     pageZoomByHost:
       parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
+    autoArchiveHours: normalizeAutoArchiveHours(parsed.autoArchiveHours),
+    tabLastActiveByUrl:
+      parsed.tabLastActiveByUrl && typeof parsed.tabLastActiveByUrl === "object"
+        ? compactTabActivityMap(parsed.tabLastActiveByUrl)
+        : {},
   };
 }
 
@@ -725,6 +744,8 @@ export function defaultPersistedData(isNativeHost = false): PersistedShellData {
       appearanceOverride: "system",
       sidebarWidth: 240,
       pageZoomByHost: {},
+      autoArchiveHours: DEFAULT_AUTO_ARCHIVE_HOURS,
+      tabLastActiveByUrl: {},
     };
   }
 
@@ -911,10 +932,18 @@ function loadPersistedData(isNativeHost: boolean): PersistedShellData {
       boosts: Array.isArray(parsed.boosts) ? parsed.boosts : base.boosts,
       bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : base.bookmarks,
       history: Array.isArray(parsed.history) ? parsed.history : base.history,
-      archivedTabs: Array.isArray(parsed.archivedTabs) ? parsed.archivedTabs : base.archivedTabs,
+      archivedTabs: pruneArchivedTabs(
+        Array.isArray(parsed.archivedTabs) ? parsed.archivedTabs : base.archivedTabs,
+        Date.now(),
+      ),
       downloads: Array.isArray(parsed.downloads) ? parsed.downloads : base.downloads,
       tabMetaByUrl: parsed.tabMetaByUrl && typeof parsed.tabMetaByUrl === "object" ? parsed.tabMetaByUrl : base.tabMetaByUrl,
       pageZoomByHost: parsed.pageZoomByHost && typeof parsed.pageZoomByHost === "object" ? parsed.pageZoomByHost : base.pageZoomByHost,
+      autoArchiveHours: normalizeAutoArchiveHours(parsed.autoArchiveHours),
+      tabLastActiveByUrl:
+        parsed.tabLastActiveByUrl && typeof parsed.tabLastActiveByUrl === "object"
+          ? compactTabActivityMap(parsed.tabLastActiveByUrl)
+          : {},
     };
   } catch {
     const base = defaultPersistedData(isNativeHost);
@@ -1035,14 +1064,23 @@ export function useZanShell() {
   const [overlay, setOverlay] = useState<ActiveOverlay>(() => {
     if (surface === "overlay") {
       const intentParam = initialUrlParam("intent");
+      const scopeParam = initialUrlParam("scope");
+      if (intentParam === "settings") {
+        const initialTab: ZanSettingsTab =
+          scopeParam === "shortcuts" || scopeParam === "import" ? scopeParam : "general";
+        return { kind: "settings", initialTab };
+      }
       const intent: ZanCmdKIntent =
         intentParam === "navigate" || intentParam === "newTab" ? intentParam : "command";
-      const scope: ZanCmdKScope = initialUrlParam("scope") === "tabs" ? "tabs" : "all";
+      const scope: ZanCmdKScope = scopeParam === "tabs" ? "tabs" : "all";
       const q = initialUrlParam("q") || "";
       return { kind: "cmdk", intent, scope, initialQuery: q, seq: 1 };
     }
     if (initialView === "palette") {
       return { kind: "cmdk", intent: "command", scope: "all", initialQuery: "", seq: 1 };
+    }
+    if (initialView === "settings") {
+      return { kind: "settings", initialTab: "general" };
     }
     if (initialView === "spaceTheme") return { kind: "spaceTheme", spaceId: data.activeSpaceId };
     return { kind: "none" };
@@ -1164,10 +1202,17 @@ export function useZanShell() {
         if (req.targetWindowId) {
           overlayTargetWindowIdRef.current = req.targetWindowId;
         }
+        if (req.intent === "settings") {
+          const initialTab: ZanSettingsTab =
+            req.scope === "shortcuts" || req.scope === "import" ? req.scope : "general";
+          setOverlay({ kind: "settings", initialTab });
+          return;
+        }
+        const scope: ZanCmdKScope = req.scope === "tabs" ? "tabs" : "all";
         setOverlay({
           kind: "cmdk",
           intent: req.intent || "command",
-          scope: req.scope || "all",
+          scope,
           initialQuery: req.initialQuery || "",
           seq: Date.now(),
         });
@@ -1578,8 +1623,9 @@ export function useZanShell() {
 
   const openCmdK = useCallback(
     (req?: Partial<Omit<ZanOverlayRequest, "kind">>) => {
-      const intent: ZanCmdKIntent = req?.intent ?? "command";
-      const scope: ZanCmdKScope = req?.scope ?? "all";
+      const intent: ZanCmdKIntent =
+        req?.intent === "navigate" || req?.intent === "newTab" ? req.intent : "command";
+      const scope: ZanCmdKScope = req?.scope === "tabs" ? "tabs" : "all";
       const initialQuery = req?.initialQuery ?? "";
       // When the Chromium host provides a window-level floating overlay Widget, delegate to it
       // so Cmd+K floats centered across BrowserView instead of clipping inside the sidebar WebView.
@@ -1590,6 +1636,23 @@ export function useZanShell() {
         return;
       }
       setOverlay({ kind: "cmdk", intent, scope, initialQuery, seq: Date.now() });
+    },
+    [surface, hasOverlayHost, bridge, windowId],
+  );
+
+  const openSettings = useCallback(
+    (initialTab: ZanSettingsTab = "general") => {
+      // Reuse the window-level floating ZanOverlayWidget so Settings renders full-width (580px)
+      // centered over BrowserView instead of cramping into the 240px sidebar WebView.
+      if (surface === "shell" && hasOverlayHost && typeof bridge.openOverlay === "function") {
+        void bridge
+          .openOverlay({ kind: "cmdk", intent: "settings", scope: initialTab, initialQuery: "", targetWindowId: windowId })
+          .catch(() => {
+            setOverlay({ kind: "settings", initialTab });
+          });
+        return;
+      }
+      setOverlay({ kind: "settings", initialTab });
     },
     [surface, hasOverlayHost, bridge, windowId],
   );
@@ -1878,18 +1941,24 @@ export function useZanShell() {
   const closeTab = useCallback(
     async (id: number, kind: "closed" | "archived" = "closed") => {
       const target = tabs.find((t) => t.id === id);
-      if (!hasBrowserDataHost && target && target.url && target.url !== "chrome://newtab/") {
+      if (
+        (kind === "archived" || !hasBrowserDataHost) &&
+        target &&
+        target.url &&
+        target.url !== "chrome://newtab/"
+      ) {
+        const now = Date.now();
         const entry: ArchivedTabItem = {
-          id: `${kind}-${Date.now()}-${target.id}`,
+          id: `${kind}-${now}-${target.id}`,
           title: target.title || shellUrlParts(target.url).host || "Untitled",
           url: target.url,
           spaceId: target.spaceId,
-          archivedAt: Date.now(),
+          archivedAt: now,
           kind,
         };
         setData((prev) => ({
           ...prev,
-          archivedTabs: [entry, ...prev.archivedTabs].slice(0, 80),
+          archivedTabs: pruneArchivedTabs([entry, ...prev.archivedTabs], now),
         }));
       }
       await bridge.closeTab(id);
@@ -2232,7 +2301,15 @@ export function useZanShell() {
   // === Clear Today Tabs + Undo Toast ===
   const clearTodayTabs = useCallback(async () => {
     const toClose = tabs.filter(
-      (t) => t.spaceId === data.activeSpaceId && !t.pinned && !t.favoriteId && !t.folderId && !t.active,
+      (t) =>
+        t.spaceId === data.activeSpaceId &&
+        !t.pinned &&
+        !t.favoriteId &&
+        !t.folderId &&
+        !t.active &&
+        !t.playingAudio &&
+        !t.inPip &&
+        !t.splitId,
     );
     if (toClose.length === 0) return;
     const saved = toClose.map((t) => ({ title: t.title, url: t.url, spaceId: t.spaceId }));
@@ -2242,6 +2319,7 @@ export function useZanShell() {
     showToast({
       kind: "info",
       title: `Cleared ${saved.length} Today ${saved.length === 1 ? "tab" : "tabs"}`,
+      subtitle: "Saved in Library → Archived for 30 days",
       actionLabel: "Undo",
       onAction: () => {
         for (const item of saved) {
@@ -2951,19 +3029,142 @@ export function useZanShell() {
 
   // Single source of truth for /update-status.json (shared by UpdateBanner, Settings, Cmd+K).
   useEffect(() => {
-    if (surface !== "shell") return;
+    if (surface !== "shell" && overlay.kind !== "settings") return;
     let cancelled = false;
     const poll = async () => {
       const next = await fetchUpdateStatus();
       if (!cancelled && next) setUpdateStatus(next);
     };
     void poll();
+    if (surface !== "shell") {
+      return () => {
+        cancelled = true;
+      };
+    }
     const id = window.setInterval(poll, 60_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [surface]);
+  }, [surface, overlay.kind]);
+
+  // === Today Auto-Archive (default 12h idle) + 30-day Recently Cleaned ===
+  const autoArchiveHours = normalizeAutoArchiveHours(data.autoArchiveHours);
+  const tabLastActiveByIdRef = useRef<Record<number, number>>({});
+  const tabsRef = useRef<ShellTab[]>(tabs);
+  tabsRef.current = tabs;
+  const tabLastActiveByUrlRef = useRef<Record<string, number>>(data.tabLastActiveByUrl || {});
+  tabLastActiveByUrlRef.current = data.tabLastActiveByUrl || {};
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
+
+  const setAutoArchiveHours = useCallback(
+    (hours: AutoArchiveHours) => {
+      setData((prev) => ({ ...prev, autoArchiveHours: normalizeAutoArchiveHours(hours) }));
+    },
+    [setData],
+  );
+
+  // Track last-active timestamp for open tabs (persisted by URL, throttled to avoid localStorage churn).
+  useEffect(() => {
+    if (surface !== "shell" || tabs.length === 0) return;
+    const now = Date.now();
+    const urlUpdates: Record<string, number> = {};
+    let hasUrlUpdate = false;
+    for (const t of tabs) {
+      const url = t.url;
+      if (t.active) {
+        tabLastActiveByIdRef.current[t.id] = now;
+        const prevTs = tabLastActiveByUrlRef.current[url];
+        if (url && !isBlankOrNewTabUrl(url) && (!prevTs || now - prevTs >= 60_000)) {
+          urlUpdates[url] = now;
+          hasUrlUpdate = true;
+        }
+      } else {
+        if (tabLastActiveByIdRef.current[t.id] === undefined) {
+          const persisted = url ? tabLastActiveByUrlRef.current[url] : undefined;
+          tabLastActiveByIdRef.current[t.id] = persisted ?? now;
+          if (url && !isBlankOrNewTabUrl(url) && persisted === undefined) {
+            urlUpdates[url] = now;
+            hasUrlUpdate = true;
+          }
+        }
+      }
+    }
+    if (hasUrlUpdate) {
+      setData((prev) => ({
+        ...prev,
+        tabLastActiveByUrl: compactTabActivityMap({
+          ...(prev.tabLastActiveByUrl || {}),
+          ...urlUpdates,
+        }),
+      }));
+    }
+  }, [surface, tabs, setData]);
+
+  // Periodically sweep idle Today tabs older than autoArchiveHours (skips audio, PiP, pinned, favorite, folder, split, active).
+  useEffect(() => {
+    if (surface !== "shell" || autoArchiveHours <= 0) return;
+    let cancelled = false;
+    const sweepIdle = async () => {
+      if (cancelled || restoreActiveRef.current) return;
+      const now = Date.now();
+      const candidates = selectAutoArchiveCandidates(
+        tabsRef.current,
+        tabLastActiveByIdRef.current,
+        tabLastActiveByUrlRef.current,
+        now,
+        autoArchiveHours,
+      );
+      if (candidates.length === 0) return;
+      const saved = candidates.map((t) => ({ id: t.id, title: t.title, url: t.url }));
+      for (const tab of candidates) {
+        if (cancelled) return;
+        await closeTabRef.current(tab.id, "archived");
+      }
+      if (!cancelled) {
+        showToast({
+          kind: "info",
+          title: `Auto-archived ${saved.length} idle Today ${saved.length === 1 ? "tab" : "tabs"}`,
+          subtitle: "Kept in Library → Archived for 30 days",
+          actionLabel: "Undo",
+          onAction: () => {
+            for (const item of saved) {
+              void bridge.createTab(item.url);
+            }
+            setToast(null);
+          },
+        });
+      }
+    };
+    const initialTimer = window.setTimeout(() => void sweepIdle(), 10_000);
+    const intervalId = window.setInterval(() => void sweepIdle(), 5 * 60_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [surface, autoArchiveHours, restoreSettledSeq, bridge, showToast]);
+
+  // === Arc Migration Importer ===
+  const importArcSidebar = useCallback(
+    (preview: ArcImportPreview, options?: { includeUnpinned?: boolean }): ArcMergeResult => {
+      let result: ArcMergeResult | null = null;
+      setData((prev) => {
+        result = mergeArcImportIntoShellData(prev, preview, options);
+        return result.nextData;
+      });
+      // Fallback compute if React batches state updater asynchronously.
+      const finalResult = result ?? mergeArcImportIntoShellData(data, preview, options);
+      showToast({
+        kind: "success",
+        title: `Imported from Arc: ${finalResult.spacesAdded} spaces, ${finalResult.favoritesAdded} favorites`,
+        subtitle: `${finalResult.foldersAdded} folders · ${finalResult.bookmarksAdded} bookmarks`,
+      });
+      return finalResult;
+    },
+    [setData, data, showToast],
+  );
 
   const checkForUpdates = useCallback(async () => {
     setCheckingUpdates(true);
@@ -3186,7 +3387,10 @@ export function useZanShell() {
           await executeCommand("openSettings");
           break;
         case "open_zan_settings":
-          setOverlay({ kind: "settings" });
+          openSettings("general");
+          break;
+        case "import_from_arc":
+          openSettings("import");
           break;
         case "open_downloads":
           await executeCommand("openDownloads");
@@ -3244,6 +3448,7 @@ export function useZanShell() {
       triggerCapture,
       reloadShell,
       openCmdK,
+      openSettings,
       openExtensionsPage,
       surface,
       bridge.isNativeHost,
@@ -3271,6 +3476,9 @@ export function useZanShell() {
     updateStatus,
     checkingUpdates,
     checkForUpdates,
+    autoArchiveHours,
+    setAutoArchiveHours,
+    importArcSidebar,
     setAutoPipMode,
     toggleTabPictureInPicture,
       hasNativePagesHost,
@@ -3341,9 +3549,12 @@ export function useZanShell() {
   const effectiveBookmarks = hasBrowserDataHost ? nativeBookmarks : data.bookmarks;
   const effectiveHistory = hasBrowserDataHost ? nativeHistory : data.history;
   const effectiveDownloads = hasBrowserDataHost ? nativeDownloads : data.downloads;
-  // Preserve pre-v0.3.0 local archived entries below native TabRestore rows; new closes only write natively.
+  // Merge native TabRestore closed rows with persisted 30-day auto-archived Today tabs (deduped).
   const effectiveArchivedTabs = useMemo(
-    () => (hasBrowserDataHost ? [...nativeClosedTabs, ...data.archivedTabs] : data.archivedTabs),
+    () =>
+      hasBrowserDataHost
+        ? mergeArchivedTabLists(nativeClosedTabs, pruneArchivedTabs(data.archivedTabs, Date.now()))
+        : pruneArchivedTabs(data.archivedTabs, Date.now()),
     [hasBrowserDataHost, nativeClosedTabs, data.archivedTabs],
   );
 
@@ -3401,6 +3612,9 @@ export function useZanShell() {
     updateStatus,
     checkingUpdates,
     checkForUpdates,
+    autoArchiveHours,
+    setAutoArchiveHours,
+    importArcSidebar,
     setAutoPipMode,
     toggleTabPictureInPicture,
     extensions,
@@ -3466,6 +3680,7 @@ export function useZanShell() {
     overlay,
     setOverlay,
     openCmdK,
+    openSettings,
     closeCmdK,
     themePreview,
     setThemePreview,

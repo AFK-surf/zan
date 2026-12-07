@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { computeTopRowCaptionPadding, describeUpdateStatus, formatUpdateNotice } from "../core/updateStatus";
 import {
+  ARCHIVED_RETENTION_MS,
+  compactTabActivityMap,
+  isTabProtectedFromArchive,
+  mergeArchivedTabLists,
+  normalizeAutoArchiveHours,
+  pruneArchivedTabs,
+  selectAutoArchiveCandidates,
+} from "./autoArchive";
+import { mergeArcImportIntoShellData, parseArcSidebarJson } from "./arcImport";
+import type { ShellTab } from "./types";
+import {
   cleanTrackingUrl,
   contrastRatio,
   isBlankOrNewTabUrl,
@@ -1680,5 +1691,234 @@ describe("v0.3.0 host primitives wiring (2A–2E)", () => {
       "toggleTabPictureInPicture",
       "setAutoPipMode",
     ]);
+  });
+});
+
+describe("Wave 8A: Today 12h auto-archive, 30d retention & Arc migration importer", () => {
+  it("selects only idle unprotected Today tabs and preserves 30-day archive retention", () => {
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0);
+    const oldTs = now - 13 * 60 * 60 * 1000;
+    const recentTs = now - 2 * 60 * 60 * 1000;
+    const mkTab = (overrides: Partial<ShellTab> & { id: number; url: string }): ShellTab => ({
+      index: 0,
+      title: `Tab ${overrides.id}`,
+      pinned: false,
+      active: false,
+      loading: false,
+      splitId: null,
+      spaceId: "work",
+      folderId: "",
+      favoriteId: "",
+      playingAudio: false,
+      muted: false,
+      inPip: false,
+      unloaded: false,
+      readerMode: false,
+      ...overrides,
+    });
+
+    const tabs: ShellTab[] = [
+      mkTab({ id: 1, url: "https://active.example", active: true }),
+      mkTab({ id: 2, url: "https://idle-old.example" }),
+      mkTab({ id: 3, url: "https://idle-recent.example" }),
+      mkTab({ id: 4, url: "https://audible.example", playingAudio: true }),
+      mkTab({ id: 5, url: "https://pip.example", inPip: true }),
+      mkTab({ id: 6, url: "https://pinned.example", pinned: true }),
+      mkTab({ id: 7, url: "https://fav.example", favoriteId: "fav-1" }),
+      mkTab({ id: 8, url: "https://folder.example", folderId: "fl-1" }),
+      mkTab({ id: 9, url: "https://split.example", splitId: "split-1" }),
+      mkTab({ id: 10, url: "chrome://settings/" }),
+      mkTab({ id: 11, url: "https://untracked.example" }),
+    ];
+
+    const byId: Record<number, number> = {
+      1: oldTs,
+      2: oldTs,
+      3: recentTs,
+      4: oldTs,
+      5: oldTs,
+      6: oldTs,
+      7: oldTs,
+      8: oldTs,
+      9: oldTs,
+      10: oldTs,
+    };
+
+    expect(isTabProtectedFromArchive(tabs[0])).toBe(true);
+    expect(isTabProtectedFromArchive(tabs[1])).toBe(false);
+    expect(isTabProtectedFromArchive(tabs[3])).toBe(true);
+    expect(isTabProtectedFromArchive(tabs[4])).toBe(true);
+    expect(isTabProtectedFromArchive(tabs[8])).toBe(true);
+    expect(isTabProtectedFromArchive(tabs[9])).toBe(true);
+
+    // Off (0) selects nothing
+    expect(selectAutoArchiveCandidates(tabs, byId, {}, now, 0)).toEqual([]);
+    // 12h selects strictly tab #2 (idle-old)
+    const selected = selectAutoArchiveCandidates(tabs, byId, {}, now, 12);
+    expect(selected.map((t) => t.id)).toEqual([2]);
+    // 24h selects nothing for 13h idle tab
+    expect(selectAutoArchiveCandidates(tabs, byId, {}, now, 24)).toEqual([]);
+    // Persisted URL fallback works across restarts when tabId is fresh
+    const restarted = selectAutoArchiveCandidates(
+      [tabs[0], tabs[1]],
+      { 1: now },
+      { "https://idle-old.example": oldTs },
+      now,
+      12,
+    );
+    expect(restarted.map((t) => t.id)).toEqual([2]);
+    // Never closes the last remaining tab in a window
+    expect(selectAutoArchiveCandidates([tabs[1]], { 2: oldTs }, {}, now, 12)).toEqual([]);
+
+    // 30-day retention pruning + dedupe with native TabRestore
+    const pruned = pruneArchivedTabs(
+      [
+        { id: "fresh", title: "Fresh", url: "https://a.example", spaceId: "work", archivedAt: now - 1000, kind: "archived" },
+        {
+          id: "expired",
+          title: "Old",
+          url: "https://b.example",
+          spaceId: "work",
+          archivedAt: now - ARCHIVED_RETENTION_MS - 1000,
+          kind: "archived",
+        },
+      ],
+      now,
+    );
+    expect(pruned.map((p) => p.id)).toEqual(["fresh"]);
+
+    const merged = mergeArchivedTabLists(
+      [
+        { id: "native-dup", title: "Fresh", url: "https://a.example", spaceId: "work", archivedAt: now - 2000, kind: "closed" },
+        { id: "native-uniq", title: "Other", url: "https://c.example", spaceId: "work", archivedAt: now - 500, kind: "closed" },
+      ],
+      pruned,
+    );
+    expect(merged.map((m) => m.id)).toEqual(["native-uniq", "fresh"]);
+
+    expect(normalizeAutoArchiveHours(999)).toBe(12);
+    expect(normalizeAutoArchiveHours(0)).toBe(0);
+    expect(Object.keys(compactTabActivityMap({ a: 1, b: 2, c: 3 }, 2))).toEqual(["c", "b"]);
+  });
+
+  it("parses Arc StorableSidebar.json (legacy containerIDs & newContainerIDs) and merges idempotently", () => {
+    const sampleArc = JSON.stringify({
+      sidebar: {
+        containers: [
+          { global: {} },
+          {
+            topAppsContainerIDs: ["default", "top-apps-container"],
+            spaces: [
+              "sp-1",
+              {
+                id: "sp-1",
+                title: "Engineering",
+                newContainerIDs: [{ pinned: {} }, "sp1-pinned", { unpinned: {} }, "sp1-unpinned"],
+                customInfo: {
+                  windowTheme: {
+                    background: {
+                      single: {
+                        _0: {
+                          style: {
+                            color: {
+                              _0: {
+                                blendedSingleColor: { red: 0.2, green: 0.4, blue: 0.8 },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+              "sp-2",
+              {
+                id: "sp-2",
+                title: "Reading",
+                containerIDs: ["pinned", "sp2-pinned", "unpinned", "sp2-unpinned"],
+              },
+            ],
+            items: [
+              "top-apps-container",
+              { id: "top-apps-container", childrenIds: ["fav-1", "fav-bad"] },
+              "fav-1",
+              { id: "fav-1", parentID: "top-apps-container", data: { tab: { savedURL: "https://linear.app", savedTitle: "Linear" } } },
+              "fav-bad",
+              { id: "fav-bad", parentID: "top-apps-container", data: { tab: { savedURL: "javascript:alert(1)", savedTitle: "XSS" } } },
+              "sp1-pinned",
+              { id: "sp1-pinned", childrenIds: ["fl-1", "pin-1"] },
+              "fl-1",
+              { id: "fl-1", parentID: "sp1-pinned", title: "Docs", childrenIds: ["doc-1"], data: { list: {} } },
+              "doc-1",
+              { id: "doc-1", parentID: "fl-1", data: { tab: { savedURL: "https://react.dev", savedTitle: "React" } } },
+              "pin-1",
+              { id: "pin-1", parentID: "sp1-pinned", data: { tab: { savedURL: "https://github.com/AFK-surf/zan", savedTitle: "Zan" } } },
+              "sp1-unpinned",
+              { id: "sp1-unpinned", childrenIds: ["unp-1"] },
+              "unp-1",
+              { id: "unp-1", parentID: "sp1-unpinned", data: { tab: { savedURL: "https://news.ycombinator.com", savedTitle: "HN" } } },
+              "sp2-pinned",
+              { id: "sp2-pinned", childrenIds: ["read-1"] },
+              "read-1",
+              { id: "read-1", parentID: "sp2-pinned", data: { tab: { savedURL: "https://paulgraham.com", savedTitle: "PG" } } },
+            ],
+          },
+        ],
+      },
+    });
+
+    const preview = parseArcSidebarJson(sampleArc);
+    expect(preview.favorites.map((f) => f.url)).toEqual(["https://linear.app"]);
+    expect(preview.spaces.map((s) => s.name)).toEqual(["Engineering", "Reading"]);
+    expect(preview.spaces[0].accentHex).toBe("#3366CC");
+    expect(preview.totalFolders).toBe(1);
+    expect(preview.totalPinnedTabs).toBe(3);
+    expect(preview.totalUnpinnedTabs).toBe(1);
+
+    const baseData = defaultPersistedData(true);
+    const first = mergeArcImportIntoShellData(baseData, preview, { nowMs: 1_700_000_000_000 });
+    expect(first.spacesAdded).toBe(2);
+    expect(first.foldersAdded).toBe(1);
+    expect(first.favoritesAdded).toBe(1);
+    expect(first.bookmarksAdded).toBe(3);
+    expect(first.nextData.bookmarks.some((b) => b.url === "https://news.ycombinator.com")).toBe(false);
+
+    // Second merge is strictly idempotent (zero duplicates)
+    const second = mergeArcImportIntoShellData(first.nextData, preview, { nowMs: 1_700_000_000_001 });
+    expect(second.spacesAdded).toBe(0);
+    expect(second.foldersAdded).toBe(0);
+    expect(second.favoritesAdded).toBe(0);
+    expect(second.bookmarksAdded).toBe(0);
+    expect(second.skippedDuplicates).toBeGreaterThan(0);
+
+    // Optional includeUnpinned adds the unpinned tab cleanly
+    const withUnpinned = mergeArcImportIntoShellData(first.nextData, preview, {
+      includeUnpinned: true,
+      nowMs: 1_700_000_000_002,
+    });
+    expect(withUnpinned.bookmarksAdded).toBe(1);
+    expect(withUnpinned.nextData.bookmarks.some((b) => b.url === "https://news.ycombinator.com")).toBe(true);
+
+    // Invalid JSON rejected cleanly
+    expect(() => parseArcSidebarJson("{not json")).toThrow();
+  });
+
+  it("exposes Import from Arc in Cmd+K action catalog", () => {
+    const actions = buildActionCatalog({
+      activeTab: null,
+      spaces: [],
+      activeSpaceId: "work",
+      tabs: [],
+      bookmarks: [],
+      history: [],
+      closedCount: 0,
+      isMac: true,
+      sidebarCollapsed: false,
+      bookmarksBarVisible: false,
+      dark: false,
+      isNativeHost: true,
+    });
+    expect(actions.some((a) => a.id === "import_from_arc")).toBe(true);
   });
 });

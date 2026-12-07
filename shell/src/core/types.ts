@@ -13,6 +13,7 @@ import type {
   ZanPeekState,
   ZanProfileInfo,
   ZanReadableTextResult,
+  ZanSettingsTab,
   ZanSidebarState,
   ZanSiteSecurityInfo,
   ZanSnapshot,
@@ -35,6 +36,7 @@ export type {
   ZanPeekState,
   ZanProfileInfo,
   ZanReadableTextResult,
+  ZanSettingsTab,
   ZanSidebarState,
   ZanSiteSecurityInfo,
   ZanSnapshot,
@@ -42,9 +44,10 @@ export type {
   ZanWindowInfo,
 };
 
+import type { AutoArchiveHours } from "./autoArchive";
 import type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap } from "./shortcuts";
 
-export type { ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
+export type { AutoArchiveHours, ZanGlobalShortcutId, ZanShortcutBinding, ZanShortcutId, ZanShortcutMap };
 
 export type SpaceThemeMode = "auto" | "light" | "dark";
 
@@ -221,7 +224,7 @@ export type ActiveOverlay =
   | { kind: "folderSettings"; folderId: string; anchor: { x: number; y: number } }
   | { kind: "boosts"; host: string }
   | { kind: "shortcuts" }
-  | { kind: "settings" }
+  | { kind: "settings"; initialTab?: ZanSettingsTab }
   | { kind: "extensions"; anchor: { x: number; y: number } }
   | { kind: "blockedPopups" }
   | { kind: "navHistory"; direction: "back" | "forward"; anchor: { x: number; y: number } };
@@ -249,4 +252,6 @@ export interface PersistedShellData {
   pageZoomByHost: Record<string, number>;
   shortcuts?: Partial<ZanShortcutMap>;
   disabledGlobalShortcuts?: ZanGlobalShortcutId[];
+  autoArchiveHours?: AutoArchiveHours;
+  tabLastActiveByUrl?: Record<string, number>;
 }
