@@ -313,15 +313,16 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE5_PREHANDLE_
     );
   }
 
-  // Offset FindBar below the 32 DIP Windows compact auto-reveal topbar so
-  // FindBar never overlaps the revealed caption buttons (- [] X).
+  // Offset FindBar below the Windows compact auto-reveal topbar so FindBar
+  // never overlaps the revealed caption buttons (- [] X).
   out = replaceOnce(
     out,
     "  contents_bounds.Inset(gfx::Insets::TLBR(0, 0, 0, gfx::scrollbar_size()));\n  return multi_contents_view_->GetMirroredRect(contents_bounds);",
     `#if BUILDFLAG(IS_WIN)
   if (ShouldDrawVerticalTabStrip() &&
       zan::IsTopToolbarHiddenForBrowser(browser_) && !IsFullscreen()) {
-    contents_bounds.Inset(gfx::Insets::TLBR(32, 0, 0, gfx::scrollbar_size()));
+    contents_bounds.Inset(gfx::Insets::TLBR(zan::kZanCompactTopbarHeight, 0, 0,
+                                            gfx::scrollbar_size()));
     return multi_contents_view_->GetMirroredRect(contents_bounds);
   }
 #endif
@@ -330,8 +331,12 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE5_PREHANDLE_
     "browser_view:find_bar_compact_offset"
   );
 
-  // Intercept Ctrl+K (Win/Linux) and Cmd+K (macOS) before web pages/NTP can
-  // swallow them, while yielding during fullscreen or active Keyboard Lock.
+  // Intercept Ctrl+K (Win/Linux) and Cmd+K (macOS) preemptively ONLY on
+  // internal/blank pages (NTP, chrome://, about:blank) so web apps like
+  // Google Docs, Gmail, Slack, GitHub, Notion, Linear, and VS Code Web keep
+  // first-dibs on Ctrl/Cmd+K; when a web page does not preventDefault(),
+  // Chromium's non-reserved IDC_FOCUS_SEARCH accelerator routes through
+  // BrowserCommandController::HandleCommandWithDisposition to Zan's overlay.
   out = replaceOnce(
     out,
     "  content::KeyboardEventProcessingResult result =\n      browser_widget_->PreHandleKeyboardEvent(event);",
@@ -339,6 +344,12 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE5_PREHANDLE_
   if (zan::IsShellEnabled() &&
       event.GetType() == blink::WebInputEvent::Type::kRawKeyDown &&
       !IsFullscreen()) {
+    content::WebContents* active_wc = GetActiveWebContents();
+    const GURL& active_url =
+        active_wc ? active_wc->GetLastCommittedURL() : GURL::EmptyGURL();
+    const bool is_internal_or_blank =
+        !active_wc || active_url.is_empty() || active_url.SchemeIs("chrome") ||
+        active_url.spec() == "about:blank";
     auto* eam = ExclusiveAccessManager::From(browser_);
     const bool keyboard_locked =
         eam && eam->keyboard_lock_controller()->IsKeyboardLockActive();
@@ -352,7 +363,7 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE5_PREHANDLE_
 #else
     constexpr int kZanExpectedModifier = blink::WebInputEvent::kControlKey;
 #endif
-    if (!keyboard_locked &&
+    if (is_internal_or_blank && !keyboard_locked &&
         (modifiers & blink::WebInputEvent::kIsAutoRepeat) == 0 &&
         event.windows_key_code == ui::VKEY_K &&
         (modifiers & kZanShortcutMask) == kZanExpectedModifier &&
@@ -387,6 +398,12 @@ patchFile(
   (src) => {
     let out = replaceOnce(
       src,
+      '#include "base/memory/raw_ptr.h"',
+      '#include "base/memory/raw_ptr.h"\n#include "third_party/skia/include/core/SkColor.h"',
+      "caption_container_win_h:skcolor"
+    );
+    out = replaceOnce(
+      out,
       "  void OnWindowControlsOverlayEnabledChanged();",
       "  void OnWindowControlsOverlayEnabledChanged();\n  void SetZanCompactMode(bool enabled);",
       "caption_container_win_h:setter"
@@ -394,7 +411,7 @@ patchFile(
     out = replaceOnce(
       out,
       "  const raw_ptr<BrowserFrameViewWin> frame_view_;",
-      "  bool zan_compact_mode_ = false;\n  const raw_ptr<BrowserFrameViewWin> frame_view_;",
+      "  bool zan_compact_mode_ = false;\n  SkColor zan_compact_bg_color_ = SK_ColorTRANSPARENT;\n  const raw_ptr<BrowserFrameViewWin> frame_view_;",
       "caption_container_win_h:member"
     );
     return out;
@@ -434,8 +451,9 @@ void BrowserCaptionButtonContainer::OnThemeChanged() {
       frame_view_->GetBrowserView()->IsWindowControlsOverlayEnabled() ||
       zan_compact_mode_;
   if (needs_overlay_layer) {
-    SetBackground(
-        views::CreateSolidBackground(frame_view_->GetTitlebarColor()));
+    const SkColor bg = frame_view_->GetTitlebarColor();
+    zan_compact_bg_color_ = bg;
+    SetBackground(views::CreateSolidBackground(bg));
 
     // BrowserView paints to a layer, so this view must do the same to ensure
     // that it paints on top of the BrowserView.
@@ -443,6 +461,7 @@ void BrowserCaptionButtonContainer::OnThemeChanged() {
       SetPaintToLayer();
     }
   } else {
+    zan_compact_bg_color_ = SK_ColorTRANSPARENT;
     SetBackground(nullptr);
     DestroyLayer();
   }
@@ -452,10 +471,13 @@ void BrowserCaptionButtonContainer::OnThemeChanged() {
 void BrowserCaptionButtonContainer::SetZanCompactMode(bool enabled) {
   if (zan_compact_mode_ == enabled) {
     if (zan_compact_mode_) {
-      SetBackground(
-          views::CreateSolidBackground(frame_view_->GetTitlebarColor()));
-      if (layer()) {
-        SchedulePaint();
+      const SkColor bg = frame_view_->GetTitlebarColor();
+      if (bg != zan_compact_bg_color_) {
+        zan_compact_bg_color_ = bg;
+        SetBackground(views::CreateSolidBackground(bg));
+        if (layer()) {
+          SchedulePaint();
+        }
       }
     }
     return;
@@ -467,8 +489,9 @@ void BrowserCaptionButtonContainer::SetZanCompactMode(bool enabled) {
 void BrowserCaptionButtonContainer::OnThemeChanged() {
   if (frame_view_->GetBrowserView()->IsWindowControlsOverlayEnabled() ||
       zan_compact_mode_) {
-    SetBackground(
-        views::CreateSolidBackground(frame_view_->GetTitlebarColor()));
+    const SkColor bg = frame_view_->GetTitlebarColor();
+    zan_compact_bg_color_ = bg;
+    SetBackground(views::CreateSolidBackground(bg));
   }
   views::View::OnThemeChanged();
 }`,
@@ -564,7 +587,6 @@ patchFile(
       out,
       "constexpr int kIconTitleSpacing = 5;\n\n}  // namespace",
       `constexpr int kIconTitleSpacing = 5;
-constexpr int kZanCompactTopbarHeight = 32;
 constexpr int kZanCompactRevealTriggerHeight = 5;
 constexpr int kZanCompactHideHysteresis = 8;
 constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);
@@ -600,16 +622,37 @@ class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {
                         SkColor border_color,
                         const std::u16string& title,
                         int trailing_inset) {
-    SetBackground(views::CreateSolidBackground(bg_color));
-    SetBorder(views::CreateSolidSidedBorder(gfx::Insets::TLBR(0, 0, 1, 0),
-                                            border_color));
-    title_label_->SetEnabledColor(fg_color);
-    title_label_->SetText(title);
-    if (trailing_inset_ != trailing_inset) {
+    bool changed = false;
+    if (!appearance_initialized_ || bg_color != last_bg_color_) {
+      last_bg_color_ = bg_color;
+      SetBackground(views::CreateSolidBackground(bg_color));
+      changed = true;
+    }
+    if (!appearance_initialized_ || border_color != last_border_color_) {
+      last_border_color_ = border_color;
+      SetBorder(views::CreateSolidSidedBorder(gfx::Insets::TLBR(0, 0, 1, 0),
+                                              border_color));
+      changed = true;
+    }
+    if (!appearance_initialized_ || fg_color != last_fg_color_) {
+      last_fg_color_ = fg_color;
+      title_label_->SetEnabledColor(fg_color);
+      changed = true;
+    }
+    if (!appearance_initialized_ || title != last_title_) {
+      last_title_ = title;
+      title_label_->SetText(title);
+      changed = true;
+    }
+    if (!appearance_initialized_ || trailing_inset != trailing_inset_) {
       trailing_inset_ = trailing_inset;
       InvalidateLayout();
+      changed = true;
     }
-    SchedulePaint();
+    appearance_initialized_ = true;
+    if (changed) {
+      SchedulePaint();
+    }
   }
 
   void Layout(PassKey) override {
@@ -623,6 +666,11 @@ class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {
 
  private:
   raw_ptr<views::Label> title_label_ = nullptr;
+  bool appearance_initialized_ = false;
+  SkColor last_bg_color_ = SK_ColorTRANSPARENT;
+  SkColor last_fg_color_ = SK_ColorTRANSPARENT;
+  SkColor last_border_color_ = SK_ColorTRANSPARENT;
+  std::u16string last_title_;
   int trailing_inset_ = 0;
 };
 
@@ -869,7 +917,7 @@ gfx::Rect BrowserFrameViewWin::GetZanCompactTopbarBounds() const {
     }
   }
   return gfx::Rect(leading_x, WindowTopY(), std::max(0, width() - leading_x),
-                   kZanCompactTopbarHeight);
+                   zan::kZanCompactTopbarHeight);
 }
 
 void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {
@@ -949,7 +997,7 @@ void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {`,
     caption_button_container_->SetZanCompactMode(true);
     caption_button_container_->SetBounds(width() - preferred_size.width(),
                                          WindowTopY(), preferred_size.width(),
-                                         kZanCompactTopbarHeight);
+                                         zan::kZanCompactTopbarHeight);
     caption_button_container_->SetVisible(zan_compact_revealed_);
     if (zan_compact_topbar_) {
       zan_compact_topbar_->SetBoundsRect(GetZanCompactTopbarBounds());

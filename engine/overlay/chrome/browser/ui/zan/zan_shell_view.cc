@@ -12,8 +12,10 @@
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "components/input/native_web_keyboard_event.h"
 #include "components/sessions/core/session_id.h"
+#include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/blink/public/common/input/web_input_event.h"
@@ -161,7 +163,20 @@ void ZanShellView::RenderFrameDeleted(
 void ZanShellView::PrimaryMainFrameRenderProcessGone(
     base::TerminationStatus status) {
   draggable_region_.setEmpty();
+  // Fail open: restore Chromium's native top toolbar if the sidebar WebUI
+  // crashes so the user is never stranded without an address bar.
+  SetTopToolbarVisible(browser_, true);
   content::WebContentsObserver::PrimaryMainFrameRenderProcessGone(status);
+}
+
+void ZanShellView::DidFinishNavigation(
+    content::NavigationHandle* navigation_handle) {
+  if (navigation_handle && navigation_handle->IsInPrimaryMainFrame() &&
+      navigation_handle->IsErrorPage()) {
+    draggable_region_.setEmpty();
+    SetTopToolbarVisible(browser_, true);
+  }
+  content::WebContentsObserver::DidFinishNavigation(navigation_handle);
 }
 
 void ZanShellView::SyncInsetsToTag() {

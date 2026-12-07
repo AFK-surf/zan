@@ -83,6 +83,8 @@ class ZanShellView : public views::WebView {
   void RenderFrameDeleted(content::RenderFrameHost* render_frame_host) override;
   void PrimaryMainFrameRenderProcessGone(
       base::TerminationStatus status) override;
+  void DidFinishNavigation(
+      content::NavigationHandle* navigation_handle) override;
 
  private:
   void SyncInsetsToTag();

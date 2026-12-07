@@ -13,6 +13,7 @@ inline constexpr char kZanShellHost[] = "zan-shell.top-chrome";
 inline constexpr char kZanShellUrl[] = "chrome://zan-shell.top-chrome/";
 inline constexpr int kZanShellViewId = 0x5A414E01;
 inline constexpr int kZanHostProtocolVersion = 1;
+inline constexpr int kZanCompactTopbarHeight = 32;
 
 bool IsShellEnabled();
 bool IsTopToolbarHiddenByDefault();

@@ -31,7 +31,6 @@ source_set("zan") {
   public = [
     "zan_shell_ui.h",
     "zan_shell_view.h",
-    "zan_switches.h",
   ]
   sources = [
     "zan_data_bridge.cc",
