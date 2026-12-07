@@ -1008,7 +1008,7 @@ export function useZanShell() {
         showToast({
           kind: "info",
           title: "Multi-profile requires engine v0.3+",
-          subtitle: "Current Chromium host supports a single Profile.",
+          subtitle: "Current host supports a single Profile.",
         });
         return null;
       }

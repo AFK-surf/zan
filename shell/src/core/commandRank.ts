@@ -203,7 +203,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
       : []),
     ...(canWindowControls
       ? [
-          { id: "toggle_top_toolbar", title: topToolbarVisible ? "Hide top toolbar" : "Show top toolbar", subtitle: "Toggle Chromium's native top bar", shortcut: "", icon: "sliders", keywords: "toolbar top bar hide show chrome minimal" },
+          { id: "toggle_top_toolbar", title: topToolbarVisible ? "Hide top toolbar" : "Show top toolbar", subtitle: "Toggle native top toolbar", shortcut: "", icon: "sliders", keywords: "toolbar top bar hide show chrome minimal" },
           { id: "open_little_arc", title: "Open in Little Arc", subtitle: "Open current page in a quick popup window", shortcut: "", icon: "external-link", keywords: "little arc popup quick window" },
           { id: "new_window", title: "New window", subtitle: "Open a new browser window", shortcut: mod(isMac, "N"), icon: "layers", keywords: "new window browser" },
         ]
@@ -220,7 +220,7 @@ export function buildActionCatalog(ctx: CommandActionContext): ActionSpec[] {
     { id: "find", title: "Find in page", subtitle: "Search text on the current page", shortcut: mod(isMac, "F"), icon: "search", keywords: "find search text page" },
     { id: "toggle_devtools", title: "Developer tools", subtitle: "Elements, Console and Network", shortcut: isMac ? "⌥⌘I" : "Ctrl+Shift+I", icon: "terminal", keywords: "devtools inspector console network f12" },
     { id: "open_extensions", title: "Extensions", subtitle: "Manage Chrome extensions", shortcut: "", icon: "puzzle", keywords: "extensions addons plugins chrome" },
-    { id: "open_settings", title: "Open settings", subtitle: "Chromium & Zan preferences", shortcut: mod(isMac, ","), icon: "settings", keywords: "settings preferences options" },
+    { id: "open_settings", title: "Open settings", subtitle: "Browser & Zan preferences", shortcut: mod(isMac, ","), icon: "settings", keywords: "settings preferences options" },
     { id: "toggle_dark_chrome", title: dark ? "Light appearance" : "Dark appearance", subtitle: "Switch light and dark appearance", shortcut: shiftMod(isMac, "L"), icon: dark ? "sun" : "moon", keywords: "dark light mode theme appearance" },
     { id: "reload", title: "Reload page", subtitle: "Load this page again", shortcut: mod(isMac, "R"), icon: "refresh", keywords: "reload refresh page" },
     { id: "back", title: "Back", subtitle: "Previous page", shortcut: isMac ? "⌘[" : "Alt+Left", icon: "chevron-left", keywords: "back previous history" },
