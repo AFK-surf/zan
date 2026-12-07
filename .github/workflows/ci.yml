@@ -6,6 +6,7 @@ on:
       - "updater/**"
       - "shell/**"
       - "engine/scripts/**"
+      - "engine/overlay/**"
       - "scripts/release/**"
       - ".github/workflows/ci.yml"
   push:
@@ -14,6 +15,7 @@ on:
       - "updater/**"
       - "shell/**"
       - "engine/scripts/**"
+      - "engine/overlay/**"
       - "scripts/release/**"
 
 permissions:
@@ -42,7 +44,7 @@ jobs:
           CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"
           echo "Changed files:"
           echo "${CHANGED}"
-          if echo "${CHANGED}" | grep -qE '^(updater/|engine/scripts/|scripts/release/|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(updater/|engine/scripts/|engine/overlay/|scripts/release/|\.github/workflows/ci\.yml)'; then
             echo "updater=true" >> "$GITHUB_OUTPUT"
           else
             echo "updater=false" >> "$GITHUB_OUTPUT"

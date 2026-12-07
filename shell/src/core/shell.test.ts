@@ -91,6 +91,7 @@ import {
   pruneArchivedTabs,
   reconcileTabActivity,
   selectAutoArchiveCandidates,
+  waitForNativeTabGone,
   type PendingTabPlacement,
 } from "./autoArchive";
 
@@ -2046,5 +2047,48 @@ describe("Today auto-archive & two-frame Chromium tab placement", () => {
     });
     expect(nextSpaces4[77]).toBe("work");
     expect(pending.size).toBe(1);
+  });
+
+  it("waitForNativeTabGone settles fast on quick closes, tolerates slow pagehide/beforeunload, and rejects cancelled tabs", async () => {
+    const noSleep = async () => {};
+
+    // Fast tab disappears on poll #1
+    let pollsFast = 0;
+    const fastGone = await waitForNativeTabGone(
+      async () => {
+        pollsFast += 1;
+        return { tabs: [{ id: 1 }] };
+      },
+      2,
+      { sleep: noSleep },
+    );
+    expect(fastGone).toBe(true);
+    expect(pollsFast).toBe(1);
+
+    // Slow pagehide/beforeunload tab (~800ms) disappears on poll #4
+    let pollsSlow = 0;
+    const slowGone = await waitForNativeTabGone(
+      async () => {
+        pollsSlow += 1;
+        return { tabs: pollsSlow < 4 ? [{ id: 1 }, { id: 2 }] : [{ id: 1 }] };
+      },
+      2,
+      { sleep: noSleep },
+    );
+    expect(slowGone).toBe(true);
+    expect(pollsSlow).toBe(4);
+
+    // Cancelled beforeunload prompt keeps tab alive past all polls -> returns false
+    let pollsBlocked = 0;
+    const blockedGone = await waitForNativeTabGone(
+      async () => {
+        pollsBlocked += 1;
+        return { tabs: [{ id: 1 }, { id: 2 }] };
+      },
+      2,
+      { sleep: noSleep },
+    );
+    expect(blockedGone).toBe(false);
+    expect(pollsBlocked).toBe(5);
   });
 });

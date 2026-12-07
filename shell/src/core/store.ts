@@ -52,6 +52,7 @@ import {
   pruneArchivedTabs,
   reconcileTabActivity,
   selectAutoArchiveCandidates,
+  waitForNativeTabGone,
   type AutoArchiveHours,
   type PendingTabPlacement,
 } from "./autoArchive";
@@ -2070,13 +2071,13 @@ export function useZanShell() {
       if (closed === false) {
         return null;
       }
-      // On real Chromium, CloseWebContentsAt resolves immediately even when a beforeunload dialog
-      // intercepts closing and keeps the tab alive. Verify the tab actually disappeared before
-      // persisting an archived row or reporting success.
+      // On real Chromium, CloseWebContentsAt resolves immediately even when a pagehide/
+      // beforeunload listener delays teardown (180-1200ms) or a prompt keeps the tab alive.
+      // Poll progressively up to 1.6s so fast tabs settle in 60ms, slow-unload tabs still
+      // record their Recently Cleaned entry, and prompt-cancelled tabs never ghost-archive.
       if (bridge.isNativeHost) {
-        await new Promise((r) => window.setTimeout(r, 120));
-        const liveSnap = await bridge.getSnapshot().catch(() => null);
-        if (liveSnap && liveSnap.tabs.some((t) => t.id === id)) {
+        const gone = await waitForNativeTabGone(() => bridge.getSnapshot(), id);
+        if (!gone) {
           return null;
         }
       }
