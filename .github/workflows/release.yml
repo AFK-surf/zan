@@ -286,6 +286,20 @@ jobs:
           cat *.sha256 > SHA256SUMS.txt
           ls -lh
 
+      - name: Preflight R2 release feed credentials (official v* tags)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            if [[ -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" || -z "${ZAN_UPDATE_SIGNING_KEY}" ]]; then
+              echo "::error::Missing CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, or ZAN_UPDATE_SIGNING_KEY in 'release' environment; refusing to create a half-published official tag release without its signed R2 update feed." >&2
+              exit 1
+            fi
+          fi
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -326,10 +340,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" || -z "${ZAN_UPDATE_SIGNING_KEY}" ]]; then
-            if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
-              echo "::error::Missing CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, or ZAN_UPDATE_SIGNING_KEY in 'release' environment; refusing to ship an official tag without publishing the signed R2 update feed." >&2
-              exit 1
-            fi
             echo "::warning::Skipping R2 incremental feed publish (set CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and ZAN_UPDATE_SIGNING_KEY in the 'release' environment to enable)."
             exit 0
           fi

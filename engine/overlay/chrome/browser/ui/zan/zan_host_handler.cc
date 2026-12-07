@@ -52,11 +52,17 @@ namespace zan {
 
 namespace {
 
-GURL ResolveNavigationUrl(Profile* profile, const std::string& raw) {
+struct ResolvedNavigation {
+  GURL url;
+  ui::PageTransition transition = ui::PAGE_TRANSITION_TYPED;
+};
+
+ResolvedNavigation ResolveNavigationUrl(Profile* profile,
+                                        const std::string& raw) {
   std::string trimmed;
   base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &trimmed);
   if (trimmed.empty()) {
-    return GURL("chrome://newtab/");
+    return {GURL("chrome://newtab/"), ui::PAGE_TRANSITION_TYPED};
   }
   if (profile) {
     if (AutocompleteClassifier* classifier =
@@ -68,19 +74,20 @@ GURL ResolveNavigationUrl(Profile* profile, const std::string& raw) {
                            metrics::OmniboxEventProto::OTHER, &match,
                            /*alternate_nav_url=*/nullptr);
       if (match.destination_url.is_valid()) {
-        return match.destination_url;
+        return {match.destination_url, match.transition};
       }
     }
   }
   GURL parsed(trimmed);
   if (parsed.is_valid() && parsed.has_scheme()) {
-    return parsed;
+    return {parsed, ui::PAGE_TRANSITION_TYPED};
   }
   if (trimmed.find(' ') == std::string::npos &&
       trimmed.find('.') != std::string::npos) {
-    return GURL("https://" + trimmed);
+    return {GURL("https://" + trimmed), ui::PAGE_TRANSITION_TYPED};
   }
-  return GURL("https://www.google.com/search?q=" + trimmed);
+  return {GURL("https://www.google.com/search?q=" + trimmed),
+          ui::PAGE_TRANSITION_GENERATED};
 }
 
 int ResolveAllowedCommand(const std::string& command) {
@@ -562,8 +569,8 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
     const std::string* url = params.FindString("url");
     if (url && !url->empty()) {
       chrome::AddTabAt(browser,
-                       ResolveNavigationUrl(browser->GetProfile(), *url), -1,
-                       true);
+                       ResolveNavigationUrl(browser->GetProfile(), *url).url,
+                       -1, true);
     } else {
       ScopedBypassShortcutIntercept bypass;
       chrome::ExecuteCommand(browser, IDC_NEW_TAB);
@@ -684,9 +691,10 @@ void ZanHostHandler::HandleInvoke(const base::ListValue& args) {
       Reject(request_id, "tab_not_found");
       return;
     }
-    wc->GetController().LoadURL(
-        ResolveNavigationUrl(browser->GetProfile(), *raw_url),
-        content::Referrer(), ui::PAGE_TRANSITION_TYPED, std::string());
+    const ResolvedNavigation nav =
+        ResolveNavigationUrl(browser->GetProfile(), *raw_url);
+    wc->GetController().LoadURL(nav.url, content::Referrer(), nav.transition,
+                                std::string());
     Resolve(request_id, base::Value(true));
     return;
   }

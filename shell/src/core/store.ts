@@ -1348,7 +1348,9 @@ export function useZanShell() {
         return;
       }
       const payload = hasOmniboxHost ? trimmed : resolveNavigationInput(trimmed);
-      recordHistory(hasOmniboxHost && isNavigableUrlLike(trimmed) ? resolveNavigationInput(trimmed) : payload);
+      if (!hasOmniboxHost || isNavigableUrlLike(trimmed)) {
+        recordHistory(resolveNavigationInput(trimmed));
+      }
       await bridge.createTab(payload);
     },
     [bridge, hasOmniboxHost, recordHistory],
@@ -1383,7 +1385,9 @@ export function useZanShell() {
     async (raw: string, id?: number) => {
       const trimmed = raw.trim();
       const payload = hasOmniboxHost ? trimmed : resolveNavigationInput(trimmed);
-      recordHistory(hasOmniboxHost && isNavigableUrlLike(trimmed) ? resolveNavigationInput(trimmed) : payload);
+      if (!hasOmniboxHost || isNavigableUrlLike(trimmed)) {
+        recordHistory(resolveNavigationInput(trimmed));
+      }
       await bridge.navigate(payload, id);
     },
     [bridge, hasOmniboxHost, recordHistory],

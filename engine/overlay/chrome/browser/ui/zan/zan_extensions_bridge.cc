@@ -252,8 +252,15 @@ void ZanExtensionsBridge::OnExtensionHostDestroyed(
     content::BrowserContext* browser_context,
     extensions::ExtensionHost* host) {
   if (temp_toolbar_action_id_.empty() || !host || !browser_ ||
-      browser_context != browser_->GetProfile() ||
       host->extension_id() != temp_toolbar_action_id_) {
+    return;
+  }
+  Profile* host_profile =
+      browser_context ? Profile::FromBrowserContext(browser_context) : nullptr;
+  Profile* browser_profile = browser_->GetProfile();
+  if (!host_profile || !browser_profile ||
+      host_profile->GetOriginalProfile() !=
+          browser_profile->GetOriginalProfile()) {
     return;
   }
   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
