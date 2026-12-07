@@ -3,6 +3,8 @@ package delta
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -136,5 +138,66 @@ func TestBspatchExpected_RejectsSizeMismatchAndWin32DeltaParity(t *testing.T) {
 	dstWin := t.TempDir()
 	if _, err := ApplyDelta(oldWin, deltaFile, dstWin, stats.ToTreeSHA); err != nil {
 		t.Fatalf("win32-x64 ApplyDelta failed on 0644 base: %v", err)
+	}
+}
+
+type errReaderAt struct{ err error }
+
+func (e errReaderAt) ReadAt([]byte, int64) (int, error) { return 0, e.err }
+
+type countingReaderAt struct {
+	r     io.ReaderAt
+	calls int
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.calls++
+	return c.r.ReadAt(p, off)
+}
+
+func TestCachedReaderAt_EdgeCases(t *testing.T) {
+	// Spanning multiple 64 KiB blocks + non-aligned tail.
+	data := make([]byte, 3*oldCacheBlkSize+1234)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	counter := &countingReaderAt{r: bytes.NewReader(data)}
+	cr := newCachedReaderAt(counter)
+
+	// Negative offset must fail cleanly.
+	if _, err := cr.ReadAt(make([]byte, 4), -1); err == nil {
+		t.Fatal("expected error on negative offset")
+	}
+
+	// Cross-block read + repeated backward/forward seeks inside the same blocks must hit cache.
+	buf := make([]byte, 500)
+	n, err := cr.ReadAt(buf, oldCacheBlkSize-100)
+	if err != nil || n != 500 || !bytes.Equal(buf, data[oldCacheBlkSize-100:oldCacheBlkSize+400]) {
+		t.Fatalf("cross-block read mismatch: n=%d err=%v", n, err)
+	}
+	callsAfterFirst := counter.calls
+	for i := 0; i < 100; i++ {
+		off := int64(oldCacheBlkSize - 50 + (i%20)*10)
+		small := make([]byte, 32)
+		if rn, rerr := cr.ReadAt(small, off); rerr != nil || rn != 32 || !bytes.Equal(small, data[off:off+32]) {
+			t.Fatalf("cached seek %d mismatch: n=%d err=%v", i, rn, rerr)
+		}
+	}
+	if counter.calls != callsAfterFirst {
+		t.Fatalf("expected 0 extra underlying ReadAt calls on cached seeks, got %d", counter.calls-callsAfterFirst)
+	}
+
+	// Partial read past EOF returns exact remaining bytes + io.EOF.
+	tail := make([]byte, 200)
+	n, err = cr.ReadAt(tail, int64(len(data)-50))
+	if err != io.EOF || n != 50 || !bytes.Equal(tail[:50], data[len(data)-50:]) {
+		t.Fatalf("EOF tail read mismatch: n=%d err=%v", n, err)
+	}
+
+	// Underlying non-EOF error propagates without poisoning slot.
+	wantErr := errors.New("disk io error")
+	ecr := newCachedReaderAt(errReaderAt{err: wantErr})
+	if _, err := ecr.ReadAt(make([]byte, 8), 0); !errors.Is(err, wantErr) {
+		t.Fatalf("expected %v, got %v", wantErr, err)
 	}
 }
