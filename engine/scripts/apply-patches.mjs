@@ -1091,18 +1091,18 @@ patchFile(
 );
 
 patchFile(
-  "chrome/app/chrome_exe_main_mac.cc",
+  "chrome/app/chrome_exe_main_mac.c",
   "ZAN_LAUNCHER_TRAMPOLINE_V1",
   (src) => {
     let out = replaceOnce(
       src,
-      "#include <libgen.h>",
-      "#include <libgen.h>\n#include <limits.h>",
-      "chrome_exe_main_mac:limits"
+      "#include <stdlib.h>",
+      "#include <limits.h>\n#include <mach-o/dyld.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>",
+      "chrome_exe_main_mac_c:headers"
     );
     out = replaceOnce(
       out,
-      '__attribute__((visibility("default"))) int main(int argc, char* argv[]) {\n  partition_alloc::EarlyMallocZoneRegistration();',
+      '__attribute__((visibility("default"))) int main(int argc, char* argv[]) {\n  int rv = ChromeMain(argc, argv);',
       `#if !defined(HELPER_EXECUTABLE)
 // ZAN_LAUNCHER_TRAMPOLINE_V1: Allows Zan.app to set CFBundleExecutable = Chromium
 // so macOS AMFI binds Contents/embedded.provisionprofile (Touch ID WebAuthn)
@@ -1110,21 +1110,22 @@ patchFile(
 __attribute__((used)) const char kZanLauncherTrampolineMarker[] =
     "ZAN_LAUNCHER_TRAMPOLINE_V1";
 
-void MaybeExecZanLauncher(int argc, char* argv[]) {
+static void MaybeExecZanLauncher(int argc, char* argv[]) {
   const char* done = getenv("ZAN_LAUNCHER_DONE");
   if (done && strcmp(done, "1") == 0) {
     unsetenv("ZAN_LAUNCHER_DONE");
+    unsetenv("ZAN_UPDATE_APPLIED");
     return;
   }
   for (int i = 1; i < argc; ++i) {
-    const char* arg = UNSAFE_TODO(argv[i]);
+    const char* arg = argv[i];
     if (arg && (strcmp(arg, "--version") == 0 || strcmp(arg, "--help") == 0 ||
                 strcmp(arg, "-h") == 0)) {
       return;
     }
   }
   char exec_buf[PATH_MAX];
-  uint32_t exec_sz = static_cast<uint32_t>(sizeof(exec_buf));
+  uint32_t exec_sz = (uint32_t)sizeof(exec_buf);
   if (_NSGetExecutablePath(exec_buf, &exec_sz) != 0) {
     return;
   }
@@ -1137,14 +1138,14 @@ void MaybeExecZanLauncher(int argc, char* argv[]) {
   if (!slash || slash == self_path) {
     return;
   }
-  const size_t dir_len = UNSAFE_TODO(static_cast<size_t>(slash - self_path));
-  constexpr char kSuffix[] = "/ZanLauncher";
+  const size_t dir_len = (size_t)(slash - self_path);
+  static const char kSuffix[] = "/ZanLauncher";
   if (dir_len + sizeof(kSuffix) > sizeof(exec_buf)) {
     return;
   }
   char launcher_path[PATH_MAX];
-  UNSAFE_TODO(memcpy(launcher_path, self_path, dir_len));
-  UNSAFE_TODO(memcpy(launcher_path + dir_len, kSuffix, sizeof(kSuffix)));
+  memcpy(launcher_path, self_path, dir_len);
+  memcpy(launcher_path + dir_len, kSuffix, sizeof(kSuffix));
   if (access(launcher_path, X_OK) != 0) {
     return;
   }
@@ -1156,8 +1157,8 @@ __attribute__((visibility("default"))) int main(int argc, char* argv[]) {
 #if !defined(HELPER_EXECUTABLE)
   MaybeExecZanLauncher(argc, argv);
 #endif
-  partition_alloc::EarlyMallocZoneRegistration();`,
-      "chrome_exe_main_mac:launcher_trampoline"
+  int rv = ChromeMain(argc, argv);`,
+      "chrome_exe_main_mac_c:launcher_trampoline"
     );
     return out;
   }

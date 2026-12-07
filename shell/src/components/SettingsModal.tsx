@@ -253,8 +253,10 @@ export function SettingsModal({
               </div>
 
               <div className="zan-settings-list">
-                <div className="zan-settings-section-label">Sidebar shortcuts</div>
-                {ZAN_SHORTCUT_CATALOG.map((item) => {
+                <div className="zan-settings-section-label">Sidebar shortcuts (when sidebar focused)</div>
+                {ZAN_SHORTCUT_CATALOG.filter(
+                  (item) => !(shell.isNativeHost && item.id === "toggle_bookmarks_bar"),
+                ).map((item) => {
                   const binding = shell.shortcuts[item.id];
                   const isRecording = recordingId === item.id;
                   const formatted = formatShortcutBinding(binding, isMac);

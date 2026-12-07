@@ -22,14 +22,14 @@ test("apply-patches.mjs contains macOS Zan Safe Storage Keychain rename patch", 
   );
 });
 
-test("apply-patches.mjs contains ZAN_LAUNCHER_TRAMPOLINE_V1 patch for chrome_exe_main_mac.cc", () => {
-  assert.ok(applyPatchesSrc.includes('"chrome/app/chrome_exe_main_mac.cc"'));
+test("apply-patches.mjs contains pure-C ZAN_LAUNCHER_TRAMPOLINE_V1 patch for chrome_exe_main_mac.c", () => {
+  assert.ok(applyPatchesSrc.includes('"chrome/app/chrome_exe_main_mac.c"'));
   assert.ok(applyPatchesSrc.includes('"ZAN_LAUNCHER_TRAMPOLINE_V1"'));
   assert.ok(applyPatchesSrc.includes("#if !defined(HELPER_EXECUTABLE)"));
+  assert.ok(applyPatchesSrc.includes("static void MaybeExecZanLauncher("));
   assert.ok(applyPatchesSrc.includes('unsetenv("ZAN_LAUNCHER_DONE")'));
-  assert.ok(applyPatchesSrc.includes("MaybeExecZanLauncher(argc, argv);"));
-  // Guarded before EarlyMallocZoneRegistration so no heap allocation happens before zone setup.
+  assert.ok(applyPatchesSrc.includes('unsetenv("ZAN_UPDATE_APPLIED")'));
   const maybeIdx = applyPatchesSrc.indexOf("MaybeExecZanLauncher(argc, argv);");
-  const zoneIdx = applyPatchesSrc.indexOf("partition_alloc::EarlyMallocZoneRegistration();", maybeIdx);
-  assert.ok(maybeIdx > 0 && zoneIdx > maybeIdx);
+  const chromeMainIdx = applyPatchesSrc.indexOf("int rv = ChromeMain(argc, argv);", maybeIdx);
+  assert.ok(maybeIdx > 0 && chromeMainIdx > maybeIdx);
 });
