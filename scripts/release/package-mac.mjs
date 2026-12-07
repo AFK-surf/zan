@@ -25,6 +25,7 @@ import {
   EXPECTED_MACOS_BUNDLE_ID,
   EXPECTED_MACOS_TEAM_ID,
   getSigningIdentityCertSha256s,
+  ICLOUD_PASSKEY_ENTITLEMENT,
   LAUNCHER_TRAMPOLINE_MARKER,
   validateProvisionProfilePlistXml,
 } from "./provision-profile-mac.mjs";
@@ -353,6 +354,7 @@ try {
   // on secondary non-CFBundleExecutable Mach-O binaries in Contents/MacOS).
   let effectiveBrowserEntitlementsPath = browserEntitlementsPath;
   let embeddedTouchIdKeychainGroup = "";
+  let embeddedICloudPasskey = false;
   if (requireTouchId && (!provisionProfilePath || !isDeveloperId)) {
     throw new Error("--require-touchid requires Developer ID signing and --provision-profile.");
   }
@@ -388,11 +390,14 @@ try {
       buildTouchIdBrowserEntitlements(browserEntitlementsPath, mergedPlistPath, {
         appId: verified.appId,
         group: verified.group,
+        hasICloudPasskey: verified.hasICloudPasskey,
       });
       effectiveBrowserEntitlementsPath = mergedPlistPath;
       embeddedTouchIdKeychainGroup = verified.group;
+      embeddedICloudPasskey = Boolean(verified.hasICloudPasskey);
       console.log(
-        `Embedded verified Developer ID provisioning profile "${verified.name}" (expires ${verified.expirationDate}) -> enabling Touch ID keychain group ${verified.group}.`,
+        `Embedded verified Developer ID provisioning profile "${verified.name}" (expires ${verified.expirationDate}) -> ` +
+          `Touch ID group=${verified.group}, iCloud Keychain Passkeys=${embeddedICloudPasskey ? "enabled" : "not-in-profile"}.`,
       );
     }
   }
@@ -498,6 +503,9 @@ try {
         throw new Error(
           `Signed Chromium binary is missing Touch ID keychain-access-group ${embeddedTouchIdKeychainGroup}`,
         );
+      }
+      if (embeddedICloudPasskey && !binEnt.includes(ICLOUD_PASSKEY_ENTITLEMENT)) {
+        throw new Error(`Signed Chromium binary is missing iCloud Passkey entitlement ${ICLOUD_PASSKEY_ENTITLEMENT}`);
       }
       // Post-sign AMFI launch smoke test: catches any restricted-entitlement / profile mismatch
       // that would cause macOS AMFI to SIGKILL the browser on launch.
