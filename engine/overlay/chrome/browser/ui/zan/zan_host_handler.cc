@@ -149,10 +149,6 @@ void ZanHostHandler::StopObserving() {
   if (data_bridge_) {
     data_bridge_->StopObservingDownloads();
   }
-  if (shortcut_token_ != 0 && tag_ && tag_->browser()) {
-    UnregisterShortcutHandler(tag_->browser(), shortcut_token_);
-    shortcut_token_ = 0;
-  }
   peek_state_subscription_ = {};
   overlay_request_subscription_ = {};
 }
@@ -209,14 +205,6 @@ void ZanHostHandler::OnJavascriptAllowed() {
       if (data_bridge_) {
         data_bridge_->StartObservingDownloads(browser->GetProfile());
       }
-      shortcut_token_ = RegisterShortcutHandler(
-          browser,
-          base::BindRepeating(
-              [](base::WeakPtr<ZanHostHandler> self,
-                 const std::string& action) {
-                return self ? self->HandleBrowserShortcut(action) : false;
-              },
-              weak_factory_.GetWeakPtr()));
     }
   }
   SubscribeToNativeSurfaces();
@@ -281,49 +269,6 @@ void ZanHostHandler::EmitEvent(const std::string& type, base::Value payload) {
     return;
   }
   CallJavascriptFunction("window.__zanEmit", base::Value(type), payload);
-}
-
-bool ZanHostHandler::HandleBrowserShortcut(const std::string& action) {
-  if (!tag_ || !tag_->browser() || !IsJavascriptAllowed()) {
-    return false;
-  }
-  if (action == "toggle_sidebar") {
-    if (auto* ctrl = tag_->state_controller()) {
-      ctrl->RequestCollapse(!ctrl->IsCollapsed());
-      base::DictValue payload;
-      payload.Set("action", action);
-      EmitEvent("shortcut", base::Value(std::move(payload)));
-      return true;
-    }
-    return false;
-  }
-  ZanOverlayWidget* overlay = tag_->overlay();
-  if (!overlay) {
-    return false;
-  }
-  if (action == "focus_location") {
-    std::string initial;
-    if (TabStripModel* model = tag_->browser()->GetTabStripModel()) {
-      if (content::WebContents* wc = model->GetActiveWebContents()) {
-        const GURL& url = wc->GetLastCommittedURL();
-        if (url.is_valid() && url.spec() != "about:blank" &&
-            url.spec() != "chrome://newtab/") {
-          initial = url.spec();
-        }
-      }
-    }
-    return overlay->ShowFromHost("navigate", "all", initial);
-  }
-  if (action == "command_palette") {
-    return overlay->ShowFromHost("command", "all");
-  }
-  if (action == "new_tab") {
-    return overlay->ShowFromHost("newTab", "all");
-  }
-  if (action == "search_tabs") {
-    return overlay->ShowFromHost("command", "tabs");
-  }
-  return false;
 }
 
 std::optional<int> ZanHostHandler::FindTabIndexById(int tab_id) const {

@@ -8,6 +8,7 @@
 #include "base/strings/escape.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
@@ -20,6 +21,11 @@
 #include "ui/views/view.h"
 #include "url/gurl.h"
 
+#if BUILDFLAG(IS_WIN)
+#include <dwmapi.h>
+#include "ui/views/win/hwnd_util.h"
+#endif
+
 namespace zan {
 
 namespace {
@@ -28,6 +34,19 @@ namespace {
 // handing focus to a freshly opened Peek) before treating a deactivation as
 // "the user clicked back into the browser".
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
+// Grace window after Show() so Win32 HWND foreground handoff never dismisses
+// a freshly opened overlay.
+constexpr base::TimeDelta kShowActivationGrace = base::Milliseconds(300);
+// Deduplicates identical Show() calls arriving within the same keystroke.
+constexpr base::TimeDelta kDuplicateShowWindow = base::Milliseconds(150);
+
+std::string RequestSignature(const base::DictValue& request) {
+  const std::string* intent = request.FindString("intent");
+  const std::string* scope = request.FindString("scope");
+  const std::string* q = request.FindString("initialQuery");
+  return (intent ? *intent : "") + "|" + (scope ? *scope : "") + "|" +
+         (q ? *q : "");
+}
 
 void AppendQueryParam(std::string& url,
                       const char* key,
@@ -82,14 +101,24 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     return false;
   }
 
+  const base::TimeTicks now = base::TimeTicks::Now();
+  const std::string sig = RequestSignature(request);
+  const bool duplicate_burst =
+      IsShowing() && sig == last_show_signature_ &&
+      (now - last_show_time_) < kDuplicateShowWindow;
+
   if (!widget_) {
     EnsureWidget(request);
     if (!widget_) {
       return false;
     }
-  } else {
+  } else if (!duplicate_burst) {
     Dispatch(base::Value(std::move(request)));
   }
+
+  last_show_time_ = now;
+  last_show_signature_ = sig;
+  show_grace_until_ = now + kShowActivationGrace;
 
   if (!paint_as_active_lock_) {
     // Keep the browser frame painted active while the overlay owns focus, as
@@ -167,6 +196,9 @@ void ZanOverlayWidget::EnsureWidget(const base::DictValue& initial_request) {
   params.name = "ZanOverlayWidget";
   params.parent = browser_widget->GetNativeView();
   params.context = browser_widget->GetNativeWindow();
+  // Provide initial screen bounds at creation time so mixed-DPI monitors on
+  // Windows create the HWND on the browser's monitor with the right scale.
+  params.bounds = browser_widget->GetClientAreaBoundsInScreen();
   params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
   params.activatable = views::Widget::InitParams::Activatable::kYes;
   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
@@ -223,6 +255,26 @@ void ZanOverlayWidget::SyncBounds() {
   // Cover the whole client area; the overlay page draws its own dimmed
   // backdrop (click-to-dismiss) and centers the 640px palette with CSS.
   widget_->SetBounds(browser_widget->GetClientAreaBoundsInScreen());
+  ApplyWindowCorners();
+}
+
+void ZanOverlayWidget::ApplyWindowCorners() {
+#if BUILDFLAG(IS_WIN)
+  views::Widget* browser_widget = GetBrowserWidget();
+  if (!widget_ || !browser_widget) {
+    return;
+  }
+  HWND hwnd = views::HWNDForWidget(widget_.get());
+  if (!hwnd) {
+    return;
+  }
+  const bool square =
+      browser_widget->IsMaximized() || browser_widget->IsFullscreen();
+  const DWM_WINDOW_CORNER_PREFERENCE pref =
+      square ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
+  DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref,
+                        sizeof(pref));
+#endif
 }
 
 void ZanOverlayWidget::Dispatch(base::Value payload) {
@@ -241,6 +293,9 @@ void ZanOverlayWidget::Dispatch(base::Value payload) {
 
 void ZanOverlayWidget::HideIfFocusMovedToBrowser() {
   if (!IsShowing() || widget_->IsActive()) {
+    return;
+  }
+  if (base::TimeTicks::Now() < show_grace_until_) {
     return;
   }
   views::Widget* browser_widget = GetBrowserWidget();
@@ -262,7 +317,12 @@ void ZanOverlayWidget::OnWidgetBoundsChanged(views::Widget* widget,
 
 void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
                                                  bool active) {
-  if (widget != widget_.get() || active) {
+  if (!IsShowing()) {
+    return;
+  }
+  const bool overlay_deactivated = (widget == widget_.get() && !active);
+  const bool browser_activated = (widget == browser_widget_ && active);
+  if (!overlay_deactivated && !browser_activated) {
     return;
   }
   // Never hide re-entrantly from inside the activation notification; the

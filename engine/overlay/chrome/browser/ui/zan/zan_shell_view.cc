@@ -1,27 +1,64 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 
+#include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "components/input/native_web_keyboard_event.h"
 #include "components/sessions/core/session_id.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "third_party/blink/public/common/input/web_input_event.h"
+#include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
+#include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/draggable_region.h"
+#include "ui/gfx/geometry/point.h"
 #include "ui/views/controls/webview/web_contents_set_background_color.h"
 #include "url/gurl.h"
 
 namespace zan {
+
+namespace {
+
+bool IsCommandPaletteShortcut(const input::NativeWebKeyboardEvent& event) {
+  if (event.GetType() != blink::WebInputEvent::Type::kRawKeyDown) {
+    return false;
+  }
+  const int modifiers = event.GetModifiers();
+  if (modifiers & blink::WebInputEvent::kIsAutoRepeat) {
+    return false;
+  }
+  constexpr int kShortcutMask = blink::WebInputEvent::kShiftKey |
+                                blink::WebInputEvent::kControlKey |
+                                blink::WebInputEvent::kAltKey |
+                                blink::WebInputEvent::kMetaKey;
+#if BUILDFLAG(IS_MAC)
+  constexpr int kExpectedModifier = blink::WebInputEvent::kMetaKey;
+#else
+  constexpr int kExpectedModifier = blink::WebInputEvent::kControlKey;
+#endif
+  return event.windows_key_code == ui::VKEY_K &&
+         (modifiers & kShortcutMask) == kExpectedModifier;
+}
+
+}  // namespace
 
 ZanShellView::ZanShellView(
     BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller)
     : views::WebView(browser->GetProfile()),
       browser_(browser),
+      state_controller_(state_controller),
       window_id_(base::NumberToString(browser->GetSessionID().id())) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
@@ -31,6 +68,14 @@ ZanShellView::ZanShellView(
   overlay_ = std::make_unique<ZanOverlayWidget>(this, browser, state_controller,
                                                 peek_.get(), window_id_);
 
+  // Register native browser shortcuts directly on ZanShellView so Cmd+K /
+  // Ctrl+K / Cmd+L / Cmd+T work reliably even while the sidebar WebUI is
+  // loading, reloading, or crashed.
+  shortcut_token_ = RegisterShortcutHandler(
+      browser_,
+      base::BindRepeating(&ZanShellView::HandleBrowserShortcut,
+                          base::Unretained(this)));
+
   content::WebContents* wc = GetWebContents(GURL(kZanShellUrl));
   if (wc) {
     ZanShellWebContentsTag::CreateForWebContents(
@@ -38,11 +83,16 @@ ZanShellView::ZanShellView(
         overlay_.get(), peek_.get(), window_id_);
     views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
         wc, SK_ColorTRANSPARENT);
+    wc->SetSupportsDraggableRegions(true);
     LoadInitialURL(GURL(kZanShellUrl));
   }
 }
 
 ZanShellView::~ZanShellView() {
+  if (shortcut_token_ != 0 && browser_) {
+    UnregisterShortcutHandler(browser_, shortcut_token_);
+    shortcut_token_ = 0;
+  }
   ClearTopToolbarStateForBrowser(browser_);
   if (content::WebContents* wc = web_contents()) {
     if (auto* tag = ZanShellWebContentsTag::FromWebContents(wc)) {
@@ -69,12 +119,96 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   SyncInsetsToTag();
 }
 
+bool ZanShellView::IsPointInDraggableRegion(
+    const gfx::Point& point_in_shell_view) const {
+  return draggable_region_.contains(point_in_shell_view.x(),
+                                    point_in_shell_view.y());
+}
+
+void ZanShellView::DraggableRegionsChanged(
+    const std::vector<blink::mojom::DraggableRegionPtr>& regions,
+    content::WebContents* contents) {
+  if (contents != web_contents()) {
+    return;
+  }
+  draggable_region_ = gfx::DraggableRegionsToSkRegion(regions);
+}
+
+content::KeyboardEventProcessingResult ZanShellView::PreHandleKeyboardEvent(
+    content::WebContents* source,
+    const input::NativeWebKeyboardEvent& event) {
+  if (IsShellEnabled() && IsCommandPaletteShortcut(event) &&
+      ShowCommandOverlay("command", "all")) {
+    return content::KeyboardEventProcessingResult::HANDLED;
+  }
+  return views::WebView::PreHandleKeyboardEvent(source, event);
+}
+
+void ZanShellView::PrimaryPageChanged(content::Page& page) {
+  draggable_region_.setEmpty();
+  views::WebView::PrimaryPageChanged(page);
+}
+
+void ZanShellView::RenderFrameDeleted(
+    content::RenderFrameHost* render_frame_host) {
+  if (!web_contents() ||
+      render_frame_host == web_contents()->GetPrimaryMainFrame()) {
+    draggable_region_.setEmpty();
+  }
+  views::WebView::RenderFrameDeleted(render_frame_host);
+}
+
+void ZanShellView::PrimaryMainFrameRenderProcessGone(
+    base::TerminationStatus status) {
+  draggable_region_.setEmpty();
+  content::WebContentsObserver::PrimaryMainFrameRenderProcessGone(status);
+}
+
 void ZanShellView::SyncInsetsToTag() {
   if (content::WebContents* wc = web_contents()) {
     if (auto* tag = ZanShellWebContentsTag::FromWebContents(wc)) {
       tag->SetCaptionInsets(top_caption_inset_, leading_caption_inset_);
     }
   }
+}
+
+bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
+  if (!browser_) {
+    return false;
+  }
+  if (action == "toggle_sidebar") {
+    if (state_controller_) {
+      state_controller_->RequestCollapse(!state_controller_->IsCollapsed());
+      return true;
+    }
+    return false;
+  }
+  if (!overlay_) {
+    return false;
+  }
+  if (action == "focus_location") {
+    std::string initial;
+    if (TabStripModel* model = browser_->GetTabStripModel()) {
+      if (content::WebContents* wc = model->GetActiveWebContents()) {
+        const GURL& url = wc->GetLastCommittedURL();
+        if (url.is_valid() && url.spec() != "about:blank" &&
+            url.spec() != "chrome://newtab/") {
+          initial = url.spec();
+        }
+      }
+    }
+    return overlay_->ShowFromHost("navigate", "all", initial);
+  }
+  if (action == "command_palette") {
+    return overlay_->ShowFromHost("command", "all");
+  }
+  if (action == "new_tab") {
+    return overlay_->ShowFromHost("newTab", "all");
+  }
+  if (action == "search_tabs") {
+    return overlay_->ShowFromHost("command", "tabs");
+  }
+  return false;
 }
 
 BEGIN_METADATA(ZanShellView)

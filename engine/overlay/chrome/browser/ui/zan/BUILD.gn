@@ -1,13 +1,24 @@
-source_set("zan_hooks") {
+source_set("zan_switches") {
   public = [
-    "zan_hooks.h",
     "zan_switches.h",
   ]
   sources = [
-    "zan_hooks.cc",
     "zan_switches.cc",
   ]
   public_deps = [
+    "//base",
+  ]
+}
+
+source_set("zan_hooks") {
+  public = [
+    "zan_hooks.h",
+  ]
+  sources = [
+    "zan_hooks.cc",
+  ]
+  public_deps = [
+    ":zan_switches",
     "//base",
   ]
   deps = [
@@ -48,8 +59,10 @@ source_set("zan") {
   ]
   public_deps = [
     ":zan_hooks",
+    ":zan_switches",
     "//base",
     "//content/public/browser",
+    "//skia",
     "//ui/base/metadata",
     "//ui/views/controls/webview",
   ]
@@ -82,6 +95,7 @@ source_set("zan") {
     "//components/bookmarks/common",
     "//components/download/public/common:public",
     "//components/history/core/browser",
+    "//components/input",
     "//components/keyed_service/core",
     "//components/prefs",
     "//components/security_state/content",
@@ -100,6 +114,7 @@ source_set("zan") {
     "//services/network/public/mojom",
     "//skia",
     "//third_party/blink/public/common:headers",
+    "//third_party/blink/public/mojom:mojom_platform",
     "//ui/base",
     "//ui/color:color_headers",
     "//ui/events",
@@ -111,4 +126,7 @@ source_set("zan") {
     "//ui/views",
     "//url",
   ]
+  if (is_win) {
+    libs = [ "dwmapi.lib" ]
+  }
 }

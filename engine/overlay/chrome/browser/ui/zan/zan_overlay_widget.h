@@ -9,6 +9,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_multi_source_observation.h"
+#include "base/time/time.h"
 #include "base/values.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
@@ -93,6 +94,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void DestroyWidget();
   void DetachTagFromSurfaces();
   void SyncBounds();
+  void ApplyWindowCorners();
   void Dispatch(base::Value payload);
   void HideIfFocusMovedToBrowser();
 
@@ -106,6 +108,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
   raw_ptr<views::WebView> web_view_ = nullptr;
   raw_ptr<views::Widget> browser_widget_ = nullptr;
   std::unique_ptr<views::Widget::PaintAsActiveLock> paint_as_active_lock_;
+
+  base::TimeTicks show_grace_until_;
+  base::TimeTicks last_show_time_;
+  std::string last_show_signature_;
 
   RequestCallbackList request_callbacks_;
   std::optional<base::DictValue> pending_request_;
