@@ -38,6 +38,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_profile_delete.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
@@ -339,7 +340,9 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
     collection->ForEach(
         [&any_host](BrowserWindowInterface* b) {
           if (b && b->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
-              !IsMemberBrowser(b)) {
+              !IsMemberBrowser(b) && b->GetProfile() &&
+              !b->GetProfile()->IsOffTheRecord() &&
+              !b->GetProfile()->IsGuestSession()) {
             any_host = b;
             return false;
           }
@@ -367,11 +370,13 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
 
 void StartLegacyLocalStorageMigration(Profile* profile,
                                       const std::string& profile_id,
-                                      bool use_fallback_origin);
+                                      bool use_fallback_origin,
+                                      uint64_t migration_token = 0);
 
 void OnLegacyLocalStorageLoaded(
     std::string profile_id,
     bool use_fallback_origin,
+    uint64_t migration_token,
     std::shared_ptr<bool> settled,
     std::unique_ptr<mojo::Remote<blink::mojom::StorageArea>> /*area*/,
     std::vector<blink::mojom::KeyValuePtr> data) {
@@ -379,6 +384,10 @@ void OnLegacyLocalStorageLoaded(
     return;
   }
   *settled = true;
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           migration_token)) {
+    return;
+  }
   auto* store = ZanSharedStore::GetInstance();
   if (!store || !ZanSharedStore::IsSafeProfileId(profile_id)) {
     GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
@@ -408,7 +417,8 @@ void OnLegacyLocalStorageLoaded(
       }
       if (loaded_match) {
         StartLegacyLocalStorageMigration(loaded_match, profile_id,
-                                         /*use_fallback_origin=*/true);
+                                         /*use_fallback_origin=*/true,
+                                         migration_token);
       } else {
         GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
       }
@@ -577,8 +587,14 @@ void OnLegacyLocalStorageLoaded(
   profile_patch.Set("migratedFromLegacyLocalStorage", true);
 
   auto write_profile_step = base::BindOnce(
-      [](std::string pid, base::DictValue p_patch, bool global_ok,
+      [](std::string pid, uint64_t tok, base::DictValue p_patch, bool global_ok,
          uint64_t /*ver*/, std::string /*err*/, base::DictValue /*applied*/) {
+        // Re-verify migration is still active before queuing WriteProfile so a
+        // Profile deleted (or cancelled & restarted) while WriteGlobal was in
+        // flight can NEVER be written back after DeleteProfile!
+        if (!GlobalProfileMigrationGate().IsMigrationTokenActive(pid, tok)) {
+          return;
+        }
         if (!global_ok) {
           GlobalProfileMigrationGate().OnMigrationFinished(pid, false);
           return;
@@ -591,15 +607,24 @@ void OnLegacyLocalStorageLoaded(
         s->WriteProfile(
             pid, std::move(p_patch), /*origin_id=*/0,
             base::BindOnce(
-                [](std::string inner_pid, bool prof_ok, uint64_t /*ver*/,
-                   std::string /*err*/, base::DictValue /*applied*/) {
+                [](std::string inner_pid, uint64_t inner_tok, bool prof_ok,
+                   uint64_t /*ver*/, std::string /*err*/,
+                   base::DictValue /*applied*/) {
+                  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(
+                          inner_pid, inner_tok)) {
+                    return;
+                  }
                   GlobalProfileMigrationGate().OnMigrationFinished(inner_pid,
                                                                    prof_ok);
                 },
-                pid));
+                pid, tok));
       },
-      profile_id, std::move(profile_patch));
+      profile_id, migration_token, std::move(profile_patch));
 
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           migration_token)) {
+    return;
+  }
   if (!global_patch.empty()) {
     store->WriteGlobal(std::move(global_patch), /*origin_id=*/0,
                        std::move(write_profile_step));
@@ -611,7 +636,16 @@ void OnLegacyLocalStorageLoaded(
 
 void StartLegacyLocalStorageMigration(Profile* profile,
                                       const std::string& profile_id,
-                                      bool use_fallback_origin) {
+                                      bool use_fallback_origin,
+                                      uint64_t migration_token) {
+  const uint64_t effective_token =
+      migration_token != 0
+          ? migration_token
+          : GlobalProfileMigrationGate().ActiveMigrationToken(profile_id);
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           effective_token)) {
+    return;
+  }
   if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession() ||
       !ZanSharedStore::IsSafeProfileId(profile_id)) {
     GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
@@ -636,18 +670,22 @@ void StartLegacyLocalStorageMigration(Profile* profile,
       blink::StorageKey::CreateFirstParty(url::Origin::Create(origin_url));
   control->BindStorageArea(key, raw_area->BindNewPipeAndPassReceiver());
   raw_area->set_disconnect_handler(base::BindOnce(
-      [](std::string pid, std::shared_ptr<bool> done) {
+      [](std::string pid, uint64_t tok, std::shared_ptr<bool> done) {
         if (*done) {
           return;
         }
         *done = true;
+        if (!GlobalProfileMigrationGate().IsMigrationTokenActive(pid, tok)) {
+          return;
+        }
         GlobalProfileMigrationGate().OnMigrationFinished(pid, false);
       },
-      profile_id, settled));
+      profile_id, effective_token, settled));
   (*raw_area)->GetAll(
       mojo::NullRemote(),
       base::BindOnce(&OnLegacyLocalStorageLoaded, profile_id,
-                     use_fallback_origin, settled, std::move(area)));
+                     use_fallback_origin, effective_token, settled,
+                     std::move(area)));
 }
 
 }  // namespace
@@ -762,7 +800,75 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
   }
 }
 
+namespace {
+
+bool& OrphanReconcileNeeded() {
+  static bool needed = true;
+  return needed;
+}
+
+bool& OrphanReconcileInFlight() {
+  static bool in_flight = false;
+  return in_flight;
+}
+
+void MaybeReconcileOrphanedProfiles() {
+  if (!OrphanReconcileNeeded() || OrphanReconcileInFlight()) {
+    return;
+  }
+  auto* store = ZanSharedStore::GetInstance();
+  ProfileManager* pm =
+      g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  if (!store || !pm) {
+    return;
+  }
+  std::set<std::string> live_ids;
+  std::string visible_fallback_pid;
+  std::string any_fallback_pid;
+  for (ProfileAttributesEntry* entry :
+       pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+    if (!entry) {
+      continue;
+    }
+    const std::string pid = entry->GetPath().BaseName().AsUTF8Unsafe();
+    if (!ZanSharedStore::IsSafeProfileId(pid)) {
+      continue;
+    }
+    // Retain ALL registered Chromium Profile IDs (including temporarily omitted
+    // entries during profile creation) so startup reconciliation NEVER deletes
+    // state belonging to a still-registered Profile; prefer visible entries
+    // only when picking the survivor fallback ID.
+    live_ids.insert(pid);
+    if (pid == "Default" || any_fallback_pid.empty()) {
+      any_fallback_pid = pid;
+    }
+    if (!entry->IsOmitted() &&
+        (pid == "Default" || visible_fallback_pid.empty())) {
+      visible_fallback_pid = pid;
+    }
+  }
+  std::string fallback_pid = !visible_fallback_pid.empty()
+                                 ? std::move(visible_fallback_pid)
+                                 : std::move(any_fallback_pid);
+  if (live_ids.empty()) {
+    return;
+  }
+  OrphanReconcileInFlight() = true;
+  store->ReconcileOrphanedProfiles(
+      std::move(live_ids), std::move(fallback_pid),
+      base::BindOnce([](bool ok, uint64_t /*ver*/, std::string /*err*/,
+                        base::DictValue /*applied*/) {
+        OrphanReconcileInFlight() = false;
+        if (ok) {
+          OrphanReconcileNeeded() = false;
+        }
+      }));
+}
+
+}  // namespace
+
 void ZanInvarSidebar::RefreshSharedStoreState() {
+  MaybeReconcileOrphanedProfiles();
   BrowserWindowInterface* active = GetActiveBrowser();
   Profile* prof = active ? active->GetProfile() : nullptr;
   if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession()) {
@@ -1024,6 +1130,28 @@ bool ZanInvarSidebar::Init() {
                     }
                   }
                 }
+                if (scope && *scope == "deleteProfile") {
+                  if (changed_pid && !changed_pid->empty()) {
+                    if (GlobalProfileDeleteCoordinator().IsExcluded(
+                            *changed_pid)) {
+                      // Active/committed Chromium Profile deletion: lock in
+                      // kDeleting so a still-closing window cannot re-trigger
+                      // legacy zan.shell.v1 migration on a not_found read.
+                      GlobalProfileMigrationGate().MarkDeleting(*changed_pid);
+                    } else {
+                      // Legacy `deleteProfileState` only cleared Zan state for
+                      // a still-live Profile: reset gate so it remains writable.
+                      GlobalProfileMigrationGate().ResetProfile(*changed_pid);
+                    }
+                    self->tab_placements_by_profile_.erase(*changed_pid);
+                  }
+                  if (const base::DictValue* data = payload.FindDict("data")) {
+                    if (const base::ListValue* remaining_spaces =
+                            data->FindList("spaces")) {
+                      self->cached_spaces_ = remaining_spaces->Clone();
+                    }
+                  }
+                }
                 if (scope && *scope == "profile" && changed_pid &&
                     *changed_pid != self->GetActiveProfileId()) {
                   return;
@@ -1033,6 +1161,11 @@ bool ZanInvarSidebar::Init() {
               weak_factory_.GetWeakPtr()));
     }
     RefreshSharedStoreState();
+  }
+  if (!profile_storage_observation_.IsObserving() && g_browser_process &&
+      g_browser_process->profile_manager()) {
+    profile_storage_observation_.Observe(
+        &g_browser_process->profile_manager()->GetProfileAttributesStorage());
   }
 
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
@@ -1264,6 +1397,24 @@ void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+}
+
+void ZanInvarSidebar::OnProfileAdded(const base::FilePath& profile_path) {
+  const std::string pid = profile_path.BaseName().AsUTF8Unsafe();
+  if (pid.empty()) {
+    return;
+  }
+  GlobalProfileDeleteCoordinator().ClearCommitted(pid);
+  GlobalProfileMigrationGate().ResetProfile(pid);
+}
+
+void ZanInvarSidebar::OnProfileWasRemoved(const base::FilePath& profile_path,
+                                          const std::u16string& /*name*/) {
+  const std::string pid = profile_path.BaseName().AsUTF8Unsafe();
+  if (pid.empty()) {
+    return;
+  }
+  GlobalProfileDeleteCoordinator().ClearCommitted(pid);
 }
 
 // static

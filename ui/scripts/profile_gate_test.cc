@@ -202,6 +202,91 @@ int main() {
            "empty space ID maps to empty");
   }
 
+  // 9. MarkDeleting blocks writes AND suppresses legacy LocalStorage migration
+  //    on subsequent OnStoreRead("ok", "not_found"), preventing resurrection of
+  //    a deleting/deleted Profile; CancelDeletion restores cleanly on cancel
+  //    (regression for PR #53 Astra R1 P1 #4).
+  {
+    ProfileMigrationGate gate;
+    gate.OnStoreRead("Profile 1", "ok", "ok");
+    Expect(gate.IsWritable("Profile 1"), "Profile 1 initially writable");
+
+    gate.MarkDeleting("Profile 1");
+    Expect(!gate.IsWritable("Profile 1"), "kDeleting blocks Profile writes");
+    Expect(gate.OnStoreRead("Profile 1", "ok", "not_found") ==
+               StoreReadAction::kNone,
+           "kDeleting suppresses legacy LocalStorage migration on not_found");
+    Expect(gate.OnStoreRead("Profile 1", "ok", "ok") == StoreReadAction::kNone,
+           "kDeleting stays locked even if stale read returns ok");
+    Expect(!gate.IsWritable("Profile 1"), "still non-writable while kDeleting");
+
+    // Late migration callback cannot unlock kDeleting.
+    gate.OnMigrationFinished("Profile 1", true);
+    Expect(!gate.IsWritable("Profile 1"),
+           "late migration finish cannot unlock kDeleting");
+
+    // User cancels beforeunload -> CancelDeletion unlocks clean re-read.
+    gate.CancelDeletion("Profile 1");
+    Expect(gate.IsWritable("Profile 1"),
+           "post-cancel kReady Profile 1 restored synchronously");
+    Expect(gate.OnStoreRead("Profile 1", "ok", "ok") == StoreReadAction::kNone,
+           "post-cancel healthy read succeeds");
+  }
+
+  // 10. Deleting DURING in-flight legacy migration and cancelling MUST NOT
+  //     restore stuck kMigrating; next healthy read must restart migration
+  //     (regression for PR #53 Astra R2 P1 #3).
+  {
+    ProfileMigrationGate gate;
+    Expect(gate.OnStoreRead("Profile 2", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "fresh profile starts legacy migration");
+    Expect(gate.state("Profile 2") == ProfileMigrationState::kMigrating,
+           "state is kMigrating");
+
+    gate.MarkDeleting("Profile 2");
+    gate.OnMigrationFinished("Profile 2", true);  // ignored while kDeleting
+    gate.CancelDeletion("Profile 2");
+    Expect(gate.state("Profile 2") == ProfileMigrationState::kUnchecked,
+           "CancelDeletion after kMigrating resets to kUnchecked, never stuck kMigrating");
+    Expect(gate.OnStoreRead("Profile 2", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "next healthy read restarts legacy migration cleanly");
+    gate.OnNoLegacyData("Profile 2");
+    Expect(gate.IsWritable("Profile 2"),
+           "restarted migration completes and unlocks Profile 2");
+  }
+
+  // 11. Migration tokens invalidate immediately on MarkDeleting AND stay
+  //     invalidated even if deletion is cancelled and a new migration starts
+  //     (regression for PR #55 Astra R1 P1 #1).
+  {
+    ProfileMigrationGate gate;
+    Expect(gate.OnStoreRead("Profile 3", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "start migration #1");
+    const uint64_t tok1 = gate.ActiveMigrationToken("Profile 3");
+    Expect(tok1 != 0 && gate.IsMigrating("Profile 3") &&
+               gate.IsMigrationTokenActive("Profile 3", tok1),
+           "token #1 active while migrating");
+
+    gate.MarkDeleting("Profile 3");
+    Expect(!gate.IsMigrating("Profile 3") &&
+               !gate.IsMigrationTokenActive("Profile 3", tok1),
+           "MarkDeleting invalidates token #1 immediately");
+
+    gate.CancelDeletion("Profile 3");
+    Expect(gate.OnStoreRead("Profile 3", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "start migration #2 after cancel");
+    const uint64_t tok2 = gate.ActiveMigrationToken("Profile 3");
+    Expect(tok2 != 0 && tok2 != tok1, "migration #2 gets fresh token");
+    Expect(!gate.IsMigrationTokenActive("Profile 3", tok1),
+           "stale token #1 remains invalid even during migration #2");
+    Expect(gate.IsMigrationTokenActive("Profile 3", tok2),
+           "fresh token #2 is active");
+  }
+
   std::cout << "PROFILE_GATE_TEST_OK (" << g_assertions
             << " assertions passed)\n";
   return 0;

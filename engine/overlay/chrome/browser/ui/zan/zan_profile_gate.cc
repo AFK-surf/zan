@@ -13,11 +13,18 @@ StoreReadAction ProfileMigrationGate::OnStoreRead(
     return StoreReadAction::kNone;
   }
 
-  const bool global_ok =
-      (global_status == "ok" || global_status == "not_found");
   auto it = states_.find(profile_id);
   const ProfileMigrationState current =
       it != states_.end() ? it->second : ProfileMigrationState::kUnchecked;
+
+  // Never allow writes or trigger legacy migration while deletion is in flight
+  // or committed (prevents resurrecting a deleted Profile from legacy storage).
+  if (current == ProfileMigrationState::kDeleting) {
+    return StoreReadAction::kNone;
+  }
+
+  const bool global_ok =
+      (global_status == "ok" || global_status == "not_found");
 
   if (!global_ok) {
     // Block all Profile-scoped writes whenever global.json is unreadable/corrupt
@@ -51,6 +58,7 @@ StoreReadAction ProfileMigrationGate::OnStoreRead(
   // Either kUnchecked or kFailedRetryable with healthy global.json: start (or
   // retry) the one-shot legacy LocalStorage check.
   states_[profile_id] = ProfileMigrationState::kMigrating;
+  active_migration_tokens_[profile_id] = next_migration_token_++;
   return StoreReadAction::kStartLegacyMigration;
 }
 
@@ -61,6 +69,7 @@ void ProfileMigrationGate::OnNoLegacyData(const std::string& profile_id) {
   auto it = states_.find(profile_id);
   if (it != states_.end() && it->second == ProfileMigrationState::kMigrating) {
     it->second = ProfileMigrationState::kReady;
+    active_migration_tokens_.erase(profile_id);
   }
 }
 
@@ -69,12 +78,80 @@ void ProfileMigrationGate::OnMigrationFinished(const std::string& profile_id,
   if (profile_id.empty()) {
     return;
   }
+  auto it = states_.find(profile_id);
+  if (it != states_.end() && it->second == ProfileMigrationState::kDeleting) {
+    return;
+  }
+  active_migration_tokens_.erase(profile_id);
   states_[profile_id] = success ? ProfileMigrationState::kReady
                                 : ProfileMigrationState::kFailedRetryable;
 }
 
+void ProfileMigrationGate::MarkDeleting(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  auto it = states_.find(profile_id);
+  if (it != states_.end()) {
+    // Only restore kReady synchronously on CancelDeletion. If deletion began
+    // during kMigrating, the in-flight migration callback bails out while
+    // kDeleting, so CancelDeletion MUST return to kUnchecked so the next
+    // healthy read restarts legacy migration cleanly.
+    if (it->second == ProfileMigrationState::kReady) {
+      pre_delete_states_[profile_id] = ProfileMigrationState::kReady;
+    } else if (it->second != ProfileMigrationState::kDeleting) {
+      pre_delete_states_.erase(profile_id);
+    }
+  }
+  active_migration_tokens_.erase(profile_id);
+  states_[profile_id] = ProfileMigrationState::kDeleting;
+}
+
+void ProfileMigrationGate::CancelDeletion(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  auto it = states_.find(profile_id);
+  if (it != states_.end() && it->second == ProfileMigrationState::kDeleting) {
+    auto prev = pre_delete_states_.find(profile_id);
+    if (prev != pre_delete_states_.end()) {
+      it->second = prev->second;
+      pre_delete_states_.erase(prev);
+    } else {
+      states_.erase(it);
+    }
+  }
+}
+
+void ProfileMigrationGate::ResetProfile(const std::string& profile_id) {
+  if (!profile_id.empty()) {
+    states_.erase(profile_id);
+    pre_delete_states_.erase(profile_id);
+    active_migration_tokens_.erase(profile_id);
+  }
+}
+
 bool ProfileMigrationGate::IsWritable(const std::string& profile_id) const {
   return state(profile_id) == ProfileMigrationState::kReady;
+}
+
+bool ProfileMigrationGate::IsMigrating(const std::string& profile_id) const {
+  return state(profile_id) == ProfileMigrationState::kMigrating;
+}
+
+uint64_t ProfileMigrationGate::ActiveMigrationToken(
+    const std::string& profile_id) const {
+  if (state(profile_id) != ProfileMigrationState::kMigrating) {
+    return 0;
+  }
+  auto it = active_migration_tokens_.find(profile_id);
+  return it != active_migration_tokens_.end() ? it->second : 0;
+}
+
+bool ProfileMigrationGate::IsMigrationTokenActive(
+    const std::string& profile_id,
+    uint64_t token) const {
+  return token != 0 && ActiveMigrationToken(profile_id) == token;
 }
 
 ProfileMigrationState ProfileMigrationGate::state(

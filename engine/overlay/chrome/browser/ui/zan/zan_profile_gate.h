@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_PROFILE_GATE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_PROFILE_GATE_H_
 
+#include <cstdint>
 #include <map>
 #include <string>
 
@@ -17,6 +18,10 @@ enum class ProfileMigrationState {
   // Global/Profile file is unreadable or migration failed. Profile-scoped
   // mutations are blocked until a subsequent healthy store read retries.
   kFailedRetryable,
+  // Profile is actively being deleted or scheduled for removal: block ALL
+  // writes AND suppress legacy LocalStorage migration so deleted data can
+  // never be resurrected by late reads/writes.
+  kDeleting,
 };
 
 enum class StoreReadAction {
@@ -45,12 +50,26 @@ class ProfileMigrationGate {
 
   void OnNoLegacyData(const std::string& profile_id);
   void OnMigrationFinished(const std::string& profile_id, bool success);
+  // Blocks all writes and legacy migration scans while deletion is in flight
+  // or committed. Call CancelDeletion() if deletion is aborted (e.g. user
+  // clicked Stay on beforeunload), or ResetProfile() once a fresh profile is
+  // later created with the same ID.
+  void MarkDeleting(const std::string& profile_id);
+  void CancelDeletion(const std::string& profile_id);
+  void ResetProfile(const std::string& profile_id);
 
   bool IsWritable(const std::string& profile_id) const;
+  bool IsMigrating(const std::string& profile_id) const;
+  uint64_t ActiveMigrationToken(const std::string& profile_id) const;
+  bool IsMigrationTokenActive(const std::string& profile_id,
+                              uint64_t token) const;
   ProfileMigrationState state(const std::string& profile_id) const;
 
  private:
+  uint64_t next_migration_token_ = 1;
   std::map<std::string, ProfileMigrationState> states_;
+  std::map<std::string, ProfileMigrationState> pre_delete_states_;
+  std::map<std::string, uint64_t> active_migration_tokens_;
 };
 
 // Deterministic Space ID mapping for legacy v0.3.3 LocalStorage imports.
