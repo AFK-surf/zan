@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_HOOKS_H_
 
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -72,6 +73,18 @@ void RegisterMemberShellPromoter(const BrowserWindowInterface* browser,
                                  base::OnceClosure promoter);
 void UnregisterMemberShellPromoter(const BrowserWindowInterface* browser);
 bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser);
+
+// Active Space frame/titlebar background color (0xAARRGGBB, matching SkColor)
+// synchronized from the native GPU sidebar surface to Chromium's frame chrome,
+// MultiContentsBackgroundView, resize strip, and Windows compact topbar.
+void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
+                             std::optional<uint32_t> argb);
+std::optional<uint32_t> GetFrameColorForBrowser(
+    const BrowserWindowInterface* browser);
+uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
+                                           base::RepeatingClosure callback);
+void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
+                                         uint64_t token);
 
 }  // namespace zan
 

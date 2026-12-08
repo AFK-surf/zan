@@ -47,12 +47,23 @@ fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit 
   )
 }
 
+pub fn zan_apply_desktop_press_rules() -> Unit {
+  // Desktop pointer hitbox matches rendered control bounds (0px mouse slop)
+  // while preserving 44pt minimum touch targets for touch pointers.
+  ui::set_press_rules(ui::PressRules::{
+    finger: 44.0,
+    mouse: 0.0,
+    large_from: None,
+  })
+}
+
 fn ensure_embed_started() -> Unit {
   if embed_started.v {
     return
   }
   embed_started.v = true
   host::install()
+  zan_apply_desktop_press_rules()
   ui::embed_start(
     fn(wid : Int, kind : String) -> (view::View) -> Unit {
       let store = match stores_by_wid.get(wid) {

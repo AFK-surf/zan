@@ -135,6 +135,19 @@ void ZanShellView::Layout(PassKey) {
   }
 }
 
+void ZanShellView::OnBoundsChanged(const gfx::Rect& /*previous_bounds*/) {
+  if (invar_sidebar_) {
+    invar_sidebar_->OnHostBoundsChanged();
+  }
+}
+
+void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
+                                     bool /*is_visible*/) {
+  if (invar_sidebar_) {
+    invar_sidebar_->OnHostBoundsChanged();
+  }
+}
+
 void ZanShellView::AddedToWidget() {
   views::View::AddedToWidget();
   if (invar_sidebar_) {

@@ -1127,7 +1127,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   self.top_toolbar_visible.set(snap.top_toolbar_visible)
   self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
   self.split_active.set(snap.split_active)
-  if snap.sidebar_width >= 160 {
+  if snap.sidebar_width == 0 || snap.sidebar_width >= 160 {
     self.sidebar_width.set(snap.sidebar_width)
   }
   let was_open = self.overlay_open.get()

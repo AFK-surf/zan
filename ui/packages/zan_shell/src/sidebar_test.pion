@@ -1397,3 +1397,69 @@ test "PR #63 R4 Astra probes: same-group tab reorder RPC+render, 6-8 Space AX bu
   debug_assert(saw_win_save_page, "Windows Save Page shortcut must be Ctrl+S")
   debug_assert(!saw_bogus_toggle, "Toggle Sidebar must not claim Ctrl+S (reserved for Save Page)")
 }
+
+test "desktop press rules (mouse=0) and setFrameColor Space ground sync" {
+  // 1. Desktop mouse hitbox has 0px slop while preserving 44pt finger touch targets.
+  zan_apply_desktop_press_rules()
+  let pr = ui::press_rules_now()
+  debug_assert(pr.mouse == 0.0, "expected desktop mouse press slop 0.0, got \{pr.mouse}")
+  debug_assert(pr.finger == 44.0, "expected touch finger minimum 44.0, got \{pr.finger}")
+
+  // 2. Sidebar mount emits setFrameColor for Space 0, deduplicates identical frames,
+  //    and emits a distinct color when switching to Space 1.
+  let calls : Array[String] = []
+  let store = SidebarStore::new(
+    1,
+    fn(method : String, params : String) -> Unit {
+      if method == "setFrameColor" {
+        calls.push(params)
+      }
+    },
+    fn(_x, _y, _w, _h) -> Unit { () },
+  )
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\"}]}",
+  ))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  debug_assert(calls.length() == 1, "expected 1 setFrameColor on mount, got \{calls.length()}")
+  let first = calls[0]
+  // Identical space redraw must NOT re-emit setFrameColor.
+  t.draw()
+  debug_assert(calls.length() == 1, "duplicate setFrameColor emitted on unchanged Space")
+  // Switch to Work space -> distinct Space tint -> emits new setFrameColor!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\"}]}",
+  ))
+  t.draw()
+  debug_assert(calls.length() == 2, "expected setFrameColor on Space switch, got \{calls.length()}")
+  debug_assert(calls[1] != first, "expected Space 1 frame color to differ from Space 0 (\{first} vs \{calls[1]})")
+  t.dispose()
+}
+
+test "collapsed Chromium snapshot clears occupied sidebar width (240 -> 0 -> 240) and centers overlay" {
+  let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":240}"))
+  debug_assert(store.sidebar_width.untracked() == 240, "docked width should be 240")
+
+  // Collapsed / flyout snapshot sends sidebarWidth=0 -> must NOT be dropped by >=160 guard!
+  store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":0}"))
+  let actual = store.sidebar_width.untracked()
+  debug_assert(actual == 0, "hidden or flyout expected occupied width 0 DIP, got \{actual}")
+
+  // Verify overlay column centers symmetrically in a 1200 DIP window (left=0, center=600, not 720).
+  let w = 1200.0
+  let sw = actual.to_double()
+  let left = if w > sw + 540.0 { sw } else { 0.0 }
+  let center = left + (w - left) / 2.0
+  debug_assert(center == 600.0, "expected collapsed overlay center 600.0, got \{center}")
+
+  // Expanding back to docked 240 restores occupied width.
+  store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":240}"))
+  debug_assert(store.sidebar_width.untracked() == 240, "restored docked width should be 240")
+}

@@ -132,6 +132,8 @@ struct RepeatingCallback<R(Args...)> {
   R Run(Args... args) const { return fn(std::forward<Args>(args)...); }
 };
 
+using RepeatingClosure = RepeatingCallback<void()>;
+
 struct OnceClosure {
   std::function<void()> fn;
   explicit operator bool() const { return static_cast<bool>(fn); }

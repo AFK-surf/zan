@@ -247,21 +247,229 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V3", (src) =
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V3", (src) => {
+patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V4", (src) => {
   let out = src;
   if (!out.includes('#include "chrome/browser/ui/zan/zan_shell_view.h"')) {
     out = replaceOnce(
       out,
       '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
-      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
       "vts:includes"
     );
-  } else if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+  } else {
+    if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+      out = replaceOnce(
+        out,
+        '#include "chrome/browser/ui/zan/zan_shell_view.h"',
+        '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"',
+        "vts:include_zan_hooks"
+      );
+    }
+    if (!out.includes('#include "chrome/browser/ui/zan/zan_win_layout_policy.h"')) {
+      out = replaceOnce(
+        out,
+        '#include "chrome/browser/ui/zan/zan_switches.h"',
+        '#include "chrome/browser/ui/zan/zan_switches.h"\n#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
+        "vts:include_zan_win_layout_policy"
+      );
+    }
+  }
+  if (!out.includes('#include "ui/views/event_monitor.h"')) {
     out = replaceOnce(
       out,
-      '#include "chrome/browser/ui/zan/zan_shell_view.h"',
-      '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"',
-      "vts:include_zan_hooks"
+      '#include "ui/events/event.h"',
+      '#include <map>\n#include "base/no_destructor.h"\n#include "base/timer/timer.h"\n#include "build/build_config.h"\n#include "ui/events/event.h"\n#include "ui/events/event_observer.h"\n#include "ui/views/background.h"\n#include "ui/views/event_monitor.h"',
+      "vts:v4_flyout_includes"
+    );
+  }
+
+  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V4: Bridges Space frame color to resize_area_ (eliminating
+// the 5px default-blue seam beside ZanShellView without replacing M159's
+// CustomCornersBackground) and provides Arc/Zen 2 DIP left-edge flyout reveal
+// plus screen-cursor exit watchdog that survives Windows WS_CHILD HWNDs.
+class ZanVtsHelper : public ui::EventObserver {
+ public:
+  ZanVtsHelper(VerticalTabStripRegionView* vts,
+               BrowserView* browser_view,
+               views::ResizeArea* resize_area,
+               tabs::VerticalTabStripStateController* state_controller,
+               base::RepeatingCallback<bool()> is_expanded_cb,
+               base::RepeatingClosure try_expand_cb,
+               base::RepeatingClosure try_collapse_cb)
+      : vts_(vts),
+        browser_view_(browser_view),
+        resize_area_(resize_area),
+        state_controller_(state_controller),
+        is_expanded_cb_(std::move(is_expanded_cb)),
+        try_expand_cb_(std::move(try_expand_cb)),
+        try_collapse_cb_(std::move(try_collapse_cb)) {}
+  ZanVtsHelper(const ZanVtsHelper&) = delete;
+  ZanVtsHelper& operator=(const ZanVtsHelper&) = delete;
+  ~ZanVtsHelper() override { Stop(); }
+
+  void Start(gfx::NativeWindow native_window) {
+    Stop();
+    if (!browser_view_ || !zan::IsShellEnabled()) {
+      return;
+    }
+    frame_color_token_ = zan::RegisterFrameColorChangedCallback(
+        browser_view_->browser(),
+        base::BindRepeating(&ZanVtsHelper::ApplyFrameColor,
+                            base::Unretained(this)));
+    ApplyFrameColor();
+    if (native_window && !zan::IsMemberBrowser(browser_view_->browser())) {
+      edge_monitor_ = views::EventMonitor::CreateWindowMonitor(
+          this, native_window,
+          {ui::EventType::kMouseMoved, ui::EventType::kMousePressed,
+           ui::EventType::kMouseReleased});
+    }
+  }
+
+  void Stop() {
+    edge_hover_timer_.Stop();
+    flyout_exit_timer_.Stop();
+    outside_since_.reset();
+    edge_monitor_.reset();
+    if (frame_color_token_ != 0 && browser_view_) {
+      zan::UnregisterFrameColorChangedCallback(browser_view_->browser(),
+                                               frame_color_token_);
+      frame_color_token_ = 0;
+    }
+  }
+
+  void ApplyFrameColor() {
+    if (!resize_area_ || !browser_view_ || !zan::IsShellEnabled()) {
+      return;
+    }
+    if (auto argb = zan::GetFrameColorForBrowser(browser_view_->browser())) {
+      resize_area_->SetBackground(
+          views::CreateSolidBackground(static_cast<SkColor>(*argb)));
+      resize_area_->SchedulePaint();
+    }
+  }
+
+  void StartFlyoutExitPoll() {
+    outside_since_.reset();
+    if (!flyout_exit_timer_.IsRunning()) {
+      flyout_exit_timer_.Start(
+          FROM_HERE, base::Milliseconds(100),
+          base::BindRepeating(&ZanVtsHelper::CheckFlyoutExit,
+                              base::Unretained(this)));
+    }
+  }
+
+  void StopFlyoutExitPoll() {
+    flyout_exit_timer_.Stop();
+    outside_since_.reset();
+  }
+
+  void OnEvent(const ui::Event& event) override {
+    if (!zan::IsShellEnabled() || !browser_view_ || !state_controller_ ||
+        zan::IsMemberBrowser(browser_view_->browser()) ||
+        !state_controller_->IsCollapsed() ||
+        !state_controller_->IsExpandOnHoverEnabled() ||
+        is_expanded_cb_.Run() || !vts_->GetWidget() ||
+        !vts_->GetWidget()->ShouldPaintAsActive()) {
+      edge_hover_timer_.Stop();
+      return;
+    }
+    if (!event.IsLocatedEvent()) {
+      return;
+    }
+    // EventMonitorMac delivers window-local coordinates in root_location()
+    // while EventMonitorAura normalizes root_location() to screen coordinates.
+    gfx::Point pt = event.AsLocatedEvent()->root_location();
+#if BUILDFLAG(IS_MAC)
+    views::View::ConvertPointFromWidget(browser_view_, &pt);
+#else
+    views::View::ConvertPointFromScreen(browser_view_, &pt);
+#endif
+    const bool btn_down =
+        (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON | ui::EF_RIGHT_MOUSE_BUTTON |
+                          ui::EF_MIDDLE_MOUSE_BUTTON)) != 0;
+    if (zan::IsPointInLeftEdgeTrigger(pt.x(), pt.y(), browser_view_->height(),
+                                      btn_down)) {
+      if (!edge_hover_timer_.IsRunning()) {
+        edge_hover_timer_.Start(
+            FROM_HERE, base::Milliseconds(120),
+            base::BindOnce(&ZanVtsHelper::TriggerFlyoutIfStillInEdge,
+                           base::Unretained(this)));
+      }
+    } else {
+      edge_hover_timer_.Stop();
+    }
+  }
+
+ private:
+  void TriggerFlyoutIfStillInEdge() {
+    if (!zan::IsShellEnabled() || !browser_view_ || !state_controller_ ||
+        !state_controller_->IsCollapsed() ||
+        !state_controller_->IsExpandOnHoverEnabled() ||
+        is_expanded_cb_.Run() || !vts_->GetWidget() ||
+        !vts_->GetWidget()->ShouldPaintAsActive()) {
+      return;
+    }
+    gfx::Point pt = display::Screen::Get()->GetCursorScreenPoint();
+    views::View::ConvertPointFromScreen(browser_view_, &pt);
+    if (zan::IsPointInLeftEdgeTrigger(pt.x(), pt.y(), browser_view_->height(),
+                                      /*pointer_button_down=*/false)) {
+      try_expand_cb_.Run();
+    }
+  }
+
+  void CheckFlyoutExit() {
+    if (!state_controller_ || !state_controller_->IsCollapsed() ||
+        !is_expanded_cb_.Run()) {
+      StopFlyoutExitPoll();
+      return;
+    }
+    const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+    if (vts_->GetBoundsInScreen().Contains(cursor)) {
+      outside_since_.reset();
+      return;
+    }
+    const base::TimeTicks now = base::TimeTicks::Now();
+    if (!outside_since_) {
+      outside_since_ = now;
+      return;
+    }
+    if (now - *outside_since_ >= base::Milliseconds(150)) {
+      outside_since_.reset();
+      try_collapse_cb_.Run();
+      if (!is_expanded_cb_.Run()) {
+        StopFlyoutExitPoll();
+      }
+    }
+  }
+
+  raw_ptr<VerticalTabStripRegionView> vts_;
+  raw_ptr<BrowserView> browser_view_;
+  raw_ptr<views::ResizeArea> resize_area_;
+  raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
+  base::RepeatingCallback<bool()> is_expanded_cb_;
+  base::RepeatingClosure try_expand_cb_;
+  base::RepeatingClosure try_collapse_cb_;
+  uint64_t frame_color_token_ = 0;
+  std::unique_ptr<views::EventMonitor> edge_monitor_;
+  base::OneShotTimer edge_hover_timer_;
+  base::RepeatingTimer flyout_exit_timer_;
+  std::optional<base::TimeTicks> outside_since_;
+};
+
+std::map<VerticalTabStripRegionView*, std::unique_ptr<ZanVtsHelper>>&
+ZanVtsHelpers() {
+  static base::NoDestructor<
+      std::map<VerticalTabStripRegionView*, std::unique_ptr<ZanVtsHelper>>>
+      map;
+  return *map;
+}`;
+
+  if (!out.includes("ZAN_VTS_HELPER_V4")) {
+    out = replaceOnce(
+      out,
+      "constexpr int kKeyboardResizeWidth = 50;",
+      `constexpr int kKeyboardResizeWidth = 50;\n\n${zanVtsHelperClass}`,
+      "vts:v4_helper_class"
     );
   }
 
@@ -280,6 +488,10 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZA
                 auto* zan_shell = vts->AddChildView(
                     std::make_unique<zan::ZanShellView>(browser, sc, vts));
                 zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
+                if (auto it = ZanVtsHelpers().find(vts);
+                    it != ZanVtsHelpers().end() && vts->GetWidget()) {
+                  it->second->Start(vts->GetWidget()->GetNativeWindow());
+                }
                 vts->SetVisible(true);
                 vts->InvalidateLayout();
               },
@@ -301,16 +513,93 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZA
         out,
         `  if (zan::IsShellEnabled()) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(\n        browser_view->browser(), state_controller_));\n    zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);\n  }`,
         zanShellMountBlock,
-        "vts:upgrade_shell_v1_to_v3"
+        "vts:upgrade_shell_v1_to_v4"
       );
     } else {
       out = replaceOnce(
         out,
         `  if (zan::IsShellEnabled() && !zan::IsMemberBrowser(browser_view->browser())) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(\n        browser_view->browser(), state_controller_, this));\n    zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);\n  }`,
         zanShellMountBlock,
-        "vts:upgrade_shell_v2_to_v3"
+        "vts:upgrade_shell_v2_to_v4"
       );
     }
+  } else if (!out.includes("it->second->Start(vts->GetWidget()->GetNativeWindow());")) {
+    out = replaceOnce(
+      out,
+      `                zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
+                vts->SetVisible(true);`,
+      `                zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
+                if (auto it = ZanVtsHelpers().find(vts);
+                    it != ZanVtsHelpers().end() && vts->GetWidget()) {
+                  it->second->Start(vts->GetWidget()->GetNativeWindow());
+                }
+                vts->SetVisible(true);`,
+      "vts:upgrade_promoter_v3_to_v4"
+    );
+  }
+
+  if (!out.includes("ZanVtsHelpers().erase(this);")) {
+    out = replaceOnce(
+      out,
+      "VerticalTabStripRegionView::~VerticalTabStripRegionView() {",
+      `VerticalTabStripRegionView::~VerticalTabStripRegionView() {
+  ZanVtsHelpers().erase(this);`,
+      "vts:v4_dtor_erase_helper"
+    );
+  }
+
+  if (!out.includes("ZanVtsHelpers()[this]")) {
+    out = replaceOnce(
+      out,
+      `  if (GetFocusManager()) {
+    GetFocusManager()->AddFocusChangeListener(&focus_listener_);
+  }
+}`,
+      `  if (GetFocusManager()) {
+    GetFocusManager()->AddFocusChangeListener(&focus_listener_);
+  }
+  if (zan::IsShellEnabled() && GetWidget()) {
+    auto helper = std::make_unique<ZanVtsHelper>(
+        this, browser_view(), resize_area_, state_controller_,
+        base::BindRepeating(
+            [](VerticalTabStripRegionView* self) {
+              return self->is_expanded_on_hover_;
+            },
+            base::Unretained(this)),
+        base::BindRepeating(
+            [](VerticalTabStripRegionView* self) {
+              if (!self->state_controller_->ShouldDisplayVerticalTabs() ||
+                  !self->state_controller_->IsCollapsed() ||
+                  !self->state_controller_->IsExpandOnHoverEnabled() ||
+                  self->suppress_expand_on_hover_ ||
+                  self->force_collapse_lock_count_ > 0 ||
+                  self->keep_current_state_lock_count_ > 0 ||
+                  self->is_expanded_on_hover_) {
+                return;
+              }
+              if (self->GetWidget() &&
+                  !self->GetWidget()->ShouldPaintAsActive()) {
+                return;
+              }
+              self->AnimateExpandOnHover(/*expand=*/true);
+            },
+            base::Unretained(this)),
+        base::BindRepeating(
+            &VerticalTabStripRegionView::UpdateExpandOnHoverState,
+            base::Unretained(this), /*hovered=*/false));
+    helper->Start(GetWidget()->GetNativeWindow());
+    ZanVtsHelpers()[this] = std::move(helper);
+  }
+}`,
+      "vts:v4_added_to_widget"
+    );
+    out = replaceOnce(
+      out,
+      `void VerticalTabStripRegionView::RemovedFromWidget() {`,
+      `void VerticalTabStripRegionView::RemovedFromWidget() {
+  ZanVtsHelpers().erase(this);`,
+      "vts:v4_removed_from_widget"
+    );
   }
 
   const oldHitBlock = `  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
@@ -356,42 +645,193 @@ ${newHitBlock}`,
     }
   }
 
-  // ZAN_VTS_MEMBER_BROWSER_V2: reparented Route D member browsers render only
-  // WebContents inside the host's content rect (zero sidebar width).
-  if (out.includes("ZAN_VTS_MEMBER_BROWSER_V1")) {
-    out = replaceOnce(
-      out,
-      "ZAN_VTS_MEMBER_BROWSER_V1",
-      "ZAN_VTS_MEMBER_BROWSER_V3",
-      "vts:upgrade_member_v1_to_v3"
-    );
-  } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V2")) {
-    out = replaceOnce(
-      out,
-      "ZAN_VTS_MEMBER_BROWSER_V2",
-      "ZAN_VTS_MEMBER_BROWSER_V3",
-      "vts:upgrade_member_v2_to_v3"
-    );
-  } else {
-    out = replaceOnce(
-      out,
-      "gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {",
-      `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
-  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V3
+  // ZAN_VTS_MEMBER_BROWSER_V4: 0 DIP collapsed width (Arc/Zen full hide + 0px-reflow flyout)
+  // plus zero-width Route D member browsers.
+  const v4MinAndPref = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V4
     return gfx::Size(0, 0);
-  }`,
-      "vts:member_min_size"
-    );
-    out = replaceOnce(
-      out,
-      "gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(\n    const views::SizeBounds& available_size) const {",
-      `gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
+  }
+  auto min_size = BaseTabStripRegionView::GetMinimumSize();
+  const int collapsed_w =
+      zan::IsShellEnabled() ? 0 : tabs::kVerticalTabStripCollapsedWidth;
+  min_size.set_width((state_controller_->IsCollapsed() || IsAnimatingSize())
+                         ? collapsed_w
+                         : tabs::kVerticalTabStripUncollapsedMinWidth);
+  return min_size;
+}
+
+gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     const views::SizeBounds& available_size) const {
   if (zan::IsMemberBrowser(browser_view()->browser())) {
     return gfx::Size(0, 0);
-  }`,
-      "vts:member_pref_size"
-    );
+  }
+  auto size = BaseTabStripRegionView::CalculatePreferredSize(available_size);
+  const auto* controller =
+      BrowserAnimationController::From(browser_view()->browser());
+  const auto motion =
+      controller->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip);
+  const int collapsed_w =
+      zan::IsShellEnabled() ? 0 : tabs::kVerticalTabStripCollapsedWidth;
+  const int expand_amount =
+      std::max(0, target_collapse_state_.uncollapsed_width - collapsed_w);
+  const double expand_percent =
+      *controller->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
+                                   TabStripAnimations::kTabStripWidth);
+  size.set_width(collapsed_w +
+                 (motion == TabStripAnimations::kExpand
+                      ? std::floor<double>
+                      : std::ceil<double>)(expand_amount * expand_percent));
+  return size;
+}`;
+
+  const oldMinPrefBase = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+  auto min_size = BaseTabStripRegionView::GetMinimumSize();
+  min_size.set_width((state_controller_->IsCollapsed() || IsAnimatingSize())
+                         ? tabs::kVerticalTabStripCollapsedWidth
+                         : tabs::kVerticalTabStripUncollapsedMinWidth);
+  return min_size;
+}
+
+gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
+    const views::SizeBounds& available_size) const {
+  auto size = BaseTabStripRegionView::CalculatePreferredSize(available_size);
+  const auto* controller =
+      BrowserAnimationController::From(browser_view()->browser());
+  const auto motion =
+      controller->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip);
+  const int expand_amount =
+      std::max(0, target_collapse_state_.uncollapsed_width -
+                      tabs::kVerticalTabStripCollapsedWidth);
+  const double expand_percent =
+      *controller->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
+                                   TabStripAnimations::kTabStripWidth);
+  size.set_width(tabs::kVerticalTabStripCollapsedWidth +
+                 (motion == TabStripAnimations::kExpand
+                      ? std::floor<double>
+                      : std::ceil<double>)(expand_amount * expand_percent));
+  return size;
+}`;
+
+  const oldMinPrefTagged = (tag) => `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ${tag}
+    return gfx::Size(0, 0);
+  }
+  auto min_size = BaseTabStripRegionView::GetMinimumSize();
+  min_size.set_width((state_controller_->IsCollapsed() || IsAnimatingSize())
+                         ? tabs::kVerticalTabStripCollapsedWidth
+                         : tabs::kVerticalTabStripUncollapsedMinWidth);
+  return min_size;
+}
+
+gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
+    const views::SizeBounds& available_size) const {
+  if (zan::IsMemberBrowser(browser_view()->browser())) {
+    return gfx::Size(0, 0);
+  }
+  auto size = BaseTabStripRegionView::CalculatePreferredSize(available_size);
+  const auto* controller =
+      BrowserAnimationController::From(browser_view()->browser());
+  const auto motion =
+      controller->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip);
+  const int expand_amount =
+      std::max(0, target_collapse_state_.uncollapsed_width -
+                      tabs::kVerticalTabStripCollapsedWidth);
+  const double expand_percent =
+      *controller->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
+                                   TabStripAnimations::kTabStripWidth);
+  size.set_width(tabs::kVerticalTabStripCollapsedWidth +
+                 (motion == TabStripAnimations::kExpand
+                      ? std::floor<double>
+                      : std::ceil<double>)(expand_amount * expand_percent));
+  return size;
+}`;
+
+  if (out.includes("ZAN_VTS_MEMBER_BROWSER_V3")) {
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V3"), v4MinAndPref, "vts:upgrade_v3_to_v4_sizes");
+  } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V2")) {
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V2"), v4MinAndPref, "vts:upgrade_v2_to_v4_sizes");
+  } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V1")) {
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V1"), v4MinAndPref, "vts:upgrade_v1_to_v4_sizes");
+  } else {
+    out = replaceOnce(out, oldMinPrefBase, v4MinAndPref, "vts:v4_zero_collapsed_sizes");
+  }
+
+  if (!out.includes("zan::ShouldShowSidebarShell(")) {
+    const v4LayoutBlock = `  const bool is_member = zan::IsMemberBrowser(browser_view()->browser());
+  if (is_member) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    resize_area_->SetVisible(false);
+    return;
+  }
+
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    if (!zan::ShouldShowSidebarShell(bounds().width(), is_member)) {
+      zan_shell->SetVisible(false);
+      zan_shell->SetBoundsRect(gfx::Rect());
+      resize_area_->SetVisible(false);
+      return;
+    }
+    const bool flying_out = is_expanded_on_hover_;
+    const int top_y = zan_shell->reserved_top_caption_height();
+    const int shell_w =
+        flying_out ? bounds().width()
+                   : std::max(0, bounds().width() - resize_area_width_);
+    const int shell_h = std::max(0, bounds().height() - top_y);
+    zan_shell->SetBoundsRect(gfx::Rect(0, top_y, shell_w, shell_h));
+    zan_shell->SetVisible(true);
+  }
+
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`;
+
+    const oldV3LayoutBlock = `  if (zan::IsMemberBrowser(browser_view()->browser())) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    resize_area_->SetVisible(false);
+    return;
+  }
+
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    const int top_y = zan_shell->reserved_top_caption_height();
+    const int shell_w = std::max(0, bounds().width() - resize_area_width_);
+    const int shell_h = std::max(0, bounds().height() - top_y);
+    zan_shell->SetBoundsRect(gfx::Rect(0, top_y, shell_w, shell_h));
+    zan_shell->SetVisible(true);
+  }
+
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`;
+
+    const oldV1LayoutBlock = `  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    const int top_y = zan_shell->reserved_top_caption_height();
+    const int shell_w = std::max(0, bounds().width() - resize_area_width_);
+    const int shell_h = std::max(0, bounds().height() - top_y);
+    zan_shell->SetBoundsRect(gfx::Rect(0, top_y, shell_w, shell_h));
+    zan_shell->SetVisible(true);
+  }
+
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`;
+
+    if (out.includes(oldV3LayoutBlock)) {
+      out = replaceOnce(out, oldV3LayoutBlock, v4LayoutBlock, "vts:upgrade_v3_to_v4_layout");
+    } else if (out.includes(oldV1LayoutBlock)) {
+      out = replaceOnce(out, oldV1LayoutBlock, v4LayoutBlock, "vts:upgrade_v1_to_v4_layout");
+    } else {
+      out = replaceOnce(
+        out,
+        "  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,",
+        v4LayoutBlock,
+        "vts:v4_layout_zan_shell"
+      );
+    }
   }
 
   if (!out.includes("zan_shell->SetToolbarHeightInset(toolbar_height);")) {
@@ -420,48 +860,57 @@ ${newHitBlock}`,
     );
   }
 
-  if (!out.includes("const int top_y = zan_shell->reserved_top_caption_height();")) {
+  // Keep native resize_area_ hidden when collapsed (0 DIP), member browser, or
+  // flying out across all 4 ShouldShowResizeArea() call sites.
+  if (!out.includes("is_expanded_on_hover_ ||\n       !zan::ShouldShowSidebarShell(")) {
     out = replaceOnce(
       out,
-      "  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,",
-      `  if (zan::IsMemberBrowser(browser_view()->browser())) {
-    top_button_container_->SetVisible(false);
-    content_area_view_->SetVisible(false);
-    resize_area_->SetVisible(false);
-    return;
-  }
-
-  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
-          GetViewByID(zan::kZanShellViewId))) {
-    top_button_container_->SetVisible(false);
-    content_area_view_->SetVisible(false);
-    const int top_y = zan_shell->reserved_top_caption_height();
-    const int shell_w = std::max(0, bounds().width() - resize_area_width_);
-    const int shell_h = std::max(0, bounds().height() - top_y);
-    zan_shell->SetBoundsRect(gfx::Rect(0, top_y, shell_w, shell_h));
-    zan_shell->SetVisible(true);
-  }
-
-  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`,
-      "vts:layout_zan_shell"
+      "bool VerticalTabStripRegionView::ShouldShowResizeArea() const {",
+      `bool VerticalTabStripRegionView::ShouldShowResizeArea() const {
+  if (zan::IsShellEnabled() &&
+      (is_expanded_on_hover_ ||
+       !zan::ShouldShowSidebarShell(
+           bounds().width(),
+           zan::IsMemberBrowser(browser_view()->browser())))) {
+    return false;
+  }`,
+      "vts:v4_hide_resize_area_in_flyout"
     );
-  } else if (!out.includes("resize_area_->SetVisible(false);")) {
-    out = replaceOnce(
-      out,
-      `  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
-          GetViewByID(zan::kZanShellViewId))) {
-    top_button_container_->SetVisible(false);`,
-      `  if (zan::IsMemberBrowser(browser_view()->browser())) {
-    top_button_container_->SetVisible(false);
-    content_area_view_->SetVisible(false);
-    resize_area_->SetVisible(false);
-    return;
   }
 
-  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
-          GetViewByID(zan::kZanShellViewId))) {
-    top_button_container_->SetVisible(false);`,
-      "vts:upgrade_member_layout"
+  // Prevent Windows WS_CHILD HWND transitions from prematurely collapsing flyout.
+  if (!out.includes("GetBoundsInScreen().Contains(display::Screen::Get()->GetCursorScreenPoint())")) {
+    out = replaceOnce(
+      out,
+      "void VerticalTabStripRegionView::HandleMouseExited() {",
+      `void VerticalTabStripRegionView::HandleMouseExited() {
+  if (zan::IsShellEnabled() && is_expanded_on_hover_ &&
+      GetBoundsInScreen().Contains(
+          display::Screen::Get()->GetCursorScreenPoint())) {
+    return;
+  }`,
+      "vts:v4_handle_mouse_exited_ws_child"
+    );
+  }
+
+  // Sync flyout exit watchdog with AnimateExpandOnHover(expand).
+  if (!out.includes("it->second->StartFlyoutExitPoll();")) {
+    out = replaceOnce(
+      out,
+      `void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
+  is_expanded_on_hover_ = expand;
+  ResetExpandOnHoverTimers();`,
+      `void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
+  is_expanded_on_hover_ = expand;
+  ResetExpandOnHoverTimers();
+  if (auto it = ZanVtsHelpers().find(this); it != ZanVtsHelpers().end()) {
+    if (expand) {
+      it->second->StartFlyoutExitPoll();
+    } else {
+      it->second->StopFlyoutExitPoll();
+    }
+  }`,
+      "vts:v4_animate_expand_sync_poll"
     );
   }
 
@@ -952,9 +1401,145 @@ patchFile(
 
 patchFile(
   "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
-  "ZAN_COMPACT_TOPBAR_WIN_V5",
+  "ZAN_COMPACT_TOPBAR_WIN_V6",
   (src) => {
     let out = src;
+
+    const applyV5ToV6 = (s) => {
+      let r = replaceOnce(
+        s,
+        "// ZAN_COMPACT_TOPBAR_WIN_V5",
+        "// ZAN_COMPACT_TOPBAR_WIN_V6",
+        "frame_view_win_cc:upgrade_v5_to_v6_marker"
+      );
+      if (!r.includes('#include "chrome/browser/ui/zan/zan_win_layout_policy.h"')) {
+        r = replaceOnce(
+          r,
+          '#include "chrome/browser/ui/zan/zan_switches.h"',
+          '#include <map>\n#include <utility>\n#include "base/no_destructor.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
+          "frame_view_win_cc:v6_includes"
+        );
+      }
+      if (!r.includes("ZanWinFrameColorSubs")) {
+        r = replaceOnce(
+          r,
+          "constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);",
+          `constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);
+
+std::map<BrowserFrameViewWin*,
+         std::pair<const BrowserWindowInterface*, uint64_t>>&
+ZanWinFrameColorSubs() {
+  static base::NoDestructor<std::map<
+      BrowserFrameViewWin*, std::pair<const BrowserWindowInterface*, uint64_t>>>
+      subs;
+  return *subs;
+}
+
+void UnregisterZanWinFrameColorSub(BrowserFrameViewWin* view) {
+  auto& subs = ZanWinFrameColorSubs();
+  if (auto it = subs.find(view); it != subs.end()) {
+    zan::UnregisterFrameColorChangedCallback(it->second.first,
+                                             it->second.second);
+    subs.erase(it);
+  }
+}`,
+          "frame_view_win_cc:v6_subs_map"
+        );
+      }
+      if (!r.includes("UnregisterZanWinFrameColorSub(this);")) {
+        r = replaceOnce(
+          r,
+          "BrowserFrameViewWin::~BrowserFrameViewWin() {\n  zan_compact_hover_monitor_.reset();\n}",
+          `BrowserFrameViewWin::~BrowserFrameViewWin() {
+  UnregisterZanWinFrameColorSub(this);
+  zan_compact_hover_monitor_.reset();
+}`,
+          "frame_view_win_cc:v6_dtor_erase"
+        );
+      }
+      if (!r.includes("ZanWinFrameColorSubs()[this]")) {
+        r = replaceOnce(
+          r,
+          `  if (zan::IsShellEnabled() && GetWidget() &&
+      (!GetBrowserView() || !zan::IsMemberBrowser(GetBrowserView()->browser()))) {
+    zan_compact_hover_monitor_ = std::make_unique<ZanCompactHoverMonitor>(this);
+    zan_compact_hover_monitor_->Start(GetWidget()->GetNativeWindow());
+  }`,
+          `  if (zan::IsShellEnabled() && GetWidget() &&
+      (!GetBrowserView() || !zan::IsMemberBrowser(GetBrowserView()->browser()))) {
+    zan_compact_hover_monitor_ = std::make_unique<ZanCompactHoverMonitor>(this);
+    zan_compact_hover_monitor_->Start(GetWidget()->GetNativeWindow());
+    if (GetBrowserView()) {
+      UnregisterZanWinFrameColorSub(this);
+      const BrowserWindowInterface* b = GetBrowserView()->browser();
+      const uint64_t token = zan::RegisterFrameColorChangedCallback(
+          b, base::BindRepeating(
+                 [](BrowserFrameViewWin* self) {
+                   self->UpdateZanCompactTopbarAppearance();
+                   self->SchedulePaint();
+                 },
+                 base::Unretained(this)));
+      ZanWinFrameColorSubs()[this] = {b, token};
+    }
+  }`,
+          "frame_view_win_cc:v6_added_to_widget_sub"
+        );
+        r = replaceOnce(
+          r,
+          `void BrowserFrameViewWin::RemovedFromWidget() {
+  zan_compact_hover_monitor_.reset();`,
+          `void BrowserFrameViewWin::RemovedFromWidget() {
+  UnregisterZanWinFrameColorSub(this);
+  zan_compact_hover_monitor_.reset();`,
+          "frame_view_win_cc:v6_removed_from_widget_sub"
+        );
+      }
+      if (!r.includes("zan::GetFrameColorForBrowser(GetBrowserView()->browser())")) {
+        r = replaceOnce(
+          r,
+          `SkColor BrowserFrameViewWin::GetTitlebarColor() const {
+  return GetFrameColor(BrowserFrameActiveState::kUseCurrent);
+}`,
+          `SkColor BrowserFrameViewWin::GetTitlebarColor() const {
+  if (zan::IsShellEnabled() && GetBrowserView()) {
+    if (auto argb = zan::GetFrameColorForBrowser(GetBrowserView()->browser())) {
+      return static_cast<SkColor>(*argb);
+    }
+  }
+  return GetFrameColor(BrowserFrameActiveState::kUseCurrent);
+}`,
+          "frame_view_win_cc:v6_titlebar_color"
+        );
+      }
+      if (!r.includes("zan::PickCompactHeaderForegroundArgb(")) {
+        r = replaceOnce(
+          r,
+          `  const SkColor bg = GetTitlebarColor();
+  const SkColor fg = GetCaptionColor(BrowserFrameActiveState::kUseCurrent);
+  const SkColor border =
+      GetColorProvider()->GetColor(kColorToolbarContentAreaSeparator);`,
+          `  const SkColor bg = GetTitlebarColor();
+  const auto custom_argb =
+      GetBrowserView()
+          ? zan::GetFrameColorForBrowser(GetBrowserView()->browser())
+          : std::nullopt;
+  const SkColor fg =
+      custom_argb
+          ? static_cast<SkColor>(zan::PickCompactHeaderForegroundArgb(*custom_argb))
+          : GetCaptionColor(BrowserFrameActiveState::kUseCurrent);
+  const SkColor border =
+      custom_argb
+          ? static_cast<SkColor>(zan::PickCompactHeaderBorderArgb(*custom_argb))
+          : GetColorProvider()->GetColor(kColorToolbarContentAreaSeparator);`,
+          "frame_view_win_cc:v6_compact_contrast"
+        );
+      }
+      return r;
+    };
+
+    if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V5")) {
+      return applyV5ToV6(out);
+    }
 
     // Upgrade V1 -> V2 (adds views metadata) and fall through into V2 -> V4 -> V5.
     if (
@@ -1160,7 +1745,7 @@ patchFile(
   }`,
         "frame_view_win_cc:upgrade_v4_member_client_view"
       );
-      return out;
+      return applyV5ToV6(out);
     }
 
     out = replaceOnce(
@@ -1705,7 +2290,7 @@ void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {`,
       "frame_view_win_cc:member_client_view"
     );
 
-    return out;
+    return applyV5ToV6(out);
   }
 );
 
@@ -1906,8 +2491,121 @@ def _ApplyZanBranding(name, msg):
 
 patchFile(
   "chrome/browser/ui/views/frame/multi_contents_view.cc",
-  "ZAN_ARC_INSET_FRAME_V1",
+  "ZAN_ARC_INSET_FRAME_V2",
   (src) => {
+    const applyV1ToV2 = (s) => {
+      let r = replaceOnce(
+        s,
+        "// ZAN_ARC_INSET_FRAME_V1:",
+        "// ZAN_ARC_INSET_FRAME_V2:",
+        "multi_contents_view:upgrade_v1_to_v2_marker"
+      );
+      if (!r.includes('#include "ui/compositor/layer_solid_color.h"')) {
+        r = replaceOnce(
+          r,
+          '#include "ui/compositor/layer.h"',
+          '#include <map>\n#include <utility>\n#include "base/functional/bind.h"\n#include "base/no_destructor.h"\n#include "ui/compositor/layer.h"\n#include "ui/compositor/layer_solid_color.h"',
+          "multi_contents_view:v2_includes"
+        );
+      }
+      if (!r.includes("ZanMcvFrameColorSubs")) {
+        r = replaceOnce(
+          r,
+          "MultiContentsView::MultiContentsView(",
+          `namespace {
+std::map<MultiContentsView*,
+         std::pair<const BrowserWindowInterface*, uint64_t>>&
+ZanMcvFrameColorSubs() {
+  static base::NoDestructor<std::map<
+      MultiContentsView*, std::pair<const BrowserWindowInterface*, uint64_t>>>
+      subs;
+  return *subs;
+}
+
+void UnregisterZanMcvFrameColorSub(MultiContentsView* view) {
+  auto& subs = ZanMcvFrameColorSubs();
+  if (auto it = subs.find(view); it != subs.end()) {
+    zan::UnregisterFrameColorChangedCallback(it->second.first,
+                                             it->second.second);
+    subs.erase(it);
+  }
+}
+
+void ApplyZanFrameColorToBackground(views::View* bg_view,
+                                    BrowserView* browser_view) {
+  if (!zan::IsShellEnabled() || !browser_view || !bg_view ||
+      !bg_view->layer() || !bg_view->layer()->AsSolidColor()) {
+    return;
+  }
+  if (auto argb = zan::GetFrameColorForBrowser(browser_view->browser())) {
+    bg_view->layer()->AsSolidColor()->SetColor(
+        SkColor4f::FromColor(static_cast<SkColor>(*argb)));
+  }
+}
+}  // namespace
+
+MultiContentsView::MultiContentsView(`,
+          "multi_contents_view:v2_helper_fn"
+        );
+      }
+      if (!r.includes("ZanMcvFrameColorSubs()[this]")) {
+        r = replaceOnce(
+          r,
+          "  background_view_ =\n      AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));",
+          `  background_view_ =
+      AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
+  if (zan::IsShellEnabled() && browser_view_) {
+    const BrowserWindowInterface* b = browser_view_->browser();
+    const uint64_t token = zan::RegisterFrameColorChangedCallback(
+        b, base::BindRepeating(
+               [](MultiContentsView* self) {
+                 ApplyZanFrameColorToBackground(self->background_view_,
+                                                self->browser_view_);
+               },
+               base::Unretained(this)));
+    ZanMcvFrameColorSubs()[this] = {b, token};
+    ApplyZanFrameColorToBackground(background_view_, browser_view_);
+  }`,
+          "multi_contents_view:v2_ctor_sub"
+        );
+      }
+      if (!r.includes("UnregisterZanMcvFrameColorSub(this);")) {
+        r = replaceOnce(
+          r,
+          "MultiContentsView::~MultiContentsView() {",
+          `MultiContentsView::~MultiContentsView() {
+  UnregisterZanMcvFrameColorSub(this);`,
+          "multi_contents_view:v2_dtor_erase"
+        );
+      }
+      if (!r.includes("ApplyZanFrameColorToBackground(background_view_, browser_view_);\n  UpdateContentsBorderAndOverlay();")) {
+        r = replaceOnce(
+          r,
+          `void MultiContentsView::OnThemeChanged() {
+  views::View::OnThemeChanged();
+  UpdateContentsBorderAndOverlay();`,
+          `void MultiContentsView::OnThemeChanged() {
+  views::View::OnThemeChanged();
+  ApplyZanFrameColorToBackground(background_view_, browser_view_);
+  UpdateContentsBorderAndOverlay();`,
+          "multi_contents_view:v2_on_theme_changed"
+        );
+      }
+      if (!r.includes("ApplyZanFrameColorToBackground(background_view_, browser_view_);\n  if (!target_content_bounds_) {")) {
+        r = replaceOnce(
+          r,
+          "  if (!target_content_bounds_) {",
+          "  ApplyZanFrameColorToBackground(background_view_, browser_view_);\n  if (!target_content_bounds_) {",
+          "multi_contents_view:v2_before_apply_layout_color"
+        );
+      }
+      return r;
+    };
+
+    if (src.includes("ZAN_ARC_INSET_FRAME_V1")) {
+      return applyV1ToV2(src);
+    }
+
     let out = replaceOnce(
       src,
       '#include "chrome/browser/ui/views/frame/browser_view.h"',
@@ -2042,45 +2740,58 @@ patchFile(
 }`,
       "multi_contents_view:update_corners"
     );
-    return out;
+    return applyV1ToV2(out);
   }
 );
 
 patchFile(
   "chrome/app/chrome_main_delegate.cc",
-  "ZAN_AUTO_PIP_FEATURE_V2",
+  "ZAN_AUTO_PIP_FEATURE_V3",
   (src) => {
     let out = src;
-    if (out.includes("ZAN_AUTO_PIP_FEATURE_V1")) {
-      if (!out.includes('#include "base/strings/string_split.h"')) {
-        out = replaceOnce(
-          out,
-          '#include "base/command_line.h"',
-          '#include "base/command_line.h"\n#include "base/strings/string_split.h"',
-          "chrome_main_delegate:upgrade_v1_string_split"
-        );
-      }
-      out = replaceOnce(
-        out,
-        `  // ZAN_AUTO_PIP_FEATURE_V1: Enable browser-initiated automatic Picture-in-Picture
-  // for playing videos on tab switch unless Zan shell or the feature is disabled.
+    const v3Block = `  // ZAN_AUTO_PIP_FEATURE_V3: Enable browser-initiated automatic Picture-in-Picture
+  // and (on Windows) device-respecting Fluent OverlayScrollbar unless disabled.
   if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
     auto* mutable_cl = base::CommandLine::ForCurrentProcess();
+    auto has_feature_token = [](const std::string& list,
+                                std::string_view target) {
+      for (std::string_view token : base::SplitStringPiece(
+               list, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+        const size_t sep = token.find_first_of(":<");
+        if (token.substr(0, sep) == target) {
+          return true;
+        }
+      }
+      return false;
+    };
     const std::string disabled =
         mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
-    const std::string enabled =
+    std::string enabled =
         mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
-    constexpr char kAutoPipFeature[] =
-        "BrowserInitiatedAutomaticPictureInPicture";
-    if (disabled.find(kAutoPipFeature) == std::string::npos &&
-        enabled.find(kAutoPipFeature) == std::string::npos) {
+    bool changed = false;
+    auto maybe_enable = [&](std::string_view token_name,
+                            std::string_view full_spec) {
+      if (!has_feature_token(disabled, token_name) &&
+          !has_feature_token(enabled, token_name)) {
+        enabled = enabled.empty() ? std::string(full_spec)
+                                  : enabled + "," + std::string(full_spec);
+        changed = true;
+      }
+    };
+    maybe_enable("BrowserInitiatedAutomaticPictureInPicture",
+                 "BrowserInitiatedAutomaticPictureInPicture");
+#if BUILDFLAG(IS_WIN)
+    maybe_enable("OverlayScrollbar", "OverlayScrollbar:mode/device");
+#endif
+    if (changed) {
       mutable_cl->RemoveSwitch(switches::kEnableFeatures);
-      mutable_cl->AppendSwitchASCII(
-          switches::kEnableFeatures,
-          enabled.empty() ? std::string(kAutoPipFeature)
-                          : enabled + "," + kAutoPipFeature);
+      mutable_cl->AppendSwitchASCII(switches::kEnableFeatures, enabled);
     }
-  }`,
+  }`;
+
+    if (out.includes("ZAN_AUTO_PIP_FEATURE_V2")) {
+      return replaceOnce(
+        out,
         `  // ZAN_AUTO_PIP_FEATURE_V2: Enable browser-initiated automatic Picture-in-Picture
   // for playing videos on tab switch unless Zan shell or the feature is disabled.
   if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
@@ -2111,9 +2822,43 @@ patchFile(
                           : enabled + "," + std::string(kAutoPipFeature));
     }
   }`,
-        "chrome_main_delegate:upgrade_v1_to_v2"
+        v3Block,
+        "chrome_main_delegate:upgrade_v2_to_v3"
       );
-      return out;
+    }
+    if (out.includes("ZAN_AUTO_PIP_FEATURE_V1")) {
+      if (!out.includes('#include "base/strings/string_split.h"')) {
+        out = replaceOnce(
+          out,
+          '#include "base/command_line.h"',
+          '#include "base/command_line.h"\n#include "base/strings/string_split.h"',
+          "chrome_main_delegate:upgrade_v1_string_split"
+        );
+      }
+      return replaceOnce(
+        out,
+        `  // ZAN_AUTO_PIP_FEATURE_V1: Enable browser-initiated automatic Picture-in-Picture
+  // for playing videos on tab switch unless Zan shell or the feature is disabled.
+  if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
+    auto* mutable_cl = base::CommandLine::ForCurrentProcess();
+    const std::string disabled =
+        mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
+    const std::string enabled =
+        mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
+    constexpr char kAutoPipFeature[] =
+        "BrowserInitiatedAutomaticPictureInPicture";
+    if (disabled.find(kAutoPipFeature) == std::string::npos &&
+        enabled.find(kAutoPipFeature) == std::string::npos) {
+      mutable_cl->RemoveSwitch(switches::kEnableFeatures);
+      mutable_cl->AppendSwitchASCII(
+          switches::kEnableFeatures,
+          enabled.empty() ? std::string(kAutoPipFeature)
+                          : enabled + "," + kAutoPipFeature);
+    }
+  }`,
+        v3Block,
+        "chrome_main_delegate:upgrade_v1_to_v3"
+      );
     }
 
     out = replaceOnce(
@@ -2125,38 +2870,8 @@ patchFile(
     out = replaceOnce(
       out,
       "  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);",
-      `  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);
-  // ZAN_AUTO_PIP_FEATURE_V2: Enable browser-initiated automatic Picture-in-Picture
-  // for playing videos on tab switch unless Zan shell or the feature is disabled.
-  if (is_browser && !command_line.HasSwitch("disable-zan-shell")) {
-    auto* mutable_cl = base::CommandLine::ForCurrentProcess();
-    constexpr std::string_view kAutoPipFeature =
-        "BrowserInitiatedAutomaticPictureInPicture";
-    auto has_feature_token = [](const std::string& list,
-                                std::string_view target) {
-      for (std::string_view token : base::SplitStringPiece(
-               list, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
-        const size_t sep = token.find_first_of(":<");
-        if (token.substr(0, sep) == target) {
-          return true;
-        }
-      }
-      return false;
-    };
-    const std::string disabled =
-        mutable_cl->GetSwitchValueASCII(switches::kDisableFeatures);
-    const std::string enabled =
-        mutable_cl->GetSwitchValueASCII(switches::kEnableFeatures);
-    if (!has_feature_token(disabled, kAutoPipFeature) &&
-        !has_feature_token(enabled, kAutoPipFeature)) {
-      mutable_cl->RemoveSwitch(switches::kEnableFeatures);
-      mutable_cl->AppendSwitchASCII(
-          switches::kEnableFeatures,
-          enabled.empty() ? std::string(kAutoPipFeature)
-                          : enabled + "," + std::string(kAutoPipFeature));
-    }
-  }`,
-      "chrome_main_delegate:enable_auto_pip_feature"
+      `  const bool is_browser = !command_line.HasSwitch(switches::kProcessType);\n${v3Block}`,
+      "chrome_main_delegate:enable_v3_features"
     );
     return out;
   }
