@@ -1,0 +1,1457 @@
+#!/usr/bin/env python3
+"""Production C++20 file-IO regression tests for ZanSharedStore.
+
+Compiles and runs the REAL production file-IO functions extracted verbatim from
+`zan_shared_store.cc` (`GetFileIdentityOnIo`, `EnsureGlobalLoadedOnIo`,
+`EnsureProfileLoadedOnIo`, `WriteGlobalOnIo`, `WriteProfileOnIo`,
+`DeleteProfileOnIo`, `ReconcileOrphanedProfilesOnIo`, and helpers) under
+`-Wall -Wextra -Werror` (and ASan/UBSan on macOS/Linux) against real OS
+filesystem syscalls (POSIX `open`/`stat`/`unlink`/`opendir` on macOS/Linux;
+Win32 `CreateFileW`/`GetFileInformationByHandle`/`DeleteFileW`/`FindFirstFileExW`
+on Windows).
+"""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os
+import platform
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+STORE_SRC = (
+    ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shared_store.cc"
+).read_text(encoding="utf-8")
+HOST_SRC = (
+    ROOT / "engine/overlay/chrome/browser/ui/zan/zan_host_handler.cc"
+).read_text(encoding="utf-8")
+
+
+def take(source: str, start: str, end: str) -> str:
+    idx = source.index(start)
+    return source[idx : source.index(end, idx)]
+
+
+HARNESS_CODE = (
+    r"""
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#define ZAN_BUILDFLAG_IS_WIN 1
+#include <windows.h>
+#ifdef DeleteFile
+#undef DeleteFile
+#endif
+#else
+#define ZAN_BUILDFLAG_IS_WIN 0
+#include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#define BUILDFLAG(flag) ZAN_BUILDFLAG_##flag
+
+#if defined(_WIN32)
+#define FILE_PATH_LITERAL(x) L##x
+#else
+#define FILE_PATH_LITERAL(x) x
+#endif
+
+using std::string;
+
+namespace {
+int g_assertions = 0;
+void Expect(bool cond, const char* msg) {
+  ++g_assertions;
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
+
+string ReadFileText(const std::filesystem::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) {
+    return string();
+  }
+  return string((std::istreambuf_iterator<char>(f)),
+                std::istreambuf_iterator<char>());
+}
+}  // namespace
+
+namespace base {
+template <class K, class V>
+using flat_map = std::map<K, V>;
+
+struct DictValue;
+struct ListValue;
+
+struct Value {
+  enum class Kind { kNone, kBool, kNumber, kString, kDict, kList };
+  Kind kind = Kind::kNone;
+  bool bool_val = false;
+  double num_val = 0.0;
+  string str_val;
+  std::shared_ptr<DictValue> dict_val;
+  std::shared_ptr<ListValue> list_val;
+
+  Value() = default;
+  Value(bool b) : kind(Kind::kBool), bool_val(b) {}
+  Value(double n) : kind(Kind::kNumber), num_val(n) {}
+  Value(int n) : kind(Kind::kNumber), num_val(static_cast<double>(n)) {}
+  Value(string s) : kind(Kind::kString), str_val(std::move(s)) {}
+  Value(const char* s) : Value(string(s)) {}
+  Value(const DictValue& d);
+  Value(DictValue&& d);
+  Value(const ListValue& l);
+  Value(ListValue&& l);
+
+  bool is_none() const { return kind == Kind::kNone; }
+  std::optional<bool> GetIfBool() const {
+    return kind == Kind::kBool ? std::optional<bool>(bool_val) : std::nullopt;
+  }
+  std::optional<double> GetIfDouble() const {
+    return kind == Kind::kNumber ? std::optional<double>(num_val) : std::nullopt;
+  }
+  const string* GetIfString() const {
+    return kind == Kind::kString ? &str_val : nullptr;
+  }
+  DictValue* GetIfDict() {
+    return kind == Kind::kDict ? dict_val.get() : nullptr;
+  }
+  const DictValue* GetIfDict() const {
+    return kind == Kind::kDict ? dict_val.get() : nullptr;
+  }
+  ListValue* GetIfList() {
+    return kind == Kind::kList ? list_val.get() : nullptr;
+  }
+  const ListValue* GetIfList() const {
+    return kind == Kind::kList ? list_val.get() : nullptr;
+  }
+  Value Clone() const;
+};
+
+struct DictValue : std::map<string, Value> {
+  using std::map<string, Value>::map;
+  Value* Find(const string& k) {
+    auto it = find(k);
+    return it == std::map<string, Value>::end() ? nullptr : &it->second;
+  }
+  const Value* Find(const string& k) const {
+    auto it = find(k);
+    return it == std::map<string, Value>::end() ? nullptr : &it->second;
+  }
+  std::optional<bool> FindBool(const string& k) const {
+    const Value* v = Find(k);
+    return v ? v->GetIfBool() : std::nullopt;
+  }
+  std::optional<double> FindDouble(const string& k) const {
+    const Value* v = Find(k);
+    return v ? v->GetIfDouble() : std::nullopt;
+  }
+  struct ConstIter {
+    std::map<string, Value>::const_iterator it;
+    bool operator!=(const ConstIter& o) const { return it != o.it; }
+    ConstIter& operator++() {
+      ++it;
+      return *this;
+    }
+    std::pair<const string&, const Value&> operator*() const {
+      return {it->first, it->second};
+    }
+  };
+  ConstIter begin() const { return ConstIter{std::map<string, Value>::begin()}; }
+  ConstIter end() const { return ConstIter{std::map<string, Value>::end()}; }
+  const string* FindString(const string& k) const {
+    const Value* v = Find(k);
+    return v ? v->GetIfString() : nullptr;
+  }
+  ListValue* FindList(const string& k) {
+    Value* v = Find(k);
+    return v ? v->GetIfList() : nullptr;
+  }
+  const ListValue* FindList(const string& k) const {
+    const Value* v = Find(k);
+    return v ? v->GetIfList() : nullptr;
+  }
+  DictValue* FindDict(const string& k) {
+    Value* v = Find(k);
+    return v ? v->GetIfDict() : nullptr;
+  }
+  const DictValue* FindDict(const string& k) const {
+    const Value* v = Find(k);
+    return v ? v->GetIfDict() : nullptr;
+  }
+  void Set(string k, Value v) { insert_or_assign(std::move(k), std::move(v)); }
+  void Remove(const string& k) { erase(k); }
+  DictValue Clone() const {
+    DictValue out;
+    for (const auto& [k, v] : *this) {
+      out.Set(k, v.Clone());
+    }
+    return out;
+  }
+};
+
+struct ListValue : std::vector<Value> {
+  using std::vector<Value>::vector;
+  void Append(Value v) { push_back(std::move(v)); }
+  ListValue Clone() const {
+    ListValue out;
+    for (const auto& v : *this) {
+      out.Append(v.Clone());
+    }
+    return out;
+  }
+};
+
+Value::Value(const DictValue& d)
+    : kind(Kind::kDict), dict_val(std::make_shared<DictValue>(d.Clone())) {}
+Value::Value(DictValue&& d)
+    : kind(Kind::kDict), dict_val(std::make_shared<DictValue>(std::move(d))) {}
+Value::Value(const ListValue& l)
+    : kind(Kind::kList), list_val(std::make_shared<ListValue>(l.Clone())) {}
+Value::Value(ListValue&& l)
+    : kind(Kind::kList), list_val(std::make_shared<ListValue>(std::move(l))) {}
+
+Value Value::Clone() const {
+  switch (kind) {
+    case Kind::kNone:
+      return Value();
+    case Kind::kBool:
+      return Value(bool_val);
+    case Kind::kNumber:
+      return Value(num_val);
+    case Kind::kString:
+      return Value(str_val);
+    case Kind::kDict:
+      return Value(dict_val->Clone());
+    case Kind::kList:
+      return Value(list_val->Clone());
+  }
+  return Value();
+}
+
+string EscapeJson(const string& s) {
+  string out = "\"";
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out.push_back(static_cast<char>(c));
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+void SerializeValue(const Value& v, string& out) {
+  switch (v.kind) {
+    case Value::Kind::kNone:
+      out += "null";
+      break;
+    case Value::Kind::kBool:
+      out += v.bool_val ? "true" : "false";
+      break;
+    case Value::Kind::kNumber: {
+      std::ostringstream oss;
+      oss << v.num_val;
+      out += oss.str();
+      break;
+    }
+    case Value::Kind::kString:
+      out += EscapeJson(v.str_val);
+      break;
+    case Value::Kind::kList:
+      out.push_back('[');
+      for (size_t i = 0; i < v.list_val->size(); ++i) {
+        if (i > 0) out.push_back(',');
+        SerializeValue((*v.list_val)[i], out);
+      }
+      out.push_back(']');
+      break;
+    case Value::Kind::kDict:
+      out.push_back('{');
+      bool first = true;
+      for (const auto& [k, val] : *v.dict_val) {
+        if (!first) out.push_back(',');
+        first = false;
+        out += EscapeJson(k);
+        out.push_back(':');
+        SerializeValue(val, out);
+      }
+      out.push_back('}');
+      break;
+  }
+}
+
+std::optional<string> WriteJson(const DictValue& d) {
+  string out;
+  SerializeValue(Value(d), out);
+  return out;
+}
+
+class MiniJsonParser {
+ public:
+  explicit MiniJsonParser(const string& src) : s_(src) {}
+
+  std::optional<Value> ParseRoot() {
+    SkipWs();
+    auto v = ParseValue();
+    if (!v) return std::nullopt;
+    SkipWs();
+    if (pos_ != s_.size()) return std::nullopt;
+    return v;
+  }
+
+ private:
+  void SkipWs() {
+    while (pos_ < s_.size() &&
+           std::isspace(static_cast<unsigned char>(s_[pos_]))) {
+      ++pos_;
+    }
+  }
+
+  std::optional<string> ParseString() {
+    if (pos_ >= s_.size() || s_[pos_] != '"') return std::nullopt;
+    ++pos_;
+    string out;
+    while (pos_ < s_.size()) {
+      char c = s_[pos_++];
+      if (c == '"') return out;
+      if (c == '\\') {
+        if (pos_ >= s_.size()) return std::nullopt;
+        char e = s_[pos_++];
+        switch (e) {
+          case '"':
+            out.push_back('"');
+            break;
+          case '\\':
+            out.push_back('\\');
+            break;
+          case '/':
+            out.push_back('/');
+            break;
+          case 'n':
+            out.push_back('\n');
+            break;
+          case 'r':
+            out.push_back('\r');
+            break;
+          case 't':
+            out.push_back('\t');
+            break;
+          default:
+            out.push_back(e);
+            break;
+        }
+      } else {
+        out.push_back(c);
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::optional<Value> ParseValue() {
+    SkipWs();
+    if (pos_ >= s_.size()) return std::nullopt;
+    char c = s_[pos_];
+    if (c == '"') {
+      auto str = ParseString();
+      if (!str) return std::nullopt;
+      return Value(std::move(*str));
+    }
+    if (c == '{') {
+      ++pos_;
+      DictValue d;
+      SkipWs();
+      if (pos_ < s_.size() && s_[pos_] == '}') {
+        ++pos_;
+        return Value(std::move(d));
+      }
+      while (pos_ < s_.size()) {
+        SkipWs();
+        auto key = ParseString();
+        if (!key) return std::nullopt;
+        SkipWs();
+        if (pos_ >= s_.size() || s_[pos_] != ':') return std::nullopt;
+        ++pos_;
+        auto val = ParseValue();
+        if (!val) return std::nullopt;
+        d.Set(std::move(*key), std::move(*val));
+        SkipWs();
+        if (pos_ < s_.size() && s_[pos_] == ',') {
+          ++pos_;
+          continue;
+        }
+        if (pos_ < s_.size() && s_[pos_] == '}') {
+          ++pos_;
+          return Value(std::move(d));
+        }
+        return std::nullopt;
+      }
+      return std::nullopt;
+    }
+    if (c == '[') {
+      ++pos_;
+      ListValue l;
+      SkipWs();
+      if (pos_ < s_.size() && s_[pos_] == ']') {
+        ++pos_;
+        return Value(std::move(l));
+      }
+      while (pos_ < s_.size()) {
+        auto val = ParseValue();
+        if (!val) return std::nullopt;
+        l.Append(std::move(*val));
+        SkipWs();
+        if (pos_ < s_.size() && s_[pos_] == ',') {
+          ++pos_;
+          continue;
+        }
+        if (pos_ < s_.size() && s_[pos_] == ']') {
+          ++pos_;
+          return Value(std::move(l));
+        }
+        return std::nullopt;
+      }
+      return std::nullopt;
+    }
+    if (s_.compare(pos_, 4, "true") == 0) {
+      pos_ += 4;
+      return Value(true);
+    }
+    if (s_.compare(pos_, 5, "false") == 0) {
+      pos_ += 5;
+      return Value(false);
+    }
+    if (s_.compare(pos_, 4, "null") == 0) {
+      pos_ += 4;
+      return Value();
+    }
+    if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+      size_t start = pos_;
+      if (s_[pos_] == '-') ++pos_;
+      while (pos_ < s_.size() &&
+             (std::isdigit(static_cast<unsigned char>(s_[pos_])) ||
+              s_[pos_] == '.')) {
+        ++pos_;
+      }
+      return Value(std::stod(s_.substr(start, pos_ - start)));
+    }
+    return std::nullopt;
+  }
+
+  const string& s_;
+  size_t pos_ = 0;
+};
+
+constexpr int JSON_PARSE_RFC = 0;
+struct JSONReader {
+  static std::optional<DictValue> ReadDict(const string& raw, int) {
+    MiniJsonParser p(raw);
+    auto v = p.ParseRoot();
+    if (!v || !v->GetIfDict()) return std::nullopt;
+    return v->GetIfDict()->Clone();
+  }
+};
+
+struct FilePath {
+#if defined(_WIN32)
+  using StringType = std::wstring;
+#else
+  using StringType = std::string;
+#endif
+  std::filesystem::path p;
+  FilePath() = default;
+  explicit FilePath(std::filesystem::path x) : p(std::move(x)) {}
+  bool empty() const { return p.empty(); }
+  bool operator!=(const FilePath& o) const { return p != o.p; }
+  FilePath AppendASCII(const string& s) const { return FilePath(p / s); }
+  FilePath DirName() const { return FilePath(p.parent_path()); }
+  FilePath BaseName() const { return FilePath(p.filename()); }
+  FilePath RemoveExtension() const {
+    auto copy = p;
+    copy.replace_extension();
+    return FilePath(std::move(copy));
+  }
+  string AsUTF8Unsafe() const { return p.string(); }
+  StringType value() const { return p.native(); }
+  StringType FinalExtension() const { return p.extension().native(); }
+};
+
+class File {
+ public:
+  enum Flags : uint32_t {
+    FLAG_OPEN = 1 << 0,
+    FLAG_READ = 1 << 1,
+  };
+  enum Error {
+    FILE_OK = 0,
+    FILE_ERROR_FAILED = -1,
+    FILE_ERROR_NOT_FOUND = -4,
+    FILE_ERROR_ACCESS_DENIED = -5,
+    FILE_ERROR_NOT_A_DIRECTORY = -11,
+  };
+
+  File(const FilePath& path, uint32_t /*flags*/) {
+#if defined(_WIN32)
+    handle_ = ::CreateFileW(
+        path.value().c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle_ == INVALID_HANDLE_VALUE) {
+      DWORD err = ::GetLastError();
+      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        error_ = FILE_ERROR_NOT_FOUND;
+      } else if (err == ERROR_ACCESS_DENIED) {
+        error_ = FILE_ERROR_ACCESS_DENIED;
+      } else {
+        error_ = FILE_ERROR_FAILED;
+      }
+    }
+#else
+    fd_ = ::open(path.value().c_str(), O_RDONLY);
+    if (fd_ < 0) {
+      if (errno == ENOENT) {
+        error_ = FILE_ERROR_NOT_FOUND;
+      } else if (errno == EACCES || errno == EPERM) {
+        error_ = FILE_ERROR_ACCESS_DENIED;
+      } else if (errno == ENOTDIR) {
+        error_ = FILE_ERROR_NOT_A_DIRECTORY;
+      } else {
+        error_ = FILE_ERROR_FAILED;
+      }
+    }
+#endif
+  }
+
+  ~File() { Close(); }
+
+  bool IsValid() const {
+#if defined(_WIN32)
+    return handle_ != INVALID_HANDLE_VALUE;
+#else
+    return fd_ >= 0;
+#endif
+  }
+  Error error_details() const { return error_; }
+#if defined(_WIN32)
+  HANDLE GetPlatformFile() const { return handle_; }
+#endif
+  void Close() {
+#if defined(_WIN32)
+    if (handle_ != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(handle_);
+      handle_ = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+#endif
+  }
+
+ private:
+#if defined(_WIN32)
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int fd_ = -1;
+#endif
+  Error error_ = FILE_OK;
+};
+
+bool CreateDirectory(const FilePath& p) {
+  std::error_code ec;
+  std::filesystem::create_directories(p.p, ec);
+  return !ec;
+}
+
+inline int g_write_call_count = 0;
+inline int g_fail_write_on_call = 0;
+
+struct ImportantFileWriter {
+  static bool WriteFileAtomically(const FilePath& p, string content) {
+    ++g_write_call_count;
+    if (g_fail_write_on_call > 0 && g_write_call_count == g_fail_write_on_call) {
+      return false;
+    }
+    std::ofstream f(p.p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return f.good();
+  }
+};
+
+bool ReadFileToStringWithMaxSize(const FilePath& path,
+                                 string* raw,
+                                 size_t max_size) {
+#if !defined(_WIN32)
+  struct stat st {};
+  if (::stat(path.value().c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
+    return false;
+  }
+#endif
+  std::ifstream f(path.p, std::ios::binary);
+  if (!f) return false;
+  string data((std::istreambuf_iterator<char>(f)),
+              std::istreambuf_iterator<char>());
+  if (f.bad() || data.size() > max_size) return false;
+  *raw = std::move(data);
+  return true;
+}
+
+// Mirrors Chromium base/files/file_util_{posix,win}.cc DeleteFile semantics:
+// returns true if removed OR already absent (ENOENT / ERROR_FILE_NOT_FOUND /
+// ERROR_PATH_NOT_FOUND); returns false on EACCES / permission / IO errors.
+bool DeleteFile(const FilePath& path) {
+#if defined(_WIN32)
+  if (::DeleteFileW(path.value().c_str())) {
+    return true;
+  }
+  DWORD err = ::GetLastError();
+  return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+#else
+  if (::unlink(path.value().c_str()) == 0) {
+    return true;
+  }
+  return errno == ENOENT;
+#endif
+}
+
+struct FileEnumerator {
+  enum FileType { FILES = 1 << 0 };
+  enum class FolderSearchPolicy { MATCH_ONLY };
+  enum class ErrorPolicy { STOP_ENUMERATION };
+
+  std::vector<FilePath> entries;
+  size_t idx = 0;
+  File::Error err = File::FILE_OK;
+
+  FileEnumerator(const FilePath& dir,
+                 bool /*recursive*/,
+                 int /*file_type*/,
+                 const FilePath::StringType& pattern,
+                 FolderSearchPolicy,
+                 ErrorPolicy) {
+#if defined(_WIN32)
+    std::wstring search = dir.value();
+    if (!search.empty() && search.back() != L'\\' && search.back() != L'/') {
+      search.push_back(L'\\');
+    }
+    search += pattern.empty() ? L"*" : pattern;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = ::FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd,
+                                  FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+      DWORD e = ::GetLastError();
+      if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+        err = File::FILE_ERROR_NOT_FOUND;
+      } else if (e == ERROR_ACCESS_DENIED) {
+        err = File::FILE_ERROR_ACCESS_DENIED;
+      } else {
+        err = File::FILE_ERROR_FAILED;
+      }
+      return;
+    }
+    do {
+      std::wstring name = fd.cFileName;
+      if (name == L"." || name == L"..") continue;
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+      entries.emplace_back(dir.p / name);
+    } while (::FindNextFileW(h, &fd));
+    DWORD e = ::GetLastError();
+    ::FindClose(h);
+    if (e != ERROR_NO_MORE_FILES) {
+      err = (e == ERROR_ACCESS_DENIED) ? File::FILE_ERROR_ACCESS_DENIED
+                                       : File::FILE_ERROR_FAILED;
+    }
+#else
+    (void)pattern;
+    DIR* d = ::opendir(dir.value().c_str());
+    if (!d) {
+      if (errno == ENOENT) {
+        err = File::FILE_ERROR_NOT_FOUND;
+      } else if (errno == EACCES || errno == EPERM) {
+        err = File::FILE_ERROR_ACCESS_DENIED;
+      } else if (errno == ENOTDIR) {
+        err = File::FILE_ERROR_NOT_A_DIRECTORY;
+      } else {
+        err = File::FILE_ERROR_FAILED;
+      }
+      return;
+    }
+    while (struct dirent* ent = ::readdir(d)) {
+      string name = ent->d_name;
+      if (name == "." || name == "..") continue;
+      auto full = dir.p / name;
+      struct stat st {};
+      if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        entries.emplace_back(std::move(full));
+      }
+    }
+    ::closedir(d);
+#endif
+  }
+
+  FilePath Next() {
+    if (idx < entries.size()) {
+      return entries[idx++];
+    }
+    return FilePath();
+  }
+  File::Error GetError() const { return err; }
+};
+}  // namespace base
+
+namespace zan {
+constexpr size_t kMaxStateFileBytes = 8 * 1024 * 1024;
+constexpr size_t kMaxFavoritesPerProfile = 8;
+constexpr size_t kMaxArchivedTabsPerProfile = 200;
+"""
+    + take(STORE_SRC, "bool WriteJsonAtomicallyOnIo(", "}  // namespace\n")
+    + r"""
+struct ZanSharedStore {
+  enum class FileStatus { kOk, kNotFound, kError };
+  struct IoWriteResult {
+    bool ok = false;
+    string error;
+    base::DictValue effective_patch;
+    bool global_updated = false;
+    base::DictValue updated_global_patch;
+  };
+  struct ChangeCollector {
+    std::vector<std::pair<uintptr_t, base::DictValue>> events;
+    void Notify(uintptr_t origin, const base::DictValue& ev) {
+      events.emplace_back(origin, ev.Clone());
+    }
+  };
+  struct CallbackRecord {
+    bool called = false;
+    bool ok = false;
+    uint64_t version = 0;
+    string error;
+    base::DictValue applied;
+  };
+  struct WriteCallback {
+    std::shared_ptr<CallbackRecord> rec = std::make_shared<CallbackRecord>();
+    void Run(bool o, uint64_t v, string e, base::DictValue a) {
+      rec->called = true;
+      rec->ok = o;
+      rec->version = v;
+      rec->error = std::move(e);
+      rec->applied = std::move(a);
+    }
+  };
+
+  uint64_t version_ = 0;
+  ChangeCollector change_callbacks_;
+  bool io_global_loaded_ = false;
+  FileStatus io_global_status_ = FileStatus::kNotFound;
+  base::DictValue io_global_;
+  base::flat_map<string, FileStatus> io_profile_status_;
+  base::flat_map<string, base::DictValue> io_profiles_;
+
+  static bool IsSafeProfileId(const string& profile_id);
+  void EnsureGlobalLoadedOnIo(const base::FilePath& root);
+  void EnsureProfileLoadedOnIo(const base::FilePath& root,
+                               const string& profile_id);
+  IoWriteResult WriteGlobalOnIo(base::FilePath root, base::DictValue patch);
+  IoWriteResult WriteProfileOnIo(base::FilePath root,
+                                 string profile_id,
+                                 base::DictValue patch);
+  IoWriteResult DeleteProfileOnIo(base::FilePath root,
+                                  string profile_id,
+                                  string fallback_profile_id);
+  IoWriteResult ReconcileOrphanedProfilesOnIo(base::FilePath root,
+                                              std::set<string> live_profile_ids,
+                                              string fallback_profile_id);
+
+  std::shared_ptr<CallbackRecord> DispatchDeleteReply(string pid,
+                                                      uintptr_t origin,
+                                                      bool permanent,
+                                                      IoWriteResult res) {
+    auto fn = """
+    + take(
+        STORE_SRC,
+        "          [](ZanSharedStore* self, std::string pid, uintptr_t origin,\n             bool permanent,",
+        "          base::Unretained(this), profile_id, origin_id,",
+    ).rstrip().rstrip(",")
+    + r""";
+    WriteCallback cb;
+    auto rec = cb.rec;
+    fn(this, std::move(pid), origin, permanent, std::move(cb), std::move(res));
+    return rec;
+  }
+
+  std::shared_ptr<CallbackRecord> DispatchReconcileReply(uintptr_t origin,
+                                                         IoWriteResult res) {
+    auto fn = """
+    + take(
+        STORE_SRC[STORE_SRC.index("void ZanSharedStore::ReconcileOrphanedProfiles(") :],
+        "          [](ZanSharedStore* self, uintptr_t origin, WriteCallback cb,",
+        "          base::Unretained(this), origin_id, std::move(callback)));",
+    ).rstrip().rstrip(",")
+    + r""";
+    WriteCallback cb;
+    auto rec = cb.rec;
+    fn(this, origin, std::move(cb), std::move(res));
+    return rec;
+  }
+};
+"""
+    + take(STORE_SRC, "bool ZanSharedStore::IsSafeProfileId(", "const char* ZanSharedStore::StatusToString")
+    + take(STORE_SRC, "void ZanSharedStore::EnsureGlobalLoadedOnIo(", "ZanSharedStore::IoReadResult ZanSharedStore::ReadOnIo(")
+    + take(STORE_SRC, "ZanSharedStore::IoWriteResult ZanSharedStore::WriteGlobalOnIo(", "ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(")
+    + r"""
+}  // namespace zan
+
+using D = base::DictValue;
+using L = base::ListValue;
+using Store = zan::ZanSharedStore;
+
+namespace base {
+template <class T>
+using WeakPtr = T*;
+}
+
+struct DualHostStandIn {
+  int events = 0;
+  int rejects = 0;
+  int resolves = 0;
+  bool IsJavascriptAllowed() { return true; }
+  void CallJavascriptFunction(const char*, base::Value, base::Value) {
+    ++events;
+  }
+  void Reject(int, const std::string&) { ++rejects; }
+  void Resolve(int, base::Value) { ++resolves; }
+  void EmitSharedStateChange("""
+    + HOST_SRC.split("void ZanHostHandler::EmitSharedStateChange(", 1)[1].split(
+        "\n}", 1
+    )[0]
+    + r"""
+  }
+};
+
+using ZanHostHandler = DualHostStandIn;
+[[maybe_unused]] auto g_host_write_reply = [](base::WeakPtr"""
+    + HOST_SRC.split("auto make_write_cb =", 1)[1]
+    .split("[](base::WeakPtr", 1)[1]
+    .split("\n          },", 1)[0]
+    + r"""
+};
+
+int main() {
+  const auto base_tmp =
+      std::filesystem::temp_directory_path() / "zan_store_io_test";
+  std::error_code ec;
+  std::filesystem::remove_all(base_tmp, ec);
+  std::filesystem::create_directories(base_tmp);
+
+  // 1. Real POSIX permission-recovery chain (Astra R2 P1 #1):
+  //    Cold Zan/ chmod 000 MUST cache FileStatus::kError (NOT kNotFound!),
+  //    refuse writes while unreadable, recover full global.json on retry after
+  //    unlock, delete Ghost + Ghost space, and preserve existing theme & home
+  //    space on subsequent WriteGlobalOnIo!
+#if !defined(_WIN32)
+  {
+    auto dir = base_tmp / "cold_root_perm";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D initial_global{
+        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
+                     D{{"id", "zz"}, {"profileId", "Ghost"}}}},
+        {"theme", "dark"},
+    };
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(initial_global)),
+           "seed global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(
+               root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"),
+           "seed Ghost.json");
+
+    Store cold;
+    std::filesystem::permissions(dir, std::filesystem::perms::none);
+    auto r_fail = cold.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    auto w_fail = cold.WriteGlobalOnIo(root, D{{"newSetting", "on"}});
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+
+    Expect(!r_fail.ok && r_fail.error == "existing_global_unreadable",
+           "cold chmod 000 Zan/ MUST fail closed with existing_global_unreadable");
+    Expect(cold.io_global_status_ == Store::FileStatus::kError,
+           "cold chmod 000 Zan/ MUST cache kError, NEVER kNotFound");
+    Expect(!w_fail.ok && w_fail.error == "existing_global_unreadable",
+           "WriteGlobalOnIo while Zan/ unreadable MUST fail closed");
+
+    auto r_ok = cold.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    Expect(r_ok.ok && r_ok.global_updated,
+           "retry after permission restore cleans Ghost file and space");
+    Expect(!std::filesystem::exists(dir / "profiles" / "Ghost.json"),
+           "Ghost.json removed on retry");
+
+    auto w_ok = cold.WriteGlobalOnIo(root, D{{"newSetting", "on"}});
+    Expect(w_ok.ok, "WriteGlobalOnIo after recovery succeeds");
+    string disk = ReadFileText(dir / "global.json");
+    Expect(disk.find("\"home\"") != string::npos,
+           "home space preserved after permission recovery + write");
+    Expect(disk.find("\"dark\"") != string::npos,
+           "theme preserved after permission recovery + write");
+    Expect(disk.find("\"newSetting\":\"on\"") != string::npos,
+           "newSetting written cleanly");
+    Expect(disk.find("\"Ghost\"") == string::npos,
+           "Ghost space stripped on retry");
+  }
+
+  // 2. EnsureProfileLoadedOnIo under chmod 000 profiles/: MUST cache kError
+  //    (NOT kNotFound!), refuse clobbering, and preserve favorites after unlock.
+  {
+    auto dir = base_tmp / "cold_profile_perm";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D initial_prof{
+        {"favorites", L{D{{"id", "fav1"}, {"url", "https://keep.example"}}}},
+    };
+    Expect(zan::WriteJsonAtomicallyOnIo(
+               root.AppendASCII("profiles").AppendASCII("Default.json"),
+               *base::WriteJson(initial_prof)),
+           "seed Default.json");
+
+    Store cold;
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::none);
+    auto w_fail = cold.WriteProfileOnIo(root, "Default", D{{"extra", "yes"}});
+    std::filesystem::permissions(dir / "profiles",
+                                 std::filesystem::perms::owner_all);
+    Expect(!w_fail.ok && w_fail.error == "existing_profile_unreadable",
+           "WriteProfileOnIo under chmod 000 profiles/ fails closed");
+    Expect(cold.io_profile_status_["Default"] == Store::FileStatus::kError,
+           "EnsureProfileLoadedOnIo caches kError, not kNotFound");
+
+    auto w_ok = cold.WriteProfileOnIo(root, "Default", D{{"extra", "yes"}});
+    Expect(w_ok.ok, "WriteProfileOnIo succeeds after unlock");
+    string disk = ReadFileText(dir / "profiles" / "Default.json");
+    Expect(disk.find("keep.example") != string::npos,
+           "existing favorites preserved after profiles/ unlock");
+    Expect(disk.find("\"extra\":\"yes\"") != string::npos,
+           "new profile key merged cleanly");
+  }
+
+  // 3. Direct DeleteProfileOnIo under chmod 000 profiles/ (Astra R2 P1 #1b):
+  //    base::DeleteFile MUST be called directly (NO PathExists guard), fail
+  //    with disk_delete_failed, roll global.json back, and leave Ghost intact.
+  {
+    auto dir = base_tmp / "direct_delete_perm";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
+                     D{{"id", "ghost"}, {"profileId", "Ghost"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(g)),
+           "seed direct_delete global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(
+               root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"),
+           "seed direct_delete Ghost.json");
+
+    Store s;
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::none);
+    auto res = s.DeleteProfileOnIo(root, "Ghost", "Default");
+    std::filesystem::permissions(dir / "profiles",
+                                 std::filesystem::perms::owner_all);
+    Expect(!res.ok && res.error == "disk_delete_failed",
+           "direct DeleteProfileOnIo under chmod 000 profiles/ fails closed");
+    Expect(std::filesystem::exists(dir / "profiles" / "Ghost.json"),
+           "Ghost.json still exists on disk");
+    Expect(ReadFileText(dir / "global.json").find("Ghost") != string::npos,
+           "global.json rolled back when DeleteFile returned EACCES");
+
+    auto res2 = s.DeleteProfileOnIo(root, "Ghost", "Default");
+    Expect(res2.ok, "direct DeleteProfileOnIo succeeds after unlock");
+    Expect(!std::filesystem::exists(dir / "profiles" / "Ghost.json"),
+           "Ghost.json deleted after unlock");
+    Expect(ReadFileText(dir / "global.json").find("Ghost") == string::npos,
+           "Ghost space removed after unlock");
+  }
+
+  // 4. Unsearchable profiles/ during ReconcileOrphanedProfilesOnIo when
+  //    global.json is legitimately absent (kNotFound) MUST fail closed.
+  {
+    auto dir = base_tmp / "missing_global_denied_profiles";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    Expect(zan::WriteJsonAtomicallyOnIo(
+               root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"),
+           "seed Ghost.json without global.json");
+
+    Store s;
+    std::filesystem::permissions(dir / "profiles", std::filesystem::perms::none);
+    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    std::filesystem::permissions(dir / "profiles",
+                                 std::filesystem::perms::owner_all);
+    Expect(!res.ok && res.error == "profiles_dir_scan_failed",
+           "chmod 000 profiles/ with missing global.json fails closed");
+    Expect(std::filesystem::exists(dir / "profiles" / "Ghost.json"),
+           "Ghost.json untouched while profiles/ unreadable");
+  }
+#endif
+
+  // 5. Case-insensitive volume protection (Astra R2 P1 #2 — runs on BOTH
+  //    macOS APFS and Windows NTFS!). Also verifies genuine orphans on the same
+  //    volume are still cleaned.
+  {
+    auto dir = base_tmp / "case_variant";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    auto lower = root.AppendASCII("profiles").AppendASCII("profile 1.json");
+    auto canonical = root.AppendASCII("profiles").AppendASCII("Profile 1.json");
+    auto ghost = root.AppendASCII("profiles").AppendASCII("Ghost.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(lower, "{\"favorites\":[\"keep\"]}"),
+           "seed lowercase profile 1.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(ghost, "{}"),
+           "seed Ghost.json alongside case variant");
+
+    const auto id_lower = zan::GetFileIdentityOnIo(lower);
+    const auto id_canon = zan::GetFileIdentityOnIo(canonical);
+    const auto id_ghost = zan::GetFileIdentityOnIo(ghost);
+    Expect(id_lower.status == zan::FileIdentityStatus::kFound,
+           "lowercase file identity found");
+    Expect(id_ghost.status == zan::FileIdentityStatus::kFound,
+           "ghost file identity found");
+    Expect(!id_lower.SameAs(id_ghost),
+           "distinct files never share OS file identity");
+
+    // Determine volume case-sensitivity INDEPENDENTLY via std::filesystem::equivalent
+    // on a separate probe file (never using GetFileIdentityOnIo::SameAs itself).
+    auto fs_probe_lower = dir / "fs_case_probe_a";
+    auto fs_probe_upper = dir / "FS_CASE_PROBE_A";
+    Expect(zan::WriteJsonAtomicallyOnIo(base::FilePath(fs_probe_lower), "x"),
+           "seed independent case-sensitivity probe");
+    std::error_code eq_ec;
+    const bool volume_case_insensitive =
+        std::filesystem::equivalent(fs_probe_lower, fs_probe_upper, eq_ec) &&
+        !eq_ec;
+    Expect(id_lower.SameAs(id_canon) == volume_case_insensitive,
+           "GetFileIdentityOnIo matches independent std::filesystem::equivalent");
+    D g{
+        {"spaces", L{D{{"id", "s_def"}, {"profileId", "Default"}},
+                     D{{"id", "s_lc"}, {"profileId", "profile 1"}},
+                     D{{"id", "s_ghost"}, {"profileId", "Ghost"}}}},
+        {"atcRules", L{D{{"id", "r_lc"}, {"targetProfileId", "profile 1"}},
+                       D{{"id", "r_ghost"}, {"targetProfileId", "Ghost"}}}},
+    };
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(g)),
+           "seed case-variant global.json");
+
+    Store s;
+    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default", "Profile 1"},
+                                               "Default");
+    Expect(res.ok, "case-variant reconcile succeeds");
+    Expect(!std::filesystem::exists(ghost.p),
+           "genuine orphan Ghost.json deleted");
+    string disk = ReadFileText(dir / "global.json");
+    Expect(disk.find("s_ghost") == string::npos &&
+               disk.find("r_ghost") == string::npos,
+           "genuine orphan space and ATC rule stripped");
+    if (volume_case_insensitive) {
+      Expect(zan::GetFileIdentityOnIo(canonical).status ==
+                 zan::FileIdentityStatus::kFound,
+             "case-insensitive volume preserves live Profile 1.json");
+      Expect(ReadFileText(canonical.p).find("keep") != string::npos,
+             "live Profile 1.json contents intact");
+      Expect(disk.find("s_lc") != string::npos &&
+                 disk.find("r_lc") != string::npos,
+             "case-variant global.json refs aliasing live file preserved");
+    }
+
+    // 5b. Directory-only case variant (no global.json) + canonical file with
+    //     lowercase global.json reference ONLY.
+    auto dir2 = base_tmp / "case_variant_canon_file";
+    std::filesystem::create_directories(dir2 / "profiles");
+    base::FilePath root2(dir2);
+    auto canon2 = root2.AppendASCII("profiles").AppendASCII("Profile 1.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(canon2, "{\"favorites\":[\"stay\"]}"),
+           "seed canonical Profile 1.json");
+    D g2{{"spaces", L{D{{"id", "s_def"}, {"profileId", "Default"}},
+                      D{{"id", "s_lc2"}, {"profileId", "profile 1"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root2.AppendASCII("global.json"),
+                                        *base::WriteJson(g2)),
+           "seed global.json with lowercase profile 1 ref");
+    Store s2;
+    auto res2 = s2.ReconcileOrphanedProfilesOnIo(
+        root2, {"Default", "Profile 1"}, "Default");
+    Expect(res2.ok, "reconcile with canonical file + lowercase ref succeeds");
+    if (volume_case_insensitive) {
+      Expect(zan::GetFileIdentityOnIo(canon2).status ==
+                 zan::FileIdentityStatus::kFound,
+             "canonical Profile 1.json NOT deleted by lowercase global.json ref");
+      Expect(ReadFileText(canon2.p).find("stay") != string::npos,
+             "canonical Profile 1.json contents preserved");
+    }
+
+    // 5c. Astra PR #57 P1 probe: active Profile 1 has a real Chromium profile
+    //     directory `<User Data>/Profile 1/` but NO `Zan/profiles/Profile 1.json`
+    //     yet; global.json references lowercase `profile 1` (Space + ATC rule)
+    //     alongside genuine orphan `Ghost`. On case-insensitive volumes, BOTH
+    //     the Space and ATC rule for `profile 1` MUST be preserved while `Ghost`
+    //     is stripped! On case-sensitive volumes, distinct `profile 1` (no dir)
+    //     and `Ghost` are both cleaned.
+    auto user_data = base_tmp / "case_variant_profile_dir_only";
+    auto zan_root = user_data / "Zan";
+    std::filesystem::create_directories(user_data / "Default");
+    std::filesystem::create_directories(user_data / "Profile 1");
+    std::filesystem::create_directories(zan_root);
+    base::FilePath root3(zan_root);
+    D g3{
+        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
+                     D{{"id", "s_p1_lc"}, {"profileId", "profile 1"}},
+                     D{{"id", "s_ghost"}, {"profileId", "Ghost"}}}},
+        {"atcRules", L{D{{"id", "r_p1_lc"}, {"targetProfileId", "profile 1"}},
+                       D{{"id", "r_ghost"}, {"targetProfileId", "Ghost"}}}},
+    };
+    Expect(zan::WriteJsonAtomicallyOnIo(root3.AppendASCII("global.json"),
+                                        *base::WriteJson(g3)),
+           "seed dir-only profile-dir case probe global.json");
+    Store s3;
+    auto res3 = s3.ReconcileOrphanedProfilesOnIo(
+        root3, {"Default", "Profile 1"}, "Default");
+    Expect(res3.ok && res3.global_updated,
+           "dir-only case probe reconcile succeeds and cleans Ghost");
+    string disk3 = ReadFileText(zan_root / "global.json");
+    Expect(disk3.find("s_ghost") == string::npos &&
+               disk3.find("r_ghost") == string::npos,
+           "dir-only case probe strips genuine orphan Ghost");
+    if (volume_case_insensitive) {
+      Expect(disk3.find("s_p1_lc") != string::npos,
+             "dir-only case probe preserves active Profile 1 Space without JSON");
+      Expect(disk3.find("r_p1_lc") != string::npos,
+             "dir-only case probe preserves active Profile 1 ATC rule without JSON");
+    } else {
+      Expect(disk3.find("s_p1_lc") == string::npos &&
+                 disk3.find("r_p1_lc") == string::npos,
+             "case-sensitive volume cleans distinct profile 1 with no dir");
+    }
+
+    // 5d. Astra PR #57 P2 #3 probe: uppercase `.JSON` extension MUST NOT be
+    //     falsely claimed deleted by FinalExtension() == ".json", while genuine
+    //     lowercase `RealOrphan.json` IS deleted.
+    auto dir4 = base_tmp / "uppercase_ext_probe";
+    std::filesystem::create_directories(dir4 / "profiles");
+    base::FilePath root4(dir4);
+    auto upper_ext = root4.AppendASCII("profiles").AppendASCII("Upper.JSON");
+    auto lower_ext =
+        root4.AppendASCII("profiles").AppendASCII("RealOrphan.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(upper_ext, "{}"),
+           "seed Upper.JSON");
+    Expect(zan::WriteJsonAtomicallyOnIo(lower_ext, "{}"),
+           "seed RealOrphan.json");
+    Store s4;
+    auto res4 = s4.ReconcileOrphanedProfilesOnIo(root4, {"Default"}, "Default");
+    Expect(res4.ok, "uppercase ext reconcile succeeds");
+    Expect(!std::filesystem::exists(lower_ext.p),
+           "lowercase RealOrphan.json deleted");
+    Expect(std::filesystem::exists(upper_ext.p),
+           "non-canonical Upper.JSON left untouched (never falsely claimed deleted)");
+  }
+
+  // 6. Existing EMPTY profiles/ directory (Windows FindFirstFileExW "*" vs
+  //    "*.json" regression) + missing profiles/ directory: both MUST still
+  //    reconcile orphan spaces & atcRules in global.json cleanly.
+  {
+    auto dir = base_tmp / "empty_profiles_dir";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D g{
+        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
+                     D{{"id", "dead"}, {"profileId", "Ghost"}}}},
+        {"atcRules", L{D{{"id", "r1"}, {"targetProfileId", "Ghost"}}}},
+    };
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(g)),
+           "seed empty-profiles global.json");
+    Store s;
+    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    Expect(res.ok && res.global_updated,
+           "empty profiles/ dir still cleans global.json orphans on Win & POSIX");
+    string disk = ReadFileText(dir / "global.json");
+    Expect(disk.find("Ghost") == string::npos &&
+               disk.find("home") != string::npos,
+           "Ghost stripped while home kept on empty profiles/ dir");
+  }
+  {
+    auto dir = base_tmp / "missing_profiles_dir";
+    std::filesystem::create_directories(dir);
+    base::FilePath root(dir);
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
+                     D{{"id", "dead"}, {"profileId", "Ghost"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(g)),
+           "seed missing-profiles global.json");
+    Store s;
+    auto res = s.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    Expect(res.ok && res.global_updated,
+           "missing profiles/ dir still cleans global.json orphans");
+    Expect(ReadFileText(dir / "global.json").find("Ghost") == string::npos,
+           "Ghost stripped when profiles/ dir absent");
+  }
+
+  // 7. Deleting "Default" with vs without surviving fallback_profile_id +
+  //    directory masquerading as global.json fails closed as kError.
+  {
+    auto dir = base_tmp / "delete_default";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D g{
+        {"spaces", L{D{{"id", "home"}, {"profileId", "Default"}}}},
+        {"atcRules", L{D{{"id", "r_def"}, {"targetProfileId", "Default"}},
+                       D{{"id", "r_p1"}, {"targetProfileId", "Profile 1"}}}},
+    };
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(g)),
+           "seed delete_default global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(
+               root.AppendASCII("profiles").AppendASCII("Default.json"), "{}"),
+           "seed Default.json");
+
+    Store s;
+    auto refused = s.DeleteProfileOnIo(root, "Default", "");
+    Expect(!refused.ok && refused.error == "cannot_delete_sole_default_profile",
+           "deleting sole Default without fallback refused");
+
+    auto allowed = s.DeleteProfileOnIo(root, "Default", "Profile 1");
+    Expect(allowed.ok && allowed.global_updated,
+           "deleting Default with surviving fallback Profile 1 succeeds");
+    Expect(!std::filesystem::exists(dir / "profiles" / "Default.json"),
+           "Default.json removed");
+    string disk = ReadFileText(dir / "global.json");
+    Expect(disk.find("\"Profile 1\"") != string::npos,
+           "fallback space rebound to Profile 1");
+    Expect(disk.find("r_def") == string::npos &&
+               disk.find("r_p1") != string::npos,
+           "Default ATC rule stripped while Profile 1 ATC rule kept");
+  }
+  {
+    auto dir = base_tmp / "global_is_dir";
+    std::filesystem::create_directories(dir / "global.json");
+    base::FilePath root(dir);
+    Store s;
+    s.EnsureGlobalLoadedOnIo(root);
+    Expect(s.io_global_status_ == Store::FileStatus::kError,
+           "directory masquerading as global.json MUST be kError, not kNotFound");
+  }
+
+  // 8. Astra PR #57 P2 #2 probe: rollback-succeeded vs rollback-failed
+  //    notification contract on BOTH DeleteProfile and ReconcileOrphanedProfiles,
+  //    plus runtime verification of permanent=true vs permanent=false broadcast.
+#if !defined(_WIN32)
+  {
+    auto dir = base_tmp / "rollback_notify_probe";
+    std::filesystem::create_directories(dir / "profiles");
+    base::FilePath root(dir);
+    D g{{"spaces", L{D{{"id", "home"}, {"profileId", "Default"}},
+                     D{{"id", "ghost"}, {"profileId", "Ghost"}}}}};
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(g)),
+           "seed rollback probe global.json");
+    Expect(zan::WriteJsonAtomicallyOnIo(
+               root.AppendASCII("profiles").AppendASCII("Ghost.json"), "{}"),
+           "seed rollback probe Ghost.json");
+
+    // 8a. DeleteFile fails (read+exec only profiles/), rollback SUCCEEDS:
+    //     version stays 0 and 0 change broadcasts reach origin or peer host.
+    Store s_ok_rb;
+    DualHostStandIn origin_ok_rb, peer_ok_rb;
+    std::filesystem::permissions(
+        dir / "profiles",
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    auto io_rb_ok = s_ok_rb.DeleteProfileOnIo(root, "Ghost", "Default");
+    std::filesystem::permissions(dir / "profiles",
+                                 std::filesystem::perms::owner_all);
+    Expect(!io_rb_ok.ok && io_rb_ok.error == "disk_delete_failed" &&
+               !io_rb_ok.global_updated,
+           "successful rollback clears global_updated");
+    auto cb_rb_ok = s_ok_rb.DispatchDeleteReply(
+        "Ghost", reinterpret_cast<uintptr_t>(&origin_ok_rb), false,
+        std::move(io_rb_ok));
+    g_host_write_reply(&origin_ok_rb, 1, cb_rb_ok->ok, cb_rb_ok->version,
+                       cb_rb_ok->error, cb_rb_ok->applied.Clone());
+    Expect(cb_rb_ok->called && !cb_rb_ok->ok && cb_rb_ok->version == 0 &&
+               s_ok_rb.version_ == 0 && s_ok_rb.change_callbacks_.events.empty() &&
+               origin_ok_rb.events == 0 && peer_ok_rb.events == 0 &&
+               origin_ok_rb.rejects == 1 && origin_ok_rb.resolves == 0,
+           "successful rollback keeps version and emits 0 notifications to both hosts");
+
+    // 8b. DeleteFile fails AND rollback write ALSO fails (fail on 2nd write):
+    //     global.json WAS updated on disk, so DeleteProfile UI callback MUST
+    //     bump version and broadcast scope=global with origin=0 so BOTH the
+    //     originating host (whose promise rejects) and peer host receive it!
+    Store s_fail_rb;
+    DualHostStandIn origin_fail_rb, peer_fail_rb;
+    std::filesystem::permissions(
+        dir / "profiles",
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    base::g_write_call_count = 0;
+    base::g_fail_write_on_call = 2;  // 1st write commits global.json; 2nd (rollback) fails!
+    auto io_rb_fail = s_fail_rb.DeleteProfileOnIo(root, "Ghost", "Default");
+    base::g_fail_write_on_call = 0;
+    std::filesystem::permissions(dir / "profiles",
+                                 std::filesystem::perms::owner_all);
+    Expect(!io_rb_fail.ok && io_rb_fail.error == "disk_delete_failed" &&
+               io_rb_fail.global_updated,
+           "failed rollback preserves global_updated=true on IoWriteResult");
+    auto cb_rb_fail = s_fail_rb.DispatchDeleteReply(
+        "Ghost", reinterpret_cast<uintptr_t>(&origin_fail_rb), false,
+        std::move(io_rb_fail));
+    Expect(cb_rb_fail->called && !cb_rb_fail->ok && cb_rb_fail->version == 1 &&
+               s_fail_rb.version_ == 1,
+           "failed rollback bumps version while reporting failure to caller");
+    Expect(s_fail_rb.change_callbacks_.events.size() == 1 &&
+               s_fail_rb.change_callbacks_.events[0].first == 0 &&
+               *s_fail_rb.change_callbacks_.events[0].second.FindString("scope") ==
+                   "global",
+           "failed rollback broadcasts scope=global with origin=0");
+    origin_fail_rb.EmitSharedStateChange(
+        s_fail_rb.change_callbacks_.events[0].first,
+        s_fail_rb.change_callbacks_.events[0].second);
+    peer_fail_rb.EmitSharedStateChange(
+        s_fail_rb.change_callbacks_.events[0].first,
+        s_fail_rb.change_callbacks_.events[0].second);
+    g_host_write_reply(&origin_fail_rb, 1, cb_rb_fail->ok, cb_rb_fail->version,
+                       cb_rb_fail->error, cb_rb_fail->applied.Clone());
+    Expect(origin_fail_rb.events == 1 && peer_fail_rb.events == 1 &&
+               origin_fail_rb.rejects == 1 && origin_fail_rb.resolves == 0,
+           "both originating host and peer host receive committed global patch while origin request rejects");
+
+    // 8c. Same rollback-failed case via ReconcileOrphanedProfilesOnIo + reply:
+    Expect(zan::WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                        *base::WriteJson(g)),
+           "re-seed global.json for reconcile rollback-failed probe");
+    Store s_rec_fail;
+    DualHostStandIn origin_rec_fail, peer_rec_fail;
+    std::filesystem::permissions(
+        dir / "profiles",
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    base::g_write_call_count = 0;
+    base::g_fail_write_on_call = 2;
+    auto io_rec_fail =
+        s_rec_fail.ReconcileOrphanedProfilesOnIo(root, {"Default"}, "Default");
+    base::g_fail_write_on_call = 0;
+    std::filesystem::permissions(dir / "profiles",
+                                 std::filesystem::perms::owner_all);
+    Expect(!io_rec_fail.ok && io_rec_fail.error == "disk_delete_failed" &&
+               io_rec_fail.global_updated,
+           "ReconcileOrphanedProfilesOnIo surfaces step.global_updated on failed rollback");
+    auto cb_rec_fail = s_rec_fail.DispatchReconcileReply(
+        reinterpret_cast<uintptr_t>(&origin_rec_fail), std::move(io_rec_fail));
+    Expect(cb_rec_fail->called && !cb_rec_fail->ok &&
+               cb_rec_fail->version == 1 &&
+               s_rec_fail.change_callbacks_.events.size() == 1 &&
+               s_rec_fail.change_callbacks_.events[0].first == 0 &&
+               *s_rec_fail.change_callbacks_.events[0].second.FindString("scope") ==
+                   "global",
+           "ReconcileOrphanedProfiles reply broadcasts committed global delta with origin=0 on failed rollback");
+    origin_rec_fail.EmitSharedStateChange(
+        s_rec_fail.change_callbacks_.events[0].first,
+        s_rec_fail.change_callbacks_.events[0].second);
+    peer_rec_fail.EmitSharedStateChange(
+        s_rec_fail.change_callbacks_.events[0].first,
+        s_rec_fail.change_callbacks_.events[0].second);
+    g_host_write_reply(&origin_rec_fail, 1, cb_rec_fail->ok,
+                       cb_rec_fail->version, cb_rec_fail->error,
+                       cb_rec_fail->applied.Clone());
+    Expect(origin_rec_fail.events == 1 && peer_rec_fail.events == 1 &&
+               origin_rec_fail.rejects == 1 && origin_rec_fail.resolves == 0,
+           "ReconcileOrphanedProfiles partial commit reaches both origin and peer hosts");
+  }
+#endif
+
+  // 8d. Runtime verification of DeleteProfile broadcast `permanent` flag
+  //     (false for legacy deleteProfileState vs true for Chromium deletion).
+  {
+    Store s_perm;
+    Store::IoWriteResult ok_res;
+    ok_res.ok = true;
+    auto r1 = s_perm.DispatchDeleteReply("P1", 1, false, std::move(ok_res));
+    Expect(r1->called && r1->ok && s_perm.change_callbacks_.events.size() == 1,
+           "legacy DeleteProfile broadcast emitted");
+    Expect(s_perm.change_callbacks_.events[0].second.FindBool("permanent") ==
+               false,
+           "legacy DeleteProfile broadcasts permanent=false");
+
+    Store::IoWriteResult ok_res2;
+    ok_res2.ok = true;
+    auto r2 = s_perm.DispatchDeleteReply("P2", 2, true, std::move(ok_res2));
+    Expect(r2->called && r2->ok && s_perm.change_callbacks_.events.size() == 2,
+           "permanent DeleteProfile broadcast emitted");
+    Expect(s_perm.change_callbacks_.events[1].second.FindBool("permanent") ==
+               true,
+           "Chromium DeleteProfile broadcasts permanent=true");
+  }
+
+  std::filesystem::remove_all(base_tmp, ec);
+  std::cout << "STORE_IO_TEST_OK (" << g_assertions << " assertions passed)\n";
+  return 0;
+}
+"""
+)
+
+
+def main() -> int:
+    # Also verify source contract for explicit permanent broadcast semantics.
+    assert 'ev.Set("permanent", permanent);' in STORE_SRC, (
+        "DeleteProfile must include explicit permanent flag on broadcast"
+    )
+    code_lines = "\n".join(
+        line.split("//", 1)[0] for line in STORE_SRC.splitlines()
+    )
+    assert "base::PathExists(" not in code_lines, (
+        "zan_shared_store.cc must not call base::PathExists() (collapses EACCES into not_found)"
+    )
+
+    cxx = os.environ.get("CXX", "clang++")
+    is_unix = platform.system() in ("Darwin", "Linux")
+    with TemporaryDirectory() as tmp:
+        src = Path(tmp) / "store_io_test.cc"
+        exe = Path(tmp) / ("store_io_test.exe" if not is_unix else "store_io_test")
+        src.write_text(HARNESS_CODE, encoding="utf-8")
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        if is_unix:
+            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        cmd += [str(src), "-o", str(exe)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe)], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
