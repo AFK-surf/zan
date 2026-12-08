@@ -14,6 +14,7 @@
 #include "base/scoped_multi_source_observation.h"
 #include "base/scoped_observation.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
@@ -46,6 +47,16 @@ bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
                                     views::Widget* host_widget);
 void DetachMemberWindowPlatform(views::Widget* member_widget,
                                 views::Widget* host_widget);
+
+#if BUILDFLAG(IS_MAC)
+// Wraps macOS App Menu "Settings..." (`IDC_OPTIONS` / `showPreferences:`) with
+// a target that delegates `validateUserInterfaceItem:` to `AppController` (so
+// popups, modals, and 0-window states keep identical M159 enablement) while
+// routing Cmd+, and menu clicks on key Host/Member normal windows through
+// `zan::TryHandleBrowserShortcut(..., IDC_OPTIONS)` to open the owning Host's
+// native Settings overlay.
+void EnsureMacSettingsMenuRouting();
+#endif
 
 // Shared reconciliation retry flag set when ZanSharedStore::DeleteProfile fails
 // on permanent removal and cleared by ZanInvarSidebar::MaybeReconcileOrphanedProfiles.
@@ -89,6 +100,7 @@ class ZanWindowGroup : public views::WidgetObserver,
   BrowserWindowInterface* host() const { return host_; }
   Profile* active_profile() const { return active_profile_; }
   BrowserWindowInterface* active_member() const;
+  views::Widget* GetActiveMemberWidget() const;
 
   bool ShowProfile(Profile* target_profile, const GURL& initial_url);
   bool CloseProfileMember(Profile* target_profile);
@@ -121,11 +133,14 @@ class ZanWindowGroup : public views::WidgetObserver,
   raw_ptr<BrowserWindowInterface> host_ = nullptr;
   raw_ptr<Profile> active_profile_ = nullptr;
   bool host_was_deleting_ = false;
+  bool syncing_member_bounds_ = false;
   raw_ptr<views::View> host_contents_container_ = nullptr;
   std::vector<raw_ptr<views::View>> hidden_host_web_views_;
   base::flat_map<Profile*, raw_ptr<BrowserWindowInterface>> members_;
   base::ScopedObservation<views::Widget, views::WidgetObserver>
       host_widget_observation_{this};
+  base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
+      member_widget_observations_{this};
   base::ScopedMultiSourceObservation<views::View, views::ViewObserver>
       view_observations_{this};
 };

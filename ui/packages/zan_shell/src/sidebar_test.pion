@@ -790,3 +790,188 @@ test "Stage 3B-2a deleteProfile: sole & OTR hide Delete, 2-step named confirm, c
     "off_the_record_disallowed surfaced cleanly",
   )
 }
+
+test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, inline Rename Profile, Apple UI Light/Dark" {
+  // 1. Sidebar footer shows Profile display name ("WorkQA") instead of raw directory ID ("Profile 1").
+  let sb_calls : Array[String] = []
+  let sb_store = SidebarStore::new(40, fn(m, p) { sb_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let t_sb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Profile 1\",\"activeUrl\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":false},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":true}],\"tabs\":[{\"id\":1,\"title\":\"Probe\",\"url\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"pinned\":false}]}",
+  ))
+  t_sb.draw()
+  debug_assert(
+    t_sb.find("WorkQA") is Some(_) && t_sb.find("Profile 1") is None,
+    "sidebar footer renders Profile display name 'WorkQA' rather than directory ID 'Profile 1'",
+  )
+
+  // 2. Settings Switch to Profile ONLY closes overlay after successful reply;
+  //    failures keep Settings open and show an actionable error so user can retry.
+  let ov_calls : Array[String] = []
+  let ov_store = SidebarStore::new(41, fn(m, p) { ov_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let t_ov = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, ov_store) },
+    w=1024.0,
+    h=760.0,
+    theme=lg::ui_theme,
+  )
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":false}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  t_ov.draw()
+  lg::assert_apple_ui(t_ov, label="zan-settings-rename-profile-light")
+  t_ov.set_dark(true)
+  t_ov.draw()
+  lg::assert_apple_ui(t_ov, label="zan-settings-rename-profile-dark")
+
+  t_ov.click(view::Role::Button, label="Switch to Profile WorkQA")
+  t_ov.draw()
+  debug_assert(
+    ov_calls.contains("showProfileInWindow:{\"id\":\"Profile 1\"}") &&
+      !ov_calls.contains("overlayClose:{}"),
+    "Switch to Profile waits for host reply before closing Settings overlay",
+  )
+  // Simulate LoadProfileByPath returning null ("profile_load_failed"):
+  ov_store.track_invoke(88L, "showProfileInWindow")
+  ov_store.handle_invoke_reply(88L, false, "\"profile_load_failed\"")
+  t_ov.draw()
+  debug_assert(
+    ov_store.overlay_open.get() &&
+      !ov_calls.contains("overlayClose:{}") &&
+      ov_store.status_notice.get() == "Could not load profile",
+    "failed profile switch keeps Settings open and displays error notice",
+  )
+  // Simulate retry succeeding (host PushSnapshot moves activeProfileId BEFORE Reply):
+  ov_store.track_invoke(89L, "showProfileInWindow")
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Profile 1\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":false},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  ov_store.handle_invoke_reply(89L, true, "true")
+  t_ov.draw()
+  debug_assert(
+    ov_calls.contains("overlayClose:{}"),
+    "successful profile switch closes Settings overlay even after activeProfileId updates",
+  )
+  // Restore snapshot back to Default for subsequent Rename Profile assertions:
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":false}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  t_ov.draw()
+
+  // 3. Inline Rename Profile: empty name rejected locally; valid name dispatches renameProfile.
+  ov_calls.clear()
+  debug_assert(
+    t_ov.query(view::Role::Button, label="Rename Profile WorkQA") is Some(_),
+    "Rename Profile button exposed in regular Settings",
+  )
+  t_ov.click(view::Role::Button, label="Rename Profile WorkQA")
+  t_ov.draw()
+  debug_assert(
+    ov_store.rename_profile_id.get() == "Profile 1" &&
+      ov_store.rename_profile_field.text() == "WorkQA",
+    "Rename opens inline editor prefilled with current display name",
+  )
+  ov_store.rename_profile_field.set("   ")
+  t_ov.click(view::Role::Button, label="Save Rename Profile WorkQA")
+  t_ov.draw()
+  debug_assert(
+    ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a valid profile name",
+    "blank rename rejected locally with zero RPC",
+  )
+  ov_store.rename_profile_field.set("Work Pro")
+  t_ov.click(view::Role::Button, label="Save Rename Profile WorkQA")
+  t_ov.draw()
+  debug_assert(
+    ov_calls.contains("renameProfile:{\"id\":\"Profile 1\",\"name\":\"Work Pro\"}"),
+    "Save Rename Profile dispatches renameProfile RPC",
+  )
+  ov_store.track_invoke(91L, "renameProfile")
+  ov_store.handle_invoke_reply(91L, true, "true")
+  debug_assert(
+    ov_store.rename_profile_id.get() == "" && ov_store.rename_profile_field.text() == "",
+    "successful renameProfile reply clears inline rename state",
+  )
+
+  // 4. Cross-window eviction & OTR hiding for Rename Profile.
+  t_ov.draw()
+  t_ov.click(view::Role::Button, label="Rename Profile WorkQA")
+  t_ov.draw()
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  t_ov.draw()
+  debug_assert(
+    ov_store.rename_profile_id.get() == "",
+    "cross-window profile removal clears stale rename_profile_id",
+  )
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"spaces\":[],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\"}}",
+  ))
+  t_ov.draw()
+  debug_assert(
+    t_ov.query(view::Role::Button, label="Rename Profile Personal") is None,
+    "OTR/Guest window hides Rename Profile button",
+  )
+}
+
+test "Stage 3B-2b address bar returns domain to caret 0 on blur and same-snapshot resync" {
+  let store = SidebarStore::new(77, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  let snap = parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/a-very-long-path/with-a-deep-subdirectory/the-last-path-segment\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Home\"}],\"tabs\":[{\"id\":1,\"title\":\"Example\",\"active\":true,\"url\":\"https://example.com/a-very-long-path/with-a-deep-subdirectory/the-last-path-segment\"}]}",
+  )
+  store.apply_snapshot(snap)
+  t.draw()
+  store.url_field.focus()
+  t.draw()
+  debug_assert(store.url_field.focused(), "focus setup")
+  let end = store.url_field.text().length()
+  debug_assert(end > 40, "long URL setup")
+  store.url_field.set_selection(end, end)
+  t.draw()
+  store.url_field.let_go()
+  t.draw()
+  debug_assert(!store.url_field.focused(), "blur setup")
+  debug_assert(store.url_field.caret() == 0, "blur immediately resets caret to 0 before snapshot")
+  store.apply_snapshot(snap)
+  t.draw()
+  debug_assert(store.url_field.caret() == 0, "unfocused URL stays at caret 0 after identical snapshot")
+}
+
+fn verify_late_switch_reply_ignored_for_newer_overlay(succeeded : Bool) -> Unit {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(80, fn(m, _) { calls.push(m) }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  store.track_invoke(11L, "showProfileInWindow")
+  // ShowFromHost reuses the visible surface and opens a newer Settings session (seq=2).
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\"}}",
+  ))
+  if succeeded {
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Profile 1\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\"}}",
+    ))
+    store.handle_invoke_reply(11L, true, "true")
+    debug_assert(!calls.contains("overlayClose"), "late success from seq=1 must not close seq=2 Settings")
+  } else {
+    store.handle_invoke_reply(11L, false, "\"profile_load_failed\"")
+    debug_assert(store.status_notice.get() == "", "late failure from seq=1 must not write into seq=2 Settings")
+  }
+}
+
+test "Stage 3B-2b stale showProfileInWindow replies from older overlay.seq never close or pollute newer Settings" {
+  verify_late_switch_reply_ignored_for_newer_overlay(true)
+  verify_late_switch_reply_ignored_for_newer_overlay(false)
+}

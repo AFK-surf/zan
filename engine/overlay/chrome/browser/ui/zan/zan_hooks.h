@@ -57,9 +57,12 @@ class ScopedPendingMemberProfile {
   const Profile* prev_profile_;
 };
 
-void RegisterMemberBrowser(const BrowserWindowInterface* browser);
+void RegisterMemberBrowser(const BrowserWindowInterface* browser,
+                           const BrowserWindowInterface* host = nullptr);
 void UnregisterMemberBrowser(const BrowserWindowInterface* browser);
 bool IsMemberBrowser(const BrowserWindowInterface* browser);
+const BrowserWindowInterface* GetHostForMemberBrowser(
+    const BrowserWindowInterface* browser);
 
 // Registers a one-shot callback owned by a member Browser's
 // VerticalTabStripRegionView that mounts a full ZanShellView sidebar if that

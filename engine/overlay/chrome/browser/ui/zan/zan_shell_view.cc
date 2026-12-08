@@ -77,12 +77,15 @@ ZanShellView::ZanShellView(
                                                 peek_.get(), window_id_);
 
   // Register native browser shortcuts directly on ZanShellView so Cmd+K /
-  // Ctrl+K / Cmd+L / Cmd+T work reliably even while the sidebar WebUI is
-  // loading, reloading, or crashed.
+  // Ctrl+K / Cmd+L / Cmd+T / Cmd+S / Cmd+, work reliably even while the sidebar
+  // WebUI is loading, reloading, or crashed.
   shortcut_token_ = RegisterShortcutHandler(
       browser_,
       base::BindRepeating(&ZanShellView::HandleBrowserShortcut,
                           base::Unretained(this)));
+#if BUILDFLAG(IS_MAC)
+  EnsureMacSettingsMenuRouting();
+#endif
 
   if (IsInvarUiEnabled()) {
     invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
@@ -328,6 +331,9 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   }
   if (action == "search_tabs") {
     return overlay_->ShowFromHost("command", "tabs");
+  }
+  if (action == "open_settings") {
+    return overlay_->ShowFromHost("settings", "all");
   }
   return false;
 }

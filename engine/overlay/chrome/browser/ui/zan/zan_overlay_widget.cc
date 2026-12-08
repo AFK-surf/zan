@@ -18,6 +18,7 @@
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_window_group.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "third_party/skia/include/core/SkColor.h"
@@ -269,6 +270,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
 
   SyncBounds();
   widget_->Show();
+  widget_->StackAtTop();
   widget_->Activate();
   if (use_invar && invar_host_ && invar_surface_id_ > 0) {
     invar_host_->RequestFocus();
@@ -305,11 +307,28 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
 }
 
 bool ZanOverlayWidget::Hide() {
+  return HideInternal(/*restore_member_focus=*/true);
+}
+
+bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {
   if (!IsShowing()) {
     return false;
   }
   widget_->Hide();
   paint_as_active_lock_.reset();
+  // Return keyboard focus to the active Route D member window ONLY on explicit
+  // overlay dismissal (Esc / Done / overlayClose). When auto-hiding because the
+  // user clicked Host, Peek, or Member, preserve the newly focused recipient.
+  if (restore_member_focus) {
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+        if (views::Widget* mw = group->GetActiveMemberWidget();
+            mw && mw->IsVisible()) {
+          mw->Activate();
+        }
+      }
+    }
+  }
   if (invar_surface_id_ > 0) {
     PushInvarOverlayState(base::DictValue(), /*open=*/false);
     // Defer tearing down the native GPU overlay surface until after any
@@ -536,11 +555,19 @@ void ZanOverlayWidget::HideIfFocusMovedToBrowser() {
   }
   views::Widget* browser_widget = GetBrowserWidget();
   const bool browser_active = browser_widget && browser_widget->IsActive();
+  views::Widget* member_widget = nullptr;
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      member_widget = group->GetActiveMemberWidget();
+    }
+  }
+  const bool member_active = member_widget && member_widget->IsActive();
   const bool peek_active = peek_ && peek_->IsActive();
   // Losing focus to another application keeps the overlay; clicking back
-  // into this browser window (or handing off to Peek) dismisses it.
-  if (browser_active || peek_active) {
-    Hide();
+  // into this browser window, its active Route D member window, or Peek
+  // dismisses it cleanly without stealing focus back to the Member window.
+  if (browser_active || member_active || peek_active) {
+    HideInternal(/*restore_member_focus=*/false);
   }
 }
 

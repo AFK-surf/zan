@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+"""Production C++20 regression tests for Stage 3B-2b multi-profile UX fixes.
+
+Extracts and runs the REAL production logic from `zan_hooks.cc`,
+`zan_window_group.cc`, `zan_overlay_widget.cc`, and `zan_invar_sidebar.cc`
+under `-Wall -Wextra -Werror` (and ASan/UBSan on macOS/Linux):
+  1. [P0] Member Browser shortcut forwarding (`zan_hooks.cc`):
+     - `Cmd+K` (`IDC_FOCUS_SEARCH`), `Cmd+L` (`IDC_FOCUS_LOCATION`),
+       `Cmd+T` (`IDC_NEW_TAB`), `IDC_TAB_SEARCH`, `IDC_TOGGLE_VERTICAL_TABS`,
+       and `Cmd+,` (`IDC_OPTIONS` -> `"open_settings"`) invoked on a focused
+       Member Browser route to its owning Host Browser's shortcut handler.
+     - `ScopedBypassShortcutIntercept` still bypasses interception cleanly
+       (so explicit `executeCommand("openSettings")` reaches native settings).
+     - `UnregisterMemberBrowser(member)` and `ClearTopToolbarStateForBrowser(host)`
+       clean up `MemberHostMap()` with zero dangling host references.
+  2. [P1] Overlay focus dismissal with active Member (`zan_overlay_widget.cc`):
+     - `HideIfFocusMovedToBrowser()` dismisses the overlay when the Host's
+       active Route D Member Widget becomes active (preventing stuck gray scrim
+       over sidebar), while staying open when focus moves to an external app.
+  3. [P1] External AX / tiling bounds snap-back (`zan_window_group.cc`):
+     - When an external tiling tool moves an attached active Member Widget away
+       from `GetHostContentBoundsInScreen()`, `OnWidgetBoundsChanged` snaps it
+       back without infinite recursion (`base::AutoReset<bool>`).
+     - `OnWidgetDestroying` / `OnWidgetVisibilityChanged` for a Member Widget
+       does NOT tear down the Host or other sibling members.
+  4. [P2] `renameProfile` RPC validation (`zan_invar_sidebar.cc`):
+     - Rejects OTR/Guest, blank/whitespace name, invalid path traversal ID,
+       unregistered/omitted/deleting profile; updates `SetLocalProfileName` for
+       valid visible profiles and pushes a snapshot.
+"""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os
+import platform
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
+HOOKS_SRC = (ZAN_DIR / "zan_hooks.cc").read_text(encoding="utf-8")
+GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
+GROUP_MAC_SRC = (ZAN_DIR / "zan_window_group_mac.mm").read_text(encoding="utf-8")
+OVERLAY_SRC = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
+SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
+SHELL_VIEW_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
+
+
+def take(source: str, start: str, end: str) -> str:
+    idx = source.index(start)
+    return source[idx : source.index(end, idx)]
+
+
+HARNESS_CODE = (
+    r"""
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+using std::string;
+
+namespace {
+int g_assertions = 0;
+void Expect(bool cond, const char* msg) {
+  ++g_assertions;
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
+}  // namespace
+
+// Minimal Chromium command IDs matching chrome/app/chrome_command_ids.h.
+constexpr int IDC_FOCUS_LOCATION = 39000;
+constexpr int IDC_FOCUS_SEARCH = 39001;
+constexpr int IDC_NEW_TAB = 34014;
+constexpr int IDC_SAVE_PAGE = 35004;
+constexpr int IDC_TAB_SEARCH = 40275;
+constexpr int IDC_TOGGLE_VERTICAL_TABS = 40299;
+constexpr int IDC_OPTIONS = 40015;
+constexpr int IDC_BACK = 33000;
+constexpr int IDC_FORWARD = 33001;
+constexpr int IDC_RELOAD = 33002;
+constexpr int IDC_CLOSE_TAB = 34015;
+constexpr int IDC_RESTORE_TAB = 34028;
+constexpr int IDC_DEV_TOOLS = 40004;
+constexpr int IDC_SHOW_DOWNLOADS = 40012;
+constexpr int IDC_SHOW_BOOKMARK_MANAGER = 40011;
+constexpr int IDC_SHOW_HISTORY = 40010;
+constexpr int IDC_FIND = 37000;
+
+namespace base {
+template <class T>
+class NoDestructor {
+ public:
+  T& operator*() { return val_; }
+  T* operator->() { return &val_; }
+ private:
+  T val_{};
+};
+
+template <class T>
+class AutoReset {
+ public:
+  AutoReset(T* ptr, T new_val) : ptr_(ptr), old_(*ptr) { *ptr_ = new_val; }
+  ~AutoReset() { *ptr_ = old_; }
+ private:
+  T* ptr_;
+  T old_;
+};
+
+template <class Sig>
+struct RepeatingCallback;
+
+template <class R, class... Args>
+struct RepeatingCallback<R(Args...)> {
+  std::function<R(Args...)> fn;
+  RepeatingCallback() = default;
+  template <class F>
+  RepeatingCallback(F f) : fn(std::move(f)) {}
+  explicit operator bool() const { return static_cast<bool>(fn); }
+  R Run(Args... args) const { return fn(std::forward<Args>(args)...); }
+};
+
+struct OnceClosure {
+  std::function<void()> fn;
+  explicit operator bool() const { return static_cast<bool>(fn); }
+  void Run() && { if (fn) fn(); }
+};
+
+struct FilePath {
+  string p;
+  FilePath() = default;
+  explicit FilePath(string s) : p(std::move(s)) {}
+  bool empty() const { return p.empty(); }
+  FilePath BaseName() const {
+    auto pos = p.find_last_of('/');
+    return FilePath(pos == string::npos ? p : p.substr(pos + 1));
+  }
+  string AsUTF8Unsafe() const { return p; }
+  bool operator==(const FilePath& o) const { return p == o.p; }
+  bool operator!=(const FilePath& o) const { return p != o.p; }
+  bool operator<(const FilePath& o) const { return p < o.p; }
+};
+
+struct Value {
+  string str;
+  bool is_str = false;
+  bool b = false;
+  explicit Value(string s) : str(std::move(s)), is_str(true) {}
+  explicit Value(const char* s) : str(s), is_str(true) {}
+  explicit Value(bool v) : b(v) {}
+  const string* GetIfString() const { return is_str ? &str : nullptr; }
+};
+
+struct DictValue : std::map<string, Value> {
+  using std::map<string, Value>::map;
+  void Set(string k, string v) { insert_or_assign(std::move(k), Value(std::move(v))); }
+  const string* FindString(const string& k) const {
+    auto it = find(k);
+    return it == end() ? nullptr : it->second.GetIfString();
+  }
+};
+
+enum TrimPositions { TRIM_ALL };
+bool IsUnicodeWhitespace(char16_t c) {
+  return c == 0x0009 || c == 0x000A || c == 0x000B || c == 0x000C ||
+         c == 0x000D || c == 0x0020 || c == 0x0085 || c == 0x00A0 ||
+         c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+         c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+
+void TrimWhitespace(const std::u16string& in,
+                    TrimPositions,
+                    std::u16string* out) {
+  size_t s = 0;
+  while (s < in.size() && IsUnicodeWhitespace(in[s])) ++s;
+  size_t e = in.size();
+  while (e > s && IsUnicodeWhitespace(in[e - 1])) --e;
+  *out = in.substr(s, e - s);
+}
+
+std::u16string UTF8ToUTF16(const string& s) {
+  std::u16string out;
+  size_t i = 0;
+  while (i < s.size()) {
+    unsigned char b0 = static_cast<unsigned char>(s[i]);
+    uint32_t cp = 0;
+    if (b0 < 0x80) {
+      cp = b0;
+      i += 1;
+    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+      cp = ((b0 & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+      cp = ((b0 & 0x0F) << 12) |
+           ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+      i += 3;
+    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+      cp = ((b0 & 0x07) << 18) |
+           ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+           ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+      i += 4;
+    } else {
+      cp = 0xFFFD;
+      i += 1;
+    }
+    if (cp <= 0xFFFF) {
+      out.push_back(static_cast<char16_t>(cp));
+    } else {
+      cp -= 0x10000;
+      out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+      out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+    }
+  }
+  return out;
+}
+}  // namespace base
+
+namespace gfx {
+struct Rect {
+  int x = 0, y = 0, w = 0, h = 0;
+  bool IsEmpty() const { return w <= 0 || h <= 0; }
+  bool operator==(const Rect& o) const {
+    return x == o.x && y == o.y && w == o.w && h == o.h;
+  }
+  bool operator!=(const Rect& o) const { return !(*this == o); }
+};
+}  // namespace gfx
+
+struct Profile {
+  string id;
+  bool otr = false;
+  bool guest = false;
+  bool IsOffTheRecord() const { return otr; }
+  bool IsGuestSession() const { return guest; }
+  base::FilePath GetPath() const { return base::FilePath("/ud/" + id); }
+};
+
+struct BrowserWindowInterface {
+  enum Type { TYPE_NORMAL, TYPE_POPUP };
+  Profile* prof = nullptr;
+  Type type = TYPE_NORMAL;
+  Profile* GetProfile() { return prof; }
+  const Profile* GetProfile() const { return prof; }
+  Type GetType() const { return type; }
+};
+
+namespace views {
+struct Widget {
+  bool active = false;
+  bool visible = true;
+  gfx::Rect bounds{240, 0, 960, 800};
+  int show_calls = 0;
+  int hide_calls = 0;
+  int activate_calls = 0;
+  bool IsActive() const { return active; }
+  bool IsVisible() const { return visible; }
+  void Show() { visible = true; ++show_calls; }
+  void Hide() { visible = false; ++hide_calls; }
+  void Activate() { active = true; ++activate_calls; }
+};
+}  // namespace views
+
+struct ProfileAttributesEntry {
+  base::FilePath path;
+  std::u16string name;
+  bool omitted = false;
+  bool is_default_name = true;
+  base::FilePath GetPath() const { return path; }
+  bool IsOmitted() const { return omitted; }
+  void SetLocalProfileName(const std::u16string& n, bool def) {
+    name = n;
+    is_default_name = def;
+  }
+};
+
+struct ProfileAttributesStorage {
+  std::vector<ProfileAttributesEntry> entries;
+  std::vector<ProfileAttributesEntry*> GetAllProfilesAttributes() {
+    std::vector<ProfileAttributesEntry*> out;
+    for (auto& e : entries) out.push_back(&e);
+    return out;
+  }
+};
+
+struct ProfileManager {
+  ProfileAttributesStorage storage;
+  ProfileAttributesStorage& GetProfileAttributesStorage() { return storage; }
+  static base::FilePath GetGuestProfilePath() {
+    return base::FilePath("/ud/Guest Profile");
+  }
+};
+
+struct BrowserProcess {
+  ProfileManager* pm = nullptr;
+  ProfileManager* profile_manager() { return pm; }
+};
+BrowserProcess* g_browser_process = nullptr;
+
+namespace zan {
+
+bool IsShellEnabled() { return true; }
+bool IsTopToolbarHiddenByDefault() { return true; }
+
+using ShortcutHandler = base::RepeatingCallback<bool(const std::string& action)>;
+
+class ScopedBypassShortcutIntercept {
+ public:
+  ScopedBypassShortcutIntercept();
+  ~ScopedBypassShortcutIntercept();
+};
+
+class ScopedPendingMemberProfile {
+ public:
+  explicit ScopedPendingMemberProfile(const Profile* profile);
+  ~ScopedPendingMemberProfile();
+ private:
+  const Profile* prev_profile_;
+};
+
+void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface*, bool);
+bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface*);
+void ClearTopToolbarStateForBrowser(const BrowserWindowInterface*);
+void SetDisabledShortcutsForBrowser(const BrowserWindowInterface*, std::set<std::string>);
+bool IsBrowserShortcutDisabled(const BrowserWindowInterface*, const std::string&);
+uint64_t RegisterShortcutHandler(const BrowserWindowInterface*, ShortcutHandler);
+void UnregisterShortcutHandler(const BrowserWindowInterface*, uint64_t);
+bool TryHandleBrowserShortcut(const BrowserWindowInterface*, int);
+void RegisterMemberBrowser(const BrowserWindowInterface*, const BrowserWindowInterface* = nullptr);
+void UnregisterMemberBrowser(const BrowserWindowInterface*);
+bool IsMemberBrowser(const BrowserWindowInterface*);
+const BrowserWindowInterface* GetHostForMemberBrowser(const BrowserWindowInterface*);
+void RegisterMemberShellPromoter(const BrowserWindowInterface*, base::OnceClosure);
+void UnregisterMemberShellPromoter(const BrowserWindowInterface*);
+bool PromoteMemberShellForBrowser(const BrowserWindowInterface*);
+
+"""
+    + take(HOOKS_SRC, "namespace {\n", "}  // namespace zan")
+    + r"""
+
+// Minimal harness for ZanWindowGroup bounds snap-back & non-host WidgetObserver guards:
+struct MemberGroupHarness {
+  views::Widget* host_widget = nullptr;
+  views::Widget* member_widget = nullptr;
+  BrowserWindowInterface* active_member_browser = nullptr;
+  gfx::Rect host_content_rect{240, 0, 960, 800};
+  bool syncing_member_bounds_ = false;
+  int sync_calls = 0;
+  int destroy_all_calls = 0;
+  int member_hide_calls = 0;
+  int member_show_calls = 0;
+  std::set<views::Widget*> observed_members;
+  struct ObsWrapper {
+    std::set<views::Widget*>* s;
+    bool IsObservingSource(views::Widget* w) const { return s->contains(w); }
+    void RemoveObservation(views::Widget* w) { s->erase(w); }
+    void RemoveAllObservations() { s->clear(); }
+  };
+  ObsWrapper member_widget_observations_{&observed_members};
+  struct DummyObs {
+    void RemoveAllObservations() {}
+    void Reset() {}
+  };
+  DummyObs view_observations_;
+  DummyObs host_widget_observation_;
+  std::vector<int> hidden_host_web_views_;
+  void* host_contents_container_ = nullptr;
+
+  views::Widget* GetHostWidget() const { return host_widget; }
+  views::Widget* GetActiveMemberWidget() const { return member_widget; }
+  BrowserWindowInterface* active_member() const { return active_member_browser; }
+  views::Widget* WidgetForBrowser(BrowserWindowInterface*) const { return member_widget; }
+  gfx::Rect GetHostContentBoundsInScreen() const { return host_content_rect; }
+  void HideMember(BrowserWindowInterface*) { ++member_hide_calls; }
+  void DestroyAllMembers() { ++destroy_all_calls; }
+  void SyncActiveMemberBounds() {
+    base::AutoReset<bool> syncing(&syncing_member_bounds_, true);
+    ++sync_calls;
+    if (member_widget) {
+      member_widget->bounds = host_content_rect;
+      // Simulate OS synchronously re-emitting OnWidgetBoundsChanged while syncing:
+      OnWidgetBoundsChanged(member_widget, member_widget->bounds);
+    }
+  }
+
+  void OnWidgetBoundsChanged(views::Widget* widget, const gfx::Rect& new_bounds) {
+"""
+    + take(
+        GROUP_SRC,
+        "void ZanWindowGroup::OnWidgetBoundsChanged(",
+        "void ZanWindowGroup::OnWidgetVisibilityChanged(",
+    ).split("{\n", 1)[1]
+    + r"""
+  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible) {
+"""
+    + take(
+        GROUP_SRC,
+        "void ZanWindowGroup::OnWidgetVisibilityChanged(",
+        "void ZanWindowGroup::OnWidgetDestroying(",
+    ).split("{\n", 1)[1]
+    + r"""
+  void OnWidgetDestroying(views::Widget* widget) {
+"""
+    + take(
+        GROUP_SRC,
+        "void ZanWindowGroup::OnWidgetDestroying(",
+        "void ZanWindowGroup::OnViewBoundsChanged(",
+    ).split("{\n", 1)[1]
+    + r"""
+};
+
+// Minimal harness for ZanOverlayWidget::HideIfFocusMovedToBrowser active-member check:
+struct ZanWindowGroup {
+  views::Widget* active_mw = nullptr;
+  views::Widget* GetActiveMemberWidget() const { return active_mw; }
+};
+struct ZanWindowGroupManager {
+  std::map<BrowserWindowInterface*, ZanWindowGroup*> groups;
+  static ZanWindowGroupManager* GetInstance() {
+    static ZanWindowGroupManager mgr;
+    return &mgr;
+  }
+  ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const {
+    auto it = groups.find(host);
+    return it != groups.end() ? it->second : nullptr;
+  }
+};
+
+struct OverlayHarness {
+  BrowserWindowInterface* browser_ = nullptr;
+  views::Widget* browser_widget_ = nullptr;
+  views::Widget* peek_ = nullptr;
+  int hide_calls = 0;
+  views::Widget* GetBrowserWidget() const { return browser_widget_; }
+  bool Hide() { return HideInternal(/*restore_member_focus=*/true); }
+  bool HideInternal(bool restore_member_focus) {
+    ++hide_calls;
+"""
+    + take(
+        OVERLAY_SRC.split("bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {", 1)[1],
+        "  if (restore_member_focus) {",
+        "  if (invar_surface_id_ > 0) {",
+    )
+    + r"""
+    return true;
+  }
+  void RunFocusCheck() {
+    views::Widget* browser_widget = GetBrowserWidget();
+"""
+    + take(
+        OVERLAY_SRC,
+        "  const bool browser_active = browser_widget && browser_widget->IsActive();",
+        "}\n\nvoid ZanOverlayWidget::OnWidgetBoundsChanged(",
+    )
+    + r"""
+  }
+};
+
+// Extract real ResolveCommandId from zan_invar_sidebar.cc:
+"""
+    + take(
+        SIDEBAR_SRC,
+        "int ResolveCommandId(const std::string& command) {",
+        "ProfileAttributesEntry* FindProfileEntryById(",
+    )
+    + r"""
+
+// Minimal harness for ZanInvarSidebar::HandleInvokeJson renameProfile RPC:
+struct ZanSharedStore {
+  static bool IsSafeProfileId(const string& id) {
+    return !id.empty() && id.find('/') == string::npos &&
+           id.find("..") == string::npos;
+  }
+};
+std::set<string> g_deleting_pids;
+bool IsProfileIdDeletionInFlight(ProfileManager*, const string& pid, const base::FilePath&) {
+  return g_deleting_pids.contains(pid);
+}
+ProfileAttributesEntry* FindProfileEntryById(ProfileManager* pm, const string& id) {
+  if (!pm || id.empty()) return nullptr;
+  for (auto* e : pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+    if (e && e->GetPath().BaseName().AsUTF8Unsafe() == id) return e;
+  }
+  return nullptr;
+}
+
+struct RenameHarness {
+  BrowserWindowInterface* browser_ = nullptr;
+  BrowserWindowInterface* active_browser = nullptr;
+  int snapshot_pushes = 0;
+  bool last_ok = false;
+  string last_err;
+  void PushSnapshot() { ++snapshot_pushes; }
+  void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
+    last_ok = ok;
+    last_err = v.GetIfString() ? *v.GetIfString() : (ok ? "ok" : "err");
+  }
+  void InvokeRename(const base::DictValue& params) {
+    int32_t reply_surface_id = 1;
+    uint64_t req_id = 1;
+    const string method = "renameProfile";
+"""
+    + take(
+        SIDEBAR_SRC,
+        '  if (method == "renameProfile") {',
+        '  if (method == "deleteProfile") {',
+    )
+    + r"""
+  }
+};
+
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+
+  // =========================================================================
+  // 1. [P0] Member Browser shortcuts route to owning Host + Cmd+, open_settings
+  // =========================================================================
+  Profile prof_a{"Default"}, prof_b{"Profile 1"};
+  BrowserWindowInterface host{&prof_a}, member{&prof_b};
+  std::vector<string> handled;
+  uint64_t tok = RegisterShortcutHandler(&host, [&](const string& action) {
+    handled.push_back(action);
+    return true;
+  });
+  RegisterMemberBrowser(&member, &host);
+  Expect(GetHostForMemberBrowser(&member) == &host,
+         "1a: GetHostForMemberBrowser maps member to owning host");
+  Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
+         "1b: Cmd+K on focused member routes to host handler");
+  Expect(TryHandleBrowserShortcut(&member, IDC_FOCUS_LOCATION),
+         "1c: Cmd+L on focused member routes to host handler");
+  Expect(TryHandleBrowserShortcut(&member, IDC_NEW_TAB),
+         "1d: Cmd+T on focused member routes to host handler");
+  Expect(TryHandleBrowserShortcut(&member, IDC_TAB_SEARCH),
+         "1e: Tab Search on focused member routes to host handler");
+  Expect(TryHandleBrowserShortcut(&member, IDC_TOGGLE_VERTICAL_TABS),
+         "1f: IDC_TOGGLE_VERTICAL_TABS on focused member routes to host handler");
+  Expect(!TryHandleBrowserShortcut(&host, IDC_SAVE_PAGE) &&
+             !TryHandleBrowserShortcut(&member, IDC_SAVE_PAGE),
+         "1f2: IDC_SAVE_PAGE is NEVER hijacked (preserves Windows/macOS Save Page menu & disabled-save state)");
+  Expect(TryHandleBrowserShortcut(&member, IDC_OPTIONS),
+         "1g: Cmd+, (IDC_OPTIONS) on focused member routes to open_settings");
+  Expect(handled == std::vector<string>({"command_palette", "focus_location",
+                                         "new_tab", "search_tabs",
+                                         "toggle_sidebar", "open_settings"}),
+         "1h: all 6 shortcut commands forwarded with exact action names");
+  Expect(ResolveCommandId("savePage") == IDC_SAVE_PAGE &&
+             ResolveCommandId("openSettings") == IDC_OPTIONS,
+         "1h2: explicit savePage and openSettings commands resolve to M159 command IDs");
+  {
+    ScopedBypassShortcutIntercept bypass;
+    Expect(!TryHandleBrowserShortcut(&member, IDC_OPTIONS),
+           "1i: ScopedBypassShortcutIntercept lets explicit openSettings reach Chromium");
+  }
+  SetDisabledShortcutsForBrowser(&host, {"open_settings"});
+  Expect(!TryHandleBrowserShortcut(&member, IDC_OPTIONS),
+         "1j: host disabled shortcuts respected when invoked from member");
+  SetDisabledShortcutsForBrowser(&host, {});
+  UnregisterMemberBrowser(&member);
+  Expect(GetHostForMemberBrowser(&member) == nullptr &&
+             !TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
+         "1k: UnregisterMemberBrowser stops member->host routing");
+  RegisterMemberBrowser(&member, &host);
+  ClearTopToolbarStateForBrowser(&host);
+  Expect(GetHostForMemberBrowser(&member) == nullptr,
+         "1l: ClearTopToolbarStateForBrowser(host) clears dangling member->host entries");
+  UnregisterShortcutHandler(&host, tok);
+
+  // =========================================================================
+  // 2. [P1] Overlay dismisses when focus moves to active Member Widget
+  // =========================================================================
+  views::Widget host_w, mem_w, peek_w;
+  host_w.active = false;
+  mem_w.active = false;
+  peek_w.active = false;
+  ZanWindowGroup grp_ov{&mem_w};
+  ZanWindowGroupManager::GetInstance()->groups[&host] = &grp_ov;
+  OverlayHarness ov{&host, &host_w, &peek_w, 0};
+  ov.RunFocusCheck();
+  Expect(ov.hide_calls == 0,
+         "2a: overlay stays open when neither host, member, nor peek is active (external app)");
+  mem_w.active = true;
+  ov.RunFocusCheck();
+  Expect(ov.hide_calls == 1 && mem_w.activate_calls == 0,
+         "2b: overlay dismisses when active Member Widget takes focus without redundant Activate()");
+  // Astra P1 probe: when Host or Peek acquires focus while Member is visible,
+  // auto-hide MUST NOT call member->Activate() and steal keyboard focus back.
+  for (views::Widget* recipient : {&host_w, &peek_w}) {
+    host_w.active = peek_w.active = mem_w.active = false;
+    recipient->active = true;
+    int prior_hide = ov.hide_calls;
+    int prior_act = mem_w.activate_calls;
+    ov.RunFocusCheck();
+    Expect(ov.hide_calls == prior_hide + 1 && mem_w.activate_calls == prior_act,
+           "2c: focus handoff to Host or Peek hides overlay with 0 Member Activate() calls");
+  }
+  // Explicit dismissal (Esc / Done / overlayClose) DOES return focus to visible Member:
+  mem_w.active = false;
+  mem_w.visible = true;
+  int prior_act = mem_w.activate_calls;
+  ov.Hide();
+  Expect(mem_w.activate_calls == prior_act + 1,
+         "2d: explicit Hide() restores focus to visible active Member");
+  ZanWindowGroupManager::GetInstance()->groups.clear();
+
+  // =========================================================================
+  // 3. [P1] External tiling moving Member snaps back + non-host destroy safe
+  // =========================================================================
+  MemberGroupHarness mg;
+  mg.host_widget = &host_w;
+  mg.member_widget = &mem_w;
+  mg.active_member_browser = &member;
+  mg.observed_members.insert(&mem_w);
+  // External tiling tool shifts Member over sidebar (x=0 instead of x=240):
+  mem_w.bounds = gfx::Rect{0, 0, 960, 800};
+  mg.OnWidgetBoundsChanged(&mem_w, mem_w.bounds);
+  Expect(mg.sync_calls == 1 && mem_w.bounds == mg.host_content_rect,
+         "3a: externally moved Member Widget snaps back to Host content rect in 1 pass (0 recursion)");
+  // Member visibility change does NOT hide/show Host or recurse:
+  mg.OnWidgetVisibilityChanged(&mem_w, false);
+  Expect(mg.member_hide_calls == 0,
+         "3b: Member Widget visibility change ignored by Host visibility handler");
+  // Destroying a Member Widget removes observation WITHOUT tearing down Host:
+  mg.OnWidgetDestroying(&mem_w);
+  Expect(mg.destroy_all_calls == 0 && !mg.observed_members.contains(&mem_w),
+         "3c: Member Widget destruction removes observation without destroying Host");
+  // Destroying Host Widget tears down all members as expected:
+  mg.OnWidgetDestroying(&host_w);
+  Expect(mg.destroy_all_calls == 1,
+         "3d: Host Widget destruction still tears down group members");
+
+  // =========================================================================
+  // 4. [P2] renameProfile RPC validation
+  // =========================================================================
+  ProfileManager pm;
+  BrowserProcess bp{&pm};
+  g_browser_process = &bp;
+  Profile prof_otr{"Default", true, false};
+  BrowserWindowInterface otr_win{&prof_otr};
+  pm.storage.entries = {
+      {prof_a.GetPath(), u"Personal", false, true},
+      {prof_b.GetPath(), u"Work", false, true},
+      {base::FilePath("/ud/System"), u"System", true, true},
+  };
+  RenameHarness rn{&host, &host, 0, false, ""};
+  base::DictValue req;
+  req.Set("id", "Profile 1");
+  req.Set("name", "  Work Pro  ");
+  rn.InvokeRename(req);
+  Expect(rn.last_ok && pm.storage.entries[1].name == u"Work Pro" &&
+             !pm.storage.entries[1].is_default_name && rn.snapshot_pushes == 1,
+         "4a: valid renameProfile trims name, clears is_default_name, pushes snapshot");
+  req.Set("name", "   ");
+  rn.InvokeRename(req);
+  Expect(!rn.last_ok && rn.last_err == "invalid_profile_rename",
+         "4b: ASCII whitespace-only rename rejected");
+  req.Set("name", "\xe3\x80\x80");  // U+3000 IDEOGRAPHIC SPACE
+  rn.InvokeRename(req);
+  Expect(!rn.last_ok && rn.last_err == "invalid_profile_rename",
+         "4b2: U+3000 ideographic-space-only rename rejected");
+  req.Set("name", "\xc2\xa0 \xe3\x80\x80");  // NBSP + space + U+3000
+  rn.InvokeRename(req);
+  Expect(!rn.last_ok && rn.last_err == "invalid_profile_rename",
+         "4b3: mixed Unicode whitespace-only rename rejected");
+  req.Set("name", "\xe3\x80\x80\xe5\xb7\xa5\xe4\xbd\x9c\xe5\x8c\xba\xc2\xa0");  // "　工作区 "
+  rn.InvokeRename(req);
+  Expect(rn.last_ok && pm.storage.entries[1].name == u"\u5de5\u4f5c\u533a",
+         "4b4: CJK profile name trims surrounding Unicode whitespace cleanly");
+  req.Set("id", "../bad");
+  req.Set("name", "Good");
+  rn.InvokeRename(req);
+  Expect(!rn.last_ok && rn.last_err == "invalid_profile_rename",
+         "4c: unsafe profileId rejected");
+  req.Set("id", "System");
+  rn.InvokeRename(req);
+  Expect(!rn.last_ok && rn.last_err == "profile_not_found",
+         "4d: omitted profile rejected");
+  g_deleting_pids.insert("Profile 1");
+  req.Set("id", "Profile 1");
+  rn.InvokeRename(req);
+  Expect(!rn.last_ok && rn.last_err == "profile_deleting",
+         "4e: deleting profile rejected");
+  rn.browser_ = &otr_win;
+  rn.active_browser = &otr_win;
+  req.Set("id", "Default");
+  rn.InvokeRename(req);
+  Expect(!rn.last_ok && rn.last_err == "off_the_record_disallowed",
+         "4f: OTR window rejected on renameProfile");
+
+  std::cout << "MULTIPROFILE_UX_TEST_PASS assertions=" << g_assertions << "\n";
+  return 0;
+}
+"""
+)
+
+
+def verify_mac_menu_contracts() -> None:
+    assert "void EnsureMacSettingsMenuRouting()" in GROUP_MAC_SRC
+    assert "@interface ZanMacSettingsMenuTarget" in GROUP_MAC_SRC
+    assert "- (BOOL)validateMenuItem:(NSMenuItem*)item" in GROUP_MAC_SRC
+    assert "validateUserInterfaceItem:item" in GROUP_MAC_SRC
+    assert "BrowserView::GetBrowserViewForNativeWindow" in GROUP_MAC_SRC
+    assert "views::Widget::GetWidgetForNativeWindow" in GROUP_MAC_SRC
+    assert '"ZanOverlayWidget"' in GROUP_MAC_SRC
+    assert '"ZanPeekWidget"' in GROUP_MAC_SRC
+    assert "zan::TryHandleBrowserShortcut(bv->browser(), IDC_OPTIONS)" in GROUP_MAC_SRC
+    assert "itemWithTag:IDC_OPTIONS" in GROUP_MAC_SRC
+    assert "IsSavePageTriggeredFromMacMenu" not in GROUP_MAC_SRC
+    assert "EnsureMacSettingsMenuRouting();" in SHELL_VIEW_SRC
+    assert "IsSavePageTriggeredFromMacMenu" not in SHELL_VIEW_SRC
+    assert "MemberBrowsers()" not in HOOKS_SRC
+    assert "IDC_SAVE_PAGE" not in HOOKS_SRC
+    assert 'base::Value("profile_switch_failed")' in SIDEBAR_SRC
+    patches_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    assert "ZAN_SHORTCUT_INTERCEPT_V2" in patches_src
+    assert "ExecuteCommandWithDisposition(" in patches_src
+
+
+def run_mac_settings_menu_probe(cxx: str) -> None:
+    """Compile and run the REAL ZanMacSettingsMenuTarget Objective-C++ wrapper on macOS."""
+    wrapper = take(
+        GROUP_MAC_SRC,
+        "@interface ZanMacSettingsMenuTarget",
+        "\nnamespace zan {\n\nvoid EnsureMacSettingsMenuRouting()",
+    )
+    probe_src = (
+        r"""
+#import <Cocoa/Cocoa.h>
+#import <objc/message.h>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+@interface ProbeWindow : NSObject
+@property(nonatomic, weak) NSWindow* parentWindow;
+@end
+@implementation ProbeWindow
+@end
+
+@interface ProbeApp : NSObject
+@property(nonatomic, strong) NSWindow* keyWindow;
+@end
+@implementation ProbeApp
+@end
+
+static ProbeApp* g_app = nil;
+#undef NSApp
+#define NSApp g_app
+
+static ProbeWindow* g_host_win = nil;
+static ProbeWindow* g_member_win = nil;
+static ProbeWindow* g_overlay_win = nil;
+static ProbeWindow* g_peek_win = nil;
+static ProbeWindow* g_popup_win = nil;
+static ProbeWindow* g_sheet_win = nil;
+static int g_zan_handled = 0;
+static int g_stock_fallback = 0;
+static int g_validate_calls = 0;
+static BOOL g_stock_validate_result = YES;
+
+namespace gfx {
+struct NativeWindow {
+  NSWindow* win = nil;
+  explicit NativeWindow(NSWindow* w) : win(w) {}
+};
+}  // namespace gfx
+
+namespace views {
+struct Widget {
+  std::string name;
+  std::string GetName() const { return name; }
+  static Widget* GetWidgetForNativeWindow(gfx::NativeWindow nw) {
+    static Widget overlay_w{"ZanOverlayWidget"};
+    static Widget peek_w{"ZanPeekWidget"};
+    static Widget sheet_w{"SystemSheet"};
+    if (nw.win == reinterpret_cast<NSWindow*>(g_overlay_win)) return &overlay_w;
+    if (nw.win == reinterpret_cast<NSWindow*>(g_peek_win)) return &peek_w;
+    if (nw.win == reinterpret_cast<NSWindow*>(g_sheet_win)) return &sheet_w;
+    return nullptr;
+  }
+};
+}  // namespace views
+
+struct BrowserView {
+  bool is_zan_normal = true;
+  BrowserView* browser() { return this; }
+  static BrowserView* GetBrowserViewForNativeWindow(gfx::NativeWindow nw) {
+    static BrowserView host_bv{true};
+    static BrowserView member_bv{true};
+    static BrowserView popup_bv{false};
+    if (nw.win == reinterpret_cast<NSWindow*>(g_host_win)) return &host_bv;
+    if (nw.win == reinterpret_cast<NSWindow*>(g_member_win)) return &member_bv;
+    if (nw.win == reinterpret_cast<NSWindow*>(g_popup_win)) return &popup_bv;
+    return nullptr;
+  }
+};
+
+constexpr int IDC_OPTIONS = 40015;
+namespace zan {
+bool TryHandleBrowserShortcut(BrowserView* b, int cmd) {
+  if (!b || !b->is_zan_normal || cmd != IDC_OPTIONS) return false;
+  ++g_zan_handled;
+  return true;
+}
+}  // namespace zan
+
+@interface StockAppController : NSObject <NSUserInterfaceValidations>
+- (IBAction)showPreferences:(id)sender;
+@end
+@implementation StockAppController
+- (BOOL)validateUserInterfaceItem:(id<NSValidatedUserInterfaceItem>)item {
+  ++g_validate_calls;
+  return [item action] == @selector(showPreferences:) ? g_stock_validate_result : NO;
+}
+- (IBAction)showPreferences:(id)sender {
+  (void)sender;
+  ++g_stock_fallback;
+}
+@end
+"""
+        + wrapper
+        + r"""
+int main() {
+  @autoreleasepool {
+    g_app = [ProbeApp new];
+    g_host_win = [ProbeWindow new];
+    g_member_win = [ProbeWindow new];
+    g_overlay_win = [ProbeWindow new];
+    g_overlay_win.parentWindow = reinterpret_cast<NSWindow*>(g_host_win);
+    g_peek_win = [ProbeWindow new];
+    g_peek_win.parentWindow = reinterpret_cast<NSWindow*>(g_host_win);
+    g_popup_win = [ProbeWindow new];
+    g_sheet_win = [ProbeWindow new];
+    g_sheet_win.parentWindow = reinterpret_cast<NSWindow*>(g_host_win);
+
+    StockAppController* orig = [StockAppController new];
+    ZanMacSettingsMenuTarget* target =
+        [[ZanMacSettingsMenuTarget alloc] initWithOrigTarget:orig
+                                                  origAction:@selector(showPreferences:)];
+    NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Settings..."
+                                                  action:@selector(showPreferences:)
+                                           keyEquivalent:@","];
+    item.target = target;
+    g_stock_validate_result = YES;
+    if (![target validateMenuItem:item] || g_validate_calls != 1) {
+      std::fprintf(stderr, "FAIL: validateMenuItem did not delegate YES to AppController\n");
+      return 1;
+    }
+    g_stock_validate_result = NO;
+    if ([target validateMenuItem:item] || g_validate_calls != 2) {
+      std::fprintf(stderr, "FAIL: validateMenuItem did not delegate NO to AppController\n");
+      return 1;
+    }
+
+    auto check = [&](const char* label, ProbeWindow* key, bool expect_zan) {
+      g_zan_handled = 0;
+      g_stock_fallback = 0;
+      g_app.keyWindow = reinterpret_cast<NSWindow*>(key);
+      [target showPreferences:item];
+      if (g_zan_handled != int(expect_zan) || g_stock_fallback != int(!expect_zan)) {
+        std::fprintf(stderr, "FAIL %s: zan=%d stock=%d (expected zan=%d)\n",
+                     label, g_zan_handled, g_stock_fallback, int(expect_zan));
+        std::exit(1);
+      }
+    };
+    check("Host", g_host_win, true);
+    check("Member", g_member_win, true);
+    check("ZanOverlayWidget", g_overlay_win, true);
+    check("ZanPeekWidget", g_peek_win, true);
+    check("Popup", g_popup_win, false);
+    check("SystemSheet", g_sheet_win, false);
+    check("NoWindow", nil, false);
+    std::printf("MAC_SETTINGS_MENU_PROBE_PASS cases=9\n");
+    return 0;
+  }
+}
+"""
+    )
+    with TemporaryDirectory(prefix="zan_mac_settings_menu_") as td:
+        src = Path(td) / "mac_settings_menu_probe.mm"
+        exe = Path(td) / "mac_settings_menu_probe"
+        src.write_text(probe_src, encoding="utf-8")
+        subprocess.run(
+            [
+                cxx,
+                "-std=c++20",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fobjc-arc",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-framework",
+                "Cocoa",
+                str(src),
+                "-o",
+                str(exe),
+            ],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
+
+
+def main() -> int:
+    verify_mac_menu_contracts()
+    cxx = os.environ.get("CXX", "clang++")
+    if platform.system() == "Darwin":
+        run_mac_settings_menu_probe(cxx)
+    with TemporaryDirectory(prefix="zan_multiprofile_ux_") as td:
+        src = Path(td) / "multiprofile_ux_test.cc"
+        exe = Path(td) / (
+            "multiprofile_ux_test.exe"
+            if platform.system() == "Windows"
+            else "multiprofile_ux_test"
+        )
+        src.write_text(HARNESS_CODE, encoding="utf-8")
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        if platform.system() in ("Darwin", "Linux"):
+            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        cmd += [str(src), "-o", str(exe)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe)], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

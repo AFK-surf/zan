@@ -161,7 +161,10 @@ source_set("zan") {
       "zan_invar_view_mac.mm",
       "zan_window_group_mac.mm",
     ]
-    frameworks = [ "Cocoa.framework" ]
+    frameworks = [
+      "Cocoa.framework",
+      "QuartzCore.framework",
+    ]
   } else if (is_win) {
     sources += [
       "zan_invar_view_win.cc",

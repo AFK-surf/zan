@@ -18,7 +18,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V3\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
-  "chrome/browser/ui/browser_command_controller.cc": "// zan::TryHandleBrowserShortcut\n",
+  "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
   "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V3\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
@@ -606,4 +606,86 @@ bool BrowserView::CanMaximize() const {
   }
   assert.strictEqual(results[1].outVts, results[0].outVts, "VTS upgrade must be byte-identical to cold patch");
   assert.strictEqual(results[1].outGn, results[0].outGn, "frame/BUILD.gn upgrade must be byte-identical to cold patch");
+});
+
+test("apply-patches.mjs browser_command_controller V2 intercepts ExecuteCommandWithDispositionAndContext identically across cold and V1 states", () => {
+  const coldBcc = `#include "chrome/browser/ui/browser_command_controller.h"
+
+bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+    int id,
+    ui::mojom::WindowOpenDisposition disposition,
+    std::optional<actions::ActionInvocationContext> context,
+    base::TimeTicks time_stamp) {
+  DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+
+  return command_updater_->ExecuteCommandWithDisposition(
+      id, disposition, std::move(context), time_stamp);
+}
+
+void BrowserCommandController::HandleCommandWithDisposition(
+    int id,
+    ui::mojom::WindowOpenDisposition disposition,
+    base::TimeTicks time_stamp) {
+  DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+}
+`;
+
+  const v1Bcc = `#include "chrome/browser/ui/browser_command_controller.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
+
+bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+    int id,
+    ui::mojom::WindowOpenDisposition disposition,
+    std::optional<actions::ActionInvocationContext> context,
+    base::TimeTicks time_stamp) {
+  DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+
+  return command_updater_->ExecuteCommandWithDisposition(
+      id, disposition, std::move(context), time_stamp);
+}
+
+void BrowserCommandController::HandleCommandWithDisposition(
+    int id,
+    ui::mojom::WindowOpenDisposition disposition,
+    base::TimeTicks time_stamp) {
+  DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+  if (zan::TryHandleBrowserShortcut(browser_, id)) {
+    return;
+  }
+}
+`;
+
+  const commonStubs = {
+    ...ALREADY_PATCHED_STUBS,
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+  };
+
+  const outputs = [];
+  for (const input of [coldBcc, v1Bcc]) {
+    const dir = createFixtureTree({
+      ...commonStubs,
+      "chrome/browser/ui/browser_command_controller.cc": input,
+    });
+    try {
+      runApply(dir);
+      const out = fs.readFileSync(
+        path.join(dir, "chrome/browser/ui/browser_command_controller.cc"),
+        "utf8"
+      );
+      assert.ok(out.includes("ZAN_SHORTCUT_INTERCEPT_V2"));
+      assert.ok(out.includes("if (zan::TryHandleBrowserShortcut(browser_, id)) {\n    return true;\n  }"));
+      assert.strictEqual((out.match(/zan::TryHandleBrowserShortcut/g) || []).length, 1);
+      outputs.push(out);
+      const log2 = runApply(dir);
+      assert.ok(log2.includes("already patched: chrome/browser/ui/browser_command_controller.cc"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  assert.strictEqual(outputs[1], outputs[0], "V1->V2 browser_command_controller upgrade must be byte-identical to cold patch");
 });
