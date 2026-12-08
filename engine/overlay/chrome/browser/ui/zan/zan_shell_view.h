@@ -83,6 +83,7 @@ class ZanShellView : public views::WebView {
   void Layout(PassKey) override;
   void AddedToWidget() override;
   void RemovedFromWidget() override;
+  void OnThemeChanged() override;
 
   // content::WebContentsDelegate:
   void DraggableRegionsChanged(

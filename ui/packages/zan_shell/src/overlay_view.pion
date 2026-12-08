@@ -1,1286 +1,1453 @@
-// Native GPU transparent Cmd+K Command Palette & Settings overlay for Zan
-// (`ui/packages/zan_shell/src/overlay_view.pion`).
-// Zero React, zero WebUI, pure Apple Two-Layer content-surface tokens
-// via `lg::surface_in(root)`.
+// Thin Chromium <-> Farview `shell_ui` adapter for Zan's transparent overlay
+// surface (`ZanOverlayWidget`).
+// Directly reuses Farview's exact four overlay builders:
+//   - `shell_ui::build_omnibox_palette`     (Cmd+L / Cmd+T / Address Bar click)
+//   - `shell_ui::build_command_bar_overlay` (Cmd+K command palette)
+//   - `shell_ui::build_tab_search_overlay`  (Cmd+Shift+A tab search)
+//   - `shell_ui::build_settings_panel`      (Cmd+, Tahoe Settings + Zan Profiles/Spaces/Chrome)
+// Single-layer `lg` glass lives strictly on Farview's outer dialog shell; all
+// controls inside overlays are flat/solid (`ui::field`, `shell_settings_*`,
+// `shell_text_btn`, `shell_primary_btn`) with ZERO nested glass.
 
+import "headless"
 import "lg"
+import "proto"
+import "shell_ui"
 import "signals"
 import "ui"
 import "view"
 
-fn lower_ascii_byte(b : Byte) -> Byte {
-  let n = b.to_int()
-  if n >= 65 && n <= 90 {
-    (n + 32).to_byte()
-  } else {
-    b
-  }
-}
-
-fn contains_ci(haystack : String, needle : String) -> Bool {
-  if needle == "" {
-    return true
-  }
-  let hb = haystack.to_bytes()
-  let nb = needle.to_bytes()
-  let hlen = hb.length()
-  let nlen = nb.length()
-  if nlen > hlen {
-    return false
-  }
+fn ov_ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let out = Bytes::new(n)
   let mut i = 0
-  while i <= hlen - nlen {
-    let mut j = 0
-    let mut matched = true
-    while j < nlen {
-      if lower_ascii_byte(hb[i + j]) != lower_ascii_byte(nb[j]) {
-        matched = false
-        break
-      }
-      j = j + 1
-    }
-    if matched {
-      return true
-    }
+  while i < n {
+    let c = b[i].to_int() & 0xFF
+    out[i] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[i] }
     i = i + 1
   }
-  false
+  out.to_string()
 }
 
-fn trim_ws(s : String) -> String {
-  s.trim()
-}
-
-#derive(Eq)
-enum PaletteEntry {
-  Cmd(String, String)
-  Tab(Int, String, String)
-}
-
-fn palette_entry_key(entry : PaletteEntry) -> String {
-  match entry {
-    Cmd(id, _) => "cmd:\{id}"
-    Tab(tid, _, _) => "tab:\{tid}"
+fn ov_contains_ci(haystack : String, needle_lower : String) -> Bool {
+  if needle_lower == "" {
+    return true
   }
+  ov_ascii_lower(haystack).contains(needle_lower)
 }
 
-fn palette_entry_label(entry : PaletteEntry) -> String {
-  match entry {
-    Cmd(_, label) => label
-    Tab(_, title, _) => title
+fn ov_looks_like_url(trimmed : String) -> Bool {
+  let lo = ov_ascii_lower(trimmed)
+  if lo.starts_with("http://") || lo.starts_with("https://") ||
+     lo.starts_with("chrome://") || lo.starts_with("file://") ||
+     lo.starts_with("about:") || lo.starts_with("localhost") {
+    return true
   }
+  !trimmed.contains(" ") && trimmed.contains(".")
 }
 
-fn palette_entry_hint(entry : PaletteEntry) -> String {
-  match entry {
-    Cmd(_, _) => "Command"
-    Tab(_, _, url) => url
-  }
+fn ov_host_of(raw : String) -> String {
+  let (h, rest) = shell_ui::shell_url_parts(raw)
+  if h != "" { h } else { rest }
 }
 
-fn close_overlay(store : SidebarStore) -> Unit {
+fn ov_close(store : SidebarStore) -> Unit {
   (store.invoke)("overlayClose", "{}")
 }
 
-fn execute_palette_entry(store : SidebarStore, entry : PaletteEntry) -> Unit {
-  match entry {
-    Cmd(id, _) => {
-      if id == "newTab" {
-        (store.invoke)("createTab", "{}")
-        close_overlay(store)
-      } else if id == "reload" {
-        (store.invoke)("executeCommand", json_obj_str("command", "reload"))
-        close_overlay(store)
-      } else if id == "togglePin" {
-        let aid = store.active_tab_id.get()
-        match store.tab_by_id(aid) {
-          Some(t) => (store.invoke)("setTabPinned", json_obj_int_bool(t.id, "pinned", !t.pinned))
-          None => ()
-        }
-        close_overlay(store)
-      } else if id == "duplicateTab" {
-        (store.invoke)("duplicateTab", "{}")
-        close_overlay(store)
-      } else if id == "toggleMute" {
-        let aid = store.active_tab_id.get()
-        match store.tab_by_id(aid) {
-          Some(t) => (store.invoke)("setTabMuted", json_obj_int_bool(t.id, "muted", !t.muted))
-          None => ()
-        }
-        close_overlay(store)
-      } else if id == "toggleSplit" {
-        (store.invoke)("toggleSplit", "{}")
-        close_overlay(store)
-      } else if id == "swapSplit" {
-        (store.invoke)("swapSplitPanes", "{}")
-        close_overlay(store)
-      } else if id == "archiveTab" {
-        (store.invoke)("archiveTab", "{}")
-      } else if id == "addFavorite" {
-        (store.invoke)("addFavorite", "{}")
-      } else if id == "restoreTab" {
-        (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
-        close_overlay(store)
-      } else if id == "toggleSidebar" {
-        (store.invoke)("toggleSidebar", "{}")
-        close_overlay(store)
-      } else if id == "savePage" {
-        (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
-        close_overlay(store)
-      } else if id == "settings" {
-        store.overlay_intent.set("settings")
-      }
+fn ov_is_omnibox(store : SidebarStore) -> Bool {
+  if !store.overlay_open.get() {
+    return false
+  }
+  let intent = store.overlay_intent.get()
+  let sc = store.overlay_scope.get()
+  sc != "tabs" && (intent == "navigate" || intent == "newTab")
+}
+
+fn ov_is_command_bar(store : SidebarStore) -> Bool {
+  store.overlay_open.get() && store.overlay_intent.get() == "command" && store.overlay_scope.get() != "tabs"
+}
+
+fn ov_is_tab_search(store : SidebarStore) -> Bool {
+  store.overlay_open.get() && store.overlay_scope.get() == "tabs" && store.overlay_intent.get() != "settings"
+}
+
+fn ov_is_settings(store : SidebarStore) -> Bool {
+  store.overlay_open.get() && store.overlay_intent.get() == "settings"
+}
+
+/// Builds omnibox suggestions for `navigate` (Cmd+L) and `newTab` (Cmd+T).
+fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
+  if !ov_is_omnibox(store) {
+    return proto::OmniSuggestState::empty()
+  }
+  let q = store.overlay_query_field.text()
+  let trimmed = q.trim()
+  let ql = ov_ascii_lower(trimmed)
+  let snap = store.snapshot.get()
+  let items : Array[proto::OmniSuggestItem] = []
+  let mut count = 0
+  for t in snap.tabs {
+    if count >= 6 {
+      break
     }
-    Tab(tid, _, _) => {
-      (store.invoke)("activateTab", json_obj_int("id", tid))
-      close_overlay(store)
+    let title = tab_display_title(t)
+    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
+      items.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::SwitchTab,
+        title,
+        url: t.url,
+        subtitle: t.url,
+        badge_label: "Switch to tab",
+        section_title: "Open Tabs",
+        tab_id: t.id.to_string(),
+        visits: 1,
+        score: 100.0,
+      })
+      count = count + 1
+    }
+  }
+  let sel = store.overlay_selected_index.get()
+  let clamped_sel = if sel >= items.length() { -1 } else { sel }
+  proto::OmniSuggestState::{
+    open: items.length() > 0,
+    query: q,
+    items,
+    selected: clamped_sel,
+    touched: clamped_sel >= 0,
+  }
+}
+
+fn ov_step_omnibox(store : SidebarStore, delta : Int) -> Unit {
+  let st = ov_build_omnibox_suggest(store)
+  let n = st.items.length()
+  if n <= 0 {
+    store.overlay_selected_index.set(-1)
+    return
+  }
+  let cur = store.overlay_selected_index.untracked()
+  let next = if cur < 0 {
+    if delta > 0 { 0 } else { n - 1 }
+  } else {
+    let raw = cur + delta
+    if raw < 0 { -1 } else if raw >= n { -1 } else { raw }
+  }
+  store.overlay_selected_index.set(next)
+}
+
+fn ov_commit_omnibox_item(store : SidebarStore, idx : Int) -> Unit {
+  let st = ov_build_omnibox_suggest(store)
+  if idx >= 0 && idx < st.items.length() {
+    let it = st.items[idx]
+    match zan_parse_int_opt(it.tab_id) {
+      Some(tid) => {
+        (store.invoke)("activateTab", json_obj_int("id", tid))
+        ov_close(store)
+        return
+      }
+      None => ()
+    }
+    if it.url != "" {
+      store.submit_url_text(it.url)
+      ov_close(store)
     }
   }
 }
 
-fn visible_palette_entries(store : SidebarStore) -> Array[PaletteEntry] {
-  let q = trim_ws(store.overlay_query_field.text())
-  let ov_scope = store.overlay_scope.get()
-  let intent = store.overlay_intent.get()
-  let snap = store.snapshot.get()
-  let out : Array[PaletteEntry] = []
-
-  // Quick browser commands are included in general Command Palette (`command` + `all`).
-  if ov_scope != "tabs" && intent == "command" {
-    let cmds : Array[(String, String)] = [
-      ("newTab", "New Tab"),
-      ("reload", "Reload"),
-      ("togglePin", "Pin / Unpin Current Tab"),
-      ("duplicateTab", "Duplicate Tab"),
-      ("toggleMute", "Mute / Unmute Tab"),
-      ("toggleSplit", "Toggle Split View"),
-      ("archiveTab", "Archive Current Tab"),
-      ("addFavorite", "Add to Favorites"),
-      ("restoreTab", "Reopen Closed Tab"),
-      ("toggleSidebar", "Toggle Sidebar"),
-      ("savePage", "Save Page"),
-      ("settings", "Settings"),
-    ]
-    if store.split_active.get() {
-      cmds.push(("swapSplit", "Swap Split Panes"))
+fn ov_submit_omnibox(store : SidebarStore, raw_q : String) -> Unit {
+  let sel = store.overlay_selected_index.untracked()
+  let st = ov_build_omnibox_suggest(store)
+  if sel >= 0 && sel < st.items.length() {
+    ov_commit_omnibox_item(store, sel)
+    return
+  }
+  let trimmed = raw_q.trim()
+  let intent = store.overlay_intent.untracked()
+  if intent == "newTab" {
+    if trimmed == "" {
+      (store.invoke)("createTab", "{}")
+    } else {
+      (store.invoke)("createTab", json_obj_str("url", trimmed))
     }
-    for c in cmds {
-      if q == "" || contains_ci(c.1, q) || contains_ci(c.0, q) {
-        out.push(PaletteEntry::Cmd(c.0, c.1))
-      }
+    ov_close(store)
+  } else {
+    if trimmed != "" {
+      store.submit_url_text(trimmed)
+    }
+    ov_close(store)
+  }
+}
+
+/// Builds ranked `proto::CommandBarItem` rows for Farview's `build_command_bar_overlay`.
+fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarItem] {
+  let q = store.command_bar_field.text().trim()
+  let ql = ov_ascii_lower(q)
+  let snap = store.snapshot.get()
+  let out : Array[proto::CommandBarItem] = []
+
+  let mac = proto::keys_are_macos(ui::platform())
+  let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
+  let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
+  let actions : Array[(String, String, String)] = [
+    ("new_tab", "New Tab", mod_k("T")),
+    ("reload", "Reload", mod_k("R")),
+    ("toggle_sidebar", "Toggle Sidebar", ""),
+    ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
+    ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
+    ("pin_tab", "Pin / Unpin Current Tab", ""),
+    ("duplicate_tab", "Duplicate Current Tab", ""),
+    ("toggle_mute_audio", "Mute / Unmute Current Tab", ""),
+    ("toggle_split_view", "Toggle Split View", ""),
+    ("swap_split_panes", "Swap Split Panes", ""),
+    ("today_clear", "Archive Current Tab", ""),
+    ("favorite_tab", "Add Current Tab to Favorites", ""),
+    ("save_page", "Save Page…", mod_k("S")),
+  ]
+
+  // Cap Command Bar rows to 5 when empty/filtered so Farview's 12-slot
+  // `build_command_bar_overlay` stays strictly under Invar's 64-subscriber fan-out limit.
+  let max_cb_items = 5
+
+  // When query is empty, show core actions first (index 0 = New Tab, 1 = Reload),
+  // followed by open tabs so Command Palette feels instant and deterministic.
+  if ql == "" {
+    let mut ai = 0
+    while ai < 3 && ai < actions.length() && out.length() < max_cb_items {
+      let (aid, title, sc) = actions[ai]
+      out.push(proto::CommandBarItem::{
+        kind: proto::CommandKind::Action,
+        id: aid,
+        title,
+        subtitle: "",
+        badge: "",
+        shortcut: sc,
+        monogram: "",
+        accent: 0L,
+        is_tab: false,
+        is_space: false,
+      })
+      ai = ai + 1
     }
   }
 
-  let mut tab_count = 0
-  let max_tabs = if ov_scope == "tabs" { 10 } else { 6 }
+  // Open tabs matching query.
+  let mut tab_n = 0
+  let tab_cap = if ql == "" { 2 } else { 4 }
   for t in snap.tabs {
-    if tab_count >= max_tabs {
+    if tab_n >= tab_cap || out.length() >= max_cb_items {
       break
     }
     let title = tab_display_title(t)
-    if q == "" || contains_ci(title, q) || contains_ci(t.url, q) {
-      out.push(PaletteEntry::Tab(t.id, title, t.url))
-      tab_count = tab_count + 1
+    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
+      out.push(proto::CommandBarItem::{
+        kind: proto::CommandKind::SwitchTab,
+        id: "tab:" + t.id.to_string(),
+        title,
+        subtitle: t.url,
+        badge: "",
+        shortcut: "",
+        monogram: "",
+        accent: 0L,
+        is_tab: true,
+        is_space: false,
+      })
+      tab_n = tab_n + 1
+    }
+  }
+
+  // Spaces matching query.
+  let eff_sp = zan_effective_space_id(snap)
+  let mut sp_idx = 0
+  for sp in snap.spaces {
+    if ql != "" && ov_contains_ci(sp.name, ql) && out.length() < max_cb_items - 1 {
+      let (accent, _) = zan_space_preset_at(sp_idx)
+      out.push(proto::CommandBarItem::{
+        kind: proto::CommandKind::SwitchSpace,
+        id: "space:" + sp.id,
+        title: sp.name,
+        subtitle: sp.profile_id,
+        badge: if sp.id == eff_sp { "Active" } else { "" },
+        shortcut: "",
+        monogram: "",
+        accent,
+        is_tab: false,
+        is_space: true,
+      })
+    }
+    sp_idx = sp_idx + 1
+  }
+
+  // Matching actions (remaining when ql == "", or all matching when ql != "").
+  let mut aj = if ql == "" { 3 } else { 0 }
+  while aj < actions.length() {
+    if out.length() >= (if q != "" { max_cb_items - 1 } else { max_cb_items }) {
+      break
+    }
+    let (aid, title, sc) = actions[aj]
+    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(aid, ql) {
+      out.push(proto::CommandBarItem::{
+        kind: proto::CommandKind::Action,
+        id: aid,
+        title,
+        subtitle: "",
+        badge: "",
+        shortcut: sc,
+        monogram: "",
+        accent: 0L,
+        is_tab: false,
+        is_space: false,
+      })
+    }
+    aj = aj + 1
+  }
+
+  // Web navigation / search fallback when user typed non-empty text.
+  if q != "" && out.length() < max_cb_items {
+    if ov_looks_like_url(q) {
+      out.push(proto::CommandBarItem::{
+        kind: proto::CommandKind::NavigateUrl,
+        id: q,
+        title: q,
+        subtitle: "",
+        badge: "",
+        shortcut: "",
+        monogram: "",
+        accent: 0L,
+        is_tab: false,
+        is_space: false,
+      })
+    } else {
+      out.push(proto::CommandBarItem::{
+        kind: proto::CommandKind::SearchWeb,
+        id: q,
+        title: "Search " + q,
+        subtitle: "",
+        badge: "",
+        shortcut: "",
+        monogram: "",
+        accent: 0L,
+        is_tab: false,
+        is_space: false,
+      })
     }
   }
   out
 }
 
-fn clamped_selected_index(store : SidebarStore, len : Int) -> Int {
-  if len <= 0 {
-    return -1
-  }
-  let idx = store.overlay_selected_index.get()
-  let intent = store.overlay_intent.get()
-  let ov_scope = store.overlay_scope.get()
-  if idx < 0 {
-    if ov_scope != "tabs" && (intent == "navigate" || intent == "newTab") {
-      return -1
+fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarItem) -> Unit {
+  match item.kind {
+    proto::CommandKind::SwitchTab => {
+      if item.id.starts_with("tab:") {
+        let raw_id = item.id.slice(4, item.id.length())
+        match zan_parse_int_opt(raw_id) {
+          Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
+          None => ()
+        }
+      }
+      ov_close(store)
     }
-    return 0
+    proto::CommandKind::SwitchSpace => {
+      if item.id.starts_with("space:") {
+        let sid = item.id.slice(6, item.id.length())
+        let sp = store.space_signal(sid).untracked()
+        let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+        (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sid))
+      }
+    }
+    proto::CommandKind::NavigateUrl | proto::CommandKind::SearchWeb => {
+      store.submit_url_text(item.id)
+      ov_close(store)
+    }
+    proto::CommandKind::NewSpace => {
+      (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+    }
+    proto::CommandKind::Action => {
+      let tid = store.active_tab_id.untracked()
+      if item.id == "new_tab" {
+        (store.invoke)("createTab", "{}")
+        ov_close(store)
+      } else if item.id == "reload" {
+        (store.invoke)("executeCommand", json_obj_str("command", "reload"))
+        ov_close(store)
+      } else if item.id == "toggle_sidebar" {
+        (store.invoke)("toggleSidebar", "{}")
+        ov_close(store)
+      } else if item.id == "open_settings" {
+        (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+      } else if item.id == "reopen_tab" {
+        (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
+        ov_close(store)
+      } else if item.id == "pin_tab" {
+        if tid >= 0 {
+          let cur = match store.tab_by_id(tid) {
+            Some(t) => t.pinned
+            None => false
+          }
+          (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", !cur))
+        }
+        ov_close(store)
+      } else if item.id == "duplicate_tab" {
+        if tid >= 0 {
+          (store.invoke)("duplicateTab", json_obj_int("id", tid))
+        }
+        ov_close(store)
+      } else if item.id == "toggle_mute_audio" {
+        if tid >= 0 {
+          let cur = match store.tab_by_id(tid) {
+            Some(t) => t.muted
+            None => false
+          }
+          (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", !cur))
+        }
+        ov_close(store)
+      } else if item.id == "toggle_split_view" {
+        (store.invoke)("toggleSplit", "{}")
+        ov_close(store)
+      } else if item.id == "swap_split_panes" {
+        (store.invoke)("swapSplitPanes", "{}")
+        ov_close(store)
+      } else if item.id == "today_clear" {
+        if tid >= 0 {
+          (store.invoke)("archiveTab", json_obj_int("id", tid))
+        }
+      } else if item.id == "favorite_tab" {
+        (store.invoke)("addFavorite", "{}")
+      } else if item.id == "save_page" {
+        (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
+        ov_close(store)
+      }
+    }
   }
-  if idx >= len {
-    len - 1
+}
+
+/// Builds `proto::TabSearchResult` for Farview's `build_tab_search_overlay`.
+fn ov_build_tab_search_results(store : SidebarStore) -> proto::TabSearchResult {
+  let q = store.tab_search_field.text().trim()
+  let ql = ov_ascii_lower(q)
+  let snap = store.snapshot.get()
+  let space_names : Map[String, String] = Map::new()
+  let space_accents : Map[String, Int64] = Map::new()
+  let mut sidx = 0
+  for sp in snap.spaces {
+    let (acc, _) = zan_space_preset_at(sidx)
+    space_names[sp.id] = sp.name
+    space_accents[sp.id] = acc
+    sidx = sidx + 1
+  }
+  let open_items : Array[proto::TabSearchItem] = []
+  for t in snap.tabs {
+    if open_items.length() >= proto::TAB_SEARCH_MAX_OPEN {
+      break
+    }
+    let title = tab_display_title(t)
+    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
+      let sp_name = match space_names.get(t.space_id) {
+        Some(nm) => nm
+        None => ""
+      }
+      let sp_acc = match space_accents.get(t.space_id) {
+        Some(ac) => ac
+        None => 0x007AFFFFL
+      }
+      open_items.push(proto::TabSearchItem::{
+        is_open: true,
+        id: t.id.to_string(),
+        closed_index: -1,
+        title,
+        url: t.url,
+        display_host: ov_host_of(t.url),
+        space_id: t.space_id,
+        space_name: sp_name,
+        space_accent: "",
+        space_accent_rgba: sp_acc,
+        is_active: t.id == snap.active_tab_id,
+        is_pinned: t.pinned,
+        is_favorite: false,
+        is_playing_audio: t.audible && !t.muted,
+        last_active_secs: 0L,
+        closed_secs: 0L,
+        score: 100,
+      })
+    }
+  }
+  let closed_items : Array[proto::TabSearchItem] = []
+  let mut cidx = 0
+  for ar in snap.archived_tabs {
+    if closed_items.length() >= proto::TAB_SEARCH_MAX_CLOSED {
+      break
+    }
+    if ql == "" || ov_contains_ci(ar.title, ql) || ov_contains_ci(ar.url, ql) {
+      closed_items.push(proto::TabSearchItem::{
+        is_open: false,
+        id: ar.id,
+        closed_index: cidx,
+        title: ar.title,
+        url: ar.url,
+        display_host: ov_host_of(ar.url),
+        space_id: "",
+        space_name: "Archived",
+        space_accent: "",
+        space_accent_rgba: 0x8E8E93FFL,
+        is_active: false,
+        is_pinned: false,
+        is_favorite: false,
+        is_playing_audio: false,
+        last_active_secs: 0L,
+        closed_secs: 0L,
+        score: 50,
+      })
+    }
+    cidx = cidx + 1
+  }
+  proto::TabSearchResult::{
+    open_items,
+    closed_items,
+    total_open: open_items.length(),
+    total_closed: closed_items.length(),
+  }
+}
+
+fn ov_activate_tab_search_item(store : SidebarStore, it : proto::TabSearchItem) -> Unit {
+  if it.is_open {
+    match zan_parse_int_opt(it.id) {
+      Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
+      None => ()
+    }
   } else {
-    idx
+    (store.invoke)("restoreArchivedTab", json_obj_str("id", it.id))
   }
+  ov_close(store)
 }
 
-fn submit_overlay_query(store : SidebarStore, raw : String) -> Unit {
-  let q = trim_ws(raw)
-  let intent = store.overlay_intent.get()
-  let ov_scope = store.overlay_scope.get()
-  let entries = visible_palette_entries(store)
-  let idx = clamped_selected_index(store, entries.length())
-
-  // 1. Tab search (`scope == "tabs"`): NEVER send local tab titles to `navigate`!
-  if ov_scope == "tabs" {
-    if idx >= 0 && idx < entries.length() {
-      execute_palette_entry(store, entries[idx])
-    }
-    return
-  }
-
-  // 2. New Tab (`intent == "newTab"`): if the user explicitly highlighted a result
-  // with Arrow keys (`idx >= 0`), execute it; otherwise open a new tab (blank or URL).
-  if intent == "newTab" {
-    if idx >= 0 && idx < entries.length() {
-      execute_palette_entry(store, entries[idx])
-      return
-    }
-    if q == "" {
-      (store.invoke)("createTab", "{}")
-    } else {
-      (store.invoke)("createTab", json_obj_str("url", q))
-    }
-    close_overlay(store)
-    return
-  }
-
-  // 3. Address bar (`intent == "navigate"`): if the user explicitly highlighted a
-  // matching tab with Arrow keys (`idx >= 0`), activate it; otherwise navigate to URL/search.
-  if intent == "navigate" {
-    if idx >= 0 && idx < entries.length() {
-      execute_palette_entry(store, entries[idx])
-      return
-    }
-    if q == "" {
-      close_overlay(store)
-      return
-    }
-    (store.invoke)("navigate", json_obj_str("url", q))
-    close_overlay(store)
-    return
-  }
-
-  // 4. General Command Palette (`intent == "command"`): execute matching command/tab first;
-  // fall back to `navigate` only when query matches no command or open tab.
-  if idx >= 0 && idx < entries.length() {
-    execute_palette_entry(store, entries[idx])
-    return
-  }
-  if q == "" {
-    close_overlay(store)
-    return
-  }
-  (store.invoke)("navigate", json_obj_str("url", q))
-  close_overlay(store)
+/// Flat non-glass text input pill inside Settings (solid `card_secondary`, hairline edge).
+fn ov_flat_settings_input(
+  parent : view::View,
+  field : ui::Field,
+  placeholder : String,
+  label : String,
+  submitted : (String) -> Unit,
+) -> Unit {
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box
+    .grow(view::Live::Is(1.0))
+    .basis(view::Live::Is(Some(0.0)))
+    .min_width(view::Live::Is(Some(120.0)))
+    .height(view::Live::Is(Some(32.0)))
+    .padding(view::Live::Is((10.0, 4.0, 10.0, 4.0)))
+    .radius(view::Live::Is(8.0))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+    let _ = ui::field(
+      box,
+      field,
+      placeholder=placeholder,
+      font_size=13.0,
+      max_lines=1,
+      enter_sends=true,
+      label=label,
+      colors_by=fn() { (lg::surface().ink, lg::surface().ink_tertiary, lg::surface().accent) },
+      submitted=submitted,
+    )
+  })
 }
 
-fn attach_ax_button(v : view::View, label_fn : () -> String, selected_fn? : () -> Bool) -> Unit {
-  match selected_fn {
-    Some(sel_fn) => {
-      let _ = v.says(fn() {
-        Some(
-          view::said(
-            view::Role::Button,
-            label=label_fn(),
-            selected=sel_fn(),
-            actions=[view::Action::Activate],
-          ),
-        )
-      })
-    }
-    None => {
-      let _ = v.says(fn() {
-        Some(
-          view::said(
-            view::Role::Button,
-            label=label_fn(),
-            actions=[view::Action::Activate],
-          ),
-        )
-      })
-    }
+// Single source of truth for General Settings group filter keywords (shared by group visibility
+// AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
+let ov_kw_appearance : String = "general appearance theme light dark system color mode"
+let ov_kw_chrome : String = "general chrome sidebar top address toolbar hover expand"
+let ov_kw_profiles : String = "general profiles profile switch rename delete add account"
+let ov_kw_spaces : String = "general spaces space workspace switch create delete"
+let ov_kw_folders : String = "general folders folder create delete move tab"
+let ov_kw_favorites : String = "general favorites favorite star pin remove"
+let ov_kw_chromium : String = "general chromium settings privacy cookies search engine downloads passwords extensions"
+
+fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
+  let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
+  if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_profiles) || m(ov_kw_spaces) || m(ov_kw_chromium) {
+    return true
   }
+  if !store.is_off_the_record.get() && (m(ov_kw_folders) || m(ov_kw_favorites)) {
+    return true
+  }
+  false
 }
 
-fn build_palette_body(parent : view::View, root : view::View, store : SidebarStore) -> Unit {
-  <ui::Col in={parent} gap={10.0} shown_by=>{store.overlay_intent.get() != "settings"}>
-    <ui::Row height={24.0} align={.Middle} rigid>
-      <ui::Text
-        text_by=>{
-          let ov_scope = store.overlay_scope.get()
-          let intent = store.overlay_intent.get()
-          if ov_scope == "tabs" {
-            "Search Open Tabs"
-          } else if intent == "navigate" {
-            "Go to URL or Search"
-          } else if intent == "newTab" {
-            "Open New Tab"
-          } else {
-            "Command Palette"
-          }
-        }
-        size={13.0}
-        weight={600}
-        color_by=>{lg::surface_in(root).ink}
-      />
-      <ui::Row fill />
-      <ui::Text
-        text="↑↓ Select · ↵ Run · ESC Close"
-        size={11.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink_tertiary}
-      />
-    </ui::Row>
-
-    <ui::Col height={64.0} rigid>
-      <lg::TextField
-        field={store.overlay_query_field}
-        placeholder="Search tabs, commands, or enter URL..."
-        label="Command Palette Input"
-        clearable
-        on_submit={fn(text : String) -> Unit { submit_overlay_query(store, text) }}
-      />
-    </ui::Col>
-
-    // Lazy-mounted status/error notice for Palette commands (e.g. favorites_full, tab_close_cancelled).
-    <ui::Col
-      children={fn(pn_box : view::View) -> Unit {
-        pn_box.each(
-          fn() -> Array[String] {
-            if store.status_notice.get() != "" { ["err"] } else { [] }
-          },
-          fn(k : String) -> String { "pn-\{k}" },
-          fn(slot : view::View, _k : signals::Signal[String]) -> Unit {
-            <ui::Row
-              in={slot}
-              height={36.0}
-              radius={8.0}
-              pad_x={10.0}
-              align={.Middle}
-              rigid
-              bg_by=>{lg::surface_in(root).row_selected}
-              on_press=>{ store.status_notice.set("") }
-              ref_view={fn(v) { attach_ax_button(v, fn() { "Dismiss Palette Notice" }) }}
-            >
-              <ui::Text
-                text_by=>{store.status_notice.get()}
-                size={12.0}
-                weight={500}
-                color_by=>{lg::surface_in(root).accent}
-              />
-            </ui::Row>
-          },
-        )
-      }}
+/// Renders Zan's live Chrome, Profiles, and Spaces sections inside Tahoe
+/// Settings General tab using ONLY flat non-glass `shell_settings_*` helpers.
+fn build_zan_settings_extra_general(
+  parent : view::View,
+  store : SidebarStore,
+  filter_q : () -> String,
+) -> Unit {
+  let matches = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(filter_q(), kw) }
+  // Transient status/error notice.
+  parent.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(nb : view::View) -> Unit {
+    let _ = nb
+    .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+    .radius(view::Live::Is(10.0))
+    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+    let _ = <ui::Text
+      in={nb}
+      size={12.0}
+      color_by=>{lg::surface().warning}
+      text_by=>{store.status_notice.get()}
     />
-
-    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
-
-    // Selectable commands + filtered open tabs (keyboard arrows + VoiceOver AXButton)
-    <ui::Col
-      gap={4.0}
-      children={fn(list_box : view::View) -> Unit {
-        let entry_cache : Map[String, signals::Signal[PaletteEntry]] = Map::new()
-        let index_cache : Map[String, signals::Signal[Int]] = Map::new()
-        let entry_keys = fn() -> Array[String] {
-          let entries = visible_palette_entries(store)
-          let keys : Array[String] = []
-          let seen : Map[String, Bool] = Map::new()
-          let mut i = 0
-          while i < entries.length() {
-            let e = entries[i]
-            let k = palette_entry_key(e)
-            keys.push(k)
-            seen[k] = true
-            match entry_cache.get(k) {
-              Some(sig) => sig.set(e)
-              None => {
-                entry_cache[k] = signals::signal(e)
-              }
-            }
-            match index_cache.get(k) {
-              Some(isig) => isig.set(i)
-              None => {
-                index_cache[k] = signals::signal(i)
-              }
-            }
-            i = i + 1
-          }
-          // Evict stale closed-tab entries so long-lived sessions never retain closed titles/URLs.
-          let stale : Array[String] = []
-          for ck in entry_cache.keys() {
-            if !seen.contains(ck) {
-              stale.push(ck)
-            }
-          }
-          for ck in stale {
-            entry_cache.remove(ck)
-            index_cache.remove(ck)
-          }
-          keys
-        }
-        list_box.each(
-          entry_keys,
-          fn(k : String) -> String { k },
-          fn(slot : view::View, key_sig : signals::Signal[String]) -> Unit {
-            let k = key_sig.get()
-            let esig = match entry_cache.get(k) {
-              Some(sig) => sig
-              None => signals::signal(PaletteEntry::Cmd("newTab", "New Tab"))
-            }
-            let isig = match index_cache.get(k) {
-              Some(sig) => sig
-              None => signals::signal(0)
-            }
-            let is_sel = fn() -> Bool {
-              let total = visible_palette_entries(store).length()
-              clamped_selected_index(store, total) == isig.get()
-            }
-            <ui::Row
-              in={slot}
-              height={34.0}
-              radius={8.0}
-              pad_x={10.0}
-              align={.Middle}
-              gap={8.0}
-              rigid
-              bg_by=>{
-                let s = lg::surface_in(root)
-                if is_sel() { s.row_selected } else { 0x00000000L }
-              }
-              on_press=>{ execute_palette_entry(store, esig.get()) }
-              ref_view={fn(v) {
-                attach_ax_button(
-                  v,
-                  fn() { palette_entry_label(esig.get()) },
-                  selected_fn=is_sel,
-                )
-              }}
-            >
-              <ui::Text
-                text_by=>{palette_entry_label(esig.get())}
-                size={13.0}
-                weight={500}
-                color_by=>{lg::surface_in(root).ink}
-              />
-              <ui::Row fill />
-              <ui::Text
-                text_by=>{palette_entry_hint(esig.get())}
-                size={11.0}
-                weight={400}
-                color_by=>{lg::surface_in(root).ink_tertiary}
-              />
-            </ui::Row>
-          },
-        )
-      }}
-    />
-
-    <ui::Row
-      height={28.0}
-      align={.Middle}
-      rigid
-      shown_by=>{store.overlay_scope.get() == "tabs" && visible_palette_entries(store).length() == 0}
-    >
-      <ui::Text
-        text="No matching open tabs"
-        size={12.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink_tertiary}
-      />
-    </ui::Row>
-  </ui::Col>
-}
-
-fn build_settings_body(parent : view::View, root : view::View, store : SidebarStore) -> Unit {
-  <ui::Col in={parent} gap={14.0} shown_by=>{store.overlay_intent.get() == "settings"}>
-    <ui::Row height={28.0} align={.Middle} rigid>
-      <ui::Text
-        text="Zan Settings"
-        size={16.0}
-        weight={600}
-        color_by=>{lg::surface_in(root).ink}
-      />
-      <ui::Row fill />
-      <ui::Row
-        height={28.0}
-        radius={8.0}
-        pad_x={10.0}
-        align={.Middle}
-        rigid
-        bg_by=>{lg::surface_in(root).row_selected}
-        on_press=>{ close_overlay(store) }
-        ref_view={fn(v) { attach_ax_button(v, fn() { "Done" }) }}
-      >
-        <ui::Text text="Done" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
-      </ui::Row>
-    </ui::Row>
-
-    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
-
-    // Error/status notice banner (preserved on policy/host errors, click to dismiss)
-    <ui::Row
-      height={34.0}
-      radius={8.0}
-      pad_x={10.0}
-      align={.Middle}
-      rigid
-      bg_by=>{lg::surface_in(root).row_selected}
-      shown_by=>{store.status_notice.get() != ""}
-      on_press=>{ store.status_notice.set("") }
-      ref_view={fn(v) { attach_ax_button(v, fn() { "Dismiss Notice: \{store.status_notice.get()}" }) }}
-    >
-      <ui::Text
-        text_by=>{store.status_notice.get()}
-        size={12.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink}
-      />
-    </ui::Row>
-
-    // Appearance & Window Chrome
-    <ui::Col gap={8.0} rigid>
-      <ui::Text
-        text="Appearance & Chrome"
-        size={12.0}
-        weight={600}
-        color_by=>{lg::surface_in(root).ink_secondary}
-      />
-      <ui::Row height={36.0} align={.Middle} rigid>
-        <ui::Text
-          text="Top Address Toolbar"
-          size={13.0}
-          weight={500}
-          color_by=>{lg::surface_in(root).ink}
-        />
-        <ui::Row fill />
-        <ui::Row
-          height={30.0}
-          radius={8.0}
-          pad_x={12.0}
-          align={.Middle}
-          rigid
-          bg_by=>{lg::surface_in(root).row_selected}
-          on_press=>{
-            let next = !store.top_toolbar_visible.get()
-            (store.invoke)("setTopToolbarVisible", json_obj_bool("visible", next))
-          }
-          ref_view={fn(v) {
-            attach_ax_button(
-              v,
-              fn() {
-                if store.top_toolbar_visible.get() {
-                  "Top Address Toolbar: Shown"
-                } else {
-                  "Top Address Toolbar: Hidden"
-                }
-              },
-              selected_fn=fn() { store.top_toolbar_visible.get() },
-            )
-          }}
-        >
-          <ui::Text
-            text_by=>{if store.top_toolbar_visible.get() { "Shown" } else { "Hidden" }}
-            size={12.0}
-            weight={600}
-            color_by=>{lg::surface_in(root).ink}
-          />
-        </ui::Row>
-      </ui::Row>
-
-      <ui::Row height={36.0} align={.Middle} gap={8.0} rigid>
-        <ui::Text
-          text="Sidebar Width"
-          size={13.0}
-          weight={500}
-          color_by=>{lg::surface_in(root).ink}
-        />
-        <ui::Row fill />
-        <ui::Row
-          height={30.0}
-          radius={8.0}
-          pad_x={10.0}
-          align={.Middle}
-          rigid
-          bg_by=>{
-            let s = lg::surface_in(root)
-            if store.sidebar_width.get() <= 225 { s.row_selected } else { 0x00000000L }
-          }
-          on_press=>{ (store.invoke)("setSidebarWidth", json_obj_int("width", 220)) }
-          ref_view={fn(v) {
-            attach_ax_button(
-              v,
-              fn() { "Sidebar Width 220px" },
-              selected_fn=fn() { store.sidebar_width.get() <= 225 },
-            )
-          }}
-        >
-          <ui::Text text="220px" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink} />
-        </ui::Row>
-        <ui::Row
-          height={30.0}
-          radius={8.0}
-          pad_x={10.0}
-          align={.Middle}
-          rigid
-          bg_by=>{
-            let s = lg::surface_in(root)
-            let w = store.sidebar_width.get()
-            if w > 225 && w < 265 { s.row_selected } else { 0x00000000L }
-          }
-          on_press=>{ (store.invoke)("setSidebarWidth", json_obj_int("width", 240)) }
-          ref_view={fn(v) {
-            attach_ax_button(
-              v,
-              fn() { "Sidebar Width 240px" },
-              selected_fn=fn() {
-                let w = store.sidebar_width.get()
-                w > 225 && w < 265
-              },
-            )
-          }}
-        >
-          <ui::Text text="240px" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink} />
-        </ui::Row>
-        <ui::Row
-          height={30.0}
-          radius={8.0}
-          pad_x={10.0}
-          align={.Middle}
-          rigid
-          bg_by=>{
-            let s = lg::surface_in(root)
-            if store.sidebar_width.get() >= 265 { s.row_selected } else { 0x00000000L }
-          }
-          on_press=>{ (store.invoke)("setSidebarWidth", json_obj_int("width", 280)) }
-          ref_view={fn(v) {
-            attach_ax_button(
-              v,
-              fn() { "Sidebar Width 280px" },
-              selected_fn=fn() { store.sidebar_width.get() >= 265 },
-            )
-          }}
-        >
-          <ui::Text text="280px" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink} />
-        </ui::Row>
-      </ui::Row>
-      <ui::Row height={36.0} align={.Middle} rigid>
-        <ui::Text
-          text="Expand Sidebar on Hover"
-          size={13.0}
-          weight={500}
-          color_by=>{lg::surface_in(root).ink}
-        />
-        <ui::Row fill />
-        <ui::Row
-          height={30.0}
-          radius={8.0}
-          pad_x={12.0}
-          align={.Middle}
-          rigid
-          bg_by=>{lg::surface_in(root).row_selected}
-          on_press=>{
-            let next = !store.sidebar_expand_on_hover.get()
-            (store.invoke)("setSidebarExpandOnHover", json_obj_bool("enabled", next))
-          }
-          ref_view={fn(v) {
-            attach_ax_button(
-              v,
-              fn() {
-                if store.sidebar_expand_on_hover.get() {
-                  "Expand Sidebar on Hover: On"
-                } else {
-                  "Expand Sidebar on Hover: Off"
-                }
-              },
-              selected_fn=fn() { store.sidebar_expand_on_hover.get() },
-            )
-          }}
-        >
-          <ui::Text
-            text_by=>{if store.sidebar_expand_on_hover.get() { "On" } else { "Off" }}
-            size={12.0}
-            weight={600}
-            color_by=>{lg::surface_in(root).ink}
-          />
-        </ui::Row>
-      </ui::Row>
-    </ui::Col>
-
-    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
-
-    // Profiles management (Route D single-window switch + create)
-    <ui::Col gap={8.0} rigid>
-      <ui::Text
-        text="Profiles"
-        size={12.0}
-        weight={600}
-        color_by=>{lg::surface_in(root).ink_secondary}
-      />
-      <ui::Col
-        gap={4.0}
-        shown_by=>{store.profile_ids.get().length() > 0}
-        children={fn(prof_box : view::View) -> Unit {
-          prof_box.each(
-            fn() -> Array[String] { store.profile_ids.get() },
-            fn(pid : String) -> String { "prof-\{pid}" },
-            fn(slot : view::View, pid_sig : signals::Signal[String]) -> Unit {
-              let pid = pid_sig.get()
-              let pr_sig = store.profile_signal(pid)
-              <ui::Row
-                in={slot}
-                height={32.0}
-                align={.Middle}
-                gap={6.0}
-                rigid
-              >
-                <ui::Row
-                  fill
-                  height={32.0}
-                  radius={8.0}
-                  pad_x={10.0}
-                  align={.Middle}
-                  gap={8.0}
-                  bg_by=>{
-                    let s = lg::surface_in(root)
-                    if pr_sig.get().active { s.row_selected } else { 0x00000000L }
-                  }
-                  on_press=>{
-                    (store.invoke)("showProfileInWindow", json_obj_str("id", pr_sig.get().id))
-                  }
-                  ref_view={fn(v) {
-                    attach_ax_button(
-                      v,
-                      fn() { "Switch to Profile \{pr_sig.get().name}" },
-                      selected_fn=fn() { pr_sig.get().active },
-                    )
-                  }}
-                >
-                  <ui::Text
-                    text_by=>{pr_sig.get().name}
-                    size={13.0}
-                    weight={500}
-                    color_by=>{lg::surface_in(root).ink}
-                  />
-                  <ui::Row fill />
-                  <ui::Text
-                    text_by=>{if pr_sig.get().active { "Active" } else { "Switch" }}
-                    size={11.0}
-                    weight={500}
-                    color_by=>{lg::surface_in(root).ink_tertiary}
-                  />
-                </ui::Row>
-                <ui::Row
-                  height={28.0}
-                  radius={8.0}
-                  pad_x={10.0}
-                  align={.Middle}
-                  rigid
-                  shown_by=>{!store.is_off_the_record.get() && store.rename_profile_id.get() != pr_sig.get().id}
-                  bg_by=>{lg::surface_in(root).row_selected}
-                  on_press=>{
-                    let pr = pr_sig.get()
-                    store.confirm_delete_profile_id.set("")
-                    store.rename_profile_id.set(pr.id)
-                    store.rename_profile_field.set(pr.name)
-                    store.rename_profile_field.focus()
-                  }
-                  ref_view={fn(v) {
-                    attach_ax_button(v, fn() { "Rename Profile \{pr_sig.get().name}" })
-                  }}
-                >
-                  <ui::Text
-                    text="Rename"
-                    size={11.0}
-                    weight={600}
-                    color_by=>{lg::surface_in(root).ink_secondary}
-                  />
-                </ui::Row>
-                <ui::Row
-                  height={28.0}
-                  radius={8.0}
-                  pad_x={10.0}
-                  align={.Middle}
-                  rigid
-                  shown_by=>{!store.is_off_the_record.get() && store.profile_ids.get().length() > 1 && store.confirm_delete_profile_id.get() != pr_sig.get().id}
-                  bg_by=>{lg::surface_in(root).row_selected}
-                  on_press=>{
-                    store.rename_profile_id.set("")
-                    store.rename_profile_field.set("")
-                    store.confirm_delete_profile_id.set(pr_sig.get().id)
-                  }
-                  ref_view={fn(v) {
-                    attach_ax_button(v, fn() { "Delete Profile \{pr_sig.get().name}" })
-                  }}
-                >
-                  <ui::Text
-                    text="Delete"
-                    size={11.0}
-                    weight={600}
-                    color_by=>{lg::surface_in(root).ink_secondary}
-                  />
-                </ui::Row>
-              </ui::Row>
-            },
-          )
-        }}
-      />
-      <ui::Col
-        children={fn(rn_box : view::View) -> Unit {
-          rn_box.each(
-            fn() -> Array[String] {
-              let target = store.rename_profile_id.get()
-              let pids = store.profile_ids.get()
-              if target != "" && !store.is_off_the_record.get() && pids.contains(target) {
-                [target]
-              } else {
-                []
-              }
-            },
-            fn(k : String) -> String { "rename-prof-\{k}" },
-            fn(slot : view::View, rid_sig : signals::Signal[String]) -> Unit {
-              let rid = rid_sig.get()
-              let pr_sig = store.profile_signal(rid)
-              let submit_rename = fn(raw : String) -> Unit {
-                let name = trim_ws(raw)
-                if name != "" {
-                  (store.invoke)("renameProfile", json_obj_str2("id", pr_sig.get().id, "name", name))
-                } else {
-                  store.status_notice.set("Enter a valid profile name")
-                }
-              }
-              <ui::Row
-                in={slot}
-                height={64.0}
-                radius={8.0}
-                pad_x={10.0}
-                align={.Middle}
-                gap={8.0}
-                rigid
-                bg_by=>{lg::surface_in(root).row_selected}
-              >
-                <ui::Col fill height={64.0}>
-                  <lg::TextField
-                    field={store.rename_profile_field}
-                    placeholder="Profile name..."
-                    label="Rename Profile Input"
-                    on_submit={submit_rename}
-                  />
-                </ui::Col>
-                <ui::Row
-                  height={28.0}
-                  radius={6.0}
-                  pad_x={10.0}
-                  align={.Middle}
-                  rigid
-                  bg_by=>{lg::surface_in(root).canvas}
-                  on_press=>{
-                    store.rename_profile_id.set("")
-                    store.rename_profile_field.set("")
-                  }
-                  ref_view={fn(v) { attach_ax_button(v, fn() { "Cancel Rename Profile" }) }}
-                >
-                  <ui::Text text="Cancel" size={11.0} weight={600} color_by=>{lg::surface_in(root).ink_secondary} />
-                </ui::Row>
-                <ui::Row
-                  height={28.0}
-                  radius={6.0}
-                  pad_x={10.0}
-                  align={.Middle}
-                  rigid
-                  bg_by=>{lg::surface_in(root).accent}
-                  on_press=>{ submit_rename(store.rename_profile_field.text()) }
-                  ref_view={fn(v) {
-                    attach_ax_button(v, fn() { "Save Rename Profile \{pr_sig.get().name}" })
-                  }}
-                >
-                  <ui::Text text="Save" size={11.0} weight={600} color_by=>{lg::surface_in(root).canvas} />
-                </ui::Row>
-              </ui::Row>
-            },
-          )
-        }}
-      />
-      <ui::Col
-        children={fn(cf_box : view::View) -> Unit {
-          cf_box.each(
-            fn() -> Array[String] {
-              let target = store.confirm_delete_profile_id.get()
-              let pids = store.profile_ids.get()
-              if target != "" && !store.is_off_the_record.get() && pids.length() > 1 && pids.contains(target) {
-                [target]
-              } else {
-                []
-              }
-            },
-            fn(k : String) -> String { "confirm-del-\{k}" },
-            fn(slot : view::View, cid_sig : signals::Signal[String]) -> Unit {
-              let cid = cid_sig.get()
-              let pr_sig = store.profile_signal(cid)
-              <ui::Row
-                in={slot}
-                height={36.0}
-                radius={8.0}
-                pad_x={10.0}
-                align={.Middle}
-                gap={8.0}
-                rigid
-                bg_by=>{lg::surface_in(root).row_selected}
-              >
-                <ui::Text
-                  text_by=>{"Permanently delete \"\{pr_sig.get().name}\"?"}
-                  size={12.0}
-                  weight={600}
-                  color_by=>{lg::surface_in(root).ink}
-                />
-                <ui::Row fill />
-                <ui::Row
-                  height={26.0}
-                  radius={6.0}
-                  pad_x={10.0}
-                  align={.Middle}
-                  rigid
-                  bg_by=>{lg::surface_in(root).canvas}
-                  on_press=>{ store.confirm_delete_profile_id.set("") }
-                  ref_view={fn(v) { attach_ax_button(v, fn() { "Cancel Delete Profile" }) }}
-                >
-                  <ui::Text text="Cancel" size={11.0} weight={600} color_by=>{lg::surface_in(root).ink_secondary} />
-                </ui::Row>
-                <ui::Row
-                  height={26.0}
-                  radius={6.0}
-                  pad_x={10.0}
-                  align={.Middle}
-                  rigid
-                  bg_by=>{lg::surface_in(root).accent}
-                  on_press=>{
-                    let target_id = pr_sig.get().id
-                    store.confirm_delete_profile_id.set("")
-                    (store.invoke)("deleteProfile", json_obj_str("id", target_id))
-                  }
-                  ref_view={fn(v) {
-                    attach_ax_button(v, fn() { "Confirm Delete Profile \{pr_sig.get().name}" })
-                  }}
-                >
-                  <ui::Text text="Delete" size={11.0} weight={600} color_by=>{lg::surface_in(root).canvas} />
-                </ui::Row>
-              </ui::Row>
-            },
-          )
-        }}
-      />
-      <ui::Row height={64.0} align={.Middle} gap={8.0} rigid>
-        <ui::Col fill height={64.0}>
-          <lg::TextField
-            field={store.new_profile_field}
-            placeholder="New profile name..."
-            label="New Profile Name"
-            on_submit={fn(raw : String) -> Unit {
-              let name = trim_ws(raw)
-              if name != "" {
-                (store.invoke)("createProfile", json_obj_str("name", name))
-              }
-            }}
-          />
-        </ui::Col>
-        <ui::Row
-          height={32.0}
-          radius={8.0}
-          pad_x={12.0}
-          align={.Middle}
-          rigid
-          bg_by=>{lg::surface_in(root).row_selected}
-          on_press=>{
-            let name = trim_ws(store.new_profile_field.text())
-            if name != "" {
-              (store.invoke)("createProfile", json_obj_str("name", name))
-            }
-          }
-          ref_view={fn(v) { attach_ax_button(v, fn() { "Create Profile" }) }}
-        >
-          <ui::Text text="Create" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
-        </ui::Row>
-      </ui::Row>
-    </ui::Col>
-
-    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
-
-    // Spaces management (create from empty state, switch, delete)
-    <ui::Col gap={8.0} rigid>
-      <ui::Text
-        text="Spaces"
-        size={12.0}
-        weight={600}
-        color_by=>{lg::surface_in(root).ink_secondary}
-      />
-      <ui::Col
-        gap={4.0}
-        shown_by=>{store.space_ids.get().length() > 0}
-        children={fn(sp_box : view::View) -> Unit {
-          sp_box.each(
-            fn() -> Array[String] { store.space_ids.get() },
-            fn(sid : String) -> String { "set-sp-\{sid}" },
-            fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
-              let sid = sid_sig.get()
-              let sp_sig = store.space_signal(sid)
-              <ui::Row
-                in={slot}
-                height={34.0}
-                radius={8.0}
-                pad_x={10.0}
-                align={.Middle}
-                gap={8.0}
-                rigid
-                bg_by=>{
-                  let s = lg::surface_in(root)
-                  if store.active_space_id.get() == sid { s.row_selected } else { 0x00000000L }
-                }
-              >
-                <ui::Row
-                  fill
-                  align={.Middle}
-                  on_press=>{
-                    let sp = sp_sig.get()
-                    let target_pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
-                    (store.invoke)("showProfileInWindow", json_obj_space_switch(target_pid, sp.id))
-                  }
-                  ref_view={fn(v) {
-                    attach_ax_button(v, fn() { "Switch to Space \{sp_sig.get().name}" })
-                  }}
-                >
-                  <ui::Text
-                    text_by=>{sp_sig.get().name}
-                    size={13.0}
-                    weight={500}
-                    color_by=>{lg::surface_in(root).ink}
-                  />
-                </ui::Row>
-                <ui::Text
-                  text_by=>{sp_sig.get().profile_id}
-                  size={11.0}
-                  weight={400}
-                  color_by=>{lg::surface_in(root).ink_tertiary}
-                />
-                <ui::Row
-                  height={26.0}
-                  pad_x={8.0}
-                  align={.Middle}
-                  rigid
-                  shown_by=>{store.space_ids.get().length() > 1}
-                  on_press=>{
-                    (store.invoke)("deleteSpace", json_obj_str("id", sp_sig.get().id))
-                  }
-                  ref_view={fn(v) {
-                    attach_ax_button(v, fn() { "Delete Space \{sp_sig.get().name}" })
-                  }}
-                >
-                  <ui::Text text="Delete" size={11.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
-                </ui::Row>
-              </ui::Row>
-            },
-          )
-        }}
-      />
-      <ui::Row height={64.0} align={.Middle} gap={8.0} rigid>
-        <ui::Col fill height={64.0}>
-          <lg::TextField
-            field={store.new_space_field}
-            placeholder="New space name..."
-            label="New Space Name"
-            on_submit={fn(raw : String) -> Unit {
-              let name = trim_ws(raw)
-              if name != "" {
-                let pid = store.active_profile_id.get()
-                let payload = if pid != "" {
-                  json_obj_str2("name", name, "profileId", pid)
-                } else {
-                  json_obj_str("name", name)
-                }
-                (store.invoke)("createSpace", payload)
-              }
-            }}
-          />
-        </ui::Col>
-        <ui::Row
-          height={32.0}
-          radius={8.0}
-          pad_x={12.0}
-          align={.Middle}
-          rigid
-          bg_by=>{lg::surface_in(root).row_selected}
-          on_press=>{
-            let name = trim_ws(store.new_space_field.text())
-            if name != "" {
-              let pid = store.active_profile_id.get()
-              let payload = if pid != "" {
-                json_obj_str2("name", name, "profileId", pid)
-              } else {
-                json_obj_str("name", name)
-              }
-              (store.invoke)("createSpace", payload)
-            }
-          }
-          ref_view={fn(v) { attach_ax_button(v, fn() { "Create Space" }) }}
-        >
-          <ui::Text text="Add Space" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
-        </ui::Row>
-      </ui::Row>
-    </ui::Col>
-
-    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
-
-    // Active Profile status
-    <ui::Row height={28.0} align={.Middle} rigid>
-      <ui::Text
-        text_by=>{"Active Profile: \{store.active_profile_id.get()}"}
-        size={12.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink_secondary}
-      />
-      <ui::Row fill />
-      <ui::Text
-        text="Pion + Invar Native GPU"
-        size={11.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink_tertiary}
-      />
-    </ui::Row>
-  </ui::Col>
-}
-
-/// Builds the transparent native GPU overlay (Cmd+K Command Palette & Settings) inside `root`.
-pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
-  root.ground(fn() { 0x00000000L })
-  let ov_scroll = view::Scroll::new()
-
-  // Reset highlighted selection to mode default whenever query text changes.
-  let last_q = signals::ref_new("")
-  root.reacts(
-    fn() -> String { store.overlay_query_field.text() },
-    fn(q : String) -> Unit {
-      if q != last_q.v {
-        last_q.v = q
-        store.overlay_selected_index.set(
-          default_overlay_selected_index(store.overlay_intent.get(), store.overlay_scope.get()),
-        )
-        ov_scroll.put(0.0)
-      }
-    },
-  )
-
-  // Keep the keyboard-selected result row scrolled inside the visible card viewport
-  // (including short 400x320 windows).
-  root.reacts(
-    fn() -> (Int, Double) { (store.overlay_selected_index.get(), ui::window_size_now().1) },
-    fn(pair : (Int, Double)) -> Unit {
-      let idx = pair.0
-      if idx < 0 {
-        ov_scroll.put(0.0)
-        return
-      }
-      let win_h = pair.1
-      let card_h = if win_h - 56.0 > 520.0 {
-        520.0
-      } else if win_h - 56.0 < 160.0 {
-        160.0
-      } else {
-        win_h - 56.0
-      }
-      let vp_h = card_h - 36.0
-      // Palette header + TextField + separator = 119px; each row + gap = 38px.
-      let row_top = 119.0 + idx.to_double() * 38.0
-      let row_bottom = row_top + 34.0
-      let cur = ov_scroll.drawn_now()
-      if row_bottom > cur + vp_h {
-        ov_scroll.put(row_bottom - vp_h + 6.0)
-      } else if row_top < cur {
-        let target = row_top - 6.0
-        ov_scroll.put(if target > 0.0 { target } else { 0.0 })
-      }
-    },
-  )
-
-  let _ = root.on_key(fn(ev : view::Key) -> Bool {
-    if ev.code == ui::key_escape {
-      close_overlay(store)
-      return true
-    }
-    if store.overlay_intent.get() != "settings" {
-      if ev.code == ui::key_code_down {
-        let len = visible_palette_entries(store).length()
-        if len > 0 {
-          let cur = clamped_selected_index(store, len)
-          let next = if cur < 0 {
-            0
-          } else if cur + 1 < len {
-            cur + 1
-          } else {
-            0
-          }
-          store.overlay_selected_index.set(next)
-        }
-        return true
-      }
-      if ev.code == ui::key_code_up {
-        let len = visible_palette_entries(store).length()
-        if len > 0 {
-          let cur = clamped_selected_index(store, len)
-          let next = if cur <= 0 { len - 1 } else { cur - 1 }
-          store.overlay_selected_index.set(next)
-        }
-        return true
-      }
-    }
-    false
   })
 
-  // Dim scrim uses Invar RRGGBBAA format (`0x00000052L` = ~32% opaque black).
-  <ui::Col
-    in={root}
-    fill
-    align={.Middle}
-    pad_x={16.0}
-    pad_y={28.0}
-    bg={0x00000052L}
-    on_press=>{ close_overlay(store) }
-  >
-    <ui::Col
-      width_by=>{
-        let avail = ui::window_size_now().0 - 32.0
-        if avail > 560.0 {
-          Some(560.0)
-        } else if avail < 260.0 {
-          Some(260.0)
-        } else {
-          Some(avail)
-        }
-      }
-      max_height={520.0}
-      radius={16.0}
-      pad_x={6.0}
-      pad_y={18.0}
-      gap={10.0}
-      clip
-      bg_by=>{lg::surface_in(root).canvas}
-      on_press=>{ () }
-    >
-      <ui::Scroll
-        scroll={ov_scroll}
-        children={fn(sc : view::View) -> Unit {
-          <ui::Col in={sc} pad_x={12.0} gap={10.0}>
-            <ui::Col
-              children={fn(inner : view::View) -> Unit {
-                inner.each(
-                  fn() -> Array[String] {
-                    if store.overlay_intent.get() == "settings" { ["settings"] } else { ["palette"] }
-                  },
-                  fn(mode : String) -> String { mode },
-                  fn(slot : view::View, mode_sig : signals::Signal[String]) -> Unit {
-                    if mode_sig.get() == "settings" {
-                      build_settings_body(slot, root, store)
+  // 1. Appearance group (live light / dark / system override).
+  shell_ui::shell_settings_group(
+    parent,
+    "Appearance",
+    "Follows Chromium and system appearance when set to System.",
+    fn() { matches(ov_kw_appearance) },
+    fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(
+        g,
+        "appearance-filled",
+        "Theme",
+        fn(tr : view::View) -> Unit {
+          let _ = tr.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+            for pair in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+              let (key, title) = pair
+              let _ = headless::button(
+                row,
+                fn() { "Theme: " + title },
+                fn(_e) -> Unit {
+                  store.theme_override.set(key)
+                  let want = if key == "dark" {
+                    true
+                  } else if key == "light" {
+                    false
+                  } else {
+                    store.dark_mode.untracked()
+                  }
+                  if want != lg::is_dark() {
+                    lg::set_dark(Some(want))
+                  }
+                },
+                fn(b : view::View, btn : headless::Button) -> Unit {
+                  let active = fn() { store.theme_override.get() == key }
+                  let _ = b
+                  .height(view::Live::Is(Some(28.0)))
+                  .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+                  .radius(view::Live::Is(8.0))
+                  .center()
+                  .ground(view::Live::By(fn() {
+                    if active() {
+                      lg::surface().accent
+                    } else if btn.hovered() || btn.pressed() {
+                      lg::surface().row_hover
                     } else {
-                      build_palette_body(slot, root, store)
+                      lg::surface().card_secondary
+                    }
+                  }))
+                  let _ = <ui::Text
+                    in={b}
+                    size={12.0}
+                    weight={500}
+                    color_by=>{if active() { 0xFFFFFFFFL } else { lg::surface().ink }}
+                    text={title}
+                  />
+                },
+              )
+            }
+          })
+        },
+        group=0,
+      )
+    },
+  )
+
+  // 2. Chrome & Sidebar group.
+  shell_ui::shell_settings_group(
+    parent,
+    "Chrome & Sidebar",
+    "Configure Zan's top address bar and hover reveal.",
+    fn() { matches(ov_kw_chrome) },
+    fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(
+        g,
+        "layout-grid",
+        "Top Address Toolbar",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_toggle(
+            tr,
+            fn() { store.top_toolbar_visible.get() },
+            fn(next : Bool) -> Unit {
+              (store.invoke)("setTopToolbarVisible", json_obj_bool("visible", next))
+            },
+            fn() {
+              if store.top_toolbar_visible.get() {
+                "Top Address Toolbar: Shown"
+              } else {
+                "Top Address Toolbar: Hidden"
+              }
+            },
+          )
+        },
+        group=0,
+      )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        "sidebar-filled",
+        "Expand Sidebar on Hover",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_settings_toggle(
+            tr,
+            fn() { store.sidebar_expand_on_hover.get() },
+            fn(next : Bool) -> Unit {
+              (store.invoke)("setSidebarExpandOnHover", json_obj_bool("enabled", next))
+            },
+            fn() {
+              if store.sidebar_expand_on_hover.get() {
+                "Expand Sidebar on Hover: On"
+              } else {
+                "Expand Sidebar on Hover: Off"
+              }
+            },
+          )
+        },
+        group=0,
+      )
+    },
+  )
+
+  // 2. Profiles group (OTR/Guest windows show a read-only footnote and hide mutation controls).
+  shell_ui::shell_settings_group_dyn(
+    parent,
+    "Profiles",
+    fn() {
+      if store.is_off_the_record.get() {
+        "Profile switching, renaming, and deletion are unavailable in Guest or Incognito windows."
+      } else {
+        "Each Profile keeps isolated cookies, bookmarks, and Favorites while sharing one window."
+      }
+    },
+    fn() { matches(ov_kw_profiles) },
+    fn(g : view::View) -> Unit {
+      g.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(list : view::View) -> Unit {
+        let _ = list.gap(view::Live::Is(0.0))
+        list.each(
+          fn() { store.profile_ids.get() },
+          fn(pid : String) { pid },
+          fn(slot : view::View, pid_sig : signals::Signal[String]) -> Unit {
+            let pid_now = fn() { pid_sig.get() }
+            let pr_now = fn() { store.profile_signal(pid_now()).get() }
+            let is_active = fn() { pid_now() == store.active_profile_id.get() || pr_now().active }
+            let is_renaming = fn() { store.rename_profile_id.get() == pid_now() }
+            let is_confirming = fn() { store.confirm_delete_profile_id.get() == pid_now() }
+            let can_delete = fn() { store.profile_ids.get().length() > 1 }
+            let _ = slot.box(fn(row : view::View) -> Unit {
+              let _ = row
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Between))
+              .min_height(view::Live::Is(Some(44.0)))
+              .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+              .gap(view::Live::Is(8.0))
+
+              // Left side: name or inline flat rename field.
+              row.show(fn() { !is_renaming() }, at_once=true, fn(lbl_wrap : view::View) -> Unit {
+                let _ = lbl_wrap
+                .grow(view::Live::Is(1.0))
+                .basis(view::Live::Is(Some(0.0)))
+                .min_width(view::Live::Is(Some(0.0)))
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(8.0))
+                let _ = <ui::Text
+                  in={lbl_wrap}
+                  size={13.0}
+                  weight={500}
+                  color_by=>{lg::surface().ink}
+                  text_by=>{pr_now().name}
+                />.allow_ellipsis(view::Live::Is(true))
+                lbl_wrap.show(is_active, at_once=true, fn(badge : view::View) -> Unit {
+                  let _ = badge
+                  .padding(view::Live::Is((6.0, 2.0, 6.0, 2.0)))
+                  .radius(view::Live::Is(6.0))
+                  .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+                  let _ = <ui::Text in={badge} size={11.0} color_by=>{lg::surface().ink_secondary} text="Active" />
+                })
+              })
+              row.show(is_renaming, at_once=true, fn(ren_wrap : view::View) -> Unit {
+                let _ = ren_wrap
+                .grow(view::Live::Is(1.0))
+                .basis(view::Live::Is(Some(0.0)))
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(6.0))
+                ov_flat_settings_input(
+                  ren_wrap,
+                  store.rename_profile_field,
+                  "Profile name…",
+                  "Rename Profile",
+                  fn(v : String) -> Unit {
+                    let trimmed = v.trim()
+                    if trimmed == "" {
+                      store.status_notice.set("Enter a valid profile name")
+                    } else {
+                      (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
                     }
                   },
                 )
-              }}
-            />
-          </ui::Col>
-        }}
-      />
-    </ui::Col>
-  </ui::Col>
+                let _ = shell_ui::shell_primary_btn(
+                  ren_wrap,
+                  fn() { "Save Rename Profile " + pr_now().name },
+                  fn() {
+                    let trimmed = store.rename_profile_field.text().trim()
+                    if trimmed == "" {
+                      store.status_notice.set("Enter a valid profile name")
+                    } else {
+                      (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
+                    }
+                  },
+                  text_by=fn() { "Save" },
+                )
+                let _ = shell_ui::shell_text_btn(
+                  ren_wrap,
+                  fn() { "Cancel Rename Profile" },
+                  fn() {
+                    store.rename_profile_id.set("")
+                    store.rename_profile_field.set("")
+                  },
+                  text_by=fn() { "Cancel" },
+                )
+              })
+
+              // Right side: Switch / Rename / 2-step Delete.
+              row.show(fn() { !is_renaming() }, at_once=true, fn(acts : view::View) -> Unit {
+                let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+                acts.show(fn() { !is_active() && !is_confirming() }, at_once=true, fn(sw : view::View) -> Unit {
+                  let _ = shell_ui::shell_text_btn(
+                    sw,
+                    fn() { "Switch to Profile " + pr_now().name },
+                    fn() {
+                      (store.invoke)("showProfileInWindow", json_obj_str("id", pid_sig.untracked()))
+                    },
+                    text_by=fn() { "Switch" },
+                  )
+                })
+                acts.show(fn() { !is_confirming() }, at_once=true, fn(rn : view::View) -> Unit {
+                  let _ = shell_ui::shell_text_btn(
+                    rn,
+                    fn() { "Rename Profile " + pr_now().name },
+                    fn() {
+                      let cur = store.profile_signal(pid_sig.untracked()).untracked()
+                      store.confirm_delete_profile_id.set("")
+                      store.rename_profile_id.set(cur.id)
+                      store.rename_profile_field.set(cur.name)
+                      store.rename_profile_field.focus()
+                    },
+                    text_by=fn() { "Rename" },
+                  )
+                })
+                acts.show(fn() { can_delete() && !is_confirming() }, at_once=true, fn(dl : view::View) -> Unit {
+                  let _ = shell_ui::shell_text_btn(
+                    dl,
+                    fn() { "Delete Profile " + pr_now().name },
+                    fn() {
+                      store.rename_profile_id.set("")
+                      store.confirm_delete_profile_id.set(pid_sig.untracked())
+                    },
+                    text_by=fn() { "Delete" },
+                  )
+                })
+                acts.show(is_confirming, at_once=true, fn(cf : view::View) -> Unit {
+                  let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                  let _ = shell_ui::shell_primary_btn(
+                    cf,
+                    fn() { "Confirm Delete Profile " + pr_now().name },
+                    fn() {
+                      let target = pid_sig.untracked()
+                      store.confirm_delete_profile_id.set("")
+                      (store.invoke)("deleteProfile", json_obj_str("id", target))
+                    },
+                    text_by=fn() { "Confirm Delete" },
+                  )
+                  let _ = shell_ui::shell_text_btn(
+                    cf,
+                    fn() { "Cancel Delete Profile" },
+                    fn() { store.confirm_delete_profile_id.set("") },
+                    text_by=fn() { "Cancel" },
+                  )
+                })
+              })
+            })
+            shell_ui::shell_settings_rule(slot)
+          },
+          at_once=true,
+        )
+        // Add Profile row (flat input + primary button).
+        let _ = list.box(fn(add_row : view::View) -> Unit {
+          let _ = add_row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+          .gap(view::Live::Is(8.0))
+          ov_flat_settings_input(
+            add_row,
+            store.new_profile_field,
+            "New profile name…",
+            "New Profile Name",
+            fn(v : String) -> Unit {
+              let trimmed = v.trim()
+              if trimmed != "" {
+                (store.invoke)("createProfile", json_obj_str("name", trimmed))
+              }
+            },
+          )
+          let _ = shell_ui::shell_primary_btn(
+            add_row,
+            fn() { "Add Profile" },
+            fn() {
+              let trimmed = store.new_profile_field.text().trim()
+              if trimmed != "" {
+                (store.invoke)("createProfile", json_obj_str("name", trimmed))
+              }
+            },
+          )
+        })
+      })
+    },
+  )
+
+  // 3. Spaces group.
+  shell_ui::shell_settings_group(
+    parent,
+    "Spaces",
+    "Organize pinned tabs and folders into separate workspaces.",
+    fn() { matches(ov_kw_spaces) },
+    fn(g : view::View) -> Unit {
+      g.each(
+        fn() { store.space_ids.get() },
+        fn(sid : String) { sid },
+        fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
+          let sid_now = fn() { sid_sig.get() }
+          let sp_now = fn() { store.space_signal(sid_now()).get() }
+          let can_delete = fn() { store.space_ids.get().length() > 1 }
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Between))
+            .min_height(view::Live::Is(Some(42.0)))
+            .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+            .gap(view::Live::Is(8.0))
+            let _ = row.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = <ui::Text
+                in={lbl}
+                size={13.0}
+                weight={500}
+                color_by=>{lg::surface().ink}
+                text_by=>{sp_now().name}
+              />.allow_ellipsis(view::Live::Is(true))
+            })
+            let _ = row.box(fn(acts : view::View) -> Unit {
+              let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+              let _ = shell_ui::shell_text_btn(
+                acts,
+                fn() { "Switch to Space " + sp_now().name },
+                fn() {
+                  let sp = store.space_signal(sid_sig.untracked()).untracked()
+                  let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+                  (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sp.id))
+                },
+                text_by=fn() { "Switch" },
+              )
+              acts.show(can_delete, at_once=true, fn(dl : view::View) -> Unit {
+                let _ = shell_ui::shell_text_btn(
+                  dl,
+                  fn() { "Delete Space " + sp_now().name },
+                  fn() { (store.invoke)("deleteSpace", json_obj_str("id", sid_sig.untracked())) },
+                  text_by=fn() { "Delete" },
+                )
+              })
+            })
+          })
+          shell_ui::shell_settings_rule(slot)
+        },
+        at_once=true,
+      )
+      let _ = g.box(fn(add_row : view::View) -> Unit {
+        let _ = add_row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        .gap(view::Live::Is(8.0))
+        ov_flat_settings_input(
+          add_row,
+          store.new_space_field,
+          "New space name…",
+          "New Space Name",
+          fn(v : String) -> Unit {
+            let trimmed = v.trim()
+            if trimmed != "" {
+              let pid = store.active_profile_id.untracked()
+              let eff_pid = if pid != "" { pid } else { "Default" }
+              (store.invoke)("createSpace", json_obj_str2("name", trimmed, "profileId", eff_pid))
+            }
+          },
+        )
+        let _ = shell_ui::shell_primary_btn(
+          add_row,
+          fn() { "Create Space" },
+          fn() {
+            let trimmed = store.new_space_field.text().trim()
+            if trimmed != "" {
+              let pid = store.active_profile_id.untracked()
+              let eff_pid = if pid != "" { pid } else { "Default" }
+              (store.invoke)("createSpace", json_obj_str2("name", trimmed, "profileId", eff_pid))
+            }
+          },
+          text_by=fn() { "Add Space" },
+        )
+      })
+    },
+  )
+
+  // 4. Folders group (live Create / Add Active Tab / Delete CRUD).
+  shell_ui::shell_settings_group(
+    parent,
+    "Folders",
+    "Group pinned tabs in the active Space.",
+    fn() { !store.is_off_the_record.get() && matches(ov_kw_folders) },
+    fn(g : view::View) -> Unit {
+      g.each(
+        fn() { store.folder_ids.get() },
+        fn(fid : String) { fid },
+        fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
+          let fid_now = fn() { fid_sig.get() }
+          let fl_now = fn() { store.folder_signal(fid_now()).get() }
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Between))
+            .min_height(view::Live::Is(Some(42.0)))
+            .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+            .gap(view::Live::Is(8.0))
+            let _ = row.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = <ui::Text
+                in={lbl}
+                size={13.0}
+                weight={500}
+                color_by=>{lg::surface().ink}
+                text_by=>{fl_now().name}
+              />.allow_ellipsis(view::Live::Is(true))
+            })
+            let _ = row.box(fn(acts : view::View) -> Unit {
+              let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+              let _ = shell_ui::shell_text_btn(
+                acts,
+                fn() { "Add Active Tab to Folder " + fl_now().name },
+                fn() {
+                  let tid = store.active_tab_id.untracked()
+                  if tid >= 0 {
+                    let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+                    (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid_sig.untracked(), eff_sp))
+                  }
+                },
+                text_by=fn() { "Add Active Tab" },
+              )
+              let _ = shell_ui::shell_text_btn(
+                acts,
+                fn() { "Delete Folder " + fl_now().name },
+                fn() { (store.invoke)("deleteFolder", json_obj_str("id", fid_sig.untracked())) },
+                text_by=fn() { "Delete" },
+              )
+            })
+          })
+          shell_ui::shell_settings_rule(slot)
+        },
+        at_once=true,
+      )
+      let _ = g.box(fn(add_row : view::View) -> Unit {
+        let _ = add_row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        .gap(view::Live::Is(8.0))
+        ov_flat_settings_input(
+          add_row,
+          store.new_folder_field,
+          "New folder name…",
+          "New Folder Name",
+          fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
+        )
+        let _ = shell_ui::shell_primary_btn(
+          add_row,
+          fn() { "Create Folder" },
+          fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
+          text_by=fn() { "Add Folder" },
+        )
+      })
+    },
+  )
+
+  // 5. Favorites group (live Remove / Add Current Tab).
+  shell_ui::shell_settings_group(
+    parent,
+    "Favorites",
+    "Pinned quick-access tiles at the top of the sidebar (up to 8 per Profile).",
+    fn() { !store.is_off_the_record.get() && matches(ov_kw_favorites) },
+    fn(g : view::View) -> Unit {
+      g.each(
+        fn() { store.favorite_ids.get() },
+        fn(fid : String) { fid },
+        fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
+          let fid_now = fn() { fid_sig.get() }
+          let fav_now = fn() { store.favorite_signal(fid_now()).get() }
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Between))
+            .min_height(view::Live::Is(Some(42.0)))
+            .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+            .gap(view::Live::Is(8.0))
+            let _ = row.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = <ui::Text
+                in={lbl}
+                size={13.0}
+                weight={500}
+                color_by=>{lg::surface().ink}
+                text_by=>{fav_now().title}
+              />.allow_ellipsis(view::Live::Is(true))
+            })
+            let _ = shell_ui::shell_text_btn(
+              row,
+              fn() { "Remove Favorite " + fav_now().title },
+              fn() { (store.invoke)("removeFavorite", json_obj_str("id", fid_sig.untracked())) },
+              text_by=fn() { "Remove" },
+            )
+          })
+          shell_ui::shell_settings_rule(slot)
+        },
+        at_once=true,
+      )
+      let _ = g.box(fn(add_row : view::View) -> Unit {
+        let _ = add_row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::End))
+        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        let _ = shell_ui::shell_text_btn(
+          add_row,
+          fn() { "Favorite Current Tab" },
+          fn() { (store.invoke)("addFavorite", "{}") },
+          text_by=fn() { "Favorite Current Tab" },
+        )
+      })
+    },
+  )
+
+  // 6. Chromium engine settings (Privacy, Search, Downloads, Passwords, Extensions).
+  shell_ui::shell_settings_group(
+    parent,
+    "Chromium Engine",
+    "Privacy, cookies, default search engine, downloads, passwords, and extensions are managed in Chromium Settings.",
+    fn() { matches(ov_kw_chromium) },
+    fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_press_row(
+        g,
+        "Open Chromium Settings",
+        "shield-filled",
+        "Open Chromium Settings…",
+        fn() { "chrome://settings" },
+        fn() {
+          (store.invoke)("executeCommand", json_obj_str("command", "openSettings"))
+          ov_close(store)
+        },
+        group=2,
+      )
+    },
+  )
+}
+
+/// Mounts Zan's transparent overlay surface directly via vendored `shell_ui`
+/// Omnibox Palette, Command Bar, Tab Search, and Tahoe Settings panel.
+pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
+  let _ = root.fill().ground(view::Live::Is(0L))
+
+  // Follow Chromium host dark mode and explicit Settings theme override.
+  root.reacts(
+    fn() { (store.theme_override.get(), store.dark_mode.get()) },
+    fn(pair : (String, Bool)) -> Unit {
+      let (ov, host_dark) = pair
+      let want = if ov == "dark" { true } else if ov == "light" { false } else { host_dark }
+      if want != lg::is_dark() {
+        lg::set_dark(Some(want))
+      }
+    },
+    at_start=true,
+  )
+
+  // Register Farview's `CommandBarField` key bindings so Up/Down/Escape work in Command Bar.
+  let _ = root.keymap(view::Live::Is(view::Keymap::new([
+    view::Binding::{
+      keys: [view::Stroke::{ code: ui::key_code_down, mods: 0 }],
+      action: "commandbar.down",
+      when: view::KeyWhen::In("CommandBarField"),
+    },
+    view::Binding::{
+      keys: [view::Stroke::{ code: ui::key_code_up, mods: 0 }],
+      action: "commandbar.up",
+      when: view::KeyWhen::In("CommandBarField"),
+    },
+    view::Binding::{
+      keys: [view::Stroke::{ code: proto::KEY_ESCAPE, mods: 0 }],
+      action: "commandbar.escape",
+      when: view::KeyWhen::In("CommandBarField"),
+    },
+  ])))
+
+  let exclusive_fn = fn() -> shell_ui::ExclusiveState {
+    if ov_is_omnibox(store) {
+      shell_ui::ExclusiveState::empty().open(shell_ui::ExclusiveKind::OmniboxSuggest, tag="shell_omnibox")
+    } else if ov_is_command_bar(store) {
+      shell_ui::ExclusiveState::empty().open(shell_ui::ExclusiveKind::CommandBar, tag="command_bar")
+    } else if ov_is_tab_search(store) {
+      shell_ui::ExclusiveState::empty().open(shell_ui::ExclusiveKind::TabSearch, tag="tab_search")
+    } else {
+      shell_ui::ExclusiveState::empty()
+    }
+  }
+
+  // Isolated per-overlay derived signals so a `store.snapshot` write only
+  // updates the currently active overlay instead of fanning out to all 4 overlays.
+  let empty_cb : Array[proto::CommandBarItem] = []
+  let cb_items_sig = signals::signal_by(
+    empty_cb,
+    same=fn(_a : Array[proto::CommandBarItem], _b : Array[proto::CommandBarItem]) -> Bool { false },
+  )
+  let ts_res_sig = signals::signal_by(
+    proto::TabSearchResult::empty(),
+    same=fn(_a : proto::TabSearchResult, _b : proto::TabSearchResult) -> Bool { false },
+  )
+  let omni_sig = signals::signal_by(
+    proto::OmniSuggestState::empty(),
+    same=fn(_a : proto::OmniSuggestState, _b : proto::OmniSuggestState) -> Bool { false },
+  )
+  root.reacts(
+    fn() {
+      let open = store.overlay_open.get()
+      let intent = store.overlay_intent.get()
+      let sc = store.overlay_scope.get()
+      let q_active = if sc == "tabs" && intent != "settings" {
+        store.tab_search_field.text()
+      } else if intent == "command" && sc != "tabs" {
+        store.command_bar_field.text()
+      } else {
+        store.overlay_query_field.text()
+      }
+      let sel = if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
+        store.overlay_selected_index.get()
+      } else {
+        0
+      }
+      let rev = store.snapshot_rev.get()
+      (open, intent, sc, q_active, sel, rev)
+    },
+    fn(state : (Bool, String, String, String, Int, Int)) -> Unit {
+      let (open, intent, sc, _q, _sel, _rev) = state
+      if !open {
+        return
+      }
+      signals::untracked(fn() -> Unit {
+        if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
+          omni_sig.set(ov_build_omnibox_suggest(store))
+        } else if intent == "command" && sc != "tabs" {
+          cb_items_sig.set(ov_build_command_bar_items(store))
+        } else if sc == "tabs" && intent != "settings" {
+          ts_res_sig.set(ov_build_tab_search_results(store))
+        }
+      })
+    },
+    at_start=true,
+  )
+
+  let model = zan_store_to_shell_model(
+    store,
+    fn() { ov_is_omnibox(store) },
+    exclusive_fn,
+    store.overlay_query_field,
+    fn() { omni_sig.get() },
+  )
+
+  let col_left = fn() -> Double {
+    let w = root.window_w()
+    let sw = store.sidebar_width.get().to_double()
+    if w > sw + 540.0 { sw } else { 0.0 }
+  }
+  let col_w = fn() -> Double {
+    let w = root.window_w()
+    let eff_w = if w > 0.0 { w } else { 960.0 }
+    let left = col_left()
+    if eff_w > left + 160.0 { eff_w - left } else { eff_w }
+  }
+
+  // 1. Farview Omnibox Palette (Cmd+L / Cmd+T / Address Bar click).
+  let omni_wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let omni_panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  shell_ui::build_omnibox_palette(
+    root,
+    model,
+    fn(intent : shell_ui::ShellIntent) -> Unit {
+      match intent {
+        shell_ui::ShellIntent::OmniboxEdit(_q) =>
+          store.overlay_selected_index.set(-1)
+        shell_ui::ShellIntent::OmniboxSubmit(q) =>
+          ov_submit_omnibox(store, q)
+        shell_ui::ShellIntent::OmniboxMoveSelection(delta) =>
+          ov_step_omnibox(store, delta)
+        shell_ui::ShellIntent::OmniboxSelectIndex(idx) =>
+          ov_commit_omnibox_item(store, idx)
+        shell_ui::ShellIntent::OmniboxHoverIndex(idx) =>
+          store.overlay_selected_index.set(idx)
+        shell_ui::ShellIntent::OmniboxEscape
+        | shell_ui::ShellIntent::OmniboxBlur
+        | shell_ui::ShellIntent::OmniboxClose =>
+          ov_close(store)
+        _ => ()
+      }
+    },
+    omni_wrap_ref,
+    omni_panel_ref,
+    col_left,
+    col_w,
+    fn() { () },
+    None,
+  )
+
+  // 2. Farview Command Bar (Cmd+K, scope="all").
+  shell_ui::build_command_bar_overlay(
+    root,
+    model,
+    shell_ui::CommandBarProps::{
+      field: store.command_bar_field,
+      items: fn() { cb_items_sig.get() },
+      selected: fn() { store.overlay_selected_index.get() },
+      on_query_change: fn(_q : String) -> Unit {
+        store.overlay_selected_index.set(0)
+      },
+      on_step: fn(delta : Int) -> Bool {
+        let items = ov_build_command_bar_items(store)
+        let n = items.length()
+        if n <= 0 {
+          return false
+        }
+        let cur = store.overlay_selected_index.untracked()
+        let base = if cur < 0 || cur >= n { 0 } else { cur }
+        let next = (base + delta) % n
+        store.overlay_selected_index.set(if next < 0 { next + n } else { next })
+        true
+      },
+      on_submit: fn(raw_q : String) -> Unit {
+        let items = ov_build_command_bar_items(store)
+        let sel = store.overlay_selected_index.untracked()
+        if sel >= 0 && sel < items.length() {
+          ov_execute_command_bar_item(store, items[sel])
+        } else {
+          let trimmed = raw_q.trim()
+          if trimmed != "" {
+            store.submit_url_text(trimmed)
+          }
+          ov_close(store)
+        }
+      },
+      on_execute: fn(item : proto::CommandBarItem) -> Unit {
+        ov_execute_command_bar_item(store, item)
+      },
+      on_close: fn() -> Unit { ov_close(store) },
+      on_row_view: None,
+      on_clear_rows: None,
+    },
+    column=(col_left, col_w),
+  )
+
+  // 3. Farview Tab Search (Cmd+Shift+A, scope="tabs").
+  shell_ui::build_tab_search_overlay(
+    root,
+    model,
+    shell_ui::TabSearchProps::{
+      field: store.tab_search_field,
+      results: fn() { ts_res_sig.get() },
+      selected: fn() { store.overlay_selected_index.get() },
+      on_query_change: fn(_q : String) -> Unit {
+        store.overlay_selected_index.set(0)
+      },
+      on_submit: fn() -> Unit {
+        let res = ov_build_tab_search_results(store)
+        let sel = store.overlay_selected_index.untracked()
+        match res.item_at(sel) {
+          Some(it) => ov_activate_tab_search_item(store, it)
+          None => ()
+        }
+      },
+      on_activate: fn(it : proto::TabSearchItem) -> Unit {
+        ov_activate_tab_search_item(store, it)
+      },
+      on_close_tab: fn(id_str : String) -> Unit {
+        match zan_parse_int_opt(id_str) {
+          Some(tid) => (store.invoke)("closeTab", json_obj_int("id", tid))
+          None => ()
+        }
+      },
+      on_close: fn() -> Unit { ov_close(store) },
+    },
+    column=(col_left, col_w),
+    on_step=Some(fn(delta : Int) -> Bool {
+      let total = signals::untracked(fn() { ov_build_tab_search_results(store).total_count() })
+      if total <= 0 {
+        return false
+      }
+      let next = proto::tab_search_step_selection(store.overlay_selected_index.untracked(), delta, total)
+      store.overlay_selected_index.set(next)
+      true
+    }),
+  )
+
+  // 4. Zan Tahoe Settings panel (`intent == "settings"`).
+  let settings_tab = signals::signal(shell_ui::SETTINGS_TAB_GENERAL)
+  let settings_filter = ui::Field::new()
+  shell_ui::build_settings_panel(
+    root,
+    shell_ui::SettingsPanelProps::{
+      open: fn() { ov_is_settings(store) },
+      dark: fn() { lg::is_dark() },
+      active_tab: settings_tab,
+      filter_field: Some(settings_filter),
+      on_close: fn() -> Unit { ov_close(store) },
+    },
+    extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
+    general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
+  )
+
+  // Re-focus and select-all whenever a palette opens or receives a fresh overlay `seq`
+  // (placed AFTER all overlay builders so `ui::field` nodes are already mounted).
+  root.reacts(
+    fn() { (store.overlay_open.get(), store.overlay_seq.get()) },
+    fn(pair : (Bool, Int)) -> Unit {
+      let (open, _seq) = pair
+      if open && store.overlay_intent.untracked() != "settings" {
+        signals::untracked(fn() -> Unit {
+          let f = store.active_overlay_field()
+          f.focus()
+          let cur = f.text()
+          if cur.length() > 0 {
+            f.set_selection(0, cur.length())
+          }
+        })
+      }
+    },
+    at_start=true,
+  )
 }

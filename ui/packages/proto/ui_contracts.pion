@@ -1,0 +1,343 @@
+///| Lean pure-data UI contracts shared between `shell_ui` and `zan_shell` (MIT, adapted from Farview proto).
+
+pub let COMMAND_BAR_MAX_ITEMS : Int = 7
+pub let TAB_SEARCH_MAX_OPEN : Int = 8
+pub let TAB_SEARCH_MAX_CLOSED : Int = 4
+
+pub let SETTINGS_SIDEBAR_W_MIN : Double = 180.0
+pub let SETTINGS_SIDEBAR_W_MAX : Double = 480.0
+
+pub let SPLIT_RATIO_MIN : Double = 0.25
+pub let SPLIT_RATIO_MAX : Double = 0.75
+pub let SPLIT_RATIO_DEFAULT : Double = 0.5
+pub let SPLIT_DIVIDER_WIDTH : Double = 6.0
+
+pub let TAB_DROP_TODAY : String = "today"
+pub let TAB_DROP_PINNED : String = "pinned"
+pub let TAB_DROP_FAVORITES : String = "favorites"
+pub let TAB_DROP_FOLDER : String = "folder:"
+
+pub let KEY_UP : Int = 5
+pub let KEY_DOWN : Int = 6
+pub let KEY_ESCAPE : Int = 17
+
+pub fn keys_are_macos(keys_system : Int) -> Bool {
+  keys_system == 0
+}
+
+pub fn shortcut_mod_label(is_macos : Bool, key : String) -> String {
+  if is_macos { "⌘" + key } else { "Ctrl+" + key }
+}
+
+pub fn shortcut_shift_mod_label(is_macos : Bool, key : String) -> String {
+  if is_macos { "⇧⌘" + key } else { "Ctrl+Shift+" + key }
+}
+
+pub fn shortcut_alt_mod_label(is_macos : Bool, key : String) -> String {
+  if is_macos { "⌥⌘" + key } else { "Ctrl+Alt+" + key }
+}
+
+pub fn omni_ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let out = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int() & 0xFF
+    out[i] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[i] }
+    i = i + 1
+  }
+  out.to_string()
+}
+
+pub fn normalize_space_accent(raw : String) -> String {
+  let s = raw.trim()
+  let start = if s.starts_with("#") { 1 } else { 0 }
+  if s.length() - start != 6 {
+    return "#2563EB"
+  }
+  let out = Bytes::new(7)
+  out[0] = 0x23.to_byte()
+  let mut i = 0
+  while i < 6 {
+    let c = s.code_unit_at(start + i).to_int()
+    if c >= 0x30 && c <= 0x39 {
+      out[1 + i] = c.to_byte()
+    } else if c >= 0x41 && c <= 0x46 {
+      out[1 + i] = c.to_byte()
+    } else if c >= 0x61 && c <= 0x66 {
+      out[1 + i] = (c - 32).to_byte()
+    } else {
+      return "#2563EB"
+    }
+    i = i + 1
+  }
+  out.to_string()
+}
+
+fn ws_hex_nibble(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else {
+    -1
+  }
+}
+
+pub fn workspace_accent_color(accent : String) -> Int64 {
+  let s = accent.trim()
+  let start = if s.starts_with("#") { 1 } else { 0 }
+  if s.length() - start != 6 {
+    return 0x2563EBFFL
+  }
+  let mut rgb = 0L
+  let mut i = 0
+  while i < 6 {
+    let nib = ws_hex_nibble(s.code_unit_at(start + i).to_int())
+    if nib < 0 {
+      return 0x2563EBFFL
+    }
+    rgb = (rgb << 4) | nib.to_int64()
+    i = i + 1
+  }
+  (rgb << 8) | 0xFFL
+}
+
+// --- Command Bar ---
+
+#derive(Eq)
+pub enum CommandKind {
+  SwitchTab
+  SwitchSpace
+  NewSpace
+  Action
+  NavigateUrl
+  SearchWeb
+}
+
+#derive(Eq)
+pub struct CommandBarItem {
+  pub kind : CommandKind
+  pub id : String
+  pub title : String
+  pub subtitle : String
+  pub badge : String
+  pub shortcut : String
+  pub monogram : String
+  pub accent : Int64
+  pub is_tab : Bool
+  pub is_space : Bool
+}
+
+// --- Omnibox Suggestions ---
+
+pub enum OmniSuggestCategory {
+  Calc
+  SiteSearch
+  SwitchTab
+  Bookmark
+  History
+  DirectUrl
+  Search
+  SearchSuggest
+  Action
+}
+
+pub struct OmniSuggestItem {
+  pub category : OmniSuggestCategory
+  pub title : String
+  pub url : String
+  pub subtitle : String
+  pub badge_label : String
+  pub section_title : String
+  pub tab_id : String
+  pub visits : Int
+  pub score : Double
+}
+
+pub struct OmniSuggestState {
+  pub open : Bool
+  pub query : String
+  pub items : Array[OmniSuggestItem]
+  pub selected : Int
+  pub touched : Bool
+}
+
+pub fn OmniSuggestState::empty() -> OmniSuggestState {
+  OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false }
+}
+
+pub fn omni_suggest_category_badge(cat : OmniSuggestCategory) -> String {
+  match cat {
+    OmniSuggestCategory::Calc => "Copy result"
+    OmniSuggestCategory::SiteSearch => "Site search"
+    OmniSuggestCategory::SwitchTab => "Switch to tab"
+    OmniSuggestCategory::Bookmark => "Bookmark"
+    OmniSuggestCategory::History => "History"
+    OmniSuggestCategory::DirectUrl => "Open URL"
+    OmniSuggestCategory::Search => "Search"
+    OmniSuggestCategory::SearchSuggest => "Search"
+    OmniSuggestCategory::Action => "Run"
+  }
+}
+
+pub fn omni_suggest_category_section(cat : OmniSuggestCategory) -> String {
+  match cat {
+    OmniSuggestCategory::Calc => "Instant answer"
+    OmniSuggestCategory::SiteSearch => "Site search"
+    OmniSuggestCategory::SwitchTab => "Open tabs"
+    OmniSuggestCategory::Bookmark => "Bookmarks"
+    OmniSuggestCategory::History => "History"
+    OmniSuggestCategory::DirectUrl => "Go to site"
+    OmniSuggestCategory::Search => "Web search"
+    OmniSuggestCategory::SearchSuggest => "Web search"
+    OmniSuggestCategory::Action => "Commands"
+  }
+}
+
+pub fn omni_suggest_section_header(items : Array[OmniSuggestItem], idx : Int) -> Option[String] {
+  if idx < 0 || idx >= items.length() {
+    return None
+  }
+  if idx == 0 || items[idx].section_title != items[idx - 1].section_title {
+    Some(items[idx].section_title)
+  } else {
+    None
+  }
+}
+
+pub fn omni_suggest_utf8_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let out = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    if c0 >= 0x41 && c0 <= 0x5A {
+      out[i] = (c0 + 32).to_byte()
+      i = i + 1
+    } else if c0 == 0xC3 && i + 1 < n {
+      let c1 = b[i + 1].to_int() & 0xFF
+      if (c1 >= 0x80 && c1 <= 0x96) || (c1 >= 0x98 && c1 <= 0x9E) {
+        out[i] = 0xC3.to_byte()
+        out[i + 1] = (c1 + 0x20).to_byte()
+        i = i + 2
+      } else {
+        out[i] = b[i]
+        out[i + 1] = b[i + 1]
+        i = i + 2
+      }
+    } else {
+      out[i] = b[i]
+      i = i + 1
+    }
+  }
+  out.to_string()
+}
+
+pub fn omnibox_safe_display_url(raw_url : String) -> String {
+  raw_url
+}
+
+pub fn omnibox_display_host(raw_url : String) -> String {
+  let mut s = raw_url.trim()
+  let lower = omni_ascii_lower(s)
+  if lower.starts_with("https://") {
+    s = s.slice(8, s.length())
+  } else if lower.starts_with("http://") {
+    s = s.slice(7, s.length())
+  }
+  let l2 = omni_ascii_lower(s)
+  if l2.starts_with("www.") && s.length() > 4 {
+    s = s.slice(4, s.length())
+  }
+  while s.length() > 1 && s.ends_with("/") {
+    s = s.slice(0, s.length() - 1)
+  }
+  s
+}
+
+pub fn split_pane_display_host(url : String) -> String {
+  let raw = omnibox_display_host(url)
+  if raw == "" {
+    let t = url.trim()
+    return if t != "" { t } else { "about:blank" }
+  }
+  let mut cut = raw.length()
+  let mut i = 0
+  while i < raw.length() {
+    let c = raw.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      cut = i
+      break
+    }
+    i = i + 1
+  }
+  if cut > 0 { raw.slice(0, cut) } else { raw }
+}
+
+// --- Tab Search ---
+
+#derive(Eq)
+pub struct TabSearchItem {
+  pub is_open : Bool
+  pub id : String
+  pub closed_index : Int
+  pub title : String
+  pub url : String
+  pub display_host : String
+  pub space_id : String
+  pub space_name : String
+  pub space_accent : String
+  pub space_accent_rgba : Int64
+  pub is_active : Bool
+  pub is_pinned : Bool
+  pub is_favorite : Bool
+  pub is_playing_audio : Bool
+  pub last_active_secs : Int64
+  pub closed_secs : Int64
+  pub score : Int
+}
+
+pub struct TabSearchResult {
+  pub open_items : Array[TabSearchItem]
+  pub closed_items : Array[TabSearchItem]
+  pub total_open : Int
+  pub total_closed : Int
+}
+
+pub fn TabSearchResult::empty() -> TabSearchResult {
+  TabSearchResult::{ open_items: [], closed_items: [], total_open: 0, total_closed: 0 }
+}
+
+pub fn TabSearchResult::total_count(self : TabSearchResult) -> Int {
+  self.open_items.length() + self.closed_items.length()
+}
+
+pub fn TabSearchResult::item_at(self : TabSearchResult, idx : Int) -> Option[TabSearchItem] {
+  if idx < 0 {
+    return None
+  }
+  let n_open = self.open_items.length()
+  if idx < n_open {
+    return Some(self.open_items[idx])
+  }
+  let c_idx = idx - n_open
+  if c_idx < self.closed_items.length() {
+    return Some(self.closed_items[c_idx])
+  }
+  None
+}
+
+pub fn tab_search_step_selection(current : Int, delta : Int, total : Int) -> Int {
+  if total <= 0 {
+    return 0
+  }
+  let base = if current < 0 || current >= total { 0 } else { current }
+  let next = (base + delta) % total
+  if next < 0 { next + total } else { next }
+}
+

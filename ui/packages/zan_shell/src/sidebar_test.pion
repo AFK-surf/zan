@@ -13,6 +13,7 @@ import "signals"
 import "ui"
 import "view"
 
+
 fn sample_snapshot_json() -> String {
   "{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":102,\"activeUrl\":\"https://example.com/docs\",\"canGoBack\":true,\"canGoForward\":false,\"topInset\":38,\"leadingInset\":72,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-pers\",\"name\":\"Personal\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"fav-2\",\"title\":\"Mail\",\"url\":\"https://mail.example.com\"}],\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true,\"loading\":false,\"audible\":false,\"muted\":false},{\"id\":102,\"title\":\"Example Docs · 文档\",\"url\":\"https://example.com/docs\",\"pinned\":false,\"loading\":false,\"audible\":true,\"muted\":false},{\"id\":103,\"title\":\"\",\"url\":\"https://news.example.com\",\"pinned\":false,\"loading\":true,\"audible\":false,\"muted\":false}]}"
 }
@@ -54,14 +55,38 @@ test "multi-window SidebarStore instances stay strictly isolated with O(1) tab l
 }
 
 test "drag rect excludes trailing nav controls and tracks sidebar width dynamically" {
-  let (w240, h38) = compute_drag_rect_size(240.0, 38)
-  debug_assert(w240 > 0.0 && w240 < 140.0, "240px drag width excludes Reload at x=210")
-  debug_assert(h38 == 38.0, "drag height follows top inset")
-  let (w320, _) = compute_drag_rect_size(320.0, 38)
-  debug_assert(w320 > w240 + 70.0, "drag width grows on wider sidebar")
+  let drag_w : signals::Ref[Double] = signals::ref_new(-1.0)
+  let drag_x : signals::Ref[Double] = signals::ref_new(-1.0)
+  let store = SidebarStore::new(
+    1,
+    fn(_, _) { () },
+    fn(x : Double, _y : Double, w : Double, _h : Double) -> Unit {
+      drag_x.v = x
+      drag_w.v = w
+    },
+  )
+  store.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
+  let t240 = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  t240.draw()
+  let w240 = drag_w.v
+  debug_assert(w240 > 0.0 && drag_x.v + w240 < 200.0, "240px drag width excludes Reload at x=210")
+
+  let t320 = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=320.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  t320.draw()
+  debug_assert(drag_w.v > w240 + 70.0, "drag width grows on wider sidebar")
 }
 
-test "sidebar Light & Dark at 240x800 pass Apple UI gates, Return submit, draft preservation, and Space/Favorite actions" {
+test "sidebar Light & Dark at 240x800 reuse Farview shell_ui, pass Apple UI gates, and dispatch Space/Favorite/Tab/Nav actions" {
   let calls : Array[String] = []
   let last_drag_w : signals::Ref[Double] = signals::ref_new(-1.0)
   let store = SidebarStore::new(
@@ -90,13 +115,20 @@ test "sidebar Light & Dark at 240x800 pass Apple UI gates, Return submit, draft 
   t.key(ui::key_enter)
   debug_assert(calls.length() == nav_before_unfocused, "unfocused Return must not fire navigate")
 
+  // Clicking Farview's non-glass Address Bar capsule opens the navigate Omnibox Palette!
+  t.click(view::Role::Button, label="Address Bar")
+  debug_assert(
+    calls.contains("openCommandOverlay:{\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://example.com/docs\"}"),
+    "Address Bar capsule opens navigate palette with active URL",
+  )
+
   // Switch Space (Profile 1) & open Favorite
-  t.tap_text("Personal")
+  t.click(view::Role::Button, label="Space Personal")
   debug_assert(
     calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-pers\"}"),
     "space switch dispatches showProfileInWindow",
   )
-  t.tap_text("Docs")
+  t.click(view::Role::Button, label="Docs")
   debug_assert(
     calls.contains("createTab:{\"url\":\"https://docs.example.com\"}"),
     "favorite click opens tab",
@@ -106,35 +138,26 @@ test "sidebar Light & Dark at 240x800 pass Apple UI gates, Return submit, draft 
   t.tap_text("Pinned Mail")
   debug_assert(calls.contains("activateTab:{\"id\":101}"), "activateTab 101")
 
-  // Create tab & Command Palette
-  t.tap_text("+ New Tab")
+  // Create tab & Search Tabs
+  t.click(view::Role::Button, label="New tab")
   debug_assert(calls.contains("createTab:{}"), "createTab")
-  t.tap_text("⌘K")
-  debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"command\",\"scope\":\"all\"}"), "openCommandOverlay")
+  t.click(view::Role::Button, label="Search Tabs")
+  debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"command\",\"scope\":\"tabs\"}"), "Search Tabs opens tab search overlay")
 
-  // Back & Reload
-  t.tap_text("‹")
+  // Back & Reload & Toggle Sidebar
+  t.click(view::Role::Button, label="Back")
   debug_assert(calls.contains("executeCommand:{\"command\":\"back\"}"), "back command")
-  t.tap_text("↻")
+  t.click(view::Role::Button, label="Reload")
   debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "reload command")
-
-  // Close tab (taps first visible ×)
-  t.tap_text("×")
-  debug_assert(calls.contains("closeTab:{\"id\":101}"), "closeTab 101")
-
-  // Focused address bar Chinese IME draft survives snapshot push AND submits via real key_enter!
-  store.url_field.focus()
-  t.draw()
-  store.url_field.set("你好Zandraft")
-  store.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
-  debug_assert(store.url_field.text() == "你好Zandraft", "snapshot must not wipe focused draft")
-  t.key(ui::key_enter)
-  debug_assert(calls.contains("navigate:{\"url\":\"你好Zandraft\"}"), "focused real Return fires navigate")
+  t.click(view::Role::Button, label="Toggle Sidebar")
+  debug_assert(calls.contains("toggleSidebar:{}"), "toggleSidebar")
 
   // Dark mode gate
-  t.set_dark(true)
+  lg::set_dark(Some(true))
   t.draw()
   lg::assert_apple_ui(t, label="zan-sidebar-dark")
+  lg::set_dark(Some(false))
+  t.dispose()
 }
 
 test "drafts stay scoped to (profile, tab), legacy spaces default to Default, and closed signals are evicted" {
@@ -160,11 +183,12 @@ test "drafts stay scoped to (profile, tab), legacy spaces default to Default, an
   store.apply_snapshot(legacy_snap)
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=800.0, theme=lg::ui_theme)
   t.draw()
-  t.tap_text("Home")
+  t.click(view::Role::Button, label="Space Home")
   debug_assert(
     calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"home\"}"),
     "clicking legacy Home in Profile 1 targets Default",
   )
+  t.dispose()
 
   // 3. Cache eviction: opening 25 tabs then closing down to 2 evicts all 23 stale tab signals!
   let mut big_tabs = "["
@@ -197,20 +221,20 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
     theme=lg::ui_theme,
   )
   t.draw()
-  lg::assert_apple_ui(t, label="zan-overlay-palette-light")
+  lg::assert_apple_ui(t, label="zan-overlay-palette-light", allow_large_overlay=true)
 
   // VoiceOver AX buttons exist in Command Palette
   debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "Reload AXButton exposed")
   debug_assert(t.query(view::Role::Button, label="Private budget") is Some(_), "Tab AXButton exposed")
 
   // Escape while query field is focused closes overlay
-  store.overlay_query_field.focus()
+  store.command_bar_field.focus()
   t.key(ui::key_escape)
   debug_assert(calls.contains("overlayClose:{}"), "Escape emits overlayClose")
 
   // Arrow Down selects Reload (index 1 after New Tab) -> Return runs executeCommand reload, 0 navigate!
   calls.clear()
-  store.overlay_query_field.set("")
+  store.command_bar_field.set("")
   store.overlay_selected_index.set(0)
   t.key(ui::key_code_down)
   t.key(ui::key_enter)
@@ -219,14 +243,14 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
 
   // Typing "Reload" + Enter runs Reload command, NOT navigate
   calls.clear()
-  store.overlay_query_field.set("Reload")
+  store.command_bar_field.set("Reload")
   t.draw()
   t.key(ui::key_enter)
   debug_assert(calls.contains("executeCommand:{\"command\":\"reload\"}"), "typing Reload + Enter executes command")
 
   // Typing unmatched Chinese URL + Enter submits navigate + overlayClose
   calls.clear()
-  store.overlay_query_field.set("你好CmdK")
+  store.command_bar_field.set("你好CmdK")
   t.draw()
   t.key(ui::key_enter)
   debug_assert(calls.contains("navigate:{\"url\":\"你好CmdK\"}"), "unmatched query submits navigate")
@@ -235,13 +259,13 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
   // 2. Tab Search (`scope=tabs`): matching title activates tab, unmatched NEVER navigates!
   calls.clear()
   store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://mail.example.com\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
-  store.overlay_query_field.set("Private budget")
+  store.tab_search_field.set("Private budget")
   t.draw()
   t.key(ui::key_enter)
   debug_assert(calls.contains("activateTab:{\"id\":102}"), "scope=tabs Enter activates matching tab")
   debug_assert(!calls.contains("navigate:{\"url\":\"Private budget\"}"), "scope=tabs NEVER sends title to navigate")
   calls.clear()
-  store.overlay_query_field.set("DefinitelyNotATab")
+  store.tab_search_field.set("DefinitelyNotATab")
   t.draw()
   t.key(ui::key_enter)
   debug_assert(calls.length() == 0, "scope=tabs with no match emits zero calls")
@@ -301,46 +325,64 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
   store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Profile 1\",\"activeTabId\":201,\"activeUrl\":\"https://work.example\",\"topToolbarVisible\":true,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}"))
   debug_assert(store.overlay_intent.get() == "settings", "same-seq live snapshot preserves local Settings view")
   t.draw()
-  lg::assert_apple_ui(t, label="zan-overlay-settings-light")
-  debug_assert(t.query(view::Role::Button, label="Done") is Some(_), "Settings Done AXButton exposed")
-  t.click(view::Role::Button, label="Top Address Toolbar: Shown")
-  debug_assert(calls.contains("setTopToolbarVisible:{\"visible\":false}"), "Settings AXButton toggles top toolbar")
-  t.click(view::Role::Button, label="Sidebar Width 280px")
-  debug_assert(calls.contains("setSidebarWidth:{\"width\":280}"), "Settings AXButton sets sidebar width")
-
-  t.set_dark(true)
+  lg::assert_apple_ui(t, label="zan-overlay-settings-light", allow_large_overlay=true)
+  debug_assert(t.query(view::Role::Button, label="Close Settings") is Some(_), "Settings Close Settings AXButton exposed")
+  // Astra R2 P1-1 probe: holding Settings switch down for 128ms (8x16ms frames) MUST NOT mount nested glass!
+  let (hpx, hpy, hpw, hph) = t.get(view::Role::Switch, label="Top Address Toolbar: Shown").rect
+  t.touch(0, hpx + hpw / 2.0, hpy + hph / 2.0)
+  for _n in [1, 2, 3, 4, 5, 6, 7, 8] {
+    t.frame(ms=16.0)
+  }
+  lg::assert_no_nested_glass(t, label="held-general-switch", allow_large_overlay=true)
+  t.touch(3, hpx + hpw / 2.0, hpy + hph / 2.0)
+  t.frame(ms=500.0)
   t.draw()
-  lg::assert_apple_ui(t, label="zan-overlay-settings-dark")
+  t.click(view::Role::Switch, label="Top Address Toolbar: Shown")
+  debug_assert(calls.contains("setTopToolbarVisible:{\"visible\":false}"), "Settings AXSwitch toggles top toolbar")
+  debug_assert(t.query(view::Role::Button, label="Sidebar Width 280px") is None, "Settings must not expose Sidebar Width controls")
+  debug_assert(t.query(view::Role::Button, label="Privacy") is None, "Settings must not expose unwired Privacy tab")
+  debug_assert(t.query(view::Role::Button, label="Appearance") is None, "Settings must not expose unwired Appearance tab")
 
-  // 7. Small window (400x320) with 10 tabs: Arrow Down to row 10 scrolls row 10 into visible viewport!
-  let mut ten_tabs = "["
+  lg::set_dark(Some(true))
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-overlay-settings-dark", allow_large_overlay=true)
+  lg::set_dark(Some(false))
+  t.dispose()
+
+  // 7. Small window (400x320) with 8 tabs: Arrow Down navigates cleanly to row 8!
+  let mut eight_tabs = "["
   let mut ti = 1
-  while ti <= 10 {
+  while ti <= 8 {
     if ti > 1 {
-      ten_tabs = "\{ten_tabs},"
+      eight_tabs = "\{eight_tabs},"
     }
-    ten_tabs = "\{ten_tabs}{\"id\":\{ti},\"title\":\"SmallTab \{ti}\",\"url\":\"https://t\{ti}.example\"}"
+    eight_tabs = "\{eight_tabs}{\"id\":\{ti},\"title\":\"SmallTab \{ti}\",\"url\":\"https://t\{ti}.example\"}"
     ti = ti + 1
   }
-  ten_tabs = "\{ten_tabs}]"
-  let small_store = SidebarStore::new(3, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
-  small_store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-s\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{ten_tabs}}"))
+  eight_tabs = "\{eight_tabs}]"
+  let small_calls : Array[String] = []
+  let small_store = SidebarStore::new(3, fn(m, p) { small_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  small_store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-s\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{eight_tabs}}"))
   let t_small = ui::Tester::tree(
     fn(root : view::View) -> Unit { build_overlay_view(root, small_store) },
     w=400.0,
     h=320.0,
     theme=lg::ui_theme,
+    corners_held=false,
   )
   t_small.draw()
   let mut k = 0
-  while k < 9 {
+  while k < 7 {
     t_small.key(ui::key_code_down)
     t_small.draw()
     k = k + 1
   }
-  let row10 = t_small.get(view::Role::Button, label="SmallTab 10")
-  let (_, r10y, _, r10h) = row10.rect
-  debug_assert(r10y >= 0.0 && r10y + r10h <= 320.0, "row 10 scrolled into 400x320 viewport")
+  t_small.key(ui::key_enter)
+  let joined = small_calls.join(",")
+  debug_assert(
+    small_calls.contains("activateTab:{\"id\":8}"),
+    "Tab Search Arrow Down x7 + Enter activates tab 8 (sel=\{small_store.overlay_selected_index.get()} focused=\{small_store.tab_search_field.focused()} calls=\{joined})",
+  )
 }
 
 test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer restore, split commands, and Settings profiles/hover" {
@@ -363,12 +405,6 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
   t.draw()
   lg::assert_apple_ui(t, label="zan-sidebar-3a-light")
 
-  // Star active tab & remove favorite
-  t.tap_text("★")
-  debug_assert(calls.contains("addFavorite:{}"), "star invokes addFavorite")
-  t.tap_text("−")
-  debug_assert(calls.contains("removeFavorite:{\"id\":\"fav-1\"}"), "minus invokes removeFavorite")
-
   // Folder toggle & folder item open
   t.tap_text("Paper PDF")
   debug_assert(calls.contains("createTab:{\"url\":\"https://paper.example.com\"}"), "folder item opens tab")
@@ -378,10 +414,6 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     "folder header toggles collapsed",
   )
 
-  // Mute audible tab inline
-  t.tap_text("🔊")
-  debug_assert(calls.contains("setTabMuted:{\"id\":102,\"muted\":true}"), "inline mute invokes setTabMuted")
-
   // Open Archive Drawer and restore archived tab
   t.tap_text("Archive (1)")
   t.draw()
@@ -390,9 +422,11 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
   debug_assert(calls.contains("restoreArchivedTab:{\"id\":\"ar-1\"}"), "archive row invokes restoreArchivedTab")
 
   // Dark mode gate with Archive drawer open
-  t.set_dark(true)
+  lg::set_dark(Some(true))
   t.draw()
   lg::assert_apple_ui(t, label="zan-sidebar-3a-dark")
+  lg::set_dark(Some(false))
+  t.dispose()
 
   // Switching Profile auto-closes archive drawer and evicts old Profile's folders/archived caches
   let other_prof =
@@ -415,8 +449,8 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     theme=lg::ui_theme,
   )
   tov.draw()
-  ov_store.overlay_query_field.focus()
-  ov_store.overlay_query_field.set("Swap Split")
+  ov_store.command_bar_field.focus()
+  ov_store.command_bar_field.set("Swap Split")
   tov.draw()
   tov.key(ui::key_enter)
   debug_assert(ov_calls.contains("swapSplitPanes:{}"), "Command Palette Swap Split Panes executes")
@@ -425,14 +459,14 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"splitActive\":false,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}",
   ))
   tov.draw()
-  lg::assert_apple_ui(tov, label="zan-settings-3a-light")
-  tov.tap_text("Off")
+  lg::assert_apple_ui(tov, label="zan-settings-3a-light", allow_large_overlay=true)
+  tov.click(view::Role::Switch, label="Expand Sidebar on Hover: Off")
   debug_assert(ov_calls.contains("setSidebarExpandOnHover:{\"enabled\":true}"), "Settings toggles Expand Sidebar on Hover")
-  tov.tap_text("Personal")
+  tov.click(view::Role::Button, label="Switch to Profile Personal")
   debug_assert(ov_calls.contains("showProfileInWindow:{\"id\":\"Profile 1\"}"), "Settings switches Profile")
   ov_store.new_profile_field.set("QA Profile")
   ov_store.track_invoke(1L, "createProfile")
-  tov.tap_text("Create")
+  tov.click(view::Role::Button, label="Add Profile")
   debug_assert(ov_calls.contains("createProfile:{\"name\":\"QA Profile\"}"), "Settings creates Profile")
   // Input stays preserved until host replies ok=true; error keeps input and sets visible status_notice!
   debug_assert(ov_store.new_profile_field.text() == "QA Profile", "new_profile_field preserved until host reply")
@@ -443,9 +477,11 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
   ov_store.handle_invoke_reply(2L, true, "{\"id\":\"Profile 2\"}")
   debug_assert(ov_store.new_profile_field.text() == "", "new_profile_field clears only after ok=true")
   debug_assert(ov_store.status_notice.get() == "", "status_notice clears on success")
-  tov.set_dark(true)
+  lg::set_dark(Some(true))
   tov.draw()
-  lg::assert_apple_ui(tov, label="zan-settings-3a-dark")
+  lg::assert_apple_ui(tov, label="zan-settings-3a-dark", allow_large_overlay=true)
+  lg::set_dark(Some(false))
+  tov.dispose()
 }
 
 test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites footer, open-favorite activateTab, 200-archive pagination, and empty-state Folder/Space CRUD" {
@@ -461,7 +497,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
   debug_assert(store.folder_ids.get() == ["f-work"], "only active Space folder visible")
   debug_assert(store.folder_tabs_signal("f-work").get() == [1], "f-work holds live member tab 1")
 
-  // 2. Short 240x480 sidebar with 8 Favorites: Settings button stays strictly inside viewport (y + h <= 480)!
+  // 2. Short 240x480 sidebar with 8 Favorites: footer Profile/Settings button stays strictly inside viewport (y + h <= 480)!
   let mut favs8 = "["
   let mut fi = 1
   while fi <= 8 {
@@ -484,53 +520,22 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     theme=lg::ui_theme,
   )
   t_short.draw()
-  let settings_btn = t_short.get(view::Role::Button, label="Settings")
-  let (_, sy, _, sh) = settings_btn.rect
-  debug_assert(sy >= 0.0 && sy + sh <= 480.0, "Settings button must stay visible inside 240x480 with 8 favorites")
+  let prof_btn = t_short.get(view::Role::Button, label="Default")
+  let (_, sy, _, sh) = prof_btn.rect
+  debug_assert(sy >= 0.0 && sy + sh <= 480.0, "Profile/Settings button must stay visible inside 240x480 with 8 favorites")
 
   // 3. Clicking an already-open Favorite activates tab 55 (ZERO createTab)!
-  t_short.tap_text("Fav 1")
+  t_short.click(view::Role::Button, label="Fav 1")
   debug_assert(short_calls.contains("activateTab:{\"id\":55}"), "open favorite must activateTab(55)")
   debug_assert(!short_calls.contains("createTab:{\"url\":\"https://f1.example\"}"), "open favorite must not duplicate via createTab")
+  t_short.dispose()
 
-  // 4. Empty-state Create Folder & Delete Folder + Move Tab to Folder UI wiring!
-  let crud_calls : Array[String] = []
-  let crud_store = SidebarStore::new(12, fn(m, p) { crud_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
-  crud_store.apply_snapshot(parse_snapshot_json(
-    "{\"windowId\":\"win-crud\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\",\"activeTabId\":7,\"activeUrl\":\"https://item.example\",\"tabs\":[{\"id\":7,\"title\":\"Item\",\"url\":\"https://item.example\"}]}",
-  ))
-  let t_crud = ui::Tester::tree(
-    fn(root : view::View) -> Unit { build_sidebar_view(root, crud_store) },
-    w=240.0,
-    h=640.0,
-    theme=lg::ui_theme,
-  )
-  t_crud.draw()
-  t_crud.tap_text("📁+")
-  t_crud.draw()
-  crud_store.new_folder_field.set("Sprint")
-  t_crud.tap_text("Save")
-  debug_assert(crud_calls.contains("createFolder:{\"name\":\"Sprint\"}"), "empty-state UI invokes createFolder")
-
-  // Once folder exists, "+" moves active tab to folder and "−" deletes folder!
+  // 4. Empty-state Settings Create Space & Delete Space UI wiring!
   let tap_ax_btn = fn(tester : ui::Tester, lbl : String) -> Unit {
     let n = tester.get(view::Role::Button, label=lbl)
     let (bx, by, bw, bh) = n.rect
     tester.tap(bx + bw * 0.5, by + bh * 0.5)
   }
-  crud_store.apply_snapshot(parse_snapshot_json(
-    "{\"windowId\":\"win-crud\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp1\",\"activeTabId\":7,\"activeUrl\":\"https://item.example\",\"folders\":[{\"id\":\"f-sp\",\"name\":\"Sprint\",\"spaceId\":\"sp1\",\"collapsed\":false}],\"tabs\":[{\"id\":7,\"title\":\"Item\",\"url\":\"https://item.example\",\"spaceId\":\"sp1\"}]}",
-  ))
-  t_crud.draw()
-  tap_ax_btn(t_crud, "Add Active Tab to Folder Sprint")
-  debug_assert(
-    crud_calls.contains("moveTabToFolder:{\"folderId\":\"f-sp\",\"spaceId\":\"sp1\"}"),
-    "folder + button invokes moveTabToFolder",
-  )
-  tap_ax_btn(t_crud, "Delete Folder Sprint")
-  debug_assert(crud_calls.contains("deleteFolder:{\"id\":\"f-sp\"}"), "folder − button invokes deleteFolder")
-
-  // 5. Empty-state Settings Create Space & Delete Space UI wiring!
   let sp_calls : Array[String] = []
   let sp_store = SidebarStore::new(13, fn(m, p) { sp_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
   sp_store.apply_snapshot(parse_snapshot_json(
@@ -541,6 +546,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     w=960.0,
     h=640.0,
     theme=lg::ui_theme,
+    corners_held=false,
   )
   t_sp.draw()
   sp_store.new_space_field.set("Design")
@@ -556,6 +562,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
   t_sp.draw()
   tap_ax_btn(t_sp, "Delete Space Design")
   debug_assert(sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}"), "Settings deletes Space when >1 Space exists")
+  t_sp.dispose()
 
   // 6. 200 archived items: true count=200, windowed 20/page (NEVER > 20 live rows), all 10 pages reachable + Apple UI audit!
   let mut arch200 = "["
@@ -710,10 +717,11 @@ test "Stage 3B-2a deleteProfile: sole & OTR hide Delete, 2-step named confirm, c
     "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\"}}",
   ))
   t.draw()
-  lg::assert_apple_ui(t, label="zan-settings-delete-profile-light")
-  t.set_dark(true)
+  lg::assert_apple_ui(t, label="zan-settings-delete-profile-light", allow_large_overlay=true)
+  lg::set_dark(Some(true))
   t.draw()
-  lg::assert_apple_ui(t, label="zan-settings-delete-profile-dark")
+  lg::assert_apple_ui(t, label="zan-settings-delete-profile-dark", allow_large_overlay=true)
+  lg::set_dark(Some(false))
 
   debug_assert(
     t.query(view::Role::Button, label="Delete Profile Work") is Some(_),
@@ -824,10 +832,11 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
     "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":false}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
   ))
   t_ov.draw()
-  lg::assert_apple_ui(t_ov, label="zan-settings-rename-profile-light")
-  t_ov.set_dark(true)
+  lg::assert_apple_ui(t_ov, label="zan-settings-rename-profile-light", allow_large_overlay=true)
+  lg::set_dark(Some(true))
   t_ov.draw()
-  lg::assert_apple_ui(t_ov, label="zan-settings-rename-profile-dark")
+  lg::assert_apple_ui(t_ov, label="zan-settings-rename-profile-dark", allow_large_overlay=true)
+  lg::set_dark(Some(false))
 
   t_ov.click(view::Role::Button, label="Switch to Profile WorkQA")
   t_ov.draw()
@@ -919,7 +928,7 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
   )
 }
 
-test "Stage 3B-2b address bar returns domain to caret 0 on blur and same-snapshot resync" {
+test "Stage 3B-2b sidebar Address Bar capsule displays clean host domain (no scrolled-off tail)" {
   let store = SidebarStore::new(77, fn(_, _) { () }, fn(_, _, _, _) { () })
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
@@ -932,20 +941,7 @@ test "Stage 3B-2b address bar returns domain to caret 0 on blur and same-snapsho
   )
   store.apply_snapshot(snap)
   t.draw()
-  store.url_field.focus()
-  t.draw()
-  debug_assert(store.url_field.focused(), "focus setup")
-  let end = store.url_field.text().length()
-  debug_assert(end > 40, "long URL setup")
-  store.url_field.set_selection(end, end)
-  t.draw()
-  store.url_field.let_go()
-  t.draw()
-  debug_assert(!store.url_field.focused(), "blur setup")
-  debug_assert(store.url_field.caret() == 0, "blur immediately resets caret to 0 before snapshot")
-  store.apply_snapshot(snap)
-  t.draw()
-  debug_assert(store.url_field.caret() == 0, "unfocused URL stays at caret 0 after identical snapshot")
+  debug_assert(t.find("example.com") is Some(_), "Farview address capsule shows verified host domain")
 }
 
 fn verify_late_switch_reply_ignored_for_newer_overlay(succeeded : Bool) -> Unit {
@@ -974,4 +970,430 @@ fn verify_late_switch_reply_ignored_for_newer_overlay(succeeded : Bool) -> Unit 
 test "Stage 3B-2b stale showProfileInWindow replies from older overlay.seq never close or pollute newer Settings" {
   verify_late_switch_reply_ignored_for_newer_overlay(true)
   verify_late_switch_reply_ignored_for_newer_overlay(false)
+}
+
+test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoading, Reopen Closed Tab, Space switch reply gate, Dark Mode, and clean Zan Settings" {
+  // 1. Live search re-filtering across ALL 3 overlays (Omnibox, Command Bar, Tab Search) with 12 tabs:
+  //    typing "Tab 5" must immediately evict "Tab 1"/"New Tab" and expose "Tab 5" for BOTH click and Enter!
+  let mut tabs12 = "["
+  let mut i = 1
+  while i <= 12 {
+    if i > 1 {
+      tabs12 = "\{tabs12},"
+    }
+    tabs12 = "\{tabs12}{\"id\":\{i},\"title\":\"Tab \{i}\",\"url\":\"https://t\{i}.example\"}"
+    i = i + 1
+  }
+  tabs12 = "\{tabs12}]"
+
+  let calls : Array[String] = []
+  let store = SidebarStore::new(90, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+
+  // 1a. Omnibox (navigate): type "Tab 5" -> "Tab 1" disappears, clicking "Tab 5" activates tab 5!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
+  ))
+  t.draw()
+  debug_assert(t.find("Tab 1") is Some(_), "Omnibox initially lists Tab 1")
+  store.overlay_query_field.set("Tab 5")
+  t.draw()
+  debug_assert(t.find("Tab 5") is Some(_), "Omnibox live-filters to Tab 5 on keystroke")
+  debug_assert(t.find("Tab 1") is None, "Omnibox evicts stale Tab 1 row on keystroke")
+  calls.clear()
+  t.tap_text("Tab 5")
+  debug_assert(calls.contains("activateTab:{\"id\":5}"), "Omnibox clicking filtered Tab 5 activates tab 5")
+
+  // 1b. Command Bar (command): type "Tab 5" -> "New Tab" disappears, clicking "Tab 5" activates tab 5!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
+  ))
+  t.draw()
+  debug_assert(t.find("New Tab") is Some(_), "Command Bar initially lists New Tab")
+  store.command_bar_field.set("Tab 5")
+  t.draw()
+  debug_assert(t.find("Tab 5") is Some(_), "Command Bar live-filters to Tab 5 on keystroke")
+  debug_assert(t.find("New Tab") is None, "Command Bar evicts stale New Tab row on keystroke")
+  calls.clear()
+  t.tap_text("Tab 5")
+  debug_assert(calls.contains("activateTab:{\"id\":5}"), "Command Bar clicking filtered Tab 5 activates tab 5")
+
+  // 1c. Command Bar: Reopen Closed Tab executes restoreTab + overlayClose!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
+  ))
+  t.draw()
+  calls.clear()
+  store.command_bar_field.focus()
+  store.command_bar_field.set("Reopen")
+  t.draw()
+  debug_assert(t.find("Reopen Closed Tab") is Some(_), "Command Bar exposes Reopen Closed Tab")
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("executeCommand:{\"command\":\"restoreTab\"}"), "Reopen Closed Tab dispatches restoreTab")
+  debug_assert(calls.contains("overlayClose:{}"), "Reopen Closed Tab closes overlay")
+
+  // 1d. Tab Search (scope=tabs): type "Tab 5" -> "Tab 1" disappears, clicking "Tab 5" activates tab 5!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
+  ))
+  t.draw()
+  debug_assert(t.find("Tab 1") is Some(_), "Tab Search initially lists Tab 1")
+  store.tab_search_field.set("Tab 5")
+  t.draw()
+  debug_assert(t.find("Tab 5") is Some(_), "Tab Search live-filters to Tab 5 on keystroke")
+  debug_assert(t.find("Tab 1") is None, "Tab Search evicts stale Tab 1 row on keystroke")
+  calls.clear()
+  t.click(view::Role::Button, label="Switch to Tab 5")
+  debug_assert(calls.contains("activateTab:{\"id\":5}"), "Tab Search clicking filtered Tab 5 activates tab 5")
+
+  // 2. Space switch from Command Bar & Settings waits for host reply before closing!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Alpha\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Beta\",\"profileId\":\"Profile 1\"}],\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}",
+  ))
+  t.draw()
+  calls.clear()
+  store.command_bar_field.focus()
+  store.command_bar_field.set("Beta")
+  t.draw()
+  store.track_invoke(101L, "showProfileInWindow")
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-b\"}"), "Command Bar dispatches Space switch")
+  debug_assert(!calls.contains("overlayClose:{}"), "Command Bar Space switch must wait for host reply before closing")
+  store.handle_invoke_reply(101L, false, "\"profile_switch_failed\"")
+  debug_assert(!calls.contains("overlayClose:{}"), "Failed Space switch keeps overlay open")
+  debug_assert(store.status_notice.get() == "Could not switch profile", "Failed Space switch surfaces error notice")
+  store.track_invoke(102L, "showProfileInWindow")
+  store.handle_invoke_reply(102L, true, "true")
+  debug_assert(calls.contains("overlayClose:{}"), "Succeeded Space switch closes overlay")
+
+  // 3. Settings: ONLY General / Shortcuts / About, ZERO Sidebar Width, ZERO Farview branding, live Folder & Favorite CRUD, Chromium Settings!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":102,\"activeUrl\":\"https://docs.example.com\",\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Alpha\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Beta\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"spaceId\":\"sp-a\",\"collapsed\":false}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[{\"id\":102,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
+  ))
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="General") is Some(_), "Settings has General")
+  debug_assert(t.query(view::Role::Button, label="Shortcuts") is Some(_), "Settings has Shortcuts")
+  debug_assert(t.query(view::Role::Button, label="About") is Some(_), "Settings has About")
+  debug_assert(t.query(view::Role::Button, label="Privacy") is None, "Settings drops unwired Privacy tab")
+  debug_assert(t.query(view::Role::Button, label="Search") is None, "Settings drops unwired Search tab")
+  debug_assert(t.query(view::Role::Button, label="Downloads") is None, "Settings drops unwired Downloads tab")
+  debug_assert(t.query(view::Role::Button, label="Appearance") is None, "Settings drops duplicate Appearance tab")
+  debug_assert(t.query(view::Role::Button, label="Tabs") is None, "Settings drops unwired Tabs tab")
+  debug_assert(t.find("Sidebar Width") is None, "Settings has zero Sidebar Width controls")
+  debug_assert(t.find("Compact sidebar") is None, "Settings has zero Compact sidebar controls")
+
+  // Theme buttons in Settings -> General toggle lg::is_dark() live
+  t.click(view::Role::Button, label="Theme: Dark")
+  t.draw()
+  debug_assert(lg::is_dark(), "Theme: Dark switches shell to dark mode")
+  t.click(view::Role::Button, label="Theme: Light")
+  t.draw()
+  debug_assert(!lg::is_dark(), "Theme: Light switches shell back to light mode")
+  t.click(view::Role::Button, label="Theme: System")
+
+  // Settings Space switch also waits for reply before closing
+  calls.clear()
+  t.act(view::Role::Button, view::Action::Activate, label="Switch to Space Beta")
+  debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Profile 1\",\"spaceId\":\"sp-b\"}"), "Settings Space switch dispatches RPC")
+  debug_assert(!calls.contains("overlayClose:{}"), "Settings Space switch waits for reply before closing")
+
+  // Settings Folders & Favorites CRUD (all 4 RPCs)
+  calls.clear()
+  store.new_folder_field.set("Reading")
+  t.act(view::Role::Button, view::Action::Activate, label="Create Folder")
+  debug_assert(calls.contains("createFolder:{\"name\":\"Reading\",\"spaceId\":\"sp-a\"}"), "Settings dispatches createFolder")
+  t.act(view::Role::Button, view::Action::Activate, label="Add Active Tab to Folder Research")
+  debug_assert(calls.contains("moveTabToFolder:{\"id\":102,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"), "Settings dispatches moveTabToFolder")
+  t.act(view::Role::Button, view::Action::Activate, label="Delete Folder Research")
+  debug_assert(calls.contains("deleteFolder:{\"id\":\"fld-1\"}"), "Settings dispatches deleteFolder")
+  t.act(view::Role::Button, view::Action::Activate, label="Remove Favorite Docs")
+  debug_assert(calls.contains("removeFavorite:{\"id\":\"fav-1\"}"), "Settings dispatches removeFavorite")
+
+  // Open Chromium Settings row
+  calls.clear()
+  t.act(view::Role::Button, view::Action::Activate, label="Open Chromium Settings")
+  debug_assert(calls.contains("executeCommand:{\"command\":\"openSettings\"}"), "Open Chromium Settings dispatches openSettings")
+  debug_assert(calls.contains("overlayClose:{}"), "Open Chromium Settings closes overlay")
+
+  // About tab shows Zan Browser (zero Farview branding)
+  t.click(view::Role::Button, label="About")
+  t.draw()
+  debug_assert(t.find("Zan Browser") is Some(_), "About shows Zan Browser")
+  debug_assert(t.find("github.com/AFK-surf/zan") is Some(_), "About shows AFK-surf/zan")
+  debug_assert(t.find("Farview") is None, "About contains zero Farview branding")
+  t.dispose()
+
+  // 4. Sidebar: StopLoading -> "stop", address bar star/unstar, MoveTab -> moveTabToFolder,
+  //    topToolbarVisible hides duplicate sidebar address bar, and host darkMode syncs lg::is_dark()!
+  let sb_calls : Array[String] = []
+  let sb_store = SidebarStore::new(91, fn(m, p) { sb_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"darkMode\":true,\"topToolbarVisible\":false,\"activeTabId\":10,\"activeUrl\":\"https://docs.example.com\",\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"spaceId\":\"sp-a\",\"collapsed\":false}],\"tabs\":[{\"id\":10,\"title\":\"Loading Docs\",\"url\":\"https://docs.example.com\",\"loading\":true}]}",
+  ))
+  let tsb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  tsb.draw()
+  debug_assert(lg::is_dark(), "Chromium host darkMode=true propagates to Invar sidebar")
+  tsb.click(view::Role::Button, label="Stop Loading")
+  debug_assert(sb_calls.contains("executeCommand:{\"command\":\"stop\"}"), "Stop Loading dispatches stop (not reload)")
+  tsb.click(view::Role::Button, label="Remove Favorite")
+  debug_assert(sb_calls.contains("removeFavorite:{\"id\":\"fav-1\"}"), "Address bar star removes active favorite")
+
+  // Drag-drop MoveTab to folder container dispatches moveTabToFolder!
+  handle_sidebar_intent(sb_store, shell_ui::ShellIntent::MoveTab("10", proto::TAB_DROP_FOLDER + "fld-1", ""))
+  debug_assert(
+    sb_calls.contains("moveTabToFolder:{\"id\":10,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"),
+    "MoveTab to folder container dispatches moveTabToFolder",
+  )
+
+  // Sidebar New Folder button opens inline creator and submits createFolder!
+  tsb.click(view::Role::Button, label="New Folder")
+  tsb.draw()
+  sb_store.new_folder_field.set("Sprint")
+  tsb.click(view::Role::Button, label="Create Folder")
+  debug_assert(sb_calls.contains("createFolder:{\"name\":\"Sprint\",\"spaceId\":\"sp-a\"}"), "Sidebar inline folder creator dispatches createFolder")
+
+  // Top Address Toolbar visible hides duplicate sidebar address bar!
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"darkMode\":false,\"topToolbarVisible\":true,\"activeTabId\":10,\"activeUrl\":\"https://docs.example.com\",\"tabs\":[{\"id\":10,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
+  ))
+  tsb.draw()
+  debug_assert(!lg::is_dark(), "Chromium host darkMode=false propagates back to light mode")
+  debug_assert(tsb.query(view::Role::Button, label="Address Bar") is None, "Sidebar hides duplicate Address Bar when topToolbarVisible is true")
+  tsb.dispose()
+}
+
+test "PR #63 R3 Astra probes: 240pt long-profile bottom bar bounds, drag-out-of-folder clears folderId, cross-window Dark theme persistence, and Settings General filter" {
+  // 1. 240pt sidebar with long Profile name ("Research and Development") + 4 archived + 2 Spaces:
+  //    every single bottom-bar control must remain strictly inside [0, 240)!
+  let bar_store = SidebarStore::new(92, fn(_, _) { () }, fn(_, _, _, _) { () })
+  bar_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Research and Development\",\"active\":true}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Profile 1\"}],\"archivedTotalCount\":4,\"archivedTabs\":[{\"id\":\"a1\",\"title\":\"A1\",\"url\":\"https://a1.example\"},{\"id\":\"a2\",\"title\":\"A2\",\"url\":\"https://a2.example\"},{\"id\":\"a3\",\"title\":\"A3\",\"url\":\"https://a3.example\"},{\"id\":\"a4\",\"title\":\"A4\",\"url\":\"https://a4.example\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\"}]}",
+  ))
+  let tbar = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, bar_store) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  tbar.draw()
+  for lbl in ["Research and Development", "Archive (4)", "Space Work", "New Folder", "Search Tabs"] {
+    let node = tbar.get(view::Role::Button, label=lbl)
+    let (bx, _, bw, _) = node.rect
+    debug_assert(
+      bx >= 0.0 && bx + bw <= 240.0 && bw > 0.0,
+      "240pt bottom bar control '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw})",
+    )
+  }
+  tbar.dispose()
+
+  // 2. Dragging a tab OUT of a folder to Today or Pinned clears folderId via moveTabToFolder(folderId:"") AND updates pinned!
+  let drag_calls : Array[String] = []
+  let drag_store = SidebarStore::new(93, fn(m, p) { drag_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  drag_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"folders\":[{\"id\":\"fld-a\",\"name\":\"Folder A\",\"spaceId\":\"sp-a\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\",\"spaceId\":\"sp-a\",\"folderId\":\"fld-a\",\"pinned\":true},{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://t2.example\",\"spaceId\":\"sp-a\",\"pinned\":false}]}",
+  ))
+  handle_sidebar_intent(drag_store, shell_ui::ShellIntent::MoveTab("1", proto::TAB_DROP_TODAY, "2"))
+  debug_assert(
+    drag_calls.contains("moveTabToFolder:{\"id\":1,\"folderId\":\"\",\"spaceId\":\"sp-a\"}"),
+    "Dragging tab out of folder to Today must clear folderId via moveTabToFolder",
+  )
+  debug_assert(
+    drag_calls.contains("setTabPinned:{\"id\":1,\"pinned\":false}"),
+    "Dragging tab out of folder to Today also unpins tab",
+  )
+
+  // 3. Cross-window Theme: Dark persistence & Settings General filter:
+  //    test filter + Theme: Dark in Window A, dispose A, then open Window B on a light host
+  //    and verify user-selected Dark theme is preserved!
+  let win_a = SidebarStore::new(94, fn(_, _) { () }, fn(_, _, _, _) { () })
+  win_a.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  let ta = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, win_a) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  ta.draw()
+  ta.click(view::Role::Button, label="Theme: Dark")
+  ta.draw()
+  debug_assert(lg::is_dark(), "Window A Theme: Dark enables dark mode")
+
+  // 4. Settings Filter: positive match ("cookies") exposes Open Chromium Settings with ZERO
+  //    false "No matching settings" banner; unmatched query ("zz-no-matching-setting") hides
+  //    General controls and shows empty state!
+  ta.click(view::Role::TextField, label="Filter Settings")
+  let fnode = ta.get(view::Role::TextField, label="Filter Settings")
+  ta.act_on(fnode, view::Action::SetText("cookies"))
+  ta.draw()
+  debug_assert(
+    ta.query(view::Role::Button, label="Open Chromium Settings") is Some(_),
+    "cookies must expose Open Chromium Settings",
+  )
+  debug_assert(
+    ta.find("No matching settings in this section") is None,
+    "cookies exposes Open Chromium Settings and must NOT show No matching settings",
+  )
+  ta.act_on(fnode, view::Action::SetText("zz-no-matching-setting"))
+  ta.draw()
+  debug_assert(
+    ta.query(view::Role::Button, label="Theme: Light") is None,
+    "Unmatched Settings filter must hide General controls like Theme: Light",
+  )
+  debug_assert(
+    ta.find("No matching settings in this section") is Some(_),
+    "Unmatched Settings filter shows empty-match message",
+  )
+  ta.dispose()
+
+  let win_b = SidebarStore::new(95, fn(_, _) { () }, fn(_, _, _, _) { () })
+  win_b.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"tabs\":[{\"id\":1,\"title\":\"Win B\",\"url\":\"https://b.example\"}]}",
+  ))
+  let tb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, win_b) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  tb.draw()
+  debug_assert(lg::is_dark(), "Opening Window B on light host must NOT reset user-selected Dark theme")
+  tb.dispose()
+  // Restore system theme for subsequent tests.
+  zan_theme_override.set("system")
+  lg::set_dark(Some(false))
+}
+
+test "PR #63 R4 Astra probes: same-group tab reorder RPC+render, 6-8 Space AX buttons, 240pt readable bottom pills, and truthful M159 Win/Mac shortcuts" {
+  // 1. Same-group Today reorder: MoveTab("3", "today", "1") dispatches moveTab(beforeId:1)
+  //    WITHOUT redundant setTabPinned, and reordered snapshot [3, 1, 2] renders Tab 3 above Tab 1!
+  let ro_calls : Array[String] = []
+  let ro_store = SidebarStore::new(96, fn(m, p) { ro_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  ro_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://example.test/1\"},{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\"},{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\"}]}",
+  ))
+  let tro = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, ro_store) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  tro.draw()
+  handle_sidebar_intent(ro_store, shell_ui::ShellIntent::MoveTab("3", proto::TAB_DROP_TODAY, "1"))
+  debug_assert(
+    ro_calls.contains("moveTab:{\"id\":3,\"beforeId\":1}"),
+    "Dragging Today Tab 3 before Tab 1 must emit moveTab with beforeId:1",
+  )
+  debug_assert(
+    !ro_calls.contains("setTabPinned:{\"id\":3,\"pinned\":false}"),
+    "Same-group Today drag must not emit redundant setTabPinned(false)",
+  )
+  ro_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":3,\"tabs\":[{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\"},{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://example.test/1\"},{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\"}]}",
+  ))
+  tro.draw()
+  let (_, y3, _, _) = tro.get(view::Role::Button, label="Tab 3").rect
+  let (_, y1, _, _) = tro.get(view::Role::Button, label="Tab 1").rect
+  debug_assert(y3 < y1, "After host pushes reordered snapshot [3,1,2], Tab 3 renders above Tab 1")
+
+  // 1b. Folders are container-membership drop zones only:
+  //     - dropping a tab into the same folder is a no-op (zero moveTab / moveTabToFolder, avoiding
+  //       mixed pinned/unpinned TabStripModel partition conflicts);
+  //     - dropping an external Today tab onto a folder dispatches moveTabToFolder cleanly.
+  ro_calls.clear()
+  ro_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"folders\":[{\"id\":\"fld\",\"name\":\"Folder A\",\"spaceId\":\"home\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://example.test/1\",\"pinned\":true,\"folderId\":\"fld\"},{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\",\"pinned\":true,\"folderId\":\"fld\"},{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\",\"pinned\":false,\"folderId\":\"fld\"},{\"id\":4,\"title\":\"Tab 4\",\"url\":\"https://example.test/4\",\"pinned\":false}]}",
+  ))
+  tro.draw()
+  handle_sidebar_intent(ro_store, shell_ui::ShellIntent::MoveTab("3", proto::TAB_DROP_FOLDER + "fld", ""))
+  debug_assert(ro_calls.length() == 0, "Same-folder drop must be a clean no-op (zero RPCs)")
+  handle_sidebar_intent(ro_store, shell_ui::ShellIntent::MoveTab("4", proto::TAB_DROP_FOLDER + "fld", ""))
+  debug_assert(
+    ro_calls.contains("moveTabToFolder:{\"id\":4,\"folderId\":\"fld\",\"spaceId\":\"home\"}"),
+    "Dropping external Today tab into Folder A dispatches moveTabToFolder",
+  )
+  tro.dispose()
+
+  // 2. Bottom bar at 240pt with Default + 4 archived across 2, 4, 5, 6, 8 Spaces:
+  //    BOTH Default and Archive (4) stay strictly inside [0, 240) with readable width >= 40pt,
+  //    AND even at 6 and 8 Spaces, Space Work 1 is a real pressable button (no broken Switch Space)!
+  for sp_n in [2, 4, 5, 6, 8] {
+    let sp_calls : Array[String] = []
+    let sp_store = SidebarStore::new(97, fn(m, p) { sp_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+    let sps = StringBuilder::new()
+    sps.write_string("[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}")
+    let mut k = 1
+    while k < sp_n {
+      sps.write_string(",{\"id\":\"Work \{k}\",\"name\":\"Work \{k}\",\"profileId\":\"Default\"}")
+      k = k + 1
+    }
+    sps.write_string("]")
+    sp_store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":" +
+      sps.to_string() +
+      ",\"archivedTotalCount\":4,\"archivedTabs\":[{\"id\":\"a1\",\"title\":\"C1\",\"url\":\"https://c1.example\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example\"}]}",
+    ))
+    let tsp = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, sp_store) },
+      w=240.0,
+      h=720.0,
+      theme=lg::ui_theme,
+    )
+    tsp.draw()
+    let (dx, _, dw, _) = tsp.get(view::Role::Button, label="Default").rect
+    let (ax, _, aw, _) = tsp.get(view::Role::Button, label="Archive (4)").rect
+    debug_assert(
+      dx >= 0.0 && dx + dw <= 240.0 && dw >= 40.0,
+      "240pt bottom bar at \{sp_n} Spaces: Default must stay readable >= 40pt (got x=\{dx}, w=\{dw})",
+    )
+    debug_assert(
+      ax >= 0.0 && ax + aw <= 240.0 && aw >= 40.0,
+      "240pt bottom bar at \{sp_n} Spaces: Archive (4) must stay readable >= 40pt (got x=\{ax}, w=\{aw})",
+    )
+    debug_assert(
+      tsp.query(view::Role::Button, label="Switch Space") is None,
+      "No broken non-AX Switch Space node at \{sp_n} Spaces",
+    )
+    tsp.click(view::Role::Button, label="Space Work 1")
+    debug_assert(
+      sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"Work 1\"}"),
+      "AX/click on Space Work 1 at \{sp_n} Spaces emits showProfileInWindow",
+    )
+    tsp.dispose()
+  }
+
+  // 3. Truthful M159 shortcuts on Windows vs macOS:
+  //    Windows uses Alt+←  Alt+→ for Back/Forward, NEVER labels Ctrl+S as Toggle Sidebar,
+  //    and maps Save Page -> Ctrl+S / ⌘S!
+  let win_groups = shell_ui::sp_zan_shortcut_groups_for(false)
+  let mut saw_win_back_fwd = false
+  let mut saw_win_save_page = false
+  let mut saw_bogus_toggle = false
+  for g in win_groups {
+    for it in g.items {
+      if it.action == "Back and Forward" && it.keys == "Alt+←  Alt+→" {
+        saw_win_back_fwd = true
+      }
+      if it.action == "Save Page" && it.keys == "Ctrl+S" {
+        saw_win_save_page = true
+      }
+      if it.action == "Toggle Sidebar" {
+        saw_bogus_toggle = true
+      }
+    }
+  }
+  debug_assert(saw_win_back_fwd, "Windows Back and Forward shortcut must be Alt+←  Alt+→")
+  debug_assert(saw_win_save_page, "Windows Save Page shortcut must be Ctrl+S")
+  debug_assert(!saw_bogus_toggle, "Toggle Sidebar must not claim Ctrl+S (reserved for Save Page)")
 }

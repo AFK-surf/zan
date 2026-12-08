@@ -1,5 +1,6 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <memory>
@@ -62,9 +63,12 @@
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/dom_storage/storage_area.mojom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
+#include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkRect.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/page_transition_types.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_provider.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -114,6 +118,7 @@ int ResolveCommandId(const std::string& command) {
   if (command == "back") return IDC_BACK;
   if (command == "forward") return IDC_FORWARD;
   if (command == "reload") return IDC_RELOAD;
+  if (command == "stop") return IDC_STOP;
   if (command == "newTab") return IDC_NEW_TAB;
   if (command == "closeTab") return IDC_CLOSE_TAB;
   if (command == "restoreTab") return IDC_RESTORE_TAB;
@@ -1822,6 +1827,48 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "moveTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
+    if (!idx) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+      return;
+    }
+    int to_index = -1;
+    if (auto before_id = params.FindInt("beforeId")) {
+      auto before_idx = FindTabIndexById(model, *before_id);
+      if (!before_idx) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+        return;
+      }
+      to_index = (*idx < *before_idx) ? (*before_idx - 1) : *before_idx;
+    } else if (auto ti = params.FindInt("toIndex")) {
+      if (*ti < 0 || *ti >= model->count()) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+        return;
+      }
+      to_index = *ti;
+    } else {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+      return;
+    }
+    const bool is_pinned = model->IsTabPinned(*idx);
+    const int first_non_pinned = model->IndexOfFirstNonPinnedTab();
+    const int min_idx = is_pinned ? 0 : first_non_pinned;
+    const int max_idx =
+        is_pinned ? (first_non_pinned - 1) : (model->count() - 1);
+    if (max_idx < min_idx) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_move"));
+      return;
+    }
+    to_index = std::clamp(to_index, min_idx, max_idx);
+    if (to_index != *idx) {
+      model->MoveWebContentsAt(*idx, to_index, false);
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
   if (method == "setTabPinned") {
     auto id = params.FindInt("id");
     auto pinned = params.FindBool("pinned");
@@ -2740,6 +2787,17 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("leadingInset", leading_inset_);
   BrowserView* host_bv =
       browser_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
+  bool dark_mode = false;
+  if (host_bv) {
+    if (const ui::ColorProvider* cp = host_bv->GetColorProvider()) {
+      const SkColor bg = cp->GetColor(ui::kColorDialogBackground);
+      const int luma = static_cast<int>(SkColorGetR(bg)) * 299 +
+                       static_cast<int>(SkColorGetG(bg)) * 587 +
+                       static_cast<int>(SkColorGetB(bg)) * 114;
+      dark_mode = luma < 128000;
+    }
+  }
+  snap.Set("darkMode", dark_mode);
   snap.Set("topToolbarVisible",
            host_bv ? host_bv->IsToolbarVisible()
                    : !IsTopToolbarHiddenForBrowser(browser_));

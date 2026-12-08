@@ -10,12 +10,16 @@ cc_flags = ["-O2", "-I../../../engine/overlay/chrome/browser/ui/zan"]
 [dependencies]
 codec = { path = "../../deps/invar/packages/codec" }
 collections = { path = "../../deps/invar/packages/collections" }
+headless = { path = "../../deps/invar/packages/headless" }
 host = { path = "../../deps/invar/packages/host" }
 hostapi = { path = "../../deps/invar/packages/hostapi" }
+icons = { path = "../../deps/invar/packages/icons" }
 signals = { path = "../../deps/invar/packages/signals" }
 view = { path = "../../deps/invar/packages/view" }
 ui = { path = "../../deps/invar/packages/ui" }
 lg = { path = "../../deps/invar/packages/lg" }
+proto = { path = "../proto" }
+shell_ui = { path = "../shell_ui" }
 
 [link.macos]
 frameworks = [

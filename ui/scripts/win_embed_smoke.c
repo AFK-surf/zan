@@ -296,18 +296,31 @@ int main(int argc, char** argv) {
 
     IUIAutomationElement* tb_btn = uia_find_by_name(uia, child_ov, L"Top Address Toolbar: Hidden");
     if (tb_btn) {
-      IUIAutomationInvokePattern* inv = NULL;
-      if (SUCCEEDED(tb_btn->lpVtbl->GetCurrentPatternAs(tb_btn, UIA_InvokePatternId,
-                                                        &IID_IUIAutomationInvokePattern,
-                                                        (void**)&inv)) && inv) {
-        int before = g_toolbar_toggle_count;
-        if (SUCCEEDED(inv->lpVtbl->Invoke(inv))) {
+      int before = g_toolbar_toggle_count;
+      IUIAutomationTogglePattern* tog = NULL;
+      if (SUCCEEDED(tb_btn->lpVtbl->GetCurrentPatternAs(tb_btn, UIA_TogglePatternId,
+                                                        &IID_IUIAutomationTogglePattern,
+                                                        (void**)&tog)) && tog) {
+        if (SUCCEEDED(tog->lpVtbl->Toggle(tog))) {
           pump_ms(180);
           if (g_toolbar_toggle_count == before + 1) {
             uia_ov_invoke_ok = 1;
           }
         }
-        inv->lpVtbl->Release(inv);
+        tog->lpVtbl->Release(tog);
+      } else {
+        IUIAutomationInvokePattern* inv = NULL;
+        if (SUCCEEDED(tb_btn->lpVtbl->GetCurrentPatternAs(tb_btn, UIA_InvokePatternId,
+                                                          &IID_IUIAutomationInvokePattern,
+                                                          (void**)&inv)) && inv) {
+          if (SUCCEEDED(inv->lpVtbl->Invoke(inv))) {
+            pump_ms(180);
+            if (g_toolbar_toggle_count == before + 1) {
+              uia_ov_invoke_ok = 1;
+            }
+          }
+          inv->lpVtbl->Release(inv);
+        }
       }
       tb_btn->lpVtbl->Release(tb_btn);
     }

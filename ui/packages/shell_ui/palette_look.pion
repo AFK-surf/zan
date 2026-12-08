@@ -1,0 +1,335 @@
+///| The one command palette look (Arc's Cmd+T bar), shared by the address palette (Cmd+L / Cmd+T,
+///| `shell_frame.pion`) and the Command Bar (Cmd+K, `command_search_panel.pion`):
+///| - a large frameless field (`TX_TITLE3`, "Search or Enter URL…") with the search glyph leading and an info
+///|   button at the trailing edge that shows the keyboard hints;
+///| - no section captions: rows arrive ranked, one list;
+///| - single-line 48pt rows: the site's own icon (`shell_favicon_tile`) or a monochrome command glyph, the title,
+///|   and a trailing action ("Switch to Tab" + an arrow pill) in tertiary ink;
+///| - exactly one highlighted row, the selected one, filled with the active Space's color (deepened until white
+///|   text reads on it) with white text and a white arrow pill. The pointer moves the selection (no second hover
+///|   wash), so what is lit is what Enter runs.
+
+import "headless"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+///| The palette's quiet ink (trailing actions, a site's host, shortcuts): the surface ink at 66%, which reads as
+///| Arc's quiet trailing text and still reaches 4.5:1 on the palette's solid card in both appearances (the ink
+///| itself flips with the appearance, so one alpha serves both).
+pub fn shell_palette_ink_quiet() -> Int64 {
+  lg::alpha(lg::surface().ink, 0.66)
+}
+
+///| The one palette placeholder (Arc's Cmd+T and Cmd+K bars read the same).
+pub let PALETTE_PLACEHOLDER : String = "Search or Enter URL…"
+
+///| Row height of the palette (Arc's ~48pt single-line rows).
+pub let PALETTE_ROW_H : Double = 48.0 // SP_48
+
+///| Selected-row fill: the active Space's color, deepened toward black until white text on it reaches 4.5:1
+///| (Arc fills the selected row with the Space theme color). Always opaque.
+pub fn shell_palette_selected(model : ShellModel) -> Int64 {
+  shell_palette_fill_for(shell_space_accent(model))
+}
+
+///| The selected-row fill for an accent (see `shell_palette_selected`).
+///| Softly tempers chroma toward a calm neutral slate (Arc's understated Space-tinted selection pill) and
+///| deepens until white text reaches 4.5:1 contrast.
+pub fn shell_palette_fill_for(accent : Int64) -> Int64 {
+  let raw = (accent & 0xFFFFFF00L) | 0xFFL
+  let base = shell_mix(raw, 0x3A3A3EFFL, 0.16)
+  let mut c = base
+  let mut i = 0
+  while i < 12 && ui::contrast_ratio(c, 0xFFFFFFFFL) < 4.5 {
+    i += 1
+    c = shell_mix(base, 0x000000FFL, 0.06 * i.to_double())
+  }
+  c
+}
+
+///| The palette's field row: leading site icon (when editing a URL) or search glyph aligned on the exact
+///| 24pt rail of the suggestion rows below, a clean single-line field, and the floating circular info button.
+///| `info_open` / `on_info` drive the keyboard-hints footer; the field keeps the focus when it is pressed.
+pub fn shell_palette_field_row(
+  parent : view::View,
+  field : ui::Field,
+  placeholder : String,
+  label : String,
+  info_open : () -> Bool,
+  on_info : () -> Unit,
+  submitted~ : (String) -> Unit = fn(_s) { () },
+  edited? : (String) -> Unit,
+  setup~ : (view::View) -> Unit = fn(_v) { () },
+  leading_host~ : () -> String = fn() { "" },
+) -> Unit {
+  let _ = parent.box(fn(in_row : view::View) -> Unit {
+    let _ = in_row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(SP_48 + SP_4)))
+    .rigid()
+    .gap(view::Live::Is(SP_12))
+    // Leading SP_16 matches `rows` (SP_4) + `row` (SP_12) = SP_16 so the input icon aligns with row favicons.
+    .padding(view::Live::Is((SP_16, SP_0, SP_10, SP_0)))
+    setup(in_row)
+    let has_site = fn() -> Bool {
+      let h = leading_host()
+      h != "" && shell_site_icon(h).is_some()
+    }
+    let _ = in_row.box(fn(lead : view::View) -> Unit {
+      let _ = lead.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).rigid().center()
+      lead.show(has_site, at_once=true, fn(s : view::View) -> Unit {
+        let _ = shell_favicon_tile(s, leading_host, size=SP_20)
+      })
+      lead.show(fn() { !has_site() }, at_once=true, fn(g : view::View) -> Unit {
+        let _ = shell_icon(g, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface().ink_secondary })
+      })
+    })
+    let _ = in_row.box(fn(fw : view::View) -> Unit {
+      let _ = fw
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(SP_0)))
+      .min_width(view::Live::Is(Some(SP_0)))
+      .height(view::Live::Is(Some(SP_32 + SP_4)))
+      .clips(view::Live::Is(true))
+      let _ = ui::field(
+        fw,
+        field,
+        placeholder=placeholder,
+        font_size=TX_HEADLINE,
+        line=SP_32 + SP_4,
+        max_lines=1,
+        enter_sends=true,
+        label=label,
+        colors_by=fn() { (lg::surface().ink, shell_palette_ink_quiet(), lg::surface().accent) },
+        submitted=submitted,
+        edited?=edited,
+      )
+    })
+    let _ = headless::button(
+      in_row,
+      fn() { if info_open() { "Hide Keyboard Hints" } else { "Keyboard Hints" } },
+      fn(_e) -> Unit {
+        on_info()
+        field.focus()
+      },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.width(view::Live::Is(Some(SP_40))).height(view::Live::Is(Some(SP_40))).rigid().center()
+        let _ = b.box(fn(face : view::View) -> Unit {
+          let _ = face
+          .width(view::Live::Is(Some(SP_32)))
+          .height(view::Live::Is(Some(SP_32)))
+          .radius(view::Live::Is(SP_16))
+          .points(view::Live::Is(false))
+          .center()
+          .ground(view::Live::By(fn() {
+            if info_open() {
+              lg::surface().card_secondary
+            } else {
+              lg::over(lg::surface().card, lg::alpha(lg::surface().row_hover, hover_t()))
+            }
+          }))
+          .edge(view::Live::By(fn() {
+            (lg::hairline_w, if lg::is_dark() { 0xFFFFFF18L } else { 0x00000010L })
+          }))
+          .shadow(view::Live::By(fn() {
+            if lg::is_dark() { (SP_6, SP_2, 0x00000030L) } else { (SP_6, SP_2, 0x00000012L) }
+          }))
+          shell_press(face, fn() { btn.pressed() })
+          shell_focus_ring(face, fn() { btn.focus_shown() }, SP_16)
+          let _ = shell_icon(face, ICON_INFO, size=IC_MD, color_by=fn() { lg::surface().ink_secondary })
+        })
+      },
+    )
+  })
+}
+
+///| Hairline under the field (inset like Arc's).
+pub fn shell_palette_rule(parent : view::View) -> Unit {
+  let _ = parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule
+    .height(view::Live::Is(Some(lg::hairline_w)))
+    .rigid()
+    .margin(view::Live::Is((SP_8, SP_0, SP_8, SP_6)))
+    .ground(view::Live::By(fn() { lg::surface().separator }))
+  })
+}
+
+///| The leading 24pt glyph for a row that is not a site: a monochrome glyph on a quiet plate (white over the
+///| selected fill).
+pub fn shell_palette_glyph(parent : view::View, icon_by : () -> String, selected : () -> Bool) -> Unit {
+  let _ = parent.box(fn(tile : view::View) -> Unit {
+    let _ = tile
+    .width(view::Live::Is(Some(SP_24)))
+    .height(view::Live::Is(Some(SP_24)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(shell_tile_radius(SP_24)))
+    .ground(view::Live::By(fn() { if selected() { 0xFFFFFF33L } else { lg::surface().card_secondary } }))
+    .points(view::Live::Is(false))
+    .center()
+    let _ = shell_icon_by(tile, icon_by, size=IC_MD, color_by=fn() {
+      if selected() { 0xFFFFFFFFL } else { lg::surface().ink_secondary }
+    })
+  })
+}
+
+///| Below this window width a palette row drops its trailing action text and keeps only the arrow pill, so the
+///| title is not cut down to make room for "Switch to Tab".
+pub let PALETTE_COMPACT_W : Double = 640.0
+
+///| Whether the palette is in a window narrow enough to drop the trailing action text.
+fn shell_palette_compact(v : view::View) -> Bool {
+  let w = v.window_w()
+  w > 0.0 && w < PALETTE_COMPACT_W
+}
+
+///| What a palette row shows.
+pub struct PaletteRowSpec {
+  ///| Accessible name (usually the title).
+  label : () -> String
+  title : () -> String
+  ///| Quiet text after the title (a site's host); "" for none.
+  detail : () -> String
+  ///| The trailing action ("Switch to Tab", "Open", "Search"); "" for none (then `hint` shows, if any).
+  action : () -> String
+  ///| A keyboard shortcut shown at the trailing edge of a row without an action ("⌘D").
+  hint : () -> String
+  ///| Draws the 24pt leading tile; told whether the row is selected.
+  leading : (view::View, () -> Bool) -> Unit
+}
+
+///| One palette row: a 48pt single-line button whose whole box is the press target and the only highlight.
+///| `selected` lights it; `on_point` is told when the pointer really moves over it (not when results slide under
+///| a still pointer), so the host moves the selection there without committing.
+pub fn shell_palette_row(
+  parent : view::View,
+  model : ShellModel,
+  spec : PaletteRowSpec,
+  selected : () -> Bool,
+  on_press : () -> Unit,
+  on_point : () -> Unit,
+  radius~ : Double = SP_10,
+) -> view::View {
+  let white = 0xFFFFFFFFL
+  let row_v = headless::button(
+    parent,
+    spec.label,
+    fn(_e) -> Unit { on_press() },
+    fn(row : view::View, btn : headless::Button) -> Unit {
+      // Silky-yet-instant 65ms selection handoff + subtle press sink on click.
+      let sel_t = shell_fade(row, selected, duration_ms=MO_SELECT_MS)
+      let press_t = shell_fade(row, fn() { btn.pressed() }, duration_ms=MO_PRESS_MS)
+      let _ = row
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(PALETTE_ROW_H)))
+      .rigid()
+      // SP_12 each side inside SP_4 row container = SP_16 total inset, matching the input icon's exact rail.
+      .padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0)))
+      .gap(view::Live::Is(SP_12))
+      .radius(view::Live::Is(radius))
+      .ground(view::Live::By(fn() { lg::alpha(shell_palette_selected(model), sel_t()) }))
+      .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - 0.012 * press_t() } }))
+      .focus_ring_theme()
+      let _ = row.box(fn(lead : view::View) -> Unit {
+        let _ = lead.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).rigid().center()
+        (spec.leading)(lead, selected)
+      })
+      let _ = row.box(fn(tw : view::View) -> Unit {
+        let _ = tw
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(SP_0)))
+        .min_width(view::Live::Is(Some(SP_0)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(SP_8))
+        .cut()
+        let _ = tw.box(fn(t1 : view::View) -> Unit {
+          let _ = t1.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(1.0)).cut()
+          let _ = <ui::Text
+            in={t1}
+            size={TX_CALLOUT}
+            weight={500}
+            color_by=>{if selected() { white } else { lg::surface().ink }}
+            text_by=>{(spec.title)()}
+          />.allow_ellipsis(view::Live::Is(true))
+        })
+        tw.show(fn() { (spec.detail)() != "" }, fn(t2 : view::View) -> Unit {
+          let _ = t2.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(10.0)).cut()
+          let _ = <ui::Text
+            in={t2}
+            size={TX_BODY}
+            color_by=>{if selected() { lg::alpha(white, 0.9) } else { shell_palette_ink_quiet() }}
+            text_by=>{(spec.detail)()}
+          />.allow_ellipsis(view::Live::Is(true))
+        })
+      })
+      row.show(fn() { (spec.action)() != "" }, fn(act : view::View) -> Unit {
+        let _ = act.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_12)).rigid()
+        // In a narrow window the title keeps the room: the arrow pill alone says there is an action.
+        act.show(fn() { !shell_palette_compact(act) }, fn(at : view::View) -> Unit {
+          let _ = at.rigid()
+          let _ = <ui::Text
+            in={at}
+            size={TX_CALLOUT}
+            weight={500}
+            color_by=>{if selected() { white } else { shell_palette_ink_quiet() }}
+            text_by=>{(spec.action)()}
+          />
+        })
+        let _ = act.box(fn(pill : view::View) -> Unit {
+          let pill_t = shell_fade(pill, selected, duration_ms=MO_SELECT_MS)
+          let _ = pill
+          .width(view::Live::Is(Some(SP_32)))
+          .height(view::Live::Is(Some(SP_32)))
+          .rigid()
+          .center()
+          .radius(view::Live::Is(SP_6))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() {
+            lg::over(lg::surface().card_secondary, lg::alpha(white, pill_t()))
+          }))
+          .scale(
+            view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.94 + 0.06 * pill_t() } }),
+            about=view::Pivot::At(0.5, 0.5),
+          )
+          .offset(view::Live::By(fn() {
+            if ui::reduced_motion() { (SP_0, SP_0) } else { (SP_2 * pill_t(), SP_0) }
+          }))
+          let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=IC_LG, color_by=fn() {
+            if selected() { shell_palette_selected(model) } else { shell_palette_ink_quiet() }
+          })
+        })
+      })
+      row.show(fn() { (spec.action)() == "" && (spec.hint)() != "" }, fn(h : view::View) -> Unit {
+        let _ = h.rigid()
+        let _ = <ui::Text
+          in={h}
+          size={TX_BODY}
+          weight={500}
+          color_by=>{if selected() { lg::alpha(white, 0.9) } else { shell_palette_ink_quiet() }}
+          text_by=>{(spec.hint)()}
+        />
+      })
+    },
+  )
+  let _ = row_v.on_pointer_moved(fn() {
+    if !signals::untracked(selected) {
+      on_point()
+    }
+  })
+  row_v
+}
+
+///| The keyboard-hints footer the info button shows (arrow keys, Enter, Escape).
+pub fn shell_palette_hints(parent : view::View, run_label : String) -> Unit {
+  let _ = parent.box(fn(ft : view::View) -> Unit {
+    let _ = ft.rigid().padding(view::Live::Is((SP_6, SP_4, SP_6, SP_0)))
+    shell_palette_rule(ft)
+    cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"))
+  })
+}

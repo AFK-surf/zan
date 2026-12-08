@@ -53,6 +53,7 @@ def take(source: str, start: str, end: str) -> str:
 
 HARNESS_CODE = (
     r"""
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -89,6 +90,7 @@ constexpr int IDC_OPTIONS = 40015;
 constexpr int IDC_BACK = 33000;
 constexpr int IDC_FORWARD = 33001;
 constexpr int IDC_RELOAD = 33002;
+constexpr int IDC_STOP = 33006;
 constexpr int IDC_CLOSE_TAB = 34015;
 constexpr int IDC_RESTORE_TAB = 34028;
 constexpr int IDC_DEV_TOOLS = 40004;
@@ -154,19 +156,28 @@ struct FilePath {
 struct Value {
   string str;
   bool is_str = false;
+  int i = 0;
+  bool is_int = false;
   bool b = false;
   explicit Value(string s) : str(std::move(s)), is_str(true) {}
   explicit Value(const char* s) : str(s), is_str(true) {}
+  explicit Value(int v) : i(v), is_int(true) {}
   explicit Value(bool v) : b(v) {}
   const string* GetIfString() const { return is_str ? &str : nullptr; }
+  std::optional<int> GetIfInt() const { return is_int ? std::optional<int>(i) : std::nullopt; }
 };
 
 struct DictValue : std::map<string, Value> {
   using std::map<string, Value>::map;
   void Set(string k, string v) { insert_or_assign(std::move(k), Value(std::move(v))); }
+  void Set(string k, int v) { insert_or_assign(std::move(k), Value(v)); }
   const string* FindString(const string& k) const {
     auto it = find(k);
     return it == end() ? nullptr : it->second.GetIfString();
+  }
+  std::optional<int> FindInt(const string& k) const {
+    auto it = find(k);
+    return it == end() ? std::nullopt : it->second.GetIfInt();
   }
 };
 
@@ -520,6 +531,61 @@ struct RenameHarness {
   }
 };
 
+// Minimal TabStripModel + real `moveTab` handler extracted from zan_invar_sidebar.cc:
+struct FakeTabEntry {
+  int id = 0;
+  bool pinned = false;
+};
+struct FakeTabStripModel {
+  std::vector<FakeTabEntry> tabs;
+  int count() const { return static_cast<int>(tabs.size()); }
+  bool IsTabPinned(int idx) const { return tabs[idx].pinned; }
+  int IndexOfFirstNonPinnedTab() const {
+    int i = 0;
+    while (i < count() && tabs[i].pinned) ++i;
+    return i;
+  }
+  void MoveWebContentsAt(int from, int to, bool) {
+    if (from == to) return;
+    FakeTabEntry item = tabs[from];
+    tabs.erase(tabs.begin() + from);
+    tabs.insert(tabs.begin() + to, item);
+  }
+  std::vector<int> Ids() const {
+    std::vector<int> out;
+    for (const auto& t : tabs) out.push_back(t.id);
+    return out;
+  }
+};
+std::optional<int> FindTabIndexById(const FakeTabStripModel* m, int id) {
+  if (!m) return std::nullopt;
+  for (int i = 0; i < m->count(); ++i) {
+    if (m->tabs[i].id == id) return i;
+  }
+  return std::nullopt;
+}
+struct MoveTabHarness {
+  FakeTabStripModel* model = nullptr;
+  bool last_ok = false;
+  string last_err;
+  void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
+    last_ok = ok;
+    last_err = v.GetIfString() ? *v.GetIfString() : (ok ? "ok" : "err");
+  }
+  void InvokeMoveTab(const base::DictValue& params) {
+    int32_t reply_surface_id = 1;
+    uint64_t req_id = 1;
+    const string method = "moveTab";
+"""
+    + take(
+        SIDEBAR_SRC,
+        '  if (method == "moveTab") {',
+        '  if (method == "setTabPinned") {',
+    )
+    + r"""
+  }
+};
+
 }  // namespace zan
 
 int main() {
@@ -558,6 +624,7 @@ int main() {
                                          "toggle_sidebar", "open_settings"}),
          "1h: all 6 shortcut commands forwarded with exact action names");
   Expect(ResolveCommandId("savePage") == IDC_SAVE_PAGE &&
+             ResolveCommandId("stop") == IDC_STOP &&
              ResolveCommandId("openSettings") == IDC_OPTIONS,
          "1h2: explicit savePage and openSettings commands resolve to M159 command IDs");
   {
@@ -699,6 +766,79 @@ int main() {
   rn.InvokeRename(req);
   Expect(!rn.last_ok && rn.last_err == "off_the_record_disallowed",
          "4f: OTR window rejected on renameProfile");
+
+  // =========================================================================
+  // 5. [P1] moveTab RPC same-group reorder & pinned/unpinned clamping
+  // =========================================================================
+  FakeTabStripModel tsm;
+  tsm.tabs = {{10, true}, {11, true}, {1, false}, {2, false}, {3, false}};
+  MoveTabHarness mv{&tsm, false, ""};
+  {
+    base::DictValue p;
+    p.Set("id", 3);
+    p.Set("beforeId", 1);
+    mv.InvokeMoveTab(p);
+    Expect(mv.last_ok && tsm.Ids() == std::vector<int>({10, 11, 3, 1, 2}),
+           "5a: drag Today Tab 3 before Tab 1 reorders to [3, 1, 2]");
+  }
+  {
+    base::DictValue p;
+    p.Set("id", 3);
+    p.Set("beforeId", 2);
+    mv.InvokeMoveTab(p);
+    Expect(mv.last_ok && tsm.Ids() == std::vector<int>({10, 11, 1, 3, 2}),
+           "5b: drag Today Tab 3 down before Tab 2 reorders to [1, 3, 2]");
+  }
+  {
+    base::DictValue p;
+    p.Set("id", 1);
+    p.Set("toIndex", 4);
+    mv.InvokeMoveTab(p);
+    Expect(mv.last_ok && tsm.Ids() == std::vector<int>({10, 11, 3, 2, 1}),
+           "5c: moveTab toIndex moves Today Tab 1 to end [3, 2, 1]");
+  }
+  {
+    base::DictValue p;
+    p.Set("id", 11);
+    p.Set("beforeId", 10);
+    mv.InvokeMoveTab(p);
+    Expect(mv.last_ok && tsm.Ids() == std::vector<int>({11, 10, 3, 2, 1}),
+           "5d: pinned tab reorders inside pinned range [11, 10]");
+  }
+  {
+    base::DictValue p;
+    p.Set("id", 11);
+    p.Set("toIndex", 4);
+    mv.InvokeMoveTab(p);
+    Expect(mv.last_ok && tsm.Ids() == std::vector<int>({10, 11, 3, 2, 1}),
+           "5e: pinned tab toIndex clamps to pinned section [0..first_non_pinned-1]");
+  }
+  {
+    base::DictValue p;
+    p.Set("id", 3);
+    p.Set("toIndex", 0);
+    mv.InvokeMoveTab(p);
+    Expect(mv.last_ok && tsm.Ids() == std::vector<int>({10, 11, 3, 2, 1}),
+           "5f: unpinned tab toIndex clamps to unpinned section [first_non_pinned..count-1]");
+  }
+  {
+    base::DictValue p;
+    p.Set("id", 999);
+    p.Set("beforeId", 1);
+    mv.InvokeMoveTab(p);
+    Expect(!mv.last_ok && mv.last_err == "invalid_move" &&
+               tsm.Ids() == std::vector<int>({10, 11, 3, 2, 1}),
+           "5g: invalid tab id rejected without mutating TabStripModel");
+  }
+  {
+    base::DictValue p;
+    p.Set("id", 3);
+    p.Set("toIndex", 99);
+    mv.InvokeMoveTab(p);
+    Expect(!mv.last_ok && mv.last_err == "invalid_move" &&
+               tsm.Ids() == std::vector<int>({10, 11, 3, 2, 1}),
+           "5h: out-of-range toIndex rejected without mutating TabStripModel");
+  }
 
   std::cout << "MULTIPROFILE_UX_TEST_PASS assertions=" << g_assertions << "\n";
   return 0;

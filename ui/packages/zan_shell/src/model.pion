@@ -92,6 +92,7 @@ pub struct SidebarSnapshot {
   pub active_profile_id : String
   pub active_space_id : String
   pub is_off_the_record : Bool
+  pub dark_mode : Bool
   pub active_tab_id : Int
   pub active_url : String
   pub can_go_back : Bool
@@ -118,6 +119,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     active_profile_id: "",
     active_space_id: "",
     is_off_the_record: false,
+    dark_mode: false,
     active_tab_id: -1,
     active_url: "",
     can_go_back: false,
@@ -360,6 +362,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         active_profile_id: json_str(root, "activeProfileId", ""),
         active_space_id: json_str(root, "activeSpaceId", ""),
         is_off_the_record: json_bool(root, "isOffTheRecord", false),
+        dark_mode: json_bool(root, "darkMode", false),
         active_tab_id: json_int(root, "activeTabId", -1),
         active_url: json_str(root, "activeUrl", ""),
         can_go_back: json_bool(root, "canGoBack", false),
@@ -432,6 +435,17 @@ pub fn json_obj_overlay(intent : String, ov_scope : String) -> String {
   codec::Json::object(m).stringify()
 }
 
+/// Encodes `{"intent": ..., "scope": ..., "initialQuery": ...}` for `openCommandOverlay`.
+pub fn json_obj_overlay_query(intent : String, ov_scope : String, initial_query : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("intent", codec::Json::string(intent))
+  m.set("scope", codec::Json::string(ov_scope))
+  if initial_query != "" {
+    m.set("initialQuery", codec::Json::string(initial_query))
+  }
+  codec::Json::object(m).stringify()
+}
+
 /// Encodes `{"id": profile_id, "spaceId": space_id}` for `showProfileInWindow`.
 pub fn json_obj_space_switch(profile_id : String, space_id : String) -> String {
   let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
@@ -464,11 +478,46 @@ pub fn json_obj_str2(k1 : String, v1 : String, k2 : String, v2 : String) -> Stri
   codec::Json::object(m).stringify()
 }
 
+/// Encodes `{"id": <tab_id>, "folderId": "<folder_id>", "spaceId": "<space_id>"}` for `moveTabToFolder`.
+pub fn json_obj_move_tab_to_folder(tab_id : Int, folder_id : String, space_id : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::number(tab_id.to_double()))
+  m.set("folderId", codec::Json::string(folder_id))
+  if space_id != "" && space_id != "default" {
+    m.set("spaceId", codec::Json::string(space_id))
+  }
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"id": <tab_id>, "beforeId": <before_id>}` for `moveTab`.
+pub fn json_obj_move_tab_before(tab_id : Int, before_id : Int) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::number(tab_id.to_double()))
+  m.set("beforeId", codec::Json::number(before_id.to_double()))
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"id": <tab_id>, "toIndex": <to_index>}` for `moveTab`.
+pub fn json_obj_move_tab_index(tab_id : Int, to_index : Int) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::number(tab_id.to_double()))
+  m.set("toIndex", codec::Json::number(to_index.to_double()))
+  codec::Json::object(m).stringify()
+}
+
+/// Process-shared user theme override ("system" | "light" | "dark") so opening a second
+/// window never resets an explicit Dark/Light choice made in Settings on another window.
+pub let zan_theme_override : signals::Signal[String] = signals::signal("system")
+
 /// Per-surface fine-grained reactive sidebar state (one instance per Chromium window).
 pub struct SidebarStore {
   pub surface_id : Int
   pub snapshot : signals::Signal[SidebarSnapshot]
+  pub snapshot_rev : signals::Signal[Int]
+  pub dark_mode : signals::Signal[Bool]
+  pub theme_override : signals::Signal[String]
   pub active_tab_id : signals::Signal[Int]
+  pub active_url : signals::Signal[String]
   pub active_profile_id : signals::Signal[String]
   pub active_space_id : signals::Signal[String]
   pub is_off_the_record : signals::Signal[Bool]
@@ -481,17 +530,21 @@ pub struct SidebarStore {
   pub archive_page : signals::Signal[Int]
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
+  pub active_folder_menu_id : signals::Signal[String]
   pub status_notice : signals::Signal[String]
   pub confirm_delete_profile_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub overlay_open : signals::Signal[Bool]
+  pub overlay_seq : signals::Signal[Int]
   pub overlay_intent : signals::Signal[String]
   pub overlay_scope : signals::Signal[String]
   pub overlay_selected_index : signals::Signal[Int]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
+  pub command_bar_field : ui::Field
+  pub tab_search_field : ui::Field
   pub new_profile_field : ui::Field
   pub rename_profile_field : ui::Field
   pub new_space_field : ui::Field
@@ -532,7 +585,11 @@ pub fn SidebarStore::new(
   SidebarStore::{
     surface_id,
     snapshot: signals::signal(SidebarSnapshot::empty()),
+    snapshot_rev: signals::signal(0),
+    dark_mode: signals::signal(false),
+    theme_override: zan_theme_override,
     active_tab_id: signals::signal(-1),
+    active_url: signals::signal(""),
     active_profile_id: signals::signal(""),
     active_space_id: signals::signal(""),
     is_off_the_record: signals::signal(false),
@@ -545,17 +602,21 @@ pub fn SidebarStore::new(
     archive_page: signals::signal(0),
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
+    active_folder_menu_id: signals::signal(""),
     status_notice: signals::signal(""),
     confirm_delete_profile_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     overlay_open: signals::signal(false),
+    overlay_seq: signals::signal(0),
     overlay_intent: signals::signal("command"),
     overlay_scope: signals::signal("all"),
     overlay_selected_index: signals::signal(0),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
+    command_bar_field: ui::Field::new(),
+    tab_search_field: ui::Field::new(),
     new_profile_field: ui::Field::new(),
     rename_profile_field: ui::Field::new(),
     new_space_field: ui::Field::new(),
@@ -732,10 +793,11 @@ pub fn SidebarStore::handle_invoke_reply(
       return
     }
     if ok {
-      // PushSnapshot runs before Reply on a successful profile switch, so
+      // PushSnapshot runs before Reply on a successful profile/space switch, so
       // active_profile_id has already moved to the target Profile; only close
-      // Settings when the switch actually succeeded (not superseded `false`).
-      if payload_json != "false" && self.overlay_open.get() && self.overlay_intent.get() == "settings" {
+      // the overlay (Settings or Command Bar) when the switch actually succeeded
+      // (not superseded `false`).
+      if payload_json != "false" && self.overlay_open.get() {
         (self.invoke)("overlayClose", "{}")
       }
     } else if origin_profile == "" || origin_profile == self.active_profile_id.get() {
@@ -803,6 +865,18 @@ pub fn SidebarStore::archived_signal(self : SidebarStore, aid : String) -> signa
       self.archived_signals[aid] = sig
       sig
     }
+  }
+}
+
+pub fn SidebarStore::active_overlay_field(self : SidebarStore) -> ui::Field {
+  let intent = self.overlay_intent.untracked()
+  let sc = self.overlay_scope.untracked()
+  if sc == "tabs" && intent != "settings" {
+    self.tab_search_field
+  } else if intent == "command" && sc != "tabs" {
+    self.command_bar_field
+  } else {
+    self.overlay_query_field
   }
 }
 
@@ -1016,6 +1090,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.archive_page.set(0)
     self.new_folder_open.set(false)
     self.new_folder_field.set("")
+    self.active_folder_menu_id.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.rename_profile_id.set("")
@@ -1035,8 +1110,15 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.archive_page.set(0)
   }
 
+  let active_fmenu = self.active_folder_menu_id.get()
+  if active_fmenu != "" && !seen_folders.contains(active_fmenu) {
+    self.active_folder_menu_id.set("")
+  }
   self.snapshot.set(snap)
+  self.snapshot_rev.set(self.snapshot_rev.untracked() + 1)
+  self.dark_mode.set(snap.dark_mode)
   self.active_tab_id.set(snap.active_tab_id)
+  self.active_url.set(snap.active_url)
   self.active_profile_id.set(snap.active_profile_id)
   self.active_space_id.set(snap.active_space_id)
   self.is_off_the_record.set(snap.is_off_the_record)
@@ -1056,17 +1138,21 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
-    self.overlay_query_field.set(snap.overlay.initial_query)
+    self.overlay_query_field.set(if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })
+    self.command_bar_field.set(if snap.overlay.intent == "command" && snap.overlay.ov_scope != "tabs" { snap.overlay.initial_query } else { "" })
+    self.tab_search_field.set(if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
     self.new_profile_field.set("")
     self.new_space_field.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
+    self.overlay_seq.set(snap.overlay.seq)
     if snap.overlay.intent != "settings" {
-      self.overlay_query_field.focus()
+      let target_field = self.active_overlay_field()
+      target_field.focus()
       if snap.overlay.initial_query != "" {
-        self.overlay_query_field.set_selection(0, snap.overlay.initial_query.length())
+        target_field.set_selection(0, snap.overlay.initial_query.length())
       }
     }
   } else if snap.overlay.open && snap.active_profile_id != self.overlay_profile_id.v {
@@ -1074,6 +1160,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     // Profile's unsubmitted drafts so they can NEVER submit into Profile B.
     self.overlay_profile_id.v = snap.active_profile_id
     self.overlay_query_field.set("")
+    self.command_bar_field.set("")
+    self.tab_search_field.set("")
     self.new_profile_field.set("")
     self.new_space_field.set("")
     self.status_notice.set("")

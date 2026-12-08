@@ -1,0 +1,2988 @@
+///| Farview Desktop Shell 3 — ShellFrame (pure Pion-JSX `.pion`).
+///|
+///| Layout:
+///| 1. The window frame is one quiet color taken from the active Space (`shell_frame_color`). The docked sidebar
+///|    sits straight on it with no box of its own; the page is the single solid card, inset `SHELL_FRAME_GAP` from
+///|    the frame on every side, with one soft shadow.
+///| 2. With the sidebar docked there is no toolbar: the traffic lights, navigation buttons and the address field
+///|    live at the top of the sidebar, so the page starts 8pt below the window top. With the sidebar hidden or the
+///|    window narrower than 720pt, a 40pt toolbar row carries the same controls above the card.
+///| 3. Editing the address opens a command palette centered over the page (dense single-layer glass), holding the
+///|    field and the keyed suggestion rows; Escape, a click outside or leaving focus restores the verified URL.
+///| 4. Lists (favorites, folders, tabs, spaces, suggestions) are keyed `View::each`; hover-only controls mount
+///|    with `show` (never `alpha = 0`); hover washes ease in and out with `shell_fade`.
+///| 5. Primary `PaneSlot` mounts once (live == 1, mount delta == 0 across all layout/resize/swap); Secondary
+///|    `PaneSlot` is reused across `Split <-> Peek` and unmounts cleanly on `Single`.
+
+import "headless"
+import "hostapi"
+import "icons"
+import "lg"
+import "motion"
+import "paint"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+///| Height of the toolbar row shown above the page when the sidebar is not docked.
+///| Overlays anchored "below the toolbar" use this as their top offset in every layout.
+pub let SHELL_TITLEBAND_H : Double = 40.0 // SP_40 (literal: package-level lets initialize in file order)
+pub let SHELL_PILL_H : Double = 32.0 // SP_32
+pub let SHELL_SIDEBAR_W_WIDE : Double = 240.0 // SP_160 + SP_80
+pub let SHELL_SIDEBAR_W_NARROW : Double = 208.0 // SP_160 + SP_48
+pub let SHELL_SIDEBAR_BREAKPOINT : Double = 720.0
+pub let SHELL_COMPACT_BREAKPOINT : Double = 560.0
+pub let SHELL_CANVAS_GAP : Double = 8.0 // SP_8
+pub let SHELL_TRAFFIC_LIGHT_INSET : Double = 80.0 // SP_80
+///| Trailing room kept clear in the 40pt toolbar for the app's own top-right window controls on Windows/Linux
+///| (SP_8 lead + 3 * SP_32 buttons + 2 * SP_2 gaps + SP_8 right edge = 116pt).
+pub let SHELL_WINDOW_KEYS_ROOM : Double = 116.0 // SP_8 + 3*SP_32 + 2*SP_2 + SP_8
+///| Minimum draggable titleband room kept on each side of the centered address capsule on Windows/Linux when docked.
+pub let SHELL_WIN_BAND_DRAG_MIN : Double = 48.0 // SP_48
+pub let SHELL_SPLIT_BAR_H : Double = 0.0 // SP_0
+pub let SHELL_PEEK_BAR_H : Double = 40.0 // SP_40
+
+///| Optional production host hooks for `build_shell_frame`.
+///| Keeps `shell_ui` 100% pure (zero host/net/stage/wire dependencies) while allowing
+///| `pion/cmd/app` to plug in live top strips, bottom docks, context menus, and badges.
+pub struct ShellHostHooks {
+  pub on_address_bar_view : Option[(view::View) -> Unit]
+  pub on_omnibox_panel_view : Option[(view::View) -> Unit]
+  pub top_strip : Option[(view::View) -> Unit]
+  pub bottom_dock : Option[(view::View) -> Unit]
+  pub sidebar_filter_slot : Option[(view::View) -> Unit]
+  pub sidebar_folder_create_slot : Option[(view::View) -> Unit]
+  pub address_trailing_slot : Option[(view::View) -> Unit]
+  ///| Non-pressable state marks inside the Address Bar's own press box, after the host text (e.g. a page zoom
+  ///| that is not 100%): they show a state without taking any of the field's width away from its target.
+  pub address_inline_slot : Option[(view::View) -> Unit]
+  pub on_site_info : Option[() -> Unit]
+  pub on_nav_history : Option[(Int, Double) -> Unit]
+  pub on_tab_context : Option[(String, Double) -> Unit]
+  pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
+  pub on_folder_context : Option[(String, Double) -> Unit]
+  pub on_space_header_click : Option[() -> Unit]
+  pub on_tab_count_click : Option[() -> Unit]
+  pub hide_demo_export_pdf : Bool
+  pub peek_can_back : Option[() -> Bool]
+  pub peek_can_forward : Option[() -> Bool]
+  pub command_bar : Option[CommandBarProps]
+  pub tab_search : Option[TabSearchProps]
+  pub body_overlays : Option[(view::View) -> Unit]
+  ///| Whether the page in a pane is loading (drawn as the load line along that card's top edge). Without it, the
+  ///| active pane's card shows `ShellModel::loading`.
+  pub pane_loading : Option[(PaneId) -> Bool]
+  ///| A download the page started, shown at the foot of the sidebar while it runs (and a moment after), pressing
+  ///| it opens Downloads.
+  pub downloads_activity : Option[() -> ShellDownloadActivity]
+  pub on_downloads_activity : Option[() -> Unit]
+  ///| Called with `true` when interactive sidebar/split divider drag starts and `false` on release.
+  pub on_interactive_resize : Option[(Bool) -> Unit]
+}
+
+///| What the sidebar's download row shows.
+pub struct ShellDownloadActivity {
+  pub visible : Bool
+  ///| the file running (or the last one), and how many more run with it
+  pub name : String
+  pub more : Int
+  ///| 0...1, or below 0 while the size is not known (an indeterminate band)
+  pub progress : Double
+  pub done : Bool
+  pub failed : Bool
+}
+
+pub fn ShellDownloadActivity::none() -> ShellDownloadActivity {
+  ShellDownloadActivity::{ visible: false, name: "", more: 0, progress: -1.0, done: false, failed: false }
+}
+
+pub fn ShellHostHooks::empty() -> ShellHostHooks {
+  ShellHostHooks::{
+    on_address_bar_view: None,
+    on_omnibox_panel_view: None,
+    top_strip: None,
+    bottom_dock: None,
+    sidebar_filter_slot: None,
+    sidebar_folder_create_slot: None,
+    address_trailing_slot: None,
+    address_inline_slot: None,
+    on_site_info: None,
+    on_nav_history: None,
+    on_tab_context: None,
+    on_tab_hover: None,
+    on_folder_context: None,
+    on_space_header_click: None,
+    on_tab_count_click: None,
+    hide_demo_export_pdf: false,
+    peek_can_back: None,
+    peek_can_forward: None,
+    command_bar: None,
+    tab_search: None,
+    body_overlays: None,
+    downloads_activity: None,
+    on_downloads_activity: None,
+    on_interactive_resize: None,
+    pane_loading: None,
+  }
+}
+
+fn shell_pane_label(url : String, title : String) -> String {
+  let host = proto::split_pane_display_host(url)
+  if host != "" && host != "file:" && host != "about:blank" {
+    return host
+  }
+  let t = title.trim()
+  if t != "" {
+    return t
+  }
+  let u = url.trim()
+  let mut last_slash = -1
+  let mut i = 0
+  while i < u.length() {
+    if u.code_unit_at(i).to_int() == 0x2F {
+      last_slash = i
+    }
+    i += 1
+  }
+  if last_slash >= 0 && last_slash + 1 < u.length() {
+    let base = u.slice(last_slash + 1, u.length())
+    if base != "" {
+      return base
+    }
+  }
+  if host != "" { host } else { "about:blank" }
+}
+
+///| Computes the page card corner radius concentrically from the window corner radius,
+///| preserving a crisp GPU-clipped rounded card corner on both macOS and Windows.
+pub fn shell_canvas_radius() -> Double {
+  let win_r = ui::tree_corner_roots_now().window
+  let outer = if win_r > 0.0 { win_r } else { SP_20 }
+  let r = lg::concentric(outer, SHELL_CANVAS_GAP)
+  if r < SP_12 { SP_12 } else { r }
+}
+
+///| Minimum docked sidebar width (pt): `proto::SETTINGS_SIDEBAR_W_MIN` normally, and at least
+///| `inset + 4 * SP_32 + SP_8` (216pt) while macOS inset traffic lights sit in the sidebar's top row so the four
+///| 32pt navigation buttons never touch or overflow into the page column. Defaults `inset` to the live macOS
+///| traffic-light clearance so callers outside `shell_frame` stay aligned with the rendered sidebar.
+pub fn shell_sidebar_min_width(inset~ : Double = shell_live_traffic_light_inset()) -> Double {
+  if inset > 0.0 {
+    let need = inset + SP_32 * 4.0 + SP_8
+    if need > proto::SETTINGS_SIDEBAR_W_MIN { need } else { proto::SETTINGS_SIDEBAR_W_MIN }
+  } else {
+    proto::SETTINGS_SIDEBAR_W_MIN
+  }
+}
+
+///| The widest the docked sidebar is drawn in a window `window_w` wide: the stored bound
+///| (`proto::SETTINGS_SIDEBAR_W_MAX`, which the edge handle and the settings share), and never so wide that the page
+///| keeps under 360pt (but never under `shell_sidebar_min_width(inset)`).
+pub fn shell_sidebar_max_width(window_w : Double, inset~ : Double = shell_live_traffic_light_inset()) -> Double {
+  let min_w = shell_sidebar_min_width(inset=inset)
+  let room = window_w - 360.0
+  let cap = if room < proto::SETTINGS_SIDEBAR_W_MAX { room } else { proto::SETTINGS_SIDEBAR_W_MAX }
+  if cap > min_w { cap } else { min_w }
+}
+
+///| Computes effective docked sidebar width for a window width and dock state.
+pub fn shell_sidebar_width(
+  window_w : Double,
+  sidebar_open : Bool,
+  custom_w~ : Double = 0.0,
+  inset~ : Double = shell_live_traffic_light_inset(),
+) -> Double {
+  let min_w = shell_sidebar_min_width(inset=inset)
+  if !sidebar_open || window_w < SHELL_SIDEBAR_BREAKPOINT {
+    0.0
+  } else if custom_w >= proto::SETTINGS_SIDEBAR_W_MIN {
+    let cap = shell_sidebar_max_width(window_w, inset=inset)
+    let lo = if custom_w < min_w { min_w } else { custom_w }
+    if lo > cap { cap } else { lo }
+  } else if window_w < 960.0 {
+    if SHELL_SIDEBAR_W_NARROW < min_w { min_w } else { SHELL_SIDEBAR_W_NARROW }
+  } else {
+    SHELL_SIDEBAR_W_WIDE
+  }
+}
+
+///| Whether the sidebar is docked (on the frame, carrying the navigation row and the address field).
+pub fn shell_sidebar_docked(dock : DockState, window_w : Double) -> Bool {
+  dock.sidebar_open && window_w >= SHELL_SIDEBAR_BREAKPOINT
+}
+
+///| Whether the current platform draws its own top-right window buttons (Minimize / Maximize / Close) when
+///| `window_inset` removes the system title bar: Windows (3) and Linux (5). macOS (0) uses system traffic lights.
+pub fn shell_platform_owns_window_keys() -> Bool {
+  let p = ui::platform()
+  p == 3 || p == 5
+}
+
+///| Whether the live window draws its own top-right window controls (Windows/Linux with an inset window, not fullscreen).
+pub fn shell_live_window_keys_own() -> Bool {
+  ui::window_inset_now() && shell_platform_owns_window_keys()
+}
+
+///| Whether the shell frame draws its own top-right window controls (supports deterministic test/shot override).
+pub fn shell_window_keys_own(model : ShellModel) -> Bool {
+  if !shell_platform_owns_window_keys() {
+    return false
+  }
+  match model.window_inset_override {
+    Some(px) => px > 0.0
+    None => ui::window_inset_now()
+  }
+}
+
+///| Whether this shell frame currently owns an inset fused titleband (Windows/Linux custom window controls or macOS
+///| inset traffic lights).
+pub fn shell_inset_active(model : ShellModel) -> Bool {
+  shell_window_keys_own(model) || shell_traffic_light_inset(model) > 0.0
+}
+
+///| Maximum width of the centered address capsule inside the Windows/Linux 40pt fused top bar: capped at
+///| `SHELL_PALETTE_W`, and reserves at least `SHELL_WIN_BAND_DRAG_MIN` (48pt) of draggable titleband on each side
+///| when docked (or when collapsed with room to spare) while keeping the capsule at least 224pt wide when possible.
+fn shell_win_band_capsule_max_w(avail : Double, docked : Bool) -> Double {
+  let min_cap = SP_160 + SP_64
+  let reserve = if docked || avail >= SP_160 + SP_128 {
+    2.0 * SHELL_WIN_BAND_DRAG_MIN
+  } else {
+    SP_0
+  }
+  let target = avail - reserve
+  let desired = if reserve > 0.0 && target < min_cap { min_cap } else { target }
+  let capped = if desired > avail { avail } else { desired }
+  let clamped = if capped > SHELL_PALETTE_W { SHELL_PALETTE_W } else { capped }
+  if clamped > SP_128 { clamped } else if avail > SP_0 { avail } else { SP_128 }
+}
+
+///| Window-space `(x, w)` of the centered address capsule in the Windows/Linux 40pt fused top bar for a given
+///| window width, dock state and sidebar width. Shared by FLIP motion so sidebar toggling glides monotonically
+///| from old to new bounds without ever jumping or overlapping window controls or sidebar navigation.
+fn shell_win_band_capsule_rect(window_w : Double, docked : Bool, sb_w : Double) -> (Double, Double) {
+  let row_left = if docked { sb_w + SP_8 } else { SP_8 + shell_toolbar_lead_w(window_w) }
+  let avail0 = window_w - row_left - SHELL_WINDOW_KEYS_ROOM
+  let avail = if avail0 > SP_128 { avail0 } else { SP_128 }
+  let w = shell_win_band_capsule_max_w(avail, docked)
+  (row_left + (avail - w) * 0.5, w)
+}
+
+///| Window y where the page column's content (top strip, page card, overlays anchored "below the toolbar") starts:
+///| `SHELL_CANVAS_GAP` while the sidebar is docked on macOS/non-inset (no toolbar), `SHELL_TITLEBAND_H` when the
+///| toolbar row shows (window narrower than 720pt or sidebar hidden) or when Windows/Linux draws its own top-right
+///| window controls in a fused 40pt titleband above the page card.
+pub fn shell_content_top_for(
+  dock : DockState,
+  window_w : Double,
+  own_window_keys~ : Bool = shell_live_window_keys_own(),
+) -> Double {
+  if shell_sidebar_docked(dock, window_w) && !own_window_keys { SHELL_CANVAS_GAP } else { SHELL_TITLEBAND_H }
+}
+
+///| `shell_content_top_for` for a `ShellModel`.
+pub fn shell_content_top(model : ShellModel, window_w : Double) -> Double {
+  shell_content_top_for(model.dock(), window_w, own_window_keys=shell_window_keys_own(model))
+}
+
+///| Whether the toolbar row (sidebar not docked) carries Forward and Reload; below 560pt it keeps Toggle and Back.
+pub fn shell_toolbar_shows_forward(window_w : Double) -> Bool {
+  window_w >= SHELL_COMPACT_BREAKPOINT
+}
+
+///| Width of the toolbar row in front of the address field: its buttons (32pt each, SP_4 apart; Forward and Reload
+///| touch) and the address row's SP_4 lead. Mirrors the toolbar built in `build_shell_frame_with_probe`.
+fn shell_toolbar_lead_w(window_w : Double) -> Double {
+  let base = SP_32 + SP_4 + SP_32 + SP_4
+  let fwd = if shell_toolbar_shows_forward(window_w) { SP_32 + SP_32 + SP_4 } else { SP_0 }
+  base + fwd + SP_4
+}
+
+
+///| The live macOS traffic-light clearance for callers without a `ShellModel` (no test override).
+///| Always 0 on Windows and Linux, where window controls sit at the top-right instead.
+pub fn shell_live_traffic_light_inset() -> Double {
+  if ui::window_inset_now() && !shell_platform_owns_window_keys() { SHELL_TRAFFIC_LIGHT_INSET } else { 0.0 }
+}
+
+///| Computes dynamic macOS traffic-light clearance (supports deterministic test/shot override).
+///| Always 0 on Windows and Linux, where window controls sit at the top-right instead.
+pub fn shell_traffic_light_inset(model : ShellModel) -> Double {
+  if shell_platform_owns_window_keys() {
+    return 0.0
+  }
+  match model.window_inset_override {
+    Some(px) => if px > 0.0 { px } else { 0.0 }
+    None => if ui::window_inset_now() { SHELL_TRAFFIC_LIGHT_INSET } else { 0.0 }
+  }
+}
+
+///| Flat icon button used inside floating glass (Peek header, capture sheet): the shell's icon face.
+fn bar_icon_btn(
+  parent : view::View,
+  label : String,
+  icon_name : String,
+  on_press : () -> Unit,
+  active~ : () -> Bool = fn() { false },
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = shell_icon_face_btn(parent, fn() { label }, on_press, fn() { icon_name }, active=active, disabled=disabled)
+}
+
+fn shell_space_name(model : ShellModel) -> String {
+  let sid = model.active_space_id()
+  let list = model.spaces()
+  let mut i = 0
+  while i < list.length() {
+    if list[i].id == sid {
+      return list[i].name
+    }
+    i += 1
+  }
+  "Work"
+}
+
+///| The page-load line of one page card: 2pt along the card's top edge in the Space accent, inside the card's
+///| rounded clip and laid over the page, so the card and its Stage keep their frame when a load starts or ends.
+///| It fades in (MO_HOVER_MS) and creeps toward MO_LOAD_CREEP of the width (MO_LOAD_CREEP_MS, eased out); when
+///| the load ends it runs to the end while it fades out; a load starting during that fade takes it up from where it
+///| is. Reduced motion: full width, opacity only. Already loading when built: shown at once.
+fn shell_page_progress(card : view::View, model : ShellModel, loading : () -> Bool) -> Unit {
+  let shown = shell_fade(card, loading)
+  let reach = motion::NodeWay::new(if signals::untracked(loading) { MO_LOAD_CREEP } else { 0.0 })
+  card.reacts(loading, fn(on : Bool) -> Unit {
+    if ui::reduced_motion() {
+      reach.put(1.0)
+    } else if on {
+      // A load that starts while the last one's line still fades out (a redirect, a link pressed as a load ends)
+      // takes the line up where it is: the fade turns back, and the width never jumps back to 0 under it.
+      let cur = reach.shown(card)
+      if signals::untracked(shown) <= 0.0 {
+        reach.put(0.0)
+        reach.go(card, MO_LOAD_CREEP, shell_spec(MO_LOAD_CREEP_MS))
+      } else if cur < MO_LOAD_CREEP {
+        reach.go(card, MO_LOAD_CREEP, shell_spec(MO_LOAD_CREEP_MS))
+      } else {
+        reach.put(cur)
+      }
+    } else {
+      reach.go(card, 1.0, shell_spec(MO_HOVER_MS))
+    }
+  }, at_start=false)
+  let _ = card.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+    .height(view::Live::Is(Some(SP_2)))
+    .width(view::Live::By(fn() {
+      let _ = card.laid_size_told()
+      let (_, _, cw, _) = card.placed_window_now()
+      Some(cw * reach.shown(card))
+    }))
+    .points(view::Live::Is(false))
+    .says(view::Live::By(fn() {
+      if loading() || shown() > 0.0 { Some(view::said(view::Role::Group, label="Page Loading")) } else { None }
+    }))
+    .alpha(view::Live::By(shown))
+    .ground(view::Live::By(fn() { lg::alpha(shell_space_accent(model), 0.8) }))
+  })
+}
+
+///| How close to the middle a Split View drag holds at exactly 0.5 (the soft detent).
+let SPLIT_DETENT : Double = 0.015
+
+///| A folder opening (its children coming in, its chevron turning) and closing (faster): ms.
+let FOLDER_OPEN_MS : Double = 180.0
+let FOLDER_CLOSE_MS : Double = 120.0
+
+///| A row closing (a tab closed by its X, a folder's children as it closes) fades out over this long, from its first
+///| frame, so its text is never seen cut by the height closing under it: ms.
+pub let LIST_FADE_OUT_MS : Double = 80.0
+
+///| One frame: a row faded out is told to close this long after its fade ends, once that end is drawn.
+let LIST_FADE_FRAME_MS : Double = 16.0
+
+///| A folder's chevron turned open: a quarter turn (radians), right to down.
+let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
+
+///| The tab a person closed by its X: its row fades out over LIST_FADE_OUT_MS, then the close is told as a transition
+///| (the row closing its way down the column, the rows below following). A row leaving down a column on a Move binds
+///| at rest (View::goes: "what it and what it holds bind at rest meanwhile"), so its fade is played before it leaves,
+///| never by reading View::going inside it. (Rows by tab id, each with how it fades and closes.)
+let tab_close_rows : signals::Ref[Array[(String, view::View, () -> Unit)]] = signals::ref_new([])
+
+///| The sidebar tab lists built now (the docked sidebar's, the drawer's), latest last.
+let tab_list_views : signals::Ref[Array[view::View]] = signals::ref_new([])
+
+///| `f` told as a transition within the sidebar's tab list (the latest built and alive): what a host's answer to a
+///| person's act in the list changes there (a tab closed by its X, a folder opened, a tab dropped) makes its way,
+///| and nothing else in the window moves with it. With no list, `f` at once.
+pub fn shell_tab_list_transition(f : () -> Unit) -> Unit {
+  let mut at : Option[view::View] = None
+  for v in tab_list_views.v {
+    if v.alive() {
+      at = Some(v)
+    }
+  }
+  match at {
+    Some(v) => view::transition(f, within=v)
+    None => f()
+  }
+}
+
+///| How long a row closed by its X waits, faded out, for the close to be carried out before it comes back: ms.
+let TAB_CLOSE_ANSWER_MS : Double = 2000.0
+
+///| Closes tab `id` as the person's act by its X: its row fades out, then it closes its way (shell_shots' motion
+///| scene plays it so). Under reduced motion the row's close emits at once.
+pub fn shell_close_tab_by_pointer(id : String) -> Unit {
+  let mut close : Option[() -> Unit] = None
+  for r in tab_close_rows.v {
+    if r.0 == id && r.1.alive() {
+      close = Some(r.2)
+    }
+  }
+  match close {
+    Some(f) => f()
+    None => ()
+  }
+}
+
+///| The middle mouse button went down: over a tab row (the one the pointer is in), that tab closes as its X closes it
+///| (the row fades out and the rows below follow it up), and the press is the shell's: true. Anywhere else false,
+///| the press left to what is under it.
+pub fn shell_middle_press() -> Bool {
+  for r in tab_close_rows.v {
+    let (id, slot, close) = r
+    if slot.alive() && signals::untracked(fn() { slot.pointed() || slot.pointed_in() }) {
+      if id != "" {
+        close()
+        return true
+      }
+    }
+  }
+  false
+}
+
+///| The tab hover preview's dwell, shared by every tab row: what is pending (its owner and how to call it off), whose
+///| card is open, and when the last one closed (a card opened again within MO_TIP_WARM_MS opens at once).
+let tab_hover_pending : signals::Ref[(String, () -> Unit)] = signals::ref_new(("", fn() { }))
+let tab_hover_owner : signals::Ref[String] = signals::ref_new("")
+let tab_hover_gone_at : signals::Ref[Double] = signals::ref_new(-1.0e9)
+
+///| One tab drag in the sidebar (Arc's way of organizing it): the held tab follows the pointer 1:1, lifted (scale
+///| 1.02 and the selected row's shadow); a 2pt accent line shows where it lands between rows, a folder or the
+///| Favorites grid it is over takes the strong wash; letting go emits `MoveTab`, Escape or a drop outside puts it
+///| back (easing home over MO_KEY_MS). A click (moved less than `TAB_DRAG_SLOP`) still selects, a right-click still
+///| opens the menu, a finger drags only after a long press (so it scrolls the list otherwise).
+struct TabDrag {
+  ///| the tab held ("" while none)
+  id : signals::Signal[String]
+  ///| where the pointer went down and where it is now (window terms)
+  start : signals::Ref[(Double, Double)]
+  at_x : signals::Signal[Double]
+  at_y : signals::Signal[Double]
+  ///| where it would land: a `proto::TAB_DROP_*` container ("" none) and the tab it lands before ("" the end)
+  target : signals::Signal[String]
+  before : signals::Signal[String]
+  ///| a drag called off by Escape: its let go does nothing
+  cancelled : signals::Ref[Bool]
+  ///| what is laid out where, by id: tab rows, folder headers, the Favorites grid, the Today divider
+  rows : Map[String, view::View]
+  folders : Map[String, view::View]
+  favs : signals::Ref[Option[view::View]]
+  sb_box : signals::Ref[Option[view::View]]
+  list_vp : signals::Ref[Option[view::View]]
+  divider : signals::Ref[Option[view::View]]
+  ///| the room left of the rows that still takes their presses (the window edge, Fitts): docked SP_8, drawer 0
+  edge : Double
+  ///| A held tab row is drawn as a lifted copy over the whole sidebar (`ghost_*`), outside the tab list's scroll
+  ///| clip, so it stays seen over the Favorites grid and past the list's ends; the row itself leaves its gap.
+  ghost_on : signals::Signal[Bool]
+  ///| the held row's wash where it stood (window terms), its title and address
+  ghost_at : signals::Ref[(Double, Double, Double, Double)]
+  ghost_title : signals::Ref[String]
+  ghost_url : signals::Ref[String]
+}
+
+///| How an unloaded tab's tile and title are drawn (alpha).
+pub let TAB_UNLOADED_ALPHA : Double = 0.55
+
+///| How far a press moves before it drags the tab (pt).
+let TAB_DRAG_SLOP : Double = 4.0 // SP_4
+
+///| How long a finger holds still on a tab before it drags it (ms).
+let TAB_DRAG_HOLD_MS : Double = 400.0
+
+fn TabDrag::new(edge : Double) -> TabDrag {
+  TabDrag::{
+    id: signals::signal(""),
+    start: view::ref_new((0.0, 0.0)),
+    at_x: signals::signal(0.0),
+    at_y: signals::signal(0.0),
+    target: signals::signal(""),
+    before: signals::signal(""),
+    cancelled: view::ref_new(false),
+    rows: Map::new(),
+    folders: Map::new(),
+    favs: view::ref_new(None),
+    sb_box: view::ref_new(None),
+    list_vp: view::ref_new(None),
+    divider: view::ref_new(None),
+    edge,
+    ghost_on: signals::signal(false),
+    ghost_at: view::ref_new((0.0, 0.0, 0.0, 0.0)),
+    ghost_title: view::ref_new(""),
+    ghost_url: view::ref_new(""),
+  }
+}
+
+///| Whether `id` is the tab held now (followed).
+fn TabDrag::holds(self : TabDrag, id : String) -> Bool {
+  let h = self.id.get()
+  h != "" && h == id
+}
+
+///| How far the held tab is drawn off its place (followed).
+fn TabDrag::moved(self : TabDrag) -> (Double, Double) {
+  let x = self.at_x.get()
+  let y = self.at_y.get()
+  let (x0, y0) = self.start.v
+  (x - x0, y - y0)
+}
+
+///| How the tab drag in progress is called off (None: no tab is held). The app's own key handler asks it first,
+///| so Escape cancels a drag before it closes whatever layer is open (`shell_tab_drag_cancel`).
+let tab_drag_live : signals::Ref[Option[() -> Unit]] = view::ref_new(None)
+
+///| Whether a tab (or favorite) is held in a sidebar drag now.
+pub fn shell_tab_drag_active() -> Bool {
+  tab_drag_live.v is Some(_)
+}
+
+///| Calls off the sidebar tab drag in progress (the tab eases home, its let go does nothing); false when none.
+pub fn shell_tab_drag_cancel() -> Bool {
+  match tab_drag_live.v {
+    Some(cancel) => {
+      tab_drag_live.v = None
+      cancel()
+      true
+    }
+    None => false
+  }
+}
+
+///| Stands for a drag in progress that `cancel` calls off (tests of an app's key handling, which has no pointer).
+pub fn shell_tab_drag_hold_for_test(cancel : () -> Unit) -> Unit {
+  tab_drag_live.v = Some(cancel)
+}
+
+fn TabDrag::clear(self : TabDrag) -> Unit {
+  tab_drag_live.v = None
+  signals::start_batch()
+  self.ghost_on.set(false)
+  self.id.set("")
+  self.target.set("")
+  self.before.set("")
+  signals::end_batch_in_turn()
+}
+
+///| The tab rows of a folder, the Pinned area and Today, as the sidebar draws them (one filter for drawing,
+///| hit-testing a drag and its drop line).
+fn sidebar_space_tab(model : ShellModel, t : ShellTabItem) -> Bool {
+  let sid = model.active_space_id()
+  t.space_id == sid || t.space_id == ""
+}
+
+fn sidebar_folder_tabs(model : ShellModel, fid : String) -> Array[ShellTabItem] {
+  let out : Array[ShellTabItem] = []
+  for t in model.tabs() {
+    if !t.favorite && t.folder_id == fid && sidebar_space_tab(model, t) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+fn sidebar_has_folder(model : ShellModel, fid : String) -> Bool {
+  for f in model.folders() {
+    if f.id == fid {
+      return true
+    }
+  }
+  false
+}
+
+///| Top-level Pinned tabs: pinned, not a favorite, in no folder the sidebar draws.
+fn sidebar_pinned_tabs(model : ShellModel) -> Array[ShellTabItem] {
+  let out : Array[ShellTabItem] = []
+  for t in model.tabs() {
+    if t.pinned && !t.favorite && (t.folder_id == "" || !sidebar_has_folder(model, t.folder_id)) && sidebar_space_tab(model, t) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///| Today: neither pinned nor a favorite.
+fn sidebar_today_tabs(model : ShellModel) -> Array[ShellTabItem] {
+  let out : Array[ShellTabItem] = []
+  for t in model.tabs() {
+    if !t.pinned && !t.favorite && t.folder_id == "" && sidebar_space_tab(model, t) {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///| The Today tabs a Clear closes: every one but the tab shown (the host keeps that one, `today_clear`).
+fn sidebar_today_clearable(model : ShellModel) -> Int {
+  let mut n = 0
+  for t in sidebar_today_tabs(model) {
+    if !t.active {
+      n += 1
+    }
+  }
+  n
+}
+
+///| The Today divider's Clear (Arc's): shown while the divider is hovered and there is a Today tab to close, laid
+///| over the divider's trailing end with a 32pt press area reaching past its height (so nothing reflows). One press
+///| closes them all; the toast's Undo brings the batch back.
+fn build_today_clear(divider : view::View, model : ShellModel, emit : (ShellIntent) -> Unit, shown : () -> Bool) -> Unit {
+  divider.show(shown, fn(wrap : view::View) -> Unit {
+    let fade_in = motion::NodeWay::new(0.0)
+    shell_go(fade_in, wrap, 1.0, MO_HOVER_MS)
+    let _ = wrap
+    .over(view::Live::Is(true), edges=(None, Some(SP_0 - SP_4), Some(SP_0), Some(SP_0 - SP_4)))
+    .alpha(view::Live::By(fn() { fade_in.shown(wrap) }))
+    let _ = headless::button(wrap, fn() { "Clear Today tabs" }, fn(_e) -> Unit { emit(ShellIntent::ClearToday) }, fn(
+      b : view::View,
+      btn : headless::Button,
+    ) -> Unit {
+      let hover_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b
+      .width(view::Live::Is(Some(SP_48)))
+      .height(view::Live::Is(Some(SP_32)))
+      .radius(view::Live::Is(SP_8))
+      .center()
+      .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+      shell_press(b, fn() { btn.pressed() })
+      shell_focus_ring(b, fn() { btn.focus_shown() }, SP_8)
+      let _ = <ui::Text
+        in={b}
+        size={TX_CAPTION}
+        weight={500}
+        color_by=>{shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, hover_t())}
+        text="Clear"
+      />
+    })
+  })
+}
+
+///| Where a tab row is drawn: its folder's container, Pinned or Today (`proto::TAB_DROP_*`).
+fn sidebar_row_container(model : ShellModel, t : ShellTabItem) -> String {
+  if t.folder_id != "" && sidebar_has_folder(model, t.folder_id) {
+    proto::TAB_DROP_FOLDER + t.folder_id
+  } else if t.pinned {
+    proto::TAB_DROP_PINNED
+  } else {
+    proto::TAB_DROP_TODAY
+  }
+}
+
+///| Folder ID that owns tab `id` ("" when not in a folder).
+fn sidebar_tab_folder_id(model : ShellModel, id : String) -> String {
+  for t in signals::untracked(model.tabs) {
+    if t.id == id {
+      return t.folder_id
+    }
+  }
+  ""
+}
+
+///| Every ordered tab row the sidebar draws: Pinned and Today (Chromium's two contiguous
+///| TabStripModel partitions where exact insertion-line reordering is guaranteed).
+///| Folders are container-membership drop zones only (no intra-folder insertion line).
+fn sidebar_drop_rows(model : ShellModel) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for t in sidebar_pinned_tabs(model) {
+    out.push((proto::TAB_DROP_PINNED, t.id))
+  }
+  for t in sidebar_today_tabs(model) {
+    out.push((proto::TAB_DROP_TODAY, t.id))
+  }
+  out
+}
+
+///| The first row after `k` in container `c` that is not the held tab ("" none: the end).
+fn sidebar_next_in(rows : Array[(String, String)], k : Int, c : String, held : String) -> String {
+  let mut i = k + 1
+  while i < rows.length() {
+    let (ci, id) = rows[i]
+    if ci != c {
+      return ""
+    }
+    if id != held {
+      return id
+    }
+    i += 1
+  }
+  ""
+}
+
+///| The last row of container `c` that is not the held tab ("" none).
+fn sidebar_last_in(model : ShellModel, c : String, held : String) -> String {
+  let mut last = ""
+  for r in sidebar_drop_rows(model) {
+    let (ci, id) = r
+    if ci == c && id != held {
+      last = id
+    }
+  }
+  last
+}
+
+fn tab_drag_inside(v : view::View, wy : Double, slack : Double) -> (Bool, Double) {
+  let (_, y, _, h) = v.laid_window_now()
+  (h > 0.0 && wy >= y - slack && wy < y + h + slack, y + h / 2.0)
+}
+
+///| Where the held tab would land with the pointer at window `(wx, wy)`: (container, before). ("", "") over nothing.
+fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (String, String) {
+  let held = dr.id.untracked()
+  // Clip every drop target strictly to the visible sidebar window `[0, window_w) × [0, window_h)`
+  // (ignoring negative shadow-gutter margins on child scroll viewports) so releasing even 1pt
+  // outside the sidebar cleanly cancels while `[0, window_w)` stays fully reachable.
+  match dr.sb_box.v {
+    Some(sb) => {
+      let ww = sb.window_w()
+      let wh = sb.window_h()
+      if ww > 0.0 && wh > 0.0 && (wx < 0.0 || wx >= ww || wy < 0.0 || wy >= wh) {
+        return ("", "")
+      }
+    }
+    None => ()
+  }
+  match dr.favs.v {
+    Some(g) =>
+    if signals::untracked(fn() { model.favorites().length() > 0 }) {
+      let (gx, _, gw, _) = g.laid_window_now()
+      let (on, _) = tab_drag_inside(g, wy, SP_4)
+      if on && gw > 0.0 && wx >= gx && wx < gx + gw {
+        return (proto::TAB_DROP_FAVORITES, "")
+      }
+    }
+    None => ()
+  }
+  // Constrain all folder / Pinned / Today drops strictly to the Tabs scroll viewport so
+  // releasing over the bottom bar, header, or outside the window cleanly cancels the drag.
+  match dr.list_vp.v {
+    Some(vp) => {
+      let (lx, ly, lw, lh) = vp.laid_window_now()
+      if lw > 0.0 && lh > 0.0 && (wx < lx || wx >= lx + lw || wy < ly || wy >= ly + lh) {
+        return ("", "")
+      }
+    }
+    None => ()
+  }
+  let folders = signals::untracked(model.folders)
+  for f in folders {
+    match dr.folders.get(f.id) {
+      Some(fv) => {
+        let (on, _) = tab_drag_inside(fv, wy, SP_0)
+        if on {
+          // Folders are container-membership drop targets only: dropping a tab onto the
+          // same folder it already belongs to is a no-op with zero highlight or insertion line.
+          if sidebar_tab_folder_id(model, held) == f.id {
+            return ("", "")
+          }
+          return (proto::TAB_DROP_FOLDER + f.id, "")
+        }
+      }
+      None => ()
+    }
+  }
+  let rows = signals::untracked(fn() { sidebar_drop_rows(model) })
+  let mut k = 0
+  let mut bottom = 0.0
+  while k < rows.length() {
+    let (c, id) = rows[k]
+    match dr.rows.get(id) {
+      Some(rv) => {
+        let (_, y, _, h) = rv.laid_window_now()
+        if h > 0.0 && id != held {
+          if y + h > bottom {
+            bottom = y + h
+          }
+          // (the held row is drawn where the pointer is, not where it stands: it is no target; over the gap it left
+          // there is no target either, so letting go there leaves it where it was)
+          if id != held && wy >= y - SP_2 && wy < y + h {
+            return if wy < y + h / 2.0 { (c, id) } else { (c, sidebar_next_in(rows, k, c, held)) }
+          }
+        }
+      }
+      None => ()
+    }
+    k += 1
+  }
+  match dr.divider.v {
+    Some(dv) => {
+      let (on, mid) = tab_drag_inside(dv, wy, SP_2)
+      if on {
+        if wy < mid {
+          return (proto::TAB_DROP_PINNED, "")
+        }
+        let mut first = ""
+        for r in rows {
+          let (c, id) = r
+          if first == "" && c == proto::TAB_DROP_TODAY && id != held {
+            first = id
+          }
+        }
+        return (proto::TAB_DROP_TODAY, first)
+      }
+      let (_, dy, _, _) = dv.laid_window_now()
+      if wy > dy && wy >= bottom {
+        return (proto::TAB_DROP_TODAY, "")
+      }
+    }
+    None => ()
+  }
+  ("", "")
+}
+
+///| Calls off a pending preview open (any row's, or only `owner`'s when given).
+fn tab_hover_call_off(owner~ : String = "") -> Unit {
+  let (who, stop) = tab_hover_pending.v
+  if who != "" && (owner == "" || owner == who) {
+    stop()
+    tab_hover_pending.v = ("", fn() { })
+  }
+}
+
+///| Brings `row` into the sidebar list's sight at once (8pt clear of the edge) when it is out of it: a tab made active
+///| from the keyboard (Ctrl+Tab, Cmd+1...9, the command bar) never leaves its highlight scrolled away. Nothing while the
+///| person holds or flings the list; nothing for a row already in sight (a click).
+fn shell_bring_row_into_sight(row : view::View, sc : view::Scroll, vp : view::View) -> Unit {
+  if sc.in_hand() || !row.was_placed() {
+    return
+  }
+  let (_, vy, _, vh) = vp.placed_window_now()
+  let (_, ry, _, rh) = row.placed_window_now()
+  if vh <= 0.0 || rh <= 0.0 {
+    return
+  }
+  let at = sc.at(row.tree)
+  if ry < vy {
+    sc.put(at - (vy - ry) - SP_8)
+  } else if ry + rh > vy + vh {
+    sc.put(at + (ry + rh - vy - vh) + SP_8)
+  }
+}
+
+fn tab_drag_move(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> Unit {
+  let (c, b) = tab_drag_aim(dr, model, wx, wy)
+  signals::start_batch()
+  dr.at_x.set(wx)
+  dr.at_y.set(wy)
+  dr.target.set(c)
+  dr.before.set(b)
+  signals::end_batch_in_turn()
+}
+
+///| Whether landing `id` in `c` before `b` leaves it where it is.
+fn tab_drag_same_place(model : ShellModel, id : String, c : String, b : String) -> Bool {
+  if c.starts_with(proto::TAB_DROP_FOLDER) {
+    return c == proto::TAB_DROP_FOLDER + sidebar_tab_folder_id(model, id)
+  }
+  let rows = signals::untracked(fn() { sidebar_drop_rows(model) })
+  let mut k = 0
+  while k < rows.length() {
+    let (ck, idk) = rows[k]
+    if idk == id {
+      return ck == c && sidebar_next_in(rows, k, c, id) == b
+    }
+    k += 1
+  }
+  false
+}
+
+///| Lets go of the held tab at its actual release coordinates `(wx, wy)`: re-evaluates `tab_drag_aim`
+///| so crossing a drop boundary on `Up` never commits a stale `Moved` target.
+fn tab_drag_drop(dr : TabDrag, model : ShellModel, emit : (ShellIntent) -> Unit, wx : Double, wy : Double) -> Unit {
+  let id = dr.id.untracked()
+  let (c, b) = tab_drag_aim(dr, model, wx, wy)
+  dr.clear()
+  if id != "" && c != "" && !tab_drag_same_place(model, id, c, b) {
+    emit(ShellIntent::MoveTab(id, c, b))
+  }
+}
+
+///| The press and drag of a tab row (or a favorite tile) `v`, whose tab is `id_of()`: the primary mouse button selects
+///| on its way down (Arc's mouse-down select, which is also what lets a drag start from the selected tab); a finger
+///| and the keyboard select on their way up (`v.press()`); moved past the slop it drags. `home` eases a called-off
+///| drag back to its place.
+fn tab_drag_gesture(
+  v : view::View,
+  dr : TabDrag,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  id_of : () -> String,
+  select_on_down : () -> Bool,
+  home : (Double, Double) -> Unit,
+  lifted~ : () -> Unit = fn() { () },
+) -> Unit {
+  let down_at = view::ref_new((0.0, 0.0))
+  let picked = view::ref_new(false)
+  let mouse = fn() -> Bool { ui::pointing() is ui::Pointing::Mouse }
+  // (Escape, from this row's keys or the app's key handler: back home, and the let go does nothing)
+  let cancel = fn() -> Unit {
+    let (mx, my) = signals::untracked(fn() { dr.moved() })
+    dr.cancelled.v = true
+    dr.clear()
+    home(mx, my)
+  }
+  let _ = v.gesture(
+    TAB_DRAG_SLOP,
+    press=fn(d : view::Drag) {
+      down_at.v = (d.wx, d.wy)
+      picked.v = false
+      dr.cancelled.v = false
+      if mouse() && select_on_down() {
+        picked.v = true
+        let _ = v.press()
+      }
+    },
+    tap=fn(d : view::Drag) {
+      if !picked.v && v.finger_target(d.wx, d.wy) {
+        let _ = v.press()
+      }
+    },
+    hold=(TAB_DRAG_HOLD_MS, fn(_d : view::Drag) { () }),
+    held_first=fn(_d : view::Drag) { !mouse() },
+    drag=fn(d : view::Drag) {
+      let id = id_of()
+      match d.kind {
+        Down =>
+        if !dr.cancelled.v {
+          dr.start.v = down_at.v
+          signals::start_batch()
+          lifted()
+          dr.id.set(id)
+          signals::end_batch_in_turn()
+          tab_drag_live.v = Some(cancel)
+          tab_drag_move(dr, model, d.wx, d.wy)
+        }
+        Moved => if dr.id.untracked() == id { tab_drag_move(dr, model, d.wx, d.wy) }
+        Up =>
+        if dr.id.untracked() == id {
+          tab_drag_drop(dr, model, emit, d.wx, d.wy)
+        } else if !dr.cancelled.v && !picked.v && v.finger_target(d.wx, d.wy) {
+          // (let go after a long press, never dragged: still a press)
+          let _ = v.press()
+        }
+        Off =>
+        if dr.id.untracked() == id {
+          let (mx, my) = signals::untracked(fn() { dr.moved() })
+          dr.clear()
+          home(mx, my)
+        }
+      }
+    },
+  )
+  let _ = v.on_key(fn(k : view::Key) -> Bool {
+    let id = id_of()
+    if k.code == ui::key_escape && id != "" && dr.id.untracked() == id {
+      cancel()
+      true
+    } else {
+      false
+    }
+  })
+}
+
+///| The 2pt accent drop line, over `host`'s top edge (or its foot) while the held tab lands there.
+fn tab_drop_line(host : view::View, inset : Double, on : () -> Bool, foot~ : Bool = false) -> Unit {
+  host.show(on, fn(line : view::View) -> Unit {
+    let _ = line
+    .over(view::Live::Is(true), edges=if foot {
+      (Some(inset), None, Some(SP_8), Some(SP_0 - SP_2))
+    } else {
+      (Some(inset), Some(SP_0 - SP_2), Some(SP_8), None)
+    })
+    .height(view::Live::Is(Some(SP_2)))
+    .radius(view::Live::Is(SP_2))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { lg::surface().accent }))
+  })
+}
+
+///| A tab's site tile, or a monochrome spinner ring in its place while the page loads (same 16pt box, so the row
+///| never reflows; a static partial ring under reduced motion).
+fn shell_tab_tile(
+  parent : view::View,
+  model : ShellModel,
+  host_by : () -> String,
+  loading : () -> Bool,
+  awaits_icon~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
+    slot.show(fn() { !loading() }, fn(tile : view::View) -> Unit {
+      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~)
+    })
+    slot.show(loading, fn(sp : view::View) -> Unit {
+      shell_spinner(sp, model, SP_16)
+    })
+  })
+}
+
+///| A monochrome spinner `size` big: a faint ring with a dot running round it once a second.
+pub fn shell_spinner(parent : view::View, model : ShellModel, size : Double) -> Unit {
+  let _ = parent.box(fn(ring : view::View) -> Unit {
+    let _ = ring
+    .width(view::Live::Is(Some(size - SP_2)))
+    .height(view::Live::Is(Some(size - SP_2)))
+    .radius(view::Live::Is((size - SP_2) / 2.0))
+    .center()
+    .points(view::Live::Is(false))
+    .edge(view::Live::By(fn() { (SP_2, lg::alpha(shell_frame_ink_tertiary(model.dark()), 0.45)) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Status, label="Loading"))))
+    let _ = ring.box(fn(dot : view::View) -> Unit {
+      let r = (size - SP_2) / 2.0 - 1.0
+      let _ = dot
+      .width(view::Live::Is(Some(SP_4)))
+      .height(view::Live::Is(Some(SP_4)))
+      .radius(view::Live::Is(SP_2))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { shell_frame_ink_secondary(model.dark()) }))
+      .offset(view::Live::By(fn() {
+        let p = if ui::reduced_motion() { 0.125 } else { dot.cycle(1000.0) }
+        let a = p * 2.0 * 3.141592653589793
+        (r * dmath::sin(a), 0.0 - r * dmath::cos(a))
+      }))
+    })
+  })
+}
+
+///| Renders a single sidebar tab row (keyed `Signal[ShellTabItem]`).
+///| The selected tab is a raised white wash with one soft lift; others are bare until hovered. The row's press
+///| reaches from the window edge (`dr.edge` left of the drawn wash, Fitts) to its trailing edge, and its lit area
+///| is its press area. The primary mouse button selects on its way down and the row answers the press with a
+///| wash while held; it drags (see `TabDrag`). The hover close button is overlaid on the trailing edge (`.over`),
+///| so the row and its press area never move; while hovered the title's box ends at the button's leading edge and
+///| fades out over its last SP_16 (`View::fades`), so no ink of the title is ever under the X. `indent` sets a
+///| folder's children in under its name.
+fn build_tab_row(
+  parent : view::View,
+  item_sig : signals::Signal[ShellTabItem],
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  dr : TabDrag,
+  indent~ : Double = SP_0,
+  list_scroll~ : Option[(view::Scroll, signals::Ref[Option[view::View]], signals::Ref[Bool])] = None,
+) -> Unit {
+  let is_active = fn() -> Bool { item_sig.get().active }
+  let tab_title = fn() -> String { item_sig.get().title }
+  let tab_host = fn() -> String {
+    let (h, _) = shell_url_parts(item_sig.get().url)
+    h
+  }
+  let lead = dr.edge + indent
+  let held = fn() -> Bool { dr.holds(item_sig.get().id) }
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    dr.rows.set(item_sig.untracked().id, slot)
+    // (the button's press, lifted to the row: the wash is the row's)
+    let pressed = signals::signal(false)
+    let hover_t = shell_fade(slot, fn() { (slot.pointed() || slot.pointed_in() || pressed.get()) && dr.id.get() == "" })
+    // (whether the close button shows, as a cell the title's room reads while it is laid out)
+    let closable : signals::Signal[Bool] = signals::signal(false)
+    slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit { closable.set(on) })
+    // Selected wash and lift cross-fade over MO_KEY_MS (tab switches are often Cmd+1...9 / Ctrl+Tab); the page
+    // itself switches at once. A row built selected is selected at once.
+    let act_t = shell_fade(slot, is_active, duration_ms=MO_KEY_MS)
+    // Pressed: half the selected wash, over MO_KEY_MS, so a press is answered before the host is.
+    let press_t = shell_fade(slot, fn() { pressed.get() && !is_active() }, duration_ms=MO_KEY_MS)
+    // Held in a drag: lifted (1.02 and the selected row's shadow) over MO_KEY_MS; it follows the pointer 1:1.
+    let lift_t = shell_fade(slot, held, duration_ms=MO_KEY_MS)
+    let home = motion::NodeWay::new(0.0)
+    let home_from = view::ref_new((0.0, 0.0))
+    // (a row closed by its X: faded out first, then its close told as a transition, so the row closes its way already
+    // unseen and the rows below follow it up; under reduced motion, at once)
+    let fade_out = motion::NodeWay::new(0.0)
+    let closing = ui::ref_new(false)
+    let row_id = signals::untracked(fn() { item_sig.get().id })
+    let fade_close = fn() -> Unit {
+      let id = item_sig.untracked().id
+      if closing.v {
+        return
+      }
+      if ui::reduced_motion() {
+        emit(ShellIntent::CloseTab(id))
+        return
+      }
+      closing.v = true
+      shell_go(fade_out, slot, 1.0, LIST_FADE_OUT_MS)
+      // (a frame after the fade is over: what the row leaving down the column is drawn as is what was drawn last, as
+      // it binds at rest from then on, so that frame has drawn it wholly out)
+      let _ = slot.at_moment(slot.cause_at() + LIST_FADE_OUT_MS + LIST_FADE_FRAME_MS, fn() {
+        view::transition(within=parent, fn() { emit(ShellIntent::CloseTab(id)) })
+      })
+      // (a close the host never carried out (a tab it keeps): the row back once its answer would have come)
+      let _ = slot.at_moment(slot.cause_at() + LIST_FADE_OUT_MS + TAB_CLOSE_ANSWER_MS, fn() {
+        closing.v = false
+        shell_go(fade_out, slot, 0.0, MO_HOVER_MS)
+      })
+    }
+    tab_close_rows.v.push((row_id, slot, fade_close))
+    let _ = slot.owns(fn() {
+      let keep : Array[(String, view::View, () -> Unit)] = []
+      for r in tab_close_rows.v {
+        if r.1.alive() && r.1.id() != slot.id() {
+          keep.push(r)
+        }
+      }
+      tab_close_rows.v = keep
+    })
+    let _ = slot
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .min_height(view::Live::Is(Some(SHELL_ROW_H)))
+    // (held, it is drawn as the lifted copy over the sidebar, `build_tab_drag_ghost`; its own place stays as the
+    // gap it left. Called off, it eases home from where it was let go. Closed by its X, it fades out first.)
+    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 - fade_out.shown(slot) } }))
+    .offset(view::Live::By(fn() {
+      if held() {
+        (SP_0, SP_0)
+      } else {
+        let k = home.shown(slot)
+        let (_, hy) = home_from.v
+        (SP_0, hy * k)
+      }
+    }))
+    .on_menu(fn(_m : view::Menu) -> Unit {
+      match hooks {
+        Some(h) => match h.on_tab_context {
+          Some(cb) => {
+            let (_, sy, _, _) = slot.placed_window_now()
+            cb(item_sig.untracked().id, sy)
+          }
+          None => ()
+        }
+        None => ()
+      }
+    })
+    // The hover preview waits TAB_PREVIEW_DELAY_MS of rest on the row before it opens (reaching for a tab to click it,
+    // or crossing the list, never pops a card over the page); once one is open, or within MO_TIP_WARM_MS of one
+    // closing, the next opens at once. Leaving the row, or pressing it, closes it at once.
+    let hover_cb : Option[(String, Double, Bool) -> Unit] = match hooks {
+      Some(h) => h.on_tab_hover
+      None => None
+    }
+    let preview_close = fn() -> Unit {
+      let id = item_sig.untracked().id
+      tab_hover_call_off(owner=id)
+      if tab_hover_owner.v == id {
+        tab_hover_owner.v = ""
+        tab_hover_gone_at.v = slot.cause_at()
+        match hover_cb {
+          Some(cb) => {
+            let (_, sy, _, _) = slot.placed_window_now()
+            cb(id, sy, false)
+          }
+          None => ()
+        }
+      }
+    }
+    match hover_cb {
+      Some(cb) => {
+        let open_now = fn() -> Unit {
+          let id = item_sig.untracked().id
+          tab_hover_owner.v = id
+          let (_, sy, _, _) = slot.placed_window_now()
+          cb(id, sy, true)
+        }
+        slot.reacts(at_start=false, fn() { slot.pointed() || slot.pointed_in() }, fn(entered : Bool) -> Unit {
+          if entered {
+            tab_hover_call_off()
+            let since = slot.cause_at() - tab_hover_gone_at.v
+            let warm = tab_hover_owner.v != "" || (since >= 0.0 && since < MO_TIP_WARM_MS)
+            if warm {
+              open_now()
+            } else {
+              let stop = slot.at_moment(slot.cause_at() + TAB_PREVIEW_DELAY_MS, fn() {
+                tab_hover_pending.v = ("", fn() { })
+                if slot.pointed() || slot.pointed_in() {
+                  open_now()
+                }
+              })
+              tab_hover_pending.v = (item_sig.untracked().id, stop)
+            }
+          } else {
+            preview_close()
+          }
+        })
+        let _ = slot.owns(fn() {
+          let id = item_sig.untracked().id
+          tab_hover_call_off(owner=id)
+          if tab_hover_owner.v == id {
+            tab_hover_owner.v = ""
+            tab_hover_gone_at.v = -1.0e9
+          }
+        })
+      }
+      None => ()
+    }
+    // A switch from the keyboard to a row out of sight brings it into sight (after the switch is laid out); so does a
+    // row made active after the list is built (Cmd+T adding a new tab at the foot of a long list). Rows built with
+    // the list keep the list where it was kept.
+    match list_scroll {
+      Some((sc, vp_ref, list_built)) => {
+        let bring = fn() -> Unit {
+          let _ = slot.at_moment(slot.cause_at() + 1.0, fn() {
+            match vp_ref.v {
+              Some(vp) =>
+              if slot.was_placed() {
+                shell_bring_row_into_sight(slot, sc, vp)
+              } else {
+                // (made in this change: once it is laid out)
+                let _ = slot.at_moment(slot.cause_at() + LIST_FADE_FRAME_MS, fn() { shell_bring_row_into_sight(slot, sc, vp) })
+              }
+              None => ()
+            }
+          })
+        }
+        if list_built.v && signals::untracked(is_active) {
+          bring()
+        }
+        slot.reacts(is_active, fn(on : Bool) -> Unit {
+          if on {
+            bring()
+          }
+        }, at_start=false)
+      }
+      None => ()
+    }
+    // The wash: under the content (the slot's first child), drawn from `lead` in; the press starts at the slot's
+    // own edge. Active/lifted tabs use translucent frosted backdrop blur; unselected tabs stay zero-blur.
+    let wash_v : signals::Ref[Option[view::View]] = view::ref_new(None)
+    let _ = slot.box(fn(wash : view::View) -> Unit {
+      wash_v.v = Some(wash)
+      let _ = wash
+      .over(view::Live::Is(true), edges=(Some(lead), Some(SP_0), Some(SP_0), Some(SP_0)))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(SP_10))
+      .glass(view::Live::By(fn() {
+        let a = act_t()
+        let l = lift_t()
+        let k = if a > l { a } else { l }
+        if k <= 0.01 {
+          None
+        } else {
+          let d = model.dark()
+          Some(
+            paint::Glass::frosted(
+              blur=12.0,
+              tint=lg::alpha(if d { 0xFFFFFF12L } else { 0xFFFFFF70L }, k),
+              solid=if d { 0x2C2C2EFFL } else { 0xFFFFFFE0L },
+              rim_edge=if d { 0.14 } else { 0.50 },
+              rim_lit=if d { 0.18 } else { 0.65 },
+              strength=k,
+            ),
+          )
+        }
+      }))
+      .ground(view::Live::By(fn() {
+        let a = act_t()
+        let l = lift_t()
+        let k = if a > l { a } else { l }
+        let d = model.dark()
+        let rest = lg::over(lg::alpha(shell_wash_hover(d), hover_t() * (1.0 - a)), lg::alpha(shell_wash_strong(d), 0.5 * press_t() * (1.0 - a)))
+        let active_tint = if d { 0xFFFFFF16L } else { 0xFFFFFF58L }
+        lg::over(lg::alpha(rest, 1.0 - k), lg::alpha(active_tint, k))
+      }))
+      .edge(view::Live::By(fn() {
+        let a = act_t()
+        let l = lift_t()
+        let k = if a > l { a } else { l }
+        if k <= 0.01 {
+          (0.0, 0x00000000L)
+        } else {
+          (lg::hairline_w, lg::alpha(if model.dark() { 0xFFFFFF28L } else { 0xFFFFFF99L }, k))
+        }
+      }))
+      .shadow(view::Live::By(fn() {
+        let a = act_t()
+        let l = lift_t()
+        let k = if a > l { a } else { l }
+        if k <= 0.0 {
+          (0.0, 0.0, 0x00000000L)
+        } else {
+          let (blur, dy, c) = shell_row_lift(model.dark())
+          (blur, dy, lg::alpha(c, k))
+        }
+      }))
+      .shadow_outside(view::Live::Is(true))
+    })
+    // Where the held tab lands: before this row, or after it when it ends its container
+    // (Pinned and Today only; folders use container highlight with no intra-folder insertion line).
+    tab_drop_line(slot, lead + SP_8, fn() {
+      let t = item_sig.get()
+      let c = dr.target.get()
+      dr.id.get() != "" && dr.id.get() != t.id && dr.before.get() == t.id &&
+      !c.starts_with(proto::TAB_DROP_FOLDER) &&
+      c == sidebar_row_container(model, t)
+    })
+    tab_drop_line(slot, lead + SP_8, foot=true, fn() {
+      let t = item_sig.get()
+      let c = dr.target.get()
+      dr.id.get() != "" && dr.before.get() == "" && c == sidebar_row_container(model, t) &&
+      !c.starts_with(proto::TAB_DROP_FOLDER) &&
+      sidebar_last_in(model, c, dr.id.get()) == t.id
+    })
+
+    let _ = headless::button(
+      slot,
+      tab_title,
+      fn(_e) -> Unit {
+        preview_close()
+        emit(ShellIntent::SelectTab(item_sig.untracked().id))
+      },
+      fn(btn_v : view::View, btn : headless::Button) -> Unit {
+        btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit { pressed.set(p) }, at_start=false)
+        // (a press closes the hover preview at once, whether it selects on the way down or on release)
+        btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit {
+          if p {
+            preview_close()
+          }
+        }, at_start=false)
+        // The keyboard ring goes round the visible row (the slot), concentric with its SP_8 corner.
+        shell_focus_ring(slot, fn() { btn.focus_shown() }, SP_8)
+        let _ = btn_v
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .min_height(view::Live::Is(Some(SHELL_ROW_H)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((lead + SP_8, SP_0, SP_6, SP_0)))
+        .gap(view::Live::Is(SP_8))
+        .cursor(view::Live::By(fn() { if held() { Some(view::Cursor::Grabbing) } else { None } }))
+        // Only live tabs support drag-and-drop; unopened saved folder bookmarks (`unloaded` / `fitem:`)
+        // remain plain clickable buttons so dragging off them cancels cleanly without opening a tab.
+        let init_item = item_sig.untracked()
+        if !init_item.unloaded && !init_item.id.starts_with("fitem:") {
+          tab_drag_gesture(
+            btn_v,
+            dr,
+            model,
+            emit,
+            fn() { item_sig.untracked().id },
+            fn() { !item_sig.untracked().active },
+            fn(_mx : Double, my : Double) -> Unit {
+              home_from.v = (SP_0, my)
+              home.put(1.0)
+              shell_go(home, slot, 0.0, MO_KEY_MS)
+            },
+            lifted=fn() {
+              preview_close()
+              match wash_v.v {
+                Some(w) => dr.ghost_at.v = w.laid_window_now()
+                None => ()
+              }
+              let it = item_sig.untracked()
+              dr.ghost_title.v = it.title
+              dr.ghost_url.v = it.url
+              dr.ghost_on.set(true)
+            },
+          )
+        }
+        // An unloaded tab (a closed Pinned or Favorite tab keeps its entry) draws its tile and title dimmed, as in
+        // Arc; pressing it loads it again. Inactive tabs sit slightly softer than the crisp active tab.
+        let unloaded_t = shell_fade(btn_v, fn() { item_sig.get().unloaded && !item_sig.get().active }, duration_ms=MO_KEY_MS)
+        let dim = fn() -> Double { 1.0 - (1.0 - TAB_UNLOADED_ALPHA) * unloaded_t() }
+        let tab_em = fn() -> Double {
+          let a = act_t()
+          let h = hover_t()
+          if a > h { a } else { h }
+        }
+        let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
+          let _ = tile_wrap.rigid().alpha(view::Live::By(fn() { (0.78 + 0.22 * tab_em()) * dim() }))
+          // (a live tab waits for its site's icon on a neutral plate: no letter tile flashing before the icon)
+          shell_tab_tile(tile_wrap, model, tab_host, fn() { item_sig.get().loading }, awaits_icon=fn() {
+            let u = item_sig.get().url
+            u.starts_with("https://") || u.starts_with("http://")
+          })
+        })
+        let _ = btn_v.box(fn(tw : view::View) -> Unit {
+          // While hovered the title's room ends at the close button's leading edge (the press area and the
+          // title's start do not move), and its last SP_16 fades out there.
+          let _ = tw
+          .grow(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .row(view::Live::Is(true))
+          .alpha(view::Live::By(dim))
+          .padding(view::Live::By(fn() {
+            let close_room = if closable.get() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
+            // (the speaker's 32pt button, laid over the row's end, left of the close button while that shows; at
+            // rest it ends at the row's edge, so the row's own SP_6 trailing padding is part of its 32pt)
+            let speaker_room = if item_sig.get().playing_audio { if closable.get() { SP_32 } else { SP_32 - SP_6 } } else { SP_0 }
+            (SP_0, SP_0, close_room + speaker_room, SP_0)
+          }))
+          let _ = tw.box(fn(fw : view::View) -> Unit {
+            let _ = fw
+            .grow(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(0.0)))
+            .min_width(view::Live::Is(Some(0.0)))
+            .cut()
+            .fades(view::Live::By(fn() { (SP_0, SP_0, hover_t() * SHELL_TAB_TITLE_FADE, SP_0) }))
+            let _ = <ui::Text
+              in={fw}
+              size={TX_BODY}
+              color_by=>{shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, tab_em())}
+              text_by=>{tab_title()}
+            />.allow_ellipsis(view::Live::Is(true))
+          })
+        })
+      },
+    )
+
+    // Playing / muted media: a real state, shown only while it holds. The speaker is its own button (Arc's): a press
+    // mutes that tab, or lets it play again, and never switches to it. It sits at the row's end, and moves left of
+    // the close button while that shows (a transform: the title's room is the only thing laid out again).
+    // (only the row being dragged lets it go: the others keep showing what plays while one moves)
+    slot.show(fn() { item_sig.get().playing_audio && dr.id.get() != item_sig.get().id }, fn(au_wrap : view::View) -> Unit {
+      let _ = au_wrap
+      .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
+      .offset(view::Live::By(fn() { (if closable.get() { SP_0 - SP_32 } else { SP_0 }, SP_0) }))
+      let _ = headless::button(
+        au_wrap,
+        fn() { (if item_sig.get().muted { "Unmute " } else { "Mute " }) + tab_title() },
+        fn(_e) -> Unit {
+          preview_close()
+          emit(ShellIntent::ToggleTabMute(item_sig.untracked().id))
+        },
+        fn(ab : view::View, btn : headless::Button) -> Unit {
+          let face_t = shell_fade(ab, fn() { btn.hovered() || btn.pressed() })
+          let _ = ab.width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SHELL_ROW_H))).center()
+          let _ = ab.box(fn(face : view::View) -> Unit {
+            let _ = face
+            .width(view::Live::Is(Some(SP_24)))
+            .height(view::Live::Is(Some(SP_24)))
+            .radius(view::Live::Is(SP_6))
+            .points(view::Live::Is(false))
+            .center()
+            .ground(view::Live::By(fn() { lg::alpha(if model.dark() { 0xFFFFFF1FL } else { 0x0000000FL }, face_t()) }))
+            shell_press(face, fn() { btn.pressed() })
+            shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
+            let _ = shell_icon_by(
+              face,
+              fn() { if item_sig.get().muted { ICON_VOLUME_MUTE } else { ICON_VOLUME } },
+              size=IC_SM,
+              color_by=fn() { shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, face_t()) },
+            )
+          })
+        },
+      )
+    })
+
+    // Hover-revealed close button: mounted via `show` (NEVER `alpha=0`), overlaid on the trailing edge.
+    // It fades in over MO_HOVER_MS (pressable from its first frame) and goes at once when the pointer leaves.
+    slot.show(fn() { (slot.pointed() || slot.pointed_in()) && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
+      let close_in = motion::NodeWay::new(0.0)
+      shell_go(close_in, close_wrap, 1.0, MO_HOVER_MS)
+      let _ = close_wrap
+      .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
+      .center()
+      .alpha(view::Live::By(fn() { close_in.shown(close_wrap) }))
+      let _ = headless::button(
+        close_wrap,
+        fn() { "Close " + tab_title() },
+        // A pointer close fades the row out, then is told as a transition: the row closes its height down the
+        // column and the rows below follow it up, so the eye can follow the list (tab_close_rows). Cmd+W and every
+        // other close stay instant (not told as one).
+        fn(_e) -> Unit { shell_close_tab_by_pointer(item_sig.untracked().id) },
+        fn(cb : view::View, btn : headless::Button) -> Unit {
+          let face_t = shell_fade_asym(cb, fn() { btn.hovered() || btn.pressed() })
+          // 32pt wide to the row's trailing edge (the face sits 2pt in from it, as before).
+          let _ = cb
+          .width(view::Live::Is(Some(SP_32)))
+          .height(view::Live::Is(Some(SHELL_ROW_H)))
+          .padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
+          .center()
+          let _ = cb.box(fn(face : view::View) -> Unit {
+            let _ = face
+            .width(view::Live::Is(Some(SP_24)))
+            .height(view::Live::Is(Some(SP_24)))
+            .radius(view::Live::Is(SP_6))
+            .points(view::Live::Is(false))
+            .center()
+            .ground(view::Live::By(fn() {
+              lg::alpha(shell_close_hover_wash(model.dark()), face_t())
+            }))
+            shell_press(face, fn() { btn.pressed() })
+            shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
+            let _ = shell_icon(face, ICON_CLOSE, size=IC_SM, color_by=fn() {
+              shell_mix(shell_frame_ink_secondary(model.dark()), shell_close_hover_ink(model.dark()), face_t())
+            })
+          })
+        },
+      )
+    })
+  })
+}
+
+///| The lifted copy of a held tab row: where the row's wash stood, following the pointer 1:1 down and up, at 1.02
+///| with the selected row's shadow (eased in over MO_KEY_MS; none under reduced motion). It is laid over `sb`, not in
+///| the tab list, so the list's scroll clip never cuts it: it is seen over the Favorites grid and past the list's
+///| ends. It takes no presses (the row's own gesture holds the pointer).
+fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Unit {
+  sb.show(fn() { dr.ghost_on.get() }, fn(g : view::View) -> Unit {
+    let lift = motion::NodeWay::new(0.0)
+    shell_go(lift, g, 1.0, MO_KEY_MS)
+    let (gx, gy, gw, gh) = dr.ghost_at.v
+    let title = dr.ghost_title.v
+    let url = dr.ghost_url.v
+    let _ = g
+    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+    .width(view::Live::Is(Some(gw)))
+    .height(view::Live::Is(Some(gh)))
+    .points(view::Live::Is(false))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(SP_8))
+    .padding(view::Live::Is((SP_8, SP_0, SP_6, SP_0)))
+    .radius(view::Live::Is(SP_8))
+    // (solid: the rows it passes over never show through it; the strong wash over the card keeps the selected
+    // row's tone)
+    .ground(view::Live::By(fn() { lg::over(lg::surface().card, shell_wash_strong(model.dark())) }))
+    .shadow(view::Live::By(fn() {
+      let (blur, dy, c) = shell_row_lift(model.dark())
+      (blur, dy, lg::alpha(c, lift.shown(g)))
+    }))
+    .shadow_outside(view::Live::Is(true))
+    .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 + 0.02 * lift.shown(g) } }))
+    .offset(view::Live::By(fn() {
+      let (_, dy) = dr.moved()
+      let (sx, sy, _, _) = sb.laid_window_now()
+      (gx - sx, gy - sy + dy)
+    }))
+    .cursor(view::Live::Is(Some(view::Cursor::Grabbing)))
+    let host = fn() -> String {
+      let (h, _) = shell_url_parts(url)
+      h
+    }
+    shell_tab_tile(g, model, host, fn() { false })
+    let _ = g.box(fn(tw : view::View) -> Unit {
+      let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
+      let _ = <ui::Text in={tw} size={TX_BODY} color_by=>{lg::surface().ink} text={title} />.allow_ellipsis(view::Live::Is(true))
+    })
+  })
+}
+
+///| A sidebar row with an icon and a label (folders, New Tab). Like a tab row, its press reaches `edge` left of its
+///| drawn wash (the window edge) and its lit area is its press area. `strong` lights it as a drop target.
+fn sidebar_plain_row(
+  parent : view::View,
+  model : ShellModel,
+  label : () -> String,
+  on_press : () -> Unit,
+  leading : (view::View) -> Unit,
+  on_menu~ : Option[(view::View) -> Unit] = None,
+  weight~ : Int = 400,
+  secondary~ : Bool = false,
+  edge~ : Double = SP_0,
+  strong~ : () -> Bool = fn() { false },
+  made~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    label,
+    fn(_e) -> Unit { on_press() },
+    fn(fh : view::View, btn : headless::Button) -> Unit {
+      made(fh)
+      let hover_t = shell_fade_asym(fh, fn() { btn.hovered() || btn.pressed() })
+      let strong_t = shell_fade(fh, strong, duration_ms=MO_KEY_MS)
+      let _ = fh
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .min_height(view::Live::Is(Some(SHELL_ROW_H)))
+      .padding(view::Live::Is((edge + SP_8, SP_0, SP_8, SP_0)))
+      .gap(view::Live::Is(SP_8))
+      let _ = fh.box(fn(wash : view::View) -> Unit {
+        let _ = wash
+        .over(view::Live::Is(true), edges=(Some(edge), Some(SP_0), Some(SP_0), Some(SP_0)))
+        .points(view::Live::Is(false))
+        .radius(view::Live::Is(SP_8))
+        .ground(view::Live::By(fn() {
+          let d = model.dark()
+          lg::over(lg::alpha(shell_wash_hover(d), hover_t()), lg::alpha(shell_wash_strong(d), strong_t()))
+        }))
+        // The keyboard ring goes round the drawn row, not the press area that reaches the window edge.
+        shell_focus_ring(wash, fn() { btn.focus_shown() }, SP_8)
+      })
+      match on_menu {
+        Some(cb) => {
+          let _ = fh.on_menu(fn(_m : view::Menu) -> Unit { cb(fh) })
+        }
+        None => ()
+      }
+      let _ = fh.box(fn(lead : view::View) -> Unit {
+        let _ = lead.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).shrink(view::Live::Is(0.0)).center()
+        leading(lead)
+      })
+      let _ = fh.box(fn(tw : view::View) -> Unit {
+        let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
+        let _ = <ui::Text
+          in={tw}
+          size={TX_BODY}
+          weight={weight}
+          color_by=>{
+            if secondary {
+              shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, hover_t())
+            } else {
+              lg::surface().ink
+            }
+          }
+          text_by=>{label()}
+        />.allow_ellipsis(view::Live::Is(true))
+      })
+    },
+  )
+}
+
+///| The address field on the frame: verified host in full ink, the rest of the address dimmed.
+///| Pressing it opens the command palette. Used by the sidebar and the compact toolbar.
+fn build_address_capsule(
+  parent : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  trailing : (view::View) -> Unit,
+) -> Unit {
+  let site_info_cb = match hooks {
+    Some(h) => h.on_site_info
+    None => None
+  }
+  let _ = parent.box(fn(cap : view::View) -> Unit {
+    let hover_t = shell_fade_asym(cap, fn() { cap.pointed() || cap.pointed_in() })
+    let _ = cap
+    .fill()
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+    .min_height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+    .max_height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+    .shrink(view::Live::Is(1.0))
+    .radius(view::Live::Is(SP_10))
+    .padding(view::Live::Is((if site_info_cb.is_some() { SP_0 } else { SP_4 }, SP_0, SP_0, SP_0)))
+    .gap(view::Live::Is(SP_0))
+    .ground(view::Live::By(fn() {
+      lg::over(shell_wash(model.dark()), lg::alpha(shell_wash_hover(model.dark()), hover_t()))
+    }))
+    .edge(view::Live::By(fn() {
+      (lg::hairline_w, lg::alpha(if model.dark() { 0xFFFFFF20L } else { 0x00000014L }, hover_t()))
+    }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Address Bar Host"))))
+    match hooks {
+      Some(h) => match h.on_address_bar_view {
+        Some(cb) => cb(cap)
+        None => ()
+      }
+      None => ()
+    }
+    let security_icon = fn(host : view::View) -> Unit {
+      host.show(fn() { model.omnibox_security() is OmniboxSecurity::SecureHttps }, fn(ic : view::View) -> Unit {
+        let _ = shell_icon(ic, ICON_LOCK, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+      })
+      host.show(fn() { model.omnibox_security() is OmniboxSecurity::InsecureHttp }, fn(ic : view::View) -> Unit {
+        let _ = shell_icon(ic, ICON_SHIELD, size=IC_SM, color_by=fn() { lg::surface().warning })
+      })
+      host.show(fn() { model.omnibox_security() is OmniboxSecurity::InternalPage }, fn(ic : view::View) -> Unit {
+        let _ = shell_icon(ic, ICON_GLOBE, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+      })
+      host.show(fn() { model.omnibox_security() is OmniboxSecurity::EditingSearch }, fn(ic : view::View) -> Unit {
+        let _ = shell_icon(ic, ICON_SEARCH, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+      })
+    }
+    match site_info_cb {
+      Some(cb) => {
+        let _ = headless::button(
+          cap,
+          fn() { "Site Controls" },
+          fn(_e) -> Unit { cb() },
+          fn(sec_btn : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_fade_asym(sec_btn, fn() { btn.hovered() || btn.pressed() })
+            let _ = sec_btn.width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SP_32))).center().rigid()
+            let _ = sec_btn.box(fn(face : view::View) -> Unit {
+              let _ = face
+              .width(view::Live::Is(Some(SP_24)))
+              .height(view::Live::Is(Some(SP_24)))
+              .radius(view::Live::Is(SP_6))
+              .points(view::Live::Is(false))
+              .center()
+              .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+              shell_press(face, fn() { btn.pressed() })
+              shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
+              security_icon(face)
+            })
+          },
+        )
+      }
+      None => ()
+    }
+    let _ = headless::button(
+      cap,
+      fn() { "Address Bar" },
+      fn(_e) -> Unit { emit(ShellIntent::OmniboxFocus) },
+      fn(btn_v : view::View, btn : headless::Button) -> Unit {
+        // The ring goes round the whole capsule (what a person sees as the address field).
+        shell_focus_ring(cap, fn() { btn.focus_shown() }, SP_10)
+        let _ = btn_v
+        .fill()
+        .height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((if site_info_cb.is_some() { SP_0 } else { SP_6 }, SP_0, SP_4, SP_0)))
+        .gap(view::Live::Is(SP_6))
+        if site_info_cb.is_none() {
+          let _ = btn_v.box(fn(ic : view::View) -> Unit {
+            let _ = ic.rigid().center()
+            security_icon(ic)
+          })
+        }
+        let _ = btn_v.box(fn(tw : view::View) -> Unit {
+          let _ = tw
+          .grow(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .cut()
+          let _ = <ui::Text
+            in={tw}
+            size={TX_BODY}
+            weight={500}
+            color_by=>{lg::surface().ink}
+            text_by=>{
+              let (h, rest) = shell_url_parts(model.active_url())
+              if h == "" { rest } else { h }
+            }
+          />.allow_ellipsis(view::Live::Is(true))
+        })
+        match hooks {
+          Some(h) => match h.address_inline_slot {
+            Some(cb) => cb(btn_v)
+            None => ()
+          }
+          None => ()
+        }
+      },
+    )
+    match hooks {
+      Some(h) => match h.address_trailing_slot {
+        Some(cb) => cb(cap)
+        None => ()
+      }
+      None => ()
+    }
+    trailing(cap)
+  })
+}
+
+///| Small flat icon button living inside the address field (More, and any host tool built for the capsule).
+fn capsule_icon_btn(
+  parent : view::View,
+  model : ShellModel,
+  label : String,
+  icon_name : String,
+  on_press : () -> Unit,
+  active~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = shell_capsule_btn(parent, fn() { model.dark() }, fn() { label }, on_press, active=active, fn(face : view::View, act_t : () -> Double) -> Unit {
+    let _ = shell_icon(face, icon_name, size=IC_MD, color_by=fn() {
+      shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, act_t())
+    })
+  })
+}
+
+///| The address field's button body, for the shell's own buttons and the app's (bookmark star, Site Boosts): a
+///| 32pt square hit target around a 24pt face (so the field keeps its 4pt inner margin), the hover wash eased
+///| over MO_HOVER_MS, the active wash over MO_KEY_MS, the 0.97 press. `body` draws the face's content and gets
+///| the active progress.
+pub fn shell_capsule_btn(
+  parent : view::View,
+  dark : () -> Bool,
+  label : () -> String,
+  on_press : () -> Unit,
+  active~ : () -> Bool = fn() { false },
+  body : (view::View, () -> Double) -> Unit,
+) -> view::View {
+  headless::button(
+    parent,
+    label,
+    fn(_e) -> Unit { on_press() },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+      let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
+      let _ = b.width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SP_32))).rigid().center()
+      let _ = b.box(fn(face : view::View) -> Unit {
+        let _ = face
+        .width(view::Live::Is(Some(SP_24)))
+        .height(view::Live::Is(Some(SP_24)))
+        .radius(view::Live::Is(SP_6))
+        .points(view::Live::Is(false))
+        .center()
+        .ground(view::Live::By(fn() { shell_state_wash(dark(), hover_t(), act_t()) }))
+        shell_press(face, fn() { btn.pressed() })
+        shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
+        body(face, act_t)
+      })
+    },
+  )
+}
+
+///| The 24pt face of a small icon button in the address field or on the frame (Page Controls, More, the
+///| bookmarks overflow): no face at rest, the hover wash while `hovered` or `pressed` holds (`shell_fade`), the
+///| selected wash while `active`, and the 0.97 press (`shell_press`) on the face only, so the 32pt hit target
+///| around it never scales. One look and one press rule for every such trigger.
+fn shell_menu_trigger_face(
+  b : view::View,
+  model : ShellModel,
+  icon_name : String,
+  hovered : () -> Bool,
+  pressed : () -> Bool,
+  active~ : () -> Bool = fn() { false },
+  focused~ : () -> Bool = fn() { false },
+) -> Unit {
+  let hover_t = shell_fade(b, fn() { hovered() || pressed() })
+  let _ = b.box(fn(face : view::View) -> Unit {
+    let _ = face
+    .width(view::Live::Is(Some(SP_24)))
+    .height(view::Live::Is(Some(SP_24)))
+    .radius(view::Live::Is(SP_6))
+    .points(view::Live::Is(false))
+    .center()
+    .ground(view::Live::By(fn() {
+      if active() {
+        shell_wash_strong(model.dark())
+      } else {
+        lg::alpha(shell_wash_hover(model.dark()), hover_t())
+      }
+    }))
+    shell_press(face, pressed)
+    shell_focus_ring(face, focused, SP_6)
+    let _ = shell_icon(
+      face,
+      icon_name,
+      size=IC_MD,
+      color_by=fn() { if active() { lg::surface().ink } else { shell_frame_ink_secondary(model.dark()) } },
+    )
+  })
+}
+
+///| Builds the sidebar contents (keyed `View::each` throughout). Shared between the docked sidebar
+///| (`w >= 720`, `include_top_row = true`) and the narrow floating drawer (`w < 720`).
+fn build_sidebar_contents(
+  sb : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  include_top_row : Bool,
+  hooks : Option[ShellHostHooks],
+  nav_row~ : Option[(view::View) -> Unit] = None,
+  address~ : Option[(view::View) -> Unit] = None,
+  tabs_scroll~ : Option[view::Scroll] = None,
+  edge~ : Double = SP_0,
+  footer_slot~ : Option[(view::View) -> Unit] = None,
+  bar_leading_slot~ : Option[(view::View) -> Unit] = None,
+  bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+) -> Unit {
+  // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
+  // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
+  let dr = TabDrag::new(edge)
+  dr.sb_box.v = Some(sb)
+  // 1. Top row: traffic-light clearance + navigation (docked only), then the address field.
+  if include_top_row {
+    match nav_row {
+      Some(cb) => cb(sb)
+      None => ()
+    }
+    match address {
+      Some(cb) => cb(sb)
+      None => ()
+    }
+  }
+
+  // Optional inline Tab Filter & Folder Creator slots (mounted when provided by production host)
+  match hooks {
+    Some(h) => {
+      match h.sidebar_filter_slot {
+        Some(cb) => cb(sb)
+        None => ()
+      }
+      match h.sidebar_folder_create_slot {
+        Some(cb) => cb(sb)
+        None => ()
+      }
+    }
+    None => ()
+  }
+
+  // 2. Favorites: up to four per row, translucent tiles carrying the site's icon (else its monogram).
+  sb.show(fn() { model.favorites().length() > 0 }, fn(fav_grid : view::View) -> Unit {
+    dr.favs.v = Some(fav_grid)
+    let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_FAVORITES }, duration_ms=MO_KEY_MS)
+    let _ = fav_grid
+    .row(view::Live::Is(true))
+    .gap(view::Live::Is(SP_6))
+    .rigid()
+    .padding(view::Live::Is((SP_0, SP_4, SP_0, SP_2)))
+    .radius(view::Live::Is(SP_12))
+    .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), drop_t()) }))
+    fav_grid.each(
+      model.favorites,
+      fn(f : ShellFavoriteItem) -> String { f.id },
+      fn(row : view::View, fav_sig : signals::Signal[ShellFavoriteItem]) -> Unit {
+        let _ = row.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+        let _ = headless::button(
+          row,
+          fn() { fav_sig.get().title },
+          fn(_e) -> Unit { emit(ShellIntent::SelectFavorite(fav_sig.untracked().id)) },
+          fn(tile : view::View, btn : headless::Button) -> Unit {
+            let hover_t = shell_fade_asym(tile, fn() { btn.hovered() || btn.pressed() })
+            // The open favorite is raised like Arc's crisp white tile with a luminous Space-accent ring.
+            let act_t = shell_fade(tile, fn() { fav_sig.get().active }, duration_ms=MO_KEY_MS)
+            let _ = tile
+            .fill()
+            .height(view::Live::Is(Some(SP_48)))
+            .radius(view::Live::Is(SP_12))
+            .center()
+            .ground(view::Live::By(fn() {
+              let d = model.dark()
+              let a = act_t()
+              let act_bg = if d { 0xFFFFFF26L } else { 0xFFFFFFF2L }
+              lg::over(
+                lg::over(shell_wash(d), lg::alpha(shell_wash_hover(d), hover_t() * (1.0 - a))),
+                lg::alpha(act_bg, a),
+              )
+            }))
+            .edge(view::Live::By(fn() {
+              let d = model.dark()
+              let a = act_t()
+              if a > 0.01 {
+                (1.5, lg::alpha(shell_favorite_active_ring(shell_space_accent(model), d), a))
+              } else {
+                (lg::hairline_w, lg::alpha(if d { 0xFFFFFF1EL } else { 0x00000012L }, hover_t()))
+              }
+            }))
+            .shadow(view::Live::By(fn() {
+              let a = act_t()
+              if a <= 0.0 {
+                (0.0, 0.0, 0x00000000L)
+              } else {
+                let d = model.dark()
+                if d {
+                  (SP_8, SP_2, lg::alpha(0x00000048L, a))
+                } else {
+                  (SP_8, SP_2, lg::alpha(0x0000001AL, a))
+                }
+              }
+            }))
+            .shadow_outside(view::Live::Is(true))
+            shell_focus_ring(tile, fn() { btn.focus_shown() }, SP_12)
+            shell_press(tile, fn() { btn.pressed() })
+            // Arc-style floating top-right Peek indicator badge when a Peek sheet is open over this active Favorite.
+            tile.show(
+              fn() { fav_sig.get().active && (model.page().layout is PageLayout::Peek) },
+              leave=MO_POP_OUT_MS,
+              fn(badge : view::View) -> Unit {
+                let rev = shell_popover_reveal(badge, true)
+                rev.grows(badge, ox=0.5, oy=0.5)
+                let _ = badge
+                .over_at(view::Live::Is((None, Some(0.0 - SP_4), Some(0.0 - SP_4), None)))
+                .width(view::Live::Is(Some(SP_16 + SP_2)))
+                .height(view::Live::Is(Some(SP_16 + SP_2)))
+                .radius(view::Live::Is(SP_6))
+                .padding(view::Live::Is((SP_2, SP_2, SP_2, SP_2)))
+                .center()
+                .points(view::Live::Is(false))
+                .ground(view::Live::By(fn() { if model.dark() { 0x3E3E46FFL } else { 0xFFFFFFFFL } }))
+                .edge(view::Live::By(fn() {
+                  (lg::hairline_w, if model.dark() { 0xFFFFFF38L } else { 0x00000014L })
+                }))
+                .shadow(view::Live::By(fn() {
+                  if model.dark() { (SP_6, SP_2, 0x00000058L) } else { (SP_6, SP_2, 0x00000022L) }
+                }))
+                .shadow_outside(view::Live::Is(true))
+                let _ = badge.box(fn(inner : view::View) -> Unit {
+                  let _ = inner
+                  .fill()
+                  .radius(view::Live::Is(SP_4))
+                  .ground(view::Live::By(fn() { if model.dark() { 0x7A7A82FFL } else { 0xE5E5EAFFL } }))
+                })
+              },
+            )
+            let _ = tile
+            .on_menu(fn(_m : view::Menu) -> Unit {
+              match hooks {
+                Some(h) => match h.on_tab_context {
+                  Some(cb) => {
+                    let (_, ty, _, _) = tile.placed_window_now()
+                    cb(fav_sig.untracked().id, ty)
+                  }
+                  None => ()
+                }
+                None => ()
+              }
+            })
+            let _ = shell_favicon_tile(
+              tile,
+              fn() { fav_sig.get().url },
+              size=SP_20,
+              letter_by=fn() { fav_sig.get().monogram },
+              ground_by=fn() { fav_sig.get().accent_rgba },
+              letter_size=TX_CAPTION,
+            )
+          },
+        )
+      },
+      at_once=true,
+    )
+  })
+
+  // 3. Scrollable folders + Today tabs.
+  let list_scroll = match tabs_scroll {
+    Some(sc) => sc
+    None => view::Scroll::new()
+  }
+  let list_vp : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let list_built : signals::Ref[Bool] = ui::ref_new(false)
+  let in_sight = Some((list_scroll, list_vp, list_built))
+  let _ = sb.box(fn(scroll_host : view::View) -> Unit {
+    // (reaching back over the sidebar's inset to the window edge on the left, and into the 8pt trailing gutter on
+    // the right so the active tab row's 4pt lift shadow is never clipped by the scroll viewport)
+    let _ = scroll_host
+    .fill()
+    .lays_out_alone()
+    .margin(view::Live::Is((SP_0 - edge, SP_0, SP_0 - SP_8, SP_0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Tabs"))))
+    list_vp.v = Some(scroll_host)
+    dr.list_vp.v = Some(scroll_host)
+    tab_list_views.v.push(scroll_host)
+    let _ = scroll_host.owns(fn() {
+      let keep : Array[view::View] = []
+      for v in tab_list_views.v {
+        if v.alive() && v.id() != scroll_host.id() {
+          keep.push(v)
+        }
+      }
+      tab_list_views.v = keep
+    })
+    // Keep the scrollbar at its original x inside the sidebar (`inset + SP_8`) and wake distance (`near + SP_8`)
+    // so expanding `scroll_host` into the trailing 8pt shadow gutter never shifts the scrollbar into the docked
+    // `Resize Sidebar` handle (`[sb_w, sb_w + 8]`) or makes the drawer gutter asymmetric.
+    let sb_bar_base = ui::tree_scroll_bar()
+    let sb_bar = view::ScrollBar::{
+      drawn: sb_bar_base.drawn,
+      ink: sb_bar_base.ink,
+      ink_held: sb_bar_base.ink_held,
+      ease: sb_bar_base.ease,
+      size: sb_bar_base.size,
+      inset: sb_bar_base.inset + SP_8,
+      least: sb_bar_base.least + SP_16,
+      near: sb_bar_base.near + SP_8,
+      grab: sb_bar_base.grab,
+      hold_ms: sb_bar_base.hold_ms,
+      fade_ms: sb_bar_base.fade_ms,
+    }
+    let build_list = fn(list : view::View) -> Unit {
+      let _ = list.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_0, SP_2, SP_8, SP_6)))
+
+      // Keyed folders list
+      let _ = list.box(fn(folders_col : view::View) -> Unit {
+        let _ = folders_col.gap(view::Live::Is(SP_2))
+        folders_col.each(
+          model.folders,
+          fn(f : ShellFolderItem) -> String { f.id },
+          fn(fwrap : view::View, folder_sig : signals::Signal[ShellFolderItem]) -> Unit {
+            let _ = fwrap.gap(view::Live::Is(SP_2))
+            dr.folders.set(folder_sig.untracked().id, fwrap)
+            let is_collapsed = fn() -> Bool { folder_sig.get().collapsed }
+            // Opening or closing a folder is a person's act: told as a transition, its children open or close their
+            // way down the column (the framework's structural way) while the rows below follow; they fade with it, in
+            // over FOLDER_OPEN_MS and out over LIST_FADE_OUT_MS (on the box holding them, which stays: a row leaving
+            // down a column binds at rest, View::goes), and the chevron turns a quarter. As built, synced by the host
+            // untold, and under reduced motion, the rows change at once.
+            let folder_turn = motion::NodeWay::new(if signals::untracked(is_collapsed) { 0.0 } else { 1.0 })
+            let kids_in = motion::NodeWay::new(if signals::untracked(is_collapsed) { 0.0 } else { 1.0 })
+            // (the chevron eases for every change after it is built, its children's way or not; under reduced motion
+            // it changes at once with the rows (a turn is movement))
+            fwrap.reacts(is_collapsed, fn(c : Bool) -> Unit {
+              let to = if c { 0.0 } else { 1.0 }
+              if ui::reduced_motion() {
+                folder_turn.put(to)
+              } else {
+                shell_go(folder_turn, fwrap, to, if c { FOLDER_CLOSE_MS } else { FOLDER_OPEN_MS })
+              }
+              if view::transition_now() && !ui::reduced_motion() {
+                shell_go(kids_in, fwrap, to, if c { LIST_FADE_OUT_MS } else { FOLDER_OPEN_MS })
+              } else {
+                kids_in.put(to)
+              }
+            }, at_start=false)
+            sidebar_plain_row(
+              fwrap,
+              model,
+              fn() { folder_sig.get().name },
+              fn() {
+                // (reduced motion: no rows sliding, the change at once)
+                let toggle = fn() { emit(ShellIntent::ToggleFolder(folder_sig.untracked().id)) }
+                if ui::reduced_motion() { toggle() } else { view::transition(within=fwrap, toggle) }
+              },
+              edge=edge,
+              strong=fn() { dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_FOLDER + folder_sig.get().id },
+              fn(lead : view::View) -> Unit {
+                // (one chevron, turned a quarter about its middle with the folder: right closed, down open)
+                let _ = shell_icon_turned(lead, ICON_CHEVRON_RIGHT, fn(ch) { FOLDER_CHEVRON_TURN * folder_turn.shown(ch) }, size=IC_SM, color_by=fn() {
+                  shell_frame_ink_secondary(model.dark())
+                })
+              },
+              on_menu=Some(fn(fh : view::View) -> Unit {
+                match hooks {
+                  Some(h) => match h.on_folder_context {
+                    Some(cb) => {
+                      let (_, fy, _, _) = fh.placed_window_now()
+                      cb(folder_sig.untracked().id, fy)
+                    }
+                    None => ()
+                  }
+                  None => ()
+                }
+              }),
+              weight=500,
+            )
+            // Folder children tabs (keyed `View::each`), indented under the folder name
+            // (the box that stays, holding the children while they come or go: taking no room while it holds none)
+            let _ = fwrap.box(fn(kids : view::View) -> Unit {
+              let _ = kids.gone_empty(view::Live::Is(true)).alpha(view::Live::By(fn() { kids_in.shown(kids) }))
+              kids.show(fn() { !is_collapsed() }, fn(fc : view::View) -> Unit {
+                // (the indent is the rows' own, so their presses still start at the window edge)
+                let _ = fc.gap(view::Live::Is(SP_2))
+                fc.each(
+                  fn() -> Array[ShellTabItem] { sidebar_folder_tabs(model, folder_sig.get().id) },
+                  fn(t : ShellTabItem) -> String { t.id },
+                  fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
+                    build_tab_row(row, tsig, model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight)
+                  },
+                )
+              })
+            })
+          },
+          at_once=true,
+        )
+      })
+
+      // Pinned tabs (not in a folder) above the divider, under the folders: pinning moves a tab up here.
+      let _ = list.box(fn(pinned_col : view::View) -> Unit {
+        let _ = pinned_col.gap(view::Live::Is(SP_2))
+        pinned_col.each(
+          fn() -> Array[ShellTabItem] { sidebar_pinned_tabs(model) },
+          fn(t : ShellTabItem) -> String { t.id },
+          fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
+            build_tab_row(row, tsig, model, emit, hooks, dr, list_scroll=in_sight)
+          },
+          at_once=true,
+        )
+      })
+
+      // Today divider: a hairline with the section name, the pinned area above, today's tabs below.
+      let _ = list.box(fn(divider : view::View) -> Unit {
+        dr.divider.v = Some(divider)
+        let _ = divider.rigid()
+        let _ = divider
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(SP_8))
+        .padding(view::Live::Is((edge + SP_8, SP_6, SP_8, SP_6)))
+        <ui::Text in={divider} size={TX_CAPTION} weight={500} color_by=>{shell_frame_ink_secondary(model.dark())} text="Today" />
+        // (Clear, while the divider is hovered: the hairline ends where it starts, nothing below moves)
+        let clear_shown = fn() -> Bool {
+          (divider.pointed() || divider.pointed_in()) && dr.id.get() == "" && sidebar_today_clearable(model) > 0
+        }
+        let _ = divider.box(fn(line : view::View) -> Unit {
+          let _ = line
+          .fill()
+          .height(view::Live::Is(Some(SP_2)))
+          .margin(view::Live::By(fn() { (SP_0, SP_0, if clear_shown() { SP_48 } else { SP_0 }, SP_0) }))
+          .ground(view::Live::By(fn() { if model.dark() { 0xFFFFFF14L } else { 0x0000000FL } }))
+        })
+        build_today_clear(divider, model, emit, clear_shown)
+        // A drop on the empty Pinned area (the upper half of the divider) pins the tab.
+        tab_drop_line(divider, edge + SP_8, fn() {
+          dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_PINNED && dr.before.get() == "" &&
+          sidebar_last_in(model, proto::TAB_DROP_PINNED, dr.id.get()) == ""
+        })
+      })
+
+      sidebar_plain_row(
+        list,
+        model,
+        fn() { "New tab" },
+        fn() { emit(ShellIntent::NewTab) },
+        fn(lead : view::View) -> Unit {
+          let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+        },
+        secondary=true,
+        edge=edge,
+      )
+
+      // Keyed Today tabs list
+      let _ = list.box(fn(today_col : view::View) -> Unit {
+        let _ = today_col.gap(view::Live::Is(SP_2))
+        today_col.each(
+          fn() -> Array[ShellTabItem] { sidebar_today_tabs(model) },
+          fn(t : ShellTabItem) -> String { t.id },
+          fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
+            build_tab_row(row, tsig, model, emit, hooks, dr, list_scroll=in_sight)
+          },
+        )
+      })
+    }
+    let _ = scroll_host.box(fn(vp : view::View) -> Unit {
+      let _ = vp.scrolls(list_scroll, build_list, slop=ui::touch_slop(), bar=sb_bar, fill=false)
+      let _ = vp.fill()
+    })
+    // (what comes after this is made by a change, not with the list)
+    list_built.v = true
+  })
+
+  match footer_slot {
+    Some(cb) => cb(sb)
+    None => ()
+  }
+
+  // 5. Space bar (Arc style): optional host leading pill(s), remaining (inactive) Spaces as GPU-animated
+  //    monochrome dots in the center, and trailing search/action icon(s) on the right — one clean 40pt row.
+  build_space_carousel_bar(sb, model, emit, hooks, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot)
+
+  // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
+  build_tab_drag_ghost(sb, model, dr)
+}
+
+///| Instagram-style sliding dot carousel geometry for the bottom Space bar.
+///| Returns `(dot_center_x, scale, alpha, interactive, vis_count, pitch)` for `target_id`:
+///| - Active Space collapses (`scale = 0`, `alpha = 0`, `interactive = false`) at its neighbor boundary so
+///|   switching Spaces smoothly morphs it out while the previously active Space springs in.
+///| - Up to 4 visible remaining Spaces sit in a compact sliding carousel (`22/20/18/15pt` pitch, max 60pt total
+///|   width) so the default 240pt sidebar preserves readable Profile + Archive pills while every visible Space
+///|   keeps a real accessible `headless::button`.
+let space_dot_max_vis : Int = 4
+let space_dot_ms : Double = 220.0
+
+fn space_dot_pitch_for(rem_count : Int) -> Double {
+  if rem_count <= 1 {
+    22.0
+  } else if rem_count == 2 {
+    19.0
+  } else if rem_count == 3 {
+    16.0
+  } else {
+    14.0
+  }
+}
+
+pub fn space_dot_metrics(
+  spaces : Array[ShellSpaceItem],
+  active_id : String,
+  target_id : String,
+) -> (Double, Double, Double, Bool, Int, Double) {
+  let total = spaces.length()
+  let mut active_idx = -1
+  let mut target_idx = -1
+  let mut i = 0
+  while i < total {
+    if spaces[i].id == active_id {
+      active_idx = i
+    }
+    if spaces[i].id == target_id {
+      target_idx = i
+    }
+    i += 1
+  }
+  let rem_count = if active_idx >= 0 { total - 1 } else { total }
+  if rem_count <= 0 || target_idx < 0 {
+    return (11.0, 0.0, 0.0, false, 0, 22.0)
+  }
+  let pitch = space_dot_pitch_for(rem_count)
+  let vis_count = if rem_count <= space_dot_max_vis { rem_count } else { space_dot_max_vis }
+  let anchor_raw = if active_idx < 0 { 0 } else if active_idx >= rem_count { rem_count - 1 } else { active_idx }
+  let max_start = rem_count - vis_count
+  let mut win_start = anchor_raw - (vis_count / 2)
+  if win_start < 0 {
+    win_start = 0
+  }
+  if win_start > max_start {
+    win_start = max_start
+  }
+  let half_p = pitch / 2.0
+  if target_idx == active_idx {
+    let boundary_rel = active_idx.to_double() - 0.5 - win_start.to_double()
+    return (half_p + boundary_rel * pitch, 0.0, 0.0, false, vis_count, pitch)
+  }
+  let rem_idx = if active_idx >= 0 && target_idx > active_idx { target_idx - 1 } else { target_idx }
+  let rel = rem_idx - win_start
+  let cx = half_p + rel.to_double() * pitch
+  if rel < 0 || rel >= vis_count {
+    return (cx, 0.0, 0.0, false, vis_count, pitch)
+  }
+  if rem_count <= space_dot_max_vis {
+    return (cx, 1.0, 1.0, true, vis_count, pitch)
+  }
+  let left_taper = win_start > 0
+  let right_taper = win_start + vis_count < rem_count
+  if left_taper && rel == 0 {
+    (cx, 0.65, 0.68, true, vis_count, pitch)
+  } else if right_taper && rel == vis_count - 1 {
+    (cx, 0.65, 0.68, true, vis_count, pitch)
+  } else {
+    (cx, 1.0, 1.0, true, vis_count, pitch)
+  }
+}
+
+///| Builds the Arc-style monochrome bottom Space carousel: Library on the left, remaining (inactive) Spaces as
+///| GPU-animated Instagram-style monochrome dots in the center, Search Tabs and New Space on the right.
+fn build_space_carousel_bar(
+  sb : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  leading_slot~ : Option[(view::View) -> Unit] = None,
+  trailing_slot~ : Option[(view::View) -> Unit] = None,
+) -> Unit {
+  let _ = sb.box(fn(sp_bar : view::View) -> Unit {
+    let _ = sp_bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Between))
+    .min_height(view::Live::Is(Some(SP_40)))
+    .padding(view::Live::Is((SP_2, SP_0, SP_0, SP_0)))
+    .gap(view::Live::Is(SP_2))
+    .rigid()
+    match leading_slot {
+      Some(cb) => cb(sp_bar)
+      None => ()
+    }
+    let hovered_id : signals::Signal[String] = signals::signal("")
+    let pressed_id : signals::Signal[String] = signals::signal("")
+    let rem_count_now = fn() -> Int {
+      let sps = model.spaces()
+      let aid = model.active_space_id()
+      let mut has_act = false
+      for sp in sps {
+        if sp.id == aid {
+          has_act = true
+        }
+      }
+      if has_act { sps.length() - 1 } else { sps.length() }
+    }
+    sp_bar.show(fn() { rem_count_now() > 0 }, at_once=true, fn(mid : view::View) -> Unit {
+      let _ = mid
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .rigid()
+      let _ = mid.box(fn(vp : view::View) -> Unit {
+        let vp_w = fn() -> Double {
+          let rem = rem_count_now()
+          if rem <= 0 {
+            0.0
+          } else {
+            let vc = if rem <= space_dot_max_vis { rem } else { space_dot_max_vis }
+            vc.to_double() * space_dot_pitch_for(rem)
+          }
+        }
+        let _ = vp
+        .width(view::Live::By(fn() { Some(vp_w()) }))
+        .height(view::Live::Is(Some(SP_40)))
+        .rigid()
+        .cut()
+        // Layer 1: Real accessible `headless::button` hit targets for EVERY visible Space dot
+        // (works identically for 2..N Spaces via pointer click, keyboard focus, and AXPress).
+        let direct_buttons = fn() -> Array[ShellSpaceItem] {
+          let sps = model.spaces()
+          let aid = model.active_space_id()
+          let out : Array[ShellSpaceItem] = []
+          for sp in sps {
+            if space_dot_metrics(sps, aid, sp.id).3 {
+              out.push(sp)
+            }
+          }
+          out
+        }
+        vp.each(
+          direct_buttons,
+          fn(sp : ShellSpaceItem) -> String { sp.id },
+          fn(wrap : view::View, sp_sig : signals::Signal[ShellSpaceItem]) -> Unit {
+            let id = sp_sig.untracked().id
+            let btn_w = fn() -> Double { space_dot_pitch_for(rem_count_now()) }
+            let _ = wrap
+            .over_at(view::Live::By(fn() {
+              let (cx, _, _, _, _, pitch) = space_dot_metrics(model.spaces(), model.active_space_id(), id)
+              (Some(cx - pitch / 2.0), Some(0.0), None, Some(0.0))
+            }))
+            .width(view::Live::By(fn() { Some(btn_w()) }))
+            .height(view::Live::Is(Some(SP_40)))
+            let _ = headless::button(
+              wrap,
+              fn() { "Space " + sp_sig.get().name },
+              fn(_e) -> Unit { emit(ShellIntent::SelectSpace(sp_sig.untracked().id)) },
+              fn(b : view::View, btn : headless::Button) -> Unit {
+                let hover_t = shell_fade_asym(b, fn() { btn.hovered() || btn.pressed() })
+                let _ = b
+                .width(view::Live::By(fn() { Some(btn_w()) }))
+                .height(view::Live::Is(Some(SP_40)))
+                .center()
+                b.reacts(fn() { btn.hovered() }, fn(on : Bool) -> Unit {
+                  if on {
+                    hovered_id.set(id)
+                  } else if hovered_id.untracked() == id {
+                    hovered_id.set("")
+                  }
+                }, at_start=false)
+                b.reacts(fn() { btn.pressed() }, fn(on : Bool) -> Unit {
+                  if on {
+                    pressed_id.set(id)
+                  } else if pressed_id.untracked() == id {
+                    pressed_id.set("")
+                  }
+                }, at_start=false)
+                b.owns(fn() -> Unit {
+                  if hovered_id.untracked() == id {
+                    hovered_id.set("")
+                  }
+                  if pressed_id.untracked() == id {
+                    pressed_id.set("")
+                  }
+                })
+                let _ = b.box(fn(face : view::View) -> Unit {
+                  let face_sz = fn() -> Double {
+                    let bw = btn_w()
+                    if bw < SP_20 { bw - SP_2 } else { SP_20 }
+                  }
+                  let _ = face
+                  .width(view::Live::By(fn() { Some(face_sz()) }))
+                  .height(view::Live::By(fn() { Some(face_sz()) }))
+                  .radius(view::Live::By(fn() { face_sz() / 2.0 }))
+                  .points(view::Live::Is(false))
+                  .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), hover_t()) }))
+                  shell_focus_ring(face, fn() { btn.focus_shown() }, SP_8)
+                })
+              },
+            )
+          },
+          at_once=true,
+        )
+        // Layer 2: GPU-composited monochrome dots for every Space (offset_x + scale + alpha, zero layout thrash).
+        vp.each(
+          model.spaces,
+          fn(sp : ShellSpaceItem) -> String { sp.id },
+          fn(slot : view::View, sp_sig : signals::Signal[ShellSpaceItem]) -> Unit {
+            let id = sp_sig.untracked().id
+            let target_x = fn() -> Double { space_dot_metrics(model.spaces(), model.active_space_id(), id).0 - SP_8 }
+            let target_s = fn() -> Double { space_dot_metrics(model.spaces(), model.active_space_id(), id).1 }
+            let target_a = fn() -> Double { space_dot_metrics(model.spaces(), model.active_space_id(), id).2 }
+            let x_shown = shell_follow(slot, target_x, ms=space_dot_ms, instant=ui::reduced_motion)
+            let s_shown = shell_follow(slot, target_s, ms=space_dot_ms, instant=ui::reduced_motion)
+            let a_shown = shell_follow(slot, target_a, ms=MO_KEY_MS, instant=ui::reduced_motion)
+            let hover_t = shell_fade_asym(slot, fn() { hovered_id.get() == id || pressed_id.get() == id })
+            let press_t = shell_fade(slot, fn() { pressed_id.get() == id }, duration_ms=MO_PRESS_MS)
+            let _ = slot
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+            .width(view::Live::Is(Some(SP_16)))
+            .height(view::Live::Is(Some(SP_40)))
+            .center()
+            .points(view::Live::Is(false))
+            .offset(view::Live::By(fn() { (x_shown(), 0.0) }))
+            .alpha(view::Live::By(a_shown))
+            let _ = slot.box(fn(dot : view::View) -> Unit {
+              let _ = dot
+              .width(view::Live::Is(Some(7.0)))
+              .height(view::Live::Is(Some(7.0)))
+              .radius(view::Live::Is(3.5))
+              .points(view::Live::Is(false))
+              .scale(view::Live::By(fn() {
+                let base = s_shown()
+                if ui::reduced_motion() {
+                  base
+                } else {
+                  base * (1.0 + 0.24 * hover_t() - 0.14 * press_t())
+                }
+              }))
+              .ground(view::Live::By(fn() { lg::alpha(lg::surface().ink, 0.30 + 0.56 * hover_t()) }))
+            })
+          },
+          at_once=true,
+        )
+      })
+    })
+    let _ = sp_bar.box(fn(right : view::View) -> Unit {
+      let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_0)).rigid()
+      match trailing_slot {
+        Some(cb) => cb(right)
+        None => ()
+      }
+      match hooks {
+        Some(h) => match h.on_tab_count_click {
+          Some(cb) => {
+            // The same Tab Search as Cmd+Shift+A (one way to find a tab).
+            let _ = shell_frame_icon_btn(right, model, "Search Tabs", ICON_SEARCH, fn() { cb() })
+          }
+          None => ()
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+///| Whether a palette row names a site (an open tab, a history entry, a bookmark, or a typed address whose site
+///| has an icon): it then leads with the site's tile, the same one the sidebar and the Command Bar show.
+///| Searches, calculations and unknown addresses keep a monochrome glyph tile.
+pub fn omnibox_row_shows_site(row : ShellOmniboxRow) -> Bool {
+  match row.kind {
+    proto::OmniSuggestCategory::SwitchTab | proto::OmniSuggestCategory::History | proto::OmniSuggestCategory::Bookmark =>
+    true
+    proto::OmniSuggestCategory::DirectUrl => shell_site_icon(shell_url_parts(row.url).0).is_some()
+    _ => false
+  }
+}
+
+///| The palette's rows as shown (captions and badges come in sentence case from proto): a trailing badge only where it names
+///| an action the section caption does not already say (`Switch to tab` under `Open tabs`; no `History` badge on
+///| every row under `History`, no `Search` under `Web search`).
+fn palette_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellOmniboxRow] {
+  let rows = build_omnibox_rows(items)
+  let out : Array[ShellOmniboxRow] = []
+  let mut section = ""
+  let mut i = 0
+  while i < rows.length() {
+    let r = rows[i]
+    if r.section_header != "" {
+      section = proto::omni_suggest_utf8_lower(r.section_header)
+    }
+    let badge = proto::omni_suggest_utf8_lower(r.badge_label)
+    let redundant = badge == "" || section.contains(badge) || badge.contains(section) && section != ""
+    out.push(ShellOmniboxRow::{
+      ..r,
+      badge_label: if redundant { "" } else { r.badge_label },
+    })
+    i += 1
+  }
+  out
+}
+
+///| The trailing action a palette row names: an open tab always says "Switch to Tab" (Arc); a command shows its
+///| shortcut instead; any other row names what Enter does only while it is the selected one.
+fn omnibox_row_action(kind : proto::OmniSuggestCategory, selected : Bool) -> String {
+  match kind {
+    proto::OmniSuggestCategory::SwitchTab => "Switch to Tab"
+    proto::OmniSuggestCategory::Action => ""
+    _ if !selected => ""
+    proto::OmniSuggestCategory::Calc => "Copy"
+    proto::OmniSuggestCategory::Search | proto::OmniSuggestCategory::SiteSearch |
+    proto::OmniSuggestCategory::SearchSuggest => "Search"
+    _ => "Open"
+  }
+}
+
+///| Builds the command palette shown while the address is being edited: a dense single-layer glass panel
+///| centered over the page column, holding the address field and the keyed suggestion rows.
+///| - Click outside (non-swallowing: the same click still reaches the page) or Escape restores the URL.
+///| - Opened 100+ times a day, mostly by Cmd+L: it only fades in over MO_KEY_MS (opacity, no lift, nothing laid out
+///|   again per frame) and closes at once; the field takes keys from its first frame.
+pub fn build_omnibox_palette(
+  host : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  omni_wrap_ref : signals::Ref[Option[view::View]],
+  omni_panel_ref : signals::Ref[Option[view::View]],
+  column_left : () -> Double,
+  column_w : () -> Double,
+  focus_active_pane : () -> Unit,
+  hooks : Option[ShellHostHooks],
+) -> Unit {
+  let is_open = fn() -> Bool { model.omnibox_editing() }
+  let has_rows = fn() -> Bool {
+    let ex = model.exclusive()
+    model.omnibox_suggest().open && model.omnibox_suggest().items.length() > 0 &&
+    (ex.active is ExclusiveKind::OmniboxSuggest) &&
+    (ex.matches_tag("shell_omnibox") || ex.matches_tag("omnibox"))
+  }
+  // Opened by the person: fade in. Already open when the shell is built: there at once.
+  let built : signals::Ref[Bool] = ui::ref_new(false)
+  let _ = host.box(fn(ov_host : view::View) -> Unit {
+    let _ = ov_host.over(view::Live::Is(true)).points(view::Live::Is(false))
+    // Closes at once: Cmd+L, type, Enter, Cmd+L again must never meet a palette still on its way out.
+    ov_host.show(is_open, fn(layer : view::View) -> Unit {
+      let reveal = shell_reveal(layer, built.v, enter_ms=MO_KEY_MS, exit_ms=0.0)
+      let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
+
+      // Non-swallowing click-outside observer: a press outside the palette closes it and still lands on the page.
+      let mut last_down = signals::untracked(fn() -> Int { layer.window_downs() })
+      layer.reacts(fn() -> Int { layer.window_downs() }, fn(cnt : Int) -> Unit {
+        if cnt == last_down {
+          return
+        }
+        last_down = cnt
+        if !is_open() {
+          return
+        }
+        let (dx, dy) = layer.window_down_point()
+        let in_box = fn(v_opt : Option[view::View]) -> Bool {
+          match v_opt {
+            Some(v) if v.alive() => {
+              let (vx, vy, vw, vh) = v.placed_window_now()
+              vw > 0.0 && vh > 0.0 && dx >= vx && dx <= vx + vw && dy >= vy && dy <= vy + vh
+            }
+            _ => false
+          }
+        }
+        if !in_box(omni_wrap_ref.v) && !in_box(omni_panel_ref.v) {
+          emit(ShellIntent::OmniboxBlur)
+        }
+      })
+
+      // The one palette's geometry (`shell_palette_*`, shared with the Command Bar and Tab Search).
+      let pal_w = fn() -> Double { shell_palette_w(column_w()) }
+      let pal_left = fn() -> Double { shell_palette_left(column_left(), column_w()) }
+      let pal_top = fn() -> Double { shell_palette_top(layer.window_h()) }
+
+      let _ = layer.box(fn(anchor_wrap : view::View) -> Unit {
+        let _ = anchor_wrap
+        .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
+        .margin(view::Live::By(fn() { (pal_left(), pal_top(), 0.0, 0.0) }))
+        .width(view::Live::By(fn() { Some(pal_w()) }))
+        .alpha(view::Live::By(fn() { reveal.shown_on(anchor_wrap) }))
+        .scale(view::Live::By(fn() {
+          if ui::reduced_motion() {
+            1.0
+          } else {
+            let p = reveal.shown_on(anchor_wrap)
+            if p >= MO_SCALE_LANDS { 1.0 } else { 0.975 + 0.025 * p }
+          }
+        }))
+        .offset(view::Live::By(fn() {
+          if ui::reduced_motion() {
+            (SP_0, SP_0)
+          } else {
+            let p = reveal.shown_on(anchor_wrap)
+            if p >= MO_SCALE_LANDS { (SP_0, SP_0) } else { (SP_0, -4.0 * (1.0 - p)) }
+          }
+        }))
+        .points(view::Live::By(is_open))
+
+        let _ = shell_palette_panel(
+          anchor_wrap,
+          pal_w,
+          outer=fn(glass : view::View) -> Unit {
+            omni_panel_ref.v = Some(glass)
+            omni_wrap_ref.v = Some(glass)
+            match hooks {
+              Some(h) => match h.on_omnibox_panel_view {
+                Some(cb) => cb(glass)
+                None => ()
+              }
+              None => ()
+            }
+            let _ = glass
+            .points(view::Live::Is(true))
+            .says(view::Live::Is(Some(view::said(view::Role::Region, label="Omnibox Suggestions"))))
+            // A press anywhere on the palette (rim, captions, gaps) stays in it and never reaches the page under it.
+            .on_press(fn() -> Unit { () })
+          },
+          fn(panel : view::View) -> Unit {
+            let _ = panel
+            .on_key(fn(k : view::Key) -> Bool {
+              // Respect active IME composition: pass Arrow/Enter/Escape through to IME!
+              if model.omnibox_field.composing() {
+                return false
+              }
+              if k.code == ui::key_escape && k.mods == 0 && signals::untracked(model.omnibox_editing) {
+                emit(ShellIntent::OmniboxEscape)
+                focus_active_pane()
+                return true
+              }
+              if !model.omnibox_field.focused() {
+                return false
+              }
+              if k.code == proto::KEY_DOWN && k.mods == 0 && model.omnibox_suggest().open {
+                emit(ShellIntent::OmniboxMoveSelection(1))
+                return true
+              }
+              if k.code == proto::KEY_UP && k.mods == 0 && model.omnibox_suggest().open {
+                emit(ShellIntent::OmniboxMoveSelection(-1))
+                return true
+              }
+              false
+            })
+
+            // Arc's command bar: a large frameless field with the info button, a hairline, then one ranked list of
+            // single-line rows (no section captions). Content sits straight on the solid panel; the glass is only
+            // its rim, so nothing behind the palette shows through the rows.
+            let hints_open = signals::signal(false)
+            let _ = panel.box(fn(card : view::View) -> Unit {
+              let _ = card.gap(view::Live::Is(SP_0)).clips(view::Live::Is(true))
+              let _ = card.box(fn(edit_host : view::View) -> Unit {
+                let _ = edit_host.rigid()
+                shell_palette_field_row(
+                  edit_host,
+                  model.omnibox_field,
+                  PALETTE_PLACEHOLDER,
+                  "Address Bar",
+                  fn() { hints_open.get() },
+                  fn() { hints_open.set(!hints_open.untracked()) },
+                  edited=fn(q : String) -> Unit { emit(ShellIntent::OmniboxEdit(q)) },
+                  submitted=fn(q : String) -> Unit { emit(ShellIntent::OmniboxSubmit(q)) },
+                  leading_host=fn() -> String {
+                    let q = model.omnibox_field.text().trim()
+                    if q == "" { "" } else { shell_url_parts(q).0 }
+                  },
+                )
+                // Select all on the idle -> editing transition (never re-selects once already editing).
+                signals::untracked(fn() -> Unit {
+                  if (model.omnibox_editing)() {
+                    let was_focused = model.omnibox_field.focused()
+                    if was_focused {
+                      model.omnibox_field.let_go()
+                    }
+                    model.omnibox_field.focus()
+                    if !was_focused {
+                      let len = model.omnibox_field.text().length()
+                      if len > 0 {
+                        model.omnibox_field.pick(0, len)
+                      }
+                    }
+                  }
+                })
+              })
+
+              card.show(has_rows, fn(rows : view::View) -> Unit {
+                let _ = rows.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_4, SP_0, SP_4, SP_4)))
+                rows.each(
+                  fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
+                  fn(r : ShellOmniboxRow) -> String { r.key },
+                  fn(slot : view::View, row_sig : signals::Signal[ShellOmniboxRow]) -> Unit {
+                    let is_sel = fn() -> Bool { model.omnibox_suggest().selected == row_sig.get().idx }
+                    let icon = fn() -> String { row_sig.get().icon_name }
+                    let kind = fn() -> proto::OmniSuggestCategory { row_sig.get().kind }
+                    let is_tab = fn() -> Bool { kind() is proto::OmniSuggestCategory::SwitchTab }
+                    // A site row (open tab, history, bookmark, an address whose site has an icon) leads with the
+                    // site's tile; searches, calculations, commands and unknown addresses with a monochrome glyph.
+                    let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get()) }
+                    let row_v = shell_palette_row(
+                      slot,
+                      model,
+                      PaletteRowSpec::{
+                        label: fn() { row_sig.get().title },
+                        title: fn() { row_sig.get().title },
+                        detail: fn() {
+                          if is_tab() || is_glyph() { "" } else { shell_url_parts(row_sig.get().subtitle).0 }
+                        },
+                        action: fn() { omnibox_row_action(kind(), is_sel()) },
+                        // A command row (Cmd+K's catalog) shows its shortcut, as in the Command Bar.
+                        hint: fn() { if kind() is proto::OmniSuggestCategory::Action { row_sig.get().subtitle } else { "" } },
+                        leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
+                          lead.show(is_glyph, at_once=true, fn(g : view::View) -> Unit {
+                            shell_palette_glyph(g, icon, selected)
+                          })
+                          lead.show(fn() { !is_glyph() }, at_once=true, fn(s : view::View) -> Unit {
+                            let _ = shell_favicon_tile(s, fn() { shell_url_parts(row_sig.get().url).0 }, size=SP_24)
+                          })
+                        },
+                      },
+                      is_sel,
+                      fn() { emit(ShellIntent::OmniboxSelectIndex(row_sig.untracked().idx)) },
+                      fn() { emit(ShellIntent::OmniboxHoverIndex(row_sig.untracked().idx)) },
+                      radius=SP_10,
+                    )
+                    // Rows are reached with the arrow keys (the field keeps the focus); Tab leaves the palette.
+                    // They still take focus when given it directly, and Enter / Space then commit them.
+                    let _ = row_v.focusable(view::Live::Is(true), keys=view::focus_enter | view::focus_space, tab=false)
+                  },
+                  at_once=true,
+                )
+              })
+              card.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit {
+                shell_palette_hints(h, "Open")
+              })
+            })
+          },
+        )
+      })
+    })
+  })
+  built.v = true
+}
+
+///| building a page column. Reuses the exact Space-tinted frame ground,
+///| traffic-light inset, flat navigation buttons, non-glass `build_address_capsule`,
+///| Favorites grid, Folders, Today divider, tab rows, and Space carousel bar.
+pub fn build_embedded_sidebar(
+  root : view::View,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks~ : Option[ShellHostHooks] = None,
+  leading_inset~ : Option[() -> Double] = None,
+  top_inset~ : Option[() -> Double] = None,
+  show_address~ : Option[() -> Bool] = None,
+  on_drag_rect~ : Option[(Double, Double, Double, Double) -> Unit] = None,
+  footer_slot~ : Option[(view::View) -> Unit] = None,
+  bar_leading_slot~ : Option[(view::View) -> Unit] = None,
+  bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+) -> Unit {
+  let model = shell_model_with_space_mode(model)
+  let tabs_scroll = view::Scroll::new()
+  let frame_built : signals::Ref[Bool] = ui::ref_new(false)
+  let eff_leading_inset = fn() -> Double {
+    match leading_inset {
+      Some(f) => {
+        let v = f()
+        if v > 0.0 { v } else { 0.0 }
+      }
+      None => shell_traffic_light_inset(model)
+    }
+  }
+  let eff_top_inset = fn() -> Double {
+    match top_inset {
+      Some(f) => {
+        let v = f()
+        if v > 0.0 { v } else { 0.0 }
+      }
+      None => SP_0
+    }
+  }
+
+  let init_dark = signals::untracked(model.dark)
+  if init_dark != lg::is_dark() {
+    lg::set_dark(Some(init_dark))
+  }
+  root.reacts(model.dark, fn(d : Bool) -> Unit {
+    if d != lg::is_dark() {
+      lg::set_dark(Some(d))
+    }
+  }, at_start=false)
+
+  let frame_stops = shell_frame_stops_shown(root, model, fn() { frame_built.v })
+  let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()
+  build_space_theme_ground(root, model, stops_by=frame_stops)
+
+  let _ = root.box(fn(sb : view::View) -> Unit {
+    let _ = sb
+    .fill()
+    .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), SP_2, SP_8) }))
+    .gap(view::Live::Is(SP_8))
+    .min_height(view::Live::Is(Some(0.0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
+
+    // Top row: macOS traffic-light clearance + flat nav controls + draggable spacer.
+    let _ = sb.box(fn(top : view::View) -> Unit {
+      let _ = top
+      .row(view::Live::Is(true))
+      .height(view::Live::Is(Some(SHELL_TOP_ROW_H)))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::By(fn() {
+        let inset = eff_leading_inset()
+        ((if inset > SP_8 { inset - SP_8 } else { SP_0 }), SP_0, SP_0, SP_0)
+      }))
+      .moves_window(view::Live::Is(true))
+      .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Browser Toolbar"))))
+
+      let _ = shell_frame_icon_btn(
+        top,
+        model,
+        "Toggle Sidebar",
+        ICON_SIDEBAR,
+        fn() { emit(ShellIntent::ToggleSidebar) },
+      )
+      let _ = top.box(fn(spacer : view::View) -> Unit {
+        let _ = spacer
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(SHELL_TOP_ROW_H)))
+        match on_drag_rect {
+          Some(report_drag) => {
+            spacer.reacts(fn() { (root.window_w(), eff_leading_inset(), eff_top_inset()) }, fn(triple : (Double, Double, Double)) -> Unit {
+              let (ww, inset, top_y) = triple
+              let eff_w = if ww > 0.0 { ww } else { 240.0 }
+              let lead = if inset > SP_8 { inset } else { SP_8 }
+              // Drag strip spans the empty space between Toggle Sidebar (32pt) and Back/Forward/Reload (3 * 32pt = 96pt).
+              let rx = lead + SP_32
+              let reserved_right = SP_2 + SP_32 * 3.0
+              let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
+              report_drag(rx, top_y, rw, SHELL_TOP_ROW_H)
+            })
+          }
+          None => ()
+        }
+      })
+      let _ = shell_frame_icon_btn(
+        top,
+        model,
+        "Back",
+        ICON_BACK,
+        fn() { emit(ShellIntent::GoBack) },
+        disabled=fn() { !model.can_back() },
+      )
+      let _ = shell_frame_icon_btn(
+        top,
+        model,
+        "Forward",
+        ICON_FORWARD,
+        fn() { emit(ShellIntent::GoForward) },
+        disabled=fn() { !model.can_forward() },
+      )
+      let _ = shell_frame_icon_btn(
+        top,
+        model,
+        "Reload",
+        ICON_RELOAD,
+        fn() { emit(if signals::untracked(model.loading) { ShellIntent::StopLoading } else { ShellIntent::Reload }) },
+        label_by=fn() { if model.loading() { "Stop Loading" } else { "Reload" } },
+        icon_by=fn() { if model.loading() { ICON_CLOSE } else { ICON_RELOAD } },
+      )
+    })
+
+    let _ = sb.box(fn(tabs : view::View) -> Unit {
+      let _ = tabs.fill().gap(view::Live::Is(SP_8)).min_height(view::Live::Is(Some(0.0)))
+      let addr_visible = match show_address {
+        Some(f) => f
+        None => fn() { true }
+      }
+      build_sidebar_contents(
+        tabs,
+        model,
+        emit,
+        true,
+        hooks,
+        tabs_scroll=Some(tabs_scroll),
+        edge=SP_8,
+        footer_slot=footer_slot,
+        bar_leading_slot=bar_leading_slot,
+        bar_trailing_slot=bar_trailing_slot,
+        address=Some(fn(p : view::View) -> Unit {
+          p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+            build_address_capsule(row, model, emit, hooks, fn(_cap) { () })
+          })
+        }),
+      )
+    })
+  })
+
+  frame_built.v = true
+}

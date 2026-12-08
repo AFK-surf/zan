@@ -26,7 +26,13 @@ static int g_create_tab_count = 0;
 static int g_top_toolbar_toggle_count = 0;
 static char g_last_nav[512] = {0};
 static char g_last_profile_switch[256] = {0};
+static char g_last_move_tab[256] = {0};
+static int g_move_tab_count = 0;
+static int g_move_tab_to_folder_count = 0;
+static int g_set_tab_pinned_count = 0;
 static int g_reload_count = 0;
+static int g_open_overlay_count = 0;
+static char g_last_open_overlay[256] = {0};
 static double g_last_drag_x = -1, g_last_drag_y = -1, g_last_drag_w = -1, g_last_drag_h = -1;
 static int g_drag_seen_a = 0, g_drag_seen_b = 0;
 
@@ -61,11 +67,29 @@ static void on_invoke(void *ctx, uint64_t req, const char *m, uint32_t n,
     memcpy(g_last_profile_switch, p, copy);
     g_last_profile_switch[copy] = '\0';
   }
+  if (n == 7 && memcmp(m, "moveTab", 7) == 0 && p && l > 0) {
+    g_move_tab_count++;
+    size_t copy = l < sizeof(g_last_move_tab) - 1 ? l : sizeof(g_last_move_tab) - 1;
+    memcpy(g_last_move_tab, p, copy);
+    g_last_move_tab[copy] = '\0';
+  }
+  if (n == 15 && memcmp(m, "moveTabToFolder", 15) == 0) {
+    g_move_tab_to_folder_count++;
+  }
+  if (n == 12 && memcmp(m, "setTabPinned", 12) == 0) {
+    g_set_tab_pinned_count++;
+  }
   if (n == 14 && memcmp(m, "executeCommand", 14) == 0 && p && l > 0) {
     NSString *ps = [[NSString alloc] initWithBytes:p length:l encoding:NSUTF8StringEncoding];
     if ([ps containsString:@"reload"]) {
       g_reload_count++;
     }
+  }
+  if (n == 18 && memcmp(m, "openCommandOverlay", 18) == 0 && p && l > 0) {
+    g_open_overlay_count++;
+    size_t copy = l < sizeof(g_last_open_overlay) - 1 ? l : sizeof(g_last_open_overlay) - 1;
+    memcpy(g_last_open_overlay, p, copy);
+    g_last_open_overlay[copy] = '\0';
   }
 }
 
@@ -74,7 +98,8 @@ static id ax_find_button(id root, NSString *title) {
   NSString *role = [root respondsToSelector:@selector(accessibilityRole)] ? [root accessibilityRole] : nil;
   NSString *lbl = [root respondsToSelector:@selector(accessibilityLabel)] ? [root accessibilityLabel] : nil;
   NSString *ttl = [root respondsToSelector:@selector(accessibilityTitle)] ? [root accessibilityTitle] : nil;
-  if ([role isEqualToString:NSAccessibilityButtonRole] &&
+  if (([role isEqualToString:NSAccessibilityButtonRole] ||
+       [role isEqualToString:NSAccessibilityCheckBoxRole]) &&
       ([lbl isEqualToString:title] || [ttl isEqualToString:title])) {
     return root;
   }
@@ -262,37 +287,22 @@ int main(int argc, const char **argv) {
       return 12;
     }
 
-    // Gate 3: Focus Address Bar, commit Chinese IME "你好Zan", press Return -> 1 navigate!
-    click_at(vA, 90, 91);
-    if (![[vA valueForKey:@"imeActive"] boolValue]) {
-      fprintf(stderr, "FAIL: Gate 3 — clicking Address Bar at (90,91) did not activate IME\n");
+    // Gate 3: Clicking Farview's non-glass Address Bar capsule opens the navigate Omnibox Palette!
+    (void)[vA accessibilityChildren];
+    pump(0.15);
+    id addrBtn = ax_find_button(vA, @"Address Bar");
+    if (!addrBtn) {
+      fprintf(stderr, "FAIL: Gate 3 — Farview Address Bar capsule AXButton missing\n");
       return 13;
     }
-    [vA setMarkedText:@"nihao"
-        selectedRange:NSMakeRange(5, 0)
-     replacementRange:NSMakeRange(NSNotFound, 0)];
-    [vA insertText:@"你好Zan" replacementRange:NSMakeRange(NSNotFound, 0)];
+    int ovOpenBefore = g_open_overlay_count;
+    [addrBtn accessibilityPerformPress];
     pump(0.15);
-    int navBeforeFocused = g_nav_count;
-    [vA keyDown:ret];
-    pump(0.15);
-    if (g_nav_count != navBeforeFocused + 1 || strstr(g_last_nav, "你好Zan") == NULL) {
-      fprintf(stderr, "FAIL: Gate 3 — focused Return expected 1 navigate with 你好Zan, got delta=%d last=%s\n",
-              g_nav_count - navBeforeFocused, g_last_nav);
+    if (g_open_overlay_count != ovOpenBefore + 1 ||
+        strstr(g_last_open_overlay, "\"navigate\"") == NULL) {
+      fprintf(stderr, "FAIL: Gate 3 — Address Bar capsule did not open navigate overlay (delta=%d payload=%s)\n",
+              g_open_overlay_count - ovOpenBefore, g_last_open_overlay);
       return 14;
-    }
-
-    // Gate 4: Typing "draft" while focused survives a fresh snapshot push!
-    [vA insertText:@"draft" replacementRange:NSMakeRange(NSNotFound, 0)];
-    pump(0.12);
-    NSString *preSnap = [vA valueForKey:@"mirror"];
-    push(sidA, snapA, (uint32_t)strlen(snapA));
-    pump(0.15);
-    NSString *postSnap = [vA valueForKey:@"mirror"];
-    if (![preSnap isEqualToString:@"你好Zandraft"] || ![postSnap isEqualToString:@"你好Zandraft"]) {
-      fprintf(stderr, "FAIL: Gate 4 — draft wiped by snapshot (pre=%s post=%s)\n",
-              preSnap.UTF8String, postSnap.UTF8String);
-      return 15;
     }
 
     // Gate 5: Resize 240 -> 320 updates drag rect width dynamically!
@@ -318,21 +328,6 @@ int main(int argc, const char **argv) {
       return 17;
     }
 
-    // Gate 7: Switching to a different Profile's blank tab MUST clear Default's draft!
-    click_at(vA, 210, 26);
-    const char *blankProfile2 =
-        "{\"activeProfileId\":\"Profile 2\",\"activeTabId\":33,\"activeUrl\":\"about:blank\","
-        "\"tabs\":[{\"id\":33,\"title\":\"Blank\"}]}";
-    push(sidA, blankProfile2, (uint32_t)strlen(blankProfile2));
-    pump(0.20);
-    click_at(vA, 80, 91);
-    NSString *afterSwitchMirror = [vA valueForKey:@"mirror"] ?: @"";
-    if ([afterSwitchMirror isEqualToString:@"你好Zandraft"] || afterSwitchMirror.length != 0) {
-      fprintf(stderr, "FAIL: Gate 7 — stale Default draft leaked into Profile 2 blank tab (mirror=%s)\n",
-              afterSwitchMirror.UTF8String);
-      return 18;
-    }
-
     // Gate 8: Clicking a legacy Space lacking profileId while in Profile 1 MUST target "Default"!
     const char *legacySpaces =
         "{\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"work\","
@@ -340,7 +335,15 @@ int main(int argc, const char **argv) {
         "\"tabs\":[]}";
     push(sidB, legacySpaces, (uint32_t)strlen(legacySpaces));
     pump(0.20);
-    click_at(vB, 30, 146);
+    (void)[vB accessibilityChildren];
+    pump(0.15);
+    id homeSpaceBtn = ax_find_button(vB, @"Space Home");
+    if (!homeSpaceBtn) {
+      fprintf(stderr, "FAIL: Gate 8 — Farview Space carousel missing Space Home button\n");
+      return 19;
+    }
+    [homeSpaceBtn accessibilityPerformPress];
+    pump(0.15);
     if (strstr(g_last_profile_switch, "\"Default\"") == NULL) {
       fprintf(stderr, "FAIL: Gate 8 — legacy Home space targeted wrong profile: %s\n",
               g_last_profile_switch);
@@ -372,6 +375,42 @@ int main(int argc, const char **argv) {
     push(sidOv, ovSnap, (uint32_t)strlen(ovSnap));
     pump(0.25);
     NSView<NSTextInputClient> *vOv = (id)boxOv.subviews.lastObject;
+    [vOv setMarkedText:@"nihao"
+         selectedRange:NSMakeRange(5, 0)
+      replacementRange:NSMakeRange(NSNotFound, 0)];
+    [vOv insertText:@"你好Overlay" replacementRange:NSMakeRange(NSNotFound, 0)];
+    pump(0.15);
+    // Gate 4 (moved to Farview overlay): unchanged passive snapshot preserves focused IME draft!
+    push(sidOv, ovSnap, (uint32_t)strlen(ovSnap));
+    pump(0.12);
+    NSString *ovMirror = [vOv valueForKey:@"mirror"] ?: @"";
+    if (![ovMirror isEqualToString:@"你好Overlay"]) {
+      fprintf(stderr, "FAIL: Gate 4 — overlay IME draft wiped by passive snapshot (mirror=%s)\n",
+              ovMirror.UTF8String);
+      return 15;
+    }
+    // Gate 7 (on Farview overlay): switching activeProfileId clears the previous Profile's unsubmitted draft!
+    const char *ovProfile2 =
+        "{\"windowId\":\"A\",\"activeProfileId\":\"Profile 2\",\"activeTabId\":33,"
+        "\"topToolbarVisible\":false,\"sidebarWidth\":240,"
+        "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},"
+        "\"tabs\":[{\"id\":33,\"title\":\"Blank\",\"url\":\"about:blank\"}]}";
+    push(sidOv, ovProfile2, (uint32_t)strlen(ovProfile2));
+    pump(0.15);
+    NSString *ovAfterProfile = [vOv valueForKey:@"mirror"] ?: @"";
+    if (ovAfterProfile.length != 0) {
+      fprintf(stderr, "FAIL: Gate 7 — stale Default overlay draft leaked into Profile 2 (mirror=%s)\n",
+              ovAfterProfile.UTF8String);
+      return 18;
+    }
+    // Re-open seq=101 in Default and verify IME + Return submits navigate + overlayClose!
+    const char *ovSnapSubmit =
+        "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeTabId\":11,"
+        "\"topToolbarVisible\":false,\"sidebarWidth\":240,"
+        "\"overlay\":{\"open\":true,\"seq\":101,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},"
+        "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}";
+    push(sidOv, ovSnapSubmit, (uint32_t)strlen(ovSnapSubmit));
+    pump(0.15);
     [vOv insertText:@"你好Overlay" replacementRange:NSMakeRange(NSNotFound, 0)];
     pump(0.15);
     int navBeforeOv = g_nav_count;
@@ -537,9 +576,9 @@ int main(int argc, const char **argv) {
     (void)[vOv accessibilityChildren];
     pump(0.20);
     id tbBtn = ax_find_button(vOv, @"Top Address Toolbar: Hidden");
-    id doneBtn = ax_find_button(vOv, @"Done");
+    id doneBtn = ax_find_button(vOv, @"Close Settings");
     if (!tbBtn || !doneBtn) {
-      fprintf(stderr, "FAIL: Gate 10e — Settings AX tree missing toolbar/Done AXButtons (tb=%p done=%p)\n",
+      fprintf(stderr, "FAIL: Gate 10e — Settings AX tree missing toolbar/Close Settings AX controls (tb=%p done=%p)\n",
               tbBtn, doneBtn);
       return 27;
     }
@@ -580,9 +619,9 @@ int main(int argc, const char **argv) {
     NSView *vReuseA = boxReuseA.subviews.lastObject;
     (void)[vReuseA accessibilityChildren];
     pump(0.20);
-    id oldTabABtn = ax_find_button(vReuseA, @"Tab A");
+    id oldTabABtn = ax_find_button(vReuseA, @"Switch to Tab A");
     if (!oldTabABtn) {
-      fprintf(stderr, "FAIL: Gate 11 — Profile A overlay missing Tab A AXButton\n");
+      fprintf(stderr, "FAIL: Gate 11 — Profile A overlay missing Switch to Tab A AXButton\n");
       return 31;
     }
     [boxReuseA removeFromSuperview];
@@ -620,9 +659,9 @@ int main(int argc, const char **argv) {
               stalePressOk, g_activate_tab_id, g_overlay_close_count - closeBeforeStale);
       return 33;
     }
-    id newTabBBtn = ax_find_button(vReuseB, @"Tab B");
+    id newTabBBtn = ax_find_button(vReuseB, @"Switch to Tab B");
     if (!newTabBBtn) {
-      fprintf(stderr, "FAIL: Gate 11 — Profile B overlay missing Tab B AXButton\n");
+      fprintf(stderr, "FAIL: Gate 11 — Profile B overlay missing Switch to Tab B AXButton\n");
       return 34;
     }
     BOOL freshPressOk = [newTabBBtn accessibilityPerformPress];
@@ -635,6 +674,340 @@ int main(int argc, const char **argv) {
     [boxReuseB removeFromSuperview];
     detach(sidReuseB);
     [winReuse close];
+
+    // Gate 12: Live search re-filtering across Omnibox / Command Bar / Tab Search (12 tabs, type "Tab 5"):
+    // stale "Tab 1" / "New Tab" rows MUST disappear from the AppKit AX tree and pressing "Tab 5" activates tab 5!
+    NSWindow *winFilter = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, 960, 640)
+                                                      styleMask:NSWindowStyleMaskTitled
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+    winFilter.releasedWhenClosed = NO;
+    int sidFilter = attach("overlay", 7, 1, &vt, "filter12");
+    NSView *boxFilter = (__bridge NSView *)nv(sidFilter);
+    boxFilter.frame = winFilter.contentView.bounds;
+    [winFilter.contentView addSubview:boxFilter];
+    [winFilter orderFront:nil];
+    NSMutableString *tabs12 = [NSMutableString stringWithString:@"["];
+    for (int ti = 1; ti <= 12; ti++) {
+      if (ti > 1) [tabs12 appendString:@","];
+      [tabs12 appendFormat:@"{\"id\":%d,\"title\":\"Tab %d\",\"url\":\"https://t%d.example\"}", ti, ti, ti];
+    }
+    [tabs12 appendString:@"]"];
+    NSString *ovTs12 = [NSString stringWithFormat:
+        @"{\"windowId\":\"F\",\"activeProfileId\":\"Default\",\"activeTabId\":1,"
+        "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},"
+        "\"tabs\":%@}", tabs12];
+    push(sidFilter, ovTs12.UTF8String, (uint32_t)strlen(ovTs12.UTF8String));
+    pump(0.25);
+    NSView<NSTextInputClient> *vFilter = (id)boxFilter.subviews.lastObject;
+    [vFilter insertText:@"Tab 5" replacementRange:NSMakeRange(NSNotFound, 0)];
+    pump(0.25);
+    if (ax_find_button(vFilter, @"Switch to Tab 1") != nil) {
+      fprintf(stderr, "FAIL: Gate 12 — Tab Search kept stale Tab 1 after typing Tab 5\n");
+      return 36;
+    }
+    id tab5Btn = ax_find_button(vFilter, @"Switch to Tab 5");
+    if (!tab5Btn) {
+      fprintf(stderr, "FAIL: Gate 12 — Tab Search missing filtered Switch to Tab 5\n");
+      return 37;
+    }
+    g_activate_tab_id = -1;
+    BOOL tab5Ok = [tab5Btn accessibilityPerformPress];
+    pump(0.20);
+    if (!tab5Ok || g_activate_tab_id != 5) {
+      fprintf(stderr, "FAIL: Gate 12 — Tab Search filtered Tab 5 press failed (ok=%d id=%d)\n",
+              tab5Ok, g_activate_tab_id);
+      return 38;
+    }
+    [boxFilter removeFromSuperview];
+    detach(sidFilter);
+    [winFilter close];
+
+    // Gate 13: 6-Space 240pt sidebar keeps Default & Archive (4) readable (>= 40pt) AND
+    // exposes real AXPress-able Space Work 1, AND dragging Today Tab 3 before Tab 1 emits moveTab!
+    NSWindow *winR4 = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 240, 720)
+                                                  styleMask:NSWindowStyleMaskTitled
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+    winR4.releasedWhenClosed = NO;
+    int sidR4 = attach("sidebar", 8, 0, &vt, "r4");
+    NSView *boxR4 = (__bridge NSView *)nv(sidR4);
+    boxR4.frame = winR4.contentView.bounds;
+    [winR4.contentView addSubview:boxR4];
+    [winR4 orderFront:nil];
+    const char *snapR4 =
+        "{\"windowId\":\"R4\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\","
+        "\"activeTabId\":1,\"archivedTotalCount\":4,"
+        "\"archivedTabs\":[{\"id\":\"a1\",\"title\":\"C1\",\"url\":\"https://c1.test\"}],"
+        "\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],"
+        "\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"},"
+        "{\"id\":\"Work 1\",\"name\":\"Work 1\",\"profileId\":\"Default\"},"
+        "{\"id\":\"Work 2\",\"name\":\"Work 2\",\"profileId\":\"Default\"},"
+        "{\"id\":\"Work 3\",\"name\":\"Work 3\",\"profileId\":\"Default\"},"
+        "{\"id\":\"Work 4\",\"name\":\"Work 4\",\"profileId\":\"Default\"},"
+        "{\"id\":\"Work 5\",\"name\":\"Work 5\",\"profileId\":\"Default\"}],"
+        "\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://example.test/1\"},"
+        "{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\"},"
+        "{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\"}]}";
+    push(sidR4, snapR4, (uint32_t)strlen(snapR4));
+    pump(0.25);
+    NSView *vR4 = boxR4.subviews.lastObject;
+    (void)[vR4 accessibilityChildren];
+    pump(0.20);
+    id defBtnR4 = ax_find_button(vR4, @"Default");
+    id arcBtnR4 = ax_find_button(vR4, @"Archive (4)");
+    id sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
+    if (!defBtnR4 || !arcBtnR4 || !sp1BtnR4) {
+      fprintf(stderr, "FAIL: Gate 13 — 6-Space 240pt bottom bar missing Default/Archive/Space Work 1\n");
+      return 39;
+    }
+    NSRect defF = [defBtnR4 accessibilityFrame], arcF = [arcBtnR4 accessibilityFrame];
+    if (NSWidth(defF) < 40.0 || NSWidth(arcF) < 40.0) {
+      fprintf(stderr, "FAIL: Gate 13 — 240pt 6-Space pills crushed (Default=%.1f Archive=%.1f)\n",
+              NSWidth(defF), NSWidth(arcF));
+      return 40;
+    }
+    g_last_profile_switch[0] = '\0';
+    BOOL sp1Ok = [sp1BtnR4 accessibilityPerformPress];
+    pump(0.20);
+    if (!sp1Ok || strstr(g_last_profile_switch, "\"spaceId\":\"Work 1\"") == NULL) {
+      fprintf(stderr, "FAIL: Gate 13 — 6-Space Space Work 1 AXPress failed (ok=%d switch=%s)\n",
+              sp1Ok, g_last_profile_switch);
+      return 41;
+    }
+    // Drag Today Tab 3 before Today Tab 1 via real NSEvents -> moveTab {"id":3,"beforeId":1}!
+    id tab3R4 = ax_find_button(vR4, @"Tab 3");
+    id tab1R4 = ax_find_button(vR4, @"Tab 1");
+    if (!tab3R4 || !tab1R4) {
+      fprintf(stderr, "FAIL: Gate 13 — missing Tab 3 or Tab 1 for drag reorder\n");
+      return 42;
+    }
+    NSRect r3 = [tab3R4 accessibilityFrame], r1 = [tab1R4 accessibilityFrame];
+    NSPoint pStart = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(r3), NSMidY(r3))];
+    NSPoint pEnd = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(r1), NSMaxY(r1) - 4.0)];
+    int moveBefore = g_move_tab_count;
+    g_last_move_tab[0] = '\0';
+    for (int k = 0; k <= 9; k++) {
+      double t = (k / 8.0) > 1.0 ? 1.0 : (k / 8.0);
+      NSPoint pt = NSMakePoint(pStart.x + (pEnd.x - pStart.x) * t,
+                               pStart.y + (pEnd.y - pStart.y) * t);
+      NSEventType typ = k == 0 ? NSEventTypeLeftMouseDown
+                               : (k == 9 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged);
+      NSEvent *ev = [NSEvent mouseEventWithType:typ
+                                       location:pt
+                                  modifierFlags:0
+                                      timestamp:NSProcessInfo.processInfo.systemUptime
+                                   windowNumber:winR4.windowNumber
+                                        context:nil
+                                    eventNumber:k + 1
+                                     clickCount:1
+                                       pressure:1.0];
+      if (k == 0) [vR4 mouseDown:ev];
+      else if (k == 9) [vR4 mouseUp:ev];
+      else [vR4 mouseDragged:ev];
+      pump(0.05);
+    }
+    if (g_move_tab_count != moveBefore + 1 ||
+        strcmp(g_last_move_tab, "{\"id\":3,\"beforeId\":1}") != 0) {
+      fprintf(stderr, "FAIL: Gate 13 — dragging Today Tab 3 before Tab 1 expected moveTab {\"id\":3,\"beforeId\":1} (count=%d last=%s)\n",
+              g_move_tab_count - moveBefore, g_last_move_tab);
+      return 43;
+    }
+    // Folder container contract:
+    //  a) Same-folder drag (mixed pinned/unpinned 1,2 pinned + 3 unpinned) emits ZERO moveTab RPCs!
+    //  b) Dragging saved unopened folder item (Saved B -> Saved A) emits ZERO createTab RPCs!
+    const char *snapR4Fld =
+        "{\"windowId\":\"R4\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\","
+        "\"activeTabId\":1,\"folders\":[{\"id\":\"fld\",\"name\":\"Folder A\",\"spaceId\":\"home\",\"collapsed\":false,"
+        "\"items\":[{\"id\":\"sa\",\"title\":\"Saved A\",\"url\":\"https://example.test/sa\"},"
+        "{\"id\":\"sb\",\"title\":\"Saved B\",\"url\":\"https://example.test/sb\"}]}],"
+        "\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://example.test/1\",\"pinned\":true,\"folderId\":\"fld\"},"
+        "{\"id\":2,\"title\":\"Tab 2\",\"url\":\"https://example.test/2\",\"pinned\":true,\"folderId\":\"fld\"},"
+        "{\"id\":3,\"title\":\"Tab 3\",\"url\":\"https://example.test/3\",\"pinned\":false,\"folderId\":\"fld\"}]}";
+    push(sidR4, snapR4Fld, (uint32_t)strlen(snapR4Fld));
+    pump(0.25);
+    (void)[vR4 accessibilityChildren];
+    pump(0.15);
+    id ft3 = ax_find_button(vR4, @"Tab 3");
+    id ft1 = ax_find_button(vR4, @"Tab 1");
+    if (!ft3 || !ft1) {
+      fprintf(stderr, "FAIL: Gate 13 — missing Folder A Tab 3 or Tab 1\n");
+      return 44;
+    }
+    NSRect fr3 = [ft3 accessibilityFrame], fr1 = [ft1 accessibilityFrame];
+    NSPoint fpStart = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(fr3), NSMidY(fr3))];
+    NSPoint fpEnd = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(fr1), NSMaxY(fr1) - 4.0)];
+    int fMoveBefore = g_move_tab_count;
+    for (int k = 0; k <= 9; k++) {
+      double t = (k / 8.0) > 1.0 ? 1.0 : (k / 8.0);
+      NSPoint pt = NSMakePoint(fpStart.x + (fpEnd.x - fpStart.x) * t,
+                               fpStart.y + (fpEnd.y - fpStart.y) * t);
+      NSEventType typ = k == 0 ? NSEventTypeLeftMouseDown
+                               : (k == 9 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged);
+      NSEvent *ev = [NSEvent mouseEventWithType:typ
+                                       location:pt
+                                  modifierFlags:0
+                                      timestamp:NSProcessInfo.processInfo.systemUptime
+                                   windowNumber:winR4.windowNumber
+                                        context:nil
+                                    eventNumber:k + 20
+                                     clickCount:1
+                                       pressure:1.0];
+      if (k == 0) [vR4 mouseDown:ev];
+      else if (k == 9) [vR4 mouseUp:ev];
+      else [vR4 mouseDragged:ev];
+      pump(0.05);
+    }
+    if (g_move_tab_count != fMoveBefore) {
+      fprintf(stderr, "FAIL: Gate 13 — same-folder mixed-pin drag should emit 0 moveTab (got %d)\n",
+              g_move_tab_count - fMoveBefore);
+      return 45;
+    }
+    id savedB = ax_find_button(vR4, @"Saved B");
+    id savedA = ax_find_button(vR4, @"Saved A");
+    if (!savedB || !savedA) {
+      fprintf(stderr, "FAIL: Gate 13 — missing Saved A/B folder items\n");
+      return 46;
+    }
+    NSRect srB = [savedB accessibilityFrame], srA = [savedA accessibilityFrame];
+    NSPoint spStart = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(srB), NSMidY(srB))];
+    NSPoint spEnd = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(srA), NSMidY(srA))];
+    int ctBeforeSavedDrag = g_create_tab_count;
+    for (int k = 0; k <= 9; k++) {
+      double t = (k / 8.0) > 1.0 ? 1.0 : (k / 8.0);
+      NSPoint pt = NSMakePoint(spStart.x + (spEnd.x - spStart.x) * t,
+                               spStart.y + (spEnd.y - spStart.y) * t);
+      NSEventType typ = k == 0 ? NSEventTypeLeftMouseDown
+                               : (k == 9 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged);
+      NSEvent *ev = [NSEvent mouseEventWithType:typ
+                                       location:pt
+                                  modifierFlags:0
+                                      timestamp:NSProcessInfo.processInfo.systemUptime
+                                   windowNumber:winR4.windowNumber
+                                        context:nil
+                                    eventNumber:k + 40
+                                     clickCount:1
+                                       pressure:1.0];
+      if (k == 0) [vR4 mouseDown:ev];
+      else if (k == 9) [vR4 mouseUp:ev];
+      else [vR4 mouseDragged:ev];
+      pump(0.05);
+    }
+    if (g_create_tab_count != ctBeforeSavedDrag) {
+      fprintf(stderr, "FAIL: Gate 13 — dragging Saved B off to Saved A must NOT open a tab (createTab delta=%d)\n",
+              g_create_tab_count - ctBeforeSavedDrag);
+      return 47;
+    }
+    // Drop-bounds contract: releasing a pinned Folder A tab over the bottom bar ("New Folder"),
+    // below the window (y=-30), or off the left side (x=-100) MUST cancel cleanly (0 placement/pin/move RPCs);
+    // releasing inside blank Today space inside the Tabs viewport DOES move it to Today!
+    id nfBtnR4 = ax_find_button(vR4, @"New Folder");
+    if (!nfBtnR4) {
+      fprintf(stderr, "FAIL: Gate 13 — missing New Folder button for footer drop-bounds check\n");
+      return 48;
+    }
+    NSRect nfRect = [nfBtnR4 accessibilityFrame];
+    NSPoint nfEnd = [winR4 convertPointFromScreen:NSMakePoint(NSMidX(nfRect), NSMidY(nfRect))];
+    NSPoint invalidEnds[4] = {
+      nfEnd,
+      NSMakePoint(fpStart.x, -30.0),
+      NSMakePoint(-100.0, fpStart.y),
+      NSMakePoint(241.0, 170.0),
+    };
+    const char *invalidNames[4] = {"footer", "below", "side", "right-edge-1pt"};
+    for (int ci = 0; ci < 4; ci++) {
+      int m0 = g_move_tab_count, f0 = g_move_tab_to_folder_count, p0 = g_set_tab_pinned_count;
+      NSPoint dropEnd = invalidEnds[ci];
+      for (int k = 0; k <= 9; k++) {
+        double t = (k / 8.0) > 1.0 ? 1.0 : (k / 8.0);
+        NSPoint pt = NSMakePoint(fpStart.x + (dropEnd.x - fpStart.x) * t,
+                                 fpStart.y + (dropEnd.y - fpStart.y) * t);
+        NSEventType typ = k == 0 ? NSEventTypeLeftMouseDown
+                                 : (k == 9 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged);
+        NSEvent *ev = [NSEvent mouseEventWithType:typ
+                                         location:pt
+                                    modifierFlags:0
+                                        timestamp:NSProcessInfo.processInfo.systemUptime
+                                     windowNumber:winR4.windowNumber
+                                          context:nil
+                                      eventNumber:k + 60 + ci * 20
+                                       clickCount:1
+                                         pressure:1.0];
+        if (k == 0) [vR4 mouseDown:ev];
+        else if (k == 9) [vR4 mouseUp:ev];
+        else [vR4 mouseDragged:ev];
+        pump(0.04);
+      }
+      if (g_move_tab_count != m0 || g_move_tab_to_folder_count != f0 || g_set_tab_pinned_count != p0) {
+        fprintf(stderr, "FAIL: Gate 13 — invalid drop '%s' mutated tab (move=%d folder=%d pin=%d)\n",
+                invalidNames[ci], g_move_tab_count - m0, g_move_tab_to_folder_count - f0,
+                g_set_tab_pinned_count - p0);
+        return 49 + ci;
+      }
+    }
+    // Boundary-crossing on Up: last Moved inside Tabs viewport (y=170), actual mouseUp outside (y=28) MUST cancel!
+    {
+      int m0 = g_move_tab_count, f0 = g_move_tab_to_folder_count, p0 = g_set_tab_pinned_count;
+      NSPoint lastIn = NSMakePoint(fpStart.x, 170.0);
+      NSPoint upOut = NSMakePoint(fpStart.x, 28.0);
+      for (int k = 0; k <= 9; k++) {
+        double t = (k / 8.0) > 1.0 ? 1.0 : (k / 8.0);
+        NSPoint pt = (k == 9) ? upOut : NSMakePoint(fpStart.x + (lastIn.x - fpStart.x) * t,
+                                                    fpStart.y + (lastIn.y - fpStart.y) * t);
+        NSEventType typ = k == 0 ? NSEventTypeLeftMouseDown
+                                 : (k == 9 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged);
+        NSEvent *ev = [NSEvent mouseEventWithType:typ
+                                         location:pt
+                                    modifierFlags:0
+                                        timestamp:NSProcessInfo.processInfo.systemUptime
+                                     windowNumber:winR4.windowNumber
+                                          context:nil
+                                      eventNumber:k + 130
+                                       clickCount:1
+                                         pressure:1.0];
+        if (k == 0) [vR4 mouseDown:ev];
+        else if (k == 9) [vR4 mouseUp:ev];
+        else [vR4 mouseDragged:ev];
+        if (k != 8) pump(0.04);
+      }
+      if (g_move_tab_count != m0 || g_move_tab_to_folder_count != f0 || g_set_tab_pinned_count != p0) {
+        fprintf(stderr, "FAIL: Gate 13 — mouseUp crossing out of Tabs viewport committed stale Moved target\n");
+        return 53;
+      }
+    }
+    // Positive control: releasing inside blank Today area (y=170) DOES move Tab 3 out of Folder A to Today!
+    {
+      int f0 = g_move_tab_to_folder_count, p0 = g_set_tab_pinned_count;
+      NSPoint blankEnd = NSMakePoint(fpStart.x, 170.0);
+      for (int k = 0; k <= 9; k++) {
+        double t = (k / 8.0) > 1.0 ? 1.0 : (k / 8.0);
+        NSPoint pt = NSMakePoint(fpStart.x + (blankEnd.x - fpStart.x) * t,
+                                 fpStart.y + (blankEnd.y - fpStart.y) * t);
+        NSEventType typ = k == 0 ? NSEventTypeLeftMouseDown
+                                 : (k == 9 ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged);
+        NSEvent *ev = [NSEvent mouseEventWithType:typ
+                                         location:pt
+                                    modifierFlags:0
+                                        timestamp:NSProcessInfo.processInfo.systemUptime
+                                     windowNumber:winR4.windowNumber
+                                          context:nil
+                                      eventNumber:k + 140
+                                       clickCount:1
+                                         pressure:1.0];
+        if (k == 0) [vR4 mouseDown:ev];
+        else if (k == 9) [vR4 mouseUp:ev];
+        else [vR4 mouseDragged:ev];
+        pump(0.04);
+      }
+      if (g_move_tab_to_folder_count != f0 + 1 || g_set_tab_pinned_count != p0 + 1) {
+        fprintf(stderr, "FAIL: Gate 13 — valid drop on blank Today area did not move Tab 3 out of folder (folder=%d pin=%d)\n",
+                g_move_tab_to_folder_count - f0, g_set_tab_pinned_count - p0);
+        return 52;
+      }
+    }
+    [boxR4 removeFromSuperview];
+    detach(sidR4);
+    [winR4 close];
 
     [boxA removeFromSuperview];
     [boxB removeFromSuperview];

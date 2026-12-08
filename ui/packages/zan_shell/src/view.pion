@@ -1,882 +1,903 @@
-// Arc / Farview-aligned pure Pion + Invar native GPU sidebar view for Zan.
-// Zero React, zero WebUI, pure Apple Two-Layer content surface
-// semantic tokens via `lg::surface_in(root)` and O(1) fine-grained Signals.
+// Thin Chromium <-> Farview `shell_ui` adapter for Zan's embedded sidebar.
+// Directly reuses `AFK-surf/farview/pion/packages/shell_ui` (`build_embedded_sidebar`,
+// `build_address_capsule`, Space theme ground, Favorites grid, Folders, Today divider,
+// tab rows, Space carousel bar) with ZERO hand-rolled sidebar controls and ZERO glass.
 
+import "headless"
 import "lg"
+import "proto"
+import "shell_ui"
 import "signals"
 import "ui"
 import "view"
 
-// Trailing navigation buttons (Back, Forward, Reload) + right padding + safety margin.
-// The draggable caption region strictly covers ONLY the empty leading strip to their left.
-let nav_cluster_reserved_w : Double = 114.0
+fn zan_parse_int_opt(raw : String) -> Option[Int] {
+  let s = raw.trim()
+  if s == "" {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  if s.code_unit_at(0).to_int() == 0x2D {
+    neg = true
+    i = 1
+  }
+  if i >= s.length() {
+    return None
+  }
+  let mut acc = 0
+  while i < s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    acc = acc * 10 + (cu - 0x30)
+    i = i + 1
+  }
+  Some(if neg { 0 - acc } else { acc })
+}
 
-fn compute_drag_rect_size(win_w : Double, top_inset : Int) -> (Double, Double) {
-  let effective_w = if win_w > 0.0 { win_w } else { 240.0 }
-  let drag_w = if effective_w > nav_cluster_reserved_w {
-    effective_w - nav_cluster_reserved_w
+fn zan_monogram(title : String, url : String) -> String {
+  let s = if title.trim() != "" { title.trim() } else { url.trim() }
+  if s.length() > 0 {
+    s.slice(0, 1)
   } else {
-    0.0
+    "Z"
   }
-  let inset_h = top_inset.to_double()
-  let drag_h = if inset_h > 36.0 { inset_h } else { 36.0 }
-  (drag_w, drag_h)
 }
 
-fn build_tab_row(
-  parent : view::View,
-  root : view::View,
+pub fn zan_space_preset_at(idx : Int) -> (Int64, proto::SpaceTheme) {
+  let presets = proto::space_theme_presets()
+  if presets.length() == 0 {
+    return (0x007AFFFFL, proto::space_theme_unset())
+  }
+  // Pick Paper for Space 0, then Sky, Mint, Blossom, Tangerine, Plum, Coral, Dusk...
+  let order : Array[Int] = [0, 7, 6, 1, 4, 2, 3, 8, 5, 9, 10]
+  let pick_idx = order[idx % order.length()] % presets.length()
+  let pr = presets[pick_idx]
+  let accent = if pr.theme.points.length() > 0 {
+    pr.theme.points[0].rgba
+  } else {
+    0x007AFFFFL
+  }
+  (accent, pr.theme)
+}
+
+pub fn zan_active_profile_display_name(store : SidebarStore) -> String {
+  let pid = store.active_profile_id.get()
+  if pid == "" {
+    return "Default"
+  }
+  for pr_id in store.profile_ids.get() {
+    let pr = store.profile_signal(pr_id).get()
+    if pr.id == pid && pr.name != "" {
+      return pr.name
+    }
+  }
+  pid
+}
+
+pub fn zan_effective_space_id(snap : SidebarSnapshot) -> String {
+  if snap.active_space_id != "" {
+    return snap.active_space_id
+  }
+  for sp in snap.spaces {
+    if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+      return sp.id
+    }
+  }
+  if snap.spaces.length() > 0 {
+    snap.spaces[0].id
+  } else {
+    "default"
+  }
+}
+
+pub fn zan_store_to_shell_model(
   store : SidebarStore,
-  tab_id : Int,
-) -> Unit {
-  let tab_sig = store.tab_signal(tab_id)
-  let active = fn() -> Bool { store.active_tab_id.get() == tab_id }
-  let title_of = fn() -> String {
-    let t = tab_sig.get()
-    let base = tab_display_title(t)
-    if t.in_split { "\{base} · Split" } else { base }
+  omnibox_editing : () -> Bool,
+  exclusive : () -> shell_ui::ExclusiveState,
+  omnibox_field : ui::Field,
+  omnibox_suggest : () -> proto::OmniSuggestState,
+) -> shell_ui::ShellModel {
+  let active_url_fn = fn() -> String {
+    let u = store.active_url.get()
+    if u == "chrome://newtab/" || u == "about:blank" { "" } else { u }
   }
-  let dot_color = fn() -> Int64 {
-    let s = lg::surface_in(root)
-    let t = tab_sig.get()
-    if t.loading {
-      s.accent
-    } else if t.audible && !t.muted {
-      0xFF34C759L
-    } else if active() {
-      s.accent
-    } else {
-      s.ink_tertiary
+  let active_title_fn = fn() -> String {
+    let tid = store.active_tab_id.get()
+    if tid >= 0 {
+      let t = store.tab_signal(tid).get()
+      if t.id == tid {
+        return tab_display_title(t)
+      }
     }
+    "New Tab"
   }
-
-  <ui::Row
-    in={parent}
-    height={38.0}
-    radius={9.0}
-    pad_x={8.0}
-    gap={6.0}
-    align={.Middle}
-    rigid
-    bg_by=>{
-      let s = lg::surface_in(root)
-      if active() { s.row_selected } else { 0x00000000L }
+  let active_loading_fn = fn() -> Bool {
+    let tid = store.active_tab_id.get()
+    if tid >= 0 {
+      let t = store.tab_signal(tid).get()
+      if t.id == tid {
+        return t.loading
+      }
     }
-  >
-    <ui::Row
-      fill
-      align={.Middle}
-      gap={8.0}
-      on_press=>{ (store.invoke)("activateTab", json_obj_int("id", tab_id)) }
-    >
-      <ui::Row
-        width={6.0}
-        height={6.0}
-        radius={3.0}
-        rigid
-        bg_by=>{dot_color()}
-      />
-      <ui::Text
-        text_by=>{title_of()}
-        size={13.0}
-        weight={500}
-        color_by=>{
-          let s = lg::surface_in(root)
-          if active() { s.ink } else { s.ink_secondary }
+    false
+  }
+  let eff_space_fn = fn() -> String {
+    let cur = store.active_space_id.get()
+    if cur != "" {
+      return cur
+    }
+    let pid = store.active_profile_id.get()
+    let sids = store.space_ids.get()
+    for sid in sids {
+      let sp = store.space_signal(sid).get()
+      if pid == "" || sp.profile_id == "" || sp.profile_id == pid {
+        return sp.id
+      }
+    }
+    if sids.length() > 0 { sids[0] } else { "default" }
+  }
+  let spaces_fn = fn() -> Array[shell_ui::ShellSpaceItem] {
+    let out : Array[shell_ui::ShellSpaceItem] = []
+    let mut idx = 0
+    for sid in store.space_ids.get() {
+      let sp = store.space_signal(sid).get()
+      let (accent, theme) = zan_space_preset_at(idx)
+      out.push(shell_ui::ShellSpaceItem::{
+        id: sp.id,
+        name: sp.name,
+        accent_rgba: accent,
+        theme,
+      })
+      idx = idx + 1
+    }
+    if out.length() == 0 {
+      let (accent, theme) = zan_space_preset_at(0)
+      out.push(shell_ui::ShellSpaceItem::{
+        id: "default",
+        name: "Default",
+        accent_rgba: accent,
+        theme,
+      })
+    }
+    out
+  }
+  let favorites_fn = fn() -> Array[shell_ui::ShellFavoriteItem] {
+    let cur_url = store.active_url.get()
+    let out : Array[shell_ui::ShellFavoriteItem] = []
+    let mut idx = 0
+    for fid in store.favorite_ids.get() {
+      let fav = store.favorite_signal(fid).get()
+      let (accent, _) = zan_space_preset_at(idx + 1)
+      out.push(shell_ui::ShellFavoriteItem::{
+        id: fav.id,
+        title: favorite_chip_title(fav),
+        url: fav.url,
+        monogram: zan_monogram(fav.title, fav.url),
+        accent_rgba: accent,
+        active: cur_url != "" && cur_url == fav.url,
+      })
+      idx = idx + 1
+    }
+    out
+  }
+  let folders_fn = fn() -> Array[shell_ui::ShellFolderItem] {
+    let out : Array[shell_ui::ShellFolderItem] = []
+    for fid in store.folder_ids.get() {
+      let fl = store.folder_signal(fid).get()
+      out.push(shell_ui::ShellFolderItem::{
+        id: fl.id,
+        name: fl.name,
+        collapsed: fl.collapsed,
+      })
+    }
+    out
+  }
+  let tabs_fn = fn() -> Array[shell_ui::ShellTabItem] {
+    let eff_space = eff_space_fn()
+    let active_tid = store.active_tab_id.get()
+    let out : Array[shell_ui::ShellTabItem] = []
+    // 1. Live pinned tabs (outside folders).
+    for tid in store.pinned_ids.get() {
+      let t = store.tab_signal(tid).get()
+      out.push(shell_ui::ShellTabItem::{
+        id: t.id.to_string(),
+        title: tab_display_title(t),
+        url: t.url,
+        folder_id: "",
+        space_id: eff_space,
+        pinned: true,
+        favorite: false,
+        active: t.id == active_tid,
+        playing_audio: t.audible,
+        muted: t.muted,
+        loading: t.loading,
+        unloaded: false,
+      })
+    }
+    // 2. Folder live tabs + saved folder bookmark children (unloaded pinned entries).
+    for fid in store.folder_ids.get() {
+      let fl = store.folder_signal(fid).get()
+      let open_urls : Map[String, Bool] = Map::new()
+      for tid in store.folder_tabs_signal(fid).get() {
+        let t = store.tab_signal(tid).get()
+        open_urls[t.url] = true
+        out.push(shell_ui::ShellTabItem::{
+          id: t.id.to_string(),
+          title: tab_display_title(t),
+          url: t.url,
+          folder_id: fid,
+          space_id: eff_space,
+          pinned: true,
+          favorite: false,
+          active: t.id == active_tid,
+          playing_audio: t.audible,
+          muted: t.muted,
+          loading: t.loading,
+          unloaded: false,
+        })
+      }
+      for ci in fl.items {
+        if !open_urls.contains(ci.url) {
+          out.push(shell_ui::ShellTabItem::{
+            id: "fitem:\{fid}:\{ci.id}",
+            title: if ci.title != "" { ci.title } else { ci.url },
+            url: ci.url,
+            folder_id: fid,
+            space_id: eff_space,
+            pinned: true,
+            favorite: false,
+            active: false,
+            playing_audio: false,
+            muted: false,
+            loading: false,
+            unloaded: true,
+          })
         }
-      />
-    </ui::Row>
-    <ui::Row
-      height={26.0}
-      pad_x={5.0}
-      align={.Middle}
-      rigid
-      shown_by=>{
-        let t = tab_sig.get()
-        t.audible || t.muted
       }
-      on_press=>{
-        let next_muted = !tab_sig.get().muted
-        (store.invoke)("setTabMuted", json_obj_int_bool(tab_id, "muted", next_muted))
+    }
+    // 3. Today (unpinned) live tabs.
+    for tid in store.unpinned_ids.get() {
+      let t = store.tab_signal(tid).get()
+      out.push(shell_ui::ShellTabItem::{
+        id: t.id.to_string(),
+        title: tab_display_title(t),
+        url: t.url,
+        folder_id: "",
+        space_id: eff_space,
+        pinned: false,
+        favorite: false,
+        active: t.id == active_tid,
+        playing_audio: t.audible,
+        muted: t.muted,
+        loading: t.loading,
+        unloaded: false,
+      })
+    }
+    out
+  }
+  shell_ui::ShellModel::{
+    url: active_url_fn,
+    title: active_title_fn,
+    secondary_url: fn() { "" },
+    secondary_title: fn() { "" },
+    active_url: active_url_fn,
+    active_title: active_title_fn,
+    loading: active_loading_fn,
+    pane_loading: fn(_p : shell_ui::PaneId) { active_loading_fn() },
+    can_back: fn() { store.can_go_back.get() },
+    can_forward: fn() { store.can_go_forward.get() },
+    omnibox_security: fn() { shell_ui::classify_omnibox_security(active_url_fn(), omnibox_editing()) },
+    omnibox_editing,
+    dark: fn() { lg::is_dark() },
+    dock: fn() {
+      let d = shell_ui::DockState::default()
+      shell_ui::DockState::{ ..d, sidebar_width: store.sidebar_width.get().to_double() }
+    },
+    page: fn() {
+      let base = shell_ui::PageLayoutState::default()
+      if store.split_active.get() {
+        shell_ui::PageLayoutState::{ ..base, layout: shell_ui::PageLayout::Split }
+      } else {
+        base
       }
-      ref_view={fn(v) {
-        attach_ax_button(
-          v,
-          fn() {
-            if tab_sig.get().muted {
-              "Unmute \{tab_display_title(tab_sig.get())}"
-            } else {
-              "Mute \{tab_display_title(tab_sig.get())}"
-            }
-          },
-        )
-      }}
-    >
-      <ui::Text
-        text_by=>{if tab_sig.get().muted { "🔇" } else { "🔊" }}
-        size={12.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink_secondary}
-      />
-    </ui::Row>
-    <ui::Row
-      height={28.0}
-      pad_x={8.0}
-      align={.Middle}
-      rigid
-      on_press=>{ (store.invoke)("closeTab", json_obj_int("id", tab_id)) }
-      ref_view={fn(v) {
-        attach_ax_button(v, fn() { "Close \{tab_display_title(tab_sig.get())}" })
-      }}
-    >
-      <ui::Text
-        text="×"
-        size={13.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink_tertiary}
-      />
-    </ui::Row>
-  </ui::Row>
+    },
+    exclusive,
+    passive: fn() { shell_ui::PassiveState::empty() },
+    omnibox_field,
+    omnibox_suggest,
+    favorites: favorites_fn,
+    folders: folders_fn,
+    tabs: tabs_fn,
+    spaces: spaces_fn,
+    active_space_id: eff_space_fn,
+    window_inset_override: None,
+  }
 }
 
-/// Builds the full reactive native GPU sidebar inside `root`.
-pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
-  root.ground(fn() { lg::surface_in(root).sidebar })
-
-  // Keep Chromium's draggable region strictly synced to the empty leading top strip,
-  // excluding Back/Forward/Reload controls and updating reactively on sidebar resize.
-  let last_drag_w = signals::ref_new(-1.0)
-  let last_drag_h = signals::ref_new(-1.0)
-  root.reacts(
-    fn() -> (Double, Int) { (ui::window_size_now().0, store.top_inset.get()) },
-    fn(pair : (Double, Int)) -> Unit {
-      let (drag_w, drag_h) = compute_drag_rect_size(pair.0, pair.1)
-      if drag_w != last_drag_w.v || drag_h != last_drag_h.v {
-        last_drag_w.v = drag_w
-        last_drag_h.v = drag_h
-        (store.set_drag_rect)(0.0, 0.0, drag_w, drag_h)
+fn find_folder_item_url(store : SidebarStore, composite_id : String) -> String {
+  let snap = store.snapshot.untracked()
+  for fl in snap.folders {
+    let prefix = "fitem:\{fl.id}:"
+    if composite_id.starts_with(prefix) {
+      let target_cid = composite_id.slice(prefix.length(), composite_id.length())
+      for ci in fl.items {
+        if ci.id == target_cid {
+          return ci.url
+        }
       }
-    },
-  )
+    }
+  }
+  ""
+}
 
-  // Return address bar caret to offset 0 immediately on blur so long URLs stay
-  // left-aligned showing their domain rather than trailing path segments.
-  root.reacts(
-    fn() -> Bool { store.url_field.focused() },
-    fn(focused : Bool) -> Unit {
-      if !focused && store.url_field.caret() != 0 {
-        store.url_field.set_selection(0, 0)
+fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -> Unit {
+  match intent {
+    shell_ui::ShellIntent::GoBack =>
+      (store.invoke)("executeCommand", json_obj_str("command", "back"))
+    shell_ui::ShellIntent::GoForward =>
+      (store.invoke)("executeCommand", json_obj_str("command", "forward"))
+    shell_ui::ShellIntent::Reload =>
+      (store.invoke)("executeCommand", json_obj_str("command", "reload"))
+    shell_ui::ShellIntent::StopLoading =>
+      (store.invoke)("executeCommand", json_obj_str("command", "stop"))
+    shell_ui::ShellIntent::ToggleSidebar =>
+      (store.invoke)("toggleSidebar", "{}")
+    shell_ui::ShellIntent::OmniboxFocus => {
+      let raw = store.snapshot.untracked().active_url
+      let q = if raw == "chrome://newtab/" || raw == "about:blank" { "" } else { raw }
+      (store.invoke)("openCommandOverlay", json_obj_overlay_query("navigate", "all", q))
+    }
+    shell_ui::ShellIntent::NewTab =>
+      (store.invoke)("createTab", "{}")
+    shell_ui::ShellIntent::SelectTab(id_str) => {
+      if id_str.starts_with("fitem:") {
+        let u = find_folder_item_url(store, id_str)
+        if u != "" {
+          (store.invoke)("createTab", json_obj_str("url", u))
+        }
+      } else {
+        match zan_parse_int_opt(id_str) {
+          Some(tid) => (store.invoke)("activateTab", json_obj_int("id", tid))
+          None => ()
+        }
       }
-    },
-    at_start=false,
-  )
-
-  <ui::Col in={root} fill pad_x={10.0} pad_y={8.0} gap={10.0}>
-    // 1. Top traffic-light caption strip + Back / Forward / Reload navigation controls
-    <ui::Row height={36.0} align={.Middle} gap={4.0} rigid>
-      <ui::Row fill height={36.0} moves_window />
-      <lg::Button
-        flat
-        ghost
-        height={28.0}
-        pad_x={7.0}
-        label="Back"
-        disabled_by=>{!store.can_go_back.get()}
-        on_press=>{ (store.invoke)("executeCommand", json_obj_str("command", "back")) }
-      >
-        <ui::Text text="‹" size={16.0} weight={500} color_by=>{lg::surface_in(root).ink} />
-      </lg::Button>
-      <lg::Button
-        flat
-        ghost
-        height={28.0}
-        pad_x={7.0}
-        label="Forward"
-        disabled_by=>{!store.can_go_forward.get()}
-        on_press=>{ (store.invoke)("executeCommand", json_obj_str("command", "forward")) }
-      >
-        <ui::Text text="›" size={16.0} weight={500} color_by=>{lg::surface_in(root).ink} />
-      </lg::Button>
-      <lg::Button
-        flat
-        ghost
-        height={28.0}
-        pad_x={7.0}
-        label="Reload"
-        on_press=>{ (store.invoke)("executeCommand", json_obj_str("command", "reload")) }
-      >
-        <ui::Text text="↻" size={14.0} weight={500} color_by=>{lg::surface_in(root).ink} />
-      </lg::Button>
-    </ui::Row>
-
-    // 2. Interactive URL / Search pill (native macOS Chinese IME + focused Return submit)
-    <ui::Col height={64.0} rigid>
-      <lg::TextField
-        field={store.url_field}
-        placeholder="Search or enter URL"
-        label="Address Bar"
-        clearable
-        on_submit={fn(text : String) -> Unit { store.submit_url_text(text) }}
-      />
-    </ui::Col>
-
-    // 3. Spaces switcher (Profile-backed Route D switcher, shown when spaces exist)
-    <ui::Row
-      height={34.0}
-      align={.Middle}
-      gap={6.0}
-      rigid
-      shown_by=>{store.space_ids.get().length() > 0}
-      children={fn(sp_row : view::View) -> Unit {
-        sp_row.each(
-          fn() -> Array[String] { store.space_ids.get() },
-          fn(sid : String) -> String { "sp-\{sid}" },
-          fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
-            let sid = sid_sig.get()
-            let sp_sig = store.space_signal(sid)
-            let sp_active = fn() -> Bool {
-              let cur_space = store.active_space_id.get()
-              if cur_space != "" {
-                cur_space == sid
-              } else {
-                let sp = sp_sig.get()
-                sp.profile_id != "" && sp.profile_id == store.active_profile_id.get()
-              }
-            }
-            <ui::Row
-              in={slot}
-              height={28.0}
-              radius={8.0}
-              pad_x={10.0}
-              align={.Middle}
-              rigid
-              bg_by=>{
-                let s = lg::surface_in(root)
-                if sp_active() { s.row_selected } else { 0x00000000L }
-              }
-              on_press=>{
-                let sp = sp_sig.get()
-                let target_pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
-                (store.invoke)("showProfileInWindow", json_obj_space_switch(target_pid, sp.id))
-              }
-            >
-              <ui::Text
-                text_by=>{sp_sig.get().name}
-                size={12.0}
-                weight={600}
-                color_by=>{
-                  let s = lg::surface_in(root)
-                  if sp_active() { s.ink } else { s.ink_secondary }
-                }
-              />
-            </ui::Row>
-          },
-        )
-      }}
-    />
-
-    // 4. Primary actions: + New Tab, Star Active Tab, + Folder, & Command Palette (Cmd+K)
-    <ui::Row gap={4.0} rigid>
-      <lg::Button
-        flat
-        height={32.0}
-        pad_x={8.0}
-        label="New Tab"
-        on_press=>{ (store.invoke)("createTab", "{}") }
-      >
-        <ui::Text text="+ New Tab" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
-      </lg::Button>
-      <ui::Row
-        height={32.0}
-        radius={8.0}
-        pad_x={6.0}
-        align={.Middle}
-        rigid
-        on_press=>{ (store.invoke)("addFavorite", "{}") }
-        ref_view={fn(v) { attach_ax_button(v, fn() { "Star Active Tab" }) }}
-      >
-        <ui::Text text="★" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
-      </ui::Row>
-      <ui::Row
-        height={32.0}
-        radius={8.0}
-        pad_x={6.0}
-        align={.Middle}
-        rigid
-        on_press=>{
-          let next_open = !store.new_folder_open.get()
-          store.new_folder_open.set(next_open)
-          if next_open {
-            store.new_folder_field.focus()
+    }
+    shell_ui::ShellIntent::CloseTab(id_str) => {
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => (store.invoke)("closeTab", json_obj_int("id", tid))
+        None => ()
+      }
+    }
+    shell_ui::ShellIntent::ToggleTabMute(id_str) => {
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => {
+          let cur_muted = match store.tab_by_id(tid) {
+            Some(t) => t.muted
+            None => false
+          }
+          (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", !cur_muted))
+        }
+        None => ()
+      }
+    }
+    shell_ui::ShellIntent::SelectFavorite(fid) => {
+      let fav = store.favorite_signal(fid).untracked()
+      if fav.url != "" {
+        let snap = store.snapshot.untracked()
+        for t in snap.tabs {
+          if t.url == fav.url {
+            (store.invoke)("activateTab", json_obj_int("id", t.id))
+            return
           }
         }
-        ref_view={fn(v) { attach_ax_button(v, fn() { "New Folder" }) }}
-      >
-        <ui::Text text="📁+" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
-      </ui::Row>
-      <ui::Row
-        height={32.0}
-        radius={8.0}
-        pad_x={6.0}
-        align={.Middle}
-        rigid
-        on_press=>{ (store.invoke)("openCommandOverlay", json_obj_overlay("command", "all")) }
-        ref_view={fn(v) { attach_ax_button(v, fn() { "Command Palette" }) }}
-      >
-        <ui::Text text="⌘K" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
-      </ui::Row>
-    </ui::Row>
-
-    // 4b. Inline New Folder creator (mounted lazily ONLY when open -> 0 theme subscribers when closed!)
-    <ui::Col
-      rigid
-      children={fn(nf_host : view::View) -> Unit {
-        nf_host.each(
-          fn() -> Array[String] {
-            if store.new_folder_open.get() { ["new"] } else { [] }
-          },
-          fn(k : String) -> String { "nf-\{k}" },
-          fn(slot : view::View, _ksig : signals::Signal[String]) -> Unit {
-            <ui::Row in={slot} height={64.0} align={.Middle} gap={6.0} rigid>
-              <ui::Col fill height={64.0}>
-                <lg::TextField
-                  field={store.new_folder_field}
-                  placeholder="Folder name..."
-                  label="New Folder Name"
-                  on_submit={fn(raw : String) -> Unit {
-                    let name = raw.trim()
-                    if name != "" {
-                      let sp = store.active_space_id.get()
-                      let payload = if sp != "" {
-                        json_obj_str2("name", name, "spaceId", sp)
-                      } else {
-                        json_obj_str("name", name)
-                      }
-                      (store.invoke)("createFolder", payload)
-                    }
-                  }}
-                />
-              </ui::Col>
-              <ui::Row
-                height={32.0}
-                radius={8.0}
-                pad_x={8.0}
-                align={.Middle}
-                rigid
-                bg_by=>{lg::surface_in(root).row_selected}
-                on_press=>{
-                  let name = store.new_folder_field.text().trim()
-                  if name != "" {
-                    let sp = store.active_space_id.get()
-                    let payload = if sp != "" {
-                      json_obj_str2("name", name, "spaceId", sp)
-                    } else {
-                      json_obj_str("name", name)
-                    }
-                    (store.invoke)("createFolder", payload)
+        (store.invoke)("createTab", json_obj_str("url", fav.url))
+      }
+    }
+    shell_ui::ShellIntent::ToggleFolder(fid) => {
+      let fl = store.folder_signal(fid).untracked()
+      (store.invoke)("toggleFolderCollapsed", json_obj_str_bool(fid, "collapsed", !fl.collapsed))
+    }
+    shell_ui::ShellIntent::CreateFolder(name) => {
+      let trimmed = name.trim()
+      if trimmed != "" {
+        let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+        if eff_sp != "" && eff_sp != "default" {
+          (store.invoke)("createFolder", json_obj_str2("name", trimmed, "spaceId", eff_sp))
+        } else {
+          (store.invoke)("createFolder", json_obj_str("name", trimmed))
+        }
+      }
+    }
+    shell_ui::ShellIntent::SelectSpace(sid) => {
+      let sp = store.space_signal(sid).untracked()
+      let target_pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+      (store.invoke)("showProfileInWindow", json_obj_space_switch(target_pid, sid))
+    }
+    shell_ui::ShellIntent::ClearToday => {
+      let active_tid = store.active_tab_id.untracked()
+      for tid in store.unpinned_ids.untracked() {
+        if tid != active_tid {
+          (store.invoke)("archiveTab", json_obj_int("id", tid))
+        }
+      }
+    }
+    shell_ui::ShellIntent::MoveTab(id_str, container, before) => {
+      match zan_parse_int_opt(id_str) {
+        Some(tid) => {
+          let snap = store.snapshot.untracked()
+          let eff_sp = zan_effective_space_id(snap)
+          let (cur_folder_id, was_pinned) = match store.tab_by_id(tid) {
+            Some(t) => (t.folder_id, t.pinned)
+            None => ("", false)
+          }
+          let in_folder = cur_folder_id != ""
+          let before_tid = zan_parse_int_opt(before)
+          if container == proto::TAB_DROP_PINNED {
+            if in_folder {
+              (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
+            }
+            if !was_pinned {
+              (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", true))
+            }
+            match before_tid {
+              Some(bid) if bid != tid =>
+                (store.invoke)("moveTab", json_obj_move_tab_before(tid, bid))
+              _ => {
+                let mut pinned_cnt = 0
+                for t in snap.tabs {
+                  if t.pinned {
+                    pinned_cnt = pinned_cnt + 1
                   }
                 }
-                ref_view={fn(v) { attach_ax_button(v, fn() { "Create Folder" }) }}
-              >
-                <ui::Text text="Save" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
-              </ui::Row>
-            </ui::Row>
-          },
-        )
-      }}
-    />
-
-    // 4c. Inline error/status feedback banner (mounted lazily ONLY when non-empty)
-    <ui::Col
-      rigid
-      children={fn(sn_host : view::View) -> Unit {
-        sn_host.each(
-          fn() -> Array[String] {
-            if store.status_notice.get() != "" { ["notice"] } else { [] }
-          },
-          fn(k : String) -> String { "sn-\{k}" },
-          fn(slot : view::View, _ksig : signals::Signal[String]) -> Unit {
-            <ui::Row
-              in={slot}
-              height={32.0}
-              radius={8.0}
-              pad_x={8.0}
-              align={.Middle}
-              rigid
-              bg_by=>{lg::surface_in(root).row_selected}
-              on_press=>{ store.status_notice.set("") }
-              ref_view={fn(v) { attach_ax_button(v, fn() { "Dismiss Notice: \{store.status_notice.get()}" }) }}
-            >
-              <ui::Text
-                text_by=>{store.status_notice.get()}
-                size={11.0}
-                weight={500}
-                color_by=>{lg::surface_in(root).ink}
-              />
-            </ui::Row>
-          },
-        )
-      }}
-    />
-
-    // 5. Scrollable Favorites + Space-scoped Folders + Pinned & Today Tabs
-    // (Keeping Favorites inside the scroll area guarantees Footer/Settings remain
-    // reachable even in short 240x480 windows with 8 Favorites!)
-    <ui::Col fill>
-      <ui::Scroll>
-        <ui::Col gap={6.0}>
-          <ui::Col
-            gap={4.0}
-            rigid
-            shown_by=>{store.favorite_ids.get().length() > 0}
-            children={fn(fav_col : view::View) -> Unit {
-              fav_col.each(
-                fn() -> Array[String] { store.favorite_ids.get() },
-                fn(fid : String) -> String { "fav-\{fid}" },
-                fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
-                  let fid = fid_sig.get()
-                  let fav_sig = store.favorite_signal(fid)
-                  <ui::Row
-                    in={slot}
-                    height={36.0}
-                    radius={8.0}
-                    pad_x={8.0}
-                    gap={4.0}
-                    align={.Middle}
-                    rigid
-                    bg_by=>{lg::surface_in(root).row_selected}
-                  >
-                    <ui::Row
-                      fill
-                      align={.Middle}
-                      on_press=>{
-                        let f = fav_sig.get()
-                        if f.url != "" {
-                          let mut existing_id = -1
-                          for t in store.snapshot.get().tabs {
-                            if t.url == f.url {
-                              existing_id = t.id
-                              break
-                            }
-                          }
-                          if existing_id >= 0 {
-                            (store.invoke)("activateTab", json_obj_int("id", existing_id))
-                          } else {
-                            (store.invoke)("createTab", json_obj_str("url", f.url))
-                          }
-                        }
-                      }
-                    >
-                      <ui::Text
-                        text_by=>{favorite_chip_title(fav_sig.get())}
-                        size={12.0}
-                        weight={500}
-                        color_by=>{lg::surface_in(root).ink}
-                      />
-                    </ui::Row>
-                    <ui::Row
-                      height={24.0}
-                      pad_x={6.0}
-                      align={.Middle}
-                      rigid
-                      on_press=>{
-                        (store.invoke)("removeFavorite", json_obj_str("id", fav_sig.get().id))
-                      }
-                      ref_view={fn(v) {
-                        attach_ax_button(
-                          v,
-                          fn() { "Remove Favorite \{favorite_chip_title(fav_sig.get())}" },
-                        )
-                      }}
-                    >
-                      <ui::Text text="−" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_tertiary} />
-                    </ui::Row>
-                  </ui::Row>
-                },
-              )
-            }}
-          />
-
-          <ui::Col
-            gap={4.0}
-            shown_by=>{store.folder_ids.get().length() > 0}
-            children={fn(folders_box : view::View) -> Unit {
-              folders_box.each(
-                fn() -> Array[String] { store.folder_ids.get() },
-                fn(fid : String) -> String { "fld-\{fid}" },
-                fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
-                  let fid = fid_sig.get()
-                  let fl_sig = store.folder_signal(fid)
-                  let fl_tabs_sig = store.folder_tabs_signal(fid)
-                  <ui::Col in={slot} gap={2.0} rigid>
-                    <ui::Row
-                      height={36.0}
-                      radius={7.0}
-                      pad_x={8.0}
-                      gap={4.0}
-                      align={.Middle}
-                      rigid
-                    >
-                      <ui::Row
-                        fill
-                        align={.Middle}
-                        gap={6.0}
-                        on_press=>{
-                          let f = fl_sig.get()
-                          (store.invoke)(
-                            "toggleFolderCollapsed",
-                            json_obj_str_bool(f.id, "collapsed", !f.collapsed),
-                          )
-                        }
-                        ref_view={fn(v) {
-                          attach_ax_button(v, fn() { "Folder \{fl_sig.get().name}" })
-                        }}
-                      >
-                        <ui::Text
-                          text_by=>{if fl_sig.get().collapsed { "▸" } else { "▾" }}
-                          size={11.0}
-                          weight={600}
-                          color_by=>{lg::surface_in(root).ink_tertiary}
-                        />
-                        <ui::Text
-                          text_by=>{fl_sig.get().name}
-                          size={12.0}
-                          weight={600}
-                          color_by=>{lg::surface_in(root).ink_secondary}
-                        />
-                      </ui::Row>
-                      <ui::Row
-                        height={24.0}
-                        pad_x={5.0}
-                        align={.Middle}
-                        rigid
-                        on_press=>{
-                          let f = fl_sig.get()
-                          let sp = if f.space_id != "" { f.space_id } else { store.active_space_id.get() }
-                          let payload = if sp != "" {
-                            json_obj_str2("folderId", f.id, "spaceId", sp)
-                          } else {
-                            json_obj_str("folderId", f.id)
-                          }
-                          (store.invoke)("moveTabToFolder", payload)
-                        }
-                        ref_view={fn(v) {
-                          attach_ax_button(v, fn() { "Add Active Tab to Folder \{fl_sig.get().name}" })
-                        }}
-                      >
-                        <ui::Text text="+" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink_tertiary} />
-                      </ui::Row>
-                      <ui::Row
-                        height={24.0}
-                        pad_x={5.0}
-                        align={.Middle}
-                        rigid
-                        on_press=>{
-                          (store.invoke)("deleteFolder", json_obj_str("id", fl_sig.get().id))
-                        }
-                        ref_view={fn(v) {
-                          attach_ax_button(v, fn() { "Delete Folder \{fl_sig.get().name}" })
-                        }}
-                      >
-                        <ui::Text text="−" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_tertiary} />
-                      </ui::Row>
-                    </ui::Row>
-                    // Live tabs belonging to this folder via tabMetaByUrl[url].folderId
-                    <ui::Col
-                      pad_x={10.0}
-                      gap={2.0}
-                      shown_by=>{!fl_sig.get().collapsed && fl_tabs_sig.get().length() > 0}
-                      children={fn(ftabs_box : view::View) -> Unit {
-                        ftabs_box.each(
-                          fn() -> Array[Int] { fl_tabs_sig.get() },
-                          fn(tid : Int) -> String { "ftab-\{fid}-\{tid}" },
-                          fn(tslot : view::View, tid_sig : signals::Signal[Int]) -> Unit {
-                            build_tab_row(tslot, root, store, tid_sig.get())
-                          },
-                        )
-                      }}
-                    />
-                    // Legacy nested folder items (if present in saved folder JSON)
-                    <ui::Col
-                      pad_x={14.0}
-                      gap={2.0}
-                      shown_by=>{!fl_sig.get().collapsed && fl_sig.get().items.length() > 0}
-                      children={fn(items_box : view::View) -> Unit {
-                        items_box.each(
-                          fn() -> Array[String] {
-                            let keys : Array[String] = []
-                            for it in fl_sig.get().items {
-                              keys.push(it.id)
-                            }
-                            keys
-                          },
-                          fn(cid : String) -> String { "fi-\{fid}-\{cid}" },
-                          fn(cslot : view::View, cid_sig : signals::Signal[String]) -> Unit {
-                            let cid = cid_sig.get()
-                            let find_item = fn() -> FolderChildItem {
-                              for it in fl_sig.get().items {
-                                if it.id == cid {
-                                  return it
-                                }
-                              }
-                              FolderChildItem::{ id: cid, title: cid, url: "" }
-                            }
-                            <ui::Row
-                              in={cslot}
-                              height={36.0}
-                              radius={6.0}
-                              pad_x={8.0}
-                              align={.Middle}
-                              rigid
-                              on_press=>{
-                                let it = find_item()
-                                if it.url != "" {
-                                  (store.invoke)("createTab", json_obj_str("url", it.url))
-                                }
-                              }
-                              ref_view={fn(v) {
-                                attach_ax_button(v, fn() { find_item().title })
-                              }}
-                            >
-                              <ui::Text
-                                text_by=>{find_item().title}
-                                size={12.0}
-                                weight={400}
-                                color_by=>{lg::surface_in(root).ink_secondary}
-                              />
-                            </ui::Row>
-                          },
-                        )
-                      }}
-                    />
-                  </ui::Col>
-                },
-              )
-            }}
-          />
-          <ui::Col
-            gap={2.0}
-            children={fn(pinned_box : view::View) -> Unit {
-              pinned_box.each(
-                fn() -> Array[Int] { store.pinned_ids.get() },
-                fn(tid : Int) -> String { "pin-\{tid}" },
-                fn(slot : view::View, tid_sig : signals::Signal[Int]) -> Unit {
-                  build_tab_row(slot, root, store, tid_sig.get())
-                },
-              )
-            }}
-          />
-          <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
-          <ui::Col
-            gap={2.0}
-            children={fn(today_box : view::View) -> Unit {
-              today_box.each(
-                fn() -> Array[Int] { store.unpinned_ids.get() },
-                fn(tid : Int) -> String { "tab-\{tid}" },
-                fn(slot : view::View, tid_sig : signals::Signal[Int]) -> Unit {
-                  build_tab_row(slot, root, store, tid_sig.get())
-                },
-              )
-            }}
-          />
-        </ui::Col>
-      </ui::Scroll>
-    </ui::Col>
-
-    // 6. Collapsible per-Profile Archived Tabs drawer (mounted lazily when open, paginated 20/page)
-    <ui::Col
-      rigid
-      children={fn(ad_host : view::View) -> Unit {
-        ad_host.each(
-          fn() -> Array[String] {
-            if store.archive_drawer_open.get() && store.archived_ids.get().length() > 0 {
-              ["open"]
-            } else {
-              []
+                let end_idx = if was_pinned {
+                  if pinned_cnt > 0 { pinned_cnt - 1 } else { 0 }
+                } else {
+                  pinned_cnt
+                }
+                if end_idx >= 0 && end_idx < snap.tabs.length() {
+                  (store.invoke)("moveTab", json_obj_move_tab_index(tid, end_idx))
+                }
+              }
             }
-          },
-          fn(k : String) -> String { "ad-\{k}" },
-          fn(ad_slot : view::View, _ksig : signals::Signal[String]) -> Unit {
-            <ui::Col
-              in={ad_slot}
-              gap={4.0}
-              pad={6.0}
-              radius={10.0}
-              max_height={152.0}
-              clip
-              rigid
-              bg_by=>{lg::surface_in(root).row_selected}
-            >
-              <ui::Text
-                text_by=>{"Archived Tabs (\{store.archived_total_count.get()})"}
-                size={11.0}
-                weight={600}
-                color_by=>{lg::surface_in(root).ink_secondary}
-              />
-              <ui::Scroll
-                children={fn(asc : view::View) -> Unit {
-                  <ui::Col in={asc} gap={2.0}>
-                    <ui::Col
-                      gap={2.0}
-                      children={fn(arch_box : view::View) -> Unit {
-                        arch_box.each(
-                          fn() -> Array[String] { store.visible_archived_ids.get() },
-                          fn(aid : String) -> String { "arch-\{aid}" },
-                          fn(slot : view::View, aid_sig : signals::Signal[String]) -> Unit {
-                            let aid = aid_sig.get()
-                            let ar_sig = store.archived_signal(aid)
-                            <ui::Row
-                              in={slot}
-                              height={36.0}
-                              pad_x={8.0}
-                              align={.Middle}
-                              rigid
-                              on_press=>{
-                                (store.invoke)("restoreArchivedTab", json_obj_str("id", ar_sig.get().id))
-                              }
-                              ref_view={fn(v) {
-                                attach_ax_button(v, fn() { "Restore \{ar_sig.get().title}" })
-                              }}
-                            >
-                              <ui::Text
-                                text_by=>{ar_sig.get().title}
-                                size={12.0}
-                                weight={400}
-                                color_by=>{lg::surface_in(root).ink}
-                              />
-                            </ui::Row>
-                          },
-                        )
-                      }}
-                    />
-                    <ui::Row
-                      height={36.0}
-                      pad_x={8.0}
-                      gap={8.0}
-                      align={.Middle}
-                      rigid
-                      shown_by=>{store.archived_ids.get().length() > 20}
-                    >
-                      <ui::Row
-                        height={36.0}
-                        pad_x={6.0}
-                        align={.Middle}
-                        rigid
-                        shown_by=>{store.archive_page.get() > 0}
-                        on_press=>{ store.show_prev_archived() }
-                        ref_view={fn(v) { attach_ax_button(v, fn() { "Previous Archived Page" }) }}
-                      >
-                        <ui::Text
-                          text="Prev"
-                          size={11.0}
-                          weight={600}
-                          color_by=>{lg::surface_in(root).accent}
-                        />
-                      </ui::Row>
-                      <ui::Text
-                        text_by=>{
-                          let p = store.archive_page.get() + 1
-                          let total = store.archived_ids.get().length()
-                          let pages = if total <= 0 { 1 } else { (total - 1) / 20 + 1 }
-                          "Page \{p}/\{pages}"
-                        }
-                        size={11.0}
-                        weight={500}
-                        color_by=>{lg::surface_in(root).ink_tertiary}
-                      />
-                      <ui::Row fill />
-                      <ui::Row
-                        height={36.0}
-                        pad_x={6.0}
-                        align={.Middle}
-                        rigid
-                        shown_by=>{(store.archive_page.get() + 1) * 20 < store.archived_ids.get().length()}
-                        on_press=>{ store.show_more_archived() }
-                        ref_view={fn(v) { attach_ax_button(v, fn() { "Next Archived Page" }) }}
-                      >
-                        <ui::Text
-                          text="Next"
-                          size={11.0}
-                          weight={600}
-                          color_by=>{lg::surface_in(root).accent}
-                        />
-                      </ui::Row>
-                    </ui::Row>
-                  </ui::Col>
-                }}
-              />
-            </ui::Col>
-          },
-        )
-      }}
-    />
+          } else if container == proto::TAB_DROP_TODAY {
+            if in_folder {
+              (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
+            }
+            if was_pinned || in_folder {
+              (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", false))
+            }
+            match before_tid {
+              Some(bid) if bid != tid =>
+                (store.invoke)("moveTab", json_obj_move_tab_before(tid, bid))
+              _ => {
+                let end_idx = snap.tabs.length() - 1
+                if end_idx >= 0 {
+                  (store.invoke)("moveTab", json_obj_move_tab_index(tid, end_idx))
+                }
+              }
+            }
+          } else if container == proto::TAB_DROP_FAVORITES {
+            match store.tab_by_id(tid) {
+              Some(t) if t.url != "" =>
+                (store.invoke)("addFavorite", json_obj_str2("title", tab_display_title(t), "url", t.url))
+              _ => ()
+            }
+          } else if container.starts_with(proto::TAB_DROP_FOLDER) {
+            let fid = container.slice(proto::TAB_DROP_FOLDER.length(), container.length())
+            if fid != "" && cur_folder_id != fid {
+              (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+}
 
-    // 7. Quiet footer bar + Archive Drawer toggle + Settings trigger (always pinned at bottom)
-    <ui::Row height={32.0} align={.Middle} pad_x={4.0} gap={6.0} rigid>
-      <ui::Text
-        text_by=>{
-          let n = store.tab_count.get()
-          if n == 1 { "1 tab" } else { "\{n} tabs" }
+/// Flat non-glass pill button for the sidebar footer (strictly `shell_wash` / `shell_wash_hover`).
+fn sidebar_flat_footer_btn(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  max_w~ : Option[Double] = None,
+  flex~ : Bool = false,
+  flex_grow~ : Double = 1.0,
+  font_size~ : Double = 12.0,
+  pad_x~ : Double = 8.0,
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    label,
+    fn(_e) -> Unit { on_press() },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let _ = b
+      .height(view::Live::Is(Some(26.0)))
+      .padding(view::Live::Is((pad_x, 0.0, pad_x, 0.0)))
+      .radius(view::Live::Is(8.0))
+      .clips(view::Live::Is(true))
+      .center()
+      .ground(view::Live::By(fn() {
+        let d = lg::is_dark()
+        if btn.hovered() || btn.pressed() {
+          shell_ui::shell_wash_hover(d)
+        } else {
+          shell_ui::shell_wash(d)
         }
-        size={11.0}
+      }))
+      if flex {
+        let _ = b.grow(view::Live::Is(flex_grow)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      } else {
+        let _ = b.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      }
+      match max_w {
+        Some(mw) => {
+          let _ = b.max_width(view::Live::Is(Some(mw)))
+        }
+        None => ()
+      }
+      let _ = <ui::Text
+        in={b}
+        size={font_size}
         weight={500}
-        color_by=>{lg::surface_in(root).ink_tertiary}
-      />
-      <ui::Row
-        height={24.0}
-        radius={6.0}
-        pad_x={6.0}
-        align={.Middle}
-        rigid
-        shown_by=>{store.archived_ids.get().length() > 0}
-        on_press=>{
-          let next_open = !store.archive_drawer_open.get()
-          store.archive_drawer_open.set(next_open)
-          if !next_open {
-            store.archive_page.set(0)
-            store.sync_visible_archived(store.archived_ids.get(), 0)
+        lines={1}
+        color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark())}
+        text_by=>{label()}
+      />.allow_ellipsis(view::Live::Is(true))
+    },
+  )
+}
+
+fn zan_active_favorite_id(store : SidebarStore) -> String {
+  let cur_url = store.active_url.get()
+  if cur_url == "" || cur_url == "chrome://newtab/" || cur_url == "about:blank" {
+    return ""
+  }
+  for fid in store.favorite_ids.get() {
+    let fav = store.favorite_signal(fid).get()
+    if fav.url == cur_url {
+      return fav.id
+    }
+  }
+  ""
+}
+
+fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
+  let trimmed = raw.trim()
+  if trimmed != "" {
+    let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+    if eff_sp != "" && eff_sp != "default" {
+      (store.invoke)("createFolder", json_obj_str2("name", trimmed, "spaceId", eff_sp))
+    } else {
+      (store.invoke)("createFolder", json_obj_str("name", trimmed))
+    }
+  }
+}
+
+fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
+  // Flat non-glass inline folder creator toggled by the bottom bar's New Folder icon.
+  sb.show(fn() { store.new_folder_open.get() }, at_once=true, fn(box : view::View) -> Unit {
+    let _ = box
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(4.0))
+    .padding(view::Live::Is((6.0, 4.0, 6.0, 4.0)))
+    .radius(view::Live::Is(10.0))
+    .rigid()
+    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
+    let _ = box.box(fn(fw : view::View) -> Unit {
+      let _ = fw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      let _ = ui::field(
+        fw,
+        store.new_folder_field,
+        placeholder="Folder name…",
+        font_size=12.0,
+        max_lines=1,
+        enter_sends=true,
+        label="New Folder Name",
+        colors_by=fn() { (lg::surface().ink, shell_ui::shell_frame_ink_secondary(lg::is_dark()), lg::surface().accent) },
+        submitted=fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
+      )
+    })
+    sidebar_flat_footer_btn(
+      box,
+      fn() { "Create Folder" },
+      fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
+    )
+    sidebar_flat_footer_btn(
+      box,
+      fn() { "Cancel" },
+      fn() {
+        store.new_folder_open.set(false)
+        store.new_folder_field.set("")
+      },
+    )
+  })
+
+  // Flat non-glass inline folder action strip opened via folder right-click context menu.
+  sb.show(fn() { store.active_folder_menu_id.get() != "" }, at_once=true, fn(bar : view::View) -> Unit {
+    let fid_now = fn() { store.active_folder_menu_id.get() }
+    let fl_now = fn() { store.folder_signal(fid_now()).get() }
+    let _ = bar
+    .gap(view::Live::Is(4.0))
+    .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
+    .radius(view::Live::Is(10.0))
+    .rigid()
+    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
+    let _ = <ui::Text
+      in={bar}
+      size={11.0}
+      weight={500}
+      color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark())}
+      text_by=>{"Folder: " + fl_now().name}
+    />.allow_ellipsis(view::Live::Is(true))
+    let _ = bar.box(fn(acts : view::View) -> Unit {
+      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).rigid()
+      sidebar_flat_footer_btn(
+        acts,
+        fn() { "Add Tab to " + fl_now().name },
+        fn() {
+          let tid = store.active_tab_id.untracked()
+          let fid = store.active_folder_menu_id.untracked()
+          if tid >= 0 && fid != "" {
+            let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+            (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
           }
-        }
-        ref_view={fn(v) { attach_ax_button(v, fn() { "Toggle Archive Drawer" }) }}
-      >
-        <ui::Text
-          text_by=>{"Archive (\{store.archived_total_count.get()})"}
-          size={11.0}
-          weight={500}
-          color_by=>{lg::surface_in(root).ink_secondary}
-        />
-      </ui::Row>
-      <ui::Row fill />
-      <ui::Text
-        text_by=>{
-          let pid = store.active_profile_id.get()
-          if pid != "" {
-            let name = store.profile_signal(pid).get().name
-            if name != "" { name } else { pid }
-          } else {
-            "Zan GPU"
+          store.active_folder_menu_id.set("")
+        },
+      )
+      sidebar_flat_footer_btn(
+        acts,
+        fn() { "Delete " + fl_now().name },
+        fn() {
+          let fid = store.active_folder_menu_id.untracked()
+          if fid != "" {
+            (store.invoke)("deleteFolder", json_obj_str("id", fid))
           }
-        }
-        size={11.0}
-        weight={500}
-        color_by=>{lg::surface_in(root).ink_tertiary}
-      />
-      <ui::Row
-        height={26.0}
-        radius={7.0}
-        pad_x={7.0}
-        align={.Middle}
-        rigid
-        on_press=>{ (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all")) }
-        ref_view={fn(v) { attach_ax_button(v, fn() { "Settings" }) }}
-      >
-        <ui::Text
-          text="⚙"
-          size={13.0}
-          weight={500}
-          color_by=>{lg::surface_in(root).ink_secondary}
-        />
-      </ui::Row>
-    </ui::Row>
-  </ui::Col>
+          store.active_folder_menu_id.set("")
+        },
+      )
+    })
+  })
+}
+
+fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
+  // Status notice line (transient error feedback, flat text only).
+  sb.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(notice : view::View) -> Unit {
+    let _ = notice.padding(view::Live::Is((6.0, 2.0, 6.0, 2.0))).rigid()
+    let _ = <ui::Text
+      in={notice}
+      size={11.0}
+      color_by=>{lg::surface().warning}
+      text_by=>{store.status_notice.get()}
+    />.allow_ellipsis(view::Live::Is(true))
+  })
+
+  // Flat inline Archive tray when opened from the bottom bar.
+  sb.show(
+    fn() { store.archive_drawer_open.get() && store.archived_total_count.get() > 0 },
+    at_once=true,
+    fn(tray : view::View) -> Unit {
+      let _ = tray
+      .padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+      .gap(view::Live::Is(2.0))
+      .radius(view::Live::Is(12.0))
+      .max_height(view::Live::Is(Some(160.0)))
+      .clips(view::Live::Is(true))
+      .rigid()
+      .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
+      let _ = ui::scroll_box(tray, fn(sc : view::View) -> Unit {
+        let _ = sc.gap(view::Live::Is(2.0))
+        sc.each(
+          fn() { store.visible_archived_ids.get() },
+          fn(aid : String) { aid },
+          fn(row : view::View, aid_sig : signals::Signal[String]) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(4.0))
+            .rigid()
+            let _ = headless::button(
+              row,
+              fn() {
+                let ar = store.archived_signal(aid_sig.get()).get()
+                "Restore " + ar.title
+              },
+              fn(_e) -> Unit {
+                (store.invoke)("restoreArchivedTab", json_obj_str("id", aid_sig.untracked()))
+              },
+              fn(b : view::View, btn : headless::Button) -> Unit {
+                let _ = b
+                .grow(view::Live::Is(1.0))
+                .basis(view::Live::Is(Some(0.0)))
+                .min_width(view::Live::Is(Some(0.0)))
+                .height(view::Live::Is(Some(36.0)))
+                .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+                .radius(view::Live::Is(12.0))
+                .lines_up(view::Live::Is(Some(view::Along::Start)))
+                .lies_along(view::Live::Is(view::Lies::Middle))
+                .ground(view::Live::By(fn() {
+                  if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+                }))
+                let _ = <ui::Text
+                  in={b}
+                  size={12.0}
+                  color_by=>{lg::surface().ink}
+                  text_by=>{store.archived_signal(aid_sig.get()).get().title}
+                />.allow_ellipsis(view::Live::Is(true))
+              },
+            )
+          },
+          at_once=true,
+        )
+      })
+      tray.show(fn() { store.archived_ids.get().length() > 20 }, at_once=true, fn(pager : view::View) -> Unit {
+        let _ = pager
+        .row(view::Live::Is(true))
+        .lies_along(view::Live::Is(view::Lies::Between))
+        .gap(view::Live::Is(4.0))
+        .rigid()
+        sidebar_flat_footer_btn(pager, fn() { "Prev" }, fn() { store.show_prev_archived() })
+        sidebar_flat_footer_btn(pager, fn() { "Next" }, fn() { store.show_more_archived() })
+      })
+    },
+  )
+}
+
+/// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
+pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
+  // Follow Chromium host dark mode (`--force-dark-mode` / OS theme) and explicit Settings theme override.
+  root.reacts(
+    fn() { (store.theme_override.get(), store.dark_mode.get()) },
+    fn(pair : (String, Bool)) -> Unit {
+      let (ov, host_dark) = pair
+      let want = if ov == "dark" { true } else if ov == "light" { false } else { host_dark }
+      if want != lg::is_dark() {
+        lg::set_dark(Some(want))
+      }
+    },
+    at_start=true,
+  )
+
+  let model = zan_store_to_shell_model(
+    store,
+    fn() { false },
+    fn() { shell_ui::ExclusiveState::empty() },
+    store.url_field,
+    fn() { proto::OmniSuggestState::empty() },
+  )
+  let base_hooks = shell_ui::ShellHostHooks::empty()
+  let hooks = shell_ui::ShellHostHooks::{
+    ..base_hooks,
+    address_trailing_slot: Some(fn(cap : view::View) -> Unit {
+      cap.show(
+        fn() {
+          let u = store.active_url.get()
+          u != "" && u != "chrome://newtab/" && u != "about:blank"
+        },
+        at_once=true,
+        fn(w : view::View) -> Unit {
+          let _ = w.rigid()
+          let is_fav = fn() { zan_active_favorite_id(store) != "" }
+          let _ = shell_ui::shell_capsule_btn(
+            w,
+            fn() { lg::is_dark() },
+            fn() { if is_fav() { "Remove Favorite" } else { "Add Favorite" } },
+            fn() {
+              let fid = signals::untracked(fn() { zan_active_favorite_id(store) })
+              if fid != "" {
+                (store.invoke)("removeFavorite", json_obj_str("id", fid))
+              } else {
+                (store.invoke)("addFavorite", "{}")
+              }
+            },
+            active=fn() { false },
+            fn(face : view::View, act_t : () -> Double) -> Unit {
+              let _ = shell_ui::shell_icon_by(
+                face,
+                fn() { if is_fav() { shell_ui::ICON_STAR_FILLED } else { shell_ui::ICON_STAR } },
+                size=14.0,
+                color_by=fn() {
+                  if is_fav() {
+                    lg::surface().accent
+                  } else {
+                    let _ = act_t()
+                    shell_ui::shell_frame_ink_secondary(lg::is_dark())
+                  }
+                },
+              )
+            },
+          )
+        },
+      )
+    }),
+    sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
+      build_sidebar_folder_slots(sb, store)
+    }),
+    on_folder_context: Some(fn(fid : String, _y : Double) -> Unit {
+      if store.active_folder_menu_id.untracked() == fid {
+        store.active_folder_menu_id.set("")
+      } else {
+        store.active_folder_menu_id.set(fid)
+      }
+    }),
+    on_tab_count_click: Some(fn() {
+      (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
+    }),
+    on_space_header_click: Some(fn() {
+      (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+    }),
+  }
+  shell_ui::build_embedded_sidebar(
+    root,
+    model,
+    fn(intent : shell_ui::ShellIntent) -> Unit { handle_sidebar_intent(store, intent) },
+    hooks=Some(hooks),
+    leading_inset=Some(fn() { store.leading_inset.get().to_double() }),
+    top_inset=Some(fn() { store.top_inset.get().to_double() }),
+    show_address=Some(fn() { !store.top_toolbar_visible.get() }),
+    on_drag_rect=Some(store.set_drag_rect),
+    footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
+    bar_leading_slot=Some(fn(bar : view::View) -> Unit {
+      let _ = bar.box(fn(left : view::View) -> Unit {
+        let _ = left
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(4.0))
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .clips(view::Live::Is(true))
+        sidebar_flat_footer_btn(
+          left,
+          fn() { zan_active_profile_display_name(store) },
+          fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all")) },
+          flex=true,
+          flex_grow=1.0,
+          max_w=Some(96.0),
+          font_size=11.5,
+          pad_x=5.0,
+        )
+        left.show(fn() { store.archived_total_count.get() > 0 }, at_once=true, fn(ar_wrap : view::View) -> Unit {
+          let _ = ar_wrap
+          .row(view::Live::Is(true))
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .max_width(view::Live::Is(Some(76.0)))
+          .clips(view::Live::Is(true))
+          sidebar_flat_footer_btn(
+            ar_wrap,
+            fn() { "Archive (\{store.archived_total_count.get()})" },
+            fn() { store.archive_drawer_open.set(!store.archive_drawer_open.untracked()) },
+            flex=true,
+            max_w=Some(76.0),
+            font_size=11.0,
+            pad_x=4.0,
+          )
+        })
+      })
+    }),
+    bar_trailing_slot=Some(fn(right : view::View) -> Unit {
+      let _ = shell_ui::shell_icon_face_btn(
+        right,
+        fn() { "New Folder" },
+        fn() {
+          let next = !store.new_folder_open.untracked()
+          store.new_folder_open.set(next)
+          if next {
+            store.new_folder_field.focus()
+          }
+        },
+        fn() { shell_ui::ICON_FOLDER },
+        color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark()) },
+      )
+    }),
+  )
 }

@@ -1,0 +1,764 @@
+///| Farview Desktop Shell 2.0 state, intent, four-layer overlay model,
+///| orthogonal PageLayout x PaneSurface model, Secondary Stage Peek<->Split handoff,
+///| active-pane routing, and Omnibox stale-response dropper contract.
+///|
+///| Pure UI contract: zero `host`, zero `film`, zero `stage`, zero `net`, zero `wire`,
+///| zero global singletons. Reuses `proto/*_ui.pion` reducers directly.
+
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+// ============================================================================
+// 1. Pane & Orthogonal Page Layout Model (Layer 2)
+// ============================================================================
+
+#derive(Eq)
+pub enum PaneId {
+  Primary
+  Secondary
+}
+
+///| Orthogonal surface kind per pane: naturally supports Left=Reader + Right=Web.
+#derive(Eq)
+pub enum PaneSurface {
+  Web
+  Reader
+  Start
+}
+
+#derive(Eq)
+pub enum PageLayout {
+  Single
+  Split
+  Peek
+}
+
+///| Explicit handoff action for Secondary `Stage` across `Single <-> Split <-> Peek`.
+#derive(Eq)
+pub enum SecondaryStageHandoff {
+  KeepUnmounted
+  MountFresh
+  ReuseSharedStage
+  UnmountClean
+}
+
+///| Address bar security / mode indicator (strictly reactive).
+#derive(Eq)
+pub enum OmniboxSecurity {
+  SecureHttps
+  InsecureHttp
+  EditingSearch
+  InternalPage
+}
+
+///| Orthogonal page layout + per-pane surface state.
+pub struct PageLayoutState {
+  pub layout : PageLayout
+  pub primary_surface : PaneSurface
+  pub secondary_surface : PaneSurface
+  pub active_pane : PaneId
+  pub split_ratio : Double
+  pub panes_swapped : Bool
+}
+
+pub fn PageLayoutState::default() -> PageLayoutState {
+  PageLayoutState::{
+    layout: PageLayout::Single,
+    primary_surface: PaneSurface::Web,
+    secondary_surface: PaneSurface::Web,
+    active_pane: PaneId::Primary,
+    split_ratio: proto::SPLIT_RATIO_DEFAULT,
+    panes_swapped: false,
+  }
+}
+
+pub fn PageLayoutState::has_secondary(self : PageLayoutState) -> Bool {
+  match self.layout {
+    PageLayout::Single => false
+    PageLayout::Split | PageLayout::Peek => true
+  }
+}
+
+///| Computes the Secondary `Stage` handoff when changing `PageLayout`.
+///| Guarantees `Peek <-> Split` reuses the shared Secondary `Stage` (0 remounts).
+pub fn secondary_stage_handoff(from : PageLayout, to : PageLayout) -> SecondaryStageHandoff {
+  match (from, to) {
+    (PageLayout::Single, PageLayout::Single) => SecondaryStageHandoff::KeepUnmounted
+    (PageLayout::Single, PageLayout::Split) | (PageLayout::Single, PageLayout::Peek) => SecondaryStageHandoff::MountFresh
+    (PageLayout::Split, PageLayout::Single) | (PageLayout::Peek, PageLayout::Single) => SecondaryStageHandoff::UnmountClean
+    _ => SecondaryStageHandoff::ReuseSharedStage
+  }
+}
+
+pub fn PageLayoutState::with_layout(
+  self : PageLayoutState,
+  next : PageLayout,
+) -> (PageLayoutState, SecondaryStageHandoff) {
+  let handoff = secondary_stage_handoff(self.layout, next)
+  let next_active = match next {
+    PageLayout::Single => PaneId::Primary
+    _ => self.active_pane
+  }
+  (
+    PageLayoutState::{ ..self, layout: next, active_pane: next_active },
+    handoff,
+  )
+}
+
+pub fn PageLayoutState::toggle_split(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
+  match self.layout {
+    PageLayout::Split => self.with_layout(PageLayout::Single)
+    PageLayout::Single | PageLayout::Peek => self.with_layout(PageLayout::Split)
+  }
+}
+
+pub fn PageLayoutState::open_peek(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
+  self.with_layout(PageLayout::Peek)
+}
+
+pub fn PageLayoutState::promote_peek_to_split(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
+  self.with_layout(PageLayout::Split)
+}
+
+pub fn PageLayoutState::demote_split_to_peek(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
+  self.with_layout(PageLayout::Peek)
+}
+
+pub fn PageLayoutState::swap_panes(self : PageLayoutState) -> PageLayoutState {
+  if !(self.layout is PageLayout::Split) {
+    return self
+  }
+  PageLayoutState::{ ..self, panes_swapped: !self.panes_swapped }
+}
+
+pub fn PageLayoutState::set_surface(
+  self : PageLayoutState,
+  pane : PaneId,
+  surface : PaneSurface,
+) -> PageLayoutState {
+  match pane {
+    PaneId::Primary => PageLayoutState::{ ..self, primary_surface: surface }
+    PaneId::Secondary => PageLayoutState::{ ..self, secondary_surface: surface }
+  }
+}
+
+pub fn PageLayoutState::active_surface(self : PageLayoutState) -> PaneSurface {
+  match self.active_pane {
+    PaneId::Primary => self.primary_surface
+    PaneId::Secondary => self.secondary_surface
+  }
+}
+
+pub fn PageLayoutState::set_ratio(self : PageLayoutState, ratio : Double) -> PageLayoutState {
+  let clamped = if ratio != ratio {
+    proto::SPLIT_RATIO_DEFAULT
+  } else if ratio < proto::SPLIT_RATIO_MIN {
+    proto::SPLIT_RATIO_MIN
+  } else if ratio > proto::SPLIT_RATIO_MAX {
+    proto::SPLIT_RATIO_MAX
+  } else {
+    ratio
+  }
+  PageLayoutState::{ ..self, split_ratio: clamped }
+}
+
+// ============================================================================
+// 2. Four-Layer Overlay & Dock State Model
+// ============================================================================
+
+///| Layer 1: Docked chrome panels (persistent layout regions; Find Bar may hold focus).
+pub struct DockState {
+  pub sidebar_open : Bool
+  pub sidebar_width : Double
+  pub narrow_sidebar_open : Bool
+  pub bookmarks_open : Bool
+  pub devtools_open : Bool
+  pub find_bar_open : Bool
+  pub find_focused : Bool
+}
+
+pub fn DockState::default() -> DockState {
+  DockState::{
+    sidebar_open: true,
+    sidebar_width: 0.0,
+    narrow_sidebar_open: false,
+    bookmarks_open: false,
+    devtools_open: false,
+    find_bar_open: false,
+    find_focused: false,
+  }
+}
+
+///| Layer 3: Exclusive transient overlay (at most 1 + optional 1 nested).
+#derive(Eq)
+pub enum ExclusiveKind {
+  None
+  OmniboxSuggest
+  MruSwitcher
+  Menu
+  Drawer
+  SidebarDrawer
+  Dialog
+  Sheet
+  Popover
+  TabSearch
+  CommandBar
+}
+
+///| Exclusive overlay state:
+///| - At most 1 primary + 1 optional nested overlay.
+///| - Exit animation preserves `leaving_kind` payload while `intercepts_pointer` flips false on frame 0.
+///| - Focus return target (`return_focus_id`) restored on close.
+///| - `OmniboxSuggest` keeps focus in Omnibox `Field`.
+///| - `MruSwitcher` commits on modifier key-up.
+pub struct ExclusiveState {
+  pub active : ExclusiveKind
+  pub tag : String
+  pub nested : ExclusiveKind
+  pub leaving_kind : ExclusiveKind
+  pub intercepts_pointer : Bool
+  pub return_focus_id : String
+  pub keep_omnibox_focus : Bool
+}
+
+pub fn ExclusiveState::empty() -> ExclusiveState {
+  ExclusiveState::{
+    active: ExclusiveKind::None,
+    tag: "",
+    nested: ExclusiveKind::None,
+    leaving_kind: ExclusiveKind::None,
+    intercepts_pointer: false,
+    return_focus_id: "",
+    keep_omnibox_focus: false,
+  }
+}
+
+pub fn ExclusiveState::matches_tag(self : ExclusiveState, expected : String) -> Bool {
+  self.tag == "" || self.tag == expected
+}
+
+pub fn ExclusiveState::is_open(self : ExclusiveState) -> Bool {
+  !(self.active is ExclusiveKind::None)
+}
+
+pub fn ExclusiveState::is_modal(self : ExclusiveState) -> Bool {
+  match self.active {
+    ExclusiveKind::Dialog | ExclusiveKind::Sheet | ExclusiveKind::TabSearch | ExclusiveKind::CommandBar => true
+    _ => false
+  }
+}
+
+pub fn ExclusiveState::open(
+  self : ExclusiveState,
+  kind : ExclusiveKind,
+  return_focus~ : String = "",
+  tag~ : String = "",
+) -> ExclusiveState {
+  if kind is ExclusiveKind::None {
+    return self.begin_close()
+  }
+  let keep_omni = kind is ExclusiveKind::OmniboxSuggest
+  let prev_focus = if return_focus != "" { return_focus } else { self.return_focus_id }
+  ExclusiveState::{
+    active: kind,
+    tag,
+    nested: ExclusiveKind::None,
+    leaving_kind: ExclusiveKind::None,
+    intercepts_pointer: true,
+    return_focus_id: prev_focus,
+    keep_omnibox_focus: keep_omni,
+  }
+}
+
+pub fn ExclusiveState::open_nested(self : ExclusiveState, kind : ExclusiveKind) -> ExclusiveState {
+  if self.active is ExclusiveKind::None || kind is ExclusiveKind::None {
+    return self
+  }
+  ExclusiveState::{ ..self, nested: kind }
+}
+
+///| Begins exit animation: retains `leaving_kind` payload for visual exit while
+///| immediately releasing pointer interception on the very first frame (`intercepts_pointer = false`).
+pub fn ExclusiveState::begin_close(self : ExclusiveState) -> ExclusiveState {
+  if !(self.nested is ExclusiveKind::None) {
+    return ExclusiveState::{ ..self, nested: ExclusiveKind::None }
+  }
+  ExclusiveState::{
+    active: ExclusiveKind::None,
+    tag: "",
+    nested: ExclusiveKind::None,
+    leaving_kind: self.active,
+    intercepts_pointer: false,
+    return_focus_id: self.return_focus_id,
+    keep_omnibox_focus: false,
+  }
+}
+
+pub fn ExclusiveState::finish_exit(self : ExclusiveState) -> ExclusiveState {
+  ExclusiveState::{ ..self, leaving_kind: ExclusiveKind::None }
+}
+
+///| Semantic kind for Layer 4 Toast notifications.
+#derive(Eq)
+pub enum ToastKind {
+  Success
+  Info
+  Warning
+  Error
+}
+
+///| Maps legacy string toast tags from `cmd/app` onto semantic `ToastKind`.
+pub fn toast_kind_from_tag(tag : String) -> ToastKind {
+  let k = tag.trim()
+  if k == "error" || k == "fail" || k == "danger" {
+    ToastKind::Error
+  } else if k == "warning" || k == "warn" {
+    ToastKind::Warning
+  } else if k == "success" || k == "copy" || k == "bookmark" || k == "fav" || k == "download" || k == "pin" || k == "folder" {
+    ToastKind::Success
+  } else {
+    ToastKind::Info
+  }
+}
+
+///| Layer 4: Passive notifications & non-modal surfaces.
+///| - `CaptureSheet`: non-modal actionable notification (only control region hits,
+///|   preserves copy path / reveal file / close / Esc; exits focus order while any Exclusive is open).
+///| - `PerfHud`: clickable non-modal telemetry pill.
+///| - When no `Exclusive` is active, `Esc` dismisses the topmost interactive `Passive`.
+pub struct PassiveState {
+  pub toast_visible : Bool
+  pub toast_title : String
+  pub toast_subtitle : String
+  pub toast_kind : ToastKind
+  ///| The toast's one action ("Undo"), drawn as a text button at its trailing end; "" for none.
+  pub toast_action : String
+  pub tooltip_text : String
+  pub tab_preview_id : String
+  pub capture_sheet_open : Bool
+  pub capture_sheet_revealable : Bool
+  pub capture_sheet_file_unavailable : Bool
+  pub perf_hud_open : Bool
+}
+
+pub fn PassiveState::empty() -> PassiveState {
+  PassiveState::{
+    toast_visible: false,
+    toast_title: "",
+    toast_subtitle: "",
+    toast_kind: ToastKind::Info,
+    toast_action: "",
+    tooltip_text: "",
+    tab_preview_id: "",
+    capture_sheet_open: false,
+    capture_sheet_revealable: true,
+    capture_sheet_file_unavailable: false,
+    perf_hud_open: false,
+  }
+}
+
+///| Returns whether `CaptureSheet` currently participates in keyboard focus order.
+///| Exits focus order whenever ANY `Exclusive` overlay is open.
+pub fn capture_sheet_in_focus_order(
+  exclusive : ExclusiveState,
+  passive : PassiveState,
+) -> Bool {
+  passive.capture_sheet_open && !exclusive.is_open()
+}
+
+///| Dismisses the topmost interactive `Passive` layer when no `Exclusive` is open.
+pub fn dismiss_top_passive(passive : PassiveState) -> (PassiveState, Bool) {
+  if passive.capture_sheet_open {
+    return (PassiveState::{ ..passive, capture_sheet_open: false }, true)
+  }
+  if passive.perf_hud_open {
+    return (PassiveState::{ ..passive, perf_hud_open: false }, true)
+  }
+  if passive.toast_visible {
+    return (PassiveState::{ ..passive, toast_visible: false }, true)
+  }
+  (passive, false)
+}
+
+// ============================================================================
+// 3. Omnibox Stale-Response Dropper State Machine (Astra #4)
+// ============================================================================
+
+///| Per-connection Omnibox request gate:
+///| - At most 1 query in flight at a time.
+///| - Coalesces bursts by keeping only the latest `pending_query`.
+///| - Drops stale `OmniboxResults` when `suggestions_open` is false or when the
+///|   returning query does not match `latest_desired` / `in_flight`.
+pub struct OmniboxRequestGate {
+  pub suggestions_open : Bool
+  pub in_flight : Option[String]
+  pub pending_query : Option[String]
+  pub latest_desired : String
+  pub generation : Int
+}
+
+pub fn OmniboxRequestGate::new() -> OmniboxRequestGate {
+  OmniboxRequestGate::{
+    suggestions_open: false,
+    in_flight: None,
+    pending_query: None,
+    latest_desired: "",
+    generation: 0,
+  }
+}
+
+///| Schedules a query when the user types in the Omnibox.
+///| Returns `(next_gate, query_to_dispatch_now)`.
+pub fn OmniboxRequestGate::submit_query(
+  self : OmniboxRequestGate,
+  query : String,
+) -> (OmniboxRequestGate, Option[String]) {
+  let q = query.trim()
+  let gen = self.generation + 1
+  if q == "" {
+    return (
+      OmniboxRequestGate::{
+        suggestions_open: false,
+        in_flight: self.in_flight,
+        pending_query: None,
+        latest_desired: "",
+        generation: gen,
+      },
+      None,
+    )
+  }
+  match self.in_flight {
+    None => (
+      OmniboxRequestGate::{
+        suggestions_open: true,
+        in_flight: Some(q),
+        pending_query: None,
+        latest_desired: q,
+        generation: gen,
+      },
+      Some(q),
+    )
+    Some(_) => (
+      OmniboxRequestGate::{
+        suggestions_open: true,
+        in_flight: self.in_flight,
+        pending_query: Some(q),
+        latest_desired: q,
+        generation: gen,
+      },
+      None,
+    )
+  }
+}
+
+///| Closes the suggestion popup: clears pending query and marks any in-flight
+///| response stale so late arrivals are dropped.
+pub fn OmniboxRequestGate::close_suggestions(self : OmniboxRequestGate) -> OmniboxRequestGate {
+  OmniboxRequestGate::{
+    suggestions_open: false,
+    in_flight: self.in_flight,
+    pending_query: None,
+    latest_desired: "",
+    generation: self.generation + 1,
+  }
+}
+
+// ============================================================================
+// 4. Reactive List Row Structs (`Eq` for keyed `View::each`)
+// ============================================================================
+
+///| Mounts a primary or secondary web/reader stage inside the ShellFrame.
+pub struct PaneSlot {
+  pub mount : (view::View, PaneId) -> Unit
+}
+
+pub fn PaneSlot::new(mount : (view::View, PaneId) -> Unit) -> PaneSlot {
+  PaneSlot::{ mount }
+}
+
+pub struct ShellFavoriteItem {
+  pub id : String
+  pub title : String
+  pub url : String
+  pub monogram : String
+  pub accent_rgba : Int64
+  ///| The open tab is this favorite: its tile is raised like the selected tab row.
+  pub active : Bool
+}
+
+pub impl Eq for ShellFavoriteItem {
+  fn equal(self : ShellFavoriteItem, other : ShellFavoriteItem) -> Bool {
+    self.id == other.id &&
+    self.title == other.title &&
+    self.url == other.url &&
+    self.monogram == other.monogram &&
+    self.accent_rgba == other.accent_rgba &&
+    self.active == other.active
+  }
+}
+
+pub struct ShellTabItem {
+  pub id : String
+  pub title : String
+  pub url : String
+  pub folder_id : String
+  pub space_id : String
+  pub pinned : Bool
+  ///| A Favorites tile: drawn in the grid, never as a row in Pinned or Today.
+  pub favorite : Bool
+  pub active : Bool
+  pub playing_audio : Bool
+  pub muted : Bool
+  ///| The page is loading: the site tile turns into a spinner ring.
+  pub loading : Bool
+  ///| Its page is not loaded (a closed Pinned or Favorite tab keeps its entry): the row is drawn dimmed, and
+  ///| pressing it loads the page again.
+  pub unloaded : Bool
+}
+
+pub impl Eq for ShellTabItem {
+  fn equal(self : ShellTabItem, other : ShellTabItem) -> Bool {
+    self.id == other.id &&
+    self.title == other.title &&
+    self.url == other.url &&
+    self.folder_id == other.folder_id &&
+    self.space_id == other.space_id &&
+    self.pinned == other.pinned &&
+    self.favorite == other.favorite &&
+    self.active == other.active &&
+    self.playing_audio == other.playing_audio &&
+    self.muted == other.muted &&
+    self.loading == other.loading &&
+    self.unloaded == other.unloaded
+  }
+}
+
+pub struct ShellFolderItem {
+  pub id : String
+  pub name : String
+  pub collapsed : Bool
+}
+
+pub impl Eq for ShellFolderItem {
+  fn equal(self : ShellFolderItem, other : ShellFolderItem) -> Bool {
+    self.id == other.id && self.name == other.name && self.collapsed == other.collapsed
+  }
+}
+
+pub struct ShellSpaceItem {
+  pub id : String
+  pub name : String
+  pub accent_rgba : Int64
+  ///| The Space's theme; unset draws one point of `accent_rgba` (`shell_space_theme`).
+  pub theme : proto::SpaceTheme
+}
+
+pub impl Eq for ShellSpaceItem {
+  fn equal(self : ShellSpaceItem, other : ShellSpaceItem) -> Bool {
+    self.id == other.id && self.name == other.name && self.accent_rgba == other.accent_rgba && self.theme.same(other.theme)
+  }
+}
+
+///| Keyed reactive row for Omnibox suggestions (`View::each`).
+pub struct ShellOmniboxRow {
+  pub key : String
+  pub idx : Int
+  pub section_header : String
+  pub title : String
+  pub subtitle : String
+  pub badge_label : String
+  pub icon_name : String
+  pub url : String
+  pub tab_id : String
+  ///| What the row is (an open tab, a command, a web search…): its trailing action and its leading tile go by
+  ///| this, never by `icon_name`.
+  pub kind : proto::OmniSuggestCategory
+}
+
+///| A stable code per suggestion kind (for row equality).
+fn omni_kind_code(k : proto::OmniSuggestCategory) -> Int {
+  match k {
+    proto::OmniSuggestCategory::Calc => 0
+    proto::OmniSuggestCategory::SiteSearch => 1
+    proto::OmniSuggestCategory::SwitchTab => 2
+    proto::OmniSuggestCategory::Bookmark => 3
+    proto::OmniSuggestCategory::History => 4
+    proto::OmniSuggestCategory::DirectUrl => 5
+    proto::OmniSuggestCategory::Search => 6
+    proto::OmniSuggestCategory::Action => 7
+    proto::OmniSuggestCategory::SearchSuggest => 8
+  }
+}
+
+pub impl Eq for ShellOmniboxRow {
+  fn equal(self : ShellOmniboxRow, other : ShellOmniboxRow) -> Bool {
+    self.key == other.key &&
+    self.idx == other.idx &&
+    self.section_header == other.section_header &&
+    self.title == other.title &&
+    self.subtitle == other.subtitle &&
+    self.badge_label == other.badge_label &&
+    self.icon_name == other.icon_name &&
+    self.url == other.url &&
+    self.tab_id == other.tab_id &&
+    omni_kind_code(self.kind) == omni_kind_code(other.kind)
+  }
+}
+
+pub fn build_omnibox_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellOmniboxRow] {
+  let out : Array[ShellOmniboxRow] = []
+  let mut i = 0
+  while i < items.length() {
+    let it = items[i]
+    let sec = match proto::omni_suggest_section_header(items, i) {
+      Some(s) => s
+      None => ""
+    }
+    let icon_name = match it.category {
+      proto::OmniSuggestCategory::SwitchTab => ICON_LAYERS
+      proto::OmniSuggestCategory::Bookmark => ICON_STAR_FILLED
+      proto::OmniSuggestCategory::History => ICON_CLOCK
+      proto::OmniSuggestCategory::Calc => ICON_ZAP
+      proto::OmniSuggestCategory::SiteSearch => ICON_SEARCH
+      proto::OmniSuggestCategory::DirectUrl => ICON_GLOBE
+      proto::OmniSuggestCategory::Search => ICON_SEARCH
+      proto::OmniSuggestCategory::SearchSuggest => ICON_SEARCH
+      proto::OmniSuggestCategory::Action => ICON_COMMAND
+    }
+    let key = if it.tab_id != "" { "tab:" + it.tab_id } else { "url:" + it.url + ":" + i.to_string() }
+    out.push(ShellOmniboxRow::{
+      key,
+      idx: i,
+      section_header: sec,
+      title: it.title,
+      subtitle: it.subtitle,
+      badge_label: it.badge_label,
+      icon_name,
+      url: it.url,
+      tab_id: it.tab_id,
+      kind: it.category,
+    })
+    i += 1
+  }
+  out
+}
+
+///| Pure UI intent emitted from `ShellFrame` to its host/controller.
+pub enum ShellIntent {
+  GoBack
+  GoForward
+  Reload
+  StopLoading
+  Navigate(String)
+  SyncActiveUrl(PaneId, String, String)
+  OmniboxEdit(String)
+  OmniboxFocus
+  OmniboxBlur
+  OmniboxSubmit(String)
+  OmniboxMoveSelection(Int)
+  OmniboxSelectIndex(Int)
+  ///| The pointer moved onto suggestion `idx`: select it (never commit), so the one lit row is what Enter runs.
+  OmniboxHoverIndex(Int)
+  OmniboxEscape
+  OmniboxClose
+  ToggleSidebar
+  ToggleNarrowSidebar
+  ToggleSplitView
+  SwapSplitPanes
+  SoloActivePane
+  SetSplitRatio(Double)
+  OpenPeek(String)
+  PromotePeekToSplit
+  PeekGoBack
+  PeekGoForward
+  PeekCopyUrl
+  PeekExpandToTab
+  CloseSecondaryPane
+  ToggleReaderMode(PaneId)
+  ToggleActiveReaderMode
+  SetPaneFocus(PaneId)
+  SelectFavorite(String)
+  SelectTab(String)
+  CloseTab(String)
+  ///| A tab dragged in the sidebar: (tab id, where it goes, the tab it lands before; "" is the end of that list).
+  ///| Where: `TAB_DROP_TODAY`, `TAB_DROP_PINNED`, `TAB_DROP_FAVORITES`, or `TAB_DROP_FOLDER` + the folder id.
+  MoveTab(String, String, String)
+  ///| The docked sidebar's width dragged at its edge (0 = back to the default); `commit` on release.
+  SetSidebarWidth(Double, Bool)
+  NewTab
+  ///| The Today divider's Clear: every Today tab but the one shown closes at once, one Undo brings them back.
+  ClearToday
+  ///| The speaker on a tab row pressed: that tab's sound muted, or let play again.
+  ToggleTabMute(String)
+  CreateFolder(String)
+  ToggleFolder(String)
+  SelectSpace(String)
+  ToggleDrawer
+  CloseExclusive
+  OpenMoreMenu
+  CloseMoreMenu
+  ToggleDarkTheme
+  MediaTogglePlay
+  MediaToggleMute
+  MediaJumpToTab
+  MediaDismiss
+  CaptureCopyPath
+  CaptureRevealFile
+  CaptureDismiss
+  TogglePerfHud
+  OpenDialog
+  CloseDialog
+  EscapePressed
+  ///| The toast's action button pressed.
+  ToastAction
+  ///| The pointer over the toast (true) or gone from it: its timer holds while it is over it.
+  ToastHover(Bool)
+}
+
+///| Classifies URL security/edit state reactively.
+pub fn classify_omnibox_security(url : String, editing : Bool) -> OmniboxSecurity {
+  if editing {
+    return OmniboxSecurity::EditingSearch
+  }
+  let u = url.trim()
+  if u.starts_with("https://") {
+    OmniboxSecurity::SecureHttps
+  } else if u.starts_with("http://") {
+    OmniboxSecurity::InsecureHttp
+  } else {
+    OmniboxSecurity::InternalPage
+  }
+}
+
+///| Read-only reactive view model consumed by `ShellFrame`.
+///| Zero global singletons: every instance owns its own signals.
+pub struct ShellModel {
+  pub url : () -> String
+  pub title : () -> String
+  pub secondary_url : () -> String
+  pub secondary_title : () -> String
+  pub active_url : () -> String
+  pub active_title : () -> String
+  pub loading : () -> Bool
+  // whether the page of pane `PaneId` loads (each card's own loading line, the inactive pane's too)
+  pub pane_loading : (PaneId) -> Bool
+  pub can_back : () -> Bool
+  pub can_forward : () -> Bool
+  pub omnibox_security : () -> OmniboxSecurity
+  pub omnibox_editing : () -> Bool
+  pub dark : () -> Bool
+  pub dock : () -> DockState
+  pub page : () -> PageLayoutState
+  pub exclusive : () -> ExclusiveState
+  pub passive : () -> PassiveState
+  pub omnibox_field : ui::Field
+  pub omnibox_suggest : () -> proto::OmniSuggestState
+  pub favorites : () -> Array[ShellFavoriteItem]
+  pub folders : () -> Array[ShellFolderItem]
+  pub tabs : () -> Array[ShellTabItem]
+  pub spaces : () -> Array[ShellSpaceItem]
+  pub active_space_id : () -> String
+  pub window_inset_override : Option[Double]
+}
