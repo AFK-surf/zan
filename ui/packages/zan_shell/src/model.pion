@@ -90,6 +90,7 @@ pub fn OverlayState::closed() -> OverlayState {
 pub struct SidebarSnapshot {
   pub window_id : String
   pub active_profile_id : String
+  pub is_off_the_record : Bool
   pub active_space_id : String
   pub active_tab_id : Int
   pub active_url : String
@@ -115,6 +116,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
     window_id: "",
     active_profile_id: "",
+    is_off_the_record: false,
     active_space_id: "",
     active_tab_id: -1,
     active_url: "",
@@ -356,6 +358,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
       SidebarSnapshot::{
         window_id: json_str(root, "windowId", ""),
         active_profile_id: json_str(root, "activeProfileId", ""),
+        is_off_the_record: json_bool(root, "isOffTheRecord", false),
         active_space_id: json_str(root, "activeSpaceId", ""),
         active_tab_id: json_int(root, "activeTabId", -1),
         active_url: json_str(root, "activeUrl", ""),
@@ -467,6 +470,7 @@ pub struct SidebarStore {
   pub snapshot : signals::Signal[SidebarSnapshot]
   pub active_tab_id : signals::Signal[Int]
   pub active_profile_id : signals::Signal[String]
+  pub is_off_the_record : signals::Signal[Bool]
   pub active_space_id : signals::Signal[String]
   pub can_go_back : signals::Signal[Bool]
   pub can_go_forward : signals::Signal[Bool]
@@ -478,6 +482,7 @@ pub struct SidebarStore {
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
+  pub confirm_delete_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_intent : signals::Signal[String]
@@ -527,6 +532,7 @@ pub fn SidebarStore::new(
     snapshot: signals::signal(SidebarSnapshot::empty()),
     active_tab_id: signals::signal(-1),
     active_profile_id: signals::signal(""),
+    is_off_the_record: signals::signal(false),
     active_space_id: signals::signal(""),
     can_go_back: signals::signal(false),
     can_go_forward: signals::signal(false),
@@ -538,6 +544,7 @@ pub fn SidebarStore::new(
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
     status_notice: signals::signal(""),
+    confirm_delete_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     overlay_open: signals::signal(false),
     overlay_intent: signals::signal("command"),
@@ -673,6 +680,20 @@ fn format_invoke_error(method : String, raw_payload : String) -> String {
     "Open a web page first"
   } else if code == "cannot_delete_last_space" {
     "Cannot delete the last space"
+  } else if code == "cannot_delete_last_profile" || code == "cannot_delete_sole_default_profile" {
+    "Cannot delete the last profile"
+  } else if code == "delete_in_progress" {
+    "Profile deletion already in progress"
+  } else if code == "profile_pinned_as_survivor" {
+    "Another profile deletion is handing off to this profile"
+  } else if code == "profile_delete_cancelled" {
+    "Profile deletion cancelled"
+  } else if code == "profile_has_active_member_tabs" {
+    "Close other profiles' tabs in this window first"
+  } else if code == "handoff_profile_unavailable" || code == "handoff_window_failed" {
+    "Could not switch to a surviving profile"
+  } else if code == "existing_global_unreadable" {
+    "Shared settings file is unreadable"
   } else if code == "profile_not_ready" {
     "Profile store still loading, try again"
   } else if code != "" && code != "null" {
@@ -968,6 +989,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.new_folder_open.set(false)
     self.new_folder_field.set("")
     self.status_notice.set("")
+    self.confirm_delete_profile_id.set("")
   }
   if next_archived.length() == 0 && self.archive_drawer_open.get() {
     self.archive_drawer_open.set(false)
@@ -977,6 +999,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   self.snapshot.set(snap)
   self.active_tab_id.set(snap.active_tab_id)
   self.active_profile_id.set(snap.active_profile_id)
+  self.is_off_the_record.set(snap.is_off_the_record)
   self.active_space_id.set(snap.active_space_id)
   self.can_go_back.set(snap.can_go_back)
   self.can_go_forward.set(snap.can_go_forward)
@@ -998,6 +1021,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.new_profile_field.set("")
     self.new_space_field.set("")
     self.status_notice.set("")
+    self.confirm_delete_profile_id.set("")
     if snap.overlay.intent != "settings" {
       self.overlay_query_field.focus()
       if snap.overlay.initial_query != "" {
@@ -1012,6 +1036,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.new_profile_field.set("")
     self.new_space_field.set("")
     self.status_notice.set("")
+    self.confirm_delete_profile_id.set("")
     self.overlay_selected_index.set(
       default_overlay_selected_index(self.overlay_intent.get(), self.overlay_scope.get()),
     )
@@ -1022,6 +1047,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
     self.new_profile_field.set("")
     self.new_space_field.set("")
+    self.confirm_delete_profile_id.set("")
   }
   self.tab_count.set(snap.tabs.length())
   self.pinned_ids.set(next_pinned)

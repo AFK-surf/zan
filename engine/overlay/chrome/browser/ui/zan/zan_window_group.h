@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/callback_list.h"
@@ -58,6 +59,11 @@ class ZanWindowGroup : public views::WidgetObserver,
 
   bool ShowProfile(Profile* target_profile, const GURL& initial_url);
   bool CloseProfileMember(Profile* target_profile);
+  // Returns all currently attached member (Profile*, BrowserWindowInterface*)
+  // pairs in this window group so host deletion can evacuate surviving
+  // Profiles' live tabs losslessly before the host window closes.
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>>
+  GetSurvivingMembers() const;
   void OnBrowserClosed(BrowserWindowInterface* browser);
   base::DictValue BuildDebugState() const;
 
@@ -104,6 +110,10 @@ class ZanWindowGroupManager : public BrowserCollectionObserver {
 
   ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const;
   ZanWindowGroup* GetOrCreateGroup(BrowserWindowInterface* host);
+  std::vector<ZanWindowGroup*> GetGroupsForHostProfile(
+      Profile* host_profile) const;
+  bool HasActiveMembersForHostProfile(Profile* host_profile) const;
+  void CloseProfileMembersAcrossAllGroups(Profile* target_profile);
   base::CallbackListSubscription RegisterActiveProfileChangedCallback(
       ActiveProfileChangedCallbackList::CallbackType callback);
   void NotifyActiveProfileChanged(BrowserWindowInterface* host,

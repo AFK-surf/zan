@@ -22,14 +22,21 @@ if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
   SANITIZE_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
 fi
 GATE_BIN="$(mktemp -t zan_profile_gate_test)"
-trap 'rm -f "$GATE_BIN"' EXIT
+DELETE_BIN="$(mktemp -t zan_profile_delete_test)"
+trap 'rm -f "$GATE_BIN" "$DELETE_BIN"' EXIT
 "$CXX_BIN" -std=c++20 -Wall -Wextra -Werror "${SANITIZE_FLAGS[@]}" \
   -I"$ROOT/engine/overlay" \
   "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc" \
   "$ROOT/ui/scripts/profile_gate_test.cc" -o "$GATE_BIN"
 "$GATE_BIN"
+"$CXX_BIN" -std=c++20 -Wall -Wextra -Werror "${SANITIZE_FLAGS[@]}" \
+  -I"$ROOT/engine/overlay" \
+  "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_profile_delete.cc" \
+  "$ROOT/ui/scripts/profile_delete_test.cc" -o "$DELETE_BIN"
+"$DELETE_BIN"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/store_sidebar_regression_test.py"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/store_io_test.py"
+CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/delete_lifecycle_test.py"
 
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
 (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
@@ -40,7 +47,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
   (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell)
   TMP_BIN="$(mktemp -t zan_appkit_smoke)"
-  trap 'rm -f "$GATE_BIN" "$TMP_BIN"' EXIT
+  trap 'rm -f "$GATE_BIN" "$DELETE_BIN" "$TMP_BIN"' EXIT
   clang -fobjc-arc -O2 -framework Cocoa \
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
     "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN"

@@ -196,7 +196,7 @@ struct DeleteRestoreSidebar {
     + take(
         SIDEBAR_SRC,
         '                const std::string* scope = payload.FindString("scope");',
-        '                if (scope && *scope == "profile"',
+        '                if (scope && *scope == "deleteProfile") {',
     ).replace(
         "const std::string* changed_pid =",
         "[[maybe_unused]] const std::string* changed_pid =",

@@ -12,6 +12,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_profile_delete.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
@@ -32,7 +33,8 @@ std::string ProfileIdFor(const Profile* profile) {
   if (!profile) {
     return std::string();
   }
-  return profile->GetPath().BaseName().AsUTF8Unsafe();
+  const Profile* orig = profile->GetOriginalProfile();
+  return (orig ? orig : profile)->GetPath().BaseName().AsUTF8Unsafe();
 }
 
 base::DictValue RectToDict(const gfx::Rect& r) {
@@ -166,7 +168,20 @@ void ZanWindowGroup::HideMember(BrowserWindowInterface* member) {
 BrowserWindowInterface* ZanWindowGroup::EnsureMember(
     Profile* member_profile,
     const GURL& initial_url) {
-  if (!host_ || !member_profile || member_profile == host_->GetProfile()) {
+  if (!host_ || !host_->GetProfile() || !member_profile ||
+      host_->GetProfile()->IsOffTheRecord() ||
+      host_->GetProfile()->IsGuestSession() ||
+      member_profile->IsOffTheRecord() || member_profile->IsGuestSession() ||
+      member_profile->GetOriginalProfile() ==
+          host_->GetProfile()->GetOriginalProfile()) {
+    return nullptr;
+  }
+  // Never attach a new member window onto a host whose deletion is in flight,
+  // nor attach a member belonging to a Profile currently being deleted.
+  if (GlobalProfileDeleteCoordinator().IsExcluded(
+          ProfileIdFor(host_->GetProfile())) ||
+      GlobalProfileDeleteCoordinator().IsExcluded(
+          ProfileIdFor(member_profile))) {
     return nullptr;
   }
   if (auto it = members_.find(member_profile); it != members_.end()) {
@@ -255,6 +270,19 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
     return true;
   }
 
+  // Block switching an OTR/Guest host onto a member Profile, or any host onto
+  // a member Profile once either host or target Profile has entered deletion
+  // (covering both sync and async LoadProfileByPath callbacks).
+  if (!host_->GetProfile() || host_->GetProfile()->IsOffTheRecord() ||
+      host_->GetProfile()->IsGuestSession() ||
+      target_profile->IsOffTheRecord() || target_profile->IsGuestSession() ||
+      GlobalProfileDeleteCoordinator().IsExcluded(
+          ProfileIdFor(host_->GetProfile())) ||
+      GlobalProfileDeleteCoordinator().IsExcluded(
+          ProfileIdFor(target_profile))) {
+    return false;
+  }
+
   BrowserWindowInterface* member = EnsureMember(target_profile, initial_url);
   if (!member) {
     return false;
@@ -305,6 +333,18 @@ bool ZanWindowGroup::CloseProfileMember(Profile* target_profile) {
     mw->Close();
   }
   return true;
+}
+
+std::vector<std::pair<Profile*, BrowserWindowInterface*>>
+ZanWindowGroup::GetSurvivingMembers() const {
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>> out;
+  out.reserve(members_.size());
+  for (const auto& [profile, member] : members_) {
+    if (profile && member && (!host_ || profile != host_->GetProfile())) {
+      out.emplace_back(profile, member.get());
+    }
+  }
+  return out;
 }
 
 void ZanWindowGroup::SyncActiveMemberBounds() {
@@ -471,6 +511,63 @@ ZanWindowGroup* ZanWindowGroupManager::GetOrCreateGroup(
   ZanWindowGroup* raw = group.get();
   groups_.emplace(host, std::move(group));
   return raw;
+}
+
+std::vector<ZanWindowGroup*> ZanWindowGroupManager::GetGroupsForHostProfile(
+    Profile* host_profile) const {
+  std::vector<ZanWindowGroup*> out;
+  if (!host_profile) {
+    return out;
+  }
+  // Match by GetOriginalProfile() so Incognito/OTR hosts closed by Chromium's
+  // CloseAllBrowsersWithProfile(match_original_profile=true) are never missed.
+  const Profile* target_orig = host_profile->GetOriginalProfile();
+  for (const auto& [host, group] : groups_) {
+    if (host && group && host->GetProfile() &&
+        host->GetProfile()->GetOriginalProfile() == target_orig) {
+      out.push_back(group.get());
+    }
+  }
+  return out;
+}
+
+bool ZanWindowGroupManager::HasActiveMembersForHostProfile(
+    Profile* host_profile) const {
+  if (!host_profile) {
+    return false;
+  }
+  const Profile* target_orig = host_profile->GetOriginalProfile();
+  for (ZanWindowGroup* group : GetGroupsForHostProfile(host_profile)) {
+    if (!group) {
+      continue;
+    }
+    for (const auto& [m_prof, m_browser] : group->GetSurvivingMembers()) {
+      if (!m_prof || !m_browser ||
+          m_prof->GetOriginalProfile() == target_orig) {
+        continue;
+      }
+      // Block deleting a host while ANY attached non-target member still holds
+      // live tabs, even if that member has an in-flight (still cancellable)
+      // deletion.
+      if (TabStripModel* mm = m_browser->GetTabStripModel();
+          mm && !mm->empty()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void ZanWindowGroupManager::CloseProfileMembersAcrossAllGroups(
+    Profile* target_profile) {
+  if (!target_profile) {
+    return;
+  }
+  for (auto& [host, group] : groups_) {
+    if (group) {
+      group->CloseProfileMember(target_profile);
+    }
+  }
 }
 
 base::CallbackListSubscription

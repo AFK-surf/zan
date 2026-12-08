@@ -13,7 +13,10 @@
 #include "base/files/file_path.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/values.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_attributes_storage_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
@@ -45,7 +48,8 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +
 // Invar sidebar surface. Zero WebContents, zero renderer process, zero React.
-class ZanInvarSidebar : public TabStripModelObserver {
+class ZanInvarSidebar : public TabStripModelObserver,
+                        public ProfileAttributesStorage::Observer {
  public:
   ZanInvarSidebar(ZanShellView* shell_view,
                   BrowserWindowInterface* browser,
@@ -62,6 +66,10 @@ class ZanInvarSidebar : public TabStripModelObserver {
   void OnHostBoundsChanged();
   void SetInsets(int top_inset, int leading_inset);
   void PushSnapshot();
+  void Reply(int32_t target_surface_id,
+             uint64_t req_id,
+             bool ok,
+             const base::Value& value);
   base::DictValue BuildOverlaySnapshot(const base::DictValue& overlay_request,
                                        bool open) const;
   void HandleOverlayInvokeJson(uint64_t req_id,
@@ -79,6 +87,11 @@ class ZanInvarSidebar : public TabStripModelObserver {
   void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
   void OnSplitTabChanged(const SplitTabChange& change) override;
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
+
+  // ProfileAttributesStorage::Observer:
+  void OnProfileAdded(const base::FilePath& profile_path) override;
+  void OnProfileWasRemoved(const base::FilePath& profile_path,
+                           const std::u16string& profile_name) override;
 
  private:
   static const ZanInvarHostVtable& GetHostVtable();
@@ -113,10 +126,6 @@ class ZanInvarSidebar : public TabStripModelObserver {
                         const std::string& params_json);
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
   void HandleUnhandledKey(uint32_t key_code, uint32_t mods);
-  void Reply(int32_t target_surface_id,
-             uint64_t req_id,
-             bool ok,
-             const base::Value& value);
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
   void DetachSurface();
@@ -176,6 +185,9 @@ class ZanInvarSidebar : public TabStripModelObserver {
 
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
+  base::ScopedObservation<ProfileAttributesStorage,
+                          ProfileAttributesStorage::Observer>
+      profile_storage_observation_{this};
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
 };
 

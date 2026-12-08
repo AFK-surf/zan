@@ -687,9 +687,15 @@ jobs:
           if errorlevel 1 exit /b 1
           ui\out\profile_gate_test.exe
           if errorlevel 1 exit /b 1
+          "%CXX%" -std=c++20 -Wall -Wextra -Werror -Iengine/overlay engine/overlay/chrome/browser/ui/zan/zan_profile_delete.cc ui/scripts/profile_delete_test.cc -o ui\out\profile_delete_test.exe
+          if errorlevel 1 exit /b 1
+          ui\out\profile_delete_test.exe
+          if errorlevel 1 exit /b 1
           python ui/scripts/store_sidebar_regression_test.py
           if errorlevel 1 exit /b 1
           python ui/scripts/store_io_test.py
+          if errorlevel 1 exit /b 1
+          python ui/scripts/delete_lifecycle_test.py
           if errorlevel 1 exit /b 1
           "%PIONC%" test ui/packages/zan_shell
           if errorlevel 1 exit /b 1
