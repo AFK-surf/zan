@@ -12,6 +12,8 @@
 #include "base/scoped_multi_source_observation.h"
 #include "base/scoped_observation.h"
 #include "base/values.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "ui/gfx/geometry/rect.h"
@@ -21,6 +23,7 @@
 
 class BrowserWindowInterface;
 class Profile;
+class ProfileManager;
 
 namespace views {
 class View;
@@ -39,6 +42,8 @@ void SyncMemberWindowBoundsPlatform(views::Widget* member_widget,
                                     const gfx::Rect& bounds_in_screen);
 bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
                                     views::Widget* host_widget);
+void DetachMemberWindowPlatform(views::Widget* member_widget,
+                                views::Widget* host_widget);
 
 // Route D single-window multi-Profile container:
 // One top-level host Browser owns the sole ZanShellView sidebar, while
@@ -58,7 +63,10 @@ class ZanWindowGroup : public views::WidgetObserver,
 
   bool ShowProfile(Profile* target_profile, const GURL& initial_url);
   bool CloseProfileMember(Profile* target_profile);
+  void RescueSurvivingMembers();
   void OnBrowserClosed(BrowserWindowInterface* browser);
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>>
+  GetSurvivingMembers() const;
   base::DictValue BuildDebugState() const;
 
   // views::WidgetObserver:
@@ -83,6 +91,7 @@ class ZanWindowGroup : public views::WidgetObserver,
 
   raw_ptr<BrowserWindowInterface> host_ = nullptr;
   raw_ptr<Profile> active_profile_ = nullptr;
+  bool host_was_deleting_ = false;
   raw_ptr<views::View> host_contents_container_ = nullptr;
   std::vector<raw_ptr<views::View>> hidden_host_web_views_;
   base::flat_map<Profile*, raw_ptr<BrowserWindowInterface>> members_;
@@ -95,15 +104,22 @@ class ZanWindowGroup : public views::WidgetObserver,
 // Process-wide registry mapping each top-level host Browser to its
 // ZanWindowGroup. Zero overhead when single-Profile (groups are created lazily
 // on first ShowProfile call for a host).
-class ZanWindowGroupManager : public BrowserCollectionObserver {
+class ZanWindowGroupManager : public BrowserCollectionObserver,
+                              public ProfileManagerObserver,
+                              public ProfileAttributesStorage::Observer {
  public:
   using ActiveProfileChangedCallbackList =
       base::RepeatingCallbackList<void(BrowserWindowInterface*, Profile*)>;
 
   static ZanWindowGroupManager* GetInstance();
 
+  void EnsureProfileManagerObserved();
   ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const;
   ZanWindowGroup* GetOrCreateGroup(BrowserWindowInterface* host);
+  std::vector<ZanWindowGroup*> GetGroupsForHostProfile(
+      Profile* host_profile) const;
+  bool HasActiveMembersForHostProfile(Profile* host_profile) const;
+  void RescueSurvivingMembersForHostProfile(Profile* host_profile);
   base::CallbackListSubscription RegisterActiveProfileChangedCallback(
       ActiveProfileChangedCallbackList::CallbackType callback);
   void NotifyActiveProfileChanged(BrowserWindowInterface* host,
@@ -111,6 +127,15 @@ class ZanWindowGroupManager : public BrowserCollectionObserver {
 
   // BrowserCollectionObserver:
   void OnBrowserClosed(BrowserWindowInterface* browser) override;
+
+  // ProfileManagerObserver:
+  void OnProfileMarkedForPermanentDeletion(Profile* profile) override;
+  void OnProfileManagerDestroying() override;
+
+  // ProfileAttributesStorage::Observer:
+  void OnProfileWillBeRemoved(const base::FilePath& profile_path) override;
+  using ProfileManagerObserver::OnProfileAdded;
+  void OnProfileAdded(const base::FilePath& profile_path) override;
 
  private:
   friend class base::NoDestructor<ZanWindowGroupManager>;
@@ -122,6 +147,11 @@ class ZanWindowGroupManager : public BrowserCollectionObserver {
   ActiveProfileChangedCallbackList active_profile_changed_callbacks_;
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};
+  base::ScopedObservation<ProfileManager, ProfileManagerObserver>
+      profile_manager_observation_{this};
+  base::ScopedObservation<ProfileAttributesStorage,
+                          ProfileAttributesStorage::Observer>
+      profile_storage_observation_{this};
 };
 
 }  // namespace zan

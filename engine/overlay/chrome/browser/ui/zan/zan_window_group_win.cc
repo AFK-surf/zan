@@ -115,4 +115,50 @@ bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
   return is_child_style && ::GetAncestor(hwnd, GA_PARENT) == host_hwnd;
 }
 
+void DetachMemberWindowPlatform(views::Widget* member_widget,
+                                views::Widget* /*host_widget*/) {
+  if (!member_widget) {
+    return;
+  }
+  HWND hwnd = views::HWNDForWidget(member_widget);
+  if (!hwnd) {
+    return;
+  }
+  RECT screen_rect{};
+  const bool has_rect = ::GetWindowRect(hwnd, &screen_rect) != FALSE;
+  ::RemoveWindowSubclass(hwnd, MemberZeroNcInsetsSubclassProc,
+                         kMemberNcSubclassId);
+  member_widget->Reparent(nullptr);
+  ::SetParent(hwnd, nullptr);
+
+  LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+  style &= ~WS_CHILD;
+  style |= WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+  ::SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+
+  LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  ex_style &= ~WS_EX_TOOLWINDOW;
+  ex_style |= WS_EX_APPWINDOW;
+  ::SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+
+  const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_DEFAULT;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner,
+                          sizeof(corner));
+  const DWMNCRENDERINGPOLICY policy = DWMNCRP_ENABLED;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy,
+                          sizeof(policy));
+
+  if (has_rect) {
+    ::SetWindowPos(hwnd, HWND_TOP, screen_rect.left, screen_rect.top,
+                   screen_rect.right - screen_rect.left,
+                   screen_rect.bottom - screen_rect.top,
+                   SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+  } else {
+    ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                   SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  }
+  member_widget->Show();
+  member_widget->Activate();
+}
+
 }  // namespace zan

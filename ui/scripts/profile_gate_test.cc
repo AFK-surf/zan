@@ -202,6 +202,72 @@ int main() {
            "empty space ID maps to empty");
   }
 
+  // 9. Permanent deletion lock (kDeleting), monotonic migration tokens, and
+  //    TabPlacementHandoff per-(profile_id, tab_id) atomic handoff.
+  {
+    ProfileMigrationGate gate;
+    Expect(gate.OnStoreRead("P", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "starts migration");
+    const uint64_t tok1 = gate.current_migration_token("P");
+    Expect(tok1 > 0 && gate.IsMigrationTokenActive("P", tok1),
+           "active migration token issued");
+    gate.MarkDeleting("P");
+    Expect(gate.state("P") == ProfileMigrationState::kDeleting,
+           "MarkDeleting transitions to kDeleting");
+    Expect(!gate.IsWritable("P"), "kDeleting is not writable");
+    Expect(!gate.IsMigrationTokenActive("P", tok1),
+           "MarkDeleting invalidates in-flight migration token");
+    Expect(gate.OnStoreRead("P", "ok", "ok") == StoreReadAction::kNone &&
+               gate.state("P") == ProfileMigrationState::kDeleting,
+           "OnStoreRead cannot exit kDeleting");
+    gate.OnMigrationFinished("P", true);
+    Expect(gate.state("P") == ProfileMigrationState::kDeleting,
+           "late OnMigrationFinished cannot exit kDeleting");
+    gate.ResetProfile("P");
+    Expect(gate.state("P") == ProfileMigrationState::kUnchecked,
+           "ResetProfile unlocks recreated profile");
+    Expect(gate.OnStoreRead("P", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "recreated profile starts fresh migration");
+    const uint64_t tok2 = gate.current_migration_token("P");
+    Expect(tok2 > tok1 && !gate.IsMigrationTokenActive("P", tok1) &&
+               gate.IsMigrationTokenActive("P", tok2),
+           "monotonic token invalidates stale migration token across recreation");
+    // Stale completion using old token MUST NOT mark the new migration ready!
+    gate.OnMigrationFinished("P", true, tok1);
+    Expect(!gate.IsWritable("P") &&
+               gate.state("P") == ProfileMigrationState::kMigrating,
+           "stale token OnMigrationFinished cannot mark new migration ready");
+    gate.OnNoLegacyData("P", tok1);
+    Expect(!gate.IsWritable("P") &&
+               gate.state("P") == ProfileMigrationState::kMigrating,
+           "stale token OnNoLegacyData cannot mark new migration ready");
+    gate.OnMigrationFinished("P", true, tok2);
+    Expect(gate.IsWritable("P"),
+           "current token OnMigrationFinished transitions to kReady");
+
+    zan::TabPlacementHandoff handoff;
+    handoff.Stash("Profile 1", 73, "Work", "Drafts");
+    handoff.Stash("Profile 1", 81, "Work", "PinA");
+    handoff.Stash("Profile 1", 82, "Life", "PinB");
+    std::string sp, fl;
+    Expect(handoff.Take("Profile 1", 73, &sp, &fl) && sp == "Work" &&
+               fl == "Drafts",
+           "Take pops exact (Space, Folder) for tab 73");
+    Expect(!handoff.Take("Profile 1", 73, &sp, &fl),
+           "Take is one-shot per tab_id");
+    Expect(handoff.Take("Profile 1", 81, &sp, &fl) && sp == "Work" &&
+               fl == "PinA",
+           "distinct tab_id 81 keeps Work/PinA");
+    Expect(handoff.Take("Profile 1", 82, &sp, &fl) && sp == "Life" &&
+               fl == "PinB",
+           "distinct tab_id 82 keeps Life/PinB");
+    handoff.Stash("Profile 1", 90, "Work", "F");
+    handoff.ClearProfile("Profile 1");
+    Expect(handoff.size() == 0, "ClearProfile removes all entries for profile");
+  }
+
   std::cout << "PROFILE_GATE_TEST_OK (" << g_assertions
             << " assertions passed)\n";
   return 0;

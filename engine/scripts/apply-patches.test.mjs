@@ -16,10 +16,10 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/webui/BUILD.gn": '"//chrome/browser/ui/zan"\n',
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
-  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V2\n",
+  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V3\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// zan::TryHandleBrowserShortcut\n",
-  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V1\n",
+  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V3\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc": "// SetZanCompactMode\n",
@@ -527,6 +527,29 @@ source_set("multi_contents_view_impl") {
 `;
 
   const commonStubs = {
+    "chrome/browser/ui/views/frame/browser_view.cc": `// ZAN_WAVE5_PREHANDLE_KBD
+  // ZAN_WAVE9_MEMBER_LAYOUT_V2
+  registrar_.Add(
+      prefs::kFullscreenAllowed,
+      base::BindRepeating(&BrowserView::UpdateFullscreenAllowedFromPolicy,
+                          base::Unretained(this), CanFullscreen()));
+  UpdateFullscreenAllowedFromPolicy(CanFullscreen());
+
+bool BrowserView::CanResize() const {
+  return WidgetDelegate::CanResize() &&
+         GetWebApiWindowResizable().value_or(true);
+}
+
+bool BrowserView::CanFullscreen() const {
+  return WidgetDelegate::CanFullscreen() &&
+         GetWebApiWindowResizable().value_or(true);
+}
+
+bool BrowserView::CanMaximize() const {
+  return WidgetDelegate::CanMaximize() &&
+         GetWebApiWindowResizable().value_or(true);
+}
+`,
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
@@ -554,9 +577,21 @@ source_set("multi_contents_view_impl") {
         path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn"),
         "utf8"
       );
-      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V2"));
+      const browserView = fs.readFileSync(
+        path.join(dir, "chrome/browser/ui/views/frame/browser_view.cc"), "utf8"
+      );
+      for (const capability of ["CanResize", "CanFullscreen", "CanMaximize"]) {
+        const body = browserView.split(`bool BrowserView::${capability}() const {`)[1]?.split("}")[0];
+        assert.ok(body?.includes(`!zan::IsMemberBrowser(browser_) && WidgetDelegate::${capability}()`),
+          `generated BrowserView::${capability} must suppress attached-member controls`);
+        assert.ok(body.includes("GetWebApiWindowResizable().value_or(true)"));
+      }
+      assert.match(browserView, /base::Unretained\(this\),\s*WidgetDelegate::CanFullscreen\(\)\)\);/);
+      assert.ok(browserView.includes("UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());"));
+      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V3"));
       assert.ok(outVts.includes("browser_view->browser(), state_controller_, this"));
       assert.ok(outVts.includes("!zan::IsMemberBrowser(browser_view->browser())"));
+      assert.ok(outVts.includes("zan::RegisterMemberShellPromoter("));
       assert.ok(outVts.includes("resize_area_->SetVisible(false);"));
       assert.ok(outGn.includes("ZAN_FRAME_DEPS_V3"));
       assert.ok(outGn.includes("ZAN_FRAME_WIN_DEPS_V2"));

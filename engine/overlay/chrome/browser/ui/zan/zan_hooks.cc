@@ -45,6 +45,14 @@ std::set<const BrowserWindowInterface*>& MemberBrowsers() {
   return *set;
 }
 
+std::map<const BrowserWindowInterface*, base::OnceClosure>&
+MemberShellPromoters() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, base::OnceClosure>>
+      map;
+  return *map;
+}
+
 const Profile*& PendingMemberProfile() {
   static const Profile* profile = nullptr;
   return profile;
@@ -109,6 +117,7 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   ToolbarHiddenMap().erase(browser);
   DisabledShortcutsMap().erase(browser);
   MemberBrowsers().erase(browser);
+  MemberShellPromoters().erase(browser);
 }
 
 void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
@@ -201,6 +210,38 @@ bool IsMemberBrowser(const BrowserWindowInterface* browser) {
     return true;
   }
   return pending && browser->GetProfile() == pending;
+}
+
+void RegisterMemberShellPromoter(const BrowserWindowInterface* browser,
+                                 base::OnceClosure promoter) {
+  if (!browser || !promoter) {
+    return;
+  }
+  MemberShellPromoters()[browser] = std::move(promoter);
+}
+
+void UnregisterMemberShellPromoter(const BrowserWindowInterface* browser) {
+  if (browser) {
+    MemberShellPromoters().erase(browser);
+  }
+}
+
+bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return false;
+  }
+  auto& promoters = MemberShellPromoters();
+  auto it = promoters.find(browser);
+  if (it == promoters.end()) {
+    return false;
+  }
+  base::OnceClosure promoter = std::move(it->second);
+  promoters.erase(it);
+  if (!promoter) {
+    return false;
+  }
+  std::move(promoter).Run();
+  return true;
 }
 
 }  // namespace zan

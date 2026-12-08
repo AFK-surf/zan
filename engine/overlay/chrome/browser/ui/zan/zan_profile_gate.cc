@@ -1,5 +1,7 @@
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 
+#include <utility>
+
 namespace zan {
 
 ProfileMigrationGate::ProfileMigrationGate() = default;
@@ -13,15 +15,18 @@ StoreReadAction ProfileMigrationGate::OnStoreRead(
     return StoreReadAction::kNone;
   }
 
-  const bool global_ok =
-      (global_status == "ok" || global_status == "not_found");
   auto it = states_.find(profile_id);
   const ProfileMigrationState current =
       it != states_.end() ? it->second : ProfileMigrationState::kUnchecked;
 
+  if (current == ProfileMigrationState::kDeleting) {
+    return StoreReadAction::kNone;
+  }
+
+  const bool global_ok =
+      (global_status == "ok" || global_status == "not_found");
+
   if (!global_ok) {
-    // Block all Profile-scoped writes whenever global.json is unreadable/corrupt
-    // (even if profiles/<id>.json already exists) until global.json recovers.
     if (current != ProfileMigrationState::kMigrating) {
       states_[profile_id] = ProfileMigrationState::kFailedRetryable;
     }
@@ -34,43 +39,68 @@ StoreReadAction ProfileMigrationGate::OnStoreRead(
   }
 
   if (profile_status != "not_found") {
-    // Profile JSON is corrupt or unreadable: block mutations so we never
-    // overwrite a damaged file with an empty payload.
     states_[profile_id] = ProfileMigrationState::kFailedRetryable;
     return StoreReadAction::kNone;
   }
 
   if (current == ProfileMigrationState::kReady ||
       current == ProfileMigrationState::kMigrating) {
-    // Already verified fresh (e.g. after createSpace wrote global.json only)
-    // or migration is already in flight (e.g. WriteGlobal broadcast fired
-    // before WriteProfile completed).
     return StoreReadAction::kNone;
   }
 
-  // Either kUnchecked or kFailedRetryable with healthy global.json: start (or
-  // retry) the one-shot legacy LocalStorage check.
   states_[profile_id] = ProfileMigrationState::kMigrating;
+  migration_tokens_[profile_id] = next_migration_token_++;
   return StoreReadAction::kStartLegacyMigration;
 }
 
-void ProfileMigrationGate::OnNoLegacyData(const std::string& profile_id) {
+void ProfileMigrationGate::OnNoLegacyData(const std::string& profile_id,
+                                          uint64_t token) {
   if (profile_id.empty()) {
+    return;
+  }
+  if (token != 0 && !IsMigrationTokenActive(profile_id, token)) {
     return;
   }
   auto it = states_.find(profile_id);
   if (it != states_.end() && it->second == ProfileMigrationState::kMigrating) {
     it->second = ProfileMigrationState::kReady;
+    migration_tokens_.erase(profile_id);
   }
 }
 
 void ProfileMigrationGate::OnMigrationFinished(const std::string& profile_id,
-                                               bool success) {
+                                               bool success,
+                                               uint64_t token) {
   if (profile_id.empty()) {
+    return;
+  }
+  if (token != 0 && !IsMigrationTokenActive(profile_id, token)) {
+    return;
+  }
+  auto it = states_.find(profile_id);
+  if (it != states_.end() && it->second == ProfileMigrationState::kDeleting) {
+    migration_tokens_.erase(profile_id);
     return;
   }
   states_[profile_id] = success ? ProfileMigrationState::kReady
                                 : ProfileMigrationState::kFailedRetryable;
+  migration_tokens_.erase(profile_id);
+}
+
+void ProfileMigrationGate::MarkDeleting(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  states_[profile_id] = ProfileMigrationState::kDeleting;
+  migration_tokens_.erase(profile_id);
+}
+
+void ProfileMigrationGate::ResetProfile(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  states_.erase(profile_id);
+  migration_tokens_.erase(profile_id);
 }
 
 bool ProfileMigrationGate::IsWritable(const std::string& profile_id) const {
@@ -84,6 +114,87 @@ ProfileMigrationState ProfileMigrationGate::state(
   }
   auto it = states_.find(profile_id);
   return it != states_.end() ? it->second : ProfileMigrationState::kUnchecked;
+}
+
+uint64_t ProfileMigrationGate::current_migration_token(
+    const std::string& profile_id) const {
+  auto it = migration_tokens_.find(profile_id);
+  return it != migration_tokens_.end() ? it->second : 0;
+}
+
+bool ProfileMigrationGate::IsMigrationTokenActive(
+    const std::string& profile_id,
+    uint64_t token) const {
+  if (profile_id.empty() || token == 0) {
+    return false;
+  }
+  if (state(profile_id) != ProfileMigrationState::kMigrating) {
+    return false;
+  }
+  auto it = migration_tokens_.find(profile_id);
+  return it != migration_tokens_.end() && it->second == token;
+}
+
+ProfileMigrationGate& GlobalProfileMigrationGate() {
+  static ProfileMigrationGate* gate = new ProfileMigrationGate();
+  return *gate;
+}
+
+TabPlacementHandoff::TabPlacementHandoff() = default;
+TabPlacementHandoff::~TabPlacementHandoff() = default;
+
+void TabPlacementHandoff::Stash(const std::string& profile_id,
+                                int tab_id,
+                                std::string space_id,
+                                std::string folder_id) {
+  if (profile_id.empty() || tab_id <= 0) {
+    return;
+  }
+  entries_[{profile_id, tab_id}] =
+      Entry{std::move(space_id), std::move(folder_id)};
+}
+
+bool TabPlacementHandoff::Take(const std::string& profile_id,
+                               int tab_id,
+                               std::string* space_id_out,
+                               std::string* folder_id_out) {
+  if (profile_id.empty() || tab_id <= 0) {
+    return false;
+  }
+  auto it = entries_.find({profile_id, tab_id});
+  if (it == entries_.end()) {
+    return false;
+  }
+  if (space_id_out) {
+    *space_id_out = std::move(it->second.space_id);
+  }
+  if (folder_id_out) {
+    *folder_id_out = std::move(it->second.folder_id);
+  }
+  entries_.erase(it);
+  return true;
+}
+
+void TabPlacementHandoff::ClearProfile(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    if (it->first.first == profile_id) {
+      it = entries_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void TabPlacementHandoff::ClearAll() {
+  entries_.clear();
+}
+
+TabPlacementHandoff& GlobalTabPlacementHandoff() {
+  static TabPlacementHandoff* handoff = new TabPlacementHandoff();
+  return *handoff;
 }
 
 std::string RemapLegacySpaceId(const std::string& profile_id,
