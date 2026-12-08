@@ -53,7 +53,7 @@ jobs:
           else
             echo "updater=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/cmd/zan-launcher|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml)'; then
             echo "installer=true" >> "$GITHUB_OUTPUT"
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
@@ -307,6 +307,8 @@ jobs:
           "%PIONC%" build -o out\zan-setup-ui.exe installer/ui
           if errorlevel 1 exit /b 1
           dir out\zan-setup-ui.exe
+          "C:\Program Files\LLVM\bin\clang.exe" -std=c11 -O2 -Wall -Wextra -Werror installer/ui/src/pipe_bridge.c installer/ui/tests/pipe_bridge_win_test.c -o out\pipe_bridge_win_test.exe
+          if errorlevel 1 exit /b 1
 
       - name: Run Real Single-File SFX (Embedded D3D11 UI + Real ZanLauncher) E2E
         shell: pwsh
@@ -457,6 +459,133 @@ jobs:
           Start-Sleep -Seconds 2
           if (Test-Path (Join-Path $nsisDir "app-0.3.3")) { throw "Legacy app-0.3.3 remained after uninstall" }
           if (Test-Path (Join-Path $nsisDir "app-0.3.4")) { throw "Upgraded app-0.3.4 remained after uninstall" }
+
+          # 6. U09: Install path with spaces -> GUI Launch Zan must quote argv[0] (no stray URL args)
+          $spaceDir = Join-Path $work "Zan Space Install"
+          $env:MBUI_DRIVE_B64 = Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`nends`n"
+          $pSpace = Start-Process -FilePath $cand34 -ArgumentList "`"/D=$spaceDir`"" -Wait -PassThru
+          Remove-Item Env:MBUI_DRIVE_B64 -ErrorAction SilentlyContinue
+          if ($pSpace.ExitCode -ne 0) { throw "Space-dir interactive install+launch exited with $($pSpace.ExitCode)" }
+          $spaceMarker = Join-Path $spaceDir "app-0.3.4\chrome-launched.ok"
+          if (-not (Test-Path $spaceMarker)) { throw "Space-dir ZanLauncher.exe did not launch chrome.exe" }
+          $spaceArgs = Get-Content $spaceMarker -Raw
+          if ($spaceArgs -match "Space|ZanLauncher") { throw "Unquoted argv[0] leaked install path into chrome.exe args: $spaceArgs" }
+          $pSpaceUninst = Start-Process -FilePath (Join-Path $spaceDir "Uninstall.exe") -ArgumentList "--uninstall", "/S" -Wait -PassThru
+          if ($pSpaceUninst.ExitCode -ne 0) { throw "Space-dir uninstall failed with $($pSpaceUninst.ExitCode)" }
+          Write-Host "GUI_SPACE_DIR_LAUNCH_QUOTING_PASS"
+
+          # 7. U09: Broken engine (immediate crash -> exit 126, missing chrome.exe -> exit 127)
+          # GUI Launch Zan MUST stay open with "Could not launch Zan" + "exit code 126" AND write a
+          # per-run MBUI_SHOT_DIR marker PNG before Close (proving early window close cannot pass).
+          $crashSrc = Join-Path $work "chrome_crash.go"
+          "package main`nimport `"os`"`nfunc main() { os.Exit(42) }`n" | Set-Content -Path $crashSrc -Encoding UTF8
+          $chromeCrash = Join-Path $work "chrome_crash.exe"
+          go build -o $chromeCrash $crashSrc
+          $stageBroken = Join-Path $work "stage-broken"
+          New-Item -ItemType Directory -Force -Path $stageBroken | Out-Null
+          Copy-Item $chromeCrash (Join-Path $stageBroken "chrome.exe")
+          Copy-Item $realLauncher (Join-Path $stageBroken "ZanLauncher.exe")
+          Set-Content -Path (Join-Path $stageBroken "zan-version.json") -Value '{"version":"0.3.4"}' -Encoding UTF8
+          $sfxBroken = Join-Path $work "Zan-Setup-0.3.4-broken.exe"
+          node scripts/release/package-win-sfx.mjs --src $stageBroken --version 0.3.4 --ui $uiExe --out $sfxBroken
+          $brokenDir = Join-Path $work "ZanBrokenEngine"
+          $brokenShotDir = Join-Path $work "u09-broken-shots"
+          New-Item -ItemType Directory -Force -Path $brokenShotDir | Out-Null
+          $shotNonce = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+          $shotName = "u09-broken-err-$shotNonce"
+          $env:MBUI_SHOT_DIR = $brokenShotDir
+          $env:MBUI_DRIVE_B64 = Encode-Drive "timeout 30000`nuntil Install Zan`ntap Install Zan`ntimeout 60000`nuntil Zan is installed and ready`ntap Launch Zan`ntimeout 15000`nuntil Could not launch Zan`nuntil exit code 126`nshot $shotName`ntap Close`nends`n"
+          $pBroken = Start-Process -FilePath $sfxBroken -ArgumentList "/D=$brokenDir" -Wait -PassThru
+          Remove-Item Env:MBUI_DRIVE_B64 -ErrorAction SilentlyContinue
+          Remove-Item Env:MBUI_SHOT_DIR -ErrorAction SilentlyContinue
+          if ($pBroken.ExitCode -ne 0) { throw "Broken-engine U09 GUI test exited with $($pBroken.ExitCode)" }
+          $shotFile = Join-Path $brokenShotDir "$shotName.png"
+          if (-not (Test-Path $shotFile) -or (Get-Item $shotFile).Length -lt 1000) {
+            throw "U09 broken-engine GUI failed to render error screen marker $shotFile (possible premature window close)"
+          }
+          # Direct launcher check: immediate crash -> 126; missing chrome.exe -> 127
+          $pCrashLaunch = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          if ($pCrashLaunch.ExitCode -ne 126) { throw "Expected ZanLauncher exit 126 on immediate chrome crash, got $($pCrashLaunch.ExitCode)" }
+          Remove-Item (Join-Path $brokenDir "app-0.3.4\chrome.exe") -Force
+          $pMissLaunch = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          if ($pMissLaunch.ExitCode -ne 127) { throw "Expected ZanLauncher exit 127 on missing chrome.exe, got $($pMissLaunch.ExitCode)" }
+
+          # 8. P1-2: Strict current launch MUST NOT fall back to older app-0.3.3 when app-0.3.4\chrome.exe is missing,
+          # while normal daily launch retains fallback resilience to app-0.3.3.
+          New-Item -ItemType Directory -Force -Path (Join-Path $brokenDir "app-0.3.3") | Out-Null
+          Copy-Item $chromeProbe (Join-Path $brokenDir "app-0.3.3\chrome.exe")
+          $env:ZAN_LAUNCHER_STRICT_CURRENT = "1"
+          $pStrict = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          Remove-Item Env:ZAN_LAUNCHER_STRICT_CURRENT -ErrorAction SilentlyContinue
+          if ($pStrict.ExitCode -ne 127) { throw "Strict launcher wrongly fell back to app-0.3.3 (exit=$($pStrict.ExitCode))" }
+          if (Test-Path (Join-Path $brokenDir "app-0.3.3\chrome-launched.ok")) { throw "Strict launcher launched old app-0.3.3!" }
+          $pDaily = Start-Process -FilePath (Join-Path $brokenDir "ZanLauncher.exe") -WorkingDirectory $brokenDir -Wait -PassThru
+          if ($pDaily.ExitCode -ne 0) { throw "Daily launcher fallback to app-0.3.3 failed (exit=$($pDaily.ExitCode))" }
+          if (-not (Test-Path (Join-Path $brokenDir "app-0.3.3\chrome-launched.ok"))) { throw "Daily launcher did not run app-0.3.3 fallback" }
+
+          $pBrokenUninst = Start-Process -FilePath (Join-Path $brokenDir "Uninstall.exe") -ArgumentList "--uninstall", "/S" -Wait -PassThru
+          if ($pBrokenUninst.ExitCode -ne 0) { throw "Broken-engine uninstall failed with $($pBrokenUninst.ExitCode)" }
+
+          # 9. Native Windows pipe_bridge.c launch exit-code & in-flight timeout-retry matrix
+          $pbWork = Join-Path $work "pb-matrix"
+          New-Item -ItemType Directory -Force -Path $pbWork | Out-Null
+          $cnt1 = Join-Path $pbWork "cnt1.txt"
+          $cnt2 = Join-Path $pbWork "cnt2.txt"
+          function Build-PbHelper($name, $code) {
+            $src = Join-Path $pbWork "$name.go"
+            $bin = Join-Path $pbWork "$name.exe"
+            $code | Set-Content -Path $src -Encoding UTF8
+            go build -o $bin $src
+            return $bin
+          }
+          $hOk = Build-PbHelper "h_ok" "package main`nfunc main() {}"
+          $h126 = Build-PbHelper "h_126" "package main`nimport `"os`"`nfunc main() { os.Exit(126) }"
+          $h127 = Build-PbHelper "h_127" "package main`nimport `"os`"`nfunc main() { os.Exit(127) }"
+          $hNt = Build-PbHelper "h_nt" "package main`nimport `"syscall`"`nfunc main() { syscall.NewLazyDLL(`"kernel32.dll`").NewProc(`"ExitProcess`").Call(0xC0000135) }"
+          $hSlowOk = Build-PbHelper "h_slow_ok" @'
+          package main
+          import ("os"; "time")
+          func main() {
+            f, _ := os.OpenFile(os.Getenv("ZAN_PB_CNT1"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+            if f != nil { _, _ = f.WriteString("1\n"); _ = f.Close() }
+            time.Sleep(600 * time.Millisecond)
+          }
+          '@
+          $hSlowFail = Build-PbHelper "h_slow_fail" @'
+          package main
+          import ("os"; "time")
+          func main() {
+            f, _ := os.OpenFile(os.Getenv("ZAN_PB_CNT2"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+            if f != nil { _, _ = f.WriteString("1\n"); _ = f.Close() }
+            time.Sleep(500 * time.Millisecond)
+            os.Exit(126)
+          }
+          '@
+          $hEnv = Build-PbHelper "h_env" @'
+          package main
+          import ("os"; "strings")
+          func main() {
+            if os.Getenv("ZAN_LAUNCHER_STRICT_CURRENT") != "1" { os.Exit(9) }
+            strictIdx, underIdx := -1, -1
+            for i, kv := range os.Environ() {
+              upper := strings.ToUpper(kv)
+              if strings.HasPrefix(upper, "ZAN_LAUNCHER_STRICT_CURRENT=") { strictIdx = i }
+              if strings.HasPrefix(upper, "_ZAN_UNDERSCORE_PROBE=") { underIdx = i }
+            }
+            if strictIdx < 0 || underIdx < 0 || strictIdx > underIdx { os.Exit(10) }
+          }
+          '@
+          $strictDir = Join-Path $pbWork "strict-inst"
+          New-Item -ItemType Directory -Force -Path $strictDir | Out-Null
+          Copy-Item $hEnv (Join-Path $strictDir "ZanLauncher.exe")
+          $env:ZAN_PB_CNT1 = $cnt1
+          $env:ZAN_PB_CNT2 = $cnt2
+          & "out\pipe_bridge_win_test.exe" $hOk $h126 $h127 $hNt $hSlowOk $hSlowFail $hEnv $pbWork $strictDir $cnt1 $cnt2
+          $pbRc = $LASTEXITCODE
+          Remove-Item Env:ZAN_PB_CNT1 -ErrorAction SilentlyContinue
+          Remove-Item Env:ZAN_PB_CNT2 -ErrorAction SilentlyContinue
+          if ($pbRc -ne 0) { throw "pipe_bridge_win_test.exe failed with exit $pbRc" }
+          Write-Host "U09_BROKEN_ENGINE_LAUNCH_ERROR_PASS"
           Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
 
   native-ui:

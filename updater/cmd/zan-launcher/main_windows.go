@@ -7,11 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 
-	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/platform"
 	"github.com/AFK-surf/zan/updater/internal/state"
 )
@@ -28,7 +26,11 @@ func main() {
 	}
 	instDir := filepath.Dir(exe)
 
-	appDir, activeDirName := resolveActiveAppDir(instDir)
+	strictCurrent := os.Getenv("ZAN_LAUNCHER_STRICT_CURRENT") == "1"
+	appDir, activeDirName, err := resolveActiveAppDir(instDir, strictCurrent)
+	if err != nil {
+		os.Exit(exitCodeEngineSpawnFailed)
+	}
 
 	chromeExe := filepath.Join(appDir, "chrome.exe")
 	bundledShell := filepath.Join(appDir, "zan-shell")
@@ -77,9 +79,17 @@ func main() {
 		CmdLine: fullCmdLine,
 	}
 	if err := cmd.Start(); err != nil {
-		os.Exit(127)
+		os.Exit(exitCodeEngineSpawnFailed)
 	}
 	chromePID := cmd.Process.Pid
+
+	// Observe chrome.exe briefly so immediate loader/startup failures (e.g.
+	// missing chrome.dll) propagate a non-zero exit code to Zan Setup instead
+	// of claiming launch succeeded and spawning background updater work.
+	outcome, _, _ := probeEarlyExit(cmd, defaultEarlyCrashWindow)
+	if outcome == LaunchEarlyCrash {
+		os.Exit(exitCodeEngineEarlyCrash)
+	}
 
 	if _, err := os.Stat(updaterExe); err == nil {
 		if usedLayerA && incremented {
@@ -100,47 +110,6 @@ func main() {
 			"--min-interval", "4h",
 		)
 	}
-}
-
-func resolveActiveAppDir(instDir string) (string, string) {
-	var ptr platform.WindowsCurrentPointer
-	if err := state.ReadJSON(filepath.Join(instDir, "current.json"), &ptr); err == nil && ptr.AppDir != "" {
-		cand := filepath.Join(instDir, ptr.AppDir)
-		if _, err := os.Stat(filepath.Join(cand, "chrome.exe")); err == nil {
-			return cand, ptr.AppDir
-		}
-	}
-
-	// Fallback: pick highest semver app-<ver>\ containing chrome.exe.
-	if entries, err := os.ReadDir(instDir); err == nil {
-		type verDir struct {
-			name string
-			ver  string
-		}
-		var dirs []verDir
-		for _, de := range entries {
-			if !de.IsDir() || !strings.HasPrefix(de.Name(), "app-") {
-				continue
-			}
-			ver := strings.TrimPrefix(de.Name(), "app-")
-			if _, err := manifest.ParseSemver(ver); err != nil {
-				continue
-			}
-			if _, err := os.Stat(filepath.Join(instDir, de.Name(), "chrome.exe")); err == nil {
-				dirs = append(dirs, verDir{name: de.Name(), ver: ver})
-			}
-		}
-		if len(dirs) > 0 {
-			sort.Slice(dirs, func(i, j int) bool {
-				c, _ := manifest.CompareSemver(dirs[i].ver, dirs[j].ver)
-				return c > 0
-			})
-			return filepath.Join(instDir, dirs[0].name), dirs[0].name
-		}
-	}
-
-	// Portable flat layout fallback.
-	return instDir, ""
 }
 
 func defaultWinUserDataDir() string {

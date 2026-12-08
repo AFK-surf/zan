@@ -18,6 +18,31 @@ extern "C" fn c_zan_pipe_finish(handle : Int64) -> Int = "zan_pipe_finish"
 
 extern "C" fn c_zan_launch_installed(dir : Ptr, dir_len : Int) -> Int = "zan_launch_installed"
 
+extern "C" fn c_zan_launch_reset_pending() -> Unit = "zan_launch_reset_pending"
+
+/// Releases any tracked in-flight launcher handle on installer shutdown
+/// (called only after worker thread has exited).
+pub fn reset_pending_launch() -> Unit {
+  c_zan_launch_reset_pending()
+}
+
+/// Formats a user-facing diagnostic message for a non-zero `zan_launch_installed` status.
+pub fn format_launch_error(dir : String, status : Int) -> String {
+  if status == -1 {
+    "Could not start ZanLauncher.exe in \{dir}. Please open Zan from the Start Menu or reinstall."
+  } else if status == -2 {
+    "Timed out waiting for Zan to start from \{dir}. Click Try Again to keep waiting without starting a duplicate window."
+  } else if status == -4 {
+    "Zan exited unexpectedly while starting in \{dir}. Click Try Again or reinstall."
+  } else if status == 127 {
+    "Zan browser engine could not be started in \{dir} (exit code 127). Please reinstall."
+  } else if status == 126 {
+    "Zan browser engine exited immediately during startup in \{dir} (exit code 126). Please reinstall."
+  } else {
+    "Zan Launcher failed in \{dir} (status \{status}). Click Try Again or open Zan from the Start Menu."
+  }
+}
+
 /// Streams live progress lines from `engine_exe --install-pipe` on the background worker thread.
 /// Strict terminal-state rule:
 ///   - `Completed` is emitted ONLY when BOTH a valid `DONE\t<dir>` line arrived AND process exited 0.
@@ -112,6 +137,9 @@ pub fn handle_cmd_native(
 ) -> Unit {
   match cmd {
     InstallerCmd::StartInstall(dir, create_desktop, set_default_browser) => {
+      // Drop any tracked launcher handle from a prior install attempt so a
+      // reinstall to the same directory never reuses a stale pre-reinstall result.
+      c_zan_launch_reset_pending()
       if engine_exe == "" {
         emit(InstallerEv::Failed("Installer engine path is not configured. Please launch Zan Setup directly."))
       } else {
@@ -120,11 +148,11 @@ pub fn handle_cmd_native(
     }
     InstallerCmd::LaunchZan(dir) => {
       let db = dir.to_bytes()
-      let ok = c_zan_launch_installed(bytes_data_ptr(db), db.length())
-      if ok != 0 {
+      let status = c_zan_launch_installed(bytes_data_ptr(db), db.length())
+      if status == 0 {
         emit(InstallerEv::LaunchSucceeded)
       } else {
-        emit(InstallerEv::LaunchFailed("Could not launch Zan from \{dir}. Please open Zan from the Start Menu."))
+        emit(InstallerEv::LaunchFailed(format_launch_error(dir, status)))
       }
     }
     InstallerCmd::CancelInstall => c_zan_pipe_cancel()

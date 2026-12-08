@@ -9,10 +9,21 @@
 
 #define ZAN_MAX_CMDLINE_CHARS 32767
 #define ZAN_PIPE_TIMEOUT_MS 600000
+#define ZAN_LAUNCH_TIMEOUT_MS 15000
+#define ZAN_LAUNCH_OK 0
+#define ZAN_LAUNCH_ERR_SPAWN -1
+#define ZAN_LAUNCH_ERR_TIMEOUT -2
+#define ZAN_LAUNCH_ERR_WAIT -3
+#define ZAN_LAUNCH_ERR_CRASH -4
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+
+static int has_embedded_nul(const char* s, int len) {
+  if (!s || len <= 0) return 0;
+  return memchr(s, '\0', (size_t)len) != NULL;
+}
 
 typedef struct ZanPipeProc {
   HANDLE h_read;
@@ -350,36 +361,228 @@ int32_t zan_pipe_finish(int64_t handle) {
   return (int32_t)code;
 }
 
-int32_t zan_launch_installed(const char* dir_utf8, int dir_len) {
-  wchar_t* w_dir = utf8_to_wide_n(dir_utf8, dir_len);
-  if (!w_dir || !w_dir[0]) {
-    free(w_dir);
-    return 0;
+static HANDLE g_pending_launch_proc = NULL;
+static wchar_t* g_pending_launch_exe = NULL;
+
+static void clear_pending_launch(void) {
+  if (g_pending_launch_proc) {
+    CloseHandle(g_pending_launch_proc);
+    g_pending_launch_proc = NULL;
   }
-  size_t dlen = wcslen(w_dir);
-  const wchar_t* suffix = L"\\ZanLauncher.exe";
-  size_t slen = wcslen(suffix);
-  wchar_t* exe = (wchar_t*)malloc((dlen + slen + 1) * sizeof(wchar_t));
-  if (!exe) {
-    free(w_dir);
-    return 0;
+  free(g_pending_launch_exe);
+  g_pending_launch_exe = NULL;
+}
+
+void zan_launch_reset_pending(void) {
+  clear_pending_launch();
+}
+
+static size_t env_entry_name_len(const wchar_t* entry) {
+  // Windows per-drive hidden variables begin with '=' (e.g. "=C:=C:\\"); start
+  // searching for the name/value separator after index 0.
+  for (size_t i = 1; entry[i] != L'\0'; ++i) {
+    if (entry[i] == L'=') return i;
   }
-  memcpy(exe, w_dir, dlen * sizeof(wchar_t));
-  memcpy(exe + dlen, suffix, (slen + 1) * sizeof(wchar_t));
+  return wcslen(entry);
+}
+
+static int cmp_env_name_ci(const wchar_t* a, size_t a_len, const wchar_t* b, size_t b_len) {
+  // Match Win32 environment block uppercase ordinal sorting ('Z' < '_'),
+  // NOT CRT _wcsnicmp lowercase sorting ('_' < 'z').
+  int ord = CompareStringOrdinal(a, (int)a_len, b, (int)b_len, TRUE);
+  if (ord == CSTR_LESS_THAN) return -1;
+  if (ord == CSTR_GREATER_THAN) return 1;
+  return 0;
+}
+
+static wchar_t* build_env_with_strict_current(void) {
+  wchar_t* base = GetEnvironmentStringsW();
+  if (!base) return NULL;
+  const wchar_t* key = L"ZAN_LAUNCHER_STRICT_CURRENT";
+  const size_t key_len = wcslen(key);
+  const wchar_t* inject = L"ZAN_LAUNCHER_STRICT_CURRENT=1";
+  const size_t inject_len = wcslen(inject);
+
+  size_t total = inject_len + 1 + 1;
+  for (const wchar_t* p = base; *p; p += wcslen(p) + 1) {
+    size_t n = wcslen(p);
+    size_t name_len = env_entry_name_len(p);
+    if (cmp_env_name_ci(p, name_len, key, key_len) == 0) continue;
+    total += n + 1;
+  }
+  wchar_t* out = (wchar_t*)malloc(total * sizeof(wchar_t));
+  if (!out) {
+    FreeEnvironmentStringsW(base);
+    return NULL;
+  }
+  size_t pos = 0;
+  int inserted = 0;
+  for (const wchar_t* p = base; *p; p += wcslen(p) + 1) {
+    size_t n = wcslen(p);
+    size_t name_len = env_entry_name_len(p);
+    int cmp = cmp_env_name_ci(p, name_len, key, key_len);
+    if (cmp == 0) continue;
+    if (!inserted && cmp > 0) {
+      memcpy(out + pos, inject, (inject_len + 1) * sizeof(wchar_t));
+      pos += inject_len + 1;
+      inserted = 1;
+    }
+    memcpy(out + pos, p, (n + 1) * sizeof(wchar_t));
+    pos += n + 1;
+  }
+  if (!inserted) {
+    memcpy(out + pos, inject, (inject_len + 1) * sizeof(wchar_t));
+    pos += inject_len + 1;
+  }
+  out[pos] = L'\0';
+  FreeEnvironmentStringsW(base);
+  return out;
+}
+
+static int32_t wait_and_decode_win_proc(HANDLE h_proc, DWORD timeout_ms, int* still_running) {
+  *still_running = 0;
+  DWORD wait_res = WaitForSingleObject(h_proc, timeout_ms);
+  if (wait_res == WAIT_OBJECT_0) {
+    DWORD code = 1;
+    if (!GetExitCodeProcess(h_proc, &code)) return ZAN_LAUNCH_ERR_WAIT;
+    if (code == 0) return ZAN_LAUNCH_OK;
+    if (code > 0x7FFFFFFFu) return ZAN_LAUNCH_ERR_CRASH;
+    return (int32_t)code;
+  }
+  if (wait_res == WAIT_TIMEOUT) {
+    *still_running = 1;
+    return ZAN_LAUNCH_ERR_TIMEOUT;
+  }
+  return ZAN_LAUNCH_ERR_WAIT;
+}
+
+int32_t zan_launch_exe_wait(const char* exe_utf8, int exe_len,
+                            const char* dir_utf8, int dir_len,
+                            int32_t timeout_ms, int strict_current) {
+  if (!exe_utf8 || exe_len <= 0 || dir_len < 0 || timeout_ms < 0) {
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+  if (has_embedded_nul(exe_utf8, exe_len)) return ZAN_LAUNCH_ERR_SPAWN;
+  if (dir_len > 0 && (!dir_utf8 || has_embedded_nul(dir_utf8, dir_len))) {
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+
+  wchar_t* w_exe = utf8_to_wide_n(exe_utf8, exe_len);
+  wchar_t* w_dir = (dir_utf8 && dir_len > 0) ? utf8_to_wide_n(dir_utf8, dir_len) : NULL;
+  if (!w_exe || !w_exe[0] || (dir_utf8 && dir_len > 0 && !w_dir)) {
+    free(w_exe);
+    free(w_dir);
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+
+  // If a previous launch of this same executable timed out, deliver its final
+  // exit status (whether 0 or an error like 126/127) if it already completed,
+  // or continue awaiting it if still running — never spawn a duplicate launcher.
+  if (g_pending_launch_proc) {
+    if (g_pending_launch_exe && _wcsicmp(g_pending_launch_exe, w_exe) == 0) {
+      int still_running = 0;
+      int32_t poll_rc = wait_and_decode_win_proc(g_pending_launch_proc, 0, &still_running);
+      if (!still_running) {
+        clear_pending_launch();
+        free(w_exe);
+        free(w_dir);
+        return poll_rc;
+      }
+      int32_t wait_rc = wait_and_decode_win_proc(
+          g_pending_launch_proc, (DWORD)timeout_ms, &still_running);
+      if (!still_running) clear_pending_launch();
+      free(w_exe);
+      free(w_dir);
+      return wait_rc;
+    }
+    clear_pending_launch();
+  }
+
+  // Always pass a properly quoted writable lpCommandLine so argv[0] preserves
+  // spaces in install paths and ZanLauncher's SplitWindowsCommandLine never
+  // splits the path into a stray URL argument.
+  size_t need = measure_quoted_w(w_exe) + 1;
+  if (need > ZAN_MAX_CMDLINE_CHARS) {
+    free(w_exe);
+    free(w_dir);
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+  wchar_t* cmdline = (wchar_t*)calloc(need, sizeof(wchar_t));
+  if (!cmdline) {
+    free(w_exe);
+    free(w_dir);
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+  size_t pos = 0;
+  if (!append_quoted_w(cmdline, need, &pos, w_exe)) {
+    free(cmdline);
+    free(w_exe);
+    free(w_dir);
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+
+  wchar_t* env_block = strict_current ? build_env_with_strict_current() : NULL;
+  if (strict_current && !env_block) {
+    free(cmdline);
+    free(w_exe);
+    free(w_dir);
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
 
   STARTUPINFOW si;
   PROCESS_INFORMATION pi;
   memset(&si, 0, sizeof(si));
   memset(&pi, 0, sizeof(pi));
   si.cb = sizeof(si);
-  BOOL ok = CreateProcessW(exe, NULL, NULL, NULL, FALSE, 0, NULL, w_dir, &si, &pi);
-  if (ok) {
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-  }
-  free(exe);
+  DWORD flags = env_block ? CREATE_UNICODE_ENVIRONMENT : 0;
+  BOOL ok = CreateProcessW(
+      w_exe, cmdline, NULL, NULL, FALSE, flags, env_block,
+      (w_dir && w_dir[0]) ? w_dir : NULL, &si, &pi);
+  free(env_block);
+  free(cmdline);
   free(w_dir);
-  return ok ? 1 : 0;
+  if (!ok) {
+    free(w_exe);
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+  CloseHandle(pi.hThread);
+
+  int still_running = 0;
+  int32_t result = wait_and_decode_win_proc(pi.hProcess, (DWORD)timeout_ms, &still_running);
+  if (still_running) {
+    // Do NOT terminate the launcher on timeout (it may still be cleaning up an
+    // old version on slow storage); track its handle so Try Again awaits it
+    // instead of spawning a second launcher.
+    g_pending_launch_proc = pi.hProcess;
+    g_pending_launch_exe = w_exe;
+  } else {
+    CloseHandle(pi.hProcess);
+    free(w_exe);
+  }
+  return result;
+}
+
+int32_t zan_launch_installed(const char* dir_utf8, int dir_len) {
+  if (!dir_utf8 || dir_len <= 0 || has_embedded_nul(dir_utf8, dir_len)) {
+    return ZAN_LAUNCH_ERR_SPAWN;
+  }
+  int trimmed = dir_len;
+  while (trimmed > 1 && (dir_utf8[trimmed - 1] == '\\' || dir_utf8[trimmed - 1] == '/')) {
+    if (trimmed == 3 && dir_utf8[1] == ':') break;
+    trimmed--;
+  }
+  const char* suffix = (trimmed > 0 && (dir_utf8[trimmed - 1] == '\\' || dir_utf8[trimmed - 1] == '/'))
+                           ? "ZanLauncher.exe"
+                           : "\\ZanLauncher.exe";
+  size_t slen = strlen(suffix);
+  size_t total = (size_t)trimmed + slen;
+  char* exe = (char*)malloc(total + 1);
+  if (!exe) return ZAN_LAUNCH_ERR_SPAWN;
+  memcpy(exe, dir_utf8, (size_t)trimmed);
+  memcpy(exe + trimmed, suffix, slen + 1);
+  int32_t rc = zan_launch_exe_wait(exe, (int)total, dir_utf8, trimmed, ZAN_LAUNCH_TIMEOUT_MS, 1);
+  free(exe);
+  return rc;
 }
 
 #else
@@ -585,9 +788,13 @@ int32_t zan_pipe_finish(int64_t handle) {
   return 1;
 }
 
+// Zan Setup is Windows-only; POSIX builds exist for cross-platform UI/pipe unit
+// tests and never launch ZanLauncher.exe.
+void zan_launch_reset_pending(void) {}
+
 int32_t zan_launch_installed(const char* dir_utf8, int dir_len) {
   (void)dir_utf8;
   (void)dir_len;
-  return 0;
+  return ZAN_LAUNCH_ERR_SPAWN;
 }
 #endif
