@@ -211,6 +211,8 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
 
   // When query is empty, show core actions first (index 0 = New Tab, 1 = Reload),
   // followed by open tabs so Command Palette feels instant and deterministic.
+  let exact_action_ids : Array[String] = []
+  let mut has_sub_action = false
   if ql == "" {
     let mut ai = 0
     while ai < 3 && ai < actions.length() && out.length() < max_cb_items {
@@ -229,13 +231,41 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
       })
       ai = ai + 1
     }
+  } else {
+    // B03: Exact-match system actions (e.g. typing "Settings" with 4+ tabs whose
+    // titles contain "Settings") ALWAYS rank before matching open tabs so system
+    // commands are never crowded out of the 5-row cap.
+    for act in actions {
+      let (aid, title, sc) = act
+      let tl = ov_ascii_lower(title)
+      if (tl == ql || aid == ql) && out.length() < max_cb_items - 1 {
+        exact_action_ids.push(aid)
+        out.push(proto::CommandBarItem::{
+          kind: proto::CommandKind::Action,
+          id: aid,
+          title,
+          subtitle: "",
+          badge: "",
+          shortcut: sc,
+          monogram: "",
+          accent: 0L,
+          is_tab: false,
+          is_space: false,
+        })
+      } else if ov_contains_ci(title, ql) || ov_contains_ci(aid, ql) {
+        has_sub_action = true
+      }
+    }
   }
 
-  // Open tabs matching query.
+  // Open tabs and Spaces share `non_action_limit` so when a non-exact action
+  // matches `ql` (and no exact action already matched), neither tabs nor matching
+  // Spaces can crowd out the action slot before the search fallback (B03).
   let mut tab_n = 0
-  let tab_cap = if ql == "" { 2 } else { 4 }
+  let non_action_limit = if ql == "" { max_cb_items } else if exact_action_ids.length() == 0 && has_sub_action { max_cb_items - 2 } else { max_cb_items - 1 }
+  let tab_cap = if ql == "" { 2 } else if exact_action_ids.length() == 0 && has_sub_action { 3 } else { 4 }
   for t in snap.tabs {
-    if tab_n >= tab_cap || out.length() >= max_cb_items {
+    if tab_n >= tab_cap || out.length() >= non_action_limit {
       break
     }
     let title = tab_display_title(t)
@@ -260,7 +290,7 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
   let eff_sp = zan_effective_space_id(snap)
   let mut sp_idx = 0
   for sp in snap.spaces {
-    if ql != "" && ov_contains_ci(sp.name, ql) && out.length() < max_cb_items - 1 {
+    if ql != "" && ov_contains_ci(sp.name, ql) && out.length() < non_action_limit {
       let (accent, _) = zan_space_preset_at(sp_idx)
       out.push(proto::CommandBarItem::{
         kind: proto::CommandKind::SwitchSpace,
@@ -278,14 +308,14 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
     sp_idx = sp_idx + 1
   }
 
-  // Matching actions (remaining when ql == "", or all matching when ql != "").
+  // Matching actions (remaining when ql == "", or non-exact matches when ql != "").
   let mut aj = if ql == "" { 3 } else { 0 }
   while aj < actions.length() {
     if out.length() >= (if q != "" { max_cb_items - 1 } else { max_cb_items }) {
       break
     }
     let (aid, title, sc) = actions[aj]
-    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(aid, ql) {
+    if !exact_action_ids.contains(aid) && (ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(aid, ql)) {
       out.push(proto::CommandBarItem::{
         kind: proto::CommandKind::Action,
         id: aid,

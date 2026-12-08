@@ -412,3 +412,18 @@ test("zan-launcher-mac.c skips legacy --zan-shell-dir when bundled zan-shell is 
     }
   }
 });
+
+test("R01 SSOT: installer/deps.env pins match ui/deps.env", () => {
+  const parsePins = (rel) => {
+    const out = {};
+    for (const line of fs.readFileSync(path.join(rootDir, rel), "utf8").split(/\r?\n/)) {
+      const m = line.match(/^(PION_REV|INVAR_REV)=(.+)$/);
+      if (m) out[m[1]] = m[2].trim();
+    }
+    return out;
+  };
+  const uiPins = parsePins("ui/deps.env");
+  const instPins = parsePins("installer/deps.env");
+  assert.ok(uiPins.PION_REV && uiPins.INVAR_REV, "ui/deps.env must define PION_REV and INVAR_REV");
+  assert.deepEqual(instPins, uiPins, "installer/deps.env must stay in lockstep with ui/deps.env");
+});

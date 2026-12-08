@@ -17,6 +17,15 @@ if grep -rn --include='*.pion' "<lg::TextField\|<lg::Button" "$ROOT/ui/packages/
 fi
 bash "$ROOT/ui/scripts/check-pr-budget.sh"
 
+# 1a. Verify installer/deps.env stays in strict lockstep with ui/deps.env (R01 SSOT).
+UI_PINS="$(grep -E '^(PION_REV|INVAR_REV)=' "$ROOT/ui/deps.env" | sort)"
+INST_PINS="$(grep -E '^(PION_REV|INVAR_REV)=' "$ROOT/installer/deps.env" | sort)"
+if [ "$UI_PINS" != "$INST_PINS" ]; then
+  echo "ERROR: installer/deps.env drifted from ui/deps.env (R01 SSOT violation):" >&2
+  diff -u <(printf '%s\n' "$UI_PINS") <(printf '%s\n' "$INST_PINS") >&2 || true
+  exit 1
+fi
+
 # 1b. Run pure C++20 offline state machine unit tests (-Wall -Wextra -Werror).
 # Fail loudly if no C++20 compiler is available (never silently skip a gate).
 CXX_BIN="${CXX:-clang++}"
