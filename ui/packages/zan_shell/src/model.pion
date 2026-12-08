@@ -14,10 +14,43 @@ pub struct TabItem {
   pub id : Int
   pub title : String
   pub url : String
+  pub space_id : String
+  pub folder_id : String
   pub pinned : Bool
+  pub in_split : Bool
   pub loading : Bool
   pub audible : Bool
   pub muted : Bool
+}
+
+#derive(Eq)
+pub struct ProfileItem {
+  pub id : String
+  pub name : String
+  pub active : Bool
+}
+
+#derive(Eq)
+pub struct FolderChildItem {
+  pub id : String
+  pub title : String
+  pub url : String
+}
+
+#derive(Eq)
+pub struct FolderItem {
+  pub id : String
+  pub name : String
+  pub space_id : String
+  pub collapsed : Bool
+  pub items : Array[FolderChildItem]
+}
+
+#derive(Eq)
+pub struct ArchivedTabItem {
+  pub id : String
+  pub title : String
+  pub url : String
 }
 
 #derive(Eq)
@@ -63,12 +96,18 @@ pub struct SidebarSnapshot {
   pub can_go_back : Bool
   pub can_go_forward : Bool
   pub top_toolbar_visible : Bool
+  pub sidebar_expand_on_hover : Bool
+  pub split_active : Bool
   pub sidebar_width : Int
   pub top_inset : Int
   pub leading_inset : Int
   pub overlay : OverlayState
+  pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
   pub favorites : Array[FavoriteItem]
+  pub folders : Array[FolderItem]
+  pub archived_total_count : Int
+  pub archived_tabs : Array[ArchivedTabItem]
   pub tabs : Array[TabItem]
 }
 
@@ -82,12 +121,18 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     can_go_back: false,
     can_go_forward: false,
     top_toolbar_visible: false,
+    sidebar_expand_on_hover: false,
+    split_active: false,
     sidebar_width: 240,
     top_inset: 0,
     leading_inset: 0,
     overlay: OverlayState::closed(),
+    profiles: [],
     spaces: [],
     favorites: [],
+    folders: [],
+    archived_total_count: 0,
+    archived_tabs: [],
     tabs: [],
   }
 }
@@ -97,7 +142,10 @@ pub fn TabItem::empty(id : Int) -> TabItem {
     id,
     title: "",
     url: "",
+    space_id: "",
+    folder_id: "",
     pinned: false,
+    in_split: false,
     loading: false,
     audible: false,
     muted: false,
@@ -177,6 +225,98 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         }
         _ => ()
       }
+      let profiles : Array[ProfileItem] = []
+      match root.get("profiles") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(pm) => {
+                let pid = json_str(pm, "id", "")
+                let pname = json_str(pm, "name", "")
+                if pid != "" {
+                  profiles.push(ProfileItem::{
+                    id: pid,
+                    name: if pname != "" { pname } else { pid },
+                    active: json_bool(pm, "active", false),
+                  })
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let folders : Array[FolderItem] = []
+      match root.get("folders") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(fm) => {
+                let fid = json_str(fm, "id", "")
+                let fname = json_str(fm, "name", "")
+                if fid != "" {
+                  let children : Array[FolderChildItem] = []
+                  match fm.get("items") {
+                    Some(codec::Json::Array(citems)) => {
+                      for citem in citems {
+                        match citem {
+                          codec::Json::Object(cm) => {
+                            let curl = json_str(cm, "url", "")
+                            if curl != "" {
+                              let cid = json_str(cm, "id", "")
+                              let ctitle = json_str(cm, "title", "")
+                              children.push(FolderChildItem::{
+                                id: if cid != "" { cid } else { curl },
+                                title: if ctitle != "" { ctitle } else { curl },
+                                url: curl,
+                              })
+                            }
+                          }
+                          _ => ()
+                        }
+                      }
+                    }
+                    _ => ()
+                  }
+                  folders.push(FolderItem::{
+                    id: fid,
+                    name: if fname != "" { fname } else { fid },
+                    space_id: json_str(fm, "spaceId", ""),
+                    collapsed: json_bool(fm, "collapsed", false),
+                    items: children,
+                  })
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let archived_tabs : Array[ArchivedTabItem] = []
+      match root.get("archivedTabs") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(am) => {
+                let aid = json_str(am, "id", "")
+                let aurl = json_str(am, "url", "")
+                if aid != "" && aurl != "" {
+                  let atitle = json_str(am, "title", "")
+                  archived_tabs.push(ArchivedTabItem::{
+                    id: aid,
+                    title: if atitle != "" { atitle } else { aurl },
+                    url: aurl,
+                  })
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
       let tabs : Array[TabItem] = []
       match root.get("tabs") {
         Some(codec::Json::Array(items)) => {
@@ -187,7 +327,10 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
                   id: json_int(tm, "id", -1),
                   title: json_str(tm, "title", ""),
                   url: json_str(tm, "url", ""),
+                  space_id: json_str(tm, "spaceId", ""),
+                  folder_id: json_str(tm, "folderId", ""),
                   pinned: json_bool(tm, "pinned", false),
+                  in_split: json_bool(tm, "inSplit", false),
                   loading: json_bool(tm, "loading", false),
                   audible: json_bool(tm, "audible", false),
                   muted: json_bool(tm, "muted", false),
@@ -219,12 +362,18 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         can_go_back: json_bool(root, "canGoBack", false),
         can_go_forward: json_bool(root, "canGoForward", false),
         top_toolbar_visible: json_bool(root, "topToolbarVisible", false),
+        sidebar_expand_on_hover: json_bool(root, "sidebarExpandOnHover", false),
+        split_active: json_bool(root, "splitActive", false),
         sidebar_width: json_int(root, "sidebarWidth", 240),
         top_inset: json_int(root, "topInset", 0),
         leading_inset: json_int(root, "leadingInset", 0),
         overlay,
+        profiles,
         spaces,
         favorites,
+        folders,
+        archived_total_count: json_int(root, "archivedTotalCount", archived_tabs.length()),
+        archived_tabs,
         tabs,
       }
     }
@@ -288,6 +437,30 @@ pub fn json_obj_space_switch(profile_id : String, space_id : String) -> String {
   codec::Json::object(m).stringify()
 }
 
+/// Encodes `{"id": <int>, "<k>": true|false}` for `setTabPinned` / `setTabMuted`.
+pub fn json_obj_int_bool(id : Int, key : String, v : Bool) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::number(id.to_double()))
+  m.set(key, if v { codec::Json::True } else { codec::Json::False })
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"id": "<str>", "<k>": true|false}` for `toggleFolderCollapsed`.
+pub fn json_obj_str_bool(id : String, key : String, v : Bool) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::string(id))
+  m.set(key, if v { codec::Json::True } else { codec::Json::False })
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"<k1>": "<v1>", "<k2>": "<v2>"}` for `addFavorite` / `createSpace`.
+pub fn json_obj_str2(k1 : String, v1 : String, k2 : String, v2 : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set(k1, codec::Json::string(v1))
+  m.set(k2, codec::Json::string(v2))
+  codec::Json::object(m).stringify()
+}
+
 /// Per-surface fine-grained reactive sidebar state (one instance per Chromium window).
 pub struct SidebarStore {
   pub surface_id : Int
@@ -298,6 +471,13 @@ pub struct SidebarStore {
   pub can_go_back : signals::Signal[Bool]
   pub can_go_forward : signals::Signal[Bool]
   pub top_toolbar_visible : signals::Signal[Bool]
+  pub sidebar_expand_on_hover : signals::Signal[Bool]
+  pub split_active : signals::Signal[Bool]
+  pub archive_drawer_open : signals::Signal[Bool]
+  pub archive_page : signals::Signal[Int]
+  pub archived_total_count : signals::Signal[Int]
+  pub new_folder_open : signals::Signal[Bool]
+  pub status_notice : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_intent : signals::Signal[String]
@@ -306,15 +486,27 @@ pub struct SidebarStore {
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
+  pub new_profile_field : ui::Field
+  pub new_space_field : ui::Field
+  pub new_folder_field : ui::Field
+  pub pending_invokes : Map[Int64, (String, String)]
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
   pub unpinned_ids : signals::Signal[Array[Int]]
+  pub profile_ids : signals::Signal[Array[String]]
   pub space_ids : signals::Signal[Array[String]]
   pub favorite_ids : signals::Signal[Array[String]]
+  pub folder_ids : signals::Signal[Array[String]]
+  pub archived_ids : signals::Signal[Array[String]]
+  pub visible_archived_ids : signals::Signal[Array[String]]
   pub tabs_by_id : signals::Ref[Map[Int, TabItem]]
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
+  pub profile_signals : Map[String, signals::Signal[ProfileItem]]
   pub space_signals : Map[String, signals::Signal[SpaceItem]]
   pub favorite_signals : Map[String, signals::Signal[FavoriteItem]]
+  pub folder_signals : Map[String, signals::Signal[FolderItem]]
+  pub folder_tab_signals : Map[String, signals::Signal[Array[Int]]]
+  pub archived_signals : Map[String, signals::Signal[ArchivedTabItem]]
   pub drafts_by_target : Map[String, String]
   pub current_target_key : signals::Ref[String]
   pub top_inset : signals::Signal[Int]
@@ -339,6 +531,13 @@ pub fn SidebarStore::new(
     can_go_back: signals::signal(false),
     can_go_forward: signals::signal(false),
     top_toolbar_visible: signals::signal(false),
+    sidebar_expand_on_hover: signals::signal(false),
+    split_active: signals::signal(false),
+    archive_drawer_open: signals::signal(false),
+    archive_page: signals::signal(0),
+    archived_total_count: signals::signal(0),
+    new_folder_open: signals::signal(false),
+    status_notice: signals::signal(""),
     sidebar_width: signals::signal(240),
     overlay_open: signals::signal(false),
     overlay_intent: signals::signal("command"),
@@ -347,15 +546,27 @@ pub fn SidebarStore::new(
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
+    new_profile_field: ui::Field::new(),
+    new_space_field: ui::Field::new(),
+    new_folder_field: ui::Field::new(),
+    pending_invokes: Map::new(),
     tab_count: signals::signal(0),
     pinned_ids: signals::signal([]),
     unpinned_ids: signals::signal([]),
+    profile_ids: signals::signal([]),
     space_ids: signals::signal([]),
     favorite_ids: signals::signal([]),
+    folder_ids: signals::signal([]),
+    archived_ids: signals::signal([]),
+    visible_archived_ids: signals::signal([]),
     tabs_by_id: signals::ref_new(Map::new()),
     tab_signals: Map::new(),
+    profile_signals: Map::new(),
     space_signals: Map::new(),
     favorite_signals: Map::new(),
+    folder_signals: Map::new(),
+    folder_tab_signals: Map::new(),
+    archived_signals: Map::new(),
     drafts_by_target: Map::new(),
     current_target_key: signals::ref_new(""),
     top_inset: signals::signal(0),
@@ -408,6 +619,144 @@ pub fn SidebarStore::favorite_signal(self : SidebarStore, fid : String) -> signa
   }
 }
 
+pub fn SidebarStore::profile_signal(self : SidebarStore, pid : String) -> signals::Signal[ProfileItem] {
+  match self.profile_signals.get(pid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(ProfileItem::{ id: pid, name: pid, active: false })
+      self.profile_signals[pid] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::folder_signal(self : SidebarStore, fid : String) -> signals::Signal[FolderItem] {
+  match self.folder_signals.get(fid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(FolderItem::{ id: fid, name: "Folder", space_id: "", collapsed: false, items: [] })
+      self.folder_signals[fid] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> signals::Signal[Array[Int]] {
+  match self.folder_tab_signals.get(fid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal([])
+      self.folder_tab_signals[fid] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
+  self.pending_invokes[req_id] = (method, self.active_profile_id.get())
+}
+
+fn format_invoke_error(method : String, raw_payload : String) -> String {
+  let code = match codec::parse_json(raw_payload) {
+    Ok(codec::Json::String(s)) => s
+    _ => raw_payload
+  }
+  if code == "favorites_full" {
+    "Favorites limit reached (max 8)"
+  } else if code == "profile_creation_disallowed" {
+    "Profile creation disabled by policy"
+  } else if code == "tab_close_cancelled" {
+    "Tab close cancelled"
+  } else if code == "archive_write_failed" {
+    "Archive save failed (tab restored)"
+  } else if code == "invalid_url" {
+    "Open a web page first"
+  } else if code == "cannot_delete_last_space" {
+    "Cannot delete the last space"
+  } else if code == "profile_not_ready" {
+    "Profile store still loading, try again"
+  } else if code != "" && code != "null" {
+    "\{method} failed: \{code}"
+  } else {
+    "\{method} failed"
+  }
+}
+
+pub fn SidebarStore::handle_invoke_reply(
+  self : SidebarStore,
+  req_id : Int64,
+  ok : Bool,
+  payload_json : String,
+) -> Unit {
+  // Ignore stale/untracked replies AND late replies initiated under a previous
+  // Profile so they can never clear or pollute the current Profile's forms.
+  let (method, origin_profile) = match self.pending_invokes.get(req_id) {
+    Some(pair) => {
+      self.pending_invokes.remove(req_id)
+      pair
+    }
+    None => return
+  }
+  if origin_profile != "" && origin_profile != self.active_profile_id.get() {
+    return
+  }
+  if ok {
+    self.status_notice.set("")
+    if method == "createProfile" {
+      self.new_profile_field.set("")
+    } else if method == "createSpace" {
+      self.new_space_field.set("")
+    } else if method == "createFolder" {
+      self.new_folder_field.set("")
+      self.new_folder_open.set(false)
+    } else if (method == "archiveTab" || method == "addFavorite") && self.overlay_open.get() {
+      (self.invoke)("overlayClose", "{}")
+    }
+  } else {
+    self.status_notice.set(format_invoke_error(method, payload_json))
+  }
+}
+
+pub fn SidebarStore::sync_visible_archived(self : SidebarStore, all_ids : Array[String], page : Int) -> Unit {
+  let page_size = 20
+  let total = all_ids.length()
+  let max_page = if total <= 0 { 0 } else { (total - 1) / page_size }
+  let clamped = if page < 0 { 0 } else if page > max_page { max_page } else { page }
+  if clamped != self.archive_page.get() {
+    self.archive_page.set(clamped)
+  }
+  let start = clamped * page_size
+  let end = if start + page_size < total { start + page_size } else { total }
+  let out : Array[String] = []
+  let mut i = start
+  while i < end {
+    out.push(all_ids[i])
+    i = i + 1
+  }
+  self.visible_archived_ids.set(out)
+}
+
+pub fn SidebarStore::show_more_archived(self : SidebarStore) -> Unit {
+  let next_page = self.archive_page.get() + 1
+  self.sync_visible_archived(self.archived_ids.get(), next_page)
+}
+
+pub fn SidebarStore::show_prev_archived(self : SidebarStore) -> Unit {
+  let prev_page = self.archive_page.get() - 1
+  self.sync_visible_archived(self.archived_ids.get(), prev_page)
+}
+
+pub fn SidebarStore::archived_signal(self : SidebarStore, aid : String) -> signals::Signal[ArchivedTabItem] {
+  match self.archived_signals.get(aid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(ArchivedTabItem::{ id: aid, title: "Tab", url: "" })
+      self.archived_signals[aid] = sig
+      sig
+    }
+  }
+}
+
 pub fn default_overlay_selected_index(intent : String, ov_scope : String) -> Int {
   if ov_scope != "tabs" && (intent == "navigate" || intent == "newTab") {
     -1
@@ -417,20 +766,93 @@ pub fn default_overlay_selected_index(intent : String, ov_scope : String) -> Int
 }
 
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  // Resolve effective active Space for the current Profile (matching Sidebar.tsx scoping).
+  let mut eff_space_id = snap.active_space_id
+  if eff_space_id == "" {
+    for sp in snap.spaces {
+      if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+        eff_space_id = sp.id
+        break
+      }
+    }
+  }
+
+  // Only treat Spaces owned by the active Profile as valid scoping targets so
+  // an item referencing another Profile's (or deleted) Space never disappears.
+  let valid_spaces : Map[String, Bool] = Map::new()
+  for sp in snap.spaces {
+    if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+      valid_spaces[sp.id] = true
+    }
+  }
+
+  let next_folders : Array[String] = []
+  let seen_folders : Map[String, Bool] = Map::new()
+  let tabs_by_folder : Map[String, Array[Int]] = Map::new()
+  for fl in snap.folders {
+    if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
+      continue
+    }
+    next_folders.push(fl.id)
+    seen_folders[fl.id] = true
+    tabs_by_folder[fl.id] = []
+    match self.folder_signals.get(fl.id) {
+      Some(sig) => sig.set(fl)
+      None => {
+        self.folder_signals[fl.id] = signals::signal(fl)
+      }
+    }
+  }
+  let stale_folders : Array[String] = []
+  for fid in self.folder_signals.keys() {
+    if !seen_folders.contains(fid) {
+      stale_folders.push(fid)
+    }
+  }
+  for fid in stale_folders {
+    self.folder_signals.remove(fid)
+    self.folder_tab_signals.remove(fid)
+  }
+
   let index : Map[Int, TabItem] = Map::new()
   let next_pinned : Array[Int] = []
   let next_unpinned : Array[Int] = []
   for t in snap.tabs {
     index[t.id] = t
-    if t.pinned {
-      next_pinned.push(t.id)
-    } else {
-      next_unpinned.push(t.id)
-    }
     match self.tab_signals.get(t.id) {
       Some(sig) => sig.set(t)
       None => {
         self.tab_signals[t.id] = signals::signal(t)
+      }
+    }
+    let in_active_space =
+      eff_space_id == "" ||
+      t.space_id == "" ||
+      !valid_spaces.contains(t.space_id) ||
+      t.space_id == eff_space_id
+    if !in_active_space {
+      continue
+    }
+    if t.folder_id != "" && seen_folders.contains(t.folder_id) {
+      match tabs_by_folder.get(t.folder_id) {
+        Some(arr) => arr.push(t.id)
+        None => ()
+      }
+    } else if t.pinned {
+      next_pinned.push(t.id)
+    } else {
+      next_unpinned.push(t.id)
+    }
+  }
+  for fid in next_folders {
+    let members = match tabs_by_folder.get(fid) {
+      Some(arr) => arr
+      None => []
+    }
+    match self.folder_tab_signals.get(fid) {
+      Some(sig) => sig.set(members)
+      None => {
+        self.folder_tab_signals[fid] = signals::signal(members)
       }
     }
   }
@@ -495,6 +917,63 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.favorite_signals.remove(fid)
   }
 
+  let next_profiles : Array[String] = []
+  let seen_profiles : Map[String, Bool] = Map::new()
+  for pr in snap.profiles {
+    next_profiles.push(pr.id)
+    seen_profiles[pr.id] = true
+    match self.profile_signals.get(pr.id) {
+      Some(sig) => sig.set(pr)
+      None => {
+        self.profile_signals[pr.id] = signals::signal(pr)
+      }
+    }
+  }
+  let stale_profiles : Array[String] = []
+  for pid in self.profile_signals.keys() {
+    if !seen_profiles.contains(pid) {
+      stale_profiles.push(pid)
+    }
+  }
+  for pid in stale_profiles {
+    self.profile_signals.remove(pid)
+  }
+
+  let next_archived : Array[String] = []
+  let seen_archived : Map[String, Bool] = Map::new()
+  for ar in snap.archived_tabs {
+    next_archived.push(ar.id)
+    seen_archived[ar.id] = true
+    match self.archived_signals.get(ar.id) {
+      Some(sig) => sig.set(ar)
+      None => {
+        self.archived_signals[ar.id] = signals::signal(ar)
+      }
+    }
+  }
+  let stale_archived : Array[String] = []
+  for aid in self.archived_signals.keys() {
+    if !seen_archived.contains(aid) {
+      stale_archived.push(aid)
+    }
+  }
+  for aid in stale_archived {
+    self.archived_signals.remove(aid)
+  }
+
+  let prev_profile = self.active_profile_id.get()
+  if prev_profile != "" && prev_profile != snap.active_profile_id {
+    self.archive_drawer_open.set(false)
+    self.archive_page.set(0)
+    self.new_folder_open.set(false)
+    self.new_folder_field.set("")
+    self.status_notice.set("")
+  }
+  if next_archived.length() == 0 && self.archive_drawer_open.get() {
+    self.archive_drawer_open.set(false)
+    self.archive_page.set(0)
+  }
+
   self.snapshot.set(snap)
   self.active_tab_id.set(snap.active_tab_id)
   self.active_profile_id.set(snap.active_profile_id)
@@ -502,6 +981,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   self.can_go_back.set(snap.can_go_back)
   self.can_go_forward.set(snap.can_go_forward)
   self.top_toolbar_visible.set(snap.top_toolbar_visible)
+  self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
+  self.split_active.set(snap.split_active)
   if snap.sidebar_width >= 160 {
     self.sidebar_width.set(snap.sidebar_width)
   }
@@ -514,6 +995,9 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
     self.overlay_query_field.set(snap.overlay.initial_query)
+    self.new_profile_field.set("")
+    self.new_space_field.set("")
+    self.status_notice.set("")
     if snap.overlay.intent != "settings" {
       self.overlay_query_field.focus()
       if snap.overlay.initial_query != "" {
@@ -521,10 +1005,13 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
       }
     }
   } else if snap.overlay.open && snap.active_profile_id != self.overlay_profile_id.v {
-    // Active Profile changed while the overlay stayed open: clear the previous
-    // Profile's unsubmitted draft so it can NEVER be submitted into Profile B.
+    // Active Profile changed while the overlay stayed open: clear ALL previous
+    // Profile's unsubmitted drafts so they can NEVER submit into Profile B.
     self.overlay_profile_id.v = snap.active_profile_id
     self.overlay_query_field.set("")
+    self.new_profile_field.set("")
+    self.new_space_field.set("")
+    self.status_notice.set("")
     self.overlay_selected_index.set(
       default_overlay_selected_index(self.overlay_intent.get(), self.overlay_scope.get()),
     )
@@ -533,12 +1020,19 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
+    self.new_profile_field.set("")
+    self.new_space_field.set("")
   }
   self.tab_count.set(snap.tabs.length())
   self.pinned_ids.set(next_pinned)
   self.unpinned_ids.set(next_unpinned)
+  self.profile_ids.set(next_profiles)
   self.space_ids.set(next_spaces)
   self.favorite_ids.set(next_favs)
+  self.folder_ids.set(next_folders)
+  self.archived_total_count.set(snap.archived_total_count)
+  self.archived_ids.set(next_archived)
+  self.sync_visible_archived(next_archived, self.archive_page.get())
 
   if snap.top_inset > 0 {
     self.top_inset.set(snap.top_inset)

@@ -342,3 +342,336 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
   let (_, r10y, _, r10h) = row10.rect
   debug_assert(r10y >= 0.0 && r10y + r10h <= 320.0, "row 10 scrolled into 400x320 viewport")
 }
+
+test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer restore, split commands, and Settings profiles/hover" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(
+    4,
+    fn(m, p) { calls.push("\{m}:\{p}") },
+    fn(_, _, _, _) { () },
+  )
+  let snap_json =
+    "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":102,\"activeUrl\":\"https://docs.example.com\",\"canGoBack\":true,\"canGoForward\":false,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":false,\"splitActive\":true,\"sidebarWidth\":240,\"topInset\":38,\"leadingInset\":76,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"collapsed\":false,\"items\":[{\"id\":\"fi-1\",\"title\":\"Paper PDF\",\"url\":\"https://paper.example.com\"}]}],\"archivedTabs\":[{\"id\":\"ar-1\",\"title\":\"Old Spec\",\"url\":\"https://old-spec.example.com\"}],\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true,\"inSplit\":false,\"loading\":false,\"audible\":false,\"muted\":false},{\"id\":102,\"title\":\"Example Docs\",\"url\":\"https://docs.example.com\",\"pinned\":false,\"inSplit\":true,\"loading\":false,\"audible\":true,\"muted\":false}]}"
+  store.apply_snapshot(parse_snapshot_json(snap_json))
+
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-sidebar-3a-light")
+
+  // Star active tab & remove favorite
+  t.tap_text("★")
+  debug_assert(calls.contains("addFavorite:{}"), "star invokes addFavorite")
+  t.tap_text("−")
+  debug_assert(calls.contains("removeFavorite:{\"id\":\"fav-1\"}"), "minus invokes removeFavorite")
+
+  // Folder toggle & folder item open
+  t.tap_text("Paper PDF")
+  debug_assert(calls.contains("createTab:{\"url\":\"https://paper.example.com\"}"), "folder item opens tab")
+  t.tap_text("Research")
+  debug_assert(
+    calls.contains("toggleFolderCollapsed:{\"id\":\"fld-1\",\"collapsed\":true}"),
+    "folder header toggles collapsed",
+  )
+
+  // Mute audible tab inline
+  t.tap_text("🔊")
+  debug_assert(calls.contains("setTabMuted:{\"id\":102,\"muted\":true}"), "inline mute invokes setTabMuted")
+
+  // Open Archive Drawer and restore archived tab
+  t.tap_text("Archive (1)")
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-sidebar-3a-archive-light")
+  t.tap_text("Old Spec")
+  debug_assert(calls.contains("restoreArchivedTab:{\"id\":\"ar-1\"}"), "archive row invokes restoreArchivedTab")
+
+  // Dark mode gate with Archive drawer open
+  t.set_dark(true)
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-sidebar-3a-dark")
+
+  // Switching Profile auto-closes archive drawer and evicts old Profile's folders/archived caches
+  let other_prof =
+    "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Profile 1\",\"activeSpaceId\":\"\",\"activeTabId\":201,\"activeUrl\":\"https://personal.example\",\"tabs\":[{\"id\":201,\"title\":\"Personal\",\"url\":\"https://personal.example\"}]}"
+  store.apply_snapshot(parse_snapshot_json(other_prof))
+  debug_assert(!store.archive_drawer_open.get(), "profile switch auto-closes archive drawer")
+  debug_assert(store.folder_signals.length() == 0, "stale folder signals evicted on profile switch")
+  debug_assert(store.archived_signals.length() == 0, "stale archived signals evicted on profile switch")
+
+  // Command Palette: Duplicate Tab, Swap Split Panes, Archive Current Tab; Settings: Hover + Profile Switch/Create
+  let ov_calls : Array[String] = []
+  let ov_store = SidebarStore::new(5, fn(m, p) { ov_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let ov_cmd_json =
+    "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"splitActive\":true,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[{\"id\":102,\"title\":\"Example Docs\",\"url\":\"https://docs.example.com\",\"inSplit\":true}]}"
+  ov_store.apply_snapshot(parse_snapshot_json(ov_cmd_json))
+  let tov = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, ov_store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  tov.draw()
+  ov_store.overlay_query_field.focus()
+  ov_store.overlay_query_field.set("Swap Split")
+  tov.draw()
+  tov.key(ui::key_enter)
+  debug_assert(ov_calls.contains("swapSplitPanes:{}"), "Command Palette Swap Split Panes executes")
+
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"win-3a\",\"activeProfileId\":\"Default\",\"activeTabId\":102,\"splitActive\":false,\"sidebarExpandOnHover\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":[]}",
+  ))
+  tov.draw()
+  lg::assert_apple_ui(tov, label="zan-settings-3a-light")
+  tov.tap_text("Off")
+  debug_assert(ov_calls.contains("setSidebarExpandOnHover:{\"enabled\":true}"), "Settings toggles Expand Sidebar on Hover")
+  tov.tap_text("Personal")
+  debug_assert(ov_calls.contains("showProfileInWindow:{\"id\":\"Profile 1\"}"), "Settings switches Profile")
+  ov_store.new_profile_field.set("QA Profile")
+  ov_store.track_invoke(1L, "createProfile")
+  tov.tap_text("Create")
+  debug_assert(ov_calls.contains("createProfile:{\"name\":\"QA Profile\"}"), "Settings creates Profile")
+  // Input stays preserved until host replies ok=true; error keeps input and sets visible status_notice!
+  debug_assert(ov_store.new_profile_field.text() == "QA Profile", "new_profile_field preserved until host reply")
+  ov_store.handle_invoke_reply(1L, false, "\"profile_creation_disallowed\"")
+  debug_assert(ov_store.new_profile_field.text() == "QA Profile", "new_profile_field preserved on error")
+  debug_assert(ov_store.status_notice.get() != "", "visible error notice shown on failure")
+  ov_store.track_invoke(2L, "createProfile")
+  ov_store.handle_invoke_reply(2L, true, "{\"id\":\"Profile 2\"}")
+  debug_assert(ov_store.new_profile_field.text() == "", "new_profile_field clears only after ok=true")
+  debug_assert(ov_store.status_notice.get() == "", "status_notice clears on success")
+  tov.set_dark(true)
+  tov.draw()
+  lg::assert_apple_ui(tov, label="zan-settings-3a-dark")
+}
+
+test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites footer, open-favorite activateTab, 200-archive pagination, and empty-state Folder/Space CRUD" {
+  // 1. Same-profile Work vs Home Spaces with collapsed Work folder + tabMetaByUrl folderId membership:
+  // Active=work, f-work collapsed -> strictly 0 Today tabs, 1 visible folder (f-work), 1 member tab inside f-work!
+  let calls : Array[String] = []
+  let store = SidebarStore::new(10, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let scoped_json =
+    "{\"windowId\":\"win-scope\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":1,\"activeUrl\":\"https://work.example\",\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f-work\",\"name\":\"Work Folder\",\"spaceId\":\"work\",\"collapsed\":true},{\"id\":\"f-home\",\"name\":\"Home Folder\",\"spaceId\":\"home\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Work Tab\",\"url\":\"https://work.example\",\"spaceId\":\"work\",\"folderId\":\"f-work\",\"pinned\":false},{\"id\":2,\"title\":\"Home Tab\",\"url\":\"https://home.example\",\"spaceId\":\"home\",\"folderId\":\"f-home\",\"pinned\":false}]}"
+  store.apply_snapshot(parse_snapshot_json(scoped_json))
+  debug_assert(store.unpinned_ids.get().length() == 0, "collapsed folder tab and other-space tab must NOT appear in Today")
+  debug_assert(store.pinned_ids.get().length() == 0, "0 pinned tabs")
+  debug_assert(store.folder_ids.get() == ["f-work"], "only active Space folder visible")
+  debug_assert(store.folder_tabs_signal("f-work").get() == [1], "f-work holds live member tab 1")
+
+  // 2. Short 240x480 sidebar with 8 Favorites: Settings button stays strictly inside viewport (y + h <= 480)!
+  let mut favs8 = "["
+  let mut fi = 1
+  while fi <= 8 {
+    if fi > 1 {
+      favs8 = "\{favs8},"
+    }
+    favs8 = "\{favs8}{\"id\":\"fav-\{fi}\",\"title\":\"Fav \{fi}\",\"url\":\"https://f\{fi}.example\"}"
+    fi = fi + 1
+  }
+  favs8 = "\{favs8}]"
+  let short_calls : Array[String] = []
+  let short_store = SidebarStore::new(11, fn(m, p) { short_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  short_store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"win-short\",\"activeProfileId\":\"Default\",\"activeTabId\":55,\"activeUrl\":\"https://f1.example\",\"favorites\":\{favs8},\"tabs\":[{\"id\":55,\"title\":\"Fav One Open\",\"url\":\"https://f1.example\"}]}",
+  ))
+  let t_short = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, short_store) },
+    w=240.0,
+    h=480.0,
+    theme=lg::ui_theme,
+  )
+  t_short.draw()
+  let settings_btn = t_short.get(view::Role::Button, label="Settings")
+  let (_, sy, _, sh) = settings_btn.rect
+  debug_assert(sy >= 0.0 && sy + sh <= 480.0, "Settings button must stay visible inside 240x480 with 8 favorites")
+
+  // 3. Clicking an already-open Favorite activates tab 55 (ZERO createTab)!
+  t_short.tap_text("Fav 1")
+  debug_assert(short_calls.contains("activateTab:{\"id\":55}"), "open favorite must activateTab(55)")
+  debug_assert(!short_calls.contains("createTab:{\"url\":\"https://f1.example\"}"), "open favorite must not duplicate via createTab")
+
+  // 4. Empty-state Create Folder & Delete Folder + Move Tab to Folder UI wiring!
+  let crud_calls : Array[String] = []
+  let crud_store = SidebarStore::new(12, fn(m, p) { crud_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  crud_store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"win-crud\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\",\"activeTabId\":7,\"activeUrl\":\"https://item.example\",\"tabs\":[{\"id\":7,\"title\":\"Item\",\"url\":\"https://item.example\"}]}",
+  ))
+  let t_crud = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, crud_store) },
+    w=240.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t_crud.draw()
+  t_crud.tap_text("📁+")
+  t_crud.draw()
+  crud_store.new_folder_field.set("Sprint")
+  t_crud.tap_text("Save")
+  debug_assert(crud_calls.contains("createFolder:{\"name\":\"Sprint\"}"), "empty-state UI invokes createFolder")
+
+  // Once folder exists, "+" moves active tab to folder and "−" deletes folder!
+  let tap_ax_btn = fn(tester : ui::Tester, lbl : String) -> Unit {
+    let n = tester.get(view::Role::Button, label=lbl)
+    let (bx, by, bw, bh) = n.rect
+    tester.tap(bx + bw * 0.5, by + bh * 0.5)
+  }
+  crud_store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"win-crud\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp1\",\"activeTabId\":7,\"activeUrl\":\"https://item.example\",\"folders\":[{\"id\":\"f-sp\",\"name\":\"Sprint\",\"spaceId\":\"sp1\",\"collapsed\":false}],\"tabs\":[{\"id\":7,\"title\":\"Item\",\"url\":\"https://item.example\",\"spaceId\":\"sp1\"}]}",
+  ))
+  t_crud.draw()
+  tap_ax_btn(t_crud, "Add Active Tab to Folder Sprint")
+  debug_assert(
+    crud_calls.contains("moveTabToFolder:{\"folderId\":\"f-sp\",\"spaceId\":\"sp1\"}"),
+    "folder + button invokes moveTabToFolder",
+  )
+  tap_ax_btn(t_crud, "Delete Folder Sprint")
+  debug_assert(crud_calls.contains("deleteFolder:{\"id\":\"f-sp\"}"), "folder − button invokes deleteFolder")
+
+  // 5. Empty-state Settings Create Space & Delete Space UI wiring!
+  let sp_calls : Array[String] = []
+  let sp_store = SidebarStore::new(13, fn(m, p) { sp_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  sp_store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"win-sp\",\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"spaces\":[],\"tabs\":[]}",
+  ))
+  let t_sp = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, sp_store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t_sp.draw()
+  sp_store.new_space_field.set("Design")
+  tap_ax_btn(t_sp, "Create Space")
+  debug_assert(
+    sp_calls.contains("createSpace:{\"name\":\"Design\",\"profileId\":\"Default\"}"),
+    "Settings creates Space even from empty state",
+  )
+  // Protect last Space (Delete button hidden when 1 Space; shown when >= 2 Spaces).
+  sp_store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"win-sp\",\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"spaces\":[{\"id\":\"sp-des\",\"name\":\"Design\",\"profileId\":\"Default\"},{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+  ))
+  t_sp.draw()
+  tap_ax_btn(t_sp, "Delete Space Design")
+  debug_assert(sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}"), "Settings deletes Space when >1 Space exists")
+
+  // 6. 200 archived items: true count=200, windowed 20/page (NEVER > 20 live rows), all 10 pages reachable + Apple UI audit!
+  let mut arch200 = "["
+  let mut ai = 1
+  while ai <= 200 {
+    if ai > 1 {
+      arch200 = "\{arch200},"
+    }
+    arch200 = "\{arch200}{\"id\":\"a-\{ai}\",\"title\":\"Archived \{ai}\",\"url\":\"https://a\{ai}.example\"}"
+    ai = ai + 1
+  }
+  arch200 = "\{arch200}]"
+  let arch_store = SidebarStore::new(14, fn(_, _) { () }, fn(_, _, _, _) { () })
+  arch_store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"win-arch\",\"activeProfileId\":\"Default\",\"archivedTotalCount\":200,\"archivedTabs\":\{arch200},\"tabs\":[]}",
+  ))
+  let t_arch = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, arch_store) },
+    w=240.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t_arch.draw()
+  t_arch.tap_text("Archive (200)")
+  t_arch.draw()
+  debug_assert(arch_store.archived_total_count.get() == 200, "archivedTotalCount preserves 200")
+  debug_assert(arch_store.visible_archived_ids.get().length() == 20, "archive page 1 shows 20")
+  let mut pg = 0
+  while pg < 9 {
+    arch_store.show_more_archived()
+    t_arch.draw()
+    debug_assert(arch_store.visible_archived_ids.get().length() == 20, "every archive page keeps strictly 20 live rows")
+    pg = pg + 1
+  }
+  debug_assert(arch_store.visible_archived_ids.get()[19] == "a-200", "page 10 reaches item 200")
+  lg::assert_apple_ui(t_arch, label="zan-archive-page10-light")
+  arch_store.show_prev_archived()
+  t_arch.draw()
+  debug_assert(arch_store.visible_archived_ids.get()[0] == "a-161", "show_prev_archived navigates back to page 9")
+}
+
+test "Stage 3A R3 probes: deleted Space tab reachability, Settings cross-Profile draft isolation, stale req_id reply guard, and duplicate-URL instance scoping" {
+  // 1. Deleted Space leaves orphaned tab reachable in active Space Today list.
+  let del_store = SidebarStore::new(20, fn(_, _) { () }, fn(_, _, _, _) { () })
+  del_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"spaces\":[{\"id\":\"home\",\"profileId\":\"Default\"}],\"activeTabId\":7,\"tabs\":[{\"id\":7,\"spaceId\":\"work\",\"url\":\"https://example.test/\"}]}",
+  ))
+  debug_assert(del_store.unpinned_ids.get() == [7], "orphaned tab from deleted Space stays visible in Today")
+
+  // 2. Duplicate-URL tabs placed by instance ID: only tab 1 in folder F, tab 2 in Today.
+  let dup_store = SidebarStore::new(21, fn(_, _) { () }, fn(_, _, _, _) { () })
+  dup_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"spaces\":[{\"id\":\"work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"F\",\"name\":\"Docs\",\"spaceId\":\"work\"}],\"tabs\":[{\"id\":1,\"url\":\"https://example.test/\",\"spaceId\":\"work\",\"folderId\":\"F\"},{\"id\":2,\"url\":\"https://example.test/\",\"spaceId\":\"work\"}]}",
+  ))
+  debug_assert(dup_store.folder_tabs_signal("F").get() == [1], "only tab instance 1 enters folder F")
+  debug_assert(dup_store.unpinned_ids.get() == [2], "duplicate-URL tab instance 2 remains in Today")
+
+  // 3. Cross-Profile switch at same overlay seq clears Settings drafts (new_space_field & new_profile_field).
+  let iso_store = SidebarStore::new(22, fn(_, _) { () }, fn(_, _, _, _) { () })
+  iso_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  iso_store.new_space_field.set("Profile A private space")
+  iso_store.new_profile_field.set("Profile A private profile")
+  iso_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Profile 1\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  debug_assert(iso_store.new_space_field.text() == "", "cross-Profile switch clears new_space_field")
+  debug_assert(iso_store.new_profile_field.text() == "", "cross-Profile switch clears new_profile_field")
+
+  // 4. Stale / untracked req_id reply from a recycled slot cannot touch a fresh store.
+  let fresh_store = SidebarStore::new(23, fn(_, _) { () }, fn(_, _, _, _) { () })
+  fresh_store.handle_invoke_reply(123L, false, "\"disk_write_failed\"")
+  debug_assert(fresh_store.status_notice.get() == "", "untracked req_id reply ignored cleanly")
+
+  // 5. Palette archiveTab/addFavorite waits for ok reply before closing, and shows notice on failure.
+  let pal_calls : Array[String] = []
+  let pal_store = SidebarStore::new(24, fn(m, p) { pal_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  pal_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"}}",
+  ))
+  pal_store.track_invoke(55L, "addFavorite")
+  pal_store.handle_invoke_reply(55L, false, "\"favorites_full\"")
+  debug_assert(pal_store.status_notice.get() == "Favorites limit reached (max 8)", "Palette surfaces addFavorite error")
+  debug_assert(!pal_calls.contains("overlayClose:{}"), "Palette stays open on failure so error is visible")
+  pal_store.track_invoke(56L, "addFavorite")
+  pal_store.handle_invoke_reply(56L, true, "true")
+  debug_assert(pal_calls.contains("overlayClose:{}"), "Palette closes after addFavorite succeeds")
+
+  // 6. Switching Profile clears folder draft AND prevents a late reply from A erasing B's draft!
+  let f_store = SidebarStore::new(25, fn(_, _) { () }, fn(_, _, _, _) { () })
+  f_store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\"}"))
+  f_store.new_folder_open.set(true)
+  f_store.new_folder_field.set("A-only")
+  f_store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Profile 1\"}"))
+  f_store.new_folder_open.set(true)
+  debug_assert(f_store.new_folder_field.text() == "", "Profile switch clears new_folder_field")
+
+  let late_store = SidebarStore::new(26, fn(_, _) { () }, fn(_, _, _, _) { () })
+  late_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  late_store.new_space_field.set("A")
+  late_store.track_invoke(10L, "createSpace")
+  late_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Profile 1\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  late_store.new_space_field.set("B")
+  late_store.handle_invoke_reply(10L, true, "true")
+  debug_assert(late_store.new_space_field.text() == "B", "late reply from Profile A cannot erase Profile B draft")
+
+  // 7. Folder/tab whose spaceId points to another Profile's Space remains visible in its owning Profile!
+  let cross_sp_store = SidebarStore::new(27, fn(_, _) { () }, fn(_, _, _, _) { () })
+  cross_sp_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"A-new\",\"spaces\":[{\"id\":\"B-only\",\"name\":\"B\",\"profileId\":\"Profile 1\"},{\"id\":\"A-new\",\"name\":\"New A\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"F\",\"name\":\"keep\",\"spaceId\":\"B-only\"}],\"tabs\":[{\"id\":7,\"url\":\"https://shared.test/\",\"spaceId\":\"B-only\",\"folderId\":\"F\"}]}",
+  ))
+  debug_assert(cross_sp_store.folder_ids.get().length() == 1, "cross-Profile spaceId folder stays reachable in owner Profile")
+  debug_assert(cross_sp_store.folder_tabs_signal("F").get() == [7], "tab inside cross-Profile spaceId folder stays reachable")
+}

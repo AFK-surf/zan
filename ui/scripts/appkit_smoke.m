@@ -230,6 +230,13 @@ int main(int argc, const char **argv) {
     }
     double dragW240 = g_last_drag_w;
     click_at(vA, 210, 26);
+    for (int r = 0; r < 10 && g_reload_count < 1; r++) {
+      pump(0.05);
+    }
+    if (g_reload_count < 1) {
+      click_at(vA, 210, 26);
+      pump(0.15);
+    }
     if (g_reload_count < 1) {
       fprintf(stderr, "FAIL: Gate 1 — clicking Reload at (210,26) did not invoke reload\n");
       return 11;

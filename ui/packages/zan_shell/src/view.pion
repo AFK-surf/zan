@@ -31,7 +31,11 @@ fn build_tab_row(
 ) -> Unit {
   let tab_sig = store.tab_signal(tab_id)
   let active = fn() -> Bool { store.active_tab_id.get() == tab_id }
-  let title_of = fn() -> String { tab_display_title(tab_sig.get()) }
+  let title_of = fn() -> String {
+    let t = tab_sig.get()
+    let base = tab_display_title(t)
+    if t.in_split { "\{base} · Split" } else { base }
+  }
   let dot_color = fn() -> Int64 {
     let s = lg::surface_in(root)
     let t = tab_sig.get()
@@ -82,13 +86,48 @@ fn build_tab_row(
         }
       />
     </ui::Row>
-    <lg::Button
-      flat
-      ghost
+    <ui::Row
+      height={26.0}
+      pad_x={5.0}
+      align={.Middle}
+      rigid
+      shown_by=>{
+        let t = tab_sig.get()
+        t.audible || t.muted
+      }
+      on_press=>{
+        let next_muted = !tab_sig.get().muted
+        (store.invoke)("setTabMuted", json_obj_int_bool(tab_id, "muted", next_muted))
+      }
+      ref_view={fn(v) {
+        attach_ax_button(
+          v,
+          fn() {
+            if tab_sig.get().muted {
+              "Unmute \{tab_display_title(tab_sig.get())}"
+            } else {
+              "Mute \{tab_display_title(tab_sig.get())}"
+            }
+          },
+        )
+      }}
+    >
+      <ui::Text
+        text_by=>{if tab_sig.get().muted { "🔇" } else { "🔊" }}
+        size={12.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink_secondary}
+      />
+    </ui::Row>
+    <ui::Row
       height={28.0}
       pad_x={8.0}
-      label_by=>{"Close \{title_of()}"}
+      align={.Middle}
+      rigid
       on_press=>{ (store.invoke)("closeTab", json_obj_int("id", tab_id)) }
+      ref_view={fn(v) {
+        attach_ax_button(v, fn() { "Close \{tab_display_title(tab_sig.get())}" })
+      }}
     >
       <ui::Text
         text="×"
@@ -96,7 +135,7 @@ fn build_tab_row(
         weight={500}
         color_by=>{lg::surface_in(root).ink_tertiary}
       />
-    </lg::Button>
+    </ui::Row>
   </ui::Row>
 }
 
@@ -224,36 +263,141 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }}
     />
 
-    // 4. Per-Profile Arc Favorites strip (scoped strictly to the active Profile)
+    // 4. Primary actions: + New Tab, Star Active Tab, + Folder, & Command Palette (Cmd+K)
+    <ui::Row gap={4.0} rigid>
+      <lg::Button
+        flat
+        height={32.0}
+        pad_x={8.0}
+        label="New Tab"
+        on_press=>{ (store.invoke)("createTab", "{}") }
+      >
+        <ui::Text text="+ New Tab" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
+      </lg::Button>
+      <ui::Row
+        height={32.0}
+        radius={8.0}
+        pad_x={6.0}
+        align={.Middle}
+        rigid
+        on_press=>{ (store.invoke)("addFavorite", "{}") }
+        ref_view={fn(v) { attach_ax_button(v, fn() { "Star Active Tab" }) }}
+      >
+        <ui::Text text="★" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
+      </ui::Row>
+      <ui::Row
+        height={32.0}
+        radius={8.0}
+        pad_x={6.0}
+        align={.Middle}
+        rigid
+        on_press=>{
+          let next_open = !store.new_folder_open.get()
+          store.new_folder_open.set(next_open)
+          if next_open {
+            store.new_folder_field.focus()
+          }
+        }
+        ref_view={fn(v) { attach_ax_button(v, fn() { "New Folder" }) }}
+      >
+        <ui::Text text="📁+" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
+      </ui::Row>
+      <ui::Row
+        height={32.0}
+        radius={8.0}
+        pad_x={6.0}
+        align={.Middle}
+        rigid
+        on_press=>{ (store.invoke)("openCommandOverlay", json_obj_overlay("command", "all")) }
+        ref_view={fn(v) { attach_ax_button(v, fn() { "Command Palette" }) }}
+      >
+        <ui::Text text="⌘K" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
+      </ui::Row>
+    </ui::Row>
+
+    // 4b. Inline New Folder creator (mounted lazily ONLY when open -> 0 theme subscribers when closed!)
     <ui::Col
-      gap={6.0}
       rigid
-      shown_by=>{store.favorite_ids.get().length() > 0}
-      children={fn(fav_col : view::View) -> Unit {
-        fav_col.each(
-          fn() -> Array[String] { store.favorite_ids.get() },
-          fn(fid : String) -> String { "fav-\{fid}" },
-          fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
-            let fid = fid_sig.get()
-            let fav_sig = store.favorite_signal(fid)
+      children={fn(nf_host : view::View) -> Unit {
+        nf_host.each(
+          fn() -> Array[String] {
+            if store.new_folder_open.get() { ["new"] } else { [] }
+          },
+          fn(k : String) -> String { "nf-\{k}" },
+          fn(slot : view::View, _ksig : signals::Signal[String]) -> Unit {
+            <ui::Row in={slot} height={64.0} align={.Middle} gap={6.0} rigid>
+              <ui::Col fill height={64.0}>
+                <lg::TextField
+                  field={store.new_folder_field}
+                  placeholder="Folder name..."
+                  label="New Folder Name"
+                  on_submit={fn(raw : String) -> Unit {
+                    let name = raw.trim()
+                    if name != "" {
+                      let sp = store.active_space_id.get()
+                      let payload = if sp != "" {
+                        json_obj_str2("name", name, "spaceId", sp)
+                      } else {
+                        json_obj_str("name", name)
+                      }
+                      (store.invoke)("createFolder", payload)
+                    }
+                  }}
+                />
+              </ui::Col>
+              <ui::Row
+                height={32.0}
+                radius={8.0}
+                pad_x={8.0}
+                align={.Middle}
+                rigid
+                bg_by=>{lg::surface_in(root).row_selected}
+                on_press=>{
+                  let name = store.new_folder_field.text().trim()
+                  if name != "" {
+                    let sp = store.active_space_id.get()
+                    let payload = if sp != "" {
+                      json_obj_str2("name", name, "spaceId", sp)
+                    } else {
+                      json_obj_str("name", name)
+                    }
+                    (store.invoke)("createFolder", payload)
+                  }
+                }
+                ref_view={fn(v) { attach_ax_button(v, fn() { "Create Folder" }) }}
+              >
+                <ui::Text text="Save" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
+              </ui::Row>
+            </ui::Row>
+          },
+        )
+      }}
+    />
+
+    // 4c. Inline error/status feedback banner (mounted lazily ONLY when non-empty)
+    <ui::Col
+      rigid
+      children={fn(sn_host : view::View) -> Unit {
+        sn_host.each(
+          fn() -> Array[String] {
+            if store.status_notice.get() != "" { ["notice"] } else { [] }
+          },
+          fn(k : String) -> String { "sn-\{k}" },
+          fn(slot : view::View, _ksig : signals::Signal[String]) -> Unit {
             <ui::Row
               in={slot}
               height={32.0}
               radius={8.0}
-              pad_x={10.0}
+              pad_x={8.0}
               align={.Middle}
               rigid
               bg_by=>{lg::surface_in(root).row_selected}
-              on_press=>{
-                let f = fav_sig.get()
-                if f.url != "" {
-                  (store.invoke)("createTab", json_obj_str("url", f.url))
-                }
-              }
+              on_press=>{ store.status_notice.set("") }
+              ref_view={fn(v) { attach_ax_button(v, fn() { "Dismiss Notice: \{store.status_notice.get()}" }) }}
             >
               <ui::Text
-                text_by=>{favorite_chip_title(fav_sig.get())}
-                size={12.0}
+                text_by=>{store.status_notice.get()}
+                size={11.0}
                 weight={500}
                 color_by=>{lg::surface_in(root).ink}
               />
@@ -263,33 +407,241 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }}
     />
 
-    // 5. Primary actions: + New Tab & Command Palette (Cmd+K)
-    <ui::Row gap={6.0} rigid>
-      <lg::Button
-        flat
-        height={32.0}
-        pad_x={10.0}
-        label="New Tab"
-        on_press=>{ (store.invoke)("createTab", "{}") }
-      >
-        <ui::Text text="+ New Tab" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
-      </lg::Button>
-      <lg::Button
-        flat
-        ghost
-        height={32.0}
-        pad_x={10.0}
-        label="Command Palette"
-        on_press=>{ (store.invoke)("openCommandOverlay", json_obj_overlay("command", "all")) }
-      >
-        <ui::Text text="⌘K" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
-      </lg::Button>
-    </ui::Row>
-
-    // 6. Keyed Pinned & Open Tabs list
+    // 5. Scrollable Favorites + Space-scoped Folders + Pinned & Today Tabs
+    // (Keeping Favorites inside the scroll area guarantees Footer/Settings remain
+    // reachable even in short 240x480 windows with 8 Favorites!)
     <ui::Col fill>
       <ui::Scroll>
-        <ui::Col gap={4.0}>
+        <ui::Col gap={6.0}>
+          <ui::Col
+            gap={4.0}
+            rigid
+            shown_by=>{store.favorite_ids.get().length() > 0}
+            children={fn(fav_col : view::View) -> Unit {
+              fav_col.each(
+                fn() -> Array[String] { store.favorite_ids.get() },
+                fn(fid : String) -> String { "fav-\{fid}" },
+                fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
+                  let fid = fid_sig.get()
+                  let fav_sig = store.favorite_signal(fid)
+                  <ui::Row
+                    in={slot}
+                    height={36.0}
+                    radius={8.0}
+                    pad_x={8.0}
+                    gap={4.0}
+                    align={.Middle}
+                    rigid
+                    bg_by=>{lg::surface_in(root).row_selected}
+                  >
+                    <ui::Row
+                      fill
+                      align={.Middle}
+                      on_press=>{
+                        let f = fav_sig.get()
+                        if f.url != "" {
+                          let mut existing_id = -1
+                          for t in store.snapshot.get().tabs {
+                            if t.url == f.url {
+                              existing_id = t.id
+                              break
+                            }
+                          }
+                          if existing_id >= 0 {
+                            (store.invoke)("activateTab", json_obj_int("id", existing_id))
+                          } else {
+                            (store.invoke)("createTab", json_obj_str("url", f.url))
+                          }
+                        }
+                      }
+                    >
+                      <ui::Text
+                        text_by=>{favorite_chip_title(fav_sig.get())}
+                        size={12.0}
+                        weight={500}
+                        color_by=>{lg::surface_in(root).ink}
+                      />
+                    </ui::Row>
+                    <ui::Row
+                      height={24.0}
+                      pad_x={6.0}
+                      align={.Middle}
+                      rigid
+                      on_press=>{
+                        (store.invoke)("removeFavorite", json_obj_str("id", fav_sig.get().id))
+                      }
+                      ref_view={fn(v) {
+                        attach_ax_button(
+                          v,
+                          fn() { "Remove Favorite \{favorite_chip_title(fav_sig.get())}" },
+                        )
+                      }}
+                    >
+                      <ui::Text text="−" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_tertiary} />
+                    </ui::Row>
+                  </ui::Row>
+                },
+              )
+            }}
+          />
+
+          <ui::Col
+            gap={4.0}
+            shown_by=>{store.folder_ids.get().length() > 0}
+            children={fn(folders_box : view::View) -> Unit {
+              folders_box.each(
+                fn() -> Array[String] { store.folder_ids.get() },
+                fn(fid : String) -> String { "fld-\{fid}" },
+                fn(slot : view::View, fid_sig : signals::Signal[String]) -> Unit {
+                  let fid = fid_sig.get()
+                  let fl_sig = store.folder_signal(fid)
+                  let fl_tabs_sig = store.folder_tabs_signal(fid)
+                  <ui::Col in={slot} gap={2.0} rigid>
+                    <ui::Row
+                      height={36.0}
+                      radius={7.0}
+                      pad_x={8.0}
+                      gap={4.0}
+                      align={.Middle}
+                      rigid
+                    >
+                      <ui::Row
+                        fill
+                        align={.Middle}
+                        gap={6.0}
+                        on_press=>{
+                          let f = fl_sig.get()
+                          (store.invoke)(
+                            "toggleFolderCollapsed",
+                            json_obj_str_bool(f.id, "collapsed", !f.collapsed),
+                          )
+                        }
+                        ref_view={fn(v) {
+                          attach_ax_button(v, fn() { "Folder \{fl_sig.get().name}" })
+                        }}
+                      >
+                        <ui::Text
+                          text_by=>{if fl_sig.get().collapsed { "▸" } else { "▾" }}
+                          size={11.0}
+                          weight={600}
+                          color_by=>{lg::surface_in(root).ink_tertiary}
+                        />
+                        <ui::Text
+                          text_by=>{fl_sig.get().name}
+                          size={12.0}
+                          weight={600}
+                          color_by=>{lg::surface_in(root).ink_secondary}
+                        />
+                      </ui::Row>
+                      <ui::Row
+                        height={24.0}
+                        pad_x={5.0}
+                        align={.Middle}
+                        rigid
+                        on_press=>{
+                          let f = fl_sig.get()
+                          let sp = if f.space_id != "" { f.space_id } else { store.active_space_id.get() }
+                          let payload = if sp != "" {
+                            json_obj_str2("folderId", f.id, "spaceId", sp)
+                          } else {
+                            json_obj_str("folderId", f.id)
+                          }
+                          (store.invoke)("moveTabToFolder", payload)
+                        }
+                        ref_view={fn(v) {
+                          attach_ax_button(v, fn() { "Add Active Tab to Folder \{fl_sig.get().name}" })
+                        }}
+                      >
+                        <ui::Text text="+" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink_tertiary} />
+                      </ui::Row>
+                      <ui::Row
+                        height={24.0}
+                        pad_x={5.0}
+                        align={.Middle}
+                        rigid
+                        on_press=>{
+                          (store.invoke)("deleteFolder", json_obj_str("id", fl_sig.get().id))
+                        }
+                        ref_view={fn(v) {
+                          attach_ax_button(v, fn() { "Delete Folder \{fl_sig.get().name}" })
+                        }}
+                      >
+                        <ui::Text text="−" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink_tertiary} />
+                      </ui::Row>
+                    </ui::Row>
+                    // Live tabs belonging to this folder via tabMetaByUrl[url].folderId
+                    <ui::Col
+                      pad_x={10.0}
+                      gap={2.0}
+                      shown_by=>{!fl_sig.get().collapsed && fl_tabs_sig.get().length() > 0}
+                      children={fn(ftabs_box : view::View) -> Unit {
+                        ftabs_box.each(
+                          fn() -> Array[Int] { fl_tabs_sig.get() },
+                          fn(tid : Int) -> String { "ftab-\{fid}-\{tid}" },
+                          fn(tslot : view::View, tid_sig : signals::Signal[Int]) -> Unit {
+                            build_tab_row(tslot, root, store, tid_sig.get())
+                          },
+                        )
+                      }}
+                    />
+                    // Legacy nested folder items (if present in saved folder JSON)
+                    <ui::Col
+                      pad_x={14.0}
+                      gap={2.0}
+                      shown_by=>{!fl_sig.get().collapsed && fl_sig.get().items.length() > 0}
+                      children={fn(items_box : view::View) -> Unit {
+                        items_box.each(
+                          fn() -> Array[String] {
+                            let keys : Array[String] = []
+                            for it in fl_sig.get().items {
+                              keys.push(it.id)
+                            }
+                            keys
+                          },
+                          fn(cid : String) -> String { "fi-\{fid}-\{cid}" },
+                          fn(cslot : view::View, cid_sig : signals::Signal[String]) -> Unit {
+                            let cid = cid_sig.get()
+                            let find_item = fn() -> FolderChildItem {
+                              for it in fl_sig.get().items {
+                                if it.id == cid {
+                                  return it
+                                }
+                              }
+                              FolderChildItem::{ id: cid, title: cid, url: "" }
+                            }
+                            <ui::Row
+                              in={cslot}
+                              height={36.0}
+                              radius={6.0}
+                              pad_x={8.0}
+                              align={.Middle}
+                              rigid
+                              on_press=>{
+                                let it = find_item()
+                                if it.url != "" {
+                                  (store.invoke)("createTab", json_obj_str("url", it.url))
+                                }
+                              }
+                              ref_view={fn(v) {
+                                attach_ax_button(v, fn() { find_item().title })
+                              }}
+                            >
+                              <ui::Text
+                                text_by=>{find_item().title}
+                                size={12.0}
+                                weight={400}
+                                color_by=>{lg::surface_in(root).ink_secondary}
+                              />
+                            </ui::Row>
+                          },
+                        )
+                      }}
+                    />
+                  </ui::Col>
+                },
+              )
+            }}
+          />
           <ui::Col
             gap={2.0}
             children={fn(pinned_box : view::View) -> Unit {
@@ -319,7 +671,135 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       </ui::Scroll>
     </ui::Col>
 
-    // 7. Quiet footer bar + Settings trigger
+    // 6. Collapsible per-Profile Archived Tabs drawer (mounted lazily when open, paginated 20/page)
+    <ui::Col
+      rigid
+      children={fn(ad_host : view::View) -> Unit {
+        ad_host.each(
+          fn() -> Array[String] {
+            if store.archive_drawer_open.get() && store.archived_ids.get().length() > 0 {
+              ["open"]
+            } else {
+              []
+            }
+          },
+          fn(k : String) -> String { "ad-\{k}" },
+          fn(ad_slot : view::View, _ksig : signals::Signal[String]) -> Unit {
+            <ui::Col
+              in={ad_slot}
+              gap={4.0}
+              pad={6.0}
+              radius={10.0}
+              max_height={152.0}
+              clip
+              rigid
+              bg_by=>{lg::surface_in(root).row_selected}
+            >
+              <ui::Text
+                text_by=>{"Archived Tabs (\{store.archived_total_count.get()})"}
+                size={11.0}
+                weight={600}
+                color_by=>{lg::surface_in(root).ink_secondary}
+              />
+              <ui::Scroll
+                children={fn(asc : view::View) -> Unit {
+                  <ui::Col in={asc} gap={2.0}>
+                    <ui::Col
+                      gap={2.0}
+                      children={fn(arch_box : view::View) -> Unit {
+                        arch_box.each(
+                          fn() -> Array[String] { store.visible_archived_ids.get() },
+                          fn(aid : String) -> String { "arch-\{aid}" },
+                          fn(slot : view::View, aid_sig : signals::Signal[String]) -> Unit {
+                            let aid = aid_sig.get()
+                            let ar_sig = store.archived_signal(aid)
+                            <ui::Row
+                              in={slot}
+                              height={36.0}
+                              pad_x={8.0}
+                              align={.Middle}
+                              rigid
+                              on_press=>{
+                                (store.invoke)("restoreArchivedTab", json_obj_str("id", ar_sig.get().id))
+                              }
+                              ref_view={fn(v) {
+                                attach_ax_button(v, fn() { "Restore \{ar_sig.get().title}" })
+                              }}
+                            >
+                              <ui::Text
+                                text_by=>{ar_sig.get().title}
+                                size={12.0}
+                                weight={400}
+                                color_by=>{lg::surface_in(root).ink}
+                              />
+                            </ui::Row>
+                          },
+                        )
+                      }}
+                    />
+                    <ui::Row
+                      height={36.0}
+                      pad_x={8.0}
+                      gap={8.0}
+                      align={.Middle}
+                      rigid
+                      shown_by=>{store.archived_ids.get().length() > 20}
+                    >
+                      <ui::Row
+                        height={36.0}
+                        pad_x={6.0}
+                        align={.Middle}
+                        rigid
+                        shown_by=>{store.archive_page.get() > 0}
+                        on_press=>{ store.show_prev_archived() }
+                        ref_view={fn(v) { attach_ax_button(v, fn() { "Previous Archived Page" }) }}
+                      >
+                        <ui::Text
+                          text="Prev"
+                          size={11.0}
+                          weight={600}
+                          color_by=>{lg::surface_in(root).accent}
+                        />
+                      </ui::Row>
+                      <ui::Text
+                        text_by=>{
+                          let p = store.archive_page.get() + 1
+                          let total = store.archived_ids.get().length()
+                          let pages = if total <= 0 { 1 } else { (total - 1) / 20 + 1 }
+                          "Page \{p}/\{pages}"
+                        }
+                        size={11.0}
+                        weight={500}
+                        color_by=>{lg::surface_in(root).ink_tertiary}
+                      />
+                      <ui::Row fill />
+                      <ui::Row
+                        height={36.0}
+                        pad_x={6.0}
+                        align={.Middle}
+                        rigid
+                        shown_by=>{(store.archive_page.get() + 1) * 20 < store.archived_ids.get().length()}
+                        on_press=>{ store.show_more_archived() }
+                        ref_view={fn(v) { attach_ax_button(v, fn() { "Next Archived Page" }) }}
+                      >
+                        <ui::Text
+                          text="Next"
+                          size={11.0}
+                          weight={600}
+                          color_by=>{lg::surface_in(root).accent}
+                        />
+                      </ui::Row>
+                    </ui::Row>
+                  </ui::Col>
+                }}
+              />
+            </ui::Col>
+          },
+        )
+      }}
+    />
+
+    // 7. Quiet footer bar + Archive Drawer toggle + Settings trigger (always pinned at bottom)
     <ui::Row height={32.0} align={.Middle} pad_x={4.0} gap={6.0} rigid>
       <ui::Text
         text_by=>{
@@ -330,6 +810,30 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         weight={500}
         color_by=>{lg::surface_in(root).ink_tertiary}
       />
+      <ui::Row
+        height={24.0}
+        radius={6.0}
+        pad_x={6.0}
+        align={.Middle}
+        rigid
+        shown_by=>{store.archived_ids.get().length() > 0}
+        on_press=>{
+          let next_open = !store.archive_drawer_open.get()
+          store.archive_drawer_open.set(next_open)
+          if !next_open {
+            store.archive_page.set(0)
+            store.sync_visible_archived(store.archived_ids.get(), 0)
+          }
+        }
+        ref_view={fn(v) { attach_ax_button(v, fn() { "Toggle Archive Drawer" }) }}
+      >
+        <ui::Text
+          text_by=>{"Archive (\{store.archived_total_count.get()})"}
+          size={11.0}
+          weight={500}
+          color_by=>{lg::surface_in(root).ink_secondary}
+        />
+      </ui::Row>
       <ui::Row fill />
       <ui::Text
         text_by=>{
@@ -347,6 +851,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         align={.Middle}
         rigid
         on_press=>{ (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all")) }
+        ref_view={fn(v) { attach_ax_button(v, fn() { "Settings" }) }}
       >
         <ui::Text
           text="⚙"

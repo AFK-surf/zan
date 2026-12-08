@@ -11,7 +11,8 @@ Rules for human contributors and AI agents working in `AFK-surf/zan`.
 - **No Widevine DRM**: Permanently excluded. Do not add Widevine build flags, downloaders, or backlog items.
 - **Windows Installer Compression**: Keep Windows NSIS on `LZMA` (~151 MB). Do not switch to `zlib`.
 - **Clean-Room Only**: Never copy source code from Kaze or other third-party closed/restrictive browsers.
-- **Upstream Chromium Patch Budget**: Keep `engine/scripts/apply-patches.mjs` touching **≤ 22 upstream Chromium files**. Place new C++ features in `engine/overlay/chrome/browser/ui/zan/` instead of expanding string-anchor patches.
+- **Zero New React / WebUI**: Browser custom UI (sidebar, Cmd+K, Settings) and the Windows standalone installer use 100% Pion + Invar native GPU (`ui/`, `installer/ui/`). Do not write new React/WebUI code in `shell/`.
+- **Upstream Chromium Patch Budget**: Keep `engine/scripts/apply-patches.mjs` within the authorized cap of **≤ 24 upstream Chromium files** (22 baseline, 23 with ATC external link hook, 24 hard ceiling; target ≤ 22 once legacy WebUI patches are deleted). Place new C++ features in `engine/overlay/chrome/browser/ui/zan/` instead of expanding string-anchor patches.
 - **C++ Change Batching**: Batch C++ engine changes into a single wave. Pass `$0` local macOS M159 build + `gn check` + `node engine/scripts/verify-m159-patches.mjs` cold-apply & 2× idempotency + independent review before triggering a single ephemeral GCP Windows build (and destroy the VM + disk immediately afterward).
 
 ## 3. Release Discipline
@@ -19,7 +20,8 @@ Rules for human contributors and AI agents working in `AFK-surf/zan`.
 - **Signed Official App Releases (`Release Zan` / `v*` tags / live R2 `latest.json`)**: Do not auto-tag or auto-publish official releases without explicit owner authorization. Always run a `publish_release=false` signed dry-run on the exact commit first, and test `zan-updater check --force --base-url <staging>` against an installed signed prior version before publishing live `latest.json`.
 
 ## 4. PR Scope, Review & Verification Gates
-- **Single-Domain PRs**: Keep each PR focused on 1 user-visible feature domain (target ≤ ~800 lines for shell changes). If a PR hits 4–5 review rounds and still surfaces P0/P1 bugs, stop stacking patches and split or simplify the abstraction.
+- **Single-Domain PRs & Circuit Breaker**: Keep each PR focused on 1 user-visible feature domain (target ≤ ~800–1200 lines of non-test code). If the same subsystem surfaces P1 bugs for 2 consecutive review rounds, or a PR exceeds 4 rounds with remaining P0/P1 findings, freeze the monolith, simplify the abstraction, and split before re-submitting. Always ingest independent reviewer reproduction probes directly into repository tests.
+- **Pure C++20 Offline State Machines**: Any new concurrency, persistence, migration, or routing state machine must live in a Chromium-free pure C++20 module (`engine/overlay/chrome/browser/ui/zan/zan_*.{h,cc}`) with offline `-Wall -Wextra -Werror` unit tests wired into `ui/scripts/verify-native-ui.sh` (which must fail loudly if the C++ compiler is absent).
 - **Real-Engine Verification**: Changes to default behavior, persistence, overlay surfaces, or host IPC must be verified against the **real prebuilt Chromium M159 engine** (`node shell/scripts/e2e-real-engine.mjs`, passing `--use-mock-keychain` on macOS) — not solely mock-host unit tests.
 - **Honest Evidence Labeling**: Always label screenshots and E2E logs explicitly as **`Real Chromium <version>`** or **`Mock host`**. Before sharing screenshots, verify distinct SHA-256 hashes (no accidental duplicate captures) and visually inspect every image.
 - **Zero Secrets / Zero PII**: Never commit real tokens, signing keys, employee emails, or customer data in code, tests, fixtures, or PR descriptions.
