@@ -62,9 +62,14 @@ function unpatchLegacyWebUi(srcRoot) {
     try {
       if (fs.lstatSync(stalePath).isFile()) {
         fs.unlinkSync(stalePath);
-        console.log(`pruned retired overlay: ${path.relative(srcRoot, stalePath)}`);
+        const rel = path.relative(srcRoot, stalePath).split(path.sep).join("/");
+        console.log(`pruned retired overlay: ${rel}`);
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        throw err;
+      }
+    }
   }
   const configsPath = path.join(srcRoot, "chrome/browser/ui/webui/chrome_web_ui_configs.cc");
   if (fs.existsSync(configsPath)) {
