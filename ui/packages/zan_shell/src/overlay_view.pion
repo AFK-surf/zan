@@ -91,6 +91,36 @@ fn execute_palette_entry(store : SidebarStore, entry : PaletteEntry) -> Unit {
       } else if id == "reload" {
         (store.invoke)("executeCommand", json_obj_str("command", "reload"))
         close_overlay(store)
+      } else if id == "togglePin" {
+        let aid = store.active_tab_id.get()
+        match store.tab_by_id(aid) {
+          Some(t) => (store.invoke)("setTabPinned", json_obj_int_bool(t.id, "pinned", !t.pinned))
+          None => ()
+        }
+        close_overlay(store)
+      } else if id == "duplicateTab" {
+        (store.invoke)("duplicateTab", "{}")
+        close_overlay(store)
+      } else if id == "toggleMute" {
+        let aid = store.active_tab_id.get()
+        match store.tab_by_id(aid) {
+          Some(t) => (store.invoke)("setTabMuted", json_obj_int_bool(t.id, "muted", !t.muted))
+          None => ()
+        }
+        close_overlay(store)
+      } else if id == "toggleSplit" {
+        (store.invoke)("toggleSplit", "{}")
+        close_overlay(store)
+      } else if id == "swapSplit" {
+        (store.invoke)("swapSplitPanes", "{}")
+        close_overlay(store)
+      } else if id == "archiveTab" {
+        (store.invoke)("archiveTab", "{}")
+      } else if id == "addFavorite" {
+        (store.invoke)("addFavorite", "{}")
+      } else if id == "restoreTab" {
+        (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
+        close_overlay(store)
       } else if id == "toggleSidebar" {
         (store.invoke)("toggleSidebar", "{}")
         close_overlay(store)
@@ -117,9 +147,19 @@ fn visible_palette_entries(store : SidebarStore) -> Array[PaletteEntry] {
     let cmds : Array[(String, String)] = [
       ("newTab", "New Tab"),
       ("reload", "Reload"),
+      ("togglePin", "Pin / Unpin Current Tab"),
+      ("duplicateTab", "Duplicate Tab"),
+      ("toggleMute", "Mute / Unmute Tab"),
+      ("toggleSplit", "Toggle Split View"),
+      ("archiveTab", "Archive Current Tab"),
+      ("addFavorite", "Add to Favorites"),
+      ("restoreTab", "Reopen Closed Tab"),
       ("toggleSidebar", "Toggle Sidebar"),
       ("settings", "Settings"),
     ]
+    if store.split_active.get() {
+      cmds.push(("swapSplit", "Swap Split Panes"))
+    }
     for c in cmds {
       if q == "" || contains_ci(c.1, q) || contains_ci(c.0, q) {
         out.push(PaletteEntry::Cmd(c.0, c.1))
@@ -291,6 +331,38 @@ fn build_palette_body(parent : view::View, root : view::View, store : SidebarSto
       />
     </ui::Col>
 
+    // Lazy-mounted status/error notice for Palette commands (e.g. favorites_full, tab_close_cancelled).
+    <ui::Col
+      children={fn(pn_box : view::View) -> Unit {
+        pn_box.each(
+          fn() -> Array[String] {
+            if store.status_notice.get() != "" { ["err"] } else { [] }
+          },
+          fn(k : String) -> String { "pn-\{k}" },
+          fn(slot : view::View, _k : signals::Signal[String]) -> Unit {
+            <ui::Row
+              in={slot}
+              height={36.0}
+              radius={8.0}
+              pad_x={10.0}
+              align={.Middle}
+              rigid
+              bg_by=>{lg::surface_in(root).row_selected}
+              on_press=>{ store.status_notice.set("") }
+              ref_view={fn(v) { attach_ax_button(v, fn() { "Dismiss Palette Notice" }) }}
+            >
+              <ui::Text
+                text_by=>{store.status_notice.get()}
+                size={12.0}
+                weight={500}
+                color_by=>{lg::surface_in(root).accent}
+              />
+            </ui::Row>
+          },
+        )
+      }}
+    />
+
     <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
 
     // Selectable commands + filtered open tabs (keyboard arrows + VoiceOver AXButton)
@@ -435,6 +507,26 @@ fn build_settings_body(parent : view::View, root : view::View, store : SidebarSt
 
     <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
 
+    // Error/status notice banner (preserved on policy/host errors, click to dismiss)
+    <ui::Row
+      height={34.0}
+      radius={8.0}
+      pad_x={10.0}
+      align={.Middle}
+      rigid
+      bg_by=>{lg::surface_in(root).row_selected}
+      shown_by=>{store.status_notice.get() != ""}
+      on_press=>{ store.status_notice.set("") }
+      ref_view={fn(v) { attach_ax_button(v, fn() { "Dismiss Notice: \{store.status_notice.get()}" }) }}
+    >
+      <ui::Text
+        text_by=>{store.status_notice.get()}
+        size={12.0}
+        weight={500}
+        color_by=>{lg::surface_in(root).ink}
+      />
+    </ui::Row>
+
     // Appearance & Window Chrome
     <ui::Col gap={8.0} rigid>
       <ui::Text
@@ -559,6 +651,266 @@ fn build_settings_body(parent : view::View, root : view::View, store : SidebarSt
           }}
         >
           <ui::Text text="280px" size={12.0} weight={500} color_by=>{lg::surface_in(root).ink} />
+        </ui::Row>
+      </ui::Row>
+      <ui::Row height={36.0} align={.Middle} rigid>
+        <ui::Text
+          text="Expand Sidebar on Hover"
+          size={13.0}
+          weight={500}
+          color_by=>{lg::surface_in(root).ink}
+        />
+        <ui::Row fill />
+        <ui::Row
+          height={30.0}
+          radius={8.0}
+          pad_x={12.0}
+          align={.Middle}
+          rigid
+          bg_by=>{lg::surface_in(root).row_selected}
+          on_press=>{
+            let next = !store.sidebar_expand_on_hover.get()
+            (store.invoke)("setSidebarExpandOnHover", json_obj_bool("enabled", next))
+          }
+          ref_view={fn(v) {
+            attach_ax_button(
+              v,
+              fn() {
+                if store.sidebar_expand_on_hover.get() {
+                  "Expand Sidebar on Hover: On"
+                } else {
+                  "Expand Sidebar on Hover: Off"
+                }
+              },
+              selected_fn=fn() { store.sidebar_expand_on_hover.get() },
+            )
+          }}
+        >
+          <ui::Text
+            text_by=>{if store.sidebar_expand_on_hover.get() { "On" } else { "Off" }}
+            size={12.0}
+            weight={600}
+            color_by=>{lg::surface_in(root).ink}
+          />
+        </ui::Row>
+      </ui::Row>
+    </ui::Col>
+
+    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
+
+    // Profiles management (Route D single-window switch + create)
+    <ui::Col gap={8.0} rigid>
+      <ui::Text
+        text="Profiles"
+        size={12.0}
+        weight={600}
+        color_by=>{lg::surface_in(root).ink_secondary}
+      />
+      <ui::Col
+        gap={4.0}
+        shown_by=>{store.profile_ids.get().length() > 0}
+        children={fn(prof_box : view::View) -> Unit {
+          prof_box.each(
+            fn() -> Array[String] { store.profile_ids.get() },
+            fn(pid : String) -> String { "prof-\{pid}" },
+            fn(slot : view::View, pid_sig : signals::Signal[String]) -> Unit {
+              let pid = pid_sig.get()
+              let pr_sig = store.profile_signal(pid)
+              <ui::Row
+                in={slot}
+                height={32.0}
+                radius={8.0}
+                pad_x={10.0}
+                align={.Middle}
+                gap={8.0}
+                rigid
+                bg_by=>{
+                  let s = lg::surface_in(root)
+                  if pr_sig.get().active { s.row_selected } else { 0x00000000L }
+                }
+                on_press=>{
+                  (store.invoke)("showProfileInWindow", json_obj_str("id", pr_sig.get().id))
+                }
+                ref_view={fn(v) {
+                  attach_ax_button(
+                    v,
+                    fn() { "Switch to Profile \{pr_sig.get().name}" },
+                    selected_fn=fn() { pr_sig.get().active },
+                  )
+                }}
+              >
+                <ui::Text
+                  text_by=>{pr_sig.get().name}
+                  size={13.0}
+                  weight={500}
+                  color_by=>{lg::surface_in(root).ink}
+                />
+                <ui::Row fill />
+                <ui::Text
+                  text_by=>{if pr_sig.get().active { "Active" } else { "Switch" }}
+                  size={11.0}
+                  weight={500}
+                  color_by=>{lg::surface_in(root).ink_tertiary}
+                />
+              </ui::Row>
+            },
+          )
+        }}
+      />
+      <ui::Row height={64.0} align={.Middle} gap={8.0} rigid>
+        <ui::Col fill height={64.0}>
+          <lg::TextField
+            field={store.new_profile_field}
+            placeholder="New profile name..."
+            label="New Profile Name"
+            on_submit={fn(raw : String) -> Unit {
+              let name = trim_ws(raw)
+              if name != "" {
+                (store.invoke)("createProfile", json_obj_str("name", name))
+              }
+            }}
+          />
+        </ui::Col>
+        <ui::Row
+          height={32.0}
+          radius={8.0}
+          pad_x={12.0}
+          align={.Middle}
+          rigid
+          bg_by=>{lg::surface_in(root).row_selected}
+          on_press=>{
+            let name = trim_ws(store.new_profile_field.text())
+            if name != "" {
+              (store.invoke)("createProfile", json_obj_str("name", name))
+            }
+          }
+          ref_view={fn(v) { attach_ax_button(v, fn() { "Create Profile" }) }}
+        >
+          <ui::Text text="Create" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
+        </ui::Row>
+      </ui::Row>
+    </ui::Col>
+
+    <ui::Row height={1.0} rigid bg_by=>{lg::surface_in(root).separator} />
+
+    // Spaces management (create from empty state, switch, delete)
+    <ui::Col gap={8.0} rigid>
+      <ui::Text
+        text="Spaces"
+        size={12.0}
+        weight={600}
+        color_by=>{lg::surface_in(root).ink_secondary}
+      />
+      <ui::Col
+        gap={4.0}
+        shown_by=>{store.space_ids.get().length() > 0}
+        children={fn(sp_box : view::View) -> Unit {
+          sp_box.each(
+            fn() -> Array[String] { store.space_ids.get() },
+            fn(sid : String) -> String { "set-sp-\{sid}" },
+            fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
+              let sid = sid_sig.get()
+              let sp_sig = store.space_signal(sid)
+              <ui::Row
+                in={slot}
+                height={34.0}
+                radius={8.0}
+                pad_x={10.0}
+                align={.Middle}
+                gap={8.0}
+                rigid
+                bg_by=>{
+                  let s = lg::surface_in(root)
+                  if store.active_space_id.get() == sid { s.row_selected } else { 0x00000000L }
+                }
+              >
+                <ui::Row
+                  fill
+                  align={.Middle}
+                  on_press=>{
+                    let sp = sp_sig.get()
+                    let target_pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+                    (store.invoke)("showProfileInWindow", json_obj_space_switch(target_pid, sp.id))
+                  }
+                  ref_view={fn(v) {
+                    attach_ax_button(v, fn() { "Switch to Space \{sp_sig.get().name}" })
+                  }}
+                >
+                  <ui::Text
+                    text_by=>{sp_sig.get().name}
+                    size={13.0}
+                    weight={500}
+                    color_by=>{lg::surface_in(root).ink}
+                  />
+                </ui::Row>
+                <ui::Text
+                  text_by=>{sp_sig.get().profile_id}
+                  size={11.0}
+                  weight={400}
+                  color_by=>{lg::surface_in(root).ink_tertiary}
+                />
+                <ui::Row
+                  height={26.0}
+                  pad_x={8.0}
+                  align={.Middle}
+                  rigid
+                  shown_by=>{store.space_ids.get().length() > 1}
+                  on_press=>{
+                    (store.invoke)("deleteSpace", json_obj_str("id", sp_sig.get().id))
+                  }
+                  ref_view={fn(v) {
+                    attach_ax_button(v, fn() { "Delete Space \{sp_sig.get().name}" })
+                  }}
+                >
+                  <ui::Text text="Delete" size={11.0} weight={500} color_by=>{lg::surface_in(root).ink_secondary} />
+                </ui::Row>
+              </ui::Row>
+            },
+          )
+        }}
+      />
+      <ui::Row height={64.0} align={.Middle} gap={8.0} rigid>
+        <ui::Col fill height={64.0}>
+          <lg::TextField
+            field={store.new_space_field}
+            placeholder="New space name..."
+            label="New Space Name"
+            on_submit={fn(raw : String) -> Unit {
+              let name = trim_ws(raw)
+              if name != "" {
+                let pid = store.active_profile_id.get()
+                let payload = if pid != "" {
+                  json_obj_str2("name", name, "profileId", pid)
+                } else {
+                  json_obj_str("name", name)
+                }
+                (store.invoke)("createSpace", payload)
+              }
+            }}
+          />
+        </ui::Col>
+        <ui::Row
+          height={32.0}
+          radius={8.0}
+          pad_x={12.0}
+          align={.Middle}
+          rigid
+          bg_by=>{lg::surface_in(root).row_selected}
+          on_press=>{
+            let name = trim_ws(store.new_space_field.text())
+            if name != "" {
+              let pid = store.active_profile_id.get()
+              let payload = if pid != "" {
+                json_obj_str2("name", name, "profileId", pid)
+              } else {
+                json_obj_str("name", name)
+              }
+              (store.invoke)("createSpace", payload)
+            }
+          }
+          ref_view={fn(v) { attach_ax_button(v, fn() { "Create Space" }) }}
+        >
+          <ui::Text text="Add Space" size={12.0} weight={600} color_by=>{lg::surface_in(root).ink} />
         </ui::Row>
       </ui::Row>
     </ui::Col>
@@ -693,7 +1045,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       }
       max_height={520.0}
       radius={16.0}
-      pad={18.0}
+      pad_x={6.0}
+      pad_y={18.0}
       gap={10.0}
       clip
       bg_by=>{lg::surface_in(root).canvas}
@@ -702,7 +1055,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       <ui::Scroll
         scroll={ov_scroll}
         children={fn(sc : view::View) -> Unit {
-          <ui::Col in={sc} gap={10.0}>
+          <ui::Col in={sc} pad_x={12.0} gap={10.0}>
             <ui::Col
               children={fn(inner : view::View) -> Unit {
                 build_palette_body(inner, root, store)

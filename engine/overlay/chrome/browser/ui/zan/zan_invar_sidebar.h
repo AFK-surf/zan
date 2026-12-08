@@ -2,15 +2,21 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_SIDEBAR_H_
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "base/callback_list.h"
+#include "base/containers/flat_map.h"
+#include "base/files/file_path.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_shared_store.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -97,6 +103,7 @@ class ZanInvarSidebar : public TabStripModelObserver {
   void OnSharedStoreRead(uint64_t seq,
                          std::string profile_id,
                          base::DictValue state);
+  void CancelPendingArchive(int tab_id);
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
 
@@ -126,10 +133,44 @@ class ZanInvarSidebar : public TabStripModelObserver {
   int top_inset_ = 0;
   int leading_inset_ = 0;
 
+  class PendingArchiveObserver;
+
+  struct TabPlacement {
+    std::string space_id;
+    std::string folder_id;
+  };
+
+  struct PendingArchive {
+    PendingArchive();
+    PendingArchive(PendingArchive&&);
+    PendingArchive& operator=(PendingArchive&&);
+    ~PendingArchive();
+
+    int tab_id = -1;
+    std::string profile_id;
+    base::FilePath profile_path;
+    std::string url;
+    std::string title;
+    std::string space_id;
+    int32_t reply_surface_id = -1;
+    uint64_t req_id = 0;
+    std::unique_ptr<PendingArchiveObserver> observer;
+  };
+
   std::string active_space_id_;
   std::string cached_favorites_profile_id_;
   base::ListValue cached_spaces_;
   base::ListValue cached_favorites_;
+  base::ListValue cached_folders_;
+  base::ListValue cached_archived_tabs_;
+  base::DictValue cached_tab_meta_by_url_;
+  // Live session tab placements keyed by (profile_id -> (tab_id -> placement))
+  // so switching Profiles in the same window never drops live tab assignments
+  // for still-open tabs in another Profile's member Browser.
+  base::flat_map<std::string, base::flat_map<int, TabPlacement>>
+      tab_placements_by_profile_;
+  std::set<std::string> restoring_archive_ids_;
+  base::flat_map<int, PendingArchive> pending_archives_;
   uint64_t shared_read_seq_ = 0;
   uint64_t show_profile_seq_ = 0;
 
