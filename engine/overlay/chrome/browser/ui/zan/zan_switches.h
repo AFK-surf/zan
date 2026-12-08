@@ -17,6 +17,8 @@ inline constexpr int kZanShellViewId = 0x5A414E01;
 inline constexpr int kZanHostProtocolVersion = 1;
 inline constexpr int kZanCompactTopbarHeight = 32;
 
+extern const char kZanDefaultNativeGpuMarker[];
+
 bool IsShellEnabled();
 bool IsInvarUiEnabled();
 bool IsTopToolbarHiddenByDefault();

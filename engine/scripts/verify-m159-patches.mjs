@@ -9,14 +9,47 @@ import { fileURLToPath } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepoDir = path.resolve(scriptDir, "..", "..");
-const repoDir = path.resolve(process.argv[2] || defaultRepoDir);
-const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 22);
+const cliArgs = process.argv.slice(2);
+let baseRef = "";
+let positionalRepo = "";
+for (let i = 0; i < cliArgs.length; i++) {
+  if (cliArgs[i] === "--base" && cliArgs[i + 1]) {
+    baseRef = cliArgs[++i];
+  } else if (cliArgs[i].startsWith("--base=")) {
+    baseRef = cliArgs[i].slice("--base=".length);
+  } else if (!cliArgs[i].startsWith("-") && !positionalRepo) {
+    positionalRepo = cliArgs[i];
+  }
+}
+const repoDir = path.resolve(positionalRepo || defaultRepoDir);
+const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 24);
 
 const applyScript = path.join(repoDir, "engine/scripts/apply-patches.mjs");
 const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, "engine-manifest.json"), "utf8"));
 const tag = manifest.chromiumVersion || "159.0.8154.59";
 const src = fs.readFileSync(applyScript, "utf8");
 const files = [...src.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
+
+if (baseRef) {
+  try {
+    const baseSrc = execFileSync("git", ["-C", repoDir, "show", `${baseRef}:engine/scripts/apply-patches.mjs`], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const baseFiles = [...baseSrc.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
+    const baseSet = new Set(baseFiles);
+    const curSet = new Set(files);
+    const added = files.filter((f) => !baseSet.has(f));
+    const removed = baseFiles.filter((f) => !curSet.has(f));
+    console.log(
+      `Patch delta vs ${baseRef}: ${baseFiles.length} -> ${files.length}/${MAX_PATCHED_FILES} ` +
+        `(+${added.length}${added.length ? ` [${added.join(", ")}]` : ""}, ` +
+        `-${removed.length}${removed.length ? ` [${removed.join(", ")}]` : ""})`,
+    );
+  } catch {
+    // Base ref unavailable in shallow clones; skip delta printout cleanly.
+  }
+}
 
 if (files.length === 0) {
   console.error("No patchFile(...) targets found in engine/scripts/apply-patches.mjs");

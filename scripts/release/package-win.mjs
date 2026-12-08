@@ -4,12 +4,15 @@
  *
  * Downloads the pinned win32-x64 Chromium M159 host from engine-manifest.json (SHA-256 verified,
  * staged on the same volume as .engine/ to avoid cross-drive renameSync failures on Windows),
- * embeds shell/public into zan-shell/, writes windowless Launch Zan.vbs & zan.cmd launchers with
- * dedicated %LOCALAPPDATA%\Zan\User Data directory, produces Zan-<version>-win32-x64.zip,
- * and invokes makensis to build Zan-Setup-<version>-win32-x64.exe.
+ * embeds `zan_invar_shell.dll` (Pion + Invar native GPU UI) alongside `chrome.exe`, writes
+ * windowless Launch Zan.vbs & zan.cmd launchers with dedicated `%LOCALAPPDATA%\Zan\User Data`,
+ * produces `Zan-<version>-win32-x64.zip`, and builds `Zan-Setup-<version>-win32-x64.exe`
+ * (NSIS LZMA by default, or ZANSFX02 native GPU installer with `--installer-format sfx`).
  *
  * Usage:
- *   node scripts/release/package-win.mjs [--version 0.3.0] [--out-dir dist/win32-x64] [--skip-build] [--skip-installer]
+ *   node scripts/release/package-win.mjs [--version 0.3.3] [--out-dir dist/win32-x64]
+ *     [--invar-lib ui/out/zan_invar_shell.dll] [--installer-format nsis|sfx] [--sfx-ui <exe>]
+ *     [--skip-build] [--skip-installer]
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -17,14 +20,12 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
-const shellDir = path.join(rootDir, "shell");
-const shellPublicDir = path.join(shellDir, "public");
 const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
-const shellPkg = JSON.parse(fs.readFileSync(path.join(shellDir, "package.json"), "utf8"));
 
 const args = process.argv.slice(2);
 function readFlag(name, fallback = "") {
@@ -34,13 +35,24 @@ function readFlag(name, fallback = "") {
   return prefixed ? prefixed.slice(name.length + 1) : fallback;
 }
 
-const rawVersion = (readFlag("--version", process.env.ZAN_VERSION || shellPkg.version || "0.3.0") || "0.3.0").replace(/^v/, "");
+const rawVersion = (readFlag("--version", process.env.ZAN_VERSION || manifest.appVersion || "0.3.3") || "0.3.3").replace(/^v/, "");
 if (!SEMVER_RE.test(rawVersion)) {
   console.error(`Invalid version format "${rawVersion}" (expected semver like 0.3.0 or 0.3.0-rc.1)`);
   process.exit(1);
 }
 const version = rawVersion;
 const outDir = path.resolve(rootDir, readFlag("--out-dir", "dist/win32-x64"));
+const invarLibPath = path.resolve(
+  rootDir,
+  readFlag("--invar-lib", process.env.ZAN_INVAR_LIB || "ui/out/zan_invar_shell.dll"),
+);
+const chromiumDirArg = readFlag("--chromium-dir", process.env.ZAN_CHROMIUM_DIR || "");
+const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
+const installerFormat = readFlag("--installer-format", process.env.ZAN_WIN_INSTALLER_FORMAT || "nsis").toLowerCase();
+const sfxUiArg = readFlag("--sfx-ui", process.env.ZAN_SFX_UI || "");
+const sfxUiPath = sfxUiArg
+  ? path.resolve(rootDir, sfxUiArg)
+  : path.join(rootDir, "installer", "ui", "out", "zan-setup-ui.exe");
 const skipBuild = args.includes("--skip-build");
 const skipInstaller = args.includes("--skip-installer");
 
@@ -125,31 +137,70 @@ async function ensureWinHostCache() {
   return cacheDir;
 }
 
-// 1. Build shell/public unless --skip-build
+// 1. Build Pion + Invar native GPU UI DLL unless --skip-build
 if (!skipBuild) {
-  console.log("Building shell/public ...");
-  run(process.platform === "win32" ? "npm.cmd" : "npm", ["run", "build"], { cwd: shellDir });
+  if (process.platform !== "win32") {
+    throw new Error(
+      `Cannot build Windows x64 zan_invar_shell.dll on ${process.platform}; pass --skip-build --invar-lib <path/to/zan_invar_shell.dll>.`,
+    );
+  }
+  console.log(`Building native GPU UI DLL (${invarLibPath}) ...`);
+  fs.mkdirSync(path.dirname(invarLibPath), { recursive: true });
+  const pionc = process.env.PIONC || "pionc";
+  run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir });
 }
-if (!fs.existsSync(path.join(shellPublicDir, "index.html"))) {
-  throw new Error(`Missing built shell at ${shellPublicDir}/index.html`);
+assertNativeInvarLib(invarLibPath, "win32");
+
+if (installerFormat === "sfx" && !skipInstaller) {
+  if (!fs.existsSync(sfxUiPath)) {
+    if (!skipBuild && process.platform === "win32") {
+      console.log(`Building ZANSFX02 native GPU installer UI (${sfxUiPath}) ...`);
+      fs.mkdirSync(path.dirname(sfxUiPath), { recursive: true });
+      const pionc = process.env.PIONC || "pionc";
+      run(pionc, ["build", "-o", sfxUiPath, "installer/ui"], { cwd: rootDir });
+    }
+  }
+  if (!fs.existsSync(sfxUiPath)) {
+    throw new Error(
+      `--installer-format sfx requires an embedded UI binary at ${sfxUiPath} ` +
+        `(pass --sfx-ui <zan-setup-ui.exe> or set ZAN_SFX_UI); refusing to produce a broken 0-UI installer.`,
+    );
+  }
 }
 
-// 2. Sync pinned win32-x64 host
-const hostCacheDir = await ensureWinHostCache();
-const chromeRoot = findChromeRoot(hostCacheDir);
-if (!chromeRoot) {
-  throw new Error(`Could not locate chrome.exe inside ${hostCacheDir}`);
+// 2. Locate win32-x64 Chromium host (explicit --chromium-dir or synced engine-manifest.json)
+let chromeRoot = null;
+if (chromiumDirArg) {
+  const explicitDir = path.resolve(rootDir, chromiumDirArg);
+  chromeRoot = findChromeRoot(explicitDir);
+  if (!chromeRoot) {
+    throw new Error(`Could not locate chrome.exe inside --chromium-dir=${explicitDir}`);
+  }
+} else {
+  const hostCacheDir = await ensureWinHostCache();
+  chromeRoot = findChromeRoot(hostCacheDir);
+  if (!chromeRoot) {
+    throw new Error(`Could not locate chrome.exe inside ${hostCacheDir}`);
+  }
 }
+// Refuse to package a native GPU bundle on top of a pre-3C or plain Chromium host.
+assertNativeGpuHost(chromeRoot, "win32");
+const resolvedEngineVersion = resolveHostEngineVersion(chromeRoot, "win32", {
+  explicitVersion: engineVersionOverride,
+  isOverride: Boolean(chromiumDirArg),
+  manifestEngineVersion: manifest.engineVersion,
+});
 
 const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zan-win-release-"));
 try {
   const payloadDir = path.join(stageRoot, "Zan");
   console.log("Staging Windows payload ...");
   copyTree(chromeRoot, payloadDir);
-  copyTree(shellPublicDir, path.join(payloadDir, "zan-shell"));
+  fs.rmSync(path.join(payloadDir, "zan-shell"), { recursive: true, force: true });
+  fs.copyFileSync(invarLibPath, path.join(payloadDir, "zan_invar_shell.dll"));
   fs.writeFileSync(
     path.join(payloadDir, "zan-version.json"),
-    `${JSON.stringify({ version, engineVersion: manifest.engineVersion, platform: "win32-x64" }, null, 2)}\n`,
+    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumDirArg ? "override" : "manifest", platform: "win32-x64" }, null, 2)}\n`,
   );
   // P1-6: Embed stable zan.ico so Windows shortcuts & ProgID icons survive app-* version rotation.
   const zanIcoSrc = path.join(scriptDir, "zan.ico");
@@ -185,14 +236,14 @@ try {
       'Else',
       '  localApp = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%")',
       '  userData = localApp & "\\Zan\\User Data"',
-      '  sh.Run """" & dir & "\\chrome.exe"" --zan-shell-dir=""" & dir & "\\zan-shell"" --user-data-dir=""" & userData & """", 1, False',
+      '  sh.Run """" & dir & "\\chrome.exe"" --user-data-dir=""" & userData & """", 1, False',
       'End If',
       "",
     ].join("\r\n"),
   );
   fs.writeFileSync(
     path.join(payloadDir, "zan.cmd"),
-    '@echo off\r\nif exist "%~dp0ZanLauncher.exe" (\r\n  start "" "%~dp0ZanLauncher.exe" %*\r\n) else (\r\n  start "" "%~dp0chrome.exe" --zan-shell-dir="%~dp0zan-shell" --user-data-dir="%LOCALAPPDATA%\\Zan\\User Data" %*\r\n)\r\n',
+    '@echo off\r\nif exist "%~dp0ZanLauncher.exe" (\r\n  start "" "%~dp0ZanLauncher.exe" %*\r\n) else (\r\n  start "" "%~dp0chrome.exe" --user-data-dir="%LOCALAPPDATA%\\Zan\\User Data" %*\r\n)\r\n',
   );
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -238,6 +289,27 @@ try {
 
   const nsisPromise = (async () => {
     if (skipInstaller) return;
+    const exeOut = path.join(outDir, `Zan-Setup-${version}-win32-x64.exe`);
+    fs.rmSync(exeOut, { force: true });
+    if (installerFormat === "sfx") {
+      console.log(`Building ZANSFX02 native GPU installer (${path.basename(exeOut)}) ...`);
+      const sfxArgs = [
+        path.join(scriptDir, "package-win-sfx.mjs"),
+        "--src",
+        payloadDir,
+        "--version",
+        version,
+        "--out",
+        exeOut,
+        "--ui",
+        sfxUiPath,
+      ];
+      await runAsync(process.execPath, sfxArgs);
+      const exeSha = writeSha256(exeOut);
+      console.log(`Packaged installer:    ${exeOut}`);
+      console.log(`SHA-256:               ${exeSha}`);
+      return;
+    }
     const makensis = findMakensis();
     if (!makensis) {
       throw new Error("makensis not found (install NSIS 3.x or pass --skip-installer for portable zip only)");
@@ -253,8 +325,6 @@ try {
         );
       }
     }
-    const exeOut = path.join(outDir, `Zan-Setup-${version}-win32-x64.exe`);
-    fs.rmSync(exeOut, { force: true });
     console.log(`Building Windows one-click installer (${path.basename(exeOut)}) ...`);
     const nsisArgs = [
       `-DVERSION=${version}`,

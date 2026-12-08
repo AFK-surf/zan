@@ -56,12 +56,18 @@ func main() {
 		bv.Version = "0.0.0"
 	}
 
-	selectedShell, selectedVer, usedLayerA, incremented := platform.ResolveShellSelection(
-		paths, bv, bundledShell, platform.OSProbe{},
-	)
-	shellDir, err := platform.MaterializeShellRuntime(paths, selectedShell)
-	if err != nil {
-		shellDir = selectedShell
+	var shellDir, selectedVer string
+	var usedLayerA, incremented bool
+	if _, err := os.Stat(bundledShell); err == nil {
+		selectedShell, selVer, layerA, inc := platform.ResolveShellSelection(
+			paths, bv, bundledShell, platform.OSProbe{},
+		)
+		selectedVer, usedLayerA, incremented = selVer, layerA, inc
+		if mat, err := platform.MaterializeShellRuntime(paths, selectedShell); err == nil {
+			shellDir = mat
+		} else {
+			shellDir = selectedShell
+		}
 	}
 
 	// P0-3: Build CreateProcessW command line preserving --single-argument tail verbatim.

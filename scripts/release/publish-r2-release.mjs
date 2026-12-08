@@ -48,7 +48,8 @@ function readFlag(name, fallback = "") {
 
 const version = readFlag("--version", "").replace(/^v/, "");
 const assetsDir = path.resolve(rootDir, readFlag("--assets-dir", "release-assets"));
-const shellDir = path.resolve(rootDir, readFlag("--shell-dir", "shell/public"));
+const shellDirFlag = readFlag("--shell-dir", "");
+const shellDir = shellDirFlag ? path.resolve(rootDir, shellDirFlag) : "";
 const explicitMinBinaryVersion = readFlag("--min-binary-version", "").replace(/^v/, "");
 const keyId = readFlag("--key-id", process.env.ZAN_UPDATE_KEY_ID || "zan-rel-2026-01");
 const privKeyFile = readFlag("--priv-key-file", "");
@@ -247,13 +248,18 @@ try {
     }
   }
 
-  // 3. Build Layer A shell-only archive (~125 KB)
+  // 3. Optional Layer A shell archive (omitted on native GPU releases with no shell/public)
   const shellTarName = `zan-shell-${version}.tar.gz`;
   const shellTarPath = path.join(workDir, shellTarName);
-  const shellPack = JSON.parse(
-    runCapture(toolBin, ["shell-pack", "--shell-dir", shellDir, "--out", shellTarPath]),
-  );
-  console.log(`Layer A shell archive: ${shellPack.size} bytes (${shellPack.sha256})`);
+  let shellPack = null;
+  if (shellDir && fs.existsSync(path.join(shellDir, "index.html"))) {
+    shellPack = JSON.parse(
+      runCapture(toolBin, ["shell-pack", "--shell-dir", shellDir, "--out", shellTarPath]),
+    );
+    console.log(`Layer A shell archive: ${shellPack.size} bytes (${shellPack.sha256})`);
+  } else {
+    console.log("Native GPU release: omitting legacy Layer A shell archive.");
+  }
 
   // 4. Unpack current release bundles & compute platform-aware canonical treeSha256 (P0-2)
   const curMacDir = extractArchive(toolBin, macTar, path.join(workDir, "cur-mac"));
@@ -290,11 +296,12 @@ try {
     }
   }
 
-  // P1-1: Auto-resolve minBinaryVersion so shell-only releases activate Layer A (~126 KB) automatically.
+  // P1-1: Auto-resolve minBinaryVersion so legacy shell-only releases activate Layer A (~126 KB) automatically.
+  // Native GPU releases (shellPack == null) always distribute via Layer B .zdelta binary patches.
   let minBinaryVersion = explicitMinBinaryVersion;
   if (!minBinaryVersion) {
     minBinaryVersion = version;
-    if (prevManifest && prevManifest.engineVersion === engineManifest.engineVersion && prevManifest.minBinaryVersion) {
+    if (shellPack && prevManifest && prevManifest.engineVersion === engineManifest.engineVersion && prevManifest.minBinaryVersion) {
       const prevTag = `v${prevManifest.version}`;
       try {
         // Verify tag exists and no native binary/packaging/engine files changed since prevTag.
@@ -390,12 +397,16 @@ try {
     engineVersion: engineManifest.engineVersion,
     minBinaryVersion,
     rolloutPercent: 100,
-    shell: {
-      url: `releases/${version}/${shellTarName}`,
-      sha256: shellPack.sha256,
-      size: shellPack.size,
-      engineVersion: engineManifest.engineVersion,
-    },
+    ...(shellPack
+      ? {
+          shell: {
+            url: `releases/${version}/${shellTarName}`,
+            sha256: shellPack.sha256,
+            size: shellPack.size,
+            engineVersion: engineManifest.engineVersion,
+          },
+        }
+      : {}),
     platforms: {
       "darwin-arm64": {
         installer: {
@@ -455,7 +466,9 @@ try {
     { key: `releases/${version}/Zan-Setup-${version}-win32-x64.exe`, file: winExe, ct: "application/vnd.microsoft.portable-executable" },
     { key: `releases/${version}/Zan-${version}-win32-x64.zip`, file: winZip, ct: "application/zip" },
     { key: `releases/${version}/SHA256SUMS.txt`, file: sumsTxt, ct: "text/plain; charset=utf-8" },
-    { key: `releases/${version}/${shellTarName}`, file: shellTarPath, ct: "application/gzip" },
+    ...(shellPack
+      ? [{ key: `releases/${version}/${shellTarName}`, file: shellTarPath, ct: "application/gzip" }]
+      : []),
     ...deltaUploads.map((d) => ({ key: d.relKey, file: d.localPath, ct: "application/octet-stream" })),
     { key: `releases/${version}/manifest.json`, file: signedPath, ct: "application/json; charset=utf-8" },
   ];

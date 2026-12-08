@@ -3,13 +3,15 @@
  * Package standalone double-clickable macOS arm64 Zan.app, drag-to-Applications .dmg, and .tar.gz.
  *
  * Uses the pinned prebuilt Chromium M159 host from engine-manifest.json (zero Chromium compilation),
- * embeds shell/public into Zan.app/Contents/Resources/zan-shell, compiles a native arm64 Mach-O
- * ZanLauncher that injects --zan-shell-dir and --user-data-dir (dedicated Zan profile root),
+ * embeds the Pion + Invar native GPU UI library (`libzan_invar_shell.dylib`) into
+ * `Zan.app/Contents/Resources/libzan_invar_shell.dylib`, compiles a native arm64 Mach-O
+ * ZanLauncher that injects `--user-data-dir` (dedicated Zan profile root),
  * signs inside-out with scoped entitlements (AFK Developer ID when configured, ad-hoc otherwise),
  * notarizes & staples the DMG when configured, and verifies TeamIdentifier when --require-signing is set.
  *
  * Usage:
- *   node scripts/release/package-mac.mjs [--version 0.3.0] [--out-dir dist/darwin-arm64] [--skip-build]
+ *   node scripts/release/package-mac.mjs [--version 0.3.3] [--out-dir dist/darwin-arm64]
+ *     [--invar-lib ui/out/libzan_invar_shell.dylib] [--skip-build]
  *     [--require-signing] [--require-notarization]
  */
 import crypto from "node:crypto";
@@ -29,6 +31,7 @@ import {
   LAUNCHER_TRAMPOLINE_MARKER,
   validateProvisionProfilePlistXml,
 } from "./provision-profile-mac.mjs";
+import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
 
 if (process.platform !== "darwin") {
   console.error("package-mac.mjs must run on macOS.");
@@ -38,10 +41,7 @@ if (process.platform !== "darwin") {
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
-const shellDir = path.join(rootDir, "shell");
-const shellPublicDir = path.join(shellDir, "public");
 const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
-const shellPkg = JSON.parse(fs.readFileSync(path.join(shellDir, "package.json"), "utf8"));
 
 const args = process.argv.slice(2);
 function readFlag(name, fallback = "") {
@@ -51,13 +51,19 @@ function readFlag(name, fallback = "") {
   return prefixed ? prefixed.slice(name.length + 1) : fallback;
 }
 
-const rawVersion = (readFlag("--version", process.env.ZAN_VERSION || shellPkg.version || "0.3.0") || "0.3.0").replace(/^v/, "");
+const rawVersion = (readFlag("--version", process.env.ZAN_VERSION || manifest.appVersion || "0.3.3") || "0.3.3").replace(/^v/, "");
 if (!SEMVER_RE.test(rawVersion)) {
   console.error(`Invalid version format "${rawVersion}" (expected semver like 0.3.0 or 0.3.0-rc.1)`);
   process.exit(1);
 }
 const version = rawVersion;
 const outDir = path.resolve(rootDir, readFlag("--out-dir", "dist/darwin-arm64"));
+const invarLibPath = path.resolve(
+  rootDir,
+  readFlag("--invar-lib", process.env.ZAN_INVAR_LIB || "ui/out/libzan_invar_shell.dylib"),
+);
+const chromiumAppArg = readFlag("--chromium-app", process.env.ZAN_CHROMIUM_APP || "");
+const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
 const skipBuild = args.includes("--skip-build");
 const skipDmg = args.includes("--skip-dmg");
 const requireSigning = args.includes("--require-signing") || process.env.ZAN_REQUIRE_SIGNING === "1";
@@ -269,27 +275,47 @@ function stapleWithRetry(targetPath) {
   throw new Error(`Could not staple notarization ticket to ${path.basename(targetPath)}`);
 }
 
-// 1. Build shell/public unless --skip-build
+// 1. Build Pion + Invar native GPU shell library unless --skip-build
 if (!skipBuild) {
-  console.log("Building shell/public ...");
-  run("npm", ["run", "build"], { cwd: shellDir });
+  if (process.platform !== "darwin") {
+    throw new Error(
+      `Cannot build macOS libzan_invar_shell.dylib on ${process.platform}; pass --skip-build --invar-lib <path/to/libzan_invar_shell.dylib>.`,
+    );
+  }
+  console.log(`Building native GPU UI library (${invarLibPath}) ...`);
+  fs.mkdirSync(path.dirname(invarLibPath), { recursive: true });
+  const pionc = process.env.PIONC || "pionc";
+  run(pionc, ["build", "--no-main", "--emit-cdylib", invarLibPath, "ui/packages/zan_shell"], { cwd: rootDir });
 }
-if (!fs.existsSync(path.join(shellPublicDir, "index.html"))) {
-  throw new Error(`Missing built shell at ${shellPublicDir}/index.html`);
-}
+assertNativeInvarLib(invarLibPath, "darwin");
 
-// 2. Sync pinned R2 macOS arm64 Chromium host
-console.log("Syncing pinned Chromium host ...");
-run(process.execPath, [path.join(rootDir, "engine", "scripts", "sync-engine.mjs")]);
+// 2. Locate Chromium host (.app via explicit --chromium-app or synced engine-manifest.json)
+let hostAppSrc = "";
+if (chromiumAppArg) {
+  hostAppSrc = path.resolve(rootDir, chromiumAppArg);
+  if (!fs.existsSync(hostAppSrc) || !fs.statSync(hostAppSrc).isDirectory()) {
+    throw new Error(`Missing --chromium-app bundle at ${hostAppSrc}`);
+  }
+} else {
+  console.log("Syncing pinned Chromium host ...");
+  run(process.execPath, [path.join(rootDir, "engine", "scripts", "sync-engine.mjs")]);
 
-const hostCacheDir = path.join(rootDir, ".engine", manifest.engineVersion, "darwin-arm64");
-const hostAppSrc = fs
-  .readdirSync(hostCacheDir)
-  .map((n) => path.join(hostCacheDir, n))
-  .find((p) => p.endsWith(".app") && fs.statSync(p).isDirectory());
-if (!hostAppSrc) {
-  throw new Error(`No .app found inside ${hostCacheDir}`);
+  const hostCacheDir = path.join(rootDir, ".engine", manifest.engineVersion, "darwin-arm64");
+  hostAppSrc = fs
+    .readdirSync(hostCacheDir)
+    .map((n) => path.join(hostCacheDir, n))
+    .find((p) => p.endsWith(".app") && fs.statSync(p).isDirectory());
+  if (!hostAppSrc) {
+    throw new Error(`No .app found inside ${hostCacheDir}`);
+  }
 }
+// Refuse to package a native GPU bundle on top of a pre-3C or plain Chromium host.
+assertNativeGpuHost(hostAppSrc, "darwin");
+const resolvedEngineVersion = resolveHostEngineVersion(hostAppSrc, "darwin", {
+  explicitVersion: engineVersionOverride,
+  isOverride: Boolean(chromiumAppArg),
+  manifestEngineVersion: manifest.engineVersion,
+});
 
 const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zan-mac-release-"));
 try {
@@ -297,14 +323,16 @@ try {
   console.log(`Cloning ${path.basename(hostAppSrc)} -> Zan.app ...`);
   run("ditto", [hostAppSrc, appPath]);
 
-  // 3. Embed built shell/public into Zan.app/Contents/Resources/zan-shell + zan-version.json
+  // 3. Embed native GPU UI library into Zan.app/Contents/Resources/libzan_invar_shell.dylib + zan-version.json
   const bundledShellDir = path.join(appPath, "Contents", "Resources", "zan-shell");
   fs.rmSync(bundledShellDir, { recursive: true, force: true });
-  fs.mkdirSync(bundledShellDir, { recursive: true });
-  run("ditto", [shellPublicDir, bundledShellDir]);
+  const invarDylibOut = path.join(appPath, "Contents", "Resources", "libzan_invar_shell.dylib");
+  fs.mkdirSync(path.dirname(invarDylibOut), { recursive: true });
+  fs.copyFileSync(invarLibPath, invarDylibOut);
+  fs.chmodSync(invarDylibOut, 0o755);
   fs.writeFileSync(
     path.join(appPath, "Contents", "Resources", "zan-version.json"),
-    `${JSON.stringify({ version, engineVersion: manifest.engineVersion, platform: "darwin-arm64" }, null, 2)}\n`,
+    `${JSON.stringify({ version, engineVersion: resolvedEngineVersion, hostSource: chromiumAppArg ? "override" : "manifest", platform: "darwin-arm64" }, null, 2)}\n`,
   );
 
   // 4. Compile native arm64 Mach-O ZanLauncher and Go zan-updater
@@ -465,6 +493,10 @@ try {
 
     codesignTarget(fwBundle, { withJitEntitlements: false });
   }
+
+  // Sign the embedded Pion + Invar native GPU UI dylib inside-out before sealing Zan.app
+  // so macOS Hardened Runtime + Apple Notarization accept the Mach-O library in Contents/Resources.
+  codesignTarget(invarDylibOut, { withJitEntitlements: false, hardenedRuntime: true });
 
   // P1-11: Sign zan-updater with the same AFK TeamID + Hardened Runtime (no JIT entitlements)
   // so macOS App Management permits atomic swap of /Applications/Zan.app.

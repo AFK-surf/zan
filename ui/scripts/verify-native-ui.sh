@@ -15,6 +15,7 @@ if grep -rn --include='*.pion' "<lg::TextField\|<lg::Button" "$ROOT/ui/packages/
   echo "ERROR: unauthorized <lg::TextField>/<lg::Button> found in ui/packages/{zan_shell,shell_ui} (use flat controls)" >&2
   exit 1
 fi
+bash "$ROOT/ui/scripts/check-pr-budget.sh"
 
 # 1b. Run pure C++20 offline state machine unit tests (-Wall -Wextra -Werror).
 # Fail loudly if no C++20 compiler is available (never silently skip a gate).
