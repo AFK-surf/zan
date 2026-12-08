@@ -127,14 +127,21 @@ struct FilePath {
   string p;
   FilePath() = default;
   explicit FilePath(string s) : p(std::move(s)) {}
+  bool empty() const { return p.empty(); }
   FilePath BaseName() const {
     auto pos = p.find_last_of('/');
     return FilePath(pos == string::npos ? p : p.substr(pos + 1));
   }
   string AsUTF8Unsafe() const { return p; }
   bool operator==(const FilePath& o) const { return p == o.p; }
+  bool operator!=(const FilePath& o) const { return p != o.p; }
   bool operator<(const FilePath& o) const { return p < o.p; }
 };
+
+template <class Fn>
+auto BindOnce(Fn fn) {
+  return fn;
+}
 
 struct DictValue;
 struct Value {
@@ -312,6 +319,13 @@ struct GlobalBrowserCollection {
   }
 };
 
+struct ProfileAttributesEntry {
+  base::FilePath path;
+  bool omitted = false;
+  base::FilePath GetPath() const { return path; }
+  bool IsOmitted() const { return omitted; }
+};
+
 struct ProfileAttributesStorage {
   struct Observer {
     virtual ~Observer() = default;
@@ -319,8 +333,18 @@ struct ProfileAttributesStorage {
     virtual void OnProfileAdded(const base::FilePath&) {}
   };
   std::set<Observer*> observers;
+  std::vector<ProfileAttributesEntry*> entries;
   void AddObserver(Observer* o) { observers.insert(o); }
   void RemoveObserver(Observer* o) { observers.erase(o); }
+  ProfileAttributesEntry* GetProfileAttributesWithPath(const base::FilePath& p) {
+    for (auto* e : entries) {
+      if (e && e->path == p) return e;
+    }
+    return nullptr;
+  }
+  std::vector<ProfileAttributesEntry*> GetAllProfilesAttributes() {
+    return entries;
+  }
 };
 
 struct ProfileManagerObserver {
@@ -333,9 +357,14 @@ struct ProfileManagerObserver {
 struct ProfileManager {
   ProfileAttributesStorage storage;
   std::set<ProfileManagerObserver*> observers;
+  base::FilePath last_used;
   void AddObserver(ProfileManagerObserver* o) { observers.insert(o); }
   void RemoveObserver(ProfileManagerObserver* o) { observers.erase(o); }
   ProfileAttributesStorage& GetProfileAttributesStorage() { return storage; }
+  base::FilePath GetLastUsedProfileDir() { return last_used; }
+  static base::FilePath GetGuestProfilePath() {
+    return base::FilePath("/ud/Guest Profile");
+  }
   void NotifyMarkedForPermanentDeletion(Profile* p) {
     for (auto* o : observers) o->OnProfileMarkedForPermanentDeletion(p);
   }
@@ -409,6 +438,63 @@ views::Widget* WidgetForBrowser(BrowserWindowInterface* b) {
 
 bool IsMemberBrowser(BrowserWindowInterface* b);
 
+struct ZanSharedStore {
+  static bool IsSafeProfileId(const string& id) { return !id.empty(); }
+  static ZanSharedStore* GetInstance() { return nullptr; }
+  template <class Cb>
+  void DeleteProfile(const string&, uintptr_t, Cb, const string&, bool) {}
+};
+
+bool& OrphanReconcileNeeded() {
+  static bool needed = true;
+  return needed;
+}
+
+bool IsProfileDeletionCommitted(const string& pid, const base::FilePath&) {
+  return GlobalProfileMigrationGate().state(pid) ==
+         ProfileMigrationState::kDeleting;
+}
+
+bool IsRegularNonMemberHost(BrowserWindowInterface* b) {
+  return b && b->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
+         !IsMemberBrowser(b) && b->GetProfile() &&
+         !b->GetProfile()->IsOffTheRecord() &&
+         !b->GetProfile()->IsGuestSession();
+}
+
+bool IsProfileIdDeletionInFlight(ProfileManager*,
+                                 const string& pid,
+                                 const base::FilePath& path) {
+  return IsProfileDeletionCommitted(pid, path);
+}
+
+bool IsProfileDeletionInFlight(const Profile* p) {
+  if (!p) return false;
+  const Profile* orig = p->GetOriginalProfile();
+  return IsProfileIdDeletionInFlight(
+      nullptr, (orig ? orig : p)->GetPath().BaseName().AsUTF8Unsafe(),
+      (orig ? orig : p)->GetPath());
+}
+
+bool HasRegularHostForProfile(const string& pid) {
+  bool found = false;
+  GlobalBrowserCollection::GetInstance()->ForEach(
+      [&](BrowserWindowInterface* b) {
+        if (IsRegularNonMemberHost(b) &&
+            b->GetProfile()->GetPath().BaseName().AsUTF8Unsafe() == pid) {
+          found = true;
+          return false;
+        }
+        return true;
+      });
+  return found;
+}
+
+void EnsureSurvivingHostAfterRemoval(ProfileManager*,
+                                     const string&,
+                                     const base::FilePath&,
+                                     const base::FilePath&) {}
+
 }  // namespace zan
 
 BrowserView* BrowserView::GetBrowserViewForBrowser(BrowserWindowInterface* b) {
@@ -456,11 +542,16 @@ struct ZanInvarSidebar {
     string space_id;
     string folder_id;
   };
+  static bool IsProfileDirectoryMarkedForDeletion(const base::FilePath&) {
+    return false;
+  }
   struct PendingArchive {
     string url;
     int32_t reply_surface_id = 1;
     uint64_t req_id = 1;
     std::unique_ptr<int> observer;
+    string profile_id = {};
+    base::FilePath profile_path = {};
   };
   BrowserWindowInterface* browser_ = nullptr;
   string active_profile_override_;
@@ -522,7 +613,7 @@ struct ZanInvarSidebar {
     + take(
         SIDEBAR_SRC,
         "    const std::string pid = GetActiveProfileId();",
-        "\n  }\n}\n\nvoid ZanInvarSidebar::RefreshSharedStoreState(",
+        "\n  }\n}\n\nvoid ZanInvarSidebar::MaybeReconcileOrphanedProfiles(",
     )
     + r"""
   }
@@ -634,6 +725,7 @@ struct ZanWindowGroup {
 struct ZanWindowGroupManager : public ProfileManagerObserver,
                                public ProfileAttributesStorage::Observer {
   std::map<BrowserWindowInterface*, std::shared_ptr<ZanWindowGroup>> groups_;
+  std::set<string> profiles_with_open_host_on_commit_;
   std::set<BrowserWindowInterface*> member_browsers_;
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>
       profile_manager_observation_{this};
@@ -964,6 +1056,7 @@ int main() {
                src_sb.pending_archives_.empty(),
            "P2-4: kInsertedIntoOtherTabStrip cancelled pending archive with 0 ghost writes");
     mgr->groups_.clear();
+    col->browsers.clear();
   }
 
   // 4. Normal Host close (NOT deleting): closes members normally, AND

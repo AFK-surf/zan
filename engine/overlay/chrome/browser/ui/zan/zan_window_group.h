@@ -2,11 +2,13 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_WINDOW_GROUP_H_
 
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "base/callback_list.h"
 #include "base/containers/flat_map.h"
+#include "base/files/file_path.h"
 #include "base/memory/raw_ptr.h"
 #include "base/no_destructor.h"
 #include "base/scoped_multi_source_observation.h"
@@ -44,6 +46,33 @@ bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
                                     views::Widget* host_widget);
 void DetachMemberWindowPlatform(views::Widget* member_widget,
                                 views::Widget* host_widget);
+
+// Shared reconciliation retry flag set when ZanSharedStore::DeleteProfile fails
+// on permanent removal and cleared by ZanInvarSidebar::MaybeReconcileOrphanedProfiles.
+bool& OrphanReconcileNeeded();
+
+// Native Chromium single-source-of-truth profile deletion queries:
+// - Committed: irreversible deletion (`kDeleting` or `MARKED` on disk).
+// - InFlight: Committed OR Chromium currently holds a
+//   `ProfileKeepAliveOrigin::kProfileDeletionProcess` keep-alive (covering
+//   cancellable `SCHEDULING` from BOTH Zan Settings and native Profile Picker;
+//   on Stay/cancel Chromium's `~ScopedProfileKeepAlive` releases the keep-alive
+//   via a posted UI task under `kDestroyProfileOnBrowserClose`, and ordinary
+//   manual window closes never acquire it).
+bool IsProfileDeletionCommitted(const std::string& profile_id,
+                                const base::FilePath& profile_path);
+bool IsProfileIdDeletionInFlight(ProfileManager* pm,
+                                 const std::string& profile_id,
+                                 const base::FilePath& profile_path);
+bool IsProfileDeletionInFlight(const Profile* profile);
+bool HasRegularHostForProfile(const std::string& profile_id);
+bool HasSurvivingRegularHost(const std::string& excluding_profile_id);
+void EnsureSurvivingHostWindowForProfile(const std::string& deleted_pid,
+                                         Profile* survivor);
+void EnsureSurvivingHostAfterRemoval(ProfileManager* pm,
+                                     const std::string& deleted_pid,
+                                     const base::FilePath& deleted_path,
+                                     const base::FilePath& fallback_path);
 
 // Route D single-window multi-Profile container:
 // One top-level host Browser owns the sole ZanShellView sidebar, while
@@ -144,6 +173,7 @@ class ZanWindowGroupManager : public BrowserCollectionObserver,
 
   base::flat_map<BrowserWindowInterface*, std::unique_ptr<ZanWindowGroup>>
       groups_;
+  std::set<std::string> profiles_with_open_host_on_commit_;
   ActiveProfileChangedCallbackList active_profile_changed_callbacks_;
   base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
       browser_collection_observation_{this};
