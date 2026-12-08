@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/AFK-surf/zan/updater/internal/delta"
+	"github.com/AFK-surf/zan/updater/internal/installer"
 	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/platform"
@@ -324,7 +325,8 @@ func stageLayerB(
 	// Determine staging root (Windows installed mode stages inside INSTDIR\.staging-app-<ver>\
 	// so ACL + atomic rename stay on the same NTFS volume).
 	var stageParent string
-	if cfg.Bundle.Platform == "win32-x64" && cfg.ActivateWindowsApp != nil && cfg.InstallRoot != "" {
+	stageInInstallRoot := cfg.Bundle.Platform == "win32-x64" && cfg.ActivateWindowsApp != nil && cfg.InstallRoot != ""
+	if stageInInstallRoot {
 		stageParent = cfg.InstallRoot
 	} else {
 		stageParent = cfg.Paths.StagedDir
@@ -341,10 +343,74 @@ func stageLayerB(
 		_ = os.RemoveAll(stagedDir)
 		return nil, err
 	}
+	var stageLock *state.FileLock
+	stageLockPath := stagedDir + ".lock"
+	if stageInInstallRoot {
+		var ok bool
+		stageLock, ok, err = state.TryLock(stageLockPath)
+		if err != nil || !ok {
+			_ = os.RemoveAll(stagedDir)
+			return nil, fmt.Errorf("lock staging dir: %w", err)
+		}
+		rootLock, okRoot, errRoot := state.TryLock(filepath.Join(cfg.InstallRoot, ".install.lock"))
+		if errRoot != nil || !okRoot {
+			stageLock.Unlock()
+			_ = os.Remove(stageLockPath)
+			_ = os.RemoveAll(stagedDir)
+			if errRoot != nil {
+				return nil, fmt.Errorf("acquire install root lock: %w", errRoot)
+			}
+			return nil, errors.New("another Zan installation or update is in progress")
+		}
+		recErr := installer.RecordOwnedStagingDir(cfg.InstallRoot, filepath.Base(stagedDir))
+		rootLock.Unlock()
+		if recErr != nil {
+			stageLock.Unlock()
+			_ = os.Remove(stageLockPath)
+			_ = os.RemoveAll(stagedDir)
+			return nil, fmt.Errorf("record staging ownership: %w", recErr)
+		}
+	}
 	keepStaged := false
 	defer func() {
 		if !keepStaged {
-			_ = os.RemoveAll(stagedDir)
+			if stageInInstallRoot {
+				// Only remove stagedDir while holding the install-root lock so
+				// directory removal and manifest unregistration stay consistent.
+				// If root lock remains contended past the bounded wait, keep
+				// stagedDir on disk (still registered) for subsequent cleanup.
+				var rootLock *state.FileLock
+				deadline := time.Now().Add(600 * time.Millisecond)
+				for {
+					lk, ok, err := state.TryLock(filepath.Join(cfg.InstallRoot, ".install.lock"))
+					if err == nil && ok {
+						rootLock = lk
+						break
+					}
+					if time.Now().After(deadline) {
+						break
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+				if rootLock != nil {
+					base := filepath.Base(stagedDir)
+					// Unrecord ownership BEFORE deleting stagedDir so a disk-full
+					// marker write failure keeps stagedDir on disk & retryable
+					// instead of leaving a dangling ownership entry.
+					if unrecErr := installer.UnrecordOwnedStagingDir(cfg.InstallRoot, base); unrecErr == nil {
+						if remErr := os.RemoveAll(stagedDir); remErr != nil {
+							_ = installer.RecordOwnedStagingDir(cfg.InstallRoot, base)
+						}
+					}
+					rootLock.Unlock()
+				}
+			} else {
+				_ = os.RemoveAll(stagedDir)
+			}
+		}
+		if stageLock != nil {
+			stageLock.Unlock()
+			_ = os.Remove(stageLockPath)
 		}
 	}()
 
