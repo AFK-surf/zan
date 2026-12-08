@@ -40,6 +40,8 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_atc.h"
+#include "chrome/browser/ui/zan/zan_atc_matcher.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
@@ -758,6 +760,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+  atc_routed_subscription_ = {};
   window_group_subscription_ = {};
   shared_store_subscription_ = {};
   DetachSurface();
@@ -985,6 +988,7 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
     cached_archived_tabs_.clear();
     cached_tab_meta_by_url_.clear();
     cached_favorites_profile_id_.clear();
+    cached_atc_rules_.clear();
     return;
   }
   const std::string pid = ProfileIdFor(prof);
@@ -1020,6 +1024,11 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
         cached_spaces_ = spaces->Clone();
       } else {
         cached_spaces_.clear();
+      }
+      if (const base::ListValue* atc = global->FindList("atcRules")) {
+        cached_atc_rules_ = atc->Clone();
+      } else {
+        cached_atc_rules_.clear();
       }
     }
   }
@@ -1206,6 +1215,80 @@ bool ZanInvarSidebar::Init() {
           base::BindRepeating(&ZanInvarSidebar::OnActiveProfileChanged,
                               weak_factory_.GetWeakPtr()));
     }
+    if (auto* atc = ZanAtcRouter::GetInstance()) {
+      atc->EnsureInitialized();
+      auto apply_routed_space = [this](const std::string& space_id,
+                                       const std::string& profile_id,
+                                       int tab_id, bool activate_space) {
+        if (space_id.empty()) {
+          return;
+        }
+        if (activate_space) {
+          active_space_id_ = space_id;
+        }
+        const std::string pid =
+            !profile_id.empty() ? profile_id : GetActiveProfileId();
+        int effective_tab_id = tab_id;
+        if (effective_tab_id <= 0 && activate_space) {
+          if (BrowserWindowInterface* active = GetActiveBrowser()) {
+            if (TabStripModel* model = active->GetTabStripModel()) {
+              if (content::WebContents* wc = model->GetActiveWebContents()) {
+                effective_tab_id =
+                    sessions::SessionTabHelper::IdForTab(wc).id();
+              }
+            }
+          }
+        }
+        if (effective_tab_id > 0 && !pid.empty()) {
+          tab_placements_by_profile_[pid][effective_tab_id].space_id = space_id;
+        }
+        if (activate_space && !cached_spaces_.empty()) {
+          ReconcileActiveSpaceId();
+        }
+      };
+      if (auto pending = atc->TakePendingRoutedSpace(browser_)) {
+        apply_routed_space(pending->space_id, pending->profile_id,
+                           pending->tab_id, pending->activate_space);
+      }
+      atc_routed_subscription_ = atc->RegisterSpaceRoutedCallback(
+          base::BindRepeating(
+              [](base::WeakPtr<ZanInvarSidebar> self,
+                 BrowserWindowInterface* host, const std::string& space_id,
+                 const std::string& profile_id, int tab_id,
+                 bool activate_space) {
+                if (!self || host != self->browser_ || space_id.empty()) {
+                  return;
+                }
+                if (activate_space) {
+                  self->active_space_id_ = space_id;
+                }
+                const std::string pid = !profile_id.empty()
+                                            ? profile_id
+                                            : self->GetActiveProfileId();
+                int effective_tab_id = tab_id;
+                if (effective_tab_id <= 0 && activate_space) {
+                  if (BrowserWindowInterface* active =
+                          self->GetActiveBrowser()) {
+                    if (TabStripModel* model = active->GetTabStripModel()) {
+                      if (content::WebContents* wc =
+                              model->GetActiveWebContents()) {
+                        effective_tab_id =
+                            sessions::SessionTabHelper::IdForTab(wc).id();
+                      }
+                    }
+                  }
+                }
+                if (effective_tab_id > 0 && !pid.empty()) {
+                  self->tab_placements_by_profile_[pid][effective_tab_id]
+                      .space_id = space_id;
+                }
+                if (activate_space && !self->cached_spaces_.empty()) {
+                  self->ReconcileActiveSpaceId();
+                }
+                self->PushSnapshot();
+              },
+              weak_factory_.GetWeakPtr()));
+    }
     if (auto* store = ZanSharedStore::GetInstance()) {
       shared_store_subscription_ = store->RegisterChangeCallback(
           base::BindRepeating(
@@ -1214,6 +1297,11 @@ bool ZanInvarSidebar::Init() {
                 if (!self) {
                   return;
                 }
+                Profile* host_prof =
+                    self->browser_ ? self->browser_->GetProfile() : nullptr;
+                const bool host_is_private = !host_prof ||
+                                             host_prof->IsOffTheRecord() ||
+                                             host_prof->IsGuestSession();
                 const std::string* scope = payload.FindString("scope");
                 const std::string* changed_pid =
                     payload.FindString("profileId");
@@ -1222,6 +1310,14 @@ bool ZanInvarSidebar::Init() {
                     if (const base::ListValue* remaining_spaces =
                             data->FindList("spaces")) {
                       self->cached_spaces_ = remaining_spaces->Clone();
+                    }
+                    if (!host_is_private) {
+                      if (const base::ListValue* updated_atc =
+                              data->FindList("atcRules")) {
+                        self->cached_atc_rules_ = updated_atc->Clone();
+                      }
+                    } else {
+                      self->cached_atc_rules_.clear();
                     }
                     const std::string* del_sid =
                         data->FindString("deletedSpaceId");
@@ -2556,6 +2652,199 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "createAtcRule" || method == "toggleAtcRule" ||
+      method == "deleteAtcRule" || method == "routeExternalUrl") {
+    Profile* host_profile = browser_->GetProfile();
+    Profile* active_profile = active_browser->GetProfile();
+    if (!host_profile || host_profile->IsOffTheRecord() ||
+        host_profile->IsGuestSession() || !active_profile ||
+        active_profile->IsOffTheRecord() || active_profile->IsGuestSession()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("off_the_record_disallowed"));
+      return;
+    }
+    if (method == "routeExternalUrl") {
+      const std::string* raw_url = params.FindString("url");
+      GURL target_url = raw_url ? GURL(*raw_url) : GURL();
+      if (!target_url.is_valid() || !target_url.SchemeIsHTTPOrHTTPS()) {
+        Reply(reply_surface_id, req_id, false, base::Value("invalid_url"));
+        return;
+      }
+      auto* atc = ZanAtcRouter::GetInstance();
+      atc->EnsureInitialized();
+      const bool routed = atc->TryRouteExternalUrl(
+          target_url, active_browser, /*is_untrusted_launch=*/false);
+      base::DictValue res;
+      res.Set("routed", routed);
+      Reply(reply_surface_id, req_id, true, base::Value(std::move(res)));
+      return;
+    }
+    auto* store = ZanSharedStore::GetInstance();
+    if (!store) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("global_store_unavailable"));
+      return;
+    }
+    auto send_atc_reply = base::BindOnce(
+        [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+           bool ok, uint64_t /*ver*/, std::string err,
+           base::DictValue /*applied*/) {
+          if (!self) {
+            return;
+          }
+          self->Reply(sid, rid, ok,
+                      ok ? base::Value(true) : base::Value(std::move(err)));
+        },
+        weak_factory_.GetWeakPtr(), reply_surface_id, req_id);
+
+    if (method == "createAtcRule") {
+      const std::string* raw_pat = params.FindString("pattern");
+      const std::string normalized =
+          raw_pat ? NormalizeAtcPattern(*raw_pat) : std::string();
+      if (normalized.empty()) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("invalid_atc_pattern"));
+        return;
+      }
+      std::string target_space_id;
+      if (const base::Value* raw_sp = params.Find("targetSpaceId");
+          raw_sp && !raw_sp->is_none()) {
+        if (!raw_sp->is_string()) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("invalid_target_space"));
+          return;
+        }
+        target_space_id = raw_sp->GetString();
+      }
+      std::string target_profile_id;
+      if (const base::Value* raw_pid = params.Find("targetProfileId");
+          raw_pid && !raw_pid->is_none()) {
+        if (!raw_pid->is_string()) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("invalid_target_profile"));
+          return;
+        }
+        target_profile_id = raw_pid->GetString();
+      }
+      if (!target_space_id.empty()) {
+        bool found_space = false;
+        std::string space_owner_pid;
+        for (const base::Value& sp_item : cached_spaces_) {
+          const base::DictValue* sp = sp_item.GetIfDict();
+          const std::string* sid = sp ? sp->FindString("id") : nullptr;
+          if (sid && *sid == target_space_id) {
+            found_space = true;
+            space_owner_pid = EffectiveSpaceProfileId(*sp);
+            break;
+          }
+        }
+        if (!found_space) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("space_not_found"));
+          return;
+        }
+        if (!target_profile_id.empty() &&
+            target_profile_id != space_owner_pid) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("space_profile_mismatch"));
+          return;
+        }
+        target_profile_id = std::move(space_owner_pid);
+      }
+      if (target_profile_id.empty()) {
+        target_profile_id = GetActiveProfileId();
+        if (target_profile_id.empty()) {
+          target_profile_id = "Default";
+        }
+      }
+      if (!ZanSharedStore::IsSafeProfileId(target_profile_id)) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("invalid_target_profile"));
+        return;
+      }
+      ProfileManager* pm =
+          g_browser_process ? g_browser_process->profile_manager() : nullptr;
+      ProfileAttributesEntry* entry =
+          FindProfileEntryById(pm, target_profile_id);
+      if (GlobalProfileMigrationGate().state(target_profile_id) ==
+              ProfileMigrationState::kDeleting ||
+          (entry &&
+           IsProfileIdDeletionInFlight(pm, target_profile_id,
+                                       entry->GetPath()))) {
+        Reply(reply_surface_id, req_id, false, base::Value("profile_deleting"));
+        return;
+      }
+      if (!entry || entry->IsOmitted() ||
+          entry->GetPath() == ProfileManager::GetGuestProfilePath()) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("profile_not_found"));
+        return;
+      }
+      base::DictValue rule;
+      const std::string rule_id =
+          base::Uuid::GenerateRandomV4().AsLowercaseString();
+      rule.Set("id", rule_id);
+      rule.Set("pattern", normalized);
+      rule.Set("targetProfileId", target_profile_id);
+      if (!target_space_id.empty()) {
+        rule.Set("targetSpaceId", target_space_id);
+      }
+      rule.Set("enabled", true);
+      store->WriteGlobal(
+          MakeCollectionUpsertPatch("atcRules", std::move(rule)),
+          reinterpret_cast<uintptr_t>(this),
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+                 std::string created_id, std::string created_pattern, bool ok,
+                 uint64_t /*ver*/, std::string err,
+                 base::DictValue /*applied*/) {
+                if (!self) {
+                  return;
+                }
+                if (!ok) {
+                  self->Reply(sid, rid, false, base::Value(std::move(err)));
+                  return;
+                }
+                base::DictValue info;
+                info.Set("id", std::move(created_id));
+                info.Set("pattern", std::move(created_pattern));
+                self->Reply(sid, rid, true, base::Value(std::move(info)));
+              },
+              weak_factory_.GetWeakPtr(), reply_surface_id, req_id, rule_id,
+              normalized));
+      return;
+    }
+
+    if (method == "toggleAtcRule") {
+      const std::string* id = params.FindString("id");
+      auto enabled = params.FindBool("enabled");
+      if (!id || id->empty()) {
+        Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
+        return;
+      }
+      if (!enabled) {
+        Reply(reply_surface_id, req_id, false, base::Value("missing_enabled"));
+        return;
+      }
+      store->WriteGlobal(
+          MakeCollectionFieldPatch("atcRules", *id, "enabled",
+                                   base::Value(*enabled)),
+          reinterpret_cast<uintptr_t>(this), std::move(send_atc_reply));
+      return;
+    }
+
+    // deleteAtcRule
+    const std::string* id = params.FindString("id");
+    if (!id || id->empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value("missing_id"));
+      return;
+    }
+    store->WriteGlobal(MakeCollectionRemovePatch("atcRules", *id),
+                       reinterpret_cast<uintptr_t>(this),
+                       std::move(send_atc_reply));
+    return;
+  }
+
   if (method == "createProfile") {
     if (!profiles::IsProfileCreationAllowed()) {
       Reply(reply_surface_id, req_id, false,
@@ -2845,6 +3134,33 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     }
   }
   snap.Set("spaces", std::move(spaces_out));
+
+  base::ListValue atc_out;
+  if (!is_off_the_record) {
+    for (const base::Value& item : cached_atc_rules_) {
+      if (const base::DictValue* rule = item.GetIfDict()) {
+        const std::string* id = rule->FindString("id");
+        const std::string* pat = rule->FindString("pattern");
+        if (!id || id->empty() || !pat || pat->empty()) {
+          continue;
+        }
+        base::DictValue out;
+        out.Set("id", *id);
+        out.Set("pattern", *pat);
+        if (const std::string* sp = rule->FindString("targetSpaceId");
+            sp && !sp->empty()) {
+          out.Set("targetSpaceId", *sp);
+        }
+        if (const std::string* pid = rule->FindString("targetProfileId");
+            pid && !pid->empty()) {
+          out.Set("targetProfileId", *pid);
+        }
+        out.Set("enabled", rule->FindBool("enabled").value_or(true));
+        atc_out.Append(std::move(out));
+      }
+    }
+  }
+  snap.Set("atcRules", std::move(atc_out));
 
   base::ListValue favorites_out;
   if (cached_favorites_profile_id_ == active_profile_id) {

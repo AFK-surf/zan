@@ -32,6 +32,33 @@ constexpr char kHostApiJs[] = R"JS(
   };
 
   window.__zanEmit = (type, payload) => {
+    if (type === 'atcSpaceRouted' && payload && typeof payload.spaceId === 'string' && payload.spaceId) {
+      try {
+        if (typeof payload.tabId === 'number' && payload.tabId > 0) {
+          const raw = sessionStorage.getItem('zan.shell.tabSpaces.v1');
+          const map = raw ? JSON.parse(raw) : {};
+          if (map && typeof map === 'object') {
+            map[String(payload.tabId)] = payload.spaceId;
+            sessionStorage.setItem('zan.shell.tabSpaces.v1', JSON.stringify(map));
+          }
+        }
+        if (payload.activateSpace !== false) {
+          sessionStorage.setItem('zan.shell.activeSpace.v1', payload.spaceId);
+          if (typeof BroadcastChannel === 'function') {
+            const ch = new BroadcastChannel('zan-shell-cmd');
+            ch.postMessage({
+              id: 'atc-' + Date.now() + '-' + (nextId++),
+              type: 'selectSpace',
+              spaceId: payload.spaceId,
+              targetWindowId: payload.windowId || undefined,
+            });
+            ch.close();
+          }
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    }
     const set = listeners.get(type);
     if (set) {
       for (const fn of set) {

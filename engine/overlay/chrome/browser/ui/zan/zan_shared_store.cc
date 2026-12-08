@@ -1,6 +1,9 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <set>
 #include <utility>
@@ -401,6 +404,43 @@ base::FilePath ZanSharedStore::ResolveRootDir() {
   return root_dir_;
 }
 
+ZanSharedStore::SyncReadStatus ZanSharedStore::ReadGlobalSync(
+    base::DictValue* out_global) {
+  if (out_global) {
+    out_global->clear();
+  }
+  const base::FilePath root = ResolveRootDir();
+  if (root.empty()) {
+    return SyncReadStatus::kError;
+  }
+  const base::FilePath path = root.AppendASCII("global.json");
+  errno = 0;
+  std::ifstream in(std::filesystem::path(path.value()), std::ios::binary);
+  if (!in.is_open()) {
+    return (errno == ENOENT) ? SyncReadStatus::kNotFound
+                             : SyncReadStatus::kError;
+  }
+  std::string raw;
+  char ch = '\0';
+  while (in.get(ch)) {
+    if (raw.size() >= kMaxStateFileBytes) {
+      return SyncReadStatus::kError;
+    }
+    raw.push_back(ch);
+  }
+  if (in.bad()) {
+    return SyncReadStatus::kError;
+  }
+  auto parsed = base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
+  if (!parsed) {
+    return SyncReadStatus::kError;
+  }
+  if (out_global) {
+    *out_global = std::move(*parsed);
+  }
+  return SyncReadStatus::kOk;
+}
+
 void ZanSharedStore::EnsureGlobalLoadedOnIo(const base::FilePath& root) {
   if (io_global_loaded_ && io_global_status_ != FileStatus::kError) {
     return;
@@ -667,6 +707,7 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteProfileOnIo(
     base::DictValue candidate = io_global_.Clone();
     bool global_changed = false;
 
+    std::set<std::string> removed_space_ids;
     if (const base::ListValue* spaces = io_global_.FindList("spaces")) {
       base::ListValue remaining;
       bool removed_any = false;
@@ -678,6 +719,10 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteProfileOnIo(
             (owner && !owner->empty()) ? *owner : "Default";
         if (owner_id == profile_id) {
           removed_any = true;
+          if (const std::string* sid = dict ? dict->FindString("id") : nullptr;
+              sid && !sid->empty()) {
+            removed_space_ids.insert(*sid);
+          }
           continue;
         }
         remaining.Append(item.Clone());
@@ -695,6 +740,10 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteProfileOnIo(
           if (!spaces->empty()) {
             if (const auto* first = (*spaces)[0].GetIfDict()) {
               base::DictValue rebound = first->Clone();
+              if (const std::string* rsid = rebound.FindString("id");
+                  rsid && !rsid->empty()) {
+                removed_space_ids.erase(*rsid);
+              }
               rebound.Set("profileId", rebind_target);
               remaining.Append(std::move(rebound));
             }
@@ -713,7 +762,13 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteProfileOnIo(
         const auto* dict = item.GetIfDict();
         const std::string* target_pid =
             dict ? dict->FindString("targetProfileId") : nullptr;
-        if (target_pid && *target_pid == profile_id) {
+        const std::string* target_sid =
+            dict ? dict->FindString("targetSpaceId") : nullptr;
+        const bool matches_profile = target_pid && *target_pid == profile_id;
+        const bool matches_removed_space =
+            (!target_pid || target_pid->empty()) && target_sid &&
+            removed_space_ids.contains(*target_sid);
+        if (matches_profile || matches_removed_space) {
           removed_atc = true;
           continue;
         }
@@ -1106,9 +1161,27 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
     }
   }
 
-  // Step 2: Commit updated global.json; roll back owner Profile on failure.
+  // Step 2: Commit updated global.json (also re-homing any ATC rules targeting
+  // the deleted Space onto `fallback_space_id` in the same owner Profile); roll
+  // back owner Profile on failure.
   base::DictValue global_candidate = io_global_.Clone();
   global_candidate.Set("spaces", remaining.Clone());
+  std::optional<base::ListValue> updated_atc_rules;
+  if (base::ListValue* atc_rules = global_candidate.FindList("atcRules")) {
+    bool atc_changed = false;
+    for (base::Value& item : *atc_rules) {
+      if (base::DictValue* rd = item.GetIfDict()) {
+        const std::string* target_sid = rd->FindString("targetSpaceId");
+        if (target_sid && *target_sid == space_id) {
+          rd->Set("targetSpaceId", fallback_space_id);
+          atc_changed = true;
+        }
+      }
+    }
+    if (atc_changed) {
+      updated_atc_rules = atc_rules->Clone();
+    }
+  }
   auto gjson = base::WriteJson(global_candidate);
   if (!gjson || gjson->size() > kMaxStateFileBytes ||
       !WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
@@ -1127,6 +1200,9 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteSpaceOnIo(
   out.ok = true;
   out.global_updated = true;
   out.updated_global_patch.Set("spaces", std::move(remaining));
+  if (updated_atc_rules) {
+    out.updated_global_patch.Set("atcRules", std::move(*updated_atc_rules));
+  }
   out.updated_global_patch.Set("deletedSpaceId", space_id);
   out.updated_global_patch.Set("fallbackSpaceId", fallback_space_id);
   out.updated_global_patch.Set("ownerProfileId", target_owner_pid);

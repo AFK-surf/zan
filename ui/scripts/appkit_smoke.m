@@ -30,6 +30,10 @@ static char g_last_move_tab[256] = {0};
 static int g_move_tab_count = 0;
 static int g_move_tab_to_folder_count = 0;
 static int g_set_tab_pinned_count = 0;
+static int g_atc_create_count = 0;
+static int g_atc_toggle_count = 0;
+static int g_atc_delete_count = 0;
+static char g_last_atc_create[256] = {0};
 static int g_reload_count = 0;
 static int g_open_overlay_count = 0;
 static char g_last_open_overlay[256] = {0};
@@ -78,6 +82,18 @@ static void on_invoke(void *ctx, uint64_t req, const char *m, uint32_t n,
   }
   if (n == 12 && memcmp(m, "setTabPinned", 12) == 0) {
     g_set_tab_pinned_count++;
+  }
+  if (n == 13 && memcmp(m, "createAtcRule", 13) == 0 && p && l > 0) {
+    g_atc_create_count++;
+    size_t copy = l < sizeof(g_last_atc_create) - 1 ? l : sizeof(g_last_atc_create) - 1;
+    memcpy(g_last_atc_create, p, copy);
+    g_last_atc_create[copy] = '\0';
+  }
+  if (n == 13 && memcmp(m, "toggleAtcRule", 13) == 0) {
+    g_atc_toggle_count++;
+  }
+  if (n == 13 && memcmp(m, "deleteAtcRule", 13) == 0) {
+    g_atc_delete_count++;
   }
   if (n == 14 && memcmp(m, "executeCommand", 14) == 0 && p && l > 0) {
     NSString *ps = [[NSString alloc] initWithBytes:p length:l encoding:NSUTF8StringEncoding];
@@ -1008,6 +1024,214 @@ int main(int argc, const char **argv) {
     [boxR4 removeFromSuperview];
     detach(sidR4);
     [winR4 close];
+
+    // Gate 14 (Stage 3B-1): Air Traffic Control Tahoe Settings AppKit AX smoke
+    // (switch to Air Traffic tab, AXPress rule toggle/delete, create rule with selected Profile+Space, OTR hides controls).
+    NSWindow *winAtc = [[NSWindow alloc] initWithContentRect:NSMakeRect(140, 140, 960, 640)
+                                                   styleMask:NSWindowStyleMaskTitled
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+    winAtc.releasedWhenClosed = NO;
+    int sidAtc = attach("overlay", (uint32_t)(sizeof("overlay") - 1), 1, &vt, "atc14");
+    NSView *boxAtc = (__bridge NSView *)nv(sidAtc);
+    boxAtc.frame = winAtc.contentView.bounds;
+    [winAtc.contentView addSubview:boxAtc];
+    [winAtc orderFront:nil];
+    const char *snapAtc =
+        "{\"windowId\":\"ATC\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-home\","
+        "\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},"
+        "{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false}],"
+        "\"spaces\":[{\"id\":\"sp-home\",\"name\":\"Home\",\"profileId\":\"Default\"},"
+        "{\"id\":\"sp-work\",\"name\":\"Dev\",\"profileId\":\"Profile 1\"}],"
+        "\"atcRules\":[{\"id\":\"r-1\",\"pattern\":\"github.com/org\",\"targetProfileId\":\"Profile 1\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],"
+        "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}";
+    push(sidAtc, snapAtc, (uint32_t)strlen(snapAtc));
+    pump(0.25);
+    NSView<NSTextInputClient> *vAtc = (id)boxAtc.subviews.lastObject;
+    (void)[vAtc accessibilityChildren];
+    pump(0.15);
+    id atcNavBtn = ax_find_button(vAtc, @"Air Traffic");
+    if (!atcNavBtn || ![atcNavBtn accessibilityPerformPress]) {
+      fprintf(stderr, "FAIL: Gate 14 — Settings missing pressable Air Traffic category button\n");
+      return 54;
+    }
+    pump(0.20);
+    (void)[vAtc accessibilityChildren];
+    pump(0.15);
+    id atcTog = ax_find_button(vAtc, @"Toggle Rule github.com/org");
+    if (!atcTog) {
+      // Switch exposes AXCheckBox/AXSwitch via accessibilityPerformPress as well; search generically if not AXButton.
+      NSArray *stack = @[[vAtc accessibilityChildren] ?: @[]];
+      NSMutableArray *q = [NSMutableArray arrayWithArray:stack[0]];
+      while (q.count > 0 && !atcTog) {
+        id cur = q.firstObject;
+        [q removeObjectAtIndex:0];
+        if ([cur respondsToSelector:@selector(accessibilityLabel)] &&
+            [[cur accessibilityLabel] isEqualToString:@"Toggle Rule github.com/org"]) {
+          atcTog = cur;
+          break;
+        }
+        if ([cur respondsToSelector:@selector(accessibilityChildren)]) {
+          [q addObjectsFromArray:[cur accessibilityChildren] ?: @[]];
+        }
+      }
+    }
+    if (!atcTog || ![atcTog accessibilityPerformPress]) {
+      fprintf(stderr, "FAIL: Gate 14 — Toggle Rule github.com/org AXPress failed\n");
+      return 55;
+    }
+    pump(0.15);
+    if (g_atc_toggle_count != 1) {
+      fprintf(stderr, "FAIL: Gate 14 — expected 1 toggleAtcRule RPC (got %d)\n", g_atc_toggle_count);
+      return 56;
+    }
+    id atcDel = ax_find_button(vAtc, @"Delete Rule github.com/org");
+    if (!atcDel || ![atcDel accessibilityPerformPress]) {
+      fprintf(stderr, "FAIL: Gate 14 — Delete Rule github.com/org AXPress failed\n");
+      return 57;
+    }
+    pump(0.15);
+    if (g_atc_delete_count != 1) {
+      fprintf(stderr, "FAIL: Gate 14 — expected 1 deleteAtcRule RPC (got %d)\n", g_atc_delete_count);
+      return 58;
+    }
+    id atcProf = ax_find_button(vAtc, @"Target Profile: Work");
+    if (!atcProf || ![atcProf accessibilityPerformPress]) {
+      fprintf(stderr, "FAIL: Gate 14 — Target Profile: Work AXPress failed\n");
+      return 59;
+    }
+    pump(0.15);
+    (void)[vAtc accessibilityChildren];
+    pump(0.10);
+    id atcSp = ax_find_button(vAtc, @"Target Space: Dev");
+    if (!atcSp || ![atcSp accessibilityPerformPress]) {
+      fprintf(stderr, "FAIL: Gate 14 — Target Space: Dev AXPress failed\n");
+      return 60;
+    }
+    pump(0.10);
+    // Focus pattern field by clicking its AX frame, type "*.figma.com", press Add ATC Rule!
+    id atcField = nil;
+    {
+      NSMutableArray *q = [NSMutableArray arrayWithArray:[vAtc accessibilityChildren] ?: @[]];
+      while (q.count > 0 && !atcField) {
+        id cur = q.firstObject;
+        [q removeObjectAtIndex:0];
+        if ([cur respondsToSelector:@selector(accessibilityLabel)] &&
+            [[cur accessibilityLabel] isEqualToString:@"ATC Rule Pattern"]) {
+          atcField = cur;
+          break;
+        }
+        if ([cur respondsToSelector:@selector(accessibilityChildren)]) {
+          [q addObjectsFromArray:[cur accessibilityChildren] ?: @[]];
+        }
+      }
+    }
+    if (!atcField) {
+      fprintf(stderr, "FAIL: Gate 14 — missing ATC Rule Pattern AXTextField\n");
+      return 61;
+    }
+    NSRect frAtc = [atcField accessibilityFrame];
+    NSPoint ptAtc = [winAtc convertPointFromScreen:NSMakePoint(NSMidX(frAtc), NSMidY(frAtc))];
+    NSEvent *atcDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:ptAtc modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:winAtc.windowNumber context:nil eventNumber:201 clickCount:1 pressure:1.0];
+    NSEvent *atcUp = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:ptAtc modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:winAtc.windowNumber context:nil eventNumber:202 clickCount:1 pressure:1.0];
+    [vAtc mouseDown:atcDown];
+    [vAtc mouseUp:atcUp];
+    pump(0.10);
+    [vAtc insertText:@"*.figma.com" replacementRange:NSMakeRange(NSNotFound, 0)];
+    pump(0.15);
+    id atcAddBtn = ax_find_button(vAtc, @"Add ATC Rule");
+    if (!atcAddBtn || ![atcAddBtn accessibilityPerformPress]) {
+      fprintf(stderr, "FAIL: Gate 14 — Add ATC Rule AXPress failed\n");
+      return 62;
+    }
+    pump(0.15);
+    if (g_atc_create_count != 1 || strstr(g_last_atc_create, "\"pattern\":\"*.figma.com\"") == NULL ||
+        strstr(g_last_atc_create, "\"targetProfileId\":\"Profile 1\"") == NULL ||
+        strstr(g_last_atc_create, "\"targetSpaceId\":\"sp-work\"") == NULL) {
+      fprintf(stderr, "FAIL: Gate 14 — createAtcRule payload mismatch (count=%d last=%s)\n",
+              g_atc_create_count, g_last_atc_create);
+      return 63;
+    }
+    // Multi-profile layout bounds check (10 profiles must wrap inside 960pt Settings window).
+    const char *snapAtc10 =
+        "{\"windowId\":\"ATC\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-0\","
+        "\"profiles\":["
+        "{\"id\":\"Default\",\"name\":\"Workspace 0\",\"active\":true},"
+        "{\"id\":\"Profile 1\",\"name\":\"Workspace 1\",\"active\":false},"
+        "{\"id\":\"Profile 2\",\"name\":\"Workspace 2\",\"active\":false},"
+        "{\"id\":\"Profile 3\",\"name\":\"Workspace 3\",\"active\":false},"
+        "{\"id\":\"Profile 4\",\"name\":\"Workspace 4\",\"active\":false},"
+        "{\"id\":\"Profile 5\",\"name\":\"Workspace 5\",\"active\":false},"
+        "{\"id\":\"Profile 6\",\"name\":\"Workspace 6\",\"active\":false},"
+        "{\"id\":\"Profile 7\",\"name\":\"Workspace 7\",\"active\":false},"
+        "{\"id\":\"Profile 8\",\"name\":\"Workspace 8\",\"active\":false},"
+        "{\"id\":\"Profile 9\",\"name\":\"Workspace 9\",\"active\":false}],"
+        "\"spaces\":["
+        "{\"id\":\"sp-0\",\"name\":\"Alpha\",\"profileId\":\"Default\"},"
+        "{\"id\":\"sp-1\",\"name\":\"Beta\",\"profileId\":\"Default\"},"
+        "{\"id\":\"sp-2\",\"name\":\"Gamma\",\"profileId\":\"Default\"},"
+        "{\"id\":\"sp-3\",\"name\":\"Delta\",\"profileId\":\"Default\"},"
+        "{\"id\":\"sp-4\",\"name\":\"Epsilon\",\"profileId\":\"Default\"},"
+        "{\"id\":\"sp-5\",\"name\":\"Zeta\",\"profileId\":\"Default\"}],"
+        "\"atcRules\":[],"
+        "\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}";
+    push(sidAtc, snapAtc10, (uint32_t)strlen(snapAtc10));
+    pump(0.25);
+    (void)[vAtc accessibilityChildren];
+    pump(0.15);
+    NSRect winAtcFrame = winAtc.frame;
+    for (int pi = 0; pi < 10; ++pi) {
+      NSString *lbl = [NSString stringWithFormat:@"Target Profile: Workspace %d", pi];
+      id pb = ax_find_button(vAtc, lbl);
+      if (!pb) {
+        fprintf(stderr, "FAIL: Gate 14 — missing %s\n", lbl.UTF8String);
+        return 65;
+      }
+      NSRect pr = [pb accessibilityFrame];
+      if (NSMinX(pr) < NSMinX(winAtcFrame) - 1.0 || NSMaxX(pr) > NSMaxX(winAtcFrame) + 1.0) {
+        fprintf(stderr, "FAIL: Gate 14 — %s overflowed window x=%.1f..%.1f (win=%.1f..%.1f)\n",
+                lbl.UTF8String, NSMinX(pr), NSMaxX(pr), NSMinX(winAtcFrame), NSMaxX(winAtcFrame));
+        return 66;
+      }
+    }
+    id ws0Btn = ax_find_button(vAtc, @"Target Profile: Workspace 0");
+    if (!ws0Btn || ![ws0Btn accessibilityPerformPress]) {
+      fprintf(stderr, "FAIL: Gate 14 — Target Profile: Workspace 0 AXPress failed\n");
+      return 66;
+    }
+    pump(0.20);
+    (void)[vAtc accessibilityChildren];
+    pump(0.10);
+    const char *spaceNames[6] = {"Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"};
+    for (int si = 0; si < 6; ++si) {
+      NSString *lbl = [NSString stringWithFormat:@"Target Space: %s", spaceNames[si]];
+      id sb = ax_find_button(vAtc, lbl);
+      if (!sb) {
+        fprintf(stderr, "FAIL: Gate 14 — missing %s\n", lbl.UTF8String);
+        return 67;
+      }
+      NSRect sr = [sb accessibilityFrame];
+      if (NSMinX(sr) < NSMinX(winAtcFrame) - 1.0 || NSMaxX(sr) > NSMaxX(winAtcFrame) + 1.0) {
+        fprintf(stderr, "FAIL: Gate 14 — %s overflowed window x=%.1f..%.1f (win=%.1f..%.1f)\n",
+                lbl.UTF8String, NSMinX(sr), NSMaxX(sr), NSMinX(winAtcFrame), NSMaxX(winAtcFrame));
+        return 68;
+      }
+    }
+    // OTR hides Add ATC Rule
+    const char *snapAtcOtr =
+        "{\"windowId\":\"ATC\",\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,"
+        "\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}";
+    push(sidAtc, snapAtcOtr, (uint32_t)strlen(snapAtcOtr));
+    pump(0.20);
+    (void)[vAtc accessibilityChildren];
+    pump(0.10);
+    if (ax_find_button(vAtc, @"Add ATC Rule") != nil) {
+      fprintf(stderr, "FAIL: Gate 14 — OTR window must hide Add ATC Rule\n");
+      return 64;
+    }
+    [boxAtc removeFromSuperview];
+    detach(sidAtc);
+    [winAtc close];
 
     [boxA removeFromSuperview];
     [boxB removeFromSuperview];

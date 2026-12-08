@@ -7,6 +7,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/zan/zan_atc.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -86,6 +87,9 @@ ZanShellView::ZanShellView(
 #if BUILDFLAG(IS_MAC)
   EnsureMacSettingsMenuRouting();
 #endif
+  // Initialize Air Traffic Control router in BOTH default and --zan-invar-ui
+  // modes as soon as the first host window mounts.
+  ZanAtcRouter::GetInstance()->EnsureInitialized();
 
   if (IsInvarUiEnabled()) {
     invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());

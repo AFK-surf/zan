@@ -33,8 +33,15 @@ class ZanSharedStore {
   using ChangeCallbackList =
       base::RepeatingCallbackList<void(uintptr_t, const base::DictValue&)>;
 
+  enum class SyncReadStatus { kOk, kNotFound, kError };
+
   static ZanSharedStore* GetInstance();
   static bool IsSafeProfileId(const std::string& profile_id);
+
+  // Synchronous one-shot reader for `Zan/global.json` used only during process
+  // cold start so ATC can evaluate persisted rules before the first window or
+  // async ThreadPool read finishes.
+  SyncReadStatus ReadGlobalSync(base::DictValue* out_global);
 
   void ReadState(const std::string& profile_id, ReadCallback callback);
   void WriteGlobal(base::DictValue patch,

@@ -184,14 +184,16 @@ struct TabPlacement {
 
 struct DeleteRestoreSidebar {
   L cached_spaces_;
+  L cached_atc_rules_;
   string active_space_id_ = "lab";
   base::flat_map<string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
   void PushSnapshot() {}
   string GetActiveProfileId() { return "Default"; }
 
-  void ApplyDeleteBroadcast(const D& payload) {
+  void ApplyDeleteBroadcast(const D& payload, bool is_private = false) {
     auto* self = this;
+    const bool host_is_private = is_private;
 """
     + take(
         SIDEBAR_SRC,
@@ -396,6 +398,21 @@ int main() {
                  "work",
              "concurrent deleteSpace + restore lands on valid fallback Space");
     }
+  }
+
+  // 6b. OTR/Guest sidebar MUST NOT cache regular atcRules on deleteSpace broadcast.
+  {
+    DeleteRestoreSidebar otr_sb;
+    otr_sb.cached_atc_rules_ = L{D{{"id", "stale"}, {"pattern", "github.com"}}};
+    D bcast;
+    bcast.Set("scope", "deleteSpace");
+    bcast.Set("data", D{{"spaces", L{D{{"id", "s1"}}}},
+                        {"atcRules", L{D{{"id", "r1"}, {"pattern", "secret.corp"}}}},
+                        {"deletedSpaceId", "s2"},
+                        {"fallbackSpaceId", "s1"}});
+    otr_sb.ApplyDeleteBroadcast(bcast, /*is_private=*/true);
+    Expect(otr_sb.cached_atc_rules_.empty(),
+           "OTR/Guest sidebar clears and never caches atcRules on deleteSpace broadcast");
   }
 
   std::cout << "STORE_SIDEBAR_REGRESSION_OK (" << g_assertions

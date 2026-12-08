@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepoDir = path.resolve(scriptDir, "..", "..");
 const repoDir = path.resolve(process.argv[2] || defaultRepoDir);
-const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 22);
+const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 24);
 
 const applyScript = path.join(repoDir, "engine/scripts/apply-patches.mjs");
 const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, "engine-manifest.json"), "utf8"));

@@ -1172,6 +1172,368 @@ fn build_zan_settings_extra_general(
   )
 }
 
+let ov_kw_atc_rules : String = "air traffic control atc routing external links rules toggle delete enable disable"
+let ov_kw_atc_add : String = "air traffic control atc routing add rule pattern domain host url profile space external links"
+
+fn ov_atc_has_match(store : SidebarStore, query : String) -> Bool {
+  let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
+  if m(ov_kw_atc_rules) {
+    return true
+  }
+  if !store.is_off_the_record.get() && m(ov_kw_atc_add) {
+    return true
+  }
+  false
+}
+
+fn ov_atc_submit_new_rule(store : SidebarStore, raw : String) -> Unit {
+  let trimmed = raw.trim()
+  if trimmed == "" {
+    store.status_notice.set("Enter a URL pattern (e.g. github.com/org)")
+    return
+  }
+  let pid = store.new_atc_target_profile.untracked()
+  let sid = store.new_atc_target_space.untracked()
+  (store.invoke)("createAtcRule", json_obj_atc_rule(trimmed, pid, sid))
+}
+
+fn ov_atc_target_summary(store : SidebarStore, rule : AtcRuleItem) -> String {
+  let pname = if rule.target_profile_id == "" {
+    "Default"
+  } else {
+    let pr = store.profile_signal(rule.target_profile_id).get()
+    if pr.name != "" { pr.name } else { rule.target_profile_id }
+  }
+  if rule.target_space_id != "" {
+    let sp = store.space_signal(rule.target_space_id).get()
+    let sname = if sp.name != "" { sp.name } else { rule.target_space_id }
+    "\{pname} · \{sname}"
+  } else {
+    pname
+  }
+}
+
+/// Renders Zan's Air Traffic Control external link routing pane inside Tahoe Settings
+/// using strictly flat non-glass `shell_settings_*` controls (0 nested glass).
+fn build_zan_settings_atc(
+  parent : view::View,
+  store : SidebarStore,
+  filter_q : () -> String,
+) -> Unit {
+  let matches = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(filter_q(), kw) }
+
+  // Shared status/error notice.
+  parent.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(nb : view::View) -> Unit {
+    let _ = nb
+    .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+    .radius(view::Live::Is(10.0))
+    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+    let _ = <ui::Text
+      in={nb}
+      size={12.0}
+      color_by=>{lg::surface().warning}
+      text_by=>{store.status_notice.get()}
+    />
+  })
+
+  // 1. Existing ATC routing rules (read-only explanation in OTR/Guest).
+  shell_ui::shell_settings_group_dyn(
+    parent,
+    "External Link Routing",
+    fn() {
+      if store.is_off_the_record.get() {
+        "Air Traffic Control rules are disabled in Guest or Incognito windows."
+      } else {
+        "Links opened from external apps matching a rule open directly in the chosen Profile and Space."
+      }
+    },
+    fn() { matches(ov_kw_atc_rules) },
+    fn(g : view::View) -> Unit {
+      g.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(body : view::View) -> Unit {
+        let _ = body.gap(view::Live::Is(0.0))
+        body.show(fn() { store.atc_rule_ids.get().length() == 0 }, at_once=true, fn(emp : view::View) -> Unit {
+          let _ = emp.padding(view::Live::Is((16.0, 12.0, 16.0, 12.0)))
+          let _ = <ui::Text
+            in={emp}
+            size={12.0}
+            color_by=>{lg::surface().ink_secondary}
+            text="No routing rules yet. Add a domain or path pattern below."
+          />
+        })
+        body.each(
+          fn() { store.atc_rule_ids.get() },
+          fn(rid : String) { rid },
+          fn(slot : view::View, rid_sig : signals::Signal[String]) -> Unit {
+            let rid_now = fn() { rid_sig.get() }
+            let rule_now = fn() { store.atc_rule_signal(rid_now()).get() }
+            let _ = slot.box(fn(row : view::View) -> Unit {
+              let _ = row
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Between))
+              .min_height(view::Live::Is(Some(44.0)))
+              .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+              .gap(view::Live::Is(8.0))
+              let _ = row.box(fn(info : view::View) -> Unit {
+                let _ = info.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+                let _ = <ui::Text
+                  in={info}
+                  size={13.0}
+                  weight={500}
+                  lines={1}
+                  color_by=>{lg::surface().ink}
+                  text_by=>{rule_now().pattern}
+                />.allow_ellipsis(view::Live::Is(true))
+                let _ = <ui::Text
+                  in={info}
+                  size={11.0}
+                  lines={1}
+                  color_by=>{lg::surface().ink_secondary}
+                  text_by=>{ov_atc_target_summary(store, rule_now())}
+                />.allow_ellipsis(view::Live::Is(true))
+              })
+              let _ = row.box(fn(acts : view::View) -> Unit {
+                let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).rigid()
+                let _ = shell_ui::shell_settings_toggle(
+                  acts,
+                  fn() { rule_now().enabled },
+                  fn(next : Bool) -> Unit {
+                    (store.invoke)("toggleAtcRule", json_obj_str_bool(rid_sig.untracked(), "enabled", next))
+                  },
+                  fn() { "Toggle Rule " + rule_now().pattern },
+                )
+                let _ = shell_ui::shell_text_btn(
+                  acts,
+                  fn() { "Delete Rule " + rule_now().pattern },
+                  fn() { (store.invoke)("deleteAtcRule", json_obj_str("id", rid_sig.untracked())) },
+                  text_by=fn() { "Delete" },
+                )
+              })
+            })
+            shell_ui::shell_settings_rule(slot)
+          },
+          at_once=true,
+        )
+      })
+    },
+  )
+
+  // 2. Add new ATC rule (pattern + target Profile + optional target Space).
+  shell_ui::shell_settings_group(
+    parent,
+    "Add Rule",
+    "Examples: github.com/org, *.figma.com, linear.app",
+    fn() { !store.is_off_the_record.get() && matches(ov_kw_atc_add) },
+    fn(g : view::View) -> Unit {
+      // Pattern input + submit button.
+      let _ = g.box(fn(in_row : view::View) -> Unit {
+        let _ = in_row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        .gap(view::Live::Is(8.0))
+        ov_flat_settings_input(
+          in_row,
+          store.new_atc_pattern_field,
+          "github.com/org or *.figma.com",
+          "ATC Rule Pattern",
+          fn(v : String) -> Unit { ov_atc_submit_new_rule(store, v) },
+        )
+        let _ = shell_ui::shell_primary_btn(
+          in_row,
+          fn() { "Add ATC Rule" },
+          fn() { ov_atc_submit_new_rule(store, store.new_atc_pattern_field.text()) },
+          text_by=fn() { "Add Rule" },
+        )
+      })
+      shell_ui::shell_settings_rule(g)
+
+      // Target Profile selector (multi-row wrapped grid so 10+ Profiles stay inside card bounds).
+      let _ = g.box(fn(pr_sec : view::View) -> Unit {
+        let _ = pr_sec
+        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        .gap(view::Live::Is(8.0))
+        let _ = <ui::Text in={pr_sec} size={13.0} weight={500} color_by=>{lg::surface().ink} text="Target Profile" />
+        let profile_rows = fn() -> Array[Array[String]] {
+          let ids = store.profile_ids.get()
+          let rows : Array[Array[String]] = []
+          let mut cur : Array[String] = []
+          let mut cur_w = 0
+          for pid in ids {
+            let name = store.profile_signal(pid).get().name
+            let est = 28 + name.length() * 8
+            if cur.length() > 0 && (cur.length() >= 4 || cur_w + 6 + est > 440) {
+              rows.push(cur)
+              cur = []
+              cur_w = 0
+            }
+            if cur.length() > 0 {
+              cur_w = cur_w + 6
+            }
+            cur.push(pid)
+            cur_w = cur_w + est
+          }
+          if cur.length() > 0 {
+            rows.push(cur)
+          }
+          rows
+        }
+        let _ = pr_sec.box(fn(rows_box : view::View) -> Unit {
+          let _ = rows_box.gap(view::Live::Is(6.0))
+          rows_box.each(
+            profile_rows,
+            fn(r : Array[String]) { r.join("|") },
+            fn(rslot : view::View, row_sig : signals::Signal[Array[String]]) -> Unit {
+              let _ = rslot.box(fn(pills : view::View) -> Unit {
+                let _ = pills.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                pills.each(
+                  fn() { row_sig.get() },
+                  fn(pid : String) { pid },
+                  fn(slot : view::View, pid_sig : signals::Signal[String]) -> Unit {
+                    let pid_now = fn() { pid_sig.get() }
+                    let pr_now = fn() { store.profile_signal(pid_now()).get() }
+                    let active = fn() { store.new_atc_target_profile.get() == pid_now() }
+                    let _ = headless::button(
+                      slot,
+                      fn() { "Target Profile: " + pr_now().name },
+                      fn(_e) -> Unit {
+                        let next_pid = pid_sig.untracked()
+                        if store.new_atc_target_profile.untracked() != next_pid {
+                          store.new_atc_target_profile.set(next_pid)
+                          store.new_atc_target_space.set("")
+                        }
+                      },
+                      fn(b : view::View, btn : headless::Button) -> Unit {
+                        let _ = b
+                        .height(view::Live::Is(Some(28.0)))
+                        .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+                        .radius(view::Live::Is(8.0))
+                        .center()
+                        .ground(view::Live::By(fn() {
+                          if active() {
+                            lg::surface().accent
+                          } else if btn.hovered() || btn.pressed() {
+                            lg::surface().row_hover
+                          } else {
+                            lg::surface().card_secondary
+                          }
+                        }))
+                        let _ = <ui::Text
+                          in={b}
+                          size={12.0}
+                          weight={500}
+                          color_by=>{if active() { 0xFFFFFFFFL } else { lg::surface().ink }}
+                          text_by=>{pr_now().name}
+                        />
+                      },
+                    )
+                  },
+                  at_once=true,
+                )
+              })
+            },
+            at_once=true,
+          )
+        })
+      })
+      shell_ui::shell_settings_rule(g)
+
+      // Target Space selector (filtered to spaces belonging to selected Profile, multi-row wrapped).
+      let _ = g.box(fn(sp_sec : view::View) -> Unit {
+        let _ = sp_sec
+        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+        .gap(view::Live::Is(8.0))
+        let _ = <ui::Text in={sp_sec} size={13.0} weight={500} color_by=>{lg::surface().ink} text="Target Space" />
+        let space_rows = fn() -> Array[Array[String]] {
+          let pid = store.new_atc_target_profile.get()
+          let all_ids : Array[String] = [""]
+          for sid in store.space_ids.get() {
+            let sp = store.space_signal(sid).get()
+            if pid == "" || sp.profile_id == "" || sp.profile_id == pid {
+              all_ids.push(sid)
+            }
+          }
+          let rows : Array[Array[String]] = []
+          let mut cur : Array[String] = []
+          let mut cur_w = 0
+          for sid in all_ids {
+            let lbl = if sid == "" { "Default" } else { store.space_signal(sid).get().name }
+            let est = 28 + lbl.length() * 8
+            if cur.length() > 0 && (cur.length() >= 4 || cur_w + 6 + est > 440) {
+              rows.push(cur)
+              cur = []
+              cur_w = 0
+            }
+            if cur.length() > 0 {
+              cur_w = cur_w + 6
+            }
+            cur.push(sid)
+            cur_w = cur_w + est
+          }
+          if cur.length() > 0 {
+            rows.push(cur)
+          }
+          rows
+        }
+        let _ = sp_sec.box(fn(rows_box : view::View) -> Unit {
+          let _ = rows_box.gap(view::Live::Is(6.0))
+          rows_box.each(
+            space_rows,
+            fn(r : Array[String]) { r.join("|") },
+            fn(rslot : view::View, row_sig : signals::Signal[Array[String]]) -> Unit {
+              let _ = rslot.box(fn(pills : view::View) -> Unit {
+                let _ = pills.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                pills.each(
+                  fn() { row_sig.get() },
+                  fn(sid : String) { if sid == "" { "__default__" } else { sid } },
+                  fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
+                    let sid_now = fn() { sid_sig.get() }
+                    let lbl_now = fn() {
+                      let s = sid_now()
+                      if s == "" { "Default" } else { store.space_signal(s).get().name }
+                    }
+                    let active = fn() { store.new_atc_target_space.get() == sid_now() }
+                    let _ = headless::button(
+                      slot,
+                      fn() { "Target Space: " + lbl_now() },
+                      fn(_e) -> Unit { store.new_atc_target_space.set(sid_sig.untracked()) },
+                      fn(b : view::View, btn : headless::Button) -> Unit {
+                        let _ = b
+                        .height(view::Live::Is(Some(28.0)))
+                        .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+                        .radius(view::Live::Is(8.0))
+                        .center()
+                        .ground(view::Live::By(fn() {
+                          if active() {
+                            lg::surface().accent
+                          } else if btn.hovered() || btn.pressed() {
+                            lg::surface().row_hover
+                          } else {
+                            lg::surface().card_secondary
+                          }
+                        }))
+                        let _ = <ui::Text
+                          in={b}
+                          size={12.0}
+                          weight={500}
+                          color_by=>{if active() { 0xFFFFFFFFL } else { lg::surface().ink }}
+                          text_by=>{lbl_now()}
+                        />
+                      },
+                    )
+                  },
+                  at_once=true,
+                )
+              })
+            },
+            at_once=true,
+          )
+        })
+      })
+    },
+  )
+}
+
 /// Mounts Zan's transparent overlay surface directly via vendored `shell_ui`
 /// Omnibox Palette, Command Bar, Tab Search, and Tahoe Settings panel.
 pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
@@ -1429,6 +1791,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
     general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
+    atc_pane=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_atc(v, store, q) }),
+    atc_has_match=Some(fn(q : String) -> Bool { ov_atc_has_match(store, q) }),
   )
 
   // Re-focus and select-all whenever a palette opens or receives a fresh overlay `seq`

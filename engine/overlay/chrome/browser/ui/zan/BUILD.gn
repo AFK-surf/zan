@@ -20,6 +20,7 @@ source_set("zan_hooks") {
   public_deps = [
     ":zan_switches",
     "//base",
+    "//url",
   ]
   deps = [
     "//chrome/app:command_ids",
@@ -33,6 +34,10 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_atc.cc",
+    "zan_atc.h",
+    "zan_atc_matcher.cc",
+    "zan_atc_matcher.h",
     "zan_data_bridge.cc",
     "zan_data_bridge.h",
     "zan_extensions_bridge.cc",
@@ -120,6 +125,7 @@ source_set("zan") {
     "//components/download/public/common:public",
     "//components/history/core/browser",
     "//components/input",
+    "//components/keep_alive_registry",
     "//components/keyed_service/core",
     "//components/omnibox/browser",
     "//components/prefs",

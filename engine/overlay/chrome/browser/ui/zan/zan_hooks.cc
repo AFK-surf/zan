@@ -61,6 +61,11 @@ const Profile*& PendingMemberProfile() {
   return profile;
 }
 
+ExternalUrlRouter& ExternalUrlRouterSlot() {
+  static base::NoDestructor<ExternalUrlRouter> router;
+  return *router;
+}
+
 const char* MapCommandIdToAction(int command_id) {
   switch (command_id) {
     case IDC_FOCUS_LOCATION:
@@ -274,6 +279,25 @@ bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser) {
   }
   std::move(promoter).Run();
   return true;
+}
+
+void RegisterExternalUrlRouter(ExternalUrlRouter router) {
+  ExternalUrlRouterSlot() = std::move(router);
+}
+
+bool TryRouteExternalUrl(const GURL& url,
+                         BrowserWindowInterface* source_browser,
+                         bool is_untrusted_launch,
+                         bool open_in_background) {
+  if (!IsShellEnabled() || !url.is_valid()) {
+    return false;
+  }
+  ExternalUrlRouter& router = ExternalUrlRouterSlot();
+  if (!router) {
+    return false;
+  }
+  return router.Run(url, source_browser, is_untrusted_launch,
+                    open_in_background);
 }
 
 }  // namespace zan

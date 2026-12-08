@@ -83,6 +83,9 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   void EmitOverlayRequest(const base::Value& request);
   void EmitSharedStateChange(uintptr_t origin_id,
                              const base::DictValue& payload);
+  void EmitAtcSpaceRouted(const std::string& space_id,
+                          int tab_id,
+                          bool activate_space);
   void HandleInvoke(const base::ListValue& args);
   void Resolve(int request_id, base::Value result);
   void Reject(int request_id, const std::string& message);
@@ -110,6 +113,7 @@ class ZanHostHandler : public content::WebUIMessageHandler,
   base::CallbackListSubscription overlay_request_subscription_;
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
+  base::CallbackListSubscription atc_routed_subscription_;
   base::CallbackListSubscription will_discard_subscription_;
   base::ScopedObservation<blocked_content::UrlListManager,
                           blocked_content::UrlListManager::Observer>

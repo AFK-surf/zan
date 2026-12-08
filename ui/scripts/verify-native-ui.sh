@@ -39,6 +39,7 @@ CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/store_io_test.py"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/member_rescue_test.py"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/delete_lifecycle_test.py"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/multiprofile_ux_test.py"
+CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/atc_router_test.py"
 
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
 (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)

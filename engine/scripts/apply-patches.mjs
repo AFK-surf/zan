@@ -93,14 +93,231 @@ patchFile("chrome/browser/ui/webui/BUILD.gn", '"//chrome/browser/ui/zan"', (src)
   )
 );
 
-patchFile("chrome/browser/ui/startup/BUILD.gn", '"//chrome/browser/ui/zan:zan_switches"', (src) =>
-  replaceOnce(
+patchFile("chrome/browser/ui/startup/BUILD.gn", "ZAN_STARTUP_PUBLIC_HOOKS_V2", (src) => {
+  let out = src;
+  // Expose zan_hooks via source_set("startup") public_deps so BOTH
+  // //chrome/browser/ui/startup:impl and //chrome/browser:browser
+  // (chrome/browser/app_controller_mac.mm) can include zan_hooks.h cleanly
+  // under `gn check` without touching chrome/browser/BUILD.gn.
+  out = replaceOnce(
+    out,
+    '    public_deps += [\n      ":startup_tab",',
+    '    public_deps += [\n      ":startup_tab",\n      "//chrome/browser/ui/zan:zan_hooks",  # ZAN_STARTUP_PUBLIC_HOOKS_V2',
+    "startup_build_gn:public_zan_hooks_dep"
+  );
+  if (out.includes('      "//chrome/browser/ui/zan:zan_hooks",\n      "//chrome/browser/ui/zan:zan_switches",')) {
+    out = replaceOnce(
+      out,
+      '      "//chrome/browser/ui/zan:zan_hooks",\n      "//chrome/browser/ui/zan:zan_switches",',
+      '      "//chrome/browser/ui/zan:zan_switches",',
+      "startup_build_gn:dedupe_impl_zan_hooks_dep"
+    );
+  } else if (!out.includes('"//chrome/browser/ui/zan:zan_switches"')) {
+    out = replaceOnce(
+      out,
+      '    deps += [\n      ":startup_tab",\n      "//apps",',
+      '    deps += [\n      ":startup_tab",\n      "//apps",\n      "//chrome/browser/ui/zan:zan_switches",',
+      "startup_build_gn:impl_zan_switches_dep"
+    );
+  }
+  return out;
+});
+
+patchFile("chrome/browser/ui/startup/startup_browser_creator_impl.cc", "ZAN_ATC_EXTERNAL_LINKS_V2", (src) => {
+  let out = src;
+  // Upgrade cleanly from V1 if re-applied onto an already-patched tree.
+  const v1BlockStart =
+    "  // ZAN_ATC_EXTERNAL_LINKS_V1: Route matching external HTTP(S) links through";
+  const v1BlockEnd =
+    "  const bool create_new_browser =\n      !browser ||\n      browser->GetType() != BrowserWindowInterface::Type::TYPE_NORMAL;";
+  if (out.includes(v1BlockStart)) {
+    const s = out.indexOf(v1BlockStart);
+    const e = out.indexOf(v1BlockEnd, s);
+    if (s >= 0 && e > s) {
+      out = out.slice(0, s) + out.slice(e);
+    }
+    out = out.replace(
+      "  for (auto& tab : *zan_effective_tabs) {",
+      "  for (auto& tab : tabs) {"
+    );
+  }
+  if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"',
+      '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
+      "startup_browser_creator_impl:include_zan_hooks"
+    );
+  }
+  out = replaceOnce(
+    out,
+    `BrowserWindowInterface* StartupBrowserCreatorImpl::OpenURLsInBrowser(
+    BrowserWindowInterface* browser,
+    chrome::startup::IsProcessStartup process_startup,
+    const std::vector<GURL>& urls) {
+  StartupTabs tabs;
+  UrlsToTabs(urls, &tabs);
+  return OpenTabsInBrowser(browser, process_startup, tabs, TabOverWrite::kNo);
+}`,
+    `BrowserWindowInterface* StartupBrowserCreatorImpl::OpenURLsInBrowser(
+    BrowserWindowInterface* browser,
+    chrome::startup::IsProcessStartup process_startup,
+    const std::vector<GURL>& urls) {
+  // ZAN_ATC_EXTERNAL_LINKS_V2: Route direct external HTTP(S) URLs before
+  // creating a fallback window, honoring --open-in-background.
+  if (!headless::ShouldProcessHeadlessCommands() &&
+      (!profile_ ||
+       (!profile_->IsOffTheRecord() && !profile_->IsGuestSession())) &&
+      (!browser || !browser->GetProfile() ||
+       (!browser->GetProfile()->IsOffTheRecord() &&
+        !browser->GetProfile()->IsGuestSession())) &&
+      !command_line_->HasSwitch(switches::kIncognito) &&
+      !command_line_->HasSwitch(switches::kGuest) &&
+      !command_line_->HasSwitch(switches::kOpenInNewWindow)) {
+    const bool zan_open_in_bg =
+        command_line_->HasSwitch(switches::kOpenInBackground);
+    std::vector<GURL> zan_remaining_urls;
+    bool zan_any_routed = false;
+    for (const GURL& url : urls) {
+      if (url.SchemeIsHTTPOrHTTPS() &&
+          zan::TryRouteExternalUrl(url, browser, /*is_untrusted_launch=*/false,
+                                   zan_open_in_bg)) {
+        zan_any_routed = true;
+      } else {
+        zan_remaining_urls.push_back(url);
+      }
+    }
+    if (zan_any_routed) {
+      if (zan_remaining_urls.empty()) {
+        return browser;
+      }
+      StartupTabs remaining_tabs;
+      UrlsToTabs(zan_remaining_urls, &remaining_tabs);
+      return OpenTabsInBrowser(browser, process_startup, remaining_tabs,
+                               TabOverWrite::kNo);
+    }
+  }
+  StartupTabs tabs;
+  UrlsToTabs(urls, &tabs);
+  return OpenTabsInBrowser(browser, process_startup, tabs, TabOverWrite::kNo);
+}`,
+    "startup_browser_creator_impl:atc_open_urls"
+  );
+  out = replaceOnce(
+    out,
+    `  StartupTabs tabs = std::move(result.tabs);
+
+  // Return immediately if we start an async restore, since the remainder of
+  // that process is self-contained.`,
+    `  StartupTabs tabs = std::move(result.tabs);
+
+  // ZAN_ATC_EXTERNAL_LINKS_V2: Route ONLY true external command-line HTTP(S)
+  // URLs (both cold process startup and warm launches) BEFORE session restore
+  // or fallback window creation. Never route normal startup prefs_tabs,
+  // reset_tabs, NTP, or kPinned tabs.
+  if (result.launch_result == LaunchResult::kWithGivenUrls &&
+      !is_incognito_or_guest && !is_post_crash_launch &&
+      !profile_->IsGuestSession() &&
+      !headless::ShouldProcessHeadlessCommands() &&
+      !command_line_->HasSwitch(switches::kIncognito) &&
+      !command_line_->HasSwitch(switches::kGuest) &&
+      !command_line_->HasSwitch(switches::kOpenInNewWindow) &&
+      !command_line_->HasSwitch(switches::kSameTab)) {
+    const bool zan_open_in_bg =
+        command_line_->HasSwitch(switches::kOpenInBackground);
+    BrowserWindowInterface* zan_source =
+        GetExistingBrowserForOpenBehavior(profile_, process_startup);
+    StartupTabs zan_remaining;
+    bool zan_any_routed = false;
+    bool zan_any_cmd_remaining = false;
+    for (const auto& tab : tabs) {
+      if (tab.type == StartupTab::Type::kNormal &&
+          tab.url.SchemeIsHTTPOrHTTPS() &&
+          zan::TryRouteExternalUrl(tab.url, zan_source,
+                                   tab.is_untrusted_launch, zan_open_in_bg)) {
+        zan_any_routed = true;
+      } else {
+        if (tab.type == StartupTab::Type::kNormal &&
+            tab.url.SchemeIsHTTPOrHTTPS()) {
+          zan_any_cmd_remaining = true;
+        }
+        zan_remaining.push_back(tab);
+      }
+    }
+    if (zan_any_routed) {
+      if (!zan_any_cmd_remaining) {
+        return;
+      }
+      tabs = std::move(zan_remaining);
+    }
+  }
+
+  // Return immediately if we start an async restore, since the remainder of
+  // that process is self-contained.`,
+    "startup_browser_creator_impl:atc_determine_urls_and_launch"
+  );
+  return out;
+});
+
+patchFile("chrome/browser/app_controller_mac.mm", "ZAN_ATC_MAC_OPEN_URLS_V1", (src) => {
+  let out = replaceOnce(
     src,
-    '    deps += [\n      ":startup_tab",\n      "//apps",',
-    '    deps += [\n      ":startup_tab",\n      "//apps",\n      "//chrome/browser/ui/zan:zan_switches",',
-    "startup_build_gn:zan_switches_dep"
-  )
-);
+    '#include "chrome/browser/ui/browser_mac.h"',
+    '#include "chrome/browser/ui/browser_mac.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
+    "app_controller_mac:include_zan_hooks"
+  );
+  out = replaceOnce(
+    out,
+    `  BrowserWindowInterface* browser =
+      ProfileBrowserCollection::GetForProfile(profile)->FindTabbedBrowser();
+  int startupIndex = TabStripModel::kNoTab;`,
+    `  BrowserWindowInterface* browser =
+      ProfileBrowserCollection::GetForProfile(profile)->FindTabbedBrowser();
+  // ZAN_ATC_MAC_OPEN_URLS_V1: Route matching external HTTP(S) links BEFORE
+  // creating a fallback window (0-window Dock launch) and BEFORE closing a
+  // Host's sole NTP tab (which would close the Host and destroy a routed Member).
+  const StartupTabs* zan_effective_tabs = &tabs;
+  StartupTabs zan_remaining_tabs;
+  if (!profile->IsOffTheRecord() && !profile->IsGuestSession()) {
+    bool zan_any_routed = false;
+    for (const auto& tab : tabs) {
+      if (tab.type == StartupTab::Type::kNormal &&
+          tab.url.SchemeIsHTTPOrHTTPS() &&
+          zan::TryRouteExternalUrl(tab.url, browser, tab.is_untrusted_launch,
+                                   /*open_in_background=*/false)) {
+        zan_any_routed = true;
+      } else {
+        zan_remaining_tabs.push_back(tab);
+      }
+    }
+    if (zan_any_routed) {
+      if (zan_remaining_tabs.empty()) {
+        return;
+      }
+      zan_effective_tabs = &zan_remaining_tabs;
+    }
+  }
+  int startupIndex = TabStripModel::kNoTab;`,
+    "app_controller_mac:atc_pre_window_route"
+  );
+  out = replaceOnce(
+    out,
+    `  launch.OpenTabsInBrowser(browser, chrome::startup::IsProcessStartup::kNo,
+                           tabs, StartupBrowserCreatorImpl::TabOverWrite::kNo);
+
+  // This NTP check should be replaced once https://crbug.com/41261582 is fixed.
+  if (startupIndex != TabStripModel::kNoTab &&`,
+    `  launch.OpenTabsInBrowser(browser, chrome::startup::IsProcessStartup::kNo,
+                           *zan_effective_tabs,
+                           StartupBrowserCreatorImpl::TabOverWrite::kNo);
+
+  // This NTP check should be replaced once https://crbug.com/41261582 is fixed.
+  if (startupIndex != TabStripModel::kNoTab &&
+      browser->GetTabStripModel()->count() > 1 &&`,
+    "app_controller_mac:atc_effective_tabs_and_ntp_guard"
+  );
+  return out;
+});
 
 patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_CRASH_BUBBLE_V2", (src) => {
   let out = src;

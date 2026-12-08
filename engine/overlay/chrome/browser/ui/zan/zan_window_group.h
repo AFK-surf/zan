@@ -102,7 +102,14 @@ class ZanWindowGroup : public views::WidgetObserver,
   BrowserWindowInterface* active_member() const;
   views::Widget* GetActiveMemberWidget() const;
 
-  bool ShowProfile(Profile* target_profile, const GURL& initial_url);
+  bool ShowProfile(Profile* target_profile,
+                   const GURL& initial_url,
+                   bool is_untrusted_launch = false);
+  bool OpenUrlInProfile(Profile* target_profile,
+                        const GURL& url,
+                        bool is_untrusted_launch,
+                        bool open_in_background = false,
+                        int* out_tab_id = nullptr);
   bool CloseProfileMember(Profile* target_profile);
   void RescueSurvivingMembers();
   void OnBrowserClosed(BrowserWindowInterface* browser);
@@ -124,7 +131,8 @@ class ZanWindowGroup : public views::WidgetObserver,
   views::Widget* GetHostWidget() const;
   gfx::Rect GetHostContentBoundsInScreen() const;
   BrowserWindowInterface* EnsureMember(Profile* member_profile,
-                                       const GURL& initial_url);
+                                       const GURL& initial_url,
+                                       bool is_untrusted_launch = false);
   void SyncActiveMemberBounds();
   void HideMember(BrowserWindowInterface* member);
   void SetHostContentVisible(bool visible);
@@ -160,6 +168,9 @@ class ZanWindowGroupManager : public BrowserCollectionObserver,
   void EnsureProfileManagerObserved();
   ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const;
   ZanWindowGroup* GetOrCreateGroup(BrowserWindowInterface* host);
+  BrowserWindowInterface* GetHostForBrowser(
+      BrowserWindowInterface* browser) const;
+  BrowserWindowInterface* FindAnyHostWindow() const;
   std::vector<ZanWindowGroup*> GetGroupsForHostProfile(
       Profile* host_profile) const;
   bool HasActiveMembersForHostProfile(Profile* host_profile) const;

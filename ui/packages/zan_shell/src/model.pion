@@ -61,6 +61,15 @@ pub struct SpaceItem {
 }
 
 #derive(Eq)
+pub struct AtcRuleItem {
+  pub id : String
+  pub pattern : String
+  pub target_space_id : String
+  pub target_profile_id : String
+  pub enabled : Bool
+}
+
+#derive(Eq)
 pub struct FavoriteItem {
   pub id : String
   pub title : String
@@ -106,6 +115,7 @@ pub struct SidebarSnapshot {
   pub overlay : OverlayState
   pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
+  pub atc_rules : Array[AtcRuleItem]
   pub favorites : Array[FavoriteItem]
   pub folders : Array[FolderItem]
   pub archived_total_count : Int
@@ -133,6 +143,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     overlay: OverlayState::closed(),
     profiles: [],
     spaces: [],
+    atc_rules: [],
     favorites: [],
     folders: [],
     archived_total_count: 0,
@@ -197,6 +208,31 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
                     id: sid,
                     name: if sname != "" { sname } else { sid },
                     profile_id: pid,
+                  })
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let atc_rules : Array[AtcRuleItem] = []
+      match root.get("atcRules") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(am) => {
+                let rid = json_str(am, "id", "")
+                let pat = json_str(am, "pattern", "")
+                if rid != "" && pat != "" {
+                  let raw_pid = json_str(am, "targetProfileId", "")
+                  atc_rules.push(AtcRuleItem::{
+                    id: rid,
+                    pattern: pat,
+                    target_space_id: json_str(am, "targetSpaceId", ""),
+                    target_profile_id: if raw_pid != "" { raw_pid } else { "Default" },
+                    enabled: json_bool(am, "enabled", true),
                   })
                 }
               }
@@ -376,6 +412,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         overlay,
         profiles,
         spaces,
+        atc_rules,
         favorites,
         folders,
         archived_total_count: json_int(root, "archivedTotalCount", archived_tabs.length()),
@@ -505,6 +542,19 @@ pub fn json_obj_move_tab_index(tab_id : Int, to_index : Int) -> String {
   codec::Json::object(m).stringify()
 }
 
+/// Encodes `{"pattern": ..., "targetProfileId": ..., ["targetSpaceId": ...]}` for `createAtcRule`.
+pub fn json_obj_atc_rule(pattern : String, target_profile_id : String, target_space_id : String) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("pattern", codec::Json::string(pattern))
+  if target_profile_id != "" {
+    m.set("targetProfileId", codec::Json::string(target_profile_id))
+  }
+  if target_space_id != "" {
+    m.set("targetSpaceId", codec::Json::string(target_space_id))
+  }
+  codec::Json::object(m).stringify()
+}
+
 /// Process-shared user theme override ("system" | "light" | "dark") so opening a second
 /// window never resets an explicit Dark/Light choice made in Settings on another window.
 pub let zan_theme_override : signals::Signal[String] = signals::signal("system")
@@ -534,6 +584,8 @@ pub struct SidebarStore {
   pub status_notice : signals::Signal[String]
   pub confirm_delete_profile_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
+  pub new_atc_target_profile : signals::Signal[String]
+  pub new_atc_target_space : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
@@ -548,6 +600,7 @@ pub struct SidebarStore {
   pub new_profile_field : ui::Field
   pub rename_profile_field : ui::Field
   pub new_space_field : ui::Field
+  pub new_atc_pattern_field : ui::Field
   pub new_folder_field : ui::Field
   pub pending_invokes : Map[Int64, (String, String, Int)]
   pub tab_count : signals::Signal[Int]
@@ -555,6 +608,7 @@ pub struct SidebarStore {
   pub unpinned_ids : signals::Signal[Array[Int]]
   pub profile_ids : signals::Signal[Array[String]]
   pub space_ids : signals::Signal[Array[String]]
+  pub atc_rule_ids : signals::Signal[Array[String]]
   pub favorite_ids : signals::Signal[Array[String]]
   pub folder_ids : signals::Signal[Array[String]]
   pub archived_ids : signals::Signal[Array[String]]
@@ -563,6 +617,7 @@ pub struct SidebarStore {
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
   pub profile_signals : Map[String, signals::Signal[ProfileItem]]
   pub space_signals : Map[String, signals::Signal[SpaceItem]]
+  pub atc_rule_signals : Map[String, signals::Signal[AtcRuleItem]]
   pub favorite_signals : Map[String, signals::Signal[FavoriteItem]]
   pub folder_signals : Map[String, signals::Signal[FolderItem]]
   pub folder_tab_signals : Map[String, signals::Signal[Array[Int]]]
@@ -606,6 +661,8 @@ pub fn SidebarStore::new(
     status_notice: signals::signal(""),
     confirm_delete_profile_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
+    new_atc_target_profile: signals::signal(""),
+    new_atc_target_space: signals::signal(""),
     sidebar_width: signals::signal(240),
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
@@ -620,6 +677,7 @@ pub fn SidebarStore::new(
     new_profile_field: ui::Field::new(),
     rename_profile_field: ui::Field::new(),
     new_space_field: ui::Field::new(),
+    new_atc_pattern_field: ui::Field::new(),
     new_folder_field: ui::Field::new(),
     pending_invokes: Map::new(),
     tab_count: signals::signal(0),
@@ -627,6 +685,7 @@ pub fn SidebarStore::new(
     unpinned_ids: signals::signal([]),
     profile_ids: signals::signal([]),
     space_ids: signals::signal([]),
+    atc_rule_ids: signals::signal([]),
     favorite_ids: signals::signal([]),
     folder_ids: signals::signal([]),
     archived_ids: signals::signal([]),
@@ -635,6 +694,7 @@ pub fn SidebarStore::new(
     tab_signals: Map::new(),
     profile_signals: Map::new(),
     space_signals: Map::new(),
+    atc_rule_signals: Map::new(),
     favorite_signals: Map::new(),
     folder_signals: Map::new(),
     folder_tab_signals: Map::new(),
@@ -675,6 +735,23 @@ pub fn SidebarStore::space_signal(self : SidebarStore, sid : String) -> signals:
     None => {
       let sig = signals::signal(SpaceItem::{ id: sid, name: sid, profile_id: "" })
       self.space_signals[sid] = sig
+      sig
+    }
+  }
+}
+
+pub fn SidebarStore::atc_rule_signal(self : SidebarStore, rid : String) -> signals::Signal[AtcRuleItem] {
+  match self.atc_rule_signals.get(rid) {
+    Some(sig) => sig
+    None => {
+      let sig = signals::signal(AtcRuleItem::{
+        id: rid,
+        pattern: "",
+        target_space_id: "",
+        target_profile_id: "Default",
+        enabled: true,
+      })
+      self.atc_rule_signals[rid] = sig
       sig
     }
   }
@@ -761,6 +838,16 @@ fn format_invoke_error(method : String, raw_payload : String) -> String {
     "Could not switch profile"
   } else if code == "invalid_profile_rename" || code == "missing_profile_name" {
     "Enter a valid profile name"
+  } else if code == "invalid_atc_pattern" {
+    "Enter a valid URL pattern (e.g. github.com/org)"
+  } else if code == "space_not_found" {
+    "Selected space no longer exists"
+  } else if code == "space_profile_mismatch" {
+    "Selected space belongs to a different profile"
+  } else if code == "invalid_target_space" || code == "invalid_target_profile" {
+    "Invalid Air Traffic target"
+  } else if code == "item_not_found" {
+    "Rule no longer exists"
   } else if code == "existing_global_unreadable" {
     "Shared settings file is unreadable"
   } else if code == "profile_not_ready" {
@@ -817,6 +904,8 @@ pub fn SidebarStore::handle_invoke_reply(
       self.rename_profile_field.set("")
     } else if method == "createSpace" {
       self.new_space_field.set("")
+    } else if method == "createAtcRule" {
+      self.new_atc_pattern_field.set("")
     } else if method == "createFolder" {
       self.new_folder_field.set("")
       self.new_folder_open.set(false)
@@ -1013,6 +1102,28 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.space_signals.remove(sid)
   }
 
+  let next_atc : Array[String] = []
+  let seen_atc : Map[String, Bool] = Map::new()
+  for rule in snap.atc_rules {
+    next_atc.push(rule.id)
+    seen_atc[rule.id] = true
+    match self.atc_rule_signals.get(rule.id) {
+      Some(sig) => sig.set(rule)
+      None => {
+        self.atc_rule_signals[rule.id] = signals::signal(rule)
+      }
+    }
+  }
+  let stale_atc : Array[String] = []
+  for rid in self.atc_rule_signals.keys() {
+    if !seen_atc.contains(rid) {
+      stale_atc.push(rid)
+    }
+  }
+  for rid in stale_atc {
+    self.atc_rule_signals.remove(rid)
+  }
+
   let next_favs : Array[String] = []
   let seen_favs : Map[String, Bool] = Map::new()
   let mut fav_count = 0
@@ -1105,6 +1216,33 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
   }
+  let cur_atc_pid = self.new_atc_target_profile.get()
+  if cur_atc_pid == "" || !seen_profiles.contains(cur_atc_pid) {
+    let fallback_pid = if snap.active_profile_id != "" && seen_profiles.contains(snap.active_profile_id) {
+      snap.active_profile_id
+    } else if next_profiles.length() > 0 {
+      next_profiles[0]
+    } else {
+      ""
+    }
+    if fallback_pid != cur_atc_pid {
+      self.new_atc_target_profile.set(fallback_pid)
+    }
+  }
+  let cur_atc_sid = self.new_atc_target_space.get()
+  if cur_atc_sid != "" {
+    let eff_atc_pid = self.new_atc_target_profile.get()
+    let mut space_ok = false
+    for sp in snap.spaces {
+      if sp.id == cur_atc_sid && (eff_atc_pid == "" || sp.profile_id == eff_atc_pid) {
+        space_ok = true
+        break
+      }
+    }
+    if !space_ok {
+      self.new_atc_target_space.set("")
+    }
+  }
   if next_archived.length() == 0 && self.archive_drawer_open.get() {
     self.archive_drawer_open.set(false)
     self.archive_page.set(0)
@@ -1143,6 +1281,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.tab_search_field.set(if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
     self.new_profile_field.set("")
     self.new_space_field.set("")
+    self.new_atc_pattern_field.set("")
+    self.new_atc_target_space.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.rename_profile_id.set("")
@@ -1164,6 +1304,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.tab_search_field.set("")
     self.new_profile_field.set("")
     self.new_space_field.set("")
+    self.new_atc_pattern_field.set("")
+    self.new_atc_target_space.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.rename_profile_id.set("")
@@ -1178,6 +1320,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
     self.new_profile_field.set("")
     self.new_space_field.set("")
+    self.new_atc_pattern_field.set("")
+    self.new_atc_target_space.set("")
     self.confirm_delete_profile_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
@@ -1187,6 +1331,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
   self.unpinned_ids.set(next_unpinned)
   self.profile_ids.set(next_profiles)
   self.space_ids.set(next_spaces)
+  self.atc_rule_ids.set(next_atc)
   self.favorite_ids.set(next_favs)
   self.folder_ids.set(next_folders)
   self.archived_total_count.set(snap.archived_total_count)

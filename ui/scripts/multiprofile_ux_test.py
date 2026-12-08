@@ -249,6 +249,11 @@ struct Rect {
 };
 }  // namespace gfx
 
+struct GURL {
+  string spec_;
+  bool is_valid() const { return !spec_.empty(); }
+};
+
 struct Profile {
   string id;
   bool otr = false;
@@ -325,6 +330,7 @@ bool IsShellEnabled() { return true; }
 bool IsTopToolbarHiddenByDefault() { return true; }
 
 using ShortcutHandler = base::RepeatingCallback<bool(const std::string& action)>;
+using ExternalUrlRouter = base::RepeatingCallback<bool(const GURL&, BrowserWindowInterface*, bool, bool)>;
 
 class ScopedBypassShortcutIntercept {
  public:
@@ -354,6 +360,8 @@ bool IsMemberBrowser(const BrowserWindowInterface*);
 const BrowserWindowInterface* GetHostForMemberBrowser(const BrowserWindowInterface*);
 void RegisterMemberShellPromoter(const BrowserWindowInterface*, base::OnceClosure);
 void UnregisterMemberShellPromoter(const BrowserWindowInterface*);
+void RegisterExternalUrlRouter(ExternalUrlRouter);
+bool TryRouteExternalUrl(const GURL&, BrowserWindowInterface*, bool, bool = false);
 bool PromoteMemberShellForBrowser(const BrowserWindowInterface*);
 
 """

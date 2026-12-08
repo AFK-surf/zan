@@ -7,6 +7,7 @@
 
 #include "base/functional/callback.h"
 #include "base/memory/stack_allocated.h"
+#include "url/gurl.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -72,6 +73,20 @@ void RegisterMemberShellPromoter(const BrowserWindowInterface* browser,
                                  base::OnceClosure promoter);
 void UnregisterMemberShellPromoter(const BrowserWindowInterface* browser);
 bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser);
+
+// Air Traffic Control (ATC) external HTTP(S) link router hook invoked from
+// StartupBrowserCreatorImpl (command-line / direct external URLs) and
+// app_controller_mac.mm (macOS AppleEvent external URLs).
+using ExternalUrlRouter =
+    base::RepeatingCallback<bool(const GURL& url,
+                                 BrowserWindowInterface* source_browser,
+                                 bool is_untrusted_launch,
+                                 bool open_in_background)>;
+void RegisterExternalUrlRouter(ExternalUrlRouter router);
+bool TryRouteExternalUrl(const GURL& url,
+                         BrowserWindowInterface* source_browser,
+                         bool is_untrusted_launch,
+                         bool open_in_background = false);
 
 }  // namespace zan
 

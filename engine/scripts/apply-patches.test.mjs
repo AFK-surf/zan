@@ -14,7 +14,9 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
   "chrome/browser/ui/webui/chrome_web_ui_configs.cc": "// ZanShellUIConfig\n",
   "chrome/browser/ui/webui/BUILD.gn": '"//chrome/browser/ui/zan"\n',
-  "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
+  "chrome/browser/ui/startup/BUILD.gn": "# ZAN_STARTUP_PUBLIC_HOOKS_V2\n\"//chrome/browser/ui/zan:zan_hooks\"\n\"//chrome/browser/ui/zan:zan_switches\"\n",
+  "chrome/browser/ui/startup/startup_browser_creator_impl.cc": "// ZAN_ATC_EXTERNAL_LINKS_V2\n",
+  "chrome/browser/app_controller_mac.mm": "// ZAN_ATC_MAC_OPEN_URLS_V1\n",
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V3\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
@@ -688,4 +690,142 @@ void BrowserCommandController::HandleCommandWithDisposition(
     }
   }
   assert.strictEqual(outputs[1], outputs[0], "V1->V2 browser_command_controller upgrade must be byte-identical to cold patch");
+});
+
+test("apply-patches.mjs Stage 3B-1 ATC startup & macOS patches are byte-identical across cold and upgrade states", () => {
+  const coldStartupGn = `
+source_set("startup") {
+  if (!is_android) {
+    public_deps += [
+      ":startup_tab",
+      "//base",
+    ]
+  }
+}
+source_set("impl") {
+  if (!is_android) {
+    deps += [
+      ":startup_tab",
+      "//apps",
+      "//base:i18n",
+    ]
+  }
+}
+`;
+  const v1StartupGn = `
+source_set("startup") {
+  if (!is_android) {
+    public_deps += [
+      ":startup_tab",
+      "//base",
+    ]
+  }
+}
+source_set("impl") {
+  if (!is_android) {
+    deps += [
+      ":startup_tab",
+      "//apps",
+      "//chrome/browser/ui/zan:zan_hooks",
+      "//chrome/browser/ui/zan:zan_switches",
+      "//base:i18n",
+    ]
+  }
+}
+`;
+  const coldStartupImpl = `#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
+
+BrowserWindowInterface* StartupBrowserCreatorImpl::OpenURLsInBrowser(
+    BrowserWindowInterface* browser,
+    chrome::startup::IsProcessStartup process_startup,
+    const std::vector<GURL>& urls) {
+  StartupTabs tabs;
+  UrlsToTabs(urls, &tabs);
+  return OpenTabsInBrowser(browser, process_startup, tabs, TabOverWrite::kNo);
+}
+
+void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
+    chrome::startup::IsProcessStartup process_startup,
+    bool restore_tabbed_browser) {
+  StartupTabs tabs = std::move(result.tabs);
+
+  // Return immediately if we start an async restore, since the remainder of
+  // that process is self-contained.
+  if (MaybeAsyncRestore(tabs, process_startup, is_post_crash_launch)) {
+    return;
+  }
+}
+`;
+  const coldAppControllerMac = `#include "chrome/browser/ui/browser_mac.h"
+
+void OpenStartupTabsInBrowserWithProfile(const StartupTabs& tabs,
+                                         Profile* profile) {
+  BrowserWindowInterface* browser =
+      ProfileBrowserCollection::GetForProfile(profile)->FindTabbedBrowser();
+  int startupIndex = TabStripModel::kNoTab;
+  if (!browser) {
+    browser = CreateBrowserWindow(BrowserWindowCreateParams(profile, true));
+  }
+  launch.OpenTabsInBrowser(browser, chrome::startup::IsProcessStartup::kNo,
+                           tabs, StartupBrowserCreatorImpl::TabOverWrite::kNo);
+
+  // This NTP check should be replaced once https://crbug.com/41261582 is fixed.
+  if (startupIndex != TabStripModel::kNoTab &&
+      true) {
+    browser->GetTabStripModel()->CloseWebContentsAt(startupIndex,
+                                                    TabCloseTypes::CLOSE_NONE);
+  }
+}
+`;
+  const commonStubs = {
+    ...ALREADY_PATCHED_STUBS,
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+  };
+  const gnOutputs = [];
+  for (const gnInput of [coldStartupGn, v1StartupGn]) {
+    const dir = createFixtureTree({
+      ...commonStubs,
+      "chrome/browser/ui/startup/BUILD.gn": gnInput,
+      "chrome/browser/ui/startup/startup_browser_creator_impl.cc": coldStartupImpl,
+      "chrome/browser/app_controller_mac.mm": coldAppControllerMac,
+    });
+    try {
+      runApply(dir);
+      const outGn = fs.readFileSync(path.join(dir, "chrome/browser/ui/startup/BUILD.gn"), "utf8");
+      const outCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/startup/startup_browser_creator_impl.cc"), "utf8");
+      const outMac = fs.readFileSync(path.join(dir, "chrome/browser/app_controller_mac.mm"), "utf8");
+      assert.ok(outGn.includes("ZAN_STARTUP_PUBLIC_HOOKS_V2"));
+      assert.ok(outGn.includes('"//chrome/browser/ui/zan:zan_hooks"'));
+      assert.ok(outGn.includes('"//chrome/browser/ui/zan:zan_switches"'));
+      assert.ok(outCc.includes('#include "chrome/browser/ui/zan/zan_hooks.h"'));
+      assert.ok(outCc.includes("ZAN_ATC_EXTERNAL_LINKS_V2"));
+      assert.ok(outCc.includes("result.launch_result == LaunchResult::kWithGivenUrls"));
+      assert.ok(outCc.includes("tab.type == StartupTab::Type::kNormal"));
+      assert.ok(outCc.includes("switches::kOpenInBackground"));
+      assert.ok(
+        outCc.indexOf("ZAN_ATC_EXTERNAL_LINKS_V2") < outCc.indexOf("MaybeAsyncRestore"),
+        "ATC hook in DetermineURLsAndLaunch must run BEFORE MaybeAsyncRestore"
+      );
+      assert.ok(outMac.includes('#include "chrome/browser/ui/zan/zan_hooks.h"'));
+      assert.ok(outMac.includes("ZAN_ATC_MAC_OPEN_URLS_V1"));
+      assert.ok(
+        outMac.indexOf("ZAN_ATC_MAC_OPEN_URLS_V1") < outMac.indexOf("CreateBrowserWindow"),
+        "macOS ATC hook must run BEFORE CreateBrowserWindow on 0-window launch"
+      );
+      assert.ok(outMac.includes("browser->GetTabStripModel()->count() > 1"));
+      gnOutputs.push(outGn);
+      const log2 = runApply(dir);
+      assert.ok(log2.includes("already patched: chrome/browser/ui/startup/BUILD.gn"));
+      assert.ok(log2.includes("already patched: chrome/browser/ui/startup/startup_browser_creator_impl.cc"));
+      assert.ok(log2.includes("already patched: chrome/browser/app_controller_mac.mm"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  assert.strictEqual(gnOutputs[1], gnOutputs[0], "startup/BUILD.gn V1->V2 upgrade must be byte-identical to cold patch");
 });

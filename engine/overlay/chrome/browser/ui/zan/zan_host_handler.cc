@@ -25,6 +25,7 @@
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/zan/zan_atc.h"
 #include "chrome/browser/ui/zan/zan_data_bridge.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_bridge.h"
@@ -230,6 +231,7 @@ void ZanHostHandler::StopObserving() {
   overlay_request_subscription_ = {};
   shared_store_subscription_ = {};
   window_group_subscription_ = {};
+  atc_routed_subscription_ = {};
 }
 
 void ZanHostHandler::RebindActiveTabStripObserver() {
@@ -375,6 +377,22 @@ void ZanHostHandler::EmitSharedStateChange(uintptr_t origin_id,
                          base::Value(payload.Clone()));
 }
 
+void ZanHostHandler::EmitAtcSpaceRouted(const std::string& space_id,
+                                        int tab_id,
+                                        bool activate_space) {
+  if (!IsJavascriptAllowed() || !tag_ ||
+      tag_->surface() != ZanShellSurface::kSidebar || space_id.empty()) {
+    return;
+  }
+  base::DictValue payload;
+  payload.Set("spaceId", space_id);
+  payload.Set("tabId", tab_id);
+  payload.Set("windowId", tag_->window_id());
+  payload.Set("activateSpace", activate_space);
+  CallJavascriptFunction("window.__zanEmit", base::Value("atcSpaceRouted"),
+                         base::Value(std::move(payload)));
+}
+
 void ZanHostHandler::RegisterMessages() {
   web_ui()->RegisterMessageCallback(
       "zan.invoke", base::BindRepeating(&ZanHostHandler::HandleInvoke,
@@ -413,6 +431,26 @@ void ZanHostHandler::OnJavascriptAllowed() {
                 self->PushSnapshot();
               },
               weak_factory_.GetWeakPtr()));
+    }
+    if (tag_->surface() == ZanShellSurface::kSidebar) {
+      if (auto* atc = ZanAtcRouter::GetInstance()) {
+        atc_routed_subscription_ = atc->RegisterSpaceRoutedCallback(
+            base::BindRepeating(
+                [](base::WeakPtr<ZanHostHandler> self,
+                   BrowserWindowInterface* host, const std::string& space_id,
+                   const std::string& /*profile_id*/, int tab_id,
+                   bool activate_space) {
+                  if (!self || !self->tag_ || self->tag_->browser() != host) {
+                    return;
+                  }
+                  self->EmitAtcSpaceRouted(space_id, tab_id, activate_space);
+                },
+                weak_factory_.GetWeakPtr()));
+        if (auto pending = atc->TakePendingRoutedSpace(host_browser)) {
+          EmitAtcSpaceRouted(pending->space_id, pending->tab_id,
+                             pending->activate_space);
+        }
+      }
     }
     if (auto* pip_mgr = PictureInPictureWindowManager::GetInstance()) {
       pip_observation_.Observe(pip_mgr);

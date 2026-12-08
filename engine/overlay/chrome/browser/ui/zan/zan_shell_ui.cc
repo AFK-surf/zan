@@ -2,6 +2,7 @@
 
 #include <memory>
 
+#include "chrome/browser/ui/zan/zan_atc.h"
 #include "chrome/browser/ui/zan/zan_host_handler.h"
 #include "chrome/browser/ui/zan/zan_shell_data_source.h"
 #include "chrome/browser/ui/zan/zan_shell_tag.h"
@@ -15,7 +16,12 @@ namespace zan {
 
 ZanShellUIConfig::ZanShellUIConfig()
     : content::DefaultWebUIConfig<ZanShellUI>(content::kChromeUIScheme,
-                                              kZanShellHost) {}
+                                              kZanShellHost) {
+  // Register the Air Traffic Control external-link router during browser
+  // startup (RegisterChromeWebUIConfigs runs before StartupBrowserCreator::Start)
+  // so cold-start OS links route before the first window mounts.
+  ZanAtcRouter::GetInstance()->EnsureInitialized();
+}
 
 ZanShellUIConfig::~ZanShellUIConfig() = default;
 

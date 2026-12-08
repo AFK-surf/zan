@@ -1397,3 +1397,98 @@ test "PR #63 R4 Astra probes: same-group tab reorder RPC+render, 6-8 Space AX bu
   debug_assert(saw_win_save_page, "Windows Save Page shortcut must be Ctrl+S")
   debug_assert(!saw_bogus_toggle, "Toggle Sidebar must not claim Ctrl+S (reserved for Save Page)")
 }
+
+test "Stage 3B-1 Air Traffic Control Tahoe Settings UI: CRUD, held-switch 0 nested glass, OTR guard, and filter parity" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(99, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-home\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-home\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"sp-work\",\"name\":\"Dev\",\"profileId\":\"Profile 1\"}],\"atcRules\":[{\"id\":\"r-1\",\"pattern\":\"github.com/org\",\"targetProfileId\":\"Profile 1\",\"targetSpaceId\":\"sp-work\",\"enabled\":true}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  // Switch to Air Traffic tab in Tahoe Settings
+  t.click(view::Role::Button, label="Air Traffic")
+  t.draw()
+  lg::assert_apple_ui(t, label="stage3b1-atc-settings-light", allow_large_overlay=true)
+  // Held-switch 8x16ms press audit on ATC rule toggle must have ZERO nested glass!
+  let sw = t.get(view::Role::Switch, label="Toggle Rule github.com/org")
+  let (sx, sy, sw_w, sw_h) = sw.rect
+  t.touch(0, sx + sw_w / 2.0, sy + sw_h / 2.0)
+  for _n in [1, 2, 3, 4, 5, 6, 7, 8] {
+    t.frame(ms=16.0)
+  }
+  lg::assert_no_nested_glass(t, label="stage3b1-atc-toggle-held", allow_large_overlay=true)
+  t.touch(3, sx + sw_w / 2.0, sy + sw_h / 2.0)
+  t.frame(ms=500.0)
+  t.draw()
+  t.click(view::Role::Switch, label="Toggle Rule github.com/org")
+  debug_assert(
+    calls.contains("toggleAtcRule:{\"id\":\"r-1\",\"enabled\":false}"),
+    "Toggling ATC rule dispatches toggleAtcRule with enabled:false",
+  )
+
+  // Delete rule
+  t.click(view::Role::Button, label="Delete Rule github.com/org")
+  debug_assert(
+    calls.contains("deleteAtcRule:{\"id\":\"r-1\"}"),
+    "Delete Rule dispatches deleteAtcRule",
+  )
+
+  // Blank pattern shows inline error and emits ZERO createAtcRule
+  let calls_before_blank = calls.length()
+  t.click(view::Role::Button, label="Add ATC Rule")
+  t.draw()
+  debug_assert(calls.length() == calls_before_blank, "Blank ATC pattern must emit 0 RPCs")
+  debug_assert(store.status_notice.get().contains("URL pattern"), "Blank ATC pattern sets status notice")
+
+  // Select Target Profile: Work -> Target Space: Dev -> type "*.figma.com" -> Add ATC Rule!
+  t.click(view::Role::Button, label="Target Profile: Work")
+  t.draw()
+  t.click(view::Role::Button, label="Target Space: Dev")
+  t.draw()
+  store.new_atc_pattern_field.set("*.figma.com")
+  t.click(view::Role::Button, label="Add ATC Rule")
+  debug_assert(
+    calls.contains("createAtcRule:{\"pattern\":\"*.figma.com\",\"targetProfileId\":\"Profile 1\",\"targetSpaceId\":\"sp-work\"}"),
+    "Add ATC Rule dispatches createAtcRule with selected targetProfileId & targetSpaceId",
+  )
+  // Reply ok clears input draft
+  store.pending_invokes[77L] = ("createAtcRule", "Default", 1)
+  store.handle_invoke_reply(77L, true, "{\"id\":\"r-2\",\"pattern\":\"*.figma.com\"}")
+  debug_assert(store.new_atc_pattern_field.text() == "", "Successful createAtcRule reply clears pattern input")
+
+  // Filter parity: "routing" matches Air Traffic without showing "No matching settings",
+  // "zz-no-match" hides Add Rule and shows empty state!
+  t.click(view::Role::TextField, label="Filter Settings")
+  let fnode = t.get(view::Role::TextField, label="Filter Settings")
+  t.act_on(fnode, view::Action::SetText("routing"))
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Add ATC Rule") is Some(_), "Filter 'routing' keeps ATC controls visible")
+  debug_assert(t.find("No matching settings in this section") is None, "Filter 'routing' must not show No matching settings")
+  t.act_on(fnode, view::Action::SetText("zz-no-match"))
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Add ATC Rule") is None, "Unmatched filter hides ATC controls")
+  debug_assert(t.find("No matching settings in this section") is Some(_), "Unmatched filter shows empty state")
+  t.act_on(fnode, view::Action::SetText(""))
+  t.draw()
+
+  // Dark mode Apple UI check
+  lg::set_dark(Some(true))
+  t.draw()
+  lg::assert_apple_ui(t, label="stage3b1-atc-settings-dark", allow_large_overlay=true)
+  lg::set_dark(Some(false))
+
+  // OTR / Guest hides all mutation controls cleanly
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\"}}",
+  ))
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Add ATC Rule") is None, "OTR hides Add ATC Rule")
+  debug_assert(t.find("Air Traffic Control rules are disabled in Guest or Incognito windows.") is Some(_), "OTR shows read-only ATC note")
+  t.dispose()
+}

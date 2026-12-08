@@ -188,6 +188,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::string active_space_id_;
   std::string cached_favorites_profile_id_;
   base::ListValue cached_spaces_;
+  base::ListValue cached_atc_rules_;
   base::ListValue cached_favorites_;
   base::ListValue cached_folders_;
   base::ListValue cached_archived_tabs_;
@@ -204,6 +205,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
+  base::CallbackListSubscription atc_routed_subscription_;
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>
       profile_manager_observation_{this};
   base::ScopedObservation<ProfileAttributesStorage,

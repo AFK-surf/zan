@@ -19,6 +19,9 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
+#include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
@@ -27,10 +30,14 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "components/sessions/content/session_tab_helper.h"
 #include "ui/base/base_window.h"
+#include "ui/base/mojom/window_open_disposition.mojom.h"
+#include "ui/base/page_transition_types.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
+#include "url/origin.h"
 
 namespace zan {
 
@@ -348,9 +355,54 @@ void ZanWindowGroup::HideMember(BrowserWindowInterface* member) {
   }
 }
 
+namespace {
+
+bool IsLiveAvailableHost(BrowserWindowInterface* browser) {
+  if (!IsRegularNonMemberHost(browser)) {
+    return false;
+  }
+  if (IsProfileDeletionInFlight(browser->GetProfile())) {
+    return false;
+  }
+  if (const UnloadController* uc = UnloadController::From(browser);
+      uc && uc->is_attempting_to_close_browser()) {
+    return false;
+  }
+  return true;
+}
+
+int OpenExternalUrlInBrowser(BrowserWindowInterface* browser,
+                             const GURL& target_url,
+                             bool is_untrusted_launch,
+                             bool open_in_background = false) {
+  if (!browser || !target_url.is_valid()) {
+    return 0;
+  }
+  const bool has_existing_tabs =
+      browser->GetTabStripModel() && !browser->GetTabStripModel()->empty();
+  const bool bg = open_in_background && has_existing_tabs;
+  NavigateParams params(browser, target_url, ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
+  params.disposition = bg ? ui::mojom::WindowOpenDisposition::kNewBackgroundTab
+                          : ui::mojom::WindowOpenDisposition::kNewForegroundTab;
+  params.tabstrip_add_types = bg ? AddTabTypes::ADD_NONE : AddTabTypes::ADD_ACTIVE;
+  if (is_untrusted_launch) {
+    params.initiator_origin = ::url::Origin();
+  }
+  Navigate(&params);
+  if (params.navigated_or_inserted_contents) {
+    return sessions::SessionTabHelper::IdForTab(
+               params.navigated_or_inserted_contents)
+        .id();
+  }
+  return 0;
+}
+
+}  // namespace
+
 BrowserWindowInterface* ZanWindowGroup::EnsureMember(
     Profile* member_profile,
-    const GURL& initial_url) {
+    const GURL& initial_url,
+    bool is_untrusted_launch) {
   if (!host_ || !host_->GetProfile() || !member_profile ||
       host_->GetProfile()->IsOffTheRecord() ||
       host_->GetProfile()->IsGuestSession() ||
@@ -422,7 +474,11 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
   if (member->GetTabStripModel()->empty()) {
     const GURL target =
         initial_url.is_valid() ? initial_url : GURL("about:blank");
-    chrome::AddTabAt(member, target, -1, /*foreground=*/true);
+    if (is_untrusted_launch && initial_url.is_valid()) {
+      OpenExternalUrlInBrowser(member, target, /*is_untrusted_launch=*/true);
+    } else {
+      chrome::AddTabAt(member, target, -1, /*foreground=*/true);
+    }
   }
 
   const gfx::Rect bounds = GetHostContentBoundsInScreen();
@@ -436,7 +492,8 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
 }
 
 bool ZanWindowGroup::ShowProfile(Profile* target_profile,
-                                 const GURL& initial_url) {
+                                 const GURL& initial_url,
+                                 bool is_untrusted_launch) {
   if (!host_ || !target_profile) {
     return false;
   }
@@ -470,7 +527,8 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
     return false;
   }
 
-  BrowserWindowInterface* member = EnsureMember(target_profile, initial_url);
+  BrowserWindowInterface* member =
+      EnsureMember(target_profile, initial_url, is_untrusted_launch);
   if (!member) {
     return false;
   }
@@ -496,6 +554,119 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
   }
   ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
       host_, active_profile_);
+  return true;
+}
+
+bool ZanWindowGroup::OpenUrlInProfile(Profile* target_profile,
+                                      const GURL& url,
+                                      bool is_untrusted_launch,
+                                      bool open_in_background,
+                                      int* out_tab_id) {
+  if (out_tab_id) {
+    *out_tab_id = 0;
+  }
+  if (!host_ || !target_profile || !url.is_valid()) {
+    return false;
+  }
+  if (!IsLiveAvailableHost(host_) ||
+      IsProfileDeletionInFlight(target_profile)) {
+    return false;
+  }
+  views::Widget* host_widget = GetHostWidget();
+  if (!host_widget) {
+    return false;
+  }
+
+  if (open_in_background) {
+    if (target_profile == host_->GetProfile()) {
+      const int tid = OpenExternalUrlInBrowser(host_, url, is_untrusted_launch,
+                                               /*open_in_background=*/true);
+      if (out_tab_id) {
+        *out_tab_id = tid;
+      }
+      if (!host_widget->IsVisible()) {
+        host_widget->ShowInactive();
+      }
+      return true;
+    }
+    const bool had_member = members_.contains(target_profile);
+    BrowserWindowInterface* member =
+        had_member ? members_.at(target_profile).get()
+                   : EnsureMember(target_profile, url, is_untrusted_launch);
+    if (!member) {
+      return false;
+    }
+    int tid = 0;
+    if (had_member) {
+      tid = OpenExternalUrlInBrowser(member, url, is_untrusted_launch,
+                                     /*open_in_background=*/true);
+    } else if (TabStripModel* m = member->GetTabStripModel()) {
+      if (content::WebContents* wc = m->GetActiveWebContents()) {
+        tid = sessions::SessionTabHelper::IdForTab(wc).id();
+      }
+    }
+    if (out_tab_id) {
+      *out_tab_id = tid;
+    }
+    if (!host_widget->IsVisible()) {
+      host_widget->ShowInactive();
+    }
+    return true;
+  }
+
+  if (target_profile == host_->GetProfile()) {
+    if (!ShowProfile(target_profile, GURL())) {
+      return false;
+    }
+    const int tid = OpenExternalUrlInBrowser(host_, url, is_untrusted_launch,
+                                             /*open_in_background=*/false);
+    if (out_tab_id) {
+      *out_tab_id = tid;
+    }
+    host_widget->Show();
+    host_widget->Activate();
+    return true;
+  }
+
+  const bool had_member = members_.contains(target_profile);
+  if (!had_member) {
+    if (!ShowProfile(target_profile, url, is_untrusted_launch)) {
+      return false;
+    }
+    if (BrowserWindowInterface* member = active_member()) {
+      if (TabStripModel* m = member->GetTabStripModel()) {
+        if (content::WebContents* wc = m->GetActiveWebContents()) {
+          if (out_tab_id) {
+            *out_tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
+          }
+        }
+      }
+    }
+    host_widget->Show();
+    if (views::Widget* mw = GetActiveMemberWidget()) {
+      mw->Show();
+      mw->Activate();
+    }
+    return true;
+  }
+
+  if (!ShowProfile(target_profile, GURL())) {
+    return false;
+  }
+  BrowserWindowInterface* member = active_member();
+  if (!member) {
+    return false;
+  }
+  const int tid = OpenExternalUrlInBrowser(member, url, is_untrusted_launch,
+                                           /*open_in_background=*/false);
+  if (out_tab_id) {
+    *out_tab_id = tid;
+  }
+  host_widget->Show();
+  if (views::Widget* mw = WidgetForBrowser(member)) {
+    mw->Show();
+    mw->Activate();
+  }
   return true;
 }
 
@@ -868,6 +1039,34 @@ ZanWindowGroup* ZanWindowGroupManager::GetOrCreateGroup(
   ZanWindowGroup* raw = group.get();
   groups_.emplace(host, std::move(group));
   return raw;
+}
+
+BrowserWindowInterface* ZanWindowGroupManager::GetHostForBrowser(
+    BrowserWindowInterface* browser) const {
+  if (!browser) {
+    return nullptr;
+  }
+  if (const BrowserWindowInterface* host = GetHostForMemberBrowser(browser)) {
+    auto* host_nc = const_cast<BrowserWindowInterface*>(host);
+    return IsLiveAvailableHost(host_nc) ? host_nc : nullptr;
+  }
+  return IsLiveAvailableHost(browser) ? browser : nullptr;
+}
+
+BrowserWindowInterface* ZanWindowGroupManager::FindAnyHostWindow() const {
+  BrowserWindowInterface* found = nullptr;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach(
+        [&found](BrowserWindowInterface* b) {
+          if (IsLiveAvailableHost(b)) {
+            found = b;
+            return false;
+          }
+          return true;
+        },
+        BrowserCollection::Order::kActivation);
+  }
+  return found;
 }
 
 std::vector<ZanWindowGroup*> ZanWindowGroupManager::GetGroupsForHostProfile(
