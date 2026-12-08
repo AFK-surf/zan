@@ -438,18 +438,50 @@ patchFile("chrome/browser/ui/BUILD.gn", '"//chrome/browser/ui/zan:zan_hooks"', (
   )
 );
 
-patchFile("chrome/browser/ui/browser_command_controller.cc", "zan::TryHandleBrowserShortcut", (src) => {
-  let out = replaceOnce(
-    src,
-    '#include "chrome/browser/ui/browser_command_controller.h"',
-    '#include "chrome/browser/ui/browser_command_controller.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
-    "browser_command_controller:include"
-  );
+patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTERCEPT_V2", (src) => {
+  let out = src;
+  if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/browser_command_controller.h"',
+      '#include "chrome/browser/ui/browser_command_controller.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
+      "browser_command_controller:include"
+    );
+  }
+  const legacyV1Block = `void BrowserCommandController::HandleCommandWithDisposition(
+    int id,
+    ui::mojom::WindowOpenDisposition disposition,
+    base::TimeTicks time_stamp) {
+  DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+  if (zan::TryHandleBrowserShortcut(browser_, id)) {
+    return;
+  }`;
+  if (out.includes(legacyV1Block)) {
+    out = replaceOnce(
+      out,
+      legacyV1Block,
+      `void BrowserCommandController::HandleCommandWithDisposition(
+    int id,
+    ui::mojom::WindowOpenDisposition disposition,
+    base::TimeTicks time_stamp) {
+  DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;`,
+      "browser_command_controller:remove_legacy_v1_handle"
+    );
+  }
   out = replaceOnce(
     out,
-    "void BrowserCommandController::HandleCommandWithDisposition(\n    int id,\n    ui::mojom::WindowOpenDisposition disposition,\n    base::TimeTicks time_stamp) {\n  DCHECK(IsCommandEnabled(id)) << \"Invalid/disabled command \" << id;",
-    "void BrowserCommandController::HandleCommandWithDisposition(\n    int id,\n    ui::mojom::WindowOpenDisposition disposition,\n    base::TimeTicks time_stamp) {\n  DCHECK(IsCommandEnabled(id)) << \"Invalid/disabled command \" << id;\n  if (zan::TryHandleBrowserShortcut(browser_, id)) {\n    return;\n  }",
-    "browser_command_controller:handle_shortcut"
+    `  return command_updater_->ExecuteCommandWithDisposition(
+      id, disposition, std::move(context), time_stamp);`,
+    `  // ZAN_SHORTCUT_INTERCEPT_V2: Intercept BEFORE CommandActionUpdater
+  // dispatches M159 BrowserActions (which bypass HandleCommandWithDisposition
+  // for IDC_NEW_TAB, IDC_FOCUS_LOCATION, IDC_FOCUS_SEARCH, IDC_OPTIONS, etc.).
+  if (zan::TryHandleBrowserShortcut(browser_, id)) {
+    return true;
+  }
+
+  return command_updater_->ExecuteCommandWithDisposition(
+      id, disposition, std::move(context), time_stamp);`,
+    "browser_command_controller:execute_shortcut_v2"
   );
   return out;
 });

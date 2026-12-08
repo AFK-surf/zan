@@ -483,6 +483,7 @@ pub struct SidebarStore {
   pub new_folder_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
   pub confirm_delete_profile_id : signals::Signal[String]
+  pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_intent : signals::Signal[String]
@@ -492,9 +493,10 @@ pub struct SidebarStore {
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
   pub new_profile_field : ui::Field
+  pub rename_profile_field : ui::Field
   pub new_space_field : ui::Field
   pub new_folder_field : ui::Field
-  pub pending_invokes : Map[Int64, (String, String)]
+  pub pending_invokes : Map[Int64, (String, String, Int)]
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
   pub unpinned_ids : signals::Signal[Array[Int]]
@@ -545,6 +547,7 @@ pub fn SidebarStore::new(
     new_folder_open: signals::signal(false),
     status_notice: signals::signal(""),
     confirm_delete_profile_id: signals::signal(""),
+    rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     overlay_open: signals::signal(false),
     overlay_intent: signals::signal("command"),
@@ -554,6 +557,7 @@ pub fn SidebarStore::new(
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
     new_profile_field: ui::Field::new(),
+    rename_profile_field: ui::Field::new(),
     new_space_field: ui::Field::new(),
     new_folder_field: ui::Field::new(),
     pending_invokes: Map::new(),
@@ -660,7 +664,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  self.pending_invokes[req_id] = (method, self.active_profile_id.get())
+  self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v)
 }
 
 fn format_invoke_error(method : String, raw_payload : String) -> String {
@@ -690,6 +694,12 @@ fn format_invoke_error(method : String, raw_payload : String) -> String {
     "Not available in Guest or Incognito windows"
   } else if code == "profile_not_found" {
     "Profile no longer exists"
+  } else if code == "profile_load_failed" {
+    "Could not load profile"
+  } else if code == "profile_switch_failed" {
+    "Could not switch profile"
+  } else if code == "invalid_profile_rename" || code == "missing_profile_name" {
+    "Enter a valid profile name"
   } else if code == "existing_global_unreadable" {
     "Shared settings file is unreadable"
   } else if code == "profile_not_ready" {
@@ -708,13 +718,30 @@ pub fn SidebarStore::handle_invoke_reply(
   payload_json : String,
 ) -> Unit {
   // Ignore stale/untracked replies AND late replies initiated under a previous
-  // Profile so they can never clear or pollute the current Profile's forms.
-  let (method, origin_profile) = match self.pending_invokes.get(req_id) {
-    Some(pair) => {
+  // Profile or previous overlay open sequence so they can never close or
+  // pollute a newer Settings session or another Profile's forms.
+  let (method, origin_profile, origin_overlay_seq) = match self.pending_invokes.get(req_id) {
+    Some(triple) => {
       self.pending_invokes.remove(req_id)
-      pair
+      triple
     }
     None => return
+  }
+  if method == "showProfileInWindow" {
+    if origin_overlay_seq != self.last_overlay_seq.v {
+      return
+    }
+    if ok {
+      // PushSnapshot runs before Reply on a successful profile switch, so
+      // active_profile_id has already moved to the target Profile; only close
+      // Settings when the switch actually succeeded (not superseded `false`).
+      if payload_json != "false" && self.overlay_open.get() && self.overlay_intent.get() == "settings" {
+        (self.invoke)("overlayClose", "{}")
+      }
+    } else if origin_profile == "" || origin_profile == self.active_profile_id.get() {
+      self.status_notice.set(format_invoke_error(method, payload_json))
+    }
+    return
   }
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
     return
@@ -723,6 +750,9 @@ pub fn SidebarStore::handle_invoke_reply(
     self.status_notice.set("")
     if method == "createProfile" {
       self.new_profile_field.set("")
+    } else if method == "renameProfile" {
+      self.rename_profile_id.set("")
+      self.rename_profile_field.set("")
     } else if method == "createSpace" {
       self.new_space_field.set("")
     } else if method == "createFolder" {
@@ -988,10 +1018,17 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.new_folder_field.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
+    self.rename_profile_id.set("")
+    self.rename_profile_field.set("")
   }
   let confirm_target = self.confirm_delete_profile_id.get()
   if confirm_target != "" && (snap.is_off_the_record || next_profiles.length() <= 1 || !seen_profiles.contains(confirm_target)) {
     self.confirm_delete_profile_id.set("")
+  }
+  let rename_target = self.rename_profile_id.get()
+  if rename_target != "" && (snap.is_off_the_record || !seen_profiles.contains(rename_target)) {
+    self.rename_profile_id.set("")
+    self.rename_profile_field.set("")
   }
   if next_archived.length() == 0 && self.archive_drawer_open.get() {
     self.archive_drawer_open.set(false)
@@ -1024,6 +1061,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.new_space_field.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
+    self.rename_profile_id.set("")
+    self.rename_profile_field.set("")
     if snap.overlay.intent != "settings" {
       self.overlay_query_field.focus()
       if snap.overlay.initial_query != "" {
@@ -1039,6 +1078,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.new_space_field.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
+    self.rename_profile_id.set("")
+    self.rename_profile_field.set("")
     self.overlay_selected_index.set(
       default_overlay_selected_index(self.overlay_intent.get(), self.overlay_scope.get()),
     )
@@ -1050,6 +1091,8 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.new_profile_field.set("")
     self.new_space_field.set("")
     self.confirm_delete_profile_id.set("")
+    self.rename_profile_id.set("")
+    self.rename_profile_field.set("")
   }
   self.tab_count.set(snap.tabs.length())
   self.pinned_ids.set(next_pinned)
@@ -1095,11 +1138,21 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     if self.url_field.text() != next_text {
       self.url_field.set(next_text)
     }
-  } else if !self.url_field.focused() && shown != self.last_synced_url.v {
-    // Same (profile, tab): preserve focused draft; sync only when URL actually changed.
-    self.last_synced_url.v = shown
-    if self.url_field.text() != shown {
-      self.url_field.set(shown)
+    if !self.url_field.focused() {
+      self.url_field.set_selection(0, 0)
+    }
+  } else if !self.url_field.focused() {
+    // Same (profile, tab): preserve focused draft; sync text only when URL
+    // changed, and always return unfocused caret to 0 so the URL domain stays
+    // left-aligned after blurring even when an identical snapshot arrives.
+    if shown != self.last_synced_url.v {
+      self.last_synced_url.v = shown
+      if self.url_field.text() != shown {
+        self.url_field.set(shown)
+      }
+    }
+    if self.url_field.caret() != 0 {
+      self.url_field.set_selection(0, 0)
     }
   }
   // Evict closed tabs' drafts for the active Profile so drafts_by_target stays bounded.

@@ -128,6 +128,7 @@ class ZanOverlayWidget : public views::WidgetObserver,
   void SyncBounds();
   void ApplyWindowCorners();
   void Dispatch(base::Value payload);
+  bool HideInternal(bool restore_member_focus);
   void HideIfFocusMovedToBrowser();
 
   raw_ptr<views::View> anchor_view_;

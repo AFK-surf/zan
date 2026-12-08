@@ -124,6 +124,9 @@ fn execute_palette_entry(store : SidebarStore, entry : PaletteEntry) -> Unit {
       } else if id == "toggleSidebar" {
         (store.invoke)("toggleSidebar", "{}")
         close_overlay(store)
+      } else if id == "savePage" {
+        (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
+        close_overlay(store)
       } else if id == "settings" {
         store.overlay_intent.set("settings")
       }
@@ -155,6 +158,7 @@ fn visible_palette_entries(store : SidebarStore) -> Array[PaletteEntry] {
       ("addFavorite", "Add to Favorites"),
       ("restoreTab", "Reopen Closed Tab"),
       ("toggleSidebar", "Toggle Sidebar"),
+      ("savePage", "Save Page"),
       ("settings", "Settings"),
     ]
     if store.split_active.get() {
@@ -765,9 +769,37 @@ fn build_settings_body(parent : view::View, root : view::View, store : SidebarSt
                   pad_x={10.0}
                   align={.Middle}
                   rigid
+                  shown_by=>{!store.is_off_the_record.get() && store.rename_profile_id.get() != pr_sig.get().id}
+                  bg_by=>{lg::surface_in(root).row_selected}
+                  on_press=>{
+                    let pr = pr_sig.get()
+                    store.confirm_delete_profile_id.set("")
+                    store.rename_profile_id.set(pr.id)
+                    store.rename_profile_field.set(pr.name)
+                    store.rename_profile_field.focus()
+                  }
+                  ref_view={fn(v) {
+                    attach_ax_button(v, fn() { "Rename Profile \{pr_sig.get().name}" })
+                  }}
+                >
+                  <ui::Text
+                    text="Rename"
+                    size={11.0}
+                    weight={600}
+                    color_by=>{lg::surface_in(root).ink_secondary}
+                  />
+                </ui::Row>
+                <ui::Row
+                  height={28.0}
+                  radius={8.0}
+                  pad_x={10.0}
+                  align={.Middle}
+                  rigid
                   shown_by=>{!store.is_off_the_record.get() && store.profile_ids.get().length() > 1 && store.confirm_delete_profile_id.get() != pr_sig.get().id}
                   bg_by=>{lg::surface_in(root).row_selected}
                   on_press=>{
+                    store.rename_profile_id.set("")
+                    store.rename_profile_field.set("")
                     store.confirm_delete_profile_id.set(pr_sig.get().id)
                   }
                   ref_view={fn(v) {
@@ -780,6 +812,82 @@ fn build_settings_body(parent : view::View, root : view::View, store : SidebarSt
                     weight={600}
                     color_by=>{lg::surface_in(root).ink_secondary}
                   />
+                </ui::Row>
+              </ui::Row>
+            },
+          )
+        }}
+      />
+      <ui::Col
+        children={fn(rn_box : view::View) -> Unit {
+          rn_box.each(
+            fn() -> Array[String] {
+              let target = store.rename_profile_id.get()
+              let pids = store.profile_ids.get()
+              if target != "" && !store.is_off_the_record.get() && pids.contains(target) {
+                [target]
+              } else {
+                []
+              }
+            },
+            fn(k : String) -> String { "rename-prof-\{k}" },
+            fn(slot : view::View, rid_sig : signals::Signal[String]) -> Unit {
+              let rid = rid_sig.get()
+              let pr_sig = store.profile_signal(rid)
+              let submit_rename = fn(raw : String) -> Unit {
+                let name = trim_ws(raw)
+                if name != "" {
+                  (store.invoke)("renameProfile", json_obj_str2("id", pr_sig.get().id, "name", name))
+                } else {
+                  store.status_notice.set("Enter a valid profile name")
+                }
+              }
+              <ui::Row
+                in={slot}
+                height={64.0}
+                radius={8.0}
+                pad_x={10.0}
+                align={.Middle}
+                gap={8.0}
+                rigid
+                bg_by=>{lg::surface_in(root).row_selected}
+              >
+                <ui::Col fill height={64.0}>
+                  <lg::TextField
+                    field={store.rename_profile_field}
+                    placeholder="Profile name..."
+                    label="Rename Profile Input"
+                    on_submit={submit_rename}
+                  />
+                </ui::Col>
+                <ui::Row
+                  height={28.0}
+                  radius={6.0}
+                  pad_x={10.0}
+                  align={.Middle}
+                  rigid
+                  bg_by=>{lg::surface_in(root).canvas}
+                  on_press=>{
+                    store.rename_profile_id.set("")
+                    store.rename_profile_field.set("")
+                  }
+                  ref_view={fn(v) { attach_ax_button(v, fn() { "Cancel Rename Profile" }) }}
+                >
+                  <ui::Text text="Cancel" size={11.0} weight={600} color_by=>{lg::surface_in(root).ink_secondary} />
+                </ui::Row>
+                <ui::Row
+                  height={28.0}
+                  radius={6.0}
+                  pad_x={10.0}
+                  align={.Middle}
+                  rigid
+                  bg_by=>{lg::surface_in(root).accent}
+                  on_press=>{ submit_rename(store.rename_profile_field.text()) }
+                  ref_view={fn(v) {
+                    attach_ax_button(v, fn() { "Save Rename Profile \{pr_sig.get().name}" })
+                  }}
+                >
+                  <ui::Text text="Save" size={11.0} weight={600} color_by=>{lg::surface_in(root).canvas} />
                 </ui::Row>
               </ui::Row>
             },

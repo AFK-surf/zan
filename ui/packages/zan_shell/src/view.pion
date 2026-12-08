@@ -159,6 +159,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     },
   )
 
+  // Return address bar caret to offset 0 immediately on blur so long URLs stay
+  // left-aligned showing their domain rather than trailing path segments.
+  root.reacts(
+    fn() -> Bool { store.url_field.focused() },
+    fn(focused : Bool) -> Unit {
+      if !focused && store.url_field.caret() != 0 {
+        store.url_field.set_selection(0, 0)
+      }
+    },
+    at_start=false,
+  )
+
   <ui::Col in={root} fill pad_x={10.0} pad_y={8.0} gap={10.0}>
     // 1. Top traffic-light caption strip + Back / Forward / Reload navigation controls
     <ui::Row height={36.0} align={.Middle} gap={4.0} rigid>
@@ -838,7 +850,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       <ui::Text
         text_by=>{
           let pid = store.active_profile_id.get()
-          if pid != "" { pid } else { "Zan GPU" }
+          if pid != "" {
+            let name = store.profile_signal(pid).get().name
+            if name != "" { name } else { pid }
+          } else {
+            "Zan GPU"
+          }
         }
         size={11.0}
         weight={500}

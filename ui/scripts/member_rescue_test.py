@@ -700,6 +700,10 @@ struct ZanWindowGroup {
   bool host_was_deleting_ = false;
   int show_profile_calls = 0;
   std::map<Profile*, raw_ptr<BrowserWindowInterface>> members_;
+  struct DummyMemberObs {
+    bool IsObservingSource(views::Widget*) const { return false; }
+    void RemoveObservation(views::Widget*) {}
+  } member_widget_observations_;
 
   ~ZanWindowGroup() { DestroyAllMembers(); }
   Profile* active_profile() const { return active_profile_; }

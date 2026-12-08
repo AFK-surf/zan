@@ -123,6 +123,7 @@ int ResolveCommandId(const std::string& command) {
   if (command == "openBookmarks") return IDC_SHOW_BOOKMARK_MANAGER;
   if (command == "openHistory") return IDC_SHOW_HISTORY;
   if (command == "find") return IDC_FIND;
+  if (command == "savePage") return IDC_SAVE_PAGE;
   return 0;
 }
 
@@ -1709,7 +1710,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               self->ReconcileActiveSpaceId();
               self->RefreshSharedStoreState();
               self->PushSnapshot();
-              self->Reply(reply_sid, rid, ok, base::Value(ok));
+              self->Reply(reply_sid, rid, ok,
+                          ok ? base::Value(true)
+                             : base::Value("profile_switch_failed"));
             },
             weak_factory_.GetWeakPtr(), reply_surface_id, req_id, seq,
             std::move(requested_space_id), std::move(initial_url)));
@@ -2513,9 +2516,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     const std::string* raw_name = params.FindString("name");
-    std::string name = raw_name ? *raw_name : std::string();
-    base::TrimWhitespaceASCII(name, base::TRIM_ALL, &name);
-    if (name.empty()) {
+    std::u16string name16 =
+        raw_name ? base::UTF8ToUTF16(*raw_name) : std::u16string();
+    base::TrimWhitespace(name16, base::TRIM_ALL, &name16);
+    if (name16.empty()) {
       Reply(reply_surface_id, req_id, false,
             base::Value("missing_profile_name"));
       return;
@@ -2528,7 +2532,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     ProfileManager::CreateMultiProfileAsync(
-        base::UTF8ToUTF16(name), /*icon_index=*/0, /*is_hidden=*/false,
+        name16, /*icon_index=*/0, /*is_hidden=*/false,
         base::BindOnce(
             [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
                Profile* created) {
@@ -2546,6 +2550,52 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               self->Reply(sid, rid, true, base::Value(std::move(info)));
             },
             weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
+    return;
+  }
+
+  if (method == "renameProfile") {
+    Profile* host_profile = browser_->GetProfile();
+    Profile* active_profile = active_browser->GetProfile();
+    if (!host_profile || host_profile->IsOffTheRecord() ||
+        host_profile->IsGuestSession() || !active_profile ||
+        active_profile->IsOffTheRecord() || active_profile->IsGuestSession()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("off_the_record_disallowed"));
+      return;
+    }
+    const std::string* id = params.FindString("id");
+    const std::string* raw_name = params.FindString("name");
+    // Match M159 ProfilePickerHandler: decode UTF-8 and trim Unicode
+    // whitespace (e.g. U+3000 IDEOGRAPHIC SPACE, U+00A0 NBSP).
+    std::u16string name16 =
+        raw_name ? base::UTF8ToUTF16(*raw_name) : std::u16string();
+    base::TrimWhitespace(name16, base::TRIM_ALL, &name16);
+    if (!id || id->empty() || !ZanSharedStore::IsSafeProfileId(*id) ||
+        name16.empty()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("invalid_profile_rename"));
+      return;
+    }
+    ProfileManager* pm =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    if (!pm) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("profile_manager_unavailable"));
+      return;
+    }
+    const base::FilePath guest_path = ProfileManager::GetGuestProfilePath();
+    ProfileAttributesEntry* entry = FindProfileEntryById(pm, *id);
+    if (!entry || entry->IsOmitted() || entry->GetPath() == guest_path) {
+      Reply(reply_surface_id, req_id, false, base::Value("profile_not_found"));
+      return;
+    }
+    if (IsProfileIdDeletionInFlight(pm, *id, entry->GetPath())) {
+      Reply(reply_surface_id, req_id, false, base::Value("profile_deleting"));
+      return;
+    }
+    entry->SetLocalProfileName(name16, /*is_default_name=*/false);
+    PushSnapshot();
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 

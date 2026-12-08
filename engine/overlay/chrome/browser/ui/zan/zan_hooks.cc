@@ -40,9 +40,12 @@ DisabledShortcutsMap() {
   return *map;
 }
 
-std::set<const BrowserWindowInterface*>& MemberBrowsers() {
-  static base::NoDestructor<std::set<const BrowserWindowInterface*>> set;
-  return *set;
+std::map<const BrowserWindowInterface*, const BrowserWindowInterface*>&
+MemberHostMap() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*, const BrowserWindowInterface*>>
+      map;
+  return *map;
 }
 
 std::map<const BrowserWindowInterface*, base::OnceClosure>&
@@ -70,6 +73,8 @@ const char* MapCommandIdToAction(int command_id) {
       return "search_tabs";
     case IDC_TOGGLE_VERTICAL_TABS:
       return "toggle_sidebar";
+    case IDC_OPTIONS:
+      return "open_settings";
     default:
       return nullptr;
   }
@@ -116,7 +121,14 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   }
   ToolbarHiddenMap().erase(browser);
   DisabledShortcutsMap().erase(browser);
-  MemberBrowsers().erase(browser);
+  MemberHostMap().erase(browser);
+  for (auto it = MemberHostMap().begin(); it != MemberHostMap().end();) {
+    if (it->second == browser) {
+      it = MemberHostMap().erase(it);
+    } else {
+      ++it;
+    }
+  }
   MemberShellPromoters().erase(browser);
 }
 
@@ -168,10 +180,19 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
     return false;
   }
   const char* action = MapCommandIdToAction(command_id);
-  if (!action || IsBrowserShortcutDisabled(browser, action)) {
+  if (!action) {
     return false;
   }
-  auto it = ShortcutHandlerMap().find(browser);
+  // Route shortcuts triggered while a Route D member Browser holds OS focus
+  // to its owning Host Browser's ZanShellView shortcut handler.
+  const BrowserWindowInterface* target = GetHostForMemberBrowser(browser);
+  if (!target) {
+    target = browser;
+  }
+  if (IsBrowserShortcutDisabled(target, action)) {
+    return false;
+  }
+  auto it = ShortcutHandlerMap().find(target);
   if (it == ShortcutHandlerMap().end() || !it->second.handler) {
     return false;
   }
@@ -187,22 +208,33 @@ ScopedPendingMemberProfile::~ScopedPendingMemberProfile() {
   PendingMemberProfile() = prev_profile_;
 }
 
-void RegisterMemberBrowser(const BrowserWindowInterface* browser) {
+void RegisterMemberBrowser(const BrowserWindowInterface* browser,
+                           const BrowserWindowInterface* host) {
   if (browser) {
-    MemberBrowsers().insert(browser);
+    MemberHostMap()[browser] = (host && host != browser) ? host : nullptr;
   }
 }
 
 void UnregisterMemberBrowser(const BrowserWindowInterface* browser) {
   if (browser) {
-    MemberBrowsers().erase(browser);
+    MemberHostMap().erase(browser);
   }
+}
+
+const BrowserWindowInterface* GetHostForMemberBrowser(
+    const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return nullptr;
+  }
+  const auto& map = MemberHostMap();
+  auto it = map.find(browser);
+  return it != map.end() ? it->second : nullptr;
 }
 
 bool IsMemberBrowser(const BrowserWindowInterface* browser) {
   // O(1) zero-overhead hot path in single-Profile mode (no command-line check).
   const Profile* pending = PendingMemberProfile();
-  const auto& members = MemberBrowsers();
+  const auto& members = MemberHostMap();
   if (!browser || (!pending && members.empty())) {
     return false;
   }

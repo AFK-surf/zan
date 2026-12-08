@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "base/auto_reset.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "chrome/browser/browser_process.h"
@@ -243,6 +244,7 @@ ZanWindowGroup::~ZanWindowGroup() {
   view_observations_.RemoveAllObservations();
   hidden_host_web_views_.clear();
   host_contents_container_ = nullptr;
+  member_widget_observations_.RemoveAllObservations();
   host_widget_observation_.Reset();
   DestroyAllMembers();
 }
@@ -277,6 +279,10 @@ BrowserWindowInterface* ZanWindowGroup::active_member() const {
   }
   auto it = members_.find(active_profile_);
   return it != members_.end() ? it->second.get() : nullptr;
+}
+
+views::Widget* ZanWindowGroup::GetActiveMemberWidget() const {
+  return WidgetForBrowser(active_member());
 }
 
 void ZanWindowGroup::SetHostContentVisible(bool visible) {
@@ -394,7 +400,7 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
     }
     member = CreateBrowserWindow(std::move(params));
     if (member) {
-      RegisterMemberBrowser(member);
+      RegisterMemberBrowser(member, host_);
     }
   }
   if (!member || !member->GetTabStripModel()) {
@@ -409,6 +415,9 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
     return nullptr;
   }
   mw->SetVisibilityChangedAnimationsEnabled(false);
+  if (!member_widget_observations_.IsObservingSource(mw)) {
+    member_widget_observations_.AddObservation(mw);
+  }
 
   if (member->GetTabStripModel()->empty()) {
     const GURL target =
@@ -418,6 +427,7 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
 
   const gfx::Rect bounds = GetHostContentBoundsInScreen();
   if (!bounds.IsEmpty()) {
+    base::AutoReset<bool> syncing(&syncing_member_bounds_, true);
     SyncMemberWindowBoundsPlatform(mw, host_widget, bounds);
   }
 
@@ -475,6 +485,7 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
   if (views::Widget* mw = WidgetForBrowser(member)) {
     const gfx::Rect bounds = GetHostContentBoundsInScreen();
     if (!bounds.IsEmpty()) {
+      base::AutoReset<bool> syncing(&syncing_member_bounds_, true);
       SyncMemberWindowBoundsPlatform(mw, host_widget, bounds);
     }
     if (!mw->IsVisible()) {
@@ -524,6 +535,7 @@ void ZanWindowGroup::SyncActiveMemberBounds() {
   views::Widget* hw = GetHostWidget();
   const gfx::Rect bounds = GetHostContentBoundsInScreen();
   if (mw && hw && !bounds.IsEmpty()) {
+    base::AutoReset<bool> syncing(&syncing_member_bounds_, true);
     SyncMemberWindowBoundsPlatform(mw, hw, bounds);
   }
 }
@@ -615,6 +627,9 @@ void ZanWindowGroup::RescueSurvivingMembers() {
     // per-tab Space/Folder placements), and never close its live tabs.
     UnregisterMemberBrowser(member);
     if (views::Widget* mw = WidgetForBrowser(member)) {
+      if (member_widget_observations_.IsObservingSource(mw)) {
+        member_widget_observations_.RemoveObservation(mw);
+      }
       DetachMemberWindowPlatform(mw, GetHostWidget());
       mw->OnSizeConstraintsChanged();
     }
@@ -673,6 +688,7 @@ void ZanWindowGroup::OnBrowserClosed(BrowserWindowInterface* browser) {
     view_observations_.RemoveAllObservations();
     hidden_host_web_views_.clear();
     host_contents_container_ = nullptr;
+    member_widget_observations_.RemoveAllObservations();
     host_widget_observation_.Reset();
     DestroyAllMembers();
     host_ = nullptr;
@@ -681,6 +697,10 @@ void ZanWindowGroup::OnBrowserClosed(BrowserWindowInterface* browser) {
   }
   for (auto it = members_.begin(); it != members_.end(); ++it) {
     if (it->second == browser) {
+      if (views::Widget* mw = WidgetForBrowser(browser);
+          mw && member_widget_observations_.IsObservingSource(mw)) {
+        member_widget_observations_.RemoveObservation(mw);
+      }
       Profile* closing_profile = it->first;
       members_.erase(it);
       if (active_profile_ == closing_profile && host_) {
@@ -696,11 +716,28 @@ void ZanWindowGroup::OnBrowserClosed(BrowserWindowInterface* browser) {
 
 void ZanWindowGroup::OnWidgetBoundsChanged(views::Widget* widget,
                                            const gfx::Rect& new_bounds) {
-  SyncActiveMemberBounds();
+  views::Widget* host_widget = GetHostWidget();
+  if (widget == host_widget) {
+    SyncActiveMemberBounds();
+    return;
+  }
+  // If an external AX / window-tiling tool (Rectangle, Magnet, macOS tiling)
+  // repositions or resizes an attached Member window independently, immediately
+  // snap it back to the Host's content container so it can never cover the
+  // sidebar or detach from the single-window frame.
+  if (!syncing_member_bounds_ && widget && widget == GetActiveMemberWidget()) {
+    const gfx::Rect expected = GetHostContentBoundsInScreen();
+    if (!expected.IsEmpty() && new_bounds != expected) {
+      SyncActiveMemberBounds();
+    }
+  }
 }
 
 void ZanWindowGroup::OnWidgetVisibilityChanged(views::Widget* widget,
                                                bool visible) {
+  if (widget != GetHostWidget()) {
+    return;
+  }
   BrowserWindowInterface* member = active_member();
   if (!member) {
     return;
@@ -716,9 +753,16 @@ void ZanWindowGroup::OnWidgetVisibilityChanged(views::Widget* widget,
 }
 
 void ZanWindowGroup::OnWidgetDestroying(views::Widget* widget) {
+  if (widget != GetHostWidget()) {
+    if (widget && member_widget_observations_.IsObservingSource(widget)) {
+      member_widget_observations_.RemoveObservation(widget);
+    }
+    return;
+  }
   view_observations_.RemoveAllObservations();
   hidden_host_web_views_.clear();
   host_contents_container_ = nullptr;
+  member_widget_observations_.RemoveAllObservations();
   host_widget_observation_.Reset();
   DestroyAllMembers();
 }
