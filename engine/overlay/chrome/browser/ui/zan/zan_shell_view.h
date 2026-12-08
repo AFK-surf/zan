@@ -66,6 +66,8 @@ class ZanShellView : public views::View {
 
   // views::View:
   void Layout(PassKey) override;
+  void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+  void VisibilityChanged(views::View* starting_from, bool is_visible) override;
   void AddedToWidget() override;
   void RemovedFromWidget() override;
   void OnThemeChanged() override;

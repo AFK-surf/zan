@@ -1,7 +1,9 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 
+#include <algorithm>
 #include <map>
 #include <utility>
+#include <vector>
 
 #include "base/no_destructor.h"
 #include "chrome/app/chrome_command_ids.h"
@@ -52,6 +54,24 @@ std::map<const BrowserWindowInterface*, base::OnceClosure>&
 MemberShellPromoters() {
   static base::NoDestructor<
       std::map<const BrowserWindowInterface*, base::OnceClosure>>
+      map;
+  return *map;
+}
+
+uint64_t g_next_frame_color_token = 1;
+
+std::map<const BrowserWindowInterface*, uint32_t>& FrameColorMap() {
+  static base::NoDestructor<std::map<const BrowserWindowInterface*, uint32_t>>
+      map;
+  return *map;
+}
+
+using FrameColorCallbackEntry = std::pair<uint64_t, base::RepeatingClosure>;
+std::map<const BrowserWindowInterface*, std::vector<FrameColorCallbackEntry>>&
+FrameColorCallbacks() {
+  static base::NoDestructor<
+      std::map<const BrowserWindowInterface*,
+               std::vector<FrameColorCallbackEntry>>>
       map;
   return *map;
 }
@@ -130,6 +150,8 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
     }
   }
   MemberShellPromoters().erase(browser);
+  FrameColorMap().erase(browser);
+  FrameColorCallbacks().erase(browser);
 }
 
 void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
@@ -274,6 +296,85 @@ bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser) {
   }
   std::move(promoter).Run();
   return true;
+}
+
+void SetFrameColorForBrowser(const BrowserWindowInterface* browser,
+                             std::optional<uint32_t> argb) {
+  if (!browser) {
+    return;
+  }
+  auto& colors = FrameColorMap();
+  auto it = colors.find(browser);
+  if (argb.has_value()) {
+    if (it != colors.end() && it->second == *argb) {
+      return;
+    }
+    colors[browser] = *argb;
+  } else {
+    if (it == colors.end()) {
+      return;
+    }
+    colors.erase(it);
+  }
+  auto cb_it = FrameColorCallbacks().find(browser);
+  if (cb_it == FrameColorCallbacks().end()) {
+    return;
+  }
+  // Copy callback list before invoking in case a callback mutates registrations.
+  std::vector<base::RepeatingClosure> snapshot;
+  snapshot.reserve(cb_it->second.size());
+  for (const auto& entry : cb_it->second) {
+    snapshot.push_back(entry.second);
+  }
+  for (const auto& cb : snapshot) {
+    if (cb) {
+      cb.Run();
+    }
+  }
+}
+
+std::optional<uint32_t> GetFrameColorForBrowser(
+    const BrowserWindowInterface* browser) {
+  if (!browser) {
+    return std::nullopt;
+  }
+  const auto& colors = FrameColorMap();
+  auto it = colors.find(browser);
+  if (it == colors.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
+                                           base::RepeatingClosure callback) {
+  if (!browser || !callback) {
+    return 0;
+  }
+  const uint64_t token = g_next_frame_color_token++;
+  FrameColorCallbacks()[browser].emplace_back(token, std::move(callback));
+  return token;
+}
+
+void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
+                                         uint64_t token) {
+  if (!browser || token == 0) {
+    return;
+  }
+  auto& callbacks = FrameColorCallbacks();
+  auto it = callbacks.find(browser);
+  if (it == callbacks.end()) {
+    return;
+  }
+  auto& vec = it->second;
+  vec.erase(std::remove_if(vec.begin(), vec.end(),
+                           [token](const FrameColorCallbackEntry& e) {
+                             return e.first == token;
+                           }),
+            vec.end());
+  if (vec.empty()) {
+    callbacks.erase(it);
+  }
 }
 
 }  // namespace zan

@@ -294,7 +294,8 @@ pub fn zan_store_to_shell_model(
     dark: fn() { lg::is_dark() },
     dock: fn() {
       let d = shell_ui::DockState::default()
-      shell_ui::DockState::{ ..d, sidebar_width: store.sidebar_width.get().to_double() }
+      let sw = store.sidebar_width.get()
+      shell_ui::DockState::{ ..d, sidebar_open: sw > 0, sidebar_width: sw.to_double() }
     },
     page: fn() {
       let base = shell_ui::PageLayoutState::default()
@@ -769,6 +770,27 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     fn() { shell_ui::ExclusiveState::empty() },
     store.url_field,
     fn() { proto::OmniSuggestState::empty() },
+  )
+  // Sync Space frame color (stop 0, packed 0xRRGGBBAA) to Chromium host frame
+  // surfaces so MultiContentsBackgroundView, sidebar resize seam, and Windows
+  // titlebar match the active Space ground with zero default-blue seams.
+  let last_frame_color : signals::Ref[Int64] = signals::ref_new(-1L)
+  root.reacts(
+    fn() -> Int64 {
+      let stops = shell_ui::shell_space_frame_stops(model)
+      if stops.length() > 0 { stops[0] } else { 0xEDEDEFFFL }
+    },
+    fn(rgba : Int64) -> Unit {
+      if rgba == last_frame_color.v {
+        return
+      }
+      last_frame_color.v = rgba
+      let r = ((rgba >> 24) & 0xFFL).to_int()
+      let g = ((rgba >> 16) & 0xFFL).to_int()
+      let b = ((rgba >> 8) & 0xFFL).to_int()
+      (store.invoke)("setFrameColor", "{\"r\":\{r},\"g\":\{g},\"b\":\{b}}")
+    },
+    at_start=true,
   )
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{

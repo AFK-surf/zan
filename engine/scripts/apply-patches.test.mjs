@@ -14,7 +14,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
-  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V3\n",
+  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V4\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
   "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V3\n",
@@ -55,6 +55,21 @@ source_set("multi_contents_view_impl") {
 
 const M159_MULTI_CONTENTS_VIEW_CC = `
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "ui/compositor/layer.h"
+
+MultiContentsView::MultiContentsView(BrowserView* browser_view) {
+  background_view_ =
+      AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
+}
+
+MultiContentsView::~MultiContentsView() {
+  background_view_ = nullptr;
+}
+
+void MultiContentsView::OnThemeChanged() {
+  views::View::OnThemeChanged();
+  UpdateContentsBorderAndOverlay();
+}
 
 void MultiContentsView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
   if (radii == GetBackgroundRadii()) {
@@ -135,9 +150,32 @@ const char kDefaultAccountName[] = "Chromium";
 `;
 
 const M159_WIN_FRAME_COMMON = `
+constexpr base::TimeDelta kZanCompactHideDelay = base::Milliseconds(220);
+
+BrowserFrameViewWin::~BrowserFrameViewWin() {
+  zan_compact_hover_monitor_.reset();
+}
+
 void BrowserFrameViewWin::AddedToWidget() {
   if (zan::IsShellEnabled() && GetWidget()) {
+    zan_compact_hover_monitor_ = std::make_unique<ZanCompactHoverMonitor>(this);
+    zan_compact_hover_monitor_->Start(GetWidget()->GetNativeWindow());
   }
+}
+
+void BrowserFrameViewWin::RemovedFromWidget() {
+  zan_compact_hover_monitor_.reset();
+}
+
+SkColor BrowserFrameViewWin::GetTitlebarColor() const {
+  return GetFrameColor(BrowserFrameActiveState::kUseCurrent);
+}
+
+void BrowserFrameViewWin::UpdateZanCompactTopbarAppearance() {
+  const SkColor bg = GetTitlebarColor();
+  const SkColor fg = GetCaptionColor(BrowserFrameActiveState::kUseCurrent);
+  const SkColor border =
+      GetColorProvider()->GetColor(kColorToolbarContentAreaSeparator);
 }
 
 void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {
@@ -244,14 +282,17 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_hooks"'));
 
     const mcv = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"), "utf8");
-    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V1"));
+    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V2"));
+    assert.ok(mcv.includes("ZanMcvFrameColorSubs"));
     assert.ok(mcv.includes("GetInactiveContentsContainerView()->SetRoundedCorners("));
     assert.ok(mcv.includes("gfx::Insets::TLBR(zan_top_inset, 6, 6, 6)"));
     assert.ok(mcv.includes("kZanInsetCorners{10.0f}"));
 
-    // V1 -> V2 -> V4 -> V5 upgrade must preserve BOTH metadata AND Alt+Shift+Y + is_repeat + touch
+    // V1 -> V2 -> V4 -> V5 -> V6 upgrade must preserve metadata, Alt+Shift+Y, touch, AND Space titlebar color
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
-    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V5"));
+    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V6"));
+    assert.ok(winCc.includes("zan::GetFrameColorForBrowser(GetBrowserView()->browser())"));
+    assert.ok(winCc.includes("zan::PickCompactHeaderForegroundArgb("));
     assert.ok(winCc.includes("METADATA_HEADER(ZanCompactTopbarView, views::View)"));
     assert.ok(winCc.includes("BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)"));
     assert.ok(winCc.includes("ui::VKEY_Y"));
@@ -259,8 +300,9 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(winCc.includes("ui::EventType::kTouchPressed"));
 
     const mainDel = fs.readFileSync(path.join(dir, "chrome/app/chrome_main_delegate.cc"), "utf8");
-    assert.ok(mainDel.includes("ZAN_AUTO_PIP_FEATURE_V2"));
+    assert.ok(mainDel.includes("ZAN_AUTO_PIP_FEATURE_V3"));
     assert.ok(mainDel.includes("BrowserInitiatedAutomaticPictureInPicture"));
+    assert.ok(mainDel.includes("OverlayScrollbar:mode/device"));
     assert.ok(mainDel.includes("base::SplitStringPiece"));
     assert.ok(mainDel.includes('#include "base/base_switches.h"'));
 
@@ -281,19 +323,19 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
   }
 });
 
-test("apply-patches.mjs upgrades Windows compact topbar V3 -> V5 cleanly", () => {
+test("apply-patches.mjs upgrades Windows compact topbar V3 -> V6 cleanly", () => {
   const dir = createFixtureTree({
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
-    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   });
   try {
     runApply(dir);
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
-    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V5"));
+    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V6"));
     assert.ok(winCc.includes("ui::VKEY_Y"));
     assert.ok(winCc.includes("key->is_repeat()"));
     assert.ok(!winCc.includes("ui::VKEY_T"));
@@ -341,9 +383,9 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 `;
   const commonStubs = {
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
-    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   };
@@ -379,10 +421,27 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 test("apply-patches.mjs Wave 9 Unit 0 member-browser patches are byte-identical across cold and upgrade states", () => {
   const coldVts = `
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
+#include "ui/events/event.h"
+
+namespace {
+constexpr int kKeyboardResizeWidth = 50;
+}
 
 VerticalTabStripRegionView::VerticalTabStripRegionView() {
   shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(
       *this));
+}
+
+VerticalTabStripRegionView::~VerticalTabStripRegionView() {
+}
+
+void VerticalTabStripRegionView::AddedToWidget() {
+  if (GetFocusManager()) {
+    GetFocusManager()->AddFocusChangeListener(&focus_listener_);
+  }
+}
+
+void VerticalTabStripRegionView::RemovedFromWidget() {
 }
 
 bool VerticalTabStripRegionView::IsPositionInWindowCaption(const gfx::Point& point) {
@@ -393,12 +452,31 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(const gfx::Point& poi
 }
 
 gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
-  return gfx::Size(56, 0);
+  auto min_size = BaseTabStripRegionView::GetMinimumSize();
+  min_size.set_width((state_controller_->IsCollapsed() || IsAnimatingSize())
+                         ? tabs::kVerticalTabStripCollapsedWidth
+                         : tabs::kVerticalTabStripUncollapsedMinWidth);
+  return min_size;
 }
 
 gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     const views::SizeBounds& available_size) const {
-  return gfx::Size(240, 0);
+  auto size = BaseTabStripRegionView::CalculatePreferredSize(available_size);
+  const auto* controller =
+      BrowserAnimationController::From(browser_view()->browser());
+  const auto motion =
+      controller->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip);
+  const int expand_amount =
+      std::max(0, target_collapse_state_.uncollapsed_width -
+                      tabs::kVerticalTabStripCollapsedWidth);
+  const double expand_percent =
+      *controller->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
+                                   TabStripAnimations::kTabStripWidth);
+  size.set_width(tabs::kVerticalTabStripCollapsedWidth +
+                 (motion == TabStripAnimations::kExpand
+                      ? std::floor<double>
+                      : std::ceil<double>)(expand_amount * expand_percent));
+  return size;
 }
 
 void VerticalTabStripRegionView::SetToolbarHeight(int toolbar_height) {
@@ -411,6 +489,33 @@ void VerticalTabStripRegionView::SetCaptionWidth(int caption_button_width) {
 
 void VerticalTabStripRegionView::Layout() {
   resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_, 0, 6, height()));
+  resize_area_->SetVisible(ShouldShowResizeArea());
+}
+
+bool VerticalTabStripRegionView::ShouldShowResizeArea() const {
+  return true;
+}
+
+void VerticalTabStripRegionView::HandleMouseExited() {
+  UpdateExpandOnHoverState(false);
+}
+
+void VerticalTabStripRegionView::UpdateExpandOnHoverState(std::optional<bool> hovered) {
+  const bool should_expand =
+      !suppress_expand_on_hover_ &&
+      state_controller_->IsExpandOnHoverEnabled() &&
+      hovered.value_or(false);
+}
+
+void VerticalTabStripRegionView::OnMouseVelocityHeuristicInterval() {
+  const bool should_expand =
+      state_controller_->IsExpandOnHoverEnabled() &&
+      IsMouseHovered();
+}
+
+void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
+  is_expanded_on_hover_ = expand;
+  ResetExpandOnHoverTimers();
 }
 `;
 
@@ -418,6 +523,11 @@ void VerticalTabStripRegionView::Layout() {
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "ui/events/event.h"
+
+namespace {
+constexpr int kKeyboardResizeWidth = 50;
+}
 
 VerticalTabStripRegionView::VerticalTabStripRegionView() {
   if (zan::IsShellEnabled()) {
@@ -428,6 +538,18 @@ VerticalTabStripRegionView::VerticalTabStripRegionView() {
 
   shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(
       *this));
+}
+
+VerticalTabStripRegionView::~VerticalTabStripRegionView() {
+}
+
+void VerticalTabStripRegionView::AddedToWidget() {
+  if (GetFocusManager()) {
+    GetFocusManager()->AddFocusChangeListener(&focus_listener_);
+  }
+}
+
+void VerticalTabStripRegionView::RemovedFromWidget() {
 }
 
 bool VerticalTabStripRegionView::IsPositionInWindowCaption(const gfx::Point& point) {
@@ -452,12 +574,31 @@ bool VerticalTabStripRegionView::IsPositionInWindowCaption(const gfx::Point& poi
 }
 
 gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
-  return gfx::Size(56, 0);
+  auto min_size = BaseTabStripRegionView::GetMinimumSize();
+  min_size.set_width((state_controller_->IsCollapsed() || IsAnimatingSize())
+                         ? tabs::kVerticalTabStripCollapsedWidth
+                         : tabs::kVerticalTabStripUncollapsedMinWidth);
+  return min_size;
 }
 
 gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     const views::SizeBounds& available_size) const {
-  return gfx::Size(240, 0);
+  auto size = BaseTabStripRegionView::CalculatePreferredSize(available_size);
+  const auto* controller =
+      BrowserAnimationController::From(browser_view()->browser());
+  const auto motion =
+      controller->GetCurrentMotion(TabStripAnimations::kVerticalTabStrip);
+  const int expand_amount =
+      std::max(0, target_collapse_state_.uncollapsed_width -
+                      tabs::kVerticalTabStripCollapsedWidth);
+  const double expand_percent =
+      *controller->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
+                                   TabStripAnimations::kTabStripWidth);
+  size.set_width(tabs::kVerticalTabStripCollapsedWidth +
+                 (motion == TabStripAnimations::kExpand
+                      ? std::floor<double>
+                      : std::ceil<double>)(expand_amount * expand_percent));
+  return size;
 }
 
 void VerticalTabStripRegionView::SetToolbarHeight(int toolbar_height) {
@@ -489,6 +630,33 @@ void VerticalTabStripRegionView::Layout() {
   }
 
   resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_, 0, 6, height()));
+  resize_area_->SetVisible(ShouldShowResizeArea());
+}
+
+bool VerticalTabStripRegionView::ShouldShowResizeArea() const {
+  return true;
+}
+
+void VerticalTabStripRegionView::HandleMouseExited() {
+  UpdateExpandOnHoverState(false);
+}
+
+void VerticalTabStripRegionView::UpdateExpandOnHoverState(std::optional<bool> hovered) {
+  const bool should_expand =
+      !suppress_expand_on_hover_ &&
+      state_controller_->IsExpandOnHoverEnabled() &&
+      hovered.value_or(false);
+}
+
+void VerticalTabStripRegionView::OnMouseVelocityHeuristicInterval() {
+  const bool should_expand =
+      state_controller_->IsExpandOnHoverEnabled() &&
+      IsMouseHovered();
+}
+
+void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
+  is_expanded_on_hover_ = expand;
+  ResetExpandOnHoverTimers();
 }
 `;
 
@@ -548,9 +716,9 @@ bool BrowserView::CanMaximize() const {
          GetWebApiWindowResizable().value_or(true);
 }
 `,
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
-    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   };
@@ -586,7 +754,11 @@ bool BrowserView::CanMaximize() const {
       }
       assert.match(browserView, /base::Unretained\(this\),\s*WidgetDelegate::CanFullscreen\(\)\)\);/);
       assert.ok(browserView.includes("UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());"));
-      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V3"));
+      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V4"));
+      assert.ok(outVts.includes("ZAN_VTS_HELPER_V4"));
+      assert.ok(outVts.includes("zan::ShouldShowSidebarShell("));
+      assert.ok(outVts.includes("bool VerticalTabStripRegionView::ShouldShowResizeArea() const {\n  if (zan::IsShellEnabled() &&"));
+      assert.ok(outVts.includes("it->second->Start(vts->GetWidget()->GetNativeWindow());"));
       assert.ok(outVts.includes("browser_view->browser(), state_controller_, this"));
       assert.ok(outVts.includes("!zan::IsMemberBrowser(browser_view->browser())"));
       assert.ok(outVts.includes("zan::RegisterMemberShellPromoter("));
@@ -656,10 +828,10 @@ void BrowserCommandController::HandleCommandWithDisposition(
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
-    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   };
 
@@ -728,10 +900,10 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
-    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   };
 
@@ -801,10 +973,10 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
-    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   };
   const dir = createFixtureTree(commonStubs);

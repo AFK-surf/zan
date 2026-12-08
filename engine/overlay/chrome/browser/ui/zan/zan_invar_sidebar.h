@@ -14,12 +14,14 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -204,6 +206,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
+  base::CallbackListSubscription collapse_subscription_;
+  base::OneShotTimer snapshot_coalesce_timer_;
+  ZanSnapshotGate snapshot_gate_;
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>
       profile_manager_observation_{this};
   base::ScopedObservation<ProfileAttributesStorage,

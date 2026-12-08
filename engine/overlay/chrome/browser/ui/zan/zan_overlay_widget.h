@@ -11,6 +11,7 @@
 #include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
 
@@ -101,6 +102,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   base::TimeTicks show_grace_until_;
   base::TimeTicks last_show_time_;
   std::string last_show_signature_;
+  ZanSnapshotGate overlay_snapshot_gate_;
 
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
       widget_observations_{this};

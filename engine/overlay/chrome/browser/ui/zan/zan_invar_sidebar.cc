@@ -758,6 +758,8 @@ ZanInvarSidebar::~ZanInvarSidebar() {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+  snapshot_coalesce_timer_.Stop();
+  collapse_subscription_ = {};
   window_group_subscription_ = {};
   shared_store_subscription_ = {};
   DetachSurface();
@@ -1291,6 +1293,19 @@ bool ZanInvarSidebar::Init() {
     RefreshSharedStoreState();
   }
 
+  if (state_controller_) {
+    collapse_subscription_ = state_controller_->RegisterOnCollapseChanged(
+        base::BindRepeating(
+            [](base::WeakPtr<ZanInvarSidebar> self,
+               tabs::VerticalTabStripCollapseState /*state*/) {
+              if (self) {
+                self->PushSnapshot();
+              }
+            },
+            weak_factory_.GetWeakPtr()));
+  }
+
+  snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   PushSnapshot();
   return true;
@@ -1319,6 +1334,19 @@ bool ZanInvarSidebar::OnAddedToWidget() {
     return false;
   }
   attached_to_host_view_ = true;
+  if (state_controller_) {
+    collapse_subscription_ = state_controller_->RegisterOnCollapseChanged(
+        base::BindRepeating(
+            [](base::WeakPtr<ZanInvarSidebar> self,
+               tabs::VerticalTabStripCollapseState /*state*/) {
+              if (self) {
+                self->PushSnapshot();
+              }
+            },
+            weak_factory_.GetWeakPtr()));
+  }
+
+  snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   PushSnapshot();
   return true;
@@ -1393,11 +1421,16 @@ void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
 }
 
 void ZanInvarSidebar::PushSnapshot() {
+  snapshot_coalesce_timer_.Stop();
+  snapshot_gate_.ClearPending();
   if (surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded()) {
     return;
   }
   std::optional<std::string> encoded = base::WriteJson(BuildSnapshot());
   if (!encoded) {
+    return;
+  }
+  if (!snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
   ZanInvarLoader::Get()->push_snapshot()(
@@ -1521,7 +1554,12 @@ void ZanInvarSidebar::OnTabStripModelChanged(
 
 void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* /*tab*/,
                                      TabChangeType /*change_type*/) {
-  PushSnapshot();
+  if (snapshot_gate_.RequestCoalesced()) {
+    snapshot_coalesce_timer_.Start(
+        FROM_HERE, base::Milliseconds(16),
+        base::BindOnce(&ZanInvarSidebar::PushSnapshot,
+                       weak_factory_.GetWeakPtr()));
+  }
 }
 
 void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabInterface* /*tab*/,
@@ -1814,15 +1852,46 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "setFrameColor") {
+    auto r = params.FindInt("r");
+    auto g = params.FindInt("g");
+    auto b = params.FindInt("b");
+    if (browser_ && r && g && b) {
+      const uint32_t rc = static_cast<uint32_t>(std::clamp(*r, 0, 255));
+      const uint32_t gc = static_cast<uint32_t>(std::clamp(*g, 0, 255));
+      const uint32_t bc = static_cast<uint32_t>(std::clamp(*b, 0, 255));
+      SetFrameColorForBrowser(browser_,
+                              0xFF000000u | (rc << 16) | (gc << 8) | bc);
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
+    Reply(reply_surface_id, req_id, false, base::Value("invalid_frame_color"));
+    return;
+  }
+
   if (method == "openCommandOverlay") {
     const std::string* intent = params.FindString("intent");
     const std::string* scope = params.FindString("scope");
     const std::string* query = params.FindString("initialQuery");
-    const bool ok =
-        shell_view_ &&
-        shell_view_->ShowCommandOverlay(
-            intent ? *intent : "command", scope ? *scope : "all",
-            query ? *query : std::string());
+    const std::string intent_copy = intent ? *intent : std::string("command");
+    const std::string scope_copy = scope ? *scope : std::string("all");
+    const std::string query_copy = query ? *query : std::string();
+    const bool ok = shell_view_ != nullptr;
+    if (ok) {
+      // Post asynchronously out of the C-ABI invoke stack so switching or
+      // creating the overlay surface never re-enters Invar inside a callback.
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(
+              [](base::WeakPtr<ZanInvarSidebar> self, std::string intent_v,
+                 std::string scope_v, std::string query_v) {
+                if (self && self->shell_view_) {
+                  self->shell_view_->ShowCommandOverlay(intent_v, scope_v,
+                                                        query_v);
+                }
+              },
+              weak_factory_.GetWeakPtr(), intent_copy, scope_copy, query_copy));
+    }
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
   }
@@ -2802,7 +2871,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
            host_bv ? host_bv->IsToolbarVisible()
                    : !IsTopToolbarHiddenForBrowser(browser_));
   snap.Set("sidebarWidth",
-           state_controller_ ? state_controller_->GetUncollapsedWidth() : 240);
+           state_controller_
+               ? OccupiedSidebarWidthDip(state_controller_->IsCollapsed(),
+                                         state_controller_->GetUncollapsedWidth())
+               : 240);
   snap.Set("sidebarExpandOnHover",
            state_controller_ ? state_controller_->IsExpandOnHoverEnabled()
                              : false);
@@ -3015,6 +3087,8 @@ std::optional<int> ZanInvarSidebar::FindTabIndexById(TabStripModel* model,
 }
 
 void ZanInvarSidebar::DetachSurface() {
+  snapshot_coalesce_timer_.Stop();
+  snapshot_gate_.Reset();
   if (attached_to_host_view_ && host_view_) {
     void* native_view =
         (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())

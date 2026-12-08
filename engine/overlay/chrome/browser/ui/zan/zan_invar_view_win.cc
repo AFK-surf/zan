@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #include <windows.h>
 
@@ -29,16 +30,15 @@ void PositionChildHwnd(views::NativeViewHost* host, HWND child) {
   }
   const UINT dpi = GetDpiForWindow(parent);
   const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
-  const int x = static_cast<int>(std::lround(dip_bounds.x() * scale));
-  const int y = static_cast<int>(std::lround(dip_bounds.y() * scale));
-  const int w = static_cast<int>(std::lround(dip_bounds.width() * scale));
-  const int h = static_cast<int>(std::lround(dip_bounds.height() * scale));
-  if (w <= 0 || h <= 0) {
+  const ScaledPixelRect px = ComputeScaledChildRect(
+      dip_bounds.x(), dip_bounds.y(), dip_bounds.width(), dip_bounds.height(),
+      scale);
+  if (px.w <= 0 || px.h <= 0) {
     ShowWindow(child, SW_HIDE);
     return;
   }
-  SetWindowPos(child, nullptr, x, y, w, h,
-               SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SetWindowPos(child, HWND_TOP, px.x, px.y, px.w, px.h,
+               SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 }  // namespace

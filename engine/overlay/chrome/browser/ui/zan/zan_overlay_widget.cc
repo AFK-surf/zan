@@ -126,6 +126,9 @@ void ZanOverlayWidget::PushInvarOverlayState(const base::DictValue& request,
   if (!encoded) {
     return;
   }
+  if (!overlay_snapshot_gate_.ShouldPush(*encoded)) {
+    return;
+  }
   ZanInvarLoader::Get()->push_snapshot()(
       invar_surface_id_, encoded->data(),
       static_cast<uint32_t>(encoded->size()));
@@ -313,6 +316,7 @@ void ZanOverlayWidget::EnsureWidget() {
     return;
   }
   invar_attached_ = true;
+  overlay_snapshot_gate_.Reset();
   widget_observations_.AddObservation(widget_.get());
   if (!widget_observations_.IsObservingSource(browser_widget)) {
     browser_widget_ = browser_widget;
@@ -338,6 +342,7 @@ void ZanOverlayWidget::DestroyWidget() {
     invar_surface_id_ = -1;
   }
   invar_host_ = nullptr;
+  overlay_snapshot_gate_.Reset();
   widget_.reset();
 }
 
