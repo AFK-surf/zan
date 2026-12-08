@@ -69,6 +69,13 @@ class ZanInvarSidebar : public TabStripModelObserver {
                                const std::string& method,
                                const std::string& params_json);
 
+  // Snapshots effective per-tab (Space, Folder) placements owned by `host` for
+  // EVERY live tab in `member` (explicit entries plus active-Space fallback)
+  // into GlobalTabPlacementHandoff before rescue transfer or promotion.
+  static void StashTabPlacementsForRescue(BrowserWindowInterface* host,
+                                          const std::string& profile_id,
+                                          BrowserWindowInterface* member);
+
   // TabStripModelObserver:
   void OnTabStripModelChanged(
       TabStripModel* tab_strip_model,
@@ -97,6 +104,8 @@ class ZanInvarSidebar : public TabStripModelObserver {
 
   BrowserWindowInterface* GetActiveBrowser() const;
   std::string GetActiveProfileId() const;
+  void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
+                                          int tab_id);
   void RebindActiveTabStripObserver();
   void ReconcileActiveSpaceId();
   void RefreshSharedStoreState();

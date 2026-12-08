@@ -279,11 +279,6 @@ BrowserWindowInterface* FindLiveBrowserForProfile(Profile* profile) {
   return found;
 }
 
-ProfileMigrationGate& GlobalProfileMigrationGate() {
-  static base::NoDestructor<ProfileMigrationGate> gate;
-  return *gate;
-}
-
 base::flat_map<BrowserWindowInterface*, ZanInvarSidebar*>&
 LiveSidebarsByHost() {
   static base::NoDestructor<
@@ -367,10 +362,12 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
 
 void StartLegacyLocalStorageMigration(Profile* profile,
                                       const std::string& profile_id,
+                                      uint64_t migration_token,
                                       bool use_fallback_origin);
 
 void OnLegacyLocalStorageLoaded(
     std::string profile_id,
+    uint64_t migration_token,
     bool use_fallback_origin,
     std::shared_ptr<bool> settled,
     std::unique_ptr<mojo::Remote<blink::mojom::StorageArea>> /*area*/,
@@ -379,9 +376,14 @@ void OnLegacyLocalStorageLoaded(
     return;
   }
   *settled = true;
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           migration_token)) {
+    return;
+  }
   auto* store = ZanSharedStore::GetInstance();
   if (!store || !ZanSharedStore::IsSafeProfileId(profile_id)) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
+    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
+                                                     migration_token);
     return;
   }
   std::string raw_json;
@@ -408,21 +410,24 @@ void OnLegacyLocalStorageLoaded(
       }
       if (loaded_match) {
         StartLegacyLocalStorageMigration(loaded_match, profile_id,
+                                         migration_token,
                                          /*use_fallback_origin=*/true);
       } else {
-        GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
+        GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
+                                                         migration_token);
       }
       return;
     }
     // Neither primary nor fallback origin holds legacy zan.shell.v1 data:
     // genuine fresh Profile, transition kMigrating -> kReady cleanly.
-    GlobalProfileMigrationGate().OnNoLegacyData(profile_id);
+    GlobalProfileMigrationGate().OnNoLegacyData(profile_id, migration_token);
     return;
   }
   std::optional<base::DictValue> parsed = base::JSONReader::ReadDict(
       raw_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
   if (!parsed) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
+    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
+                                                     migration_token);
     return;
   }
 
@@ -577,29 +582,37 @@ void OnLegacyLocalStorageLoaded(
   profile_patch.Set("migratedFromLegacyLocalStorage", true);
 
   auto write_profile_step = base::BindOnce(
-      [](std::string pid, base::DictValue p_patch, bool global_ok,
+      [](std::string pid, uint64_t tok, base::DictValue p_patch, bool global_ok,
          uint64_t /*ver*/, std::string /*err*/, base::DictValue /*applied*/) {
+        if (!GlobalProfileMigrationGate().IsMigrationTokenActive(pid, tok)) {
+          return;
+        }
         if (!global_ok) {
-          GlobalProfileMigrationGate().OnMigrationFinished(pid, false);
+          GlobalProfileMigrationGate().OnMigrationFinished(pid, false, tok);
           return;
         }
         auto* s = ZanSharedStore::GetInstance();
         if (!s) {
-          GlobalProfileMigrationGate().OnMigrationFinished(pid, false);
+          GlobalProfileMigrationGate().OnMigrationFinished(pid, false, tok);
           return;
         }
         s->WriteProfile(
             pid, std::move(p_patch), /*origin_id=*/0,
             base::BindOnce(
-                [](std::string inner_pid, bool prof_ok, uint64_t /*ver*/,
-                   std::string /*err*/, base::DictValue /*applied*/) {
-                  GlobalProfileMigrationGate().OnMigrationFinished(inner_pid,
-                                                                   prof_ok);
+                [](std::string inner_pid, uint64_t inner_tok, bool prof_ok,
+                   uint64_t /*ver*/, std::string /*err*/,
+                   base::DictValue /*applied*/) {
+                  GlobalProfileMigrationGate().OnMigrationFinished(
+                      inner_pid, prof_ok, inner_tok);
                 },
-                pid));
+                pid, tok));
       },
-      profile_id, std::move(profile_patch));
+      profile_id, migration_token, std::move(profile_patch));
 
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           migration_token)) {
+    return;
+  }
   if (!global_patch.empty()) {
     store->WriteGlobal(std::move(global_patch), /*origin_id=*/0,
                        std::move(write_profile_step));
@@ -611,17 +624,24 @@ void OnLegacyLocalStorageLoaded(
 
 void StartLegacyLocalStorageMigration(Profile* profile,
                                       const std::string& profile_id,
+                                      uint64_t migration_token,
                                       bool use_fallback_origin) {
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           migration_token)) {
+    return;
+  }
   if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession() ||
       !ZanSharedStore::IsSafeProfileId(profile_id)) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
+    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
+                                                     migration_token);
     return;
   }
   content::StoragePartition* partition = profile->GetDefaultStoragePartition();
   storage::mojom::LocalStorageControl* control =
       partition ? partition->GetLocalStorageControl() : nullptr;
   if (!control) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
+    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
+                                                     migration_token);
     return;
   }
   auto area = std::make_unique<mojo::Remote<blink::mojom::StorageArea>>();
@@ -636,17 +656,17 @@ void StartLegacyLocalStorageMigration(Profile* profile,
       blink::StorageKey::CreateFirstParty(url::Origin::Create(origin_url));
   control->BindStorageArea(key, raw_area->BindNewPipeAndPassReceiver());
   raw_area->set_disconnect_handler(base::BindOnce(
-      [](std::string pid, std::shared_ptr<bool> done) {
+      [](std::string pid, uint64_t tok, std::shared_ptr<bool> done) {
         if (*done) {
           return;
         }
         *done = true;
-        GlobalProfileMigrationGate().OnMigrationFinished(pid, false);
+        GlobalProfileMigrationGate().OnMigrationFinished(pid, false, tok);
       },
-      profile_id, settled));
+      profile_id, migration_token, settled));
   (*raw_area)->GetAll(
       mojo::NullRemote(),
-      base::BindOnce(&OnLegacyLocalStorageLoaded, profile_id,
+      base::BindOnce(&OnLegacyLocalStorageLoaded, profile_id, migration_token,
                      use_fallback_origin, settled, std::move(area)));
 }
 
@@ -746,6 +766,98 @@ std::string ZanInvarSidebar::GetActiveProfileId() const {
   return ProfileIdFor(active->GetProfile());
 }
 
+void ZanInvarSidebar::StashTabPlacementsForRescue(
+    BrowserWindowInterface* host,
+    const std::string& profile_id,
+    BrowserWindowInterface* member) {
+  if (!host || profile_id.empty()) {
+    return;
+  }
+  auto& map = LiveSidebarsByHost();
+  auto sit = map.find(host);
+  if (sit == map.end() || !sit->second) {
+    return;
+  }
+  ZanInvarSidebar* src = sit->second;
+  // Determine effective fallback Space for tabs that do not yet have an
+  // explicit map entry (matching BuildSnapshot's active-Space fallback).
+  std::string fallback_space_id;
+  if (src->GetActiveProfileId() == profile_id && !src->active_space_id_.empty()) {
+    fallback_space_id = src->active_space_id_;
+  } else {
+    for (const base::Value& sp_item : src->cached_spaces_) {
+      const base::DictValue* sp = sp_item.GetIfDict();
+      if (!sp || EffectiveSpaceProfileId(*sp) != profile_id) {
+        continue;
+      }
+      if (const std::string* sid = sp->FindString("id"); sid && !sid->empty()) {
+        fallback_space_id = *sid;
+        break;
+      }
+    }
+  }
+
+  auto& by_prof = src->tab_placements_by_profile_;
+  auto pit = by_prof.find(profile_id);
+  auto& handoff = GlobalTabPlacementHandoff();
+  if (member && member->GetTabStripModel()) {
+    TabStripModel* model = member->GetTabStripModel();
+    for (int i = 0; i < model->count(); ++i) {
+      content::WebContents* wc = model->GetWebContentsAt(i);
+      if (!wc) {
+        continue;
+      }
+      const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+      if (tid <= 0) {
+        continue;
+      }
+      std::string space_id = fallback_space_id;
+      std::string folder_id;
+      if (pit != by_prof.end()) {
+        if (auto tit = pit->second.find(tid); tit != pit->second.end()) {
+          if (!tit->second.space_id.empty()) {
+            space_id = tit->second.space_id;
+          }
+          folder_id = tit->second.folder_id;
+        }
+      }
+      if (!space_id.empty() || !folder_id.empty()) {
+        handoff.Stash(profile_id, tid, std::move(space_id),
+                      std::move(folder_id));
+      }
+    }
+    return;
+  }
+  if (pit != by_prof.end()) {
+    for (const auto& [tid, pl] : pit->second) {
+      if (tid > 0 && (!pl.space_id.empty() || !pl.folder_id.empty())) {
+        handoff.Stash(profile_id, tid, pl.space_id, pl.folder_id);
+      }
+    }
+  }
+}
+
+void ZanInvarSidebar::ApplyTransferredPlacementOrDefault(
+    const std::string& profile_id,
+    int tab_id) {
+  if (tab_id <= 0 || profile_id.empty()) {
+    return;
+  }
+  auto& placements = tab_placements_by_profile_[profile_id];
+  if (placements.contains(tab_id)) {
+    return;
+  }
+  std::string space_id;
+  std::string folder_id;
+  if (GlobalTabPlacementHandoff().Take(profile_id, tab_id, &space_id,
+                                       &folder_id)) {
+    placements[tab_id] =
+        TabPlacement{std::move(space_id), std::move(folder_id)};
+  } else {
+    placements[tab_id] = TabPlacement{active_space_id_, std::string()};
+  }
+}
+
 void ZanInvarSidebar::RebindActiveTabStripObserver() {
   BrowserWindowInterface* active = GetActiveBrowser();
   TabStripModel* next_model = active ? active->GetTabStripModel() : nullptr;
@@ -759,6 +871,23 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
   if (next_model) {
     observed_model_ = next_model;
     observed_model_->AddObserver(this);
+    const std::string pid = GetActiveProfileId();
+    if (!pid.empty()) {
+      for (int i = 0; i < observed_model_->count(); ++i) {
+        if (content::WebContents* wc = observed_model_->GetWebContentsAt(i)) {
+          const int tid = sessions::SessionTabHelper::IdForTab(wc).id();
+          if (tid > 0 && !tab_placements_by_profile_[pid].contains(tid)) {
+            std::string space_id;
+            std::string folder_id;
+            if (GlobalTabPlacementHandoff().Take(pid, tid, &space_id,
+                                                 &folder_id)) {
+              tab_placements_by_profile_[pid][tid] =
+                  TabPlacement{std::move(space_id), std::move(folder_id)};
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -844,12 +973,16 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
     const StoreReadAction action = GlobalProfileMigrationGate().OnStoreRead(
         profile_id, global_status, profile_status);
     if (action == StoreReadAction::kStartLegacyMigration) {
+      const uint64_t migration_token =
+          GlobalProfileMigrationGate().current_migration_token(profile_id);
       if (BrowserWindowInterface* active = GetActiveBrowser();
           active && active->GetProfile()) {
         StartLegacyLocalStorageMigration(active->GetProfile(), profile_id,
+                                         migration_token,
                                          /*use_fallback_origin=*/false);
       } else {
-        GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
+        GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
+                                                         migration_token);
       }
     }
 
@@ -1032,6 +1165,9 @@ bool ZanInvarSidebar::Init() {
               },
               weak_factory_.GetWeakPtr()));
     }
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      mgr->EnsureProfileManagerObserved();
+    }
     RefreshSharedStoreState();
   }
 
@@ -1157,16 +1293,13 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     const TabStripSelectionChange& /*selection*/) {
   const std::string active_pid = GetActiveProfileId();
   if (change.type() == TabStripModelChange::kInserted) {
-    auto& placements = tab_placements_by_profile_[active_pid];
     for (const auto& inserted : change.GetInsert()->contents) {
       if (!inserted.contents) {
         continue;
       }
       const int tid =
           sessions::SessionTabHelper::IdForTab(inserted.contents).id();
-      if (tid > 0 && !placements.contains(tid)) {
-        placements[tid] = TabPlacement{active_space_id_, std::string()};
-      }
+      ApplyTransferredPlacementOrDefault(active_pid, tid);
     }
   }
   if (change.type() == TabStripModelChange::kRemoved) {
@@ -1187,6 +1320,14 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       PendingArchive pending = std::move(it->second);
       pending_archives_.erase(it);
       pending.observer.reset();
+      if (removed.remove_reason ==
+          TabRemovedReason::kInsertedIntoOtherTabStrip) {
+        // Tab was transferred live to another window (e.g. MoveTabsToExistingWindow
+        // during surviving-member rescue), NOT closed: never write a ghost archive.
+        Reply(pending.reply_surface_id, pending.req_id, false,
+              base::Value("tab_close_cancelled"));
+        continue;
+      }
       if (IsBlankOrInternalNewTab(pending.url)) {
         Reply(pending.reply_surface_id, pending.req_id, true,
               base::Value(true));

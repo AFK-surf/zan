@@ -61,4 +61,34 @@ bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
   return win && host_win && [win parentWindow] == host_win;
 }
 
+void DetachMemberWindowPlatform(views::Widget* member_widget,
+                                views::Widget* /*host_widget*/) {
+  if (!member_widget) {
+    return;
+  }
+  NSWindow* win = member_widget->GetNativeWindow().GetNativeNSWindow();
+  if (!win) {
+    return;
+  }
+  member_widget->Reparent(nullptr);
+  if (NSWindow* parent = [win parentWindow]) {
+    [parent removeChildWindow:win];
+  }
+  [win setStyleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                    NSWindowStyleMaskMiniaturizable |
+                    NSWindowStyleMaskResizable |
+                    NSWindowStyleMaskFullSizeContentView];
+  [win setHasShadow:YES];
+  [win setMovable:YES];
+  [win setCollectionBehavior:NSWindowCollectionBehaviorDefault];
+  for (NSWindowButton btn : {NSWindowCloseButton, NSWindowMiniaturizeButton,
+                             NSWindowZoomButton}) {
+    if (NSButton* b = [win standardWindowButton:btn]) {
+      [b setHidden:NO];
+    }
+  }
+  member_widget->Show();
+  member_widget->Activate();
+}
+
 }  // namespace zan

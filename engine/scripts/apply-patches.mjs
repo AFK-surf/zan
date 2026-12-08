@@ -208,7 +208,7 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V3", (src) =
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V2", (src) => {
+patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V3", (src) => {
   let out = src;
   if (!out.includes('#include "chrome/browser/ui/zan/zan_shell_view.h"')) {
     out = replaceOnce(
@@ -226,34 +226,50 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZA
     );
   }
 
+  const zanShellMountBlock = `  if (zan::IsShellEnabled()) {
+    if (!zan::IsMemberBrowser(browser_view->browser())) {
+      auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(
+          browser_view->browser(), state_controller_, this));
+      zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
+    } else {
+      zan::RegisterMemberShellPromoter(
+          browser_view->browser(),
+          base::BindOnce(
+              [](VerticalTabStripRegionView* vts,
+                 BrowserWindowInterface* browser,
+                 tabs::VerticalTabStripStateController* sc) {
+                auto* zan_shell = vts->AddChildView(
+                    std::make_unique<zan::ZanShellView>(browser, sc, vts));
+                zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
+                vts->SetVisible(true);
+                vts->InvalidateLayout();
+              },
+              base::Unretained(this), browser_view->browser(),
+              state_controller_));
+    }
+  }`;
+
   if (!out.includes("std::make_unique<zan::ZanShellView>(")) {
     out = replaceOnce(
       out,
       "  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(",
-      `  if (zan::IsShellEnabled() && !zan::IsMemberBrowser(browser_view->browser())) {
-    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(
-        browser_view->browser(), state_controller_, this));
-    zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);
-  }
-
-  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(`,
+      `${zanShellMountBlock}\n\n  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(`,
       "vts:add_zan_shell"
     );
-  } else {
+  } else if (!out.includes("zan::RegisterMemberShellPromoter(")) {
     if (out.includes("  if (zan::IsShellEnabled()) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(")) {
       out = replaceOnce(
         out,
-        "  if (zan::IsShellEnabled()) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(",
-        "  if (zan::IsShellEnabled() && !zan::IsMemberBrowser(browser_view->browser())) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(",
-        "vts:skip_shell_for_member"
+        `  if (zan::IsShellEnabled()) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(\n        browser_view->browser(), state_controller_));\n    zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);\n  }`,
+        zanShellMountBlock,
+        "vts:upgrade_shell_v1_to_v3"
       );
-    }
-    if (out.includes("browser_view->browser(), state_controller_));")) {
+    } else {
       out = replaceOnce(
         out,
-        "browser_view->browser(), state_controller_));",
-        "browser_view->browser(), state_controller_, this));",
-        "vts:pass_resize_delegate"
+        `  if (zan::IsShellEnabled() && !zan::IsMemberBrowser(browser_view->browser())) {\n    auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(\n        browser_view->browser(), state_controller_, this));\n    zan_shell->SetProperty(views::kViewIgnoredByLayoutKey, true);\n  }`,
+        zanShellMountBlock,
+        "vts:upgrade_shell_v2_to_v3"
       );
     }
   }
@@ -307,15 +323,22 @@ ${newHitBlock}`,
     out = replaceOnce(
       out,
       "ZAN_VTS_MEMBER_BROWSER_V1",
+      "ZAN_VTS_MEMBER_BROWSER_V3",
+      "vts:upgrade_member_v1_to_v3"
+    );
+  } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V2")) {
+    out = replaceOnce(
+      out,
       "ZAN_VTS_MEMBER_BROWSER_V2",
-      "vts:upgrade_member_v1_to_v2"
+      "ZAN_VTS_MEMBER_BROWSER_V3",
+      "vts:upgrade_member_v2_to_v3"
     );
   } else {
     out = replaceOnce(
       out,
       "gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {",
       `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
-  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V2
+  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V3
     return gfx::Size(0, 0);
   }`,
       "vts:member_min_size"
@@ -431,7 +454,7 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "zan::TryHandleBrow
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V1", (src) => {
+patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V3", (src) => {
   let out = src;
   if (!out.includes("ZAN_WAVE5_PREHANDLE_KBD")) {
     if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
@@ -532,16 +555,52 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
     );
   }
 
-  // ZAN_WAVE9_MEMBER_LAYOUT_V1: Route D member browsers have no OS caption
+  // ZAN_WAVE9_MEMBER_LAYOUT_V3: Route D member browsers have no OS caption
   // buttons (macOS traffic lights / Windows caption controls), so clear frame
-  // exclusions in BrowserLayoutParams to eliminate the 32px top & 86px left
-  // caption reservation and match the host web viewport 1:1.
-  out = replaceOnce(
-    out,
-    `  SetLayoutManager(BrowserViewLayout::CreateLayout(
-      std::make_unique<BrowserViewLayoutDelegateImpl>(*this), browser(),
-      std::move(layout_views)));`,
-    `  // ZAN_WAVE9_MEMBER_LAYOUT_V1
+  // exclusions dynamically while IsMemberBrowser() is true; when promoted to a
+  // standalone top-level window (UnregisterMemberBrowser), full frame exclusions
+  // and native resize/maximize/fullscreen capabilities immediately resume while
+  // preserving Chromium's live kFullscreenAllowed policy observer.
+  const memberLayoutV3Block = `  // ZAN_WAVE9_MEMBER_LAYOUT_V3
+  class ZanMemberBrowserViewLayoutDelegate final
+      : public BrowserViewLayoutDelegateImpl {
+   public:
+    explicit ZanMemberBrowserViewLayoutDelegate(BrowserView& browser_view)
+        : BrowserViewLayoutDelegateImpl(browser_view),
+          browser_view_(browser_view) {}
+    BrowserLayoutParams GetBrowserLayoutParams(
+        bool use_browser_bounds) const override {
+      BrowserLayoutParams params =
+          BrowserViewLayoutDelegateImpl::GetBrowserLayoutParams(
+              use_browser_bounds);
+      if (zan::IsMemberBrowser(browser_view_->browser())) {
+        params.leading_exclusion = {};
+        params.trailing_exclusion = {};
+      }
+      return params;
+    }
+   private:
+    const raw_ref<BrowserView> browser_view_;
+  };
+  std::unique_ptr<BrowserViewLayoutDelegate> zan_layout_delegate =
+      zan::IsMemberBrowser(browser())
+          ? std::unique_ptr<BrowserViewLayoutDelegate>(
+                std::make_unique<ZanMemberBrowserViewLayoutDelegate>(*this))
+          : std::make_unique<BrowserViewLayoutDelegateImpl>(*this);
+  SetLayoutManager(BrowserViewLayout::CreateLayout(
+      std::move(zan_layout_delegate), browser(), std::move(layout_views)));`;
+
+  if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V2")) {
+    out = replaceOnce(
+      out,
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V2",
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V3",
+      "browser_view:upgrade_member_layout_v2_to_v3"
+    );
+  } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V1")) {
+    out = replaceOnce(
+      out,
+      `  // ZAN_WAVE9_MEMBER_LAYOUT_V1
   class ZanMemberBrowserViewLayoutDelegate final
       : public BrowserViewLayoutDelegateImpl {
    public:
@@ -563,8 +622,76 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
           : std::make_unique<BrowserViewLayoutDelegateImpl>(*this);
   SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::move(zan_layout_delegate), browser(), std::move(layout_views)));`,
-    "browser_view:member_layout_delegate"
-  );
+      memberLayoutV3Block,
+      "browser_view:upgrade_member_layout_v1_to_v3"
+    );
+  } else {
+    out = replaceOnce(
+      out,
+      `  SetLayoutManager(BrowserViewLayout::CreateLayout(
+      std::make_unique<BrowserViewLayoutDelegateImpl>(*this), browser(),
+      std::move(layout_views)));`,
+      memberLayoutV3Block,
+      "browser_view:member_layout_delegate"
+    );
+  }
+
+  // Bind kFullscreenAllowed policy observer to WidgetDelegate::CanFullscreen()
+  // (the non-member base capability) and gate CanResize/CanFullscreen/CanMaximize
+  // dynamically on !zan::IsMemberBrowser(browser_). While attached as a member
+  // (e.g. Win32 WS_CHILD), F11/IDC_FULLSCREEN is blocked; once promoted to
+  // standalone, native capabilities and live policy updates work seamlessly.
+  if (!out.includes("WidgetDelegate::CanFullscreen()));")) {
+    out = replaceOnce(
+      out,
+      `  registrar_.Add(
+      prefs::kFullscreenAllowed,
+      base::BindRepeating(&BrowserView::UpdateFullscreenAllowedFromPolicy,
+                          base::Unretained(this), CanFullscreen()));
+  UpdateFullscreenAllowedFromPolicy(CanFullscreen());`,
+      `  registrar_.Add(
+      prefs::kFullscreenAllowed,
+      base::BindRepeating(&BrowserView::UpdateFullscreenAllowedFromPolicy,
+                          base::Unretained(this),
+                          WidgetDelegate::CanFullscreen()));
+  UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());`,
+      "browser_view:fullscreen_policy_base_capability"
+    );
+  }
+  if (!out.includes("!zan::IsMemberBrowser(browser_) && WidgetDelegate::CanResize()")) {
+    out = replaceOnce(
+      out,
+      `bool BrowserView::CanResize() const {
+  return WidgetDelegate::CanResize() &&
+         GetWebApiWindowResizable().value_or(true);
+}
+
+bool BrowserView::CanFullscreen() const {
+  return WidgetDelegate::CanFullscreen() &&
+         GetWebApiWindowResizable().value_or(true);
+}
+
+bool BrowserView::CanMaximize() const {
+  return WidgetDelegate::CanMaximize() &&
+         GetWebApiWindowResizable().value_or(true);
+}`,
+      `bool BrowserView::CanResize() const {
+  return !zan::IsMemberBrowser(browser_) && WidgetDelegate::CanResize() &&
+         GetWebApiWindowResizable().value_or(true);
+}
+
+bool BrowserView::CanFullscreen() const {
+  return !zan::IsMemberBrowser(browser_) && WidgetDelegate::CanFullscreen() &&
+         GetWebApiWindowResizable().value_or(true);
+}
+
+bool BrowserView::CanMaximize() const {
+  return !zan::IsMemberBrowser(browser_) && WidgetDelegate::CanMaximize() &&
+         GetWebApiWindowResizable().value_or(true);
+}`,
+      "browser_view:member_dynamic_size_controls"
+    );
+  }
 
   return out;
 });

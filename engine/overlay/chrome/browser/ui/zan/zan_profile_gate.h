@@ -1,8 +1,10 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_PROFILE_GATE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_PROFILE_GATE_H_
 
+#include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 
 namespace zan {
 
@@ -17,6 +19,10 @@ enum class ProfileMigrationState {
   // Global/Profile file is unreadable or migration failed. Profile-scoped
   // mutations are blocked until a subsequent healthy store read retries.
   kFailedRetryable,
+  // Profile has committed permanent deletion in Chromium. Blocks all late
+  // mutations, legacy migrations, and new member attachments until removed or
+  // explicitly reset on profile creation.
+  kDeleting,
 };
 
 enum class StoreReadAction {
@@ -25,15 +31,6 @@ enum class StoreReadAction {
 };
 
 // Pure C++20 per-Profile persistence & legacy-migration readiness state machine.
-// Guarantees:
-// 1. Fresh Profiles with no legacy data transition kUnchecked -> kMigrating ->
-//    kReady and STAY kReady when global-only writes (e.g. createSpace) trigger
-//    subsequent reads where profileStatus is still "not_found".
-// 2. Corrupt global.json or failed migration writes stay in kFailedRetryable
-//    so user actions can NEVER create a bare profiles/<id>.json that seals off
-//    recovery on a subsequent read or restart.
-// 3. In-flight migration (kMigrating) is never duplicated by concurrent windows
-//    or store broadcasts triggered by the global step before profile finishes.
 class ProfileMigrationGate {
  public:
   ProfileMigrationGate();
@@ -43,20 +40,60 @@ class ProfileMigrationGate {
                               const std::string& global_status,
                               const std::string& profile_status);
 
-  void OnNoLegacyData(const std::string& profile_id);
-  void OnMigrationFinished(const std::string& profile_id, bool success);
+  void OnNoLegacyData(const std::string& profile_id, uint64_t token = 0);
+  void OnMigrationFinished(const std::string& profile_id,
+                           bool success,
+                           uint64_t token = 0);
+  void MarkDeleting(const std::string& profile_id);
+  void ResetProfile(const std::string& profile_id);
 
   bool IsWritable(const std::string& profile_id) const;
   ProfileMigrationState state(const std::string& profile_id) const;
+  uint64_t current_migration_token(const std::string& profile_id) const;
+  bool IsMigrationTokenActive(const std::string& profile_id,
+                              uint64_t token) const;
 
  private:
   std::map<std::string, ProfileMigrationState> states_;
+  std::map<std::string, uint64_t> migration_tokens_;
+  uint64_t next_migration_token_ = 1;
 };
 
+// Process-wide ProfileMigrationGate singleton shared by sidebar & window groups.
+ProfileMigrationGate& GlobalProfileMigrationGate();
+
+// Pure C++20 transient handoff table preserving exact per-tab (Space, Folder)
+// ownership keyed by (profile_id, tab_id) across cross-host MoveTabsToExistingWindow
+// transfers (including multiple tabs with identical URLs).
+class TabPlacementHandoff {
+ public:
+  struct Entry {
+    std::string space_id;
+    std::string folder_id;
+  };
+
+  TabPlacementHandoff();
+  ~TabPlacementHandoff();
+
+  void Stash(const std::string& profile_id,
+             int tab_id,
+             std::string space_id,
+             std::string folder_id);
+  bool Take(const std::string& profile_id,
+            int tab_id,
+            std::string* space_id_out,
+            std::string* folder_id_out);
+  void ClearProfile(const std::string& profile_id);
+  void ClearAll();
+  size_t size() const { return entries_.size(); }
+
+ private:
+  std::map<std::pair<std::string, int>, Entry> entries_;
+};
+
+TabPlacementHandoff& GlobalTabPlacementHandoff();
+
 // Deterministic Space ID mapping for legacy v0.3.3 LocalStorage imports.
-// "Default" preserves its original Space IDs ("work", "life", "lab"), while
-// non-Default Profiles receive a stable profile-scoped ID ("<profileId>::<id>")
-// so multi-Profile migrations never collide in either order and stay idempotent.
 std::string RemapLegacySpaceId(const std::string& profile_id,
                                const std::string& legacy_space_id);
 

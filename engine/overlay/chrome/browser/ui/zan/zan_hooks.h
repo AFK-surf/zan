@@ -61,6 +61,15 @@ void RegisterMemberBrowser(const BrowserWindowInterface* browser);
 void UnregisterMemberBrowser(const BrowserWindowInterface* browser);
 bool IsMemberBrowser(const BrowserWindowInterface* browser);
 
+// Registers a one-shot callback owned by a member Browser's
+// VerticalTabStripRegionView that mounts a full ZanShellView sidebar if that
+// member must be promoted to a standalone top-level window (e.g. when host
+// deletion cannot create a new Browser due to policy).
+void RegisterMemberShellPromoter(const BrowserWindowInterface* browser,
+                                 base::OnceClosure promoter);
+void UnregisterMemberShellPromoter(const BrowserWindowInterface* browser);
+bool PromoteMemberShellForBrowser(const BrowserWindowInterface* browser);
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_HOOKS_H_
