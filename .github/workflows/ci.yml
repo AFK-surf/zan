@@ -57,7 +57,7 @@ jobs:
           else
             echo "updater=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(installer/|updater/internal/installer/|updater/cmd/zan-setup|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml)'; then
             echo "installer=true" >> "$GITHUB_OUTPUT"
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
@@ -164,9 +164,6 @@ jobs:
     if: needs.changes.outputs.installer == 'true'
     runs-on: windows-2022
     timeout-minutes: 20
-    env:
-      PION_REV: f0af12c6fd32d3848a4ccf926959dbb005a2091e
-      INVAR_REV: eb8602550fdf8a93319bc8aea143b533c4c9f928
     steps:
       - name: Configure Git LF
         shell: bash
@@ -175,6 +172,15 @@ jobs:
           git config --global core.eol lf
 
       - uses: actions/checkout@v4
+
+      - name: Load pinned Pion & Invar revisions (SSOT ui/deps.env)
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
         with:
@@ -192,14 +198,14 @@ jobs:
           path: |
             .pion/out/pionc_win_s3.exe
             .pion/out/qbe.exe
-          key: zan-pion-windows-x64-${{ env.PION_REV }}
+          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
 
       - name: Checkout pinned AFK-surf/pion (bootstrap only)
         if: steps.pion-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: AFK-surf/pion
-          ref: f0af12c6fd32d3848a4ccf926959dbb005a2091e
+          ref: ${{ steps.deps.outputs.pion_rev }}
           path: .pion
           persist-credentials: false
 
@@ -208,7 +214,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: AFK-surf/pion
-          ref: f0af12c6fd32d3848a4ccf926959dbb005a2091e
+          ref: ${{ steps.deps.outputs.pion_rev }}
           path: .pion-rt
           sparse-checkout: runtime
           filter: blob:none
@@ -259,13 +265,13 @@ jobs:
           path: |
             .pion/out/pionc_win_s3.exe
             .pion/out/qbe.exe
-          key: zan-pion-windows-x64-${{ env.PION_REV }}
+          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
 
       - name: Checkout pinned AFK-surf/invar
         uses: actions/checkout@v4
         with:
           repository: AFK-surf/invar
-          ref: eb8602550fdf8a93319bc8aea143b533c4c9f928
+          ref: ${{ steps.deps.outputs.invar_rev }}
           path: installer/deps/invar
           persist-credentials: false
 
@@ -279,10 +285,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ env.PION_REV }}-${{ env.INVAR_REV }}-${{ hashFiles('installer/ui/**') }}
+          key: zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('installer/ui/**') }}
           restore-keys: |
-            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ env.PION_REV }}-${{ env.INVAR_REV }}-
-            zan-win-pion-cas-v1-${{ env.PION_REV }}-${{ env.INVAR_REV }}-
+            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-pion-cas-v1-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
       - name: Test & Build Real Windows Pion+Invar zan-setup-ui.exe (MSVC D3D11)
         shell: cmd
