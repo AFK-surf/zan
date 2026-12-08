@@ -1,11 +1,10 @@
-name: CI (Shell & Updater)
+name: CI (Native UI & Updater)
 
 on:
   pull_request:
     paths:
       - "updater/**"
       - "installer/**"
-      - "shell/**"
       - "ui/**"
       - "engine/scripts/**"
       - "engine/overlay/**"
@@ -16,7 +15,6 @@ on:
     paths:
       - "updater/**"
       - "installer/**"
-      - "shell/**"
       - "ui/**"
       - "engine/scripts/**"
       - "engine/overlay/**"
@@ -32,7 +30,6 @@ jobs:
     outputs:
       updater: ${{ steps.filter.outputs.updater }}
       installer: ${{ steps.filter.outputs.installer }}
-      shell: ${{ steps.filter.outputs.shell }}
       ui: ${{ steps.filter.outputs.ui }}
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +42,6 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
             echo "updater=true" >> "$GITHUB_OUTPUT"
             echo "installer=true" >> "$GITHUB_OUTPUT"
-            echo "shell=true" >> "$GITHUB_OUTPUT"
             echo "ui=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -61,11 +57,6 @@ jobs:
             echo "installer=true" >> "$GITHUB_OUTPUT"
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
-          fi
-          if echo "${CHANGED}" | grep -qE '^(shell/|\.github/workflows/ci\.yml)'; then
-            echo "shell=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "shell=false" >> "$GITHUB_OUTPUT"
           fi
           if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
@@ -141,8 +132,6 @@ jobs:
             node --check scripts/release/package-win.mjs
             node --check scripts/release/package-win-sfx.mjs
             node --check scripts/release/publish-r2-release.mjs
-            node --check shell/scripts/dev-watch.mjs
-            node --check shell/scripts/e2e-real-engine.mjs
             node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs
           ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
           rc=0
@@ -354,11 +343,10 @@ jobs:
 
           function Make-Stage($ver) {
             $d = Join-Path $work "stage-$ver"
-            New-Item -ItemType Directory -Force -Path (Join-Path $d "zan-shell") | Out-Null
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
             Copy-Item $chromeProbe (Join-Path $d "chrome.exe")
             Copy-Item $realLauncher (Join-Path $d "ZanLauncher.exe")
             Set-Content -Path (Join-Path $d "zan-version.json") -Value "{`"version`":`"$ver`"}" -Encoding UTF8
-            Set-Content -Path (Join-Path $d "zan-shell\index.html") -Value "<html>Zan $ver</html>" -Encoding UTF8
             return $d
           }
 
@@ -470,28 +458,6 @@ jobs:
           if (Test-Path (Join-Path $nsisDir "app-0.3.3")) { throw "Legacy app-0.3.3 remained after uninstall" }
           if (Test-Path (Join-Path $nsisDir "app-0.3.4")) { throw "Upgraded app-0.3.4 remained after uninstall" }
           Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
-
-  shell:
-    name: Shell Tests & Build
-    needs: changes
-    if: needs.changes.outputs.shell == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: shell/package-lock.json
-
-      - name: Test & Build Shell
-        working-directory: shell
-        run: |
-          node --check scripts/e2e-real-engine.mjs
-          npm ci
-          npm test
-          npm run build
 
   native-ui:
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)

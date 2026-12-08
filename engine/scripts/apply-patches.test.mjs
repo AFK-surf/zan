@@ -12,8 +12,6 @@ const applyPatchesPath = path.join(scriptDir, "apply-patches.mjs");
 const ALREADY_PATCHED_STUBS = {
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
-  "chrome/browser/ui/webui/chrome_web_ui_configs.cc": "// ZanShellUIConfig\n",
-  "chrome/browser/ui/webui/BUILD.gn": '"//chrome/browser/ui/zan"\n',
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V3\n",
@@ -688,4 +686,110 @@ void BrowserCommandController::HandleCommandWithDisposition(
     }
   }
   assert.strictEqual(outputs[1], outputs[0], "V1->V2 browser_command_controller upgrade must be byte-identical to cold patch");
+});
+
+test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 legacy WebUI hooks + pruning retired overlay files) to match a cold tree byte-for-byte", () => {
+  const coldConfigs = [
+    '#include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"',
+    "void RegisterChromeWebUIConfigs() {",
+    "  map.AddWebUIConfig(std::make_unique<WebUIToolbarConfig>());",
+    "}",
+    "",
+  ].join("\n");
+  const warmConfigs = [
+    '#include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"',
+    '#include "chrome/browser/ui/zan/zan_shell_ui.h"',
+    "void RegisterChromeWebUIConfigs() {",
+    "  map.AddWebUIConfig(std::make_unique<WebUIToolbarConfig>());",
+    "  map.AddWebUIConfig(std::make_unique<zan::ZanShellUIConfig>());",
+    "}",
+    "",
+  ].join("\n");
+  const coldWebuiGn = [
+    'source_set("webui") {',
+    "  deps = [",
+    '    "//chrome/browser/glic",',
+    '    "//chrome/browser/ui/webui/about",',
+    "  ]",
+    "}",
+    "",
+  ].join("\n");
+  const warmWebuiGn = [
+    'source_set("webui") {',
+    "  deps = [",
+    '    "//chrome/browser/glic",',
+    '    "//chrome/browser/ui/webui/about",',
+    '    "//chrome/browser/ui/zan",',
+    "  ]",
+    "}",
+    "",
+  ].join("\n");
+
+  const commonStubs = {
+    ...ALREADY_PATCHED_STUBS,
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+  };
+
+  const coldDir = createFixtureTree({
+    ...commonStubs,
+    "chrome/browser/ui/webui/chrome_web_ui_configs.cc": coldConfigs,
+    "chrome/browser/ui/webui/BUILD.gn": coldWebuiGn,
+  });
+  const warmDir = createFixtureTree({
+    ...commonStubs,
+    "chrome/browser/ui/webui/chrome_web_ui_configs.cc": warmConfigs,
+    "chrome/browser/ui/webui/BUILD.gn": warmWebuiGn,
+    "chrome/browser/ui/zan/zan_shell_ui.cc": "// stale legacy WebUI file\n",
+    "chrome/browser/ui/zan/zan_host_handler.cc": "// stale legacy WebUI file\n",
+    "chrome/browser/ui/zan/zan_shell_data_source.cc": "// stale legacy WebUI file\n",
+    "chrome/browser/ui/zan/local-wip/notes.cc": "// maintainer local WIP file must survive\n",
+    "chrome/browser/ui/zan/scratch_probe.cc": "// maintainer local file must survive\n",
+  });
+  try {
+    runApply(coldDir);
+    const warmLog = runApply(warmDir);
+    assert.ok(warmLog.includes("unpatched legacy WebUI: chrome/browser/ui/webui/chrome_web_ui_configs.cc"));
+    assert.ok(warmLog.includes("unpatched legacy WebUI: chrome/browser/ui/webui/BUILD.gn"));
+    assert.ok(warmLog.includes("pruned retired overlay: chrome/browser/ui/zan/zan_shell_ui.cc"));
+
+    assert.strictEqual(
+      fs.readFileSync(path.join(warmDir, "chrome/browser/ui/webui/chrome_web_ui_configs.cc"), "utf8"),
+      fs.readFileSync(path.join(coldDir, "chrome/browser/ui/webui/chrome_web_ui_configs.cc"), "utf8"),
+    );
+    assert.strictEqual(
+      fs.readFileSync(path.join(warmDir, "chrome/browser/ui/webui/BUILD.gn"), "utf8"),
+      fs.readFileSync(path.join(coldDir, "chrome/browser/ui/webui/BUILD.gn"), "utf8"),
+    );
+    // Maintainer local files/dirs MUST survive while all retired WebUI files are pruned.
+    assert.strictEqual(
+      fs.readFileSync(path.join(warmDir, "chrome/browser/ui/zan/local-wip/notes.cc"), "utf8"),
+      "// maintainer local WIP file must survive\n",
+    );
+    assert.strictEqual(
+      fs.readFileSync(path.join(warmDir, "chrome/browser/ui/zan/scratch_probe.cc"), "utf8"),
+      "// maintainer local file must survive\n",
+    );
+    assert.strictEqual(fs.existsSync(path.join(warmDir, "chrome/browser/ui/zan/zan_shell_ui.cc")), false);
+    assert.strictEqual(fs.existsSync(path.join(warmDir, "chrome/browser/ui/zan/zan_host_handler.cc")), false);
+    assert.strictEqual(fs.existsSync(path.join(warmDir, "chrome/browser/ui/zan/zan_shell_data_source.cc")), false);
+    const coldZanFiles = fs.readdirSync(path.join(coldDir, "chrome/browser/ui/zan")).sort();
+    const warmZanFiles = fs
+      .readdirSync(path.join(warmDir, "chrome/browser/ui/zan"))
+      .filter((n) => n !== "local-wip" && n !== "scratch_probe.cc")
+      .sort();
+    assert.deepStrictEqual(warmZanFiles, coldZanFiles, "Warm tree overlay file set must match cold tree exactly");
+
+    // Second run must be a clean no-op (zero re-unpatch or re-prune).
+    const warmLog2 = runApply(warmDir);
+    assert.ok(!warmLog2.includes("unpatched legacy WebUI:"));
+    assert.ok(!warmLog2.includes("pruned retired overlay:"));
+  } finally {
+    fs.rmSync(coldDir, { recursive: true, force: true });
+    fs.rmSync(warmDir, { recursive: true, force: true });
+  }
 });

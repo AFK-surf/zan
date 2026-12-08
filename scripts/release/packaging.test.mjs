@@ -112,6 +112,24 @@ test("Stage 3C-1 release packaging scripts and release.yml have zero shell/publi
   assert.ok(pubR2.includes("Native GPU release: omitting legacy Layer A shell archive"), "publish-r2-release.mjs must support shell-less native GPU releases");
 });
 
+test("Stage 3C-2 completely removed tracked legacy React shell/ and WebUI C++ registration", () => {
+  const trackedShell = execFileSync("git", ["-C", rootDir, "ls-files", "--", "shell"], { encoding: "utf8" }).trim();
+  assert.equal(trackedShell, "", `legacy React shell/ must have 0 tracked files (found: ${trackedShell})`);
+  for (const rel of [
+    "engine/overlay/chrome/browser/ui/zan/zan_shell_ui.cc",
+    "engine/overlay/chrome/browser/ui/zan/zan_shell_data_source.cc",
+    "engine/overlay/chrome/browser/ui/zan/zan_host_handler.cc",
+    "engine/overlay/chrome/browser/ui/zan/zan_shell_tag.cc",
+  ]) {
+    assert.equal(fs.existsSync(path.join(rootDir, rel)), false, `${rel} must be deleted in Stage 3C-2`);
+  }
+  const applySrc = fs.readFileSync(path.join(rootDir, "engine/scripts/apply-patches.mjs"), "utf8");
+  const patchedFiles = [...applySrc.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(!patchedFiles.includes("chrome/browser/ui/webui/chrome_web_ui_configs.cc"), "chrome_web_ui_configs.cc WebUI patch must be removed");
+  assert.ok(!patchedFiles.includes("chrome/browser/ui/webui/BUILD.gn"), "chrome/browser/ui/webui/BUILD.gn WebUI patch must be removed");
+  assert.ok(patchedFiles.length <= 24, `Expected <= 24 authorized upstream patches, got ${patchedFiles.length}`);
+});
+
 test("zan_switches.cc marker survives real -O2 compilation (arm64/host) via external linkage + base::debug::Alias", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
   assert.match(manifest.appVersion || "", /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/);
