@@ -4,14 +4,20 @@
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_profile_gate.h"
+#include "ui/base/base_window.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
 #include "ui/views/widget/widget.h"
@@ -32,7 +38,8 @@ std::string ProfileIdFor(const Profile* profile) {
   if (!profile) {
     return std::string();
   }
-  return profile->GetPath().BaseName().AsUTF8Unsafe();
+  const Profile* orig = profile->GetOriginalProfile();
+  return (orig ? orig : profile)->GetPath().BaseName().AsUTF8Unsafe();
 }
 
 base::DictValue RectToDict(const gfx::Rect& r) {
@@ -45,6 +52,40 @@ base::DictValue RectToDict(const gfx::Rect& r) {
 }
 
 }  // namespace
+
+// Returns true when `profile` has committed permanent deletion OR ALL open
+// browsers of its original Profile are mid-close (e.g. Chromium's
+// CloseAllBrowsersWithProfile beforeunload pause). An ordinary single-window
+// close on B1 while sibling B2 stays open returns false. Automatically resets
+// on Stay via UnloadController::ResetBeforeUnloadForShutdown().
+bool IsProfileClosingOrDeleting(const Profile* profile) {
+  if (!profile) {
+    return true;
+  }
+  const std::string pid = ProfileIdFor(profile);
+  if (GlobalProfileMigrationGate().state(pid) ==
+      ProfileMigrationState::kDeleting) {
+    return true;
+  }
+  const Profile* orig = profile->GetOriginalProfile();
+  int total_browsers = 0;
+  int closing_browsers = 0;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach([&](BrowserWindowInterface* b) {
+      if (!b || !b->GetProfile() ||
+          b->GetProfile()->GetOriginalProfile() != orig) {
+        return true;
+      }
+      ++total_browsers;
+      if (const UnloadController* uc = UnloadController::From(b);
+          uc && uc->is_attempting_to_close_browser()) {
+        ++closing_browsers;
+      }
+      return true;
+    });
+  }
+  return total_browsers > 0 && closing_browsers == total_browsers;
+}
 
 ZanWindowGroup::ZanWindowGroup(BrowserWindowInterface* host)
     : host_(host), active_profile_(host ? host->GetProfile() : nullptr) {
@@ -166,7 +207,18 @@ void ZanWindowGroup::HideMember(BrowserWindowInterface* member) {
 BrowserWindowInterface* ZanWindowGroup::EnsureMember(
     Profile* member_profile,
     const GURL& initial_url) {
-  if (!host_ || !member_profile || member_profile == host_->GetProfile()) {
+  if (!host_ || !host_->GetProfile() || !member_profile ||
+      host_->GetProfile()->IsOffTheRecord() ||
+      host_->GetProfile()->IsGuestSession() ||
+      member_profile->IsOffTheRecord() || member_profile->IsGuestSession() ||
+      member_profile->GetOriginalProfile() ==
+          host_->GetProfile()->GetOriginalProfile()) {
+    return nullptr;
+  }
+  if (const UnloadController* host_uc = UnloadController::From(host_);
+      (host_uc && host_uc->is_attempting_to_close_browser()) ||
+      IsProfileClosingOrDeleting(host_->GetProfile()) ||
+      IsProfileClosingOrDeleting(member_profile)) {
     return nullptr;
   }
   if (auto it = members_.find(member_profile); it != members_.end()) {
@@ -255,6 +307,18 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
     return true;
   }
 
+  // Block switching an OTR/Guest host onto a member Profile, or attaching a
+  // member onto a closing host window / deleting Profile.
+  if (!host_->GetProfile() || host_->GetProfile()->IsOffTheRecord() ||
+      host_->GetProfile()->IsGuestSession() ||
+      target_profile->IsOffTheRecord() || target_profile->IsGuestSession() ||
+      (UnloadController::From(host_) &&
+       UnloadController::From(host_)->is_attempting_to_close_browser()) ||
+      IsProfileClosingOrDeleting(host_->GetProfile()) ||
+      IsProfileClosingOrDeleting(target_profile)) {
+    return false;
+  }
+
   BrowserWindowInterface* member = EnsureMember(target_profile, initial_url);
   if (!member) {
     return false;
@@ -323,15 +387,107 @@ void ZanWindowGroup::SyncActiveMemberBounds() {
   }
 }
 
-void ZanWindowGroup::DestroyAllMembers() {
-  std::vector<BrowserWindowInterface*> to_close;
-  to_close.reserve(members_.size());
+void ZanWindowGroup::RescueSurvivingMembers() {
+  if (!host_ || (g_browser_process && g_browser_process->IsShuttingDown())) {
+    return;
+  }
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>> to_rescue;
   for (auto& [profile, member] : members_) {
-    if (member) {
-      to_close.push_back(member.get());
+    if (!profile || !member || !member->GetTabStripModel() ||
+        member->GetTabStripModel()->empty()) {
+      continue;
+    }
+    if (profile->IsOffTheRecord() || profile->IsGuestSession() ||
+        GlobalProfileMigrationGate().state(ProfileIdFor(profile)) ==
+            ProfileMigrationState::kDeleting) {
+      continue;
+    }
+    to_rescue.emplace_back(profile, member.get());
+  }
+  for (auto& [member_profile, member] : to_rescue) {
+    TabStripModel* src_model = member->GetTabStripModel();
+    if (!src_model || src_model->empty()) {
+      continue;
+    }
+    BrowserWindowInterface* target = nullptr;
+    if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+      collection->ForEach(
+          [&](BrowserWindowInterface* b) {
+            if (!b || b == host_ || b == member ||
+                b->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
+                IsMemberBrowser(b) || b->GetProfile() != member_profile ||
+                !b->GetTabStripModel()) {
+              return true;
+            }
+            if (const UnloadController* uc = UnloadController::From(b);
+                uc && uc->is_attempting_to_close_browser()) {
+              return true;
+            }
+            target = b;
+            return false;
+          },
+          BrowserCollection::Order::kActivation);
+    }
+    if (!target) {
+      BrowserWindowCreateParams params(member_profile,
+                                       /*from_user_gesture=*/true);
+      target = CreateBrowserWindow(std::move(params));
+    }
+    if (!target || !target->GetTabStripModel()) {
+      continue;
+    }
+    std::vector<int> indices;
+    indices.reserve(static_cast<size_t>(src_model->count()));
+    for (int i = 0; i < src_model->count(); ++i) {
+      indices.push_back(i);
+    }
+    chrome::MoveTabsToExistingWindow(member, target, indices);
+    if (target->GetWindow()) {
+      target->GetWindow()->Show();
+      target->GetWindow()->Activate();
+    }
+    if (src_model->empty()) {
+      members_.erase(member_profile);
+      if (active_profile_ == member_profile && host_) {
+        active_profile_ = host_->GetProfile();
+      }
+      if (views::Widget* mw = WidgetForBrowser(member)) {
+        mw->Close();
+      }
     }
   }
-  members_.clear();
+}
+
+void ZanWindowGroup::DestroyAllMembers() {
+  const bool host_deleting =
+      host_ && host_->GetProfile() &&
+      GlobalProfileMigrationGate().state(ProfileIdFor(host_->GetProfile())) ==
+          ProfileMigrationState::kDeleting;
+  if (host_deleting) {
+    RescueSurvivingMembers();
+  }
+  std::vector<BrowserWindowInterface*> to_close;
+  to_close.reserve(members_.size());
+  for (auto it = members_.begin(); it != members_.end();) {
+    Profile* m_prof = it->first;
+    BrowserWindowInterface* member = it->second.get();
+    // Never destroy live tabs of a surviving member if host is being deleted
+    // and rescue could not create a destination Browser.
+    const bool surviving_non_empty =
+        host_deleting && m_prof &&
+        GlobalProfileMigrationGate().state(ProfileIdFor(m_prof)) !=
+            ProfileMigrationState::kDeleting &&
+        member && member->GetTabStripModel() &&
+        !member->GetTabStripModel()->empty();
+    if (surviving_non_empty) {
+      ++it;
+      continue;
+    }
+    if (member) {
+      to_close.push_back(member);
+    }
+    it = members_.erase(it);
+  }
   for (BrowserWindowInterface* member : to_close) {
     if (views::Widget* mw = WidgetForBrowser(member)) {
       mw->Close();
@@ -413,6 +569,17 @@ void ZanWindowGroup::OnViewIsDeleting(views::View* observed_view) {
   std::erase(hidden_host_web_views_, observed_view);
 }
 
+std::vector<std::pair<Profile*, BrowserWindowInterface*>>
+ZanWindowGroup::GetSurvivingMembers() const {
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>> out;
+  for (const auto& [prof, member] : members_) {
+    if (prof && member) {
+      out.emplace_back(prof, member.get());
+    }
+  }
+  return out;
+}
+
 base::DictValue ZanWindowGroup::BuildDebugState() const {
   base::DictValue out;
   out.Set("hostProfileId",
@@ -471,6 +638,57 @@ ZanWindowGroup* ZanWindowGroupManager::GetOrCreateGroup(
   ZanWindowGroup* raw = group.get();
   groups_.emplace(host, std::move(group));
   return raw;
+}
+
+std::vector<ZanWindowGroup*> ZanWindowGroupManager::GetGroupsForHostProfile(
+    Profile* host_profile) const {
+  std::vector<ZanWindowGroup*> out;
+  if (!host_profile) {
+    return out;
+  }
+  // Match by GetOriginalProfile() so Incognito/OTR hosts closed by Chromium's
+  // CloseAllBrowsersWithProfile(match_original_profile=true) are never missed.
+  const Profile* target_orig = host_profile->GetOriginalProfile();
+  for (const auto& [host, group] : groups_) {
+    if (host && group && host->GetProfile() &&
+        host->GetProfile()->GetOriginalProfile() == target_orig) {
+      out.push_back(group.get());
+    }
+  }
+  return out;
+}
+
+bool ZanWindowGroupManager::HasActiveMembersForHostProfile(
+    Profile* host_profile) const {
+  if (!host_profile) {
+    return false;
+  }
+  const Profile* target_orig = host_profile->GetOriginalProfile();
+  for (ZanWindowGroup* group : GetGroupsForHostProfile(host_profile)) {
+    if (!group) {
+      continue;
+    }
+    for (const auto& [m_prof, m_browser] : group->GetSurvivingMembers()) {
+      if (!m_prof || !m_browser ||
+          m_prof->GetOriginalProfile() == target_orig) {
+        continue;
+      }
+      if (TabStripModel* mm = m_browser->GetTabStripModel();
+          mm && !mm->empty()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void ZanWindowGroupManager::RescueSurvivingMembersForHostProfile(
+    Profile* host_profile) {
+  for (ZanWindowGroup* group : GetGroupsForHostProfile(host_profile)) {
+    if (group) {
+      group->RescueSurvivingMembers();
+    }
+  }
 }
 
 base::CallbackListSubscription

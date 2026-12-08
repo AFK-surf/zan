@@ -13,11 +13,17 @@ StoreReadAction ProfileMigrationGate::OnStoreRead(
     return StoreReadAction::kNone;
   }
 
-  const bool global_ok =
-      (global_status == "ok" || global_status == "not_found");
   auto it = states_.find(profile_id);
   const ProfileMigrationState current =
       it != states_.end() ? it->second : ProfileMigrationState::kUnchecked;
+
+  // Never allow writes or legacy migration once Chromium committed deletion.
+  if (current == ProfileMigrationState::kDeleting) {
+    return StoreReadAction::kNone;
+  }
+
+  const bool global_ok =
+      (global_status == "ok" || global_status == "not_found");
 
   if (!global_ok) {
     // Block all Profile-scoped writes whenever global.json is unreadable/corrupt
@@ -51,6 +57,7 @@ StoreReadAction ProfileMigrationGate::OnStoreRead(
   // Either kUnchecked or kFailedRetryable with healthy global.json: start (or
   // retry) the one-shot legacy LocalStorage check.
   states_[profile_id] = ProfileMigrationState::kMigrating;
+  active_migration_tokens_[profile_id] = next_migration_token_++;
   return StoreReadAction::kStartLegacyMigration;
 }
 
@@ -61,6 +68,7 @@ void ProfileMigrationGate::OnNoLegacyData(const std::string& profile_id) {
   auto it = states_.find(profile_id);
   if (it != states_.end() && it->second == ProfileMigrationState::kMigrating) {
     it->second = ProfileMigrationState::kReady;
+    active_migration_tokens_.erase(profile_id);
   }
 }
 
@@ -69,12 +77,51 @@ void ProfileMigrationGate::OnMigrationFinished(const std::string& profile_id,
   if (profile_id.empty()) {
     return;
   }
+  auto it = states_.find(profile_id);
+  if (it != states_.end() && it->second == ProfileMigrationState::kDeleting) {
+    return;
+  }
+  active_migration_tokens_.erase(profile_id);
   states_[profile_id] = success ? ProfileMigrationState::kReady
                                 : ProfileMigrationState::kFailedRetryable;
 }
 
+void ProfileMigrationGate::MarkDeleting(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  active_migration_tokens_.erase(profile_id);
+  states_[profile_id] = ProfileMigrationState::kDeleting;
+}
+
+void ProfileMigrationGate::ResetProfile(const std::string& profile_id) {
+  if (!profile_id.empty()) {
+    states_.erase(profile_id);
+    active_migration_tokens_.erase(profile_id);
+  }
+}
+
 bool ProfileMigrationGate::IsWritable(const std::string& profile_id) const {
   return state(profile_id) == ProfileMigrationState::kReady;
+}
+
+uint64_t ProfileMigrationGate::ActiveMigrationToken(
+    const std::string& profile_id) const {
+  if (state(profile_id) != ProfileMigrationState::kMigrating) {
+    return 0;
+  }
+  auto it = active_migration_tokens_.find(profile_id);
+  return it != active_migration_tokens_.end() ? it->second : 0;
+}
+
+bool ProfileMigrationGate::IsMigrationTokenActive(const std::string& profile_id,
+                                                  uint64_t token) const {
+  return token != 0 && ActiveMigrationToken(profile_id) == token;
+}
+
+ProfileMigrationGate& GlobalProfileMigrationGate() {
+  static ProfileMigrationGate* gate = new ProfileMigrationGate();
+  return *gate;
 }
 
 ProfileMigrationState ProfileMigrationGate::state(

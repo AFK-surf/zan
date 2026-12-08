@@ -202,6 +202,39 @@ int main() {
            "empty space ID maps to empty");
   }
 
+  // 9. MarkDeleting locks Profile permanently, invalidates active migration
+  //    tokens, ignores late OnMigrationFinished/OnStoreRead, and ResetProfile
+  //    restores a live or freshly added Profile cleanly.
+  {
+    ProfileMigrationGate gate;
+    Expect(gate.OnStoreRead("P1", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "P1 starts migration");
+    const uint64_t tok1 = gate.ActiveMigrationToken("P1");
+    Expect(tok1 != 0 && gate.IsMigrationTokenActive("P1", tok1),
+           "active migration token valid");
+    gate.MarkDeleting("P1");
+    Expect(gate.state("P1") == ProfileMigrationState::kDeleting,
+           "MarkDeleting sets kDeleting");
+    Expect(!gate.IsWritable("P1") && !gate.IsMigrationTokenActive("P1", tok1) &&
+               gate.ActiveMigrationToken("P1") == 0,
+           "MarkDeleting invalidates migration token and blocks writes");
+    gate.OnMigrationFinished("P1", true);
+    Expect(gate.state("P1") == ProfileMigrationState::kDeleting &&
+               !gate.IsWritable("P1"),
+           "late OnMigrationFinished cannot unlock kDeleting");
+    Expect(gate.OnStoreRead("P1", "ok", "not_found") == StoreReadAction::kNone,
+           "post-delete not_found read cannot restart legacy migration");
+    gate.ResetProfile("P1");
+    Expect(gate.OnStoreRead("P1", "ok", "not_found") ==
+               StoreReadAction::kStartLegacyMigration,
+           "ResetProfile unlocks fresh/live Profile");
+    const uint64_t tok2 = gate.ActiveMigrationToken("P1");
+    Expect(tok2 != 0 && tok2 != tok1 && !gate.IsMigrationTokenActive("P1", tok1) &&
+               gate.IsMigrationTokenActive("P1", tok2),
+           "subsequent migration gets distinct monotonic token");
+  }
+
   std::cout << "PROFILE_GATE_TEST_OK (" << g_assertions
             << " assertions passed)\n";
   return 0;

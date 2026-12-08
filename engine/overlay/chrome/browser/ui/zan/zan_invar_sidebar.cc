@@ -22,10 +22,14 @@
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
+#include "chrome/browser/profiles/delete_profile_helper.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/profiles/profile_manager_observer.h"
+#include "chrome/browser/profiles/profile_metrics.h"
+#include "chrome/browser/profiles/profile_window.h"
 #include "chrome/browser/profiles/profiles_state.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
@@ -35,6 +39,7 @@
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
@@ -279,10 +284,268 @@ BrowserWindowInterface* FindLiveBrowserForProfile(Profile* profile) {
   return found;
 }
 
-ProfileMigrationGate& GlobalProfileMigrationGate() {
-  static base::NoDestructor<ProfileMigrationGate> gate;
-  return *gate;
+bool& OrphanReconcileNeeded() {
+  static bool needed = true;
+  return needed;
 }
+
+bool& OrphanReconcileInFlight() {
+  static bool in_flight = false;
+  return in_flight;
+}
+
+void MaybeReconcileOrphanedProfiles() {
+  if (!OrphanReconcileNeeded() || OrphanReconcileInFlight()) {
+    return;
+  }
+  ProfileManager* pm =
+      g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  auto* store = ZanSharedStore::GetInstance();
+  if (!pm || !store) {
+    return;
+  }
+  std::set<std::string> live_ids;
+  std::string visible_fallback_pid;
+  std::string any_fallback_pid;
+  for (ProfileAttributesEntry* entry :
+       pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+    if (!entry) {
+      continue;
+    }
+    const std::string pid = entry->GetPath().BaseName().AsUTF8Unsafe();
+    if (!ZanSharedStore::IsSafeProfileId(pid)) {
+      continue;
+    }
+    // Retain ALL registered Chromium Profile IDs (including temporarily omitted
+    // entries) so startup reconciliation never deletes a live Profile's state;
+    // prefer visible entries only when selecting the fallback survivor ID.
+    live_ids.insert(pid);
+    if (pid == "Default" || any_fallback_pid.empty()) {
+      any_fallback_pid = pid;
+    }
+    if (!entry->IsOmitted() &&
+        (pid == "Default" || visible_fallback_pid.empty())) {
+      visible_fallback_pid = pid;
+    }
+  }
+  std::string fallback_pid = !visible_fallback_pid.empty()
+                                 ? std::move(visible_fallback_pid)
+                                 : std::move(any_fallback_pid);
+  if (live_ids.empty()) {
+    return;
+  }
+  OrphanReconcileInFlight() = true;
+  store->ReconcileOrphanedProfiles(
+      std::move(live_ids), std::move(fallback_pid), /*origin_id=*/0,
+      base::BindOnce([](bool ok, uint64_t /*ver*/, std::string /*err*/,
+                        base::DictValue /*applied*/) {
+        OrphanReconcileInFlight() = false;
+        if (ok) {
+          OrphanReconcileNeeded() = false;
+        }
+      }));
+}
+
+// Returns true when at least one regular, non-member, non-OTR, non-closing
+// Host Browser belonging to a surviving Profile (excluding `excluding_pid` and
+// any Profile already in `kDeleting`) is open.
+bool HasSurvivingRegularHost(const std::string& excluding_pid) {
+  bool found = false;
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    collection->ForEach(
+        [&](BrowserWindowInterface* b) {
+          if (!b || b->GetType() != BrowserWindowInterface::TYPE_NORMAL ||
+              IsMemberBrowser(b) || !b->GetProfile() ||
+              b->GetProfile()->IsOffTheRecord() ||
+              b->GetProfile()->IsGuestSession()) {
+            return true;
+          }
+          const std::string bpid = ProfileIdFor(b->GetProfile());
+          if (bpid == excluding_pid ||
+              GlobalProfileMigrationGate().state(bpid) ==
+                  ProfileMigrationState::kDeleting) {
+            return true;
+          }
+          if (const UnloadController* uc = UnloadController::From(b);
+              uc && uc->is_attempting_to_close_browser()) {
+            return true;
+          }
+          found = true;
+          return false;
+        },
+        BrowserCollection::Order::kActivation);
+  }
+  return found;
+}
+
+// Opens a regular top-level Host window for `fallback_path` when deleting
+// `deleted_pid` would otherwise leave zero surviving regular Host windows
+// (covers warm survivor already loaded, survivor already last-used where
+// DeleteProfileHelper skips its callback, cold survivor, and Profile Picker).
+void EnsureSurvivingHostAfterRemoval(ProfileManager* pm,
+                                     const std::string& deleted_pid,
+                                     const base::FilePath& fallback_path) {
+  if (!pm || fallback_path.empty() ||
+      (g_browser_process && g_browser_process->IsShuttingDown()) ||
+      HasSurvivingRegularHost(deleted_pid)) {
+    return;
+  }
+  if (Profile* loaded = pm->GetProfileByPath(fallback_path)) {
+    Profile* orig = loaded->GetOriginalProfile();
+    if (orig && !orig->IsOffTheRecord() && !orig->IsGuestSession() &&
+        GlobalProfileMigrationGate().state(ProfileIdFor(orig)) !=
+            ProfileMigrationState::kDeleting) {
+      profiles::OpenBrowserWindowForProfile(
+          base::DoNothing(), /*always_create=*/false,
+          /*is_new_profile=*/false, /*open_command_line_urls=*/false, orig);
+    }
+    return;
+  }
+  pm->LoadProfileByPath(
+      fallback_path, /*incognito=*/false,
+      base::BindOnce(
+          [](std::string pid, Profile* fb) {
+            if (!fb ||
+                (g_browser_process && g_browser_process->IsShuttingDown()) ||
+                HasSurvivingRegularHost(pid)) {
+              return;
+            }
+            Profile* orig = fb->GetOriginalProfile();
+            if (orig && !orig->IsOffTheRecord() && !orig->IsGuestSession() &&
+                GlobalProfileMigrationGate().state(ProfileIdFor(orig)) !=
+                    ProfileMigrationState::kDeleting) {
+              profiles::OpenBrowserWindowForProfile(
+                  base::DoNothing(), /*always_create=*/false,
+                  /*is_new_profile=*/false, /*open_command_line_urls=*/false,
+                  orig);
+            }
+          },
+          deleted_pid));
+}
+
+// Single process-global observer bridging Chromium's authoritative
+// DeleteProfileHelper commit events to ZanSharedStore & ProfileMigrationGate.
+// Locks a Profile ONLY after Chromium irreversibly commits deletion (NEVER on
+// beforeunload Stay), rescues surviving members before Host close (including
+// Profile Picker deletions), ensures a surviving Host window when none remains,
+// and detaches cleanly on ProfileManager teardown.
+class ZanProfileRemovalObserver : public ProfileManagerObserver,
+                                  public ProfileAttributesStorage::Observer {
+ public:
+  static void EnsureAttached(ProfileManager* pm) {
+    static base::NoDestructor<ZanProfileRemovalObserver> instance;
+    instance->Attach(pm);
+  }
+
+  void Attach(ProfileManager* pm) {
+    if (!pm) {
+      return;
+    }
+    if (!pm_obs_.IsObserving()) {
+      pm_obs_.Observe(pm);
+    }
+    if (!storage_obs_.IsObserving()) {
+      storage_obs_.Observe(&pm->GetProfileAttributesStorage());
+    }
+  }
+
+  // ProfileManagerObserver:
+  void OnProfileMarkedForPermanentDeletion(Profile* profile) override {
+    if (!profile) {
+      return;
+    }
+    const std::string pid = ProfileIdFor(profile);
+    if (!pid.empty()) {
+      GlobalProfileMigrationGate().MarkDeleting(pid);
+    }
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      mgr->RescueSurvivingMembersForHostProfile(profile);
+    }
+  }
+
+  void OnProfileManagerDestroying() override {
+    storage_obs_.Reset();
+    pm_obs_.Reset();
+  }
+
+  // ProfileAttributesStorage::Observer:
+  void OnProfileWillBeRemoved(const base::FilePath& profile_path) override {
+    const std::string pid = profile_path.BaseName().AsUTF8Unsafe();
+    if (!ZanSharedStore::IsSafeProfileId(pid)) {
+      return;
+    }
+    GlobalProfileMigrationGate().MarkDeleting(pid);
+
+    std::string visible_fallback;
+    base::FilePath visible_fallback_path;
+    std::string any_fallback;
+    base::FilePath any_fallback_path;
+    ProfileManager* pm =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    if (pm) {
+      for (ProfileAttributesEntry* entry :
+           pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+        if (!entry) {
+          continue;
+        }
+        const std::string other = entry->GetPath().BaseName().AsUTF8Unsafe();
+        if (other == pid || !ZanSharedStore::IsSafeProfileId(other)) {
+          continue;
+        }
+        if (GlobalProfileMigrationGate().state(other) ==
+            ProfileMigrationState::kDeleting) {
+          continue;
+        }
+        if (other == "Default" || any_fallback.empty()) {
+          any_fallback = other;
+          any_fallback_path = entry->GetPath();
+        }
+        if (!entry->IsOmitted() &&
+            (other == "Default" || visible_fallback.empty())) {
+          visible_fallback = other;
+          visible_fallback_path = entry->GetPath();
+        }
+      }
+    }
+    const std::string fallback_pid =
+        !visible_fallback.empty() ? visible_fallback : any_fallback;
+    const base::FilePath fallback_path =
+        !visible_fallback_path.empty() ? visible_fallback_path
+                                       : any_fallback_path;
+
+    if (auto* store = ZanSharedStore::GetInstance()) {
+      store->DeleteProfile(
+          pid, /*origin_id=*/0,
+          base::BindOnce([](bool ok, uint64_t /*ver*/, std::string /*err*/,
+                            base::DictValue /*applied*/) {
+            if (!ok) {
+              OrphanReconcileNeeded() = true;
+            }
+          }),
+          fallback_pid, /*permanent_profile_removal=*/true);
+    }
+
+    EnsureSurvivingHostAfterRemoval(pm, pid, fallback_path);
+  }
+
+  using ProfileManagerObserver::OnProfileAdded;
+  void OnProfileAdded(const base::FilePath& profile_path) override {
+    const std::string pid = profile_path.BaseName().AsUTF8Unsafe();
+    if (!pid.empty()) {
+      GlobalProfileMigrationGate().ResetProfile(pid);
+    }
+  }
+
+ private:
+  friend class base::NoDestructor<ZanProfileRemovalObserver>;
+  ZanProfileRemovalObserver() = default;
+  ~ZanProfileRemovalObserver() override = default;
+
+  base::ScopedObservation<ProfileManager, ProfileManagerObserver> pm_obs_{this};
+  base::ScopedObservation<ProfileAttributesStorage,
+                          ProfileAttributesStorage::Observer>
+      storage_obs_{this};
+};
 
 base::flat_map<BrowserWindowInterface*, ZanInvarSidebar*>&
 LiveSidebarsByHost() {
@@ -339,7 +602,9 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
     collection->ForEach(
         [&any_host](BrowserWindowInterface* b) {
           if (b && b->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
-              !IsMemberBrowser(b)) {
+              !IsMemberBrowser(b) && b->GetProfile() &&
+              !b->GetProfile()->IsOffTheRecord() &&
+              !b->GetProfile()->IsGuestSession()) {
             any_host = b;
             return false;
           }
@@ -367,11 +632,13 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
 
 void StartLegacyLocalStorageMigration(Profile* profile,
                                       const std::string& profile_id,
-                                      bool use_fallback_origin);
+                                      bool use_fallback_origin,
+                                      uint64_t migration_token = 0);
 
 void OnLegacyLocalStorageLoaded(
     std::string profile_id,
     bool use_fallback_origin,
+    uint64_t migration_token,
     std::shared_ptr<bool> settled,
     std::unique_ptr<mojo::Remote<blink::mojom::StorageArea>> /*area*/,
     std::vector<blink::mojom::KeyValuePtr> data) {
@@ -379,6 +646,10 @@ void OnLegacyLocalStorageLoaded(
     return;
   }
   *settled = true;
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           migration_token)) {
+    return;
+  }
   auto* store = ZanSharedStore::GetInstance();
   if (!store || !ZanSharedStore::IsSafeProfileId(profile_id)) {
     GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
@@ -408,7 +679,8 @@ void OnLegacyLocalStorageLoaded(
       }
       if (loaded_match) {
         StartLegacyLocalStorageMigration(loaded_match, profile_id,
-                                         /*use_fallback_origin=*/true);
+                                         /*use_fallback_origin=*/true,
+                                         migration_token);
       } else {
         GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
       }
@@ -577,8 +849,11 @@ void OnLegacyLocalStorageLoaded(
   profile_patch.Set("migratedFromLegacyLocalStorage", true);
 
   auto write_profile_step = base::BindOnce(
-      [](std::string pid, base::DictValue p_patch, bool global_ok,
+      [](std::string pid, uint64_t tok, base::DictValue p_patch, bool global_ok,
          uint64_t /*ver*/, std::string /*err*/, base::DictValue /*applied*/) {
+        if (!GlobalProfileMigrationGate().IsMigrationTokenActive(pid, tok)) {
+          return;
+        }
         if (!global_ok) {
           GlobalProfileMigrationGate().OnMigrationFinished(pid, false);
           return;
@@ -591,15 +866,24 @@ void OnLegacyLocalStorageLoaded(
         s->WriteProfile(
             pid, std::move(p_patch), /*origin_id=*/0,
             base::BindOnce(
-                [](std::string inner_pid, bool prof_ok, uint64_t /*ver*/,
-                   std::string /*err*/, base::DictValue /*applied*/) {
+                [](std::string inner_pid, uint64_t inner_tok, bool prof_ok,
+                   uint64_t /*ver*/, std::string /*err*/,
+                   base::DictValue /*applied*/) {
+                  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(
+                          inner_pid, inner_tok)) {
+                    return;
+                  }
                   GlobalProfileMigrationGate().OnMigrationFinished(inner_pid,
                                                                    prof_ok);
                 },
-                pid));
+                pid, tok));
       },
-      profile_id, std::move(profile_patch));
+      profile_id, migration_token, std::move(profile_patch));
 
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           migration_token)) {
+    return;
+  }
   if (!global_patch.empty()) {
     store->WriteGlobal(std::move(global_patch), /*origin_id=*/0,
                        std::move(write_profile_step));
@@ -611,7 +895,16 @@ void OnLegacyLocalStorageLoaded(
 
 void StartLegacyLocalStorageMigration(Profile* profile,
                                       const std::string& profile_id,
-                                      bool use_fallback_origin) {
+                                      bool use_fallback_origin,
+                                      uint64_t migration_token) {
+  const uint64_t effective_token =
+      migration_token != 0
+          ? migration_token
+          : GlobalProfileMigrationGate().ActiveMigrationToken(profile_id);
+  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
+                                                           effective_token)) {
+    return;
+  }
   if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession() ||
       !ZanSharedStore::IsSafeProfileId(profile_id)) {
     GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false);
@@ -636,18 +929,22 @@ void StartLegacyLocalStorageMigration(Profile* profile,
       blink::StorageKey::CreateFirstParty(url::Origin::Create(origin_url));
   control->BindStorageArea(key, raw_area->BindNewPipeAndPassReceiver());
   raw_area->set_disconnect_handler(base::BindOnce(
-      [](std::string pid, std::shared_ptr<bool> done) {
+      [](std::string pid, uint64_t tok, std::shared_ptr<bool> done) {
         if (*done) {
           return;
         }
         *done = true;
+        if (!GlobalProfileMigrationGate().IsMigrationTokenActive(pid, tok)) {
+          return;
+        }
         GlobalProfileMigrationGate().OnMigrationFinished(pid, false);
       },
-      profile_id, settled));
+      profile_id, effective_token, settled));
   (*raw_area)->GetAll(
       mojo::NullRemote(),
       base::BindOnce(&OnLegacyLocalStorageLoaded, profile_id,
-                     use_fallback_origin, settled, std::move(area)));
+                     use_fallback_origin, effective_token, settled,
+                     std::move(area)));
 }
 
 }  // namespace
@@ -763,6 +1060,7 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
 }
 
 void ZanInvarSidebar::RefreshSharedStoreState() {
+  MaybeReconcileOrphanedProfiles();
   BrowserWindowInterface* active = GetActiveBrowser();
   Profile* prof = active ? active->GetProfile() : nullptr;
   if (!prof || prof->IsOffTheRecord() || prof->IsGuestSession()) {
@@ -1024,6 +1322,36 @@ bool ZanInvarSidebar::Init() {
                     }
                   }
                 }
+                if (scope && *scope == "deleteProfile") {
+                  if (changed_pid && !changed_pid->empty()) {
+                    if (payload.FindBool("permanent").value_or(false)) {
+                      bool recreated_live = false;
+                      if (g_browser_process &&
+                          g_browser_process->profile_manager()) {
+                        auto* pm = g_browser_process->profile_manager();
+                        const base::FilePath p =
+                            pm->user_data_dir().AppendASCII(*changed_pid);
+                        recreated_live =
+                            pm->GetProfileAttributesStorage()
+                                .GetProfileAttributesWithPath(p) != nullptr &&
+                            GlobalProfileMigrationGate().state(*changed_pid) !=
+                                ProfileMigrationState::kDeleting;
+                      }
+                      if (!recreated_live) {
+                        GlobalProfileMigrationGate().MarkDeleting(*changed_pid);
+                      }
+                    } else {
+                      GlobalProfileMigrationGate().ResetProfile(*changed_pid);
+                    }
+                    self->tab_placements_by_profile_.erase(*changed_pid);
+                  }
+                  if (const base::DictValue* data = payload.FindDict("data")) {
+                    if (const base::ListValue* remaining_spaces =
+                            data->FindList("spaces")) {
+                      self->cached_spaces_ = remaining_spaces->Clone();
+                    }
+                  }
+                }
                 if (scope && *scope == "profile" && changed_pid &&
                     *changed_pid != self->GetActiveProfileId()) {
                   return;
@@ -1031,6 +1359,13 @@ bool ZanInvarSidebar::Init() {
                 self->RefreshSharedStoreState();
               },
               weak_factory_.GetWeakPtr()));
+    }
+    if (g_browser_process && g_browser_process->profile_manager()) {
+      ProfileManager* pm = g_browser_process->profile_manager();
+      ZanProfileRemovalObserver::EnsureAttached(pm);
+      if (!profile_storage_observation_.IsObserving()) {
+        profile_storage_observation_.Observe(&pm->GetProfileAttributesStorage());
+      }
     }
     RefreshSharedStoreState();
   }
@@ -1208,6 +1543,12 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       }
       archived.Set("archivedAt",
                    base::Time::Now().InMillisecondsFSinceUnixEpoch());
+      if (GlobalProfileMigrationGate().state(pending.profile_id) ==
+          ProfileMigrationState::kDeleting) {
+        Reply(pending.reply_surface_id, pending.req_id, false,
+              base::Value("profile_deleting"));
+        continue;
+      }
       store->WriteProfile(
           pending.profile_id,
           MakeCollectionUpsertPatch("archivedTabs", std::move(archived)),
@@ -1264,6 +1605,16 @@ void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+}
+
+void ZanInvarSidebar::OnProfileAdded(const base::FilePath& /*profile_path*/) {
+  PushSnapshot();
+}
+
+void ZanInvarSidebar::OnProfileWasRemoved(
+    const base::FilePath& /*profile_path*/,
+    const std::u16string& /*profile_name*/) {
+  PushSnapshot();
 }
 
 // static
@@ -2039,15 +2390,21 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                 }
                 if (!created_wc) {
                   // Target Profile closed while WriteProfile was in flight:
-                  // put the archived item back so it is never silently lost.
-                  if (auto* s = ZanSharedStore::GetInstance()) {
-                    s->WriteProfile(
-                        restore_pid,
-                        MakeCollectionUpsertPatch("archivedTabs",
-                                                  std::move(backup_item)),
-                        0,
-                        base::BindOnce([](bool, uint64_t, std::string,
-                                          base::DictValue) {}));
+                  // put the archived item back so it is never silently lost,
+                  // UNLESS Chromium has already committed permanent deletion of
+                  // this Profile (IsWritable == false only after commit, never
+                  // on beforeunload Stay or normal window close).
+                  if (GlobalProfileMigrationGate().state(restore_pid) !=
+                      ProfileMigrationState::kDeleting) {
+                    if (auto* s = ZanSharedStore::GetInstance()) {
+                      s->WriteProfile(
+                          restore_pid,
+                          MakeCollectionUpsertPatch("archivedTabs",
+                                                    std::move(backup_item)),
+                          0,
+                          base::BindOnce([](bool, uint64_t, std::string,
+                                            base::DictValue) {}));
+                    }
                   }
                   if (self) {
                     self->Reply(sid, rid, false,
@@ -2145,10 +2502,30 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           (req_pid && ZanSharedStore::IsSafeProfileId(*req_pid))
               ? *req_pid
               : GetActiveProfileId();
+      const std::string effective_pid = pid.empty() ? "Default" : pid;
+      if (GlobalProfileMigrationGate().state(effective_pid) ==
+          ProfileMigrationState::kDeleting) {
+        Reply(reply_surface_id, req_id, false, base::Value("profile_deleting"));
+        return;
+      }
+      if (ProfileManager* pm = g_browser_process
+                                   ? g_browser_process->profile_manager()
+                                   : nullptr) {
+        const base::FilePath owner_path =
+            pm->user_data_dir().AppendASCII(effective_pid);
+        ProfileAttributesEntry* entry =
+            pm->GetProfileAttributesStorage().GetProfileAttributesWithPath(
+                owner_path);
+        if (!entry || entry->IsOmitted()) {
+          Reply(reply_surface_id, req_id, false,
+                base::Value("profile_not_found"));
+          return;
+        }
+      }
       base::DictValue sp;
       sp.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
       sp.Set("name", name);
-      sp.Set("profileId", pid.empty() ? "Default" : pid);
+      sp.Set("profileId", effective_pid);
       store->WriteGlobal(MakeCollectionUpsertPatch("spaces", std::move(sp)),
                          reinterpret_cast<uintptr_t>(this),
                          std::move(send_write_reply));
@@ -2210,6 +2587,106 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "deleteProfile") {
+    Profile* requester_profile = browser_ ? browser_->GetProfile() : nullptr;
+    if (!requester_profile || requester_profile->IsOffTheRecord() ||
+        requester_profile->IsGuestSession()) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("off_the_record_disallowed"));
+      return;
+    }
+    const std::string* raw_id = params.FindString("id");
+    const std::string target_pid = raw_id ? *raw_id : std::string();
+    if (!ZanSharedStore::IsSafeProfileId(target_pid)) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_profile_id"));
+      return;
+    }
+    ProfileManager* pm =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    if (!pm) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("profile_manager_unavailable"));
+      return;
+    }
+    int remaining_other_visible = 0;
+    base::FilePath target_path;
+    for (ProfileAttributesEntry* entry :
+         pm->GetProfileAttributesStorage().GetAllProfilesAttributes()) {
+      if (!entry || entry->IsOmitted()) {
+        continue;
+      }
+      const std::string pid = entry->GetPath().BaseName().AsUTF8Unsafe();
+      if (!ZanSharedStore::IsSafeProfileId(pid)) {
+        continue;
+      }
+      if (pid == target_pid) {
+        target_path = entry->GetPath();
+        continue;
+      }
+      if (GlobalProfileMigrationGate().state(pid) ==
+          ProfileMigrationState::kDeleting) {
+        continue;
+      }
+      if (Profile* other_loaded = pm->GetProfileByPath(entry->GetPath());
+          other_loaded && IsProfileClosingOrDeleting(other_loaded)) {
+        continue;
+      }
+      ++remaining_other_visible;
+    }
+    if (target_path.empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value("profile_not_found"));
+      return;
+    }
+    Profile* loaded_target = pm->GetProfileByPath(target_path);
+    if (GlobalProfileMigrationGate().state(target_pid) ==
+            ProfileMigrationState::kDeleting ||
+        (loaded_target && IsProfileClosingOrDeleting(loaded_target))) {
+      Reply(reply_surface_id, req_id, false, base::Value("profile_deleting"));
+      return;
+    }
+    if (remaining_other_visible == 0) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("cannot_delete_last_profile"));
+      return;
+    }
+    if (loaded_target &&
+        ZanWindowGroupManager::GetInstance()->HasActiveMembersForHostProfile(
+            loaded_target)) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("profile_has_active_member_tabs"));
+      return;
+    }
+
+    // Single-owner handoff to Chromium's native DeleteProfileHelper:
+    // Chromium owns beforeunload, downloads, SessionService, keep-alives,
+    // deduplication with Profile Picker, and invoking our callback with the
+    // surviving Profile ONLY after deletion commits (never on Stay).
+    ZanProfileRemovalObserver::EnsureAttached(pm);
+    pm->GetDeleteProfileHelper().MaybeScheduleProfileForDeletion(
+        target_path,
+        base::BindOnce(
+            [](std::string deleted_pid, Profile* fallback_profile) {
+              if (!fallback_profile ||
+                  (g_browser_process && g_browser_process->IsShuttingDown()) ||
+                  HasSurvivingRegularHost(deleted_pid)) {
+                return;
+              }
+              Profile* orig = fallback_profile->GetOriginalProfile();
+              if (orig && !orig->IsOffTheRecord() && !orig->IsGuestSession() &&
+                  GlobalProfileMigrationGate().state(ProfileIdFor(orig)) !=
+                      ProfileMigrationState::kDeleting) {
+                profiles::OpenBrowserWindowForProfile(
+                    base::DoNothing(), /*always_create=*/false,
+                    /*is_new_profile=*/false, /*open_command_line_urls=*/false,
+                    orig);
+              }
+            },
+            target_pid),
+        ProfileMetrics::DELETE_PROFILE_SETTINGS);
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
   Reply(reply_surface_id, req_id, false, base::Value("unknown_method"));
 }
 
@@ -2263,6 +2740,11 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   const std::string active_profile_id = GetActiveProfileId();
   snap.Set("windowId", window_id_);
   snap.Set("activeProfileId", active_profile_id);
+  const bool is_otr_or_guest =
+      !browser_ || !browser_->GetProfile() ||
+      browser_->GetProfile()->IsOffTheRecord() ||
+      browser_->GetProfile()->IsGuestSession();
+  snap.Set("isOffTheRecord", is_otr_or_guest);
   snap.Set("activeSpaceId", active_space_id_);
   snap.Set("topInset", top_inset_);
   snap.Set("leadingInset", leading_inset_);
@@ -2286,6 +2768,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         continue;
       }
       const std::string pid = entry->GetPath().BaseName().AsUTF8Unsafe();
+      if (GlobalProfileMigrationGate().state(pid) ==
+          ProfileMigrationState::kDeleting) {
+        continue;
+      }
       base::DictValue out;
       out.Set("id", pid);
       out.Set("name", base::UTF16ToUTF8(entry->GetName()));

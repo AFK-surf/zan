@@ -96,6 +96,7 @@ source_set("zan") {
     "//chrome/browser/ui:browser_commands",
     "//chrome/browser/ui:browser_live_tab_context",
     "//chrome/browser/ui:browser_tabstrip",
+    "//chrome/browser/ui:unload_controller",
     "//chrome/browser/ui/browser_window",
     "//chrome/browser/ui/browser_window:create_browser_window",
     "//chrome/browser/ui/extensions",

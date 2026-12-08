@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_PROFILE_GATE_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_PROFILE_GATE_H_
 
+#include <cstdint>
 #include <map>
 #include <string>
 
@@ -17,6 +18,10 @@ enum class ProfileMigrationState {
   // Global/Profile file is unreadable or migration failed. Profile-scoped
   // mutations are blocked until a subsequent healthy store read retries.
   kFailedRetryable,
+  // Profile deletion was irreversibly committed by Chromium
+  // (OnProfileMarkedForPermanentDeletion / OnProfileWillBeRemoved). Blocks all
+  // late migration/archive writes so deleted Profile JSON is never resurrected.
+  kDeleting,
 };
 
 enum class StoreReadAction {
@@ -45,13 +50,28 @@ class ProfileMigrationGate {
 
   void OnNoLegacyData(const std::string& profile_id);
   void OnMigrationFinished(const std::string& profile_id, bool success);
+  // Locks a Profile permanently once Chromium commits deletion so late async
+  // migration, archive rollback, or pending-archive writes cannot resurrect it.
+  void MarkDeleting(const std::string& profile_id);
+  // Clears state for a live Profile (e.g. legacy deleteProfileState or fresh
+  // Profile created on OnProfileAdded).
+  void ResetProfile(const std::string& profile_id);
 
   bool IsWritable(const std::string& profile_id) const;
+  uint64_t ActiveMigrationToken(const std::string& profile_id) const;
+  bool IsMigrationTokenActive(const std::string& profile_id,
+                              uint64_t token) const;
   ProfileMigrationState state(const std::string& profile_id) const;
 
  private:
+  uint64_t next_migration_token_ = 1;
   std::map<std::string, ProfileMigrationState> states_;
+  std::map<std::string, uint64_t> active_migration_tokens_;
 };
+
+// Process-wide singleton migration/deletion readiness gate shared across
+// ZanInvarSidebar and ZanWindowGroup.
+ProfileMigrationGate& GlobalProfileMigrationGate();
 
 // Deterministic Space ID mapping for legacy v0.3.3 LocalStorage imports.
 // "Default" preserves its original Space IDs ("work", "life", "lab"), while

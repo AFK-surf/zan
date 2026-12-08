@@ -719,39 +719,132 @@ fn build_settings_body(parent : view::View, root : view::View, store : SidebarSt
               <ui::Row
                 in={slot}
                 height={32.0}
+                align={.Middle}
+                gap={6.0}
+                rigid
+              >
+                <ui::Row
+                  fill
+                  height={32.0}
+                  radius={8.0}
+                  pad_x={10.0}
+                  align={.Middle}
+                  gap={8.0}
+                  bg_by=>{
+                    let s = lg::surface_in(root)
+                    if pr_sig.get().active { s.row_selected } else { 0x00000000L }
+                  }
+                  on_press=>{
+                    (store.invoke)("showProfileInWindow", json_obj_str("id", pr_sig.get().id))
+                  }
+                  ref_view={fn(v) {
+                    attach_ax_button(
+                      v,
+                      fn() { "Switch to Profile \{pr_sig.get().name}" },
+                      selected_fn=fn() { pr_sig.get().active },
+                    )
+                  }}
+                >
+                  <ui::Text
+                    text_by=>{pr_sig.get().name}
+                    size={13.0}
+                    weight={500}
+                    color_by=>{lg::surface_in(root).ink}
+                  />
+                  <ui::Row fill />
+                  <ui::Text
+                    text_by=>{if pr_sig.get().active { "Active" } else { "Switch" }}
+                    size={11.0}
+                    weight={500}
+                    color_by=>{lg::surface_in(root).ink_tertiary}
+                  />
+                </ui::Row>
+                <ui::Row
+                  height={28.0}
+                  radius={8.0}
+                  pad_x={10.0}
+                  align={.Middle}
+                  rigid
+                  shown_by=>{!store.is_off_the_record.get() && store.profile_ids.get().length() > 1 && store.confirm_delete_profile_id.get() != pr_sig.get().id}
+                  bg_by=>{lg::surface_in(root).row_selected}
+                  on_press=>{
+                    store.confirm_delete_profile_id.set(pr_sig.get().id)
+                  }
+                  ref_view={fn(v) {
+                    attach_ax_button(v, fn() { "Delete Profile \{pr_sig.get().name}" })
+                  }}
+                >
+                  <ui::Text
+                    text="Delete"
+                    size={11.0}
+                    weight={600}
+                    color_by=>{lg::surface_in(root).ink_secondary}
+                  />
+                </ui::Row>
+              </ui::Row>
+            },
+          )
+        }}
+      />
+      <ui::Col
+        children={fn(cf_box : view::View) -> Unit {
+          cf_box.each(
+            fn() -> Array[String] {
+              let target = store.confirm_delete_profile_id.get()
+              let pids = store.profile_ids.get()
+              if !store.is_off_the_record.get() && target != "" && pids.length() > 1 && pids.contains(target) { [target] } else { [] }
+            },
+            fn(k : String) -> String { "confirm-del-\{k}" },
+            fn(slot : view::View, cid_sig : signals::Signal[String]) -> Unit {
+              let cid = cid_sig.get()
+              let pr_sig = store.profile_signal(cid)
+              <ui::Row
+                in={slot}
+                height={36.0}
                 radius={8.0}
                 pad_x={10.0}
                 align={.Middle}
                 gap={8.0}
                 rigid
-                bg_by=>{
-                  let s = lg::surface_in(root)
-                  if pr_sig.get().active { s.row_selected } else { 0x00000000L }
-                }
-                on_press=>{
-                  (store.invoke)("showProfileInWindow", json_obj_str("id", pr_sig.get().id))
-                }
-                ref_view={fn(v) {
-                  attach_ax_button(
-                    v,
-                    fn() { "Switch to Profile \{pr_sig.get().name}" },
-                    selected_fn=fn() { pr_sig.get().active },
-                  )
-                }}
+                bg_by=>{lg::surface_in(root).row_selected}
               >
                 <ui::Text
-                  text_by=>{pr_sig.get().name}
-                  size={13.0}
-                  weight={500}
+                  text_by=>{"Permanently delete \"\{pr_sig.get().name}\"?"}
+                  size={12.0}
+                  weight={600}
                   color_by=>{lg::surface_in(root).ink}
                 />
                 <ui::Row fill />
-                <ui::Text
-                  text_by=>{if pr_sig.get().active { "Active" } else { "Switch" }}
-                  size={11.0}
-                  weight={500}
-                  color_by=>{lg::surface_in(root).ink_tertiary}
-                />
+                <ui::Row
+                  height={26.0}
+                  radius={6.0}
+                  pad_x={10.0}
+                  align={.Middle}
+                  rigid
+                  bg_by=>{lg::surface_in(root).canvas}
+                  on_press=>{ store.confirm_delete_profile_id.set("") }
+                  ref_view={fn(v) { attach_ax_button(v, fn() { "Cancel Delete Profile" }) }}
+                >
+                  <ui::Text text="Cancel" size={11.0} weight={600} color_by=>{lg::surface_in(root).ink_secondary} />
+                </ui::Row>
+                <ui::Row
+                  height={26.0}
+                  radius={6.0}
+                  pad_x={10.0}
+                  align={.Middle}
+                  rigid
+                  bg_by=>{lg::surface_in(root).accent}
+                  on_press=>{
+                    let target_id = pr_sig.get().id
+                    store.confirm_delete_profile_id.set("")
+                    (store.invoke)("deleteProfile", json_obj_str("id", target_id))
+                  }
+                  ref_view={fn(v) {
+                    attach_ax_button(v, fn() { "Confirm Delete Profile \{pr_sig.get().name}" })
+                  }}
+                >
+                  <ui::Text text="Delete" size={11.0} weight={600} color_by=>{lg::surface_in(root).canvas} />
+                </ui::Row>
               </ui::Row>
             },
           )
@@ -1058,8 +1151,19 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           <ui::Col in={sc} pad_x={12.0} gap={10.0}>
             <ui::Col
               children={fn(inner : view::View) -> Unit {
-                build_palette_body(inner, root, store)
-                build_settings_body(inner, root, store)
+                inner.each(
+                  fn() -> Array[String] {
+                    if store.overlay_intent.get() == "settings" { ["settings"] } else { ["palette"] }
+                  },
+                  fn(mode : String) -> String { mode },
+                  fn(slot : view::View, mode_sig : signals::Signal[String]) -> Unit {
+                    if mode_sig.get() == "settings" {
+                      build_settings_body(slot, root, store)
+                    } else {
+                      build_palette_body(slot, root, store)
+                    }
+                  },
+                )
               }}
             />
           </ui::Col>

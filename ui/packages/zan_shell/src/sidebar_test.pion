@@ -675,3 +675,103 @@ test "Stage 3A R3 probes: deleted Space tab reachability, Settings cross-Profile
   debug_assert(cross_sp_store.folder_ids.get().length() == 1, "cross-Profile spaceId folder stays reachable in owner Profile")
   debug_assert(cross_sp_store.folder_tabs_signal("F").get() == [7], "tab inside cross-Profile spaceId folder stays reachable")
 }
+
+test "Stage 3B-2 deleteProfile: sole Profile hides Delete, 2+ Profiles dispatches deleteProfile, errors visible, Apple UI Light/Dark" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(30, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+    w=1024.0,
+    h=760.0,
+    theme=lg::ui_theme,
+  )
+  // 1. Sole Profile: Delete button must be hidden.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+  ))
+  t.draw()
+  debug_assert(
+    t.query(view::Role::Button, label="Delete Profile Personal") is None,
+    "sole Profile must hide Delete Profile button",
+  )
+
+  // 2. Two Profiles: Delete opens inline named confirmation; Cancel aborts with 0 RPC; Confirm dispatches deleteProfile!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\"}}",
+  ))
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-settings-delete-profile-light")
+  t.set_dark(true)
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-settings-delete-profile-dark")
+
+  debug_assert(
+    t.query(view::Role::Button, label="Delete Profile Work") is Some(_),
+    "Delete Profile Work button exposed when 2 profiles exist",
+  )
+  t.click(view::Role::Button, label="Delete Profile Work")
+  t.draw()
+  debug_assert(
+    !calls.contains("deleteProfile:{\"id\":\"Profile 1\"}"),
+    "first click opens confirmation without immediate permanent delete",
+  )
+  debug_assert(
+    t.query(view::Role::Button, label="Confirm Delete Profile Work") is Some(_),
+    "named Confirm Delete Profile Work button shown",
+  )
+  t.click(view::Role::Button, label="Cancel Delete Profile")
+  t.draw()
+  debug_assert(
+    store.confirm_delete_profile_id.get() == "" && !calls.contains("deleteProfile:{\"id\":\"Profile 1\"}"),
+    "Cancel clears confirmation with zero deleteProfile RPC",
+  )
+  t.click(view::Role::Button, label="Delete Profile Work")
+  t.draw()
+  t.click(view::Role::Button, label="Confirm Delete Profile Work")
+  t.draw()
+  debug_assert(
+    calls.contains("deleteProfile:{\"id\":\"Profile 1\"}"),
+    "Confirm Delete Profile dispatches deleteProfile with target id",
+  )
+
+  // 3. Error feedback surfaced cleanly on rejection.
+  store.track_invoke(77L, "deleteProfile")
+  store.handle_invoke_reply(77L, false, "\"cannot_delete_last_profile\"")
+  debug_assert(
+    store.status_notice.get() == "Cannot delete the last profile",
+    "deleteProfile rejection surfaces readable error notice",
+  )
+
+  // 4. OTR / Guest host window hides Delete Profile actions even with 2+ Profiles.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\"}}",
+  ))
+  t.draw()
+  debug_assert(
+    t.query(view::Role::Button, label="Delete Profile Work") is None,
+    "OTR/Guest Settings overlay must hide Delete Profile button",
+  )
+
+  // 5. Cross-window delete evicting confirmed target from snapshot clears confirmation bar with 0 RPC.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Work\",\"active\":false},{\"id\":\"Profile 2\",\"name\":\"Play\",\"active\":false}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"settings\"}}",
+  ))
+  t.draw()
+  t.click(view::Role::Button, label="Delete Profile Work")
+  t.draw()
+  debug_assert(
+    t.query(view::Role::Button, label="Confirm Delete Profile Work") is Some(_),
+    "confirmation bar visible for Work before cross-window removal",
+  )
+  let rpc_before = calls.length()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":false,\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":true},{\"id\":\"Profile 2\",\"name\":\"Play\",\"active\":false}],\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"settings\"}}",
+  ))
+  t.draw()
+  debug_assert(
+    store.confirm_delete_profile_id.get() == "" &&
+    t.query(view::Role::Button, label="Confirm Delete Profile Work") is None &&
+    calls.length() == rpc_before,
+    "cross-window eviction of target profile dismisses stale confirmation bar with 0 RPC",
+  )
+}

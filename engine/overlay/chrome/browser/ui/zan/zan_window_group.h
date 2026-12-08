@@ -40,6 +40,12 @@ void SyncMemberWindowBoundsPlatform(views::Widget* member_widget,
 bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,
                                     views::Widget* host_widget);
 
+// Returns true when `profile` has committed permanent deletion in
+// ProfileMigrationGate OR any open browser of its original Profile is mid-close
+// (`UnloadController::is_attempting_to_close_browser()`). Automatically clears
+// on beforeunload Stay via Chromium's `ResetBeforeUnloadForShutdown()`.
+bool IsProfileClosingOrDeleting(const Profile* profile);
+
 // Route D single-window multi-Profile container:
 // One top-level host Browser owns the sole ZanShellView sidebar, while
 // lazily-created member Browsers for other Profiles are reparented as
@@ -58,7 +64,10 @@ class ZanWindowGroup : public views::WidgetObserver,
 
   bool ShowProfile(Profile* target_profile, const GURL& initial_url);
   bool CloseProfileMember(Profile* target_profile);
+  void RescueSurvivingMembers();
   void OnBrowserClosed(BrowserWindowInterface* browser);
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>>
+  GetSurvivingMembers() const;
   base::DictValue BuildDebugState() const;
 
   // views::WidgetObserver:
@@ -104,6 +113,10 @@ class ZanWindowGroupManager : public BrowserCollectionObserver {
 
   ZanWindowGroup* GetGroupForHost(BrowserWindowInterface* host) const;
   ZanWindowGroup* GetOrCreateGroup(BrowserWindowInterface* host);
+  std::vector<ZanWindowGroup*> GetGroupsForHostProfile(
+      Profile* host_profile) const;
+  bool HasActiveMembersForHostProfile(Profile* host_profile) const;
+  void RescueSurvivingMembersForHostProfile(Profile* host_profile);
   base::CallbackListSubscription RegisterActiveProfileChangedCallback(
       ActiveProfileChangedCallbackList::CallbackType callback);
   void NotifyActiveProfileChanged(BrowserWindowInterface* host,
