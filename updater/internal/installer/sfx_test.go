@@ -344,19 +344,28 @@ func TestConsecutiveAutoUpdatesThenDirectUninstallRemovesAllOwnedAndPreservesUse
 		put("current.json", pb)
 	}
 	// Also place an unrecorded user backup directory that resembles a versioned
-	// browser directory (e.g. app-2026-archive\chrome.exe): uninstall MUST NOT delete it.
+	// browser directory (e.g. app-2026-archive\chrome.exe) and an unrecorded
+	// `.staging-app-notes` folder, alongside a genuinely recorded staging folder.
 	put(filepath.Join("app-2026-archive", "chrome.exe"), []byte("user-backup"))
+	put(filepath.Join(".staging-app-notes", "canary.txt"), []byte("user-staging"))
+	put(filepath.Join(".staging-app-0.3.7-abc", "partial.bin"), []byte("zan-staging"))
+	if err := RecordOwnedStagingDir(root, ".staging-app-0.3.7-abc"); err != nil {
+		t.Fatalf("RecordOwnedStagingDir: %v", err)
+	}
 
 	if err := CleanupOwnedFiles(root); err != nil {
 		t.Fatalf("CleanupOwnedFiles: %v", err)
 	}
-	for _, gone := range []string{"app-0.3.4", "app-0.3.5", "app-0.3.6"} {
+	for _, gone := range []string{"app-0.3.4", "app-0.3.5", "app-0.3.6", ".staging-app-0.3.7-abc"} {
 		if _, err := os.Stat(filepath.Join(root, gone)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s removed after uninstall, stat=%v", gone, err)
 		}
 	}
 	if got, err := os.ReadFile(filepath.Join(root, "app-2026-archive", "chrome.exe")); err != nil || string(got) != "user-backup" {
 		t.Fatalf("unrecorded user backup app-2026-archive was wrongly deleted: got=%q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, ".staging-app-notes", "canary.txt")); err != nil || string(got) != "user-staging" {
+		t.Fatalf("unrecorded .staging-app-notes was wrongly deleted: got=%q err=%v", string(got), err)
 	}
 	if got, err := os.ReadFile(filepath.Join(root, "app-user-notes", "note.txt")); err != nil || string(got) != "keep" {
 		t.Fatalf("user-owned app-user-notes was harmed: got=%q err=%v", string(got), err)

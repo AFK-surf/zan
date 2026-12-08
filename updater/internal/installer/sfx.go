@@ -57,12 +57,13 @@ type CurrentPointer struct {
 // InstallManifest is persisted atomically to `.zan-installed` so uninstall and
 // upgrades operate strictly on exact Zan-owned paths.
 type InstallManifest struct {
-	Format          string   `json:"format"`
-	Version         string   `json:"version"`
-	AppDir          string   `json:"appDir"`
-	OwnedAppDirs    []string `json:"ownedAppDirs"`
-	OwnedRootFiles  []string `json:"ownedRootFiles"`
-	DesktopShortcut bool     `json:"desktopShortcut"`
+	Format           string   `json:"format"`
+	Version          string   `json:"version"`
+	AppDir           string   `json:"appDir"`
+	OwnedAppDirs     []string `json:"ownedAppDirs"`
+	OwnedStagingDirs []string `json:"ownedStagingDirs,omitempty"`
+	OwnedRootFiles   []string `json:"ownedRootFiles"`
+	DesktopShortcut  bool     `json:"desktopShortcut"`
 }
 
 // InstallHooks allows platform-specific integration steps (AppContainer ACL,
@@ -730,41 +731,67 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 	// Remember whether instDir existed before us so we can clean up on fresh failure.
 	_, statErr := os.Lstat(instDir)
 	createdInstDir := errors.Is(statErr, os.ErrNotExist)
-	prevManifest, hadPrevMarker, err := ReadMarker(instDir)
-	if err != nil {
-		return "", err
-	}
 
 	if err := os.MkdirAll(instDir, 0o755); err != nil {
 		return "", err
 	}
 
-	lockPath := filepath.Join(instDir, ".install.lock")
-	ownLockFile := true
-	if hooks != nil && hooks.LockPath != "" {
-		lockPath = hooks.LockPath
-		ownLockFile = false
-		_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
-	}
-	lock, acquired, err := state.TryLock(lockPath)
+	rootLockPath := filepath.Join(instDir, ".install.lock")
+	rootLock, rootAcquired, err := state.TryLock(rootLockPath)
 	if err != nil {
 		if createdInstDir {
 			_ = os.Remove(instDir)
 		}
-		return "", fmt.Errorf("acquire install lock: %w", err)
+		return "", fmt.Errorf("acquire install root lock: %w", err)
 	}
-	if !acquired {
+	if !rootAcquired {
 		return "", errors.New("another Zan installation or update is already in progress")
 	}
+	removeRootLock := false
 	defer func() {
-		lock.Unlock()
-		if ownLockFile {
-			_ = os.Remove(lockPath)
+		rootLock.Unlock()
+		if removeRootLock {
+			_ = os.Remove(rootLockPath)
 		}
 	}()
 
-	// Re-check ownership marker under lock.
+	var extLock *state.FileLock
+	if hooks != nil && hooks.LockPath != "" && filepath.Clean(hooks.LockPath) != filepath.Clean(rootLockPath) {
+		_ = os.MkdirAll(filepath.Dir(hooks.LockPath), 0o755)
+		var extAcquired bool
+		extLock, extAcquired, err = state.TryLock(hooks.LockPath)
+		if err != nil {
+			if createdInstDir {
+				removeRootLock = true
+				rootLock.Unlock()
+				_ = os.Remove(rootLockPath)
+				_ = os.Remove(instDir)
+			}
+			return "", fmt.Errorf("acquire install lock: %w", err)
+		}
+		if !extAcquired {
+			return "", errors.New("another Zan installation or update is already in progress")
+		}
+		defer extLock.Unlock()
+	}
+
+	cleanupCreatedRoot := func() {
+		if createdInstDir {
+			if extLock != nil {
+				extLock.Unlock()
+			}
+			rootLock.Unlock()
+			_ = os.Remove(rootLockPath)
+			_ = os.Remove(instDir)
+		}
+	}
+
+	// Re-check ownership marker AND read prevManifest under the install-root lock.
 	if err := ValidateInstallDir(instDir); err != nil {
+		return "", err
+	}
+	prevManifest, hadPrevMarker, err := ReadMarker(instDir)
+	if err != nil {
 		return "", err
 	}
 
@@ -793,11 +820,7 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 		if createdInstDir {
 			_ = os.RemoveAll(stageDir)
 			cleanupStage = false
-			lock.Unlock()
-			if ownLockFile {
-				_ = os.Remove(lockPath)
-			}
-			_ = os.Remove(instDir)
+			cleanupCreatedRoot()
 		}
 		return "", err
 	}
@@ -818,11 +841,7 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 			if createdInstDir {
 				_ = os.RemoveAll(stageDir)
 				cleanupStage = false
-				lock.Unlock()
-				if ownLockFile {
-					_ = os.Remove(lockPath)
-				}
-				_ = os.Remove(instDir)
+				cleanupCreatedRoot()
 			}
 			return "", err
 		}
@@ -835,11 +854,7 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 			if createdInstDir {
 				_ = os.RemoveAll(stageDir)
 				cleanupStage = false
-				lock.Unlock()
-				if ownLockFile {
-					_ = os.Remove(lockPath)
-				}
-				_ = os.Remove(instDir)
+				cleanupCreatedRoot()
 			}
 			return "", ErrInstallCancelled
 		default:
@@ -863,30 +878,12 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 	prevMarkerBytes, errPrevMarker := os.ReadFile(filepath.Join(instDir, MarkerFile))
 	hadPrevMarkerBytes := errPrevMarker == nil
 
+	prevOwned := ResolveOwned(prevManifest, hadPrevMarker)
 	var backupAppDir string
 	if _, err := os.Lstat(finalAppDir); err == nil {
-		// Verify existing directory with same name is owned by a previous Zan install
-		// before rotating & deleting it.
-		isOwnedExisting := false
-		if hadPrevMarker {
-			if prevManifest.Format == "zan-manifest-v1" {
-				if prevManifest.AppDir == appSubdir {
-					isOwnedExisting = true
-				}
-				for _, d := range prevManifest.OwnedAppDirs {
-					if d == appSubdir {
-						isOwnedExisting = true
-						break
-					}
-				}
-			} else if prevManifest.Version == tr.Version || prevPtr.AppDir == appSubdir {
-				isOwnedExisting = true
-			}
-		}
-		if prevPtr.AppDir == appSubdir {
-			isOwnedExisting = true
-		}
-		if !isOwnedExisting {
+		// Verify existing directory with same name is owned by `.zan-installed`
+		// (never by `current.json` alone) before rotating & deleting it.
+		if !prevOwned.AppDirs[appSubdir] {
 			return "", fmt.Errorf("refusing to overwrite unowned existing directory %s", appSubdir)
 		}
 		tmpBak, err := os.MkdirTemp(instDir, ".zan-backup-*")
@@ -1009,39 +1006,28 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 		return "", err
 	}
 
-	// Merge previously owned app-* dirs (including legacy NSIS text marker &
-	// previous current.json AppDir) so uninstall after upgrade cleans up old versions.
+	// Merge previously owned app-* dirs strictly from `.zan-installed` (never
+	// absorbing unowned names from `current.json`) so uninstall cleans only Zan dirs.
 	ownedDirsSet := map[string]bool{appSubdir: true}
-	if hadPrevCurrent && strings.HasPrefix(prevPtr.AppDir, "app-") && ValidateVersion(strings.TrimPrefix(prevPtr.AppDir, "app-")) == nil {
-		ownedDirsSet[prevPtr.AppDir] = true
-	}
-	if hadPrevMarker {
-		for _, d := range prevManifest.OwnedAppDirs {
-			if strings.HasPrefix(d, "app-") && ValidateVersion(strings.TrimPrefix(d, "app-")) == nil {
-				ownedDirsSet[d] = true
-			}
-		}
-		if prevManifest.AppDir != "" && strings.HasPrefix(prevManifest.AppDir, "app-") && ValidateVersion(strings.TrimPrefix(prevManifest.AppDir, "app-")) == nil {
-			ownedDirsSet[prevManifest.AppDir] = true
-		}
-		if prevManifest.Version != "" && ValidateVersion(prevManifest.Version) == nil {
-			legacyDir := "app-" + prevManifest.Version
-			if fi, err := os.Lstat(filepath.Join(instDir, legacyDir)); err == nil && fi.IsDir() {
-				ownedDirsSet[legacyDir] = true
-			}
-		}
+	for d := range prevOwned.AppDirs {
+		ownedDirsSet[d] = true
 	}
 	ownedDirs := make([]string, 0, len(ownedDirsSet))
 	for d := range ownedDirsSet {
 		ownedDirs = append(ownedDirs, d)
 	}
+	ownedStaging := make([]string, 0, len(prevOwned.StagingDirs))
+	for d := range prevOwned.StagingDirs {
+		ownedStaging = append(ownedStaging, d)
+	}
 	manifest := InstallManifest{
-		Format:          "zan-manifest-v1",
-		Version:         tr.Version,
-		AppDir:          appSubdir,
-		OwnedAppDirs:    ownedDirs,
-		OwnedRootFiles:  ownedRootFiles,
-		DesktopShortcut: hooks != nil && hooks.DesktopShortcut,
+		Format:           "zan-manifest-v1",
+		Version:          tr.Version,
+		AppDir:           appSubdir,
+		OwnedAppDirs:     ownedDirs,
+		OwnedStagingDirs: ownedStaging,
+		OwnedRootFiles:   ownedRootFiles,
+		DesktopShortcut:  hooks != nil && hooks.DesktopShortcut,
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -1084,6 +1070,14 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 // uninstall share one authoritative version-ownership manifest with the
 // standalone installer.
 func RecordOwnedVersion(instDir, version, appDir string) error {
+	return RecordOwnedVersionAndDropStaging(instDir, version, appDir, "")
+}
+
+// RecordOwnedVersionAndDropStaging atomically records an activated `app-<ver>`
+// AND removes `dropStagingDir` from `OwnedStagingDirs` in ONE single
+// `.zan-installed` write so promotion can never succeed with a dangling staging
+// entry.
+func RecordOwnedVersionAndDropStaging(instDir, version, appDir, dropStagingDir string) error {
 	if err := ValidateVersion(version); err != nil {
 		return err
 	}
@@ -1094,45 +1088,182 @@ func RecordOwnedVersion(instDir, version, appDir string) error {
 	if err != nil {
 		return err
 	}
-	ownedSet := map[string]bool{}
-	var owned []string
-	addOwned := func(d string) {
-		if d == "" || !strings.HasPrefix(d, "app-") || strings.ContainsAny(d, `/\`) {
-			return
-		}
-		if !ownedSet[d] {
-			ownedSet[d] = true
-			owned = append(owned, d)
-		}
+	prevOwned := ResolveOwned(prev, hadMarker)
+	ownedSet := map[string]bool{appDir: true}
+	for d := range prevOwned.AppDirs {
+		ownedSet[d] = true
 	}
-	if hadMarker {
-		for _, d := range prev.OwnedAppDirs {
-			addOwned(d)
-		}
-		addOwned(prev.AppDir)
-		if prev.Version != "" && ValidateVersion(prev.Version) == nil {
-			addOwned("app-" + prev.Version)
-		}
+	owned := make([]string, 0, len(ownedSet))
+	for d := range ownedSet {
+		owned = append(owned, d)
 	}
-	if rawPtr, err := os.ReadFile(filepath.Join(instDir, "current.json")); err == nil {
-		var ptr CurrentPointer
-		if json.Unmarshal(rawPtr, &ptr) == nil {
-			addOwned(ptr.AppDir)
+	ownedStaging := make([]string, 0, len(prevOwned.StagingDirs))
+	for d := range prevOwned.StagingDirs {
+		if dropStagingDir != "" && d == dropStagingDir {
+			continue
 		}
+		ownedStaging = append(ownedStaging, d)
 	}
-	addOwned(appDir)
 
 	manifest := InstallManifest{
-		Format:         "zan-manifest-v1",
-		Version:        version,
-		AppDir:         appDir,
-		OwnedAppDirs:   owned,
-		OwnedRootFiles: prev.OwnedRootFiles,
+		Format:           "zan-manifest-v1",
+		Version:          version,
+		AppDir:           appDir,
+		OwnedAppDirs:     owned,
+		OwnedStagingDirs: ownedStaging,
+		OwnedRootFiles:   prev.OwnedRootFiles,
+		DesktopShortcut:  prev.DesktopShortcut,
 	}
 	if len(manifest.OwnedRootFiles) == 0 {
 		manifest.OwnedRootFiles = []string{"ZanLauncher.exe", "Uninstall.exe", "zan.ico", "current.json"}
 	}
 	b, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(instDir, MarkerFile), append(b, '\n'))
+}
+
+func isValidStagingDirName(name string) bool {
+	if !strings.HasPrefix(name, ".staging-app-") || len(name) <= len(".staging-app-") {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || name == "." || name == ".." || strings.Contains(name, "..") {
+		return false
+	}
+	return true
+}
+
+// RecordOwnedStagingDir records a Zan-created `.staging-app-*` directory in
+// `.zan-installed` (`zan-manifest-v1`) so launcher cleanup and uninstall only
+// delete staging directories explicitly owned by Zan.
+func RecordOwnedStagingDir(instDir, stagingDir string) error {
+	if !isValidStagingDirName(stagingDir) {
+		return fmt.Errorf("invalid stagingDir %q", stagingDir)
+	}
+	prev, hadMarker, err := ReadMarker(instDir)
+	if err != nil {
+		return err
+	}
+	if !hadMarker {
+		return nil
+	}
+	if prev.Format != "zan-manifest-v1" {
+		// Upgrade legacy `zan=<version>` marker atomically on first staging
+		// registration ONLY when the legacy version can be represented cleanly
+		// in `zan-manifest-v1`; otherwise refuse and preserve the original marker.
+		if err := ValidateVersion(prev.Version); err != nil {
+			return fmt.Errorf("cannot migrate legacy marker version %q to zan-manifest-v1: %w", prev.Version, err)
+		}
+		prevOwned := ResolveOwned(prev, true)
+		ownedApps := make([]string, 0, len(prevOwned.AppDirs))
+		for d := range prevOwned.AppDirs {
+			ownedApps = append(ownedApps, d)
+		}
+		appDir := "app-" + prev.Version
+		prev = InstallManifest{
+			Format:         "zan-manifest-v1",
+			Version:        prev.Version,
+			AppDir:         appDir,
+			OwnedAppDirs:   ownedApps,
+			OwnedRootFiles: []string{"ZanLauncher.exe", "Uninstall.exe", "zan.ico", "current.json"},
+		}
+	}
+	for _, d := range prev.OwnedStagingDirs {
+		if d == stagingDir {
+			return nil
+		}
+	}
+	prev.OwnedStagingDirs = append(prev.OwnedStagingDirs, stagingDir)
+	b, err := json.MarshalIndent(prev, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(instDir, MarkerFile), append(b, '\n'))
+}
+
+// UnrecordOwnedStagingDir removes a completed or cleaned `.staging-app-*`
+// directory from `.zan-installed` (`zan-manifest-v1`).
+func UnrecordOwnedStagingDir(instDir, stagingDir string) error {
+	if !isValidStagingDirName(stagingDir) {
+		return nil
+	}
+	prev, hadMarker, err := ReadMarker(instDir)
+	if err != nil || !hadMarker || prev.Format != "zan-manifest-v1" {
+		return err
+	}
+	filtered := prev.OwnedStagingDirs[:0]
+	removed := false
+	for _, d := range prev.OwnedStagingDirs {
+		if d == stagingDir {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, d)
+	}
+	if !removed {
+		return nil
+	}
+	prev.OwnedStagingDirs = filtered
+	b, err := json.MarshalIndent(prev, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(instDir, MarkerFile), append(b, '\n'))
+}
+
+// UnrecordOwnedAppDir removes a deleted old `app-*` directory from
+// `.zan-installed` (`zan-manifest-v1`) so a future user-created folder with
+// the same name is never mistaken for Zan-owned.
+func UnrecordOwnedAppDir(instDir, appDir string) error {
+	if !strings.HasPrefix(appDir, "app-") || strings.ContainsAny(appDir, `/\`) {
+		return nil
+	}
+	prev, hadMarker, err := ReadMarker(instDir)
+	if err != nil || !hadMarker || prev.Format != "zan-manifest-v1" {
+		return err
+	}
+	if prev.AppDir == appDir {
+		return nil
+	}
+	filtered := prev.OwnedAppDirs[:0]
+	removed := false
+	for _, d := range prev.OwnedAppDirs {
+		if d == appDir {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, d)
+	}
+	if !removed {
+		return nil
+	}
+	prev.OwnedAppDirs = filtered
+	b, err := json.MarshalIndent(prev, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(instDir, MarkerFile), append(b, '\n'))
+}
+
+// ReaddOwnedAppDir restores an `app-*` directory into `.zan-installed`'s
+// `OwnedAppDirs` without changing `Version` or `AppDir` (used when deletion
+// fails partway after unrecording).
+func ReaddOwnedAppDir(instDir, appDir string) error {
+	if !isValidOwnedAppDir(appDir) {
+		return nil
+	}
+	prev, hadMarker, err := ReadMarker(instDir)
+	if err != nil || !hadMarker || prev.Format != "zan-manifest-v1" {
+		return err
+	}
+	for _, d := range prev.OwnedAppDirs {
+		if d == appDir {
+			return nil
+		}
+	}
+	prev.OwnedAppDirs = append(prev.OwnedAppDirs, appDir)
+	b, err := json.MarshalIndent(prev, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -1150,52 +1281,65 @@ func CleanupOwnedFiles(instDir string) error {
 // `beforeRemoveMarker` (e.g. HKCU registry unregistration), and ONLY removes
 // `.zan-installed` after EVERY step succeeds so retries stay possible on failure.
 func CleanupOwnedFilesWithHook(instDir, lockPath string, beforeRemoveMarker func() error) error {
+	if fi, err := os.Lstat(instDir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("install directory %q is not accessible", instDir)
+	}
+	// P2: Reject directories that do not contain `.zan-installed` BEFORE creating
+	// `.install.lock` so unrelated directories are left completely untouched.
+	// Marker ownership is still re-verified authoritatively inside the lock below.
+	if _, err := os.Lstat(filepath.Join(instDir, MarkerFile)); err != nil {
+		return fmt.Errorf("refusing to uninstall %q: %s marker not found", instDir, MarkerFile)
+	}
+	// P1/P2: Always acquire the install-root lock BEFORE reading `.zan-installed`
+	// so cross-profile updaters and SFX uninstall share one root mutex, and
+	// remove `.install.lock` on clean uninstall so empty install roots disappear.
+	rootLockPath := filepath.Join(instDir, ".install.lock")
+	rootLock, rootAcquired, err := state.TryLock(rootLockPath)
+	if err != nil {
+		return fmt.Errorf("acquire install root lock: %w", err)
+	}
+	if !rootAcquired {
+		return errors.New("another Zan installation or update is currently in progress")
+	}
+	removeRootLock := false
+	defer func() {
+		rootLock.Unlock()
+		if removeRootLock {
+			_ = os.Remove(rootLockPath)
+		}
+	}()
+
+	if lockPath != "" && filepath.Clean(lockPath) != filepath.Clean(rootLockPath) {
+		_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
+		extLock, acquired, err := state.TryLock(lockPath)
+		if err != nil {
+			return fmt.Errorf("acquire uninstall lock: %w", err)
+		}
+		if !acquired {
+			return errors.New("another Zan installation or update is currently in progress")
+		}
+		defer extLock.Unlock()
+	}
+
 	manifest, err := VerifyOwnedInstall(instDir)
 	if err != nil {
 		return err
 	}
-	ownLockFile := false
-	if lockPath == "" {
-		lockPath = filepath.Join(instDir, ".install.lock")
-		ownLockFile = true
-	} else {
-		_ = os.MkdirAll(filepath.Dir(lockPath), 0o755)
+	owned := ResolveOwned(manifest, true)
+	if liveDir, err := HasActiveStagingLock(instDir, owned); err != nil {
+		return fmt.Errorf("inspect staging lock: %w", err)
+	} else if liveDir != "" {
+		return fmt.Errorf("cannot uninstall while update download is active (%s)", liveDir)
 	}
-	lock, acquired, err := state.TryLock(lockPath)
-	if err != nil {
-		return fmt.Errorf("acquire uninstall lock: %w", err)
-	}
-	if !acquired {
-		return errors.New("another Zan installation or update is currently in progress")
-	}
-	defer func() {
-		lock.Unlock()
-		if ownLockFile {
-			_ = os.Remove(lockPath)
-		}
-	}()
 
-	// Collect exact owned app-* directories from manifest + current.json + legacy marker version.
+	// Collect exact owned app-* and recorded .staging-app-* directories strictly
+	// from `.zan-installed` (never from `current.json`).
 	dirSet := map[string]bool{}
-	for _, d := range manifest.OwnedAppDirs {
-		if strings.HasPrefix(d, "app-") && ValidateVersion(strings.TrimPrefix(d, "app-")) == nil {
-			dirSet[d] = true
-		}
+	for d := range owned.AppDirs {
+		dirSet[d] = true
 	}
-	if manifest.AppDir != "" && strings.HasPrefix(manifest.AppDir, "app-") && ValidateVersion(strings.TrimPrefix(manifest.AppDir, "app-")) == nil {
-		dirSet[manifest.AppDir] = true
-	}
-	if manifest.Version != "" && ValidateVersion(manifest.Version) == nil {
-		legacyDir := "app-" + manifest.Version
-		if fi, err := os.Lstat(filepath.Join(instDir, legacyDir)); err == nil && fi.IsDir() {
-			dirSet[legacyDir] = true
-		}
-	}
-	if rawPtr, err := os.ReadFile(filepath.Join(instDir, "current.json")); err == nil {
-		var ptr CurrentPointer
-		if json.Unmarshal(rawPtr, &ptr) == nil && strings.HasPrefix(ptr.AppDir, "app-") && ValidateVersion(strings.TrimPrefix(ptr.AppDir, "app-")) == nil {
-			dirSet[ptr.AppDir] = true
-		}
+	for d := range owned.StagingDirs {
+		dirSet[d] = true
 	}
 
 	var errs []string
@@ -1207,6 +1351,9 @@ func CleanupOwnedFilesWithHook(instDir, lockPath string, beforeRemoveMarker func
 		}
 		if err := os.RemoveAll(full); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Sprintf("remove %s: %v", d, err))
+		}
+		if strings.HasPrefix(d, ".staging-app-") {
+			_ = os.Remove(full + ".lock")
 		}
 	}
 
@@ -1242,6 +1389,7 @@ func CleanupOwnedFilesWithHook(instDir, lockPath string, beforeRemoveMarker func
 	if err := os.Remove(filepath.Join(instDir, MarkerFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", MarkerFile, err)
 	}
+	removeRootLock = true
 	return nil
 }
 
@@ -1303,9 +1451,28 @@ func copyFilePrefix(src, dst string, n int64) error {
 }
 
 func writeFileAtomic(dst string, data []byte) error {
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
