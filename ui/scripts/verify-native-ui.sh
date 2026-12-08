@@ -29,6 +29,7 @@ trap 'rm -f "$GATE_BIN"' EXIT
   "$ROOT/ui/scripts/profile_gate_test.cc" -o "$GATE_BIN"
 "$GATE_BIN"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/store_sidebar_regression_test.py"
+CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/store_io_test.py"
 
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
 (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)

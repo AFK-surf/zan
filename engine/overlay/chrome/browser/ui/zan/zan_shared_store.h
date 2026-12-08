@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHARED_STORE_H_
 
 #include <cstdint>
+#include <set>
 #include <string>
 
 #include "base/callback_list.h"
@@ -45,7 +46,18 @@ class ZanSharedStore {
                     WriteCallback callback);
   void DeleteProfile(const std::string& profile_id,
                      uintptr_t origin_id,
-                     WriteCallback callback);
+                     WriteCallback callback,
+                     const std::string& fallback_profile_id = std::string(),
+                     bool permanent_profile_removal = false);
+  // Reconciles Zan shared state against the live Chromium Profile IDs on the
+  // FIFO io_runner_: removes orphan `profiles/<id>.json` files, spaces, and
+  // ATC rules whose owners are no longer registered, while preserving any file
+  // whose OS file identity aliases a live Profile (case-insensitive volumes)
+  // and failing closed on unreadable directories or `global.json`.
+  void ReconcileOrphanedProfiles(std::set<std::string> live_profile_ids,
+                                 std::string fallback_profile_id,
+                                 uintptr_t origin_id,
+                                 WriteCallback callback);
   // Atomically deletes a Space on the FIFO io_runner_: refuses deleting a
   // Profile's last Space even across concurrent windows, and re-homes folders,
   // tabMetaByUrl, and archivedTabs in the Space's ACTUAL owner Profile before
@@ -101,7 +113,13 @@ class ZanSharedStore {
   IoWriteResult WriteProfileOnIo(base::FilePath root,
                                  std::string profile_id,
                                  base::DictValue patch);
-  IoWriteResult DeleteProfileOnIo(base::FilePath root, std::string profile_id);
+  IoWriteResult DeleteProfileOnIo(base::FilePath root,
+                                  std::string profile_id,
+                                  std::string fallback_profile_id);
+  IoWriteResult ReconcileOrphanedProfilesOnIo(
+      base::FilePath root,
+      std::set<std::string> live_profile_ids,
+      std::string fallback_profile_id);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, std::string space_id);
 
   scoped_refptr<base::SequencedTaskRunner> io_runner_;
