@@ -67,7 +67,7 @@ jobs:
           else
             echo "shell=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_atc)|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_profile_delete|zan_shared_store|zan_window_group|zan_atc)|\.github/workflows/ci\.yml)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -680,6 +680,10 @@ jobs:
           "%CXX%" -std=c++20 -Wall -Wextra -Werror -Iengine/overlay engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc ui/scripts/profile_gate_test.cc -o ui\out\profile_gate_test.exe
           if errorlevel 1 exit /b 1
           ui\out\profile_gate_test.exe
+          if errorlevel 1 exit /b 1
+          "%CXX%" -std=c++20 -Wall -Wextra -Werror -Iengine/overlay engine/overlay/chrome/browser/ui/zan/zan_profile_delete.cc ui/scripts/profile_delete_test.cc -o ui\out\profile_delete_test.exe
+          if errorlevel 1 exit /b 1
+          ui\out\profile_delete_test.exe
           if errorlevel 1 exit /b 1
           python ui/scripts/store_sidebar_regression_test.py
           if errorlevel 1 exit /b 1

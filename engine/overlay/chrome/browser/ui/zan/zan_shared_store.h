@@ -2,6 +2,7 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_SHARED_STORE_H_
 
 #include <cstdint>
+#include <set>
 #include <string>
 
 #include "base/callback_list.h"
@@ -45,7 +46,15 @@ class ZanSharedStore {
                     WriteCallback callback);
   void DeleteProfile(const std::string& profile_id,
                      uintptr_t origin_id,
-                     WriteCallback callback);
+                     WriteCallback callback,
+                     std::string surviving_profile_id = std::string());
+  // Idempotent orphan reconciliation on the FIFO io_runner_: scans global.json
+  // (spaces + atcRules) and profiles/*.json for any profile ID absent from
+  // `live_profile_ids` and cleans them up via DeleteProfileOnIo. Recovers from
+  // transient disk_delete_failed errors, crashes, or native Chrome removals.
+  void ReconcileOrphanedProfiles(std::set<std::string> live_profile_ids,
+                                 std::string fallback_profile_id,
+                                 WriteCallback callback);
   // Atomically deletes a Space on the FIFO io_runner_: refuses deleting a
   // Profile's last Space even across concurrent windows, and re-homes folders,
   // tabMetaByUrl, and archivedTabs in the Space's ACTUAL owner Profile before
@@ -101,7 +110,13 @@ class ZanSharedStore {
   IoWriteResult WriteProfileOnIo(base::FilePath root,
                                  std::string profile_id,
                                  base::DictValue patch);
-  IoWriteResult DeleteProfileOnIo(base::FilePath root, std::string profile_id);
+  IoWriteResult DeleteProfileOnIo(base::FilePath root,
+                                  std::string profile_id,
+                                  std::string surviving_profile_id);
+  IoWriteResult ReconcileOrphanedProfilesOnIo(
+      base::FilePath root,
+      std::set<std::string> live_profile_ids,
+      std::string fallback_profile_id);
   IoWriteResult DeleteSpaceOnIo(base::FilePath root, std::string space_id);
 
   scoped_refptr<base::SequencedTaskRunner> io_runner_;

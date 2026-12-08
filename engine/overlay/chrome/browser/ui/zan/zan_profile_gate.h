@@ -17,6 +17,10 @@ enum class ProfileMigrationState {
   // Global/Profile file is unreadable or migration failed. Profile-scoped
   // mutations are blocked until a subsequent healthy store read retries.
   kFailedRetryable,
+  // Profile is actively being deleted or scheduled for removal: block ALL
+  // writes AND suppress legacy LocalStorage migration so deleted data can
+  // never be resurrected by late reads/writes.
+  kDeleting,
 };
 
 enum class StoreReadAction {
@@ -45,12 +49,20 @@ class ProfileMigrationGate {
 
   void OnNoLegacyData(const std::string& profile_id);
   void OnMigrationFinished(const std::string& profile_id, bool success);
+  // Blocks all writes and legacy migration scans while deletion is in flight
+  // or committed. Call CancelDeletion() if deletion is aborted (e.g. user
+  // clicked Stay on beforeunload), or ResetProfile() once a fresh profile is
+  // later created with the same ID.
+  void MarkDeleting(const std::string& profile_id);
+  void CancelDeletion(const std::string& profile_id);
+  void ResetProfile(const std::string& profile_id);
 
   bool IsWritable(const std::string& profile_id) const;
   ProfileMigrationState state(const std::string& profile_id) const;
 
  private:
   std::map<std::string, ProfileMigrationState> states_;
+  std::map<std::string, ProfileMigrationState> pre_delete_states_;
 };
 
 // Deterministic Space ID mapping for legacy v0.3.3 LocalStorage imports.
