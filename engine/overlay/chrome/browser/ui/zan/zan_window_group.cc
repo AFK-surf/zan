@@ -307,6 +307,18 @@ bool ZanWindowGroup::CloseProfileMember(Profile* target_profile) {
   return true;
 }
 
+std::vector<std::pair<Profile*, BrowserWindowInterface*>>
+ZanWindowGroup::GetSurvivingMembers() const {
+  std::vector<std::pair<Profile*, BrowserWindowInterface*>> out;
+  out.reserve(members_.size());
+  for (const auto& [profile, member] : members_) {
+    if (profile && member && (!host_ || profile != host_->GetProfile())) {
+      out.emplace_back(profile, member.get());
+    }
+  }
+  return out;
+}
+
 void ZanWindowGroup::SyncActiveMemberBounds() {
   if (!host_ || !active_profile_ || active_profile_ == host_->GetProfile()) {
     return;
@@ -471,6 +483,32 @@ ZanWindowGroup* ZanWindowGroupManager::GetOrCreateGroup(
   ZanWindowGroup* raw = group.get();
   groups_.emplace(host, std::move(group));
   return raw;
+}
+
+std::vector<ZanWindowGroup*> ZanWindowGroupManager::GetGroupsForHostProfile(
+    Profile* host_profile) const {
+  std::vector<ZanWindowGroup*> out;
+  if (!host_profile) {
+    return out;
+  }
+  for (const auto& [host, group] : groups_) {
+    if (host && group && host->GetProfile() == host_profile) {
+      out.push_back(group.get());
+    }
+  }
+  return out;
+}
+
+void ZanWindowGroupManager::CloseProfileMembersAcrossAllGroups(
+    Profile* target_profile) {
+  if (!target_profile) {
+    return;
+  }
+  for (auto& [host, group] : groups_) {
+    if (group) {
+      group->CloseProfileMember(target_profile);
+    }
+  }
 }
 
 base::CallbackListSubscription

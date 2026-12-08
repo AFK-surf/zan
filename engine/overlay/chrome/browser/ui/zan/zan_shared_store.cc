@@ -537,22 +537,28 @@ ZanSharedStore::IoWriteResult ZanSharedStore::WriteProfileOnIo(
 
 ZanSharedStore::IoWriteResult ZanSharedStore::DeleteProfileOnIo(
     base::FilePath root,
-    std::string profile_id) {
+    std::string profile_id,
+    std::string surviving_profile_id) {
   IoWriteResult out;
 
-  // Step 1: Ensure global.json is readable & update Space bindings FIRST so
-  // DeleteProfile NEVER reports success while leaving dangling Spaces pointing
-  // to a deleted Profile file. Keep a backup for rollback if Step 2 fails.
+  // Step 1: Ensure global.json is readable & update Space + ATC bindings FIRST
+  // so DeleteProfile NEVER reports success while leaving dangling Spaces or ATC
+  // rules pointing to a deleted Profile. Keep a backup for rollback if Step 2
+  // fails.
   EnsureGlobalLoadedOnIo(root);
   if (io_global_status_ == FileStatus::kError) {
     out.error = "existing_global_unreadable";
     return out;
   }
 
-  // Never allow deleting "Default" unless global.json explicitly proves at
-  // least one remaining Space owned by another Profile (protects fresh/empty
-  // user-data-dir where global.json does not exist yet or spaces is empty).
-  if (profile_id == "Default") {
+  const bool has_verified_survivor =
+      !surviving_profile_id.empty() && IsSafeProfileId(surviving_profile_id) &&
+      surviving_profile_id != profile_id;
+
+  // Never allow deleting "Default" unless either Chromium ProfileManager
+  // verified another surviving Profile OR global.json proves at least one
+  // remaining Space owned by another Profile.
+  if (profile_id == "Default" && !has_verified_survivor) {
     bool has_other_owner_space = false;
     if (io_global_status_ == FileStatus::kOk) {
       if (const base::ListValue* spaces = io_global_.FindList("spaces")) {
@@ -575,50 +581,93 @@ ZanSharedStore::IoWriteResult ZanSharedStore::DeleteProfileOnIo(
 
   std::optional<base::DictValue> prev_global_backup;
   if (io_global_status_ == FileStatus::kOk) {
+    base::DictValue candidate = io_global_.Clone();
+    bool global_changed = false;
+    std::set<std::string> removed_space_ids;
+
     if (const base::ListValue* spaces = io_global_.FindList("spaces")) {
       base::ListValue remaining;
       bool removed_any = false;
       for (const auto& item : *spaces) {
         const auto* dict = item.GetIfDict();
-        const std::string* owner = dict ? dict->FindString("profileId") : nullptr;
+        const std::string* owner =
+            dict ? dict->FindString("profileId") : nullptr;
         const std::string owner_id =
             (owner && !owner->empty()) ? *owner : "Default";
         if (owner_id == profile_id) {
           removed_any = true;
+          if (const std::string* sid = dict ? dict->FindString("id") : nullptr;
+              sid && !sid->empty()) {
+            removed_space_ids.insert(*sid);
+          }
           continue;
         }
         remaining.Append(item.Clone());
       }
       if (removed_any) {
         if (remaining.empty()) {
-          if (profile_id == "Default") {
+          if (profile_id == "Default" && !has_verified_survivor) {
             out.error = "cannot_delete_sole_default_profile";
             return out;
           }
+          const std::string fallback_owner =
+              has_verified_survivor ? surviving_profile_id : "Default";
           if (!spaces->empty()) {
-            // Rebind a single fallback Space to "Default" when all Spaces
-            // belonged to the deleted non-Default profile.
             if (const auto* first = (*spaces)[0].GetIfDict()) {
               base::DictValue rebound = first->Clone();
-              rebound.Set("profileId", "Default");
+              rebound.Set("profileId", fallback_owner);
+              if (const std::string* sid = rebound.FindString("id")) {
+                removed_space_ids.erase(*sid);
+              }
               remaining.Append(std::move(rebound));
             }
           }
         }
-        prev_global_backup = io_global_.Clone();
-        base::DictValue candidate = io_global_.Clone();
         candidate.Set("spaces", remaining.Clone());
-        auto json = base::WriteJson(candidate);
-        if (!json || json->size() > kMaxStateFileBytes ||
-            !WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
-                                     std::move(*json))) {
-          out.error = "global_update_failed";
-          return out;
-        }
-        io_global_ = std::move(candidate);
-        out.global_updated = true;
         out.updated_global_patch.Set("spaces", std::move(remaining));
+        global_changed = true;
       }
+    }
+
+    // Prune orphaned ATC rules targeting the deleted Profile or any of its
+    // removed Spaces so external links never target a deleted Profile.
+    if (const base::ListValue* atc = io_global_.FindList("atcRules")) {
+      base::ListValue kept_rules;
+      bool pruned_any = false;
+      for (const auto& item : *atc) {
+        const auto* dict = item.GetIfDict();
+        const std::string* tpid =
+            dict ? dict->FindString("targetProfileId") : nullptr;
+        const std::string* tsid =
+            dict ? dict->FindString("targetSpaceId") : nullptr;
+        const bool targets_deleted_profile = (tpid && *tpid == profile_id);
+        const bool targets_removed_space =
+            (tsid && !tsid->empty() && removed_space_ids.contains(*tsid));
+        if (targets_deleted_profile || targets_removed_space) {
+          pruned_any = true;
+          continue;
+        }
+        kept_rules.Append(item.Clone());
+      }
+      if (pruned_any) {
+        candidate.Set("atcRules", kept_rules.Clone());
+        out.updated_global_patch.Set("atcRules", std::move(kept_rules));
+        global_changed = true;
+      }
+    }
+
+    if (global_changed) {
+      prev_global_backup = io_global_.Clone();
+      auto json = base::WriteJson(candidate);
+      if (!json || json->size() > kMaxStateFileBytes ||
+          !WriteJsonAtomicallyOnIo(root.AppendASCII("global.json"),
+                                   std::move(*json))) {
+        out.error = "global_update_failed";
+        out.updated_global_patch.clear();
+        return out;
+      }
+      io_global_ = std::move(candidate);
+      out.global_updated = true;
     }
   }
 
@@ -938,7 +987,8 @@ void ZanSharedStore::WriteProfile(const std::string& profile_id,
 
 void ZanSharedStore::DeleteProfile(const std::string& profile_id,
                                    uintptr_t origin_id,
-                                   WriteCallback callback) {
+                                   WriteCallback callback,
+                                   std::string surviving_profile_id) {
   if (!IsSafeProfileId(profile_id)) {
     std::move(callback).Run(false, version_, "invalid_profile_id",
                             base::DictValue());
@@ -954,7 +1004,8 @@ void ZanSharedStore::DeleteProfile(const std::string& profile_id,
   io_runner_->PostTaskAndReplyWithResult(
       FROM_HERE,
       base::BindOnce(&ZanSharedStore::DeleteProfileOnIo, base::Unretained(this),
-                     std::move(root), profile_id),
+                     std::move(root), profile_id,
+                     std::move(surviving_profile_id)),
       base::BindOnce(
           [](ZanSharedStore* self, std::string pid, uintptr_t origin,
              WriteCallback cb, IoWriteResult res) {

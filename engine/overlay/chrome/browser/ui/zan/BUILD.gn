@@ -50,6 +50,8 @@ source_set("zan") {
     "zan_page_bridge.h",
     "zan_peek_widget.cc",
     "zan_peek_widget.h",
+    "zan_profile_delete.cc",
+    "zan_profile_delete.h",
     "zan_profile_gate.cc",
     "zan_profile_gate.h",
     "zan_shared_store.cc",

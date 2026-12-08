@@ -134,6 +134,7 @@ class ZanInvarSidebar : public TabStripModelObserver {
   int leading_inset_ = 0;
 
   class PendingArchiveObserver;
+  class PendingProfileDeleteSession;
 
   struct TabPlacement {
     std::string space_id;

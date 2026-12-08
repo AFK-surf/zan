@@ -202,6 +202,37 @@ int main() {
            "empty space ID maps to empty");
   }
 
+  // 9. MarkDeleting blocks writes AND suppresses legacy LocalStorage migration
+  //    on subsequent OnStoreRead("ok", "not_found"), preventing resurrection of
+  //    a deleting/deleted Profile; CancelDeletion restores cleanly on cancel
+  //    (regression for PR #53 Astra R1 P1 #4).
+  {
+    ProfileMigrationGate gate;
+    gate.OnStoreRead("Profile 1", "ok", "ok");
+    Expect(gate.IsWritable("Profile 1"), "Profile 1 initially writable");
+
+    gate.MarkDeleting("Profile 1");
+    Expect(!gate.IsWritable("Profile 1"), "kDeleting blocks Profile writes");
+    Expect(gate.OnStoreRead("Profile 1", "ok", "not_found") ==
+               StoreReadAction::kNone,
+           "kDeleting suppresses legacy LocalStorage migration on not_found");
+    Expect(gate.OnStoreRead("Profile 1", "ok", "ok") == StoreReadAction::kNone,
+           "kDeleting stays locked even if stale read returns ok");
+    Expect(!gate.IsWritable("Profile 1"), "still non-writable while kDeleting");
+
+    // Late migration callback cannot unlock kDeleting.
+    gate.OnMigrationFinished("Profile 1", true);
+    Expect(!gate.IsWritable("Profile 1"),
+           "late migration finish cannot unlock kDeleting");
+
+    // User cancels beforeunload -> CancelDeletion unlocks clean re-read.
+    gate.CancelDeletion("Profile 1");
+    Expect(gate.OnStoreRead("Profile 1", "ok", "ok") == StoreReadAction::kNone,
+           "post-cancel healthy read succeeds");
+    Expect(gate.IsWritable("Profile 1"),
+           "post-cancel Profile 1 becomes writable again");
+  }
+
   std::cout << "PROFILE_GATE_TEST_OK (" << g_assertions
             << " assertions passed)\n";
   return 0;

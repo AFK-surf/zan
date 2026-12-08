@@ -13,11 +13,18 @@ StoreReadAction ProfileMigrationGate::OnStoreRead(
     return StoreReadAction::kNone;
   }
 
-  const bool global_ok =
-      (global_status == "ok" || global_status == "not_found");
   auto it = states_.find(profile_id);
   const ProfileMigrationState current =
       it != states_.end() ? it->second : ProfileMigrationState::kUnchecked;
+
+  // Never allow writes or trigger legacy migration while deletion is in flight
+  // or committed (prevents resurrecting a deleted Profile from legacy storage).
+  if (current == ProfileMigrationState::kDeleting) {
+    return StoreReadAction::kNone;
+  }
+
+  const bool global_ok =
+      (global_status == "ok" || global_status == "not_found");
 
   if (!global_ok) {
     // Block all Profile-scoped writes whenever global.json is unreadable/corrupt
@@ -69,8 +76,46 @@ void ProfileMigrationGate::OnMigrationFinished(const std::string& profile_id,
   if (profile_id.empty()) {
     return;
   }
+  auto it = states_.find(profile_id);
+  if (it != states_.end() && it->second == ProfileMigrationState::kDeleting) {
+    return;
+  }
   states_[profile_id] = success ? ProfileMigrationState::kReady
                                 : ProfileMigrationState::kFailedRetryable;
+}
+
+void ProfileMigrationGate::MarkDeleting(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  auto it = states_.find(profile_id);
+  if (it != states_.end() && it->second != ProfileMigrationState::kDeleting) {
+    pre_delete_states_[profile_id] = it->second;
+  }
+  states_[profile_id] = ProfileMigrationState::kDeleting;
+}
+
+void ProfileMigrationGate::CancelDeletion(const std::string& profile_id) {
+  if (profile_id.empty()) {
+    return;
+  }
+  auto it = states_.find(profile_id);
+  if (it != states_.end() && it->second == ProfileMigrationState::kDeleting) {
+    auto prev = pre_delete_states_.find(profile_id);
+    if (prev != pre_delete_states_.end()) {
+      it->second = prev->second;
+      pre_delete_states_.erase(prev);
+    } else {
+      states_.erase(it);
+    }
+  }
+}
+
+void ProfileMigrationGate::ResetProfile(const std::string& profile_id) {
+  if (!profile_id.empty()) {
+    states_.erase(profile_id);
+    pre_delete_states_.erase(profile_id);
+  }
 }
 
 bool ProfileMigrationGate::IsWritable(const std::string& profile_id) const {
