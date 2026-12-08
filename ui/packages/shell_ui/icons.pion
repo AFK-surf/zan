@@ -1,0 +1,243 @@
+///| Vector icon catalog for Zan's native GPU shell UI (adapted from Farview shell_ui, MIT).
+///| Every icon is drawn through `shell_icon_shapes` from filled glyph paths or Invar's open `packages/icons`.
+///| Never call `icons::icon_node` / `icons::Icon` / `icons::icon_shapes` directly in shell_ui.
+
+import "dmath"
+import "icons"
+import "ui"
+import "paint"
+import "view"
+
+pub let ICON_SIDEBAR : String = "panel-left"
+pub let ICON_BACK : String = "chevron-left"
+pub let ICON_FORWARD : String = "chevron-right"
+pub let ICON_RELOAD : String = "refresh"
+pub let ICON_STOP : String = "close"
+pub let ICON_LOCK : String = "lock"
+pub let ICON_SHIELD : String = "shield"
+pub let ICON_SEARCH : String = "search"
+pub let ICON_BOOKMARK : String = "bookmark"
+pub let ICON_STAR : String = "star"
+pub let ICON_STAR_FILLED : String = "star-filled"
+pub let ICON_SPLIT : String = "panel-right"
+pub let ICON_READER : String = "file-text"
+pub let ICON_DOWNLOAD : String = "download"
+pub let ICON_SPARKLES : String = "sparkles"
+pub let ICON_DRAWER : String = "sliders"
+pub let ICON_SETTINGS : String = "settings"
+pub let ICON_MORE : String = "more-horizontal"
+pub let ICON_CLOSE : String = "close"
+pub let ICON_PLUS : String = "plus"
+pub let ICON_FOLDER : String = "folder"
+pub let ICON_CHEVRON_DOWN : String = "chevron-down"
+pub let ICON_CHEVRON_RIGHT : String = "chevron-right"
+pub let ICON_PLAY : String = "play"
+pub let ICON_PAUSE : String = "pause"
+pub let ICON_VOLUME : String = "volume"
+pub let ICON_VOLUME_MUTE : String = "volume-mute"
+pub let ICON_GLOBE : String = "globe"
+pub let ICON_COPY : String = "copy"
+pub let ICON_EXTERNAL : String = "external-link"
+pub let ICON_SUN : String = "sun"
+pub let ICON_MOON : String = "moon"
+pub let ICON_COMMAND : String = "command"
+pub let ICON_PIN : String = "pin"
+pub let ICON_CHECK : String = "check"
+pub let ICON_ZAP : String = "zap"
+pub let ICON_LAYERS : String = "layers"
+pub let ICON_CLOCK : String = "clock"
+pub let ICON_ALERT_CIRCLE : String = "alert-circle"
+pub let ICON_ALERT_TRIANGLE : String = "alert-triangle"
+pub let ICON_CHECK_CIRCLE : String = "check-circle"
+pub let ICON_INFO : String = "info"
+pub let ICON_UNDO : String = "undo"
+pub let ICON_ARROW_RIGHT : String = "arrow-right"
+pub let ICON_CHEVRON_UP : String = "chevron-up"
+pub let ICON_CAMERA : String = "camera"
+pub let ICON_TERMINAL : String = "terminal"
+pub let ICON_MINIMIZE : String = "minus"
+pub let ICON_MAXIMIZE : String = "square"
+pub let ICON_RESTORE : String = "copy"
+
+///| All icon names referenced anywhere in `shell_ui`.
+///| Unit tests assert every entry produces non-empty vector geometry from `packages/icons`.
+pub fn shell_icon_names() -> Array[String] {
+  [
+    ICON_SIDEBAR,
+    ICON_BACK,
+    ICON_FORWARD,
+    ICON_RELOAD,
+    ICON_STOP,
+    ICON_LOCK,
+    ICON_SHIELD,
+    ICON_SEARCH,
+    ICON_BOOKMARK,
+    ICON_STAR,
+    ICON_STAR_FILLED,
+    ICON_SPLIT,
+    ICON_READER,
+    ICON_DOWNLOAD,
+    ICON_SPARKLES,
+    ICON_DRAWER,
+    ICON_SETTINGS,
+    ICON_MORE,
+    ICON_CLOSE,
+    ICON_PLUS,
+    ICON_FOLDER,
+    ICON_CHEVRON_DOWN,
+    ICON_CHEVRON_RIGHT,
+    ICON_PLAY,
+    ICON_PAUSE,
+    ICON_VOLUME,
+    ICON_VOLUME_MUTE,
+    ICON_GLOBE,
+    ICON_COPY,
+    ICON_EXTERNAL,
+    ICON_SUN,
+    ICON_MOON,
+    ICON_COMMAND,
+    ICON_PIN,
+    ICON_CHECK,
+    ICON_ZAP,
+    ICON_LAYERS,
+    ICON_CLOCK,
+    ICON_ALERT_CIRCLE,
+    ICON_ALERT_TRIANGLE,
+    ICON_CHECK_CIRCLE,
+    ICON_INFO,
+    ICON_UNDO,
+    ICON_ARROW_RIGHT,
+    ICON_CHEVRON_UP,
+    ICON_CAMERA,
+    ICON_TERMINAL,
+    ICON_MINIMIZE,
+    ICON_MAXIMIZE,
+    ICON_RESTORE,
+  ]
+}
+
+///| The outlines of icon `name` in a `size`-point square: the icon pack's when it has the name, else invar's.
+pub fn shell_icon_shapes(
+  name : String,
+  size : Double,
+  ink : Int64,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+) -> Array[paint::Shape] {
+  if !(size > 0.0) {
+    return []
+  }
+  let scale = size / 24.0
+  match shell_filled_icon_shapes(name, scale, ink) {
+    Some(shapes) => return shapes
+    None => ()
+  }
+  icons::icon_shapes(name, size, ink, weight=weight)
+}
+
+///| The name of the icon pack this build draws.
+pub fn shell_icon_pack() -> String {
+  "invar"
+}
+
+///| Renders a crisp vector icon with reactive color.
+pub fn shell_icon(
+  parent : view::View,
+  name : String,
+  size~ : Double = 15.0,
+  color_by~ : () -> Int64,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(node : view::View) -> Unit {
+    let _ = node
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::Is(shell_icon_shapes(name, size, 0x01010100L, weight=weight)))
+    .tint(view::Live::By(color_by), loc=loc)
+  })
+}
+
+///| `shell_icon` as a Pion-JSX element: `<ShellIcon name={ICON_PLAY} size={IC_MD} color_by=>{ink} />`.
+pub fn ShellIcon(
+  parent : view::View,
+  name~ : String,
+  size~ : Double = 16.0,
+  color_by~ : () -> Int64,
+  loc~ : String = "",
+) -> view::View {
+  shell_icon(parent, name, size=size, color_by=color_by, loc=loc)
+}
+
+///| Renders a crisp vector icon with both reactive name and reactive color.
+pub fn shell_icon_by(
+  parent : view::View,
+  name_by : () -> String,
+  size~ : Double = 15.0,
+  color_by~ : () -> Int64,
+  weight~ : icons::IconWeight = icons::IconWeight::Regular,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(node : view::View) -> Unit {
+    let _ = node
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::By(fn() { shell_icon_shapes(name_by(), size, 0x01010100L, weight=weight) }))
+    .tint(view::Live::By(color_by), loc=loc)
+  })
+}
+
+///| A vector icon turned `turn_by` radians (read on the icon's node) about its middle as that changes (a folder's chevron turning right ->
+///| down). The turn is put into the drawn outlines themselves: invar binds View::turn in the Place phase while the
+///| drawn scene copies the turn with the node's look, so a turn changed alone after the node is first drawn is never
+///| redrawn (deps/invar view_props.pion View::turn, view_tree.pion Tree::made_again; to fix upstream: Turn marking the
+///| look). New outlines each turn are a look change, drawn the frame they are made.
+pub fn shell_icon_turned(
+  parent : view::View,
+  name : String,
+  turn_by : (view::View) -> Double,
+  size~ : Double = 15.0,
+  color_by~ : () -> Int64,
+) -> view::View {
+  let base = shell_icon_shapes(name, size, 0x01010100L)
+  parent.box(fn(node : view::View) -> Unit {
+    let _ = node
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .shapes(view::Live::By(fn() { shell_shapes_turned(base, turn_by(node), size / 2.0, size / 2.0) }))
+    .tint(view::Live::By(color_by))
+  })
+}
+
+///| `shapes` with every outline point turned `r` radians about `(cx, cy)` (outlines are flat x, y pairs).
+pub fn shell_shapes_turned(shapes : Array[paint::Shape], r : Double, cx : Double, cy : Double) -> Array[paint::Shape] {
+  if r == 0.0 {
+    return shapes
+  }
+  let c = dmath::cos(r)
+  let sn = dmath::sin(r)
+  let out : Array[paint::Shape] = []
+  for sh in shapes {
+    let outs : Array[(Array[Double], Bool)] = []
+    for o in sh.outlines {
+      let (pts, closed) = o
+      let q : Array[Double] = []
+      let mut i = 0
+      while i + 1 < pts.length() {
+        let dx = pts[i] - cx
+        let dy = pts[i + 1] - cy
+        q.push(cx + dx * c - dy * sn)
+        q.push(cy + dx * sn + dy * c)
+        i += 2
+      }
+      outs.push((q, closed))
+    }
+    out.push({ ..sh, outlines: outs })
+  }
+  out
+}

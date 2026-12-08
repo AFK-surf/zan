@@ -540,10 +540,7 @@ jobs:
       - name: Checkout pinned Invar
         run: |
           set -euo pipefail
-          mkdir -p ui/deps
-          git clone --filter=blob:none https://github.com/AFK-surf/invar.git ui/deps/invar
-          git -C ui/deps/invar fetch origin "${{ steps.deps.outputs.invar_rev }}"
-          git -C ui/deps/invar checkout "${{ steps.deps.outputs.invar_rev }}"
+          bash ui/scripts/fetch-deps.sh
 
       - name: Run Pion+Invar tests, build cdylib, and run AppKit smoke
         env:
@@ -658,10 +655,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p ui/deps
-          git clone --filter=blob:none https://github.com/AFK-surf/invar.git ui/deps/invar
-          git -C ui/deps/invar fetch origin "${{ steps.deps.outputs.invar_rev }}"
-          git -C ui/deps/invar checkout "${{ steps.deps.outputs.invar_rev }}"
+          bash ui/scripts/fetch-deps.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke

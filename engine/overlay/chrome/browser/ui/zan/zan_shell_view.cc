@@ -223,6 +223,13 @@ void ZanShellView::RemovedFromWidget() {
   views::WebView::RemovedFromWidget();
 }
 
+void ZanShellView::OnThemeChanged() {
+  views::WebView::OnThemeChanged();
+  if (invar_sidebar_) {
+    invar_sidebar_->PushSnapshot();
+  }
+}
+
 void ZanShellView::DraggableRegionsChanged(
     const std::vector<blink::mojom::DraggableRegionPtr>& regions,
     content::WebContents* contents) {

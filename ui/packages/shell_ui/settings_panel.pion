@@ -1,0 +1,894 @@
+///| Zan Tahoe Settings panel (`Cmd+,` / `Ctrl+,`, adapted from Farview shell_ui, MIT).
+///|
+///| - One layer of `lg` glass (`lg::liquid_dialog_shell_node`) holds the category sidebar and a solid
+///|   content pane of grouped inset lists (caption above, solid card, footnote below).
+///| - Categories shown are strictly live & Chromium-backed: General, Shortcuts, About.
+///| - Below 640pt the sidebar collapses into a compact labeled strip above the pane.
+///| - `headless::dialog` provides focus trap, Escape (respecting IME preedit), and outside-click close.
+
+import "headless"
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+pub let SETTINGS_TAB_GENERAL : Int = 0
+pub let SETTINGS_TAB_SHORTCUTS : Int = 6
+pub let SETTINGS_TAB_ABOUT : Int = 7
+
+///| Strongly typed props for `build_settings_panel`.
+pub struct SettingsPanelProps {
+  pub open : () -> Bool
+  pub dark : () -> Bool
+  pub active_tab : signals::Signal[Int]
+  pub filter_field : Option[ui::Field]
+  pub on_close : () -> Unit
+}
+
+struct SpShortcutItem {
+  action : String
+  keys : String
+}
+
+struct SpShortcutGroup {
+  title : String
+  items : Array[SpShortcutItem]
+}
+
+pub fn sp_zan_shortcut_groups_for(mac : Bool) -> Array[SpShortcutGroup] {
+  let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
+  let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
+  let amod_k = fn(k : String) -> String { proto::shortcut_alt_mod_label(mac, k) }
+  let cmd_items : Array[SpShortcutItem] = [
+    SpShortcutItem::{ action: "Command Bar", keys: mod_k("K") },
+    SpShortcutItem::{ action: "Search Open Tabs", keys: smod_k("A") },
+    SpShortcutItem::{ action: "Save Page", keys: mod_k("S") },
+    SpShortcutItem::{ action: "Find in Page", keys: mod_k("F") },
+  ]
+  if mac {
+    cmd_items.push(SpShortcutItem::{ action: "Settings", keys: mod_k(",") })
+  }
+  cmd_items.push(SpShortcutItem::{
+    action: "Developer Tools",
+    keys: if mac { amod_k("I") } else { smod_k("I") },
+  })
+  [
+    SpShortcutGroup::{
+      title: "NAVIGATION & TABS",
+      items: [
+        SpShortcutItem::{ action: "Focus Address Bar", keys: mod_k("L") },
+        SpShortcutItem::{ action: "New Tab", keys: mod_k("T") },
+        SpShortcutItem::{ action: "Close Tab", keys: mod_k("W") },
+        SpShortcutItem::{ action: "Reopen Closed Tab", keys: smod_k("T") },
+        SpShortcutItem::{ action: "Reload Page", keys: mod_k("R") },
+        SpShortcutItem::{
+          action: "Back and Forward",
+          keys: if mac { mod_k("[") + "  " + mod_k("]") } else { "Alt+←  Alt+→" },
+        },
+      ],
+    },
+    SpShortcutGroup::{
+      title: "COMMANDS & WORKSPACE",
+      items: cmd_items,
+    },
+  ]
+}
+
+fn sp_zan_shortcut_groups() -> Array[SpShortcutGroup] {
+  sp_zan_shortcut_groups_for(proto::keys_are_macos(ui::platform()))
+}
+
+fn sp_tile_gray() -> Int64 {
+  if lg::is_dark() { 0x636366FFL } else { 0xA1A1A6FFL }
+}
+
+fn sp_tile_blue() -> Int64 {
+  if lg::is_dark() { 0x0A84FFFFL } else { 0x0088FFFFL }
+}
+
+fn sp_tile_obsidian() -> Int64 {
+  if lg::is_dark() { 0x2C2C2EFFL } else { 0x1C1C1EFFL }
+}
+
+fn sp_group_color(group : Int) -> Int64 {
+  if group == 1 {
+    sp_tile_blue()
+  } else if group == 2 {
+    sp_tile_obsidian()
+  } else {
+    sp_tile_gray()
+  }
+}
+
+fn sp_filled_tile(
+  parent : view::View,
+  icon_name : String,
+  group : Int,
+  size~ : Double = SP_24,
+) -> view::View {
+  parent.box(fn(tile : view::View) -> Unit {
+    let _ = tile
+    .width(view::Live::Is(Some(size)))
+    .height(view::Live::Is(Some(size)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(size / 2.0))
+    .ground(view::Live::By(fn() { sp_group_color(group) }))
+    .edge(view::Live::By(fn() {
+      if group == 2 && lg::is_dark() {
+        (lg::hairline_w, 0xFFFFFF22L)
+      } else {
+        (0.0, 0x00000000L)
+      }
+    }))
+    .points(view::Live::Is(false))
+    .center()
+    let glyph_sz = if size <= SP_20 { IC_SM } else { SP_12 + SP_2 }
+    let _ = shell_icon(tile, icon_name, size=glyph_sz, color_by=fn() { 0xFFFFFFFFL })
+  })
+}
+
+let sp_narrow_breakpoint : Double = 640.0
+
+struct SpCategory {
+  idx : Int
+  group : Int
+  icon : String
+  name : String
+}
+
+fn sp_categories() -> Array[SpCategory] {
+  [
+    SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings-filled", name: "General" },
+    SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "keyboard-filled", name: "Shortcuts" },
+    SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info-filled", name: "About" },
+  ]
+}
+
+fn sp_category(idx : Int) -> SpCategory {
+  let cats = sp_categories()
+  for c in cats {
+    if c.idx == idx {
+      return c
+    }
+  }
+  cats[0]
+}
+
+fn sp_ascii_lower(s : String) -> String {
+  let lower_az = "abcdefghijklmnopqrstuvwxyz"
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c >= 65 && c <= 90 {
+      sb.write_string(lower_az.slice(c - 65, c - 64))
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+    i += 1
+  }
+  sb.to_string()
+}
+
+let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover profiles rename delete spaces folders favorites chromium settings privacy search downloads"
+let sp_kw_about : String = "about zan browser chromium m159 version license mit source pion invar gpu"
+
+fn sp_kw_shortcuts() -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("shortcuts keyboard keys")
+  for g in sp_zan_shortcut_groups() {
+    for it in g.items {
+      sb.write_string(" ")
+      sb.write_string(it.action)
+    }
+  }
+  sb.to_string()
+}
+
+fn sp_matches_filter(query : String, haystack : String) -> Bool {
+  let q = sp_ascii_lower(query.trim())
+  if q == "" {
+    return true
+  }
+  sp_ascii_lower(haystack).contains(q)
+}
+
+fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -> Bool]) -> Bool {
+  if tab == SETTINGS_TAB_GENERAL {
+    match general_has_match {
+      Some(check) => check(q)
+      None => sp_matches_filter(q, sp_kw_general)
+    }
+  } else if tab == SETTINGS_TAB_SHORTCUTS {
+    sp_matches_filter(q, sp_kw_shortcuts())
+  } else {
+    sp_matches_filter(q, sp_kw_about)
+  }
+}
+
+fn sp_pane_ground() -> Int64 {
+  let s = lg::surface()
+  if lg::is_dark() { s.canvas } else { s.grouped_bg }
+}
+
+fn sp_row_layout(row : view::View) -> Unit {
+  let _ = row
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .min_height(view::Live::Is(Some(SP_40 + SP_4)))
+  .padding(view::Live::Is((SP_16, SP_8, SP_16, SP_8)))
+  .gap(view::Live::Is(SP_12))
+}
+
+fn sp_toggle(
+  parent : view::View,
+  on : () -> Bool,
+  turn : (Bool) -> Unit,
+  label : () -> String,
+) -> view::View {
+  shell_desktop_toggle(parent, on, turn, label)
+}
+
+fn sp_row_label(row : view::View, text_by : () -> String, color_by~ : () -> Int64 = fn() { lg::surface().ink }) -> Unit {
+  let _ = row.box(fn(tw : view::View) -> Unit {
+    let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
+    <ui::Text in={tw} size={TX_BODY} lines={1} color_by=>{color_by()} text_by=>{text_by()} />
+  })
+}
+
+fn sp_row_value(row : view::View, text_by : () -> String) -> Unit {
+  let _ = row.box(fn(vw : view::View) -> Unit {
+    let _ = vw.shrink(view::Live::Is(0.0))
+    <ui::Text in={vw} size={TX_BODY} lines={1} color_by=>{lg::surface().ink_secondary} text_by=>{text_by()} />
+  })
+}
+
+fn sp_row(
+  parent : view::View,
+  icon_name : String,
+  label : String,
+  trailing : (view::View) -> Unit,
+  lead? : (view::View) -> Unit,
+  group~ : Int = 0,
+) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    sp_row_layout(row)
+    match lead {
+      Some(f) => f(row)
+      None =>
+      if icon_name != "" {
+        let _ = sp_filled_tile(row, icon_name, group, size=SP_24)
+      }
+    }
+    sp_row_label(row, fn() { label })
+    trailing(row)
+  })
+}
+
+fn sp_press_row(
+  parent : view::View,
+  a11y : String,
+  on_press : () -> Unit,
+  body : (view::View) -> Unit,
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    fn() { a11y },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let wash_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      sp_row_layout(b)
+      let _ = b.ground(view::Live::By(fn() { lg::alpha(lg::surface().row_hover, wash_t()) }))
+      body(b)
+    },
+  )
+}
+
+fn sp_rule(parent : view::View, inset_tile~ : Bool = true) -> Unit {
+  let _ = inset_tile
+  shell_full_divider(parent)
+}
+
+fn sp_group_dyn(
+  parent : view::View,
+  caption : String,
+  footnote_by : () -> String,
+  shown : () -> Bool,
+  rows : (view::View) -> Unit,
+) -> Unit {
+  parent.show(shown, at_once=true, fn(sec : view::View) -> Unit {
+    let _ = sec.gap(view::Live::Is(SP_6))
+    if caption != "" {
+      let _ = sec.box(fn(cap : view::View) -> Unit {
+        let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
+        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface().ink_secondary} text={caption} />
+      })
+    }
+    let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=fn() { caption }))
+    let _ = card.clips(view::Live::Is(true))
+    sec.show(fn() { footnote_by() != "" }, at_once=true, fn(fn_box : view::View) -> Unit {
+      let _ = fn_box.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
+      <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface().ink_secondary} text_by=>{footnote_by()} />
+    })
+  })
+}
+
+fn sp_group(
+  parent : view::View,
+  caption : String,
+  footnote : String,
+  shown : () -> Bool,
+  rows : (view::View) -> Unit,
+) -> Unit {
+  parent.show(shown, at_once=true, fn(sec : view::View) -> Unit {
+    let _ = sec.gap(view::Live::Is(SP_6))
+    if caption != "" {
+      let _ = sec.box(fn(cap : view::View) -> Unit {
+        let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
+        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface().ink_secondary} text={caption} />
+      })
+    }
+    let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=fn() { caption }))
+    let _ = card.clips(view::Live::Is(true))
+    if footnote != "" {
+      let _ = sec.box(fn(fn_box : view::View) -> Unit {
+        let _ = fn_box.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
+        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface().ink_secondary} text={footnote} />
+      })
+    }
+  })
+}
+
+fn sp_shortcut_combos(keys : String) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  for combo in keys.split("  ") {
+    let c = combo.trim()
+    if c == "" {
+      continue
+    }
+    let caps : Array[String] = []
+    if c.contains("+") && c.length() > 1 {
+      for part in c.split("+") {
+        if part != "" {
+          caps.push(part)
+        }
+      }
+      if c.ends_with("+") {
+        caps.push("+")
+      }
+    } else {
+      let mods = ["⌘", "⇧", "⌥", "⌃"]
+      let mut rest = c
+      let mut more = true
+      while more && rest != "" {
+        more = false
+        for m in mods {
+          if rest.starts_with(m) {
+            caps.push(m)
+            rest = rest.slice(m.length(), rest.length())
+            more = true
+            break
+          }
+        }
+      }
+      if rest != "" {
+        caps.push(rest)
+      }
+    }
+    out.push(caps)
+  }
+  out
+}
+
+fn sp_keycaps(parent : view::View, keys : String) -> Unit {
+  let _ = parent.box(fn(kc_row : view::View) -> Unit {
+    let _ = kc_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(SP_6))
+    let combos = sp_shortcut_combos(keys)
+    let mut ci = 0
+    while ci < combos.length() {
+      let combo = combos[ci]
+      if ci > 0 {
+        <ui::Text in={kc_row} size={TX_FOOTNOTE} color_by=>{lg::surface().ink_tertiary} text="/" />
+      }
+      ci += 1
+      let _ = kc_row.box(fn(cb : view::View) -> Unit {
+        let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4))
+        for cap in combo {
+          let _ = cb.box(fn(k : view::View) -> Unit {
+            let _ = k
+            .height(view::Live::Is(Some(SP_24)))
+            .min_width(view::Live::Is(Some(SP_24)))
+            .shrink(view::Live::Is(0.0))
+            .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
+            .radius(view::Live::Is(SP_6))
+            .center()
+            .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+            .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator_strong) }))
+            <ui::Text in={k} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface().ink_secondary} text={cap} />
+          })
+        }
+      })
+    }
+  })
+}
+
+fn sp_sentence_case(title : String) -> String {
+  let low = sp_ascii_lower(title)
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < low.length() {
+    let ch = low.slice(i, i + 1)
+    sb.write_string(if ch == "&" { "and" } else { ch })
+    i += 1
+  }
+  let lower = sb.to_string()
+  if lower.length() == 0 {
+    return lower
+  }
+  let c = lower.code_unit_at(0).to_int()
+  if c >= 0x61 && c <= 0x7A {
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    upper.slice(c - 0x61, c - 0x60) + lower.slice(1, lower.length())
+  } else {
+    lower
+  }
+}
+
+fn sp_build_shortcuts(parent : view::View, q : () -> String) -> Unit {
+  let groups = sp_zan_shortcut_groups()
+  let mut gi = 0
+  while gi < groups.length() {
+    let grp = groups[gi]
+    let kw = "shortcuts keyboard " + grp.title
+    let footnote = if gi == groups.length() - 1 { "Shortcuts can't be customized yet." } else { "" }
+    sp_group(
+      parent,
+      sp_sentence_case(grp.title),
+      footnote,
+      fn() -> Bool {
+        let qq = q()
+        if sp_matches_filter(qq, kw) {
+          return true
+        }
+        for it in grp.items {
+          if sp_matches_filter(qq, it.action) {
+            return true
+          }
+        }
+        false
+      },
+      fn(g : view::View) -> Unit {
+        let mut i = 0
+        while i < grp.items.length() {
+          let it = grp.items[i]
+          if i > 0 {
+            sp_rule(g, inset_tile=false)
+          }
+          let _ = g.box(fn(row : view::View) -> Unit {
+            sp_row_layout(row)
+            sp_row_label(row, fn() { it.action })
+            sp_keycaps(row, it.keys)
+          })
+          i += 1
+        }
+      },
+    )
+    gi += 1
+  }
+}
+
+fn sp_build_about(parent : view::View, q : () -> String) -> Unit {
+  parent.show(fn() { sp_matches_filter(q(), sp_kw_about) }, at_once=true, fn(hero : view::View) -> Unit {
+    let _ = hero
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .padding(view::Live::Is((SP_0, SP_16, SP_0, SP_8)))
+    .gap(view::Live::Is(SP_4))
+    <ui::Text in={hero} size={TX_TITLE3} weight={500} color_by=>{lg::surface().ink} text="Zan Browser" />
+    <ui::Text
+      in={hero}
+      size={TX_FOOTNOTE}
+      wrap
+      color_by=>{lg::surface().ink_secondary}
+      text="Chromium M159 with a native GPU Pion & Invar shell."
+    />
+  })
+  sp_group(parent, "", "", fn() { sp_matches_filter(q(), sp_kw_about) }, fn(g : view::View) -> Unit {
+    sp_row(g, "layers-filled", "Interface", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "Pion + Invar (Native GPU)" }) }, group=0)
+    sp_rule(g)
+    sp_row(g, "file-filled", "License", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "MIT" }) }, group=0)
+    sp_rule(g)
+    sp_row(g, "code-filled", "Source", fn(tr : view::View) -> Unit {
+      sp_row_value(tr, fn() { "github.com/AFK-surf/zan" })
+    }, group=0)
+  })
+}
+
+fn sp_nav_item(
+  parent : view::View,
+  cat : SpCategory,
+  props : SettingsPanelProps,
+  q : () -> String,
+  general_has_match : Option[(String) -> Bool],
+) -> Unit {
+  let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
+  let dimmed = fn() -> Bool {
+    let qq = q()
+    qq.trim() != "" && !sp_tab_has_match(cat.idx, qq, general_has_match) && !is_act()
+  }
+  let _ = headless::button(
+    parent,
+    fn() { cat.name },
+    fn(_v : view::View) -> Unit { props.active_tab.set(cat.idx) },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let sel_t = shell_fade(b, is_act)
+      let hov_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(SP_32 + SP_4)))
+      .padding(view::Live::Is((SP_6, SP_0, SP_10, SP_0)))
+      .gap(view::Live::Is(SP_10))
+      .radius(view::Live::Is(SP_16 + SP_2))
+      .ground(view::Live::By(fn() {
+        let s = lg::surface()
+        let t = sel_t()
+        lg::over(lg::alpha(s.row_hover, hov_t() * (1.0 - t)), lg::alpha(s.row_selected, t))
+      }))
+      .alpha(view::Live::By(fn() { if dimmed() { 0.45 } else { 1.0 } }))
+      let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24)
+      let _ = b.box(fn(tw : view::View) -> Unit {
+        let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
+        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{lg::surface().ink} text={cat.name} />
+      })
+    },
+  )
+}
+
+fn sp_strip_item(
+  parent : view::View,
+  cat : SpCategory,
+  props : SettingsPanelProps,
+  q : () -> String,
+  general_has_match : Option[(String) -> Bool],
+) -> Unit {
+  let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
+  let dimmed = fn() -> Bool {
+    let qq = q()
+    qq.trim() != "" && !sp_tab_has_match(cat.idx, qq, general_has_match) && !is_act()
+  }
+  let _ = parent.box(fn(cell : view::View) -> Unit {
+    let _ = cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
+    let _ = headless::button(
+      cell,
+      fn() { cat.name },
+      fn(_v : view::View) -> Unit { props.active_tab.set(cat.idx) },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let sel_t = shell_fade(b, is_act)
+        let hov_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b
+        .height(view::Live::Is(Some(SP_32)))
+        .padding(view::Live::Is((SP_4, SP_0, SP_4, SP_0)))
+        .radius(view::Live::Is(SP_16 + SP_2))
+        .center()
+        .cut()
+        .ground(view::Live::By(fn() {
+          let s = lg::surface()
+          let t = sel_t()
+          if t > 0.01 { lg::alpha(s.row_selected, t) } else { lg::alpha(s.row_hover, hov_t()) }
+        }))
+        .alpha(view::Live::By(fn() { if dimmed() { 0.45 } else { 1.0 } }))
+        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{lg::surface().ink} text={cat.name} />.allow_ellipsis(
+          view::Live::Is(true),
+        )
+      },
+    )
+  })
+}
+
+fn sp_filter_bar(parent : view::View, ff : ui::Field) -> Unit {
+  let _ = parent.box(fn(host : view::View) -> Unit {
+    let _ = host.height(view::Live::Is(Some(SP_32))).rigid().radius(view::Live::Is(SP_16)).ground(view::Live::By(fn() {
+      let s = lg::surface()
+      if lg::is_dark() { s.canvas } else { s.card }
+    }))
+    let _ = lg::liquid_search_bar_node(
+      host,
+      ff,
+      placeholder="Find a setting",
+      height_by=fn() { SP_32 },
+      flat=true,
+      label=fn() { "Filter Settings" },
+      leading=fn(lead : view::View, ink : () -> Int64) -> Unit {
+        let _ = shell_icon(lead, ICON_SEARCH, size=IC_SM, color_by=ink)
+      },
+    )
+  })
+}
+
+///| Public Tahoe grouped settings helpers for `zan_shell`.
+pub fn shell_settings_group(
+  parent : view::View,
+  caption : String,
+  footnote : String,
+  shown : () -> Bool,
+  rows : (view::View) -> Unit,
+) -> Unit {
+  sp_group(parent, caption, footnote, shown, rows)
+}
+
+pub fn shell_settings_group_dyn(
+  parent : view::View,
+  caption : String,
+  footnote : () -> String,
+  shown : () -> Bool,
+  rows : (view::View) -> Unit,
+) -> Unit {
+  sp_group_dyn(parent, caption, footnote, shown, rows)
+}
+
+pub fn shell_settings_row(
+  parent : view::View,
+  icon_name : String,
+  label : String,
+  trailing : (view::View) -> Unit,
+  group~ : Int = 0,
+) -> Unit {
+  sp_row(parent, icon_name, label, trailing, group=group)
+}
+
+pub fn shell_settings_press_row(
+  parent : view::View,
+  a11y : String,
+  icon_name : String,
+  label : String,
+  value : () -> String,
+  on_press : () -> Unit,
+  group~ : Int = 0,
+) -> Unit {
+  sp_press_row(parent, a11y, on_press, fn(b : view::View) -> Unit {
+    if icon_name != "" {
+      let _ = sp_filled_tile(b, icon_name, group, size=SP_24)
+    }
+    sp_row_label(b, fn() { label })
+    sp_row_value(b, value)
+    let _ = shell_icon(b, ICON_CHEVRON_RIGHT, size=IC_SM, color_by=fn() { lg::surface().ink_tertiary })
+  })
+}
+
+pub fn shell_settings_rule(parent : view::View) -> Unit {
+  sp_rule(parent)
+}
+
+pub fn shell_settings_toggle(
+  parent : view::View,
+  on : () -> Bool,
+  on_change : (Bool) -> Unit,
+  label : () -> String,
+) -> view::View {
+  sp_toggle(parent, on, on_change, label)
+}
+
+pub fn shell_settings_matches_filter(query : String, haystack : String) -> Bool {
+  sp_matches_filter(query, haystack)
+}
+
+pub fn build_settings_panel(
+  root : view::View,
+  props : SettingsPanelProps,
+  extra_general~ : Option[(view::View, () -> String) -> Unit] = None,
+  general_has_match~ : Option[(String) -> Bool] = None,
+) -> Unit {
+  let live_win_w = fn() -> Double {
+    let _ = root.laid_size_told()
+    let ww = root.window_w()
+    if ww > SP_96 {
+      ww
+    } else {
+      let (_, _, rw, _) = root.placed_now()
+      if rw > SP_96 { rw } else { 1280.0 }
+    }
+  }
+  let live_win_h = fn() -> Double {
+    let _ = root.laid_size_told()
+    let wh = root.window_h()
+    if wh > SP_96 {
+      wh
+    } else {
+      let (_, _, _, rh) = root.placed_now()
+      if rh > SP_96 { rh } else { 800.0 }
+    }
+  }
+  let is_narrow = fn() -> Bool { live_win_w() < sp_narrow_breakpoint }
+  let filter_query = fn() -> String {
+    match props.filter_field {
+      Some(f) => f.text()
+      None => ""
+    }
+  }
+  let dlg_w = fn() -> Double {
+    let full = SP_160 * 4.0 + SP_96
+    let room = live_win_w() - SP_32
+    if room < full { if room > SP_160 * 2.0 { room } else { SP_160 * 2.0 } } else { full }
+  }
+  let dlg_h = fn() -> Double {
+    let room = live_win_h() - (if is_narrow() { SP_32 } else { SP_48 })
+    let full = if is_narrow() { room } else { SP_160 * 3.0 + SP_80 }
+    if room < full { if room > SP_160 * 2.0 { room } else { SP_160 * 2.0 } } else { full }
+  }
+  let shell_r = SP_20
+  let pane_r = lg::concentric(shell_r, SP_8)
+  let built : signals::Ref[Bool] = ui::ref_new(false)
+
+  root.show(props.open, leave=MO_DIALOG_OUT_MS, fn(dlg_wrap : view::View) -> Unit {
+    let close_now = shell_closes(dlg_wrap, props.on_close)
+    let reveal = shell_dialog_reveal(dlg_wrap, built.v)
+    let _ = dlg_wrap.over(view::Live::Is(true)).center().points(view::Live::By(props.open))
+    dlg_wrap.reacts(filter_query, fn(raw : String) -> Unit {
+      let qq = raw.trim()
+      let cur = props.active_tab.untracked()
+      if qq != "" && !sp_tab_has_match(cur, qq, general_has_match) {
+        for c in sp_categories() {
+          if sp_tab_has_match(c.idx, qq, general_has_match) {
+            props.active_tab.set(c.idx)
+            break
+          }
+        }
+      }
+    })
+    let _ = dlg_wrap.box(fn(scrim : view::View) -> Unit {
+      let _ = scrim
+      .over(view::Live::Is(true))
+      .ground(view::Live::By(fn() {
+        let base = if (props.dark)() { 0x00000066L } else { 0x0000002EL }
+        lg::alpha(base, reveal.shown_on(scrim))
+      }))
+    })
+    let _ = headless::dialog(
+      dlg_wrap,
+      fn() { "Settings" },
+      props.open,
+      close_now,
+      fn(dlg_box : view::View, _d : headless::Dialog) -> Unit {
+        reveal.grows(dlg_box)
+        let _ = lg::liquid_dialog_shell_node(
+          dlg_box,
+          fn(shell : view::View) -> Unit {
+            let _ = shell_float_rim(shell)
+            let _ = shell
+            .width(view::Live::By(fn() { Some(dlg_w()) }))
+            .height(view::Live::By(fn() { Some(dlg_h()) }))
+            .padding(view::Live::Is((SP_8, SP_8, SP_8, SP_8)))
+            .gap(view::Live::Is(SP_8))
+            .row(view::Live::By(fn() { !is_narrow() }))
+            .presses(view::Live::Is(true))
+            .on_press(fn() -> Unit { () })
+
+            shell.show(fn() { !is_narrow() }, at_once=true, fn(side : view::View) -> Unit {
+              let _ = side
+              .width(view::Live::Is(Some(SP_160 + SP_32)))
+              .shrink(view::Live::Is(0.0))
+              .padding(view::Live::Is((SP_4, SP_16, SP_4, SP_0)))
+              .gap(view::Live::Is(SP_16))
+              match props.filter_field {
+                Some(ff) => sp_filter_bar(side, ff)
+                None => ()
+              }
+              let cats = sp_categories()
+              let _ = side.box(fn(grp : view::View) -> Unit {
+                let _ = grp.gap(view::Live::Is(SP_2))
+                for c in cats {
+                  sp_nav_item(grp, c, props, filter_query, general_has_match)
+                }
+              })
+            })
+
+            shell.show(is_narrow, at_once=true, fn(top : view::View) -> Unit {
+              let _ = top.rigid().gap(view::Live::Is(SP_12)).padding(view::Live::Is((SP_4, SP_16, SP_4, SP_0)))
+              match props.filter_field {
+                Some(ff) => sp_filter_bar(top, ff)
+                None => ()
+              }
+              let _ = top.box(fn(line : view::View) -> Unit {
+                let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
+                for c in sp_categories() {
+                  sp_strip_item(line, c, props, filter_query, general_has_match)
+                }
+              })
+            })
+
+            let _ = shell.box(fn(pane : view::View) -> Unit {
+              let _ = pane
+              .fill()
+              .clips(view::Live::Is(true))
+              .radius(view::Live::Is(pane_r))
+              .ground(view::Live::By(fn() {
+                let _ = (props.dark)()
+                sp_pane_ground()
+              }))
+              .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+
+              let _ = pane.box(fn(hdr : view::View) -> Unit {
+                let _ = hdr
+                .height(view::Live::Is(Some(SP_48)))
+                .rigid()
+                .lies_along(view::Live::Is(view::Lies::Middle))
+                .margin(view::Live::Is((SP_0, SP_8, SP_0, SP_0)))
+                .padding(view::Live::Is((SP_20, SP_0, SP_8, SP_0)))
+                let _ = shell_panel_header(hdr, fn() { sp_category(props.active_tab.get()).name }, "Close Settings", close_now)
+              })
+
+              let _ = ui::scroll_box(pane, fn(sc : view::View) -> Unit {
+                let _ = sc.padding(view::Live::Is((SP_20, SP_4, SP_20, SP_24))).gap(view::Live::Is(SP_24))
+                let tab_view = fn(idx : Int, build : (view::View) -> Unit) -> Unit {
+                  sc.show(fn() { props.active_tab.get() == idx }, at_once=true, fn(v : view::View) -> Unit {
+                    let _ = v.gap(view::Live::Is(SP_24))
+                    build(v)
+                  })
+                }
+                tab_view(SETTINGS_TAB_GENERAL, fn(v) {
+                  match extra_general {
+                    Some(cb) => cb(v, filter_query)
+                    None => ()
+                  }
+                })
+                tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query) })
+                tab_view(SETTINGS_TAB_ABOUT, fn(v) { sp_build_about(v, filter_query) })
+
+                sc.show(
+                  fn() -> Bool {
+                    let qq = filter_query().trim()
+                    qq != "" && !sp_tab_has_match(props.active_tab.get(), qq, general_has_match)
+                  },
+                  at_once=true,
+                  fn(emp : view::View) -> Unit {
+                    let _ = emp.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_0, SP_48, SP_0, SP_0)))
+                    <ui::Text in={emp} size={TX_BODY} weight={500} color_by=>{lg::surface().ink} text="No matching settings in this section" />
+                    <ui::Text
+                      in={emp}
+                      size={TX_FOOTNOTE}
+                      wrap
+                      color_by=>{lg::surface().ink_secondary}
+                      text_by=>{
+                        let qq = filter_query().trim()
+                        let cur = props.active_tab.get()
+                        let hints : Array[String] = []
+                        for c in sp_categories() {
+                          if c.idx != cur && sp_tab_has_match(c.idx, qq, general_has_match) {
+                            hints.push(c.name)
+                          }
+                        }
+                        if hints.length() > 0 {
+                          "Found in " + hints.join(", ")
+                        } else {
+                          "Try another word, like theme, sidebar, profiles, or shortcuts."
+                        }
+                      }
+                    />
+                  },
+                )
+              })
+            })
+          },
+          radius=shell_r,
+        )
+      },
+      modal=true,
+      close_on_escape=true,
+      close_on_outside=true,
+      before_dismiss=fn(how : headless::OverlayDismiss) -> Bool {
+        if how is headless::OverlayDismiss::Escape {
+          match props.filter_field {
+            Some(ff) if ff.composing() => {
+              ff.compose("")
+              return true
+            }
+            _ => ()
+          }
+        }
+        false
+      },
+    )
+  })
+  built.v = true
+}

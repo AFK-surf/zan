@@ -1,0 +1,434 @@
+///| Space themes on the window frame, and the theme editor (Arc's Space theme picker in Shell 3 style).
+///|
+///| Frame: one color point paints the frame flat (exactly the old accent tint at the default intensity); two or
+///| three paint a soft gradient, built from solid layers under `View::fades` (Invar has no gradient primitive).
+///| Intensity scales how much of the theme mixes into the paper / graphite, held back where it would cost the
+///| sidebar inks their 4.5:1 contrast. Grain is a tiled noise picture over the frame, under the page card; its
+///| strength is the layer's opacity, so moving the grain slider never lays anything out again. A Space set to
+///| light or dark forces that appearance while it is the active Space (`shell_model_with_space_mode`).
+///|
+///| Editor: a floating panel (three appearance buttons, a dotted canvas with 1-3 draggable color handles, − / +,
+///| preset swatches with paging, a wavy grain slider and an intensity dial). Changes preview on the frame at once
+///| (`space_theme_preview`) and are committed to the app on release / on each discrete change.
+///|
+///| Motion: dragging is direct manipulation (no easing on the handle or the frame). The panel comes and goes like
+///| every popover (`shell_popover_reveal`: 0.97 and a fade from its trigger, MO_POP_MS in, MO_POP_OUT_MS out, for
+///| every close a person makes from it); a handle being added or removed is 0.9 and a fade over ST_POINT_MS; under
+///| reduced motion they only fade.
+
+import "dmath"
+import "headless"
+import "lg"
+import "motion"
+import "paint"
+import "pixels"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+// Literals with their token (package lets initialize in file order).
+let ST_PANEL_W : Double = 320.0 // SP_160 * 2
+let ST_CANVAS : Double = 304.0 // SP_160 + SP_128 + SP_16
+let ST_HANDLE_HIT : Double = 32.0 // SP_32
+let ST_HANDLE : Double = 24.0 // SP_24
+let ST_DIAL : Double = 64.0 // SP_64
+let ST_WAVE_W : Double = 224.0 // ST_CANVAS - ST_DIAL - SP_16
+let ST_THUMB_W : Double = 20.0 // SP_20
+let ST_ROW_H : Double = 48.0 // SP_48
+let ST_GRAIN_TILE : Double = 256.0 // SP_128 * 2
+let ST_PER_PAGE : Int = 7
+let ST_DIAL_SWEEP : Double = 5.235987755982988 // 300 degrees
+let ST_DIAL_TICKS : Int = 25
+let ST_POINT_MS : Double = 150.0
+let ST_KEY_COMMIT_MS : Double = 250.0
+let ST_KEY_STEP : Double = 0.02
+let ST_GRAIN_KEY : String = "fv-space-theme-grain"
+///| Strongest the grain layer is drawn (grain 1.0): a texture under the inks, never a pattern over them.
+let ST_GRAIN_MAX_ALPHA : Double = 0.5
+let ST_RING : Double = 3.0 // SP_6 / 2: the handle's white ring, the wave's stroke, a dial tick
+let ST_HAIR : Double = 1.0 // lg::hairline_w at 1x: rims of the dial and swatches
+let ST_DOT : Double = 1.5 // ST_RING / 2: a dial tick's half
+let ST_EST_H : Double = 500.0 // name row + canvas + presets + grain row + padding, before it is measured
+
+// ============================================================================
+// Live preview (what the frame paints while the editor changes a theme)
+// ============================================================================
+
+fn st_preview_same(a : Option[(String, proto::SpaceTheme)], b : Option[(String, proto::SpaceTheme)]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some((sa, ta)), Some((sb, tb))) => sa == sb && ta.same(tb)
+    _ => false
+  }
+}
+
+///| The theme being edited (Space id, theme) before the app has it back; the frame paints it for that Space.
+pub let space_theme_preview : signals::Signal[Option[(String, proto::SpaceTheme)]] = signals::signal_by(
+  None,
+  same=st_preview_same,
+)
+
+fn st_draft_same(a : Option[proto::SpaceTheme], b : Option[proto::SpaceTheme]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(ta), Some(tb)) => ta.same(tb)
+    _ => false
+  }
+}
+
+///| The theme of a Space being created (Create a Space in the sidebar): the frame paints it for the active Space
+///| while the Space is being made and until it arrives (`sidebar_modes.pion`). Below a live edit in the theme editor.
+pub let space_theme_draft : signals::Signal[Option[proto::SpaceTheme]] = signals::signal_by(None, same=st_draft_same)
+
+fn st_theme_of_item(it : ShellSpaceItem) -> proto::SpaceTheme {
+  if it.theme.is_unset() {
+    let (x, y) = proto::space_theme_position_of(it.accent_rgba)
+    proto::SpaceTheme::{ ..it.theme, points: [proto::SpaceThemePoint::{ x, y, rgba: it.accent_rgba }] }
+  } else {
+    it.theme
+  }
+}
+
+///| The active Space's theme as drawn now: the preview while it is being edited, else its own (an accent-only
+///| Space: one point of its accent).
+pub fn shell_space_theme(model : ShellModel) -> proto::SpaceTheme {
+  let sid = model.active_space_id()
+  match space_theme_preview.get() {
+    Some((psid, t)) if psid == sid && !t.is_unset() => return t
+    _ => ()
+  }
+  match space_theme_draft.get() {
+    Some(t) if !t.is_unset() => return t
+    _ => ()
+  }
+  let list = model.spaces()
+  let mut i = 0
+  while i < list.length() {
+    if list[i].id == sid {
+      return st_theme_of_item(list[i])
+    }
+    i += 1
+  }
+  st_theme_of_item(ShellSpaceItem::{ id: "", name: "", accent_rgba: 0x007AFFFFL, theme: proto::space_theme_unset() })
+}
+
+///| Whether a theme is being edited live (a drag, arrow keys, a slider): a frame color change then is direct
+///| manipulation and must not be eased (a Space-switch tint crossfade should snap while this holds).
+pub fn shell_space_theme_editing() -> Bool {
+  space_theme_preview.get().is_some()
+}
+
+///| Dark or light as the active Space says: its mode when forced, else the app's (`base`).
+pub fn shell_space_dark(model : ShellModel, base : () -> Bool) -> Bool {
+  match shell_space_theme(model).mode {
+    proto::SpaceThemeMode::Light => false
+    proto::SpaceThemeMode::Dark => true
+    proto::SpaceThemeMode::Auto => base()
+  }
+}
+
+///| `model` whose `dark` follows the active Space's appearance (auto: the app's).
+pub fn shell_model_with_space_mode(model : ShellModel) -> ShellModel {
+  let base = model.dark
+  ShellModel::{ ..model, dark: fn() -> Bool { shell_space_dark(model, base) } }
+}
+
+// ============================================================================
+// Frame colors
+// ============================================================================
+
+fn st_paper(dark : Bool) -> Int64 {
+  if dark { 0x1A1B1EFFL } else { 0xEDEDEFFFL }
+}
+
+///| How much of a theme color the frame takes at full intensity (a quarter of it is the old accent tint).
+fn st_mix_full(dark : Bool) -> Double {
+  if dark { 0.40 } else { 0.44 }
+}
+
+///| Primary ink on the frame (`lg::surface().ink` of that appearance).
+fn st_frame_ink(dark : Bool) -> Int64 {
+  if dark { 0xF5F5F7FFL } else { 0x1C1C1EFFL }
+}
+
+///| The frame color for one theme color: the paper / graphite with `intensity` of the theme color mixed in, held
+///| back until the frame inks keep 4.5:1 (the sidebar's primary and secondary inks).
+pub fn shell_theme_tint(rgba : Int64, dark : Bool, intensity : Double) -> Int64 {
+  let paper = st_paper(dark)
+  let i = if intensity < 0.0 { 0.0 } else if intensity > 1.0 { 1.0 } else { intensity }
+  let mut t = i * st_mix_full(dark)
+  let mut c = shell_mix(paper, rgba, t)
+  while t > 0.0 &&
+  (ui::contrast_ratio(shell_frame_ink_secondary(dark), c) < 4.5 || ui::contrast_ratio(st_frame_ink(dark), c) < 4.5) {
+    t = t - 0.01
+    c = shell_mix(paper, rgba, if t > 0.0 { t } else { 0.0 })
+  }
+  c
+}
+
+///| The frame's color stops for the active Space, in point order: point 0 is the dominant color (the whole frame's
+///| ground and the Space's accent), the last comes in from the right, a third rises from the foot.
+pub fn shell_space_frame_stops(model : ShellModel) -> Array[Int64] {
+  let t = shell_space_theme(model)
+  let dark = model.dark()
+  let out : Array[Int64] = []
+  for p in t.points {
+    out.push(shell_theme_tint(p.rgba, dark, t.intensity))
+  }
+  if out.length() == 0 {
+    out.push(shell_theme_tint(0x007AFFFFL, dark, proto::SPACE_THEME_DEFAULT_INTENSITY))
+  }
+  out
+}
+
+///| `s` as `n` stops drawn the same: copies of the ground (point 0) go in before the last stop, so a layer that a
+///| shorter theme lacks starts out painting the ground (nothing to see) as a longer theme eases in.
+fn st_pad_stops(s : Array[Int64], n : Int) -> Array[Int64] {
+  if s.length() >= n || s.length() == 0 {
+    return s
+  }
+  let out : Array[Int64] = [s[0]]
+  let mut k = 0
+  while k < n - s.length() {
+    out.push(s[0])
+    k += 1
+  }
+  let mut i = 1
+  while i < s.length() {
+    out.push(s[i])
+    i += 1
+  }
+  out
+}
+
+fn st_mix_stops(a : Array[Int64], b : Array[Int64], t : Double) -> Array[Int64] {
+  let n = if a.length() > b.length() { a.length() } else { b.length() }
+  let pa = st_pad_stops(a, n)
+  let pb = st_pad_stops(b, n)
+  let out : Array[Int64] = []
+  let mut i = 0
+  while i < n {
+    out.push(shell_mix(pa[i], pb[i], t))
+    i += 1
+  }
+  out
+}
+
+fn st_stops_key(s : Array[Int64]) -> String {
+  let parts : Array[String] = []
+  for c in s {
+    parts.push(c.to_string())
+  }
+  parts.join(",")
+}
+
+///| The frame's color stops as drawn now (`root`'s ground and `build_space_theme_ground`): they ease from what is
+///| shown to the active Space's whenever those change. Over MO_DIALOG_MS on the strong ease-out when the change is a
+///| new Space's theme coming or going (`space_theme_draft`: Create a Space opening, cancelled, a Space made), at once
+///| while the theme editor edits live (direct manipulation), else (a Space switch, the appearance) over MO_KEY_MS on
+///| `shell_ease`. At once until `built`.
+pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : () -> Bool) -> () -> Array[Int64] {
+  let start = signals::untracked(fn() { shell_space_frame_stops(model) })
+  let from : signals::Ref[Array[Int64]] = signals::ref_new(start)
+  let to : signals::Ref[Array[Int64]] = signals::ref_new(start)
+  let way = motion::NodeWay::new(1.0)
+  let last_draft : signals::Ref[Option[proto::SpaceTheme]] = signals::ref_new(signals::untracked(fn() { space_theme_draft.get() }))
+  root.reacts(fn() { st_stops_key(shell_space_frame_stops(model)) }, fn(_k : String) -> Unit {
+    let now = signals::untracked(fn() { shell_space_frame_stops(model) })
+    let d = signals::untracked(fn() { space_theme_draft.get() })
+    let draft_moved = !st_draft_same(d, last_draft.v) && (d.is_none() || last_draft.v.is_none())
+    last_draft.v = d
+    if !built() || signals::untracked(shell_space_theme_editing) {
+      from.v = now
+      to.v = now
+      way.put(1.0)
+      return
+    }
+    let p = way.shown(root)
+    from.v = if p >= 1.0 { to.v } else { st_mix_stops(from.v, to.v, p) }
+    to.v = now
+    way.put(0.0)
+    if draft_moved {
+      shell_go(way, root, 1.0, MO_DIALOG_MS)
+    } else {
+      shell_go(way, root, 1.0, MO_KEY_MS, ease=shell_ease())
+    }
+  }, at_start=false)
+  fn() -> Array[Int64] {
+    let p = way.shown(root)
+    if p >= 1.0 { shell_space_frame_stops(model) } else { st_mix_stops(from.v, to.v, p) }
+  }
+}
+
+///| The frame's base color (point 0's stop): what `shell_frame_color` paints.
+pub fn shell_space_frame_base(model : ShellModel) -> Int64 {
+  shell_space_frame_stops(model)[0]
+}
+
+// ============================================================================
+// Frame ground: gradient layers and grain
+// ============================================================================
+
+let st_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
+let st_grain_hook : signals::Ref[Int] = signals::ref_new(-1)
+
+///| The grain tile's PNG, made once: sparse speckles, dark and light, at low opacity.
+fn st_grain_bytes() -> Bytes {
+  match st_grain_png.v {
+    Some(b) => b
+    None => {
+      // One device pixel per speckle at 2x (512 px over a 256pt tile), xorshift noise (no lattice pattern), faint
+      // enough that at full grain (ST_GRAIN_MAX_ALPHA) hairlines and secondary ink still read through it.
+      let n = 512
+      let rgba = FixedArray::make(n * n * 4, 0 as Byte)
+      let mut x = 0x2F6B3A1DL
+      let mut i = 0
+      while i < n * n {
+        x = x ^ ((x << 13) & 0xFFFFFFFFL)
+        x = x ^ (x >> 17)
+        x = x ^ ((x << 5) & 0xFFFFFFFFL)
+        let r = x & 0xFFL
+        let a = (x >> 8) & 0xFFL
+        if r < 110L {
+          let v = if r < 40L { 255 } else { 0 }
+          rgba[i * 4] = v.to_byte()
+          rgba[i * 4 + 1] = v.to_byte()
+          rgba[i * 4 + 2] = v.to_byte()
+          rgba[i * 4 + 3] = (16L + a * 28L / 255L).to_int().to_byte()
+        }
+        i += 1
+      }
+      let png = pixels::png(n, n, rgba)
+      st_grain_png.v = Some(png)
+      png
+    }
+  }
+}
+
+fn st_grain_register() -> Unit {
+  if ui::image_bytes_for(ST_GRAIN_KEY).is_none() {
+    ui::add_image(ST_GRAIN_KEY, st_grain_bytes())
+  }
+}
+
+///| Makes the grain tile ahead of its first use (the editor calls it as it opens, so the first grain move does not
+///| wait on it).
+pub fn shell_grain_prepare() -> Unit {
+  let _ = st_grain_bytes()
+}
+
+///| The grain tile's image key. Registered now, and again before any frame that finds it gone (a host may reset
+///| its pictures, as the offscreen renderer does after building the tree): one map lookup a frame, only while the
+///| grain layer is mounted (`st_grain_release` as it goes).
+fn st_grain_image() -> String {
+  st_grain_register()
+  // Registered anew on each mount (a host or test that cleared its hooks leaves a stale id: removing it is a no-op).
+  st_grain_release()
+  st_grain_hook.v = ui::on_before_frame(st_grain_register)
+  ST_GRAIN_KEY
+}
+
+fn st_grain_release() -> Unit {
+  if st_grain_hook.v >= 0 {
+    ui::remove_before_frame(st_grain_hook.v)
+    st_grain_hook.v = -1
+  }
+}
+
+///| How strong the grain layer is drawn for a grain setting (0..1): at most ST_GRAIN_MAX_ALPHA.
+pub fn shell_grain_alpha(grain : Double) -> Double {
+  let g = if grain <= 0.0 { 0.0 } else if grain >= 1.0 { 1.0 } else { grain }
+  g * ST_GRAIN_MAX_ALPHA
+}
+
+///| Mounts the theme's gradient and grain under everything else on the frame root (call it right after the root's
+///| ground, before any other child): solid layers faded across the window paint the extra stops, and the grain is a
+///| wrap of noise tiles. Both are placed once per window size; colors and strengths only repaint.
+pub fn build_space_theme_ground(root : view::View, model : ShellModel, stops_by? : () -> Array[Int64]) -> Unit {
+  let stops = match stops_by {
+    Some(f) => f
+    None => fn() -> Array[Int64] { shell_space_frame_stops(model) }
+  }
+  let size = fn() -> (Double, Double) {
+    let _ = root.laid_size_told()
+    root.laid_size()
+  }
+  let _ = root.box(fn(layer : view::View) -> Unit {
+    let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true))
+    // Two or more stops: the last one comes in from the right.
+    layer.show(fn() { stops().length() >= 2 }, fn(g : view::View) -> Unit {
+      let _ = g
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .fades(view::Live::By(fn() { (size().0, SP_0, SP_0, SP_0) }))
+      let _ = g.box(fn(solid : view::View) -> Unit {
+        let _ = solid
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() {
+          let s = stops()
+          s[s.length() - 1]
+        }))
+      })
+    })
+    // Three stops: the middle one rises from the foot.
+    layer.show(fn() { stops().length() >= 3 }, fn(g : view::View) -> Unit {
+      let _ = g
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .fades(view::Live::By(fn() { (SP_0, size().1, SP_0, SP_0) }))
+      let _ = g.box(fn(solid : view::View) -> Unit {
+        let _ = solid
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() {
+          let s = stops()
+          if s.length() >= 3 { s[1] } else { s[0] }
+        }))
+      })
+    })
+    // Grain: tiles of one noise picture; the slider moves only the layer's opacity. A Space switch eases it with
+    // the frame tint (MO_KEY_MS on `shell_ease`), so the grain never jumps while the colors fade; a live edit in
+    // the theme editor moves it at once.
+    let grain_a = shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=shell_space_theme_editing)
+    layer.show(fn() { grain_a() > 0.0 }, fn(gr : view::View) -> Unit {
+      let key = st_grain_image()
+      let _ = gr.on_leaving(st_grain_release)
+      let _ = gr
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .row(view::Live::Is(true))
+      .wrap_on()
+      .alpha(view::Live::By(grain_a))
+      let tiles = fn() -> Int {
+        let (w, h) = size()
+        let cols = (w / ST_GRAIN_TILE).ceil().to_int() + 1
+        let rows = (h / ST_GRAIN_TILE).ceil().to_int() + 1
+        let n = cols * rows
+        if n < 1 { 1 } else { n }
+      }
+      gr.each(
+        fn() -> Array[Int] {
+          let out : Array[Int] = []
+          let n = tiles()
+          let mut i = 0
+          while i < n {
+            out.push(i)
+            i += 1
+          }
+          out
+        },
+        fn(k : Int) -> String { k.to_string() },
+        fn(tile : view::View, _k : signals::Signal[Int]) -> Unit {
+          let _ = tile
+          .width(view::Live::Is(Some(ST_GRAIN_TILE)))
+          .height(view::Live::Is(Some(ST_GRAIN_TILE)))
+          .shrink(view::Live::Is(0.0))
+          .points(view::Live::Is(false))
+          .image(view::Live::Is(Some((key, "", 0))))
+        },
+      )
+    })
+  })
+}

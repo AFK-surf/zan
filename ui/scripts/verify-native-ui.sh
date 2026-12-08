@@ -4,9 +4,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PIONC="${PIONC:-pionc}"
 
-# 1. Verify zero Glass::liquid anywhere in Zan native UI packages (macOS/Windows Apple Two-Layer rule).
-if grep -rn "Glass::liquid" "$ROOT/ui/packages"; then
-  echo "ERROR: Glass::liquid found in ui/packages (forbidden on sidebar/content surfaces)" >&2
+# 1. Verify zero Glass::liquid, zero liquid_toggle_node, and zero unauthorized `<lg::TextField>`/`<lg::Button>`
+#    across BOTH `ui/packages/zan_shell` and vendored `ui/packages/shell_ui`
+#    (material rule: sidebar has 0 glass; floating overlays use single-layer outer glass shells with flat interior controls).
+if grep -rn --include='*.pion' "Glass::liquid\|liquid_toggle_node" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui"; then
+  echo "ERROR: Glass::liquid or liquid_toggle_node found in ui/packages/{zan_shell,shell_ui} (forbidden nested/sidebar glass)" >&2
+  exit 1
+fi
+if grep -rn --include='*.pion' "<lg::TextField\|<lg::Button" "$ROOT/ui/packages/zan_shell" "$ROOT/ui/packages/shell_ui"; then
+  echo "ERROR: unauthorized <lg::TextField>/<lg::Button> found in ui/packages/{zan_shell,shell_ui} (use flat controls)" >&2
   exit 1
 fi
 

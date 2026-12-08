@@ -1,0 +1,18 @@
+[package]
+name = "shell_ui"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+proto = { path = "../proto" }
+hostapi = { path = "../../deps/invar/packages/hostapi" }
+ui = { path = "../../deps/invar/packages/ui" }
+view = { path = "../../deps/invar/packages/view" }
+signals = { path = "../../deps/invar/packages/signals" }
+headless = { path = "../../deps/invar/packages/headless" }
+lg = { path = "../../deps/invar/packages/lg" }
+icons = { path = "../../deps/invar/packages/icons" }
+motion = { path = "../../deps/invar/packages/motion" }
+dmath = { path = "../../deps/invar/packages/dmath" }
+paint = { path = "../../deps/invar/packages/paint" }
+pixels = { path = "../../deps/invar/packages/pixels" }

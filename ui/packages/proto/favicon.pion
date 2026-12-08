@@ -1,0 +1,104 @@
+///| Site icon (favicon) host key and content hash helpers (MIT, adapted from Farview proto).
+
+pub let FAVICON_MISS_HASH : String = "-"
+
+fn fav_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let n = b.length()
+  let out = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int() & 0xFF
+    out[i] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[i] }
+    i = i + 1
+  }
+  out.to_string()
+}
+
+fn fav_find(s : String, pat : String) -> Int {
+  let n = s.length()
+  let m = pat.length()
+  let mut i = 0
+  while i + m <= n {
+    if s.slice(i, i + m) == pat {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn fav_rfind(s : String, pat : String) -> Int {
+  let m = pat.length()
+  let mut i = s.length() - m
+  while i >= 0 {
+    if s.slice(i, i + m) == pat {
+      return i
+    }
+    i = i - 1
+  }
+  -1
+}
+
+///| Normalized host key for a site's icon (host lowercased without port, user@, trailing dot, or leading `www.`).
+pub fn favicon_host_key(s : String) -> String {
+  let mut h = s.trim()
+  let sch = fav_find(h, "://")
+  if sch >= 0 {
+    h = h.slice(sch + 3, h.length())
+  }
+  let mut end = h.length()
+  let mut i = 0
+  while i < h.length() {
+    let c = h.code_unit_at(i).to_int()
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+    i = i + 1
+  }
+  h = h.slice(0, end)
+  let at = fav_rfind(h, "@")
+  if at >= 0 {
+    h = h.slice(at + 1, h.length())
+  }
+  if h.starts_with("[") {
+    let close = fav_find(h, "]")
+    if close >= 0 {
+      h = h.slice(0, close + 1)
+    }
+  } else {
+    let colon = fav_find(h, ":")
+    if colon >= 0 {
+      h = h.slice(0, colon)
+    }
+  }
+  while h.ends_with(".") {
+    h = h.slice(0, h.length() - 1)
+  }
+  h = fav_lower(h)
+  if h.starts_with("www.") && h.length() > 4 {
+    h = h.slice(4, h.length())
+  }
+  h
+}
+
+///| Content hash of an icon's bytes (FNV-1a 64, 16 hex digits).
+pub fn favicon_hash(b : Bytes) -> String {
+  let mut h : Int64 = 0xCBF29CE484222325L
+  let mut i = 0
+  while i < b.length() {
+    h = h ^ (b[i].to_int() & 0xFF).to_int64()
+    h = h * 0x100000001B3L
+    i = i + 1
+  }
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut k = 60
+  while k >= 0 {
+    let d = ((h >> k) & 0xFL).to_int()
+    sb.write_string(digits.slice(d, d + 1))
+    k = k - 4
+  }
+  sb.to_string()
+}

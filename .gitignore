@@ -14,3 +14,7 @@ node_modules/
 *.log
 .env
 .env.*
+ui/deps/
+ui/out/
+installer/deps/
+pion.lock
