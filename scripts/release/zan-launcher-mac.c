@@ -302,7 +302,8 @@ int main(int argc, char** argv) {
   char verify_ver[128];
   verify_ver[0] = '\0';
 
-  bool inject_shell = !has_flag(argc, argv, "--zan-shell-dir");
+  bool inject_shell =
+      !has_flag(argc, argv, "--zan-shell-dir") && file_exists(bundled_shell);
   if (inject_shell && has_updater) {
     char prepared[PATH_MAX];
     if (run_prepare_shell(updater_bin, user_data_dir, bundled_shell, version_file,

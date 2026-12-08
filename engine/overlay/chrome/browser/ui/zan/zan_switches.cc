@@ -2,10 +2,17 @@
 
 #include "base/base_paths.h"
 #include "base/command_line.h"
+#include "base/debug/alias.h"
 #include "base/path_service.h"
 #include "build/build_config.h"
 
 namespace zan {
+
+// Exported binary capability marker verified by release packagers and E2E
+// drivers so Stage 3C+ native GPU bundles refuse to package onto pre-3C or
+// plain upstream Chromium binaries. External linkage + base::debug::Alias
+// ensures the marker survives -O2/-Os, ThinLTO, -Wl,-dead_strip, and /OPT:REF.
+const char kZanDefaultNativeGpuMarker[] = "ZAN_DEFAULT_NATIVE_GPU_V1";
 
 bool IsShellEnabled() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
@@ -13,8 +20,8 @@ bool IsShellEnabled() {
 }
 
 bool IsInvarUiEnabled() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  return IsShellEnabled() && cmd->HasSwitch(kZanInvarUiSwitch);
+  base::debug::Alias(kZanDefaultNativeGpuMarker);
+  return IsShellEnabled();
 }
 
 bool IsTopToolbarHiddenByDefault() {

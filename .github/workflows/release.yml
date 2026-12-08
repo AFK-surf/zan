@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (semver, e.g. 0.3.0; defaults to shell/package.json version)"
+        description: "Release version (semver, e.g. 0.3.4; defaults to engine-manifest.json appVersion)"
         type: string
         default: ""
       publish_release:
@@ -27,8 +27,8 @@ env:
   NSIS_SHA256: c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1
 
 jobs:
-  test-shell:
-    name: Test & Build Shell
+  resolve-version:
+    name: Resolve Release Version & Patch Budget
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -39,8 +39,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
-          cache-dependency-path: shell/package-lock.json
 
       - name: Resolve & validate version
         id: ver
@@ -59,7 +57,7 @@ jobs:
           elif [[ -n "${INPUT_VERSION}" ]]; then
             RAW="${INPUT_VERSION}"
           else
-            RAW="$(node -p "require('./shell/package.json').version")"
+            RAW="$(node -p "require('./engine-manifest.json').appVersion || '0.3.3'")"
           fi
           VER="${RAW#v}"
           if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -69,19 +67,9 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Test & build shell
-        working-directory: shell
+      - name: Run release script & patch unit tests
         run: |
-          npm ci
-          npm test
-          npm run build
-
-      - name: Upload built shell/public
-        uses: actions/upload-artifact@v4
-        with:
-          name: zan-shell-public
-          path: shell/public
-          retention-days: 7
+          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/packaging.test.mjs
 
   test-updater:
     name: Test Go Updater & R2 Proxy
@@ -110,13 +98,12 @@ jobs:
         run: node --test site/test/r2-proxy.test.mjs
 
   macos-arm64:
-    name: macOS arm64 (DMG + AFK Signing)
-    needs: [test-shell, test-updater]
-    # Uses GitHub-hosted macos-15 with AFK Developer ID keychain secrets (same setup as AFK-surf/farview).
+    name: macOS arm64 (Native GPU UI + DMG + AFK Signing)
+    needs: [resolve-version, test-updater]
     runs-on: macos-15
     timeout-minutes: 25
     env:
-      ZAN_VERSION: ${{ needs.test-shell.outputs.version }}
+      ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
       REQUIRE_AFK_SIGNING: ${{ (github.event_name == 'push' || inputs.use_afk_signing != false) && '1' || '0' }}
     steps:
@@ -131,11 +118,55 @@ jobs:
           go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
-      - name: Download built shell/public
-        uses: actions/download-artifact@v4
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Pion toolchain cache (macOS arm64)
+        id: pion-cache
+        uses: actions/cache@v4
         with:
-          name: zan-shell-public
-          path: shell/public
+          path: |
+            .pion/out/pionc2
+            .pion/out/qbe
+            .pion/out/libpionrt.a
+          key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Bootstrap Pion toolchain (Stage 0 -> Stage 2)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/AFK-surf/pion.git .pion
+          git -C .pion checkout "${{ steps.deps.outputs.pion_rev }}"
+          OUT_DIR="$PWD/.pion/out"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$OUT_DIR"
+          export PION_QBE="$OUT_DIR/qbe"
+          export PION_RT_LIB="$OUT_DIR/libpionrt.a"
+          sh .pion/scripts/build-qbe.sh "$PION_QBE"
+          sh .pion/scripts/build-runtime.sh --out-dir "$OUT_DIR" --cli
+          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/pionc-seed.ssa"
+          "$PION_QBE" -t arm64_apple --obj -o "$TMP_DIR/pionc0.o" "$TMP_DIR/pionc-seed.ssa"
+          cc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lpthread -o "$TMP_DIR/pionc0"
+          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$TMP_DIR/pionc0" build -o "$OUT_DIR/pionc1" .pion/compiler/src/core .pion/compiler/src/cli
+          PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$TMP_DIR/pionc1" build -o "$OUT_DIR/pionc2" .pion/compiler/src/core .pion/compiler/src/cli
+          rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
+
+      - name: Fetch pinned Invar and build libzan_invar_shell.dylib
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+        run: |
+          set -euo pipefail
+          chmod +x "$PIONC" "$PION_QBE"
+          bash ui/scripts/fetch-deps.sh
+          bash ui/scripts/verify-native-ui.sh
 
       - name: Import AFK Developer ID signing keychain
         if: env.REQUIRE_AFK_SIGNING == '1'
@@ -163,6 +194,7 @@ jobs:
             node scripts/release/package-mac.mjs \
               --version "${ZAN_VERSION}" \
               --out-dir dist/darwin-arm64 \
+              --invar-lib ui/out/libzan_invar_shell.dylib \
               --skip-build \
               --require-signing \
               --require-notarization \
@@ -172,6 +204,7 @@ jobs:
             node scripts/release/package-mac.mjs \
               --version "${ZAN_VERSION}" \
               --out-dir dist/darwin-arm64 \
+              --invar-lib ui/out/libzan_invar_shell.dylib \
               --skip-build
           fi
 
@@ -189,14 +222,20 @@ jobs:
           retention-days: 14
 
   windows-x64:
-    name: Windows x64 (One-Click Installer + Portable Zip)
-    needs: [test-shell, test-updater]
-    runs-on: windows-latest
-    timeout-minutes: 20
+    name: Windows x64 (Native GPU UI + Installer + Portable Zip)
+    needs: [resolve-version, test-updater]
+    runs-on: windows-2022
+    timeout-minutes: 25
     env:
-      ZAN_VERSION: ${{ needs.test-shell.outputs.version }}
+      ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
     steps:
+      - name: Configure Git LF
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -208,11 +247,113 @@ jobs:
           go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
-      - name: Download built shell/public
-        uses: actions/download-artifact@v4
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore bootstrapped Windows pionc toolchain
+        id: pion-cache
+        uses: actions/cache/restore@v4
         with:
-          name: zan-shell-public
-          path: shell/public
+          path: |
+            .pion/out/pionc_win_s3.exe
+            .pion/out/qbe.exe
+          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Checkout pinned AFK-surf/pion (bootstrap only)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ steps.deps.outputs.pion_rev }}
+          path: .pion
+          persist-credentials: false
+
+      - name: Checkout pinned AFK-surf/pion runtime headers (cached toolchain)
+        if: steps.pion-cache.outputs.cache-hit == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ steps.deps.outputs.pion_rev }}
+          path: .pion-rt
+          sparse-checkout: runtime
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Setup MSYS2 for pion bootstrap
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          cache: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python
+            gzip
+            diffutils
+
+      - name: Bootstrap pinned pionc_win_s3.exe (Windows amd64_win)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -eu
+          OUT_DIR="$PWD/.pion/out"
+          RT_DIR="$PWD/.pion/runtime"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$OUT_DIR"
+          CC=gcc sh .pion/scripts/build-qbe.sh "$OUT_DIR/qbe.exe"
+          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+            -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
+          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+            -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
+          ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/seed.ssa"
+          "$OUT_DIR/qbe.exe" -t amd64_win -o "$TMP_DIR/pionc0.s" "$TMP_DIR/seed.ssa"
+          gcc -Wa,-mbig-obj -c "$TMP_DIR/pionc0.s" -o "$TMP_DIR/pionc0.o"
+          gcc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$TMP_DIR/pionc0.exe"
+          (cd .pion && PION_QBE="$OUT_DIR/qbe.exe" PION_TARGET=amd64_win PION_CACHE_DIR="$TMP_DIR/cas" \
+            "$TMP_DIR/pionc0.exe" build --emit-ssa "$TMP_DIR/s3.ssa" --emit-obj "$TMP_DIR/s3.o" compiler/src/core compiler/src/cli)
+          test -s "$TMP_DIR/s3.o"
+          gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
+          "$OUT_DIR/pionc_win_s3.exe" --version
+
+      - name: Fetch pinned Invar & build zan_invar_shell.dll
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ui/scripts/fetch-deps.sh
+          (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+
+      - name: Compile zan_invar_shell.dll
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "CC=C:\Program Files\LLVM\bin\clang.exe"
+          set "CXX=C:\Program Files\LLVM\bin\clang++.exe"
+          set "PION_WIN_ABI=msvc"
+          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
+          set "PION_QBE=%CD%\.pion\out\qbe.exe"
+          set "PION_RT_LIB="
+          if not exist "%CD%\.pion\runtime\pion_rt.c" (
+            xcopy /E /I /Y "%CD%\.pion-rt\runtime" "%CD%\.pion\runtime" >nul
+            if errorlevel 1 exit /b 1
+          )
+          set "CPATH=%CD%\.pion\runtime"
+          set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
+          mkdir ui\out 2>nul
+          "%PIONC%" test ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan_invar_shell.dll
 
       - name: Cache NSIS ${{ env.NSIS_VER }}
         id: nsis-cache
@@ -242,6 +383,7 @@ jobs:
           node scripts/release/package-win.mjs \
             --version "${ZAN_VERSION}" \
             --out-dir dist/win32-x64 \
+            --invar-lib ui/out/zan_invar_shell.dll \
             --skip-build
 
       - name: Smoke test Windows Setup.exe silent install & uninstall
@@ -254,9 +396,12 @@ jobs:
           Write-Host "Installing $setup silently to $smokeDir ..."
           & cmd /c """$setup"" /S /D=$smokeDir"
           if ($LASTEXITCODE -ne 0) { throw "Setup.exe failed with exit code $LASTEXITCODE" }
-          foreach ($rel in @("app-$($env:ZAN_VERSION)\chrome.exe", "ZanLauncher.exe", "current.json", ".zan-installed", "Uninstall.exe")) {
+          foreach ($rel in @("app-$($env:ZAN_VERSION)\chrome.exe", "app-$($env:ZAN_VERSION)\zan_invar_shell.dll", "ZanLauncher.exe", "current.json", ".zan-installed", "Uninstall.exe")) {
             $full = Join-Path $smokeDir $rel
             if (-not (Test-Path $full)) { throw "Missing expected installed file: $full" }
+          }
+          if (Test-Path (Join-Path $smokeDir "app-$($env:ZAN_VERSION)\zan-shell")) {
+            throw "Unexpected legacy zan-shell directory found in native GPU package"
           }
           Write-Host "Uninstalling silently from $smokeDir ..."
           $uninst = Join-Path $smokeDir "Uninstall.exe"
@@ -277,9 +422,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & R2 Incremental Feed
-    needs: [test-shell, test-updater, macos-arm64, windows-x64]
+    needs: [resolve-version, test-updater, macos-arm64, windows-x64]
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.use_afk_signing == true)
-    # P1-3: R2 write token and Ed25519 signing key are isolated exclusively in this job.
     environment: release
     permissions:
       contents: write
@@ -297,12 +441,6 @@ jobs:
         with:
           go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
-
-      - name: Download built shell/public
-        uses: actions/download-artifact@v4
-        with:
-          name: zan-shell-public
-          path: shell/public
 
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
@@ -326,8 +464,8 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.test-shell.outputs.tag }}
-          VER: ${{ needs.test-shell.outputs.version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VER: ${{ needs.resolve-version.outputs.version }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -359,7 +497,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
-          VER: ${{ needs.test-shell.outputs.version }}
+          VER: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
           if [[ -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" || -z "${ZAN_UPDATE_SIGNING_KEY}" ]]; then
@@ -368,5 +506,4 @@ jobs:
           fi
           node scripts/release/publish-r2-release.mjs \
             --version "${VER}" \
-            --assets-dir release-assets \
-            --shell-dir shell/public
+            --assets-dir release-assets

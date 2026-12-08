@@ -1,0 +1,40 @@
+name: PR Red-Line & Patch Budget Gate
+
+# Unconditional on every PR and push to main (intentionally no path filter)
+# so changes anywhere in the repository (e.g. stray `.tsx`/`.jsx`, `shell/`, or
+# workflow edits) can never bypass zero-React/WebUI and <= 24 patch-budget checks.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-redlines:
+    name: PR Red-Line & Patch Budget Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Enforce zero-React/WebUI red lines & <= 24 patch budget
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PR_BASE_SHA}" ]; then
+            BASE_REF="${PR_BASE_SHA}"
+          elif [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="${PUSH_BEFORE_SHA}"
+          else
+            BASE_REF="HEAD~1"
+          fi
+          bash ui/scripts/check-pr-budget.sh --require-base "${BASE_REF}"

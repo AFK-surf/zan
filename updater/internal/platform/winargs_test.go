@@ -61,4 +61,22 @@ func TestWindowsCommandLine_SingleArgumentVerbatimForwarding(t *testing.T) {
 	if strings.Count(cmdCustom, "--user-data-dir=") != 1 || !strings.Contains(cmdCustom, `D:\My Data`) {
 		t.Fatalf("expected single user-provided --user-data-dir, got:\n%s", cmdCustom)
 	}
+
+	// Native GPU mode (no bundled zan-shell directory): omit --zan-shell-dir while keeping
+	// --user-data-dir and verbatim --single-argument forwarding.
+	cmdNative := BuildWindowsChromeCmdLine(
+		`C:\Zan\app-0.3.4\chrome.exe`,
+		"",
+		`C:\Default\User Data`,
+		`ZanLauncher.exe --single-argument https://example.com/?a=1&b=2`,
+	)
+	if strings.Contains(cmdNative, "--zan-shell-dir") {
+		t.Fatalf("native GPU launch must omit --zan-shell-dir, got:\n%s", cmdNative)
+	}
+	if !strings.Contains(cmdNative, `"--user-data-dir=C:\Default\User Data"`) {
+		t.Fatalf("native GPU launch missing --user-data-dir:\n%s", cmdNative)
+	}
+	if !strings.HasSuffix(cmdNative, " --single-argument https://example.com/?a=1&b=2") {
+		t.Fatalf("native GPU launch mutated --single-argument tail:\n%s", cmdNative)
+	}
 }
