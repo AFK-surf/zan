@@ -70,6 +70,7 @@ pub fn build_installer_view(
       return
     }
     launching.set(false)
+    launch_failed.set(false)
     phase.set(InstallPhase::Installing)
     progress.set(0.05)
     stage.set("Preparing installation")

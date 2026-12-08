@@ -44,5 +44,6 @@ pub fn main(world : World) -> Int {
     cancel_active_engine()
     worker.close()
   })
+  reset_pending_launch()
   0
 }

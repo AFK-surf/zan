@@ -223,3 +223,30 @@ test "native pipe_bridge handles missing engine and real subprocess strict termi
   debug_assert(!got_done_on_true, "must not emit Completed without DONE")
   debug_assert(err_on_true != "", "must explain missing completion")
 }
+
+test "U09 handle_cmd_native LaunchZan fails cleanly on missing install dir and formats every status" {
+  // 1. Production handle_cmd_native LaunchZan MUST emit LaunchFailed on missing dir
+  let mut got_ok = false
+  let mut got_err = ""
+  handle_cmd_native(
+    "",
+    InstallerCmd::LaunchZan("/nonexistent/zan-install-dir"),
+    fn(ev : InstallerEv) -> Unit {
+      match ev {
+        InstallerEv::LaunchSucceeded => got_ok = true
+        InstallerEv::LaunchFailed(msg) => got_err = msg
+        _ => ()
+      }
+    },
+  )
+  debug_assert(!got_ok, "missing ZanLauncher must NEVER emit LaunchSucceeded")
+  debug_assert(got_err.contains("ZanLauncher.exe"), "missing ZanLauncher must emit spawn error message")
+
+  // 2. Diagnostic messages cover all distinct status codes unconditionally
+  debug_assert(format_launch_error("C:\\Zan", 127).contains("127"), "127 message mentions code")
+  debug_assert(format_launch_error("C:\\Zan", 126).contains("126"), "126 message mentions code")
+  debug_assert(format_launch_error("C:\\Zan", -1).contains("ZanLauncher.exe"), "-1 message mentions launcher")
+  debug_assert(format_launch_error("C:\\Zan", -2).contains("Timed out"), "-2 message mentions timeout")
+  debug_assert(format_launch_error("C:\\Zan", -4).contains("unexpectedly"), "-4 message mentions unexpected exit")
+  debug_assert(format_launch_error("C:\\Zan", 5).contains("5"), "generic error mentions status")
+}
