@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,11 @@ import { fileURLToPath } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const applyPatchesPath = path.join(scriptDir, "apply-patches.mjs");
+const applyPatchesSrc = fs.readFileSync(applyPatchesPath, "utf8");
+const applyPatchesScriptHash = crypto.createHash("sha256").update(applyPatchesSrc, "utf8").digest("hex");
+const APPLY_PATCH_MARKERS = Object.fromEntries(
+  [...applyPatchesSrc.matchAll(/patchFile\(\s*"([^"]+)",\s*(?:'([^']+)'|"([^"]+)")/g)].map((m) => [m[1], m[2] ?? m[3]]),
+);
 
 const ALREADY_PATCHED_STUBS = {
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
@@ -251,11 +257,21 @@ ${M159_WIN_FRAME_COMMON}`;
 function createFixtureTree(overrides) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-patches-test-"));
   const files = { ...ALREADY_PATCHED_STUBS, ...overrides };
+  const stubState = {};
   for (const [rel, content] of Object.entries(files)) {
     const full = path.join(dir, rel);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, content, "utf8");
+    const marker = APPLY_PATCH_MARKERS[rel];
+    if (marker && content.includes(marker)) {
+      stubState[rel] = {
+        marker,
+        scriptHash: applyPatchesScriptHash,
+        fileHash: crypto.createHash("sha256").update(content, "utf8").digest("hex"),
+      };
+    }
   }
+  fs.writeFileSync(path.join(dir, ".zan-patch-state.json"), JSON.stringify(stubState, null, 2) + "\n", "utf8");
   return dir;
 }
 
@@ -998,3 +1014,102 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("R01 warm-tree integrity: apply-patches.mjs fails loudly on same-marker body or transform drift", () => {
+  const dir = createFixtureTree({
+    "chrome/browser/ui/views/frame/BUILD.gn": M159_FRAME_BUILD_GN,
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": M159_MULTI_CONTENTS_VIEW_CC,
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V1,
+    "chrome/app/chrome_main_delegate.cc": M159_CHROME_MAIN_DELEGATE_CC,
+    "chrome/app/chrome_exe_main_mac.c": M159_CHROME_EXE_MAIN_MAC_C,
+    "components/os_crypt/common/keychain_password_mac.mm": M159_KEYCHAIN_PASSWORD_MAC_MM,
+  });
+  try {
+    const out1 = runApply(dir);
+    assert.ok(out1.includes("All Zan overlays and hooks applied."));
+
+    // 1. Mutate patched file body while keeping the exact same marker (Astra R01 probe).
+    const target = path.join(dir, "chrome/browser/ui/tabs/tab_strip_prefs.cc");
+    const orig = fs.readFileSync(target, "utf8");
+    fs.writeFileSync(
+      target,
+      "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, false);  // ZAN_DEFAULT_VERTICAL_TABS\n",
+      "utf8",
+    );
+    assert.throws(
+      () => runApply(dir),
+      /chrome\/browser\/ui\/tabs\/tab_strip_prefs\.cc: Warm-tree patch content drift/,
+      "apply-patches.mjs must fail loudly instead of silently reporting already patched on same-marker content drift",
+    );
+
+    // 2. Restore original file and simulate apply-patches.mjs script drift under the same marker.
+    fs.writeFileSync(target, orig, "utf8");
+    const statePath = path.join(dir, ".zan-patch-state.json");
+    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    st["chrome/browser/ui/tabs/tab_strip_prefs.cc"].scriptHash = "0".repeat(64);
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2), "utf8");
+    assert.throws(
+      () => runApply(dir),
+      /chrome\/browser\/ui\/tabs\/tab_strip_prefs\.cc: Warm-tree patch script drift/,
+      "apply-patches.mjs must fail loudly when apply-patches.mjs changed under a reused marker",
+    );
+
+    // 3. R3/R4 single-shot preflight: missing 3 trusted digests lists ALL 3 files in ONE
+    //    `git checkout -- ...` command without modifying ANY file (including overlay or retired files).
+    const overlayProbe = path.join(dir, "chrome/browser/ui/zan/zan_hooks.h");
+    const retiredProbe = path.join(dir, "chrome/browser/ui/zan/zan_shell_ui.h");
+    const sentinel = "previous snapshot bytes\n";
+    fs.writeFileSync(overlayProbe, sentinel, "utf8");
+    fs.writeFileSync(retiredProbe, sentinel, "utf8");
+    delete st["chrome/browser/ui/tabs/tab_strip_prefs.cc"];
+    delete st["chrome/browser/ui/startup/BUILD.gn"];
+    delete st["chrome/browser/ui/startup/infobar_utils.cc"];
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2), "utf8");
+    let preflightErr = null;
+    try {
+      runApply(dir);
+    } catch (err) {
+      preflightErr = String(err.stderr || err.message);
+    }
+    assert.ok(preflightErr, "expected preflight error for 3 missing trusted digests");
+    assert.match(preflightErr, /preflight failed for 3 file\(s\) \(no files modified\)/);
+    assert.match(
+      preflightErr,
+      /git checkout -- chrome\/browser\/ui\/tabs\/tab_strip_prefs\.cc chrome\/browser\/ui\/startup\/BUILD\.gn chrome\/browser\/ui\/startup\/infobar_utils\.cc/,
+    );
+    assert.equal(fs.readFileSync(overlayProbe, "utf8"), sentinel, "preflight failure must not overwrite overlay files");
+    assert.equal(fs.existsSync(retiredProbe), true, "preflight failure must not delete retired WebUI files");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const stateCase of ["legacy", "truncated"]) {
+  test("R2 migration verifies previous warm bytes: " + stateCase, () => {
+    const dir = createFixtureTree({
+      "chrome/browser/ui/views/frame/BUILD.gn": M159_FRAME_BUILD_GN,
+      "chrome/browser/ui/views/frame/multi_contents_view.cc": M159_MULTI_CONTENTS_VIEW_CC,
+      "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V1,
+      "chrome/app/chrome_main_delegate.cc": M159_CHROME_MAIN_DELEGATE_CC,
+      "chrome/app/chrome_exe_main_mac.c": M159_CHROME_EXE_MAIN_MAC_C,
+      "components/os_crypt/common/keychain_password_mac.mm": M159_KEYCHAIN_PASSWORD_MAC_MM,
+    });
+    try {
+      const rel = "chrome/browser/ui/tabs/tab_strip_prefs.cc";
+      const correct = "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, true);  // ZAN_DEFAULT_VERTICAL_TABS";
+      fs.writeFileSync(path.join(dir, rel), correct.replace("true", "false"));
+      if (stateCase === "legacy") {
+        fs.rmSync(path.join(dir, ".zan-patch-state.json"), { force: true });
+      } else {
+        fs.writeFileSync(path.join(dir, ".zan-patch-state.json"), "{");
+      }
+      assert.throws(
+        () => runApply(dir),
+        /Unverified warm-tree patch state|Corrupt warm-tree patch state/i,
+        "apply-patches.mjs must refuse unverified legacy or truncated warm-tree patch state",
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

@@ -1463,3 +1463,62 @@ test "collapsed Chromium snapshot clears occupied sidebar width (240 -> 0 -> 240
   store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":240}"))
   debug_assert(store.sidebar_width.untracked() == 240, "restored docked width should be 240")
 }
+
+test "B03 command bar: exact and substring system actions are never crowded out by 4 matching tabs" {
+  let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Settings - Account\",\"url\":\"https://a.example/settings\"},{\"id\":2,\"title\":\"Settings - Billing\",\"url\":\"https://b.example/settings\"},{\"id\":3,\"title\":\"Settings - Team\",\"url\":\"https://c.example/settings\"},{\"id\":4,\"title\":\"Settings - API\",\"url\":\"https://d.example/settings\"}]}",
+  ))
+
+  // 1. Exact query "Settings" MUST rank the system `open_settings` action first even with 4 matching tabs.
+  store.command_bar_field.set("Settings")
+  let exact_items = ov_build_command_bar_items(store)
+  let first_id = if exact_items.length() > 0 { exact_items[0].id } else { "<empty>" }
+  debug_assert(exact_items.length() <= 5, "command bar must stay <= 5 items, got \{exact_items.length()}")
+  debug_assert(
+    exact_items.length() > 0 && exact_items[0].id == "open_settings",
+    "exact query 'Settings' must put open_settings at index 0, got \{first_id}",
+  )
+
+  // 2. Partial query "set" MUST still surface `open_settings` alongside matching tabs and search fallback.
+  store.command_bar_field.set("set")
+  let partial_items = ov_build_command_bar_items(store)
+  debug_assert(partial_items.length() <= 5, "partial command bar must stay <= 5 items, got \{partial_items.length()}")
+  let mut found_settings = false
+  for item in partial_items {
+    if item.id == "open_settings" {
+      found_settings = true
+    }
+  }
+  debug_assert(found_settings, "partial query 'set' must still include open_settings despite 4 matching tabs")
+}
+
+test "B03 command bar with matching Space: partial query still surfaces open_settings" {
+  let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"home\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"home\",\"name\":\"Settings Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Settings - Account\",\"url\":\"https://a.example/settings\"},{\"id\":2,\"title\":\"Settings - Billing\",\"url\":\"https://b.example/settings\"},{\"id\":3,\"title\":\"Settings - Team\",\"url\":\"https://c.example/settings\"},{\"id\":4,\"title\":\"Settings - API\",\"url\":\"https://d.example/settings\"}]}",
+  ))
+
+  store.command_bar_field.set("Settings")
+  let exact_items = ov_build_command_bar_items(store)
+  let first_id = if exact_items.length() > 0 { exact_items[0].id } else { "<empty>" }
+  debug_assert(exact_items.length() <= 5, "command bar must stay <= 5 items, got \{exact_items.length()}")
+  debug_assert(
+    exact_items.length() > 0 && exact_items[0].id == "open_settings",
+    "exact query 'Settings' must put open_settings at index 0, got \{first_id}",
+  )
+
+  store.command_bar_field.set("set")
+  let partial_items = ov_build_command_bar_items(store)
+  debug_assert(partial_items.length() <= 5, "partial command bar must stay <= 5 items, got \{partial_items.length()}")
+  let mut found_settings = false
+  for item in partial_items {
+    if item.id == "open_settings" {
+      found_settings = true
+    }
+  }
+  let ids : Array[String] = []
+  for item in partial_items { ids.push(item.id) }
+  let actual = ids.join(",")
+  debug_assert(found_settings, "partial query 'set' must include open_settings despite 4 matching tabs + matching Space; rows=\{actual}")
+}

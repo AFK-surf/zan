@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,23 +106,90 @@ function replaceOnce(src, from, to, label) {
   return src.slice(0, first) + to + src.slice(first + from.length);
 }
 
-function patchFile(relPath, marker, transform) {
-  const fullPath = path.join(chromiumSrc, relPath);
-  const original = fs.readFileSync(fullPath, "utf8");
-  if (original.includes(marker)) {
-    console.log(`already patched: ${relPath}`);
-    return;
+const selfScriptPath = fileURLToPath(import.meta.url);
+const selfScriptHash = crypto
+  .createHash("sha256")
+  .update(fs.readFileSync(selfScriptPath, "utf8"), "utf8")
+  .digest("hex");
+
+const patchStatePath = path.join(chromiumSrc, ".zan-patch-state.json");
+let patchState = {};
+if (fs.existsSync(patchStatePath)) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(patchStatePath, "utf8"));
+  } catch (err) {
+    throw new Error(
+      `Corrupt warm-tree patch state ${patchStatePath}: ${err.message} (revert patched files with git checkout and remove .zan-patch-state.json)`
+    );
   }
-  const updated = transform(original);
-  if (updated === original || !updated.includes(marker)) {
-    throw new Error(`Failed to apply Zan hook to ${relPath}`);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Corrupt warm-tree patch state ${patchStatePath}: expected JSON object`
+    );
   }
-  fs.writeFileSync(fullPath, updated, "utf8");
-  console.log(`patched: ${relPath}`);
+  patchState = parsed;
 }
 
-copyTree(overlayDir, chromiumSrc);
-unpatchLegacyWebUi(chromiumSrc);
+function sha256Text(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+const pendingPatches = [];
+
+function patchFile(relPath, marker, transform) {
+  pendingPatches.push({ relPath, marker, transform });
+}
+
+function runRegisteredPatches() {
+  // Phase 1 (Preflight): verify ALL already-marked files BEFORE mutating any
+  // file on disk so a stale/legacy warm tree surfaces every file to revert in
+  // one deterministic error (1-shot recovery instead of N iterative failures).
+  const stale = [];
+  for (const { relPath, marker } of pendingPatches) {
+    const fullPath = path.join(chromiumSrc, relPath);
+    const original = fs.readFileSync(fullPath, "utf8");
+    if (!original.includes(marker)) {
+      continue;
+    }
+    const fileHash = sha256Text(original);
+    const prev = patchState[relPath];
+    if (!prev || prev.marker !== marker) {
+      stale.push({ relPath, reason: `Unverified warm-tree patch state (marker "${marker}" present without trusted .zan-patch-state.json digest)` });
+    } else if (prev.scriptHash !== selfScriptHash) {
+      stale.push({ relPath, reason: `Warm-tree patch script drift (marker "${marker}" reused after apply-patches.mjs changed)` });
+    } else if (prev.fileHash !== fileHash) {
+      stale.push({ relPath, reason: `Warm-tree patch content drift (marker "${marker}" present, but file contents drifted)` });
+    }
+  }
+  if (stale.length > 0) {
+    const details = stale.map((s) => `  - ${s.relPath}: ${s.reason}`).join("\n");
+    const checkoutCmd = `git checkout -- ${stale.map((s) => s.relPath).join(" ")}`;
+    throw new Error(
+      `Warm-tree patch preflight failed for ${stale.length} file(s) (no files modified):\n${details}\nRevert all listed files together and re-run:\n  ${checkoutCmd}`
+    );
+  }
+
+  // Phase 2 (Apply): preflight passed with 0 stale files; now sync overlay,
+  // clean retired legacy WebUI files, and apply remaining patches.
+  copyTree(overlayDir, chromiumSrc);
+  unpatchLegacyWebUi(chromiumSrc);
+  for (const { relPath, marker, transform } of pendingPatches) {
+    const fullPath = path.join(chromiumSrc, relPath);
+    const original = fs.readFileSync(fullPath, "utf8");
+    if (original.includes(marker)) {
+      console.log(`already patched: ${relPath}`);
+      continue;
+    }
+    const updated = transform(original);
+    if (updated === original || !updated.includes(marker)) {
+      throw new Error(`Failed to apply Zan hook to ${relPath}`);
+    }
+    fs.writeFileSync(fullPath, updated, "utf8");
+    patchState[relPath] = { marker, scriptHash: selfScriptHash, fileHash: sha256Text(updated) };
+    console.log(`patched: ${relPath}`);
+  }
+}
 
 patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_TABS", (src) =>
   replaceOnce(
@@ -2877,4 +2945,6 @@ patchFile(
   }
 );
 
+runRegisteredPatches();
+fs.writeFileSync(patchStatePath, JSON.stringify(patchState, null, 2) + "\n", "utf8");
 console.log("All Zan overlays and hooks applied.");
