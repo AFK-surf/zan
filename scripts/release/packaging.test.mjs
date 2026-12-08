@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -16,6 +17,27 @@ import {
   resolveHostEngineVersion,
 } from "./native-host-check.mjs";
 import { CdpClient } from "../../engine/scripts/e2e-cdp-client.mjs";
+import { ensureMacAxHelper, selectSingleNativeWindow } from "../../engine/scripts/e2e-ax-helper.mjs";
+import {
+  assertDistinctShots,
+  assertExactNewTabTimeline,
+  assertExactNewTabTransition,
+  assertNoResidualProcessTree,
+  assertValidBrowserVersion,
+  assertValidProcessTreeMetrics,
+  assertZeroZanUiSwitches,
+  buildLaunchArgs,
+  collectProcessTree,
+  extractUserDataDirValues,
+  findResidualProcesses,
+  isIgnorableBackgroundHelper,
+  measureProcessTree,
+  observeExactNewTabAction,
+  parseUnixPsSnapshot,
+  parseWinProcessSnapshot,
+  readExpectedEngineVersion,
+  waitForNoResidualProcesses,
+} from "../../engine/scripts/e2e-real-engine.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
@@ -426,4 +448,541 @@ test("R01 SSOT: installer/deps.env pins match ui/deps.env", () => {
   const instPins = parsePins("installer/deps.env");
   assert.ok(uiPins.PION_REV && uiPins.INVAR_REV, "ui/deps.env must define PION_REV and INVAR_REV");
   assert.deepEqual(instPins, uiPins, "installer/deps.env must stay in lockstep with ui/deps.env");
+});
+
+test("R02 anti-cheat: e2e-real-engine enforces post-discovery +1 new-tab attribution, window binding, complete telemetry, late-child residuals without PID-reuse false positives, strict version, and per-run manifest invalidation", async () => {
+  // 1. Exact +1 new-tab timeline: rejects +0, +2, close-1+open-2, AND [a]->[a,b,c]->[a,b] transient +2!
+  const before = [
+    { id: "p1", type: "page", url: "http://127.0.0.1/?page=docs", windowId: 1 },
+    { id: "sw1", type: "service_worker", url: "http://127.0.0.1/sw.js" },
+  ];
+  const afterExact = [
+    ...before,
+    { id: "p2", type: "page", url: "chrome://newtab/", windowId: 1 },
+  ];
+  assert.deepEqual(assertExactNewTabTransition(before, afterExact, { expectedWindowId: 1 }), {
+    before: 1,
+    after: 2,
+    delta: 1,
+    addedTargetId: "p2",
+    windowId: 1,
+  });
+  assert.throws(() => assertExactNewTabTransition(before, before, { expectedWindowId: 1 }), /NO_NEW_TAB/);
+  assert.throws(
+    () =>
+      assertExactNewTabTransition(
+        before,
+        [
+          ...before,
+          { id: "p2", type: "page", url: "chrome://newtab/", windowId: 1 },
+          { id: "p3", type: "page", url: "chrome://newtab/", windowId: 1 },
+        ],
+        { expectedWindowId: 1 },
+      ),
+    /DUPLICATE_NEW_TAB/,
+  );
+  assert.throws(
+    () =>
+      assertExactNewTabTransition(
+        before,
+        [
+          { id: "p2", type: "page", url: "chrome://newtab/", windowId: 1 },
+          { id: "p3", type: "page", url: "chrome://newtab/", windowId: 1 },
+        ],
+        { expectedWindowId: 1 },
+      ),
+    /TAB_LOST_DURING_NEW_TAB/,
+  );
+
+  // Transient +2 then close 1 during settle ([a] -> [a,b,c] -> [a,b]) MUST FAIL!
+  const transientTimeline = [
+    [{ id: "a", type: "page", windowId: 1 }, { id: "b", type: "page", windowId: 1 }, { id: "c", type: "page", windowId: 1 }],
+    [{ id: "a", type: "page", windowId: 1 }, { id: "b", type: "page", windowId: 1 }],
+  ];
+  await assert.rejects(
+    () =>
+      observeExactNewTabAction({
+        beforeTargets: [{ id: "a", type: "page", windowId: 1 }],
+        expectedWindowId: 1,
+        settleMs: 30,
+        pollIntervalMs: 10,
+        trigger: () => {},
+        pollTargets: async () => transientTimeline.shift() || [{ id: "a", type: "page", windowId: 1 }, { id: "b", type: "page", windowId: 1 }],
+      }),
+    /DUPLICATE_NEW_TAB/,
+  );
+  // CDP event-observed transient +2 even if polls only saw +1 MUST FAIL!
+  await assert.rejects(
+    () =>
+      observeExactNewTabAction({
+        beforeTargets: [{ id: "a", type: "page", windowId: 1 }],
+        expectedWindowId: 1,
+        settleMs: 20,
+        pollIntervalMs: 10,
+        subscribeTargetEvents: ({ onCreated, onDestroyed }) => {
+          setTimeout(() => {
+            onCreated({ targetId: "b", type: "page" });
+            onCreated({ targetId: "c", type: "page" });
+            onDestroyed("c");
+          }, 5);
+          return () => {};
+        },
+        trigger: () => {},
+        pollTargets: async () => [
+          { id: "a", type: "page", windowId: 1 },
+          { id: "b", type: "page", windowId: 1 },
+        ],
+      }),
+    /DUPLICATE_NEW_TAB/,
+  );
+
+  // Pre-existing target opened BEFORE discovery completes MUST NOT be attributed to a no-op trigger!
+  await assert.rejects(
+    () =>
+      observeExactNewTabAction({
+        beforeTargets: [{ id: "a", type: "page", windowId: 1 }],
+        expectedWindowId: 1,
+        timeoutMs: 40,
+        settleMs: 20,
+        pollIntervalMs: 10,
+        subscribeTargetEvents: async ({ onCreated }) => {
+          // Initial Target.setDiscoverTargets replay synchronously reports already-open target "pre".
+          onCreated({ targetId: "a", type: "page", url: "about:blank" });
+          onCreated({ targetId: "pre", type: "page", url: "about:blank" });
+          return () => {};
+        },
+        trigger: () => {},
+        pollTargets: async () => [
+          { id: "a", type: "page", windowId: 1 },
+          { id: "pre", type: "page", windowId: 1 },
+        ],
+      }),
+    /NO_NEW_TAB/,
+  );
+
+  // 2. Multi-window binding: rejects wrong window AND rejects ambiguous multi-window without expectedWindowId.
+  const twoWinBefore = [
+    { id: "a", type: "page", windowId: 1 },
+    { id: "b", type: "page", windowId: 2 },
+  ];
+  const wrongWinAfter = [...twoWinBefore, { id: "c", type: "page", windowId: 2 }];
+  assert.throws(() => assertExactNewTabTransition(twoWinBefore, wrongWinAfter), /AMBIGUOUS_TARGET_WINDOW/);
+  assert.throws(
+    () => assertExactNewTabTransition(twoWinBefore, wrongWinAfter, { expectedWindowId: 1 }),
+    /WRONG_TARGET_WINDOW/,
+  );
+  assert.deepEqual(
+    assertExactNewTabTimeline({
+      beforeTargets: twoWinBefore,
+      snapshots: [[...twoWinBefore, { id: "c", type: "page", windowId: 1 }]],
+      expectedWindowId: 1,
+    }),
+    { before: 2, after: 3, delta: 1, addedTargetId: "c", windowId: 1 },
+  );
+  // Window-scoped AX/UIA helper rejects ambiguous multi-window selection and binds single window by title/hwnd.
+  assert.throws(
+    () => selectSingleNativeWindow([{ hwnd: 1, title: "Win A" }, { hwnd: 2, title: "Win B" }]),
+    /AMBIGUOUS_NATIVE_WINDOW/,
+  );
+  assert.equal(
+    selectSingleNativeWindow(
+      [{ hwnd: 1, title: "Zan Native E2E - docs" }, { hwnd: 2, title: "Other" }],
+      { windowTitle: "Zan Native E2E - docs" },
+    ).hwnd,
+    1,
+  );
+  if (process.platform === "darwin") {
+    assert.ok(fs.existsSync(ensureMacAxHelper()), "macOS window-scoped AX helper must compile cleanly with -Werror");
+  }
+
+  // 3. Process-tree telemetry fails loud on 0 MB / 0 proc / missing root / partial Windows CIM member!
+  assert.throws(() => assertValidProcessTreeMetrics({ rootPid: 10, procCount: 0, rssMB: 0, members: [] }), /INVALID_TELEMETRY/);
+  assert.throws(
+    () =>
+      assertValidProcessTreeMetrics({
+        rootPid: 10,
+        procCount: 1,
+        rssMB: 0,
+        members: [{ pid: 10, ppid: 1, rssKb: 0, startKey: "Tue Dec 8 19:00:00 2026" }],
+      }),
+    /INVALID_TELEMETRY/,
+  );
+  assert.throws(() => parseUnixPsSnapshot(""), /INVALID_TELEMETRY/);
+  assert.throws(() => parseWinProcessSnapshot("not-json"), /INVALID_TELEMETRY/);
+
+  // Partial CIM telemetry (child PID 211 present in tree, missing rssBytes) MUST NOT be silently dropped!
+  const partialCimRows = [
+    { pid: 210, ppid: 1, rssBytes: 16 * 1024 * 1024, startKey: "2026-12-08T19:00:00.0000000Z", name: "chrome.exe" },
+    { pid: 211, ppid: 210, startKey: "2026-12-08T19:00:01.0000000Z", name: "chrome.exe" },
+  ];
+  const partialTree = collectProcessTree(parseWinProcessSnapshot(JSON.stringify(partialCimRows)), 210);
+  assert.equal(partialTree.procCount, 2);
+  assert.throws(() => assertValidProcessTreeMetrics(partialTree), /INVALID_TELEMETRY/);
+
+  // Strict 4-col POSIX ps schema: blank child RSS MUST NOT misread pgid as rssKb!
+  const blankRssUnix = parseUnixPsSnapshot(
+    "40 1 40 1024 Tue Dec 8 12:00:00 2026 chrome\n41 40 40      Tue Dec 8 12:00:01 2026 renderer",
+  );
+  assert.equal(blankRssUnix[1].pgid, 40);
+  assert.equal(blankRssUnix[1].rssKb, null);
+  assert.throws(() => assertValidProcessTreeMetrics(collectProcessTree(blankRssUnix, 40)), /INVALID_TELEMETRY/);
+
+  const unixSnap = parseUnixPsSnapshot(
+    [
+      "  100     1   100 102400 Tue Dec  8 19:00:00 2026 /Applications/Zan.app/Contents/MacOS/Zan --user-data-dir=/tmp/zan-native-e2e-abc/user-data",
+      "  101   100   100  51200 Tue Dec  8 19:00:01 2026 /Applications/Zan.app/Contents/Frameworks/Chromium Framework.framework/Helpers/Chromium Helper --type=renderer",
+      "  102   100   100   4096 Tue Dec  8 19:00:01 2026 /Applications/Zan.app/Contents/Frameworks/Chromium Framework.framework/Helpers/chrome_crashpad_handler --monitor-self",
+    ].join("\n"),
+    [
+      "  100 /Applications/Zan.app/Contents/MacOS/Zan",
+      "  101 /Applications/Zan.app/Contents/Frameworks/Chromium Framework.framework/Helpers/Chromium Helper",
+      "  102 /Applications/Zan.app/Contents/Frameworks/Chromium Framework.framework/Helpers/chrome_crashpad_handler",
+    ].join("\n"),
+  );
+  const unixTree = assertValidProcessTreeMetrics(collectProcessTree(unixSnap, 100));
+  assert.equal(unixTree.procCount, 3);
+  assert.equal(unixTree.rssMB, 154);
+  assert.throws(() => collectProcessTree(unixSnap, 999999), /INVALID_TELEMETRY/);
+
+  const winSnap = parseWinProcessSnapshot(
+    JSON.stringify([
+      {
+        pid: 200,
+        ppid: 40,
+        rssBytes: 104857600,
+        startKey: "2026-12-08T19:00:00.0000000Z",
+        name: "chrome.exe",
+        args: "\"C:\\Zan\\chrome.exe\" --user-data-dir=C:\\Temp\\zan-native-e2e-xyz\\user-data",
+      },
+      {
+        pid: 201,
+        ppid: 200,
+        rssBytes: 52428800,
+        startKey: "2026-12-08T19:00:01.0000000Z",
+        name: "chrome.exe",
+        args: "\"C:\\Zan\\chrome.exe\" --type=gpu-process",
+      },
+    ]),
+  );
+  const winTree = assertValidProcessTreeMetrics(collectProcessTree(winSnap, 200));
+  assert.equal(winTree.procCount, 2);
+  assert.equal(winTree.rssMB, 150);
+
+  // Live OS smoke against our own Node process verifies real ps/PowerShell collector works end-to-end.
+  const selfTree = measureProcessTree(process.pid);
+  assert.ok(selfTree.procCount >= 1 && selfTree.rssMB > 0);
+
+  // 4. Residual checks:
+  //    - POSIX kernel PGID catches real late-spawned child without --user-data-dir after parent exits 0,
+  //      and returns verified=true / residualCount=0 once it exits.
+  if (process.platform !== "win32") {
+    const tmpLate = fs.mkdtempSync(path.join(os.tmpdir(), "zan-late-child-"));
+    const parentCode = `
+      const { spawn } = require("node:child_process");
+      process.send("ready");
+      process.once("message", () => {
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)", "--", "--type=renderer"], { stdio: "ignore" });
+        child.unref();
+        process.send(child.pid);
+        process.once("message", () => process.exit(0));
+      });
+    `;
+    const driver = spawn(process.execPath, ["-e", parentCode, "--", `--user-data-dir=${tmpLate}`], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      detached: true,
+    });
+    let latePid = 0;
+    try {
+      await once(driver, "message");
+      const initial = measureProcessTree(driver.pid, { rootPgid: driver.pid });
+      const launched = once(driver, "message");
+      driver.send("spawn");
+      [latePid] = await launched;
+      const exited = once(driver, "exit");
+      driver.send("finish");
+      const [code] = await exited;
+      assert.equal(code, 0);
+      await assert.rejects(
+        () =>
+          waitForNoResidualProcesses(initial.members, {
+            profileDir: tmpLate,
+            runnerPid: process.pid,
+            rootPgid: driver.pid,
+            timeoutMs: 250,
+            intervalMs: 50,
+          }),
+        /RESIDUAL_PROCESS_TREE/,
+      );
+      process.kill(latePid, "SIGTERM");
+      const cleanRes = await waitForNoResidualProcesses(initial.members, {
+        profileDir: tmpLate,
+        runnerPid: process.pid,
+        rootPgid: driver.pid,
+        timeoutMs: 2000,
+        intervalMs: 50,
+      });
+      assert.equal(cleanRes.originalProcessGroupCleared, true);
+      assert.equal(cleanRes.absoluteResidualVerified, false);
+      assert.equal(cleanRes.status, "ORIGINAL_PGID_CLEARED");
+      assert.equal(cleanRes.residualCount, null);
+      assert.equal(cleanRes.knownResidualCount, 0);
+    } finally {
+      if (latePid) {
+        try {
+          process.kill(latePid, "SIGTERM");
+        } catch {}
+      }
+      if (driver.exitCode === null) {
+        try {
+          process.kill(-driver.pid, "SIGKILL");
+        } catch {}
+      }
+      fs.rmSync(tmpLate, { recursive: true, force: true });
+    }
+
+    // Real-process POSIX contrast: a late child that detaches into its own PGID (setsid/detached:true)
+    // clears the original PGID but MUST NEVER be reported as absoluteResidualVerified:true or residualCount:0!
+    const tmpDetached = fs.mkdtempSync(path.join(os.tmpdir(), "zan-detached-pgid-"));
+    const detachedParentCode = `
+      const { spawn } = require("node:child_process");
+      process.send("ready");
+      process.once("message", () => {
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore", detached: true });
+        child.unref();
+        process.send(child.pid);
+        process.once("message", () => process.exit(0));
+      });
+    `;
+    const detachedDriver = spawn(process.execPath, ["-e", detachedParentCode, "--", `--user-data-dir=${tmpDetached}`], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      detached: true,
+    });
+    let detachedChildPid = 0;
+    try {
+      await once(detachedDriver, "message");
+      const initialDet = measureProcessTree(detachedDriver.pid, { rootPgid: detachedDriver.pid });
+      const launchedDet = once(detachedDriver, "message");
+      detachedDriver.send("spawn");
+      [detachedChildPid] = await launchedDet;
+      const exitedDet = once(detachedDriver, "exit");
+      detachedDriver.send("finish");
+      assert.equal((await exitedDet)[0], 0);
+      const detRes = await waitForNoResidualProcesses(initialDet.members, {
+        profileDir: tmpDetached,
+        runnerPid: process.pid,
+        rootPgid: detachedDriver.pid,
+        timeoutMs: 250,
+        intervalMs: 50,
+      });
+      assert.equal(detRes.originalProcessGroupCleared, true);
+      assert.equal(detRes.absoluteResidualVerified, false);
+      assert.equal(detRes.status, "ORIGINAL_PGID_CLEARED");
+      assert.equal(detRes.residualCount, null);
+    } finally {
+      if (detachedChildPid) {
+        try {
+          process.kill(detachedChildPid, "SIGTERM");
+        } catch {}
+      }
+      if (detachedDriver.exitCode === null) {
+        try {
+          process.kill(-detachedDriver.pid, "SIGKILL");
+        } catch {}
+      }
+      fs.rmSync(tmpDetached, { recursive: true, force: true });
+    }
+  }
+
+  // Collector failures and missing CreationDate/startKey on direct children MUST fail loud as INVALID_TELEMETRY!
+  const cimRow = (pid, ppid, t, args = "chrome.exe") => ({
+    pid,
+    ppid,
+    startKey: t === null ? "" : `2026-12-09T01:00:0${t}.000Z`,
+    name: args.split(" ")[0],
+    args,
+    rssBytes: 8192 * 1024,
+  });
+  const winRootMembers = collectProcessTree(parseWinProcessSnapshot(JSON.stringify([cimRow(40, 1, 0)])), 40).members;
+  await assert.rejects(
+    () =>
+      waitForNoResidualProcesses(winRootMembers, {
+        runnerPid: 99,
+        rootPgid: null,
+        platform: "win32",
+        timeoutMs: 0,
+        captureSnapshot: () => {
+          throw new Error("CIM sampler unavailable");
+        },
+      }),
+    /INVALID_TELEMETRY/,
+  );
+  await assert.rejects(
+    () =>
+      waitForNoResidualProcesses(winRootMembers, {
+        runnerPid: 99,
+        rootPgid: null,
+        platform: "win32",
+        timeoutMs: 0,
+        captureSnapshot: () => parseWinProcessSnapshot(JSON.stringify([cimRow(41, 40, null, "chrome.exe --type=renderer")])),
+      }),
+    /INVALID_TELEMETRY/,
+  );
+
+  // Windows without a Job Object MUST report UNVERIFIED_NO_JOB_OBJECT / residualCount=null (never falsely claim absolute 0),
+  // while avoiding root PID-reuse false positives and still excluding older stale creating PPIDs.
+  const winUnverifiedRes = await waitForNoResidualProcesses(winRootMembers, {
+    runnerPid: 99,
+    rootPgid: null,
+    platform: "win32",
+    timeoutMs: 0,
+    captureSnapshot: () =>
+      parseWinProcessSnapshot(
+        JSON.stringify([cimRow(40, 1, 4, "unrelated.exe"), cimRow(42, 40, 5, "unrelated-child.exe")]),
+      ),
+  });
+  assert.equal(winUnverifiedRes.originalProcessGroupCleared, false);
+  assert.equal(winUnverifiedRes.absoluteResidualVerified, false);
+  assert.equal(winUnverifiedRes.status, "UNVERIFIED_NO_JOB_OBJECT");
+  assert.equal(winUnverifiedRes.residualCount, null);
+  assert.equal(winUnverifiedRes.knownResidualCount, 0);
+
+  const olderSnap = parseWinProcessSnapshot(
+    JSON.stringify([cimRow(40, 1, 4), cimRow(41, 40, 1, "older-unrelated.exe")]),
+  );
+  assert.deepEqual(collectProcessTree(olderSnap, 40).members.map((m) => m.pid), [40]);
+
+  // Exact --user-data-dir path equality: sibling prefix MUST NOT false-positive, and Windows whole-arg quoting works!
+  assert.deepEqual(
+    extractUserDataDirValues(
+      'chrome --user-data-dir=/tmp/qa-sibling --user-data-dir="/tmp/my dir/qa" "--user-data-dir=C:\\QA User\\data"',
+    ),
+    ["/tmp/qa-sibling", "/tmp/my dir/qa", "C:\\QA User\\data"],
+  );
+  assert.equal(
+    findResidualProcesses(
+      [{ pid: 10, startKey: "before" }],
+      [{ pid: 11, startKey: "after", name: "chromium", args: "chromium --user-data-dir=/tmp/qa-sibling" }],
+      { profileDir: "/tmp/qa" },
+    ).residualBrowser.length,
+    0,
+  );
+  assert.throws(
+    () =>
+      assertNoResidualProcessTree(
+        winTree.members,
+        [
+          {
+            pid: 999,
+            ppid: 1,
+            rssKb: 20480,
+            startKey: "2026-12-08T19:00:09.0000000Z",
+            name: "chrome.exe",
+            args: "chrome.exe --user-data-dir=c:\\temp\\zan-native-e2e-xyz\\user-data",
+          },
+        ],
+        { profileDir: "C:\\Temp\\zan-native-e2e-xyz\\user-data", runnerPid: 12 },
+      ),
+    /RESIDUAL_PROCESS_TREE/,
+  );
+  const afterCleanWithCrashpadInOriginalPgid = assertNoResidualProcessTree(
+    unixTree.members,
+    [
+      {
+        pid: 101,
+        ppid: 1,
+        pgid: 99999,
+        rssKb: 1024,
+        startKey: "Tue Dec 8 19:05:00 2026", // different startKey + different pgid -> OS PID reuse
+        name: "unrelated",
+        args: "/bin/sleep 5",
+      },
+      unixSnap[2], // chrome_crashpad_handler still in original PGID 100 -> allowed, but original PGID NOT cleared!
+    ],
+    { rootPgid: 100, runnerPgid: 1 },
+  );
+  assert.equal(afterCleanWithCrashpadInOriginalPgid.originalProcessGroupCleared, false);
+  assert.equal(afterCleanWithCrashpadInOriginalPgid.absoluteResidualVerified, false);
+  assert.equal(afterCleanWithCrashpadInOriginalPgid.status, "ORIGINAL_PGID_HELPERS_ONLY");
+  assert.equal(afterCleanWithCrashpadInOriginalPgid.residualCount, null);
+  assert.equal(afterCleanWithCrashpadInOriginalPgid.knownResidualCount, 0);
+  assert.equal(afterCleanWithCrashpadInOriginalPgid.residualHelpers.length, 1);
+  assert.equal(afterCleanWithCrashpadInOriginalPgid.residualHelpers[0].pid, 102);
+
+  // When the allowed helper runs in a separate PGID (or has exited), original PGID IS cleared!
+  const afterCleanWithHelperOtherPgid = assertNoResidualProcessTree(
+    unixTree.members,
+    [{ ...unixSnap[2], pgid: 777 }],
+    { rootPgid: 100, runnerPgid: 1 },
+  );
+  assert.equal(afterCleanWithHelperOtherPgid.originalProcessGroupCleared, true);
+  assert.equal(afterCleanWithHelperOtherPgid.status, "ORIGINAL_PGID_CLEARED");
+  assert.equal(afterCleanWithHelperOtherPgid.residualHelpers.length, 1);
+
+  const afterFullyEmptyOriginalPgid = assertNoResidualProcessTree(unixTree.members, [], {
+    rootPgid: 100,
+    runnerPgid: 1,
+  });
+  assert.equal(afterFullyEmptyOriginalPgid.originalProcessGroupCleared, true);
+  assert.equal(afterFullyEmptyOriginalPgid.status, "ORIGINAL_PGID_CLEARED");
+  assert.equal(afterFullyEmptyOriginalPgid.residualHelpers.length, 0);
+
+  // Adversarial spoofing of crashpad filename in browser CLI arguments MUST NOT be ignored.
+  assert.equal(
+    isIgnorableBackgroundHelper({ pid: 500, name: "chrome", args: "/usr/bin/chrome subdir/crashpad_handler" }),
+    false,
+  );
+  assert.equal(
+    isIgnorableBackgroundHelper({ pid: 501, name: "chrome_crashpad_handler", args: "chrome_crashpad_handler --type=renderer" }),
+    false,
+  );
+
+  // 5. Strict Chromium/Zan product + engine/VERSION match, zero Zan UI switches, distinct shots.
+  const expectedVer = readExpectedEngineVersion();
+  const defaultArgs = buildLaunchArgs("/tmp/zan-profile", 9222, "http://127.0.0.1/?page=home");
+  assertZeroZanUiSwitches(defaultArgs);
+  assert.throws(() => assertZeroZanUiSwitches([...defaultArgs, "--zan-invar-ui"]), /FORBIDDEN_ZAN_UI_SWITCH/);
+  assert.throws(() => assertZeroZanUiSwitches([...defaultArgs, "--zan-shell-dir=/tmp/x"]), /FORBIDDEN_ZAN_UI_SWITCH/);
+
+  assert.equal(assertValidBrowserVersion({ Browser: `Chrome/${expectedVer}` }), `Chrome/${expectedVer}`);
+  assert.throws(() => assertValidBrowserVersion({ Browser: "Firefox/100.0.0.1" }), /INVALID_BROWSER_VERSION/);
+  assert.throws(() => assertValidBrowserVersion({ Browser: "Chrome/158.0.0.0" }), /INVALID_BROWSER_VERSION/);
+  assert.throws(() => assertValidBrowserVersion({ Browser: "" }), /INVALID_BROWSER_VERSION/);
+
+  const shaA = "a".repeat(64);
+  const shaB = "b".repeat(64);
+  assertDistinctShots([
+    { path: "/tmp/01_home.png", bytes: 1234, sha256: shaA },
+    { path: "/tmp/02_docs.png", bytes: 2345, sha256: shaB },
+  ]);
+  assert.throws(
+    () =>
+      assertDistinctShots([
+        { path: "/tmp/01_home.png", bytes: 1234, sha256: shaA },
+        { path: "/tmp/02_docs.png", bytes: 1234, sha256: shaA },
+      ]),
+    /DUPLICATE_SCREENSHOT_HASH/,
+  );
+  assert.throws(
+    () => assertDistinctShots([{ path: "/tmp/01_home.png", bytes: 0, sha256: shaA }]),
+    /INVALID_SHOTS/,
+  );
+
+  // 7. Failing rerun into same --shots-dir MUST overwrite stale ok:true manifest with ok:false FAILED!
+  const tmpShots = fs.mkdtempSync(path.join(os.tmpdir(), "zan-manifest-rerun-"));
+  try {
+    const manifestPath = path.join(tmpShots, "evidence-manifest.json");
+    fs.writeFileSync(manifestPath, JSON.stringify({ ok: true, fixture: "prior-run-only" }));
+    const failed = spawnSync(
+      process.execPath,
+      [path.join(rootDir, "engine/scripts/e2e-real-engine.mjs"), "--chromium-bin", path.join(tmpShots, "missing"), "--shots-dir", tmpShots],
+      { encoding: "utf8" },
+    );
+    assert.equal(failed.status, 1);
+    const updatedManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.equal(updatedManifest.ok, false);
+    assert.equal(updatedManifest.status, "FAILED");
+    assert.match(updatedManifest.runId || "", /^run-/);
+  } finally {
+    fs.rmSync(tmpShots, { recursive: true, force: true });
+  }
 });
