@@ -215,9 +215,17 @@ export class CdpClient {
     this.wsUrl = wsUrl;
     this.nextId = 1;
     this.pending = new Map();
+    this.eventListeners = new Map();
     this.errors = [];
     this.closed = false;
     this.ws = null;
+  }
+
+  onEvent(method, handler) {
+    if (!this.eventListeners.has(method)) this.eventListeners.set(method, new Set());
+    const set = this.eventListeners.get(method);
+    set.add(handler);
+    return () => set.delete(handler);
   }
 
   rejectAll(err) {
@@ -238,8 +246,17 @@ export class CdpClient {
           this.pending.delete(msg.id);
           if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
           else resolve(msg.result);
-        } else if (msg.method === "Runtime.exceptionThrown") {
-          this.errors.push(msg.params?.exceptionDetails?.text || "exception");
+        } else {
+          if (msg.method === "Runtime.exceptionThrown") {
+            this.errors.push(msg.params?.exceptionDetails?.text || "exception");
+          }
+          if (msg.method && this.eventListeners.has(msg.method)) {
+            for (const fn of this.eventListeners.get(msg.method)) {
+              try {
+                fn(msg.params || {});
+              } catch {}
+            }
+          }
         }
       },
       onClose: () => {
