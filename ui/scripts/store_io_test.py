@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
 import platform
+import re
 import subprocess
 import sys
 
@@ -60,9 +61,6 @@ HARNESS_CODE = (
 #if defined(_WIN32)
 #define ZAN_BUILDFLAG_IS_WIN 1
 #include <windows.h>
-#ifdef DeleteFile
-#undef DeleteFile
-#endif
 #else
 #define ZAN_BUILDFLAG_IS_WIN 0
 #include <cerrno>
@@ -743,6 +741,9 @@ struct FileEnumerator {
 };
 }  // namespace base
 
+"""
+    + take(STORE_SRC, "#if BUILDFLAG(IS_WIN)\n", "namespace zan {")
+    + r"""
 namespace zan {
 constexpr size_t kMaxStateFileBytes = 8 * 1024 * 1024;
 constexpr size_t kMaxFavoritesPerProfile = 8;
@@ -1483,6 +1484,17 @@ def main() -> int:
     assert "base::PathExists(" not in code_lines, (
         "zan_shared_store.cc must not call base::PathExists() (collapses EACCES into not_found)"
     )
+    zan_overlay_dir = ROOT / "engine/overlay/chrome/browser/ui/zan"
+    for src_file in sorted(
+        list(zan_overlay_dir.glob("*.cc")) + list(zan_overlay_dir.glob("*.h"))
+    ):
+        text = src_file.read_text(encoding="utf-8")
+        assert not re.search(
+            r"^\s*#\s*undef\s+(DeleteFile|CreateDirectory)\b", text, re.M
+        ), (
+            f"{src_file.name} must not #undef Win32 DeleteFile/CreateDirectory "
+            "(breaks Chromium base/files/file_util.h DeleteFileW/CreateDirectoryW macro mapping on Windows)"
+        )
 
     cxx = os.environ.get("CXX", "clang++")
     is_unix = platform.system() in ("Darwin", "Linux")

@@ -793,3 +793,36 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
     fs.rmSync(warmDir, { recursive: true, force: true });
   }
 });
+
+test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently ignoring them", () => {
+  if (process.platform === "win32" || (typeof process.getuid === "function" && process.getuid() === 0)) {
+    return;
+  }
+  const commonStubs = {
+    ...ALREADY_PATCHED_STUBS,
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V1\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V5\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V2\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+  };
+  const dir = createFixtureTree(commonStubs);
+  const zanDir = path.join(dir, "chrome/browser/ui/zan");
+  try {
+    // First populate current overlay files so copyTree is a no-op on the second run.
+    runApply(dir);
+    fs.writeFileSync(path.join(zanDir, "zan_shell_ui.cc"), "// retired\n", "utf8");
+    fs.chmodSync(zanDir, 0o555);
+    assert.throws(
+      () => runApply(dir),
+      /EACCES|EPERM/,
+      "apply-patches.mjs must fail loudly when a retired overlay file cannot be removed",
+    );
+  } finally {
+    try {
+      fs.chmodSync(zanDir, 0o755);
+    } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

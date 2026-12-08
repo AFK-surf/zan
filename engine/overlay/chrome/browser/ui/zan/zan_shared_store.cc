@@ -20,9 +20,6 @@
 
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
-#ifdef DeleteFile
-#undef DeleteFile
-#endif
 #else
 #include <cerrno>
 #include <sys/stat.h>
