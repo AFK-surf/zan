@@ -67,7 +67,7 @@ jobs:
           else
             echo "shell=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_atc)|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_atc)|\.github/workflows/ci\.yml)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -692,6 +692,8 @@ jobs:
           python ui/scripts/store_io_test.py
           if errorlevel 1 exit /b 1
           python ui/scripts/member_rescue_test.py
+          if errorlevel 1 exit /b 1
+          python ui/scripts/delete_lifecycle_test.py
           if errorlevel 1 exit /b 1
           "%PIONC%" test ui/packages/zan_shell
           if errorlevel 1 exit /b 1

@@ -13,13 +13,17 @@
 #include "base/files/file_path.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
+#include "base/scoped_observation.h"
 #include "base/values.h"
+#include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 
 class BrowserWindowInterface;
 class Profile;
+class ProfileManager;
 class TabStripModel;
 
 namespace tabs {
@@ -45,7 +49,9 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +
 // Invar sidebar surface. Zero WebContents, zero renderer process, zero React.
-class ZanInvarSidebar : public TabStripModelObserver {
+class ZanInvarSidebar : public TabStripModelObserver,
+                        public ProfileManagerObserver,
+                        public ProfileAttributesStorage::Observer {
  public:
   ZanInvarSidebar(ZanShellView* shell_view,
                   BrowserWindowInterface* browser,
@@ -87,6 +93,18 @@ class ZanInvarSidebar : public TabStripModelObserver {
   void OnSplitTabChanged(const SplitTabChange& change) override;
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
 
+  // ProfileManagerObserver:
+  void OnProfileManagerDestroying() override;
+
+  // ProfileAttributesStorage::Observer:
+  using ProfileManagerObserver::OnProfileAdded;
+  void OnProfileAdded(const base::FilePath& profile_path) override;
+  void OnProfileWasRemoved(const base::FilePath& profile_path,
+                           const std::u16string& profile_name) override;
+  void OnProfileNameChanged(const base::FilePath& profile_path,
+                            const std::u16string& old_profile_name) override;
+  void OnProfileIsOmittedChanged(const base::FilePath& profile_path) override;
+
  private:
   static const ZanInvarHostVtable& GetHostVtable();
   static void OnInvokeJsonThunk(void* host_ctx,
@@ -107,6 +125,7 @@ class ZanInvarSidebar : public TabStripModelObserver {
   void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
                                           int tab_id);
   void RebindActiveTabStripObserver();
+  void MaybeReconcileOrphanedProfiles();
   void ReconcileActiveSpaceId();
   void RefreshSharedStoreState();
   void OnSharedStoreRead(uint64_t seq,
@@ -185,6 +204,11 @@ class ZanInvarSidebar : public TabStripModelObserver {
 
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
+  base::ScopedObservation<ProfileManager, ProfileManagerObserver>
+      profile_manager_observation_{this};
+  base::ScopedObservation<ProfileAttributesStorage,
+                          ProfileAttributesStorage::Observer>
+      profile_storage_observation_{this};
   base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
 };
 

@@ -90,6 +90,8 @@ source_set("zan") {
     "//chrome/browser/picture_in_picture",
     "//chrome/browser/profiles",
     "//chrome/browser/profiles:profile",
+    "//chrome/browser/profiles:profile_util",
+    "//chrome/browser/profiles/keep_alive",
     "//chrome/browser/resource_coordinator:mojo_bindings",
     "//chrome/browser/sessions",
     "//chrome/browser/themes",
