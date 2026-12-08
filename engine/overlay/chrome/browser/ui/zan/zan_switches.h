@@ -5,16 +5,15 @@
 
 namespace zan {
 
-inline constexpr char kZanShellDirSwitch[] = "zan-shell-dir";
 inline constexpr char kDisableZanShellSwitch[] = "disable-zan-shell";
 inline constexpr char kZanHideToolbarSwitch[] = "zan-hide-toolbar";
 inline constexpr char kZanShowToolbarSwitch[] = "zan-show-toolbar";
 inline constexpr char kZanInvarUiSwitch[] = "zan-invar-ui";
 inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
-inline constexpr char kZanShellHost[] = "zan-shell.top-chrome";
+// Historical WebUI origin retained solely for one-time migration of v0.3.3
+// `zan.shell.v1` localStorage data into `ZanSharedStore`.
 inline constexpr char kZanShellUrl[] = "chrome://zan-shell.top-chrome/";
 inline constexpr int kZanShellViewId = 0x5A414E01;
-inline constexpr int kZanHostProtocolVersion = 1;
 inline constexpr int kZanCompactTopbarHeight = 32;
 
 extern const char kZanDefaultNativeGpuMarker[];
@@ -22,7 +21,6 @@ extern const char kZanDefaultNativeGpuMarker[];
 bool IsShellEnabled();
 bool IsInvarUiEnabled();
 bool IsTopToolbarHiddenByDefault();
-base::FilePath GetShellDir();
 base::FilePath GetInvarLibraryPath();
 
 }  // namespace zan

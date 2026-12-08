@@ -29,23 +29,6 @@ bool IsTopToolbarHiddenByDefault() {
   return IsShellEnabled() && !cmd->HasSwitch(kZanShowToolbarSwitch);
 }
 
-base::FilePath GetShellDir() {
-  const auto* cmd = base::CommandLine::ForCurrentProcess();
-  if (cmd->HasSwitch(kZanShellDirSwitch)) {
-    return cmd->GetSwitchValuePath(kZanShellDirSwitch);
-  }
-
-  base::FilePath exe_dir;
-  if (!base::PathService::Get(base::DIR_EXE, &exe_dir)) {
-    return base::FilePath();
-  }
-#if BUILDFLAG(IS_MAC)
-  return exe_dir.DirName().AppendASCII("Resources").AppendASCII("zan-shell");
-#else
-  return exe_dir.AppendASCII("zan-shell");
-#endif
-}
-
 base::FilePath GetInvarLibraryPath() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   if (cmd->HasSwitch(kZanInvarLibSwitch)) {

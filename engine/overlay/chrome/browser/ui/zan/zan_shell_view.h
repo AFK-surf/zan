@@ -4,24 +4,16 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "base/memory/raw_ptr.h"
-#include "base/process/kill.h"
-#include "content/public/browser/keyboard_event_processing_result.h"
-#include "third_party/blink/public/mojom/page/draggable_region.mojom-forward.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
-#include "ui/views/controls/webview/webview.h"
+#include "ui/views/view.h"
 
 class BrowserWindowInterface;
 
 namespace gfx {
 class Point;
-}
-
-namespace input {
-struct NativeWebKeyboardEvent;
 }
 
 namespace tabs {
@@ -31,7 +23,7 @@ class VerticalTabStripStateController;
 namespace views {
 class NativeViewHost;
 class ResizeAreaDelegate;
-}
+}  // namespace views
 
 namespace zan {
 
@@ -39,11 +31,11 @@ class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
 
-// Sidebar WebView. Also owns the window-scoped native surfaces (floating
-// Cmd+K overlay and Peek) so their lifetime is bounded by this browser
-// window's vertical tab strip region.
-class ZanShellView : public views::WebView {
-  METADATA_HEADER(ZanShellView, views::WebView)
+// Native GPU (Pion + Invar) sidebar container view. Also owns the window-scoped
+// native surfaces (floating Cmd+K / Settings overlay and Peek) so their
+// lifetime is bounded by this browser window's vertical tab strip region.
+class ZanShellView : public views::View {
+  METADATA_HEADER(ZanShellView, views::View)
 
  public:
   ZanShellView(BrowserWindowInterface* browser,
@@ -53,15 +45,8 @@ class ZanShellView : public views::WebView {
   ZanShellView& operator=(const ZanShellView&) = delete;
   ~ZanShellView() override;
 
-  // Stable, process-unique ID of this browser window's shell ("zan-win-N"),
-  // returned by connect() as `windowId` and stamped on overlay requests as
-  // `targetWindowId` so overlay commands route to exactly this window.
   const std::string& window_id() const { return window_id_; }
 
-  // Public entry for host-side triggers outside the sidebar page (e.g. the
-  // base engine's page-focus Cmd+K / Cmd+L / Cmd+T accelerators): opens this
-  // window's floating Cmd+K overlay. `intent`: "command" | "navigate" |
-  // "newTab"; `scope`: "all" | "tabs". Returns false if it cannot be shown.
   bool ShowCommandOverlay(const std::string& intent,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
@@ -75,7 +60,7 @@ class ZanShellView : public views::WebView {
   }
 
   // Returns true if `point_in_shell_view` (in this view's DIP coordinates)
-  // falls inside an `app-region: drag` region reported by the sidebar surface.
+  // falls inside a drag strip reported by the native GPU sidebar surface.
   bool IsPointInDraggableRegion(const gfx::Point& point_in_shell_view) const;
   void SetDraggableRegion(SkRegion region);
 
@@ -85,25 +70,8 @@ class ZanShellView : public views::WebView {
   void RemovedFromWidget() override;
   void OnThemeChanged() override;
 
-  // content::WebContentsDelegate:
-  void DraggableRegionsChanged(
-      const std::vector<blink::mojom::DraggableRegionPtr>& regions,
-      content::WebContents* contents) override;
-  content::KeyboardEventProcessingResult PreHandleKeyboardEvent(
-      content::WebContents* source,
-      const input::NativeWebKeyboardEvent& event) override;
-
- protected:
-  // content::WebContentsObserver:
-  void PrimaryPageChanged(content::Page& page) override;
-  void RenderFrameDeleted(content::RenderFrameHost* render_frame_host) override;
-  void PrimaryMainFrameRenderProcessGone(
-      base::TerminationStatus status) override;
-  void DidFinishNavigation(
-      content::NavigationHandle* navigation_handle) override;
-
  private:
-  void SyncInsetsToTag();
+  void SyncInsets();
   bool HandleBrowserShortcut(const std::string& action);
 
   raw_ptr<BrowserWindowInterface> browser_;

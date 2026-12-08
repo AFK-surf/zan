@@ -29,16 +29,9 @@ source_set("zan_hooks") {
 
 source_set("zan") {
   public = [
-    "zan_shell_ui.h",
     "zan_shell_view.h",
   ]
   sources = [
-    "zan_data_bridge.cc",
-    "zan_data_bridge.h",
-    "zan_extensions_bridge.cc",
-    "zan_extensions_bridge.h",
-    "zan_host_handler.cc",
-    "zan_host_handler.h",
     "zan_invar_abi.h",
     "zan_invar_loader.cc",
     "zan_invar_loader.h",
@@ -46,19 +39,12 @@ source_set("zan") {
     "zan_invar_sidebar.h",
     "zan_overlay_widget.cc",
     "zan_overlay_widget.h",
-    "zan_page_bridge.cc",
-    "zan_page_bridge.h",
     "zan_peek_widget.cc",
     "zan_peek_widget.h",
     "zan_profile_gate.cc",
     "zan_profile_gate.h",
     "zan_shared_store.cc",
     "zan_shared_store.h",
-    "zan_shell_data_source.cc",
-    "zan_shell_data_source.h",
-    "zan_shell_tag.cc",
-    "zan_shell_tag.h",
-    "zan_shell_ui.cc",
     "zan_shell_view.cc",
     "zan_tab_meta.cc",
     "zan_tab_meta.h",

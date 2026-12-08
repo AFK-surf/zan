@@ -22,9 +22,16 @@ ROOT = Path(__file__).resolve().parents[2]
 STORE_SRC = (
     ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shared_store.cc"
 ).read_text(encoding="utf-8")
-HOST_SRC = (
-    ROOT / "engine/overlay/chrome/browser/ui/zan/zan_host_handler.cc"
+SIDEBAR_SRC = (
+    ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc"
 ).read_text(encoding="utf-8")
+SIDEBAR_CHANGE_CB_BODY = (
+    SIDEBAR_SRC.split(
+        "shared_store_subscription_ = store->RegisterChangeCallback(", 1
+    )[1]
+    .split("const base::DictValue& payload) {", 1)[1]
+    .split("\n              },", 1)[0]
+)
 
 
 def take(source: str, start: str, end: str) -> str:
@@ -847,31 +854,70 @@ template <class T>
 using WeakPtr = T*;
 }
 
+struct ProfileAttributesEntry {
+  bool IsOmitted() const { return false; }
+  base::FilePath GetPath() const { return base::FilePath(); }
+};
+struct ProfileManager {};
+struct BrowserProcessStub {
+  ProfileManager* profile_manager() { return nullptr; }
+};
+static BrowserProcessStub* g_browser_process = nullptr;
+static ProfileAttributesEntry* FindProfileEntryById(ProfileManager*, const std::string&) { return nullptr; }
+static bool IsProfileDirectoryMarkedForDeletion(const base::FilePath&) { return false; }
+struct MigrationGateStub {
+  void MarkDeleting(const std::string&) {}
+  void ResetProfile(const std::string&) {}
+};
+static MigrationGateStub& GlobalProfileMigrationGate() {
+  static MigrationGateStub g;
+  return g;
+}
+
 struct DualHostStandIn {
+  struct Placement { std::string space_id; };
   int events = 0;
   int rejects = 0;
   int resolves = 0;
-  bool IsJavascriptAllowed() { return true; }
-  void CallJavascriptFunction(const char*, base::Value, base::Value) {
-    ++events;
-  }
+  std::string active_profile_id_ = "Default";
+  std::string active_space_id_;
+  base::ListValue cached_spaces_;
+  base::ListValue cached_favorites_;
+  base::ListValue cached_folders_;
+  base::ListValue cached_archived_tabs_;
+  base::DictValue cached_tab_meta_by_url_;
+  std::string cached_favorites_profile_id_;
+  std::map<std::string, std::map<int, Placement>> tab_placements_by_profile_;
+
+  std::string GetActiveProfileId() const { return active_profile_id_; }
+  void RefreshSharedStoreState() { ++events; }
   void Reject(int, const std::string&) { ++rejects; }
   void Resolve(int, base::Value) { ++resolves; }
-  void EmitSharedStateChange("""
-    + HOST_SRC.split("void ZanHostHandler::EmitSharedStateChange(", 1)[1].split(
-        "\n}", 1
-    )[0]
+  void EmitSharedStateChange(uintptr_t /*origin_id*/, const base::DictValue& payload) {
+    DualHostStandIn* self = this;
+"""
+    + SIDEBAR_CHANGE_CB_BODY
     + r"""
   }
 };
 
-using ZanHostHandler = DualHostStandIn;
-[[maybe_unused]] auto g_host_write_reply = [](base::WeakPtr"""
-    + HOST_SRC.split("auto make_write_cb =", 1)[1]
-    .split("[](base::WeakPtr", 1)[1]
-    .split("\n          },", 1)[0]
-    + r"""
-};
+[[maybe_unused]] auto g_host_write_reply =
+    [](DualHostStandIn* self,
+       int call_id,
+       bool ok,
+       uint64_t version,
+       const std::string& error,
+       base::DictValue applied) {
+      if (!self) return;
+      if (!ok) {
+        self->Reject(call_id, error.empty() ? "write_failed" : error);
+        return;
+      }
+      base::DictValue res;
+      res.Set("version", static_cast<int>(version));
+      res.Set("applied", std::move(applied));
+      self->Resolve(call_id, base::Value(std::move(res)));
+    };
 
 int main() {
   const auto base_tmp =

@@ -12,6 +12,26 @@ if (!chromiumSrc || !fs.existsSync(path.join(chromiumSrc, "chrome", "VERSION")))
 const engineDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const overlayDir = path.join(engineDir, "overlay");
 
+// Explicit allowlist of the 14 retired Stage 3C-2 legacy WebUI overlay files.
+// Never recursively delete unknown files/dirs inside chrome/browser/ui/zan so
+// maintainers' local WIP files are never lost on incremental patch runs.
+const RETIRED_ZAN_OVERLAY_FILES = [
+  "zan_data_bridge.cc",
+  "zan_data_bridge.h",
+  "zan_extensions_bridge.cc",
+  "zan_extensions_bridge.h",
+  "zan_host_handler.cc",
+  "zan_host_handler.h",
+  "zan_page_bridge.cc",
+  "zan_page_bridge.h",
+  "zan_shell_data_source.cc",
+  "zan_shell_data_source.h",
+  "zan_shell_tag.cc",
+  "zan_shell_tag.h",
+  "zan_shell_ui.cc",
+  "zan_shell_ui.h",
+];
+
 function copyTree(srcDir, dstDir) {
   fs.mkdirSync(dstDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
@@ -26,6 +46,44 @@ function copyTree(srcDir, dstDir) {
       }
       fs.writeFileSync(dstPath, next);
       console.log(`overlay: ${path.relative(chromiumSrc, dstPath)}`);
+    }
+  }
+}
+
+/**
+ * Cleanly removes ONLY the 14 explicitly retired legacy WebUI overlay files and
+ * reverts the 2 retired pre-3C-2 WebUI upstream hooks on warm Chromium trees
+ * (no-op on cold upstream M159 trees; preserves unknown local WIP files).
+ */
+function unpatchLegacyWebUi(srcRoot) {
+  const zanOverlayDir = path.join(srcRoot, "chrome", "browser", "ui", "zan");
+  for (const name of RETIRED_ZAN_OVERLAY_FILES) {
+    const stalePath = path.join(zanOverlayDir, name);
+    try {
+      if (fs.lstatSync(stalePath).isFile()) {
+        fs.unlinkSync(stalePath);
+        console.log(`pruned retired overlay: ${path.relative(srcRoot, stalePath)}`);
+      }
+    } catch {}
+  }
+  const configsPath = path.join(srcRoot, "chrome/browser/ui/webui/chrome_web_ui_configs.cc");
+  if (fs.existsSync(configsPath)) {
+    const orig = fs.readFileSync(configsPath, "utf8");
+    const next = orig
+      .replace(/\n#include "chrome\/browser\/ui\/zan\/zan_shell_ui\.h"/g, "")
+      .replace(/\n  map\.AddWebUIConfig\(std::make_unique<zan::ZanShellUIConfig>\(\)\);/g, "");
+    if (next !== orig) {
+      fs.writeFileSync(configsPath, next);
+      console.log("unpatched legacy WebUI: chrome/browser/ui/webui/chrome_web_ui_configs.cc");
+    }
+  }
+  const webuiGnPath = path.join(srcRoot, "chrome/browser/ui/webui/BUILD.gn");
+  if (fs.existsSync(webuiGnPath)) {
+    const orig = fs.readFileSync(webuiGnPath, "utf8");
+    const next = orig.replace(/\n    "\/\/chrome\/browser\/ui\/zan",/g, "");
+    if (next !== orig) {
+      fs.writeFileSync(webuiGnPath, next);
+      console.log("unpatched legacy WebUI: chrome/browser/ui/webui/BUILD.gn");
     }
   }
 }
@@ -58,6 +116,7 @@ function patchFile(relPath, marker, transform) {
 }
 
 copyTree(overlayDir, chromiumSrc);
+unpatchLegacyWebUi(chromiumSrc);
 
 patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_TABS", (src) =>
   replaceOnce(
@@ -65,31 +124,6 @@ patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_
     "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, false);",
     "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, true);  // ZAN_DEFAULT_VERTICAL_TABS",
     "tab_strip_prefs:default_vertical_tabs"
-  )
-);
-
-patchFile("chrome/browser/ui/webui/chrome_web_ui_configs.cc", "ZanShellUIConfig", (src) => {
-  let out = replaceOnce(
-    src,
-    '#include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"',
-    '#include "chrome/browser/ui/webui/webui_toolbar/webui_toolbar_ui.h"\n#include "chrome/browser/ui/zan/zan_shell_ui.h"',
-    "chrome_web_ui_configs:include"
-  );
-  out = replaceOnce(
-    out,
-    "map.AddWebUIConfig(std::make_unique<WebUIToolbarConfig>());",
-    "map.AddWebUIConfig(std::make_unique<WebUIToolbarConfig>());\n  map.AddWebUIConfig(std::make_unique<zan::ZanShellUIConfig>());",
-    "chrome_web_ui_configs:register"
-  );
-  return out;
-});
-
-patchFile("chrome/browser/ui/webui/BUILD.gn", '"//chrome/browser/ui/zan"', (src) =>
-  replaceOnce(
-    src,
-    '    "//chrome/browser/glic",\n    "//chrome/browser/ui/webui/about",',
-    '    "//chrome/browser/glic",\n    "//chrome/browser/ui/webui/about",\n    "//chrome/browser/ui/zan",',
-    "webui_build_gn:zan_dep"
   )
 );
 

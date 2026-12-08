@@ -1,63 +1,53 @@
 # Zan
 
-Arc-inspired desktop browser built on a prebuilt Chromium M159 (`//chrome`) host and a hot-reloadable WebUI shell.
+Arc-inspired desktop browser built on Chromium M159 (`//chrome`) and a 100% **Pion + Invar native GPU UI** (zero React / WebUI).
 
-## Quick Start (Zero Chromium Compilation)
+## Quick Start & Local Verification
 
-Prerequisites: **Node.js 20+** (macOS Apple Silicon or Windows x64).
+Prerequisites: **Node.js 20+**, **Python 3**, **Clang/C++20**, and the pinned **Pion** toolchain (`ui/deps.env`; macOS Apple Silicon or Windows x64).
 
 ```bash
 git clone git@github.com:AFK-surf/zan.git
 cd zan
-node shell/scripts/dev.mjs
-```
 
-`dev.mjs` automatically:
-1. Syncs the pinned prebuilt Chromium host from Cloudflare R2 (`engine-manifest.json`, ~185–210 MB, SHA-256 verified, ~10–15s on first run, cached in `.engine/`).
-2. Launches Zan with `--zan-shell-dir=shell/public` and an isolated dev profile (`.zan-dev-profile/`).
-3. Lets you edit `shell/public/*` (or build any Vite/React/Svelte bundle into a directory) and click **⚡** (or call `window.zan.reloadShell()`) for instant UI hot reload without restarting Chromium.
+# 1. Fetch pinned Invar dependency (ui/deps.env)
+bash ui/scripts/fetch-deps.sh
 
-You can point `--shell-dir` at any local build output:
+# 2. Run offline C++20/Python suites, Pion UI tests, build native GPU cdylib, and run AppKit smoke (macOS)
+bash ui/scripts/verify-native-ui.sh
 
-```bash
-node shell/scripts/dev.mjs --shell-dir ./path/to/dist
+# 3. Verify real Chromium M159 native GPU boot (zero --zan-invar-ui flag, 0 legacy WebUI targets)
+node engine/scripts/e2e-real-engine.mjs \
+  --chromium-bin /path/to/Chromium \
+  --invar-lib ui/out/libzan_invar_shell.dylib
 ```
 
 ## Architecture
 
-- `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ overlay (`engine/overlay/chrome/browser/ui/zan/`), idempotent patcher (`engine/scripts/apply-patches.mjs`), GN profile generator (`engine/scripts/gen-args.mjs`), and R2 sync (`engine/scripts/sync-engine.mjs`). Chromium source is never committed to Git.
+- `ui/` — 100% Pion + Invar native GPU browser UI (`ui/packages/zan_shell`, self-contained MIT `ui/packages/shell_ui` & `ui/packages/proto`, pinned dependency manifest `ui/deps.env`, and `ui/scripts/verify-native-ui.sh`). Compiles to `libzan_invar_shell.dylib` (macOS arm64) and `zan_invar_shell.dll` (Windows x64) embedded directly inside Chromium's `BrowserView`.
+- `installer/` — Standalone Pion + Invar D3D11 Windows single-file installer UI (`installer/ui`, packed into `ZANSFX02` with Go `updater/cmd/zan-setup`).
+- `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ overlay (`engine/overlay/chrome/browser/ui/zan/`), idempotent patcher (`engine/scripts/apply-patches.mjs`, budgeted to ≤ 24 upstream Chromium files — currently 20/24 after deleting legacy WebUI — and verifiable cold/2×-idempotent via `node engine/scripts/verify-m159-patches.mjs`), real-engine E2E (`engine/scripts/e2e-real-engine.mjs`), GN profile generator (`engine/scripts/gen-args.mjs`), and R2 sync (`engine/scripts/sync-engine.mjs`). Chromium source is never committed to Git.
   - Preserves Chromium's native multi-process launcher, sandbox, Helpers, `BrowserView`, `TabStripModel`, native M159 Split View, `ExtensionsToolbarDesktop` (full Chrome Extension MV3 support), and Autofill anchors.
-  - Keeps custom C++ logic primarily in `engine/overlay/chrome/browser/ui/zan/` alongside an idempotent patcher (`engine/scripts/apply-patches.mjs`, budgeted to ≤ 22 upstream Chromium files and verifiable cold/2×-idempotent via `node engine/scripts/verify-m159-patches.mjs`) so incremental host rebuilds stay ~1 min on macOS and ~4 min on ephemeral GCP Windows snapshots.
-  - Mounts `chrome://zan-shell.top-chrome/` inside `VerticalTabStripRegionView` (plus window-level `ZanOverlayWidget` and `ZanPeekWidget`) and gates all host control via `ZanShellWebContentsTag` (`WebContentsUserData`). Ordinary tabs navigating to that URL receive `"host_unavailable"` with zero tab-strip observation or control.
-- `shell/` — Hot-reloadable Arc UI starter (`shell/public/`, TypeScript host contract `shell/host-api.d.ts`, `shell/scripts/dev.mjs`, real-engine E2E harness `shell/scripts/e2e-real-engine.mjs`, `shell/README.md`).
+  - Mounts `ZanShellView` (`views::View` + `ZanInvarSidebar`) inside `VerticalTabStripRegionView` alongside window-level `ZanOverlayWidget` (Command Palette, Omnibox, Tab Search, Settings) and `ZanPeekWidget`. Fails open to Chromium's native top toolbar if the native GPU library is unavailable.
+- `updater/` — Go auto-updater (`zan-updater`), Windows native launcher (`ZanLauncher.exe`), and `ZANSFX02` single-file installer (`zan-setup`).
 - `AGENTS.md` — Repository development, patch-budget, review, and release rules.
-- `engine-manifest.json` — Locks the prebuilt host version and per-platform SHA-256 checksums.
+- `engine-manifest.json` — Locks the prebuilt host version, `appVersion`, and per-platform SHA-256 checksums.
 
-## Host API (`window.zan`, Protocol v1)
+## Release Packaging (macOS DMG & Windows Installer)
 
-Full TypeScript definitions live in [`shell/host-api.d.ts`](./shell/host-api.d.ts):
-
-- `connect()` → `{ hostProtocol, chromiumVersion, shellDir, capabilities }`
-- `getSnapshot()` / `on("snapshot", cb)` → live tabs (`id`, `index`, `title`, `url`, `pinned`, `active`, `loading`, `splitId`), `activeTabId`, `sidebar` (`collapsed`, `width`, `captionInset`)
-- `activateTab(id)`, `createTab(url?)`, `closeTab(id)`, `moveTab(id, toIndex)`, `setTabPinned(id, pinned)`
-- `toggleSplit(id)` — M159 native 2-pane Split View
-- `navigate(url, id?)`, `executeCommand(cmd)`, `setSidebarCollapsed(collapsed)`, `reloadShell()`
-
-## Release Packaging (macOS DMG & Windows One-Click Installer)
-
-Build standalone double-clickable installers directly from the pinned R2 Chromium host and built `shell/public` (zero Chromium compilation):
+Build standalone double-clickable installers from a Stage 3C+ Chromium M159 host and built Pion + Invar native GPU library (`libzan_invar_shell.dylib` / `zan_invar_shell.dll`):
 
 ```bash
 # macOS arm64 (Zan.app + drag-to-Applications .dmg + .tar.gz + SHA-256)
 # Optional AFK Developer ID signing & notarization (source so ZAN_MACOS_* exports reach package-mac.mjs):
 #   KEYCHAIN_PASSWORD_AFK=... source scripts/release/configure-afk-signing.sh
-node scripts/release/package-mac.mjs --version 0.3.0
+node scripts/release/package-mac.mjs --version 0.3.4 --chromium-app /path/to/Chromium.app --invar-lib ui/out/libzan_invar_shell.dylib
 
-# Windows x64 (one-click NSIS Zan-Setup-<ver>-win32-x64.exe + portable .zip + SHA-256)
-node scripts/release/package-win.mjs --version 0.3.0
+# Windows x64 (NSIS LZMA or ZANSFX02 single-file installer + portable .zip + SHA-256)
+node scripts/release/package-win.mjs --version 0.3.4 --chromium-dir /path/to/chrome-win --invar-lib ui/out/zan_invar_shell.dll
 ```
 
-Tagging `v*` or running **Actions → Release Zan** builds and publishes macOS arm64 (signed & notarized via AFK's Mac Studio `tartelet` runner when `KEYCHAIN_PASSWORD_AFK` is configured) and Windows x64 (`Zan-Setup-*.exe` + portable `.zip`) to GitHub Releases with `SHA256SUMS.txt`.
+Tagging `v*` or running **Actions → Release Zan** builds and publishes macOS arm64 (signed & notarized when `KEYCHAIN_PASSWORD_AFK` is configured) and Windows x64 (`Zan-Setup-*.exe` + portable `.zip`) to GitHub Releases with `SHA256SUMS.txt`.
 
 ## Website (`site/`)
 
@@ -71,4 +61,4 @@ Tagging `v*` or running **Actions → Release Zan** builds and publishes macOS a
 Only needed when changing `engine/overlay/` C++ bridge code or bumping `engine/VERSION`:
 
 - **macOS arm64**: Apply `node engine/scripts/apply-patches.mjs <chromium/src>`, run `autoninja -C out/Release chrome`, package with `engine/scripts/package-mac.sh`, upload to R2 `zan-engine`, and update `engine-manifest.json`.
-- **Windows x64**: Boot an ephemeral `c2d-highcpu-32` VM from the warm GCP snapshot `zan-win-m159-warm-v1`, apply `apply-patches.mjs`, run `autoninja -C out\Release chrome`, upload zip to R2, and destroy the VM + temp disk.
+- **Windows x64**: Boot an ephemeral `c2d-highcpu-32` VM from the warm GCP snapshot `zan-win-m159-warm-v1`, apply `apply-patches.mjs` (automatically prunes retired overlay files and unpatches legacy WebUI hooks), run `autoninja -C out\Release chrome`, upload zip to R2, and destroy the VM + temp disk.
