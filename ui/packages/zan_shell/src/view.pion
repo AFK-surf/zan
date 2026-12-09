@@ -824,6 +824,185 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
   )
 }
 
+fn zan_max_inline_pinned_extensions(win_w : Double, leading_inset : Double) -> Int {
+  let eff_w = if win_w > 0.0 { win_w.to_int() } else { 240 }
+  let lead = if leading_inset > 8.0 { leading_inset.to_int() } else { 8 }
+  let remaining = eff_w - lead - 184
+  if remaining < 28 {
+    return 0
+  }
+  let slots = remaining / 28
+  if slots > 4 { 4 } else { slots }
+}
+
+fn zan_inline_pinned_extensions(store : SidebarStore, win_w : Double) -> Array[ExtensionItem] {
+  let exts = store.extensions.get()
+  if exts.length() == 0 {
+    return []
+  }
+  let lead = store.leading_inset.get().to_double()
+  let max_inline = zan_max_inline_pinned_extensions(win_w, lead)
+  let out : Array[ExtensionItem] = []
+  if max_inline <= 0 {
+    return out
+  }
+  for ext in exts {
+    if ext.pinned && out.length() < max_inline {
+      out.push(ext)
+    }
+  }
+  out
+}
+
+fn zan_extension_active_icon_color() -> Int64 {
+  if lg::is_dark() { lg::surface().ink } else { lg::prominent_accent_fill(lg::surface().accent, high_contrast=true) }
+}
+
+fn zan_extension_icon_face(parent : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, icon_radius : Double) -> Unit {
+  shell_ui::shell_site_icons_ensure_registered()
+  let icon_key_by = fn() -> Option[String] { shell_ui::shell_site_icon_raw_scoped(store.favicon_scope.get(), ext_by().icon_key) }
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    slot.show(fn() { icon_key_by().is_some() }, at_once=true, fn(img_wrap : view::View) -> Unit {
+      let _ = img_wrap.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(icon_radius)).clips(view::Live::Is(true)).rigid().image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        match icon_key_by() {
+          Some(k) => Some((k, "", 0))
+          None => None
+        }
+      })).image_contains(view::Live::Is(true))
+    })
+    slot.show(fn() { icon_key_by().is_none() }, at_once=true, fn(mono : view::View) -> Unit {
+      let _ = mono.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
+      let _ = <ui::Text in={mono} size={10.0} weight={600} color_by=>{if ext_by().enabled { lg::surface().ink } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }} text_by=>{
+        let n = ext_by().name.trim()
+        if n.length() > 0 { n.slice(0, 1) } else { "E" }
+      } />
+    })
+  })
+}
+
+fn build_sidebar_extensions_trailing(top : view::View, root : view::View, store : SidebarStore) -> Unit {
+  top.show(fn() { store.extensions.get().length() > 0 }, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid()
+    wrap.each(fn() { zan_inline_pinned_extensions(store, root.window_w()) }, fn(ext : ExtensionItem) { ext.id }, fn(slot : view::View, ext_sig : signals::Signal[ExtensionItem]) -> Unit {
+      let _ = slot.rigid()
+      let _ = headless::button(
+        slot,
+        fn() {
+          let e = ext_sig.get()
+          if e.tooltip != "" { e.tooltip } else { e.name }
+        },
+        fn(btn_view : view::View) -> Unit {
+          let e = ext_sig.untracked()
+          if !e.enabled { return }
+          store.extensions_menu_open.set(false)
+          let (rx, ry, rw, rh) = btn_view.rect()
+          (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, rx.to_int(), ry.to_int(), rw.to_int(), rh.to_int()))
+        },
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let _ = b.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
+            if !btn.disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+          }))
+          zan_extension_icon_face(b, store, fn() { ext_sig.get() }, 2.0)
+          b.show(fn() { ext_sig.get().badge_text != "" }, at_once=true, fn(badge : view::View) -> Unit {
+            let _ = badge.height(view::Live::Is(Some(10.0))).padding(view::Live::Is((2.0, 0.0, 2.0, 0.0))).radius(view::Live::Is(2.0)).rigid().ground(view::Live::By(fn() { lg::prominent_accent_fill(lg::surface().accent, high_contrast=true) }))
+            let _ = <ui::Text in={badge} size={7.5} weight={700} color_by=>{0xFFFFFFFFL} text_by=>{ext_sig.get().badge_text} />
+          })
+        },
+        disabled=fn() { !ext_sig.get().enabled },
+      )
+    }, at_once=true)
+    let _ = headless::button(
+      wrap,
+      fn() { "Extensions" },
+      fn(_ev) -> Unit {
+        let next = !store.extensions_menu_open.untracked()
+        if next {
+          store.active_folder_menu_id.set("")
+          store.archive_drawer_open.set(false)
+          if store.new_folder_open.untracked() {
+            store.new_folder_open.set(false)
+            store.new_folder_field.set("")
+            store.status_notice.set("")
+          }
+        }
+        store.extensions_menu_open.set(next)
+      },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let _ = b.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
+          if store.extensions_menu_open.get() || btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+        }))
+        let _ = shell_ui::shell_icon_by(b, fn() { shell_ui::ICON_LAYERS }, size=14.0, color_by=fn() {
+          if store.extensions_menu_open.get() { zan_extension_active_icon_color() } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }
+        })
+      },
+    )
+  })
+}
+
+fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : SidebarStore) -> Unit {
+  sb.show(fn() { store.extensions_menu_open.get() && store.extensions.get().length() > 0 }, at_once=true, fn(tray : view::View) -> Unit {
+    let _ = tray.padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).gap(view::Live::Is(4.0)).radius(view::Live::Is(12.0)).max_height(view::Live::Is(Some(220.0))).clips(view::Live::Is(true)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) })).on_key(fn(k : view::Key) -> Bool {
+      if k.mods == 0 && k.code == ui::key_escape {
+        store.extensions_menu_open.set(false)
+        true
+      } else { false }
+    })
+    let _ = ui::scroll_box(tray, fn(sc : view::View) -> Unit {
+      let _ = sc.gap(view::Live::Is(2.0))
+      sc.each(fn() { store.extensions.get() }, fn(ext : ExtensionItem) { ext.id }, fn(row : view::View, ext_sig : signals::Signal[ExtensionItem]) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).rigid()
+        let _ = headless::button(
+          row,
+          fn() { ext_sig.get().name },
+          fn(btn_view : view::View) -> Unit {
+            let e = ext_sig.untracked()
+            if !e.enabled { return }
+            let (rx, ry, rw, rh) = btn_view.rect()
+            store.extensions_menu_open.set(false)
+            (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, rx.to_int(), ry.to_int(), rw.to_int(), rh.to_int()))
+          },
+          fn(b : view::View, btn : headless::Button) -> Unit {
+            let _ = b.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).gap(view::Live::Is(8.0)).radius(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).ground(view::Live::By(fn() {
+              if !btn.disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+            }))
+            zan_extension_icon_face(b, store, fn() { ext_sig.get() }, 4.0)
+            let _ = <ui::Text in={b} size={12.0} color_by=>{if ext_sig.get().enabled { lg::surface().ink } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }} text_by=>{ext_sig.get().name} />.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true))
+          },
+          disabled=fn() { !ext_sig.get().enabled },
+        )
+        row.show(fn() { ext_sig.get().can_pin && !store.is_off_the_record.get() }, at_once=true, fn(pin_wrap : view::View) -> Unit {
+          let _ = pin_wrap.rigid()
+          let _ = headless::button(
+            pin_wrap,
+            fn() {
+              let e = ext_sig.get()
+              if e.pinned { "Unpin " + e.name } else { "Pin " + e.name }
+            },
+            fn(_ev) -> Unit {
+              let e = ext_sig.untracked()
+              if !e.can_pin || store.is_off_the_record.untracked() { return }
+              (store.invoke)("setExtensionPinned", json_obj_extension_pin(e.id, !e.pinned))
+            },
+            fn(pb : view::View, pbtn : headless::Button) -> Unit {
+              let _ = pb.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(32.0))).radius(view::Live::Is(12.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
+                if pbtn.hovered() || pbtn.pressed() { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+              }))
+              let _ = shell_ui::shell_icon_by(pb, fn() { shell_ui::ICON_PIN }, size=12.0, color_by=fn() {
+                if ext_sig.get().pinned { zan_extension_active_icon_color() } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }
+              })
+            },
+          )
+        })
+      }, at_once=true)
+    })
+    sidebar_flat_footer_btn(tray, fn() { "Manage Extensions" }, fn() {
+      store.extensions_menu_open.set(false)
+      (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
+    }, font_size=11.5)
+  })
+}
+
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Follow Chromium host dark mode (`--force-dark-mode` / OS theme) and explicit Settings theme override.
@@ -945,6 +1124,21 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     top_inset=Some(fn() { store.top_inset.get().to_double() }),
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
     on_drag_rect=Some(store.set_drag_rect),
+    top_trailing_slot=Some(fn(top : view::View) -> Unit {
+      build_sidebar_extensions_trailing(top, root, store)
+    }),
+    top_trailing_reserved=Some(fn() -> Double {
+      let exts = store.extensions.get()
+      if exts.length() == 0 {
+        0.0
+      } else {
+        let pinned = zan_inline_pinned_extensions(store, root.window_w())
+        ((pinned.length() + 1) * 28).to_double()
+      }
+    }),
+    top_banner_slot=Some(fn(sb : view::View) -> Unit {
+      build_sidebar_extensions_tray(sb, root, store)
+    }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
       let _ = bar.box(fn(left : view::View) -> Unit {
@@ -1028,6 +1222,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // preedit inside New Folder).
   let _ = root.on_key(fn(k : view::Key) -> Bool {
     if k.mods == 0 && k.code == ui::key_escape {
+      if store.extensions_menu_open.untracked() {
+        store.extensions_menu_open.set(false)
+        return true
+      }
       if store.active_folder_menu_id.untracked() != "" {
         store.active_folder_menu_id.set("")
         return true

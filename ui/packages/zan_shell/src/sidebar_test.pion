@@ -9,6 +9,7 @@
 // - Light & Dark Apple UI layout/contrast assertions at 240x800
 
 import "lg"
+import "pixels"
 import "signals"
 import "ui"
 import "view"
@@ -2447,4 +2448,121 @@ test "Real Chromium AutocompleteController Omnibox: live suggestions, dedup with
   ov_commit_omnibox_item(hist_store, 0)
   debug_assert(hist_calls.contains("navigate:{\"url\":\"https://math.example/\"}"), "Cmd+L picking History row must invoke navigate")
   t.dispose()
+}
+
+test "Extensions Toolbar: pinned 1Password icon + live PNG drawlist, triggerExtensionAction popup, overflow pin/manage, drag rect shrink, Command Palette" {
+  shell_ui::shell_site_icons_clear()
+  let calls : Array[String] = []
+  let drag_w : signals::Ref[Double] = signals::ref_new(-1.0)
+  let store = SidebarStore::new(
+    60,
+    fn(m : String, p : String) { calls.push(m + ":" + p) },
+    fn(_x, _y, w, _h) { drag_w.v = w },
+  )
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=700.0, theme=lg::ui_theme)
+
+  // Baseline with 0 extensions keeps full drag rect width:
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t.draw()
+  let baseline_drag_w = drag_w.v
+  debug_assert(baseline_drag_w > 50.0, "Baseline drag rect width expected > 50pt, got " + baseline_drag_w.to_string())
+
+  // Feed a real valid 69-byte 1x1 RGB (#1A8CFF) PNG with valid zlib Adler32 & CRC32 chunks:
+  let png_bytes_arr : Array[Int] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+    0x54, 0x78, 0x9C, 0x63, 0x90, 0xEA, 0xF9, 0x0F,
+    0x00, 0x02, 0x69, 0x01, 0xA6, 0x92, 0xB3, 0x74,
+    0x15, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+  ]
+  let png_1p = Bytes::new(png_bytes_arr.length())
+  for i in 0..<png_bytes_arr.length() {
+    png_1p[i] = png_bytes_arr[i].to_byte()
+  }
+  let hash_1p = proto::favicon_hash(png_1p)
+  shell_ui::shell_site_icon_put_scoped("p:Default", "ext:w1:onepassword", hash_1p, png_1p)
+
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}],\"extensions\":[{\"id\":\"onepassword\",\"name\":\"1Password\",\"tooltip\":\"1Password – Locked\",\"badgeText\":\"!\",\"pinned\":true,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:onepassword\"},{\"id\":\"ublock\",\"name\":\"uBlock\",\"tooltip\":\"uBlock\",\"badgeText\":\"\",\"pinned\":false,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:ublock\"},{\"id\":\"forced\",\"name\":\"CorpPolicy\",\"tooltip\":\"CorpPolicy\",\"badgeText\":\"\",\"pinned\":false,\"canPin\":false,\"enabled\":false,\"hasPopup\":false,\"iconKey\":\"ext:w1:forced\"}]}",
+  ))
+  t.draw()
+  // Drag rect shrinks by inline pinned (28pt) + puzzle button (28pt) = 56pt so extension icons stay clickable:
+  debug_assert(drag_w.v < baseline_drag_w - 50.0, "Drag rect must shrink when extension buttons appear")
+
+  // Real live PNG for 1Password is rendered in the drawlist and passes full CRC + zlib PNG decode (1x1 #1A8CFF):
+  let dl = t.drawlist()
+  debug_assert(dl.contains("fvicon:" + hash_1p), "Pinned 1Password extension icon PNG must be rendered in sidebar drawlist")
+  debug_assert(t.failed_images().length() == 0, "1Password extension PNG must decode without failure")
+  match ui::image_bytes_for("fvicon:" + hash_1p) {
+    Some(stored) =>
+      match pixels::decode_png(stored) {
+        Some((pw, ph, rgba)) =>
+          debug_assert(
+            pw == 1 && ph == 1 && rgba.length() == 4 && rgba[0] == (26).to_byte() && rgba[1] == (140).to_byte() && rgba[2] == (255).to_byte() && rgba[3] == (255).to_byte(),
+            "Decoded 1Password PNG must be 1x1 #1A8CFF RGBA",
+          )
+        None => debug_assert(false, "Registered 1Password PNG must pass full CRC + zlib decode")
+      }
+    None => debug_assert(false, "1Password PNG bytes must be registered in Invar image registry")
+  }
+
+  // Clicking inline pinned 1Password button sends exact laid-out rect coordinates:
+  let r_1p = t.get(view::Role::Button, label="1Password – Locked").rect
+  t.click(view::Role::Button, label="1Password – Locked")
+  t.draw()
+  let want_1p = "triggerExtensionAction:{\"id\":\"onepassword\",\"x\":\{r_1p.0.to_int()},\"y\":\{r_1p.1.to_int()},\"w\":\{r_1p.2.to_int()},\"h\":\{r_1p.3.to_int()}}"
+  debug_assert(calls.contains(want_1p), "Inline trigger must send exact laid-out rect: want=" + want_1p + " got=" + calls.join(","))
+
+  // Clicking Extensions puzzle button opens overflow tray -> Light & Dark contrast gates pass, disabled ext cannot fire, force-pinned hides Pin:
+  calls.clear()
+  t.click(view::Role::Button, label="Extensions")
+  t.draw()
+  debug_assert(store.extensions_menu_open.untracked(), "Extensions tray must open")
+  debug_assert(t.contrast_faults().length() == 0, "Extensions tray passes Light contrast gate: " + t.contrast_faults().join("; "))
+  debug_assert(t.get(view::Role::Button, label="CorpPolicy").disabled, "Disabled extension row must report AX disabled=true")
+  debug_assert(t.query(view::Role::Button, label="Pin CorpPolicy") is None, "Force-pinned extension (canPin=false) must hide Pin button")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"darkMode\":true,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}],\"extensions\":[{\"id\":\"onepassword\",\"name\":\"1Password\",\"tooltip\":\"1Password – Locked\",\"badgeText\":\"!\",\"pinned\":true,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:onepassword\"},{\"id\":\"ublock\",\"name\":\"uBlock\",\"tooltip\":\"uBlock\",\"badgeText\":\"\",\"pinned\":false,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:ublock\"}]}",
+  ))
+  t.draw()
+  t.advance(1000.0)
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "Extensions tray passes Dark contrast gate: " + t.contrast_faults().join("; "))
+  t.click(view::Role::Button, label="Pin uBlock")
+  t.draw()
+  debug_assert(calls.contains("setExtensionPinned:{\"id\":\"ublock\",\"pinned\":true}"), "Pinning uBlock must dispatch setExtensionPinned: " + calls.join(","))
+  t.click(view::Role::Button, label="Manage Extensions")
+  t.draw()
+  debug_assert(calls.contains("executeCommand:{\"command\":\"openExtensions\"}"), "Manage Extensions must invoke openExtensions: " + calls.join(","))
+  debug_assert(!store.extensions_menu_open.untracked(), "Manage Extensions closes tray")
+
+  // Reopen tray and verify Profile switch closes it cleanly:
+  t.click(view::Role::Button, label="Extensions")
+  t.draw()
+  debug_assert(store.extensions_menu_open.untracked(), "Tray reopened")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Profile 2\",\"faviconScope\":\"p:Profile 2\",\"activeSpaceId\":\"sp-2\",\"activeTabId\":2,\"spaces\":[{\"id\":\"sp-2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"tabs\":[{\"id\":2,\"title\":\"Other\",\"url\":\"https://example.org\",\"active\":true,\"spaceId\":\"sp-2\"}],\"extensions\":[{\"id\":\"otherext\",\"name\":\"Other\",\"pinned\":false}]}",
+  ))
+  t.draw()
+  debug_assert(!store.extensions_menu_open.untracked(), "Switching Profile must close Extensions tray")
+
+  // Command Palette surfaces Extensions action:
+  let ov_calls : Array[String] = []
+  let ov_store = SidebarStore::new(61, fn(m : String, p : String) { ov_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"Extensions\"}}",
+  ))
+  let cb_items = ov_build_command_bar_items(ov_store)
+  debug_assert(cb_items.length() > 0 && cb_items[0].id == "open_extensions", "Command Palette query 'Extensions' must surface open_extensions first")
+  ov_execute_command_bar_item(ov_store, cb_items[0])
+  debug_assert(ov_calls.contains("executeCommand:{\"command\":\"openExtensions\"}"), "Executing Extensions command must invoke openExtensions")
+
+  t.dispose()
+  shell_ui::shell_site_icons_clear()
 }

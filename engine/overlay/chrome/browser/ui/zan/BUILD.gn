@@ -57,6 +57,9 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_extension_actions.cc",
+    "zan_extension_actions.h",
+    "zan_extensions_policy.h",
     "zan_favicon_policy.h",
     "zan_invar_abi.h",
     "zan_invar_loader.cc",
@@ -100,6 +103,7 @@ source_set("zan") {
     "//chrome/browser/autocomplete",
     "//chrome/browser/bookmarks",
     "//chrome/browser/content_settings:content_settings_factory",
+    "//chrome/browser/extensions",
     "//chrome/browser/favicon",
     "//chrome/browser/history",
     "//chrome/browser/media/webrtc",
@@ -123,6 +127,7 @@ source_set("zan") {
     "//chrome/browser/ui/tabs:tab_enums",
     "//chrome/browser/ui/tabs:tab_strip",
     "//chrome/browser/ui/toolbar",
+    "//chrome/browser/ui/views/extensions:extension_popup",
     "//chrome/browser/ui/views/frame:browser_view_header",
     "//chrome/browser/ui/views/frame:contents_web_view",
     "//chrome/browser/ui/views/page_info",

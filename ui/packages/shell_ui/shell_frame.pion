@@ -1911,6 +1911,9 @@ fn build_sidebar_contents(
   footer_slot~ : Option[(view::View) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  top_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  top_trailing_reserved~ : Option[() -> Double] = None,
+  top_banner_slot~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
@@ -2855,6 +2858,9 @@ pub fn build_embedded_sidebar(
   footer_slot~ : Option[(view::View) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  top_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  top_trailing_reserved~ : Option[() -> Double] = None,
+  top_banner_slot~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let tabs_scroll = view::Scroll::new()
@@ -2929,13 +2935,17 @@ pub fn build_embedded_sidebar(
         .height(view::Live::Is(Some(SHELL_TOP_ROW_H)))
         match on_drag_rect {
           Some(report_drag) => {
-            spacer.reacts(fn() { (root.window_w(), eff_leading_inset(), eff_top_inset()) }, fn(triple : (Double, Double, Double)) -> Unit {
-              let (ww, inset, top_y) = triple
+            let extra_right = match top_trailing_reserved {
+              Some(f) => f
+              None => fn() { 0.0 }
+            }
+            spacer.reacts(fn() { (root.window_w(), eff_leading_inset(), eff_top_inset(), extra_right()) }, fn(quad : (Double, Double, Double, Double)) -> Unit {
+              let (ww, inset, top_y, ext_r) = quad
               let eff_w = if ww > 0.0 { ww } else { 240.0 }
               let lead = if inset > SP_8 { inset } else { SP_8 }
-              // Drag strip spans the empty space between Toggle Sidebar (32pt) and Back/Forward/Reload (3 * 32pt = 96pt).
+              // Drag strip spans the empty space between Toggle Sidebar (32pt) and Back/Forward/Reload (3 * 32pt = 96pt) plus any inline extension buttons.
               let rx = lead + SP_32
-              let reserved_right = SP_2 + SP_32 * 3.0
+              let reserved_right = SP_2 + SP_32 * 3.0 + (if ext_r > 0.0 { ext_r } else { 0.0 })
               let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
               report_drag(rx, top_y, rw, SHELL_TOP_ROW_H)
             })
@@ -2968,7 +2978,16 @@ pub fn build_embedded_sidebar(
         label_by=fn() { if model.loading() { "Stop Loading" } else { "Reload" } },
         icon_by=fn() { if model.loading() { ICON_CLOSE } else { ICON_RELOAD } },
       )
+      match top_trailing_slot {
+        Some(build_trailing) => build_trailing(top)
+        None => ()
+      }
     })
+
+    match top_banner_slot {
+      Some(build_banner) => build_banner(sb)
+      None => ()
+    }
 
     let _ = sb.box(fn(tabs : view::View) -> Unit {
       let _ = tabs.fill().gap(view::Live::Is(SP_8)).min_height(view::Live::Is(Some(0.0)))

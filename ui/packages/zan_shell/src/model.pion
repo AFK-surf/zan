@@ -78,6 +78,19 @@ pub struct OmniMatchItem {
 }
 
 #derive(Eq)
+pub struct ExtensionItem {
+  pub id : String
+  pub name : String
+  pub tooltip : String
+  pub badge_text : String
+  pub pinned : Bool
+  pub can_pin : Bool
+  pub enabled : Bool
+  pub has_popup : Bool
+  pub icon_key : String
+}
+
+#derive(Eq)
 pub struct OverlayState {
   pub open : Bool
   pub seq : Int
@@ -118,6 +131,7 @@ pub struct SidebarSnapshot {
   pub omnibox_seq : Int
   pub omnibox_query : String
   pub omnibox_matches : Array[OmniMatchItem]
+  pub extensions : Array[ExtensionItem]
   pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
   pub favorites : Array[FavoriteItem]
@@ -149,6 +163,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     omnibox_seq: 0,
     omnibox_query: "",
     omnibox_matches: [],
+    extensions: [],
     profiles: [],
     spaces: [],
     favorites: [],
@@ -436,6 +451,35 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         }
         _ => ()
       }
+      let is_otr = json_bool(root, "isOffTheRecord", false)
+      let extensions : Array[ExtensionItem] = []
+      match root.get("extensions") {
+        Some(codec::Json::Array(items)) => {
+          for item in items {
+            match item {
+              codec::Json::Object(em) => {
+                let eid = json_str(em, "id", "")
+                if eid != "" {
+                  let ename = json_str(em, "name", eid)
+                  extensions.push(ExtensionItem::{
+                    id: eid,
+                    name: ename,
+                    tooltip: json_str(em, "tooltip", ename),
+                    badge_text: json_str(em, "badgeText", ""),
+                    pinned: json_bool(em, "pinned", false),
+                    can_pin: !is_otr && json_bool(em, "canPin", true),
+                    enabled: json_bool(em, "enabled", true),
+                    has_popup: json_bool(em, "hasPopup", false),
+                    icon_key: json_str(em, "iconKey", "ext:" + eid),
+                  })
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
       SidebarSnapshot::{
         window_id: json_str(root, "windowId", ""),
         active_profile_id: json_str(root, "activeProfileId", ""),
@@ -457,6 +501,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         omnibox_seq,
         omnibox_query,
         omnibox_matches,
+        extensions,
         profiles,
         spaces,
         favorites,
@@ -516,6 +561,25 @@ pub fn json_obj_omnibox_query(query : String, seq : Int, is_new_tab : Bool) -> S
   m.set("query", codec::Json::string(query))
   m.set("seq", codec::Json::number(seq.to_double()))
   m.set("newTab", if is_new_tab { codec::Json::True } else { codec::Json::False })
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"id": ..., "x": ..., "y": ..., "w": ..., "h": ...}` for `triggerExtensionAction`.
+pub fn json_obj_extension_trigger(id : String, x : Int, y : Int, w : Int, h : Int) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::string(id))
+  m.set("x", codec::Json::number(x.to_double()))
+  m.set("y", codec::Json::number(y.to_double()))
+  m.set("w", codec::Json::number(w.to_double()))
+  m.set("h", codec::Json::number(h.to_double()))
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"id": ..., "pinned": ...}` for `setExtensionPinned`.
+pub fn json_obj_extension_pin(id : String, pinned : Bool) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("id", codec::Json::string(id))
+  m.set("pinned", if pinned { codec::Json::True } else { codec::Json::False })
   codec::Json::object(m).stringify()
 }
 
@@ -623,6 +687,8 @@ pub struct SidebarStore {
   pub archive_page : signals::Signal[Int]
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
+  pub extensions_menu_open : signals::Signal[Bool]
+  pub extensions : signals::Signal[Array[ExtensionItem]]
   pub active_folder_menu_id : signals::Signal[String]
   pub status_notice : signals::Signal[String]
   pub confirm_delete_profile_id : signals::Signal[String]
@@ -701,6 +767,8 @@ pub fn SidebarStore::new(
     archive_page: signals::signal(0),
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
+    extensions_menu_open: signals::signal(false),
+    extensions: signals::signal([]),
     active_folder_menu_id: signals::signal(""),
     status_notice: signals::signal(""),
     confirm_delete_profile_id: signals::signal(""),
@@ -1335,7 +1403,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.dark_mode.set(snap.dark_mode)
   self.active_tab_id.set(snap.active_tab_id)
   self.active_url.set(snap.active_url)
+  let prev_profile_id = self.active_profile_id.untracked()
   self.active_profile_id.set(snap.active_profile_id)
+  if snap.active_profile_id != prev_profile_id {
+    self.extensions_menu_open.set(false)
+  }
   self.active_space_id.set(snap.active_space_id)
   self.is_off_the_record.set(snap.is_off_the_record)
   let next_scope = if snap.favicon_scope != "" {
@@ -1353,6 +1425,12 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.top_toolbar_visible.set(snap.top_toolbar_visible)
   self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
   self.split_active.set(snap.split_active)
+  if snap.extensions != self.extensions.untracked() {
+    self.extensions.set(snap.extensions)
+  }
+  if snap.extensions.length() == 0 && self.extensions_menu_open.untracked() {
+    self.extensions_menu_open.set(false)
+  }
   if snap.sidebar_width == 0 || snap.sidebar_width >= 160 {
     self.sidebar_width.set(snap.sidebar_width)
   }

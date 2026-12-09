@@ -87,6 +87,7 @@ constexpr int IDC_SAVE_PAGE = 35004;
 constexpr int IDC_TAB_SEARCH = 40275;
 constexpr int IDC_TOGGLE_VERTICAL_TABS = 40299;
 constexpr int IDC_OPTIONS = 40015;
+constexpr int IDC_MANAGE_EXTENSIONS = 40022;
 constexpr int IDC_BACK = 33000;
 constexpr int IDC_FORWARD = 33001;
 constexpr int IDC_RELOAD = 33002;

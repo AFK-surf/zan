@@ -43,6 +43,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_extension_actions.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
@@ -138,6 +139,7 @@ int ResolveCommandId(const std::string& command) {
   if (command == "restoreTab") return IDC_RESTORE_TAB;
   if (command == "toggleDevTools") return IDC_DEV_TOOLS;
   if (command == "openSettings") return IDC_OPTIONS;
+  if (command == "openExtensions") return IDC_MANAGE_EXTENSIONS;
   if (command == "openDownloads") return IDC_SHOW_DOWNLOADS;
   if (command == "openBookmarks") return IDC_SHOW_BOOKMARK_MANAGER;
   if (command == "openHistory") return IDC_SHOW_HISTORY;
@@ -775,6 +777,11 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   if (omnibox_session_) {
     omnibox_session_->Reset();
   }
+  if (extensions_bridge_) {
+    extensions_bridge_->CloseActivePopup(
+        shell_view_ ? shell_view_->GetExtensionPopupAnchor() : nullptr);
+    extensions_bridge_->Reset();
+  }
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
@@ -1215,6 +1222,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   ReconcileActiveSpaceId();
   RefreshSharedStoreState();
   SyncAllOpenTabFavicons();
+  SyncExtensionsBridge();
   PushSnapshot();
 }
 
@@ -1345,6 +1353,7 @@ bool ZanInvarSidebar::Init() {
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   SyncAllOpenTabFavicons();
   PrefetchStoredFavicons();
+  SyncExtensionsBridge();
   PushSnapshot();
   return true;
 }
@@ -1385,11 +1394,16 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   SyncAllOpenTabFavicons();
   PrefetchStoredFavicons();
+  SyncExtensionsBridge();
   PushSnapshot();
   return true;
 }
 
 void ZanInvarSidebar::OnRemovedFromWidget() {
+  if (extensions_bridge_) {
+    extensions_bridge_->CloseActivePopup(
+        shell_view_ ? shell_view_->GetExtensionPopupAnchor() : nullptr);
+  }
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
@@ -2249,6 +2263,43 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
         .WriteText(base::UTF8ToUTF16(*text));
     Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "triggerExtensionAction") {
+    const std::string* ext_id = params.FindString("id");
+    if (!ext_id || ext_id->empty() || !active_browser || !shell_view_) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_extension"));
+      return;
+    }
+    if (!extensions_bridge_) {
+      SyncExtensionsBridge();
+    }
+    const int x = params.FindInt("x").value_or(0);
+    const int y = params.FindInt("y").value_or(0);
+    const int w = params.FindInt("w").value_or(28);
+    const int h = params.FindInt("h").value_or(28);
+    views::View* anchor = shell_view_->PrepareExtensionPopupAnchor(x, y, w, h);
+    const bool ok =
+        extensions_bridge_->TriggerAction(active_browser, *ext_id, anchor);
+    Reply(reply_surface_id, req_id, ok,
+          ok ? base::Value(true) : base::Value("extension_action_failed"));
+    return;
+  }
+
+  if (method == "setExtensionPinned") {
+    const std::string* ext_id = params.FindString("id");
+    const std::optional<bool> pinned = params.FindBool("pinned");
+    if (!ext_id || ext_id->empty() || !pinned.has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_extension"));
+      return;
+    }
+    if (!extensions_bridge_) {
+      SyncExtensionsBridge();
+    }
+    const bool ok = extensions_bridge_->SetPinned(*ext_id, *pinned);
+    Reply(reply_surface_id, req_id, ok,
+          ok ? base::Value(true) : base::Value("extension_pin_failed"));
     return;
   }
 
@@ -3192,6 +3243,27 @@ void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
   }
 }
 
+void ZanInvarSidebar::SyncExtensionsBridge() {
+  if (!extensions_bridge_) {
+    extensions_bridge_ = std::make_unique<ZanExtensionsBridge>(
+        base::BindRepeating(&ZanInvarSidebar::OnExtensionsChanged,
+                            weak_factory_.GetWeakPtr()));
+  }
+  extensions_bridge_->CloseActivePopup(
+      shell_view_ ? shell_view_->GetExtensionPopupAnchor() : nullptr);
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  Profile* active_profile =
+      active_browser ? active_browser->GetProfile() : nullptr;
+  extensions_bridge_->SetProfile(active_profile, GetFaviconScopeKey(),
+                                 window_id_);
+}
+
+void ZanInvarSidebar::OnExtensionsChanged() {
+  if (surface_id_ > 0) {
+    PushSnapshot();
+  }
+}
+
 void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,
                                          uint32_t /*mods*/) {
   // Host-level Cmd+K/T/W/L shortcuts pass through AppKit's performKeyEquivalent
@@ -3450,6 +3522,23 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("canGoBack", can_go_back);
   snap.Set("canGoForward", can_go_forward);
   snap.Set("tabs", std::move(tabs));
+  if (extensions_bridge_) {
+    BrowserWindowInterface* ext_browser = GetActiveBrowser();
+    TabStripModel* ext_model =
+        ext_browser ? ext_browser->GetTabStripModel() : nullptr;
+    content::WebContents* active_wc =
+        ext_model ? ext_model->GetActiveWebContents() : nullptr;
+    bool ext_icon_pushed = false;
+    snap.Set("extensions",
+             extensions_bridge_->BuildSnapshotList(active_wc, &ext_icon_pushed));
+#if BUILDFLAG(IS_WIN)
+    if (ext_icon_pushed) {
+      ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+    }
+#else
+    (void)ext_icon_pushed;
+#endif
+  }
   return snap;
 }
 
@@ -3478,6 +3567,11 @@ void ZanInvarSidebar::DetachSurface() {
   }
   if (omnibox_session_) {
     omnibox_session_->Reset();
+  }
+  if (extensions_bridge_) {
+    extensions_bridge_->CloseActivePopup(
+        shell_view_ ? shell_view_->GetExtensionPopupAnchor() : nullptr);
+    extensions_bridge_->Reset();
   }
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;

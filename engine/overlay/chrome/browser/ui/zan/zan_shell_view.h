@@ -59,6 +59,8 @@ class ZanShellView : public views::View {
   bool flyout_layout_active() const { return flyout_layout_active_; }
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   bool ResizeSidebarToWidth(int width);
+  views::View* PrepareExtensionPopupAnchor(int x, int y, int w, int h);
+  views::View* GetExtensionPopupAnchor() const;
   int reserved_top_caption_height() const {
     return leading_caption_inset_ > 0 ? top_caption_inset_ : 0;
   }
@@ -98,6 +100,7 @@ class ZanShellView : public views::View {
   std::unique_ptr<ZanPeekWidget> peek_;
   std::unique_ptr<ZanOverlayWidget> overlay_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
+  raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
   bool needs_fallback_toolbar_ = false;
 };
