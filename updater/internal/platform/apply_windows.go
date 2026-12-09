@@ -30,18 +30,17 @@ var (
 	procWaitForSingle  = modKernel32Win.NewProc("WaitForSingleObject")
 	procGetExitCode    = modKernel32Win.NewProc("GetExitCodeProcess")
 	procCloseHandleWin = modKernel32Win.NewProc("CloseHandle")
-	procGetCmdLineW    = modKernel32Win.NewProc("GetCommandLineW")
 )
 
 // GetRawWindowsCommandLine returns the verbatim Win32 GetCommandLineW() string (P0-3).
 func GetRawWindowsCommandLine() string {
-	ptr, _, _ := procGetCmdLineW.Call()
-	if ptr == 0 {
+	p := syscall.GetCommandLine()
+	if p == nil {
 		return ""
 	}
 	var u16 []uint16
 	for i := uintptr(0); ; i += 2 {
-		ch := *(*uint16)(unsafe.Pointer(ptr + i))
+		ch := *(*uint16)(unsafe.Add(unsafe.Pointer(p), i))
 		if ch == 0 {
 			break
 		}

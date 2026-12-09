@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/AFK-surf/zan/updater/internal/tree"
@@ -64,25 +66,60 @@ func TestZDelta_BuildApplyAndTamperRejection(t *testing.T) {
 	fwNew[16] ^= 0xff
 	_, _ = rand.Read(fwNew[len(fwNew)-16384:])
 
+	canSymlink := true
+	if runtime.GOOS == "windows" {
+		probeDir := t.TempDir()
+		if err := os.Symlink("target", filepath.Join(probeDir, "probe-link")); err != nil {
+			if os.Getenv("CI") == "" && errors.Is(err, syscall.Errno(1314)) {
+				canSymlink = false
+				t.Logf("running zdelta roundtrip without symlinks on unprivileged local Windows: %v", err)
+			} else {
+				t.Fatalf("os.Symlink probe failed unexpectedly: %v", err)
+			}
+		}
+	}
+
 	populate := func(root string, fw []byte, extraFile bool) {
-		_ = os.MkdirAll(filepath.Join(root, "Contents", "Frameworks", "CF.framework", "Versions", "1"), 0o755)
-		_ = os.MkdirAll(filepath.Join(root, "Contents", "Resources"), 0o755)
-		_ = os.WriteFile(filepath.Join(root, "Contents", "Resources", "icudtl.dat"), unchanged, 0o644)
-		_ = os.WriteFile(filepath.Join(root, "Contents", "Frameworks", "CF.framework", "Versions", "1", "CF"), fw, 0o755)
-		_ = os.Symlink("1", filepath.Join(root, "Contents", "Frameworks", "CF.framework", "Versions", "Current"))
-		_ = os.Symlink("Versions/Current/CF", filepath.Join(root, "Contents", "Frameworks", "CF.framework", "CF"))
+		if err := os.MkdirAll(filepath.Join(root, "Contents", "Frameworks", "CF.framework", "Versions", "1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "Contents", "Resources"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "Contents", "Resources", "icudtl.dat"), unchanged, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "Contents", "Frameworks", "CF.framework", "Versions", "1", "CF"), fw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if canSymlink {
+			if err := os.Symlink("1", filepath.Join(root, "Contents", "Frameworks", "CF.framework", "Versions", "Current")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.FromSlash("Versions/Current/CF"), filepath.Join(root, "Contents", "Frameworks", "CF.framework", "CF")); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if extraFile {
-			_ = os.WriteFile(filepath.Join(root, "Contents", "Resources", "zan-version.json"), []byte(`{"version":"0.3.1"}`), 0o644)
+			if err := os.WriteFile(filepath.Join(root, "Contents", "Resources", "zan-version.json"), []byte(`{"version":"0.3.1"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		} else {
-			_ = os.WriteFile(filepath.Join(root, "Contents", "Resources", "zan-version.json"), []byte(`{"version":"0.3.0"}`), 0o644)
+			if err := os.WriteFile(filepath.Join(root, "Contents", "Resources", "zan-version.json"), []byte(`{"version":"0.3.0"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
 	populate(oldDir, fwOld, false)
 	populate(newDir, fwNew, true)
 
+	plat := "darwin-arm64"
+	if runtime.GOOS == "windows" {
+		plat = "win32-x64"
+	}
 	deltaPath := filepath.Join(t.TempDir(), "test.zdelta")
-	stats, err := BuildDelta(oldDir, newDir, "darwin-arm64", "0.3.0", "0.3.1", deltaPath)
+	stats, err := BuildDelta(oldDir, newDir, plat, "0.3.0", "0.3.1", deltaPath)
 	if err != nil {
 		t.Fatalf("BuildDelta failed: %v", err)
 	}
@@ -101,7 +138,7 @@ func TestZDelta_BuildApplyAndTamperRejection(t *testing.T) {
 	if dm.ToTreeSHA256 != stats.ToTreeSHA {
 		t.Fatalf("tree hash mismatch: %s vs %s", dm.ToTreeSHA256, stats.ToTreeSHA)
 	}
-	gotTree, err := tree.HashDir(dstDir)
+	gotTree, err := tree.HashDirForPlatform(dstDir, plat)
 	if err != nil || gotTree != stats.ToTreeSHA {
 		t.Fatalf("reconstructed dir hash mismatch: %s vs %s (err=%v)", gotTree, stats.ToTreeSHA, err)
 	}

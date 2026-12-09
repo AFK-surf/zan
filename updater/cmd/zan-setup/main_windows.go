@@ -17,10 +17,9 @@ import (
 )
 
 var (
-	kernel32            = syscall.NewLazyDLL("kernel32.dll")
-	procGetCommandLineW = kernel32.NewProc("GetCommandLineW")
-	user32              = syscall.NewLazyDLL("user32.dll")
-	procMessageBoxW     = user32.NewProc("MessageBoxW")
+	kernel32        = syscall.NewLazyDLL("kernel32.dll")
+	user32          = syscall.NewLazyDLL("user32.dll")
+	procMessageBoxW = user32.NewProc("MessageBoxW")
 )
 
 const mbIconError = 0x00000010
@@ -35,11 +34,7 @@ func showErrorBox(title, body string) {
 }
 
 func getRawCommandLine() string {
-	r1, _, _ := procGetCommandLineW.Call()
-	if r1 == 0 {
-		return ""
-	}
-	return windowsUTF16PtrToString((*uint16)(unsafe.Pointer(r1)))
+	return windowsUTF16PtrToString(syscall.GetCommandLine())
 }
 
 func windowsUTF16PtrToString(p *uint16) string {
@@ -47,8 +42,8 @@ func windowsUTF16PtrToString(p *uint16) string {
 		return ""
 	}
 	var out []uint16
-	for cur := uintptr(unsafe.Pointer(p)); ; cur += 2 {
-		v := *(*uint16)(unsafe.Pointer(cur))
+	for off := uintptr(0); ; off += 2 {
+		v := *(*uint16)(unsafe.Add(unsafe.Pointer(p), off))
 		if v == 0 {
 			break
 		}
