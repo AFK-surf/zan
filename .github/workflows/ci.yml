@@ -742,16 +742,41 @@ jobs:
           PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pionc1" build -o "$OUT_DIR/pionc2" .pion/compiler/src/core .pion/compiler/src/cli
           rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
 
+      - name: Restore pinned Invar cache (macOS arm64)
+        id: invar-cache
+        uses: actions/cache@v4
+        with:
+          path: ui/deps/invar
+          key: zan-invar-v1-${{ steps.deps.outputs.invar_rev }}
+
       - name: Checkout pinned Invar
         run: |
           set -euo pipefail
+          if [ -e ui/deps/invar/.git ] && [ -n "$(git -C ui/deps/invar status --porcelain 2>/dev/null || true)" ]; then
+            echo "Cached ui/deps/invar working tree was dirty; resetting to clean state" >&2
+            git -C ui/deps/invar reset --hard -q
+            git -C ui/deps/invar clean -fdq
+          fi
           bash ui/scripts/fetch-deps.sh
+          CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
+          echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
+
+      - name: Cache macOS Pion CAS
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**') }}
+          restore-keys: |
+            zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
       - name: Run Pion+Invar tests, build cdylib, and run AppKit smoke
         env:
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
           PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
