@@ -89,6 +89,7 @@ constexpr int IDC_SAVE_PAGE = 35004;
 constexpr int IDC_TAB_SEARCH = 40275;
 constexpr int IDC_TOGGLE_VERTICAL_TABS = 40299;
 constexpr int IDC_OPTIONS = 40015;
+constexpr int IDC_COPY_URL = 34071;
 constexpr int IDC_MANAGE_EXTENSIONS = 40022;
 constexpr int IDC_BACK = 33000;
 constexpr int IDC_FORWARD = 33001;
@@ -724,10 +725,13 @@ int main() {
          "1f2: IDC_SAVE_PAGE is NEVER hijacked (preserves Windows/macOS Save Page menu & disabled-save state)");
   Expect(TryHandleBrowserShortcut(&member, IDC_OPTIONS),
          "1g: Cmd+, (IDC_OPTIONS) on focused member routes to open_settings");
+  Expect(TryHandleBrowserShortcut(&member, IDC_COPY_URL),
+         "1g2: Ctrl/Cmd+Shift+C (IDC_COPY_URL) on focused member routes to copy_url");
   Expect(handled == std::vector<string>({"command_palette", "focus_location",
                                          "new_tab", "search_tabs",
-                                         "toggle_sidebar", "open_settings"}),
-         "1h: all 6 shortcut commands forwarded with exact action names");
+                                         "toggle_sidebar", "open_settings",
+                                         "copy_url"}),
+         "1h: all 7 shortcut commands forwarded with exact action names");
   Expect(ResolveCommandId("savePage") == IDC_SAVE_PAGE &&
              ResolveCommandId("stop") == IDC_STOP &&
              ResolveCommandId("openSettings") == IDC_OPTIONS,
@@ -1104,8 +1108,18 @@ def verify_mac_menu_contracts() -> None:
     assert "IDC_SAVE_PAGE" not in HOOKS_SRC
     assert 'base::Value("profile_switch_failed")' in SIDEBAR_SRC
     patches_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
-    assert "ZAN_SHORTCUT_INTERCEPT_V2" in patches_src
+    assert "ZAN_SHORTCUT_INTERCEPT_V3" in patches_src
+    assert "command_updater_->IsCommandEnabled(id)" in patches_src
+    assert "chrome::IsCommandEnabled(browser_, zan_cmd)" in patches_src
+    assert "chrome::IsCommandEnabled(browser_, IDC_COPY_URL)" in patches_src
+    assert "ZAN_MAC_CMD_K_SHORTCUT" in patches_src
+    assert "ZAN_MAC_SHORTCUTS_V2" not in patches_src
     assert "ExecuteCommandWithDisposition(" in patches_src
+    toast_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_toast_widget.cc").read_text(encoding="utf-8")
+    assert "#if BUILDFLAG(IS_WIN)\n    params.dont_show_in_taskbar = true;\n#endif" in toast_cc
+    assert 'loader->attach()("toast", /*clear_bg=*/1)' in toast_cc
+    assert "DeleteSoon(\n        FROM_HERE, std::move(widget_))" in toast_cc
+    assert "ZanToastPillView" not in toast_cc
 
 
 def run_mac_settings_menu_probe(cxx: str) -> None:

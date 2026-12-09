@@ -22,7 +22,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
-  "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
+  "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V3\n",
   "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V7\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
@@ -953,11 +953,16 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
       assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V7"));
-      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V1"));
-      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V2"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V3"));
+      assert.ok(browserView.includes("chrome::IsCommandEnabled(browser_, zan_cmd)"));
+      assert.ok(browserView.includes("chrome::IsCommandEnabled(browser_, IDC_COPY_URL)"));
+      assert.ok(browserView.includes("ui::Accelerator(ui::VKEY_C, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN)"));
       assert.ok(browserView.includes("IDC_TOGGLE_VERTICAL_TABS"));
       assert.ok(browserView.includes("ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN)"));
       assert.ok(browserView.includes("IDC_OPTIONS"));
+      assert.ok(browserView.includes("ui::Accelerator(ui::VKEY_C, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN)"));
+      assert.ok(browserView.includes("IDC_COPY_URL"));
       const accelBody = browserView.split("bool BrowserView::AcceleratorPressed(")[1];
       const repeatIdx = accelBody.indexOf("accelerator.IsRepeat()");
       const findIdx = accelBody.indexOf("FindCommandIdForAccelerator(");
@@ -1066,8 +1071,9 @@ void BrowserCommandController::HandleCommandWithDisposition(
         path.join(dir, "chrome/browser/ui/browser_command_controller.cc"),
         "utf8"
       );
-      assert.ok(out.includes("ZAN_SHORTCUT_INTERCEPT_V2"));
-      assert.ok(out.includes("if (zan::TryHandleBrowserShortcut(browser_, id)) {\n    return true;\n  }"));
+      assert.ok(out.includes("ZAN_SHORTCUT_INTERCEPT_V3"));
+      assert.ok(out.includes("command_updater_->IsCommandEnabled(id)"));
+      assert.ok(out.includes("if ((id != IDC_COPY_URL || command_updater_->IsCommandEnabled(id)) &&\n      zan::TryHandleBrowserShortcut(browser_, id)) {\n    return true;\n  }"));
       assert.strictEqual((out.match(/zan::TryHandleBrowserShortcut/g) || []).length, 1);
       outputs.push(out);
       const log2 = runApply(dir);
@@ -1598,5 +1604,44 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
     assert.strictEqual(v4Upgraded, outPair[0], "True V4 -> V6 warm upgrade must be byte-identical to cold patch");
   } finally {
     fs.rmSync(v4Dir, { recursive: true, force: true });
+  }
+});
+
+test("apply-patches.mjs preflight includes warm-tree files whose recorded marker was bumped (1-shot recovery)", () => {
+  const dir = createFixtureTree({
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+    "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
+  });
+  try {
+    const statePath = path.join(dir, ".zan-patch-state.json");
+    const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    st["chrome/browser/ui/browser_command_controller.cc"] = {
+      marker: "ZAN_SHORTCUT_INTERCEPT_V2",
+      scriptHash: "old-script-hash",
+      fileHash: "old-file-hash",
+    };
+    fs.writeFileSync(statePath, JSON.stringify(st, null, 2) + "\n", "utf8");
+    let stderr = "";
+    try {
+      runApply(dir);
+      assert.fail("expected preflight failure for bumped marker");
+    } catch (err) {
+      stderr = String(err.stderr || err.message || "");
+    }
+    assert.ok(
+      stderr.includes("chrome/browser/ui/browser_command_controller.cc"),
+      `preflight must list marker-bumped warm file in 1-shot recovery: ${stderr}`
+    );
+    assert.ok(
+      stderr.includes("Warm-tree patch marker changed"),
+      `preflight must explain marker bump: ${stderr}`
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

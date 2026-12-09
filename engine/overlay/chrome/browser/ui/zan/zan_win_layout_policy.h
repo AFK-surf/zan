@@ -443,6 +443,7 @@ inline bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
     }
     // Ctrl+Shift+<key>:
     switch (vk) {
+      case 'C':     // Copy Current URL (Arc/Zen quick copy + toast)
       case 'S':     // Toggle Sidebar (bound in BrowserView::LoadAccelerators)
       case 'A':     // Tab Search
       case 'T':     // Reopen Closed Tab

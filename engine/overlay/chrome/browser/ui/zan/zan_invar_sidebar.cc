@@ -2288,6 +2288,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
         .WriteText(base::UTF8ToUTF16(*text));
+    if (const std::string* toast = params.FindString("toast");
+        toast && !toast->empty() && shell_view_) {
+      shell_view_->ShowToast(*toast);
+    }
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }

@@ -2,6 +2,7 @@
 
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -12,11 +13,15 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
+#include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/web_contents.h"
+#include "ui/base/clipboard/clipboard_buffer.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -39,6 +44,7 @@ ZanShellView::ZanShellView(
   peek_ = std::make_unique<ZanPeekWidget>(this, browser);
   overlay_ = std::make_unique<ZanOverlayWidget>(this, browser, peek_.get(),
                                                 window_id_);
+  toast_ = std::make_unique<ZanToastWidget>();
 
   shortcut_token_ = RegisterShortcutHandler(
       browser_,
@@ -84,8 +90,29 @@ ZanShellView::~ZanShellView() {
     shortcut_token_ = 0;
   }
   ClearTopToolbarStateForBrowser(browser_);
+  toast_.reset();
   overlay_.reset();
   peek_.reset();
+}
+
+void ZanShellView::ShowToast(const std::string& message) {
+  if (!toast_ || message.empty()) {
+    return;
+  }
+  views::Widget* anchor = GetWidget();
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (views::Widget* member_w = group->GetActiveMemberWidget();
+          member_w && !member_w->IsClosed()) {
+        anchor = member_w;
+      }
+    }
+  }
+  if (!anchor || anchor->IsClosed()) {
+    return;
+  }
+  toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
+               top_caption_inset_);
 }
 
 bool ZanShellView::ShowCommandOverlay(const std::string& intent,
@@ -209,6 +236,9 @@ void ZanShellView::AddedToWidget() {
 }
 
 void ZanShellView::RemovedFromWidget() {
+  if (toast_) {
+    toast_->Dismiss();
+  }
   if (invar_sidebar_) {
     invar_sidebar_->OnRemovedFromWidget();
   }
@@ -250,6 +280,31 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
       return true;
     }
     return false;
+  }
+  if (action == "copy_url") {
+    BrowserWindowInterface* active_browser = browser_;
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+        if (BrowserWindowInterface* member = group->active_member()) {
+          active_browser = member;
+        }
+      }
+    }
+    if (TabStripModel* model =
+            active_browser ? active_browser->GetTabStripModel() : nullptr) {
+      if (content::WebContents* wc = model->GetActiveWebContents()) {
+        const GURL& visible = wc->GetVisibleURL();
+        const GURL& url = visible.is_valid() ? visible : wc->GetLastCommittedURL();
+        if (url.is_valid() && ShouldCopyTabUrl(url.spec())) {
+          ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
+              .WriteText(base::UTF8ToUTF16(url.spec()));
+          ShowToast("Copied current URL!");
+        }
+      }
+    }
+    // Always consume Ctrl+Shift+C / Cmd+Shift+C on normal Zan windows so
+    // pressing it on New Tab never falls through to DevTools Inspect.
+    return true;
   }
   if (!overlay_) {
     return false;
