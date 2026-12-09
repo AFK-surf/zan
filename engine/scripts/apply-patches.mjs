@@ -1748,7 +1748,7 @@ bool BrowserView::CanMaximize() const {
     );
   }
 
-  if (!out.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1")) {
+  if (!out.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V3")) {
     out = replaceOnce(
       out,
       `    if (is_internal_or_blank && !keyboard_locked &&
@@ -1766,24 +1766,32 @@ bool BrowserView::CanMaximize() const {
         zan::TryHandleBrowserShortcut(browser_, IDC_FOCUS_SEARCH)) {
       return content::KeyboardEventProcessingResult::HANDLED;
     }
-#if !BUILDFLAG(IS_MAC)
-    // ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V1: Give Zan's Win/Linux global
-    // shortcuts (Ctrl+Shift+S toggle sidebar, Ctrl+, Settings) browser
-    // priority on normal windows so web pages calling preventDefault() cannot
-    // swallow them on either host or post-Esc member WebContents.
-    if (!keyboard_locked &&
+    // ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V2: Give Zan's global shortcuts
+    // (Ctrl/Cmd+Shift+C quick copy URL; Win/Linux Ctrl+Shift+S toggle sidebar,
+    // Ctrl+, Settings) browser priority on normal Zan windows. Route D target
+    // enablement is enforced inside ZanShellView::HandleBrowserShortcut("copy_url")
+    // on the resolved active Member/Host browser, and normal Zan windows always
+    // consume Ctrl/Cmd+Shift+C so macOS never falls through to global Inspect.
+    if (!keyboard_locked && !IsRunningInForcedAppMode() &&
         browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
       int zan_cmd = 0;
-      if (event.windows_key_code == ui::VKEY_S &&
+      if (event.windows_key_code == ui::VKEY_C &&
           (modifiers & kZanShortcutMask) ==
-              (blink::WebInputEvent::kControlKey |
-               blink::WebInputEvent::kShiftKey)) {
+              (kZanExpectedModifier | blink::WebInputEvent::kShiftKey)) {
+        zan_cmd = IDC_COPY_URL;
+      }
+#if !BUILDFLAG(IS_MAC)
+      else if (event.windows_key_code == ui::VKEY_S &&
+               (modifiers & kZanShortcutMask) ==
+                   (blink::WebInputEvent::kControlKey |
+                    blink::WebInputEvent::kShiftKey)) {
         zan_cmd = IDC_TOGGLE_VERTICAL_TABS;
       } else if (event.windows_key_code == ui::VKEY_OEM_COMMA &&
                  (modifiers & kZanShortcutMask) ==
                      blink::WebInputEvent::kControlKey) {
         zan_cmd = IDC_OPTIONS;
       }
+#endif
       if (zan_cmd != 0) {
         if ((modifiers & blink::WebInputEvent::kIsAutoRepeat) != 0) {
           return content::KeyboardEventProcessingResult::HANDLED;
@@ -1793,7 +1801,6 @@ bool BrowserView::CanMaximize() const {
         }
       }
     }
-#endif
   }`,
       "browser_view:win_prehandle_toggle_sidebar_and_settings"
     );
@@ -1808,28 +1815,45 @@ bool BrowserView::CanMaximize() const {
         accelerator, ui::AcceleratorManager::kNormalPriority, this);
   }
 
-#if !BUILDFLAG(IS_MAC)
-  // ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1: M159 has no default Win32 accelerator for
-  // Ctrl+Shift+S -> IDC_TOGGLE_VERTICAL_TABS or Ctrl+, -> IDC_OPTIONS.
-  // Registering both on every normal BrowserView (host and Route D member)
-  // ensures focused sidebar child-HWND forwarding, host Views, and member
-  // windows resolve them identically.
+  // ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V3: Register Zan's per-window accelerators on
+  // every normal Zan BrowserView (host and Route D member), leaving
+  // --disable-zan-shell, TYPE_POPUP, TYPE_DEVTOOLS, and app-mode untouched:
+  // - Win/Linux: Ctrl+Shift+S -> IDC_TOGGLE_VERTICAL_TABS, Ctrl+, -> IDC_OPTIONS,
+  //   Ctrl+Shift+C -> IDC_COPY_URL (DevTools stays on F12 / Ctrl+Shift+I).
+  // - macOS: Cmd+Shift+C -> IDC_COPY_URL on the window's Views FocusManager
+  //   (runs before ChromeCommandDispatcherDelegate's process-global hidden table;
+  //   Cmd+Opt+C and non-Zan/popup/DevTools windows keep IDC_DEV_TOOLS_INSPECT).
   if (zan::IsShellEnabled() && !is_app_mode &&
       browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
-    auto register_zan_accel = [&](const ui::Accelerator& accel, int cmd_id) {
-      if (accelerator_table_.find(accel) == accelerator_table_.end()) {
+    auto register_zan_accel = [&](const ui::Accelerator& accel, int cmd_id,
+                                  bool override_existing) {
+      auto it = accelerator_table_.find(accel);
+      if (it == accelerator_table_.end()) {
         accelerator_table_[accel] = cmd_id;
+        focus_manager->RegisterAccelerator(
+            accel, ui::AcceleratorManager::kNormalPriority, this);
+      } else if (override_existing && it->second != cmd_id) {
+        focus_manager->UnregisterAccelerator(accel, this);
+        it->second = cmd_id;
         focus_manager->RegisterAccelerator(
             accel, ui::AcceleratorManager::kNormalPriority, this);
       }
     };
+#if BUILDFLAG(IS_MAC)
+    register_zan_accel(
+        ui::Accelerator(ui::VKEY_C, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN),
+        IDC_COPY_URL, true);
+#else
     register_zan_accel(
         ui::Accelerator(ui::VKEY_S, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN),
-        IDC_TOGGLE_VERTICAL_TABS);
+        IDC_TOGGLE_VERTICAL_TABS, false);
     register_zan_accel(ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN),
-                       IDC_OPTIONS);
-  }
-#endif`,
+                       IDC_OPTIONS, false);
+    register_zan_accel(
+        ui::Accelerator(ui::VKEY_C, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN),
+        IDC_COPY_URL, true);
+#endif
+  }`,
       "browser_view:win_toggle_sidebar_accel"
     );
     out = replaceOnce(
@@ -1840,19 +1864,31 @@ bool BrowserView::CanMaximize() const {
   if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
     return false;
   }`,
-      `#if !BUILDFLAG(IS_MAC)
-  // Swallow auto-repeat BEFORE FindCommandIdForAccelerator rejects
-  // non-repeatable commands (which would otherwise return false and let the
-  // repeat event propagate unhandled).
-  if (zan::IsShellEnabled() && accelerator.IsRepeat()) {
+      `  // Handle Zan's per-window IDC_COPY_URL and swallow non-repeatable repeats
+  // BEFORE FindCommandIdForAccelerator rejects them (which would otherwise let
+  // macOS fall through to global_keyboard_shortcuts_mac.mm Inspect, or check
+  // Host's command_updater instead of the active Route D Member's profile).
+  if (zan::IsShellEnabled() && !IsRunningInForcedAppMode() &&
+      browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
     if (auto it = accelerator_table_.find(accelerator);
-        it != accelerator_table_.end() &&
-        (it->second == IDC_TOGGLE_VERTICAL_TABS ||
-         it->second == IDC_OPTIONS)) {
-      return true;
+        it != accelerator_table_.end()) {
+      if (it->second == IDC_COPY_URL) {
+        if (accelerator.IsRepeat()) {
+          return true;
+        }
+        if (zan::TryHandleBrowserShortcut(browser_, IDC_COPY_URL)) {
+          return true;
+        }
+      }
+#if !BUILDFLAG(IS_MAC)
+      if (accelerator.IsRepeat() &&
+          (it->second == IDC_TOGGLE_VERTICAL_TABS ||
+           it->second == IDC_OPTIONS)) {
+        return true;
+      }
+#endif
     }
   }
-#endif
 
   int command_id;
   // Though AcceleratorManager should not send unknown |accelerator| to us, it's

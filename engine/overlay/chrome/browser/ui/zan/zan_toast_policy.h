@@ -207,14 +207,48 @@ inline ToastBounds ComputeToastBoundsInScreen(int anchor_x,
   return out;
 }
 
-// Rejects empty / blank / internal New Tab URLs so Ctrl+Shift+C on a blank tab
-// never clobbers the user's clipboard with chrome://newtab/.
-inline bool ShouldCopyTabUrl(std::string_view url) {
-  if (url.empty()) {
+// Matches Chromium's GURL::IsAboutBlank() semantics for canonical specs:
+// "about:blank" with optional trailing '/' followed by end, '?query', or '#ref'.
+inline bool IsAboutBlankSpec(std::string_view url) {
+  constexpr std::string_view kPrefix = "about:blank";
+  if (url.size() < kPrefix.size() ||
+      url.substr(0, kPrefix.size()) != kPrefix) {
     return false;
   }
-  if (url == "about:blank" || url == "chrome://newtab/" ||
-      url == "chrome://newtab") {
+  std::string_view rest = url.substr(kPrefix.size());
+  if (!rest.empty() && rest.front() == '/') {
+    rest.remove_prefix(1);
+  }
+  return rest.empty() || rest.front() == '?' || rest.front() == '#';
+}
+
+// Matches Chromium's internal New Tab Page scheme + host URLs
+// (chrome://newtab, chrome://new-tab-page, chrome://new-tab-page-third-party,
+// chrome-native://newtab) with any trailing path, '?query', or '#fragment'.
+inline bool IsInternalNewTabUrlSpec(std::string_view url) {
+  constexpr std::string_view kChromePrefix = "chrome://";
+  constexpr std::string_view kChromeNativePrefix = "chrome-native://";
+  std::string_view rest;
+  if (url.size() > kChromePrefix.size() &&
+      url.substr(0, kChromePrefix.size()) == kChromePrefix) {
+    rest = url.substr(kChromePrefix.size());
+  } else if (url.size() > kChromeNativePrefix.size() &&
+             url.substr(0, kChromeNativePrefix.size()) == kChromeNativePrefix) {
+    rest = url.substr(kChromeNativePrefix.size());
+  } else {
+    return false;
+  }
+  const size_t host_end = rest.find_first_of("/?#");
+  const std::string_view host =
+      host_end == std::string_view::npos ? rest : rest.substr(0, host_end);
+  return host == "newtab" || host == "new-tab-page" ||
+         host == "new-tab-page-third-party";
+}
+
+// Rejects empty / blank / internal New Tab URLs so Ctrl/Cmd+Shift+C on a blank
+// tab never clobbers the user's clipboard with about:blank or chrome://newtab/.
+inline bool ShouldCopyTabUrl(std::string_view url) {
+  if (url.empty() || IsAboutBlankSpec(url) || IsInternalNewTabUrlSpec(url)) {
     return false;
   }
   return true;

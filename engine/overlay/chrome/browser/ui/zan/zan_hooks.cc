@@ -95,6 +95,8 @@ const char* MapCommandIdToAction(int command_id) {
       return "toggle_sidebar";
     case IDC_OPTIONS:
       return "open_settings";
+    case IDC_COPY_URL:
+      return "copy_url";
     default:
       return nullptr;
   }

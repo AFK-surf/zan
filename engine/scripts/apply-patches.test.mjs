@@ -957,8 +957,9 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
       assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V7"));
-      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V1"));
-      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V2"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V3"));
+      assert.ok(browserView.includes("IDC_COPY_URL"));
       assert.ok(browserView.includes("IDC_TOGGLE_VERTICAL_TABS"));
       assert.ok(browserView.includes("ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN)"));
       assert.ok(browserView.includes("IDC_OPTIONS"));
