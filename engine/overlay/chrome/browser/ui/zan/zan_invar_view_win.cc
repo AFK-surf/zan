@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <vector>
 
 #include "base/i18n/rtl.h"
 #include "base/no_destructor.h"
@@ -79,19 +80,18 @@ void SyncChildFlyoutRegion(HWND child,
   const int br = std::clamp(bottom_radius_px, 0, std::min(px_w, px_h - mid_y));
   const uintptr_t key = reinterpret_cast<uintptr_t>(child);
   auto& regions = ChildFlyoutRegions();
-  auto it = regions.find(key);
 
   if (tr <= 0 && br <= 0) {
-    if (it != regions.end()) {
+    if (regions.contains(key)) {
       if (SetWindowRgn(child, nullptr, TRUE) != 0) {
-        regions.erase(it);
+        regions.erase(key);
       }
     }
     return;
   }
 
   const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl};
-  if (it != regions.end() && it->second == next) {
+  if (auto it = regions.find(key); it != regions.end() && it->second == next) {
     return;
   }
 
@@ -131,15 +131,30 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        bool flyout_active = false,
                        bool force_raise = false);
 
-struct CachedChildHwndEntry {
+struct DesiredChildPlacement {
   uintptr_t parent_key = 0;
   ChildHwndPlacement placement;
+  int top_r_px = 0;
+  int bottom_r_px = 0;
+  bool is_rtl = false;
+  bool force_raise = false;
 };
 
-std::map<uintptr_t, CachedChildHwndEntry>& ChildHwndPlacements() {
-  static base::NoDestructor<std::map<uintptr_t, CachedChildHwndEntry>>
-      placements;
-  return *placements;
+struct ChildHwndSyncState {
+  uintptr_t parent_key = 0;
+  bool has_applied = false;
+  ChildHwndPlacement applied;
+  bool in_flight = false;
+  DesiredChildPlacement active;
+  bool has_pending = false;
+  DesiredChildPlacement pending;
+};
+
+constexpr int kMaxChildSyncPasses = 16;
+
+std::map<uintptr_t, ChildHwndSyncState>& ChildHwndStates() {
+  static base::NoDestructor<std::map<uintptr_t, ChildHwndSyncState>> states;
+  return *states;
 }
 
 std::map<uintptr_t, uint64_t>& HostMemberZEpochs() {
@@ -242,22 +257,17 @@ void PositionChildHwnd(views::NativeViewHost* host,
   }
   const uintptr_t key = reinterpret_cast<uintptr_t>(child);
   const uintptr_t parent_key = reinterpret_cast<uintptr_t>(parent);
-  auto& placements = ChildHwndPlacements();
-  auto pit = placements.find(key);
-  const bool has_prev =
-      pit != placements.end() && pit->second.parent_key == parent_key;
-  const ChildHwndPlacement prev =
-      has_prev ? pit->second.placement : ChildHwndPlacement{};
 
   const auto& epochs = HostMemberZEpochs();
   auto eit = epochs.find(parent_key);
   const uint64_t member_z_epoch = eit != epochs.end() ? eit->second : 0;
 
   const gfx::Rect dip_bounds = host->ConvertRectToWidget(host->GetLocalBounds());
-  ChildHwndPlacement next;
-  next.member_z_epoch = member_z_epoch;
-  int top_r_px = 0;
-  int bottom_r_px = 0;
+  DesiredChildPlacement desired;
+  desired.parent_key = parent_key;
+  desired.placement.member_z_epoch = member_z_epoch;
+  desired.is_rtl = base::i18n::IsRTL();
+  desired.force_raise = force_raise;
   if (host->IsDrawn() && !dip_bounds.IsEmpty()) {
     const UINT dpi = GetDpiForWindow(parent);
     const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
@@ -265,19 +275,19 @@ void PositionChildHwnd(views::NativeViewHost* host,
         dip_bounds.x(), dip_bounds.y(), dip_bounds.width(), dip_bounds.height(),
         scale);
     if (px.w > 0 && px.h > 0) {
-      next.visible = true;
-      next.flyout = flyout_active || flyout_top_radius_dip > 0 ||
-                    flyout_bottom_radius_dip > 0;
-      next.x = px.x;
-      next.y = px.y;
-      next.w = px.w;
-      next.h = px.h;
-      top_r_px =
+      desired.placement.visible = true;
+      desired.placement.flyout = flyout_active || flyout_top_radius_dip > 0 ||
+                                 flyout_bottom_radius_dip > 0;
+      desired.placement.x = px.x;
+      desired.placement.y = px.y;
+      desired.placement.w = px.w;
+      desired.placement.h = px.h;
+      desired.top_r_px =
           flyout_top_radius_dip > 0
               ? static_cast<int>(std::lround(
                     static_cast<double>(flyout_top_radius_dip) * scale))
               : 0;
-      bottom_r_px =
+      desired.bottom_r_px =
           flyout_bottom_radius_dip > 0
               ? static_cast<int>(std::lround(
                     static_cast<double>(flyout_bottom_radius_dip) * scale))
@@ -285,32 +295,130 @@ void PositionChildHwnd(views::NativeViewHost* host,
     }
   }
 
-  if (next.visible) {
-    SyncChildFlyoutRegion(child, next.w, next.h, top_r_px, bottom_r_px,
-                          base::i18n::IsRTL());
+  // Per-HWND single-owner desired-state serializer:
+  // Any re-entrant layout call for THIS child while a Win32 call (SetWindowRgn,
+  // ShowWindow, SetWindowPos) is in flight only updates `pending` and returns
+  // immediately without nesting Win32 calls or blocking other child HWNDs.
+  auto& states = ChildHwndStates();
+  auto& st = states[key];
+  if (st.parent_key != parent_key) {
+    st.parent_key = parent_key;
+    st.has_applied = false;
+    st.has_pending = false;
   }
+  const bool keep_force_raise = st.has_pending && st.pending.force_raise;
+  st.pending = desired;
+  if (keep_force_raise && desired.placement.visible &&
+      desired.placement.flyout) {
+    st.pending.force_raise = true;
+  }
+  st.has_pending = true;
+  if (st.in_flight) {
+    return;
+  }
+  st.in_flight = true;
 
-  const ChildHwndMoveAction action =
-      PlanChildHwndMove(has_prev, prev, next, force_raise);
-  switch (action) {
-    case ChildHwndMoveAction::kNone:
-      return;
-    case ChildHwndMoveAction::kHide:
-      ShowWindow(child, SW_HIDE);
-      placements[key] = CachedChildHwndEntry{parent_key, next};
-      return;
-    case ChildHwndMoveAction::kMoveOnly:
-      if (SetWindowPos(child, nullptr, next.x, next.y, next.w, next.h,
-                       SWP_NOACTIVATE | SWP_NOZORDER)) {
-        placements[key] = CachedChildHwndEntry{parent_key, next};
+  for (int pass = 0;; ++pass) {
+    auto it = states.find(key);
+    if (it == states.end() || it->second.parent_key != parent_key ||
+        !IsWindow(child) || GetParent(child) != parent) {
+      if (it != states.end() && it->second.parent_key == parent_key) {
+        it->second.in_flight = false;
+        it->second.has_pending = false;
+        it->second.has_applied = false;
+      }
+      if (it == states.end()) {
+        ChildFlyoutRegions().erase(key);
       }
       return;
-    case ChildHwndMoveAction::kShowAndRaise:
-      if (SetWindowPos(child, HWND_TOP, next.x, next.y, next.w, next.h,
-                       SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
-        placements[key] = CachedChildHwndEntry{parent_key, next};
+    }
+    if (!it->second.has_pending) {
+      it->second.in_flight = false;
+      return;
+    }
+    if (pass >= kMaxChildSyncPasses) {
+      // Safety cap against pathological infinite re-entry: invalidate applied
+      // placement and poison the region cache with a sentinel (instead of
+      // erasing) so the next docked sync still unclips any native HRGN while
+      // the next flyout sync always re-applies its rounded HRGN.
+      it->second.has_applied = false;
+      it->second.has_pending = false;
+      it->second.in_flight = false;
+      ChildFlyoutRegions()[key] = FlyoutRgnState{-1, -1, -1, -1, false};
+      return;
+    }
+
+    const DesiredChildPlacement req = it->second.pending;
+    it->second.active = req;
+    it->second.has_pending = false;
+    const bool has_prev = it->second.has_applied;
+    const ChildHwndPlacement prev = it->second.applied;
+
+    if (req.placement.visible) {
+      SyncChildFlyoutRegion(child, req.placement.w, req.placement.h,
+                            req.top_r_px, req.bottom_r_px, req.is_rtl);
+      it = states.find(key);
+      if (it == states.end() || it->second.parent_key != parent_key ||
+          !IsWindow(child) || GetParent(child) != parent) {
+        if (it != states.end() && it->second.parent_key == parent_key) {
+          it->second.in_flight = false;
+          it->second.has_pending = false;
+          it->second.has_applied = false;
+        }
+        if (it == states.end()) {
+          ChildFlyoutRegions().erase(key);
+        }
+        return;
+      }
+      if (it->second.has_pending) {
+        // Newer layout arrived during SetWindowRgn: skip stale ShowWindow /
+        // SetWindowPos and immediately apply the newer pending state.
+        continue;
+      }
+    }
+
+    const ChildHwndMoveAction action =
+        PlanChildHwndMove(has_prev, prev, req.placement, req.force_raise);
+    bool applied_ok = false;
+    switch (action) {
+      case ChildHwndMoveAction::kNone:
+        applied_ok = false;
+        break;
+      case ChildHwndMoveAction::kHide:
+        ShowWindow(child, SW_HIDE);
+        applied_ok = true;
+        break;
+      case ChildHwndMoveAction::kMoveOnly:
+        applied_ok =
+            SetWindowPos(child, nullptr, req.placement.x, req.placement.y,
+                         req.placement.w, req.placement.h,
+                         SWP_NOACTIVATE | SWP_NOZORDER) != 0;
+        break;
+      case ChildHwndMoveAction::kShowAndRaise:
+        applied_ok =
+            SetWindowPos(child, HWND_TOP, req.placement.x, req.placement.y,
+                         req.placement.w, req.placement.h,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0;
+        break;
+    }
+
+    it = states.find(key);
+    if (it == states.end() || it->second.parent_key != parent_key ||
+        !IsWindow(child) || GetParent(child) != parent) {
+      if (it != states.end() && it->second.parent_key == parent_key) {
+        it->second.in_flight = false;
+        it->second.has_pending = false;
+        it->second.has_applied = false;
+      }
+      if (it == states.end()) {
+        ChildFlyoutRegions().erase(key);
       }
       return;
+    }
+    if (applied_ok) {
+      it->second.applied = req.placement;
+      it->second.has_applied = true;
+    }
   }
 }
 
@@ -323,18 +431,59 @@ void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {
   }
   const uintptr_t host_key = reinterpret_cast<uintptr_t>(host_hwnd);
   const uint64_t next_epoch = ++HostMemberZEpochs()[host_key];
-  for (auto& [child_key, entry] : ChildHwndPlacements()) {
-    if (entry.parent_key != host_key || !entry.placement.visible ||
-        !entry.placement.flyout) {
+  auto queue_in_flight_raise = [&](ChildHwndSyncState& entry) {
+    if (entry.has_pending) {
+      if (entry.pending.placement.visible && entry.pending.placement.flyout) {
+        entry.pending.placement.member_z_epoch = next_epoch;
+        entry.pending.force_raise = true;
+      }
+      return;
+    }
+    if (entry.active.placement.visible && entry.active.placement.flyout) {
+      entry.pending = entry.active;
+      entry.pending.placement.member_z_epoch = next_epoch;
+      entry.pending.force_raise = true;
+      entry.has_pending = true;
+    }
+  };
+  std::vector<uintptr_t> candidates;
+  for (auto& [child_key, entry] : ChildHwndStates()) {
+    if (entry.parent_key != host_key) {
+      continue;
+    }
+    if (entry.in_flight) {
+      queue_in_flight_raise(entry);
+      continue;
+    }
+    if (entry.has_applied && entry.applied.visible && entry.applied.flyout) {
+      candidates.push_back(child_key);
+    }
+  }
+  for (uintptr_t child_key : candidates) {
+    auto& states = ChildHwndStates();
+    auto it = states.find(child_key);
+    if (it == states.end() || it->second.parent_key != host_key) {
+      continue;
+    }
+    if (it->second.in_flight) {
+      queue_in_flight_raise(it->second);
+      continue;
+    }
+    if (!it->second.has_applied || !it->second.applied.visible ||
+        !it->second.applied.flyout) {
       continue;
     }
     HWND child = reinterpret_cast<HWND>(child_key);
-    if (!IsWindow(child)) {
+    if (!IsWindow(child) || GetParent(child) != host_hwnd) {
       continue;
     }
     if (SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
-      entry.placement.member_z_epoch = next_epoch;
+      if (auto post_it = states.find(child_key);
+          post_it != states.end() && post_it->second.parent_key == host_key &&
+          post_it->second.has_applied) {
+        post_it->second.applied.member_z_epoch = next_epoch;
+      }
     }
   }
 }
@@ -366,7 +515,12 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
     SetWindowSubclass(child, ZanInvarShortcutSubclassProc,
                       kZanInvarShortcutSubclassId, 0);
   }
-  ChildHwndPlacements().erase(reinterpret_cast<uintptr_t>(child));
+  ChildHwndStates().erase(reinterpret_cast<uintptr_t>(child));
+  // Mark any prior native clip region unknown/dirty so PositionChildHwnd ->
+  // SyncChildFlyoutRegion owns clearing it (and retries on subsequent syncs
+  // if SetWindowRgn(child, nullptr, TRUE) returns 0).
+  ChildFlyoutRegions()[reinterpret_cast<uintptr_t>(child)] =
+      FlyoutRgnState{-1, -1, -1, -1, false};
   PositionChildHwnd(host, child, /*flyout_top_radius_dip=*/0,
                     /*flyout_bottom_radius_dip=*/0, /*flyout_active=*/false,
                     /*force_raise=*/true);
@@ -393,16 +547,16 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   }
   HWND child = static_cast<HWND>(native_view);
   ChildFlyoutRegions().erase(reinterpret_cast<uintptr_t>(child));
-  auto& placements = ChildHwndPlacements();
+  auto& states = ChildHwndStates();
   uintptr_t detached_parent = 0;
-  if (auto it = placements.find(reinterpret_cast<uintptr_t>(child));
-      it != placements.end()) {
+  if (auto it = states.find(reinterpret_cast<uintptr_t>(child));
+      it != states.end()) {
     detached_parent = it->second.parent_key;
-    placements.erase(it);
+    states.erase(it);
   }
   if (detached_parent != 0) {
     bool parent_still_used = false;
-    for (const auto& [k, entry] : placements) {
+    for (const auto& [k, entry] : states) {
       if (entry.parent_key == detached_parent) {
         parent_still_used = true;
         break;
