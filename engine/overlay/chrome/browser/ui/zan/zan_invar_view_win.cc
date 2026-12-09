@@ -2,6 +2,7 @@
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #include <windows.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -146,6 +147,85 @@ std::map<uintptr_t, uint64_t>& HostMemberZEpochs() {
   return *epochs;
 }
 
+std::map<uintptr_t, ForwardedChildKeyTracker>& ForwardedChildKeys() {
+  static base::NoDestructor<std::map<uintptr_t, ForwardedChildKeyTracker>>
+      trackers;
+  return *trackers;
+}
+
+constexpr UINT_PTR kZanInvarShortcutSubclassId = 0x5A414E53;
+
+HWND ShortcutForwardTarget(HWND hwnd) {
+  HWND target = GetAncestor(hwnd, GA_ROOT);
+  if (!target || target == hwnd) {
+    target = GetParent(hwnd);
+  }
+  return (target && target != hwnd && IsWindow(target)) ? target : nullptr;
+}
+
+LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
+                                              UINT msg,
+                                              WPARAM wparam,
+                                              LPARAM lparam,
+                                              UINT_PTR u_id_subclass,
+                                              DWORD_PTR /*dw_ref_data*/) {
+  const uintptr_t child_key = reinterpret_cast<uintptr_t>(hwnd);
+  if (msg == WM_NCDESTROY) {
+    ForwardedChildKeys().erase(child_key);
+    RemoveWindowSubclass(hwnd, ZanInvarShortcutSubclassProc, u_id_subclass);
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+  }
+  if (msg == WM_KILLFOCUS) {
+    ForwardedChildKeys().erase(child_key);
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+  }
+  if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt =
+        (GetKeyState(VK_MENU) & 0x8000) != 0 || ((lparam & (1 << 29)) != 0);
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool is_syskey = (msg == WM_SYSKEYDOWN);
+    const uint32_t vk = static_cast<uint32_t>(wparam);
+    if (ShouldForwardChildHwndKeyToParent(vk, ctrl, alt, shift, is_syskey)) {
+      if (HWND target = ShortcutForwardTarget(hwnd)) {
+        // Record BEFORE SendMessageW so synchronous focus loss inside the
+        // forwarded handler (e.g. sidebar collapse/overlay open) clears it
+        // cleanly without leaving a stale entry.
+        ForwardedChildKeys()[child_key].RecordForwardedDown(vk);
+        SendMessageW(target, msg, wparam, lparam);
+        return 0;
+      }
+    }
+  } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+    const uint32_t vk = static_cast<uint32_t>(wparam);
+    auto& trackers = ForwardedChildKeys();
+    auto it = trackers.find(child_key);
+    if (it != trackers.end() && it->second.ConsumeForwardedUp(vk)) {
+      if (it->second.empty()) {
+        trackers.erase(it);
+      }
+      if (HWND target = ShortcutForwardTarget(hwnd)) {
+        SendMessageW(target, msg, wparam, lparam);
+        return 0;
+      }
+    }
+  } else if (msg == WM_SYSCHAR) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt =
+        (GetKeyState(VK_MENU) & 0x8000) != 0 || ((lparam & (1 << 29)) != 0);
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    uint32_t ch = static_cast<uint32_t>(wparam);
+    if (ch >= 'a' && ch <= 'z') {
+      ch -= ('a' - 'A');
+    }
+    if (!ctrl && alt &&
+        ShouldForwardChildHwndKeyToParent(ch, false, true, shift, true)) {
+      return 0;
+    }
+  }
+  return DefSubclassProc(hwnd, msg, wparam, lparam);
+}
+
 void PositionChildHwnd(views::NativeViewHost* host,
                        HWND child,
                        int flyout_top_radius_dip,
@@ -260,7 +340,8 @@ void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {
 }
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
-                                   void* native_view) {
+                                   void* native_view,
+                                   bool forward_browser_shortcuts) {
   if (!host || !native_view) {
     return false;
   }
@@ -277,6 +358,13 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
   }
   if (GetParent(child) != parent) {
     return false;
+  }
+  RemoveWindowSubclass(child, ZanInvarShortcutSubclassProc,
+                       kZanInvarShortcutSubclassId);
+  ForwardedChildKeys().erase(reinterpret_cast<uintptr_t>(child));
+  if (forward_browser_shortcuts) {
+    SetWindowSubclass(child, ZanInvarShortcutSubclassProc,
+                      kZanInvarShortcutSubclassId, 0);
   }
   ChildHwndPlacements().erase(reinterpret_cast<uintptr_t>(child));
   PositionChildHwnd(host, child, /*flyout_top_radius_dip=*/0,
@@ -324,7 +412,10 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
       HostMemberZEpochs().erase(detached_parent);
     }
   }
+  ForwardedChildKeys().erase(reinterpret_cast<uintptr_t>(child));
   if (IsWindow(child)) {
+    RemoveWindowSubclass(child, ZanInvarShortcutSubclassProc,
+                         kZanInvarShortcutSubclassId);
     SetWindowRgn(child, nullptr, FALSE);
   }
   ShowWindow(child, SW_HIDE);

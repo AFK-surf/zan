@@ -23,7 +23,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V6\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
-  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V6\n",
+  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V7\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc": "// SetZanCompactMode\n",
@@ -828,6 +828,15 @@ source_set("multi_contents_view_impl") {
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 // ZAN_WAVE5_PREHANDLE_KBD
+  if (zan::IsShellEnabled()) {
+    if (is_internal_or_blank && !keyboard_locked &&
+        (modifiers & blink::WebInputEvent::kIsAutoRepeat) == 0 &&
+        event.windows_key_code == ui::VKEY_K &&
+        (modifiers & kZanShortcutMask) == kZanExpectedModifier &&
+        zan::TryHandleBrowserShortcut(browser_, IDC_FOCUS_SEARCH)) {
+      return content::KeyboardEventProcessingResult::HANDLED;
+    }
+  }
   // ZAN_WAVE9_MEMBER_LAYOUT_V2
   LayoutSuperclass<views::View>(this);
   registrar_.Add(
@@ -863,6 +872,24 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
     }
   }
 
+  return true;
+}
+
+void BrowserView::LoadAccelerators() {
+  for (const auto& entry : accelerator_list) {
+    // Also register with the focus manager.
+    focus_manager->RegisterAccelerator(
+        accelerator, ui::AcceleratorManager::kNormalPriority, this);
+  }
+}
+
+bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
+  int command_id;
+  // Though AcceleratorManager should not send unknown |accelerator| to us, it's
+  // still possible the command cannot be executed now.
+  if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
+    return false;
+  }
   return true;
 }
 `,
@@ -923,7 +950,17 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
       assert.ok(outVts.includes("it->second->ResetHoverTimers();"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
-      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V6"));
+      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V7"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V1"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1"));
+      assert.ok(browserView.includes("IDC_TOGGLE_VERTICAL_TABS"));
+      assert.ok(browserView.includes("ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN)"));
+      assert.ok(browserView.includes("IDC_OPTIONS"));
+      const accelBody = browserView.split("bool BrowserView::AcceleratorPressed(")[1];
+      const repeatIdx = accelBody.indexOf("accelerator.IsRepeat()");
+      const findIdx = accelBody.indexOf("FindCommandIdForAccelerator(");
+      assert.ok(repeatIdx >= 0 && findIdx >= 0 && repeatIdx < findIdx,
+        "repeat swallow MUST exist and run before FindCommandIdForAccelerator rejects non-repeatable commands");
       assert.ok(browserView.includes("zan_shell->flyout_layout_active()"));
       assert.ok(browserView.includes("zan_shell->SetFlyoutCornerRadii(flyout_radii.top, flyout_radii.bottom);"));
       const exitFnStart = outVts.indexOf("void VerticalTabStripRegionView::HandleMouseExited() {");
@@ -942,7 +979,7 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
       assert.ok(outGn.includes('source_set("browser_view") {\n  sources = [ "browser_view.cc" ]\n  public_deps = [ ":browser_view_header" ]\n  deps = [\n    ":custom_corners_background",\n    "//chrome/browser/ui/zan",'));
       assert.ok(outGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
       assert.ok(outGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
-      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V6"));
+      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V7"));
       assert.ok(browserView.includes("zan::kZanCompactHeaderViewId"));
       results.push({ outVts, outGn });
 

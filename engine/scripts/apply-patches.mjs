@@ -1231,7 +1231,7 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTER
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V6", (src) => {
+patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V7", (src) => {
   let out = src;
   if (!out.includes("ZAN_WAVE5_PREHANDLE_KBD")) {
     if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
@@ -1365,7 +1365,7 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
       "browser_view:include_custom_corners_background"
     );
   }
-  const memberLayoutV6Block = `  // ZAN_WAVE9_MEMBER_LAYOUT_V6
+  const memberLayoutV6Block = `  // ZAN_WAVE9_MEMBER_LAYOUT_V7
   class ZanMemberBrowserViewLayoutDelegate final
       : public BrowserViewLayoutDelegateImpl {
    public:
@@ -1394,33 +1394,40 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
   SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::move(zan_layout_delegate), browser(), std::move(layout_views)));`;
 
-  if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V5")) {
+  if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V6")) {
+    out = replaceOnce(
+      out,
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V6",
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V7",
+      "browser_view:upgrade_member_layout_v6_to_v7"
+    );
+  } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V5")) {
     out = replaceOnce(
       out,
       "// ZAN_WAVE9_MEMBER_LAYOUT_V5",
-      "// ZAN_WAVE9_MEMBER_LAYOUT_V6",
-      "browser_view:upgrade_member_layout_v5_to_v6"
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V7",
+      "browser_view:upgrade_member_layout_v5_to_v7"
     );
   } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V4")) {
     out = replaceOnce(
       out,
       "// ZAN_WAVE9_MEMBER_LAYOUT_V4",
-      "// ZAN_WAVE9_MEMBER_LAYOUT_V6",
-      "browser_view:upgrade_member_layout_v4_to_v6"
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V7",
+      "browser_view:upgrade_member_layout_v4_to_v7"
     );
   } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V3")) {
     out = replaceOnce(
       out,
       "// ZAN_WAVE9_MEMBER_LAYOUT_V3",
-      "// ZAN_WAVE9_MEMBER_LAYOUT_V6",
-      "browser_view:upgrade_member_layout_v3_to_v6"
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V7",
+      "browser_view:upgrade_member_layout_v3_to_v7"
     );
   } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V2")) {
     out = replaceOnce(
       out,
       "// ZAN_WAVE9_MEMBER_LAYOUT_V2",
-      "// ZAN_WAVE9_MEMBER_LAYOUT_V6",
-      "browser_view:upgrade_member_layout_v2_to_v6"
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V7",
+      "browser_view:upgrade_member_layout_v2_to_v7"
     );
   } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V1")) {
     out = replaceOnce(
@@ -1639,6 +1646,122 @@ bool BrowserView::CanMaximize() const {
 
   return true;`,
       "browser_view:compact_header_event_descent"
+    );
+  }
+
+  if (!out.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1")) {
+    out = replaceOnce(
+      out,
+      `    if (is_internal_or_blank && !keyboard_locked &&
+        (modifiers & blink::WebInputEvent::kIsAutoRepeat) == 0 &&
+        event.windows_key_code == ui::VKEY_K &&
+        (modifiers & kZanShortcutMask) == kZanExpectedModifier &&
+        zan::TryHandleBrowserShortcut(browser_, IDC_FOCUS_SEARCH)) {
+      return content::KeyboardEventProcessingResult::HANDLED;
+    }
+  }`,
+      `    if (is_internal_or_blank && !keyboard_locked &&
+        (modifiers & blink::WebInputEvent::kIsAutoRepeat) == 0 &&
+        event.windows_key_code == ui::VKEY_K &&
+        (modifiers & kZanShortcutMask) == kZanExpectedModifier &&
+        zan::TryHandleBrowserShortcut(browser_, IDC_FOCUS_SEARCH)) {
+      return content::KeyboardEventProcessingResult::HANDLED;
+    }
+#if !BUILDFLAG(IS_MAC)
+    // ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V1: Give Zan's Win/Linux global
+    // shortcuts (Ctrl+Shift+S toggle sidebar, Ctrl+, Settings) browser
+    // priority on normal windows so web pages calling preventDefault() cannot
+    // swallow them on either host or post-Esc member WebContents.
+    if (!keyboard_locked &&
+        browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
+      int zan_cmd = 0;
+      if (event.windows_key_code == ui::VKEY_S &&
+          (modifiers & kZanShortcutMask) ==
+              (blink::WebInputEvent::kControlKey |
+               blink::WebInputEvent::kShiftKey)) {
+        zan_cmd = IDC_TOGGLE_VERTICAL_TABS;
+      } else if (event.windows_key_code == ui::VKEY_OEM_COMMA &&
+                 (modifiers & kZanShortcutMask) ==
+                     blink::WebInputEvent::kControlKey) {
+        zan_cmd = IDC_OPTIONS;
+      }
+      if (zan_cmd != 0) {
+        if ((modifiers & blink::WebInputEvent::kIsAutoRepeat) != 0) {
+          return content::KeyboardEventProcessingResult::HANDLED;
+        }
+        if (zan::TryHandleBrowserShortcut(browser_, zan_cmd)) {
+          return content::KeyboardEventProcessingResult::HANDLED;
+        }
+      }
+    }
+#endif
+  }`,
+      "browser_view:win_prehandle_toggle_sidebar_and_settings"
+    );
+    out = replaceOnce(
+      out,
+      `    // Also register with the focus manager.
+    focus_manager->RegisterAccelerator(
+        accelerator, ui::AcceleratorManager::kNormalPriority, this);
+  }`,
+      `    // Also register with the focus manager.
+    focus_manager->RegisterAccelerator(
+        accelerator, ui::AcceleratorManager::kNormalPriority, this);
+  }
+
+#if !BUILDFLAG(IS_MAC)
+  // ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1: M159 has no default Win32 accelerator for
+  // Ctrl+Shift+S -> IDC_TOGGLE_VERTICAL_TABS or Ctrl+, -> IDC_OPTIONS.
+  // Registering both on every normal BrowserView (host and Route D member)
+  // ensures focused sidebar child-HWND forwarding, host Views, and member
+  // windows resolve them identically.
+  if (zan::IsShellEnabled() && !is_app_mode &&
+      browser()->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
+    auto register_zan_accel = [&](const ui::Accelerator& accel, int cmd_id) {
+      if (accelerator_table_.find(accel) == accelerator_table_.end()) {
+        accelerator_table_[accel] = cmd_id;
+        focus_manager->RegisterAccelerator(
+            accel, ui::AcceleratorManager::kNormalPriority, this);
+      }
+    };
+    register_zan_accel(
+        ui::Accelerator(ui::VKEY_S, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN),
+        IDC_TOGGLE_VERTICAL_TABS);
+    register_zan_accel(ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN),
+                       IDC_OPTIONS);
+  }
+#endif`,
+      "browser_view:win_toggle_sidebar_accel"
+    );
+    out = replaceOnce(
+      out,
+      `  int command_id;
+  // Though AcceleratorManager should not send unknown |accelerator| to us, it's
+  // still possible the command cannot be executed now.
+  if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
+    return false;
+  }`,
+      `#if !BUILDFLAG(IS_MAC)
+  // Swallow auto-repeat BEFORE FindCommandIdForAccelerator rejects
+  // non-repeatable commands (which would otherwise return false and let the
+  // repeat event propagate unhandled).
+  if (zan::IsShellEnabled() && accelerator.IsRepeat()) {
+    if (auto it = accelerator_table_.find(accelerator);
+        it != accelerator_table_.end() &&
+        (it->second == IDC_TOGGLE_VERTICAL_TABS ||
+         it->second == IDC_OPTIONS)) {
+      return true;
+    }
+  }
+#endif
+
+  int command_id;
+  // Though AcceleratorManager should not send unknown |accelerator| to us, it's
+  // still possible the command cannot be executed now.
+  if (!FindCommandIdForAccelerator(accelerator, &command_id)) {
+    return false;
+  }`,
+      "browser_view:win_toggle_sidebar_no_repeat"
     );
   }
 

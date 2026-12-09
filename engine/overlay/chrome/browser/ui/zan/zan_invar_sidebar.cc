@@ -1338,7 +1338,8 @@ bool ZanInvarSidebar::OnAddedToWidget() {
                << surface_id_;
     return false;
   }
-  if (!AttachInvarNativeViewPlatform(host_view_, native_view)) {
+  if (!AttachInvarNativeViewPlatform(host_view_, native_view,
+                                     /*forward_browser_shortcuts=*/true)) {
     LOG(ERROR) << "[zan-invar] platform attach failed for sidebar surface "
                << surface_id_;
     return false;

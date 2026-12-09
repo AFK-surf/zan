@@ -1,7 +1,9 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_
 
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -285,6 +287,127 @@ inline ChildHwndMoveAction PlanChildHwndMove(bool has_prev,
   }
   return ChildHwndMoveAction::kMoveOnly;
 }
+
+// Pure classifier deciding whether a Win32 keydown arriving on a focused Zan
+// sidebar child HWND should be forwarded to the parent Chromium BrowserView
+// HWND so global browser shortcuts keep working while inline text editing,
+// clipboard/undo, IME, Escape, Enter, and European AltGr stay strictly local.
+inline bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
+                                              bool ctrl,
+                                              bool alt,
+                                              bool shift,
+                                              bool is_syskey) {
+  // Never steal European AltGr (Ctrl+Alt) printable combinations.
+  if (ctrl && alt) {
+    return false;
+  }
+  if (is_syskey || (alt && !ctrl)) {
+    // Alt+Shift+Y (Vertical Tabs toggle), Alt+D (focus address bar).
+    // Never intercept Alt+F4 (OS close) or plain Alt menu activation.
+    if (shift && vk == 'Y') {
+      return true;
+    }
+    if (!shift && vk == 'D') {
+      return true;
+    }
+    return false;
+  }
+  if (ctrl && !alt) {
+    if (!shift) {
+      // Core Ctrl+<key> browser shortcuts; deliberately excludes clipboard/undo
+      // & selection keys (A, C, V, X, Z, Y) so sidebar text inputs work natively.
+      switch (vk) {
+        case 'K':     // Command Palette / Focus Search
+        case 'L':     // Address Bar / Location
+        case 'T':     // New Tab
+        case 'W':     // Close Tab
+        case 'R':     // Reload
+        case 'F':     // Find in Page
+        case 'S':     // Save Page
+        case 0xBC:    // VK_OEM_COMMA (Ctrl+, Settings)
+        case 0xBB:    // VK_OEM_PLUS (Ctrl+= Zoom In)
+        case 0xBD:    // VK_OEM_MINUS (Ctrl+- Zoom Out)
+        case 0x09:    // VK_TAB (Ctrl+Tab Next Tab)
+        case '0':     // Zoom Reset
+        case '1':
+        case '2':
+        case '3':
+        case '4':
+        case '5':
+        case '6':
+        case '7':
+        case '8':
+        case '9':
+          return true;
+        default:
+          return false;
+      }
+    }
+    // Ctrl+Shift+<key>:
+    switch (vk) {
+      case 'S':     // Toggle Sidebar (bound in BrowserView::LoadAccelerators)
+      case 'A':     // Tab Search
+      case 'T':     // Reopen Closed Tab
+      case 'I':     // DevTools
+      case 'B':     // Bookmarks Bar
+      case 'N':     // Incognito Window
+      case 0xBB:    // VK_OEM_PLUS (Ctrl+Shift+= US Zoom In)
+      case 0x09:    // VK_TAB (Ctrl+Shift+Tab Previous Tab)
+        return true;
+      default:
+        return false;
+    }
+  }
+  if (!ctrl && !alt && !shift) {
+    // Function keys: F5 (Reload), F11 (Fullscreen), F12 (DevTools).
+    return vk == 0x74 || vk == 0x7A || vk == 0x7B;
+  }
+  return false;
+}
+
+// Tracks virtual keys whose WM_KEYDOWN/WM_SYSKEYDOWN was forwarded from a
+// Win32 sidebar child HWND to the parent browser HWND so their matching
+// WM_KEYUP/WM_SYSKEYUP is also forwarded (even if modifier keys were released
+// first). Without paired keyups, Chromium M159's ui::KeyEvent::IsRepeated()
+// synthesizes EF_IS_REPEAT on a quick second press within 2 seconds.
+class ForwardedChildKeyTracker {
+ public:
+  static constexpr size_t kMaxTrackedKeys = 8;
+
+  void RecordForwardedDown(uint32_t vk) {
+    for (size_t i = 0; i < count_; ++i) {
+      if (keys_[i] == vk) {
+        return;
+      }
+    }
+    if (count_ < kMaxTrackedKeys) {
+      keys_[count_++] = vk;
+    } else {
+      // Shift left to keep the most recently forwarded keys.
+      for (size_t i = 1; i < kMaxTrackedKeys; ++i) {
+        keys_[i - 1] = keys_[i];
+      }
+      keys_[kMaxTrackedKeys - 1] = vk;
+    }
+  }
+
+  bool ConsumeForwardedUp(uint32_t vk) {
+    for (size_t i = 0; i < count_; ++i) {
+      if (keys_[i] == vk) {
+        keys_[i] = keys_[--count_];
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void Clear() { count_ = 0; }
+  bool empty() const { return count_ == 0; }
+
+ private:
+  std::array<uint32_t, kMaxTrackedKeys> keys_{};
+  size_t count_ = 0;
+};
 
 }  // namespace zan
 

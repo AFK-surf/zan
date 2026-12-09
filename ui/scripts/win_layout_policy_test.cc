@@ -257,6 +257,87 @@ void TestOverlayFlushPreventsStaleTitle() {
   assert(notified && overlay == "A");
 }
 
+void TestChildHwndShortcutForwardingPolicy() {
+  using zan::ShouldForwardChildHwndKeyToParent;
+  // Core browser shortcuts MUST forward from focused sidebar child HWND:
+  assert(ShouldForwardChildHwndKeyToParent('K', true, false, false, false));   // Ctrl+K
+  assert(ShouldForwardChildHwndKeyToParent('L', true, false, false, false));   // Ctrl+L
+  assert(ShouldForwardChildHwndKeyToParent('T', true, false, false, false));   // Ctrl+T
+  assert(ShouldForwardChildHwndKeyToParent('W', true, false, false, false));   // Ctrl+W
+  assert(ShouldForwardChildHwndKeyToParent('R', true, false, false, false));   // Ctrl+R
+  assert(ShouldForwardChildHwndKeyToParent('F', true, false, false, false));   // Ctrl+F
+  assert(ShouldForwardChildHwndKeyToParent('S', true, false, false, false));   // Ctrl+S (Save Page)
+  assert(ShouldForwardChildHwndKeyToParent('S', true, false, true, false));    // Ctrl+Shift+S (Toggle Sidebar)
+  assert(ShouldForwardChildHwndKeyToParent(0xBC, true, false, false, false));  // Ctrl+,
+  assert(ShouldForwardChildHwndKeyToParent(0xBB, true, false, false, false));  // Ctrl+=
+  assert(ShouldForwardChildHwndKeyToParent(0xBB, true, false, true, false));   // Ctrl+Shift+= (US Zoom In)
+  assert(ShouldForwardChildHwndKeyToParent(0xBD, true, false, false, false));  // Ctrl+-
+  assert(ShouldForwardChildHwndKeyToParent('0', true, false, false, false));   // Ctrl+0
+  assert(ShouldForwardChildHwndKeyToParent('1', true, false, false, false));   // Ctrl+1
+  assert(ShouldForwardChildHwndKeyToParent('9', true, false, false, false));   // Ctrl+9
+  assert(ShouldForwardChildHwndKeyToParent(0x09, true, false, false, false));  // Ctrl+Tab
+  assert(ShouldForwardChildHwndKeyToParent(0x09, true, false, true, false));   // Ctrl+Shift+Tab
+  assert(ShouldForwardChildHwndKeyToParent('A', true, false, true, false));    // Ctrl+Shift+A
+  assert(ShouldForwardChildHwndKeyToParent('T', true, false, true, false));    // Ctrl+Shift+T
+  assert(ShouldForwardChildHwndKeyToParent('I', true, false, true, false));    // Ctrl+Shift+I
+  assert(ShouldForwardChildHwndKeyToParent('B', true, false, true, false));    // Ctrl+Shift+B
+  assert(ShouldForwardChildHwndKeyToParent('N', true, false, true, false));    // Ctrl+Shift+N
+  assert(ShouldForwardChildHwndKeyToParent('Y', false, true, true, true));     // Alt+Shift+Y (SYSKEYDOWN)
+  assert(ShouldForwardChildHwndKeyToParent('Y', false, true, true, false));    // Alt+Shift+Y (KEYDOWN)
+  assert(ShouldForwardChildHwndKeyToParent('D', false, true, false, true));    // Alt+D
+  assert(ShouldForwardChildHwndKeyToParent(0x74, false, false, false, false)); // F5
+  assert(ShouldForwardChildHwndKeyToParent(0x7A, false, false, false, false)); // F11
+  assert(ShouldForwardChildHwndKeyToParent(0x7B, false, false, false, false)); // F12
+
+  // Inline text-editing, clipboard/undo, IME, Escape, and AltGr MUST NOT be stolen!
+  for (uint32_t vk : {'A', 'C', 'V', 'X', 'Z', 'Y'}) {
+    assert(!ShouldForwardChildHwndKeyToParent(vk, true, false, false, false));
+  }
+  assert(!ShouldForwardChildHwndKeyToParent('Z', true, false, true, false));   // Ctrl+Shift+Z
+  assert(!ShouldForwardChildHwndKeyToParent(0x1B, false, false, false, false));// Escape
+  assert(!ShouldForwardChildHwndKeyToParent(0x0D, false, false, false, false));// Enter
+  assert(!ShouldForwardChildHwndKeyToParent(0x08, false, false, false, false));// Backspace
+  assert(!ShouldForwardChildHwndKeyToParent('K', false, false, false, false)); // Plain 'k'
+  assert(!ShouldForwardChildHwndKeyToParent(0x79, false, false, true, false)); // Shift+F10
+  // European AltGr (Ctrl+Alt) printable combinations must NEVER be stolen!
+  for (uint32_t vk : {'K', 'L', 'T', 'W', 'S', '2', '7', '8', '9', '0'}) {
+    assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, false));
+    assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, true));
+    assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, true, false));
+  }
+  // Alt+F4 belongs to OS DefWindowProc, not swallowed here
+  assert(!ShouldForwardChildHwndKeyToParent(0x73, false, true, false, true));
+
+  // ForwardedChildKeyTracker: paired keyup forwarding (even if modifiers were
+  // released first, or after key-repeat downs) prevents M159 KeyEvent::IsRepeated
+  // from synthesizing EF_IS_REPEAT on a quick second press within 2 seconds.
+  zan::ForwardedChildKeyTracker tracker;
+  assert(tracker.empty());
+  assert(!tracker.ConsumeForwardedUp('S'));
+  // Initial down + 3 auto-repeat downs deduplicate to one tracked 'S':
+  tracker.RecordForwardedDown('S');
+  tracker.RecordForwardedDown('S');
+  tracker.RecordForwardedDown('S');
+  assert(!tracker.empty());
+  // Releasing 'S' (even after Ctrl/Shift released) consumes exactly once:
+  assert(tracker.ConsumeForwardedUp('S'));
+  assert(tracker.empty());
+  assert(!tracker.ConsumeForwardedUp('S'));
+  // Quick second press-release cycle works identically:
+  tracker.RecordForwardedDown('S');
+  assert(tracker.ConsumeForwardedUp('S'));
+  // Focus loss / detach clears any lingering down state:
+  tracker.RecordForwardedDown('K');
+  tracker.Clear();
+  assert(tracker.empty() && !tracker.ConsumeForwardedUp('K'));
+  // Capacity overflow retains most recent keys cleanly without OOB:
+  for (uint32_t k = 'A'; k < 'A' + 12; ++k) {
+    tracker.RecordForwardedDown(k);
+  }
+  assert(tracker.ConsumeForwardedUp('L'));
+  assert(!tracker.ConsumeForwardedUp('A'));
+}
+
 }  // namespace
 
 int main() {
@@ -267,6 +348,7 @@ int main() {
   TestSnapshotCoalesceAndDedupe();
   TestChildHwndPlacementPlanner();
   TestOverlayFlushPreventsStaleTitle();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush)\n");
+  TestChildHwndShortcutForwardingPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding)\n");
   return 0;
 }
