@@ -96,7 +96,8 @@ if [ "$BASE_OK" -eq 1 ]; then
     | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')"
   echo "PR_BUDGET_STATS: non_test_added=${PROD_ADDED} (target <= 1200) verifier_added=${VERIFIER_ADDED}"
   if [ "$PROD_ADDED" -gt 1200 ]; then
-    echo "WARNING: non-test diff (+${PROD_ADDED} lines) exceeds AGENTS.md §4 1,200-line single-domain target." >&2
+    echo "ERROR: non-test diff (+${PROD_ADDED} lines) exceeds AGENTS.md §4 1,200-line single-domain hard limit." >&2
+    exit 1
   fi
 fi
 
@@ -216,5 +217,28 @@ if [ "$BASE_OK" -eq 1 ]; then
     echo "$BOT_AUTHORS" >&2
     exit 1
   fi
+fi
+# 4h. No file under engine/overlay/chrome/browser/ui/zan/ may reuse a retired Stage 3C-2 overlay filename.
+python3 - "$ROOT" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+src = (root / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+m = re.search(r"RETIRED_ZAN_OVERLAY_FILES\s*=\s*\[([\s\S]*?)\]", src)
+retired = re.findall(r"['\"]([^'\"]+)['\"]", m.group(1)) if m else []
+if not retired:
+    print("ERROR: failed to parse RETIRED_ZAN_OVERLAY_FILES from engine/scripts/apply-patches.mjs", file=sys.stderr)
+    sys.exit(1)
+zan_dir = root / "engine/overlay/chrome/browser/ui/zan"
+hits = [name for name in retired if (zan_dir / name).exists()]
+if hits:
+    print(f"ERROR: engine/overlay/chrome/browser/ui/zan collides with RETIRED_ZAN_OVERLAY_FILES: {', '.join(hits)}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+# 4i. Pure Pion unit test names must not claim "Real Chromium".
+if git -C "$ROOT" grep -nE '^[[:space:]]*test[[:space:]]+"[^"]*Real Chromium' -- 'ui/packages/**/*_test.pion' >/dev/null 2>&1; then
+  echo "ERROR: Pure Pion *_test.pion test name must not claim 'Real Chromium' (keep Mock host vs Real Chromium honest):" >&2
+  git -C "$ROOT" grep -nE '^[[:space:]]*test[[:space:]]+"[^"]*Real Chromium' -- 'ui/packages/**/*_test.pion' >&2
+  exit 1
 fi
 echo "REDLINE_LINT_GATES_OK"

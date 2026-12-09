@@ -2310,6 +2310,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const bool ok = extensions_bridge_->SetPinned(*ext_id, *pinned);
     Reply(reply_surface_id, req_id, ok,
           ok ? base::Value(true) : base::Value("extension_pin_failed"));
+    return;
+  }
+
   if (method == "getUpdateStatus") {
     RefreshUpdateStatusAsync();
     Reply(reply_surface_id, req_id, true,

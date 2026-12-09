@@ -140,7 +140,8 @@ inline constexpr size_t kMaxFaviconCacheEntries = 512;
 // Exact 512-entry FIFO deduplication map mirroring Pion's `fav_order` in
 // `ui/packages/shell_ui/favicon_tile.pion` 1:1 so C++ never considers a host
 // cached after Pion has evicted it.
-class FaviconFifoMap {
+template <size_t kMaxEntries = kMaxFaviconCacheEntries>
+class FaviconFifoMapT {
  public:
   bool Contains(const std::string& key) const {
     return hash_by_key_.contains(key);
@@ -168,7 +169,7 @@ class FaviconFifoMap {
       it->second = hash_hex;
       return true;
     }
-    while (order_.size() >= kMaxFaviconCacheEntries) {
+    while (order_.size() >= kMaxEntries) {
       std::string oldest = std::move(order_.front());
       order_.pop_front();
       hash_by_key_.erase(oldest);
@@ -196,6 +197,8 @@ class FaviconFifoMap {
   std::unordered_map<std::string, std::string> hash_by_key_;
   std::deque<std::string> order_;
 };
+
+using FaviconFifoMap = FaviconFifoMapT<>;
 
 }  // namespace zan
 

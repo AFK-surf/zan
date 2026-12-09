@@ -2360,7 +2360,7 @@ test "site icon put populates shell_site_icon with cross-language FNV-1a parity,
   shell_ui::shell_site_icons_clear()
 }
 
-test "Real Chromium AutocompleteController Omnibox: live suggestions, dedup with open tabs, newTab createTab, stale/cross-profile rejection" {
+test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs, newTab createTab, stale/cross-profile rejection" {
   let calls : Array[String] = []
   let store = SidebarStore::new(50, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1000.0, h=700.0, theme=lg::ui_theme, corners_held=false)
