@@ -72,6 +72,7 @@ type Paths struct {
 	StatusFile      string
 	CheckLockFile   string
 	ApplyLockFile   string
+	RelaunchLockFile string
 	StagedDir       string
 	ShellUpdatesDir string
 	ShellVersions   string
@@ -91,6 +92,7 @@ func NewPaths(userDataDir string) Paths {
 		StatusFile:      filepath.Join(updates, "status.json"),
 		CheckLockFile:   filepath.Join(updates, "check.lock"),
 		ApplyLockFile:   filepath.Join(updates, "apply.lock"),
+		RelaunchLockFile: filepath.Join(updates, "relaunch.lock"),
 		StagedDir:       filepath.Join(updates, "staged"),
 		ShellUpdatesDir: shellUpd,
 		ShellVersions:   filepath.Join(shellUpd, "versions"),

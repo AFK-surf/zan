@@ -87,6 +87,33 @@ pub fn OverlayState::closed() -> OverlayState {
 }
 
 #derive(Eq)
+pub struct UpdateStatusState {
+  pub state : String
+  pub current_version : String
+  pub available_version : String
+  pub layer : String
+  pub downloaded_bytes : Int64
+  pub full_archive_bytes : Int64
+  pub savings_percent : Int
+  pub checked_at : String
+  pub message : String
+}
+
+pub fn UpdateStatusState::empty() -> UpdateStatusState {
+  UpdateStatusState::{
+    state: "idle",
+    current_version: "",
+    available_version: "",
+    layer: "",
+    downloaded_bytes: 0L,
+    full_archive_bytes: 0L,
+    savings_percent: 0,
+    checked_at: "",
+    message: "",
+  }
+}
+
+#derive(Eq)
 pub struct SidebarSnapshot {
   pub window_id : String
   pub active_profile_id : String
@@ -105,6 +132,7 @@ pub struct SidebarSnapshot {
   pub top_inset : Int
   pub leading_inset : Int
   pub overlay : OverlayState
+  pub update_status : UpdateStatusState
   pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
   pub favorites : Array[FavoriteItem]
@@ -133,6 +161,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     top_inset: 0,
     leading_inset: 0,
     overlay: OverlayState::closed(),
+    update_status: UpdateStatusState::empty(),
     profiles: [],
     spaces: [],
     favorites: [],
@@ -168,6 +197,13 @@ fn json_str(m : collections::OrderedMap[String, codec::Json], key : String, fall
 fn json_int(m : collections::OrderedMap[String, codec::Json], key : String, fallback : Int) -> Int {
   match m.get(key) {
     Some(codec::Json::Number(d, _)) => d.to_int()
+    _ => fallback
+  }
+}
+
+fn json_int64(m : collections::OrderedMap[String, codec::Json], key : String, fallback : Int64) -> Int64 {
+  match m.get(key) {
+    Some(codec::Json::Number(d, _)) => d.to_int64()
     _ => fallback
   }
 }
@@ -386,6 +422,21 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
           }
         _ => OverlayState::closed()
       }
+      let update_status = match root.get("updateStatus") {
+        Some(codec::Json::Object(um)) =>
+          UpdateStatusState::{
+            state: json_str(um, "state", "idle"),
+            current_version: json_str(um, "currentVersion", ""),
+            available_version: json_str(um, "availableVersion", ""),
+            layer: json_str(um, "layer", ""),
+            downloaded_bytes: json_int64(um, "downloadedBytes", 0L),
+            full_archive_bytes: json_int64(um, "fullArchiveBytes", 0L),
+            savings_percent: json_int(um, "savingsPercent", 0),
+            checked_at: json_str(um, "checkedAt", ""),
+            message: json_str(um, "message", ""),
+          }
+        _ => UpdateStatusState::empty()
+      }
       SidebarSnapshot::{
         window_id: json_str(root, "windowId", ""),
         active_profile_id: json_str(root, "activeProfileId", ""),
@@ -404,6 +455,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         top_inset: json_int(root, "topInset", 0),
         leading_inset: json_int(root, "leadingInset", 0),
         overlay,
+        update_status,
         profiles,
         spaces,
         favorites,
@@ -572,6 +624,7 @@ pub struct SidebarStore {
   pub overlay_intent : signals::Signal[String]
   pub overlay_scope : signals::Signal[String]
   pub overlay_selected_index : signals::Signal[Int]
+  pub update_status : signals::Signal[UpdateStatusState]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
@@ -646,6 +699,7 @@ pub fn SidebarStore::new(
     overlay_intent: signals::signal("command"),
     overlay_scope: signals::signal("all"),
     overlay_selected_index: signals::signal(0),
+    update_status: signals::signal(UpdateStatusState::empty()),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
@@ -1277,6 +1331,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.top_toolbar_visible.set(snap.top_toolbar_visible)
   self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
   self.split_active.set(snap.split_active)
+  if self.update_status.untracked() != snap.update_status {
+    self.update_status.set(snap.update_status)
+  }
   if snap.sidebar_width == 0 || snap.sidebar_width >= 160 {
     self.sidebar_width.set(snap.sidebar_width)
   }

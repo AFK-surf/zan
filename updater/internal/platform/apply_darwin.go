@@ -280,24 +280,56 @@ func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, callerPID 
 	_ = os.Remove(p.PendingFile)
 	// Clear obsolete Layer A overlay since bundle was upgraded.
 	_ = os.Remove(p.ShellActiveFile)
+	_ = state.WriteStatus(p, state.UpdateStatus{
+		State:          "up_to_date",
+		CurrentVersion: pending.Version,
+		BundleVersion:  pending.Version,
+		Message:        fmt.Sprintf("Updated to Zan %s.", pending.Version),
+	})
 	return nil
+}
+
+func isRelaunchClaimed(p state.Paths) bool {
+	if p.RelaunchLockFile == "" {
+		return false
+	}
+	lock, ok, err := state.TryLock(p.RelaunchLockFile)
+	if err != nil {
+		return false
+	}
+	if !ok {
+		return true
+	}
+	lock.Unlock()
+	return false
 }
 
 // WaitForBundleIdleAndApply implements Sparkle-style exit-time installation (P1-8):
 // waits until watchPID and all processes inside pending.InstallPath exit, then swaps atomically.
+// Yields immediately if `zan-updater relaunch` has claimed `relaunch.lock` so the two helpers
+// never deadlock each other as "bundle busy".
 func WaitForBundleIdleAndApply(p state.Paths, pending state.PendingAppUpdate, watchPID int, maxWait time.Duration, requireTeamID bool) error {
 	deadline := time.Now().Add(maxWait)
 	exclude := map[int]bool{os.Getpid(): true}
 	for time.Now().Before(deadline) {
+		if isRelaunchClaimed(p) {
+			return nil
+		}
+		if _, err := os.Stat(p.PendingFile); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		if watchPID > 0 && isPIDAlive(watchPID) {
-			time.Sleep(1 * time.Second)
+			time.Sleep(250 * time.Millisecond)
 			continue
 		}
 		busy, _, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
 		if err == nil && !busy {
+			if isRelaunchClaimed(p) {
+				return nil
+			}
 			return ApplyStagedMacApp(p, pending, 0, requireTeamID)
 		}
-		time.Sleep(1 * time.Second)
+		time.Sleep(250 * time.Millisecond)
 	}
 	return ErrBundleBusy
 }

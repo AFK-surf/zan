@@ -227,7 +227,11 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
     ("today_clear", "Archive Current Tab", ""),
     ("favorite_tab", "Add Current Tab to Favorites", ""),
     ("save_page", "Save Page…", mod_k("S")),
+    ("check_for_updates", "Check for Updates", ""),
   ]
+  if store.update_status.get().state == "ready" {
+    actions.push(("restart_to_update", "Restart to Update Zan", ""))
+  }
 
   // Cap Command Bar rows to 5 when empty/filtered so Farview's 12-slot
   // `build_command_bar_overlay` stays strictly under Invar's 64-subscriber fan-out limit.
@@ -484,6 +488,12 @@ fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarIte
         (store.invoke)("addFavorite", "{}")
       } else if item.id == "save_page" {
         (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
+        ov_close(store)
+      } else if item.id == "check_for_updates" {
+        (store.invoke)("checkForUpdates", "{}")
+        (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+      } else if item.id == "restart_to_update" {
+        (store.invoke)("restartToUpdate", "{}")
         ov_close(store)
       }
     }
@@ -1349,6 +1359,134 @@ fn build_zan_settings_extra_general(
   )
 }
 
+fn ov_format_update_bytes(bytes : Int64) -> String {
+  if bytes <= 0L {
+    return ""
+  }
+  if bytes >= 1048576L {
+    let mb_x10 = (bytes * 10L) / 1048576L
+    let whole = mb_x10 / 10L
+    let frac = mb_x10 % 10L
+    if frac == 0L { "\{whole} MB" } else { "\{whole}.\{frac} MB" }
+  } else {
+    let kb = (bytes + 1023L) / 1024L
+    "\{kb} KB"
+  }
+}
+
+fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
+  let kw = "about software update updates check restart delta incremental version r2"
+  let status_label = fn() -> String {
+    let u = store.update_status.get()
+    if u.state == "ready" {
+      if u.available_version != "" { "Ready · v" + u.available_version } else { "Update ready" }
+    } else if u.state == "checking" {
+      "Checking…"
+    } else if u.state == "downloading" {
+      "Downloading…"
+    } else if u.state == "up-to-date" {
+      "Up to date"
+    } else if u.state == "error" {
+      "Check failed"
+    } else if u.state == "unsupported" {
+      "Dev build"
+    } else {
+      "Automatic"
+    }
+  }
+  let footnote_by = fn() -> String {
+    let u = store.update_status.get()
+    if u.state == "ready" {
+      if u.layer == "delta" && u.savings_percent > 0 && u.downloaded_bytes > 0L {
+        "Incremental delta update ready (" + ov_format_update_bytes(u.downloaded_bytes) + ", " + u.savings_percent.to_string() + "% smaller). Restart Zan to apply."
+      } else if u.layer == "shell" {
+        "Incremental native UI shell update ready. Restart Zan to apply."
+      } else {
+        "Update downloaded and verified. Restart Zan to apply."
+      }
+    } else if u.state == "error" && u.message != "" {
+      u.message
+    } else if u.state == "unsupported" {
+      "Automatic R2 incremental updates run in packaged Zan builds."
+    } else {
+      "Zan checks R2 automatically for signed incremental updates."
+    }
+  }
+  shell_ui::shell_settings_group_dyn(
+    parent,
+    "Software Update",
+    footnote_by,
+    fn() { shell_ui::shell_settings_matches_filter(q(), kw) },
+    fn(g : view::View) -> Unit {
+      shell_ui::shell_settings_row(
+        g,
+        "info-filled",
+        "Version",
+        fn(tr : view::View) -> Unit {
+          let _ = <ui::Text
+            in={tr}
+            size={13.0}
+            lines={1}
+            color_by=>{lg::surface().ink_secondary}
+            text_by=>{
+              let v = store.update_status.get().current_version
+              if v != "" { "v" + v } else { "Development" }
+            }
+          />
+        },
+        group=0,
+      )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        "sparkles-filled",
+        "Updates",
+        fn(tr : view::View) -> Unit {
+          let _ = tr
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(8.0))
+          .rigid()
+          let _ = <ui::Text
+            in={tr}
+            size={13.0}
+            lines={1}
+            color_by=>{
+              let st = store.update_status.get().state
+              if st == "error" { lg::surface().warning } else { lg::surface().ink_secondary }
+            }
+            text_by=>{status_label()}
+          />
+          tr.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(btn_wrap : view::View) -> Unit {
+            let _ = shell_ui::shell_primary_btn(
+              btn_wrap,
+              fn() { "Restart to Update" },
+              fn() { (store.invoke)("restartToUpdate", "{}") },
+              text_by=fn() { "Restart to Update" },
+            )
+          })
+          tr.show(
+            fn() {
+              let st = store.update_status.get().state
+              st != "ready" && st != "checking" && st != "downloading" && st != "unsupported"
+            },
+            at_once=true,
+            fn(btn_wrap : view::View) -> Unit {
+              let _ = shell_ui::shell_text_btn(
+                btn_wrap,
+                fn() { "Check for Updates" },
+                fn() { (store.invoke)("checkForUpdates", "{}") },
+                text_by=fn() { "Check Now" },
+              )
+            },
+          )
+        },
+        group=1,
+      )
+    },
+  )
+}
+
 /// Mounts Zan's transparent overlay surface directly via vendored `shell_ui`
 /// Omnibox Palette, Command Bar, Tab Search, and Tahoe Settings panel.
 pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
@@ -1635,6 +1773,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
     general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
+    extra_about=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_about(v, store, q) }),
     banner=Some(fn(pane : view::View) -> Unit {
       pane.show(
         fn() { settings_tab.get() == shell_ui::SETTINGS_TAB_GENERAL && store.status_notice.get() != "" },

@@ -3,6 +3,8 @@
 package main
 
 import (
+	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/AFK-surf/zan/updater/internal/platform"
@@ -37,4 +39,18 @@ func cleanupOldInstallArtifacts(_ state.Paths, installRoot string) {
 	if installRoot != "" {
 		platform.CleanupOldBackups(installRoot)
 	}
+}
+
+func launchRelaunchTarget(target, userDataDir string) error {
+	if strings.HasSuffix(target, ".app") {
+		args := []string{"-n", target}
+		if userDataDir != "" {
+			args = append(args, "--args", "--user-data-dir="+userDataDir)
+		}
+		return exec.Command("open", args...).Start()
+	}
+	if userDataDir != "" {
+		return exec.Command(target, "--user-data-dir="+userDataDir).Start()
+	}
+	return exec.Command(target).Start()
 }

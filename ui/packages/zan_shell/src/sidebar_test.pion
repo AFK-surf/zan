@@ -2358,3 +2358,78 @@ test "site icon put populates shell_site_icon with cross-language FNV-1a parity,
   cold_t.dispose()
   shell_ui::shell_site_icons_clear()
 }
+
+test "R2 incremental updater UI: sidebar Restart pill, Settings About Software Update card, and Command Bar actions" {
+  let sb_calls : Array[String] = []
+  let sb_store = SidebarStore::new(40, fn(m : String, p : String) { sb_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let t_sb = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"\",\"layer\":\"\",\"downloadedBytes\":0,\"fullArchiveBytes\":0,\"savingsPercent\":0,\"checkedAt\":\"\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t_sb.draw()
+  debug_assert(t_sb.query(view::Role::Button, label="Update v0.3.5 · Restart") is None, "Up-to-date state must hide sidebar Restart pill")
+
+  // Stage a ready incremental delta update -> pill appears in sidebar footer and passes Apple UI contrast:
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.5\",\"layer\":\"delta\",\"downloadedBytes\":12582912,\"fullArchiveBytes\":188743680,\"savingsPercent\":93,\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t_sb.draw()
+  debug_assert(t_sb.query(view::Role::Button, label="Update v0.3.5 · Restart") is Some(_), "Ready state shows compact Restart pill in sidebar footer")
+  debug_assert(t_sb.contrast_faults().length() == 0, "Sidebar Restart pill passes contrast gate")
+  t_sb.act(view::Role::Button, view::Action::Activate, label="Update v0.3.5 · Restart")
+  t_sb.draw()
+  debug_assert(sb_calls.contains("restartToUpdate:{}"), "Clicking sidebar Restart pill invokes restartToUpdate")
+  t_sb.dispose()
+
+  // Settings -> About Software Update card (filter 'update' jumps to About, shows delta savings + Restart button; idle shows Check Now):
+  let ov_calls : Array[String] = []
+  let ov_store = SidebarStore::new(41, fn(m : String, p : String) { ov_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let t_ov = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ov_store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\"},\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"\",\"layer\":\"\",\"downloadedBytes\":0,\"fullArchiveBytes\":0,\"savingsPercent\":0,\"checkedAt\":\"\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t_ov.draw()
+  t_ov.act(view::Role::TextField, view::Action::SetText("update"), label="Filter Settings")
+  t_ov.draw()
+  debug_assert(t_ov.query(view::Role::Button, label="Check for Updates") is Some(_), "Filtering 'update' switches to About and shows Check for Updates button")
+  t_ov.act(view::Role::Button, view::Action::Activate, label="Check for Updates")
+  t_ov.draw()
+  debug_assert(ov_calls.contains("checkForUpdates:{}"), "Check for Updates button invokes checkForUpdates RPC")
+
+  // Ready state swaps Check Now -> Restart to Update and shows incremental delta footnote:
+  ov_calls.clear()
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\"},\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.5\",\"layer\":\"delta\",\"downloadedBytes\":12582912,\"fullArchiveBytes\":188743680,\"savingsPercent\":93,\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t_ov.draw()
+  t_ov.run_for(200.0)
+  debug_assert(t_ov.query(view::Role::Button, label="Restart to Update") is Some(_), "Ready state shows Restart to Update button in About")
+  let mut saw_savings = false
+  let mut saw_size = false
+  for w in t_ov.drawn_words_found() {
+    let (_, _, _, txt, _) = w
+    if txt.contains("93%") { saw_savings = true }
+    if txt.contains("12 MB") { saw_size = true }
+  }
+  debug_assert(saw_savings && saw_size, "About footnote shows incremental delta savings and download size")
+  lg::assert_apple_ui(t_ov, label="Settings About Software Update")
+  t_ov.act(view::Role::Button, view::Action::Activate, label="Restart to Update")
+  t_ov.draw()
+  debug_assert(ov_calls.contains("restartToUpdate:{}"), "Settings Restart to Update button invokes restartToUpdate RPC")
+
+  // Command Bar exposes Check for Updates & Restart to Update Zan when ready:
+  ov_calls.clear()
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"update\"},\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.5\",\"layer\":\"delta\",\"downloadedBytes\":12582912,\"fullArchiveBytes\":188743680,\"savingsPercent\":93,\"checkedAt\":\"\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t_ov.draw()
+  let cb_items = ov_build_command_bar_items(ov_store)
+  let mut has_check = false
+  let mut has_restart = false
+  for it in cb_items {
+    if it.id == "check_for_updates" { has_check = true }
+    if it.id == "restart_to_update" { has_restart = true }
+  }
+  debug_assert(has_check && has_restart, "Command Bar exposes Check for Updates and Restart to Update Zan when ready")
+  t_ov.dispose()
+}

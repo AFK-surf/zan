@@ -8,6 +8,7 @@
 #include <string>
 
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
+#include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
@@ -426,6 +427,68 @@ void TestFaviconHostKeyAndHashParity() {
   assert(fifo.Contains(k1));
 }
 
+void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
+  // Go zan-updater wire vocabulary (underscores) maps cleanly to UI states:
+  assert(zan::NormalizeUpdateState("ready") == "ready");
+  assert(zan::NormalizeUpdateState("staged_app") == "ready");
+  assert(zan::NormalizeUpdateState("staged_shell") == "ready");
+  assert(zan::NormalizeUpdateState("up-to-date") == "up-to-date");
+  assert(zan::NormalizeUpdateState("up_to_date") == "up-to-date");
+  assert(zan::NormalizeUpdateState("manifest_expired") == "error");
+  assert(zan::NormalizeUpdateState("permission_required") == "error");
+  assert(zan::NormalizeUpdateState("readonly_install") == "error");
+  assert(zan::NormalizeUpdateState("unsupported") == "unsupported");
+  assert(zan::NormalizeUpdateState("bogus") == "idle");
+  assert(zan::NormalizeUpdateLayer("delta") == "delta");
+  assert(zan::NormalizeUpdateLayer("shell") == "shell");
+  assert(zan::NormalizeUpdateLayer("full") == "full");
+  assert(zan::NormalizeUpdateLayer("other").empty());
+
+  assert(zan::ComputeUpdateSavingsPercent(12'000'000, 180'000'000) == 93);
+  assert(zan::ComputeUpdateSavingsPercent(0, 180'000'000) == 0);
+  assert(zan::ComputeUpdateSavingsPercent(180'000'000, 180'000'000) == 0);
+  assert(zan::ComputeUpdateSavingsPercent(200'000'000, 180'000'000) == 0);
+
+  // Post-upgrade reconciliation: bundle_version wins over stale status.json and
+  // dismisses stale `ready` pill once upgraded or once app pending.json is gone.
+  zan::UpdateStatusInfo staged;
+  staged.state = "ready";
+  staged.current_version = "0.3.4";
+  staged.available_version = "0.3.5";
+  staged.layer = "delta";
+  staged.downloaded_bytes = 12'000'000;
+  staged.full_archive_bytes = 180'000'000;
+  const auto still_ready = zan::ReconcileUpdateStatus("0.3.4", staged, /*has_pending_file=*/true);
+  assert(still_ready.state == "ready" && still_ready.current_version == "0.3.4");
+  const auto after_upgrade = zan::ReconcileUpdateStatus("0.3.5", staged, /*has_pending_file=*/false);
+  assert(after_upgrade.state == "up-to-date" && after_upgrade.current_version == "0.3.5");
+  assert(after_upgrade.available_version.empty() && after_upgrade.layer.empty());
+  // Shell update has no pending.json (uses shell-updates/active.json) so stays ready until upgraded:
+  zan::UpdateStatusInfo shell_staged = staged;
+  shell_staged.layer = "shell";
+  const auto shell_ready = zan::ReconcileUpdateStatus("0.3.4", shell_staged, /*has_pending_file=*/false);
+  assert(shell_ready.state == "ready");
+
+  const auto mac = zan::ResolveUpdaterPaths("/Applications/Zan.app/Contents/MacOS", true);
+  assert(mac.updater_exe == "/Applications/Zan.app/Contents/MacOS/zan-updater");
+  assert(mac.bundle_dir == "/Applications/Zan.app");
+  assert(mac.install_root == "/Applications/Zan.app");
+  assert(mac.version_file == "/Applications/Zan.app/Contents/Resources/zan-version.json");
+  assert(mac.relaunch_target == "/Applications/Zan.app");
+
+  const auto win = zan::ResolveUpdaterPaths("C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4", false);
+  assert(win.updater_exe == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4\\zan-updater.exe");
+  assert(win.bundle_dir == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4");
+  assert(win.install_root == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan");
+  assert(win.version_file == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4\\zan-version.json");
+  assert(win.relaunch_target == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\ZanLauncher.exe");
+
+  // Portable Windows flat package root resolves sibling ZanLauncher.exe:
+  const auto portable = zan::ResolveUpdaterPaths("C:\\Zan-Portable", false);
+  assert(portable.relaunch_target == "C:\\Zan-Portable\\ZanLauncher.exe");
+  assert(portable.install_root == "C:\\Zan-Portable");
+}
+
 }  // namespace
 
 int main() {
@@ -438,6 +501,7 @@ int main() {
   TestOverlayFlushPreventsStaleTitle();
   TestChildHwndShortcutForwardingPolicy();
   TestFaviconHostKeyAndHashParity();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity)\n");
+  TestUpdaterPolicyPathResolutionAndDeltaSavings();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, updater policy)\n");
   return 0;
 }

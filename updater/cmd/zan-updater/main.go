@@ -19,7 +19,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: zan-updater <check|apply|verify-boot|prepare-shell|status> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: zan-updater <check|apply|relaunch|verify-boot|prepare-shell|status> [flags]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
@@ -34,6 +34,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, "zan-updater apply:", applyErr)
 		}
 		os.Exit(code)
+	case "relaunch":
+		err = runRelaunch(args)
 	case "verify-boot":
 		err = runVerifyBoot(args)
 	case "prepare-shell":
