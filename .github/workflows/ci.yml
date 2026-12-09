@@ -281,6 +281,8 @@ jobs:
           key: zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('installer/ui/**') }}
           restore-keys: |
             zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
             zan-win-pion-cas-v1-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
 
       - name: Test & Build Real Windows Pion+Invar zan-setup-ui.exe (MSVC D3D11)
@@ -320,18 +322,52 @@ jobs:
           $uiExe = (Resolve-Path "out\zan-setup-ui.exe").Path
           if ((Get-Item $uiExe).Length -lt 100000) { throw "zan-setup-ui.exe unexpectedly small" }
 
-          # Run native Windows unit tests for zan-setup COM shortcuts and ShellExecuteW
-          Push-Location updater
-          go test -v -count=1 ./cmd/zan-setup
-          if ($LASTEXITCODE -ne 0) { throw "Windows go test ./cmd/zan-setup failed with $LASTEXITCODE" }
-          Pop-Location
+          function Invoke-ParallelSteps([array]$tasks, [int]$maxParallel = 4) {
+            $running = @()
+            $failed = @()
+            $idx = 0
+            while ($idx -lt $tasks.Count -or $running.Count -gt 0) {
+              while ($idx -lt $tasks.Count -and $running.Count -lt $maxParallel) {
+                $t = $tasks[$idx++]
+                $psi = [System.Diagnostics.ProcessStartInfo]::new()
+                $psi.FileName = [string]$t.Exe
+                foreach ($arg in $t.Args) { [void]$psi.ArgumentList.Add([string]$arg) }
+                if ($t.Cwd) { $psi.WorkingDirectory = [string]$t.Cwd }
+                $psi.UseShellExecute = $false
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.CreateNoWindow = $true
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $running += [pscustomobject]@{ Task = $t; Proc = $proc; OutTask = $outTask; ErrTask = $errTask }
+              }
+              $still = @()
+              $progressed = $false
+              foreach ($r in $running) {
+                if ($r.Proc.HasExited) {
+                  $progressed = $true
+                  $r.Proc.WaitForExit()
+                  $rc = $r.Proc.ExitCode
+                  $outText = $r.OutTask.GetAwaiter().GetResult()
+                  $errText = $r.ErrTask.GetAwaiter().GetResult()
+                  $r.Proc.Dispose()
+                  if ($r.Task.PrintOutput -or $rc -ne 0) {
+                    if ($outText) { Write-Host $outText.TrimEnd("`r", "`n") }
+                    if ($errText) { Write-Host $errText.TrimEnd("`r", "`n") }
+                  }
+                  if ($rc -ne 0) { $failed += "$($r.Task.Name) exited with $rc" }
+                } else {
+                  $still += $r
+                }
+              }
+              $running = $still
+              if (-not $progressed -and $running.Count -gt 0) { Start-Sleep -Milliseconds 50 }
+            }
+            if ($failed.Count -gt 0) { throw ("Parallel step failure: " + ($failed -join "; ")) }
+          }
 
-          # Build REAL production ZanLauncher.exe + a runnable chrome.exe probe
           $realLauncher = Join-Path $work "ZanLauncher.exe"
-          Push-Location updater
-          go build -trimpath -ldflags "-H=windowsgui -s -w" -o $realLauncher ./cmd/zan-launcher
-          Pop-Location
-
           $probeSrc = Join-Path $work "chrome_probe.go"
           @"
           package main
@@ -347,12 +383,24 @@ jobs:
           }
           "@ | Set-Content -Path $probeSrc -Encoding UTF8
           $chromeProbe = Join-Path $work "chrome.exe"
-          go build -o $chromeProbe $probeSrc
 
-          function Make-Stage($ver) {
-            $d = Join-Path $work "stage-$ver"
+          $crashSrc = Join-Path $work "chrome_crash.go"
+          "package main`nimport `"os`"`nfunc main() { os.Exit(42) }`n" | Set-Content -Path $crashSrc -Encoding UTF8
+          $chromeCrash = Join-Path $work "chrome_crash.exe"
+
+          # Overlap Windows COM/ShellExecuteW unit tests with independent Go fixture/launcher builds
+          $updaterDir = (Resolve-Path "updater").Path
+          Invoke-ParallelSteps @(
+            @{ Name = "go-test-zan-setup"; Exe = "go"; Args = @("test", "-v", "-count=1", "./cmd/zan-setup"); Cwd = $updaterDir; PrintOutput = $true },
+            @{ Name = "go-build-launcher"; Exe = "go"; Args = @("build", "-trimpath", "-ldflags", "-H=windowsgui -s -w", "-o", $realLauncher, "./cmd/zan-launcher"); Cwd = $updaterDir; PrintOutput = $false },
+            @{ Name = "go-build-chrome-probe"; Exe = "go"; Args = @("build", "-o", $chromeProbe, $probeSrc); Cwd = $work; PrintOutput = $false },
+            @{ Name = "go-build-chrome-crash"; Exe = "go"; Args = @("build", "-o", $chromeCrash, $crashSrc); Cwd = $work; PrintOutput = $false }
+          )
+
+          function Make-Stage($ver, $chromeBin = $chromeProbe, $dirName = "stage-$ver") {
+            $d = Join-Path $work $dirName
             New-Item -ItemType Directory -Force -Path $d | Out-Null
-            Copy-Item $chromeProbe (Join-Path $d "chrome.exe")
+            Copy-Item $chromeBin (Join-Path $d "chrome.exe")
             Copy-Item $realLauncher (Join-Path $d "ZanLauncher.exe")
             Set-Content -Path (Join-Path $d "zan-version.json") -Value "{`"version`":`"$ver`"}" -Encoding UTF8
             return $d
@@ -360,12 +408,18 @@ jobs:
 
           $stage34 = Make-Stage "0.3.4"
           $stage35 = Make-Stage "0.3.5"
+          $stageBroken = Make-Stage "0.3.4" $chromeCrash "stage-broken"
           $sfx34 = Join-Path $work "Zan-Setup-0.3.4-win32-x64.exe"
           $sfx35 = Join-Path $work "Zan-Setup-0.3.5-win32-x64.exe"
+          $sfxBroken = Join-Path $work "Zan-Setup-0.3.4-broken.exe"
 
-          # Pack single-file self-contained SFX WITH embedded Pion+Invar UI (--ui)
-          node scripts/release/package-win-sfx.mjs --src $stage34 --version 0.3.4 --ui $uiExe --out $sfx34
-          node scripts/release/package-win-sfx.mjs --src $stage35 --version 0.3.5 --ui $uiExe --out $sfx35
+          # Pack all three single-file self-contained SFX installers in parallel
+          $repoDir = (Resolve-Path ".").Path
+          Invoke-ParallelSteps @(
+            @{ Name = "pack-sfx-034"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage34, "--version", "0.3.4", "--ui", $uiExe, "--out", $sfx34); Cwd = $repoDir; PrintOutput = $true },
+            @{ Name = "pack-sfx-035"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stage35, "--version", "0.3.5", "--ui", $uiExe, "--out", $sfx35); Cwd = $repoDir; PrintOutput = $true },
+            @{ Name = "pack-sfx-broken"; Exe = "node"; Args = @("scripts/release/package-win-sfx.mjs", "--src", $stageBroken, "--version", "0.3.4", "--ui", $uiExe, "--out", $sfxBroken); Cwd = $repoDir; PrintOutput = $true }
+          ) 3
 
           # Copy ONLY the single candidate EXE into an isolated Downloads folder (zero sidecars)
           $dlDir = Join-Path $work "downloads"
@@ -496,17 +550,6 @@ jobs:
           # 7. U09: Broken engine (immediate crash -> exit 126, missing chrome.exe -> exit 127)
           # GUI Launch Zan MUST stay open with "Could not launch Zan" + "exit code 126" AND write a
           # per-run MBUI_SHOT_DIR marker PNG before Close (proving early window close cannot pass).
-          $crashSrc = Join-Path $work "chrome_crash.go"
-          "package main`nimport `"os`"`nfunc main() { os.Exit(42) }`n" | Set-Content -Path $crashSrc -Encoding UTF8
-          $chromeCrash = Join-Path $work "chrome_crash.exe"
-          go build -o $chromeCrash $crashSrc
-          $stageBroken = Join-Path $work "stage-broken"
-          New-Item -ItemType Directory -Force -Path $stageBroken | Out-Null
-          Copy-Item $chromeCrash (Join-Path $stageBroken "chrome.exe")
-          Copy-Item $realLauncher (Join-Path $stageBroken "ZanLauncher.exe")
-          Set-Content -Path (Join-Path $stageBroken "zan-version.json") -Value '{"version":"0.3.4"}' -Encoding UTF8
-          $sfxBroken = Join-Path $work "Zan-Setup-0.3.4-broken.exe"
-          node scripts/release/package-win-sfx.mjs --src $stageBroken --version 0.3.4 --ui $uiExe --out $sfxBroken
           $brokenDir = Join-Path $work "ZanBrokenEngine"
           $brokenShotDir = Join-Path $work "u09-broken-shots"
           New-Item -ItemType Directory -Force -Path $brokenShotDir | Out-Null
@@ -550,18 +593,19 @@ jobs:
           New-Item -ItemType Directory -Force -Path $pbWork | Out-Null
           $cnt1 = Join-Path $pbWork "cnt1.txt"
           $cnt2 = Join-Path $pbWork "cnt2.txt"
-          function Build-PbHelper($name, $code) {
+          $pbBuildTasks = @()
+          function Queue-PbHelper($name, $code) {
             $src = Join-Path $pbWork "$name.go"
             $bin = Join-Path $pbWork "$name.exe"
             $code | Set-Content -Path $src -Encoding UTF8
-            go build -o $bin $src
+            $script:pbBuildTasks += @{ Name = "pb-$name"; Exe = "go"; Args = @("build", "-o", $bin, $src); Cwd = $pbWork; PrintOutput = $false }
             return $bin
           }
-          $hOk = Build-PbHelper "h_ok" "package main`nfunc main() {}"
-          $h126 = Build-PbHelper "h_126" "package main`nimport `"os`"`nfunc main() { os.Exit(126) }"
-          $h127 = Build-PbHelper "h_127" "package main`nimport `"os`"`nfunc main() { os.Exit(127) }"
-          $hNt = Build-PbHelper "h_nt" "package main`nimport `"syscall`"`nfunc main() { syscall.NewLazyDLL(`"kernel32.dll`").NewProc(`"ExitProcess`").Call(0xC0000135) }"
-          $hSlowOk = Build-PbHelper "h_slow_ok" @'
+          $hOk = Queue-PbHelper "h_ok" "package main`nfunc main() {}"
+          $h126 = Queue-PbHelper "h_126" "package main`nimport `"os`"`nfunc main() { os.Exit(126) }"
+          $h127 = Queue-PbHelper "h_127" "package main`nimport `"os`"`nfunc main() { os.Exit(127) }"
+          $hNt = Queue-PbHelper "h_nt" "package main`nimport `"syscall`"`nfunc main() { syscall.NewLazyDLL(`"kernel32.dll`").NewProc(`"ExitProcess`").Call(0xC0000135) }"
+          $hSlowOk = Queue-PbHelper "h_slow_ok" @'
           package main
           import ("os"; "time")
           func main() {
@@ -570,7 +614,7 @@ jobs:
             time.Sleep(600 * time.Millisecond)
           }
           '@
-          $hSlowFail = Build-PbHelper "h_slow_fail" @'
+          $hSlowFail = Queue-PbHelper "h_slow_fail" @'
           package main
           import ("os"; "time")
           func main() {
@@ -580,7 +624,7 @@ jobs:
             os.Exit(126)
           }
           '@
-          $hEnv = Build-PbHelper "h_env" @'
+          $hEnv = Queue-PbHelper "h_env" @'
           package main
           import ("os"; "strings")
           func main() {
@@ -594,6 +638,7 @@ jobs:
             if strictIdx < 0 || underIdx < 0 || strictIdx > underIdx { os.Exit(10) }
           }
           '@
+          Invoke-ParallelSteps $pbBuildTasks 4
           $strictDir = Join-Path $pbWork "strict-inst"
           New-Item -ItemType Directory -Force -Path $strictDir | Out-Null
           Copy-Item $hEnv (Join-Path $strictDir "ZanLauncher.exe")
@@ -775,6 +820,17 @@ jobs:
           set -euo pipefail
           bash ui/scripts/fetch-deps.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+          echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Cache Windows Pion CAS
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**') }}
+          restore-keys: |
+            zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         shell: cmd
@@ -795,23 +851,9 @@ jobs:
           set "CPATH=%CD%\.pion\runtime"
           set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
           mkdir ui\out 2>nul
-          "%CXX%" -std=c++20 -Wall -Wextra -Werror -Iengine/overlay engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc ui/scripts/profile_gate_test.cc -o ui\out\profile_gate_test.exe
+          python ui/scripts/run_win_tests.py
           if errorlevel 1 exit /b 1
           ui\out\profile_gate_test.exe
-          if errorlevel 1 exit /b 1
-          python ui/scripts/store_sidebar_regression_test.py
-          if errorlevel 1 exit /b 1
-          python ui/scripts/store_io_test.py
-          if errorlevel 1 exit /b 1
-          python ui/scripts/member_rescue_test.py
-          if errorlevel 1 exit /b 1
-          python ui/scripts/delete_lifecycle_test.py
-          if errorlevel 1 exit /b 1
-          python ui/scripts/multiprofile_ux_test.py
-          if errorlevel 1 exit /b 1
-          python ui/scripts/inset_corner_masks_test.py
-          if errorlevel 1 exit /b 1
-          python ui/scripts/compact_header_policy_test.py
           if errorlevel 1 exit /b 1
           "%PIONC%" test ui/packages/zan_shell
           if errorlevel 1 exit /b 1
