@@ -180,9 +180,16 @@ source_set("zan") {
   } else if (is_win) {
     sources += [
       "zan_invar_view_win.cc",
+      "zan_vsync_pump.cc",
+      "zan_vsync_pump.h",
+      "zan_vsync_pump_policy.h",
       "zan_window_group_win.cc",
     ]
-    deps += [ "//ui/display" ]
+    deps += [
+      "//ui/aura",
+      "//ui/compositor",
+      "//ui/display",
+    ]
     libs = [
       "comctl32.lib",
       "dwmapi.lib",
