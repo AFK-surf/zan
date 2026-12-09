@@ -409,7 +409,7 @@ let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
 ///| (the row closing its way down the column, the rows below following). A row leaving down a column on a Move binds
 ///| at rest (View::goes: "what it and what it holds bind at rest meanwhile"), so its fade is played before it leaves,
 ///| never by reading View::going inside it. (Rows by tab id, each with how it fades and closes.)
-let tab_close_rows : signals::Ref[Array[(String, view::View, () -> Unit)]] = signals::ref_new([])
+let tab_close_rows : signals::Ref[Array[(() -> String, view::View, () -> Unit)]] = signals::ref_new([])
 
 ///| The sidebar tab lists built now (the docked sidebar's, the drawer's), latest last.
 let tab_list_views : signals::Ref[Array[view::View]] = signals::ref_new([])
@@ -438,7 +438,7 @@ let TAB_CLOSE_ANSWER_MS : Double = 2000.0
 pub fn shell_close_tab_by_pointer(id : String) -> Unit {
   let mut close : Option[() -> Unit] = None
   for r in tab_close_rows.v {
-    if r.0 == id && r.1.alive() {
+    if r.1.alive() && (r.0)() == id {
       close = Some(r.2)
     }
   }
@@ -453,9 +453,9 @@ pub fn shell_close_tab_by_pointer(id : String) -> Unit {
 ///| the press left to what is under it.
 pub fn shell_middle_press() -> Bool {
   for r in tab_close_rows.v {
-    let (id, slot, close) = r
+    let (id_of, slot, close) = r
     if slot.alive() && signals::untracked(fn() { slot.pointed() || slot.pointed_in() }) {
-      if id != "" {
+      if id_of() != "" {
         close()
         return true
       }
@@ -478,6 +478,11 @@ let tab_hover_gone_at : signals::Ref[Double] = signals::ref_new(-1.0e9)
 struct TabDrag {
   ///| the tab held ("" while none)
   id : signals::Signal[String]
+  ///| O(1) keyed mirrors for per-row drag & drop indicators so dragging with 100+ tabs stays well under fanout_limit.
+  held_keyed : signals::Keyed[String]
+  drop_before_keyed : signals::Keyed[String]
+  drop_foot_keyed : signals::Keyed[String]
+  drop_folder_keyed : signals::Keyed[String]
   ///| where the pointer went down and where it is now (window terms)
   start : signals::Ref[(Double, Double)]
   at_x : signals::Signal[Double]
@@ -517,6 +522,10 @@ let TAB_DRAG_HOLD_MS : Double = 400.0
 fn TabDrag::new(edge : Double) -> TabDrag {
   TabDrag::{
     id: signals::signal(""),
+    held_keyed: signals::keyed(),
+    drop_before_keyed: signals::keyed(),
+    drop_foot_keyed: signals::keyed(),
+    drop_folder_keyed: signals::keyed(),
     start: view::ref_new((0.0, 0.0)),
     at_x: signals::signal(0.0),
     at_y: signals::signal(0.0),
@@ -582,9 +591,38 @@ fn TabDrag::clear(self : TabDrag) -> Unit {
   signals::start_batch()
   self.ghost_on.set(false)
   self.id.set("")
+  self.held_keyed.set([])
+  self.drop_before_keyed.set([])
+  self.drop_foot_keyed.set([])
+  self.drop_folder_keyed.set([])
   self.target.set("")
   self.before.set("")
   signals::end_batch_in_turn()
+}
+
+fn TabDrag::sync_drop_keyed(self : TabDrag, model : ShellModel, hid : String, c : String, b : String) -> Unit {
+  if hid == "" || c == "" {
+    self.drop_before_keyed.set([])
+    self.drop_foot_keyed.set([])
+    self.drop_folder_keyed.set([])
+    return
+  }
+  if c.starts_with(proto::TAB_DROP_FOLDER) {
+    let fid = c.slice(proto::TAB_DROP_FOLDER.length(), c.length())
+    self.drop_before_keyed.set([])
+    self.drop_foot_keyed.set([])
+    self.drop_folder_keyed.set(if fid != "" { [fid] } else { [] })
+    return
+  }
+  self.drop_folder_keyed.set([])
+  if b != "" && b != hid {
+    self.drop_before_keyed.set([b])
+    self.drop_foot_keyed.set([])
+  } else {
+    self.drop_before_keyed.set([])
+    let last_id = signals::untracked(fn() { sidebar_last_in(model, c, hid) })
+    self.drop_foot_keyed.set(if last_id != "" { [last_id] } else { [] })
+  }
 }
 
 ///| The tab rows of a folder, the Pinned area and Today, as the sidebar draws them (one filter for drawing,
@@ -595,13 +633,7 @@ fn sidebar_space_tab(model : ShellModel, t : ShellTabItem) -> Bool {
 }
 
 fn sidebar_folder_tabs(model : ShellModel, fid : String) -> Array[ShellTabItem] {
-  let out : Array[ShellTabItem] = []
-  for t in model.tabs() {
-    if !t.favorite && t.folder_id == fid && sidebar_space_tab(model, t) {
-      out.push(t)
-    }
-  }
-  out
+  (model.folder_tabs)(fid)
 }
 
 fn sidebar_has_folder(model : ShellModel, fid : String) -> Bool {
@@ -615,21 +647,16 @@ fn sidebar_has_folder(model : ShellModel, fid : String) -> Bool {
 
 ///| Top-level Pinned tabs: pinned, not a favorite, in no folder the sidebar draws.
 fn sidebar_pinned_tabs(model : ShellModel) -> Array[ShellTabItem] {
-  let out : Array[ShellTabItem] = []
-  for t in model.tabs() {
-    if t.pinned && !t.favorite && (t.folder_id == "" || !sidebar_has_folder(model, t.folder_id)) && sidebar_space_tab(model, t) {
-      out.push(t)
-    }
-  }
-  out
+  (model.pinned_tabs)()
 }
 
 ///| Today: neither pinned nor a favorite.
 fn sidebar_today_tabs(model : ShellModel) -> Array[ShellTabItem] {
   let out : Array[ShellTabItem] = []
-  for t in model.tabs() {
-    if !t.pinned && !t.favorite && t.folder_id == "" && sidebar_space_tab(model, t) {
-      out.push(t)
+  for id in (model.today_tab_ids)() {
+    match (model.tab_by_id)(id) {
+      Some(t) => out.push(t)
+      None => ()
     }
   }
   out
@@ -637,10 +664,17 @@ fn sidebar_today_tabs(model : ShellModel) -> Array[ShellTabItem] {
 
 ///| The Today tabs a Clear closes: every one but the tab shown (the host keeps that one, `today_clear`).
 fn sidebar_today_clearable(model : ShellModel) -> Int {
-  let mut n = 0
-  for t in sidebar_today_tabs(model) {
-    if !t.active {
-      n += 1
+  let ids = (model.today_tab_ids)()
+  let n = ids.length()
+  if n == 0 {
+    return 0
+  }
+  let act = (model.active_tab_id)()
+  if act != "" {
+    for id in ids {
+      if id == act {
+        return n - 1
+      }
     }
   }
   n
@@ -693,12 +727,10 @@ fn sidebar_row_container(model : ShellModel, t : ShellTabItem) -> String {
 
 ///| Folder ID that owns tab `id` ("" when not in a folder).
 fn sidebar_tab_folder_id(model : ShellModel, id : String) -> String {
-  for t in signals::untracked(model.tabs) {
-    if t.id == id {
-      return t.folder_id
-    }
+  match signals::untracked(fn() { (model.tab_by_id)(id) }) {
+    Some(t) => t.folder_id
+    None => ""
   }
-  ""
 }
 
 ///| Every ordered tab row the sidebar draws: Pinned and Today (Chromium's two contiguous
@@ -709,8 +741,8 @@ fn sidebar_drop_rows(model : ShellModel) -> Array[(String, String)] {
   for t in sidebar_pinned_tabs(model) {
     out.push((proto::TAB_DROP_PINNED, t.id))
   }
-  for t in sidebar_today_tabs(model) {
-    out.push((proto::TAB_DROP_TODAY, t.id))
+  for id in (model.today_tab_ids)() {
+    out.push((proto::TAB_DROP_TODAY, id))
   }
   out
 }
@@ -874,20 +906,22 @@ fn shell_bring_row_into_sight(row : view::View, sc : view::Scroll, vp : view::Vi
     return
   }
   let at = sc.at(row.tree)
-  if ry < vy {
-    sc.put(at - (vy - ry) - SP_8)
-  } else if ry + rh > vy + vh {
-    sc.put(at + (ry + rh - vy - vh) + SP_8)
+  if ry < vy + SP_8 {
+    sc.put(at - (vy + SP_8 - ry))
+  } else if ry + rh > vy + vh - SP_8 {
+    sc.put(at + (ry + rh - (vy + vh - SP_8)))
   }
 }
 
 fn tab_drag_move(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> Unit {
   let (c, b) = tab_drag_aim(dr, model, wx, wy)
+  let hid = dr.id.untracked()
   signals::start_batch()
   dr.at_x.set(wx)
   dr.at_y.set(wy)
   dr.target.set(c)
   dr.before.set(b)
+  dr.sync_drop_keyed(model, hid, c, b)
   signals::end_batch_in_turn()
 }
 
@@ -970,6 +1004,7 @@ fn tab_drag_gesture(
           signals::start_batch()
           lifted()
           dr.id.set(id)
+          dr.held_keyed.set(if id != "" { [id] } else { [] })
           signals::end_batch_in_turn()
           tab_drag_live.v = Some(cancel)
           tab_drag_move(dr, model, d.wx, d.wy)
@@ -1083,13 +1118,54 @@ fn build_tab_row(
   dr : TabDrag,
   indent~ : Double = SP_0,
   list_scroll~ : Option[(view::Scroll, signals::Ref[Option[view::View]], signals::Ref[Bool])] = None,
+  active_keyed~ : Option[signals::Keyed[String]] = None,
 ) -> Unit {
-  let is_active = fn() -> Bool { item_sig.get().active }
-  let tab_title = fn() -> String { item_sig.get().title }
+  build_tab_row_by(
+    parent,
+    fn() { item_sig.get() },
+    model,
+    emit,
+    hooks,
+    dr,
+    indent=indent,
+    list_scroll=list_scroll,
+    active_keyed=active_keyed,
+  )
+}
+
+fn build_tab_row_by(
+  parent : view::View,
+  item_by : () -> ShellTabItem,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  dr : TabDrag,
+  indent~ : Double = SP_0,
+  list_scroll~ : Option[(view::Scroll, signals::Ref[Option[view::View]], signals::Ref[Bool])] = None,
+  active_keyed~ : Option[signals::Keyed[String]] = None,
+) -> Unit {
+  let item_untracked = fn() -> ShellTabItem { signals::untracked(item_by) }
+  let is_active = fn() -> Bool {
+    let it = item_by()
+    if it.active {
+      return true
+    }
+    if it.id == "" {
+      return false
+    }
+    match active_keyed {
+      Some(ak) => ak.has(it.id)
+      None => (model.active_tab_id)() == it.id
+    }
+  }
+  let tab_title = fn() -> String { item_by().title }
   let lead = dr.edge + indent
-  let held = fn() -> Bool { dr.holds(item_sig.get().id) }
+  let held = fn() -> Bool {
+    let tid = item_by().id
+    tid != "" && dr.held_keyed.has(tid)
+  }
   let _ = parent.box(fn(slot : view::View) -> Unit {
-    dr.rows.set(item_sig.untracked().id, slot)
+    let bound_id : signals::Ref[String] = ui::ref_new("")
     // (the button's press, lifted to the row: the wash is the row's)
     let pressed = signals::signal(false)
     let hover_t = shell_fade(slot, fn() { (slot.pointed() || slot.pointed_in() || pressed.get()) && dr.id.get() == "" })
@@ -1109,9 +1185,30 @@ fn build_tab_row(
     // unseen and the rows below follow it up; under reduced motion, at once)
     let fade_out = motion::NodeWay::new(0.0)
     let closing = ui::ref_new(false)
-    let row_id = signals::untracked(fn() { item_sig.get().id })
+    let sync_row_id = fn(next_id : String) -> Unit {
+      let prev = bound_id.v
+      if prev != next_id {
+        if prev != "" {
+          match dr.rows.get(prev) {
+            Some(v) if v.id() == slot.id() => dr.rows.remove(prev)
+            _ => ()
+          }
+          // Reset transient per-row motion state when a pooled slot is recycled to another tab.
+          closing.v = false
+          fade_out.put(0.0)
+          home.put(0.0)
+          pressed.set(false)
+        }
+        bound_id.v = next_id
+        if next_id != "" {
+          dr.rows.set(next_id, slot)
+        }
+      }
+    }
+    sync_row_id(item_untracked().id)
+    slot.reacts(fn() { item_by().id }, sync_row_id, at_start=false)
     let fade_close = fn() -> Unit {
-      let id = item_sig.untracked().id
+      let id = item_untracked().id
       if closing.v {
         return
       }
@@ -1132,9 +1229,16 @@ fn build_tab_row(
         shell_go(fade_out, slot, 0.0, MO_HOVER_MS)
       })
     }
-    tab_close_rows.v.push((row_id, slot, fade_close))
+    tab_close_rows.v.push((fn() { item_untracked().id }, slot, fade_close))
     let _ = slot.owns(fn() {
-      let keep : Array[(String, view::View, () -> Unit)] = []
+      let cur = bound_id.v
+      if cur != "" {
+        match dr.rows.get(cur) {
+          Some(v) if v.id() == slot.id() => dr.rows.remove(cur)
+          _ => ()
+        }
+      }
+      let keep : Array[(() -> String, view::View, () -> Unit)] = []
       for r in tab_close_rows.v {
         if r.1.alive() && r.1.id() != slot.id() {
           keep.push(r)
@@ -1163,7 +1267,7 @@ fn build_tab_row(
         Some(h) => match h.on_tab_context {
           Some(cb) => {
             let (_, sy, _, _) = slot.placed_window_now()
-            cb(item_sig.untracked().id, sy)
+            cb(item_untracked().id, sy)
           }
           None => ()
         }
@@ -1178,7 +1282,7 @@ fn build_tab_row(
       None => None
     }
     let preview_close = fn() -> Unit {
-      let id = item_sig.untracked().id
+      let id = item_untracked().id
       tab_hover_call_off(owner=id)
       if tab_hover_owner.v == id {
         tab_hover_owner.v = ""
@@ -1195,7 +1299,7 @@ fn build_tab_row(
     match hover_cb {
       Some(cb) => {
         let open_now = fn() -> Unit {
-          let id = item_sig.untracked().id
+          let id = item_untracked().id
           tab_hover_owner.v = id
           let (_, sy, _, _) = slot.placed_window_now()
           cb(id, sy, true)
@@ -1214,14 +1318,14 @@ fn build_tab_row(
                   open_now()
                 }
               })
-              tab_hover_pending.v = (item_sig.untracked().id, stop)
+              tab_hover_pending.v = (item_untracked().id, stop)
             }
           } else {
             preview_close()
           }
         })
         let _ = slot.owns(fn() {
-          let id = item_sig.untracked().id
+          let id = item_untracked().id
           tab_hover_call_off(owner=id)
           if tab_hover_owner.v == id {
             tab_hover_owner.v = ""
@@ -1294,8 +1398,13 @@ fn build_tab_row(
         let a = act_t()
         let l = lift_t()
         let k = if a > l { a } else { l }
+        let h = hover_t()
+        let p = press_t()
+        if k <= 0.0 && h <= 0.0 && p <= 0.0 {
+          return 0x00000000L
+        }
         let d = model.dark()
-        let rest = lg::over(lg::alpha(shell_wash_hover(d), hover_t() * (1.0 - a)), lg::alpha(shell_wash_strong(d), 0.5 * press_t() * (1.0 - a)))
+        let rest = lg::over(lg::alpha(shell_wash_hover(d), h * (1.0 - a)), lg::alpha(shell_wash_strong(d), 0.5 * p * (1.0 - a)))
         let active_tint = if d { 0xFFFFFF16L } else { 0xFFFFFF58L }
         lg::over(lg::alpha(rest, 1.0 - k), lg::alpha(active_tint, k))
       }))
@@ -1325,18 +1434,12 @@ fn build_tab_row(
     // Where the held tab lands: before this row, or after it when it ends its container
     // (Pinned and Today only; folders use container highlight with no intra-folder insertion line).
     tab_drop_line(slot, lead + SP_8, fn() {
-      let t = item_sig.get()
-      let c = dr.target.get()
-      dr.id.get() != "" && dr.id.get() != t.id && dr.before.get() == t.id &&
-      !c.starts_with(proto::TAB_DROP_FOLDER) &&
-      c == sidebar_row_container(model, t)
+      let tid = item_by().id
+      tid != "" && dr.drop_before_keyed.has(tid)
     })
     tab_drop_line(slot, lead + SP_8, foot=true, fn() {
-      let t = item_sig.get()
-      let c = dr.target.get()
-      dr.id.get() != "" && dr.before.get() == "" && c == sidebar_row_container(model, t) &&
-      !c.starts_with(proto::TAB_DROP_FOLDER) &&
-      sidebar_last_in(model, c, dr.id.get()) == t.id
+      let tid = item_by().id
+      tid != "" && dr.drop_foot_keyed.has(tid)
     })
 
     let _ = headless::button(
@@ -1344,7 +1447,7 @@ fn build_tab_row(
       tab_title,
       fn(_e) -> Unit {
         preview_close()
-        emit(ShellIntent::SelectTab(item_sig.untracked().id))
+        emit(ShellIntent::SelectTab(item_untracked().id))
       },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
         btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit { pressed.set(p) }, at_start=false)
@@ -1368,15 +1471,15 @@ fn build_tab_row(
         .cursor(view::Live::By(fn() { if held() { Some(view::Cursor::Grabbing) } else { None } }))
         // Only live tabs support drag-and-drop; unopened saved folder bookmarks (`unloaded` / `fitem:`)
         // remain plain clickable buttons so dragging off them cancels cleanly without opening a tab.
-        let init_item = item_sig.untracked()
+        let init_item = item_untracked()
         if !init_item.unloaded && !init_item.id.starts_with("fitem:") {
           tab_drag_gesture(
             btn_v,
             dr,
             model,
             emit,
-            fn() { item_sig.untracked().id },
-            fn() { !item_sig.untracked().active },
+            fn() { item_untracked().id },
+            fn() { !signals::untracked(is_active) },
             fn(_mx : Double, my : Double) -> Unit {
               home_from.v = (SP_0, my)
               home.put(1.0)
@@ -1388,7 +1491,7 @@ fn build_tab_row(
                 Some(w) => dr.ghost_at.v = w.laid_window_now()
                 None => ()
               }
-              let it = item_sig.untracked()
+              let it = item_untracked()
               dr.ghost_title.v = it.title
               dr.ghost_url.v = it.url
               dr.ghost_on.set(true)
@@ -1397,7 +1500,7 @@ fn build_tab_row(
         }
         // An unloaded tab (a closed Pinned or Favorite tab keeps its entry) draws its tile and title dimmed, as in
         // Arc; pressing it loads it again. Inactive tabs sit slightly softer than the crisp active tab.
-        let unloaded_t = shell_fade(btn_v, fn() { item_sig.get().unloaded && !item_sig.get().active }, duration_ms=MO_KEY_MS)
+        let unloaded_t = shell_fade(btn_v, fn() { item_by().unloaded && !is_active() }, duration_ms=MO_KEY_MS)
         let dim = fn() -> Double { 1.0 - (1.0 - TAB_UNLOADED_ALPHA) * unloaded_t() }
         let tab_em = fn() -> Double {
           let a = act_t()
@@ -1405,10 +1508,10 @@ fn build_tab_row(
           if a > h { a } else { h }
         }
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
-          let _ = tile_wrap.rigid().alpha(view::Live::By(fn() { (0.78 + 0.22 * tab_em()) * dim() }))
+          let _ = tile_wrap.rigid().alpha(view::Live::By(dim))
           // (a live tab waits for its site's icon on a neutral plate: no letter tile flashing before the icon)
-          shell_tab_tile(tile_wrap, model, fn() { item_sig.get().url }, fn() { item_sig.get().loading }, awaits_icon=fn() {
-            let u = item_sig.get().url
+          shell_tab_tile(tile_wrap, model, fn() { item_by().url }, fn() { item_by().loading }, awaits_icon=fn() {
+            let u = item_by().url
             u.starts_with("https://") || u.starts_with("http://")
           })
         })
@@ -1425,7 +1528,7 @@ fn build_tab_row(
             let close_room = if closable.get() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
             // (the speaker's 32pt button, laid over the row's end, left of the close button while that shows; at
             // rest it ends at the row's edge, so the row's own SP_6 trailing padding is part of its 32pt)
-            let speaker_room = if item_sig.get().playing_audio { if closable.get() { SP_32 } else { SP_32 - SP_6 } } else { SP_0 }
+            let speaker_room = if item_by().playing_audio { if closable.get() { SP_32 } else { SP_32 - SP_6 } } else { SP_0 }
             (SP_0, SP_0, close_room + speaker_room, SP_0)
           }))
           let _ = tw.box(fn(fw : view::View) -> Unit {
@@ -1438,7 +1541,10 @@ fn build_tab_row(
             let _ = <ui::Text
               in={fw}
               size={TX_BODY}
-              color_by=>{shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, tab_em())}
+              color_by=>{
+                let d = model.dark()
+                shell_mix(shell_frame_ink_secondary(d), lg::surface_for(d).ink, tab_em())
+              }
               text_by=>{tab_title()}
             />.allow_ellipsis(view::Live::Is(true))
           })
@@ -1450,16 +1556,19 @@ fn build_tab_row(
     // mutes that tab, or lets it play again, and never switches to it. It sits at the row's end, and moves left of
     // the close button while that shows (a transform: the title's room is the only thing laid out again).
     // (only the row being dragged lets it go: the others keep showing what plays while one moves)
-    slot.show(fn() { item_sig.get().playing_audio && dr.id.get() != item_sig.get().id }, fn(au_wrap : view::View) -> Unit {
+    slot.show(fn() {
+      let it = item_by()
+      it.playing_audio && !dr.held_keyed.has(it.id)
+    }, fn(au_wrap : view::View) -> Unit {
       let _ = au_wrap
       .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
       .offset(view::Live::By(fn() { (if closable.get() { SP_0 - SP_32 } else { SP_0 }, SP_0) }))
       let _ = headless::button(
         au_wrap,
-        fn() { (if item_sig.get().muted { "Unmute " } else { "Mute " }) + tab_title() },
+        fn() { (if item_by().muted { "Unmute " } else { "Mute " }) + tab_title() },
         fn(_e) -> Unit {
           preview_close()
-          emit(ShellIntent::ToggleTabMute(item_sig.untracked().id))
+          emit(ShellIntent::ToggleTabMute(item_untracked().id))
         },
         fn(ab : view::View, btn : headless::Button) -> Unit {
           let face_t = shell_fade(ab, fn() { btn.hovered() || btn.pressed() })
@@ -1476,7 +1585,7 @@ fn build_tab_row(
             shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
             let _ = shell_icon_by(
               face,
-              fn() { if item_sig.get().muted { ICON_VOLUME_MUTE } else { ICON_VOLUME } },
+              fn() { if item_by().muted { ICON_VOLUME_MUTE } else { ICON_VOLUME } },
               size=IC_SM,
               color_by=fn() { shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, face_t()) },
             )
@@ -1506,10 +1615,10 @@ fn build_tab_row(
         fn(_e) -> Unit {
           if !armed_at_down.v {
             armed_at_down.v = true
-            emit(ShellIntent::SelectTab(item_sig.untracked().id))
+            emit(ShellIntent::SelectTab(item_untracked().id))
             return
           }
-          shell_close_tab_by_pointer(item_sig.untracked().id)
+          shell_close_tab_by_pointer(item_untracked().id)
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
@@ -2058,7 +2167,7 @@ fn build_sidebar_contents(
               fn() { fav_sig.get().url },
               size=SP_20,
               letter_by=fn() { fav_sig.get().monogram },
-              ground_by=fn() { fav_sig.get().accent_rgba },
+              ground_by=fn() { lg::prominent_accent_fill(fav_sig.get().accent_rgba, high_contrast=true, dark=false) },
               letter_size=TX_CAPTION,
               scope_by=model.favicon_scope,
             )
@@ -2114,8 +2223,67 @@ fn build_sidebar_contents(
       hold_ms: sb_bar_base.hold_ms,
       fade_ms: sb_bar_base.fade_ms,
     }
-    let build_list = fn(list : view::View) -> Unit {
-      let _ = list.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_0, SP_2, SP_8, SP_6)))
+    let today_place : view::ListPlace[String] = view::ListPlace::new()
+    let active_tab_keyed : signals::Keyed[String] = signals::keyed()
+    let init_act_id = signals::untracked(model.active_tab_id)
+    if init_act_id != "" {
+      active_tab_keyed.set([init_act_id])
+    }
+    scroll_host.reacts(model.active_tab_id, fn(aid : String) -> Unit {
+      if aid != "" {
+        active_tab_keyed.set([aid])
+        if list_built.v && !list_scroll.in_hand() {
+          let visible_now = match dr.rows.get(aid) {
+            Some(v) => v.alive() && v.was_placed()
+            None => false
+          }
+          if !visible_now {
+            for tid in signals::untracked(model.today_tab_ids) {
+              if tid == aid {
+                today_place.bring(aid, offset=0.0 - SP_8)
+                break
+              }
+            }
+          }
+        }
+      } else {
+        active_tab_keyed.set([])
+      }
+    }, at_start=false)
+    // Auto-cancel an in-flight tab drag if its source tab is removed or leaves the active Space/Profile scope.
+    let cancel_active_drag = fn() -> Unit {
+      if dr.id.untracked() != "" {
+        dr.cancelled.v = true
+        let _ = shell_tab_drag_cancel()
+        dr.clear()
+      }
+    }
+    scroll_host.reacts(model.active_space_id, fn(_sid : String) -> Unit {
+      cancel_active_drag()
+    }, at_start=false)
+    scroll_host.reacts(model.favicon_scope, fn(_sc : String) -> Unit {
+      cancel_active_drag()
+    }, at_start=false)
+    scroll_host.reacts(fn() -> Bool {
+      let hid = dr.id.get()
+      if hid == "" {
+        return true
+      }
+      match (model.tab_by_id)(hid) {
+        Some(t) => {
+          let sid = signals::untracked(model.active_space_id)
+          t.space_id == "" || sid == "" || t.space_id == sid
+        }
+        None => false
+      }
+    }, fn(still_valid : Bool) -> Unit {
+      if !still_valid {
+        cancel_active_drag()
+      }
+    }, at_start=false)
+    let active_keyed_opt = Some(active_tab_keyed)
+    let build_head = fn(list : view::View) -> Unit {
+      let _ = list.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_0, SP_2, SP_8, SP_2)))
 
       // Keyed folders list
       let _ = list.box(fn(folders_col : view::View) -> Unit {
@@ -2159,7 +2327,7 @@ fn build_sidebar_contents(
                 if ui::reduced_motion() { toggle() } else { view::transition(within=fwrap, toggle) }
               },
               edge=edge,
-              strong=fn() { dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_FOLDER + folder_sig.get().id },
+              strong=fn() { dr.drop_folder_keyed.has(folder_sig.get().id) },
               fn(lead : view::View) -> Unit {
                 // (one chevron, turned a quarter about its middle with the folder: right closed, down open)
                 let _ = shell_icon_turned(lead, ICON_CHEVRON_RIGHT, fn(ch) { FOLDER_CHEVRON_TURN * folder_turn.shown(ch) }, size=IC_SM, color_by=fn() {
@@ -2191,7 +2359,7 @@ fn build_sidebar_contents(
                   fn() -> Array[ShellTabItem] { sidebar_folder_tabs(model, folder_sig.get().id) },
                   fn(t : ShellTabItem) -> String { t.id },
                   fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
-                    build_tab_row(row, tsig, model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight)
+                    build_tab_row(row, tsig, model, emit, hooks, dr, indent=SP_0, list_scroll=in_sight, active_keyed=active_keyed_opt)
                   },
                 )
               })
@@ -2208,7 +2376,7 @@ fn build_sidebar_contents(
           fn() -> Array[ShellTabItem] { sidebar_pinned_tabs(model) },
           fn(t : ShellTabItem) -> String { t.id },
           fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
-            build_tab_row(row, tsig, model, emit, hooks, dr, list_scroll=in_sight)
+            build_tab_row(row, tsig, model, emit, hooks, dr, list_scroll=in_sight, active_keyed=active_keyed_opt)
           },
           at_once=true,
         )
@@ -2254,22 +2422,51 @@ fn build_sidebar_contents(
         secondary=true,
         edge=edge,
       )
-
-      // Keyed Today tabs list
-      let _ = list.box(fn(today_col : view::View) -> Unit {
-        let _ = today_col.gap(view::Live::Is(SP_2))
-        today_col.each(
-          fn() -> Array[ShellTabItem] { sidebar_today_tabs(model) },
-          fn(t : ShellTabItem) -> String { t.id },
-          fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
-            build_tab_row(row, tsig, model, emit, hooks, dr, list_scroll=in_sight)
-          },
-        )
-      })
+    }
+    let keep_today_rows = fn() -> Array[String] {
+      let hid = dr.id.get()
+      if hid != "" { [hid] } else { [] }
+    }
+    let make_today_row = fn(row_host : view::View, key_by : () -> String) -> Unit {
+      let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_8, SP_0)))
+      let item_by = fn() -> ShellTabItem {
+        let kid = key_by()
+        match (model.tab_by_id)(kid) {
+          Some(t) => t
+          None => ShellTabItem::{
+            id: kid,
+            title: "",
+            url: "",
+            folder_id: "",
+            space_id: "",
+            pinned: false,
+            favorite: false,
+            active: false,
+            playing_audio: false,
+            muted: false,
+            loading: false,
+            unloaded: false,
+          }
+        }
+      }
+      build_tab_row_by(row_host, item_by, model, emit, hooks, dr, list_scroll=in_sight, active_keyed=active_keyed_opt)
     }
     let _ = scroll_host.box(fn(vp : view::View) -> Unit {
-      let _ = vp.scrolls(list_scroll, build_list, slop=ui::touch_slop(), bar=sb_bar, fill=false)
-      let _ = vp.fill()
+      let _ = vp
+      .scrolls_reused(
+        list_scroll,
+        model.today_tab_ids,
+        make_today_row,
+        est=SHELL_ROW_H,
+        gap=SP_2,
+        slop=ui::touch_slop(),
+        bar=sb_bar,
+        head=build_head,
+        place=today_place,
+        keep_alive=keep_today_rows,
+        end_room=fn() { SP_6 },
+      )
+      .fill()
     })
     // (what comes after this is made by a change, not with the list)
     list_built.v = true

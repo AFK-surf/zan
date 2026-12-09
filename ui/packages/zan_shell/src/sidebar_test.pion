@@ -2921,3 +2921,306 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
   debug_assert(saw_fresh, "Expected FRESH_NEW match to remain after stale old seq snapshot")
   t2.dispose()
 }
+
+test "100-tab virtualized sidebar passes scroll_each_limit=50, fanout_limit=64, contrast=0, off-screen shadow_clip, drag/profile fanout, deleted drag cancel, tab_by_id invalidation, and Space preset cache isolation" {
+  // 1. Cached zan_space_preset_at returns identical (accent, theme) and resists caller mutation.
+  let (a0, t0) = zan_space_preset_at(0)
+  let n0 = t0.points.length()
+  debug_assert(n0 > 0, "Paper Space preset has theme points")
+  t0.points.clear()
+  let (a0_after, t0_after) = zan_space_preset_at(0)
+  debug_assert(
+    a0 == a0_after && t0_after.points.length() == n0,
+    "mutating returned SpaceTheme.points must never pollute cached preset",
+  )
+  let mut pi = 0
+  while pi < 12 {
+    let (a1, t1) = zan_space_preset_at(pi)
+    let (a2, t2) = zan_space_preset_at(pi)
+    debug_assert(a1 == a2 && t1.points.length() == t2.points.length(), "cached space preset deterministic")
+    pi = pi + 1
+  }
+
+  let build_100_json = fn(
+    profile_id : String,
+    space_id : String,
+    active_id : Int,
+    pinned_n : Int,
+    folder_n : Int,
+    dark : Bool,
+    skip_id : Int,
+  ) -> String {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"windowId\":\"win-100\",\"activeProfileId\":\"")
+    sb.write_string(profile_id)
+    sb.write_string("\",\"faviconScope\":\"p:")
+    sb.write_string(profile_id)
+    sb.write_string("\",\"darkMode\":")
+    sb.write_string(if dark { "true" } else { "false" })
+    sb.write_string(",\"activeSpaceId\":\"")
+    sb.write_string(space_id)
+    sb.write_string("\",\"activeTabId\":")
+    sb.write_string(active_id.to_string())
+    sb.write_string(",\"activeUrl\":\"https://docs.example.com/tab/")
+    sb.write_string(active_id.to_string())
+    sb.write_string("\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":")
+    sb.write_string(if profile_id == "Default" { "true" } else { "false" })
+    sb.write_string("},{\"id\":\"Profile 2\",\"name\":\"Personal\",\"active\":")
+    sb.write_string(if profile_id == "Profile 2" { "true" } else { "false" })
+    sb.write_string("}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-pers\",\"name\":\"Personal\",\"profileId\":\"Default\"},{\"id\":\"sp-p2\",\"name\":\"P2\",\"profileId\":\"Profile 2\"}],\"folders\":[")
+    if folder_n > 0 {
+      sb.write_string("{\"id\":\"fld-1\",\"name\":\"Refs\",\"spaceId\":\"")
+      sb.write_string(space_id)
+      sb.write_string("\",\"collapsed\":false}")
+    }
+    sb.write_string("],\"tabs\":[")
+    let mut i = 0
+    let mut wrote = false
+    while i < 100 {
+      let tid = 1001 + i
+      if tid != skip_id {
+        if wrote {
+          sb.write_string(",")
+        }
+        wrote = true
+        sb.write_string("{\"id\":")
+        sb.write_string(tid.to_string())
+        sb.write_string(",\"title\":\"Tab ")
+        sb.write_string(tid.to_string())
+        sb.write_string("\",\"url\":\"https://docs.example.com/tab/")
+        sb.write_string(tid.to_string())
+        sb.write_string("\",\"spaceId\":\"")
+        sb.write_string(space_id)
+        sb.write_string("\"")
+        if i >= pinned_n && i < pinned_n + folder_n {
+          sb.write_string(",\"folderId\":\"fld-1\"")
+        }
+        sb.write_string(",\"pinned\":")
+        sb.write_string(if i < pinned_n { "true" } else { "false" })
+        sb.write_string("}")
+      }
+      i = i + 1
+    }
+    sb.write_string("]}")
+    sb.to_string()
+  }
+
+  // 2. 4 Pinned / 4 Folder / 92 Today: Light/Dark contrast == 0 + sequential off-screen activation shadow_clip gate.
+  let calls : Array[String] = []
+  let store = SidebarStore::new(301, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(build_100_json("Default", "sp-work", 1010, 4, 4, false, -1)))
+
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  t.run_for(250.0)
+  lg::assert_apple_ui(t, label="zan-sidebar-100tab-light")
+  debug_assert(
+    t.contrast_faults().length() == 0,
+    "100-tab sidebar Light contrast faults must be 0: " + t.contrast_faults().join("; "),
+  )
+
+  // Visible Today tab click dispatches activateTab cleanly on virtualized row.
+  t.tap_text("Tab 1011")
+  debug_assert(calls.contains("activateTab:{\"id\":1011}"), "clicking virtualized Today tab activates 1011")
+
+  // Sequential off-screen activations (95 -> 16 -> 83 -> 24 -> 92 -> 10): zero shadow_clip and zero contrast faults.
+  let seq : Array[Int] = [1095, 1016, 1083, 1024, 1092, 1010]
+  for aid in seq {
+    store.apply_snapshot(parse_snapshot_json(build_100_json("Default", "sp-work", aid, 4, 4, false, -1)))
+    t.draw()
+    t.run_for(250.0)
+    t.draw()
+    debug_assert(
+      t.query(view::Role::Button, label="Tab " + aid.to_string()) is Some(_),
+      "off-screen active tab " + aid.to_string() + " scrolled into sight and mounted",
+    )
+    lg::assert_apple_ui(t, label="zan-sidebar-100tab-seq-" + aid.to_string())
+    debug_assert(
+      t.contrast_faults().length() == 0,
+      "100-tab seq " + aid.to_string() + " contrast faults must be 0: " + t.contrast_faults().join("; "),
+    )
+  }
+
+  // Bidirectional Light <-> Dark instant & transition frames (0/16/32/48/64 ms): zero contrast faults.
+  store.apply_snapshot(parse_snapshot_json(build_100_json("Default", "sp-work", 1010, 4, 4, true, -1)))
+  t.draw()
+  debug_assert(
+    t.contrast_faults().length() == 0,
+    "Light->Dark 0ms contrast faults must be 0: " + t.contrast_faults().join("; "),
+  )
+  let mut step_ms = 16
+  while step_ms <= 64 {
+    t.run_for(16.0)
+    t.draw()
+    debug_assert(
+      t.contrast_faults().length() == 0,
+      "Light->Dark " + step_ms.to_string() + "ms contrast faults must be 0: " + t.contrast_faults().join("; "),
+    )
+    step_ms = step_ms + 16
+  }
+  t.run_for(200.0)
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-sidebar-100tab-dark")
+  debug_assert(
+    t.contrast_faults().length() == 0,
+    "100-tab sidebar Dark settled contrast faults must be 0: " + t.contrast_faults().join("; "),
+  )
+  store.apply_snapshot(parse_snapshot_json(build_100_json("Default", "sp-work", 1010, 4, 4, false, -1)))
+  t.draw()
+  debug_assert(
+    t.contrast_faults().length() == 0,
+    "Dark->Light 0ms contrast faults must be 0: " + t.contrast_faults().join("; "),
+  )
+  step_ms = 16
+  while step_ms <= 64 {
+    t.run_for(16.0)
+    t.draw()
+    debug_assert(
+      t.contrast_faults().length() == 0,
+      "Dark->Light " + step_ms.to_string() + "ms contrast faults must be 0: " + t.contrast_faults().join("; "),
+    )
+    step_ms = step_ms + 16
+  }
+  t.run_for(200.0)
+  t.dispose()
+
+  // 3. 100 Today tabs at 240x800: drag row 2 -> row 5, hold-close + switch Profile, cross-Space/Profile switch,
+  //    and deleted drag source auto-cancel — all strictly under default fanout_limit=64!
+  let drag_calls : Array[String] = []
+  let drag_store = SidebarStore::new(302, fn(m, p) { drag_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  drag_store.apply_snapshot(parse_snapshot_json(build_100_json("Default", "sp-work", 1001, 0, 0, false, -1)))
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, drag_store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  td.draw()
+  td.run_for(250.0)
+  let r2 = td.get(view::Role::Button, label="Tab 1002").rect
+  let r5 = td.get(view::Role::Button, label="Tab 1005").rect
+  let r2x = r2.0 + r2.2 * 0.4
+  let r2y = r2.1 + r2.3 * 0.5
+  let r5y = r5.1 + r5.3 * 0.5
+  td.move_to(r2x, r2y)
+  td.press_at(r2x, r2y)
+  td.hold_move(r2x, r5y)
+  td.draw()
+  debug_assert(shell_ui::shell_tab_drag_active(), "dragging Today row 2 activates sidebar drag")
+  td.release(r2x, r5y)
+  td.run_for(250.0)
+  debug_assert(!shell_ui::shell_tab_drag_active(), "releasing Today row 2 clears sidebar drag")
+
+  // Deleted drag source: drag row 2, delete row 2 in snapshot before release -> drag state must auto-cancel!
+  td.move_to(r2x, r2y)
+  td.press_at(r2x, r2y)
+  td.hold_move(r2x, r2y + 40.0)
+  td.draw()
+  debug_assert(shell_ui::shell_tab_drag_active(), "drag active before source tab deletion")
+  drag_store.apply_snapshot(parse_snapshot_json(build_100_json("Default", "sp-work", 1001, 0, 0, false, 1002)))
+  td.draw()
+  td.release(r2x, r2y + 40.0)
+  td.run_for(250.0)
+  debug_assert(!shell_ui::shell_tab_drag_active(), "deleting dragged source tab must auto-cancel drag state")
+
+  // Hold close button on row 3 while switching Profile + cross-Space/Profile switch under fanout_limit=64:
+  let r3 = td.get(view::Role::Button, label="Tab 1003").rect
+  let c3x = r3.0 + r3.2 - 14.0
+  let c3y = r3.1 + r3.3 * 0.5
+  td.move_to(c3x, c3y)
+  td.press_at(c3x, c3y)
+  drag_store.apply_snapshot(parse_snapshot_json(build_100_json("Profile 2", "sp-p2", 1001, 0, 0, false, -1)))
+  td.draw()
+  td.release(c3x, c3y)
+  td.run_for(200.0)
+  drag_store.apply_snapshot(parse_snapshot_json(build_100_json("Default", "sp-pers", 1004, 0, 0, false, -1)))
+  td.draw()
+  td.run_for(200.0)
+  td.dispose()
+
+  // 4. tab_by_id closed-tab lookup & existing reactive subscriber invalidation (including closing last tab).
+  let inv_store = SidebarStore::new(303, fn(_, _) { () }, fn(_, _, _, _) { () })
+  inv_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":42,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":42,\"title\":\"Row 42\",\"url\":\"https://docs.example.com/42\",\"spaceId\":\"sp-1\"}]}",
+  ))
+  let inv_model = zan_store_to_shell_model(
+    inv_store,
+    fn() { false },
+    fn() { shell_ui::ExclusiveState::empty() },
+    inv_store.url_field,
+    fn() { proto::OmniSuggestState::empty() },
+  )
+  let sub_title = signals::computed(fn(_prev) -> String {
+    match (inv_model.tab_by_id)("42") {
+      Some(it) => it.title
+      None => "<missing>"
+    }
+  })
+  debug_assert(sub_title.get() == "Row 42", "subscribed tab_by_id reads live title 'Row 42'")
+  debug_assert((inv_model.tab_by_id)("42") is Some(_), "direct tab_by_id finds live tab 42")
+  // Close the last tab in the snapshot:
+  inv_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":-1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+  ))
+  debug_assert((inv_model.tab_by_id)("42") is None, "direct tab_by_id returns None after closing last tab")
+  debug_assert(sub_title.get() == "<missing>", "existing reactive subscriber invalidates after tab 42 closes")
+  debug_assert((inv_model.tab_by_id)("999") is None, "unknown tab id returns None without creating stub signal")
+
+  // 5. Mid-drag Space switch (same Profile, Space A 50 tabs + Space B 50 tabs all retained in snapshot)
+  //    must auto-cancel drag state when activeSpaceId switches from A to B before mouse release.
+  let build_two_space_json = fn(active_space : String, active_tid : Int) -> String {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"windowId\":\"win-sp\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"")
+    sb.write_string(active_space)
+    sb.write_string("\",\"activeTabId\":")
+    sb.write_string(active_tid.to_string())
+    sb.write_string(",\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"}],\"tabs\":[")
+    let mut i = 0
+    while i < 100 {
+      if i > 0 { sb.write_string(",") }
+      let tid = 2001 + i
+      let sp = if i < 50 { "sp-a" } else { "sp-b" }
+      sb.write_string("{\"id\":")
+      sb.write_string(tid.to_string())
+      sb.write_string(",\"title\":\"STab ")
+      sb.write_string(tid.to_string())
+      sb.write_string("\",\"url\":\"https://docs.example.com/s/")
+      sb.write_string(tid.to_string())
+      sb.write_string("\",\"spaceId\":\"")
+      sb.write_string(sp)
+      sb.write_string("\"}")
+      i = i + 1
+    }
+    sb.write_string("]}")
+    sb.to_string()
+  }
+  let sp_store = SidebarStore::new(304, fn(_, _) { () }, fn(_, _, _, _) { () })
+  sp_store.apply_snapshot(parse_snapshot_json(build_two_space_json("sp-a", 2001)))
+  let tsp = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, sp_store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  tsp.draw()
+  tsp.run_for(250.0)
+  let sr2 = tsp.get(view::Role::Button, label="STab 2002").rect
+  let srx = sr2.0 + sr2.2 * 0.4
+  let sry = sr2.1 + sr2.3 * 0.5
+  tsp.move_to(srx, sry)
+  tsp.press_at(srx, sry)
+  tsp.hold_move(srx, sry + 40.0)
+  tsp.draw()
+  debug_assert(shell_ui::shell_tab_drag_active(), "drag active in Space A before switching to Space B")
+  sp_store.apply_snapshot(parse_snapshot_json(build_two_space_json("sp-b", 2051)))
+  tsp.draw()
+  tsp.release(srx, sry + 40.0)
+  tsp.run_for(250.0)
+  debug_assert(!shell_ui::shell_tab_drag_active(), "switching active Space mid-drag must auto-cancel drag state")
+  tsp.dispose()
+}

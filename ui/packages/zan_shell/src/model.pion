@@ -778,6 +778,7 @@ pub struct SidebarStore {
   pub archived_ids : signals::Signal[Array[String]]
   pub visible_archived_ids : signals::Signal[Array[String]]
   pub tabs_by_id : signals::Ref[Map[Int, TabItem]]
+  pub live_tab_ids : signals::Keyed[Int]
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
   pub profile_signals : Map[String, signals::Signal[ProfileItem]]
   pub space_signals : Map[String, signals::Signal[SpaceItem]]
@@ -800,11 +801,14 @@ pub fn SidebarStore::new(
   invoke : (String, String) -> Unit,
   set_drag_rect : (Double, Double, Double, Double) -> Unit,
 ) -> SidebarStore {
+  let dark_mode = signals::signal(false)
+  dark_mode.set_broadcast(true)
+  zan_theme_override.set_broadcast(true)
   SidebarStore::{
     surface_id,
     snapshot: signals::signal(SidebarSnapshot::empty()),
     snapshot_rev: signals::signal(0),
-    dark_mode: signals::signal(false),
+    dark_mode,
     theme_override: zan_theme_override,
     active_tab_id: signals::signal(-1),
     active_url: signals::signal(""),
@@ -860,6 +864,7 @@ pub fn SidebarStore::new(
     archived_ids: signals::signal([]),
     visible_archived_ids: signals::signal([]),
     tabs_by_id: signals::ref_new(Map::new()),
+    live_tab_ids: signals::keyed(),
     tab_signals: Map::new(),
     profile_signals: Map::new(),
     space_signals: Map::new(),
@@ -888,7 +893,7 @@ pub fn SidebarStore::tab_signal(self : SidebarStore, tab_id : Int) -> signals::S
     None => {
       let initial = match self.tabs_by_id.v.get(tab_id) {
         Some(t) => t
-        None => TabItem::empty(tab_id)
+        None => TabItem::empty(-1)
       }
       let sig = signals::signal(initial)
       self.tab_signals[tab_id] = sig
@@ -1275,10 +1280,12 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
 
   let index : Map[Int, TabItem] = Map::new()
+  let next_live_ids : Array[Int] = []
   let next_pinned : Array[Int] = []
   let next_unpinned : Array[Int] = []
   for t in snap.tabs {
     index[t.id] = t
+    next_live_ids.push(t.id)
     match self.tab_signals.get(t.id) {
       Some(sig) => sig.set(t)
       None => {
@@ -1317,7 +1324,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
   }
   self.tabs_by_id.v = index
-  // Evict closed tabs from fine-grained signal cache so long-lived windows stay O(live tabs).
+  self.live_tab_ids.set(next_live_ids)
+  // Evict closed tabs from fine-grained signal cache and invalidate any existing subscribers.
   let stale_tabs : Array[Int] = []
   for tid in self.tab_signals.keys() {
     if !index.contains(tid) {
@@ -1325,6 +1333,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
   }
   for tid in stale_tabs {
+    match self.tab_signals.get(tid) {
+      Some(sig) => sig.set(TabItem::empty(-1))
+      None => ()
+    }
     self.tab_signals.remove(tid)
   }
 
