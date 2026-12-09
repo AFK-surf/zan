@@ -612,19 +612,6 @@ fn build_zan_settings_extra_general(
   filter_q : () -> String,
 ) -> Unit {
   let matches = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(filter_q(), kw) }
-  // Transient status/error notice.
-  parent.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(nb : view::View) -> Unit {
-    let _ = nb
-    .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-    .radius(view::Live::Is(10.0))
-    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-    let _ = <ui::Text
-      in={nb}
-      size={12.0}
-      color_by=>{lg::surface().warning}
-      text_by=>{store.status_notice.get()}
-    />
-  })
 
   // 1. Appearance group (live light / dark / system override).
   shell_ui::shell_settings_group(
@@ -759,6 +746,28 @@ fn build_zan_settings_extra_general(
     },
     fn() { matches(ov_kw_profiles) },
     fn(g : view::View) -> Unit {
+      g.show(fn() { store.is_off_the_record.get() }, at_once=true, fn(otr_row : view::View) -> Unit {
+        let _ = otr_row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Between))
+        .min_height(view::Live::Is(Some(42.0)))
+        .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+        .gap(view::Live::Is(8.0))
+        let _ = <ui::Text
+          in={otr_row}
+          size={13.0}
+          weight={500}
+          color_by=>{lg::surface().ink}
+          text={"Guest / Incognito window"}
+        />
+        let _ = <ui::Text
+          in={otr_row}
+          size={12.0}
+          color_by=>{lg::surface().ink_secondary}
+          text={"Read-only"}
+        />
+      })
       g.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(list : view::View) -> Unit {
         let _ = list.gap(view::Live::Is(0.0))
         list.each(
@@ -926,7 +935,11 @@ fn build_zan_settings_extra_general(
             "New Profile Name",
             fn(v : String) -> Unit {
               let trimmed = v.trim()
-              if trimmed != "" {
+              if trimmed == "" {
+                store.status_notice.set("Enter a profile name")
+                store.new_profile_field.focus()
+              } else {
+                store.status_notice.set("")
                 (store.invoke)("createProfile", json_obj_str("name", trimmed))
               }
             },
@@ -936,7 +949,11 @@ fn build_zan_settings_extra_general(
             fn() { "Add Profile" },
             fn() {
               let trimmed = store.new_profile_field.text().trim()
-              if trimmed != "" {
+              if trimmed == "" {
+                store.status_notice.set("Enter a profile name")
+                store.new_profile_field.focus()
+              } else {
+                store.status_notice.set("")
                 (store.invoke)("createProfile", json_obj_str("name", trimmed))
               }
             },
@@ -1017,7 +1034,11 @@ fn build_zan_settings_extra_general(
           "New Space Name",
           fn(v : String) -> Unit {
             let trimmed = v.trim()
-            if trimmed != "" {
+            if trimmed == "" {
+              store.status_notice.set("Enter a space name")
+              store.new_space_field.focus()
+            } else {
+              store.status_notice.set("")
               let pid = store.active_profile_id.untracked()
               let eff_pid = if pid != "" { pid } else { "Default" }
               (store.invoke)("createSpace", json_obj_str2("name", trimmed, "profileId", eff_pid))
@@ -1029,7 +1050,11 @@ fn build_zan_settings_extra_general(
           fn() { "Create Space" },
           fn() {
             let trimmed = store.new_space_field.text().trim()
-            if trimmed != "" {
+            if trimmed == "" {
+              store.status_notice.set("Enter a space name")
+              store.new_space_field.focus()
+            } else {
+              store.status_notice.set("")
               let pid = store.active_profile_id.untracked()
               let eff_pid = if pid != "" { pid } else { "Default" }
               (store.invoke)("createSpace", json_obj_str2("name", trimmed, "profileId", eff_pid))
@@ -1459,6 +1484,27 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
     general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
+    banner=Some(fn(pane : view::View) -> Unit {
+      pane.show(
+        fn() { settings_tab.get() == shell_ui::SETTINGS_TAB_GENERAL && store.status_notice.get() != "" },
+        at_once=true,
+        fn(wrap : view::View) -> Unit {
+        let _ = wrap.padding(view::Live::Is((20.0, 0.0, 20.0, 8.0))).rigid()
+        let _ = wrap.box(fn(nb : view::View) -> Unit {
+          let _ = nb
+          .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+          .radius(view::Live::Is(10.0))
+          .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+          .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+          let _ = <ui::Text
+            in={nb}
+            size={12.0}
+            color_by=>{lg::surface().warning}
+            text_by=>{store.status_notice.get()}
+          />
+        })
+      })
+    }),
   )
 
   // Re-focus and select-all whenever a palette opens or receives a fresh overlay `seq`

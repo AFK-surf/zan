@@ -1523,7 +1523,7 @@ test "B03 command bar with matching Space: partial query still surfaces open_set
   debug_assert(found_settings, "partial query 'set' must include open_settings despite 4 matching tabs + matching Space; rows=\{actual}")
 }
 
-test "B02 dialog reveal settles to exact scale=1.0 and alpha=1.0 within 110ms" {
+test "B02 dialog reveal settles to scale=1.0 and alpha>=0.999 within 110ms" {
   let rev_ref : signals::Ref[Option[shell_ui::ShellReveal]] = signals::ref_new(None)
   let dlg_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let t = ui::Tester::tree(
@@ -1546,7 +1546,7 @@ test "B02 dialog reveal settles to exact scale=1.0 and alpha=1.0 within 110ms" {
       let sc0 = rev.scale_on(dlg)
       debug_assert(s0 < 1.0, "dialog reveal should still be animating on first frame, got shown=\{s0}")
       debug_assert(sc0 < 1.0, "dialog reveal scale should still be animating on first frame, got scale=\{sc0}")
-      // Advance past MO_KEY_MS (100ms) -> must be completely settled at 1.0 (well below 250ms B02 gate).
+      // Advance past MO_KEY_MS (100ms) -> must be completely settled (well below 250ms B02 gate).
       t.frame(ms=110.0)
       let s1 = rev.shown_on(dlg)
       let sc1 = rev.scale_on(dlg)
@@ -1555,4 +1555,176 @@ test "B02 dialog reveal settles to exact scale=1.0 and alpha=1.0 within 110ms" {
     }
     _ => debug_assert(false, "dialog reveal view did not mount")
   }
+  t.dispose()
+}
+
+test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dismiss, long-name folder strip, Settings empty feedback, and OTR Profiles card" {
+  // 1. 240pt sidebar: New Folder 2-row card gives full-width input (>= 160pt), clean empty-input notice, and Esc dismiss.
+  let sb_calls : Array[String] = []
+  let sb_store = SidebarStore::new(98, fn(m, p) { sb_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":10,\"activeUrl\":\"https://docs.example.com\",\"folders\":[{\"id\":\"fld-long\",\"name\":\"Engineering Documentation & Specs\",\"spaceId\":\"sp-a\",\"collapsed\":false}],\"tabs\":[{\"id\":10,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
+  ))
+  let tsb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) },
+    w=240.0,
+    h=720.0,
+    theme=lg::ui_theme,
+  )
+  tsb.draw()
+  tsb.click(view::Role::Button, label="New Folder")
+  tsb.draw()
+  let field_node = tsb.get(view::Role::TextField, label="New Folder Name")
+  let (fx, _, fw, fh) = field_node.rect
+  debug_assert(
+    fx >= 0.0 && fx + fw <= 240.0 && fw >= 160.0 && fh >= 14.0,
+    "240pt New Folder input must not be crushed (got x=\{fx}, w=\{fw}, h=\{fh})",
+  )
+  for lbl in ["Cancel", "Create Folder"] {
+    let btn = tsb.get(view::Role::Button, label=lbl)
+    let (bx, _, bw, bh) = btn.rect
+    debug_assert(
+      bx >= 0.0 && bx + bw <= 240.0 && bw > 0.0 && bh >= 24.0,
+      "240pt New Folder action '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw}, h=\{bh})",
+    )
+  }
+  // Empty submit gives clear feedback and emits 0 RPCs
+  sb_calls.clear()
+  tsb.click(view::Role::Button, label="Create Folder")
+  tsb.draw()
+  debug_assert(sb_calls.length() == 0, "empty New Folder submit must not emit createFolder RPC")
+  debug_assert(
+    sb_store.status_notice.get() == "Enter a folder name",
+    "empty New Folder submit must surface status_notice, got '\{sb_store.status_notice.get()}'",
+  )
+  // Pressing Escape while New Folder field is focused dismisses the creator and clears draft/notice
+  sb_store.new_folder_field.set("Draft")
+  sb_store.new_folder_field.focus()
+  tsb.key(ui::key_escape)
+  tsb.draw()
+  debug_assert(!sb_store.new_folder_open.get(), "Escape must dismiss New Folder creator")
+  debug_assert(sb_store.new_folder_field.text() == "", "Escape must clear New Folder draft")
+  debug_assert(sb_store.status_notice.get() == "", "Escape must clear status_notice")
+
+  // 2. 240pt Folder right-click inline strip with long name stays strictly inside [0, 240) and Close dismisses it.
+  sb_store.active_folder_menu_id.set("fld-long")
+  tsb.draw()
+  for lbl in [
+    "Close Folder Menu",
+    "Add Tab to Engineering Documentation & Specs",
+    "Delete Engineering Documentation & Specs",
+  ] {
+    let btn = tsb.get(view::Role::Button, label=lbl)
+    let (bx, _, bw, bh) = btn.rect
+    debug_assert(
+      bx >= 0.0 && bx + bw <= 240.0 && bw >= 20.0 && bh >= 24.0,
+      "240pt Folder strip control '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw}, h=\{bh})",
+    )
+  }
+  tsb.click(view::Role::Button, label="Close Folder Menu")
+  tsb.draw()
+  debug_assert(sb_store.active_folder_menu_id.get() == "", "Close Folder Menu must dismiss folder strip")
+  tsb.dispose()
+
+  // 3. Settings empty-input feedback for Add Profile, Add Space, and Add Folder (0 RPCs + clear status_notice).
+  let ov_calls : Array[String] = []
+  let ov_store = SidebarStore::new(99, fn(m, p) { ov_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":10,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":10,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
+  ))
+  let tov = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, ov_store) },
+    w=900.0,
+    h=700.0,
+    theme=lg::ui_theme,
+  )
+  tov.draw()
+  tov.act(view::Role::Button, view::Action::Activate, label="Add Profile")
+  debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a profile name", "empty Add Profile sets notice")
+  tov.act(view::Role::Button, view::Action::Activate, label="Create Space")
+  debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a space name", "empty Add Space sets notice")
+  tov.act(view::Role::Button, view::Action::Activate, label="Create Folder")
+  debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a folder name", "empty Add Folder sets notice")
+
+  // 4. OTR/Guest Settings Profiles card shows read-only row (non-empty card, no Add Profile button).
+  ov_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":10,\"isOffTheRecord\":true,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Guest\",\"active\":true}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":10,\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}]}",
+  ))
+  tov.draw()
+  debug_assert(tov.find("Guest / Incognito window") is Some(_), "OTR Settings Profiles card renders read-only row")
+  debug_assert(tov.query(view::Role::Button, label="Add Profile") is None, "OTR Settings hides Add Profile")
+  tov.dispose()
+}
+
+test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings validation banner stays visible, footer toggle clears notice" {
+  // 1. CJK IME composition: first Escape cancels preedit & preserves committed draft; second Escape dismisses.
+  let ime_store = SidebarStore::new(100, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let time = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, ime_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  time.draw()
+  time.click(view::Role::Button, label="New Folder")
+  time.type_text("kept")
+  time.compose("に")
+  debug_assert(ime_store.new_folder_field.composing() && ime_store.new_folder_field.text() == "kept", "active preedit over committed draft")
+  time.key(ui::key_escape)
+  debug_assert(ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "kept", "first IME Escape must keep creator open and preserve committed draft")
+  debug_assert(!ime_store.new_folder_field.composing(), "first IME Escape must end preedit")
+  time.key(ui::key_escape)
+  debug_assert(!ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "", "second Escape dismisses creator and clears draft")
+
+  // 2. Closing New Folder via bottom bar toggle button clears validation notice and draft.
+  time.click(view::Role::Button, label="New Folder")
+  time.click(view::Role::Button, label="Create Folder")
+  debug_assert(time.find("Enter a folder name") is Some(_), "empty submit shows folder notice")
+  time.click(view::Role::Button, label="New Folder")
+  debug_assert(!ime_store.new_folder_open.get(), "footer toggle closes creator")
+  debug_assert(time.find("Enter a folder name") is None, "footer toggle clears validation notice")
+  time.dispose()
+
+  // 3. Settings scrolled down to Spaces / Folders: empty-submit banner stays pinned inside visible pane below header.
+  let sc_calls : Array[String] = []
+  let sc_store = SidebarStore::new(101, fn(m, _) { sc_calls.push(m) }, fn(_, _, _, _) { () })
+  sc_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}]}",
+  ))
+  let tsc = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sc_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
+  tsc.run_for(300.0)
+  for _ in 0..<12 {
+    if tsc.get(view::Role::Button, label="Create Folder").rect.1 <= 570.0 {
+      break
+    }
+    tsc.wheel(600.0, 500.0, 75.0)
+    tsc.run_for(160.0)
+  }
+  tsc.click(view::Role::Button, label="Create Folder")
+  tsc.run_for(150.0)
+  debug_assert(sc_calls.length() == 0 && sc_store.new_folder_field.focused(), "empty Create Folder focuses field with 0 RPCs")
+  let hdr = tsc.get(view::Role::Button, label="Close Settings").rect
+  match tsc.find("Enter a folder name") {
+    Some((_, y)) => debug_assert(y > hdr.1 + hdr.3 && y < 700.0, "empty folder banner must stay below Settings header and on screen: y=\{y}, header_bottom=\{hdr.1 + hdr.3}")
+    None => debug_assert(false, "missing pinned empty folder banner")
+  }
+  // 4. R2 Astra P3: switching from General to About hides General-scoped validation banner.
+  tsc.click(view::Role::Button, label="About")
+  tsc.run_for(300.0)
+  debug_assert(tsc.find("Zan Browser") is Some(_), "About visible")
+  debug_assert(tsc.query(view::Role::TextField, label="New Folder Name") is None, "folder field unmounted on About")
+  debug_assert(tsc.find("Enter a folder name") is None, "General folder validation must not follow onto About")
+  tsc.dispose()
+
+  // 5. R2 Astra P2: cancelling mid-word CJK preedit preserves insertion caret.
+  let mid_store = SidebarStore::new(102, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let tmid = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, mid_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  tmid.draw()
+  tmid.click(view::Role::Button, label="New Folder")
+  tmid.type_text("ABCD")
+  tmid.press("Left")
+  tmid.press("Left")
+  debug_assert(mid_store.new_folder_field.caret() == 2, "cursor between B and C")
+  tmid.compose("に")
+  debug_assert(mid_store.new_folder_field.composing() && mid_store.new_folder_field.caret() == 2, "preedit in middle")
+  tmid.key(ui::key_escape)
+  tmid.type_text("X")
+  let mid_res = mid_store.new_folder_field.text()
+  debug_assert(mid_res == "ABXCD", "typing after cancelling mid-word preedit must produce ABXCD, got '\{mid_res}'")
+  tmid.dispose()
 }

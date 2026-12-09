@@ -118,7 +118,7 @@ Tokens and helpers live in `shell_style.pion` (`MO_*`, `shell_ease_out` / `shell
   them and 160 for the pointer, and never hold back input or content. The palette and the command bar only fade in
   and close at once. The narrow-window sidebar drawer (Cmd+S) fades in with a 12pt slide over `MO_KEY_MS` and out over
   `MO_POP_OUT_MS`; the History / Bookmarks and Spaces drawers are occasional and keep `lg`'s drawer motion.
-- Occasional surfaces get standard motion: dialogs `shell_dialog_reveal` (fade + 0.98 -> 1, centered, 200 in /
+- Occasional surfaces get standard motion: dialogs `shell_dialog_reveal` (fade 65 in + 0.98 -> 1 scale 100 in, centered,
   100 out); popovers, toasts and the capture sheet `shell_popover_reveal` (fade + 0.97 -> 1 from the edge facing the
   trigger or the edge they are pinned to, 140 / 100); Peek 0.97 -> 1 and its scrim over 200 with the card's opacity
   front-loaded over 100 (so the two pages are not seen through each other), transform only, never its margin or
