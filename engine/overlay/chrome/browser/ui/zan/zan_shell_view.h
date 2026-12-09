@@ -6,6 +6,7 @@
 #include <string>
 
 #include "base/memory/raw_ptr.h"
+#include "base/values.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/view.h"
@@ -50,7 +51,7 @@ class ZanShellView : public views::View {
   bool ShowCommandOverlay(const std::string& intent,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
-  void NotifyOverlaySnapshotUpdated();
+  void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot);
 
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);

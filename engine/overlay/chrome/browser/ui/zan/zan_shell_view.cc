@@ -88,9 +88,10 @@ bool ZanShellView::ShowCommandOverlay(const std::string& intent,
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
 }
 
-void ZanShellView::NotifyOverlaySnapshotUpdated() {
+void ZanShellView::NotifyOverlaySnapshotUpdated(
+    const base::DictValue& base_snapshot) {
   if (overlay_) {
-    overlay_->OnSidebarSnapshotUpdated();
+    overlay_->OnSidebarSnapshotUpdated(base_snapshot);
   }
 }
 

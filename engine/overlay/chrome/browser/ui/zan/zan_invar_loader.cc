@@ -16,7 +16,7 @@ namespace zan {
 namespace {
 
 template <typename Fn>
-bool ResolveSymbol(void* lib, const char* name, Fn* out) {
+bool ResolveOptionalSymbol(void* lib, const char* name, Fn* out) {
 #if BUILDFLAG(IS_WIN)
   void* sym =
       reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
@@ -24,10 +24,19 @@ bool ResolveSymbol(void* lib, const char* name, Fn* out) {
   void* sym = dlsym(lib, name);
 #endif
   if (!sym) {
-    LOG(ERROR) << "[zan-invar] missing required symbol: " << name;
+    *out = nullptr;
     return false;
   }
   *out = reinterpret_cast<Fn>(sym);
+  return true;
+}
+
+template <typename Fn>
+bool ResolveSymbol(void* lib, const char* name, Fn* out) {
+  if (!ResolveOptionalSymbol(lib, name, out)) {
+    LOG(ERROR) << "[zan-invar] missing required symbol: " << name;
+    return false;
+  }
   return true;
 }
 
@@ -93,6 +102,10 @@ bool ZanInvarLoader::EnsureLoaded() {
                << " (expected ABI v" << ZAN_INVAR_ABI_VERSION << ")";
     return false;
   }
+
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_capabilities",
+                        &capabilities_fn_);
+  capabilities_ = capabilities_fn_ ? capabilities_fn_() : 0u;
 
   loaded_ = true;
   LOG(INFO) << "[zan-invar] loaded native GPU shell from "

@@ -126,7 +126,32 @@ void SyncChildFlyoutRegion(HWND child,
 void PositionChildHwnd(views::NativeViewHost* host,
                        HWND child,
                        int flyout_top_radius_dip,
-                       int flyout_bottom_radius_dip) {
+                       int flyout_bottom_radius_dip,
+                       bool flyout_active = false,
+                       bool force_raise = false);
+
+struct CachedChildHwndEntry {
+  uintptr_t parent_key = 0;
+  ChildHwndPlacement placement;
+};
+
+std::map<uintptr_t, CachedChildHwndEntry>& ChildHwndPlacements() {
+  static base::NoDestructor<std::map<uintptr_t, CachedChildHwndEntry>>
+      placements;
+  return *placements;
+}
+
+std::map<uintptr_t, uint64_t>& HostMemberZEpochs() {
+  static base::NoDestructor<std::map<uintptr_t, uint64_t>> epochs;
+  return *epochs;
+}
+
+void PositionChildHwnd(views::NativeViewHost* host,
+                       HWND child,
+                       int flyout_top_radius_dip,
+                       int flyout_bottom_radius_dip,
+                       bool flyout_active,
+                       bool force_raise) {
   if (!host || !child || !IsWindow(child)) {
     return;
   }
@@ -135,37 +160,104 @@ void PositionChildHwnd(views::NativeViewHost* host,
   if (!parent || GetParent(child) != parent) {
     return;
   }
+  const uintptr_t key = reinterpret_cast<uintptr_t>(child);
+  const uintptr_t parent_key = reinterpret_cast<uintptr_t>(parent);
+  auto& placements = ChildHwndPlacements();
+  auto pit = placements.find(key);
+  const bool has_prev =
+      pit != placements.end() && pit->second.parent_key == parent_key;
+  const ChildHwndPlacement prev =
+      has_prev ? pit->second.placement : ChildHwndPlacement{};
+
+  const auto& epochs = HostMemberZEpochs();
+  auto eit = epochs.find(parent_key);
+  const uint64_t member_z_epoch = eit != epochs.end() ? eit->second : 0;
+
   const gfx::Rect dip_bounds = host->ConvertRectToWidget(host->GetLocalBounds());
-  if (!host->IsDrawn() || dip_bounds.IsEmpty()) {
-    ShowWindow(child, SW_HIDE);
-    return;
+  ChildHwndPlacement next;
+  next.member_z_epoch = member_z_epoch;
+  int top_r_px = 0;
+  int bottom_r_px = 0;
+  if (host->IsDrawn() && !dip_bounds.IsEmpty()) {
+    const UINT dpi = GetDpiForWindow(parent);
+    const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
+    const ScaledPixelRect px = ComputeScaledChildRect(
+        dip_bounds.x(), dip_bounds.y(), dip_bounds.width(), dip_bounds.height(),
+        scale);
+    if (px.w > 0 && px.h > 0) {
+      next.visible = true;
+      next.flyout = flyout_active || flyout_top_radius_dip > 0 ||
+                    flyout_bottom_radius_dip > 0;
+      next.x = px.x;
+      next.y = px.y;
+      next.w = px.w;
+      next.h = px.h;
+      top_r_px =
+          flyout_top_radius_dip > 0
+              ? static_cast<int>(std::lround(
+                    static_cast<double>(flyout_top_radius_dip) * scale))
+              : 0;
+      bottom_r_px =
+          flyout_bottom_radius_dip > 0
+              ? static_cast<int>(std::lround(
+                    static_cast<double>(flyout_bottom_radius_dip) * scale))
+              : 0;
+    }
   }
-  const UINT dpi = GetDpiForWindow(parent);
-  const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
-  const ScaledPixelRect px = ComputeScaledChildRect(
-      dip_bounds.x(), dip_bounds.y(), dip_bounds.width(), dip_bounds.height(),
-      scale);
-  if (px.w <= 0 || px.h <= 0) {
-    ShowWindow(child, SW_HIDE);
-    return;
+
+  if (next.visible) {
+    SyncChildFlyoutRegion(child, next.w, next.h, top_r_px, bottom_r_px,
+                          base::i18n::IsRTL());
   }
-  const int top_r_px =
-      flyout_top_radius_dip > 0
-          ? static_cast<int>(
-                std::lround(static_cast<double>(flyout_top_radius_dip) * scale))
-          : 0;
-  const int bottom_r_px =
-      flyout_bottom_radius_dip > 0
-          ? static_cast<int>(std::lround(
-                static_cast<double>(flyout_bottom_radius_dip) * scale))
-          : 0;
-  SyncChildFlyoutRegion(child, px.w, px.h, top_r_px, bottom_r_px,
-                        base::i18n::IsRTL());
-  SetWindowPos(child, HWND_TOP, px.x, px.y, px.w, px.h,
-               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+  const ChildHwndMoveAction action =
+      PlanChildHwndMove(has_prev, prev, next, force_raise);
+  switch (action) {
+    case ChildHwndMoveAction::kNone:
+      return;
+    case ChildHwndMoveAction::kHide:
+      ShowWindow(child, SW_HIDE);
+      placements[key] = CachedChildHwndEntry{parent_key, next};
+      return;
+    case ChildHwndMoveAction::kMoveOnly:
+      if (SetWindowPos(child, nullptr, next.x, next.y, next.w, next.h,
+                       SWP_NOACTIVATE | SWP_NOZORDER)) {
+        placements[key] = CachedChildHwndEntry{parent_key, next};
+      }
+      return;
+    case ChildHwndMoveAction::kShowAndRaise:
+      if (SetWindowPos(child, HWND_TOP, next.x, next.y, next.w, next.h,
+                       SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        placements[key] = CachedChildHwndEntry{parent_key, next};
+      }
+      return;
+  }
 }
 
 }  // namespace
+
+void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {
+  HWND host_hwnd = static_cast<HWND>(host_hwnd_ptr);
+  if (!host_hwnd) {
+    return;
+  }
+  const uintptr_t host_key = reinterpret_cast<uintptr_t>(host_hwnd);
+  const uint64_t next_epoch = ++HostMemberZEpochs()[host_key];
+  for (auto& [child_key, entry] : ChildHwndPlacements()) {
+    if (entry.parent_key != host_key || !entry.placement.visible ||
+        !entry.placement.flyout) {
+      continue;
+    }
+    HWND child = reinterpret_cast<HWND>(child_key);
+    if (!IsWindow(child)) {
+      continue;
+    }
+    if (SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+      entry.placement.member_z_epoch = next_epoch;
+    }
+  }
+}
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view) {
@@ -186,20 +278,24 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
   if (GetParent(child) != parent) {
     return false;
   }
+  ChildHwndPlacements().erase(reinterpret_cast<uintptr_t>(child));
   PositionChildHwnd(host, child, /*flyout_top_radius_dip=*/0,
-                    /*flyout_bottom_radius_dip=*/0);
+                    /*flyout_bottom_radius_dip=*/0, /*flyout_active=*/false,
+                    /*force_raise=*/true);
   return true;
 }
 
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip,
-                                       int flyout_bottom_radius_dip) {
+                                       int flyout_bottom_radius_dip,
+                                       bool flyout_active) {
   if (!host || !native_view) {
     return;
   }
   PositionChildHwnd(host, static_cast<HWND>(native_view),
-                    flyout_top_radius_dip, flyout_bottom_radius_dip);
+                    flyout_top_radius_dip, flyout_bottom_radius_dip,
+                    flyout_active);
 }
 
 void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
@@ -209,6 +305,25 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   }
   HWND child = static_cast<HWND>(native_view);
   ChildFlyoutRegions().erase(reinterpret_cast<uintptr_t>(child));
+  auto& placements = ChildHwndPlacements();
+  uintptr_t detached_parent = 0;
+  if (auto it = placements.find(reinterpret_cast<uintptr_t>(child));
+      it != placements.end()) {
+    detached_parent = it->second.parent_key;
+    placements.erase(it);
+  }
+  if (detached_parent != 0) {
+    bool parent_still_used = false;
+    for (const auto& [k, entry] : placements) {
+      if (entry.parent_key == detached_parent) {
+        parent_still_used = true;
+        break;
+      }
+    }
+    if (!parent_still_used) {
+      HostMemberZEpochs().erase(detached_parent);
+    }
+  }
   if (IsWindow(child)) {
     SetWindowRgn(child, nullptr, FALSE);
   }

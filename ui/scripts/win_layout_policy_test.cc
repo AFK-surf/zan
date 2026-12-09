@@ -172,6 +172,91 @@ void TestSnapshotCoalesceAndDedupe() {
   assert(gate.ShouldPush("{\"tabs\":[1],\"seq\":2}"));
 }
 
+void TestChildHwndPlacementPlanner() {
+  using zan::ChildHwndMoveAction;
+  using zan::ChildHwndPlacement;
+  using zan::PlanChildHwndMove;
+
+  const ChildHwndPlacement empty{};
+  const ChildHwndPlacement docked{true, false, 0, 0, 360, 1200};
+  const ChildHwndPlacement docked_moved{true, false, -60, 0, 360, 1200};
+  const ChildHwndPlacement flyout{true, true, 0, 0, 360, 1200};
+  const ChildHwndPlacement flyout_slide{true, true, -90, 0, 360, 1200};
+  const ChildHwndPlacement hidden{false, false, 0, 0, 0, 0};
+
+  // Initial show raises once.
+  assert(PlanChildHwndMove(false, empty, docked) == ChildHwndMoveAction::kShowAndRaise);
+  // Duplicate Layout() + OnBoundsChanged() calls with identical pixels -> 0 syscalls!
+  for (int i = 0; i < 100; ++i) {
+    assert(PlanChildHwndMove(true, docked, docked) == ChildHwndMoveAction::kNone);
+  }
+  // Steady-state visible move -> SWP_NOZORDER (kMoveOnly), zero HWND_TOP churn.
+  assert(PlanChildHwndMove(true, docked, docked_moved) == ChildHwndMoveAction::kMoveOnly);
+  // Entering flyout raises once above webpage/member HWND; subsequent flyout
+  // slide frames stay kMoveOnly (SWP_NOZORDER).
+  assert(PlanChildHwndMove(true, docked, flyout) == ChildHwndMoveAction::kShowAndRaise);
+  assert(PlanChildHwndMove(true, flyout, flyout_slide) == ChildHwndMoveAction::kMoveOnly);
+  assert(PlanChildHwndMove(true, flyout_slide, flyout_slide) == ChildHwndMoveAction::kNone);
+  // Multi-Profile member HWND raise bumps member_z_epoch: active flyout MUST
+  // re-raise (kShowAndRaise) on both identical and shifted bounds!
+  ChildHwndPlacement flyout_after_member = flyout;
+  flyout_after_member.member_z_epoch = 1;
+  assert(PlanChildHwndMove(true, flyout, flyout_after_member) ==
+         ChildHwndMoveAction::kShowAndRaise);
+  ChildHwndPlacement flyout_slide_after_member = flyout_slide;
+  flyout_slide_after_member.member_z_epoch = 1;
+  assert(PlanChildHwndMove(true, flyout, flyout_slide_after_member) ==
+         ChildHwndMoveAction::kShowAndRaise);
+  // Once re-raised at epoch 1, subsequent identical calls return kNone and
+  // shifted frames return kMoveOnly again.
+  assert(PlanChildHwndMove(true, flyout_after_member, flyout_after_member) ==
+         ChildHwndMoveAction::kNone);
+  assert(PlanChildHwndMove(true, flyout_after_member, flyout_slide_after_member) ==
+         ChildHwndMoveAction::kMoveOnly);
+  // Simulated SetWindowPos failure leaves cached placement at `prev`, so
+  // retrying with identical `next` emits kMoveOnly instead of kNone.
+  ChildHwndPlacement cached = flyout_after_member;
+  const bool move_ok = false;
+  if (PlanChildHwndMove(true, cached, flyout_slide_after_member) ==
+          ChildHwndMoveAction::kMoveOnly &&
+      move_ok) {
+    cached = flyout_slide_after_member;
+  }
+  assert(PlanChildHwndMove(true, cached, flyout_slide_after_member) ==
+         ChildHwndMoveAction::kMoveOnly);
+  // Hiding calls ShowWindow(SW_HIDE) once, then 0 syscalls while already hidden.
+  assert(PlanChildHwndMove(true, flyout_slide, hidden) == ChildHwndMoveAction::kHide);
+  assert(PlanChildHwndMove(true, hidden, hidden) == ChildHwndMoveAction::kNone);
+  // Re-showing from hidden raises cleanly.
+  assert(PlanChildHwndMove(true, hidden, docked) == ChildHwndMoveAction::kShowAndRaise);
+  // Explicit force_raise overrides identical geometry (e.g. re-attach).
+  assert(PlanChildHwndMove(true, docked, docked, /*force_raise=*/true) ==
+         ChildHwndMoveAction::kShowAndRaise);
+}
+
+void TestOverlayFlushPreventsStaleTitle() {
+  // Mirrors A -> B (pending) -> cold overlay Show flushes B through sidebar gate
+  // -> A returns: sidebar gate MUST see A != B and notify overlay!
+  zan::ZanSnapshotGate sidebar_gate;
+  std::string model = "A";
+  assert(sidebar_gate.ShouldPush(model));
+  model = "B";
+  assert(sidebar_gate.RequestCoalesced());
+  // FlushAndBuildOverlaySnapshot pushes B through the canonical sidebar gate!
+  sidebar_gate.ClearPending();
+  assert(sidebar_gate.ShouldPush(model));
+  std::string overlay = model;
+  // Model returns to A: sidebar_gate.last_pushed_json is "B", so A pushes & notifies!
+  model = "A";
+  assert(sidebar_gate.RequestCoalesced());
+  sidebar_gate.ClearPending();
+  const bool notified = sidebar_gate.ShouldPush(model);
+  if (notified) {
+    overlay = model;
+  }
+  assert(notified && overlay == "A");
+}
+
 }  // namespace
 
 int main() {
@@ -180,6 +265,8 @@ int main() {
   TestLeftEdgeFlyoutTrigger();
   TestCompactHeaderContrast();
   TestSnapshotCoalesceAndDedupe();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate)\n");
+  TestChildHwndPlacementPlanner();
+  TestOverlayFlushPreventsStaleTitle();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush)\n");
   return 0;
 }

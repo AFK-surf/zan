@@ -178,6 +178,33 @@ fn json_bool(m : collections::OrderedMap[String, codec::Json], key : String, fal
   }
 }
 
+/// Fast-path decoder for `{"overlayOnly":true,"overlay":{...}}` delta payloads
+/// sent when opening/closing a warm overlay surface without re-sending all tabs.
+pub fn parse_overlay_only_json(raw : String) -> Option[OverlayState] {
+  if !raw.contains("\"overlayOnly\"") {
+    return None
+  }
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(root)) => {
+      if !json_bool(root, "overlayOnly", false) {
+        return None
+      }
+      match root.get("overlay") {
+        Some(codec::Json::Object(om)) =>
+          Some(OverlayState::{
+            open: json_bool(om, "open", false),
+            seq: json_int(om, "seq", 0),
+            intent: json_str(om, "intent", "command"),
+            ov_scope: json_str(om, "scope", "all"),
+            initial_query: json_str(om, "initialQuery", ""),
+          })
+        _ => Some(OverlayState::closed())
+      }
+    }
+    _ => None
+  }
+}
+
 /// Parses a Chromium `ZanInvarSidebar::BuildSnapshot()` JSON payload.
 pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
   match codec::parse_json(raw) {
@@ -808,6 +835,9 @@ pub fn SidebarStore::handle_invoke_reply(
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
     return
   }
+  if origin_overlay_seq != self.last_overlay_seq.v {
+    return
+  }
   if ok {
     self.status_notice.set("")
     if method == "createProfile" {
@@ -844,7 +874,7 @@ pub fn SidebarStore::sync_visible_archived(self : SidebarStore, all_ids : Array[
     out.push(all_ids[i])
     i = i + 1
   }
-  self.visible_archived_ids.set(out)
+  set_str_array_if_changed(self.visible_archived_ids, out)
 }
 
 pub fn SidebarStore::show_more_archived(self : SidebarStore) -> Unit {
@@ -888,7 +918,99 @@ pub fn default_overlay_selected_index(intent : String, ov_scope : String) -> Int
   }
 }
 
+fn set_int_array_if_changed(sig : signals::Signal[Array[Int]], next : Array[Int]) -> Unit {
+  let prev = sig.untracked()
+  if prev.length() == next.length() {
+    let mut same = true
+    let mut i = 0
+    while i < prev.length() {
+      if prev[i] != next[i] {
+        same = false
+        break
+      }
+      i = i + 1
+    }
+    if same {
+      return
+    }
+  }
+  sig.set(next)
+}
+
+fn set_str_array_if_changed(sig : signals::Signal[Array[String]], next : Array[String]) -> Unit {
+  let prev = sig.untracked()
+  if prev.length() == next.length() {
+    let mut same = true
+    let mut i = 0
+    while i < prev.length() {
+      if prev[i] != next[i] {
+        same = false
+        break
+      }
+      i = i + 1
+    }
+    if same {
+      return
+    }
+  }
+  sig.set(next)
+}
+
+pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) -> Unit {
+  signals::batch(fn() -> Unit {
+    let active_pid = self.active_profile_id.untracked()
+    let was_open = self.overlay_open.untracked()
+    self.overlay_open.set(ov.open)
+    if ov.open && (!was_open || ov.seq != self.last_overlay_seq.v) {
+      self.last_overlay_seq.v = ov.seq
+      self.overlay_profile_id.v = active_pid
+      self.overlay_intent.set(ov.intent)
+      self.overlay_scope.set(ov.ov_scope)
+      self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
+      self.overlay_query_field.set(
+        if ov.ov_scope != "tabs" && (ov.intent == "navigate" || ov.intent == "newTab") {
+          ov.initial_query
+        } else {
+          ""
+        },
+      )
+      self.command_bar_field.set(if ov.intent == "command" && ov.ov_scope != "tabs" { ov.initial_query } else { "" })
+      self.tab_search_field.set(if ov.ov_scope == "tabs" && ov.intent != "settings" { ov.initial_query } else { "" })
+      self.new_profile_field.set("")
+      self.new_space_field.set("")
+      self.status_notice.set("")
+      self.confirm_delete_profile_id.set("")
+      self.rename_profile_id.set("")
+      self.rename_profile_field.set("")
+      self.overlay_seq.set(ov.seq)
+      if ov.intent != "settings" {
+        let target_field = self.active_overlay_field()
+        target_field.focus()
+        if ov.initial_query != "" {
+          target_field.set_selection(0, ov.initial_query.length())
+        }
+      }
+    } else if !ov.open {
+      self.overlay_profile_id.v = active_pid
+      self.overlay_intent.set(ov.intent)
+      self.overlay_scope.set(ov.ov_scope)
+      self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
+      self.new_profile_field.set("")
+      self.new_space_field.set("")
+      self.confirm_delete_profile_id.set("")
+      self.rename_profile_id.set("")
+      self.rename_profile_field.set("")
+    }
+  })
+}
+
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  signals::batch(fn() -> Unit {
+    self.apply_snapshot_inner(snap)
+  })
+}
+
+fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
   // Resolve effective active Space for the current Profile (matching Sidebar.tsx scoping).
   let mut eff_space_id = snap.active_space_id
   if eff_space_id == "" {
@@ -973,7 +1095,7 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
       None => []
     }
     match self.folder_tab_signals.get(fid) {
-      Some(sig) => sig.set(members)
+      Some(sig) => set_int_array_if_changed(sig, members)
       None => {
         self.folder_tab_signals[fid] = signals::signal(members)
       }
@@ -1183,14 +1305,14 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
     self.rename_profile_field.set("")
   }
   self.tab_count.set(snap.tabs.length())
-  self.pinned_ids.set(next_pinned)
-  self.unpinned_ids.set(next_unpinned)
-  self.profile_ids.set(next_profiles)
-  self.space_ids.set(next_spaces)
-  self.favorite_ids.set(next_favs)
-  self.folder_ids.set(next_folders)
+  set_int_array_if_changed(self.pinned_ids, next_pinned)
+  set_int_array_if_changed(self.unpinned_ids, next_unpinned)
+  set_str_array_if_changed(self.profile_ids, next_profiles)
+  set_str_array_if_changed(self.space_ids, next_spaces)
+  set_str_array_if_changed(self.favorite_ids, next_favs)
+  set_str_array_if_changed(self.folder_ids, next_folders)
   self.archived_total_count.set(snap.archived_total_count)
-  self.archived_ids.set(next_archived)
+  set_str_array_if_changed(self.archived_ids, next_archived)
   self.sync_visible_archived(next_archived, self.archive_page.get())
 
   if snap.top_inset > 0 {
@@ -1243,21 +1365,16 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
       self.url_field.set_selection(0, 0)
     }
   }
-  // Evict closed tabs' drafts for the active Profile so drafts_by_target stays bounded.
+  // Evict closed tabs' drafts for the active Profile in O(live + drafts).
   let prefix = "\{snap.active_profile_id}:"
+  let alive_draft_keys : Map[String, Bool] = Map::new()
+  for t in snap.tabs {
+    alive_draft_keys["\{prefix}\{t.id}"] = true
+  }
   let stale_drafts : Array[String] = []
   for dk in self.drafts_by_target.keys() {
-    if dk != next_target && dk.starts_with(prefix) {
-      let mut alive = false
-      for t in snap.tabs {
-        if dk == "\{prefix}\{t.id}" {
-          alive = true
-          break
-        }
-      }
-      if !alive {
-        stale_drafts.push(dk)
-      }
+    if dk != next_target && dk.starts_with(prefix) && !alive_draft_keys.contains(dk) {
+      stale_drafts.push(dk)
     }
   }
   for dk in stale_drafts {

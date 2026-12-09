@@ -42,6 +42,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
@@ -70,6 +71,7 @@
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
 #include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
@@ -1195,6 +1197,10 @@ bool ZanInvarSidebar::Init() {
   constexpr char kKind[] = "sidebar";
   surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
                                  &GetHostVtable(), this);
+  while (surface_id_ <= 0 && ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
+    surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
+                                   &GetHostVtable(), this);
+  }
   if (surface_id_ <= 0) {
     LOG(ERROR) << "[zan-invar] zan_invar_attach failed for window "
                << window_id_;
@@ -1335,18 +1341,6 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   }
   attached_to_host_view_ = true;
   OnHostBoundsChanged();
-  if (state_controller_) {
-    collapse_subscription_ = state_controller_->RegisterOnCollapseChanged(
-        base::BindRepeating(
-            [](base::WeakPtr<ZanInvarSidebar> self,
-               tabs::VerticalTabStripCollapseState /*state*/) {
-              if (self) {
-                self->PushSnapshot();
-              }
-            },
-            weak_factory_.GetWeakPtr()));
-  }
-
   snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   PushSnapshot();
@@ -1371,9 +1365,14 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
   }
   void* native_view = ZanInvarLoader::Get()->native_view()(surface_id_);
   if (native_view) {
+    const bool flyout_active =
+        (state_controller_ && state_controller_->IsCollapsed()) ||
+        flyout_top_corner_radius_dip_ > 0 ||
+        flyout_bottom_corner_radius_dip_ > 0;
     SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
                                       flyout_top_corner_radius_dip_,
-                                      flyout_bottom_corner_radius_dip_);
+                                      flyout_bottom_corner_radius_dip_,
+                                      flyout_active);
   }
 }
 
@@ -1390,10 +1389,11 @@ void ZanInvarSidebar::SetFlyoutCornerRadii(int top_radius_dip,
   OnHostBoundsChanged();
 }
 
-base::DictValue ZanInvarSidebar::BuildOverlaySnapshot(
+// static
+base::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(
     const base::DictValue& overlay_request,
-    bool open) const {
-  base::DictValue snap = BuildSnapshot();
+    bool open,
+    int seq) {
   base::DictValue ov;
   ov.Set("open", open);
   if (const std::string* intent = overlay_request.FindString("intent")) {
@@ -1411,13 +1411,35 @@ base::DictValue ZanInvarSidebar::BuildOverlaySnapshot(
   } else {
     ov.Set("initialQuery", "");
   }
-  if (auto seq = overlay_request.FindInt("seq")) {
-    ov.Set("seq", *seq);
-  } else {
-    ov.Set("seq", 0);
+  ov.Set("seq", seq);
+  return ov;
+}
+
+base::DictValue ZanInvarSidebar::AttachOverlayToSnapshot(
+    base::DictValue base_snapshot,
+    const base::DictValue& overlay_request,
+    bool open,
+    int seq) const {
+  base_snapshot.Set("overlay",
+                    BuildOverlayPayloadDict(overlay_request, open, seq));
+  return base_snapshot;
+}
+
+base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
+    const base::DictValue& overlay_request,
+    bool open,
+    int seq) {
+  snapshot_coalesce_timer_.Stop();
+  snapshot_gate_.ClearPending();
+  base::DictValue snap = BuildSnapshot();
+  if (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded()) {
+    if (std::optional<std::string> encoded = base::WriteJson(snap);
+        encoded && snapshot_gate_.ShouldPush(*encoded)) {
+      ZanInvarLoader::Get()->push_snapshot()(
+          surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+    }
   }
-  snap.Set("overlay", std::move(ov));
-  return snap;
+  return AttachOverlayToSnapshot(std::move(snap), overlay_request, open, seq);
 }
 
 void ZanInvarSidebar::HandleOverlayInvokeJson(uint64_t req_id,
@@ -1442,7 +1464,8 @@ void ZanInvarSidebar::PushSnapshot() {
   if (surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded()) {
     return;
   }
-  std::optional<std::string> encoded = base::WriteJson(BuildSnapshot());
+  base::DictValue snap = BuildSnapshot();
+  std::optional<std::string> encoded = base::WriteJson(snap);
   if (!encoded) {
     return;
   }
@@ -1452,7 +1475,7 @@ void ZanInvarSidebar::PushSnapshot() {
   ZanInvarLoader::Get()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
   if (shell_view_) {
-    shell_view_->NotifyOverlaySnapshotUpdated();
+    shell_view_->NotifyOverlaySnapshotUpdated(snap);
   }
 }
 
