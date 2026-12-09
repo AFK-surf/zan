@@ -60,6 +60,7 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
 #if BUILDFLAG(IS_WIN)
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
+void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host);
 #endif
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +

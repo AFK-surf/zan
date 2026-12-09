@@ -1642,6 +1642,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
   const std::string active_pid = GetActiveProfileId();
+#if BUILDFLAG(IS_WIN)
+  auto weak_self = weak_factory_.GetWeakPtr();
+#endif
   const std::string favicon_scope = GetFaviconScopeKey();
   bool favicon_pushed = false;
   if (change.type() == TabStripModelChange::kInserted) {
@@ -1777,6 +1780,14 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     }
   }
   PushSnapshot();
+#if BUILDFLAG(IS_WIN)
+  if (selection.active_tab_changed() && weak_self && weak_self->host_view_) {
+    // Keep an active Flyout sidebar above the newly activated tab's
+    // LegacyRenderWidgetHostHWND immediately; zan_invar_view_win.cc's WinEvent
+    // hook also catches any late/asynchronous sibling reorders thereafter.
+    RaiseFlyoutAboveSiblingsPlatform(weak_self->host_view_);
+  }
+#endif
 }
 
 void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,

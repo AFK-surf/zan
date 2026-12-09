@@ -150,8 +150,6 @@ struct ChildHwndSyncState {
   DesiredChildPlacement pending;
 };
 
-constexpr int kMaxChildSyncPasses = 16;
-
 std::map<uintptr_t, ChildHwndSyncState>& ChildHwndStates() {
   static base::NoDestructor<std::map<uintptr_t, ChildHwndSyncState>> states;
   return *states;
@@ -161,6 +159,160 @@ std::map<uintptr_t, uint64_t>& HostMemberZEpochs() {
   static base::NoDestructor<std::map<uintptr_t, uint64_t>> epochs;
   return *epochs;
 }
+
+constexpr int kMaxChildSyncPasses = 16;
+constexpr int kMaxFlyoutWinEventDepth = 4;
+
+HWINEVENTHOOK g_flyout_winevent_hook = nullptr;
+int g_flyout_winevent_depth = 0;
+
+bool HasActiveWinFlyoutChild() {
+  for (const auto& [child_key, entry] : ChildHwndStates()) {
+    if (!IsWindow(reinterpret_cast<HWND>(child_key))) {
+      continue;
+    }
+    if (entry.has_applied && entry.applied.visible && entry.applied.flyout) {
+      return true;
+    }
+    if (entry.has_pending && entry.pending.placement.visible &&
+        entry.pending.placement.flyout) {
+      return true;
+    }
+    if (entry.in_flight && entry.active.placement.visible &&
+        entry.active.placement.flyout) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsFlyoutChildOccludedBySibling(HWND flyout_child, bool allow_hidden) {
+  if (!IsWindow(flyout_child)) {
+    return false;
+  }
+  if (!allow_hidden && !IsWindowVisible(flyout_child)) {
+    return false;
+  }
+  const auto& states = ChildHwndStates();
+  // In Win32 Z-order, GW_HWNDPREV walks strictly above flyout_child within the
+  // same parent. If any visible non-tracked sibling (e.g.
+  // LegacyRenderWidgetHostHWND) sits above flyout_child, it needs HWND_TOP.
+  for (HWND above = GetWindow(flyout_child, GW_HWNDPREV); above;
+       above = GetWindow(above, GW_HWNDPREV)) {
+    if (IsWindowVisible(above) &&
+        !states.contains(reinterpret_cast<uintptr_t>(above))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+HWND ResolveOccludedFlyoutHostForWinEvent(DWORD event, HWND hwnd) {
+  if (!hwnd || !IsWindow(hwnd)) {
+    return nullptr;
+  }
+  const auto& states = ChildHwndStates();
+  if (states.contains(reinterpret_cast<uintptr_t>(hwnd))) {
+    return nullptr;
+  }
+  auto has_occluded_flyout = [&](HWND candidate_parent) -> bool {
+    if (!candidate_parent) {
+      return false;
+    }
+    const uintptr_t pkey = reinterpret_cast<uintptr_t>(candidate_parent);
+    for (const auto& [child_key, entry] : states) {
+      if (entry.parent_key != pkey) {
+        continue;
+      }
+      const bool in_flight_flyout =
+          entry.in_flight &&
+          ((entry.has_pending && entry.pending.placement.visible &&
+            entry.pending.placement.flyout) ||
+           (!entry.has_pending && entry.active.placement.visible &&
+            entry.active.placement.flyout));
+      const bool applied_flyout =
+          entry.has_applied && entry.applied.visible && entry.applied.flyout;
+      if (!applied_flyout && !in_flight_flyout) {
+        continue;
+      }
+      HWND child = reinterpret_cast<HWND>(child_key);
+      if (IsFlyoutChildOccludedBySibling(child, in_flight_flyout)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  // EVENT_OBJECT_REORDER targets the parent container whose children were
+  // reordered (e.g. host_hwnd when LegacyRenderWidgetHostHWND::SetBounds calls
+  // SetWindowPos), while EVENT_OBJECT_SHOW targets the child (or grandchild).
+  if (event == EVENT_OBJECT_REORDER && has_occluded_flyout(hwnd)) {
+    return hwnd;
+  }
+  HWND parent = GetParent(hwnd);
+  if (has_occluded_flyout(parent)) {
+    return parent;
+  }
+  if (parent) {
+    HWND grandparent = GetParent(parent);
+    if (has_occluded_flyout(grandparent)) {
+      return grandparent;
+    }
+  }
+  return nullptr;
+}
+
+void CALLBACK ZanFlyoutSiblingWinEventProc(HWINEVENTHOOK /*hook*/,
+                                           DWORD event,
+                                           HWND hwnd,
+                                           LONG id_object,
+                                           LONG id_child,
+                                           DWORD /*id_event_thread*/,
+                                           DWORD /*event_time_ms*/) {
+  if (id_child != CHILDID_SELF) {
+    return;
+  }
+  if (event == EVENT_OBJECT_SHOW) {
+    if (id_object != OBJID_WINDOW) {
+      return;
+    }
+  } else if (event == EVENT_OBJECT_REORDER) {
+    // Windows delivers child Z-order reorder notifications on the parent with
+    // either OBJID_CLIENT (client-area child reorder) or OBJID_WINDOW.
+    if (id_object != OBJID_WINDOW && id_object != OBJID_CLIENT) {
+      return;
+    }
+  } else {
+    return;
+  }
+  if (g_flyout_winevent_depth >= kMaxFlyoutWinEventDepth) {
+    return;
+  }
+  HWND host_hwnd = ResolveOccludedFlyoutHostForWinEvent(event, hwnd);
+  if (!host_hwnd) {
+    return;
+  }
+  ++g_flyout_winevent_depth;
+  NotifyMemberWindowRaisedPlatform(host_hwnd);
+  --g_flyout_winevent_depth;
+}
+
+void SyncFlyoutWinEventHook() {
+  const bool need = HasActiveWinFlyoutChild();
+  if (need && !g_flyout_winevent_hook) {
+    g_flyout_winevent_hook = SetWinEventHook(
+        EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, nullptr,
+        ZanFlyoutSiblingWinEventProc, GetCurrentProcessId(), 0,
+        WINEVENT_OUTOFCONTEXT);
+  } else if (!need && g_flyout_winevent_hook) {
+    HWINEVENTHOOK hook = g_flyout_winevent_hook;
+    g_flyout_winevent_hook = nullptr;
+    UnhookWinEvent(hook);
+  }
+}
+
+struct FlyoutWinEventHookGuard {
+  ~FlyoutWinEventHookGuard() { SyncFlyoutWinEventHook(); }
+};
 
 std::map<uintptr_t, ForwardedChildKeyTracker>& ForwardedChildKeys() {
   static base::NoDestructor<std::map<uintptr_t, ForwardedChildKeyTracker>>
@@ -313,10 +465,12 @@ void PositionChildHwnd(views::NativeViewHost* host,
     st.pending.force_raise = true;
   }
   st.has_pending = true;
+  SyncFlyoutWinEventHook();
   if (st.in_flight) {
     return;
   }
   st.in_flight = true;
+  FlyoutWinEventHookGuard hook_guard;
 
   for (int pass = 0;; ++pass) {
     auto it = states.find(key);
@@ -486,6 +640,19 @@ void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {
       }
     }
   }
+  SyncFlyoutWinEventHook();
+}
+
+void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host) {
+  if (!host || !HasActiveWinFlyoutChild()) {
+    return;
+  }
+  views::Widget* widget = host->GetWidget();
+  HWND parent = widget ? views::HWNDForWidget(widget) : nullptr;
+  if (!parent || !IsWindow(parent)) {
+    return;
+  }
+  NotifyMemberWindowRaisedPlatform(parent);
 }
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
@@ -554,6 +721,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
     detached_parent = it->second.parent_key;
     states.erase(it);
   }
+  SyncFlyoutWinEventHook();
   if (detached_parent != 0) {
     bool parent_still_used = false;
     for (const auto& [k, entry] : states) {
@@ -576,6 +744,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   // Park back on HWND_MESSAGE so parent Chromium Widget teardown never
   // cascades DestroyWindow onto the Invar child HWND before mb_embed_detach.
   SetParent(child, HWND_MESSAGE);
+  SyncFlyoutWinEventHook();
 }
 
 void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
