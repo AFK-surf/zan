@@ -36,13 +36,16 @@ func SplitWindowsCommandLine(rawCmdLine string) (beforeArgs []string, singleArgT
 }
 
 // BuildWindowsChromeCmdLine constructs the full CreateProcessW command line for chrome.exe:
-// quotes exePath, injects default --zan-shell-dir and --user-data-dir (unless already supplied
-// in beforeArgs), re-quotes beforeArgs safely, and appends singleArgTail VERBATIM.
+// quotes exePath, injects default --zan-shell-dir, --user-data-dir, and --no-first-run
+// (unless already supplied or overridden with --force-first-run in beforeArgs), re-quotes
+// beforeArgs safely, and appends singleArgTail VERBATIM.
 func BuildWindowsChromeCmdLine(chromeExe, shellDir, userDataDir string, rawLauncherCmdLine string) string {
 	beforeArgs, singleArgTail := SplitWindowsCommandLine(rawLauncherCmdLine)
 
 	hasShell := hasArgPrefix(beforeArgs, "--zan-shell-dir")
 	hasUserData := hasArgPrefix(beforeArgs, "--user-data-dir")
+	hasNoFirstRun := hasArgPrefix(beforeArgs, "--no-first-run")
+	hasForceFirstRun := hasArgPrefix(beforeArgs, "--force-first-run")
 
 	var b strings.Builder
 	b.WriteString(QuoteWindowsArg(chromeExe))
@@ -53,6 +56,10 @@ func BuildWindowsChromeCmdLine(chromeExe, shellDir, userDataDir string, rawLaunc
 	if !hasUserData && userDataDir != "" {
 		b.WriteByte(' ')
 		b.WriteString(QuoteWindowsArg("--user-data-dir=" + userDataDir))
+	}
+	if !hasNoFirstRun && !hasForceFirstRun {
+		b.WriteByte(' ')
+		b.WriteString("--no-first-run")
 	}
 	for _, arg := range beforeArgs {
 		b.WriteByte(' ')
@@ -65,8 +72,26 @@ func BuildWindowsChromeCmdLine(chromeExe, shellDir, userDataDir string, rawLaunc
 	return b.String()
 }
 
+// ExtractUserDataDir returns the explicit --user-data-dir=<path> value appearing
+// strictly before `--` (end-of-flags separator), matching Chromium's base::CommandLine
+// `=` switch syntax, or defaultDir if absent.
+func ExtractUserDataDir(beforeArgs []string, defaultDir string) string {
+	for _, a := range beforeArgs {
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "--user-data-dir=") {
+			return strings.TrimPrefix(a, "--user-data-dir=")
+		}
+	}
+	return defaultDir
+}
+
 func hasArgPrefix(args []string, prefix string) bool {
 	for _, a := range args {
+		if a == "--" {
+			return false
+		}
 		if a == prefix || strings.HasPrefix(a, prefix+"=") {
 			return true
 		}

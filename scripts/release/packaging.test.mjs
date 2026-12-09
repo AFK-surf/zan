@@ -605,20 +605,55 @@ test("CdpClient works with zero-dependency RFC 6455 WS and respects enablePageDo
   }
 });
 
-test("zan-launcher-mac.c skips legacy --zan-shell-dir when bundled zan-shell is absent and compiles cleanly on macOS", () => {
+test("zan-launcher-mac.c skips legacy --zan-shell-dir when bundled zan-shell is absent, injects --no-first-run (A02), and executes cleanly on macOS", () => {
   const launcherC = fs.readFileSync(path.join(scriptDir, "zan-launcher-mac.c"), "utf8");
   assert.ok(
     launcherC.includes('!has_flag(argc, argv, "--zan-shell-dir") && file_exists(bundled_shell)'),
     "zan-launcher-mac.c must only inject --zan-shell-dir when bundled zan-shell exists",
   );
   if (process.platform === "darwin") {
-    const tmpOut = path.join(os.tmpdir(), `zan-launcher-test-${process.pid}`);
+    const tmpApp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-launcher-mac-test-"));
     try {
-      execFileSync("clang", ["-O2", "-Wall", "-Wextra", "-Werror", path.join(scriptDir, "zan-launcher-mac.c"), "-o", tmpOut], {
+      const macosDir = path.join(tmpApp, "Zan.app", "Contents", "MacOS");
+      fs.mkdirSync(macosDir, { recursive: true });
+      const launcherBin = path.join(macosDir, "ZanLauncher");
+      const chromiumStub = path.join(macosDir, "Chromium");
+      execFileSync("clang", ["-O2", "-Wall", "-Wextra", "-Werror", path.join(scriptDir, "zan-launcher-mac.c"), "-o", launcherBin], {
         stdio: "pipe",
       });
+      fs.writeFileSync(chromiumStub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", { mode: 0o755 });
+
+      const runWith = (args) =>
+        execFileSync(launcherBin, args, {
+          encoding: "utf8",
+          env: { ...process.env, HOME: tmpApp },
+        })
+          .trim()
+          .split("\n")
+          .filter(Boolean);
+
+      const defaultArgs = runWith(["https://example.com/a02"]);
+      assert.ok(defaultArgs.includes("--no-first-run"), `expected --no-first-run in ${JSON.stringify(defaultArgs)}`);
+      assert.ok(defaultArgs.indexOf("--no-first-run") < defaultArgs.indexOf("https://example.com/a02"));
+      assert.ok(!defaultArgs.some((a) => a.startsWith("--zan-shell-dir")), "native GPU bundle must omit --zan-shell-dir");
+
+      const dedupArgs = runWith(["--no-first-run", "https://example.com/"]);
+      assert.equal(dedupArgs.filter((a) => a === "--no-first-run").length, 1);
+
+      const forcedArgs = runWith(["--force-first-run", "https://example.com/"]);
+      assert.ok(!forcedArgs.includes("--no-first-run"), "--force-first-run must suppress --no-first-run");
+      assert.ok(forcedArgs.includes("--force-first-run"), "must forward --force-first-run");
+      assert.ok(forcedArgs.includes("https://example.com/"), "must forward URL");
+      assert.ok(forcedArgs.indexOf("--force-first-run") < forcedArgs.indexOf("https://example.com/"));
+
+      const afterDashArgs = runWith(["--", "--force-first-run"]);
+      assert.ok(afterDashArgs.includes("--no-first-run"), "args after -- must not suppress --no-first-run");
+      assert.ok(afterDashArgs.includes("--"), "must preserve -- terminator");
+      assert.ok(afterDashArgs.includes("--force-first-run"), "must preserve positional arg after --");
+      assert.ok(afterDashArgs.indexOf("--no-first-run") < afterDashArgs.indexOf("--"));
+      assert.equal(afterDashArgs.indexOf("--force-first-run"), afterDashArgs.indexOf("--") + 1);
     } finally {
-      fs.rmSync(tmpOut, { force: true });
+      fs.rmSync(tmpApp, { recursive: true, force: true });
     }
   }
 });
