@@ -304,6 +304,7 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
     ("reload", "Reload", mod_k("R")),
     ("toggle_sidebar", "Toggle Sidebar", ""),
     ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
+    ("open_extensions", "Extensions", ""),
     ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
     ("pin_tab", "Pin / Unpin Current Tab", ""),
     ("duplicate_tab", "Duplicate Current Tab", ""),
@@ -530,6 +531,9 @@ fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarIte
         ov_close(store)
       } else if item.id == "open_settings" {
         (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+      } else if item.id == "open_extensions" {
+        (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
+        ov_close(store)
       } else if item.id == "reopen_tab" {
         (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
         ov_close(store)

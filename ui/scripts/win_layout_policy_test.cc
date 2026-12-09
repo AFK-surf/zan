@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 
+#include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -465,6 +466,51 @@ void TestOmniboxPolicyClassificationAndStaleGuard() {
   assert(!ShouldAcceptOmniboxResult("Default", "Default", 0, 0));
 }
 
+void TestExtensionsPolicyOrderingBudgetAndAnchor() {
+  using zan::CanToggleExtensionPin;
+  using zan::ClampExtensionAnchorRect;
+  using zan::ComputeMaxInlinePinnedExtensions;
+  using zan::ExtensionActionMeta;
+  using zan::FormatExtensionIconKey;
+  using zan::FormatWindowExtensionIconKey;
+  using zan::OrderExtensionActions;
+
+  assert(FormatExtensionIconKey("aeblfdkhhhdcdjpifhhbdiojplfjncoa") ==
+         "ext:aeblfdkhhhdcdjpifhhbdiojplfjncoa");
+  assert(FormatWindowExtensionIconKey("win-1", "ext-1p") == "ext:win-1:ext-1p");
+  assert(FormatWindowExtensionIconKey("win-2", "ext-1p") == "ext:win-2:ext-1p");
+  assert(FormatWindowExtensionIconKey("", "ext-1p") == "ext:ext-1p");
+  assert(CanToggleExtensionPin(/*is_otr=*/false, /*is_force_pinned=*/false));
+  assert(!CanToggleExtensionPin(/*is_otr=*/true, /*is_force_pinned=*/false));
+  assert(!CanToggleExtensionPin(/*is_otr=*/false, /*is_force_pinned=*/true));
+
+  std::vector<ExtensionActionMeta> raw = {
+      {"ext-z", "Zeta", "Zeta", "", false, true, true, true},
+      {"ext-1p", "1Password", "1Password – Locked", "!", false, true, true, true},
+      {"ext-a", "Alpha", "Alpha", "", false, true, true, false},
+      {"ext-b", "bitwarden", "Bitwarden", "2", false, true, true, true},
+  };
+  auto ordered = OrderExtensionActions(raw, {"ext-1p", "missing-id", "ext-1p", "ext-b"});
+  assert(ordered.size() == 4);
+  assert(ordered[0].id == "ext-1p" && ordered[0].pinned);
+  assert(ordered[1].id == "ext-b" && ordered[1].pinned);
+  assert(ordered[2].id == "ext-a" && !ordered[2].pinned);
+  assert(ordered[3].id == "ext-z" && !ordered[3].pinned);
+
+  // Windows 240pt sidebar (leading_inset=0) fits 1 pinned icon + puzzle; 270pt fits 2;
+  // macOS 240pt with 70pt traffic-light inset fits 0 inline (all in puzzle menu); 320pt fits 2.
+  assert(ComputeMaxInlinePinnedExtensions(240, 0) == 1);
+  assert(ComputeMaxInlinePinnedExtensions(270, 0) == 2);
+  assert(ComputeMaxInlinePinnedExtensions(240, 70) == 0);
+  assert(ComputeMaxInlinePinnedExtensions(320, 70) == 2);
+
+  // Anchor rect clamping stays inside sidebar bounds and provides top-trailing fallback:
+  auto fb = ClampExtensionAnchorRect(240, 700, 0, 0, 0, 0);
+  assert(fb.x == 204 && fb.y == 8 && fb.w == 28 && fb.h == 28);
+  auto clamped = ClampExtensionAnchorRect(240, 700, 999, -20, 28, 28);
+  assert(clamped.x == 212 && clamped.y == 0 && clamped.w == 28 && clamped.h == 28);
+}
+
 }  // namespace
 
 int main() {
@@ -478,6 +524,7 @@ int main() {
   TestChildHwndShortcutForwardingPolicy();
   TestFaviconHostKeyAndHashParity();
   TestOmniboxPolicyClassificationAndStaleGuard();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy)\n");
+  TestExtensionsPolicyOrderingBudgetAndAnchor();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy)\n");
   return 0;
 }

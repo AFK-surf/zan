@@ -6,6 +6,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -48,6 +49,10 @@ ZanShellView::ZanShellView(
 #endif
 
   invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
+  auto anchor = std::make_unique<views::View>();
+  anchor->SetCanProcessEventsWithinSubtree(false);
+  anchor->SetBounds(0, 0, 28, 28);
+  extension_popup_anchor_ = AddChildView(std::move(anchor));
   invar_sidebar_ = std::make_unique<ZanInvarSidebar>(
       this, browser, state_controller, invar_host_, window_id_);
   if (!invar_sidebar_->Init()) {
@@ -72,6 +77,7 @@ ZanShellView::~ZanShellView() {
     overlay_->SetInvarSidebar(nullptr);
   }
   invar_sidebar_.reset();
+  extension_popup_anchor_ = nullptr;
   invar_host_ = nullptr;
   if (shortcut_token_ != 0 && browser_) {
     UnregisterShortcutHandler(browser_, shortcut_token_);
@@ -110,6 +116,23 @@ bool ZanShellView::ResizeSidebarToWidth(int width) {
   }
   resize_delegate_->OnResize(width - current_width, /*done_resizing=*/true);
   return true;
+}
+
+views::View* ZanShellView::PrepareExtensionPopupAnchor(int x,
+                                                       int y,
+                                                       int w,
+                                                       int h) {
+  if (!extension_popup_anchor_) {
+    return nullptr;
+  }
+  const ExtensionAnchorRect rect =
+      ClampExtensionAnchorRect(width(), height(), x, y, w, h);
+  extension_popup_anchor_->SetBounds(rect.x, rect.y, rect.w, rect.h);
+  return extension_popup_anchor_.get();
+}
+
+views::View* ZanShellView::GetExtensionPopupAnchor() const {
+  return extension_popup_anchor_.get();
 }
 
 void ZanShellView::SetCaptionWidthInset(int caption_width) {

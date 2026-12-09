@@ -18,6 +18,7 @@ signals = { path = "../../deps/invar/packages/signals" }
 view = { path = "../../deps/invar/packages/view" }
 ui = { path = "../../deps/invar/packages/ui" }
 lg = { path = "../../deps/invar/packages/lg" }
+pixels = { path = "../../deps/invar/packages/pixels" }
 proto = { path = "../proto" }
 shell_ui = { path = "../shell_ui" }
 

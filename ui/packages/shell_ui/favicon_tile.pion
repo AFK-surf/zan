@@ -258,6 +258,24 @@ pub fn shell_site_icon_scoped(ns : String, host : String) -> Option[String] {
   }
 }
 
+///| Ensures cached site/extension icon PNGs are re-registered if the renderer resets its image registry.
+pub fn shell_site_icons_ensure_registered() -> Unit {
+  fav_register()
+}
+
+///| The image key for an already-normalized non-URL icon key (e.g. `ext:<id>`)
+///| within `ns`, without running URL/host normalization (tracked).
+pub fn shell_site_icon_raw_scoped(ns : String, raw_key : String) -> Option[String] {
+  let _ = fav_rev.v.get()
+  if raw_key == "" {
+    return None
+  }
+  match fav_by_site.get(fav_scoped_key(ns, raw_key)) {
+    Some(h) => Some(fav_image_key(h))
+    None => None
+  }
+}
+
 ///| The image key of a site's icon in the default unscoped cache (tracked).
 pub fn shell_site_icon(host : String) -> Option[String] {
   shell_site_icon_scoped("", host)

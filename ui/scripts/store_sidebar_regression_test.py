@@ -184,7 +184,9 @@ struct ZanInvarSidebar {
   void RebindActiveTabStripObserver() {}
   void ReconcileActiveSpaceId() {}
   void RefreshSharedStoreState() {}
+  int extensions_sync_count = 0;
   void SyncAllOpenTabFavicons() {}
+  void SyncExtensionsBridge() { ++extensions_sync_count; }
   void PushSnapshot() {}
   void OnActiveProfileChanged(BrowserWindowInterface*, Profile*);
 };
@@ -332,6 +334,7 @@ int main() {
     sb.active = "Profile 1";
     sb.OnActiveProfileChanged(nullptr, nullptr);
     Expect(sb.omnibox_session_->reset_count == 1 &&
+               sb.extensions_sync_count == 1 &&
                sb.cached_omnibox_profile_id_.empty() &&
                sb.cached_omnibox_seq_ == 0 &&
                sb.cached_omnibox_query_.empty() &&
