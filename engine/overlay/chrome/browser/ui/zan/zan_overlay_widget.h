@@ -92,6 +92,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
                          const std::string& params_json);
   void SyncBounds();
   void ApplyWindowCorners();
+  void KickVsyncPump();
   void InstallParentFocusSubclass();
   void FocusInvarSurface(bool request_view_focus);
   void OnInvarHostFocused();

@@ -20,4 +20,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
 void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
                                   void* /*native_view*/) {}
 
+void EnsureFlyoutInvarOnTopPlatform(views::NativeViewHost* /*host*/,
+                                    void* /*native_view*/) {}
+
 }  // namespace zan

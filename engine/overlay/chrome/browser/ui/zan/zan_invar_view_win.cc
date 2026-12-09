@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <vector>
 
 #include "base/i18n/rtl.h"
 #include "base/no_destructor.h"
@@ -142,6 +143,34 @@ std::map<uintptr_t, CachedChildHwndEntry>& ChildHwndPlacements() {
   return *placements;
 }
 
+uint64_t NextChildPlacementSeq() {
+  static uint64_t seq = 0;
+  return ++seq;
+}
+
+std::map<uintptr_t, uint64_t>& ChildPlacementSeqs() {
+  static base::NoDestructor<std::map<uintptr_t, uint64_t>> seqs;
+  return *seqs;
+}
+
+bool IsChildPlacementSeqCurrent(uintptr_t key, uint64_t expected_seq) {
+  const auto& seqs = ChildPlacementSeqs();
+  auto it = seqs.find(key);
+  return it != seqs.end() && it->second == expected_seq;
+}
+
+void CommitChildPlacementIfUnchanged(uintptr_t key,
+                                     uintptr_t parent_key,
+                                     HWND child,
+                                     HWND parent,
+                                     uint64_t expected_seq,
+                                     const ChildHwndPlacement& placement) {
+  if (IsChildPlacementSeqCurrent(key, expected_seq) && IsWindow(child) &&
+      GetParent(child) == parent) {
+    ChildHwndPlacements()[key] = CachedChildHwndEntry{parent_key, placement};
+  }
+}
+
 std::map<uintptr_t, uint64_t>& HostMemberZEpochs() {
   static base::NoDestructor<std::map<uintptr_t, uint64_t>> epochs;
   return *epochs;
@@ -226,6 +255,102 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
   return DefSubclassProc(hwnd, msg, wparam, lparam);
 }
 
+// Event-driven Win32 Z-order guard for active flyout sidebars: Chromium's
+// `LegacyRenderWidgetHostHWND::SetBounds()` calls `SetWindowPos(hwnd, nullptr,
+// ..., SWP_NOREDRAW)` (without `SWP_NOZORDER`) on tab switch, async navigation,
+// or bounds updates, which elevates the sibling renderer HWND above our
+// `WS_CHILD` flyout. Installing a thread-local `EVENT_OBJECT_SHOW..REORDER`
+// hook strictly while at least one flyout child is visible immediately raises
+// the flyout back to `HWND_TOP` with 0ms latency and unhooks cleanly on hide,
+// collapse, dock, or detach.
+HWINEVENTHOOK& FlyoutZOrderHookHandle() {
+  static HWINEVENTHOOK hook = nullptr;
+  return hook;
+}
+
+bool& IsRaisingFlyoutZOrder() {
+  static bool raising = false;
+  return raising;
+}
+
+void RaiseVisibleFlyoutsForParent(HWND parent) {
+  if (!parent || !IsWindow(parent) || IsRaisingFlyoutZOrder()) {
+    return;
+  }
+  const uintptr_t parent_key = reinterpret_cast<uintptr_t>(parent);
+  std::vector<uintptr_t> candidates;
+  for (const auto& [child_key, entry] : ChildHwndPlacements()) {
+    if (entry.parent_key == parent_key && entry.placement.visible &&
+        entry.placement.flyout) {
+      candidates.push_back(child_key);
+    }
+  }
+  if (candidates.empty()) {
+    return;
+  }
+  struct ReentryGuard {
+    bool& flag;
+    ~ReentryGuard() { flag = false; }
+  };
+  IsRaisingFlyoutZOrder() = true;
+  ReentryGuard guard{IsRaisingFlyoutZOrder()};
+  for (uintptr_t child_key : candidates) {
+    auto& placements = ChildHwndPlacements();
+    auto it = placements.find(child_key);
+    if (it == placements.end() || it->second.parent_key != parent_key ||
+        !it->second.placement.visible || !it->second.placement.flyout) {
+      continue;
+    }
+    HWND child = reinterpret_cast<HWND>(child_key);
+    if (!IsWindow(child) || !IsWindow(parent) || GetParent(child) != parent ||
+        GetTopWindow(parent) == child) {
+      continue;
+    }
+    SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  }
+}
+
+void CALLBACK ZanFlyoutZOrderWinEventProc(HWINEVENTHOOK /*hook*/,
+                                         DWORD event,
+                                         HWND hwnd,
+                                         LONG id_object,
+                                         LONG id_child,
+                                         DWORD /*event_thread*/,
+                                         DWORD /*event_time*/) {
+  if (!hwnd || id_child != CHILDID_SELF) {
+    return;
+  }
+  if (event == EVENT_OBJECT_REORDER &&
+      (id_object == OBJID_CLIENT || id_object == OBJID_WINDOW)) {
+    RaiseVisibleFlyoutsForParent(hwnd);
+  } else if (event == EVENT_OBJECT_SHOW && id_object == OBJID_WINDOW) {
+    if (HWND parent = GetParent(hwnd)) {
+      RaiseVisibleFlyoutsForParent(parent);
+    }
+  }
+}
+
+void SyncFlyoutZOrderWinEventHook() {
+  bool any_flyout = false;
+  for (const auto& [child_key, entry] : ChildHwndPlacements()) {
+    if (entry.placement.visible && entry.placement.flyout) {
+      any_flyout = true;
+      break;
+    }
+  }
+  HWINEVENTHOOK& hook = FlyoutZOrderHookHandle();
+  if (any_flyout && !hook) {
+    hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, nullptr,
+                           &ZanFlyoutZOrderWinEventProc, GetCurrentProcessId(),
+                           GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+  } else if (!any_flyout && hook) {
+    UnhookWinEvent(hook);
+    hook = nullptr;
+  }
+}
+
+// Track ChildHwndPlacements / PositionChildHwnd below.
 void PositionChildHwnd(views::NativeViewHost* host,
                        HWND child,
                        int flyout_top_radius_dip,
@@ -242,6 +367,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
   }
   const uintptr_t key = reinterpret_cast<uintptr_t>(child);
   const uintptr_t parent_key = reinterpret_cast<uintptr_t>(parent);
+  const uint64_t seq_before = NextChildPlacementSeq();
+  ChildPlacementSeqs()[key] = seq_before;
   auto& placements = ChildHwndPlacements();
   auto pit = placements.find(key);
   const bool has_prev =
@@ -288,29 +415,64 @@ void PositionChildHwnd(views::NativeViewHost* host,
   if (next.visible) {
     SyncChildFlyoutRegion(child, next.w, next.h, top_r_px, bottom_r_px,
                           base::i18n::IsRTL());
+    if (!IsChildPlacementSeqCurrent(key, seq_before) || !IsWindow(child) ||
+        GetParent(child) != parent) {
+      SyncFlyoutZOrderWinEventHook();
+      return;
+    }
   }
 
-  const ChildHwndMoveAction action =
-      PlanChildHwndMove(has_prev, prev, next, force_raise);
+  ChildHwndPlacement effective_prev = prev;
+  if (!next.visible && IsWindowVisible(child)) {
+    effective_prev.visible = true;
+  }
+  const bool flyout_not_on_top =
+      next.visible && next.flyout && (GetTopWindow(parent) != child);
+  const ChildHwndMoveAction action = PlanChildHwndMove(
+      has_prev, effective_prev, next, force_raise, flyout_not_on_top);
   switch (action) {
     case ChildHwndMoveAction::kNone:
+      CommitChildPlacementIfUnchanged(key, parent_key, child, parent,
+                                      seq_before, next);
+      SyncFlyoutZOrderWinEventHook();
       return;
-    case ChildHwndMoveAction::kHide:
+    case ChildHwndMoveAction::kHide: {
       ShowWindow(child, SW_HIDE);
-      placements[key] = CachedChildHwndEntry{parent_key, next};
+      CommitChildPlacementIfUnchanged(key, parent_key, child, parent,
+                                      seq_before, next);
+      SyncFlyoutZOrderWinEventHook();
       return;
-    case ChildHwndMoveAction::kMoveOnly:
+    }
+    case ChildHwndMoveAction::kMoveOnly: {
       if (SetWindowPos(child, nullptr, next.x, next.y, next.w, next.h,
                        SWP_NOACTIVATE | SWP_NOZORDER)) {
-        placements[key] = CachedChildHwndEntry{parent_key, next};
+        CommitChildPlacementIfUnchanged(key, parent_key, child, parent,
+                                        seq_before, next);
       }
+      SyncFlyoutZOrderWinEventHook();
       return;
-    case ChildHwndMoveAction::kShowAndRaise:
+    }
+    case ChildHwndMoveAction::kShowAndRaise: {
       if (SetWindowPos(child, HWND_TOP, next.x, next.y, next.w, next.h,
                        SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
-        placements[key] = CachedChildHwndEntry{parent_key, next};
+        if (IsChildPlacementSeqCurrent(key, seq_before)) {
+          CommitChildPlacementIfUnchanged(key, parent_key, child, parent,
+                                          seq_before, next);
+        } else if (IsWindow(child) && GetParent(child) == parent) {
+          // If an inner re-entrant collapse ran while SetWindowPos was still
+          // revealing the window, reconcile visibility to the newer hidden
+          // state on the same parent.
+          auto it_now = ChildHwndPlacements().find(key);
+          if (it_now != ChildHwndPlacements().end() &&
+              it_now->second.parent_key == parent_key &&
+              !it_now->second.placement.visible && IsWindowVisible(child)) {
+            ShowWindow(child, SW_HIDE);
+          }
+        }
       }
+      SyncFlyoutZOrderWinEventHook();
       return;
+    }
   }
 }
 
@@ -323,20 +485,61 @@ void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {
   }
   const uintptr_t host_key = reinterpret_cast<uintptr_t>(host_hwnd);
   const uint64_t next_epoch = ++HostMemberZEpochs()[host_key];
-  for (auto& [child_key, entry] : ChildHwndPlacements()) {
-    if (entry.parent_key != host_key || !entry.placement.visible ||
-        !entry.placement.flyout) {
+  std::vector<uintptr_t> candidates;
+  for (const auto& [child_key, entry] : ChildHwndPlacements()) {
+    if (entry.parent_key == host_key && entry.placement.visible &&
+        entry.placement.flyout) {
+      candidates.push_back(child_key);
+    }
+  }
+  for (uintptr_t child_key : candidates) {
+    auto& placements = ChildHwndPlacements();
+    auto it = placements.find(child_key);
+    if (it == placements.end() || it->second.parent_key != host_key ||
+        !it->second.placement.visible || !it->second.placement.flyout) {
       continue;
     }
     HWND child = reinterpret_cast<HWND>(child_key);
-    if (!IsWindow(child)) {
+    if (!IsWindow(child) || GetParent(child) != host_hwnd) {
       continue;
     }
-    if (SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
+    const uint64_t seq_before = NextChildPlacementSeq();
+    ChildPlacementSeqs()[child_key] = seq_before;
+    if (GetTopWindow(host_hwnd) == child ||
+        SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
-      entry.placement.member_z_epoch = next_epoch;
+      if (IsChildPlacementSeqCurrent(child_key, seq_before) &&
+          IsWindow(child) && GetParent(child) == host_hwnd) {
+        auto it2 = placements.find(child_key);
+        if (it2 != placements.end() && it2->second.parent_key == host_key) {
+          it2->second.placement.member_z_epoch = next_epoch;
+        }
+      }
     }
   }
+}
+
+void EnsureFlyoutInvarOnTopPlatform(views::NativeViewHost* host,
+                                    void* native_view) {
+  if (!host || !native_view) {
+    return;
+  }
+  HWND child = static_cast<HWND>(native_view);
+  auto& placements = ChildHwndPlacements();
+  auto it = placements.find(reinterpret_cast<uintptr_t>(child));
+  if (it == placements.end() || !it->second.placement.visible ||
+      !it->second.placement.flyout) {
+    return;
+  }
+  if (!IsWindow(child)) {
+    return;
+  }
+  HWND parent = GetParent(child);
+  if (!parent || !IsWindow(parent) || GetTopWindow(parent) == child) {
+    return;
+  }
+  SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
@@ -366,6 +569,7 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
     SetWindowSubclass(child, ZanInvarShortcutSubclassProc,
                       kZanInvarShortcutSubclassId, 0);
   }
+  ChildPlacementSeqs().erase(reinterpret_cast<uintptr_t>(child));
   ChildHwndPlacements().erase(reinterpret_cast<uintptr_t>(child));
   PositionChildHwnd(host, child, /*flyout_top_radius_dip=*/0,
                     /*flyout_bottom_radius_dip=*/0, /*flyout_active=*/false,
@@ -392,6 +596,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
     return;
   }
   HWND child = static_cast<HWND>(native_view);
+  ChildPlacementSeqs().erase(reinterpret_cast<uintptr_t>(child));
   ChildFlyoutRegions().erase(reinterpret_cast<uintptr_t>(child));
   auto& placements = ChildHwndPlacements();
   uintptr_t detached_parent = 0;
@@ -400,6 +605,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
     detached_parent = it->second.parent_key;
     placements.erase(it);
   }
+  SyncFlyoutZOrderWinEventHook();
   if (detached_parent != 0) {
     bool parent_still_used = false;
     for (const auto& [k, entry] : placements) {
@@ -430,6 +636,7 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
     return;
   }
   HWND child = static_cast<HWND>(native_view);
+  ChildPlacementSeqs().erase(reinterpret_cast<uintptr_t>(child));
   if (IsWindow(child) && GetFocus() != child) {
     SetFocus(child);
   }

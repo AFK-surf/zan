@@ -814,6 +814,333 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
+def run_flyout_zorder_hook_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Compile and execute production per-child sequence guards,
+    `RaiseVisibleFlyoutsForParent`, `ZanFlyoutZOrderWinEventProc`,
+    `SyncFlyoutZOrderWinEventHook`, `PositionChildHwnd` region+switch, and
+    `NotifyMemberWindowRaisedPlatform` directly from `zan_invar_view_win.cc`
+    against a Win32 Z-order + re-entrancy mock verifying:
+      1) Active flyout installs `EVENT_OBJECT_SHOW..REORDER` hook once;
+      2) Late sibling `EVENT_OBJECT_REORDER` (500ms) and `EVENT_OBJECT_SHOW`
+         (650ms) raise flyout back to `HWND_TOP` with 0 recursion;
+      3) Re-entrant detach, reparent, or real production inner collapse inside
+         either `SyncChildFlyoutRegion` or `SetWindowPos` (both pre-show and
+         post-show) NEVER resurrects visible=1 or reinstalls the hook (2/2);
+      4) Two distinct HWNDs A and B laying out nestedly BOTH commit cleanly
+         without cancelling each other's cache or hook;
+      5) Native reparent without Zan cache mutation prevents stale epoch update
+         in `NotifyMemberWindowRaisedPlatform` and 0 raises from old parent
+         `EVENT_OBJECT_REORDER`."""
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    commit_block = win_src[
+        win_src.index("uint64_t NextChildPlacementSeq()"):
+        win_src.index("std::map<uintptr_t, uint64_t>& HostMemberZEpochs()")
+    ]
+    hook_block = win_src[
+        win_src.index("HWINEVENTHOOK& FlyoutZOrderHookHandle()"):
+        win_src.index("// Track ChildHwndPlacements / PositionChildHwnd below.")
+    ]
+    region_and_switch_block = win_src[
+        win_src.index("  if (next.visible) {\n    SyncChildFlyoutRegion("):
+        win_src.index("\n}\n\n}  // namespace\n\nvoid NotifyMemberWindowRaisedPlatform")
+    ]
+    notify_block = win_src[
+        win_src.index("void NotifyMemberWindowRaisedPlatform("):
+        win_src.index("void EnsureFlyoutInvarOnTopPlatform(")
+    ]
+    probe = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <vector>
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+using namespace zan;
+using HWND = void*;
+using HWINEVENTHOOK = void*;
+using DWORD = uint32_t;
+using LONG = int32_t;
+using BOOL = int;
+using UINT = uint32_t;
+using HMODULE = void*;
+#define CALLBACK
+constexpr BOOL TRUE = 1;
+constexpr BOOL FALSE = 0;
+constexpr int SW_HIDE = 0;
+constexpr DWORD EVENT_OBJECT_SHOW = 0x8002u;
+constexpr DWORD EVENT_OBJECT_REORDER = 0x8004u;
+constexpr LONG OBJID_WINDOW = 0;
+constexpr LONG OBJID_CLIENT = -4;
+constexpr LONG CHILDID_SELF = 0;
+constexpr DWORD WINEVENT_OUTOFCONTEXT = 0x0000u;
+constexpr UINT SWP_NOMOVE = 0x0002u;
+constexpr UINT SWP_NOSIZE = 0x0001u;
+constexpr UINT SWP_NOZORDER = 0x0004u;
+constexpr UINT SWP_NOACTIVATE = 0x0010u;
+constexpr UINT SWP_SHOWWINDOW = 0x0040u;
+const HWND HWND_TOP = nullptr;
+
+using WINEVENTPROC = void(CALLBACK*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+
+namespace base {
+template <typename T>
+class NoDestructor {
+ public:
+  T& operator*() { return val_; }
+ private:
+  T val_;
+};
+namespace i18n {
+bool IsRTL() { return false; }
+}
+}  // namespace base
+
+struct MockHwnd {
+  int id = 0;
+  bool alive = true;
+  bool visible = false;
+  MockHwnd* parent = nullptr;
+};
+
+static MockHwnd g_msg_only{0, true, false, nullptr};
+static MockHwnd g_parent{1, true, true, nullptr};
+static MockHwnd g_parent2{4, true, true, nullptr};
+static MockHwnd g_flyout{2, true, false, &g_parent};
+static MockHwnd g_flyout_b{5, true, false, &g_parent2};
+static MockHwnd g_rwh{3, true, true, &g_parent};
+static HWND g_top_child = &g_flyout;
+static WINEVENTPROC g_hook_proc = nullptr;
+static int g_hook_installs = 0;
+static int g_hook_uninstalls = 0;
+static int g_raise_calls = 0;
+static std::function<void()> g_on_sync_rgn;
+static std::function<void()> g_on_set_window_pos_pre_show;
+static std::function<void()> g_on_set_window_pos_post_show;
+
+struct CachedChildHwndEntry {
+  uintptr_t parent_key = 0;
+  zan::ChildHwndPlacement placement;
+};
+
+std::map<uintptr_t, CachedChildHwndEntry>& ChildHwndPlacements() {
+  static std::map<uintptr_t, CachedChildHwndEntry> m;
+  return m;
+}
+
+std::map<uintptr_t, uint64_t>& HostMemberZEpochs() {
+  static std::map<uintptr_t, uint64_t> m;
+  return m;
+}
+
+BOOL IsWindow(HWND h) { return h && static_cast<MockHwnd*>(h)->alive ? TRUE : FALSE; }
+BOOL IsWindowVisible(HWND h) { return h && static_cast<MockHwnd*>(h)->visible ? TRUE : FALSE; }
+HWND GetParent(HWND h) { return h ? static_cast<MockHwnd*>(h)->parent : nullptr; }
+HWND GetTopWindow(HWND parent) { return parent == &g_parent ? g_top_child : nullptr; }
+DWORD GetCurrentProcessId() { return 1001; }
+DWORD GetCurrentThreadId() { return 2002; }
+BOOL ShowWindow(HWND h, int cmd) {
+  if (h && cmd == SW_HIDE) static_cast<MockHwnd*>(h)->visible = false;
+  return TRUE;
+}
+
+void SyncChildFlyoutRegion(HWND, int, int, int, int, bool) {
+  if (g_on_sync_rgn) {
+    auto cb = std::move(g_on_sync_rgn);
+    g_on_sync_rgn = nullptr;
+    cb();
+  }
+}
+
+HWINEVENTHOOK SetWinEventHook(DWORD min_ev, DWORD max_ev, HMODULE, WINEVENTPROC proc, DWORD pid, DWORD tid, DWORD flags) {
+  assert(min_ev == EVENT_OBJECT_SHOW && max_ev == EVENT_OBJECT_REORDER);
+  assert(pid == 1001 && tid == 2002 && flags == WINEVENT_OUTOFCONTEXT);
+  g_hook_proc = proc;
+  ++g_hook_installs;
+  return reinterpret_cast<HWINEVENTHOOK>(0xFEED);
+}
+
+BOOL UnhookWinEvent(HWINEVENTHOOK h) {
+  assert(h == reinterpret_cast<HWINEVENTHOOK>(0xFEED));
+  g_hook_proc = nullptr;
+  ++g_hook_uninstalls;
+  return TRUE;
+}
+
+BOOL SetWindowPos(HWND h, HWND insert_after, int, int, int, int, UINT flags) {
+  if (g_on_set_window_pos_pre_show) {
+    auto cb = std::move(g_on_set_window_pos_pre_show);
+    g_on_set_window_pos_pre_show = nullptr;
+    cb();
+  }
+  if (h && (flags & SWP_SHOWWINDOW)) {
+    static_cast<MockHwnd*>(h)->visible = true;
+  }
+  if (g_on_set_window_pos_post_show) {
+    auto cb = std::move(g_on_set_window_pos_post_show);
+    g_on_set_window_pos_post_show = nullptr;
+    cb();
+    return TRUE;
+  }
+  if ((flags & (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) ==
+      (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+    assert(insert_after == HWND_TOP);
+    ++g_raise_calls;
+    if (h && static_cast<MockHwnd*>(h)->parent == &g_parent) {
+      g_top_child = h;
+    }
+    if (g_hook_proc && h && static_cast<MockHwnd*>(h)->parent == &g_parent) {
+      g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(0xFEED), EVENT_OBJECT_REORDER,
+                  &g_parent, OBJID_CLIENT, CHILDID_SELF, 2002, 1);
+    }
+  }
+  return TRUE;
+}
+
+''' + commit_block + "\n" + hook_block + r'''
+
+void RunProductionPosition(HWND parent,
+                           HWND child,
+                           const ChildHwndPlacement& next,
+                           bool force_raise = false) {
+  const uintptr_t key = reinterpret_cast<uintptr_t>(child);
+  const uintptr_t parent_key = reinterpret_cast<uintptr_t>(parent);
+  const uint64_t seq_before = NextChildPlacementSeq();
+  ChildPlacementSeqs()[key] = seq_before;
+  auto& placements = ChildHwndPlacements();
+  auto pit = placements.find(key);
+  const bool has_prev =
+      pit != placements.end() && pit->second.parent_key == parent_key;
+  const ChildHwndPlacement prev =
+      has_prev ? pit->second.placement : ChildHwndPlacement{};
+  int top_r_px = 0;
+  int bottom_r_px = 0;
+''' + region_and_switch_block + r'''
+}
+
+''' + notify_block + r'''
+
+int main() {
+  auto& placements = ChildHwndPlacements();
+  const uintptr_t p2key = reinterpret_cast<uintptr_t>(&g_parent2);
+  const uintptr_t fkey = reinterpret_cast<uintptr_t>(&g_flyout);
+  const uintptr_t fbkey = reinterpret_cast<uintptr_t>(&g_flyout_b);
+  const ChildHwndPlacement hidden{false, false, 0, 0, 0, 0, 0};
+  const ChildHwndPlacement flyout_vis{true, true, 0, 0, 240, 800, 0};
+  const ChildHwndPlacement docked_vis{true, false, 0, 0, 240, 800, 0};
+
+  // 1) Docked visible sidebar does NOT install WinEventHook.
+  RunProductionPosition(&g_parent, &g_flyout, docked_vis);
+  assert(g_hook_installs == 0 && g_hook_proc == nullptr);
+
+  // 2) Entering flyout installs hook once.
+  RunProductionPosition(&g_parent, &g_flyout, flyout_vis);
+  RunProductionPosition(&g_parent, &g_flyout, flyout_vis);
+  assert(g_hook_installs == 1 && g_hook_proc != nullptr);
+
+  // 3) Late LegacyRenderWidgetHostHWND::SetBounds (500ms) -> raises flyout once, 0 recursion.
+  g_top_child = &g_rwh;
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(0xFEED), EVENT_OBJECT_REORDER,
+              &g_parent, OBJID_CLIENT, CHILDID_SELF, 2002, 500);
+  assert(g_top_child == &g_flyout && g_raise_calls == 1);
+
+  // 4) Late EVENT_OBJECT_SHOW (650ms) on newly shown sibling renderer -> raises flyout.
+  g_top_child = &g_rwh;
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(0xFEED), EVENT_OBJECT_SHOW,
+              &g_rwh, OBJID_WINDOW, CHILDID_SELF, 2002, 650);
+  assert(g_top_child == &g_flyout && g_raise_calls == 2);
+
+  // 5) Re-entrant real production COLLAPSE inside SetWindowPos (both pre-show
+  //    WM_WINDOWPOSCHANGING where inner takes kNone, AND post-show WM_WINDOWPOSCHANGED)
+  //    2/2 repetitions MUST end with visible=0, cached visible=0, hook=0!
+  for (int rep = 0; rep < 2; ++rep) {
+    RunProductionPosition(&g_parent, &g_flyout, hidden);
+    assert(!g_flyout.visible && g_hook_proc == nullptr);
+    if (rep == 0) {
+      g_on_set_window_pos_pre_show = [&]() {
+        RunProductionPosition(&g_parent, &g_flyout, hidden);
+      };
+    } else {
+      g_on_set_window_pos_post_show = [&]() {
+        RunProductionPosition(&g_parent, &g_flyout, hidden);
+      };
+    }
+    RunProductionPosition(&g_parent, &g_flyout, flyout_vis);
+    assert(!g_flyout.visible);
+    assert(placements.count(fkey) == 1 && !placements[fkey].placement.visible);
+    assert(g_hook_proc == nullptr);
+  }
+
+  // 6) Re-entrant real production COLLAPSE inside SyncChildFlyoutRegion:
+  //    outer MUST abort before SetWindowPos; visible=0 and hook=0!
+  RunProductionPosition(&g_parent, &g_flyout, hidden);
+  g_on_sync_rgn = [&]() {
+    RunProductionPosition(&g_parent, &g_flyout, hidden);
+  };
+  RunProductionPosition(&g_parent, &g_flyout, flyout_vis);
+  assert(!g_flyout.visible && !placements[fkey].placement.visible && g_hook_proc == nullptr);
+
+  // 7) Re-entrant DETACH during SetWindowPos while child stays alive (2x):
+  //    cached=0, active_hook=0, no re-install.
+  for (int rep = 0; rep < 2; ++rep) {
+    g_flyout.parent = &g_parent;
+    RunProductionPosition(&g_parent, &g_flyout, flyout_vis);
+    const int installs_before = g_hook_installs;
+    const int uninstalls_before = g_hook_uninstalls;
+    g_on_set_window_pos_post_show = [&]() {
+      ChildPlacementSeqs().erase(fkey);
+      placements.erase(fkey);
+      SyncFlyoutZOrderWinEventHook();
+      g_flyout.parent = &g_msg_only;
+    };
+    RunProductionPosition(&g_parent, &g_flyout, {true, true, 0, 0, 260, 800, 0}, true);
+    assert(placements.count(fkey) == 0 && g_hook_proc == nullptr);
+    assert(g_hook_installs == installs_before && g_hook_uninstalls == uninstalls_before + 1);
+  }
+
+  // 8) Two distinct HWNDs A and B nestedly positioned: B runs during A's
+  //    SetWindowPos -> BOTH A and B commit cleanly and hook stays active!
+  g_flyout.parent = &g_parent;
+  g_flyout_b.parent = &g_parent2;
+  placements.clear();
+  SyncFlyoutZOrderWinEventHook();
+  g_on_set_window_pos_post_show = [&]() {
+    RunProductionPosition(&g_parent2, &g_flyout_b, docked_vis);
+  };
+  RunProductionPosition(&g_parent, &g_flyout, flyout_vis);
+  assert(placements.count(fkey) == 1 && placements[fkey].placement.flyout);
+  assert(placements.count(fbkey) == 1 && placements[fbkey].parent_key == p2key);
+  assert(g_hook_proc != nullptr);
+
+  // 9) Native reparent without Zan cache update during NotifyMemberWindowRaisedPlatform:
+  //    old entry's member_z_epoch MUST stay 0, and EVENT_OBJECT_REORDER on old
+  //    parent MUST perform 0 raises on the reparented child.
+  placements[fkey].placement.member_z_epoch = 0;
+  g_top_child = &g_rwh;
+  g_on_set_window_pos_post_show = [&]() {
+    g_flyout.parent = &g_parent2;
+  };
+  NotifyMemberWindowRaisedPlatform(&g_parent);
+  assert(placements[fkey].placement.member_z_epoch == 0);
+  const int raises_before = g_raise_calls;
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(0xFEED), EVENT_OBJECT_REORDER,
+              &g_parent, OBJID_CLIENT, CHILDID_SELF, 2002, 900);
+  assert(g_raise_calls == raises_before);
+
+  return 0;
+}
+'''
+    src = td / "flyout_zorder_hook_probe.cc"
+    exe = td / "flyout_zorder_hook_probe"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
 def main() -> int:
     methods = extract_helper_methods()
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
@@ -844,7 +1171,8 @@ def main() -> int:
             subprocess.run([str(exe)], check=True)
         run_flyout_region_probe(td_path, sanitize)
         run_post_layout_radii_timing_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii)")
+        run_flyout_zorder_hook_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, flyout_zorder_hook)")
     return 0
 
 

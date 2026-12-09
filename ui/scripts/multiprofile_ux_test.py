@@ -1315,10 +1315,23 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
         "#if BUILDFLAG(IS_WIN)\nnamespace {\n\nconstexpr UINT_PTR kZanOverlayParentFocusSubclassId",
         "void ZanOverlayWidget::HideIfFocusMovedToBrowser() {",
     )
+    sync_bounds_block = take(
+        src,
+        "void ZanOverlayWidget::SyncBounds() {",
+        "void ZanOverlayWidget::KickVsyncPump() {",
+    )
     act_block = take(
         src,
         "void ZanOverlayWidget::OnWidgetActivationChanged(",
         "void ZanOverlayWidget::OnWidgetDestroying(",
+    )
+    sidebar_tab_tail = (
+        "  base::WeakPtr<ZanInvarSidebar> weak_self = weak_factory_.GetWeakPtr();\n"
+        + take(
+            SIDEBAR_SRC,
+            "  PushSnapshot();\n  if (!weak_self) {",
+            "void ZanInvarSidebar::OnTabChangedAt(",
+        ).rsplit("}", 1)[0]
     )
     probe_src = (
         r"""#include <cstdint>
@@ -1386,6 +1399,7 @@ class NoDestructor {
 struct TimeDelta { int ms = 0; };
 constexpr TimeDelta Milliseconds(int ms) { return TimeDelta{ms}; }
 static int g_delayed_hide_posts = 0;
+static int g_immediate_task_posts = 0;
 struct SequencedTaskRunner {
   static SequencedTaskRunner* GetCurrentDefault() {
     static SequencedTaskRunner r;
@@ -1393,6 +1407,8 @@ struct SequencedTaskRunner {
   }
   template <typename Cb>
   void PostDelayedTask(int, Cb, TimeDelta) { ++g_delayed_hide_posts; }
+  template <typename Cb>
+  void PostTask(int, Cb) { ++g_immediate_task_posts; }
 };
 template <typename Method, typename Ptr>
 int BindOnce(Method, Ptr) { return 0; }
@@ -1402,8 +1418,15 @@ namespace views {
 struct Widget {
   bool visible = true;
   bool active = true;
+  int layout_calls = 0;
+  std::function<void()> on_set_bounds;
   bool IsVisible() const { return visible; }
   bool IsActive() const { return active; }
+  int GetClientAreaBoundsInScreen() const { return 1; }
+  void SetBounds(int) {
+    if (on_set_bounds) on_set_bounds();
+  }
+  void LayoutRootViewIfNecessary() { ++layout_calls; }
 };
 struct NativeViewHost {
   enum class FocusBehavior { NEVER, ALWAYS };
@@ -1480,10 +1503,14 @@ struct ZanInvarLoader {
   auto native_view() const { return &NativeViewFn; }
 };
 
+static int g_sync_native_bounds_calls = 0;
 void FocusInvarNativeViewPlatform(views::NativeViewHost*, void* nv) {
   ++g_focus_native_calls;
   g_last_focused_nv = nv;
   g_os_focus = nv;
+}
+void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*) {
+  ++g_sync_native_bounds_calls;
 }
 
 """
@@ -1497,9 +1524,18 @@ class ZanOverlayWidget {
   int32_t invar_surface_id_ = 1;
   bool invar_attached_ = true;
   bool focusing_invar_surface_ = false;
+  int kick_vsync_calls_ = 0;
   base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
 
   bool IsShowing() const { return widget_ && widget_->IsVisible(); }
+  views::Widget* GetBrowserWidget() const { return browser_widget_; }
+  void ApplyWindowCorners() {}
+  void KickVsyncPump() {
+    if (IsShowing()) {
+      ++kick_vsync_calls_;
+    }
+  }
+  void SyncBounds();
   void HideIfFocusMovedToBrowser() {}
   void InstallParentFocusSubclass();
   void UninstallParentFocusSubclass();
@@ -1511,8 +1547,39 @@ class ZanOverlayWidget {
 """
         + prod_block
         + "\n"
+        + sync_bounds_block
+        + "\n"
         + act_block
         + r"""
+
+struct TabStripModelChange {
+  enum Type { kSelectionOnly, kInserted, kReplaced };
+  Type t = kSelectionOnly;
+  Type type() const { return t; }
+};
+struct TabStripSelectionChange {
+  bool active_changed = true;
+  bool active_tab_changed() const { return active_changed; }
+};
+struct ZanInvarSidebar {
+  base::WeakPtrFactory<ZanInvarSidebar> weak_factory_{this};
+  std::function<void()> on_push_snapshot;
+  std::function<void()> on_ensure_flyout;
+  int ensure_calls = 0;
+  void PushSnapshot() {
+    if (on_push_snapshot) on_push_snapshot();
+  }
+  void EnsureFlyoutOnTop() {
+    ++ensure_calls;
+    if (on_ensure_flyout) on_ensure_flyout();
+  }
+  void RunOnTabStripModelChangedTail(const TabStripModelChange& change,
+                                     const TabStripSelectionChange& selection) {
+"""
+        + sidebar_tab_tail
+        + r"""
+  }
+};
 }  // namespace zan
 
 static int g_checks = 0;
@@ -1662,9 +1729,95 @@ int main() {
     owned_ov->invar_host_ = &owned_host;
     owned_host.focus_manager_listener = [&]() { owned_ov.reset(); };
     const int before_destroy = g_focus_native_calls;
-    owned_ov->FocusInvarSurface(true);
+    owned_ov->OnWidgetActivationChanged(owned_ov->widget_.get(), true);
     Check(!owned_ov && g_focus_native_calls == before_destroy,
-          "Synchronous destroy during RequestFocus exits cleanly with zero UAF");
+          "Synchronous destroy during OnWidgetActivationChanged/RequestFocus exits cleanly with zero UAF");
+  }
+
+  // 13. PR #99 R1 Astra P1: owner stays alive while `widget_` is closed/reset
+  //     synchronously during RequestFocus -> OnWidgetActivationChanged MUST NOT
+  //     kick VSync or touch the replaced/null widget.
+  {
+    ZanOverlayWidget ov_w;
+    ZanOverlayNativeViewHost w_host(base::RepeatingClosure([&]() { ov_w.OnInvarHostFocused(); }));
+    ov_w.browser_widget_ = &browser_w;
+    ov_w.invar_host_ = &w_host;
+    w_host.focus_manager_listener = [&]() { ov_w.widget_.reset(); };
+    ov_w.OnWidgetActivationChanged(ov_w.widget_.get(), true);
+    Check(!ov_w.widget_ && ov_w.kick_vsync_calls_ == 0,
+          "Owner alive with synchronously destroyed widget skips KickVsyncPump");
+  }
+
+  // 14. Production SyncBounds() widget-swap re-entrancy: if SetBounds() swaps
+  //     `widget_` to a replacement widget while keeping both widgets alive,
+  //     the stale SyncBounds() frame MUST abort before layout, native bounds,
+  //     or KickVsyncPump on the replacement widget.
+  {
+    ZanOverlayWidget ov_swap;
+    ZanOverlayNativeViewHost swap_host(base::RepeatingClosure([&]() {}));
+    ov_swap.browser_widget_ = &browser_w;
+    ov_swap.invar_host_ = &swap_host;
+    std::unique_ptr<views::Widget> parked_old;
+    views::Widget* old_raw = ov_swap.widget_.get();
+    views::Widget* repl_raw = nullptr;
+    const int sync_before = g_sync_native_bounds_calls;
+    old_raw->on_set_bounds = [&]() {
+      auto repl = std::make_unique<views::Widget>();
+      repl_raw = repl.get();
+      parked_old = std::move(ov_swap.widget_);
+      ov_swap.widget_ = std::move(repl);
+    };
+    ov_swap.SyncBounds();
+    Check(parked_old.get() == old_raw && repl_raw != nullptr &&
+              old_raw->layout_calls == 0 && repl_raw->layout_calls == 0 &&
+              g_sync_native_bounds_calls == sync_before &&
+              ov_swap.kick_vsync_calls_ == 0,
+          "SyncBounds() aborts immediately when SetBounds() swaps widget_ (0 old/replacement layout, 0 kick)");
+  }
+
+  // 15. Production SyncBounds() owner destruction during SetBounds() must exit
+  //     cleanly with 0 UAF under ASan.
+  {
+    auto owned_swap = std::make_unique<ZanOverlayWidget>();
+    ZanOverlayNativeViewHost swap_host(base::RepeatingClosure([&]() {}));
+    owned_swap->browser_widget_ = &browser_w;
+    owned_swap->invar_host_ = &swap_host;
+    const int sync_before = g_sync_native_bounds_calls;
+    owned_swap->widget_->on_set_bounds = [&]() { owned_swap.reset(); };
+    owned_swap->SyncBounds();
+    Check(!owned_swap && g_sync_native_bounds_calls == sync_before,
+          "SyncBounds() owner destroy during SetBounds() exits with 0 UAF");
+  }
+
+  // 16. Production ZanInvarSidebar::OnTabStripModelChanged tail: if synchronous
+  //     flyout raise inside PushSnapshot() destroys `this`, it MUST NOT call
+  //     EnsureFlyoutOnTop() again or PostTask(); and if EnsureFlyoutOnTop()
+  //     destroys `this`, it MUST NOT PostTask().
+  {
+    auto sb1 = std::make_unique<ZanInvarSidebar>();
+    int ensure_seen = 0;
+    const int posts_before = base::g_immediate_task_posts;
+    sb1->on_push_snapshot = [&]() { sb1.reset(); };
+    sb1->on_ensure_flyout = [&]() { ++ensure_seen; };
+    sb1->RunOnTabStripModelChangedTail(TabStripModelChange{TabStripModelChange::kInserted},
+                                       TabStripSelectionChange{true});
+    Check(!sb1 && ensure_seen == 0 && base::g_immediate_task_posts == posts_before,
+          "OnTabStripModelChanged aborts before EnsureFlyoutOnTop/PostTask if PushSnapshot destroys sidebar");
+
+    auto sb2 = std::make_unique<ZanInvarSidebar>();
+    const int posts_before2 = base::g_immediate_task_posts;
+    sb2->on_ensure_flyout = [&]() { sb2.reset(); };
+    sb2->RunOnTabStripModelChangedTail(TabStripModelChange{TabStripModelChange::kSelectionOnly},
+                                       TabStripSelectionChange{true});
+    Check(!sb2 && base::g_immediate_task_posts == posts_before2,
+          "OnTabStripModelChanged skips PostTask if EnsureFlyoutOnTop destroys sidebar");
+
+    auto sb3 = std::make_unique<ZanInvarSidebar>();
+    const int posts_before3 = base::g_immediate_task_posts;
+    sb3->RunOnTabStripModelChangedTail(TabStripModelChange{TabStripModelChange::kSelectionOnly},
+                                       TabStripSelectionChange{true});
+    Check(sb3->ensure_calls == 1 && base::g_immediate_task_posts == posts_before3 + 1,
+          "OnTabStripModelChanged posts follow-up EnsureFlyoutOnTop when sidebar stays alive");
   }
 
   std::printf("OVERLAY_FOCUS_SUBCLASS_PROBE_PASS checks=%d\n", g_checks);
