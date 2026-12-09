@@ -645,6 +645,14 @@ fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
 
 /// Renders Zan's live Chrome, Profiles, and Spaces sections inside Tahoe
 /// Settings General tab using ONLY flat non-glass `shell_settings_*` helpers.
+fn ov_clear_settings_submodes(store : SidebarStore) -> Unit {
+  store.rename_profile_id.set("")
+  store.rename_profile_field.set("")
+  store.confirm_delete_profile_id.set("")
+  store.confirm_delete_space_id.set("")
+  store.status_notice.set("")
+}
+
 fn build_zan_settings_extra_general(
   parent : view::View,
   store : SidebarStore,
@@ -868,6 +876,7 @@ fn build_zan_settings_extra_general(
                     let trimmed = v.trim()
                     if trimmed == "" {
                       store.status_notice.set("Enter a valid profile name")
+                      store.rename_profile_field.focus()
                     } else {
                       (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
                     }
@@ -880,6 +889,7 @@ fn build_zan_settings_extra_general(
                     let trimmed = store.rename_profile_field.text().trim()
                     if trimmed == "" {
                       store.status_notice.set("Enter a valid profile name")
+                      store.rename_profile_field.focus()
                     } else {
                       (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
                     }
@@ -892,6 +902,7 @@ fn build_zan_settings_extra_general(
                   fn() {
                     store.rename_profile_id.set("")
                     store.rename_profile_field.set("")
+                    store.status_notice.set("")
                   },
                   text_by=fn() { "Cancel" },
                 )
@@ -916,7 +927,7 @@ fn build_zan_settings_extra_general(
                     fn() { "Rename Profile " + pr_now().name },
                     fn() {
                       let cur = store.profile_signal(pid_sig.untracked()).untracked()
-                      store.confirm_delete_profile_id.set("")
+                      ov_clear_settings_submodes(store)
                       store.rename_profile_id.set(cur.id)
                       store.rename_profile_field.set(cur.name)
                       store.rename_profile_field.focus()
@@ -929,7 +940,7 @@ fn build_zan_settings_extra_general(
                     dl,
                     fn() { "Delete Profile " + pr_now().name },
                     fn() {
-                      store.rename_profile_id.set("")
+                      ov_clear_settings_submodes(store)
                       store.confirm_delete_profile_id.set(pid_sig.untracked())
                     },
                     text_by=fn() { "Delete" },
@@ -1083,7 +1094,8 @@ fn build_zan_settings_extra_general(
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
               let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
-              acts.show(fn() { !is_active_space() }, at_once=true, fn(sw : view::View) -> Unit {
+              let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
+              acts.show(fn() { !is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
                 let _ = shell_ui::shell_text_btn(
                   sw,
                   fn() { "Switch to Space " + sp_now().name },
@@ -1095,12 +1107,34 @@ fn build_zan_settings_extra_general(
                   text_by=fn() { "Switch" },
                 )
               })
-              acts.show(can_delete, at_once=true, fn(dl : view::View) -> Unit {
+              acts.show(fn() { can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
                 let _ = shell_ui::shell_text_btn(
                   dl,
                   fn() { "Delete Space " + sp_now().name },
-                  fn() { (store.invoke)("deleteSpace", json_obj_str("id", sid_sig.untracked())) },
+                  fn() {
+                    ov_clear_settings_submodes(store)
+                    store.confirm_delete_space_id.set(sid_sig.untracked())
+                  },
                   text_by=fn() { "Delete" },
+                )
+              })
+              acts.show(is_confirming_space, at_once=true, fn(cf : view::View) -> Unit {
+                let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                let _ = shell_ui::shell_danger_btn(
+                  cf,
+                  fn() { "Confirm Delete Space " + sp_now().name },
+                  fn() {
+                    let target = sid_sig.untracked()
+                    store.confirm_delete_space_id.set("")
+                    (store.invoke)("deleteSpace", json_obj_str("id", target))
+                  },
+                  text_by=fn() { "Confirm Delete" },
+                )
+                let _ = shell_ui::shell_text_btn(
+                  cf,
+                  fn() { "Cancel Delete Space" },
+                  fn() { store.confirm_delete_space_id.set("") },
+                  text_by=fn() { "Cancel" },
                 )
               })
             })
@@ -1561,6 +1595,35 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // 4. Zan Tahoe Settings panel (`intent == "settings"`).
   let settings_tab = signals::signal(shell_ui::SETTINGS_TAB_GENERAL)
   let settings_filter = ui::Field::new()
+  root.reacts(
+    fn() { (settings_tab.get(), settings_filter.text(), store.is_off_the_record.get()) },
+    fn(state : (Int, String, Bool)) -> Unit {
+      let (tab, q, is_otr) = state
+      signals::untracked(fn() -> Unit {
+        if tab != shell_ui::SETTINGS_TAB_GENERAL {
+          ov_clear_settings_submodes(store)
+          return
+        }
+        if is_otr || !shell_ui::shell_settings_matches_filter(q, ov_kw_profiles) {
+          if store.rename_profile_id.untracked() != "" {
+            store.rename_profile_id.set("")
+            store.rename_profile_field.set("")
+            store.status_notice.set("")
+          }
+          if store.confirm_delete_profile_id.untracked() != "" {
+            store.confirm_delete_profile_id.set("")
+            store.status_notice.set("")
+          }
+        }
+        if !shell_ui::shell_settings_matches_filter(q, ov_kw_spaces) {
+          if store.confirm_delete_space_id.untracked() != "" {
+            store.confirm_delete_space_id.set("")
+            store.status_notice.set("")
+          }
+        }
+      })
+    },
+  )
   shell_ui::build_settings_panel(
     root,
     shell_ui::SettingsPanelProps::{
@@ -1593,15 +1656,67 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         })
       })
     }),
+    on_escape=Some(fn() -> Bool {
+      // 1. Respect active CJK IME composition in any Settings inline text field first.
+      let cancel_ime = fn(f : ui::Field) -> Bool {
+        if f.composing() {
+          let caret = f.caret()
+          f.set(f.text())
+          f.set_selection(caret, caret)
+          true
+        } else {
+          false
+        }
+      }
+      if cancel_ime(store.rename_profile_field) ||
+         cancel_ime(store.new_profile_field) ||
+         cancel_ime(store.new_space_field) ||
+         cancel_ime(store.new_folder_field) {
+        return true
+      }
+      // 2. Dismiss active inline sub-forms before closing the entire Settings dialog.
+      if store.rename_profile_id.untracked() != "" {
+        store.rename_profile_id.set("")
+        store.rename_profile_field.set("")
+        store.status_notice.set("")
+        return true
+      }
+      if store.confirm_delete_profile_id.untracked() != "" {
+        store.confirm_delete_profile_id.set("")
+        store.status_notice.set("")
+        return true
+      }
+      if store.confirm_delete_space_id.untracked() != "" {
+        store.confirm_delete_space_id.set("")
+        store.status_notice.set("")
+        return true
+      }
+      false
+    }),
   )
 
   // Re-focus and select-all whenever a palette opens or receives a fresh overlay `seq`
   // (placed AFTER all overlay builders so `ui::field` nodes are already mounted).
+  // Reopening Settings resets stale filter queries, tab selection, and inline sub-forms.
   root.reacts(
     fn() { (store.overlay_open.get(), store.overlay_seq.get()) },
     fn(pair : (Bool, Int)) -> Unit {
       let (open, _seq) = pair
-      if open && store.overlay_intent.untracked() != "settings" {
+      if !open {
+        return
+      }
+      if store.overlay_intent.untracked() == "settings" {
+        signals::untracked(fn() -> Unit {
+          if settings_filter.text() != "" {
+            settings_filter.set("")
+          }
+          if settings_tab.untracked() != shell_ui::SETTINGS_TAB_GENERAL {
+            settings_tab.set(shell_ui::SETTINGS_TAB_GENERAL)
+          }
+          store.new_folder_field.set("")
+          ov_clear_settings_submodes(store)
+        })
+      } else {
         signals::untracked(fn() -> Unit {
           let f = store.active_overlay_field()
           f.focus()

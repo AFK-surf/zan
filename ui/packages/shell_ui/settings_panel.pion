@@ -687,6 +687,7 @@ pub fn build_settings_panel(
   extra_general~ : Option[(view::View, () -> String) -> Unit] = None,
   general_has_match~ : Option[(String) -> Bool] = None,
   banner~ : Option[(view::View) -> Unit] = None,
+  on_escape~ : Option[() -> Bool] = None,
 ) -> Unit {
   let live_win_w = fn() -> Double {
     let _ = root.laid_size_told()
@@ -734,6 +735,9 @@ pub fn build_settings_panel(
   let clear_pre_filter = fn() -> Unit { pre_filter_tab.v = None }
 
   root.show(props.open, leave=MO_DIALOG_OUT_MS, fn(dlg_wrap : view::View) -> Unit {
+    if filter_query().trim() == "" {
+      pre_filter_tab.v = None
+    }
     let close_now = shell_closes(dlg_wrap, props.on_close)
     let reveal = shell_dialog_reveal(dlg_wrap, built.v)
     let _ = dlg_wrap.over(view::Live::Is(true)).center().points(view::Live::By(props.open))
@@ -940,6 +944,10 @@ pub fn build_settings_panel(
               ff.compose("")
               return true
             }
+            _ => ()
+          }
+          match on_escape {
+            Some(cb) if cb() => return true
             _ => ()
           }
         }

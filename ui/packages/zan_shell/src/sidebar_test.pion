@@ -555,13 +555,29 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     sp_calls.contains("createSpace:{\"name\":\"Design\",\"profileId\":\"Default\"}"),
     "Settings creates Space even from empty state",
   )
-  // Protect last Space (Delete button hidden when 1 Space; shown when >= 2 Spaces).
+  // Protect last Space (Delete button hidden when 1 Space; shown when >= 2 Spaces)
+  // AND require 2-step inline confirmation (1st click = 0 RPCs, Cancel/Esc = 0 RPCs, Confirm = 1 RPC).
   sp_store.apply_snapshot(parse_snapshot_json(
     "{\"windowId\":\"win-sp\",\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},\"spaces\":[{\"id\":\"sp-des\",\"name\":\"Design\",\"profileId\":\"Default\"},{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[]}",
   ))
   t_sp.draw()
+  sp_calls.clear()
   tap_ax_btn(t_sp, "Delete Space Design")
-  debug_assert(sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}"), "Settings deletes Space when >1 Space exists")
+  t_sp.draw()
+  debug_assert(!sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}"), "1st Delete Space click asks confirmation (0 RPCs)")
+  tap_ax_btn(t_sp, "Cancel Delete Space")
+  t_sp.draw()
+  debug_assert(!sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}") && sp_store.confirm_delete_space_id.get() == "", "Cancel Delete Space clears confirmation with 0 RPCs")
+  tap_ax_btn(t_sp, "Delete Space Design")
+  t_sp.draw()
+  t_sp.key(ui::key_escape)
+  t_sp.draw()
+  debug_assert(!sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}") && sp_store.confirm_delete_space_id.get() == "" && sp_store.overlay_open.get(), "Esc cancels Delete Space confirmation without closing Settings")
+  tap_ax_btn(t_sp, "Delete Space Design")
+  t_sp.draw()
+  tap_ax_btn(t_sp, "Confirm Delete Space Design")
+  t_sp.draw()
+  debug_assert(sp_calls.contains("deleteSpace:{\"id\":\"sp-des\"}") && sp_calls.length() == 1, "Confirm Delete Space emits deleteSpace strictly once")
   t_sp.dispose()
 
   // 6. 200 archived items: true count=200, windowed 20/page (NEVER > 20 live rows), all 10 pages reachable + Apple UI audit!
@@ -2007,4 +2023,179 @@ test "overlay-only delta fast path, batched snapshot, and unchanged array suppre
   warm_store.handle_invoke_reply(12L, true, "true")
   debug_assert(warm_store.new_space_field.text() == "second draft", "stale seq=1 createSpace reply must preserve seq=2 draft")
   debug_assert(!warm_calls.contains("overlayClose"), "stale seq=1 addFavorite reply must not close seq=2 overlay")
+}
+
+test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, deleted-folder cleanup, Settings Escape hierarchy and clean reopen" {
+  // 1. Sidebar inline sub-panels: Folder Context Strip Escape + mutual exclusion with New Folder / Archive + deleted-folder auto-clear.
+  let sb_calls : Array[String] = []
+  let sb_store = SidebarStore::new(240, fn(m, p) { sb_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let sb_base_json = "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"fl-1\",\"name\":\"Docs\",\"spaceId\":\"sp-1\",\"collapsed\":false,\"items\":[]}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}],\"archivedTabs\":[{\"id\":\"ar-1\",\"title\":\"Old Tab\",\"url\":\"https://old.example.com\",\"spaceId\":\"sp-1\"}]}"
+  sb_store.apply_snapshot(parse_snapshot_json(sb_base_json))
+  let tsb = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  tsb.run_for(250.0)
+
+  // Open Folder Context Strip -> press Escape -> MUST dismiss (Gate 2 Defect #4).
+  sb_store.active_folder_menu_id.set("fl-1")
+  tsb.draw()
+  debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is Some(_), "Folder context strip radiates Add Active Tab")
+  debug_assert(tsb.query(view::Role::Button, label="Delete Docs") is Some(_), "Folder context strip radiates Delete")
+  tsb.key(ui::key_escape)
+  tsb.draw()
+  debug_assert(sb_store.active_folder_menu_id.get() == "", "Escape dismisses Folder Context Strip")
+  debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is None, "Folder context strip unmounted after Escape")
+
+  // Mutual exclusion: opening New Folder closes Folder Context Strip; opening Archive closes New Folder; Escape closes Archive.
+  sb_store.active_folder_menu_id.set("fl-1")
+  tsb.draw()
+  tsb.act(view::Role::Button, view::Action::Activate, label="New Folder")
+  tsb.draw()
+  debug_assert(sb_store.new_folder_open.get() && sb_store.active_folder_menu_id.get() == "", "New Folder closes active folder strip")
+  tsb.act(view::Role::Button, view::Action::Activate, label="Archive (1)")
+  tsb.draw()
+  debug_assert(sb_store.archive_drawer_open.get() && !sb_store.new_folder_open.get(), "Archive tray closes New Folder")
+  debug_assert(tsb.query(view::Role::Button, label="Restore Old Tab") is Some(_), "Archive tray radiates Restore button")
+  tsb.key(ui::key_escape)
+  tsb.draw()
+  debug_assert(!sb_store.archive_drawer_open.get(), "Escape closes Archive tray")
+
+  // Zombie strip guard: if active folder is deleted by snapshot, active_folder_menu_id auto-clears.
+  sb_store.active_folder_menu_id.set("fl-1")
+  tsb.draw()
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  tsb.draw()
+  debug_assert(sb_store.active_folder_menu_id.get() == "", "Deleted folder auto-clears active_folder_menu_id")
+  tsb.dispose()
+
+  // 2. Settings radiated buttons: Profile Rename empty focus/Cancel/Escape hierarchy, Delete Confirm Escape hierarchy, and clean reopen reset.
+  let st_calls : Array[String] = []
+  let st_store = SidebarStore::new(241, fn(m, p) { st_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let st_open = fn(seq : Int) {
+    st_store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"p1\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":\{seq},\"intent\":\"settings\"},\"profiles\":[{\"id\":\"p1\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"p1\"}]}",
+    ))
+  }
+  st_open(1)
+  let tst = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, st_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
+  tst.run_for(250.0)
+
+  // Click Rename Profile Work -> empty Save shows validation notice -> Cancel clears notice & closes rename.
+  tst.act(view::Role::Button, view::Action::Activate, label="Rename Profile Work")
+  tst.draw()
+  debug_assert(st_store.rename_profile_id.get() == "p2", "Rename opens inline editor for Work")
+  st_store.rename_profile_field.set("   ")
+  tst.act(view::Role::Button, view::Action::Activate, label="Save Rename Profile Work")
+  tst.draw()
+  debug_assert(st_store.status_notice.get() == "Enter a valid profile name", "Empty rename shows validation notice")
+  tst.act(view::Role::Button, view::Action::Activate, label="Cancel Rename Profile")
+  tst.draw()
+  debug_assert(st_store.rename_profile_id.get() == "" && st_store.status_notice.get() == "", "Cancel Rename clears editor and notice")
+
+  // Escape hierarchy on Rename (with IME preedit -> 1st Escape cancels IME, 2nd Escape cancels Rename, Settings stays open!).
+  tst.act(view::Role::Button, view::Action::Activate, label="Rename Profile Work")
+  tst.draw()
+  st_store.rename_profile_field.set("Work")
+  st_store.rename_profile_field.compose("ni")
+  tst.key(ui::key_escape)
+  tst.draw()
+  debug_assert(!st_store.rename_profile_field.composing() && st_store.rename_profile_id.get() == "p2" && st_store.overlay_open.get(), "1st Escape cancels Rename IME preedit only")
+  tst.key(ui::key_escape)
+  tst.draw()
+  debug_assert(st_store.rename_profile_id.get() == "" && st_store.overlay_open.get(), "2nd Escape cancels inline Rename without closing Settings")
+
+  // Escape hierarchy on 2-step Delete Profile + mutual exclusion with Delete Space:
+  // Opening Delete Space then clicking Delete Profile MUST clear Delete Space (never two live Confirms).
+  st_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"p1\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"p1\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"p1\"},{\"id\":\"sp-2\",\"name\":\"Spare\",\"profileId\":\"p1\"}]}",
+  ))
+  tst.draw()
+  tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_space_id.get() == "sp-2", "Delete Space arms confirmation")
+  tst.act(view::Role::Button, view::Action::Activate, label="Delete Profile Work")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_space_id.get() == "" && st_store.confirm_delete_profile_id.get() == "p2", "Delete Profile clears prior Delete Space confirmation")
+  debug_assert(tst.query(view::Role::Button, label="Confirm Delete Space Spare") is None, "Never two live Delete Confirm buttons at once")
+  debug_assert(tst.query(view::Role::Button, label="Confirm Delete Profile Work") is Some(_), "Delete radiates Confirm Delete danger button")
+  tst.key(ui::key_escape)
+  tst.draw()
+  debug_assert(st_store.confirm_delete_profile_id.get() == "" && st_store.overlay_open.get(), "1st Escape cancels Delete confirmation without closing Settings")
+  st_calls.clear()
+  tst.key(ui::key_escape)
+  tst.run_for(250.0)
+  debug_assert(st_calls.contains("overlayClose:{}"), "2nd Escape closes Settings once sub-forms are dismissed")
+
+  // Clean reopen: filter "zzzzzz" + stale Settings New Folder draft -> reopen seq=3 MUST clear both!
+  st_open(2)
+  tst.run_for(250.0)
+  st_store.new_folder_field.set("Stale Folder Draft")
+  tst.act(view::Role::TextField, view::Action::SetText("zzzzzz"), label="Filter Settings")
+  tst.draw()
+  debug_assert(tst.find("No matching settings in this section") is Some(_), "zzzzzz shows empty state")
+  st_store.apply_overlay_only(OverlayState::closed())
+  tst.run_for(250.0)
+  st_open(3)
+  tst.run_for(250.0)
+  debug_assert(st_store.new_folder_field.text() == "", "Reopening Settings clears stale New Folder draft")
+  debug_assert(tst.find("No matching settings in this section") is None, "Reopening Settings clears stale zzzzzz filter")
+  debug_assert(tst.query(view::Role::Button, label="Theme: Light") is Some(_), "Reopening Settings lands cleanly on General")
+
+  // PR #97 R1 Astra P2-2: invalid Rename Profile banner MUST clear when switching to Delete Space and after Cancel.
+  st_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"p1\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"p1\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"p1\"},{\"id\":\"sp-2\",\"name\":\"Spare\",\"profileId\":\"p1\"}]}",
+  ))
+  tst.draw()
+  tst.act(view::Role::Button, view::Action::Activate, label="Rename Profile Work")
+  tst.draw()
+  tst.act(view::Role::TextField, view::Action::SetText("   "), label="Rename Profile")
+  tst.act(view::Role::Button, view::Action::Activate, label="Save Rename Profile Work")
+  tst.draw()
+  debug_assert(tst.find("Enter a valid profile name") is Some(_), "Invalid rename displays error banner")
+  tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
+  tst.draw()
+  debug_assert(tst.find("Enter a valid profile name") is None && st_store.rename_profile_field.text() == "", "Switching from Rename to Delete Space clears stale rename draft and error banner")
+  tst.act(view::Role::Button, view::Action::Activate, label="Cancel Delete Space")
+  tst.draw()
+  debug_assert(tst.find("Enter a valid profile name") is None && st_store.confirm_delete_space_id.get() == "", "General remains clean after cancelling Delete Space")
+
+  // PR #97 R1 Astra P2-1: leaving General (to About) clears Delete Space confirmation so 1st Escape closes Settings.
+  tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_space_id.get() == "sp-2", "Delete Space armed before switching to About")
+  tst.click(view::Role::Button, label="About")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_space_id.get() == "", "Switching to About clears General-scoped Delete Space confirmation")
+  st_calls.clear()
+  tst.key(ui::key_escape)
+  tst.run_for(250.0)
+  debug_assert(st_calls.contains("overlayClose:{}"), "1st Escape on About closes Settings immediately without hidden-confirm swallow")
+
+  // PR #97 R2 Astra P2: filtering out Spaces/Profiles on General clears hidden confirmation/rename so 1st Escape closes Settings and clearing filter restores plain Delete.
+  st_open(4)
+  tst.run_for(250.0)
+  st_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"p1\",\"activeSpaceId\":\"sp-1\",\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"p1\",\"name\":\"Personal\",\"active\":true},{\"id\":\"p2\",\"name\":\"Work\",\"active\":false}],\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"p1\"},{\"id\":\"sp-2\",\"name\":\"Spare\",\"profileId\":\"p1\"}]}",
+  ))
+  tst.draw()
+  tst.act(view::Role::Button, view::Action::Activate, label="Delete Space Spare")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_space_id.get() == "sp-2", "Delete Space armed before filtering")
+  tst.act(view::Role::TextField, view::Action::SetText("theme"), label="Filter Settings")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_space_id.get() == "", "Filtering out Spaces clears hidden Delete Space confirmation")
+  tst.act(view::Role::TextField, view::Action::SetText(""), label="Filter Settings")
+  tst.draw()
+  debug_assert(tst.query(view::Role::Button, label="Delete Space Spare") is Some(_) && tst.query(view::Role::Button, label="Confirm Delete Space Spare") is None, "Clearing filter restores plain Delete Space button")
+  tst.act(view::Role::Button, view::Action::Activate, label="Delete Profile Work")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_profile_id.get() == "p2", "Delete Profile armed before filtering")
+  tst.act(view::Role::TextField, view::Action::SetText("theme"), label="Filter Settings")
+  tst.draw()
+  debug_assert(st_store.confirm_delete_profile_id.get() == "", "Filtering out Profiles clears hidden Delete Profile confirmation")
+  st_calls.clear()
+  tst.key(ui::key_escape)
+  tst.run_for(250.0)
+  debug_assert(st_calls.contains("overlayClose:{}"), "1st Escape closes Settings when filtered section cleared confirmation")
+  tst.dispose()
 }

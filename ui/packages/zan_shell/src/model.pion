@@ -560,6 +560,7 @@ pub struct SidebarStore {
   pub active_folder_menu_id : signals::Signal[String]
   pub status_notice : signals::Signal[String]
   pub confirm_delete_profile_id : signals::Signal[String]
+  pub confirm_delete_space_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   pub overlay_open : signals::Signal[Bool]
@@ -632,6 +633,7 @@ pub fn SidebarStore::new(
     active_folder_menu_id: signals::signal(""),
     status_notice: signals::signal(""),
     confirm_delete_profile_id: signals::signal(""),
+    confirm_delete_space_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     overlay_open: signals::signal(false),
@@ -978,8 +980,10 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.tab_search_field.set(if ov.ov_scope == "tabs" && ov.intent != "settings" { ov.initial_query } else { "" })
       self.new_profile_field.set("")
       self.new_space_field.set("")
+      self.new_folder_field.set("")
       self.status_notice.set("")
       self.confirm_delete_profile_id.set("")
+      self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
       self.rename_profile_field.set("")
       self.overlay_seq.set(ov.seq)
@@ -997,7 +1001,11 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
       self.new_profile_field.set("")
       self.new_space_field.set("")
+      if was_open {
+        self.new_folder_field.set("")
+      }
       self.confirm_delete_profile_id.set("")
+      self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
       self.rename_profile_field.set("")
     }
@@ -1215,12 +1223,17 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.active_folder_menu_id.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
+    self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
   }
   let confirm_target = self.confirm_delete_profile_id.get()
   if confirm_target != "" && (snap.is_off_the_record || next_profiles.length() <= 1 || !seen_profiles.contains(confirm_target)) {
     self.confirm_delete_profile_id.set("")
+  }
+  let confirm_space = self.confirm_delete_space_id.get()
+  if confirm_space != "" && (next_spaces.length() <= 1 || !seen_spaces.contains(confirm_space)) {
+    self.confirm_delete_space_id.set("")
   }
   let rename_target = self.rename_profile_id.get()
   if rename_target != "" && (snap.is_off_the_record || !seen_profiles.contains(rename_target)) {
@@ -1265,8 +1278,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.tab_search_field.set(if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
     self.new_profile_field.set("")
     self.new_space_field.set("")
+    self.new_folder_field.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
+    self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
     self.overlay_seq.set(snap.overlay.seq)
@@ -1286,8 +1301,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.tab_search_field.set("")
     self.new_profile_field.set("")
     self.new_space_field.set("")
+    self.new_folder_field.set("")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
+    self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
     self.overlay_selected_index.set(
@@ -1300,7 +1317,11 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
     self.new_profile_field.set("")
     self.new_space_field.set("")
+    if was_open {
+      self.new_folder_field.set("")
+    }
     self.confirm_delete_profile_id.set("")
+    self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
   }
