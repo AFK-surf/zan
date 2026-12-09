@@ -2433,28 +2433,46 @@ fn build_sidebar_contents(
       let hid = dr.id.get()
       if hid != "" { [hid] } else { [] }
     }
+    let same_tab_item = fn(a : ShellTabItem, b : ShellTabItem) -> Bool {
+      a.id == b.id &&
+      a.title == b.title &&
+      a.url == b.url &&
+      a.folder_id == b.folder_id &&
+      a.space_id == b.space_id &&
+      a.pinned == b.pinned &&
+      a.favorite == b.favorite &&
+      a.active == b.active &&
+      a.playing_audio == b.playing_audio &&
+      a.muted == b.muted &&
+      a.loading == b.loading &&
+      a.unloaded == b.unloaded
+    }
     let make_today_row = fn(row_host : view::View, key_by : () -> String) -> Unit {
       let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_8, SP_0)))
-      let item_by = fn() -> ShellTabItem {
-        let kid = key_by()
-        match (model.tab_by_id)(kid) {
-          Some(t) => t
-          None => ShellTabItem::{
-            id: kid,
-            title: "",
-            url: "",
-            folder_id: "",
-            space_id: "",
-            pinned: false,
-            favorite: false,
-            active: false,
-            playing_audio: false,
-            muted: false,
-            loading: false,
-            unloaded: false,
+      let item_memo = signals::computed_by(
+        fn(_prev) -> ShellTabItem {
+          let kid = key_by()
+          match (model.tab_by_id)(kid) {
+            Some(t) => t
+            None => ShellTabItem::{
+              id: kid,
+              title: "",
+              url: "",
+              folder_id: "",
+              space_id: "",
+              pinned: false,
+              favorite: false,
+              active: false,
+              playing_audio: false,
+              muted: false,
+              loading: false,
+              unloaded: false,
+            }
           }
-        }
-      }
+        },
+        same=same_tab_item,
+      )
+      let item_by = fn() -> ShellTabItem { item_memo.get() }
       build_tab_row_by(row_host, item_by, model, emit, hooks, dr, list_scroll=in_sight, active_keyed=active_keyed_opt)
     }
     let _ = scroll_host.box(fn(vp : view::View) -> Unit {

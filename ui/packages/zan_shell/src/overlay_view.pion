@@ -1941,6 +1941,9 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   root.reacts(
     fn() {
       let open = store.overlay_open.get()
+      if !open {
+        return (false, "", "", "", 0, 0, 0, 0)
+      }
       let intent = store.overlay_intent.get()
       let sc = store.overlay_scope.get()
       let q_active = if sc == "tabs" && intent != "settings" {

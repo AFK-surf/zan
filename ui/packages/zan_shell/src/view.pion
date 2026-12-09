@@ -191,7 +191,7 @@ pub fn zan_store_to_shell_model(
     out
   }
   let favorites_fn = fn() -> Array[shell_ui::ShellFavoriteItem] {
-    let cur_url = store.active_url.get()
+    let cur_url = store.active_favorite_url.get()
     let out : Array[shell_ui::ShellFavoriteItem] = []
     let mut idx = 0
     for fid in store.favorite_ids.get() {
@@ -702,17 +702,7 @@ fn sidebar_flat_footer_btn(
 }
 
 fn zan_active_favorite_id(store : SidebarStore) -> String {
-  let cur_url = store.active_url.get()
-  if cur_url == "" || cur_url == "chrome://newtab/" || cur_url == "about:blank" {
-    return ""
-  }
-  for fid in store.favorite_ids.get() {
-    let fav = store.favorite_signal(fid).get()
-    if fav.url == cur_url {
-      return fav.id
-    }
-  }
-  ""
+  store.active_favorite_id.get()
 }
 
 fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {

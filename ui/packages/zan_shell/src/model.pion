@@ -1355,6 +1355,8 @@ pub struct SidebarStore {
   pub theme_override : signals::Signal[String]
   pub active_tab_id : signals::Signal[Int]
   pub active_url : signals::Signal[String]
+  pub active_favorite_id : signals::Signal[String]
+  pub active_favorite_url : signals::Signal[String]
   pub active_profile_id : signals::Signal[String]
   pub active_space_id : signals::Signal[String]
   pub is_off_the_record : signals::Signal[Bool]
@@ -1413,6 +1415,9 @@ pub struct SidebarStore {
   pub tabs_by_id : signals::Ref[Map[Int, TabItem]]
   pub live_tab_ids : signals::Keyed[Int]
   pub visible_tab_ids : signals::Keyed[Int]
+  pub last_live_ids : signals::Ref[Array[Int]]
+  pub last_visible_ids : signals::Ref[Array[Int]]
+  pub visible_tab_set : signals::Ref[Map[Int, Bool]]
   pub has_applied_snapshot : signals::Ref[Bool]
   pub last_effective_space_id : signals::Ref[String]
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
@@ -1448,6 +1453,8 @@ pub fn SidebarStore::new(
     theme_override: zan_theme_override,
     active_tab_id: signals::signal(-1),
     active_url: signals::signal(""),
+    active_favorite_id: signals::signal(""),
+    active_favorite_url: signals::signal(""),
     active_profile_id: signals::signal(""),
     active_space_id: signals::signal(""),
     is_off_the_record: signals::signal(false),
@@ -1506,6 +1513,9 @@ pub fn SidebarStore::new(
     tabs_by_id: signals::ref_new(Map::new()),
     live_tab_ids: signals::keyed(),
     visible_tab_ids: signals::keyed(),
+    last_live_ids: signals::ref_new([]),
+    last_visible_ids: signals::ref_new([]),
+    visible_tab_set: signals::ref_new(Map::new()),
     has_applied_snapshot: signals::ref_new(false),
     last_effective_space_id: signals::ref_new(""),
     tab_signals: Map::new(),
@@ -1793,21 +1803,50 @@ pub fn default_overlay_selected_index(intent : String, ov_scope : String) -> Int
   }
 }
 
+fn int_array_eq(a : Array[Int], b : Array[Int]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn has_str_id(ids : Array[String], target : String) -> Bool {
+  let mut i = 0
+  while i < ids.length() {
+    if ids[i] == target {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn same_tab_layout(a : Array[TabItem], b : Array[TabItem]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    let x = a[i]
+    let y = b[i]
+    if x.id != y.id || x.space_id != y.space_id || x.folder_id != y.folder_id || x.pinned != y.pinned {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
 fn set_int_array_if_changed(sig : signals::Signal[Array[Int]], next : Array[Int]) -> Unit {
-  let prev = sig.untracked()
-  if prev.length() == next.length() {
-    let mut same = true
-    let mut i = 0
-    while i < prev.length() {
-      if prev[i] != next[i] {
-        same = false
-        break
-      }
-      i = i + 1
-    }
-    if same {
-      return
-    }
+  if int_array_eq(sig.untracked(), next) {
+    return
   }
   sig.set(next)
 }
@@ -1832,7 +1871,10 @@ fn set_str_array_if_changed(sig : signals::Signal[Array[String]], next : Array[S
 }
 
 fn set_field_if_changed(f : ui::Field, want : String) -> Unit {
-  if signals::untracked(fn() { f.text() != want || f.composing() }) {
+  // Check both committed text and composed_said() rather than composing() so we
+  // still clear any active IME preedit without lazily materializing
+  // `said_composing` ahead of Field::compose() calls.
+  if signals::untracked(fn() { f.text() != want || f.composed_said() != want }) {
     f.set(want)
   }
 }
@@ -1917,6 +1959,10 @@ pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot)
 }
 
 fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  let prev = self.snapshot.untracked()
+  let had_snapshot = self.has_applied_snapshot.v
+  let prev_eff_space = self.last_effective_space_id.v
+
   // Resolve effective active Space for the current Profile (matching Sidebar.tsx scoping).
   let mut eff_space_id = snap.active_space_id
   if eff_space_id == "" {
@@ -1928,218 +1974,317 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
   }
 
-  // Only treat Spaces owned by the active Profile as valid scoping targets so
-  // an item referencing another Profile's (or deleted) Space never disappears.
-  let valid_spaces : Map[String, Bool] = Map::new()
-  for sp in snap.spaces {
-    if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
-      valid_spaces[sp.id] = true
-    }
-  }
+  let spaces_same =
+    had_snapshot &&
+    snap.spaces == prev.spaces &&
+    self.space_signals.length() == self.space_ids.untracked().length()
+  let favorites_same =
+    had_snapshot &&
+    snap.favorites == prev.favorites &&
+    self.favorite_signals.length() == self.favorite_ids.untracked().length()
+  let profiles_same =
+    had_snapshot &&
+    snap.profiles == prev.profiles &&
+    self.profile_signals.length() == self.profile_ids.untracked().length()
+  let archived_same =
+    had_snapshot &&
+    snap.archived_tabs == prev.archived_tabs &&
+    self.archived_signals.length() == self.archived_ids.untracked().length()
+  let scope_same =
+    had_snapshot &&
+    spaces_same &&
+    snap.active_profile_id == prev.active_profile_id &&
+    eff_space_id == prev_eff_space
+  let folders_same =
+    scope_same &&
+    snap.folders == prev.folders &&
+    self.folder_signals.length() == self.folder_ids.untracked().length()
+  let tabs_layout_same = folders_same && same_tab_layout(prev.tabs, snap.tabs)
 
-  let next_folders : Array[String] = []
-  let seen_folders : Map[String, Bool] = Map::new()
-  let tabs_by_folder : Map[String, Array[Int]] = Map::new()
-  for fl in snap.folders {
-    if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
-      continue
-    }
-    next_folders.push(fl.id)
-    seen_folders[fl.id] = true
-    tabs_by_folder[fl.id] = []
-    match self.folder_signals.get(fl.id) {
-      Some(sig) => sig.set(fl)
-      None => {
-        self.folder_signals[fl.id] = signals::signal(fl)
+  if !folders_same || !tabs_layout_same {
+    // Only treat Spaces owned by the active Profile as valid scoping targets so
+    // an item referencing another Profile's (or deleted) Space never disappears.
+    let valid_spaces : Map[String, Bool] = Map::new()
+    for sp in snap.spaces {
+      if snap.active_profile_id == "" || sp.profile_id == "" || sp.profile_id == snap.active_profile_id {
+        valid_spaces[sp.id] = true
       }
     }
-  }
-  let stale_folders : Array[String] = []
-  for fid in self.folder_signals.keys() {
-    if !seen_folders.contains(fid) {
-      stale_folders.push(fid)
-    }
-  }
-  for fid in stale_folders {
-    self.folder_signals.remove(fid)
-    self.folder_tab_signals.remove(fid)
-  }
 
-  let index : Map[Int, TabItem] = Map::new()
-  let next_live_ids : Array[Int] = []
-  let next_visible_ids : Array[Int] = []
-  let seen_visible_tabs : Map[Int, Bool] = Map::new()
-  let next_pinned : Array[Int] = []
-  let next_unpinned : Array[Int] = []
-  for t in snap.tabs {
-    index[t.id] = t
-    next_live_ids.push(t.id)
-    match self.tab_signals.get(t.id) {
-      Some(sig) => sig.set(t)
-      None => {
-        self.tab_signals[t.id] = signals::signal(t)
+    if !folders_same {
+      let next_folders : Array[String] = []
+      let seen_folders : Map[String, Bool] = Map::new()
+      for fl in snap.folders {
+        if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
+          continue
+        }
+        next_folders.push(fl.id)
+        seen_folders[fl.id] = true
+        match self.folder_signals.get(fl.id) {
+          Some(sig) => sig.set(fl)
+          None => {
+            self.folder_signals[fl.id] = signals::signal(fl)
+          }
+        }
+      }
+      let stale_folders : Array[String] = []
+      for fid in self.folder_signals.keys() {
+        if !seen_folders.contains(fid) {
+          stale_folders.push(fid)
+        }
+      }
+      for fid in stale_folders {
+        self.folder_signals.remove(fid)
+        self.folder_tab_signals.remove(fid)
+      }
+      set_str_array_if_changed(self.folder_ids, next_folders)
+    }
+
+    let cur_folders = self.folder_ids.untracked()
+    let tabs_by_folder : Map[String, Array[Int]] = Map::new()
+    for fid in cur_folders {
+      tabs_by_folder[fid] = []
+    }
+    let index : Map[Int, TabItem] = Map::new()
+    let next_live_ids : Array[Int] = []
+    let next_visible_ids : Array[Int] = []
+    let seen_visible_tabs : Map[Int, Bool] = Map::new()
+    let next_pinned : Array[Int] = []
+    let next_unpinned : Array[Int] = []
+    for t in snap.tabs {
+      index[t.id] = t
+      next_live_ids.push(t.id)
+      match self.tab_signals.get(t.id) {
+        Some(sig) => sig.set(t)
+        None => {
+          self.tab_signals[t.id] = signals::signal(t)
+        }
+      }
+      let in_active_space =
+        eff_space_id == "" ||
+        t.space_id == "" ||
+        !valid_spaces.contains(t.space_id) ||
+        t.space_id == eff_space_id
+      if !in_active_space {
+        continue
+      }
+      next_visible_ids.push(t.id)
+      seen_visible_tabs[t.id] = true
+      if t.folder_id != "" {
+        match tabs_by_folder.get(t.folder_id) {
+          Some(arr) => arr.push(t.id)
+          None => if t.pinned { next_pinned.push(t.id) } else { next_unpinned.push(t.id) }
+        }
+      } else if t.pinned {
+        next_pinned.push(t.id)
+      } else {
+        next_unpinned.push(t.id)
       }
     }
-    let in_active_space =
-      eff_space_id == "" ||
-      t.space_id == "" ||
-      !valid_spaces.contains(t.space_id) ||
-      t.space_id == eff_space_id
-    if !in_active_space {
-      continue
+    for fid in cur_folders {
+      let members = match tabs_by_folder.get(fid) {
+        Some(arr) => arr
+        None => []
+      }
+      match self.folder_tab_signals.get(fid) {
+        Some(sig) => set_int_array_if_changed(sig, members)
+        None => {
+          self.folder_tab_signals[fid] = signals::signal(members)
+        }
+      }
     }
-    next_visible_ids.push(t.id)
-    seen_visible_tabs[t.id] = true
-    if t.folder_id != "" && seen_folders.contains(t.folder_id) {
-      match tabs_by_folder.get(t.folder_id) {
-        Some(arr) => arr.push(t.id)
+    self.tabs_by_id.v = index
+    self.visible_tab_set.v = seen_visible_tabs
+    if !had_snapshot || !int_array_eq(self.last_live_ids.v, next_live_ids) {
+      self.last_live_ids.v = next_live_ids
+      self.live_tab_ids.set(next_live_ids)
+    }
+    if !had_snapshot || !int_array_eq(self.last_visible_ids.v, next_visible_ids) {
+      self.last_visible_ids.v = next_visible_ids
+      self.visible_tab_ids.set(next_visible_ids)
+    }
+    // Evict closed tabs from fine-grained signal cache and invalidate any existing subscribers.
+    let stale_tabs : Array[Int] = []
+    for tid in self.tab_signals.keys() {
+      if !index.contains(tid) {
+        stale_tabs.push(tid)
+      }
+    }
+    for tid in stale_tabs {
+      match self.tab_signals.get(tid) {
+        Some(sig) => sig.set(TabItem::empty(-1))
         None => ()
       }
-    } else if t.pinned {
-      next_pinned.push(t.id)
-    } else {
-      next_unpinned.push(t.id)
+      self.tab_signals.remove(tid)
     }
-  }
-  for fid in next_folders {
-    let members = match tabs_by_folder.get(fid) {
-      Some(arr) => arr
-      None => []
+    self.tab_count.set(snap.tabs.length())
+    set_int_array_if_changed(self.pinned_ids, next_pinned)
+    set_int_array_if_changed(self.unpinned_ids, next_unpinned)
+  } else {
+    // Fast path: identical profile/space/folder scope and identical tab layout
+    // (id, space_id, folder_id, pinned). Update only modified tabs in-place with
+    // zero Map, Array, `.keys()`, or `Keyed::set` allocations.
+    let mut i = 0
+    let n = snap.tabs.length()
+    while i < n {
+      let t = snap.tabs[i]
+      if t != prev.tabs[i] {
+        self.tabs_by_id.v[t.id] = t
+        match self.tab_signals.get(t.id) {
+          Some(sig) => sig.set(t)
+          None => {
+            self.tab_signals[t.id] = signals::signal(t)
+          }
+        }
+      }
+      i = i + 1
     }
-    match self.folder_tab_signals.get(fid) {
-      Some(sig) => set_int_array_if_changed(sig, members)
-      None => {
-        self.folder_tab_signals[fid] = signals::signal(members)
+    if self.tab_signals.length() > n {
+      let stale_tabs : Array[Int] = []
+      for tid in self.tab_signals.keys() {
+        if !self.tabs_by_id.v.contains(tid) {
+          stale_tabs.push(tid)
+        }
+      }
+      for tid in stale_tabs {
+        match self.tab_signals.get(tid) {
+          Some(sig) => sig.set(TabItem::empty(-1))
+          None => ()
+        }
+        self.tab_signals.remove(tid)
       }
     }
   }
-  self.tabs_by_id.v = index
-  self.live_tab_ids.set(next_live_ids)
-  self.visible_tab_ids.set(next_visible_ids)
-  // Evict closed tabs from fine-grained signal cache and invalidate any existing subscribers.
-  let stale_tabs : Array[Int] = []
-  for tid in self.tab_signals.keys() {
-    if !index.contains(tid) {
-      stale_tabs.push(tid)
-    }
-  }
-  for tid in stale_tabs {
-    match self.tab_signals.get(tid) {
-      Some(sig) => sig.set(TabItem::empty(-1))
-      None => ()
-    }
-    self.tab_signals.remove(tid)
-  }
 
-  let next_spaces : Array[String] = []
-  let seen_spaces : Map[String, Bool] = Map::new()
-  for sp in snap.spaces {
-    next_spaces.push(sp.id)
-    seen_spaces[sp.id] = true
-    match self.space_signals.get(sp.id) {
-      Some(sig) => sig.set(sp)
-      None => {
-        self.space_signals[sp.id] = signals::signal(sp)
+  if !spaces_same {
+    let next_spaces : Array[String] = []
+    let seen_spaces : Map[String, Bool] = Map::new()
+    for sp in snap.spaces {
+      next_spaces.push(sp.id)
+      seen_spaces[sp.id] = true
+      match self.space_signals.get(sp.id) {
+        Some(sig) => sig.set(sp)
+        None => {
+          self.space_signals[sp.id] = signals::signal(sp)
+        }
       }
     }
-  }
-  let stale_spaces : Array[String] = []
-  for sid in self.space_signals.keys() {
-    if !seen_spaces.contains(sid) {
-      stale_spaces.push(sid)
-    }
-  }
-  for sid in stale_spaces {
-    self.space_signals.remove(sid)
-  }
-
-  let next_favs : Array[String] = []
-  let seen_favs : Map[String, Bool] = Map::new()
-  let mut fav_count = 0
-  for fav in snap.favorites {
-    if fav_count >= 8 {
-      break
-    }
-    next_favs.push(fav.id)
-    seen_favs[fav.id] = true
-    fav_count = fav_count + 1
-    match self.favorite_signals.get(fav.id) {
-      Some(sig) => sig.set(fav)
-      None => {
-        self.favorite_signals[fav.id] = signals::signal(fav)
+    let stale_spaces : Array[String] = []
+    for sid in self.space_signals.keys() {
+      if !seen_spaces.contains(sid) {
+        stale_spaces.push(sid)
       }
     }
-  }
-  let stale_favs : Array[String] = []
-  for fid in self.favorite_signals.keys() {
-    if !seen_favs.contains(fid) {
-      stale_favs.push(fid)
+    for sid in stale_spaces {
+      self.space_signals.remove(sid)
     }
-  }
-  for fid in stale_favs {
-    self.favorite_signals.remove(fid)
+    set_str_array_if_changed(self.space_ids, next_spaces)
   }
 
-  let next_profiles : Array[String] = []
-  let seen_profiles : Map[String, Bool] = Map::new()
-  for pr in snap.profiles {
-    next_profiles.push(pr.id)
-    seen_profiles[pr.id] = true
-    match self.profile_signals.get(pr.id) {
-      Some(sig) => sig.set(pr)
-      None => {
-        self.profile_signals[pr.id] = signals::signal(pr)
+  if !favorites_same {
+    let next_favs : Array[String] = []
+    let seen_favs : Map[String, Bool] = Map::new()
+    let mut fav_count = 0
+    for fav in snap.favorites {
+      if fav_count >= 8 {
+        break
+      }
+      next_favs.push(fav.id)
+      seen_favs[fav.id] = true
+      fav_count = fav_count + 1
+      match self.favorite_signals.get(fav.id) {
+        Some(sig) => sig.set(fav)
+        None => {
+          self.favorite_signals[fav.id] = signals::signal(fav)
+        }
       }
     }
-  }
-  let stale_profiles : Array[String] = []
-  for pid in self.profile_signals.keys() {
-    if !seen_profiles.contains(pid) {
-      stale_profiles.push(pid)
-    }
-  }
-  for pid in stale_profiles {
-    self.profile_signals.remove(pid)
-  }
-
-  let next_archived : Array[String] = []
-  let seen_archived : Map[String, Bool] = Map::new()
-  for ar in snap.archived_tabs {
-    next_archived.push(ar.id)
-    seen_archived[ar.id] = true
-    match self.archived_signals.get(ar.id) {
-      Some(sig) => sig.set(ar)
-      None => {
-        self.archived_signals[ar.id] = signals::signal(ar)
+    let stale_favs : Array[String] = []
+    for fid in self.favorite_signals.keys() {
+      if !seen_favs.contains(fid) {
+        stale_favs.push(fid)
       }
     }
-  }
-  let stale_archived : Array[String] = []
-  for aid in self.archived_signals.keys() {
-    if !seen_archived.contains(aid) {
-      stale_archived.push(aid)
+    for fid in stale_favs {
+      self.favorite_signals.remove(fid)
     }
-  }
-  for aid in stale_archived {
-    self.archived_signals.remove(aid)
+    set_str_array_if_changed(self.favorite_ids, next_favs)
   }
 
-  let prev_profile = self.active_profile_id.get()
+  if !profiles_same {
+    let next_profiles : Array[String] = []
+    let seen_profiles : Map[String, Bool] = Map::new()
+    for pr in snap.profiles {
+      next_profiles.push(pr.id)
+      seen_profiles[pr.id] = true
+      match self.profile_signals.get(pr.id) {
+        Some(sig) => sig.set(pr)
+        None => {
+          self.profile_signals[pr.id] = signals::signal(pr)
+        }
+      }
+    }
+    let stale_profiles : Array[String] = []
+    for pid in self.profile_signals.keys() {
+      if !seen_profiles.contains(pid) {
+        stale_profiles.push(pid)
+      }
+    }
+    for pid in stale_profiles {
+      self.profile_signals.remove(pid)
+    }
+    set_str_array_if_changed(self.profile_ids, next_profiles)
+  }
+
+  if !archived_same {
+    let next_archived : Array[String] = []
+    let seen_archived : Map[String, Bool] = Map::new()
+    for ar in snap.archived_tabs {
+      next_archived.push(ar.id)
+      seen_archived[ar.id] = true
+      match self.archived_signals.get(ar.id) {
+        Some(sig) => sig.set(ar)
+        None => {
+          self.archived_signals[ar.id] = signals::signal(ar)
+        }
+      }
+    }
+    let stale_archived : Array[String] = []
+    for aid in self.archived_signals.keys() {
+      if !seen_archived.contains(aid) {
+        stale_archived.push(aid)
+      }
+    }
+    for aid in stale_archived {
+      self.archived_signals.remove(aid)
+    }
+    set_str_array_if_changed(self.archived_ids, next_archived)
+  }
+
+  let cur_profiles = self.profile_ids.untracked()
+  let cur_spaces = self.space_ids.untracked()
+  let cur_favs = self.favorite_ids.untracked()
+  let cur_folders = self.folder_ids.untracked()
+  let cur_archived = self.archived_ids.untracked()
+
+  let prev_profile = self.active_profile_id.untracked()
   let prev_space = self.active_space_id.untracked()
-  let prev_eff_space = self.last_effective_space_id.v
-  let had_snapshot = self.has_applied_snapshot.v
+  let mut archive_page_reset = false
   if prev_profile != "" && prev_profile != snap.active_profile_id {
     self.archive_drawer_open.set(false)
-    self.archive_page.set(0)
+    if self.archive_page.untracked() != 0 {
+      self.archive_page.set(0)
+      archive_page_reset = true
+    }
     self.new_folder_open.set(false)
-    self.new_folder_field.set("")
+    set_field_if_changed(self.new_folder_field, "")
     self.active_folder_menu_id.set("")
     self.close_context_menu()
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
-    self.rename_profile_field.set("")
+    set_field_if_changed(self.rename_profile_field, "")
   } else if had_snapshot &&
             (prev_space != snap.active_space_id ||
              prev_eff_space != eff_space_id ||
@@ -2148,26 +2293,29 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   self.has_applied_snapshot.v = true
   self.last_effective_space_id.v = eff_space_id
-  let confirm_target = self.confirm_delete_profile_id.get()
-  if confirm_target != "" && (snap.is_off_the_record || next_profiles.length() <= 1 || !seen_profiles.contains(confirm_target)) {
+  let confirm_target = self.confirm_delete_profile_id.untracked()
+  if confirm_target != "" && (snap.is_off_the_record || cur_profiles.length() <= 1 || !has_str_id(cur_profiles, confirm_target)) {
     self.confirm_delete_profile_id.set("")
   }
-  let confirm_space = self.confirm_delete_space_id.get()
-  if confirm_space != "" && (next_spaces.length() <= 1 || !seen_spaces.contains(confirm_space)) {
+  let confirm_space = self.confirm_delete_space_id.untracked()
+  if confirm_space != "" && (cur_spaces.length() <= 1 || !has_str_id(cur_spaces, confirm_space)) {
     self.confirm_delete_space_id.set("")
   }
-  let rename_target = self.rename_profile_id.get()
-  if rename_target != "" && (snap.is_off_the_record || !seen_profiles.contains(rename_target)) {
+  let rename_target = self.rename_profile_id.untracked()
+  if rename_target != "" && (snap.is_off_the_record || !has_str_id(cur_profiles, rename_target)) {
     self.rename_profile_id.set("")
-    self.rename_profile_field.set("")
+    set_field_if_changed(self.rename_profile_field, "")
   }
-  if next_archived.length() == 0 && self.archive_drawer_open.get() {
+  if cur_archived.length() == 0 && self.archive_drawer_open.untracked() {
     self.archive_drawer_open.set(false)
-    self.archive_page.set(0)
+    if self.archive_page.untracked() != 0 {
+      self.archive_page.set(0)
+      archive_page_reset = true
+    }
   }
 
-  let active_fmenu = self.active_folder_menu_id.get()
-  if active_fmenu != "" && !seen_folders.contains(active_fmenu) {
+  let active_fmenu = self.active_folder_menu_id.untracked()
+  if active_fmenu != "" && !has_str_id(cur_folders, active_fmenu) {
     self.active_folder_menu_id.set("")
   }
   let ctx_kind = self.context_menu_kind.untracked()
@@ -2175,15 +2323,15 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     let ctx_id = self.context_menu_target_id.untracked()
     let still_exists = if ctx_kind == "tab" {
       match parse_tab_id_str(ctx_id) {
-        Some(tid) => seen_visible_tabs.contains(tid)
+        Some(tid) => self.visible_tab_set.v.contains(tid)
         None => false
       }
     } else if ctx_kind == "favorite" {
-      seen_favs.contains(ctx_id)
+      has_str_id(cur_favs, ctx_id)
     } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {
       let rest = ctx_id.slice(6, ctx_id.length())
       let mut found = false
-      for fid in next_folders {
+      for fid in cur_folders {
         let prefix = fid + ":"
         if rest.starts_with(prefix) {
           let item_id = rest.slice(prefix.length(), rest.length())
@@ -2208,13 +2356,13 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       } else {
         match parse_tab_id_str(ctx_id) {
           Some(tid) =>
-            match index.get(tid) {
+            match self.tabs_by_id.v.get(tid) {
               Some(t) =>
                 t.url != "" &&
                 t.url != "about:blank" &&
                 t.url != "chrome://newtab/" &&
                 t.url != "chrome://newtab" &&
-                (t.folder_id != "" || next_folders.length() > 0)
+                (t.folder_id != "" || cur_folders.length() > 0)
               None => false
             }
           None => false
@@ -2230,6 +2378,24 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.dark_mode.set(snap.dark_mode)
   self.active_tab_id.set(snap.active_tab_id)
   self.active_url.set(snap.active_url)
+  let mut next_active_fav_id = ""
+  let mut next_active_fav_url = ""
+  if snap.active_url != "" && snap.active_url != "chrome://newtab/" && snap.active_url != "about:blank" {
+    let mut fi = 0
+    for fav in snap.favorites {
+      if fi >= 8 {
+        break
+      }
+      if fav.url == snap.active_url {
+        next_active_fav_id = fav.id
+        next_active_fav_url = snap.active_url
+        break
+      }
+      fi = fi + 1
+    }
+  }
+  self.active_favorite_id.set(next_active_fav_id)
+  self.active_favorite_url.set(next_active_fav_url)
   let prev_profile_id = self.active_profile_id.untracked()
   self.active_profile_id.set(snap.active_profile_id)
   if snap.active_profile_id != prev_profile_id {
@@ -2264,7 +2430,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.sidebar_width == 0 || snap.sidebar_width >= 160 {
     self.sidebar_width.set(snap.sidebar_width)
   }
-  let was_open = self.overlay_open.get()
+  let was_open = self.overlay_open.untracked()
   let prev_overlay_seq = self.last_overlay_seq.v
   let mut profile_switched_while_open = false
   self.overlay_open.set(snap.overlay.open)
@@ -2274,17 +2440,17 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
-    self.overlay_query_field.set(if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })
-    self.command_bar_field.set(if snap.overlay.intent == "command" && snap.overlay.ov_scope != "tabs" { snap.overlay.initial_query } else { "" })
-    self.tab_search_field.set(if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
-    self.new_profile_field.set("")
-    self.new_space_field.set("")
-    self.new_folder_field.set("")
+    set_field_if_changed(self.overlay_query_field, if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })
+    set_field_if_changed(self.command_bar_field, if snap.overlay.intent == "command" && snap.overlay.ov_scope != "tabs" { snap.overlay.initial_query } else { "" })
+    set_field_if_changed(self.tab_search_field, if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
+    set_field_if_changed(self.new_profile_field, "")
+    set_field_if_changed(self.new_space_field, "")
+    set_field_if_changed(self.new_folder_field, "")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
-    self.rename_profile_field.set("")
+    set_field_if_changed(self.rename_profile_field, "")
     self.overlay_seq.set(snap.overlay.seq)
     if snap.overlay.intent != "settings" {
       let target_field = self.active_overlay_field()
@@ -2298,34 +2464,34 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     // Active Profile changed while the overlay stayed open: clear ALL previous
     // Profile's unsubmitted drafts so they can NEVER submit into Profile B.
     self.overlay_profile_id.v = snap.active_profile_id
-    self.overlay_query_field.set("")
-    self.command_bar_field.set("")
-    self.tab_search_field.set("")
-    self.new_profile_field.set("")
-    self.new_space_field.set("")
-    self.new_folder_field.set("")
+    set_field_if_changed(self.overlay_query_field, "")
+    set_field_if_changed(self.command_bar_field, "")
+    set_field_if_changed(self.tab_search_field, "")
+    set_field_if_changed(self.new_profile_field, "")
+    set_field_if_changed(self.new_space_field, "")
+    set_field_if_changed(self.new_folder_field, "")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
-    self.rename_profile_field.set("")
+    set_field_if_changed(self.rename_profile_field, "")
     self.overlay_selected_index.set(
-      default_overlay_selected_index(self.overlay_intent.get(), self.overlay_scope.get()),
+      default_overlay_selected_index(self.overlay_intent.untracked(), self.overlay_scope.untracked()),
     )
   } else if !snap.overlay.open {
     self.overlay_profile_id.v = snap.active_profile_id
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
-    self.new_profile_field.set("")
-    self.new_space_field.set("")
+    set_field_if_changed(self.new_profile_field, "")
+    set_field_if_changed(self.new_space_field, "")
     if was_open {
-      self.new_folder_field.set("")
+      set_field_if_changed(self.new_folder_field, "")
     }
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
-    self.rename_profile_field.set("")
+    set_field_if_changed(self.rename_profile_field, "")
   }
   // Sync Chromium AutocompleteController results AFTER overlay_open /
   // overlay_profile_id / overlay_seq reconciliation so fresh opens never drop
@@ -2339,13 +2505,17 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     if self.omnibox_result_seq.untracked() != 0 {
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
-      self.omnibox_matches.set([])
+      if self.omnibox_matches.untracked().length() > 0 {
+        self.omnibox_matches.set([])
+      }
     }
   } else if reopened_or_switched {
     self.omnibox_active.v = false
     self.omnibox_result_seq.set(0)
     self.omnibox_result_query.set("")
-    self.omnibox_matches.set([])
+    if self.omnibox_matches.untracked().length() > 0 {
+      self.omnibox_matches.set([])
+    }
     if snap.omnibox_seq > 0 && self.omnibox_req_seq.v == 0 {
       self.omnibox_result_seq.set(snap.omnibox_seq)
       self.omnibox_result_query.set(snap.omnibox_query)
@@ -2367,18 +2537,14 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   } else if self.omnibox_result_seq.untracked() != 0 {
     self.omnibox_result_seq.set(0)
     self.omnibox_result_query.set("")
-    self.omnibox_matches.set([])
+    if self.omnibox_matches.untracked().length() > 0 {
+      self.omnibox_matches.set([])
+    }
   }
-  self.tab_count.set(snap.tabs.length())
-  set_int_array_if_changed(self.pinned_ids, next_pinned)
-  set_int_array_if_changed(self.unpinned_ids, next_unpinned)
-  set_str_array_if_changed(self.profile_ids, next_profiles)
-  set_str_array_if_changed(self.space_ids, next_spaces)
-  set_str_array_if_changed(self.favorite_ids, next_favs)
-  set_str_array_if_changed(self.folder_ids, next_folders)
   self.archived_total_count.set(snap.archived_total_count)
-  set_str_array_if_changed(self.archived_ids, next_archived)
-  self.sync_visible_archived(next_archived, self.archive_page.get())
+  if !archived_same || archive_page_reset {
+    self.sync_visible_archived(cur_archived, self.archive_page.untracked())
+  }
 
   if snap.top_inset > 0 {
     self.top_inset.set(snap.top_inset)
@@ -2430,20 +2596,25 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       self.url_field.set_selection(0, 0)
     }
   }
-  // Evict closed tabs' drafts for the active Profile in O(live + drafts).
-  let prefix = "\{snap.active_profile_id}:"
-  let alive_draft_keys : Map[String, Bool] = Map::new()
-  for t in snap.tabs {
-    alive_draft_keys["\{prefix}\{t.id}"] = true
-  }
-  let stale_drafts : Array[String] = []
-  for dk in self.drafts_by_target.keys() {
-    if dk != next_target && dk.starts_with(prefix) && !alive_draft_keys.contains(dk) {
-      stale_drafts.push(dk)
+  // Evict closed tabs' drafts for the active Profile in O(drafts) using tabs_by_id.
+  if self.drafts_by_target.length() > 0 {
+    let prefix = "\{snap.active_profile_id}:"
+    let plen = prefix.length()
+    let stale_drafts : Array[String] = []
+    for dk in self.drafts_by_target.keys() {
+      if dk != next_target && dk.starts_with(prefix) {
+        let alive = match parse_tab_id_str(dk.slice(plen, dk.length())) {
+          Some(tid) => self.tabs_by_id.v.contains(tid)
+          None => false
+        }
+        if !alive {
+          stale_drafts.push(dk)
+        }
+      }
     }
-  }
-  for dk in stale_drafts {
-    self.drafts_by_target.remove(dk)
+    for dk in stale_drafts {
+      self.drafts_by_target.remove(dk)
+    }
   }
 }
 
