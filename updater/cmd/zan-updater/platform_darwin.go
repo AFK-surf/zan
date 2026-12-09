@@ -3,6 +3,8 @@
 package main
 
 import (
+	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/AFK-surf/zan/updater/internal/platform"
@@ -37,4 +39,20 @@ func cleanupOldInstallArtifacts(_ state.Paths, installRoot string) {
 	if installRoot != "" {
 		platform.CleanupOldBackups(installRoot)
 	}
+}
+
+func launchRelaunchTarget(target, userDataDir string) error {
+	if strings.HasSuffix(target, ".app") {
+		args := []string{"-n", target}
+		if userDataDir != "" {
+			args = append(args, "--args", "--user-data-dir="+userDataDir)
+		}
+		// /usr/bin/open submits the launch request to LaunchServices and exits
+		// promptly; waiting for its exit code surfaces invalid/unopenable bundles.
+		return exec.Command("/usr/bin/open", args...).Run()
+	}
+	if userDataDir != "" {
+		return exec.Command(target, "--user-data-dir="+userDataDir).Start()
+	}
+	return exec.Command(target).Start()
 }

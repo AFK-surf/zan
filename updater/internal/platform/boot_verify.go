@@ -191,6 +191,44 @@ func VerifyBoot(p state.Paths, shellVersion string, browserPID int, holdDuration
 	}
 
 	if alive {
+		var prevStatus state.UpdateStatus
+		_ = state.ReadJSON(p.StatusFile, &prevStatus)
+		nextStatus := state.UpdateStatus{
+			State:          "up_to_date",
+			CheckedAt:      time.Now().UTC().Format(time.RFC3339),
+			CurrentVersion: active.Version,
+			BundleVersion:  prevStatus.BundleVersion,
+			Layer:          "shell",
+			Message:        fmt.Sprintf("Updated to Zan %s.", active.Version),
+		}
+		var pending state.PendingAppUpdate
+		if err := state.ReadJSON(p.PendingFile, &pending); err == nil && pending.Version != "" {
+			if cmp, cerr := manifest.CompareSemver(pending.Version, active.Version); cerr == nil && cmp > 0 {
+				// Preserve higher-version staged Layer B pending update in status.json
+				// while updating CurrentVersion to the newly verified shell version.
+				nextStatus = prevStatus
+				nextStatus.State = "staged_app"
+				nextStatus.CurrentVersion = active.Version
+				nextStatus.AvailableVersion = pending.Version
+				if pending.Method != "" {
+					nextStatus.Layer = pending.Method
+				}
+				if pending.DownloadedBytes > 0 {
+					nextStatus.DownloadedBytes = pending.DownloadedBytes
+				}
+				if pending.FullArchiveBytes > 0 {
+					nextStatus.FullArchiveBytes = pending.FullArchiveBytes
+				}
+				if nextStatus.CheckedAt == "" {
+					nextStatus.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+				}
+			}
+		}
+		// Persist canonical + mirrored status BEFORE clearing pendingVerify so a
+		// transient status write failure leaves verification retryable.
+		if err := state.WriteStatus(p, nextStatus); err != nil {
+			return err
+		}
 		active.PendingVerify = false
 		active.BootFailures = 0
 		return state.WriteJSONAtomic(p.ShellActiveFile, active)

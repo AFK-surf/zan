@@ -195,6 +195,34 @@ func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, callerPID 
 	}
 	defer lock.Unlock()
 
+	// If a prior invocation already completed the atomic bundle swap and only
+	// failed to persist status.json (or even pending.Swapped because updates/
+	// was temporarily read-only), detect either the Swapped flag OR the
+	// cryptographic proof (staged path gone + InstallPath tree hash == pending
+	// TreeSHA256) and finish writing status + cleanup without re-swapping.
+	alreadySwapped := pending.Swapped
+	if !alreadySwapped && pending.StagedPath != "" && pending.TreeSHA256 != "" {
+		if _, statErr := os.Stat(pending.StagedPath); errors.Is(statErr, os.ErrNotExist) {
+			if installedHash, hashErr := tree.HashDir(pending.InstallPath); hashErr == nil &&
+				strings.EqualFold(installedHash, pending.TreeSHA256) {
+				alreadySwapped = true
+			}
+		}
+	}
+	if alreadySwapped {
+		_ = os.Remove(p.ShellActiveFile)
+		if err := state.WriteStatus(p, state.UpdateStatus{
+			State:          "up_to_date",
+			CurrentVersion: pending.Version,
+			BundleVersion:  pending.Version,
+			Message:        fmt.Sprintf("Updated to Zan %s.", pending.Version),
+		}); err != nil {
+			return fmt.Errorf("write updated status: %w", err)
+		}
+		_ = os.Remove(p.PendingFile)
+		return nil
+	}
+
 	if err := CheckInstallWritable(pending.InstallPath); err != nil {
 		return err
 	}
@@ -277,27 +305,83 @@ func ApplyStagedMacApp(p state.Paths, pending state.PendingAppUpdate, callerPID 
 	_ = os.RemoveAll(backupPath)
 	_ = os.Rename(swapCandidate, backupPath)
 	_ = os.RemoveAll(pending.StagedPath)
-	_ = os.Remove(p.PendingFile)
+	// Mark pending as swapped BEFORE writing status.json so that if status.json
+	// fails transiently, a retry (`zan-updater apply`) finishes status + cleanup
+	// without attempting to swap the already-upgraded bundle again.
+	pending.Swapped = true
+	_ = state.WriteJSONAtomic(p.PendingFile, pending)
 	// Clear obsolete Layer A overlay since bundle was upgraded.
 	_ = os.Remove(p.ShellActiveFile)
+	if err := state.WriteStatus(p, state.UpdateStatus{
+		State:          "up_to_date",
+		CurrentVersion: pending.Version,
+		BundleVersion:  pending.Version,
+		Message:        fmt.Sprintf("Updated to Zan %s.", pending.Version),
+	}); err != nil {
+		return fmt.Errorf("write updated status: %w", err)
+	}
+	_ = os.Remove(p.PendingFile)
 	return nil
+}
+
+func relaunchHolderPID(p state.Paths) (int, bool) {
+	if p.RelaunchLockFile == "" {
+		return 0, false
+	}
+	// Primary cross-process path: lock-free kernel F_GETLK query (NEVER acquires
+	// any lock, so even a paused/SIGSTOP'd watcher can NEVER contend with a
+	// concurrent `zan-updater relaunch` TryLock call!).
+	if pid, held := state.QueryLockHolderPID(p.RelaunchLockFile); held {
+		return pid, true
+	}
+	return 0, false
 }
 
 // WaitForBundleIdleAndApply implements Sparkle-style exit-time installation (P1-8):
 // waits until watchPID and all processes inside pending.InstallPath exit, then swaps atomically.
+// While the browser is still alive (e.g. user cancels quit at a beforeunload prompt),
+// this watcher stays alive even if `zan-updater relaunch` temporarily holds `relaunch.lock`.
+// Once the browser has exited and `relaunch.lock` is still held, the watcher yields
+// immediately so `zan-updater relaunch` can complete the swap without ErrBundleBusy.
 func WaitForBundleIdleAndApply(p state.Paths, pending state.PendingAppUpdate, watchPID int, maxWait time.Duration, requireTeamID bool) error {
 	deadline := time.Now().Add(maxWait)
-	exclude := map[int]bool{os.Getpid(): true}
 	for time.Now().Before(deadline) {
+		if _, err := os.Stat(p.PendingFile); errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		if watchPID > 0 && isPIDAlive(watchPID) {
-			time.Sleep(1 * time.Second)
+			time.Sleep(250 * time.Millisecond)
 			continue
 		}
+		relaunchPID, claimed := relaunchHolderPID(p)
+		if claimed {
+			if watchPID > 0 {
+				// Watched browser has exited and relaunch owns the swap; exit now so
+				// our own binary inside Zan.app does not block relaunch with ErrBundleBusy.
+				return nil
+			}
+			// Without a watchPID, only yield once no other browser processes remain
+			// inside the bundle (excluding ourselves and the active relaunch helper).
+			exclude := map[int]bool{os.Getpid(): true}
+			if relaunchPID > 0 {
+				exclude[relaunchPID] = true
+			}
+			busy, _, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
+			if err == nil && !busy {
+				return nil
+			}
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		exclude := map[int]bool{os.Getpid(): true}
 		busy, _, err := HasProcessesInsideBundle(pending.InstallPath, exclude)
 		if err == nil && !busy {
+			if _, stillClaimed := relaunchHolderPID(p); stillClaimed {
+				return nil
+			}
 			return ApplyStagedMacApp(p, pending, 0, requireTeamID)
 		}
-		time.Sleep(1 * time.Second)
+		time.Sleep(250 * time.Millisecond)
 	}
 	return ErrBundleBusy
 }
