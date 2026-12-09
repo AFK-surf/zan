@@ -33,7 +33,7 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   }
   NSView* box = (__bridge NSView*)native_view;
   NSView* target = box.subviews.lastObject ?: box;
-  if (target.window) {
+  if (target.window && target.window.firstResponder != target) {
     [target.window makeFirstResponder:target];
   }
 }

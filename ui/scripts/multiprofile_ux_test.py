@@ -1279,9 +1279,419 @@ int main() {
         subprocess.run([str(exe)], check=True)
 
 
+def run_overlay_focus_subclass_probe(cxx: str) -> None:
+    """Extract and execute the REAL ZanOverlayWidget focus & Win32 subclass code."""
+    hdr = (ZAN_DIR / "zan_overlay_widget.h").read_text(encoding="utf-8")
+    src = (ZAN_DIR / "zan_overlay_widget.cc").read_text(encoding="utf-8")
+
+    # Guard against [chromium-rawptr] regressions in zan_overlay_widget.h.
+    assert "void* parent_focus_subclass_hwnd_" not in hdr, (
+        "zan_overlay_widget.h must not store raw pointer fields"
+    )
+    # Guard production lifecycle wiring: EnsureWidget installs, DestroyWidget &
+    # OnWidgetDestroying uninstall.
+    ensure_body = take(src, "void ZanOverlayWidget::EnsureWidget() {", "void ZanOverlayWidget::DestroyWidget() {")
+    assert "invar_attached_ = true;" in ensure_body
+    assert "InstallParentFocusSubclass();" in ensure_body
+    assert ensure_body.index("invar_attached_ = true;") < ensure_body.index("InstallParentFocusSubclass();")
+    assert "ZanOverlayNativeViewHost" in ensure_body
+    assert "OnInvarHostFocused" in ensure_body
+    destroy_body = take(src, "void ZanOverlayWidget::DestroyWidget() {", "void ZanOverlayWidget::SyncBounds() {")
+    assert "UninstallParentFocusSubclass();" in destroy_body
+    destroying_body = take(src, "void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {", "}  // namespace zan")
+    assert "UninstallParentFocusSubclass();" in destroying_body
+    show_body = take(src, "bool ZanOverlayWidget::Show(base::DictValue request) {", "bool ZanOverlayWidget::ShowFromHost(")
+    assert "FocusInvarSurface(/*request_view_focus=*/true);" in show_body
+
+    # Extract the real production ZanOverlayNativeViewHost, Win32 subclass, and
+    # focus-guard methods verbatim so breaking OnFocus() or subclass wiring fails.
+    host_cls_block = take(
+        src,
+        "class ZanOverlayNativeViewHost : public views::NativeViewHost {",
+        "BEGIN_METADATA(ZanOverlayNativeViewHost)",
+    )
+    prod_block = take(
+        src,
+        "#if BUILDFLAG(IS_WIN)\nnamespace {\n\nconstexpr UINT_PTR kZanOverlayParentFocusSubclassId",
+        "void ZanOverlayWidget::HideIfFocusMovedToBrowser() {",
+    )
+    act_block = take(
+        src,
+        "void ZanOverlayWidget::OnWidgetActivationChanged(",
+        "void ZanOverlayWidget::OnWidgetDestroying(",
+    )
+    probe_src = (
+        r"""#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+
+#define BUILDFLAG(x) 1
+#define CALLBACK
+#define FROM_HERE 0
+#define METADATA_HEADER(cls, base_cls)
+
+using HWND = void*;
+using UINT = unsigned int;
+using LRESULT = long;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+using DWORD_PTR = uintptr_t;
+using UINT_PTR = uintptr_t;
+
+constexpr UINT WM_SETFOCUS = 0x0007u;
+constexpr UINT WM_NCDESTROY = 0x0082u;
+
+namespace base {
+struct RepeatingClosure {
+  std::function<void()> fn;
+  RepeatingClosure() = default;
+  template <typename F>
+  RepeatingClosure(F f) : fn(std::move(f)) {}
+  explicit operator bool() const { return static_cast<bool>(fn); }
+  void Run() const { if (fn) fn(); }
+};
+template <typename T>
+class WeakPtr {
+ public:
+  WeakPtr() = default;
+  WeakPtr(std::shared_ptr<bool> alive, T* ptr) : alive_(std::move(alive)), ptr_(ptr) {}
+  explicit operator bool() const { return alive_ && *alive_ && ptr_ != nullptr; }
+  T* operator->() const { return ptr_; }
+ private:
+  std::shared_ptr<bool> alive_;
+  T* ptr_ = nullptr;
+};
+template <typename T>
+class WeakPtrFactory {
+ public:
+  explicit WeakPtrFactory(T* owner)
+      : alive_(std::make_shared<bool>(true)), owner_(owner) {}
+  ~WeakPtrFactory() { *alive_ = false; }
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>(alive_, owner_); }
+ private:
+  std::shared_ptr<bool> alive_;
+  T* owner_;
+};
+template <typename T>
+class NoDestructor {
+ public:
+  T& operator*() { return value_; }
+  T* operator->() { return &value_; }
+ private:
+  T value_{};
+};
+struct TimeDelta { int ms = 0; };
+constexpr TimeDelta Milliseconds(int ms) { return TimeDelta{ms}; }
+static int g_delayed_hide_posts = 0;
+struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() {
+    static SequencedTaskRunner r;
+    return &r;
+  }
+  template <typename Cb>
+  void PostDelayedTask(int, Cb, TimeDelta) { ++g_delayed_hide_posts; }
+};
+template <typename Method, typename Ptr>
+int BindOnce(Method, Ptr) { return 0; }
+}  // namespace base
+
+namespace views {
+struct Widget {
+  bool visible = true;
+  bool active = true;
+  bool IsVisible() const { return visible; }
+  bool IsActive() const { return active; }
+};
+struct NativeViewHost {
+  enum class FocusBehavior { NEVER, ALWAYS };
+  bool focused = false;
+  int request_focus_calls = 0;
+  FocusBehavior focus_behavior = FocusBehavior::NEVER;
+  std::function<void()> focus_manager_listener;
+  virtual ~NativeViewHost() = default;
+  void SetFocusBehavior(FocusBehavior fb) { focus_behavior = fb; }
+  bool HasFocus() const { return focused; }
+  virtual void OnFocus() {}
+  void RequestFocus() {
+    ++request_focus_calls;
+    focused = true;
+    OnFocus();
+    if (focus_manager_listener) focus_manager_listener();
+  }
+};
+HWND HWNDForWidget(Widget* w) { return static_cast<HWND>(w); }
+}  // namespace views
+
+static void* g_fake_child_nv = reinterpret_cast<void*>(0xC0FFEEu);
+static HWND g_os_focus = nullptr;
+static int g_focus_native_calls = 0;
+static void* g_last_focused_nv = nullptr;
+static bool g_window_valid = true;
+
+using SUBCLASSPROC = LRESULT (*)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+struct SubclassSlot {
+  HWND hwnd = nullptr;
+  SUBCLASSPROC proc = nullptr;
+  UINT_PTR id = 0;
+  DWORD_PTR ref = 0;
+};
+static SubclassSlot g_subclass{};
+static int g_set_subclass_calls = 0;
+static int g_remove_subclass_calls = 0;
+
+bool SetWindowSubclass(HWND h, SUBCLASSPROC p, UINT_PTR id, DWORD_PTR ref) {
+  ++g_set_subclass_calls;
+  g_subclass = {h, p, id, ref};
+  return true;
+}
+bool RemoveWindowSubclass(HWND h, SUBCLASSPROC p, UINT_PTR id) {
+  ++g_remove_subclass_calls;
+  if (g_subclass.hwnd != h || g_subclass.proc != p || g_subclass.id != id) {
+    return false;
+  }
+  g_subclass = {};
+  return true;
+}
+bool IsWindow(HWND h) { return h != nullptr && g_window_valid; }
+HWND GetFocus() { return g_os_focus; }
+LRESULT DefSubclassProc(HWND, UINT, WPARAM, LPARAM) { return 0; }
+
+void DispatchWinMsg(HWND h, UINT msg) {
+  if (g_subclass.hwnd == h && g_subclass.proc) {
+    g_subclass.proc(h, msg, 0, 0, g_subclass.id, g_subclass.ref);
+  }
+}
+
+namespace zan {
+
+constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
+
+struct ZanInvarLoader {
+  bool loaded = true;
+  static ZanInvarLoader* Get() {
+    static ZanInvarLoader l;
+    return &l;
+  }
+  bool is_loaded() const { return loaded; }
+  static void* NativeViewFn(int32_t id) { return id > 0 ? g_fake_child_nv : nullptr; }
+  auto native_view() const { return &NativeViewFn; }
+};
+
+void FocusInvarNativeViewPlatform(views::NativeViewHost*, void* nv) {
+  ++g_focus_native_calls;
+  g_last_focused_nv = nv;
+  g_os_focus = nv;
+}
+
+"""
+        + host_cls_block
+        + r"""
+class ZanOverlayWidget {
+ public:
+  std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
+  views::Widget* browser_widget_ = nullptr;
+  views::NativeViewHost* invar_host_ = nullptr;
+  int32_t invar_surface_id_ = 1;
+  bool invar_attached_ = true;
+  bool focusing_invar_surface_ = false;
+  base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
+
+  bool IsShowing() const { return widget_ && widget_->IsVisible(); }
+  void HideIfFocusMovedToBrowser() {}
+  void InstallParentFocusSubclass();
+  void UninstallParentFocusSubclass();
+  void HandleParentNativeSetFocus();
+  void FocusInvarSurface(bool request_view_focus);
+  void OnInvarHostFocused();
+  void OnWidgetActivationChanged(views::Widget* widget, bool active);
+};
+"""
+        + prod_block
+        + "\n"
+        + act_block
+        + r"""
+}  // namespace zan
+
+static int g_checks = 0;
+static void Check(bool cond, const char* msg) {
+  if (!cond) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    std::exit(1);
+  }
+  ++g_checks;
+}
+
+int main() {
+  using namespace zan;
+  views::Widget browser_w;
+  ZanOverlayWidget ov;
+  ZanOverlayNativeViewHost host(base::RepeatingClosure([&]() { ov.OnInvarHostFocused(); }));
+  ov.browser_widget_ = &browser_w;
+  ov.invar_host_ = &host;
+
+  // 1. Show / FocusInvarSurface(true) with REAL ZanOverlayNativeViewHost::OnFocus()
+  //    must guard re-entrancy and focus native child once.
+  ov.FocusInvarSurface(true);
+  Check(host.focus_behavior == views::NativeViewHost::FocusBehavior::ALWAYS &&
+            host.request_focus_calls == 1 && g_focus_native_calls == 1 &&
+            g_last_focused_nv == g_fake_child_nv,
+        "FocusInvarSurface(true) guards real OnFocus recursion and focuses native child once");
+
+  // 2. Direct REAL Views OnFocus() override forwards to native child without RequestFocus loop.
+  host.OnFocus();
+  Check(host.request_focus_calls == 1 && g_focus_native_calls == 2,
+        "Real ZanOverlayNativeViewHost::OnFocus forwards without RequestFocus loop");
+
+  // 3. Activation restores native child focus with 0 delayed hide posts.
+  host.focused = false;
+  ov.OnWidgetActivationChanged(ov.widget_.get(), true);
+  Check(host.request_focus_calls == 2 && g_focus_native_calls == 3 &&
+            base::g_delayed_hide_posts == 0,
+        "OnWidgetActivationChanged(overlay, true) refocuses child");
+
+  // 4. Deactivation schedules hide without touching native focus.
+  ov.OnWidgetActivationChanged(ov.widget_.get(), false);
+  Check(g_focus_native_calls == 3 && base::g_delayed_hide_posts == 1,
+        "OnWidgetActivationChanged(overlay, false) schedules hide only");
+
+  // 5. Real Win32 subclass install -> WM_SETFOCUS while active & Views still focused.
+  ov.InstallParentFocusSubclass();
+  HWND parent_hwnd = views::HWNDForWidget(ov.widget_.get());
+  Check(g_set_subclass_calls == 1 && g_subclass.hwnd == parent_hwnd &&
+            g_subclass.proc != nullptr,
+        "InstallParentFocusSubclass registers proc on overlay parent HWND");
+
+  ov.widget_->visible = true;
+  ov.widget_->active = true;
+  host.focused = true;
+  g_os_focus = parent_hwnd;
+  const int req_before = host.request_focus_calls;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  Check(g_focus_native_calls == 4 && g_os_focus == g_fake_child_nv &&
+            host.request_focus_calls == req_before,
+        "WM_SETFOCUS through real subclass proc restores child HWND focus with 0 Views churn");
+
+  // 6. WM_SETFOCUS when focus already left parent_hwnd (GetFocus() != parent_hwnd) is ignored.
+  g_os_focus = g_fake_child_nv;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  Check(g_focus_native_calls == 4,
+        "WM_SETFOCUS ignored when child already owns OS focus");
+
+  // 7. Inactive or hidden overlay ignores WM_SETFOCUS through real subclass proc.
+  ov.widget_->active = false;
+  g_os_focus = parent_hwnd;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  ov.widget_->active = true;
+  ov.widget_->visible = false;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  Check(g_focus_native_calls == 4 && g_os_focus == parent_hwnd,
+        "Inactive or hidden overlay never steals focus on WM_SETFOCUS");
+
+  // 8. Unloaded loader / detached / invalid surface never refocuses Views or native child.
+  ov.widget_->visible = true;
+  ov.widget_->active = true;
+  ZanInvarLoader::Get()->loaded = false;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  ov.FocusInvarSurface(true);
+  ZanInvarLoader::Get()->loaded = true;
+  ov.invar_attached_ = false;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  ov.invar_attached_ = true;
+  ov.invar_surface_id_ = -1;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  ov.invar_surface_id_ = 1;
+  Check(g_focus_native_calls == 4 && host.request_focus_calls == req_before,
+        "Unloaded/detached/invalid surface guards block WM_SETFOCUS and FocusInvarSurface");
+
+  // 9. WM_NCDESTROY removes subclass and cleans up registry cleanly.
+  DispatchWinMsg(parent_hwnd, WM_NCDESTROY);
+  Check(g_subclass.proc == nullptr && ParentFocusSubclasses().empty(),
+        "WM_NCDESTROY removes subclass and erases registry");
+  g_os_focus = parent_hwnd;
+  DispatchWinMsg(parent_hwnd, WM_SETFOCUS);
+  Check(g_focus_native_calls == 4, "Removed subclass ignores subsequent WM_SETFOCUS");
+
+  // 10. Re-install and explicit UninstallParentFocusSubclass cleans up cleanly.
+  ov.InstallParentFocusSubclass();
+  Check(g_subclass.proc != nullptr && ParentFocusSubclasses().size() == 1,
+        "Re-install registers subclass cleanly");
+  ov.UninstallParentFocusSubclass();
+  Check(g_subclass.proc == nullptr && ParentFocusSubclasses().empty(),
+        "Explicit UninstallParentFocusSubclass removes subclass and erases registry");
+
+  // 11. Astra R1 P1: synchronous FocusManager listener hiding overlay during RequestFocus()
+  //     must NOT forward native focus after RequestFocus returns, and must reset guard.
+  host.focused = false;
+  ov.widget_->visible = true;
+  ov.widget_->active = true;
+  host.focus_manager_listener = [&]() { ov.widget_->visible = false; };
+  const int before_hide = g_focus_native_calls;
+  ov.FocusInvarSurface(true);
+  host.focus_manager_listener = nullptr;
+  Check(g_focus_native_calls == before_hide && !ov.focusing_invar_surface_,
+        "Synchronous hide during RequestFocus skips native focus and resets guard");
+
+  // 11b. Astra R2 P2: synchronous deactivation during RequestFocus() while still visible
+  //      must NOT steal focus back from browser (pending delayed hide).
+  host.focused = false;
+  ov.widget_->visible = true;
+  ov.widget_->active = true;
+  host.focus_manager_listener = [&]() {
+    ov.widget_->active = false;
+    g_os_focus = &browser_w;
+    ov.OnWidgetActivationChanged(ov.widget_.get(), false);
+  };
+  const int before_deactivate = g_focus_native_calls;
+  ov.OnWidgetActivationChanged(ov.widget_.get(), true);
+  host.focus_manager_listener = nullptr;
+  Check(g_focus_native_calls == before_deactivate && g_os_focus == &browser_w &&
+            !ov.focusing_invar_surface_,
+        "Focus moved to browser during restoration must stay with browser");
+
+  // 12. Astra R1 P1: synchronous owner destruction during RequestFocus() must not UAF
+  //     on guard teardown or post-RequestFocus member access (verified under ASan).
+  {
+    auto owned_ov = std::make_unique<ZanOverlayWidget>();
+    ZanOverlayNativeViewHost owned_host(base::RepeatingClosure([&]() {
+      if (owned_ov) owned_ov->OnInvarHostFocused();
+    }));
+    owned_ov->browser_widget_ = &browser_w;
+    owned_ov->invar_host_ = &owned_host;
+    owned_host.focus_manager_listener = [&]() { owned_ov.reset(); };
+    const int before_destroy = g_focus_native_calls;
+    owned_ov->FocusInvarSurface(true);
+    Check(!owned_ov && g_focus_native_calls == before_destroy,
+          "Synchronous destroy during RequestFocus exits cleanly with zero UAF");
+  }
+
+  std::printf("OVERLAY_FOCUS_SUBCLASS_PROBE_PASS checks=%d\n", g_checks);
+  return 0;
+}
+"""
+    )
+    with TemporaryDirectory(prefix="zan_overlay_focus_subclass_") as td:
+        src_path = Path(td) / "overlay_focus_subclass_probe.cc"
+        exe_path = Path(td) / (
+            "overlay_focus_subclass_probe.exe"
+            if platform.system() == "Windows"
+            else "overlay_focus_subclass_probe"
+        )
+        src_path.write_text(probe_src, encoding="utf-8")
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        if platform.system() in ("Darwin", "Linux"):
+            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        cmd += [str(src_path), "-o", str(exe_path)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe_path)], check=True)
+
+
 def main() -> int:
     verify_mac_menu_contracts()
     cxx = os.environ.get("CXX", "clang++")
+    run_overlay_focus_subclass_probe(cxx)
     if platform.system() == "Darwin":
         run_mac_settings_menu_probe(cxx)
     with TemporaryDirectory(prefix="zan_multiprofile_ux_") as td:
