@@ -131,7 +131,9 @@ pub fn shell_space_dark(model : ShellModel, base : () -> Bool) -> Bool {
 ///| `model` whose `dark` follows the active Space's appearance (auto: the app's).
 pub fn shell_model_with_space_mode(model : ShellModel) -> ShellModel {
   let base = model.dark
-  ShellModel::{ ..model, dark: fn() -> Bool { shell_space_dark(model, base) } }
+  let dark_c = signals::computed(fn(_prev) -> Bool { shell_space_dark(model, base) })
+  dark_c.set_broadcast(true)
+  ShellModel::{ ..model, dark: fn() -> Bool { dark_c.get() } }
 }
 
 // ============================================================================
@@ -233,13 +235,19 @@ pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : ()
   let from : signals::Ref[Array[Int64]] = signals::ref_new(start)
   let to : signals::Ref[Array[Int64]] = signals::ref_new(start)
   let way = motion::NodeWay::new(1.0)
+  let last_dark : signals::Ref[Bool] = signals::ref_new(signals::untracked(model.dark))
   let last_draft : signals::Ref[Option[proto::SpaceTheme]] = signals::ref_new(signals::untracked(fn() { space_theme_draft.get() }))
   root.reacts(fn() { st_stops_key(shell_space_frame_stops(model)) }, fn(_k : String) -> Unit {
     let now = signals::untracked(fn() { shell_space_frame_stops(model) })
+    let cur_dark = signals::untracked(model.dark)
+    let dark_flipped = cur_dark != last_dark.v
+    last_dark.v = cur_dark
     let d = signals::untracked(fn() { space_theme_draft.get() })
     let draft_moved = !st_draft_same(d, last_draft.v) && (d.is_none() || last_draft.v.is_none())
     last_draft.v = d
-    if !built() || signals::untracked(shell_space_theme_editing) {
+    // Snap immediately when crossing Light <-> Dark so foreground inks and frame ground never mismatch mid-fade;
+    // keep smooth MO_KEY_MS interpolation for same-appearance Space switches.
+    if !built() || dark_flipped || signals::untracked(shell_space_theme_editing) {
       from.v = now
       to.v = now
       way.put(1.0)
@@ -257,7 +265,11 @@ pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : ()
   }, at_start=false)
   fn() -> Array[Int64] {
     let p = way.shown(root)
-    if p >= 1.0 { shell_space_frame_stops(model) } else { st_mix_stops(from.v, to.v, p) }
+    if p >= 1.0 || model.dark() != last_dark.v {
+      shell_space_frame_stops(model)
+    } else {
+      st_mix_stops(from.v, to.v, p)
+    }
   }
 }
 

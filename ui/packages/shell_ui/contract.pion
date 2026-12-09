@@ -765,6 +765,11 @@ pub struct ShellModel {
   pub favorites : () -> Array[ShellFavoriteItem]
   pub folders : () -> Array[ShellFolderItem]
   pub tabs : () -> Array[ShellTabItem]
+  pub active_tab_id : () -> String
+  pub pinned_tabs : () -> Array[ShellTabItem]
+  pub folder_tabs : (String) -> Array[ShellTabItem]
+  pub today_tab_ids : () -> Array[String]
+  pub tab_by_id : (String) -> Option[ShellTabItem]
   pub spaces : () -> Array[ShellSpaceItem]
   pub active_space_id : () -> String
   pub favicon_scope : () -> String

@@ -46,21 +46,30 @@ fn zan_monogram(title : String, url : String) -> String {
   }
 }
 
+let zan_space_presets_cache : signals::Ref[Array[proto::SpaceThemePreset]] = signals::ref_new([])
+let zan_space_preset_order : Array[Int] = [0, 7, 6, 1, 4, 2, 3, 8, 5, 9, 10]
+
 pub fn zan_space_preset_at(idx : Int) -> (Int64, proto::SpaceTheme) {
-  let presets = proto::space_theme_presets()
+  if zan_space_presets_cache.v.length() == 0 {
+    zan_space_presets_cache.v = proto::space_theme_presets()
+  }
+  let presets = zan_space_presets_cache.v
   if presets.length() == 0 {
     return (0x007AFFFFL, proto::space_theme_unset())
   }
   // Pick Paper for Space 0, then Sky, Mint, Blossom, Tangerine, Plum, Coral, Dusk...
-  let order : Array[Int] = [0, 7, 6, 1, 4, 2, 3, 8, 5, 9, 10]
-  let pick_idx = order[idx % order.length()] % presets.length()
+  let pick_idx = zan_space_preset_order[idx % zan_space_preset_order.length()] % presets.length()
   let pr = presets[pick_idx]
-  let accent = if pr.theme.points.length() > 0 {
-    pr.theme.points[0].rgba
+  let points : Array[proto::SpaceThemePoint] = []
+  for pt in pr.theme.points {
+    points.push(pt)
+  }
+  let accent = if points.length() > 0 {
+    points[0].rgba
   } else {
     0x007AFFFFL
   }
-  (accent, pr.theme)
+  (accent, proto::SpaceTheme::{ points, mode: pr.theme.mode, grain: pr.theme.grain, intensity: pr.theme.intensity })
 }
 
 pub fn zan_active_profile_display_name(store : SidebarStore) -> String {
@@ -106,7 +115,7 @@ pub fn zan_store_to_shell_model(
   }
   let active_title_fn = fn() -> String {
     let tid = store.active_tab_id.get()
-    if tid >= 0 {
+    if tid >= 0 && store.live_tab_ids.has(tid) {
       let t = store.tab_signal(tid).get()
       if t.id == tid {
         return tab_display_title(t)
@@ -116,7 +125,7 @@ pub fn zan_store_to_shell_model(
   }
   let active_loading_fn = fn() -> Bool {
     let tid = store.active_tab_id.get()
-    if tid >= 0 {
+    if tid >= 0 && store.live_tab_ids.has(tid) {
       let t = store.tab_signal(tid).get()
       if t.id == tid {
         return t.loading
@@ -194,6 +203,111 @@ pub fn zan_store_to_shell_model(
       })
     }
     out
+  }
+  let active_tab_id_fn = fn() -> String {
+    let tid = store.active_tab_id.get()
+    if tid >= 0 { tid.to_string() } else { "" }
+  }
+  let pinned_tabs_fn = fn() -> Array[shell_ui::ShellTabItem] {
+    let eff_space = eff_space_fn()
+    let out : Array[shell_ui::ShellTabItem] = []
+    for tid in store.pinned_ids.get() {
+      let t = store.tab_signal(tid).get()
+      out.push(shell_ui::ShellTabItem::{
+        id: t.id.to_string(),
+        title: tab_display_title(t),
+        url: t.url,
+        folder_id: "",
+        space_id: eff_space,
+        pinned: true,
+        favorite: false,
+        active: false,
+        playing_audio: t.audible,
+        muted: t.muted,
+        loading: t.loading,
+        unloaded: false,
+      })
+    }
+    out
+  }
+  let folder_tabs_fn = fn(fid : String) -> Array[shell_ui::ShellTabItem] {
+    let eff_space = eff_space_fn()
+    let fl = store.folder_signal(fid).get()
+    let out : Array[shell_ui::ShellTabItem] = []
+    let open_urls : Map[String, Bool] = Map::new()
+    for tid in store.folder_tabs_signal(fid).get() {
+      let t = store.tab_signal(tid).get()
+      open_urls[t.url] = true
+      out.push(shell_ui::ShellTabItem::{
+        id: t.id.to_string(),
+        title: tab_display_title(t),
+        url: t.url,
+        folder_id: fid,
+        space_id: eff_space,
+        pinned: true,
+        favorite: false,
+        active: false,
+        playing_audio: t.audible,
+        muted: t.muted,
+        loading: t.loading,
+        unloaded: false,
+      })
+    }
+    for ci in fl.items {
+      if !open_urls.contains(ci.url) {
+        out.push(shell_ui::ShellTabItem::{
+          id: "fitem:\{fid}:\{ci.id}",
+          title: if ci.title != "" { ci.title } else { ci.url },
+          url: ci.url,
+          folder_id: fid,
+          space_id: eff_space,
+          pinned: true,
+          favorite: false,
+          active: false,
+          playing_audio: false,
+          muted: false,
+          loading: false,
+          unloaded: true,
+        })
+      }
+    }
+    out
+  }
+  let today_tab_ids_fn = fn() -> Array[String] {
+    let tids = store.unpinned_ids.get()
+    let out : Array[String] = []
+    for tid in tids {
+      out.push(tid.to_string())
+    }
+    out
+  }
+  let tab_by_id_fn = fn(id_str : String) -> Option[shell_ui::ShellTabItem] {
+    match zan_parse_int_opt(id_str) {
+      Some(tid) => {
+        if !store.live_tab_ids.has(tid) {
+          return None
+        }
+        let t = store.tab_signal(tid).get()
+        if t.id != tid {
+          return None
+        }
+        Some(shell_ui::ShellTabItem::{
+          id: id_str,
+          title: tab_display_title(t),
+          url: t.url,
+          folder_id: t.folder_id,
+          space_id: t.space_id,
+          pinned: t.pinned,
+          favorite: false,
+          active: false,
+          playing_audio: t.audible,
+          muted: t.muted,
+          loading: t.loading,
+          unloaded: false,
+        })
+      }
+      None => None
+    }
   }
   let tabs_fn = fn() -> Array[shell_ui::ShellTabItem] {
     let eff_space = eff_space_fn()
@@ -278,6 +392,8 @@ pub fn zan_store_to_shell_model(
     }
     out
   }
+  let dark_c = signals::computed(fn(_prev) -> Bool { lg::is_dark() })
+  dark_c.set_broadcast(true)
   shell_ui::ShellModel::{
     url: active_url_fn,
     title: active_title_fn,
@@ -291,7 +407,7 @@ pub fn zan_store_to_shell_model(
     can_forward: fn() { store.can_go_forward.get() },
     omnibox_security: fn() { shell_ui::classify_omnibox_security(active_url_fn(), omnibox_editing()) },
     omnibox_editing,
-    dark: fn() { lg::is_dark() },
+    dark: fn() { dark_c.get() },
     dock: fn() {
       let d = shell_ui::DockState::default()
       let sw = store.sidebar_width.get()
@@ -312,6 +428,11 @@ pub fn zan_store_to_shell_model(
     favorites: favorites_fn,
     folders: folders_fn,
     tabs: tabs_fn,
+    active_tab_id: active_tab_id_fn,
+    pinned_tabs: pinned_tabs_fn,
+    folder_tabs: folder_tabs_fn,
+    today_tab_ids: today_tab_ids_fn,
+    tab_by_id: tab_by_id_fn,
     spaces: spaces_fn,
     active_space_id: eff_space_fn,
     favicon_scope: fn() { store.favicon_scope.get() },
