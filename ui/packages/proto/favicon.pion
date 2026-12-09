@@ -3,24 +3,39 @@
 pub let FAVICON_MISS_HASH : String = "-"
 
 fn fav_lower(s : String) -> String {
-  let b = s.to_bytes()
-  let n = b.length()
-  let out = Bytes::new(n)
+  let n = s.length()
+  let mut has_upper = false
   let mut i = 0
   while i < n {
-    let c = b[i].to_int() & 0xFF
-    out[i] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[i] }
+    let c = s.code_unit_at(i).to_int()
+    if c >= 65 && c <= 90 {
+      has_upper = true
+      break
+    }
     i = i + 1
+  }
+  if !has_upper {
+    return s
+  }
+  let b = s.to_bytes()
+  let bn = b.length()
+  let out = Bytes::new(bn)
+  let mut k = 0
+  while k < bn {
+    let c = b[k].to_int() & 0xFF
+    out[k] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[k] }
+    k = k + 1
   }
   out.to_string()
 }
 
-fn fav_find(s : String, pat : String) -> Int {
+fn fav_find_scheme_sep(s : String) -> Int {
   let n = s.length()
-  let m = pat.length()
   let mut i = 0
-  while i + m <= n {
-    if s.slice(i, i + m) == pat {
+  while i + 3 <= n {
+    if s.code_unit_at(i).to_int() == 0x3A &&
+       s.code_unit_at(i + 1).to_int() == 0x2F &&
+       s.code_unit_at(i + 2).to_int() == 0x2F {
       return i
     }
     i = i + 1
@@ -28,34 +43,48 @@ fn fav_find(s : String, pat : String) -> Int {
   -1
 }
 
-fn fav_rfind(s : String, pat : String) -> Int {
-  let m = pat.length()
-  let mut i = s.length() - m
-  while i >= 0 {
-    if s.slice(i, i + m) == pat {
-      return i
-    }
-    i = i - 1
+fn fav_is_http_scheme(s : String, sch : Int) -> Bool {
+  if sch != 4 && sch != 5 {
+    return false
   }
-  -1
+  let c0 = s.code_unit_at(0).to_int()
+  let c1 = s.code_unit_at(1).to_int()
+  let c2 = s.code_unit_at(2).to_int()
+  let c3 = s.code_unit_at(3).to_int()
+  let ok4 = (c0 == 0x68 || c0 == 0x48) &&
+    (c1 == 0x74 || c1 == 0x54) &&
+    (c2 == 0x74 || c2 == 0x54) &&
+    (c3 == 0x70 || c3 == 0x50)
+  if !ok4 {
+    return false
+  }
+  if sch == 4 {
+    return true
+  }
+  let c4 = s.code_unit_at(4).to_int()
+  c4 == 0x73 || c4 == 0x53
 }
 
 ///| Normalized host key for a site's icon (host lowercased without port, user@, trailing dot, or leading `www.`).
 ///| Only http(s) URLs and bare hostnames (optionally with `:port`) are accepted; internal schemes like
 ///| `chrome://settings/` or `about:blank` return `""` matching `zan::NormalizeFaviconHostKey` 1:1.
 pub fn favicon_host_key(s : String) -> String {
-  let mut h = s.trim()
-  let sch = fav_find(h, "://")
+  let h = s.trim()
+  let hlen = h.length()
+  if hlen == 0 {
+    return ""
+  }
+  let sch = fav_find_scheme_sep(h)
+  let mut start = 0
   if sch >= 0 {
-    let scheme = fav_lower(h.slice(0, sch))
-    if scheme != "http" && scheme != "https" {
+    if !fav_is_http_scheme(h, sch) {
       return ""
     }
-    h = h.slice(sch + 3, h.length())
+    start = sch + 3
   }
-  let mut end = h.length()
-  let mut i = 0
-  while i < h.length() {
+  let mut end = hlen
+  let mut i = start
+  while i < hlen {
     let c = h.code_unit_at(i).to_int()
     if c == 0x2F || c == 0x3F || c == 0x23 {
       end = i
@@ -63,44 +92,70 @@ pub fn favicon_host_key(s : String) -> String {
     }
     i = i + 1
   }
-  h = h.slice(0, end)
-  let at = fav_rfind(h, "@")
-  if at >= 0 {
-    h = h.slice(at + 1, h.length())
+  let mut at = end - 1
+  while at >= start {
+    if h.code_unit_at(at).to_int() == 0x40 {
+      start = at + 1
+      break
+    }
+    at = at - 1
   }
-  if h.starts_with("[") {
-    let close = fav_find(h, "]")
-    if close >= 0 {
-      h = h.slice(0, close + 1)
+  if start < end && h.code_unit_at(start).to_int() == 0x5B {
+    let mut k = start + 1
+    while k < end {
+      if h.code_unit_at(k).to_int() == 0x5D {
+        end = k + 1
+        break
+      }
+      k = k + 1
     }
   } else {
-    let colon = fav_find(h, ":")
+    let mut colon = -1
+    let mut k = start
+    while k < end {
+      if h.code_unit_at(k).to_int() == 0x3A {
+        colon = k
+        break
+      }
+      k = k + 1
+    }
     if colon >= 0 {
       if sch < 0 {
-        let port = h.slice(colon + 1, h.length())
-        if port.length() == 0 {
+        if colon + 1 >= end {
           return ""
         }
-        let mut p = 0
-        while p < port.length() {
-          let pc = port.code_unit_at(p).to_int()
+        let mut p = colon + 1
+        while p < end {
+          let pc = h.code_unit_at(p).to_int()
           if pc < 0x30 || pc > 0x39 {
             return ""
           }
           p = p + 1
         }
       }
-      h = h.slice(0, colon)
+      end = colon
     }
   }
-  while h.ends_with(".") {
-    h = h.slice(0, h.length() - 1)
+  while end > start && h.code_unit_at(end - 1).to_int() == 0x2E {
+    end = end - 1
   }
-  h = fav_lower(h)
-  if h.starts_with("www.") && h.length() > 4 {
-    h = h.slice(4, h.length())
+  if end - start > 4 {
+    let w0 = h.code_unit_at(start).to_int()
+    let w1 = h.code_unit_at(start + 1).to_int()
+    let w2 = h.code_unit_at(start + 2).to_int()
+    let w3 = h.code_unit_at(start + 3).to_int()
+    if (w0 == 0x77 || w0 == 0x57) &&
+       (w1 == 0x77 || w1 == 0x57) &&
+       (w2 == 0x77 || w2 == 0x57) &&
+       w3 == 0x2E {
+      start = start + 4
+    }
   }
-  h
+  if start >= end {
+    return ""
+  }
+  let sliced = if start == 0 && end == hlen { h } else { h.slice(start, end) }
+  fav_lower(sliced)
 }
 
 ///| Content hash of an icon's bytes (FNV-1a 64, 16 hex digits).

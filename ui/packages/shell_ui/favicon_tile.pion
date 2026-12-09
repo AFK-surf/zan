@@ -323,11 +323,23 @@ pub fn shell_favicon_edge(size : Double) -> Double {
   if size >= SP_48 { SP_32 } else { shell_tile_glyph(size) }
 }
 
+let fav_letter_grounds : Array[Int64] = []
+
+fn fav_ensure_letter_grounds() -> Unit {
+  if fav_letter_grounds.length() > 0 {
+    return
+  }
+  for c in SHELL_TILE_PALETTE_RAW {
+    fav_letter_grounds.push(lg::prominent_accent_fill(c, high_contrast=true, dark=false))
+  }
+}
+
 ///| The letter tile's ground for a host: its `shell_site_color`, deepened (the lg rule) until the white letter reads
 ///| at 4.5:1. One rule for every surface, so a site's tile is the same color in the sidebar, the palette, Site
 ///| controls and Boosts.
 pub fn shell_site_letter_ground(host : String) -> Int64 {
-  lg::prominent_accent_fill(shell_site_color(host), high_contrast=true, dark=false)
+  fav_ensure_letter_grounds()
+  fav_letter_grounds[shell_site_color_index(host)]
 }
 
 ///| A site's tile: its icon on a neutral rounded plate when the shell has one, else its letter on its color
@@ -345,35 +357,36 @@ pub fn shell_favicon_tile(
   scope_by~ : () -> String = fn() { "" },
 ) -> view::View {
   fav_register()
-  let compute_icon_state = fn() -> (Option[String], Bool) {
+  let compute_icon_state = fn() -> (Option[String], Bool, String) {
     let ns = scope_by()
     let raw = host_by()
     let k = proto::favicon_host_key(raw)
+    let dh = if k != "" { k } else { raw }
     if k == "" {
-      return (None, true)
+      return (None, true, dh)
     }
     let _ = fav_rev.v.get()
+    if fav_by_site.length() == 0 && fav_missed.length() == 0 {
+      return (None, false, dh)
+    }
     let sk = fav_scoped_key(ns, k)
     match fav_by_site.get(sk) {
-      Some(h) => (Some(fav_image_key(h)), true)
-      None => (None, fav_missed.contains(sk))
+      Some(h) => (Some(fav_image_key(h)), true, dh)
+      None => (None, fav_missed.contains(sk), dh)
     }
   }
-  let icon_state_same = fn(a : (Option[String], Bool), b : (Option[String], Bool)) -> Bool {
-    a.0 == b.0 && a.1 == b.1
+  let icon_state_same = fn(a : (Option[String], Bool, String), b : (Option[String], Bool, String)) -> Bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
   }
-  let icon_state : signals::Signal[(Option[String], Bool)] = signals::signal_by(
-    signals::untracked(compute_icon_state),
+  let init_st = signals::untracked(compute_icon_state)
+  let icon_state : signals::Signal[(Option[String], Bool, String)] = signals::signal_by(
+    init_st,
     same=icon_state_same,
   )
   let icon = fn() -> Option[String] { icon_state.get().0 }
   let has_icon = fn() -> Bool { icon_state.get().0.is_some() }
   let icon_known = fn() -> Bool { icon_state.get().1 }
-  let display_host = fn() -> String {
-    let raw = host_by()
-    let k = proto::favicon_host_key(raw)
-    if k != "" { k } else { raw }
-  }
+  let display_host = fn() -> String { icon_state.get().2 }
   let letter = match letter_by {
     Some(f) => f
     None => fn() { shell_site_monogram(display_host()) }
@@ -388,7 +401,6 @@ pub fn shell_favicon_tile(
     None => shell_tile_letter(size)
   }
   parent.box(fn(tile : view::View) -> Unit {
-    tile.reacts(compute_icon_state, fn(st : (Option[String], Bool)) -> Unit { icon_state.set(st) }, at_start=false)
     // A live tab on a site whose answer has not come yet (most sites have an icon): a quiet neutral plate with a
     // tertiary letter in the same box, so the frequent case goes plate -> icon with no saturated letter tile flashing
     // first; the colored letter comes once the host says there is no icon (or after FAV_AWAIT_MS of silence).
@@ -400,7 +412,7 @@ pub fn shell_favicon_tile(
     }
     let batch_left = if awaits_cached && fav_host_answers.v { fav_batch_from.v + FAV_BATCH_MS - tile.cause_at() } else { 0.0 }
     let awaits = if batch_left > 0.0 {
-      fn() -> Bool { shell_site_host_is_web(host_by()) }
+      fn() -> Bool { shell_site_host_is_web(display_host()) }
     } else {
       awaits_icon
     }
@@ -412,10 +424,19 @@ pub fn shell_favicon_tile(
       waited.set(false)
       wait_off.v = tile.at_moment(tile.cause_at() + wait_ms, later=true, fn() { waited.set(true) })
     }
-    if fav_host_answers.v && signals::untracked(awaits) && !signals::untracked(icon_known) {
+    let last_host : signals::Ref[String] = ui::ref_new(init_st.2)
+    tile.reacts(compute_icon_state, fn(st : (Option[String], Bool, String)) -> Unit {
+      icon_state.set(st)
+      if st.2 != last_host.v {
+        last_host.v = st.2
+        if fav_host_answers.v {
+          wait()
+        }
+      }
+    }, at_start=false)
+    if fav_host_answers.v && signals::untracked(awaits) && !init_st.1 {
       wait()
     }
-    tile.reacts(host_by, fn(_h : String) -> Unit { wait() }, at_start=false)
     let pending = fn() -> Bool {
       fav_host_answers.v && awaits() && !has_icon() && !waited.get() && !icon_known()
     }
@@ -423,6 +444,7 @@ pub fn shell_favicon_tile(
     .width(view::Live::Is(Some(size)))
     .height(view::Live::Is(Some(size)))
     .shrink(view::Live::Is(0.0))
+    .lays_out_alone()
     .radius(view::Live::Is(shell_tile_radius(size)))
     .ground(view::Live::By(fn() {
       if has_icon() {

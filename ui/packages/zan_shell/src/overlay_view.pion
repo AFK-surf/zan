@@ -18,23 +18,64 @@ import "ui"
 import "view"
 
 fn ov_ascii_lower(s : String) -> String {
-  let b = s.to_bytes()
-  let n = b.length()
-  let out = Bytes::new(n)
+  let n = s.length()
+  let mut has_upper = false
   let mut i = 0
   while i < n {
-    let c = b[i].to_int() & 0xFF
-    out[i] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[i] }
+    let c = s.code_unit_at(i).to_int()
+    if c >= 65 && c <= 90 {
+      has_upper = true
+      break
+    }
     i = i + 1
+  }
+  if !has_upper {
+    return s
+  }
+  let b = s.to_bytes()
+  let bn = b.length()
+  let out = Bytes::new(bn)
+  let mut k = 0
+  while k < bn {
+    let c = b[k].to_int() & 0xFF
+    out[k] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[k] }
+    k = k + 1
   }
   out.to_string()
 }
 
 fn ov_contains_ci(haystack : String, needle_lower : String) -> Bool {
-  if needle_lower == "" {
+  let m = needle_lower.length()
+  if m == 0 {
     return true
   }
-  ov_ascii_lower(haystack).contains(needle_lower)
+  let n = haystack.length()
+  if m > n {
+    return false
+  }
+  let first = needle_lower.code_unit_at(0).to_int()
+  let limit = n - m
+  let mut i = 0
+  while i <= limit {
+    let c0 = haystack.code_unit_at(i).to_int()
+    let l0 = if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 }
+    if l0 == first {
+      let mut j = 1
+      while j < m {
+        let cj = haystack.code_unit_at(i + j).to_int()
+        let lj = if cj >= 65 && cj <= 90 { cj + 32 } else { cj }
+        if lj != needle_lower.code_unit_at(j).to_int() {
+          break
+        }
+        j = j + 1
+      }
+      if j == m {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
 }
 
 fn ov_looks_like_url(trimmed : String) -> Bool {
@@ -48,6 +89,43 @@ fn ov_looks_like_url(trimmed : String) -> Bool {
 }
 
 fn ov_host_of(raw : String) -> String {
+  let mut start = if raw.starts_with("https://") {
+    8
+  } else if raw.starts_with("http://") {
+    7
+  } else {
+    -1
+  }
+  if start >= 0 {
+    let n = raw.length()
+    let mut end = n
+    let mut i = start
+    let mut safe_ascii = true
+    while i < n {
+      let c = raw.code_unit_at(i).to_int()
+      if c == 0x2F || c == 0x3F || c == 0x23 {
+        end = i
+        break
+      }
+      if c < 0x21 || c > 0x7E || c == 0x40 || c == 0x25 {
+        safe_ascii = false
+        break
+      }
+      i = i + 1
+    }
+    if safe_ascii {
+      if end - start >= 4 &&
+         raw.code_unit_at(start).to_int() == 0x77 &&
+         raw.code_unit_at(start + 1).to_int() == 0x77 &&
+         raw.code_unit_at(start + 2).to_int() == 0x77 &&
+         raw.code_unit_at(start + 3).to_int() == 0x2E {
+        start = start + 4
+      }
+      if end > start {
+        return raw.slice(start, end)
+      }
+    }
+  }
   let (h, rest) = shell_ui::shell_url_parts(raw)
   if h != "" { h } else { rest }
 }
@@ -694,34 +772,69 @@ fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarIte
   }
 }
 
+fn ov_lookup_space_meta(spaces : Array[SpaceItem], space_id : String) -> (String, Int64) {
+  if space_id == "" {
+    return ("", 0x007AFFFFL)
+  }
+  let mut idx = 0
+  while idx < spaces.length() {
+    let sp = spaces[idx]
+    if sp.id == space_id {
+      return (sp.name, zan_space_accent_at(idx))
+    }
+    idx = idx + 1
+  }
+  ("", 0x007AFFFFL)
+}
+
+fn ov_tab_search_result_same(a : proto::TabSearchResult, b : proto::TabSearchResult) -> Bool {
+  if a.open_items.length() != b.open_items.length() ||
+     a.closed_items.length() != b.closed_items.length() ||
+     a.total_open != b.total_open ||
+     a.total_closed != b.total_closed {
+    return false
+  }
+  let mut i = 0
+  while i < a.open_items.length() {
+    if a.open_items[i] != b.open_items[i] {
+      return false
+    }
+    i = i + 1
+  }
+  let mut j = 0
+  while j < a.closed_items.length() {
+    if a.closed_items[j] != b.closed_items[j] {
+      return false
+    }
+    j = j + 1
+  }
+  true
+}
+
 /// Builds `proto::TabSearchResult` for Farview's `build_tab_search_overlay`.
 fn ov_build_tab_search_results(store : SidebarStore) -> proto::TabSearchResult {
   let q = store.tab_search_field.text().trim()
   let ql = ov_ascii_lower(q)
   let snap = store.snapshot.get()
-  let space_names : Map[String, String] = Map::new()
-  let space_accents : Map[String, Int64] = Map::new()
-  let mut sidx = 0
-  for sp in snap.spaces {
-    let (acc, _) = zan_space_preset_at(sidx)
-    space_names[sp.id] = sp.name
-    space_accents[sp.id] = acc
-    sidx = sidx + 1
-  }
+  let spaces = snap.spaces
   let open_items : Array[proto::TabSearchItem] = []
+  let mut last_sp_id = ""
+  let mut last_sp_name = ""
+  let mut last_sp_acc = 0x007AFFFFL
   for t in snap.tabs {
     if open_items.length() >= proto::TAB_SEARCH_MAX_OPEN {
       break
     }
     let title = tab_display_title(t)
     if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
-      let sp_name = match space_names.get(t.space_id) {
-        Some(nm) => nm
-        None => ""
-      }
-      let sp_acc = match space_accents.get(t.space_id) {
-        Some(ac) => ac
-        None => 0x007AFFFFL
+      let (sp_name, sp_acc) = if t.space_id == last_sp_id && last_sp_id != "" {
+        (last_sp_name, last_sp_acc)
+      } else {
+        let pair = ov_lookup_space_meta(spaces, t.space_id)
+        last_sp_id = t.space_id
+        last_sp_name = pair.0
+        last_sp_acc = pair.1
+        pair
       }
       open_items.push(proto::TabSearchItem::{
         is_open: true,
@@ -1745,7 +1858,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   )
   let ts_res_sig = signals::signal_by(
     proto::TabSearchResult::empty(),
-    same=fn(_a : proto::TabSearchResult, _b : proto::TabSearchResult) -> Bool { false },
+    same=ov_tab_search_result_same,
   )
   let omni_sig = signals::signal_by(
     proto::OmniSuggestState::empty(),
@@ -1932,7 +2045,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     column=(col_left, col_w),
     on_step=Some(fn(delta : Int) -> Bool {
-      let total = signals::untracked(fn() { ov_build_tab_search_results(store).total_count() })
+      let total = ts_res_sig.untracked().total_count()
       if total <= 0 {
         return false
       }

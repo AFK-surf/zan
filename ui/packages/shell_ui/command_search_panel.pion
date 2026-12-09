@@ -205,6 +205,25 @@ fn command_bar_shortcut_keys(s : String) -> Array[String] {
 ///| The bare host of a display URL (`github.com/rust-lang/rust/pulls` -> `github.com`): rows name the site,
 ///| the path only crowds out the title.
 fn cmd_host(display : String) -> String {
+  let n = display.length()
+  if n == 0 {
+    return ""
+  }
+  if !display.starts_with("www.") {
+    let mut bare = true
+    let mut i = 0
+    while i < n {
+      let c = display.code_unit_at(i).to_int()
+      if c < 0x21 || c > 0x7E || c == 0x2F || c == 0x3F || c == 0x23 || c == 0x3A || c == 0x40 || c == 0x25 {
+        bare = false
+        break
+      }
+      i = i + 1
+    }
+    if bare {
+      return display
+    }
+  }
   shell_url_parts(display).0
 }
 
@@ -399,6 +418,7 @@ fn cmd_field_row(
       .min_width(view::Live::Is(Some(SP_0)))
       .height(view::Live::Is(Some(SP_24)))
       .clips(view::Live::Is(true))
+      .lays_out_alone()
       let _ = ui::field(
         fw,
         field,
@@ -431,7 +451,17 @@ fn cmd_field_row(
 
 ///| Title and quiet subtitle on one line; the subtitle gives way first, and is left out when the panel is
 ///| narrow (a phone-width window) so the title keeps its room.
-fn cmd_title_line(parent : view::View, root : view::View, title_by : () -> String, subtitle_by : () -> String) -> Unit {
+fn cmd_title_line(
+  parent : view::View,
+  root : view::View,
+  title_by : () -> String,
+  subtitle_by : () -> String,
+  has_subtitle_by? : () -> Bool,
+) -> Unit {
+  let sub_present = match has_subtitle_by {
+    Some(f) => f
+    None => fn() { subtitle_by() != "" }
+  }
   let _ = parent.box(fn(tw : view::View) -> Unit {
     let _ = tw
     .grow(view::Live::Is(1.0))
@@ -448,7 +478,7 @@ fn cmd_title_line(parent : view::View, root : view::View, title_by : () -> Strin
         view::Live::Is(true),
       )
     })
-    tw.show(fn() { subtitle_by() != "" && cmd_panel_w(root) >= SP_160 * 3.0 }, fn(t2 : view::View) -> Unit {
+    tw.show(fn() { sub_present() && cmd_panel_w(root) >= SP_160 * 3.0 }, fn(t2 : view::View) -> Unit {
       let _ = t2
       .min_width(view::Live::Is(Some(SP_0)))
       .max_width(view::Live::Is(Some(SP_160)))
@@ -503,53 +533,62 @@ fn cmd_space_label(parent : view::View, name_by : () -> String, accent_by : () -
   })
 }
 
-///| An open tab's state in one fixed 16pt column: one glyph (Playing before Favorite before Pinned) named
-///| with every state that applies, so the column stays straight and nothing is lost to assistive tech.
-fn cmd_state_slot(parent : view::View, item_by : () -> Option[proto::TabSearchItem]) -> Unit {
-  let icon_by = fn() -> String {
-    match item_by() {
-      Some(it) => if it.is_playing_audio { ICON_VOLUME } else if it.is_favorite { ICON_STAR } else if it.is_pinned { ICON_PIN } else { "" }
-      None => ""
-    }
-  }
-  let label_by = fn() -> String {
-    match item_by() {
-      Some(it) => {
-        let parts : Array[String] = []
-        if it.is_playing_audio {
-          parts.push("Playing")
-        }
-        if it.is_favorite {
-          parts.push("Favorite")
-        } else if it.is_pinned {
-          parts.push("Pinned")
-        }
-        let sb = StringBuilder::new()
-        let mut i = 0
-        while i < parts.length() {
-          if i > 0 {
-            sb.write_string(", ")
-          }
-          sb.write_string(parts[i])
-          i += 1
-        }
-        sb.to_string()
+fn cmd_state_icon_label(item : Option[proto::TabSearchItem]) -> (String, String) {
+  match item {
+    Some(it) => {
+      let icon = if it.is_playing_audio {
+        ICON_VOLUME
+      } else if it.is_favorite {
+        ICON_STAR
+      } else if it.is_pinned {
+        ICON_PIN
+      } else {
+        ""
       }
-      None => ""
+      let label = if it.is_playing_audio {
+        if it.is_favorite && it.is_pinned {
+          "Playing, Favorite, Pinned"
+        } else if it.is_favorite {
+          "Playing, Favorite"
+        } else if it.is_pinned {
+          "Playing, Pinned"
+        } else {
+          "Playing"
+        }
+      } else if it.is_favorite && it.is_pinned {
+        "Favorite, Pinned"
+      } else if it.is_favorite {
+        "Favorite"
+      } else if it.is_pinned {
+        "Pinned"
+      } else {
+        ""
+      }
+      (icon, label)
     }
+    None => ("", "")
   }
+}
+
+fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String)) -> Unit {
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
-    col.show(fn() { icon_by() != "" }, fn(st : view::View) -> Unit {
+    col.show(fn() { state_by().0 != "" }, fn(st : view::View) -> Unit {
       let _ = st
       .width(view::Live::Is(Some(SP_16)))
       .height(view::Live::Is(Some(SP_16)))
       .rigid()
       .center()
-      .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=label_by())) }))
-      let _ = shell_icon_by(st, icon_by, size=IC_SM, color_by=fn() { lg::surface().ink_secondary })
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=state_by().1)) }))
+      let _ = shell_icon_by(st, fn() { state_by().0 }, size=IC_SM, color_by=fn() { lg::surface().ink_secondary })
     })
   })
+}
+
+///| An open tab's state in one fixed 16pt column: one glyph (Playing before Favorite before Pinned) named
+///| with every state that applies, so the column stays straight and nothing is lost to assistive tech.
+fn cmd_state_slot(parent : view::View, item_by : () -> Option[proto::TabSearchItem]) -> Unit {
+  cmd_state_slot_by(parent, fn() { cmd_state_icon_label(item_by()) })
 }
 
 ///| Palette top: 20% down the window, capped so an 8-row palette (~468pt tall) stays inside short viewports
@@ -1002,38 +1041,86 @@ pub fn build_tab_search_overlay(
       )
       cmd_rule(card)
 
+      let open_len = signals::computed(fn(_prev) -> Int { (props.results)().open_items.length() })
+      let closed_len = signals::computed(fn(_prev) -> Int { (props.results)().closed_items.length() })
+
       // Open tabs
-      card.show(fn() { (props.results)().open_items.length() > 0 }, fn(osec : view::View) -> Unit {
+      card.show(fn() { open_len.get() > 0 }, fn(osec : view::View) -> Unit {
         let _ = osec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(osec, fn() { "Open tabs" })
         let mut slot = 0
         while slot < proto::TAB_SEARCH_MAX_OPEN {
           let idx = slot
-          osec.show(fn() { idx < (props.results)().open_items.length() }, fn(row_slot : view::View) -> Unit {
+          osec.show(fn() { idx < open_len.get() }, fn(row_slot : view::View) -> Unit {
             let is_selected = fn() -> Bool { (props.selected)() == idx }
             let init_item = signals::untracked(fn() -> Option[proto::TabSearchItem] {
               let items = (props.results)().open_items
               if idx < items.length() { Some(items[idx]) } else { None }
             })
-            let row_sig = signals::signal_by(
-              init_item,
-              same=fn(_a : Option[proto::TabSearchItem], _b : Option[proto::TabSearchItem]) -> Bool { false },
-            )
+            let cur_item : signals::Ref[Option[proto::TabSearchItem]] = ui::ref_new(init_item)
+            let sig_title = signals::signal("")
+            let sig_host = signals::signal("")
+            let sig_has_host = signals::signal(false)
+            let sig_icon_src = signals::signal("")
+            let sig_active = signals::signal(false)
+            let sig_state = signals::signal_by(("", ""), same=fn(a : (String, String), b : (String, String)) -> Bool {
+              a.0 == b.0 && a.1 == b.1
+            })
+            let sig_space_name = signals::signal("")
+            let sig_space_acc = signals::signal(0L)
+            let sync_open = fn(opt : Option[proto::TabSearchItem]) -> Unit {
+              match opt {
+                Some(it) => {
+                  let host = cmd_host(it.display_host)
+                  let icon_src = if it.url != "" { it.url } else { it.display_host }
+                  let st = cmd_state_icon_label(opt)
+                  signals::batch(fn() -> Unit {
+                    sig_title.set(it.title)
+                    sig_host.set(host)
+                    sig_has_host.set(host != "")
+                    sig_icon_src.set(icon_src)
+                    sig_active.set(it.is_active)
+                    sig_state.set(st)
+                    sig_space_name.set(it.space_name)
+                    sig_space_acc.set(it.space_accent_rgba)
+                  })
+                }
+                None => {
+                  signals::batch(fn() -> Unit {
+                    sig_title.set("")
+                    sig_host.set("")
+                    sig_has_host.set(false)
+                    sig_icon_src.set("")
+                    sig_active.set(false)
+                    sig_state.set(("", ""))
+                    sig_space_name.set("")
+                    sig_space_acc.set(0L)
+                  })
+                }
+              }
+            }
+            sync_open(init_item)
             row_slot.reacts(
               fn() -> Option[proto::TabSearchItem] {
                 let items = (props.results)().open_items
                 if idx < items.length() { Some(items[idx]) } else { None }
               },
-              fn(v : Option[proto::TabSearchItem]) -> Unit { row_sig.set(v) },
+              fn(v : Option[proto::TabSearchItem]) -> Unit {
+                if cur_item.v == v {
+                  return
+                }
+                cur_item.v = v
+                sync_open(v)
+              },
               at_start=false,
             )
-            let get_item = fn() -> Option[proto::TabSearchItem] { row_sig.get() }
             let hover_t = shell_fade(row_slot, fn() { row_slot.pointed_in() })
             let _ = row_slot
             .row(view::Live::Is(true))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .min_height(view::Live::Is(Some(SP_40)))
+            .height(view::Live::Is(Some(SP_40)))
             .rigid()
+            .lays_out_alone()
             // (no gap or padding of the row's own: Switch meets Close, and Close reaches the fill's edge)
             .padding(view::Live::Is((SP_0, SP_0, SP_0, SP_0)))
             .gap(view::Live::Is(SP_0))
@@ -1049,13 +1136,11 @@ pub fn build_tab_search_overlay(
             let _ = headless::button(
               row_slot,
               fn() {
-                match get_item() {
-                  Some(it) => "Switch to " + it.title
-                  None => "Switch Tab"
-                }
+                let t = sig_title.get()
+                if t != "" { "Switch to " + t } else { "Switch Tab" }
               },
               fn(_v : view::View) -> Unit {
-                match get_item() {
+                match cur_item.v {
                   Some(it) => (props.on_activate)(it)
                   None => ()
                 }
@@ -1073,12 +1158,7 @@ pub fn build_tab_search_overlay(
                 .gap(view::Live::Is(SP_10))
                 let _ = shell_site_tile(
                   main_b,
-                  fn() {
-                    match get_item() {
-                      Some(it) => if it.url != "" { it.url } else { it.display_host }
-                      None => ""
-                    }
-                  },
+                  fn() { sig_icon_src.get() },
                   size=SP_24,
                   awaits_cached=true,
                   scope_by=model.favicon_scope,
@@ -1086,50 +1166,38 @@ pub fn build_tab_search_overlay(
                 cmd_title_line(
                   main_b,
                   root,
-                  fn() {
-                    match get_item() {
-                      Some(it) => it.title
-                      None => ""
-                    }
-                  },
-                  fn() {
-                    match get_item() {
-                      Some(it) => cmd_host(it.display_host)
-                      None => ""
-                    }
-                  },
+                  fn() { sig_title.get() },
+                  fn() { sig_host.get() },
+                  has_subtitle_by=fn() { sig_has_host.get() },
                 )
                 // "Current tab" for the tab already in front, then the state column and the Space column.
-                main_b.show(
-                  fn() {
-                    match get_item() {
-                      Some(it) => it.is_active
-                      None => false
-                    }
-                  },
-                  fn(cur : view::View) -> Unit {
-                    let _ = cur
-                    .rigid()
-                    .padding(view::Live::Is((SP_6, SP_2, SP_6, SP_2)))
-                    .radius(view::Live::Is(SP_6))
-                    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-                    let _ = <ui::Text in={cur} size={TX_CAPTION} weight={500} color_by=>{lg::surface().ink_secondary} text="Current tab" />
-                  },
-                )
-                cmd_state_slot(main_b, get_item)
+                // Keep the non-interactive pill node mounted and collapse it to 0pt when inactive so rapid
+                // Tab Search filtering never triggers structural subtree teardown/remount on slot reuse.
+                let _ = main_b.box(fn(cur : view::View) -> Unit {
+                  let _ = cur
+                  .rigid()
+                  .points(view::Live::Is(false))
+                  .width(view::Live::By(fn() { if sig_active.get() { None } else { Some(SP_0) } }))
+                  .height(view::Live::By(fn() { if sig_active.get() { None } else { Some(SP_0) } }))
+                  .margin(view::Live::By(fn() { if sig_active.get() { (SP_0, SP_0, SP_0, SP_0) } else { (SP_0 - SP_10, SP_0, SP_0, SP_0) } }))
+                  .padding(view::Live::By(fn() { if sig_active.get() { (SP_6, SP_2, SP_6, SP_2) } else { (SP_0, SP_0, SP_0, SP_0) } }))
+                  .radius(view::Live::Is(SP_6))
+                  .ground(view::Live::By(fn() { if sig_active.get() { lg::surface().card_secondary } else { 0L } }))
+                  let _ = <ui::Text
+                    in={cur}
+                    size={TX_CAPTION}
+                    weight={500}
+                    color_by=>{lg::surface().ink_secondary}
+                    text_by=>{if sig_active.get() { "Current tab" } else { "" }}
+                  />
+                })
+                cmd_state_slot_by(main_b, fn() { sig_state.get() })
                 cmd_space_label(
                   main_b,
+                  fn() { sig_space_name.get() },
                   fn() {
-                    match get_item() {
-                      Some(it) => it.space_name
-                      None => ""
-                    }
-                  },
-                  fn() {
-                    match get_item() {
-                      Some(it) => it.space_accent_rgba
-                      None => lg::surface().accent
-                    }
+                    let a = sig_space_acc.get()
+                    if a != 0L { a } else { lg::surface().accent }
                   },
                 )
               },
@@ -1145,7 +1213,7 @@ pub fn build_tab_search_overlay(
                   x_wrap,
                   fn() { "Close Tab" },
                   fn(_v : view::View) -> Unit {
-                    match get_item() {
+                    match cur_item.v {
                       Some(it) => (props.on_close_tab)(it.id)
                       None => ()
                     }
@@ -1181,42 +1249,75 @@ pub fn build_tab_search_overlay(
       })
 
       // Recently closed
-      card.show(fn() { (props.results)().closed_items.length() > 0 }, fn(csec : view::View) -> Unit {
+      card.show(fn() { closed_len.get() > 0 }, fn(csec : view::View) -> Unit {
         let _ = csec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(csec, fn() { "Recently closed" })
         let mut cslot = 0
         while cslot < proto::TAB_SEARCH_MAX_CLOSED {
           let cidx = cslot
-          csec.show(fn() { cidx < (props.results)().closed_items.length() }, fn(crow_wrap : view::View) -> Unit {
-            let flat_idx = fn() -> Int { (props.results)().open_items.length() + cidx }
+          csec.show(fn() { cidx < closed_len.get() }, fn(crow_wrap : view::View) -> Unit {
+            let flat_idx = fn() -> Int { open_len.get() + cidx }
             let is_selected = fn() -> Bool { (props.selected)() == flat_idx() }
             let init_item = signals::untracked(fn() -> Option[proto::TabSearchItem] {
               let items = (props.results)().closed_items
               if cidx < items.length() { Some(items[cidx]) } else { None }
             })
-            let crow_sig = signals::signal_by(
-              init_item,
-              same=fn(_a : Option[proto::TabSearchItem], _b : Option[proto::TabSearchItem]) -> Bool { false },
-            )
+            let cur_item : signals::Ref[Option[proto::TabSearchItem]] = ui::ref_new(init_item)
+            let sig_title = signals::signal("")
+            let sig_host = signals::signal("")
+            let sig_has_host = signals::signal(false)
+            let sig_icon_src = signals::signal("")
+            let sig_space_name = signals::signal("")
+            let sig_space_acc = signals::signal(0L)
+            let sync_closed = fn(opt : Option[proto::TabSearchItem]) -> Unit {
+              match opt {
+                Some(it) => {
+                  let host = cmd_host(it.display_host)
+                  let icon_src = if it.url != "" { it.url } else { it.display_host }
+                  signals::batch(fn() -> Unit {
+                    sig_title.set(it.title)
+                    sig_host.set(host)
+                    sig_has_host.set(host != "")
+                    sig_icon_src.set(icon_src)
+                    sig_space_name.set(it.space_name)
+                    sig_space_acc.set(it.space_accent_rgba)
+                  })
+                }
+                None => {
+                  signals::batch(fn() -> Unit {
+                    sig_title.set("")
+                    sig_host.set("")
+                    sig_has_host.set(false)
+                    sig_icon_src.set("")
+                    sig_space_name.set("")
+                    sig_space_acc.set(0L)
+                  })
+                }
+              }
+            }
+            sync_closed(init_item)
             crow_wrap.reacts(
               fn() -> Option[proto::TabSearchItem] {
                 let items = (props.results)().closed_items
                 if cidx < items.length() { Some(items[cidx]) } else { None }
               },
-              fn(v : Option[proto::TabSearchItem]) -> Unit { crow_sig.set(v) },
+              fn(v : Option[proto::TabSearchItem]) -> Unit {
+                if cur_item.v == v {
+                  return
+                }
+                cur_item.v = v
+                sync_closed(v)
+              },
               at_start=false,
             )
-            let get_item = fn() -> Option[proto::TabSearchItem] { crow_sig.get() }
             let _ = headless::button(
               crow_wrap,
               fn() {
-                match get_item() {
-                  Some(it) => "Reopen " + it.title
-                  None => "Reopen Closed Tab"
-                }
+                let t = sig_title.get()
+                if t != "" { "Reopen " + t } else { "Reopen Closed Tab" }
               },
               fn(_v : view::View) -> Unit {
-                match get_item() {
+                match cur_item.v {
                   Some(it) => (props.on_activate)(it)
                   None => ()
                 }
@@ -1226,8 +1327,9 @@ pub fn build_tab_search_overlay(
                 let _ = crow
                 .row(view::Live::Is(true))
                 .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                .min_height(view::Live::Is(Some(SP_40)))
+                .height(view::Live::Is(Some(SP_40)))
                 .rigid()
+                .lays_out_alone()
                 .padding(view::Live::Is((SP_8, SP_6, SP_4, SP_6)))
                 .gap(view::Live::Is(SP_10))
                 .radius(view::Live::Is(SP_12 + SP_2))
@@ -1240,12 +1342,7 @@ pub fn build_tab_search_overlay(
                 }))
                 let _ = shell_site_tile(
                   crow,
-                  fn() {
-                    match get_item() {
-                      Some(it) => if it.url != "" { it.url } else { it.display_host }
-                      None => ""
-                    }
-                  },
+                  fn() { sig_icon_src.get() },
                   size=SP_24,
                   awaits_cached=true,
                   scope_by=model.favicon_scope,
@@ -1253,32 +1350,16 @@ pub fn build_tab_search_overlay(
                 cmd_title_line(
                   crow,
                   root,
-                  fn() {
-                    match get_item() {
-                      Some(it) => it.title
-                      None => ""
-                    }
-                  },
-                  fn() {
-                    match get_item() {
-                      Some(it) => cmd_host(it.display_host)
-                      None => ""
-                    }
-                  },
+                  fn() { sig_title.get() },
+                  fn() { sig_host.get() },
+                  has_subtitle_by=fn() { sig_has_host.get() },
                 )
                 cmd_space_label(
                   crow,
+                  fn() { sig_space_name.get() },
                   fn() {
-                    match get_item() {
-                      Some(it) => it.space_name
-                      None => ""
-                    }
-                  },
-                  fn() {
-                    match get_item() {
-                      Some(it) if it.space_accent_rgba != 0L => it.space_accent_rgba
-                      _ => lg::surface().ink_tertiary
-                    }
+                    let a = sig_space_acc.get()
+                    if a != 0L { a } else { lg::surface().ink_tertiary }
                   },
                 )
                 // Says what the row does: Enter or a click reopens it.
@@ -1294,7 +1375,7 @@ pub fn build_tab_search_overlay(
       })
 
       // Nothing matches
-      card.show(fn() { (props.results)().total_count() == 0 }, fn(empty_box : view::View) -> Unit {
+      card.show(fn() { open_len.get() + closed_len.get() == 0 }, fn(empty_box : view::View) -> Unit {
         let _ = empty_box.padding(view::Live::Is((SP_16, SP_24, SP_16, SP_24))).center()
         let _ = <ui::Text
           in={empty_box}
@@ -1311,7 +1392,7 @@ pub fn build_tab_search_overlay(
         card,
         [(["up", "down"], "Navigate"), (["Enter"], "Switch or reopen")],
         (["Esc"], "Close"),
-        lead_when=fn() { (props.results)().total_count() > 0 },
+        lead_when=fn() { open_len.get() + closed_len.get() > 0 },
       )
     })
   })
