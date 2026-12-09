@@ -3,14 +3,12 @@
 package main
 
 import (
-	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
 )
 
@@ -89,22 +87,10 @@ func grantAppContainerACL(appDir string) error {
 	return nil
 }
 
-func encodePowerShellUTF16(script string) string {
-	u16 := utf16.Encode([]rune(script))
-	raw := make([]byte, len(u16)*2)
-	for i, v := range u16 {
-		raw[i*2] = byte(v)
-		raw[i*2+1] = byte(v >> 8)
-	}
-	return base64.StdEncoding.EncodeToString(raw)
-}
-
-func createShortcuts(instDir string, createDesktop bool) error {
+func createShortcutsAt(instDir, smDir, desktop string, createDesktop bool) error {
 	launcher := filepath.Join(instDir, "ZanLauncher.exe")
 	uninst := filepath.Join(instDir, "Uninstall.exe")
 	ico := filepath.Join(instDir, "zan.ico")
-	smDir := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", appName)
-	desktop := filepath.Join(os.Getenv("USERPROFILE"), "Desktop")
 
 	specs := []shortcutSpec{
 		{path: filepath.Join(smDir, appName+".lnk"), target: launcher, args: "", icon: ico},
@@ -114,36 +100,13 @@ func createShortcuts(instDir string, createDesktop bool) error {
 		specs = append(specs, shortcutSpec{path: filepath.Join(desktop, appName+".lnk"), target: launcher, args: "", icon: ico})
 	}
 
-	return applyShortcutsAtomically(specs, func(items []shortcutSpec) error {
-		var sb strings.Builder
-		sb.WriteString(`$ErrorActionPreference = 'Stop'
-$w = New-Object -ComObject WScript.Shell
-function MakeLnk($p, $t, $a, $i) {
-  $s = $w.CreateShortcut($p)
-  $s.TargetPath = $t
-  if ($a) { $s.Arguments = $a }
-  if (Test-Path $i) { $s.IconLocation = "$i,0" }
-  $s.Save()
-}
-`)
-		for _, it := range items {
-			fmt.Fprintf(&sb, "MakeLnk %s %s %s %s\n", psQuote(it.path), psQuote(it.target), psQuote(it.args), psQuote(it.icon))
-		}
-		cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16(sb.String()))
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("shortcut creation failed: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
-	})
+	return applyShortcutsAtomically(specs, writeShortcutsCOM)
 }
 
-func openDefaultBrowserSettings() {
-	ps := `Start-Process 'ms-settings:defaultapps'`
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16(ps))
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	_ = cmd.Start()
+func createShortcuts(instDir string, createDesktop bool) error {
+	smDir := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", appName)
+	desktop := filepath.Join(os.Getenv("USERPROFILE"), "Desktop")
+	return createShortcutsAt(instDir, smDir, desktop, createDesktop)
 }
 
 func removeShortcuts() {
@@ -207,28 +170,6 @@ func launchInstalledZan(instDir string) {
 	_ = cmd.Start()
 }
 
-// scheduleSelfDelete removes Uninstall.exe and the now-empty instDir using an
-// encoded PowerShell script (zero cmd.exe metacharacter injection) plus a
-// MoveFileExW reboot fallback if needed.
-func scheduleSelfDelete(exePath, instDir string) {
-	exePtr, _ := syscall.UTF16PtrFromString(exePath)
-	_, _, _ = procMoveFileExW.Call(uintptr(unsafe.Pointer(exePtr)), 0, movefileDelayReboot)
-
-	ps := fmt.Sprintf(`Start-Sleep -Milliseconds 700
-Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue
-if (Test-Path -LiteralPath %s) {
-  $items = @(Get-ChildItem -LiteralPath %s -Force -ErrorAction SilentlyContinue)
-  if ($items.Count -eq 0) {
-    Remove-Item -LiteralPath %s -Force -ErrorAction SilentlyContinue
-  }
-}`,
-		psQuote(exePath), psQuote(instDir), psQuote(instDir), psQuote(instDir),
-	)
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16(ps))
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	_ = cmd.Start()
-}
-
 func calcDirSizeKB(dir string) uint32 {
 	var total int64
 	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
@@ -242,10 +183,6 @@ func calcDirSizeKB(dir string) uint32 {
 		return 0
 	}
 	return uint32(kb)
-}
-
-func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 func fileExists(p string) bool {

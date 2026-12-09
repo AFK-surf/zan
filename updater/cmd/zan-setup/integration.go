@@ -237,3 +237,18 @@ func removeShellRegistration(b regBackend, instDir string) error {
 	}
 	return nil
 }
+
+// isInstalledUninstaller returns true only when exePath is directly
+// <instDir>/Uninstall.exe (case-insensitive), preventing self-delete from ever
+// targeting an unrelated setup binary or a path outside instDir.
+func isInstalledUninstaller(exePath, instDir string) bool {
+	if exePath == "" || instDir == "" {
+		return false
+	}
+	cleanExe := filepath.Clean(exePath)
+	cleanDir := filepath.Clean(instDir)
+	if !strings.EqualFold(filepath.Base(cleanExe), "Uninstall.exe") {
+		return false
+	}
+	return strings.EqualFold(filepath.Dir(cleanExe), cleanDir)
+}

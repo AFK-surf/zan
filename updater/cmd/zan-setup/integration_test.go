@@ -278,3 +278,49 @@ func TestFreshRegistrationFailureDoesNotDeleteUntouchedShortcutsOrUnreadableFile
 		t.Fatalf("pre-existing unreadable entry must not be deleted: %v", statErr)
 	}
 }
+
+func TestIsInstalledUninstallerGuard(t *testing.T) {
+	instDir := filepath.Join("tmp", "Zan Install")
+	if !isInstalledUninstaller(filepath.Join(instDir, "Uninstall.exe"), instDir) {
+		t.Fatalf("expected exact Uninstall.exe in instDir to match")
+	}
+	if !isInstalledUninstaller(filepath.Join(instDir, "uninstall.EXE"), instDir) {
+		t.Fatalf("expected case-insensitive uninstall.EXE in instDir to match")
+	}
+	if isInstalledUninstaller(filepath.Join("tmp", "Downloads", "Zan-Setup.exe"), instDir) {
+		t.Fatalf("external Zan-Setup.exe must not match installed uninstaller")
+	}
+	if isInstalledUninstaller(filepath.Join(instDir, "sub", "Uninstall.exe"), instDir) {
+		t.Fatalf("nested subdirectory Uninstall.exe must not match")
+	}
+	if isInstalledUninstaller(filepath.Join(instDir, "..", "Other", "Uninstall.exe"), instDir) {
+		t.Fatalf("parent traversal Uninstall.exe must not match")
+	}
+	if isInstalledUninstaller("", instDir) || isInstalledUninstaller(filepath.Join(instDir, "Uninstall.exe"), "") {
+		t.Fatalf("empty path must not match")
+	}
+}
+
+func TestZanSetupHasZeroPowerShellOrScriptHostCalls(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{"powershell.exe", "-EncodedCommand", "WScript.Shell", "encodePowerShellUTF16"}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strings.ToLower(string(raw))
+		for _, tok := range forbidden {
+			if strings.Contains(text, strings.ToLower(tok)) {
+				t.Fatalf("production installer file %s must not invoke or reference %q (blocked by AV/HIPS such as Huorong)", name, tok)
+			}
+		}
+	}
+}

@@ -31,4 +31,16 @@ func TestParseSetupArgs(t *testing.T) {
 	if !o5.InstallPipe || !o5.NoDesktop || !o5.DefaultBrowser || o5.InstallDir != `C:\Users\lin\AppData\Local\Zan` {
 		t.Fatalf("unexpected o5: %+v", o5)
 	}
+
+	// Native self-delete cleanup helper mode (zero PowerShell)
+	o6 := parseSetupArgs([]string{
+		"--cleanup-self",
+		"--parent-pid=4242",
+		`--cleanup-target=C:\My Apps\Zan\Uninstall.exe`,
+		`--cleanup-dir=C:\My Apps\Zan`,
+		"--cleanup-token=abcdef0123456789",
+	}, "")
+	if !o6.CleanupSelf || o6.ParentPID != 4242 || o6.CleanupTarget != `C:\My Apps\Zan\Uninstall.exe` || o6.CleanupDir != `C:\My Apps\Zan` || o6.CleanupToken != "abcdef0123456789" {
+		t.Fatalf("unexpected o6: %+v", o6)
+	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +14,11 @@ type setupOptions struct {
 	DefaultBrowser bool
 	InstallDir     string
 	UninstDir      string
+	CleanupSelf    bool
+	ParentPID      int
+	CleanupTarget  string
+	CleanupDir     string
+	CleanupToken   string
 }
 
 // parseSetupArgs parses both NSIS-compatible flags (/S, /D=..., _?=...) and
@@ -37,6 +43,18 @@ func parseSetupArgs(args []string, rawCmdLine string) setupOptions {
 			opts.NoDesktop = true
 		case upper == "--DEFAULT-BROWSER":
 			opts.DefaultBrowser = true
+		case upper == "--CLEANUP-SELF":
+			opts.CleanupSelf = true
+		case strings.HasPrefix(upper, "--PARENT-PID="):
+			if pid, err := strconv.Atoi(a[len("--parent-pid="):]); err == nil && pid > 0 {
+				opts.ParentPID = pid
+			}
+		case strings.HasPrefix(upper, "--CLEANUP-TARGET="):
+			opts.CleanupTarget = strings.Trim(a[len("--cleanup-target="):], `"`)
+		case strings.HasPrefix(upper, "--CLEANUP-DIR="):
+			opts.CleanupDir = strings.Trim(a[len("--cleanup-dir="):], `"`)
+		case strings.HasPrefix(upper, "--CLEANUP-TOKEN="):
+			opts.CleanupToken = strings.Trim(a[len("--cleanup-token="):], `"`)
 		case strings.HasPrefix(upper, "/D="):
 			opts.InstallDir = strings.Trim(a[3:], `"`)
 		case strings.HasPrefix(upper, "--DIR="):

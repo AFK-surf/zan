@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -132,17 +133,30 @@ func runInstall(exePath string, opts setupOptions, pipeMode bool) error {
 		return err
 	}
 
-	// Clean up pre-versioned flat NSIS layout ONLY AFTER new versioned install succeeded.
+	// Clean up pre-versioned flat NSIS layout and any stale temp self-delete helpers
+	// ONLY AFTER new versioned install succeeded.
 	cleanupLegacyFlatInstall(instDir)
+	sweepStaleSelfDeleteHelpers()
 
+	var defaultBrowserWarn string
 	if opts.DefaultBrowser && !opts.Silent {
-		openDefaultBrowserSettings()
+		if err := openDefaultBrowserSettingsErr(); err != nil {
+			defaultBrowserWarn = fmt.Sprintf("Installed Zan, but could not open Windows Default Apps settings: %v", err)
+		}
 	}
 
 	if pipeMode {
-		emitPipe("PROGRESS\t100\tFinishing up\tInstallation complete")
+		if defaultBrowserWarn != "" {
+			emitPipe("PROGRESS\t100\tInstalled (could not open Default Apps)\t%s", strings.ReplaceAll(defaultBrowserWarn, "\n", " "))
+		} else {
+			emitPipe("PROGRESS\t100\tFinishing up\tInstallation complete")
+		}
 		emitPipe("DONE\t%s", instDir)
 		return nil
+	}
+	if defaultBrowserWarn != "" {
+		fmt.Fprintf(os.Stderr, "%s\n", defaultBrowserWarn)
+		showErrorBox("Zan Setup Warning", defaultBrowserWarn)
 	}
 	if !opts.Silent && !opts.NoLaunch {
 		launchInstalledZan(instDir)
@@ -155,20 +169,48 @@ func runUninstall(exePath string, opts setupOptions) error {
 	if instDir == "" {
 		instDir = filepath.Dir(exePath)
 	}
+	if absExe, err := filepath.Abs(exePath); err == nil {
+		exePath = absExe
+	}
+	if absDir, err := filepath.Abs(instDir); err == nil {
+		instDir = absDir
+	}
 	instDir = filepath.Clean(instDir)
+	// Never hold an open CWD handle on instDir while deleting it.
+	_ = os.Chdir(os.TempDir())
 
 	sharedLockPath := defaultApplyLockPath()
 
-	// Atomically verify .zan-installed -> remove owned files -> unregister HKCU ->
-	// ONLY remove .zan-installed LAST so retries work if file removal or registry fails.
-	if err := installer.CleanupOwnedFilesWithHook(instDir, sharedLockPath, func() error {
-		return unregisterWindowsShellIntegration(instDir)
-	}); err != nil {
-		return err
+	if !isInstalledUninstaller(exePath, instDir) {
+		// External uninstaller binary (e.g. Zan-Setup.exe _?=...): remove owned files,
+		// unregister HKCU, remove instDir\Uninstall.exe while `.zan-installed` is
+		// still held for retry safety, then remove instDir only if empty.
+		if err := installer.CleanupOwnedFilesWithHook(instDir, sharedLockPath, func() error {
+			if err := unregisterWindowsShellIntegration(instDir); err != nil {
+				return err
+			}
+			uninstPath := filepath.Join(instDir, "Uninstall.exe")
+			if err := os.Remove(uninstPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove %s: %w", uninstPath, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		_ = removeEmptyDirOnly(instDir)
+		sweepStaleSelfDeleteHelpers()
+		return nil
 	}
 
-	scheduleSelfDelete(exePath, instDir)
-	return nil
+	// Running as <instDir>\Uninstall.exe: keep `.zan-installed` intact while handing
+	// off Uninstall.exe removal to an exclusive temp helper. If handoff fails,
+	// `.zan-installed` stays on disk so uninstall reports an error and can be retried.
+	return installer.CleanupOwnedFilesKeepMarker(instDir, sharedLockPath, func() error {
+		if err := unregisterWindowsShellIntegration(instDir); err != nil {
+			return err
+		}
+		return handoffSelfDelete(exePath, instDir)
+	})
 }
 
 // launchEmbeddedUI extracts the SHA-256 verified Pion + Invar native GPU UI
@@ -207,6 +249,14 @@ func main() {
 		os.Exit(1)
 	}
 	opts := parseSetupArgs(os.Args[1:], getRawCommandLine())
+
+	if opts.CleanupSelf {
+		if err := runSelfDeleteCleanup(opts.ParentPID, opts.CleanupTarget, opts.CleanupDir, opts.CleanupToken); err != nil {
+			fmt.Fprintf(os.Stderr, "self-delete cleanup failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// If invoked as Uninstall.exe without explicit flags, default to uninstall.
 	if !opts.Uninstall && !opts.InstallPipe && strings.EqualFold(filepath.Base(exePath), "Uninstall.exe") {

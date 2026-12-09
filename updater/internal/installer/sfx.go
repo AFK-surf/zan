@@ -1038,6 +1038,8 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 		rollback()
 		return "", err
 	}
+	// Cancel any pending uninstall self-delete handoff from a prior uninstall in instDir.
+	_ = os.Remove(filepath.Join(instDir, UninstallHandoffFile))
 
 	if hooks != nil && hooks.PostActivate != nil {
 		if onProgress != nil {
@@ -1280,7 +1282,28 @@ func CleanupOwnedFiles(instDir string) error {
 // `.zan-installed`, removes exact owned payload dirs & root files, runs
 // `beforeRemoveMarker` (e.g. HKCU registry unregistration), and ONLY removes
 // `.zan-installed` after EVERY step succeeds so retries stay possible on failure.
+const (
+	// UninstallHandoffFile records an in-progress native self-delete handoff
+	// bound to a verified uninstall transaction under `.install.lock`.
+	UninstallHandoffFile = ".zan-uninstall-handoff"
+)
+
+// CleanupOwnedFilesWithHook removes ONLY directories and root files owned by Zan,
+// runs beforeRemoveMarker while `.zan-installed` and `.install.lock` are still held,
+// and removes `.zan-installed` last.
 func CleanupOwnedFilesWithHook(instDir, lockPath string, beforeRemoveMarker func() error) error {
+	return cleanupOwnedFilesImpl(instDir, lockPath, beforeRemoveMarker, false)
+}
+
+// CleanupOwnedFilesKeepMarker behaves like CleanupOwnedFilesWithHook, except it
+// leaves `.zan-installed` on disk when beforeDone hands off Uninstall.exe
+// self-deletion to an out-of-process cleanup helper (which verifies the marker
+// and handoff token before removing Uninstall.exe and `.zan-installed`).
+func CleanupOwnedFilesKeepMarker(instDir, lockPath string, beforeDone func() error) error {
+	return cleanupOwnedFilesImpl(instDir, lockPath, beforeDone, true)
+}
+
+func cleanupOwnedFilesImpl(instDir, lockPath string, beforeRemoveMarker func() error, keepMarker bool) error {
 	if fi, err := os.Lstat(instDir); err != nil || !fi.IsDir() {
 		return fmt.Errorf("install directory %q is not accessible", instDir)
 	}
@@ -1385,9 +1408,11 @@ func CleanupOwnedFilesWithHook(instDir, lockPath string, beforeRemoveMarker func
 		}
 	}
 
-	// Only remove the ownership marker AFTER all owned payloads & registry cleanup succeeded.
-	if err := os.Remove(filepath.Join(instDir, MarkerFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove %s: %w", MarkerFile, err)
+	if !keepMarker {
+		// Only remove the ownership marker AFTER all owned payloads & registry cleanup succeeded.
+		if err := os.Remove(filepath.Join(instDir, MarkerFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", MarkerFile, err)
+		}
 	}
 	removeRootLock = true
 	return nil
