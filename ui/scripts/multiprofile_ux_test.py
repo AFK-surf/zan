@@ -66,6 +66,8 @@ HARNESS_CODE = (
 #include <utility>
 #include <vector>
 
+#define BUILDFLAG(x) 0
+
 using std::string;
 
 namespace {
@@ -288,8 +290,10 @@ struct Widget {
   int show_calls = 0;
   int hide_calls = 0;
   int activate_calls = 0;
+  bool minimized = false;
   bool IsActive() const { return active; }
   bool IsVisible() const { return visible; }
+  bool IsMinimized() const { return minimized; }
   void Show() { visible = true; ++show_calls; }
   void Hide() { visible = false; ++hide_calls; }
   void Activate() { active = true; ++activate_calls; }
@@ -470,6 +474,7 @@ struct OverlayHarness {
   bool Hide() { return HideInternal(/*restore_member_focus=*/true); }
   bool HideInternal(bool restore_member_focus) {
     ++hide_calls;
+    const bool weak_self = true;
 """
     + take(
         OVERLAY_SRC.split("bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {", 1)[1],
@@ -781,7 +786,15 @@ int main() {
   ov.Hide();
   Expect(mem_w.activate_calls == prior_act + 1,
          "2d: explicit Hide() restores focus to visible active Member");
+  // Non-Windows single-window mode leaves key-window handoff to platform orderOut:
+  // (0 redundant host_w.Activate() calls):
   ZanWindowGroupManager::GetInstance()->groups.clear();
+  host_w.active = false;
+  host_w.visible = true;
+  const int prior_host_act = host_w.activate_calls;
+  ov.Hide();
+  Expect(host_w.activate_calls == prior_host_act,
+         "2e: non-Windows single-window Hide() does not override platform key-window handoff");
 
   // =========================================================================
   // 3. [P1] External tiling moving Member snaps back + non-host destroy safe
@@ -1334,6 +1347,16 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
         "void ZanOverlayWidget::OnWidgetActivationChanged(",
         "void ZanOverlayWidget::OnWidgetDestroying(",
     )
+    hide_internal_body = take(
+        src.split("bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {", 1)[1],
+        "  if (!IsShowing()) {",
+        "  if (invar_surface_id_ > 0) {",
+    )
+    overlay_close_branch = take(
+        src.split("void ZanOverlayWidget::HandleInvarInvoke(", 1)[1],
+        '  if (method == "overlayClose") {',
+        "  if (invar_sidebar_) {\n    invar_sidebar_->HandleOverlayInvokeJson(",
+    ).rsplit("  base::WeakPtr<ZanOverlayWidget>", 1)[0]
     probe_src = (
         r"""#include <cstdint>
 #include <cstdio>
@@ -1341,6 +1364,8 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
+#include <string>
 
 #define BUILDFLAG(x) 1
 #define CALLBACK
@@ -1357,6 +1382,7 @@ using UINT_PTR = uintptr_t;
 
 constexpr UINT WM_SETFOCUS = 0x0007u;
 constexpr UINT WM_NCDESTROY = 0x0082u;
+constexpr UINT GA_ROOT = 2u;
 
 namespace base {
 struct RepeatingClosure {
@@ -1422,23 +1448,37 @@ struct PaintAsActiveLock {
 struct Widget {
   bool visible = true;
   bool active = true;
+  bool minimized = false;
   int layout_calls = 0;
   int show_calls = 0;
+  int hide_calls = 0;
   int stack_calls = 0;
   int activate_calls = 0;
   int lock_live_count = 0;
   std::function<void()> on_set_bounds;
   std::function<void()> on_lock_paint_as_active;
+  std::function<void()> on_hide;
+  std::function<void()> on_activate;
   bool IsVisible() const { return visible; }
   bool IsActive() const { return active; }
+  bool IsMinimized() const { return minimized; }
   int GetClientAreaBoundsInScreen() const { return 1; }
   void SetBounds(int) {
     if (on_set_bounds) on_set_bounds();
   }
   void LayoutRootViewIfNecessary() { ++layout_calls; }
-  void Show() { ++show_calls; }
+  void Show() { visible = true; ++show_calls; }
+  void Hide() {
+    visible = false;
+    ++hide_calls;
+    if (auto cb = on_hide) cb();
+  }
   void StackAtTop() { ++stack_calls; }
-  void Activate() { ++activate_calls; }
+  void Activate() {
+    active = true;
+    ++activate_calls;
+    if (auto cb = on_activate) cb();
+  }
   std::unique_ptr<PaintAsActiveLock> LockPaintAsActive() {
     auto lock = std::make_unique<PaintAsActiveLock>(&lock_live_count);
     if (on_lock_paint_as_active) on_lock_paint_as_active();
@@ -1467,6 +1507,12 @@ HWND HWNDForWidget(Widget* w) { return static_cast<HWND>(w); }
 
 static void* g_fake_child_nv = reinterpret_cast<void*>(0xC0FFEEu);
 static HWND g_os_focus = nullptr;
+static HWND g_os_foreground = nullptr;
+static HWND g_child_parent_hwnd = nullptr;
+static std::map<HWND, HWND> g_root_ancestor_map;
+static std::set<HWND> g_destroyed_hwnds;
+static int g_set_focus_calls = 0;
+static int g_invoke_reply_calls = 0;
 static int g_focus_native_calls = 0;
 static void* g_last_focused_nv = nullptr;
 static bool g_window_valid = true;
@@ -1495,8 +1541,28 @@ bool RemoveWindowSubclass(HWND h, SUBCLASSPROC p, UINT_PTR id) {
   g_subclass = {};
   return true;
 }
-bool IsWindow(HWND h) { return h != nullptr && g_window_valid; }
+bool IsWindow(HWND h) {
+  return h != nullptr && g_window_valid && !g_destroyed_hwnds.contains(h);
+}
 HWND GetFocus() { return g_os_focus; }
+HWND GetForegroundWindow() { return g_os_foreground; }
+HWND GetAncestor(HWND h, UINT flags) {
+  if (flags == GA_ROOT) {
+    auto it = g_root_ancestor_map.find(h);
+    if (it != g_root_ancestor_map.end()) return it->second;
+  }
+  return h;
+}
+bool IsChild(HWND parent, HWND child) {
+  return parent != nullptr && child == g_fake_child_nv &&
+         parent == g_child_parent_hwnd;
+}
+HWND SetFocus(HWND h) {
+  HWND prev = g_os_focus;
+  g_os_focus = h;
+  ++g_set_focus_calls;
+  return prev;
+}
 LRESULT DefSubclassProc(HWND, UINT, WPARAM, LPARAM) { return 0; }
 
 void DispatchWinMsg(HWND h, UINT msg) {
@@ -1535,7 +1601,11 @@ struct ZanInvarLoader {
   }
   bool is_loaded() const { return loaded; }
   static void* NativeViewFn(int32_t id) { return id > 0 ? g_fake_child_nv : nullptr; }
+  static void InvokeReplyFn(int32_t, uint64_t, int32_t, const char*, uint32_t) {
+    ++g_invoke_reply_calls;
+  }
   auto native_view() const { return &NativeViewFn; }
+  auto invoke_reply() const { return &InvokeReplyFn; }
 };
 
 static int g_sync_native_bounds_calls = 0;
@@ -1553,6 +1623,24 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*) {
         + r"""
 class ZanOverlayWidget {
  public:
+  struct MockSidebar {
+    int stop_omnibox_calls = 0;
+    void StopOmniboxSession() { ++stop_omnibox_calls; }
+  };
+  struct ZanWindowGroup {
+    views::Widget* active_mw = nullptr;
+    views::Widget* GetActiveMemberWidget() const { return active_mw; }
+  };
+  struct ZanWindowGroupManager {
+    ZanWindowGroup* active_group = nullptr;
+    static ZanWindowGroupManager* GetInstance() {
+      static ZanWindowGroupManager mgr;
+      return &mgr;
+    }
+    ZanWindowGroup* GetGroupForHost(void*) const { return active_group; }
+  };
+  void* browser_ = nullptr;
+  MockSidebar* invar_sidebar_ = nullptr;
   std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
   views::Widget* browser_widget_ = nullptr;
   views::NativeViewHost* invar_host_ = nullptr;
@@ -1570,6 +1658,18 @@ class ZanOverlayWidget {
   bool RunShowLockAndPresent(views::Widget* browser_widget) {
 """
         + show_lock_and_present
+        + r"""
+  }
+  bool Hide() { return RunHideInternalWin(/*restore_member_focus=*/true); }
+  bool RunHideInternalWin(bool restore_member_focus) {
+"""
+        + hide_internal_body
+        + r"""
+    return true;
+  }
+  void RunOverlayCloseInvoke(uint64_t req_id, const std::string& method) {
+"""
+        + overlay_close_branch
         + r"""
   }
   void HideIfFocusMovedToBrowser() {}
@@ -1890,6 +1990,178 @@ int main() {
               ZanWinVsyncPump::Get()->kicked_keys.front() == expected_key &&
               ZanWinVsyncPump::Get()->kicked_keys.back() == expected_key,
           "Production Show()/KickVsyncPump() kicks ZanWinVsyncPump with exact overlay key");
+  }
+
+  // 19. Production Win32 HideInternal() focus restoration after WS_EX_TOOLWINDOW
+  //     SWP_NOACTIVATE hide (real Win11 Gate 2 GetGUIThreadInfo P0 regression).
+  {
+    views::Widget bw;
+    bw.visible = true;
+    bw.active = false;
+    ZanOverlayWidget::MockSidebar sb;
+    ZanOverlayWidget ov_h;
+    ov_h.browser_widget_ = &bw;
+    ov_h.invar_sidebar_ = &sb;
+    ov_h.widget_->visible = true;
+    ov_h.widget_->active = true;
+    g_os_foreground = views::HWNDForWidget(ov_h.widget_.get());
+    g_child_parent_hwnd = views::HWNDForWidget(ov_h.widget_.get());
+    g_os_focus = g_fake_child_nv;
+    bw.on_activate = [&]() { g_os_foreground = views::HWNDForWidget(&bw); };
+    const int prev_set_focus = g_set_focus_calls;
+    const bool hid = ov_h.RunHideInternalWin(/*restore_member_focus=*/true);
+    Check(hid && sb.stop_omnibox_calls == 1 && bw.activate_calls == 1 &&
+              g_os_foreground == views::HWNDForWidget(&bw) &&
+              g_os_focus == views::HWNDForWidget(&bw) &&
+              g_set_focus_calls == prev_set_focus + 1,
+          "Win32 HideInternal restores foreground and moves Win32 focus off hidden child HWND to browser");
+
+    // External app holds foreground -> zero focus theft:
+    ov_h.widget_->visible = true;
+    ov_h.widget_->active = false;
+    bw.active = false;
+    int ext_marker = 0;
+    g_os_foreground = &ext_marker;
+    g_os_focus = nullptr;
+    const int before_ext_act = bw.activate_calls;
+    const int before_ext_foc = g_set_focus_calls;
+    ov_h.RunHideInternalWin(/*restore_member_focus=*/true);
+    Check(bw.activate_calls == before_ext_act &&
+              g_set_focus_calls == before_ext_foc &&
+              g_os_foreground == &ext_marker,
+          "Win32 HideInternal does not steal foreground from external app");
+
+    // Minimized browser window -> MUST NOT un-minimize:
+    ov_h.widget_->visible = true;
+    ov_h.widget_->active = true;
+    bw.minimized = true;
+    g_os_foreground = views::HWNDForWidget(ov_h.widget_.get());
+    g_os_focus = g_fake_child_nv;
+    const int before_min_act = bw.activate_calls;
+    ov_h.RunHideInternalWin(/*restore_member_focus=*/true);
+    Check(bw.activate_calls == before_min_act,
+          "Win32 HideInternal does not activate a minimized browser widget");
+    bw.minimized = false;
+
+    // 19b. Hide() hands foreground to another window -> 0 old host Activate/SetFocus:
+    {
+      views::Widget old_browser;
+      views::Widget new_win;
+      ZanOverlayWidget ov_ho;
+      ov_ho.browser_widget_ = &old_browser;
+      g_os_foreground = views::HWNDForWidget(ov_ho.widget_.get());
+      g_os_focus = g_os_foreground;
+      ov_ho.widget_->on_hide = [&]() {
+        ov_ho.widget_->active = false;
+        g_os_foreground = views::HWNDForWidget(&new_win);
+        g_os_focus = views::HWNDForWidget(&new_win);
+      };
+      const int prev_foc = g_set_focus_calls;
+      ov_ho.RunHideInternalWin(/*restore_member_focus=*/true);
+      Check(old_browser.activate_calls == 0 && g_set_focus_calls == prev_foc &&
+                g_os_foreground == views::HWNDForWidget(&new_win),
+            "Win32 HideInternal skips Activate/SetFocus when Hide() hands foreground to another window");
+    }
+
+    // 19b2. Hide() leaves transient null foreground (OS window handoff) -> 0 Activate/SetFocus:
+    {
+      views::Widget old_browser;
+      ZanOverlayWidget ov_null_fg;
+      ov_null_fg.browser_widget_ = &old_browser;
+      g_os_foreground = views::HWNDForWidget(ov_null_fg.widget_.get());
+      g_os_focus = g_os_foreground;
+      ov_null_fg.widget_->on_hide = [&]() {
+        ov_null_fg.widget_->active = false;
+        g_os_foreground = nullptr;
+        g_os_focus = nullptr;
+      };
+      const int prev_foc = g_set_focus_calls;
+      ov_null_fg.RunHideInternalWin(/*restore_member_focus=*/true);
+      Check(old_browser.activate_calls == 0 && g_set_focus_calls == prev_foc,
+            "Win32 HideInternal skips Activate/SetFocus when GetForegroundWindow() is nullptr during handoff");
+    }
+
+    // 19c. Activate() fails to take foreground while another thread holds focus:
+    {
+      views::Widget bw_fail;
+      views::Widget other_thread_win;
+      ZanOverlayWidget ov_nf;
+      ov_nf.browser_widget_ = &bw_fail;
+      g_os_foreground = views::HWNDForWidget(ov_nf.widget_.get());
+      g_os_focus = g_os_foreground;
+      bw_fail.on_activate = [&]() {
+        g_os_foreground = views::HWNDForWidget(&other_thread_win);
+        g_os_focus = nullptr;
+      };
+      const int prev_foc = g_set_focus_calls;
+      ov_nf.RunHideInternalWin(/*restore_member_focus=*/true);
+      Check(bw_fail.activate_calls == 1 && g_set_focus_calls == prev_foc,
+            "Win32 HideInternal does not call SetFocus when target does not own foreground after Activate()");
+    }
+
+    // 19d. Split View member: destroy inside Activate() -> 0 UAF; alive child
+    //      member resolves foreground via GA_ROOT host HWND and receives SetFocus.
+    {
+      views::Widget host_top;
+      auto split_member = std::make_unique<views::Widget>();
+      HWND member_hwnd = views::HWNDForWidget(split_member.get());
+      g_root_ancestor_map[member_hwnd] = views::HWNDForWidget(&host_top);
+      ZanOverlayWidget::ZanWindowGroup grp{split_member.get()};
+      ZanOverlayWidget::ZanWindowGroupManager::GetInstance()->active_group = &grp;
+      ZanOverlayWidget ov_sp;
+      ov_sp.browser_widget_ = &host_top;
+      g_os_foreground = views::HWNDForWidget(ov_sp.widget_.get());
+      g_child_parent_hwnd = views::HWNDForWidget(ov_sp.widget_.get());
+      g_os_focus = g_fake_child_nv;
+      split_member->on_activate = [&]() {
+        g_destroyed_hwnds.insert(member_hwnd);
+        grp.active_mw = nullptr;
+        split_member.reset();
+      };
+      const int prev_foc = g_set_focus_calls;
+      ov_sp.RunHideInternalWin(/*restore_member_focus=*/true);
+      Check(!split_member && g_set_focus_calls == prev_foc,
+            "Win32 HideInternal handles Split member destroy inside Activate() with 0 UAF");
+      g_destroyed_hwnds.erase(member_hwnd);
+      g_root_ancestor_map.erase(member_hwnd);
+
+      views::Widget alive_member;
+      HWND alive_hwnd = views::HWNDForWidget(&alive_member);
+      g_root_ancestor_map[alive_hwnd] = views::HWNDForWidget(&host_top);
+      grp.active_mw = &alive_member;
+      ZanOverlayWidget ov_sp2;
+      ov_sp2.browser_widget_ = &host_top;
+      g_os_foreground = views::HWNDForWidget(ov_sp2.widget_.get());
+      g_child_parent_hwnd = views::HWNDForWidget(ov_sp2.widget_.get());
+      g_os_focus = g_fake_child_nv;
+      alive_member.on_activate = [&]() {
+        g_os_foreground = views::HWNDForWidget(&host_top);
+      };
+      const int prev_foc2 = g_set_focus_calls;
+      ov_sp2.RunHideInternalWin(/*restore_member_focus=*/true);
+      Check(alive_member.activate_calls == 1 && g_os_focus == alive_hwnd &&
+                g_set_focus_calls == prev_foc2 + 1,
+            "Win32 HideInternal resolves Split member foreground via GA_ROOT and moves SetFocus to member");
+      g_root_ancestor_map.erase(alive_hwnd);
+      ZanOverlayWidget::ZanWindowGroupManager::GetInstance()->active_group = nullptr;
+    }
+
+    // 19e. HandleInvarInvoke("overlayClose") with non-zero req_id when Hide()
+    //      synchronously destroys ZanOverlayWidget -> 0 UAF and 0 stale reply:
+    {
+      views::Widget bw_close;
+      auto owned_close = std::make_unique<ZanOverlayWidget>();
+      owned_close->browser_widget_ = &bw_close;
+      g_os_foreground = views::HWNDForWidget(owned_close->widget_.get());
+      g_os_focus = g_os_foreground;
+      bw_close.on_activate = [&]() { owned_close.reset(); };
+      const int prev_replies = g_invoke_reply_calls;
+      owned_close->RunOverlayCloseInvoke(/*req_id=*/42u, "overlayClose");
+      Check(!owned_close && g_invoke_reply_calls == prev_replies,
+            "HandleInvarInvoke(overlayClose) checks weak_self after Hide() with 0 UAF and 0 stale reply");
+    }
+
+    g_child_parent_hwnd = nullptr;
   }
 
   std::printf("OVERLAY_FOCUS_SUBCLASS_PROBE_PASS checks=%d\n", g_checks);
