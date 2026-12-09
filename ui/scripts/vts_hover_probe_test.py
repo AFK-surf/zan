@@ -55,6 +55,13 @@ struct Rect {
     return p.x() >= X && p.x() < X + W && p.y() >= Y && p.y() < Y + H;
   }
 };
+inline Rect IntersectRects(const Rect& a, const Rect& b) {
+  const int l = a.x() > b.x() ? a.x() : b.x();
+  const int t = a.y() > b.y() ? a.y() : b.y();
+  const int r = (a.x() + a.width()) < (b.x() + b.width()) ? (a.x() + a.width()) : (b.x() + b.width());
+  const int bt = (a.y() + a.height()) < (b.y() + b.height()) ? (a.y() + a.height()) : (b.y() + b.height());
+  return (r > l && bt > t) ? Rect{l, t, r - l, bt - t} : Rect{0, 0, 0, 0};
+}
 }  // namespace gfx
 
 namespace base {
@@ -74,6 +81,14 @@ template <class A, class B> int BindOnce(A, B) { return 0; }
 }  // namespace base
 
 namespace ui {
+enum class EventType {
+  kMouseEntered,
+  kMouseMoved,
+  kMouseDragged,
+  kMouseExited,
+  kMousePressed,
+  kMouseReleased,
+};
 enum {
   EF_LEFT_MOUSE_BUTTON = 1,
   EF_RIGHT_MOUSE_BUTTON = 2,
@@ -82,9 +97,15 @@ enum {
 struct Event {
   gfx::Point p;
   int fl = 0;
+  EventType ev_type = EventType::kMouseMoved;
+  int changed = 0;
   int flags() const { return fl; }
+  EventType type() const { return ev_type; }
   bool IsLocatedEvent() const { return true; }
+  bool IsMouseEvent() const { return true; }
   const Event* AsLocatedEvent() const { return this; }
+  const Event* AsMouseEvent() const { return this; }
+  int changed_button_flags() const { return changed; }
   gfx::Point root_location() const { return p; }
 };
 }  // namespace ui
@@ -93,6 +114,7 @@ struct Browser {
   int origin_x = 100;
   int width() const { return 1000; }
   int height() const { return 800; }
+  gfx::Rect GetBoundsInScreen() const { return gfx::Rect{origin_x, 0, width(), height()}; }
   int browser() const { return 1; }
 };
 
@@ -124,9 +146,11 @@ struct Widget {
   bool active = true;
   bool maximized = false;
   bool fullscreen = false;
+  bool mouse_button_down = false;
   bool ShouldPaintAsActive() const { return active; }
   bool IsMaximized() const { return maximized; }
   bool IsFullscreen() const { return fullscreen; }
+  bool IsMouseButtonDown() const { return mouse_button_down; }
 };
 
 struct ShellCardView {
@@ -211,39 +235,41 @@ struct Harness {
 
 int main() {
   Harness h;
-  // 1. Physical left edge (x=1 inside window at origin_x=100):
+  // 1. Zen 0ms immediate reveal on physical left edge (x=1 inside window at origin_x=100):
   //    Cocoa delivers widget-local (1, 300); Aura delivers screen (101, 300).
 #if TEST_IS_MAC
   h.OnEvent({{1, 300}, 0});
 #else
   h.OnEvent({{101, 300}, 0});
 #endif
-  assert(h.edge_hover_timer_.IsRunning());
+  assert(h.expand_calls == 1 && h.expanded);
+  assert(!h.edge_hover_timer_.IsRunning());
 
-  // Dragging across edge (mouse button held) must stop timer.
+  // Dragging across edge (mouse button held) must NEVER expand:
+  h.expanded = false;
 #if TEST_IS_MAC
   h.OnEvent({{1, 300}, ui::EF_LEFT_MOUSE_BUTTON});
 #else
   h.OnEvent({{101, 300}, ui::EF_LEFT_MOUSE_BUTTON});
 #endif
-  assert(!h.edge_hover_timer_.IsRunning());
+  assert(h.expand_calls == 1 && !h.expanded);
 
-  // 2. User explicitly disables Expand on hover -> neither OnEvent nor timer expands.
+  // 2. User explicitly disables Expand on hover -> neither OnEvent nor TriggerFlyout expands.
   h.s.expand_on_hover = false;
 #if TEST_IS_MAC
   h.OnEvent({{1, 300}, 0});
 #else
   h.OnEvent({{101, 300}, 0});
 #endif
-  assert(!h.edge_hover_timer_.IsRunning());
+  assert(h.expand_calls == 1 && !h.expanded);
   display::Screen::Get()->p = {101, 300};
   h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 0 && !h.expanded);
+  assert(h.expand_calls == 1 && !h.expanded);
 
-  // Re-enable -> timer fire expands cleanly.
+  // Re-enable -> TriggerFlyoutIfStillInEdge expands cleanly.
   h.s.expand_on_hover = true;
   h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 1 && h.expanded);
+  assert(h.expand_calls == 2 && h.expanded);
 
   // 3. M159 KeepCurrentState lock (e.g. link drag): CheckFlyoutExit routes
   //    through try_collapse_cb_ -> stays expanded and keeps poll alive!
@@ -279,164 +305,162 @@ int main() {
   assert(!h.outside_since_.has_value());
 
   // 5. Windowed mode vs maximized mode leading-edge hover trigger:
-  //    Windowed (maximized=false) must enter inner [0, 10) strip to arm (x=-2
-  //    alone never arms!), then moving onto Win32 HTLEFT border (x=-2) while
-  //    armed MUST keep the 60ms dwell timer alive and expand; moving to x=-5
-  //    or pressing a button cancels.
+  //    Windowed (maximized=false): x=-2 mousemove never expands; x=9 expands immediately;
+  //    kMouseExited crossing left edge (x=-2) also reveals immediately (Zen _getCrossedEdge parity),
+  //    unless mouse button is held or window is maximized!
   h.expanded = false;
   h.s.collapsed = true;
   h.s.expand_on_hover = true;
   h.v.w.maximized = false;
   h.v.w.fullscreen = false;
-  h.edge_hover_timer_.Stop();
+  const int before_win = h.expand_calls;
 #if TEST_IS_MAC
   h.OnEvent({{-2, 300}, 0});
+  assert(h.expand_calls == before_win && !h.expanded);
+  h.OnEvent({{9, 300}, 0});
 #else
   h.OnEvent({{98, 300}, 0});
-#endif
-  assert(!h.edge_hover_timer_.IsRunning());
-#if TEST_IS_MAC
-  h.OnEvent({{9, 300}, 0});
-#else
+  assert(h.expand_calls == before_win && !h.expanded);
   h.OnEvent({{109, 300}, 0});
 #endif
-  assert(h.edge_hover_timer_.IsRunning());
-  // Second OnEvent at x=-2 (outer slop) while armed keeps dwell timer alive:
-#if TEST_IS_MAC
-  h.OnEvent({{-2, 300}, 0});
-#else
-  h.OnEvent({{98, 300}, 0});
-#endif
-  assert(h.edge_hover_timer_.IsRunning());
-  display::Screen::Get()->p = {98, 300};
-  h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 2 && h.expanded);
-  // Dragging in outer slop or moving to x=-5 cancels an armed timer:
-  h.expanded = false;
-#if TEST_IS_MAC
-  h.OnEvent({{9, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{-2, 300}, ui::EF_LEFT_MOUSE_BUTTON});
-  assert(!h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{9, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{-5, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
-#else
-  h.OnEvent({{109, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{98, 300}, ui::EF_LEFT_MOUSE_BUTTON});
-  assert(!h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{109, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{95, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
-#endif
-  display::Screen::Get()->p = {95, 300};
-  h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 2 && !h.expanded);
-  // Maximized mode uses a 6 DIP trigger strip [0, 6) matching the exact
-  // non-content inset border (zero webpage overlap) with 2 DIP outer dwell
-  // slop [-2, 6), rejecting x=6/9 and x=-3:
-  h.v.w.maximized = true;
-#if TEST_IS_MAC
-  h.OnEvent({{9, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{6, 300}, 0});
-#else
-  h.OnEvent({{109, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{106, 300}, 0});
-#endif
-  assert(!h.edge_hover_timer_.IsRunning());
-#if TEST_IS_MAC
-  h.OnEvent({{5, 300}, 0});
-#else
-  h.OnEvent({{105, 300}, 0});
-#endif
-  assert(h.edge_hover_timer_.IsRunning());
-#if TEST_IS_MAC
-  h.OnEvent({{-2, 300}, 0});
-#else
-  h.OnEvent({{98, 300}, 0});
-#endif
-  assert(h.edge_hover_timer_.IsRunning());
-#if TEST_IS_MAC
-  h.OnEvent({{-3, 300}, 0});
-#else
-  h.OnEvent({{97, 300}, 0});
-#endif
-  assert(!h.edge_hover_timer_.IsRunning());
-  display::Screen::Get()->p = {97, 300};
-  h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 2 && !h.expanded);
+  assert(h.expand_calls == before_win + 1 && h.expanded);
 
-  // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[40, 792))
-  // or bottom 8 DIP margin (y=796) collapses flyout cleanly after 150ms:
-  h.v.card.bounds = gfx::Rect{100, 40, 240, 752};
-  for (int y_margin : {4, 20, 796}) {
-    h.expanded = true;
-    h.outside_since_.reset();
-    display::Screen::Get()->p = {220, y_margin};
-    base::now = 1000;
-    h.CheckFlyoutExit();
-    base::now = 1150;
-    h.CheckFlyoutExit();
-    assert(!h.expanded);
-  }
-  // Inside actual laid-out card (y=40..791) stays expanded:
-  h.expanded = true;
+  // Fast flick exiting left edge in windowed mode -> kMouseExited reveals!
+  // Native Cocoa/Win32 kMouseExited carries flags==0 even while dragging out,
+  // so Widget::IsMouseButtonDown() (AppKit pressedMouseButtons / Aura Env)
+  // authoritatively suppresses drag-out without homemade button-cache drift
+  // (including macOS Control+LeftClick logical-right vs physical-left release).
+  h.expanded = false;
+  h.v.w.mouse_button_down = true;
+#if TEST_IS_MAC
+  h.OnEvent({{-2, 300}, 0, ui::EventType::kMouseExited});  // native flags==0 drag-out!
+  assert(!h.expanded);
+  // Release all buttons (including after macOS Ctrl+Click) -> Widget reports false:
+  h.v.w.mouse_button_down = false;
+  h.OnEvent({{-2, 5}, 0, ui::EventType::kMouseExited});
+  h.OnEvent({{-2, 795}, 0, ui::EventType::kMouseExited});
+  assert(!h.expanded);
+  h.OnEvent({{-2, 300}, 0, ui::EventType::kMouseExited});
+#else
+  h.OnEvent({{98, 300}, 0, ui::EventType::kMouseExited});  // native flags==0 drag-out!
+  assert(!h.expanded);
+  h.v.w.mouse_button_down = false;
+  h.OnEvent({{98, 5}, 0, ui::EventType::kMouseExited});
+  h.OnEvent({{98, 795}, 0, ui::EventType::kMouseExited});
+  assert(!h.expanded);
+  h.OnEvent({{98, 300}, 0, ui::EventType::kMouseExited});
+#endif
+  assert(h.expand_calls == before_win + 2 && h.expanded);
+
+  // Windowed outside-left 120 DIP keep-alive keeps flyout open at x=origin_x-80,
+  // while x=origin_x-130 collapses cleanly after 150ms:
+  h.v.card.bounds = gfx::Rect{108, 8, 232, 784};
   h.outside_since_.reset();
-  display::Screen::Get()->p = {220, 40};
-  base::now = 1000;
+  display::Screen::Get()->p = {20, 300};  // origin_x(100) - 80
+  base::now = 700;
   h.CheckFlyoutExit();
-  base::now = 1300;
+  base::now = 950;
   h.CheckFlyoutExit();
   assert(h.expanded);
-  h.v.card.bounds = gfx::Rect{100, 8, 240, 784};
+  display::Screen::Get()->p = {-30, 300};  // origin_x(100) - 130
+  base::now = 1000;
+  h.CheckFlyoutExit();
+  base::now = 1150;
+  h.CheckFlyoutExit();
+  assert(!h.expanded);
+
+  // Maximized mode uses a 6 DIP trigger strip [0, 6) matching the exact
+  // non-content inset border (zero webpage overlap), rejecting x=6/9 and kMouseExited:
+  h.v.w.maximized = true;
+  const int before_max = h.expand_calls;
+#if TEST_IS_MAC
+  h.OnEvent({{9, 300}, 0});
+  h.OnEvent({{6, 300}, 0});
+  h.OnEvent({{-2, 300}, 0, ui::EventType::kMouseExited});
+  assert(h.expand_calls == before_max && !h.expanded);
+  h.OnEvent({{5, 300}, 0});
+#else
+  h.OnEvent({{109, 300}, 0});
+  h.OnEvent({{106, 300}, 0});
+  h.OnEvent({{98, 300}, 0, ui::EventType::kMouseExited});
+  assert(h.expand_calls == before_max && !h.expanded);
+  h.OnEvent({{105, 300}, 0});
+#endif
+  assert(h.expand_calls == before_max + 1 && h.expanded);
+
+  // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[40, 792))
+  // or bottom 8 DIP margin (y=796) collapses flyout cleanly after 150ms in BOTH windowed & maximized:
+  h.v.card.bounds = gfx::Rect{108, 40, 232, 752};
+  for (bool is_max : {false, true}) {
+    h.v.w.maximized = is_max;
+    for (int y_margin : {4, 20, 796}) {
+      h.expanded = true;
+      h.outside_since_.reset();
+      display::Screen::Get()->p = {220, y_margin};
+      base::now = 2000;
+      h.CheckFlyoutExit();
+      base::now = 2150;
+      h.CheckFlyoutExit();
+      assert(!h.expanded);
+    }
+  }
+  // Inside actual laid-out card (y=40..791) or leading 8 DIP gap (x=100, y=100) stays expanded:
+  h.v.w.maximized = false;
+  for (gfx::Point p : {gfx::Point{220, 40}, gfx::Point{100, 100}}) {
+    h.expanded = true;
+    h.outside_since_.reset();
+    display::Screen::Get()->p = p;
+    base::now = 2000;
+    h.CheckFlyoutExit();
+    base::now = 2300;
+    h.CheckFlyoutExit();
+    assert(h.expanded);
+  }
+  h.v.card.bounds = gfx::Rect{108, 8, 232, 784};
   h.expanded = false;
 
   // Fullscreen omits 6 DIP webpage inset -> tight 4 DIP trigger [0, 4), rejecting x=4/5:
   h.v.w.maximized = false;
   h.v.w.fullscreen = true;
-  h.edge_hover_timer_.Stop();
+  const int before_fs = h.expand_calls;
 #if TEST_IS_MAC
   h.OnEvent({{5, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{4, 300}, 0});
+  assert(h.expand_calls == before_fs && !h.expanded);
   h.OnEvent({{3, 300}, 0});
 #else
   h.OnEvent({{105, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{104, 300}, 0});
+  assert(h.expand_calls == before_fs && !h.expanded);
   h.OnEvent({{103, 300}, 0});
 #endif
-  assert(h.edge_hover_timer_.IsRunning());
-  h.edge_hover_timer_.Stop();
+  assert(h.expand_calls == before_fs + 1 && h.expanded);
+  h.expanded = false;
   h.v.w.fullscreen = false;
 
   // 6. RTL leading-edge trigger: x=1 on left does NOT trigger; x=992 on right
-  //    arms in windowed mode, second move to outer border x=1002 stays armed and expands!
+  //    reveals immediately in windowed mode, and kMouseExited at x=1002 also reveals!
   base::i18n::g_is_rtl = true;
   h.expanded = false;
   h.s.collapsed = true;
   h.s.expand_on_hover = true;
+  const int before_rtl = h.expand_calls;
 #if TEST_IS_MAC
   h.OnEvent({{1, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
+  assert(h.expand_calls == before_rtl && !h.expanded);
   h.OnEvent({{992, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{1002, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
+  assert(h.expand_calls == before_rtl + 1 && h.expanded);
+  h.expanded = false;
+  h.OnEvent({{1002, 300}, 0, ui::EventType::kMouseExited});
 #else
   h.OnEvent({{101, 300}, 0});
-  assert(!h.edge_hover_timer_.IsRunning());
+  assert(h.expand_calls == before_rtl && !h.expanded);
   h.OnEvent({{1092, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
-  h.OnEvent({{1102, 300}, 0});
-  assert(h.edge_hover_timer_.IsRunning());
+  assert(h.expand_calls == before_rtl + 1 && h.expanded);
+  h.expanded = false;
+  h.OnEvent({{1102, 300}, 0, ui::EventType::kMouseExited});
 #endif
-  display::Screen::Get()->p = {1102, 300};
-  h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 3 && h.expanded);
+  assert(h.expand_calls == before_rtl + 2 && h.expanded);
   base::i18n::g_is_rtl = false;
 
   return 0;
@@ -600,7 +624,7 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) ->
     split_tok = "  LayoutSuperclass<views::View>(this);\n"
     _, post_layout_snippet = full_v6_block.split(split_tok, 1)
 
-    layout_anchor = "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V1"
+    layout_anchor = "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2"
     la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
     la_end = apply_src.index("      }`,", la_start) + len("      }")
     tabbed_layout_snippet = apply_src[la_start:la_end]
@@ -1608,6 +1632,100 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
+def run_zen_curve_continuity_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Directly compiles the production `ZanFlyoutCurveState` + `ComputeZanHoverWidthFactor`
+    helpers extracted from `engine/scripts/apply-patches.mjs` and verifies:
+      1) Uninterrupted reveal hits Zen's ~1.0109 peak at t=0.73 and settles to 1.0;
+      2) Uninterrupted hide finishes by 150ms (u=0.75 of 200ms) with zero overshoot;
+      3) Mid-flight reversal (expand->collapse and collapse->expand) across raw in
+         (0, 1) has <1e-9 first-frame discontinuity AND strictly monotonic progress
+         toward the new target (catching regressions that anchor to raw_hover_width);
+      4) Compiles warning-free under -Wunsafe-buffer-usage -Werror on Clang."""
+    apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    s1 = apply_src.index("struct ZanFlyoutCurveState")
+    e1 = apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)
+    struct_def = apply_src[s1:e1]
+    s2 = apply_src.index("double InvertZanShortExpandTween")
+    e2 = apply_src.index("}`,\n      \"tabbed_layout:zen_flyout_curve_helpers\"", s2) + 1
+    helpers = apply_src[s2:e2]
+    probe = r'''
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+
+namespace gfx {
+struct Tween {
+  enum Type { EASE_IN_OUT_EMPHASIZED };
+  static double CalculateValue(Type, double t) {
+    // Asymmetric emphasized ease approximating M159's three-point Bezier.
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    return t < 0.35 ? 2.8 * t * t : 1.0 - std::pow(1.0 - t, 3.0) * 1.65;
+  }
+};
+}  // namespace gfx
+
+namespace browser_animations {
+constexpr gfx::Tween::Type kShortExpandTween = gfx::Tween::EASE_IN_OUT_EMPHASIZED;
+constexpr int kShortExpandHideMs = 200;
+}  // namespace browser_animations
+''' + struct_def + helpers + r'''
+int main() {
+  ZanFlyoutCurveState open_st, close_st;
+  double peak = 0.0;
+  for (int i = 0; i <= 100; ++i) {
+    const double u = i / 100.0;
+    const double raw = gfx::Tween::CalculateValue(browser_animations::kShortExpandTween, u);
+    const double f = ComputeZanHoverWidthFactor(raw, true, false, &open_st);
+    if (f > peak) peak = f;
+  }
+  assert(peak > 1.008 && peak < 1.015);
+  assert(ComputeZanHoverWidthFactor(1.0, false, false, &open_st) == 1.0);
+
+  for (int i = 0; i <= 100; ++i) {
+    const double u = i / 100.0;
+    const double raw = 1.0 - gfx::Tween::CalculateValue(browser_animations::kShortExpandTween, u);
+    const double f = ComputeZanHoverWidthFactor(raw, false, true, &close_st);
+    assert(f <= 1.0001 && f >= -0.0001);
+    if (i >= 75) assert(f <= 0.005);
+  }
+  assert(ComputeZanHoverWidthFactor(0.0, false, false, &close_st) == 0.0);
+
+  // Mid-flight reversals across interior raw values:
+  // 0.000000 DIP first-frame discontinuity + subsequent frames move strictly toward target!
+  for (double raw : {0.1, 0.25, 0.5, 0.75, 0.9}) {
+    ZanFlyoutCurveState st;
+    const double f_open = ComputeZanHoverWidthFactor(raw, true, false, &st);
+    const double f_rev_close_0 = ComputeZanHoverWidthFactor(raw, false, true, &st);
+    assert(std::fabs(f_open - f_rev_close_0) < 1e-9);
+    const double next_close_raw = raw * 0.7;
+    const double f_rev_close_1 = ComputeZanHoverWidthFactor(next_close_raw, false, true, &st);
+    assert(f_rev_close_1 < f_rev_close_0 && f_rev_close_1 > 0.0);
+
+    const double f_rev_open_0 = ComputeZanHoverWidthFactor(next_close_raw, true, false, &st);
+    assert(std::fabs(f_rev_close_1 - f_rev_open_0) < 1e-9);
+    const double next_open_raw = next_close_raw + (1.0 - next_close_raw) * 0.3;
+    const double f_rev_open_1 = ComputeZanHoverWidthFactor(next_open_raw, true, false, &st);
+    assert(f_rev_open_1 > f_rev_open_0);
+  }
+  return 0;
+}
+'''
+    src = td / "zen_curve_continuity_probe.cc"
+    exe = td / "zen_curve_continuity_probe"
+    src.write_text(probe, encoding="utf-8")
+    ver = subprocess.run([CXX, "--version"], capture_output=True, text=True).stdout.lower()
+    extra_warn = ["-Wunsafe-buffer-usage"] if "clang" in ver else []
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", *extra_warn, "-Werror", *sanitize, str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
 def main() -> int:
     methods = extract_helper_methods()
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
@@ -1640,7 +1758,8 @@ def main() -> int:
         run_post_layout_radii_timing_probe(td_path, sanitize)
         run_child_hwnd_serializer_probe(td_path, sanitize)
         run_input_subclass_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer, input_subclass)")
+        run_zen_curve_continuity_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity)")
     return 0
 
 

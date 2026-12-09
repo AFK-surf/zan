@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -53,20 +54,131 @@ inline constexpr int kZanLeftEdgeHoverTriggerWidthMaximizedDip = 6;
 inline constexpr int kZanLeftEdgeHoverTriggerWidthWindowedDip = 10;
 inline constexpr int kZanLeftEdgeHoverOuterSlopMaximizedDip = 2;
 inline constexpr int kZanLeftEdgeHoverOuterSlopWindowedDip = 4;
-inline constexpr int kZanLeftEdgeHoverDwellMs = 35;
+// Zen compact-mode parity (`zen.view.compact.hover-hack-delay = 0ms`):
+// reveal immediately on leading-edge touch (while still rejecting button-down
+// drags so text selection / window resize never pops the flyout).
+inline constexpr int kZanLeftEdgeHoverDwellMs = 0;
 inline constexpr int kZanLeftEdgeHoverTriggerWidthDip =
     kZanLeftEdgeHoverTriggerWidthMaximizedDip;
 
-// Floating card geometry for hover-expanded flyout sidebars (ensures a distinct
-// floating rounded card even when maximized where M159's CustomCornersBackground
-// reports 0 DIP radii).
+// Zen compact-mode asymmetric flyout animation timing and outside-window
+// keep-alive margins (`sidebar.inc.css` + `ZenCompactMode.mjs` /
+// `ZenMouseTrackerWin.cpp`).
+inline constexpr double kZanFlyoutRevealDurationMs = 250.0;
+inline constexpr double kZanFlyoutHideDurationMs = 150.0;
+inline constexpr int kZanFlyoutExitDebounceMs = 150;
+inline constexpr int kZanFlyoutOutsideLeadingKeepAliveDip = 120;
+inline constexpr int kZanFlyoutOutsideVerticalKeepAliveDip = 24;
+
+// Floating card geometry for hover-expanded flyout sidebars (8 DIP margins on
+// top, bottom, and leading edge + 12 DIP all-4-corner rounded floating card).
 inline constexpr int kZanFlyoutVerticalInsetDip = 8;
+inline constexpr int kZanFlyoutLeadingMarginDip = 8;
 inline constexpr int kZanFlyoutMinCornerRadiusDip = 12;
 
 inline int FlyoutCardVerticalInsetDip(int region_height_dip) {
   return (region_height_dip > 2 * kZanFlyoutVerticalInsetDip + 80)
              ? kZanFlyoutVerticalInsetDip
              : 0;
+}
+
+inline int FlyoutCardLeadingMarginDip(int target_width_dip) {
+  return (target_width_dip > kZanFlyoutLeadingMarginDip + 160)
+             ? kZanFlyoutLeadingMarginDip
+             : 0;
+}
+
+// Zen `sidebar.inc.css` damped-spring reveal curve sampled at Zen's exact
+// upstream keyframes (t=0%->0, 10%->0.189, 20%->0.497, 30%->0.743,
+// 50%->0.971, 73%->1.0109 ~1.1% gentle overshoot, 100%->1.0) using smooth
+// cubic Hermite interpolation (C1 continuous, fast start, silky settle).
+inline double EvaluateZenFlyoutRevealCurve(double t) {
+  if (t <= 0.0) {
+    return 0.0;
+  }
+  if (t >= 1.0) {
+    return 1.0;
+  }
+  struct Keyframe {
+    double x;
+    double y;
+    double m;  // C1 tangent dy/dx
+  };
+  static constexpr std::array<Keyframe, 7> kKeys = {{
+      {0.00, 0.0000, 1.35},
+      {0.10, 0.1890, 2.75},
+      {0.20, 0.4970, 2.85},
+      {0.30, 0.7430, 1.95},
+      {0.50, 0.9710, 0.55},
+      {0.73, 1.0109, 0.00},
+      {1.00, 1.0000, 0.00},
+  }};
+  for (size_t i = 0; i + 1 < kKeys.size(); ++i) {
+    if (t <= kKeys[i + 1].x) {
+      const double h = kKeys[i + 1].x - kKeys[i].x;
+      const double u = (t - kKeys[i].x) / h;
+      const double u2 = u * u;
+      const double u3 = u2 * u;
+      const double h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+      const double h10 = u3 - 2.0 * u2 + u;
+      const double h01 = -2.0 * u3 + 3.0 * u2;
+      const double h11 = u3 - u2;
+      return h00 * kKeys[i].y + h10 * h * kKeys[i].m +
+             h01 * kKeys[i + 1].y + h11 * h * kKeys[i + 1].m;
+    }
+  }
+  return 1.0;
+}
+
+// Exact CSS `ease` (`cubic-bezier(0.25, 0.1, 0.25, 1.0)`) for Zen's crisp
+// 150ms flyout hide transition.
+inline double EvaluateZenFlyoutHideCurve(double t) {
+  if (t <= 0.0) {
+    return 0.0;
+  }
+  if (t >= 1.0) {
+    return 1.0;
+  }
+  // Control points: P0=(0,0), P1=(0.25,0.1), P2=(0.25,1.0), P3=(1,1).
+  auto sample_x = [](double s) {
+    const double inv = 1.0 - s;
+    return 3.0 * inv * inv * s * 0.25 + 3.0 * inv * s * s * 0.25 + s * s * s;
+  };
+  auto sample_dx = [](double s) {
+    const double inv = 1.0 - s;
+    return 3.0 * inv * inv * 0.25 + 6.0 * inv * s * 0.0 + 3.0 * s * s * 0.75;
+  };
+  auto sample_y = [](double s) {
+    const double inv = 1.0 - s;
+    return 3.0 * inv * inv * s * 0.1 + 3.0 * inv * s * s * 1.0 + s * s * s;
+  };
+  double s = t;
+  for (int i = 0; i < 6; ++i) {
+    const double err = sample_x(s) - t;
+    const double d = sample_dx(s);
+    if (std::fabs(d) < 1e-6) {
+      break;
+    }
+    s = std::clamp(s - err / d, 0.0, 1.0);
+  }
+  return std::clamp(sample_y(s), 0.0, 1.0);
+}
+
+// Continuous asymmetric flyout progress evaluator supporting seamless mid-flight
+// reversal (e.g. re-entering edge mid-collapse) with zero jump.
+inline double EvaluateZenFlyoutTransition(double from_progress,
+                                          bool expanding,
+                                          double elapsed_ms) {
+  const double safe_from = std::clamp(from_progress, 0.0, 1.05);
+  const double safe_ms = elapsed_ms > 0.0 ? elapsed_ms : 0.0;
+  if (expanding) {
+    const double t = std::clamp(safe_ms / kZanFlyoutRevealDurationMs, 0.0, 1.0);
+    const double curve = EvaluateZenFlyoutRevealCurve(t);
+    return safe_from + (1.0 - safe_from) * curve;
+  }
+  const double t = std::clamp(safe_ms / kZanFlyoutHideDurationMs, 0.0, 1.0);
+  const double ease = EvaluateZenFlyoutHideCurve(t);
+  return safe_from * (1.0 - ease);
 }
 
 inline bool IsPointInsideFlyoutCard(int cursor_x,
@@ -82,6 +194,90 @@ inline bool IsPointInsideFlyoutCard(int cursor_x,
   return cursor_x >= region_x && cursor_x < region_x + region_w &&
          cursor_y >= region_y + v_inset &&
          cursor_y < region_y + region_h - v_inset;
+}
+
+// Keep-alive hit test for hover-expanded flyout cards:
+// - Always keeps alive inside the laid-out floating card rectangle.
+// - Also covers the 8 DIP leading floating margin between window edge and card
+//   so slamming the pointer to screen edge (x = 0) never collapses the card.
+// - In windowed mode while active, extends Zen's outside-leading-edge buffer
+//   (120 DIP horizontal, 24 DIP vertical) so Win11's invisible DWM resize
+//   border never drops hover.
+inline bool IsPointInFlyoutKeepAliveZone(int cursor_x,
+                                         int cursor_y,
+                                         int card_x,
+                                         int card_y,
+                                         int card_w,
+                                         int card_h,
+                                         int window_x,
+                                         int window_w,
+                                         bool is_rtl,
+                                         bool is_maximized_or_fullscreen,
+                                         bool window_active) {
+  if (card_w <= 0 || card_h <= 0) {
+    return false;
+  }
+  const bool in_card = cursor_x >= card_x && cursor_x < card_x + card_w &&
+                       cursor_y >= card_y && cursor_y < card_y + card_h;
+  if (in_card) {
+    return true;
+  }
+  if (!window_active || window_w <= 0) {
+    return false;
+  }
+  const int win_right = window_x + window_w;
+  // Leading 8 DIP floating gap between the window edge and the card stays alive
+  // only within the card's vertical span so moving into the top caption bar or
+  // bottom margin inside the window always collapses cleanly.
+  if (cursor_y >= card_y && cursor_y < card_y + card_h) {
+    if (is_rtl ? (cursor_x >= card_x + card_w && cursor_x < win_right)
+               : (cursor_x >= window_x && cursor_x < card_x)) {
+      return true;
+    }
+  }
+  // Outside the leading window edge, keep a Zen-style grace buffer so flicking
+  // past the border does not prematurely collapse the flyout.
+  const int outer_x = is_maximized_or_fullscreen
+                          ? kZanLeftEdgeHoverOuterSlopMaximizedDip
+                          : kZanFlyoutOutsideLeadingKeepAliveDip;
+  const int outer_y = is_maximized_or_fullscreen
+                          ? 0
+                          : kZanFlyoutOutsideVerticalKeepAliveDip;
+  if (cursor_y < card_y - outer_y || cursor_y >= card_y + card_h + outer_y) {
+    return false;
+  }
+  if (is_rtl) {
+    return cursor_x >= win_right && cursor_x < win_right + outer_x;
+  }
+  return cursor_x >= window_x - outer_x && cursor_x < window_x;
+}
+
+// Zen `_getCrossedEdge()` parity: when the mouse exits a windowed browser
+// across its leading edge (fast flick past Win11's invisible left resize
+// border), reveal the collapsed flyout immediately.
+inline bool IsLeadingEdgeExitReveal(int x_dip,
+                                    int y_dip,
+                                    int view_width_dip,
+                                    int view_height_dip,
+                                    bool has_mouse_button_down,
+                                    bool is_rtl,
+                                    bool is_maximized_or_fullscreen) {
+  if (has_mouse_button_down || is_maximized_or_fullscreen ||
+      view_width_dip <= 0 || view_height_dip <= 0 ||
+      y_dip < 0 || y_dip >= view_height_dip) {
+    return false;
+  }
+  const int band = kZanLeftEdgeHoverTriggerWidthWindowedDip;
+  // Zen `_getCrossedEdge()` checks ["top", "bottom", "left", "right"] in order,
+  // so exiting within `band` DIP of top or bottom corners wins over leading edge.
+  const int clamped_y = std::clamp(y_dip, 0, view_height_dip);
+  if (clamped_y <= band || (view_height_dip - clamped_y) <= band) {
+    return false;
+  }
+  if (is_rtl) {
+    return x_dip >= view_width_dip - band;
+  }
+  return x_dip <= band;
 }
 
 // Minimum interval (ms) between Win32 child-HWND input VSync pump kicks so
@@ -199,20 +395,31 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
     return SidebarShellLayout{true, 0, safe_top, avail_w, shell_h, 0, 0};
   }
 
-  // Flyout targets Chromium's hover-flyout width (`default_uncollapsed_width`,
-  // 240 DIP) so resizing the docked sidebar wider (e.g. 320 DIP) never leaves
-  // the left edge clipped when flying out. Docked collapse/expand animates at
-  // the docked target width.
-  const int base_target =
+  // Flyout targets a constant floating card width (`default_uncollapsed_width -
+  // leading_margin`, e.g. 232 DIP inside Chromium's 240 DIP flyout band) so:
+  // - resizing the docked sidebar wider never clips the flyout,
+  // - width stays 100% constant during reveal/overshoot/hide (0 Pion reflow),
+  // - at settled progress=1.0 (`avail_w == 240`), `slide_x == +8 DIP` gives a
+  //   crisp 8 DIP leading floating margin (and +11 DIP at 1.1% spring peak).
+  // Docked collapse/expand animates at the docked target width.
+  const int flyout_margin =
+      is_flying_out ? FlyoutCardLeadingMarginDip(default_uncollapsed_width_dip)
+                    : 0;
+  const int full_w =
       is_flying_out
-          ? (default_uncollapsed_width_dip > region_width_dip
-                 ? default_uncollapsed_width_dip
-                 : region_width_dip)
-          : ((uncollapsed_width_dip > region_width_dip ? uncollapsed_width_dip
-                                                       : region_width_dip) -
-             safe_resize_w);
-  const int full_w = base_target > avail_w ? base_target : avail_w;
-  const int slide_x = avail_w - full_w;  // <= 0, right edge aligns with avail_w
+          ? (default_uncollapsed_width_dip > flyout_margin
+                 ? (default_uncollapsed_width_dip - flyout_margin)
+                 : avail_w)
+          : (((uncollapsed_width_dip > region_width_dip
+                   ? uncollapsed_width_dip
+                   : region_width_dip) -
+              safe_resize_w) > avail_w
+                 ? ((uncollapsed_width_dip > region_width_dip
+                         ? uncollapsed_width_dip
+                         : region_width_dip) -
+                    safe_resize_w)
+                 : avail_w);
+  const int slide_x = avail_w - full_w;
   const int v_inset = is_flying_out ? FlyoutCardVerticalInsetDip(shell_h) : 0;
   const int final_y = safe_top + v_inset;
   const int final_h = shell_h - 2 * v_inset;
