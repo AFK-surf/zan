@@ -25,6 +25,8 @@
 #include "ui/views/view.h"
 
 #if BUILDFLAG(IS_WIN)
+#include <windows.h>
+
 #include <commctrl.h>
 #include <dwmapi.h>
 #include "ui/views/win/hwnd_util.h"
