@@ -4542,3 +4542,112 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
   debug_assert(tcb.contrast_faults().length() == 0, "c7 command bar dark contrast == 0")
   tcb.dispose()
 }
+
+test "Cycle 8: non-nested sibling lays_out_alone boundaries across Tab Search, Command Bar, sidebar rows, and Address Bar plus deferred title scan" {
+  // 1. Tab Search wide (1280x900) & narrow (440x640): long/CJK/blank titles, deferred "New Tab" matching,
+  //    active "Current tab" pill flips inside sibling mid, archived closed rows, and Light/Dark contrast == 0.
+  let ts_calls : Array[String] = []
+  let ts_store = SidebarStore::new(808, fn(m, p) { ts_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let ts_snap_json =
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":3002,\"activeUrl\":\"https://docs.example.com/long/path\"," +
+    "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\"}," +
+    "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Engineering\",\"profileId\":\"Default\"}]," +
+    "\"archivedTotalCount\":2,\"archivedTabs\":[" +
+    "{\"id\":\"ar-1\",\"title\":\"Archived Release Checklist — Very Long Summary Title For Ellipsis\",\"url\":\"https://archive.example.com/release/1\"}," +
+    "{\"id\":\"ar-2\",\"title\":\"中文归档标签页设计评审\",\"url\":\"https://archive.example.com/cn/2\"}" +
+    "],\"tabs\":[" +
+    "{\"id\":3001,\"title\":\"Pull Request #3001 — Extremely Long Repository Title That Must Ellipsize Cleanly Without Clipping\",\"url\":\"https://github.com/org/repo/pull/3001\",\"spaceId\":\"sp-1\",\"audible\":true}," +
+    "{\"id\":3002,\"title\":\"Docs Guide #3002 — Architecture Overview\",\"url\":\"https://docs.example.com/guide/3002\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":3003,\"title\":\"中文标题渲染与布局边界验证\",\"url\":\"https://spec.example.org/cn/3003\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":3004,\"title\":\"\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":3005,\"title\":\"\",\"url\":\"https://bare-url.example.net/path\",\"spaceId\":\"sp-1\"}" +
+    "]}"
+  ts_store.apply_snapshot(parse_snapshot_json(ts_snap_json))
+
+  // Deferred tab_display_title scan parity: blank chrome://newtab/ matches "new tab", blank https URL matches host.
+  ts_store.tab_search_field.set("new tab")
+  let nt_res = ov_build_tab_search_results(ts_store)
+  debug_assert(nt_res.open_items.length() == 1 && nt_res.open_items[0].id == "3004" && nt_res.open_items[0].title == "New Tab", "deferred scan matches blank chrome://newtab/ as New Tab")
+  ts_store.tab_search_field.set("bare-url")
+  let bu_res = ov_build_tab_search_results(ts_store)
+  debug_assert(bu_res.open_items.length() == 1 && bu_res.open_items[0].id == "3005" && bu_res.open_items[0].title == "https://bare-url.example.net/path", "deferred scan matches blank-title URL tab")
+  ts_store.tab_search_field.set("")
+
+  let tts = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, ts_store) },
+    w=1280.0,
+    h=900.0,
+    theme=lg::ui_theme,
+    corners_held=false,
+    fanout_limit=64,
+  )
+  tts.run_for(250.0)
+  debug_assert(tts.contrast_faults().length() == 0, "c8 wide tab search light contrast == 0")
+  lg::assert_no_nested_glass(tts, label="c8_ts_wide_light")
+  debug_assert(tts.find("Current tab") is Some(_), "c8 wide tab search shows Current tab pill")
+  debug_assert(tts.query(view::Role::Button, label="Close Tab") is Some(_), "c8 selected open row shows Close Tab in x_slot")
+
+  // Flip queries across active/inactive & open/archived rows so sibling mid + favicon_tile + space_label relayout cleanly.
+  ts_store.tab_search_field.set("Docs Guide")
+  tts.draw()
+  debug_assert(tts.find("Current tab") is Some(_), "c8 filtered active row keeps Current tab pill inside sibling mid")
+  ts_store.tab_search_field.set("Pull Request")
+  tts.draw()
+  debug_assert(tts.find("Current tab") is None, "c8 switching to non-active row collapses Current tab pill cleanly")
+  ts_store.tab_search_field.set("archive.example.com")
+  tts.draw()
+  debug_assert(tts.query(view::Role::Button, label="Reopen 中文归档标签页设计评审") is Some(_), "c8 closed row sibling mid renders CJK archived tab")
+  ts_store.dark_mode.set(true)
+  ts_store.tab_search_field.set("")
+  tts.run_for(250.0)
+  debug_assert(tts.contrast_faults().length() == 0, "c8 wide tab search dark contrast == 0")
+  tts.dispose()
+
+  // Narrow viewport (440x640) hides subtitle cleanly without clipping or words_over.
+  ts_store.dark_mode.set(false)
+  let tts_narrow = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, ts_store) },
+    w=440.0,
+    h=640.0,
+    theme=lg::ui_theme,
+    corners_held=false,
+    fanout_limit=64,
+  )
+  tts_narrow.run_for(250.0)
+  debug_assert(tts_narrow.contrast_faults().length() == 0, "c8 narrow tab search light contrast == 0")
+  tts_narrow.dispose()
+
+  // 2. Sidebar tab-row fw + Address Bar tw relayout boundaries under dynamic title/URL edits & Light/Dark.
+  let sb_store = SidebarStore::new(809, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let make_c8_sb = fn(dark : Bool, url : String, title : String, audible : Bool) -> String {
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"darkMode\":\{dark},\"activeTabId\":4001,\"activeUrl\":\"\{url}\",\"sidebarWidth\":240," +
+    "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"tabs\":[" +
+    "{\"id\":4001,\"title\":\"\{title}\",\"url\":\"\{url}\",\"spaceId\":\"sp-1\",\"audible\":\{audible}}," +
+    "{\"id\":4002,\"title\":\"Short Tab\",\"url\":\"https://two.example.com\",\"spaceId\":\"sp-1\"}" +
+    "]}"
+  }
+  sb_store.apply_snapshot(parse_snapshot_json(make_c8_sb(false, "https://very-long-subdomain.enterprise.example.com/docs", "Initial Long Sidebar Title With Ellipsis Check", false)))
+  let tsb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  tsb.run_for(250.0)
+  lg::assert_apple_ui(tsb, label="c8_sidebar_light")
+  debug_assert(tsb.contrast_faults().length() == 0, "c8 sidebar light contrast == 0")
+
+  // Dynamic title + URL + audio edits inside fw & Address Bar tw relayout boundaries.
+  sb_store.apply_snapshot(parse_snapshot_json(make_c8_sb(false, "https://another-host.example.org/p/2", "中文侧栏动态更新标题验证", true)))
+  tsb.draw()
+  debug_assert(tsb.find("中文侧栏动态更新标题验证") is Some(_), "c8 sidebar fw updates CJK title cleanly")
+  debug_assert(tsb.query(view::Role::Button, label="Mute 中文侧栏动态更新标题验证") is Some(_), "c8 audio speaker mounts beside fw")
+
+  sb_store.apply_snapshot(parse_snapshot_json(make_c8_sb(true, "about:blank", "New Tab", false)))
+  tsb.run_for(250.0)
+  debug_assert(tsb.contrast_faults().length() == 0, "c8 sidebar dark blank contrast == 0")
+  tsb.dispose()
+}

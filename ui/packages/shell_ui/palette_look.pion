@@ -229,6 +229,7 @@ pub fn shell_palette_row(
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .height(view::Live::Is(Some(PALETTE_ROW_H)))
       .rigid()
+      .lays_out_alone()
       // SP_12 each side inside SP_4 row container = SP_16 total inset, matching the input icon's exact rail.
       .padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0)))
       .gap(view::Live::Is(SP_12))
