@@ -10,6 +10,8 @@ on:
       - "engine/overlay/**"
       - "scripts/release/**"
       - ".github/workflows/ci.yml"
+      - ".github/scripts/ensure-win-unzip.sh"
+      - ".github/scripts/test-ensure-win-unzip.sh"
   push:
     branches: [main]
     paths:
@@ -48,17 +50,17 @@ jobs:
           CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"
           echo "Changed files:"
           echo "${CHANGED}"
-          if echo "${CHANGED}" | grep -qE '^(updater/|installer/|engine/scripts/|engine/overlay/|scripts/release/|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(updater/|installer/|engine/scripts/|engine/overlay/|scripts/release/|\.github/workflows/ci\.yml|\.github/scripts/(test-)?ensure-win-unzip\.sh)'; then
             echo "updater=true" >> "$GITHUB_OUTPUT"
           else
             echo "updater=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/cmd/zan-launcher|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/cmd/zan-launcher|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml|\.github/scripts/(test-)?ensure-win-unzip\.sh)'; then
             echo "installer=true" >> "$GITHUB_OUTPUT"
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?ensure-win-unzip\.sh)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -133,6 +135,7 @@ jobs:
             node --check scripts/release/package-win-sfx.mjs
             node --check scripts/release/publish-r2-release.mjs
             node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs
+            sh .github/scripts/test-ensure-win-unzip.sh
           ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
           rc=0
           wait "$p_go" || rc=1
@@ -271,6 +274,19 @@ jobs:
       - name: Fetch WebView2 SDK header for Invar Windows host
         shell: bash
         run: |
+          set -euo pipefail
+          . .github/scripts/ensure-win-unzip.sh
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] || [ "$ENSURE_WIN_UNZIP_INSTALLED" = "1" ]; then
+            _smoke="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/unzip-smoke.XXXXXX")"
+            trap 'rm -rf "$_smoke"' EXIT
+            mkdir -p "$_smoke/src/build/native/include" "$_smoke/out"
+            printf '/* smoke */\n' > "$_smoke/src/build/native/include/WebView2.h"
+            (cd "$_smoke/src" && python -m zipfile -c "$(cygpath -w "$_smoke/t.nupkg")" build)
+            ENSURE_WIN_UNZIP_FORCE=1 ENSURE_WIN_UNZIP_DIR="$_smoke/shim" ENSURE_WIN_UNZIP_NO_GITHUB_PATH=1 . .github/scripts/ensure-win-unzip.sh
+            (cd "$_smoke/out" && "$_smoke/shim/unzip" -q ../t.nupkg)
+            grep -q 'smoke' "$_smoke/out/build/native/include/WebView2.h"
+            echo "ensure-win-unzip windows smoke ok (installed=$ENSURE_WIN_UNZIP_INSTALLED)"
+          fi
           (cd installer/deps/invar && sh packages/host/tools/fetch-webview2.sh)
           echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
 
@@ -818,6 +834,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          . .github/scripts/ensure-win-unzip.sh
           bash ui/scripts/fetch-deps.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
           echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
