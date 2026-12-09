@@ -490,6 +490,93 @@ struct OverlayHarness {
   }
 };
 
+// =========================================================================
+// B02-b: Production FocusInvarSurface + OnWidgetActivationChanged harness
+// =========================================================================
+struct FakeNativeViewHost {
+  bool focused = false;
+  int request_focus_calls = 0;
+  std::function<void()> on_focus;
+  bool HasFocus() const { return focused; }
+  void RequestFocus() {
+    ++request_focus_calls;
+    focused = true;
+    if (on_focus) on_focus();
+  }
+};
+
+struct FakeInvarLoader {
+  bool loaded = true;
+  void* fake_nv = reinterpret_cast<void*>(0x1234);
+  bool is_loaded() const { return loaded; }
+  auto native_view() const {
+    return [this](int32_t) -> void* { return fake_nv; };
+  }
+  static FakeInvarLoader* Get() {
+    static FakeInvarLoader inst;
+    return &inst;
+  }
+};
+using ZanInvarLoader = FakeInvarLoader;
+
+int g_focus_native_calls = 0;
+void* g_last_focused_nv = nullptr;
+void FocusInvarNativeViewPlatform(FakeNativeViewHost*, void* nv) {
+  ++g_focus_native_calls;
+  g_last_focused_nv = nv;
+}
+
+struct OverlayFocusHarness {
+  std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
+  views::Widget* browser_widget_ = nullptr;
+  FakeNativeViewHost* invar_host_ = nullptr;
+  int32_t invar_surface_id_ = 1;
+  bool invar_attached_ = true;
+  bool focusing_invar_surface_ = false;
+  bool showing_ = true;
+  int delayed_hide_posts = 0;
+
+  bool IsShowing() const { return showing_; }
+
+  void FocusInvarSurface(bool request_view_focus) {
+"""
+    + take(
+        OVERLAY_SRC,
+        "  if (focusing_invar_surface_ || !IsShowing() || !invar_attached_ ||",
+        "}\n\nvoid ZanOverlayWidget::OnInvarHostFocused()",
+    )
+    + r"""
+  }
+  void HandleParentNativeSetFocus() {
+"""
+    + take(
+        OVERLAY_SRC.split("void ZanOverlayWidget::HandleParentNativeSetFocus() {", 1)[1],
+        "  if (!IsShowing() || !widget_ || !widget_->IsActive()) {",
+        "}\n\nvoid ZanOverlayWidget::FocusInvarSurface(",
+    )
+    + r"""
+  }
+  void OnInvarHostFocused() {
+"""
+    + take(
+        OVERLAY_SRC.split("void ZanOverlayWidget::OnInvarHostFocused() {", 1)[1],
+        "  FocusInvarSurface(/*request_view_focus=*/false);",
+        "}\n\nvoid ZanOverlayWidget::HideIfFocusMovedToBrowser()",
+    )
+    + r"""
+  }
+  void SimulateActivationChanged(views::Widget* widget, bool active) {
+"""
+    + take(
+        OVERLAY_SRC.split("void ZanOverlayWidget::OnWidgetActivationChanged(", 1)[1],
+        "  if (!IsShowing()) {",
+        "  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(",
+    )
+    + r"""
+    ++delayed_hide_posts;
+  }
+};
+
 // Extract real ResolveCommandId from zan_invar_sidebar.cc:
 """
     + take(
@@ -781,6 +868,87 @@ int main() {
   Expect(mem_w.activate_calls == prior_act + 1,
          "2d: explicit Hide() restores focus to visible active Member");
   ZanWindowGroupManager::GetInstance()->groups.clear();
+
+  // B02-b: Child-HWND / first-responder focus guard on Show, OnFocus, Activation
+  FakeNativeViewHost fake_host;
+  OverlayFocusHarness ofh;
+  ofh.browser_widget_ = &host_w;
+  ofh.invar_host_ = &fake_host;
+  fake_host.on_focus = [&]() { ofh.OnInvarHostFocused(); };
+
+  g_focus_native_calls = 0;
+  g_last_focused_nv = nullptr;
+  // 2e: Show / FocusInvarSurface(true) with synchronous OnFocus callback MUST NOT
+  // recurse and MUST call FocusInvarNativeViewPlatform exactly once.
+  ofh.FocusInvarSurface(true);
+  Expect(fake_host.request_focus_calls == 1 && g_focus_native_calls == 1 &&
+             g_last_focused_nv == FakeInvarLoader::Get()->fake_nv,
+         "2e: FocusInvarSurface(true) guards OnFocus re-entrancy and focuses once");
+
+  // 2f: Direct Views OnFocus restoration forwards to native child without RequestFocus loop.
+  fake_host.on_focus();
+  Expect(fake_host.request_focus_calls == 1 && g_focus_native_calls == 2,
+         "2f: OnInvarHostFocused forwards to native child without re-calling RequestFocus");
+
+  // 2g: Overlay re-activation re-focuses native child and schedules 0 hides.
+  fake_host.focused = false;
+  ofh.SimulateActivationChanged(ofh.widget_.get(), /*active=*/true);
+  Expect(fake_host.request_focus_calls == 2 && g_focus_native_calls == 3 &&
+             ofh.delayed_hide_posts == 0,
+         "2g: OnWidgetActivationChanged(overlay, true) restores native child focus");
+
+  // 2h: Overlay deactivation schedules hide without touching native focus.
+  ofh.SimulateActivationChanged(ofh.widget_.get(), /*active=*/false);
+  Expect(g_focus_native_calls == 3 && ofh.delayed_hide_posts == 1,
+         "2h: OnWidgetActivationChanged(overlay, false) schedules hide only");
+
+  // 2i: Hidden / detached / invalid surface / unloaded loader NEVER call FocusInvarNativeViewPlatform.
+  ofh.showing_ = false;
+  ofh.OnInvarHostFocused();
+  ofh.SimulateActivationChanged(ofh.widget_.get(), /*active=*/true);
+  ofh.HandleParentNativeSetFocus();
+  ofh.showing_ = true;
+  ofh.invar_attached_ = false;
+  ofh.FocusInvarSurface(true);
+  ofh.invar_attached_ = true;
+  ofh.invar_surface_id_ = -1;
+  ofh.FocusInvarSurface(true);
+  ofh.invar_surface_id_ = 1;
+  FakeInvarLoader::Get()->loaded = false;
+  const int req_before_unloaded = fake_host.request_focus_calls;
+  ofh.FocusInvarSurface(true);
+  ofh.OnInvarHostFocused();
+  ofh.HandleParentNativeSetFocus();
+  FakeInvarLoader::Get()->loaded = true;
+  Expect(g_focus_native_calls == 3 &&
+             fake_host.request_focus_calls == req_before_unloaded,
+         "2i: hidden/detached/invalid surface/unloaded loader never refocuses Views or native child");
+
+  // 2j (Astra R1 P1): While overlay stays active & Views host STILL has focus,
+  // Win32 WM_SETFOCUS landing on the parent overlay HWND (where M159
+  // DesktopWindowTreeHostWin::HandleNativeFocus is a no-op) MUST immediately
+  // return native focus to the Invar child HWND via HandleParentNativeSetFocus.
+  ofh.showing_ = true;
+  ofh.widget_->active = true;
+  fake_host.focused = true;
+  void* parent_hwnd = ofh.widget_.get();
+  g_last_focused_nv = parent_hwnd;
+  const int req_before_wm = fake_host.request_focus_calls;
+  ofh.HandleParentNativeSetFocus();
+  Expect(g_focus_native_calls == 4 &&
+             g_last_focused_nv == FakeInvarLoader::Get()->fake_nv &&
+             fake_host.request_focus_calls == req_before_wm,
+         "2j: parent WM_SETFOCUS while active restores child HWND focus without Views churn");
+
+  // 2k: Deactivated or hidden overlay MUST NOT steal focus back on parent WM_SETFOCUS.
+  ofh.widget_->active = false;
+  g_last_focused_nv = parent_hwnd;
+  ofh.HandleParentNativeSetFocus();
+  ofh.widget_->active = true;
+  ofh.showing_ = false;
+  ofh.HandleParentNativeSetFocus();
+  Expect(g_focus_native_calls == 4 && g_last_focused_nv == parent_hwnd,
+         "2k: inactive or hidden overlay ignores parent WM_SETFOCUS");
 
   // =========================================================================
   // 3. [P1] External tiling moving Member snaps back + non-host destroy safe

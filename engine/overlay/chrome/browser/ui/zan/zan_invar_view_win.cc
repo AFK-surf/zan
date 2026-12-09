@@ -91,7 +91,10 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   if (!native_view) {
     return;
   }
-  SetFocus(static_cast<HWND>(native_view));
+  HWND child = static_cast<HWND>(native_view);
+  if (IsWindow(child) && GetFocus() != child) {
+    SetFocus(child);
+  }
 }
 
 }  // namespace zan
