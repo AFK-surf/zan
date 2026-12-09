@@ -423,6 +423,7 @@ void TestChildHwndShortcutForwardingPolicy() {
   assert(ShouldForwardChildHwndKeyToParent('F', true, false, false, false));   // Ctrl+F
   assert(ShouldForwardChildHwndKeyToParent('S', true, false, false, false));   // Ctrl+S (Save Page)
   assert(ShouldForwardChildHwndKeyToParent('S', true, false, true, false));    // Ctrl+Shift+S (Toggle Sidebar)
+  assert(ShouldForwardChildHwndKeyToParent('C', true, false, true, false));    // Ctrl+Shift+C (Quick Copy URL)
   assert(ShouldForwardChildHwndKeyToParent(0xBC, true, false, false, false));  // Ctrl+,
   assert(ShouldForwardChildHwndKeyToParent(0xBB, true, false, false, false));  // Ctrl+=
   assert(ShouldForwardChildHwndKeyToParent(0xBB, true, false, true, false));   // Ctrl+Shift+= (US Zoom In)
@@ -455,7 +456,7 @@ void TestChildHwndShortcutForwardingPolicy() {
   assert(!ShouldForwardChildHwndKeyToParent('K', false, false, false, false)); // Plain 'k'
   assert(!ShouldForwardChildHwndKeyToParent(0x79, false, false, true, false)); // Shift+F10
   // European AltGr (Ctrl+Alt) printable combinations must NEVER be stolen!
-  for (uint32_t vk : {'K', 'L', 'T', 'W', 'S', '2', '7', '8', '9', '0'}) {
+  for (uint32_t vk : {'K', 'L', 'T', 'W', 'S', 'C', '2', '7', '8', '9', '0'}) {
     assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, false));
     assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, false, true));
     assert(!ShouldForwardChildHwndKeyToParent(vk, true, true, true, false));

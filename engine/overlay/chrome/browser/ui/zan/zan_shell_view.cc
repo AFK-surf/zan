@@ -2,7 +2,16 @@
 
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
+#include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/ui/browser_commands.h"
+#else
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/common/pref_names.h"
+#include "components/prefs/pref_service.h"
+#endif
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
@@ -12,12 +21,15 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/web_contents.h"
+#include "ui/base/clipboard/clipboard_buffer.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -276,6 +288,55 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
       return true;
     }
     return false;
+  }
+  if (action == "copy_url") {
+    BrowserWindowInterface* active_browser = browser_;
+    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+      if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+        if (BrowserWindowInterface* member = group->active_member()) {
+          active_browser = member;
+        }
+      }
+    }
+    // Enforce live per-Profile sharing policy on the resolved active browser
+    // (Route D Member or Host). On desktop (!Android && !ChromeOS), M159's
+    // BrowserCommandController initializes IDC_COPY_URL from
+    // !SharingIsDisabledByPolicy() and updates kActionCopyUrl visibility on
+    // runtime kDesktopSharingHubEnabled changes without toggling
+    // CommandUpdater; reading the live pref directly handles both tightening
+    // (true -> false) and loosening (false -> true) on already-open windows
+    // without touching upstream BrowserCommandController for non-Zan or
+    // --disable-zan-shell windows. Always return true so normal Zan windows
+    // consume Ctrl/Cmd+Shift+C cleanly without falling through to AppKit's
+    // global Inspect shortcut on macOS.
+    if (!active_browser) {
+      return true;
+    }
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+    Profile* profile = active_browser->GetProfile();
+    const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+    if (!prefs || !prefs->GetBoolean(prefs::kDesktopSharingHubEnabled)) {
+      return true;
+    }
+#else
+    if (!chrome::IsCommandEnabled(active_browser, IDC_COPY_URL)) {
+      return true;
+    }
+#endif
+    if (TabStripModel* model = active_browser->GetTabStripModel()) {
+      if (content::WebContents* wc = model->GetActiveWebContents()) {
+        const GURL& visible = wc->GetVisibleURL();
+        const GURL& url =
+            visible.is_valid() ? visible : wc->GetLastCommittedURL();
+        if (url.is_valid() && !url.IsAboutBlank() &&
+            ShouldCopyTabUrl(url.spec())) {
+          ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
+              .WriteText(base::UTF8ToUTF16(url.spec()));
+          ShowToast("Copied current URL!");
+        }
+      }
+    }
+    return true;
   }
   if (!overlay_) {
     return false;
