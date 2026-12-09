@@ -31,6 +31,7 @@
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/views/win/hwnd_util.h"
 #endif
 
@@ -189,6 +190,9 @@ void ZanOverlayWidget::PushInvarOverlayDeltaOnly(const base::DictValue& request,
   }
   loader->push_snapshot()(invar_surface_id_, encoded->data(),
                           static_cast<uint32_t>(encoded->size()));
+  if (open) {
+    KickVsyncPump();
+  }
 }
 
 void ZanOverlayWidget::PushInvarOverlayState(
@@ -216,6 +220,9 @@ void ZanOverlayWidget::PushInvarOverlayState(
   ZanInvarLoader::Get()->push_snapshot()(
       invar_surface_id_, encoded->data(),
       static_cast<uint32_t>(encoded->size()));
+  if (open) {
+    KickVsyncPump();
+  }
 }
 
 void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
@@ -231,9 +238,13 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
     }
     return;
   }
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
   if (invar_sidebar_) {
     invar_sidebar_->HandleOverlayInvokeJson(req_id, invar_surface_id_, method,
                                             params_json);
+  }
+  if (weak_self) {
+    weak_self->KickVsyncPump();
   }
 }
 
@@ -281,15 +292,40 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   last_show_signature_ = sig;
   show_grace_until_ = now + kShowActivationGrace;
 
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+  views::Widget* const target_widget = widget_.get();
+  if (!target_widget) {
+    return false;
+  }
   if (!paint_as_active_lock_) {
-    paint_as_active_lock_ = browser_widget->LockPaintAsActive();
+    auto lock = browser_widget->LockPaintAsActive();
+    if (!weak_self || weak_self->widget_.get() != target_widget) {
+      return false;
+    }
+    paint_as_active_lock_ = std::move(lock);
   }
 
   SyncBounds();
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return false;
+  }
   widget_->Show();
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return false;
+  }
   widget_->StackAtTop();
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return false;
+  }
   widget_->Activate();
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return false;
+  }
   FocusInvarSurface(/*request_view_focus=*/true);
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return false;
+  }
+  weak_self->KickVsyncPump();
   return true;
 }
 
@@ -452,6 +488,10 @@ void ZanOverlayWidget::EnsureWidget() {
   }
   invar_attached_ = true;
   InstallParentFocusSubclass();
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
+                                          widget_.get());
+#endif
   overlay_base_synced_ = false;
   overlay_snapshot_gate_.Reset();
   widget_observations_.AddObservation(widget_.get());
@@ -464,6 +504,9 @@ void ZanOverlayWidget::EnsureWidget() {
 void ZanOverlayWidget::DestroyWidget() {
   release_hidden_timer_.Stop();
   UnregisterHiddenWarm();
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+#endif
   UninstallParentFocusSubclass();
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
@@ -492,9 +535,20 @@ void ZanOverlayWidget::SyncBounds() {
   if (!widget_ || !browser_widget) {
     return;
   }
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+  views::Widget* const target_widget = widget_.get();
   widget_->SetBounds(browser_widget->GetClientAreaBoundsInScreen());
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return;
+  }
   widget_->LayoutRootViewIfNecessary();
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return;
+  }
   ApplyWindowCorners();
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return;
+  }
   if (invar_attached_ && invar_host_ && invar_surface_id_ > 0 &&
       ZanInvarLoader::Get()->is_loaded()) {
     void* nv = ZanInvarLoader::Get()->native_view()(invar_surface_id_);
@@ -502,6 +556,18 @@ void ZanOverlayWidget::SyncBounds() {
       SyncInvarNativeViewBoundsPlatform(invar_host_, nv);
     }
   }
+  if (!weak_self || weak_self->widget_.get() != target_widget) {
+    return;
+  }
+  KickVsyncPump();
+}
+
+void ZanOverlayWidget::KickVsyncPump() {
+#if BUILDFLAG(IS_WIN)
+  if (widget_ && IsShowing()) {
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  }
+#endif
 }
 
 void ZanOverlayWidget::ApplyWindowCorners() {
@@ -612,6 +678,9 @@ void ZanOverlayWidget::FocusInvarSurface(bool request_view_focus) {
     return;
   }
   base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+  views::Widget* const target_widget = widget_.get();
+  views::NativeViewHost* const target_host = invar_host_;
+  const int32_t target_surface_id = invar_surface_id_;
   struct WeakFocusGuard {
     base::WeakPtr<ZanOverlayWidget> self;
     ~WeakFocusGuard() {
@@ -624,8 +693,10 @@ void ZanOverlayWidget::FocusInvarSurface(bool request_view_focus) {
   WeakFocusGuard guard{weak_self};
   if (request_view_focus && !invar_host_->HasFocus()) {
     invar_host_->RequestFocus();
-    if (!weak_self || !IsShowing() || !widget_ || !widget_->IsActive() ||
-        !invar_attached_ || !invar_host_ || invar_surface_id_ <= 0 ||
+    if (!weak_self || weak_self->widget_.get() != target_widget ||
+        weak_self->invar_host_ != target_host ||
+        weak_self->invar_surface_id_ != target_surface_id || !IsShowing() ||
+        !widget_ || !widget_->IsActive() || !invar_attached_ ||
         !ZanInvarLoader::Get()->is_loaded()) {
       return;
     }
@@ -680,7 +751,12 @@ void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
     return;
   }
   if (widget == widget_.get() && active) {
+    base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+    views::Widget* const target_widget = widget_.get();
     FocusInvarSurface(/*request_view_focus=*/true);
+    if (weak_self && weak_self->widget_.get() == target_widget) {
+      weak_self->KickVsyncPump();
+    }
     return;
   }
   const bool overlay_deactivated = (widget == widget_.get() && !active);
@@ -703,6 +779,9 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == widget_.get()) {
     release_hidden_timer_.Stop();
     UnregisterHiddenWarm();
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+#endif
     UninstallParentFocusSubclass();
     widget_observations_.RemoveObservation(widget);
     if (invar_attached_ && invar_host_) {
