@@ -1030,7 +1030,7 @@ fn shell_tab_tile(
   let _ = parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
     slot.show(fn() { !loading() }, fn(tile : view::View) -> Unit {
-      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~)
+      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~, scope_by=model.favicon_scope)
     })
     slot.show(loading, fn(sp : view::View) -> Unit {
       shell_spinner(sp, model, SP_16)
@@ -1086,10 +1086,6 @@ fn build_tab_row(
 ) -> Unit {
   let is_active = fn() -> Bool { item_sig.get().active }
   let tab_title = fn() -> String { item_sig.get().title }
-  let tab_host = fn() -> String {
-    let (h, _) = shell_url_parts(item_sig.get().url)
-    h
-  }
   let lead = dr.edge + indent
   let held = fn() -> Bool { dr.holds(item_sig.get().id) }
   let _ = parent.box(fn(slot : view::View) -> Unit {
@@ -1411,7 +1407,7 @@ fn build_tab_row(
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
           let _ = tile_wrap.rigid().alpha(view::Live::By(fn() { (0.78 + 0.22 * tab_em()) * dim() }))
           // (a live tab waits for its site's icon on a neutral plate: no letter tile flashing before the icon)
-          shell_tab_tile(tile_wrap, model, tab_host, fn() { item_sig.get().loading }, awaits_icon=fn() {
+          shell_tab_tile(tile_wrap, model, fn() { item_sig.get().url }, fn() { item_sig.get().loading }, awaits_icon=fn() {
             let u = item_sig.get().url
             u.starts_with("https://") || u.starts_with("http://")
           })
@@ -1591,11 +1587,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
       (gx - sx, gy - sy + dy)
     }))
     .cursor(view::Live::Is(Some(view::Cursor::Grabbing)))
-    let host = fn() -> String {
-      let (h, _) = shell_url_parts(url)
-      h
-    }
-    shell_tab_tile(g, model, host, fn() { false })
+    shell_tab_tile(g, model, fn() { url }, fn() { false })
     let _ = g.box(fn(tw : view::View) -> Unit {
       let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).cut()
       let _ = <ui::Text in={tw} size={TX_BODY} color_by=>{lg::surface().ink} text={title} />.allow_ellipsis(view::Live::Is(true))
@@ -2065,6 +2057,7 @@ fn build_sidebar_contents(
               letter_by=fn() { fav_sig.get().monogram },
               ground_by=fn() { fav_sig.get().accent_rgba },
               letter_size=TX_CAPTION,
+              scope_by=model.favicon_scope,
             )
           },
         )
@@ -2571,11 +2564,11 @@ fn build_space_carousel_bar(
 ///| Whether a palette row names a site (an open tab, a history entry, a bookmark, or a typed address whose site
 ///| has an icon): it then leads with the site's tile, the same one the sidebar and the Command Bar show.
 ///| Searches, calculations and unknown addresses keep a monochrome glyph tile.
-pub fn omnibox_row_shows_site(row : ShellOmniboxRow) -> Bool {
+pub fn omnibox_row_shows_site(row : ShellOmniboxRow, ns~ : String = "") -> Bool {
   match row.kind {
     proto::OmniSuggestCategory::SwitchTab | proto::OmniSuggestCategory::History | proto::OmniSuggestCategory::Bookmark =>
     true
-    proto::OmniSuggestCategory::DirectUrl => shell_site_icon(shell_url_parts(row.url).0).is_some()
+    proto::OmniSuggestCategory::DirectUrl => shell_site_icon_scoped(ns, row.url).is_some()
     _ => false
   }
 }
@@ -2767,9 +2760,9 @@ pub fn build_omnibox_palette(
                   edited=fn(q : String) -> Unit { emit(ShellIntent::OmniboxEdit(q)) },
                   submitted=fn(q : String) -> Unit { emit(ShellIntent::OmniboxSubmit(q)) },
                   leading_host=fn() -> String {
-                    let q = model.omnibox_field.text().trim()
-                    if q == "" { "" } else { shell_url_parts(q).0 }
+                    model.omnibox_field.text().trim()
                   },
+                  scope_by=model.favicon_scope,
                 )
                 // Select all on the idle -> editing transition (never re-selects once already editing).
                 signals::untracked(fn() -> Unit {
@@ -2801,7 +2794,7 @@ pub fn build_omnibox_palette(
                     let is_tab = fn() -> Bool { kind() is proto::OmniSuggestCategory::SwitchTab }
                     // A site row (open tab, history, bookmark, an address whose site has an icon) leads with the
                     // site's tile; searches, calculations, commands and unknown addresses with a monochrome glyph.
-                    let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get()) }
+                    let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get(), ns=(model.favicon_scope)()) }
                     let row_v = shell_palette_row(
                       slot,
                       model,
@@ -2819,7 +2812,7 @@ pub fn build_omnibox_palette(
                             shell_palette_glyph(g, icon, selected)
                           })
                           lead.show(fn() { !is_glyph() }, at_once=true, fn(s : view::View) -> Unit {
-                            let _ = shell_favicon_tile(s, fn() { shell_url_parts(row_sig.get().url).0 }, size=SP_24)
+                            let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope)
                           })
                         },
                       },

@@ -3,6 +3,7 @@
 
 import "host"
 import "lg"
+import "shell_ui"
 import "signals"
 import "ui"
 import "view"
@@ -189,4 +190,39 @@ pub extern "C" fn zan_pion_tick() -> Unit {
 
 pub extern "C" fn zan_pion_set_host_pump(active : Int) -> Unit {
   ui::embed_set_host_pump(active != 0)
+}
+
+pub extern "C" fn zan_pion_put_site_icon(
+  key_cstr : Ptr,
+  hash_cstr : Ptr,
+  png_ptr : Ptr,
+  png_len : Int,
+) -> Unit {
+  if !embed_started.v {
+    return
+  }
+  let key = cstr_to_str(key_cstr)
+  let hash = cstr_to_str(hash_cstr)
+  let png = if png_len > 0 { bytes_from_ptr(png_ptr, png_len) } else { "".to_bytes() }
+  let sep = "\u{1f}"
+  let mut sep_idx = -1
+  let mut i = 0
+  while i < key.length() {
+    if key.slice(i, i + 1) == sep {
+      sep_idx = i
+      break
+    }
+    i = i + 1
+  }
+  if sep_idx >= 0 {
+    let icon_ns = key.slice(0, sep_idx)
+    let host_key = key.slice(sep_idx + 1, key.length())
+    if host_key == "*" && png_len == 0 {
+      shell_ui::shell_site_icons_clear_scope(icon_ns)
+    } else {
+      shell_ui::shell_site_icon_put_scoped(icon_ns, host_key, hash, png)
+    }
+  } else {
+    shell_ui::shell_site_icon_put(key, hash, png)
+  }
 }

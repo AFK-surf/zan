@@ -41,10 +41,16 @@ fn fav_rfind(s : String, pat : String) -> Int {
 }
 
 ///| Normalized host key for a site's icon (host lowercased without port, user@, trailing dot, or leading `www.`).
+///| Only http(s) URLs and bare hostnames (optionally with `:port`) are accepted; internal schemes like
+///| `chrome://settings/` or `about:blank` return `""` matching `zan::NormalizeFaviconHostKey` 1:1.
 pub fn favicon_host_key(s : String) -> String {
   let mut h = s.trim()
   let sch = fav_find(h, "://")
   if sch >= 0 {
+    let scheme = fav_lower(h.slice(0, sch))
+    if scheme != "http" && scheme != "https" {
+      return ""
+    }
     h = h.slice(sch + 3, h.length())
   }
   let mut end = h.length()
@@ -70,6 +76,20 @@ pub fn favicon_host_key(s : String) -> String {
   } else {
     let colon = fav_find(h, ":")
     if colon >= 0 {
+      if sch < 0 {
+        let port = h.slice(colon + 1, h.length())
+        if port.length() == 0 {
+          return ""
+        }
+        let mut p = 0
+        while p < port.length() {
+          let pc = port.code_unit_at(p).to_int()
+          if pc < 0x30 || pc > 0x39 {
+            return ""
+          }
+          p = p + 1
+        }
+      }
       h = h.slice(0, colon)
     }
   }

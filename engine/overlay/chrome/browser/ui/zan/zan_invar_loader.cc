@@ -105,6 +105,8 @@ bool ZanInvarLoader::EnsureLoaded() {
 
   ResolveOptionalSymbol(lib_handle_, "zan_invar_set_host_pump",
                         &set_host_pump_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_put_site_icon",
+                        &put_site_icon_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_capabilities",
                         &capabilities_fn_);
   capabilities_ = capabilities_fn_ ? capabilities_fn_() : 0u;

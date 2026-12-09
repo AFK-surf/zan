@@ -48,6 +48,10 @@ extern void zan_pion_set_insets(int32_t surface_id,
 extern void zan_pion_detach(int32_t surface_id);
 extern void zan_pion_tick(void);
 extern void zan_pion_set_host_pump(int32_t active);
+extern void zan_pion_put_site_icon(const char* key_cstr,
+                                   const char* hash_cstr,
+                                   const uint8_t* png_bytes,
+                                   int32_t png_len);
 
 static char* copy_n_cstr(const char* ptr, uint32_t len) {
   char* buf = (char*)malloc((size_t)len + 1u);
@@ -162,7 +166,32 @@ ZAN_INVAR_EXPORT void zan_invar_set_host_pump(int32_t active) {
 }
 
 ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
-  return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP;
+  return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
+         ZAN_INVAR_CAP_SITE_ICON;
+}
+
+ZAN_INVAR_EXPORT void zan_invar_put_site_icon(const char* key_utf8,
+                                              uint32_t key_len,
+                                              const char* hash_utf8,
+                                              uint32_t hash_len,
+                                              const uint8_t* png_bytes,
+                                              uint32_t png_len) {
+  // Reject empty keys or oversized payloads (> 2 MiB) so malformed host data
+  // cannot stall icon decoding on the UI thread.
+  if (!key_utf8 || key_len == 0u || png_len > (2u * 1024u * 1024u)) {
+    return;
+  }
+  if (png_len > 0u && !png_bytes) {
+    return;
+  }
+  char* key_cstr = copy_n_cstr(key_utf8, key_len);
+  char* hash_cstr = copy_n_cstr(hash_utf8 ? hash_utf8 : "",
+                                hash_utf8 ? hash_len : 0u);
+  if (key_cstr && hash_cstr) {
+    zan_pion_put_site_icon(key_cstr, hash_cstr, png_bytes, (int32_t)png_len);
+  }
+  free(key_cstr);
+  free(hash_cstr);
 }
 
 // ---- Pion -> Chromium Host callbacks ----

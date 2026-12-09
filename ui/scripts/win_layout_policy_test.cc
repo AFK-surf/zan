@@ -1,10 +1,13 @@
 // Pure C++20 offline unit tests for Windows shell layout, DPI endpoint
 // rounding, Arc/Zen 3-state sidebar visibility/flyout trigger, Space-color
 // header contrast, and snapshot coalesce/dedupe policy.
+#include <array>
 #include <cassert>
 #include <cstdio>
+#include <span>
 #include <string>
 
+#include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
@@ -362,6 +365,67 @@ void TestChildHwndShortcutForwardingPolicy() {
   assert(!tracker.ConsumeForwardedUp('A'));
 }
 
+void TestFaviconHostKeyAndHashParity() {
+  using zan::ComputeFaviconHash64Hex;
+  using zan::NormalizeFaviconHostKey;
+
+  // Parity with ui/packages/proto/favicon.pion::favicon_host_key:
+  assert(NormalizeFaviconHostKey("https://www.bilibili.com/video/BV1xx/") == "bilibili.com");
+  assert(NormalizeFaviconHostKey("HTTPS://WWW.GitHub.COM:443/AFK-surf/zan?q=1#top") == "github.com");
+  assert(NormalizeFaviconHostKey("https://user:pass@accounts.google.com./signin") == "accounts.google.com");
+  assert(NormalizeFaviconHostKey("http://[::1]:8080/test") == "[::1]");
+  assert(NormalizeFaviconHostKey("https://www./") == "www");
+  assert(NormalizeFaviconHostKey("https://www.a/path") == "a");
+  assert(NormalizeFaviconHostKey("https://www.www.example.com/") == "www.example.com");
+  assert(NormalizeFaviconHostKey("chrome://settings/") == "");
+  assert(NormalizeFaviconHostKey("about:blank") == "");
+  assert(NormalizeFaviconHostKey("file:///tmp/index.html") == "");
+  assert(NormalizeFaviconHostKey("   ") == "");
+
+  // Scoped wire/cache keys isolate profiles and OTR windows cleanly:
+  assert(zan::MakeScopedFaviconKey("p:Default", "www.example.com") ==
+         std::string("p:Default\x1f" "www.example.com"));
+  assert(zan::MakeScopedFaviconKey("otr:win-1", "bilibili.com") ==
+         std::string("otr:win-1\x1f" "bilibili.com"));
+  assert(zan::MakeScopedFaviconKey("", "bilibili.com") == "bilibili.com");
+  assert(zan::MakeScopedFaviconKey("p:Default", "").empty());
+
+  // Exact FNV-1a 64-bit parity with ui/packages/proto/favicon.pion::favicon_hash:
+  const std::array<uint8_t, 0> empty{};
+  assert(ComputeFaviconHash64Hex(empty) == "cbf29ce484222325");
+  const std::array<uint8_t, 8> png_sig = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  assert(ComputeFaviconHash64Hex(png_sig) == "5a727b3689d1f7ac");
+
+  // Exact 515-step FIFO lockstep with Pion FAV_MAX_ENTRIES (512):
+  // Insert site0..512 (evicts site0), re-sync site1 with updated hash (must NOT
+  // move site1 to the back of FIFO), insert site513 -> site1 MUST be evicted so
+  // re-activating site1 pushes again (instead of being falsely considered hit).
+  zan::FaviconFifoMap fifo;
+  for (int i = 0; i <= 512; ++i) {
+    const std::string k = zan::MakeScopedFaviconKey("p:Default", "site" + std::to_string(i) + ".example");
+    assert(fifo.RecordAndShouldPush(k, "h" + std::to_string(i), true));
+  }
+  assert(fifo.size() == zan::kMaxFaviconCacheEntries);
+  const std::string k0 = zan::MakeScopedFaviconKey("p:Default", "site0.example");
+  const std::string k1 = zan::MakeScopedFaviconKey("p:Default", "site1.example");
+  const std::string k513 = zan::MakeScopedFaviconKey("p:Default", "site513.example");
+  assert(!fifo.Contains(k0));
+  assert(fifo.Contains(k1));
+  // Updating site1 preserves its original FIFO position (next in line after site0):
+  assert(!fifo.RecordAndShouldPush(k1, "h1", true));  // identical hash deduped
+  assert(!fifo.RecordAndShouldPush(k1, "h1-stale-history", false));  // no-overwrite blocked
+  assert(fifo.RecordAndShouldPush(k1, "h1-updated", true));  // live overwrite allowed
+  assert(fifo.RecordAndShouldPush(k513, "h513", true));
+  assert(!fifo.Contains(k1));  // evicted in lockstep with Pion FIFO!
+  assert(fifo.RecordAndShouldPush(k1, "h1-updated", true));  // re-activation re-pushes once!
+  // Scope erasure drops only matching scope entries:
+  const std::string kotr = zan::MakeScopedFaviconKey("otr:win-1", "site1.example");
+  assert(fifo.RecordAndShouldPush(kotr, "hotr", true));
+  fifo.ErasePrefix("otr:win-1\x1f");
+  assert(!fifo.Contains(kotr));
+  assert(fifo.Contains(k1));
+}
+
 }  // namespace
 
 int main() {
@@ -373,6 +437,7 @@ int main() {
   TestChildHwndPlacementPlanner();
   TestOverlayFlushPreventsStaleTitle();
   TestChildHwndShortcutForwardingPolicy();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding)\n");
+  TestFaviconHostKeyAndHashParity();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity)\n");
   return 0;
 }

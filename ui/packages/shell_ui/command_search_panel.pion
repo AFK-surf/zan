@@ -341,9 +341,9 @@ fn cmd_footer(
     let _ = ftr
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .height(view::Live::Is(Some(SP_32)))
+    .min_height(view::Live::Is(Some(SP_32 + SP_4)))
     .rigid()
-    .padding(view::Live::Is((SP_8, SP_0, SP_8, SP_0)))
+    .padding(view::Live::Is((SP_12, SP_4, SP_12, SP_8)))
     .gap(view::Live::Is(SP_16))
     for h in lead {
       let hint = h
@@ -443,13 +443,17 @@ fn cmd_title_line(parent : view::View, root : view::View, title_by : () -> Strin
     .gap(view::Live::Is(SP_8))
     .cut()
     let _ = tw.box(fn(t1 : view::View) -> Unit {
-      let _ = t1.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(1.0)).cut()
+      let _ = t1.min_width(view::Live::Is(Some(SP_64))).shrink(view::Live::Is(1.0)).cut()
       let _ = <ui::Text in={t1} size={TX_BODY} weight={500} color_by=>{lg::surface().ink} text_by=>{title_by()} />.allow_ellipsis(
         view::Live::Is(true),
       )
     })
     tw.show(fn() { subtitle_by() != "" && cmd_panel_w(root) >= SP_160 * 3.0 }, fn(t2 : view::View) -> Unit {
-      let _ = t2.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(10.0)).cut()
+      let _ = t2
+      .min_width(view::Live::Is(Some(SP_0)))
+      .max_width(view::Live::Is(Some(SP_160)))
+      .shrink(view::Live::Is(0.15))
+      .cut()
       let _ = <ui::Text in={t2} size={TX_FOOTNOTE} color_by=>{lg::surface().ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
         view::Live::Is(true),
       )
@@ -805,7 +809,7 @@ pub fn build_command_bar_overlay(
               match get_item() {
                 Some(it) =>
                 if it.kind is proto::CommandKind::SwitchTab {
-                  cmd_host(it.subtitle)
+                  it.subtitle
                 } else if it.kind is proto::CommandKind::NavigateUrl {
                   it.id
                 } else {
@@ -818,7 +822,7 @@ pub fn build_command_bar_overlay(
               match get_item() {
                 Some(it) =>
                 it.kind is proto::CommandKind::SwitchTab ||
-                (it.kind is proto::CommandKind::NavigateUrl && shell_site_icon(it.id).is_some())
+                (it.kind is proto::CommandKind::NavigateUrl && shell_site_icon_scoped((model.favicon_scope)(), it.id).is_some())
                 None => false
               }
             }
@@ -848,7 +852,7 @@ pub fn build_command_bar_overlay(
                 },
                 leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
                   lead.show(is_site, at_once=true, fn(st : view::View) -> Unit {
-                    let _ = shell_site_tile(st, site_of, size=SP_24, awaits_cached=true)
+                    let _ = shell_site_tile(st, site_of, size=SP_24, awaits_cached=true, scope_by=model.favicon_scope)
                   })
                   lead.show(fn() { !is_site() }, at_once=true, fn(gt : view::View) -> Unit {
                     shell_palette_glyph(
@@ -947,7 +951,7 @@ pub fn build_tab_search_overlay(
 
       // Open tabs
       card.show(fn() { (props.results)().open_items.length() > 0 }, fn(osec : view::View) -> Unit {
-        let _ = osec.gap(view::Live::Is(SP_2))
+        let _ = osec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(osec, fn() { "Open tabs" })
         let mut slot = 0
         while slot < proto::TAB_SEARCH_MAX_OPEN {
@@ -980,7 +984,7 @@ pub fn build_tab_search_overlay(
             // (no gap or padding of the row's own: Switch meets Close, and Close reaches the fill's edge)
             .padding(view::Live::Is((SP_0, SP_0, SP_0, SP_0)))
             .gap(view::Live::Is(SP_0))
-            .radius(view::Live::Is(lg::concentric(SP_20, SP_6)))
+            .radius(view::Live::Is(SP_12 + SP_2))
             .ground(view::Live::By(fn() {
               if is_selected() {
                 cmd_selected_fill(model.dark())
@@ -1018,12 +1022,13 @@ pub fn build_tab_search_overlay(
                   main_b,
                   fn() {
                     match get_item() {
-                      Some(it) => cmd_host(it.display_host)
+                      Some(it) => if it.url != "" { it.url } else { it.display_host }
                       None => ""
                     }
                   },
                   size=SP_24,
                   awaits_cached=true,
+                  scope_by=model.favicon_scope,
                 )
                 cmd_title_line(
                   main_b,
@@ -1050,8 +1055,12 @@ pub fn build_tab_search_overlay(
                     }
                   },
                   fn(cur : view::View) -> Unit {
-                    let _ = cur.rigid()
-                    let _ = <ui::Text in={cur} size={TX_FOOTNOTE} color_by=>{lg::surface().ink_secondary} text="Current tab" />
+                    let _ = cur
+                    .rigid()
+                    .padding(view::Live::Is((SP_6, SP_2, SP_6, SP_2)))
+                    .radius(view::Live::Is(SP_6))
+                    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+                    let _ = <ui::Text in={cur} size={TX_CAPTION} weight={500} color_by=>{lg::surface().ink_secondary} text="Current tab" />
                   },
                 )
                 cmd_state_slot(main_b, get_item)
@@ -1120,7 +1129,7 @@ pub fn build_tab_search_overlay(
 
       // Recently closed
       card.show(fn() { (props.results)().closed_items.length() > 0 }, fn(csec : view::View) -> Unit {
-        let _ = csec.gap(view::Live::Is(SP_2))
+        let _ = csec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(csec, fn() { "Recently closed" })
         let mut cslot = 0
         while cslot < proto::TAB_SEARCH_MAX_CLOSED {
@@ -1168,7 +1177,7 @@ pub fn build_tab_search_overlay(
                 .rigid()
                 .padding(view::Live::Is((SP_8, SP_6, SP_4, SP_6)))
                 .gap(view::Live::Is(SP_10))
-                .radius(view::Live::Is(lg::concentric(SP_20, SP_6)))
+                .radius(view::Live::Is(SP_12 + SP_2))
                 .ground(view::Live::By(fn() {
                   if is_selected() {
                     cmd_selected_fill(model.dark())
@@ -1180,12 +1189,13 @@ pub fn build_tab_search_overlay(
                   crow,
                   fn() {
                     match get_item() {
-                      Some(it) => cmd_host(it.display_host)
+                      Some(it) => if it.url != "" { it.url } else { it.display_host }
                       None => ""
                     }
                   },
                   size=SP_24,
                   awaits_cached=true,
+                  scope_by=model.favicon_scope,
                 )
                 cmd_title_line(
                   crow,
