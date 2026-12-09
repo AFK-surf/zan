@@ -4168,3 +4168,133 @@ test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Spac
   debug_assert(t.query(view::Role::Button, label="Close Tab") is Some(_), "OTR keeps Close Tab")
   t.dispose()
 }
+
+test "Cycle 5: incremental snapshot fast path, active-favorite isolation, O(drafts) eviction, memoized row, and closed-overlay guard" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(505, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let make_c5_snap = fn(
+    active_id : Int,
+    active_url : String,
+    t1_title : String,
+    t1_muted : Bool,
+    include_t4 : Bool,
+    t2_pinned : Bool,
+    extra_tab : String,
+  ) -> String {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":\{active_id},\"activeUrl\":\"\{active_url}\",\"sidebarWidth\":240,")
+    sb.write_string("\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],")
+    sb.write_string("\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"Side\",\"profileId\":\"Default\"}],")
+    sb.write_string("\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"fav-2\",\"title\":\"Mail\",\"url\":\"https://mail.example.com\"}],")
+    sb.write_string("\"folders\":[{\"id\":\"fld-1\",\"name\":\"Specs\",\"spaceId\":\"sp-1\",\"collapsed\":false,\"items\":[]}],")
+    sb.write_string("\"tabs\":[")
+    sb.write_string("{\"id\":1001,\"title\":\"\{t1_title}\",\"url\":\"https://one.example.com\",\"spaceId\":\"sp-1\",\"muted\":\{t1_muted}},")
+    sb.write_string("{\"id\":1002,\"title\":\"Tab 1002\",\"url\":\"https://two.example.com\",\"spaceId\":\"sp-1\",\"pinned\":\{t2_pinned}},")
+    sb.write_string("{\"id\":1003,\"title\":\"Docs Tab\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-1\"}")
+    if include_t4 {
+      sb.write_string(",{\"id\":1004,\"title\":\"Soon Closed\",\"url\":\"https://four.example.com\",\"spaceId\":\"sp-1\"}")
+    }
+    if extra_tab != "" {
+      sb.write_string(",")
+      sb.write_string(extra_tab)
+    }
+    let mut i = 1005
+    while i <= 1100 {
+      sb.write_string(",{\"id\":\{i},\"title\":\"Bulk Tab \{i}\",\"url\":\"https://bulk.example.com/\{i}\",\"spaceId\":\"sp-1\"}")
+      i = i + 1
+    }
+    sb.write_string("]}")
+    sb.to_string()
+  }
+
+  // 1. Initial 100-tab mount + live ui::Tester with fanout_limit=64 & scroll_each_limit=50.
+  store.apply_snapshot(parse_snapshot_json(make_c5_snap(1001, "https://one.example.com", "Alpha 1001", false, true, false, "")))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  t.run_for(250.0)
+  debug_assert(t.find("Alpha 1001") is Some(_), "initial tab row mounted")
+  debug_assert(store.active_favorite_id.get() == "" && store.active_favorite_url.get() == "", "non-favorite active tab leaves active_favorite empty")
+  debug_assert(t.query(view::Role::Button, label="Add Favorite") is Some(_), "non-favorite shows Add Favorite")
+  lg::assert_apple_ui(t, label="c5_fast_path_light")
+  debug_assert(t.contrast_faults().length() == 0, "c5 light contrast == 0")
+
+  // 2. Fast path (`tabs_layout_same`): mutate tab 1001 title & muted, switch active to 1002,
+  //    and probe ghost signals to confirm signal-map eviction still holds on fast paths.
+  let ghost_tab = store.tab_signal(99999)
+  let _ = store.space_signal("ghost-sp")
+  let _ = store.folder_signal("ghost-fl")
+  store.apply_snapshot(parse_snapshot_json(make_c5_snap(1002, "https://two.example.com", "Renamed 1001", true, true, false, "")))
+  t.draw()
+  debug_assert(t.find("Renamed 1001") is Some(_), "memoized Today row reflects in-place title update on fast path")
+  debug_assert(store.tab_signal(1001).get().muted, "tab_signal updated in place on fast path")
+  match store.tab_by_id(1001) {
+    Some(ti) => debug_assert(ti.title == "Renamed 1001" && ti.muted, "tabs_by_id updated in place on fast path")
+    None => debug_assert(false, "tab 1001 must remain in tabs_by_id")
+  }
+  debug_assert(ghost_tab.get().id == -1 && !store.tab_signals.contains(99999), "ghost tab_signal evicted on fast path")
+  debug_assert(!store.space_signals.contains("ghost-sp"), "ghost space_signal evicted via length guard")
+  debug_assert(!store.folder_signals.contains("ghost-fl"), "ghost folder_signal evicted via length guard")
+
+  // 3. Active favorite transition (non-fav -> fav -> non-fav).
+  store.apply_snapshot(parse_snapshot_json(make_c5_snap(1003, "https://docs.example.com", "Renamed 1001", true, true, false, "")))
+  t.draw()
+  debug_assert(store.active_favorite_id.get() == "fav-1" && store.active_favorite_url.get() == "https://docs.example.com", "favorite URL sets active_favorite signals")
+  debug_assert(t.query(view::Role::Button, label="Remove Favorite") is Some(_), "favorite URL switches star button to Remove Favorite")
+  store.apply_snapshot(parse_snapshot_json(make_c5_snap(1002, "https://two.example.com", "Renamed 1001", true, true, false, "")))
+  t.draw()
+  debug_assert(store.active_favorite_id.get() == "" && store.active_favorite_url.get() == "", "leaving favorite clears active_favorite signals")
+  debug_assert(t.query(view::Role::Button, label="Add Favorite") is Some(_), "leaving favorite restores Add Favorite")
+
+  // 4. O(drafts) closed-tab draft eviction + structural pin & close transition after fast path.
+  store.drafts_by_target["Default:1002"] = "draft-active"
+  store.drafts_by_target["Default:1003"] = "draft-live"
+  store.drafts_by_target["Default:1004"] = "draft-soon-closed"
+  store.drafts_by_target["Profile 1:2001"] = "draft-other-profile"
+  let sig_1004 = store.tab_signal(1004)
+  // Close 1004 and pin 1002 simultaneously (exits fast path cleanly).
+  store.apply_snapshot(parse_snapshot_json(make_c5_snap(1002, "https://two.example.com", "Renamed 1001", true, false, true, "")))
+  t.draw()
+  debug_assert(sig_1004.get().id == -1 && !store.tab_signals.contains(1004) && store.tab_by_id(1004) is None, "closed tab 1004 evicted from signals and index")
+  debug_assert(store.pinned_ids.get().contains(1002), "pinned transition updates pinned_ids")
+  debug_assert(!store.drafts_by_target.contains("Default:1004"), "closed tab draft evicted in O(drafts)")
+  debug_assert(store.drafts_by_target.get("Default:1002") == Some("draft-active"), "active tab draft preserved")
+  debug_assert(store.drafts_by_target.get("Default:1003") == Some("draft-live"), "live tab draft preserved")
+  debug_assert(store.drafts_by_target.get("Profile 1:2001") == Some("draft-other-profile"), "other profile draft preserved")
+
+  // Dark mode contrast gate on fast path.
+  store.dark_mode.set(true)
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "c5 dark contrast == 0")
+  t.dispose()
+
+  // 5. Closed-overlay early !open guard: background snapshots while closed must still
+  //    appear immediately when Tab Search opens.
+  let ov_store = SidebarStore::new(506, fn(_, _) { () }, fn(_, _, _, _) { () })
+  ov_store.apply_snapshot(parse_snapshot_json(make_c5_snap(1001, "https://one.example.com", "Alpha 1001", false, true, false, "")))
+  let tov = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, ov_store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+    fanout_limit=64,
+  )
+  tov.draw()
+  // Pump background snapshots while overlay is closed.
+  ov_store.apply_snapshot(parse_snapshot_json(make_c5_snap(1002, "https://two.example.com", "Alpha 1001", false, true, false, "")))
+  tov.draw()
+  ov_store.apply_snapshot(parse_snapshot_json(make_c5_snap(1002, "https://two.example.com", "Alpha 1001", false, true, false, "{\"id\":2025,\"title\":\"Fresh BG Tab\",\"url\":\"https://fresh.example.com\",\"spaceId\":\"sp-1\"}")))
+  tov.draw()
+  // Now open Tab Search via overlay-only delta and filter for the background-added tab.
+  ov_store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "tabs", initial_query: "" })
+  tov.draw()
+  ov_store.tab_search_field.set("Fresh BG")
+  tov.draw()
+  debug_assert(tov.find("Fresh BG Tab") is Some(_), "reopening Tab Search after closed background snapshots shows fresh tab")
+  tov.dispose()
+}
