@@ -522,10 +522,12 @@ fn cmd_space_label(parent : view::View, name_by : () -> String, accent_by : () -
     let _ = slot.box(fn(col : view::View) -> Unit {
       let _ = col
       .width(view::Live::Is(Some(cmd_space_col_w())))
+      .height(view::Live::Is(Some(SP_20)))
       .rigid()
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(SP_6))
+      .lays_out_alone()
       let _ = col.box(fn(dot : view::View) -> Unit {
         let _ = dot
         .width(view::Live::Is(Some(SP_8)))
@@ -588,7 +590,7 @@ fn cmd_state_icon_label(item : Option[proto::TabSearchItem]) -> (String, String)
 
 fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String)) -> Unit {
   let _ = parent.box(fn(col : view::View) -> Unit {
-    let _ = col.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
+    let _ = col.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center().lays_out_alone()
     col.show(fn() { state_by().0 != "" }, fn(st : view::View) -> Unit {
       let _ = st
       .width(view::Live::Is(Some(SP_16)))
@@ -1003,7 +1005,7 @@ pub fn build_command_bar_overlay(
                 },
                 leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
                   lead.show(is_site, at_once=true, fn(st : view::View) -> Unit {
-                    let _ = shell_site_tile(st, site_of, size=SP_24, awaits_cached=true, scope_by=model.favicon_scope)
+                    let _ = shell_site_tile(st, site_of, size=SP_24, awaits_cached=true, scope_by=model.favicon_scope, alone=false)
                   })
                   lead.show(fn() { !is_site() }, at_once=true, fn(gt : view::View) -> Unit {
                     shell_palette_glyph(
@@ -1208,7 +1210,6 @@ pub fn build_tab_search_overlay(
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .height(view::Live::Is(Some(SP_40)))
             .rigid()
-            .lays_out_alone()
             // (no gap or padding of the row's own: Switch meets Close, and Close reaches the fill's edge)
             .padding(view::Live::Is((SP_0, SP_0, SP_0, SP_0)))
             .gap(view::Live::Is(SP_0))
@@ -1251,33 +1252,45 @@ pub fn build_tab_search_overlay(
                   awaits_cached=true,
                   scope_by=model.favicon_scope,
                 )
-                cmd_title_line(
-                  main_b,
-                  root,
-                  fn() { sig_title.get() },
-                  fn() { sig_host.get() },
-                  has_subtitle_by=fn() { sig_has_host.get() },
-                )
-                // "Current tab" for the tab already in front, then the state column and the Space column.
-                // Keep the non-interactive pill node mounted and collapse it to 0pt when inactive so rapid
-                // Tab Search filtering never triggers structural subtree teardown/remount on slot reuse.
-                let _ = main_b.box(fn(cur : view::View) -> Unit {
-                  let _ = cur
-                  .rigid()
-                  .points(view::Live::Is(false))
-                  .width(view::Live::By(fn() { if sig_active.get() { None } else { Some(SP_0) } }))
-                  .height(view::Live::By(fn() { if sig_active.get() { None } else { Some(SP_0) } }))
-                  .margin(view::Live::By(fn() { if sig_active.get() { (SP_0, SP_0, SP_0, SP_0) } else { (SP_0 - SP_10, SP_0, SP_0, SP_0) } }))
-                  .padding(view::Live::By(fn() { if sig_active.get() { (SP_6, SP_2, SP_6, SP_2) } else { (SP_0, SP_0, SP_0, SP_0) } }))
-                  .radius(view::Live::Is(SP_6))
-                  .ground(view::Live::By(fn() { if sig_active.get() { lg::surface().card_secondary } else { 0L } }))
-                  let _ = <ui::Text
-                    in={cur}
-                    size={TX_CAPTION}
-                    weight={500}
-                    color_by=>{lg::surface().ink_secondary}
-                    text_by=>{if sig_active.get() { "Current tab" } else { "" }}
-                  />
+                let _ = main_b.box(fn(mid : view::View) -> Unit {
+                  let _ = mid
+                  .grow(view::Live::Is(1.0))
+                  .shrink(view::Live::Is(1.0))
+                  .basis(view::Live::Is(Some(SP_0)))
+                  .min_width(view::Live::Is(Some(SP_0)))
+                  .height(view::Live::Is(Some(SP_24 + SP_4)))
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(SP_10))
+                  .lays_out_alone()
+                  cmd_title_line(
+                    mid,
+                    root,
+                    fn() { sig_title.get() },
+                    fn() { sig_host.get() },
+                    has_subtitle_by=fn() { sig_has_host.get() },
+                  )
+                  // "Current tab" for the tab already in front, then the state column and the Space column.
+                  // Keep the non-interactive pill node mounted and collapse it to 0pt when inactive so rapid
+                  // Tab Search filtering never triggers structural subtree teardown/remount on slot reuse.
+                  let _ = mid.box(fn(cur : view::View) -> Unit {
+                    let _ = cur
+                    .rigid()
+                    .points(view::Live::Is(false))
+                    .width(view::Live::By(fn() { if sig_active.get() { None } else { Some(SP_0) } }))
+                    .height(view::Live::By(fn() { if sig_active.get() { None } else { Some(SP_0) } }))
+                    .margin(view::Live::By(fn() { if sig_active.get() { (SP_0, SP_0, SP_0, SP_0) } else { (SP_0 - SP_10, SP_0, SP_0, SP_0) } }))
+                    .padding(view::Live::By(fn() { if sig_active.get() { (SP_6, SP_2, SP_6, SP_2) } else { (SP_0, SP_0, SP_0, SP_0) } }))
+                    .radius(view::Live::Is(SP_6))
+                    .ground(view::Live::By(fn() { if sig_active.get() { lg::surface().card_secondary } else { 0L } }))
+                    let _ = <ui::Text
+                      in={cur}
+                      size={TX_CAPTION}
+                      weight={500}
+                      color_by=>{lg::surface().ink_secondary}
+                      text_by=>{if sig_active.get() { "Current tab" } else { "" }}
+                    />
+                  })
                 })
                 cmd_state_slot_by(main_b, fn() { sig_state.get() })
                 cmd_space_label(
@@ -1294,7 +1307,7 @@ pub fn build_tab_search_overlay(
             // Close: a fixed trailing slot so the row never reflows; the button itself appears on hover or
             // selection (mounted with `.show`, never an invisible clickable).
             let _ = row_slot.box(fn(x_slot : view::View) -> Unit {
-              let _ = x_slot.width(view::Live::Is(Some(SP_32 + SP_4))).height(view::Live::Is(Some(SP_40))).rigid().center()
+              let _ = x_slot.width(view::Live::Is(Some(SP_32 + SP_4))).height(view::Live::Is(Some(SP_40))).rigid().center().lays_out_alone()
               x_slot.show(fn() { row_slot.pointed_in() || is_selected() }, fn(x_wrap : view::View) -> Unit {
                 let _ = x_wrap.rigid()
                 let _ = headless::button(
@@ -1430,7 +1443,6 @@ pub fn build_tab_search_overlay(
                 .lines_up(view::Live::Is(Some(view::Along::Middle)))
                 .height(view::Live::Is(Some(SP_40)))
                 .rigid()
-                .lays_out_alone()
                 .padding(view::Live::Is((SP_8, SP_6, SP_4, SP_6)))
                 .gap(view::Live::Is(SP_10))
                 .radius(view::Live::Is(SP_12 + SP_2))
@@ -1448,13 +1460,24 @@ pub fn build_tab_search_overlay(
                   awaits_cached=true,
                   scope_by=model.favicon_scope,
                 )
-                cmd_title_line(
-                  crow,
-                  root,
-                  fn() { sig_title.get() },
-                  fn() { sig_host.get() },
-                  has_subtitle_by=fn() { sig_has_host.get() },
-                )
+                let _ = crow.box(fn(mid : view::View) -> Unit {
+                  let _ = mid
+                  .grow(view::Live::Is(1.0))
+                  .shrink(view::Live::Is(1.0))
+                  .basis(view::Live::Is(Some(SP_0)))
+                  .min_width(view::Live::Is(Some(SP_0)))
+                  .height(view::Live::Is(Some(SP_24 + SP_4)))
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .lays_out_alone()
+                  cmd_title_line(
+                    mid,
+                    root,
+                    fn() { sig_title.get() },
+                    fn() { sig_host.get() },
+                    has_subtitle_by=fn() { sig_has_host.get() },
+                  )
+                })
                 cmd_space_label(
                   crow,
                   fn() { sig_space_name.get() },

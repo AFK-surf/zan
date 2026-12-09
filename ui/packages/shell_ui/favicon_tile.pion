@@ -355,6 +355,7 @@ pub fn shell_favicon_tile(
   awaits_icon~ : () -> Bool = fn() { false },
   awaits_cached~ : Bool = false,
   scope_by~ : () -> String = fn() { "" },
+  alone~ : Bool = true,
 ) -> view::View {
   fav_register()
   let compute_icon_state = fn() -> (Option[String], Bool, String) {
@@ -449,7 +450,10 @@ pub fn shell_favicon_tile(
     .width(view::Live::Is(Some(size)))
     .height(view::Live::Is(Some(size)))
     .shrink(view::Live::Is(0.0))
-    .lays_out_alone()
+    if alone {
+      let _ = tile.lays_out_alone()
+    }
+    let _ = tile
     .radius(view::Live::Is(shell_tile_radius(size)))
     .ground(view::Live::By(fn() {
       if has_icon() {

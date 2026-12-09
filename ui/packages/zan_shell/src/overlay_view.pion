@@ -843,8 +843,17 @@ fn ov_build_tab_search_results(store : SidebarStore) -> proto::TabSearchResult {
     if open_items.length() >= proto::TAB_SEARCH_MAX_OPEN {
       break
     }
-    let title = tab_display_title(t)
-    if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
+    let matched = if ql == "" {
+      true
+    } else if t.title != "" {
+      ov_contains_ci(t.title, ql) || ov_contains_ci(t.url, ql)
+    } else if t.url == "" || t.url == "chrome://newtab/" || t.url == "about:blank" {
+      ov_contains_ci("New Tab", ql) || ov_contains_ci(t.url, ql)
+    } else {
+      ov_contains_ci(t.url, ql)
+    }
+    if matched {
+      let title = tab_display_title(t)
       let (sp_name, sp_acc) = if t.space_id == last_sp_id && last_sp_id != "" {
         (last_sp_name, last_sp_acc)
       } else {

@@ -1067,7 +1067,7 @@ fn shell_tab_tile(
   let _ = parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
     slot.show(fn() { !loading() }, fn(tile : view::View) -> Unit {
-      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~, scope_by=model.favicon_scope)
+      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~, scope_by=model.favicon_scope, alone=false)
     })
     slot.show(loading, fn(sp : view::View) -> Unit {
       shell_spinner(sp, model, SP_16)
@@ -1265,7 +1265,7 @@ fn build_tab_row_by(
     let _ = slot
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .min_height(view::Live::Is(Some(SHELL_ROW_H)))
+    .height(view::Live::Is(Some(SHELL_ROW_H)))
     // (held, it is drawn as the lifted copy over the sidebar, `build_tab_drag_ghost`; its own place stays as the
     // gap it left. Called off, it eases home from where it was let go. Closed by its X, it fades out first.)
     .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 - fade_out.shown(slot) } }))
@@ -1550,7 +1550,11 @@ fn build_tab_row_by(
             .grow(view::Live::Is(1.0))
             .basis(view::Live::Is(Some(0.0)))
             .min_width(view::Live::Is(Some(0.0)))
+            .height(view::Live::Is(Some(SP_24)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .cut()
+            .lays_out_alone()
             .fades(view::Live::By(fn() { (SP_0, SP_0, hover_t() * SHELL_TAB_TITLE_FADE, SP_0) }))
             let _ = <ui::Text
               in={fw}
@@ -1905,9 +1909,11 @@ fn build_address_capsule(
           .grow(view::Live::Is(1.0))
           .basis(view::Live::Is(Some(0.0)))
           .min_width(view::Live::Is(Some(0.0)))
+          .height(view::Live::Is(Some(SP_24)))
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .cut()
+          .lays_out_alone()
           let _ = <ui::Text
             in={tw}
             size={TX_BODY}
@@ -3102,7 +3108,7 @@ pub fn build_omnibox_palette(
                             shell_palette_glyph(g, icon, selected)
                           })
                           lead.show(fn() { !is_glyph() }, at_once=true, fn(s : view::View) -> Unit {
-                            let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope)
+                            let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope, alone=false)
                           })
                         },
                       },
