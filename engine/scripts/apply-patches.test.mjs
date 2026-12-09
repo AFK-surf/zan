@@ -20,7 +20,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
-  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V6\n",
+  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
   "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V7\n",
@@ -944,8 +944,10 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       }
       assert.match(browserView, /base::Unretained\(this\),\s*WidgetDelegate::CanFullscreen\(\)\)\);/);
       assert.ok(browserView.includes("UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());"));
-      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V6"));
-      assert.ok(outVts.includes("ZAN_VTS_HELPER_V6"));
+      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V7"));
+      assert.ok(outVts.includes("ZAN_VTS_HELPER_V7"));
+      assert.ok(outVts.includes("ui::EventType::kMouseEntered"));
+      assert.ok(outVts.includes("zan::kZanLeftEdgeHoverDwellMs"));
       assert.ok(outVts.includes("zan::ComputeSidebarShellLayout("));
       assert.ok(outVts.includes("it->second->ResetHoverTimers();"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));

@@ -111,7 +111,11 @@ bool IsMemberBrowser(int) { return false; }
 
 struct Widget {
   bool active = true;
+  bool maximized = false;
+  bool fullscreen = false;
   bool ShouldPaintAsActive() const { return active; }
+  bool IsMaximized() const { return maximized; }
+  bool IsFullscreen() const { return fullscreen; }
 };
 
 struct Vts {
@@ -254,26 +258,112 @@ int main() {
   assert(!h.flyout_exit_timer_.IsRunning());
   assert(!h.outside_since_.has_value());
 
-  // 5. RTL leading-edge trigger: x=1 on left does NOT trigger; x=999 on right DOES!
+  // 5. Windowed mode vs maximized mode leading-edge hover trigger:
+  //    Windowed (maximized=false) must enter inner [0, 10) strip to arm (x=-2
+  //    alone never arms!), then moving onto Win32 HTLEFT border (x=-2) while
+  //    armed MUST keep the 60ms dwell timer alive and expand; moving to x=-5
+  //    or pressing a button cancels.
+  h.expanded = false;
+  h.s.collapsed = true;
+  h.s.expand_on_hover = true;
+  h.v.w.maximized = false;
+  h.v.w.fullscreen = false;
+  h.edge_hover_timer_.Stop();
+#if TEST_IS_MAC
+  h.OnEvent({{-2, 300}, 0});
+#else
+  h.OnEvent({{98, 300}, 0});
+#endif
+  assert(!h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{9, 300}, 0});
+#else
+  h.OnEvent({{109, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+  // Second OnEvent at x=-2 (outer slop) while armed keeps dwell timer alive:
+#if TEST_IS_MAC
+  h.OnEvent({{-2, 300}, 0});
+#else
+  h.OnEvent({{98, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+  display::Screen::Get()->p = {98, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == 2 && h.expanded);
+  // Dragging in outer slop or moving to x=-5 cancels an armed timer:
+  h.expanded = false;
+#if TEST_IS_MAC
+  h.OnEvent({{9, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{-2, 300}, ui::EF_LEFT_MOUSE_BUTTON});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{9, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{-5, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+#else
+  h.OnEvent({{109, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{98, 300}, ui::EF_LEFT_MOUSE_BUTTON});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{109, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{95, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+#endif
+  display::Screen::Get()->p = {95, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == 2 && !h.expanded);
+  // Maximized mode tightens strip back to 4 DIP and disallows outer slop even when armed:
+  h.v.w.maximized = true;
+#if TEST_IS_MAC
+  h.OnEvent({{9, 300}, 0});
+#else
+  h.OnEvent({{109, 300}, 0});
+#endif
+  assert(!h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{3, 300}, 0});
+#else
+  h.OnEvent({{103, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{-1, 300}, 0});
+#else
+  h.OnEvent({{99, 300}, 0});
+#endif
+  assert(!h.edge_hover_timer_.IsRunning());
+  display::Screen::Get()->p = {99, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == 2 && !h.expanded);
+  h.v.w.maximized = false;
+
+  // 6. RTL leading-edge trigger: x=1 on left does NOT trigger; x=992 on right
+  //    arms in windowed mode, second move to outer border x=1002 stays armed and expands!
   base::i18n::g_is_rtl = true;
   h.expanded = false;
   h.s.collapsed = true;
   h.s.expand_on_hover = true;
 #if TEST_IS_MAC
   h.OnEvent({{1, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{992, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{1002, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
 #else
   h.OnEvent({{101, 300}, 0});
-#endif
   assert(!h.edge_hover_timer_.IsRunning());
-#if TEST_IS_MAC
-  h.OnEvent({{999, 300}, 0});
-#else
-  h.OnEvent({{1099, 300}, 0});
-#endif
+  h.OnEvent({{1092, 300}, 0});
   assert(h.edge_hover_timer_.IsRunning());
-  display::Screen::Get()->p = {1099, 300};
+  h.OnEvent({{1102, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+#endif
+  display::Screen::Get()->p = {1102, 300};
   h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 2 && h.expanded);
+  assert(h.expand_calls == 3 && h.expanded);
   base::i18n::g_is_rtl = false;
 
   return 0;

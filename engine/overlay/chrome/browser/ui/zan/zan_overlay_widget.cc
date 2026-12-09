@@ -407,6 +407,12 @@ void ZanOverlayWidget::EnsureWidget() {
   params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
   params.activatable = views::Widget::InitParams::Activatable::kYes;
   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+#if BUILDFLAG(IS_WIN)
+  // Mark the translucent overlay as a floating tool window at CreateWindowEx
+  // time (WS_EX_TOOLWINDOW) so Chromium's Win32 occlusion tracker never treats
+  // it as fully opaque and freezes background video/web playback underneath.
+  params.dont_show_in_taskbar = true;
+#endif
   widget_->Init(std::move(params));
   widget_->SetVisibilityChangedAnimationsEnabled(false);
 

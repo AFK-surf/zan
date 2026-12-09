@@ -10,6 +10,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "cc/paint/paint_flags.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/file_select_helper.h"
@@ -335,6 +336,9 @@ bool ZanPeekWidget::EnsureWidget() {
   params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
   params.activatable = views::Widget::InitParams::Activatable::kYes;
   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+#if BUILDFLAG(IS_WIN)
+  params.dont_show_in_taskbar = true;
+#endif
   widget_->Init(std::move(params));
   widget_->SetVisibilityChangedAnimationsEnabled(false);
 

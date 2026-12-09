@@ -41,8 +41,18 @@ inline ScaledPixelRect ComputeScaledChildRect(int dip_x,
 // no truncated rail or stray click surface remains.
 inline constexpr int kZanMinVisibleSidebarWidthDip = 80;
 
-// Inner left-edge hover trigger strip width (DIP) when the sidebar is hidden.
-inline constexpr int kZanLeftEdgeHoverTriggerWidthDip = 2;
+// Inner leading-edge hover trigger strip width (DIP) when the sidebar is hidden.
+// Maximized/fullscreen windows have the screen edge as an infinite backstop, so
+// a tight 4 DIP strip avoids false triggers on left-edge web controls. Windowed
+// mode has a Win32 HTLEFT/HTRIGHT resize border outside x=0 plus the 8 DIP Zan
+// Inset frame, so a 10 DIP inner strip (with 4 DIP outer-border slop while
+// dwelling) makes hover-to-reveal reliable without pixel-hunting.
+inline constexpr int kZanLeftEdgeHoverTriggerWidthMaximizedDip = 4;
+inline constexpr int kZanLeftEdgeHoverTriggerWidthWindowedDip = 10;
+inline constexpr int kZanLeftEdgeHoverOuterSlopWindowedDip = 4;
+inline constexpr int kZanLeftEdgeHoverDwellMs = 60;
+inline constexpr int kZanLeftEdgeHoverTriggerWidthDip =
+    kZanLeftEdgeHoverTriggerWidthMaximizedDip;
 
 inline bool ShouldShowSidebarShell(int region_width_dip, bool is_member) {
   return !is_member && region_width_dip >= kZanMinVisibleSidebarWidthDip;
@@ -168,16 +178,26 @@ inline bool IsPointInLeadingEdgeTrigger(int x_dip,
                                         int view_width_dip,
                                         int view_height_dip,
                                         bool has_mouse_button_down,
-                                        bool is_rtl) {
+                                        bool is_rtl,
+                                        bool is_maximized_or_fullscreen = true,
+                                        bool allow_outer_slop = false) {
   if (has_mouse_button_down || view_width_dip <= 0 || view_height_dip <= 0 ||
       y_dip < 0 || y_dip >= view_height_dip) {
     return false;
   }
+  const int trigger_w = is_maximized_or_fullscreen
+                            ? kZanLeftEdgeHoverTriggerWidthMaximizedDip
+                            : kZanLeftEdgeHoverTriggerWidthWindowedDip;
+  const int effective_w =
+      trigger_w < view_width_dip ? trigger_w : view_width_dip;
+  const int outer_slop = (!is_maximized_or_fullscreen && allow_outer_slop)
+                             ? kZanLeftEdgeHoverOuterSlopWindowedDip
+                             : 0;
   if (is_rtl) {
-    return x_dip >= view_width_dip - kZanLeftEdgeHoverTriggerWidthDip &&
-           x_dip < view_width_dip;
+    return x_dip >= view_width_dip - effective_w &&
+           x_dip < view_width_dip + outer_slop;
   }
-  return x_dip >= 0 && x_dip < kZanLeftEdgeHoverTriggerWidthDip;
+  return x_dip >= -outer_slop && x_dip < effective_w;
 }
 
 inline bool IsPointInLeftEdgeTrigger(int x_dip,
@@ -185,9 +205,11 @@ inline bool IsPointInLeftEdgeTrigger(int x_dip,
                                      int view_height_dip,
                                      bool has_mouse_button_down) {
   return IsPointInLeadingEdgeTrigger(x_dip, y_dip,
-                                     kZanLeftEdgeHoverTriggerWidthDip,
+                                     kZanLeftEdgeHoverTriggerWidthMaximizedDip,
                                      view_height_dip, has_mouse_button_down,
-                                     /*is_rtl=*/false);
+                                     /*is_rtl=*/false,
+                                     /*is_maximized_or_fullscreen=*/true,
+                                     /*allow_outer_slop=*/false);
 }
 
 // Luminance-matched foreground (0xAARRGGBB) and subtle bottom hairline border

@@ -2,8 +2,9 @@
 #define CHROME_BROWSER_UI_ZAN_ZAN_VSYNC_PUMP_POLICY_H_
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace zan {
 
@@ -47,6 +48,8 @@ struct VsyncStepResult {
 
 class ZanVsyncPumpPolicy {
  public:
+  static constexpr size_t kMaxTrackedWindows = 64;
+
   void RegisterWindow(uint64_t window_id,
                       uintptr_t compositor_key,
                       bool visible,
@@ -64,7 +67,7 @@ class ZanVsyncPumpPolicy {
       }
       return;
     }
-    slots_.push_back(Slot{window_id, compositor_key, visible, hz, 0, 0});
+    AppendSlot(Slot{window_id, compositor_key, visible, hz, 0, 0});
   }
 
   void SyncWindowMetadata(uint64_t window_id,
@@ -82,7 +85,7 @@ class ZanVsyncPumpPolicy {
         s->stalled_until_ms = 0;
       }
     } else if (window_id != 0) {
-      slots_.push_back(Slot{window_id, compositor_key, visible, hz, 0, 0});
+      AppendSlot(Slot{window_id, compositor_key, visible, hz, 0, 0});
     }
   }
 
@@ -96,12 +99,16 @@ class ZanVsyncPumpPolicy {
   }
 
   VsyncPumpPlan UnregisterWindow(uint64_t window_id, int64_t now_ms) {
-    slots_.erase(
-        std::remove_if(slots_.begin(), slots_.end(),
-                       [window_id](const Slot& s) {
-                         return s.window_id == window_id;
-                       }),
-        slots_.end());
+    size_t write = 0;
+    for (size_t i = 0; i < slot_count_; ++i) {
+      if (slots_.at(i).window_id != window_id) {
+        if (write != i) {
+          slots_.at(write) = slots_.at(i);
+        }
+        ++write;
+      }
+    }
+    slot_count_ = write;
     return Reconcile(now_ms);
   }
 
@@ -110,10 +117,10 @@ class ZanVsyncPumpPolicy {
     if (compositor_key == 0) {
       return Reconcile(now_ms);
     }
-    for (auto& s : slots_) {
-      if (s.compositor_key == compositor_key) {
-        s.compositor_key = 0;
-        s.stalled_until_ms = 0;
+    for (size_t i = 0; i < slot_count_; ++i) {
+      if (slots_.at(i).compositor_key == compositor_key) {
+        slots_.at(i).compositor_key = 0;
+        slots_.at(i).stalled_until_ms = 0;
       }
     }
     if (active_leader_ == compositor_key) {
@@ -149,9 +156,9 @@ class ZanVsyncPumpPolicy {
     // Proof of liveness: this leader just delivered a real BeginFrame.
     leader_proven_live_ = true;
     last_leader_step_ms_ = now_ms;
-    for (auto& s : slots_) {
-      if (s.compositor_key == compositor_key) {
-        s.stalled_until_ms = 0;
+    for (size_t i = 0; i < slot_count_; ++i) {
+      if (slots_.at(i).compositor_key == compositor_key) {
+        slots_.at(i).stalled_until_ms = 0;
       }
     }
     res.plan = Reconcile(now_ms);
@@ -172,9 +179,9 @@ class ZanVsyncPumpPolicy {
   VsyncPumpPlan OnDeadmanTimeout(int64_t now_ms) {
     if (active_leader_ != 0) {
       const uintptr_t stalled = active_leader_;
-      for (auto& s : slots_) {
-        if (s.compositor_key == stalled) {
-          s.stalled_until_ms = now_ms + kZanVsyncStallCooldownMs;
+      for (size_t i = 0; i < slot_count_; ++i) {
+        if (slots_.at(i).compositor_key == stalled) {
+          slots_.at(i).stalled_until_ms = now_ms + kZanVsyncStallCooldownMs;
         }
       }
       active_leader_ = 0;
@@ -194,7 +201,8 @@ class ZanVsyncPumpPolicy {
     bool current_leader_eligible = false;
     float current_leader_hz = -1.0f;
 
-    for (const auto& s : slots_) {
+    for (size_t i = 0; i < slot_count_; ++i) {
+      const Slot& s = slots_.at(i);
       if (!s.visible || s.compositor_key == 0) {
         continue;
       }
@@ -248,16 +256,16 @@ class ZanVsyncPumpPolicy {
   uintptr_t active_leader() const { return active_leader_; }
   bool leader_proven_live() const { return leader_proven_live_; }
   int64_t last_leader_step_ms() const { return last_leader_step_ms_; }
-  size_t registered_window_count() const { return slots_.size(); }
+  size_t registered_window_count() const { return slot_count_; }
 
  private:
   struct Slot {
-    uint64_t window_id = 0;
-    uintptr_t compositor_key = 0;
-    bool visible = false;
-    float refresh_rate_hz = 60.0f;
-    int64_t burst_until_ms = 0;
-    int64_t stalled_until_ms = 0;
+    uint64_t window_id;
+    uintptr_t compositor_key;
+    bool visible;
+    float refresh_rate_hz;
+    int64_t burst_until_ms;
+    int64_t stalled_until_ms;
   };
 
   static constexpr float SanitizeRefreshRate(float hz) {
@@ -265,15 +273,31 @@ class ZanVsyncPumpPolicy {
   }
 
   Slot* FindSlot(uint64_t window_id) {
-    for (auto& s : slots_) {
-      if (s.window_id == window_id) {
-        return &s;
+    for (size_t i = 0; i < slot_count_; ++i) {
+      if (slots_.at(i).window_id == window_id) {
+        return &slots_.at(i);
       }
     }
     return nullptr;
   }
 
-  std::vector<Slot> slots_;
+  void AppendSlot(const Slot& slot) {
+    if (slot_count_ < kMaxTrackedWindows) {
+      slots_.at(slot_count_++) = slot;
+      return;
+    }
+    // Capacity guard: reclaim the first invisible/detached slot before dropping
+    // new entries so degenerate multi-window churn never overflows fixed storage.
+    for (size_t i = 0; i < slot_count_; ++i) {
+      if (!slots_.at(i).visible || slots_.at(i).compositor_key == 0) {
+        slots_.at(i) = slot;
+        return;
+      }
+    }
+  }
+
+  std::array<Slot, kMaxTrackedWindows> slots_{};
+  size_t slot_count_ = 0;
   uintptr_t active_leader_ = 0;
   bool leader_proven_live_ = false;
   int64_t last_leader_step_ms_ = -1;
