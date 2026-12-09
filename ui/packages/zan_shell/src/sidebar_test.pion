@@ -3224,3 +3224,171 @@ test "100-tab virtualized sidebar passes scroll_each_limit=50, fanout_limit=64, 
   debug_assert(!shell_ui::shell_tab_drag_active(), "switching active Space mid-drag must auto-cancel drag state")
   tsp.dispose()
 }
+
+test "Cycle 2: 100-tab Tab Search zero-alloc filter, favicon_host_key edge parity, cached letter grounds, fanout<=64, and Light/Dark contrast==0" {
+  // 1. proto::favicon_host_key edge-case parity with zan::NormalizeFaviconHostKey.
+  debug_assert(proto::favicon_host_key("https://GitHub.COM/org/repo?q=1#top") == "github.com", "https uppercase + path")
+  debug_assert(proto::favicon_host_key("HTTP://WWW.Example.COM:8080/x") == "example.com", "http + WWW + port")
+  debug_assert(proto::favicon_host_key("https://www.www.example.com/a") == "www.example.com", "single www. strip only")
+  debug_assert(proto::favicon_host_key("https://user:pass@Docs.Example.ORG:8443/spec") == "docs.example.org", "userinfo + port")
+  debug_assert(proto::favicon_host_key("https://[::1]:8080/local") == "[::1]", "IPv6 bracketed host")
+  debug_assert(proto::favicon_host_key("example.com...") == "example.com", "trailing dots stripped")
+  debug_assert(proto::favicon_host_key("  WWW.News.Example.NET:443  ") == "news.example.net", "trimmed bare host + port")
+  debug_assert(proto::favicon_host_key("chrome://settings/") == "", "chrome scheme rejected")
+  debug_assert(proto::favicon_host_key("about:blank") == "", "about scheme rejected")
+  debug_assert(proto::favicon_host_key("example.com:abc") == "", "non-numeric bare port rejected")
+  debug_assert(proto::favicon_host_key("example.com:") == "", "empty bare port rejected")
+  debug_assert(proto::favicon_host_key("   ") == "", "whitespace only")
+
+  // 2. zan_space_accent_at, shell_tile_palette isolation, cached letter grounds, and monograms.
+  let mut si = 0
+  while si < 12 {
+    let (acc, _) = zan_space_preset_at(si)
+    debug_assert(zan_space_accent_at(si) == acc, "zan_space_accent_at matches zan_space_preset_at")
+    si = si + 1
+  }
+  let pal_copy = shell_ui::shell_tile_palette()
+  debug_assert(pal_copy.length() == 9, "tile palette has 9 colors")
+  pal_copy.clear()
+  debug_assert(shell_ui::shell_tile_palette().length() == 9, "mutating returned tile palette must not pollute cache")
+  for host in ["github.com", "docs.example.com", "spec.example.org", "issues.example.net", "archive.example.com", ""] {
+    let expected = lg::prominent_accent_fill(shell_ui::shell_site_color(host), high_contrast=true, dark=false)
+    let got = shell_ui::shell_site_letter_ground(host)
+    debug_assert(got == expected, "cached shell_site_letter_ground matches prominent_accent_fill")
+    debug_assert(ui::contrast_ratio(0xFFFFFFFFL, got) >= 4.5, "white monogram on cached letter ground >= 4.5:1")
+  }
+  debug_assert(shell_ui::shell_site_monogram("www.github.com") == "G", "monogram strips www.")
+  debug_assert(shell_ui::shell_site_monogram("Docs.example.com") == "D", "monogram preserves uppercase")
+  debug_assert(shell_ui::shell_site_monogram("") == "·", "empty host monogram")
+
+  // 3. 100 open + 20 archived Tab Search overlay under default fanout_limit=64, scroll_each_limit=50, words_over_held=true.
+  let invoked : Array[(String, String)] = []
+  let store = SidebarStore::new(305, fn(m, p) { invoked.push((m, p)) }, fn(_, _, _, _) { () })
+  let build_ts_100 = fn(dark : Bool) -> String {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"windowId\":\"win-ts\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"faviconScope\":\"p:Default\",\"darkMode\":")
+    sb.write_string(if dark { "true" } else { "false" })
+    sb.write_string(",\"activeTabId\":1025,\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-res\",\"name\":\"Research\",\"profileId\":\"Default\"}],\"archivedTotalCount\":20,\"archivedTabs\":[")
+    let mut ai = 1
+    while ai <= 20 {
+      if ai > 1 { sb.write_string(",") }
+      sb.write_string("{\"id\":\"ar-")
+      sb.write_string(ai.to_string())
+      sb.write_string("\",\"title\":\"Archived Release Note ")
+      sb.write_string(ai.to_string())
+      sb.write_string("\",\"url\":\"https://archive.example.com/notes/")
+      sb.write_string(ai.to_string())
+      sb.write_string("\"}")
+      ai = ai + 1
+    }
+    sb.write_string("],\"tabs\":[")
+    let mut i = 0
+    while i < 100 {
+      if i > 0 { sb.write_string(",") }
+      let tid = 1001 + i
+      let km = i % 4
+      let prefix = if km == 0 { "Pull Request #" } else if km == 1 { "Docs Guide #" } else if km == 2 { "Design Spec #" } else { "Issue Tracker #" }
+      let host = if km == 0 { "https://github.com/org/repo/pull/" } else if km == 1 { "https://docs.example.com/guide/" } else if km == 2 { "https://spec.example.org/rfc/" } else { "https://issues.example.net/ticket/" }
+      let sp = if i < 60 { "sp-work" } else { "sp-res" }
+      sb.write_string("{\"id\":")
+      sb.write_string(tid.to_string())
+      sb.write_string(",\"title\":\"")
+      sb.write_string(prefix)
+      sb.write_string(tid.to_string())
+      sb.write_string("\",\"url\":\"")
+      sb.write_string(host)
+      sb.write_string(tid.to_string())
+      sb.write_string("\",\"spaceId\":\"")
+      sb.write_string(sp)
+      sb.write_string("\",\"pinned\":")
+      sb.write_string(if i < 4 { "true" } else { "false" })
+      sb.write_string(",\"audible\":")
+      sb.write_string(if i == 0 { "true" } else { "false" })
+      sb.write_string(",\"muted\":false}")
+      i = i + 1
+    }
+    sb.write_string("]}")
+    sb.to_string()
+  }
+  shell_ui::shell_site_icons_clear()
+  store.apply_snapshot(parse_snapshot_json(build_ts_100(false)))
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "tabs", initial_query: "" })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+    corners_held=false,
+  )
+  let ts_policy = ui::AuditPolicy::{
+    ..ui::AuditPolicy::strict(),
+    corner: false,
+    a11y: false,
+    contrast: true,
+    shadow_include_viewport: false,
+  }
+  t.draw()
+  t.run_for(250.0)
+  t.assert_audit_with(ts_policy, label="tab-search-100tab-init-light")
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search initial Light contrast faults == 0")
+
+  // Mixed-case query hitting active tab (#1025 at slot 6) -> Current tab pill shown.
+  store.tab_search_field.set("PULL")
+  t.draw()
+  let res_pull = ov_build_tab_search_results(store)
+  debug_assert(res_pull.open_items.length() == 8 && res_pull.open_items[6].is_active, "PULL matches 8 open tabs with active tab at slot 6")
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search PULL Light contrast faults == 0")
+  t.assert_audit_with(ts_policy, label="tab-search-100tab-pull-light")
+
+  // Switch to DOCS (slot 6 no longer active -> Current tab pill collapses with zero faults), then back to PULL.
+  store.tab_search_field.set("DOCS")
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search DOCS Light contrast faults == 0")
+  t.assert_audit_with(ts_policy, label="tab-search-100tab-docs-light")
+
+  // URL-only case-insensitive query + archived query + empty state.
+  store.tab_search_field.set("SPEC.EXAMPLE.ORG")
+  t.draw()
+  let res_url = ov_build_tab_search_results(store)
+  debug_assert(res_url.open_items.length() == 8 && res_url.open_items[0].display_host == "spec.example.org", "URL-only case-insensitive match")
+
+  store.tab_search_field.set("ARCHIVE.EXAMPLE.COM")
+  t.draw()
+  let res_ar = ov_build_tab_search_results(store)
+  debug_assert(res_ar.open_items.length() == 0 && res_ar.closed_items.length() == 4, "Archived URL match surfaces 4 closed rows")
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search Archived Light contrast faults == 0")
+
+  // Step selection on archived results via key_code_down -> uses ts_res_sig.untracked().
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.untracked() == 1, "Down key advances Tab Search selection using ts_res_sig")
+
+  store.tab_search_field.set("zzz-no-match")
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search empty state Light contrast faults == 0")
+
+  // Switch to Dark mode (keeping Tab Search open) with active Current tab pill and verify 0 contrast faults + live favicon arrival from empty cache.
+  store.apply_snapshot(parse_snapshot_json(build_ts_100(true)))
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+  store.tab_search_field.set("pull")
+  t.draw()
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="Switch to Pull Request #1025") is Some(_), "Dark Tab Search renders active Pull Request #1025")
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search PULL Dark contrast faults == 0")
+  t.assert_audit_with(ts_policy, label="tab-search-100tab-pull-dark")
+
+  // Late favicon arrival after starting with empty cache must wake split favicon_tile signals.
+  let raw_png : Array[Int] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 35, 39, 7, 0, 2, 242, 1, 25, 115, 68, 11, 203, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+  let png_1x1 = Bytes::new(raw_png.length())
+  let mut bi = 0
+  while bi < raw_png.length() {
+    png_1x1[bi] = raw_png[bi].to_byte()
+    bi = bi + 1
+  }
+  let h_gh = proto::favicon_hash(png_1x1)
+  shell_ui::shell_site_icon_put_scoped("p:Default", "github.com", h_gh, png_1x1)
+  t.draw()
+  debug_assert(t.drawlist().contains("fvicon:" + h_gh), "late favicon arrival from empty cache must render PNG in Tab Search")
+  shell_ui::shell_site_icons_clear()
+  t.dispose()
+}

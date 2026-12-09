@@ -195,27 +195,39 @@ pub fn shell_positive_text() -> Int64 {
   if lg::is_dark() { 0x30D158FFL } else { 0x1E7B34FFL }
 }
 
+let SHELL_TILE_PALETTE_RAW : Array[Int64] = [
+  0x007AFFFFL, // blue
+  0x5856D6FFL, // indigo
+  0xAF52DEFFL, // purple
+  0xFF2D55FFL, // pink
+  0xFF3B30FFL, // red
+  0xFF9500FFL, // orange
+  0x34C759FFL, // green
+  0x30B0C7FFL, // teal
+  0x8E8E93FFL, // gray
+]
+
+let SHELL_MONOGRAM_UPPER : Array[String] = [
+  "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+  "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+]
+
 ///| The fixed set of system colors behind site monograms (`shell_site_color`) and the few tiles whose color means
 ///| something (`shell_tint_tile`); glyph tiles themselves are monochrome.
 pub fn shell_tile_palette() -> Array[Int64] {
-  [
-    0x007AFFFFL, // blue
-    0x5856D6FFL, // indigo
-    0xAF52DEFFL, // purple
-    0xFF2D55FFL, // pink
-    0xFF3B30FFL, // red
-    0xFF9500FFL, // orange
-    0x34C759FFL, // green
-    0x30B0C7FFL, // teal
-    0x8E8E93FFL, // gray
-  ]
+  let out : Array[Int64] = []
+  for c in SHELL_TILE_PALETTE_RAW {
+    out.push(c)
+  }
+  out
 }
 
-///| Stable tile color for a site host (same host, same color, every launch).
-pub fn shell_site_color(host : String) -> Int64 {
-  let pal = shell_tile_palette()
+///| Palette index for a site host (internal zero-alloc helper shared by `shell_site_color` and
+///| `shell_site_letter_ground`).
+fn shell_site_color_index(host : String) -> Int {
+  let n = SHELL_TILE_PALETTE_RAW.length()
   if host == "" {
-    return pal[pal.length() - 1]
+    return n - 1
   }
   let mut h = 5381
   let mut i = 0
@@ -223,22 +235,36 @@ pub fn shell_site_color(host : String) -> Int64 {
     h = ((h * 33) + host.code_unit_at(i).to_int()) & 0x7FFFFFFF
     i += 1
   }
-  pal[h % (pal.length() - 1)]
+  h % (n - 1)
+}
+
+///| Stable tile color for a site host (same host, same color, every launch).
+pub fn shell_site_color(host : String) -> Int64 {
+  SHELL_TILE_PALETTE_RAW[shell_site_color_index(host)]
 }
 
 ///| One-letter monogram for a host (`www.` dropped).
 pub fn shell_site_monogram(host : String) -> String {
-  let h = if host.starts_with("www.") { host.slice(4, host.length()) } else { host }
-  if h.length() == 0 {
+  let n = host.length()
+  let start = if n >= 4 &&
+     host.code_unit_at(0).to_int() == 0x77 &&
+     host.code_unit_at(1).to_int() == 0x77 &&
+     host.code_unit_at(2).to_int() == 0x77 &&
+     host.code_unit_at(3).to_int() == 0x2E {
+    4
+  } else {
+    0
+  }
+  if start >= n {
     return "·"
   }
-  let c = h.code_unit_at(0).to_int()
+  let c = host.code_unit_at(start).to_int()
   if c >= 0x61 && c <= 0x7A {
-    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    let i = c - 0x61
-    upper.slice(i, i + 1)
+    SHELL_MONOGRAM_UPPER[c - 0x61]
+  } else if c >= 0x41 && c <= 0x5A {
+    SHELL_MONOGRAM_UPPER[c - 0x41]
   } else {
-    h.slice(0, 1)
+    host.slice(start, start + 1)
   }
 }
 
