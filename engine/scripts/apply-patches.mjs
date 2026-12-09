@@ -3552,7 +3552,7 @@ def _ApplyZanBranding(name, msg):
 
 patchFile(
   "chrome/browser/ui/views/frame/multi_contents_view.cc",
-  "ZAN_ARC_INSET_FRAME_V4",
+  "ZAN_ARC_INSET_FRAME_V5",
   (src) => {
     const v4HelpersBlock = `namespace {
 #if defined(USE_AURA)
@@ -3640,9 +3640,20 @@ void DestroyZanMcvState(MultiContentsView* view) {
   }
 }
 
+bool IsZanBrowserFullscreen(const BrowserView* browser_view) {
+  // MultiContentsView registers its frame-color callback inside its constructor
+  // before BrowserView::set_browser_widget() runs, and the sidebar's initial
+  // setFrameColor RPC can fire synchronously during construction. Guard
+  // browser_widget() before calling BrowserView::IsFullscreen() because
+  // M159 dereferences browser_widget_->IsFullscreen() unconditionally.
+  return browser_view && browser_view->browser_widget() &&
+         browser_view->IsFullscreen();
+}
+
 bool IsZanInsetActive(const BrowserView* browser_view) {
   return zan::IsShellEnabled() && browser_view &&
-         browser_view->GetIsNormalType() && !browser_view->IsFullscreen();
+         browser_view->GetIsNormalType() &&
+         !IsZanBrowserFullscreen(browser_view);
 }
 
 std::optional<SkColor> PeekZanSolidFrameColor(const views::View* bg_view,
@@ -3686,7 +3697,7 @@ bool ShouldUseZanCornerMask(const BrowserView* browser_view,
                             const views::View* bg_view,
                             bool is_in_split) {
   const bool is_normal = browser_view && browser_view->GetIsNormalType();
-  const bool is_fullscreen = browser_view && browser_view->IsFullscreen();
+  const bool is_fullscreen = IsZanBrowserFullscreen(browser_view);
   const bool has_solid =
       PeekZanSolidFrameColor(bg_view, browser_view).has_value();
   return zan::ShouldUseInsetCornerMask(zan::IsShellEnabled(), is_normal,
@@ -3811,35 +3822,42 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
           browser_view, bg_view, is_in_split, is_active, split_radii,
           fallback_radii));
     }
-    if (allow_invalidate_layout) {
+    if (allow_invalidate_layout && self && self->GetWidget()) {
       self->InvalidateLayout();
     }
   }
 }
 }  // namespace`;
 
-    const applyToV4 = (s) => {
+    const applyToV5 = (s) => {
       let r = s;
-      if (r.includes("// ZAN_ARC_INSET_FRAME_V3:")) {
+      if (r.includes("// ZAN_ARC_INSET_FRAME_V4:")) {
+        r = replaceOnce(
+          r,
+          "// ZAN_ARC_INSET_FRAME_V4:",
+          "// ZAN_ARC_INSET_FRAME_V5:",
+          "multi_contents_view:upgrade_v4_to_v5_marker"
+        );
+      } else if (r.includes("// ZAN_ARC_INSET_FRAME_V3:")) {
         r = replaceOnce(
           r,
           "// ZAN_ARC_INSET_FRAME_V3:",
-          "// ZAN_ARC_INSET_FRAME_V4:",
-          "multi_contents_view:upgrade_v3_to_v4_marker"
+          "// ZAN_ARC_INSET_FRAME_V5:",
+          "multi_contents_view:upgrade_v3_to_v5_marker"
         );
       } else if (r.includes("// ZAN_ARC_INSET_FRAME_V2:")) {
         r = replaceOnce(
           r,
           "// ZAN_ARC_INSET_FRAME_V2:",
-          "// ZAN_ARC_INSET_FRAME_V4:",
-          "multi_contents_view:upgrade_v2_to_v4_marker"
+          "// ZAN_ARC_INSET_FRAME_V5:",
+          "multi_contents_view:upgrade_v2_to_v5_marker"
         );
       } else {
         r = replaceOnce(
           r,
           "// ZAN_ARC_INSET_FRAME_V1:",
-          "// ZAN_ARC_INSET_FRAME_V4:",
-          "multi_contents_view:upgrade_v1_to_v4_marker"
+          "// ZAN_ARC_INSET_FRAME_V5:",
+          "multi_contents_view:upgrade_v1_to_v5_marker"
         );
       }
 
@@ -4204,11 +4222,23 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         r = replaceOnce(r, v1UpdateBorder, v3UpdateBorder, "multi_contents_view:upgrade_v3_update_corners");
       }
 
+      const legacyLayoutInset = `  const bool zan_inset =
+      zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();`;
+      if (r.includes(legacyLayoutInset)) {
+        r = replaceOnce(
+          r,
+          legacyLayoutInset,
+          "  const bool zan_inset = IsZanInsetActive(browser_view_);",
+          "multi_contents_view:v5_safe_layout_inset"
+        );
+      }
+
       return r;
     };
 
-    if (src.includes("ZAN_ARC_INSET_FRAME_V3") || src.includes("ZAN_ARC_INSET_FRAME_V2") || src.includes("ZAN_ARC_INSET_FRAME_V1")) {
-      return applyToV4(src);
+    if (src.includes("ZAN_ARC_INSET_FRAME_V4") || src.includes("ZAN_ARC_INSET_FRAME_V3") || src.includes("ZAN_ARC_INSET_FRAME_V2") || src.includes("ZAN_ARC_INSET_FRAME_V1")) {
+      return applyToV5(src);
     }
 
     let out = replaceOnce(
@@ -4345,7 +4375,7 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
 }`,
       "multi_contents_view:update_corners"
     );
-    return applyToV4(out);
+    return applyToV5(out);
   }
 );
 

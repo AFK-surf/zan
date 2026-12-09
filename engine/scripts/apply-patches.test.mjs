@@ -342,7 +342,9 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
 
     const mcv = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"), "utf8");
-    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V4"));
+    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V5"));
+    assert.ok(mcv.includes("IsZanBrowserFullscreen("));
+    assert.ok(!mcv.includes("!browser_view_->IsFullscreen()"));
     assert.ok(mcv.includes("ZanMcvStates()"));
     assert.ok(mcv.includes("corner_masks->AttachToHost(this)"));
     assert.ok(mcv.includes("PopulateChildLayouts("));
@@ -395,7 +397,7 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
 test("apply-patches.mjs upgrades Windows compact topbar V3 -> V7 cleanly", () => {
   const dir = createFixtureTree({
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -458,7 +460,7 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 `;
   const commonStubs = {
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -848,7 +850,7 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
   return true;
 }
 `,
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -990,7 +992,7 @@ void BrowserCommandController::HandleCommandWithDisposition(
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1062,7 +1064,7 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1135,7 +1137,7 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1455,7 +1457,9 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
         path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"),
         "utf8"
       );
-      assert.ok(patched.includes("ZAN_ARC_INSET_FRAME_V4"));
+      assert.ok(patched.includes("ZAN_ARC_INSET_FRAME_V5"));
+      assert.ok(patched.includes("IsZanBrowserFullscreen("));
+      assert.ok(!patched.includes("!browser_view_->IsFullscreen()"));
       assert.ok(!patched.includes("ZanMcvFrameColorSubs"));
       assert.ok(patched.includes("ZanMcvStates()"));
       assert.ok(patched.includes("requested_bg_radii"));

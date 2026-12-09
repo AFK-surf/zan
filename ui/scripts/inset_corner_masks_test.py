@@ -524,7 +524,7 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
     js = APPLY_PATCHES.read_text(encoding="utf-8")
     marker = "const v4HelpersBlock = `"
     start = js.index(marker) + len(marker)
-    end = js.index("`;\n\n    const applyToV4", start)
+    end = js.index("`;\n\n    const applyToV5", start)
     helpers_cpp = js[start:end]
 
     probe_src = f"""
@@ -665,6 +665,8 @@ class View {{
  public:
   mutable StubLayer layer_storage;
   StubLayer* layer() const {{ return &layer_storage; }}
+  bool has_widget = true;
+  const void* GetWidget() const {{ return has_widget ? this : nullptr; }}
   int invalidate_count = 0;
   void InvalidateLayout() {{ ++invalidate_count; }}
   gfx::RoundedCornersF bg_radii;
@@ -674,13 +676,22 @@ class View {{
 }}  // namespace views
 
 struct BrowserWindowInterface {{}};
+struct BrowserWidget {{
+  bool fullscreen = false;
+  bool IsFullscreen() const {{ return fullscreen; }}
+}};
 struct BrowserView {{
   BrowserWindowInterface bwi;
   bool normal = true;
-  bool fullscreen = false;
+  BrowserWidget widget_storage;
+  BrowserWidget* widget_ptr = &widget_storage;
   const BrowserWindowInterface* browser() const {{ return &bwi; }}
+  BrowserWidget* browser_widget() const {{ return widget_ptr; }}
   bool GetIsNormalType() const {{ return normal; }}
-  bool IsFullscreen() const {{ return fullscreen; }}
+  // Matches M159 BrowserView::IsFullscreen() which dereferences browser_widget_
+  // unconditionally; crashes under ASan/UBSan if called before browser_widget()
+  // is checked non-null.
+  bool IsFullscreen() const {{ return widget_ptr->IsFullscreen(); }}
 }};
 
 struct ContentsWebView : views::View, content::WebContentsObserver {{
@@ -773,6 +784,25 @@ int main() {{
   }}
   ZanMcvStates()[&mcv] = std::move(state);
 
+  // 0. P0 regression (Win11 0.3.4-preview.3 cold-start crash): synchronous
+  //    setFrameColor RPC during BrowserView construction when browser_widget()
+  //    and GetWidget() are both nullptr MUST NOT dereference browser_widget_
+  //    or invoke InvalidateLayout() on an unattached view.
+  bv.widget_ptr = nullptr;
+  mcv.has_widget = false;
+  mcv.invalidate_count = 0;
+  sync_now(false, true);
+  check(!IsZanBrowserFullscreen(&bv),
+        "Null browser_widget reports non-fullscreen without dereference");
+  check(IsZanInsetActive(&bv),
+        "Null browser_widget keeps normal Zan window inset active safely");
+  check(bg.layer()->solid.color.value == 0xFF123456u,
+        "Null browser_widget construction sync still applies Space background color");
+  check(mcv.invalidate_count == 0,
+        "Unattached MultiContentsView skips InvalidateLayout during construction");
+  bv.widget_ptr = &bv.widget_storage;
+  mcv.has_widget = true;
+
   // 1. Custom image theme (LAYER_TEXTURED) + opaque Space color => nullopt & mask=0
   bg.layer()->textured = true;
   auto img_color = PeekZanSolidFrameColor(&bg, &bv);
@@ -813,13 +843,13 @@ int main() {{
         "Opaque pane A backdrop adopts Space color");
   check(!c1.cw.background_visible && c1.cw.layer()->solid.color.value == 0x00000000u,
         "Transparent pane B stays untouched in inset mode");
-  bv.fullscreen = true;
+  bv.widget_storage.fullscreen = true;
   sync_now(false, true);
   check(c0.cw.background_visible && c0.cw.layer()->solid.color.value == 0xFFFFFFFFu,
         "Pane A restores native white backdrop on fullscreen");
   check(!c1.cw.background_visible && c1.cw.layer()->solid.color.value == 0x00000000u,
         "Transparent pane B stays transparent on fullscreen exit");
-  bv.fullscreen = false;
+  bv.widget_storage.fullscreen = false;
 
   // 5. RenderViewReady() after layout synchronously restores Space backdrop
   content::WebContents wc;
@@ -852,11 +882,11 @@ int main() {{
   //     to custom image theme must remain transparent (never flipped white).
   sync_now(false, true);
   c0.cw.SetBackgroundVisible(false);
-  bv.fullscreen = true;
+  bv.widget_storage.fullscreen = true;
   sync_now(false, true);
   check(!c0.cw.background_visible && c0.cw.layer()->solid.color.value == 0u,
         "Tinted -> transparent -> fullscreen stays transparent");
-  bv.fullscreen = false;
+  bv.widget_storage.fullscreen = false;
   bg.layer()->textured = false;
   c0.cw.SetBackgroundVisible(true);
   sync_now(false, true);
@@ -874,17 +904,17 @@ int main() {{
   ZanMcvState* st = GetZanMcvState(&mcv);
   st->requested_bg_radii = gfx::RoundedCornersF(4.0f);
   bg.SetRoundedCorners(gfx::RoundedCornersF(4.0f));
-  bv.fullscreen = false;
+  bv.widget_storage.fullscreen = false;
   sync_now(false, true);
   check(bg.GetRoundedCorners() == gfx::RoundedCornersF(0.0f),
         "Zan inset clears MultiContentsBackgroundView rounded corners to 0 DIP");
   check(st->requested_bg_radii == gfx::RoundedCornersF(4.0f),
         "Requested background radii preserved in ZanMcvState");
-  bv.fullscreen = true;
+  bv.widget_storage.fullscreen = true;
   sync_now(false, true);
   check(bg.GetRoundedCorners() == gfx::RoundedCornersF(4.0f),
         "Fullscreen restores requested MultiContentsBackgroundView radii");
-  bv.fullscreen = false;
+  bv.widget_storage.fullscreen = false;
   sync_now(false, true);
   check(bg.GetRoundedCorners() == gfx::RoundedCornersF(0.0f),
         "Exiting fullscreen re-squares MultiContentsBackgroundView");
