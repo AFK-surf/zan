@@ -946,10 +946,11 @@ pub fn ShellReveal::grows_only(self : ShellReveal, n : view::View, ox~ : Double 
   let _ = n.scale(view::Live::By(fn() { self.scale_on(n) }), about=view::Pivot::At(ox, oy))
 }
 
-///| The presence every modal dialog uses: crisp micro-spring scale 0.98 -> 1 with front-loaded opacity, out over
-///| MO_DIALOG_OUT_MS. Modals stay centered (scale about the middle).
+///| The presence every modal dialog uses: crisp ease-out scale 0.98 -> 1 over MO_KEY_MS (100ms) with
+///| front-loaded opacity (65ms), out over MO_DIALOG_OUT_MS, so in-place Command -> Settings transitions
+///| settle cleanly well inside the 250ms B02 visual latency budget.
 pub fn shell_dialog_reveal(v : view::View, animate : Bool) -> ShellReveal {
-  shell_reveal(v, animate, enter_ms=MO_DIALOG_MS, exit_ms=MO_DIALOG_OUT_MS, from_scale=MO_DIALOG_SCALE, fade_ms=110.0, spring=true)
+  shell_reveal(v, animate, enter_ms=MO_KEY_MS, exit_ms=MO_DIALOG_OUT_MS, from_scale=MO_DIALOG_SCALE, fade_ms=65.0, spring=false)
 }
 
 ///| The presence every anchored popover uses: micro-damped Apple spring 0.97 -> 1 from the trigger side with

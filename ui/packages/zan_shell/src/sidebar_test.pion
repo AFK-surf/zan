@@ -1522,3 +1522,37 @@ test "B03 command bar with matching Space: partial query still surfaces open_set
   let actual = ids.join(",")
   debug_assert(found_settings, "partial query 'set' must include open_settings despite 4 matching tabs + matching Space; rows=\{actual}")
 }
+
+test "B02 dialog reveal settles to exact scale=1.0 and alpha=1.0 within 110ms" {
+  let rev_ref : signals::Ref[Option[shell_ui::ShellReveal]] = signals::ref_new(None)
+  let dlg_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(dlg : view::View) -> Unit {
+        let rev = shell_ui::shell_dialog_reveal(dlg, true)
+        rev.grows(dlg)
+        let _ = dlg.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0)))
+        rev_ref.v = Some(rev)
+        dlg_ref.v = Some(dlg)
+      })
+    },
+    w=800.0,
+    h=600.0,
+    theme=lg::ui_theme,
+  )
+  match (rev_ref.v, dlg_ref.v) {
+    (Some(rev), Some(dlg)) => {
+      let s0 = rev.shown_on(dlg)
+      let sc0 = rev.scale_on(dlg)
+      debug_assert(s0 < 1.0, "dialog reveal should still be animating on first frame, got shown=\{s0}")
+      debug_assert(sc0 < 1.0, "dialog reveal scale should still be animating on first frame, got scale=\{sc0}")
+      // Advance past MO_KEY_MS (100ms) -> must be completely settled at 1.0 (well below 250ms B02 gate).
+      t.frame(ms=110.0)
+      let s1 = rev.shown_on(dlg)
+      let sc1 = rev.scale_on(dlg)
+      debug_assert(s1 >= 0.999, "dialog reveal alpha must settle by 110ms, got \{s1}")
+      debug_assert(sc1 == 1.0, "dialog reveal scale must settle to exact 1.0 by 110ms, got \{sc1}")
+    }
+    _ => debug_assert(false, "dialog reveal view did not mount")
+  }
+}
