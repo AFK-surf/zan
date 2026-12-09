@@ -66,6 +66,8 @@ const M159_MULTI_CONTENTS_VIEW_CC = `
 MultiContentsView::MultiContentsView(BrowserView* browser_view) {
   background_view_ =
       AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
+  auto lens_overlay_view = std::make_unique<views::View>();
+  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));
 }
 
 MultiContentsView::~MultiContentsView() {
@@ -108,6 +110,9 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
   if (IsInSplitView()) {
     available_space.Inset(split_view_insets_);
   }
+  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
+                                     lens_overlay_view_->GetVisible(),
+                                     gfx::Rect(width, height));
   return layouts;
 }
 
@@ -293,16 +298,20 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(out1.includes("All Zan overlays and hooks applied."));
 
     const frameGn = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn"), "utf8");
-    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V3"));
+    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V4"));
     assert.ok(frameGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_hooks"'));
+    assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
 
     const mcv = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"), "utf8");
-    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V2"));
-    assert.ok(mcv.includes("ZanMcvFrameColorSubs"));
+    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V3"));
+    assert.ok(mcv.includes("ZanMcvStates()"));
+    assert.ok(mcv.includes("corner_masks->AttachToHost(this)"));
+    assert.ok(mcv.includes("PopulateChildLayouts("));
+    assert.ok(mcv.includes("SyncFromAppliedLayout("));
+    assert.ok(mcv.includes("ComputeZanClipCorners("));
     assert.ok(mcv.includes("GetInactiveContentsContainerView()->SetRoundedCorners("));
     assert.ok(mcv.includes("gfx::Insets::TLBR(zan_top_inset, 6, 6, 6)"));
-    assert.ok(mcv.includes("kZanInsetCorners{10.0f}"));
 
     // V1 -> V2 -> V4 -> V5 -> V6 upgrade must preserve metadata, Alt+Shift+Y, touch, AND Space titlebar color
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
@@ -341,8 +350,8 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
 
 test("apply-patches.mjs upgrades Windows compact topbar V3 -> V6 cleanly", () => {
   const dir = createFixtureTree({
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -398,8 +407,8 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 }
 `;
   const commonStubs = {
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -732,7 +741,7 @@ bool BrowserView::CanMaximize() const {
          GetWebApiWindowResizable().value_or(true);
 }
 `,
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -779,7 +788,8 @@ bool BrowserView::CanMaximize() const {
       assert.ok(outVts.includes("!zan::IsMemberBrowser(browser_view->browser())"));
       assert.ok(outVts.includes("zan::RegisterMemberShellPromoter("));
       assert.ok(outVts.includes("resize_area_->SetVisible(false);"));
-      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V3"));
+      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V4"));
+      assert.ok(outGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
       assert.ok(outGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
       results.push({ outVts, outGn });
 
@@ -843,8 +853,8 @@ void BrowserCommandController::HandleCommandWithDisposition(
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -915,8 +925,8 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -988,8 +998,8 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   }
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V3\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V2\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1113,3 +1123,206 @@ for (const stateCase of ["legacy", "truncated"]) {
     }
   });
 }
+
+test("multi_contents_view.cc warm V2 -> V3 upgrade matches cold patch byte-for-byte", () => {
+  const v2WarmMcv = `
+#include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+#include <map>
+#include <utility>
+#include "base/functional/bind.h"
+#include "base/no_destructor.h"
+#include "ui/compositor/layer.h"
+#include "ui/compositor/layer_solid_color.h"
+
+namespace {
+std::map<MultiContentsView*,
+         std::pair<const BrowserWindowInterface*, uint64_t>>&
+ZanMcvFrameColorSubs() {
+  static base::NoDestructor<std::map<
+      MultiContentsView*, std::pair<const BrowserWindowInterface*, uint64_t>>>
+      subs;
+  return *subs;
+}
+
+void UnregisterZanMcvFrameColorSub(MultiContentsView* view) {
+  auto& subs = ZanMcvFrameColorSubs();
+  if (auto it = subs.find(view); it != subs.end()) {
+    zan::UnregisterFrameColorChangedCallback(it->second.first,
+                                             it->second.second);
+    subs.erase(it);
+  }
+}
+
+void ApplyZanFrameColorToBackground(views::View* bg_view,
+                                    BrowserView* browser_view) {
+  if (!zan::IsShellEnabled() || !browser_view || !bg_view ||
+      !bg_view->layer() || !bg_view->layer()->AsSolidColor()) {
+    return;
+  }
+  if (auto argb = zan::GetFrameColorForBrowser(browser_view->browser())) {
+    bg_view->layer()->AsSolidColor()->SetColor(
+        SkColor4f::FromColor(static_cast<SkColor>(*argb)));
+  }
+}
+}  // namespace
+
+MultiContentsView::MultiContentsView(BrowserView* browser_view) {
+  background_view_ =
+      AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
+  if (zan::IsShellEnabled() && browser_view_) {
+    const BrowserWindowInterface* b = browser_view_->browser();
+    const uint64_t token = zan::RegisterFrameColorChangedCallback(
+        b, base::BindRepeating(
+               [](MultiContentsView* self) {
+                 ApplyZanFrameColorToBackground(self->background_view_,
+                                                self->browser_view_);
+               },
+               base::Unretained(this)));
+    ZanMcvFrameColorSubs()[this] = {b, token};
+    ApplyZanFrameColorToBackground(background_view_, browser_view_);
+  }
+  auto lens_overlay_view = std::make_unique<views::View>();
+  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));
+}
+
+MultiContentsView::~MultiContentsView() {
+  UnregisterZanMcvFrameColorSub(this);
+  background_view_ = nullptr;
+}
+
+void MultiContentsView::OnThemeChanged() {
+  views::View::OnThemeChanged();
+  ApplyZanFrameColorToBackground(background_view_, browser_view_);
+  UpdateContentsBorderAndOverlay();
+}
+
+void MultiContentsView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
+  if (radii == GetBackgroundRadii()) {
+    return;
+  }
+  background_view_->SetRoundedCorners(radii);
+  if (!IsInSplitView()) {
+    const bool zan_inset =
+        zan::IsShellEnabled() && browser_view_ &&
+        browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
+    GetActiveContentsContainerView()->SetRoundedCorners(
+        zan_inset ? gfx::RoundedCornersF(10.0f) : radii);
+    GetInactiveContentsContainerView()->SetRoundedCorners(
+        gfx::RoundedCornersF());
+  }
+}
+
+views::ProposedLayout MultiContentsView::CalculateProposedLayout(
+    const views::SizeBounds& size_bounds) const {
+  gfx::Rect available_space = gfx::Rect(width, height);
+  // ZAN_ARC_INSET_FRAME_V2: Arc-style frame inset & rounded web contents
+  // in normal non-fullscreen Zan windows (background color follows ThemeService
+  // user color set on Space switch).
+  const bool zan_inset =
+      zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
+  const bool show_background =
+      drop_target_view_->GetVisible() || IsInSplitView() || zan_inset;
+  layouts.child_layouts.emplace_back(background_view_.get(), show_background,
+                                     available_space);
+
+  if (IsDragAndDropEnabled()) {
+    available_space =
+        CalculateDropTargetLayout(available_space, layouts.child_layouts);
+  }
+
+  available_space =
+      CalculateSeparatorLayouts(available_space, layouts.child_layouts);
+
+  const int zan_top_inset =
+      (zan_inset && zan::IsTopToolbarHiddenForBrowser(browser_view_->browser()))
+          ? 6
+          : 0;
+  if (IsInSplitView()) {
+    gfx::Insets effective_split = split_view_insets_;
+    if (zan_top_inset > 0 && effective_split.top() < zan_top_inset) {
+      effective_split.set_top(zan_top_inset);
+    }
+    available_space.Inset(effective_split);
+  } else if (zan_inset) {
+    available_space.Inset(gfx::Insets::TLBR(zan_top_inset, 6, 6, 6));
+  }
+  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
+                                     lens_overlay_view_->GetVisible(),
+                                     gfx::Rect(width, height));
+  return layouts;
+}
+
+void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  if (zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType()) {
+    const bool is_in_split = IsInSplitView();
+    const bool zan_inset = !browser_view_->IsFullscreen();
+    constexpr gfx::RoundedCornersF kZanInsetCorners{10.0f};
+    for (auto& contents_container_view : contents_container_views_) {
+      const bool is_active =
+          contents_container_view->contents_view() == GetActiveContentsView();
+      contents_container_view->SetRoundedCorners(
+          is_in_split
+              ? (zan_inset ? kZanInsetCorners : kSplitViewContentRoundedCorners)
+              : (is_active ? (zan_inset ? kZanInsetCorners : GetBackgroundRadii())
+                           : gfx::RoundedCornersF()));
+    }
+  }
+  ApplyZanFrameColorToBackground(background_view_, browser_view_);
+  if (!target_content_bounds_) {
+    return;
+  }
+}
+
+void MultiContentsView::UpdateContentsBorderAndOverlay() {
+  const bool is_in_split = IsInSplitView();
+  const bool zan_inset =
+      zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
+  constexpr gfx::RoundedCornersF kZanInsetCorners{10.0f};
+  for (auto& contents_container_view : contents_container_views_) {
+    const bool is_active =
+        contents_container_view->contents_view() == GetActiveContentsView();
+    contents_container_view->SetRoundedCorners(
+        is_in_split
+            ? (zan_inset ? kZanInsetCorners : kSplitViewContentRoundedCorners)
+            : (is_active ? (zan_inset ? kZanInsetCorners : GetBackgroundRadii())
+                         : gfx::RoundedCornersF()));
+    contents_container_view->UpdateBorderAndOverlay(
+        is_in_split, is_active, is_active && active_contents_view_highlighted_);
+  }
+}
+`;
+
+  const outPair = [];
+  for (const mcvSrc of [M159_MULTI_CONTENTS_VIEW_CC, v2WarmMcv]) {
+    const dir = createFixtureTree({
+      "chrome/browser/ui/views/frame/BUILD.gn": M159_FRAME_BUILD_GN,
+      "chrome/browser/ui/views/frame/multi_contents_view.cc": mcvSrc,
+      "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V1,
+      "chrome/app/chrome_main_delegate.cc": M159_CHROME_MAIN_DELEGATE_CC,
+      "chrome/app/chrome_exe_main_mac.c": M159_CHROME_EXE_MAIN_MAC_C,
+      "components/os_crypt/common/keychain_password_mac.mm": M159_KEYCHAIN_PASSWORD_MAC_MM,
+    });
+    try {
+      runApply(dir);
+      const patched = fs.readFileSync(
+        path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"),
+        "utf8"
+      );
+      assert.ok(patched.includes("ZAN_ARC_INSET_FRAME_V3"));
+      assert.ok(!patched.includes("ZanMcvFrameColorSubs"));
+      assert.ok(patched.includes("ZanMcvStates()"));
+      assert.ok(patched.includes("corner_masks->AttachToHost(this)"));
+      outPair.push(patched);
+      const log2 = runApply(dir);
+      assert.ok(log2.includes("already patched: chrome/browser/ui/views/frame/multi_contents_view.cc"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  assert.strictEqual(outPair[1], outPair[0], "V2 -> V3 warm upgrade must be byte-identical to cold patch");
+});

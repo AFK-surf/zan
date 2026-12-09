@@ -28,6 +28,29 @@ source_set("zan_hooks") {
   ]
 }
 
+source_set("zan_inset_corners") {
+  public = [
+    "zan_inset_corner_masks.h",
+    "zan_inset_corner_policy.h",
+  ]
+  sources = [
+    "zan_inset_corner_masks.cc",
+  ]
+  public_deps = [
+    "//base",
+    "//skia",
+    "//ui/gfx/geometry",
+    "//ui/views",
+  ]
+  deps = [
+    "//base:i18n",
+    "//cc/paint",
+    "//ui/base/metadata",
+    "//ui/compositor",
+    "//ui/gfx",
+  ]
+}
+
 source_set("zan") {
   public = [
     "zan_shell_view.h",
