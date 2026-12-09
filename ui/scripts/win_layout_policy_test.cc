@@ -8,6 +8,7 @@
 #include <string>
 
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
+#include "chrome/browser/ui/zan/zan_omnibox_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
@@ -426,6 +427,44 @@ void TestFaviconHostKeyAndHashParity() {
   assert(fifo.Contains(k1));
 }
 
+void TestOmniboxPolicyClassificationAndStaleGuard() {
+  using zan::ClassifyOmniboxMatchType;
+  using zan::FormatOmniboxRowTitleAndSubtitle;
+  using zan::ShouldAcceptOmniboxResult;
+  using zan::ZanOmniMatchCategoryName;
+  using zan::ZanOmniMatchKind;
+
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchCalculator, false, true) == ZanOmniMatchKind::kCalc);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchBookmarkTitle, false, true) == ZanOmniMatchKind::kBookmark);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchHistoryUrl, false, true) == ZanOmniMatchKind::kHistory);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchUrlWhatYouTyped, false, true) == ZanOmniMatchKind::kDirectUrl);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchSearchWhatYouTyped, true, true) == ZanOmniMatchKind::kSearch);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchSearchSuggest, true, true) == ZanOmniMatchKind::kSearchSuggest);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchOpenTab, false, true) == ZanOmniMatchKind::kSkip);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchNullResultMessage, false, true) == ZanOmniMatchKind::kSkip);
+  assert(ClassifyOmniboxMatchType(zan::kM159MatchHistoryUrl, false, false) == ZanOmniMatchKind::kSkip);
+
+  assert(ZanOmniMatchCategoryName(ZanOmniMatchKind::kBookmark) == "bookmark");
+  assert(ZanOmniMatchCategoryName(ZanOmniMatchKind::kHistory) == "history");
+  assert(ZanOmniMatchCategoryName(ZanOmniMatchKind::kSearchSuggest) == "searchSuggest");
+
+  auto [ht, hs] = FormatOmniboxRowTitleAndSubtitle(
+      ZanOmniMatchKind::kHistory, "github.com/AFK-surf/zan", "Zan Browser", "https://github.com/AFK-surf/zan");
+  assert(ht == "Zan Browser" && hs == "https://github.com/AFK-surf/zan");
+  auto [st, ss] = FormatOmniboxRowTitleAndSubtitle(
+      ZanOmniMatchKind::kSearchSuggest, "rust async", "Google Search", "https://www.google.com/search?q=rust+async");
+  assert(st == "rust async" && ss == "Google Search");
+  auto [ct, cs] = FormatOmniboxRowTitleAndSubtitle(
+      ZanOmniMatchKind::kCalc, "2 + 2", "= 4", "https://www.google.com/search?q=2+%2B+2");
+  assert(ct == "= 4" && cs == "2 + 2");
+
+  // Cross-Profile and stale-seq rejection:
+  assert(ShouldAcceptOmniboxResult("Default", "Default", 5, 5));
+  assert(!ShouldAcceptOmniboxResult("Default", "Default", 5, 4));
+  assert(!ShouldAcceptOmniboxResult("Profile 2", "Default", 5, 5));
+  assert(!ShouldAcceptOmniboxResult("Default", "Default", 0, 0));
+}
+
 }  // namespace
 
 int main() {
@@ -438,6 +477,7 @@ int main() {
   TestOverlayFlushPreventsStaleTitle();
   TestChildHwndShortcutForwardingPolicy();
   TestFaviconHostKeyAndHashParity();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity)\n");
+  TestOmniboxPolicyClassificationAndStaleGuard();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy)\n");
   return 0;
 }

@@ -169,6 +169,17 @@ struct ZanInvarSidebar {
   base::flat_map<string, base::flat_map<int, std::pair<string, string>>>
       tab_placements_by_profile_;
 
+  struct MockOmniboxSession {
+    int reset_count = 0;
+    void Reset() { ++reset_count; }
+  };
+  std::unique_ptr<MockOmniboxSession> omnibox_session_ =
+      std::make_unique<MockOmniboxSession>();
+  string cached_omnibox_profile_id_;
+  int cached_omnibox_seq_ = 0;
+  string cached_omnibox_query_;
+  std::vector<int> cached_omnibox_matches_;
+
   string GetActiveProfileId() { return active; }
   void RebindActiveTabStripObserver() {}
   void ReconcileActiveSpaceId() {}
@@ -313,9 +324,19 @@ int main() {
   {
     ZanInvarSidebar sb;
     sb.active = sb.cached_favorites_profile_id_ = "Default";
+    sb.cached_omnibox_profile_id_ = "Default";
+    sb.cached_omnibox_seq_ = 7;
+    sb.cached_omnibox_query_ = "sec";
+    sb.cached_omnibox_matches_ = {1, 2};
     sb.tab_placements_by_profile_["Default"][42] = {"life", "reading"};
     sb.active = "Profile 1";
     sb.OnActiveProfileChanged(nullptr, nullptr);
+    Expect(sb.omnibox_session_->reset_count == 1 &&
+               sb.cached_omnibox_profile_id_.empty() &&
+               sb.cached_omnibox_seq_ == 0 &&
+               sb.cached_omnibox_query_.empty() &&
+               sb.cached_omnibox_matches_.empty(),
+           "profile switch resets omnibox session and cached matches");
     sb.cached_favorites_profile_id_ = "Profile 1";
     sb.active = "Default";
     sb.OnActiveProfileChanged(nullptr, nullptr);

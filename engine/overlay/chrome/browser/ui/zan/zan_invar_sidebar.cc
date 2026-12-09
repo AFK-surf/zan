@@ -45,6 +45,8 @@
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
@@ -76,6 +78,7 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkRect.h"
 #include "third_party/skia/include/core/SkRegion.h"
+#include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/page_transition_types.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
@@ -769,6 +772,13 @@ ZanInvarSidebar::~ZanInvarSidebar() {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+  if (omnibox_session_) {
+    omnibox_session_->Reset();
+  }
+  cached_omnibox_profile_id_.clear();
+  cached_omnibox_seq_ = 0;
+  cached_omnibox_query_.clear();
+  cached_omnibox_matches_.clear();
   snapshot_coalesce_timer_.Stop();
   collapse_subscription_ = {};
   window_group_subscription_ = {};
@@ -1195,6 +1205,13 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     favicon_task_tracker_.TryCancelAll();
     requested_favicon_hosts_.clear();
   }
+  if (omnibox_session_) {
+    omnibox_session_->Reset();
+  }
+  cached_omnibox_profile_id_.clear();
+  cached_omnibox_seq_ = 0;
+  cached_omnibox_query_.clear();
+  cached_omnibox_matches_.clear();
   ReconcileActiveSpaceId();
   RefreshSharedStoreState();
   SyncAllOpenTabFavicons();
@@ -1456,10 +1473,21 @@ base::DictValue ZanInvarSidebar::AttachOverlayToSnapshot(
   return base_snapshot;
 }
 
+void ZanInvarSidebar::StopOmniboxSession() {
+  if (omnibox_session_) {
+    omnibox_session_->Stop();
+  }
+  cached_omnibox_profile_id_.clear();
+  cached_omnibox_seq_ = 0;
+  cached_omnibox_query_.clear();
+  cached_omnibox_matches_.clear();
+}
+
 base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
     const base::DictValue& overlay_request,
     bool open,
     int seq) {
+  StopOmniboxSession();
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.ClearPending();
   base::DictValue snap = BuildSnapshot();
@@ -2160,6 +2188,67 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
               weak_factory_.GetWeakPtr(), intent_copy, scope_copy, query_copy));
     }
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    return;
+  }
+
+  if (method == "omniboxQuery") {
+    const std::string* raw_q = params.FindString("query");
+    const std::string query = raw_q ? *raw_q : std::string();
+    const int raw_seq = params.FindInt("seq").value_or(0);
+    const uint64_t seq = raw_seq > 0 ? static_cast<uint64_t>(raw_seq) : 0;
+    const bool is_new_tab = params.FindBool("newTab").value_or(false);
+    Profile* active_profile =
+        active_browser ? active_browser->GetProfile() : nullptr;
+    if (!active_profile || seq == 0) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_omnibox_query"));
+      return;
+    }
+    if (!omnibox_session_) {
+      omnibox_session_ = std::make_unique<ZanOmniboxSession>(
+          base::BindRepeating(&ZanInvarSidebar::OnOmniboxResults,
+                              weak_factory_.GetWeakPtr()));
+    }
+    const std::string active_pid = GetActiveProfileId();
+    if (cached_omnibox_profile_id_ == active_pid && seq < cached_omnibox_seq_) {
+      Reply(reply_surface_id, req_id, true, base::Value(false));
+      return;
+    }
+    cached_omnibox_profile_id_ = active_pid;
+    cached_omnibox_seq_ = seq;
+    cached_omnibox_query_ = query;
+    cached_omnibox_matches_ =
+        omnibox_session_->Query(active_profile, active_pid, seq, query, is_new_tab);
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, uint64_t expected_seq) {
+              if (!self || !self->shell_view_ ||
+                  self->cached_omnibox_seq_ != expected_seq) {
+                return;
+              }
+              self->shell_view_->NotifyOverlaySnapshotUpdated(
+                  self->BuildSnapshot());
+            },
+            weak_factory_.GetWeakPtr(), seq));
+    return;
+  }
+
+  if (method == "omniboxStop") {
+    StopOmniboxSession();
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "copyText") {
+    const std::string* text = params.FindString("text");
+    if (!text || text->empty()) {
+      Reply(reply_surface_id, req_id, false, base::Value("empty_text"));
+      return;
+    }
+    ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
+        .WriteText(base::UTF8ToUTF16(*text));
+    Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
 
@@ -3087,6 +3176,22 @@ void ZanInvarSidebar::HandleSetDragRects(const ZanInvarRect* rects,
   }
 }
 
+void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
+                                       uint64_t seq,
+                                       const std::string& query,
+                                       base::ListValue matches) {
+  if (!ShouldAcceptOmniboxResult(GetActiveProfileId(), profile_id,
+                                 cached_omnibox_seq_, seq)) {
+    return;
+  }
+  cached_omnibox_profile_id_ = profile_id;
+  cached_omnibox_query_ = query;
+  cached_omnibox_matches_ = std::move(matches);
+  if (shell_view_) {
+    shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot());
+  }
+}
+
 void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,
                                          uint32_t /*mods*/) {
   // Host-level Cmd+K/T/W/L shortcuts pass through AppKit's performKeyEquivalent
@@ -3146,6 +3251,14 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("sidebarExpandOnHover",
            state_controller_ ? state_controller_->IsExpandOnHoverEnabled()
                              : false);
+  if (cached_omnibox_seq_ > 0 &&
+      cached_omnibox_profile_id_ == active_profile_id) {
+    base::DictValue omni;
+    omni.Set("seq", static_cast<int>(cached_omnibox_seq_));
+    omni.Set("query", cached_omnibox_query_);
+    omni.Set("matches", cached_omnibox_matches_.Clone());
+    snap.Set("omnibox", std::move(omni));
+  }
 
   base::ListValue profiles_out;
   if (ProfileManager* pm =
@@ -3363,6 +3476,13 @@ void ZanInvarSidebar::DetachSurface() {
   if (scope.starts_with("otr:")) {
     ForgetFaviconScope(scope);
   }
+  if (omnibox_session_) {
+    omnibox_session_->Reset();
+  }
+  cached_omnibox_profile_id_.clear();
+  cached_omnibox_seq_ = 0;
+  cached_omnibox_query_.clear();
+  cached_omnibox_matches_.clear();
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.Reset();
   if (attached_to_host_view_ && host_view_) {

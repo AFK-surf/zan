@@ -68,6 +68,16 @@ pub struct FavoriteItem {
 }
 
 #derive(Eq)
+pub struct OmniMatchItem {
+  pub category : String
+  pub title : String
+  pub url : String
+  pub subtitle : String
+  pub fill_into_edit : String
+  pub relevance : Int
+}
+
+#derive(Eq)
 pub struct OverlayState {
   pub open : Bool
   pub seq : Int
@@ -105,6 +115,9 @@ pub struct SidebarSnapshot {
   pub top_inset : Int
   pub leading_inset : Int
   pub overlay : OverlayState
+  pub omnibox_seq : Int
+  pub omnibox_query : String
+  pub omnibox_matches : Array[OmniMatchItem]
   pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
   pub favorites : Array[FavoriteItem]
@@ -133,6 +146,9 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     top_inset: 0,
     leading_inset: 0,
     overlay: OverlayState::closed(),
+    omnibox_seq: 0,
+    omnibox_query: "",
+    omnibox_matches: [],
     profiles: [],
     spaces: [],
     favorites: [],
@@ -386,6 +402,40 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
           }
         _ => OverlayState::closed()
       }
+      let mut omnibox_seq = 0
+      let mut omnibox_query = ""
+      let omnibox_matches : Array[OmniMatchItem] = []
+      match root.get("omnibox") {
+        Some(codec::Json::Object(om)) => {
+          omnibox_seq = json_int(om, "seq", 0)
+          omnibox_query = json_str(om, "query", "")
+          match om.get("matches") {
+            Some(codec::Json::Array(items)) => {
+              for item in items {
+                match item {
+                  codec::Json::Object(mm) => {
+                    let murl = json_str(mm, "url", "")
+                    let mcat = json_str(mm, "category", "")
+                    if murl != "" && mcat != "" {
+                      omnibox_matches.push(OmniMatchItem::{
+                        category: mcat,
+                        title: json_str(mm, "title", murl),
+                        url: murl,
+                        subtitle: json_str(mm, "subtitle", ""),
+                        fill_into_edit: json_str(mm, "fillIntoEdit", ""),
+                        relevance: json_int(mm, "relevance", 0),
+                      })
+                    }
+                  }
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+        _ => ()
+      }
       SidebarSnapshot::{
         window_id: json_str(root, "windowId", ""),
         active_profile_id: json_str(root, "activeProfileId", ""),
@@ -404,6 +454,9 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         top_inset: json_int(root, "topInset", 0),
         leading_inset: json_int(root, "leadingInset", 0),
         overlay,
+        omnibox_seq,
+        omnibox_query,
+        omnibox_matches,
         profiles,
         spaces,
         favorites,
@@ -454,6 +507,15 @@ pub fn json_obj_int(key : String, v : Int) -> String {
 pub fn json_obj_bool(key : String, v : Bool) -> String {
   let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
   m.set(key, if v { codec::Json::True } else { codec::Json::False })
+  codec::Json::object(m).stringify()
+}
+
+/// Encodes `{"query": ..., "seq": ..., "newTab": ...}` for `omniboxQuery`.
+pub fn json_obj_omnibox_query(query : String, seq : Int, is_new_tab : Bool) -> String {
+  let m : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  m.set("query", codec::Json::string(query))
+  m.set("seq", codec::Json::number(seq.to_double()))
+  m.set("newTab", if is_new_tab { codec::Json::True } else { codec::Json::False })
   codec::Json::object(m).stringify()
 }
 
@@ -572,6 +634,10 @@ pub struct SidebarStore {
   pub overlay_intent : signals::Signal[String]
   pub overlay_scope : signals::Signal[String]
   pub overlay_selected_index : signals::Signal[Int]
+  pub omnibox_result_seq : signals::Signal[Int]
+  pub omnibox_result_query : signals::Signal[String]
+  pub omnibox_matches : signals::Signal[Array[OmniMatchItem]]
+  pub omnibox_req_seq : signals::Ref[Int]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
@@ -646,6 +712,10 @@ pub fn SidebarStore::new(
     overlay_intent: signals::signal("command"),
     overlay_scope: signals::signal("all"),
     overlay_selected_index: signals::signal(0),
+    omnibox_result_seq: signals::signal(0),
+    omnibox_result_query: signals::signal(""),
+    omnibox_matches: signals::signal([]),
+    omnibox_req_seq: signals::ref_new(0),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
@@ -991,6 +1061,9 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
       self.rename_profile_field.set("")
+      self.omnibox_result_seq.set(0)
+      self.omnibox_result_query.set("")
+      self.omnibox_matches.set([])
       self.overlay_seq.set(ov.seq)
       if ov.intent != "settings" {
         let target_field = self.active_overlay_field()
@@ -1013,6 +1086,9 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
       self.rename_profile_field.set("")
+      self.omnibox_result_seq.set(0)
+      self.omnibox_result_query.set("")
+      self.omnibox_matches.set([])
     }
   })
 }
@@ -1281,6 +1357,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.sidebar_width.set(snap.sidebar_width)
   }
   let was_open = self.overlay_open.get()
+  let prev_overlay_seq = self.last_overlay_seq.v
+  let mut profile_switched_while_open = false
   self.overlay_open.set(snap.overlay.open)
   if snap.overlay.open && (!was_open || snap.overlay.seq != self.last_overlay_seq.v) {
     self.last_overlay_seq.v = snap.overlay.seq
@@ -1308,6 +1386,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       }
     }
   } else if snap.overlay.open && snap.active_profile_id != self.overlay_profile_id.v {
+    profile_switched_while_open = true
     // Active Profile changed while the overlay stayed open: clear ALL previous
     // Profile's unsubmitted drafts so they can NEVER submit into Profile B.
     self.overlay_profile_id.v = snap.active_profile_id
@@ -1339,6 +1418,47 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
+  }
+  // Sync Chromium AutocompleteController results AFTER overlay_open /
+  // overlay_profile_id / overlay_seq reconciliation so fresh opens never drop
+  // results and profile switches / closes / overlay re-opens always clear stale
+  // matches. Reject stale/out-of-order seq snapshots before touching store so
+  // an older response with identical query text can NEVER overwrite newer rows.
+  let reopened_or_switched = !was_open || snap.overlay.seq != prev_overlay_seq ||
+      profile_switched_while_open
+  if !snap.overlay.open {
+    if self.omnibox_result_seq.untracked() != 0 {
+      self.omnibox_result_seq.set(0)
+      self.omnibox_result_query.set("")
+      self.omnibox_matches.set([])
+    }
+  } else if reopened_or_switched {
+    self.omnibox_result_seq.set(0)
+    self.omnibox_result_query.set("")
+    self.omnibox_matches.set([])
+    if snap.omnibox_seq > 0 &&
+        (self.omnibox_req_seq.v == 0 || snap.omnibox_seq == self.omnibox_req_seq.v) {
+      self.omnibox_result_seq.set(snap.omnibox_seq)
+      self.omnibox_result_query.set(snap.omnibox_query)
+      self.omnibox_matches.set(snap.omnibox_matches)
+    }
+  } else if snap.omnibox_seq > 0 {
+    let cur_res_seq = self.omnibox_result_seq.untracked()
+    let expected_req = self.omnibox_req_seq.v
+    let seq_ok = if expected_req > 0 {
+      snap.omnibox_seq == expected_req
+    } else {
+      snap.omnibox_seq >= cur_res_seq
+    }
+    if seq_ok {
+      self.omnibox_result_seq.set(snap.omnibox_seq)
+      self.omnibox_result_query.set(snap.omnibox_query)
+      self.omnibox_matches.set(snap.omnibox_matches)
+    }
+  } else if self.omnibox_result_seq.untracked() != 0 {
+    self.omnibox_result_seq.set(0)
+    self.omnibox_result_query.set("")
+    self.omnibox_matches.set([])
   }
   self.tab_count.set(snap.tabs.length())
   set_int_array_if_changed(self.pinned_ids, next_pinned)

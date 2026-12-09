@@ -1912,10 +1912,100 @@ int main() {
         subprocess.run([str(exe_path)], check=True)
 
 
+def run_overlay_omnibox_teardown_probe(cxx: str) -> None:
+    src_text = OVERLAY_SRC
+    start = src_text.index("void ZanOverlayWidget::OnWidgetDestroying")
+    end = src_text.index("\n}", start) + 2
+    probe_src = (
+        r"""
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <utility>
+#define BUILDFLAG(x) 0
+#define FROM_HERE 0
+namespace views { struct Widget {}; }
+struct Sidebar {
+  bool query_active = true;
+  bool detached_before_stop = false;
+  void StopOmniboxSession() { query_active = false; }
+};
+struct Timer { void Stop() {} };
+struct Observation { void RemoveObservation(views::Widget*) {} };
+static Sidebar* g_sidebar_for_order = nullptr;
+struct ZanInvarLoader {
+  static ZanInvarLoader* Get() { static ZanInvarLoader self; return &self; }
+  bool is_loaded() { return true; }
+  auto native_view() { return [](int) -> void* { return nullptr; }; }
+  auto detach() {
+    return [](int) {
+      if (g_sidebar_for_order && g_sidebar_for_order->query_active) {
+        g_sidebar_for_order->detached_before_stop = true;
+      }
+    };
+  }
+};
+namespace base { struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() { static SequencedTaskRunner self; return &self; }
+  void DeleteSoon(int, std::unique_ptr<views::Widget>) {}
+}; }
+void DetachInvarNativeViewPlatform(void*, void*) {}
+struct ZanOverlayWidget {
+  Sidebar sidebar;
+  Sidebar* invar_sidebar_ = &sidebar;
+  views::Widget* browser_widget_ = nullptr;
+  std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
+  Timer release_hidden_timer_;
+  Observation widget_observations_;
+  bool invar_attached_ = true;
+  int invar_surface_id_ = 1;
+  void* invar_host_ = this;
+  std::unique_ptr<int> paint_as_active_lock_;
+  void UnregisterHiddenWarm() {}
+  void UninstallParentFocusSubclass() {}
+  void DestroyWidget() { invar_sidebar_->StopOmniboxSession(); }
+  void OnWidgetDestroying(views::Widget*);
+};
+"""
+        + src_text[start:end]
+        + r"""
+int main() {
+  ZanOverlayWidget overlay;
+  g_sidebar_for_order = &overlay.sidebar;
+  overlay.OnWidgetDestroying(overlay.widget_.get());
+  if (overlay.sidebar.query_active || overlay.sidebar.detached_before_stop ||
+      overlay.invar_surface_id_ != -1) {
+    std::fprintf(stderr, "FAIL: active=%d detached_before_stop=%d surface=%d\n",
+                 overlay.sidebar.query_active, overlay.sidebar.detached_before_stop,
+                 overlay.invar_surface_id_);
+    return 1;
+  }
+  std::printf("OVERLAY_OMNIBOX_TEARDOWN_PROBE_PASS\n");
+  return 0;
+}
+"""
+    )
+    with TemporaryDirectory(prefix="zan_overlay_omnibox_teardown_") as td:
+        src_path = Path(td) / "overlay_omnibox_teardown_probe.cc"
+        exe_path = Path(td) / (
+            "overlay_omnibox_teardown_probe.exe"
+            if platform.system() == "Windows"
+            else "overlay_omnibox_teardown_probe"
+        )
+        src_path.write_text(probe_src, encoding="utf-8")
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        if platform.system() in ("Darwin", "Linux"):
+            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        cmd += [str(src_path), "-o", str(exe_path)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe_path)], check=True)
+
+
 def main() -> int:
     verify_mac_menu_contracts()
     cxx = os.environ.get("CXX", "clang++")
     run_overlay_focus_subclass_probe(cxx)
+    run_overlay_omnibox_teardown_probe(cxx)
     if platform.system() == "Darwin":
         run_mac_settings_menu_probe(cxx)
     with TemporaryDirectory(prefix="zan_multiprofile_ux_") as td:

@@ -1,0 +1,78 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_OMNIBOX_SESSION_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_OMNIBOX_SESSION_H_
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "base/scoped_observation.h"
+#include "base/values.h"
+#include "chrome/browser/profiles/profile_observer.h"
+#include "components/omnibox/browser/autocomplete_controller.h"
+
+class Profile;
+
+namespace zan {
+
+// Manages a single window's live Chromium `AutocompleteController` instance
+// scoped strictly to the active `Profile*`. Rebuilds cleanly on Profile switch
+// and stops all async providers on overlay close or teardown.
+class ZanOmniboxSession : public AutocompleteController::Observer,
+                          public ProfileObserver {
+ public:
+  using ResultsCallback = base::RepeatingCallback<void(
+      const std::string& profile_id,
+      uint64_t seq,
+      const std::string& query,
+      base::ListValue matches)>;
+
+  explicit ZanOmniboxSession(ResultsCallback on_results);
+  ZanOmniboxSession(const ZanOmniboxSession&) = delete;
+  ZanOmniboxSession& operator=(const ZanOmniboxSession&) = delete;
+  ~ZanOmniboxSession() override;
+
+  // Starts a new synchronous + asynchronous autocomplete query for `profile`.
+  // Returns the synchronous snapshot of matches available immediately.
+  base::ListValue Query(Profile* profile,
+                        const std::string& profile_id,
+                        uint64_t seq,
+                        const std::string& query,
+                        bool is_new_tab);
+
+  // Stops in-flight providers and clears active session metadata.
+  void Stop();
+
+  // Destroys the controller immediately (call before Profile teardown/switch).
+  void Reset();
+
+  // AutocompleteController::Observer:
+  void OnResultChanged(AutocompleteController* controller,
+                       bool default_match_changed) override;
+
+  // ProfileObserver:
+  void OnProfileWillBeDestroyed(Profile* profile) override;
+
+ private:
+  void EnsureController(Profile* profile);
+  base::ListValue SerializeCurrentResult() const;
+
+  ResultsCallback on_results_;
+  raw_ptr<Profile> profile_ = nullptr;
+  base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
+  std::unique_ptr<AutocompleteController> controller_;
+  base::ScopedObservation<AutocompleteController,
+                          AutocompleteController::Observer>
+      observation_{this};
+
+  bool active_ = false;
+  bool dispatching_query_ = false;
+  std::string active_profile_id_;
+  uint64_t active_seq_ = 0;
+  std::string active_query_;
+};
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_OMNIBOX_SESSION_H_
