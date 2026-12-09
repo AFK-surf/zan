@@ -742,6 +742,10 @@ pub struct SidebarStore {
   pub extensions_menu_open : signals::Signal[Bool]
   pub extensions : signals::Signal[Array[ExtensionItem]]
   pub active_folder_menu_id : signals::Signal[String]
+  pub context_menu_kind : signals::Signal[String]
+  pub context_menu_target_id : signals::Signal[String]
+  pub context_menu_anchor_y : signals::Signal[Double]
+  pub context_menu_folders_open : signals::Signal[Bool]
   pub status_notice : signals::Signal[String]
   pub confirm_delete_profile_id : signals::Signal[String]
   pub confirm_delete_space_id : signals::Signal[String]
@@ -779,6 +783,8 @@ pub struct SidebarStore {
   pub visible_archived_ids : signals::Signal[Array[String]]
   pub tabs_by_id : signals::Ref[Map[Int, TabItem]]
   pub live_tab_ids : signals::Keyed[Int]
+  pub visible_tab_ids : signals::Keyed[Int]
+  pub last_effective_space_id : signals::Ref[String]
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
   pub profile_signals : Map[String, signals::Signal[ProfileItem]]
   pub space_signals : Map[String, signals::Signal[SpaceItem]]
@@ -828,6 +834,10 @@ pub fn SidebarStore::new(
     extensions_menu_open: signals::signal(false),
     extensions: signals::signal([]),
     active_folder_menu_id: signals::signal(""),
+    context_menu_kind: signals::signal(""),
+    context_menu_target_id: signals::signal(""),
+    context_menu_anchor_y: signals::signal(0.0),
+    context_menu_folders_open: signals::signal(false),
     status_notice: signals::signal(""),
     confirm_delete_profile_id: signals::signal(""),
     confirm_delete_space_id: signals::signal(""),
@@ -865,6 +875,8 @@ pub fn SidebarStore::new(
     visible_archived_ids: signals::signal([]),
     tabs_by_id: signals::ref_new(Map::new()),
     live_tab_ids: signals::keyed(),
+    visible_tab_ids: signals::keyed(),
+    last_effective_space_id: signals::ref_new(""),
     tab_signals: Map::new(),
     profile_signals: Map::new(),
     space_signals: Map::new(),
@@ -880,6 +892,32 @@ pub fn SidebarStore::new(
     url_field: ui::Field::new(),
     invoke,
     set_drag_rect,
+  }
+}
+
+pub fn parse_tab_id_str(raw : String) -> Option[Int] {
+  let s = raw.trim()
+  if s == "" {
+    return None
+  }
+  let mut acc = 0
+  let mut i = 0
+  while i < s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    acc = acc * 10 + (cu - 0x30)
+    i = i + 1
+  }
+  Some(acc)
+}
+
+pub fn SidebarStore::close_context_menu(self : SidebarStore) -> Unit {
+  if self.context_menu_kind.untracked() != "" {
+    self.context_menu_kind.set("")
+    self.context_menu_target_id.set("")
+    self.context_menu_folders_open.set(false)
   }
 }
 
@@ -1281,6 +1319,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
 
   let index : Map[Int, TabItem] = Map::new()
   let next_live_ids : Array[Int] = []
+  let next_visible_ids : Array[Int] = []
+  let seen_visible_tabs : Map[Int, Bool] = Map::new()
   let next_pinned : Array[Int] = []
   let next_unpinned : Array[Int] = []
   for t in snap.tabs {
@@ -1300,6 +1340,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     if !in_active_space {
       continue
     }
+    next_visible_ids.push(t.id)
+    seen_visible_tabs[t.id] = true
     if t.folder_id != "" && seen_folders.contains(t.folder_id) {
       match tabs_by_folder.get(t.folder_id) {
         Some(arr) => arr.push(t.id)
@@ -1325,6 +1367,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   self.tabs_by_id.v = index
   self.live_tab_ids.set(next_live_ids)
+  self.visible_tab_ids.set(next_visible_ids)
   // Evict closed tabs from fine-grained signal cache and invalidate any existing subscribers.
   let stale_tabs : Array[Int] = []
   for tid in self.tab_signals.keys() {
@@ -1434,18 +1477,25 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
 
   let prev_profile = self.active_profile_id.get()
+  let prev_space = self.active_space_id.untracked()
+  let prev_eff_space = self.last_effective_space_id.v
   if prev_profile != "" && prev_profile != snap.active_profile_id {
     self.archive_drawer_open.set(false)
     self.archive_page.set(0)
     self.new_folder_open.set(false)
     self.new_folder_field.set("")
     self.active_folder_menu_id.set("")
+    self.close_context_menu()
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
     self.rename_profile_field.set("")
+  } else if (prev_space != "" && prev_space != snap.active_space_id) ||
+            (prev_eff_space != "" && prev_eff_space != eff_space_id) {
+    self.close_context_menu()
   }
+  self.last_effective_space_id.v = eff_space_id
   let confirm_target = self.confirm_delete_profile_id.get()
   if confirm_target != "" && (snap.is_off_the_record || next_profiles.length() <= 1 || !seen_profiles.contains(confirm_target)) {
     self.confirm_delete_profile_id.set("")
@@ -1467,6 +1517,40 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let active_fmenu = self.active_folder_menu_id.get()
   if active_fmenu != "" && !seen_folders.contains(active_fmenu) {
     self.active_folder_menu_id.set("")
+  }
+  let ctx_kind = self.context_menu_kind.untracked()
+  if ctx_kind != "" {
+    let ctx_id = self.context_menu_target_id.untracked()
+    let still_exists = if ctx_kind == "tab" {
+      match parse_tab_id_str(ctx_id) {
+        Some(tid) => seen_visible_tabs.contains(tid)
+        None => false
+      }
+    } else if ctx_kind == "favorite" {
+      seen_favs.contains(ctx_id)
+    } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {
+      let rest = ctx_id.slice(6, ctx_id.length())
+      let mut found = false
+      for fid in next_folders {
+        let prefix = fid + ":"
+        if rest.starts_with(prefix) {
+          let item_id = rest.slice(prefix.length(), rest.length())
+          for ci in self.folder_signal(fid).untracked().items {
+            if ci.id == item_id {
+              found = true
+              break
+            }
+          }
+          break
+        }
+      }
+      found
+    } else {
+      false
+    }
+    if !still_exists {
+      self.close_context_menu()
+    }
   }
   self.snapshot.set(snap)
   self.snapshot_rev.set(self.snapshot_rev.untracked() + 1)

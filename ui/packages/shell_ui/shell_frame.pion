@@ -60,6 +60,7 @@ pub struct ShellHostHooks {
   pub on_site_info : Option[() -> Unit]
   pub on_nav_history : Option[(Int, Double) -> Unit]
   pub on_tab_context : Option[(String, Double) -> Unit]
+  pub on_favorite_context : Option[(String, Double) -> Unit]
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, Double) -> Unit]
   pub on_space_header_click : Option[() -> Unit]
@@ -110,6 +111,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_site_info: None,
     on_nav_history: None,
     on_tab_context: None,
+    on_favorite_context: None,
     on_tab_hover: None,
     on_folder_context: None,
     on_space_header_click: None,
@@ -1498,17 +1500,16 @@ fn build_tab_row_by(
             },
           )
         }
-        // An unloaded tab (a closed Pinned or Favorite tab keeps its entry) draws its tile and title dimmed, as in
-        // Arc; pressing it loads it again. Inactive tabs sit slightly softer than the crisp active tab.
-        let unloaded_t = shell_fade(btn_v, fn() { item_by().unloaded && !is_active() }, duration_ms=MO_KEY_MS)
-        let dim = fn() -> Double { 1.0 - (1.0 - TAB_UNLOADED_ALPHA) * unloaded_t() }
+        // Inactive and unloaded saved-folder rows render with secondary ink (>= 4.5:1 WCAG AA
+        // contrast in both Light and Dark) without alpha-dimming text/monogram tiles below 4.5:1;
+        // active or hovered rows brighten to primary ink.
         let tab_em = fn() -> Double {
           let a = act_t()
           let h = hover_t()
           if a > h { a } else { h }
         }
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
-          let _ = tile_wrap.rigid().alpha(view::Live::By(dim))
+          let _ = tile_wrap.rigid()
           // (a live tab waits for its site's icon on a neutral plate: no letter tile flashing before the icon)
           shell_tab_tile(tile_wrap, model, fn() { item_by().url }, fn() { item_by().loading }, awaits_icon=fn() {
             let u = item_by().url
@@ -1523,7 +1524,6 @@ fn build_tab_row_by(
           .basis(view::Live::Is(Some(0.0)))
           .min_width(view::Live::Is(Some(0.0)))
           .row(view::Live::Is(true))
-          .alpha(view::Live::By(dim))
           .padding(view::Live::By(fn() {
             let close_room = if closable.get() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
             // (the speaker's 32pt button, laid over the row's end, left of the close button while that shows; at
@@ -2152,12 +2152,18 @@ fn build_sidebar_contents(
             let _ = tile
             .on_menu(fn(_m : view::Menu) -> Unit {
               match hooks {
-                Some(h) => match h.on_tab_context {
+                Some(h) => match h.on_favorite_context {
                   Some(cb) => {
                     let (_, ty, _, _) = tile.placed_window_now()
                     cb(fav_sig.untracked().id, ty)
                   }
-                  None => ()
+                  None => match h.on_tab_context {
+                    Some(cb) => {
+                      let (_, ty, _, _) = tile.placed_window_now()
+                      cb(fav_sig.untracked().id, ty)
+                    }
+                    None => ()
+                  }
                 }
                 None => ()
               }
@@ -2272,7 +2278,20 @@ fn build_sidebar_contents(
       match (model.tab_by_id)(hid) {
         Some(t) => {
           let sid = signals::untracked(model.active_space_id)
-          t.space_id == "" || sid == "" || t.space_id == sid
+          if t.space_id == "" || sid == "" || t.space_id == sid {
+            true
+          } else {
+            // Match SidebarStore's orphan rule: a tab whose Space was deleted
+            // remains visible in the active Space's Today list and draggable.
+            let mut known_space = false
+            for sp in signals::untracked(model.spaces) {
+              if sp.id == t.space_id {
+                known_space = true
+                break
+              }
+            }
+            !known_space
+          }
         }
         None => false
       }
