@@ -7,7 +7,8 @@
 namespace zan {
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
-                                   void* native_view) {
+                                   void* native_view,
+                                   bool /*forward_browser_shortcuts*/) {
   if (!host || !native_view || !host->GetWidget()) {
     return false;
   }

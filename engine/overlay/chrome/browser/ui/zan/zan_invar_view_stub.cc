@@ -3,7 +3,8 @@
 namespace zan {
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
-                                   void* /*native_view*/) {
+                                   void* /*native_view*/,
+                                   bool /*forward_browser_shortcuts*/) {
   return false;
 }
 
