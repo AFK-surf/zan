@@ -19,6 +19,10 @@ inline constexpr float kZanAuraCornerClipMargin = 2.0f;
 // 1 DIP outward overlap into the surrounding frame gutter prevents hairline
 // seams at fractional DPI scales (125%, 150%, 175%).
 inline constexpr int kZanCornerMaskOutwardBleed = 1;
+// Outer spandrel path bleed (DIP) beyond the tile's outer edges so Skia AA
+// only touches the curved arc facing the webpage, never the tile's inner
+// straight edges (eliminating the 150% DPI half-pixel 1px grey inner seam).
+inline constexpr float kZanCornerSpandrelOuterBleed = 2.0f;
 
 struct InsetRect {
   int x = 0;
@@ -38,6 +42,104 @@ enum class InsetCorner : int {
   kBottomLeft = 2,
   kBottomRight = 3,
 };
+
+// Pure geometry for a single outer-corner spandrel path (filled with kWinding).
+// The path traces ONLY the outer corner + quarter-circle arc facing the webpage:
+//   outer_corner -> pre_arc_outer -> arc_start --(arcTo)--> arc_end -> post_arc_outer -> close
+// Because no segment lies on the tile's inner straight edges inside the webpage,
+// fractional DPI (125%/150%/175%) cannot produce an anti-aliased inner seam.
+struct CornerSpandrelSpec {
+  float outer_x = 0.0f;
+  float outer_y = 0.0f;
+  float pre_arc_x = 0.0f;
+  float pre_arc_y = 0.0f;
+  float arc_start_x = 0.0f;
+  float arc_start_y = 0.0f;
+  float post_arc_x = 0.0f;
+  float post_arc_y = 0.0f;
+  float oval_x = 0.0f;
+  float oval_y = 0.0f;
+  float oval_size = 0.0f;
+  float start_angle_deg = 0.0f;
+  float sweep_angle_deg = 0.0f;
+};
+
+inline constexpr InsetCorner MirrorInsetCornerForPaint(InsetCorner corner,
+                                                       bool is_rtl) {
+  if (!is_rtl) {
+    return corner;
+  }
+  switch (corner) {
+    case InsetCorner::kTopLeft:
+      return InsetCorner::kTopRight;
+    case InsetCorner::kTopRight:
+      return InsetCorner::kTopLeft;
+    case InsetCorner::kBottomLeft:
+      return InsetCorner::kBottomRight;
+    case InsetCorner::kBottomRight:
+      return InsetCorner::kBottomLeft;
+  }
+  return corner;
+}
+
+inline constexpr CornerSpandrelSpec ComputeCornerSpandrelSpec(
+    InsetCorner physical_corner,
+    int tile_w,
+    int tile_h,
+    const InsetRect& paint_container,
+    float radius) {
+  const float l = static_cast<float>(paint_container.x);
+  const float t = static_cast<float>(paint_container.y);
+  const float r = static_cast<float>(paint_container.right());
+  const float b = static_cast<float>(paint_container.bottom());
+  const float tw = static_cast<float>(tile_w);
+  const float th = static_cast<float>(tile_h);
+  const float outer_l = (l < 0.0f ? l : 0.0f) - kZanCornerSpandrelOuterBleed;
+  const float outer_t = (t < 0.0f ? t : 0.0f) - kZanCornerSpandrelOuterBleed;
+  const float outer_r = (r > tw ? r : tw) + kZanCornerSpandrelOuterBleed;
+  const float outer_b = (b > th ? b : th) + kZanCornerSpandrelOuterBleed;
+  const float diam = 2.0f * radius;
+
+  switch (physical_corner) {
+    case InsetCorner::kTopLeft:
+      return CornerSpandrelSpec{
+          outer_l, outer_t,
+          l + radius, outer_t,
+          l + radius, t,
+          outer_l, t + radius,
+          l, t, diam,
+          270.0f, -90.0f,
+      };
+    case InsetCorner::kTopRight:
+      return CornerSpandrelSpec{
+          outer_r, outer_t,
+          outer_r, t + radius,
+          r, t + radius,
+          r - radius, outer_t,
+          r - diam, t, diam,
+          0.0f, -90.0f,
+      };
+    case InsetCorner::kBottomLeft:
+      return CornerSpandrelSpec{
+          outer_l, outer_b,
+          outer_l, b - radius,
+          l, b - radius,
+          l + radius, outer_b,
+          l, b - diam, diam,
+          180.0f, -90.0f,
+      };
+    case InsetCorner::kBottomRight:
+      return CornerSpandrelSpec{
+          outer_r, outer_b,
+          r - radius, outer_b,
+          r - radius, b,
+          outer_r, b - radius,
+          r - diam, b - diam, diam,
+          90.0f, -90.0f,
+      };
+  }
+  return CornerSpandrelSpec{};
+}
 
 struct CornerMaskTileSpec {
   bool visible = false;

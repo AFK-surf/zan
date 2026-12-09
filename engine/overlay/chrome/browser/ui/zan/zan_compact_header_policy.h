@@ -39,8 +39,8 @@ inline constexpr int kZanSnapFlyoutRightReachDip = 40;
 inline constexpr int kZanSnapFlyoutHeightDip = 260;
 
 // Slide animation durations (ms) for Zen-style compact header reveal/hide.
-inline constexpr int kZanCompactRevealAnimMs = 120;
-inline constexpr int kZanCompactHideAnimMs = 100;
+inline constexpr int kZanCompactRevealAnimMs = 140;
+inline constexpr int kZanCompactHideAnimMs = 140;
 
 // Computes the LOGICAL (unmirrored) compact header rect in `BrowserFrameViewWin`
 // coordinates from the sidebar's VISUAL rect in the frame (as returned by

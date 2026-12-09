@@ -20,16 +20,17 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
-  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V5\n",
+  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V6\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
-  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V5\n",
+  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V6\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc": "// SetZanCompactMode\n",
-  "chrome/browser/ui/views/frame/browser_frame_view_win.h": "// ZAN_COMPACT_TOPBAR_WIN_H_V2\n",
+  "chrome/browser/ui/views/frame/browser_frame_view_win.h": "// ZAN_COMPACT_TOPBAR_WIN_H_V3\n",
   "chrome/browser/webauthn/chrome_web_authentication_delegate.cc": "// ZAN_TOUCHID_KEYCHAIN_GROUP\n",
   "chrome/browser/extensions/api/messaging/launch_context_posix.cc": "// ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK\n",
+  "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc": "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V1\n",
   "tools/grit/grit/node/message.py": "# ZAN_UI_BRANDING_STRINGS\n",
 };
 
@@ -129,8 +130,22 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
   return layouts;
 }
 
+void MultiContentsView::SetTargetContentBounds(
+    std::optional<TargetContentBounds> target_content_bounds) {
+  if (target_content_bounds_ == target_content_bounds) {
+    return;
+  }
+  target_content_bounds_ = target_content_bounds;
+}
+
 void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
   if (!target_content_bounds_) {
+    return;
+  }
+  if (!IsInSplitView()) {
+    const auto outsets = -target_content_bounds_->clipped_area.ToOutsets();
+    GetActiveContentsContainerView()->SetTargetContentBounds(outsets);
+    GetInactiveContentsContainerView()->SetTargetContentBounds(std::nullopt);
     return;
   }
 }
@@ -336,7 +351,7 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(out1.includes("All Zan overlays and hooks applied."));
 
     const frameGn = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn"), "utf8");
-    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V5"));
+    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V6"));
     assert.ok(frameGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_hooks"'));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
@@ -355,7 +370,7 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
 
     // V1 -> V2 -> V4 -> V5 -> V6 -> V7 upgrade must preserve metadata, Alt+Shift+Y, touch, Space color, view ID & watchdog
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
-    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V7"));
+    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V8"));
     assert.ok(winCc.includes("zan::GetFrameColorForBrowser(GetBrowserView()->browser())"));
     assert.ok(winCc.includes("SetID(zan::kZanCompactHeaderViewId)"));
     assert.ok(!winCc.includes("ZanCompactHeaderTargeter"));
@@ -396,7 +411,7 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
 
 test("apply-patches.mjs upgrades Windows compact topbar V3 -> V7 cleanly", () => {
   const dir = createFixtureTree({
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -406,7 +421,7 @@ test("apply-patches.mjs upgrades Windows compact topbar V3 -> V7 cleanly", () =>
   try {
     runApply(dir);
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
-    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V7"));
+    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V8"));
     assert.ok(winCc.includes("SetID(zan::kZanCompactHeaderViewId)"));
     assert.ok(!winCc.includes("ZanCompactHeaderTargeter"));
     assert.ok(winCc.includes("OnHideTimerFired"));
@@ -459,9 +474,9 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 }
 `;
   const commonStubs = {
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -809,7 +824,8 @@ source_set("multi_contents_view_impl") {
 `;
 
   const commonStubs = {
-    "chrome/browser/ui/views/frame/browser_view.cc": `#include "chrome/browser/ui/zan/zan_hooks.h"
+    "chrome/browser/ui/views/frame/browser_view.cc": `#include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 // ZAN_WAVE5_PREHANDLE_KBD
   // ZAN_WAVE9_MEMBER_LAYOUT_V2
@@ -851,7 +867,7 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
 }
 `,
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -901,13 +917,13 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
       }
       assert.match(browserView, /base::Unretained\(this\),\s*WidgetDelegate::CanFullscreen\(\)\)\);/);
       assert.ok(browserView.includes("UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());"));
-      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V5"));
-      assert.ok(outVts.includes("ZAN_VTS_HELPER_V5"));
+      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V6"));
+      assert.ok(outVts.includes("ZAN_VTS_HELPER_V6"));
       assert.ok(outVts.includes("zan::ComputeSidebarShellLayout("));
       assert.ok(outVts.includes("it->second->ResetHoverTimers();"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
-      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V5"));
+      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V6"));
       assert.ok(browserView.includes("zan_shell->flyout_layout_active()"));
       assert.ok(browserView.includes("zan_shell->SetFlyoutCornerRadii(flyout_radii.top, flyout_radii.bottom);"));
       const exitFnStart = outVts.indexOf("void VerticalTabStripRegionView::HandleMouseExited() {");
@@ -922,11 +938,11 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
       assert.ok(outVts.includes("!zan::IsMemberBrowser(browser_view->browser())"));
       assert.ok(outVts.includes("zan::RegisterMemberShellPromoter("));
       assert.ok(outVts.includes("resize_area_->SetVisible(false);"));
-      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V5"));
-      assert.ok(outGn.includes('source_set("browser_view") {\n  sources = [ "browser_view.cc" ]\n  public_deps = [ ":browser_view_header" ]\n  deps = [\n    "//chrome/browser/ui/zan",'));
+      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V6"));
+      assert.ok(outGn.includes('source_set("browser_view") {\n  sources = [ "browser_view.cc" ]\n  public_deps = [ ":browser_view_header" ]\n  deps = [\n    ":custom_corners_background",\n    "//chrome/browser/ui/zan",'));
       assert.ok(outGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
       assert.ok(outGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
-      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V5"));
+      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V6"));
       assert.ok(browserView.includes("zan::kZanCompactHeaderViewId"));
       results.push({ outVts, outGn });
 
@@ -991,9 +1007,9 @@ void BrowserCommandController::HandleCommandWithDisposition(
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -1063,9 +1079,9 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -1136,9 +1152,9 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   }
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -1399,6 +1415,14 @@ views::ProposedLayout MultiContentsView::CalculateProposedLayout(
   return layouts;
 }
 
+void MultiContentsView::SetTargetContentBounds(
+    std::optional<TargetContentBounds> target_content_bounds) {
+  if (target_content_bounds_ == target_content_bounds) {
+    return;
+  }
+  target_content_bounds_ = target_content_bounds;
+}
+
 void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
   if (zan::IsShellEnabled() && browser_view_ &&
       browser_view_->GetIsNormalType()) {
@@ -1417,6 +1441,12 @@ void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
   }
   ApplyZanFrameColorToBackground(background_view_, browser_view_);
   if (!target_content_bounds_) {
+    return;
+  }
+  if (!IsInSplitView()) {
+    const auto outsets = -target_content_bounds_->clipped_area.ToOutsets();
+    GetActiveContentsContainerView()->SetTargetContentBounds(outsets);
+    GetInactiveContentsContainerView()->SetTargetContentBounds(std::nullopt);
     return;
   }
 }
@@ -1471,5 +1501,63 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
-  assert.strictEqual(outPair[1], outPair[0], "V2 -> V4 warm upgrade must be byte-identical to cold patch");
+  assert.strictEqual(outPair[1], outPair[0], "V2 -> V6 warm upgrade must be byte-identical to cold patch");
+
+  // Also verify true V4 -> V6 warm upgrade (closing PR #92 P2 test-gap):
+  // generate a V4-era MCV (without IsZanBrowserFullscreen, without V6 target bounds)
+  // and verify warm upgrade matches cold V6 byte-for-byte.
+  const v4WarmMcv = outPair[0]
+    .replace("ZAN_ARC_INSET_FRAME_V5", "ZAN_ARC_INSET_FRAME_V4")
+    .replace(
+      /bool IsZanBrowserFullscreen\(const BrowserView\* browser_view\) \{[\s\S]*?\n\}\n\n/,
+      ""
+    )
+    .replaceAll("!IsZanBrowserFullscreen(browser_view)", "!browser_view->IsFullscreen()")
+    .replace(
+      "const bool is_fullscreen = IsZanBrowserFullscreen(browser_view);",
+      "const bool is_fullscreen = browser_view && browser_view->IsFullscreen();"
+    )
+    .replace(
+      `  if (target_content_bounds && zan::IsShellEnabled() && browser_view_) {
+    const int upstream_collapsed_w =
+        zan::GetVtsAnimatingCollapsedWidthForBrowser(browser_view_->browser());
+    if (upstream_collapsed_w > 0) {
+      const auto adj = zan::AdjustCollapsedTargetContentBounds(
+          target_content_bounds->actual_size.width(),
+          target_content_bounds->clipped_area.left(), browser_view_->width(),
+          upstream_collapsed_w);
+      target_content_bounds->actual_size.set_width(adj.actual_width);
+      target_content_bounds->clipped_area.set_left(adj.clipped_left);
+    }
+  }\n`,
+      ""
+    )
+    .replace(
+      `    gfx::Insets effective_clip = target_content_bounds_->clipped_area;
+    if (zan::IsShellEnabled()) {
+      effective_clip.set_left(zan::ComputeUnclampedMcvLeadingLeft(
+          target_content_bounds_->actual_size.width(), layout.host_size.width(),
+          effective_clip.right()));
+    }
+    const auto outsets = -effective_clip.ToOutsets();`,
+      "    const auto outsets = -target_content_bounds_->clipped_area.ToOutsets();"
+    );
+  const v4Dir = createFixtureTree({
+    "chrome/browser/ui/views/frame/BUILD.gn": M159_FRAME_BUILD_GN,
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": v4WarmMcv,
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V1,
+    "chrome/app/chrome_main_delegate.cc": M159_CHROME_MAIN_DELEGATE_CC,
+    "chrome/app/chrome_exe_main_mac.c": M159_CHROME_EXE_MAIN_MAC_C,
+    "components/os_crypt/common/keychain_password_mac.mm": M159_KEYCHAIN_PASSWORD_MAC_MM,
+  });
+  try {
+    runApply(v4Dir);
+    const v4Upgraded = fs.readFileSync(
+      path.join(v4Dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"),
+      "utf8"
+    );
+    assert.strictEqual(v4Upgraded, outPair[0], "True V4 -> V6 warm upgrade must be byte-identical to cold patch");
+  } finally {
+    fs.rmSync(v4Dir, { recursive: true, force: true });
+  }
 });

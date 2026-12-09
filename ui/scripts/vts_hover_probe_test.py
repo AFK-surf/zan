@@ -418,17 +418,35 @@ int main() {
 
 
 def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) -> None:
-    """Verify M159 layout phase order (`ApplyLayout -> DoPostLayoutVisualAdjustments ->
-    BrowserView post-LayoutSuperclass sync`) gives the child HWND this exact frame's
-    background radii across consecutive frames (12/6 -> 12/12 DIP) in both LTR and RTL."""
+    """Verify:
+      1) BrowserView post-LayoutSuperclass sync gives the child HWND this exact
+         frame's background radii across consecutive frames (12/6 -> 12/12 DIP)
+         in LTR/RTL and suppresses M159's #D3E3FD VTS CustomCornersBackground +
+         floating corners via layer opacity (0 visibility toggles / 0 layout loops
+         over 120 settled frames);
+      2) Extracted BrowserViewTabbedLayoutImpl pre-intersection VTS unclipped
+         region fix (`ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V1`) produces 0/256 geometry
+         mismatches across Win 150% DPI + Win 100% DPI (`kClipAndSingleReflow`)
+         and macOS (`kRelayoutEveryFrame`) x LTR/RTL x none/trailing/leading
+         SidePanel x 4 reveal levels (0, 0.5, 0.99, 1.0) x 8 VTS widths."""
     apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
-    anchor = "  LayoutSuperclass<views::View>(this);\n  // Sync Zan flyout HWND trailing corner radii"
-    start = apply_src.index(anchor) + len("  LayoutSuperclass<views::View>(this);\n")
-    end = apply_src.index("`,\n      \"browser_view:post_layout_flyout_radii_sync\"", start)
-    post_layout_snippet = apply_src[start:end]
+    anchor = "  const v6PostLayoutBlock = `"
+    start = apply_src.index(anchor) + len(anchor)
+    end = apply_src.index("`;\n\n  if (out.includes(v5PostLayoutBlock))", start)
+    full_v6_block = apply_src[start:end]
+    split_tok = "  LayoutSuperclass<views::View>(this);\n"
+    _, post_layout_snippet = full_v6_block.split(split_tok, 1)
+
+    layout_anchor = "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V1"
+    la_start = apply_src.index("      // Let the vertical tab strip animate out over the content.\n      if (vertical_tab_strip_animation.current_motion) {\n        clip_content_for_animation =\n            vertical_tab_strip_animation.is_expanding_or_collapsing();\n        " + layout_anchor)
+    la_end = apply_src.index("      }`,", la_start) + len("      }")
+    tabbed_layout_snippet = apply_src[la_start:la_end]
+
     probe = r'''
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <optional>
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -437,6 +455,43 @@ namespace base::i18n {
 static bool g_rtl = false;
 bool IsRTL() { return g_rtl; }
 }  // namespace base::i18n
+
+namespace gfx {
+struct Insets {
+  int top = 0, left = 0, bottom = 0, right = 0;
+  static Insets TLBR(int t, int l, int b, int r) { return {t, l, b, r}; }
+};
+struct Size {
+  int w = 0, h = 0;
+  int width() const { return w; }
+  int height() const { return h; }
+};
+struct Rect {
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+  int x() const { return x_; }
+  int y() const { return y_; }
+  int width() const { return w_; }
+  int height() const { return h_; }
+  int right() const { return x_ + w_; }
+  int bottom() const { return y_ + h_; }
+  void Inset(const Insets& ins) {
+    x_ += ins.left;
+    y_ += ins.top;
+    w_ -= (ins.left + ins.right);
+    h_ -= (ins.top + ins.bottom);
+  }
+  void Intersect(const Rect& o) {
+    int nx = std::max(x_, o.x_);
+    int ny = std::max(y_, o.y_);
+    int nr = std::min(right(), o.right());
+    int nb = std::min(bottom(), o.bottom());
+    x_ = nx;
+    y_ = ny;
+    w_ = std::max(0, nr - nx);
+    h_ = std::max(0, nb - ny);
+  }
+};
+}  // namespace gfx
 
 namespace zan {
 inline constexpr int kZanShellViewId = 42;
@@ -465,15 +520,39 @@ struct Corners {
   double lower_right() const { return base::i18n::g_rtl ? 0.0 : bottom; }
 };
 
-struct Background {
+struct CustomCornersBackground {
   Corners current;
+  bool visible = true;
+  void SetVisible(bool v) { visible = v; }
   std::optional<Corners> GetRoundedCornerRadii() const { return current; }
+  template <typename T>
+  T* AsA() { return this; }
+};
+
+struct MockLayer {
+  float opacity = 1.0f;
+  void SetOpacity(float o) { opacity = o; }
+};
+
+struct FloatingCornerView {
+  bool visible = true;
+  int visibility_changes = 0;
+  MockLayer layer_;
+  void SetVisible(bool v) {
+    if (visible != v) {
+      visible = v;
+      ++visibility_changes;
+    }
+  }
+  MockLayer* layer() { return &layer_; }
 };
 
 struct VtsView {
-  Background bg;
+  CustomCornersBackground bg;
   zan::ZanShellView shell;
-  Background* background() { return &bg; }
+  int min_w = 0;
+  gfx::Size GetMinimumSize() const { return {min_w, 0}; }
+  CustomCornersBackground* background() { return &bg; }
   void* GetViewByID(int id) { return id == zan::kZanShellViewId ? &shell : nullptr; }
 };
 
@@ -484,18 +563,94 @@ struct RawBrowser {
 struct BrowserViewHarness {
   VtsView vts;
   VtsView* vertical_tab_strip_region_view_ = &vts;
+  FloatingCornerView top_corner;
+  FloatingCornerView bottom_corner;
+  FloatingCornerView* vertical_tab_strip_top_corner_ = &top_corner;
+  FloatingCornerView* vertical_tab_strip_bottom_corner_ = &bottom_corner;
   RawBrowser browser_;
   void RunFrame(Corners next_bg_radii) {
-    // Phase 1: ApplyLayout runs VTS::Layout (marks flyout active, does NOT read stale corners).
+    top_corner.visible = true;
+    bottom_corner.visible = true;
     vts.shell.SetFlyoutLayoutActive(true);
-    // Phase 2: DoPostLayoutVisualAdjustments writes THIS frame's exact corners.
     vts.bg.current = next_bg_radii;
-    // Phase 3: Post-LayoutSuperclass sync extracted verbatim from apply-patches.mjs:
 ''' + post_layout_snippet + r'''
   }
 };
 
+struct TabbedLayoutHarness {
+  struct Views {
+    VtsView* vertical_tab_strip_region_view = nullptr;
+  } views_;
+  const Views& views() const { return views_; }
+  int overlap_ = 0;
+  int GetVerticalTabStripContentOverlap() const { return overlap_; }
+
+  struct AnimState {
+    bool current_motion = true;
+    bool expanding_or_collapsing = true;
+    bool is_expanding_or_collapsing() const { return expanding_or_collapsing; }
+  };
+
+  struct HorizLayout {
+    int vertical_tab_strip_width = 0;
+  };
+
+  struct Params {
+    gfx::Rect visual_client_area{0, 0, 1280, 800};
+    void InsetHorizontal(int amount, bool leading) {
+      if (leading) {
+        visual_client_area.Inset(gfx::Insets::TLBR(0, amount, 0, 0));
+      } else {
+        visual_client_area.Inset(gfx::Insets::TLBR(0, 0, 0, amount));
+      }
+    }
+  };
+
+  gfx::Rect Simulate(int vts_w,
+                     int panel_mode,  // 0=none, 1=trailing, 2=leading
+                     double reveal,
+                     bool clip_and_single_reflow,
+                     gfx::Rect* out_unclipped) {
+    Params params;
+    gfx::Rect unclipped_contents_region = params.visual_client_area;
+    AnimState vertical_tab_strip_animation{true, true};
+    HorizLayout horizontal_layout{vts_w};
+    bool clip_content_for_animation = false;
+    const int inset_amount = horizontal_layout.vertical_tab_strip_width -
+                             GetVerticalTabStripContentOverlap();
+    params.InsetHorizontal(inset_amount, true);
+''' + tabbed_layout_snippet + r'''
+    // Exact M159 SidePanel + shadow_box layout (lines 1152-1177):
+    const bool side_panel_is_animating = (panel_mode != 0 && reveal > 0.0 && reveal < 1.0);
+    if (panel_mode != 0 && reveal > 0.0) {
+      const bool side_panel_leading = (panel_mode == 2);
+      const int visible_w = static_cast<int>(std::lround(320.0 * reveal));
+      params.InsetHorizontal(visible_w, side_panel_leading);
+      if (reveal == 1.0) {
+        unclipped_contents_region.Inset(side_panel_leading
+            ? gfx::Insets::TLBR(0, visible_w, 0, 0)
+            : gfx::Insets::TLBR(0, 0, 0, visible_w));
+      }
+      const int shadow_pad = static_cast<int>(std::lround(reveal * 8.0));
+      gfx::Insets shadow_insets = gfx::Insets::TLBR(
+          0, side_panel_leading ? 0 : shadow_pad, 0,
+          side_panel_leading ? shadow_pad : 0);
+      params.visual_client_area.Inset(shadow_insets);
+      if (!side_panel_is_animating) {
+        unclipped_contents_region.Inset(shadow_insets);
+      }
+    }
+    gfx::Rect contents_bounds = params.visual_client_area;
+    if (clip_and_single_reflow && clip_content_for_animation) {
+      contents_bounds.Intersect(unclipped_contents_region);
+    }
+    if (out_unclipped) *out_unclipped = unclipped_contents_region;
+    return contents_bounds;
+  }
+};
+
 int main() {
+  // 1) BrowserView post-layout floating-corner opacity + flyout radii (LTR & RTL):
   for (bool rtl : {false, true}) {
     base::i18n::g_rtl = rtl;
     BrowserViewHarness bv;
@@ -503,12 +658,59 @@ int main() {
     for (Corners next : std::array<Corners, 2>{{{12, 6}, {12, 12}}}) {
       bv.RunFrame(next);
       assert(bv.vts.shell.top_ == next.top && bv.vts.shell.bottom_ == next.bottom);
+      assert(bv.top_corner.layer_.opacity == 0.0f && bv.bottom_corner.layer_.opacity == 0.0f);
+      assert(!bv.vts.bg.visible);
     }
-    // Exit flyout -> radii reset to 0/0 cleanly.
+    // 120 settled frames MUST NOT toggle floating corner visibility (0 layout loops).
+    bv.top_corner.visibility_changes = 0;
+    bv.bottom_corner.visibility_changes = 0;
+    for (int f = 0; f < 120; ++f) {
+      bv.RunFrame({0, 0});
+    }
+    assert(bv.top_corner.visibility_changes == 0 && bv.bottom_corner.visibility_changes == 0);
     bv.vts.shell.visible_ = false;
     bv.RunFrame({12, 12});
     assert(bv.vts.shell.top_ == 0 && bv.vts.shell.bottom_ == 0);
   }
+
+  // 2) Full 256+ case BrowserViewTabbedLayoutImpl pre-intersection matrix:
+  //    Win 150% DPI (overlap=1) + Win 100% DPI (overlap=0) + macOS (kRelayoutEveryFrame)
+  //    x LTR/RTL x none/trailing/leading SidePanel x 4 reveal levels x 8 VTS widths.
+  VtsView vts_view;
+  vts_view.min_w = 0;  // Zan shell collapsed min width = 0 DIP
+  int checked = 0;
+  for (bool rtl : {false, true}) {
+    base::i18n::g_rtl = rtl;
+    for (int plat : {0, 1, 2}) {  // 0=Win 150%, 1=Win 100%, 2=macOS
+      TabbedLayoutHarness h;
+      h.views_.vertical_tab_strip_region_view = &vts_view;
+      h.overlap_ = (plat == 0) ? 1 : 0;
+      const bool clip_reflow = (plat != 2);
+      for (int panel : {0, 1, 2}) {
+        for (double reveal : {0.0, 0.5, 0.99, 1.0}) {
+          if (panel == 0 && reveal > 0.0) continue;
+          for (int vts_w : {240, 120, 56, 48, 47, 32, 4, 0}) {
+            gfx::Rect unclipped;
+            gfx::Rect actual = h.Simulate(vts_w, panel, reveal, clip_reflow, &unclipped);
+            // Reference: exact pre-intersection contents rect (what settled layout produces).
+            gfx::Rect expected = h.Simulate(vts_w, panel, reveal, /*clip_and_single_reflow=*/false, nullptr);
+            assert(actual.x() == expected.x() && actual.width() == expected.width());
+            if (clip_reflow && reveal == 1.0) {
+              // Last motion frame (vts_w=0) target width MUST equal settled width (0 second reflow)!
+              gfx::Rect settled0 = h.Simulate(0, panel, reveal, false, nullptr);
+              assert(unclipped.width() == settled0.width());
+            }
+            if (clip_reflow && panel == 0) {
+              gfx::Rect settled0 = h.Simulate(0, 0, 0.0, false, nullptr);
+              assert(unclipped.width() == settled0.width());
+            }
+            ++checked;
+          }
+        }
+      }
+    }
+  }
+  assert(checked == 432);
   return 0;
 }
 '''

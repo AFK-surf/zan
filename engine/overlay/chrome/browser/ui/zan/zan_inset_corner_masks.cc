@@ -7,7 +7,6 @@
 #include "cc/paint/paint_flags.h"
 #include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
-#include "third_party/skia/include/core/SkRRect.h"
 #include "third_party/skia/include/core/SkRect.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -34,7 +33,7 @@ class ZanCornerMaskView : public views::View {
   METADATA_HEADER(ZanCornerMaskView, views::View)
 
  public:
-  ZanCornerMaskView() {
+  explicit ZanCornerMaskView(InsetCorner corner) : corner_(corner) {
     SetPaintToLayer(ui::LAYER_TEXTURED);
     layer()->SetFillsBoundsOpaquely(false);
     SetCanProcessEventsWithinSubtree(false);
@@ -78,8 +77,9 @@ class ZanCornerMaskView : public views::View {
       return;
     }
 
-    const InsetRect paint_container = MirrorContainerInTileForPaint(
-        w, container_in_tile_, base::i18n::IsRTL());
+    const bool is_rtl = base::i18n::IsRTL();
+    const InsetRect paint_container =
+        MirrorContainerInTileForPaint(w, container_in_tile_, is_rtl);
     const float effective_r = std::min(
         radius_,
         std::min(static_cast<float>(paint_container.w),
@@ -89,16 +89,26 @@ class ZanCornerMaskView : public views::View {
       return;
     }
 
+    // Draw ONLY the outer corner spandrel (kWinding) with outer edges bled
+    // outside the tile bounds. Zero path segments lie on the tile's inner
+    // straight edges inside the webpage, eliminating fractional-DPI (150%)
+    // half-pixel grey inner seams mathematically.
+    const InsetCorner physical_corner =
+        MirrorInsetCornerForPaint(corner_, is_rtl);
+    const CornerSpandrelSpec sp = ComputeCornerSpandrelSpec(
+        physical_corner, w, h, paint_container, effective_r);
+
     SkPathBuilder path;
-    path.setFillType(SkPathFillType::kEvenOdd);
-    path.addRect(SkRect::MakeWH(static_cast<SkScalar>(w),
-                                static_cast<SkScalar>(h)));
-    path.addRRect(SkRRect::MakeRectXY(
-        SkRect::MakeXYWH(static_cast<SkScalar>(paint_container.x),
-                         static_cast<SkScalar>(paint_container.y),
-                         static_cast<SkScalar>(paint_container.w),
-                         static_cast<SkScalar>(paint_container.h)),
-        effective_r, effective_r));
+    path.setFillType(SkPathFillType::kWinding);
+    path.moveTo(sp.outer_x, sp.outer_y);
+    path.lineTo(sp.pre_arc_x, sp.pre_arc_y);
+    path.lineTo(sp.arc_start_x, sp.arc_start_y);
+    path.arcTo(SkRect::MakeXYWH(sp.oval_x, sp.oval_y, sp.oval_size,
+                                sp.oval_size),
+               sp.start_angle_deg, sp.sweep_angle_deg,
+               /*forceMoveTo=*/false);
+    path.lineTo(sp.post_arc_x, sp.post_arc_y);
+    path.close();
 
     cc::PaintFlags flags;
     flags.setAntiAlias(true);
@@ -108,6 +118,7 @@ class ZanCornerMaskView : public views::View {
   }
 
  private:
+  InsetCorner corner_;
   SkColor color_ = SK_ColorTRANSPARENT;
   InsetRect container_in_tile_{};
   float radius_ = 0.0f;
@@ -124,7 +135,8 @@ void ZanInsetCornerMasks::AttachToHost(views::View* host) {
     return;
   }
   for (size_t c = 0; c < kCornerCount; ++c) {
-    tiles_[c] = host->AddChildView(std::make_unique<ZanCornerMaskView>());
+    tiles_[c] = host->AddChildView(
+        std::make_unique<ZanCornerMaskView>(static_cast<InsetCorner>(c)));
   }
 }
 
