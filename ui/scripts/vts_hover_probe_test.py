@@ -45,6 +45,16 @@ struct Point {
   int x() const { return X; }
   int y() const { return Y; }
 };
+struct Rect {
+  int X = 100, Y = 0, W = 240, H = 800;
+  int x() const { return X; }
+  int y() const { return Y; }
+  int width() const { return W; }
+  int height() const { return H; }
+  bool Contains(Point p) const {
+    return p.x() >= X && p.x() < X + W && p.y() >= Y && p.y() < Y + H;
+  }
+};
 }  // namespace gfx
 
 namespace base {
@@ -105,6 +115,7 @@ struct Screen {
 }  // namespace display
 
 namespace zan {
+inline constexpr int kZanShellViewId = 0x5A414E01;
 bool IsShellEnabled() { return true; }
 bool IsMemberBrowser(int) { return false; }
 }  // namespace zan
@@ -118,13 +129,22 @@ struct Widget {
   bool IsFullscreen() const { return fullscreen; }
 };
 
+struct ShellCardView {
+  bool visible = true;
+  gfx::Rect bounds{100, 8, 240, 784};
+  bool GetVisible() const { return visible; }
+  gfx::Rect GetBoundsInScreen() const { return bounds; }
+};
+
 struct Vts {
   Widget w;
+  ShellCardView card;
+  bool has_card = true;
   Widget* GetWidget() { return &w; }
-  struct Bounds {
-    bool Contains(gfx::Point p) const { return p.x() >= 100 && p.x() < 340; }
-  };
-  Bounds GetBoundsInScreen() const { return {}; }
+  gfx::Rect GetBoundsInScreen() const { return gfx::Rect{100, 0, 240, 800}; }
+  const ShellCardView* GetViewByID(int id) const {
+    return (has_card && id == zan::kZanShellViewId) ? &card : nullptr;
+  }
 };
 
 struct State {
@@ -315,30 +335,83 @@ int main() {
   display::Screen::Get()->p = {95, 300};
   h.TriggerFlyoutIfStillInEdge();
   assert(h.expand_calls == 2 && !h.expanded);
-  // Maximized mode tightens strip back to 4 DIP and disallows outer slop even when armed:
+  // Maximized mode uses a 6 DIP trigger strip [0, 6) matching the exact
+  // non-content inset border (zero webpage overlap) with 2 DIP outer dwell
+  // slop [-2, 6), rejecting x=6/9 and x=-3:
   h.v.w.maximized = true;
 #if TEST_IS_MAC
   h.OnEvent({{9, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{6, 300}, 0});
 #else
   h.OnEvent({{109, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{106, 300}, 0});
 #endif
   assert(!h.edge_hover_timer_.IsRunning());
 #if TEST_IS_MAC
-  h.OnEvent({{3, 300}, 0});
+  h.OnEvent({{5, 300}, 0});
 #else
-  h.OnEvent({{103, 300}, 0});
+  h.OnEvent({{105, 300}, 0});
 #endif
   assert(h.edge_hover_timer_.IsRunning());
 #if TEST_IS_MAC
-  h.OnEvent({{-1, 300}, 0});
+  h.OnEvent({{-2, 300}, 0});
 #else
-  h.OnEvent({{99, 300}, 0});
+  h.OnEvent({{98, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{-3, 300}, 0});
+#else
+  h.OnEvent({{97, 300}, 0});
 #endif
   assert(!h.edge_hover_timer_.IsRunning());
-  display::Screen::Get()->p = {99, 300};
+  display::Screen::Get()->p = {97, 300};
   h.TriggerFlyoutIfStillInEdge();
   assert(h.expand_calls == 2 && !h.expanded);
+
+  // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[40, 792))
+  // or bottom 8 DIP margin (y=796) collapses flyout cleanly after 150ms:
+  h.v.card.bounds = gfx::Rect{100, 40, 240, 752};
+  for (int y_margin : {4, 20, 796}) {
+    h.expanded = true;
+    h.outside_since_.reset();
+    display::Screen::Get()->p = {220, y_margin};
+    base::now = 1000;
+    h.CheckFlyoutExit();
+    base::now = 1150;
+    h.CheckFlyoutExit();
+    assert(!h.expanded);
+  }
+  // Inside actual laid-out card (y=40..791) stays expanded:
+  h.expanded = true;
+  h.outside_since_.reset();
+  display::Screen::Get()->p = {220, 40};
+  base::now = 1000;
+  h.CheckFlyoutExit();
+  base::now = 1300;
+  h.CheckFlyoutExit();
+  assert(h.expanded);
+  h.v.card.bounds = gfx::Rect{100, 8, 240, 784};
+  h.expanded = false;
+
+  // Fullscreen omits 6 DIP webpage inset -> tight 4 DIP trigger [0, 4), rejecting x=4/5:
   h.v.w.maximized = false;
+  h.v.w.fullscreen = true;
+  h.edge_hover_timer_.Stop();
+#if TEST_IS_MAC
+  h.OnEvent({{5, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{3, 300}, 0});
+#else
+  h.OnEvent({{105, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{103, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+  h.edge_hover_timer_.Stop();
+  h.v.w.fullscreen = false;
 
   // 6. RTL leading-edge trigger: x=1 on left does NOT trigger; x=992 on right
   //    arms in windowed mode, second move to outer border x=1002 stays armed and expands!
@@ -998,7 +1071,10 @@ BOOL UnhookWinEvent(HWINEVENTHOOK) {
 UINT GetDpiForWindow(HWND) { return 96; }
 void SetLastError(int) {}
 int GetLastError() { return 0; }
-BOOL SetWindowSubclass(HWND, void*, UINT_PTR, uintptr_t) { return TRUE; }
+bool g_fail_set_window_subclass = false;
+BOOL SetWindowSubclass(HWND, void*, UINT_PTR, uintptr_t) {
+  return g_fail_set_window_subclass ? FALSE : TRUE;
+}
 BOOL RemoveWindowSubclass(HWND, void*, UINT_PTR) { return TRUE; }
 static void* ZanInvarShortcutSubclassProc = nullptr;
 constexpr UINT_PTR kZanInvarShortcutSubclassId = 1;
@@ -1266,7 +1342,7 @@ int main() {
   assert(GetParent(childA) == HWND_MESSAGE && g_wins[childA].has_rgn);
   g_fail_next_unclip = true;
   g_unclip_attempts = 0;
-  assert(AttachInvarNativeViewPlatform(&hostA, childA, true));
+  assert(AttachInvarNativeViewPlatform(&hostA, childA, true, 0x1111));
   assert(GetParent(childA) == parent);
   assert(g_unclip_attempts == 1 && g_wins[childA].has_rgn);
   PositionChildHwnd(&hostA, childA, 0, 0, false, false);
@@ -1343,12 +1419,187 @@ int main() {
   assert(g_hook_installs == g_hook_uninstalls);
 
   DetachInvarNativeViewPlatform(&hostB, childB);
-  assert(ChildHwndStates().empty() && HostMemberZEpochs().empty());
+  assert(ChildHwndStates().empty() && HostMemberZEpochs().empty() && ChildInputConfigs().empty());
+
+  // SetWindowSubclass failure MUST fail Attach, erase ChildInputConfigs, and restore prev parent:
+  g_wins[childA].parent = reinterpret_cast<HWND>(0x9999);
+  g_fail_set_window_subclass = true;
+  assert(!AttachInvarNativeViewPlatform(&hostA, childA, true, 0x1111));
+  assert(ChildInputConfigs().empty());
+  assert(g_wins[childA].parent == reinterpret_cast<HWND>(0x9999));
+  g_fail_set_window_subclass = false;
   return 0;
 }
 '''
     src = td / "child_hwnd_serializer_probe.cc"
     exe = td / "child_hwnd_serializer_probe"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
+def run_input_subclass_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Compile and execute production `ZanInvarShortcutSubclassProc` from
+    `zan_invar_view_win.cc` verifying:
+      1) Overlay (`forward_shortcuts=false`, `vsync_surface_key!=0`) kicks
+         ZanWinVsyncPump on WM_MOUSEWHEEL/WM_MOUSEMOVE throttled at 100ms
+         without forwarding WM_KEYDOWN to parent;
+      2) Sidebar (`forward_shortcuts=true`, `vsync_surface_key!=0`) kicks
+         ZanWinVsyncPump AND forwards Ctrl+K WM_KEYDOWN to parent;
+      3) WM_MOUSEACTIVATE turns MA_ACTIVATEANDEAT -> MA_ACTIVATE and
+         MA_NOACTIVATEANDEAT -> MA_NOACTIVATE while preserving MA_NOACTIVATE;
+      4) WM_NCDESTROY cleans up ChildInputConfigs and removes subclass."""
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    body = win_src[win_src.index("struct ChildInputConfig"):win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,")]
+    probe = r'''
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+namespace base {
+template <typename T>
+class NoDestructor {
+ public:
+  T& operator*() { return val_; }
+ private:
+  T val_;
+};
+struct TimeDelta {
+  int64_t ms = 0;
+  int64_t InMilliseconds() const { return ms; }
+};
+struct TimeTicks {
+  int64_t ms = 0;
+  static int64_t g_now_ms;
+  static TimeTicks Now() { return TimeTicks{g_now_ms}; }
+  TimeDelta operator-(const TimeTicks& o) const { return TimeDelta{ms - o.ms}; }
+};
+int64_t TimeTicks::g_now_ms = 1000;
+}  // namespace base
+
+namespace zan {
+struct ZanWinVsyncPump {
+  std::vector<uint64_t> kicks;
+  static ZanWinVsyncPump* Get() {
+    static ZanWinVsyncPump inst;
+    return &inst;
+  }
+  void Kick(uint64_t key) { kicks.push_back(key); }
+};
+}  // namespace zan
+
+using HWND = void*;
+using UINT = unsigned int;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+using LRESULT = intptr_t;
+using UINT_PTR = uintptr_t;
+using DWORD_PTR = uintptr_t;
+using BOOL = int;
+using SHORT = short;
+#define CALLBACK
+
+constexpr UINT WM_NCDESTROY = 0x0082;
+constexpr UINT WM_MOUSEACTIVATE = 0x0021;
+constexpr UINT WM_KILLFOCUS = 0x0008;
+constexpr UINT WM_KEYDOWN = 0x0100;
+constexpr UINT WM_KEYUP = 0x0101;
+constexpr UINT WM_SYSKEYDOWN = 0x0104;
+constexpr UINT WM_SYSKEYUP = 0x0105;
+constexpr UINT WM_SYSCHAR = 0x0106;
+constexpr UINT WM_MOUSEMOVE = 0x0200;
+constexpr UINT WM_LBUTTONDOWN = 0x0201;
+constexpr UINT WM_MOUSEWHEEL = 0x020A;
+constexpr UINT WM_PAINT = 0x000F;
+constexpr LRESULT MA_ACTIVATE = 1;
+constexpr LRESULT MA_ACTIVATEANDEAT = 2;
+constexpr LRESULT MA_NOACTIVATE = 3;
+constexpr LRESULT MA_NOACTIVATEANDEAT = 4;
+constexpr UINT GA_ROOT = 2;
+constexpr int VK_CONTROL = 0x11;
+constexpr int VK_MENU = 0x12;
+constexpr int VK_SHIFT = 0x10;
+
+static HWND g_parent = reinterpret_cast<HWND>(0x100);
+static LRESULT g_def_return = MA_ACTIVATE;
+static int g_send_calls = 0;
+static int g_remove_calls = 0;
+static bool g_ctrl_down = false;
+
+HWND GetAncestor(HWND, UINT) { return g_parent; }
+HWND GetParent(HWND) { return g_parent; }
+BOOL IsWindow(HWND h) { return h != nullptr; }
+SHORT GetKeyState(int vk) { return (vk == VK_CONTROL && g_ctrl_down) ? static_cast<SHORT>(0x8000) : 0; }
+LRESULT SendMessageW(HWND, UINT, WPARAM, LPARAM) { ++g_send_calls; return 0; }
+using SUBCLASSPROC = LRESULT (*)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+BOOL RemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR) { ++g_remove_calls; return 1; }
+LRESULT DefSubclassProc(HWND, UINT, WPARAM, LPARAM) { return g_def_return; }
+
+namespace zan {
+''' + body + r'''
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  HWND overlay_hwnd = reinterpret_cast<HWND>(0x2001);
+  HWND sidebar_hwnd = reinterpret_cast<HWND>(0x2002);
+  ChildInputConfigs()[reinterpret_cast<uintptr_t>(overlay_hwnd)] =
+      ChildInputConfig{/*forward_shortcuts=*/false, /*vsync_surface_key=*/0xCAFE, -1};
+  ChildInputConfigs()[reinterpret_cast<uintptr_t>(sidebar_hwnd)] =
+      ChildInputConfig{/*forward_shortcuts=*/true, /*vsync_surface_key=*/0xBEEF, -1};
+
+  // 1. Overlay WM_MOUSEWHEEL kicks pump once per 100ms; WM_PAINT does not kick.
+  auto* pump = ZanWinVsyncPump::Get();
+  base::TimeTicks::g_now_ms = 1000;
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_PAINT, 0, 0, kZanInvarShortcutSubclassId, 0);
+  assert(pump->kicks.empty());
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_MOUSEWHEEL, 0, 0, kZanInvarShortcutSubclassId, 0);
+  assert(pump->kicks.size() == 1 && pump->kicks.back() == 0xCAFE);
+  base::TimeTicks::g_now_ms = 1050;
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_MOUSEWHEEL, 0, 0, kZanInvarShortcutSubclassId, 0);
+  assert(pump->kicks.size() == 1);  // throttled within 100ms
+  base::TimeTicks::g_now_ms = 1100;
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_MOUSEMOVE, 0, 0, kZanInvarShortcutSubclassId, 0);
+  assert(pump->kicks.size() == 2 && pump->kicks.back() == 0xCAFE);
+  base::TimeTicks::g_now_ms = 1200;
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_LBUTTONDOWN, 0, 0, kZanInvarShortcutSubclassId, 0);
+  assert(pump->kicks.size() == 3 && pump->kicks.back() == 0xCAFE);
+
+  // 2. Overlay does NOT forward Ctrl+K; Sidebar DOES forward Ctrl+K and kicks pump.
+  g_ctrl_down = true;
+  g_send_calls = 0;
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, 'K', 0, kZanInvarShortcutSubclassId, 0);
+  assert(g_send_calls == 0);
+  base::TimeTicks::g_now_ms = 1250;
+  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYDOWN, 'K', 0, kZanInvarShortcutSubclassId, 0);
+  assert(g_send_calls == 1);
+  assert(pump->kicks.size() == 4 && pump->kicks.back() == 0xBEEF);
+
+  // 3. WM_MOUSEACTIVATE turns MA_ACTIVATEANDEAT -> MA_ACTIVATE while strictly
+  //    preserving MA_NOACTIVATEANDEAT and MA_NOACTIVATE so a non-activating
+  //    parent is never activated by Invar's button-down SetFocus.
+  g_def_return = MA_ACTIVATEANDEAT;
+  assert(ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_MOUSEACTIVATE, 0, 0, kZanInvarShortcutSubclassId, 0) == MA_ACTIVATE);
+  g_def_return = MA_NOACTIVATEANDEAT;
+  assert(ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_MOUSEACTIVATE, 0, 0, kZanInvarShortcutSubclassId, 0) == MA_NOACTIVATEANDEAT);
+  g_def_return = MA_NOACTIVATE;
+  assert(ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_MOUSEACTIVATE, 0, 0, kZanInvarShortcutSubclassId, 0) == MA_NOACTIVATE);
+
+  // 4. WM_NCDESTROY cleans up ChildInputConfigs cleanly.
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_NCDESTROY, 0, 0, kZanInvarShortcutSubclassId, 0);
+  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_NCDESTROY, 0, 0, kZanInvarShortcutSubclassId, 0);
+  assert(ChildInputConfigs().empty() && g_remove_calls == 2);
+  return 0;
+}
+'''
+    src = td / "input_subclass_probe.cc"
+    exe = td / "input_subclass_probe"
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
         [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
@@ -1388,7 +1639,8 @@ def main() -> int:
         run_flyout_region_probe(td_path, sanitize)
         run_post_layout_radii_timing_probe(td_path, sanitize)
         run_child_hwnd_serializer_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer)")
+        run_input_subclass_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer, input_subclass)")
     return 0
 
 

@@ -1383,7 +1383,8 @@ bool ZanInvarSidebar::OnAddedToWidget() {
     return false;
   }
   if (!AttachInvarNativeViewPlatform(host_view_, native_view,
-                                     /*forward_browser_shortcuts=*/true)) {
+                                     /*forward_browser_shortcuts=*/true,
+                                     reinterpret_cast<uint64_t>(this))) {
     LOG(ERROR) << "[zan-invar] platform attach failed for sidebar surface "
                << surface_id_;
     return false;
@@ -1431,14 +1432,22 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
   }
   void* native_view = ZanInvarLoader::Get()->native_view()(surface_id_);
   if (native_view) {
+    const bool flyout_layout = shell_view_ && shell_view_->flyout_layout_active();
     const bool flyout_active =
+        flyout_layout ||
         (state_controller_ && state_controller_->IsCollapsed()) ||
         flyout_top_corner_radius_dip_ > 0 ||
         flyout_bottom_corner_radius_dip_ > 0;
-    SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
-                                      flyout_top_corner_radius_dip_,
-                                      flyout_bottom_corner_radius_dip_,
-                                      flyout_active);
+    const int eff_top_r =
+        flyout_layout ? std::max(flyout_top_corner_radius_dip_,
+                                 kZanFlyoutMinCornerRadiusDip)
+                      : flyout_top_corner_radius_dip_;
+    const int eff_bottom_r =
+        flyout_layout ? std::max(flyout_bottom_corner_radius_dip_,
+                                 kZanFlyoutMinCornerRadiusDip)
+                      : flyout_bottom_corner_radius_dip_;
+    SyncInvarNativeViewBoundsPlatform(host_view_, native_view, eff_top_r,
+                                      eff_bottom_r, flyout_active);
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
@@ -2066,6 +2075,13 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     model->ActivateTabAt(*idx);
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+    if ((shell_view_ && shell_view_->flyout_layout_active()) ||
+        (state_controller_ && state_controller_->IsCollapsed())) {
+      RaiseFlyoutAboveSiblingsPlatform(host_view_);
+    }
+#endif
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }

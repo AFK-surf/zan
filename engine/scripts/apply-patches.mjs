@@ -438,11 +438,11 @@ constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
     );
   }
 
-  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V7: Bridges Space frame color to resize_area_ (eliminating
+  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V8: Bridges Space frame color to resize_area_ (eliminating
 // the 5px default-blue seam beside ZanShellView without replacing M159's
 // CustomCornersBackground) and provides Arc/Zen leading-edge flyout reveal
-// (4 DIP maximized / 10 DIP windowed + 4 DIP border slop, 60ms dwell) plus
-// screen-cursor exit watchdog that survives Windows WS_CHILD HWNDs.
+// (6 DIP maximized inset-aligned / 10 DIP windowed + outer dwell slop, 35ms
+// dwell) plus screen-cursor exit watchdog matched to the floating card bounds.
 class ZanVtsHelper : public ui::EventObserver {
  public:
   ZanVtsHelper(VerticalTabStripRegionView* vts,
@@ -553,13 +553,13 @@ class ZanVtsHelper : public ui::EventObserver {
     const bool btn_down =
         (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON | ui::EF_RIGHT_MOUSE_BUTTON |
                           ui::EF_MIDDLE_MOUSE_BUTTON)) != 0;
-    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() ||
-                              vts_->GetWidget()->IsFullscreen();
+    const bool is_fullscreen = vts_->GetWidget()->IsFullscreen();
+    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() || is_fullscreen;
     const bool allow_slop = edge_hover_timer_.IsRunning();
     if (zan::IsPointInLeadingEdgeTrigger(pt.x(), pt.y(), browser_view_->width(),
                                          browser_view_->height(), btn_down,
                                          base::i18n::IsRTL(), is_max_or_fs,
-                                         allow_slop)) {
+                                         allow_slop, is_fullscreen)) {
       if (!edge_hover_timer_.IsRunning()) {
         edge_hover_timer_.Start(
             FROM_HERE, base::Milliseconds(zan::kZanLeftEdgeHoverDwellMs),
@@ -582,12 +582,12 @@ class ZanVtsHelper : public ui::EventObserver {
     }
     gfx::Point pt = display::Screen::Get()->GetCursorScreenPoint();
     views::View::ConvertPointFromScreen(browser_view_, &pt);
-    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() ||
-                              vts_->GetWidget()->IsFullscreen();
+    const bool is_fullscreen = vts_->GetWidget()->IsFullscreen();
+    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() || is_fullscreen;
     if (zan::IsPointInLeadingEdgeTrigger(
             pt.x(), pt.y(), browser_view_->width(), browser_view_->height(),
             /*has_mouse_button_down=*/false, base::i18n::IsRTL(), is_max_or_fs,
-            /*allow_outer_slop=*/true)) {
+            /*allow_outer_slop=*/true, is_fullscreen)) {
       try_expand_cb_.Run();
     }
   }
@@ -599,7 +599,14 @@ class ZanVtsHelper : public ui::EventObserver {
       return;
     }
     const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
-    if (vts_->GetBoundsInScreen().Contains(cursor)) {
+    const gfx::Rect r = vts_->GetBoundsInScreen();
+    const auto* card_view = vts_->GetViewByID(zan::kZanShellViewId);
+    const bool inside_card =
+        (card_view && card_view->GetVisible())
+            ? (r.Contains(cursor) && card_view->GetBoundsInScreen().Contains(cursor))
+            : zan::IsPointInsideFlyoutCard(cursor.x(), cursor.y(), r.x(), r.y(),
+                                           r.width(), r.height());
+    if (inside_card) {
       outside_since_.reset();
       return;
     }
@@ -639,8 +646,8 @@ ZanVtsHelpers() {
   return *map;
 }`;
 
-  if (!out.includes("ZAN_VTS_HELPER_V7")) {
-    const prevHelperRe = /\/\/ ZAN_VTS_HELPER_V[456]:[\s\S]*?std::map<VerticalTabStripRegionView\*, std::unique_ptr<ZanVtsHelper>>&[\s\S]*?return \*map;\n\}/;
+  if (!out.includes("ZAN_VTS_HELPER_V8")) {
+    const prevHelperRe = /\/\/ ZAN_VTS_HELPER_V[4567]:[\s\S]*?std::map<VerticalTabStripRegionView\*, std::unique_ptr<ZanVtsHelper>>&[\s\S]*?return \*map;\n\}/;
     if (prevHelperRe.test(out)) {
       out = out.replace(prevHelperRe, zanVtsHelperClass);
     } else {
@@ -648,7 +655,7 @@ ZanVtsHelpers() {
         out,
         "constexpr int kKeyboardResizeWidth = 50;",
         `constexpr int kKeyboardResizeWidth = 50;\n\n${zanVtsHelperClass}`,
-        "vts:v7_helper_class"
+        "vts:v8_helper_class"
       );
     }
   }
@@ -1118,22 +1125,44 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     );
   }
 
-  // Prevent Windows WS_CHILD HWND transitions from prematurely collapsing flyout.
-  // Match the exact patched function header so earlier `GetBoundsInScreen().Contains(`
-  // calls in ZanVtsHelper::CheckFlyoutExit never suppress patching HandleMouseExited.
-  const handleMouseExitedPatched = `void VerticalTabStripRegionView::HandleMouseExited() {
+  // Prevent Windows WS_CHILD HWND transitions from prematurely collapsing flyout,
+  // checking the actual floating card bounds (excluding top/bottom 8 DIP margin).
+  const handleMouseExitedLegacy = `void VerticalTabStripRegionView::HandleMouseExited() {
   if (zan::IsShellEnabled() && is_expanded_on_hover_ &&
       GetBoundsInScreen().Contains(
           display::Screen::Get()->GetCursorScreenPoint())) {
     return;
   }`;
+  const handleMouseExitedPatched = `void VerticalTabStripRegionView::HandleMouseExited() {
+  if (zan::IsShellEnabled() && is_expanded_on_hover_) {
+    const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+    const gfx::Rect r = GetBoundsInScreen();
+    const auto* card_view = GetViewByID(zan::kZanShellViewId);
+    const bool inside_card =
+        (card_view && card_view->GetVisible())
+            ? (r.Contains(cursor) && card_view->GetBoundsInScreen().Contains(cursor))
+            : zan::IsPointInsideFlyoutCard(cursor.x(), cursor.y(), r.x(), r.y(),
+                                           r.width(), r.height());
+    if (inside_card) {
+      return;
+    }
+  }`;
   if (!out.includes(handleMouseExitedPatched)) {
-    out = replaceOnce(
-      out,
-      "void VerticalTabStripRegionView::HandleMouseExited() {",
-      handleMouseExitedPatched,
-      "vts:v4_handle_mouse_exited_ws_child"
-    );
+    if (out.includes(handleMouseExitedLegacy)) {
+      out = replaceOnce(
+        out,
+        handleMouseExitedLegacy,
+        handleMouseExitedPatched,
+        "vts:v8_handle_mouse_exited_upgrade"
+      );
+    } else {
+      out = replaceOnce(
+        out,
+        "void VerticalTabStripRegionView::HandleMouseExited() {",
+        handleMouseExitedPatched,
+        "vts:v8_handle_mouse_exited_ws_child"
+      );
+    }
   }
 
   // Clear Zan hover/exit timers immediately on explicit collapse or dock so

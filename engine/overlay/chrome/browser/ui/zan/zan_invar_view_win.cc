@@ -12,6 +12,8 @@
 
 #include "base/i18n/rtl.h"
 #include "base/no_destructor.h"
+#include "base/time/time.h"
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
@@ -314,6 +316,17 @@ struct FlyoutWinEventHookGuard {
   ~FlyoutWinEventHookGuard() { SyncFlyoutWinEventHook(); }
 };
 
+struct ChildInputConfig {
+  bool forward_shortcuts = false;
+  uint64_t vsync_surface_key = 0;
+  int64_t last_vsync_kick_ms = -1;
+};
+
+std::map<uintptr_t, ChildInputConfig>& ChildInputConfigs() {
+  static base::NoDestructor<std::map<uintptr_t, ChildInputConfig>> configs;
+  return *configs;
+}
+
 std::map<uintptr_t, ForwardedChildKeyTracker>& ForwardedChildKeys() {
   static base::NoDestructor<std::map<uintptr_t, ForwardedChildKeyTracker>>
       trackers;
@@ -339,11 +352,43 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
   const uintptr_t child_key = reinterpret_cast<uintptr_t>(hwnd);
   if (msg == WM_NCDESTROY) {
     ForwardedChildKeys().erase(child_key);
+    ChildInputConfigs().erase(child_key);
     RemoveWindowSubclass(hwnd, ZanInvarShortcutSubclassProc, u_id_subclass);
     return DefSubclassProc(hwnd, msg, wparam, lparam);
   }
+  if (msg == WM_MOUSEACTIVATE) {
+    const LRESULT res = DefSubclassProc(hwnd, msg, wparam, lparam);
+    // Only turn MA_ACTIVATEANDEAT into MA_ACTIVATE so normal clicks reach Invar
+    // without being eaten; strictly preserve MA_NOACTIVATEANDEAT so a parent
+    // requesting no activation is never activated via Invar's button-down SetFocus.
+    if (res == MA_ACTIVATEANDEAT) {
+      return MA_ACTIVATE;
+    }
+    return res;
+  }
+  bool forward_shortcuts = false;
+  uint64_t vsync_key_to_kick = 0;
+  if (auto cfg_it = ChildInputConfigs().find(child_key);
+      cfg_it != ChildInputConfigs().end()) {
+    forward_shortcuts = cfg_it->second.forward_shortcuts;
+    if (cfg_it->second.vsync_surface_key != 0 &&
+        IsVsyncKickInputMessage(static_cast<uint32_t>(msg))) {
+      const int64_t now_ms =
+          (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds();
+      if (ShouldKickInputVsyncPump(cfg_it->second.last_vsync_kick_ms, now_ms)) {
+        cfg_it->second.last_vsync_kick_ms = now_ms;
+        vsync_key_to_kick = cfg_it->second.vsync_surface_key;
+      }
+    }
+  }
+  if (vsync_key_to_kick != 0) {
+    ZanWinVsyncPump::Get()->Kick(vsync_key_to_kick);
+  }
   if (msg == WM_KILLFOCUS) {
     ForwardedChildKeys().erase(child_key);
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+  }
+  if (!forward_shortcuts) {
     return DefSubclassProc(hwnd, msg, wparam, lparam);
   }
   if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
@@ -657,7 +702,8 @@ void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host) {
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view,
-                                   bool forward_browser_shortcuts) {
+                                   bool forward_browser_shortcuts,
+                                   uint64_t vsync_surface_key) {
   if (!host || !native_view) {
     return false;
   }
@@ -677,10 +723,18 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
   }
   RemoveWindowSubclass(child, ZanInvarShortcutSubclassProc,
                        kZanInvarShortcutSubclassId);
-  ForwardedChildKeys().erase(reinterpret_cast<uintptr_t>(child));
-  if (forward_browser_shortcuts) {
-    SetWindowSubclass(child, ZanInvarShortcutSubclassProc,
-                      kZanInvarShortcutSubclassId, 0);
+  const uintptr_t child_key = reinterpret_cast<uintptr_t>(child);
+  ForwardedChildKeys().erase(child_key);
+  ChildInputConfigs().erase(child_key);
+  if (forward_browser_shortcuts || vsync_surface_key != 0) {
+    ChildInputConfigs()[child_key] =
+        ChildInputConfig{forward_browser_shortcuts, vsync_surface_key, -1};
+    if (!SetWindowSubclass(child, ZanInvarShortcutSubclassProc,
+                           kZanInvarShortcutSubclassId, 0)) {
+      ChildInputConfigs().erase(child_key);
+      SetParent(child, prev);
+      return false;
+    }
   }
   ChildHwndStates().erase(reinterpret_cast<uintptr_t>(child));
   // Mark any prior native clip region unknown/dirty so PositionChildHwnd ->
@@ -735,6 +789,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
     }
   }
   ForwardedChildKeys().erase(reinterpret_cast<uintptr_t>(child));
+  ChildInputConfigs().erase(reinterpret_cast<uintptr_t>(child));
   if (IsWindow(child)) {
     RemoveWindowSubclass(child, ZanInvarShortcutSubclassProc,
                          kZanInvarShortcutSubclassId);
