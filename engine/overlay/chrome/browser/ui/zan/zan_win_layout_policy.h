@@ -238,6 +238,54 @@ struct ZanSnapshotGate {
   }
 };
 
+// Cached Win32 child-HWND placement & action planner so repeated Layout() /
+// OnBoundsChanged() calls with identical pixel geometry skip redundant
+// SetWindowPos calls, steady-state moves omit HWND_TOP Z-order recomputation,
+// and any sibling member-window raise bumps `member_z_epoch` so an active
+// flyout sidebar re-raises above the member HWND immediately.
+struct ChildHwndPlacement {
+  bool visible = false;
+  bool flyout = false;
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+  uint64_t member_z_epoch = 0;
+  bool operator==(const ChildHwndPlacement&) const = default;
+};
+
+enum class ChildHwndMoveAction {
+  kNone,
+  kHide,
+  kMoveOnly,
+  kShowAndRaise,
+};
+
+inline ChildHwndMoveAction PlanChildHwndMove(bool has_prev,
+                                             const ChildHwndPlacement& prev,
+                                             const ChildHwndPlacement& next,
+                                             bool force_raise = false) {
+  if (!next.visible) {
+    if (has_prev && !prev.visible) {
+      return ChildHwndMoveAction::kNone;
+    }
+    return ChildHwndMoveAction::kHide;
+  }
+  const bool flyout_needs_raise_after_member =
+      next.flyout && (!has_prev || prev.member_z_epoch != next.member_z_epoch);
+  if (has_prev && prev == next && !force_raise &&
+      !flyout_needs_raise_after_member) {
+    return ChildHwndMoveAction::kNone;
+  }
+  const bool entering_visible = !has_prev || !prev.visible;
+  const bool entering_flyout = !has_prev || (!prev.flyout && next.flyout);
+  if (force_raise || entering_visible || entering_flyout ||
+      flyout_needs_raise_after_member) {
+    return ChildHwndMoveAction::kShowAndRaise;
+  }
+  return ChildHwndMoveAction::kMoveOnly;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_

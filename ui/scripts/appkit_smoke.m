@@ -191,10 +191,22 @@ int main(int argc, const char **argv) {
     zan_invar_native_view_fn nv = dlsym(lib, "zan_invar_native_view");
     zan_invar_push_snapshot_fn push = dlsym(lib, "zan_invar_push_snapshot");
     zan_invar_detach_fn detach = dlsym(lib, "zan_invar_detach");
-    if (!init || !attach || !nv || !push || !detach || init(ZAN_INVAR_ABI_VERSION) != 1) {
+    zan_invar_capabilities_fn caps_fn = dlsym(lib, "zan_invar_capabilities");
+    zan_invar_set_host_pump_fn set_host_pump = dlsym(lib, "zan_invar_set_host_pump");
+    if (!init || !attach || !nv || !push || !detach || !caps_fn || !set_host_pump ||
+        init(ZAN_INVAR_ABI_VERSION) != 1) {
       fprintf(stderr, "FAIL: ABI symbol lookup or init failed\n");
       return 3;
     }
+    const uint32_t expected_caps =
+        ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP;
+    if ((caps_fn() & expected_caps) != expected_caps) {
+      fprintf(stderr, "FAIL: zan_invar_capabilities()=0x%x missing expected 0x%x\n",
+              caps_fn(), expected_caps);
+      return 3;
+    }
+    set_host_pump(1);
+    set_host_pump(0);
 
     ZanInvarHostVtable vt = {sizeof(vt), 0, on_invoke, on_drag_rects, NULL};
     NSWindow *winA = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 60, 240, 800)
@@ -1008,6 +1020,56 @@ int main(int argc, const char **argv) {
     [boxR4 removeFromSuperview];
     detach(sidR4);
     [winR4 close];
+
+    // Gate 14: End-to-end compiled C ABI -> JSON wire -> Pion overlayOnly delta
+    // preserves full base tabs/profiles and opens warm overlay cleanly.
+    {
+      NSWindow *winOvD = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, 900, 640)
+                                                     styleMask:NSWindowStyleMaskTitled
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+      winOvD.releasedWhenClosed = NO;
+      int sidOvD = attach("overlay", 7, 1, &vt, "winOvDelta");
+      NSView *boxOvD = (__bridge NSView *)nv(sidOvD);
+      if (sidOvD <= 0 || !boxOvD) {
+        fprintf(stderr, "FAIL: Gate 14 — overlay delta attach failed\n");
+        return 54;
+      }
+      boxOvD.frame = winOvD.contentView.bounds;
+      boxOvD.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      [winOvD.contentView addSubview:boxOvD];
+      [winOvD orderFront:nil];
+      const char *baseSnap =
+          "{\"windowId\":\"D\",\"activeProfileId\":\"Default\",\"activeTabId\":77,"
+          "\"activeUrl\":\"https://delta.test\",\"canGoBack\":false,\"canGoForward\":false,"
+          "\"tabs\":[{\"id\":77,\"title\":\"DeltaWireTab\",\"url\":\"https://delta.test\"}],"
+          "\"overlay\":{\"open\":false,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"\",\"seq\":1}}";
+      push(sidOvD, baseSnap, (uint32_t)strlen(baseSnap));
+      pump(0.10);
+      const char *deltaSnap =
+          "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"DeltaWire\",\"seq\":2}}";
+      push(sidOvD, deltaSnap, (uint32_t)strlen(deltaSnap));
+      pump(0.15);
+      NSView *vOvD = boxOvD.subviews.lastObject;
+      (void)[vOvD accessibilityChildren];
+      pump(0.10);
+      id tabBtn = ax_find_button(vOvD, @"Switch to DeltaWireTab");
+      if (!tabBtn) {
+        fprintf(stderr, "FAIL: Gate 14 — overlayOnly delta dropped base tab DeltaWireTab\n");
+        return 55;
+      }
+      g_activate_tab_id = -1;
+      [tabBtn accessibilityPerformPress];
+      pump(0.10);
+      if (g_activate_tab_id != 77) {
+        fprintf(stderr, "FAIL: Gate 14 — pressing DeltaWireTab after overlayOnly delta activated %d (want 77)\n",
+                g_activate_tab_id);
+        return 56;
+      }
+      [boxOvD removeFromSuperview];
+      detach(sidOvD);
+      [winOvD close];
+    }
 
     [boxA removeFromSuperview];
     [boxB removeFromSuperview];

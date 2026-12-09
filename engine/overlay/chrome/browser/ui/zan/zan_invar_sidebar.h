@@ -15,13 +15,18 @@
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/timer/timer.h"
+#include "base/time/time.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#if BUILDFLAG(IS_WIN)
+#include "ui/compositor/compositor_animation_observer.h"
+#endif
 
 class BrowserWindowInterface;
 class Profile;
@@ -30,6 +35,10 @@ class TabStripModel;
 
 namespace tabs {
 class VerticalTabStripStateController;
+}
+
+namespace ui {
+class Compositor;
 }
 
 namespace views {
@@ -50,12 +59,20 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
+#if BUILDFLAG(IS_WIN)
+void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
+#endif
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +
 // Invar sidebar surface. Zero WebContents, zero renderer process, zero React.
 class ZanInvarSidebar : public TabStripModelObserver,
                         public ProfileManagerObserver,
-                        public ProfileAttributesStorage::Observer {
+                        public ProfileAttributesStorage::Observer
+#if BUILDFLAG(IS_WIN)
+                        ,
+                        public ui::CompositorAnimationObserver
+#endif
+{
  public:
   ZanInvarSidebar(ZanShellView* shell_view,
                   BrowserWindowInterface* browser,
@@ -73,8 +90,20 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void PushSnapshot();
-  base::DictValue BuildOverlaySnapshot(const base::DictValue& overlay_request,
-                                       bool open) const;
+  void KickVsyncPump();
+  static base::DictValue BuildOverlayPayloadDict(
+      const base::DictValue& overlay_request,
+      bool open,
+      int seq);
+  base::DictValue FlushAndBuildOverlaySnapshot(
+      const base::DictValue& overlay_request,
+      bool open,
+      int seq);
+  base::DictValue AttachOverlayToSnapshot(
+      base::DictValue base_snapshot,
+      const base::DictValue& overlay_request,
+      bool open,
+      int seq) const;
   void HandleOverlayInvokeJson(uint64_t req_id,
                                int32_t reply_surface_id,
                                const std::string& method,
@@ -109,6 +138,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnProfileNameChanged(const base::FilePath& profile_path,
                             const std::u16string& old_profile_name) override;
   void OnProfileIsOmittedChanged(const base::FilePath& profile_path) override;
+
+#if BUILDFLAG(IS_WIN)
+  // ui::CompositorAnimationObserver:
+  void OnAnimationStep(base::TimeTicks timestamp) override;
+  void OnCompositingShuttingDown(ui::Compositor* compositor) override;
+#endif
 
  private:
   static const ZanInvarHostVtable& GetHostVtable();
@@ -153,6 +188,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
   void DetachSurface();
+  void StopVsyncPump();
 
   raw_ptr<ZanShellView> shell_view_;
   raw_ptr<BrowserWindowInterface> browser_;
@@ -214,6 +250,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::CallbackListSubscription collapse_subscription_;
   base::OneShotTimer snapshot_coalesce_timer_;
   ZanSnapshotGate snapshot_gate_;
+#if BUILDFLAG(IS_WIN)
+  raw_ptr<ui::Compositor> observed_compositor_ = nullptr;
+  base::TimeTicks vsync_pump_until_;
+#endif
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>
       profile_manager_observation_{this};
   base::ScopedObservation<ProfileAttributesStorage,

@@ -1,8 +1,10 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
@@ -39,6 +41,13 @@ namespace {
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
 constexpr base::TimeDelta kShowActivationGrace = base::Milliseconds(300);
 constexpr base::TimeDelta kDuplicateShowWindow = base::Milliseconds(150);
+constexpr base::TimeDelta kHiddenOverlayReclaimDelay = base::Seconds(30);
+constexpr size_t kMaxWarmHiddenOverlays = 4;
+
+std::vector<ZanOverlayWidget*>& HiddenWarmOverlays() {
+  static base::NoDestructor<std::vector<ZanOverlayWidget*>> hidden;
+  return *hidden;
+}
 
 std::string RequestSignature(const base::DictValue& request) {
   const std::string* intent = request.FindString("intent");
@@ -145,31 +154,72 @@ void ZanOverlayWidget::SetInvarSidebar(ZanInvarSidebar* sidebar) {
   invar_sidebar_ = sidebar;
 }
 
-void ZanOverlayWidget::OnSidebarSnapshotUpdated() {
-  if (IsShowing() && invar_surface_id_ > 0) {
-    PushInvarOverlayState(last_overlay_request_, /*open=*/true);
-  }
-}
-
-void ZanOverlayWidget::PushInvarOverlayState(const base::DictValue& request,
-                                             bool open) {
-  if (!invar_sidebar_ || invar_surface_id_ <= 0 ||
-      !ZanInvarLoader::Get()->is_loaded()) {
+void ZanOverlayWidget::OnSidebarSnapshotUpdated(
+    const base::DictValue& base_snapshot) {
+  if (invar_surface_id_ <= 0) {
     return;
   }
-  base::DictValue req_with_seq = request.Clone();
-  req_with_seq.Set("seq", static_cast<int>(overlay_open_seq_));
-  std::optional<std::string> encoded =
-      base::WriteJson(invar_sidebar_->BuildOverlaySnapshot(req_with_seq, open));
+  if (!IsShowing()) {
+    overlay_base_synced_ = false;
+    return;
+  }
+  PushInvarOverlayState(last_overlay_request_, /*open=*/true, &base_snapshot);
+}
+
+void ZanOverlayWidget::PushInvarOverlayDeltaOnly(const base::DictValue& request,
+                                                 bool open) {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (invar_surface_id_ <= 0 || !loader->is_loaded()) {
+    return;
+  }
+  if (!loader->HasCapability(ZAN_INVAR_CAP_OVERLAY_DELTA)) {
+    PushInvarOverlayState(request, open);
+    return;
+  }
+  base::DictValue delta;
+  delta.Set("overlayOnly", true);
+  delta.Set("overlay", ZanInvarSidebar::BuildOverlayPayloadDict(
+                           request, open, static_cast<int>(overlay_open_seq_)));
+  std::optional<std::string> encoded = base::WriteJson(delta);
   if (!encoded) {
     return;
   }
   if (!overlay_snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
+  loader->push_snapshot()(invar_surface_id_, encoded->data(),
+                          static_cast<uint32_t>(encoded->size()));
+  if (invar_sidebar_) {
+    invar_sidebar_->KickVsyncPump();
+  }
+}
+
+void ZanOverlayWidget::PushInvarOverlayState(
+    const base::DictValue& request,
+    bool open,
+    const base::DictValue* prebuilt_base) {
+  if (!invar_sidebar_ || invar_surface_id_ <= 0 ||
+      !ZanInvarLoader::Get()->is_loaded()) {
+    return;
+  }
+  const int seq = static_cast<int>(overlay_open_seq_);
+  base::DictValue full =
+      prebuilt_base
+          ? invar_sidebar_->AttachOverlayToSnapshot(prebuilt_base->Clone(),
+                                                    request, open, seq)
+          : invar_sidebar_->FlushAndBuildOverlaySnapshot(request, open, seq);
+  std::optional<std::string> encoded = base::WriteJson(full);
+  if (!encoded) {
+    return;
+  }
+  overlay_base_synced_ = true;
+  if (!overlay_snapshot_gate_.ShouldPush(*encoded)) {
+    return;
+  }
   ZanInvarLoader::Get()->push_snapshot()(
       invar_surface_id_, encoded->data(),
       static_cast<uint32_t>(encoded->size()));
+  invar_sidebar_->KickVsyncPump();
 }
 
 void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
@@ -209,6 +259,9 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
       IsShowing() && sig == last_show_signature_ &&
       (now - last_show_time_) < kDuplicateShowWindow;
 
+  release_hidden_timer_.Stop();
+  UnregisterHiddenWarm();
+
   if (!widget_) {
     EnsureWidget();
     if (!widget_ || invar_surface_id_ <= 0 || !invar_attached_) {
@@ -221,7 +274,11 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   } else if (!duplicate_burst) {
     ++overlay_open_seq_;
     last_overlay_request_ = request.Clone();
-    PushInvarOverlayState(last_overlay_request_, /*open=*/true);
+    if (overlay_base_synced_) {
+      PushInvarOverlayDeltaOnly(last_overlay_request_, /*open=*/true);
+    } else {
+      PushInvarOverlayState(last_overlay_request_, /*open=*/true);
+    }
   }
 
   last_show_time_ = now;
@@ -279,16 +336,54 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {
     }
   }
   if (invar_surface_id_ > 0) {
-    PushInvarOverlayState(base::DictValue(), /*open=*/false);
-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
+    PushInvarOverlayDeltaOnly(base::DictValue(), /*open=*/false);
+    // Keep up to kMaxWarmHiddenOverlays GPU swapchains warm for 30s so repeated
+    // Cmd+K / Cmd+L / Settings opens pay 0 OS window & swapchain allocation,
+    // while evicting oldest immediately on cap or surface-pool pressure.
+    RegisterHiddenWarm();
+    release_hidden_timer_.Start(
+        FROM_HERE, kHiddenOverlayReclaimDelay,
         base::BindOnce(&ZanOverlayWidget::ReleaseHiddenInvarOverlay,
                        weak_factory_.GetWeakPtr()));
   }
   return true;
 }
 
+// static
+bool ZanOverlayWidget::ReclaimOneHiddenOverlay() {
+  auto& hidden = HiddenWarmOverlays();
+  while (!hidden.empty()) {
+    ZanOverlayWidget* victim = hidden.front();
+    hidden.erase(hidden.begin());
+    if (victim && !victim->IsShowing() && victim->invar_surface_id_ > 0) {
+      victim->DestroyWidget();
+      return true;
+    }
+  }
+  return false;
+}
+
+void ZanOverlayWidget::RegisterHiddenWarm() {
+  UnregisterHiddenWarm();
+  auto& hidden = HiddenWarmOverlays();
+  hidden.push_back(this);
+  while (hidden.size() > kMaxWarmHiddenOverlays) {
+    ZanOverlayWidget* oldest = hidden.front();
+    hidden.erase(hidden.begin());
+    if (oldest && oldest != this && !oldest->IsShowing() &&
+        oldest->invar_surface_id_ > 0) {
+      oldest->DestroyWidget();
+    }
+  }
+}
+
+void ZanOverlayWidget::UnregisterHiddenWarm() {
+  auto& hidden = HiddenWarmOverlays();
+  hidden.erase(std::remove(hidden.begin(), hidden.end(), this), hidden.end());
+}
+
 void ZanOverlayWidget::ReleaseHiddenInvarOverlay() {
+  UnregisterHiddenWarm();
   if (!IsShowing() && invar_surface_id_ > 0) {
     DestroyWidget();
   }
@@ -324,6 +419,11 @@ void ZanOverlayWidget::EnsureWidget() {
   invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
                                        /*clear_bg=*/1, &GetInvarVtable(),
                                        this);
+  while (invar_surface_id_ <= 0 && ReclaimOneHiddenOverlay()) {
+    invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
+                                         /*clear_bg=*/1, &GetInvarVtable(),
+                                         this);
+  }
   if (invar_surface_id_ <= 0) {
     LOG(ERROR) << "[zan-invar] overlay attach failed";
     widget_.reset();
@@ -350,6 +450,7 @@ void ZanOverlayWidget::EnsureWidget() {
   }
   invar_attached_ = true;
   InstallParentFocusSubclass();
+  overlay_base_synced_ = false;
   overlay_snapshot_gate_.Reset();
   widget_observations_.AddObservation(widget_.get());
   if (!widget_observations_.IsObservingSource(browser_widget)) {
@@ -359,6 +460,8 @@ void ZanOverlayWidget::EnsureWidget() {
 }
 
 void ZanOverlayWidget::DestroyWidget() {
+  release_hidden_timer_.Stop();
+  UnregisterHiddenWarm();
   UninstallParentFocusSubclass();
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
@@ -377,6 +480,7 @@ void ZanOverlayWidget::DestroyWidget() {
     invar_surface_id_ = -1;
   }
   invar_host_ = nullptr;
+  overlay_base_synced_ = false;
   overlay_snapshot_gate_.Reset();
   widget_.reset();
 }
@@ -595,6 +699,8 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
     return;
   }
   if (widget == widget_.get()) {
+    release_hidden_timer_.Stop();
+    UnregisterHiddenWarm();
     UninstallParentFocusSubclass();
     widget_observations_.RemoveObservation(widget);
     if (invar_attached_ && invar_host_) {

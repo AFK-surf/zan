@@ -47,6 +47,7 @@ extern void zan_pion_set_insets(int32_t surface_id,
                                 int32_t leading_inset);
 extern void zan_pion_detach(int32_t surface_id);
 extern void zan_pion_tick(void);
+extern void zan_pion_set_host_pump(int32_t active);
 
 static char* copy_n_cstr(const char* ptr, uint32_t len) {
   char* buf = (char*)malloc((size_t)len + 1u);
@@ -154,6 +155,14 @@ ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
 
 ZAN_INVAR_EXPORT void zan_invar_tick(void) {
   zan_pion_tick();
+}
+
+ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
+  return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP;
+}
+
+ZAN_INVAR_EXPORT void zan_invar_set_host_pump(int32_t active) {
+  zan_pion_set_host_pump(active != 0 ? 1 : 0);
 }
 
 // ---- Pion -> Chromium Host callbacks ----

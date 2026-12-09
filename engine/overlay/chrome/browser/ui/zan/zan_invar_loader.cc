@@ -16,7 +16,7 @@ namespace zan {
 namespace {
 
 template <typename Fn>
-bool ResolveSymbol(void* lib, const char* name, Fn* out) {
+bool ResolveOptionalSymbol(void* lib, const char* name, Fn* out) {
 #if BUILDFLAG(IS_WIN)
   void* sym =
       reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
@@ -24,10 +24,19 @@ bool ResolveSymbol(void* lib, const char* name, Fn* out) {
   void* sym = dlsym(lib, name);
 #endif
   if (!sym) {
-    LOG(ERROR) << "[zan-invar] missing required symbol: " << name;
+    *out = nullptr;
     return false;
   }
   *out = reinterpret_cast<Fn>(sym);
+  return true;
+}
+
+template <typename Fn>
+bool ResolveSymbol(void* lib, const char* name, Fn* out) {
+  if (!ResolveOptionalSymbol(lib, name, out)) {
+    LOG(ERROR) << "[zan-invar] missing required symbol: " << name;
+    return false;
+  }
   return true;
 }
 
@@ -92,6 +101,15 @@ bool ZanInvarLoader::EnsureLoaded() {
     LOG(ERROR) << "[zan-invar] zan_invar_init failed with rc=" << init_rc
                << " (expected ABI v" << ZAN_INVAR_ABI_VERSION << ")";
     return false;
+  }
+
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_capabilities",
+                        &capabilities_fn_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_set_host_pump",
+                        &set_host_pump_);
+  capabilities_ = capabilities_fn_ ? capabilities_fn_() : 0u;
+  if (!set_host_pump_) {
+    capabilities_ &= ~ZAN_INVAR_CAP_HOST_PUMP;
   }
 
   loaded_ = true;

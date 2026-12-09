@@ -130,10 +130,18 @@ pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> U
   match stores_by_wid.get(surface_id) {
     Some(store) => {
       let raw = cstr_to_str(json_cstr)
-      let snap = parse_snapshot_json(raw)
-      ui::in_window(surface_id, fn() -> Unit {
-        store.apply_snapshot(snap)
-      })
+      match parse_overlay_only_json(raw) {
+        Some(ov) =>
+          ui::in_window(surface_id, fn() -> Unit {
+            store.apply_overlay_only(ov)
+          })
+        None => {
+          let snap = parse_snapshot_json(raw)
+          ui::in_window(surface_id, fn() -> Unit {
+            store.apply_snapshot(snap)
+          })
+        }
+      }
     }
     None => ()
   }
@@ -177,4 +185,8 @@ pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
 
 pub extern "C" fn zan_pion_tick() -> Unit {
   ui::embed_tick()
+}
+
+pub extern "C" fn zan_pion_set_host_pump(active : Int) -> Unit {
+  ui::embed_set_host_pump(active != 0)
 }

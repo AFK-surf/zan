@@ -182,7 +182,10 @@ source_set("zan") {
       "zan_invar_view_win.cc",
       "zan_window_group_win.cc",
     ]
-    deps += [ "//ui/display" ]
+    deps += [
+      "//ui/compositor",
+      "//ui/display",
+    ]
     libs = [
       "comctl32.lib",
       "dwmapi.lib",
