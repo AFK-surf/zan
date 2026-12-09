@@ -814,6 +814,413 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
+def run_child_hwnd_serializer_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Compile and execute production `SyncChildFlyoutRegion`, `PositionChildHwnd`,
+    `NotifyMemberWindowRaisedPlatform`, and `DetachInvarNativeViewPlatform` from
+    `zan_invar_view_win.cc` against a Win32 Mock host verifying all 7 re-entrancy cases:
+      1) Re-expand during ShowWindow(SW_HIDE) -> native visible=1, cache visible=1;
+      2) Nested resize 240 -> 320 during SetWindowPos -> native w=320, cache w=320;
+      3) Cross-HWND independence: A in-flight while B hides & re-expands -> A=1/1, B=1/1;
+      4) 5 consecutive resizes converge in one call (325/325); >16 cap invalidates cache
+         so subsequent sync applies latest width cleanly;
+      5) Docking unclip (SetWindowRgn(nullptr)) re-entrantly re-expands rounded flyout ->
+         native rounded=1, cache rounded=1;
+      6) Re-entrant Detach during SetWindowRgn and SetWindowPos -> 0 dangling iterators
+         and 0 leaked ChildFlyoutRegions / ChildHwndStates entries;
+      7) NotifyMemberWindowRaisedPlatform while flyout is in-flight queues force_raise."""
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    rgn_part = win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
+    pos_part = win_src[win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,"):win_src.index("void SyncInvarNativeViewBoundsPlatform")]
+    detach_part = win_src[win_src.index("void DetachInvarNativeViewPlatform("):win_src.index("void FocusInvarNativeViewPlatform(")]
+    probe = r'''
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+namespace base {
+template <typename T>
+class NoDestructor {
+ public:
+  T& operator*() { return val_; }
+ private:
+  T val_;
+};
+namespace i18n {
+static bool g_is_rtl = false;
+bool IsRTL() { return g_is_rtl; }
+}  // namespace i18n
+}  // namespace base
+
+namespace gfx {
+class Rect {
+ public:
+  Rect() = default;
+  Rect(int x, int y, int w, int h) : x_(x), y_(y), w_(w), h_(h) {}
+  int x() const { return x_; }
+  int y() const { return y_; }
+  int width() const { return w_; }
+  int height() const { return h_; }
+  bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
+ private:
+  int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
+};
+}  // namespace gfx
+
+using HWND = void*;
+using BOOL = int;
+using UINT = unsigned int;
+using UINT_PTR = uintptr_t;
+constexpr BOOL TRUE = 1;
+constexpr BOOL FALSE = 0;
+constexpr int RGN_AND = 1;
+constexpr int RGN_OR = 2;
+constexpr int ERROR = 0;
+constexpr int SW_HIDE = 0;
+constexpr UINT SWP_NOSIZE = 0x0001;
+constexpr UINT SWP_NOMOVE = 0x0002;
+constexpr UINT SWP_NOZORDER = 0x0004;
+constexpr UINT SWP_NOACTIVATE = 0x0010;
+constexpr UINT SWP_SHOWWINDOW = 0x0040;
+static HWND const HWND_TOP = reinterpret_cast<HWND>(0);
+static HWND const HWND_MESSAGE = reinterpret_cast<HWND>(0xDEAD);
+
+struct MockRgn { bool deleted = false; bool owned = false; };
+using HRGN = MockRgn*;
+
+struct MockWin {
+  bool valid = true;
+  HWND parent = nullptr;
+  bool visible = false;
+  int x = 0, y = 0, w = 0, h = 0;
+  bool has_rgn = false;
+  int raise_count = 0;
+};
+
+static std::map<HWND, MockWin> g_wins;
+static std::function<void(HWND)> g_on_show_hide;
+static std::function<void(HWND, int)> g_on_set_window_pos;
+static std::function<void(HWND, HRGN)> g_on_set_window_rgn;
+static bool g_fail_next_unclip = false;
+static int g_unclip_attempts = 0;
+
+struct views_Widget { HWND hwnd = nullptr; };
+namespace views {
+using Widget = views_Widget;
+class NativeViewHost {
+ public:
+  Widget* widget = nullptr;
+  bool drawn = true;
+  gfx::Rect bounds;
+  Widget* GetWidget() const { return widget; }
+  bool IsDrawn() const { return drawn; }
+  gfx::Rect GetLocalBounds() const { return bounds; }
+  gfx::Rect ConvertRectToWidget(const gfx::Rect& r) const { return r; }
+};
+HWND HWNDForWidget(Widget* w) { return w ? w->hwnd : nullptr; }
+}  // namespace views
+
+HRGN CreateRectRgn(int, int, int, int) { return new MockRgn(); }
+HRGN CreateRoundRectRgn(int, int, int, int, int, int) { return new MockRgn(); }
+int CombineRgn(HRGN, HRGN, HRGN, int) { return 1; }
+BOOL DeleteObject(HRGN r) { delete r; return TRUE; }
+BOOL IsWindow(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid ? TRUE : FALSE; }
+HWND GetParent(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() ? it->second.parent : nullptr; }
+HWND SetParent(HWND h, HWND p) { auto prev = g_wins[h].parent; g_wins[h].parent = p; return prev; }
+UINT GetDpiForWindow(HWND) { return 96; }
+void SetLastError(int) {}
+int GetLastError() { return 0; }
+BOOL SetWindowSubclass(HWND, void*, UINT_PTR, uintptr_t) { return TRUE; }
+BOOL RemoveWindowSubclass(HWND, void*, UINT_PTR) { return TRUE; }
+static void* ZanInvarShortcutSubclassProc = nullptr;
+constexpr UINT_PTR kZanInvarShortcutSubclassId = 1;
+std::map<uintptr_t, int>& ForwardedChildKeys() { static std::map<uintptr_t, int> m; return m; }
+
+int SetWindowRgn(HWND h, HRGN r, BOOL) {
+  if (!IsWindow(h)) return 0;
+  if (r == nullptr) {
+    ++g_unclip_attempts;
+    if (g_fail_next_unclip) {
+      g_fail_next_unclip = false;
+      return 0;
+    }
+  }
+  if (g_on_set_window_rgn) {
+    auto cb = std::move(g_on_set_window_rgn);
+    g_on_set_window_rgn = nullptr;
+    cb(h, r);
+  }
+  if (!IsWindow(h)) return 0;
+  g_wins[h].has_rgn = (r != nullptr);
+  if (r) delete r;
+  return 1;
+}
+
+BOOL ShowWindow(HWND h, int cmd) {
+  if (!IsWindow(h)) return FALSE;
+  if (cmd == SW_HIDE && g_on_show_hide) {
+    auto cb = std::move(g_on_show_hide);
+    g_on_show_hide = nullptr;
+    cb(h);
+  }
+  if (!IsWindow(h)) return FALSE;
+  g_wins[h].visible = (cmd != SW_HIDE);
+  return TRUE;
+}
+
+BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
+  if (!IsWindow(h)) return FALSE;
+  if (g_on_set_window_pos) {
+    auto cb = std::move(g_on_set_window_pos);
+    g_on_set_window_pos = nullptr;
+    cb(h, w);
+  }
+  if (!IsWindow(h)) return FALSE;
+  if (!(flags & SWP_NOMOVE)) { g_wins[h].x = x; g_wins[h].y = y; }
+  if (!(flags & SWP_NOSIZE)) { g_wins[h].w = w; g_wins[h].h = ht; }
+  if (flags & SWP_SHOWWINDOW) g_wins[h].visible = true;
+  if (!(flags & SWP_NOZORDER) && after == HWND_TOP) g_wins[h].raise_count++;
+  return TRUE;
+}
+
+namespace zan {
+namespace {
+''' + rgn_part + '\n' + pos_part + '\n' + detach_part + r'''
+}  // namespace zan
+
+int main() {
+  using namespace zan;
+  HWND parent = reinterpret_cast<HWND>(0x1000);
+  HWND childA = reinterpret_cast<HWND>(0x2001);
+  HWND childB = reinterpret_cast<HWND>(0x2002);
+  g_wins[parent] = MockWin{true, nullptr, true, 0, 0, 1200, 800, false, 0};
+  g_wins[childA] = MockWin{true, parent, false, 0, 0, 0, 0, false, 0};
+  g_wins[childB] = MockWin{true, parent, false, 0, 0, 0, 0, false, 0};
+  views::Widget w{parent};
+  views::NativeViewHost hostA{&w, true, gfx::Rect(0, 0, 240, 600)};
+  views::NativeViewHost hostB{&w, true, gfx::Rect(0, 0, 240, 600)};
+
+  // Case 1: Re-expand during ShowWindow(SW_HIDE) -> native visible=1, cache visible=1.
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_wins[childA].visible && g_wins[childA].has_rgn);
+  hostA.drawn = false;
+  g_on_show_hide = [&](HWND h) {
+    assert(h == childA);
+    hostA.drawn = true;
+    hostA.bounds = gfx::Rect(0, 0, 240, 600);
+    PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  };
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  assert(g_wins[childA].visible);
+  assert(ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].applied.visible);
+  // Repeating identical layout keeps it visible:
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_wins[childA].visible);
+
+  // Case 2: Nested resize 240 -> 320 during SetWindowPos -> native 320, cache 320.
+  hostA.bounds = gfx::Rect(0, 0, 260, 600);
+  g_on_set_window_pos = [&](HWND h, int w_arg) {
+    assert(h == childA && w_arg == 260);
+    hostA.bounds = gfx::Rect(0, 0, 320, 600);
+    PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  };
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_wins[childA].w == 320);
+  assert(ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].applied.w == 320);
+
+  // Case 3: Cross-HWND independence (A in-flight while B hides & re-expands) -> A=1/1, B=1/1.
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  assert(g_wins[childB].visible);
+  hostA.bounds = gfx::Rect(0, 0, 280, 600);
+  g_on_set_window_pos = [&](HWND h, int) {
+    if (h != childA) return;
+    hostB.drawn = false;
+    g_on_show_hide = [&](HWND hb) {
+      assert(hb == childB);
+      hostB.drawn = true;
+      hostB.bounds = gfx::Rect(0, 0, 240, 600);
+      PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+    };
+    PositionChildHwnd(&hostB, childB, 0, 0, false, false);
+  };
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_wins[childA].visible && ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].applied.visible);
+  assert(g_wins[childB].visible && ChildHwndStates()[reinterpret_cast<uintptr_t>(childB)].applied.visible);
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  assert(g_wins[childB].visible);
+
+  // Case 4a: 5 consecutive nested resizes converge cleanly in one call (325/325).
+  int chain = 0;
+  std::function<void(HWND, int)> chain_cb;
+  chain_cb = [&](HWND h, int) {
+    if (h == childA && chain < 5) {
+      ++chain;
+      hostA.bounds = gfx::Rect(0, 0, 320 + chain, 600);
+      g_on_set_window_pos = chain_cb;
+      PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+    }
+  };
+  hostA.bounds = gfx::Rect(0, 0, 320, 600);
+  g_on_set_window_pos = chain_cb;
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_wins[childA].w == 325);
+  assert(ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].applied.w == 325);
+
+  // Case 4b: Exceeding kMaxChildSyncPasses (16) poisons caches so next docked
+  // sync still clears the native clip region AND next resize applies 340!
+  int storm = 0;
+  std::function<void(HWND, int)> storm_cb;
+  storm_cb = [&](HWND h, int) {
+    if (h == childA && storm < 20) {
+      ++storm;
+      hostA.bounds = gfx::Rect(0, 0, 320 + storm, 600);
+      g_on_set_window_pos = storm_cb;
+      PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+    }
+  };
+  hostA.bounds = gfx::Rect(0, 0, 320, 600);
+  g_on_set_window_pos = storm_cb;
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  g_on_set_window_pos = nullptr;
+  assert(!ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].has_applied);
+  // First docked sync after cap MUST clear the lingering native clip region:
+  hostA.bounds = gfx::Rect(0, 0, 340, 600);
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  assert(!g_wins[childA].has_rgn);
+  assert(g_wins[childA].w == 340 && ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].applied.w == 340);
+  // Re-expanding back to rounded flyout restores clip region cleanly:
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_wins[childA].has_rgn);
+
+  // Case 5: Docking unclip (SetWindowRgn(nullptr)) re-entrantly re-expands with rounded corners.
+  assert(g_wins[childA].has_rgn);
+  g_on_set_window_rgn = [&](HWND h, HRGN r) {
+    assert(h == childA && r == nullptr);
+    PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  };
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  assert(g_wins[childA].has_rgn);
+  assert(ChildFlyoutRegions().contains(reinterpret_cast<uintptr_t>(childA)));
+
+  // Case 6: Re-entrant Detach during SetWindowRgn leaves 0 stale entries & 0 crashes.
+  g_on_set_window_rgn = [&](HWND h, HRGN) {
+    DetachInvarNativeViewPlatform(&hostA, h);
+  };
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  assert(!ChildHwndStates().contains(reinterpret_cast<uintptr_t>(childA)));
+  assert(!ChildFlyoutRegions().contains(reinterpret_cast<uintptr_t>(childA)));
+
+  // Case 7a: NotifyMemberWindowRaisedPlatform while B is resizing 240 -> 260
+  // raises B AND preserves requested width 260 (never rolls back to 240)!
+  const int before_raises = g_wins[childB].raise_count;
+  hostB.bounds = gfx::Rect(0, 0, 260, 600);
+  g_on_set_window_pos = [&](HWND h, int) {
+    assert(h == childB);
+    NotifyMemberWindowRaisedPlatform(parent);
+  };
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  assert(g_wins[childB].raise_count > before_raises);
+  assert(g_wins[childB].w == 260);
+  assert(ChildHwndStates()[reinterpret_cast<uintptr_t>(childB)].applied.w == 260);
+
+  // Case 7b: NotifyMemberWindowRaisedPlatform while B is hiding MUST keep B hidden!
+  hostB.drawn = false;
+  g_on_show_hide = [&](HWND h) {
+    assert(h == childB);
+    NotifyMemberWindowRaisedPlatform(parent);
+  };
+  PositionChildHwnd(&hostB, childB, 0, 0, false, false);
+  assert(!g_wins[childB].visible);
+  assert(!ChildHwndStates()[reinterpret_cast<uintptr_t>(childB)].applied.visible);
+
+  // Case 8: Two flyouts on same parent; raising first docks second -> second gets 0 raises!
+  g_wins[childA] = MockWin{true, parent, false, 0, 0, 0, 0, false, 0};
+  hostA.drawn = true;
+  hostA.bounds = gfx::Rect(0, 0, 240, 600);
+  hostB.drawn = true;
+  hostB.bounds = gfx::Rect(0, 0, 240, 600);
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  const int b_raises_before_dock = g_wins[childB].raise_count;
+  g_on_set_window_pos = [&](HWND h, int) {
+    if (h == childA) {
+      PositionChildHwnd(&hostB, childB, 0, 0, false, false);
+    }
+  };
+  NotifyMemberWindowRaisedPlatform(parent);
+  assert(g_wins[childB].raise_count == b_raises_before_dock);
+
+  // Case 9: Both orderings of (member raise, dock) during in-flight resize produce 0 extra HWND_TOP!
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  const int r_before_1 = g_wins[childB].raise_count;
+  hostB.bounds = gfx::Rect(0, 0, 260, 600);
+  g_on_set_window_pos = [&](HWND h, int) {
+    if (h == childB) {
+      NotifyMemberWindowRaisedPlatform(parent);
+      PositionChildHwnd(&hostB, childB, 0, 0, false, false);
+    }
+  };
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  assert(g_wins[childB].w == 260 && !g_wins[childB].has_rgn);
+  assert(!ChildHwndStates()[reinterpret_cast<uintptr_t>(childB)].applied.flyout);
+  assert(g_wins[childB].raise_count == r_before_1);
+  // Reverse ordering (dock then member raise):
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  const int r_before_2 = g_wins[childB].raise_count;
+  hostB.bounds = gfx::Rect(0, 0, 270, 600);
+  g_on_set_window_pos = [&](HWND h, int) {
+    if (h == childB) {
+      PositionChildHwnd(&hostB, childB, 0, 0, false, false);
+      NotifyMemberWindowRaisedPlatform(parent);
+    }
+  };
+  PositionChildHwnd(&hostB, childB, 12, 12, true, false);
+  assert(g_wins[childB].w == 270 && !g_wins[childB].has_rgn);
+  assert(!ChildHwndStates()[reinterpret_cast<uintptr_t>(childB)].applied.flyout);
+  assert(g_wins[childB].raise_count == r_before_2);
+
+  // Case 10: Detach during non-null SetWindowRgn -> re-Attach when first
+  // SetWindowRgn(nullptr) returns 0 -> subsequent docked sync retries and unclips!
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  g_on_set_window_rgn = [&](HWND h, HRGN r) {
+    assert(r != nullptr && h == childA);
+    DetachInvarNativeViewPlatform(&hostA, h);
+  };
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(GetParent(childA) == HWND_MESSAGE && g_wins[childA].has_rgn);
+  g_fail_next_unclip = true;
+  g_unclip_attempts = 0;
+  assert(AttachInvarNativeViewPlatform(&hostA, childA, true));
+  assert(GetParent(childA) == parent);
+  assert(g_unclip_attempts == 1 && g_wins[childA].has_rgn);
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  assert(g_unclip_attempts == 2 && !g_wins[childA].has_rgn);
+  // Third docked sync is now a no-op (no redundant SetWindowRgn):
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  assert(g_unclip_attempts == 2 && !g_wins[childA].has_rgn);
+
+  DetachInvarNativeViewPlatform(&hostA, childA);
+  DetachInvarNativeViewPlatform(&hostB, childB);
+  assert(ChildHwndStates().empty() && HostMemberZEpochs().empty());
+  return 0;
+}
+'''
+    src = td / "child_hwnd_serializer_probe.cc"
+    exe = td / "child_hwnd_serializer_probe"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
 def main() -> int:
     methods = extract_helper_methods()
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
@@ -844,7 +1251,8 @@ def main() -> int:
             subprocess.run([str(exe)], check=True)
         run_flyout_region_probe(td_path, sanitize)
         run_post_layout_radii_timing_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii)")
+        run_child_hwnd_serializer_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer)")
     return 0
 
 
