@@ -23,6 +23,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 class BrowserWindowInterface;
@@ -166,6 +167,15 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnSharedStoreRead(uint64_t seq,
                          std::string profile_id,
                          base::DictValue state);
+  void RefreshUpdateStatusAsync();
+  void OnUpdateStatusLoaded(uint64_t seq, UpdateStatusInfo info);
+  void OnCheckForUpdatesFinished(uint64_t seq,
+                                 int32_t reply_surface_id,
+                                 uint64_t req_id,
+                                 UpdateStatusInfo info);
+  void OnUpdaterRelaunchLaunched(int32_t reply_surface_id,
+                                 uint64_t req_id,
+                                 bool launched);
   void CancelPendingArchive(int tab_id);
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
@@ -258,11 +268,17 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::flat_map<int, PendingArchive> pending_archives_;
   uint64_t shared_read_seq_ = 0;
   uint64_t show_profile_seq_ = 0;
+  uint64_t update_status_seq_ = 0;
+  bool update_check_in_flight_ = false;
+  bool update_relaunch_in_flight_ = false;
+  int update_check_poll_count_ = 0;
+  UpdateStatusInfo cached_update_status_;
 
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
   base::CallbackListSubscription collapse_subscription_;
   base::OneShotTimer snapshot_coalesce_timer_;
+  base::RepeatingTimer update_status_poll_timer_;
   ZanSnapshotGate snapshot_gate_;
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>
       profile_manager_observation_{this};

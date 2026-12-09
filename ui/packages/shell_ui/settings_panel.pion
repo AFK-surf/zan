@@ -172,7 +172,7 @@ fn sp_ascii_lower(s : String) -> String {
 }
 
 let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover profiles rename delete spaces folders favorites chromium settings privacy search downloads"
-let sp_kw_about : String = "about zan browser chromium m159 version license mit source pion invar gpu"
+let sp_kw_about : String = "about zan browser chromium m159 version license mit source pion invar gpu software update updates check restart delta incremental"
 
 fn sp_kw_shortcuts() -> String {
   let sb = StringBuilder::new()
@@ -478,7 +478,7 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String) -> Unit {
   }
 }
 
-fn sp_build_about(parent : view::View, q : () -> String) -> Unit {
+fn sp_build_about(parent : view::View, q : () -> String, extra_about~ : Option[(view::View, () -> String) -> Unit] = None) -> Unit {
   parent.show(fn() { sp_matches_filter(q(), sp_kw_about) }, at_once=true, fn(hero : view::View) -> Unit {
     let _ = hero
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -493,6 +493,10 @@ fn sp_build_about(parent : view::View, q : () -> String) -> Unit {
       text="Chromium M159 with a native GPU Pion & Invar shell."
     />
   })
+  match extra_about {
+    Some(cb) => cb(parent, q)
+    None => ()
+  }
   sp_group(parent, "", "", fn() { sp_matches_filter(q(), sp_kw_about) }, fn(g : view::View) -> Unit {
     sp_row(g, "layers-filled", "Interface", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "Pion + Invar (Native GPU)" }) }, group=0)
     sp_rule(g)
@@ -686,6 +690,7 @@ pub fn build_settings_panel(
   props : SettingsPanelProps,
   extra_general~ : Option[(view::View, () -> String) -> Unit] = None,
   general_has_match~ : Option[(String) -> Bool] = None,
+  extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
   banner~ : Option[(view::View) -> Unit] = None,
   on_escape~ : Option[() -> Bool] = None,
 ) -> Unit {
@@ -894,7 +899,9 @@ pub fn build_settings_panel(
                   }
                 })
                 tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query) })
-                tab_view(SETTINGS_TAB_ABOUT, fn(v) { sp_build_about(v, filter_query) })
+                tab_view(SETTINGS_TAB_ABOUT, fn(v) {
+                  sp_build_about(v, filter_query, extra_about=extra_about)
+                })
 
                 sc.show(
                   fn() -> Bool {

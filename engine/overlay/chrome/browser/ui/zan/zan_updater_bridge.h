@@ -1,0 +1,37 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_BRIDGE_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_BRIDGE_H_
+
+#include "base/files/file_path.h"
+#include "base/values.h"
+#include "chrome/browser/ui/zan/zan_updater_policy.h"
+
+namespace zan {
+
+// Resolves Zan's User Data root directory (the parent of Profile directories).
+base::FilePath GetZanUserDataDir();
+
+// Resolves the directory containing the running Chromium executable.
+base::FilePath GetZanExecutableDir();
+
+// Blocking helper (call on ThreadPool with MayBlock): reads
+// `<UserData>/updates/status.json` and `<bundle>/zan-version.json`.
+UpdateStatusInfo ReadUpdateStatusBlocking(const base::FilePath& user_data_dir,
+                                          const base::FilePath& exe_dir);
+
+// Blocking helper (call on ThreadPool with MayBlock): runs sibling
+// `zan-updater check --force ...` (if packaged) and reloads `status.json`.
+UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
+                                            const base::FilePath& exe_dir);
+
+// Spawns detached `zan-updater relaunch --wait-pid <pid> ...` to apply any
+// pending update after browser exit and relaunch `ZanLauncher.exe` (Windows)
+// or `Zan.app` (macOS). Returns true if the helper was launched cleanly.
+bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
+                           const base::FilePath& exe_dir);
+
+// Serializes `UpdateStatusInfo` into the snapshot / RPC dict format.
+base::DictValue UpdateStatusToDict(const UpdateStatusInfo& info);
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_BRIDGE_H_

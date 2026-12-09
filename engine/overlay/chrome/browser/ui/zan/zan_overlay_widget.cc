@@ -339,8 +339,9 @@ bool ZanOverlayWidget::ShowFromHost(const std::string& intent,
                          intent == "settings")
                             ? intent
                             : std::string("command"));
-  request.Set("scope", scope == "tabs" ? std::string("tabs")
-                                       : std::string("all"));
+  request.Set("scope", (scope == "tabs" || scope == "about")
+                           ? scope
+                           : std::string("all"));
   if (!initial_query.empty()) {
     request.Set("initialQuery", initial_query);
   }

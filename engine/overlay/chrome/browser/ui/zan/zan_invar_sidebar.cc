@@ -18,6 +18,7 @@
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool.h"
 #include "base/time/time.h"
 #include "base/uuid.h"
 #include "build/build_config.h"
@@ -54,6 +55,7 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
+#include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #if BUILDFLAG(IS_WIN)
@@ -1354,6 +1356,11 @@ bool ZanInvarSidebar::Init() {
   SyncAllOpenTabFavicons();
   PrefetchStoredFavicons();
   SyncExtensionsBridge();
+  RefreshUpdateStatusAsync();
+  update_status_poll_timer_.Start(
+      FROM_HERE, base::Minutes(5),
+      base::BindRepeating(&ZanInvarSidebar::RefreshUpdateStatusAsync,
+                          weak_factory_.GetWeakPtr()));
   PushSnapshot();
   return true;
 }
@@ -2187,6 +2194,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const std::string query_copy = query ? *query : std::string();
     const bool ok = shell_view_ != nullptr;
     if (ok) {
+      if (intent_copy == "settings") {
+        RefreshUpdateStatusAsync();
+      }
       // Post asynchronously out of the C-ABI invoke stack so switching or
       // creating the overlay surface never re-enters Invar inside a callback.
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -2300,6 +2310,56 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const bool ok = extensions_bridge_->SetPinned(*ext_id, *pinned);
     Reply(reply_surface_id, req_id, ok,
           ok ? base::Value(true) : base::Value("extension_pin_failed"));
+  if (method == "getUpdateStatus") {
+    RefreshUpdateStatusAsync();
+    Reply(reply_surface_id, req_id, true,
+          base::Value(UpdateStatusToDict(cached_update_status_)));
+    return;
+  }
+
+  if (method == "checkForUpdates") {
+    if (update_check_in_flight_) {
+      Reply(reply_surface_id, req_id, true,
+            base::Value(UpdateStatusToDict(cached_update_status_)));
+      return;
+    }
+    update_check_in_flight_ = true;
+    cached_update_status_.state = "checking";
+    cached_update_status_.message.clear();
+    const uint64_t seq = ++update_status_seq_;
+    PushSnapshot();
+    const base::FilePath user_data_dir = GetZanUserDataDir();
+    const base::FilePath exe_dir = GetZanExecutableDir();
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE,
+        {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+        base::BindOnce(&RunCheckForUpdatesBlocking, user_data_dir, exe_dir),
+        base::BindOnce(&ZanInvarSidebar::OnCheckForUpdatesFinished,
+                       weak_factory_.GetWeakPtr(), seq, reply_surface_id,
+                       req_id));
+    return;
+  }
+
+  if (method == "restartToUpdate") {
+    if (cached_update_status_.state != "ready") {
+      Reply(reply_surface_id, req_id, false, base::Value("no_update_ready"));
+      return;
+    }
+    if (update_relaunch_in_flight_) {
+      Reply(reply_surface_id, req_id, true, base::Value(true));
+      return;
+    }
+    update_relaunch_in_flight_ = true;
+    const base::FilePath user_data_dir = GetZanUserDataDir();
+    const base::FilePath exe_dir = GetZanExecutableDir();
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE,
+        {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+        base::BindOnce(&LaunchUpdaterRelaunch, user_data_dir, exe_dir),
+        base::BindOnce(&ZanInvarSidebar::OnUpdaterRelaunchLaunched,
+                       weak_factory_.GetWeakPtr(), reply_surface_id, req_id));
     return;
   }
 
@@ -3203,6 +3263,93 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   Reply(reply_surface_id, req_id, false, base::Value("unknown_method"));
 }
 
+void ZanInvarSidebar::RefreshUpdateStatusAsync() {
+  if (update_check_in_flight_) {
+    return;
+  }
+  const uint64_t seq = ++update_status_seq_;
+  const base::FilePath user_data_dir = GetZanUserDataDir();
+  const base::FilePath exe_dir = GetZanExecutableDir();
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
+       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+      base::BindOnce(&ReadUpdateStatusBlocking, user_data_dir, exe_dir),
+      base::BindOnce(&ZanInvarSidebar::OnUpdateStatusLoaded,
+                     weak_factory_.GetWeakPtr(), seq));
+}
+
+void ZanInvarSidebar::OnUpdateStatusLoaded(uint64_t seq,
+                                           UpdateStatusInfo info) {
+  if (seq != update_status_seq_ || update_check_in_flight_) {
+    return;
+  }
+  const bool still_checking = (info.state == "checking");
+  if (!still_checking) {
+    update_check_poll_count_ = 0;
+  }
+  const bool changed =
+      cached_update_status_.state != info.state ||
+      cached_update_status_.current_version != info.current_version ||
+      cached_update_status_.available_version != info.available_version ||
+      cached_update_status_.layer != info.layer ||
+      cached_update_status_.downloaded_bytes != info.downloaded_bytes ||
+      cached_update_status_.full_archive_bytes != info.full_archive_bytes ||
+      cached_update_status_.checked_at != info.checked_at ||
+      cached_update_status_.message != info.message;
+  if (changed) {
+    cached_update_status_ = std::move(info);
+    PushSnapshot();
+  }
+  if (still_checking && update_check_poll_count_ < 40) {
+    ++update_check_poll_count_;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&ZanInvarSidebar::RefreshUpdateStatusAsync,
+                       weak_factory_.GetWeakPtr()),
+        base::Seconds(3));
+  }
+}
+
+void ZanInvarSidebar::OnCheckForUpdatesFinished(uint64_t seq,
+                                                int32_t reply_surface_id,
+                                                uint64_t req_id,
+                                                UpdateStatusInfo info) {
+  update_check_in_flight_ = false;
+  const bool background_still_checking = (info.state == "checking");
+  if (seq == update_status_seq_) {
+    cached_update_status_ = std::move(info);
+    PushSnapshot();
+  }
+  Reply(reply_surface_id, req_id, true,
+        base::Value(UpdateStatusToDict(cached_update_status_)));
+  if (background_still_checking) {
+    update_check_poll_count_ = 1;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&ZanInvarSidebar::RefreshUpdateStatusAsync,
+                       weak_factory_.GetWeakPtr()),
+        base::Seconds(3));
+  } else {
+    update_check_poll_count_ = 0;
+  }
+}
+
+void ZanInvarSidebar::OnUpdaterRelaunchLaunched(int32_t reply_surface_id,
+                                                uint64_t req_id,
+                                                bool launched) {
+  update_relaunch_in_flight_ = false;
+  if (!launched) {
+    Reply(reply_surface_id, req_id, false,
+          base::Value("relaunch_helper_unavailable"));
+    return;
+  }
+  Reply(reply_surface_id, req_id, true, base::Value(true));
+  if (BrowserWindowInterface* target = GetActiveBrowser()) {
+    chrome::ExecuteCommand(target, IDC_EXIT);
+  }
+}
+
 void ZanInvarSidebar::HandleSetDragRects(const ZanInvarRect* rects,
                                          uint32_t count) {
   SkRegion region;
@@ -3331,6 +3478,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     omni.Set("matches", cached_omnibox_matches_.Clone());
     snap.Set("omnibox", std::move(omni));
   }
+  snap.Set("updateStatus", UpdateStatusToDict(cached_update_status_));
 
   base::ListValue profiles_out;
   if (ProfileManager* pm =
@@ -3578,6 +3726,7 @@ void ZanInvarSidebar::DetachSurface() {
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
   snapshot_coalesce_timer_.Stop();
+  update_status_poll_timer_.Stop();
   snapshot_gate_.Reset();
   if (attached_to_host_view_ && host_view_) {
     void* native_view =

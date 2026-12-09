@@ -57,6 +57,7 @@ CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/multiprofile_ux_test.py"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/vts_hover_probe_test.py"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/compact_header_policy_test.py"
 CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/vsync_pump_test.py"
+CXX="$CXX_BIN" python3 "$ROOT/ui/scripts/updater_wire_parity_test.py"
 
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
 (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)

@@ -1,0 +1,349 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_POLICY_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_POLICY_H_
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace zan {
+
+struct UpdateStatusInfo {
+  std::string state = "idle";
+  std::string current_version;
+  std::string available_version;
+  std::string layer;
+  int64_t downloaded_bytes = 0;
+  int64_t full_archive_bytes = 0;
+  std::string checked_at;
+  std::string message;
+};
+
+// On-disk verified Layer B staged target (`updates/pending.json` + staged bundle
+// on macOS, or `<install_root>/current.json` promoted version on Windows).
+struct StagedAppTarget {
+  bool valid = false;
+  std::string version;
+  std::string method;  // "delta" or "full"
+  int64_t downloaded_bytes = 0;
+  int64_t full_archive_bytes = 0;
+};
+
+inline std::string NormalizeUpdateState(std::string_view raw) {
+  if (raw == "ready" || raw == "staged_app" || raw == "staged_shell") {
+    return "ready";
+  }
+  if (raw == "up-to-date" || raw == "up_to_date") {
+    return "up-to-date";
+  }
+  if (raw == "error" || raw == "manifest_expired" ||
+      raw == "permission_required" || raw == "readonly_install") {
+    return "error";
+  }
+  if (raw == "idle" || raw == "checking" || raw == "downloading" ||
+      raw == "unsupported") {
+    return std::string(raw);
+  }
+  return "idle";
+}
+
+inline std::string NormalizeUpdateLayer(std::string_view raw) {
+  if (raw == "delta" || raw == "shell" || raw == "full") {
+    return std::string(raw);
+  }
+  return std::string();
+}
+
+// SemVer 2.0.0 comparison (`major.minor.patch` + dot-separated prerelease
+// identifiers with unbounded digit-string numeric comparison so arbitrary
+// numeric prereleases like `preview.99999999999999 < preview.100000000000000`
+// match Go's `manifest.CompareSemver` without integer overflow).
+inline int CompareSemverSimple(std::string_view a, std::string_view b) {
+  auto is_all_digits = [](std::string_view tok) -> bool {
+    if (tok.empty()) {
+      return false;
+    }
+    for (char ch : tok) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto compare_numeric_tokens = [](std::string_view x,
+                                   std::string_view y) -> int {
+    while (x.size() > 1 && x.front() == '0') {
+      x.remove_prefix(1);
+    }
+    while (y.size() > 1 && y.front() == '0') {
+      y.remove_prefix(1);
+    }
+    if (x.size() != y.size()) {
+      return x.size() < y.size() ? -1 : 1;
+    }
+    if (x == y) {
+      return 0;
+    }
+    return x < y ? -1 : 1;
+  };
+  auto parse = [&](std::string_view s, std::string_view& maj,
+                   std::string_view& min, std::string_view& pat,
+                   std::string_view& pre) -> bool {
+    if (!s.empty() && (s.front() == 'v' || s.front() == 'V')) {
+      s.remove_prefix(1);
+    }
+    if (const size_t plus = s.find('+'); plus != std::string_view::npos) {
+      s = s.substr(0, plus);
+    }
+    const size_t dash = s.find('-');
+    pre = (dash != std::string_view::npos) ? s.substr(dash + 1)
+                                           : std::string_view();
+    std::string_view core =
+        (dash != std::string_view::npos) ? s.substr(0, dash) : s;
+    std::string_view parts[3] = {"0", "0", "0"};
+    int idx = 0;
+    size_t pos = 0;
+    while (pos < core.size() && idx < 3) {
+      const size_t dot = core.find('.', pos);
+      const std::string_view tok = dot == std::string_view::npos
+                                       ? core.substr(pos)
+                                       : core.substr(pos, dot - pos);
+      if (!is_all_digits(tok)) {
+        return false;
+      }
+      if (idx == 0) {
+        parts[0] = tok;
+      } else if (idx == 1) {
+        parts[1] = tok;
+      } else {
+        parts[2] = tok;
+      }
+      ++idx;
+      if (dot == std::string_view::npos) {
+        break;
+      }
+      pos = dot + 1;
+    }
+    if (idx < 2 || (pos < core.size() && core.find('.', pos) != std::string_view::npos && idx == 3)) {
+      return false;
+    }
+    maj = parts[0];
+    min = parts[1];
+    pat = parts[2];
+    return true;
+  };
+  std::string_view a0, a1, a2, apre;
+  std::string_view b0, b1, b2, bpre;
+  if (!parse(a, a0, a1, a2, apre) || !parse(b, b0, b1, b2, bpre)) {
+    return a == b ? 0 : (a < b ? -1 : 1);
+  }
+  if (const int c = compare_numeric_tokens(a0, b0); c != 0) return c;
+  if (const int c = compare_numeric_tokens(a1, b1); c != 0) return c;
+  if (const int c = compare_numeric_tokens(a2, b2); c != 0) return c;
+  if (apre.empty() && bpre.empty()) return 0;
+  if (apre.empty() != bpre.empty()) return apre.empty() ? 1 : -1;
+  size_t apos = 0;
+  size_t bpos = 0;
+  while (apos < apre.size() && bpos < bpre.size()) {
+    const size_t adot = apre.find('.', apos);
+    const size_t bdot = bpre.find('.', bpos);
+    const std::string_view atok = adot == std::string_view::npos
+                                      ? apre.substr(apos)
+                                      : apre.substr(apos, adot - apos);
+    const std::string_view btok = bdot == std::string_view::npos
+                                      ? bpre.substr(bpos)
+                                      : bpre.substr(bpos, bdot - bpos);
+    const bool ais = is_all_digits(atok);
+    const bool bis = is_all_digits(btok);
+    if (ais && bis) {
+      if (const int c = compare_numeric_tokens(atok, btok); c != 0) return c;
+    } else if (ais != bis) {
+      return ais ? -1 : 1;
+    } else if (atok != btok) {
+      return atok < btok ? -1 : 1;
+    }
+    const bool aend = (adot == std::string_view::npos);
+    const bool bend = (bdot == std::string_view::npos);
+    if (aend && bend) return 0;
+    if (aend != bend) return aend ? -1 : 1;
+    apos = adot + 1;
+    bpos = bdot + 1;
+  }
+  return 0;
+}
+
+// Reconciles persisted updater `status.json` with the running packaged native
+// GPU bundle's authoritative `zan-version.json` and on-disk Layer B staged
+// target (`pending.json` + staged bundle on macOS; `current.json` or
+// `staged_app` on Windows):
+//  - Packaged native GPU builds always load their bundled native library and
+//    skip retired WebUI Layer A (`Resources/zan-shell/`), so `bundle_version`
+//    is strictly authoritative for `current_version` and retired `layer=="shell"`
+//    records never surface a false restart or unbooted version claim.
+//  - When a verified Layer B staged target newer than `bundle_version` exists
+//    on disk (e.g., valid `pending.json` on macOS or promoted `current.json` on
+//    Windows), subsequent transient check errors (`manifest_expired`, offline)
+//    NEVER hide the `ready` Restart action (check error text is preserved in
+//    `message` so Settings surfaces both).
+inline UpdateStatusInfo ReconcileUpdateStatus(
+    std::string_view bundle_version,
+    UpdateStatusInfo info,
+    const StagedAppTarget& staged,
+    bool /*is_macos*/ = false) {
+  if (!bundle_version.empty()) {
+    info.current_version = std::string(bundle_version);
+  }
+
+  // Retired WebUI Layer A records cannot be activated by packaged native GPU
+  // builds (no `Resources/zan-shell/`); drop stale shell claims cleanly.
+  if (info.layer == "shell") {
+    info.layer.clear();
+    if (info.state == "ready") {
+      info.state = "up-to-date";
+      info.available_version.clear();
+      info.downloaded_bytes = 0;
+      info.full_archive_bytes = 0;
+      info.message.clear();
+    }
+  }
+
+  const bool staged_newer =
+      staged.valid && !staged.version.empty() &&
+      (bundle_version.empty() ||
+       CompareSemverSimple(staged.version, bundle_version) > 0);
+  if (staged_newer) {
+    const bool had_check_error = (info.state == "error");
+    info.state = "ready";
+    info.available_version = staged.version;
+    if (!staged.method.empty()) {
+      info.layer = NormalizeUpdateLayer(staged.method);
+    }
+    if (staged.downloaded_bytes > 0) {
+      info.downloaded_bytes = staged.downloaded_bytes;
+    }
+    if (staged.full_archive_bytes > 0) {
+      info.full_archive_bytes = staged.full_archive_bytes;
+    }
+    if (!had_check_error) {
+      info.message.clear();
+    }
+    return info;
+  }
+
+  if (info.state == "ready") {
+    const bool already_on_target =
+        !bundle_version.empty() && !info.available_version.empty() &&
+        CompareSemverSimple(bundle_version, info.available_version) >= 0;
+    if (already_on_target || !staged_newer) {
+      info.state = "up-to-date";
+      info.available_version.clear();
+      info.layer.clear();
+      info.downloaded_bytes = 0;
+      info.full_archive_bytes = 0;
+      info.message.clear();
+    }
+  }
+  return info;
+}
+
+inline int ComputeUpdateSavingsPercent(int64_t downloaded_bytes,
+                                       int64_t full_archive_bytes) {
+  if (downloaded_bytes <= 0 || full_archive_bytes <= 0 ||
+      downloaded_bytes >= full_archive_bytes) {
+    return 0;
+  }
+  const int64_t saved = full_archive_bytes - downloaded_bytes;
+  const int pct = static_cast<int>((saved * 100) / full_archive_bytes);
+  return pct > 0 ? pct : 0;
+}
+
+inline std::string_view TrimTrailingSeparators(std::string_view path) {
+  while (path.size() > 1 &&
+         (path.back() == '/' || path.back() == '\\')) {
+    path.remove_suffix(1);
+  }
+  return path;
+}
+
+inline std::string_view PathParent(std::string_view path) {
+  path = TrimTrailingSeparators(path);
+  const size_t sep = path.find_last_of("/\\");
+  if (sep == std::string_view::npos) {
+    return std::string_view();
+  }
+  if (sep == 0) {
+    return path.substr(0, 1);
+  }
+  return path.substr(0, sep);
+}
+
+inline std::string_view PathBasename(std::string_view path) {
+  path = TrimTrailingSeparators(path);
+  const size_t sep = path.find_last_of("/\\");
+  if (sep == std::string_view::npos) {
+    return path;
+  }
+  return path.substr(sep + 1);
+}
+
+inline std::string JoinPath(std::string_view dir,
+                            std::string_view child,
+                            char sep) {
+  if (dir.empty()) {
+    return std::string(child);
+  }
+  std::string out(TrimTrailingSeparators(dir));
+  if (out.empty() || (out.back() != '/' && out.back() != '\\')) {
+    out.push_back(sep);
+  }
+  out.append(child);
+  return out;
+}
+
+struct ResolvedUpdaterPaths {
+  std::string updater_exe;
+  std::string bundle_dir;
+  std::string install_root;
+  std::string version_file;
+  std::string relaunch_target;
+};
+
+inline ResolvedUpdaterPaths ResolveUpdaterPaths(std::string_view exe_dir_raw,
+                                                bool is_macos) {
+  ResolvedUpdaterPaths out;
+  const std::string_view exe_dir = TrimTrailingSeparators(exe_dir_raw);
+  if (exe_dir.empty()) {
+    return out;
+  }
+  if (is_macos) {
+    out.updater_exe = JoinPath(exe_dir, "zan-updater", '/');
+    const std::string_view contents_dir = PathParent(exe_dir);
+    const std::string_view app_bundle = PathParent(contents_dir);
+    if (!app_bundle.empty() && PathBasename(contents_dir) == "Contents") {
+      out.bundle_dir = std::string(app_bundle);
+      out.install_root = std::string(app_bundle);
+      out.version_file = JoinPath(JoinPath(contents_dir, "Resources", '/'),
+                                  "zan-version.json", '/');
+      out.relaunch_target = std::string(app_bundle);
+    }
+    return out;
+  }
+
+  const char sep = (exe_dir.find('\\') != std::string_view::npos) ? '\\' : '/';
+  out.updater_exe = JoinPath(exe_dir, "zan-updater.exe", sep);
+  out.bundle_dir = std::string(exe_dir);
+  out.version_file = JoinPath(exe_dir, "zan-version.json", sep);
+  const std::string_view base = PathBasename(exe_dir);
+  const std::string_view parent = PathParent(exe_dir);
+  if (base.starts_with("app-") && !parent.empty()) {
+    out.install_root = std::string(parent);
+    out.relaunch_target = JoinPath(parent, "ZanLauncher.exe", sep);
+  } else {
+    out.install_root = std::string(exe_dir);
+    out.relaunch_target = JoinPath(exe_dir, "ZanLauncher.exe", sep);
+  }
+  return out;
+}
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_UPDATER_POLICY_H_
