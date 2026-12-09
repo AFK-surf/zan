@@ -125,13 +125,14 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 			if err != nil {
 				return err
 			}
-			if err := ValidateSymlinkTarget(rel, target); err != nil {
+			normTarget := NormalizeReadlinkTarget(target, runtime.GOOS)
+			if err := ValidateSymlinkTarget(rel, normTarget); err != nil {
 				return err
 			}
 			entries = append(entries, Entry{
 				Path:       rel,
 				Type:       TypeSymlink,
-				LinkTarget: filepath.ToSlash(target),
+				LinkTarget: normTarget,
 			})
 		case mode.IsRegular():
 			if err := checkNoHardlink(linfo, rel); err != nil {
@@ -305,10 +306,24 @@ func isWindowsReservedName(seg string) bool {
 	switch strings.ToUpper(strings.TrimRight(base, " ")) {
 	case "CON", "PRN", "AUX", "NUL",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		"COM¹", "COM²", "COM³",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+		"LPT¹", "LPT²", "LPT³":
 		return true
 	}
 	return false
+}
+
+// NormalizeReadlinkTarget converts native Windows backslash separators returned
+// by os.Readlink into canonical '/' before ValidateSymlinkTarget runs, while
+// preserving raw targets on Unix so literal backslashes stay rejected there.
+// Drive letters (C:\...), rooted paths (\...), UNC (\\server\...), and ".."
+// still fail ValidateSymlinkTarget after normalization.
+func NormalizeReadlinkTarget(rawTarget, goos string) string {
+	if goos == "windows" {
+		return strings.ReplaceAll(rawTarget, "\\", "/")
+	}
+	return rawTarget
 }
 
 // ValidateSymlinkTarget ensures symlinks are relative, never contain ".." segments,

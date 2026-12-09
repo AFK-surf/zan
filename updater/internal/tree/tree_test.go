@@ -3,12 +3,20 @@ package tree
 import (
 	"archive/tar"
 	"compress/gzip"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// isWindowsSymlinkPrivilegeErr returns true only when running locally (non-CI)
+// on Windows and os.Symlink failed specifically with ERROR_PRIVILEGE_NOT_HELD (1314).
+func isWindowsSymlinkPrivilegeErr(err error) bool {
+	return runtime.GOOS == "windows" && os.Getenv("CI") == "" && errors.Is(err, syscall.Errno(1314))
+}
 
 func TestScanDir_DeterminismSymlinksAndHardlinks(t *testing.T) {
 	dir := t.TempDir()
@@ -21,11 +29,19 @@ func TestScanDir_DeterminismSymlinksAndHardlinks(t *testing.T) {
 	if err := os.WriteFile(binPath, []byte("mach-o-payload"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	hasSymlinks := true
 	if err := os.Symlink("159.0", filepath.Join(fwDir, "Versions", "Current")); err != nil {
-		t.Fatal(err)
+		if isWindowsSymlinkPrivilegeErr(err) {
+			hasSymlinks = false
+			t.Logf("skipping live os.Symlink assertions on unprivileged local Windows: %v", err)
+		} else {
+			t.Fatal(err)
+		}
 	}
-	if err := os.Symlink("Versions/Current/Chromium", filepath.Join(fwDir, "Chromium")); err != nil {
-		t.Fatal(err)
+	if hasSymlinks {
+		if err := os.Symlink(filepath.FromSlash("Versions/Current/Chromium"), filepath.Join(fwDir, "Chromium")); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	h1, err := HashDir(dir)
@@ -41,12 +57,14 @@ func TestScanDir_DeterminismSymlinksAndHardlinks(t *testing.T) {
 	}
 
 	// Escaping symlink MUST be rejected.
-	badSymDir := t.TempDir()
-	if err := os.Symlink("../outside", filepath.Join(badSymDir, "escape")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := HashDir(badSymDir); err == nil {
-		t.Fatal("expected escaping symlink to fail HashDir")
+	if hasSymlinks {
+		badSymDir := t.TempDir()
+		if err := os.Symlink(filepath.FromSlash("../outside"), filepath.Join(badSymDir, "escape")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := HashDir(badSymDir); err == nil {
+			t.Fatal("expected escaping symlink to fail HashDir")
+		}
 	}
 
 	// Hardlink MUST be rejected on Unix.
@@ -125,17 +143,62 @@ func TestTree_WindowsExecBitParityAndPathSafety(t *testing.T) {
 		t.Fatalf("win32-x64 treeSha256 diverged on exec bit: %s != %s", hA, hB)
 	}
 
-	// darwin-arm64 MUST still distinguish exec bits.
-	hMacA, _ := HashDirForPlatform(dirA, "darwin-arm64")
-	hMacB, _ := HashDirForPlatform(dirB, "darwin-arm64")
-	if hMacA == hMacB {
-		t.Fatalf("darwin-arm64 treeSha256 should distinguish exec bit")
+	// darwin-arm64 MUST still distinguish exec bits on POSIX filesystems.
+	// Windows NTFS does not persist POSIX 0111 executable bits.
+	if runtime.GOOS != "windows" {
+		hMacA, _ := HashDirForPlatform(dirA, "darwin-arm64")
+		hMacB, _ := HashDirForPlatform(dirB, "darwin-arm64")
+		if hMacA == hMacB {
+			t.Fatalf("darwin-arm64 treeSha256 should distinguish exec bit")
+		}
 	}
 
-	// P2: Control chars, colons/ADS, and Windows reserved device names MUST be rejected.
-	for _, bad := range []string{"foo\nbar", "foo\tbar", "file:stream", "C:/win", "sub/CON.txt", "nul", "COM1"} {
+	// P2: Control chars, colons/ADS, and Windows reserved device names (incl. superscript aliases) MUST be rejected.
+	for _, bad := range []string{
+		"foo\nbar", "foo\tbar", "file:stream", "C:/win",
+		"sub/CON.txt", "nul", "COM1", "COM¹", "com².txt", "COM³", "LPT¹", "lpt².log", "LPT³",
+	} {
 		if err := ValidateRelPath(bad); err == nil {
 			t.Errorf("expected ValidateRelPath(%q) to fail", bad)
 		}
+	}
+}
+
+func TestNormalizeReadlinkTarget_WindowsAndUnixSafety(t *testing.T) {
+	// Windows os.Readlink returns native backslashes for safe relative symlinks.
+	got := NormalizeReadlinkTarget(`Versions\Current\Chromium`, "windows")
+	if got != "Versions/Current/Chromium" {
+		t.Fatalf("expected forward slashes, got %q", got)
+	}
+	if err := ValidateSymlinkTarget("Contents/Frameworks/Chromium.framework/Chromium", got); err != nil {
+		t.Fatalf("safe normalized Windows relative symlink rejected: %v", err)
+	}
+
+	// Unsafe Windows symlink targets MUST still be rejected after normalization.
+	for _, bad := range []string{
+		`..\outside`,
+		`sub\..\outside`,
+		`C:\Windows\System32\cmd.exe`,
+		`\Windows\System32`,
+		`\\server\share\file`,
+		`\\?\C:\Windows\foo`,
+		`sub\CON.txt`,
+		`sub\COM¹`,
+		`sub\COM².bin`,
+		`sub\COM³`,
+		`sub\LPT¹`,
+		`sub\LPT²`,
+		`sub\LPT³.dat`,
+	} {
+		norm := NormalizeReadlinkTarget(bad, "windows")
+		if err := ValidateSymlinkTarget("a/link", norm); err == nil {
+			t.Errorf("expected unsafe Windows symlink target %q (norm=%q) to fail", bad, norm)
+		}
+	}
+
+	// On Unix, literal backslashes in symlink targets remain disallowed.
+	unixRaw := NormalizeReadlinkTarget(`Versions\Current\Chromium`, "darwin")
+	if err := ValidateSymlinkTarget("Contents/Frameworks/Chromium.framework/Chromium", unixRaw); err == nil {
+		t.Fatalf("expected literal backslash symlink target on Unix to fail")
 	}
 }

@@ -154,6 +154,28 @@ jobs:
           fi
           echo "STATIC_GLASS_GATE_PASS"
 
+  updater-win:
+    name: Go Updater Tests (Windows)
+    needs: changes
+    if: needs.changes.outputs.updater == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: updater/go.mod
+          cache-dependency-path: updater/go.sum
+
+      - name: Test & Vet Go Updater & Installer (Windows)
+        working-directory: updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -count=1 ./...
+
   win-installer-smoke:
     name: Windows Single-File Pion+Invar SFX E2E Smoke
     needs: changes
