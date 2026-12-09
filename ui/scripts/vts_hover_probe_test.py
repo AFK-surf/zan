@@ -874,9 +874,14 @@ class Rect {
 }  // namespace gfx
 
 using HWND = void*;
+using HWINEVENTHOOK = void*;
+using HMODULE = void*;
 using BOOL = int;
 using UINT = unsigned int;
+using DWORD = unsigned long;
+using LONG = long;
 using UINT_PTR = uintptr_t;
+#define CALLBACK
 constexpr BOOL TRUE = 1;
 constexpr BOOL FALSE = 0;
 constexpr int RGN_AND = 1;
@@ -888,6 +893,14 @@ constexpr UINT SWP_NOMOVE = 0x0002;
 constexpr UINT SWP_NOZORDER = 0x0004;
 constexpr UINT SWP_NOACTIVATE = 0x0010;
 constexpr UINT SWP_SHOWWINDOW = 0x0040;
+constexpr UINT GW_HWNDPREV = 3;
+constexpr DWORD EVENT_OBJECT_SHOW = 0x8002;
+constexpr DWORD EVENT_OBJECT_HIDE = 0x8003;
+constexpr DWORD EVENT_OBJECT_REORDER = 0x8004;
+constexpr DWORD WINEVENT_OUTOFCONTEXT = 0x0000;
+constexpr LONG OBJID_WINDOW = 0;
+constexpr LONG OBJID_CLIENT = -4;
+constexpr LONG CHILDID_SELF = 0;
 static HWND const HWND_TOP = reinterpret_cast<HWND>(0);
 static HWND const HWND_MESSAGE = reinterpret_cast<HWND>(0xDEAD);
 
@@ -904,6 +917,12 @@ struct MockWin {
 };
 
 static std::map<HWND, MockWin> g_wins;
+static std::map<HWND, std::vector<HWND>> g_zorder;
+using WINEVENTPROC = void (*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+static WINEVENTPROC g_hook_proc = nullptr;
+static int g_hook_installs = 0;
+static int g_hook_uninstalls = 0;
+static bool g_dispatch_reorder_on_raise = false;
 static std::function<void(HWND)> g_on_show_hide;
 static std::function<void(HWND, int)> g_on_set_window_pos;
 static std::function<void(HWND, HRGN)> g_on_set_window_rgn;
@@ -931,8 +950,51 @@ HRGN CreateRoundRectRgn(int, int, int, int, int, int) { return new MockRgn(); }
 int CombineRgn(HRGN, HRGN, HRGN, int) { return 1; }
 BOOL DeleteObject(HRGN r) { delete r; return TRUE; }
 BOOL IsWindow(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid ? TRUE : FALSE; }
+BOOL IsWindowVisible(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() && it->second.valid && it->second.visible ? TRUE : FALSE; }
 HWND GetParent(HWND h) { auto it = g_wins.find(h); return it != g_wins.end() ? it->second.parent : nullptr; }
-HWND SetParent(HWND h, HWND p) { auto prev = g_wins[h].parent; g_wins[h].parent = p; return prev; }
+void ZOrderRemove(HWND parent, HWND child) {
+  auto it = g_zorder.find(parent);
+  if (it == g_zorder.end()) return;
+  auto& vec = it->second;
+  vec.erase(std::remove(vec.begin(), vec.end(), child), vec.end());
+}
+void ZOrderMoveTop(HWND parent, HWND child) {
+  if (!parent) return;
+  auto& vec = g_zorder[parent];
+  vec.erase(std::remove(vec.begin(), vec.end(), child), vec.end());
+  vec.insert(vec.begin(), child);
+}
+HWND GetWindow(HWND h, UINT cmd) {
+  if (cmd != GW_HWNDPREV) return nullptr;
+  HWND p = GetParent(h);
+  auto it = g_zorder.find(p);
+  if (it == g_zorder.end()) return nullptr;
+  const auto& vec = it->second;
+  for (size_t i = 0; i < vec.size(); ++i) {
+    if (vec[i] == h) return i > 0 ? vec[i - 1] : nullptr;
+  }
+  return nullptr;
+}
+HWND SetParent(HWND h, HWND p) {
+  auto prev = g_wins[h].parent;
+  if (prev != p) {
+    ZOrderRemove(prev, h);
+    g_wins[h].parent = p;
+    ZOrderMoveTop(p, h);
+  }
+  return prev;
+}
+DWORD GetCurrentProcessId() { return 4242; }
+HWINEVENTHOOK SetWinEventHook(DWORD, DWORD, HMODULE, WINEVENTPROC proc, DWORD, DWORD, DWORD) {
+  g_hook_proc = proc;
+  ++g_hook_installs;
+  return reinterpret_cast<HWINEVENTHOOK>(static_cast<uintptr_t>(g_hook_installs));
+}
+BOOL UnhookWinEvent(HWINEVENTHOOK) {
+  g_hook_proc = nullptr;
+  ++g_hook_uninstalls;
+  return TRUE;
+}
 UINT GetDpiForWindow(HWND) { return 96; }
 void SetLastError(int) {}
 int GetLastError() { return 0; }
@@ -985,11 +1047,19 @@ BOOL SetWindowPos(HWND h, HWND after, int x, int y, int w, int ht, UINT flags) {
   if (!(flags & SWP_NOMOVE)) { g_wins[h].x = x; g_wins[h].y = y; }
   if (!(flags & SWP_NOSIZE)) { g_wins[h].w = w; g_wins[h].h = ht; }
   if (flags & SWP_SHOWWINDOW) g_wins[h].visible = true;
-  if (!(flags & SWP_NOZORDER) && after == HWND_TOP) g_wins[h].raise_count++;
+  if (!(flags & SWP_NOZORDER) && after == HWND_TOP) {
+    g_wins[h].raise_count++;
+    ZOrderMoveTop(GetParent(h), h);
+    if (g_dispatch_reorder_on_raise && g_hook_proc) {
+      g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_REORDER,
+                  GetParent(h), OBJID_WINDOW, CHILDID_SELF, 0, 0);
+    }
+  }
   return TRUE;
 }
 
 namespace zan {
+void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 namespace {
 ''' + rgn_part + '\n' + pos_part + '\n' + detach_part + r'''
 }  // namespace zan
@@ -1205,7 +1275,73 @@ int main() {
   PositionChildHwnd(&hostA, childA, 0, 0, false, false);
   assert(g_unclip_attempts == 2 && !g_wins[childA].has_rgn);
 
+  // Case 11: WinEvent hook lifecycle + late LegacyRenderWidgetHostHWND::SetBounds
+  // reorder recovery + loop-free termination (EVEN when SetWindowPos itself fires
+  // synchronous EVENT_OBJECT_REORDER!).
+  HWND rwh = reinterpret_cast<HWND>(0x3001);
+  g_wins[rwh] = MockWin{true, parent, true, 0, 0, 1200, 800, false, 0};
+  ZOrderMoveTop(parent, childA);
+  ZOrderMoveTop(parent, rwh);
+  assert(g_hook_proc == nullptr);  // docked -> no hook installed
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_hook_proc != nullptr);  // flyout -> hook installed
+  assert(GetWindow(childA, GW_HWNDPREV) == nullptr);  // childA on top of rwh
+  // Simulate late M159 LegacyRenderWidgetHostHWND::SetBounds placing rwh above childA
+  // 500ms after tab switch (with identical snapshot & zero sidebar calls):
+  g_dispatch_reorder_on_raise = true;
+  const int raises_before_late = g_wins[childA].raise_count;
+  ZOrderMoveTop(parent, rwh);
+  assert(GetWindow(childA, GW_HWNDPREV) == rwh);
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_REORDER,
+              parent, OBJID_WINDOW, CHILDID_SELF, 0, 0);
+  // Flyout MUST be back on top AND raise_count incremented by EXACTLY 1 (0 loop!):
+  assert(GetWindow(childA, GW_HWNDPREV) == nullptr);
+  assert(g_wins[childA].raise_count == raises_before_late + 1);
+  // Second identical EVENT_OBJECT_REORDER while already on top -> 0 extra raises:
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_REORDER,
+              parent, OBJID_WINDOW, CHILDID_SELF, 0, 0);
+  assert(g_wins[childA].raise_count == raises_before_late + 1);
+  // Parent EVENT_OBJECT_REORDER with OBJID_CLIENT (Windows child Z-order reorder):
+  ZOrderMoveTop(parent, rwh);
+  assert(GetWindow(childA, GW_HWNDPREV) == rwh);
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_REORDER,
+              parent, OBJID_CLIENT, CHILDID_SELF, 0, 0);
+  assert(GetWindow(childA, GW_HWNDPREV) == nullptr);
+  assert(g_wins[childA].raise_count == raises_before_late + 2);
+  // Second identical OBJID_CLIENT reorder while already on top -> 0 extra raises:
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_REORDER,
+              parent, OBJID_CLIENT, CHILDID_SELF, 0, 0);
+  assert(g_wins[childA].raise_count == raises_before_late + 2);
+  // Simulate late EVENT_OBJECT_SHOW on newly shown sibling renderer above childA:
+  ZOrderMoveTop(parent, rwh);
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_SHOW,
+              rwh, OBJID_WINDOW, CHILDID_SELF, 0, 0);
+  assert(GetWindow(childA, GW_HWNDPREV) == nullptr);
+  assert(g_wins[childA].raise_count == raises_before_late + 3);
+  // EVENT_OBJECT_SHOW with OBJID_CLIENT is ignored (SHOW only accepts OBJID_WINDOW):
+  ZOrderMoveTop(parent, rwh);
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_SHOW,
+              rwh, OBJID_CLIENT, CHILDID_SELF, 0, 0);
+  assert(g_wins[childA].raise_count == raises_before_late + 3);
+  // EVENT_OBJECT_HIDE is ignored (0 extra raises):
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(1), EVENT_OBJECT_HIDE,
+              rwh, OBJID_WINDOW, CHILDID_SELF, 0, 0);
+  assert(g_wins[childA].raise_count == raises_before_late + 3);
+  // Simulate OnTabStripModelChanged immediate RaiseFlyoutAboveSiblingsPlatform:
+  RaiseFlyoutAboveSiblingsPlatform(&hostA);
+  assert(GetWindow(childA, GW_HWNDPREV) == nullptr);
+  assert(g_wins[childA].raise_count == raises_before_late + 4);
+  g_dispatch_reorder_on_raise = false;
+  // Docking tears down the WinEvent hook immediately:
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
+  assert(g_hook_proc == nullptr);
+  // Re-expanding then detaching also tears down the hook cleanly:
+  PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+  assert(g_hook_proc != nullptr);
   DetachInvarNativeViewPlatform(&hostA, childA);
+  assert(g_hook_proc == nullptr);
+  assert(g_hook_installs == g_hook_uninstalls);
+
   DetachInvarNativeViewPlatform(&hostB, childB);
   assert(ChildHwndStates().empty() && HostMemberZEpochs().empty());
   return 0;
