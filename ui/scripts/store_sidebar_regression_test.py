@@ -32,6 +32,7 @@ HARNESS_CODE = (
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -94,6 +95,13 @@ struct DictValue : std::map<string, Value> {
   const string* FindString(const string& s) const {
     auto v = Find(s);
     return v ? v->GetIfString() : nullptr;
+  }
+  std::optional<bool> FindBool(const string& s) const {
+    auto v = Find(s);
+    if (!v || !v->scalar) return std::nullopt;
+    if (v->str == "true") return true;
+    if (v->str == "false") return false;
+    return std::nullopt;
   }
   ListValue* FindList(const string& s) {
     auto v = Find(s);
@@ -244,6 +252,49 @@ struct DeleteRestoreSidebar {
         "                  }\n                }\n                if (self)",
     ).replace("sessions::SessionTabHelper::IdForTab(created_wc).id()", "42")
     + r"""
+  }
+};
+
+struct SidebarRpcDispatchProbe {
+  struct MockExtBridge {
+    int calls = 0;
+    string last_id;
+    bool last_pinned = false;
+    bool SetPinned(const string& id, bool pinned) {
+      ++calls;
+      last_id = id;
+      last_pinned = pinned;
+      return true;
+    }
+  };
+  std::unique_ptr<MockExtBridge> extensions_bridge_;
+  int sync_calls = 0;
+  int refresh_calls = 0;
+  int reply_count = 0;
+  bool last_ok = false;
+  string cached_update_status_ = "ready";
+
+  void SyncExtensionsBridge() {
+    ++sync_calls;
+    extensions_bridge_ = std::make_unique<MockExtBridge>();
+  }
+  void RefreshUpdateStatusAsync() { ++refresh_calls; }
+  D UpdateStatusToDict(const string& s) { return D{{"state", s}}; }
+  void Reply(int, uint64_t, bool ok, base::Value) {
+    ++reply_count;
+    last_ok = ok;
+  }
+
+  void Dispatch(const string& method, const D& params,
+                int reply_surface_id, uint64_t req_id) {
+"""
+    + take(
+        SIDEBAR_SRC,
+        '  if (method == "setExtensionPinned") {',
+        '  if (method == "checkForUpdates") {',
+    )
+    + r"""
+    Reply(reply_surface_id, req_id, false, base::Value("unknown_method"));
   }
 };
 
@@ -426,6 +477,23 @@ int main() {
                  "work",
              "concurrent deleteSpace + restore lands on valid fallback Space");
     }
+  }
+
+  // 8. Production setExtensionPinned / getUpdateStatus RPC dispatch boundaries:
+  //    setExtensionPinned must close and return cleanly before getUpdateStatus.
+  {
+    SidebarRpcDispatchProbe rpc;
+    rpc.Dispatch("setExtensionPinned", D{{"id", "ext-1"}, {"pinned", true}}, 1, 10);
+    Expect(rpc.sync_calls == 1 && rpc.extensions_bridge_ &&
+               rpc.extensions_bridge_->calls == 1 &&
+               rpc.extensions_bridge_->last_id == "ext-1" &&
+               rpc.extensions_bridge_->last_pinned,
+           "setExtensionPinned dispatches to extensions_bridge_->SetPinned");
+    Expect(rpc.refresh_calls == 0 && rpc.reply_count == 1 && rpc.last_ok,
+           "setExtensionPinned returns without falling into getUpdateStatus");
+    rpc.Dispatch("getUpdateStatus", D{}, 1, 11);
+    Expect(rpc.refresh_calls == 1 && rpc.reply_count == 2 && rpc.last_ok,
+           "getUpdateStatus dispatches independently at top level");
   }
 
   std::cout << "STORE_SIDEBAR_REGRESSION_OK (" << g_assertions
