@@ -63,6 +63,7 @@ pub fn shell_palette_field_row(
   edited? : (String) -> Unit,
   setup~ : (view::View) -> Unit = fn(_v) { () },
   leading_host~ : () -> String = fn() { "" },
+  scope_by~ : () -> String = fn() { "" },
 ) -> Unit {
   let _ = parent.box(fn(in_row : view::View) -> Unit {
     let _ = in_row
@@ -76,12 +77,12 @@ pub fn shell_palette_field_row(
     setup(in_row)
     let has_site = fn() -> Bool {
       let h = leading_host()
-      h != "" && shell_site_icon(h).is_some()
+      h != "" && shell_site_icon_scoped(scope_by(), h).is_some()
     }
     let _ = in_row.box(fn(lead : view::View) -> Unit {
       let _ = lead.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).rigid().center()
       lead.show(has_site, at_once=true, fn(s : view::View) -> Unit {
-        let _ = shell_favicon_tile(s, leading_host, size=SP_20)
+        let _ = shell_favicon_tile(s, leading_host, size=SP_20, scope_by=scope_by)
       })
       lead.show(fn() { !has_site() }, at_once=true, fn(g : view::View) -> Unit {
         let _ = shell_icon(g, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface().ink_secondary })

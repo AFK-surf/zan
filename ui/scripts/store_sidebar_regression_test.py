@@ -161,6 +161,11 @@ struct ZanInvarSidebar {
   string cached_archived_tabs_;
   string cached_tab_meta_by_url_;
   string restoring_archive_ids_;
+  struct Tracker {
+    int cancels = 0;
+    void TryCancelAll() { ++cancels; }
+  } favicon_task_tracker_;
+  string requested_favicon_hosts_;
   base::flat_map<string, base::flat_map<int, std::pair<string, string>>>
       tab_placements_by_profile_;
 
@@ -168,6 +173,7 @@ struct ZanInvarSidebar {
   void RebindActiveTabStripObserver() {}
   void ReconcileActiveSpaceId() {}
   void RefreshSharedStoreState() {}
+  void SyncAllOpenTabFavicons() {}
   void PushSnapshot() {}
   void OnActiveProfileChanged(BrowserWindowInterface*, Profile*);
 };

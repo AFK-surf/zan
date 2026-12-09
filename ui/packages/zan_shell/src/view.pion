@@ -314,6 +314,7 @@ pub fn zan_store_to_shell_model(
     tabs: tabs_fn,
     spaces: spaces_fn,
     active_space_id: eff_space_fn,
+    favicon_scope: fn() { store.favicon_scope.get() },
     window_inset_override: None,
   }
 }

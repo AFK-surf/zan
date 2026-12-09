@@ -192,17 +192,28 @@ int main(int argc, const char **argv) {
     zan_invar_push_snapshot_fn push = dlsym(lib, "zan_invar_push_snapshot");
     zan_invar_detach_fn detach = dlsym(lib, "zan_invar_detach");
     zan_invar_capabilities_fn caps_fn = dlsym(lib, "zan_invar_capabilities");
-    if (!init || !attach || !nv || !push || !detach || !caps_fn ||
+    zan_invar_put_site_icon_fn put_icon = dlsym(lib, "zan_invar_put_site_icon");
+    if (!init || !attach || !nv || !push || !detach || !caps_fn || !put_icon ||
         init(ZAN_INVAR_ABI_VERSION) != 1) {
       fprintf(stderr, "FAIL: ABI symbol lookup or init failed\n");
       return 3;
     }
-    const uint32_t expected_caps = ZAN_INVAR_CAP_OVERLAY_DELTA;
+    const uint32_t expected_caps =
+        ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_SITE_ICON;
     if ((caps_fn() & expected_caps) != expected_caps) {
       fprintf(stderr, "FAIL: zan_invar_capabilities()=0x%x missing expected 0x%x\n",
               caps_fn(), expected_caps);
       return 3;
     }
+    static const uint8_t kMinPng[67] = {
+      0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+      0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1F,0x15,0xC4,
+      0x89,0x00,0x00,0x00,0x0A,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0x00,0x01,0x00,0x00,
+      0x05,0x00,0x01,0x0D,0x0A,0x2D,0xB4,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,0x44,0xAE,
+      0x42,0x60,0x82
+    };
+    put_icon("https://www.bilibili.com/", 25, "", 0, kMinPng, sizeof(kMinPng));
+    put_icon("", 0, "", 0, kMinPng, sizeof(kMinPng));  // empty key ignored safely
 
     ZanInvarHostVtable vt = {sizeof(vt), 0, on_invoke, on_drag_rects, NULL};
     NSWindow *winA = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 60, 240, 800)

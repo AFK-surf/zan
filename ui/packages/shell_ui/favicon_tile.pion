@@ -28,8 +28,13 @@ fn fav_image_key(hash : String) -> String {
   "fvicon:" + hash
 }
 
-// site key -> hash, hash -> PNG (kept here as well: a host may drop its pictures, see `fav_register`)
+// bounded site cache: scoped key -> hash, hash -> PNG + refcount, FIFO insertion order
+let FAV_MAX_ENTRIES : Int = 512
+let FAV_SCOPE_SEP : String = "\u{1f}"
+
 let fav_by_site : Map[String, String] = Map::new()
+let fav_order : Array[String] = []
+let fav_hash_refs : Map[String, Int] = Map::new()
 
 // sites the host said have no icon (`SHELL_SITE_ICON_MISS`)
 let fav_missed : Map[String, Bool] = Map::new()
@@ -67,46 +72,150 @@ let fav_rev : signals::Ref[signals::Signal[Int]] = ui::ref_new(signals::signal(0
 
 let fav_hook : signals::Ref[Int] = ui::ref_new(-1)
 
-///| Keeps a site's icon (`key`: `proto::favicon_host_key` of its host, `png` hashed `hash`). Rows that name the
-///| site draw it from their next paint. The same icon again is a no-op; an empty PNG forgets the site's icon.
-pub fn shell_site_icon_put(key : String, hash : String, png : Bytes) -> Unit {
-  let k = proto::favicon_host_key(key)
-  if k == "" {
-    return
+fn fav_scoped_key(ns : String, host_key : String) -> String {
+  if ns == "" { host_key } else { ns + FAV_SCOPE_SEP + host_key }
+}
+
+fn fav_release_hash(h : String) -> Unit {
+  match fav_hash_refs.get(h) {
+    Some(n) => {
+      if n <= 1 {
+        fav_hash_refs.remove(h)
+        fav_png.remove(h)
+        ui::forget_image(fav_image_key(h))
+      } else {
+        fav_hash_refs[h] = n - 1
+      }
+    }
+    None => ()
   }
-  if png.length() == 0 {
-    let miss = hash == SHELL_SITE_ICON_MISS
-    // (a miss for a site whose icon is here (a day-later retry that failed, a network blip): the icon kept; only an
-    // explicit forget, an empty PNG under any other hash, lets it go)
-    if miss && fav_by_site.contains(k) {
+}
+
+fn fav_retain_hash(h : String, png : Bytes) -> Unit {
+  let prev = match fav_hash_refs.get(h) {
+    Some(n) => n
+    None => 0
+  }
+  fav_hash_refs[h] = prev + 1
+  if !fav_png.contains(h) {
+    fav_png[h] = png
+    ui::add_image(fav_image_key(h), png)
+  }
+}
+
+fn fav_remove_order_key(k : String) -> Unit {
+  let mut i = 0
+  while i < fav_order.length() {
+    if fav_order[i] == k {
+      let _ = fav_order.remove(i)
       return
     }
-    let changed = fav_by_site.contains(k) || (miss && !fav_missed.contains(k))
-    if fav_by_site.contains(k) {
+    i = i + 1
+  }
+}
+
+fn fav_evict_key(k : String) -> Bool {
+  match fav_by_site.get(k) {
+    Some(old_h) => {
       fav_by_site.remove(k)
+      fav_remove_order_key(k)
+      fav_release_hash(old_h)
+      true
     }
+    None => false
+  }
+}
+
+fn fav_put_internal(sk : String, hash : String, png : Bytes) -> Unit {
+  if png.length() == 0 {
+    let miss = hash == SHELL_SITE_ICON_MISS
+    if miss && fav_by_site.contains(sk) {
+      return
+    }
+    let removed = fav_evict_key(sk)
+    let changed = removed || (miss && !fav_missed.contains(sk))
     if miss {
-      fav_missed[k] = true
+      fav_missed[sk] = true
     }
     if changed {
       fav_bump()
     }
     return
   }
-  if fav_missed.contains(k) {
-    fav_missed.remove(k)
+  if fav_missed.contains(sk) {
+    fav_missed.remove(sk)
   }
   let h = if hash == "" { proto::favicon_hash(png) } else { hash }
-  match fav_by_site.get(k) {
-    Some(old) if old == h && fav_png.contains(h) => return
-    _ => ()
+  match fav_by_site.get(sk) {
+    Some(old_h) if old_h == h && fav_png.contains(h) => return
+    Some(old_h) => {
+      fav_retain_hash(h, png)
+      fav_by_site[sk] = h
+      fav_release_hash(old_h)
+      fav_bump()
+      return
+    }
+    None => ()
   }
-  if !fav_png.contains(h) {
-    fav_png[h] = png
-    ui::add_image(fav_image_key(h), png)
+  while fav_order.length() >= FAV_MAX_ENTRIES {
+    let oldest = fav_order[0]
+    let _ = fav_evict_key(oldest)
   }
-  fav_by_site[k] = h
+  fav_retain_hash(h, png)
+  fav_by_site[sk] = h
+  fav_order.push(sk)
   fav_bump()
+}
+
+///| Keeps a site's icon (`key`: host or URL normalized once via `proto::favicon_host_key`).
+pub fn shell_site_icon_put(key : String, hash : String, png : Bytes) -> Unit {
+  let k = proto::favicon_host_key(key)
+  if k == "" {
+    return
+  }
+  fav_put_internal(k, hash, png)
+}
+
+///| Keeps a site's icon under an isolated profile/OTR `ns` using an already-normalized `host_key`
+///| (never strips `www.` a second time).
+pub fn shell_site_icon_put_scoped(ns : String, host_key : String, hash : String, png : Bytes) -> Unit {
+  if host_key == "" {
+    return
+  }
+  fav_put_internal(fav_scoped_key(ns, host_key), hash, png)
+}
+
+///| Forgets every icon belonging to `ns` (e.g. when an OTR window closes) and releases unreferenced PNGs.
+pub fn shell_site_icons_clear_scope(ns : String) -> Unit {
+  if ns == "" {
+    return
+  }
+  let prefix = ns + FAV_SCOPE_SEP
+  let to_remove : Array[String] = []
+  for k in fav_by_site.keys() {
+    if k.starts_with(prefix) {
+      to_remove.push(k)
+    }
+  }
+  let missed_remove : Array[String] = []
+  for k in fav_missed.keys() {
+    if k.starts_with(prefix) {
+      missed_remove.push(k)
+    }
+  }
+  let mut changed = false
+  for k in to_remove {
+    if fav_evict_key(k) {
+      changed = true
+    }
+  }
+  for k in missed_remove {
+    fav_missed.remove(k)
+    changed = true
+  }
+  if changed {
+    fav_bump()
+  }
 }
 
 ///| Whether `host` names a web site (an http(s) URL's or a bare host with a dot), whose icon a host may have.
@@ -118,12 +227,14 @@ pub fn shell_site_host_is_web(host : String) -> Bool {
   h != "" && !h.contains(":") && h.contains(".")
 }
 
-///| Forgets every icon (a profile switch; tests).
+///| Forgets every icon (tests).
 pub fn shell_site_icons_clear() -> Unit {
   for h in fav_png.keys() {
     ui::forget_image(fav_image_key(h))
   }
   fav_by_site.clear()
+  fav_order.clear()
+  fav_hash_refs.clear()
   fav_missed.clear()
   fav_png.clear()
   fav_batch_from.v = -1.0
@@ -134,25 +245,38 @@ fn fav_bump() -> Unit {
   fav_rev.v.set(fav_rev.v.untracked() + 1)
 }
 
-///| The image key of a site's icon, if the shell has one (tracked: a row reading it is drawn again when icons
-///| come). `host` may be a host or a URL.
-pub fn shell_site_icon(host : String) -> Option[String] {
+///| The image key of a site's icon within `ns`, if the shell has one (tracked).
+pub fn shell_site_icon_scoped(ns : String, host : String) -> Option[String] {
   let _ = fav_rev.v.get()
   let k = proto::favicon_host_key(host)
   if k == "" {
     return None
   }
-  match fav_by_site.get(k) {
+  match fav_by_site.get(fav_scoped_key(ns, k)) {
     Some(h) => Some(fav_image_key(h))
     None => None
   }
 }
 
-///| Whether the shell knows the site's answer: its icon, or the host's word that it has none (tracked).
-pub fn shell_site_icon_known(host : String) -> Bool {
+///| The image key of a site's icon in the default unscoped cache (tracked).
+pub fn shell_site_icon(host : String) -> Option[String] {
+  shell_site_icon_scoped("", host)
+}
+
+///| Whether the shell knows the site's answer within `ns`: its icon or an explicit miss (tracked).
+pub fn shell_site_icon_known_scoped(ns : String, host : String) -> Bool {
   let _ = fav_rev.v.get()
   let k = proto::favicon_host_key(host)
-  k == "" || fav_by_site.contains(k) || fav_missed.contains(k)
+  if k == "" {
+    return true
+  }
+  let sk = fav_scoped_key(ns, k)
+  fav_by_site.contains(sk) || fav_missed.contains(sk)
+}
+
+///| Whether the shell knows the site's answer in the default unscoped cache (tracked).
+pub fn shell_site_icon_known(host : String) -> Bool {
+  shell_site_icon_known_scoped("", host)
 }
 
 ///| Registers the icons again before a frame that finds them gone (a host or the offscreen renderer resets its
@@ -200,17 +324,23 @@ pub fn shell_favicon_tile(
   letter_size? : Double,
   awaits_icon~ : () -> Bool = fn() { false },
   awaits_cached~ : Bool = false,
+  scope_by~ : () -> String = fn() { "" },
 ) -> view::View {
   fav_register()
-  let icon = fn() -> Option[String] { shell_site_icon(host_by()) }
+  let icon = fn() -> Option[String] { shell_site_icon_scoped(scope_by(), host_by()) }
   let has_icon = fn() -> Bool { icon().is_some() }
+  let display_host = fn() -> String {
+    let raw = host_by()
+    let k = proto::favicon_host_key(raw)
+    if k != "" { k } else { raw }
+  }
   let letter = match letter_by {
     Some(f) => f
-    None => fn() { shell_site_monogram(host_by()) }
+    None => fn() { shell_site_monogram(display_host()) }
   }
   let ground = match ground_by {
     Some(f) => f
-    None => fn() { shell_site_letter_ground(host_by()) }
+    None => fn() { shell_site_letter_ground(display_host()) }
   }
   let edge = shell_favicon_edge(size)
   let letter_pt = match letter_size {
@@ -241,12 +371,12 @@ pub fn shell_favicon_tile(
       waited.set(false)
       wait_off.v = tile.at_moment(tile.cause_at() + wait_ms, later=true, fn() { waited.set(true) })
     }
-    if fav_host_answers.v && signals::untracked(awaits) && !signals::untracked(fn() { shell_site_icon_known(host_by()) }) {
+    if fav_host_answers.v && signals::untracked(awaits) && !signals::untracked(fn() { shell_site_icon_known_scoped(scope_by(), host_by()) }) {
       wait()
     }
     tile.reacts(host_by, fn(_h : String) -> Unit { wait() }, at_start=false)
     let pending = fn() -> Bool {
-      fav_host_answers.v && awaits() && !has_icon() && !waited.get() && !shell_site_icon_known(host_by())
+      fav_host_answers.v && awaits() && !has_icon() && !waited.get() && !shell_site_icon_known_scoped(scope_by(), host_by())
     }
     let _ = tile
     .width(view::Live::Is(Some(size)))

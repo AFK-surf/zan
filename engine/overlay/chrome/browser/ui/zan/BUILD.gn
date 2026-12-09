@@ -57,6 +57,7 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_favicon_policy.h",
     "zan_invar_abi.h",
     "zan_invar_loader.cc",
     "zan_invar_loader.h",
@@ -96,6 +97,7 @@ source_set("zan") {
     "//chrome/browser/autocomplete",
     "//chrome/browser/bookmarks",
     "//chrome/browser/content_settings:content_settings_factory",
+    "//chrome/browser/favicon",
     "//chrome/browser/history",
     "//chrome/browser/media/webrtc",
     "//chrome/browser/picture_in_picture",
@@ -129,6 +131,7 @@ source_set("zan") {
     "//components/content_settings/core/browser",
     "//components/content_settings/core/common",
     "//components/download/public/common:public",
+    "//components/favicon_base",
     "//components/history/core/browser",
     "//components/input",
     "//components/keyed_service/core",

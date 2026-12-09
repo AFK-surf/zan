@@ -2199,3 +2199,162 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
   debug_assert(st_calls.contains("overlayClose:{}"), "1st Escape closes Settings when filtered section cleared confirmation")
   tst.dispose()
 }
+
+test "site icon put populates shell_site_icon with cross-language FNV-1a parity, profile/OTR isolation, 512 eviction, and tab search layout" {
+  // Cross-language hash parity with C++ ComputeFaviconHash64Hex:
+  let png_sig = Bytes::new(8)
+  png_sig[0] = (0x89).to_byte()
+  png_sig[1] = (0x50).to_byte()
+  png_sig[2] = (0x4E).to_byte()
+  png_sig[3] = (0x47).to_byte()
+  png_sig[4] = (0x0D).to_byte()
+  png_sig[5] = (0x0A).to_byte()
+  png_sig[6] = (0x1A).to_byte()
+  png_sig[7] = (0x0A).to_byte()
+  let h = proto::favicon_hash(png_sig)
+  debug_assert(h == "5a727b3689d1f7ac", "FNV-1a 64 hash must match C++ ComputeFaviconHash64Hex: got " + h)
+  debug_assert(proto::favicon_host_key("https://www.bilibili.com/video/BV1xx/") == "bilibili.com", "host key strips www")
+  // Non-HTTP(S) schemes match C++ NormalizeFaviconHostKey (empty string):
+  debug_assert(proto::favicon_host_key("chrome://settings/") == "", "chrome:// must return empty host key")
+  debug_assert(proto::favicon_host_key("about:blank") == "", "about:blank must return empty host key")
+  debug_assert(proto::favicon_host_key("file:///tmp/index.html") == "", "file:// must return empty host key")
+  // Single normalization preserves www.www.example.com -> www.example.com without collapsing to example.com:
+  let double_www = proto::favicon_host_key("https://www.www.example.com/")
+  debug_assert(double_www == "www.example.com", "double www strips at most once")
+
+  shell_ui::shell_site_icons_clear()
+  // Scoped put stores already-normalized key without re-stripping www:
+  shell_ui::shell_site_icon_put_scoped("p:p1", double_www, h, png_sig)
+  debug_assert(
+    shell_ui::shell_site_icon_scoped("p:p1", "https://www.www.example.com/") == Some("fvicon:5a727b3689d1f7ac"),
+    "scoped put must hit original www.www.example.com URL",
+  )
+  debug_assert(
+    shell_ui::shell_site_icon_scoped("p:p1", "https://example.com/") is None,
+    "scoped put for www.www.example.com must NOT leak into bare example.com",
+  )
+
+  // Profile / OTR isolation (even when normal + OTR windows are simultaneously open):
+  let png_b = Bytes::new(8)
+  png_b[0] = (0x89).to_byte()
+  png_b[1] = (0x50).to_byte()
+  png_b[2] = (0x4E).to_byte()
+  png_b[3] = (0x47).to_byte()
+  png_b[4] = (0x01).to_byte()
+  png_b[5] = (0x02).to_byte()
+  png_b[6] = (0x03).to_byte()
+  png_b[7] = (0x04).to_byte()
+  let h_b = proto::favicon_hash(png_b)
+  shell_ui::shell_site_icon_put_scoped("otr:win-9", "bilibili.com", h, png_sig)
+  debug_assert(shell_ui::shell_site_icon_scoped("otr:win-9", "https://www.bilibili.com/") == Some("fvicon:" + h), "OTR sees its own icon")
+  debug_assert(shell_ui::shell_site_icon_scoped("p:p1", "https://www.bilibili.com/") is None, "Normal Profile p1 MUST NOT see OTR icon")
+  debug_assert(shell_ui::shell_site_icon_scoped("p:p2", "https://www.bilibili.com/") is None, "Normal Profile p2 MUST NOT see OTR icon")
+  shell_ui::shell_site_icon_put_scoped("p:p1", "bilibili.com", h_b, png_b)
+  debug_assert(shell_ui::shell_site_icon_scoped("p:p1", "https://www.bilibili.com/") == Some("fvicon:" + h_b), "Profile p1 gets its own distinct icon")
+  debug_assert(shell_ui::shell_site_icon_scoped("p:p2", "https://www.bilibili.com/") is None, "Profile p2 MUST NOT see Profile p1 icon")
+
+  // Overwriting a host's PNG evicts the old PNG from Invar's image registry when unreferenced:
+  shell_ui::shell_site_icons_clear_scope("otr:win-9")
+  debug_assert(shell_ui::shell_site_icon_scoped("otr:win-9", "https://www.bilibili.com/") is None, "clear_scope wipes OTR entries")
+  debug_assert(shell_ui::shell_site_icon_scoped("p:p1", "https://www.bilibili.com/") == Some("fvicon:" + h_b), "clear_scope preserves other profiles")
+  // Replace p:p1 bilibili.com with a brand new PNG -> old h_b PNG must be forgotten from ui image registry:
+  let png_c = Bytes::new(8)
+  png_c[0] = (0x89).to_byte()
+  png_c[7] = (0x99).to_byte()
+  let h_c = proto::favicon_hash(png_c)
+  shell_ui::shell_site_icon_put_scoped("p:p1", "bilibili.com", h_c, png_c)
+  debug_assert(ui::image_bytes_for("fvicon:" + h_b) is None, "replaced unreferenced PNG must be evicted from Invar image registry")
+  debug_assert(ui::image_bytes_for("fvicon:" + h_c).is_some(), "new PNG must exist in Invar image registry")
+
+  // 512-entry cap in Pion evicts the 1st host and forgets its PNG when 513 hosts are inserted:
+  shell_ui::shell_site_icons_clear()
+  let mut idx = 0
+  let mut first_hash = ""
+  while idx < 513 {
+    let payload = "icon-\{idx}".to_bytes()
+    let ph = proto::favicon_hash(payload)
+    if idx == 0 {
+      first_hash = ph
+    }
+    shell_ui::shell_site_icon_put_scoped("p:p1", "site-\{idx}.example", ph, payload)
+    idx += 1
+  }
+  debug_assert(shell_ui::shell_site_icon_scoped("p:p1", "https://site-0.example/") is None, "513th insert must evict 1st host")
+  debug_assert(ui::image_bytes_for("fvicon:" + first_hash) is None, "evicted 1st host PNG must be forgotten from Invar registry")
+  debug_assert(shell_ui::shell_site_icon_scoped("p:p1", "https://site-512.example/").is_some(), "513th host must remain cached")
+  shell_ui::shell_site_icons_clear()
+
+  // Helper to build valid 1x1 RGB PNG bytes so Invar's image pipeline actually draws them.
+  let make_valid_png = fn(raw : Array[Int]) -> Bytes {
+    let b = Bytes::new(raw.length())
+    let mut i = 0
+    while i < raw.length() {
+      b[i] = raw[i].to_byte()
+      i += 1
+    }
+    b
+  }
+  let png_red = make_valid_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 35, 39, 7, 0, 2, 242, 1, 25, 115, 68, 11, 203, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+  let png_blue = make_valid_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 144, 11, 184, 3, 0, 1, 218, 1, 75, 67, 97, 158, 62, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+  let h_red = proto::favicon_hash(png_red)
+  let h_blue = proto::favicon_hash(png_blue)
+
+  // Live rendered Tab Search AND Sidebar draw lists isolate OTR icons from Normal Profile p2
+  // and render www.www.example.com's exact PNG (h_red) rather than bare example.com (h_blue):
+  shell_ui::shell_site_icon_put_scoped("otr:win-9", "bilibili.com", h_blue, png_blue)
+  shell_ui::shell_site_icon_put_scoped("p:p2", "www.example.com", h_red, png_red)
+  shell_ui::shell_site_icon_put_scoped("p:p2", "example.com", h_blue, png_blue)
+  let calls : Array[String] = []
+  let store = SidebarStore::new(1, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=420.0, h=700.0, theme=lg::ui_theme, corners_held=false)
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"p2\",\"faviconScope\":\"p:p2\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"p2\"}],\"tabs\":[{\"id\":1,\"title\":\"Double WWW\",\"url\":\"https://www.www.example.com/page\",\"active\":true,\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Bilibili\",\"url\":\"https://www.bilibili.com/\",\"active\":false,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Button, label="Switch to Double WWW") is Some(_), "Tab Search renders active tab row")
+  debug_assert(t.query(view::Role::Button, label="Switch to Bilibili") is Some(_), "Tab Search renders second tab row")
+  let ts_dl = t.drawlist()
+  debug_assert(ts_dl.contains("fvicon:" + h_red), "Tab Search draw list must render www.www.example.com PNG")
+  debug_assert(!ts_dl.contains("fvicon:" + h_blue), "Tab Search draw list must NOT render bare example.com or OTR PNG")
+  t.dispose()
+
+  // Same check on the embedded Sidebar view (ensures build_tab_row does not double-strip www.):
+  let sb_store = SidebarStore::new(2, fn(_m : String, _p : String) { () }, fn(_x, _y, _w, _h) { () })
+  let sb_t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+  sb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"p2\",\"faviconScope\":\"p:p2\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"p2\"}],\"tabs\":[{\"id\":1,\"title\":\"Double WWW\",\"url\":\"https://www.www.example.com/page\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  sb_t.draw()
+  sb_t.run_for(200.0)
+  let sb_dl = sb_t.drawlist()
+  debug_assert(sb_dl.contains("fvicon:" + h_red), "Sidebar draw list must render www.www.example.com PNG")
+  debug_assert(!sb_dl.contains("fvicon:" + h_blue), "Sidebar draw list must NOT fall back to bare example.com PNG")
+  sb_t.dispose()
+
+  // Cold cache (no icon): fallback monogram MUST come from hostname ("P"), never protocol ("H"):
+  shell_ui::shell_site_icons_clear()
+  let cold_store = SidebarStore::new(3, fn(_m : String, _p : String) { () }, fn(_x, _y, _w, _h) { () })
+  let cold_t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, cold_store) }, w=420.0, h=700.0, theme=lg::ui_theme, corners_held=false)
+  cold_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"p2\",\"faviconScope\":\"p:p2\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"p2\"}],\"tabs\":[{\"id\":1,\"title\":\"Site One\",\"url\":\"https://portal.example/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  cold_t.draw()
+  cold_t.run_for(200.0)
+  let cold_words = cold_t.drawn_words_found()
+  let mut saw_p = false
+  let mut saw_h = false
+  for w in cold_words {
+    let (_, _, _, txt, _) = w
+    if txt == "P" {
+      saw_p = true
+    }
+    if txt == "H" {
+      saw_h = true
+    }
+  }
+  debug_assert(saw_p, "Cold-cache Tab Search must draw hostname monogram 'P' for https://portal.example/")
+  debug_assert(!saw_h, "Cold-cache Tab Search must NOT draw protocol initial 'H' for https://portal.example/")
+  cold_t.dispose()
+  shell_ui::shell_site_icons_clear()
+}

@@ -14,6 +14,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
+#include "base/task/cancelable_task_tracker.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "build/build_config.h"
@@ -31,6 +32,10 @@ class TabStripModel;
 
 namespace tabs {
 class VerticalTabStripStateController;
+}
+
+namespace favicon_base {
+struct FaviconImageResult;
 }
 
 namespace views {
@@ -173,6 +178,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
              const base::Value& value);
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
+  std::string GetFaviconScopeKey() const;
+  void SyncAllOpenTabFavicons();
+  void PrefetchStoredFavicons();
+  void OnStoredFaviconFetched(std::string scope,
+                              std::string host_key,
+                              const favicon_base::FaviconImageResult& result);
   void DetachSurface();
 
   raw_ptr<ZanShellView> shell_view_;
@@ -226,6 +237,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::flat_map<std::string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
   std::set<std::string> restoring_archive_ids_;
+  std::set<std::string> requested_favicon_hosts_;
+  base::CancelableTaskTracker favicon_task_tracker_;
   base::flat_map<int, PendingArchive> pending_archives_;
   uint64_t shared_read_seq_ = 0;
   uint64_t show_profile_seq_ = 0;

@@ -295,8 +295,9 @@ pub fn shell_site_tile(
   host_by : () -> String,
   size~ : Double = SP_16,
   awaits_cached~ : Bool = false,
+  scope_by~ : () -> String = fn() { "" },
 ) -> view::View {
-  shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached)
+  shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached, scope_by=scope_by)
 }
 
 ///| A flat icon button on the frame (sidebar top row, compact toolbar): no capsule at rest, a soft wash on hover,
