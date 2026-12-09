@@ -46,6 +46,110 @@ inline bool ShouldShowSidebarShell(int region_width_dip, bool is_member) {
   return !is_member && region_width_dip >= kZanMinVisibleSidebarWidthDip;
 }
 
+// Mirrors tabs::VerticalTabStripCollapseState without pulling Chromium headers
+// into standalone C++20 policy probes.
+enum class SidebarCollapseState {
+  kCollapsed,
+  kCollapsing,
+  kExpanded,
+};
+
+// Target collapsed state for an explicit Toggle Sidebar action (button or
+// keyboard shortcut). Both kCollapsed and mid-flight kCollapsing resolve to
+// expanded (`false`) so rapid double-toggles never drop the second click while
+// the collapse animation is still running.
+inline bool ComputeNextCollapsedOnToggle(SidebarCollapseState current) {
+  return current == SidebarCollapseState::kExpanded;
+}
+
+struct TrailingCornerRadiiDip {
+  int top = 0;
+  int bottom = 0;
+};
+
+// Extracts the physical trailing-edge (top & bottom) corner radii from a
+// `views::Background::GetRoundedCornerRadii()` value (which already mirrors
+// corners for RTL).
+inline TrailingCornerRadiiDip SelectTrailingCornerRadiiDip(double upper_left,
+                                                           double upper_right,
+                                                           double lower_right,
+                                                           double lower_left,
+                                                           bool is_rtl) {
+  const double top_f = is_rtl ? upper_left : upper_right;
+  const double bottom_f = is_rtl ? lower_left : lower_right;
+  return TrailingCornerRadiiDip{
+      top_f > 0.0 ? static_cast<int>(std::lround(top_f)) : 0,
+      bottom_f > 0.0 ? static_cast<int>(std::lround(bottom_f)) : 0,
+  };
+}
+
+// Computed logical layout (DIP) for ZanShellView inside
+// VerticalTabStripRegionView. During collapse/expand or hover-flyout
+// animations, keeps the surface at its full target width and slides it off the
+// leading edge (`x <= 0`) rather than squishing UI or hard-popping at < 80 DIP,
+// hiding only once the region reaches 0 DIP.
+struct SidebarShellLayout {
+  bool visible = false;
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+  int flyout_top_corner_radius_dip = 0;
+  int flyout_bottom_corner_radius_dip = 0;
+};
+
+inline SidebarShellLayout ComputeSidebarShellLayout(
+    int region_width_dip,
+    int region_height_dip,
+    int top_y_dip,
+    int resize_area_width_dip,
+    int uncollapsed_width_dip,
+    int default_uncollapsed_width_dip,
+    bool is_member,
+    bool is_flying_out,
+    bool is_animating_size,
+    int flyout_top_radius_dip,
+    int flyout_bottom_radius_dip) {
+  const int safe_top = top_y_dip > 0 ? top_y_dip : 0;
+  const int shell_h = region_height_dip - safe_top;
+  if (is_member || region_width_dip <= 0 || shell_h <= 0) {
+    return SidebarShellLayout{};
+  }
+  const int safe_resize_w = resize_area_width_dip > 0 ? resize_area_width_dip : 0;
+  const int avail_w =
+      is_flying_out ? region_width_dip : (region_width_dip - safe_resize_w);
+  if (avail_w <= 0) {
+    return SidebarShellLayout{};
+  }
+
+  // Stationary docked: exact 1:1 width matching the user's resized width.
+  if (!is_flying_out && !is_animating_size) {
+    return SidebarShellLayout{true, 0, safe_top, avail_w, shell_h, 0, 0};
+  }
+
+  // Flyout targets Chromium's hover-flyout width (`default_uncollapsed_width`,
+  // 240 DIP) so resizing the docked sidebar wider (e.g. 320 DIP) never leaves
+  // the left edge clipped when flying out. Docked collapse/expand animates at
+  // the docked target width.
+  const int base_target =
+      is_flying_out
+          ? (default_uncollapsed_width_dip > region_width_dip
+                 ? default_uncollapsed_width_dip
+                 : region_width_dip)
+          : ((uncollapsed_width_dip > region_width_dip ? uncollapsed_width_dip
+                                                       : region_width_dip) -
+             safe_resize_w);
+  const int full_w = base_target > avail_w ? base_target : avail_w;
+  const int slide_x = avail_w - full_w;  // <= 0, right edge aligns with avail_w
+  const int top_r =
+      (is_flying_out && flyout_top_radius_dip > 0) ? flyout_top_radius_dip : 0;
+  const int bottom_r = (is_flying_out && flyout_bottom_radius_dip > 0)
+                           ? flyout_bottom_radius_dip
+                           : 0;
+  return SidebarShellLayout{true, slide_x, safe_top, full_w, shell_h, top_r,
+                            bottom_r};
+}
+
 // Occupied docked width reported to overlay surfaces (Command Bar / Omnibox /
 // Tab Search) for centering. Collapsed or flyout states occupy 0 DIP of the
 // page, so overlays center on the full page rather than shifting right by
@@ -57,15 +161,31 @@ inline int OccupiedSidebarWidthDip(bool is_collapsed, int uncollapsed_width_dip)
   return uncollapsed_width_dip;
 }
 
+inline bool IsPointInLeadingEdgeTrigger(int x_dip,
+                                        int y_dip,
+                                        int view_width_dip,
+                                        int view_height_dip,
+                                        bool has_mouse_button_down,
+                                        bool is_rtl) {
+  if (has_mouse_button_down || view_width_dip <= 0 || view_height_dip <= 0 ||
+      y_dip < 0 || y_dip >= view_height_dip) {
+    return false;
+  }
+  if (is_rtl) {
+    return x_dip >= view_width_dip - kZanLeftEdgeHoverTriggerWidthDip &&
+           x_dip < view_width_dip;
+  }
+  return x_dip >= 0 && x_dip < kZanLeftEdgeHoverTriggerWidthDip;
+}
+
 inline bool IsPointInLeftEdgeTrigger(int x_dip,
                                      int y_dip,
                                      int view_height_dip,
                                      bool has_mouse_button_down) {
-  if (has_mouse_button_down || view_height_dip <= 0) {
-    return false;
-  }
-  return x_dip >= 0 && x_dip < kZanLeftEdgeHoverTriggerWidthDip && y_dip >= 0 &&
-         y_dip < view_height_dip;
+  return IsPointInLeadingEdgeTrigger(x_dip, y_dip,
+                                     kZanLeftEdgeHoverTriggerWidthDip,
+                                     view_height_dip, has_mouse_button_down,
+                                     /*is_rtl=*/false);
 }
 
 // Luminance-matched foreground (0xAARRGGBB) and subtle bottom hairline border

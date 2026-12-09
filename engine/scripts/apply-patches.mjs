@@ -270,7 +270,7 @@ patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_CRASH_BUBB
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V4", (src) => {
+patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V5", (src) => {
   let out = src;
   if (!out.includes('"//chrome/browser/ui/zan",')) {
     out = replaceOnce(
@@ -278,6 +278,22 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V4", (src) =
       '    "//chrome/browser/ui/web_applications",\n    "//ui/base/dragdrop:types",',
       '    "//chrome/browser/ui/web_applications",\n    "//chrome/browser/ui/zan",\n    "//ui/base/dragdrop:types",',
       "frame_build_gn:zan_dep"
+    );
+  }
+  const browserViewBlockWithZan = `source_set("browser_view") {
+  sources = [ "browser_view.cc" ]
+  public_deps = [ ":browser_view_header" ]
+  deps = [
+    "//chrome/browser/ui/zan",`;
+  if (!out.includes(browserViewBlockWithZan)) {
+    out = replaceOnce(
+      out,
+      `source_set("browser_view") {
+  sources = [ "browser_view.cc" ]
+  public_deps = [ ":browser_view_header" ]
+  deps = [`,
+      browserViewBlockWithZan,
+      "frame_build_gn:browser_view_zan_dep"
     );
   }
   if (!out.includes("ZAN_FRAME_WIN_DEPS_V2")) {
@@ -297,33 +313,75 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V4", (src) =
       );
     }
   }
-  if (out.includes("# ZAN_FRAME_DEPS_V3")) {
+  if (out.includes("# ZAN_FRAME_DEPS_V4")) {
+    out = replaceOnce(
+      out,
+      '    # ZAN_FRAME_DEPS_V4\n    "//chrome/browser/ui/zan:zan_hooks",',
+      '    # ZAN_FRAME_DEPS_V5\n    "//chrome/browser/ui/zan:zan_hooks",',
+      "frame_build_gn:upgrade_marker_v4_to_v5"
+    );
+  } else if (out.includes("# ZAN_FRAME_DEPS_V3")) {
     out = replaceOnce(
       out,
       '    # ZAN_FRAME_DEPS_V3\n    "//chrome/browser/ui/zan:zan_hooks",',
-      '    # ZAN_FRAME_DEPS_V4\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
-      "frame_build_gn:upgrade_marker_v3_to_v4"
+      '    # ZAN_FRAME_DEPS_V5\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
+      "frame_build_gn:upgrade_marker_v3_to_v5"
     );
   } else if (out.includes("# ZAN_FRAME_DEPS_V2")) {
     out = replaceOnce(
       out,
       '    # ZAN_FRAME_DEPS_V2\n    "//chrome/browser/ui/zan:zan_hooks",',
-      '    # ZAN_FRAME_DEPS_V4\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
-      "frame_build_gn:upgrade_marker_v2_to_v4"
+      '    # ZAN_FRAME_DEPS_V5\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
+      "frame_build_gn:upgrade_marker_v2_to_v5"
     );
   } else {
     out = replaceOnce(
       out,
       'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [',
-      'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [\n    # ZAN_FRAME_DEPS_V4\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
+      'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [\n    # ZAN_FRAME_DEPS_V5\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
       "frame_build_gn:multi_contents_view_deps"
     );
   }
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V4", (src) => {
+patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V5", (src) => {
   let out = src;
+  if (!out.includes("kZanExpandOnHoverShadowElevation")) {
+    out = replaceOnce(
+      out,
+      `constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
+    {.light_key = 0.3,
+     .light_ambient = 0.0,
+     .dark_key = 0.6,
+     .dark_ambient = 0.0});`,
+      `constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
+    {.light_key = 0.3,
+     .light_ambient = 0.0,
+     .dark_key = 0.6,
+     .dark_ambient = 0.0});
+constexpr int kZanExpandOnHoverShadowElevation = 8;
+constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
+    {.light_key = 0.24,
+     .light_ambient = 0.14,
+     .dark_key = 0.50,
+     .dark_ambient = 0.28});`,
+      "vts:v5_flyout_shadow_constants"
+    );
+  }
+  if (!out.includes("zan::IsShellEnabled() ? kZanExpandOnHoverShadowElevation")) {
+    out = replaceOnce(
+      out,
+      `  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(
+      kExpandOnHoverShadowElevation, kExpandOnHoverShadowAlpha));`,
+      `  shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(
+      zan::IsShellEnabled() ? kZanExpandOnHoverShadowElevation
+                            : kExpandOnHoverShadowElevation,
+      zan::IsShellEnabled() ? kZanExpandOnHoverShadowAlpha
+                            : kExpandOnHoverShadowAlpha));`,
+      "vts:v5_flyout_shadow_ctor"
+    );
+  }
   if (!out.includes('#include "chrome/browser/ui/zan/zan_shell_view.h"')) {
     out = replaceOnce(
       out,
@@ -358,7 +416,7 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZA
     );
   }
 
-  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V4: Bridges Space frame color to resize_area_ (eliminating
+  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V5: Bridges Space frame color to resize_area_ (eliminating
 // the 5px default-blue seam beside ZanShellView without replacing M159's
 // CustomCornersBackground) and provides Arc/Zen 2 DIP left-edge flyout reveal
 // plus screen-cursor exit watchdog that survives Windows WS_CHILD HWNDs.
@@ -438,6 +496,12 @@ class ZanVtsHelper : public ui::EventObserver {
     outside_since_.reset();
   }
 
+  void ResetHoverTimers() {
+    edge_hover_timer_.Stop();
+    flyout_exit_timer_.Stop();
+    outside_since_.reset();
+  }
+
   void OnEvent(const ui::Event& event) override {
     if (!zan::IsShellEnabled() || !browser_view_ || !state_controller_ ||
         zan::IsMemberBrowser(browser_view_->browser()) ||
@@ -462,8 +526,9 @@ class ZanVtsHelper : public ui::EventObserver {
     const bool btn_down =
         (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON | ui::EF_RIGHT_MOUSE_BUTTON |
                           ui::EF_MIDDLE_MOUSE_BUTTON)) != 0;
-    if (zan::IsPointInLeftEdgeTrigger(pt.x(), pt.y(), browser_view_->height(),
-                                      btn_down)) {
+    if (zan::IsPointInLeadingEdgeTrigger(pt.x(), pt.y(), browser_view_->width(),
+                                         browser_view_->height(), btn_down,
+                                         base::i18n::IsRTL())) {
       if (!edge_hover_timer_.IsRunning()) {
         edge_hover_timer_.Start(
             FROM_HERE, base::Milliseconds(120),
@@ -486,8 +551,9 @@ class ZanVtsHelper : public ui::EventObserver {
     }
     gfx::Point pt = display::Screen::Get()->GetCursorScreenPoint();
     views::View::ConvertPointFromScreen(browser_view_, &pt);
-    if (zan::IsPointInLeftEdgeTrigger(pt.x(), pt.y(), browser_view_->height(),
-                                      /*pointer_button_down=*/false)) {
+    if (zan::IsPointInLeadingEdgeTrigger(
+            pt.x(), pt.y(), browser_view_->width(), browser_view_->height(),
+            /*has_mouse_button_down=*/false, base::i18n::IsRTL())) {
       try_expand_cb_.Run();
     }
   }
@@ -539,13 +605,18 @@ ZanVtsHelpers() {
   return *map;
 }`;
 
-  if (!out.includes("ZAN_VTS_HELPER_V4")) {
-    out = replaceOnce(
-      out,
-      "constexpr int kKeyboardResizeWidth = 50;",
-      `constexpr int kKeyboardResizeWidth = 50;\n\n${zanVtsHelperClass}`,
-      "vts:v4_helper_class"
-    );
+  if (!out.includes("ZAN_VTS_HELPER_V5")) {
+    const v4HelperRe = /\/\/ ZAN_VTS_HELPER_V4:[\s\S]*?std::map<VerticalTabStripRegionView\*, std::unique_ptr<ZanVtsHelper>>&[\s\S]*?return \*map;\n\}/;
+    if (v4HelperRe.test(out)) {
+      out = out.replace(v4HelperRe, zanVtsHelperClass);
+    } else {
+      out = replaceOnce(
+        out,
+        "constexpr int kKeyboardResizeWidth = 50;",
+        `constexpr int kKeyboardResizeWidth = 50;\n\n${zanVtsHelperClass}`,
+        "vts:v5_helper_class"
+      );
+    }
   }
 
   const zanShellMountBlock = `  if (zan::IsShellEnabled()) {
@@ -720,10 +791,11 @@ ${newHitBlock}`,
     }
   }
 
-  // ZAN_VTS_MEMBER_BROWSER_V4: 0 DIP collapsed width (Arc/Zen full hide + 0px-reflow flyout)
-  // plus zero-width Route D member browsers.
-  const v4MinAndPref = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
-  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V4
+  // ZAN_VTS_MEMBER_BROWSER_V5: 0 DIP collapsed width (Arc/Zen full hide + 0px-reflow flyout),
+  // smooth left-edge slide without <80 DIP pop, rounded trailing flyout card + soft shadow,
+  // and zero-width Route D member browsers.
+  const v5MinAndPref = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V5
     return gfx::Size(0, 0);
   }
   auto min_size = BaseTabStripRegionView::GetMinimumSize();
@@ -758,6 +830,8 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
                       : std::ceil<double>)(expand_amount * expand_percent));
   return size;
 }`;
+
+  const oldV4MinAndPref = v5MinAndPref.replace("ZAN_VTS_MEMBER_BROWSER_V5", "ZAN_VTS_MEMBER_BROWSER_V4");
 
   const oldMinPrefBase = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
   auto min_size = BaseTabStripRegionView::GetMinimumSize();
@@ -821,18 +895,64 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
   return size;
 }`;
 
-  if (out.includes("ZAN_VTS_MEMBER_BROWSER_V3")) {
-    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V3"), v4MinAndPref, "vts:upgrade_v3_to_v4_sizes");
+  if (out.includes("ZAN_VTS_MEMBER_BROWSER_V4")) {
+    out = replaceOnce(out, oldV4MinAndPref, v5MinAndPref, "vts:upgrade_v4_to_v5_sizes");
+  } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V3")) {
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V3"), v5MinAndPref, "vts:upgrade_v3_to_v5_sizes");
   } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V2")) {
-    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V2"), v4MinAndPref, "vts:upgrade_v2_to_v4_sizes");
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V2"), v5MinAndPref, "vts:upgrade_v2_to_v5_sizes");
   } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V1")) {
-    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V1"), v4MinAndPref, "vts:upgrade_v1_to_v4_sizes");
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V1"), v5MinAndPref, "vts:upgrade_v1_to_v5_sizes");
   } else {
-    out = replaceOnce(out, oldMinPrefBase, v4MinAndPref, "vts:v4_zero_collapsed_sizes");
+    out = replaceOnce(out, oldMinPrefBase, v5MinAndPref, "vts:v5_zero_collapsed_sizes");
   }
 
-  if (!out.includes("zan::ShouldShowSidebarShell(")) {
-    const v4LayoutBlock = `  const bool is_member = zan::IsMemberBrowser(browser_view()->browser());
+  if (!out.includes("zan::ComputeSidebarShellLayout(")) {
+    const v5LayoutBlock = `  const bool is_member = zan::IsMemberBrowser(browser_view()->browser());
+  if (is_member) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    resize_area_->SetVisible(false);
+    return;
+  }
+
+  if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+          GetViewByID(zan::kZanShellViewId))) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    const auto* anim_controller =
+        BrowserAnimationController::From(browser_view()->browser());
+    const bool flying_out =
+        is_expanded_on_hover_ ||
+        (anim_controller &&
+         anim_controller->GetCurrentMotion(
+             TabStripAnimations::kVerticalTabStrip) ==
+             TabStripAnimations::kCollapseOnHover);
+    const zan::SidebarShellLayout shell_layout = zan::ComputeSidebarShellLayout(
+        bounds().width(), bounds().height(),
+        zan_shell->reserved_top_caption_height(), resize_area_width_,
+        uncollapsed_width(), tabs::kVerticalTabStripDefaultUncollapsedWidth,
+        is_member, flying_out, IsAnimatingSize(), 0, 0);
+    if (!shell_layout.visible) {
+      zan_shell->SetFlyoutLayoutActive(false);
+      zan_shell->SetFlyoutCornerRadii(0, 0);
+      zan_shell->SetVisible(false);
+      zan_shell->SetBoundsRect(gfx::Rect());
+      resize_area_->SetVisible(false);
+      return;
+    }
+    zan_shell->SetFlyoutLayoutActive(flying_out);
+    if (!flying_out) {
+      zan_shell->SetFlyoutCornerRadii(0, 0);
+    }
+    zan_shell->SetBoundsRect(gfx::Rect(shell_layout.x, shell_layout.y,
+                                       shell_layout.w, shell_layout.h));
+    zan_shell->SetVisible(true);
+  }
+
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`;
+
+    const oldV4LayoutBlock = `  const bool is_member = zan::IsMemberBrowser(browser_view()->browser());
   if (is_member) {
     top_button_container_->SetVisible(false);
     content_area_view_->SetVisible(false);
@@ -895,16 +1015,18 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
 
   resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`;
 
-    if (out.includes(oldV3LayoutBlock)) {
-      out = replaceOnce(out, oldV3LayoutBlock, v4LayoutBlock, "vts:upgrade_v3_to_v4_layout");
+    if (out.includes(oldV4LayoutBlock)) {
+      out = replaceOnce(out, oldV4LayoutBlock, v5LayoutBlock, "vts:upgrade_v4_to_v5_layout");
+    } else if (out.includes(oldV3LayoutBlock)) {
+      out = replaceOnce(out, oldV3LayoutBlock, v5LayoutBlock, "vts:upgrade_v3_to_v5_layout");
     } else if (out.includes(oldV1LayoutBlock)) {
-      out = replaceOnce(out, oldV1LayoutBlock, v4LayoutBlock, "vts:upgrade_v1_to_v4_layout");
+      out = replaceOnce(out, oldV1LayoutBlock, v5LayoutBlock, "vts:upgrade_v1_to_v5_layout");
     } else {
       out = replaceOnce(
         out,
         "  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,",
-        v4LayoutBlock,
-        "vts:v4_layout_zan_shell"
+        v5LayoutBlock,
+        "vts:v5_layout_zan_shell"
       );
     }
   }
@@ -954,17 +1076,48 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
   }
 
   // Prevent Windows WS_CHILD HWND transitions from prematurely collapsing flyout.
-  if (!out.includes("GetBoundsInScreen().Contains(display::Screen::Get()->GetCursorScreenPoint())")) {
-    out = replaceOnce(
-      out,
-      "void VerticalTabStripRegionView::HandleMouseExited() {",
-      `void VerticalTabStripRegionView::HandleMouseExited() {
+  // Match the exact patched function header so earlier `GetBoundsInScreen().Contains(`
+  // calls in ZanVtsHelper::CheckFlyoutExit never suppress patching HandleMouseExited.
+  const handleMouseExitedPatched = `void VerticalTabStripRegionView::HandleMouseExited() {
   if (zan::IsShellEnabled() && is_expanded_on_hover_ &&
       GetBoundsInScreen().Contains(
           display::Screen::Get()->GetCursorScreenPoint())) {
     return;
-  }`,
+  }`;
+  if (!out.includes(handleMouseExitedPatched)) {
+    out = replaceOnce(
+      out,
+      "void VerticalTabStripRegionView::HandleMouseExited() {",
+      handleMouseExitedPatched,
       "vts:v4_handle_mouse_exited_ws_child"
+    );
+  }
+
+  // Clear Zan hover/exit timers immediately on explicit collapse or dock so
+  // pending flyout ticks never race with rapid Toggle Sidebar actions.
+  if (!out.includes("it->second->ResetHoverTimers();")) {
+    out = replaceOnce(
+      out,
+      `void VerticalTabStripRegionView::RequestCollapse(bool collapse) {
+  target_collapse_state_.collapsed = collapse;
+  if (collapse) {
+    suppress_expand_on_hover_ = IsCollapseButtonHovered();
+    ResetExpandOnHoverTimers();
+  } else {
+    suppress_expand_on_hover_ = false;
+  }`,
+      `void VerticalTabStripRegionView::RequestCollapse(bool collapse) {
+  target_collapse_state_.collapsed = collapse;
+  if (collapse) {
+    suppress_expand_on_hover_ = IsCollapseButtonHovered();
+    ResetExpandOnHoverTimers();
+  } else {
+    suppress_expand_on_hover_ = false;
+  }
+  if (auto it = ZanVtsHelpers().find(this); it != ZanVtsHelpers().end()) {
+    it->second->ResetHoverTimers();
+  }`,
+      "vts:v5_request_collapse_reset_hover_timers"
     );
   }
 
@@ -1049,7 +1202,7 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTER
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V3", (src) => {
+patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V4", (src) => {
   let out = src;
   if (!out.includes("ZAN_WAVE5_PREHANDLE_KBD")) {
     if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
@@ -1150,13 +1303,23 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
     );
   }
 
-  // ZAN_WAVE9_MEMBER_LAYOUT_V3: Route D member browsers have no OS caption
+  // ZAN_WAVE9_MEMBER_LAYOUT_V4: Route D member browsers have no OS caption
   // buttons (macOS traffic lights / Windows caption controls), so clear frame
   // exclusions dynamically while IsMemberBrowser() is true; when promoted to a
   // standalone top-level window (UnregisterMemberBrowser), full frame exclusions
   // and native resize/maximize/fullscreen capabilities immediately resume while
-  // preserving Chromium's live kFullscreenAllowed policy observer.
-  const memberLayoutV3Block = `  // ZAN_WAVE9_MEMBER_LAYOUT_V3
+  // preserving Chromium's live kFullscreenAllowed policy observer. Also syncs
+  // flyout HWND trailing corner radii post-LayoutSuperclass (after
+  // DoPostLayoutVisualAdjustments writes this frame's exact corners).
+  if (!out.includes('#include "chrome/browser/ui/zan/zan_shell_view.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/zan/zan_switches.h"',
+      '#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
+      "browser_view:include_zan_shell_and_policy"
+    );
+  }
+  const memberLayoutV4Block = `  // ZAN_WAVE9_MEMBER_LAYOUT_V4
   class ZanMemberBrowserViewLayoutDelegate final
       : public BrowserViewLayoutDelegateImpl {
    public:
@@ -1185,12 +1348,19 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
   SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::move(zan_layout_delegate), browser(), std::move(layout_views)));`;
 
-  if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V2")) {
+  if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V3")) {
+    out = replaceOnce(
+      out,
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V3",
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V4",
+      "browser_view:upgrade_member_layout_v3_to_v4"
+    );
+  } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V2")) {
     out = replaceOnce(
       out,
       "// ZAN_WAVE9_MEMBER_LAYOUT_V2",
-      "// ZAN_WAVE9_MEMBER_LAYOUT_V3",
-      "browser_view:upgrade_member_layout_v2_to_v3"
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V4",
+      "browser_view:upgrade_member_layout_v2_to_v4"
     );
   } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V1")) {
     out = replaceOnce(
@@ -1217,8 +1387,8 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
           : std::make_unique<BrowserViewLayoutDelegateImpl>(*this);
   SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::move(zan_layout_delegate), browser(), std::move(layout_views)));`,
-      memberLayoutV3Block,
-      "browser_view:upgrade_member_layout_v1_to_v3"
+      memberLayoutV4Block,
+      "browser_view:upgrade_member_layout_v1_to_v4"
     );
   } else {
     out = replaceOnce(
@@ -1226,8 +1396,37 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
       `  SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::make_unique<BrowserViewLayoutDelegateImpl>(*this), browser(),
       std::move(layout_views)));`,
-      memberLayoutV3Block,
+      memberLayoutV4Block,
       "browser_view:member_layout_delegate"
+    );
+  }
+
+  if (!out.includes("zan_shell->flyout_layout_active()")) {
+    out = replaceOnce(
+      out,
+      "  LayoutSuperclass<views::View>(this);",
+      `  LayoutSuperclass<views::View>(this);
+  // Sync Zan flyout HWND trailing corner radii AFTER DoPostLayoutVisualAdjustments()
+  // has written this frame's exact CustomCornersBackground corners (zero 1-frame lag).
+  if (vertical_tab_strip_region_view_ && zan::IsShellEnabled() &&
+      !zan::IsMemberBrowser(browser_.get())) {
+    if (auto* zan_shell = static_cast<zan::ZanShellView*>(
+            vertical_tab_strip_region_view_->GetViewByID(
+                zan::kZanShellViewId))) {
+      zan::TrailingCornerRadiiDip flyout_radii;
+      if (zan_shell->flyout_layout_active() && zan_shell->GetVisible() &&
+          vertical_tab_strip_region_view_->background()) {
+        if (const auto radii = vertical_tab_strip_region_view_->background()
+                                   ->GetRoundedCornerRadii()) {
+          flyout_radii = zan::SelectTrailingCornerRadiiDip(
+              radii->upper_left(), radii->upper_right(), radii->lower_right(),
+              radii->lower_left(), base::i18n::IsRTL());
+        }
+      }
+      zan_shell->SetFlyoutCornerRadii(flyout_radii.top, flyout_radii.bottom);
+    }
+  }`,
+      "browser_view:post_layout_flyout_radii_sync"
     );
   }
 
@@ -2566,9 +2765,9 @@ def _ApplyZanBranding(name, msg):
 
 patchFile(
   "chrome/browser/ui/views/frame/multi_contents_view.cc",
-  "ZAN_ARC_INSET_FRAME_V3",
+  "ZAN_ARC_INSET_FRAME_V4",
   (src) => {
-    const v3HelpersBlock = `namespace {
+    const v4HelpersBlock = `namespace {
 #if defined(USE_AURA)
 constexpr bool kZanUseAuraCornerMask = true;
 #else
@@ -2620,6 +2819,7 @@ struct ZanMcvState {
   std::array<std::unique_ptr<ZanBackdropWebContentsObserver>, 2> wc_observers;
   bool mask_enabled = false;
   std::set<uintptr_t> overrode_contents_bgs;
+  gfx::RoundedCornersF requested_bg_radii;
 };
 
 std::map<const MultiContentsView*, std::unique_ptr<ZanMcvState>>&
@@ -2732,7 +2932,7 @@ gfx::RoundedCornersF ComputeZanClipCorners(
 
 template <typename ContainerVec>
 void SyncZanInsetFrameVisuals(MultiContentsView* self,
-                              views::View* bg_view,
+                              MultiContentsBackgroundView* bg_view,
                               BrowserView* browser_view,
                               const ContainerVec& containers,
                               bool is_in_split,
@@ -2748,6 +2948,11 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
   }
   const auto frame_color = PeekZanSolidFrameColor(bg_view, browser_view);
   const bool zan_inset = IsZanInsetActive(browser_view);
+  const gfx::RoundedCornersF desired_bg_radii =
+      zan_inset ? gfx::RoundedCornersF() : state->requested_bg_radii;
+  if (bg_view && bg_view->GetRoundedCorners() != desired_bg_radii) {
+    bg_view->SetRoundedCorners(desired_bg_radii);
+  }
   const bool use_mask =
       ShouldUseZanCornerMask(browser_view, bg_view, is_in_split);
 
@@ -2826,41 +3031,51 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
 }
 }  // namespace`;
 
-    const applyToV3 = (s) => {
+    const applyToV4 = (s) => {
       let r = s;
-      if (r.includes("// ZAN_ARC_INSET_FRAME_V2:")) {
+      if (r.includes("// ZAN_ARC_INSET_FRAME_V3:")) {
+        r = replaceOnce(
+          r,
+          "// ZAN_ARC_INSET_FRAME_V3:",
+          "// ZAN_ARC_INSET_FRAME_V4:",
+          "multi_contents_view:upgrade_v3_to_v4_marker"
+        );
+      } else if (r.includes("// ZAN_ARC_INSET_FRAME_V2:")) {
         r = replaceOnce(
           r,
           "// ZAN_ARC_INSET_FRAME_V2:",
-          "// ZAN_ARC_INSET_FRAME_V3:",
-          "multi_contents_view:upgrade_v2_to_v3_marker"
+          "// ZAN_ARC_INSET_FRAME_V4:",
+          "multi_contents_view:upgrade_v2_to_v4_marker"
         );
       } else {
         r = replaceOnce(
           r,
           "// ZAN_ARC_INSET_FRAME_V1:",
-          "// ZAN_ARC_INSET_FRAME_V3:",
-          "multi_contents_view:upgrade_v1_to_v3_marker"
+          "// ZAN_ARC_INSET_FRAME_V4:",
+          "multi_contents_view:upgrade_v1_to_v4_marker"
         );
       }
 
       const v2Includes = '#include <map>\n#include <utility>\n#include "base/functional/bind.h"\n#include "base/no_destructor.h"\n#include "ui/compositor/layer.h"\n#include "ui/compositor/layer_solid_color.h"';
       const v3Includes = '#include <array>\n#include <cstdint>\n#include <map>\n#include <memory>\n#include <optional>\n#include <set>\n#include <utility>\n#include "base/functional/bind.h"\n#include "base/functional/callback.h"\n#include "base/memory/raw_ptr.h"\n#include "base/no_destructor.h"\n#include "build/build_config.h"\n#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"\n#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"\n#include "content/public/browser/web_contents_observer.h"\n#include "ui/compositor/layer.h"\n#include "ui/compositor/layer_solid_color.h"';
       if (r.includes(v2Includes)) {
-        r = replaceOnce(r, v2Includes, v3Includes, "multi_contents_view:upgrade_v2_to_v3_includes");
+        r = replaceOnce(r, v2Includes, v3Includes, "multi_contents_view:upgrade_v2_to_v4_includes");
       } else if (!r.includes('#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"')) {
-        r = replaceOnce(r, '#include "ui/compositor/layer.h"', v3Includes, "multi_contents_view:v3_includes");
+        r = replaceOnce(r, '#include "ui/compositor/layer.h"', v3Includes, "multi_contents_view:v4_includes");
       }
 
+      const v3HelperRe = /namespace \{\n#if defined\(USE_AURA\)[\s\S]*?\}  \/\/ namespace\n\nMultiContentsView::MultiContentsView\(/;
       const v2HelperRe = /namespace \{\nstd::map<MultiContentsView\*,[\s\S]*?\}  \/\/ namespace\n\nMultiContentsView::MultiContentsView\(/;
-      if (v2HelperRe.test(r)) {
-        r = r.replace(v2HelperRe, `${v3HelpersBlock}\n\nMultiContentsView::MultiContentsView(`);
+      if (v3HelperRe.test(r)) {
+        r = r.replace(v3HelperRe, `${v4HelpersBlock}\n\nMultiContentsView::MultiContentsView(`);
+      } else if (v2HelperRe.test(r)) {
+        r = r.replace(v2HelperRe, `${v4HelpersBlock}\n\nMultiContentsView::MultiContentsView(`);
       } else if (!r.includes("ZanMcvStates()")) {
         r = replaceOnce(
           r,
           "MultiContentsView::MultiContentsView(",
-          `${v3HelpersBlock}\n\nMultiContentsView::MultiContentsView(`,
-          "multi_contents_view:v3_helper_fn"
+          `${v4HelpersBlock}\n\nMultiContentsView::MultiContentsView(`,
+          "multi_contents_view:v4_helper_fn"
         );
       }
 
@@ -2982,7 +3197,27 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         );
       }
 
-      const v1Radii = `  if (!IsInSplitView()) {
+      const origGetRadii = `const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
+  return background_view_->GetRoundedCorners();
+}`;
+      const v4GetRadii = `const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
+  if (const ZanMcvState* zan_state = GetZanMcvState(this)) {
+    return zan_state->requested_bg_radii;
+  }
+  return background_view_->GetRoundedCorners();
+}`;
+      if (r.includes(origGetRadii)) {
+        r = replaceOnce(r, origGetRadii, v4GetRadii, "multi_contents_view:v4_get_background_radii");
+      }
+
+      const v1RadiiFn = `void MultiContentsView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
+  if (radii == GetBackgroundRadii()) {
+    return;
+  }
+
+  background_view_->SetRoundedCorners(radii);
+
+  if (!IsInSplitView()) {
     const bool zan_inset =
         zan::IsShellEnabled() && browser_view_ &&
         browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
@@ -2990,8 +3225,16 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         zan_inset ? gfx::RoundedCornersF(10.0f) : radii);
     GetInactiveContentsContainerView()->SetRoundedCorners(
         gfx::RoundedCornersF());
-  }`;
-      const v3Radii = `  if (!IsInSplitView()) {
+  }
+}`;
+      const v3RadiiFn = `void MultiContentsView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
+  if (radii == GetBackgroundRadii()) {
+    return;
+  }
+
+  background_view_->SetRoundedCorners(radii);
+
+  if (!IsInSplitView()) {
     GetActiveContentsContainerView()->SetRoundedCorners(
         ComputeZanClipCorners(
             browser_view_, background_view_, /*is_in_split=*/false,
@@ -2999,9 +3242,38 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
             MultiContentsView::kSplitViewContentRoundedCorners, radii));
     GetInactiveContentsContainerView()->SetRoundedCorners(
         gfx::RoundedCornersF());
-  }`;
-      if (r.includes(v1Radii)) {
-        r = replaceOnce(r, v1Radii, v3Radii, "multi_contents_view:upgrade_v3_set_background_radii");
+  }
+}`;
+      const v4RadiiFn = `void MultiContentsView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
+  const bool zan_inset = IsZanInsetActive(browser_view_);
+  const gfx::RoundedCornersF desired_bg_radii =
+      zan_inset ? gfx::RoundedCornersF() : radii;
+  if (ZanMcvState* zan_state = GetZanMcvState(this)) {
+    if (radii == zan_state->requested_bg_radii &&
+        background_view_->GetRoundedCorners() == desired_bg_radii) {
+      return;
+    }
+    zan_state->requested_bg_radii = radii;
+  } else if (radii == GetBackgroundRadii()) {
+    return;
+  }
+
+  background_view_->SetRoundedCorners(desired_bg_radii);
+
+  if (!IsInSplitView()) {
+    GetActiveContentsContainerView()->SetRoundedCorners(
+        ComputeZanClipCorners(
+            browser_view_, background_view_, /*is_in_split=*/false,
+            /*is_active=*/true,
+            MultiContentsView::kSplitViewContentRoundedCorners, radii));
+    GetInactiveContentsContainerView()->SetRoundedCorners(
+        gfx::RoundedCornersF());
+  }
+}`;
+      if (r.includes(v3RadiiFn)) {
+        r = replaceOnce(r, v3RadiiFn, v4RadiiFn, "multi_contents_view:upgrade_v3_to_v4_set_background_radii");
+      } else if (r.includes(v1RadiiFn)) {
+        r = replaceOnce(r, v1RadiiFn, v4RadiiFn, "multi_contents_view:upgrade_v1_to_v4_set_background_radii");
       }
 
       if (!r.includes("PopulateChildLayouts(")) {
@@ -3148,8 +3420,8 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
       return r;
     };
 
-    if (src.includes("ZAN_ARC_INSET_FRAME_V2") || src.includes("ZAN_ARC_INSET_FRAME_V1")) {
-      return applyToV3(src);
+    if (src.includes("ZAN_ARC_INSET_FRAME_V3") || src.includes("ZAN_ARC_INSET_FRAME_V2") || src.includes("ZAN_ARC_INSET_FRAME_V1")) {
+      return applyToV4(src);
     }
 
     let out = replaceOnce(
@@ -3286,7 +3558,7 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
 }`,
       "multi_contents_view:update_corners"
     );
-    return applyToV3(out);
+    return applyToV4(out);
   }
 );
 
