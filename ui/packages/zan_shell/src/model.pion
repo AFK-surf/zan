@@ -756,6 +756,7 @@ pub struct SidebarStore {
   pub omnibox_result_query : signals::Signal[String]
   pub omnibox_matches : signals::Signal[Array[OmniMatchItem]]
   pub omnibox_req_seq : signals::Ref[Int]
+  pub omnibox_active : signals::Ref[Bool]
   pub update_status : signals::Signal[UpdateStatusState]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
@@ -837,6 +838,7 @@ pub fn SidebarStore::new(
     omnibox_result_query: signals::signal(""),
     omnibox_matches: signals::signal([]),
     omnibox_req_seq: signals::ref_new(0),
+    omnibox_active: signals::ref_new(false),
     update_status: signals::signal(UpdateStatusState::empty()),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
@@ -1183,6 +1185,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
       self.rename_profile_field.set("")
+      self.omnibox_active.v = false
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
       self.omnibox_matches.set([])
@@ -1208,6 +1211,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
       self.rename_profile_field.set("")
+      self.omnibox_active.v = false
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
       self.omnibox_matches.set([])
@@ -1562,17 +1566,18 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let reopened_or_switched = !was_open || snap.overlay.seq != prev_overlay_seq ||
       profile_switched_while_open
   if !snap.overlay.open {
+    self.omnibox_active.v = false
     if self.omnibox_result_seq.untracked() != 0 {
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
       self.omnibox_matches.set([])
     }
   } else if reopened_or_switched {
+    self.omnibox_active.v = false
     self.omnibox_result_seq.set(0)
     self.omnibox_result_query.set("")
     self.omnibox_matches.set([])
-    if snap.omnibox_seq > 0 &&
-        (self.omnibox_req_seq.v == 0 || snap.omnibox_seq == self.omnibox_req_seq.v) {
+    if snap.omnibox_seq > 0 && self.omnibox_req_seq.v == 0 {
       self.omnibox_result_seq.set(snap.omnibox_seq)
       self.omnibox_result_query.set(snap.omnibox_query)
       self.omnibox_matches.set(snap.omnibox_matches)
@@ -1581,7 +1586,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     let cur_res_seq = self.omnibox_result_seq.untracked()
     let expected_req = self.omnibox_req_seq.v
     let seq_ok = if expected_req > 0 {
-      snap.omnibox_seq == expected_req
+      self.omnibox_active.v && snap.omnibox_seq == expected_req
     } else {
       snap.omnibox_seq >= cur_res_seq
     }

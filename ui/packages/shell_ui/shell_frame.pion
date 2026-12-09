@@ -2785,16 +2785,57 @@ pub fn build_omnibox_palette(
                 })
               })
 
-              card.show(has_rows, fn(rows : view::View) -> Unit {
-                let _ = rows.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_4, SP_0, SP_4, SP_4)))
-                rows.each(
-                  fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
-                  fn(r : ShellOmniboxRow) -> String { r.key },
-                  fn(slot : view::View, row_sig : signals::Signal[ShellOmniboxRow]) -> Unit {
-                    let is_sel = fn() -> Bool { model.omnibox_suggest().selected == row_sig.get().idx }
-                    let icon = fn() -> String { row_sig.get().icon_name }
-                    let kind = fn() -> proto::OmniSuggestCategory { row_sig.get().kind }
-                    let is_tab = fn() -> Bool { kind() is proto::OmniSuggestCategory::SwitchTab }
+              card.show(has_rows, fn(rows_wrap : view::View) -> Unit {
+                let list_scroll = view::Scroll::new()
+                let _ = rows_wrap
+                .max_height(view::Live::By(fn() { Some(shell_palette_rows_max_h(layer.window_h(), hints_open.get())) }))
+                .clips(view::Live::Is(true))
+                .rigid()
+                rows_wrap.reacts(
+                  fn() { (model.omnibox_suggest().selected, layer.window_h(), hints_open.get()) },
+                  fn(st : (Int, Double, Bool)) -> Unit {
+                    let (sel, wh, hints) = st
+                    let mut div_extra = 0.0
+                    let items = signals::untracked(fn() { model.omnibox_suggest().items })
+                    let mut k = 1
+                    while k <= sel && k < items.length() {
+                      if !(items[k].category is proto::OmniSuggestCategory::SwitchTab) &&
+                          (items[k - 1].category is proto::OmniSuggestCategory::SwitchTab) {
+                        div_extra = 5.0
+                        break
+                      }
+                      k += 1
+                    }
+                    shell_palette_scroll_into_view(
+                      list_scroll,
+                      sel,
+                      shell_palette_rows_max_h(wh, hints),
+                      div_extra,
+                    )
+                  },
+                  at_start=true,
+                )
+                let _ = ui::scroll_box(rows_wrap, scroll=list_scroll, fn(rows : view::View) -> Unit {
+                  let _ = rows.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_4, SP_0, SP_4, SP_4)))
+                  rows.each(
+                    fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
+                    fn(r : ShellOmniboxRow) -> String { r.key },
+                    fn(slot : view::View, row_sig : signals::Signal[ShellOmniboxRow]) -> Unit {
+                      let row_sel = signals::computed(fn(_prev) -> Bool {
+                        model.omnibox_suggest().selected == row_sig.get().idx
+                      })
+                      let is_sel = fn() -> Bool { row_sel.get() }
+                      let icon = fn() -> String { row_sig.get().icon_name }
+                      let kind = fn() -> proto::OmniSuggestCategory { row_sig.get().kind }
+                      let is_tab = fn() -> Bool { kind() is proto::OmniSuggestCategory::SwitchTab }
+                      let has_tab_divider = fn() -> Bool { row_sig.get().tab_divider_before }
+                    slot.show(has_tab_divider, at_once=true, fn(sep : view::View) -> Unit {
+                      let _ = sep
+                      .height(view::Live::Is(Some(lg::hairline_w)))
+                      .rigid()
+                      .margin(view::Live::Is((SP_12, SP_2, SP_12, SP_2)))
+                      .ground(view::Live::By(fn() { lg::surface().separator }))
+                    })
                     // A site row (open tab, history, bookmark, an address whose site has an icon) leads with the
                     // site's tile; searches, calculations, commands and unknown addresses with a monochrome glyph.
                     let is_glyph = fn() -> Bool { !omnibox_row_shows_site(row_sig.get(), ns=(model.favicon_scope)()) }
@@ -2822,7 +2863,7 @@ pub fn build_omnibox_palette(
                       is_sel,
                       fn() { emit(ShellIntent::OmniboxSelectIndex(row_sig.untracked().idx)) },
                       fn() { emit(ShellIntent::OmniboxHoverIndex(row_sig.untracked().idx)) },
-                      radius=SP_10,
+                      radius=SP_12,
                     )
                     // Rows are reached with the arrow keys (the field keeps the focus); Tab leaves the palette.
                     // They still take focus when given it directly, and Enter / Space then commit them.
@@ -2830,6 +2871,7 @@ pub fn build_omnibox_palette(
                   },
                   at_once=true,
                 )
+                })
               })
               card.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit {
                 shell_palette_hints(h, "Open")

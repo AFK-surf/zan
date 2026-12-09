@@ -575,6 +575,7 @@ pub struct ShellOmniboxRow {
   ///| What the row is (an open tab, a command, a web search…): its trailing action and its leading tile go by
   ///| this, never by `icon_name`.
   pub kind : proto::OmniSuggestCategory
+  pub tab_divider_before : Bool
 }
 
 ///| A stable code per suggestion kind (for row equality).
@@ -603,7 +604,8 @@ pub impl Eq for ShellOmniboxRow {
     self.icon_name == other.icon_name &&
     self.url == other.url &&
     self.tab_id == other.tab_id &&
-    omni_kind_code(self.kind) == omni_kind_code(other.kind)
+    omni_kind_code(self.kind) == omni_kind_code(other.kind) &&
+    self.tab_divider_before == other.tab_divider_before
   }
 }
 
@@ -628,6 +630,10 @@ pub fn build_omnibox_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellO
       proto::OmniSuggestCategory::Action => ICON_COMMAND
     }
     let key = if it.tab_id != "" { "tab:" + it.tab_id } else { "url:" + it.url + ":" + i.to_string() }
+    let tab_divider_before =
+      i > 0 &&
+      !(it.category is proto::OmniSuggestCategory::SwitchTab) &&
+      (items[i - 1].category is proto::OmniSuggestCategory::SwitchTab)
     out.push(ShellOmniboxRow::{
       key,
       idx: i,
@@ -639,6 +645,7 @@ pub fn build_omnibox_rows(items : Array[proto::OmniSuggestItem]) -> Array[ShellO
       url: it.url,
       tab_id: it.tab_id,
       kind: it.category,
+      tab_divider_before,
     })
     i += 1
   }

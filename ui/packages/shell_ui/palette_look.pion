@@ -169,7 +169,7 @@ pub fn shell_palette_glyph(parent : view::View, icon_by : () -> String, selected
     .height(view::Live::Is(Some(SP_24)))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(shell_tile_radius(SP_24)))
-    .ground(view::Live::By(fn() { if selected() { 0xFFFFFF33L } else { lg::surface().card_secondary } }))
+    .ground(view::Live::By(fn() { if selected() { 0x00000024L } else { lg::surface().card_secondary } }))
     .points(view::Live::Is(false))
     .center()
     let _ = shell_icon_by(tile, icon_by, size=IC_MD, color_by=fn() {
@@ -221,8 +221,8 @@ pub fn shell_palette_row(
     spec.label,
     fn(_e) -> Unit { on_press() },
     fn(row : view::View, btn : headless::Button) -> Unit {
-      // Silky-yet-instant 65ms selection handoff + subtle press sink on click.
-      let sel_t = shell_fade(row, selected, duration_ms=MO_SELECT_MS)
+      // Instant selection ground so white selected ink NEVER flashes over a transparent/faded
+      // background (guaranteed >= 4.5:1 on Frame 0 and every settled frame).
       let press_t = shell_fade(row, fn() { btn.pressed() }, duration_ms=MO_PRESS_MS)
       let _ = row
       .row(view::Live::Is(true))
@@ -233,7 +233,7 @@ pub fn shell_palette_row(
       .padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0)))
       .gap(view::Live::Is(SP_12))
       .radius(view::Live::Is(radius))
-      .ground(view::Live::By(fn() { lg::alpha(shell_palette_selected(model), sel_t()) }))
+      .ground(view::Live::By(fn() { if selected() { shell_palette_selected(model) } else { 0L } }))
       .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - 0.012 * press_t() } }))
       .focus_ring_theme()
       let _ = row.box(fn(lead : view::View) -> Unit {
@@ -264,7 +264,7 @@ pub fn shell_palette_row(
           let _ = <ui::Text
             in={t2}
             size={TX_BODY}
-            color_by=>{if selected() { lg::alpha(white, 0.9) } else { shell_palette_ink_quiet() }}
+            color_by=>{if selected() { white } else { shell_palette_ink_quiet() }}
             text_by=>{(spec.detail)()}
           />.allow_ellipsis(view::Live::Is(true))
         })
@@ -283,7 +283,6 @@ pub fn shell_palette_row(
           />
         })
         let _ = act.box(fn(pill : view::View) -> Unit {
-          let pill_t = shell_fade(pill, selected, duration_ms=MO_SELECT_MS)
           let _ = pill
           .width(view::Live::Is(Some(SP_32)))
           .height(view::Live::Is(Some(SP_32)))
@@ -292,17 +291,10 @@ pub fn shell_palette_row(
           .radius(view::Live::Is(SP_6))
           .points(view::Live::Is(false))
           .ground(view::Live::By(fn() {
-            lg::over(lg::surface().card_secondary, lg::alpha(white, pill_t()))
-          }))
-          .scale(
-            view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.94 + 0.06 * pill_t() } }),
-            about=view::Pivot::At(0.5, 0.5),
-          )
-          .offset(view::Live::By(fn() {
-            if ui::reduced_motion() { (SP_0, SP_0) } else { (SP_2 * pill_t(), SP_0) }
+            if selected() { 0x00000024L } else { lg::surface().card_secondary }
           }))
           let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=IC_LG, color_by=fn() {
-            if selected() { shell_palette_selected(model) } else { shell_palette_ink_quiet() }
+            if selected() { white } else { shell_palette_ink_quiet() }
           })
         })
       })
@@ -312,7 +304,7 @@ pub fn shell_palette_row(
           in={h}
           size={TX_BODY}
           weight={500}
-          color_by=>{if selected() { lg::alpha(white, 0.9) } else { shell_palette_ink_quiet() }}
+          color_by=>{if selected() { white } else { shell_palette_ink_quiet() }}
           text_by=>{(spec.hint)()}
         />
       })

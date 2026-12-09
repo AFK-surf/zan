@@ -2662,3 +2662,262 @@ test "R2 incremental updater UI: sidebar Restart pill, Settings About Software U
   debug_assert(saw_checking_in_about, "Settings opened with scope='about' lands directly on About tab showing Checking state")
   t_ov.dispose()
 }
+
+test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 4K palette_top, and Settings About zero vertical shift" {
+  // 1. Palette top placement across tall (4K 150% DPI = 1392pt), desktop (900pt), short (545pt), and tiny (200pt) windows:
+  debug_assert(shell_ui::shell_palette_top(1392.0) == 260.0, "4K 150% DPI palette top clamps at 260pt")
+  debug_assert(shell_ui::shell_palette_top(900.0) == 180.0, "900pt window places palette at 20% (180pt)")
+  debug_assert(shell_ui::shell_palette_top(545.0) == 77.0, "545pt short window caps palette top at 77pt so 8 rows fit unclipped")
+  debug_assert(shell_ui::shell_palette_top(200.0) == 24.0, "Tiny window clamps palette top at 24pt")
+
+  // 2. Omnibox Light + Dark selected row contrast at Frame 0 (T0) and T100, plus Ctrl+T built-in commands:
+  let calls : Array[String] = []
+  let store = SidebarStore::new(72, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1000.0, h=700.0, theme=lg::ui_theme, corners_held=false)
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"settings\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t.draw()
+  let req_seq = store.omnibox_req_seq.v
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"omnibox\":{\"seq\":\{req_seq},\"query\":\"settings\",\"matches\":[{\"category\":\"searchSuggest\",\"title\":\"settings\",\"url\":\"https://www.google.com/search?q=settings\",\"subtitle\":\"Google Search\",\"relevance\":900},{\"category\":\"searchSuggest\",\"title\":\"settings google\",\"url\":\"https://www.google.com/search?q=settings+google\",\"subtitle\":\"Google Search\",\"relevance\":800}]},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t.draw()
+  t.run_for(200.0)
+  t.draw()
+
+  // Built-in Settings command appears in Ctrl+T omnibox for query "settings":
+  let st = ov_build_omnibox_suggest(store)
+  debug_assert(st.items.length() >= 3, "Expected Settings action + search suggestions, got " + st.items.length().to_string())
+  debug_assert(st.items[0].category is proto::OmniSuggestCategory::Action && st.items[0].title == "Settings", "Exact built-in command Settings must rank first in Ctrl+T omnibox")
+
+  // Selecting row 2 ("settings google") in Light mode MUST have 0 contrast faults on Frame 0 AND T100:
+  store.overlay_selected_index.set(2)
+  t.draw()
+  let f_light_t0 = t.contrast_faults()
+  debug_assert(f_light_t0.length() == 0, "Omnibox selected row Light T0 contrast must pass: " + f_light_t0.join("; "))
+  t.run_for(100.0)
+  t.draw()
+  let f_light_t100 = t.contrast_faults()
+  debug_assert(f_light_t100.length() == 0, "Omnibox selected row Light T100 contrast must pass: " + f_light_t100.join("; "))
+
+  // Switch to Dark mode and verify Frame 0 + T100 contrast as well:
+  store.dark_mode.set(true)
+  store.overlay_selected_index.set(1)
+  t.draw()
+  let f_dark_t0 = t.contrast_faults()
+  debug_assert(f_dark_t0.length() == 0, "Omnibox selected row Dark T0 contrast must pass: " + f_dark_t0.join("; "))
+  t.run_for(100.0)
+  t.draw()
+  let f_dark_t100 = t.contrast_faults()
+  debug_assert(f_dark_t100.length() == 0, "Omnibox selected row Dark T100 contrast must pass: " + f_dark_t100.join("; "))
+
+  // Committing row 0 ("Settings") stops active omnibox session and opens Settings overlay:
+  calls.clear()
+  ov_commit_omnibox_item(store, 0)
+  debug_assert(calls.contains("omniboxStop:{}"), "Committing Settings action from Ctrl+T must stop active omnibox session: " + calls.join(","))
+  debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "Committing Settings action in Ctrl+T must open Settings overlay: " + calls.join(","))
+  debug_assert(!calls.contains("createTab:{\"url\":\"action:open_settings\"}"), "Must never navigate to action: pseudo-URL")
+
+  // URL-like query must NOT inject built-in commands:
+  store.overlay_query_field.set("https://settings.example.com")
+  let st_url = ov_build_omnibox_suggest(store)
+  for it in st_url.items {
+    debug_assert(!(it.category is proto::OmniSuggestCategory::Action), "URL-like query must not inject built-in commands")
+  }
+
+  // 3. Settings -> About -> Updates row maintains exact 0.0pt vertical stability across up-to-date -> checking -> ready:
+  let find_word_y = fn(needle : String) -> Double {
+    for w in t.drawn_words_found() {
+      let (drawn, _, _, txt, _) = w
+      if txt == needle {
+        return drawn.y
+      }
+    }
+    -1.0
+  }
+  store.dark_mode.set(false)
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"\",\"layer\":\"\",\"downloadedBytes\":0,\"fullArchiveBytes\":0,\"savingsPercent\":0,\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+  ))
+  t.draw()
+  t.run_for(200.0)
+  t.draw()
+  let y_up_to_date = find_word_y("License")
+  debug_assert(y_up_to_date > 0.0, "Expected License label in Settings -> About")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"checking\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"\",\"layer\":\"\",\"downloadedBytes\":0,\"fullArchiveBytes\":0,\"savingsPercent\":0,\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+  ))
+  t.draw()
+  t.run_for(200.0)
+  t.draw()
+  let y_checking = find_word_y("License")
+  debug_assert(y_checking == y_up_to_date, "Settings About License row must NOT jump when Check Now switches to Checking (up_to_date=" + y_up_to_date.to_string() + " checking=" + y_checking.to_string() + ")")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"ready\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.4-preview.5\",\"layer\":\"delta\",\"downloadedBytes\":18193000,\"fullArchiveBytes\":220030000,\"savingsPercent\":92,\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"Update 0.3.4-preview.5 ready · Quit and reopen Zan\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+  ))
+  t.draw()
+  t.run_for(200.0)
+  t.draw()
+  let y_ready = find_word_y("License")
+  debug_assert(y_ready == y_up_to_date, "Settings About License row must NOT jump when Updates switches to Ready (up_to_date=" + y_up_to_date.to_string() + " ready=" + y_ready.to_string() + ")")
+
+  // Narrow 360pt & 640pt Settings About: 0.0pt License shift across realistic error/ready payloads AND full Updates label width:
+  for w in [640.0, 360.0] {
+    t.resize(w, 800.0)
+    let mut base_lic_y = -1.0
+    for st_name in ["up-to-date", "checking", "downloading", "ready", "error"] {
+      let msg = if st_name == "ready" {
+        "Update 0.3.4-preview.5 ready · Quit and reopen Zan"
+      } else if st_name == "error" {
+        "Update feed metadata expired; unable to verify updates."
+      } else {
+        ""
+      }
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"" + st_name + "\",\"currentVersion\":\"0.3.4\",\"availableVersion\":\"0.3.4-preview.5\",\"layer\":\"delta\",\"downloadedBytes\":18193000,\"fullArchiveBytes\":220030000,\"savingsPercent\":92,\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"" + msg + "\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+      ))
+      t.draw()
+      t.run_for(200.0)
+      t.draw()
+      let lic_y = find_word_y("License")
+      if base_lic_y < 0.0 {
+        base_lic_y = lic_y
+      }
+      debug_assert(lic_y == base_lic_y, "About License shifted at width=" + w.to_string() + " state=" + st_name + ": " + lic_y.to_string() + " vs " + base_lic_y.to_string())
+      if w == 360.0 {
+        let mut updates_ok = false
+        for wd in t.drawn_words_found() {
+          let (d, _, _, txt, _) = wd
+          if txt == "Updates" {
+            let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+            debug_assert(d.w >= ink_w, "360pt Updates label truncated in state=" + st_name + ": allotted=" + d.w.to_string() + " full=" + ink_w.to_string())
+            updates_ok = true
+          }
+        }
+        debug_assert(updates_ok, "Expected Updates label at 360pt state=" + st_name)
+      }
+    }
+  }
+
+  // 4. Short viewport (200pt, 400pt) & 545pt + Keyboard Hints stay inside viewport and rows scroll cleanly:
+  t.dispose()
+  let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1000.0, h=545.0, theme=lg::ui_theme, corners_held=false)
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"te\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Test Tab 0\",\"url\":\"https://example0.com\",\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Test Tab 1\",\"url\":\"https://example1.com\",\"spaceId\":\"sp-1\"},{\"id\":3,\"title\":\"Test Tab 2\",\"url\":\"https://example2.com\",\"spaceId\":\"sp-1\"}]}",
+  ))
+  t2.draw()
+  store.overlay_query_field.set("te")
+  ov_request_omnibox(store, "te")
+  let qseq = store.omnibox_req_seq.v
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"te\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Test Tab 0\",\"url\":\"https://example0.com\",\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"Test Tab 1\",\"url\":\"https://example1.com\",\"spaceId\":\"sp-1\"},{\"id\":3,\"title\":\"Test Tab 2\",\"url\":\"https://example2.com\",\"spaceId\":\"sp-1\"}],\"omnibox\":{\"seq\":" + qseq.to_string() + ",\"query\":\"te\",\"matches\":[{\"title\":\"Web 0\",\"url\":\"https://search.example/0\",\"category\":\"searchSuggest\",\"subtitle\":\"Google Search\"},{\"title\":\"Web 1\",\"url\":\"https://search.example/1\",\"category\":\"searchSuggest\",\"subtitle\":\"Google Search\"},{\"title\":\"Web 2\",\"url\":\"https://search.example/2\",\"category\":\"searchSuggest\",\"subtitle\":\"Google Search\"},{\"title\":\"Web 3\",\"url\":\"https://search.example/3\",\"category\":\"searchSuggest\",\"subtitle\":\"Google Search\"},{\"title\":\"Web 4\",\"url\":\"https://search.example/4\",\"category\":\"searchSuggest\",\"subtitle\":\"Google Search\"}]}}",
+  ))
+  t2.draw()
+  t2.run_for(200.0)
+  t2.draw()
+  t2.act(view::Role::Button, view::Action::Activate, label="Keyboard Hints")
+  t2.draw()
+  t2.run_for(200.0)
+  t2.draw()
+  // Verify Keyboard Hints footer stays strictly inside 545pt, 400pt, AND 200pt viewports
+  // (proving the scrollable rows container never overflows the window):
+  for vh in [545.0, 400.0, 200.0] {
+    t2.resize(1000.0, vh)
+    t2.draw()
+    t2.run_for(200.0)
+    t2.draw()
+    let mut hints_checked = 0
+    for wd in t2.drawn_words_found() {
+      let (d, _, _, txt, _) = wd
+      if txt == "Navigate" || txt == "Open" || txt == "Esc" || txt == "Close" {
+        debug_assert(d.y + d.h <= vh, "Keyboard Hints must stay inside viewport h=" + vh.to_string() + ": " + txt + " bottom=" + (d.y + d.h).to_string())
+        hints_checked = hints_checked + 1
+      }
+    }
+    debug_assert(hints_checked == 4, "Expected all 4 Keyboard Hints labels inside viewport h=" + vh.to_string() + ", got " + hints_checked.to_string())
+  }
+  t2.act(view::Role::Button, view::Action::Activate, label="Hide Keyboard Hints")
+  t2.resize(1000.0, 200.0)
+  t2.draw()
+  t2.run_for(200.0)
+  t2.draw()
+  // Scrolling the rows container brings Web 4 into the 200pt viewport (both Down/Up keys & wheel):
+  let find_word_y2 = fn(needle : String) -> Double {
+    for w in t2.drawn_words_found() {
+      let (drawn, _, _, txt, _) = w
+      if txt == needle {
+        return drawn.y
+      }
+    }
+    -1.0
+  }
+  // Keyboard Down from initial -1 through all 8 rows (under default fanout gate!) scrolls Web 4 (idx=7)
+  // into [0, 200pt], then Keyboard Up back to row 0 scrolls Test Tab 0 back into [0, 200pt]:
+  let mut steps = 0
+  while steps < 8 {
+    t2.key(ui::key_code_down)
+    t2.draw()
+    steps = steps + 1
+  }
+  t2.run_for(100.0)
+  t2.draw()
+  let y_web4_key = find_word_y2("Web 4")
+  debug_assert(y_web4_key > 80.0 && y_web4_key < 170.0, "ArrowDown must scroll Web 4 into 200pt viewport, got y=" + y_web4_key.to_string())
+  steps = 7
+  while steps > 0 {
+    t2.key(ui::key_code_up)
+    t2.draw()
+    steps = steps - 1
+  }
+  t2.run_for(100.0)
+  t2.draw()
+  let y_tab0_key = find_word_y2("Test Tab 0")
+  debug_assert(y_tab0_key > 80.0 && y_tab0_key < 140.0, "ArrowUp must scroll Test Tab 0 back into 200pt viewport, got y=" + y_tab0_key.to_string())
+  let y_web4_before = find_word_y2("Web 4")
+  t2.wheel(500.0, 120.0, 320.0)
+  t2.draw()
+  t2.run_for(200.0)
+  t2.draw()
+  let y_web4_after = find_word_y2("Web 4")
+  debug_assert(y_web4_after < y_web4_before && y_web4_after < 200.0, "Short viewport omnibox rows must scroll Web 4 into view (before=" + y_web4_before.to_string() + " after=" + y_web4_after.to_string() + ")")
+
+  // Host overlay-only close/reopen delta also clears omnibox_active cleanly:
+  store.apply_overlay_only(OverlayState::{ open: false, seq: 3, intent: "newTab", ov_scope: "all", initial_query: "" })
+  debug_assert(!store.omnibox_active.v, "apply_overlay_only(closed) must clear omnibox_active")
+  ov_request_omnibox(store, "te")
+  debug_assert(store.omnibox_active.v, "ov_request_omnibox must set omnibox_active")
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "settings", ov_scope: "all", initial_query: "" })
+  debug_assert(!store.omnibox_active.v, "apply_overlay_only(reopen settings) must clear omnibox_active")
+  // Restore open newTab overlay for step 5 monotonic seq checks:
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "newTab", ov_scope: "all", initial_query: "te" })
+  ov_request_omnibox(store, "te")
+
+  // 5. Monotonic omnibox_req_seq: stop never resets seq to 0, rejecting stale replays while stopped and after requery:
+  let old_seq = store.omnibox_req_seq.v
+  ov_stop_omnibox(store)
+  debug_assert(store.omnibox_req_seq.v == old_seq && !store.omnibox_active.v, "ov_stop_omnibox must preserve monotonic seq and clear omnibox_active")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"te\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[],\"omnibox\":{\"seq\":" + old_seq.to_string() + ",\"query\":\"te\",\"matches\":[{\"title\":\"STALE_OLD\",\"url\":\"https://stale.example/old\",\"category\":\"history\",\"subtitle\":\"stale.example\"}]}}",
+  ))
+  let while_stopped = ov_build_omnibox_suggest(store).items
+  for it in while_stopped {
+    debug_assert(it.title != "STALE_OLD", "Stopped omnibox must reject late replay of old seq")
+  }
+  ov_request_omnibox(store, "te")
+  let next_seq = store.omnibox_req_seq.v
+  debug_assert(next_seq == old_seq + 1, "Requery must advance monotonic omnibox_req_seq")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"te\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[],\"omnibox\":{\"seq\":" + next_seq.to_string() + ",\"query\":\"te\",\"matches\":[{\"title\":\"FRESH_NEW\",\"url\":\"https://fresh.example/new\",\"category\":\"history\",\"subtitle\":\"fresh.example\"}]}}",
+  ))
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"te\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[],\"omnibox\":{\"seq\":" + old_seq.to_string() + ",\"query\":\"te\",\"matches\":[{\"title\":\"STALE_OLD\",\"url\":\"https://stale.example/old\",\"category\":\"history\",\"subtitle\":\"stale.example\"}]}}",
+  ))
+  let mut saw_fresh = false
+  for it in ov_build_omnibox_suggest(store).items {
+    debug_assert(it.title != "STALE_OLD", "Old seq snapshot must never overwrite newer requery")
+    if it.title == "FRESH_NEW" { saw_fresh = true }
+  }
+  debug_assert(saw_fresh, "Expected FRESH_NEW match to remain after stale old seq snapshot")
+  t2.dispose()
+}
