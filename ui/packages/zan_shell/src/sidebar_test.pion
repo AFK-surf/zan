@@ -4426,3 +4426,119 @@ test "Cycle 6: pull-computed shell_favicon_tile has_icon_c, consolidated Tab Sea
   t.dispose()
   shell_ui::shell_site_icons_clear()
 }
+
+test "Cycle 7: zero-show address security/star chrome, Computed tab-row projections, merged hover/press watches, and consolidated Command Bar slots" {
+  // 1. Live sidebar: security icon transitions, star slot visibility, and tab-row loading/audio/title projections.
+  let sb_calls : Array[String] = []
+  let sb_store = SidebarStore::new(707, fn(m, p) { sb_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let make_sb_snap = fn(active_url : String, title1 : String, loading1 : Bool, audible1 : Bool, muted1 : Bool) -> String {
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1001,\"activeUrl\":\"\{active_url}\",\"sidebarWidth\":240," +
+    "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+    "\"tabs\":[" +
+    "{\"id\":1001,\"title\":\"\{title1}\",\"url\":\"\{active_url}\",\"spaceId\":\"sp-1\",\"loading\":\{loading1},\"audible\":\{audible1},\"muted\":\{muted1}}," +
+    "{\"id\":1002,\"title\":\"Second Tab\",\"url\":\"https://two.example.com\",\"spaceId\":\"sp-1\"}" +
+    "]}"
+  }
+  sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("https://secure.example.com", "Secure Tab", false, false, false)))
+  let tsb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  tsb.run_for(250.0)
+  debug_assert(tsb.query(view::Role::Button, label="Add Favorite") is Some(_), "https URL shows Add Favorite")
+  lg::assert_apple_ui(tsb, label="c7_sidebar_https_light")
+  debug_assert(tsb.contrast_faults().length() == 0, "c7 https light contrast == 0")
+
+  // Insecure HTTP -> about:blank (hides star) -> chrome://settings/ -> HTTPS again.
+  sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("http://plain.example.com", "Plain HTTP", false, false, false)))
+  tsb.draw()
+  debug_assert(tsb.query(view::Role::Button, label="Add Favorite") is Some(_), "http URL keeps Add Favorite")
+  debug_assert(tsb.contrast_faults().length() == 0, "c7 http light contrast == 0")
+
+  sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("about:blank", "New Tab", false, false, false)))
+  tsb.draw()
+  debug_assert(tsb.query(view::Role::Button, label="Add Favorite") is None, "about:blank hides Add Favorite via computed has_addr_url")
+
+  sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("https://secure2.example.com", "Updated Title 1001", false, false, false)))
+  tsb.draw()
+  debug_assert(tsb.query(view::Role::Button, label="Add Favorite") is Some(_), "returning to https re-shows Add Favorite")
+  debug_assert(tsb.find("Updated Title 1001") is Some(_), "tab title updated in place")
+
+  // Toggle loading true -> false and audible true -> false to verify row_loading_c & row_audio_c projections.
+  sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("https://secure2.example.com", "Updated Title 1001", true, false, false)))
+  tsb.draw()
+  sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("https://secure2.example.com", "Updated Title 1001", false, true, false)))
+  tsb.draw()
+  debug_assert(tsb.query(view::Role::Button, label="Mute Updated Title 1001") is Some(_), "row_audio_c mounts Mute button")
+  sb_calls.clear()
+  tsb.act(view::Role::Button, view::Action::Activate, label="Mute Updated Title 1001")
+  tsb.draw()
+  debug_assert(sb_calls.contains("setTabMuted:{\"id\":1001,\"muted\":true}"), "Mute button dispatches setTabMuted")
+  sb_store.apply_snapshot(parse_snapshot_json(make_sb_snap("https://secure2.example.com", "Updated Title 1001", false, false, false)))
+  tsb.draw()
+  debug_assert(tsb.query(view::Role::Button, label="Mute Updated Title 1001") is None, "row_audio_c unmounts Mute button cleanly")
+
+  // Dark mode contrast gate.
+  sb_store.dark_mode.set(true)
+  tsb.draw()
+  debug_assert(tsb.contrast_faults().length() == 0, "c7 sidebar dark contrast == 0")
+  tsb.dispose()
+
+  // 2. Command Bar consolidated batched slot dispatcher (rows_wrap.reacts + cb_syncs + items_len + is_site_c).
+  let cb_calls : Array[String] = []
+  let cb_store = SidebarStore::new(708, fn(m, p) { cb_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  cb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":2001," +
+    "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"}," +
+    "\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"Research\",\"profileId\":\"Default\"}]," +
+    "\"tabs\":[" +
+    "{\"id\":2001,\"title\":\"Pull Request Alpha\",\"url\":\"https://github.com/org/repo/pull/1\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":2002,\"title\":\"Pull Request Beta\",\"url\":\"https://github.com/org/repo/pull/2\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":2003,\"title\":\"Design Notes\",\"url\":\"https://docs.example.com/notes\",\"spaceId\":\"sp-1\"}" +
+    "]}",
+  ))
+  let tcb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, cb_store) },
+    w=1280.0,
+    h=900.0,
+    theme=lg::ui_theme,
+    corners_held=false,
+    fanout_limit=64,
+  )
+  tcb.run_for(250.0)
+  debug_assert(tcb.contrast_faults().length() == 0, "c7 command bar light contrast == 0")
+  lg::assert_no_nested_glass(tcb, label="c7_cmdbar_light")
+
+  // Filter from full list -> narrow command ("Settings") -> site-icon tabs ("Pull Request") -> empty query -> warm close/reopen.
+  cb_store.command_bar_field.set("Settings")
+  tcb.draw()
+  debug_assert(tcb.query(view::Role::Button, label="Settings") is Some(_), "Command Bar filters down to Settings")
+
+  cb_store.command_bar_field.set("Pull Request")
+  tcb.draw()
+  debug_assert(tcb.find("Pull Request Alpha") is Some(_) && tcb.find("Pull Request Beta") is Some(_), "Command Bar flips slots to SwitchTab site tiles")
+
+  cb_store.command_bar_field.set("")
+  tcb.draw()
+  // Warm close & reopen via pick_kept then execute a tab switch to verify zero stale cb_syncs closures.
+  cb_store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "" })
+  tcb.draw()
+  cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "" })
+  tcb.draw()
+  cb_store.command_bar_field.set("Pull Request Beta")
+  tcb.draw()
+  cb_calls.clear()
+  tcb.act(view::Role::Button, view::Action::Activate, label="Pull Request Beta")
+  tcb.draw()
+  debug_assert(cb_calls.contains("activateTab:{\"id\":2002}"), "Command Bar consolidated slot activates fresh tab 2002 after warm reopen")
+
+  cb_store.dark_mode.set(true)
+  cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "command", ov_scope: "all", initial_query: "" })
+  tcb.run_for(250.0)
+  debug_assert(tcb.contrast_faults().length() == 0, "c7 command bar dark contrast == 0")
+  tcb.dispose()
+}

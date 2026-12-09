@@ -890,7 +890,8 @@ pub fn build_command_bar_overlay(
       )
 
       // One ranked list, no captions (Arc): tabs, Spaces, commands, then the web fallback.
-      panel.show(fn() { (props.items)().length() > 0 }, fn(rows_wrap : view::View) -> Unit {
+      let items_len = signals::computed(fn(_prev) -> Int { (props.items)().length() })
+      panel.show(fn() { items_len.get() > 0 }, fn(rows_wrap : view::View) -> Unit {
         let list_scroll = view::Scroll::new()
         let _ = rows_wrap
         .max_height(view::Live::By(fn() { Some(shell_palette_rows_max_h(cb_layer.window_h(), hints_open.get())) }))
@@ -904,12 +905,35 @@ pub fn build_command_bar_overlay(
           },
           at_start=true,
         )
+        let cb_syncs : Array[Option[(Option[proto::CommandBarItem]) -> Unit]] = []
+        let mut cbsi = 0
+        while cbsi < proto::COMMAND_BAR_MAX_ITEMS {
+          cb_syncs.push(None)
+          cbsi += 1
+        }
+        rows_wrap.reacts(
+          props.items,
+          fn(list : Array[proto::CommandBarItem]) -> Unit {
+            signals::batch(fn() -> Unit {
+              let n = list.length()
+              let mut k = 0
+              while k < proto::COMMAND_BAR_MAX_ITEMS {
+                match cb_syncs[k] {
+                  Some(sync_fn) => sync_fn(if k < n { Some(list[k]) } else { None })
+                  None => ()
+                }
+                k += 1
+              }
+            })
+          },
+          at_start=false,
+        )
         let _ = ui::scroll_box(rows_wrap, scroll=list_scroll, fn(rows : view::View) -> Unit {
           let _ = rows.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_4, SP_0, SP_4, SP_4)))
           let mut cslot = 0
           while cslot < proto::COMMAND_BAR_MAX_ITEMS {
           let cidx = cslot
-          rows.show(fn() { cidx < (props.items)().length() }, fn(rwrap : view::View) -> Unit {
+          rows.show(fn() { cidx < items_len.get() }, fn(rwrap : view::View) -> Unit {
             let init_item = signals::untracked(fn() -> Option[proto::CommandBarItem] {
               let list = (props.items)()
               if cidx < list.length() { Some(list[cidx]) } else { None }
@@ -918,14 +942,8 @@ pub fn build_command_bar_overlay(
               init_item,
               same=fn(a : Option[proto::CommandBarItem], b : Option[proto::CommandBarItem]) -> Bool { a == b },
             )
-            rwrap.reacts(
-              fn() -> Option[proto::CommandBarItem] {
-                let list = (props.items)()
-                if cidx < list.length() { Some(list[cidx]) } else { None }
-              },
-              fn(v : Option[proto::CommandBarItem]) -> Unit { row_sig.set(v) },
-              at_start=false,
-            )
+            cb_syncs[cidx] = Some(fn(v : Option[proto::CommandBarItem]) -> Unit { row_sig.set(v) })
+            let _ = rwrap.owns(fn() { cb_syncs[cidx] = None })
             let get_item = fn() -> Option[proto::CommandBarItem] { row_sig.get() }
             let title_fn = fn() -> String {
               match get_item() {
@@ -950,14 +968,15 @@ pub fn build_command_bar_overlay(
                 None => ""
               }
             }
-            let is_site = fn() -> Bool {
+            let is_site_c = signals::computed(fn(_prev) -> Bool {
               match get_item() {
                 Some(it) =>
                 it.kind is proto::CommandKind::SwitchTab ||
                 (it.kind is proto::CommandKind::NavigateUrl && shell_site_icon_scoped((model.favicon_scope)(), it.id).is_some())
                 None => false
               }
-            }
+            })
+            let is_site = fn() -> Bool { is_site_c.get() }
             let row_v = shell_palette_row(
               rwrap,
               model,

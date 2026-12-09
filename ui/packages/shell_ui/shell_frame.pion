@@ -1147,23 +1147,28 @@ fn build_tab_row_by(
   active_keyed~ : Option[signals::Keyed[String]] = None,
 ) -> Unit {
   let item_untracked = fn() -> ShellTabItem { signals::untracked(item_by) }
+  let row_id_c = signals::computed(fn(_prev) -> String { item_by().id })
+  let row_active_flag_c = signals::computed(fn(_prev) -> Bool { item_by().active })
+  let row_url_c = signals::computed(fn(_prev) -> String { item_by().url })
+  let row_loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
+  let row_audio_c = signals::computed(fn(_prev) -> Bool { item_by().playing_audio })
   let is_active = fn() -> Bool {
-    let it = item_by()
-    if it.active {
+    if row_active_flag_c.get() {
       return true
     }
-    if it.id == "" {
+    let tid = row_id_c.get()
+    if tid == "" {
       return false
     }
     match active_keyed {
-      Some(ak) => ak.has(it.id)
-      None => (model.active_tab_id)() == it.id
+      Some(ak) => ak.has(tid)
+      None => (model.active_tab_id)() == tid
     }
   }
   let tab_title = fn() -> String { item_by().title }
   let lead = dr.edge + indent
   let held = fn() -> Bool {
-    let tid = item_by().id
+    let tid = row_id_c.get()
     tid != "" && dr.held_keyed.has(tid)
   }
   let _ = parent.box(fn(slot : view::View) -> Unit {
@@ -1173,7 +1178,16 @@ fn build_tab_row_by(
     let hover_t = shell_fade(slot, fn() { (slot.pointed() || slot.pointed_in() || pressed.get()) && dr.id.get() == "" })
     // (whether the close button shows, as a cell the title's room reads while it is laid out)
     let closable : signals::Signal[Bool] = signals::signal(false)
-    slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit { closable.set(on) })
+    let on_hover_change : signals::Ref[(Bool) -> Unit] = ui::ref_new(fn(_on : Bool) -> Unit { () })
+    let pointed_started : signals::Ref[Bool] = ui::ref_new(false)
+    slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit {
+      closable.set(on)
+      if pointed_started.v {
+        (on_hover_change.v)(on)
+      } else {
+        pointed_started.v = true
+      }
+    })
     // Selected wash and lift cross-fade over MO_KEY_MS (tab switches are often Cmd+1...9 / Ctrl+Tab); the page
     // itself switches at once. A row built selected is selected at once.
     let act_t = shell_fade(slot, is_active, duration_ms=MO_KEY_MS)
@@ -1208,7 +1222,7 @@ fn build_tab_row_by(
       }
     }
     sync_row_id(item_untracked().id)
-    slot.reacts(fn() { item_by().id }, sync_row_id, at_start=false)
+    slot.reacts(fn() { row_id_c.get() }, sync_row_id, at_start=false)
     let fade_close = fn() -> Unit {
       let id = item_untracked().id
       if closing.v {
@@ -1306,7 +1320,7 @@ fn build_tab_row_by(
           let (_, sy, _, _) = slot.placed_window_now()
           cb(id, sy, true)
         }
-        slot.reacts(at_start=false, fn() { slot.pointed() || slot.pointed_in() }, fn(entered : Bool) -> Unit {
+        on_hover_change.v = fn(entered : Bool) -> Unit {
           if entered {
             tab_hover_call_off()
             let since = slot.cause_at() - tab_hover_gone_at.v
@@ -1325,7 +1339,7 @@ fn build_tab_row_by(
           } else {
             preview_close()
           }
-        })
+        }
         let _ = slot.owns(fn() {
           let id = item_untracked().id
           tab_hover_call_off(owner=id)
@@ -1436,11 +1450,11 @@ fn build_tab_row_by(
     // Where the held tab lands: before this row, or after it when it ends its container
     // (Pinned and Today only; folders use container highlight with no intra-folder insertion line).
     tab_drop_line(slot, lead + SP_8, fn() {
-      let tid = item_by().id
+      let tid = row_id_c.get()
       tid != "" && dr.drop_before_keyed.has(tid)
     })
     tab_drop_line(slot, lead + SP_8, foot=true, fn() {
-      let tid = item_by().id
+      let tid = row_id_c.get()
       tid != "" && dr.drop_foot_keyed.has(tid)
     })
 
@@ -1452,9 +1466,9 @@ fn build_tab_row_by(
         emit(ShellIntent::SelectTab(item_untracked().id))
       },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
-        btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit { pressed.set(p) }, at_start=false)
-        // (a press closes the hover preview at once, whether it selects on the way down or on release)
+        // (a press lifts to the row wash and closes any hover preview at once)
         btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit {
+          pressed.set(p)
           if p {
             preview_close()
           }
@@ -1511,8 +1525,8 @@ fn build_tab_row_by(
         let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
           let _ = tile_wrap.rigid()
           // (a live tab waits for its site's icon on a neutral plate: no letter tile flashing before the icon)
-          shell_tab_tile(tile_wrap, model, fn() { item_by().url }, fn() { item_by().loading }, awaits_icon=fn() {
-            let u = item_by().url
+          shell_tab_tile(tile_wrap, model, fn() { row_url_c.get() }, fn() { row_loading_c.get() }, awaits_icon=fn() {
+            let u = row_url_c.get()
             u.starts_with("https://") || u.starts_with("http://")
           })
         })
@@ -1528,7 +1542,7 @@ fn build_tab_row_by(
             let close_room = if closable.get() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
             // (the speaker's 32pt button, laid over the row's end, left of the close button while that shows; at
             // rest it ends at the row's edge, so the row's own SP_6 trailing padding is part of its 32pt)
-            let speaker_room = if item_by().playing_audio { if closable.get() { SP_32 } else { SP_32 - SP_6 } } else { SP_0 }
+            let speaker_room = if row_audio_c.get() { if closable.get() { SP_32 } else { SP_32 - SP_6 } } else { SP_0 }
             (SP_0, SP_0, close_room + speaker_room, SP_0)
           }))
           let _ = tw.box(fn(fw : view::View) -> Unit {
@@ -1557,8 +1571,11 @@ fn build_tab_row_by(
     // the close button while that shows (a transform: the title's room is the only thing laid out again).
     // (only the row being dragged lets it go: the others keep showing what plays while one moves)
     slot.show(fn() {
-      let it = item_by()
-      it.playing_audio && !dr.held_keyed.has(it.id)
+      if !row_audio_c.get() {
+        return false
+      }
+      let tid = row_id_c.get()
+      !dr.held_keyed.has(tid)
     }, fn(au_wrap : view::View) -> Unit {
       let _ = au_wrap
       .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
@@ -1816,18 +1833,26 @@ fn build_address_capsule(
       None => ()
     }
     let security_icon = fn(host : view::View) -> Unit {
-      host.show(fn() { model.omnibox_security() is OmniboxSecurity::SecureHttps }, fn(ic : view::View) -> Unit {
-        let _ = shell_icon(ic, ICON_LOCK, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
-      })
-      host.show(fn() { model.omnibox_security() is OmniboxSecurity::InsecureHttp }, fn(ic : view::View) -> Unit {
-        let _ = shell_icon(ic, ICON_SHIELD, size=IC_SM, color_by=fn() { lg::surface().warning })
-      })
-      host.show(fn() { model.omnibox_security() is OmniboxSecurity::InternalPage }, fn(ic : view::View) -> Unit {
-        let _ = shell_icon(ic, ICON_GLOBE, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
-      })
-      host.show(fn() { model.omnibox_security() is OmniboxSecurity::EditingSearch }, fn(ic : view::View) -> Unit {
-        let _ = shell_icon(ic, ICON_SEARCH, size=IC_SM, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
-      })
+      let sec_c = signals::computed(fn(_prev) -> OmniboxSecurity { model.omnibox_security() })
+      let _ = shell_icon_by(
+        host,
+        fn() {
+          match sec_c.get() {
+            OmniboxSecurity::SecureHttps => ICON_LOCK
+            OmniboxSecurity::InsecureHttp => ICON_SHIELD
+            OmniboxSecurity::InternalPage => ICON_GLOBE
+            OmniboxSecurity::EditingSearch => ICON_SEARCH
+          }
+        },
+        size=IC_SM,
+        color_by=fn() {
+          if sec_c.get() is OmniboxSecurity::InsecureHttp {
+            lg::surface().warning
+          } else {
+            shell_frame_ink_secondary(model.dark())
+          }
+        },
+      )
     }
     match site_info_cb {
       Some(cb) => {
