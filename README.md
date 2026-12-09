@@ -62,3 +62,11 @@ Only needed when changing `engine/overlay/` C++ bridge code or bumping `engine/V
 
 - **macOS arm64**: Apply `node engine/scripts/apply-patches.mjs <chromium/src>`, run `autoninja -C out/Release chrome`, package with `engine/scripts/package-mac.sh`, upload to R2 `zan-engine`, and update `engine-manifest.json`.
 - **Windows x64**: Boot an ephemeral `c2d-highcpu-32` VM from the warm GCP snapshot `zan-win-m159-warm-v1`, apply `apply-patches.mjs` (automatically prunes retired overlay files and unpatches legacy WebUI hooks), run `autoninja -C out\Release chrome`, upload zip to R2, and destroy the VM + temp disk.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for team roles, build provenance, and privacy terms.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
