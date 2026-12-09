@@ -1,12 +1,15 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 
+#include <map>
 #include <string>
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
 #include "base/json/json_writer.h"
 #include "base/location.h"
 #include "base/logging.h"
+#include "base/no_destructor.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "build/build_config.h"
@@ -16,10 +19,13 @@
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
+#include "ui/base/metadata/metadata_header_macros.h"
+#include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/view.h"
 
 #if BUILDFLAG(IS_WIN)
+#include <commctrl.h>
 #include <dwmapi.h>
 #include "ui/views/win/hwnd_util.h"
 #endif
@@ -41,6 +47,36 @@ std::string RequestSignature(const base::DictValue& request) {
 }
 
 }  // namespace
+
+// NativeViewHost subclass that forwards Views focus restoration back to the
+// embedded Invar child surface (needed on Windows where AttachInvarNativeView
+// reparents the child HWND directly via SetParent rather than NativeViewHost::
+// Attach, and on macOS where the first responder is a subview of the root box).
+class ZanOverlayNativeViewHost : public views::NativeViewHost {
+  METADATA_HEADER(ZanOverlayNativeViewHost, views::NativeViewHost)
+
+ public:
+  explicit ZanOverlayNativeViewHost(base::RepeatingClosure on_focus)
+      : on_focus_(std::move(on_focus)) {
+    SetFocusBehavior(FocusBehavior::ALWAYS);
+  }
+  ZanOverlayNativeViewHost(const ZanOverlayNativeViewHost&) = delete;
+  ZanOverlayNativeViewHost& operator=(const ZanOverlayNativeViewHost&) = delete;
+  ~ZanOverlayNativeViewHost() override = default;
+
+  void OnFocus() override {
+    views::NativeViewHost::OnFocus();
+    if (on_focus_) {
+      on_focus_.Run();
+    }
+  }
+
+ private:
+  base::RepeatingClosure on_focus_;
+};
+
+BEGIN_METADATA(ZanOverlayNativeViewHost)
+END_METADATA
 
 ZanOverlayWidget::ZanOverlayWidget(views::View* anchor_view,
                                    BrowserWindowInterface* browser,
@@ -198,13 +234,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
   widget_->Show();
   widget_->StackAtTop();
   widget_->Activate();
-  if (invar_host_ && invar_surface_id_ > 0) {
-    invar_host_->RequestFocus();
-    void* nv = ZanInvarLoader::Get()->native_view()(invar_surface_id_);
-    if (nv) {
-      FocusInvarNativeViewPlatform(invar_host_, nv);
-    }
-  }
+  FocusInvarSurface(/*request_view_focus=*/true);
   return true;
 }
 
@@ -305,8 +335,9 @@ void ZanOverlayWidget::EnsureWidget() {
     widget_.reset();
     return;
   }
-  invar_host_ =
-      widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
+  invar_host_ = widget_->SetContentsView(
+      std::make_unique<ZanOverlayNativeViewHost>(base::BindRepeating(
+          &ZanOverlayWidget::OnInvarHostFocused, weak_factory_.GetWeakPtr())));
   if (!AttachInvarNativeViewPlatform(invar_host_, native_view)) {
     LOG(ERROR) << "[zan-invar] overlay platform attach failed";
     loader->detach()(invar_surface_id_);
@@ -316,6 +347,7 @@ void ZanOverlayWidget::EnsureWidget() {
     return;
   }
   invar_attached_ = true;
+  InstallParentFocusSubclass();
   overlay_snapshot_gate_.Reset();
   widget_observations_.AddObservation(widget_.get());
   if (!widget_observations_.IsObservingSource(browser_widget)) {
@@ -325,6 +357,7 @@ void ZanOverlayWidget::EnsureWidget() {
 }
 
 void ZanOverlayWidget::DestroyWidget() {
+  UninstallParentFocusSubclass();
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
   paint_as_active_lock_.reset();
@@ -382,6 +415,122 @@ void ZanOverlayWidget::ApplyWindowCorners() {
 #endif
 }
 
+#if BUILDFLAG(IS_WIN)
+namespace {
+
+constexpr UINT_PTR kZanOverlayParentFocusSubclassId = 0x5A414E01u;
+
+// Track installed parent HWNDs in Win32-only .cc storage (as uintptr_t) so
+// zan_overlay_widget.h keeps zero raw pointer fields under [chromium-rawptr].
+std::map<uintptr_t, uintptr_t>& ParentFocusSubclasses() {
+  static base::NoDestructor<std::map<uintptr_t, uintptr_t>> kMap;
+  return *kMap;
+}
+
+LRESULT CALLBACK ZanOverlayParentFocusSubclassProc(HWND hwnd,
+                                                   UINT msg,
+                                                   WPARAM wParam,
+                                                   LPARAM lParam,
+                                                   UINT_PTR uIdSubclass,
+                                                   DWORD_PTR dwRefData) {
+  const uintptr_t key = static_cast<uintptr_t>(dwRefData);
+  if (msg == WM_NCDESTROY) {
+    RemoveWindowSubclass(hwnd, &ZanOverlayParentFocusSubclassProc, uIdSubclass);
+    ParentFocusSubclasses().erase(key);
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+  }
+  const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+  if (msg == WM_SETFOCUS && GetFocus() == hwnd) {
+    auto& subclasses = ParentFocusSubclasses();
+    auto it = subclasses.find(key);
+    if (it != subclasses.end() &&
+        it->second == reinterpret_cast<uintptr_t>(hwnd)) {
+      reinterpret_cast<ZanOverlayWidget*>(dwRefData)
+          ->HandleParentNativeSetFocus();
+    }
+  }
+  return result;
+}
+
+}  // namespace
+#endif
+
+void ZanOverlayWidget::InstallParentFocusSubclass() {
+#if BUILDFLAG(IS_WIN)
+  UninstallParentFocusSubclass();
+  if (!widget_) {
+    return;
+  }
+  HWND hwnd = views::HWNDForWidget(widget_.get());
+  if (!hwnd || !IsWindow(hwnd)) {
+    return;
+  }
+  if (SetWindowSubclass(hwnd, &ZanOverlayParentFocusSubclassProc,
+                        kZanOverlayParentFocusSubclassId,
+                        reinterpret_cast<DWORD_PTR>(this))) {
+    ParentFocusSubclasses()[reinterpret_cast<uintptr_t>(this)] =
+        reinterpret_cast<uintptr_t>(hwnd);
+  }
+#endif
+}
+
+void ZanOverlayWidget::UninstallParentFocusSubclass() {
+#if BUILDFLAG(IS_WIN)
+  auto& subclasses = ParentFocusSubclasses();
+  auto it = subclasses.find(reinterpret_cast<uintptr_t>(this));
+  if (it == subclasses.end()) {
+    return;
+  }
+  HWND hwnd = reinterpret_cast<HWND>(it->second);
+  subclasses.erase(it);
+  if (IsWindow(hwnd)) {
+    RemoveWindowSubclass(hwnd, &ZanOverlayParentFocusSubclassProc,
+                         kZanOverlayParentFocusSubclassId);
+  }
+#endif
+}
+
+void ZanOverlayWidget::HandleParentNativeSetFocus() {
+  if (!IsShowing() || !widget_ || !widget_->IsActive()) {
+    return;
+  }
+  FocusInvarSurface(/*request_view_focus=*/false);
+}
+
+void ZanOverlayWidget::FocusInvarSurface(bool request_view_focus) {
+  if (focusing_invar_surface_ || !IsShowing() || !widget_ ||
+      !widget_->IsActive() || !invar_attached_ || !invar_host_ ||
+      invar_surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded()) {
+    return;
+  }
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+  struct WeakFocusGuard {
+    base::WeakPtr<ZanOverlayWidget> self;
+    ~WeakFocusGuard() {
+      if (self) {
+        self->focusing_invar_surface_ = false;
+      }
+    }
+  };
+  focusing_invar_surface_ = true;
+  WeakFocusGuard guard{weak_self};
+  if (request_view_focus && !invar_host_->HasFocus()) {
+    invar_host_->RequestFocus();
+    if (!weak_self || !IsShowing() || !widget_ || !widget_->IsActive() ||
+        !invar_attached_ || !invar_host_ || invar_surface_id_ <= 0 ||
+        !ZanInvarLoader::Get()->is_loaded()) {
+      return;
+    }
+  }
+  if (void* nv = ZanInvarLoader::Get()->native_view()(invar_surface_id_)) {
+    FocusInvarNativeViewPlatform(invar_host_, nv);
+  }
+}
+
+void ZanOverlayWidget::OnInvarHostFocused() {
+  FocusInvarSurface(/*request_view_focus=*/false);
+}
+
 void ZanOverlayWidget::HideIfFocusMovedToBrowser() {
   if (!IsShowing() || widget_->IsActive()) {
     return;
@@ -422,6 +571,10 @@ void ZanOverlayWidget::OnWidgetActivationChanged(views::Widget* widget,
   if (!IsShowing()) {
     return;
   }
+  if (widget == widget_.get() && active) {
+    FocusInvarSurface(/*request_view_focus=*/true);
+    return;
+  }
   const bool overlay_deactivated = (widget == widget_.get() && !active);
   const bool browser_activated = (widget == browser_widget_ && active);
   if (!overlay_deactivated && !browser_activated) {
@@ -440,6 +593,7 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
     return;
   }
   if (widget == widget_.get()) {
+    UninstallParentFocusSubclass();
     widget_observations_.RemoveObservation(widget);
     if (invar_attached_ && invar_host_) {
       void* nv = (invar_surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())

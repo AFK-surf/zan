@@ -50,6 +50,10 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void SetInvarSidebar(ZanInvarSidebar* sidebar);
   void OnSidebarSnapshotUpdated();
 
+  // Internal Win32 subclass callbacks (also directly unit-testable).
+  void HandleParentNativeSetFocus();
+  void UninstallParentFocusSubclass();
+
   // views::WidgetObserver:
   void OnWidgetBoundsChanged(views::Widget* widget,
                              const gfx::Rect& new_bounds) override;
@@ -81,6 +85,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
                          const std::string& params_json);
   void SyncBounds();
   void ApplyWindowCorners();
+  void InstallParentFocusSubclass();
+  void FocusInvarSurface(bool request_view_focus);
+  void OnInvarHostFocused();
   bool HideInternal(bool restore_member_focus);
   void HideIfFocusMovedToBrowser();
 
@@ -94,6 +101,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   raw_ptr<ZanInvarSidebar> invar_sidebar_ = nullptr;
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
+  bool focusing_invar_surface_ = false;
   uint64_t overlay_open_seq_ = 0;
   base::DictValue last_overlay_request_;
   raw_ptr<views::Widget> browser_widget_ = nullptr;
