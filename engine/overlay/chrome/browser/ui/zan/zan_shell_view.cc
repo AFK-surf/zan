@@ -12,6 +12,7 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
@@ -39,6 +40,7 @@ ZanShellView::ZanShellView(
   peek_ = std::make_unique<ZanPeekWidget>(this, browser);
   overlay_ = std::make_unique<ZanOverlayWidget>(this, browser, peek_.get(),
                                                 window_id_);
+  toast_ = std::make_unique<ZanToastWidget>();
 
   shortcut_token_ = RegisterShortcutHandler(
       browser_,
@@ -84,8 +86,29 @@ ZanShellView::~ZanShellView() {
     shortcut_token_ = 0;
   }
   ClearTopToolbarStateForBrowser(browser_);
+  toast_.reset();
   overlay_.reset();
   peek_.reset();
+}
+
+void ZanShellView::ShowToast(const std::string& message) {
+  if (!toast_ || message.empty()) {
+    return;
+  }
+  views::Widget* anchor = GetWidget();
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (views::Widget* member_w = group->GetActiveMemberWidget();
+          member_w && !member_w->IsClosed()) {
+        anchor = member_w;
+      }
+    }
+  }
+  if (!anchor || anchor->IsClosed()) {
+    return;
+  }
+  toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
+               top_caption_inset_);
 }
 
 bool ZanShellView::ShowCommandOverlay(const std::string& intent,
@@ -209,6 +232,9 @@ void ZanShellView::AddedToWidget() {
 }
 
 void ZanShellView::RemovedFromWidget() {
+  if (toast_) {
+    toast_->Dismiss();
+  }
   if (invar_sidebar_) {
     invar_sidebar_->OnRemovedFromWidget();
   }

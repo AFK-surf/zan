@@ -20,6 +20,7 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -557,7 +558,8 @@ void ZanOverlayWidget::EnsureWidget() {
   invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
                                        /*clear_bg=*/1, &GetInvarVtable(),
                                        this);
-  while (invar_surface_id_ <= 0 && ReclaimOneHiddenOverlay()) {
+  while (invar_surface_id_ <= 0 &&
+         (ReclaimOneHiddenOverlay() || ZanToastWidget::ReclaimOneToast())) {
     invar_surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1,
                                          /*clear_bg=*/1, &GetInvarVtable(),
                                          this);
