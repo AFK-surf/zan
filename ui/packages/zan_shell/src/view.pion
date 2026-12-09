@@ -505,12 +505,17 @@ fn sidebar_flat_footer_btn(
   parent : view::View,
   label : () -> String,
   on_press : () -> Unit,
+  text_by~ : Option[() -> String] = None,
   max_w~ : Option[Double] = None,
   flex~ : Bool = false,
   flex_grow~ : Double = 1.0,
   font_size~ : Double = 12.0,
   pad_x~ : Double = 8.0,
 ) -> Unit {
+  let visible_text = match text_by {
+    Some(f) => f
+    None => label
+  }
   let _ = headless::button(
     parent,
     label,
@@ -547,7 +552,7 @@ fn sidebar_flat_footer_btn(
         weight={500}
         lines={1}
         color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark())}
-        text_by=>{label()}
+        text_by=>{visible_text()}
       />.allow_ellipsis(view::Live::Is(true))
     },
   )
@@ -569,29 +574,59 @@ fn zan_active_favorite_id(store : SidebarStore) -> String {
 
 fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
   let trimmed = raw.trim()
-  if trimmed != "" {
-    let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-    if eff_sp != "" && eff_sp != "default" {
-      (store.invoke)("createFolder", json_obj_str2("name", trimmed, "spaceId", eff_sp))
-    } else {
-      (store.invoke)("createFolder", json_obj_str("name", trimmed))
-    }
+  if trimmed == "" {
+    store.status_notice.set("Enter a folder name")
+    store.new_folder_field.focus()
+    return
+  }
+  store.status_notice.set("")
+  let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+  if eff_sp != "" && eff_sp != "default" {
+    (store.invoke)("createFolder", json_obj_str2("name", trimmed, "spaceId", eff_sp))
+  } else {
+    (store.invoke)("createFolder", json_obj_str("name", trimmed))
   }
 }
 
 fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
-  // Flat non-glass inline folder creator toggled by the bottom bar's New Folder icon.
+  // Flat non-glass 2-row inline folder creator toggled by the bottom bar's New Folder icon.
+  // Stacked rows keep the input full-width even in a 240pt sidebar, and Escape dismisses it.
   sb.show(fn() { store.new_folder_open.get() }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box
-    .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .gap(view::Live::Is(4.0))
-    .padding(view::Live::Is((6.0, 4.0, 6.0, 4.0)))
+    .gap(view::Live::Is(6.0))
+    .padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
     .radius(view::Live::Is(10.0))
     .rigid()
     .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
+    .on_key(fn(k : view::Key) -> Bool {
+      if k.mods == 0 && k.code == ui::key_escape {
+        // Respect active CJK IME composition: let the first Escape cancel preedit
+        // inside ui::field without closing the form or dropping the committed draft.
+        if store.new_folder_field.composing() {
+          // Cancel active IME preedit via Field::set(committed) so `marked` AND
+          // the reactive `said_composing` signal both clear while preserving text
+          // and the user's exact insertion point.
+          let caret = store.new_folder_field.caret()
+          store.new_folder_field.set(store.new_folder_field.text())
+          store.new_folder_field.set_selection(caret, caret)
+          return true
+        }
+        store.new_folder_open.set(false)
+        store.new_folder_field.set("")
+        store.status_notice.set("")
+        true
+      } else {
+        false
+      }
+    })
     let _ = box.box(fn(fw : view::View) -> Unit {
-      let _ = fw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      let _ = fw
+      .height(view::Live::Is(Some(28.0)))
+      .padding(view::Live::Is((8.0, 4.0, 8.0, 4.0)))
+      .radius(view::Live::Is(7.0))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() { lg::surface().card_secondary }))
+      .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
       let _ = ui::field(
         fw,
         store.new_folder_field,
@@ -604,40 +639,69 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
         submitted=fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
       )
     })
-    sidebar_flat_footer_btn(
-      box,
-      fn() { "Create Folder" },
-      fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
-    )
-    sidebar_flat_footer_btn(
-      box,
-      fn() { "Cancel" },
-      fn() {
-        store.new_folder_open.set(false)
-        store.new_folder_field.set("")
-      },
-    )
+    let _ = box.box(fn(acts : view::View) -> Unit {
+      let _ = acts
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .gap(view::Live::Is(6.0))
+      .rigid()
+      sidebar_flat_footer_btn(
+        acts,
+        fn() { "Cancel" },
+        fn() {
+          store.new_folder_open.set(false)
+          store.new_folder_field.set("")
+          store.status_notice.set("")
+        },
+      )
+      sidebar_flat_footer_btn(
+        acts,
+        fn() { "Create Folder" },
+        fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
+      )
+    })
   })
 
   // Flat non-glass inline folder action strip opened via folder right-click context menu.
+  // Header row carries ellipsized title + Close button; flex action buttons stay within 240pt.
   sb.show(fn() { store.active_folder_menu_id.get() != "" }, at_once=true, fn(bar : view::View) -> Unit {
     let fid_now = fn() { store.active_folder_menu_id.get() }
     let fl_now = fn() { store.folder_signal(fid_now()).get() }
     let _ = bar
-    .gap(view::Live::Is(4.0))
-    .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
+    .gap(view::Live::Is(6.0))
+    .padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
     .radius(view::Live::Is(10.0))
     .rigid()
     .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
-    let _ = <ui::Text
-      in={bar}
-      size={11.0}
-      weight={500}
-      color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark())}
-      text_by=>{"Folder: " + fl_now().name}
-    />.allow_ellipsis(view::Live::Is(true))
+    let _ = bar.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Between))
+      .gap(view::Live::Is(4.0))
+      .rigid()
+      let _ = hdr.box(fn(lbl : view::View) -> Unit {
+        let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        let _ = <ui::Text
+          in={lbl}
+          size={11.0}
+          weight={500}
+          lines={1}
+          color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark())}
+          text_by=>{"Folder: " + fl_now().name}
+        />.allow_ellipsis(view::Live::Is(true))
+      })
+      sidebar_flat_footer_btn(
+        hdr,
+        fn() { "Close Folder Menu" },
+        fn() { store.active_folder_menu_id.set("") },
+        text_by=Some(fn() { "×" }),
+        pad_x=8.0,
+      )
+    })
     let _ = bar.box(fn(acts : view::View) -> Unit {
-      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).rigid()
+      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
       sidebar_flat_footer_btn(
         acts,
         fn() { "Add Tab to " + fl_now().name },
@@ -650,6 +714,11 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
           }
           store.active_folder_menu_id.set("")
         },
+        text_by=Some(fn() { "Add Active Tab" }),
+        flex=true,
+        flex_grow=1.4,
+        font_size=11.0,
+        pad_x=6.0,
       )
       sidebar_flat_footer_btn(
         acts,
@@ -661,6 +730,11 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
           }
           store.active_folder_menu_id.set("")
         },
+        text_by=Some(fn() { "Delete" }),
+        flex=true,
+        flex_grow=1.0,
+        font_size=11.0,
+        pad_x=6.0,
       )
     })
   })
@@ -915,6 +989,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           store.new_folder_open.set(next)
           if next {
             store.new_folder_field.focus()
+          } else {
+            store.new_folder_field.set("")
+            store.status_notice.set("")
           }
         },
         fn() { shell_ui::ICON_FOLDER },

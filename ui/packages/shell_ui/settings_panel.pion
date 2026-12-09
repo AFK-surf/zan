@@ -678,6 +678,7 @@ pub fn build_settings_panel(
   props : SettingsPanelProps,
   extra_general~ : Option[(view::View, () -> String) -> Unit] = None,
   general_has_match~ : Option[(String) -> Bool] = None,
+  banner~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   let live_win_w = fn() -> Double {
     let _ = root.laid_size_told()
@@ -817,6 +818,11 @@ pub fn build_settings_panel(
                 .padding(view::Live::Is((SP_20, SP_0, SP_8, SP_0)))
                 let _ = shell_panel_header(hdr, fn() { sp_category(props.active_tab.get()).name }, "Close Settings", close_now)
               })
+
+              match banner {
+                Some(build_banner) => build_banner(pane)
+                None => ()
+              }
 
               let _ = ui::scroll_box(pane, fn(sc : view::View) -> Unit {
                 let _ = sc.padding(view::Live::Is((SP_20, SP_4, SP_20, SP_24))).gap(view::Live::Is(SP_24))
