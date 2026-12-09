@@ -2358,3 +2358,93 @@ test "site icon put populates shell_site_icon with cross-language FNV-1a parity,
   cold_t.dispose()
   shell_ui::shell_site_icons_clear()
 }
+
+test "Real Chromium AutocompleteController Omnibox: live suggestions, dedup with open tabs, newTab createTab, stale/cross-profile rejection" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(50, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1000.0, h=700.0, theme=lg::ui_theme, corners_held=false)
+
+  // Opening Ctrl+T (newTab) dispatches an initial omniboxQuery (zero-suggest):
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Open GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t.draw()
+  let mut saw_initial_query = false
+  for c in calls {
+    if c.starts_with("omniboxQuery:") && c.contains("\"newTab\":true") {
+      saw_initial_query = true
+    }
+  }
+  debug_assert(saw_initial_query, "Opening Ctrl+T omnibox must dispatch initial omniboxQuery with newTab=true")
+
+  // Host returns Chromium AutocompleteController matches (1 duplicate of open tab + 1 Bookmark + 1 History + 1 SearchSuggest):
+  let req_seq = store.omnibox_req_seq.v
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"omnibox\":{\"seq\":\{req_seq},\"query\":\"\",\"matches\":[{\"category\":\"history\",\"title\":\"Duplicate Open Tab\",\"url\":\"https://github.com/AFK-surf/zan\",\"subtitle\":\"https://github.com/AFK-surf/zan\",\"relevance\":1400},{\"category\":\"bookmark\",\"title\":\"Pion Docs\",\"url\":\"https://docs.example.com/pion\",\"subtitle\":\"https://docs.example.com/pion\",\"relevance\":1300},{\"category\":\"searchSuggest\",\"title\":\"zan browser\",\"url\":\"https://www.google.com/search?q=zan+browser\",\"subtitle\":\"Google Search\",\"relevance\":600}]},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Open GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  ))
+  t.draw()
+  let st = ov_build_omnibox_suggest(store)
+  // Duplicate URL of open tab is deduped -> 1 SwitchTab + 1 Bookmark + 1 SearchSuggest = 3 items!
+  debug_assert(st.items.length() == 3, "Expected 3 merged omnibox items (1 tab + 1 bookmark + 1 searchSuggest), got " + st.items.length().to_string())
+  debug_assert(st.items[0].category is proto::OmniSuggestCategory::SwitchTab, "Row 0 is Open Tab")
+  debug_assert(st.items[1].category is proto::OmniSuggestCategory::Bookmark && st.items[1].title == "Pion Docs", "Row 1 is Bookmark from AutocompleteController")
+  debug_assert(st.items[2].category is proto::OmniSuggestCategory::SearchSuggest && st.items[2].title == "zan browser", "Row 2 is SearchSuggest from AutocompleteController")
+
+  // Selecting Bookmark row under Ctrl+T (newTab) opens in a NEW TAB (`createTab`), NOT overwriting current tab, and sends omniboxStop:
+  calls.clear()
+  ov_commit_omnibox_item(store, 1)
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"https://docs.example.com/pion\"}"), "Ctrl+T picking Bookmark must call createTab")
+  debug_assert(calls.contains("omniboxStop:{}"), "Closing omnibox must dispatch omniboxStop")
+  debug_assert(calls.contains("overlayClose:{}"), "Closing omnibox must dispatch overlayClose")
+
+  // Switching Profile clears cached omnibox matches so Profile A suggestions NEVER bleed into Profile B:
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Profile 2\",\"activeSpaceId\":\"sp-2\",\"activeTabId\":2,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\",\"scope\":\"all\"},\"spaces\":[{\"id\":\"sp-2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"tabs\":[{\"id\":2,\"title\":\"Home\",\"url\":\"https://example.org/\",\"active\":true,\"spaceId\":\"sp-2\"}]}",
+  ))
+  t.draw()
+  let st_p2 = ov_build_omnibox_suggest(store)
+  debug_assert(st_p2.items.length() == 1 && st_p2.items[0].url == "https://example.org/", "Switching Profile must clear previous Profile omnibox matches")
+
+  // Out-of-order stale same-text response (x(1) -> xy(2) -> x(3), host replies 3 then 1)
+  // MUST NOT overwrite seq=3 or commit the stale URL:
+  let ooo_calls : Array[String] = []
+  let ooo_store = SidebarStore::new(55, fn(m : String, p : String) { ooo_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let make_ooo = fn(seq : Int, url : String) -> SidebarSnapshot {
+    parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"initialQuery\":\"x\"},\"omnibox\":{\"seq\":\{seq},\"query\":\"x\",\"matches\":[{\"category\":\"bookmark\",\"title\":\"X\",\"url\":\"\{url}\"}]}}")
+  }
+  ooo_store.apply_snapshot(make_ooo(0, "https://unused.example/"))
+  ov_request_omnibox(ooo_store, "x")
+  ov_request_omnibox(ooo_store, "xy")
+  ov_request_omnibox(ooo_store, "x")
+  ooo_store.apply_snapshot(make_ooo(3, "https://current.example/"))
+  ooo_store.apply_snapshot(make_ooo(1, "https://stale.example/"))
+  ov_commit_omnibox_item(ooo_store, 0)
+  debug_assert(ooo_calls.contains("createTab:{\"url\":\"https://current.example/\"}"), "Out-of-order stale same-text snapshot must NEVER replace current seq=3 URL: " + ooo_calls.join(","))
+  debug_assert(!ooo_calls.contains("createTab:{\"url\":\"https://stale.example/\"}"), "Must never commit stale seq=1 URL")
+
+  // Cmd+L (navigate) commits navigate on destination rows, while M159 desktop Calculator
+  // rows display the full expression ("1 + 1 = 2") and copy only the evaluated fillIntoEdit ("2"):
+  let nav_calls : Array[String] = []
+  let nav_store = SidebarStore::new(56, fn(m : String, p : String) { nav_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  nav_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"navigate\",\"initialQuery\":\"1 + 1\"},\"omnibox\":{\"seq\":1,\"query\":\"1 + 1\",\"matches\":[{\"category\":\"calc\",\"title\":\"1 + 1 = 2\",\"url\":\"https://www.google.com/search?q=1+%2B+1\",\"subtitle\":\"\",\"fillIntoEdit\":\"2\"},{\"category\":\"history\",\"title\":\"Math\",\"url\":\"https://math.example/\"}]}}",
+  ))
+  ov_request_omnibox(nav_store, "1 + 1")
+  let calc_st = ov_build_omnibox_suggest(nav_store)
+  debug_assert(calc_st.items[0].title == "1 + 1 = 2", "Calculator row displays full expression title")
+  ov_commit_omnibox_item(nav_store, 0)
+  debug_assert(nav_calls.contains("copyText:{\"text\":\"2\"}"), "Selecting M159 Calculator row must copy fillIntoEdit evaluated result '2': " + nav_calls.join(","))
+  debug_assert(!nav_calls.contains("copyText:{\"text\":\"1 + 1 = 2\"}"), "Calculator row must NOT copy the full expression")
+  debug_assert(!nav_calls.contains("navigate:{\"url\":\"https://www.google.com/search?q=1+%2B+1\"}"), "Calculator row must copy, not navigate")
+
+  let hist_calls : Array[String] = []
+  let hist_store = SidebarStore::new(57, fn(m : String, p : String) { hist_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  hist_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"navigate\",\"initialQuery\":\"m\"},\"omnibox\":{\"seq\":1,\"query\":\"m\",\"matches\":[{\"category\":\"history\",\"title\":\"Math\",\"url\":\"https://math.example/\"}]}}",
+  ))
+  ov_request_omnibox(hist_store, "m")
+  ov_commit_omnibox_item(hist_store, 0)
+  debug_assert(hist_calls.contains("navigate:{\"url\":\"https://math.example/\"}"), "Cmd+L picking History row must invoke navigate")
+  t.dispose()
+}

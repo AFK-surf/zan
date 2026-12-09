@@ -44,6 +44,7 @@ class NativeViewHost;
 
 namespace zan {
 
+class ZanOmniboxSession;
 class ZanShellView;
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
@@ -97,6 +98,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const base::DictValue& overlay_request,
       bool open,
       int seq);
+  void StopOmniboxSession();
   base::DictValue AttachOverlayToSnapshot(
       base::DictValue base_snapshot,
       const base::DictValue& overlay_request,
@@ -166,6 +168,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void CancelPendingArchive(int tab_id);
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
+  void OnOmniboxResults(const std::string& profile_id,
+                        uint64_t seq,
+                        const std::string& query,
+                        base::ListValue matches);
 
   void HandleInvokeJson(uint64_t req_id,
                         int32_t reply_surface_id,
@@ -240,6 +246,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::set<std::string> restoring_archive_ids_;
   std::set<std::string> requested_favicon_hosts_;
   base::CancelableTaskTracker favicon_task_tracker_;
+  std::unique_ptr<ZanOmniboxSession> omnibox_session_;
+  std::string cached_omnibox_profile_id_;
+  uint64_t cached_omnibox_seq_ = 0;
+  std::string cached_omnibox_query_;
+  base::ListValue cached_omnibox_matches_;
   base::flat_map<int, PendingArchive> pending_archives_;
   uint64_t shared_read_seq_ = 0;
   uint64_t show_profile_seq_ = 0;

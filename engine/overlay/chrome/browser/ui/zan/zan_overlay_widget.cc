@@ -282,6 +282,7 @@ bool ZanOverlayWidget::Show(base::DictValue request) {
     ++overlay_open_seq_;
     last_overlay_request_ = request.Clone();
     if (overlay_base_synced_ && !invar_sidebar_->HasPendingSnapshot()) {
+      invar_sidebar_->StopOmniboxSession();
       PushInvarOverlayDeltaOnly(last_overlay_request_, /*open=*/true);
     } else {
       PushInvarOverlayState(last_overlay_request_, /*open=*/true);
@@ -354,6 +355,9 @@ bool ZanOverlayWidget::Hide() {
 bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {
   if (!IsShowing()) {
     return false;
+  }
+  if (invar_sidebar_) {
+    invar_sidebar_->StopOmniboxSession();
   }
   widget_->Hide();
   paint_as_active_lock_.reset();
@@ -504,6 +508,9 @@ void ZanOverlayWidget::EnsureWidget() {
 void ZanOverlayWidget::DestroyWidget() {
   release_hidden_timer_.Stop();
   UnregisterHiddenWarm();
+  if (invar_sidebar_) {
+    invar_sidebar_->StopOmniboxSession();
+  }
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
@@ -779,6 +786,9 @@ void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == widget_.get()) {
     release_hidden_timer_.Stop();
     UnregisterHiddenWarm();
+    if (invar_sidebar_) {
+      invar_sidebar_->StopOmniboxSession();
+    }
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif
