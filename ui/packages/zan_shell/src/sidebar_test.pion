@@ -3647,3 +3647,131 @@ test "orphaned-Space & cross-Profile Today tabs drag-reorder cleanly while Space
     ft.dispose()
   }
 }
+
+test "Cycle 4: streaming JSON decoder parity (100-tab, escapes, surrogates, field order, Int64, malformed fail-closed, overlayOnly)" {
+  // 1. Realistic 100-tab snapshot (4 pinned, 4 folder, 92 today) + full nested sections.
+  let sb = StringBuilder()
+  sb.write_string("{\"windowId\":\"win-c4\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp_work\",")
+  sb.write_string("\"isOffTheRecord\":false,\"faviconScope\":\"Default\",\"darkMode\":true,\"activeTabId\":10,")
+  sb.write_string("\"activeUrl\":\"https://example.org/docs\",\"canGoBack\":true,\"canGoForward\":false,")
+  sb.write_string("\"topToolbarVisible\":true,\"sidebarExpandOnHover\":true,\"splitActive\":false,")
+  sb.write_string("\"sidebarWidth\":260,\"topInset\":28,\"leadingInset\":72,")
+  sb.write_string("\"overlay\":{\"open\":true,\"seq\":7,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"rust\"},")
+  sb.write_string("\"omnibox\":{\"seq\":3,\"query\":\"zig\",\"matches\":[{\"category\":\"history\",\"url\":\"https://ziglang.org\",\"subtitle\":\"Lang\",\"fillIntoEdit\":\"ziglang.org\",\"relevance\":900},{\"category\":\"search\",\"title\":\"Explicit\",\"url\":\"https://search.example\",\"relevance\":500}]},")
+  sb.write_string("\"extensions\":[{\"id\":\"ext1\",\"name\":\"\",\"tooltip\":\"Tip\",\"badgeText\":\"3\",\"pinned\":true,\"canPin\":true,\"enabled\":true,\"hasPopup\":true},{\"id\":\"ext2\"}],")
+  sb.write_string("\"updateStatus\":{\"state\":\"downloading\",\"currentVersion\":\"1.0.0\",\"availableVersion\":\"1.1.0\",\"layer\":\"delta\",\"downloadedBytes\":5000000000,\"fullArchiveBytes\":12000000000,\"savingsPercent\":58,\"checkedAt\":\"2026-01-01\",\"message\":\"ok\"},")
+  sb.write_string("\"profiles\":[{\"id\":\"Default\",\"name\":\"Main\",\"active\":true}],")
+  sb.write_string("\"spaces\":[{\"id\":\"sp_work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp_life\",\"name\":\"Life\"}],")
+  sb.write_string("\"favorites\":[{\"id\":\"fav1\",\"title\":\"Docs\",\"url\":\"https://docs.example\"}],")
+  sb.write_string("\"folders\":[{\"id\":\"fld1\",\"name\":\"Refs\",\"spaceId\":\"sp_work\",\"collapsed\":false,\"items\":[{\"url\":\"https://ref.example\"}]}],")
+  sb.write_string("\"archivedTabs\":[{\"id\":\"arc1\",\"title\":\"Old\",\"url\":\"https://old.example\"},{\"id\":\"arc2\",\"url\":\"https://old2.example\"}],")
+  sb.write_string("\"unknownNested\":{\"arr\":[1,true,false,null,{\"k\":\"v\"}],\"num\":-3.14e+2},\"tabs\":[")
+  let mut i = 1
+  while i <= 100 {
+    if i > 1 { sb.write_string(",") }
+    let sp = if i <= 60 { "sp_work" } else { "sp_life" }
+    let fl = if i >= 5 && i <= 8 { "fld1" } else { "" }
+    let pin = if i <= 4 { "true" } else { "false" }
+    sb.write_string("{\"id\":")
+    sb.write_string(i.to_string())
+    sb.write_string(",\"title\":\"Tab ")
+    sb.write_string(i.to_string())
+    sb.write_string("\",\"url\":\"https://site")
+    sb.write_string((i % 10).to_string())
+    sb.write_string(".example/p/")
+    sb.write_string(i.to_string())
+    sb.write_string("\",\"spaceId\":\"")
+    sb.write_string(sp)
+    sb.write_string("\",\"folderId\":\"")
+    sb.write_string(fl)
+    sb.write_string("\",\"pinned\":")
+    sb.write_string(pin)
+    sb.write_string(",\"inSplit\":false,\"loading\":false,\"audible\":false,\"muted\":false}")
+    i = i + 1
+  }
+  sb.write_string("]}")
+  let s100 = parse_snapshot_json(sb.to_string())
+  debug_assert(s100.window_id == "win-c4", "windowId decoded")
+  debug_assert(s100.tabs.length() == 100, "all 100 tabs decoded")
+  debug_assert(s100.tabs[0].pinned && s100.tabs[0].space_id == "sp_work", "pinned tab 1 decoded")
+  debug_assert(s100.tabs[5].folder_id == "fld1" && !s100.tabs[5].pinned, "folder tab 6 decoded")
+  debug_assert(s100.tabs[99].id == 100 && s100.tabs[99].space_id == "sp_life", "tab 100 decoded")
+  debug_assert(s100.spaces.length() == 2 && s100.spaces[1].profile_id == "Default", "space default profileId")
+  debug_assert(s100.folders.length() == 1 && s100.folders[0].items.length() == 1 && s100.folders[0].items[0].title == "https://ref.example", "folder child url fallback")
+  debug_assert(s100.archived_total_count == 2 && s100.archived_tabs.length() == 2 && s100.archived_tabs[1].title == "https://old2.example", "archivedTotalCount omitted fallback")
+  debug_assert(s100.omnibox_matches.length() == 2 && s100.omnibox_matches[0].title == "https://ziglang.org" && s100.omnibox_matches[1].title == "Explicit", "omnibox title fallback vs explicit")
+  debug_assert(s100.extensions.length() == 2 && s100.extensions[0].name == "" && s100.extensions[0].icon_key == "ext:ext1" && s100.extensions[1].name == "ext2" && s100.extensions[1].tooltip == "ext2", "extension explicit empty name vs missing name")
+  debug_assert(s100.update_status.downloaded_bytes == 5000000000L && s100.update_status.full_archive_bytes == 12000000000L, "Int64 > 2^31 decoded accurately")
+  debug_assert(s100.overlay.open && s100.overlay.seq == 7 && s100.overlay.initial_query == "rust", "overlay decoded")
+
+  // 2. Field-order independence: extensions BEFORE isOffTheRecord:true, archivedTotalCount BEFORE archivedTabs, duplicate keys, float/exp numbers, type mismatches.
+  let rev_raw =
+    "{\"extensions\":[{\"id\":\"e1\",\"canPin\":true}],\"isOffTheRecord\":true," +
+    "\"archivedTotalCount\":42,\"archivedTabs\":[{\"id\":\"a1\",\"url\":\"https://a.example\"}]," +
+    "\"sidebarWidth\":1e2,\"topInset\":12.0,\"leadingInset\":\"bad\",\"activeTabId\":-5," +
+    "\"windowId\":\"first\",\"windowId\":\"second\",\"spaces\":[null,123,{\"id\":\"s1\",\"name\":\"中文\"}]}"
+  let rev = parse_snapshot_json(rev_raw)
+  debug_assert(rev.is_off_the_record && rev.extensions.length() == 1 && !rev.extensions[0].can_pin, "OTR masks extensions.can_pin regardless of field order")
+  debug_assert(rev.archived_total_count == 42, "explicit archivedTotalCount preserved before archivedTabs")
+  debug_assert(rev.sidebar_width == 100 && rev.top_inset == 12 && rev.leading_inset == 0 && rev.active_tab_id == -5, "exp/float/negative/mismatch int parity")
+  debug_assert(rev.window_id == "second", "duplicate key last-wins")
+  debug_assert(rev.spaces.length() == 1 && rev.spaces[0].name == "中文", "non-object array items skipped cleanly")
+
+  // 3. Escapes, unicode, surrogate pair, escaped keys, and explicit null overwrite of archivedTotalCount.
+  let esc_raw =
+    "{\"archivedTotalCount\":99,\"archivedTotalCount\":null," +
+    "\"archivedTabs\":[{\"id\":\"a1\",\"url\":\"https://a.example\"}]," +
+    "\"activeUrl\":\"a\\\"b\\\\c\\/d\\ne\\tf\\u4E2D\\uD83D\\uDE80\"," +
+    "\"tabs\":[{\"id\":7,\"\\u0074itle\":\"Esc \\u4E2D\\u6587\",\"\\u0073paceId\":\"sp_e\",\"url\":\"https://e.example\"}]}"
+  let esc = parse_snapshot_json(esc_raw)
+  debug_assert(esc.archived_total_count == 1, "null overwrite resets archivedTotalCount to archivedTabs.length()")
+  debug_assert(esc.active_url == "a\"b\\c/d\ne\tf中🚀", "all JSON escapes + UTF-16 surrogate pair decoded")
+  debug_assert(esc.tabs.length() == 1 && esc.tabs[0].title == "Esc 中文" && esc.tabs[0].space_id == "sp_e", "escaped object keys decoded in hot tab path")
+
+  // 4. Malformed / hostile inputs must fail closed to SidebarSnapshot::empty() / None.
+  let bad_inputs : Array[String] = [
+    "",
+    "[]",
+    "{\"windowId\":\"w1\"",
+    "{\"windowId\":\"w1\"} trailing",
+    "{\"windowId\":\"w1\",}",
+    "{\"activeTabId\":01}",
+    "{\"activeTabId\":1.}",
+    "{\"activeTabId\":1e}",
+    "{\"activeUrl\":\"\\x\"}",
+    "{\"activeUrl\":\"\\uD83D\"}",
+    "{\"activeUrl\":\"\\uDE80\"}",
+    "{\"activeUrl\":\"line1\nline2\"}",
+    "{\"darkMode\":truex}",
+    "{\"tabs\":[{\"id\":1},bad]}",
+  ]
+  let mut bi = 0
+  while bi < bad_inputs.length() {
+    let parsed = parse_snapshot_json(bad_inputs[bi])
+    debug_assert(parsed == SidebarSnapshot::empty(), "malformed snapshot fails closed: idx=" + bi.to_string())
+    bi = bi + 1
+  }
+  // Deeply nested unknown array (>64 levels) fails closed without stack overflow.
+  let deep = StringBuilder()
+  deep.write_string("{\"windowId\":\"w\",\"x\":")
+  let mut d = 0
+  while d < 80 { deep.write_string("["); d = d + 1 }
+  d = 0
+  while d < 80 { deep.write_string("]"); d = d + 1 }
+  deep.write_string("}")
+  debug_assert(parse_snapshot_json(deep.to_string()) == SidebarSnapshot::empty(), "deeply nested unknown value fails closed")
+
+  // 5. parse_overlay_only_json parity.
+  let ov_ok = parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":11,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"a\\u0020b\"},\"extra\":123}")
+  match ov_ok {
+    Some(o) => debug_assert(o.open && o.seq == 11 && o.ov_scope == "tabs" && o.initial_query == "a b", "overlayOnly valid decoded")
+    None => debug_assert(false, "overlayOnly valid must return Some")
+  }
+  match parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":null}") {
+    Some(o) => debug_assert(o == OverlayState::closed(), "overlayOnly null overlay returns closed")
+    None => debug_assert(false, "overlayOnly null overlay must return Some(closed)")
+  }
+  debug_assert(parse_overlay_only_json("{\"overlayOnly\":false,\"overlay\":{\"open\":true}}") is None, "overlayOnly:false returns None")
+  debug_assert(parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":true}} trailing") is None, "overlayOnly trailing garbage returns None")
+  debug_assert(parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"bad\":1.}}") is None, "overlayOnly malformed number returns None")
+}
