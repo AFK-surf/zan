@@ -25,6 +25,12 @@ type FileLock struct {
 	f *os.File
 }
 
+// WritePID is a no-op on Windows where LockFileEx enforces mandatory locking.
+func (l *FileLock) WritePID() {}
+
+// QueryLockHolderPID is unused on Windows (macOS watcher coordination only).
+func QueryLockHolderPID(_ string) (int, bool) { return 0, false }
+
 // TryLock acquires a non-blocking exclusive file lock on Windows.
 func TryLock(lockPath string) (*FileLock, bool, error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {

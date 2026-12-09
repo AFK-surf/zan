@@ -3,7 +3,9 @@
 package main
 
 import (
+	"os/exec"
 	"path/filepath"
+	"syscall"
 
 	"github.com/AFK-surf/zan/updater/internal/platform"
 	"github.com/AFK-surf/zan/updater/internal/state"
@@ -41,4 +43,16 @@ func cleanupOldInstallArtifacts(p state.Paths, installRoot string) {
 	if err := state.ReadJSON(filepath.Join(installRoot, "current.json"), &ptr); err == nil && ptr.AppDir != "" {
 		platform.CleanupOldWindowsVersions(p, installRoot, ptr.AppDir)
 	}
+}
+
+func launchRelaunchTarget(target, userDataDir string) error {
+	var args []string
+	if userDataDir != "" {
+		args = append(args, "--user-data-dir="+userDataDir)
+	}
+	cmd := exec.Command(target, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: 0x00000008 | 0x00000200, // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+	}
+	return cmd.Start()
 }

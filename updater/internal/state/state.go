@@ -48,6 +48,7 @@ type PendingAppUpdate struct {
 	DownloadedBytes  int64  `json:"downloadedBytes"`
 	FullArchiveBytes int64  `json:"fullArchiveBytes"`
 	ReadyAt          string `json:"readyAt"`
+	Swapped          bool   `json:"swapped,omitempty"`
 }
 
 // UpdateStatus is written atomically for CLI inspection and the shell's update banner.
@@ -72,6 +73,7 @@ type Paths struct {
 	StatusFile      string
 	CheckLockFile   string
 	ApplyLockFile   string
+	RelaunchLockFile string
 	StagedDir       string
 	ShellUpdatesDir string
 	ShellVersions   string
@@ -91,6 +93,7 @@ func NewPaths(userDataDir string) Paths {
 		StatusFile:      filepath.Join(updates, "status.json"),
 		CheckLockFile:   filepath.Join(updates, "check.lock"),
 		ApplyLockFile:   filepath.Join(updates, "apply.lock"),
+		RelaunchLockFile: filepath.Join(updates, "relaunch.lock"),
 		StagedDir:       filepath.Join(updates, "staged"),
 		ShellUpdatesDir: shellUpd,
 		ShellVersions:   filepath.Join(shellUpd, "versions"),
@@ -192,7 +195,9 @@ func WriteStatus(p Paths, st UpdateStatus) error {
 		return err
 	}
 	if info, err := os.Stat(p.ShellRuntimeDir); err == nil && info.IsDir() {
-		_ = WriteJSONAtomic(filepath.Join(p.ShellRuntimeDir, "update-status.json"), st)
+		if err := WriteJSONAtomic(filepath.Join(p.ShellRuntimeDir, "update-status.json"), st); err != nil {
+			return err
+		}
 	}
 	return nil
 }
