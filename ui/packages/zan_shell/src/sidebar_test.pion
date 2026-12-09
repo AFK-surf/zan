@@ -550,7 +550,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
   )
   t_sp.draw()
   sp_store.new_space_field.set("Design")
-  tap_ax_btn(t_sp, "Create Space")
+  tap_ax_btn(t_sp, "Add Space")
   debug_assert(
     sp_calls.contains("createSpace:{\"name\":\"Design\",\"profileId\":\"Default\"}"),
     "Settings creates Space even from empty state",
@@ -1105,7 +1105,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
   // Settings Folders & Favorites CRUD (all 4 RPCs)
   calls.clear()
   store.new_folder_field.set("Reading")
-  t.act(view::Role::Button, view::Action::Activate, label="Create Folder")
+  t.act(view::Role::Button, view::Action::Activate, label="Add Folder")
   debug_assert(calls.contains("createFolder:{\"name\":\"Reading\",\"spaceId\":\"sp-a\"}"), "Settings dispatches createFolder")
   t.act(view::Role::Button, view::Action::Activate, label="Add Active Tab to Folder Research")
   debug_assert(calls.contains("moveTabToFolder:{\"id\":102,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"), "Settings dispatches moveTabToFolder")
@@ -1641,9 +1641,9 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
   tov.draw()
   tov.act(view::Role::Button, view::Action::Activate, label="Add Profile")
   debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a profile name", "empty Add Profile sets notice")
-  tov.act(view::Role::Button, view::Action::Activate, label="Create Space")
+  tov.act(view::Role::Button, view::Action::Activate, label="Add Space")
   debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a space name", "empty Add Space sets notice")
-  tov.act(view::Role::Button, view::Action::Activate, label="Create Folder")
+  tov.act(view::Role::Button, view::Action::Activate, label="Add Folder")
   debug_assert(ov_calls.length() == 0 && ov_store.status_notice.get() == "Enter a folder name", "empty Add Folder sets notice")
 
   // 4. OTR/Guest Settings Profiles card shows read-only row (non-empty card, no Add Profile button).
@@ -1689,13 +1689,13 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
   let tsc = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sc_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
   tsc.run_for(300.0)
   for _ in 0..<12 {
-    if tsc.get(view::Role::Button, label="Create Folder").rect.1 <= 570.0 {
+    if tsc.get(view::Role::Button, label="Add Folder").rect.1 <= 570.0 {
       break
     }
     tsc.wheel(600.0, 500.0, 75.0)
     tsc.run_for(160.0)
   }
-  tsc.click(view::Role::Button, label="Create Folder")
+  tsc.click(view::Role::Button, label="Add Folder")
   tsc.run_for(150.0)
   debug_assert(sc_calls.length() == 0 && sc_store.new_folder_field.focused(), "empty Create Folder focuses field with 0 RPCs")
   let hdr = tsc.get(view::Role::Button, label="Close Settings").rect
@@ -1727,4 +1727,207 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
   let mid_res = mid_store.new_folder_field.text()
   debug_assert(mid_res == "ABXCD", "typing after cancelling mid-word preedit must produce ABXCD, got '\{mid_res}'")
   tmid.dispose()
+}
+
+test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never closes, Settings filter no-jump to About, Active Space badge, Switch Space command" {
+  // 1. G2 P1 anti-click-through: direct 0ms-dwell click on unhovered tab's trailing edge
+  //    MUST activate the tab and NEVER close it; clicking after hover dwell closes it.
+  let tab_calls : Array[String] = []
+  let tab_store = SidebarStore::new(200, fn(m, p) { tab_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  tab_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"active\":true},{\"id\":2,\"title\":\"Beta Docs\",\"url\":\"https://beta.example.com\",\"active\":false}]}",
+  ))
+  let ttab = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, tab_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  ttab.run_for(250.0)
+  let beta = ttab.get(view::Role::Button, label="Beta Docs").rect
+  let close_x = beta.0 + beta.2 - 14.0
+  let close_y = beta.1 + beta.3 * 0.5
+  // Move directly from outside sidebar to Beta Docs' trailing edge & click with 0ms hover dwell!
+  ttab.move_to(close_x, close_y)
+  ttab.tap_once(close_x, close_y)
+  ttab.draw()
+  debug_assert(!tab_calls.contains("closeTab:{\"id\":2}"), "0ms-dwell unhovered right-edge click must NEVER close Beta Docs")
+  debug_assert(tab_calls.contains("activateTab:{\"id\":2}"), "0ms-dwell unhovered right-edge click must activate Beta Docs")
+  // Now dwell 120ms so the close button fades past 50% opacity and becomes clickable.
+  tab_calls.clear()
+  ttab.run_for(120.0)
+  ttab.tap_once(close_x, close_y)
+  ttab.run_for(200.0)
+  debug_assert(tab_calls.contains("closeTab:{\"id\":2}"), "clicking close button after hover dwell closes Beta Docs")
+  ttab.dispose()
+
+  // 2. G5 P1 Settings Filter: typing "z" then "zzzzzz" must NOT strand user on About,
+  //    and clearing filter keeps user on General.
+  let f_store = SidebarStore::new(201, fn(_, _) { () }, fn(_, _, _, _) { () })
+  f_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-qa\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Your Zan\",\"active\":true}],\"spaces\":[{\"id\":\"sp-qa\",\"name\":\"QA Space\",\"profileId\":\"Default\"}]}",
+  ))
+  let tf = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, f_store) }, w=900.0, h=700.0, theme=lg::ui_theme)
+  tf.run_for(250.0)
+  debug_assert(tf.query(view::Role::Button, label="Theme: Light") is Some(_), "Settings starts on General")
+  // Single active Space shows Active badge and hides Switch button.
+  debug_assert(tf.query(view::Role::Button, label="Switch to Space QA Space") is None, "Active Space must hide Switch button")
+  // Type "z" (briefly matches About's "Zan"), then "zzzzzz" (matches nothing) -> restores General!
+  let fnode = tf.get(view::Role::TextField, label="Filter Settings")
+  tf.act_on(fnode, view::Action::SetText("z"))
+  tf.draw()
+  tf.act_on(fnode, view::Action::SetText("zzzzzz"))
+  tf.draw()
+  debug_assert(tf.find("Zan Browser") is None, "No-match query zzzzzz must NOT stay stranded on About")
+  debug_assert(tf.find("No matching settings in this section") is Some(_), "Empty state shown on General")
+  tf.act_on(fnode, view::Action::SetText(""))
+  tf.draw()
+  debug_assert(tf.query(view::Role::Button, label="Theme: Light") is Some(_), "Clearing filter keeps General controls visible")
+  // Typing a Shortcuts-only query jumps to Shortcuts; clearing restores General.
+  tf.act_on(fnode, view::Action::SetText("Reopen Closed Tab"))
+  tf.draw()
+  debug_assert(tf.find("Reopen Closed Tab") is Some(_), "Matching shortcut query jumps to Shortcuts")
+  tf.act_on(fnode, view::Action::SetText(""))
+  tf.draw()
+  debug_assert(tf.query(view::Role::Button, label="Theme: Light") is Some(_), "Clearing filter restores pre-filter General tab")
+  tf.dispose()
+
+  // 3. G6 Command Bar: typing "Switch Space" surfaces available Spaces!
+  let cb_store = SidebarStore::new(202, fn(_, _) { () }, fn(_, _, _, _) { () })
+  cb_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-2\",\"name\":\"QA Space\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+  ))
+  cb_store.command_bar_field.set("Switch Space")
+  let cb_items = ov_build_command_bar_items(cb_store)
+  let mut found_qa_space = false
+  for it in cb_items {
+    if it.kind == proto::CommandKind::SwitchSpace && it.id == "space:sp-2" {
+      found_qa_space = true
+    }
+  }
+  debug_assert(found_qa_space, "Command Bar query 'Switch Space' must surface SwitchSpace items")
+}
+
+test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profile active space, Switch Space with 4 matching tabs, filter remount, danger contrast" {
+  // 1. Canceled edge press-down then AX Activate must close tab (never poisoned by drag-off cancel).
+  let tab_calls : Array[String] = []
+  let tab_store = SidebarStore::new(210, fn(m, p) { tab_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  tab_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"active\":true},{\"id\":2,\"title\":\"Beta Docs\",\"url\":\"https://beta.example.com\",\"active\":false}]}",
+  ))
+  let ttab = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, tab_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  ttab.run_for(250.0)
+  let beta = ttab.get(view::Role::Button, label="Beta Docs").rect
+  let close_x = beta.0 + beta.2 - 14.0
+  let close_y = beta.1 + beta.3 * 0.5
+  ttab.move_to(close_x, close_y)
+  ttab.press_at(close_x, close_y)
+  ttab.hold_move(beta.0 + 40.0, close_y)
+  ttab.release(beta.0 + 40.0, close_y)
+  ttab.run_for(250.0)
+  tab_calls.clear()
+  ttab.act(view::Role::Button, view::Action::Activate, label="Close Beta Docs")
+  ttab.run_for(250.0)
+  debug_assert(tab_calls.contains("closeTab:{\"id\":2}"), "AX Close after cancelled down must close, got " + tab_calls.join(","))
+  ttab.dispose()
+
+  // 2. Immediate down at 0ms dwell + 250ms hold in place still activates tab (does NOT close).
+  let hold_calls : Array[String] = []
+  let hold_store = SidebarStore::new(211, fn(m, p) { hold_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  hold_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"active\":true},{\"id\":2,\"title\":\"Beta Docs\",\"url\":\"https://beta.example.com\",\"active\":false}]}",
+  ))
+  let thold = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, hold_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  thold.run_for(250.0)
+  let hbeta = thold.get(view::Role::Button, label="Beta Docs").rect
+  let hcx = hbeta.0 + hbeta.2 - 14.0
+  let hcy = hbeta.1 + hbeta.3 * 0.5
+  thold.move_to(hcx, hcy)
+  thold.press_at(hcx, hcy)
+  thold.run_for(250.0)
+  thold.release(hcx, hcy)
+  thold.run_for(250.0)
+  debug_assert(hold_calls.contains("activateTab:{\"id\":2}") && !hold_calls.contains("closeTab:{\"id\":2}"), "zero dwell + 250ms hold must activate, got " + hold_calls.join(","))
+  thold.dispose()
+
+  // 3. Cross-profile Spaces when activeSpaceId is omitted: foreign Office MUST keep Switch button.
+  let xp1 = SidebarStore::new(212, fn(_, _) { () }, fn(_, _, _, _) { () })
+  xp1.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"spaces\":[{\"id\":\"foreign\",\"name\":\"Office\",\"profileId\":\"Other\"},{\"id\":\"own\",\"name\":\"Home\",\"profileId\":\"Default\"}]}"))
+  let txp1 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, xp1) }, w=900.0, h=700.0, theme=lg::ui_theme)
+  txp1.run_for(250.0)
+  debug_assert(txp1.query(view::Role::Button, label="Switch to Space Office") is Some(_), "foreign Office must keep Switch button")
+  debug_assert(txp1.query(view::Role::Button, label="Switch to Space Home") is None, "own Home must be Active and hide Switch")
+  txp1.dispose()
+
+  // 4. Cross-profile Spaces when active Profile owns NO Spaces: foreign Office MUST keep Switch button.
+  let xp2 = SidebarStore::new(213, fn(_, _) { () }, fn(_, _, _, _) { () })
+  xp2.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"spaces\":[{\"id\":\"foreign\",\"name\":\"Office\",\"profileId\":\"Other\"}]}"))
+  let txp2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, xp2) }, w=900.0, h=700.0, theme=lg::ui_theme)
+  txp2.run_for(250.0)
+  debug_assert(txp2.query(view::Role::Button, label="Switch to Space Office") is Some(_), "foreign Office must keep Switch when active profile has no spaces")
+  txp2.dispose()
+
+  // 5. Command Bar "Switch Space" with 4 matching tabs still ranks SwitchSpace items inside 5-row cap.
+  let sw_store = SidebarStore::new(215, fn(_, _) { () }, fn(_, _, _, _) { () })
+  sw_store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"own\",\"spaces\":[{\"id\":\"own\",\"name\":\"Home\",\"profileId\":\"Default\"},{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Switch Space 1\",\"url\":\"https://example.com\"},{\"id\":2,\"title\":\"Switch Space 2\",\"url\":\"https://example.com\"},{\"id\":3,\"title\":\"Switch Space 3\",\"url\":\"https://example.com\"},{\"id\":4,\"title\":\"Switch Space 4\",\"url\":\"https://example.com\"}]}"))
+  sw_store.command_bar_field.set("Switch Space")
+  let sw_items = ov_build_command_bar_items(sw_store)
+  let mut sw_count = 0
+  for it in sw_items {
+    if it.kind == proto::CommandKind::SwitchSpace { sw_count = sw_count + 1 }
+  }
+  debug_assert(sw_count >= 2 && sw_items.length() <= 5, "Switch Space must prioritize Spaces within 5-row cap")
+
+  // 6. Settings filter pre_filter_tab survives overlay switch (Settings -> Command Bar -> Settings).
+  let rem_st = SidebarStore::new(220, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let reopen = fn(seq : Int) {
+    rem_st.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"intent\":\"settings\",\"seq\":\{seq}}}"))
+  }
+  reopen(1)
+  let trem = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, rem_st) }, w=900.0, h=700.0, theme=lg::ui_theme)
+  trem.run_for(250.0)
+  debug_assert(trem.query(view::Role::Button, label="Theme: Light") is Some(_), "starts on General")
+  trem.act(view::Role::TextField, view::Action::SetText("Reopen Closed Tab"), label="Filter Settings")
+  trem.draw()
+  debug_assert(trem.find("Reopen Closed Tab") is Some(_), "shortcut query moved to Shortcuts")
+  rem_st.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"intent\":\"command\",\"seq\":2}}"))
+  trem.run_for(300.0)
+  reopen(3)
+  trem.run_for(300.0)
+  trem.act(view::Role::TextField, view::Action::SetText(""), label="Filter Settings")
+  trem.draw()
+  debug_assert(trem.query(view::Role::Button, label="Theme: Light") is Some(_), "clearing persisted query must restore General after remount")
+  trem.dispose()
+
+  // 7. Destructive button contrast audit: BOTH dark & light, normal & hovered >= 4.5:1.
+  for is_dark in [false, true] {
+    let tbtn = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = shell_ui::shell_danger_btn(root, fn() { "Confirm Delete" }, fn() { () })
+    }, w=200.0, h=80.0, dark=is_dark, theme=lg::ui_theme)
+    tbtn.run_for(250.0)
+    let f1 = tbtn.contrast_faults()
+    debug_assert(f1.length() == 0, "danger btn normal contrast (dark=\{is_dark}): " + f1.join(","))
+    let r = tbtn.get(view::Role::Button, label="Confirm Delete").rect
+    tbtn.move_to(r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+    tbtn.run_for(250.0)
+    let f2 = tbtn.contrast_faults()
+    debug_assert(f2.length() == 0, "danger btn hover contrast (dark=\{is_dark}): " + f2.join(","))
+    tbtn.dispose()
+  }
+
+  // 8. R2 Astra probe: plural "Spaces" in Command Bar lists Spaces and Enter dispatches showProfileInWindow.
+  let pl_calls : Array[String] = []
+  let pl_store = SidebarStore::new(221, fn(m, p) { pl_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  pl_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeSpaceId\":\"home\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Other\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"}}",
+  ))
+  let tpl = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, pl_store) }, w=900.0, h=700.0, theme=lg::ui_theme, corners_held=false)
+  tpl.run_for(250.0)
+  pl_store.command_bar_field.focus()
+  pl_store.command_bar_field.set("Spaces")
+  tpl.draw()
+  let pl_items = ov_build_command_bar_items(pl_store)
+  pl_calls.clear()
+  tpl.key(ui::key_enter)
+  debug_assert(
+    pl_items.length() >= 2 && pl_items[0].kind == proto::CommandKind::SwitchSpace &&
+      pl_calls.contains("showProfileInWindow:{\"id\":\"Other\",\"spaceId\":\"work\"}"),
+    "plural Spaces command must list Spaces and Enter must dispatch showProfileInWindow, got " + pl_calls.join(","),
+  )
+  tpl.dispose()
 }

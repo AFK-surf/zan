@@ -179,6 +179,30 @@ fn ov_submit_omnibox(store : SidebarStore, raw_q : String) -> Unit {
   }
 }
 
+/// Returns the active Space ID strictly within the active Profile (or `""` if
+/// the active Profile owns no matching Space, so foreign-Profile Spaces are
+/// never mislabeled as Active or stripped of their Switch button).
+fn ov_active_space_id_for_profile(snap : SidebarSnapshot) -> String {
+  let active_pid = snap.active_profile_id
+  let belongs = fn(sp : SpaceItem) -> Bool {
+    let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+    active_pid == "" || pid == active_pid
+  }
+  if snap.active_space_id != "" {
+    for sp in snap.spaces {
+      if sp.id == snap.active_space_id && belongs(sp) {
+        return sp.id
+      }
+    }
+  }
+  for sp in snap.spaces {
+    if belongs(sp) {
+      return sp.id
+    }
+  }
+  ""
+}
+
 /// Builds ranked `proto::CommandBarItem` rows for Farview's `build_command_bar_overlay`.
 fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarItem] {
   let q = store.command_bar_field.text().trim()
@@ -261,8 +285,40 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
   // Open tabs and Spaces share `non_action_limit` so when a non-exact action
   // matches `ql` (and no exact action already matched), neither tabs nor matching
   // Spaces can crowd out the action slot before the search fallback (B03).
-  let mut tab_n = 0
+  // Explicit Space-switch commands (e.g. "Switch Space", "Switch Space Work",
+  // "space") rank matching Spaces BEFORE open tabs so matching tab titles can
+  // never crowd Spaces out of the 5-row cap.
   let non_action_limit = if ql == "" { max_cb_items } else if exact_action_ids.length() == 0 && has_sub_action { max_cb_items - 2 } else { max_cb_items - 1 }
+  let eff_sp = ov_active_space_id_for_profile(snap)
+  let is_space_switch_query = ql.starts_with("switch s") || ql == "space" || ql == "spaces"
+  let push_matching_spaces = fn() -> Unit {
+    let mut sp_idx = 0
+    for sp in snap.spaces {
+      if ql != "" &&
+        (ql == "spaces" || ov_contains_ci(sp.name, ql) || ov_contains_ci("switch space " + sp.name, ql)) &&
+        out.length() < non_action_limit {
+        let (accent, _) = zan_space_preset_at(sp_idx)
+        out.push(proto::CommandBarItem::{
+          kind: proto::CommandKind::SwitchSpace,
+          id: "space:" + sp.id,
+          title: sp.name,
+          subtitle: "Switch Space · " + sp.profile_id,
+          badge: if sp.id == eff_sp { "Active" } else { "" },
+          shortcut: "",
+          monogram: "",
+          accent,
+          is_tab: false,
+          is_space: true,
+        })
+      }
+      sp_idx = sp_idx + 1
+    }
+  }
+  if is_space_switch_query {
+    push_matching_spaces()
+  }
+
+  let mut tab_n = 0
   let tab_cap = if ql == "" { 2 } else if exact_action_ids.length() == 0 && has_sub_action { 3 } else { 4 }
   for t in snap.tabs {
     if tab_n >= tab_cap || out.length() >= non_action_limit {
@@ -286,26 +342,9 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
     }
   }
 
-  // Spaces matching query.
-  let eff_sp = zan_effective_space_id(snap)
-  let mut sp_idx = 0
-  for sp in snap.spaces {
-    if ql != "" && ov_contains_ci(sp.name, ql) && out.length() < non_action_limit {
-      let (accent, _) = zan_space_preset_at(sp_idx)
-      out.push(proto::CommandBarItem::{
-        kind: proto::CommandKind::SwitchSpace,
-        id: "space:" + sp.id,
-        title: sp.name,
-        subtitle: sp.profile_id,
-        badge: if sp.id == eff_sp { "Active" } else { "" },
-        shortcut: "",
-        monogram: "",
-        accent,
-        is_tab: false,
-        is_space: true,
-      })
-    }
-    sp_idx = sp_idx + 1
+  // Spaces matching query (when not already emitted ahead of tabs).
+  if !is_space_switch_query {
+    push_matching_spaces()
   }
 
   // Matching actions (remaining when ql == "", or non-exact matches when ql != "").
@@ -898,7 +937,7 @@ fn build_zan_settings_extra_general(
                 })
                 acts.show(is_confirming, at_once=true, fn(cf : view::View) -> Unit {
                   let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
-                  let _ = shell_ui::shell_primary_btn(
+                  let _ = shell_ui::shell_danger_btn(
                     cf,
                     fn() { "Confirm Delete Profile " + pr_now().name },
                     fn() {
@@ -976,6 +1015,39 @@ fn build_zan_settings_extra_general(
         fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
           let sid_now = fn() { sid_sig.get() }
           let sp_now = fn() { store.space_signal(sid_now()).get() }
+          let is_active_space = fn() -> Bool {
+            let active_pid = store.active_profile_id.get()
+            let cur = store.active_space_id.get()
+            let sids = store.space_ids.get()
+            let sp_in_active_profile = fn(s : SpaceItem) -> Bool {
+              let pid = if s.profile_id != "" { s.profile_id } else { "Default" }
+              active_pid == "" || pid == active_pid
+            }
+            let sp = sp_now()
+            if !sp_in_active_profile(sp) {
+              return false
+            }
+            if cur != "" {
+              let mut cur_in_active_profile = false
+              for cand_id in sids {
+                if cand_id == cur && sp_in_active_profile(store.space_signal(cand_id).get()) {
+                  cur_in_active_profile = true
+                  break
+                }
+              }
+              if cur_in_active_profile {
+                return sid_now() == cur
+              }
+            }
+            let mut first_own = ""
+            for cand_id in sids {
+              if sp_in_active_profile(store.space_signal(cand_id).get()) {
+                first_own = cand_id
+                break
+              }
+            }
+            first_own != "" && sid_now() == first_own
+          }
           let can_delete = fn() { store.space_ids.get().length() > 1 }
           let _ = slot.box(fn(row : view::View) -> Unit {
             let _ = row
@@ -986,7 +1058,13 @@ fn build_zan_settings_extra_general(
             .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
             .gap(view::Live::Is(8.0))
             let _ = row.box(fn(lbl : view::View) -> Unit {
-              let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = lbl
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(8.0))
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .min_width(view::Live::Is(Some(0.0)))
               let _ = <ui::Text
                 in={lbl}
                 size={13.0}
@@ -994,19 +1072,29 @@ fn build_zan_settings_extra_general(
                 color_by=>{lg::surface().ink}
                 text_by=>{sp_now().name}
               />.allow_ellipsis(view::Live::Is(true))
+              lbl.show(is_active_space, at_once=true, fn(badge : view::View) -> Unit {
+                let _ = badge
+                .padding(view::Live::Is((6.0, 2.0, 6.0, 2.0)))
+                .radius(view::Live::Is(5.0))
+                .rigid()
+                .ground(view::Live::By(fn() { lg::surface().row_hover }))
+                let _ = <ui::Text in={badge} size={11.0} weight={500} color_by=>{lg::surface().ink_secondary} text="Active" />
+              })
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
               let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
-              let _ = shell_ui::shell_text_btn(
-                acts,
-                fn() { "Switch to Space " + sp_now().name },
-                fn() {
-                  let sp = store.space_signal(sid_sig.untracked()).untracked()
-                  let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
-                  (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sp.id))
-                },
-                text_by=fn() { "Switch" },
-              )
+              acts.show(fn() { !is_active_space() }, at_once=true, fn(sw : view::View) -> Unit {
+                let _ = shell_ui::shell_text_btn(
+                  sw,
+                  fn() { "Switch to Space " + sp_now().name },
+                  fn() {
+                    let sp = store.space_signal(sid_sig.untracked()).untracked()
+                    let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
+                    (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sp.id))
+                  },
+                  text_by=fn() { "Switch" },
+                )
+              })
               acts.show(can_delete, at_once=true, fn(dl : view::View) -> Unit {
                 let _ = shell_ui::shell_text_btn(
                   dl,
@@ -1047,7 +1135,7 @@ fn build_zan_settings_extra_general(
         )
         let _ = shell_ui::shell_primary_btn(
           add_row,
-          fn() { "Create Space" },
+          fn() { "Add Space" },
           fn() {
             let trimmed = store.new_space_field.text().trim()
             if trimmed == "" {
@@ -1138,7 +1226,7 @@ fn build_zan_settings_extra_general(
         )
         let _ = shell_ui::shell_primary_btn(
           add_row,
-          fn() { "Create Folder" },
+          fn() { "Add Folder" },
           fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
           text_by=fn() { "Add Folder" },
         )
