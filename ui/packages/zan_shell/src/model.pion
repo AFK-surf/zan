@@ -1162,6 +1162,12 @@ fn set_str_array_if_changed(sig : signals::Signal[Array[String]], next : Array[S
   sig.set(next)
 }
 
+fn set_field_if_changed(f : ui::Field, want : String) -> Unit {
+  if signals::untracked(fn() { f.text() != want || f.composing() }) {
+    f.set(want)
+  }
+}
+
 pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) -> Unit {
   signals::batch(fn() -> Unit {
     let active_pid = self.active_profile_id.untracked()
@@ -1173,27 +1179,36 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.overlay_intent.set(ov.intent)
       self.overlay_scope.set(ov.ov_scope)
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
-      self.overlay_query_field.set(
+      set_field_if_changed(
+        self.overlay_query_field,
         if ov.ov_scope != "tabs" && (ov.intent == "navigate" || ov.intent == "newTab") {
           ov.initial_query
         } else {
           ""
         },
       )
-      self.command_bar_field.set(if ov.intent == "command" && ov.ov_scope != "tabs" { ov.initial_query } else { "" })
-      self.tab_search_field.set(if ov.ov_scope == "tabs" && ov.intent != "settings" { ov.initial_query } else { "" })
-      self.new_profile_field.set("")
-      self.new_space_field.set("")
-      self.new_folder_field.set("")
+      set_field_if_changed(
+        self.command_bar_field,
+        if ov.intent == "command" && ov.ov_scope != "tabs" { ov.initial_query } else { "" },
+      )
+      set_field_if_changed(
+        self.tab_search_field,
+        if ov.ov_scope == "tabs" && ov.intent != "settings" { ov.initial_query } else { "" },
+      )
+      set_field_if_changed(self.new_profile_field, "")
+      set_field_if_changed(self.new_space_field, "")
+      set_field_if_changed(self.new_folder_field, "")
       self.status_notice.set("")
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
-      self.rename_profile_field.set("")
+      set_field_if_changed(self.rename_profile_field, "")
       self.omnibox_active.v = false
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
-      self.omnibox_matches.set([])
+      if self.omnibox_matches.untracked().length() > 0 {
+        self.omnibox_matches.set([])
+      }
       self.overlay_seq.set(ov.seq)
       if ov.intent != "settings" {
         let target_field = self.active_overlay_field()
@@ -1207,19 +1222,21 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.overlay_intent.set(ov.intent)
       self.overlay_scope.set(ov.ov_scope)
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
-      self.new_profile_field.set("")
-      self.new_space_field.set("")
+      set_field_if_changed(self.new_profile_field, "")
+      set_field_if_changed(self.new_space_field, "")
       if was_open {
-        self.new_folder_field.set("")
+        set_field_if_changed(self.new_folder_field, "")
       }
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
-      self.rename_profile_field.set("")
+      set_field_if_changed(self.rename_profile_field, "")
       self.omnibox_active.v = false
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
-      self.omnibox_matches.set([])
+      if self.omnibox_matches.untracked().length() > 0 {
+        self.omnibox_matches.set([])
+      }
     }
   })
 }
