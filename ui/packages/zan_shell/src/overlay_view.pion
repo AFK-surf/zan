@@ -228,6 +228,16 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
     ("favorite_tab", "Add Current Tab to Favorites", ""),
     ("save_page", "Save Page…", mod_k("S")),
   ]
+  if snap.can_peek_active_url && snap.active_url.trim() != "" {
+    actions.push(("open_current_in_peek", "Open Current Page in Peek", ""))
+  }
+  if snap.peek.open {
+    actions.push(("promote_peek_to_tab", "Open Peek as Tab", ""))
+    if !snap.split_active {
+      actions.push(("open_peek_in_split", "Open Peek in Split View", ""))
+    }
+    actions.push(("close_peek", "Close Peek", ""))
+  }
 
   // Cap Command Bar rows to 5 when empty/filtered so Farview's 12-slot
   // `build_command_bar_overlay` stays strictly under Invar's 64-subscriber fan-out limit.
@@ -485,6 +495,22 @@ fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarIte
       } else if item.id == "save_page" {
         (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
         ov_close(store)
+      } else if item.id == "open_current_in_peek" {
+        let cur = store.snapshot.untracked()
+        let active_url = cur.active_url.trim()
+        ov_close(store)
+        if cur.can_peek_active_url && active_url != "" {
+          (store.invoke)("openPeek", json_obj_str("url", active_url))
+        }
+      } else if item.id == "promote_peek_to_tab" {
+        ov_close(store)
+        (store.invoke)("promotePeekToTab", "{}")
+      } else if item.id == "open_peek_in_split" {
+        ov_close(store)
+        (store.invoke)("openPeekInSplit", "{}")
+      } else if item.id == "close_peek" {
+        ov_close(store)
+        (store.invoke)("closePeek", "{}")
       }
     }
   }

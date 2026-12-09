@@ -38,6 +38,7 @@ class NativeViewHost;
 
 namespace zan {
 
+class ZanPeekWidget;
 class ZanShellView;
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
@@ -61,6 +62,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                   BrowserWindowInterface* browser,
                   tabs::VerticalTabStripStateController* state_controller,
                   views::NativeViewHost* host_view,
+                  ZanPeekWidget* peek,
                   std::string window_id);
   ZanInvarSidebar(const ZanInvarSidebar&) = delete;
   ZanInvarSidebar& operator=(const ZanInvarSidebar&) = delete;
@@ -158,6 +160,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
   raw_ptr<views::NativeViewHost> host_view_;
+  raw_ptr<ZanPeekWidget> peek_ = nullptr;
   raw_ptr<TabStripModel> observed_model_ = nullptr;
   const std::string window_id_;
 
@@ -212,6 +215,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
   base::CallbackListSubscription collapse_subscription_;
+  base::CallbackListSubscription peek_state_subscription_;
   base::OneShotTimer snapshot_coalesce_timer_;
   ZanSnapshotGate snapshot_gate_;
   base::ScopedObservation<ProfileManager, ProfileManagerObserver>

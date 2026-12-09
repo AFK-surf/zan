@@ -87,6 +87,18 @@ pub fn OverlayState::closed() -> OverlayState {
 }
 
 #derive(Eq)
+pub struct PeekState {
+  pub open : Bool
+  pub url : String
+  pub title : String
+  pub loading : Bool
+}
+
+pub fn PeekState::closed() -> PeekState {
+  PeekState::{ open: false, url: "", title: "", loading: false }
+}
+
+#derive(Eq)
 pub struct SidebarSnapshot {
   pub window_id : String
   pub active_profile_id : String
@@ -95,6 +107,7 @@ pub struct SidebarSnapshot {
   pub dark_mode : Bool
   pub active_tab_id : Int
   pub active_url : String
+  pub can_peek_active_url : Bool
   pub can_go_back : Bool
   pub can_go_forward : Bool
   pub top_toolbar_visible : Bool
@@ -104,6 +117,7 @@ pub struct SidebarSnapshot {
   pub top_inset : Int
   pub leading_inset : Int
   pub overlay : OverlayState
+  pub peek : PeekState
   pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
   pub favorites : Array[FavoriteItem]
@@ -122,6 +136,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     dark_mode: false,
     active_tab_id: -1,
     active_url: "",
+    can_peek_active_url: false,
     can_go_back: false,
     can_go_forward: false,
     top_toolbar_visible: false,
@@ -131,6 +146,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     top_inset: 0,
     leading_inset: 0,
     overlay: OverlayState::closed(),
+    peek: PeekState::closed(),
     profiles: [],
     spaces: [],
     favorites: [],
@@ -357,6 +373,16 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
           }
         _ => OverlayState::closed()
       }
+      let peek = match root.get("peek") {
+        Some(codec::Json::Object(pm)) =>
+          PeekState::{
+            open: json_bool(pm, "open", false),
+            url: json_str(pm, "url", ""),
+            title: json_str(pm, "title", ""),
+            loading: json_bool(pm, "loading", false),
+          }
+        _ => PeekState::closed()
+      }
       SidebarSnapshot::{
         window_id: json_str(root, "windowId", ""),
         active_profile_id: json_str(root, "activeProfileId", ""),
@@ -365,6 +391,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         dark_mode: json_bool(root, "darkMode", false),
         active_tab_id: json_int(root, "activeTabId", -1),
         active_url: json_str(root, "activeUrl", ""),
+        can_peek_active_url: json_bool(root, "canPeekActiveUrl", false),
         can_go_back: json_bool(root, "canGoBack", false),
         can_go_forward: json_bool(root, "canGoForward", false),
         top_toolbar_visible: json_bool(root, "topToolbarVisible", false),
@@ -374,6 +401,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
         top_inset: json_int(root, "topInset", 0),
         leading_inset: json_int(root, "leadingInset", 0),
         overlay,
+        peek,
         profiles,
         spaces,
         favorites,

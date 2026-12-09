@@ -9,13 +9,17 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_multi_source_observation.h"
+#include "base/scoped_observation.h"
 #include "base/values.h"
+#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 #include "content/public/browser/web_contents_delegate.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/webview/unhandled_keyboard_event_handler.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
 
+class Profile;
 class BrowserWindowInterface;
 class GURL;
 
@@ -47,7 +51,8 @@ class ZanPeekRootView;
 //
 // Owned by the sidebar `ZanShellView` of the same browser window.
 class ZanPeekWidget : public content::WebContentsDelegate,
-                      public views::WidgetObserver {
+                      public views::WidgetObserver,
+                      public BrowserCollectionObserver {
  public:
   enum class PromoteResult {
     kOk,
@@ -139,8 +144,16 @@ class ZanPeekWidget : public content::WebContentsDelegate,
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetDestroying(views::Widget* widget) override;
 
+  // BrowserCollectionObserver:
+  void OnBrowserClosed(BrowserWindowInterface* browser) override;
+
  private:
+  BrowserWindowInterface* ResolveActiveBrowser() const;
+  BrowserWindowInterface* GetTargetBrowser() const;
   views::Widget* GetBrowserWidget() const;
+  views::Widget* GetActiveMemberWidget() const;
+  void OnActiveProfileChanged(BrowserWindowInterface* host,
+                              Profile* active_profile);
   gfx::Rect GetContentAreaInScreen() const;
   bool EnsureWidget();
   void SyncBounds();
@@ -156,6 +169,11 @@ class ZanPeekWidget : public content::WebContentsDelegate,
 
   raw_ptr<views::View> anchor_view_;
   raw_ptr<BrowserWindowInterface> browser_;
+  // Active Host or Route D Member browser whose Profile created `contents_`.
+  // Strictly pinned for the lifetime of an open Peek so Promote/Navigation
+  // never cross Profile boundaries.
+  raw_ptr<BrowserWindowInterface> target_browser_ = nullptr;
+  raw_ptr<views::Widget> target_widget_ = nullptr;
 
   std::unique_ptr<content::WebContents> contents_;
   std::unique_ptr<views::Widget> widget_;
@@ -170,6 +188,9 @@ class ZanPeekWidget : public content::WebContentsDelegate,
 
   views::UnhandledKeyboardEventHandler unhandled_keyboard_event_handler_;
   base::RepeatingClosureList state_changed_callbacks_;
+  base::CallbackListSubscription window_group_subscription_;
+  base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
+      browser_collection_observation_{this};
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
       widget_observations_{this};
   base::WeakPtrFactory<ZanPeekWidget> weak_factory_{this};

@@ -58,7 +58,7 @@ jobs:
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_peek_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -812,6 +812,8 @@ jobs:
           python ui/scripts/inset_corner_masks_test.py
           if errorlevel 1 exit /b 1
           python ui/scripts/compact_header_policy_test.py
+          if errorlevel 1 exit /b 1
+          python ui/scripts/peek_widget_test.py
           if errorlevel 1 exit /b 1
           "%PIONC%" test ui/packages/zan_shell
           if errorlevel 1 exit /b 1

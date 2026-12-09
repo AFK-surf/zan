@@ -11,11 +11,9 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "cc/paint/paint_flags.h"
-#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
@@ -23,6 +21,8 @@
 #include "chrome/browser/ui/tabs/split_tab_metrics.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/zan/zan_window_group.h"
+#include "components/sessions/core/session_id.h"
 #include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "content/public/browser/file_select_listener.h"
@@ -216,11 +216,24 @@ END_METADATA
 
 ZanPeekWidget::ZanPeekWidget(views::View* anchor_view,
                              BrowserWindowInterface* browser)
-    : anchor_view_(anchor_view), browser_(browser) {}
+    : anchor_view_(anchor_view), browser_(browser) {
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    window_group_subscription_ = mgr->RegisterActiveProfileChangedCallback(
+        base::BindRepeating(&ZanPeekWidget::OnActiveProfileChanged,
+                            base::Unretained(this)));
+  }
+  if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+    browser_collection_observation_.Observe(collection);
+  }
+}
 
 ZanPeekWidget::~ZanPeekWidget() {
+  window_group_subscription_ = {};
+  browser_collection_observation_.Reset();
   widget_observations_.RemoveAllObservations();
   browser_widget_ = nullptr;
+  target_widget_ = nullptr;
+  target_browser_ = nullptr;
   paint_as_active_lock_.reset();
   root_view_ = nullptr;
   if (web_view_) {
@@ -244,14 +257,66 @@ bool ZanPeekWidget::IsAllowedUrl(const GURL& url) {
          (url.SchemeIs(url::kHttpsScheme) || url.SchemeIs(url::kHttpScheme));
 }
 
+BrowserWindowInterface* ZanPeekWidget::ResolveActiveBrowser() const {
+  if (!browser_) {
+    return nullptr;
+  }
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (BrowserWindowInterface* member = group->active_member()) {
+        return member;
+      }
+    }
+  }
+  return browser_;
+}
+
+BrowserWindowInterface* ZanPeekWidget::GetTargetBrowser() const {
+  if (target_browser_) {
+    return target_browser_;
+  }
+  return ResolveActiveBrowser();
+}
+
 views::Widget* ZanPeekWidget::GetBrowserWidget() const {
   views::Widget* widget = anchor_view_ ? anchor_view_->GetWidget() : nullptr;
   return widget ? widget->GetTopLevelWidget() : nullptr;
 }
 
+views::Widget* ZanPeekWidget::GetActiveMemberWidget() const {
+  if (!browser_) {
+    return nullptr;
+  }
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      return group->GetActiveMemberWidget();
+    }
+  }
+  return nullptr;
+}
+
+void ZanPeekWidget::OnActiveProfileChanged(BrowserWindowInterface* host,
+                                           Profile* /*active_profile*/) {
+  if (host != browser_ || (!contents_ && !widget_)) {
+    return;
+  }
+  if (target_browser_ && ResolveActiveBrowser() != target_browser_) {
+    if (contents_ && contents_->NeedToFireBeforeUnload() &&
+        !target_browser_->IsDeleteScheduled() &&
+        target_browser_->GetTabStripModel() &&
+        !target_browser_->GetTabStripModel()->empty()) {
+      if (PromoteToTab(/*activate=*/false)) {
+        return;
+      }
+    }
+    Close();
+  }
+}
+
 gfx::Rect ZanPeekWidget::GetContentAreaInScreen() const {
   gfx::Rect area;
-  if (TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr) {
+  BrowserWindowInterface* target = GetTargetBrowser();
+  if (TabStripModel* model = target ? target->GetTabStripModel() : nullptr) {
     const int active = model->active_index();
     if (active != TabStripModel::kNoTab) {
       // Cover the whole visible page area, i.e. both panes of a split.
@@ -273,6 +338,12 @@ gfx::Rect ZanPeekWidget::GetContentAreaInScreen() const {
   if (!area.IsEmpty()) {
     return area;
   }
+  if (target_widget_ && target_widget_->IsVisible()) {
+    area = target_widget_->GetClientAreaBoundsInScreen();
+    if (!area.IsEmpty()) {
+      return area;
+    }
+  }
   // Fallback: the client area to the right of the sidebar.
   views::Widget* browser_widget = GetBrowserWidget();
   if (!browser_widget) {
@@ -293,17 +364,38 @@ bool ZanPeekWidget::Open(const GURL& url) {
     return false;
   }
   views::Widget* browser_widget = GetBrowserWidget();
-  Profile* profile = browser_->GetProfile();
-  if (!browser_widget || !browser_widget->IsVisible() || !profile) {
+  BrowserWindowInterface* active = ResolveActiveBrowser();
+  Profile* profile = active ? active->GetProfile() : nullptr;
+  if (!browser_widget || !browser_widget->IsVisible() || !active || !profile) {
     return false;
   }
 
+  // Never reuse an existing Peek WebContents across Profiles/Members. If the
+  // previous Peek (even while temporarily hidden with its parent) holds an
+  // unsaved beforeunload page on a live owning browser, preserve it as a
+  // background tab in that owning Profile before opening the new Peek.
+  if (contents_ &&
+      (target_browser_ != active || contents_->GetBrowserContext() != profile)) {
+    if (contents_->NeedToFireBeforeUnload() && target_browser_ &&
+        !target_browser_->IsDeleteScheduled() &&
+        target_browser_->GetTabStripModel() &&
+        !target_browser_->GetTabStripModel()->empty()) {
+      if (!PromoteToTab(/*activate=*/false)) {
+        Close();
+      }
+    } else {
+      Close();
+    }
+  }
+
+  target_browser_ = active;
   if (!contents_) {
     contents_ = content::WebContents::Create(
         content::WebContents::CreateParams(profile));
     contents_->SetDelegate(this);
   }
   if (!EnsureWidget()) {
+    Close();
     return false;
   }
 
@@ -373,6 +465,14 @@ bool ZanPeekWidget::EnsureWidget() {
     browser_widget_ = browser_widget;
     widget_observations_.AddObservation(browser_widget);
   }
+  if (target_browser_ && target_browser_ != browser_) {
+    if (views::Widget* member_widget = GetActiveMemberWidget();
+        member_widget && member_widget != browser_widget &&
+        !widget_observations_.IsObservingSource(member_widget)) {
+      target_widget_ = member_widget;
+      widget_observations_.AddObservation(member_widget);
+    }
+  }
   return true;
 }
 
@@ -397,6 +497,7 @@ void ZanPeekWidget::ShowAndFocus() {
   SyncBounds();
   UpdateControls();
   widget_->Show();
+  widget_->StackAtTop();
   widget_->Activate();
   if (root_view_) {
     root_view_->ApplyWebViewCornerRadii();
@@ -425,13 +526,24 @@ bool ZanPeekWidget::Close() {
   }
   paint_as_active_lock_.reset();
   if (widget_) {
-    widget_observations_.RemoveObservation(widget_.get());
+    if (widget_observations_.IsObservingSource(widget_.get())) {
+      widget_observations_.RemoveObservation(widget_.get());
+    }
     widget_->Hide();
   }
   if (browser_widget_) {
-    widget_observations_.RemoveObservation(browser_widget_);
+    if (widget_observations_.IsObservingSource(browser_widget_)) {
+      widget_observations_.RemoveObservation(browser_widget_);
+    }
     browser_widget_ = nullptr;
   }
+  if (target_widget_) {
+    if (widget_observations_.IsObservingSource(target_widget_)) {
+      widget_observations_.RemoveObservation(target_widget_);
+    }
+    target_widget_ = nullptr;
+  }
+  target_browser_ = nullptr;
   std::unique_ptr<content::WebContents> contents = TakeContents();
   root_view_ = nullptr;
   web_view_ = nullptr;
@@ -463,8 +575,9 @@ void ZanPeekWidget::DeletePending() {
 }
 
 bool ZanPeekWidget::PromoteToTab(bool activate) {
-  TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
-  if (!contents_ || !model) {
+  BrowserWindowInterface* target = GetTargetBrowser();
+  TabStripModel* model = target ? target->GetTabStripModel() : nullptr;
+  if (!contents_ || !target || target->IsDeleteScheduled() || !model) {
     return false;
   }
   const int active = model->active_index();
@@ -487,22 +600,51 @@ bool ZanPeekWidget::RequestClose() {
   if (!widget_ && !contents_) {
     return false;
   }
-  if (browser_ && contents_ && contents_->NeedToFireBeforeUnload()) {
-    // Promote to an active real tab and invoke native tab close so Chromium's
-    // UnloadController shows the standard beforeunload confirmation dialog
-    // instead of silently discarding half-filled forms.
-    BrowserWindowInterface* browser = browser_.get();
+  BrowserWindowInterface* target = GetTargetBrowser();
+  if (target && !target->IsDeleteScheduled() && contents_ &&
+      contents_->NeedToFireBeforeUnload()) {
+    // Promote to an active real tab and close THAT specific WebContents via
+    // TabStripModel so Chromium's UnloadController shows the native
+    // beforeunload dialog without risking closing an unrelated tab if focus or
+    // tab selection changes before the posted task runs.
+    const SessionID target_session_id = target->GetSessionID();
+    base::WeakPtr<content::WebContents> promoted_wc = contents_->GetWeakPtr();
     if (PromoteToTab(/*activate=*/true)) {
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE,
           base::BindOnce(
               [](base::WeakPtr<ZanPeekWidget> self,
-                 BrowserWindowInterface* bwi) {
-                if (self && bwi) {
-                  chrome::ExecuteCommand(bwi, IDC_CLOSE_TAB);
+                 SessionID session_id,
+                 base::WeakPtr<content::WebContents> wc) {
+                if (!self || !session_id.is_valid() || !wc) {
+                  return;
+                }
+                BrowserWindowInterface* live = nullptr;
+                if (auto* collection = GlobalBrowserCollection::GetInstance()) {
+                  collection->ForEach(
+                      [&](BrowserWindowInterface* b) {
+                        if (b && b->GetSessionID() == session_id) {
+                          live = b;
+                          return false;
+                        }
+                        return true;
+                      },
+                      BrowserCollection::Order::kActivation);
+                }
+                if (!live || live->IsDeleteScheduled()) {
+                  return;
+                }
+                if (TabStripModel* model = live->GetTabStripModel()) {
+                  const int idx = model->GetIndexOfWebContents(wc.get());
+                  if (idx != TabStripModel::kNoTab) {
+                    model->CloseWebContentsAt(
+                        idx, TabCloseTypes::CLOSE_USER_GESTURE |
+                                 TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+                  }
                 }
               },
-              weak_factory_.GetWeakPtr(), browser));
+              weak_factory_.GetWeakPtr(), target_session_id,
+              std::move(promoted_wc)));
       return true;
     }
   }
@@ -510,8 +652,9 @@ bool ZanPeekWidget::RequestClose() {
 }
 
 ZanPeekWidget::PromoteResult ZanPeekWidget::PromoteToSplit() {
-  TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
-  if (!contents_ || !model) {
+  BrowserWindowInterface* target = GetTargetBrowser();
+  TabStripModel* model = target ? target->GetTabStripModel() : nullptr;
+  if (!contents_ || !target || target->IsDeleteScheduled() || !model) {
     return PromoteResult::kNotOpen;
   }
   const int active = model->active_index();
@@ -568,7 +711,8 @@ void ZanPeekWidget::NotifyStateChanged() {
 }
 
 bool ZanPeekWidget::CanPromoteToSplit() const {
-  TabStripModel* model = browser_ ? browser_->GetTabStripModel() : nullptr;
+  BrowserWindowInterface* target = GetTargetBrowser();
+  TabStripModel* model = target ? target->GetTabStripModel() : nullptr;
   if (!model) {
     return false;
   }
@@ -588,13 +732,16 @@ void ZanPeekWidget::CloseIfFocusMovedToBrowser() {
     return;
   }
   // Switching to another application keeps Peek; clicking back into this
-  // browser window (sidebar, toolbar, another pane) dismisses it like Arc.
-  // If the page has an active beforeunload handler (unsaved form/editor),
-  // preserve it as a background tab instead of silently discarding user input.
-  if (views::Widget* browser_widget = GetBrowserWidget();
-      browser_widget && browser_widget->IsActive()) {
-    if (contents_ && contents_->NeedToFireBeforeUnload()) {
-      PromoteToTab(/*activate=*/false);
+  // browser window (host sidebar/toolbar or active Route D member pane)
+  // dismisses it like Arc. If the page has an active beforeunload handler
+  // (unsaved form/editor), preserve it as a background tab in its own browser.
+  views::Widget* browser_widget = GetBrowserWidget();
+  views::Widget* member_widget = GetActiveMemberWidget();
+  const bool browser_active = browser_widget && browser_widget->IsActive();
+  const bool member_active = member_widget && member_widget->IsActive();
+  if (browser_active || member_active) {
+    if (contents_ && contents_->NeedToFireBeforeUnload() &&
+        PromoteToTab(/*activate=*/false)) {
       return;
     }
     Close();
@@ -623,7 +770,8 @@ content::WebContents* ZanPeekWidget::OpenURLFromTab(
   // Cmd/Ctrl+click, middle click and window.open-style navigations open as
   // real tabs/popups of this browser window. Everything else (new window, off
   // the record, save-to-disk, ...) is refused.
-  if (!browser_ ||
+  BrowserWindowInterface* target = GetTargetBrowser();
+  if (!target ||
       (params.disposition != WindowOpenDisposition::kNewForegroundTab &&
        params.disposition != WindowOpenDisposition::kNewBackgroundTab &&
        params.disposition != WindowOpenDisposition::kNewPopup)) {
@@ -633,7 +781,7 @@ content::WebContents* ZanPeekWidget::OpenURLFromTab(
   // (initiator origin/frame/process, referrer, is_renderer_initiated, user
   // gesture, post data, source SiteInstance) exactly as Chrome's own tab
   // delegate does, instead of a browser-initiated OpenGURL().
-  NavigateParams nav_params(browser_.get(), params.url, params.transition);
+  NavigateParams nav_params(target, params.url, params.transition);
   nav_params.FillNavigateParamsFromOpenURLParams(params);
   // The Peek WebContents is not a tab of this window; don't let the navigator
   // treat it as the source tab for placement/opener bookkeeping.
@@ -654,14 +802,15 @@ content::WebContents* ZanPeekWidget::AddNewContents(
     bool user_gesture,
     bool* was_blocked) {
   // Peek has no popup-blocker tab helper, so only honor user-initiated
-  // window.open()/target=_blank, and hand them to the browser as real tabs.
-  if (!user_gesture || !browser_) {
+  // window.open()/target=_blank, and hand them to the owning browser as real tabs.
+  BrowserWindowInterface* target = GetTargetBrowser();
+  if (!user_gesture || !target) {
     if (was_blocked) {
       *was_blocked = true;
     }
     return nullptr;
   }
-  return chrome::AddWebContents(browser_.get(), source, std::move(new_contents),
+  return chrome::AddWebContents(target, source, std::move(new_contents),
                                 target_url, disposition, window_features);
 }
 
@@ -769,27 +918,55 @@ bool ZanPeekWidget::CheckMediaAccessPermission(
 
 void ZanPeekWidget::OnWidgetBoundsChanged(views::Widget* widget,
                                           const gfx::Rect& new_bounds) {
-  if (widget == browser_widget_ && IsOpen()) {
+  if ((widget == browser_widget_ || widget == target_widget_) && IsOpen()) {
     SyncBounds();
   }
 }
 
 void ZanPeekWidget::OnWidgetActivationChanged(views::Widget* widget,
                                               bool active) {
-  if (widget != widget_.get() || active) {
+  if (widget == widget_.get() && !active) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&ZanPeekWidget::CloseIfFocusMovedToBrowser,
+                       weak_factory_.GetWeakPtr()),
+        kDeactivationSettleDelay);
     return;
   }
-  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-      FROM_HERE,
-      base::BindOnce(&ZanPeekWidget::CloseIfFocusMovedToBrowser,
-                     weak_factory_.GetWeakPtr()),
-      kDeactivationSettleDelay);
+  // Returning from another application directly to the Host or Member window
+  // after the initial deactivation settle delay expired must also dismiss Peek
+  // (while focusing Command Bar or another app keeps Peek open).
+  if ((widget == browser_widget_ || widget == target_widget_) && active &&
+      IsOpen() && !widget_->IsActive()) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&ZanPeekWidget::CloseIfFocusMovedToBrowser,
+                       weak_factory_.GetWeakPtr()),
+        kDeactivationSettleDelay);
+  }
 }
 
 void ZanPeekWidget::OnWidgetDestroying(views::Widget* widget) {
-  if (widget == browser_widget_ || widget == widget_.get()) {
-    // Either the browser window is closing (tear Peek down with it) or the
-    // Peek window was closed natively; both end Peek.
+  if (widget == browser_widget_ || widget == target_widget_ ||
+      widget == widget_.get()) {
+    // Either the browser/member window is closing (tear Peek down with it) or
+    // the Peek window was closed natively; both end Peek.
+    Close();
+  }
+}
+
+void ZanPeekWidget::OnBrowserClosed(BrowserWindowInterface* browser) {
+  bool matched = false;
+  if (browser == target_browser_) {
+    target_browser_ = nullptr;
+    matched = true;
+  }
+  if (browser == browser_) {
+    browser_ = nullptr;
+    target_browser_ = nullptr;
+    matched = true;
+  }
+  if (matched) {
     Close();
   }
 }

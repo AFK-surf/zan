@@ -42,6 +42,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
+#include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
@@ -737,14 +738,21 @@ ZanInvarSidebar::ZanInvarSidebar(
     BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller,
     views::NativeViewHost* host_view,
+    ZanPeekWidget* peek,
     std::string window_id)
     : shell_view_(shell_view),
       browser_(browser),
       state_controller_(state_controller),
       host_view_(host_view),
+      peek_(peek),
       window_id_(std::move(window_id)) {
   if (browser_) {
     LiveSidebarsByHost()[browser_] = this;
+  }
+  if (peek_) {
+    peek_state_subscription_ =
+        peek_->RegisterStateChangedCallback(base::BindRepeating(
+            &ZanInvarSidebar::PushSnapshot, base::Unretained(this)));
   }
 }
 
@@ -759,6 +767,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
     observed_model_ = nullptr;
   }
   snapshot_coalesce_timer_.Stop();
+  peek_state_subscription_ = {};
   collapse_subscription_ = {};
   window_group_subscription_ = {};
   shared_store_subscription_ = {};
@@ -2751,6 +2760,68 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "openPeek") {
+    if (!peek_) {
+      Reply(reply_surface_id, req_id, false, base::Value("peek_unavailable"));
+      return;
+    }
+    const std::string* raw_url = params.FindString("url");
+    const GURL url = raw_url ? GURL(*raw_url) : GURL();
+    if (!ZanPeekWidget::IsAllowedUrl(url)) {
+      Reply(reply_surface_id, req_id, false,
+            base::Value("peek_url_not_allowed"));
+      return;
+    }
+    if (!peek_->Open(url)) {
+      Reply(reply_surface_id, req_id, false, base::Value("peek_unavailable"));
+      return;
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "closePeek") {
+    Reply(reply_surface_id, req_id, true,
+          base::Value(peek_ && peek_->RequestClose()));
+    return;
+  }
+
+  if (method == "promotePeekToTab") {
+    if (!peek_ || !peek_->IsOpen()) {
+      Reply(reply_surface_id, req_id, false, base::Value("peek_not_open"));
+      return;
+    }
+    if (!peek_->PromoteToTab()) {
+      Reply(reply_surface_id, req_id, false, base::Value("peek_unavailable"));
+      return;
+    }
+    Reply(reply_surface_id, req_id, true, base::Value(true));
+    return;
+  }
+
+  if (method == "openPeekInSplit") {
+    if (!peek_ || !peek_->IsOpen()) {
+      Reply(reply_surface_id, req_id, false, base::Value("peek_not_open"));
+      return;
+    }
+    switch (peek_->PromoteToSplit()) {
+      case ZanPeekWidget::PromoteResult::kOk:
+        Reply(reply_surface_id, req_id, true, base::Value(true));
+        return;
+      case ZanPeekWidget::PromoteResult::kNotOpen:
+        Reply(reply_surface_id, req_id, false, base::Value("peek_not_open"));
+        return;
+      case ZanPeekWidget::PromoteResult::kNoActiveTab:
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      case ZanPeekWidget::PromoteResult::kActiveTabAlreadySplit:
+        Reply(reply_surface_id, req_id, false,
+              base::Value("active_tab_already_split"));
+        return;
+    }
+    return;
+  }
+
   if (method == "deleteProfile") {
     Profile* host_profile = browser_->GetProfile();
     Profile* active_profile = active_browser->GetProfile();
@@ -3049,6 +3120,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   bool can_go_back = false;
   bool can_go_forward = false;
   bool split_active = false;
+  bool can_peek_active_url = false;
   std::string active_url;
 
   if (BrowserWindowInterface* active_browser = GetActiveBrowser()) {
@@ -3090,6 +3162,8 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         if (i == active_index) {
           active_tab_id = tab_id;
           active_url = url;
+          can_peek_active_url =
+              ZanPeekWidget::IsAllowedUrl(wc->GetVisibleURL());
           split_active = in_split;
           can_go_back = wc->GetController().CanGoBack();
           can_go_forward = wc->GetController().CanGoForward();
@@ -3101,10 +3175,14 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
 
   snap.Set("activeTabId", active_tab_id);
   snap.Set("activeUrl", active_url);
+  snap.Set("canPeekActiveUrl", can_peek_active_url);
   snap.Set("splitActive", split_active);
   snap.Set("canGoBack", can_go_back);
   snap.Set("canGoForward", can_go_forward);
   snap.Set("tabs", std::move(tabs));
+  if (peek_) {
+    snap.Set("peek", peek_->SerializeState());
+  }
   return snap;
 }
 

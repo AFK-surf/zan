@@ -49,7 +49,7 @@ ZanShellView::ZanShellView(
 
   invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
   invar_sidebar_ = std::make_unique<ZanInvarSidebar>(
-      this, browser, state_controller, invar_host_, window_id_);
+      this, browser, state_controller, invar_host_, peek_.get(), window_id_);
   if (!invar_sidebar_->Init()) {
     invar_sidebar_.reset();
     // Release shortcut interception so Cmd+L / Cmd+T / Cmd+K fall through to

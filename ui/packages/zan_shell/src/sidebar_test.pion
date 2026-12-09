@@ -1931,3 +1931,94 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
   )
   tpl.dispose()
 }
+
+test "B07 native Peek snapshot decoding and Command Bar actions (openPeek, promote, split, close, SSOT eligibility)" {
+  // 1. parse_snapshot_json decodes peek + canPeekActiveUrl and defaults to closed/false when omitted.
+  let s_closed = parse_snapshot_json("{\"activeTabId\":1,\"activeUrl\":\"https://docs.example.com/guide\"}")
+  debug_assert(
+    !s_closed.peek.open && s_closed.peek.url == "" && !s_closed.peek.loading && !s_closed.can_peek_active_url,
+    "omitted peek & canPeekActiveUrl default to closed/false",
+  )
+
+  let s_open = parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeUrl\":\"https://docs.example.com/guide\",\"canPeekActiveUrl\":true,\"peek\":{\"open\":true,\"url\":\"https://example.org/spec\",\"title\":\"Spec\",\"loading\":true}}",
+  )
+  debug_assert(
+    s_open.can_peek_active_url && s_open.peek.open &&
+      s_open.peek.url == "https://example.org/spec" &&
+      s_open.peek.title == "Spec" && s_open.peek.loading,
+    "peek snapshot fields and canPeekActiveUrl must decode accurately",
+  )
+
+  // 2. Command Bar with canPeekActiveUrl=true & Peek closed: lists Open Current Page in Peek;
+  //    executing closes overlay BEFORE invoking openPeek so Hide() never steals focus back.
+  let calls : Array[String] = []
+  let store = SidebarStore::new(230, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeUrl\":\"https://docs.example.com/guide\",\"canPeekActiveUrl\":true,\"splitActive\":false,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"},\"tabs\":[{\"id\":1,\"title\":\"Guide\",\"url\":\"https://docs.example.com/guide\"}]}",
+  ))
+  store.command_bar_field.set("Open Current Page in Peek")
+  let items_open = ov_build_command_bar_items(store)
+  debug_assert(
+    items_open.length() >= 1 && items_open[0].id == "open_current_in_peek",
+    "Command Bar must expose open_current_in_peek when canPeekActiveUrl is true",
+  )
+  calls.clear()
+  ov_execute_command_bar_item(store, items_open[0])
+  debug_assert(
+    calls.length() == 2 && calls[0] == "overlayClose:{}" &&
+      calls[1] == "openPeek:{\"url\":\"https://docs.example.com/guide\"}",
+    "open_current_in_peek must emit overlayClose before openPeek, got " + calls.join(","),
+  )
+
+  // 3. When host SSOT sets canPeekActiveUrl=false (e.g. chrome://, file://, malformed host),
+  //    Command Bar MUST NOT list Open Current Page in Peek.
+  for bad_url in ["chrome://settings", "file:///etc/passwd", "https://?q", "https://#frag", "http://:80", "https://exa mple.test", ""] {
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"activeTabId\":1,\"activeUrl\":\"" + bad_url + "\",\"canPeekActiveUrl\":false,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"all\"}}",
+    ))
+    store.command_bar_field.set("peek")
+    let bad_items = ov_build_command_bar_items(store)
+    for it in bad_items {
+      debug_assert(it.id != "open_current_in_peek", "ineligible URL '" + bad_url + "' must not list open_current_in_peek")
+    }
+  }
+
+  // 4. When Peek is open and active tab is not split: all three management actions work,
+  //    and Close Peek carries NO misleading Esc shortcut hint (Esc closes Command Bar).
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeUrl\":\"https://docs.example.com\",\"canPeekActiveUrl\":true,\"splitActive\":false,\"peek\":{\"open\":true,\"url\":\"https://example.org/spec\",\"title\":\"Spec\",\"loading\":false},\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"command\",\"scope\":\"all\"}}",
+  ))
+  for pair in [
+    ("Open Peek as Tab", "promote_peek_to_tab", "promotePeekToTab:{}"),
+    ("Open Peek in Split View", "open_peek_in_split", "openPeekInSplit:{}"),
+    ("Close Peek", "close_peek", "closePeek:{}"),
+  ] {
+    let (query, expected_id, expected_rpc) = pair
+    store.command_bar_field.set(query)
+    let act_items = ov_build_command_bar_items(store)
+    debug_assert(
+      act_items.length() >= 1 && act_items[0].id == expected_id,
+      "open Peek must surface action '" + expected_id + "' for query '" + query + "'",
+    )
+    if expected_id == "close_peek" {
+      debug_assert(act_items[0].shortcut == "", "Close Peek must not display misleading Esc hint")
+    }
+    calls.clear()
+    ov_execute_command_bar_item(store, act_items[0])
+    debug_assert(
+      calls.length() == 2 && calls[0] == "overlayClose:{}" && calls[1] == expected_rpc,
+      expected_id + " must emit overlayClose then " + expected_rpc + ", got " + calls.join(","),
+    )
+  }
+
+  // 5. When active tab is already in Split View, Open Peek in Split View is hidden.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"activeTabId\":1,\"activeUrl\":\"https://docs.example.com\",\"canPeekActiveUrl\":true,\"splitActive\":true,\"peek\":{\"open\":true,\"url\":\"https://example.org/spec\",\"title\":\"Spec\",\"loading\":false},\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"command\",\"scope\":\"all\"}}",
+  ))
+  store.command_bar_field.set("Open Peek in Split View")
+  let split_items = ov_build_command_bar_items(store)
+  for it in split_items {
+    debug_assert(it.id != "open_peek_in_split", "open_peek_in_split must stay hidden when splitActive is true")
+  }
+}

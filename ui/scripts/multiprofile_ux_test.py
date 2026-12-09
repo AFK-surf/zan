@@ -289,6 +289,7 @@ struct Widget {
   int activate_calls = 0;
   bool IsActive() const { return active; }
   bool IsVisible() const { return visible; }
+  bool IsOpen() const { return visible; }
   void Show() { visible = true; ++show_calls; }
   void Hide() { visible = false; ++hide_calls; }
   void Activate() { active = true; ++activate_calls; }
@@ -472,7 +473,7 @@ struct OverlayHarness {
 """
     + take(
         OVERLAY_SRC.split("bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {", 1)[1],
-        "  if (restore_member_focus) {",
+        "  if (restore_member_focus && !(peek_ && peek_->IsOpen())) {",
         "  if (invar_surface_id_ > 0) {",
     )
     + r"""
@@ -537,7 +538,7 @@ struct RenameHarness {
     + take(
         SIDEBAR_SRC,
         '  if (method == "renameProfile") {',
-        '  if (method == "deleteProfile") {',
+        '  if (method == "openPeek") {',
     )
     + r"""
   }
@@ -773,9 +774,16 @@ int main() {
     Expect(ov.hide_calls == prior_hide + 1 && mem_w.activate_calls == prior_act,
            "2c: focus handoff to Host or Peek hides overlay with 0 Member Activate() calls");
   }
-  // Explicit dismissal (Esc / Done / overlayClose) DOES return focus to visible Member:
+  // Explicit dismissal while Peek is open must NOT steal focus back to Member:
   mem_w.active = false;
   mem_w.visible = true;
+  peek_w.visible = true;
+  int prior_act_peek = mem_w.activate_calls;
+  ov.Hide();
+  Expect(mem_w.activate_calls == prior_act_peek,
+         "2d-peek: explicit Hide() preserves focus when Peek is open");
+  // Explicit dismissal (Esc / Done / overlayClose) with Peek closed DOES return focus to visible Member:
+  peek_w.visible = false;
   int prior_act = mem_w.activate_calls;
   ov.Hide();
   Expect(mem_w.activate_calls == prior_act + 1,

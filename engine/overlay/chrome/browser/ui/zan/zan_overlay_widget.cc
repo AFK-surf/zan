@@ -266,7 +266,7 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {
   }
   widget_->Hide();
   paint_as_active_lock_.reset();
-  if (restore_member_focus) {
+  if (restore_member_focus && !(peek_ && peek_->IsOpen())) {
     if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
       if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
         if (views::Widget* mw = group->GetActiveMemberWidget();
