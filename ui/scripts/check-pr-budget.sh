@@ -86,14 +86,37 @@ if [ "$BASE_OK" -eq 1 ]; then
     fi
   fi
 
-  # 4. Non-test production line delta report.
+  # 4. Non-test production line delta & separate executable verifier line delta report.
   PROD_ADDED="$(git -C "$ROOT" diff --numstat "$BASE_REF" -- . \
     ':!*test*' ':!*smoke*' ':!*probe*' ':!*e2e*' ':!*.lock' ':!package-lock.json' \
     | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')"
-  echo "PR_BUDGET_STATS: non_test_added=${PROD_ADDED} (target <= 1200)"
+  VERIFIER_ADDED="$(git -C "$ROOT" diff --numstat "$BASE_REF" -- \
+    'engine/scripts/e2e-*.mjs' 'engine/scripts/probe-*.mjs' \
+    ':!*test*' \
+    | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { print s + 0 }')"
+  echo "PR_BUDGET_STATS: non_test_added=${PROD_ADDED} (target <= 1200) verifier_added=${VERIFIER_ADDED}"
   if [ "$PROD_ADDED" -gt 1200 ]; then
     echo "WARNING: non-test diff (+${PROD_ADDED} lines) exceeds AGENTS.md §4 1,200-line single-domain target." >&2
   fi
+fi
+
+# 2b. If ui/deps/invar exists locally, verify its git metadata and exact 40-char HEAD match ui/deps.env INVAR_REV.
+if [ -d "$ROOT/ui/deps/invar" ]; then
+  if [ ! -e "$ROOT/ui/deps/invar/.git" ]; then
+    echo "ERROR: local ui/deps/invar exists without git metadata (.git missing); cannot prove INVAR_REV provenance." >&2
+    exit 1
+  fi
+  PIN_INVAR="$(grep -E '^INVAR_REV=' "$ROOT/ui/deps.env" | cut -d= -f2 | tr -d '[:space:]')"
+  if ! printf '%s\n' "$PIN_INVAR" | grep -qE '^[0-9a-f]{40}$'; then
+    echo "ERROR: ui/deps.env INVAR_REV (${PIN_INVAR:-missing}) must be a full 40-char commit SHA (required by fetch-deps.sh)." >&2
+    exit 1
+  fi
+  ACTUAL_INVAR="$(git -C "$ROOT/ui/deps/invar" rev-parse HEAD 2>/dev/null || true)"
+  if [ "$ACTUAL_INVAR" != "$PIN_INVAR" ]; then
+    echo "ERROR: local ui/deps/invar HEAD (${ACTUAL_INVAR:-missing}) does not match ui/deps.env INVAR_REV (${PIN_INVAR}). Update ui/deps/invar cleanly to ${PIN_INVAR} (or run bash ui/scripts/fetch-deps.sh on a clean checkout)." >&2
+    exit 1
+  fi
+  echo "INVAR_PIN_CHECK_OK: ${ACTUAL_INVAR:0:12}"
 fi
 
 # 3. Pure C++20 offline modules must stay clean under -Wunsafe-buffer-usage -Werror.
