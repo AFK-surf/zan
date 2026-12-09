@@ -79,4 +79,58 @@ func TestWindowsCommandLine_SingleArgumentVerbatimForwarding(t *testing.T) {
 	if !strings.HasSuffix(cmdNative, " --single-argument https://example.com/?a=1&b=2") {
 		t.Fatalf("native GPU launch mutated --single-argument tail:\n%s", cmdNative)
 	}
+	if !strings.Contains(cmdNative, " --no-first-run ") {
+		t.Fatalf("A02: fresh ZanLauncher launch must inject --no-first-run before URL/--single-argument, got:\n%s", cmdNative)
+	}
+
+	// A02 edge cases: do not duplicate --no-first-run, respect explicit --force-first-run,
+	// and ignore flags placed after `--` end-of-flags separator.
+	cmdAlready := BuildWindowsChromeCmdLine(
+		`C:\Zan\app-0.3.4\chrome.exe`, "", `C:\Default\User Data`,
+		`ZanLauncher.exe --no-first-run https://example.com/`,
+	)
+	if strings.Count(cmdAlready, "--no-first-run") != 1 {
+		t.Fatalf("expected single --no-first-run, got:\n%s", cmdAlready)
+	}
+
+	cmdForced := BuildWindowsChromeCmdLine(
+		`C:\Zan\app-0.3.4\chrome.exe`, "", `C:\Default\User Data`,
+		`ZanLauncher.exe --force-first-run https://example.com/`,
+	)
+	if strings.Contains(cmdForced, "--no-first-run") {
+		t.Fatalf("--force-first-run must suppress --no-first-run injection, got:\n%s", cmdForced)
+	}
+
+	cmdAfterDoubleDash := BuildWindowsChromeCmdLine(
+		`C:\Zan\app-0.3.4\chrome.exe`, "", `C:\Default\User Data`,
+		`ZanLauncher.exe -- --force-first-run`,
+	)
+	if !strings.Contains(cmdAfterDoubleDash, " --no-first-run -- --force-first-run") {
+		t.Fatalf("positional args after -- must not suppress --no-first-run, got:\n%s", cmdAfterDoubleDash)
+	}
+
+	// End-to-end ExtractUserDataDir -> BuildWindowsChromeCmdLine: positional
+	// `--user-data-dir=...` after `--` MUST NOT override default userDataDir.
+	rawPositionalUD := `ZanLauncher.exe -- --user-data-dir=Positional`
+	posBefore, _ := SplitWindowsCommandLine(rawPositionalUD)
+	resolvedUD := ExtractUserDataDir(posBefore, `C:\Default\User Data`)
+	if resolvedUD != `C:\Default\User Data` {
+		t.Fatalf("ExtractUserDataDir wrongly promoted positional arg after --: got %q", resolvedUD)
+	}
+	cmdPositionalUD := BuildWindowsChromeCmdLine(`C:\Zan\app-0.3.4\chrome.exe`, "", resolvedUD, rawPositionalUD)
+	wantPositional := `C:\Zan\app-0.3.4\chrome.exe "--user-data-dir=C:\Default\User Data" --no-first-run -- --user-data-dir=Positional`
+	if cmdPositionalUD != wantPositional {
+		t.Fatalf("positional --user-data-dir after -- mutated:\ngot:  %s\nwant: %s", cmdPositionalUD, wantPositional)
+	}
+
+	// Bare `--user-data-dir` (no `=`) must NOT consume the next token (matching Chromium base::CommandLine).
+	for _, rawBare := range []string{
+		`ZanLauncher.exe --user-data-dir -- https://example.test`,
+		`ZanLauncher.exe --user-data-dir Work`,
+	} {
+		bareBefore, _ := SplitWindowsCommandLine(rawBare)
+		if got := ExtractUserDataDir(bareBefore, `C:\Default\User Data`); got != `C:\Default\User Data` {
+			t.Fatalf("bare --user-data-dir in %q wrongly consumed next token: got %q", rawBare, got)
+		}
+	}
 }

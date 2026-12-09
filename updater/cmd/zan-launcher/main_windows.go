@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/AFK-surf/zan/updater/internal/platform"
@@ -37,15 +36,9 @@ func main() {
 	versionFile := filepath.Join(appDir, "zan-version.json")
 	updaterExe := filepath.Join(appDir, "zan-updater.exe")
 
-	userDataDir := defaultWinUserDataDir()
 	rawCmdLine := platform.GetRawWindowsCommandLine()
 	beforeArgs, _ := platform.SplitWindowsCommandLine(rawCmdLine)
-	for _, a := range beforeArgs {
-		if strings.HasPrefix(a, "--user-data-dir=") {
-			userDataDir = strings.TrimPrefix(a, "--user-data-dir=")
-			break
-		}
-	}
+	userDataDir := platform.ExtractUserDataDir(beforeArgs, defaultWinUserDataDir())
 
 	paths := state.NewPaths(userDataDir)
 	if activeDirName != "" {

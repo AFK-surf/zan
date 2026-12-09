@@ -41,6 +41,9 @@ static bool parent_dir(const char* src, char* dst, size_t dst_sz) {
 static bool has_flag(int argc, char** argv, const char* prefix) {
   size_t plen = strlen(prefix);
   for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--") == 0) {
+      return false;
+    }
     if (strncmp(argv[i], prefix, plen) == 0 &&
         (argv[i][plen] == '=' || argv[i][plen] == '\0')) {
       return true;
@@ -52,6 +55,9 @@ static bool has_flag(int argc, char** argv, const char* prefix) {
 static const char* find_flag_value(int argc, char** argv, const char* prefix) {
   size_t plen = strlen(prefix);
   for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--") == 0) {
+      return NULL;
+    }
     if (strncmp(argv[i], prefix, plen) == 0 && argv[i][plen] == '=') {
       return argv[i] + plen + 1;
     }
@@ -354,7 +360,12 @@ int main(int argc, char** argv) {
     spawn_detached(updater_bin, check_argv);
   }
 
-  int new_argc = argc + (inject_shell ? 1 : 0) + (inject_user_data ? 1 : 0);
+  bool inject_no_first_run =
+      !has_flag(argc, argv, "--no-first-run") &&
+      !has_flag(argc, argv, "--force-first-run");
+
+  int new_argc = argc + (inject_shell ? 1 : 0) + (inject_user_data ? 1 : 0) +
+                 (inject_no_first_run ? 1 : 0);
   char** new_argv = (char**)calloc((size_t)new_argc + 1, sizeof(char*));
   if (!new_argv) {
     fprintf(stderr, "ZanLauncher: out of memory\n");
@@ -368,6 +379,9 @@ int main(int argc, char** argv) {
   }
   if (inject_user_data) {
     new_argv[idx++] = user_data_flag;
+  }
+  if (inject_no_first_run) {
+    new_argv[idx++] = (char*)"--no-first-run";
   }
   for (int i = 1; i < argc; i++) {
     new_argv[idx++] = argv[i];
