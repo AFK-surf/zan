@@ -779,6 +779,7 @@ pub struct SidebarStore {
   pub visible_archived_ids : signals::Signal[Array[String]]
   pub tabs_by_id : signals::Ref[Map[Int, TabItem]]
   pub live_tab_ids : signals::Keyed[Int]
+  pub visible_tab_ids : signals::Keyed[Int]
   pub tab_signals : Map[Int, signals::Signal[TabItem]]
   pub profile_signals : Map[String, signals::Signal[ProfileItem]]
   pub space_signals : Map[String, signals::Signal[SpaceItem]]
@@ -865,6 +866,7 @@ pub fn SidebarStore::new(
     visible_archived_ids: signals::signal([]),
     tabs_by_id: signals::ref_new(Map::new()),
     live_tab_ids: signals::keyed(),
+    visible_tab_ids: signals::keyed(),
     tab_signals: Map::new(),
     profile_signals: Map::new(),
     space_signals: Map::new(),
@@ -1298,6 +1300,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
 
   let index : Map[Int, TabItem] = Map::new()
   let next_live_ids : Array[Int] = []
+  let next_visible_ids : Array[Int] = []
   let next_pinned : Array[Int] = []
   let next_unpinned : Array[Int] = []
   for t in snap.tabs {
@@ -1317,6 +1320,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     if !in_active_space {
       continue
     }
+    next_visible_ids.push(t.id)
     if t.folder_id != "" && seen_folders.contains(t.folder_id) {
       match tabs_by_folder.get(t.folder_id) {
         Some(arr) => arr.push(t.id)
@@ -1342,6 +1346,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   self.tabs_by_id.v = index
   self.live_tab_ids.set(next_live_ids)
+  self.visible_tab_ids.set(next_visible_ids)
   // Evict closed tabs from fine-grained signal cache and invalidate any existing subscribers.
   let stale_tabs : Array[Int] = []
   for tid in self.tab_signals.keys() {
