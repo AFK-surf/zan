@@ -89,6 +89,7 @@ constexpr int IDC_SAVE_PAGE = 35004;
 constexpr int IDC_TAB_SEARCH = 40275;
 constexpr int IDC_TOGGLE_VERTICAL_TABS = 40299;
 constexpr int IDC_OPTIONS = 40015;
+constexpr int IDC_COPY_URL = 35001;
 constexpr int IDC_MANAGE_EXTENSIONS = 40022;
 constexpr int IDC_BACK = 33000;
 constexpr int IDC_FORWARD = 33001;
@@ -1104,7 +1105,7 @@ def verify_mac_menu_contracts() -> None:
     assert "IDC_SAVE_PAGE" not in HOOKS_SRC
     assert 'base::Value("profile_switch_failed")' in SIDEBAR_SRC
     patches_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
-    assert "ZAN_SHORTCUT_INTERCEPT_V2" in patches_src
+    assert "ZAN_SHORTCUT_INTERCEPT_V3" in patches_src
     assert "ExecuteCommandWithDisposition(" in patches_src
 
 
@@ -2459,12 +2460,251 @@ int main() {
         subprocess.run([str(exe_path)], check=True)
 
 
+def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
+    shell_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text(encoding="utf-8")
+    hooks_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_hooks.cc").read_text(encoding="utf-8")
+    patches_js = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    assert 'case IDC_COPY_URL:\n      return "copy_url";' in hooks_cc
+    # global_keyboard_shortcuts_mac.mm must NEVER remap Cmd+Shift+C globally
+    mac_sc = patches_js[patches_js.index('patchFile(\n  "chrome/browser/global_keyboard_shortcuts_mac.mm"'):patches_js.index('patchFile(\n  "chrome/browser/ui/views/frame/browser_caption_button_container_win.h"')]
+    assert "IDC_COPY_URL" not in mac_sc and "kVK_ANSI_C" not in mac_sc
+    start = shell_cc.index('  if (action == "copy_url") {')
+    end = shell_cc.index('  if (!overlay_) {', start)
+    copy_block = shell_cc[start:end]
+    bcc_patch = patches_js[patches_js.index("ZAN_SHORTCUT_INTERCEPT_V3: Keep IDC_COPY_URL"):patches_js.index("browser_command_controller:sync_copy_url_policy_v3")]
+    bcc_sync_block = bcc_patch[bcc_patch.index("if (!is_locked_fullscreen_)"):bcc_patch.index("}`,") + 1]
+    probe_src = (
+        r"""
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
+
+#define BUILDFLAG(x) 0
+constexpr int IDC_COPY_URL = 35001;
+namespace prefs {
+constexpr const char* kDesktopSharingHubEnabled = "sharing_hub.desktop_sharing_hub_enabled";
+}
+struct PrefService {
+  bool sharing_enabled = true;
+  bool GetBoolean(const char* name) const {
+    assert(std::string(name) == prefs::kDesktopSharingHubEnabled);
+    return sharing_enabled;
+  }
+};
+struct Profile {
+  PrefService prefs;
+  PrefService* GetPrefs() { return &prefs; }
+};
+struct GURL {
+  std::string s;
+  bool is_valid() const { return !s.empty(); }
+  bool IsAboutBlank() const { return zan::IsAboutBlankSpec(s); }
+  const std::string& spec() const { return s; }
+};
+namespace content {
+struct WebContents {
+  GURL visible;
+  GURL committed;
+  const GURL& GetVisibleURL() const { return visible; }
+  const GURL& GetLastCommittedURL() const { return committed; }
+};
+}
+struct TabStripModel {
+  content::WebContents* wc = nullptr;
+  content::WebContents* GetActiveWebContents() const { return wc; }
+};
+struct BrowserWindowInterface {
+  bool copy_url_command_enabled = true;
+  bool is_web_app = false;
+  Profile profile;
+  TabStripModel model;
+  TabStripModel* GetTabStripModel() { return &model; }
+  Profile* GetProfile() { return &profile; }
+};
+static bool IsWebAppOrCustomTab(BrowserWindowInterface* b) {
+  return b && b->is_web_app;
+}
+struct FakeCommandUpdater {
+  BrowserWindowInterface* b = nullptr;
+  void UpdateCommandEnabled(int cmd, bool enabled) {
+    assert(cmd == IDC_COPY_URL);
+    b->copy_url_command_enabled = enabled;
+  }
+};
+struct FakeCommandController {
+  BrowserWindowInterface* browser_ = nullptr;
+  FakeCommandUpdater updater_{};
+  FakeCommandUpdater* command_updater_ = &updater_;
+  bool is_locked_fullscreen_ = false;
+  void Init(BrowserWindowInterface* b) {
+    browser_ = b;
+    updater_.b = b;
+    b->copy_url_command_enabled =
+        IsWebAppOrCustomTab(b) || b->profile.prefs.sharing_enabled;
+  }
+  void UpdateActionsForSharingHubPolicy() {
+    const bool sharing_enabled =
+        browser_->profile.prefs.GetBoolean(prefs::kDesktopSharingHubEnabled);
+"""
+        + bcc_sync_block
+        + r"""
+  }
+};
+namespace chrome {
+static bool IsCommandEnabled(BrowserWindowInterface* b, int cmd) {
+  return b && cmd == IDC_COPY_URL && b->copy_url_command_enabled;
+}
+}
+namespace base {
+static std::string UTF8ToUTF16(const std::string& s) { return s; }
+}
+static std::string g_clipboard;
+static int g_clipboard_writes = 0;
+namespace ui {
+enum class ClipboardBuffer { kCopyPaste };
+struct ScopedClipboardWriter {
+  explicit ScopedClipboardWriter(ClipboardBuffer) {}
+  void WriteText(const std::string& s) { g_clipboard = s; ++g_clipboard_writes; }
+};
+}
+struct ZanWindowGroup {
+  BrowserWindowInterface* member = nullptr;
+  BrowserWindowInterface* active_member() const { return member; }
+};
+struct ZanWindowGroupManager {
+  ZanWindowGroup* group = nullptr;
+  static ZanWindowGroupManager* GetInstance() {
+    static ZanWindowGroupManager mgr;
+    return &mgr;
+  }
+  ZanWindowGroup* GetGroupForHost(BrowserWindowInterface*) { return group; }
+};
+using zan::ShouldCopyTabUrl;
+struct FakeShellView {
+  BrowserWindowInterface* browser_ = nullptr;
+  std::string last_toast;
+  int toast_calls = 0;
+  void ShowToast(const std::string& msg) { last_toast = msg; ++toast_calls; }
+  bool HandleCopyUrl(const std::string& action) {
+"""
+        + copy_block
+        + r"""
+    return false;
+  }
+};
+int main() {
+  BrowserWindowInterface host, member;
+  FakeCommandController host_cc, member_cc;
+  content::WebContents host_wc{{"https://host.example/a#top"}, {"https://host.example/a#top"}};
+  content::WebContents member_wc{{"https://member.example/b?k=1#frag"}, {"https://member.example/b?k=1#frag"}};
+  host.model.wc = &host_wc;
+  member.model.wc = &member_wc;
+  ZanWindowGroup grp;
+  ZanWindowGroupManager::GetInstance()->group = &grp;
+  FakeShellView sv;
+  sv.browser_ = &host;
+
+  // 1. Host disabled, active Route D Member enabled -> copies Member URL (preserving fragment).
+  host.profile.prefs.sharing_enabled = false;
+  member.profile.prefs.sharing_enabled = true;
+  host_cc.Init(&host);
+  member_cc.Init(&member);
+  grp.member = &member;
+  g_clipboard.clear(); g_clipboard_writes = 0; sv.toast_calls = 0;
+  assert(sv.HandleCopyUrl("copy_url") == true);
+  assert(g_clipboard == "https://member.example/b?k=1#frag" && g_clipboard_writes == 1);
+  assert(sv.toast_calls == 1 && sv.last_toast == "Copied current URL!");
+
+  // 2. Runtime policy tightening on already-open Member (true -> false) MUST block immediately
+  //    both with observer sync AND even if command_updater had remained stale true!
+  member.profile.prefs.sharing_enabled = false;
+  // 2a: before observer runs (stale command_updater_ == true): live pref STILL blocks!
+  g_clipboard = "keep-tight"; g_clipboard_writes = 0; sv.toast_calls = 0;
+  assert(sv.HandleCopyUrl("copy_url") == true);
+  assert(g_clipboard == "keep-tight" && g_clipboard_writes == 0 && sv.toast_calls == 0);
+  // 2b: observer runs -> syncs command_updater_ to false as well.
+  member_cc.UpdateActionsForSharingHubPolicy();
+  assert(!member.copy_url_command_enabled);
+  assert(sv.HandleCopyUrl("copy_url") == true);
+  assert(g_clipboard == "keep-tight" && g_clipboard_writes == 0 && sv.toast_calls == 0);
+
+  // 3. Runtime policy loosening on already-open window (started false -> toggled true):
+  //    UpdateActionsForSharingHubPolicy re-enables IDC_COPY_URL so shortcut works immediately!
+  grp.member = nullptr;
+  assert(!host.copy_url_command_enabled);
+  host.profile.prefs.sharing_enabled = true;
+  host_cc.UpdateActionsForSharingHubPolicy();
+  assert(host.copy_url_command_enabled);
+  g_clipboard.clear(); g_clipboard_writes = 0; sv.toast_calls = 0;
+  assert(sv.HandleCopyUrl("copy_url") == true);
+  assert(g_clipboard == "https://host.example/a#top" && g_clipboard_writes == 1 && sv.toast_calls == 1);
+
+  // 4. Locked fullscreen command restriction: loosening sharing policy MUST NOT re-enable IDC_COPY_URL.
+  host_cc.is_locked_fullscreen_ = true;
+  host.copy_url_command_enabled = false;
+  host.profile.prefs.sharing_enabled = true;
+  host_cc.UpdateActionsForSharingHubPolicy();
+  assert(!host.copy_url_command_enabled);
+  g_clipboard = "keep-locked"; g_clipboard_writes = 0; sv.toast_calls = 0;
+  assert(sv.HandleCopyUrl("copy_url") == true);
+  assert(g_clipboard == "keep-locked" && g_clipboard_writes == 0 && sv.toast_calls == 0);
+  host_cc.is_locked_fullscreen_ = false;
+  host_cc.UpdateActionsForSharingHubPolicy();
+  assert(host.copy_url_command_enabled);
+
+  // 5. Blank / about:blank variants (including #fragment, ?query, trailing /) & chrome://newtab/ -> 0 writes, 0 toasts, consume=true.
+  for (const char* blank : {"about:blank", "about:blank/", "about:blank#section",
+                            "about:blank?q=1", "about:blank/?q=1#sec",
+                            "about:blank/#top", "chrome://newtab/", "chrome://newtab"}) {
+    host_wc.visible = {blank};
+    host_wc.committed = {blank};
+    g_clipboard = "keep-me"; g_clipboard_writes = 0; sv.toast_calls = 0;
+    assert(sv.HandleCopyUrl("copy_url") == true);
+    assert(g_clipboard == "keep-me" && g_clipboard_writes == 0 && sv.toast_calls == 0);
+  }
+  // Non-blank URLs containing fragments or "about:blank" in path MUST still copy!
+  for (const char* valid : {"https://example.com/page#section",
+                            "https://example.com/about:blank#section"}) {
+    host_wc.visible = {valid};
+    host_wc.committed = {valid};
+    g_clipboard.clear(); g_clipboard_writes = 0; sv.toast_calls = 0;
+    assert(sv.HandleCopyUrl("copy_url") == true);
+    assert(g_clipboard == valid && g_clipboard_writes == 1 && sv.toast_calls == 1);
+  }
+
+  // 6. Pending navigation visible URL falls back cleanly when committed is valid.
+  host_wc.visible = {""};
+  host_wc.committed = {"https://fallback.example/c#frag"};
+  g_clipboard.clear(); g_clipboard_writes = 0; sv.toast_calls = 0;
+  assert(sv.HandleCopyUrl("copy_url") == true);
+  assert(g_clipboard == "https://fallback.example/c#frag" && g_clipboard_writes == 1 && sv.toast_calls == 1);
+
+  ZanWindowGroupManager::GetInstance()->group = nullptr;
+  std::printf("COPY_URL_SHORTCUT_ROUTING_PROBE_PASS\n");
+  return 0;
+}
+"""
+    )
+    with TemporaryDirectory(prefix="zan_copy_shortcut_") as td:
+        src_path = Path(td) / "copy_shortcut_probe.cc"
+        exe_path = Path(td) / ("copy_shortcut_probe.exe" if platform.system() == "Windows" else "copy_shortcut_probe")
+        src_path.write_text(probe_src, encoding="utf-8")
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
+        if platform.system() in ("Darwin", "Linux"):
+            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        cmd += [str(src_path), "-o", str(exe_path)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe_path)], check=True)
+
+
 def main() -> int:
     verify_mac_menu_contracts()
     cxx = os.environ.get("CXX", "clang++")
     run_overlay_focus_subclass_probe(cxx)
     run_overlay_omnibox_teardown_probe(cxx)
     run_toast_widget_abi_and_teardown_probe(cxx)
+    run_copy_url_shortcut_routing_probe(cxx)
     if platform.system() == "Darwin":
         run_mac_settings_menu_probe(cxx)
     with TemporaryDirectory(prefix="zan_multiprofile_ux_") as td:

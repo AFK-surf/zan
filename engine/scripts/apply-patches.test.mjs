@@ -22,7 +22,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
-  "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
+  "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V3\n",
   "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V7\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
@@ -957,8 +957,9 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
       assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V7"));
-      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V1"));
-      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V1"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V2"));
+      assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V3"));
+      assert.ok(browserView.includes("IDC_COPY_URL"));
       assert.ok(browserView.includes("IDC_TOGGLE_VERTICAL_TABS"));
       assert.ok(browserView.includes("ui::Accelerator(ui::VKEY_OEM_COMMA, ui::EF_CONTROL_DOWN)"));
       assert.ok(browserView.includes("IDC_OPTIONS"));
@@ -1021,6 +1022,14 @@ void BrowserCommandController::HandleCommandWithDisposition(
     base::TimeTicks time_stamp) {
   DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
 }
+
+void BrowserCommandController::UpdateActionsForSharingHubPolicy() {
+  const bool sharing_enabled =
+      profile()->GetPrefs()->GetBoolean(prefs::kDesktopSharingHubEnabled);
+  update_action_visibility(kActionQrCodeGenerator);
+  update_action_visibility(kActionSendTabToSelf);
+  update_action_visibility(kActionCopyUrl);
+}
 `;
 
   const v1Bcc = `#include "chrome/browser/ui/browser_command_controller.h"
@@ -1045,6 +1054,14 @@ void BrowserCommandController::HandleCommandWithDisposition(
   if (zan::TryHandleBrowserShortcut(browser_, id)) {
     return;
   }
+}
+
+void BrowserCommandController::UpdateActionsForSharingHubPolicy() {
+  const bool sharing_enabled =
+      profile()->GetPrefs()->GetBoolean(prefs::kDesktopSharingHubEnabled);
+  update_action_visibility(kActionQrCodeGenerator);
+  update_action_visibility(kActionSendTabToSelf);
+  update_action_visibility(kActionCopyUrl);
 }
 `;
 
@@ -1071,6 +1088,8 @@ void BrowserCommandController::HandleCommandWithDisposition(
         "utf8"
       );
       assert.ok(out.includes("ZAN_SHORTCUT_INTERCEPT_V2"));
+      assert.ok(out.includes("ZAN_SHORTCUT_INTERCEPT_V3"));
+      assert.ok(out.includes("command_updater_->UpdateCommandEnabled("));
       assert.ok(out.includes("if (zan::TryHandleBrowserShortcut(browser_, id)) {\n    return true;\n  }"));
       assert.strictEqual((out.match(/zan::TryHandleBrowserShortcut/g) || []).length, 1);
       outputs.push(out);
@@ -1080,7 +1099,7 @@ void BrowserCommandController::HandleCommandWithDisposition(
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
-  assert.strictEqual(outputs[1], outputs[0], "V1->V2 browser_command_controller upgrade must be byte-identical to cold patch");
+  assert.strictEqual(outputs[1], outputs[0], "V1->V3 browser_command_controller upgrade must be byte-identical to cold patch");
 });
 
 test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 legacy WebUI hooks + pruning retired overlay files) to match a cold tree byte-for-byte", () => {

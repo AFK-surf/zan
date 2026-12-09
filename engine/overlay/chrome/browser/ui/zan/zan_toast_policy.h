@@ -207,14 +207,28 @@ inline ToastBounds ComputeToastBoundsInScreen(int anchor_x,
   return out;
 }
 
-// Rejects empty / blank / internal New Tab URLs so Ctrl+Shift+C on a blank tab
-// never clobbers the user's clipboard with chrome://newtab/.
-inline bool ShouldCopyTabUrl(std::string_view url) {
-  if (url.empty()) {
+// Matches Chromium's GURL::IsAboutBlank() semantics for canonical specs:
+// "about:blank" with optional trailing '/' followed by end, '?query', or '#ref'.
+inline bool IsAboutBlankSpec(std::string_view url) {
+  constexpr std::string_view kPrefix = "about:blank";
+  if (url.size() < kPrefix.size() ||
+      url.substr(0, kPrefix.size()) != kPrefix) {
     return false;
   }
-  if (url == "about:blank" || url == "chrome://newtab/" ||
-      url == "chrome://newtab") {
+  std::string_view rest = url.substr(kPrefix.size());
+  if (!rest.empty() && rest.front() == '/') {
+    rest.remove_prefix(1);
+  }
+  return rest.empty() || rest.front() == '?' || rest.front() == '#';
+}
+
+// Rejects empty / blank / internal New Tab URLs so Ctrl/Cmd+Shift+C on a blank
+// tab never clobbers the user's clipboard with about:blank or chrome://newtab/.
+inline bool ShouldCopyTabUrl(std::string_view url) {
+  if (url.empty() || IsAboutBlankSpec(url)) {
+    return false;
+  }
+  if (url == "chrome://newtab/" || url == "chrome://newtab") {
     return false;
   }
   return true;
