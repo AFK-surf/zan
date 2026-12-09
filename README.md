@@ -4,7 +4,9 @@ Arc-inspired desktop browser built on Chromium M159 (`//chrome`) and a 100% **Pi
 
 ## Quick Start & Local Verification
 
-Prerequisites: **Node.js 20+**, **Python 3**, **Clang/C++20**, and the pinned **Pion** toolchain (`ui/deps.env`; macOS Apple Silicon or Windows x64).
+Prerequisites: **Clang/C++20**, **Go 1.25+**, and the pinned **Pion** toolchain (`ui/deps.env`; macOS Apple Silicon or Windows x64).
+
+> Build-script note: `ui/` builds need **zero Node.js**; legacy Chromium patch/release scripts and offline test harnesses currently use **Node.js 24 LTS** and **Python 3** while being consolidated into Go.
 
 ```bash
 git clone git@github.com:AFK-surf/zan.git
@@ -26,7 +28,7 @@ node engine/scripts/e2e-real-engine.mjs \
 
 - `ui/` — 100% Pion + Invar native GPU browser UI (`ui/packages/zan_shell`, self-contained MIT `ui/packages/shell_ui` & `ui/packages/proto`, pinned dependency manifest `ui/deps.env`, and `ui/scripts/verify-native-ui.sh`). Compiles to `libzan_invar_shell.dylib` (macOS arm64) and `zan_invar_shell.dll` (Windows x64) embedded directly inside Chromium's `BrowserView`.
 - `installer/` — Standalone Pion + Invar D3D11 Windows single-file installer UI (`installer/ui`, packed into `ZANSFX02` with Go `updater/cmd/zan-setup`).
-- `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ overlay (`engine/overlay/chrome/browser/ui/zan/`), idempotent patcher (`engine/scripts/apply-patches.mjs`, budgeted to ≤ 24 upstream Chromium files — currently 20/24 after deleting legacy WebUI — and verifiable cold/2×-idempotent via `node engine/scripts/verify-m159-patches.mjs`), real-engine E2E (`engine/scripts/e2e-real-engine.mjs`), GN profile generator (`engine/scripts/gen-args.mjs`), and R2 sync (`engine/scripts/sync-engine.mjs`). Chromium source is never committed to Git.
+- `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ overlay (`engine/overlay/chrome/browser/ui/zan/`), idempotent patcher (`engine/scripts/apply-patches.mjs`, budgeted to ≤ 24 upstream Chromium files — currently 21/24 — and verifiable cold/2×-idempotent via `node engine/scripts/verify-m159-patches.mjs`), real-engine E2E (`engine/scripts/e2e-real-engine.mjs`), GN profile generator (`engine/scripts/gen-args.mjs`), and R2 sync (`engine/scripts/sync-engine.mjs`). Chromium source is never committed to Git.
   - Preserves Chromium's native multi-process launcher, sandbox, Helpers, `BrowserView`, `TabStripModel`, native M159 Split View, `ExtensionsToolbarDesktop` (full Chrome Extension MV3 support), and Autofill anchors.
   - Mounts `ZanShellView` (`views::View` + `ZanInvarSidebar`) inside `VerticalTabStripRegionView` alongside window-level `ZanOverlayWidget` (Command Palette, Omnibox, Tab Search, Settings) and `ZanPeekWidget`. Fails open to Chromium's native top toolbar if the native GPU library is unavailable.
 - `updater/` — Go auto-updater (`zan-updater`), Windows native launcher (`ZanLauncher.exe`), and `ZANSFX02` single-file installer (`zan-setup`).
