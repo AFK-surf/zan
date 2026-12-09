@@ -213,7 +213,7 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
 
     # Extract ZanCompactHoverMonitor
     m_start = js.index("class BrowserFrameViewWin::ZanCompactHoverMonitor")
-    m_end = js.index("`;\n\n    const applyV6ToV7", m_start)
+    m_end = js.index("`;\n\n    const applyV7ToV8", m_start)
     monitor_cpp = js[m_start:m_end].replace(
         "class BrowserFrameViewWin::ZanCompactHoverMonitor",
         "class ZanCompactHoverMonitor",
@@ -915,10 +915,12 @@ int main() {{
     assert "COMPACT_HEADER_EXTRACTED_PROBES_PASS" in out
 
 
-def verify_v7_patch_contracts() -> None:
+def verify_v8_patch_contracts() -> None:
     src = PATCHES_MJS.read_text(encoding="utf-8")
-    assert "ZAN_COMPACT_TOPBAR_WIN_V7" in src, "Missing V7 compact topbar marker"
-    assert "ZAN_WAVE9_MEMBER_LAYOUT_V5" in src, "Missing V5 BrowserView descent marker"
+    assert "ZAN_COMPACT_TOPBAR_WIN_V8" in src, "Missing V8 compact topbar marker"
+    assert "ZAN_COMPACT_TOPBAR_WIN_H_V3" in src, "Missing V3 compact topbar header marker"
+    assert "ZAN_WAVE9_MEMBER_LAYOUT_V6" in src, "Missing V6 BrowserView descent marker"
+    assert "SkColor BrowserFrameViewWin::GetFrameColor(" in src, "Missing BrowserFrameViewWin::GetFrameColor override"
     assert "SetID(zan::kZanCompactHeaderViewId)" in src, "Missing kZanCompactHeaderViewId on ZanCompactTopbarView"
     assert "frame_view->GetViewByID(zan::kZanCompactHeaderViewId)" in src, "Missing BrowserView::ShouldDescendIntoChildForEventHandling lookup"
     assert "ZanCompactHeaderTargeter" not in src, "Custom ZanCompactHeaderTargeter must be deleted"
@@ -929,12 +931,20 @@ def verify_v7_patch_contracts() -> None:
     assert "SetCanProcessEventsWithinSubtree(false)" in src, "Missing slide-out caption button event disable"
     assert "if (!IsZanCompactTopbarMode() || zan_compact_revealed_)" in src, "Missing slide-out NonClientHitTest guard"
 
-    # Verify V7 ZanCompactTopbarView class body truly has NO title_label_ and NO CreateSolidSidedBorder.
+    # Verify V8 AnimateCompactLayer stays solid opaque (no translucent 0.0f fade bleed over dark pages).
+    anim_start = src.index("void AnimateCompactLayer(")
+    anim_end = src.index("void ResetCompactLayerState(", anim_start)
+    anim_body = src[anim_start:anim_end]
+    assert "SetOpacity(0.0f)" not in anim_body, "AnimateCompactLayer must NOT fade to translucent 0.0f"
+    assert "SetOpacity(reveal ? 1.0f : 0.0f)" not in anim_body, "AnimateCompactLayer must NOT animate opacity"
+    assert "layer->SetOpacity(1.0f);" in anim_body, "AnimateCompactLayer must keep layer solid 1.0f"
+
+    # Verify V8 ZanCompactTopbarView class body truly has NO title_label_ and NO CreateSolidSidedBorder.
     cls_start = src.index("class BrowserFrameViewWin::ZanCompactTopbarView")
     cls_end = src.index("BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)", cls_start)
     cls_body = src[cls_start:cls_end]
-    assert "title_label_" not in cls_body, "V7 ZanCompactTopbarView must NOT contain title_label_"
-    assert "CreateSolidSidedBorder" not in cls_body, "V7 ZanCompactTopbarView must NOT paint a bottom border"
+    assert "title_label_" not in cls_body, "V8 ZanCompactTopbarView must NOT contain title_label_"
+    assert "CreateSolidSidedBorder" not in cls_body, "V8 ZanCompactTopbarView must NOT paint a bottom border"
     print("COMPACT_HEADER_CONTRACTS_PASS")
 
 
@@ -944,7 +954,7 @@ def main() -> None:
         td_path = pathlib.Path(td)
         run_policy_probe(compiler, td_path)
         run_extracted_descent_and_snap_probes(compiler, td_path)
-    verify_v7_patch_contracts()
+    verify_v8_patch_contracts()
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 
 

@@ -169,6 +169,35 @@ int main() {
           "RTL mirrored container_in_tile matches Views child mirroring");
   }
 
+  // 9. Outer-corner spandrel geometry (zero inner straight edges at 150% DPI!)
+  for (bool is_rtl : {false, true}) {
+    for (int i = 0; i < 4; ++i) {
+      const auto logical_c = static_cast<zan::InsetCorner>(i);
+      const auto phys_c = zan::MirrorInsetCornerForPaint(logical_c, is_rtl);
+      const auto& tb = tiles[i].bounds_in_host;
+      const auto pc = zan::MirrorContainerInTileForPaint(
+          tb.w, tiles[i].container_in_tile, is_rtl);
+      const auto sp = zan::ComputeCornerSpandrelSpec(phys_c, tb.w, tb.h, pc, 10.0f);
+      check(sp.oval_size == 20.0f && sp.sweep_angle_deg == -90.0f,
+            "Spandrel arc is 90-deg counter-clockwise quarter circle of R=10");
+      // Outer corner MUST bleed strictly outside [0, tb.w] x [0, tb.h] by >= 2 DIP
+      const bool on_left = (phys_c == zan::InsetCorner::kTopLeft ||
+                            phys_c == zan::InsetCorner::kBottomLeft);
+      const bool on_top = (phys_c == zan::InsetCorner::kTopLeft ||
+                           phys_c == zan::InsetCorner::kTopRight);
+      check(on_left ? (sp.outer_x <= -2.0f) : (sp.outer_x >= tb.w + 2.0f),
+            "Spandrel horizontal outer edge bleeds outside tile");
+      check(on_top ? (sp.outer_y <= -2.0f) : (sp.outer_y >= tb.h + 2.0f),
+            "Spandrel vertical outer edge bleeds outside tile");
+      // Verify ZERO straight edge lies along the tile's inner webpage boundary:
+      // pre_arc and post_arc endpoints stay outside the webpage rect on outer edges.
+      check(sp.pre_arc_x == sp.outer_x || sp.pre_arc_y == sp.outer_y,
+            "pre_arc lies strictly on outer bleed edge");
+      check(sp.post_arc_x == sp.outer_x || sp.post_arc_y == sp.outer_y,
+            "post_arc lies strictly on outer bleed edge");
+    }
+  }
+
   std::printf("INSET_CORNER_MASKS_POLICY_PASS assertions=%d\n", g_assertions);
   return 0;
 }
@@ -231,12 +260,18 @@ struct SkRRect {
 """,
     "third_party/skia/include/core/SkPath.h": """
 #pragma once
-#include "third_party/skia/include/core/SkRRect.h"
+#include <utility>
+#include <vector>
+#include "third_party/skia/include/core/SkRect.h"
 enum class SkPathFillType { kWinding, kEvenOdd };
 struct SkPath {
   SkPathFillType fill_type = SkPathFillType::kWinding;
-  SkRect outer_rect{};
-  SkRRect inner_rrect{};
+  std::vector<std::pair<SkScalar, SkScalar>> points;
+  SkRect arc_oval{};
+  SkScalar arc_start_deg = 0.0f;
+  SkScalar arc_sweep_deg = 0.0f;
+  bool has_arc = false;
+  bool closed = false;
   bool has_rect = false;
   bool has_rrect = false;
 };
@@ -247,8 +282,15 @@ struct SkPath {
 class SkPathBuilder {
  public:
   void setFillType(SkPathFillType t) { path_.fill_type = t; }
-  void addRect(const SkRect& r) { path_.outer_rect = r; path_.has_rect = true; }
-  void addRRect(const SkRRect& rr) { path_.inner_rrect = rr; path_.has_rrect = true; }
+  void moveTo(SkScalar x, SkScalar y) { path_.points.emplace_back(x, y); }
+  void lineTo(SkScalar x, SkScalar y) { path_.points.emplace_back(x, y); }
+  void arcTo(const SkRect& oval, SkScalar start, SkScalar sweep, bool) {
+    path_.arc_oval = oval;
+    path_.arc_start_deg = start;
+    path_.arc_sweep_deg = sweep;
+    path_.has_arc = true;
+  }
+  void close() { path_.closed = true; }
   SkPath detach() { return path_; }
  private:
   SkPath path_{};
@@ -470,12 +512,14 @@ int main() {
     host.children_[i]->OnPaint(&canvas);
     check(canvas.calls_.size() == 1, "Visible corner emits 1 SkPath draw call");
     const auto& call = canvas.calls_[0];
-    check(call.path.fill_type == SkPathFillType::kEvenOdd, "EvenOdd cutout fill");
-    check(call.path.has_rect && call.path.has_rrect, "Both outer rect and inner RRect present");
+    check(call.path.fill_type == SkPathFillType::kWinding, "Winding outer spandrel fill");
+    check(call.path.has_arc && call.path.closed && !call.path.has_rect && !call.path.has_rrect,
+          "Pure outer spandrel uses arcTo+close with zero inner full-tile rect");
     check(call.flags.aa_ && call.flags.style_ == cc::PaintFlags::kFill_Style, "AA fill enabled");
     check(call.flags.color_ == kSpaceBg, "Corner mask paints exact Space frame color");
-    check(call.path.inner_rrect.rx == 10.0f && call.path.inner_rrect.ry == 10.0f,
-          "Inner RRect radius matches 10 DIP");
+    check(call.path.arc_oval.w == 20.0f && call.path.arc_oval.h == 20.0f &&
+              call.path.arc_sweep_deg == -90.0f,
+          "Spandrel arc oval diameter matches 2 * 10 DIP with -90 deg sweep");
   }
 
   // 2. Idempotent SyncFromAppliedLayout does NOT schedule redundant repaints.
@@ -487,13 +531,14 @@ int main() {
   masks.SetColor(kDarkSpace);
   check(host.children_[0]->paint_count_ == 2, "SetColor repaints visible corner");
 
-  // 4. RTL paint path mirrors inner RRect horizontally inside tile width.
+  // 4. RTL paint path mirrors corner orientation (TopLeft -> physical TopRight, start 0 deg).
   gfx::Canvas rtl_canvas;
   base::i18n::g_is_rtl = true;
   host.children_[0]->OnPaint(&rtl_canvas);
   check(rtl_canvas.calls_.size() == 1, "RTL corner paints");
-  check(rtl_canvas.calls_[0].path.inner_rrect.rect.x == -990.0f,
-        "RTL mirrors TopLeft container_in_tile.x from +1 to 11-(1+1000)=-990");
+  check(rtl_canvas.calls_[0].path.arc_start_deg == 0.0f &&
+            rtl_canvas.calls_[0].path.arc_oval.x == -10.0f,
+        "RTL mirrors TopLeft tile to physical TopRight corner at x=10 (oval [-10, 10])");
   base::i18n::g_is_rtl = false;
 
   // 5. Disabled (e.g. Split View / Fullscreen / image theme) hides all 4 tiles.
@@ -962,7 +1007,10 @@ def main():
     assert "layer()->SetFillsBoundsOpaquely(false);" in masks_cc
     assert "SetCanProcessEventsWithinSubtree(false);" in masks_cc
     assert "GetViewAccessibility().SetIsInvisible(true);" in masks_cc
-    assert "SkPathFillType::kEvenOdd" in masks_cc
+    assert "SkPathFillType::kWinding" in masks_cc
+    assert "SkPathFillType::kEvenOdd" not in masks_cc
+    assert "ComputeCornerSpandrelSpec" in masks_cc
+    assert "MirrorInsetCornerForPaint" in masks_cc
     assert "flags.setAntiAlias(true);" in masks_cc
     assert "MirrorContainerInTileForPaint" in masks_cc
     assert "base::i18n::IsRTL()" in masks_cc
