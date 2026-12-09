@@ -156,6 +156,10 @@ ZAN_INVAR_EXPORT void zan_invar_tick(void) {
   zan_pion_tick();
 }
 
+ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
+  return ZAN_INVAR_CAP_OVERLAY_DELTA;
+}
+
 // ---- Pion -> Chromium Host callbacks ----
 
 void zan_bridge_invoke_json(int32_t surface_id,

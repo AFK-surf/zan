@@ -16,6 +16,7 @@
 #include "base/scoped_observation.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
@@ -45,11 +46,15 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip = 0,
-                                       int flyout_bottom_radius_dip = 0);
+                                       int flyout_bottom_radius_dip = 0,
+                                       bool flyout_active = false);
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
+#if BUILDFLAG(IS_WIN)
+void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
+#endif
 
 // WebUI-free Chromium host controller for a single window's native GPU Pion +
 // Invar sidebar surface. Zero WebContents, zero renderer process, zero React.
@@ -73,8 +78,23 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void PushSnapshot();
-  base::DictValue BuildOverlaySnapshot(const base::DictValue& overlay_request,
-                                       bool open) const;
+  bool HasPendingSnapshot() const {
+    return snapshot_coalesce_timer_.IsRunning() ||
+           snapshot_gate_.pending_coalesced;
+  }
+  static base::DictValue BuildOverlayPayloadDict(
+      const base::DictValue& overlay_request,
+      bool open,
+      int seq);
+  base::DictValue FlushAndBuildOverlaySnapshot(
+      const base::DictValue& overlay_request,
+      bool open,
+      int seq);
+  base::DictValue AttachOverlayToSnapshot(
+      base::DictValue base_snapshot,
+      const base::DictValue& overlay_request,
+      bool open,
+      int seq) const;
   void HandleOverlayInvokeJson(uint64_t req_id,
                                int32_t reply_surface_id,
                                const std::string& method,

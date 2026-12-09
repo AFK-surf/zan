@@ -9,6 +9,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_multi_source_observation.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -47,8 +48,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
   bool Hide();
 
   bool IsShowing() const;
+  static bool ReclaimOneHiddenOverlay();
   void SetInvarSidebar(ZanInvarSidebar* sidebar);
-  void OnSidebarSnapshotUpdated();
+  void OnSidebarSnapshotUpdated(const base::DictValue& base_snapshot);
 
   // Internal Win32 subclass callbacks (also directly unit-testable).
   void HandleParentNativeSetFocus();
@@ -79,7 +81,12 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void EnsureWidget();
   void DestroyWidget();
   void ReleaseHiddenInvarOverlay();
-  void PushInvarOverlayState(const base::DictValue& request, bool open);
+  void RegisterHiddenWarm();
+  void UnregisterHiddenWarm();
+  void PushInvarOverlayState(const base::DictValue& request,
+                             bool open,
+                             const base::DictValue* prebuilt_base = nullptr);
+  void PushInvarOverlayDeltaOnly(const base::DictValue& request, bool open);
   void HandleInvarInvoke(uint64_t req_id,
                          const std::string& method,
                          const std::string& params_json);
@@ -110,7 +117,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
   base::TimeTicks show_grace_until_;
   base::TimeTicks last_show_time_;
   std::string last_show_signature_;
+  bool overlay_base_synced_ = false;
   ZanSnapshotGate overlay_snapshot_gate_;
+  base::OneShotTimer release_hidden_timer_;
 
   base::ScopedMultiSourceObservation<views::Widget, views::WidgetObserver>
       widget_observations_{this};

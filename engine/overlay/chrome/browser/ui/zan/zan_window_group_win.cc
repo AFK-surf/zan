@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_window_group.h"
+#include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -98,6 +99,7 @@ void SyncMemberWindowBoundsPlatform(views::Widget* member_widget,
   ::ScreenToClient(host_hwnd, &tl);
   ::SetWindowPos(hwnd, HWND_TOP, tl.x, tl.y, screen_px.width(),
                  screen_px.height(), SWP_NOACTIVATE);
+  NotifyMemberWindowRaisedPlatform(host_hwnd);
 }
 
 bool IsMemberAttachedToHostPlatform(views::Widget* member_widget,

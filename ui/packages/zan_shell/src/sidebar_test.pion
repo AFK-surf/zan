@@ -1931,3 +1931,80 @@ test "PR #85 R1 Astra probes: canceled down + AX close, 250ms hold, cross-profil
   )
   tpl.dispose()
 }
+
+test "overlay-only delta fast path, batched snapshot, and unchanged array suppression" {
+  let store = SidebarStore::new(230, fn(_, _) { () }, fn(_, _, _, _) { () })
+  // Full 100-tab initial snapshot populates sidebar + overlay state.
+  let mut tab_entries : Array[String] = []
+  let mut i = 1
+  while i <= 100 {
+    tab_entries.push("{\"id\":\{i},\"title\":\"Tab \{i}\",\"url\":\"https://example.com/\{i}\",\"spaceId\":\"default\",\"pinned\":false}")
+    i = i + 1
+  }
+  let base_json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"default\",\"activeTabId\":1,\"spaces\":[{\"id\":\"default\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[" + tab_entries.join(",") + "],\"overlay\":{\"open\":false,\"seq\":0,\"intent\":\"command\",\"scope\":\"all\"}}"
+  debug_assert(parse_overlay_only_json(base_json) is None, "full snapshot must not match overlayOnly")
+  store.apply_snapshot(parse_snapshot_json(base_json))
+  debug_assert(store.unpinned_ids.get().length() == 100, "100 tabs loaded")
+
+  // Track reactive recomputations on list-ID signals across a title-only update.
+  let unpinned_recomputes = signals::ref_new(0)
+  let unpinned_obs = signals::computed(fn(_prev : Option[Int]) -> Int {
+    unpinned_recomputes.v = unpinned_recomputes.v + 1
+    store.unpinned_ids.get().length()
+  })
+  let _ = unpinned_obs.get()
+  debug_assert(unpinned_recomputes.v == 1, "initial compute")
+
+  // Update only tab 1's title (order & IDs unchanged) -> 0 unpinned_ids recomputes!
+  tab_entries[0] = "{\"id\":1,\"title\":\"Tab 1 Updated\",\"url\":\"https://example.com/1\",\"spaceId\":\"default\",\"pinned\":false}"
+  let title_only_json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"default\",\"activeTabId\":1,\"spaces\":[{\"id\":\"default\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[" + tab_entries.join(",") + "],\"overlay\":{\"open\":false,\"seq\":0,\"intent\":\"command\",\"scope\":\"all\"}}"
+  store.apply_snapshot(parse_snapshot_json(title_only_json))
+  let _ = unpinned_obs.get()
+  debug_assert(
+    unpinned_recomputes.v == 1,
+    "title-only snapshot must NOT invalidate unpinned_ids list signal, got \{unpinned_recomputes.v}",
+  )
+  debug_assert(store.tab_signal(1).get().title == "Tab 1 Updated", "per-tab signal updated")
+
+  // Warm overlay open/close delta (~110 B) updates overlay signals while preserving 100 tabs & 0 list invalidations.
+  let open_delta = "{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"seq\":7,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://example.com/1\"}}"
+  match parse_overlay_only_json(open_delta) {
+    Some(ov) => store.apply_overlay_only(ov)
+    None => debug_assert(false, "overlayOnly open delta must parse")
+  }
+  let _ = unpinned_obs.get()
+  debug_assert(store.overlay_open.get(), "overlay opened via delta")
+  debug_assert(store.overlay_seq.get() == 7, "overlay seq synced")
+  debug_assert(store.overlay_intent.get() == "navigate", "overlay intent synced")
+  debug_assert(store.overlay_query_field.text() == "https://example.com/1", "initialQuery populated")
+  debug_assert(store.unpinned_ids.get().length() == 100 && unpinned_recomputes.v == 1, "tabs preserved with 0 list recomputes")
+
+  let close_delta = "{\"overlayOnly\":true,\"overlay\":{\"open\":false}}"
+  match parse_overlay_only_json(close_delta) {
+    Some(ov) => store.apply_overlay_only(ov)
+    None => debug_assert(false, "overlayOnly close delta must parse")
+  }
+  debug_assert(!store.overlay_open.get(), "overlay closed via delta")
+  debug_assert(store.unpinned_ids.get().length() == 100, "tabs still preserved after delta close")
+
+  // Warm overlay session (seq=2) must ignore late replies issued under seq=1:
+  // never clears new Space draft or closes the newer overlay!
+  let warm_calls : Array[String] = []
+  let warm_store = SidebarStore::new(80, fn(m, _) { warm_calls.push(m) }, fn(_, _, _, _) { () })
+  warm_store.apply_snapshot(
+    parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"}}",
+    ),
+  )
+  warm_store.track_invoke(11L, "createSpace")
+  warm_store.track_invoke(12L, "addFavorite")
+  warm_store.apply_overlay_only(OverlayState::closed())
+  warm_store.apply_overlay_only(
+    OverlayState::{ open: true, seq: 2, intent: "settings", ov_scope: "all", initial_query: "" },
+  )
+  warm_store.new_space_field.set("second draft")
+  warm_store.handle_invoke_reply(11L, true, "true")
+  warm_store.handle_invoke_reply(12L, true, "true")
+  debug_assert(warm_store.new_space_field.text() == "second draft", "stale seq=1 createSpace reply must preserve seq=2 draft")
+  debug_assert(!warm_calls.contains("overlayClose"), "stale seq=1 addFavorite reply must not close seq=2 overlay")
+}

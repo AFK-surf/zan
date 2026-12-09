@@ -27,6 +27,8 @@ class ZanInvarLoader {
   zan_invar_set_insets_fn set_insets() const { return set_insets_; }
   zan_invar_detach_fn detach() const { return detach_; }
   zan_invar_tick_fn tick() const { return tick_; }
+  uint32_t capabilities() const { return capabilities_; }
+  bool HasCapability(uint32_t cap) const { return (capabilities_ & cap) != 0; }
 
  private:
   friend class base::NoDestructor<ZanInvarLoader>;
@@ -45,6 +47,8 @@ class ZanInvarLoader {
   zan_invar_set_insets_fn set_insets_ = nullptr;
   zan_invar_detach_fn detach_ = nullptr;
   zan_invar_tick_fn tick_ = nullptr;
+  zan_invar_capabilities_fn capabilities_fn_ = nullptr;
+  uint32_t capabilities_ = 0;
 };
 
 }  // namespace zan
