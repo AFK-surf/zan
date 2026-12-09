@@ -149,13 +149,21 @@ function runRegisteredPatches() {
   for (const { relPath, marker } of pendingPatches) {
     const fullPath = path.join(chromiumSrc, relPath);
     const original = fs.readFileSync(fullPath, "utf8");
-    if (!original.includes(marker)) {
+    const prev = patchState[relPath];
+    const hasNewMarker = original.includes(marker);
+    const hasOldRecordedMarker =
+      Boolean(prev && typeof prev.marker === "string" && prev.marker !== marker && original.includes(prev.marker));
+    if (!hasNewMarker && !hasOldRecordedMarker) {
       continue;
     }
     const fileHash = sha256Text(original);
-    const prev = patchState[relPath];
     if (!prev || prev.marker !== marker) {
-      stale.push({ relPath, reason: `Unverified warm-tree patch state (marker "${marker}" present without trusted .zan-patch-state.json digest)` });
+      stale.push({
+        relPath,
+        reason: hasOldRecordedMarker
+          ? `Warm-tree patch marker changed ("${prev.marker}" -> "${marker}")`
+          : `Unverified warm-tree patch state (marker "${marker}" present without trusted .zan-patch-state.json digest)`,
+      });
     } else if (prev.scriptHash !== selfScriptHash) {
       stale.push({ relPath, reason: `Warm-tree patch script drift (marker "${marker}" reused after apply-patches.mjs changed)` });
     } else if (prev.fileHash !== fileHash) {
@@ -382,12 +390,15 @@ patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZA
      .light_ambient = 0.0,
      .dark_key = 0.6,
      .dark_ambient = 0.0});
-constexpr int kZanExpandOnHoverShadowElevation = 8;
+// Zen-calibrated floating card shadow (--zen-big-shadow parity); leaves
+// Chromium's upstream kExpandOnHoverShadowElevation = 4 untouched for
+// --disable-zan-shell.
+constexpr int kZanExpandOnHoverShadowElevation = 12;
 constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
-    {.light_key = 0.24,
-     .light_ambient = 0.14,
-     .dark_key = 0.50,
-     .dark_ambient = 0.28});`,
+    {.light_key = 0.22,
+     .light_ambient = 0.10,
+     .dark_key = 0.55,
+     .dark_ambient = 0.22});`,
       "vts:v5_flyout_shadow_constants"
     );
   }
@@ -438,11 +449,10 @@ constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
     );
   }
 
-  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V8: Bridges Space frame color to resize_area_ (eliminating
-// the 5px default-blue seam beside ZanShellView without replacing M159's
-// CustomCornersBackground) and provides Arc/Zen leading-edge flyout reveal
-// (6 DIP maximized inset-aligned / 10 DIP windowed + outer dwell slop, 35ms
-// dwell) plus screen-cursor exit watchdog matched to the floating card bounds.
+  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V9: Bridges Space frame color to resize_area_ and provides
+// Zen-calibrated 0ms leading-edge hover reveal, windowed left-edge crossing
+// reveal (_getCrossedEdge parity), and 150ms debounced flyout exit using the
+// laid-out floating card + Zen outside-leading-edge keep-alive zone.
 class ZanVtsHelper : public ui::EventObserver {
  public:
   ZanVtsHelper(VerticalTabStripRegionView* vts,
@@ -477,7 +487,8 @@ class ZanVtsHelper : public ui::EventObserver {
       edge_monitor_ = views::EventMonitor::CreateWindowMonitor(
           this, native_window,
           {ui::EventType::kMouseEntered, ui::EventType::kMouseMoved,
-           ui::EventType::kMousePressed, ui::EventType::kMouseReleased});
+           ui::EventType::kMouseExited, ui::EventType::kMousePressed,
+           ui::EventType::kMouseReleased});
     }
   }
 
@@ -512,7 +523,7 @@ class ZanVtsHelper : public ui::EventObserver {
     outside_since_.reset();
     if (!flyout_exit_timer_.IsRunning()) {
       flyout_exit_timer_.Start(
-          FROM_HERE, base::Milliseconds(100),
+          FROM_HERE, base::Milliseconds(50),
           base::BindRepeating(&ZanVtsHelper::CheckFlyoutExit,
                               base::Unretained(this)));
     }
@@ -551,16 +562,30 @@ class ZanVtsHelper : public ui::EventObserver {
     views::View::ConvertPointFromScreen(browser_view_, &pt);
 #endif
     const bool btn_down =
-        (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON | ui::EF_RIGHT_MOUSE_BUTTON |
-                          ui::EF_MIDDLE_MOUSE_BUTTON)) != 0;
+        ((event.flags() & (ui::EF_LEFT_MOUSE_BUTTON | ui::EF_RIGHT_MOUSE_BUTTON |
+                           ui::EF_MIDDLE_MOUSE_BUTTON)) != 0) ||
+        vts_->GetWidget()->IsMouseButtonDown();
+    const ui::EventType ev_type = event.type();
     const bool is_fullscreen = vts_->GetWidget()->IsFullscreen();
     const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() || is_fullscreen;
+    if (ev_type == ui::EventType::kMouseExited) {
+      edge_hover_timer_.Stop();
+      if (zan::IsLeadingEdgeExitReveal(pt.x(), pt.y(), browser_view_->width(),
+                                       browser_view_->height(), btn_down,
+                                       base::i18n::IsRTL(), is_max_or_fs)) {
+        try_expand_cb_.Run();
+      }
+      return;
+    }
     const bool allow_slop = edge_hover_timer_.IsRunning();
     if (zan::IsPointInLeadingEdgeTrigger(pt.x(), pt.y(), browser_view_->width(),
                                          browser_view_->height(), btn_down,
                                          base::i18n::IsRTL(), is_max_or_fs,
                                          allow_slop, is_fullscreen)) {
-      if (!edge_hover_timer_.IsRunning()) {
+      if (zan::kZanLeftEdgeHoverDwellMs <= 0) {
+        edge_hover_timer_.Stop();
+        try_expand_cb_.Run();
+      } else if (!edge_hover_timer_.IsRunning()) {
         edge_hover_timer_.Start(
             FROM_HERE, base::Milliseconds(zan::kZanLeftEdgeHoverDwellMs),
             base::BindOnce(&ZanVtsHelper::TriggerFlyoutIfStillInEdge,
@@ -569,6 +594,30 @@ class ZanVtsHelper : public ui::EventObserver {
     } else {
       edge_hover_timer_.Stop();
     }
+  }
+
+  bool IsCursorInKeepAliveZone() const {
+    const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+    const gfx::Rect r = vts_->GetBoundsInScreen();
+    const auto* card_view = vts_->GetViewByID(zan::kZanShellViewId);
+    gfx::Rect card_rect;
+    if (card_view && card_view->GetVisible()) {
+      card_rect = gfx::IntersectRects(r, card_view->GetBoundsInScreen());
+    } else {
+      const int v_inset = zan::FlyoutCardVerticalInsetDip(r.height());
+      card_rect = gfx::Rect(r.x(), r.y() + v_inset, r.width(),
+                            std::max(0, r.height() - 2 * v_inset));
+    }
+    const gfx::Rect win_rect =
+        browser_view_ ? browser_view_->GetBoundsInScreen() : r;
+    const auto* widget = vts_->GetWidget();
+    const bool is_max_or_fs =
+        widget && (widget->IsMaximized() || widget->IsFullscreen());
+    const bool window_active = widget && widget->ShouldPaintAsActive();
+    return zan::IsPointInFlyoutKeepAliveZone(
+        cursor.x(), cursor.y(), card_rect.x(), card_rect.y(), card_rect.width(),
+        card_rect.height(), win_rect.x(), win_rect.width(), base::i18n::IsRTL(),
+        is_max_or_fs, window_active);
   }
 
  private:
@@ -598,15 +647,7 @@ class ZanVtsHelper : public ui::EventObserver {
       StopFlyoutExitPoll();
       return;
     }
-    const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
-    const gfx::Rect r = vts_->GetBoundsInScreen();
-    const auto* card_view = vts_->GetViewByID(zan::kZanShellViewId);
-    const bool inside_card =
-        (card_view && card_view->GetVisible())
-            ? (r.Contains(cursor) && card_view->GetBoundsInScreen().Contains(cursor))
-            : zan::IsPointInsideFlyoutCard(cursor.x(), cursor.y(), r.x(), r.y(),
-                                           r.width(), r.height());
-    if (inside_card) {
+    if (IsCursorInKeepAliveZone()) {
       outside_since_.reset();
       return;
     }
@@ -615,7 +656,8 @@ class ZanVtsHelper : public ui::EventObserver {
       outside_since_ = now;
       return;
     }
-    if (now - *outside_since_ >= base::Milliseconds(150)) {
+    if (now - *outside_since_ >=
+        base::Milliseconds(zan::kZanFlyoutExitDebounceMs)) {
       outside_since_.reset();
       try_collapse_cb_.Run();
       if (!is_expanded_cb_.Run()) {
@@ -646,8 +688,8 @@ ZanVtsHelpers() {
   return *map;
 }`;
 
-  if (!out.includes("ZAN_VTS_HELPER_V8")) {
-    const prevHelperRe = /\/\/ ZAN_VTS_HELPER_V[4567]:[\s\S]*?std::map<VerticalTabStripRegionView\*, std::unique_ptr<ZanVtsHelper>>&[\s\S]*?return \*map;\n\}/;
+  if (!out.includes("ZAN_VTS_HELPER_V9")) {
+    const prevHelperRe = /\/\/ ZAN_VTS_HELPER_V[45678]:[\s\S]*?std::map<VerticalTabStripRegionView\*, std::unique_ptr<ZanVtsHelper>>&[\s\S]*?return \*map;\n\}/;
     if (prevHelperRe.test(out)) {
       out = out.replace(prevHelperRe, zanVtsHelperClass);
     } else {
@@ -655,7 +697,7 @@ ZanVtsHelpers() {
         out,
         "constexpr int kKeyboardResizeWidth = 50;",
         `constexpr int kKeyboardResizeWidth = 50;\n\n${zanVtsHelperClass}`,
-        "vts:v8_helper_class"
+        "vts:v9_helper_class"
       );
     }
   }
@@ -1125,8 +1167,29 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     );
   }
 
+  if (!out.includes("shadow_frame_->SetBoundsRect(zan_shell->bounds());")) {
+    if (out.includes("  shadow_frame_->SetBoundsRect(GetLocalBounds());")) {
+      out = replaceOnce(
+        out,
+        "  shadow_frame_->SetBoundsRect(GetLocalBounds());",
+        `  if (zan::IsShellEnabled() && state_controller_ &&
+      state_controller_->IsCollapsed()) {
+    if (auto* zan_shell = GetViewByID(zan::kZanShellViewId);
+        zan_shell && zan_shell->GetVisible()) {
+      shadow_frame_->SetBoundsRect(zan_shell->bounds());
+    } else {
+      shadow_frame_->SetBoundsRect(GetLocalBounds());
+    }
+  } else {
+    shadow_frame_->SetBoundsRect(GetLocalBounds());
+  }`,
+        "vts:v9_shadow_frame_hug_card"
+      );
+    }
+  }
+
   // Prevent Windows WS_CHILD HWND transitions from prematurely collapsing flyout,
-  // checking the actual floating card bounds (excluding top/bottom 8 DIP margin).
+  // checking the laid-out floating card + Zen outside-leading-edge keep-alive.
   const handleMouseExitedLegacy = `void VerticalTabStripRegionView::HandleMouseExited() {
   if (zan::IsShellEnabled() && is_expanded_on_hover_ &&
       GetBoundsInScreen().Contains(
@@ -1135,15 +1198,8 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
   }`;
   const handleMouseExitedPatched = `void VerticalTabStripRegionView::HandleMouseExited() {
   if (zan::IsShellEnabled() && is_expanded_on_hover_) {
-    const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
-    const gfx::Rect r = GetBoundsInScreen();
-    const auto* card_view = GetViewByID(zan::kZanShellViewId);
-    const bool inside_card =
-        (card_view && card_view->GetVisible())
-            ? (r.Contains(cursor) && card_view->GetBoundsInScreen().Contains(cursor))
-            : zan::IsPointInsideFlyoutCard(cursor.x(), cursor.y(), r.x(), r.y(),
-                                           r.width(), r.height());
-    if (inside_card) {
+    if (auto it = ZanVtsHelpers().find(this);
+        it != ZanVtsHelpers().end() && it->second->IsCursorInKeepAliveZone()) {
       return;
     }
   }`;
@@ -4710,10 +4766,209 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
 // already returns 0 in Zan shell mode and 56 in --disable-zan-shell mode).
 patchFile(
   "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc",
-  "ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V1",
-  (src) =>
-    replaceOnce(
+  "ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2",
+  (src) => {
+    let out = replaceOnce(
       src,
+      "#include <algorithm>",
+      "#include <algorithm>\n#include <array>",
+      "tabbed_layout:include_array"
+    );
+    out = replaceOnce(
+      out,
+      "namespace {\n\n// Minimum area next to caption buttons",
+      `struct ZanFlyoutCurveState {
+  int last_motion = 0;  // 0=settled, 1=expand, 2=collapse
+  double start_raw = 0.0;
+  double start_factor = 0.0;
+  double last_factor = 0.0;
+};
+DEFINE_UI_CLASS_PROPERTY_TYPE(ZanFlyoutCurveState*)
+DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(ZanFlyoutCurveState,
+                                   kZanFlyoutCurveStateKey)
+
+namespace {
+
+// Minimum area next to caption buttons`,
+      "tabbed_layout:zen_curve_property_key"
+    );
+    out = replaceOnce(
+      out,
+      "constexpr double kVerticalTabStripOutlineFadeOnHover = 0.5;",
+      `constexpr double kVerticalTabStripOutlineFadeOnHover = 0.5;
+
+// ZAN_VTS_ZEN_CURVE_V2: C0-continuous Zen asymmetric flyout curve mapper
+// (250ms damped-spring reveal with ~1.1% overshoot vs 150ms crisp CSS ease
+// hide), anchored per-View via owned ui::ClassProperty so mid-flight reversals
+// have 0.0 DIP discontinuity with zero memory leaks or extra BUILD.gn deps.
+double InvertZanShortExpandTween(double eased) {
+  if (eased <= 0.0) {
+    return 0.0;
+  }
+  if (eased >= 1.0) {
+    return 1.0;
+  }
+  double lo = 0.0;
+  double hi = 1.0;
+  for (int i = 0; i < 12; ++i) {
+    const double mid = 0.5 * (lo + hi);
+    if (gfx::Tween::CalculateValue(browser_animations::kShortExpandTween, mid) <
+        eased) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return 0.5 * (lo + hi);
+}
+
+double EvalZanZenRevealCurve(double t) {
+  if (t <= 0.0) {
+    return 0.0;
+  }
+  if (t >= 1.0) {
+    return 1.0;
+  }
+  struct Key { double x; double y; double m; };
+  static constexpr std::array<Key, 7> kKeys = {{
+      {0.00, 0.0000, 1.35}, {0.10, 0.1890, 2.75}, {0.20, 0.4970, 2.85},
+      {0.30, 0.7430, 1.95}, {0.50, 0.9710, 0.55}, {0.73, 1.0109, 0.00},
+      {1.00, 1.0000, 0.00},
+  }};
+  for (size_t i = 0; i + 1 < kKeys.size(); ++i) {
+    const Key& a = kKeys.at(i);
+    const Key& b = kKeys.at(i + 1);
+    if (t <= b.x) {
+      const double h = b.x - a.x;
+      const double u = (t - a.x) / h;
+      const double u2 = u * u;
+      const double u3 = u2 * u;
+      return (2.0 * u3 - 3.0 * u2 + 1.0) * a.y +
+             (u3 - 2.0 * u2 + u) * h * a.m +
+             (-2.0 * u3 + 3.0 * u2) * b.y +
+             (u3 - u2) * h * b.m;
+    }
+  }
+  return 1.0;
+}
+
+double EvalZanZenHideEase(double t) {
+  if (t <= 0.0) {
+    return 0.0;
+  }
+  if (t >= 1.0) {
+    return 1.0;
+  }
+  // CSS ease cubic-bezier(0.25, 0.1, 0.25, 1.0).
+  double s = t;
+  for (int i = 0; i < 6; ++i) {
+    const double inv = 1.0 - s;
+    const double x =
+        3.0 * inv * inv * s * 0.25 + 3.0 * inv * s * s * 0.25 + s * s * s;
+    const double dx = 3.0 * inv * inv * 0.25 + 3.0 * s * s * 0.75;
+    if (dx < 1e-6 && dx > -1e-6) {
+      break;
+    }
+    s = std::clamp(s - (x - t) / dx, 0.0, 1.0);
+  }
+  const double inv = 1.0 - s;
+  return std::clamp(
+      3.0 * inv * inv * s * 0.1 + 3.0 * inv * s * s * 1.0 + s * s * s, 0.0,
+      1.0);
+}
+
+double ComputeZanHoverWidthFactor(double raw_hover_width,
+                                  bool expanding,
+                                  bool collapsing,
+                                  ZanFlyoutCurveState* state) {
+  const int motion = expanding ? 1 : (collapsing ? 2 : 0);
+  if (motion == 0) {
+    if (state) {
+      state->last_motion = 0;
+      state->start_raw = raw_hover_width;
+      state->start_factor = raw_hover_width;
+      state->last_factor = raw_hover_width;
+    }
+    return raw_hover_width;
+  }
+  if (state && state->last_motion != motion) {
+    const int prev_motion = state->last_motion;
+    state->last_motion = motion;
+    if (prev_motion == 0) {
+      state->start_raw = (motion == 1) ? 0.0 : 1.0;
+      state->start_factor = state->start_raw;
+    } else {
+      state->start_raw = raw_hover_width;
+      state->start_factor = state->last_factor;
+    }
+  }
+  const double start_raw =
+      state ? state->start_raw : ((motion == 1) ? 0.0 : 1.0);
+  const double start_factor = state ? state->start_factor : start_raw;
+  double factor = raw_hover_width;
+  if (motion == 1) {
+    const double denom = 1.0 - start_raw;
+    const double p = denom > 1e-6
+                         ? std::clamp((raw_hover_width - start_raw) / denom,
+                                      0.0, 1.0)
+                         : 1.0;
+    factor = start_factor +
+             (1.0 - start_factor) *
+                 EvalZanZenRevealCurve(InvertZanShortExpandTween(p));
+  } else {
+    const double denom = start_raw;
+    const double p = denom > 1e-6
+                         ? std::clamp((start_raw - raw_hover_width) / denom,
+                                      0.0, 1.0)
+                         : 1.0;
+    const double u = InvertZanShortExpandTween(p);
+    const double elapsed_ms =
+        u * static_cast<double>(browser_animations::kShortExpandHideMs);
+    const double t_hide = std::clamp(elapsed_ms / 150.0, 0.0, 1.0);
+    factor = start_factor * (1.0 - EvalZanZenHideEase(t_hide));
+  }
+  if (state) {
+    state->last_factor = factor;
+  }
+  return factor;
+}`,
+      "tabbed_layout:zen_flyout_curve_helpers"
+    );
+    out = replaceOnce(
+      out,
+      `      const int vertical_tab_strip_hover_width =
+          std::max(0, tabs::kVerticalTabStripDefaultUncollapsedWidth -
+                          horizontal_layout.vertical_tab_strip_width) *
+          vertical_tab_strip_animation.expand_on_hover_width;`,
+      `      ZanFlyoutCurveState* zan_curve_state = nullptr;
+      if (views().vertical_tab_strip_region_view->GetMinimumSize().width() ==
+          0) {
+        zan_curve_state = views().vertical_tab_strip_region_view->GetProperty(
+            kZanFlyoutCurveStateKey);
+        if (!zan_curve_state) {
+          zan_curve_state = views().vertical_tab_strip_region_view->SetProperty(
+              kZanFlyoutCurveStateKey,
+              std::make_unique<ZanFlyoutCurveState>());
+        }
+      }
+      const double zan_hover_factor =
+          zan_curve_state
+              ? ComputeZanHoverWidthFactor(
+                    vertical_tab_strip_animation.expand_on_hover_width,
+                    vertical_tab_strip_animation.current_motion ==
+                        TabStripAnimations::kExpandOnHover,
+                    vertical_tab_strip_animation.current_motion ==
+                        TabStripAnimations::kCollapseOnHover,
+                    zan_curve_state)
+              : vertical_tab_strip_animation.expand_on_hover_width;
+      const int vertical_tab_strip_hover_width = base::ClampRound(
+          std::max(0, tabs::kVerticalTabStripDefaultUncollapsedWidth -
+                          horizontal_layout.vertical_tab_strip_width) *
+          zan_hover_factor);`,
+      "tabbed_layout:zen_hover_width_factor"
+    );
+    out = replaceOnce(
+      out,
       `      // Let the vertical tab strip animate out over the content.
       if (vertical_tab_strip_animation.current_motion) {
         clip_content_for_animation =
@@ -4728,7 +4983,7 @@ patchFile(
       if (vertical_tab_strip_animation.current_motion) {
         clip_content_for_animation =
             vertical_tab_strip_animation.is_expanding_or_collapsing();
-        // ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V1
+        // ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2
         const int zan_collapsed_w =
             views().vertical_tab_strip_region_view->GetMinimumSize().width();
         unclipped_contents_region.Inset(gfx::Insets::TLBR(
@@ -4738,7 +4993,9 @@ patchFile(
             0, inset_amount, 0, 0));
       }`,
       "browser_view_tabbed_layout_impl:vts_zero_dip_single_reflow"
-    )
+    );
+    return out;
+  }
 );
 
 patchFile(

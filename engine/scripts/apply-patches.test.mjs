@@ -30,7 +30,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/views/frame/browser_frame_view_win.h": "// ZAN_COMPACT_TOPBAR_WIN_H_V3\n",
   "chrome/browser/webauthn/chrome_web_authentication_delegate.cc": "// ZAN_TOUCHID_KEYCHAIN_GROUP\n",
   "chrome/browser/extensions/api/messaging/launch_context_posix.cc": "// ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK\n",
-  "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc": "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V1\n",
+  "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc": "// ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2\n",
   "tools/grit/grit/node/message.py": "# ZAN_UI_BRANDING_STRINGS\n",
 };
 
@@ -945,9 +945,13 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.match(browserView, /base::Unretained\(this\),\s*WidgetDelegate::CanFullscreen\(\)\)\);/);
       assert.ok(browserView.includes("UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());"));
       assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V7"));
-      assert.ok(outVts.includes("ZAN_VTS_HELPER_V8"));
+      assert.ok(outVts.includes("ZAN_VTS_HELPER_V9"));
       assert.ok(outVts.includes("ui::EventType::kMouseEntered"));
+      assert.ok(outVts.includes("ui::EventType::kMouseExited"));
+      assert.ok(outVts.includes("zan::IsLeadingEdgeExitReveal("));
       assert.ok(outVts.includes("zan::kZanLeftEdgeHoverDwellMs"));
+      assert.ok(outVts.includes("kZanExpandOnHoverShadowElevation = 12;"));
+  assert.ok(outVts.includes("kExpandOnHoverShadowElevation = 4;"));
       assert.ok(outVts.includes("zan::ComputeSidebarShellLayout("));
       assert.ok(outVts.includes("it->second->ResetHoverTimers();"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
@@ -969,8 +973,8 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(exitFnStart >= 0, "HandleMouseExited must exist");
       const exitFnEnd = outVts.indexOf("\n}", exitFnStart);
       const exitBody = outVts.slice(exitFnStart, exitFnEnd + 2);
-      const guardCount = (exitBody.match(/zan::IsPointInsideFlyoutCard\(/g) || []).length;
-      assert.strictEqual(guardCount, 1, `HandleMouseExited must contain exactly 1 WS_CHILD card-bounds guard, got ${guardCount}`);
+      const guardCount = (exitBody.match(/IsCursorInKeepAliveZone\(/g) || []).length;
+      assert.strictEqual(guardCount, 1, `HandleMouseExited must contain exactly 1 keep-alive guard, got ${guardCount}`);
       assert.ok(outVts.includes("bool VerticalTabStripRegionView::ShouldShowResizeArea() const {\n  if (zan::IsShellEnabled() &&"));
       assert.ok(outVts.includes("it->second->Start(vts->GetWidget()->GetNativeWindow());"));
       assert.ok(outVts.includes("browser_view->browser(), state_controller_, this"));

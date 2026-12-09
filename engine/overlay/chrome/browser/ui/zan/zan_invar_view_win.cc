@@ -37,17 +37,18 @@ std::map<uintptr_t, FlyoutRgnState>& ChildFlyoutRegions() {
   return *regions;
 }
 
-HRGN CreateHalfTrailingRoundedRgn(int px_w,
-                                  int y0,
-                                  int y1,
-                                  int radius_px,
-                                  bool is_top,
-                                  bool is_rtl) {
+HRGN CreateHalfAllCornersRoundedRgn(int px_w,
+                                    int y0,
+                                    int y1,
+                                    int radius_px,
+                                    bool is_top) {
   if (radius_px <= 0) {
     return CreateRectRgn(0, y0, px_w, y1);
   }
-  const int left = is_rtl ? 0 : -radius_px;
-  const int right = is_rtl ? (px_w + radius_px + 1) : (px_w + 1);
+  // Round both leading and trailing corners so the floating flyout card (which
+  // sits 8 DIP inset from all edges) has crisp rounded corners on all 4 sides.
+  const int left = 0;
+  const int right = px_w + 1;
   const int top = is_top ? y0 : (y0 - radius_px);
   const int bottom = is_top ? (y1 + radius_px + 1) : (y1 + 1);
   HRGN rounded =
@@ -78,8 +79,8 @@ void SyncChildFlyoutRegion(HWND child,
                            int bottom_radius_px,
                            bool is_rtl) {
   const int mid_y = px_h / 2;
-  const int tr = std::clamp(top_radius_px, 0, std::min(px_w, mid_y));
-  const int br = std::clamp(bottom_radius_px, 0, std::min(px_w, px_h - mid_y));
+  const int tr = std::clamp(top_radius_px, 0, std::min(px_w / 2, mid_y));
+  const int br = std::clamp(bottom_radius_px, 0, std::min(px_w / 2, px_h - mid_y));
   const uintptr_t key = reinterpret_cast<uintptr_t>(child);
   auto& regions = ChildFlyoutRegions();
 
@@ -97,13 +98,12 @@ void SyncChildFlyoutRegion(HWND child,
     return;
   }
 
-  // Round only the trailing corners facing the webpage (supporting independent
-  // top/bottom radii to match M159 CustomCornersBackground's kTopCorner and
-  // kBottomCorner); keep the leading edge flush against the window border.
+  // Round all four corners of the floating flyout card (supporting independent
+  // top/bottom radii while remaining symmetric across LTR and RTL).
   HRGN top_half =
-      CreateHalfTrailingRoundedRgn(px_w, 0, mid_y, tr, /*is_top=*/true, is_rtl);
-  HRGN bot_half = CreateHalfTrailingRoundedRgn(px_w, mid_y, px_h, br,
-                                               /*is_top=*/false, is_rtl);
+      CreateHalfAllCornersRoundedRgn(px_w, 0, mid_y, tr, /*is_top=*/true);
+  HRGN bot_half =
+      CreateHalfAllCornersRoundedRgn(px_w, mid_y, px_h, br, /*is_top=*/false);
   if (!top_half || !bot_half) {
     if (top_half) {
       DeleteObject(top_half);

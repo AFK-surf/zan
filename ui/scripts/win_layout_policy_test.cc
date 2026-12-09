@@ -90,20 +90,23 @@ void TestSidebarThreeStateAndOccupiedWidth() {
          mid_collapse.flyout_bottom_corner_radius_dip == 0);
 
   // 4) Hover flyout after user resized docked sidebar wider (320 DIP):
-  //    flyout targets default 240 DIP so full flyout lands at x=0 (not -80!),
-  //    floats vertically by kZanFlyoutVerticalInsetDip (8 DIP top & bottom),
-  //    and enforces >= kZanFlyoutMinCornerRadiusDip (12 DIP) trailing radii
-  //    even when maximized M159 reports 0/6 DIP.
+  //    flyout renders a constant 232 DIP floating card inside 240 DIP so full
+  //    flyout sits 8 DIP inset on leading, top, and bottom edges (x=8, y=8,
+  //    w=232, h=784) with >= 12 DIP all-4-corner radii; during Zen's 1.1%
+  //    spring overshoot (region_w=243), width stays 232 (0 reflow) and x=+11.
   const auto flyout_full = zan::ComputeSidebarShellLayout(240, 800, 0, 2, 320, 240, false, true, false, 16, 6);
-  assert(flyout_full.visible && flyout_full.x == 0 && flyout_full.w == 240 &&
+  assert(flyout_full.visible && flyout_full.x == 8 && flyout_full.w == 232 &&
          flyout_full.y == 8 && flyout_full.h == 784 &&
          flyout_full.flyout_top_corner_radius_dip == 16 &&
          flyout_full.flyout_bottom_corner_radius_dip == 12);
+  const auto flyout_overshoot = zan::ComputeSidebarShellLayout(243, 800, 0, 2, 320, 240, false, true, true, 12, 12);
+  assert(flyout_overshoot.visible && flyout_overshoot.x == 11 && flyout_overshoot.w == 232 &&
+         flyout_overshoot.y == 8 && flyout_overshoot.h == 784);
 
-  // 4b) Maximized flyout with 0/0 upstream radii still renders a rounded card:
+  // 4b) Maximized flyout with 0/0 upstream radii still renders a rounded floating card:
   const auto flyout_max = zan::ComputeSidebarShellLayout(240, 1392, 0, 2, 240, 240, false, true, false, 0, 0);
-  assert(flyout_max.visible && flyout_max.x == 0 && flyout_max.y == 8 &&
-         flyout_max.w == 240 && flyout_max.h == 1376 &&
+  assert(flyout_max.visible && flyout_max.x == 8 && flyout_max.y == 8 &&
+         flyout_max.w == 232 && flyout_max.h == 1376 &&
          flyout_max.flyout_top_corner_radius_dip == 12 &&
          flyout_max.flyout_bottom_corner_radius_dip == 12);
 
@@ -111,9 +114,9 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   const auto flyout_short = zan::ComputeSidebarShellLayout(240, 96, 0, 2, 240, 240, false, true, false, 0, 0);
   assert(flyout_short.visible && flyout_short.y == 0 && flyout_short.h == 96);
 
-  // 5) Hover flyout closing tail (30 DIP): stays rounded & slides smoothly to 0.
+  // 5) Hover flyout closing tail (30 DIP): stays constant 232 DIP & slides smoothly to 0.
   const auto flyout_tail = zan::ComputeSidebarShellLayout(30, 800, 0, 2, 320, 240, false, true, true, 12, 6);
-  assert(flyout_tail.visible && flyout_tail.w == 240 && flyout_tail.x == -210 &&
+  assert(flyout_tail.visible && flyout_tail.w == 232 && flyout_tail.x == -202 &&
          flyout_tail.x + flyout_tail.w == 30 &&
          flyout_tail.y == 8 && flyout_tail.h == 784 &&
          flyout_tail.flyout_top_corner_radius_dip == 12 &&
@@ -130,9 +133,10 @@ void TestSidebarThreeStateAndOccupiedWidth() {
 }
 
 void TestLeftEdgeFlyoutTrigger() {
-  // Maximized/fullscreen: 6 DIP trigger [0, 6) matching the exact non-content
-  // inset border (zero webpage overlap); dwell allows 2 DIP outer slop [-2, 6).
-  assert(zan::kZanLeftEdgeHoverDwellMs == 35);
+  // Zen compact-mode parity: 0ms instant dwell on leading-edge touch (button-down
+  // drags remain rejected); maximized keeps 6 DIP inset-aligned trigger.
+  assert(zan::kZanLeftEdgeHoverDwellMs == 0);
+  assert(zan::kZanFlyoutExitDebounceMs == 150);
   assert(zan::IsPointInLeftEdgeTrigger(0, 0, 800, false));
   assert(zan::IsPointInLeftEdgeTrigger(1, 400, 800, false));
   assert(zan::IsPointInLeftEdgeTrigger(5, 799, 800, false));
@@ -218,6 +222,67 @@ void TestLeftEdgeFlyoutTrigger() {
   assert(zan::IsVsyncKickInputMessage(0x0100u));  // WM_KEYDOWN
   assert(!zan::IsVsyncKickInputMessage(0x000Fu)); // WM_PAINT
   assert(!zan::IsVsyncKickInputMessage(0x0113u)); // WM_TIMER
+
+  // Zen asymmetric curves: 250ms damped-spring reveal (exact 7 keyframes with
+  // ~1.1% overshoot at t=0.73) vs 150ms crisp CSS ease hide + mid-flight reversal.
+  auto near = [](double a, double b, double eps = 1e-4) {
+    return std::fabs(a - b) <= eps;
+  };
+  assert(near(zan::EvaluateZenFlyoutRevealCurve(0.00), 0.0000));
+  assert(near(zan::EvaluateZenFlyoutRevealCurve(0.10), 0.1890));
+  assert(near(zan::EvaluateZenFlyoutRevealCurve(0.20), 0.4970));
+  assert(near(zan::EvaluateZenFlyoutRevealCurve(0.30), 0.7430));
+  assert(near(zan::EvaluateZenFlyoutRevealCurve(0.50), 0.9710));
+  assert(near(zan::EvaluateZenFlyoutRevealCurve(0.73), 1.0109));
+  assert(near(zan::EvaluateZenFlyoutRevealCurve(1.00), 1.0000));
+  assert(near(zan::EvaluateZenFlyoutHideCurve(0.0), 0.0));
+  assert(zan::EvaluateZenFlyoutHideCurve(0.5) > 0.75);  // CSS ease is front-loaded
+  assert(near(zan::EvaluateZenFlyoutHideCurve(1.0), 1.0));
+  assert(near(zan::EvaluateZenFlyoutTransition(0.0, true, 0.0), 0.0));
+  assert(near(zan::EvaluateZenFlyoutTransition(0.0, true, 182.5), 1.0109));
+  assert(near(zan::EvaluateZenFlyoutTransition(0.0, true, 250.0), 1.0));
+  assert(near(zan::EvaluateZenFlyoutTransition(1.0, false, 0.0), 1.0));
+  assert(near(zan::EvaluateZenFlyoutTransition(1.0, false, 150.0), 0.0));
+  assert(near(zan::EvaluateZenFlyoutTransition(0.4, true, 0.0), 0.4));
+  assert(near(zan::EvaluateZenFlyoutTransition(0.4, false, 0.0), 0.4));
+
+  // Zen windowed leading-edge exit reveal (_getCrossedEdge parity):
+  // Top/bottom corners within 10 DIP take priority over leading edge.
+  assert(zan::IsLeadingEdgeExitReveal(-2, 400, 1000, 800, false, false, false));
+  assert(zan::IsLeadingEdgeExitReveal(10, 400, 1000, 800, false, false, false));
+  assert(!zan::IsLeadingEdgeExitReveal(11, 400, 1000, 800, false, false, false));
+  assert(!zan::IsLeadingEdgeExitReveal(-2, 5, 1000, 800, false, false, false));
+  assert(!zan::IsLeadingEdgeExitReveal(-2, 10, 1000, 800, false, false, false));
+  assert(zan::IsLeadingEdgeExitReveal(-2, 11, 1000, 800, false, false, false));
+  assert(zan::IsLeadingEdgeExitReveal(-2, 789, 1000, 800, false, false, false));
+  assert(!zan::IsLeadingEdgeExitReveal(-2, 790, 1000, 800, false, false, false));
+  assert(!zan::IsLeadingEdgeExitReveal(-2, 795, 1000, 800, false, false, false));
+  assert(!zan::IsLeadingEdgeExitReveal(-2, 400, 1000, 800, true, false, false));
+  assert(!zan::IsLeadingEdgeExitReveal(-2, 400, 1000, 800, false, false, true));
+  assert(zan::IsLeadingEdgeExitReveal(1002, 400, 1000, 800, false, true, false));
+  assert(zan::IsLeadingEdgeExitReveal(990, 400, 1000, 800, false, true, false));
+  assert(!zan::IsLeadingEdgeExitReveal(989, 400, 1000, 800, false, true, false));
+  assert(!zan::IsLeadingEdgeExitReveal(1002, 5, 1000, 800, false, true, false));
+  assert(!zan::IsLeadingEdgeExitReveal(1002, 795, 1000, 800, false, true, false));
+
+  // Flyout keep-alive zone covers card, 8 DIP leading margin at x=0, and
+  // windowed 120 DIP outside-leading-edge buffer (while active):
+  // Card at screen (108, 58, 232x784) inside window (100, 50, 1280x800).
+  assert(zan::IsPointInFlyoutKeepAliveZone(200, 400, 108, 58, 232, 784, 100, 1280, false, false, true));
+  assert(zan::IsPointInFlyoutKeepAliveZone(100, 400, 108, 58, 232, 784, 100, 1280, false, true, true));   // 8 DIP gap max
+  assert(zan::IsPointInFlyoutKeepAliveZone(100 - 120, 400, 108, 58, 232, 784, 100, 1280, false, false, true));  // windowed outer
+  assert(!zan::IsPointInFlyoutKeepAliveZone(100 - 121, 400, 108, 58, 232, 784, 100, 1280, false, false, true));
+  assert(!zan::IsPointInFlyoutKeepAliveZone(100 - 50, 400, 108, 58, 232, 784, 100, 1280, false, false, false)); // inactive
+  assert(!zan::IsPointInFlyoutKeepAliveZone(341, 400, 108, 58, 232, 784, 100, 1280, false, false, true));      // past trailing
+  // Inside window above/below the floating card (caption bar / bottom margin)
+  // must NOT stay alive in either windowed or maximized mode:
+  assert(!zan::IsPointInFlyoutKeepAliveZone(200, 45, 108, 58, 232, 784, 100, 1280, false, false, true));
+  assert(!zan::IsPointInFlyoutKeepAliveZone(200, 845, 108, 58, 232, 784, 100, 1280, false, false, true));
+  assert(!zan::IsPointInFlyoutKeepAliveZone(200, 45, 108, 58, 232, 784, 100, 1280, false, true, true));
+  // RTL keep-alive: card at (1040, 58, 232x784) inside window (100, 50, 1280x800, right=1380):
+  assert(zan::IsPointInFlyoutKeepAliveZone(1380 + 119, 400, 1040, 58, 232, 784, 100, 1280, true, false, true));
+  assert(!zan::IsPointInFlyoutKeepAliveZone(1380 + 120, 400, 1040, 58, 232, 784, 100, 1280, true, false, true));
+  assert(!zan::IsPointInFlyoutKeepAliveZone(1150, 45, 1040, 58, 232, 784, 100, 1280, true, false, true));
 }
 
 void TestCompactHeaderContrast() {
