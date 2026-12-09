@@ -300,8 +300,8 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V5", (src) =
     if (out.includes("ZAN_FRAME_WIN_DEPS")) {
       out = replaceOnce(
         out,
-        '      # ZAN_FRAME_WIN_DEPS\n      "//chrome/browser/ui/zan:zan_switches",',
-        '      # ZAN_FRAME_WIN_DEPS_V2\n      "//chrome/browser/ui/zan:zan_hooks",\n      "//chrome/browser/ui/zan:zan_switches",',
+        '      # ZAN_FRAME_WIN_DEPS\n      "//chrome/browser/ui/zan:zan_switches",\n      "//ui/events",',
+        '      # ZAN_FRAME_WIN_DEPS_V2\n      "//chrome/browser/ui/zan:zan_hooks",\n      "//chrome/browser/ui/zan:zan_switches",\n      "//ui/events",',
         "frame_build_gn:upgrade_win_impl_deps"
       );
     } else {
@@ -1202,7 +1202,7 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTER
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V4", (src) => {
+patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V5", (src) => {
   let out = src;
   if (!out.includes("ZAN_WAVE5_PREHANDLE_KBD")) {
     if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
@@ -1315,11 +1315,18 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
     out = replaceOnce(
       out,
       '#include "chrome/browser/ui/zan/zan_switches.h"',
-      '#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
+      '#include "chrome/browser/ui/zan/zan_compact_header_policy.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
       "browser_view:include_zan_shell_and_policy"
     );
+  } else if (!out.includes('#include "chrome/browser/ui/zan/zan_compact_header_policy.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/zan/zan_shell_view.h"',
+      '#include "chrome/browser/ui/zan/zan_compact_header_policy.h"\n#include "chrome/browser/ui/zan/zan_shell_view.h"',
+      "browser_view:include_zan_compact_header_policy"
+    );
   }
-  const memberLayoutV4Block = `  // ZAN_WAVE9_MEMBER_LAYOUT_V4
+  const memberLayoutV5Block = `  // ZAN_WAVE9_MEMBER_LAYOUT_V5
   class ZanMemberBrowserViewLayoutDelegate final
       : public BrowserViewLayoutDelegateImpl {
    public:
@@ -1348,19 +1355,26 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
   SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::move(zan_layout_delegate), browser(), std::move(layout_views)));`;
 
-  if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V3")) {
+  if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V4")) {
+    out = replaceOnce(
+      out,
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V4",
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V5",
+      "browser_view:upgrade_member_layout_v4_to_v5"
+    );
+  } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V3")) {
     out = replaceOnce(
       out,
       "// ZAN_WAVE9_MEMBER_LAYOUT_V3",
-      "// ZAN_WAVE9_MEMBER_LAYOUT_V4",
-      "browser_view:upgrade_member_layout_v3_to_v4"
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V5",
+      "browser_view:upgrade_member_layout_v3_to_v5"
     );
   } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V2")) {
     out = replaceOnce(
       out,
       "// ZAN_WAVE9_MEMBER_LAYOUT_V2",
-      "// ZAN_WAVE9_MEMBER_LAYOUT_V4",
-      "browser_view:upgrade_member_layout_v2_to_v4"
+      "// ZAN_WAVE9_MEMBER_LAYOUT_V5",
+      "browser_view:upgrade_member_layout_v2_to_v5"
     );
   } else if (out.includes("// ZAN_WAVE9_MEMBER_LAYOUT_V1")) {
     out = replaceOnce(
@@ -1387,8 +1401,8 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
           : std::make_unique<BrowserViewLayoutDelegateImpl>(*this);
   SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::move(zan_layout_delegate), browser(), std::move(layout_views)));`,
-      memberLayoutV4Block,
-      "browser_view:upgrade_member_layout_v1_to_v4"
+      memberLayoutV5Block,
+      "browser_view:upgrade_member_layout_v1_to_v5"
     );
   } else {
     out = replaceOnce(
@@ -1396,7 +1410,7 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
       `  SetLayoutManager(BrowserViewLayout::CreateLayout(
       std::make_unique<BrowserViewLayoutDelegateImpl>(*this), browser(),
       std::move(layout_views)));`,
-      memberLayoutV4Block,
+      memberLayoutV5Block,
       "browser_view:member_layout_delegate"
     );
   }
@@ -1484,6 +1498,53 @@ bool BrowserView::CanMaximize() const {
          GetWebApiWindowResizable().value_or(true);
 }`,
       "browser_view:member_dynamic_size_controls"
+    );
+  }
+
+  if (!out.includes("zan::kZanCompactHeaderViewId")) {
+    out = replaceOnce(
+      out,
+      `  if (organizer_tray_ && organizer_tray_->GetVisible()) {
+    const gfx::Point point_in_tray_coords = views::View::ConvertPointToTarget(
+        GetWidget()->GetRootView(), organizer_tray_, location);
+    if (organizer_tray_->HitTestPoint(point_in_tray_coords) &&
+        organizer_tray_->IsPositionInWindowCaption(point_in_tray_coords)) {
+      return false;
+    }
+  }
+
+  return true;`,
+      `  if (organizer_tray_ && organizer_tray_->GetVisible()) {
+    const gfx::Point point_in_tray_coords = views::View::ConvertPointToTarget(
+        GetWidget()->GetRootView(), organizer_tray_, location);
+    if (organizer_tray_->HitTestPoint(point_in_tray_coords) &&
+        organizer_tray_->IsPositionInWindowCaption(point_in_tray_coords)) {
+      return false;
+    }
+  }
+
+#if BUILDFLAG(IS_WIN)
+  // Keep events over the visible Windows Compact Header strip (both while
+  // revealed for native HTCAPTION drag/dblclick and during slide-out) on the
+  // top-level widget instead of descending into WebContents, leaving the
+  // window's existing Aura WindowTargeter completely untouched.
+  if (zan::IsShellEnabled() && GetWidget() && GetWidget()->GetRootView()) {
+    if (auto* const frame_view = GetFrameView()) {
+      if (views::View* compact_header =
+              frame_view->GetViewByID(zan::kZanCompactHeaderViewId);
+          compact_header && compact_header->GetVisible()) {
+        const gfx::Point pt_in_header = views::View::ConvertPointToTarget(
+            GetWidget()->GetRootView(), compact_header, location);
+        if (compact_header->GetLocalBounds().Contains(pt_in_header)) {
+          return false;
+        }
+      }
+    }
+  }
+#endif
+
+  return true;`,
+      "browser_view:compact_header_event_descent"
     );
   }
 
@@ -1636,24 +1697,27 @@ void BrowserCaptionButtonContainer::OnThemeChanged() {
 
 patchFile(
   "chrome/browser/ui/views/frame/browser_frame_view_win.h",
-  "ZanCompactTopbarView",
+  "ZAN_COMPACT_TOPBAR_WIN_H_V2",
   (src) => {
-    let out = replaceOnce(
-      src,
-      "#include <array>",
-      "#include <array>\n#include <memory>",
-      "frame_view_win_h:memory"
-    );
-    out = replaceOnce(
-      out,
-      "  // views::View:\n  void OnPaint(gfx::Canvas* canvas) override;\n  void Layout(PassKey) override;",
-      "  // views::View:\n  void AddedToWidget() override;\n  void RemovedFromWidget() override;\n  void OnPaint(gfx::Canvas* canvas) override;\n  void Layout(PassKey) override;",
-      "frame_view_win_h:widget_lifecycle"
-    );
-    out = replaceOnce(
-      out,
-      "  // The container holding the caption buttons (minimize, maximize, close, etc.)\n  raw_ptr<BrowserCaptionButtonContainer> caption_button_container_;",
-      `  class ZanCompactTopbarView;
+    const v2Members = `  // ZAN_COMPACT_TOPBAR_WIN_H_V2
+  class ZanCompactTopbarView;
+  class ZanCompactHoverMonitor;
+
+  bool IsZanCompactTopbarMode() const;
+  gfx::Rect GetZanCompactTopbarBounds() const;
+  void SetZanCompactTopbarRevealed(bool revealed);
+  void HideCompactTopbarAfterAnimation();
+  void UpdateZanCompactTopbarAppearance();
+
+  raw_ptr<ZanCompactTopbarView> zan_compact_topbar_ = nullptr;
+  std::unique_ptr<ZanCompactHoverMonitor> zan_compact_hover_monitor_;
+  base::OneShotTimer zan_compact_hide_anim_timer_;
+  bool zan_compact_revealed_ = false;
+
+  // The container holding the caption buttons (minimize, maximize, close, etc.)
+  raw_ptr<BrowserCaptionButtonContainer> caption_button_container_;`;
+
+    const v1Members = `  class ZanCompactTopbarView;
   class ZanCompactHoverMonitor;
 
   bool IsZanCompactTopbarMode() const;
@@ -1666,18 +1730,737 @@ patchFile(
   bool zan_compact_revealed_ = false;
 
   // The container holding the caption buttons (minimize, maximize, close, etc.)
-  raw_ptr<BrowserCaptionButtonContainer> caption_button_container_;`,
-      "frame_view_win_h:compact_members"
-    );
+  raw_ptr<BrowserCaptionButtonContainer> caption_button_container_;`;
+
+    let out = src;
+    if (!out.includes('#include "base/timer/timer.h"')) {
+      if (out.includes("#include <array>\n#include <memory>")) {
+        out = replaceOnce(
+          out,
+          "#include <array>\n#include <memory>",
+          '#include <array>\n#include <memory>\n#include "base/timer/timer.h"',
+          "frame_view_win_h:upgrade_v1_timer"
+        );
+      } else {
+        out = replaceOnce(
+          out,
+          "#include <array>",
+          '#include <array>\n#include <memory>\n#include "base/timer/timer.h"',
+          "frame_view_win_h:memory_timer"
+        );
+      }
+    }
+    if (!out.includes("void AddedToWidget() override;")) {
+      out = replaceOnce(
+        out,
+        "  // views::View:\n  void OnPaint(gfx::Canvas* canvas) override;\n  void Layout(PassKey) override;",
+        "  // views::View:\n  void AddedToWidget() override;\n  void RemovedFromWidget() override;\n  void OnPaint(gfx::Canvas* canvas) override;\n  void Layout(PassKey) override;",
+        "frame_view_win_h:widget_lifecycle"
+      );
+    }
+    if (out.includes(v1Members)) {
+      out = replaceOnce(out, v1Members, v2Members, "frame_view_win_h:upgrade_v1_to_v2_members");
+    } else {
+      out = replaceOnce(
+        out,
+        "  // The container holding the caption buttons (minimize, maximize, close, etc.)\n  raw_ptr<BrowserCaptionButtonContainer> caption_button_container_;",
+        v2Members,
+        "frame_view_win_h:compact_members"
+      );
+    }
     return out;
   }
 );
 
 patchFile(
   "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
-  "ZAN_COMPACT_TOPBAR_WIN_V6",
+  "ZAN_COMPACT_TOPBAR_WIN_V7",
   (src) => {
     let out = src;
+
+    const v7ClassesBlock = `// ZAN_COMPACT_TOPBAR_WIN_V7
+// Floating auto-reveal compact titlebar strip shown on top-edge hover,
+// touch-edge gesture, or Alt+Shift+Y keyboard toggle when Zan hides the
+// permanent top toolbar on Windows. Styled borderless and title-free to match
+// the Space frame seamlessly with smooth slide+fade layer animation (0px page
+// reflow), a screen-cursor exit watchdog, and an Aura WindowTargeter so
+// HTCAPTION drag-to-move and double-click maximize reach Windows natively.
+namespace {
+
+zan::CompactHeaderRect ToCompactRect(const gfx::Rect& r) {
+  return zan::CompactHeaderRect{r.x(), r.y(), r.width(), r.height()};
+}
+
+void AnimateCompactLayer(ui::Layer* layer,
+                         bool reveal,
+                         int bar_height,
+                         bool snap_start) {
+  if (!layer) {
+    return;
+  }
+  const float hidden_y = zan::ComputeCompactSlideOffsetY(false, bar_height);
+  if (reveal && snap_start) {
+    layer->SetTransform(gfx::Transform::MakeTranslation(0.0f, hidden_y));
+    layer->SetOpacity(0.0f);
+  }
+  ui::ScopedLayerAnimationSettings settings(layer->GetAnimator());
+  settings.SetPreemptionStrategy(
+      ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET);
+  settings.SetTransitionDuration(base::Milliseconds(
+      reveal ? zan::kZanCompactRevealAnimMs : zan::kZanCompactHideAnimMs));
+  settings.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
+  layer->SetTransform(gfx::Transform::MakeTranslation(
+      0.0f, zan::ComputeCompactSlideOffsetY(reveal, bar_height)));
+  layer->SetOpacity(reveal ? 1.0f : 0.0f);
+}
+
+void ResetCompactLayerState(ui::Layer* layer) {
+  if (!layer) {
+    return;
+  }
+  layer->GetAnimator()->StopAnimating();
+  layer->SetTransform(gfx::Transform());
+  layer->SetOpacity(1.0f);
+}
+
+}  // namespace
+
+class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {
+  METADATA_HEADER(ZanCompactTopbarView, views::View)
+
+ public:
+  ZanCompactTopbarView() {
+    SetID(zan::kZanCompactHeaderViewId);
+    SetPaintToLayer();
+    layer()->SetFillsBoundsOpaquely(false);
+    SetCanProcessEventsWithinSubtree(false);
+    SetVisible(false);
+  }
+  ZanCompactTopbarView(const ZanCompactTopbarView&) = delete;
+  ZanCompactTopbarView& operator=(const ZanCompactTopbarView&) = delete;
+  ~ZanCompactTopbarView() override = default;
+
+  void UpdateAppearance(SkColor bg_color) {
+    if (!appearance_initialized_ || bg_color != last_bg_color_) {
+      last_bg_color_ = bg_color;
+      SetBackground(views::CreateSolidBackground(bg_color));
+      appearance_initialized_ = true;
+      SchedulePaint();
+    }
+  }
+
+ private:
+  bool appearance_initialized_ = false;
+  SkColor last_bg_color_ = SK_ColorTRANSPARENT;
+};
+
+BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)
+END_METADATA
+
+class BrowserFrameViewWin::ZanCompactHoverMonitor : public ui::EventObserver {
+ public:
+  explicit ZanCompactHoverMonitor(BrowserFrameViewWin* frame_view)
+      : frame_view_(frame_view) {}
+  ZanCompactHoverMonitor(const ZanCompactHoverMonitor&) = delete;
+  ZanCompactHoverMonitor& operator=(const ZanCompactHoverMonitor&) = delete;
+  ~ZanCompactHoverMonitor() override { Stop(); }
+
+  void Start(gfx::NativeWindow native_window) {
+    Stop();
+    if (!native_window) {
+      return;
+    }
+    // Subscribe to mouse moves/presses, touch edge presses/moves, and keyboard
+    // Alt+Shift+Y / Esc triggers (kMouseDragged is omitted so text-selection
+    // drags to the top edge never pop the bar; upward/out-of-window cursor
+    // exits are caught by the 100ms screen-cursor polling watchdog).
+    monitor_ = views::EventMonitor::CreateWindowMonitor(
+        this, native_window,
+        {ui::EventType::kMouseMoved, ui::EventType::kMousePressed,
+         ui::EventType::kTouchPressed, ui::EventType::kTouchMoved,
+         ui::EventType::kKeyPressed});
+  }
+
+  void Stop() {
+    hide_timer_.Stop();
+    StopExitPoll();
+    monitor_.reset();
+  }
+
+  void CancelHideTimer() { hide_timer_.Stop(); }
+
+  void StartExitPoll() {
+    outside_since_.reset();
+    if (!zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
+      exit_poll_timer_.Stop();
+      return;
+    }
+    if (!exit_poll_timer_.IsRunning()) {
+      exit_poll_timer_.Start(
+          FROM_HERE, base::Milliseconds(100),
+          base::BindRepeating(&ZanCompactHoverMonitor::CheckCompactExit,
+                              base::Unretained(this)));
+    }
+  }
+
+  void StopExitPoll() {
+    exit_poll_timer_.Stop();
+    outside_since_.reset();
+    last_hovered_max_button_ = false;
+    reveal_source_ = zan::CompactRevealSource::kNone;
+  }
+
+  void OnEvent(const ui::Event& event) override {
+    if (!frame_view_->IsZanCompactTopbarMode()) {
+      hide_timer_.Stop();
+      StopExitPoll();
+      return;
+    }
+    if (event.type() == ui::EventType::kKeyPressed) {
+      const ui::KeyEvent* key = event.AsKeyEvent();
+      if (key->is_repeat()) {
+        return;
+      }
+      if (key->key_code() == ui::VKEY_Y && key->IsAltDown() &&
+          key->IsShiftDown() && !key->IsControlDown()) {
+        hide_timer_.Stop();
+        const bool next = !frame_view_->zan_compact_revealed_;
+        reveal_source_ = next ? zan::CompactRevealSource::kKeyboard
+                              : zan::CompactRevealSource::kNone;
+        frame_view_->SetZanCompactTopbarRevealed(next);
+      } else if (key->key_code() == ui::VKEY_ESCAPE &&
+                 frame_view_->zan_compact_revealed_) {
+        hide_timer_.Stop();
+        reveal_source_ = zan::CompactRevealSource::kNone;
+        frame_view_->SetZanCompactTopbarRevealed(false);
+      }
+      return;
+    }
+    if (!event.IsLocatedEvent()) {
+      return;
+    }
+    gfx::Point pt = event.AsLocatedEvent()->root_location();
+    views::View::ConvertPointFromScreen(frame_view_, &pt);
+    const gfx::Rect bar_visual =
+        frame_view_->GetMirroredRect(frame_view_->GetZanCompactTopbarBounds());
+
+    if (event.type() == ui::EventType::kTouchPressed ||
+        event.type() == ui::EventType::kTouchMoved) {
+      const bool in_x =
+          pt.x() >= bar_visual.x() && pt.x() < bar_visual.right();
+      constexpr int kTouchRevealEdgeHeight = 16;
+      if (!frame_view_->zan_compact_revealed_) {
+        if (in_x && pt.y() >= frame_view_->WindowTopY() &&
+            pt.y() <= frame_view_->WindowTopY() + kTouchRevealEdgeHeight) {
+          hide_timer_.Stop();
+          reveal_source_ = zan::CompactRevealSource::kTouch;
+          frame_view_->SetZanCompactTopbarRevealed(true);
+        }
+      } else if (event.type() == ui::EventType::kTouchPressed &&
+                 !bar_visual.Contains(pt)) {
+        hide_timer_.Stop();
+        reveal_source_ = zan::CompactRevealSource::kNone;
+        frame_view_->SetZanCompactTopbarRevealed(false);
+      }
+      return;
+    }
+
+    if (event.type() == ui::EventType::kMousePressed) {
+      if (frame_view_->zan_compact_revealed_ && !bar_visual.Contains(pt)) {
+        hide_timer_.Stop();
+        reveal_source_ = zan::CompactRevealSource::kNone;
+        frame_view_->SetZanCompactTopbarRevealed(false);
+      }
+      return;
+    }
+
+    if (event.type() == ui::EventType::kMouseMoved) {
+      const bool in_x =
+          pt.x() >= bar_visual.x() && pt.x() < bar_visual.right();
+      if (!frame_view_->zan_compact_revealed_) {
+        if (in_x && pt.y() >= frame_view_->WindowTopY() &&
+            pt.y() <= frame_view_->WindowTopY() +
+                          kZanCompactRevealTriggerHeight) {
+          hide_timer_.Stop();
+          reveal_source_ = zan::CompactRevealSource::kHover;
+          frame_view_->SetZanCompactTopbarRevealed(true);
+        }
+      } else if (zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
+        UpdateMaxButtonHoverState(pt);
+        const bool keep_open = zan::ShouldKeepCompactHeaderOpen(
+            {pt.x(), pt.y(), frame_view_->WindowTopY(),
+             ToCompactRect(bar_visual), kZanCompactHideHysteresis,
+             /*in_snap_layouts_zone=*/false});
+        if (keep_open) {
+          hide_timer_.Stop();
+          outside_since_.reset();
+        } else if (!hide_timer_.IsRunning()) {
+          hide_timer_.Start(
+              FROM_HERE, kZanCompactHideDelay,
+              base::BindOnce(&ZanCompactHoverMonitor::OnHideTimerFired,
+                             base::Unretained(this)));
+        }
+      }
+    }
+  }
+
+ private:
+  void UpdateMaxButtonHoverState(const gfx::Point& pt_in_frame) {
+    if (!frame_view_->caption_button_container_ ||
+        !frame_view_->caption_button_container_->GetVisible()) {
+      last_hovered_max_button_ = false;
+      return;
+    }
+    gfx::Point local = pt_in_frame;
+    views::View::ConvertPointToTarget(
+        frame_view_, frame_view_->caption_button_container_, &local);
+    if (frame_view_->caption_button_container_->HitTestPoint(local)) {
+      last_hovered_max_button_ =
+          frame_view_->caption_button_container_->NonClientHitTest(local) ==
+          HTMAXBUTTON;
+    } else if (pt_in_frame.y() < frame_view_->WindowTopY() ||
+               pt_in_frame.y() <
+                   frame_view_->GetZanCompactTopbarBounds().bottom()) {
+      // Bar vertical span is half-open [top, bottom()); keep
+      // last_hovered_max_button_ intact at y == bottom() and below so slow
+      // pixel-by-pixel travel from Maximize into the Win11 Snap Layouts flyout
+      // never clears the history flag on the first row beneath the bar.
+      last_hovered_max_button_ = false;
+    }
+  }
+
+  bool EvaluateLiveCursorShouldKeepOpen() const {
+    gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+    views::View::ConvertPointFromScreen(frame_view_, &cursor);
+    const gfx::Rect bar_visual =
+        frame_view_->GetMirroredRect(frame_view_->GetZanCompactTopbarBounds());
+
+    bool cursor_on_external_window = false;
+    POINT screen_px{};
+    if (::GetCursorPos(&screen_px)) {
+      HWND over = ::WindowFromPoint(screen_px);
+      HWND over_root = over ? ::GetAncestor(over, GA_ROOT) : nullptr;
+      HWND self_hwnd = frame_view_->GetWidget()
+                           ? views::HWNDForWidget(frame_view_->GetWidget())
+                           : nullptr;
+      cursor_on_external_window =
+          (over_root != nullptr && over_root != self_hwnd);
+    }
+
+    zan::CompactHeaderRect cap_rect;
+    if (frame_view_->caption_button_container_) {
+      cap_rect = ToCompactRect(frame_view_->GetMirroredRect(
+          frame_view_->caption_button_container_->bounds()));
+    }
+    const bool in_snap_zone = zan::IsInWin11SnapLayoutsZone(
+        last_hovered_max_button_, cursor_on_external_window, cap_rect,
+        bar_visual.bottom(), cursor.x(), cursor.y(), base::i18n::IsRTL());
+    return zan::ShouldKeepCompactHeaderOpen(
+        {cursor.x(), cursor.y(), frame_view_->WindowTopY(),
+         ToCompactRect(bar_visual), kZanCompactHideHysteresis, in_snap_zone});
+  }
+
+  void OnHideTimerFired() {
+    if (!frame_view_->IsZanCompactTopbarMode() ||
+        !frame_view_->zan_compact_revealed_) {
+      StopExitPoll();
+      return;
+    }
+    if (!zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
+      exit_poll_timer_.Stop();
+      outside_since_.reset();
+      return;
+    }
+    if (EvaluateLiveCursorShouldKeepOpen()) {
+      outside_since_.reset();
+      return;
+    }
+    outside_since_.reset();
+    frame_view_->SetZanCompactTopbarRevealed(false);
+  }
+
+  void CheckCompactExit() {
+    if (!frame_view_->IsZanCompactTopbarMode() ||
+        !frame_view_->zan_compact_revealed_) {
+      StopExitPoll();
+      return;
+    }
+    if (!zan::ShouldRunCompactHoverExitWatchdog(reveal_source_)) {
+      exit_poll_timer_.Stop();
+      outside_since_.reset();
+      return;
+    }
+    if (EvaluateLiveCursorShouldKeepOpen()) {
+      hide_timer_.Stop();
+      outside_since_.reset();
+      return;
+    }
+    const base::TimeTicks now = base::TimeTicks::Now();
+    if (!outside_since_) {
+      outside_since_ = now;
+      return;
+    }
+    if (now - *outside_since_ >= kZanCompactHideDelay) {
+      hide_timer_.Stop();
+      outside_since_.reset();
+      frame_view_->SetZanCompactTopbarRevealed(false);
+    }
+  }
+
+  raw_ptr<BrowserFrameViewWin> frame_view_;
+  std::unique_ptr<views::EventMonitor> monitor_;
+  base::OneShotTimer hide_timer_;
+  base::RepeatingTimer exit_poll_timer_;
+  std::optional<base::TimeTicks> outside_since_;
+  bool last_hovered_max_button_ = false;
+  zan::CompactRevealSource reveal_source_ = zan::CompactRevealSource::kNone;
+};`;
+
+    const applyV6ToV7 = (s) => {
+      let r = s;
+      if (!r.includes('#include "chrome/browser/ui/zan/zan_compact_header_policy.h"')) {
+        r = replaceOnce(
+          r,
+          '#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
+          `#include <optional>
+#include "base/i18n/rtl.h"
+#include "chrome/browser/ui/zan/zan_compact_header_policy.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "ui/compositor/layer.h"
+#include "ui/compositor/scoped_layer_animation_settings.h"
+#include "ui/display/screen.h"
+#include "ui/gfx/animation/tween.h"
+#include "ui/gfx/geometry/transform.h"
+#include "ui/views/win/hwnd_util.h"`,
+          "frame_view_win_cc:v7_includes"
+        );
+      }
+
+      const v6ClassesRe = /\/\/ ZAN_COMPACT_TOPBAR_WIN_V6[\s\S]*?class BrowserFrameViewWin::ZanCompactHoverMonitor[\s\S]*?\n\};/;
+      if (v6ClassesRe.test(r)) {
+        r = r.replace(v6ClassesRe, v7ClassesBlock);
+      } else {
+        throw new Error("Anchor not found (frame_view_win_cc:v7_classes_block)");
+      }
+
+      const v6Dtor = `BrowserFrameViewWin::~BrowserFrameViewWin() {
+  UnregisterZanWinFrameColorSub(this);
+  zan_compact_hover_monitor_.reset();
+}`;
+      const v7Dtor = `BrowserFrameViewWin::~BrowserFrameViewWin() {
+  zan_compact_hide_anim_timer_.Stop();
+  UnregisterZanWinFrameColorSub(this);
+  zan_compact_hover_monitor_.reset();
+}`;
+      if (r.includes(v6Dtor)) {
+        r = replaceOnce(r, v6Dtor, v7Dtor, "frame_view_win_cc:v7_dtor");
+      }
+
+      const v6Removed = `void BrowserFrameViewWin::RemovedFromWidget() {
+  UnregisterZanWinFrameColorSub(this);
+  zan_compact_hover_monitor_.reset();`;
+      const v7Removed = `void BrowserFrameViewWin::RemovedFromWidget() {
+  zan_compact_hide_anim_timer_.Stop();
+  UnregisterZanWinFrameColorSub(this);
+  zan_compact_hover_monitor_.reset();`;
+      if (r.includes(v6Removed)) {
+        r = replaceOnce(r, v6Removed, v7Removed, "frame_view_win_cc:v7_removed_timer");
+      }
+
+      const v6TopbarBounds = `gfx::Rect BrowserFrameViewWin::GetZanCompactTopbarBounds() const {
+  int leading_x = 0;
+  if (views::View* shell =
+          GetBrowserView()->GetViewByID(zan::kZanShellViewId)) {
+    views::View* sidebar = shell->parent() ? shell->parent() : shell;
+    if (sidebar->IsDrawn() && !sidebar->bounds().IsEmpty()) {
+      const gfx::Rect sidebar_in_frame = views::View::ConvertRectToTarget(
+          sidebar, this, sidebar->GetLocalBounds());
+      leading_x = std::clamp(sidebar_in_frame.right(), 0, width());
+    }
+  }
+  return gfx::Rect(leading_x, WindowTopY(), std::max(0, width() - leading_x),
+                   zan::kZanCompactTopbarHeight);
+}`;
+      const v7TopbarBounds = `gfx::Rect BrowserFrameViewWin::GetZanCompactTopbarBounds() const {
+  zan::CompactHeaderRect sidebar_visual;
+  bool has_visible_sidebar = false;
+  if (views::View* shell =
+          GetBrowserView()->GetViewByID(zan::kZanShellViewId)) {
+    views::View* sidebar = shell->parent() ? shell->parent() : shell;
+    if (sidebar->IsDrawn() && !sidebar->bounds().IsEmpty()) {
+      const gfx::Rect sidebar_in_frame = views::View::ConvertRectToTarget(
+          sidebar, this, sidebar->GetLocalBounds());
+      sidebar_visual = ToCompactRect(sidebar_in_frame);
+      has_visible_sidebar = true;
+    }
+  }
+  const zan::CompactHeaderRect logical = zan::ComputeCompactHeaderLogicalBounds(
+      width(), WindowTopY(), zan::kZanCompactTopbarHeight, sidebar_visual,
+      has_visible_sidebar, base::i18n::IsRTL());
+  return gfx::Rect(logical.x, logical.y, logical.width, logical.height);
+}`;
+      if (r.includes(v6TopbarBounds)) {
+        r = replaceOnce(r, v6TopbarBounds, v7TopbarBounds, "frame_view_win_cc:v7_rtl_topbar_bounds");
+      }
+
+      const v6RevealedHit = `    const gfx::Rect compact_visual =
+        GetMirroredRect(zan_compact_topbar_->bounds());
+    if (compact_visual.Contains(point)) {`;
+      const v7RevealedHit = `    const gfx::Point topbar_point =
+        ConvertPointToTarget(parent(), zan_compact_topbar_, point);
+    if (zan_compact_topbar_->GetLocalBounds().Contains(topbar_point)) {`;
+      if (r.includes(v6RevealedHit)) {
+        r = replaceOnce(r, v6RevealedHit, v7RevealedHit, "frame_view_win_cc:v7_revealed_nchit_transform");
+      }
+
+      const v6FallbackCaptionHit = `  // Then see if the point is within any of the window controls.
+  const gfx::Point local_point =
+      ConvertPointToTarget(parent(), caption_button_container_, point);
+  if (caption_button_container_->HitTestPoint(local_point)) {
+    const int hit_test_result =
+        caption_button_container_->NonClientHitTest(local_point);
+    if (hit_test_result != HTNOWHERE) {
+      return hit_test_result;
+    }
+  }`;
+      const v7FallbackCaptionHit = `  // During slide-out animation, absorb clicks over the visible fading bar so
+  // neither the disabled caption buttons nor the underlying webpage receive them.
+  if (IsZanCompactTopbarMode() && !zan_compact_revealed_ &&
+      zan_compact_topbar_ && zan_compact_topbar_->GetVisible() &&
+      zan_compact_topbar_->GetLocalBounds().Contains(
+          ConvertPointToTarget(parent(), zan_compact_topbar_, point))) {
+    return HTCLIENT;
+  }
+
+  // Then see if the point is within any of the window controls.
+  if (!IsZanCompactTopbarMode() || zan_compact_revealed_) {
+    const gfx::Point local_point =
+        ConvertPointToTarget(parent(), caption_button_container_, point);
+    if (caption_button_container_->HitTestPoint(local_point)) {
+      const int hit_test_result =
+          caption_button_container_->NonClientHitTest(local_point);
+      if (hit_test_result != HTNOWHERE) {
+        return hit_test_result;
+      }
+    }
+  }`;
+      if (r.includes(v6FallbackCaptionHit)) {
+        r = replaceOnce(r, v6FallbackCaptionHit, v7FallbackCaptionHit, "frame_view_win_cc:v7_slideout_nchit_guard");
+      }
+
+      const v6RevealAndAppear = `void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {
+  if (!IsZanCompactTopbarMode() ||
+      (GetBrowserView() && zan::IsMemberBrowser(GetBrowserView()->browser()))) {
+    revealed = false;
+  }
+  if (zan_compact_revealed_ == revealed) {
+    return;
+  }
+  zan_compact_revealed_ = revealed;
+  if (!revealed && zan_compact_hover_monitor_) {
+    zan_compact_hover_monitor_->CancelHideTimer();
+  }
+  if (zan_compact_topbar_) {
+    if (revealed) {
+      zan_compact_topbar_->SetBoundsRect(GetZanCompactTopbarBounds());
+      UpdateZanCompactTopbarAppearance();
+    }
+    zan_compact_topbar_->SetVisible(revealed);
+  }
+  if (caption_button_container_ && IsZanCompactTopbarMode()) {
+    caption_button_container_->SetVisible(revealed);
+  }
+  SchedulePaint();
+}
+
+void BrowserFrameViewWin::UpdateZanCompactTopbarAppearance() {
+  if (!zan_compact_topbar_ || !GetColorProvider()) {
+    return;
+  }
+  const SkColor bg = GetTitlebarColor();
+  const auto custom_argb =
+      GetBrowserView()
+          ? zan::GetFrameColorForBrowser(GetBrowserView()->browser())
+          : std::nullopt;
+  const SkColor fg =
+      custom_argb
+          ? static_cast<SkColor>(zan::PickCompactHeaderForegroundArgb(*custom_argb))
+          : GetCaptionColor(BrowserFrameActiveState::kUseCurrent);
+  const SkColor border =
+      custom_argb
+          ? static_cast<SkColor>(zan::PickCompactHeaderBorderArgb(*custom_argb))
+          : GetColorProvider()->GetColor(kColorToolbarContentAreaSeparator);
+  const int caption_w = caption_button_container_
+                            ? caption_button_container_->GetPreferredSize().width()
+                            : 0;
+  zan_compact_topbar_->UpdateAppearance(
+      bg, fg, border, GetBrowserView()->GetWindowTitle(), caption_w);
+  if (caption_button_container_) {
+    caption_button_container_->SetZanCompactMode(true);
+  }
+}`;
+      const v7RevealAndAppear = `void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {
+  const bool compact_mode =
+      IsZanCompactTopbarMode() &&
+      (!GetBrowserView() || !zan::IsMemberBrowser(GetBrowserView()->browser()));
+  if (!compact_mode) {
+    revealed = false;
+  }
+  if (zan_compact_revealed_ == revealed) {
+    return;
+  }
+  zan_compact_revealed_ = revealed;
+  if (revealed) {
+    zan_compact_hide_anim_timer_.Stop();
+    if (zan_compact_hover_monitor_) {
+      zan_compact_hover_monitor_->CancelHideTimer();
+      zan_compact_hover_monitor_->StartExitPoll();
+    }
+    const gfx::Rect bar_bounds = GetZanCompactTopbarBounds();
+    const bool snap_start =
+        zan_compact_topbar_ && !zan_compact_topbar_->GetVisible();
+    if (zan_compact_topbar_) {
+      zan_compact_topbar_->SetBoundsRect(bar_bounds);
+      UpdateZanCompactTopbarAppearance();
+      zan_compact_topbar_->SetVisible(true);
+      AnimateCompactLayer(zan_compact_topbar_->layer(), /*reveal=*/true,
+                          bar_bounds.height(), snap_start);
+    }
+    if (caption_button_container_) {
+      if (!caption_button_container_->layer()) {
+        caption_button_container_->SetPaintToLayer();
+        caption_button_container_->layer()->SetFillsBoundsOpaquely(false);
+      }
+      caption_button_container_->SetCanProcessEventsWithinSubtree(true);
+      caption_button_container_->SetVisible(true);
+      AnimateCompactLayer(caption_button_container_->layer(), /*reveal=*/true,
+                          bar_bounds.height(), snap_start);
+    }
+  } else {
+    if (zan_compact_hover_monitor_) {
+      zan_compact_hover_monitor_->CancelHideTimer();
+      zan_compact_hover_monitor_->StopExitPoll();
+    }
+    if (!compact_mode) {
+      HideCompactTopbarAfterAnimation();
+    } else {
+      const int h = zan_compact_topbar_ && zan_compact_topbar_->height() > 0
+                        ? zan_compact_topbar_->height()
+                        : zan::kZanCompactTopbarHeight;
+      if (zan_compact_topbar_ && zan_compact_topbar_->GetVisible()) {
+        AnimateCompactLayer(zan_compact_topbar_->layer(), /*reveal=*/false, h,
+                            /*snap_start=*/false);
+      }
+      if (caption_button_container_) {
+        caption_button_container_->SetCanProcessEventsWithinSubtree(false);
+        if (caption_button_container_->GetVisible() &&
+            caption_button_container_->layer()) {
+          AnimateCompactLayer(caption_button_container_->layer(),
+                              /*reveal=*/false, h, /*snap_start=*/false);
+        }
+      }
+      zan_compact_hide_anim_timer_.Start(
+          FROM_HERE, base::Milliseconds(zan::kZanCompactHideAnimMs + 10),
+          base::BindOnce(&BrowserFrameViewWin::HideCompactTopbarAfterAnimation,
+                         base::Unretained(this)));
+    }
+  }
+  SchedulePaint();
+}
+
+void BrowserFrameViewWin::HideCompactTopbarAfterAnimation() {
+  zan_compact_hide_anim_timer_.Stop();
+  if (zan_compact_revealed_) {
+    return;
+  }
+  if (zan_compact_topbar_) {
+    zan_compact_topbar_->SetVisible(false);
+    ResetCompactLayerState(zan_compact_topbar_->layer());
+  }
+  if (caption_button_container_) {
+    if (IsZanCompactTopbarMode()) {
+      caption_button_container_->SetCanProcessEventsWithinSubtree(false);
+      caption_button_container_->SetVisible(false);
+    } else {
+      caption_button_container_->SetCanProcessEventsWithinSubtree(true);
+    }
+    ResetCompactLayerState(caption_button_container_->layer());
+  }
+  SchedulePaint();
+}
+
+void BrowserFrameViewWin::UpdateZanCompactTopbarAppearance() {
+  if (!zan_compact_topbar_ || !GetColorProvider()) {
+    return;
+  }
+  zan_compact_topbar_->UpdateAppearance(GetTitlebarColor());
+  if (caption_button_container_) {
+    caption_button_container_->SetZanCompactMode(true);
+  }
+}`;
+      if (r.includes(v6RevealAndAppear)) {
+        r = replaceOnce(r, v6RevealAndAppear, v7RevealAndAppear, "frame_view_win_cc:v7_reveal_appear");
+      }
+
+      const v6LayoutCap = `  if (IsZanCompactTopbarMode()) {
+    caption_button_container_->SetZanCompactMode(true);
+    caption_button_container_->SetBounds(width() - preferred_size.width(),
+                                         WindowTopY(), preferred_size.width(),
+                                         zan::kZanCompactTopbarHeight);
+    caption_button_container_->SetVisible(zan_compact_revealed_);
+    if (zan_compact_topbar_) {
+      zan_compact_topbar_->SetBoundsRect(GetZanCompactTopbarBounds());
+      UpdateZanCompactTopbarAppearance();
+      zan_compact_topbar_->SetVisible(zan_compact_revealed_);
+    }
+    return;
+  }
+
+  zan_compact_revealed_ = false;
+  if (zan_compact_hover_monitor_) {
+    zan_compact_hover_monitor_->CancelHideTimer();
+  }
+  caption_button_container_->SetZanCompactMode(false);
+  if (zan_compact_topbar_) {
+    zan_compact_topbar_->SetVisible(false);
+  }`;
+      const v7LayoutCap = `  if (IsZanCompactTopbarMode()) {
+    const bool keep_visible =
+        zan_compact_revealed_ || zan_compact_hide_anim_timer_.IsRunning();
+    caption_button_container_->SetZanCompactMode(true);
+    caption_button_container_->SetBounds(width() - preferred_size.width(),
+                                         WindowTopY(), preferred_size.width(),
+                                         zan::kZanCompactTopbarHeight);
+    caption_button_container_->SetCanProcessEventsWithinSubtree(
+        zan_compact_revealed_);
+    caption_button_container_->SetVisible(keep_visible);
+    if (zan_compact_topbar_) {
+      zan_compact_topbar_->SetBoundsRect(GetZanCompactTopbarBounds());
+      UpdateZanCompactTopbarAppearance();
+      zan_compact_topbar_->SetVisible(keep_visible);
+    }
+    return;
+  }
+
+  zan_compact_revealed_ = false;
+  zan_compact_hide_anim_timer_.Stop();
+  if (zan_compact_hover_monitor_) {
+    zan_compact_hover_monitor_->CancelHideTimer();
+    zan_compact_hover_monitor_->StopExitPoll();
+  }
+  caption_button_container_->SetZanCompactMode(false);
+  caption_button_container_->SetCanProcessEventsWithinSubtree(true);
+  ResetCompactLayerState(caption_button_container_->layer());
+  if (zan_compact_topbar_) {
+    zan_compact_topbar_->SetVisible(false);
+    ResetCompactLayerState(zan_compact_topbar_->layer());
+  }`;
+      if (r.includes(v6LayoutCap)) {
+        r = replaceOnce(r, v6LayoutCap, v7LayoutCap, "frame_view_win_cc:v7_layout_caption_buttons");
+      }
+
+      return r;
+    };
 
     const applyV5ToV6 = (s) => {
       let r = replaceOnce(
@@ -1808,8 +2591,12 @@ void UnregisterZanWinFrameColorSub(BrowserFrameViewWin* view) {
           "frame_view_win_cc:v6_compact_contrast"
         );
       }
-      return r;
+      return applyV6ToV7(r);
     };
+
+    if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V6")) {
+      return applyV6ToV7(out);
+    }
 
     if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V5")) {
       return applyV5ToV6(out);
@@ -2242,8 +3029,8 @@ class BrowserFrameViewWin::ZanCompactHoverMonitor : public ui::EventObserver {
         } else if (!hide_timer_.IsRunning()) {
           hide_timer_.Start(
               FROM_HERE, kZanCompactHideDelay,
-              base::BindOnce(&BrowserFrameViewWin::SetZanCompactTopbarRevealed,
-                             base::Unretained(frame_view_), false));
+              base::BindOnce(&ZanCompactHoverMonitor::OnHideTimerFired,
+                             base::Unretained(this)));
         }
       }
     }
