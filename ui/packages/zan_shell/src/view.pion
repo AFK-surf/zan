@@ -594,8 +594,8 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
   sb.show(fn() { store.new_folder_open.get() }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box
     .gap(view::Live::Is(6.0))
-    .padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
-    .radius(view::Live::Is(10.0))
+    .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
+    .radius(view::Live::Is(12.0))
     .rigid()
     .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
     .on_key(fn(k : view::Key) -> Bool {
@@ -623,7 +623,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
       let _ = fw
       .height(view::Live::Is(Some(28.0)))
       .padding(view::Live::Is((8.0, 4.0, 8.0, 4.0)))
-      .radius(view::Live::Is(7.0))
+      .radius(view::Live::Is(12.0))
       .clips(view::Live::Is(true))
       .ground(view::Live::By(fn() { lg::surface().card_secondary }))
       .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
@@ -670,8 +670,8 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
     let fl_now = fn() { store.folder_signal(fid_now()).get() }
     let _ = bar
     .gap(view::Live::Is(6.0))
-    .padding(view::Live::Is((8.0, 6.0, 8.0, 6.0)))
-    .radius(view::Live::Is(10.0))
+    .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
+    .radius(view::Live::Is(12.0))
     .rigid()
     .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
     let _ = bar.box(fn(hdr : view::View) -> Unit {
@@ -918,6 +918,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       if store.active_folder_menu_id.untracked() == fid {
         store.active_folder_menu_id.set("")
       } else {
+        // Mutual exclusion: never stack inline New Folder / Archive tray with the folder strip.
+        if store.new_folder_open.untracked() {
+          store.new_folder_open.set(false)
+          store.new_folder_field.set("")
+          store.status_notice.set("")
+        }
+        store.archive_drawer_open.set(false)
         store.active_folder_menu_id.set(fid)
       }
     }),
@@ -971,7 +978,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           sidebar_flat_footer_btn(
             ar_wrap,
             fn() { "Archive (\{store.archived_total_count.get()})" },
-            fn() { store.archive_drawer_open.set(!store.archive_drawer_open.untracked()) },
+            fn() {
+              let next = !store.archive_drawer_open.untracked()
+              if next {
+                store.active_folder_menu_id.set("")
+                if store.new_folder_open.untracked() {
+                  store.new_folder_open.set(false)
+                  store.new_folder_field.set("")
+                  store.status_notice.set("")
+                }
+              }
+              store.archive_drawer_open.set(next)
+            },
             flex=true,
             max_w=Some(76.0),
             font_size=11.0,
@@ -986,6 +1004,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         fn() { "New Folder" },
         fn() {
           let next = !store.new_folder_open.untracked()
+          if next {
+            store.active_folder_menu_id.set("")
+            store.archive_drawer_open.set(false)
+          }
           store.new_folder_open.set(next)
           if next {
             store.new_folder_field.focus()
@@ -999,4 +1021,33 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       )
     }),
   )
+  // Root Escape dismissal hierarchy for inline sidebar sub-panels so pressing
+  // Escape closes the Folder Context Strip, Archive tray, or New Folder form
+  // even when focus is not inside a text input (while still respecting IME
+  // preedit inside New Folder).
+  let _ = root.on_key(fn(k : view::Key) -> Bool {
+    if k.mods == 0 && k.code == ui::key_escape {
+      if store.active_folder_menu_id.untracked() != "" {
+        store.active_folder_menu_id.set("")
+        return true
+      }
+      if store.archive_drawer_open.untracked() {
+        store.archive_drawer_open.set(false)
+        return true
+      }
+      if store.new_folder_open.untracked() {
+        if store.new_folder_field.composing() {
+          let caret = store.new_folder_field.caret()
+          store.new_folder_field.set(store.new_folder_field.text())
+          store.new_folder_field.set_selection(caret, caret)
+          return true
+        }
+        store.new_folder_open.set(false)
+        store.new_folder_field.set("")
+        store.status_notice.set("")
+        return true
+      }
+    }
+    false
+  })
 }
