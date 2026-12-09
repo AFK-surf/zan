@@ -157,22 +157,32 @@ struct FilePath {
 
 struct Value {
   string str;
-  bool is_str = false;
+  bool is_str_val = false;
   int i = 0;
-  bool is_int = false;
+  bool is_int_val = false;
   bool b = false;
-  explicit Value(string s) : str(std::move(s)), is_str(true) {}
-  explicit Value(const char* s) : str(s), is_str(true) {}
-  explicit Value(int v) : i(v), is_int(true) {}
+  bool is_none_val = false;
+  Value() : is_none_val(true) {}
+  explicit Value(string s) : str(std::move(s)), is_str_val(true) {}
+  explicit Value(const char* s) : str(s), is_str_val(true) {}
+  explicit Value(int v) : i(v), is_int_val(true) {}
   explicit Value(bool v) : b(v) {}
-  const string* GetIfString() const { return is_str ? &str : nullptr; }
-  std::optional<int> GetIfInt() const { return is_int ? std::optional<int>(i) : std::nullopt; }
+  bool is_none() const { return is_none_val; }
+  bool is_int() const { return is_int_val; }
+  int GetInt() const { return i; }
+  const string* GetIfString() const { return is_str_val ? &str : nullptr; }
+  std::optional<int> GetIfInt() const { return is_int_val ? std::optional<int>(i) : std::nullopt; }
 };
 
 struct DictValue : std::map<string, Value> {
   using std::map<string, Value>::map;
   void Set(string k, string v) { insert_or_assign(std::move(k), Value(std::move(v))); }
   void Set(string k, int v) { insert_or_assign(std::move(k), Value(v)); }
+  void SetNone(string k) { insert_or_assign(std::move(k), Value()); }
+  const Value* Find(const string& k) const {
+    auto it = find(k);
+    return it == end() ? nullptr : &it->second;
+  }
   const string* FindString(const string& k) const {
     auto it = find(k);
     return it == end() ? nullptr : it->second.GetIfString();
@@ -588,6 +598,93 @@ struct MoveTabHarness {
   }
 };
 
+// Minimal WebContents / NavigationController harness for REAL production `navigate` RPC (B04).
+namespace content {
+struct Referrer {};
+struct NavigationController {
+  string url;
+  int load_count = 0;
+  void LoadURL(const string& u, const Referrer&, int, const string&) {
+    url = u;
+    ++load_count;
+  }
+};
+struct WebContents {
+  int session_tab_id = -1;
+  NavigationController ctrl;
+  NavigationController& GetController() { return ctrl; }
+};
+}  // namespace content
+
+struct ResolvedNav {
+  string url;
+  int transition = 0;
+};
+ResolvedNav ResolveNavUrl(Profile*, const string& raw) {
+  return ResolvedNav{raw, 1};
+}
+struct FakeNavTabStripModel {
+  struct Slot {
+    int id;
+    content::WebContents wc;
+  };
+  std::vector<Slot> tabs;
+  int active = 0;
+  int count() const { return static_cast<int>(tabs.size()); }
+  int active_index() const { return active; }
+  content::WebContents* GetWebContentsAt(int idx) {
+    return (idx >= 0 && idx < count()) ? &tabs[idx].wc : nullptr;
+  }
+};
+namespace sessions {
+struct SessionId {
+  int v;
+  int id() const { return v; }
+};
+struct SessionTabHelper {
+  static SessionId IdForTab(content::WebContents* wc) {
+    return SessionId{wc ? wc->session_tab_id : -1};
+  }
+};
+}  // namespace sessions
+struct NavigateHarness {
+  FakeNavTabStripModel* model = nullptr;
+  BrowserWindowInterface* active_browser = nullptr;
+  bool last_ok = false;
+  string last_err;
+  int reply_count = 0;
+  void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
+    ++reply_count;
+    last_ok = ok;
+    last_err = v.GetIfString() ? *v.GetIfString() : (ok ? "ok" : "err");
+  }
+  std::optional<int> FindTabIndexById(FakeNavTabStripModel* m, int tab_id) const {
+    auto* model = m;
+"""
+    + take(
+        SIDEBAR_SRC,
+        "  if (!model || tab_id <= 0) {",
+        "void ZanInvarSidebar::DetachSurface()",
+    ).rsplit("}", 1)[0]
+    + r"""
+  }
+  void InvokeNavigate(const base::DictValue& params) {
+    reply_count = 0;
+    last_ok = false;
+    last_err.clear();
+    int32_t reply_surface_id = 1;
+    uint64_t req_id = 1;
+    const string method = "navigate";
+"""
+    + take(
+        SIDEBAR_SRC,
+        '  if (method == "navigate") {',
+        '  if (method == "executeCommand") {',
+    )
+    + r"""
+  }
+};
+
 }  // namespace zan
 
 int main() {
@@ -840,6 +937,132 @@ int main() {
     Expect(!mv.last_ok && mv.last_err == "invalid_move" &&
                tsm.Ids() == std::vector<int>({10, 11, 3, 2, 1}),
            "5h: out-of-range toIndex rejected without mutating TabStripModel");
+  }
+
+  // =========================================================================
+  // 6. [B04] `navigate` RPC: explicit stale/invalid/sentinel tab id MUST reply
+  //    once with `tab_not_found` without clobbering active tab; omitted id works
+  // =========================================================================
+  {
+    FakeNavTabStripModel ntsm;
+    ntsm.tabs.push_back({101, {101, {}}});
+    ntsm.tabs.push_back({102, {102, {}}});
+    // Include a sentinel tab slot whose SessionTabHelper::IdForTab returns -1 (no helper attached).
+    ntsm.tabs.push_back({-1, {-1, {}}});
+    ntsm.tabs[0].wc.ctrl.url = "https://active.example.com/";
+    ntsm.tabs[1].wc.ctrl.url = "https://background.example.com/";
+    ntsm.tabs[2].wc.ctrl.url = "https://sentinel.example.com/";
+    ntsm.active = 0;
+    NavigateHarness nav{&ntsm, &host, false, "", 0};
+
+    // 6a: explicit valid inactive tab id navigates ONLY that tab
+    {
+      base::DictValue p;
+      p.Set("url", "https://updated-bg.example.com/");
+      p.Set("id", 102);
+      nav.InvokeNavigate(p);
+      Expect(nav.reply_count == 1 && nav.last_ok &&
+                 ntsm.tabs[1].wc.ctrl.url == "https://updated-bg.example.com/" &&
+                 ntsm.tabs[1].wc.ctrl.load_count == 1 &&
+                 ntsm.tabs[0].wc.ctrl.url == "https://active.example.com/" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 0 &&
+                 ntsm.tabs[2].wc.ctrl.load_count == 0,
+             "6a: explicit valid inactive tab id replies once and navigates only target tab");
+    }
+    // 6b: close-then-replay (close tab 102, then replay navigate(id=102) -> tab_not_found, 0 loads)
+    {
+      ntsm.tabs.erase(ntsm.tabs.begin() + 1);
+      base::DictValue p;
+      p.Set("url", "https://replayed-after-close.example.com/");
+      p.Set("id", 102);
+      nav.InvokeNavigate(p);
+      Expect(nav.reply_count == 1 && !nav.last_ok && nav.last_err == "tab_not_found" &&
+                 ntsm.tabs[0].wc.ctrl.url == "https://active.example.com/" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 0 &&
+                 ntsm.tabs[1].wc.ctrl.load_count == 0,
+             "6b: replaying closed tab id replies once with tab_not_found and touches 0 tabs");
+    }
+    // 6c: explicit -1 and 0 MUST NOT match the sentinel WebContents whose IdForTab() == -1!
+    for (int bad_id : {0, -1}) {
+      base::DictValue p;
+      p.Set("url", "https://should-not-load-sentinel.example.com/");
+      p.Set("id", bad_id);
+      nav.InvokeNavigate(p);
+      Expect(nav.reply_count == 1 && !nav.last_ok && nav.last_err == "tab_not_found" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 0 &&
+                 ntsm.tabs[1].wc.ctrl.load_count == 0,
+             "6c: zero/-1 sentinel tab id rejected without mutating active or sentinel tab");
+    }
+    // 6d: explicit non-integer id (string) replies once with tab_not_found
+    {
+      base::DictValue p;
+      p.Set("url", "https://should-not-load.example.com/");
+      p.Set("id", "101");
+      nav.InvokeNavigate(p);
+      Expect(nav.reply_count == 1 && !nav.last_ok && nav.last_err == "tab_not_found" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 0,
+             "6d: non-integer explicit tab id replies once with tab_not_found");
+    }
+    // 6e: dual-Profile switch: active model switches from Profile A (tab 101) to Profile B (tab 201);
+    //     replaying Profile A's tab 101 against Profile B fails and leaves BOTH models untouched!
+    {
+      FakeNavTabStripModel prof_b_tsm;
+      prof_b_tsm.tabs.push_back({201, {201, {}}});
+      prof_b_tsm.tabs[0].wc.ctrl.url = "https://profile-b-active.example.com/";
+      prof_b_tsm.active = 0;
+      NavigateHarness nav_b{&prof_b_tsm, &member, false, "", 0};
+      base::DictValue p;
+      p.Set("url", "https://stale-from-profile-a.example.com/");
+      p.Set("id", 101);
+      nav_b.InvokeNavigate(p);
+      Expect(nav_b.reply_count == 1 && !nav_b.last_ok && nav_b.last_err == "tab_not_found" &&
+                 ntsm.tabs[0].wc.ctrl.url == "https://active.example.com/" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 0 &&
+                 prof_b_tsm.tabs[0].wc.ctrl.url == "https://profile-b-active.example.com/" &&
+                 prof_b_tsm.tabs[0].wc.ctrl.load_count == 0,
+             "6e: cross-profile stale tab id after Profile A->B switch leaves both models untouched");
+    }
+    // 6f: omitted id (default Address Bar) navigates active tab normally
+    {
+      base::DictValue p;
+      p.Set("url", "https://addressbar.example.com/");
+      nav.InvokeNavigate(p);
+      Expect(nav.reply_count == 1 && nav.last_ok &&
+                 ntsm.tabs[0].wc.ctrl.url == "https://addressbar.example.com/" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 1,
+             "6f: omitted id replies once and navigates active tab cleanly");
+    }
+    // 6g: explicit null/none id behaves like omitted id
+    {
+      base::DictValue p;
+      p.Set("url", "https://addressbar-null.example.com/");
+      p.SetNone("id");
+      nav.InvokeNavigate(p);
+      Expect(nav.reply_count == 1 && nav.last_ok &&
+                 ntsm.tabs[0].wc.ctrl.url == "https://addressbar-null.example.com/" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 2,
+             "6g: null id replies once and navigates active tab cleanly");
+    }
+    // 6h: omitted id with empty TabStripModel replies once with tab_not_found
+    {
+      FakeNavTabStripModel empty_tsm;
+      empty_tsm.active = -1;
+      NavigateHarness empty_nav{&empty_tsm, &host, false, "", 0};
+      base::DictValue p;
+      p.Set("url", "https://empty.example.com/");
+      empty_nav.InvokeNavigate(p);
+      Expect(empty_nav.reply_count == 1 && !empty_nav.last_ok && empty_nav.last_err == "tab_not_found",
+             "6h: empty tab strip replies once with tab_not_found");
+    }
+    // 6i: missing url replies once with missing_url
+    {
+      base::DictValue p;
+      p.Set("id", 101);
+      nav.InvokeNavigate(p);
+      Expect(nav.reply_count == 1 && !nav.last_ok && nav.last_err == "missing_url" &&
+                 ntsm.tabs[0].wc.ctrl.load_count == 2,
+             "6i: missing url replies once with missing_url without loading");
+    }
   }
 
   std::cout << "MULTIPROFILE_UX_TEST_PASS assertions=" << g_assertions << "\n";

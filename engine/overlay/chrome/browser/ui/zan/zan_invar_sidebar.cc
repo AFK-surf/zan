@@ -1809,10 +1809,18 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     int idx = model->active_index();
-    if (auto id = params.FindInt("id")) {
-      if (auto found = FindTabIndexById(model, *id)) {
-        idx = *found;
+    if (const base::Value* id_val = params.Find("id");
+        id_val && !id_val->is_none()) {
+      if (!id_val->is_int() || id_val->GetInt() <= 0) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
       }
+      auto found = FindTabIndexById(model, id_val->GetInt());
+      if (!found) {
+        Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+        return;
+      }
+      idx = *found;
     }
     content::WebContents* wc =
         (idx >= 0 && idx < model->count()) ? model->GetWebContentsAt(idx)
@@ -3074,7 +3082,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
 
 std::optional<int> ZanInvarSidebar::FindTabIndexById(TabStripModel* model,
                                                      int tab_id) const {
-  if (!model) {
+  if (!model || tab_id <= 0) {
     return std::nullopt;
   }
   for (int i = 0; i < model->count(); ++i) {

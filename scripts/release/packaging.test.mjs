@@ -365,7 +365,7 @@ test("package-win.mjs refuses cross-arch Mach-O DLL and refuses 0-UI SFX packagi
   }
 });
 
-test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-budget.sh --require-base fails loud", () => {
+test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-budget.sh --require-base fails loud, reports verifier_added, and catches stale local invar checkout", async () => {
   const prRedlinesYml = fs.readFileSync(path.join(rootDir, ".github/workflows/pr-redlines.yml"), "utf8");
   assert.ok(!/^\s*paths\s*:/m.test(prRedlinesYml), "pr-redlines.yml must NOT have a paths: filter");
   assert.ok(prRedlinesYml.includes("check-pr-budget.sh --require-base"));
@@ -376,6 +376,194 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
   });
   assert.notEqual(res.status, 0);
   assert.match(`${res.stdout}\n${res.stderr}`, /refusing to silently skip PR red-line diff checks/);
+
+  // Positive check: current tree prints both non_test_added and verifier_added
+  const okRes = spawnSync("bash", [path.join(rootDir, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+    encoding: "utf8",
+  });
+  assert.equal(okRes.status, 0, `${okRes.stdout}\n${okRes.stderr}`);
+  assert.match(okRes.stdout, /PR_BUDGET_STATS: non_test_added=\d+ \(target <= 1200\) verifier_added=\d+/);
+
+  // Synthetic repo checks:
+  //   (1) verifier_added counts executable probe/e2e additions separately,
+  //   (2) ui/deps/invar directory WITHOUT .git metadata fails loud (unverified provenance),
+  //   (3) exact 40-char match passes, 7-char truncated INVAR_REV fails, mismatched 40-char SHA fails,
+  //   (4) fetch-deps.sh preserves uncommitted files inside a linked git worktree (never rm -rf).
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "zan-budget-invar-drift-"));
+  const invarOrigin = fs.mkdtempSync(path.join(os.tmpdir(), "zan-invar-origin-"));
+  const invarLocal = fs.mkdtempSync(path.join(os.tmpdir(), "zan-invar-local-"));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, "ui/scripts"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, "engine/scripts"), { recursive: true });
+    fs.copyFileSync(path.join(rootDir, "ui/scripts/check-pr-budget.sh"), path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"));
+    fs.copyFileSync(path.join(rootDir, "ui/scripts/fetch-deps.sh"), path.join(tmpRepo, "ui/scripts/fetch-deps.sh"));
+    fs.copyFileSync(path.join(rootDir, "engine/scripts/apply-patches.mjs"), path.join(tmpRepo, "engine/scripts/apply-patches.mjs"));
+    fs.writeFileSync(path.join(tmpRepo, "engine/scripts/probe-sample.mjs"), "// base\n");
+    fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), "PION_REV=3173799045\nINVAR_REV=deadbeef1234567890abcdef1234567890abcdef\n");
+    execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: tmpRepo });
+    execFileSync("git", ["add", "."], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tmpRepo });
+
+    // (1) Add 3 lines to probe-sample.mjs -> non_test_added=0, verifier_added=3
+    fs.appendFileSync(path.join(tmpRepo, "engine/scripts/probe-sample.mjs"), "const a = 1;\nconst b = 2;\nconst c = 3;\n");
+    const verRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+      encoding: "utf8",
+    });
+    assert.equal(verRes.status, 0, `${verRes.stdout}\n${verRes.stderr}`);
+    assert.match(verRes.stdout, /PR_BUDGET_STATS: non_test_added=0 \(target <= 1200\) verifier_added=3/);
+
+    // (2) Source-only ui/deps/invar directory WITHOUT .git metadata -> MUST fail loud
+    const invarDir = path.join(tmpRepo, "ui/deps/invar");
+    fs.mkdirSync(invarDir, { recursive: true });
+    fs.writeFileSync(path.join(invarDir, "README.md"), "untracked-source-copy\n");
+    const noGitRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+      encoding: "utf8",
+    });
+    assert.notEqual(noGitRes.status, 0);
+    assert.match(`${noGitRes.stdout}\n${noGitRes.stderr}`, /without git metadata/);
+    fs.rmSync(invarDir, { recursive: true, force: true });
+
+    // (3) Create a real invar origin (with v1 ignoring layout-local.pion, v2 tracking it) + linked git worktree at ui/deps/invar
+    execFileSync("git", ["init", "-q"], { cwd: invarOrigin });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: invarOrigin });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: invarOrigin });
+    execFileSync("git", ["config", "uploadpack.allowAnySHA1InWant", "true"], { cwd: invarOrigin });
+    fs.writeFileSync(path.join(invarOrigin, ".gitignore"), "layout-local.pion\n");
+    fs.writeFileSync(path.join(invarOrigin, "README.md"), "v1\n");
+    execFileSync("git", ["add", "."], { cwd: invarOrigin });
+    execFileSync("git", ["commit", "-q", "-m", "v1"], { cwd: invarOrigin });
+    const invarSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: invarOrigin, encoding: "utf8" }).trim();
+    fs.writeFileSync(path.join(invarOrigin, "layout-local.pion"), "upstream version\n");
+    fs.writeFileSync(path.join(invarOrigin, "README.md"), "v2\n");
+    execFileSync("git", ["add", "-f", "layout-local.pion", "README.md"], { cwd: invarOrigin });
+    execFileSync("git", ["commit", "-q", "-m", "v2"], { cwd: invarOrigin });
+    const invarShaV2 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: invarOrigin, encoding: "utf8" }).trim();
+    // Clone origin into a separate local repo, then attach ui/deps/invar as a linked worktree of that clone
+    // (so fetching from origin never self-fetches into invarOrigin's own object store).
+    fs.rmSync(invarLocal, { recursive: true, force: true });
+    execFileSync("git", ["clone", "-q", `file://${invarOrigin}`, invarLocal]);
+    execFileSync("git", ["worktree", "add", "--detach", "-q", invarDir, invarSha], { cwd: invarLocal });
+
+    // 3a: mismatched 40-char SHA -> MUST fail loud
+    const driftRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+      encoding: "utf8",
+    });
+    assert.notEqual(driftRes.status, 0);
+    assert.match(`${driftRes.stdout}\n${driftRes.stderr}`, /local ui\/deps\/invar HEAD .* does not match ui\/deps\.env INVAR_REV/);
+
+    // 3b: truncated 7-char INVAR_REV -> MUST fail loud (fetch-deps.sh requires full 40-char SHA)
+    fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=3173799045\nINVAR_REV=${invarSha.slice(0, 7)}\n`);
+    const truncRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+      encoding: "utf8",
+    });
+    assert.notEqual(truncRes.status, 0);
+    assert.match(`${truncRes.stdout}\n${truncRes.stderr}`, /full 40-char commit SHA/);
+
+    // 3c: exact 40-char match -> PASS with INVAR_PIN_CHECK_OK
+    fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=3173799045\nINVAR_REV=${invarSha}\n`);
+    const exactRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"), "--require-base", "HEAD"], {
+      encoding: "utf8",
+    });
+    assert.equal(exactRes.status, 0, `${exactRes.stdout}\n${exactRes.stderr}`);
+    assert.match(exactRes.stdout, /INVAR_PIN_CHECK_OK:/);
+
+    // (4a) fetch-deps.sh with a linked worktree containing uncommitted local edits MUST refuse to delete/overwrite
+    const dirtyFile = path.join(invarDir, "LOCAL_UNCOMMITTED.txt");
+    fs.writeFileSync(dirtyFile, "keep-my-work\n");
+    fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=3173799045\nINVAR_REV=${invarShaV2}\n`);
+    const fetchDirtyRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}` },
+    });
+    assert.notEqual(fetchDirtyRes.status, 0);
+    assert.match(`${fetchDirtyRes.stdout}\n${fetchDirtyRes.stderr}`, /uncommitted changes; refusing to overwrite or delete/);
+    assert.equal(fs.readFileSync(dirtyFile, "utf8"), "keep-my-work\n");
+    fs.rmSync(dirtyFile);
+
+    // (4b) fetch-deps.sh MUST NOT silently overwrite an ignored local file newly tracked in target rev (--no-overwrite-ignore)
+    const ignoredLocal = path.join(invarDir, "layout-local.pion");
+    fs.writeFileSync(ignoredLocal, "local work\n");
+    const fetchIgnoreRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}` },
+    });
+    assert.notEqual(fetchIgnoreRes.status, 0, "checkout colliding with ignored local file must fail");
+    assert.equal(fs.readFileSync(ignoredLocal, "utf8"), "local work\n");
+    assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: invarDir, encoding: "utf8" }).trim(), invarSha);
+
+    // (4c) Atomic staged fresh clone: failed initial fetch leaves ui/deps/invar absent (no half-checked-out repo)
+    // and clean retries succeed for BOTH rev < remote HEAD (v1) and rev == remote HEAD (v2).
+    execFileSync("git", ["worktree", "remove", "--force", invarDir], { cwd: invarLocal });
+    fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), "PION_REV=3173799045\nINVAR_REV=0000000000000000000000000000000000000000\n");
+    const badFresh = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}` },
+    });
+    assert.notEqual(badFresh.status, 0);
+    assert.equal(fs.existsSync(invarDir), false, "failed fresh clone must not leave partial ui/deps/invar behind");
+    const leftoverStages = fs.readdirSync(path.join(tmpRepo, "ui/deps")).filter((n) => n.startsWith(".fetch-invar."));
+    assert.deepEqual(leftoverStages, [], "failed fresh clone must clean up temporary staging directory");
+
+    // Retry with rev < remote HEAD (invarSha = v1) -> succeeds with v1 files checked out
+    fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=3173799045\nINVAR_REV=${invarSha}\n`);
+    const retryV1 = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}` },
+    });
+    assert.equal(retryV1.status, 0, `${retryV1.stdout}\n${retryV1.stderr}`);
+    assert.equal(fs.readFileSync(path.join(invarDir, "README.md"), "utf8"), "v1\n");
+
+    // Clean fresh clone with rev == remote HEAD (invarShaV2 = v2) -> succeeds with v2 files checked out
+    fs.rmSync(invarDir, { recursive: true, force: true });
+    fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=3173799045\nINVAR_REV=${invarShaV2}\n`);
+    const retryV2 = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}` },
+    });
+    assert.equal(retryV2.status, 0, `${retryV2.stdout}\n${retryV2.stderr}`);
+    assert.equal(fs.readFileSync(path.join(invarDir, "README.md"), "utf8"), "v2\n");
+    assert.equal(fs.readFileSync(path.join(invarDir, "layout-local.pion"), "utf8"), "upstream version\n");
+
+    // (4d) Concurrent fresh clones against the same empty target MUST NOT nest a second repo inside ui/deps/invar/repo
+    // and MUST leave a clean checkout that upgrades cleanly to the next SHA.
+    for (let round = 0; round < 3; round++) {
+      fs.rmSync(invarDir, { recursive: true, force: true });
+      fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=3173799045\nINVAR_REV=${invarSha}\n`);
+      const runAsync = () =>
+        new Promise((resolve) => {
+          const child = spawn("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
+            env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}` },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let out = "";
+          child.stdout.on("data", (d) => (out += d));
+          child.stderr.on("data", (d) => (out += d));
+          child.on("close", (code) => resolve({ code, out }));
+        });
+      const [rA, rB] = await Promise.all([runAsync(), runAsync()]);
+      assert.equal(rA.code, 0, `concurrent fetch A failed (round ${round}): ${rA.out}`);
+      assert.equal(rB.code, 0, `concurrent fetch B failed (round ${round}): ${rB.out}`);
+      assert.equal(fs.existsSync(path.join(invarDir, "repo")), false, "concurrent fetch must not nest repo/ inside dest");
+      assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: invarDir, encoding: "utf8" }).trim(), invarSha);
+      assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: invarDir, encoding: "utf8" }).trim(), "");
+      const stagesAfter = fs.readdirSync(path.join(tmpRepo, "ui/deps")).filter((n) => n.startsWith(".fetch-invar."));
+      assert.deepEqual(stagesAfter, []);
+      // Next upgrade to v2 must succeed cleanly.
+      fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), `PION_REV=3173799045\nINVAR_REV=${invarShaV2}\n`);
+      const upRes = spawnSync("bash", [path.join(tmpRepo, "ui/scripts/fetch-deps.sh")], {
+        encoding: "utf8",
+        env: { ...process.env, INVAR_REPO_URL: `file://${invarOrigin}` },
+      });
+      assert.equal(upRes.status, 0, `upgrade after concurrent fetch failed (round ${round}): ${upRes.stdout}\n${upRes.stderr}`);
+      assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: invarDir, encoding: "utf8" }).trim(), invarShaV2);
+    }
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    fs.rmSync(invarOrigin, { recursive: true, force: true });
+    fs.rmSync(invarLocal, { recursive: true, force: true });
+  }
 });
 
 test("CdpClient works with zero-dependency RFC 6455 WS and respects enablePageDomains=false (Node 20 compatible)", async () => {
