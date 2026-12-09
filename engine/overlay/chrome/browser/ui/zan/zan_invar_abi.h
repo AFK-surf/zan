@@ -26,6 +26,7 @@ extern "C" {
 // Optional capability flags returned by `zan_invar_capabilities()` (when exported).
 // Older ABI v1 libraries that do not export `zan_invar_capabilities` report 0.
 #define ZAN_INVAR_CAP_OVERLAY_DELTA (1u << 0)
+#define ZAN_INVAR_CAP_HOST_PUMP (1u << 1)
 
 typedef struct ZanInvarRect {
   float x;
@@ -69,6 +70,7 @@ typedef void (*zan_invar_set_insets_fn)(int32_t surface_id,
                                         int32_t leading_inset);
 typedef void (*zan_invar_detach_fn)(int32_t surface_id);
 typedef void (*zan_invar_tick_fn)(void);
+typedef void (*zan_invar_set_host_pump_fn)(int32_t active);
 typedef uint32_t (*zan_invar_capabilities_fn)(void);
 
 #ifdef __cplusplus

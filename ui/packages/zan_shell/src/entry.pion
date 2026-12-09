@@ -186,3 +186,7 @@ pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
 pub extern "C" fn zan_pion_tick() -> Unit {
   ui::embed_tick()
 }
+
+pub extern "C" fn zan_pion_set_host_pump(active : Int) -> Unit {
+  ui::embed_set_host_pump(active != 0)
+}

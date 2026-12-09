@@ -20,6 +20,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/uuid.h"
+#include "build/build_config.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 #include "chrome/browser/browser_process.h"
@@ -50,6 +51,9 @@
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
+#if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#endif
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
@@ -1340,6 +1344,13 @@ bool ZanInvarSidebar::OnAddedToWidget() {
     return false;
   }
   attached_to_host_view_ = true;
+#if BUILDFLAG(IS_WIN)
+  if (views::Widget* w = host_view_->GetWidget()) {
+    ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this),
+                                            w);
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  }
+#endif
   OnHostBoundsChanged();
   snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
@@ -1348,6 +1359,9 @@ bool ZanInvarSidebar::OnAddedToWidget() {
 }
 
 void ZanInvarSidebar::OnRemovedFromWidget() {
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+#endif
   if (attached_to_host_view_ && host_view_) {
     void* native_view =
         (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded())
@@ -1373,6 +1387,9 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
                                       flyout_active);
+#if BUILDFLAG(IS_WIN)
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
   }
 }
 
@@ -1474,6 +1491,9 @@ void ZanInvarSidebar::PushSnapshot() {
   }
   ZanInvarLoader::Get()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
   if (shell_view_) {
     shell_view_->NotifyOverlaySnapshotUpdated(snap);
   }
@@ -1685,6 +1705,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                                        int32_t reply_surface_id,
                                        const std::string& method,
                                        const std::string& params_json) {
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+#endif
   BrowserWindowInterface* active_browser = GetActiveBrowser();
   if (!browser_ || !active_browser) {
     Reply(reply_surface_id, req_id, false, base::Value("no_browser"));
@@ -3146,6 +3169,9 @@ std::optional<int> ZanInvarSidebar::FindTabIndexById(TabStripModel* model,
 }
 
 void ZanInvarSidebar::DetachSurface() {
+#if BUILDFLAG(IS_WIN)
+  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+#endif
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.Reset();
   if (attached_to_host_view_ && host_view_) {
