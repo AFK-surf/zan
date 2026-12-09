@@ -55,6 +55,7 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
+#include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
@@ -1237,7 +1238,8 @@ bool ZanInvarSidebar::Init() {
   constexpr char kKind[] = "sidebar";
   surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
                                  &GetHostVtable(), this);
-  while (surface_id_ <= 0 && ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
+  while (surface_id_ <= 0 && (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
+                              ZanToastWidget::ReclaimOneToast())) {
     surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
                                    &GetHostVtable(), this);
   }
@@ -2288,6 +2290,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
         .WriteText(base::UTF8ToUTF16(*text));
+    if (const std::string* toast = params.FindString("toast");
+        toast && !toast->empty() && shell_view_) {
+      shell_view_->ShowToast(*toast);
+    }
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }

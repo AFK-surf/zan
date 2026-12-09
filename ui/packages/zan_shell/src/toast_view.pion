@@ -1,0 +1,226 @@
+// Native GPU Toast surface (`kind = "toast"`) rendered 100% by Pion + Invar.
+// Hosted inside ZanToastWidget's translucent, non-activating, click-through popup.
+
+import "codec"
+import "collections"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct ToastState {
+  pub message : String
+  pub fill_rgba : Int64
+  pub ink_rgba : Int64
+  pub badge_rgba : Int64
+  pub border_rgba : Int64
+  pub rtl : Bool
+  pub pad : Double
+}
+
+pub fn ToastState::empty() -> ToastState {
+  ToastState::{
+    message: "",
+    fill_rgba: 0xE87A14FFL,
+    ink_rgba: 0x141414FFL,
+    badge_rgba: 0xFFFFFF26L,
+    border_rgba: 0x00000028L,
+    rtl: false,
+    pad: 8.0,
+  }
+}
+
+/// Fast-path decoder for `{"toastOnly":true,"toast":{...}}` payloads pushed by
+/// `ZanToastWidget::PushToastSnapshot`.
+pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
+  if !raw.contains("\"toastOnly\"") {
+    return None
+  }
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(root)) => {
+      if !json_bool(root, "toastOnly", false) {
+        return None
+      }
+      match root.get("toast") {
+        Some(codec::Json::Object(tm)) => {
+          let pad_i = json_int(tm, "pad", 8)
+          let pad_d = if pad_i < 0 { 0.0 } else if pad_i > 16 { 16.0 } else { pad_i.to_double() }
+          Some(ToastState::{
+            message: json_str(tm, "message", ""),
+            fill_rgba: json_int64(tm, "fill", 0xE87A14FFL),
+            ink_rgba: json_int64(tm, "ink", 0x141414FFL),
+            badge_rgba: json_int64(tm, "badge", 0xFFFFFF26L),
+            border_rgba: json_int64(tm, "border", 0x00000028L),
+            rtl: json_bool(tm, "rtl", false),
+            pad: pad_d,
+          })
+        }
+        _ => Some(ToastState::empty())
+      }
+    }
+    _ => None
+  }
+}
+
+fn build_toast_badge(parent : view::View, state : signals::Signal[ToastState]) -> Unit {
+  let _ = parent.box(fn(badge : view::View) -> Unit {
+    let _ = badge
+    .width(view::Live::Is(Some(22.0)))
+    .height(view::Live::Is(Some(22.0)))
+    .radius(view::Live::Is(11.0))
+    .rigid()
+    .center()
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() {
+      let s = state.get()
+      lg::over(s.fill_rgba, s.badge_rgba)
+    }))
+    let _ = shell_ui::shell_icon_by(
+      badge,
+      fn() { shell_ui::ICON_CHECK },
+      size=12.5,
+      color_by=fn() { state.get().ink_rgba },
+    )
+  })
+}
+
+fn build_toast_label(parent : view::View, state : signals::Signal[ToastState]) -> Unit {
+  let _ = parent.box(fn(tw : view::View) -> Unit {
+    let _ = tw
+    .grow(view::Live::Is(1.0))
+    .basis(view::Live::Is(Some(0.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .clips(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    let _ = <ui::Text
+      in={tw}
+      size={13.0}
+      weight={600}
+      lines={1}
+      color_by=>{state.get().ink_rgba}
+      text_by=>{state.get().message}
+    />.allow_ellipsis(view::Live::Is(true))
+  })
+}
+
+/// Mounts the Zan non-activating, click-through toast pill in Pion + Invar.
+pub fn build_toast_view(root : view::View, state : signals::Signal[ToastState]) -> Unit {
+  let _ = root
+  .fill()
+  .ground(view::Live::Is(0L))
+  .points(view::Live::Is(false))
+
+  root.show(fn() { state.get().message != "" }, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap
+    .fill()
+    .padding(view::Live::By(fn() {
+      let p = state.get().pad
+      (p, p, p, p)
+    }))
+    .points(view::Live::Is(false))
+
+    let _ = wrap.box(fn(pill : view::View) -> Unit {
+      let _ = pill
+      .fill()
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::By(fn() {
+        if state.get().rtl { (14.0, 0.0, 10.0, 0.0) } else { (10.0, 0.0, 14.0, 0.0) }
+      }))
+      .gap(view::Live::Is(8.0))
+      .radius(view::Live::Is(12.0))
+      .clips(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() { state.get().fill_rgba }))
+      .edge(view::Live::By(fn() { (1.0, state.get().border_rgba) }))
+      .shadow(view::Live::Is((10.0, 3.0, 0x00000038L)))
+      .shadow_outside(view::Live::Is(true))
+      .says(view::Live::By(fn() {
+        Some(view::said(view::Role::Region, label=state.get().message))
+      }))
+
+      // Explicit LTR ([badge, label]) vs RTL ([label, badge]) child order so
+      // badge and label never overlap on any platform.
+      pill.show(fn() { !state.get().rtl }, at_once=true, fn(ltr_badge : view::View) -> Unit {
+        let _ = ltr_badge.rigid().points(view::Live::Is(false))
+        build_toast_badge(ltr_badge, state)
+      })
+      build_toast_label(pill, state)
+      pill.show(fn() { state.get().rtl }, at_once=true, fn(rtl_badge : view::View) -> Unit {
+        let _ = rtl_badge.rigid().points(view::Live::Is(false))
+        build_toast_badge(rtl_badge, state)
+      })
+    })
+  })
+}
+
+test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, and keeps LTR/RTL badge & label non-overlapping" {
+  let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
+  let t = ui::Tester::tree(
+    fn(r : view::View) -> Unit { build_toast_view(r, state) },
+    w=226.0,
+    h=52.0,
+    theme=lg::ui_theme,
+  )
+
+  // 1. LTR amber Space fill (dark ink)
+  let ltr_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"Copied current URL!\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":8}}"
+  match parse_toast_only_json(ltr_json) {
+    Some(parsed) => {
+      if parsed.message != "Copied current URL!" || parsed.rtl || parsed.pad != 8.0 {
+        panic("LTR toast JSON fields mismatch")
+      }
+      state.set(parsed)
+    }
+    None => panic("parse_toast_only_json must decode LTR payload")
+  }
+  lg::set_dark(Some(false))
+  t.draw()
+  lg::assert_apple_ui(t)
+  let c_ltr = t.contrast_faults()
+  if c_ltr.length() > 0 {
+    panic("LTR amber toast contrast faults: " + c_ltr.join("; "))
+  }
+  let (lx, _ly) = match t.find("Copied current URL!") {
+    Some(pt) => pt
+    None => panic("LTR toast label must be rendered")
+  }
+  if lx < 115.0 {
+    panic("LTR toast label center should sit right of the leading 22px badge: cx=\{lx}")
+  }
+
+  // 2. RTL dark navy Space fill (white ink)
+  let rtl_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"Copied current URL!\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":true,\"pad\":8}}"
+  match parse_toast_only_json(rtl_json) {
+    Some(parsed) => {
+      if !parsed.rtl {
+        panic("RTL toast JSON rtl flag must be true")
+      }
+      state.set(parsed)
+    }
+    None => panic("parse_toast_only_json must decode RTL payload")
+  }
+  lg::set_dark(Some(true))
+  t.draw()
+  lg::assert_apple_ui(t)
+  let c_rtl = t.contrast_faults()
+  if c_rtl.length() > 0 {
+    panic("RTL navy toast contrast faults: " + c_rtl.join("; "))
+  }
+  let (rx, _ry) = match t.find("Copied current URL!") {
+    Some(pt) => pt
+    None => panic("RTL toast label must be rendered")
+  }
+  // In RTL, badge moves to the right edge so the label shifts left by >= 20pt without overlap.
+  if rx > 112.0 || lx - rx < 20.0 {
+    panic("RTL toast label did not shift left of trailing badge: ltr_cx=\{lx} rtl_cx=\{rx}")
+  }
+
+  // 3. Non-toast payloads return None so sidebar/overlay snapshots stay untouched.
+  match parse_toast_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":false}}") {
+    Some(_) => panic("non-toast payload must return None")
+    None => ()
+  }
+}

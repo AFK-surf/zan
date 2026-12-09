@@ -10,6 +10,7 @@
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
@@ -676,6 +677,83 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
   assert(portable.install_root == "C:\\Zan-Portable");
 }
 
+void TestCopyUrlToastPolicy() {
+  // 1. URL filtering rejects blank / New Tab so clipboard is never clobbered.
+  assert(!zan::ShouldCopyTabUrl(""));
+  assert(!zan::ShouldCopyTabUrl("about:blank"));
+  assert(!zan::ShouldCopyTabUrl("chrome://newtab/"));
+  assert(!zan::ShouldCopyTabUrl("chrome://newtab"));
+  assert(zan::ShouldCopyTabUrl("https://example.com/post/123"));
+  assert(zan::ShouldCopyTabUrl("http://localhost:3000/app"));
+  assert(zan::ShouldCopyTabUrl("chrome://settings"));
+
+  // 2. WCAG AA (>= 4.5:1) contrast guaranteed across fallback, light, dark, and
+  //    adversarial mid-luminance Space colors (both fill and badge composite).
+  const std::optional<uint32_t> palettes[] = {
+      std::nullopt,
+      0xFF000000u,
+      0xFFFFFFFFu,
+      0xFFE87A14u,
+      0xFF7D7568u,
+      0xFF767676u,
+      0xFF3A7BD5u,
+      0xFF2EA043u,
+      0xFFD946EFu,
+      0xFFF5C542u,
+      0xFFF03004u,
+      0x00FFFFFFu,
+  };
+  for (const auto& color : palettes) {
+    const auto tc = zan::ComputeToastColors(color);
+    assert(((tc.fill_argb >> 24) & 0xFFu) == 0xFFu);
+    assert(tc.ink_argb == zan::kZanToastDarkInkArgb ||
+           tc.ink_argb == zan::kZanToastLightInkArgb);
+    assert(zan::ToastContrastRatio(tc.fill_argb, tc.ink_argb) >= 4.5);
+    assert(zan::ArgbToRgba(0xFFE87A14u) == 0xE87A14FFu);
+    assert(zan::ArgbToRgba(0x26FFFFFFu) == 0xFFFFFF26u);
+  }
+  assert(zan::EstimateToastPillWidthDip("Copied current URL!") >= zan::kZanToastMinWidthDip);
+  assert(zan::EstimateToastPillWidthDip("Copied current URL!") <= zan::kZanToastMaxWidthDip);
+
+  // 3. LTR top-right & RTL top-left positioning with top inset and strict small-window clamps.
+  const auto ltr = zan::ComputeToastBoundsInScreen(100, 50, 1280, 800, 210, 0, false);
+  assert(ltr.pill_w == 210 && ltr.pill_h == zan::kZanToastHeightDip);
+  assert(ltr.widget_x + ltr.pill_x == 100 + 1280 - zan::kZanToastMarginTrailingDip - 210);
+  assert(ltr.widget_y + ltr.pill_y == 50 + zan::kZanToastMarginTopDip);
+  assert(ltr.widget_w == 210 + 2 * zan::kZanToastShadowPadDip);
+
+  const auto rtl = zan::ComputeToastBoundsInScreen(100, 50, 1280, 800, 210, 32, true);
+  assert(rtl.widget_x + rtl.pill_x == 100 + zan::kZanToastMarginTrailingDip);
+  assert(rtl.widget_y + rtl.pill_y == 50 + 32 + zan::kZanToastMarginTopDip);
+
+  // Adversarial tiny/narrow/short anchors on negative coordinates: BOTH outer widget
+  // and inner pill MUST stay strictly inside [anchor_x, anchor_x+w] x [anchor_y, anchor_y+h].
+  for (bool is_rtl : {false, true}) {
+    for (auto [w, h] : std::initializer_list<std::pair<int, int>>{
+             {10, 10}, {1, 1}, {180, 30}, {240, 52}, {1280, 800}}) {
+      const auto b = zan::ComputeToastBoundsInScreen(-100, -50, w, h, 210, 40, is_rtl);
+      assert(b.widget_w > 0 && b.widget_h > 0);
+      assert(b.pill_w > 0 && b.pill_h > 0);
+      assert(b.widget_x >= -100 && b.widget_x + b.widget_w <= -100 + w);
+      assert(b.widget_y >= -50 && b.widget_y + b.widget_h <= -50 + h);
+      assert(b.pill_x >= 0 && b.pill_x + b.pill_w <= b.widget_w);
+      assert(b.pill_y >= 0 && b.pill_y + b.pill_h <= b.widget_h);
+    }
+  }
+  const auto empty = zan::ComputeToastBoundsInScreen(0, 0, 0, 800, 200, 0, false);
+  assert(empty.widget_w == 0 && empty.widget_h == 0);
+
+  // Extreme top_inset_dip values (INT_MAX / INT_MIN) must clamp cleanly without
+  // signed integer overflow under UBSan.
+  const auto extreme = zan::ComputeToastBoundsInScreen(
+      0, 100, 800, 600, 200, std::numeric_limits<int>::max(), false);
+  assert(extreme.widget_y == 648);
+  assert(extreme.widget_y + extreme.widget_h == 700);
+  const auto extreme_neg = zan::ComputeToastBoundsInScreen(
+      0, 100, 800, 600, 200, std::numeric_limits<int>::min(), true);
+  assert(extreme_neg.widget_y == 100 + zan::kZanToastMarginTopDip - zan::kZanToastShadowPadDip);
+}
+
 }  // namespace
 
 int main() {
@@ -691,6 +769,7 @@ int main() {
   TestOmniboxPolicyClassificationAndStaleGuard();
   TestExtensionsPolicyOrderingBudgetAndAnchor();
   TestUpdaterPolicyPathResolutionAndDeltaSavings();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy)\n");
+  TestCopyUrlToastPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url toast policy)\n");
   return 0;
 }

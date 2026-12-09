@@ -31,6 +31,7 @@ namespace zan {
 class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
+class ZanToastWidget;
 
 // Native GPU (Pion + Invar) sidebar container view. Also owns the window-scoped
 // native surfaces (floating Cmd+K / Settings overlay and Peek) so their
@@ -51,6 +52,7 @@ class ZanShellView : public views::View {
   bool ShowCommandOverlay(const std::string& intent,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
+  void ShowToast(const std::string& message);
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot);
 
   void SetToolbarHeightInset(int toolbar_height);
@@ -99,6 +101,7 @@ class ZanShellView : public views::View {
   // so it is torn down before `~View()` deletes children.
   std::unique_ptr<ZanPeekWidget> peek_;
   std::unique_ptr<ZanOverlayWidget> overlay_;
+  std::unique_ptr<ZanToastWidget> toast_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;

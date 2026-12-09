@@ -2274,11 +2274,197 @@ int main() {
         subprocess.run([str(exe_path)], check=True)
 
 
+def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
+    toast_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_toast_widget.cc").read_text(encoding="utf-8")
+    sidebar_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
+    overlay_cc = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text(encoding="utf-8")
+    assert "#if BUILDFLAG(IS_WIN)\n    params.dont_show_in_taskbar = true;\n#endif" in toast_cc
+    assert "ZanToastPillView" not in toast_cc
+    assert "ZanToastWidget::ReclaimOneToast()" in sidebar_cc
+    assert "ZanToastWidget::ReclaimOneToast()" in overlay_cc
+    assert "ZanOverlayWidget::ReclaimOneHiddenOverlay()" in toast_cc
+    vt_start = toast_cc.index("const ZanInvarHostVtable& GetToastInvarVtable()")
+    vt_end = toast_cc.index("\n}", vt_start) + 2
+    attach_start = toast_cc.index('constexpr char kKind[] = "toast";')
+    attach_end = toast_cc.index("RegisterActiveToast();", attach_start)
+    dest_start = toast_cc.index("void ZanToastWidget::OnWidgetDestroying")
+    dest_end = toast_cc.index("\n}", dest_start) + 2
+    bounds_start = toast_cc.index("void ZanToastWidget::OnWidgetBoundsChanged")
+    bounds_end = toast_cc.index("\n}", bounds_start) + 2
+    probe_src = (
+        r"""
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <utility>
+#include <vector>
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
+#define FROM_HERE 0
+namespace gfx { struct Rect { int w = 800; int h = 600; }; }
+namespace views {
+struct Widget {
+  int remove_obs_calls = 0;
+  int close_now_calls = 0;
+  bool closed = false;
+  bool visible = true;
+  void RemoveObserver(void*) { ++remove_obs_calls; }
+  bool IsClosed() const { return closed; }
+  bool IsVisible() const { return visible; }
+  void CloseNow() { ++close_now_calls; closed = true; }
+};
+}
+struct Timer {
+  int stop_calls = 0;
+  void Stop() { ++stop_calls; }
+};
+static int g_attach_calls = 0;
+static int g_reclaim_overlay_calls = 0;
+static int g_hidden_overlays = 0;
+static int g_active_slots = 0;
+static constexpr int kMaxSlots = 31;
+static int g_delete_soon_calls = 0;
+static std::unique_ptr<views::Widget> g_deferred_deleted;
+namespace ZanOverlayWidget {
+static bool ReclaimOneHiddenOverlay() {
+  ++g_reclaim_overlay_calls;
+  if (g_hidden_overlays > 0) {
+    --g_hidden_overlays;
+    --g_active_slots;
+    return true;
+  }
+  return false;
+}
+}
+static int32_t FakeAttach(const char* kind, uint32_t kind_len, int32_t clear_bg,
+                          const ZanInvarHostVtable* vtable, void* host_ctx) {
+  ++g_attach_calls;
+  if (!kind || kind_len != 5 || std::memcmp(kind, "toast", 5) != 0 ||
+      clear_bg != 1 || !vtable || vtable->struct_size != sizeof(ZanInvarHostVtable) ||
+      !host_ctx) {
+    return -1;
+  }
+  if (g_active_slots >= kMaxSlots) {
+    return -1;
+  }
+  ++g_active_slots;
+  return 70 + g_active_slots;
+}
+struct FakeLoader {
+  zan_invar_attach_fn attach() const { return &FakeAttach; }
+};
+namespace base {
+struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() {
+    static SequencedTaskRunner r;
+    return &r;
+  }
+  void DeleteSoon(int, std::unique_ptr<views::Widget> w) {
+    ++g_delete_soon_calls;
+    g_deferred_deleted = std::move(w);
+  }
+};
+}
+"""
+        + toast_cc[vt_start:vt_end]
+        + r"""
+struct ZanToastWidget {
+  views::Widget* anchor_widget_ = nullptr;
+  std::unique_ptr<views::Widget> widget_;
+  void* invar_host_ = this;
+  int32_t invar_surface_id_ = -1;
+  int last_pad_dip_ = 8;
+  bool next_reposition_ok = true;
+  Timer dismiss_timer_;
+  int dismiss_calls = 0;
+  int detach_calls = 0;
+  void Dismiss() { ++dismiss_calls; if (invar_surface_id_ > 0) { DetachInvarSurface(); } }
+  void DetachInvarSurface() { ++detach_calls; if (invar_surface_id_ > 0) { --g_active_slots; } invar_surface_id_ = -1; }
+  bool Reposition() { return next_reposition_ok; }
+  void RunExtractedAttach(FakeLoader* loader) {
+"""
+        + toast_cc[attach_start:attach_end]
+        + r"""
+  }
+  void OnWidgetDestroying(views::Widget* widget);
+  void OnWidgetBoundsChanged(views::Widget* widget, const gfx::Rect& new_bounds);
+};
+"""
+        + toast_cc[dest_start:dest_end]
+        + "\n"
+        + toast_cc[bounds_start:bounds_end]
+        + r"""
+int main() {
+  FakeLoader loader;
+  ZanToastWidget t;
+  // 1. Real 5-arg zan_invar_attach_fn compile + runtime vtable check + reclaim hidden overlay at 31-slot cap
+  g_active_slots = kMaxSlots;
+  g_hidden_overlays = 1;
+  t.RunExtractedAttach(&loader);
+  const int32_t sid = t.invar_surface_id_;
+  if (sid <= 0 || g_attach_calls != 2 || g_reclaim_overlay_calls != 1) {
+    std::fprintf(stderr, "FAIL attach/reclaim sid=%d calls=%d reclaim=%d\n",
+                 sid, g_attach_calls, g_reclaim_overlay_calls);
+    return 1;
+  }
+  // 2. Empty anchor bounds during OnWidgetBoundsChanged dismisses active toast
+  views::Widget anchor;
+  t.anchor_widget_ = &anchor;
+  t.widget_ = std::make_unique<views::Widget>();
+  t.next_reposition_ok = false;
+  t.OnWidgetBoundsChanged(&anchor, gfx::Rect{0, 0});
+  if (t.dismiss_calls != 1 || t.invar_surface_id_ != -1) {
+    std::fprintf(stderr, "FAIL empty bounds dismiss=%d sid=%d\n",
+                 t.dismiss_calls, t.invar_surface_id_);
+    return 1;
+  }
+  t.dismiss_calls = 0;
+  t.detach_calls = 0;
+  t.invar_surface_id_ = 77;
+  ++g_active_slots;
+  // 3. Self-widget OnWidgetDestroying defers destruction via DeleteSoon (no CloseNow/sync delete)
+  views::Widget* raw_self = t.widget_.get();
+  t.OnWidgetDestroying(raw_self);
+  if (t.dismiss_calls != 0 || raw_self->close_now_calls != 0 ||
+      g_delete_soon_calls != 1 || g_deferred_deleted.get() != raw_self ||
+      t.widget_ != nullptr || t.anchor_widget_ != nullptr ||
+      t.invar_surface_id_ != -1 || anchor.remove_obs_calls != 1 ||
+      raw_self->remove_obs_calls != 1 || t.detach_calls != 1) {
+    std::fprintf(stderr, "FAIL self destroying\n");
+    return 1;
+  }
+  g_deferred_deleted.reset();
+  // 4. Anchor-widget OnWidgetDestroying calls Dismiss()
+  t.anchor_widget_ = &anchor;
+  t.OnWidgetDestroying(&anchor);
+  if (t.dismiss_calls != 1) {
+    std::fprintf(stderr, "FAIL anchor destroying\n");
+    return 1;
+  }
+  std::printf("TOAST_WIDGET_ABI_AND_TEARDOWN_PROBE_PASS\n");
+  return 0;
+}
+"""
+    )
+    with TemporaryDirectory(prefix="zan_toast_abi_") as td:
+        src_path = Path(td) / "toast_abi_probe.cc"
+        exe_path = Path(td) / ("toast_abi_probe.exe" if platform.system() == "Windows" else "toast_abi_probe")
+        src_path.write_text(probe_src, encoding="utf-8")
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
+        if platform.system() in ("Darwin", "Linux"):
+            cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        cmd += [str(src_path), "-o", str(exe_path)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe_path)], check=True)
+
+
 def main() -> int:
     verify_mac_menu_contracts()
     cxx = os.environ.get("CXX", "clang++")
     run_overlay_focus_subclass_probe(cxx)
     run_overlay_omnibox_teardown_probe(cxx)
+    run_toast_widget_abi_and_teardown_probe(cxx)
     if platform.system() == "Darwin":
         run_mac_settings_menu_probe(cxx)
     with TemporaryDirectory(prefix="zan_multiprofile_ux_") as td:
