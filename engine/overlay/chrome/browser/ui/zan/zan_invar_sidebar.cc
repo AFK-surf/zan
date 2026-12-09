@@ -1498,12 +1498,23 @@ void ZanInvarSidebar::PushSnapshot() {
   if (shell_view_) {
     shell_view_->NotifyOverlaySnapshotUpdated(snap);
   }
+  EnsureFlyoutOnTop();
+}
+
+void ZanInvarSidebar::EnsureFlyoutOnTop() {
+  if (!attached_to_host_view_ || surface_id_ <= 0 || !host_view_ ||
+      !ZanInvarLoader::Get()->is_loaded()) {
+    return;
+  }
+  if (void* nv = ZanInvarLoader::Get()->native_view()(surface_id_)) {
+    EnsureFlyoutInvarOnTopPlatform(host_view_, nv);
+  }
 }
 
 void ZanInvarSidebar::OnTabStripModelChanged(
     TabStripModel* /*tab_strip_model*/,
     const TabStripModelChange& change,
-    const TabStripSelectionChange& /*selection*/) {
+    const TabStripSelectionChange& selection) {
   const std::string active_pid = GetActiveProfileId();
   if (change.type() == TabStripModelChange::kInserted) {
     for (const auto& inserted : change.GetInsert()->contents) {
@@ -1610,6 +1621,22 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     }
   }
   PushSnapshot();
+  // On Windows, activating or inserting a tab raises Chromium's sibling
+  // `Chrome_RenderWidgetHostHWND` to `HWND_TOP` inside the browser window.
+  // Re-raise an active flyout child HWND both immediately and after the
+  // current turn (and let the active-flyout WinEvent hook catch any later
+  // asynchronous `LegacyRenderWidgetHostHWND::SetBounds` reorder).
+  if (selection.active_tab_changed() ||
+      change.type() == TabStripModelChange::kInserted ||
+      change.type() == TabStripModelChange::kReplaced) {
+    base::WeakPtr<ZanInvarSidebar> weak_self = weak_factory_.GetWeakPtr();
+    EnsureFlyoutOnTop();
+    if (weak_self) {
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(&ZanInvarSidebar::EnsureFlyoutOnTop, weak_self));
+    }
+  }
 }
 
 void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* /*tab*/,

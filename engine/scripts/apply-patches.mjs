@@ -367,7 +367,7 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V6", (src) =
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V6", (src) => {
+patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V7", (src) => {
   let out = src;
   if (!out.includes("kZanExpandOnHoverShadowElevation")) {
     out = replaceOnce(
@@ -438,10 +438,11 @@ constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
     );
   }
 
-  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V5: Bridges Space frame color to resize_area_ (eliminating
+  const zanVtsHelperClass = `// ZAN_VTS_HELPER_V7: Bridges Space frame color to resize_area_ (eliminating
 // the 5px default-blue seam beside ZanShellView without replacing M159's
-// CustomCornersBackground) and provides Arc/Zen 2 DIP left-edge flyout reveal
-// plus screen-cursor exit watchdog that survives Windows WS_CHILD HWNDs.
+// CustomCornersBackground) and provides Arc/Zen leading-edge flyout reveal
+// (4 DIP maximized / 10 DIP windowed + 4 DIP border slop, 60ms dwell) plus
+// screen-cursor exit watchdog that survives Windows WS_CHILD HWNDs.
 class ZanVtsHelper : public ui::EventObserver {
  public:
   ZanVtsHelper(VerticalTabStripRegionView* vts,
@@ -475,8 +476,8 @@ class ZanVtsHelper : public ui::EventObserver {
     if (native_window && !zan::IsMemberBrowser(browser_view_->browser())) {
       edge_monitor_ = views::EventMonitor::CreateWindowMonitor(
           this, native_window,
-          {ui::EventType::kMouseMoved, ui::EventType::kMousePressed,
-           ui::EventType::kMouseReleased});
+          {ui::EventType::kMouseEntered, ui::EventType::kMouseMoved,
+           ui::EventType::kMousePressed, ui::EventType::kMouseReleased});
     }
   }
 
@@ -552,12 +553,16 @@ class ZanVtsHelper : public ui::EventObserver {
     const bool btn_down =
         (event.flags() & (ui::EF_LEFT_MOUSE_BUTTON | ui::EF_RIGHT_MOUSE_BUTTON |
                           ui::EF_MIDDLE_MOUSE_BUTTON)) != 0;
+    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() ||
+                              vts_->GetWidget()->IsFullscreen();
+    const bool allow_slop = edge_hover_timer_.IsRunning();
     if (zan::IsPointInLeadingEdgeTrigger(pt.x(), pt.y(), browser_view_->width(),
                                          browser_view_->height(), btn_down,
-                                         base::i18n::IsRTL())) {
+                                         base::i18n::IsRTL(), is_max_or_fs,
+                                         allow_slop)) {
       if (!edge_hover_timer_.IsRunning()) {
         edge_hover_timer_.Start(
-            FROM_HERE, base::Milliseconds(120),
+            FROM_HERE, base::Milliseconds(zan::kZanLeftEdgeHoverDwellMs),
             base::BindOnce(&ZanVtsHelper::TriggerFlyoutIfStillInEdge,
                            base::Unretained(this)));
       }
@@ -577,9 +582,12 @@ class ZanVtsHelper : public ui::EventObserver {
     }
     gfx::Point pt = display::Screen::Get()->GetCursorScreenPoint();
     views::View::ConvertPointFromScreen(browser_view_, &pt);
+    const bool is_max_or_fs = vts_->GetWidget()->IsMaximized() ||
+                              vts_->GetWidget()->IsFullscreen();
     if (zan::IsPointInLeadingEdgeTrigger(
             pt.x(), pt.y(), browser_view_->width(), browser_view_->height(),
-            /*has_mouse_button_down=*/false, base::i18n::IsRTL())) {
+            /*has_mouse_button_down=*/false, base::i18n::IsRTL(), is_max_or_fs,
+            /*allow_outer_slop=*/true)) {
       try_expand_cb_.Run();
     }
   }
@@ -631,16 +639,16 @@ ZanVtsHelpers() {
   return *map;
 }`;
 
-  if (!out.includes("ZAN_VTS_HELPER_V6")) {
-    const prevHelperRe = /\/\/ ZAN_VTS_HELPER_V[45]:[\s\S]*?std::map<VerticalTabStripRegionView\*, std::unique_ptr<ZanVtsHelper>>&[\s\S]*?return \*map;\n\}/;
+  if (!out.includes("ZAN_VTS_HELPER_V7")) {
+    const prevHelperRe = /\/\/ ZAN_VTS_HELPER_V[456]:[\s\S]*?std::map<VerticalTabStripRegionView\*, std::unique_ptr<ZanVtsHelper>>&[\s\S]*?return \*map;\n\}/;
     if (prevHelperRe.test(out)) {
-      out = out.replace(prevHelperRe, zanVtsHelperClass.replace("ZAN_VTS_HELPER_V5", "ZAN_VTS_HELPER_V6"));
+      out = out.replace(prevHelperRe, zanVtsHelperClass);
     } else {
       out = replaceOnce(
         out,
         "constexpr int kKeyboardResizeWidth = 50;",
-        `constexpr int kKeyboardResizeWidth = 50;\n\n${zanVtsHelperClass.replace("ZAN_VTS_HELPER_V5", "ZAN_VTS_HELPER_V6")}`,
-        "vts:v6_helper_class"
+        `constexpr int kKeyboardResizeWidth = 50;\n\n${zanVtsHelperClass}`,
+        "vts:v7_helper_class"
       );
     }
   }
@@ -817,11 +825,12 @@ ${newHitBlock}`,
     }
   }
 
-  // ZAN_VTS_MEMBER_BROWSER_V6: 0 DIP collapsed width (Arc/Zen full hide + 0px-reflow flyout),
+  // ZAN_VTS_MEMBER_BROWSER_V7: 0 DIP collapsed width (Arc/Zen full hide + 0px-reflow flyout),
   // smooth left-edge slide without <80 DIP pop, rounded trailing flyout card + soft shadow,
+  // windowed-mode 10 DIP + 4 DIP border-slop leading-edge hover reveal,
   // Space-colored BrowserView backdrop, and zero-width Route D member browsers.
-  const v6MinAndPref = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
-  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V6
+  const v7MinAndPref = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
+  if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V7
     return gfx::Size(0, 0);
   }
   auto min_size = BaseTabStripRegionView::GetMinimumSize();
@@ -857,8 +866,9 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
   return size;
 }`;
 
-  const oldV5MinAndPref = v6MinAndPref.replace("ZAN_VTS_MEMBER_BROWSER_V6", "ZAN_VTS_MEMBER_BROWSER_V5");
-  const oldV4MinAndPref = v6MinAndPref.replace("ZAN_VTS_MEMBER_BROWSER_V6", "ZAN_VTS_MEMBER_BROWSER_V4");
+  const oldV6MinAndPref = v7MinAndPref.replace("ZAN_VTS_MEMBER_BROWSER_V7", "ZAN_VTS_MEMBER_BROWSER_V6");
+  const oldV5MinAndPref = v7MinAndPref.replace("ZAN_VTS_MEMBER_BROWSER_V7", "ZAN_VTS_MEMBER_BROWSER_V5");
+  const oldV4MinAndPref = v7MinAndPref.replace("ZAN_VTS_MEMBER_BROWSER_V7", "ZAN_VTS_MEMBER_BROWSER_V4");
 
   const oldMinPrefBase = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
   auto min_size = BaseTabStripRegionView::GetMinimumSize();
@@ -922,18 +932,22 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
   return size;
 }`;
 
-  if (out.includes("ZAN_VTS_MEMBER_BROWSER_V5")) {
-    out = replaceOnce(out, oldV5MinAndPref, v6MinAndPref, "vts:upgrade_v5_to_v6_sizes");
+  if (out.includes("ZAN_VTS_MEMBER_BROWSER_V7")) {
+    // Already at V7.
+  } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V6")) {
+    out = replaceOnce(out, oldV6MinAndPref, v7MinAndPref, "vts:upgrade_v6_to_v7_sizes");
+  } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V5")) {
+    out = replaceOnce(out, oldV5MinAndPref, v7MinAndPref, "vts:upgrade_v5_to_v7_sizes");
   } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V4")) {
-    out = replaceOnce(out, oldV4MinAndPref, v6MinAndPref, "vts:upgrade_v4_to_v6_sizes");
+    out = replaceOnce(out, oldV4MinAndPref, v7MinAndPref, "vts:upgrade_v4_to_v7_sizes");
   } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V3")) {
-    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V3"), v6MinAndPref, "vts:upgrade_v3_to_v6_sizes");
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V3"), v7MinAndPref, "vts:upgrade_v3_to_v7_sizes");
   } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V2")) {
-    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V2"), v6MinAndPref, "vts:upgrade_v2_to_v6_sizes");
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V2"), v7MinAndPref, "vts:upgrade_v2_to_v7_sizes");
   } else if (out.includes("ZAN_VTS_MEMBER_BROWSER_V1")) {
-    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V1"), v6MinAndPref, "vts:upgrade_v1_to_v6_sizes");
+    out = replaceOnce(out, oldMinPrefTagged("ZAN_VTS_MEMBER_BROWSER_V1"), v7MinAndPref, "vts:upgrade_v1_to_v7_sizes");
   } else {
-    out = replaceOnce(out, oldMinPrefBase, v6MinAndPref, "vts:v6_zero_collapsed_sizes");
+    out = replaceOnce(out, oldMinPrefBase, v7MinAndPref, "vts:v7_zero_collapsed_sizes");
   }
 
   if (!out.includes("zan::ComputeSidebarShellLayout(")) {

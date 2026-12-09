@@ -108,11 +108,11 @@ void TestSidebarThreeStateAndOccupiedWidth() {
 }
 
 void TestLeftEdgeFlyoutTrigger() {
+  // Maximized/fullscreen: tight 4 DIP trigger [0, 4), no outer slop.
   assert(zan::IsPointInLeftEdgeTrigger(0, 0, 800, false));
   assert(zan::IsPointInLeftEdgeTrigger(1, 400, 800, false));
-  assert(zan::IsPointInLeftEdgeTrigger(1, 799, 800, false));
-  // Strictly inside [0, 2) DIP: x=2 and negative x are rejected.
-  assert(!zan::IsPointInLeftEdgeTrigger(2, 400, 800, false));
+  assert(zan::IsPointInLeftEdgeTrigger(3, 799, 800, false));
+  assert(!zan::IsPointInLeftEdgeTrigger(4, 400, 800, false));
   assert(!zan::IsPointInLeftEdgeTrigger(-1, 400, 800, false));
   // Out-of-height bounds rejected.
   assert(!zan::IsPointInLeftEdgeTrigger(0, -1, 800, false));
@@ -120,14 +120,38 @@ void TestLeftEdgeFlyoutTrigger() {
   assert(!zan::IsPointInLeftEdgeTrigger(0, 0, 0, false));
   // Dragging text across the left edge MUST NOT pop flyout.
   assert(!zan::IsPointInLeftEdgeTrigger(0, 400, 800, true));
-  assert(!zan::IsPointInLeftEdgeTrigger(1, 400, 800, true));
+  assert(!zan::IsPointInLeftEdgeTrigger(3, 400, 800, true));
 
-  // RTL leading edge is the RIGHT edge [width - 2, width): x=999 triggers, x=1 does NOT.
-  assert(zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, false, true));
-  assert(zan::IsPointInLeadingEdgeTrigger(998, 400, 1000, 800, false, true));
-  assert(!zan::IsPointInLeadingEdgeTrigger(997, 400, 1000, 800, false, true));
-  assert(!zan::IsPointInLeadingEdgeTrigger(1, 400, 1000, 800, false, true));
-  assert(!zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, true, true));
+  // Maximized outer slop is strictly disabled even when allow_outer_slop=true.
+  assert(!zan::IsPointInLeadingEdgeTrigger(-1, 400, 1000, 800, false, false,
+                                           /*is_maximized_or_fullscreen=*/true,
+                                           /*allow_outer_slop=*/true));
+
+  // Windowed mode: 10 DIP inner trigger [0, 10) for arming; dwell confirmation
+  // allows 4 DIP outer-border slop [-4, 10) so resting on Win32 HTLEFT border
+  // still reveals the flyout, while moving outside (x=-5) cancels cleanly.
+  assert(zan::IsPointInLeadingEdgeTrigger(0, 400, 1000, 800, false, false, false, false));
+  assert(zan::IsPointInLeadingEdgeTrigger(9, 400, 1000, 800, false, false, false, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(10, 400, 1000, 800, false, false, false, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(-1, 400, 1000, 800, false, false, false, false));
+  assert(zan::IsPointInLeadingEdgeTrigger(-4, 400, 1000, 800, false, false, false, true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(-5, 400, 1000, 800, false, false, false, true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(5, 400, 1000, 800, true, false, false, false));
+  // Tiny view width clamps effective trigger width to view_width_dip.
+  assert(zan::IsPointInLeadingEdgeTrigger(5, 400, 6, 800, false, false, false, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(6, 400, 6, 800, false, false, false, false));
+
+  // RTL leading edge is the RIGHT edge: maximized [width - 4, width),
+  // windowed [width - 10, width) and dwell slop [width - 10, width + 4).
+  assert(zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, false, true, true, false));
+  assert(zan::IsPointInLeadingEdgeTrigger(996, 400, 1000, 800, false, true, true, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(995, 400, 1000, 800, false, true, true, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(1, 400, 1000, 800, false, true, true, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, true, true, true, false));
+  assert(zan::IsPointInLeadingEdgeTrigger(990, 400, 1000, 800, false, true, false, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(989, 400, 1000, 800, false, true, false, false));
+  assert(zan::IsPointInLeadingEdgeTrigger(1003, 400, 1000, 800, false, true, false, true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(1004, 400, 1000, 800, false, true, false, true));
 }
 
 void TestCompactHeaderContrast() {
@@ -232,6 +256,16 @@ void TestChildHwndPlacementPlanner() {
   // Explicit force_raise overrides identical geometry (e.g. re-attach).
   assert(PlanChildHwndMove(true, docked, docked, /*force_raise=*/true) ==
          ChildHwndMoveAction::kShowAndRaise);
+  // Same-profile tab switch raising sibling Chrome_RenderWidgetHostHWND buries
+  // an active flyout HWND (flyout_not_on_top=true): MUST emit kShowAndRaise
+  // even with identical geometry and epoch; docked mode ignores it (kNone).
+  assert(PlanChildHwndMove(true, flyout_after_member, flyout_after_member,
+                           /*force_raise=*/false,
+                           /*flyout_not_on_top=*/true) ==
+         ChildHwndMoveAction::kShowAndRaise);
+  assert(PlanChildHwndMove(true, docked, docked, /*force_raise=*/false,
+                           /*flyout_not_on_top=*/true) ==
+         ChildHwndMoveAction::kNone);
 }
 
 void TestOverlayFlushPreventsStaleTitle() {

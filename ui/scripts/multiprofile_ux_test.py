@@ -1497,9 +1497,15 @@ class ZanOverlayWidget {
   int32_t invar_surface_id_ = 1;
   bool invar_attached_ = true;
   bool focusing_invar_surface_ = false;
+  int kick_vsync_calls_ = 0;
   base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
 
   bool IsShowing() const { return widget_ && widget_->IsVisible(); }
+  void KickVsyncPump() {
+    if (IsShowing()) {
+      ++kick_vsync_calls_;
+    }
+  }
   void HideIfFocusMovedToBrowser() {}
   void InstallParentFocusSubclass();
   void UninstallParentFocusSubclass();
@@ -1662,9 +1668,23 @@ int main() {
     owned_ov->invar_host_ = &owned_host;
     owned_host.focus_manager_listener = [&]() { owned_ov.reset(); };
     const int before_destroy = g_focus_native_calls;
-    owned_ov->FocusInvarSurface(true);
+    owned_ov->OnWidgetActivationChanged(owned_ov->widget_.get(), true);
     Check(!owned_ov && g_focus_native_calls == before_destroy,
-          "Synchronous destroy during RequestFocus exits cleanly with zero UAF");
+          "Synchronous destroy during OnWidgetActivationChanged/RequestFocus exits cleanly with zero UAF");
+  }
+
+  // 13. PR #99 R1 Astra P1: owner stays alive while `widget_` is closed/reset
+  //     synchronously during RequestFocus -> OnWidgetActivationChanged MUST NOT
+  //     kick VSync or touch the replaced/null widget.
+  {
+    ZanOverlayWidget ov_w;
+    ZanOverlayNativeViewHost w_host(base::RepeatingClosure([&]() { ov_w.OnInvarHostFocused(); }));
+    ov_w.browser_widget_ = &browser_w;
+    ov_w.invar_host_ = &w_host;
+    w_host.focus_manager_listener = [&]() { ov_w.widget_.reset(); };
+    ov_w.OnWidgetActivationChanged(ov_w.widget_.get(), true);
+    Check(!ov_w.widget_ && ov_w.kick_vsync_calls_ == 0,
+          "Owner alive with synchronously destroyed widget skips KickVsyncPump");
   }
 
   std::printf("OVERLAY_FOCUS_SUBCLASS_PROBE_PASS checks=%d\n", g_checks);

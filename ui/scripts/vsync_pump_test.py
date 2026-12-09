@@ -235,6 +235,23 @@ int main() {
           "Wall-clock burst expiry stops pump cleanly with 0% idle CPU");
   }
 
+  // 7) Fixed-capacity storage safety (> kMaxTrackedWindows never overflows;
+  //    reclaims hidden slots cleanly without heap allocation):
+  {
+    ZanVsyncPumpPolicy policy;
+    for (uint64_t i = 1; i <= ZanVsyncPumpPolicy::kMaxTrackedWindows + 10; ++i) {
+      policy.RegisterWindow(i, static_cast<uintptr_t>(0x3000 + i),
+                            /*visible=*/(i != 5), 60.0f);
+    }
+    Check(policy.registered_window_count() == ZanVsyncPumpPolicy::kMaxTrackedWindows,
+          "Fixed slot table caps cleanly at kMaxTrackedWindows");
+    // Slot 5 was hidden so slot 65 reclaimed it and can lead a 240Hz burst:
+    policy.RegisterWindow(65, 0x9999, true, 240.0f);
+    auto p = policy.KickBurst(65, 100);
+    Check(p.leader_compositor_key == 0x9999,
+          "Reclaimed slot participates normally in leader election");
+  }
+
   std::printf("VSYNC_PUMP_POLICY_PASS checks=%d\n", g_checks);
   return 0;
 }

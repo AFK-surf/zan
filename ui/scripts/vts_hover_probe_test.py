@@ -111,7 +111,11 @@ bool IsMemberBrowser(int) { return false; }
 
 struct Widget {
   bool active = true;
+  bool maximized = false;
+  bool fullscreen = false;
   bool ShouldPaintAsActive() const { return active; }
+  bool IsMaximized() const { return maximized; }
+  bool IsFullscreen() const { return fullscreen; }
 };
 
 struct Vts {
@@ -254,26 +258,112 @@ int main() {
   assert(!h.flyout_exit_timer_.IsRunning());
   assert(!h.outside_since_.has_value());
 
-  // 5. RTL leading-edge trigger: x=1 on left does NOT trigger; x=999 on right DOES!
+  // 5. Windowed mode vs maximized mode leading-edge hover trigger:
+  //    Windowed (maximized=false) must enter inner [0, 10) strip to arm (x=-2
+  //    alone never arms!), then moving onto Win32 HTLEFT border (x=-2) while
+  //    armed MUST keep the 60ms dwell timer alive and expand; moving to x=-5
+  //    or pressing a button cancels.
+  h.expanded = false;
+  h.s.collapsed = true;
+  h.s.expand_on_hover = true;
+  h.v.w.maximized = false;
+  h.v.w.fullscreen = false;
+  h.edge_hover_timer_.Stop();
+#if TEST_IS_MAC
+  h.OnEvent({{-2, 300}, 0});
+#else
+  h.OnEvent({{98, 300}, 0});
+#endif
+  assert(!h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{9, 300}, 0});
+#else
+  h.OnEvent({{109, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+  // PR #99 R1 Astra P2: second OnEvent at x=-2 (outer slop) while armed keeps timer alive!
+#if TEST_IS_MAC
+  h.OnEvent({{-2, 300}, 0});
+#else
+  h.OnEvent({{98, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+  display::Screen::Get()->p = {98, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == 2 && h.expanded);
+  // Dragging in outer slop or moving to x=-5 cancels an armed timer:
+  h.expanded = false;
+#if TEST_IS_MAC
+  h.OnEvent({{9, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{-2, 300}, ui::EF_LEFT_MOUSE_BUTTON});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{9, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{-5, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+#else
+  h.OnEvent({{109, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{98, 300}, ui::EF_LEFT_MOUSE_BUTTON});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{109, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{95, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+#endif
+  display::Screen::Get()->p = {95, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == 2 && !h.expanded);
+  // Maximized mode tightens strip back to 4 DIP and disallows outer slop even when armed:
+  h.v.w.maximized = true;
+#if TEST_IS_MAC
+  h.OnEvent({{9, 300}, 0});
+#else
+  h.OnEvent({{109, 300}, 0});
+#endif
+  assert(!h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{3, 300}, 0});
+#else
+  h.OnEvent({{103, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{-1, 300}, 0});
+#else
+  h.OnEvent({{99, 300}, 0});
+#endif
+  assert(!h.edge_hover_timer_.IsRunning());
+  display::Screen::Get()->p = {99, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == 2 && !h.expanded);
+  h.v.w.maximized = false;
+
+  // 6. RTL leading-edge trigger: x=1 on left does NOT trigger; x=992 on right
+  //    arms in windowed mode, second move to outer border x=1002 stays armed and expands!
   base::i18n::g_is_rtl = true;
   h.expanded = false;
   h.s.collapsed = true;
   h.s.expand_on_hover = true;
 #if TEST_IS_MAC
   h.OnEvent({{1, 300}, 0});
+  assert(!h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{992, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+  h.OnEvent({{1002, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
 #else
   h.OnEvent({{101, 300}, 0});
-#endif
   assert(!h.edge_hover_timer_.IsRunning());
-#if TEST_IS_MAC
-  h.OnEvent({{999, 300}, 0});
-#else
-  h.OnEvent({{1099, 300}, 0});
-#endif
+  h.OnEvent({{1092, 300}, 0});
   assert(h.edge_hover_timer_.IsRunning());
-  display::Screen::Get()->p = {1099, 300};
+  h.OnEvent({{1102, 300}, 0});
+  assert(h.edge_hover_timer_.IsRunning());
+#endif
+  display::Screen::Get()->p = {1102, 300};
   h.TriggerFlyoutIfStillInEdge();
-  assert(h.expand_calls == 2 && h.expanded);
+  assert(h.expand_calls == 3 && h.expanded);
   base::i18n::g_is_rtl = false;
 
   return 0;
@@ -724,6 +814,174 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
+def run_flyout_zorder_hook_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Compile and execute production `RaiseVisibleFlyoutsForParent`,
+    `ZanFlyoutZOrderWinEventProc`, and `SyncFlyoutZOrderWinEventHook` directly
+    from `zan_invar_view_win.cc` against a Win32 Z-order mock verifying:
+      1) Active flyout installs `EVENT_OBJECT_SHOW..REORDER` hook once;
+      2) Late sibling `LegacyRenderWidgetHostHWND::SetBounds` reorder (>50ms
+         after tab switch, same snapshot & same sidebar bounds) immediately
+         raises flyout back to `HWND_TOP` with zero recursion;
+      3) Late `EVENT_OBJECT_SHOW` on a newly shown sibling renderer also raises
+         flyout back to `HWND_TOP`;
+      4) Hiding/collapsing/docking or detaching flyout unhooks cleanly and
+         performs 0 further raises."""
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    start = win_src.index("HWINEVENTHOOK& FlyoutZOrderHookHandle()")
+    end = win_src.index("// Track ChildHwndPlacements / PositionChildHwnd below.", start)
+    prod_code = win_src[start:end]
+    probe = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <vector>
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+using HWND = void*;
+using HWINEVENTHOOK = void*;
+using DWORD = uint32_t;
+using LONG = int32_t;
+using BOOL = int;
+using UINT = uint32_t;
+using HMODULE = void*;
+#define CALLBACK
+constexpr BOOL TRUE = 1;
+constexpr BOOL FALSE = 0;
+constexpr DWORD EVENT_OBJECT_SHOW = 0x8002u;
+constexpr DWORD EVENT_OBJECT_REORDER = 0x8004u;
+constexpr LONG OBJID_WINDOW = 0;
+constexpr LONG OBJID_CLIENT = -4;
+constexpr LONG CHILDID_SELF = 0;
+constexpr DWORD WINEVENT_OUTOFCONTEXT = 0x0000u;
+constexpr UINT SWP_NOMOVE = 0x0002u;
+constexpr UINT SWP_NOSIZE = 0x0001u;
+constexpr UINT SWP_NOACTIVATE = 0x0010u;
+const HWND HWND_TOP = nullptr;
+
+using WINEVENTPROC = void(CALLBACK*)(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+
+struct MockHwnd {
+  int id = 0;
+  bool alive = true;
+  MockHwnd* parent = nullptr;
+};
+
+static MockHwnd g_parent{1, true, nullptr};
+static MockHwnd g_flyout{2, true, &g_parent};
+static MockHwnd g_rwh{3, true, &g_parent};
+static HWND g_top_child = &g_flyout;
+static WINEVENTPROC g_hook_proc = nullptr;
+static int g_hook_installs = 0;
+static int g_hook_uninstalls = 0;
+static int g_raise_calls = 0;
+
+struct CachedChildHwndEntry {
+  uintptr_t parent_key = 0;
+  zan::ChildHwndPlacement placement;
+};
+
+std::map<uintptr_t, CachedChildHwndEntry>& ChildHwndPlacements() {
+  static std::map<uintptr_t, CachedChildHwndEntry> m;
+  return m;
+}
+
+BOOL IsWindow(HWND h) { return h && static_cast<MockHwnd*>(h)->alive ? TRUE : FALSE; }
+HWND GetParent(HWND h) { return h ? static_cast<MockHwnd*>(h)->parent : nullptr; }
+HWND GetTopWindow(HWND parent) { return parent == &g_parent ? g_top_child : nullptr; }
+DWORD GetCurrentProcessId() { return 1001; }
+DWORD GetCurrentThreadId() { return 2002; }
+
+HWINEVENTHOOK SetWinEventHook(DWORD min_ev, DWORD max_ev, HMODULE, WINEVENTPROC proc, DWORD pid, DWORD tid, DWORD flags) {
+  assert(min_ev == EVENT_OBJECT_SHOW && max_ev == EVENT_OBJECT_REORDER);
+  assert(pid == 1001 && tid == 2002 && flags == WINEVENT_OUTOFCONTEXT);
+  g_hook_proc = proc;
+  ++g_hook_installs;
+  return reinterpret_cast<HWINEVENTHOOK>(0xFEED);
+}
+
+BOOL UnhookWinEvent(HWINEVENTHOOK h) {
+  assert(h == reinterpret_cast<HWINEVENTHOOK>(0xFEED));
+  g_hook_proc = nullptr;
+  ++g_hook_uninstalls;
+  return TRUE;
+}
+
+BOOL SetWindowPos(HWND h, HWND insert_after, int, int, int, int, UINT flags) {
+  assert(insert_after == HWND_TOP);
+  assert((flags & (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) == (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE));
+  ++g_raise_calls;
+  g_top_child = h;
+  // Simulate synchronous re-entrant EVENT_OBJECT_REORDER from our own raise:
+  if (g_hook_proc) {
+    g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(0xFEED), EVENT_OBJECT_REORDER, &g_parent, OBJID_CLIENT, CHILDID_SELF, 2002, 1);
+  }
+  return TRUE;
+}
+
+''' + prod_code + r'''
+
+int main() {
+  auto& placements = ChildHwndPlacements();
+  const uintptr_t pkey = reinterpret_cast<uintptr_t>(&g_parent);
+  const uintptr_t fkey = reinterpret_cast<uintptr_t>(&g_flyout);
+
+  // 1) Docked visible sidebar does NOT install WinEventHook.
+  placements[fkey] = CachedChildHwndEntry{pkey, {true, false, 0, 0, 240, 800, 0}};
+  SyncFlyoutZOrderWinEventHook();
+  assert(g_hook_installs == 0 && g_hook_proc == nullptr);
+
+  // 2) Entering flyout installs hook once.
+  placements[fkey].placement.flyout = true;
+  SyncFlyoutZOrderWinEventHook();
+  SyncFlyoutZOrderWinEventHook();
+  assert(g_hook_installs == 1 && g_hook_proc != nullptr);
+
+  // 3) Late LegacyRenderWidgetHostHWND::SetBounds (e.g. >50ms after tab switch,
+  //    same snapshot & same sidebar bounds) elevates g_rwh above g_flyout and
+  //    fires EVENT_OBJECT_REORDER(parent, OBJID_CLIENT) -> flyout immediately
+  //    recaptures HWND_TOP with exactly 1 raise and 0 recursion!
+  g_top_child = &g_rwh;
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(0xFEED), EVENT_OBJECT_REORDER,
+              &g_parent, OBJID_CLIENT, CHILDID_SELF, 2002, 500);
+  assert(g_top_child == &g_flyout && g_raise_calls == 1);
+
+  // 4) Late EVENT_OBJECT_SHOW on newly attached sibling renderer -> recaptures HWND_TOP!
+  g_top_child = &g_rwh;
+  g_hook_proc(reinterpret_cast<HWINEVENTHOOK>(0xFEED), EVENT_OBJECT_SHOW,
+              &g_rwh, OBJID_WINDOW, CHILDID_SELF, 2002, 650);
+  assert(g_top_child == &g_flyout && g_raise_calls == 2);
+
+  // 5) Collapsing / hiding flyout immediately unhooks; subsequent reorder does 0 raises.
+  placements[fkey].placement.visible = false;
+  SyncFlyoutZOrderWinEventHook();
+  assert(g_hook_uninstalls == 1 && g_hook_proc == nullptr);
+  g_top_child = &g_rwh;
+  ZanFlyoutZOrderWinEventProc(nullptr, EVENT_OBJECT_REORDER, &g_parent,
+                              OBJID_CLIENT, CHILDID_SELF, 2002, 700);
+  assert(g_top_child == &g_rwh && g_raise_calls == 2);
+
+  // 6) Re-entering flyout and detaching unhooks cleanly too.
+  placements[fkey].placement.visible = true;
+  placements[fkey].placement.flyout = true;
+  SyncFlyoutZOrderWinEventHook();
+  assert(g_hook_installs == 2 && g_hook_proc != nullptr);
+  placements.erase(fkey);
+  SyncFlyoutZOrderWinEventHook();
+  assert(g_hook_uninstalls == 2 && g_hook_proc == nullptr);
+  return 0;
+}
+'''
+    src = td / "flyout_zorder_hook_probe.cc"
+    exe = td / "flyout_zorder_hook_probe"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
 def main() -> int:
     methods = extract_helper_methods()
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
@@ -754,7 +1012,8 @@ def main() -> int:
             subprocess.run([str(exe)], check=True)
         run_flyout_region_probe(td_path, sanitize)
         run_post_layout_radii_timing_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii)")
+        run_flyout_zorder_hook_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, flyout_zorder_hook)")
     return 0
 
 
