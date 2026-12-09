@@ -256,6 +256,16 @@ void TestChildHwndPlacementPlanner() {
   // Explicit force_raise overrides identical geometry (e.g. re-attach).
   assert(PlanChildHwndMove(true, docked, docked, /*force_raise=*/true) ==
          ChildHwndMoveAction::kShowAndRaise);
+  // Same-profile tab switch raising sibling Chrome_RenderWidgetHostHWND buries
+  // an active flyout HWND (flyout_not_on_top=true): MUST emit kShowAndRaise
+  // even with identical geometry and epoch; docked mode ignores it (kNone).
+  assert(PlanChildHwndMove(true, flyout_after_member, flyout_after_member,
+                           /*force_raise=*/false,
+                           /*flyout_not_on_top=*/true) ==
+         ChildHwndMoveAction::kShowAndRaise);
+  assert(PlanChildHwndMove(true, docked, docked, /*force_raise=*/false,
+                           /*flyout_not_on_top=*/true) ==
+         ChildHwndMoveAction::kNone);
 }
 
 void TestOverlayFlushPreventsStaleTitle() {

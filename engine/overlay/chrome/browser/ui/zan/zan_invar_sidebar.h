@@ -53,6 +53,8 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
+void EnsureFlyoutInvarOnTopPlatform(views::NativeViewHost* host,
+                                    void* native_view);
 #if BUILDFLAG(IS_WIN)
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 #endif
@@ -173,6 +175,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
              const base::Value& value);
   base::DictValue BuildSnapshot() const;
   std::optional<int> FindTabIndexById(TabStripModel* model, int tab_id) const;
+  void EnsureFlyoutOnTop();
   void DetachSurface();
 
   raw_ptr<ZanShellView> shell_view_;

@@ -288,7 +288,8 @@ enum class ChildHwndMoveAction {
 inline ChildHwndMoveAction PlanChildHwndMove(bool has_prev,
                                              const ChildHwndPlacement& prev,
                                              const ChildHwndPlacement& next,
-                                             bool force_raise = false) {
+                                             bool force_raise = false,
+                                             bool flyout_not_on_top = false) {
   if (!next.visible) {
     if (has_prev && !prev.visible) {
       return ChildHwndMoveAction::kNone;
@@ -297,14 +298,15 @@ inline ChildHwndMoveAction PlanChildHwndMove(bool has_prev,
   }
   const bool flyout_needs_raise_after_member =
       next.flyout && (!has_prev || prev.member_z_epoch != next.member_z_epoch);
+  const bool flyout_needs_raise_top = next.flyout && flyout_not_on_top;
   if (has_prev && prev == next && !force_raise &&
-      !flyout_needs_raise_after_member) {
+      !flyout_needs_raise_after_member && !flyout_needs_raise_top) {
     return ChildHwndMoveAction::kNone;
   }
   const bool entering_visible = !has_prev || !prev.visible;
   const bool entering_flyout = !has_prev || (!prev.flyout && next.flyout);
   if (force_raise || entering_visible || entering_flyout ||
-      flyout_needs_raise_after_member) {
+      flyout_needs_raise_after_member || flyout_needs_raise_top) {
     return ChildHwndMoveAction::kShowAndRaise;
   }
   return ChildHwndMoveAction::kMoveOnly;

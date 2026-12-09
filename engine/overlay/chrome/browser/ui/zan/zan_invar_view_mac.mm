@@ -42,4 +42,7 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   }
 }
 
+void EnsureFlyoutInvarOnTopPlatform(views::NativeViewHost* /*host*/,
+                                    void* /*native_view*/) {}
+
 }  // namespace zan
