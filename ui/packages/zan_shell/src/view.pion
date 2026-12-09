@@ -301,19 +301,23 @@ pub fn zan_store_to_shell_model(
   let tab_by_id_fn = fn(id_str : String) -> Option[shell_ui::ShellTabItem] {
     match zan_parse_int_opt(id_str) {
       Some(tid) => {
-        if !store.live_tab_ids.has(tid) {
+        if !store.visible_tab_ids.has(tid) {
           return None
         }
         let t = store.tab_signal(tid).get()
         if t.id != tid {
           return None
         }
+        // visible_tab_ids already enforces active-Profile & active-Space
+        // visibility (including deleted-Space and cross-Profile-Space orphan
+        // fallback tabs). Returning space_id="" avoids subscribing every
+        // mounted Today row to active_space_id (zero Space-switch fanout).
         Some(shell_ui::ShellTabItem::{
           id: id_str,
           title: tab_display_title(t),
           url: t.url,
           folder_id: t.folder_id,
-          space_id: t.space_id,
+          space_id: "",
           pinned: t.pinned,
           favorite: false,
           active: false,

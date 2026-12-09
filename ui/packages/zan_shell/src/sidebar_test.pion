@@ -3508,3 +3508,142 @@ test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero
   debug_assert(calls.contains("overlayClose:{}"), "warm-reopened Tab Search Escape emits overlayClose")
   t.dispose()
 }
+
+test "orphaned-Space & cross-Profile Today tabs drag-reorder cleanly while Space switches keep fanout <= 64" {
+  // 1. Deleted-Space & cross-Profile-Space Today tabs must drag-reorder via moveTab,
+  //    and moving a dragged tab to another valid Space mid-drag must cancel cleanly.
+  let invokes : Array[(String, String)] = []
+  let store = SidebarStore::new(
+    410,
+    fn(method : String, params : String) { invokes.push((method, params)) },
+    fn(_, _, _, _) { () },
+  )
+  let base_snap =
+    "{\"windowId\":\"win-orph\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"},{\"id\":\"sp-other-prof\",\"name\":\"Other Profile\",\"profileId\":\"Profile 2\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab One\",\"url\":\"https://a.example/1\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Deleted Space Tab\",\"url\":\"https://a.example/2\",\"spaceId\":\"sp-deleted\"},{\"id\":3,\"title\":\"Cross Profile Orphan\",\"url\":\"https://a.example/3\",\"spaceId\":\"sp-other-prof\"},{\"id\":4,\"title\":\"Tab Four\",\"url\":\"https://a.example/4\",\"spaceId\":\"sp-a\"}]}"
+  store.apply_snapshot(parse_snapshot_json(base_snap))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=600.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  t.run_for(250.0)
+
+  // Drag deleted-Space tab #2 before tab #4 -> emits moveTab({"id":2,"beforeId":4}).
+  let r2 = t.get(view::Role::Button, label="Deleted Space Tab").rect
+  let r4 = t.get(view::Role::Button, label="Tab Four").rect
+  let x2 = r2.0 + r2.2 * 0.4
+  let y2 = r2.1 + r2.3 * 0.5
+  let y4_top = r4.1 + 4.0
+  t.move_to(x2, y2)
+  t.press_at(x2, y2)
+  t.hold_move(x2, y4_top)
+  t.draw()
+  debug_assert(shell_ui::shell_tab_drag_active(), "deleted-Space orphan tab #2 stays draggable")
+  t.release(x2, y4_top)
+  t.draw()
+  let mut saw_move_2 = false
+  for pair in invokes {
+    if pair.0 == "moveTab" && pair.1.contains("\"id\":2") && pair.1.contains("\"beforeId\":4") {
+      saw_move_2 = true
+    }
+  }
+  debug_assert(saw_move_2, "dragging deleted-Space tab #2 before #4 emits moveTab")
+
+  // Drag cross-Profile-Space orphan tab #3 before tab #1 -> emits moveTab({"id":3,"beforeId":1}).
+  invokes.clear()
+  let r1 = t.get(view::Role::Button, label="Tab One").rect
+  let r3 = t.get(view::Role::Button, label="Cross Profile Orphan").rect
+  let x3 = r3.0 + r3.2 * 0.4
+  let y3 = r3.1 + r3.3 * 0.5
+  let y1_top = r1.1 + 4.0
+  t.move_to(x3, y3)
+  t.press_at(x3, y3)
+  t.hold_move(x3, y1_top)
+  t.draw()
+  debug_assert(shell_ui::shell_tab_drag_active(), "cross-Profile-Space orphan tab #3 stays draggable")
+  t.release(x3, y1_top)
+  t.draw()
+  let mut saw_move_3 = false
+  for pair in invokes {
+    if pair.0 == "moveTab" && pair.1.contains("\"id\":3") && pair.1.contains("\"beforeId\":1") {
+      saw_move_3 = true
+    }
+  }
+  debug_assert(saw_move_3, "dragging cross-Profile orphan tab #3 before #1 emits moveTab")
+
+  // Mid-drag: tab #2 moves into valid Space B -> visible_tab_ids drops #2 and cancels drag.
+  invokes.clear()
+  t.move_to(x2, y2)
+  t.press_at(x2, y2)
+  t.hold_move(x2, y4_top)
+  t.draw()
+  debug_assert(shell_ui::shell_tab_drag_active(), "drag active before tab #2 moves to Space B")
+  let moved_snap =
+    "{\"windowId\":\"win-orph\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Tab One\",\"url\":\"https://a.example/1\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Deleted Space Tab\",\"url\":\"https://a.example/2\",\"spaceId\":\"sp-b\"},{\"id\":4,\"title\":\"Tab Four\",\"url\":\"https://a.example/4\",\"spaceId\":\"sp-a\"}]}"
+  store.apply_snapshot(parse_snapshot_json(moved_snap))
+  t.draw()
+  debug_assert(!shell_ui::shell_tab_drag_active(), "moving dragged tab to another valid Space cancels drag")
+  t.release(x2, y4_top)
+  t.draw()
+  t.dispose()
+
+  // 2. Switching Space A <-> B (and implicit "" -> explicit "sp-b") at 240x1024 with 8 Favorites
+  //    and 3 or 100 deleted-Space orphan Today tabs must stay under fanout_limit=64!
+  let build_orphan_fanout_snap = fn(active_space : String, count : Int) -> String {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"windowId\":\"win-fo\",\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"")
+    sb.write_string(active_space)
+    sb.write_string("\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Space B\",\"profileId\":\"Default\"}],\"favorites\":[")
+    let mut fi = 0
+    while fi < 8 {
+      if fi > 0 { sb.write_string(",") }
+      sb.write_string("{\"id\":\"f")
+      sb.write_string(fi.to_string())
+      sb.write_string("\",\"title\":\"Fav ")
+      sb.write_string(fi.to_string())
+      sb.write_string("\",\"url\":\"https://f")
+      sb.write_string(fi.to_string())
+      sb.write_string(".example/\"}")
+      fi = fi + 1
+    }
+    sb.write_string("],\"tabs\":[")
+    let mut ti = 0
+    while ti < count {
+      if ti > 0 { sb.write_string(",") }
+      let tid = ti + 1
+      sb.write_string("{\"id\":")
+      sb.write_string(tid.to_string())
+      sb.write_string(",\"title\":\"Orphan ")
+      sb.write_string(tid.to_string())
+      sb.write_string("\",\"url\":\"https://o.example/")
+      sb.write_string(tid.to_string())
+      sb.write_string("\",\"spaceId\":\"sp-deleted\"}")
+      ti = ti + 1
+    }
+    sb.write_string("]}")
+    sb.to_string()
+  }
+  for count in [3, 100] {
+    let fstore = SidebarStore::new(411 + count, fn(_, _) { () }, fn(_, _, _, _) { () })
+    fstore.apply_snapshot(parse_snapshot_json(build_orphan_fanout_snap("sp-a", count)))
+    let ft = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, fstore) },
+      w=240.0,
+      h=1024.0,
+      theme=lg::ui_theme,
+    )
+    ft.draw()
+    ft.run_for(250.0)
+    fstore.apply_snapshot(parse_snapshot_json(build_orphan_fanout_snap("sp-b", count)))
+    ft.draw()
+    fstore.apply_snapshot(parse_snapshot_json(build_orphan_fanout_snap("", count)))
+    ft.draw()
+    fstore.apply_snapshot(parse_snapshot_json(build_orphan_fanout_snap("sp-b", count)))
+    ft.draw()
+    fstore.apply_snapshot(parse_snapshot_json(build_orphan_fanout_snap("sp-a", count)))
+    ft.draw()
+    ft.dispose()
+  }
+}
