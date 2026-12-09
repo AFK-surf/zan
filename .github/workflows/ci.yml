@@ -314,18 +314,24 @@ jobs:
             echo "ensure-win-unzip windows smoke ok (installed=$ENSURE_WIN_UNZIP_INSTALLED)"
           fi
           (cd installer/deps/invar && sh packages/host/tools/fetch-webview2.sh)
-          echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+          # Stable Windows toolchain ABI id (clang + MSVC + Windows SDK) instead of the runner ImageVersion,
+          # which rotates weekly and forced cold CAS writes on every image roll.
+          CLANG_ID="$("/c/Program Files/LLVM/bin/clang.exe" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
 
-      - name: Cache Windows Pion CAS
-        uses: actions/cache@v4
+      # PRs restore only; main pushes save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      - name: Restore Windows Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('installer/ui/**') }}
+          key: zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('installer/ui/**') }}
           restore-keys: |
-            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
-            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
-            zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
-            zan-win-pion-cas-v1-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
       - name: Test & Build Real Windows Pion+Invar zan-setup-ui.exe (MSVC D3D11)
         shell: cmd
@@ -694,6 +700,13 @@ jobs:
           Write-Host "U09_BROKEN_ENGINE_LAUNCH_ERROR_PASS"
           Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
 
+      - name: Save Windows Pion CAS (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
   native-ui:
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
@@ -762,8 +775,10 @@ jobs:
           SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
           echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
 
-      - name: Cache macOS Pion CAS
-        uses: actions/cache@v4
+      # PRs restore only; main pushes save (keeps PR runs from writing per-PR CAS snapshots).
+      - name: Restore macOS Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-cas
           key: zan-macos-ui-pion-cas-v2-${{ env.MACOS_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**') }}
@@ -780,6 +795,13 @@ jobs:
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
+
+      - name: Save macOS Pion CAS (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
 
   native-ui-win:
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
@@ -888,17 +910,24 @@ jobs:
           . .github/scripts/ensure-win-unzip.sh
           bash ui/scripts/fetch-deps.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
-          echo "IMAGE_VERSION=${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+          # Stable Windows toolchain ABI id (clang + MSVC + Windows SDK) instead of the runner ImageVersion,
+          # which rotates weekly and forced cold CAS writes on every image roll.
+          CLANG_ID="$("/c/Program Files/LLVM/bin/clang.exe" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
 
-      - name: Cache Windows Pion CAS
-        uses: actions/cache@v4
+      # PRs restore only; main pushes save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      - name: Restore Windows Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\pion-cas
-          key: zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**') }}
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**') }}
           restore-keys: |
-            zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
-            zan-win-ui-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
-            zan-win-pion-cas-v1-${{ env.IMAGE_VERSION }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         shell: cmd
@@ -946,3 +975,10 @@ jobs:
             )
             exit /b %RC%
           )
+
+      - name: Save Windows Pion CAS (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
