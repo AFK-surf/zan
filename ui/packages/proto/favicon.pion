@@ -69,6 +69,32 @@ fn fav_is_http_scheme(s : String, sch : Int) -> Bool {
 ///| Only http(s) URLs and bare hostnames (optionally with `:port`) are accepted; internal schemes like
 ///| `chrome://settings/` or `about:blank` return `""` matching `zan::NormalizeFaviconHostKey` 1:1.
 pub fn favicon_host_key(s : String) -> String {
+  let n = s.length()
+  if n == 0 {
+    return ""
+  }
+  // Fast path: already-clean lowercase bare host (`[a-z0-9-.]`, no trailing `.`,
+  // not prefixed by `www.` when length > 4) returns `s` with zero allocations.
+  if s.code_unit_at(n - 1).to_int() != 0x2E {
+    let mut clean = true
+    let mut j = 0
+    while j < n {
+      let c = s.code_unit_at(j).to_int()
+      if !((c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x2E) {
+        clean = false
+        break
+      }
+      j = j + 1
+    }
+    if clean &&
+       !(n > 4 &&
+         s.code_unit_at(0).to_int() == 0x77 &&
+         s.code_unit_at(1).to_int() == 0x77 &&
+         s.code_unit_at(2).to_int() == 0x77 &&
+         s.code_unit_at(3).to_int() == 0x2E) {
+      return s
+    }
+  }
   let h = s.trim()
   let hlen = h.length()
   if hlen == 0 {

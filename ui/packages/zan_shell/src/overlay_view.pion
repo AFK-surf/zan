@@ -1911,15 +1911,24 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
   ])))
 
+  let ex_empty = shell_ui::ExclusiveState::empty()
+  let ex_omni = ex_empty.open(shell_ui::ExclusiveKind::OmniboxSuggest, tag="shell_omnibox")
+  let ex_cmd = ex_empty.open(shell_ui::ExclusiveKind::CommandBar, tag="command_bar")
+  let ex_tabs = ex_empty.open(shell_ui::ExclusiveKind::TabSearch, tag="tab_search")
   let exclusive_fn = fn() -> shell_ui::ExclusiveState {
-    if ov_is_omnibox(store) {
-      shell_ui::ExclusiveState::empty().open(shell_ui::ExclusiveKind::OmniboxSuggest, tag="shell_omnibox")
-    } else if ov_is_command_bar(store) {
-      shell_ui::ExclusiveState::empty().open(shell_ui::ExclusiveKind::CommandBar, tag="command_bar")
-    } else if ov_is_tab_search(store) {
-      shell_ui::ExclusiveState::empty().open(shell_ui::ExclusiveKind::TabSearch, tag="tab_search")
+    if !store.overlay_open.get() {
+      return ex_empty
+    }
+    let intent = store.overlay_intent.get()
+    let sc = store.overlay_scope.get()
+    if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
+      ex_omni
+    } else if intent == "command" && sc != "tabs" {
+      ex_cmd
+    } else if sc == "tabs" && intent != "settings" {
+      ex_tabs
     } else {
-      shell_ui::ExclusiveState::empty()
+      ex_empty
     }
   }
 
