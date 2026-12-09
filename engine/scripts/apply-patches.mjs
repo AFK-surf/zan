@@ -270,7 +270,7 @@ patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_CRASH_BUBB
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V3", (src) => {
+patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V4", (src) => {
   let out = src;
   if (!out.includes('"//chrome/browser/ui/zan",')) {
     out = replaceOnce(
@@ -297,18 +297,25 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V3", (src) =
       );
     }
   }
-  if (out.includes("# ZAN_FRAME_DEPS_V2")) {
+  if (out.includes("# ZAN_FRAME_DEPS_V3")) {
     out = replaceOnce(
       out,
-      "# ZAN_FRAME_DEPS_V2",
-      "# ZAN_FRAME_DEPS_V3",
-      "frame_build_gn:upgrade_marker_v2_to_v3"
+      '    # ZAN_FRAME_DEPS_V3\n    "//chrome/browser/ui/zan:zan_hooks",',
+      '    # ZAN_FRAME_DEPS_V4\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
+      "frame_build_gn:upgrade_marker_v3_to_v4"
+    );
+  } else if (out.includes("# ZAN_FRAME_DEPS_V2")) {
+    out = replaceOnce(
+      out,
+      '    # ZAN_FRAME_DEPS_V2\n    "//chrome/browser/ui/zan:zan_hooks",',
+      '    # ZAN_FRAME_DEPS_V4\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
+      "frame_build_gn:upgrade_marker_v2_to_v4"
     );
   } else {
     out = replaceOnce(
       out,
       'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [',
-      'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [\n    # ZAN_FRAME_DEPS_V3\n    "//chrome/browser/ui/zan:zan_hooks",',
+      'source_set("multi_contents_view_impl") {\n  sources = [ "multi_contents_view.cc" ]\n  public_deps = [ ":multi_contents_view" ]\n  deps = [\n    # ZAN_FRAME_DEPS_V4\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_inset_corners",',
       "frame_build_gn:multi_contents_view_deps"
     );
   }
@@ -2559,44 +2566,119 @@ def _ApplyZanBranding(name, msg):
 
 patchFile(
   "chrome/browser/ui/views/frame/multi_contents_view.cc",
-  "ZAN_ARC_INSET_FRAME_V2",
+  "ZAN_ARC_INSET_FRAME_V3",
   (src) => {
-    const applyV1ToV2 = (s) => {
-      let r = replaceOnce(
-        s,
-        "// ZAN_ARC_INSET_FRAME_V1:",
-        "// ZAN_ARC_INSET_FRAME_V2:",
-        "multi_contents_view:upgrade_v1_to_v2_marker"
-      );
-      if (!r.includes('#include "ui/compositor/layer_solid_color.h"')) {
-        r = replaceOnce(
-          r,
-          '#include "ui/compositor/layer.h"',
-          '#include <map>\n#include <utility>\n#include "base/functional/bind.h"\n#include "base/no_destructor.h"\n#include "ui/compositor/layer.h"\n#include "ui/compositor/layer_solid_color.h"',
-          "multi_contents_view:v2_includes"
-        );
-      }
-      if (!r.includes("ZanMcvFrameColorSubs")) {
-        r = replaceOnce(
-          r,
-          "MultiContentsView::MultiContentsView(",
-          `namespace {
-std::map<MultiContentsView*,
-         std::pair<const BrowserWindowInterface*, uint64_t>>&
-ZanMcvFrameColorSubs() {
-  static base::NoDestructor<std::map<
-      MultiContentsView*, std::pair<const BrowserWindowInterface*, uint64_t>>>
-      subs;
-  return *subs;
+    const v3HelpersBlock = `namespace {
+#if defined(USE_AURA)
+constexpr bool kZanUseAuraCornerMask = true;
+#else
+constexpr bool kZanUseAuraCornerMask = false;
+#endif
+
+class ZanBackdropWebContentsObserver : public content::WebContentsObserver {
+ public:
+  explicit ZanBackdropWebContentsObserver(base::RepeatingClosure on_ready)
+      : on_ready_(std::move(on_ready)) {}
+  ZanBackdropWebContentsObserver(const ZanBackdropWebContentsObserver&) = delete;
+  ZanBackdropWebContentsObserver& operator=(
+      const ZanBackdropWebContentsObserver&) = delete;
+  ~ZanBackdropWebContentsObserver() override = default;
+
+  void SyncObserved(content::WebContents* contents) {
+    if (in_render_view_ready_) {
+      return;
+    }
+    // Always re-register at the tail of WebContents' observer list so that even
+    // if ContentsWebView detached & re-attached the same WebContents between
+    // two layout syncs, Zan's observer stays strictly AFTER ContentsWebView.
+    Observe(nullptr);
+    if (contents) {
+      Observe(contents);
+    }
+  }
+
+  void RenderViewReady() override {
+    if (!on_ready_ || in_render_view_ready_) {
+      return;
+    }
+    in_render_view_ready_ = true;
+    on_ready_.Run();
+    in_render_view_ready_ = false;
+  }
+
+  void WebContentsDestroyed() override { Observe(nullptr); }
+
+ private:
+  base::RepeatingClosure on_ready_;
+  bool in_render_view_ready_ = false;
+};
+
+struct ZanMcvState {
+  raw_ptr<const BrowserWindowInterface> browser = nullptr;
+  uint64_t frame_color_token = 0;
+  std::unique_ptr<zan::ZanInsetCornerMasks> corner_masks;
+  std::array<std::unique_ptr<ZanBackdropWebContentsObserver>, 2> wc_observers;
+  bool mask_enabled = false;
+  std::set<uintptr_t> overrode_contents_bgs;
+};
+
+std::map<const MultiContentsView*, std::unique_ptr<ZanMcvState>>&
+ZanMcvStates() {
+  static base::NoDestructor<
+      std::map<const MultiContentsView*, std::unique_ptr<ZanMcvState>>>
+      states;
+  return *states;
 }
 
-void UnregisterZanMcvFrameColorSub(MultiContentsView* view) {
-  auto& subs = ZanMcvFrameColorSubs();
-  if (auto it = subs.find(view); it != subs.end()) {
-    zan::UnregisterFrameColorChangedCallback(it->second.first,
-                                             it->second.second);
-    subs.erase(it);
+ZanMcvState* GetZanMcvState(const MultiContentsView* view) {
+  auto& states = ZanMcvStates();
+  auto it = states.find(view);
+  return it == states.end() ? nullptr : it->second.get();
+}
+
+void DestroyZanMcvState(MultiContentsView* view) {
+  auto& states = ZanMcvStates();
+  if (auto it = states.find(view); it != states.end()) {
+    if (it->second->frame_color_token != 0) {
+      zan::UnregisterFrameColorChangedCallback(it->second->browser,
+                                               it->second->frame_color_token);
+    }
+    for (auto& obs : it->second->wc_observers) {
+      obs.reset();
+    }
+    if (it->second->corner_masks) {
+      it->second->corner_masks->Detach();
+    }
+    states.erase(it);
   }
+}
+
+bool IsZanInsetActive(const BrowserView* browser_view) {
+  return zan::IsShellEnabled() && browser_view &&
+         browser_view->GetIsNormalType() && !browser_view->IsFullscreen();
+}
+
+std::optional<SkColor> PeekZanSolidFrameColor(const views::View* bg_view,
+                                              const BrowserView* browser_view) {
+  // Respect custom image themes (LAYER_TEXTURED): never fabricate a solid
+  // corner mask color when MultiContentsBackgroundView is not a solid layer.
+  if (!bg_view || !bg_view->layer() || !bg_view->layer()->AsSolidColor()) {
+    return std::nullopt;
+  }
+  if (zan::IsShellEnabled() && browser_view) {
+    if (auto argb = zan::GetFrameColorForBrowser(browser_view->browser())) {
+      const SkColor c = static_cast<SkColor>(*argb);
+      if (SkColorGetA(c) == SK_AlphaOPAQUE) {
+        return c;
+      }
+    }
+  }
+  const SkColor c =
+      bg_view->layer()->AsSolidColor()->background_color().toSkColor();
+  if (SkColorGetA(c) == SK_AlphaOPAQUE) {
+    return c;
+  }
+  return std::nullopt;
 }
 
 void ApplyZanFrameColorToBackground(views::View* bg_view,
@@ -2606,21 +2688,183 @@ void ApplyZanFrameColorToBackground(views::View* bg_view,
     return;
   }
   if (auto argb = zan::GetFrameColorForBrowser(browser_view->browser())) {
-    bg_view->layer()->AsSolidColor()->SetColor(
-        SkColor4f::FromColor(static_cast<SkColor>(*argb)));
+    const SkColor c = static_cast<SkColor>(*argb);
+    if (SkColorGetA(c) == SK_AlphaOPAQUE) {
+      bg_view->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(c));
+    }
   }
 }
-}  // namespace
 
-MultiContentsView::MultiContentsView(`,
-          "multi_contents_view:v2_helper_fn"
-        );
+bool ShouldUseZanCornerMask(const BrowserView* browser_view,
+                            const views::View* bg_view,
+                            bool is_in_split) {
+  const bool is_normal = browser_view && browser_view->GetIsNormalType();
+  const bool is_fullscreen = browser_view && browser_view->IsFullscreen();
+  const bool has_solid =
+      PeekZanSolidFrameColor(bg_view, browser_view).has_value();
+  return zan::ShouldUseInsetCornerMask(zan::IsShellEnabled(), is_normal,
+                                       is_fullscreen, is_in_split, has_solid,
+                                       kZanUseAuraCornerMask);
+}
+
+gfx::RoundedCornersF ComputeZanClipCorners(
+    const BrowserView* browser_view,
+    const views::View* bg_view,
+    bool is_in_split,
+    bool is_active,
+    const gfx::RoundedCornersF& split_radii,
+    const gfx::RoundedCornersF& fallback_radii) {
+  if (is_in_split) {
+    return split_radii;
+  }
+  const bool zan_inset = IsZanInsetActive(browser_view);
+  if (!zan_inset) {
+    return is_active ? fallback_radii : gfx::RoundedCornersF();
+  }
+  if (!is_active) {
+    return gfx::RoundedCornersF();
+  }
+  const bool use_mask =
+      ShouldUseZanCornerMask(browser_view, bg_view, /*is_in_split=*/false);
+  return gfx::RoundedCornersF(
+      zan::ComputeHardwareClipRadius(zan::kZanInsetCornerRadius, use_mask));
+}
+
+template <typename ContainerVec>
+void SyncZanInsetFrameVisuals(MultiContentsView* self,
+                              views::View* bg_view,
+                              BrowserView* browser_view,
+                              const ContainerVec& containers,
+                              bool is_in_split,
+                              const gfx::RoundedCornersF& split_radii,
+                              const gfx::RoundedCornersF& fallback_radii,
+                              ContentsWebView* active_contents_view,
+                              bool allow_invalidate_layout,
+                              bool sync_observers = true) {
+  ApplyZanFrameColorToBackground(bg_view, browser_view);
+  ZanMcvState* state = GetZanMcvState(self);
+  if (!state) {
+    return;
+  }
+  const auto frame_color = PeekZanSolidFrameColor(bg_view, browser_view);
+  const bool zan_inset = IsZanInsetActive(browser_view);
+  const bool use_mask =
+      ShouldUseZanCornerMask(browser_view, bg_view, is_in_split);
+
+  // Keep per-slot WebContentsObservers registered AFTER ContentsWebView so
+  // ContentsWebView::RenderViewReady() cannot revert the backdrop to white.
+  // Never mutate WebContentsObserverList while inside RenderViewReady()
+  // (M159 ObserverListPolicy::ALL would re-visit a tail-appended observer).
+  if (sync_observers) {
+    for (size_t i = 0; i < state->wc_observers.size(); ++i) {
+      if (!state->wc_observers[i]) {
+        continue;
       }
-      if (!r.includes("ZanMcvFrameColorSubs()[this]")) {
+      content::WebContents* wc =
+          (i < containers.size() && containers[i] && containers[i]->contents_view())
+              ? containers[i]->contents_view()->web_contents()
+              : nullptr;
+      state->wc_observers[i]->SyncObserved(zan_inset ? wc : nullptr);
+    }
+  }
+
+  if (zan_inset && frame_color.has_value()) {
+    for (const auto& ccv : containers) {
+      ContentsWebView* cw = ccv ? ccv->contents_view() : nullptr;
+      if (!cw || !cw->layer() || !cw->layer()->AsSolidColor()) {
+        continue;
+      }
+      auto* solid = cw->layer()->AsSolidColor();
+      const uintptr_t cw_key = reinterpret_cast<uintptr_t>(cw);
+      // Only override opaque WebContents background layers; never clobber an
+      // explicitly transparent pane (SetBackgroundVisible(false)).
+      if (solid->background_color().fA >= 0.999f) {
+        solid->SetColor(SkColor4f::FromColor(*frame_color));
+        state->overrode_contents_bgs.insert(cw_key);
+      } else {
+        state->overrode_contents_bgs.erase(cw_key);
+      }
+    }
+  } else if (!state->overrode_contents_bgs.empty()) {
+    for (const auto& ccv : containers) {
+      ContentsWebView* cw = ccv ? ccv->contents_view() : nullptr;
+      if (cw && state->overrode_contents_bgs.contains(
+                    reinterpret_cast<uintptr_t>(cw))) {
+        // Respect any upstream SetBackgroundVisible(false) that happened while
+        // we were tinted: only restore opaque native white if still opaque.
+        const bool still_opaque =
+            cw->layer() && cw->layer()->AsSolidColor() &&
+            cw->layer()->AsSolidColor()->background_color().fA >= 0.999f;
+        if (still_opaque) {
+          cw->SetBackgroundVisible(true);
+        }
+      }
+    }
+    state->overrode_contents_bgs.clear();
+  }
+
+  const bool need_layout = (state->mask_enabled != use_mask);
+  state->mask_enabled = use_mask;
+
+  if (state->corner_masks && frame_color.has_value()) {
+    state->corner_masks->SetColor(*frame_color);
+  }
+  if (need_layout) {
+    for (const auto& ccv : containers) {
+      if (!ccv) {
+        continue;
+      }
+      const bool is_active = ccv->contents_view() == active_contents_view;
+      ccv->SetRoundedCorners(ComputeZanClipCorners(
+          browser_view, bg_view, is_in_split, is_active, split_radii,
+          fallback_radii));
+    }
+    if (allow_invalidate_layout) {
+      self->InvalidateLayout();
+    }
+  }
+}
+}  // namespace`;
+
+    const applyToV3 = (s) => {
+      let r = s;
+      if (r.includes("// ZAN_ARC_INSET_FRAME_V2:")) {
         r = replaceOnce(
           r,
-          "  background_view_ =\n      AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));",
-          `  background_view_ =
+          "// ZAN_ARC_INSET_FRAME_V2:",
+          "// ZAN_ARC_INSET_FRAME_V3:",
+          "multi_contents_view:upgrade_v2_to_v3_marker"
+        );
+      } else {
+        r = replaceOnce(
+          r,
+          "// ZAN_ARC_INSET_FRAME_V1:",
+          "// ZAN_ARC_INSET_FRAME_V3:",
+          "multi_contents_view:upgrade_v1_to_v3_marker"
+        );
+      }
+
+      const v2Includes = '#include <map>\n#include <utility>\n#include "base/functional/bind.h"\n#include "base/no_destructor.h"\n#include "ui/compositor/layer.h"\n#include "ui/compositor/layer_solid_color.h"';
+      const v3Includes = '#include <array>\n#include <cstdint>\n#include <map>\n#include <memory>\n#include <optional>\n#include <set>\n#include <utility>\n#include "base/functional/bind.h"\n#include "base/functional/callback.h"\n#include "base/memory/raw_ptr.h"\n#include "base/no_destructor.h"\n#include "build/build_config.h"\n#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"\n#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"\n#include "content/public/browser/web_contents_observer.h"\n#include "ui/compositor/layer.h"\n#include "ui/compositor/layer_solid_color.h"';
+      if (r.includes(v2Includes)) {
+        r = replaceOnce(r, v2Includes, v3Includes, "multi_contents_view:upgrade_v2_to_v3_includes");
+      } else if (!r.includes('#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"')) {
+        r = replaceOnce(r, '#include "ui/compositor/layer.h"', v3Includes, "multi_contents_view:v3_includes");
+      }
+
+      const v2HelperRe = /namespace \{\nstd::map<MultiContentsView\*,[\s\S]*?\}  \/\/ namespace\n\nMultiContentsView::MultiContentsView\(/;
+      if (v2HelperRe.test(r)) {
+        r = r.replace(v2HelperRe, `${v3HelpersBlock}\n\nMultiContentsView::MultiContentsView(`);
+      } else if (!r.includes("ZanMcvStates()")) {
+        r = replaceOnce(
+          r,
+          "MultiContentsView::MultiContentsView(",
+          `${v3HelpersBlock}\n\nMultiContentsView::MultiContentsView(`,
+          "multi_contents_view:v3_helper_fn"
+        );
+      }
+
+      const v2CtorSub = `  background_view_ =
       AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
   if (zan::IsShellEnabled() && browser_view_) {
     const BrowserWindowInterface* b = browser_view_->browser();
@@ -2633,45 +2877,279 @@ MultiContentsView::MultiContentsView(`,
                base::Unretained(this)));
     ZanMcvFrameColorSubs()[this] = {b, token};
     ApplyZanFrameColorToBackground(background_view_, browser_view_);
-  }`,
-          "multi_contents_view:v2_ctor_sub"
+  }`;
+      const v3CtorSub = `  background_view_ =
+      AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));
+  if (zan::IsShellEnabled() && browser_view_) {
+    auto state = std::make_unique<ZanMcvState>();
+    state->browser = browser_view_->browser();
+    auto sync_cb = base::BindRepeating(
+        [](MultiContentsView* self) {
+          SyncZanInsetFrameVisuals(
+              self, self->background_view_, self->browser_view_,
+              self->contents_container_views_, self->IsInSplitView(),
+              MultiContentsView::kSplitViewContentRoundedCorners,
+              self->GetBackgroundRadii(), self->GetActiveContentsView(),
+              /*allow_invalidate_layout=*/true);
+        },
+        base::Unretained(this));
+    state->frame_color_token =
+        zan::RegisterFrameColorChangedCallback(state->browser, sync_cb);
+    auto ready_cb = base::BindRepeating(
+        [](MultiContentsView* self) {
+          SyncZanInsetFrameVisuals(
+              self, self->background_view_, self->browser_view_,
+              self->contents_container_views_, self->IsInSplitView(),
+              MultiContentsView::kSplitViewContentRoundedCorners,
+              self->GetBackgroundRadii(), self->GetActiveContentsView(),
+              /*allow_invalidate_layout=*/true,
+              /*sync_observers=*/false);
+        },
+        base::Unretained(this));
+    for (auto& obs : state->wc_observers) {
+      obs = std::make_unique<ZanBackdropWebContentsObserver>(ready_cb);
+    }
+    ZanMcvStates()[this] = std::move(state);
+    ApplyZanFrameColorToBackground(background_view_, browser_view_);
+  }`;
+      if (r.includes(v2CtorSub)) {
+        r = replaceOnce(r, v2CtorSub, v3CtorSub, "multi_contents_view:upgrade_v2_to_v3_ctor");
+      } else if (!r.includes("ZanMcvStates()[this]")) {
+        r = replaceOnce(
+          r,
+          "  background_view_ =\n      AddChildView(std::make_unique<MultiContentsBackgroundView>(browser_view));",
+          v3CtorSub,
+          "multi_contents_view:v3_ctor_sub"
         );
       }
-      if (!r.includes("UnregisterZanMcvFrameColorSub(this);")) {
+
+      if (!r.includes("corner_masks->AttachToHost(this)")) {
+        r = replaceOnce(
+          r,
+          "  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));",
+          `  if constexpr (kZanUseAuraCornerMask) {
+    if (ZanMcvState* zan_state = GetZanMcvState(this)) {
+      zan_state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
+      zan_state->corner_masks->AttachToHost(this);
+    }
+  }
+  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));`,
+          "multi_contents_view:v3_attach_corner_masks"
+        );
+      }
+
+      if (r.includes("UnregisterZanMcvFrameColorSub(this);")) {
+        r = replaceOnce(
+          r,
+          "UnregisterZanMcvFrameColorSub(this);",
+          "DestroyZanMcvState(this);",
+          "multi_contents_view:upgrade_v2_to_v3_dtor"
+        );
+      } else if (!r.includes("DestroyZanMcvState(this);")) {
         r = replaceOnce(
           r,
           "MultiContentsView::~MultiContentsView() {",
           `MultiContentsView::~MultiContentsView() {
-  UnregisterZanMcvFrameColorSub(this);`,
-          "multi_contents_view:v2_dtor_erase"
+  DestroyZanMcvState(this);`,
+          "multi_contents_view:v3_dtor_erase"
         );
       }
-      if (!r.includes("ApplyZanFrameColorToBackground(background_view_, browser_view_);\n  UpdateContentsBorderAndOverlay();")) {
-        r = replaceOnce(
-          r,
-          `void MultiContentsView::OnThemeChanged() {
-  views::View::OnThemeChanged();
-  UpdateContentsBorderAndOverlay();`,
-          `void MultiContentsView::OnThemeChanged() {
+
+      const v2Theme = `void MultiContentsView::OnThemeChanged() {
   views::View::OnThemeChanged();
   ApplyZanFrameColorToBackground(background_view_, browser_view_);
-  UpdateContentsBorderAndOverlay();`,
-          "multi_contents_view:v2_on_theme_changed"
-        );
-      }
-      if (!r.includes("ApplyZanFrameColorToBackground(background_view_, browser_view_);\n  if (!target_content_bounds_) {")) {
+  UpdateContentsBorderAndOverlay();`;
+      const v3Theme = `void MultiContentsView::OnThemeChanged() {
+  views::View::OnThemeChanged();
+  // View::PropagateThemeChanged notifies children before parents, so
+  // ContentsWebView::OnThemeChanged has already run by this point.
+  SyncZanInsetFrameVisuals(this, background_view_, browser_view_,
+                           contents_container_views_, IsInSplitView(),
+                           MultiContentsView::kSplitViewContentRoundedCorners,
+                           GetBackgroundRadii(), GetActiveContentsView(),
+                           /*allow_invalidate_layout=*/true);
+  UpdateContentsBorderAndOverlay();`;
+      if (r.includes(v2Theme)) {
+        r = replaceOnce(r, v2Theme, v3Theme, "multi_contents_view:upgrade_v2_to_v3_theme");
+      } else if (!r.includes("View::PropagateThemeChanged notifies children before parents")) {
         r = replaceOnce(
           r,
-          "  if (!target_content_bounds_) {",
-          "  ApplyZanFrameColorToBackground(background_view_, browser_view_);\n  if (!target_content_bounds_) {",
-          "multi_contents_view:v2_before_apply_layout_color"
+          `void MultiContentsView::OnThemeChanged() {
+  views::View::OnThemeChanged();
+  UpdateContentsBorderAndOverlay();`,
+          v3Theme,
+          "multi_contents_view:v3_on_theme_changed"
         );
       }
+
+      const v1Radii = `  if (!IsInSplitView()) {
+    const bool zan_inset =
+        zan::IsShellEnabled() && browser_view_ &&
+        browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
+    GetActiveContentsContainerView()->SetRoundedCorners(
+        zan_inset ? gfx::RoundedCornersF(10.0f) : radii);
+    GetInactiveContentsContainerView()->SetRoundedCorners(
+        gfx::RoundedCornersF());
+  }`;
+      const v3Radii = `  if (!IsInSplitView()) {
+    GetActiveContentsContainerView()->SetRoundedCorners(
+        ComputeZanClipCorners(
+            browser_view_, background_view_, /*is_in_split=*/false,
+            /*is_active=*/true,
+            MultiContentsView::kSplitViewContentRoundedCorners, radii));
+    GetInactiveContentsContainerView()->SetRoundedCorners(
+        gfx::RoundedCornersF());
+  }`;
+      if (r.includes(v1Radii)) {
+        r = replaceOnce(r, v1Radii, v3Radii, "multi_contents_view:upgrade_v3_set_background_radii");
+      }
+
+      if (!r.includes("PopulateChildLayouts(")) {
+        r = replaceOnce(
+          r,
+          `  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
+                                     lens_overlay_view_->GetVisible(),
+                                     gfx::Rect(width, height));`,
+          `  if (ZanMcvState* zan_state = GetZanMcvState(this);
+      zan_state && zan_state->corner_masks &&
+      contents_container_views_.size() >= 2) {
+    const bool is_in_split = IsInSplitView();
+    const bool use_mask =
+        ShouldUseZanCornerMask(browser_view_, background_view_, is_in_split);
+    const ContentsContainerView* active_container =
+        GetActiveContentsContainerView();
+    const bool is_slot0 =
+        active_container == contents_container_views_[0].get();
+    const gfx::Rect& active_rect = is_slot0 ? start_rect : end_rect;
+    const bool active_visible =
+        active_container && active_container->GetVisible();
+    zan_state->corner_masks->PopulateChildLayouts(
+        gfx::Rect(width, height), use_mask, zan::kZanInsetCornerRadius,
+        active_visible, active_rect, &layouts.child_layouts);
+  }
+  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
+                                     lens_overlay_view_->GetVisible(),
+                                     gfx::Rect(width, height));`,
+          "multi_contents_view:v3_layout_corner_masks"
+        );
+      }
+
+      const v2BeforeLayout = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  if (zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType()) {
+    const bool is_in_split = IsInSplitView();
+    const bool zan_inset = !browser_view_->IsFullscreen();
+    constexpr gfx::RoundedCornersF kZanInsetCorners{10.0f};
+    for (auto& contents_container_view : contents_container_views_) {
+      const bool is_active =
+          contents_container_view->contents_view() == GetActiveContentsView();
+      contents_container_view->SetRoundedCorners(
+          is_in_split
+              ? (zan_inset ? kZanInsetCorners : kSplitViewContentRoundedCorners)
+              : (is_active ? (zan_inset ? kZanInsetCorners : GetBackgroundRadii())
+                           : gfx::RoundedCornersF()));
+    }
+  }
+  ApplyZanFrameColorToBackground(background_view_, browser_view_);
+  if (!target_content_bounds_) {`;
+      const v1BeforeLayout = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  if (zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType()) {
+    const bool is_in_split = IsInSplitView();
+    const bool zan_inset = !browser_view_->IsFullscreen();
+    constexpr gfx::RoundedCornersF kZanInsetCorners{10.0f};
+    for (auto& contents_container_view : contents_container_views_) {
+      const bool is_active =
+          contents_container_view->contents_view() == GetActiveContentsView();
+      contents_container_view->SetRoundedCorners(
+          is_in_split
+              ? (zan_inset ? kZanInsetCorners : kSplitViewContentRoundedCorners)
+              : (is_active ? (zan_inset ? kZanInsetCorners : GetBackgroundRadii())
+                           : gfx::RoundedCornersF()));
+    }
+  }
+  if (!target_content_bounds_) {`;
+      const v3BeforeLayout = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  const bool is_in_split = IsInSplitView();
+  SyncZanInsetFrameVisuals(this, background_view_, browser_view_,
+                           contents_container_views_, is_in_split,
+                           MultiContentsView::kSplitViewContentRoundedCorners,
+                           GetBackgroundRadii(), GetActiveContentsView(),
+                           /*allow_invalidate_layout=*/false);
+  if (zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType()) {
+    for (auto& contents_container_view : contents_container_views_) {
+      const bool is_active =
+          contents_container_view->contents_view() == GetActiveContentsView();
+      contents_container_view->SetRoundedCorners(ComputeZanClipCorners(
+          browser_view_, background_view_, is_in_split, is_active,
+          MultiContentsView::kSplitViewContentRoundedCorners,
+          GetBackgroundRadii()));
+    }
+  }
+  if (ZanMcvState* zan_state = GetZanMcvState(this);
+      zan_state && zan_state->corner_masks) {
+    const bool use_mask =
+        ShouldUseZanCornerMask(browser_view_, background_view_, is_in_split);
+    const SkColor frame_color =
+        PeekZanSolidFrameColor(background_view_, browser_view_)
+            .value_or(SK_ColorTRANSPARENT);
+    zan_state->corner_masks->SyncFromAppliedLayout(
+        layout, GetActiveContentsContainerView(), use_mask,
+        zan::kZanInsetCornerRadius, frame_color);
+  }
+  if (!target_content_bounds_) {`;
+      if (r.includes(v2BeforeLayout)) {
+        r = replaceOnce(r, v2BeforeLayout, v3BeforeLayout, "multi_contents_view:upgrade_v2_to_v3_before_layout");
+      } else if (r.includes(v1BeforeLayout)) {
+        r = replaceOnce(r, v1BeforeLayout, v3BeforeLayout, "multi_contents_view:upgrade_v1_to_v3_before_layout");
+      }
+
+      const v1UpdateBorder = `void MultiContentsView::UpdateContentsBorderAndOverlay() {
+  const bool is_in_split = IsInSplitView();
+  const bool zan_inset =
+      zan::IsShellEnabled() && browser_view_ &&
+      browser_view_->GetIsNormalType() && !browser_view_->IsFullscreen();
+  constexpr gfx::RoundedCornersF kZanInsetCorners{10.0f};
+  for (auto& contents_container_view : contents_container_views_) {
+    const bool is_active =
+        contents_container_view->contents_view() == GetActiveContentsView();
+    contents_container_view->SetRoundedCorners(
+        is_in_split
+            ? (zan_inset ? kZanInsetCorners : kSplitViewContentRoundedCorners)
+            : (is_active ? (zan_inset ? kZanInsetCorners : GetBackgroundRadii())
+                         : gfx::RoundedCornersF()));
+    contents_container_view->UpdateBorderAndOverlay(
+        is_in_split, is_active, is_active && active_contents_view_highlighted_);
+  }
+}`;
+      const v3UpdateBorder = `void MultiContentsView::UpdateContentsBorderAndOverlay() {
+  const bool is_in_split = IsInSplitView();
+  for (auto& contents_container_view : contents_container_views_) {
+    const bool is_active =
+        contents_container_view->contents_view() == GetActiveContentsView();
+    contents_container_view->SetRoundedCorners(ComputeZanClipCorners(
+        browser_view_, background_view_, is_in_split, is_active,
+        MultiContentsView::kSplitViewContentRoundedCorners,
+        GetBackgroundRadii()));
+    contents_container_view->UpdateBorderAndOverlay(
+        is_in_split, is_active, is_active && active_contents_view_highlighted_);
+  }
+  SyncZanInsetFrameVisuals(this, background_view_, browser_view_,
+                           contents_container_views_, is_in_split,
+                           MultiContentsView::kSplitViewContentRoundedCorners,
+                           GetBackgroundRadii(), GetActiveContentsView(),
+                           /*allow_invalidate_layout=*/true);
+}`;
+      if (r.includes(v1UpdateBorder)) {
+        r = replaceOnce(r, v1UpdateBorder, v3UpdateBorder, "multi_contents_view:upgrade_v3_update_corners");
+      }
+
       return r;
     };
 
-    if (src.includes("ZAN_ARC_INSET_FRAME_V1")) {
-      return applyV1ToV2(src);
+    if (src.includes("ZAN_ARC_INSET_FRAME_V2") || src.includes("ZAN_ARC_INSET_FRAME_V1")) {
+      return applyToV3(src);
     }
 
     let out = replaceOnce(
@@ -2808,7 +3286,7 @@ MultiContentsView::MultiContentsView(`,
 }`,
       "multi_contents_view:update_corners"
     );
-    return applyV1ToV2(out);
+    return applyToV3(out);
   }
 );
 
