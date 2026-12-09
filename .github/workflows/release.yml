@@ -327,6 +327,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          . .github/scripts/ensure-win-unzip.sh
           bash ui/scripts/fetch-deps.sh
           (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
 
@@ -372,7 +373,7 @@ jobs:
             curl -sSfL --retry 3 -o "$RUNNER_TEMP/nsis.zip" \
               "https://sourceforge.net/projects/nsis/files/NSIS%203/$NSIS_VER/nsis-$NSIS_VER.zip/download"
             echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum -c -
-            unzip -q "$RUNNER_TEMP/nsis.zip" -d "$TOOLS"
+            python -m zipfile -e "$(cygpath -w "$RUNNER_TEMP/nsis.zip")" "$(cygpath -w "$TOOLS")"
           fi
           cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
 
