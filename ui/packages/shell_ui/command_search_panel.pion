@@ -204,6 +204,22 @@ fn command_bar_shortcut_keys(s : String) -> Array[String] {
 
 ///| The bare host of a display URL (`github.com/rust-lang/rust/pulls` -> `github.com`): rows name the site,
 ///| the path only crowds out the title.
+fn cmd_icon_src_for_tab(it : proto::TabSearchItem) -> String {
+  let dh = it.display_host
+  let dn = dh.length()
+  if dn > 0 && (it.url == "" || it.url.starts_with("https://") || it.url.starts_with("http://")) {
+    let double_www = dn > 4 &&
+      (dh.code_unit_at(0).to_int() == 0x77 || dh.code_unit_at(0).to_int() == 0x57) &&
+      (dh.code_unit_at(1).to_int() == 0x77 || dh.code_unit_at(1).to_int() == 0x57) &&
+      (dh.code_unit_at(2).to_int() == 0x77 || dh.code_unit_at(2).to_int() == 0x57) &&
+      dh.code_unit_at(3).to_int() == 0x2E
+    if !double_www {
+      return dh
+    }
+  }
+  if it.url != "" { it.url } else { dh }
+}
+
 fn cmd_host(display : String) -> String {
   let n = display.length()
   if n == 0 {
@@ -1088,6 +1104,29 @@ pub fn build_tab_search_overlay(
       card.show(fn() { open_len.get() > 0 }, fn(osec : view::View) -> Unit {
         let _ = osec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(osec, fn() { "Open tabs" })
+        let open_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
+        let mut osi = 0
+        while osi < proto::TAB_SEARCH_MAX_OPEN {
+          open_syncs.push(None)
+          osi += 1
+        }
+        osec.reacts(
+          fn() -> Array[proto::TabSearchItem] { (props.results)().open_items },
+          fn(items : Array[proto::TabSearchItem]) -> Unit {
+            signals::batch(fn() -> Unit {
+              let n = items.length()
+              let mut k = 0
+              while k < proto::TAB_SEARCH_MAX_OPEN {
+                match open_syncs[k] {
+                  Some(sync_fn) => sync_fn(if k < n { Some(items[k]) } else { None })
+                  None => ()
+                }
+                k += 1
+              }
+            })
+          },
+          at_start=false,
+        )
         let mut slot = 0
         while slot < proto::TAB_SEARCH_MAX_OPEN {
           let idx = slot
@@ -1108,52 +1147,42 @@ pub fn build_tab_search_overlay(
             })
             let sig_space_name = signals::signal("")
             let sig_space_acc = signals::signal(0L)
-            let sync_open = fn(opt : Option[proto::TabSearchItem]) -> Unit {
+            let apply_open = fn(opt : Option[proto::TabSearchItem]) -> Unit {
               match opt {
                 Some(it) => {
                   let host = cmd_host(it.display_host)
-                  let icon_src = if it.url != "" { it.url } else { it.display_host }
+                  let icon_src = cmd_icon_src_for_tab(it)
                   let st = cmd_state_icon_label(opt)
-                  signals::batch(fn() -> Unit {
-                    sig_title.set(it.title)
-                    sig_host.set(host)
-                    sig_has_host.set(host != "")
-                    sig_icon_src.set(icon_src)
-                    sig_active.set(it.is_active)
-                    sig_state.set(st)
-                    sig_space_name.set(it.space_name)
-                    sig_space_acc.set(it.space_accent_rgba)
-                  })
+                  sig_title.set(it.title)
+                  sig_host.set(host)
+                  sig_has_host.set(host != "")
+                  sig_icon_src.set(icon_src)
+                  sig_active.set(it.is_active)
+                  sig_state.set(st)
+                  sig_space_name.set(it.space_name)
+                  sig_space_acc.set(it.space_accent_rgba)
                 }
                 None => {
-                  signals::batch(fn() -> Unit {
-                    sig_title.set("")
-                    sig_host.set("")
-                    sig_has_host.set(false)
-                    sig_icon_src.set("")
-                    sig_active.set(false)
-                    sig_state.set(("", ""))
-                    sig_space_name.set("")
-                    sig_space_acc.set(0L)
-                  })
+                  sig_title.set("")
+                  sig_host.set("")
+                  sig_has_host.set(false)
+                  sig_icon_src.set("")
+                  sig_active.set(false)
+                  sig_state.set(("", ""))
+                  sig_space_name.set("")
+                  sig_space_acc.set(0L)
                 }
               }
             }
-            sync_open(init_item)
-            row_slot.reacts(
-              fn() -> Option[proto::TabSearchItem] {
-                let items = (props.results)().open_items
-                if idx < items.length() { Some(items[idx]) } else { None }
-              },
-              fn(v : Option[proto::TabSearchItem]) -> Unit {
-                if cur_item.v == v {
-                  return
-                }
-                cur_item.v = v
-                sync_open(v)
-              },
-              at_start=false,
-            )
+            signals::batch(fn() -> Unit { apply_open(init_item) })
+            open_syncs[idx] = Some(fn(v : Option[proto::TabSearchItem]) -> Unit {
+              if cur_item.v == v {
+                return
+              }
+              cur_item.v = v
+              apply_open(v)
+            })
+            let _ = row_slot.owns(fn() { open_syncs[idx] = None })
             let hover_t = shell_fade(row_slot, fn() { row_slot.pointed_in() })
             let _ = row_slot
             .row(view::Live::Is(true))
@@ -1292,6 +1321,29 @@ pub fn build_tab_search_overlay(
       card.show(fn() { closed_len.get() > 0 }, fn(csec : view::View) -> Unit {
         let _ = csec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(csec, fn() { "Recently closed" })
+        let closed_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
+        let mut csi = 0
+        while csi < proto::TAB_SEARCH_MAX_CLOSED {
+          closed_syncs.push(None)
+          csi += 1
+        }
+        csec.reacts(
+          fn() -> Array[proto::TabSearchItem] { (props.results)().closed_items },
+          fn(items : Array[proto::TabSearchItem]) -> Unit {
+            signals::batch(fn() -> Unit {
+              let n = items.length()
+              let mut k = 0
+              while k < proto::TAB_SEARCH_MAX_CLOSED {
+                match closed_syncs[k] {
+                  Some(sync_fn) => sync_fn(if k < n { Some(items[k]) } else { None })
+                  None => ()
+                }
+                k += 1
+              }
+            })
+          },
+          at_start=false,
+        )
         let mut cslot = 0
         while cslot < proto::TAB_SEARCH_MAX_CLOSED {
           let cidx = cslot
@@ -1309,47 +1361,37 @@ pub fn build_tab_search_overlay(
             let sig_icon_src = signals::signal("")
             let sig_space_name = signals::signal("")
             let sig_space_acc = signals::signal(0L)
-            let sync_closed = fn(opt : Option[proto::TabSearchItem]) -> Unit {
+            let apply_closed = fn(opt : Option[proto::TabSearchItem]) -> Unit {
               match opt {
                 Some(it) => {
                   let host = cmd_host(it.display_host)
-                  let icon_src = if it.url != "" { it.url } else { it.display_host }
-                  signals::batch(fn() -> Unit {
-                    sig_title.set(it.title)
-                    sig_host.set(host)
-                    sig_has_host.set(host != "")
-                    sig_icon_src.set(icon_src)
-                    sig_space_name.set(it.space_name)
-                    sig_space_acc.set(it.space_accent_rgba)
-                  })
+                  let icon_src = cmd_icon_src_for_tab(it)
+                  sig_title.set(it.title)
+                  sig_host.set(host)
+                  sig_has_host.set(host != "")
+                  sig_icon_src.set(icon_src)
+                  sig_space_name.set(it.space_name)
+                  sig_space_acc.set(it.space_accent_rgba)
                 }
                 None => {
-                  signals::batch(fn() -> Unit {
-                    sig_title.set("")
-                    sig_host.set("")
-                    sig_has_host.set(false)
-                    sig_icon_src.set("")
-                    sig_space_name.set("")
-                    sig_space_acc.set(0L)
-                  })
+                  sig_title.set("")
+                  sig_host.set("")
+                  sig_has_host.set(false)
+                  sig_icon_src.set("")
+                  sig_space_name.set("")
+                  sig_space_acc.set(0L)
                 }
               }
             }
-            sync_closed(init_item)
-            crow_wrap.reacts(
-              fn() -> Option[proto::TabSearchItem] {
-                let items = (props.results)().closed_items
-                if cidx < items.length() { Some(items[cidx]) } else { None }
-              },
-              fn(v : Option[proto::TabSearchItem]) -> Unit {
-                if cur_item.v == v {
-                  return
-                }
-                cur_item.v = v
-                sync_closed(v)
-              },
-              at_start=false,
-            )
+            signals::batch(fn() -> Unit { apply_closed(init_item) })
+            closed_syncs[cidx] = Some(fn(v : Option[proto::TabSearchItem]) -> Unit {
+              if cur_item.v == v {
+                return
+              }
+              cur_item.v = v
+              apply_closed(v)
+            })
+            let _ = crow_wrap.owns(fn() { closed_syncs[cidx] = None })
             let _ = headless::button(
               crow_wrap,
               fn() {

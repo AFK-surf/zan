@@ -378,15 +378,15 @@ pub fn shell_favicon_tile(
   let icon_state_same = fn(a : (Option[String], Bool, String), b : (Option[String], Bool, String)) -> Bool {
     a.0 == b.0 && a.1 == b.1 && a.2 == b.2
   }
-  let init_st = signals::untracked(compute_icon_state)
-  let icon_state : signals::Signal[(Option[String], Bool, String)] = signals::signal_by(
-    init_st,
+  let icon_state_c = signals::computed_by(
+    fn(_prev) -> (Option[String], Bool, String) { compute_icon_state() },
     same=icon_state_same,
   )
-  let icon = fn() -> Option[String] { icon_state.get().0 }
-  let has_icon = fn() -> Bool { icon_state.get().0.is_some() }
-  let icon_known = fn() -> Bool { icon_state.get().1 }
-  let display_host = fn() -> String { icon_state.get().2 }
+  let has_icon_c = signals::computed(fn(_prev) -> Bool { icon_state_c.get().0.is_some() })
+  let icon = fn() -> Option[String] { icon_state_c.get().0 }
+  let has_icon = fn() -> Bool { has_icon_c.get() }
+  let icon_known = fn() -> Bool { icon_state_c.get().1 }
+  let display_host = fn() -> String { icon_state_c.get().2 }
   let letter = match letter_by {
     Some(f) => f
     None => fn() { shell_site_monogram(display_host()) }
@@ -407,38 +407,43 @@ pub fn shell_favicon_tile(
     // A row naming a web site with no live tab (`awaits_cached`: the palette, history) waits the same way only while
     // the host's icons of the sites it knows are coming in (FAV_BATCH_MS after the first tile with a host on), so a
     // cached icon arrives with no letter flashing first; after that it draws at once (no icon is on its way).
-    if fav_host_answers.v && fav_batch_from.v < 0.0 {
-      fav_batch_from.v = tile.cause_at()
-    }
-    let batch_left = if awaits_cached && fav_host_answers.v { fav_batch_from.v + FAV_BATCH_MS - tile.cause_at() } else { 0.0 }
-    let awaits = if batch_left > 0.0 {
-      fn() -> Bool { shell_site_host_is_web(display_host()) }
-    } else {
-      awaits_icon
-    }
-    let wait_ms = if batch_left > 0.0 { batch_left } else { FAV_AWAIT_MS }
-    let waited = signals::signal(false)
-    let wait_off : signals::Ref[() -> Unit] = ui::ref_new(fn() { })
-    let wait = fn() -> Unit {
-      (wait_off.v)()
-      waited.set(false)
-      wait_off.v = tile.at_moment(tile.cause_at() + wait_ms, later=true, fn() { waited.set(true) })
-    }
-    let last_host : signals::Ref[String] = ui::ref_new(init_st.2)
-    tile.reacts(compute_icon_state, fn(st : (Option[String], Bool, String)) -> Unit {
-      icon_state.set(st)
-      if st.2 != last_host.v {
-        last_host.v = st.2
-        if fav_host_answers.v {
-          wait()
-        }
+    let host_answers = fav_host_answers.v
+    let pending = if host_answers {
+      if fav_batch_from.v < 0.0 {
+        fav_batch_from.v = tile.cause_at()
       }
-    }, at_start=false)
-    if fav_host_answers.v && signals::untracked(awaits) && !init_st.1 {
-      wait()
-    }
-    let pending = fn() -> Bool {
-      fav_host_answers.v && awaits() && !has_icon() && !waited.get() && !icon_known()
+      let batch_left = if awaits_cached { fav_batch_from.v + FAV_BATCH_MS - tile.cause_at() } else { 0.0 }
+      let awaits = if batch_left > 0.0 {
+        fn() -> Bool { shell_site_host_is_web(display_host()) }
+      } else {
+        awaits_icon
+      }
+      let wait_ms = if batch_left > 0.0 { batch_left } else { FAV_AWAIT_MS }
+      let waited = signals::signal(false)
+      let wait_off : signals::Ref[() -> Unit] = ui::ref_new(fn() { })
+      let wait = fn() -> Unit {
+        (wait_off.v)()
+        waited.set(false)
+        wait_off.v = tile.at_moment(tile.cause_at() + wait_ms, later=true, fn() { waited.set(true) })
+      }
+      let init_st = signals::untracked(fn() { icon_state_c.get() })
+      let last_host : signals::Ref[String] = ui::ref_new(init_st.2)
+      tile.reacts(fn() { icon_state_c.get().2 }, fn(h : String) -> Unit {
+        if h != last_host.v {
+          last_host.v = h
+          if fav_host_answers.v {
+            wait()
+          }
+        }
+      }, at_start=false)
+      if signals::untracked(awaits) && !init_st.1 {
+        wait()
+      }
+      fn() -> Bool {
+        fav_host_answers.v && awaits() && !has_icon() && !waited.get() && !icon_known()
+      }
+    } else {
+      fn() -> Bool { false }
     }
     let _ = tile
     .width(view::Live::Is(Some(size)))

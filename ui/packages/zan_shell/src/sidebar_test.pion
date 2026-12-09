@@ -4298,3 +4298,131 @@ test "Cycle 5: incremental snapshot fast path, active-favorite isolation, O(draf
   debug_assert(tov.find("Fresh BG Tab") is Some(_), "reopening Tab Search after closed background snapshots shows fresh tab")
   tov.dispose()
 }
+
+test "Cycle 6: pull-computed shell_favicon_tile has_icon_c, consolidated Tab Search slot dispatcher, favicon_host_key fast path, and internal-URL parity" {
+  // 1. Exhaustive proto::favicon_host_key clean-host fast-path & edge parity.
+  debug_assert(proto::favicon_host_key("github.com") == "github.com", "clean bare host")
+  debug_assert(proto::favicon_host_key("docs.example.com") == "docs.example.com", "clean subdomain host")
+  debug_assert(proto::favicon_host_key("localhost") == "localhost", "clean localhost")
+  debug_assert(proto::favicon_host_key("a-1.sub.example.org") == "a-1.sub.example.org", "clean hyphenated host")
+  debug_assert(proto::favicon_host_key("www.example.com") == "example.com", "single www stripped")
+  debug_assert(proto::favicon_host_key("https://www.www.example.com/p") == "www.example.com", "double www strips only one")
+  debug_assert(proto::favicon_host_key("www.") == "www", "trailing dot on www. falls through cleanly")
+  debug_assert(proto::favicon_host_key("example.com.") == "example.com", "trailing dot stripped")
+  debug_assert(proto::favicon_host_key("Example.COM:8080") == "example.com", "uppercase + port normalized")
+  debug_assert(proto::favicon_host_key("  github.com  ") == "github.com", "whitespace trimmed")
+  debug_assert(proto::favicon_host_key("chrome://settings/") == "", "chrome:// rejected")
+  debug_assert(proto::favicon_host_key("about:blank") == "", "about: rejected")
+  debug_assert(proto::favicon_host_key("") == "", "empty rejected")
+
+  // 2. Live Tab Search with 100 open + 6 archived tabs, internal chrome:// tab, and dynamic icon arrival.
+  shell_ui::shell_site_icons_clear()
+  let make_png = fn(raw : Array[Int]) -> Bytes {
+    let b = Bytes::new(raw.length())
+    let mut i = 0
+    while i < raw.length() {
+      b[i] = raw[i].to_byte()
+      i += 1
+    }
+    b
+  }
+  let png_red = make_png([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 35, 39, 7, 0, 2, 242, 1, 25, 115, 68, 11, 203, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+  let h_red = proto::favicon_hash(png_red)
+  // Put an icon under bare host "settings" to ensure chrome://settings/ NEVER collides with it.
+  shell_ui::shell_site_icon_put_scoped("p:Default", "settings", h_red, png_red)
+
+  let calls : Array[String] = []
+  let store = SidebarStore::new(606, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let sb = StringBuilder::new()
+  sb.write_string("{\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1001,")
+  sb.write_string("\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\"},")
+  sb.write_string("\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],")
+  sb.write_string("\"archivedTotalCount\":6,\"archivedTabs\":[")
+  let mut ai = 1
+  while ai <= 6 {
+    if ai > 1 { sb.write_string(",") }
+    sb.write_string("{\"id\":\"ar-\{ai}\",\"title\":\"Archive Note \{ai}\",\"url\":\"https://archive.example.com/\{ai}\"}")
+    ai += 1
+  }
+  sb.write_string("],\"tabs\":[")
+  sb.write_string("{\"id\":1000,\"title\":\"Chrome Settings\",\"url\":\"chrome://settings/\",\"spaceId\":\"sp-1\"}")
+  let mut ti = 1
+  while ti <= 24 {
+    let tid = 1000 + ti
+    let is_pull = ti % 2 == 1
+    let title = if is_pull { "Pull Request #\{tid}" } else { "Docs Guide #\{tid}" }
+    let url = if is_pull { "https://github.com/org/repo/pull/\{tid}" } else { "https://docs.example.com/guide/\{tid}" }
+    sb.write_string(",{\"id\":\{tid},\"title\":\"\{title}\",\"url\":\"\{url}\",\"spaceId\":\"sp-1\"}")
+    ti += 1
+  }
+  sb.write_string("]}")
+  store.apply_snapshot(parse_snapshot_json(sb.to_string()))
+
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+    w=1280.0,
+    h=900.0,
+    theme=lg::ui_theme,
+    corners_held=false,
+    fanout_limit=64,
+  )
+  t.run_for(250.0)
+  debug_assert(t.contrast_faults().length() == 0, "c6 initial light contrast == 0")
+  debug_assert(t.scroll_faults().length() == 0, "c6 scroll faults == 0")
+  lg::assert_no_nested_glass(t, label="c6_tab_search_light")
+
+  // Internal chrome://settings/ row must NOT render the cached "settings" PNG.
+  store.tab_search_field.set("Chrome Settings")
+  t.draw()
+  debug_assert(t.find("Chrome Settings") is Some(_), "chrome://settings/ row visible")
+  debug_assert(!t.drawlist().contains("fvicon:" + h_red), "chrome://settings/ must never render bare 'settings' favicon PNG")
+
+  // Rapid filter sweeps across 8 open -> 8 open -> 0 open/4 closed -> 0/0 empty -> 1 open -> 8 open
+  // exercising osec.reacts & csec.reacts consolidated slot dispatcher + owns teardown + remount.
+  store.tab_search_field.set("pull")
+  t.draw()
+  debug_assert(t.find("Pull Request #1001") is Some(_) && t.find("Pull Request #1015") is Some(_), "pull query renders 8 open slots")
+  debug_assert(!t.drawlist().contains("fvicon:" + h_red), "github.com has no PNG before arrival")
+
+  // Late icon arrival flips has_icon_c false -> true live!
+  shell_ui::shell_site_icon_put_scoped("p:Default", "github.com", h_red, png_red)
+  t.draw()
+  debug_assert(t.drawlist().contains("fvicon:" + h_red), "late icon arrival flips has_icon_c false->true and draws PNG")
+
+  // Switching to docs (no icon) flips has_icon_c true -> false cleanly.
+  store.tab_search_field.set("docs")
+  t.draw()
+  debug_assert(t.find("Docs Guide #1002") is Some(_), "docs query updates consolidated open slots")
+  debug_assert(!t.drawlist().contains("fvicon:" + h_red), "docs query flips has_icon_c true->false (no stale GitHub PNG)")
+
+  // Closed-only filter exercises csec.reacts consolidated closed dispatcher and unmounts osec.
+  store.tab_search_field.set("Archive Note")
+  t.draw()
+  debug_assert(t.find("Archive Note 1") is Some(_) && t.find("Archive Note 4") is Some(_), "archive query renders 4 closed slots")
+
+  // Empty state (unmounts both osec & csec cleanly).
+  store.tab_search_field.set("zzzz-no-match")
+  t.draw()
+  debug_assert(t.find("No tabs match your search") is Some(_), "empty state renders after unmounting all slots")
+
+  // Narrow 1-match then expand back to 8-match (remounts slots 1..7) and activate slot 2.
+  store.tab_search_field.set("Pull Request #1001")
+  t.draw()
+  debug_assert(t.find("Pull Request #1001") is Some(_) && t.find("Pull Request #1003") is None, "single match unmounts slots 1..7")
+  store.tab_search_field.set("pull")
+  t.draw()
+  debug_assert(t.find("Pull Request #1005") is Some(_), "re-expanding to 8 matches remounts slots 1..7 cleanly")
+  debug_assert(t.drawlist().contains("fvicon:" + h_red), "remounted pull slots draw cached GitHub PNG")
+  calls.clear()
+  t.act(view::Role::Button, view::Action::Activate, label="Switch to Pull Request #1005")
+  t.draw()
+  debug_assert(calls.contains("activateTab:{\"id\":1005}"), "consolidated slot action activates fresh tab 1005 (no stale closure)")
+
+  // Reopen in Dark mode and verify contrast_faults == 0.
+  store.dark_mode.set(true)
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+  t.run_for(250.0)
+  debug_assert(t.contrast_faults().length() == 0, "c6 dark contrast == 0")
+  t.dispose()
+  shell_ui::shell_site_icons_clear()
+}
