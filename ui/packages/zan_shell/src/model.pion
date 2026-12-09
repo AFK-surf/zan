@@ -247,323 +247,952 @@ fn json_bool(m : collections::OrderedMap[String, codec::Json], key : String, fal
   }
 }
 
-/// Fast-path decoder for `{"overlayOnly":true,"overlay":{...}}` delta payloads
-/// sent when opening/closing a warm overlay surface without re-sending all tabs.
-pub fn parse_overlay_only_json(raw : String) -> Option[OverlayState] {
-  if !raw.contains("\"overlayOnly\"") {
-    return None
-  }
-  match codec::parse_json(raw) {
-    Ok(codec::Json::Object(root)) => {
-      if !json_bool(root, "overlayOnly", false) {
-        return None
-      }
-      match root.get("overlay") {
-        Some(codec::Json::Object(om)) =>
-          Some(OverlayState::{
-            open: json_bool(om, "open", false),
-            seq: json_int(om, "seq", 0),
-            intent: json_str(om, "intent", "command"),
-            ov_scope: json_str(om, "scope", "all"),
-            initial_query: json_str(om, "initialQuery", ""),
-          })
-        _ => Some(OverlayState::closed())
-      }
-    }
-    _ => None
+struct SnapJson {
+  raw : String
+  len : Int
+  mut pos : Int
+  mut failed : Bool
+  mut key_start : Int
+  mut key_end : Int
+  mut key_escaped : Bool
+  mut key_str : String
+  mut num_start : Int
+  mut num_end : Int
+  mut num_iv : Int64
+  mut num_is_int : Bool
+  mut got_val : Bool
+}
+
+fn SnapJson::new(raw : String) -> SnapJson {
+  SnapJson::{
+    raw, len: raw.length(), pos: 0, failed: false,
+    key_start: 0, key_end: 0, key_escaped: false, key_str: "",
+    num_start: 0, num_end: 0, num_iv: 0L, num_is_int: false, got_val: false,
   }
 }
 
-/// Parses a Chromium `ZanInvarSidebar::BuildSnapshot()` JSON payload.
-pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
-  match codec::parse_json(raw) {
-    Ok(codec::Json::Object(root)) => {
-      let spaces : Array[SpaceItem] = []
-      match root.get("spaces") {
-        Some(codec::Json::Array(items)) => {
-          for item in items {
-            match item {
-              codec::Json::Object(sm) => {
-                let sid = json_str(sm, "id", "")
-                let sname = json_str(sm, "name", "")
-                let raw_pid = json_str(sm, "profileId", "")
-                let pid = if raw_pid != "" { raw_pid } else { "Default" }
-                if sid != "" || sname != "" {
-                  spaces.push(SpaceItem::{
-                    id: sid,
-                    name: if sname != "" { sname } else { sid },
-                    profile_id: pid,
-                  })
-                }
-              }
-              _ => ()
-            }
+fn sj_skip_ws(j : SnapJson) -> Unit {
+  let s = j.raw
+  let n = j.len
+  let mut p = j.pos
+  while p < n {
+    let c = s.code_unit_at(p)
+    if c == 32 || c == 9 || c == 10 || c == 13 { p = p + 1 } else { break }
+  }
+  j.pos = p
+}
+
+fn sj_eat(j : SnapJson, ch : Int) -> Bool {
+  if j.pos < j.len && j.raw.code_unit_at(j.pos) == ch {
+    j.pos = j.pos + 1
+    true
+  } else {
+    false
+  }
+}
+
+fn sj_hex(c : Int) -> Int {
+  if c >= 48 && c <= 57 { c - 48 }
+  else if c >= 97 && c <= 102 { c - 87 }
+  else if c >= 65 && c <= 70 { c - 55 }
+  else { -1 }
+}
+
+fn sj_hex4(j : SnapJson) -> Int {
+  if j.pos + 4 > j.len { j.failed = true; return -1 }
+  let mut v = 0
+  let mut k = 0
+  while k < 4 {
+    let d = sj_hex(j.raw.code_unit_at(j.pos + k))
+    if d < 0 { j.failed = true; return -1 }
+    v = (v << 4) | d
+    k = k + 1
+  }
+  j.pos = j.pos + 4
+  v
+}
+
+fn sj_decode_escaped(j : SnapJson, start : Int, first_esc : Int) -> String {
+  let s = j.raw
+  let n = j.len
+  let sb = StringBuilder()
+  if first_esc > start { sb.write_substring(s, start, first_esc) }
+  j.pos = first_esc
+  let mut run = first_esc
+  while j.pos < n {
+    let c = s.code_unit_at(j.pos)
+    if c == 34 {
+      if j.pos > run { sb.write_substring(s, run, j.pos) }
+      j.pos = j.pos + 1
+      return sb.to_string()
+    }
+    if c < 32 { j.failed = true; return "" }
+    if c == 92 {
+      if j.pos > run { sb.write_substring(s, run, j.pos) }
+      j.pos = j.pos + 1
+      if j.pos >= n { j.failed = true; return "" }
+      let esc = s.code_unit_at(j.pos)
+      j.pos = j.pos + 1
+      if esc == 34 { sb.write_char('"') }
+      else if esc == 92 { sb.write_char('\\') }
+      else if esc == 47 { sb.write_char('/') }
+      else if esc == 98 { sb.write_byte(8.to_byte()) }
+      else if esc == 102 { sb.write_byte(12.to_byte()) }
+      else if esc == 110 { sb.write_char('\n') }
+      else if esc == 114 { sb.write_char('\r') }
+      else if esc == 116 { sb.write_char('\t') }
+      else if esc == 117 {
+        let u = sj_hex4(j)
+        if u < 0 { return "" }
+        if u >= 0xD800 && u <= 0xDBFF {
+          if j.pos + 2 > n || s.code_unit_at(j.pos) != 92 || s.code_unit_at(j.pos + 1) != 117 {
+            j.failed = true; return ""
           }
+          j.pos = j.pos + 2
+          let lo = sj_hex4(j)
+          if lo < 0 || lo < 0xDC00 || lo > 0xDFFF { j.failed = true; return "" }
+          sb.write_char((0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)).unsafe_to_char())
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+          j.failed = true; return ""
+        } else {
+          sb.write_char(u.unsafe_to_char())
         }
-        _ => ()
+      } else {
+        j.failed = true; return ""
       }
-      let favorites : Array[FavoriteItem] = []
-      match root.get("favorites") {
-        Some(codec::Json::Array(items)) => {
-          for item in items {
-            match item {
-              codec::Json::Object(fm) => {
-                let fid = json_str(fm, "id", "")
-                let ftitle = json_str(fm, "title", "")
-                let furl = json_str(fm, "url", "")
-                if furl != "" {
-                  favorites.push(FavoriteItem::{
-                    id: if fid != "" { fid } else { furl },
-                    title: if ftitle != "" { ftitle } else { furl },
-                    url: furl,
-                  })
-                }
-              }
-              _ => ()
-            }
+      run = j.pos
+    } else {
+      j.pos = j.pos + 1
+    }
+  }
+  j.failed = true
+  ""
+}
+
+fn sj_parse_str_raw(j : SnapJson) -> String {
+  let s = j.raw
+  let n = j.len
+  if j.pos >= n || s.code_unit_at(j.pos) != 34 { j.failed = true; return "" }
+  let start = j.pos + 1
+  let mut p = start
+  while p < n {
+    let c = s.code_unit_at(p)
+    if c == 34 {
+      j.pos = p + 1
+      return if p == start { "" } else { s.slice(start, p) }
+    }
+    if c == 92 { return sj_decode_escaped(j, start, p) }
+    if c < 32 { j.failed = true; return "" }
+    p = p + 1
+  }
+  j.failed = true
+  ""
+}
+
+fn sj_read_key(j : SnapJson) -> Bool {
+  let s = j.raw
+  let n = j.len
+  if j.pos >= n || s.code_unit_at(j.pos) != 34 { j.failed = true; return false }
+  let start = j.pos + 1
+  let mut p = start
+  while p < n {
+    let c = s.code_unit_at(p)
+    if c == 34 {
+      j.key_start = start
+      j.key_end = p
+      j.key_escaped = false
+      j.pos = p + 1
+      return true
+    }
+    if c == 92 {
+      j.key_str = sj_decode_escaped(j, start, p)
+      j.key_escaped = true
+      return !j.failed
+    }
+    if c < 32 { j.failed = true; return false }
+    p = p + 1
+  }
+  j.failed = true
+  false
+}
+
+fn sj_key_eq(j : SnapJson, target : String) -> Bool {
+  if j.key_escaped { return j.key_str == target }
+  let tlen = target.length()
+  if j.key_end - j.key_start != tlen { return false }
+  let s = j.raw
+  let base = j.key_start
+  let mut i = 0
+  while i < tlen {
+    if s.code_unit_at(base + i) != target.code_unit_at(i) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn sj_next_key(j : SnapJson, first : Bool) -> Bool {
+  sj_skip_ws(j)
+  if j.failed || j.pos >= j.len { j.failed = true; return false }
+  let c = j.raw.code_unit_at(j.pos)
+  if c == 125 { j.pos = j.pos + 1; return false }
+  if !first {
+    if c != 44 { j.failed = true; return false }
+    j.pos = j.pos + 1
+    sj_skip_ws(j)
+  }
+  if !sj_read_key(j) { return false }
+  sj_skip_ws(j)
+  if j.pos >= j.len || j.raw.code_unit_at(j.pos) != 58 { j.failed = true; return false }
+  j.pos = j.pos + 1
+  sj_skip_ws(j)
+  true
+}
+
+fn sj_next_elem(j : SnapJson, first : Bool) -> Bool {
+  sj_skip_ws(j)
+  if j.failed || j.pos >= j.len { j.failed = true; return false }
+  let c = j.raw.code_unit_at(j.pos)
+  if c == 93 { j.pos = j.pos + 1; return false }
+  if !first {
+    if c != 44 { j.failed = true; return false }
+    j.pos = j.pos + 1
+    sj_skip_ws(j)
+    if j.pos >= j.len || j.raw.code_unit_at(j.pos) == 93 { j.failed = true; return false }
+  }
+  true
+}
+
+fn sj_skip_string(j : SnapJson) -> Unit {
+  let s = j.raw
+  let n = j.len
+  if j.pos >= n || s.code_unit_at(j.pos) != 34 { j.failed = true; return }
+  j.pos = j.pos + 1
+  while j.pos < n {
+    let c = s.code_unit_at(j.pos)
+    if c == 34 { j.pos = j.pos + 1; return }
+    if c < 32 { j.failed = true; return }
+    if c == 92 {
+      j.pos = j.pos + 1
+      if j.pos >= n { j.failed = true; return }
+      let esc = s.code_unit_at(j.pos)
+      j.pos = j.pos + 1
+      if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+        ()
+      } else if esc == 117 {
+        let u = sj_hex4(j)
+        if u < 0 { return }
+        if u >= 0xD800 && u <= 0xDBFF {
+          if j.pos + 2 > n || s.code_unit_at(j.pos) != 92 || s.code_unit_at(j.pos + 1) != 117 {
+            j.failed = true; return
           }
+          j.pos = j.pos + 2
+          let lo = sj_hex4(j)
+          if lo < 0 || lo < 0xDC00 || lo > 0xDFFF { j.failed = true; return }
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+          j.failed = true; return
         }
-        _ => ()
+      } else {
+        j.failed = true; return
       }
-      let profiles : Array[ProfileItem] = []
-      match root.get("profiles") {
-        Some(codec::Json::Array(items)) => {
-          for item in items {
-            match item {
-              codec::Json::Object(pm) => {
-                let pid = json_str(pm, "id", "")
-                let pname = json_str(pm, "name", "")
-                if pid != "" {
-                  profiles.push(ProfileItem::{
-                    id: pid,
-                    name: if pname != "" { pname } else { pid },
-                    active: json_bool(pm, "active", false),
-                  })
-                }
-              }
-              _ => ()
-            }
-          }
-        }
-        _ => ()
-      }
-      let folders : Array[FolderItem] = []
-      match root.get("folders") {
-        Some(codec::Json::Array(items)) => {
-          for item in items {
-            match item {
-              codec::Json::Object(fm) => {
-                let fid = json_str(fm, "id", "")
-                let fname = json_str(fm, "name", "")
-                if fid != "" {
-                  let children : Array[FolderChildItem] = []
-                  match fm.get("items") {
-                    Some(codec::Json::Array(citems)) => {
-                      for citem in citems {
-                        match citem {
-                          codec::Json::Object(cm) => {
-                            let curl = json_str(cm, "url", "")
-                            if curl != "" {
-                              let cid = json_str(cm, "id", "")
-                              let ctitle = json_str(cm, "title", "")
-                              children.push(FolderChildItem::{
-                                id: if cid != "" { cid } else { curl },
-                                title: if ctitle != "" { ctitle } else { curl },
-                                url: curl,
-                              })
-                            }
-                          }
-                          _ => ()
-                        }
-                      }
-                    }
-                    _ => ()
-                  }
-                  folders.push(FolderItem::{
-                    id: fid,
-                    name: if fname != "" { fname } else { fid },
-                    space_id: json_str(fm, "spaceId", ""),
-                    collapsed: json_bool(fm, "collapsed", false),
-                    items: children,
-                  })
-                }
-              }
-              _ => ()
-            }
-          }
-        }
-        _ => ()
-      }
-      let archived_tabs : Array[ArchivedTabItem] = []
-      match root.get("archivedTabs") {
-        Some(codec::Json::Array(items)) => {
-          for item in items {
-            match item {
-              codec::Json::Object(am) => {
-                let aid = json_str(am, "id", "")
-                let aurl = json_str(am, "url", "")
-                if aid != "" && aurl != "" {
-                  let atitle = json_str(am, "title", "")
-                  archived_tabs.push(ArchivedTabItem::{
-                    id: aid,
-                    title: if atitle != "" { atitle } else { aurl },
-                    url: aurl,
-                  })
-                }
-              }
-              _ => ()
-            }
-          }
-        }
-        _ => ()
-      }
-      let tabs : Array[TabItem] = []
-      match root.get("tabs") {
-        Some(codec::Json::Array(items)) => {
-          for item in items {
-            match item {
-              codec::Json::Object(tm) => {
-                tabs.push(TabItem::{
-                  id: json_int(tm, "id", -1),
-                  title: json_str(tm, "title", ""),
-                  url: json_str(tm, "url", ""),
-                  space_id: json_str(tm, "spaceId", ""),
-                  folder_id: json_str(tm, "folderId", ""),
-                  pinned: json_bool(tm, "pinned", false),
-                  in_split: json_bool(tm, "inSplit", false),
-                  loading: json_bool(tm, "loading", false),
-                  audible: json_bool(tm, "audible", false),
-                  muted: json_bool(tm, "muted", false),
-                })
-              }
-              _ => ()
-            }
-          }
-        }
-        _ => ()
-      }
-      let overlay = match root.get("overlay") {
-        Some(codec::Json::Object(om)) =>
-          OverlayState::{
-            open: json_bool(om, "open", false),
-            seq: json_int(om, "seq", 0),
-            intent: json_str(om, "intent", "command"),
-            ov_scope: json_str(om, "scope", "all"),
-            initial_query: json_str(om, "initialQuery", ""),
-          }
-        _ => OverlayState::closed()
-      }
-      let mut omnibox_seq = 0
-      let mut omnibox_query = ""
-      let omnibox_matches : Array[OmniMatchItem] = []
-      match root.get("omnibox") {
-        Some(codec::Json::Object(om)) => {
-          omnibox_seq = json_int(om, "seq", 0)
-          omnibox_query = json_str(om, "query", "")
-          match om.get("matches") {
-            Some(codec::Json::Array(items)) => {
-              for item in items {
-                match item {
-                  codec::Json::Object(mm) => {
-                    let murl = json_str(mm, "url", "")
-                    let mcat = json_str(mm, "category", "")
-                    if murl != "" && mcat != "" {
-                      omnibox_matches.push(OmniMatchItem::{
-                        category: mcat,
-                        title: json_str(mm, "title", murl),
-                        url: murl,
-                        subtitle: json_str(mm, "subtitle", ""),
-                        fill_into_edit: json_str(mm, "fillIntoEdit", ""),
-                        relevance: json_int(mm, "relevance", 0),
-                      })
-                    }
-                  }
-                  _ => ()
-                }
-              }
-            }
-            _ => ()
-          }
-        }
-        _ => ()
-      }
-      let is_otr = json_bool(root, "isOffTheRecord", false)
-      let extensions : Array[ExtensionItem] = []
-      match root.get("extensions") {
-        Some(codec::Json::Array(items)) => {
-          for item in items {
-            match item {
-              codec::Json::Object(em) => {
-                let eid = json_str(em, "id", "")
-                if eid != "" {
-                  let ename = json_str(em, "name", eid)
-                  extensions.push(ExtensionItem::{
-                    id: eid,
-                    name: ename,
-                    tooltip: json_str(em, "tooltip", ename),
-                    badge_text: json_str(em, "badgeText", ""),
-                    pinned: json_bool(em, "pinned", false),
-                    can_pin: !is_otr && json_bool(em, "canPin", true),
-                    enabled: json_bool(em, "enabled", true),
-                    has_popup: json_bool(em, "hasPopup", false),
-                    icon_key: json_str(em, "iconKey", "ext:" + eid),
-                  })
-                }
-              }
-              _ => ()
-            }
-          }
-        }
-        _ => ()
-      }
-      let update_status = match root.get("updateStatus") {
-        Some(codec::Json::Object(um)) =>
-          UpdateStatusState::{
-            state: json_str(um, "state", "idle"),
-            current_version: json_str(um, "currentVersion", ""),
-            available_version: json_str(um, "availableVersion", ""),
-            layer: json_str(um, "layer", ""),
-            downloaded_bytes: json_int64(um, "downloadedBytes", 0L),
-            full_archive_bytes: json_int64(um, "fullArchiveBytes", 0L),
-            savings_percent: json_int(um, "savingsPercent", 0),
-            checked_at: json_str(um, "checkedAt", ""),
-            message: json_str(um, "message", ""),
-          }
-        _ => UpdateStatusState::empty()
-      }
-      SidebarSnapshot::{
-        window_id: json_str(root, "windowId", ""),
-        active_profile_id: json_str(root, "activeProfileId", ""),
-        active_space_id: json_str(root, "activeSpaceId", ""),
-        is_off_the_record: json_bool(root, "isOffTheRecord", false),
-        favicon_scope: json_str(root, "faviconScope", ""),
-        dark_mode: json_bool(root, "darkMode", false),
-        active_tab_id: json_int(root, "activeTabId", -1),
-        active_url: json_str(root, "activeUrl", ""),
-        can_go_back: json_bool(root, "canGoBack", false),
-        can_go_forward: json_bool(root, "canGoForward", false),
-        top_toolbar_visible: json_bool(root, "topToolbarVisible", false),
-        sidebar_expand_on_hover: json_bool(root, "sidebarExpandOnHover", false),
-        split_active: json_bool(root, "splitActive", false),
-        sidebar_width: json_int(root, "sidebarWidth", 240),
-        top_inset: json_int(root, "topInset", 0),
-        leading_inset: json_int(root, "leadingInset", 0),
-        overlay,
-        omnibox_seq,
-        omnibox_query,
-        omnibox_matches,
-        extensions,
-        update_status,
-        profiles,
-        spaces,
-        favorites,
-        folders,
-        archived_total_count: json_int(root, "archivedTotalCount", archived_tabs.length()),
-        archived_tabs,
-        tabs,
+    } else {
+      j.pos = j.pos + 1
+    }
+  }
+  j.failed = true
+}
+
+fn sj_scan_num_token(j : SnapJson) -> Bool {
+  let s = j.raw
+  let n = j.len
+  let start = j.pos
+  let mut p = start
+  let mut neg = false
+  if p < n && s.code_unit_at(p) == 45 { neg = true; p = p + 1 }
+  if p >= n { j.failed = true; return false }
+  let mut iv = 0L
+  let mut digits = 0
+  let mut plain = true
+  let d0 = s.code_unit_at(p)
+  if d0 == 48 {
+    p = p + 1
+    digits = 1
+    if p < n {
+      let nx = s.code_unit_at(p)
+      if nx >= 48 && nx <= 57 { j.failed = true; return false }
+    }
+  } else if d0 >= 49 && d0 <= 57 {
+    while p < n {
+      let c = s.code_unit_at(p)
+      if c >= 48 && c <= 57 {
+        digits = digits + 1
+        if digits <= 15 { iv = iv * 10L + (c - 48).to_int64() } else { plain = false }
+        p = p + 1
+      } else {
+        break
       }
     }
-    _ => SidebarSnapshot::empty()
+  } else {
+    j.failed = true; return false
+  }
+  if p < n && s.code_unit_at(p) == 46 {
+    plain = false
+    p = p + 1
+    let mut frac = 0
+    while p < n {
+      let c = s.code_unit_at(p)
+      if c >= 48 && c <= 57 { frac = frac + 1; p = p + 1 } else { break }
+    }
+    if frac == 0 { j.failed = true; return false }
+  }
+  if p < n && (s.code_unit_at(p) == 101 || s.code_unit_at(p) == 69) {
+    plain = false
+    p = p + 1
+    if p < n && (s.code_unit_at(p) == 43 || s.code_unit_at(p) == 45) { p = p + 1 }
+    let mut expd = 0
+    while p < n {
+      let c = s.code_unit_at(p)
+      if c >= 48 && c <= 57 { expd = expd + 1; p = p + 1 } else { break }
+    }
+    if expd == 0 { j.failed = true; return false }
+  }
+  j.pos = p
+  j.num_start = start
+  j.num_end = p
+  j.num_iv = if neg { -iv } else { iv }
+  j.num_is_int = plain
+  true
+}
+
+fn sj_match_lit(j : SnapJson, lit : String) -> Bool {
+  let n = lit.length()
+  if j.pos + n > j.len { return false }
+  let mut i = 0
+  while i < n {
+    if j.raw.code_unit_at(j.pos + i) != lit.code_unit_at(i) { return false }
+    i = i + 1
+  }
+  j.pos = j.pos + n
+  true
+}
+
+fn sj_skip_value(j : SnapJson, depth : Int) -> Unit {
+  sj_skip_ws(j)
+  if j.failed || j.pos >= j.len || depth > 64 { j.failed = true; return }
+  let c = j.raw.code_unit_at(j.pos)
+  if c == 34 { sj_skip_string(j) }
+  else if c == 123 {
+    j.pos = j.pos + 1
+    let mut first = true
+    while sj_next_key(j, first) { first = false; sj_skip_value(j, depth + 1) }
+  } else if c == 91 {
+    j.pos = j.pos + 1
+    let mut first = true
+    while sj_next_elem(j, first) { first = false; sj_skip_value(j, depth + 1) }
+  } else if c == 116 {
+    if !sj_match_lit(j, "true") { j.failed = true }
+  } else if c == 102 {
+    if !sj_match_lit(j, "false") { j.failed = true }
+  } else if c == 110 {
+    if !sj_match_lit(j, "null") { j.failed = true }
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    let _ = sj_scan_num_token(j)
+  } else {
+    j.failed = true
+  }
+}
+
+fn sj_read_str(j : SnapJson, fallback : String) -> String {
+  sj_skip_ws(j)
+  if j.pos < j.len && j.raw.code_unit_at(j.pos) == 34 {
+    j.got_val = true
+    sj_parse_str_raw(j)
+  } else {
+    j.got_val = false
+    sj_skip_value(j, 0)
+    fallback
+  }
+}
+
+fn sj_read_str_cached(j : SnapJson, prev : String) -> String {
+  sj_skip_ws(j)
+  let s = j.raw
+  let n = j.len
+  if j.pos < n && s.code_unit_at(j.pos) == 34 {
+    j.got_val = true
+    let start = j.pos + 1
+    let mut p = start
+    while p < n {
+      let c = s.code_unit_at(p)
+      if c == 34 {
+        j.pos = p + 1
+        let slen = p - start
+        if slen == 0 { return "" }
+        if slen == prev.length() {
+          let mut i = 0
+          let mut eq = true
+          while i < slen {
+            if s.code_unit_at(start + i) != prev.code_unit_at(i) { eq = false; break }
+            i = i + 1
+          }
+          if eq { return prev }
+        }
+        return s.slice(start, p)
+      }
+      if c == 92 { return sj_decode_escaped(j, start, p) }
+      if c < 32 { j.failed = true; return "" }
+      p = p + 1
+    }
+    j.failed = true
+    ""
+  } else {
+    j.got_val = false
+    sj_skip_value(j, 0)
+    ""
+  }
+}
+
+fn sj_read_bool(j : SnapJson, fallback : Bool) -> Bool {
+  sj_skip_ws(j)
+  let s = j.raw
+  let p = j.pos
+  if p < j.len {
+    let c = s.code_unit_at(p)
+    if c == 116 && p + 4 <= j.len && s.code_unit_at(p + 1) == 114 && s.code_unit_at(p + 2) == 117 && s.code_unit_at(p + 3) == 101 {
+      j.pos = p + 4
+      return true
+    }
+    if c == 102 && p + 5 <= j.len && s.code_unit_at(p + 1) == 97 && s.code_unit_at(p + 2) == 108 && s.code_unit_at(p + 3) == 115 && s.code_unit_at(p + 4) == 101 {
+      j.pos = p + 5
+      return false
+    }
+  }
+  sj_skip_value(j, 0)
+  fallback
+}
+
+fn sj_read_int(j : SnapJson, fallback : Int) -> Int {
+  sj_skip_ws(j)
+  if j.pos < j.len {
+    let c = j.raw.code_unit_at(j.pos)
+    if c == 45 || (c >= 48 && c <= 57) {
+      if !sj_scan_num_token(j) { j.got_val = false; return fallback }
+      j.got_val = true
+      if j.num_is_int && j.num_iv >= -2147483648L && j.num_iv <= 2147483647L {
+        return j.num_iv.to_int()
+      }
+      return match codec::parse_json(j.raw.slice(j.num_start, j.num_end)) {
+        Ok(codec::Json::Number(d, _)) => d.to_int()
+        _ => { j.failed = true; j.got_val = false; fallback }
+      }
+    }
+  }
+  j.got_val = false
+  sj_skip_value(j, 0)
+  fallback
+}
+
+fn sj_read_int64(j : SnapJson, fallback : Int64) -> Int64 {
+  sj_skip_ws(j)
+  if j.pos < j.len {
+    let c = j.raw.code_unit_at(j.pos)
+    if c == 45 || (c >= 48 && c <= 57) {
+      if !sj_scan_num_token(j) { return fallback }
+      if j.num_is_int { return j.num_iv }
+      return match codec::parse_json(j.raw.slice(j.num_start, j.num_end)) {
+        Ok(codec::Json::Number(d, _)) => d.to_int64()
+        _ => { j.failed = true; fallback }
+      }
+    }
+  }
+  sj_skip_value(j, 0)
+  fallback
+}
+
+fn sj_parse_overlay(j : SnapJson) -> OverlayState {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return OverlayState::closed() }
+  let mut open = false
+  let mut seq = 0
+  let mut intent = "command"
+  let mut ov_scope = "all"
+  let mut initial_query = ""
+  let mut first = true
+  while sj_next_key(j, first) {
+    first = false
+    if sj_key_eq(j, "open") { open = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "seq") { seq = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "intent") { intent = sj_read_str(j, "command") }
+    else if sj_key_eq(j, "scope") { ov_scope = sj_read_str(j, "all") }
+    else if sj_key_eq(j, "initialQuery") { initial_query = sj_read_str(j, "") }
+    else { sj_skip_value(j, 0) }
+  }
+  OverlayState::{ open, seq, intent, ov_scope, initial_query }
+}
+
+fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
+  let out : Array[SpaceItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut sid = ""
+      let mut sname = ""
+      let mut raw_pid = ""
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "id") { sid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "name") { sname = sj_read_str(j, "") }
+        else if sj_key_eq(j, "profileId") { raw_pid = sj_read_str(j, "") }
+        else { sj_skip_value(j, 0) }
+      }
+      if sid != "" || sname != "" {
+        out.push(SpaceItem::{
+          id: sid,
+          name: if sname != "" { sname } else { sid },
+          profile_id: if raw_pid != "" { raw_pid } else { "Default" },
+        })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_favorites(j : SnapJson) -> Array[FavoriteItem] {
+  let out : Array[FavoriteItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut fid = ""
+      let mut ftitle = ""
+      let mut furl = ""
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "id") { fid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "title") { ftitle = sj_read_str(j, "") }
+        else if sj_key_eq(j, "url") { furl = sj_read_str(j, "") }
+        else { sj_skip_value(j, 0) }
+      }
+      if furl != "" {
+        out.push(FavoriteItem::{
+          id: if fid != "" { fid } else { furl },
+          title: if ftitle != "" { ftitle } else { furl },
+          url: furl,
+        })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_profiles(j : SnapJson) -> Array[ProfileItem] {
+  let out : Array[ProfileItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut pid = ""
+      let mut pname = ""
+      let mut active = false
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "id") { pid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "name") { pname = sj_read_str(j, "") }
+        else if sj_key_eq(j, "active") { active = sj_read_bool(j, false) }
+        else { sj_skip_value(j, 0) }
+      }
+      if pid != "" {
+        out.push(ProfileItem::{ id: pid, name: if pname != "" { pname } else { pid }, active })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_folder_children(j : SnapJson) -> Array[FolderChildItem] {
+  let out : Array[FolderChildItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut cid = ""
+      let mut ctitle = ""
+      let mut curl = ""
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "id") { cid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "title") { ctitle = sj_read_str(j, "") }
+        else if sj_key_eq(j, "url") { curl = sj_read_str(j, "") }
+        else { sj_skip_value(j, 0) }
+      }
+      if curl != "" {
+        out.push(FolderChildItem::{
+          id: if cid != "" { cid } else { curl },
+          title: if ctitle != "" { ctitle } else { curl },
+          url: curl,
+        })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_folders(j : SnapJson) -> Array[FolderItem] {
+  let out : Array[FolderItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut fid = ""
+      let mut fname = ""
+      let mut space_id = ""
+      let mut collapsed = false
+      let mut items : Array[FolderChildItem] = []
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "id") { fid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "name") { fname = sj_read_str(j, "") }
+        else if sj_key_eq(j, "spaceId") { space_id = sj_read_str(j, "") }
+        else if sj_key_eq(j, "collapsed") { collapsed = sj_read_bool(j, false) }
+        else if sj_key_eq(j, "items") { items = sj_parse_folder_children(j) }
+        else { sj_skip_value(j, 0) }
+      }
+      if fid != "" {
+        out.push(FolderItem::{
+          id: fid, name: if fname != "" { fname } else { fid }, space_id, collapsed, items,
+        })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_archived_tabs(j : SnapJson) -> Array[ArchivedTabItem] {
+  let out : Array[ArchivedTabItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut aid = ""
+      let mut atitle = ""
+      let mut aurl = ""
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "id") { aid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "title") { atitle = sj_read_str(j, "") }
+        else if sj_key_eq(j, "url") { aurl = sj_read_str(j, "") }
+        else { sj_skip_value(j, 0) }
+      }
+      if aid != "" && aurl != "" {
+        out.push(ArchivedTabItem::{ id: aid, title: if atitle != "" { atitle } else { aurl }, url: aurl })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
+  let out : Array[TabItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut last_space = ""
+  let mut last_folder = ""
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut id = -1
+      let mut title = ""
+      let mut url = ""
+      let mut space_id = ""
+      let mut folder_id = ""
+      let mut pinned = false
+      let mut in_split = false
+      let mut loading = false
+      let mut audible = false
+      let mut muted = false
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        let kl = if j.key_escaped { j.key_str.length() } else { j.key_end - j.key_start }
+        let k0 = if kl == 0 { 0 } else if j.key_escaped { j.key_str.code_unit_at(0) } else { j.raw.code_unit_at(j.key_start) }
+        if kl == 2 && k0 == 105 && sj_key_eq(j, "id") { id = sj_read_int(j, -1) }
+        else if kl == 3 && k0 == 117 && sj_key_eq(j, "url") { url = sj_read_str(j, "") }
+        else if kl == 5 && k0 == 116 && sj_key_eq(j, "title") { title = sj_read_str(j, "") }
+        else if kl == 5 && k0 == 109 && sj_key_eq(j, "muted") { muted = sj_read_bool(j, false) }
+        else if kl == 6 && k0 == 112 && sj_key_eq(j, "pinned") { pinned = sj_read_bool(j, false) }
+        else if kl == 7 && k0 == 115 && sj_key_eq(j, "spaceId") {
+          space_id = sj_read_str_cached(j, last_space)
+          if space_id != "" { last_space = space_id }
+        } else if kl == 7 && k0 == 105 && sj_key_eq(j, "inSplit") { in_split = sj_read_bool(j, false) }
+        else if kl == 7 && k0 == 108 && sj_key_eq(j, "loading") { loading = sj_read_bool(j, false) }
+        else if kl == 7 && k0 == 97 && sj_key_eq(j, "audible") { audible = sj_read_bool(j, false) }
+        else if kl == 8 && k0 == 102 && sj_key_eq(j, "folderId") {
+          folder_id = sj_read_str_cached(j, last_folder)
+          if folder_id != "" { last_folder = folder_id }
+        } else { sj_skip_value(j, 0) }
+      }
+      out.push(TabItem::{ id, title, url, space_id, folder_id, pinned, in_split, loading, audible, muted })
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_omni_matches(j : SnapJson) -> Array[OmniMatchItem] {
+  let out : Array[OmniMatchItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut mcat = ""
+      let mut mtitle = ""
+      let mut has_mtitle = false
+      let mut murl = ""
+      let mut subtitle = ""
+      let mut fill_into_edit = ""
+      let mut relevance = 0
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "category") { mcat = sj_read_str(j, "") }
+        else if sj_key_eq(j, "title") { mtitle = sj_read_str(j, ""); has_mtitle = j.got_val }
+        else if sj_key_eq(j, "url") { murl = sj_read_str(j, "") }
+        else if sj_key_eq(j, "subtitle") { subtitle = sj_read_str(j, "") }
+        else if sj_key_eq(j, "fillIntoEdit") { fill_into_edit = sj_read_str(j, "") }
+        else if sj_key_eq(j, "relevance") { relevance = sj_read_int(j, 0) }
+        else { sj_skip_value(j, 0) }
+      }
+      if murl != "" && mcat != "" {
+        out.push(OmniMatchItem::{
+          category: mcat, title: if has_mtitle { mtitle } else { murl }, url: murl,
+          subtitle, fill_into_edit, relevance,
+        })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_extensions(j : SnapJson) -> Array[ExtensionItem] {
+  let out : Array[ExtensionItem] = []
+  if !sj_eat(j, 91) { sj_skip_value(j, 0); return out }
+  let mut af = true
+  while sj_next_elem(j, af) {
+    af = false
+    if sj_eat(j, 123) {
+      let mut eid = ""
+      let mut ename = ""
+      let mut has_ename = false
+      let mut tooltip = ""
+      let mut has_tooltip = false
+      let mut badge_text = ""
+      let mut pinned = false
+      let mut can_pin = true
+      let mut enabled = true
+      let mut has_popup = false
+      let mut icon_key = ""
+      let mut has_icon = false
+      let mut of = true
+      while sj_next_key(j, of) {
+        of = false
+        if sj_key_eq(j, "id") { eid = sj_read_str(j, "") }
+        else if sj_key_eq(j, "name") { ename = sj_read_str(j, ""); has_ename = j.got_val }
+        else if sj_key_eq(j, "tooltip") { tooltip = sj_read_str(j, ""); has_tooltip = j.got_val }
+        else if sj_key_eq(j, "badgeText") { badge_text = sj_read_str(j, "") }
+        else if sj_key_eq(j, "pinned") { pinned = sj_read_bool(j, false) }
+        else if sj_key_eq(j, "canPin") { can_pin = sj_read_bool(j, true) }
+        else if sj_key_eq(j, "enabled") { enabled = sj_read_bool(j, true) }
+        else if sj_key_eq(j, "hasPopup") { has_popup = sj_read_bool(j, false) }
+        else if sj_key_eq(j, "iconKey") { icon_key = sj_read_str(j, ""); has_icon = j.got_val }
+        else { sj_skip_value(j, 0) }
+      }
+      if eid != "" {
+        let final_name = if has_ename { ename } else { eid }
+        out.push(ExtensionItem::{
+          id: eid,
+          name: final_name,
+          tooltip: if has_tooltip { tooltip } else { final_name },
+          badge_text, pinned, can_pin, enabled, has_popup,
+          icon_key: if has_icon { icon_key } else { "ext:" + eid },
+        })
+      }
+    } else { sj_skip_value(j, 0) }
+  }
+  out
+}
+
+fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return UpdateStatusState::empty() }
+  let mut state = "idle"
+  let mut current_version = ""
+  let mut available_version = ""
+  let mut layer = ""
+  let mut downloaded_bytes = 0L
+  let mut full_archive_bytes = 0L
+  let mut savings_percent = 0
+  let mut checked_at = ""
+  let mut message = ""
+  let mut of = true
+  while sj_next_key(j, of) {
+    of = false
+    if sj_key_eq(j, "state") { state = sj_read_str(j, "idle") }
+    else if sj_key_eq(j, "currentVersion") { current_version = sj_read_str(j, "") }
+    else if sj_key_eq(j, "availableVersion") { available_version = sj_read_str(j, "") }
+    else if sj_key_eq(j, "layer") { layer = sj_read_str(j, "") }
+    else if sj_key_eq(j, "downloadedBytes") { downloaded_bytes = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "fullArchiveBytes") { full_archive_bytes = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "savingsPercent") { savings_percent = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "checkedAt") { checked_at = sj_read_str(j, "") }
+    else if sj_key_eq(j, "message") { message = sj_read_str(j, "") }
+    else { sj_skip_value(j, 0) }
+  }
+  UpdateStatusState::{
+    state, current_version, available_version, layer, downloaded_bytes,
+    full_archive_bytes, savings_percent, checked_at, message,
+  }
+}
+
+/// Fast-path decoder for `{"overlayOnly":true,"overlay":{...}}` delta payloads
+/// sent when opening/closing a warm overlay surface without re-sending all tabs.
+pub fn parse_overlay_only_json(raw : String) -> Option[OverlayState] {
+  if !raw.contains("\"overlayOnly\"") { return None }
+  let j = SnapJson::new(raw)
+  sj_skip_ws(j)
+  if !sj_eat(j, 123) { return None }
+  let mut is_ov_only = false
+  let mut ov = OverlayState::closed()
+  let mut first = true
+  while sj_next_key(j, first) {
+    first = false
+    if sj_key_eq(j, "overlayOnly") { is_ov_only = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "overlay") { ov = sj_parse_overlay(j) }
+    else { sj_skip_value(j, 0) }
+  }
+  sj_skip_ws(j)
+  if j.failed || j.pos != j.len || !is_ov_only { return None }
+  Some(ov)
+}
+
+/// Parses a Chromium `ZanInvarSidebar::BuildSnapshot()` JSON payload in a single
+/// streaming pass without building intermediate `OrderedMap` / `codec::Json` DOMs.
+pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
+  let j = SnapJson::new(raw)
+  sj_skip_ws(j)
+  if !sj_eat(j, 123) { return SidebarSnapshot::empty() }
+  let mut window_id = ""
+  let mut active_profile_id = ""
+  let mut active_space_id = ""
+  let mut is_off_the_record = false
+  let mut favicon_scope = ""
+  let mut dark_mode = false
+  let mut active_tab_id = -1
+  let mut active_url = ""
+  let mut can_go_back = false
+  let mut can_go_forward = false
+  let mut top_toolbar_visible = false
+  let mut sidebar_expand_on_hover = false
+  let mut split_active = false
+  let mut sidebar_width = 240
+  let mut top_inset = 0
+  let mut leading_inset = 0
+  let mut overlay = OverlayState::closed()
+  let mut omnibox_seq = 0
+  let mut omnibox_query = ""
+  let mut omnibox_matches : Array[OmniMatchItem] = []
+  let mut extensions : Array[ExtensionItem] = []
+  let mut update_status = UpdateStatusState::empty()
+  let mut profiles : Array[ProfileItem] = []
+  let mut spaces : Array[SpaceItem] = []
+  let mut favorites : Array[FavoriteItem] = []
+  let mut folders : Array[FolderItem] = []
+  let mut archived_total = 0
+  let mut has_archived_total = false
+  let mut archived_tabs : Array[ArchivedTabItem] = []
+  let mut tabs : Array[TabItem] = []
+  let mut first = true
+  while sj_next_key(j, first) {
+    first = false
+    if sj_key_eq(j, "tabs") { tabs = sj_parse_tabs(j) }
+    else if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "activeProfileId") { active_profile_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "activeSpaceId") { active_space_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "isOffTheRecord") { is_off_the_record = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "faviconScope") { favicon_scope = sj_read_str(j, "") }
+    else if sj_key_eq(j, "darkMode") { dark_mode = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "activeTabId") { active_tab_id = sj_read_int(j, -1) }
+    else if sj_key_eq(j, "activeUrl") { active_url = sj_read_str(j, "") }
+    else if sj_key_eq(j, "canGoBack") { can_go_back = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "canGoForward") { can_go_forward = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "topToolbarVisible") { top_toolbar_visible = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "sidebarExpandOnHover") { sidebar_expand_on_hover = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
+    else if sj_key_eq(j, "topInset") { top_inset = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "overlay") { overlay = sj_parse_overlay(j) }
+    else if sj_key_eq(j, "omnibox") {
+      omnibox_seq = 0
+      omnibox_query = ""
+      omnibox_matches = []
+      if sj_eat(j, 123) {
+        let mut of = true
+        while sj_next_key(j, of) {
+          of = false
+          if sj_key_eq(j, "seq") { omnibox_seq = sj_read_int(j, 0) }
+          else if sj_key_eq(j, "query") { omnibox_query = sj_read_str(j, "") }
+          else if sj_key_eq(j, "matches") { omnibox_matches = sj_parse_omni_matches(j) }
+          else { sj_skip_value(j, 0) }
+        }
+      } else { sj_skip_value(j, 0) }
+    }
+    else if sj_key_eq(j, "extensions") { extensions = sj_parse_extensions(j) }
+    else if sj_key_eq(j, "updateStatus") { update_status = sj_parse_update_status(j) }
+    else if sj_key_eq(j, "profiles") { profiles = sj_parse_profiles(j) }
+    else if sj_key_eq(j, "spaces") { spaces = sj_parse_spaces(j) }
+    else if sj_key_eq(j, "favorites") { favorites = sj_parse_favorites(j) }
+    else if sj_key_eq(j, "folders") { folders = sj_parse_folders(j) }
+    else if sj_key_eq(j, "archivedTotalCount") {
+      archived_total = sj_read_int(j, 0)
+      has_archived_total = j.got_val
+    }
+    else if sj_key_eq(j, "archivedTabs") { archived_tabs = sj_parse_archived_tabs(j) }
+    else { sj_skip_value(j, 0) }
+  }
+  sj_skip_ws(j)
+  if j.failed || j.pos != j.len { return SidebarSnapshot::empty() }
+  if is_off_the_record {
+    let mut i = 0
+    while i < extensions.length() {
+      let e = extensions[i]
+      if e.can_pin {
+        extensions[i] = ExtensionItem::{
+          id: e.id, name: e.name, tooltip: e.tooltip, badge_text: e.badge_text,
+          pinned: e.pinned, can_pin: false, enabled: e.enabled,
+          has_popup: e.has_popup, icon_key: e.icon_key,
+        }
+      }
+      i = i + 1
+    }
+  }
+  SidebarSnapshot::{
+    window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
+    dark_mode, active_tab_id, active_url, can_go_back, can_go_forward,
+    top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width,
+    top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
+    extensions, update_status, profiles, spaces, favorites, folders,
+    archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
+    archived_tabs, tabs,
   }
 }
 
