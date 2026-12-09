@@ -23,7 +23,7 @@ CXX = os.environ.get("CXX", "clang++")
 
 def extract_helper_methods() -> str:
     patch = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
-    start = patch.index("  void OnEvent(", patch.index("class ZanVtsHelper"))
+    start = patch.index("  void ResetHoverTimers(", patch.index("class ZanVtsHelper"))
     end = patch.index("  raw_ptr<VerticalTabStripRegionView>", start)
     return patch[start:end].replace(" override", "").replace(" private:", " public:")
 
@@ -49,6 +49,10 @@ struct Point {
 
 namespace base {
 int now = 0;
+namespace i18n {
+inline bool g_is_rtl = false;
+inline bool IsRTL() { return g_is_rtl; }
+}  // namespace i18n
 struct TimeTicks {
   int t = 0;
   static TimeTicks Now() { return {now}; }
@@ -77,6 +81,7 @@ struct Event {
 
 struct Browser {
   int origin_x = 100;
+  int width() const { return 1000; }
   int height() const { return 800; }
   int browser() const { return 1; }
 };
@@ -169,8 +174,10 @@ struct Harness {
   } try_collapse_cb_{this};
 
   Timer edge_hover_timer_;
+  Timer flyout_exit_timer_;
   std::optional<base::TimeTicks> outside_since_;
   void StopFlyoutExitPoll() {
+    flyout_exit_timer_.Stop();
     poll_stopped = true;
     outside_since_.reset();
   }
@@ -237,22 +244,296 @@ int main() {
   assert(!h.expanded);
   assert(h.poll_stopped);
 
+  // 4. Explicit RequestCollapse calls ResetHoverTimers -> cancels BOTH edge
+  //    hover timer and flyout exit timer + outside_since_ immediately.
+  h.edge_hover_timer_.Start(0, 0, 0);
+  h.flyout_exit_timer_.Start(0, 0, 0);
+  h.outside_since_ = base::TimeTicks{600};
+  h.ResetHoverTimers();
+  assert(!h.edge_hover_timer_.IsRunning());
+  assert(!h.flyout_exit_timer_.IsRunning());
+  assert(!h.outside_since_.has_value());
+
+  // 5. RTL leading-edge trigger: x=1 on left does NOT trigger; x=999 on right DOES!
+  base::i18n::g_is_rtl = true;
+  h.expanded = false;
+  h.s.collapsed = true;
+  h.s.expand_on_hover = true;
+#if TEST_IS_MAC
+  h.OnEvent({{1, 300}, 0});
+#else
+  h.OnEvent({{101, 300}, 0});
+#endif
+  assert(!h.edge_hover_timer_.IsRunning());
+#if TEST_IS_MAC
+  h.OnEvent({{999, 300}, 0});
+#else
+  h.OnEvent({{1099, 300}, 0});
+#endif
+  assert(h.edge_hover_timer_.IsRunning());
+  display::Screen::Get()->p = {1099, 300};
+  h.TriggerFlyoutIfStillInEdge();
+  assert(h.expand_calls == 2 && h.expanded);
+  base::i18n::g_is_rtl = false;
+
   return 0;
 }
 '''
+
+
+def run_flyout_region_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Compile and execute production `SyncChildFlyoutRegion` from `zan_invar_view_win.cc`
+    against a Win32 GDI mock verifying:
+      1) Asymmetric top/bottom trailing radii (LTR & RTL) produce distinct top/bottom
+         rounded region calls without GDI leaks;
+      2) Failed unclip (`SetWindowRgn(child, nullptr, TRUE) == 0`) keeps cache dirty so
+         the next sync retries and clears cleanly."""
+    win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    body = win_src[win_src.index("struct FlyoutRgnState"):win_src.index("void PositionChildHwnd")]
+    probe = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <vector>
+
+namespace base {
+template <typename T>
+class NoDestructor {
+ public:
+  T& operator*() { return val_; }
+ private:
+  T val_;
+};
+}  // namespace base
+
+using HWND = void*;
+using BOOL = int;
+constexpr BOOL TRUE = 1;
+constexpr int RGN_AND = 1;
+constexpr int RGN_OR = 2;
+constexpr int ERROR = 0;
+
+struct MockRgn {
+  int id = 0;
+  bool deleted = false;
+  bool owned_by_window = false;
+  int kind = 0;  // 1=rect, 2=roundrect
+  int l = 0, t = 0, r = 0, b = 0, rw = 0, rh = 0;
+};
+using HRGN = MockRgn*;
+
+static std::vector<MockRgn*> g_rgns;
+static int g_next_id = 1;
+static int g_set_rgn_calls = 0;
+static int g_fail_next_unclip = 0;
+static HRGN g_window_rgn = nullptr;
+static std::vector<std::pair<int, int>> g_round_radii;
+
+HRGN CreateRectRgn(int l, int t, int r, int b) {
+  auto* g = new MockRgn{g_next_id++, false, false, 1, l, t, r, b, 0, 0};
+  g_rgns.push_back(g);
+  return g;
+}
+HRGN CreateRoundRectRgn(int l, int t, int r, int b, int w, int h) {
+  auto* g = new MockRgn{g_next_id++, false, false, 2, l, t, r, b, w, h};
+  g_rgns.push_back(g);
+  g_round_radii.push_back({w / 2, h / 2});
+  return g;
+}
+BOOL DeleteObject(HRGN g) {
+  assert(g && !g->deleted && !g->owned_by_window);
+  g->deleted = true;
+  return TRUE;
+}
+int CombineRgn(HRGN dst, HRGN s1, HRGN s2, int /*mode*/) {
+  assert(dst && s1 && s2 && !dst->deleted && !s1->deleted && !s2->deleted);
+  return 1;
+}
+int SetWindowRgn(HWND /*child*/, HRGN rgn, BOOL /*redraw*/) {
+  ++g_set_rgn_calls;
+  if (rgn == nullptr && g_fail_next_unclip > 0) {
+    --g_fail_next_unclip;
+    return 0;
+  }
+  if (g_window_rgn) {
+    g_window_rgn->owned_by_window = false;
+    g_window_rgn->deleted = true;
+  }
+  g_window_rgn = rgn;
+  if (rgn) {
+    rgn->owned_by_window = true;
+  }
+  return 1;
+}
+
+''' + body + r'''
+
+int main() {
+  HWND child = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
+  // 1) LTR asymmetric top=18px, bottom=9px (e.g. 12/6 DIP @ 150% DPI):
+  g_round_radii.clear();
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 9, /*is_rtl=*/false);
+  assert(g_set_rgn_calls == 1 && g_window_rgn != nullptr);
+  assert(g_round_radii.size() == 2 && g_round_radii[0].first == 18 && g_round_radii[1].first == 9);
+
+  // Cache hit: identical asymmetric state does not recreate HRGN.
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 9, /*is_rtl=*/false);
+  assert(g_set_rgn_calls == 1);
+
+  // Changing bottom radius alone invalidates cache and updates HRGN.
+  g_round_radii.clear();
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 18, /*is_rtl=*/false);
+  assert(g_set_rgn_calls == 2 && g_round_radii.size() == 2 && g_round_radii[1].first == 18);
+
+  // RTL asymmetric top=18px, bottom=0px (only top rounded -> 1 roundrect call + 1 rect call):
+  g_round_radii.clear();
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 0, /*is_rtl=*/true);
+  assert(g_set_rgn_calls == 3 && g_round_radii.size() == 1 && g_round_radii[0].first == 18);
+
+  // Failed unclip retains cache so the next call retries and succeeds:
+  g_fail_next_unclip = 1;
+  SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/true);
+  assert(g_set_rgn_calls == 4 && g_window_rgn != nullptr);
+  SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/true);
+  assert(g_set_rgn_calls == 5 && g_window_rgn == nullptr);
+
+  // Every allocated HRGN must be cleanly deleted (zero GDI leaks).
+  for (MockRgn* g : g_rgns) {
+    assert(g->deleted);
+    delete g;
+  }
+  return 0;
+}
+'''
+    src = td / "flyout_region_probe.cc"
+    exe = td / "flyout_region_probe"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
+def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Verify M159 layout phase order (`ApplyLayout -> DoPostLayoutVisualAdjustments ->
+    BrowserView post-LayoutSuperclass sync`) gives the child HWND this exact frame's
+    background radii across consecutive frames (12/6 -> 12/12 DIP) in both LTR and RTL."""
+    apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    anchor = "  LayoutSuperclass<views::View>(this);\n  // Sync Zan flyout HWND trailing corner radii"
+    start = apply_src.index(anchor) + len("  LayoutSuperclass<views::View>(this);\n")
+    end = apply_src.index("`,\n      \"browser_view:post_layout_flyout_radii_sync\"", start)
+    post_layout_snippet = apply_src[start:end]
+    probe = r'''
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <optional>
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+
+namespace base::i18n {
+static bool g_rtl = false;
+bool IsRTL() { return g_rtl; }
+}  // namespace base::i18n
+
+namespace zan {
+inline constexpr int kZanShellViewId = 42;
+bool IsShellEnabled() { return true; }
+bool IsMemberBrowser(const void*) { return false; }
+
+class ZanShellView {
+ public:
+  bool flyout_layout_active() const { return active_; }
+  bool GetVisible() const { return visible_; }
+  void SetFlyoutLayoutActive(bool a) { active_ = a; }
+  void SetFlyoutCornerRadii(int t, int b) { top_ = t; bottom_ = b; }
+  bool active_ = true;
+  bool visible_ = true;
+  int top_ = 0;
+  int bottom_ = 0;
+};
+}  // namespace zan
+
+struct Corners {
+  int top = 0;
+  int bottom = 0;
+  double upper_left() const { return base::i18n::g_rtl ? top : 0.0; }
+  double upper_right() const { return base::i18n::g_rtl ? 0.0 : top; }
+  double lower_left() const { return base::i18n::g_rtl ? bottom : 0.0; }
+  double lower_right() const { return base::i18n::g_rtl ? 0.0 : bottom; }
+};
+
+struct Background {
+  Corners current;
+  std::optional<Corners> GetRoundedCornerRadii() const { return current; }
+};
+
+struct VtsView {
+  Background bg;
+  zan::ZanShellView shell;
+  Background* background() { return &bg; }
+  void* GetViewByID(int id) { return id == zan::kZanShellViewId ? &shell : nullptr; }
+};
+
+struct RawBrowser {
+  void* get() const { return const_cast<RawBrowser*>(this); }
+};
+
+struct BrowserViewHarness {
+  VtsView vts;
+  VtsView* vertical_tab_strip_region_view_ = &vts;
+  RawBrowser browser_;
+  void RunFrame(Corners next_bg_radii) {
+    // Phase 1: ApplyLayout runs VTS::Layout (marks flyout active, does NOT read stale corners).
+    vts.shell.SetFlyoutLayoutActive(true);
+    // Phase 2: DoPostLayoutVisualAdjustments writes THIS frame's exact corners.
+    vts.bg.current = next_bg_radii;
+    // Phase 3: Post-LayoutSuperclass sync extracted verbatim from apply-patches.mjs:
+''' + post_layout_snippet + r'''
+  }
+};
+
+int main() {
+  for (bool rtl : {false, true}) {
+    base::i18n::g_rtl = rtl;
+    BrowserViewHarness bv;
+    bv.vts.bg.current = {12, 0};
+    for (Corners next : std::array<Corners, 2>{{{12, 6}, {12, 12}}}) {
+      bv.RunFrame(next);
+      assert(bv.vts.shell.top_ == next.top && bv.vts.shell.bottom_ == next.bottom);
+    }
+    // Exit flyout -> radii reset to 0/0 cleanly.
+    bv.vts.shell.visible_ = false;
+    bv.RunFrame({12, 12});
+    assert(bv.vts.shell.top_ == 0 && bv.vts.shell.bottom_ == 0);
+  }
+  return 0;
+}
+'''
+    src = td / "post_layout_radii_probe.cc"
+    exe = td / "post_layout_radii_probe"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
 
 
 def main() -> int:
     methods = extract_helper_methods()
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
     with tempfile.TemporaryDirectory(prefix="zan_vts_hover_probe_") as td:
-        src = pathlib.Path(td) / "probe.cc"
+        td_path = pathlib.Path(td)
+        src = td_path / "probe.cc"
         src.write_text(
             HARNESS.replace("METHODS", methods).replace("ZanVtsHelper::", "Harness::"),
             encoding="utf-8",
         )
         for label, is_mac in [("mac_cocoa", 1), ("win_aura", 0)]:
-            exe = pathlib.Path(td) / f"probe_{label}"
+            exe = td_path / f"probe_{label}"
             cmd = [
                 CXX,
                 "-std=c++20",
@@ -269,7 +550,9 @@ def main() -> int:
             ]
             subprocess.run(cmd, check=True)
             subprocess.run([str(exe)], check=True)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration)")
+        run_flyout_region_probe(td_path, sanitize)
+        run_post_layout_radii_timing_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii)")
     return 0
 
 

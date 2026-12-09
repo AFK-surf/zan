@@ -43,7 +43,9 @@ class ZanShellView;
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
-                                       void* native_view);
+                                       void* native_view,
+                                       int flyout_top_radius_dip = 0,
+                                       int flyout_bottom_radius_dip = 0);
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
@@ -69,6 +71,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnRemovedFromWidget();
   void OnHostBoundsChanged();
   void SetInsets(int top_inset, int leading_inset);
+  void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void PushSnapshot();
   base::DictValue BuildOverlaySnapshot(const base::DictValue& overlay_request,
                                        bool open) const;
@@ -162,6 +165,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool attached_to_host_view_ = false;
   int top_inset_ = 0;
   int leading_inset_ = 0;
+  int flyout_top_corner_radius_dip_ = 0;
+  int flyout_bottom_corner_radius_dip_ = 0;
 
   class PendingArchiveObserver;
 

@@ -54,6 +54,9 @@ class ZanShellView : public views::View {
 
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
+  void SetFlyoutLayoutActive(bool active) { flyout_layout_active_ = active; }
+  bool flyout_layout_active() const { return flyout_layout_active_; }
+  void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   bool ResizeSidebarToWidth(int width);
   int reserved_top_caption_height() const {
     return leading_caption_inset_ > 0 ? top_caption_inset_ : 0;
@@ -81,6 +84,9 @@ class ZanShellView : public views::View {
   raw_ptr<views::ResizeAreaDelegate> resize_delegate_ = nullptr;
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
+  bool flyout_layout_active_ = false;
+  int flyout_top_corner_radius_dip_ = 0;
+  int flyout_bottom_corner_radius_dip_ = 0;
   const std::string window_id_;
   uint64_t shortcut_token_ = 0;
   SkRegion draggable_region_;

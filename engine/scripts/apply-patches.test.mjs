@@ -20,10 +20,10 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
-  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V4\n",
+  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V5\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
-  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V3\n",
+  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V4\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc": "// SetZanCompactMode\n",
@@ -38,6 +38,13 @@ source_set("frame") {
   deps = [
     "//chrome/browser/ui/web_applications",
     "//ui/base/dragdrop:types",
+  ]
+}
+source_set("browser_view") {
+  sources = [ "browser_view.cc" ]
+  public_deps = [ ":browser_view_header" ]
+  deps = [
+    ":browser_view_layout",
   ]
 }
 if (is_win) {
@@ -79,11 +86,17 @@ void MultiContentsView::OnThemeChanged() {
   UpdateContentsBorderAndOverlay();
 }
 
+const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
+  return background_view_->GetRoundedCorners();
+}
+
 void MultiContentsView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
   if (radii == GetBackgroundRadii()) {
     return;
   }
+
   background_view_->SetRoundedCorners(radii);
+
   if (!IsInSplitView()) {
     GetActiveContentsContainerView()->SetRoundedCorners(radii);
     GetInactiveContentsContainerView()->SetRoundedCorners(
@@ -298,13 +311,13 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(out1.includes("All Zan overlays and hooks applied."));
 
     const frameGn = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn"), "utf8");
-    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V4"));
+    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V5"));
     assert.ok(frameGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_hooks"'));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
 
     const mcv = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"), "utf8");
-    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V3"));
+    assert.ok(mcv.includes("ZAN_ARC_INSET_FRAME_V4"));
     assert.ok(mcv.includes("ZanMcvStates()"));
     assert.ok(mcv.includes("corner_masks->AttachToHost(this)"));
     assert.ok(mcv.includes("PopulateChildLayouts("));
@@ -350,8 +363,8 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
 
 test("apply-patches.mjs upgrades Windows compact topbar V3 -> V6 cleanly", () => {
   const dir = createFixtureTree({
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V4\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -407,8 +420,8 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 }
 `;
   const commonStubs = {
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V4\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -450,11 +463,17 @@ test("apply-patches.mjs Wave 9 Unit 0 member-browser patches are byte-identical 
 
 namespace {
 constexpr int kKeyboardResizeWidth = 50;
+constexpr int kExpandOnHoverShadowElevation = 4;
+constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
+    {.light_key = 0.3,
+     .light_ambient = 0.0,
+     .dark_key = 0.6,
+     .dark_ambient = 0.0});
 }
 
 VerticalTabStripRegionView::VerticalTabStripRegionView() {
   shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(
-      *this));
+      kExpandOnHoverShadowElevation, kExpandOnHoverShadowAlpha));
 }
 
 VerticalTabStripRegionView::~VerticalTabStripRegionView() {
@@ -538,6 +557,16 @@ void VerticalTabStripRegionView::OnMouseVelocityHeuristicInterval() {
       IsMouseHovered();
 }
 
+void VerticalTabStripRegionView::RequestCollapse(bool collapse) {
+  target_collapse_state_.collapsed = collapse;
+  if (collapse) {
+    suppress_expand_on_hover_ = IsCollapseButtonHovered();
+    ResetExpandOnHoverTimers();
+  } else {
+    suppress_expand_on_hover_ = false;
+  }
+}
+
 void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
   is_expanded_on_hover_ = expand;
   ResetExpandOnHoverTimers();
@@ -552,6 +581,12 @@ void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
 
 namespace {
 constexpr int kKeyboardResizeWidth = 50;
+constexpr int kExpandOnHoverShadowElevation = 4;
+constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
+    {.light_key = 0.3,
+     .light_ambient = 0.0,
+     .dark_key = 0.6,
+     .dark_ambient = 0.0});
 }
 
 VerticalTabStripRegionView::VerticalTabStripRegionView() {
@@ -562,7 +597,7 @@ VerticalTabStripRegionView::VerticalTabStripRegionView() {
   }
 
   shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(
-      *this));
+      kExpandOnHoverShadowElevation, kExpandOnHoverShadowAlpha));
 }
 
 VerticalTabStripRegionView::~VerticalTabStripRegionView() {
@@ -679,6 +714,16 @@ void VerticalTabStripRegionView::OnMouseVelocityHeuristicInterval() {
       IsMouseHovered();
 }
 
+void VerticalTabStripRegionView::RequestCollapse(bool collapse) {
+  target_collapse_state_.collapsed = collapse;
+  if (collapse) {
+    suppress_expand_on_hover_ = IsCollapseButtonHovered();
+    ResetExpandOnHoverTimers();
+  } else {
+    suppress_expand_on_hover_ = false;
+  }
+}
+
 void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
   is_expanded_on_hover_ = expand;
   ResetExpandOnHoverTimers();
@@ -691,6 +736,13 @@ source_set("frame") {
     "//chrome/browser/ui/web_applications",
     "//chrome/browser/ui/zan",
     "//ui/base/dragdrop:types",
+  ]
+}
+source_set("browser_view") {
+  sources = [ "browser_view.cc" ]
+  public_deps = [ ":browser_view_header" ]
+  deps = [
+    ":browser_view_layout",
   ]
 }
 if (is_win) {
@@ -718,8 +770,11 @@ source_set("multi_contents_view_impl") {
 `;
 
   const commonStubs = {
-    "chrome/browser/ui/views/frame/browser_view.cc": `// ZAN_WAVE5_PREHANDLE_KBD
+    "chrome/browser/ui/views/frame/browser_view.cc": `#include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_switches.h"
+// ZAN_WAVE5_PREHANDLE_KBD
   // ZAN_WAVE9_MEMBER_LAYOUT_V2
+  LayoutSuperclass<views::View>(this);
   registrar_.Add(
       prefs::kFullscreenAllowed,
       base::BindRepeating(&BrowserView::UpdateFullscreenAllowedFromPolicy,
@@ -741,17 +796,30 @@ bool BrowserView::CanMaximize() const {
          GetWebApiWindowResizable().value_or(true);
 }
 `,
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   };
 
+  const v4WarmVts = preUnit0Vts.replace(
+    "void VerticalTabStripRegionView::HandleMouseExited() {\n  UpdateExpandOnHoverState(false);\n}",
+    `void VerticalTabStripRegionView::HandleMouseExited() {
+  if (zan::IsShellEnabled() && is_expanded_on_hover_ &&
+      GetBoundsInScreen().Contains(
+          display::Screen::Get()->GetCursorScreenPoint())) {
+    return;
+  }
+  UpdateExpandOnHoverState(false);
+}`
+  );
+
   const results = [];
   for (const [vts, frameGn] of [
     [coldVts, M159_FRAME_BUILD_GN],
     [preUnit0Vts, preUnit0FrameGn],
+    [v4WarmVts, preUnit0FrameGn],
   ]) {
     const dir = createFixtureTree({
       ...commonStubs,
@@ -779,16 +847,29 @@ bool BrowserView::CanMaximize() const {
       }
       assert.match(browserView, /base::Unretained\(this\),\s*WidgetDelegate::CanFullscreen\(\)\)\);/);
       assert.ok(browserView.includes("UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());"));
-      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V4"));
-      assert.ok(outVts.includes("ZAN_VTS_HELPER_V4"));
-      assert.ok(outVts.includes("zan::ShouldShowSidebarShell("));
+      assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V5"));
+      assert.ok(outVts.includes("ZAN_VTS_HELPER_V5"));
+      assert.ok(outVts.includes("zan::ComputeSidebarShellLayout("));
+      assert.ok(outVts.includes("it->second->ResetHoverTimers();"));
+      assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
+      assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
+      assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V4"));
+      assert.ok(browserView.includes("zan_shell->flyout_layout_active()"));
+      assert.ok(browserView.includes("zan_shell->SetFlyoutCornerRadii(flyout_radii.top, flyout_radii.bottom);"));
+      const exitFnStart = outVts.indexOf("void VerticalTabStripRegionView::HandleMouseExited() {");
+      assert.ok(exitFnStart >= 0, "HandleMouseExited must exist");
+      const exitFnEnd = outVts.indexOf("\n}", exitFnStart);
+      const exitBody = outVts.slice(exitFnStart, exitFnEnd + 2);
+      const guardCount = (exitBody.match(/GetBoundsInScreen\(\)\.Contains\(/g) || []).length;
+      assert.strictEqual(guardCount, 1, `HandleMouseExited must contain exactly 1 WS_CHILD guard, got ${guardCount}`);
       assert.ok(outVts.includes("bool VerticalTabStripRegionView::ShouldShowResizeArea() const {\n  if (zan::IsShellEnabled() &&"));
       assert.ok(outVts.includes("it->second->Start(vts->GetWidget()->GetNativeWindow());"));
       assert.ok(outVts.includes("browser_view->browser(), state_controller_, this"));
       assert.ok(outVts.includes("!zan::IsMemberBrowser(browser_view->browser())"));
       assert.ok(outVts.includes("zan::RegisterMemberShellPromoter("));
       assert.ok(outVts.includes("resize_area_->SetVisible(false);"));
-      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V4"));
+      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V5"));
+      assert.ok(outGn.includes('source_set("browser_view") {\n  sources = [ "browser_view.cc" ]\n  public_deps = [ ":browser_view_header" ]\n  deps = [\n    "//chrome/browser/ui/zan",'));
       assert.ok(outGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
       assert.ok(outGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
       results.push({ outVts, outGn });
@@ -800,7 +881,8 @@ bool BrowserView::CanMaximize() const {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
-  assert.strictEqual(results[1].outVts, results[0].outVts, "VTS upgrade must be byte-identical to cold patch");
+  assert.strictEqual(results[1].outVts, results[0].outVts, "VTS pre-unit0 upgrade must be byte-identical to cold patch");
+  assert.strictEqual(results[2].outVts, results[0].outVts, "VTS V4 warm upgrade must be byte-identical to cold patch");
   assert.strictEqual(results[1].outGn, results[0].outGn, "frame/BUILD.gn upgrade must be byte-identical to cold patch");
 });
 
@@ -853,8 +935,8 @@ void BrowserCommandController::HandleCommandWithDisposition(
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -925,8 +1007,8 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -998,8 +1080,8 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   }
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1124,7 +1206,7 @@ for (const stateCase of ["legacy", "truncated"]) {
   });
 }
 
-test("multi_contents_view.cc warm V2 -> V3 upgrade matches cold patch byte-for-byte", () => {
+test("multi_contents_view.cc warm V2 -> V4 upgrade matches cold patch byte-for-byte", () => {
   const v2WarmMcv = `
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
@@ -1198,11 +1280,17 @@ void MultiContentsView::OnThemeChanged() {
   UpdateContentsBorderAndOverlay();
 }
 
+const gfx::RoundedCornersF& MultiContentsView::GetBackgroundRadii() const {
+  return background_view_->GetRoundedCorners();
+}
+
 void MultiContentsView::SetBackgroundRadii(const gfx::RoundedCornersF& radii) {
   if (radii == GetBackgroundRadii()) {
     return;
   }
+
   background_view_->SetRoundedCorners(radii);
+
   if (!IsInSplitView()) {
     const bool zan_inset =
         zan::IsShellEnabled() && browser_view_ &&
@@ -1313,9 +1401,10 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
         path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"),
         "utf8"
       );
-      assert.ok(patched.includes("ZAN_ARC_INSET_FRAME_V3"));
+      assert.ok(patched.includes("ZAN_ARC_INSET_FRAME_V4"));
       assert.ok(!patched.includes("ZanMcvFrameColorSubs"));
       assert.ok(patched.includes("ZanMcvStates()"));
+      assert.ok(patched.includes("requested_bg_radii"));
       assert.ok(patched.includes("corner_masks->AttachToHost(this)"));
       outPair.push(patched);
       const log2 = runApply(dir);
@@ -1324,5 +1413,5 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
-  assert.strictEqual(outPair[1], outPair[0], "V2 -> V3 warm upgrade must be byte-identical to cold patch");
+  assert.strictEqual(outPair[1], outPair[0], "V2 -> V4 warm upgrade must be byte-identical to cold patch");
 });

@@ -1334,6 +1334,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
     return false;
   }
   attached_to_host_view_ = true;
+  OnHostBoundsChanged();
   if (state_controller_) {
     collapse_subscription_ = state_controller_->RegisterOnCollapseChanged(
         base::BindRepeating(
@@ -1370,8 +1371,23 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
   }
   void* native_view = ZanInvarLoader::Get()->native_view()(surface_id_);
   if (native_view) {
-    SyncInvarNativeViewBoundsPlatform(host_view_, native_view);
+    SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
+                                      flyout_top_corner_radius_dip_,
+                                      flyout_bottom_corner_radius_dip_);
   }
+}
+
+void ZanInvarSidebar::SetFlyoutCornerRadii(int top_radius_dip,
+                                           int bottom_radius_dip) {
+  const int clamped_top = top_radius_dip > 0 ? top_radius_dip : 0;
+  const int clamped_bottom = bottom_radius_dip > 0 ? bottom_radius_dip : 0;
+  if (flyout_top_corner_radius_dip_ == clamped_top &&
+      flyout_bottom_corner_radius_dip_ == clamped_bottom) {
+    return;
+  }
+  flyout_top_corner_radius_dip_ = clamped_top;
+  flyout_bottom_corner_radius_dip_ = clamped_bottom;
+  OnHostBoundsChanged();
 }
 
 base::DictValue ZanInvarSidebar::BuildOverlaySnapshot(
@@ -1852,7 +1868,19 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "toggleSidebar") {
     if (state_controller_) {
-      state_controller_->RequestCollapse(!state_controller_->IsCollapsed());
+      SidebarCollapseState cur = SidebarCollapseState::kExpanded;
+      switch (state_controller_->GetCollapseState()) {
+        case tabs::VerticalTabStripCollapseState::kCollapsed:
+          cur = SidebarCollapseState::kCollapsed;
+          break;
+        case tabs::VerticalTabStripCollapseState::kCollapsing:
+          cur = SidebarCollapseState::kCollapsing;
+          break;
+        case tabs::VerticalTabStripCollapseState::kExpanded:
+          cur = SidebarCollapseState::kExpanded;
+          break;
+      }
+      state_controller_->RequestCollapse(ComputeNextCollapsedOnToggle(cur));
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }

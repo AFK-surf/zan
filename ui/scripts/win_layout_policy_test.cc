@@ -54,6 +54,57 @@ void TestSidebarThreeStateAndOccupiedWidth() {
   assert(zan::OccupiedSidebarWidthDip(/*is_collapsed=*/true, 240) == 0);
   assert(zan::OccupiedSidebarWidthDip(/*is_collapsed=*/false, 240) == 240);
   assert(zan::OccupiedSidebarWidthDip(/*is_collapsed=*/false, -10) == 0);
+
+  // Rapid Toggle Sidebar policy: kExpanded collapses; BOTH kCollapsed and
+  // mid-flight kCollapsing resolve to expanded so the 2nd click never drops.
+  assert(zan::ComputeNextCollapsedOnToggle(zan::SidebarCollapseState::kExpanded) == true);
+  assert(zan::ComputeNextCollapsedOnToggle(zan::SidebarCollapseState::kCollapsing) == false);
+  assert(zan::ComputeNextCollapsedOnToggle(zan::SidebarCollapseState::kCollapsed) == false);
+
+  // Smooth slide-out & flyout card geometry (including unequal top/bottom radii):
+  // 1) Collapsed 0 DIP or member browser -> hidden cleanly.
+  const auto hidden0 = zan::ComputeSidebarShellLayout(0, 800, 0, 2, 240, 240, false, false, false, 12, 6);
+  assert(!hidden0.visible);
+  const auto member = zan::ComputeSidebarShellLayout(240, 800, 0, 5, 240, 240, true, false, false, 12, 6);
+  assert(!member.visible);
+
+  // 2) Stationary docked wide (320 DIP): 1:1 width minus resize area, square corners.
+  const auto docked = zan::ComputeSidebarShellLayout(320, 800, 32, 5, 320, 240, false, false, false, 12, 6);
+  assert(docked.visible && docked.x == 0 && docked.y == 32 && docked.w == 315 &&
+         docked.h == 768 && docked.flyout_top_corner_radius_dip == 0 &&
+         docked.flyout_bottom_corner_radius_dip == 0);
+
+  // 3) Mid-collapse tail (< 80 DIP, e.g. 40 DIP): stays visible at full docked
+  //    width and slides off the leading edge (no squishing, no < 80 DIP pop).
+  const auto mid_collapse = zan::ComputeSidebarShellLayout(40, 800, 0, 2, 240, 240, false, false, true, 12, 6);
+  assert(mid_collapse.visible && mid_collapse.w == 238 &&
+         mid_collapse.x == 38 - 238 && mid_collapse.x + mid_collapse.w == 38 &&
+         mid_collapse.flyout_top_corner_radius_dip == 0 &&
+         mid_collapse.flyout_bottom_corner_radius_dip == 0);
+
+  // 4) Hover flyout after user resized docked sidebar wider (320 DIP):
+  //    flyout targets default 240 DIP so full flyout lands at x=0 (not -80!)
+  //    and preserves independent top/bottom trailing corner radii (e.g. 12 / 6).
+  const auto flyout_full = zan::ComputeSidebarShellLayout(240, 800, 0, 2, 320, 240, false, true, false, 12, 6);
+  assert(flyout_full.visible && flyout_full.x == 0 && flyout_full.w == 240 &&
+         flyout_full.flyout_top_corner_radius_dip == 12 &&
+         flyout_full.flyout_bottom_corner_radius_dip == 6);
+
+  // 5) Hover flyout closing tail (30 DIP): stays rounded & slides smoothly to 0.
+  const auto flyout_tail = zan::ComputeSidebarShellLayout(30, 800, 0, 2, 320, 240, false, true, true, 12, 6);
+  assert(flyout_tail.visible && flyout_tail.w == 240 && flyout_tail.x == -210 &&
+         flyout_tail.x + flyout_tail.w == 30 &&
+         flyout_tail.flyout_top_corner_radius_dip == 12 &&
+         flyout_tail.flyout_bottom_corner_radius_dip == 6);
+
+  // 6) Physical trailing corner extraction from CustomCornersBackground::GetRoundedCornerRadii()
+  //    for asymmetric kTopCorner=-1 (12 DIP) vs kBottomCorner=-0.5 (6 DIP) in LTR & RTL:
+  const auto ltr_asym = zan::SelectTrailingCornerRadiiDip(0.0, 12.0, 6.0, 0.0, /*is_rtl=*/false);
+  assert(ltr_asym.top == 12 && ltr_asym.bottom == 6);
+  const auto rtl_asym = zan::SelectTrailingCornerRadiiDip(12.0, 0.0, 0.0, 6.0, /*is_rtl=*/true);
+  assert(rtl_asym.top == 12 && rtl_asym.bottom == 6);
+  const auto rtl_zero = zan::SelectTrailingCornerRadiiDip(0.0, 12.0, 6.0, 0.0, /*is_rtl=*/true);
+  assert(rtl_zero.top == 0 && rtl_zero.bottom == 0);
 }
 
 void TestLeftEdgeFlyoutTrigger() {
@@ -70,6 +121,13 @@ void TestLeftEdgeFlyoutTrigger() {
   // Dragging text across the left edge MUST NOT pop flyout.
   assert(!zan::IsPointInLeftEdgeTrigger(0, 400, 800, true));
   assert(!zan::IsPointInLeftEdgeTrigger(1, 400, 800, true));
+
+  // RTL leading edge is the RIGHT edge [width - 2, width): x=999 triggers, x=1 does NOT.
+  assert(zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, false, true));
+  assert(zan::IsPointInLeadingEdgeTrigger(998, 400, 1000, 800, false, true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(997, 400, 1000, 800, false, true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(1, 400, 1000, 800, false, true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, true, true));
 }
 
 void TestCompactHeaderContrast() {

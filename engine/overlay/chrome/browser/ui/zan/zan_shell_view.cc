@@ -11,6 +11,7 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/sessions/core/session_id.h"
@@ -115,6 +116,21 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   SyncInsets();
 }
 
+void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
+                                        int bottom_radius_dip) {
+  const int clamped_top = top_radius_dip > 0 ? top_radius_dip : 0;
+  const int clamped_bottom = bottom_radius_dip > 0 ? bottom_radius_dip : 0;
+  if (flyout_top_corner_radius_dip_ == clamped_top &&
+      flyout_bottom_corner_radius_dip_ == clamped_bottom) {
+    return;
+  }
+  flyout_top_corner_radius_dip_ = clamped_top;
+  flyout_bottom_corner_radius_dip_ = clamped_bottom;
+  if (invar_sidebar_) {
+    invar_sidebar_->SetFlyoutCornerRadii(clamped_top, clamped_bottom);
+  }
+}
+
 bool ZanShellView::IsPointInDraggableRegion(
     const gfx::Point& point_in_shell_view) const {
   return draggable_region_.contains(point_in_shell_view.x(),
@@ -194,7 +210,19 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   }
   if (action == "toggle_sidebar") {
     if (state_controller_) {
-      state_controller_->RequestCollapse(!state_controller_->IsCollapsed());
+      SidebarCollapseState cur = SidebarCollapseState::kExpanded;
+      switch (state_controller_->GetCollapseState()) {
+        case tabs::VerticalTabStripCollapseState::kCollapsed:
+          cur = SidebarCollapseState::kCollapsed;
+          break;
+        case tabs::VerticalTabStripCollapseState::kCollapsing:
+          cur = SidebarCollapseState::kCollapsing;
+          break;
+        case tabs::VerticalTabStripCollapseState::kExpanded:
+          cur = SidebarCollapseState::kExpanded;
+          break;
+      }
+      state_controller_->RequestCollapse(ComputeNextCollapsedOnToggle(cur));
       return true;
     }
     return false;

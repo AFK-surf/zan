@@ -519,12 +519,12 @@ int main() {
 """
 
 
-def run_mcv_v3_helper_probe(compiler: str, tmp_path: pathlib.Path):
-    """Extract and compile the REAL `v3HelpersBlock` from `apply-patches.mjs`."""
+def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
+    """Extract and compile the REAL `v4HelpersBlock` from `apply-patches.mjs`."""
     js = APPLY_PATCHES.read_text(encoding="utf-8")
-    marker = "const v3HelpersBlock = `"
+    marker = "const v4HelpersBlock = `"
     start = js.index(marker) + len(marker)
-    end = js.index("`;\n\n    const applyToV3", start)
+    end = js.index("`;\n\n    const applyToV4", start)
     helpers_cpp = js[start:end]
 
     probe_src = f"""
@@ -667,6 +667,9 @@ class View {{
   StubLayer* layer() const {{ return &layer_storage; }}
   int invalidate_count = 0;
   void InvalidateLayout() {{ ++invalidate_count; }}
+  gfx::RoundedCornersF bg_radii;
+  const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
+  void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
 }};
 }}  // namespace views
 
@@ -698,6 +701,12 @@ struct ContentsContainerView {{
   gfx::RoundedCornersF last_corners;
   ContentsWebView* contents_view() {{ return &cw; }}
   void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ last_corners = r; }}
+}};
+
+struct MultiContentsBackgroundView : views::View {{
+  gfx::RoundedCornersF bg_radii;
+  const gfx::RoundedCornersF& GetRoundedCorners() const {{ return bg_radii; }}
+  void SetRoundedCorners(const gfx::RoundedCornersF& r) {{ bg_radii = r; }}
 }};
 
 struct MultiContentsView : views::View {{
@@ -740,7 +749,9 @@ void check(bool cond, const char* msg) {{
 
 int main() {{
   MultiContentsView mcv;
-  views::View bg;
+  MultiContentsBackgroundView bg_storage;
+  raw_ptr<MultiContentsBackgroundView> bg_ptr(&bg_storage);
+  MultiContentsBackgroundView& bg = bg_storage;
   BrowserView bv;
   ContentsContainerView c0, c1;
   std::array<ContentsContainerView*, 2> containers{{&c0, &c1}};
@@ -750,8 +761,9 @@ int main() {{
   state->frame_color_token = 42;
   state->corner_masks = std::make_unique<zan::ZanInsetCornerMasks>();
   auto sync_now = [&](bool is_in_split, bool allow_inv, bool sync_obs = true) {{
+    // Pass raw_ptr<MultiContentsBackgroundView> directly — exact M159 call shape!
     SyncZanInsetFrameVisuals(
-        &mcv, &bg, &bv, containers, is_in_split,
+        &mcv, bg_ptr, &bv, containers, is_in_split,
         MultiContentsView::kSplitViewContentRoundedCorners,
         gfx::RoundedCornersF(0.0f), c0.contents_view(), allow_inv, sync_obs);
   }};
@@ -856,6 +868,27 @@ int main() {{
   bg.layer()->textured = false;
   c0.cw.SetBackgroundVisible(true);
 
+  // 5d. P2 #4 (#D3E3FD top-left 4 DIP blue corner leak): in Zan inset mode,
+  //     MultiContentsBackgroundView stays square (0 DIP) while requested_bg_radii
+  //     preserves Chromium's requested 4 DIP radii and restores it on fullscreen.
+  ZanMcvState* st = GetZanMcvState(&mcv);
+  st->requested_bg_radii = gfx::RoundedCornersF(4.0f);
+  bg.SetRoundedCorners(gfx::RoundedCornersF(4.0f));
+  bv.fullscreen = false;
+  sync_now(false, true);
+  check(bg.GetRoundedCorners() == gfx::RoundedCornersF(0.0f),
+        "Zan inset clears MultiContentsBackgroundView rounded corners to 0 DIP");
+  check(st->requested_bg_radii == gfx::RoundedCornersF(4.0f),
+        "Requested background radii preserved in ZanMcvState");
+  bv.fullscreen = true;
+  sync_now(false, true);
+  check(bg.GetRoundedCorners() == gfx::RoundedCornersF(4.0f),
+        "Fullscreen restores requested MultiContentsBackgroundView radii");
+  bv.fullscreen = false;
+  sync_now(false, true);
+  check(bg.GetRoundedCorners() == gfx::RoundedCornersF(0.0f),
+        "Exiting fullscreen re-squares MultiContentsBackgroundView");
+
   // 6. DestroyZanMcvState unregisters callback, detaches masks, and disconnects observers
   DestroyZanMcvState(&mcv);
   check(zan::g_unregister_calls == 1, "DestroyZanMcvState unregisters frame callback");
@@ -863,12 +896,12 @@ int main() {{
   check(wc.observers.size() == 1, "DestroyZanMcvState unregisters WebContentsObserver");
   c0.cw.SetWebContents(nullptr);
 
-  std::printf("MCV_V3_HELPER_PROBE_PASS checks=%d\\n", g_mcv_checks);
+  std::printf("MCV_V4_HELPER_PROBE_PASS checks=%d\\n", g_mcv_checks);
   return 0;
 }}
 """
-    mcv_src = tmp_path / "mcv_v3_probe.cc"
-    mcv_exe = tmp_path / ("mcv_v3_probe.exe" if platform.system() == "Windows" else "mcv_v3_probe")
+    mcv_src = tmp_path / "mcv_v4_probe.cc"
+    mcv_exe = tmp_path / ("mcv_v4_probe.exe" if platform.system() == "Windows" else "mcv_v4_probe")
     mcv_src.write_text(probe_src, encoding="utf-8")
     cmd = [
         compiler,
@@ -960,8 +993,8 @@ def main():
         res2 = subprocess.run([str(rt_exe)], check=True, capture_output=True, text=True)
         print(res2.stdout.strip())
 
-        # 3. Real extracted `multi_contents_view.cc` V3 anonymous-namespace helpers
-        run_mcv_v3_helper_probe(compiler, tmp_path)
+        # 3. Real extracted `multi_contents_view.cc` V4 anonymous-namespace helpers
+        run_mcv_v4_helper_probe(compiler, tmp_path)
         print("INSET_CORNER_MASKS_TEST_PASS")
 
 
