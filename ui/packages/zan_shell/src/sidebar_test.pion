@@ -3775,3 +3775,396 @@ test "Cycle 4: streaming JSON decoder parity (100-tab, escapes, surrogates, fiel
   debug_assert(parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":true}} trailing") is None, "overlayOnly trailing garbage returns None")
   debug_assert(parse_overlay_only_json("{\"overlayOnly\":true,\"overlay\":{\"open\":true,\"bad\":1.}}") is None, "overlayOnly malformed number returns None")
 }
+
+test "Zen sidebar right-click context menu (Tab, Favorite, Folder item) passes Apple UI Light/Dark, contrast=0, short viewport scroll, RPCs, Escape/zombie guards, and deleted-Space orphan tab drag" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(401, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let make_snap = fn(dark : Bool, active_space : String, tabs_json : String, favs_json : String) -> String {
+    "{\"activeProfileId\":\"Default\",\"darkMode\":" +
+    (if dark { "true" } else { "false" }) +
+    ",\"activeSpaceId\":\"" + active_space + "\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Personal\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"ci-1\",\"title\":\"Saved Guide\",\"url\":\"https://docs.example.com/guide\"}]}],\"favorites\":[" +
+    favs_json +
+    "],\"tabs\":[" +
+    tabs_json +
+    "]}"
+  }
+  let base_tabs =
+    "{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example.com\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
+    "{\"id\":2,\"title\":\"Orphan Tab\",\"url\":\"https://orphan.example.com\",\"spaceId\":\"sp-deleted\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
+    "{\"id\":3,\"title\":\"Blank Tab\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}," +
+    "{\"id\":4,\"title\":\"Target Tab\",\"url\":\"https://target.example.com\",\"spaceId\":\"sp-a\",\"pinned\":false,\"muted\":false,\"inSplit\":false}"
+  let base_favs = "{\"id\":\"99\",\"title\":\"Fav Site\",\"url\":\"https://fav.example.com\"}"
+  store.apply_snapshot(parse_snapshot_json(make_snap(false, "sp-a", base_tabs, base_favs)))
+
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  t.run_for(250.0)
+  t.draw()
+
+  // 1. Deleted-Space orphan tab (#2 with spaceId="sp-deleted") stays draggable in Space A Today list!
+  let r2 = t.get(view::Role::Button, label="Orphan Tab").rect
+  let r4 = t.get(view::Role::Button, label="Target Tab").rect
+  t.move_to(r2.0 + r2.2 * 0.4, r2.1 + r2.3 * 0.5)
+  t.press_at(r2.0 + r2.2 * 0.4, r2.1 + r2.3 * 0.5)
+  t.hold_move(r4.0 + r4.2 * 0.4, r4.1 + 4.0)
+  t.draw()
+  debug_assert(shell_ui::shell_tab_drag_active(), "orphan tab from deleted Space must remain draggable")
+  t.release(r4.0 + r4.2 * 0.4, r4.1 + 4.0)
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(calls.contains("moveTab:{\"id\":2,\"beforeId\":4}"), "dragging orphan tab #2 before #4 must emit moveTab: " + calls.join(","))
+
+  // 2. Right-clicking tab #2 opens Zen floating context menu with 0 contrast faults in Light & Dark!
+  calls.clear()
+  let r2b = t.get(view::Role::Button, label="Orphan Tab").rect
+  t.right_click(r2b.0 + r2b.2 * 0.4, r2b.1 + r2b.3 * 0.5)
+  t.draw()
+  t.run_for(200.0)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "tab" && store.context_menu_target_id.get() == "2", "right-click opens tab context menu")
+  lg::assert_apple_ui(t, label="zan-ctx-menu-tab-light")
+  debug_assert(t.contrast_faults().length() == 0, "tab context menu Light contrast faults must be 0: " + t.contrast_faults().join("; "))
+
+  // Switch to Dark mode with menu open: 0 contrast faults at 0ms & settled!
+  store.apply_snapshot(parse_snapshot_json(make_snap(true, "sp-a", base_tabs, base_favs)))
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "tab context menu Dark 0ms contrast faults must be 0: " + t.contrast_faults().join("; "))
+  t.run_for(200.0)
+  t.draw()
+  lg::assert_apple_ui(t, label="zan-ctx-menu-tab-dark")
+  debug_assert(t.contrast_faults().length() == 0, "tab context menu Dark settled contrast faults must be 0: " + t.contrast_faults().join("; "))
+  store.apply_snapshot(parse_snapshot_json(make_snap(false, "sp-a", base_tabs, base_favs)))
+  t.draw()
+
+  // Move to Folder inline submenu dispatches moveTabToFolder and closes menu:
+  t.act(view::Role::Button, view::Action::Activate, label="Move to Folder")
+  t.draw()
+  t.act(view::Role::Button, view::Action::Activate, label="Move to Folder Docs")
+  t.draw()
+  debug_assert(calls.contains("moveTabToFolder:{\"id\":2,\"folderId\":\"fld-1\",\"spaceId\":\"sp-a\"}"), "Move to Folder dispatches moveTabToFolder: " + calls.join(","))
+  debug_assert(store.context_menu_kind.get() == "", "executing menu action closes context menu")
+
+  // Copy URL dispatches copyText with toast, Reload activates inactive tab then reloads,
+  // Mute/Pin/Split/Duplicate/Archive/Close/Reopen all dispatch exact RPCs:
+  let open_tab2_menu = fn() -> Unit {
+    calls.clear()
+    let b = t.get(view::Role::Button, label="Orphan Tab").rect
+    t.right_click(b.0 + b.2 * 0.4, b.1 + b.3 * 0.5)
+    t.draw()
+  }
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Copy URL")
+  debug_assert(calls.contains("copyText:{\"text\":\"https://orphan.example.com\",\"toast\":\"Copied current URL!\"}"), "Copy URL dispatches copyText with toast: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Reload Tab")
+  debug_assert(calls.contains("activateTab:{\"id\":2}") && calls.contains("executeCommand:{\"command\":\"reload\"}"), "Reload Tab activates inactive target then reloads: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Mute Tab")
+  debug_assert(calls.contains("setTabMuted:{\"id\":2,\"muted\":true}"), "Mute Tab dispatches setTabMuted: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Pin Tab")
+  debug_assert(calls.contains("setTabPinned:{\"id\":2,\"pinned\":true}"), "Pin Tab dispatches setTabPinned: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Add Split View")
+  debug_assert(calls.contains("toggleSplit:{\"id\":2}"), "Add Split View dispatches toggleSplit with id: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Duplicate Tab")
+  debug_assert(calls.contains("duplicateTab:{\"id\":2}"), "Duplicate Tab dispatches duplicateTab: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Add to Favorites")
+  debug_assert(calls.contains("addFavorite:{\"url\":\"https://orphan.example.com\",\"title\":\"Orphan Tab\"}"), "Add to Favorites dispatches addFavorite: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Archive Tab")
+  debug_assert(calls.contains("archiveTab:{\"id\":2}"), "Archive Tab dispatches archiveTab: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Close Tab")
+  debug_assert(calls.contains("closeTab:{\"id\":2}"), "Close Tab dispatches closeTab: " + calls.join(","))
+
+  open_tab2_menu()
+  t.act(view::Role::Button, view::Action::Activate, label="Reopen Closed Tab")
+  debug_assert(calls.contains("executeCommand:{\"command\":\"restoreTab\"}"), "Reopen Closed Tab dispatches restoreTab: " + calls.join(","))
+
+  // 3. Blank tab (#3 chrome://newtab/) hides Copy URL & Add to Favorites:
+  let r3 = t.get(view::Role::Button, label="Blank Tab").rect
+  t.right_click(r3.0 + r3.2 * 0.4, r3.1 + r3.3 * 0.5)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Copy URL") is None, "chrome://newtab/ hides Copy URL")
+  debug_assert(t.query(view::Role::Button, label="Add to Favorites") is None, "chrome://newtab/ hides Add to Favorites")
+
+  // Escape dismisses context menu cleanly:
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "Escape dismisses sidebar context menu")
+
+  // 4. Right-clicking numeric-ID Favorite tile ("99") opens favorite menu (never confused with Tab ID):
+  calls.clear()
+  let rf = t.get(view::Role::Button, label="Fav Site").rect
+  t.right_click(rf.0 + rf.2 * 0.5, rf.1 + rf.3 * 0.5)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "favorite" && store.context_menu_target_id.get() == "99", "numeric favorite ID opens favorite context menu")
+  t.act(view::Role::Button, view::Action::Activate, label="Copy URL")
+  debug_assert(calls.contains("copyText:{\"text\":\"https://fav.example.com\",\"toast\":\"Copied current URL!\"}"), "Favorite Copy URL dispatches copyText with toast: " + calls.join(","))
+
+  t.right_click(rf.0 + rf.2 * 0.5, rf.1 + rf.3 * 0.5)
+  t.draw()
+  calls.clear()
+  t.act(view::Role::Button, view::Action::Activate, label="Remove from Favorites")
+  debug_assert(calls.contains("removeFavorite:{\"id\":\"99\"}"), "Favorite Remove dispatches removeFavorite: " + calls.join(","))
+
+  // 5. Right-clicking unloaded saved folder bookmark ("Saved Guide") opens fitem menu:
+  calls.clear()
+  let rfi = t.get(view::Role::Button, label="Saved Guide").rect
+  t.right_click(rfi.0 + rfi.2 * 0.4, rfi.1 + rfi.3 * 0.5)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "fitem", "saved folder bookmark opens fitem context menu")
+  t.act(view::Role::Button, view::Action::Activate, label="Open Tab")
+  debug_assert(calls.contains("createTab:{\"url\":\"https://docs.example.com/guide\"}"), "fitem Open Tab dispatches createTab: " + calls.join(","))
+
+  // 6. Zombie guards & short 240x320 viewport clamp:
+  t.resize(240.0, 320.0)
+  t.draw()
+  open_tab2_menu()
+  t.run_for(100.0)
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "short 240x320 context menu contrast faults must be 0: " + t.contrast_faults().join("; "))
+  // Deleting target tab #2 auto-closes context menu:
+  store.apply_snapshot(parse_snapshot_json(make_snap(false, "sp-a", "{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example.com\",\"spaceId\":\"sp-a\"}", base_favs)))
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "deleting target tab auto-closes context menu")
+
+  // Switching Space auto-closes context menu:
+  store.apply_snapshot(parse_snapshot_json(make_snap(false, "sp-a", base_tabs, base_favs)))
+  t.resize(240.0, 800.0)
+  t.draw()
+  open_tab2_menu()
+  debug_assert(store.context_menu_kind.get() == "tab", "context menu reopened before space switch")
+  store.apply_snapshot(parse_snapshot_json(make_snap(false, "sp-b", base_tabs, base_favs)))
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "switching Space auto-closes context menu")
+  t.dispose()
+}
+
+test "PR #121 R2 Astra probes: backdrop click-catch, moved-Space & implicit-Space cleanup, 55-folder virtualized submenu fanout<=64, LIFO Escape, blank-tab Move hide, and cross-profile orphan drag" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(122, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=1024.0,
+    theme=lg::ui_theme,
+  )
+
+  let favs8 =
+    "[{\"id\":\"f1\",\"title\":\"F1\",\"url\":\"https://f1.example/\"},{\"id\":\"f2\",\"title\":\"F2\",\"url\":\"https://f2.example/\"},{\"id\":\"f3\",\"title\":\"F3\",\"url\":\"https://f3.example/\"},{\"id\":\"f4\",\"title\":\"F4\",\"url\":\"https://f4.example/\"},{\"id\":\"f5\",\"title\":\"F5\",\"url\":\"https://f5.example/\"},{\"id\":\"f6\",\"title\":\"F6\",\"url\":\"https://f6.example/\"},{\"id\":\"f7\",\"title\":\"F7\",\"url\":\"https://f7.example/\"},{\"id\":\"f8\",\"title\":\"F8\",\"url\":\"https://f8.example/\"}]"
+  let make_r2_snap = fn(active_sp : String, tabs_json : String, folders_json : String) -> String {
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{active_sp}\",\"activeTabId\":1,\"activeUrl\":\"https://a1.example/\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Default\",\"active\":true},{\"id\":\"Other\",\"name\":\"Other\",\"active\":false}],\"spaces\":[{\"id\":\"sp-a\",\"name\":\"A\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"B\",\"profileId\":\"Default\"},{\"id\":\"sp-other\",\"name\":\"OtherSp\",\"profileId\":\"Other\"}],\"favorites\":\{favs8},\"folders\":\{folders_json},\"tabs\":[\{tabs_json}]}"
+  }
+
+  let folders1 = "[{\"id\":\"fl1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[]}]"
+  let tabs_base =
+    "{\"id\":1,\"title\":\"A1\",\"url\":\"https://a1.example/\",\"spaceId\":\"sp-a\"},{\"id\":2,\"title\":\"Blank\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\"},{\"id\":3,\"title\":\"NewTab\",\"url\":\"chrome://newtab/\",\"spaceId\":\"sp-a\"},{\"id\":4,\"title\":\"CrossProfOrphan\",\"url\":\"https://orphan.example/\",\"spaceId\":\"sp-other\"},{\"id\":5,\"title\":\"A5\",\"url\":\"https://a5.example/\",\"spaceId\":\"sp-a\"}"
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("", tabs_base, folders1)))
+  t.draw()
+
+  // 1. Backdrop click catch: clicking (2,2) or over Favorite F4 closes menu with 0 underlying RPCs.
+  let open_a1 = fn() -> Unit {
+    let r = t.get(view::Role::Button, label="A1").rect
+    t.right_click(r.0 + r.2 * 0.4, r.1 + r.3 * 0.5)
+    t.draw()
+  }
+  open_a1()
+  debug_assert(store.context_menu_kind.get() == "tab", "A1 right-click opens menu")
+  calls.clear()
+  t.tap(2.0, 2.0)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "backdrop click at (2,2) closes context menu")
+  debug_assert(calls.length() == 0, "backdrop click at (2,2) leaks 0 RPCs: " + calls.join(","))
+
+  open_a1()
+  let rf4 = t.get(view::Role::Button, label="F4").rect
+  calls.clear()
+  t.tap(rf4.0 + rf4.2 * 0.5, rf4.1 + rf4.3 * 0.5)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "backdrop click over Favorite F4 closes context menu")
+  debug_assert(calls.length() == 0, "backdrop click over Favorite F4 must not trigger createTab: " + calls.join(","))
+
+  // 2. LIFO Escape: 1st Escape collapses Move to Folder submenu, 2nd Escape closes main menu.
+  open_a1()
+  t.act(view::Role::Button, view::Action::Activate, label="Move to Folder")
+  t.draw()
+  debug_assert(store.context_menu_folders_open.get(), "Move to Folder submenu expanded")
+  t.key(ui::key_escape, mods=0)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "tab" && !store.context_menu_folders_open.get(), "1st Escape collapses submenu while keeping main menu open")
+  t.key(ui::key_escape, mods=0)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "2nd Escape closes main context menu")
+
+  // 3. Blank / New Tab pages hide Move to Folder (host rejects invalid_url).
+  let r_blank = t.get(view::Role::Button, label="Blank").rect
+  t.right_click(r_blank.0 + r_blank.2 * 0.4, r_blank.1 + r_blank.3 * 0.5)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "tab", "Blank tab opens menu")
+  debug_assert(t.find("Move to Folder") is None, "about:blank must hide Move to Folder")
+  store.close_context_menu()
+  t.draw()
+  let r_ntp = t.get(view::Role::Button, label="NewTab").rect
+  t.right_click(r_ntp.0 + r_ntp.2 * 0.4, r_ntp.1 + r_ntp.3 * 0.5)
+  t.draw()
+  debug_assert(t.find("Move to Folder") is None, "chrome://newtab/ must hide Move to Folder")
+  store.close_context_menu()
+  t.draw()
+
+  // 4. Implicit Space "" (resolved to sp-a) -> explicit sp-b auto-closes menu;
+  //    moving target tab #1 from sp-a -> sp-b also auto-closes menu.
+  open_a1()
+  debug_assert(store.context_menu_kind.get() == "tab", "A1 menu open under implicit sp-a")
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-b", tabs_base, folders1)))
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "implicit sp-a -> explicit sp-b switch auto-closes menu")
+
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", tabs_base, folders1)))
+  t.draw()
+  open_a1()
+  let tabs_moved =
+    "{\"id\":1,\"title\":\"A1\",\"url\":\"https://a1.example/\",\"spaceId\":\"sp-b\"},{\"id\":2,\"title\":\"Blank\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\"},{\"id\":5,\"title\":\"A5\",\"url\":\"https://a5.example/\",\"spaceId\":\"sp-a\"}"
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", tabs_moved, folders1)))
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "moving target tab to another Space auto-closes menu")
+
+  // 5. Orphan tab pointing to another Profile's Space ("sp-other") stays draggable in Today!
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", tabs_base, folders1)))
+  t.draw()
+  calls.clear()
+  let r_orph = t.get(view::Role::Button, label="CrossProfOrphan").rect
+  let r_a5 = t.get(view::Role::Button, label="A5").rect
+  t.drag(r_orph.0 + r_orph.2 * 0.4, r_orph.1 + r_orph.3 * 0.5, r_a5.0 + r_a5.2 * 0.4, r_a5.1 + r_a5.3 * 0.85, steps=12)
+  t.draw()
+  let mut saw_orphan_move = false
+  for c in calls {
+    if c.starts_with("moveTab:{\"id\":4,") {
+      saw_orphan_move = true
+    }
+  }
+  debug_assert(saw_orphan_move, "cross-profile Space orphan tab must remain draggable in Today: " + calls.join(","))
+
+  // 6. 100 tabs + 55 folders: expanding Move to Folder, muting target tab, and pressing Escape
+  //    all pass default scroll_each_limit=50 and fanout_limit=64!
+  let mut f55_parts : Array[String] = []
+  for i in 1..<56 {
+    f55_parts.push("{\"id\":\"f\{i}\",\"name\":\"Folder \{i}\",\"spaceId\":\"sp-a\",\"collapsed\":true,\"items\":[]}")
+  }
+  let mut t100_parts : Array[String] = []
+  for i in 1..<101 {
+    t100_parts.push("{\"id\":\{i},\"title\":\"Tab \{i}\",\"url\":\"https://t\{i}.example/\",\"spaceId\":\"sp-a\",\"muted\":false}")
+  }
+  let folders55 = "[" + f55_parts.join(",") + "]"
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", t100_parts.join(","), folders55)))
+  t.resize(240.0, 800.0)
+  t.draw()
+  // With 55 folders above Today, open Tab 1's context menu directly (matching scrolled Tab 1)
+  // and verify expanding Move to Folder, muting Tab 1, and pressing Escape stay within limits.
+  store.context_menu_kind.set("tab")
+  store.context_menu_target_id.set("1")
+  store.context_menu_anchor_y.set(200.0)
+  store.context_menu_folders_open.set(false)
+  t.draw()
+  t.act(view::Role::Button, view::Action::Activate, label="Move to Folder")
+  t.draw()
+  debug_assert(store.context_menu_folders_open.get(), "55-folder virtualized submenu opened under scroll_each_limit=50")
+  // Mutate Tab 1 muted=true while 55-folder submenu is open: must stay well under fanout_limit=64.
+  t100_parts[0] = "{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://t1.example/\",\"spaceId\":\"sp-a\",\"muted\":true}"
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", t100_parts.join(","), folders55)))
+  t.draw()
+  t.key(ui::key_escape, mods=0)
+  t.draw()
+  debug_assert(!store.context_menu_folders_open.get() && store.context_menu_kind.get() == "tab", "Escape collapses 55-folder submenu under fanout_limit=64")
+  t.key(ui::key_escape, mods=0)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "2nd Escape closes menu under fanout_limit=64")
+
+  // 7. In-folder about:blank tab must ALSO hide Move to Folder (and Remove from Folder),
+  //    matching C++ moveTabToFolder's IsBlankOrInternalNewTab rejection!
+  let blank_in_folder_tabs =
+    "{\"id\":71,\"title\":\"Blank In Folder\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\",\"pinned\":true,\"folderId\":\"f1\"}," +
+    "{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}"
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", blank_in_folder_tabs, folders1)))
+  t.draw()
+  store.context_menu_kind.set("tab")
+  store.context_menu_target_id.set("71")
+  store.context_menu_anchor_y.set(160.0)
+  store.context_menu_folders_open.set(false)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Move to Folder") is None, "in-folder about:blank tab hides Move to Folder")
+  debug_assert(t.query(view::Role::Button, label="Remove from Folder") is None, "in-folder about:blank tab hides Remove from Folder")
+  debug_assert(t.query(view::Role::Button, label="Copy URL") is None, "in-folder about:blank tab hides Copy URL")
+
+  // 8. PR #127 R1 P2 regressions:
+  // (a) No-space ("") -> explicit "sp-a" AND implicit A ("") -> explicit "sp-a" close menu!
+  let no_sp_snap =
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\",\"activeTabId\":72,\"spaces\":[],\"folders\":[],\"tabs\":[{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"\"}]}"
+  store.apply_snapshot(parse_snapshot_json(no_sp_snap))
+  t.draw()
+  store.context_menu_kind.set("tab")
+  store.context_menu_target_id.set("72")
+  store.context_menu_anchor_y.set(160.0)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", "{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}", folders1)))
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "no-Space -> explicit sp-a closes open context menu")
+
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("", "{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}", folders1)))
+  t.draw()
+  store.context_menu_kind.set("tab")
+  store.context_menu_target_id.set("72")
+  store.context_menu_anchor_y.set(160.0)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", "{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}", folders1)))
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "implicit A -> explicit sp-a closes open context menu")
+
+  // (b) Vanished Move to Folder submenu (tab navigates to about:blank) clears folders_open so 1st Escape closes menu!
+  store.context_menu_kind.set("tab")
+  store.context_menu_target_id.set("72")
+  store.context_menu_anchor_y.set(160.0)
+  store.context_menu_folders_open.set(false)
+  t.draw()
+  t.act(view::Role::Button, view::Action::Activate, label="Move to Folder")
+  t.draw()
+  debug_assert(store.context_menu_folders_open.get(), "Move to Folder submenu opened")
+  store.apply_snapshot(parse_snapshot_json(make_r2_snap("sp-a", "{\"id\":72,\"title\":\"Blank Now\",\"url\":\"about:blank\",\"spaceId\":\"sp-a\"}", folders1)))
+  t.draw()
+  debug_assert(!store.context_menu_folders_open.get(), "navigating target tab to about:blank clears context_menu_folders_open")
+  t.key(ui::key_escape, mods=0)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "single Escape closes menu after Move to Folder vanishes")
+
+  // (c) Off-the-record / Guest snapshot hides store-backed mutations (Archive Tab, Add to Favorites, Move to Folder).
+  let otr_snap =
+    "{\"activeProfileId\":\"Default\",\"isOffTheRecord\":true,\"activeSpaceId\":\"sp-a\",\"activeTabId\":72,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Space A\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f1\",\"name\":\"Docs\",\"spaceId\":\"sp-a\",\"collapsed\":true,\"items\":[]}],\"tabs\":[{\"id\":72,\"title\":\"Normal Tab\",\"url\":\"https://ok.example/\",\"spaceId\":\"sp-a\"}]}"
+  store.apply_snapshot(parse_snapshot_json(otr_snap))
+  t.draw()
+  store.context_menu_kind.set("tab")
+  store.context_menu_target_id.set("72")
+  store.context_menu_anchor_y.set(160.0)
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Archive Tab") is None, "OTR hides Archive Tab")
+  debug_assert(t.query(view::Role::Button, label="Add to Favorites") is None, "OTR hides Add to Favorites")
+  debug_assert(t.query(view::Role::Button, label="Move to Folder") is None, "OTR hides Move to Folder")
+  debug_assert(t.query(view::Role::Button, label="Copy URL") is Some(_), "OTR keeps Copy URL")
+  debug_assert(t.query(view::Role::Button, label="Close Tab") is Some(_), "OTR keeps Close Tab")
+  t.dispose()
+}
