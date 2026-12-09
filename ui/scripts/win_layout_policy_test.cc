@@ -89,19 +89,34 @@ void TestSidebarThreeStateAndOccupiedWidth() {
          mid_collapse.flyout_bottom_corner_radius_dip == 0);
 
   // 4) Hover flyout after user resized docked sidebar wider (320 DIP):
-  //    flyout targets default 240 DIP so full flyout lands at x=0 (not -80!)
-  //    and preserves independent top/bottom trailing corner radii (e.g. 12 / 6).
-  const auto flyout_full = zan::ComputeSidebarShellLayout(240, 800, 0, 2, 320, 240, false, true, false, 12, 6);
+  //    flyout targets default 240 DIP so full flyout lands at x=0 (not -80!),
+  //    floats vertically by kZanFlyoutVerticalInsetDip (8 DIP top & bottom),
+  //    and enforces >= kZanFlyoutMinCornerRadiusDip (12 DIP) trailing radii
+  //    even when maximized M159 reports 0/6 DIP.
+  const auto flyout_full = zan::ComputeSidebarShellLayout(240, 800, 0, 2, 320, 240, false, true, false, 16, 6);
   assert(flyout_full.visible && flyout_full.x == 0 && flyout_full.w == 240 &&
-         flyout_full.flyout_top_corner_radius_dip == 12 &&
-         flyout_full.flyout_bottom_corner_radius_dip == 6);
+         flyout_full.y == 8 && flyout_full.h == 784 &&
+         flyout_full.flyout_top_corner_radius_dip == 16 &&
+         flyout_full.flyout_bottom_corner_radius_dip == 12);
+
+  // 4b) Maximized flyout with 0/0 upstream radii still renders a rounded card:
+  const auto flyout_max = zan::ComputeSidebarShellLayout(240, 1392, 0, 2, 240, 240, false, true, false, 0, 0);
+  assert(flyout_max.visible && flyout_max.x == 0 && flyout_max.y == 8 &&
+         flyout_max.w == 240 && flyout_max.h == 1376 &&
+         flyout_max.flyout_top_corner_radius_dip == 12 &&
+         flyout_max.flyout_bottom_corner_radius_dip == 12);
+
+  // 4c) Short window (shell_h <= 96 DIP) omits vertical inset so content stays readable:
+  const auto flyout_short = zan::ComputeSidebarShellLayout(240, 96, 0, 2, 240, 240, false, true, false, 0, 0);
+  assert(flyout_short.visible && flyout_short.y == 0 && flyout_short.h == 96);
 
   // 5) Hover flyout closing tail (30 DIP): stays rounded & slides smoothly to 0.
   const auto flyout_tail = zan::ComputeSidebarShellLayout(30, 800, 0, 2, 320, 240, false, true, true, 12, 6);
   assert(flyout_tail.visible && flyout_tail.w == 240 && flyout_tail.x == -210 &&
          flyout_tail.x + flyout_tail.w == 30 &&
+         flyout_tail.y == 8 && flyout_tail.h == 784 &&
          flyout_tail.flyout_top_corner_radius_dip == 12 &&
-         flyout_tail.flyout_bottom_corner_radius_dip == 6);
+         flyout_tail.flyout_bottom_corner_radius_dip == 12);
 
   // 6) Physical trailing corner extraction from CustomCornersBackground::GetRoundedCornerRadii()
   //    for asymmetric kTopCorner=-1 (12 DIP) vs kBottomCorner=-0.5 (6 DIP) in LTR & RTL:
@@ -114,11 +129,14 @@ void TestSidebarThreeStateAndOccupiedWidth() {
 }
 
 void TestLeftEdgeFlyoutTrigger() {
-  // Maximized/fullscreen: tight 4 DIP trigger [0, 4), no outer slop.
+  // Maximized/fullscreen: 6 DIP trigger [0, 6) matching the exact non-content
+  // inset border (zero webpage overlap); dwell allows 2 DIP outer slop [-2, 6).
+  assert(zan::kZanLeftEdgeHoverDwellMs == 35);
   assert(zan::IsPointInLeftEdgeTrigger(0, 0, 800, false));
   assert(zan::IsPointInLeftEdgeTrigger(1, 400, 800, false));
-  assert(zan::IsPointInLeftEdgeTrigger(3, 799, 800, false));
-  assert(!zan::IsPointInLeftEdgeTrigger(4, 400, 800, false));
+  assert(zan::IsPointInLeftEdgeTrigger(5, 799, 800, false));
+  assert(!zan::IsPointInLeftEdgeTrigger(6, 400, 800, false));
+  assert(!zan::IsPointInLeftEdgeTrigger(9, 400, 800, false));
   assert(!zan::IsPointInLeftEdgeTrigger(-1, 400, 800, false));
   // Out-of-height bounds rejected.
   assert(!zan::IsPointInLeftEdgeTrigger(0, -1, 800, false));
@@ -126,12 +144,37 @@ void TestLeftEdgeFlyoutTrigger() {
   assert(!zan::IsPointInLeftEdgeTrigger(0, 0, 0, false));
   // Dragging text across the left edge MUST NOT pop flyout.
   assert(!zan::IsPointInLeftEdgeTrigger(0, 400, 800, true));
-  assert(!zan::IsPointInLeftEdgeTrigger(3, 400, 800, true));
+  assert(!zan::IsPointInLeftEdgeTrigger(5, 400, 800, true));
 
-  // Maximized outer slop is strictly disabled even when allow_outer_slop=true.
-  assert(!zan::IsPointInLeadingEdgeTrigger(-1, 400, 1000, 800, false, false,
+  // Maximized outer slop allows [-2, 6) during dwell confirmation for subpixel/
+  // multi-monitor edge clamping, while rejecting x=-3 and x=6.
+  assert(zan::IsPointInLeadingEdgeTrigger(-2, 400, 1000, 800, false, false,
+                                          /*is_maximized_or_fullscreen=*/true,
+                                          /*allow_outer_slop=*/true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(-3, 400, 1000, 800, false, false,
                                            /*is_maximized_or_fullscreen=*/true,
                                            /*allow_outer_slop=*/true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(6, 400, 1000, 800, false, false,
+                                           /*is_maximized_or_fullscreen=*/true,
+                                           /*allow_outer_slop=*/true));
+  // Fullscreen has no 6 DIP webpage inset -> tight 4 DIP trigger [0, 4), rejecting x=4/5:
+  assert(zan::IsPointInLeadingEdgeTrigger(3, 400, 1000, 800, false, false,
+                                          true, false, /*is_fullscreen=*/true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(4, 400, 1000, 800, false, false,
+                                           true, false, /*is_fullscreen=*/true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(5, 400, 1000, 800, false, false,
+                                           true, false, /*is_fullscreen=*/true));
+  assert(zan::IsPointInLeadingEdgeTrigger(-2, 400, 1000, 800, false, false,
+                                          true, true, /*is_fullscreen=*/true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(-3, 400, 1000, 800, false, false,
+                                           true, true, /*is_fullscreen=*/true));
+
+  // Flyout card bounds exclude top/bottom 8 DIP vertical margin when region > 96 DIP:
+  assert(zan::IsPointInsideFlyoutCard(120, 8, 100, 0, 240, 800));
+  assert(zan::IsPointInsideFlyoutCard(120, 791, 100, 0, 240, 800));
+  assert(!zan::IsPointInsideFlyoutCard(120, 4, 100, 0, 240, 800));
+  assert(!zan::IsPointInsideFlyoutCard(120, 796, 100, 0, 240, 800));
+  assert(zan::IsPointInsideFlyoutCard(120, 4, 100, 0, 240, 96));
 
   // Windowed mode: 10 DIP inner trigger [0, 10) for arming; dwell confirmation
   // allows 4 DIP outer-border slop [-4, 10) so resting on Win32 HTLEFT border
@@ -147,17 +190,33 @@ void TestLeftEdgeFlyoutTrigger() {
   assert(zan::IsPointInLeadingEdgeTrigger(5, 400, 6, 800, false, false, false, false));
   assert(!zan::IsPointInLeadingEdgeTrigger(6, 400, 6, 800, false, false, false, false));
 
-  // RTL leading edge is the RIGHT edge: maximized [width - 4, width),
-  // windowed [width - 10, width) and dwell slop [width - 10, width + 4).
+  // RTL leading edge is the RIGHT edge: maximized [width - 6, width) and dwell
+  // slop [width - 6, width + 2); windowed dwell slop [width - 10, width + 4).
   assert(zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, false, true, true, false));
-  assert(zan::IsPointInLeadingEdgeTrigger(996, 400, 1000, 800, false, true, true, false));
-  assert(!zan::IsPointInLeadingEdgeTrigger(995, 400, 1000, 800, false, true, true, false));
+  assert(zan::IsPointInLeadingEdgeTrigger(994, 400, 1000, 800, false, true, true, false));
+  assert(!zan::IsPointInLeadingEdgeTrigger(993, 400, 1000, 800, false, true, true, false));
+  assert(zan::IsPointInLeadingEdgeTrigger(1001, 400, 1000, 800, false, true, true, true));
+  assert(!zan::IsPointInLeadingEdgeTrigger(1002, 400, 1000, 800, false, true, true, true));
   assert(!zan::IsPointInLeadingEdgeTrigger(1, 400, 1000, 800, false, true, true, false));
   assert(!zan::IsPointInLeadingEdgeTrigger(999, 400, 1000, 800, true, true, true, false));
   assert(zan::IsPointInLeadingEdgeTrigger(990, 400, 1000, 800, false, true, false, false));
   assert(!zan::IsPointInLeadingEdgeTrigger(989, 400, 1000, 800, false, true, false, false));
   assert(zan::IsPointInLeadingEdgeTrigger(1003, 400, 1000, 800, false, true, false, true));
   assert(!zan::IsPointInLeadingEdgeTrigger(1004, 400, 1000, 800, false, true, false, true));
+
+  // Win32 child-HWND input VSync pump renewal throttle & message filter:
+  assert(zan::ShouldKickInputVsyncPump(-1, 50));
+  assert(!zan::ShouldKickInputVsyncPump(50, 149));
+  assert(zan::ShouldKickInputVsyncPump(50, 150));
+  assert(zan::ShouldKickInputVsyncPump(500, 100));  // monotonic guard
+  assert(zan::IsVsyncKickInputMessage(0x020Au));  // WM_MOUSEWHEEL
+  assert(zan::IsVsyncKickInputMessage(0x020Eu));  // WM_MOUSEHWHEEL
+  assert(zan::IsVsyncKickInputMessage(0x0200u));  // WM_MOUSEMOVE
+  assert(zan::IsVsyncKickInputMessage(0x0201u));  // WM_LBUTTONDOWN
+  assert(zan::IsVsyncKickInputMessage(0x0245u));  // WM_POINTERUPDATE
+  assert(zan::IsVsyncKickInputMessage(0x0100u));  // WM_KEYDOWN
+  assert(!zan::IsVsyncKickInputMessage(0x000Fu)); // WM_PAINT
+  assert(!zan::IsVsyncKickInputMessage(0x0113u)); // WM_TIMER
 }
 
 void TestCompactHeaderContrast() {

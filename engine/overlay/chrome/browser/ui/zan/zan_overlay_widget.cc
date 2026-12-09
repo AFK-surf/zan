@@ -578,7 +578,9 @@ void ZanOverlayWidget::EnsureWidget() {
   invar_host_ = widget_->SetContentsView(
       std::make_unique<ZanOverlayNativeViewHost>(base::BindRepeating(
           &ZanOverlayWidget::OnInvarHostFocused, weak_factory_.GetWeakPtr())));
-  if (!AttachInvarNativeViewPlatform(invar_host_, native_view)) {
+  if (!AttachInvarNativeViewPlatform(invar_host_, native_view,
+                                     /*forward_browser_shortcuts=*/false,
+                                     reinterpret_cast<uint64_t>(this))) {
     LOG(ERROR) << "[zan-invar] overlay platform attach failed";
     loader->detach()(invar_surface_id_);
     invar_surface_id_ = -1;

@@ -42,17 +42,77 @@ inline ScaledPixelRect ComputeScaledChildRect(int dip_x,
 inline constexpr int kZanMinVisibleSidebarWidthDip = 80;
 
 // Inner leading-edge hover trigger strip width (DIP) when the sidebar is hidden.
-// Maximized/fullscreen windows have the screen edge as an infinite backstop, so
-// a tight 4 DIP strip avoids false triggers on left-edge web controls. Windowed
-// mode has a Win32 HTLEFT/HTRIGHT resize border outside x=0 plus the 8 DIP Zan
-// Inset frame, so a 10 DIP inner strip (with 4 DIP outer-border slop while
-// dwelling) makes hover-to-reveal reliable without pixel-hunting.
-inline constexpr int kZanLeftEdgeHoverTriggerWidthMaximizedDip = 4;
+// Fullscreen omits the 6 DIP webpage inset and keeps a tight 4 DIP strip;
+// maximized uses 6 DIP matching the exact non-content inset border
+// (`multi_contents_view:arc_inset_layout`), so zero webpage pixels are overlapped;
+// windowed keeps 10 DIP. All modes retain outer-border dwell slop (2 DIP
+// maximized/fullscreen for subpixel/multi-monitor edge clamping, 4 DIP windowed
+// for Win32 HTLEFT resize borders).
+inline constexpr int kZanLeftEdgeHoverTriggerWidthFullscreenDip = 4;
+inline constexpr int kZanLeftEdgeHoverTriggerWidthMaximizedDip = 6;
 inline constexpr int kZanLeftEdgeHoverTriggerWidthWindowedDip = 10;
+inline constexpr int kZanLeftEdgeHoverOuterSlopMaximizedDip = 2;
 inline constexpr int kZanLeftEdgeHoverOuterSlopWindowedDip = 4;
-inline constexpr int kZanLeftEdgeHoverDwellMs = 60;
+inline constexpr int kZanLeftEdgeHoverDwellMs = 35;
 inline constexpr int kZanLeftEdgeHoverTriggerWidthDip =
     kZanLeftEdgeHoverTriggerWidthMaximizedDip;
+
+// Floating card geometry for hover-expanded flyout sidebars (ensures a distinct
+// floating rounded card even when maximized where M159's CustomCornersBackground
+// reports 0 DIP radii).
+inline constexpr int kZanFlyoutVerticalInsetDip = 8;
+inline constexpr int kZanFlyoutMinCornerRadiusDip = 12;
+
+inline int FlyoutCardVerticalInsetDip(int region_height_dip) {
+  return (region_height_dip > 2 * kZanFlyoutVerticalInsetDip + 80)
+             ? kZanFlyoutVerticalInsetDip
+             : 0;
+}
+
+inline bool IsPointInsideFlyoutCard(int cursor_x,
+                                    int cursor_y,
+                                    int region_x,
+                                    int region_y,
+                                    int region_w,
+                                    int region_h) {
+  if (region_w <= 0 || region_h <= 0) {
+    return false;
+  }
+  const int v_inset = FlyoutCardVerticalInsetDip(region_h);
+  return cursor_x >= region_x && cursor_x < region_x + region_w &&
+         cursor_y >= region_y + v_inset &&
+         cursor_y < region_y + region_h - v_inset;
+}
+
+// Minimum interval (ms) between Win32 child-HWND input VSync pump kicks so
+// high-polling mice/wheels keep 240Hz burst leases alive without redundant
+// per-event tracker scans (well under kZanVsyncBurstDurationMs = 400 ms).
+inline constexpr int64_t kZanInputVsyncKickThrottleMs = 100;
+
+inline bool ShouldKickInputVsyncPump(int64_t last_kick_ms, int64_t now_ms) {
+  return last_kick_ms < 0 || now_ms < last_kick_ms ||
+         (now_ms - last_kick_ms) >= kZanInputVsyncKickThrottleMs;
+}
+
+inline bool IsVsyncKickInputMessage(uint32_t msg) {
+  switch (msg) {
+    case 0x0100u:  // WM_KEYDOWN
+    case 0x0104u:  // WM_SYSKEYDOWN
+    case 0x0200u:  // WM_MOUSEMOVE
+    case 0x0201u:  // WM_LBUTTONDOWN
+    case 0x0204u:  // WM_RBUTTONDOWN
+    case 0x0207u:  // WM_MBUTTONDOWN
+    case 0x020Au:  // WM_MOUSEWHEEL
+    case 0x020Eu:  // WM_MOUSEHWHEEL
+    case 0x0245u:  // WM_POINTERUPDATE
+    case 0x0246u:  // WM_POINTERDOWN
+    case 0x024Eu:  // WM_POINTERWHEEL
+    case 0x024Fu:  // WM_POINTERHWHEEL
+      return true;
+    default:
+      return false;
+  }
+}
 
 inline bool ShouldShowSidebarShell(int region_width_dip, bool is_member) {
   return !is_member && region_width_dip >= kZanMinVisibleSidebarWidthDip;
@@ -153,12 +213,22 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
              safe_resize_w);
   const int full_w = base_target > avail_w ? base_target : avail_w;
   const int slide_x = avail_w - full_w;  // <= 0, right edge aligns with avail_w
+  const int v_inset = is_flying_out ? FlyoutCardVerticalInsetDip(shell_h) : 0;
+  const int final_y = safe_top + v_inset;
+  const int final_h = shell_h - 2 * v_inset;
   const int top_r =
-      (is_flying_out && flyout_top_radius_dip > 0) ? flyout_top_radius_dip : 0;
-  const int bottom_r = (is_flying_out && flyout_bottom_radius_dip > 0)
-                           ? flyout_bottom_radius_dip
-                           : 0;
-  return SidebarShellLayout{true, slide_x, safe_top, full_w, shell_h, top_r,
+      is_flying_out
+          ? (flyout_top_radius_dip > kZanFlyoutMinCornerRadiusDip
+                 ? flyout_top_radius_dip
+                 : kZanFlyoutMinCornerRadiusDip)
+          : 0;
+  const int bottom_r =
+      is_flying_out
+          ? (flyout_bottom_radius_dip > kZanFlyoutMinCornerRadiusDip
+                 ? flyout_bottom_radius_dip
+                 : kZanFlyoutMinCornerRadiusDip)
+          : 0;
+  return SidebarShellLayout{true, slide_x, final_y, full_w, final_h, top_r,
                             bottom_r};
 }
 
@@ -180,19 +250,25 @@ inline bool IsPointInLeadingEdgeTrigger(int x_dip,
                                         bool has_mouse_button_down,
                                         bool is_rtl,
                                         bool is_maximized_or_fullscreen = true,
-                                        bool allow_outer_slop = false) {
+                                        bool allow_outer_slop = false,
+                                        bool is_fullscreen = false) {
   if (has_mouse_button_down || view_width_dip <= 0 || view_height_dip <= 0 ||
       y_dip < 0 || y_dip >= view_height_dip) {
     return false;
   }
-  const int trigger_w = is_maximized_or_fullscreen
-                            ? kZanLeftEdgeHoverTriggerWidthMaximizedDip
-                            : kZanLeftEdgeHoverTriggerWidthWindowedDip;
+  const int trigger_w =
+      is_fullscreen
+          ? kZanLeftEdgeHoverTriggerWidthFullscreenDip
+          : (is_maximized_or_fullscreen
+                 ? kZanLeftEdgeHoverTriggerWidthMaximizedDip
+                 : kZanLeftEdgeHoverTriggerWidthWindowedDip);
   const int effective_w =
       trigger_w < view_width_dip ? trigger_w : view_width_dip;
-  const int outer_slop = (!is_maximized_or_fullscreen && allow_outer_slop)
-                             ? kZanLeftEdgeHoverOuterSlopWindowedDip
-                             : 0;
+  const int outer_slop =
+      allow_outer_slop
+          ? (is_maximized_or_fullscreen ? kZanLeftEdgeHoverOuterSlopMaximizedDip
+                                        : kZanLeftEdgeHoverOuterSlopWindowedDip)
+          : 0;
   if (is_rtl) {
     return x_dip >= view_width_dip - effective_w &&
            x_dip < view_width_dip + outer_slop;

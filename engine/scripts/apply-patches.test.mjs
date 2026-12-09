@@ -945,7 +945,7 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.match(browserView, /base::Unretained\(this\),\s*WidgetDelegate::CanFullscreen\(\)\)\);/);
       assert.ok(browserView.includes("UpdateFullscreenAllowedFromPolicy(WidgetDelegate::CanFullscreen());"));
       assert.ok(outVts.includes("ZAN_VTS_MEMBER_BROWSER_V7"));
-      assert.ok(outVts.includes("ZAN_VTS_HELPER_V7"));
+      assert.ok(outVts.includes("ZAN_VTS_HELPER_V8"));
       assert.ok(outVts.includes("ui::EventType::kMouseEntered"));
       assert.ok(outVts.includes("zan::kZanLeftEdgeHoverDwellMs"));
       assert.ok(outVts.includes("zan::ComputeSidebarShellLayout("));
@@ -969,8 +969,8 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(exitFnStart >= 0, "HandleMouseExited must exist");
       const exitFnEnd = outVts.indexOf("\n}", exitFnStart);
       const exitBody = outVts.slice(exitFnStart, exitFnEnd + 2);
-      const guardCount = (exitBody.match(/GetBoundsInScreen\(\)\.Contains\(/g) || []).length;
-      assert.strictEqual(guardCount, 1, `HandleMouseExited must contain exactly 1 WS_CHILD guard, got ${guardCount}`);
+      const guardCount = (exitBody.match(/zan::IsPointInsideFlyoutCard\(/g) || []).length;
+      assert.strictEqual(guardCount, 1, `HandleMouseExited must contain exactly 1 WS_CHILD card-bounds guard, got ${guardCount}`);
       assert.ok(outVts.includes("bool VerticalTabStripRegionView::ShouldShowResizeArea() const {\n  if (zan::IsShellEnabled() &&"));
       assert.ok(outVts.includes("it->second->Start(vts->GetWidget()->GetNativeWindow());"));
       assert.ok(outVts.includes("browser_view->browser(), state_controller_, this"));

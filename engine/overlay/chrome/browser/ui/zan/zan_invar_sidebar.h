@@ -51,7 +51,8 @@ class ZanShellView;
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view,
-                                   bool forward_browser_shortcuts = false);
+                                   bool forward_browser_shortcuts = false,
+                                   uint64_t vsync_surface_key = 0);
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip = 0,
