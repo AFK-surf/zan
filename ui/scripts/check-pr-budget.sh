@@ -119,7 +119,7 @@ if [ -d "$ROOT/ui/deps/invar" ]; then
   echo "INVAR_PIN_CHECK_OK: ${ACTUAL_INVAR:0:12}"
 fi
 
-# 3. Pure C++20 offline modules must stay clean under -Wunsafe-buffer-usage -Werror.
+# 3. Pure C++20 offline modules & policy headers must stay clean under -Wunsafe-buffer-usage -Werror.
 CXX_BIN="${CXX:-clang++}"
 if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | grep -qi clang; then
   for src in \
@@ -129,5 +129,87 @@ if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | g
       "$CXX_BIN" -std=c++20 -Wunsafe-buffer-usage -Werror -fsyntax-only -I"$ROOT/engine/overlay" "$src"
     fi
   done
+  for hdr in \
+    "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_win_layout_policy.h" \
+    "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_compact_header_policy.h" \
+    "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_inset_corner_policy.h"; do
+    if [ -f "$hdr" ]; then
+      "$CXX_BIN" -std=c++20 -Wunsafe-buffer-usage -Werror -x c++ -fsyntax-only -I"$ROOT/engine/overlay" "$hdr"
+    fi
+  done
   echo "UNSAFE_BUFFER_CHECK_OK"
 fi
+
+# 4. Mechanically enforced product, security, and doc-hygiene invariants (replacing prose rules).
+# 4a. No Widevine DRM flags or downloaders anywhere in engine/, scripts/, or ui/.
+if git -C "$ROOT" grep -niE 'enable_widevine|widevine' -- engine/ scripts/ ui/ ':!ui/scripts/check-pr-budget.sh' >/dev/null 2>&1; then
+  echo "ERROR: Widevine DRM reference detected (permanently excluded):" >&2
+  git -C "$ROOT" grep -niE 'enable_widevine|widevine' -- engine/ scripts/ ui/ ':!ui/scripts/check-pr-budget.sh' >&2
+  exit 1
+fi
+
+# 4b. Windows NSIS installer must stay on LZMA (never switch to zlib).
+NSI="$ROOT/scripts/release/zan-installer.nsi"
+if [ -f "$NSI" ]; then
+  if ! grep -qE '^SetCompressor.*lzma$' "$NSI" || grep -qE '^SetCompressor.*zlib' "$NSI"; then
+    echo "ERROR: scripts/release/zan-installer.nsi must keep LZMA compression (zlib forbidden)." >&2
+    exit 1
+  fi
+fi
+
+# 4c. Zero secrets or internal PII in tracked files.
+if git -C "$ROOT" grep -nE '(@cue\.surf|pengx17|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >/dev/null 2>&1; then
+  echo "ERROR: secret or internal PII pattern detected in tracked files:" >&2
+  git -C "$ROOT" grep -nE '(@cue\.surf|pengx17|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)' -- . ':!ui/scripts/check-pr-budget.sh' >&2
+  exit 1
+fi
+
+# 4d. Zero dead Farview/retired path references in Markdown docs.
+if git -C "$ROOT" grep -nE '(FV_SHOTS_ONLY|pion/cmd/shell_shots|sidebar_modes\.pion|library_panel\.pion|ui/packages/shell_ui/DESIGN\.md|\bpatches/ —)' -- '*.md' >/dev/null 2>&1; then
+  echo "ERROR: stale or dead doc reference detected in Markdown:" >&2
+  git -C "$ROOT" grep -nE '(FV_SHOTS_ONLY|pion/cmd/shell_shots|sidebar_modes\.pion|library_panel\.pion|ui/packages/shell_ui/DESIGN\.md|\bpatches/ —)' -- '*.md' >&2
+  exit 1
+fi
+
+# 4e. UI test suite must retain lg::assert_apple_ui and contrast_faults craft gates.
+if [ -f "$ROOT/ui/packages/zan_shell/src/sidebar_test.pion" ]; then
+  if ! grep -q 'lg::assert_apple_ui' "$ROOT/ui/packages/zan_shell/src/sidebar_test.pion"; then
+    echo "ERROR: ui/packages/zan_shell/src/sidebar_test.pion must call lg::assert_apple_ui." >&2
+    exit 1
+  fi
+  if ! grep -q 'contrast_faults' "$ROOT/ui/packages/zan_shell/src/sidebar_test.pion"; then
+    echo "ERROR: ui/packages/zan_shell/src/sidebar_test.pion must check contrast_faults." >&2
+    exit 1
+  fi
+fi
+
+# 4f. Win32 SDK header ordering: any C/C++ file including <commctrl.h> or <dwmapi.h>
+# must include <windows.h> first (Windows SDK 10.0.28000+ fails in prsht.h otherwise).
+python3 - "$ROOT" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+bad = []
+for p in sorted((root / "engine/overlay").rglob("*.cc")) + sorted((root / "engine/overlay").rglob("*.h")):
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    m_dep = re.search(r'^\s*#include\s*<(commctrl|dwmapi|shellapi|shobjidl)\.h>', txt, re.M)
+    if not m_dep:
+        continue
+    m_win = re.search(r'^\s*#include\s*<windows\.h>', txt, re.M)
+    if not m_win or m_win.start() > m_dep.start():
+        bad.append(f"{p.relative_to(root)} includes <{m_dep.group(1)}.h> without prior <windows.h>")
+if bad:
+    for line in bad:
+        print(f"ERROR: {line}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+# 4g. PR commits must not be authored by a bot identity (skip GitHub synthetic merge commits).
+if [ "$BASE_OK" -eq 1 ]; then
+  BOT_AUTHORS="$(git -C "$ROOT" log --no-merges --format='%h %an <%ae>' "${BASE_REF}..HEAD" | grep -iE '(CommaBot|noreply@anthropic\.com|\[bot\])' || true)"
+  if [ -n "$BOT_AUTHORS" ]; then
+    echo "ERROR: bot commit author detected on PR branch (use requester identity):" >&2
+    echo "$BOT_AUTHORS" >&2
+    exit 1
+  fi
+fi
+echo "REDLINE_LINT_GATES_OK"

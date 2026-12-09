@@ -6,7 +6,7 @@ Prebuilt Chromium (`//chrome`) host built from upstream `chrome` target with a m
 
 - `VERSION` — Single source of truth for the pinned Chromium Stable version (commit SHA recorded in `engine-manifest.json`).
 - `gn/` — Minimal GN profiles (`common.gn`, `mac.gn`, `win.gn`) merged via `scripts/gen-args.mjs` and verified with `gn gen --fail-on-unused-args`.
-- `patches/` — Ordered patch queue applied cleanly on top of upstream Chromium `src/`.
+- `scripts/apply-patches.mjs` — Idempotent Chromium M159 patcher (verified cold/2×-idempotent via `node engine/scripts/verify-m159-patches.mjs`) plus overlay files in `engine/overlay/chrome/browser/ui/zan/`.
 - `scripts/gen-args.mjs` — Merges `common.gn` + platform `.gn` into an `args.gn` file.
 - `scripts/package-mac.sh` — Inside-out ad-hoc codesigns `Chromium.app` (Helpers, `Libraries/`, Framework, outer `.app`), verifies with `codesign --verify --deep --strict`, and emits `.tar.gz` + `.sha256`.
 - `scripts/sync-engine.mjs` — Stream-downloads the pinned host archive from R2, verifies SHA-256, and atomically switches `.engine/`.
