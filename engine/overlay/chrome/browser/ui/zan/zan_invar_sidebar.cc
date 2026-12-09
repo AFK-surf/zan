@@ -1334,7 +1334,10 @@ bool ZanInvarSidebar::OnAddedToWidget() {
                << surface_id_;
     return false;
   }
-  if (!AttachInvarNativeViewPlatform(host_view_, native_view)) {
+  if (!AttachInvarNativeViewPlatform(
+          host_view_, native_view, /*forward_browser_shortcuts=*/true,
+          base::BindRepeating(&ZanInvarSidebar::ToggleSidebarFromShortcut,
+                              weak_factory_.GetWeakPtr()))) {
     LOG(ERROR) << "[zan-invar] platform attach failed for sidebar surface "
                << surface_id_;
     return false;
@@ -2883,6 +2886,12 @@ void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,
                                          uint32_t /*mods*/) {
   // Host-level Cmd+K/T/W/L shortcuts pass through AppKit's performKeyEquivalent
   // in embedded mode; keep hook ready for Stage 2 custom keybindings.
+}
+
+void ZanInvarSidebar::ToggleSidebarFromShortcut() {
+  if (browser_) {
+    (void)zan::TryHandleBrowserShortcut(browser_, IDC_TOGGLE_VERTICAL_TABS);
+  }
 }
 
 void ZanInvarSidebar::Reply(int32_t target_surface_id,

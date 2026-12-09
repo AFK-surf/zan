@@ -2,8 +2,11 @@
 
 namespace zan {
 
-bool AttachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
-                                   void* /*native_view*/) {
+bool AttachInvarNativeViewPlatform(
+    views::NativeViewHost* /*host*/,
+    void* /*native_view*/,
+    bool /*forward_browser_shortcuts*/,
+    base::RepeatingClosure /*on_toggle_sidebar*/) {
   return false;
 }
 

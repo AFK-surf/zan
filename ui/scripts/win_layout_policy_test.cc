@@ -257,6 +257,72 @@ void TestOverlayFlushPreventsStaleTitle() {
   assert(notified && overlay == "A");
 }
 
+void TestChildHwndShortcutForwardingPolicy() {
+  using zan::ChildHwndKeyAction;
+  using zan::ClassifyChildHwndKey;
+  using zan::ShouldForwardChildHwndKeyToParent;
+  // Core browser shortcuts MUST forward from focused sidebar child HWND:
+  assert(ShouldForwardChildHwndKeyToParent('K', true, false, false, false));  // Ctrl+K
+  assert(ShouldForwardChildHwndKeyToParent('L', true, false, false, false));  // Ctrl+L
+  assert(ShouldForwardChildHwndKeyToParent('T', true, false, false, false));  // Ctrl+T
+  assert(ShouldForwardChildHwndKeyToParent('W', true, false, false, false));  // Ctrl+W
+  assert(ShouldForwardChildHwndKeyToParent('R', true, false, false, false));  // Ctrl+R
+  assert(ShouldForwardChildHwndKeyToParent('F', true, false, false, false));  // Ctrl+F
+  assert(ShouldForwardChildHwndKeyToParent('S', true, false, false, false));  // Ctrl+S (Save Page)
+  assert(ShouldForwardChildHwndKeyToParent(0xBC, true, false, false, false)); // Ctrl+,
+  assert(ShouldForwardChildHwndKeyToParent(0xBB, true, false, false, false)); // Ctrl+=
+  assert(ShouldForwardChildHwndKeyToParent(0xBB, true, false, true, false));  // Ctrl+Shift+= (US Zoom In)
+  assert(ShouldForwardChildHwndKeyToParent('1', true, false, false, false));  // Ctrl+1
+  assert(ShouldForwardChildHwndKeyToParent('9', true, false, false, false));  // Ctrl+9
+  assert(ShouldForwardChildHwndKeyToParent(0x09, true, false, false, false)); // Ctrl+Tab
+  assert(ShouldForwardChildHwndKeyToParent('A', true, false, true, false));   // Ctrl+Shift+A
+  assert(ShouldForwardChildHwndKeyToParent('T', true, false, true, false));   // Ctrl+Shift+T
+  assert(ShouldForwardChildHwndKeyToParent('I', true, false, true, false));   // Ctrl+Shift+I
+  assert(ShouldForwardChildHwndKeyToParent('Y', false, true, true, true));    // Alt+Shift+Y (SYSKEYDOWN)
+  assert(ShouldForwardChildHwndKeyToParent('Y', false, true, true, false));   // Alt+Shift+Y (KEYDOWN)
+  assert(ShouldForwardChildHwndKeyToParent('D', false, true, false, true));   // Alt+D
+  assert(ShouldForwardChildHwndKeyToParent(0x74, false, false, false, false));// F5
+  assert(ShouldForwardChildHwndKeyToParent(0x7A, false, false, false, false));// F11
+  assert(ShouldForwardChildHwndKeyToParent(0x7B, false, false, false, false));// F12
+
+  // Ctrl+Shift+S MUST route directly to Zan's Toggle Sidebar handler (M159 has
+  // no default Win32 accelerator for Ctrl+Shift+S -> IDC_TOGGLE_VERTICAL_TABS).
+  assert(ClassifyChildHwndKey('S', true, false, true, false) ==
+         ChildHwndKeyAction::kToggleSidebar);
+  assert(!ShouldForwardChildHwndKeyToParent('S', true, false, true, false));
+  // AltGr + Shift + S must remain local, never toggle sidebar.
+  assert(ClassifyChildHwndKey('S', true, true, true, false) ==
+         ChildHwndKeyAction::kLocal);
+
+  // Inline text-editing, clipboard/undo, IME, Escape, and AltGr MUST NOT be stolen!
+  for (uint32_t vk : {'A', 'C', 'V', 'X', 'Z', 'Y'}) {
+    assert(ClassifyChildHwndKey(vk, true, false, false, false) ==
+           ChildHwndKeyAction::kLocal);
+  }
+  assert(ClassifyChildHwndKey('Z', true, false, true, false) ==
+         ChildHwndKeyAction::kLocal);  // Ctrl+Shift+Z
+  assert(ClassifyChildHwndKey(0x1B, false, false, false, false) ==
+         ChildHwndKeyAction::kLocal);  // Escape
+  assert(ClassifyChildHwndKey(0x0D, false, false, false, false) ==
+         ChildHwndKeyAction::kLocal);  // Enter
+  assert(ClassifyChildHwndKey(0x08, false, false, false, false) ==
+         ChildHwndKeyAction::kLocal);  // Backspace
+  assert(ClassifyChildHwndKey('K', false, false, false, false) ==
+         ChildHwndKeyAction::kLocal);  // Plain 'k'
+  assert(ClassifyChildHwndKey(0x79, false, false, true, false) ==
+         ChildHwndKeyAction::kLocal);  // Shift+F10
+  // European AltGr (Ctrl+Alt) printable combinations must NEVER be stolen!
+  for (uint32_t vk : {'K', 'L', 'T', 'W', 'S', '2', '7', '8', '9', '0'}) {
+    assert(ClassifyChildHwndKey(vk, true, true, false, false) ==
+           ChildHwndKeyAction::kLocal);
+    assert(ClassifyChildHwndKey(vk, true, true, false, true) ==
+           ChildHwndKeyAction::kLocal);
+  }
+  // Alt+F4 belongs to OS DefWindowProc, not swallowed here
+  assert(ClassifyChildHwndKey(0x73, false, true, false, true) ==
+         ChildHwndKeyAction::kLocal);
+}
+
 }  // namespace
 
 int main() {
@@ -267,6 +333,7 @@ int main() {
   TestSnapshotCoalesceAndDedupe();
   TestChildHwndPlacementPlanner();
   TestOverlayFlushPreventsStaleTitle();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush)\n");
+  TestChildHwndShortcutForwardingPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding)\n");
   return 0;
 }

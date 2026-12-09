@@ -11,6 +11,7 @@
 #include "base/callback_list.h"
 #include "base/containers/flat_map.h"
 #include "base/files/file_path.h"
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
@@ -41,8 +42,11 @@ namespace zan {
 
 class ZanShellView;
 
-bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
-                                   void* native_view);
+bool AttachInvarNativeViewPlatform(
+    views::NativeViewHost* host,
+    void* native_view,
+    bool forward_browser_shortcuts = false,
+    base::RepeatingClosure on_toggle_sidebar = {});
 void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip = 0,
@@ -166,6 +170,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         const std::string& params_json);
   void HandleSetDragRects(const ZanInvarRect* rects, uint32_t count);
   void HandleUnhandledKey(uint32_t key_code, uint32_t mods);
+  void ToggleSidebarFromShortcut();
   void Reply(int32_t target_surface_id,
              uint64_t req_id,
              bool ok,

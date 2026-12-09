@@ -286,6 +286,135 @@ inline ChildHwndMoveAction PlanChildHwndMove(bool has_prev,
   return ChildHwndMoveAction::kMoveOnly;
 }
 
+// Decides whether a WM_KEYDOWN / WM_SYSKEYDOWN arriving at the Windows sidebar
+enum class ChildHwndKeyAction : int {
+  kLocal = 0,
+  kForwardToParent = 1,
+  kToggleSidebar = 2,
+};
+
+// Pure Win32 child-HWND shortcut classification policy.
+// When the embedded Invar sidebar child HWND holds Win32 keyboard focus,
+// Win32 dispatches WM_KEYDOWN / WM_SYSKEYDOWN directly to the child HWND rather
+// than the parent Chromium BrowserWidget HWND. Classify which keys must:
+//   - kToggleSidebar: directly invoke Zan's IDC_TOGGLE_VERTICAL_TABS handler
+//     (Ctrl+Shift+S has no default M159 Win32 accelerator binding);
+//   - kForwardToParent: forward to the parent browser HWND (Ctrl+K/L/T/W/S/...,
+//     Ctrl+Shift+Plus/..., Alt+Shift+Y, Alt+D, F5/F11/F12);
+//   - kLocal: remain local to Invar text fields & menus (Ctrl+A/C/V/X/Z/Y,
+//     Esc/Enter/Backspace/Arrows, AltGr Ctrl+Alt, Alt+F4, Shift+F10).
+inline constexpr ChildHwndKeyAction ClassifyChildHwndKey(
+    uint32_t vk,
+    bool ctrl,
+    bool alt,
+    bool shift,
+    bool is_syskeydown) {
+  constexpr uint32_t kVkTab = 0x09u;
+  constexpr uint32_t kVkDelete = 0x2Eu;
+  constexpr uint32_t kVkF5 = 0x74u;
+  constexpr uint32_t kVkF11 = 0x7Au;
+  constexpr uint32_t kVkF12 = 0x7Bu;
+  constexpr uint32_t kVkAdd = 0x6Bu;
+  constexpr uint32_t kVkSubtract = 0x6Du;
+  constexpr uint32_t kVkOemPlus = 0xBBu;
+  constexpr uint32_t kVkOemComma = 0xBCu;
+  constexpr uint32_t kVkOemMinus = 0xBDu;
+
+  // Never intercept European AltGr (Ctrl+Alt) printable combinations.
+  if (ctrl && alt) {
+    return ChildHwndKeyAction::kLocal;
+  }
+
+  // Alt-only / Alt+Shift browser shortcuts (e.g. Alt+Shift+Y Compact Header
+  // toggle, Alt+D address bar focus).
+  if (alt && !ctrl) {
+    if (shift && vk == static_cast<uint32_t>('Y')) {
+      return ChildHwndKeyAction::kForwardToParent;
+    }
+    if (!shift && vk == static_cast<uint32_t>('D')) {
+      return ChildHwndKeyAction::kForwardToParent;
+    }
+    return ChildHwndKeyAction::kLocal;
+  }
+
+  // Function keys (not Alt+F4, not Shift+F10 context menu).
+  if (!alt && !is_syskeydown) {
+    if (vk == kVkF11 || vk == kVkF12) {
+      return (!ctrl && !shift) ? ChildHwndKeyAction::kForwardToParent
+                               : ChildHwndKeyAction::kLocal;
+    }
+    if (vk == kVkF5) {
+      return ChildHwndKeyAction::kForwardToParent;
+    }
+  }
+
+  if (!ctrl) {
+    return ChildHwndKeyAction::kLocal;
+  }
+
+  // Ctrl+Shift+<key> browser shortcuts (never intercepts Ctrl+Shift+Z redo).
+  if (shift) {
+    if (vk == static_cast<uint32_t>('S')) {
+      return ChildHwndKeyAction::kToggleSidebar;
+    }
+    switch (vk) {
+      case static_cast<uint32_t>('A'):  // Tab Search
+      case static_cast<uint32_t>('B'):  // Bookmarks bar
+      case static_cast<uint32_t>('I'):  // DevTools
+      case static_cast<uint32_t>('N'):  // Incognito window
+      case static_cast<uint32_t>('O'):  // Bookmark manager
+      case static_cast<uint32_t>('P'):  // Print dialog
+      case static_cast<uint32_t>('R'):  // Hard reload
+      case static_cast<uint32_t>('T'):  // Reopen closed tab
+      case kVkDelete:                   // Clear browsing data
+      case kVkTab:                      // Previous tab
+      case kVkOemPlus:                  // Zoom in on US keyboard (Ctrl+Shift+=)
+        return ChildHwndKeyAction::kForwardToParent;
+      default:
+        return ChildHwndKeyAction::kLocal;
+    }
+  }
+
+  // Ctrl+<key> browser shortcuts — explicitly EXCLUDES text-editing keys
+  // (Ctrl+A select all, Ctrl+C/V/X clipboard, Ctrl+Z/Y undo/redo).
+  if (vk >= static_cast<uint32_t>('0') && vk <= static_cast<uint32_t>('9')) {
+    return ChildHwndKeyAction::kForwardToParent;
+  }
+  switch (vk) {
+    case static_cast<uint32_t>('D'):  // Bookmark
+    case static_cast<uint32_t>('F'):  // Find
+    case static_cast<uint32_t>('H'):  // History
+    case static_cast<uint32_t>('J'):  // Downloads
+    case static_cast<uint32_t>('K'):  // Command Bar
+    case static_cast<uint32_t>('L'):  // Focus Address Bar
+    case static_cast<uint32_t>('N'):  // New Window
+    case static_cast<uint32_t>('O'):  // Open File
+    case static_cast<uint32_t>('P'):  // Print
+    case static_cast<uint32_t>('R'):  // Reload
+    case static_cast<uint32_t>('S'):  // Save Page
+    case static_cast<uint32_t>('T'):  // New Tab
+    case static_cast<uint32_t>('W'):  // Close Tab
+    case kVkOemComma:                 // Settings
+    case kVkOemPlus:                  // Zoom in
+    case kVkOemMinus:                 // Zoom out
+    case kVkAdd:                      // Numpad zoom in
+    case kVkSubtract:                 // Numpad zoom out
+    case kVkTab:                      // Next tab
+      return ChildHwndKeyAction::kForwardToParent;
+    default:
+      return ChildHwndKeyAction::kLocal;
+  }
+}
+
+inline constexpr bool ShouldForwardChildHwndKeyToParent(uint32_t vk,
+                                                        bool ctrl,
+                                                        bool alt,
+                                                        bool shift,
+                                                        bool is_syskeydown) {
+  return ClassifyChildHwndKey(vk, ctrl, alt, shift, is_syskeydown) ==
+         ChildHwndKeyAction::kForwardToParent;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_WIN_LAYOUT_POLICY_H_

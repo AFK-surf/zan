@@ -868,6 +868,7 @@ fn build_zan_settings_extra_general(
                     let trimmed = v.trim()
                     if trimmed == "" {
                       store.status_notice.set("Enter a valid profile name")
+                      store.rename_profile_field.focus()
                     } else {
                       (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
                     }
@@ -880,6 +881,7 @@ fn build_zan_settings_extra_general(
                     let trimmed = store.rename_profile_field.text().trim()
                     if trimmed == "" {
                       store.status_notice.set("Enter a valid profile name")
+                      store.rename_profile_field.focus()
                     } else {
                       (store.invoke)("renameProfile", json_obj_str2("id", pid_sig.untracked(), "name", trimmed))
                     }
@@ -892,6 +894,7 @@ fn build_zan_settings_extra_general(
                   fn() {
                     store.rename_profile_id.set("")
                     store.rename_profile_field.set("")
+                    store.status_notice.set("")
                   },
                   text_by=fn() { "Cancel" },
                 )
@@ -1083,7 +1086,8 @@ fn build_zan_settings_extra_general(
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
               let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
-              acts.show(fn() { !is_active_space() }, at_once=true, fn(sw : view::View) -> Unit {
+              let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
+              acts.show(fn() { !is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
                 let _ = shell_ui::shell_text_btn(
                   sw,
                   fn() { "Switch to Space " + sp_now().name },
@@ -1095,12 +1099,35 @@ fn build_zan_settings_extra_general(
                   text_by=fn() { "Switch" },
                 )
               })
-              acts.show(can_delete, at_once=true, fn(dl : view::View) -> Unit {
+              acts.show(fn() { can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
                 let _ = shell_ui::shell_text_btn(
                   dl,
                   fn() { "Delete Space " + sp_now().name },
-                  fn() { (store.invoke)("deleteSpace", json_obj_str("id", sid_sig.untracked())) },
+                  fn() {
+                    store.rename_profile_id.set("")
+                    store.confirm_delete_profile_id.set("")
+                    store.confirm_delete_space_id.set(sid_sig.untracked())
+                  },
                   text_by=fn() { "Delete" },
+                )
+              })
+              acts.show(is_confirming_space, at_once=true, fn(cf : view::View) -> Unit {
+                let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                let _ = shell_ui::shell_danger_btn(
+                  cf,
+                  fn() { "Confirm Delete Space " + sp_now().name },
+                  fn() {
+                    let target = sid_sig.untracked()
+                    store.confirm_delete_space_id.set("")
+                    (store.invoke)("deleteSpace", json_obj_str("id", target))
+                  },
+                  text_by=fn() { "Confirm Delete" },
+                )
+                let _ = shell_ui::shell_text_btn(
+                  cf,
+                  fn() { "Cancel Delete Space" },
+                  fn() { store.confirm_delete_space_id.set("") },
+                  text_by=fn() { "Cancel" },
                 )
               })
             })
@@ -1593,15 +1620,71 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         })
       })
     }),
+    on_escape=Some(fn() -> Bool {
+      // 1. Respect active CJK IME composition in any Settings inline text field first.
+      let cancel_ime = fn(f : ui::Field) -> Bool {
+        if f.composing() {
+          let caret = f.caret()
+          f.set(f.text())
+          f.set_selection(caret, caret)
+          true
+        } else {
+          false
+        }
+      }
+      if cancel_ime(store.rename_profile_field) ||
+         cancel_ime(store.new_profile_field) ||
+         cancel_ime(store.new_space_field) ||
+         cancel_ime(store.new_folder_field) {
+        return true
+      }
+      // 2. Dismiss active inline sub-forms before closing the entire Settings dialog.
+      if store.rename_profile_id.untracked() != "" {
+        store.rename_profile_id.set("")
+        store.rename_profile_field.set("")
+        store.status_notice.set("")
+        return true
+      }
+      if store.confirm_delete_profile_id.untracked() != "" {
+        store.confirm_delete_profile_id.set("")
+        store.status_notice.set("")
+        return true
+      }
+      if store.confirm_delete_space_id.untracked() != "" {
+        store.confirm_delete_space_id.set("")
+        store.status_notice.set("")
+        return true
+      }
+      false
+    }),
   )
 
   // Re-focus and select-all whenever a palette opens or receives a fresh overlay `seq`
   // (placed AFTER all overlay builders so `ui::field` nodes are already mounted).
+  // Reopening Settings resets stale filter queries, tab selection, and inline sub-forms.
   root.reacts(
     fn() { (store.overlay_open.get(), store.overlay_seq.get()) },
     fn(pair : (Bool, Int)) -> Unit {
       let (open, _seq) = pair
-      if open && store.overlay_intent.untracked() != "settings" {
+      if !open {
+        return
+      }
+      if store.overlay_intent.untracked() == "settings" {
+        signals::untracked(fn() -> Unit {
+          if settings_filter.text() != "" {
+            settings_filter.set("")
+          }
+          if settings_tab.untracked() != shell_ui::SETTINGS_TAB_GENERAL {
+            settings_tab.set(shell_ui::SETTINGS_TAB_GENERAL)
+          }
+          store.new_folder_field.set("")
+          store.rename_profile_id.set("")
+          store.rename_profile_field.set("")
+          store.confirm_delete_profile_id.set("")
+          store.confirm_delete_space_id.set("")
+          store.status_notice.set("")
+        })
+      } else {
         signals::untracked(fn() -> Unit {
           let f = store.active_overlay_field()
           f.focus()

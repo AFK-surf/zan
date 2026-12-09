@@ -2,6 +2,7 @@
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #include <windows.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -146,6 +147,74 @@ std::map<uintptr_t, uint64_t>& HostMemberZEpochs() {
   return *epochs;
 }
 
+constexpr UINT_PTR kZanSidebarShortcutSubclassId = 0x5A414E53u;
+
+struct SidebarShortcutSubclassState {
+  bool suppress_next_syschar = false;
+  base::RepeatingClosure on_toggle_sidebar;
+};
+
+std::map<uintptr_t, SidebarShortcutSubclassState>& SidebarShortcutStates() {
+  static base::NoDestructor<std::map<uintptr_t, SidebarShortcutSubclassState>>
+      states;
+  return *states;
+}
+
+LRESULT CALLBACK ZanSidebarShortcutSubclassProc(HWND hwnd,
+                                                UINT msg,
+                                                WPARAM wparam,
+                                                LPARAM lparam,
+                                                UINT_PTR subclass_id,
+                                                DWORD_PTR /*ref_data*/) {
+  const uintptr_t key = reinterpret_cast<uintptr_t>(hwnd);
+  if (msg == WM_NCDESTROY) {
+    SidebarShortcutStates().erase(key);
+    RemoveWindowSubclass(hwnd, ZanSidebarShortcutSubclassProc, subclass_id);
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+  }
+  if (msg == WM_SYSCHAR) {
+    auto& states = SidebarShortcutStates();
+    if (auto it = states.find(key);
+        it != states.end() && it->second.suppress_next_syschar) {
+      it->second.suppress_next_syschar = false;
+      return 0;
+    }
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+  }
+  if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const ChildHwndKeyAction action = ClassifyChildHwndKey(
+        static_cast<uint32_t>(wparam), ctrl, alt, shift, msg == WM_SYSKEYDOWN);
+    if (action == ChildHwndKeyAction::kToggleSidebar) {
+      // Ignore Win32 key auto-repeat (bit 30 of lparam) so one press toggles once.
+      const bool is_repeat = (static_cast<uint64_t>(lparam) & 0x40000000ULL) != 0;
+      if (!is_repeat) {
+        base::RepeatingClosure cb;
+        if (auto it = SidebarShortcutStates().find(key);
+            it != SidebarShortcutStates().end()) {
+          cb = it->second.on_toggle_sidebar;
+        }
+        if (cb) {
+          cb.Run();
+        }
+      }
+      return 0;
+    }
+    if (action == ChildHwndKeyAction::kForwardToParent) {
+      HWND parent = GetParent(hwnd);
+      if (parent && parent != HWND_MESSAGE && IsWindow(parent)) {
+        if (msg == WM_SYSKEYDOWN) {
+          SidebarShortcutStates()[key].suppress_next_syschar = true;
+        }
+        return SendMessageW(parent, msg, wparam, lparam);
+      }
+    }
+  }
+  return DefSubclassProc(hwnd, msg, wparam, lparam);
+}
+
 void PositionChildHwnd(views::NativeViewHost* host,
                        HWND child,
                        int flyout_top_radius_dip,
@@ -260,7 +329,9 @@ void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {
 }
 
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
-                                   void* native_view) {
+                                   void* native_view,
+                                   bool forward_browser_shortcuts,
+                                   base::RepeatingClosure on_toggle_sidebar) {
   if (!host || !native_view) {
     return false;
   }
@@ -278,7 +349,19 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
   if (GetParent(child) != parent) {
     return false;
   }
-  ChildHwndPlacements().erase(reinterpret_cast<uintptr_t>(child));
+  const uintptr_t child_key = reinterpret_cast<uintptr_t>(child);
+  if (forward_browser_shortcuts) {
+    SidebarShortcutSubclassState st;
+    st.on_toggle_sidebar = std::move(on_toggle_sidebar);
+    SidebarShortcutStates()[child_key] = std::move(st);
+    SetWindowSubclass(child, ZanSidebarShortcutSubclassProc,
+                      kZanSidebarShortcutSubclassId, 0);
+  } else {
+    SidebarShortcutStates().erase(child_key);
+    RemoveWindowSubclass(child, ZanSidebarShortcutSubclassProc,
+                         kZanSidebarShortcutSubclassId);
+  }
+  ChildHwndPlacements().erase(child_key);
   PositionChildHwnd(host, child, /*flyout_top_radius_dip=*/0,
                     /*flyout_bottom_radius_dip=*/0, /*flyout_active=*/false,
                     /*force_raise=*/true);
@@ -325,8 +408,11 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
     }
   }
   if (IsWindow(child)) {
+    RemoveWindowSubclass(child, ZanSidebarShortcutSubclassProc,
+                         kZanSidebarShortcutSubclassId);
     SetWindowRgn(child, nullptr, FALSE);
   }
+  SidebarShortcutStates().erase(reinterpret_cast<uintptr_t>(child));
   ShowWindow(child, SW_HIDE);
   // Park back on HWND_MESSAGE so parent Chromium Widget teardown never
   // cascades DestroyWindow onto the Invar child HWND before mb_embed_detach.
