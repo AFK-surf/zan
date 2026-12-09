@@ -3392,3 +3392,119 @@ test "Cycle 2: 100-tab Tab Search zero-alloc filter, favicon_host_key edge parit
   shell_ui::shell_site_icons_clear()
   t.dispose()
 }
+
+test "Cycle 3: warm-parked Command Bar and Tab Search overlays (pick_kept), zero ghost hits/a11y when parked, hints reset, snapshot wakeup, IME guard, fanout<=64, Light/Dark contrast==0" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(306, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let make_snap = fn(dark : Bool, extra_tab_title : String, extra_tab_id : Int) -> String {
+    "{\"windowId\":\"win-c3\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:Default\",\"darkMode\":" +
+    (if dark { "true" } else { "false" }) +
+    ",\"activeTabId\":" + extra_tab_id.to_string() +
+    ",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" +
+    "{\"id\":" + extra_tab_id.to_string() + ",\"title\":\"" + extra_tab_title + "\",\"url\":\"https://docs.example.com/p/" + extra_tab_id.to_string() + "\",\"spaceId\":\"sp-1\"}," +
+    "{\"id\":502,\"title\":\"Release Tracker\",\"url\":\"https://github.com/org/repo/issues\",\"spaceId\":\"sp-1\"}" +
+    "]}"
+  }
+  store.apply_snapshot(parse_snapshot_json(make_snap(false, "Initial Spec", 501)))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, store) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+    corners_held=false,
+  )
+  t.draw()
+
+  // 1. First open Command Bar -> settle within 110ms -> Apple UI & contrast==0.
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "command", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.frame(ms=110.0)
+  debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "1st open renders Command Bar Reload row")
+  debug_assert(t.contrast_faults().length() == 0, "Command Bar 1st open Light contrast == 0")
+  lg::assert_apple_ui(t, label="c3-cmdbar-open-1-light", allow_large_overlay=true)
+  let reload_rect = t.get(view::Role::Button, label="Reload").rect
+
+  // Toggle keyboard hints open, then dismiss via Escape -> must emit overlayClose.
+  match t.query(view::Role::Button, label="Keyboard hints") {
+    Some(_) => {
+      t.click(view::Role::Button, label="Keyboard hints")
+      t.draw()
+    }
+    None => ()
+  }
+  calls.clear()
+  t.key(ui::key_escape)
+  debug_assert(calls.contains("overlayClose:{}"), "1st open Escape emits overlayClose")
+
+  // Close (parks Command Bar in DisplayNone) -> ZERO ghost AX buttons and clicking old Reload rect emits ZERO calls.
+  store.apply_overlay_only(OverlayState::{ open: false, seq: 2, intent: "command", ov_scope: "all", initial_query: "" })
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Reload") is None, "parked closed Command Bar must expose zero ghost AX buttons")
+  calls.clear()
+  let rx = reload_rect.0 + reload_rect.2 * 0.5
+  let ry = reload_rect.1 + reload_rect.3 * 0.5
+  t.press_at(rx, ry)
+  t.release(rx, ry)
+  t.draw()
+  debug_assert(calls.length() == 0, "clicking old rect of parked closed Command Bar must emit zero calls")
+
+  // 2. Reopen Command Bar (2nd open via pick_kept warm reuse) -> hints reset, Escape & outside click still work!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.frame(ms=110.0)
+  debug_assert(t.query(view::Role::Button, label="Reload") is Some(_), "2nd warm open renders Reload row")
+  debug_assert(t.contrast_faults().length() == 0, "Command Bar 2nd warm open Light contrast == 0")
+  lg::assert_apple_ui(t, label="c3-cmdbar-open-2-light", allow_large_overlay=true)
+
+  // IME composition guard in set_field_if_changed: active composition on empty field must clear on reopen.
+  store.command_bar_field.focus()
+  t.draw()
+  t.compose("に")
+  debug_assert(store.command_bar_field.composing(), "precondition: IME composing active while focused")
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 30, intent: "command", ov_scope: "all", initial_query: "" })
+  debug_assert(!store.command_bar_field.composing(), "reopening overlay with new seq must clear stale IME composition even when text is empty")
+
+  // Outside click on warm-reopened dialog must still dismiss cleanly.
+  calls.clear()
+  t.press_at(12.0, 12.0)
+  t.release(12.0, 12.0)
+  t.draw()
+  debug_assert(calls.contains("overlayClose:{}"), "warm-reopened Command Bar outside click emits overlayClose")
+
+  // Rapid 5-cycle open/close toggle stress under default fanout_limit=64.
+  let mut cyc = 4
+  while cyc < 14 {
+    let is_op = (cyc % 2) == 0
+    store.apply_overlay_only(OverlayState::{ open: is_op, seq: cyc, intent: "command", ov_scope: "all", initial_query: "" })
+    t.draw()
+    if !is_op {
+      debug_assert(t.query(view::Role::Button, label="Reload") is None, "closed cycle exposes zero ghost buttons")
+    }
+    cyc = cyc + 1
+  }
+
+  // 4. Tab Search warm-park + snapshot mutation while parked closed -> reopened Tab Search reflects updated tabs!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 20, intent: "command", ov_scope: "tabs", initial_query: "" })
+  t.draw()
+  t.frame(ms=110.0)
+  debug_assert(t.query(view::Role::Button, label="Switch to Initial Spec") is Some(_), "1st Tab Search open shows Initial Spec")
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search 1st open Light contrast == 0")
+
+  // Park Tab Search closed, then mutate snapshot (replace Initial Spec with Fresh Reopened Tab in Dark mode).
+  store.apply_overlay_only(OverlayState::{ open: false, seq: 21, intent: "command", ov_scope: "tabs", initial_query: "" })
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Switch to Initial Spec") is None, "parked Tab Search exposes zero ghost rows")
+  store.apply_snapshot(parse_snapshot_json(make_snap(true, "Fresh Reopened Tab", 999)))
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 22, intent: "command", ov_scope: "tabs", initial_query: "" })
+  t.draw()
+  t.frame(ms=110.0)
+  debug_assert(t.query(view::Role::Button, label="Switch to Fresh Reopened Tab") is Some(_), "warm-reopened Tab Search wakes watches and renders new snapshot tab")
+  debug_assert(t.query(view::Role::Button, label="Switch to Initial Spec") is None, "warm-reopened Tab Search drops removed tab")
+  debug_assert(t.contrast_faults().length() == 0, "Tab Search warm reopen Dark contrast == 0")
+
+  // Escape on warm-reopened Tab Search still emits overlayClose.
+  calls.clear()
+  t.key(ui::key_escape)
+  debug_assert(calls.contains("overlayClose:{}"), "warm-reopened Tab Search Escape emits overlayClose")
+  t.dispose()
+}

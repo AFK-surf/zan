@@ -716,6 +716,7 @@ fn cmd_modal_panel(
   animate : Bool,
   column : Option[(() -> Double, () -> Double)],
   body : (view::View) -> Unit,
+  on_reopen? : signals::Ref[() -> Unit],
 ) -> Unit {
   let _ = layer.over_at(view::Live::Is((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0))))
   // The page column the palette centers over: as the frame says, else after the docked sidebar the model has.
@@ -745,6 +746,14 @@ fn cmd_modal_panel(
   let reveal = motion::NodeWay::new(if animate { 0.0 } else { 1.0 })
   if animate {
     shell_go(reveal, layer, 1.0, MO_KEY_MS)
+  }
+  match on_reopen {
+    Some(r) =>
+      r.v = fn() -> Unit {
+        reveal.put(0.0)
+        shell_go(reveal, layer, 1.0, MO_KEY_MS)
+      }
+    None => ()
   }
   // No dimming (as the address palette): the page stays as it is. This clear layer only takes the outside click,
   // which the modal dialog owns (it closes the panel without reaching the page).
@@ -809,22 +818,38 @@ pub fn build_command_bar_overlay(
     (ex.active is ExclusiveKind::CommandBar) && ex.tag == "command_bar"
   }
   let built : signals::Ref[Bool] = ui::ref_new(false)
-  root.show(is_open, fn(cb_layer : view::View) -> Unit {
-    match props.on_clear_rows {
-      Some(cb) => cb()
-      None => ()
-    }
-    cmd_modal_panel(cb_layer, root, model, "Command Bar", is_open, props.on_close, props.field, built.v, column, fn(panel : view::View) -> Unit {
-      panel.reacts(fn() { props.field.text() }, fn(q : String) -> Unit {
-        if is_open() {
-          (props.on_query_change)(q)
-        }
-      })
+  let reopen_cb : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  let hints_open = signals::signal(false)
+  root.pick_kept(
+    is_open,
+    fn(cb_layer : view::View, on : Bool) -> Unit {
+      if !on {
+        return
+      }
+      match props.on_clear_rows {
+        Some(cb) => cb()
+        None => ()
+      }
+      cmd_modal_panel(
+        cb_layer,
+        root,
+        model,
+        "Command Bar",
+        is_open,
+        props.on_close,
+        props.field,
+        built.v,
+        column,
+        fn(panel : view::View) -> Unit {
+          panel.reacts(fn() { props.field.text() }, fn(q : String) -> Unit {
+            if is_open() {
+              (props.on_query_change)(q)
+            }
+          })
 
-      // Field row (`CommandBarField` key context: Up/Down move the selection, Escape closes). The same Arc field
-      // as the address palette (`palette_look.pion`); its info button shows the keyboard hints.
-      let hints_open = signals::signal(false)
-      shell_palette_field_row(
+          // Field row (`CommandBarField` key context: Up/Down move the selection, Escape closes). The same Arc field
+          // as the address palette (`palette_look.pion`); its info button shows the keyboard hints.
+          shell_palette_field_row(
         panel,
         props.field,
         PALETTE_PLACEHOLDER,
@@ -875,7 +900,7 @@ pub fn build_command_bar_overlay(
             })
             let row_sig = signals::signal_by(
               init_item,
-              same=fn(_a : Option[proto::CommandBarItem], _b : Option[proto::CommandBarItem]) -> Bool { false },
+              same=fn(a : Option[proto::CommandBarItem], b : Option[proto::CommandBarItem]) -> Bool { a == b },
             )
             rwrap.reacts(
               fn() -> Option[proto::CommandBarItem] {
@@ -986,8 +1011,17 @@ pub fn build_command_bar_overlay(
       })
 
       panel.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit { shell_palette_hints(h, "Run") })
-    })
-  })
+    }, on_reopen=reopen_cb)
+    },
+    at_once=true,
+    keeps=true,
+    on_take=fn(_v : view::View, on : Bool) -> Unit {
+      if on {
+        hints_open.set(false)
+        (reopen_cb.v)()
+      }
+    },
+  )
   built.v = true
 }
 
@@ -1005,8 +1039,14 @@ pub fn build_tab_search_overlay(
     (ex.active is ExclusiveKind::TabSearch) && ex.tag == "tab_search"
   }
   let built : signals::Ref[Bool] = ui::ref_new(false)
-  root.show(is_open, fn(layer : view::View) -> Unit {
-    cmd_modal_panel(layer, root, model, "Tab Search", is_open, props.on_close, props.field, built.v, column, fn(card : view::View) -> Unit {
+  let reopen_cb : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  root.pick_kept(
+    is_open,
+    fn(layer : view::View, on : Bool) -> Unit {
+      if !on {
+        return
+      }
+      cmd_modal_panel(layer, root, model, "Tab Search", is_open, props.on_close, props.field, built.v, column, fn(card : view::View) -> Unit {
       card.reacts(fn() { props.field.text() }, fn(q : String) -> Unit {
         if is_open() {
           (props.on_query_change)(q)
@@ -1394,7 +1434,15 @@ pub fn build_tab_search_overlay(
         (["Esc"], "Close"),
         lead_when=fn() { open_len.get() + closed_len.get() > 0 },
       )
-    })
-  })
+    }, on_reopen=reopen_cb)
+    },
+    at_once=true,
+    keeps=true,
+    on_take=fn(_v : view::View, on : Bool) -> Unit {
+      if on {
+        (reopen_cb.v)()
+      }
+    },
+  )
   built.v = true
 }

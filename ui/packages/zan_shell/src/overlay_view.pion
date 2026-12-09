@@ -226,8 +226,12 @@ fn ov_word_prefix_ci(haystack : String, needle_lower : String) -> Bool {
   false
 }
 
-fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
-  let mac = proto::keys_are_macos(ui::platform())
+let ov_builtin_actions_mac_base : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
+let ov_builtin_actions_other_base : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
+let ov_builtin_actions_mac_ready : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
+let ov_builtin_actions_other_ready : signals::Ref[Array[(String, String, String)]] = signals::ref_new([])
+
+fn ov_build_static_actions(mac : Bool, ready : Bool) -> Array[(String, String, String)] {
   let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
   let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
   let actions : Array[(String, String, String)] = [
@@ -247,10 +251,24 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
     ("save_page", "Save Page…", mod_k("S")),
     ("check_for_updates", "Check for Updates", ""),
   ]
-  if store.update_status.get().state == "ready" {
+  if ready {
     actions.push(("restart_to_update", "Restart to Update Zan", ""))
   }
   actions
+}
+
+fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
+  let mac = proto::keys_are_macos(ui::platform())
+  let ready = store.update_status.get().state == "ready"
+  let slot = if mac {
+    if ready { ov_builtin_actions_mac_ready } else { ov_builtin_actions_mac_base }
+  } else {
+    if ready { ov_builtin_actions_other_ready } else { ov_builtin_actions_other_base }
+  }
+  if slot.v.length() == 0 {
+    slot.v = ov_build_static_actions(mac, ready)
+  }
+  slot.v
 }
 
 fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
@@ -633,7 +651,7 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
       if ql != "" &&
         (ql == "spaces" || ov_contains_ci(sp.name, ql) || ov_contains_ci("switch space " + sp.name, ql)) &&
         out.length() < non_action_limit {
-        let (accent, _) = zan_space_preset_at(sp_idx)
+        let accent = zan_space_accent_at(sp_idx)
         out.push(proto::CommandBarItem::{
           kind: proto::CommandKind::SwitchSpace,
           id: "space:" + sp.id,
@@ -1800,6 +1818,62 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
   )
 }
 
+fn ov_command_bar_items_same(a : Array[proto::CommandBarItem], b : Array[proto::CommandBarItem]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn ov_omni_cat_id(cat : proto::OmniSuggestCategory) -> Int {
+  match cat {
+    proto::OmniSuggestCategory::Calc => 0
+    proto::OmniSuggestCategory::SiteSearch => 1
+    proto::OmniSuggestCategory::SwitchTab => 2
+    proto::OmniSuggestCategory::Bookmark => 3
+    proto::OmniSuggestCategory::History => 4
+    proto::OmniSuggestCategory::DirectUrl => 5
+    proto::OmniSuggestCategory::Search => 6
+    proto::OmniSuggestCategory::SearchSuggest => 7
+    proto::OmniSuggestCategory::Action => 8
+  }
+}
+
+fn ov_omni_suggest_same(a : proto::OmniSuggestState, b : proto::OmniSuggestState) -> Bool {
+  if a.open != b.open ||
+     a.query != b.query ||
+     a.selected != b.selected ||
+     a.touched != b.touched ||
+     a.items.length() != b.items.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.items.length() {
+    let x = a.items[i]
+    let y = b.items[i]
+    if ov_omni_cat_id(x.category) != ov_omni_cat_id(y.category) ||
+       x.title != y.title ||
+       x.url != y.url ||
+       x.subtitle != y.subtitle ||
+       x.badge_label != y.badge_label ||
+       x.section_title != y.section_title ||
+       x.tab_id != y.tab_id ||
+       x.visits != y.visits ||
+       x.score != y.score {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
 /// Mounts Zan's transparent overlay surface directly via vendored `shell_ui`
 /// Omnibox Palette, Command Bar, Tab Search, and Tahoe Settings panel.
 pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
@@ -1854,7 +1928,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   let empty_cb : Array[proto::CommandBarItem] = []
   let cb_items_sig = signals::signal_by(
     empty_cb,
-    same=fn(_a : Array[proto::CommandBarItem], _b : Array[proto::CommandBarItem]) -> Bool { false },
+    same=ov_command_bar_items_same,
   )
   let ts_res_sig = signals::signal_by(
     proto::TabSearchResult::empty(),
@@ -1862,7 +1936,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   )
   let omni_sig = signals::signal_by(
     proto::OmniSuggestState::empty(),
-    same=fn(_a : proto::OmniSuggestState, _b : proto::OmniSuggestState) -> Bool { false },
+    same=ov_omni_suggest_same,
   )
   root.reacts(
     fn() {
