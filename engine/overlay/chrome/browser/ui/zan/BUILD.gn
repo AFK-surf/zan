@@ -12,6 +12,7 @@ source_set("zan_switches") {
 
 source_set("zan_hooks") {
   public = [
+    "zan_compact_header_policy.h",
     "zan_hooks.h",
     "zan_win_layout_policy.h",
   ]

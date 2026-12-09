@@ -27,7 +27,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc": "// SetZanCompactMode\n",
-  "chrome/browser/ui/views/frame/browser_frame_view_win.h": "// ZanCompactTopbarView\n",
+  "chrome/browser/ui/views/frame/browser_frame_view_win.h": "// ZAN_COMPACT_TOPBAR_WIN_H_V2\n",
   "chrome/browser/webauthn/chrome_web_authentication_delegate.cc": "// ZAN_TOUCHID_KEYCHAIN_GROUP\n",
   "chrome/browser/extensions/api/messaging/launch_context_posix.cc": "// ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK\n",
   "tools/grit/grit/node/message.py": "# ZAN_UI_BRANDING_STRINGS\n",
@@ -195,7 +195,32 @@ void BrowserFrameViewWin::SetZanCompactTopbarRevealed(bool revealed) {
   }
 }
 
+gfx::Rect BrowserFrameViewWin::GetZanCompactTopbarBounds() const {
+  int leading_x = 0;
+  if (views::View* shell =
+          GetBrowserView()->GetViewByID(zan::kZanShellViewId)) {
+    views::View* sidebar = shell->parent() ? shell->parent() : shell;
+    if (sidebar->IsDrawn() && !sidebar->bounds().IsEmpty()) {
+      const gfx::Rect sidebar_in_frame = views::View::ConvertRectToTarget(
+          sidebar, this, sidebar->GetLocalBounds());
+      leading_x = std::clamp(sidebar_in_frame.right(), 0, width());
+    }
+  }
+  return gfx::Rect(leading_x, WindowTopY(), std::max(0, width() - leading_x),
+                   zan::kZanCompactTopbarHeight);
+}
+
 int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+  // Then see if the point is within any of the window controls.
+  const gfx::Point local_point =
+      ConvertPointToTarget(parent(), caption_button_container_, point);
+  if (caption_button_container_->HitTestPoint(local_point)) {
+    const int hit_test_result =
+        caption_button_container_->NonClientHitTest(local_point);
+    if (hit_test_result != HTNOWHERE) {
+      return hit_test_result;
+    }
+  }
   return HTNOWHERE;
 }
 
@@ -298,8 +323,9 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(out1.includes("All Zan overlays and hooks applied."));
 
     const frameGn = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn"), "utf8");
-    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V4"));
-    assert.ok(frameGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
+    assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V5"));
+    assert.ok(frameGn.includes("ZAN_FRAME_WIN_DEPS_V3"));
+    assert.ok(frameGn.includes('"//ui/aura",'));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_hooks"'));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
 
@@ -313,16 +339,22 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(mcv.includes("GetInactiveContentsContainerView()->SetRoundedCorners("));
     assert.ok(mcv.includes("gfx::Insets::TLBR(zan_top_inset, 6, 6, 6)"));
 
-    // V1 -> V2 -> V4 -> V5 -> V6 upgrade must preserve metadata, Alt+Shift+Y, touch, AND Space titlebar color
+    // V1 -> V2 -> V4 -> V5 -> V6 -> V7 upgrade must preserve metadata, Alt+Shift+Y, touch, Space color, targeter & watchdog
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
-    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V6"));
+    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V7"));
     assert.ok(winCc.includes("zan::GetFrameColorForBrowser(GetBrowserView()->browser())"));
-    assert.ok(winCc.includes("zan::PickCompactHeaderForegroundArgb("));
+    assert.ok(winCc.includes("ZanCompactHeaderTargeter::Bind("));
+    assert.ok(winCc.includes("ZanCompactHeaderTargeter::Unbind("));
+    assert.ok(winCc.includes("OnHideTimerFired"));
+    assert.ok(winCc.includes("ComputeCompactHeaderLogicalBounds"));
+    assert.ok(winCc.includes("SetCanProcessEventsWithinSubtree(false)"));
+    assert.ok(winCc.includes("CheckCompactExit"));
     assert.ok(winCc.includes("METADATA_HEADER(ZanCompactTopbarView, views::View)"));
     assert.ok(winCc.includes("BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)"));
     assert.ok(winCc.includes("ui::VKEY_Y"));
     assert.ok(winCc.includes("key->is_repeat()"));
     assert.ok(winCc.includes("ui::EventType::kTouchPressed"));
+    assert.ok(!winCc.includes("title_label_"));
 
     const mainDel = fs.readFileSync(path.join(dir, "chrome/app/chrome_main_delegate.cc"), "utf8");
     assert.ok(mainDel.includes("ZAN_AUTO_PIP_FEATURE_V3"));
@@ -348,9 +380,9 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
   }
 });
 
-test("apply-patches.mjs upgrades Windows compact topbar V3 -> V6 cleanly", () => {
+test("apply-patches.mjs upgrades Windows compact topbar V3 -> V7 cleanly", () => {
   const dir = createFixtureTree({
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -360,7 +392,13 @@ test("apply-patches.mjs upgrades Windows compact topbar V3 -> V6 cleanly", () =>
   try {
     runApply(dir);
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
-    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V6"));
+    assert.ok(winCc.includes("ZAN_COMPACT_TOPBAR_WIN_V7"));
+    assert.ok(winCc.includes("ZanCompactHeaderTargeter::Bind("));
+    assert.ok(winCc.includes("ZanCompactHeaderTargeter::Unbind("));
+    assert.ok(winCc.includes("OnHideTimerFired"));
+    assert.ok(winCc.includes("ComputeCompactHeaderLogicalBounds"));
+    assert.ok(winCc.includes("SetCanProcessEventsWithinSubtree(false)"));
+    assert.ok(winCc.includes("CheckCompactExit"));
     assert.ok(winCc.includes("ui::VKEY_Y"));
     assert.ok(winCc.includes("key->is_repeat()"));
     assert.ok(!winCc.includes("ui::VKEY_T"));
@@ -407,9 +445,9 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 }
 `;
   const commonStubs = {
-    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V5\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -742,7 +780,7 @@ bool BrowserView::CanMaximize() const {
 }
 `,
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -788,9 +826,10 @@ bool BrowserView::CanMaximize() const {
       assert.ok(outVts.includes("!zan::IsMemberBrowser(browser_view->browser())"));
       assert.ok(outVts.includes("zan::RegisterMemberShellPromoter("));
       assert.ok(outVts.includes("resize_area_->SetVisible(false);"));
-      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V4"));
+      assert.ok(outGn.includes("ZAN_FRAME_DEPS_V5"));
       assert.ok(outGn.includes('"//chrome/browser/ui/zan:zan_inset_corners"'));
-      assert.ok(outGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
+      assert.ok(outGn.includes("ZAN_FRAME_WIN_DEPS_V3"));
+      assert.ok(outGn.includes('"//ui/aura",'));
       results.push({ outVts, outGn });
 
       const log2 = runApply(dir);
@@ -853,9 +892,9 @@ void BrowserCommandController::HandleCommandWithDisposition(
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -925,9 +964,9 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
 
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
@@ -998,9 +1037,9 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   }
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
-    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V4\n",
+    "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V5\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V3\n",
-    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V6\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V7\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
