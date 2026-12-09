@@ -10,6 +10,7 @@
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
 #include "chrome/browser/ui/zan/zan_omnibox_policy.h"
+#include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
@@ -511,6 +512,111 @@ void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   assert(clamped.x == 212 && clamped.y == 0 && clamped.w == 28 && clamped.h == 28);
 }
 
+void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
+  // Go zan-updater wire vocabulary (underscores) maps cleanly to UI states:
+  assert(zan::NormalizeUpdateState("ready") == "ready");
+  assert(zan::NormalizeUpdateState("staged_app") == "ready");
+  assert(zan::NormalizeUpdateState("staged_shell") == "ready");
+  assert(zan::NormalizeUpdateState("up-to-date") == "up-to-date");
+  assert(zan::NormalizeUpdateState("up_to_date") == "up-to-date");
+  assert(zan::NormalizeUpdateState("manifest_expired") == "error");
+  assert(zan::NormalizeUpdateState("permission_required") == "error");
+  assert(zan::NormalizeUpdateState("readonly_install") == "error");
+  assert(zan::NormalizeUpdateState("unsupported") == "unsupported");
+  assert(zan::NormalizeUpdateState("bogus") == "idle");
+  assert(zan::NormalizeUpdateLayer("delta") == "delta");
+  assert(zan::NormalizeUpdateLayer("shell") == "shell");
+  assert(zan::NormalizeUpdateLayer("full") == "full");
+  assert(zan::NormalizeUpdateLayer("other").empty());
+
+  // SemVer 2.0.0 numeric prerelease ordering (including >64-bit / 15-digit identifiers):
+  assert(zan::CompareSemverSimple("0.3.4-preview.10", "0.3.4-preview.2") > 0);
+  assert(zan::CompareSemverSimple("0.3.4-preview.100000000000000", "0.3.4-preview.99999999999999") > 0);
+  assert(zan::CompareSemverSimple("0.3.4-preview.4", "0.3.4") < 0);
+  assert(zan::CompareSemverSimple("0.3.5", "0.3.4") > 0);
+  assert(zan::CompareSemverSimple("0.3.5", "0.3.5") == 0);
+
+  assert(zan::ComputeUpdateSavingsPercent(12'000'000, 180'000'000) == 93);
+  assert(zan::ComputeUpdateSavingsPercent(0, 180'000'000) == 0);
+  assert(zan::ComputeUpdateSavingsPercent(180'000'000, 180'000'000) == 0);
+  assert(zan::ComputeUpdateSavingsPercent(200'000'000, 180'000'000) == 0);
+
+  // macOS staged app requires valid StagedAppTarget (pending.json + staged bundle);
+  // valid pending.json survives subsequent manifest_expired check errors while
+  // preserving the error message in Settings.
+  zan::UpdateStatusInfo staged;
+  staged.state = "ready";
+  staged.current_version = "0.3.4";
+  staged.available_version = "0.3.5";
+  staged.layer = "delta";
+  staged.downloaded_bytes = 12'000'000;
+  staged.full_archive_bytes = 180'000'000;
+  zan::StagedAppTarget mac_pending{true, "0.3.5", "delta", 12'000'000, 180'000'000};
+  zan::StagedAppTarget no_staged{};
+  const auto mac_ready = zan::ReconcileUpdateStatus("0.3.4", staged, mac_pending, /*is_macos=*/true);
+  assert(mac_ready.state == "ready" && mac_ready.current_version == "0.3.4");
+  const auto mac_pending_gone = zan::ReconcileUpdateStatus("0.3.4", staged, no_staged, /*is_macos=*/true);
+  assert(mac_pending_gone.state == "up-to-date" && mac_pending_gone.available_version.empty());
+  const auto mac_upgraded = zan::ReconcileUpdateStatus("0.3.5", staged, no_staged, /*is_macos=*/true);
+  assert(mac_upgraded.state == "up-to-date" && mac_upgraded.current_version == "0.3.5");
+  assert(mac_upgraded.available_version.empty() && mac_upgraded.layer.empty());
+
+  // Subsequent check error (e.g. manifest_expired) MUST NOT hide a verified staged update:
+  zan::UpdateStatusInfo check_err;
+  check_err.state = "error";
+  check_err.current_version = "0.3.4";
+  check_err.message = "manifest expired";
+  const auto mac_err_with_pending = zan::ReconcileUpdateStatus("0.3.4", check_err, mac_pending, /*is_macos=*/true);
+  assert(mac_err_with_pending.state == "ready" && mac_err_with_pending.available_version == "0.3.5");
+  assert(mac_err_with_pending.message == "manifest expired");
+
+  // Windows installed mode requires a verified current.json + app-<ver>/chrome.exe
+  // target (`win_promoted.valid == true`); missing target drops stale `ready`.
+  zan::StagedAppTarget win_promoted{true, "0.3.5", "", 0, 0};
+  const auto win_delta_ready = zan::ReconcileUpdateStatus("0.3.4", staged, win_promoted, /*is_macos=*/false);
+  assert(win_delta_ready.state == "ready" && win_delta_ready.available_version == "0.3.5" && win_delta_ready.layer == "delta");
+  zan::UpdateStatusInfo win_full = staged;
+  win_full.layer = "full";
+  const auto win_full_ready = zan::ReconcileUpdateStatus("0.3.4", win_full, win_promoted, /*is_macos=*/false);
+  assert(win_full_ready.state == "ready" && win_full_ready.available_version == "0.3.5" && win_full_ready.layer == "full");
+  const auto win_missing_exe = zan::ReconcileUpdateStatus("0.3.4", staged, no_staged, /*is_macos=*/false);
+  assert(win_missing_exe.state == "up-to-date" && win_missing_exe.available_version.empty());
+  const auto win_upgraded = zan::ReconcileUpdateStatus("0.3.5", staged, win_promoted, /*is_macos=*/false);
+  assert(win_upgraded.state == "up-to-date" && win_upgraded.current_version == "0.3.5" && win_upgraded.available_version.empty());
+
+  // Retired WebUI Layer A shell records MUST NOT promote current_version above
+  // the running native GPU bundle_version or claim an unbootable shell restart:
+  zan::UpdateStatusInfo shell_staged = staged;
+  shell_staged.layer = "shell";
+  const auto shell_ignored = zan::ReconcileUpdateStatus("0.3.4", shell_staged, no_staged, /*is_macos=*/true);
+  assert(shell_ignored.state == "up-to-date" && shell_ignored.current_version == "0.3.4" && shell_ignored.available_version.empty());
+  zan::UpdateStatusInfo stale_shell;
+  stale_shell.state = "up-to-date";
+  stale_shell.current_version = "0.3.5";
+  stale_shell.layer = "shell";
+  const auto bundle_authoritative = zan::ReconcileUpdateStatus("0.3.4", stale_shell, no_staged, /*is_macos=*/true);
+  assert(bundle_authoritative.state == "up-to-date" && bundle_authoritative.current_version == "0.3.4");
+
+  const auto mac = zan::ResolveUpdaterPaths("/Applications/Zan.app/Contents/MacOS", true);
+  assert(mac.updater_exe == "/Applications/Zan.app/Contents/MacOS/zan-updater");
+  assert(mac.bundle_dir == "/Applications/Zan.app");
+  assert(mac.install_root == "/Applications/Zan.app");
+  assert(mac.version_file == "/Applications/Zan.app/Contents/Resources/zan-version.json");
+  assert(mac.relaunch_target == "/Applications/Zan.app");
+
+  const auto win = zan::ResolveUpdaterPaths("C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4", false);
+  assert(win.updater_exe == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4\\zan-updater.exe");
+  assert(win.bundle_dir == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4");
+  assert(win.install_root == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan");
+  assert(win.version_file == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\app-0.3.4\\zan-version.json");
+  assert(win.relaunch_target == "C:\\Users\\user\\AppData\\Local\\Programs\\Zan\\ZanLauncher.exe");
+
+  // Portable Windows flat package root resolves sibling ZanLauncher.exe:
+  const auto portable = zan::ResolveUpdaterPaths("C:\\Zan-Portable", false);
+  assert(portable.relaunch_target == "C:\\Zan-Portable\\ZanLauncher.exe");
+  assert(portable.install_root == "C:\\Zan-Portable");
+}
+
 }  // namespace
 
 int main() {
@@ -525,6 +631,7 @@ int main() {
   TestFaviconHostKeyAndHashParity();
   TestOmniboxPolicyClassificationAndStaleGuard();
   TestExtensionsPolicyOrderingBudgetAndAnchor();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy)\n");
+  TestUpdaterPolicyPathResolutionAndDeltaSavings();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, 2 DIP trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy)\n");
   return 0;
 }

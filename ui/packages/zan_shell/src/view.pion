@@ -742,6 +742,53 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
 }
 
 fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
+  // Arc-style compact Update Ready pill in the sidebar footer when a staged R2
+  // incremental update is ready to apply on restart.
+  sb.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(wrap : view::View) -> Unit {
+    let _ = wrap.padding(view::Live::Is((4.0, 2.0, 4.0, 4.0))).rigid()
+    let label_by = fn() -> String {
+      let u = store.update_status.get()
+      if u.available_version != "" {
+        "Update v" + u.available_version + " · Restart"
+      } else {
+        "Restart to Update"
+      }
+    }
+    let _ = headless::button(
+      wrap,
+      label_by,
+      fn(_e) -> Unit { (store.invoke)("restartToUpdate", "{}") },
+      fn(b : view::View, btn : headless::Button) -> Unit {
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .height(view::Live::Is(Some(28.0)))
+        .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+        .radius(view::Live::Is(14.0))
+        .rigid()
+        .ground(view::Live::By(fn() {
+          let base = lg::prominent_accent_fill(lg::surface().accent, high_contrast=true)
+          if btn.pressed() {
+            lg::over(base, 0x00000028L)
+          } else if btn.hovered() {
+            lg::over(base, 0xFFFFFF1AL)
+          } else {
+            base
+          }
+        }))
+        let _ = <ui::Text
+          in={b}
+          size={11.0}
+          weight={600}
+          lines={1}
+          color_by=>{0xFFFFFFFFL}
+          text_by=>{label_by()}
+        />.allow_ellipsis(view::Live::Is(true))
+      },
+    )
+  })
+
   // Status notice line (transient error feedback, flat text only).
   sb.show(fn() { store.status_notice.get() != "" }, at_once=true, fn(notice : view::View) -> Unit {
     let _ = notice.padding(view::Live::Is((6.0, 2.0, 6.0, 2.0))).rigid()
