@@ -1,0 +1,162 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_HEADER_POLICY_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_HEADER_POLICY_H_
+
+namespace zan {
+
+// Pure header-only geometry & interaction policy for Windows Compact Header
+// (auto-reveal topbar, cursor-exit watchdog, Win11 Snap Layouts keep-open zone,
+// BrowserView::ShouldDescendIntoChildForEventHandling interception, and slide
+// animation offset). Kept free of Chromium headers so it compiles in offline
+// C++20 unit tests.
+inline constexpr int kZanCompactHeaderViewId = 0x5A414E43;  // 'ZANC'
+struct CompactHeaderRect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+
+  constexpr int right() const { return x + width; }
+  constexpr int bottom() const { return y + height; }
+  constexpr bool IsEmpty() const { return width <= 0 || height <= 0; }
+  constexpr bool Contains(int px, int py) const {
+    return !IsEmpty() && px >= x && px < right() && py >= y && py < bottom();
+  }
+};
+
+struct CompactHeaderExitInput {
+  int cursor_x = 0;
+  int cursor_y = 0;
+  int window_top_y = 0;
+  CompactHeaderRect bar_rect;
+  int hide_hysteresis = 8;
+  bool in_snap_layouts_zone = false;
+};
+
+// Maximum horizontal/vertical reach of the Windows 11 Snap Layouts flyout
+// anchored beneath the caption button container's Maximize button.
+inline constexpr int kZanSnapFlyoutLeftReachDip = 240;
+inline constexpr int kZanSnapFlyoutRightReachDip = 40;
+inline constexpr int kZanSnapFlyoutHeightDip = 260;
+
+// Slide animation durations (ms) for Zen-style compact header reveal/hide.
+inline constexpr int kZanCompactRevealAnimMs = 120;
+inline constexpr int kZanCompactHideAnimMs = 100;
+
+// Computes the LOGICAL (unmirrored) compact header rect in `BrowserFrameViewWin`
+// coordinates from the sidebar's VISUAL rect in the frame (as returned by
+// `View::ConvertRectToTarget`). Views' `GetMirroredRect()` then maps this
+// logical rect to `[leading_inset, frame_w)` in LTR and `[0, frame_w - leading_inset)`
+// in RTL, preventing the RTL 0-width bug where `sidebar_visual.right() == frame_w`.
+inline constexpr CompactHeaderRect ComputeCompactHeaderLogicalBounds(
+    int frame_width,
+    int window_top_y,
+    int bar_height,
+    const CompactHeaderRect& sidebar_visual_in_frame,
+    bool has_visible_sidebar,
+    bool is_rtl) {
+  if (frame_width <= 0 || bar_height <= 0) {
+    return CompactHeaderRect{0, window_top_y, 0, bar_height > 0 ? bar_height : 0};
+  }
+  int leading_inset = 0;
+  if (has_visible_sidebar && !sidebar_visual_in_frame.IsEmpty()) {
+    const int raw_inset = is_rtl
+                              ? (frame_width - sidebar_visual_in_frame.x)
+                              : sidebar_visual_in_frame.right();
+    leading_inset = raw_inset < 0 ? 0
+                                  : (raw_inset > frame_width ? frame_width : raw_inset);
+  }
+  return CompactHeaderRect{leading_inset, window_top_y,
+                           frame_width - leading_inset, bar_height};
+}
+
+// Mirrors a logical rect inside `frame_width` to visual frame coordinates
+// (exact equivalent of `views::View::GetMirroredRect`).
+inline constexpr CompactHeaderRect MirrorCompactHeaderRect(
+    const CompactHeaderRect& logical,
+    int frame_width,
+    bool is_rtl) {
+  if (!is_rtl) {
+    return logical;
+  }
+  return CompactHeaderRect{frame_width - logical.right(), logical.y,
+                           logical.width, logical.height};
+}
+
+// Returns true ONLY when the cursor moved from Maximize (HTMAXBUTTON) down into
+// an external Windows 11 Snap Layouts popup directly beneath the caption strip.
+// Mirrors the horizontal reach in RTL (where caption buttons sit at top-left).
+// Never returns true when the cursor moves upward above the bar or stays over
+// our own browser window.
+inline constexpr bool IsInWin11SnapLayoutsZone(
+    bool last_hovered_max_button,
+    bool cursor_on_external_window,
+    const CompactHeaderRect& caption_buttons_rect,
+    int bar_bottom_y,
+    int cursor_x,
+    int cursor_y,
+    bool is_rtl = false) {
+  if (!last_hovered_max_button || !cursor_on_external_window ||
+      caption_buttons_rect.IsEmpty()) {
+    return false;
+  }
+  const int min_x = caption_buttons_rect.x -
+                    (is_rtl ? kZanSnapFlyoutRightReachDip
+                            : kZanSnapFlyoutLeftReachDip);
+  const int max_x = caption_buttons_rect.right() +
+                    (is_rtl ? kZanSnapFlyoutLeftReachDip
+                            : kZanSnapFlyoutRightReachDip);
+  return cursor_y >= bar_bottom_y &&
+         cursor_y <= bar_bottom_y + kZanSnapFlyoutHeightDip &&
+         cursor_x >= min_x && cursor_x <= max_x;
+}
+
+// Returns true while the revealed compact header should remain open.
+// Moving the cursor above `window_top_y`, outside the horizontal span of the
+// bar, or below `bar_rect.bottom() + hide_hysteresis` (outside Snap Layouts)
+// returns false so the watchdog reliably hides the bar.
+inline constexpr bool ShouldKeepCompactHeaderOpen(
+    const CompactHeaderExitInput& in) {
+  if (in.bar_rect.IsEmpty()) {
+    return false;
+  }
+  if (in.in_snap_layouts_zone) {
+    return true;
+  }
+  const int min_y =
+      in.window_top_y > in.bar_rect.y ? in.window_top_y : in.bar_rect.y;
+  const bool in_x =
+      in.cursor_x >= in.bar_rect.x && in.cursor_x < in.bar_rect.right();
+  const bool in_y =
+      in.cursor_y >= min_y &&
+      in.cursor_y <= in.bar_rect.bottom() + in.hide_hysteresis;
+  return in_x && in_y;
+}
+
+// How the Windows Compact Header was revealed; ONLY `kHover` activates the
+// screen-cursor exit watchdog so `Alt+Shift+Y` keyboard toggles and top-edge
+// touch reveals are never auto-dismissed by a stationary mouse cursor.
+enum class CompactRevealSource {
+  kNone,
+  kHover,
+  kKeyboard,
+  kTouch,
+};
+
+inline constexpr bool ShouldRunCompactHoverExitWatchdog(
+    CompactRevealSource source) {
+  return source == CompactRevealSource::kHover;
+}
+
+// Vertical translation offset (DIP) for compact header slide-in/out layer
+// animation (`0` when revealed, `-bar_height` when hidden).
+inline constexpr float ComputeCompactSlideOffsetY(bool revealed,
+                                                  int bar_height) {
+  if (revealed || bar_height <= 0) {
+    return 0.0f;
+  }
+  return -static_cast<float>(bar_height);
+}
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_COMPACT_HEADER_POLICY_H_
