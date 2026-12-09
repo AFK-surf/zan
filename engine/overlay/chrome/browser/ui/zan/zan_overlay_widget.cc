@@ -229,11 +229,13 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
                                          const std::string& method,
                                          const std::string& params_json) {
   if (method == "overlayClose") {
+    base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
     Hide();
-    if (req_id != 0 && invar_surface_id_ > 0 &&
+    if (weak_self && req_id != 0 && weak_self->invar_surface_id_ > 0 &&
         ZanInvarLoader::Get()->is_loaded()) {
       constexpr char kTrue[] = "true";
-      ZanInvarLoader::Get()->invoke_reply()(invar_surface_id_, req_id, 1, kTrue,
+      ZanInvarLoader::Get()->invoke_reply()(weak_self->invar_surface_id_,
+                                            req_id, 1, kTrue,
                                             sizeof(kTrue) - 1);
     }
     return;
@@ -357,20 +359,103 @@ bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {
   if (!IsShowing()) {
     return false;
   }
+  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
+  bool overlay_owned_focus = widget_->IsActive();
+#if BUILDFLAG(IS_WIN)
+  HWND overlay_hwnd = views::HWNDForWidget(widget_.get());
+  if (!overlay_owned_focus && overlay_hwnd && ::IsWindow(overlay_hwnd)) {
+    HWND fg = ::GetForegroundWindow();
+    HWND foc = ::GetFocus();
+    overlay_owned_focus =
+        (fg == overlay_hwnd) || (foc == overlay_hwnd) ||
+        (foc && ::IsChild(overlay_hwnd, foc));
+  }
+#endif
   if (invar_sidebar_) {
     invar_sidebar_->StopOmniboxSession();
   }
+  if (!weak_self || !widget_) {
+    return true;
+  }
   widget_->Hide();
+  if (!weak_self) {
+    return true;
+  }
   paint_as_active_lock_.reset();
-  if (restore_member_focus) {
+  if (restore_member_focus && overlay_owned_focus) {
+    views::Widget* restore_target = nullptr;
     if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
       if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
         if (views::Widget* mw = group->GetActiveMemberWidget();
-            mw && mw->IsVisible()) {
-          mw->Activate();
+            mw && mw->IsVisible() && !mw->IsMinimized()) {
+          restore_target = mw;
         }
       }
     }
+    if (!restore_target) {
+      if (views::Widget* bw = GetBrowserWidget();
+          bw && bw->IsVisible() && !bw->IsMinimized()) {
+        restore_target = bw;
+      }
+    }
+    if (restore_target) {
+      // Chromium's Win32 HWNDMessageHandler::Hide() uses SWP_NOACTIVATE, so
+      // hiding an active WS_EX_TOOLWINDOW overlay leaves fg/active/focus stuck
+      // on the hidden overlay HWND (and its embedded child HWND) until we
+      // explicitly activate the target window and move Win32 focus off it.
+#if BUILDFLAG(IS_WIN)
+      HWND target_hwnd = views::HWNDForWidget(restore_target);
+      HWND target_root_hwnd =
+          (target_hwnd && ::IsWindow(target_hwnd))
+              ? ::GetAncestor(target_hwnd, GA_ROOT)
+              : nullptr;
+      if (!target_root_hwnd) {
+        target_root_hwnd = target_hwnd;
+      }
+      // Re-verify foreground after Hide(): if another window (external app or
+      // newly created window) already took foreground during Hide(), do not
+      // yank activation back to the old host/member.
+      HWND fg_after_hide = ::GetForegroundWindow();
+      const bool fg_moved_elsewhere =
+          fg_after_hide != nullptr && fg_after_hide != overlay_hwnd &&
+          fg_after_hide != target_hwnd && fg_after_hide != target_root_hwnd;
+      if (!fg_moved_elsewhere) {
+        restore_target->Activate();
+        if (!weak_self) {
+          return true;
+        }
+        // Never dereference raw `restore_target` after Activate(): an
+        // independent Split member widget may have been destroyed synchronously.
+        // Validate the pre-captured HWND and confirm foreground ownership
+        // before calling SetFocus() (GetFocus() == nullptr can also mean
+        // another thread owns keyboard focus).
+        if (target_hwnd && ::IsWindow(target_hwnd)) {
+          HWND fg_after_activate = ::GetForegroundWindow();
+          const bool target_owns_foreground =
+              fg_after_activate == target_hwnd ||
+              (target_root_hwnd && fg_after_activate == target_root_hwnd);
+          if (target_owns_foreground) {
+            HWND cur_focus = ::GetFocus();
+            const bool focus_stuck_on_overlay =
+                overlay_hwnd && ::IsWindow(overlay_hwnd) && cur_focus &&
+                (cur_focus == overlay_hwnd ||
+                 ::IsChild(overlay_hwnd, cur_focus));
+            if (!cur_focus || focus_stuck_on_overlay) {
+              ::SetFocus(target_hwnd);
+            }
+          }
+        }
+      }
+#else
+      restore_target->Activate();
+      if (!weak_self) {
+        return true;
+      }
+#endif
+    }
+  }
+  if (!weak_self) {
+    return true;
   }
   if (invar_surface_id_ > 0) {
     PushInvarOverlayDeltaOnly(base::DictValue(), /*open=*/false);
