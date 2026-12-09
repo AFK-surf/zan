@@ -52,18 +52,24 @@ fn ov_host_of(raw : String) -> String {
   if h != "" { h } else { rest }
 }
 
-fn ov_close(store : SidebarStore) -> Unit {
-  if store.omnibox_req_seq.v > 0 || store.omnibox_result_seq.untracked() > 0 {
+fn ov_stop_omnibox(store : SidebarStore) -> Unit {
+  if store.omnibox_active.v || store.omnibox_result_seq.untracked() > 0 {
+    store.omnibox_active.v = false
     store.omnibox_result_seq.set(0)
     store.omnibox_result_query.set("")
     store.omnibox_matches.set([])
     (store.invoke)("omniboxStop", "{}")
   }
+}
+
+fn ov_close(store : SidebarStore) -> Unit {
+  ov_stop_omnibox(store)
   (store.invoke)("overlayClose", "{}")
 }
 
 fn ov_request_omnibox(store : SidebarStore, query : String) -> Unit {
   store.omnibox_req_seq.v = store.omnibox_req_seq.v + 1
+  store.omnibox_active.v = true
   let is_new_tab = store.overlay_intent.untracked() == "newTab"
   (store.invoke)("omniboxQuery", json_obj_omnibox_query(query, store.omnibox_req_seq.v, is_new_tab))
 }
@@ -105,9 +111,141 @@ fn ov_is_settings(store : SidebarStore) -> Bool {
   store.overlay_open.get() && store.overlay_intent.get() == "settings"
 }
 
+fn ov_word_prefix_ci(haystack : String, needle_lower : String) -> Bool {
+  if needle_lower == "" {
+    return false
+  }
+  let hl = ov_ascii_lower(haystack)
+  if hl.starts_with(needle_lower) {
+    return true
+  }
+  let hb = hl.to_bytes()
+  let nb = needle_lower.to_bytes()
+  let hlen = hb.length()
+  let nlen = nb.length()
+  if nlen > hlen {
+    return false
+  }
+  let mut i = 1
+  while i + nlen <= hlen {
+    let prev = hb[i - 1].to_int() & 0xFF
+    if prev == 0x20 || prev == 0x2F || prev == 0x5F || prev == 0x2D {
+      let mut ok = true
+      let mut j = 0
+      while j < nlen {
+        if hb[i + j] != nb[j] {
+          ok = false
+          break
+        }
+        j = j + 1
+      }
+      if ok {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
+  let mac = proto::keys_are_macos(ui::platform())
+  let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
+  let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
+  let actions : Array[(String, String, String)] = [
+    ("new_tab", "New Tab", mod_k("T")),
+    ("reload", "Reload", mod_k("R")),
+    ("toggle_sidebar", "Toggle Sidebar", ""),
+    ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
+    ("open_extensions", "Extensions", ""),
+    ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
+    ("pin_tab", "Pin / Unpin Current Tab", ""),
+    ("duplicate_tab", "Duplicate Current Tab", ""),
+    ("toggle_mute_audio", "Mute / Unmute Current Tab", ""),
+    ("toggle_split_view", "Toggle Split View", ""),
+    ("swap_split_panes", "Swap Split Panes", ""),
+    ("today_clear", "Archive Current Tab", ""),
+    ("favorite_tab", "Add Current Tab to Favorites", ""),
+    ("save_page", "Save Page…", mod_k("S")),
+    ("check_for_updates", "Check for Updates", ""),
+  ]
+  if store.update_status.get().state == "ready" {
+    actions.push(("restart_to_update", "Restart to Update Zan", ""))
+  }
+  actions
+}
+
+fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
+  let tid = store.active_tab_id.untracked()
+  if action_id == "new_tab" {
+    (store.invoke)("createTab", "{}")
+    ov_close(store)
+  } else if action_id == "reload" {
+    (store.invoke)("executeCommand", json_obj_str("command", "reload"))
+    ov_close(store)
+  } else if action_id == "toggle_sidebar" {
+    (store.invoke)("toggleSidebar", "{}")
+    ov_close(store)
+  } else if action_id == "open_settings" {
+    (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+  } else if action_id == "open_extensions" {
+    (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
+    ov_close(store)
+  } else if action_id == "reopen_tab" {
+    (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
+    ov_close(store)
+  } else if action_id == "pin_tab" {
+    if tid >= 0 {
+      let cur = match store.tab_by_id(tid) {
+        Some(t) => t.pinned
+        None => false
+      }
+      (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", !cur))
+    }
+    ov_close(store)
+  } else if action_id == "duplicate_tab" {
+    if tid >= 0 {
+      (store.invoke)("duplicateTab", json_obj_int("id", tid))
+    }
+    ov_close(store)
+  } else if action_id == "toggle_mute_audio" {
+    if tid >= 0 {
+      let cur = match store.tab_by_id(tid) {
+        Some(t) => t.muted
+        None => false
+      }
+      (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", !cur))
+    }
+    ov_close(store)
+  } else if action_id == "toggle_split_view" {
+    (store.invoke)("toggleSplit", "{}")
+    ov_close(store)
+  } else if action_id == "swap_split_panes" {
+    (store.invoke)("swapSplitPanes", "{}")
+    ov_close(store)
+  } else if action_id == "today_clear" {
+    if tid >= 0 {
+      (store.invoke)("archiveTab", json_obj_int("id", tid))
+    }
+  } else if action_id == "favorite_tab" {
+    (store.invoke)("addFavorite", "{}")
+  } else if action_id == "save_page" {
+    (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
+    ov_close(store)
+  } else if action_id == "check_for_updates" {
+    (store.invoke)("checkForUpdates", "{}")
+    (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))
+  } else if action_id == "restart_to_update" {
+    (store.invoke)("restartToUpdate", "{}")
+    ov_close(store)
+  } else {
+    ov_close(store)
+  }
+}
+
 /// Builds omnibox suggestions for `navigate` (Cmd+L) and `newTab` (Cmd+T),
-/// merging live open tabs with Chromium `AutocompleteController` matches
-/// (History, Bookmarks, Direct URL, Calculator, and default Search Suggest).
+/// merging live open tabs, matching built-in browser commands (when query is >= 2
+/// non-URL chars), and Chromium `AutocompleteController` matches.
 fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
   if !ov_is_omnibox(store) {
     return proto::OmniSuggestState::empty()
@@ -143,12 +281,55 @@ fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
       count = count + 1
     }
   }
+  // Surface matching high-frequency built-in browser commands in Ctrl+T / Ctrl+L
+  // (Arc-style: typing "settings", "extensions", "sidebar", "split", "update" finds
+  // built-in actions directly without requiring Ctrl+K). Require >= 2 chars and
+  // non-URL text so 1-letter history/URL navigation is never crowded out.
+  if ql.length() >= 2 && !ov_looks_like_url(trimmed) {
+    let actions = ov_builtin_actions(store)
+    let matched_actions : Array[(String, String, String, Bool)] = []
+    for act in actions {
+      let (aid, title, sc) = act
+      let tl = ov_ascii_lower(title)
+      if tl == ql || aid == ql {
+        matched_actions.push((aid, title, sc, true))
+      } else if ov_word_prefix_ci(title, ql) || ov_word_prefix_ci(aid, ql) {
+        matched_actions.push((aid, title, sc, false))
+      }
+    }
+    let mut act_added = 0
+    for pass in 0..<2 {
+      let want_exact = pass == 0
+      for ma in matched_actions {
+        let (aid, title, sc, is_exact) = ma
+        if is_exact != want_exact || act_added >= 2 || items.length() >= 8 {
+          continue
+        }
+        items.push(proto::OmniSuggestItem::{
+          category: proto::OmniSuggestCategory::Action,
+          title,
+          url: "action:" + aid,
+          subtitle: sc,
+          badge_label: "Command",
+          section_title: "Commands",
+          tab_id: "",
+          visits: 0,
+          score: if is_exact { 95.0 } else { 85.0 },
+        })
+        act_added = act_added + 1
+      }
+    }
+  }
   // Append real Chromium AutocompleteController suggestions strictly for the
   // active request sequence AND matching query without duplicating open tabs.
   let res_seq = store.omnibox_result_seq.get()
   let res_query = store.omnibox_result_query.get()
   let matches = store.omnibox_matches.get()
-  let req_ok = store.omnibox_req_seq.v == 0 || res_seq == store.omnibox_req_seq.v
+  let req_ok = if store.omnibox_req_seq.v == 0 {
+    true
+  } else {
+    store.omnibox_active.v && res_seq == store.omnibox_req_seq.v
+  }
   if res_seq > 0 && req_ok && res_query.trim() == trimmed {
     for m in matches {
       if items.length() >= 8 {
@@ -211,6 +392,14 @@ fn ov_commit_omnibox_item(store : SidebarStore, idx : Int) -> Unit {
         return
       }
       None => ()
+    }
+    if it.category is proto::OmniSuggestCategory::Action {
+      if it.url.starts_with("action:") {
+        let aid = it.url.slice(7, it.url.length())
+        ov_stop_omnibox(store)
+        ov_execute_action_id(store, aid)
+      }
+      return
     }
     if it.category == proto::OmniSuggestCategory::Calc {
       let mut answer = ""
@@ -296,29 +485,7 @@ fn ov_build_command_bar_items(store : SidebarStore) -> Array[proto::CommandBarIt
   let snap = store.snapshot.get()
   let out : Array[proto::CommandBarItem] = []
 
-  let mac = proto::keys_are_macos(ui::platform())
-  let mod_k = fn(k : String) -> String { proto::shortcut_mod_label(mac, k) }
-  let smod_k = fn(k : String) -> String { proto::shortcut_shift_mod_label(mac, k) }
-  let actions : Array[(String, String, String)] = [
-    ("new_tab", "New Tab", mod_k("T")),
-    ("reload", "Reload", mod_k("R")),
-    ("toggle_sidebar", "Toggle Sidebar", ""),
-    ("open_settings", "Settings", if mac { mod_k(",") } else { "" }),
-    ("open_extensions", "Extensions", ""),
-    ("reopen_tab", "Reopen Closed Tab", smod_k("T")),
-    ("pin_tab", "Pin / Unpin Current Tab", ""),
-    ("duplicate_tab", "Duplicate Current Tab", ""),
-    ("toggle_mute_audio", "Mute / Unmute Current Tab", ""),
-    ("toggle_split_view", "Toggle Split View", ""),
-    ("swap_split_panes", "Swap Split Panes", ""),
-    ("today_clear", "Archive Current Tab", ""),
-    ("favorite_tab", "Add Current Tab to Favorites", ""),
-    ("save_page", "Save Page…", mod_k("S")),
-    ("check_for_updates", "Check for Updates", ""),
-  ]
-  if store.update_status.get().state == "ready" {
-    actions.push(("restart_to_update", "Restart to Update Zan", ""))
-  }
+  let actions = ov_builtin_actions(store)
 
   // Cap Command Bar rows to 5 when empty/filtered so Farview's 12-slot
   // `build_command_bar_overlay` stays strictly under Invar's 64-subscriber fan-out limit.
@@ -522,71 +689,8 @@ fn ov_execute_command_bar_item(store : SidebarStore, item : proto::CommandBarIte
     proto::CommandKind::NewSpace => {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
     }
-    proto::CommandKind::Action => {
-      let tid = store.active_tab_id.untracked()
-      if item.id == "new_tab" {
-        (store.invoke)("createTab", "{}")
-        ov_close(store)
-      } else if item.id == "reload" {
-        (store.invoke)("executeCommand", json_obj_str("command", "reload"))
-        ov_close(store)
-      } else if item.id == "toggle_sidebar" {
-        (store.invoke)("toggleSidebar", "{}")
-        ov_close(store)
-      } else if item.id == "open_settings" {
-        (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
-      } else if item.id == "open_extensions" {
-        (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
-        ov_close(store)
-      } else if item.id == "reopen_tab" {
-        (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
-        ov_close(store)
-      } else if item.id == "pin_tab" {
-        if tid >= 0 {
-          let cur = match store.tab_by_id(tid) {
-            Some(t) => t.pinned
-            None => false
-          }
-          (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", !cur))
-        }
-        ov_close(store)
-      } else if item.id == "duplicate_tab" {
-        if tid >= 0 {
-          (store.invoke)("duplicateTab", json_obj_int("id", tid))
-        }
-        ov_close(store)
-      } else if item.id == "toggle_mute_audio" {
-        if tid >= 0 {
-          let cur = match store.tab_by_id(tid) {
-            Some(t) => t.muted
-            None => false
-          }
-          (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", !cur))
-        }
-        ov_close(store)
-      } else if item.id == "toggle_split_view" {
-        (store.invoke)("toggleSplit", "{}")
-        ov_close(store)
-      } else if item.id == "swap_split_panes" {
-        (store.invoke)("swapSplitPanes", "{}")
-        ov_close(store)
-      } else if item.id == "today_clear" {
-        if tid >= 0 {
-          (store.invoke)("archiveTab", json_obj_int("id", tid))
-        }
-      } else if item.id == "favorite_tab" {
-        (store.invoke)("addFavorite", "{}")
-      } else if item.id == "save_page" {
-        (store.invoke)("executeCommand", json_obj_str("command", "savePage"))
-        ov_close(store)
-      } else if item.id == "check_for_updates" {
-        (store.invoke)("checkForUpdates", "{}")
-        (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "about"))
-      } else if item.id == "restart_to_update" {
-        (store.invoke)("restartToUpdate", "{}")
-        ov_close(store)
-      }
-    }
+    proto::CommandKind::Action =>
+      ov_execute_action_id(store, item.id)
   }
 }
 
@@ -1477,7 +1581,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     } else if u.state == "up-to-date" {
       "Up to date"
     } else if u.state == "error" {
-      "Check failed"
+      "Failed"
     } else if u.state == "unsupported" {
       "Dev build"
     } else {
@@ -1487,18 +1591,19 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
   let footnote_by = fn() -> String {
     let u = store.update_status.get()
     if u.state == "ready" {
+      let ver = if u.available_version != "" { "v" + u.available_version + " " } else { "" }
       let base_msg = if u.layer == "delta" && u.savings_percent > 0 && u.downloaded_bytes > 0L {
-        "Incremental delta update ready (" + ov_format_update_bytes(u.downloaded_bytes) + ", " + u.savings_percent.to_string() + "% smaller). Restart Zan to apply."
+        "Update " + ver + "ready (" + ov_format_update_bytes(u.downloaded_bytes) + ", " + u.savings_percent.to_string() + "% smaller). Restart to apply."
       } else {
-        "Update downloaded and verified. Restart Zan to apply."
+        "Update " + ver + "ready. Restart to apply."
       }
-      if u.message != "" { base_msg + " Last check: " + u.message } else { base_msg }
+      if u.message != "" && !u.message.starts_with("Update ") { base_msg + " Last check: " + u.message } else { base_msg }
     } else if u.state == "error" && u.message != "" {
       u.message
     } else if u.state == "unsupported" {
-      "Automatic R2 incremental updates run in packaged Zan builds."
+      "Automatic R2 updates run in packaged Zan builds."
     } else {
-      "Zan checks R2 automatically for signed incremental updates."
+      "Automatic signed incremental updates via R2."
     }
   }
   shell_ui::shell_settings_group_dyn(
@@ -1506,6 +1611,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     "Software Update",
     footnote_by,
     fn() { shell_ui::shell_settings_matches_filter(q(), kw) },
+    single_line=true,
     fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(
         g,
@@ -1531,44 +1637,49 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         "sparkles-filled",
         "Updates",
         fn(tr : view::View) -> Unit {
-          let _ = tr
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(8.0))
-          .rigid()
-          let _ = <ui::Text
-            in={tr}
-            size={13.0}
-            lines={1}
-            color_by=>{
-              let st = store.update_status.get().state
-              if st == "error" { lg::surface().warning } else { lg::surface().ink_secondary }
-            }
-            text_by=>{status_label()}
-          />
-          tr.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(btn_wrap : view::View) -> Unit {
-            let _ = shell_ui::shell_primary_btn(
-              btn_wrap,
-              fn() { "Restart to Update" },
-              fn() { (store.invoke)("restartToUpdate", "{}") },
-              text_by=fn() { "Restart to Update" },
+          let _ = tr.box(fn(ctrl : view::View) -> Unit {
+            let _ = ctrl
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .height(view::Live::Is(Some(32.0)))
+            .gap(view::Live::Is(8.0))
+            .rigid()
+            ctrl.show(fn() { store.update_status.get().state != "ready" }, at_once=true, fn(st_wrap : view::View) -> Unit {
+              let _ = <ui::Text
+                in={st_wrap}
+                size={13.0}
+                lines={1}
+                color_by=>{
+                  let st = store.update_status.get().state
+                  if st == "error" { lg::surface().warning } else { lg::surface().ink_secondary }
+                }
+                text_by=>{status_label()}
+              />
+            })
+            ctrl.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(btn_wrap : view::View) -> Unit {
+              let _ = shell_ui::shell_primary_btn(
+                btn_wrap,
+                fn() { "Restart to Update" },
+                fn() { (store.invoke)("restartToUpdate", "{}") },
+                text_by=fn() { "Restart to Update" },
+              )
+            })
+            ctrl.show(
+              fn() {
+                let st = store.update_status.get().state
+                st != "ready" && st != "checking" && st != "downloading" && st != "unsupported"
+              },
+              at_once=true,
+              fn(btn_wrap : view::View) -> Unit {
+                let _ = shell_ui::shell_text_btn(
+                  btn_wrap,
+                  fn() { "Check for Updates" },
+                  fn() { (store.invoke)("checkForUpdates", "{}") },
+                  text_by=fn() { "Check" },
+                )
+              },
             )
           })
-          tr.show(
-            fn() {
-              let st = store.update_status.get().state
-              st != "ready" && st != "checking" && st != "downloading" && st != "unsupported"
-            },
-            at_once=true,
-            fn(btn_wrap : view::View) -> Unit {
-              let _ = shell_ui::shell_text_btn(
-                btn_wrap,
-                fn() { "Check for Updates" },
-                fn() { (store.invoke)("checkForUpdates", "{}") },
-                text_by=fn() { "Check Now" },
-              )
-            },
-          )
         },
         group=1,
       )

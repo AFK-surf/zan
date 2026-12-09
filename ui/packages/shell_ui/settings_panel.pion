@@ -296,6 +296,7 @@ fn sp_group_dyn(
   footnote_by : () -> String,
   shown : () -> Bool,
   rows : (view::View) -> Unit,
+  single_line~ : Bool = false,
 ) -> Unit {
   parent.show(shown, at_once=true, fn(sec : view::View) -> Unit {
     let _ = sec.gap(view::Live::Is(SP_6))
@@ -309,7 +310,11 @@ fn sp_group_dyn(
     let _ = card.clips(view::Live::Is(true))
     sec.show(fn() { footnote_by() != "" }, at_once=true, fn(fn_box : view::View) -> Unit {
       let _ = fn_box.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
-      <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface().ink_secondary} text_by=>{footnote_by()} />
+      if single_line {
+        let _ = <ui::Text in={fn_box} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface().ink_secondary} text_by=>{footnote_by()} />.allow_ellipsis(view::Live::Is(true))
+      } else {
+        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface().ink_secondary} text_by=>{footnote_by()} />
+      }
     })
   })
 }
@@ -635,8 +640,9 @@ pub fn shell_settings_group_dyn(
   footnote : () -> String,
   shown : () -> Bool,
   rows : (view::View) -> Unit,
+  single_line~ : Bool = false,
 ) -> Unit {
-  sp_group_dyn(parent, caption, footnote, shown, rows)
+  sp_group_dyn(parent, caption, footnote, shown, rows, single_line=single_line)
 }
 
 pub fn shell_settings_row(

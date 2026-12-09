@@ -552,11 +552,48 @@ fn cmd_state_slot(parent : view::View, item_by : () -> Option[proto::TabSearchIt
   })
 }
 
-///| Palette top: 14% down the window, between 48 and 128pt (the address palette, the Command Bar, Tab Search).
+///| Palette top: 20% down the window, capped so an 8-row palette (~468pt tall) stays inside short viewports
+///| (down to SP_24) while tall / 4K displays clamp comfortably at 260pt.
 pub fn shell_palette_top(window_h : Double) -> Double {
   let h = if window_h > 0.0 { window_h } else { SP_160 * 5.0 }
-  let t = h * 0.14
-  if t < SP_48 { SP_48 } else if t > SP_128 { SP_128 } else { t }
+  let desired = h * 0.20
+  let room = h - 468.0
+  let cap = if room < 260.0 { if room > SP_24 { room } else { SP_24 } } else { 260.0 }
+  let t = if desired > cap { cap } else { desired }
+  if t < SP_24 { SP_24 } else { t }
+}
+
+///| Max scrollable height for palette rows so short viewports (200pt/400pt) and toggled Keyboard Hints
+///| never push rows or the footer past the window bottom edge.
+pub fn shell_palette_rows_max_h(window_h : Double, hints_open : Bool) -> Double {
+  let h = if window_h > 0.0 { window_h } else { SP_160 * 5.0 }
+  let top = shell_palette_top(h)
+  let chrome = SP_12 + (SP_48 + SP_4) + (if hints_open { 52.0 } else { SP_0 }) + SP_16
+  let avail = h - top - chrome
+  if avail > 0.0 { avail } else { 0.0 }
+}
+
+///| Brings the keyboard-selected palette row into the visible scroll viewport (both Up and Down).
+pub fn shell_palette_scroll_into_view(
+  scroll : view::Scroll,
+  sel : Int,
+  max_h : Double,
+  divider_extra : Double,
+) -> Unit {
+  if sel < 0 || max_h <= 0.0 {
+    return
+  }
+  let pitch = PALETTE_ROW_H + SP_2
+  let row_top = sel.to_double() * pitch + divider_extra
+  let row_bot = row_top + PALETTE_ROW_H + SP_4
+  let cur = signals::untracked(fn() { scroll.drawn_now() })
+  if row_top < cur {
+    scroll.put(row_top)
+  } else if row_bot > cur + max_h {
+    let raw_want = row_bot - max_h
+    let want = if raw_want > row_top { row_top } else { raw_want }
+    scroll.put(if want > 0.0 { want } else { 0.0 })
+  }
 }
 
 ///| Palette width in a column `avail` wide: `SHELL_PALETTE_W`, narrowing with it (24pt from each edge, 8pt when
@@ -773,10 +810,24 @@ pub fn build_command_bar_overlay(
       )
 
       // One ranked list, no captions (Arc): tabs, Spaces, commands, then the web fallback.
-      panel.show(fn() { (props.items)().length() > 0 }, fn(rows : view::View) -> Unit {
-        let _ = rows.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_4, SP_0, SP_4, SP_4)))
-        let mut cslot = 0
-        while cslot < proto::COMMAND_BAR_MAX_ITEMS {
+      panel.show(fn() { (props.items)().length() > 0 }, fn(rows_wrap : view::View) -> Unit {
+        let list_scroll = view::Scroll::new()
+        let _ = rows_wrap
+        .max_height(view::Live::By(fn() { Some(shell_palette_rows_max_h(cb_layer.window_h(), hints_open.get())) }))
+        .clips(view::Live::Is(true))
+        .rigid()
+        rows_wrap.reacts(
+          fn() { ((props.selected)(), cb_layer.window_h(), hints_open.get()) },
+          fn(st : (Int, Double, Bool)) -> Unit {
+            let (sel, wh, hints) = st
+            shell_palette_scroll_into_view(list_scroll, sel, shell_palette_rows_max_h(wh, hints), 0.0)
+          },
+          at_start=true,
+        )
+        let _ = ui::scroll_box(rows_wrap, scroll=list_scroll, fn(rows : view::View) -> Unit {
+          let _ = rows.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_4, SP_0, SP_4, SP_4)))
+          let mut cslot = 0
+          while cslot < proto::COMMAND_BAR_MAX_ITEMS {
           let cidx = cslot
           rows.show(fn() { cidx < (props.items)().length() }, fn(rwrap : view::View) -> Unit {
             let init_item = signals::untracked(fn() -> Option[proto::CommandBarItem] {
@@ -802,7 +853,8 @@ pub fn build_command_bar_overlay(
                 None => ""
               }
             }
-            let is_sel = fn() -> Bool { (props.selected)() == cidx }
+            let row_sel = signals::computed(fn(_prev) -> Bool { (props.selected)() == cidx })
+            let is_sel = fn() -> Bool { row_sel.get() }
             // A tab, or a URL to a site whose icon the shell has: the site's own icon. Everything else: a monochrome
             // command glyph.
             let site_of = fn() -> String {
@@ -882,7 +934,7 @@ pub fn build_command_bar_overlay(
                   let _ = (props.on_step)(cidx - cur)
                 }
               },
-              radius=SP_10,
+              radius=SP_12,
             )
             match props.on_row_view {
               Some(cb) => cb(row_v)
@@ -891,6 +943,7 @@ pub fn build_command_bar_overlay(
           })
           cslot += 1
         }
+        })
       })
 
       panel.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit { shell_palette_hints(h, "Run") })
