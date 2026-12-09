@@ -1490,9 +1490,12 @@ fn build_tab_row(
     })
 
     // Hover-revealed close button: mounted via `show` (NEVER `alpha=0`), overlaid on the trailing edge.
-    // It fades in over MO_HOVER_MS (pressable from its first frame) and goes at once when the pointer leaves.
+    // Latches `armed_at_down` when the pointer goes down: if the close icon has not yet faded past
+    // 50% opacity at press-down (e.g. a direct 0ms-dwell click on an unhovered tab's trailing edge),
+    // the click selects the tab instead of accidentally closing it.
     slot.show(fn() { (slot.pointed() || slot.pointed_in()) && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
       let close_in = motion::NodeWay::new(0.0)
+      let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
       shell_go(close_in, close_wrap, 1.0, MO_HOVER_MS)
       let _ = close_wrap
       .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
@@ -1504,8 +1507,25 @@ fn build_tab_row(
         // A pointer close fades the row out, then is told as a transition: the row closes its height down the
         // column and the rows below follow it up, so the eye can follow the list (tab_close_rows). Cmd+W and every
         // other close stay instant (not told as one).
-        fn(_e) -> Unit { shell_close_tab_by_pointer(item_sig.untracked().id) },
+        fn(_e) -> Unit {
+          if !armed_at_down.v {
+            armed_at_down.v = true
+            emit(ShellIntent::SelectTab(item_sig.untracked().id))
+            return
+          }
+          shell_close_tab_by_pointer(item_sig.untracked().id)
+        },
         fn(cb : view::View, btn : headless::Button) -> Unit {
+          cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
+            if down {
+              armed_at_down.v = close_in.shown(close_wrap) >= 0.5
+            } else {
+              // Always clear any disarmed latch once the pointer press ends
+              // (including cancelled drag-off presses) so subsequent keyboard
+              // or AX Activate presses are never poisoned.
+              armed_at_down.v = true
+            }
+          }, at_start=false)
           let face_t = shell_fade_asym(cb, fn() { btn.hovered() || btn.pressed() })
           // 32pt wide to the row's trailing edge (the face sits 2pt in from it, as before).
           let _ = cb

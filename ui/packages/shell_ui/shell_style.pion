@@ -1186,6 +1186,57 @@ pub fn shell_primary_btn(
   )
 }
 
+///| A solid destructive action button (e.g. Confirm Delete): identical geometry and tactile
+///| motion to `shell_primary_btn`, filled with WCAG AA semantic danger red (light `#B91C1C` / dark `#C41E1E`).
+pub fn shell_danger_btn(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  text_by? : () -> String,
+  disabled~ : () -> Bool = fn() { false },
+) -> view::View {
+  let shown = match text_by {
+    Some(f) => f
+    None => label
+  }
+  headless::button(
+    parent,
+    label,
+    fn(_e) -> Unit {
+      if !disabled() {
+        on_press()
+      }
+    },
+    disabled=disabled,
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_fade(b, fn() { btn.hovered() && !btn.pressed() && !disabled() })
+      let press_t = shell_fade(b, fn() { btn.pressed() && !disabled() }, duration_ms=MO_PRESS_MS)
+      let dis_t = shell_fade(b, disabled)
+      let _ = b
+      .height(view::Live::Is(Some(SP_32)))
+      .min_width(view::Live::Is(Some(SP_32)))
+      .padding(view::Live::Is((SP_16, SP_0, SP_16, SP_0)))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(SP_8))
+      .center()
+      .focus_ring_theme()
+      .ground(view::Live::By(fn() {
+        let s = lg::surface()
+        // WCAG AA >= 4.5:1 for #FFFFFF text in BOTH light and dark themes across
+        // normal, +12% white hover, and +14% black pressed states:
+        //   Light #B91C1C: normal 6.47:1, hover 5.43:1, press 8.02:1
+        //   Dark  #C41E1E: normal 5.91:1, hover 5.02:1, press 7.37:1
+        let danger = if lg::is_dark() { 0xC41E1EFFL } else { 0xB91C1CFFL }
+        let base = shell_mix(danger, s.separator_strong, dis_t())
+        let lit = shell_mix(base, 0xFFFFFFFFL, 0.12 * hover_t())
+        shell_mix(lit, 0x000000FFL, 0.14 * press_t())
+      }))
+      shell_press(b, fn() { btn.pressed() && !disabled() })
+      let _ = <ui::Text in={b} size={TX_BODY} weight={500} color_by=>{0xFFFFFFFFL} text_by=>{shown()} />
+    },
+  )
+}
+
 ///| A number as drawn on `v` that eases from what is shown to `value` whenever it changes, over `ms` on
 ///| `shell_ease` (a color or strength following the frame tint); at once when built and while `instant` holds
 ///| (a live edit). Retargeted from where it is, never restarted.

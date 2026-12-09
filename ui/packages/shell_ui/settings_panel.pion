@@ -510,6 +510,7 @@ fn sp_nav_item(
   props : SettingsPanelProps,
   q : () -> String,
   general_has_match : Option[(String) -> Bool],
+  on_manual_pick : () -> Unit,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
@@ -519,7 +520,10 @@ fn sp_nav_item(
   let _ = headless::button(
     parent,
     fn() { cat.name },
-    fn(_v : view::View) -> Unit { props.active_tab.set(cat.idx) },
+    fn(_v : view::View) -> Unit {
+      on_manual_pick()
+      props.active_tab.set(cat.idx)
+    },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let sel_t = shell_fade(b, is_act)
       let hov_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
@@ -551,6 +555,7 @@ fn sp_strip_item(
   props : SettingsPanelProps,
   q : () -> String,
   general_has_match : Option[(String) -> Bool],
+  on_manual_pick : () -> Unit,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
@@ -562,7 +567,10 @@ fn sp_strip_item(
     let _ = headless::button(
       cell,
       fn() { cat.name },
-      fn(_v : view::View) -> Unit { props.active_tab.set(cat.idx) },
+      fn(_v : view::View) -> Unit {
+        on_manual_pick()
+        props.active_tab.set(cat.idx)
+      },
       fn(b : view::View, btn : headless::Button) -> Unit {
         let sel_t = shell_fade(b, is_act)
         let hov_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
@@ -720,6 +728,10 @@ pub fn build_settings_panel(
   let shell_r = SP_20
   let pane_r = lg::concentric(shell_r, SP_8)
   let built : signals::Ref[Bool] = ui::ref_new(false)
+  // Keep `pre_filter_tab` at the same lifetime as `props.filter` (which lives
+  // on the store across Settings close/reopen or overlay intent switches).
+  let pre_filter_tab : signals::Ref[Option[Int]] = ui::ref_new(None)
+  let clear_pre_filter = fn() -> Unit { pre_filter_tab.v = None }
 
   root.show(props.open, leave=MO_DIALOG_OUT_MS, fn(dlg_wrap : view::View) -> Unit {
     let close_now = shell_closes(dlg_wrap, props.on_close)
@@ -728,13 +740,52 @@ pub fn build_settings_panel(
     dlg_wrap.reacts(filter_query, fn(raw : String) -> Unit {
       let qq = raw.trim()
       let cur = props.active_tab.untracked()
-      if qq != "" && !sp_tab_has_match(cur, qq, general_has_match) {
-        for c in sp_categories() {
-          if sp_tab_has_match(c.idx, qq, general_has_match) {
-            props.active_tab.set(c.idx)
-            break
+      if qq == "" {
+        match pre_filter_tab.v {
+          Some(prev) => {
+            pre_filter_tab.v = None
+            if prev != cur {
+              props.active_tab.set(prev)
+            }
           }
+          None => ()
         }
+        return
+      }
+      if pre_filter_tab.v is None {
+        pre_filter_tab.v = Some(cur)
+      }
+      // Prefer the user's pre-filter section whenever it matches; otherwise jump
+      // to the first matching section. If NO section matches at all (e.g. typing
+      // "zzzzzz" after "z" briefly matched "About"), restore the pre-filter tab
+      // so the user is never stranded on an unrelated empty section.
+      match pre_filter_tab.v {
+        Some(orig) =>
+          if sp_tab_has_match(orig, qq, general_has_match) {
+            if cur != orig {
+              props.active_tab.set(orig)
+            }
+            return
+          }
+        None => ()
+      }
+      if sp_tab_has_match(cur, qq, general_has_match) {
+        return
+      }
+      let mut found_tab : Option[Int] = None
+      for c in sp_categories() {
+        if sp_tab_has_match(c.idx, qq, general_has_match) {
+          found_tab = Some(c.idx)
+          break
+        }
+      }
+      match found_tab {
+        Some(target) => props.active_tab.set(target)
+        None =>
+          match pre_filter_tab.v {
+            Some(orig) => if cur != orig { props.active_tab.set(orig) }
+            None => ()
+          }
       }
     })
     let _ = dlg_wrap.box(fn(scrim : view::View) -> Unit {
@@ -779,7 +830,7 @@ pub fn build_settings_panel(
               let _ = side.box(fn(grp : view::View) -> Unit {
                 let _ = grp.gap(view::Live::Is(SP_2))
                 for c in cats {
-                  sp_nav_item(grp, c, props, filter_query, general_has_match)
+                  sp_nav_item(grp, c, props, filter_query, general_has_match, clear_pre_filter)
                 }
               })
             })
@@ -793,7 +844,7 @@ pub fn build_settings_panel(
               let _ = top.box(fn(line : view::View) -> Unit {
                 let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
                 for c in sp_categories() {
-                  sp_strip_item(line, c, props, filter_query, general_has_match)
+                  sp_strip_item(line, c, props, filter_query, general_has_match, clear_pre_filter)
                 }
               })
             })
