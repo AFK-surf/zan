@@ -1296,12 +1296,20 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
     assert ensure_body.index("invar_attached_ = true;") < ensure_body.index("InstallParentFocusSubclass();")
     assert "ZanOverlayNativeViewHost" in ensure_body
     assert "OnInvarHostFocused" in ensure_body
+    assert "ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this)," in ensure_body
     destroy_body = take(src, "void ZanOverlayWidget::DestroyWidget() {", "void ZanOverlayWidget::SyncBounds() {")
     assert "UninstallParentFocusSubclass();" in destroy_body
+    assert "ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));" in destroy_body
     destroying_body = take(src, "void ZanOverlayWidget::OnWidgetDestroying(views::Widget* widget) {", "}  // namespace zan")
     assert "UninstallParentFocusSubclass();" in destroying_body
     show_body = take(src, "bool ZanOverlayWidget::Show(base::DictValue request) {", "bool ZanOverlayWidget::ShowFromHost(")
     assert "FocusInvarSurface(/*request_view_focus=*/true);" in show_body
+    assert "weak_self->KickVsyncPump();" in show_body
+    show_lock_and_present = take(
+        show_body,
+        "  base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();",
+        "\n}\n",
+    )
 
     # Extract the real production ZanOverlayNativeViewHost, Win32 subclass, and
     # focus-guard methods verbatim so breaking OnFocus() or subclass wiring fails.
@@ -1314,6 +1322,11 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
         src,
         "#if BUILDFLAG(IS_WIN)\nnamespace {\n\nconstexpr UINT_PTR kZanOverlayParentFocusSubclassId",
         "void ZanOverlayWidget::HideIfFocusMovedToBrowser() {",
+    )
+    sync_bounds_block = take(
+        src,
+        "void ZanOverlayWidget::SyncBounds() {",
+        "void ZanOverlayWidget::ApplyWindowCorners() {",
     )
     act_block = take(
         src,
@@ -1399,11 +1412,37 @@ int BindOnce(Method, Ptr) { return 0; }
 }  // namespace base
 
 namespace views {
+struct PaintAsActiveLock {
+  int* live_count = nullptr;
+  PaintAsActiveLock() = default;
+  explicit PaintAsActiveLock(int* c) : live_count(c) { if (live_count) ++(*live_count); }
+  ~PaintAsActiveLock() { if (live_count) --(*live_count); }
+};
 struct Widget {
   bool visible = true;
   bool active = true;
+  int layout_calls = 0;
+  int show_calls = 0;
+  int stack_calls = 0;
+  int activate_calls = 0;
+  int lock_live_count = 0;
+  std::function<void()> on_set_bounds;
+  std::function<void()> on_lock_paint_as_active;
   bool IsVisible() const { return visible; }
   bool IsActive() const { return active; }
+  int GetClientAreaBoundsInScreen() const { return 1; }
+  void SetBounds(int) {
+    if (on_set_bounds) on_set_bounds();
+  }
+  void LayoutRootViewIfNecessary() { ++layout_calls; }
+  void Show() { ++show_calls; }
+  void StackAtTop() { ++stack_calls; }
+  void Activate() { ++activate_calls; }
+  std::unique_ptr<PaintAsActiveLock> LockPaintAsActive() {
+    auto lock = std::make_unique<PaintAsActiveLock>(&lock_live_count);
+    if (on_lock_paint_as_active) on_lock_paint_as_active();
+    return lock;
+  }
 };
 struct NativeViewHost {
   enum class FocusBehavior { NEVER, ALWAYS };
@@ -1469,6 +1508,24 @@ namespace zan {
 
 constexpr base::TimeDelta kDeactivationSettleDelay = base::Milliseconds(120);
 
+struct ZanWinVsyncPump {
+  std::vector<uint64_t> registered_keys;
+  std::vector<uint64_t> kicked_keys;
+  std::vector<uint64_t> unregistered_keys;
+  static ZanWinVsyncPump* Get() {
+    static ZanWinVsyncPump p;
+    return &p;
+  }
+  void Reset() {
+    registered_keys.clear();
+    kicked_keys.clear();
+    unregistered_keys.clear();
+  }
+  void RegisterSurface(uint64_t key, views::Widget*) { registered_keys.push_back(key); }
+  void Kick(uint64_t key) { kicked_keys.push_back(key); }
+  void UnregisterSurface(uint64_t key) { unregistered_keys.push_back(key); }
+};
+
 struct ZanInvarLoader {
   bool loaded = true;
   static ZanInvarLoader* Get() {
@@ -1480,10 +1537,14 @@ struct ZanInvarLoader {
   auto native_view() const { return &NativeViewFn; }
 };
 
+static int g_sync_native_bounds_calls = 0;
 void FocusInvarNativeViewPlatform(views::NativeViewHost*, void* nv) {
   ++g_focus_native_calls;
   g_last_focused_nv = nv;
   g_os_focus = nv;
+}
+void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost*, void*) {
+  ++g_sync_native_bounds_calls;
 }
 
 """
@@ -1497,9 +1558,19 @@ class ZanOverlayWidget {
   int32_t invar_surface_id_ = 1;
   bool invar_attached_ = true;
   bool focusing_invar_surface_ = false;
+  std::unique_ptr<views::PaintAsActiveLock> paint_as_active_lock_;
   base::WeakPtrFactory<ZanOverlayWidget> weak_factory_{this};
 
   bool IsShowing() const { return widget_ && widget_->IsVisible(); }
+  views::Widget* GetBrowserWidget() const { return browser_widget_; }
+  void ApplyWindowCorners() {}
+  void KickVsyncPump();
+  void SyncBounds();
+  bool RunShowLockAndPresent(views::Widget* browser_widget) {
+"""
+        + show_lock_and_present
+        + r"""
+  }
   void HideIfFocusMovedToBrowser() {}
   void InstallParentFocusSubclass();
   void UninstallParentFocusSubclass();
@@ -1510,6 +1581,8 @@ class ZanOverlayWidget {
 };
 """
         + prod_block
+        + "\n"
+        + sync_bounds_block
         + "\n"
         + act_block
         + r"""
@@ -1662,9 +1735,160 @@ int main() {
     owned_ov->invar_host_ = &owned_host;
     owned_host.focus_manager_listener = [&]() { owned_ov.reset(); };
     const int before_destroy = g_focus_native_calls;
-    owned_ov->FocusInvarSurface(true);
+    owned_ov->OnWidgetActivationChanged(owned_ov->widget_.get(), true);
     Check(!owned_ov && g_focus_native_calls == before_destroy,
-          "Synchronous destroy during RequestFocus exits cleanly with zero UAF");
+          "Synchronous destroy during OnWidgetActivationChanged/RequestFocus exits cleanly with zero UAF");
+  }
+
+  // 13. PR #99 R1 Astra P1: owner stays alive while `widget_` is closed/reset
+  //     synchronously during RequestFocus -> OnWidgetActivationChanged MUST NOT
+  //     kick VSync or touch the replaced/null widget.
+  {
+    ZanWinVsyncPump::Get()->Reset();
+    ZanOverlayWidget ov_w;
+    ZanOverlayNativeViewHost w_host(base::RepeatingClosure([&]() { ov_w.OnInvarHostFocused(); }));
+    ov_w.browser_widget_ = &browser_w;
+    ov_w.invar_host_ = &w_host;
+    w_host.focus_manager_listener = [&]() { ov_w.widget_.reset(); };
+    ov_w.OnWidgetActivationChanged(ov_w.widget_.get(), true);
+    Check(!ov_w.widget_ && ZanWinVsyncPump::Get()->kicked_keys.empty(),
+          "Owner alive with synchronously destroyed widget skips KickVsyncPump");
+  }
+
+  // 14. Production SyncBounds() widget-swap re-entrancy: if SetBounds() swaps
+  //     `widget_` to a replacement widget while keeping both widgets alive,
+  //     the stale SyncBounds() frame MUST abort before layout, native bounds,
+  //     or KickVsyncPump on the replacement widget.
+  {
+    ZanWinVsyncPump::Get()->Reset();
+    ZanOverlayWidget ov_swap;
+    ZanOverlayNativeViewHost swap_host(base::RepeatingClosure([&]() {}));
+    ov_swap.browser_widget_ = &browser_w;
+    ov_swap.invar_host_ = &swap_host;
+    std::unique_ptr<views::Widget> parked_old;
+    views::Widget* old_raw = ov_swap.widget_.get();
+    views::Widget* repl_raw = nullptr;
+    const int sync_before = g_sync_native_bounds_calls;
+    old_raw->on_set_bounds = [&]() {
+      auto repl = std::make_unique<views::Widget>();
+      repl_raw = repl.get();
+      parked_old = std::move(ov_swap.widget_);
+      ov_swap.widget_ = std::move(repl);
+    };
+    ov_swap.SyncBounds();
+    Check(parked_old.get() == old_raw && repl_raw != nullptr &&
+              old_raw->layout_calls == 0 && repl_raw->layout_calls == 0 &&
+              g_sync_native_bounds_calls == sync_before &&
+              ZanWinVsyncPump::Get()->kicked_keys.empty(),
+          "SyncBounds() aborts immediately when SetBounds() swaps widget_ (0 old/replacement layout, 0 kick)");
+  }
+
+  // 15. Production SyncBounds() owner destruction during SetBounds() must exit
+  //     cleanly with 0 UAF under ASan.
+  {
+    auto owned_swap = std::make_unique<ZanOverlayWidget>();
+    ZanOverlayNativeViewHost swap_host(base::RepeatingClosure([&]() {}));
+    owned_swap->browser_widget_ = &browser_w;
+    owned_swap->invar_host_ = &swap_host;
+    const int sync_before = g_sync_native_bounds_calls;
+    owned_swap->widget_->on_set_bounds = [&]() { owned_swap.reset(); };
+    owned_swap->SyncBounds();
+    Check(!owned_swap && g_sync_native_bounds_calls == sync_before,
+          "SyncBounds() owner destroy during SetBounds() exits with 0 UAF");
+  }
+
+  // 16. Production Show() LockPaintAsActive() re-entrancy (PR #105 R1 P1):
+  //     if LockPaintAsActive() clears widget_, replaces widget_, or destroys
+  //     owner, Show() MUST abort before writing paint_as_active_lock_ or
+  //     calling SyncBounds()/Show()/KickVsyncPump(), and release the lock.
+  {
+    ZanWinVsyncPump::Get()->Reset();
+    views::Widget bw;
+    ZanOverlayWidget ov_clear;
+    ZanOverlayNativeViewHost h1(base::RepeatingClosure([&]() {}));
+    ov_clear.browser_widget_ = &bw;
+    ov_clear.invar_host_ = &h1;
+    bw.on_lock_paint_as_active = [&]() { ov_clear.widget_.reset(); };
+    const bool ok_clear = ov_clear.RunShowLockAndPresent(&bw);
+    Check(!ok_clear && !ov_clear.paint_as_active_lock_ && bw.lock_live_count == 0 &&
+              ZanWinVsyncPump::Get()->kicked_keys.empty(),
+          "Show() aborts and drops lock when LockPaintAsActive() clears widget_");
+
+    ZanOverlayWidget ov_repl;
+    ZanOverlayNativeViewHost h2(base::RepeatingClosure([&]() {}));
+    ov_repl.browser_widget_ = &bw;
+    ov_repl.invar_host_ = &h2;
+    std::unique_ptr<views::Widget> old_w;
+    views::Widget* repl_w = nullptr;
+    bw.on_lock_paint_as_active = [&]() {
+      auto nw = std::make_unique<views::Widget>();
+      repl_w = nw.get();
+      old_w = std::move(ov_repl.widget_);
+      ov_repl.widget_ = std::move(nw);
+    };
+    const bool ok_repl = ov_repl.RunShowLockAndPresent(&bw);
+    Check(!ok_repl && !ov_repl.paint_as_active_lock_ && bw.lock_live_count == 0 &&
+              repl_w && repl_w->show_calls == 0 && repl_w->layout_calls == 0 &&
+              ZanWinVsyncPump::Get()->kicked_keys.empty(),
+          "Show() aborts when LockPaintAsActive() replaces widget_ (0 show/layout/kick on replacement)");
+
+    auto owned_lock = std::make_unique<ZanOverlayWidget>();
+    ZanOverlayNativeViewHost h3(base::RepeatingClosure([&]() {}));
+    owned_lock->browser_widget_ = &bw;
+    owned_lock->invar_host_ = &h3;
+    bw.on_lock_paint_as_active = [&]() { owned_lock.reset(); };
+    const bool ok_destroy = owned_lock->RunShowLockAndPresent(&bw);
+    Check(!ok_destroy && !owned_lock && bw.lock_live_count == 0,
+          "Show() owner destroy inside LockPaintAsActive() exits with 0 UAF and releases lock");
+  }
+
+  // 17. Production FocusInvarSurface() target-swap re-entrancy (PR #105 R1 P2):
+  //     if RequestFocus() swaps in another live visible active widget/host/surface,
+  //     the stale activation frame MUST NOT focus the replacement or kick VSync.
+  {
+    ZanWinVsyncPump::Get()->Reset();
+    ZanOverlayWidget ov_f;
+    ZanOverlayNativeViewHost old_host(base::RepeatingClosure([&]() {}));
+    ZanOverlayNativeViewHost repl_host(base::RepeatingClosure([&]() {}));
+    ov_f.browser_widget_ = &browser_w;
+    ov_f.invar_host_ = &old_host;
+    std::unique_ptr<views::Widget> parked;
+    old_host.focus_manager_listener = [&]() {
+      parked = std::move(ov_f.widget_);
+      ov_f.widget_ = std::make_unique<views::Widget>();
+      ov_f.widget_->visible = true;
+      ov_f.widget_->active = true;
+      ov_f.invar_host_ = &repl_host;
+      ov_f.invar_surface_id_ = 2;
+    };
+    const int before_focus = g_focus_native_calls;
+    ov_f.OnWidgetActivationChanged(ov_f.widget_.get(), true);
+    Check(g_focus_native_calls == before_focus &&
+              ZanWinVsyncPump::Get()->kicked_keys.empty(),
+          "FocusInvarSurface() skips native focus and VSync kick when RequestFocus() swaps widget/host/surface");
+  }
+
+  // 18. Production KickVsyncPump() positive wiring check (PR #105 R1 P2):
+  //     visible overlay kicks pump with exact reinterpret_cast<uint64_t>(this)
+  //     key; hidden overlay emits 0 kicks.
+  {
+    ZanWinVsyncPump::Get()->Reset();
+    views::Widget bw;
+    ZanOverlayWidget ov_pos;
+    ZanOverlayNativeViewHost pos_host(base::RepeatingClosure([&]() {}));
+    ov_pos.browser_widget_ = &bw;
+    ov_pos.invar_host_ = &pos_host;
+    const uint64_t expected_key = reinterpret_cast<uint64_t>(&ov_pos);
+    ov_pos.widget_->visible = false;
+    ov_pos.KickVsyncPump();
+    Check(ZanWinVsyncPump::Get()->kicked_keys.empty(),
+          "KickVsyncPump() emits 0 kicks when overlay is hidden");
+    ov_pos.widget_->visible = true;
+    const bool ok_show = ov_pos.RunShowLockAndPresent(&bw);
+    Check(ok_show && !ZanWinVsyncPump::Get()->kicked_keys.empty() &&
+              ZanWinVsyncPump::Get()->kicked_keys.front() == expected_key &&
+              ZanWinVsyncPump::Get()->kicked_keys.back() == expected_key,
+          "Production Show()/KickVsyncPump() kicks ZanWinVsyncPump with exact overlay key");
   }
 
   std::printf("OVERLAY_FOCUS_SUBCLASS_PROBE_PASS checks=%d\n", g_checks);
