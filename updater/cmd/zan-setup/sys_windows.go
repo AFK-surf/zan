@@ -99,12 +99,10 @@ func encodePowerShellUTF16(script string) string {
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
-func createShortcuts(instDir string, createDesktop bool) error {
+func createShortcutsAt(instDir, smDir, desktop string, createDesktop bool) error {
 	launcher := filepath.Join(instDir, "ZanLauncher.exe")
 	uninst := filepath.Join(instDir, "Uninstall.exe")
 	ico := filepath.Join(instDir, "zan.ico")
-	smDir := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", appName)
-	desktop := filepath.Join(os.Getenv("USERPROFILE"), "Desktop")
 
 	specs := []shortcutSpec{
 		{path: filepath.Join(smDir, appName+".lnk"), target: launcher, args: "", icon: ico},
@@ -114,36 +112,19 @@ func createShortcuts(instDir string, createDesktop bool) error {
 		specs = append(specs, shortcutSpec{path: filepath.Join(desktop, appName+".lnk"), target: launcher, args: "", icon: ico})
 	}
 
-	return applyShortcutsAtomically(specs, func(items []shortcutSpec) error {
-		var sb strings.Builder
-		sb.WriteString(`$ErrorActionPreference = 'Stop'
-$w = New-Object -ComObject WScript.Shell
-function MakeLnk($p, $t, $a, $i) {
-  $s = $w.CreateShortcut($p)
-  $s.TargetPath = $t
-  if ($a) { $s.Arguments = $a }
-  if (Test-Path $i) { $s.IconLocation = "$i,0" }
-  $s.Save()
+	return applyShortcutsAtomically(specs, writeShortcutsCOM)
 }
-`)
-		for _, it := range items {
-			fmt.Fprintf(&sb, "MakeLnk %s %s %s %s\n", psQuote(it.path), psQuote(it.target), psQuote(it.args), psQuote(it.icon))
-		}
-		cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16(sb.String()))
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("shortcut creation failed: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
-	})
+
+func createShortcuts(instDir string, createDesktop bool) error {
+	smDir := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", appName)
+	desktop := filepath.Join(os.Getenv("USERPROFILE"), "Desktop")
+	return createShortcutsAt(instDir, smDir, desktop, createDesktop)
 }
 
 func openDefaultBrowserSettings() {
-	ps := `Start-Process 'ms-settings:defaultapps'`
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellUTF16(ps))
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
-	_ = cmd.Start()
+	if err := openDefaultBrowserSettingsErr(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not open Default Apps settings: %v\n", err)
+	}
 }
 
 func removeShortcuts() {

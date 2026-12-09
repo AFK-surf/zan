@@ -320,6 +320,12 @@ jobs:
           $uiExe = (Resolve-Path "out\zan-setup-ui.exe").Path
           if ((Get-Item $uiExe).Length -lt 100000) { throw "zan-setup-ui.exe unexpectedly small" }
 
+          # Run native Windows unit tests for zan-setup COM shortcuts and ShellExecuteW
+          Push-Location updater
+          go test -v -count=1 ./cmd/zan-setup
+          if ($LASTEXITCODE -ne 0) { throw "Windows go test ./cmd/zan-setup failed with $LASTEXITCODE" }
+          Pop-Location
+
           # Build REAL production ZanLauncher.exe + a runnable chrome.exe probe
           $realLauncher = Join-Path $work "ZanLauncher.exe"
           Push-Location updater
@@ -413,8 +419,21 @@ jobs:
           if ($regApp -notlike "*Capabilities") { throw "RegisteredApplications mismatch: $regApp" }
           $desktopLnk = Join-Path $env:USERPROFILE "Desktop\Zan.lnk"
           $startLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Zan\Zan.lnk"
+          $uninstLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Zan\Uninstall Zan.lnk"
           if (-not (Test-Path $desktopLnk)) { throw "Desktop shortcut missing" }
           if (-not (Test-Path $startLnk)) { throw "Start Menu shortcut missing" }
+          if (-not (Test-Path $uninstLnk)) { throw "Uninstall Start Menu shortcut missing" }
+          $wsh = New-Object -ComObject WScript.Shell
+          $deskSc = $wsh.CreateShortcut($desktopLnk)
+          if ($deskSc.TargetPath -ne (Join-Path $instDir "ZanLauncher.exe")) { throw "Desktop shortcut TargetPath mismatch: $($deskSc.TargetPath)" }
+          if ($deskSc.WorkingDirectory -ne $instDir) { throw "Desktop shortcut WorkingDirectory mismatch: $($deskSc.WorkingDirectory)" }
+          $startSc = $wsh.CreateShortcut($startLnk)
+          if ($startSc.TargetPath -ne (Join-Path $instDir "ZanLauncher.exe")) { throw "Start Menu shortcut TargetPath mismatch: $($startSc.TargetPath)" }
+          $uninstSc = $wsh.CreateShortcut($uninstLnk)
+          if ($uninstSc.TargetPath -ne (Join-Path $instDir "Uninstall.exe") -or $uninstSc.Arguments -ne "--uninstall") {
+            throw "Uninstall shortcut mismatch: target=$($uninstSc.TargetPath) args=$($uninstSc.Arguments)"
+          }
+          Write-Host "WIN_COM_SHORTCUT_VERIFICATION_PASS"
 
           # 3. Create user-owned `app-user-notes` BEFORE running REAL ZanLauncher.exe -> MUST survive!
           $userKeepDir = Join-Path $instDir "app-user-notes"
