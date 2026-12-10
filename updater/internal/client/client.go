@@ -62,7 +62,7 @@ type CheckResult struct {
 // two-tier revocation rules, handles signed shell kill-switches, and stages either:
 //   - Layer A (~150 KB shell-only incremental update), or
 //   - Layer B (.zdelta binary incremental update with automatic full-archive fallback).
-func CheckAndStage(ctx context.Context, cfg Config) (*CheckResult, error) {
+func CheckAndStage(ctx context.Context, cfg Config) (res *CheckResult, err error) {
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -93,12 +93,33 @@ func CheckAndStage(ctx context.Context, cfg Config) (*CheckResult, error) {
 	}
 
 	effectiveVer := platform.EffectiveVersion(cfg.Paths, cfg.Bundle)
+	lastState := ""
 	writeStat := func(st state.UpdateStatus) {
+		lastState = st.State
 		st.CurrentVersion = effectiveVer
 		st.BundleVersion = cfg.Bundle.Version
 		st.CheckedAt = now.Format(time.RFC3339)
 		_ = state.WriteStatus(cfg.Paths, st)
 	}
+
+	// What an earlier run left in the status file is no longer what is happening.
+	writeStat(state.UpdateStatus{State: "checking"})
+	// However this check ends, the status file never keeps saying it is still under way: a
+	// failure after "checking", "downloading" or "installing" that wrote no status of its own
+	// (a failed extract, a tree or signature mismatch, a panic) ends as an error to try again.
+	defer func() {
+		rec := recover()
+		if isProgressState(lastState) {
+			msg := "Update did not finish. Check again."
+			if err != nil {
+				msg = fmt.Sprintf("Update failed: %v", err)
+			}
+			writeStat(state.UpdateStatus{State: "error", Message: msg})
+		}
+		if rec != nil {
+			panic(rec)
+		}
+	}()
 
 	// 1. Fetch latest.json envelope from pinned base URLs with automatic failover.
 	rawEnv, activeBaseURL, err := fetchLatestEnvelope(ctx, httpClient, baseURLs, cfg.AllowInsecureTestHTTP)
@@ -226,7 +247,8 @@ func stageLayerA(
 	writeStat func(state.UpdateStatus),
 	now time.Time,
 ) (*CheckResult, error) {
-	tmpFile, err := downloadVerified(ctx, httpClient, baseURL, m.Shell.URL, m.Shell.SHA256, m.Shell.Size, cfg.AllowInsecureTestHTTP)
+	tmpFile, err := downloadVerified(ctx, httpClient, baseURL, m.Shell.URL, m.Shell.SHA256, m.Shell.Size, cfg.AllowInsecureTestHTTP,
+		downloadStatus(writeStat, m.Version, "shell", m.Shell.Size))
 	if err != nil {
 		st := state.UpdateStatus{State: "error", AvailableVersion: m.Version, Message: fmt.Sprintf("shell download failed: %v", err)}
 		writeStat(st)
@@ -425,8 +447,10 @@ func stageLayerB(
 	if chosen := findEligibleDelta(plat, cfg.Bundle.Version); chosen != nil {
 		localTreeSHA, hashErr := tree.HashDirForPlatform(cfg.BundleDir, cfg.Bundle.Platform)
 		if hashErr == nil && localTreeSHA == chosen.FromTreeSHA256 {
-			deltaTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, chosen.URL, chosen.SHA256, chosen.Size, cfg.AllowInsecureTestHTTP)
+			deltaTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, chosen.URL, chosen.SHA256, chosen.Size, cfg.AllowInsecureTestHTTP,
+				downloadStatus(writeStat, m.Version, "delta", chosen.Size))
 			if dlErr == nil {
+				writeStat(state.UpdateStatus{State: "installing", AvailableVersion: m.Version, Layer: "delta"})
 				_, applyErr := delta.ApplyDelta(cfg.BundleDir, deltaTmp, stagedDir, plat.TreeSHA256)
 				_ = os.Remove(deltaTmp)
 				if applyErr == nil {
@@ -444,12 +468,14 @@ func stageLayerB(
 
 	// Automatic fallback to full archive (.tar.gz / .zip) if delta unavailable or failed.
 	if !reconstructed {
-		archTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, plat.Archive.URL, plat.Archive.SHA256, plat.Archive.Size, cfg.AllowInsecureTestHTTP)
+		archTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, plat.Archive.URL, plat.Archive.SHA256, plat.Archive.Size, cfg.AllowInsecureTestHTTP,
+			downloadStatus(writeStat, m.Version, "full", plat.Archive.Size))
 		if dlErr != nil {
 			st := state.UpdateStatus{State: "error", AvailableVersion: m.Version, Message: fmt.Sprintf("archive download failed: %v", dlErr)}
 			writeStat(st)
 			return &CheckResult{Status: st}, dlErr
 		}
+		writeStat(state.UpdateStatus{State: "installing", AvailableVersion: m.Version, Layer: "full"})
 		var extErr error
 		if strings.HasSuffix(plat.Archive.URL, ".tar.gz") {
 			extErr = ExtractTarGzBundle(archTmp, stagedDir)
@@ -612,7 +638,42 @@ func fetchLatestEnvelope(ctx context.Context, httpClient *http.Client, baseURLs 
 	return nil, "", lastErr
 }
 
-func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, relPath, expectedSHA string, expectedSize int64, allowInsecure bool) (string, error) {
+// isProgressState reports whether a status state says the updater is still working.
+func isProgressState(s string) bool {
+	return s == "checking" || s == "downloading" || s == "installing"
+}
+
+// progressInterval bounds how often a download rewrites the status file.
+const progressInterval = 250 * time.Millisecond
+
+// progressWriter counts bytes as they are written and reports the running total, at most once
+// per progressInterval.
+type progressWriter struct {
+	done   int64
+	last   time.Time
+	report func(done int64)
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	p.done += int64(len(b))
+	if now := time.Now(); now.Sub(p.last) >= progressInterval {
+		p.last = now
+		p.report(p.done)
+	}
+	return len(b), nil
+}
+
+// downloadStatus tells the status file that `total` bytes of `layer` ("shell", "delta", "full")
+// for version `ver` are being downloaded: once at 0 bytes now, then as onProgress is called.
+func downloadStatus(writeStat func(state.UpdateStatus), ver, layer string, total int64) func(done int64) {
+	report := func(done int64) {
+		writeStat(state.UpdateStatus{State: "downloading", AvailableVersion: ver, Layer: layer, DownloadedBytes: done, TotalBytes: total})
+	}
+	report(0)
+	return report
+}
+
+func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, relPath, expectedSHA string, expectedSize int64, allowInsecure bool, onProgress func(done int64)) (string, error) {
 	if err := manifest.ValidateRelativeURL(relPath); err != nil {
 		return "", err
 	}
@@ -647,7 +708,11 @@ func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, rel
 	}()
 
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, expectedSize+1))
+	sinks := []io.Writer{tmp, h}
+	if onProgress != nil {
+		sinks = append(sinks, &progressWriter{last: time.Now(), report: onProgress})
+	}
+	n, err := io.Copy(io.MultiWriter(sinks...), io.LimitReader(resp.Body, expectedSize+1))
 	if err != nil {
 		return "", err
 	}

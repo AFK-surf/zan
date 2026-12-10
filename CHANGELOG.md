@@ -9,12 +9,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Planned for `0.4.0` on Chromium 160.
 
 ### Added
-- **Inline URL Autocomplete in `Cmd+T` / `Cmd+L`**: Typed prefixes complete to the best matching URL, arrow keys preview a suggestion in the field, a `"Switch to tab"` pill marks open tabs in the field, and Undo/Redo steps through the typed draft.
+- **Update Progress**: Settings → About shows the download's percent with its version and size, then "Preparing update…", in place of a long "Checking…".
 - **Address-Bar Security Level**: Live certificate and security state in the sidebar address bar.
 
+### Changed
+- **About Page Wording**: Plain descriptions of Zan and of automatic updates, without build or storage internals.
+
 ### Fixed
-- **Address-Bar Copy URL Button**: The hover copy button copies the current URL (it shows in `0.3.6` but needs the Chromium 160 host build to work).
+- **Address-Bar Copy URL Button**: The hover copy button copies the current URL (it shows since `0.3.6` but needs the Chromium 160 host build to work).
 - **Toast Theme per Window**: Toasts follow the light/dark theme of the window they are anchored to.
+
+## [0.3.7] - 2026-12-10
+
+### Engine
+- Chromium `159.0.8154.59` Stable (`21/24` minimal patches), same engine build as `0.3.5`.
+
+### Added
+- **Inline URL Autocomplete in `Cmd+T` / `Cmd+L`**: Typed prefixes complete to the best matching URL, arrow keys preview a suggestion in the field, a `"Switch to tab"` pill marks open tabs in the field, and Undo/Redo steps through the typed draft.
 
 ## [0.3.6] - 2026-12-10
 

@@ -2426,6 +2426,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         base::BindOnce(&ZanInvarSidebar::OnCheckForUpdatesFinished,
                        weak_factory_.GetWeakPtr(), seq, reply_surface_id,
                        req_id));
+    PollInFlightUpdateStatus(seq);
     return;
   }
 
@@ -3383,11 +3384,18 @@ void ZanInvarSidebar::OnUpdateStatusLoaded(uint64_t seq,
   if (seq != update_status_seq_ || update_check_in_flight_) {
     return;
   }
+  // A check alone is given up on after 40 reads 3 s apart; a download or an
+  // install says how far it is, so it is read each second for up to 15 min.
   const bool still_checking = (info.state == "checking");
-  if (!still_checking) {
+  const bool in_progress = IsUpdateInProgressState(info.state);
+  const int max_polls = still_checking ? 40 : 900;
+  const base::TimeDelta poll_delay =
+      still_checking ? base::Seconds(3) : base::Seconds(1);
+  if (!in_progress) {
     update_check_poll_count_ = 0;
   }
   const bool changed =
+      cached_update_status_.total_bytes != info.total_bytes ||
       cached_update_status_.state != info.state ||
       cached_update_status_.current_version != info.current_version ||
       cached_update_status_.available_version != info.available_version ||
@@ -3400,14 +3408,53 @@ void ZanInvarSidebar::OnUpdateStatusLoaded(uint64_t seq,
     cached_update_status_ = std::move(info);
     PushSnapshot();
   }
-  if (still_checking && update_check_poll_count_ < 40) {
+  if (in_progress && update_check_poll_count_ < max_polls) {
     ++update_check_poll_count_;
     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
         FROM_HERE,
         base::BindOnce(&ZanInvarSidebar::RefreshUpdateStatusAsync,
                        weak_factory_.GetWeakPtr()),
-        base::Seconds(3));
+        poll_delay);
   }
+}
+
+void ZanInvarSidebar::PollInFlightUpdateStatus(uint64_t seq) {
+  if (!update_check_in_flight_ || seq != update_status_seq_) {
+    return;
+  }
+  const base::FilePath user_data_dir = GetZanUserDataDir();
+  const base::FilePath exe_dir = GetZanExecutableDir();
+  base::ThreadPool::PostTaskAndReplyWithResult(
+      FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
+      base::BindOnce(&ReadInFlightUpdateStatusBlocking, user_data_dir,
+                     exe_dir),
+      base::BindOnce(&ZanInvarSidebar::OnInFlightUpdateStatusLoaded,
+                     weak_factory_.GetWeakPtr(), seq));
+}
+
+void ZanInvarSidebar::OnInFlightUpdateStatusLoaded(uint64_t seq,
+                                                   UpdateStatusInfo info) {
+  if (!update_check_in_flight_ || seq != update_status_seq_) {
+    return;
+  }
+  // Only the updater's own progress is taken from the file here; how the check
+  // ended is `OnCheckForUpdatesFinished`'s to say.
+  if ((info.state == "downloading" || info.state == "installing") &&
+      (cached_update_status_.state != info.state ||
+       cached_update_status_.available_version != info.available_version ||
+       cached_update_status_.layer != info.layer ||
+       cached_update_status_.downloaded_bytes != info.downloaded_bytes ||
+       cached_update_status_.total_bytes != info.total_bytes)) {
+    cached_update_status_ = std::move(info);
+    PushSnapshot();
+  }
+  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+      FROM_HERE,
+      base::BindOnce(&ZanInvarSidebar::PollInFlightUpdateStatus,
+                     weak_factory_.GetWeakPtr(), seq),
+      base::Milliseconds(500));
 }
 
 void ZanInvarSidebar::OnCheckForUpdatesFinished(uint64_t seq,
@@ -3415,7 +3462,7 @@ void ZanInvarSidebar::OnCheckForUpdatesFinished(uint64_t seq,
                                                 uint64_t req_id,
                                                 UpdateStatusInfo info) {
   update_check_in_flight_ = false;
-  const bool background_still_checking = (info.state == "checking");
+  const bool background_still_checking = IsUpdateInProgressState(info.state);
   if (seq == update_status_seq_) {
     cached_update_status_ = std::move(info);
     PushSnapshot();

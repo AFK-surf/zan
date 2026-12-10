@@ -52,6 +52,20 @@ func main() {
 	}
 }
 
+// acquireCheckLock takes the check lock, trying up to `tries` times `wait` apart. The browser
+// reads whether a check is running by taking this lock for an instant; without the retries a
+// check starting in that instant would lose to the observer and quietly not run. Another
+// updater really holding the lock still holds it after the last try: ok is false.
+func acquireCheckLock(path string, tries int, wait time.Duration) (*state.FileLock, bool, error) {
+	for i := 1; ; i++ {
+		lock, ok, err := state.TryLock(path)
+		if err != nil || ok || i >= tries {
+			return lock, ok, err
+		}
+		time.Sleep(wait)
+	}
+}
+
 func runCheck(args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
@@ -70,7 +84,7 @@ func runCheck(args []string) error {
 	}
 
 	paths := state.NewPaths(*userData)
-	lock, ok, err := state.TryLock(paths.CheckLockFile)
+	lock, ok, err := acquireCheckLock(paths.CheckLockFile, 5, 100*time.Millisecond)
 	if err != nil || !ok {
 		return err
 	}

@@ -2821,7 +2821,7 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
   for w in [640.0, 360.0] {
     t.resize(w, 800.0)
     let mut base_lic_y = -1.0
-    for st_name in ["up-to-date", "checking", "downloading", "ready", "error"] {
+    for st_name in ["up-to-date", "checking", "downloading", "installing", "ready", "error"] {
       let msg = if st_name == "ready" {
         "Update 0.3.4-preview.5 ready · Quit and reopen Zan"
       } else if st_name == "error" {

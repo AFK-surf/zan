@@ -175,6 +175,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
                          base::DictValue state);
   void RefreshUpdateStatusAsync();
   void OnUpdateStatusLoaded(uint64_t seq, UpdateStatusInfo info);
+  // While `checkForUpdates` waits for zan-updater to exit, reads what it has
+  // written of its download so far and passes it on to the UI.
+  void PollInFlightUpdateStatus(uint64_t seq);
+  void OnInFlightUpdateStatusLoaded(uint64_t seq, UpdateStatusInfo info);
   void OnCheckForUpdatesFinished(uint64_t seq,
                                  int32_t reply_surface_id,
                                  uint64_t req_id,
