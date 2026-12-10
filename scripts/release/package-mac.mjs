@@ -665,7 +665,20 @@ try {
       if (!dmgCreated) {
         throw new Error(`hdiutil create failed after retries for ${path.basename(dmgPath)}`);
       }
-      run("hdiutil", ["verify", dmgPath]);
+      // `hdiutil verify` right after `create` can hit EAGAIN ("Resource temporarily
+      // unavailable"; seen 32 ms after create on a CI runner, holder not identified).
+      // Retrying never skips verification: the last attempt's failure still fails the build.
+      const verifyWaits = [0, 3, 6, 12];
+      for (const [i, waitSec] of verifyWaits.entries()) {
+        sleepSync(waitSec);
+        try {
+          run("hdiutil", ["verify", dmgPath]);
+          break;
+        } catch (err) {
+          if (i === verifyWaits.length - 1) throw err;
+          console.warn("hdiutil verify failed (often transient right after create); retrying...");
+        }
+      }
 
       if (isDeveloperId) {
         codesignTarget(dmgPath, { withJitEntitlements: false, hardenedRuntime: false });
