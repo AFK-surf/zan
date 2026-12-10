@@ -1662,6 +1662,15 @@ test("multi_contents_view.cc M160 BeforeApplyLayout preserves UpdateTopSeparator
   }
 });
 
+test("Windows ships one renderer: win.gn turns off the separate chrome_renderer.dll", () => {
+  const gnDir = path.join(scriptDir, "..", "gn");
+  assert.match(fs.readFileSync(path.join(gnDir, "win.gn"), "utf8"), /^enable_separate_renderer_binary = false$/m);
+  // The argument only exists for Windows targets' packaging; macOS and the shared args leave it alone.
+  for (const f of ["mac.gn", "common.gn"]) {
+    assert.ok(!fs.readFileSync(path.join(gnDir, f), "utf8").includes("enable_separate_renderer_binary"));
+  }
+});
+
 test("Windows branding overlay: win.gn selects a placeholder-free Zan BRANDING and chromium.ico is the Zan icon", () => {
   const engineDir = path.join(scriptDir, "..");
   const winGn = fs.readFileSync(path.join(engineDir, "gn/win.gn"), "utf8");
