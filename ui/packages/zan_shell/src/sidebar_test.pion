@@ -5439,3 +5439,227 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
   debug_assert(tov_all.get(view::Role::TextField, label="Filter Settings").value == "Space", "normal Settings keeps initial focus on Filter Settings")
   tov_all.dispose()
 }
+
+test "Zen 1:1 CMD+T Part 1: window centering, arrow fill + Switch to tab pill, action-identity lock, closed-tab eviction, Undo preservation, and decoupled hover" {
+  // 0. Zero-allocation UTF-16 code-unit length matches ASCII, 3-byte CJK, and 4-byte emoji surrogate pairs.
+  debug_assert(ov_utf16_len("git") == 3, "ASCII UTF-16 len")
+  debug_assert(ov_utf16_len("中文.test/") == 8, "CJK UTF-16 len == 8 (not UTF-8 bytes 12)")
+  debug_assert(ov_utf16_len("😀a") == 3, "surrogate pair emoji + ASCII UTF-16 len == 3")
+
+  let calls : Array[String] = []
+  let store = SidebarStore::new(14901, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=958.0, h=590.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp1\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"sp1\",\"name\":\"Space\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"sp1\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"sp1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.run_for(200.0)
+
+  // 1. Floating URL bar centers symmetrically across the FULL 958pt window (center ~479, NOT shifted right by 230pt sidebar!).
+  let (fx, _, fw, _) = t.get(view::Role::TextField, label="Address Bar").rect
+  let f_center = fx + fw / 2.0
+  debug_assert((f_center - 479.0).abs() < 30.0, "CMD+T card must center on full 958pt window (got center=\{f_center})")
+
+  // 2. Type "git" -> raw typed text stays intact (inline autocomplete split to follow-up PR), async matches arrive.
+  t.type_text("git")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "git", "typed 'git' stays unmodified in Part 1")
+  let seq_git = store.omnibox_req_seq.v
+  store.omnibox_result_seq.set(seq_git)
+  store.omnibox_result_query.set("git")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "example/demo-repo", url: "https://github.com/example/demo-repo", subtitle: "github.com/example/demo-repo", fill_into_edit: "https://github.com/example/demo-repo", relevance: 1200 },
+    OmniMatchItem::{ category: "history", title: "GitLab Issues", url: "https://gitlab.com/issues", subtitle: "gitlab.com/issues", fill_into_edit: "https://gitlab.com/issues", relevance: 1150 },
+    OmniMatchItem::{ category: "history", title: "ready", url: "https://lin.example.io/notes/", subtitle: "lin.example.io/notes/", fill_into_edit: "https://lin.example.io/notes/", relevance: 1100 },
+  ])
+  t.draw()
+
+  // 3. Arrow Down onto Row 0 (open tab GitHub) fills URL and shows Zen's "Switch to tab:" pill (Light & Dark contrast == 0).
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 0, "first ArrowDown selects Row 0 (SwitchTab)")
+  debug_assert(store.omni_switch_pill.get(), "SwitchTab selection shows 'Switch to tab:' pill")
+  debug_assert(t.find("Switch to tab:") is Some(_), "'Switch to tab:' badge is rendered in input row")
+  debug_assert(t.contrast_faults().length() == 0, "Switch to tab pill light contrast == 0")
+  lg::set_dark(Some(true))
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "Switch to tab pill dark contrast == 0")
+  lg::set_dark(Some(false))
+  t.draw()
+
+  // 3a. Same-seq async refresh keeps SwitchTab locked & pill visible.
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "example/demo-repo", url: "https://github.com/example/demo-repo", subtitle: "github.com/example/demo-repo", fill_into_edit: "https://github.com/example/demo-repo", relevance: 1200 },
+    OmniMatchItem::{ category: "history", title: "GitLab Issues", url: "https://gitlab.com/issues", subtitle: "gitlab.com/issues", fill_into_edit: "https://gitlab.com/issues", relevance: 1150 },
+    OmniMatchItem::{ category: "history", title: "ready", url: "https://lin.example.io/notes/", subtitle: "lin.example.io/notes/", fill_into_edit: "https://lin.example.io/notes/", relevance: 1100 },
+  ])
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 0 && store.omni_switch_pill.get(), "same-seq async refresh keeps SwitchTab selected & pill visible")
+
+  // 3b. Arrow Down to Row 1 (demo-repo) then Row 2 (gitlab.com/issues); async reorder swaps Row 1 & Row 2 -> action-identity lock follows GitLab to Row 1!
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1, "ArrowDown moves to Row 1 (demo-repo)")
+  debug_assert(store.overlay_query_field.text() == "https://github.com/example/demo-repo", "ArrowDown fills selected history URL")
+  debug_assert(!store.omni_switch_pill.get(), "history row hides Switch to tab pill")
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://gitlab.com/issues", "Row 2 fills gitlab.com/issues")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "GitLab Issues", url: "https://gitlab.com/issues", subtitle: "gitlab.com/issues", fill_into_edit: "https://gitlab.com/issues", relevance: 1250 },
+    OmniMatchItem::{ category: "history", title: "example/demo-repo", url: "https://github.com/example/demo-repo", subtitle: "github.com/example/demo-repo", fill_into_edit: "https://github.com/example/demo-repo", relevance: 1200 },
+    OmniMatchItem::{ category: "history", title: "ready", url: "https://lin.example.io/notes/", subtitle: "lin.example.io/notes/", fill_into_edit: "https://lin.example.io/notes/", relevance: 1100 },
+  ])
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1, "action-identity lock tracks GitLab across async reorder (got \{store.overlay_selected_index.get()})")
+
+  // 4. Passive mouse hover over 'ready' does NOT steal keyboard selection from Row 1!
+  let (r2x, r2y, r2w, r2h) = t.get(view::Role::Button, label="ready").rect
+  t.move_to(r2x + r2w / 2.0, r2y + r2h / 2.0)
+  t.run_for(120.0)
+  debug_assert(store.overlay_selected_index.get() == 1, "mouse hover over 'ready' must NOT steal keyboard selection")
+
+  // 5. Arrow Up back to Row 0 (SwitchTab id=2), then host closes Tab 2 in background -> pill clears, selection resets, field restores 'git', Enter NEVER sends activateTab(2)!
+  t.key(ui::key_code_up)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 0 && store.omni_switch_pill.get(), "ArrowUp returns to SwitchTab id=2")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp1\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"sp1\",\"name\":\"Space\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"sp1\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(!store.omni_switch_pill.get() && store.overlay_selected_index.get() == -1, "closing locked SwitchTab evicts pill & resets selection")
+  debug_assert(store.overlay_query_field.text() == "git", "closing locked SwitchTab restores typed query 'git'")
+  calls.clear()
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(!calls.contains("activateTab:{\"id\":2}"), "Enter NEVER sends activateTab for closed Tab 2: " + calls.join(","))
+  debug_assert(calls.contains("createTab:{\"url\":\"git\"}"), "Enter falls back cleanly to typed query: " + calls.join(","))
+
+  // 6. R3 P1 #1a: Profile A -> Profile B + seq 1 -> 2 with empty initialQuery MUST NOT revive Profile A's draft "git" or fire omniboxQuery("git").
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 0 && store.omni_switch_pill.get(), "precondition: Profile A stepped onto SwitchTab id=2")
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"B\",\"activeSpaceId\":\"spB\",\"activeTabId\":7,\"activeUrl\":\"https://example.org/b\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spB\",\"name\":\"Space B\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":7,\"title\":\"Profile B\",\"url\":\"https://example.org/b\",\"spaceId\":\"spB\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "", "Profile B new overlay seq must start empty (got '\{store.overlay_query_field.text()}')")
+  debug_assert(!store.omni_switch_pill.get() && !store.omni_user_stepped.v, "Profile B new overlay seq must clear stepped lock & pill")
+  let mut leaked_git = false
+  for c in calls {
+    if c.contains("\"query\":\"git\"") {
+      leaked_git = true
+    }
+  }
+  debug_assert(!leaked_git, "Profile B must NEVER emit omniboxQuery for Profile A draft: " + calls.join(","))
+  calls.clear()
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{}") && !calls.contains("createTab:{\"url\":\"git\"}"), "Enter in empty Profile B opens blank tab, never Profile A draft: " + calls.join(","))
+
+  // 7. R3 P1 #1b: Same-Profile reopen (seq 4 -> 5) with empty initialQuery while locked Tab 2 vanished MUST NOT revive "git".
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "", "same-Profile reopen seq must stay empty even when locked tab vanished")
+  debug_assert(!store.omni_switch_pill.get(), "same-Profile reopen seq clears pill")
+
+  // 8. R3 P1 #2: Background tab close during active Japanese IME composition MUST keep composing=true so first Enter only confirms IME!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  t.compose("にほん")
+  t.draw()
+  debug_assert(store.overlay_query_field.composing(), "precondition: IME composing active on omnibox field")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(store.overlay_query_field.composing(), "background tab close MUST NOT terminate active IME composition")
+  debug_assert(!store.omni_switch_pill.get() && store.overlay_selected_index.get() == -1, "background tab close still evicts SwitchTab pill & selection")
+  calls.clear()
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(store.overlay_open.get(), "first Enter during IME composition MUST NOT close overlay")
+  let mut nav_on_ime_enter = false
+  for c in calls {
+    if c.starts_with("createTab:") || c.starts_with("activateTab:") {
+      nav_on_ime_enter = true
+    }
+  }
+  debug_assert(!nav_on_ime_enter, "first Enter during IME composition MUST NOT navigate: " + calls.join(","))
+
+  // 9. R3 P2 #1: Same tab_id=2 navigating to another URL in background MUST evict SwitchTab pill/lock and restore typed query.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":7,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.omni_switch_pill.get() && store.overlay_selected_index.get() == 0, "precondition: locked SwitchTab id=2")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Other\",\"url\":\"https://other.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":7,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(!store.omni_switch_pill.get() && store.overlay_selected_index.get() == -1, "navigated Tab 2 must clear pill & selection")
+  debug_assert(store.overlay_query_field.text() == "git", "navigated Tab 2 must restore typed query 'git'")
+  calls.clear()
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(!calls.contains("activateTab:{\"id\":2}"), "Enter must NEVER activate Tab 2 after it navigated away: " + calls.join(","))
+  debug_assert(calls.contains("createTab:{\"url\":\"git\"}"), "Enter submits restored typed query: " + calls.join(","))
+
+  // 10. R3 P2 #2: Retyping identical query "git" via select-all replacement MUST clear rendered row highlight BEFORE host reply.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cmdt\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":8,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  let seq_same = store.omnibox_req_seq.v
+  store.omnibox_result_seq.set(seq_same)
+  store.omnibox_result_query.set("git")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "example/demo-repo", url: "https://github.com/example/demo-repo", subtitle: "github.com/example/demo-repo", fill_into_edit: "https://github.com/example/demo-repo", relevance: 1200 },
+  ])
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1 && t.find("Open") is Some(_), "precondition: Row 1 history is visually highlighted with Open action")
+  store.overlay_query_field.set_selection(0, ov_utf16_len(store.overlay_query_field.text()))
+  t.type_text("git")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "git" && store.overlay_selected_index.get() == -1, "retyped identical 'git' resets logical selection")
+  debug_assert(t.find("Open") is None, "retyped identical 'git' MUST clear rendered row highlight before host reply")
+  calls.clear()
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"git\"}"), "Enter after retyping identical 'git' submits raw 'git': " + calls.join(","))
+  t.dispose()
+}

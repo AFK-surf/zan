@@ -2992,6 +2992,7 @@ pub fn build_omnibox_palette(
   column_w : () -> Double,
   focus_active_pane : () -> Unit,
   hooks : Option[ShellHostHooks],
+  prefix_badge~ : () -> String = fn() { "" },
 ) -> Unit {
   let is_open = fn() -> Bool { model.omnibox_editing() }
   let has_rows = fn() -> Bool {
@@ -3129,6 +3130,8 @@ pub fn build_omnibox_palette(
                     model.omnibox_field.text().trim()
                   },
                   scope_by=model.favicon_scope,
+                  prefix_badge=prefix_badge,
+                  prefix_badge_bg=fn() { shell_palette_selected(model) },
                 )
                 // Select all on the idle -> editing transition (never re-selects once already editing).
                 signals::untracked(fn() -> Unit {
