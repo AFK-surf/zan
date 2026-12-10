@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const version = "0.4.0";
+const zip = `releases/${version}/Zan-${version}-win32-x64.zip`;
+const shell = `releases/${version}/zan-shell-${version}.tar.gz`;
+const entry = fileURLToPath(new URL("./publish-r2-release.mjs", import.meta.url));
+const preload = new URL("./fixtures/publisher-host.mjs", import.meta.url).href;
+
+function publish(t, scenario) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zan-publisher-test-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const journal = path.join(tmp, "events");
+  fs.writeFileSync(journal, "");
+  const assets = path.join(tmp, "assets");
+  const args = ["--experimental-test-module-mocks", "--import", preload, entry, "--version", version, "--assets-dir", assets];
+  if (scenario === "large-shell") args.push("--shell-dir", assets);
+  if (scenario.startsWith("renew")) args.push("--renew-latest-only");
+  const result = spawnSync(process.execPath, args, {
+    env: {
+      PATH: tmp, TMPDIR: tmp, TEMP: tmp, TMP: tmp, SCENARIO: scenario,
+      CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "fixture-token",
+      ZAN_RELEASES_BUCKET: "publisher-test-bucket",
+      R2_ACCESS_KEY_ID: "fixture-id", R2_SECRET_ACCESS_KEY: "fixture-secret",
+    },
+    encoding: "utf8", timeout: 15000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return { ...result, tmp, events: fs.readFileSync(journal, "utf8").trim().split("\n") };
+}
+
+function failedBeforeLatest(result, reason) {
+  assert.deepEqual(result.events.filter((event) => /^(s3|wrangler) latest\.json$/.test(event)), []);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, reason);
+}
+
+function publishedLatestLast(result) {
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.events.filter((event) => /^(s3|wrangler) latest\.json$/.test(event)), ["wrangler latest.json"]);
+  assert.equal(result.events.at(-1), "wrangler latest.json");
+}
+
+function assertPublishedDeltas(result, baseVersions) {
+  const platforms = ["darwin-arm64", "win32-x64"];
+  const deltas = (platform) => baseVersions.map((fromVersion) => ({
+    fromVersion, url: `releases/${version}/deltas/${platform}-from-${fromVersion}.zdelta`,
+  }));
+  const writes = result.events.filter((event) => /^(wrangler|s3) .*\/deltas\//.test(event));
+  const expectedWrites = platforms.flatMap((platform) => deltas(platform).map(({ url }) => `wrangler ${url}`));
+  assert.deepEqual(writes.sort(), expectedWrites.sort(), "delta PUTs");
+  for (const filename of ["manifest.json", "latest.json"]) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(result.tmp, filename), "utf8"));
+    for (const platform of platforms) {
+      const references = manifest.platforms[platform].deltas.map(({ fromVersion, url }) => ({ fromVersion, url }));
+      assert.deepEqual(references, deltas(platform), `${filename} ${platform}`);
+    }
+  }
+}
+
+test("preflight rejection stops before delta work or a latest PUT", (t) => {
+  const result = publish(t, "preflight");
+  failedBeforeLatest(result, /fixture: preflight upload denied/);
+  assert.ok(result.events.some((event) => event.startsWith("s3 _probe/")));
+  assert.ok(!result.events.some((event) => event.startsWith("delta ")));
+});
+
+test("exhausted immutable GETs stop publication before the first upload", (t) => {
+  const result = publish(t, "exhaust-probe");
+  failedBeforeLatest(result, /fixture: immutable probe connection reset/);
+  const firstAsset = `releases/${version}/Zan-${version}-darwin-arm64.dmg`;
+  assert.equal(result.events.filter((event) => event === `get ${firstAsset}`).length, 4);
+  assert.deepEqual(result.events.filter((event) => /^(s3|wrangler) /.test(event)), []);
+});
+
+test("exhausted readback GETs stop publication after four attempts", (t) => {
+  const result = publish(t, "exhaust-get");
+  failedBeforeLatest(result, /fixture: readback connection reset/);
+  const upload = result.events.indexOf(`s3 ${zip}`);
+  assert.ok(upload >= 0);
+  assert.equal(result.events.slice(upload + 1).filter((event) => event === `get ${zip}`).length, 4);
+});
+
+test("Wrangler refusing a misrouted oversized zip stops the publisher", (t) => {
+  const result = publish(t, "wrong-channel");
+  failedBeforeLatest(result, /fixture: Wrangler upload exceeds 300 MiB/);
+  assert.ok(result.events.includes(`wrangler ${zip}`));
+});
+
+test("mismatched S3 readback bytes stop publication", (t) => {
+  failedBeforeLatest(publish(t, "bad-readback"), /does not match the local file after S3 upload/);
+});
+
+test("an oversized zip uses S3 and only the newest cross-engine base gets deltas", (t) => {
+  const result = publish(t, "ok");
+  publishedLatestLast(result);
+  const upload = result.events.indexOf(`s3 ${zip}`);
+  assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${zip}`));
+  assert.deepEqual(result.events.filter((event) => event.startsWith("delta ")).sort(), [
+    "delta darwin-arm64 0.3.8", "delta win32-x64 0.3.8",
+  ]);
+  assertPublishedDeltas(result, ["0.3.8"]);
+});
+
+test("a same-engine ancestor still gets a delta alongside the newest cross-engine base", (t) => {
+  const result = publish(t, "mixed-bases");
+  publishedLatestLast(result);
+  assertPublishedDeltas(result, ["0.3.8", "0.3.7"]);
+});
+
+test("a large shell alone resolves S3 credentials and verifies the upload", (t) => {
+  const result = publish(t, "large-shell");
+  publishedLatestLast(result);
+  const upload = result.events.indexOf(`s3 ${shell}`);
+  assert.ok(upload >= 0 && result.events.slice(upload + 1).includes(`get ${shell}`));
+});
+
+test("manifest renewal waits for its latest PUT", (t) => {
+  publishedLatestLast(publish(t, "renew"));
+  const failure = publish(t, "renew-failure");
+  assert.equal(failure.status, 1, failure.stderr);
+  assert.match(failure.stderr, /fixture: renewal PUT denied/);
+  assert.equal(failure.events.at(-1), "wrangler latest.json");
+});
