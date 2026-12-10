@@ -6,6 +6,7 @@ import {
   buildR2ObjectRequest,
   ensureR2BucketIdempotent,
   fetchR2JsonObject,
+  fetchWithNetworkRetry,
   isExplicitObjectNotFound,
   probeR2Object,
 } from "./r2-state.mjs";
@@ -154,4 +155,62 @@ test("ensureR2BucketIdempotent tolerates concurrent bucket creation race and fai
       }),
     /403 Forbidden/,
   );
+});
+
+const NO_WAIT = { delaysMs: [0, 1, 1, 1], sleep: async () => {} };
+
+function epipe() {
+  return new TypeError("fetch failed", { cause: Object.assign(new Error("write EPIPE"), { code: "EPIPE" }) });
+}
+
+test("probeR2Object retries a request that throws before a response (stale pooled connection) and then reads the object", async () => {
+  let calls = 0;
+  const body = Buffer.from("zdelta-bytes");
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) throw epipe();
+    return new Response(body, { status: 200 });
+  };
+  const probe = await probeR2Object("releases/0.4.0/a.zdelta", { ...CF_OPTS, networkRetry: NO_WAIT }, fetchImpl);
+  assert.equal(calls, 2);
+  assert.deepEqual(probe, { found: true, sha256: crypto.createHash("sha256").update(body).digest("hex"), size: body.length });
+});
+
+test("network retry gives up after its attempts and rethrows the last error", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    throw epipe();
+  };
+  await assert.rejects(() => fetchR2JsonObject("latest.json", { ...CF_OPTS, networkRetry: NO_WAIT }, fetchImpl), /fetch failed/);
+  assert.equal(calls, 4);
+});
+
+test("network retry never retries an HTTP response: 503 and ambiguous 404 still fail closed on the first response", async () => {
+  for (const mk of [() => new Response("busy", { status: 503 }), () => cf404(7003, "Could not route")]) {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      return mk();
+    };
+    await assert.rejects(() => probeR2Object("releases/0.4.0/a.zdelta", { ...CF_OPTS, networkRetry: NO_WAIT }, fetchImpl));
+    assert.equal(calls, 1);
+  }
+});
+
+test("fetchWithNetworkRetry waits the given delays between attempts", async () => {
+  const slept = [];
+  let calls = 0;
+  const res = await fetchWithNetworkRetry(
+    async () => {
+      calls += 1;
+      if (calls < 3) throw epipe();
+      return new Response("ok", { status: 200 });
+    },
+    "https://example.invalid/x",
+    { method: "GET" },
+    { delaysMs: [0, 10, 30, 90], sleep: async (ms) => slept.push(ms) },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(slept, [10, 30]);
 });

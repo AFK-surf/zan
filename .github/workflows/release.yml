@@ -93,7 +93,7 @@ jobs:
 
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs
+          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs
 
   test-updater:
     name: Test Go Updater & R2 Proxy
@@ -765,6 +765,9 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # Optional R2 S3 key pair for objects over 300 MiB; when unset it is derived from the API token.
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
           VER: ${{ needs.resolve-version.outputs.version }}
         run: |

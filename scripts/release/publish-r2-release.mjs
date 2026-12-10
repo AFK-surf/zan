@@ -29,6 +29,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ensureR2BucketIdempotent, fetchR2JsonObject, probeR2Object } from "./r2-state.mjs";
+import { buildAwsS3CpInvocation, buildAwsS3RmInvocation, resolveS3Credentials, shouldUploadViaS3 } from "./r2-s3.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
@@ -157,9 +158,61 @@ async function downloadFile(url, dstPath, expectedSha) {
   }
 }
 
-function r2Put(relKey, localPath, contentType, cacheControl) {
+let s3Credentials = null;
+
+function s3Target(relKey) {
+  return { accountId: CF_ACCOUNT_ID, bucket: R2_BUCKET, relKey, ...s3Credentials, baseEnv: process.env };
+}
+
+async function s3PutAndVerify(relKey, localPath, contentType, cacheControl, localInfo) {
+  // The preflight covers the four main assets; any other large object (a shell archive) resolves here.
+  if (!s3Credentials) {
+    s3Credentials = await resolveS3Credentials({ env: process.env, apiToken: CF_API_TOKEN, accountId: CF_ACCOUNT_ID });
+  }
+  const inv = buildAwsS3CpInvocation({ ...s3Target(relKey), localPath, contentType, cacheControl });
+  console.log(`R2 PUT ${R2_BUCKET}/${relKey} via S3 endpoint (${localInfo.size} B)`);
+  run(inv.cmd, inv.args, { env: inv.env });
+  const probe = await probeR2Object(relKey, r2StateOpts);
+  if (!probe.found || probe.sha256 !== localInfo.sha256 || probe.size !== localInfo.size) {
+    throw new Error(
+      `R2 object ${relKey} does not match the local file after S3 upload (remote ${probe.found ? `${probe.sha256}/${probe.size}` : "absent"} != local ${localInfo.sha256}/${localInfo.size})`,
+    );
+  }
+}
+
+/**
+ * Objects wrangler cannot take (it stops at 300 MiB) go through R2's S3 endpoint with the AWS CLI.
+ * Run before the minutes of delta building: resolves the credentials and proves them with one small
+ * object written, read back through the documented GET and removed again.
+ */
+async function preflightS3Upload() {
+  run("aws", ["--version"]);
+  s3Credentials = await resolveS3Credentials({ env: process.env, apiToken: CF_API_TOKEN, accountId: CF_ACCOUNT_ID });
+  console.log(`R2 S3 credentials: ${s3Credentials.source}`);
+  const relKey = `_probe/s3-preflight-${version}-${crypto.randomBytes(6).toString("hex")}.txt`;
+  const probePath = path.join(workDir, "s3-preflight.txt");
+  fs.writeFileSync(probePath, `zan release ${version} s3 preflight\n`);
+  try {
+    await s3PutAndVerify(relKey, probePath, "text/plain; charset=utf-8", "no-store", sha256AndSize(probePath));
+  } finally {
+    const rm = buildAwsS3RmInvocation(s3Target(relKey));
+    try {
+      run(rm.cmd, rm.args, { env: rm.env });
+    } catch {
+      console.warn(`Could not remove S3 preflight object ${relKey}`);
+    }
+  }
+  console.log("R2 S3 upload preflight passed.");
+}
+
+async function r2Put(relKey, localPath, contentType, cacheControl) {
   if (dryRun) {
     console.log(`[dry-run] R2 PUT ${R2_BUCKET}/${relKey} (${contentType}, ${cacheControl})`);
+    return;
+  }
+  const localInfo = sha256AndSize(localPath);
+  if (shouldUploadViaS3(localInfo.size)) {
+    await s3PutAndVerify(relKey, localPath, contentType, cacheControl, localInfo);
     return;
   }
   run("npx", [
@@ -244,7 +297,7 @@ try {
     ];
     if (privKeyFile) signArgs.push("--priv-key-file", privKeyFile);
     run(toolBin, signArgs);
-    r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
+    await r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
     console.log(`Renewed latest.json TTL for Zan ${liveManifest.version} successfully.`);
     process.exit(0);
   }
@@ -285,6 +338,10 @@ try {
 
   // 5. Ensure target R2 bucket exists, then fetch & cryptographically verify live latest.json directly from R2.
   ensureR2Bucket();
+  // Fail before the minutes of delta building if an asset needs the S3 path and it is not usable.
+  if (!dryRun && [macDmg, macTar, winExe, winZip].some((f) => shouldUploadViaS3(fs.statSync(f).size))) {
+    await preflightS3Upload();
+  }
   const prevRes = await fetchR2JsonObject("latest.json", r2StateOpts);
   const prevEnvPath = path.join(workDir, "prev-latest.json");
   const baseVersions = [];
@@ -343,8 +400,16 @@ try {
   const macTarInfo = sha256AndSize(macTar);
   const winZipInfo = sha256AndSize(winZip);
 
+  // A delta across a Chromium engine change costs ~7 min per platform and base (0.3.x -> 0.4.0: three
+  // bases took 22 of the job's 25 minutes). Only the newest such base gets one; older installs take
+  // the full archive. Same-engine deltas build in seconds and keep all their bases.
+  let crossEngineBases = 0;
   for (const baseM of baseVersions) {
     const baseVer = baseM.version;
+    if (baseM.engineVersion !== engineManifest.engineVersion && ++crossEngineBases > 1) {
+      console.log(`Skipping .zdelta from ${baseVer}: older base across an engine change (${baseM.engineVersion} -> ${engineManifest.engineVersion})`);
+      continue;
+    }
     for (const [platKey, isMac, curDir, curArchiveInfo, targetList] of [
       ["darwin-arm64", true, curMacDir, macTarInfo, macDeltas],
       ["win32-x64", false, curWinDir, winZipInfo, winDeltas],
@@ -522,11 +587,11 @@ try {
   }
 
   for (const obj of toUpload) {
-    r2Put(obj.key, obj.file, obj.ct, "public, max-age=31536000, immutable");
+    await r2Put(obj.key, obj.file, obj.ct, "public, max-age=31536000, immutable");
   }
 
   // 9. P1-1: Single atomic PUT flipping live latest.json LAST after all immutable assets exist.
-  r2Put("latest.json", latestUploadPath, "application/json; charset=utf-8", "no-cache");
+  await r2Put("latest.json", latestUploadPath, "application/json; charset=utf-8", "no-cache");
   console.log(`Published Zan ${version} to R2 (${R2_BUCKET}) successfully.`);
 } finally {
   fs.rmSync(workDir, { recursive: true, force: true });

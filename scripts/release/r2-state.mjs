@@ -61,6 +61,26 @@ export function isExplicitObjectNotFound(status, bodyText, isCfApi) {
 }
 
 /**
+ * Issues one GET and retries ONLY when the request throws before any HTTP response exists
+ * (e.g. `fetch failed` / EPIPE on a pooled connection the server closed while the publisher
+ * spent minutes building deltas). Every HTTP response, whatever its status, is returned to the
+ * caller unchanged, so the fail-closed status handling below is not weakened. GET is idempotent.
+ */
+export async function fetchWithNetworkRetry(fetchImpl, url, init, { delaysMs = [0, 1000, 3000, 9000], sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let lastErr;
+  for (const delayMs of delaysMs) {
+    if (delayMs > 0) await sleep(delayMs);
+    try {
+      return await fetchImpl(url, init);
+    } catch (err) {
+      lastErr = err;
+      console.warn(`R2 GET network error (${err?.cause?.code || err?.message || err}); retrying...`);
+    }
+  }
+  throw lastErr;
+}
+
+/**
  * Fetches a JSON object from R2 using GET only.
  * Returns { found: false } ONLY on explicit object-not-found;
  * returns { found: true, value, rawText } ONLY on HTTP 200 with a valid JSON object (non-null, non-array).
@@ -68,7 +88,7 @@ export function isExplicitObjectNotFound(status, bodyText, isCfApi) {
  */
 export async function fetchR2JsonObject(relKey, opts = {}, fetchImpl = fetch) {
   const { url, init, isCfApi } = buildR2ObjectRequest(relKey, opts);
-  const res = await fetchImpl(url, init);
+  const res = await fetchWithNetworkRetry(fetchImpl, url, init, opts.networkRetry);
   if (res.status === 404) {
     const errText = await res.text();
     if (isExplicitObjectNotFound(res.status, errText, isCfApi)) {
@@ -101,7 +121,7 @@ export async function fetchR2JsonObject(relKey, opts = {}, fetchImpl = fetch) {
  */
 export async function probeR2Object(relKey, opts = {}, fetchImpl = fetch) {
   const { url, init, isCfApi } = buildR2ObjectRequest(relKey, opts);
-  const res = await fetchImpl(url, init);
+  const res = await fetchWithNetworkRetry(fetchImpl, url, init, opts.networkRetry);
   if (res.status === 404) {
     const errText = await res.text();
     if (isExplicitObjectNotFound(res.status, errText, isCfApi)) {
