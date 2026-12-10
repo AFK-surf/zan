@@ -1,0 +1,226 @@
+// Pure-value Omnibox draft Undo/Redo history (`OmniDraftHistory`), preserving
+// full `OmniDraft` (including accepted protocol/URL) across inline autocomplete
+// and arrow-preview rewrites, with 1:1 Invar `editor_undo.pion` burst grouping,
+// UTF-16 span word-boundary splitting, and IME composition step boundaries.
+
+import "collections"
+import "ui"
+import "utf16"
+
+pub struct OmniDraftEntry {
+  pub draft : OmniDraft
+  pub anchor : Int
+  pub caret : Int
+}
+
+#derive(Eq)
+enum OmniUndoKind {
+  Inserting
+  Deleting
+  Composing
+}
+
+struct OmniUndoRun {
+  draft : OmniDraft
+  anchor : Int
+  caret : Int
+  kind : OmniUndoKind
+  at : Double
+  size : Int
+  between : Bool
+}
+
+pub struct OmniDraftHistory {
+  undos : Array[OmniDraftEntry]
+  redos : Array[OmniDraftEntry]
+  mut run : Option[OmniUndoRun]
+}
+
+let omni_undo_depth : Int = 1000
+let omni_typing_pause_ms : Double = 1000.0
+let omni_typing_run_size : Int = 32
+
+pub fn OmniDraftHistory::new() -> OmniDraftHistory {
+  OmniDraftHistory::{ undos: [], redos: [], run: None }
+}
+
+pub fn OmniDraftHistory::clear(self : OmniDraftHistory) -> Unit {
+  self.undos.clear()
+  self.redos.clear()
+  self.run = None
+}
+
+pub fn OmniDraftHistory::undo_len(self : OmniDraftHistory) -> Int {
+  self.undos.length()
+}
+
+pub fn OmniDraftHistory::redo_len(self : OmniDraftHistory) -> Int {
+  self.redos.length()
+}
+
+/// Breaks the active typing burst without discarding history (e.g. after IME
+/// composition commits or non-typing selection/session milestones).
+pub fn OmniDraftHistory::break_run(self : OmniDraftHistory) -> Unit {
+  self.run = None
+}
+
+/// Exact Invar `editor.pion:405-420` `between_words` predicate over a UTF-16 code unit.
+fn omni_between_words(c : Int) -> Bool {
+  if c < 0x80 {
+    !((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F)
+  } else {
+    (c >= 0x80 && c <= 0xBF) ||
+    c == 0xD7 ||
+    c == 0xF7 ||
+    (c >= 0x2000 && c <= 0x206F) ||
+    (c >= 0x3000 && c <= 0x303F) ||
+    (c >= 0xFE30 && c <= 0xFE6F) ||
+    (c >= 0xFF00 && c <= 0xFF0F) ||
+    (c >= 0xFF1A && c <= 0xFF20) ||
+    (c >= 0xFF3B && c <= 0xFF40) ||
+    (c >= 0xFF5B && c <= 0xFF65)
+  }
+}
+
+fn omni_between_words_at(t : String, u16_idx : Int) -> Bool {
+  omni_between_words(utf16::code_unit_at(t, u16_idx).to_int())
+}
+
+fn omni_draft_same(a : OmniDraft, b : OmniDraft) -> Bool {
+  a.text == b.text && a.accepted_url == b.accepted_url
+}
+
+/// Records a genuine user draft edit from `prev_draft` (`prev_anchor`, `prev_caret`)
+/// to `next_draft` (`next_anchor`, `next_caret`) at timestamp `now` (ms).
+///
+/// Matches Invar `editor.pion:803-814` & `editor_undo.pion:74-111` grouping rules:
+/// - Synthetic inline-autocomplete / arrow-preview writes MUST NOT call this.
+/// - `typing == false` (paste, cut, inline-accept) is always its own step.
+/// - Callers bracket each IME composition with `break_run()` at composition start
+///   (`!was_marked && now_marked`) and end (`was_marked && !now_marked`), passing
+///   `typing = true, composing = true` for both the selection-deletion preedit and
+///   the final commit so the whole IME replacement undoes in one step (including any
+///   `accepted_url` cleared when preedit deletes the selected text).
+/// - Contiguous typing coalesces only within `<= 1000ms`, `<= 32` UTF-16 units, same
+///   `Inserting`/`Deleting` kind, unchanged draft & caret continuity, and without crossing
+///   from a word separator back into a word (`!(last.between && !begins_between)`).
+pub fn OmniDraftHistory::record_edit(
+  self : OmniDraftHistory,
+  prev_draft : OmniDraft,
+  prev_anchor : Int,
+  prev_caret : Int,
+  next_draft : OmniDraft,
+  next_anchor : Int,
+  next_caret : Int,
+  typing : Bool,
+  now : Double,
+  composing~ : Bool = false,
+) -> Unit {
+  if omni_draft_same(prev_draft, next_draft) {
+    return
+  }
+  let text_changed = prev_draft.text != next_draft.text
+  let same_accepted = prev_draft.accepted_url == next_draft.accepted_url
+  let (start, was_end, end) = ui::words_changed(prev_draft.text, next_draft.text)
+  let kind = if composing {
+    OmniUndoKind::Composing
+  } else if was_end > start && end == start {
+    OmniUndoKind::Deleting
+  } else {
+    OmniUndoKind::Inserting
+  }
+  let (changed, changed_end) = if kind == OmniUndoKind::Deleting {
+    (prev_draft.text, was_end)
+  } else {
+    (next_draft.text, end)
+  }
+  let size = if kind == OmniUndoKind::Deleting { was_end - start } else { end - start }
+  let begins_between = changed_end > start && omni_between_words_at(changed, start)
+  let ends_between = changed_end > start && omni_between_words_at(changed, changed_end - 1)
+  let mut prior_size = 0
+  let goes_on = match self.run {
+    Some(last) if typing &&
+      text_changed &&
+      same_accepted &&
+      omni_draft_same(last.draft, prev_draft) &&
+      last.anchor == prev_anchor &&
+      last.caret == prev_caret &&
+      last.kind == kind => {
+      prior_size = last.size
+      kind == OmniUndoKind::Composing ||
+      (now >= last.at &&
+        now - last.at <= omni_typing_pause_ms &&
+        last.size + size <= omni_typing_run_size &&
+        !(last.between && !begins_between))
+    }
+    _ => false
+  }
+  if !goes_on {
+    self.undos.push(OmniDraftEntry::{
+      draft: prev_draft,
+      anchor: prev_anchor,
+      caret: prev_caret,
+    })
+    if self.undos.length() > omni_undo_depth {
+      collections::arr_remove(self.undos, 0) |> ignore
+    }
+  }
+  self.redos.clear()
+  self.run = if typing && text_changed {
+    Some(OmniUndoRun::{
+      draft: next_draft,
+      anchor: next_anchor,
+      caret: next_caret,
+      kind,
+      at: now,
+      size: if goes_on { prior_size + size } else { size },
+      between: ends_between,
+    })
+  } else {
+    None
+  }
+}
+
+/// Pops the previous `OmniDraftEntry`, pushing `cur_draft` onto the redo stack.
+/// Returns `None` when the undo stack is empty.
+pub fn OmniDraftHistory::undo(
+  self : OmniDraftHistory,
+  cur_draft : OmniDraft,
+  cur_anchor : Int,
+  cur_caret : Int,
+) -> Option[OmniDraftEntry] {
+  match self.undos.pop() {
+    None => None
+    Some(prev) => {
+      self.redos.push(OmniDraftEntry::{
+        draft: cur_draft,
+        anchor: cur_anchor,
+        caret: cur_caret,
+      })
+      self.run = None
+      Some(prev)
+    }
+  }
+}
+
+/// Pops the next `OmniDraftEntry` from the redo stack, pushing `cur_draft` onto undo.
+/// Returns `None` when the redo stack is empty.
+pub fn OmniDraftHistory::redo(
+  self : OmniDraftHistory,
+  cur_draft : OmniDraft,
+  cur_anchor : Int,
+  cur_caret : Int,
+) -> Option[OmniDraftEntry] {
+  match self.redos.pop() {
+    None => None
+    Some(next) => {
+      self.undos.push(OmniDraftEntry::{
+        draft: cur_draft,
+        anchor: cur_anchor,
+        caret: cur_caret,
+      })
+      self.run = None
+      Some(next)
+    }
+  }
+}
