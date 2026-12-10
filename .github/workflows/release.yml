@@ -92,7 +92,7 @@ jobs:
 
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/packaging.test.mjs
+          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs
 
   test-updater:
     name: Test Go Updater & R2 Proxy
