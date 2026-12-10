@@ -390,11 +390,11 @@ int main() {
   assert(h.expand_calls == before_max + 1 && h.expanded);
 
   // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[40, 792))
-  // or bottom 8 DIP margin (y=796) collapses flyout cleanly after 150ms in BOTH windowed & maximized:
+  // collapses flyout cleanly after 150ms in BOTH windowed & maximized:
   h.v.card.bounds = gfx::Rect{108, 40, 232, 752};
   for (bool is_max : {false, true}) {
     h.v.w.maximized = is_max;
-    for (int y_margin : {4, 20, 796}) {
+    for (int y_margin : {4, 20, 31}) {
       h.expanded = true;
       h.outside_since_.reset();
       display::Screen::Get()->p = {220, y_margin};
@@ -405,9 +405,11 @@ int main() {
       assert(!h.expanded);
     }
   }
-  // Inside actual laid-out card (y=40..791) or leading 8 DIP gap (x=100, y=100) stays expanded:
+  // Inside actual laid-out card (y=40..791), leading 8 DIP gap (x=100, y=100),
+  // or the 8 DIP floating margin right above / below the card stays expanded:
   h.v.w.maximized = false;
-  for (gfx::Point p : {gfx::Point{220, 40}, gfx::Point{100, 100}}) {
+  for (gfx::Point p : {gfx::Point{220, 40}, gfx::Point{100, 100},
+                       gfx::Point{220, 32}, gfx::Point{220, 796}}) {
     h.expanded = true;
     h.outside_since_.reset();
     display::Screen::Get()->p = p;
@@ -418,6 +420,38 @@ int main() {
     assert(h.expanded);
   }
   h.v.card.bounds = gfx::Rect{108, 8, 232, 784};
+
+  // Win11 0.3.6 (maximized, card top at y=8): the pointer thrown at the
+  // screen top on its way to the card's first-row buttons rests in the 8 DIP
+  // floating margin above the card. The exit poll (and upstream's mouse-exit
+  // path, which asks the same question) must keep the flyout open there, in
+  // the top-leading corner and along the bottom margin, but not past the
+  // card's trailing edge.
+  for (bool is_max : {false, true}) {
+    h.v.w.maximized = is_max;
+    const int before_margin = h.collapse_calls;
+    for (gfx::Point p : {gfx::Point{326, 0}, gfx::Point{326, 7},
+                         gfx::Point{100, 0}, gfx::Point{326, 799}}) {
+      h.expanded = true;
+      h.outside_since_.reset();
+      display::Screen::Get()->p = p;
+      assert(h.IsCursorInKeepAliveZone());
+      base::now = 3000;
+      h.CheckFlyoutExit();
+      base::now = 3200;
+      h.CheckFlyoutExit();
+      assert(h.expanded && h.collapse_calls == before_margin);
+    }
+    h.outside_since_.reset();
+    display::Screen::Get()->p = {340, 0};
+    assert(!h.IsCursorInKeepAliveZone());
+    base::now = 3400;
+    h.CheckFlyoutExit();
+    base::now = 3600;
+    h.CheckFlyoutExit();
+    assert(!h.expanded && h.collapse_calls == before_margin + 1);
+  }
+  h.v.w.maximized = false;
   h.expanded = false;
 
   // Fullscreen omits 6 DIP webpage inset -> tight 4 DIP trigger [0, 4), rejecting x=4/5:
@@ -1727,6 +1761,654 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
+def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Replay the Win11 0.3.6 recording against production code extracted from
+    `apply-patches.mjs`: the `RequestCollapse()` hook, the leading-edge reveal,
+    the `Layout()` shell block (with the production helper methods) and the
+    parent layout's flyout width block with its helpers. Upstream code those
+    call into is transcribed from Chromium M159/M160 (identical in both):
+    `UpdateExpandOnHoverState()`, the region-width sum + monotonic clamp, and
+    the animation controller's values (`gfx::Tween` Bezier constants, start-at-
+    old-value scaling, auto-return-to-default), stepped at real frame times.
+      1) Clicking the Zan toggle to collapse arms upstream's collapse-button
+         latch. The pointer resting there must not bounce the sidebar back open
+         when the collapse ends; moving to the leading edge must reveal the
+         flyout, and the flyout must then survive the pointer crossing the
+         hidden button's bounds.
+      2) Docking an open flyout (pin): on every frame of the parent layout's
+         real width sequence (it holds the flyout width, then moves to the
+         docked width) the shell fills the region from x = 0, for docked widths
+         wider and narrower than the flyout, and from a flyout that is still
+         revealing or already sliding away. Collapsing, expanding from 0 DIP
+         and a collapse reversed mid-way still slide."""
+    apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+
+    label = '"vts:v5_request_collapse_reset_hover_timers"'
+    rc_start = apply_src.rindex(
+        "`void VerticalTabStripRegionView::RequestCollapse(bool collapse) {", 0, apply_src.index(label)) + 1
+    request_collapse_head = apply_src[rc_start:apply_src.index("`", rc_start)]
+
+    reveal_tail = "self->AnimateExpandOnHover(/*expand=*/true);\n            }"
+    reveal_end = apply_src.index(reveal_tail) + len(reveal_tail)
+    edge_reveal = apply_src[apply_src.rindex("[](VerticalTabStripRegionView* self) {", 0, reveal_end):reveal_end]
+
+    layout_anchor = "    const v5LayoutBlock = `"
+    layout_start = apply_src.index(layout_anchor) + len(layout_anchor)
+    layout_block = apply_src[layout_start:apply_src.index("\n\n  resize_area_->SetBoundsRect(", layout_start)]
+
+    s1 = apply_src.index("struct ZanFlyoutCurveState")
+    curve_state = apply_src[s1:apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)]
+    s2 = apply_src.index("double InvertZanShortExpandTween")
+    curve_helpers = apply_src[s2:apply_src.index("}`,\n      \"tabbed_layout:zen_flyout_curve_helpers\"", s2) + 1]
+    width_end = apply_src.index("`,\n      \"tabbed_layout:zen_hover_width_factor\"")
+    width_block = apply_src[apply_src.rindex("`      ZanFlyoutCurveState* zan_curve_state = nullptr;", 0, width_end) + 1:width_end]
+
+    prelude = HARNESS[:HARNESS.index("int main() {")].replace("METHODS", extract_helper_methods()).replace(
+        "ZanVtsHelper::", "Harness::")
+    probe = prelude + r"""
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <memory>
+#include <vector>
+
+struct ProbeLogSink {
+  template <class T>
+  ProbeLogSink& operator<<(const T&) { return *this; }
+};
+#define VLOG(level) ProbeLogSink()
+
+namespace base {
+inline int ClampRound(double v) { return static_cast<int>(std::lround(v)); }
+}  // namespace base
+
+namespace gfx {
+struct Size {
+  int w = 0;
+  int h = 0;
+  int width() const { return w; }
+};
+
+// ui/gfx/geometry/cubic_bezier.cc: y at the parameter where x(t) == x.
+inline double SolveCubicBezier(double p1x, double p1y, double p2x, double p2y, double x) {
+  if (x <= 0.0) return 0.0;
+  if (x >= 1.0) return 1.0;
+  auto coord = [](double a, double b, double t) {
+    const double mt = 1.0 - t;
+    return 3.0 * mt * mt * t * a + 3.0 * mt * t * t * b + t * t * t;
+  };
+  double lo = 0.0, hi = 1.0;
+  for (int i = 0; i < 60; ++i) {
+    const double mid = 0.5 * (lo + hi);
+    (coord(p1x, p2x, mid) < x ? lo : hi) = mid;
+  }
+  return coord(p1y, p2y, 0.5 * (lo + hi));
+}
+
+// ui/gfx/animation/tween.cc + ui/gfx/geometry/three_point_cubic_bezier.cc.
+struct Tween {
+  enum Type { ACCEL_80_DECEL_20, EASE_IN_OUT_EMPHASIZED };
+  static double CalculateValue(Type type, double x) {
+    if (type == ACCEL_80_DECEL_20) {
+      return SolveCubicBezier(0.8, 0.0, 0.8, 1.0, x);
+    }
+    constexpr double mx = 0.166666, my = 0.4;
+    if (x < mx) {
+      return SolveCubicBezier(0.05 / mx, 0.0 / my, 0.133333 / mx, 0.06 / my, x / mx) * my;
+    }
+    return SolveCubicBezier((0.208333 - mx) / (1 - mx), (0.82 - my) / (1 - my),
+                            (0.25 - mx) / (1 - mx), (1.0 - my) / (1 - my),
+                            (x - mx) / (1 - mx)) * (1 - my) + my;
+  }
+};
+}  // namespace gfx
+
+// chrome/browser/ui/views/animations/common_animation_values.{h,cc}.
+namespace browser_animations {
+constexpr gfx::Tween::Type kShortExpandTween = gfx::Tween::EASE_IN_OUT_EMPHASIZED;
+constexpr int kShortExpandShowMs = 250;
+constexpr int kShortExpandHideMs = 200;
+}  // namespace browser_animations
+
+struct PlatformMotion {
+  int long_show_ms;
+  int long_hide_ms;
+  gfx::Tween::Type long_tween;
+};
+// kClipAndSingleReflow (Windows, Linux) vs continuous resize (macOS).
+constexpr PlatformMotion kFlyover{300, 250, gfx::Tween::ACCEL_80_DECEL_20};
+constexpr PlatformMotion kContinuous{400, 350, gfx::Tween::EASE_IN_OUT_EMPHASIZED};
+
+namespace tabs {
+inline constexpr int kVerticalTabStripDefaultUncollapsedWidth = 240;
+}  // namespace tabs
+
+struct TabStripAnimations {
+  static constexpr int kVerticalTabStrip = 1;
+  static constexpr int kExpand = 1;
+  static constexpr int kCollapse = 2;
+  static constexpr int kExpandOnHover = 3;
+  static constexpr int kCollapseOnHover = 4;
+  static constexpr int kTabStripWidth = 1;
+  static constexpr int kTabStripHoverWidth = 2;
+};
+
+// BrowserAnimationController for the kVerticalTabStrip group
+// (browser_animation_controller.cc + tab_strip_animations.cc): a motion's
+// scaled progress is its tween of elapsed / duration; kTabStripWidth and
+// kTabStripHoverWidth animate linearly in that progress, start at their old
+// value, and a sequence the motion does not name returns to its default (0).
+struct BrowserAnimationController {
+  PlatformMotion platform = kFlyover;
+  int motion = 0;
+  double width = 0.0;        // kTabStripWidth
+  double hover_width = 0.0;  // kTabStripHoverWidth
+  double width0 = 0.0;
+  double hover0 = 0.0;
+
+  static const BrowserAnimationController* From(int) { return &Get(); }
+  static BrowserAnimationController& Get() {
+    static BrowserAnimationController c;
+    return c;
+  }
+  int GetCurrentMotion(int) const { return motion; }
+  std::optional<double> GetCurrentValue(int, int sequence) const {
+    return sequence == TabStripAnimations::kTabStripWidth ? width : hover_width;
+  }
+
+  int duration_ms() const {
+    switch (motion) {
+      case TabStripAnimations::kExpand: return platform.long_show_ms;
+      case TabStripAnimations::kCollapse: return platform.long_hide_ms;
+      case TabStripAnimations::kExpandOnHover: return browser_animations::kShortExpandShowMs;
+      default: return browser_animations::kShortExpandHideMs;
+    }
+  }
+  void Start(int new_motion) {
+    motion = new_motion;
+    width0 = width;
+    hover0 = hover_width;
+  }
+  // Returns the motion's scaled progress.
+  double Advance(double elapsed_ms) {
+    const double u = std::clamp(elapsed_ms / duration_ms(), 0.0, 1.0);
+    const bool is_long = motion == TabStripAnimations::kExpand ||
+                         motion == TabStripAnimations::kCollapse;
+    const double s = gfx::Tween::CalculateValue(
+        is_long ? platform.long_tween : browser_animations::kShortExpandTween, u);
+    width = motion == TabStripAnimations::kExpand ? 1.0 - (1.0 - width0) * (1.0 - s)
+                                                  : width0 * (1.0 - s);
+    hover_width = motion == TabStripAnimations::kExpandOnHover
+                      ? 1.0 - (1.0 - hover0) * (1.0 - s)
+                      : hover0 * (1.0 - s);
+    return s;
+  }
+  void End() {
+    Advance(duration_ms());
+    motion = 0;
+  }
+};
+
+namespace zan {
+struct ZanShellView {
+  bool visible = false;
+  bool flyout_active = false;
+  gfx::Rect rect{0, 0, 0, 0};
+  int reserved_top_caption_height() const { return 0; }
+  void SetFlyoutLayoutActive(bool a) { flyout_active = a; }
+  void SetFlyoutCornerRadii(int, int) {}
+  void SetVisible(bool v) { visible = v; }
+  void SetBoundsRect(gfx::Rect r) { rect = r; }
+};
+}  // namespace zan
+
+""" + curve_state + r"""
+constexpr int kZanFlyoutCurveStateKey = 7;
+
+namespace {
+""" + curve_helpers + r"""
+}  // namespace
+
+struct HiddenView {
+  void SetVisible(bool) {}
+};
+
+struct StateController {
+  bool collapsed = false;
+  bool ShouldDisplayVerticalTabs() const { return true; }
+  bool IsCollapsed() const { return collapsed; }
+  bool IsExpandOnHoverEnabled() const { return true; }
+};
+
+struct FocusManager {
+  const void* focused = nullptr;
+  const void* GetFocusedView() const { return focused; }
+};
+
+class VerticalTabStripRegionView;
+std::map<VerticalTabStripRegionView*, std::unique_ptr<Harness>>&
+ZanVtsHelpers() {
+  static std::map<VerticalTabStripRegionView*, std::unique_ptr<Harness>> map;
+  return map;
+}
+
+class VerticalTabStripRegionView {
+ public:
+  void RequestCollapse(bool collapse);  // production head + StartDockedMotion()
+  void Layout();                        // production shell block
+
+  // --- Upstream (vertical_tab_strip_region_view.cc, M159 == M160) ---------
+  void UpdateExpandOnHoverState(std::optional<bool> hovered = std::nullopt) {
+    if (!state_controller_->ShouldDisplayVerticalTabs() ||
+        !state_controller_->IsCollapsed()) {
+      ResetExpandOnHoverTimers();
+      is_expanded_on_hover_ = false;
+      return;
+    }
+    if (suppress_expand_on_hover_ && !IsCollapseButtonHovered()) {
+      suppress_expand_on_hover_ = false;
+    }
+    if (force_collapse_lock_count_ > 0) {
+      if (is_expanded_on_hover_) {
+        AnimateExpandOnHover(/*expand=*/false);
+      }
+      return;
+    }
+    if (keep_current_state_lock_count_ > 0) {
+      ResetExpandOnHoverTimers();
+      return;
+    }
+    if (GetWidget() && !GetWidget()->ShouldPaintAsActive()) {
+      if (is_expanded_on_hover_) {
+        AnimateExpandOnHover(/*expand=*/false);
+      } else {
+        ResetExpandOnHoverTimers();
+      }
+      return;
+    }
+    const bool should_expand =
+        !suppress_expand_on_hover_ &&
+        state_controller_->IsExpandOnHoverEnabled() &&
+        (hovered.value_or(IsMouseHovered()) ||
+         (GetFocusManager() && Contains(GetFocusManager()->GetFocusedView())));
+    if (!should_expand) {
+      if (is_expanded_on_hover_ && keep_current_state_lock_count_ == 0) {
+        AnimateExpandOnHover(/*expand=*/false);
+      } else {
+        ResetExpandOnHoverTimers();
+      }
+      return;
+    }
+    if (is_expanded_on_hover_) {
+      return;
+    }
+    // CalculateMouseVelocityForExpandOnHover(): starts the heuristic timer
+    // that expands a resting pointer after 50 ms.
+    ++native_expand_timer_starts;
+  }
+  void OnCollapseStateChanged() { UpdateExpandOnHoverState(); }
+  void OnMouseMoved() { UpdateExpandOnHoverState(true); }
+  void AnimateExpandOnHover(bool expand) {
+    is_expanded_on_hover_ = expand;
+    ++(expand ? reveals : hides);
+    BrowserAnimationController::Get().Start(
+        expand ? TabStripAnimations::kExpandOnHover
+               : TabStripAnimations::kCollapseOnHover);
+  }
+  // Tail of RequestCollapse(): start the docked motion. kExpand reports
+  // "expanded" to the state controller when it starts.
+  void StartDockedMotion(bool collapse) {
+    BrowserAnimationController::Get().Start(
+        collapse ? TabStripAnimations::kCollapse : TabStripAnimations::kExpand);
+    if (!collapse) {
+      state.collapsed = false;
+      OnCollapseStateChanged();
+    }
+  }
+  // OnAnimationProgressed(kEnded): kCollapse reports "collapsed".
+  void EndMotion() {
+    auto& controller = BrowserAnimationController::Get();
+    const bool collapsed_now = controller.motion == TabStripAnimations::kCollapse;
+    controller.End();
+    if (collapsed_now) {
+      state.collapsed = true;
+      OnCollapseStateChanged();
+    }
+  }
+  // CalculatePreferredSize() as patched for the Zan shell (0 DIP collapsed),
+  // then CalculateHorizontalLayout()'s cap by the window's remaining width.
+  int DockedWidth() const {
+    const auto& controller = BrowserAnimationController::Get();
+    const double w = docked_w * controller.width;
+    const int preferred = static_cast<int>(
+        controller.motion == TabStripAnimations::kExpand ? std::floor(w) : std::ceil(w));
+    return std::min(preferred, window_cap);
+  }
+
+  // --- Model plumbing ------------------------------------------------------
+  bool IsCollapseButtonHovered() const { return pointer_on_hidden_collapse_button; }
+  bool IsMouseHovered() const { return pointer_in_region; }
+  void ResetExpandOnHoverTimers() {}
+  bool IsAnimatingSize() const { return BrowserAnimationController::Get().motion != 0; }
+  Browser* browser_view() { return &browser; }
+  Widget* GetWidget() { return &widget; }
+  FocusManager* GetFocusManager() { return &focus_manager; }
+  bool Contains(const void* view) const { return view != nullptr; }
+  zan::ZanShellView* GetViewByID(int id) {
+    return id == zan::kZanShellViewId ? &shell : nullptr;
+  }
+  gfx::Rect bounds() const { return gfx::Rect{0, 0, region_w, 800}; }
+  gfx::Size GetMinimumSize() const { return gfx::Size{0, 0}; }
+  int uncollapsed_width() const { return docked_w; }
+  ZanFlyoutCurveState* GetProperty(int) { return curve.get(); }
+  ZanFlyoutCurveState* SetProperty(int, std::unique_ptr<ZanFlyoutCurveState> v) {
+    curve = std::move(v);
+    return curve.get();
+  }
+
+  struct { bool collapsed = false; } target_collapse_state_;
+  bool suppress_expand_on_hover_ = false;
+  bool is_expanded_on_hover_ = false;
+  int force_collapse_lock_count_ = 0;
+  int keep_current_state_lock_count_ = 0;
+  int resize_area_width_ = 5;
+  StateController state;
+  StateController* state_controller_ = &state;
+  HiddenView hidden;
+  HiddenView* top_button_container_ = &hidden;
+  HiddenView* content_area_view_ = &hidden;
+  HiddenView* resize_area_ = &hidden;
+  Browser browser;
+  Widget widget;
+  FocusManager focus_manager;
+  zan::ZanShellView shell;
+  std::unique_ptr<ZanFlyoutCurveState> curve;
+
+  bool pointer_on_hidden_collapse_button = false;
+  bool pointer_in_region = false;
+  int native_expand_timer_starts = 0;
+  int reveals = 0;
+  int hides = 0;
+  int region_w = 0;
+  int docked_w = 240;
+  int window_cap = 1 << 20;
+};
+
+""" + request_collapse_head + r"""
+  StartDockedMotion(collapse);
+}
+
+void VerticalTabStripRegionView::Layout() {
+""" + layout_block + r"""
+}
+
+// BrowserViewTabbedLayoutImpl::CalculateProposedLayout(), vertical tab strip
+// width: production flyout width block, then upstream's sum and monotonic
+// clamp (browser_view_tabbed_layout_impl.cc, M159 == M160).
+struct ParentLayout {
+  struct Views {
+    VerticalTabStripRegionView* vertical_tab_strip_region_view = nullptr;
+  } v;
+  const Views& views() const { return v; }
+  mutable int last_vertical_tab_strip_width_ = 0;
+
+  int Width() const {
+    const auto& controller = BrowserAnimationController::Get();
+    const struct {
+      int current_motion;
+      double expand_on_hover_width;
+      double tab_strip_width;
+    } vertical_tab_strip_animation{controller.motion, controller.hover_width, controller.width};
+    const struct {
+      int vertical_tab_strip_width;
+    } horizontal_layout{v.vertical_tab_strip_region_view->DockedWidth()};
+""" + width_block + r"""
+
+    int vertical_tab_strip_width =
+        horizontal_layout.vertical_tab_strip_width +
+        vertical_tab_strip_hover_width;
+
+    // The overall width during an expand must change monotonically.
+    if (vertical_tab_strip_animation.current_motion ==
+        TabStripAnimations::kExpand) {
+      const int target_width =
+          views().vertical_tab_strip_region_view->uncollapsed_width();
+      if (last_vertical_tab_strip_width_ > target_width) {
+        vertical_tab_strip_width =
+            std::clamp(vertical_tab_strip_width, target_width,
+                       last_vertical_tab_strip_width_);
+      } else {
+        vertical_tab_strip_width =
+            std::clamp(vertical_tab_strip_width,
+                       last_vertical_tab_strip_width_, target_width);
+      }
+    } else {
+      last_vertical_tab_strip_width_ = vertical_tab_strip_width;
+    }
+    return vertical_tab_strip_width;
+  }
+};
+
+namespace {
+
+const auto kLeadingEdgeReveal = """ + edge_reveal + r""";
+
+struct Scene {
+  explicit Scene(int docked_w, PlatformMotion platform = kFlyover) {
+    BrowserAnimationController::Get() = BrowserAnimationController{};
+    BrowserAnimationController::Get().platform = platform;
+    r.docked_w = docked_w;
+    parent.v.vertical_tab_strip_region_view = &r;
+    ZanVtsHelpers()[&r] = std::make_unique<Harness>();
+  }
+  ~Scene() { ZanVtsHelpers().erase(&r); }
+
+  // One BrowserView layout pass: parent width, then the region's own layout.
+  int LayoutFrame() {
+    r.region_w = parent.Width();
+    r.Layout();
+    return r.region_w;
+  }
+  // Toggle Sidebar as the user reaches it (Zan toggle, shortcut, palette).
+  void ToggleSidebar(bool collapse) { r.RequestCollapse(collapse); }
+  // Runs the current motion at `hz`: the frame at t = 0, every vsync after
+  // it and (unless stopped early) the ended frame. Returns (scaled progress,
+  // region width) per frame; `each_frame` runs right after each layout.
+  std::vector<std::pair<double, int>> Play(
+      double hz,
+      double stop_at_ms = -1.0,
+      const std::function<void()>& each_frame = [] {}) {
+    auto& controller = BrowserAnimationController::Get();
+    std::vector<std::pair<double, int>> frames;
+    const double duration = controller.duration_ms();
+    for (int k = 0;; ++k) {
+      const double t = k * 1000.0 / hz;
+      if (t >= duration || (stop_at_ms >= 0.0 && t > stop_at_ms)) {
+        break;
+      }
+      const double s = controller.Advance(t);
+      frames.emplace_back(s, LayoutFrame());
+      each_frame();
+    }
+    if (stop_at_ms < 0.0) {
+      r.EndMotion();
+      frames.emplace_back(1.0, LayoutFrame());
+      each_frame();
+    }
+    return frames;
+  }
+  void OpenFlyout() {
+    r.state.collapsed = true;
+    kLeadingEdgeReveal(&r);
+    assert(r.is_expanded_on_hover_);
+    Play(60.0);
+  }
+  void ExpectFilled() const {
+    assert(r.shell.visible && !r.shell.flyout_active);
+    assert(r.shell.rect.x() == 0 && r.shell.rect.y() == 0);
+    assert(r.shell.rect.width() == r.region_w - r.resize_area_width_);
+    assert(r.shell.rect.height() == 800);
+  }
+
+  VerticalTabStripRegionView r;
+  ParentLayout parent;
+};
+
+}  // namespace
+
+int main() {
+  // 1) Collapse-button hover latch.
+  {
+    Scene scene(400);
+    auto& r = scene.r;
+    // Without the Zan helper (not in a widget / shell disabled) nothing here
+    // touches upstream's latch.
+    ZanVtsHelpers().erase(&r);
+    r.pointer_on_hidden_collapse_button = true;
+    r.RequestCollapse(true);
+    assert(r.suppress_expand_on_hover_);
+    r.EndMotion();
+    r.pointer_on_hidden_collapse_button = false;
+    r.UpdateExpandOnHoverState();
+    assert(!r.suppress_expand_on_hover_ && r.state.collapsed);
+    r.RequestCollapse(false);
+    r.EndMotion();
+    ZanVtsHelpers()[&r] = std::make_unique<Harness>();
+    scene.LayoutFrame();
+    scene.ExpectFilled();
+
+    // Recording 00:30.96: click the Zan toggle while docked. The hidden
+    // upstream collapse button lies under it, so upstream sees it hovered and
+    // arms its latch; keyboard focus is inside the sidebar (worst case).
+    r.pointer_on_hidden_collapse_button = true;
+    r.focus_manager.focused = &r;
+    scene.ToggleSidebar(/*collapse=*/true);
+    assert(r.suppress_expand_on_hover_);
+    // The pointer rests there while the collapse plays and ends
+    // (SetCollapsed -> OnCollapseStateChanged -> UpdateExpandOnHoverState):
+    // upstream's own expand must stay suppressed, or the sidebar bounces back.
+    scene.Play(60.0);
+    assert(r.state.collapsed && r.region_w == 0 && !r.shell.visible);
+    assert(r.native_expand_timer_starts == 0 && r.reveals == 0 &&
+           !r.is_expanded_on_hover_);
+
+    // 00:31.26 - 00:36.9: the pointer leaves the button and touches the
+    // leading edge seven times. The 0 DIP region gets no mouse event, so
+    // upstream never re-checks its latch; the edge reveal must still open the
+    // flyout, and release the latch.
+    r.pointer_on_hidden_collapse_button = false;
+    kLeadingEdgeReveal(&r);
+    assert(r.reveals == 1 && r.is_expanded_on_hover_ && !r.suppress_expand_on_hover_);
+    scene.Play(60.0);
+    assert(r.region_w == 240 && r.shell.flyout_active);
+    // The flyout is open; the pointer crosses the strip of the hidden button
+    // that the card does not cover (mouse-move on the region). A latch still
+    // armed would collapse the flyout right here.
+    r.pointer_on_hidden_collapse_button = true;
+    r.pointer_in_region = true;
+    r.OnMouseMoved();
+    assert(r.is_expanded_on_hover_ && r.hides == 0);
+
+    // Real upstream locks still veto the reveal.
+    r.is_expanded_on_hover_ = false;
+    r.force_collapse_lock_count_ = 1;
+    kLeadingEdgeReveal(&r);
+    assert(r.reveals == 1 && !r.is_expanded_on_hover_);
+  }
+
+  // 2) Docking an open flyout, at 60 Hz and 240 Hz, flyover (Windows/Linux:
+  //    300 ms ACCEL_80_DECEL_20) and continuous (macOS: 400 ms emphasized).
+  for (const PlatformMotion platform : {kFlyover, kContinuous}) {
+    for (const double hz : {60.0, 240.0}) {
+      for (const int docked_w : {400, 320, 241, 240, 200, 126}) {
+        Scene scene(docked_w, platform);
+        auto& r = scene.r;
+        scene.OpenFlyout();
+        assert(r.region_w == 240 && r.shell.flyout_active);
+        assert(r.shell.rect.x() == 8 && r.shell.rect.y() == 8 &&
+               r.shell.rect.width() == 232 && r.shell.rect.height() == 784);
+
+        // Pin (recording 00:29.99, docked width 400 DIP).
+        scene.ToggleSidebar(/*collapse=*/false);
+        int prev_w = 240;
+        const auto frames = scene.Play(hz, -1.0, [&] {
+          scene.ExpectFilled();
+          assert(r.region_w >= r.DockedWidth());  // never uncovers the page edge
+          assert(docked_w >= 240 ? r.region_w >= prev_w : r.region_w <= prev_w);
+          prev_w = r.region_w;
+        });
+        assert(frames.size() >= 3 && frames.front().second == 240 &&
+               frames.back().second == docked_w);
+        assert(scene.LayoutFrame() == docked_w);  // settled
+        scene.ExpectFilled();
+
+        // Collapsing the docked sidebar still slides it off the leading edge,
+        // with the region equal to the docked width that remains.
+        // (Upstream rounds the docked width up while collapsing and down while
+        // expanding, and its clamp holds a reversed first frame: <= 1 DIP.)
+        const auto expect_slide = [&] {
+          assert(r.region_w - r.DockedWidth() >= 0 &&
+                 r.region_w - r.DockedWidth() <= 1);
+          if (r.region_w > 5) {
+            assert(r.shell.visible && r.shell.rect.width() == docked_w - 5 &&
+                   r.shell.rect.x() + r.shell.rect.width() == r.region_w - 5);
+          }
+        };
+        scene.ToggleSidebar(/*collapse=*/true);
+        scene.Play(hz, 100.0, expect_slide);
+        // Reversed mid-way (no flyout involved): continuous, region == docked.
+        const int at_reversal = r.region_w;
+        scene.ToggleSidebar(/*collapse=*/false);
+        const auto reversed = scene.Play(hz, -1.0, expect_slide);
+        assert(std::abs(reversed.front().second - at_reversal) <= 1);
+        assert(reversed.back().second == docked_w);
+
+        // Collapse fully, then expand from 0 DIP: still the slide-in.
+        scene.ToggleSidebar(/*collapse=*/true);
+        scene.Play(hz);
+        assert(r.region_w == 0 && !r.shell.visible);
+        scene.ToggleSidebar(/*collapse=*/false);
+        scene.Play(hz, 150.0, expect_slide);
+      }
+    }
+  }
+
+  // 2b) Pin while the flyout is still revealing, and (shortcut) while it is
+  //     already sliding away: the shell fills the region on every frame.
+  for (const bool sliding_away : {false, true}) {
+    Scene scene(400);
+    auto& r = scene.r;
+    if (sliding_away) {
+      scene.OpenFlyout();
+      r.AnimateExpandOnHover(/*expand=*/false);
+    } else {
+      r.state.collapsed = true;
+      kLeadingEdgeReveal(&r);
+    }
+    const int on_screen = scene.Play(60.0, 50.0).back().second;
+    assert(on_screen > 20 && on_screen < 240);
+    assert(r.is_expanded_on_hover_ == !sliding_away);
+    scene.ToggleSidebar(/*collapse=*/false);
+    const auto frames = scene.Play(60.0, -1.0, [&] { scene.ExpectFilled(); });
+    assert(frames.back().second == 400);
+  }
+  return 0;
+}
+"""
+    src = td / "toggle_sidebar_probe.cc"
+    exe = td / f"toggle_sidebar_probe{EXE_EXT}"
+    src.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-DTEST_IS_MAC=0", "-I",
+         str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
 def main() -> int:
     methods = extract_helper_methods()
     sanitize = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sys.platform in ("darwin", "linux") else []
@@ -1760,7 +2442,8 @@ def main() -> int:
         run_child_hwnd_serializer_probe(td_path, sanitize)
         run_input_subclass_probe(td_path, sanitize)
         run_zen_curve_continuity_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity)")
+        run_toggle_sidebar_probe(td_path, sanitize)
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar)")
     return 0
 
 

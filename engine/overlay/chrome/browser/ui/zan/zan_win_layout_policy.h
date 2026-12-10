@@ -198,8 +198,13 @@ inline bool IsPointInsideFlyoutCard(int cursor_x,
 
 // Keep-alive hit test for hover-expanded flyout cards:
 // - Always keeps alive inside the laid-out floating card rectangle.
-// - Also covers the 8 DIP leading floating margin between window edge and card
-//   so slamming the pointer to screen edge (x = 0) never collapses the card.
+// - Also covers the 8 DIP floating margin around the card (leading, top and
+//   bottom, from the window edge to the card's trailing edge) so throwing the
+//   pointer at a screen edge or corner (x = 0 or y = 0 when maximized) on the
+//   way to a control in the card never collapses it. The margin above and
+//   below is the card's actual inset from the bottom of the sidebar region
+//   [region_y, region_y + region_h): a card laid out without a vertical inset
+//   (short window) has none, with or without a caption strip above it.
 // - In windowed mode while active, extends Zen's outside-leading-edge buffer
 //   (120 DIP horizontal, 24 DIP vertical) so Win11's invisible DWM resize
 //   border never drops hover.
@@ -209,6 +214,8 @@ inline bool IsPointInFlyoutKeepAliveZone(int cursor_x,
                                          int card_y,
                                          int card_w,
                                          int card_h,
+                                         int region_y,
+                                         int region_h,
                                          int window_x,
                                          int window_w,
                                          bool is_rtl,
@@ -226,12 +233,15 @@ inline bool IsPointInFlyoutKeepAliveZone(int cursor_x,
     return false;
   }
   const int win_right = window_x + window_w;
-  // Leading 8 DIP floating gap between the window edge and the card stays alive
-  // only within the card's vertical span so moving into the top caption bar or
-  // bottom margin inside the window always collapses cleanly.
-  if (cursor_y >= card_y && cursor_y < card_y + card_h) {
-    if (is_rtl ? (cursor_x >= card_x + card_w && cursor_x < win_right)
-               : (cursor_x >= window_x && cursor_x < card_x)) {
+  // The card floats 8 DIP inside the window's leading, top and bottom edges.
+  // That margin, out to the card's trailing edge, is part of the flyout; a
+  // taller strip above it (e.g. the macOS traffic-light row) still collapses.
+  const int v_inset =
+      std::clamp(region_y + region_h - (card_y + card_h), 0,
+                 kZanFlyoutVerticalInsetDip);
+  if (cursor_y >= card_y - v_inset && cursor_y < card_y + card_h + v_inset) {
+    if (is_rtl ? (cursor_x >= card_x && cursor_x < win_right)
+               : (cursor_x >= window_x && cursor_x < card_x + card_w)) {
       return true;
     }
   }
@@ -376,6 +386,7 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
     bool is_member,
     bool is_flying_out,
     bool is_animating_size,
+    bool is_docking_flyout,
     int flyout_top_radius_dip,
     int flyout_bottom_radius_dip) {
   const int safe_top = top_y_dip > 0 ? top_y_dip : 0;
@@ -391,7 +402,11 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
   }
 
   // Stationary docked: exact 1:1 width matching the user's resized width.
-  if (!is_flying_out && !is_animating_size) {
+  // Docking an open flyout (pin) fills the region the same way while Chromium
+  // animates it from the flyout band to the docked width (wider or narrower):
+  // that sidebar is already on screen, and the slide-in below would throw its
+  // leading content off the window edge until the region caught up.
+  if (!is_flying_out && (!is_animating_size || is_docking_flyout)) {
     return SidebarShellLayout{true, 0, safe_top, avail_w, shell_h, 0, 0};
   }
 
