@@ -1063,33 +1063,22 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
   }
 }
 
-/// Fast-path decoder for `{"overlayOnly":true,"overlay":{...}}` delta payloads
-/// sent when opening/closing a warm overlay surface without re-sending all tabs.
-pub fn parse_overlay_only_json(raw : String) -> Option[OverlayState] {
-  if !raw.contains("\"overlayOnly\"") { return None }
-  let j = SnapJson::new(raw)
-  sj_skip_ws(j)
-  if !sj_eat(j, 123) { return None }
-  let mut is_ov_only = false
-  let mut ov = OverlayState::closed()
-  let mut first = true
-  while sj_next_key(j, first) {
-    first = false
-    if sj_key_eq(j, "overlayOnly") { is_ov_only = sj_read_bool(j, false) }
-    else if sj_key_eq(j, "overlay") { ov = sj_parse_overlay(j) }
-    else { sj_skip_value(j, 0) }
-  }
-  sj_skip_ws(j)
-  if j.failed || j.pos != j.len || !is_ov_only { return None }
-  Some(ov)
+/// Decoded top-level message pushed from the C++ host.
+pub enum SnapshotPacket {
+  OverlayDelta(OverlayState)
+  FullSnapshot(SidebarSnapshot)
+  Invalid
 }
 
-/// Parses a Chromium `ZanInvarSidebar::BuildSnapshot()` JSON payload in a single
-/// streaming pass without building intermediate `OrderedMap` / `codec::Json` DOMs.
-pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
+/// Single-pass streaming decoder for both `{"overlayOnly":true,"overlay":{...}}`
+/// delta payloads (including escaped JSON keys like `"overl\u0061yOnly"`) and full
+/// `ZanInvarSidebar::BuildSnapshot()` JSON payloads. Returns `Invalid` on truncated,
+/// malformed, or depth-exceeded input so callers keep the previous valid UI state.
+pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let j = SnapJson::new(raw)
   sj_skip_ws(j)
-  if !sj_eat(j, 123) { return SidebarSnapshot::empty() }
+  if !sj_eat(j, 123) { return SnapshotPacket::Invalid }
+  let mut is_ov_only = false
   let mut window_id = ""
   let mut active_profile_id = ""
   let mut active_space_id = ""
@@ -1123,7 +1112,8 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
   let mut first = true
   while sj_next_key(j, first) {
     first = false
-    if sj_key_eq(j, "tabs") { tabs = sj_parse_tabs(j) }
+    if sj_key_eq(j, "overlayOnly") { is_ov_only = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "tabs") { tabs = sj_parse_tabs(j) }
     else if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeProfileId") { active_profile_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "activeSpaceId") { active_space_id = sj_read_str(j, "") }
@@ -1170,7 +1160,8 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
     else { sj_skip_value(j, 0) }
   }
   sj_skip_ws(j)
-  if j.failed || j.pos != j.len { return SidebarSnapshot::empty() }
+  if j.failed || j.pos != j.len { return SnapshotPacket::Invalid }
+  if is_ov_only { return SnapshotPacket::OverlayDelta(overlay) }
   if is_off_the_record {
     let mut i = 0
     while i < extensions.length() {
@@ -1185,7 +1176,7 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
       i = i + 1
     }
   }
-  SidebarSnapshot::{
+  SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, active_tab_id, active_url, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width,
@@ -1193,6 +1184,24 @@ pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
     extensions, update_status, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
     archived_tabs, tabs,
+  })
+}
+
+/// Fast-path decoder for `{"overlayOnly":true,"overlay":{...}}` delta payloads
+/// sent when opening/closing a warm overlay surface without re-sending all tabs.
+pub fn parse_overlay_only_json(raw : String) -> Option[OverlayState] {
+  match parse_snapshot_packet(raw) {
+    SnapshotPacket::OverlayDelta(ov) => Some(ov)
+    _ => None
+  }
+}
+
+/// Parses a Chromium `ZanInvarSidebar::BuildSnapshot()` JSON payload in a single
+/// streaming pass without building intermediate `OrderedMap` / `codec::Json` DOMs.
+pub fn parse_snapshot_json(raw : String) -> SidebarSnapshot {
+  match parse_snapshot_packet(raw) {
+    SnapshotPacket::FullSnapshot(snap) => snap
+    _ => SidebarSnapshot::empty()
   }
 }
 

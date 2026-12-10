@@ -653,6 +653,52 @@ pub fn shell_palette_scroll_into_view(
   }
 }
 
+///| Max scrollable height for Tab Search results (Open + Recently closed) so short viewports
+///| keep every selected row inside the visible scroll area above the footer.
+pub fn shell_tab_search_rows_max_h(window_h : Double) -> Double {
+  let h = if window_h > 0.0 { window_h } else { SP_160 * 5.0 }
+  let top = shell_palette_top(h)
+  // Glass rim (12) + field row (48) + 2 rules (18) + footer (36) + bottom breathing room (16) = 130pt.
+  let avail = h - top - 130.0
+  if avail > 0.0 { avail } else { 0.0 }
+}
+
+///| Brings the keyboard-selected Tab Search row (open or recently closed) into the scroll viewport.
+pub fn shell_tab_search_scroll_into_view(
+  scroll : view::Scroll,
+  sel : Int,
+  open_n : Int,
+  closed_n : Int,
+  max_h : Double,
+) -> Unit {
+  if sel < 0 || max_h <= 0.0 || open_n + closed_n <= 0 {
+    return
+  }
+  let pitch = SP_40 + SP_2
+  // Section chrome: top pad SP_2 (2) + cmd_caption (~28) + gap SP_2 (2) = 32pt; bottom pad SP_6 (6).
+  let sec_head = 32.0
+  let sec_tail = SP_6
+  let (row_top, row_bot) = if sel < open_n {
+    let top = if sel == 0 { 0.0 } else { sec_head + sel.to_double() * pitch }
+    let bot = sec_head + sel.to_double() * pitch + SP_40 + sec_tail
+    (top, bot)
+  } else {
+    let cidx = sel - open_n
+    let open_h = if open_n > 0 { sec_head + open_n.to_double() * pitch + sec_tail } else { 0.0 }
+    let top = if open_n == 0 && cidx == 0 { 0.0 } else { open_h + sec_head + cidx.to_double() * pitch }
+    let bot = open_h + sec_head + cidx.to_double() * pitch + SP_40 + sec_tail
+    (top, bot)
+  }
+  let cur = signals::untracked(fn() { scroll.drawn_now() })
+  if row_top < cur {
+    scroll.put(row_top)
+  } else if row_bot > cur + max_h {
+    let raw_want = row_bot - max_h
+    let want = if raw_want > row_top { row_top } else { raw_want }
+    scroll.put(if want > 0.0 { want } else { 0.0 })
+  }
+}
+
 ///| Palette width in a column `avail` wide: `SHELL_PALETTE_W`, narrowing with it (24pt from each edge, 8pt when
 ///| very narrow).
 pub fn shell_palette_w(avail : Double) -> Double {
@@ -830,6 +876,7 @@ pub fn build_command_bar_overlay(
   model : ShellModel,
   props : CommandBarProps,
   column? : (() -> Double, () -> Double),
+  open_seq~ : () -> Int = fn() { 0 },
 ) -> Unit {
   let is_open = fn() -> Bool {
     let ex = model.exclusive()
@@ -838,6 +885,7 @@ pub fn build_command_bar_overlay(
   let built : signals::Ref[Bool] = ui::ref_new(false)
   let reopen_cb : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
   let hints_open = signals::signal(false)
+  let cb_open_gen = signals::signal(0)
   root.pick_kept(
     is_open,
     fn(cb_layer : view::View, on : Bool) -> Unit {
@@ -895,14 +943,21 @@ pub fn build_command_bar_overlay(
       let items_len = signals::computed(fn(_prev) -> Int { (props.items)().length() })
       panel.show(fn() { items_len.get() > 0 }, fn(rows_wrap : view::View) -> Unit {
         let list_scroll = view::Scroll::new()
+        let last_cb_gen : signals::Ref[Int] = ui::ref_new(signals::untracked(fn() { cb_open_gen.get() }))
+        let last_cb_seq : signals::Ref[Int] = ui::ref_new(signals::untracked(open_seq))
         let _ = rows_wrap
         .max_height(view::Live::By(fn() { Some(shell_palette_rows_max_h(cb_layer.window_h(), hints_open.get())) }))
         .clips(view::Live::Is(true))
         .rigid()
         rows_wrap.reacts(
-          fn() { ((props.selected)(), cb_layer.window_h(), hints_open.get()) },
-          fn(st : (Int, Double, Bool)) -> Unit {
-            let (sel, wh, hints) = st
+          fn() { ((props.selected)(), cb_layer.window_h(), hints_open.get(), cb_open_gen.get(), open_seq()) },
+          fn(st : (Int, Double, Bool, Int, Int)) -> Unit {
+            let (sel, wh, hints, gen, seq) = st
+            if gen != last_cb_gen.v || seq != last_cb_seq.v {
+              last_cb_gen.v = gen
+              last_cb_seq.v = seq
+              list_scroll.put(0.0)
+            }
             shell_palette_scroll_into_view(list_scroll, sel, shell_palette_rows_max_h(wh, hints), 0.0)
           },
           at_start=true,
@@ -1055,6 +1110,7 @@ pub fn build_command_bar_overlay(
     on_take=fn(_v : view::View, on : Bool) -> Unit {
       if on {
         hints_open.set(false)
+        cb_open_gen.set(signals::untracked(fn() { cb_open_gen.get() }) + 1)
         (reopen_cb.v)()
       }
     },
@@ -1070,6 +1126,7 @@ pub fn build_tab_search_overlay(
   props : TabSearchProps,
   column? : (() -> Double, () -> Double),
   on_step~ : Option[(Int) -> Bool] = None,
+  open_seq~ : () -> Int = fn() { 0 },
 ) -> Unit {
   let is_open = fn() -> Bool {
     let ex = model.exclusive()
@@ -1077,6 +1134,7 @@ pub fn build_tab_search_overlay(
   }
   let built : signals::Ref[Bool] = ui::ref_new(false)
   let reopen_cb : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
+  let ts_open_gen = signals::signal(0)
   root.pick_kept(
     is_open,
     fn(layer : view::View, on : Bool) -> Unit {
@@ -1121,8 +1179,33 @@ pub fn build_tab_search_overlay(
       let open_len = signals::computed(fn(_prev) -> Int { (props.results)().open_items.length() })
       let closed_len = signals::computed(fn(_prev) -> Int { (props.results)().closed_items.length() })
 
+      // Scrollable results area (Open + Recently closed) constrained to short viewports,
+      // keeping keyboard selection visible and resetting scroll cleanly on warm reopen.
+      card.show(fn() { open_len.get() + closed_len.get() > 0 }, fn(results_wrap : view::View) -> Unit {
+        let ts_scroll = view::Scroll::new()
+        let last_ts_gen : signals::Ref[Int] = ui::ref_new(signals::untracked(fn() { ts_open_gen.get() }))
+        let last_ts_seq : signals::Ref[Int] = ui::ref_new(signals::untracked(open_seq))
+        let _ = results_wrap
+        .max_height(view::Live::By(fn() { Some(shell_tab_search_rows_max_h(layer.window_h())) }))
+        .clips(view::Live::Is(true))
+        .rigid()
+        results_wrap.reacts(
+          fn() { ((props.selected)(), open_len.get(), closed_len.get(), layer.window_h(), ts_open_gen.get(), open_seq()) },
+          fn(st : (Int, Int, Int, Double, Int, Int)) -> Unit {
+            let (sel, on_n, cl_n, wh, gen, seq) = st
+            if gen != last_ts_gen.v || seq != last_ts_seq.v {
+              last_ts_gen.v = gen
+              last_ts_seq.v = seq
+              ts_scroll.put(0.0)
+            }
+            shell_tab_search_scroll_into_view(ts_scroll, sel, on_n, cl_n, shell_tab_search_rows_max_h(wh))
+          },
+          at_start=true,
+        )
+        let _ = ui::scroll_box(results_wrap, scroll=ts_scroll, fn(rows : view::View) -> Unit {
+
       // Open tabs
-      card.show(fn() { open_len.get() > 0 }, fn(osec : view::View) -> Unit {
+      rows.show(fn() { open_len.get() > 0 }, fn(osec : view::View) -> Unit {
         let _ = osec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(osec, fn() { "Open tabs" })
         let open_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
@@ -1350,7 +1433,7 @@ pub fn build_tab_search_overlay(
       })
 
       // Recently closed
-      card.show(fn() { closed_len.get() > 0 }, fn(csec : view::View) -> Unit {
+      rows.show(fn() { closed_len.get() > 0 }, fn(csec : view::View) -> Unit {
         let _ = csec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
         cmd_caption(csec, fn() { "Recently closed" })
         let closed_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
@@ -1497,6 +1580,8 @@ pub fn build_tab_search_overlay(
           cslot += 1
         }
       })
+        })
+      })
 
       // Nothing matches
       card.show(fn() { open_len.get() + closed_len.get() == 0 }, fn(empty_box : view::View) -> Unit {
@@ -1524,6 +1609,7 @@ pub fn build_tab_search_overlay(
     keeps=true,
     on_take=fn(_v : view::View, on : Bool) -> Unit {
       if on {
+        ts_open_gen.set(signals::untracked(fn() { ts_open_gen.get() }) + 1)
         (reopen_cb.v)()
       }
     },

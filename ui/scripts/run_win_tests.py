@@ -1,62 +1,61 @@
 #!/usr/bin/env python3
-"""Run independent Windows C++ and Python UI test harnesses in parallel."""
+"""Auto-discover and run independent Windows C++ (*_test.cc) and Python (*_test.py) UI test harnesses in parallel."""
 
 import concurrent.futures
+import glob
 import os
 import subprocess
 import sys
 
-PYTHON_TESTS = [
-    "ui/scripts/store_sidebar_regression_test.py",
-    "ui/scripts/store_io_test.py",
-    "ui/scripts/member_rescue_test.py",
-    "ui/scripts/delete_lifecycle_test.py",
-    "ui/scripts/multiprofile_ux_test.py",
-    "ui/scripts/inset_corner_masks_test.py",
-    "ui/scripts/compact_header_policy_test.py",
-]
+EXTRA_CC_SRCS = {
+    "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
+}
 
 
-def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True)
+def run_cmds(cmds: list[list[str]]) -> tuple[int, str]:
+    chunks: list[str] = []
+    for cmd in cmds:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if proc.stdout:
+            chunks.append(proc.stdout)
+        if proc.returncode != 0:
+            return proc.returncode, "".join(chunks)
+    return 0, "".join(chunks)
 
 
 def main() -> int:
     cxx = os.environ["CXX"]
-    tasks: list[tuple[str, list[str]]] = [
-        (
-            "profile_gate_test",
-            [
-                cxx,
-                "-std=c++20",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Iengine/overlay",
-                "engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc",
-                "ui/scripts/profile_gate_test.cc",
-                "-o",
-                os.path.join("ui", "out", "profile_gate_test.exe"),
-            ],
-        ),
-        *[(script, [sys.executable, script]) for script in PYTHON_TESTS],
-    ]
+    os.makedirs(os.path.join("ui", "out"), exist_ok=True)
+    base_cxx = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
+    cc_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.cc")))
+    py_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.py")))
+
+    tasks: list[tuple[str, list[list[str]]]] = []
+    for src in cc_tests:
+        base = os.path.basename(src)
+        name = base[:-3]
+        exe = os.path.join("ui", "out", f"{name}.exe")
+        srcs = [*EXTRA_CC_SRCS.get(base, []), src]
+        tasks.append((name, [[*base_cxx, *srcs, "-o", exe], [exe]]))
+    for script in py_tests:
+        tasks.append((script.replace("\\", "/"), [[sys.executable, script]]))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [(name, executor.submit(run_cmd, cmd)) for name, cmd in tasks]
+        futures = [(name, executor.submit(run_cmds, cmds)) for name, cmds in tasks]
         results = [(name, fut.result()) for name, fut in futures]
 
     failed = 0
-    for name, proc in results:
-        print(f"=== {name} (rc={proc.returncode}) ===", flush=True)
-        if proc.stdout:
-            print(proc.stdout, end="", flush=True)
-        if proc.stderr:
-            print(proc.stderr, end="", flush=True)
-        if proc.returncode != 0:
+    for name, (rc, output) in results:
+        print(f"=== {name} (rc={rc}) ===", flush=True)
+        if output:
+            print(output, end="", flush=True)
+        if rc != 0:
             failed += 1
 
-    return 1 if failed else 0
+    if failed:
+        return 1
+    print(f"WIN_OFFLINE_TESTS_OK: {len(results)}/{len(results)} passed (auto-discovered)", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
