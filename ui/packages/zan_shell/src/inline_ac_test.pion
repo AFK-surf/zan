@@ -1,0 +1,252 @@
+// Pure unit & component tests for PR #154 (inline URL autocomplete engine + Switch-to-tab pill + FieldEdit plumbing).
+
+import "lg"
+import "proto"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn mk_ac_tab(id : Int, title : String, url : String) -> TabItem {
+  TabItem::{
+    id,
+    title,
+    url,
+    pinned: false,
+    space_id: "sp1",
+    folder_id: "",
+    in_split: false,
+    loading: false,
+    audible: false,
+    muted: false,
+  }
+}
+
+test "inline_ac_match enforces origin-first, strict category whitelist, www preservation, RFC 3986 path CS, scheme isolation, and UTF-16 lengths" {
+  let tabs = [
+    mk_ac_tab(1, "GitHub Repo", "https://github.com/org/repo"),
+    mk_ac_tab(2, "Widget Team", "https://www.widget.example/team"),
+    mk_ac_tab(3, "Settings", "chrome://settings/"),
+  ]
+  let no_m : Array[OmniMatchItem] = []
+
+  // 1. Origin-first WYSIWYG on deep tab/history URL (no deep path hijack).
+  match inline_ac_match("git", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "github.com/" && r.accepted_display == "github.com/" &&
+        r.nav_url == "https://github.com/" && r.prefix_u16 == 3 && r.full_u16 == 11 && !r.stripped_www,
+        "git -> github.com/ origin-first",
+      )
+    None => debug_assert(false, "expected github.com/ match")
+  }
+
+  // 2. Trailing whitespace / multi-word query never inline-completes.
+  debug_assert(inline_ac_match("git ", tabs, no_m) is None, "trailing space must return None")
+  debug_assert(inline_ac_match("", tabs, no_m) is None, "empty query must return None")
+
+  // 3. www. stripping preserves canonical www. host in BOTH nav_url and accepted_display.
+  match inline_ac_match("wid", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "widget.example/" && r.accepted_display == "www.widget.example/" &&
+        r.nav_url == "https://www.widget.example/" && r.stripped_www && r.prefix_u16 == 3 && r.full_u16 == 15,
+        "wid must preserve www.widget.example/ in nav_url and accepted_display",
+      )
+    None => debug_assert(false, "expected www.widget.example match")
+  }
+  match inline_ac_match("www.wid", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "www.widget.example/" && r.accepted_display == "www.widget.example/" &&
+        r.nav_url == "https://www.widget.example/" && !r.stripped_www,
+        "explicit www. prefix keeps display == accepted_display",
+      )
+    None => debug_assert(false, "expected explicit www.widget.example match")
+  }
+
+  // 4. RFC 3986: host is ASCII case-insensitive, path is strictly case-sensitive.
+  debug_assert(inline_ac_match("github.com/org/REP", tabs, no_m) is None, "case-mismatched path must not complete")
+  match inline_ac_match("GITHUB.com/org/re", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "GITHUB.com/org/repo" && r.nav_url == "https://github.com/org/repo",
+        "CI host + CS path match",
+      )
+    None => debug_assert(false, "expected path completion")
+  }
+
+  // 5. Scheme isolation: schemeless "chr" never matches chrome://; explicit "chrome://set" does.
+  debug_assert(inline_ac_match("chr", tabs, no_m) is None, "schemeless chr must not match chrome://settings/")
+  debug_assert(inline_ac_match("chrome:", tabs, no_m) is None, "partial scheme with ':' must not match")
+  match inline_ac_match("chrome://set", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "chrome://settings/" && r.nav_url == "chrome://settings/",
+        "explicit chrome:// scheme matches chrome://settings/",
+      )
+    None => debug_assert(false, "expected chrome://settings/ match")
+  }
+
+  // 6. Strict Chromium wire category whitelist: camelCase searchSuggest/siteSearch/calc/action rejected; history/url/bookmark accepted.
+  let blocked = [
+    OmniMatchItem::{ category: "searchSuggest", title: "good morning", url: "https://www.google.com/search?q=good+morning", subtitle: "", fill_into_edit: "good morning", relevance: 1200 },
+    OmniMatchItem::{ category: "siteSearch", title: "XQuery", url: "https://xquery.example/", subtitle: "", fill_into_edit: "xquery.example/", relevance: 1200 },
+    OmniMatchItem::{ category: "search", title: "goo", url: "https://www.google.com/search?q=goo", subtitle: "", fill_into_edit: "goo", relevance: 1200 },
+    OmniMatchItem::{ category: "calc", title: "2", url: "https://calc.example/", subtitle: "", fill_into_edit: "2", relevance: 1200 },
+    OmniMatchItem::{ category: "action", title: "Settings", url: "https://settings.example/", subtitle: "", fill_into_edit: "", relevance: 1200 },
+  ]
+  debug_assert(inline_ac_match("goo", [], blocked) is None, "searchSuggest must not inline-complete")
+  debug_assert(inline_ac_match("xq", [], blocked) is None, "siteSearch must not inline-complete")
+  let allowed = [
+    OmniMatchItem::{ category: "history", title: "Docs", url: "https://docs.example/guide", subtitle: "", fill_into_edit: "docs.example/guide", relevance: 1100 },
+    OmniMatchItem::{ category: "bookmark", title: "IDN", url: "https://xn--fiq228c.example/", subtitle: "", fill_into_edit: "中文.example/", relevance: 1000 },
+  ]
+  match inline_ac_match("doc", [], allowed) {
+    Some(r) => debug_assert(r.display == "docs.example/" && r.nav_url == "https://docs.example/", "history match completes origin")
+    None => debug_assert(false, "expected history match")
+  }
+  match inline_ac_match("中", [], allowed) {
+    Some(r) =>
+      debug_assert(
+        r.display == "中文.example/" && r.prefix_u16 == 1 && r.full_u16 == 11 && r.nav_url == "https://xn--fiq228c.example/",
+        "UTF-16 prefix/full lengths for CJK IDN host must be 1..11 (not UTF-8 byte offsets)",
+      )
+    None => debug_assert(false, "expected CJK IDN bookmark match")
+  }
+
+  // 7. R1 regressions: canonical www on IDN, ASCII Punycode fallback, userinfo rejection,
+  //    schemeless port & path colon, NTP tab exclusion, and bare single-label what-you-typed skip.
+  let idn_www = [
+    OmniMatchItem::{ category: "history", title: "Books", url: "https://www.xn--bcher-kva.example/guide", subtitle: "", fill_into_edit: "bücher.example/guide", relevance: 1000 },
+  ]
+  match inline_ac_match("bü", [], idn_www) {
+    Some(r) =>
+      debug_assert(
+        r.display == "bücher.example/" && r.accepted_display == "www.bücher.example/" &&
+        r.nav_url == "https://www.xn--bcher-kva.example/" && r.stripped_www,
+        "IDN with canonical www must preserve www. in accepted_display",
+      )
+    None => debug_assert(false, "expected IDN www match")
+  }
+  let idn_plain = [
+    OmniMatchItem::{ category: "bookmark", title: "Books", url: "https://xn--bcher-kva.example/guide", subtitle: "", fill_into_edit: "bücher.example/guide", relevance: 1000 },
+  ]
+  match inline_ac_match("xn--bc", [], idn_plain) {
+    Some(r) =>
+      debug_assert(
+        r.display == "xn--bcher-kva.example/" && r.accepted_display == "xn--bcher-kva.example/" &&
+        r.nav_url == "https://xn--bcher-kva.example/",
+        "ASCII Punycode prefix must still match canonical IDN host",
+      )
+    None => debug_assert(false, "expected Punycode fallback match")
+  }
+  debug_assert(
+    inline_ac_match("rea", [mk_ac_tab(10, "Docs", "https://reader@docs.example/guide")], no_m) is None,
+    "userinfo URL must not autocomplete username as host",
+  )
+  match inline_ac_match("localhost:80", [mk_ac_tab(11, "Local", "http://localhost:8080/docs")], no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "localhost:8080/" && r.accepted_display == "localhost:8080/" && r.nav_url == "http://localhost:8080/",
+        "schemeless port prefix must autocomplete origin with port",
+      )
+    None => debug_assert(false, "expected localhost:8080/ match")
+  }
+  match inline_ac_match("docs.example/times/10:3", [mk_ac_tab(12, "Times", "https://docs.example/times/10:30")], no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "docs.example/times/10:30" && r.nav_url == "https://docs.example/times/10:30",
+        "colon inside path must still autocomplete",
+      )
+    None => debug_assert(false, "expected path-with-colon match")
+  }
+  debug_assert(
+    inline_ac_match("chrome://new", [mk_ac_tab(13, "New Tab", "chrome://newtab/")], no_m) is None,
+    "blank/NTP tabs must be excluded from open-tab fallback",
+  )
+  let bare_typed = [
+    OmniMatchItem::{ category: "url", title: "git", url: "http://git/", subtitle: "", fill_into_edit: "git", relevance: 1200 },
+  ]
+  match inline_ac_match("git", [mk_ac_tab(14, "GitHub", "https://github.com/guide")], bare_typed) {
+    Some(r) =>
+      debug_assert(
+        r.display == "github.com/" && r.nav_url == "https://github.com/",
+        "bare single-label what-you-typed http://git/ must not shadow github.com/",
+      )
+    None => debug_assert(false, "expected github.com/ over bare http://git/")
+  }
+}
+
+test "shell_ui omnibox Switch-to-tab pill and on_field_edit callback pass Light/Dark contrast and deliver FieldEdit" {
+  let store = SidebarStore::new(15401, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let pill_on = signals::signal(true)
+  let edits : Array[(String, String, Int, Int)] = []
+  let field = ui::Field::new()
+  let suggest = proto::OmniSuggestState::{
+    open: true,
+    query: "git",
+    items: [
+      proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::SwitchTab,
+        title: "GitHub",
+        url: "https://github.com/",
+        subtitle: "https://github.com/",
+        badge_label: "Switch to tab",
+        section_title: "Open Tabs",
+        tab_id: "2",
+        visits: 1,
+        score: 100.0,
+      },
+    ],
+    selected: 0,
+    touched: true,
+  }
+  let ex = shell_ui::ExclusiveState::empty().open(shell_ui::ExclusiveKind::OmniboxSuggest, tag="omnibox")
+  let model = zan_store_to_shell_model(store, fn() { true }, fn() { ex }, field, fn() { suggest })
+  let wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      shell_ui::build_omnibox_palette(
+        root,
+        model,
+        fn(_) { () },
+        wrap_ref,
+        panel_ref,
+        fn() { 0.0 },
+        fn() { 960.0 },
+        fn() { () },
+        None,
+        switch_pill=fn() { pill_on.get() },
+        on_field_edit=fn(e : ui::FieldEdit) -> Unit {
+          let (a, b) = e.selection
+          edits.push((e.was, e.now, a, b))
+        },
+      )
+    },
+    w=960.0,
+    h=600.0,
+    theme=lg::ui_theme,
+  )
+  lg::set_dark(Some(false))
+  t.draw()
+  t.run_for(250.0)
+  debug_assert(t.contrast_faults().length() == 0, "Light Switch-to-tab pill contrast_faults == 0")
+  lg::set_dark(Some(true))
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "Dark Switch-to-tab pill contrast_faults == 0")
+  lg::set_dark(Some(false))
+  t.draw()
+  field.focus()
+  field.set("github.com/")
+  field.set_selection(3, 11)
+  t.draw()
+  edits.clear()
+  t.key(ui::key_code_right)
+  t.draw()
+  debug_assert(edits.length() == 1, "Right-Arrow selection collapse must fire on_field_edit even when text is unchanged")
+  let (was_s, now_s, a_s, b_s) = edits[0]
+  debug_assert(was_s == "github.com/" && now_s == "github.com/" && a_s == 11 && b_s == 11, "FieldEdit must carry exact collapsed selection (11,11)")
+  t.dispose()
+}

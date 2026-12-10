@@ -1,0 +1,365 @@
+// Pure-function Zen 1:1 Inline URL Prefix Autocomplete Engine.
+//
+// Invariants enforced structurally:
+// 1. Raw untrimmed input guard: any whitespace (including trailing space like "git ") returns None.
+// 2. Scheme isolation: schemeless input matches ONLY http(s):// (never chrome://, about:, file:, etc.);
+//    explicit scheme input ("https://", "http://", "chrome://") matches ONLY the exact same scheme.
+// 3. WYSIWYG origin-first: host-only input ("git", "www.git") completes strictly to origin ("github.com/",
+//    "www.github.com/") and sets `nav_url` to that exact origin (NEVER a deep path like /org/repo).
+// 4. RFC 3986 case rules: host matches ASCII case-insensitively; path/query/fragment matches strictly
+//    case-sensitively so "github.com/org/REP" never shows ".../REPo" while navigating to ".../repo".
+// 5. UTF-16 selection units via zero-alloc `utf16_code_unit_len` (handles CJK & IDN hosts accurately).
+
+pub struct InlineAcResult {
+  pub display : String
+  pub accepted_display : String
+  pub nav_url : String
+  pub prefix_u16 : Int
+  pub full_u16 : Int
+  pub stripped_www : Bool
+}
+
+fn ac_has_whitespace(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+fn ac_index_of_byte(s : String, target : Int, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  while i < n {
+    if (s.code_unit_at(i).to_int() & 0xFF) == target {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+/// Splits a URL into `(scheme_with_slashes_lower, raw_host, path_with_leading_slash_or_empty)`.
+/// Returns `None` if there is no `://` or host is empty.
+fn ac_split_url(url : String) -> Option[(String, String, String)] {
+  let n = url.length()
+  let mut colon = -1
+  let mut i = 0
+  while i + 2 < n {
+    if (url.code_unit_at(i).to_int() & 0xFF) == 58 &&
+       (url.code_unit_at(i + 1).to_int() & 0xFF) == 47 &&
+       (url.code_unit_at(i + 2).to_int() & 0xFF) == 47 {
+      colon = i
+      break
+    }
+    i += 1
+  }
+  if colon <= 0 {
+    return None
+  }
+  let scheme = ov_ascii_lower(url.slice(0, colon + 3))
+  let after = colon + 3
+  let slash = ac_index_of_byte(url, 47, after) // '/'
+  if slash < 0 {
+    let host = url.slice(after, n)
+    if host == "" { None } else { Some((scheme, host, "")) }
+  } else {
+    let host = url.slice(after, slash)
+    let path = url.slice(slash, n)
+    if host == "" { None } else { Some((scheme, host, path)) }
+  }
+}
+
+fn ac_ascii_starts_with_ci(hay : String, prefix : String) -> Bool {
+  let pn = prefix.length()
+  if hay.length() < pn {
+    return false
+  }
+  let mut i = 0
+  while i < pn {
+    let mut a = hay.code_unit_at(i).to_int() & 0xFF
+    let mut b = prefix.code_unit_at(i).to_int() & 0xFF
+    if a >= 65 && a <= 90 { a += 32 }
+    if b >= 65 && b <= 90 { b += 32 }
+    if a != b {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn ac_ascii_eq_ci(a : String, b : String) -> Bool {
+  a.length() == b.length() && ac_ascii_starts_with_ci(a, b)
+}
+
+fn ac_is_blank_or_ntp(url : String) -> Bool {
+  if url == "" {
+    return true
+  }
+  if url == "about:blank" ||
+     url == "about:blank/" ||
+     url.starts_with("about:blank?") ||
+     url.starts_with("about:blank#") ||
+     url.starts_with("about:blank/?") ||
+     url.starts_with("about:blank/#") {
+    return true
+  }
+  let rest = if url.starts_with("chrome://") {
+    url.slice(9, url.length())
+  } else if url.starts_with("chrome-native://") {
+    url.slice(16, url.length())
+  } else {
+    return false
+  }
+  let mut end = rest.length()
+  let mut i = 0
+  while i < rest.length() {
+    let ch = rest.code_unit_at(i).to_int() & 0xFF
+    if ch == 47 || ch == 63 || ch == 35 {
+      end = i
+      break
+    }
+    i += 1
+  }
+  let host = rest.slice(0, end)
+  host == "newtab" || host == "new-tab-page" || host == "new-tab-page-third-party"
+}
+
+fn ac_schemeless_authority_colon_valid(raw_typed : String, host_end : Int) -> Bool {
+  let colon = ac_index_of_byte(raw_typed, 58, 0)
+  if colon < 0 || colon >= host_end {
+    return true
+  }
+  // Reject partial scheme prefixes like "chrome:" or "about:blank": a colon in a
+  // schemeless authority is valid only when followed strictly by >= 1 ASCII port digits.
+  if colon == 0 || colon + 1 >= host_end {
+    return false
+  }
+  let mut i = colon + 1
+  while i < host_end {
+    let b = raw_typed.code_unit_at(i).to_int() & 0xFF
+    if b < 48 || b > 57 {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn ac_try_host(
+  raw_typed : String,
+  cand_scheme : String,
+  raw_host : String,
+  match_host : String,
+  cand_path : String,
+) -> Option[InlineAcResult] {
+  let typed_scheme_split = ac_split_url(raw_typed)
+  match typed_scheme_split {
+    Some((typed_scheme, typed_host, typed_path)) => {
+      // Explicit scheme: MUST match candidate's exact scheme.
+      if typed_scheme != cand_scheme {
+        return None
+      }
+      if typed_path == "" {
+        // Host-only with explicit scheme (e.g. "https://git") -> complete strictly to origin!
+        if !ac_ascii_starts_with_ci(match_host, typed_host) {
+          return None
+        }
+        let host_tail = match_host.slice(typed_host.length(), match_host.length())
+        let display = raw_typed + host_tail + "/"
+        let nav_url = cand_scheme + raw_host + "/"
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display: display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www: false,
+          })
+        }
+        return None
+      } else {
+        // Explicit scheme + path: host case-insensitive, path strictly case-sensitive (RFC 3986)!
+        if !ac_ascii_eq_ci(match_host, typed_host) {
+          return None
+        }
+        let eff_path = if cand_path == "" { "/" } else { cand_path }
+        if !eff_path.starts_with(typed_path) {
+          return None
+        }
+        let path_tail = eff_path.slice(typed_path.length(), eff_path.length())
+        let display = raw_typed + path_tail
+        let nav_url = cand_scheme + raw_host + eff_path
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display: display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www: false,
+          })
+        }
+        return None
+      }
+    }
+    None => {
+      // Schemeless input: match ONLY http:// or https:// (NEVER chrome://, about:, file:, etc.)!
+      if cand_scheme != "https://" && cand_scheme != "http://" {
+        return None
+      }
+      let slash = ac_index_of_byte(raw_typed, 47, 0)
+      let host_end = if slash >= 0 { slash } else { raw_typed.length() }
+      if !ac_schemeless_authority_colon_valid(raw_typed, host_end) {
+        return None
+      }
+      let typed_has_www = ac_ascii_starts_with_ci(raw_typed, "www.")
+      let stripped_www = !typed_has_www && ac_ascii_starts_with_ci(match_host, "www.")
+      let display_host = if stripped_www {
+        match_host.slice(4, match_host.length())
+      } else {
+        match_host
+      }
+      if slash < 0 {
+        // Host-only schemeless input ("git", "www.git", "localhost:80") -> complete STRICTLY to origin!
+        // Skip bare synthetic single-label what-you-typed hosts (e.g. http://git/ for "git") so real
+        // multi-label domains / open tabs like github.com/ win.
+        if ac_ascii_eq_ci(display_host, raw_typed) &&
+           ac_index_of_byte(raw_typed, 46, 0) < 0 &&
+           ac_index_of_byte(raw_typed, 58, 0) < 0 {
+          return None
+        }
+        if !ac_ascii_starts_with_ci(display_host, raw_typed) {
+          return None
+        }
+        let host_tail = display_host.slice(raw_typed.length(), display_host.length())
+        let display = raw_typed + host_tail + "/"
+        let accepted_display = if stripped_www { "www." + display } else { display }
+        let nav_url = cand_scheme + raw_host + "/"
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www,
+          })
+        }
+        return None
+      } else {
+        // Schemeless host + path ("github.com/org/RE", "docs.example/times/10:3"): host CI, path strictly CS!
+        let typed_host = raw_typed.slice(0, slash)
+        let typed_path = raw_typed.slice(slash, raw_typed.length())
+        if !ac_ascii_eq_ci(display_host, typed_host) {
+          return None
+        }
+        let eff_path = if cand_path == "" { "/" } else { cand_path }
+        if !eff_path.starts_with(typed_path) {
+          return None
+        }
+        let path_tail = eff_path.slice(typed_path.length(), eff_path.length())
+        let display = raw_typed + path_tail
+        let accepted_display = if stripped_www { "www." + display } else { display }
+        let nav_url = cand_scheme + raw_host + eff_path
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www,
+          })
+        }
+        return None
+      }
+    }
+  }
+}
+
+fn ac_try_candidate(
+  raw_typed : String,
+  cand_url : String,
+  cand_fill : String,
+) -> Option[InlineAcResult] {
+  let (cand_scheme, raw_host, cand_path) = match ac_split_url(cand_url) {
+    Some(parts) => parts
+    None => return None
+  }
+  // Never inline-autocomplete URLs carrying authority userinfo (e.g. `https://user@host/`).
+  if ac_index_of_byte(raw_host, 64, 0) >= 0 {
+    return None
+  }
+  // If canonical host is Punycode (`xn--`) and `cand_fill` carries a readable IDN host,
+  // preserve canonical `www.` on the readable host so accepted_display never loses `www.`,
+  // and fall back to matching canonical ASCII `raw_host` when the user types `xn--...`.
+  if ov_ascii_lower(raw_host).contains("xn--") && cand_fill != "" {
+    let mut readable_host = match ac_split_url(cand_fill) {
+      Some((_fs, fh, _fp)) => fh
+      None => {
+        let sl = ac_index_of_byte(cand_fill, 47, 0)
+        if sl > 0 { cand_fill.slice(0, sl) } else { cand_fill }
+      }
+    }
+    if ac_index_of_byte(readable_host, 64, 0) < 0 && readable_host != "" {
+      if ac_ascii_starts_with_ci(raw_host, "www.") && !ac_ascii_starts_with_ci(readable_host, "www.") {
+        readable_host = "www." + readable_host
+      }
+      match ac_try_host(raw_typed, cand_scheme, raw_host, readable_host, cand_path) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+    }
+  }
+  ac_try_host(raw_typed, cand_scheme, raw_host, raw_host, cand_path)
+}
+
+/// Computes the best WYSIWYG inline URL prefix completion for raw untrimmed `raw_typed`.
+pub fn inline_ac_match(
+  raw_typed : String,
+  tabs : Array[TabItem],
+  matches : Array[OmniMatchItem],
+) -> Option[InlineAcResult] {
+  if raw_typed == "" || ac_has_whitespace(raw_typed) {
+    return None
+  }
+  // 1. Prefer Chromium AutocompleteController URL/history/bookmark matches (ranked by Chromium).
+  // Strictly whitelist URL-bearing wire categories so camelCase searchSuggest/siteSearch/calc/action
+  // never hijack URL inline completion.
+  for m in matches {
+    if m.category != "url" && m.category != "history" && m.category != "bookmark" {
+      continue
+    }
+    match ac_try_candidate(raw_typed, m.url, m.fill_into_edit) {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+  }
+  // 2. Fall back to live open tabs (excluding blank/NTP tabs).
+  for t in tabs {
+    if ac_is_blank_or_ntp(t.url) {
+      continue
+    }
+    match ac_try_candidate(raw_typed, t.url, "") {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+  }
+  None
+}

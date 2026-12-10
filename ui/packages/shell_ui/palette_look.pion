@@ -65,9 +65,12 @@ pub fn shell_palette_field_row(
   on_info : () -> Unit,
   submitted~ : (String) -> Unit = fn(_s) { () },
   edited? : (String) -> Unit,
+  edit? : (ui::FieldEdit) -> Unit,
   setup~ : (view::View) -> Unit = fn(_v) { () },
   leading_host~ : () -> String = fn() { "" },
   scope_by~ : () -> String = fn() { "" },
+  switch_pill~ : () -> Bool = fn() { false },
+  pill_bg~ : () -> Int64 = fn() { 0x3B82F6FFL },
 ) -> Unit {
   let _ = parent.box(fn(in_row : view::View) -> Unit {
     let _ = in_row
@@ -92,6 +95,23 @@ pub fn shell_palette_field_row(
         let _ = shell_icon(g, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface().ink_secondary })
       })
     })
+    // Zen's "Switch to tab:" Accent pill (shown in the input bar when arrowing onto an open tab).
+    in_row.show(switch_pill, at_once=true, fn(pill_wrap : view::View) -> Unit {
+      let _ = pill_wrap
+      .rigid()
+      .height(view::Live::Is(Some(24.0)))
+      .padding(view::Live::Is((SP_8, SP_0, SP_8, SP_0)))
+      .radius(view::Live::Is(SP_6))
+      .center()
+      .ground(view::Live::By(pill_bg))
+      let _ = <ui::Text
+        in={pill_wrap}
+        size={12.0}
+        weight={600}
+        color_by=>{0xFFFFFFFFL}
+        text_by=>{"Switch to tab:"}
+      />
+    })
     let _ = in_row.box(fn(fw : view::View) -> Unit {
       let _ = fw
       .grow(view::Live::Is(1.0))
@@ -112,6 +132,7 @@ pub fn shell_palette_field_row(
         colors_by=fn() { (lg::surface().ink, shell_palette_ink_quiet(), lg::surface().accent) },
         submitted=submitted,
         edited?=edited,
+        edit?=edit,
       )
     })
     let _ = headless::button(
