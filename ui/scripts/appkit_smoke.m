@@ -33,6 +33,8 @@ static int g_set_tab_pinned_count = 0;
 static int g_reload_count = 0;
 static int g_open_overlay_count = 0;
 static char g_last_open_overlay[256] = {0};
+static int g_omnibox_query_count = 0;
+static int g_omnibox_stop_count = 0;
 static double g_last_drag_x = -1, g_last_drag_y = -1, g_last_drag_w = -1, g_last_drag_h = -1;
 static int g_drag_seen_a = 0, g_drag_seen_b = 0;
 
@@ -90,6 +92,12 @@ static void on_invoke(void *ctx, uint64_t req, const char *m, uint32_t n,
     size_t copy = l < sizeof(g_last_open_overlay) - 1 ? l : sizeof(g_last_open_overlay) - 1;
     memcpy(g_last_open_overlay, p, copy);
     g_last_open_overlay[copy] = '\0';
+  }
+  if (n == 12 && memcmp(m, "omniboxQuery", 12) == 0) {
+    g_omnibox_query_count++;
+  }
+  if (n == 11 && memcmp(m, "omniboxStop", 11) == 0) {
+    g_omnibox_stop_count++;
   }
 }
 
@@ -1098,6 +1106,64 @@ int main(int argc, const char **argv) {
       [boxOvD removeFromSuperview];
       detach(sidOvD);
       [winOvD close];
+    }
+
+    // Gate 15: Arc Blank Page ("ntp") native AppKit IME discard across Profile & blank-tab switches.
+    {
+      NSWindow *winNtp = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 960, 680)
+                                                     styleMask:NSWindowStyleMaskTitled
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+      winNtp.releasedWhenClosed = NO;
+      int sidNtp = attach("ntp", 3, 0, &vt, "winNtp");
+      NSView *boxNtp = (__bridge NSView *)nv(sidNtp);
+      if (sidNtp <= 0 || !boxNtp) {
+        fprintf(stderr, "FAIL: Gate 15 — ntp attach failed\n");
+        return 57;
+      }
+      boxNtp.frame = winNtp.contentView.bounds;
+      boxNtp.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      [winNtp.contentView addSubview:boxNtp];
+      [winNtp makeKeyAndOrderFront:nil];
+      const char *ntpSnapB =
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":100,"
+          "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
+      push(sidNtp, ntpSnapB, (uint32_t)strlen(ntpSnapB));
+      pump(0.20);
+      NSView<NSTextInputClient> *vNtp = (id)boxNtp.subviews.lastObject;
+      [winNtp makeFirstResponder:vNtp];
+      pump(0.15);
+      [vNtp insertText:@"before" replacementRange:NSMakeRange(NSNotFound, 0)];
+      pump(0.15);
+      [vNtp setMarkedText:@"中" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+      pump(0.15);
+      if (![vNtp hasMarkedText]) {
+        fprintf(stderr, "FAIL: Gate 15 — precondition setMarkedText did not enter marked state\n");
+        return 58;
+      }
+      int stopsBefore = g_omnibox_stop_count;
+      const char *ntpSnapC =
+          "{\"windowId\":\"N\",\"activeProfileId\":\"C\",\"activeTabId\":100,"
+          "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
+      push(sidNtp, ntpSnapC, (uint32_t)strlen(ntpSnapC));
+      pump(0.24);
+      if ([vNtp hasMarkedText] || g_omnibox_stop_count <= stopsBefore) {
+        fprintf(stderr, "FAIL: Gate 15 — Profile switch left hasMarkedText=%d or missed omniboxStop (delta=%d)\n",
+                [vNtp hasMarkedText], g_omnibox_stop_count - stopsBefore);
+        return 59;
+      }
+      int queriesBeforeUnmark = g_omnibox_query_count;
+      [vNtp unmarkText];
+      pump(0.15);
+      NSString *mirrorAfter = (NSString *)[vNtp valueForKey:@"mirror"];
+      if (g_omnibox_query_count != queriesBeforeUnmark || (mirrorAfter && mirrorAfter.length > 0)) {
+        fprintf(stderr, "FAIL: Gate 15 — unmarkText leaked IME preedit into Profile C (qDelta=%d mirror=%s)\n",
+                g_omnibox_query_count - queriesBeforeUnmark, mirrorAfter ? mirrorAfter.UTF8String : "");
+        return 60;
+      }
+      [boxNtp removeFromSuperview];
+      detach(sidNtp);
+      [winNtp close];
     }
 
     [boxA removeFromSuperview];

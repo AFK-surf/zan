@@ -101,6 +101,10 @@ fn ensure_embed_started() -> Unit {
         fn(root : view::View) -> Unit {
           build_overlay_view(root, store)
         }
+      } else if kind == "ntp" {
+        fn(root : view::View) -> Unit {
+          build_ntp_view(root, store)
+        }
       } else {
         fn(root : view::View) -> Unit {
           build_sidebar_view(root, store)

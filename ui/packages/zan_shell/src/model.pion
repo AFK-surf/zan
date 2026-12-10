@@ -144,6 +144,7 @@ pub struct SidebarSnapshot {
   pub is_off_the_record : Bool
   pub favicon_scope : String
   pub dark_mode : Bool
+  pub has_dark_mode : Bool
   pub active_tab_id : Int
   pub active_url : String
   pub can_go_back : Bool
@@ -177,6 +178,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     is_off_the_record: false,
     favicon_scope: "",
     dark_mode: false,
+    has_dark_mode: false,
     active_tab_id: -1,
     active_url: "",
     can_go_back: false,
@@ -1085,6 +1087,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut is_off_the_record = false
   let mut favicon_scope = ""
   let mut dark_mode = false
+  let mut has_dark_mode = false
   let mut active_tab_id = -1
   let mut active_url = ""
   let mut can_go_back = false
@@ -1119,7 +1122,10 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "activeSpaceId") { active_space_id = sj_read_str(j, "") }
     else if sj_key_eq(j, "isOffTheRecord") { is_off_the_record = sj_read_bool(j, false) }
     else if sj_key_eq(j, "faviconScope") { favicon_scope = sj_read_str(j, "") }
-    else if sj_key_eq(j, "darkMode") { dark_mode = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "darkMode") {
+      dark_mode = sj_read_bool(j, false)
+      has_dark_mode = true
+    }
     else if sj_key_eq(j, "activeTabId") { active_tab_id = sj_read_int(j, -1) }
     else if sj_key_eq(j, "activeUrl") { active_url = sj_read_str(j, "") }
     else if sj_key_eq(j, "canGoBack") { can_go_back = sj_read_bool(j, false) }
@@ -1178,7 +1184,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
-    dark_mode, active_tab_id, active_url, can_go_back, can_go_forward,
+    dark_mode, has_dark_mode, active_tab_id, active_url, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width,
     top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, profiles, spaces, favorites, folders,
@@ -1361,6 +1367,7 @@ pub struct SidebarStore {
   pub snapshot : signals::Signal[SidebarSnapshot]
   pub snapshot_rev : signals::Signal[Int]
   pub dark_mode : signals::Signal[Bool]
+  pub has_host_dark_mode : signals::Signal[Bool]
   pub theme_override : signals::Signal[String]
   pub active_tab_id : signals::Signal[Int]
   pub active_url : signals::Signal[String]
@@ -1404,6 +1411,7 @@ pub struct SidebarStore {
   pub omnibox_matches : signals::Signal[Array[OmniMatchItem]]
   pub omnibox_req_seq : signals::Ref[Int]
   pub omnibox_active : signals::Ref[Bool]
+  pub ntp_surface_active : signals::Ref[Bool]
   pub update_status : signals::Signal[UpdateStatusState]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
@@ -1457,12 +1465,15 @@ pub fn SidebarStore::new(
 ) -> SidebarStore {
   let dark_mode = signals::signal(false)
   dark_mode.set_broadcast(true)
+  let has_host_dark_mode = signals::signal(false)
+  has_host_dark_mode.set_broadcast(true)
   zan_theme_override.set_broadcast(true)
   SidebarStore::{
     surface_id,
     snapshot: signals::signal(SidebarSnapshot::empty()),
     snapshot_rev: signals::signal(0),
     dark_mode,
+    has_host_dark_mode,
     theme_override: zan_theme_override,
     active_tab_id: signals::signal(-1),
     active_url: signals::signal(""),
@@ -1506,6 +1517,7 @@ pub fn SidebarStore::new(
     omnibox_matches: signals::signal([]),
     omnibox_req_seq: signals::ref_new(0),
     omnibox_active: signals::ref_new(false),
+    ntp_surface_active: signals::ref_new(false),
     update_status: signals::signal(UpdateStatusState::empty()),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
@@ -2429,6 +2441,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.snapshot.set(snap)
   self.snapshot_rev.set(self.snapshot_rev.untracked() + 1)
   self.dark_mode.set(snap.dark_mode)
+  if snap.has_dark_mode {
+    self.has_host_dark_mode.set(true)
+  }
   self.active_tab_id.set(snap.active_tab_id)
   self.active_url.set(snap.active_url)
   let mut next_active_fav_id = ""
@@ -2551,9 +2566,15 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   // results and profile switches / closes / overlay re-opens always clear stale
   // matches. Reject stale/out-of-order seq snapshots before touching store so
   // an older response with identical query text can NEVER overwrite newer rows.
-  let reopened_or_switched = !was_open || snap.overlay.seq != prev_overlay_seq ||
-      profile_switched_while_open
-  if !snap.overlay.open {
+  let ntp_context_reset = self.ntp_surface_active.v &&
+      ((prev_profile != "" && prev_profile != snap.active_profile_id) ||
+       (had_snapshot && prev.active_tab_id != snap.active_tab_id))
+  let reopened_or_switched = if snap.overlay.open {
+    !was_open || snap.overlay.seq != prev_overlay_seq || profile_switched_while_open
+  } else {
+    ntp_context_reset
+  }
+  if !snap.overlay.open && !self.ntp_surface_active.v {
     self.omnibox_active.v = false
     if self.omnibox_result_seq.untracked() != 0 {
       self.omnibox_result_seq.set(0)

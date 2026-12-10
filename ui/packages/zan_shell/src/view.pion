@@ -413,7 +413,18 @@ pub fn zan_store_to_shell_model(
     }
     out
   }
-  let dark_c = signals::computed(fn(_prev) -> Bool { lg::is_dark() })
+  let dark_c = signals::computed(fn(_prev) -> Bool {
+    let ov = store.theme_override.get()
+    if ov == "dark" {
+      true
+    } else if ov == "light" {
+      false
+    } else if store.has_host_dark_mode.get() {
+      store.dark_mode.get()
+    } else {
+      lg::is_dark()
+    }
+  })
   dark_c.set_broadcast(true)
   shell_ui::ShellModel::{
     url: active_url_fn,
