@@ -1410,6 +1410,63 @@ int main(int argc, const char **argv) {
       [winAc close];
     }
 
+    // Gate 18: Cmd+T's first key. The host hands the overlay its snapshot while the overlay's window is
+    // still hidden, then shows it (`ZanOverlayWidget::Show` pushes, then Show/Activate/Focus). Once shown,
+    // with the run loop turning and no key, click or resize to wake the surface, the address field must
+    // already have the keyboard, and "ch" typed then must arrive whole: never "h" (the first key eaten as
+    // an app shortcut because the frame owed since the push was never drawn).
+    {
+      int sidFk = attach("overlay", 7, 1, &vt, "winFirstKey");
+      NSWindow *winFk = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 80, 960, 640)
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+      winFk.releasedWhenClosed = NO;
+      NSView *boxFk = (__bridge NSView *)nv(sidFk);
+      if (sidFk <= 0 || !boxFk) {
+        fprintf(stderr, "FAIL: Gate 18 — overlay attach failed\n");
+        return 69;
+      }
+      boxFk.frame = winFk.contentView.bounds;
+      [winFk.contentView addSubview:boxFk];
+      const char *fkSnap =
+          "{\"windowId\":\"fk\",\"activeProfileId\":\"Default\",\"activeTabId\":11,"
+          "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},"
+          "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}";
+      push(sidFk, fkSnap, (uint32_t)strlen(fkSnap));
+      NSView<NSTextInputClient> *vFk = (id)boxFk.subviews.lastObject;
+      [winFk makeKeyAndOrderFront:nil];
+      [winFk makeFirstResponder:vFk];
+      pump(0.3);
+      BOOL fieldHasKeys = [[(id)vFk valueForKey:@"imeActive"] boolValue];
+      unsigned short fkCodes[2] = {8, 4};
+      NSString *fkChars[2] = {@"c", @"h"};
+      for (int k = 0; k < 2; k++) {
+        for (int up = 0; up < 2; up++) {
+          [winFk sendEvent:[NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown
+                                            location:NSZeroPoint
+                                       modifierFlags:0
+                                           timestamp:NSProcessInfo.processInfo.systemUptime
+                                        windowNumber:winFk.windowNumber
+                                             context:nil
+                                          characters:fkChars[k]
+                         charactersIgnoringModifiers:fkChars[k]
+                                           isARepeat:NO
+                                             keyCode:fkCodes[k]]];
+        }
+      }
+      pump(0.25);
+      NSString *typedFk = [(id)vFk valueForKey:@"mirror"];
+      if (!fieldHasKeys || ![typedFk isEqualToString:@"ch"]) {
+        fprintf(stderr, "FAIL: Gate 18 — first key after push-then-show (fieldHasKeys=%d typed=%s, want 1 ch)\n",
+                fieldHasKeys, typedFk.UTF8String);
+        return 70;
+      }
+      [boxFk removeFromSuperview];
+      detach(sidFk);
+      [winFk close];
+    }
+
     [boxA removeFromSuperview];
     [boxB removeFromSuperview];
     detach(sidA);
