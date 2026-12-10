@@ -168,7 +168,8 @@ jobs:
             node --check scripts/release/package-win.mjs
             node --check scripts/release/package-win-sfx.mjs
             node --check scripts/release/publish-r2-release.mjs
-            node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs
+            node --check scripts/release/mirror-legacy-feed.mjs
+            node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs scripts/release/mirror-legacy-feed.test.mjs
             sh .github/scripts/test-ensure-win-unzip.sh
             sh .github/scripts/test-ci-prune-caches.sh
           ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
