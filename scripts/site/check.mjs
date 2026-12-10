@@ -69,6 +69,16 @@ if (errors.length === 0) {
     }
   }
 
+  // The changelog page is written by hand: it must list the releases of CHANGELOG.md, in the same order.
+  const released = [...fs.readFileSync(path.join(siteRoot, "..", "CHANGELOG.md"), "utf8").matchAll(/^## \[(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\]/gm)].map((m) => m[1]);
+  const onPage = [...read("changelog/index.html").replace(/<!--[\s\S]*?-->/g, "").matchAll(/<article\b[^>]*>/g)]
+    .filter((m) => /\bclass="[^"]*\bcl-entry\b/.test(m[0]))
+    .map((m) => (/\bid="v([^"]+)"/.exec(m[0]) || [])[1]);
+  if (released.length === 0) errors.push("CHANGELOG.md has no released version");
+  if (released.join(" ") !== onPage.join(" ")) {
+    errors.push(`changelog/index.html lists [${onPage.join(", ")}], CHANGELOG.md has [${released.join(", ")}]`);
+  }
+
   const css = read("style.css");
   if (!/prefers-color-scheme:\s*dark/.test(css)) errors.push("style.css has no dark scheme");
 }

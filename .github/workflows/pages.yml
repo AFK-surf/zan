@@ -4,11 +4,13 @@ on:
   push:
     branches: [main]
     paths:
+      - "CHANGELOG.md"
       - "site/**"
       - "scripts/site/**"
       - ".github/workflows/pages.yml"
   pull_request:
     paths:
+      - "CHANGELOG.md"
       - "site/**"
       - "scripts/site/**"
       - ".github/workflows/pages.yml"
