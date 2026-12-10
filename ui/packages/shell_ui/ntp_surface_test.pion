@@ -395,3 +395,235 @@ test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AEB) ev
   check_row_focus(false)
   lg::set_dark(None)
 }
+
+test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation, and dragged tab ghost ignore opposite global lg::is_dark" {
+  // 1. Dark Settings panel keeps pane ground #0B0C0E and outer float rim shadow #0000008C when global lg::is_dark() flips false!
+  lg::set_dark(Some(true))
+  let tab_sig = signals::signal(SETTINGS_TAB_GENERAL)
+  let ff = ui::Field::new()
+  let ts = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_settings_panel(
+        root,
+        SettingsPanelProps::{
+          open: fn() { true },
+          dark: fn() { true },
+          active_tab: tab_sig,
+          filter_field: Some(ff),
+          on_close: fn() { () },
+        },
+      )
+    },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  ts.draw()
+  ts.run_for(400.0)
+  ts.draw()
+  let mut pane_rect = (0.0, 0.0, 0.0, 0.0)
+  for dr in ts.drawn_rects() {
+    let (x, y, w, h, c) = dr
+    if w > 240.0 && h > 220.0 && c == 0x0B0C0EFFL {
+      pane_rect = (x, y, w, h)
+    }
+  }
+  debug_assert(pane_rect.2 > 0.0, "initial dark Settings pane #0B0C0E present")
+  let mut shadow_rect = (0.0, 0.0, 0.0, 0.0)
+  for sh in ts.drawn_shadows() {
+    if sh.2 > 400.0 && sh.3 > 220.0 && sh.6 == 0x0000008CL {
+      shadow_rect = (sh.0, sh.1, sh.2, sh.3)
+    }
+  }
+  debug_assert(shadow_rect.2 > 0.0, "initial dark Settings shadow 0x0000008C present")
+  lg::set_dark(Some(false))
+  ts.draw()
+  let mut saw_dark_pane = false
+  let mut saw_light_pane = false
+  for dr in ts.drawn_rects() {
+    let (x, y, w, h, c) = dr
+    if (x, y, w, h) == pane_rect {
+      if c == 0x0B0C0EFFL { saw_dark_pane = true }
+      if c == 0xF2F2F7FFL { saw_light_pane = true }
+    }
+  }
+  let mut shadow_after = -1L
+  for sh in ts.drawn_shadows() {
+    if (sh.0, sh.1, sh.2, sh.3) == shadow_rect {
+      shadow_after = sh.6
+    }
+  }
+  debug_assert(saw_dark_pane && !saw_light_pane, "Settings pane must stay #0B0C0E under global Light")
+  debug_assert(shadow_after == 0x0000008CL, "Settings dialog rim shadow must stay 0x0000008C under global Light, got \{shadow_after}")
+  debug_assert(ts.contrast_faults().length() == 0, "Dark Settings under global Light must have 0 contrast faults")
+  ts.dispose()
+
+  // 2. Mounting a Light build_embedded_sidebar MUST NOT clobber process-global lg::is_dark()==true!
+  lg::set_dark(Some(true))
+  let f_sb = ui::Field::new()
+  let s_sb = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  let m_light = ShellModel::{ ..ntp_test_model(f_sb, s_sb), dark: fn() { false } }
+  let t_light = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_embedded_sidebar(root, m_light, fn(_i) { () }) },
+    w=240.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t_light.draw()
+  debug_assert(lg::is_dark(), "mounting a Light embedded sidebar must NOT mutate process-global lg::is_dark()")
+  t_light.dispose()
+
+  // 3. Dark sidebar dragged tab ghost keeps dark card ground + >=4.5:1 title contrast when global lg::is_dark() flips false!
+  lg::set_dark(Some(true))
+  let tab1 = ShellTabItem::{ id: "1", title: "First Tab", url: "https://one.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: true, playing_audio: false, muted: false, loading: false, unloaded: false }
+  let tab2 = ShellTabItem::{ id: "2", title: "Second Tab", url: "https://two.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: false, playing_audio: false, muted: false, loading: false, unloaded: false }
+  let f_dr = ui::Field::new()
+  let s_dr = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+  let base_dr = ntp_test_model(f_dr, s_dr)
+  let m_dark = ShellModel::{
+    ..base_dr,
+    omnibox_editing: fn() { false },
+    dark: fn() { true },
+    tabs: fn() { [tab1, tab2] },
+    today_tab_ids: fn() { ["1", "2"] },
+    tab_by_id: fn(id : String) -> Option[ShellTabItem] { if id == "1" { Some(tab1) } else if id == "2" { Some(tab2) } else { None } },
+    active_tab_id: fn() { "1" },
+  }
+  let t_dr = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_embedded_sidebar(root, m_dark, fn(_i) { () }) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+  )
+  t_dr.draw()
+  t_dr.run_for(250.0)
+  let (tx, ty, tw, th) = t_dr.get(view::Role::Button, label="Second Tab").rect
+  let dcx = tx + tw * 0.4
+  let dcy = ty + th * 0.5
+  t_dr.move_to(dcx, dcy)
+  t_dr.press_at(dcx, dcy)
+  t_dr.hold_move(dcx, dcy + 40.0)
+  t_dr.draw()
+  debug_assert(shell_tab_drag_active(), "drag ghost must be active")
+  let ghost_expected = lg::over(lg::surface_for(true).card, shell_wash_strong(true))
+  let ghost_wrong = lg::over(lg::surface_for(false).card, shell_wash_strong(true))
+  let mut ghost_rect = (0.0, 0.0, 0.0, 0.0)
+  for r in t_dr.drawn_rects() {
+    let (rx, ry, rw, rh, rc) = r
+    if rw > 120.0 && rh >= 30.0 && rh <= 44.0 && rc == ghost_expected {
+      ghost_rect = (rx, ry, rw, rh)
+    }
+  }
+  debug_assert(ghost_rect.2 > 0.0, "dark drag ghost rect present")
+  lg::set_dark(Some(false))
+  t_dr.draw()
+  let mut ghost_kept_dark = false
+  let mut ghost_flipped_light = false
+  for r in t_dr.drawn_rects() {
+    let (rx, ry, rw, rh, rc) = r
+    if (rx, ry, rw, rh) == ghost_rect {
+      if rc == ghost_expected { ghost_kept_dark = true }
+      if rc == ghost_wrong { ghost_flipped_light = true }
+    }
+  }
+  debug_assert(ghost_kept_dark && !ghost_flipped_light, "dark drag ghost must stay dark card ground under global Light")
+  let dr_faults = t_dr.contrast_faults()
+  debug_assert(dr_faults.length() == 0, "Dark sidebar dragged tab ghost under global Light must have 0 contrast faults: " + dr_faults.join(" | "))
+  let _ = shell_tab_drag_cancel()
+  t_dr.dispose()
+  lg::set_dark(None)
+
+  // 4. Sibling dark/light subtrees calling shell_palette_panel & shell_palette_rule WITHOUT dark_by inherit lg::provide_dark_by.
+  lg::set_dark(Some(false))
+  let flip = signals::signal(false)
+  let t_sib = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.row(view::Live::Is(true))
+    for i in [0, 1] {
+      let side = i
+      let _ = root.box(fn(branch : view::View) -> Unit {
+        lg::provide_dark_by(branch, fn() { Some(if side == 0 { !flip.get() } else { flip.get() }) })
+        let _ = shell_palette_panel(branch, fn() { 176.0 }, fn(card : view::View) -> Unit {
+          let _ = card.height(view::Live::Is(Some(80.0)))
+          shell_palette_rule(card)
+        })
+      })
+    }
+  }, w=500.0, h=240.0, theme=lg::ui_theme)
+  let sample_sib = fn() -> (Int64, Int64, Int64, Int64) {
+    t_sib.draw()
+    let mut lp = 0L
+    let mut rp = 0L
+    let mut lr = 0L
+    let mut rr = 0L
+    for r in t_sib.drawn_rects() {
+      if r.4 == 0x1A1A1AEBL || r.4 == 0xFFFFFFF2L {
+        if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
+      }
+      if r.2 > 100.0 && r.3 == 1.0 {
+        if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
+      }
+    }
+    (lp, rp, lr, rr)
+  }
+  let sib_before = sample_sib()
+  flip.set(true)
+  let sib_flipped = sample_sib()
+  lg::set_dark(Some(true))
+  let sib_after = sample_sib()
+  t_sib.dispose()
+  lg::set_dark(None)
+  debug_assert(
+    sib_before == (0x1A1A1AEBL, 0xFFFFFFF2L, 0xFFFFFF14L, 0x00000012L) &&
+      sib_flipped == (0xFFFFFFF2L, 0x1A1A1AEBL, 0x00000012L, 0xFFFFFF14L) &&
+      sib_after == sib_flipped,
+    "sibling palette panels/rules with omitted dark_by must follow lg::provide_dark_by and ignore global lg::set_dark",
+  )
+
+  // 5. Explicit dark_by on shell_palette_panel propagates to default children (shell_palette_rule) even when parent has opposite/no provider.
+  lg::set_dark(Some(false))
+  let flip2 = signals::signal(false)
+  let t_exp = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.row(view::Live::Is(true))
+    for i in [0, 1] {
+      let side = i
+      let _ = root.box(fn(branch : view::View) -> Unit {
+        if side == 0 {
+          lg::provide_dark(branch, Some(false))
+        }
+        let _ = shell_palette_panel(branch, fn() { 176.0 }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, fn(card : view::View) -> Unit {
+          let _ = card.height(view::Live::Is(Some(80.0)))
+          shell_palette_rule(card)
+        })
+      })
+    }
+  }, w=500.0, h=240.0, theme=lg::ui_theme)
+  let sample_exp = fn() -> (Int64, Int64, Int64, Int64) {
+    t_exp.draw()
+    let mut lp = 0L
+    let mut rp = 0L
+    let mut lr = 0L
+    let mut rr = 0L
+    for r in t_exp.drawn_rects() {
+      if r.4 == 0x1A1A1AEBL || r.4 == 0xFFFFFFF2L {
+        if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
+      }
+      if r.2 > 100.0 && r.3 == 1.0 {
+        if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
+      }
+    }
+    (lp, rp, lr, rr)
+  }
+  let exp_before = sample_exp()
+  flip2.set(true)
+  let exp_flipped = sample_exp()
+  lg::set_dark(Some(true))
+  let exp_after = sample_exp()
+  t_exp.dispose()
+  lg::set_dark(None)
+  debug_assert(
+    exp_before == (0x1A1A1AEBL, 0xFFFFFFF2L, 0xFFFFFF14L, 0x00000012L) &&
+      exp_flipped == (0xFFFFFFF2L, 0x1A1A1AEBL, 0x00000012L, 0xFFFFFF14L) &&
+      exp_after == exp_flipped,
+    "explicit dark_by on shell_palette_panel must provide dark theme to default child controls",
+  )
+}

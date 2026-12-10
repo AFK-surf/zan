@@ -79,25 +79,25 @@ fn sp_zan_shortcut_groups() -> Array[SpShortcutGroup] {
   sp_zan_shortcut_groups_for(proto::keys_are_macos(ui::platform()))
 }
 
-fn sp_tile_gray() -> Int64 {
-  if lg::is_dark() { 0x636366FFL } else { 0xA1A1A6FFL }
+fn sp_tile_gray(dark : Bool) -> Int64 {
+  if dark { 0x636366FFL } else { 0xA1A1A6FFL }
 }
 
-fn sp_tile_blue() -> Int64 {
-  if lg::is_dark() { 0x0A84FFFFL } else { 0x0088FFFFL }
+fn sp_tile_blue(dark : Bool) -> Int64 {
+  if dark { 0x0A84FFFFL } else { 0x0088FFFFL }
 }
 
-fn sp_tile_obsidian() -> Int64 {
-  if lg::is_dark() { 0x2C2C2EFFL } else { 0x1C1C1EFFL }
+fn sp_tile_obsidian(dark : Bool) -> Int64 {
+  if dark { 0x2C2C2EFFL } else { 0x1C1C1EFFL }
 }
 
-fn sp_group_color(group : Int) -> Int64 {
+fn sp_group_color(group : Int, dark : Bool) -> Int64 {
   if group == 1 {
-    sp_tile_blue()
+    sp_tile_blue(dark)
   } else if group == 2 {
-    sp_tile_obsidian()
+    sp_tile_obsidian(dark)
   } else {
-    sp_tile_gray()
+    sp_tile_gray(dark)
   }
 }
 
@@ -113,9 +113,9 @@ fn sp_filled_tile(
     .height(view::Live::Is(Some(size)))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(size / 2.0))
-    .ground(view::Live::By(fn() { sp_group_color(group) }))
+    .ground(view::Live::By(fn() { sp_group_color(group, lg::is_dark_in(tile)) }))
     .edge(view::Live::By(fn() {
-      if group == 2 && lg::is_dark() {
+      if group == 2 && lg::is_dark_in(tile) {
         (lg::hairline_w, 0xFFFFFF22L)
       } else {
         (0.0, 0x00000000L)
@@ -207,9 +207,9 @@ fn sp_tab_has_match(tab : Int, q : String, general_has_match : Option[(String) -
   }
 }
 
-fn sp_pane_ground() -> Int64 {
-  let s = lg::surface()
-  if lg::is_dark() { s.canvas } else { s.grouped_bg }
+fn sp_pane_ground_for(dark : Bool) -> Int64 {
+  let s = lg::surface_for(dark)
+  if dark { s.canvas } else { s.grouped_bg }
 }
 
 fn sp_row_layout(row : view::View) -> Unit {
@@ -230,17 +230,21 @@ fn sp_toggle(
   shell_desktop_toggle(parent, on, turn, label)
 }
 
-fn sp_row_label(row : view::View, text_by : () -> String, color_by~ : () -> Int64 = fn() { lg::surface().ink }) -> Unit {
+fn sp_row_label(row : view::View, text_by : () -> String, color_by? : () -> Int64) -> Unit {
   let _ = row.box(fn(tw : view::View) -> Unit {
     let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
-    <ui::Text in={tw} size={TX_BODY} lines={1} color_by=>{color_by()} text_by=>{text_by()} />
+    let ink = match color_by {
+      Some(f) => f
+      None => fn() { lg::surface_in(tw).ink }
+    }
+    <ui::Text in={tw} size={TX_BODY} lines={1} color_by=>{ink()} text_by=>{text_by()} />
   })
 }
 
 fn sp_row_value(row : view::View, text_by : () -> String) -> Unit {
   let _ = row.box(fn(vw : view::View) -> Unit {
     let _ = vw.shrink(view::Live::Is(0.0))
-    <ui::Text in={vw} size={TX_BODY} lines={1} color_by=>{lg::surface().ink_secondary} text_by=>{text_by()} />
+    <ui::Text in={vw} size={TX_BODY} lines={1} color_by=>{lg::surface_in(vw).ink_secondary} text_by=>{text_by()} />
   })
 }
 
@@ -279,7 +283,7 @@ fn sp_press_row(
     fn(b : view::View, btn : headless::Button) -> Unit {
       let wash_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
       sp_row_layout(b)
-      let _ = b.ground(view::Live::By(fn() { lg::alpha(lg::surface().row_hover, wash_t()) }))
+      let _ = b.ground(view::Live::By(fn() { lg::alpha(lg::surface_in(b).row_hover, wash_t()) }))
       body(b)
     },
   )
@@ -303,7 +307,7 @@ fn sp_group_dyn(
     if caption != "" {
       let _ = sec.box(fn(cap : view::View) -> Unit {
         let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
-        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface().ink_secondary} text={caption} />
+        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_in(cap).ink_secondary} text={caption} />
       })
     }
     let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=fn() { caption }))
@@ -311,9 +315,9 @@ fn sp_group_dyn(
     sec.show(fn() { footnote_by() != "" }, at_once=true, fn(fn_box : view::View) -> Unit {
       let _ = fn_box.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
       if single_line {
-        let _ = <ui::Text in={fn_box} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface().ink_secondary} text_by=>{footnote_by()} />.allow_ellipsis(view::Live::Is(true))
+        let _ = <ui::Text in={fn_box} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(fn_box).ink_secondary} text_by=>{footnote_by()} />.allow_ellipsis(view::Live::Is(true))
       } else {
-        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface().ink_secondary} text_by=>{footnote_by()} />
+        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface_in(fn_box).ink_secondary} text_by=>{footnote_by()} />
       }
     })
   })
@@ -331,7 +335,7 @@ fn sp_group(
     if caption != "" {
       let _ = sec.box(fn(cap : view::View) -> Unit {
         let _ = cap.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
-        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface().ink_secondary} text={caption} />
+        <ui::Text in={cap} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_in(cap).ink_secondary} text={caption} />
       })
     }
     let card = shell_card_rim(lg::surface_card_node(sec, rows, radius=SP_12, pad=SP_0, label=fn() { caption }))
@@ -339,7 +343,7 @@ fn sp_group(
     if footnote != "" {
       let _ = sec.box(fn(fn_box : view::View) -> Unit {
         let _ = fn_box.padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0))).rigid()
-        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface().ink_secondary} text={footnote} />
+        <ui::Text in={fn_box} size={TX_FOOTNOTE} wrap color_by=>{lg::surface_in(fn_box).ink_secondary} text={footnote} />
       })
     }
   })
@@ -394,7 +398,7 @@ fn sp_keycaps(parent : view::View, keys : String) -> Unit {
     while ci < combos.length() {
       let combo = combos[ci]
       if ci > 0 {
-        <ui::Text in={kc_row} size={TX_FOOTNOTE} color_by=>{lg::surface().ink_tertiary} text="/" />
+        <ui::Text in={kc_row} size={TX_FOOTNOTE} color_by=>{lg::surface_in(kc_row).ink_tertiary} text="/" />
       }
       ci += 1
       let _ = kc_row.box(fn(cb : view::View) -> Unit {
@@ -408,9 +412,9 @@ fn sp_keycaps(parent : view::View, keys : String) -> Unit {
             .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
             .radius(view::Live::Is(SP_6))
             .center()
-            .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-            .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator_strong) }))
-            <ui::Text in={k} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface().ink_secondary} text={cap} />
+            .ground(view::Live::By(fn() { lg::surface_in(k).card_secondary }))
+            .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(k).separator_strong) }))
+            <ui::Text in={k} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_in(k).ink_secondary} text={cap} />
           })
         }
       })
@@ -489,12 +493,12 @@ fn sp_build_about(parent : view::View, q : () -> String, extra_about~ : Option[(
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .padding(view::Live::Is((SP_0, SP_16, SP_0, SP_8)))
     .gap(view::Live::Is(SP_4))
-    <ui::Text in={hero} size={TX_TITLE3} weight={500} color_by=>{lg::surface().ink} text="Zan Browser" />
+    <ui::Text in={hero} size={TX_TITLE3} weight={500} color_by=>{lg::surface_in(hero).ink} text="Zan Browser" />
     <ui::Text
       in={hero}
       size={TX_FOOTNOTE}
       wrap
-      color_by=>{lg::surface().ink_secondary}
+      color_by=>{lg::surface_in(hero).ink_secondary}
       text="Chromium M159 with a native GPU Pion & Invar shell."
     />
   })
@@ -548,7 +552,7 @@ fn sp_nav_item(
       .gap(view::Live::Is(SP_10))
       .radius(view::Live::Is(SP_16 + SP_2))
       .ground(view::Live::By(fn() {
-        let s = lg::surface()
+        let s = lg::surface_in(b)
         let t = sel_t()
         lg::over(lg::alpha(s.row_hover, hov_t() * (1.0 - t)), lg::alpha(s.row_selected, t))
       }))
@@ -556,7 +560,7 @@ fn sp_nav_item(
       let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24)
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
-        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{lg::surface().ink} text={cat.name} />
+        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(tw).ink} text={cat.name} />
       })
     },
   )
@@ -594,12 +598,12 @@ fn sp_strip_item(
         .center()
         .cut()
         .ground(view::Live::By(fn() {
-          let s = lg::surface()
+          let s = lg::surface_in(b)
           let t = sel_t()
           if t > 0.01 { lg::alpha(s.row_selected, t) } else { lg::alpha(s.row_hover, hov_t()) }
         }))
         .alpha(view::Live::By(fn() { if dimmed() { 0.45 } else { 1.0 } }))
-        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{lg::surface().ink} text={cat.name} />.allow_ellipsis(
+        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{lg::surface_in(b).ink} text={cat.name} />.allow_ellipsis(
           view::Live::Is(true),
         )
       },
@@ -610,8 +614,9 @@ fn sp_strip_item(
 fn sp_filter_bar(parent : view::View, ff : ui::Field) -> Unit {
   let _ = parent.box(fn(host : view::View) -> Unit {
     let _ = host.height(view::Live::Is(Some(SP_32))).rigid().radius(view::Live::Is(SP_16)).ground(view::Live::By(fn() {
-      let s = lg::surface()
-      if lg::is_dark() { s.canvas } else { s.card }
+      let d = lg::is_dark_in(host)
+      let s = lg::surface_for(d)
+      if d { s.canvas } else { s.card }
     }))
     let _ = lg::liquid_search_bar_node(
       host,
@@ -674,7 +679,7 @@ pub fn shell_settings_press_row(
     }
     sp_row_label(b, fn() { label })
     sp_row_value(b, value)
-    let _ = shell_icon(b, ICON_CHEVRON_RIGHT, size=IC_SM, color_by=fn() { lg::surface().ink_tertiary })
+    let _ = shell_icon(b, ICON_CHEVRON_RIGHT, size=IC_SM, color_by=fn() { lg::surface_in(b).ink_tertiary })
   })
 }
 
@@ -808,6 +813,7 @@ pub fn build_settings_panel(
       }
     })
     let _ = dlg_wrap.box(fn(scrim : view::View) -> Unit {
+      lg::provide_dark_by(dlg_wrap, fn() { Some((props.dark)()) })
       let _ = scrim
       .over(view::Live::Is(true))
       .ground(view::Live::By(fn() {
@@ -873,11 +879,8 @@ pub fn build_settings_panel(
               .fill()
               .clips(view::Live::Is(true))
               .radius(view::Live::Is(pane_r))
-              .ground(view::Live::By(fn() {
-                let _ = (props.dark)()
-                sp_pane_ground()
-              }))
-              .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+              .ground(view::Live::By(fn() { sp_pane_ground_for((props.dark)()) }))
+              .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(pane).separator) }))
 
               let _ = pane.box(fn(hdr : view::View) -> Unit {
                 let _ = hdr
@@ -894,7 +897,7 @@ pub fn build_settings_panel(
                 None => ()
               }
 
-              let _ = ui::scroll_box(pane, fn(sc : view::View) -> Unit {
+              let _ = shell_scroll_box(pane, dark_by=props.dark, fn(sc : view::View) -> Unit {
                 let _ = sc.padding(view::Live::Is((SP_20, SP_4, SP_20, SP_24))).gap(view::Live::Is(SP_24))
                 let tab_view = fn(idx : Int, build : (view::View) -> Unit) -> Unit {
                   sc.show(fn() { props.active_tab.get() == idx }, at_once=true, fn(v : view::View) -> Unit {
@@ -921,12 +924,12 @@ pub fn build_settings_panel(
                   at_once=true,
                   fn(emp : view::View) -> Unit {
                     let _ = emp.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_0, SP_48, SP_0, SP_0)))
-                    <ui::Text in={emp} size={TX_BODY} weight={500} color_by=>{lg::surface().ink} text="No matching settings in this section" />
+                    <ui::Text in={emp} size={TX_BODY} weight={500} color_by=>{lg::surface_in(emp).ink} text="No matching settings in this section" />
                     <ui::Text
                       in={emp}
                       size={TX_FOOTNOTE}
                       wrap
-                      color_by=>{lg::surface().ink_secondary}
+                      color_by=>{lg::surface_in(emp).ink_secondary}
                       text_by=>{
                         let qq = filter_query().trim()
                         let cur = props.active_tab.get()

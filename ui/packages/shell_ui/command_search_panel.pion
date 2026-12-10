@@ -137,12 +137,12 @@ pub fn command_bar_icon_name(item : proto::CommandBarItem) -> String {
 }
 
 ///| Tile ground for a Command Bar item: the neutral tile, or a Space's own accent on its row.
-fn command_bar_tile_color(item : proto::CommandBarItem) -> Int64 {
+fn command_bar_tile_color(item : proto::CommandBarItem, dark : Bool) -> Int64 {
   // Monochrome (DESIGN.md section 3): a command is told by its glyph and title. The one color kept is a Space's
   // own accent on a Space row (the color the person chose for it).
   match item.kind {
     proto::CommandKind::SwitchSpace if item.accent != 0L => item.accent
-    _ => mono_tile_ground()
+    _ => mono_tile_ground_for(dark)
   }
 }
 
@@ -268,13 +268,18 @@ fn cmd_glyph_tile_by(parent : view::View, icon_by : () -> String, color_by : () 
     .center()
     // Ink on the neutral tile, white on a Space's color.
     let _ = shell_icon_by(tile, icon_by, size=shell_tile_glyph(SP_24), color_by=fn() {
-      if color_by() == mono_tile_ground() { lg::surface().ink } else { 0xFFFFFFFFL }
+      let dark = lg::is_dark_in(tile)
+      if color_by() == mono_tile_ground_for(dark) { lg::surface_for(dark).ink } else { 0xFFFFFFFFL }
     })
   })
 }
 
 ///| One keycap pill (`⌘`, `Shift`, `K`).
-fn cmd_keycap(parent : view::View, text_by : () -> String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
+fn cmd_keycap(parent : view::View, text_by : () -> String, dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(kc : view::View) -> Unit {
     let _ = kc
     .height(view::Live::Is(Some(SP_20)))
@@ -283,14 +288,18 @@ fn cmd_keycap(parent : view::View, text_by : () -> String, dark_by~ : () -> Bool
     .center()
     .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
     .radius(view::Live::Is(SP_4))
-    .ground(view::Live::By(fn() { lg::surface_for(dark_by()).card_secondary }))
-    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_for(dark_by()).separator) }))
-    let _ = <ui::Text in={kc} size={TX_CAPTION} weight={500} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{text_by()} />
+    .ground(view::Live::By(fn() { lg::surface_for(eff_dark()).card_secondary }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_for(eff_dark()).separator) }))
+    let _ = <ui::Text in={kc} size={TX_CAPTION} weight={500} color_by=>{lg::surface_for(eff_dark()).ink_secondary} text_by=>{text_by()} />
   })
 }
 
 ///| A keycap holding a vector glyph (arrow keys).
-fn cmd_icon_keycap(parent : view::View, icon_name : String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
+fn cmd_icon_keycap(parent : view::View, icon_name : String, dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(kc : view::View) -> Unit {
     let _ = kc
     .width(view::Live::Is(Some(SP_20)))
@@ -298,9 +307,9 @@ fn cmd_icon_keycap(parent : view::View, icon_name : String, dark_by~ : () -> Boo
     .rigid()
     .center()
     .radius(view::Live::Is(SP_4))
-    .ground(view::Live::By(fn() { lg::surface_for(dark_by()).card_secondary }))
-    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_for(dark_by()).separator) }))
-    let _ = shell_icon(kc, icon_name, size=IC_SM, color_by=fn() { lg::surface_for(dark_by()).ink_secondary })
+    .ground(view::Live::By(fn() { lg::surface_for(eff_dark()).card_secondary }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_for(eff_dark()).separator) }))
+    let _ = shell_icon(kc, icon_name, size=IC_SM, color_by=fn() { lg::surface_for(eff_dark()).ink_secondary })
   })
 }
 
@@ -325,42 +334,54 @@ fn cmd_shortcut_keycaps(parent : view::View, shortcut_by : () -> String) -> Unit
 }
 
 ///| Hairline between the field, the results and the footer (inset like the address palette's).
-fn cmd_rule(parent : view::View, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
+fn cmd_rule(parent : view::View, dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(rule : view::View) -> Unit {
     let _ = rule
     .height(view::Live::Is(Some(lg::hairline_w)))
     .rigid()
     .margin(view::Live::Is((SP_6, SP_4, SP_6, SP_4)))
-    .ground(view::Live::By(fn() { lg::surface_for(dark_by()).separator }))
+    .ground(view::Live::By(fn() { lg::surface_for(eff_dark()).separator }))
   })
 }
 
 ///| Quiet sentence-case caption above a group of rows, aligned with the row tiles.
-fn cmd_caption(parent : view::View, text_by : () -> String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
+fn cmd_caption(parent : view::View, text_by : () -> String, dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(cap : view::View) -> Unit {
     let _ = cap.padding(view::Live::Is((SP_8, SP_8, SP_8, SP_4))).rigid()
-    let _ = <ui::Text in={cap} size={TX_CAPTION} weight={500} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{text_by()} />
+    let _ = <ui::Text in={cap} size={TX_CAPTION} weight={500} color_by=>{lg::surface_for(eff_dark()).ink_secondary} text_by=>{text_by()} />
   })
 }
 
 ///| One footer hint: keycaps then what they do. Keys `"up"` / `"down"` draw arrow glyphs.
-fn cmd_hint(parent : view::View, keys : Array[String], desc : String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
+fn cmd_hint(parent : view::View, keys : Array[String], desc : String, dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(hi : view::View) -> Unit {
     let _ = hi.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid().gap(view::Live::Is(SP_6))
     let _ = hi.box(fn(kr : view::View) -> Unit {
       let _ = kr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid().gap(view::Live::Is(SP_2))
       for key in keys {
         if key == "up" {
-          cmd_icon_keycap(kr, ICON_CHEVRON_UP, dark_by=dark_by)
+          cmd_icon_keycap(kr, ICON_CHEVRON_UP, dark_by=eff_dark)
         } else if key == "down" {
-          cmd_icon_keycap(kr, ICON_CHEVRON_DOWN, dark_by=dark_by)
+          cmd_icon_keycap(kr, ICON_CHEVRON_DOWN, dark_by=eff_dark)
         } else {
           let label = key
-          cmd_keycap(kr, fn() { label }, dark_by=dark_by)
+          cmd_keycap(kr, fn() { label }, dark_by=eff_dark)
         }
       }
     })
-    let _ = <ui::Text in={hi} size={TX_CAPTION} color_by=>{lg::surface_for(dark_by()).ink_secondary} text={desc} />
+    let _ = <ui::Text in={hi} size={TX_CAPTION} color_by=>{lg::surface_for(eff_dark()).ink_secondary} text={desc} />
   })
 }
 
@@ -371,8 +392,12 @@ fn cmd_footer(
   lead : Array[(Array[String], String)],
   trail : (Array[String], String),
   lead_when~ : () -> Bool = fn() { true },
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(ftr : view::View) -> Unit {
     let _ = ftr
     .row(view::Live::Is(true))
@@ -385,11 +410,11 @@ fn cmd_footer(
       let hint = h
       ftr.show(lead_when, fn(hs : view::View) -> Unit {
         let _ = hs.rigid()
-        cmd_hint(hs, hint.0, hint.1, dark_by=dark_by)
+        cmd_hint(hs, hint.0, hint.1, dark_by=eff_dark)
       })
     }
     let _ = ftr.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
-    cmd_hint(ftr, trail.0, trail.1, dark_by=dark_by)
+    cmd_hint(ftr, trail.0, trail.1, dark_by=eff_dark)
   })
 }
 
@@ -406,8 +431,12 @@ fn cmd_field_row(
   edited? : (String) -> Unit,
   on_clear? : () -> Unit,
   label~ : String = "",
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(in_row : view::View) -> Unit {
     let _ = in_row
     .row(view::Live::Is(true))
@@ -425,7 +454,7 @@ fn cmd_field_row(
         })
       }
       None => {
-        let _ = shell_icon(in_row, icon_name, size=IC_MD, color_by=fn() { lg::surface_for(dark_by()).ink_secondary })
+        let _ = shell_icon(in_row, icon_name, size=IC_MD, color_by=fn() { lg::surface_for(eff_dark()).ink_secondary })
       }
     }
     let _ = in_row.box(fn(fw : view::View) -> Unit {
@@ -445,7 +474,7 @@ fn cmd_field_row(
         max_lines=1,
         enter_sends=true,
         colors_by=fn() {
-          let s = lg::surface_for(dark_by())
+          let s = lg::surface_for(eff_dark())
           (s.ink, s.ink_tertiary, s.accent)
         },
         submitted=submitted,
@@ -478,8 +507,12 @@ fn cmd_title_line(
   title_by : () -> String,
   subtitle_by : () -> String,
   has_subtitle_by? : () -> Bool,
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let sub_present = match has_subtitle_by {
     Some(f) => f
     None => fn() { subtitle_by() != "" }
@@ -496,7 +529,7 @@ fn cmd_title_line(
     .cut()
     let _ = tw.box(fn(t1 : view::View) -> Unit {
       let _ = t1.min_width(view::Live::Is(Some(SP_64))).shrink(view::Live::Is(1.0)).cut()
-      let _ = <ui::Text in={t1} size={TX_BODY} weight={500} color_by=>{lg::surface_for(dark_by()).ink} text_by=>{title_by()} />.allow_ellipsis(
+      let _ = <ui::Text in={t1} size={TX_BODY} weight={500} color_by=>{lg::surface_for(eff_dark()).ink} text_by=>{title_by()} />.allow_ellipsis(
         view::Live::Is(true),
       )
     })
@@ -506,7 +539,7 @@ fn cmd_title_line(
       .max_width(view::Live::Is(Some(SP_160)))
       .shrink(view::Live::Is(0.15))
       .cut()
-      let _ = <ui::Text in={t2} size={TX_FOOTNOTE} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
+      let _ = <ui::Text in={t2} size={TX_FOOTNOTE} color_by=>{lg::surface_for(eff_dark()).ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
         view::Live::Is(true),
       )
     })
@@ -527,8 +560,12 @@ fn cmd_space_label(
   name_by : () -> String,
   accent_by : () -> Int64,
   when~ : () -> Bool = fn() { true },
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   parent.show(when, fn(slot : view::View) -> Unit {
     let _ = slot.rigid()
     let _ = slot.box(fn(col : view::View) -> Unit {
@@ -555,7 +592,7 @@ fn cmd_space_label(
         .basis(view::Live::Is(Some(SP_0)))
         .min_width(view::Live::Is(Some(SP_0)))
         .cut()
-        let _ = <ui::Text in={nm} size={TX_FOOTNOTE} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{name_by()} />.allow_ellipsis(
+        let _ = <ui::Text in={nm} size={TX_FOOTNOTE} color_by=>{lg::surface_for(eff_dark()).ink_secondary} text_by=>{name_by()} />.allow_ellipsis(
           view::Live::Is(true),
         )
       })
@@ -600,7 +637,11 @@ fn cmd_state_icon_label(item : Option[proto::TabSearchItem]) -> (String, String)
   }
 }
 
-fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String), dark_by~ : () -> Bool = lg::is_dark) -> Unit {
+fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String), dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center().lays_out_alone()
     col.show(fn() { state_by().0 != "" }, fn(st : view::View) -> Unit {
@@ -610,7 +651,7 @@ fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String), dar
       .rigid()
       .center()
       .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=state_by().1)) }))
-      let _ = shell_icon_by(st, fn() { state_by().0 }, size=IC_SM, color_by=fn() { lg::surface_for(dark_by()).ink_secondary })
+      let _ = shell_icon_by(st, fn() { state_by().0 }, size=IC_SM, color_by=fn() { lg::surface_for(eff_dark()).ink_secondary })
     })
   })
 }
@@ -740,21 +781,28 @@ pub fn shell_palette_panel(
   width_by : () -> Double,
   body : (view::View) -> Unit,
   outer? : (view::View) -> Unit,
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> view::View {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   shell_float_rim(parent.box(fn(card : view::View) -> Unit {
+    if dark_by is Some(_) {
+      lg::provide_dark_by(card, fn() { Some(eff_dark()) })
+    }
     let _ = card
     .width(view::Live::By(fn() { Some(width_by()) }))
     .radius(view::Live::Is(SP_12))
     .clips(view::Live::Is(true))
     .gap(view::Live::Is(SP_0))
-    .ground(view::Live::By(fn() { if dark_by() { 0x1A1A1AEBL } else { 0xFFFFFFF2L } }))
+    .ground(view::Live::By(fn() { if eff_dark() { 0x1A1A1AEBL } else { 0xFFFFFFF2L } }))
     match outer {
       Some(f) => f(card)
       None => ()
     }
     body(card)
-  }), dark_by=dark_by)
+  }), dark_by=eff_dark)
 }
 
 ///| Panel top in the window of `root`.

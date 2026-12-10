@@ -2166,7 +2166,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
                 color_by=fn() {
                   if is_fav() {
                     // (the accent as an icon on the field's wash: deep enough for 3:1)
-                    shell_ui::shell_accent_text()
+                    shell_ui::shell_accent_text_for(lg::is_dark_in(face))
                   } else {
                     let _ = act_t()
                     shell_ui::shell_frame_ink_secondary(lg::is_dark())
