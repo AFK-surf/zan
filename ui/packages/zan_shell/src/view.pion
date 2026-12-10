@@ -1022,6 +1022,61 @@ fn sidebar_menu_ground_for(dark : Bool) -> Int64 {
   if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
 }
 
+/// How a row of the sidebar's menus looks: `lit` while a pointer is on it or it is pressed (or,
+/// in a keyboard menu, the keys are on it), `focus_shown` while its focus ring shows.
+fn sidebar_ctx_row_look(
+  b : view::View,
+  lit : () -> Bool,
+  focus_shown : () -> Bool,
+  label_by : () -> String,
+  icon_by : () -> String,
+  trailing_by : Option[() -> String],
+) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { lit() })
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(30.0)))
+    .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+    .gap(view::Live::Is(10.0))
+    .radius(view::Live::Is(12.0))
+    .rigid()
+    .ground(view::Live::By(fn() {
+      lg::over(sidebar_menu_ground_for(lg::is_dark_in(b)), lg::alpha(lg::surface_in(b).ink, 0.09 * hover_t()))
+    }))
+    shell_ui::shell_focus_ring(b, fn() { focus_shown() }, 12.0, dark_by=fn() { lg::is_dark_in(b) })
+    let _ = b.box(fn(ic : view::View) -> Unit {
+      let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
+      let _ = shell_ui::shell_icon_by(ic, icon_by, size=14.0, color_by=fn() { lg::surface_in(ic).ink_secondary })
+    })
+    let _ = b.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+      let _ = <ui::Text
+        in={lbl}
+        size={13.0}
+        lines={1}
+        color_by=>{lg::surface_in(lbl).ink}
+        text_by=>{label_by()}
+      />.allow_ellipsis(view::Live::Is(true))
+    })
+    match trailing_by {
+      Some(tr_fn) => {
+        b.show(fn() { tr_fn() != "" }, at_once=true, fn(tr : view::View) -> Unit {
+          let _ = tr.rigid().points(view::Live::Is(false))
+          let _ = <ui::Text
+            in={tr}
+            size={11.0}
+            weight={500}
+            lines={1}
+            color_by=>{lg::surface_in(tr).ink_secondary}
+            text_by=>{tr_fn()}
+          />
+        })
+      }
+      None => ()
+    }
+}
+
 fn sidebar_ctx_row(
   parent : view::View,
   label_by : () -> String,
@@ -1039,49 +1094,32 @@ fn sidebar_ctx_row(
     a11y_fn,
     fn(_e) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
-      let _ = b
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .height(view::Live::Is(Some(30.0)))
-      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-      .gap(view::Live::Is(10.0))
-      .radius(view::Live::Is(12.0))
-      .rigid()
-      .ground(view::Live::By(fn() {
-        lg::over(sidebar_menu_ground_for(lg::is_dark_in(b)), lg::alpha(lg::surface_in(b).ink, 0.09 * hover_t()))
-      }))
-      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0, dark_by=fn() { lg::is_dark_in(b) })
-      let _ = b.box(fn(ic : view::View) -> Unit {
-        let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
-        let _ = shell_ui::shell_icon_by(ic, icon_by, size=14.0, color_by=fn() { lg::surface_in(ic).ink_secondary })
-      })
-      let _ = b.box(fn(lbl : view::View) -> Unit {
-        let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
-        let _ = <ui::Text
-          in={lbl}
-          size={13.0}
-          lines={1}
-          color_by=>{lg::surface_in(lbl).ink}
-          text_by=>{label_by()}
-        />.allow_ellipsis(view::Live::Is(true))
-      })
-      match trailing_by {
-        Some(tr_fn) => {
-          b.show(fn() { tr_fn() != "" }, at_once=true, fn(tr : view::View) -> Unit {
-            let _ = tr.rigid().points(view::Live::Is(false))
-            let _ = <ui::Text
-              in={tr}
-              size={11.0}
-              weight={500}
-              lines={1}
-              color_by=>{lg::surface_in(tr).ink_secondary}
-              text_by=>{tr_fn()}
-            />
-          })
-        }
-        None => ()
-      }
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() }, fn() { btn.focus_shown() }, label_by, icon_by, trailing_by)
+    },
+  )
+}
+
+/// A row of a keyboard menu (`headless::menu`): the arrows move the focus along its rows, so the
+/// row the keys are on is lit as a hovered one is.
+fn sidebar_menu_item(
+  menu : headless::Menu,
+  parent : view::View,
+  label_by : () -> String,
+  icon_by : () -> String,
+  on_press : () -> Unit,
+  trailing_by~ : Option[() -> String] = None,
+  a11y_by~ : Option[() -> String] = None,
+) -> Unit {
+  let a11y_fn = match a11y_by {
+    Some(f) => f
+    None => label_by
+  }
+  let _ = menu.item(
+    parent,
+    a11y_fn,
+    fn(_v) -> Unit { on_press() },
+    fn(b : view::View, it : headless::MenuItem) -> Unit {
+      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focused() }, fn() { it.focus_shown() }, label_by, icon_by, trailing_by)
     },
   )
 }
@@ -1091,7 +1129,11 @@ fn sidebar_ctx_row(
 /// collapses the flyout). Supports live Tabs, Favorites tiles, and unloaded
 /// saved folder items, with clamped vertical positioning and scrolling on short
 /// viewports.
-fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
+fn build_sidebar_context_menu(
+  root : view::View,
+  store : SidebarStore,
+  app_menu_opener : signals::Ref[Option[view::View]],
+) -> Unit {
   let is_open = fn() -> Bool { store.context_menu_kind.get() != "" }
   let _ = root.box(fn(ctx_host : view::View) -> Unit {
     let _ = ctx_host
@@ -1121,8 +1163,13 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
       let wh = layer.window_h()
       let h = if wh > 0.0 { wh } else { 800.0 }
       let kind = store.context_menu_kind.get()
-      let est_h = if kind == "tab" { 400.0 } else if kind == "spaces" { 240.0 } else if kind == "library" || kind == "create" { 148.0 } else { 124.0 }
+      let est_h = if kind == "tab" { 400.0 } else if kind == "app" { 372.0 } else if kind == "spaces" { 240.0 } else if kind == "library" || kind == "create" { 148.0 } else { 124.0 }
       let raw_y = store.context_menu_anchor_y.get()
+      // (the app menu hangs under its button and scrolls in a short window: moved up it would
+      // lie over the button, a second click on which must close it, not run its first row)
+      if kind == "app" {
+        return if raw_y < 8.0 { 8.0 } else { raw_y }
+      }
       let max_top = if h - est_h - 8.0 > 8.0 { h - est_h - 8.0 } else { 8.0 }
       if raw_y < 8.0 { 8.0 } else if raw_y > max_top { max_top } else { raw_y }
     }
@@ -1674,6 +1721,84 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
               })
             })
 
+            // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
+            // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
+            // focus moving on (Tab).
+            body.show(fn() { store.context_menu_kind.get() == "app" }, at_once=true, fn(am : view::View) -> Unit {
+              let mac = proto::keys_are_macos(ui::platform())
+              let run = fn(command : String) -> () -> Unit {
+                fn() {
+                  store.close_context_menu()
+                  (store.invoke)("executeCommand", json_obj_str("command", command))
+                }
+              }
+              let open_overlay = fn(intent : String) -> () -> Unit {
+                fn() {
+                  store.close_context_menu()
+                  (store.invoke)("openCommandOverlay", json_obj_overlay(intent, "all"))
+                }
+              }
+              // (a shortcut beside a row only where the sidebar is wide enough to keep its label whole)
+              let keys = fn(k : String) -> Option[() -> String] { Some(fn() { if am.window_w() >= 220.0 { k } else { "" } }) }
+              let menu_ref : signals::Ref[Option[headless::Menu]] = ui::ref_new(None)
+              let _ = headless::menu(
+                am,
+                fn(panel : view::View, menu : headless::Menu) -> Unit {
+                  menu_ref.v = Some(menu)
+                  let _ = panel.gap(view::Live::Is(1.0))
+                  sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), trailing_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))
+                  sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"))
+                  sidebar_ctx_divider(panel)
+                  sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), trailing_by=keys(proto::shortcut_mod_label(mac, "F")))
+                  sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), trailing_by=keys(proto::shortcut_mod_label(mac, "S")))
+                  sidebar_ctx_divider(panel)
+                  sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"))
+                  sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"))
+                  sidebar_menu_item(menu, panel, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"))
+                  sidebar_menu_item(menu, panel, fn() { "Extensions" }, fn() { shell_ui::ICON_ZAP }, run("openExtensions"))
+                  sidebar_ctx_divider(panel)
+                  sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"))
+                  sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"))
+                },
+                label=fn() { "Zan Menu" },
+                // Escape: closed, the focus back on the button that opened it.
+                on_close=fn() {
+                  store.close_context_menu()
+                  match app_menu_opener.v {
+                    Some(btn) => btn.ask_focus(visible=true) |> ignore
+                    None => ()
+                  }
+                },
+              )
+              // The focus goes onto its first row as it opens, and it closes when the focus moves on
+              // from it to something else in the window (Tab, Shift+Tab): it
+              // never stays open behind a focus that left it. A pointer press that leaves the focus
+              // nowhere is not that (the press itself is what the row or the scrim under it answers).
+              let was_inside : signals::Ref[Bool] = ui::ref_new(false)
+              am.reacts(
+                fn() { (store.context_menu_kind.get() == "app", am.focus_within(), root.focus_within()) },
+                fn(state : (Bool, Bool, Bool)) -> Unit {
+                  let (open, inside, somewhere) = state
+                  if !open {
+                    was_inside.v = false
+                  } else if inside {
+                    was_inside.v = true
+                  } else if was_inside.v && somewhere {
+                    was_inside.v = false
+                    store.close_context_menu()
+                  } else if !was_inside.v {
+                    // Just opened, by the pointer or by Enter on its button (which still has the
+                    // focus): the focus goes onto the first row, so the arrows and Enter are the menu's.
+                    match menu_ref.v {
+                      Some(menu) => menu.focus_first(visible=true) |> ignore
+                      None => ()
+                    }
+                  }
+                },
+                at_start=true,
+              )
+            })
+
             // 6. All-Spaces Overflow Picker (virtualized via scrolls_reused so 16/32+ Spaces stay bounded < 64 fan-out).
             body.show(fn() { store.context_menu_kind.get() == "spaces" }, at_once=true, fn(sm : view::View) -> Unit {
               let sp_scroll = view::Scroll::new()
@@ -1925,7 +2050,10 @@ fn zan_inline_pinned_extensions(store : SidebarStore, win_w : Double) -> Array[E
     return []
   }
   let lead = store.leading_inset.get().to_double()
-  let max_inline = zan_max_inline_pinned_extensions(win_w, lead)
+  // (the app menu button is given its place in the top row first: a pinned extension that no
+  // longer fits beside it is still reached through the extensions tray)
+  let room = if proto::keys_are_macos(ui::platform()) { win_w } else { win_w - zan_app_menu_btn_side() }
+  let max_inline = zan_max_inline_pinned_extensions(room, lead)
   let out : Array[ExtensionItem] = []
   if max_inline <= 0 {
     return out
@@ -2091,6 +2219,18 @@ fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : Si
 
 /// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
 /// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself.
+/// The side of the `...` app menu button in the sidebar's top row.
+fn zan_app_menu_btn_side() -> Double {
+  28.0
+}
+
+/// Whether a sidebar `w` wide has room for the app menu button in its top row, beside the 8pt
+/// lead, the toggle (32), Back/Forward/Reload (98) and `ext` of inline extension buttons, with
+/// at least 8pt of drag strip left between them.
+fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
+  w <= 0.0 || w - (8.0 + 32.0 + 98.0 + ext) >= zan_app_menu_btn_side() + 8.0
+}
+
 fn zan_foot_btn(
   parent : view::View,
   store : SidebarStore,
@@ -2098,6 +2238,11 @@ fn zan_foot_btn(
   icon : String,
   kind : String,
   dark_by~ : () -> Bool,
+  side~ : Double = 32.0,
+  radius~ : Double = 8.0,
+  icon_size~ : Double = 18.0,
+  below~ : Bool = false,
+  opener~ : Option[signals::Ref[Option[view::View]]] = None,
 ) -> Unit {
   let _ = headless::button(
     parent,
@@ -2109,24 +2254,34 @@ fn zan_foot_btn(
       }
       store.active_folder_menu_id.set("")
       store.extensions_menu_open.set(false)
-      let (_, y, _, _) = v.placed_window_now()
+      // (as a tab's right-click does: no inline creator or drawer stays open under the menu)
+      zan_close_inline_creators(store)
+      if below {
+        store.archive_drawer_open.set(false)
+      }
+      let (_, y, _, h) = v.placed_window_now()
       store.context_menu_folders_open.set(false)
-      store.context_menu_anchor_y.set(y - 152.0)
+      // (a foot button's menu opens above it, a top button's below it)
+      store.context_menu_anchor_y.set(if below { y + h + 4.0 } else { y - 152.0 })
       store.context_menu_target_id.set("")
+      match opener {
+        Some(r) => r.v = Some(v)
+        None => ()
+      }
       store.context_menu_kind.set(kind)
     },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind })
       let _ = b
-      .width(view::Live::Is(Some(32.0)))
-      .height(view::Live::Is(Some(32.0)))
-      .radius(view::Live::Is(8.0))
+      .width(view::Live::Is(Some(side)))
+      .height(view::Live::Is(Some(side)))
+      .radius(view::Live::Is(radius))
       .rigid()
       .center()
       .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) }))
       shell_ui::shell_press(b, fn() { btn.pressed() })
-      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 8.0, dark_by=dark_by)
-      let _ = shell_ui::shell_icon(b, icon, size=18.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius, dark_by=dark_by)
+      let _ = shell_ui::shell_icon(b, icon, size=icon_size, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
     },
   )
 }
@@ -2311,6 +2466,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.context_menu_target_id.set(""); store.context_menu_kind.set("spaces")
     }),
   }
+  // (the app menu's button, as it opens its menu: where Escape gives the focus back)
+  let app_menu_opener : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  // (the width the inline extension buttons take at the end of the top row)
+  let top_ext_reserved = fn() -> Double {
+    let exts = store.extensions.get()
+    if exts.length() == 0 {
+      0.0
+    } else {
+      let pinned = zan_inline_pinned_extensions(store, root.window_w())
+      ((pinned.length() + 1) * 28).to_double()
+    }
+  }
   shell_ui::build_embedded_sidebar(
     root,
     model,
@@ -2323,24 +2490,35 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
       build_sidebar_extensions_trailing(top, root, store, dark_by=model.dark)
     }),
-    top_trailing_reserved=Some(fn() -> Double {
-      let exts = store.extensions.get()
-      if exts.length() == 0 {
-        0.0
-      } else {
-        let pinned = zan_inline_pinned_extensions(store, root.window_w())
-        ((pinned.length() + 1) * 28).to_double()
-      }
-    }),
+    top_trailing_reserved=Some(top_ext_reserved),
     top_banner_slot=Some(fn(sb : view::View) -> Unit {
       build_sidebar_extensions_tray(sb, root, store, dark_by=model.dark)
     }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
     // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
+    // Zen's `...` app menu at the very start of the top row, where the system gives the window no
+    // menu bar of its own (Windows, Linux): macOS keeps its menu bar and traffic lights there.
+    top_leading_slot=if proto::keys_are_macos(ui::platform()) {
+      None
+    } else {
+      Some(fn(top : view::View) -> Unit {
+        // (not in a sidebar too narrow to hold it beside the toggle, the nav buttons and an extension)
+        top.show(fn() { zan_app_menu_fits(root.window_w(), top_ext_reserved()) }, at_once=true, fn(slot : view::View) -> Unit {
+          let _ = slot.rigid()
+          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=model.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=16.0, below=true, opener=Some(app_menu_opener))
+        })
+      })
+    },
+    // (the window's drag strip starts after the button, never under the sidebar toggle it pushes along)
+    top_leading_reserved=if proto::keys_are_macos(ui::platform()) {
+      None
+    } else {
+      Some(fn() { if zan_app_menu_fits(root.window_w(), top_ext_reserved()) { zan_app_menu_btn_side() } else { 0.0 } })
+    },
     bar_leading_slot=Some(fn(bar : view::View) -> Unit { zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark) }),
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
   )
-  build_sidebar_context_menu(root, store)
+  build_sidebar_context_menu(root, store, app_menu_opener)
   // Root Escape dismissal hierarchy for floating context menu and inline
   // sidebar sub-panels so pressing Escape closes them in LIFO order even when
   // focus is not inside a text input (while respecting IME preedit inside New

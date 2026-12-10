@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Planned for `0.4.0` on Chromium 160.
 
 ### Added
+- **App Menu**: A `...` button at the start of the sidebar's top row on Windows opens the browser's main menu (new tab, reopen closed tab, find, save, history, downloads, bookmarks, extensions, developer tools, settings), with arrow-key navigation.
 - **Update Progress**: Settings → About shows the download's percent with its version and size, then "Preparing update…", in place of a long "Checking…".
 - **Address-Bar Security Level**: Live certificate and security state in the sidebar address bar.
 

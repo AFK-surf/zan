@@ -1,0 +1,333 @@
+// Zen's `...` app menu at the start of the sidebar's top row (Windows / Linux): what it lists,
+// what each row tells the host, and that macOS (which has a menu bar) does not get the button.
+
+import "lg"
+import "ui"
+import "view"
+
+fn am_snapshot() -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+  )
+}
+
+fn am_snapshot_with_extension() -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"active\":true,\"spaceId\":\"sp-1\"}],\"extensions\":[{\"id\":\"onepassword\",\"name\":\"1Password\",\"tooltip\":\"1Password\",\"badgeText\":\"\",\"pinned\":true,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:onepassword\"}]}",
+  )
+}
+
+test "app menu: Windows top row opens it below the button, every row reaches the host, Escape and the scrim close it" {
+  let calls : Array[String] = []
+  let drag : Array[(Double, Double, Double, Double)] = []
+  let store = SidebarStore::new(5101, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(x, y, w, h) { drag.push((x, y, w, h)) })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+  store.apply_snapshot(am_snapshot())
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Zan Menu") is Some(_), "Windows top row has the app menu button")
+
+  // The window drag strip the host is told starts after the sidebar toggle the new button pushes
+  // along (never over it) and ends before Back/Forward/Reload.
+  debug_assert(drag.length() > 0, "drag strip reported")
+  let (dx, _, dw, _) = drag[drag.length() - 1]
+  let toggle_right = match t.query(view::Role::Button, label="Toggle Sidebar") {
+    Some(n) => n.rect.0 + n.rect.2
+    None => -1.0
+  }
+  let back_left = match t.query(view::Role::Button, label="Back") {
+    Some(n) => n.rect.0
+    None => -1.0
+  }
+  debug_assert(toggle_right > 0.0 && back_left > toggle_right, "top row has Toggle Sidebar before Back (\{toggle_right}, \{back_left})")
+  debug_assert(dx >= toggle_right, "drag strip starts at or after Toggle Sidebar's right edge (drag x=\{dx}, toggle right=\{toggle_right})")
+  debug_assert(dx + dw <= back_left, "drag strip ends at or before Back (drag right=\{dx + dw}, back left=\{back_left})")
+  debug_assert(dw > 0.0, "a 240pt sidebar keeps a drag strip (w=\{dw})")
+
+  let rows = [
+    ("Open a New Tab", "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"),
+    ("Reopen Closed Tab", "executeCommand:{\"command\":\"restoreTab\"}"),
+    ("Find in Page", "executeCommand:{\"command\":\"find\"}"),
+    ("Save Page As…", "executeCommand:{\"command\":\"savePage\"}"),
+    ("History", "executeCommand:{\"command\":\"openHistory\"}"),
+    ("Downloads", "executeCommand:{\"command\":\"openDownloads\"}"),
+    ("Bookmarks", "executeCommand:{\"command\":\"openBookmarks\"}"),
+    ("Extensions", "executeCommand:{\"command\":\"openExtensions\"}"),
+    ("Developer Tools", "executeCommand:{\"command\":\"toggleDevTools\"}"),
+    ("Settings", "openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"),
+  ]
+  for row in rows {
+    let (label, want) = row
+    t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() == "app", "button opens the app menu (" + label + ")")
+    debug_assert(t.query(view::Role::MenuItem, label=label) is Some(_), "app menu lists " + label)
+    calls.clear()
+    // A real pointer press and release on the row (not the accessibility action).
+    t.click(view::Role::MenuItem, label=label)
+    t.draw()
+    debug_assert(calls.contains(want), label + " clicked must invoke " + want + ", got " + calls.join(","))
+    debug_assert(store.context_menu_kind.get() == "", label + " closes the menu")
+  }
+
+  // Shown below the button, inside the window, with its shortcuts; and it passes the UI gates.
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.run_for(200.0)
+  let mut saw_new_tab_keys = false
+  let mut menu_top = -1.0
+  for w in t.drawn_words_found() {
+    let (d, _, _, txt, _) = w
+    if txt == "Ctrl+T" { saw_new_tab_keys = true }
+    if txt == "Reopen Closed Tab" && menu_top < 0.0 { menu_top = d.y }
+    // No row's label is cut to an ellipsis beside its shortcut at 240pt.
+    for name in ["New Tab", "Reopen Closed Tab", "Find in Page", "Save Page As…", "History", "Downloads", "Bookmarks", "Extensions", "Developer Tools", "Settings"] {
+      if txt == name {
+        let (ink_w, _) = ui::host_words_measure(txt, d.words_look, -1.0, 1.0)
+        debug_assert(d.w >= ink_w, "'" + name + "' is cut at 240pt: allotted=\{d.w} full=\{ink_w}")
+      }
+    }
+  }
+  debug_assert(saw_new_tab_keys, "rows show the shortcuts the host really has")
+  debug_assert(menu_top > 36.0, "menu opens below the top row, not over the button (second row y=\{menu_top})")
+  debug_assert(t.contrast_faults().length() == 0, "app menu light contrast: " + t.contrast_faults().join("; "))
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu light")
+  lg::assert_apple_ui(t, label="app menu light")
+  store.has_host_dark_mode.set(true)
+  store.dark_mode.set(true)
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(t.contrast_faults().length() == 0, "app menu dark contrast: " + t.contrast_faults().join("; "))
+  lg::assert_apple_ui(t, label="app menu dark")
+
+  // Each row also answers the accessibility action (the menu is open from the checks above).
+  calls.clear()
+  t.act(view::Role::MenuItem, view::Action::Activate, label="History")
+  t.draw()
+  debug_assert(calls.contains("executeCommand:{\"command\":\"openHistory\"}"), "History by its action: " + calls.join(","))
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+
+  // Clicking the button again (a real pointer click), Escape, and the scrim each close it.
+  t.click(view::Role::Button, label="Zan Menu")
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "second click closes and does not reopen")
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "Escape closes")
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.act(view::Role::Button, view::Action::Activate, label="Dismiss Context Menu")
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "scrim closes")
+
+  // A short window scrolls the menu inside the viewport without cutting its shadow.
+  t.resize(240.0, 300.0)
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.run_for(200.0)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="app menu 240x300")
+  debug_assert(t.scroll_faults().length() == 0, "short window: " + t.scroll_faults().join("; "))
+  // Even there the menu hangs under its button: a second click on the button closes it and runs nothing.
+  calls.clear()
+  t.click(view::Role::Button, label="Zan Menu")
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "short window: second click on the button closes the menu")
+  debug_assert(calls.length() == 0, "short window: second click runs no row, got " + calls.join(","))
+  t.dispose()
+}
+
+test "app menu: keys stay in it (arrows move along its rows, Enter runs one, Escape and Tab close it), and it opens over nothing else" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(5103, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+  store.apply_snapshot(am_snapshot())
+  t.draw()
+
+  // Arrow Down twice from the first row, Enter: the third action runs, not what lies under the menu.
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.run_for(200.0)
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "Down, Down, Enter runs Find in Page, got " + calls.join(","))
+  debug_assert(!calls.contains("toggleSidebar:{}"), "keys in the menu never reach the sidebar toggle under it")
+  debug_assert(store.context_menu_kind.get() == "", "running a row closes the menu")
+
+  // Tab leaves the menu closed behind it: Enter after it cannot act with the menu still open.
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.run_for(200.0)
+  t.key(ui::key_tab)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "Tab closes the menu as the focus leaves it")
+
+  // Escape from inside closes it.
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.run_for(200.0)
+  t.key(ui::key_code_down)
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "Escape closes the menu")
+  // The focus is back on the button that opened it: Enter opens it again.
+  t.key(ui::key_code_enter)
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(store.context_menu_kind.get() == "app", "after Escape the focus is on the menu button again (Enter reopens)")
+  debug_assert(!calls.contains("toggleSidebar:{}"), "and on nothing else")
+  t.key(ui::key_escape)
+  t.draw()
+
+  // Opening it closes the inline New Folder creator and the archive drawer; typing goes nowhere behind it.
+  store.new_folder_open.set(true)
+  store.archive_drawer_open.set(true)
+  t.draw()
+  t.act(view::Role::Button, view::Action::Activate, label="Zan Menu")
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(!store.new_folder_open.get(), "the New Folder creator closes under the menu")
+  debug_assert(!store.archive_drawer_open.get(), "the archive drawer closes under the menu")
+  t.type_text("abc")
+  t.draw()
+  debug_assert(store.new_folder_field.text() == "", "typing with the menu open writes no folder name: " + store.new_folder_field.text())
+  t.dispose()
+}
+
+test "app menu: opened from cold by the keyboard alone (Tab to its button, Enter), the arrows and Enter are the menu's, and Tab or Shift+Tab out closes it" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(5105, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let fresh = fn() -> ui::Tester {
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(am_snapshot())
+    t.draw()
+    // The app menu button is the first stop of Tab in the sidebar.
+    t.key(ui::key_tab)
+    t.draw()
+    calls.clear()
+    t.key(ui::key_code_enter)
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() == "app", "Tab, Enter opens the app menu")
+    debug_assert(!calls.contains("toggleSidebar:{}"), "Tab landed on the app menu button, not the toggle: " + calls.join(","))
+    t
+  }
+
+  // Down, Down, Enter: the third row.
+  let t1 = fresh()
+  t1.key(ui::key_code_down)
+  t1.key(ui::key_code_down)
+  t1.draw()
+  t1.key(ui::key_code_enter)
+  t1.draw()
+  debug_assert(calls.contains("executeCommand:{\"command\":\"find\"}"), "cold keyboard: Down, Down, Enter runs Find in Page, got " + calls.join(","))
+  debug_assert(store.context_menu_kind.get() == "", "and closes the menu")
+  t1.dispose()
+
+  // Enter at once: the first row, never a second toggle of the button.
+  let t2 = fresh()
+  t2.key(ui::key_code_enter)
+  t2.draw()
+  debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"), "cold keyboard: Enter runs the first row, got " + calls.join(","))
+  t2.dispose()
+
+  // Tab out: closed, and Enter after it acts on nothing under an open menu.
+  let t3 = fresh()
+  t3.key(ui::key_tab)
+  t3.draw()
+  debug_assert(store.context_menu_kind.get() == "", "cold keyboard: Tab out closes the menu")
+  t3.dispose()
+
+  // Shift+Tab out: closed too.
+  let t4 = fresh()
+  t4.key(ui::key_tab, mods=ui::mod_shift_key)
+  t4.draw()
+  debug_assert(store.context_menu_kind.get() == "", "cold keyboard: Shift+Tab out closes the menu")
+  t4.dispose()
+
+  // Escape: closed, the focus back on the button (Enter opens it again).
+  let t5 = fresh()
+  t5.key(ui::key_escape)
+  t5.draw()
+  debug_assert(store.context_menu_kind.get() == "", "cold keyboard: Escape closes the menu")
+  t5.key(ui::key_code_enter)
+  t5.draw()
+  t5.run_for(200.0)
+  debug_assert(store.context_menu_kind.get() == "app", "cold keyboard: after Escape, Enter on the button reopens it")
+  t5.dispose()
+}
+
+test "app menu: the button shows wherever the top row has room (180pt bare, 219pt with an extension), not where it has none (180pt with an extension), and the drag strip follows" {
+  let drag : Array[(Double, Double, Double, Double)] = []
+  let store = SidebarStore::new(5104, fn(_, _) { () }, fn(x, y, w, h) { drag.push((x, y, w, h)) })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=180.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
+  let right_of = fn(label : String) -> Double {
+    match t.query(view::Role::Button, label=label) {
+      Some(n) => n.rect.0 + n.rect.2
+      None => -1.0
+    }
+  }
+  let check_row = fn(what : String, w : Double, want_button : Bool) -> Unit {
+    debug_assert((t.query(view::Role::Button, label="Zan Menu") is Some(_)) == want_button, what + ": app menu button shown=" + want_button.to_string())
+    let toggle_right = right_of("Toggle Sidebar")
+    let reload_right = right_of("Reload")
+    debug_assert(drag.length() > 0 && toggle_right > 0.0, what + ": top row and its drag strip are there")
+    let (dx, _, _, _) = drag[drag.length() - 1]
+    debug_assert(dx >= toggle_right, what + ": drag strip starts after the toggle (x=\{dx}, toggle right=\{toggle_right})")
+    debug_assert(reload_right > 0.0 && reload_right <= w, what + ": Back/Forward/Reload stay inside the window (Reload right=\{reload_right})")
+    for row in t.all(view::Role::Button) {
+      debug_assert(row.rect.0 + row.rect.2 <= w + 0.5 || row.rect.1 > 40.0, what + ": top-row button '" + row.label + "' runs past the window (right=\{row.rect.0 + row.rect.2})")
+    }
+  }
+
+  // 180pt, no extensions: 42pt between the toggle and Back is room enough.
+  store.apply_snapshot(am_snapshot())
+  t.draw()
+  check_row("180pt bare", 180.0, true)
+
+  // 180pt with a pinned extension: no room, no button, nothing pushed out of the window.
+  store.apply_snapshot(am_snapshot_with_extension())
+  t.draw()
+  check_row("180pt with an extension", 180.0, false)
+
+  // 219pt with the extension: room again.
+  t.resize(219.0, 720.0)
+  t.draw()
+  check_row("219pt with an extension", 219.0, true)
+
+  // Widening point by point, the button once shown never gives its place up to a pinned
+  // extension coming inline (that one waits in the tray until both fit).
+  let mut shown_from = -1.0
+  let mut w = 190.0
+  while w <= 280.0 {
+    t.resize(w, 720.0)
+    t.draw()
+    let shown = t.query(view::Role::Button, label="Zan Menu") is Some(_)
+    if shown && shown_from < 0.0 {
+      shown_from = w
+    }
+    debug_assert(shown || shown_from < 0.0, "app menu button gone at \{w}pt after showing from \{shown_from}pt")
+    if shown {
+      check_row("\{w}pt with an extension", w, true)
+    }
+    w = w + 1.0
+  }
+  debug_assert(shown_from > 0.0 && shown_from <= 210.0, "the button shows from about 202pt with one extension (from \{shown_from})")
+  t.dispose()
+}
+
+test "app menu: macOS keeps its menu bar, no button in the top row" {
+  let store = SidebarStore::new(5102, fn(_, _) { () }, fn(_x, _y, _w, _h) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+  store.apply_snapshot(am_snapshot())
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="Zan Menu") is None, "no app menu button on macOS")
+  debug_assert(t.query(view::Role::Button, label="Toggle Sidebar") is Some(_), "top row still has its toggle")
+  t.dispose()
+}
