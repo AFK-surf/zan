@@ -139,6 +139,7 @@ source_set("zan") {
     "//chrome/browser/ui/views/page_info",
     "//chrome/browser/ui/views/toolbar",
     "//chrome/common:constants",
+    "//chrome/common:version_header",
     "//components/blocked_content",
     "//components/bookmarks/browser",
     "//components/bookmarks/common",

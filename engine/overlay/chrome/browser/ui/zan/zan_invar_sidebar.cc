@@ -55,6 +55,7 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
@@ -733,6 +734,24 @@ class ZanInvarSidebar::PendingArchiveObserver
   int tab_id_;
 };
 
+class ZanInvarSidebar::ActiveSecurityObserver
+    : public content::WebContentsObserver {
+ public:
+  ActiveSecurityObserver(content::WebContents* wc, ZanInvarSidebar* owner)
+      : content::WebContentsObserver(wc), owner_(owner) {}
+
+  void DidChangeVisibleSecurityState() override {
+    if (owner_) {
+      owner_->OnActiveSecurityStateChanged();
+    }
+  }
+
+  void WebContentsDestroyed() override { Observe(nullptr); }
+
+ private:
+  raw_ptr<ZanInvarSidebar> owner_;
+};
+
 ZanInvarSidebar::PendingArchive::PendingArchive() = default;
 ZanInvarSidebar::PendingArchive::PendingArchive(PendingArchive&&) = default;
 ZanInvarSidebar::PendingArchive& ZanInvarSidebar::PendingArchive::operator=(
@@ -773,6 +792,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   }
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
+  active_security_observer_.reset();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -914,15 +934,18 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
   BrowserWindowInterface* active = GetActiveBrowser();
   TabStripModel* next_model = active ? active->GetTabStripModel() : nullptr;
   if (observed_model_ == next_model) {
+    RebindActiveSecurityObserver();
     return;
   }
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+  active_security_observer_.reset();
   if (next_model) {
     observed_model_ = next_model;
     observed_model_->AddObserver(this);
+    RebindActiveSecurityObserver();
     const std::string pid = GetActiveProfileId();
     if (!pid.empty()) {
       for (int i = 0; i < observed_model_->count(); ++i) {
@@ -1150,6 +1173,12 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
   }
   ReconcileActiveSpaceId();
   PushSnapshot();
+}
+
+void ZanInvarSidebar::OnCopyCurrentUrlFinished(int32_t reply_surface_id,
+                                               uint64_t req_id,
+                                               bool copied) {
+  Reply(reply_surface_id, req_id, copied, base::Value(copied));
 }
 
 void ZanInvarSidebar::CancelPendingArchive(int tab_id) {
@@ -1697,6 +1726,29 @@ void ZanInvarSidebar::OnStoredFaviconFetched(
   }
 }
 
+void ZanInvarSidebar::RebindActiveSecurityObserver() {
+  content::WebContents* active_wc =
+      observed_model_ ? observed_model_->GetActiveWebContents() : nullptr;
+  if (active_security_observer_ &&
+      active_security_observer_->web_contents() == active_wc) {
+    return;
+  }
+  active_security_observer_.reset();
+  if (active_wc) {
+    active_security_observer_ =
+        std::make_unique<ActiveSecurityObserver>(active_wc, this);
+  }
+}
+
+void ZanInvarSidebar::OnActiveSecurityStateChanged() {
+  if (snapshot_gate_.RequestCoalesced()) {
+    snapshot_coalesce_timer_.Start(
+        FROM_HERE, base::Milliseconds(16),
+        base::BindOnce(&ZanInvarSidebar::PushSnapshot,
+                       weak_factory_.GetWeakPtr()));
+  }
+}
+
 void ZanInvarSidebar::OnTabStripModelChanged(
     TabStripModel* /*tab_strip_model*/,
     const TabStripModelChange& change,
@@ -1730,6 +1782,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         SyncFaviconForWebContents(replace->new_contents, favicon_scope)) {
       favicon_pushed = true;
     }
+    RebindActiveSecurityObserver();
+  }
+  if (selection.active_tab_changed()) {
+    RebindActiveSecurityObserver();
   }
   if (selection.active_tab_changed() && selection.new_contents) {
     if (surface_id_ > 0 &&
@@ -1866,10 +1922,16 @@ void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
   }
 }
 
+#if CHROME_VERSION_MAJOR >= 160
+void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle /*tab_handle*/) {
+  PushSnapshot();
+}
+#else
 void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabInterface* /*tab*/,
                                               int /*index*/) {
   PushSnapshot();
 }
+#endif
 
 void ZanInvarSidebar::OnSplitTabChanged(const SplitTabChange& /*change*/) {
   PushSnapshot();
@@ -1877,6 +1939,7 @@ void ZanInvarSidebar::OnSplitTabChanged(const SplitTabChange& /*change*/) {
 
 void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
   if (observed_model_ == tab_strip_model) {
+    active_security_observer_.reset();
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
@@ -2466,6 +2529,17 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     const bool ok = DuplicateTabAtIndex(active_browser, *idx);
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    return;
+  }
+
+  if (method == "copyCurrentUrl") {
+    if (!shell_view_) {
+      Reply(reply_surface_id, req_id, false, base::Value(false));
+      return;
+    }
+    shell_view_->CopyCurrentUrl(base::BindOnce(
+        &ZanInvarSidebar::OnCopyCurrentUrlFinished, weak_factory_.GetWeakPtr(),
+        reply_surface_id, req_id));
     return;
   }
 
@@ -3640,6 +3714,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   bool can_go_forward = false;
   bool split_active = false;
   std::string active_url;
+  std::string active_security_level;
 
   if (BrowserWindowInterface* active_browser = GetActiveBrowser()) {
     if (TabStripModel* model = active_browser->GetTabStripModel()) {
@@ -3683,6 +3758,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           split_active = in_split;
           can_go_back = wc->GetController().CanGoBack();
           can_go_forward = wc->GetController().CanGoForward();
+          base::DictValue sec = GetSiteSecurityInfo(wc);
+          if (const std::string* lvl = sec.FindString("securityLevel")) {
+            active_security_level = *lvl;
+          }
         }
         tabs.Append(std::move(entry));
       }
@@ -3691,6 +3770,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
 
   snap.Set("activeTabId", active_tab_id);
   snap.Set("activeUrl", active_url);
+  snap.Set("activeSecurityLevel", active_security_level);
   snap.Set("splitActive", split_active);
   snap.Set("canGoBack", can_go_back);
   snap.Set("canGoForward", can_go_forward);
