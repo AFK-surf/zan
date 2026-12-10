@@ -339,18 +339,58 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
   }
 }
 
-/// Builds omnibox suggestions for `navigate` (Cmd+L) and `newTab` (Cmd+T),
-/// merging live open tabs, matching built-in browser commands (when query is >= 2
-/// non-URL chars), and Chromium `AutocompleteController` matches.
-fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
-  if !ov_is_omnibox(store) {
-    return proto::OmniSuggestState::empty()
+fn ov_calc_answer(m : OmniMatchItem) -> String {
+  let fe = m.fill_into_edit.trim()
+  if fe != "" {
+    return fe
   }
-  let q = store.overlay_query_field.text()
+  let t = m.title.trim()
+  if t != "" {
+    return t
+  }
+  m.subtitle.trim()
+}
+
+fn ov_sm_item_to_submit(it : OmniSmItem) -> OmniSmSubmit {
+  if it.kind == "switch_tab" {
+    OmniSmSubmit::SubmitSwitchTab(it.target)
+  } else if it.kind == "command" {
+    OmniSmSubmit::SubmitCommand(it.target)
+  } else if it.kind == "calc" {
+    OmniSmSubmit::SubmitCopy(it.target)
+  } else {
+    OmniSmSubmit::SubmitItemUrl(it.target)
+  }
+}
+
+fn ov_omni_active_matches(store : SidebarStore, trimmed : String) -> Array[OmniMatchItem] {
+  let res_seq = store.omnibox_result_seq.get()
+  let res_query = store.omnibox_result_query.get()
+  let matches = store.omnibox_matches.get()
+  let req_ok = if store.omnibox_req_seq.v == 0 {
+    true
+  } else {
+    store.omnibox_active.v && res_seq == store.omnibox_req_seq.v
+  }
+  if res_seq > 0 && req_ok && res_query.trim() == trimmed {
+    matches
+  } else {
+    []
+  }
+}
+
+fn ov_build_omnibox_base_for_query(
+  store : SidebarStore,
+  q : String,
+) -> (Array[proto::OmniSuggestItem], Array[OmniSmItem]) {
+  if !ov_is_omnibox(store) {
+    return ([], [])
+  }
   let trimmed = q.trim()
   let ql = ov_ascii_lower(trimmed)
   let snap = store.snapshot.get()
   let items : Array[proto::OmniSuggestItem] = []
+  let sm_items : Array[OmniSmItem] = []
   let seen_urls : Map[String, Bool] = Map::new()
   let max_tabs = if ql == "" { 4 } else { 3 }
   let mut count = 0
@@ -360,6 +400,7 @@ fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
     }
     let title = tab_display_title(t)
     if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
+      let tid_s = t.id.to_string()
       items.push(proto::OmniSuggestItem::{
         category: proto::OmniSuggestCategory::SwitchTab,
         title,
@@ -367,9 +408,16 @@ fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
         subtitle: t.url,
         badge_label: "Switch to tab",
         section_title: "Open Tabs",
-        tab_id: t.id.to_string(),
+        tab_id: tid_s,
         visits: 1,
         score: 100.0,
+      })
+      sm_items.push(OmniSmItem::{
+        key: "tab:" + tid_s + ":" + t.url,
+        kind: "switch_tab",
+        preview_text: t.url,
+        target: tid_s,
+        is_switch_tab: true,
       })
       if t.url != "" {
         seen_urls[t.url] = true
@@ -401,10 +449,11 @@ fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
         if is_exact != want_exact || act_added >= 2 || items.length() >= 8 {
           continue
         }
+        let act_url = "action:" + aid
         items.push(proto::OmniSuggestItem::{
           category: proto::OmniSuggestCategory::Action,
           title,
-          url: "action:" + aid,
+          url: act_url,
           subtitle: sc,
           badge_label: "Command",
           section_title: "Commands",
@@ -412,69 +461,184 @@ fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
           visits: 0,
           score: if is_exact { 95.0 } else { 85.0 },
         })
+        sm_items.push(OmniSmItem::{
+          key: "cmd:" + act_url,
+          kind: "command",
+          preview_text: title,
+          target: aid,
+          is_switch_tab: false,
+        })
         act_added = act_added + 1
       }
     }
   }
   // Append real Chromium AutocompleteController suggestions strictly for the
   // active request sequence AND matching query without duplicating open tabs.
-  let res_seq = store.omnibox_result_seq.get()
-  let res_query = store.omnibox_result_query.get()
-  let matches = store.omnibox_matches.get()
-  let req_ok = if store.omnibox_req_seq.v == 0 {
-    true
-  } else {
-    store.omnibox_active.v && res_seq == store.omnibox_req_seq.v
-  }
-  if res_seq > 0 && req_ok && res_query.trim() == trimmed {
-    for m in matches {
-      if items.length() >= 8 {
-        break
+  let matches = ov_omni_active_matches(store, trimmed)
+  for m in matches {
+    if items.length() >= 8 {
+      break
+    }
+    if m.url == "" || seen_urls.contains(m.url) {
+      continue
+    }
+    seen_urls[m.url] = true
+    let cat = ov_omni_category_from_wire(m.category)
+    let title = if m.title != "" { m.title } else { m.url }
+    items.push(proto::OmniSuggestItem::{
+      category: cat,
+      title,
+      url: m.url,
+      subtitle: m.subtitle,
+      badge_label: proto::omni_suggest_category_badge(cat),
+      section_title: proto::omni_suggest_category_section(cat),
+      tab_id: "",
+      visits: 0,
+      score: m.relevance.to_double(),
+    })
+    if cat == proto::OmniSuggestCategory::Calc {
+      let ans = ov_calc_answer(m)
+      sm_items.push(OmniSmItem::{
+        key: "calc:" + m.url,
+        kind: "calc",
+        preview_text: ans,
+        target: ans,
+        is_switch_tab: false,
+      })
+    } else {
+      let preview_text = if (cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest) && m.fill_into_edit.trim() != "" {
+        m.fill_into_edit.trim()
+      } else {
+        m.url
       }
-      if m.url == "" || seen_urls.contains(m.url) {
-        continue
-      }
-      seen_urls[m.url] = true
-      let cat = ov_omni_category_from_wire(m.category)
-      items.push(proto::OmniSuggestItem::{
-        category: cat,
-        title: if m.title != "" { m.title } else { m.url },
-        url: m.url,
-        subtitle: m.subtitle,
-        badge_label: proto::omni_suggest_category_badge(cat),
-        section_title: proto::omni_suggest_category_section(cat),
-        tab_id: "",
-        visits: 0,
-        score: m.relevance.to_double(),
+      sm_items.push(OmniSmItem::{
+        key: "nav:" + m.url,
+        kind: "navigate",
+        preview_text,
+        target: m.url,
+        is_switch_tab: false,
       })
     }
   }
-  let sel = store.overlay_selected_index.get()
-  let clamped_sel = if sel >= items.length() { -1 } else { sel }
-  proto::OmniSuggestState::{
-    open: items.length() > 0,
-    query: q,
-    items,
-    selected: clamped_sel,
-    touched: clamped_sel >= 0,
+  (items, sm_items)
+}
+
+fn ov_project_omni_state(
+  sm : OmniAcState,
+  base_proto : Array[proto::OmniSuggestItem],
+  base_sm : Array[OmniSmItem],
+) -> (proto::OmniSuggestState, Bool) {
+  let vis_sm = omni_sm_visible_items(sm, base_sm)
+  let vis_proto : Array[proto::OmniSuggestItem] = []
+  for si in vis_sm {
+    if si.kind == "visit" {
+      vis_proto.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::DirectUrl,
+        title: si.preview_text,
+        url: si.target,
+        subtitle: "Visit",
+        badge_label: "Visit",
+        section_title: "Top Hit",
+        tab_id: "",
+        visits: 1,
+        score: 1000.0,
+      })
+    } else {
+      let mut j = 0
+      while j < base_sm.length() {
+        if base_sm[j].key == si.key {
+          vis_proto.push(base_proto[j])
+          break
+        }
+        j += 1
+      }
+    }
+  }
+  let sel = omni_sm_selected_index(sm, base_sm)
+  let pill = omni_sm_switch_pill(sm, base_sm)
+  (
+    proto::OmniSuggestState::{
+      open: vis_proto.length() > 0,
+      query: sm.draft.text,
+      items: vis_proto,
+      selected: sel,
+      touched: sel >= 0,
+    },
+    pill,
+  )
+}
+
+fn ov_omni_expected_field_text(
+  sm : OmniAcState,
+  base_sm : Array[OmniSmItem],
+) -> String {
+  match sm.phase {
+    OmniAcPhase::Idle(_) => sm.draft.text
+    OmniAcPhase::InlineProposed(ac) => ac.display
+    OmniAcPhase::Stepping(_, _) => {
+      let idx = omni_sm_selected_index(sm, base_sm)
+      let vis = omni_sm_visible_items(sm, base_sm)
+      if idx >= 0 && idx < vis.length() {
+        vis[idx].preview_text
+      } else {
+        sm.draft.text
+      }
+    }
   }
 }
 
-fn ov_step_omnibox(store : SidebarStore, delta : Int) -> Unit {
-  let st = ov_build_omnibox_suggest(store)
-  let n = st.items.length()
-  if n <= 0 {
-    store.overlay_selected_index.set(-1)
-    return
+fn ov_dispatch_omni_submit(
+  store : SidebarStore,
+  sub : OmniSmSubmit,
+) -> Unit {
+  match sub {
+    OmniSmSubmit::SubmitSwitchTab(tid_s) => {
+      match zan_parse_int_opt(tid_s) {
+        Some(tid) => {
+          (store.invoke)("activateTab", json_obj_int("id", tid))
+          ov_close(store)
+        }
+        None => ()
+      }
+    }
+    OmniSmSubmit::SubmitCommand(aid) => {
+      ov_stop_omnibox(store)
+      ov_execute_action_id(store, aid)
+    }
+    OmniSmSubmit::SubmitCopy(ans) => {
+      if ans != "" {
+        (store.invoke)("copyText", json_obj_str("text", ans))
+        ov_close(store)
+      }
+    }
+    OmniSmSubmit::SubmitItemUrl(url) => {
+      if url != "" {
+        if store.overlay_intent.untracked() == "newTab" {
+          (store.invoke)("createTab", json_obj_str("url", url))
+        } else {
+          store.submit_url_text(url)
+        }
+        ov_close(store)
+      }
+    }
+    OmniSmSubmit::SubmitText(raw_q) => {
+      let trimmed = raw_q.trim()
+      let intent = store.overlay_intent.untracked()
+      if intent == "newTab" {
+        if trimmed == "" {
+          (store.invoke)("createTab", "{}")
+        } else {
+          (store.invoke)("createTab", json_obj_str("url", trimmed))
+        }
+        ov_close(store)
+      } else {
+        if trimmed != "" {
+          store.submit_url_text(trimmed)
+        }
+        ov_close(store)
+      }
+    }
   }
-  let cur = store.overlay_selected_index.untracked()
-  let next = if cur < 0 {
-    if delta > 0 { 0 } else { n - 1 }
-  } else {
-    let raw = cur + delta
-    if raw < 0 { -1 } else if raw >= n { -1 } else { raw }
-  }
-  store.overlay_selected_index.set(next)
 }
 
 fn ov_hash_str_mix(h0 : Int64, s : String) -> Int64 {
@@ -498,157 +662,6 @@ fn ov_omnibox_matches_hash(ms : Array[OmniMatchItem]) -> Int64 {
     h = ov_hash_str_mix(h, m.title)
   }
   h
-}
-
-fn ov_live_tab_matches(snap : SidebarSnapshot, tid : Int, url : String) -> Bool {
-  for t in snap.tabs {
-    if t.id == tid {
-      return t.url == url
-    }
-  }
-  false
-}
-
-fn ov_step_omnibox_in_state(
-  store : SidebarStore,
-  omni_sig : signals::Signal[proto::OmniSuggestState],
-  delta : Int,
-) -> Unit {
-  let st = omni_sig.untracked()
-  let n = st.items.length()
-  if n <= 0 {
-    store.overlay_selected_index.set(-1)
-    return
-  }
-  let cur = store.overlay_selected_index.untracked()
-  let next = if cur < 0 {
-    if delta > 0 { 0 } else { n - 1 }
-  } else {
-    let raw = cur + delta
-    if raw < 0 { -1 } else if raw >= n { -1 } else { raw }
-  }
-  store.overlay_selected_index.set(next)
-  // Update selection on the cached items array with 0 candidate rebuilds!
-  omni_sig.set(proto::OmniSuggestState::{
-    open: st.open,
-    query: st.query,
-    items: st.items,
-    selected: next,
-    touched: next >= 0,
-  })
-}
-
-fn ov_commit_action_item(store : SidebarStore, it : proto::OmniSuggestItem) -> Unit {
-  match zan_parse_int_opt(it.tab_id) {
-    Some(tid) => {
-      if ov_live_tab_matches(store.snapshot.untracked(), tid, it.url) {
-        (store.invoke)("activateTab", json_obj_int("id", tid))
-        ov_close(store)
-        return
-      }
-    }
-    None => ()
-  }
-  if it.category is proto::OmniSuggestCategory::Action {
-    if it.url.starts_with("action:") {
-      let aid = it.url.slice(7, it.url.length())
-      ov_stop_omnibox(store)
-      ov_execute_action_id(store, aid)
-    }
-    return
-  }
-  if it.category == proto::OmniSuggestCategory::Calc {
-    let mut answer = ""
-    let matches = store.omnibox_matches.untracked()
-    for m in matches {
-      if m.category == "calc" && m.url == it.url && m.fill_into_edit.trim() != "" {
-        answer = m.fill_into_edit.trim()
-        break
-      }
-    }
-    if answer == "" {
-      answer = if it.title != "" { it.title } else { it.subtitle }
-    }
-    if answer != "" {
-      (store.invoke)("copyText", json_obj_str("text", answer))
-      ov_close(store)
-    }
-    return
-  }
-  if it.url != "" {
-    if store.overlay_intent.untracked() == "newTab" {
-      (store.invoke)("createTab", json_obj_str("url", it.url))
-    } else {
-      store.submit_url_text(it.url)
-    }
-    ov_close(store)
-  }
-}
-
-fn ov_commit_omnibox_from_state(
-  store : SidebarStore,
-  st : proto::OmniSuggestState,
-  idx : Int,
-) -> Unit {
-  if idx >= 0 && idx < st.items.length() {
-    ov_commit_action_item(store, st.items[idx])
-  }
-}
-
-fn ov_submit_omnibox_from_state(
-  store : SidebarStore,
-  st : proto::OmniSuggestState,
-  raw_q : String,
-) -> Unit {
-  let sel = store.overlay_selected_index.untracked()
-  if sel >= 0 && sel < st.items.length() {
-    ov_commit_action_item(store, st.items[sel])
-    return
-  }
-  let trimmed = raw_q.trim()
-  let intent = store.overlay_intent.untracked()
-  if intent == "newTab" {
-    if trimmed == "" {
-      (store.invoke)("createTab", "{}")
-    } else {
-      (store.invoke)("createTab", json_obj_str("url", trimmed))
-    }
-    ov_close(store)
-  } else {
-    if trimmed != "" {
-      store.submit_url_text(trimmed)
-    }
-    ov_close(store)
-  }
-}
-
-fn ov_commit_omnibox_item(store : SidebarStore, idx : Int) -> Unit {
-  let st = ov_build_omnibox_suggest(store)
-  ov_commit_omnibox_from_state(store, st, idx)
-}
-
-fn ov_submit_omnibox(store : SidebarStore, raw_q : String) -> Unit {
-  let sel = store.overlay_selected_index.untracked()
-  let st = ov_build_omnibox_suggest(store)
-  if sel >= 0 && sel < st.items.length() {
-    ov_commit_omnibox_item(store, sel)
-    return
-  }
-  let trimmed = raw_q.trim()
-  let intent = store.overlay_intent.untracked()
-  if intent == "newTab" {
-    if trimmed == "" {
-      (store.invoke)("createTab", "{}")
-    } else {
-      (store.invoke)("createTab", json_obj_str("url", trimmed))
-    }
-    ov_close(store)
-  } else {
-    if trimmed != "" {
-      store.submit_url_text(trimmed)
-    }
-    ov_close(store)
-  }
 }
 
 /// Returns the active Space ID strictly within the active Profile (or `""` if
@@ -2060,15 +2073,242 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     proto::OmniSuggestState::empty(),
     same=ov_omni_suggest_same,
   )
+  let omni_sm_ref : signals::Ref[OmniAcState] = ui::ref_new(omni_sm_reset("", suppress_inline=true))
+  let omni_base_proto_ref : signals::Ref[Array[proto::OmniSuggestItem]] = ui::ref_new([])
+  let omni_base_sm_ref : signals::Ref[Array[OmniSmItem]] = ui::ref_new([])
+  let omni_switch_pill_sig : signals::Signal[Bool] = signals::signal(false)
+  let omni_session_key_ref : signals::Ref[(Bool, String, String, Int, String)] = ui::ref_new((false, "", "", -1, ""))
+  let omni_applying_field : signals::Ref[Bool] = ui::ref_new(false)
+  let omni_last_field_text_ref : signals::Ref[String] = ui::ref_new("")
+  let omni_history = OmniDraftHistory::new()
+  let omni_comp_active : signals::Ref[Bool] = ui::ref_new(false)
+  let omni_commit_from_comp : signals::Ref[Bool] = ui::ref_new(false)
+  let omni_cut_pending : signals::Ref[Bool] = ui::ref_new(false)
+
+  // Every app-side write of the omnibox field goes through `Field::put` carrying a mirror of
+  // `omni_history`, so Invar's Undo/Redo availability (`edit_can` -> native Edit menu
+  // `validateMenuItem:`) reads the same stack the keyboard path steps through.
+  let write_omni_field = fn(txt : String, a : Int, b : Int) -> Unit {
+    let (undos, redos) = omni_history.field_steps()
+    omni_applying_field.v = true
+    // `Field::put` tells the host its caret collapsed (inside `set`) and moves the anchor after
+    // without telling it again, so a picked range goes in through `pick`, which does tell it:
+    // the input method must see the range in the same frame (AppKit `selectedRange`).
+    if a == b {
+      store.overlay_query_field.put(txt, b, undos=undos, redos=redos)
+    } else {
+      store.overlay_query_field.put(txt, a, undos=undos, redos=redos)
+      store.overlay_query_field.pick(a, b)
+    }
+    omni_last_field_text_ref.v = txt
+    omni_applying_field.v = false
+  }
+  let sync_omni_field_steps = fn() -> Unit {
+    if store.overlay_query_field.composing() {
+      return
+    }
+    let (a, b) = store.overlay_query_field.selection()
+    write_omni_field(store.overlay_query_field.text(), a, b)
+  }
+
+  // Mirror Invar `editor.pion:807-814`: synchronously bracket IME composition start/end
+  // (`said_composing` fires inside `words_told` immediately before `typed_told` / `on_field_edit`)
+  // even when composition starts on a collapsed caret without changing text.
+  root.reacts(
+    fn() { store.overlay_query_field.composing() },
+    fn(comp_now : Bool) -> Unit {
+      if comp_now && !omni_comp_active.v {
+        omni_comp_active.v = true
+        omni_commit_from_comp.v = false
+        omni_history.break_run()
+      } else if !comp_now && omni_comp_active.v {
+        omni_comp_active.v = false
+        omni_commit_from_comp.v = true
+        omni_history.break_run()
+      }
+    },
+    at_start=false,
+  )
+
+  let reset_omni_sm_from_field = fn(suppress_inline : Bool) -> Unit {
+    let cur_txt = store.overlay_query_field.text()
+    let (sa, sb) = store.overlay_query_field.selection()
+    let base = omni_sm_reset(cur_txt, suppress_inline=suppress_inline)
+    omni_sm_ref.v = OmniAcState::{
+      draft: base.draft,
+      phase: base.phase,
+      caret_at_end: sa == sb && sa == utf16_code_unit_len(cur_txt),
+      draft_sel: (sa, sb),
+      active_sel: None,
+      pending_field_restore: false,
+      live_tabs: None,
+    }
+    omni_last_field_text_ref.v = cur_txt
+    omni_history.clear()
+    omni_comp_active.v = store.overlay_query_field.composing()
+    omni_commit_from_comp.v = false
+    omni_cut_pending.v = false
+    sync_omni_field_steps()
+  }
+
+  let apply_omni_step = fn(res : OmniSmStepResult) -> Unit {
+    omni_sm_ref.v = res.state
+    match res.set_field {
+      Some((txt, a, b)) => write_omni_field(txt, a, b)
+      None => ()
+    }
+    match res.query_host {
+      Some(q) => ov_request_omnibox(store, q)
+      None => ()
+    }
+  }
+
+  let sync_omni_projection = fn() -> Unit {
+    let (next_st, pill) = ov_project_omni_state(
+      omni_sm_ref.v,
+      omni_base_proto_ref.v,
+      omni_base_sm_ref.v,
+    )
+    if store.overlay_selected_index.untracked() != next_st.selected {
+      store.overlay_selected_index.set(next_st.selected)
+    }
+    if omni_switch_pill_sig.untracked() != pill {
+      omni_switch_pill_sig.set(pill)
+    }
+    omni_sig.set(next_st)
+  }
+
+  let reconcile_omni_now = fn(rebuild_base : Bool) -> Unit {
+    if rebuild_base {
+      let (bp, bs) = ov_build_omnibox_base_for_query(store, omni_sm_ref.v.draft.text)
+      omni_base_proto_ref.v = bp
+      omni_base_sm_ref.v = bs
+    }
+    let snap = store.snapshot.untracked()
+    let active_matches = ov_omni_active_matches(store, omni_sm_ref.v.draft.text.trim())
+    let comp = store.overlay_query_field.composing()
+    if !comp {
+      omni_commit_from_comp.v = false
+    }
+    let r = omni_sm_reconcile(
+      omni_sm_ref.v,
+      omni_base_sm_ref.v,
+      snap.tabs,
+      active_matches,
+      comp,
+    )
+    apply_omni_step(r)
+    // Keep displayed preview in sync when an async update mutates a locked row's
+    // `preview_text` under the same key (e.g. calc answer "64" -> "64.0").
+    if !comp && !omni_sm_ref.v.pending_field_restore && (omni_sm_ref.v.phase is OmniAcPhase::Stepping(_, _)) {
+      let want_txt = ov_omni_expected_field_text(omni_sm_ref.v, omni_base_sm_ref.v)
+      if store.overlay_query_field.text() != want_txt {
+        let end_u16 = utf16_code_unit_len(want_txt)
+        write_omni_field(want_txt, end_u16, end_u16)
+        omni_sm_ref.v = OmniAcState::{
+          draft: omni_sm_ref.v.draft,
+          phase: omni_sm_ref.v.phase,
+          caret_at_end: omni_sm_ref.v.caret_at_end,
+          draft_sel: omni_sm_ref.v.draft_sel,
+          active_sel: Some((end_u16, end_u16)),
+          pending_field_restore: false,
+          live_tabs: omni_sm_ref.v.live_tabs,
+        }
+      }
+    }
+    sync_omni_projection()
+  }
+
+  let ensure_omni_session_synced = fn() -> Unit {
+    if !ov_is_omnibox(store) {
+      return
+    }
+    let cur_key = (
+      true,
+      store.overlay_intent.untracked(),
+      store.overlay_scope.untracked(),
+      store.overlay_seq.untracked(),
+      store.active_profile_id.untracked(),
+    )
+    if omni_session_key_ref.v != cur_key {
+      omni_session_key_ref.v = cur_key
+      let init_q = store.overlay_query_field.text()
+      reset_omni_sm_from_field(init_q != "")
+      reconcile_omni_now(true)
+    }
+  }
+
+  let step_omni_undo = fn(is_redo : Bool) -> Unit {
+    ensure_omni_session_synced()
+    let cur_draft = omni_sm_ref.v.draft
+    let (cur_a, cur_b) = omni_sm_ref.v.draft_sel
+    let target_opt = if is_redo {
+      omni_history.redo(cur_draft, cur_a, cur_b)
+    } else {
+      omni_history.undo(cur_draft, cur_a, cur_b)
+    }
+    match target_opt {
+      None => ()
+      Some(entry) => {
+        let end_u16 = utf16_code_unit_len(entry.draft.text)
+        omni_sm_ref.v = OmniAcState::{
+          draft: entry.draft,
+          phase: OmniAcPhase::Idle(true),
+          caret_at_end: entry.anchor == entry.caret && entry.anchor == end_u16,
+          draft_sel: (entry.anchor, entry.caret),
+          active_sel: None,
+          pending_field_restore: false,
+          live_tabs: omni_sm_ref.v.live_tabs,
+        }
+        write_omni_field(entry.draft.text, entry.anchor, entry.caret)
+        ov_request_omnibox(store, entry.draft.text)
+        reconcile_omni_now(true)
+      }
+    }
+  }
+
+  // Intercept Undo/Redo on the omnibox field BEFORE Invar's EditorState::step runs so
+  // synthetic inline autocomplete & arrow-preview `Field::set` calls never wipe Undo
+  // history, while preserving full `OmniDraft` (including `accepted_url`) & selection.
+  let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+    omni_cut_pending.v = false
+    if !ov_is_omnibox(store) || !store.overlay_query_field.focused() || store.overlay_query_field.composing() {
+      return false
+    }
+    let mac = proto::keys_are_macos(ui::platform())
+    let cmd = if mac { ui::mod_cmd } else { ui::mod_ctrl }
+    let held = k.mods & (ui::mod_shift_key | ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)
+    // Invar reports a cut as `FieldEditBy::Typed`; the key itself (keyboard chord or the Edit
+    // menu's `key_code_cut`, normalized as Invar `editor.pion:711-721`) is the only source that
+    // tells it apart, so the edit this key makes is recorded as a step of its own.
+    let cut_forbid = if mac { ui::mod_ctrl | ui::mod_alt } else { ui::mod_cmd | ui::mod_alt }
+    if k.code == ui::key_code_cut || (k.code == ui::key_of_char('x') && (held & cmd) != 0 && (held & cut_forbid) == 0) {
+      let (sel_a, sel_b) = store.overlay_query_field.selection()
+      omni_cut_pending.v = sel_a != sel_b
+      return false
+    }
+    if k.code == ui::key_of_char('z') && held == cmd {
+      step_omni_undo(false)
+      return true
+    }
+    if (k.code == ui::key_of_char('z') && held == (cmd | ui::mod_shift_key)) ||
+       (!mac && k.code == ui::key_of_char('y') && held == ui::mod_ctrl) {
+      step_omni_undo(true)
+      return true
+    }
+    false
+  })
+
   root.reacts(
     fn() {
       let open = store.overlay_open.get()
       if !open {
-        return ((false, "", "", 0), ("", 0, 0, "", 0L))
+        return ((false, "", "", 0, ""), ("", 0, 0, "", 0L, false))
       }
       let intent = store.overlay_intent.get()
       let sc = store.overlay_scope.get()
       let ov_seq = store.overlay_seq.get()
+      let prof_id = store.active_profile_id.get()
       let is_omni = sc != "tabs" && (intent == "navigate" || intent == "newTab")
       let q_active = if sc == "tabs" && intent != "settings" {
         store.tab_search_field.text()
@@ -2081,21 +2321,39 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       let omni_seq = if is_omni { store.omnibox_result_seq.get() } else { 0 }
       let omni_q = if is_omni { store.omnibox_result_query.get() } else { "" }
       let omni_hash = if is_omni { ov_omnibox_matches_hash(store.omnibox_matches.get()) } else { 0L }
-      ((open, intent, sc, ov_seq), (q_active, rev, omni_seq, omni_q, omni_hash))
+      let omni_comp = if is_omni { store.overlay_query_field.composing() } else { false }
+      ((open, intent, sc, ov_seq, prof_id), (q_active, rev, omni_seq, omni_q, omni_hash, omni_comp))
     },
-    fn(state : ((Bool, String, String, Int), (String, Int, Int, String, Int64))) -> Unit {
+    fn(state : ((Bool, String, String, Int, String), (String, Int, Int, String, Int64, Bool))) -> Unit {
       let (hdr, _body) = state
-      let (open, intent, sc, _ov_seq) = hdr
+      let (open, intent, sc, ov_seq, prof_id) = hdr
       if !open {
+        signals::untracked(fn() -> Unit {
+          omni_session_key_ref.v = (false, "", "", -1, "")
+          omni_last_field_text_ref.v = ""
+          omni_history.clear()
+          omni_comp_active.v = false
+          omni_commit_from_comp.v = false
+          if omni_switch_pill_sig.untracked() {
+            omni_switch_pill_sig.set(false)
+          }
+        })
         return
       }
       signals::untracked(fn() -> Unit {
         if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
-          let next_st = ov_build_omnibox_suggest(store)
-          if store.overlay_selected_index.untracked() != next_st.selected {
-            store.overlay_selected_index.set(next_st.selected)
+          let cur_key = (true, intent, sc, ov_seq, prof_id)
+          if omni_session_key_ref.v != cur_key {
+            omni_session_key_ref.v = cur_key
+            let init_q = store.overlay_query_field.text()
+            reset_omni_sm_from_field(init_q != "")
+          } else if !omni_applying_field.v && !store.overlay_query_field.composing() && !omni_sm_ref.v.pending_field_restore {
+            let field_txt = store.overlay_query_field.text()
+            if field_txt != omni_last_field_text_ref.v {
+              reset_omni_sm_from_field(true)
+            }
           }
-          omni_sig.set(next_st)
+          reconcile_omni_now(true)
         } else if intent == "command" && sc != "tabs" {
           cb_items_sig.set(ov_build_command_bar_items(store))
         } else if sc == "tabs" && intent != "settings" {
@@ -2142,31 +2400,39 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     model,
     fn(intent : shell_ui::ShellIntent) -> Unit {
       match intent {
-        shell_ui::ShellIntent::OmniboxEdit(q) => {
-          store.overlay_selected_index.set(-1)
-          let cur_st = omni_sig.untracked()
-          if cur_st.selected != -1 || cur_st.touched {
-            omni_sig.set(proto::OmniSuggestState::{
-              open: cur_st.open,
-              query: cur_st.query,
-              items: cur_st.items,
-              selected: -1,
-              touched: false,
-            })
-          }
-          ov_request_omnibox(store, q)
+        shell_ui::ShellIntent::OmniboxEdit(_q) => ()
+        shell_ui::ShellIntent::OmniboxSubmit(_q) => {
+          ensure_omni_session_synced()
+          reconcile_omni_now(true)
+          let sub = omni_sm_submit(omni_sm_ref.v, omni_base_sm_ref.v)
+          ov_dispatch_omni_submit(store, sub)
         }
-        shell_ui::ShellIntent::OmniboxSubmit(q) =>
-          ov_submit_omnibox_from_state(store, omni_sig.untracked(), q)
-        shell_ui::ShellIntent::OmniboxMoveSelection(delta) =>
-          ov_step_omnibox_in_state(store, omni_sig, delta)
-        shell_ui::ShellIntent::OmniboxSelectIndex(idx) =>
-          ov_commit_omnibox_from_state(store, omni_sig.untracked(), idx)
+        shell_ui::ShellIntent::OmniboxMoveSelection(delta) => {
+          ensure_omni_session_synced()
+          let r = omni_sm_step_arrow(omni_sm_ref.v, delta, omni_base_sm_ref.v)
+          apply_omni_step(r)
+          sync_omni_projection()
+        }
+        shell_ui::ShellIntent::OmniboxSelectIndex(idx) => {
+          ensure_omni_session_synced()
+          reconcile_omni_now(true)
+          let vis_sm = omni_sm_visible_items(omni_sm_ref.v, omni_base_sm_ref.v)
+          if idx >= 0 && idx < vis_sm.length() {
+            ov_dispatch_omni_submit(store, ov_sm_item_to_submit(vis_sm[idx]))
+          }
+        }
         shell_ui::ShellIntent::OmniboxHoverIndex(_idx) => ()
         shell_ui::ShellIntent::OmniboxEscape
         | shell_ui::ShellIntent::OmniboxBlur
-        | shell_ui::ShellIntent::OmniboxClose =>
+        | shell_ui::ShellIntent::OmniboxClose => {
+          omni_session_key_ref.v = (false, "", "", -1, "")
+          omni_last_field_text_ref.v = ""
+          omni_history.clear()
+          omni_comp_active.v = false
+          omni_commit_from_comp.v = false
+          omni_switch_pill_sig.set(false)
           ov_close(store)
+        }
         _ => ()
       }
     },
@@ -2176,6 +2442,78 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     omni_col_w,
     fn() { () },
     None,
+    switch_pill=fn() { omni_switch_pill_sig.get() },
+    on_field_edit=fn(e : ui::FieldEdit) -> Unit {
+      if omni_applying_field.v {
+        return
+      }
+      ensure_omni_session_synced()
+      let text_changed = e.now != e.was
+      let was_lo = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.0 } else { e.was_selection.1 }
+      let was_hi = if e.was_selection.0 <= e.was_selection.1 { e.was_selection.1 } else { e.was_selection.0 }
+      let is_delete = if !text_changed {
+        false
+      } else if e.by == ui::FieldEditBy::Undone {
+        true
+      } else if was_hi > was_lo {
+        utf16_code_unit_len(e.now) <= utf16_code_unit_len(e.was) - (was_hi - was_lo)
+      } else {
+        let (sp_start, old_end, new_end) = e.span()
+        old_end > sp_start && new_end == sp_start
+      }
+      let comp = store.overlay_query_field.composing()
+      let from_comp = if !comp && omni_commit_from_comp.v {
+        omni_commit_from_comp.v = false
+        true
+      } else {
+        false
+      }
+      let was_cut = omni_cut_pending.v
+      omni_cut_pending.v = false
+      let prev_draft = omni_sm_ref.v.draft
+      let (prev_da, prev_db) = omni_sm_ref.v.draft_sel
+      let was_inline_accept = !text_changed && (omni_sm_ref.v.phase is OmniAcPhase::InlineProposed(_))
+      let was_stepping = omni_sm_ref.v.phase is OmniAcPhase::Stepping(_, _)
+      omni_last_field_text_ref.v = e.now
+      let r = omni_sm_on_field_edit(
+        omni_sm_ref.v,
+        e.now,
+        e.selection.0,
+        e.selection.1,
+        is_delete,
+        text_changed,
+        composing=comp,
+      )
+      apply_omni_step(r)
+      let next_draft = omni_sm_ref.v.draft
+      let (next_da, next_db) = omni_sm_ref.v.draft_sel
+      let draft_changed = prev_draft.text != next_draft.text || prev_draft.accepted_url != next_draft.accepted_url
+      if !comp && draft_changed {
+        let typing = !was_inline_accept && !was_stepping && !was_cut && e.by == ui::FieldEditBy::Typed
+        omni_history.record_edit(
+          prev_draft,
+          prev_da,
+          prev_db,
+          next_draft,
+          next_da,
+          next_db,
+          typing,
+          ui::clock_now(),
+          composing=from_comp,
+        )
+        if from_comp {
+          omni_history.break_run()
+        }
+      }
+      if !comp {
+        reconcile_omni_now(draft_changed || r.query_host is Some(_))
+        if text_changed || draft_changed {
+          sync_omni_field_steps()
+        }
+      } else {
+        sync_omni_projection()
+      }
+    },
   )
 
   // 2. Farview Command Bar (Cmd+K, scope="all").
