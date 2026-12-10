@@ -706,6 +706,8 @@ pub fn build_settings_panel(
   extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
   banner~ : Option[(view::View) -> Unit] = None,
   on_escape~ : Option[() -> Bool] = None,
+  focus_filter~ : () -> Bool = fn() { true },
+  open_seq~ : () -> Int = fn() { 0 },
 ) -> Unit {
   let live_win_w = fn() -> Double {
     let _ = root.laid_size_told()
@@ -750,6 +752,9 @@ pub fn build_settings_panel(
   // Keep `pre_filter_tab` at the same lifetime as `props.filter` (which lives
   // on the store across Settings close/reopen or overlay intent switches).
   let pre_filter_tab : signals::Ref[Option[Int]] = ui::ref_new(None)
+  // The session (`open_seq`) `pre_filter_tab` was taken in: a new session picks its own section, so a filter
+  // cleared by it must not bring back the section of the session before.
+  let pre_filter_seq : signals::Ref[Int] = ui::ref_new(0)
   let clear_pre_filter = fn() -> Unit { pre_filter_tab.v = None }
 
   root.show(props.open, leave=MO_DIALOG_OUT_MS, fn(dlg_wrap : view::View) -> Unit {
@@ -766,7 +771,7 @@ pub fn build_settings_panel(
         match pre_filter_tab.v {
           Some(prev) => {
             pre_filter_tab.v = None
-            if prev != cur {
+            if prev != cur && pre_filter_seq.v == open_seq() {
               props.active_tab.set(prev)
             }
           }
@@ -776,6 +781,7 @@ pub fn build_settings_panel(
       }
       if pre_filter_tab.v is None {
         pre_filter_tab.v = Some(cur)
+        pre_filter_seq.v = open_seq()
       }
       // Prefer the user's pre-filter section whenever it matches; otherwise jump
       // to the first matching section. If NO section matches at all (e.g. typing
@@ -826,6 +832,24 @@ pub fn build_settings_panel(
       close_now,
       fn(dlg_box : view::View, _d : headless::Dialog) -> Unit {
         reveal.grows(dlg_box)
+        // A new session (`open_seq`) reaching a Settings already open follows the same rule as one that opens it
+        // (`first_takes` below, run once as the layer opens): at large the filter field takes the focus; at a
+        // section the dialog itself does, wherever the focus was (the field: no ring or caret left lit; a
+        // section's button: Enter must not press it and leave the section just asked for). Not as Settings goes:
+        // a session that closes it gives the focus to its own overlay.
+        dlg_box.reacts(open_seq, fn(_seq : Int) -> Unit {
+          if !(props.open)() {
+            return
+          }
+          if focus_filter() {
+            match props.filter_field {
+              Some(ff) => ff.focus()
+              None => ()
+            }
+          } else {
+            let _ = dlg_box.ask_focus()
+          }
+        })
         let _ = lg::liquid_dialog_shell_node(
           dlg_box,
           fn(shell : view::View) -> Unit {
@@ -955,6 +979,10 @@ pub fn build_settings_panel(
       modal=true,
       close_on_escape=true,
       close_on_outside=true,
+      // Opened to be searched (`focus_filter`), the focus goes to the filter field, ready to type in; opened at a
+      // section someone asked for (About, from "Check for Updates"), it stays on the dialog itself: no ring or
+      // caret lit on a field nobody reached for. Tab still goes to the field first, and Escape closes.
+      first_takes=fn(_said : view::Said) -> Bool { focus_filter() },
       before_dismiss=fn(how : headless::OverlayDismiss) -> Bool {
         if how is headless::OverlayDismiss::Escape {
           match props.filter_field {

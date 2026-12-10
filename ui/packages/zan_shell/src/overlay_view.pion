@@ -2673,6 +2673,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
     general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
     extra_about=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_about(v, store, q) }),
+    focus_filter=fn() { store.overlay_scope.untracked() == "all" },
+    open_seq=fn() { store.overlay_seq.get() },
     banner=Some(fn(pane : view::View) -> Unit {
       pane.show(
         fn() { settings_tab.get() == shell_ui::SETTINGS_TAB_GENERAL && store.status_notice.get() != "" },
