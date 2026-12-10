@@ -1,0 +1,213 @@
+// Exhaustive pure-value transition matrix tests for `omni_ac_sm.pion`.
+// Covers every regression from PR #152 R1/R2 and PR #161 R1/R2 structurally.
+
+fn sm_test_tab(id : Int, url : String) -> OmniSmItem {
+  OmniSmItem::{
+    key: "tab:\{id}:\{url}",
+    kind: "switch_tab",
+    preview_text: url,
+    target: "\{id}",
+    is_switch_tab: true,
+  }
+}
+
+fn sm_test_ac(
+  display : String,
+  accepted_display : String,
+  nav_url : String,
+  prefix_u16 : Int,
+  stripped_www : Bool,
+) -> InlineAcResult {
+  InlineAcResult::{
+    display,
+    accepted_display,
+    nav_url,
+    prefix_u16,
+    full_u16: utf16_code_unit_len(display),
+    stripped_www,
+  }
+}
+
+fn sm_submit_str(s : OmniSmSubmit) -> String {
+  match s {
+    OmniSmSubmit::SubmitText(t) => "text:" + t
+    OmniSmSubmit::SubmitSwitchTab(id) => "tab:" + id
+    OmniSmSubmit::SubmitCommand(c) => "cmd:" + c
+    OmniSmSubmit::SubmitItemUrl(u) => "url:" + u
+  }
+}
+
+test "omni_ac_sm: PR #161 R2 P1 - previewed tab eviction/rename NEVER wipes accepted HTTP draft URL" {
+  let widget_ac = sm_test_ac("widget.example/", "widget.example/", "http://widget.example/", 3, false)
+  let tab_widget = sm_test_tab(10, "http://widget.example/deep")
+  let tab_other = sm_test_tab(20, "https://other.example/notes")
+  let base_both = [tab_widget, tab_other]
+
+  // 1. User types "wid", receives inline proposal "widget.example/" -> http://widget.example/
+  let s0 = omni_sm_reset("", suppress_inline=false)
+  let r1 = omni_sm_on_field_edit(s0, "wid", 3, 3, false, true)
+  let r2 = omni_sm_propose_inline(r1.state, Some(widget_ac), false)
+  debug_assert(sm_submit_str(omni_sm_submit(r2.state, base_both)) == "url:http://widget.example/", "inline Enter submits http origin")
+
+  // 2. Right-Arrow accepts "widget.example/" -> locks draft (text="widget.example/", accepted_url=Some("http://widget.example/"))
+  let r3 = omni_sm_on_field_edit(r2.state, "widget.example/", 15, 15, false, false)
+  debug_assert(r3.state.draft.text == "widget.example/", "accepted draft text")
+  debug_assert(r3.state.draft.accepted_url == Some("http://widget.example/"), "accepted draft preserves http scheme")
+  debug_assert(r3.query_host == Some("widget.example/"), "Right-Arrow dispatches host query for accepted text")
+  debug_assert(sm_submit_str(omni_sm_submit(r3.state, base_both)) == "url:http://widget.example/", "Enter after Right-Arrow submits http://widget.example/")
+
+  // 3. Step Down -> widget tab, Step Down -> other tab (previewing https://other.example/notes)
+  let r4 = omni_sm_step_arrow(r3.state, 1, base_both)
+  let r5 = omni_sm_step_arrow(r4.state, 1, base_both)
+  debug_assert(omni_sm_switch_pill(r5.state, base_both), "Switch-to-tab pill active on previewed tab")
+  debug_assert(sm_submit_str(omni_sm_submit(r5.state, base_both)) == "tab:20", "Enter on previewed tab activates tab 20")
+
+  // 4a. Background closes or renames tab 20 out of base_items while widget tab stays open!
+  let base_only_widget = [tab_widget]
+  let r6 = omni_sm_reconcile(r5.state, base_only_widget, None, false)
+  debug_assert(r6.set_field == Some(("widget.example/", 15, 15)), "evicted preview restores draft text to field")
+  debug_assert(r6.state.draft.accepted_url == Some("http://widget.example/"), "CRITICAL: evicted preview MUST preserve accepted_url")
+  debug_assert(!omni_sm_switch_pill(r6.state, base_only_widget), "Switch-to-tab pill clears on eviction")
+  debug_assert(sm_submit_str(omni_sm_submit(r6.state, base_only_widget)) == "url:http://widget.example/", "Enter after preview eviction STILL submits http://widget.example/")
+
+  // 4b. Control: active ArrowUp back to draft produces the exact same submission!
+  let r_up1 = omni_sm_step_arrow(r5.state, -1, base_both)
+  let r_up2 = omni_sm_step_arrow(r_up1.state, -1, base_both)
+  debug_assert(sm_submit_str(omni_sm_submit(r_up2.state, base_both)) == "url:http://widget.example/", "ArrowUp back to draft submits identical http://widget.example/")
+
+  // 5. HTTPS vs HTTP distinction stays exact!
+  let https_ac = sm_test_ac("widget.example/", "widget.example/", "https://widget.example/", 3, false)
+  let s_https = omni_sm_on_field_edit(omni_sm_propose_inline(r1.state, Some(https_ac), false).state, "widget.example/", 15, 15, false, false)
+  debug_assert(sm_submit_str(omni_sm_submit(s_https.state, [])) == "url:https://widget.example/", "HTTPS accepted origin stays https://")
+
+  // 6. Subsequent user text edit clears accepted_url!
+  let r_edit = omni_sm_on_field_edit(r6.state, "widget.example/x", 16, 16, false, true)
+  debug_assert(r_edit.state.draft.accepted_url is None, "editing accepted text clears accepted_url")
+  debug_assert(sm_submit_str(omni_sm_submit(r_edit.state, base_only_widget)) == "text:widget.example/x", "edited text submits raw text")
+}
+
+test "omni_ac_sm: PR #161 R1 P1 & PR #152 R1/R2 - wrap-back drops synthetic Visit immediately, Visit lock survives rename, closed tab cannot reopen" {
+  let gh_ac = sm_test_ac("github.com/", "github.com/", "https://github.com/", 3, false)
+  let tab_gh = sm_test_tab(11, "https://github.com/org/repo")
+  let base = [tab_gh]
+
+  // Type "git" -> inline github.com/ (visible items = [Visit, tab 11])
+  let s0 = omni_sm_reset("", suppress_inline=false)
+  let r1 = omni_sm_on_field_edit(s0, "git", 3, 3, false, true)
+  let r2 = omni_sm_propose_inline(r1.state, Some(gh_ac), false)
+  debug_assert(omni_sm_visible_items(r2.state, base).length() == 2, "InlineProposed has synthetic Visit + tab 11")
+
+  // Step Down -> tab 11, Step Up -> Visit (locked!)
+  let r_down = omni_sm_step_arrow(r2.state, 1, base)
+  debug_assert(omni_sm_selected_index(r_down.state, base) == 1, "Down lands on Switch-to-tab")
+  let r_up = omni_sm_step_arrow(r_down.state, -1, base)
+  debug_assert(omni_sm_selected_index(r_up.state, base) == 0, "Up returns to Visit")
+
+  // Unrelated tab title update (reconcile with same fresh_ac) preserves Visit lock!
+  let r_rename = omni_sm_reconcile(r_up.state, base, Some(gh_ac), false)
+  debug_assert(omni_sm_selected_index(r_rename.state, base) == 0, "unrelated rename keeps Visit locked")
+  debug_assert(sm_submit_str(omni_sm_submit(r_rename.state, base)) == "url:https://github.com/", "Enter submits Visit https://github.com/")
+
+  // Wrap-back to draft (Down -> tab 11, Down -> wrap to Idle) IMMEDIATELY drops synthetic Visit!
+  let r_w1 = omni_sm_step_arrow(r2.state, 1, base)
+  let r_w2 = omni_sm_step_arrow(r_w1.state, 1, base)
+  debug_assert(omni_sm_selected_index(r_w2.state, base) == -1, "wrap-back returns to Idle (-1)")
+  debug_assert(omni_sm_visible_items(r_w2.state, base).length() == 1, "wrap-back IMMEDIATELY drops synthetic Visit")
+  // Next Down + Enter activates tab 11 identically WITH OR WITHOUT an intervening rename!
+  let r_next_no_rename = omni_sm_step_arrow(r_w2.state, 1, base)
+  let r_reconciled = omni_sm_reconcile(r_w2.state, base, Some(gh_ac), false)
+  let r_next_with_rename = omni_sm_step_arrow(r_reconciled.state, 1, base)
+  debug_assert(sm_submit_str(omni_sm_submit(r_next_no_rename.state, base)) == "tab:11", "wrap-back Down+Enter activates tab 11 without rename")
+  debug_assert(sm_submit_str(omni_sm_submit(r_next_with_rename.state, base)) == "tab:11", "wrap-back Down+Enter activates tab 11 with rename")
+
+  // PR #152 R2 P1 #1: Sole matching tab closes while stepped on it -> Down+Enter CANNOT reopen https://github.com/!
+  let r_closed = omni_sm_reconcile(r_down.state, [], None, false)
+  debug_assert(omni_sm_visible_items(r_closed.state, []).length() == 0, "closed sole tab immediately empties visible items")
+  let r_after_close_down = omni_sm_step_arrow(r_closed.state, 1, [])
+  debug_assert(sm_submit_str(omni_sm_submit(r_after_close_down.state, [])) == "text:git", "Enter after sole tab close submits raw 'git', never stale github.com")
+
+  // IME composing guard: background tab close during IME composing MUST NOT overwrite field!
+  let r_ime = omni_sm_reconcile(r_down.state, [], None, true)
+  debug_assert(r_ime.set_field is None, "composing=true skips set_field on background eviction")
+  debug_assert(!omni_sm_switch_pill(r_ime.state, []), "Switch-to-tab pill still clears during IME")
+}
+
+test "omni_ac_sm: PR #161 R1 P2 - hidden www prefix preserves logical caret & Shift+Left selection" {
+  let www_ac = sm_test_ac("widget.example/", "www.widget.example/", "http://www.widget.example/", 3, true)
+  let s0 = omni_sm_on_field_edit(omni_sm_reset("", suppress_inline=false), "wid", 3, 3, false, true).state
+  let s1 = omni_sm_propose_inline(s0, Some(www_ac), false).state
+
+  // Left-Arrow collapses selection to caret 3 in "widget.example/" -> caret 7 in "www.widget.example/"!
+  let r_left = omni_sm_on_field_edit(s1, "widget.example/", 3, 3, false, false)
+  debug_assert(r_left.set_field == Some(("www.widget.example/", 7, 7)), "Left-Arrow shifts caret by +4 for www.")
+  debug_assert(r_left.state.draft.accepted_url == Some("http://www.widget.example/"), "preserves http://www.widget.example/")
+
+  // Shift+Left shrinks selection to (3, 14) in "widget.example/" -> (7, 18) in "www.widget.example/"!
+  let r_sleft = omni_sm_on_field_edit(s1, "widget.example/", 3, 14, false, false)
+  debug_assert(r_sleft.set_field == Some(("www.widget.example/", 7, 18)), "Shift+Left shifts partial selection by +4")
+
+  // Right-Arrow collapses to end (15, 15) -> (19, 19)!
+  let r_right = omni_sm_on_field_edit(s1, "widget.example/", 15, 15, false, false)
+  debug_assert(r_right.set_field == Some(("www.widget.example/", 19, 19)), "Right-Arrow lands at end 19")
+
+  // Select-all (0, 15) stays select-all (0, 19), and Home (0, 0) stays at field start (0, 0)!
+  let r_all = omni_sm_on_field_edit(s1, "widget.example/", 0, 15, false, false)
+  debug_assert(r_all.set_field == Some(("www.widget.example/", 0, 19)), "select-all stays (0, 19)")
+  let r_home = omni_sm_on_field_edit(s1, "widget.example/", 0, 0, false, false)
+  debug_assert(r_home.set_field == Some(("www.widget.example/", 0, 0)), "Home stays at start (0, 0)")
+
+  // Delete while inline proposed suppresses re-completion and clears accepted_url!
+  let r_del = omni_sm_on_field_edit(s1, "wid", 3, 3, true, true)
+  debug_assert(r_del.state.draft.accepted_url is None, "delete clears accepted_url")
+  let r_reprop = omni_sm_propose_inline(r_del.state, Some(www_ac), false)
+  debug_assert(r_reprop.set_field is None, "suppressed after delete does not re-propose")
+}
+
+test "omni_ac_sm: PR #163 R1 regressions - live Visit across rank change, IME pending restore, Home/mid-caret, transient clear, reverse selection, origin dedup" {
+  let widget_ac = sm_test_ac("widget.example/", "www.widget.example/", "http://www.widget.example/", 3, true)
+  let wide_ac = sm_test_ac("wide.example/", "wide.example/", "https://wide.example/", 3, false)
+  let tab_widget = sm_test_tab(71, "http://www.widget.example/team")
+
+  // 1. Locked Visit survives higher-ranked incoming result while live source tab remains open.
+  let s_wid = omni_sm_on_field_edit(omni_sm_reset("", suppress_inline=false), "wid", 3, 3, false, true).state
+  let s_prop = omni_sm_reconcile(s_wid, [tab_widget], Some(widget_ac), false).state
+  let s_lock = omni_sm_step_arrow(omni_sm_step_arrow(s_prop, 1, [tab_widget]).state, -1, [tab_widget]).state
+  let s_rank = omni_sm_reconcile(s_lock, [tab_widget], Some(wide_ac), false).state
+  debug_assert(sm_submit_str(omni_sm_submit(s_rank, [tab_widget])) == "url:http://www.widget.example/", "locked Visit keeps live source despite higher-ranked match")
+
+  // 2. Eviction during active IME composition defers field restore until composition cancels!
+  let s_acc = omni_sm_on_field_edit(s_prop, "widget.example/", 15, 15, false, false).state
+  let tab_other = sm_test_tab(52, "https://other.example/review")
+  let s_prev = omni_sm_step_arrow(s_acc, 1, [tab_other]).state
+  let r_evict_ime = omni_sm_reconcile(s_prev, [], None, true)
+  debug_assert(r_evict_ime.set_field is None && r_evict_ime.state.pending_field_restore, "defers field overwrite while composing")
+  let r_after_cancel = omni_sm_reconcile(r_evict_ime.state, [], None, false)
+  debug_assert(r_after_cancel.set_field == Some(("www.widget.example/", 19, 19)), "restores draft text when composition cancels")
+  debug_assert(sm_submit_str(omni_sm_submit(r_after_cancel.state, [])) == "url:http://www.widget.example/", "preserves accepted URL after deferred restore")
+
+  // 3. Home caret (0,0) and mid-string insert (2,2) reject late inline proposals.
+  let s_home = omni_sm_on_field_edit(s_wid, "wid", 0, 0, false, false).state
+  let r_home_late = omni_sm_reconcile(s_home, [], Some(widget_ac), false)
+  debug_assert(r_home_late.set_field is None && sm_submit_str(omni_sm_submit(r_home_late.state, [])) == "text:wid", "Home rejects late autocomplete")
+  let s_mid = omni_sm_on_field_edit(omni_sm_reset("wd"), "wid", 2, 2, false, true).state
+  let r_mid_late = omni_sm_reconcile(s_mid, [], Some(widget_ac), false)
+  debug_assert(r_mid_late.set_field is None && sm_submit_str(omni_sm_submit(r_mid_late.state, [])) == "text:wid", "mid-caret rejects late autocomplete")
+
+  // 4. Transient upstream None does NOT permanently suppress later fresh autocomplete.
+  let s_empty = omni_sm_reconcile(s_prop, [], None, false).state
+  let r_later = omni_sm_reconcile(s_empty, [], Some(wide_ac), false)
+  debug_assert(sm_submit_str(omni_sm_submit(r_later.state, [])) == "url:https://wide.example/", "later match applies after transient empty")
+
+  // 5. Reverse select-all (15,0) keeps direction (19,0), and reversed exact suffix (15,3) keeps InlineProposed active!
+  let r_rev_all = omni_sm_on_field_edit(s_prop, "widget.example/", 15, 0, false, false)
+  debug_assert(r_rev_all.set_field == Some(("www.widget.example/", 19, 0)), "reverse select-all preserves direction")
+  let r_rev_sfx = omni_sm_on_field_edit(s_prop, "widget.example/", 15, 3, false, false)
+  debug_assert(r_rev_sfx.set_field is None && r_rev_sfx.query_host is None && r_rev_sfx.state.phase is OmniAcPhase::InlineProposed(_), "reversed exact suffix keeps proposal active")
+
+  // 6. Origin-URL history navigate row deduplicates against synthetic Row 0 Visit (while Switch-to-tab stays).
+  let hist_origin = OmniSmItem::{ key: "history:https://wide.example/", kind: "navigate", preview_text: "wide.example/", target: "https://wide.example/", is_switch_tab: false }
+  let tab_origin = sm_test_tab(9, "https://wide.example/")
+  let s_wide = omni_sm_reconcile(s_wid, [hist_origin, tab_origin], Some(wide_ac), false).state
+  let vis = omni_sm_visible_items(s_wide, [hist_origin, tab_origin])
+  debug_assert(vis.length() == 2 && vis[0].kind == "visit" && vis[1].is_switch_tab, "dedups same-URL navigate row while keeping Switch-to-tab")
+}
