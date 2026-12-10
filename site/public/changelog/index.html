@@ -19,6 +19,25 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.3.6">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.6</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Zen Sidebar Parity, Centered Command Bar &amp; Sidebar Scale</h2>
+      <ul class="cl-items">
+        <li><strong>Sidebar Entry Points</strong>: Library button at the bottom of the sidebar, a <code>+</code> menu to create a Space, Folder, or Tab, and site settings from the address bar.</li>
+        <li><strong>Zen 1.25.1b Sidebar Parity</strong>: Adaptive Essentials grid, folder indentation, title fade, hover-revealed Clear controls, all-Space bottom switcher, collapsible pinned section, and wider shadow clearance around rows and menus.</li>
+        <li><strong>Window-Centered Command Bar</strong>: <code>Cmd+T</code> / <code>Cmd+L</code> open a floating bar centered in the window, with pointer hover kept apart from keyboard selection.</li>
+        <li><strong>Profile Isolation</strong>: After switching Profile, Undo no longer brings back the previous Profile's draft, and the Settings filter resets.</li>
+        <li><strong>Sidebar Scale</strong>: Pinned tabs, folders, and saved bookmarks are virtualized together with Today tabs, so mounted rows follow the viewport height.</li>
+        <li><strong>Per-Window Theming &amp; IME Isolation</strong>: The sidebar and overlays follow their own window's light/dark theme, and in-progress IME text is discarded at once across Profile switches and overlay sessions.</li>
+        <li><strong>Release Notes</strong>: This page, plus a What's New link in Settings → About.</li>
+        <li><strong>Known Issues</strong>: The address-bar hover copy button is visible but does not copy on this engine build (use <code>Cmd/Ctrl+Shift+C</code>); with windows in different themes, a toast may not match its window.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.3.5">
       <div class="cl-meta">
         <span class="cl-ver">v0.3.5</span>
@@ -44,6 +63,7 @@
         <li><strong>Native GPU Shell (Default)</strong>: Replaced the legacy WebUI/React shell with Metal (macOS) and D3D11 (Windows) GPU rendering across the sidebar, Command Bar (<code>Cmd+T</code> / <code>Cmd+L</code> with live Chromium <code>AutocompleteController</code>, and <code>Cmd+K</code> for commands), Tab Search, Settings, Space-tinted Toasts, and Zen-style right-click context menus.</li>
         <li><strong>Extensions &amp; In-App Updater UI</strong>: Pinned MV3 extension toolbar with live badges and overflow tray, Settings → About Software Update card, sidebar Restart pill, and <code>Ctrl/Cmd+Shift+C</code> quick copy current URL.</li>
         <li><strong>100+ Tab Performance &amp; Windows 11 Polish</strong>: Virtualized Today tab list, bounded per-site favicon shards, streaming JSON snapshot decoder, warm-parked overlays, 240Hz VSync frame pump, and 150% DPI corner-seam and Compact Mode flyout fixes.</li>
+        <li><strong>Removed</strong>: The drag-out-of-sidebar tab tear-off and the menu's Install App from v0.3.3's WebUI shell; Zan's native shell has no entry point for them yet.</li>
       </ul>
     </article>
 

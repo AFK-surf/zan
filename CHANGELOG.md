@@ -6,14 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Planned for `0.4.0` on Chromium 160.
+
 ### Added
-- **Zen `Cmd+T` / `Cmd+L` Foundation & Inline Autocomplete Engine**: Window-centered floating Command Bar, decoupled hover, zero-rebuild arrow stepping, pure-function URL prefix autocomplete (`origin-first`, RFC 3986 host/path rules, IDN/UTF-8/IPv6 support), `"Switch to tab"` pill component, and cross-Profile Undo/Redo & Settings filter isolation.
-- **Arc-Style Native GPU Blank Page Surface**: Pure Pion + Invar 3-stop Space gradient blank page design-system surface with centered Command Bar, open-tab suggestions, and keyboard hints.
-- **Changelog & Design Homage**: Dedicated [Release Notes](https://zan-surf.pages.dev/changelog), root `CHANGELOG.md`, and design acknowledgments to Arc and Zen Browser in `README.md`.
+- **Inline URL Autocomplete in `Cmd+T` / `Cmd+L`**: Typed prefixes complete to the best matching URL, arrow keys preview a suggestion in the field, a `"Switch to tab"` pill marks open tabs in the field, and Undo/Redo steps through the typed draft.
+- **Address-Bar Security Level**: Live certificate and security state in the sidebar address bar.
+
+### Fixed
+- **Address-Bar Copy URL Button**: The hover copy button copies the current URL (it shows in `0.3.6` but needs the Chromium 160 host build to work).
+- **Toast Theme per Window**: Toasts follow the light/dark theme of the window they are anchored to.
+
+## [0.3.6] - 2026-12-10
+
+### Engine
+- Chromium `159.0.8154.59` Stable (`21/24` minimal patches), same engine build as `0.3.5`.
+
+### Added
+- **Sidebar Entry Points**: Library button at the bottom of the sidebar, a `+` menu to create a Space, Folder, or Tab, and site settings from the address bar.
+- **Release Notes**: Dedicated [Release Notes](https://zan-surf.pages.dev/changelog) page, root `CHANGELOG.md`, a What's New link in Settings → About, and design acknowledgments to Arc and Zen Browser.
 
 ### Improved
-- **Zen 1.25.1b Sidebar Parity**: 3×2 Essentials grid, 14pt folder indentation, 2em title fade, hover-revealed Clear controls beside the hairline divider, all-Space bottom switcher, collapsible pinned section, tactile `0.985` row press, and zero-clipped shadows.
+- **Zen 1.25.1b Sidebar Parity**: Adaptive Essentials grid (3×2 with six items), 14pt folder indentation, 2em title fade, hover-revealed Clear controls beside the hairline divider, all-Space bottom switcher, collapsible pinned section, tactile `0.985` row press, and wider shadow clearance around sidebar rows and menus.
+- **Window-Centered Command Bar**: `Cmd+T` / `Cmd+L` open a floating bar centered in the window, pointer hover is kept apart from keyboard selection, and arrow keys step through the suggestion list without rebuilding it.
+- **Profile Isolation in the Command Bar and Settings**: After switching Profile, Undo no longer brings back the previous Profile's draft, and the Settings filter resets.
+- **Sidebar Scale**: Pinned tabs, folders, folder tabs, and saved bookmarks are virtualized together with Today tabs, so mounted rows follow the viewport height, not the tab count.
+- **Per-Window Light/Dark Theming**: The sidebar and overlays follow the theme of the window they belong to.
 - **Synchronous Embedded-Surface IME Isolation**: Immediate native IME marked-text discard across Profile switches and overlay session transitions on macOS, with thread-shared `HIMC` focus-ownership guarding on Windows.
+
+### Known Issues
+- **Address-Bar Copy URL Button**: The hover copy button is visible but does not copy on this engine build; use `Cmd/Ctrl+Shift+C`.
+- **Toast Theme**: With windows in different themes, a toast may not match the window it belongs to.
 
 ## [0.3.5] - 2026-12-10
 
@@ -36,6 +58,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Improved
 - **100+ Tab Performance & 240Hz Windows**: Virtualized Today tab list, bounded per-site favicon shards, streaming JSON snapshot decoder, warm-parked overlays (`pick_kept`), 240Hz single-leader VSync frame pump, and Windows 11 150% DPI corner-seam and Compact Mode flyout fixes.
+
+### Removed
+- **Tab Tear-Off & PWA Install Entry Points**: The drag-out-of-sidebar tear-off and the menu's Install App shipped in `0.3.3`'s WebUI shell; Zan's native shell has no entry point for them yet.
 
 ## [0.3.3] - 2026-12-07
 
