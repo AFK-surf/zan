@@ -1446,13 +1446,19 @@ int main(int argc, const char **argv) {
       NSView<NSTextInputClient> *vFk = (id)boxFk.subviews.lastObject;
       [winFk makeKeyAndOrderFront:nil];
       [winFk makeFirstResponder:vFk];
-      BOOL fieldHasKeys = YES;
       if (!strict) {
         NSDate *ready = [NSDate dateWithTimeIntervalSinceNow:2.0];
         while (![[(id)vFk valueForKey:@"imeActive"] boolValue] && ready.timeIntervalSinceNow > 0) pump(0.01);
-        fieldHasKeys = [[(id)vFk valueForKey:@"imeActive"] boolValue];
       }
+      // What the host holds as the first key comes: (a) must find the field told already; (b) has not
+      // turned the run loop, so the field is still owed (imeOwed) with its frame wanted, and the host
+      // draws that frame before the key.
+      BOOL toldFk = [[(id)vFk valueForKey:@"imeActive"] boolValue];
+      BOOL owedFk = [[(id)vFk valueForKey:@"imeOwed"] boolValue];
+      BOOL frameFk = [[(id)vFk valueForKey:@"wantFrame"] boolValue];
+      BOOL fieldHasKeys = strict ? (toldFk || (owedFk && frameFk)) : toldFk;
       g_prev_omnibox_query[0] = g_last_omnibox_query[0] = '\0';
+      int fkQueries = g_omnibox_query_count;
       unsigned short fkCodes[2] = {8, 4};
       NSString *fkChars[2] = {@"c", @"h"};
       for (int k = 0; k < 2; k++) {
@@ -1472,11 +1478,14 @@ int main(int argc, const char **argv) {
       NSDate *typed = [NSDate dateWithTimeIntervalSinceNow:2.0];
       while (![[(id)vFk valueForKey:@"mirror"] isEqualToString:@"ch"] && typed.timeIntervalSinceNow > 0) pump(0.01);
       NSString *typedFk = [(id)vFk valueForKey:@"mirror"];
-      if (!fieldHasKeys || ![typedFk isEqualToString:@"ch"] ||
+      fkQueries = g_omnibox_query_count - fkQueries;
+      if (!fieldHasKeys || ![typedFk isEqualToString:@"ch"] || fkQueries != 2 ||
           !strstr(g_prev_omnibox_query, "\"query\":\"c\"") || !strstr(g_last_omnibox_query, "\"query\":\"ch\"")) {
         fprintf(stderr,
-                "FAIL: Gate 18%s — first key after push-then-show (fieldHasKeys=%d typed=%s queries=%s then %s, want 1 ch c ch)\n",
-                strict ? "b" : "a", fieldHasKeys, typedFk.UTF8String, g_prev_omnibox_query, g_last_omnibox_query);
+                "FAIL: Gate 18%s — first key after push-then-show (before the keys imeActive=%d imeOwed=%d wantFrame=%d; "
+                "typed=%s; %d queries, the last two %s then %s; want ch typed and exactly 2 queries, c then ch)\n",
+                strict ? "b" : "a", toldFk, owedFk, frameFk, typedFk.UTF8String, fkQueries, g_prev_omnibox_query,
+                g_last_omnibox_query);
         return 70 + strict;
       }
       [boxFk removeFromSuperview];
