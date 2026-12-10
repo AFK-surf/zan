@@ -1,0 +1,652 @@
+name: DIAG — Windows flyout pixels
+on:
+  push:
+    branches: [diag/win-flyout-pixels-042]
+concurrency:
+  group: diag-flyout-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch the 0.4.2 portable build pinned from the live manifest
+        shell: pwsh
+        run: |
+          $base = 'https://zan-surf.pages.dev/r/'
+          $envelope = Invoke-RestMethod "${base}releases/0.4.2/manifest.json"
+          $manifest = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.signed)) | ConvertFrom-Json
+          $zip = $manifest.platforms.'win32-x64'.archive
+          if ($manifest.version -ne '0.4.2' -or $zip.url -ne 'releases/0.4.2/Zan-0.4.2-win32-x64.zip') { throw 'Unexpected versioned release' }
+          curl.exe --fail --silent --show-error --location --retry 2 "${base}$($zip.url)" -o portable.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          $hash = (Get-FileHash portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $zip.sha256 -or $hash -ne '1a1a8aa7b7068031d975225050802ce515ad39d279e8f3a3cdf83678d0944199') { throw 'Wrong portable digest' }
+          7z x portable.zip -oportable -bso0
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          New-Item evidence -ItemType Directory
+          $zip | ConvertTo-Json | Set-Content evidence/archive.json
+      - name: Capture the desktop and inspect the live flyout geometry
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --quiet pillow pywin32 websocket-client
+          if ($LASTEXITCODE -ne 0) { throw 'Installing capture dependencies failed' }
+          Get-CimInstance Win32_VideoController | Select-Object Name,AdapterCompatibility,DriverVersion | ConvertTo-Json | Set-Content evidence/display-adapters.json
+          @'
+          from pathlib import Path
+          from ctypes import wintypes as W
+          import ctypes as C
+          import json
+          import os
+          import struct
+          import subprocess
+          import time
+
+          from PIL import Image, ImageGrab
+          import win32api
+          import win32con as K
+          import win32gui as G
+          import win32process
+
+          user = C.windll.user32
+          gdi = C.windll.gdi32
+          user.SetProcessDpiAwarenessContext(C.c_void_p(-4))
+          gdi.CreateRectRgn.restype = W.HANDLE
+          user.SetWindowRgn.argtypes = [W.HWND, W.HANDLE, W.BOOL]
+          user.GetWindowRgn.argtypes = [W.HWND, W.HANDLE]
+          gdi.GetRegionData.argtypes = [W.HANDLE, W.DWORD, C.c_void_p]
+          gdi.DeleteObject.argtypes = [W.HANDLE]
+          out = Path("evidence")
+          exe, = Path("portable").rglob("chrome.exe")
+          page = Path("probe.html").resolve()
+          page.write_text("""<title>Zan pixel probe</title><body style="background:#239b81">
+          <script>onkeydown = e => {if (e.key === "w" || e.key === "d")
+          document.body.style.background = e.key === "w" ? "#ffffff" : "#20262d";};</script>""")
+
+          # Match the production region at 150% independently of the runner's desktop DPI.
+          gdi.CreateRoundRectRgn.restype = W.HANDLE
+          gdi.PtInRegion.argtypes = [W.HANDLE, C.c_int, C.c_int]
+          ref = gdi.CreateRoundRectRgn(0, 0, 349, 400, 36, 36)
+          try:
+              spans = []
+              for y in range(19):
+                  row = [x for x in range(348) if gdi.PtInRegion(ref, x, y)]
+                  spans.append([min(row), max(row) + 1])
+              (out / "gdi-348px-at-144dpi.json").write_text(json.dumps(spans))
+          finally:
+              gdi.DeleteObject(ref)
+
+          # Test Invar's documented hardware choices and WARP with the same BGRA flags and feature levels.
+          levels = (W.DWORD * 3)(0xb000, 0xa100, 0xa000)
+          device_probe = {}
+          for label, driver, flags in [("hardware_video", 1, 0x820), ("hardware", 1, 0x20), ("warp", 5, 0x20)]:
+              device, context, level = C.c_void_p(), C.c_void_p(), W.DWORD()
+              hr = C.windll.d3d11.D3D11CreateDevice(None, driver, None, flags, levels, 3, 7,
+                                                    C.byref(device), C.byref(level), C.byref(context))
+              device_probe[label] = {"hr": f"{hr & 0xffffffff:08x}", "level": hex(level.value)}
+              if device.value:
+                  # IDXGIDevice::GetAdapter -> IDXGIAdapter::GetDesc. Use the adapter
+                  # the device actually selected, including the default HARDWARE path
+                  # when the host implements that path in software.
+                  from uuid import UUID
+                  convention = C.WINFUNCTYPE
+                  def method(obj, slot, *types):
+                      vt = C.cast(obj, C.POINTER(C.POINTER(C.c_void_p))).contents
+                      return convention(C.c_long, C.c_void_p, *types)(vt[slot])
+                  class Desc(C.Structure):
+                      _fields_ = [('name', C.c_wchar * 128), ('ids', W.DWORD * 4),
+                                  ('memory', C.c_size_t * 3), ('luid', W.DWORD * 2)]
+                  iid = C.create_string_buffer(UUID("54ec77fa-1377-44e6-8c32-88fd5f44c84c").bytes_le)
+                  dxgi, adapter, desc = C.c_void_p(), C.c_void_p(), Desc()
+                  if method(device, 0, C.c_void_p, C.POINTER(C.c_void_p))(device, iid, C.byref(dxgi)) == 0:
+                      if method(dxgi, 7, C.POINTER(C.c_void_p))(dxgi, C.byref(adapter)) == 0:
+                          if method(adapter, 8, C.c_void_p)(adapter, C.byref(desc)) == 0:
+                              device_probe[label].update(adapter=desc.name, vendor=hex(desc.ids[0]), device=hex(desc.ids[1]))
+                          method(adapter, 2)(adapter)
+                      method(dxgi, 2)(dxgi)
+              for ptr in [context, device]:
+                  if ptr.value:
+                      vtable = C.cast(ptr, C.POINTER(C.POINTER(C.c_void_p))).contents
+                      C.WINFUNCTYPE(W.ULONG, C.c_void_p)(vtable[2])(ptr)
+          (out / "d3d11-probe.json").write_text(json.dumps(device_probe))
+
+          def read_region(hwnd):
+              rgn = gdi.CreateRectRgn(0, 0, 0, 0)
+              try:
+                  kind = user.GetWindowRgn(hwnd, rgn)
+                  if kind == 0:
+                      return {"kind": kind}
+                  size = gdi.GetRegionData(rgn, 0, None)
+                  data = C.create_string_buffer(size)
+                  if not size or gdi.GetRegionData(rgn, size, data) != size:
+                      raise RuntimeError("Cannot read region rectangles")
+                  header, _, count, _ = struct.unpack_from("<4I", data)
+                  return {"kind": kind, "bounds": struct.unpack_from("<4i", data, 16),
+                          "rects": list(struct.iter_unpack("<4i", data.raw[header:header + 16*count]))}
+              finally:
+                  gdi.DeleteObject(rgn)
+
+          def info(hwnd):
+              frame = W.RECT()
+              hr = C.windll.dwmapi.DwmGetWindowAttribute(W.HWND(hwnd), 9, C.byref(frame), C.sizeof(frame))
+              return {"hwnd": hwnd, "parent": G.GetParent(hwnd), "class": G.GetClassName(hwnd),
+                      "visible": bool(G.IsWindowVisible(hwnd)), "bounds": G.GetWindowRect(hwnd),
+                      "dpi": user.GetDpiForWindow(hwnd), "region": read_region(hwnd),
+                      "dwm_frame": [frame.left, frame.top, frame.right, frame.bottom] if hr == 0 else None}
+
+          def owned_windows(pid):
+              tops = []
+              G.EnumWindows(lambda h, _: tops.append(h) if win32process.GetWindowThreadProcessId(h)[1] == pid else None, None)
+              return tops
+
+          def descendants(hwnd):
+              children = []
+              G.EnumChildWindows(hwnd, lambda h, _: children.append(h), None)
+              return children
+
+          def save(label, pid):
+              windows = []
+              for top in owned_windows(pid):
+                  if G.IsWindowVisible(top):
+                      for h in [top, *descendants(top)]:
+                          windows.append(info(h))
+              shot = ImageGrab.grab().convert("RGB")
+              shot.save(out / (label + ".png"))
+              (out / (label + ".json")).write_text(json.dumps(
+                  {"windows": windows, "desktop": shot.size, "foreground": G.GetForegroundWindow(),
+                   "cursor": win32api.GetCursorPos()}, indent=2))
+              return shot
+
+          def keys(*codes):
+              for code in codes:
+                  win32api.keybd_event(code, 0, 0, 0)
+              for code in reversed(codes):
+                  win32api.keybd_event(code, 0, K.KEYEVENTF_KEYUP, 0)
+
+          def click(point):
+              win32api.SetCursorPos(point)
+              win32api.mouse_event(K.MOUSEEVENTF_LEFTDOWN, 0, 0)
+              win32api.mouse_event(K.MOUSEEVENTF_LEFTUP, 0, 0)
+
+          def shaped_sidebar(hwnd):
+              for h in descendants(hwnd):
+                  if G.IsWindowVisible(h) and G.GetClassName(h).lower().startswith("mbui") and read_region(h)["kind"] == 3:
+                      return h
+              return None
+
+          def capture(scale):
+              prefix = "scale-" + scale + "-"
+              browser = subprocess.Popen([str(exe.resolve()), "--no-first-run", "--no-default-browser-check",
+                  "--disable-background-networking", "--window-position=28,28", "--window-size=880,620",
+                  "--force-device-scale-factor=" + scale,
+                  "--user-data-dir=" + str(Path(os.environ["RUNNER_TEMP"], prefix + "profile")), page.as_uri()])
+              try:
+                  deadline = time.monotonic() + 40
+                  while time.monotonic() < deadline:
+                      tops = [h for h in owned_windows(browser.pid) if G.IsWindowVisible(h) and G.GetClassName(h) == "Chrome_WidgetWin_1"]
+                      desktop = ImageGrab.grab().convert("RGB")
+                      if tops and desktop.getpixel((680, 330)) == (35, 155, 129):
+                          break
+                      if browser.poll() is not None:
+                          raise RuntimeError(f"Browser exited with {browser.returncode}")
+                      time.sleep(.35)
+                  else:
+                      raise RuntimeError("No desktop probe pixels")
+                  top = tops[0]
+                  G.SetWindowPos(top, 0, 35, 35, 930, 660, K.SWP_NOZORDER)
+                  time.sleep(.55)
+                  page_point = (690, 330)
+                  click(page_point)
+                  time.sleep(.25)
+                  save(prefix + "docked", browser.pid)
+                  keys(K.VK_CONTROL, K.VK_SHIFT, ord("S"))
+                  time.sleep(.85)
+                  left, upper = G.ClientToScreen(top, (0, 0))
+                  for background, key, rgb in [("white", "W", (255,255,255)), ("dark", "D", (32,38,45))]:
+                      click(page_point)
+                      keys(ord(key))
+                      time.sleep(.85)
+                      shot = save(prefix + background + "-closed", browser.pid)
+                      if shot.getpixel(page_point) != rgb or shaped_sidebar(top):
+                          raise RuntimeError("Unexpected closed state or page color")
+                      edge_y = upper + 185
+                      for x in [left + dx for dx in (6, 3, 8, 10, 2, 12, 1)]:
+                          win32api.SetCursorPos((x, edge_y))
+                          time.sleep(.38)
+                          child = shaped_sidebar(top)
+                          if child:
+                              break
+                      if not child:
+                          raise RuntimeError(f"No shaped flyout at client edge {left}")
+                      # The cursor stays on the shown card after the hover animation.
+                      cr = G.GetWindowRect(child)
+                      win32api.SetCursorPos((cr[0]+32, cr[1]+120))
+                      time.sleep(.5)
+                      save(prefix + background + "-open", browser.pid)
+                      if shaped_sidebar(top) != child:
+                          raise RuntimeError("Flyout did not remain open")
+                      if scale == "1":
+                          # Temporary OS-only A/B: keep the application and its shadow
+                          # as shipped, give the child the 8 DIP settled shadow radius.
+                          # Save and restore the original region, including its hit shape.
+                          original = gdi.CreateRectRgn(0, 0, 0, 0)
+                          if user.GetWindowRgn(child, original) != 3:
+                              gdi.DeleteObject(original)
+                              raise RuntimeError("Original rounded region missing")
+                          width, height = cr[2]-cr[0], cr[3]-cr[1]
+                          smaller = gdi.CreateRoundRectRgn(0, 0, width+1, height+1, 16, 16)
+                          if not user.SetWindowRgn(child, smaller, True):
+                              gdi.DeleteObject(original)
+                              gdi.DeleteObject(smaller)
+                              raise RuntimeError("Cannot install diagnostic region")
+                          try:
+                              C.windll.dwmapi.DwmFlush()
+                              time.sleep(.15)
+                              save(prefix + background + "-matched-radius-8", browser.pid)
+                          finally:
+                              if not user.SetWindowRgn(child, original, True):
+                                  gdi.DeleteObject(original)
+                                  raise RuntimeError("Cannot restore production region")
+                      # Diagnostic ablation only: expose the surfaces immediately behind the child.
+                      G.ShowWindow(child, K.SW_HIDE)
+                      C.windll.dwmapi.DwmFlush()
+                      save(prefix + background + "-hidden-child", browser.pid)
+                      G.ShowWindow(child, K.SW_SHOWNA)
+                      if scale == "1.5":
+                          # The stock 8 DIP compositor shadow has a 12 physical-pixel
+                          # radius here. Discover its inner straight edges independently
+                          # on the previous child-hidden frame, then align the HRGN.
+                          hidden = Image.open("evidence/" + prefix + background + "-hidden-child.png").convert("RGB")
+                          right = next(x for x in range(cr[2], left+600) if hidden.getpixel((x,upper+165))!=rgb)
+                          top_edge = next(y for y in range(upper+1,upper+60) if hidden.getpixel((left+145,y))==rgb)
+                          w = cr[2]-cr[0]
+                          origin = G.ClientToScreen(G.GetParent(child),(0,0))
+                          for rx in [right, right+1]:
+                              G.SetWindowPos(child,0,rx-w-origin[0],top_edge-origin[1],0,0,
+                                             K.SWP_NOSIZE|K.SWP_NOZORDER|K.SWP_NOACTIVATE)
+                              C.windll.dwmapi.DwmFlush()
+                              save(prefix+background+"-aligned12-"+str(rx-right), browser.pid)
+                          G.SetWindowPos(child,0,cr[0]-origin[0],cr[1]-origin[1],0,0,
+                                         K.SWP_NOSIZE|K.SWP_NOZORDER|K.SWP_NOACTIVATE)
+                      if background == "dark":
+                          click((cr[0]+23, cr[1]+20))
+                          time.sleep(.28)
+                          save(prefix + "menu", browser.pid)
+                          keys(K.VK_ESCAPE)
+                      win32api.SetCursorPos(page_point)
+                      time.sleep(.8)
+                  click(page_point)
+                  keys(K.VK_CONTROL, K.VK_SHIFT, ord("C"))
+                  time.sleep(.32)
+                  save(prefix + "toast", browser.pid)
+                  time.sleep(2.5)
+                  keys(K.VK_CONTROL, ord("T"))
+                  time.sleep(.48)
+                  save(prefix + "ctrl-t", browser.pid)
+                  # Dye only the top-level non-client border for a causal pixel control.
+                  # This runs after the ordinary captures. Give the request to the browser
+                  # frame (not the child). The short-lived process owns this temporary state.
+                  keys(K.VK_ESCAPE)
+                  click(page_point)
+                  time.sleep(.6)
+                  save(prefix + "outer-before-color", browser.pid)
+                  tint = W.DWORD(0x00d000e0)
+                  hr = C.windll.dwmapi.DwmSetWindowAttribute(W.HWND(top), 34, C.byref(tint), C.sizeof(tint))
+                  (out / (prefix + "outer-color-result.json")).write_text(json.dumps({"hr": hr}))
+                  C.windll.dwmapi.DwmFlush()
+                  time.sleep(.3)
+                  save(prefix + "outer-after-color", browser.pid)
+              except Exception:
+                  save(prefix + "failure", browser.pid)
+                  raise
+              finally:
+                  if browser.poll() is None:
+                      browser.terminate()
+                      browser.wait(timeout=5)
+
+          errors = []
+          for scale in ("1", "1.5"):
+              try:
+                  capture(scale)
+              except Exception as ex:
+                  print(f"Scale {scale}: {ex}", flush=True)
+                  errors.append(str(ex))
+          if errors:
+              raise RuntimeError(errors)
+          '@ | Set-Content -Encoding utf8 probe.py
+          python probe.py
+          exit $LASTEXITCODE
+      - name: Test the Invar clear child above an animated opaque HWND
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import ctypes as C, json, os, sys, time
+          import pythoncom
+          import win32api as A, win32con as K, win32gui as G
+          from PIL import Image, ImageGrab
+
+          C.windll.user32.SetProcessDpiAwarenessContext(C.c_void_p(-4))
+          pythoncom.CoInitialize()
+          out = Path("evidence")
+          libpath, = Path("portable").rglob("zan_invar_shell.dll")
+          os.add_dll_directory(str(libpath.resolve().parent))
+          dll = C.CDLL(str(libpath.resolve()))
+          if dll.zan_invar_init(1) <= 0: raise RuntimeError("ABI init failed")
+          class Vtable(C.Structure):
+              _fields_ = [("size",C.c_uint32),("reserved",C.c_uint32),("callbacks",C.c_void_p*3)]
+          vt = Vtable(); vt.size = C.sizeof(vt)
+          dll.zan_invar_native_view.restype = C.c_void_p
+          sid = dll.zan_invar_attach(b"toast", 5, 1, C.byref(vt), None)
+          if "--deny" in sys.argv:
+              print("DComp disabled, strict clear attach",sid)
+              if sid > 0: raise RuntimeError("Opaque fallback leaked into clear experiment")
+              sys.exit(0)
+          if sid <= 0: raise RuntimeError("Transparent attach unavailable")
+          child = dll.zan_invar_native_view(sid)
+          if "--browser" in sys.argv:
+              import subprocess, urllib.request
+              import websocket, win32process
+              mode = sys.argv[-1]
+              profile = Path(os.environ['RUNNER_TEMP'], 'alpha-browser-' + mode)
+              html = Path("moving-colors.html").resolve()
+              html.write_text("""<title>Animated page behind Invar</title><body style="margin:0">
+              <script>function frame(t){document.body.style.background =
+              Math.floor(t/700)%2 ? "rgb(200,32,56)" : "rgb(32,88,208)"; requestAnimationFrame(frame);}
+              requestAnimationFrame(frame);</script>""")
+              exe, = Path("portable").rglob("chrome.exe")
+              args = [str(exe.resolve()), "--no-first-run", "--no-default-browser-check",
+                      "--disable-background-networking", "--window-position=25,25", "--window-size=930,660",
+                      "--remote-debugging-port=0", "--user-data-dir="+str(profile), html.as_uri()]
+              if mode == 'off': args.insert(1, "--disable-gpu")
+              if mode == 'warp':
+                  args[1:1] = ["--ignore-gpu-blocklist", "--use-gl=angle", "--use-angle=d3d11-warp", "--enable-gpu-rasterization"]
+              proc = subprocess.Popen(args)
+              def wait_for(test, timeout):
+                  deadline = time.monotonic()+timeout
+                  while time.monotonic()<deadline:
+                      G.PumpWaitingMessages()
+                      result = test()
+                      if result: return result
+                      time.sleep(.05)
+                  raise RuntimeError("Timed out waiting for " + test.__name__)
+              def browser_window():
+                  tops=[]
+                  G.EnumWindows(lambda h,_: tops.append(h) if G.IsWindowVisible(h) and
+                      win32process.GetWindowThreadProcessId(h)[1] == proc.pid and G.GetClassName(h)=="Chrome_WidgetWin_1" else None, None)
+                  return tops[0] if tops else None
+              try:
+                  top=wait_for(browser_window,30)
+                  port_file=profile/"DevToolsActivePort"
+                  wait_for(port_file.is_file,10)
+                  port, path=port_file.read_text().splitlines()[:2]
+                  ws=websocket.create_connection("ws://127.0.0.1:"+port+path,suppress_origin=True,timeout=6)
+                  ws.send(json.dumps({"id":1,"method":"SystemInfo.getInfo"}))
+                  gpu=json.loads(ws.recv())["result"]["gpu"]; ws.close()
+                  def marker():
+                      im=ImageGrab.grab().convert("RGB")
+                      return im.getpixel((760,260)) in [(200,32,56),(32,88,208)]
+                  wait_for(marker,20)
+                  G.SetParent(child,top)
+                  if G.GetParent(child)!=top: raise RuntimeError("Browser parent mismatch")
+                  origin=G.ClientToScreen(top,(0,0))
+                  G.SetWindowPos(child,K.HWND_TOP,490-origin[0],205-origin[1],250,100,K.SWP_NOACTIVATE|K.SWP_SHOWWINDOW)
+                  packet=json.dumps({"toastOnly":True,"toast":{"message":"Probe","fill":0xffdd88ff,"pad":12}}).encode()
+                  dll.zan_invar_push_snapshot(sid,packet,len(packet))
+                  phases=[]
+                  def phase():
+                      dll.zan_invar_tick()
+                      im=ImageGrab.grab().convert("RGB")
+                      bg=im.getpixel((760,260))
+                      if im.getpixel((660,250)) != (255,221,136) or bg not in [(200,32,56),(32,88,208)]:return
+                      label='red' if bg[0]==200 else 'blue'
+                      if not phases or phases[-1]!=label:
+                          phases.append(label)
+                          im.save(out/f"browser-{mode}-{len(phases)}-{label}.png")
+                      return len(phases)>=3
+                  wait_for(phase,12)
+                  children=[]
+                  G.EnumChildWindows(top,lambda h,_:children.append({"hwnd":h,"parent":G.GetParent(h),
+                      "class":G.GetClassName(h),"pid":win32process.GetWindowThreadProcessId(h)[1],
+                      "visible":bool(G.IsWindowVisible(h)),"bounds":G.GetWindowRect(h)}),None)
+                  (out/f"browser-{mode}.json").write_text(json.dumps({"top":top,"child":child,
+                      "childIsTopSibling":G.GetTopWindow(top)==child, "children":children,"phases":phases,
+                      "args":args[1:-1],"featureStatus":gpu["featureStatus"],"auxAttributes":gpu["auxAttributes"], "devices":gpu["devices"]},indent=2))
+              finally:
+                  G.SetParent(child,0)
+                  dll.zan_invar_detach(sid)
+                  if proc.poll() is None: proc.terminate()
+              sys.exit(0)
+
+          shade = [0]
+          def paint(hwnd, msg, wp, lp):
+              if msg == K.WM_PAINT:
+                  dc, ps = G.BeginPaint(hwnd)
+                  brush = G.CreateSolidBrush(shade[0])
+                  G.FillRect(dc, G.GetClientRect(hwnd), brush)
+                  G.DeleteObject(brush)
+                  G.EndPaint(hwnd, ps)
+                  return 0
+              return G.DefWindowProc(hwnd,msg,wp,lp)
+          wc=G.WNDCLASS(); wc.hInstance=A.GetModuleHandle(None); wc.lpszClassName="ZanOpaqueDiagnostic";wc.lpfnWndProc=paint
+          G.RegisterClass(wc)
+          parent=G.CreateWindowEx(0,wc.lpszClassName,"Diagnostic opaque parent",K.WS_POPUP | K.WS_VISIBLE,
+                                  80,80,350,180,0,0,wc.hInstance,None)
+          G.SetParent(child,parent)
+          G.SetWindowPos(child,0,40,35,250,100,K.SWP_SHOWWINDOW)
+          snap=json.dumps({"toastOnly":True,"toast":{"message":"Probe","fill":0xffdd88ff,"pad":12}}).encode()
+          dll.zan_invar_push_snapshot(sid,snap,len(snap))
+          def pump(sec):
+              end=time.monotonic()+sec
+              while time.monotonic()<end:
+                  G.PumpWaitingMessages();dll.zan_invar_tick();time.sleep(.008)
+          pump(.55)
+          for name,col in [("red",(200,32,56)),("blue",(32,88,208)),("red-repeat",(200,32,56))]:
+              shade[0]=A.RGB(*col)
+              G.InvalidateRect(parent,None,True)
+              G.UpdateWindow(parent)
+              pump(.18)
+              C.windll.dwmapi.DwmFlush()
+              im=ImageGrab.grab().convert("RGB").crop((80,80,430,260))
+              im.save(out/f"opaque-parent-{name}.png")
+              if im.getpixel((8,8))!=col: raise RuntimeError("Parent color marker failed")
+          positive=ImageGrab.grab().convert("RGB")
+          r=G.GetWindowRect(child);on=C.c_int()
+          C.windll.dwmapi.DwmIsCompositionEnabled(C.byref(on))
+          facts={"strictClearAttach":sid,"dwm":on.value,"parentBounds":G.GetWindowRect(parent),
+                 "childBounds":r,"parentExStyle":G.GetWindowLong(parent,K.GWL_EXSTYLE),
+                 "childExStyle":G.GetWindowLong(child,K.GWL_EXSTYLE), "parentStyle":G.GetWindowLong(parent,K.GWL_STYLE)}
+          (out/"opaque-parent.json").write_text(json.dumps(facts))
+          dll.zan_invar_detach(sid)
+          G.DestroyWindow(parent)
+          '@ | Set-Content -Encoding utf8 alpha.py
+          $env:MBUI_ALLOW_OPAQUE_CLEAR = $null
+          $env:MBUI_NO_DCOMP = '1'
+          python alpha.py --deny
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MBUI_NO_DCOMP = $null
+          python alpha.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rc = 0
+          foreach ($mode in 'warp','off') {
+            python alpha.py --browser $mode
+            if ($LASTEXITCODE -ne 0) { $rc = 1 }
+          }
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-desktop-evidence
+          path: evidence
+          retention-days: 7
+
+  device-rebuild:
+    runs-on: windows-2022
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/invar
+          ref: f34188c137c25103e48f3828e7584572d3c446c9
+          persist-credentials: false
+      - name: Compile the pinned renderer with its native test harness
+        shell: pwsh
+        run: |
+          @'
+          // Build in packages/host/tests of f34188c, using the win_vbuf_test link inputs.
+          #define main invar_existing_vbuf_tests
+          #include "win_vbuf_test.cpp"
+          #undef main
+
+          static int present_probe(int wid, double red) {
+            rw = &render_wins[wid];
+            if (!dev || !ctx || !chain) return -1;
+            mb_render_set_size(120, 120, 120.0, 120.0, 1.0);
+            float rect[MB_INST];
+            fill_p0_rect(rect, 0, 0, 120, 120, 0, red, .2, .3, 1, 0);
+            mb_host_render_dirty(0, 0, 120, 120);
+            return mb_render_present_opts(rect, 1, 0.0, 0.0, 0.0, 1);
+          }
+
+          int main(int argc, char** argv) {
+            const int strict = argc == 2 && strcmp(argv[1], "strict") == 0;
+            SetEnvironmentVariableW(L"MBUI_ALLOW_OPAQUE_CLEAR", NULL);
+            SetEnvironmentVariableW(L"MBUI_NO_DCOMP", NULL);
+            HWND primary = CreateWindowExW(0, L"STATIC", L"Rebuild control", WS_POPUP|WS_VISIBLE,
+                                            30, 30, 520, 200, NULL, NULL, NULL, NULL);
+            HWND side = CreateWindowExW(0, L"STATIC", L"Sidebar", WS_CHILD|WS_VISIBLE,
+                                        0, 0, 120, 120, primary, NULL, NULL, NULL);
+            HWND sibling = CreateWindowExW(0, L"STATIC", L"Opaque sibling", WS_CHILD|WS_VISIBLE,
+                                           200, 0, 120, 120, primary, NULL, NULL, NULL);
+            if (!primary || !side || !sibling || !mb_render_init(primary) || !dcomp ||
+                !mb_render_open_ex(1, side, strict) || !mb_render_open_ex(2, sibling, 0)) return 2;
+            const int before_side = present_probe(1, .9), before_sibling = present_probe(2, .8);
+            if (before_side != 1 || before_sibling != 1) return 3;
+            rw = &render_wins[0];
+            const uint32_t before = dev_rebuild_count;
+            // This process's renderer only: enter the same handler as DEVICE_REMOVED.
+            // No OS-wide reset or driver change. DComp stays unavailable across retries.
+            SetEnvironmentVariableW(L"MBUI_NO_DCOMP", L"1");
+            win_handle_device_lost();
+            for (int attempt = 0; attempt < 2 && !dev; ++attempt) {
+              Sleep(450);
+              win_device_rebuild();
+            }
+            const int after_side = present_probe(1, .25), after_sibling = present_probe(2, .35);
+            const uint32_t rebuilds = dev_rebuild_count - before;
+            printf("REBUILD policy=%s before=%d/%d after=%d/%d completed=%u device=%d dcomp=%d bothHwndLive=%d\n",
+                   strict ? "strict" : "opaque", before_side, before_sibling, after_side, after_sibling,
+                   rebuilds, dev != NULL, dcomp != NULL, IsWindow(side) && IsWindow(sibling));
+            return strict ? (rebuilds == 0 && !dev && after_side == -1 && after_sibling == -1 ? 0 : 4)
+                          : (rebuilds == 1 && dev && after_side == 1 && after_sibling == 1 ? 0 : 5);
+          }
+          '@ | Set-Content -Encoding utf8 packages/host/tests/zan_rebuild.cpp
+      - name: Exercise renderer recovery with two live child windows
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /utf-8 /Ipackages/host/native packages/host/tests/zan_rebuild.cpp /Fe:rebuild.exe /link d3d11.lib d3dcompiler.lib dcomp.lib dwmapi.lib dxgi.lib gdi32.lib user32.lib windowscodecs.lib ole32.lib
+          if errorlevel 1 exit /b 1
+          rebuild.exe opaque
+          if errorlevel 1 exit /b 1
+          rebuild.exe strict
+
+  session-sample:
+    runs-on: windows-2022
+    timeout-minutes: 3
+    steps:
+      - name: Prepare the per-process WARP and DComp sampler
+        shell: pwsh
+        run: |
+          @'
+          #include <windows.h>
+          #include <d3d11.h>
+          #include <dcomp.h>
+          #include <cstdio>
+          int main() {
+            HWND w = CreateWindowW(L"STATIC", L"DComp probe", WS_POPUP, 0, 0, 80, 80, 0, 0, 0, 0);
+            if (!w) return 1;
+            auto start = GetTickCount64();
+            puts("elapsed_ms,d3d,dxgi,dcomp,target,commit,removed");
+            for (;;) {
+              ID3D11Device *dev = nullptr;
+              IDXGIDevice *dxgi = nullptr;
+              IDCompositionDevice *dc = nullptr;
+              IDCompositionTarget *target = nullptr;
+              HRESULT d3d = D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                               nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr);
+              HRESULT q = E_PENDING, d = E_PENDING, t = E_PENDING, c = E_PENDING;
+              if (SUCCEEDED(d3d)) q = dev->QueryInterface(IID_PPV_ARGS(&dxgi));
+              if (SUCCEEDED(q)) d = DCompositionCreateDevice(dxgi,IID_PPV_ARGS(&dc));
+              if (SUCCEEDED(d)) t = dc->CreateTargetForHwnd(w,TRUE,&target);
+              if (SUCCEEDED(t)) c = dc->Commit();
+              printf("%llu,%08lx,%08lx,%08lx,%08lx,%08lx,%08lx\n",GetTickCount64()-start,
+                     d3d,q,d,t,c,dev ? dev->GetDeviceRemovedReason() : E_PENDING);
+              fflush(stdout);
+              if (target) target->Release();
+              if (dc) dc->Release();
+              if (dxgi) dxgi->Release();
+              if (dev) dev->Release();
+              if (GetTickCount64()-start >= 22000) break;
+              Sleep(100);
+            }
+          }
+          '@ | Set-Content sample.cpp
+      - name: Build sampler
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /O2 sample.cpp /link d3d11.lib dxgi.lib dcomp.lib user32.lib
+      - name: Sample around available runner session transitions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item real-session -ItemType Directory -Force | Out-Null
+          $env:MBUI_NO_DCOMP = $null
+          $p = Start-Process ./sample.exe -PassThru -RedirectStandardOutput real-session/samples.csv
+          Start-Sleep -Seconds 2
+          $session = (Get-Process -Id $PID).SessionId
+          "session=$session name=$env:SESSIONNAME" | Out-File real-session/triggers.txt
+          query session 2>&1 | Out-File real-session/triggers.txt -Append
+          $tscon = Get-Command tscon.exe -ErrorAction SilentlyContinue
+          if ($tscon) {
+            & $tscon.Source $session /dest:console 2>&1 | Out-File real-session/triggers.txt -Append
+            "tscon exit=$LASTEXITCODE" | Out-File real-session/triggers.txt -Append
+          }
+          $client = New-Object Net.Sockets.TcpClient
+          try { $t = $client.ConnectAsync('127.0.0.1',3389); $t.Wait(1000) | Out-Null } catch {}
+          "RDP loopback listening=$($client.Connected)" | Out-File real-session/triggers.txt -Append
+          $client.Dispose()
+          $svc = Get-Service UxSms -ErrorAction SilentlyContinue
+          "UxSms service present=$([bool]$svc) stoppable=$($svc.CanStop)" | Out-File real-session/triggers.txt -Append
+          if ($svc -and $svc.CanStop) {
+            try { Stop-Service UxSms -ErrorAction Stop; Start-Sleep -Milliseconds 500 } finally { Start-Service UxSms }
+          }
+          $dxcap = Get-Command dxcap.exe -ErrorAction SilentlyContinue
+          if (!$dxcap) {
+            $dxcap = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxcap.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.DirectoryName -match 'x64$' } | Select-Object -First 1
+          }
+          if ($dxcap) {
+            $exe = if ($dxcap.Source) { $dxcap.Source } else { $dxcap.FullName }
+            & $exe -forcetdr 2>&1 | Out-File real-session/triggers.txt -Append
+            "dxcap exit=$LASTEXITCODE" | Out-File real-session/triggers.txt -Append
+          } else { "dxcap unavailable" | Out-File real-session/triggers.txt -Append }
+          $p.WaitForExit(30000) | Out-Null
+          if (!$p.HasExited -or $p.ExitCode -ne 0) { throw 'Sampler failed' }
+          Get-Content real-session/triggers.txt
+          $rows = @(Import-Csv real-session/samples.csv)
+          $bad = @($rows | Where-Object { $_.d3d -eq '00000000' -and $_.dcomp -ne '00000000' })
+          "Samples=$($rows.Count) elapsedMs=$($rows[-1].elapsed_ms) D3D-success-DComp-create-failed=$($bad.Count)"
+          if ($rows.Count -lt 5) { throw 'Too few samples' }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-session-dcomp
+          path: real-session
+          retention-days: 7
