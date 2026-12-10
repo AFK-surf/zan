@@ -6,17 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Planned for `0.4.2`, with the next Chromium 160 engine build.
+## [0.4.2] - 2026-12-10
+
+### Engine
+- Chromium `160.0.8195.19` Stable (`21/24` minimal patches), rebuilt: Windows without the separate renderer DLL, macOS with local symbols stripped from the framework.
 
 ### Added
 - **Update Progress**: Settings → About shows the download's percent with its version and size (or "Downloading…" when the size is not known), then "Preparing update…", in place of a long "Checking…". It takes effect for updates downloaded by a build that has it: the update after `0.4.2`, not the update to it.
-- **Windows Identity of the Browser Process**: The browser's own executable carries Zan's product name and icon, with AFK-surf as publisher, in its file properties. Its file name and taskbar grouping do not change.
+- **Windows Identity of the Browser Process**: The browser's own executable carries Zan's product name and icon, with AFK-surf as the company name, in its file properties. Its file name and taskbar grouping do not change.
 
 ### Changed
-- **Windows Download Size**: Planned: build without the separate renderer DLL to reduce the Windows download. The resulting installer size is not yet measured.
+- **Download Size**: The Windows installer is 164.6 MB (240.3 MB in `0.4.1`) and the Windows zip 223.5 MB (331.9 MB); the macOS DMG is 189.5 MB (219.4 MB). From `0.4.1`, the updater normally downloads a 16.8 MB patch on Windows or an 11.0 MB patch on macOS. Versions `0.3.5` through `0.4.0` use the full update archive. Users on older releases can download the current installer.
 
 ### Fixed
 - **Hover Sidebar on Windows**: The floating sidebar no longer collapses when the pointer is thrown to the screen edge beside it, no longer shifts its content off the window edge at the moment it is pinned, and can be revealed again after it is collapsed from its own button.
+
+### Known Issues
+- **Early Keys After `Cmd+T`**: as in `0.4.1`.
 
 ## [0.4.1] - 2026-12-10
 
