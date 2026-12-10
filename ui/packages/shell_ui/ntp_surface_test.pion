@@ -196,3 +196,61 @@ test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast
   debug_assert(cy + ch <= 240.5, "short 320x240 NTP card with Keyboard Hints must fit inside viewport (got bottom=\{cy + ch})")
   t_short.dispose()
 }
+
+test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AEB) even while process-global lg::is_dark is false" {
+  lg::set_dark(Some(false))
+  let dark_sig = signals::signal(true)
+  let sug = signals::signal_by(
+    proto::OmniSuggestState::{
+      open: true,
+      query: "",
+      items: [
+        proto::OmniSuggestItem::{
+          category: proto::OmniSuggestCategory::SwitchTab,
+          title: "GitHub",
+          url: "https://github.com/",
+          subtitle: "https://github.com/",
+          badge_label: "Tab",
+          section_title: "Open Tabs",
+          tab_id: "1",
+          visits: 0,
+          score: 100.0,
+        },
+      ],
+      selected: 0,
+      touched: true,
+    },
+    same=fn(_a, _b) { false },
+  )
+  let f = ui::Field::new()
+  let base = ntp_test_model(f, sug)
+  let m = ShellModel::{ ..base, dark: fn() { dark_sig.get() } }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_ntp_surface(root, m, fn(_i) { () }) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  let (rx, ry, rw, rh) = t.get(view::Role::Region, label="Command Bar").rect
+  let mut saw_dark_card = false
+  for dr in t.drawn_rects() {
+    let (dx, dy, dw, dh, fill) = dr
+    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0x1A1A1AEBL {
+      saw_dark_card = true
+    }
+  }
+  debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar ground 0x1A1A1AEB even when global lg::is_dark() is false")
+  debug_assert(t.contrast_faults().length() == 0, "per-surface Dark Command Bar contrast_faults == 0 under global Light")
+  dark_sig.set(false)
+  t.draw()
+  let mut saw_light_card = false
+  for dr in t.drawn_rects() {
+    let (dx, dy, dw, dh, fill) = dr
+    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0xFFFFFFF2L {
+      saw_light_card = true
+    }
+  }
+  debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light 0xFFFFFFF2 with contrast=0")
+  t.dispose()
+}

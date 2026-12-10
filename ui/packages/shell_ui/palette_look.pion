@@ -18,8 +18,12 @@ import "view"
 ///| The palette's quiet ink (trailing actions, a site's host, shortcuts): the surface ink at 66%, which reads as
 ///| Arc's quiet trailing text and still reaches 4.5:1 on the palette's solid card in both appearances (the ink
 ///| itself flips with the appearance, so one alpha serves both).
+pub fn shell_palette_ink_quiet_for(dark : Bool) -> Int64 {
+  lg::alpha(lg::surface_for(dark).ink, 0.66)
+}
+
 pub fn shell_palette_ink_quiet() -> Int64 {
-  lg::alpha(lg::surface().ink, 0.66)
+  shell_palette_ink_quiet_for(lg::is_dark())
 }
 
 ///| The one palette placeholder (Arc's Cmd+T and Cmd+K bars read the same).
@@ -31,19 +35,19 @@ pub let PALETTE_ROW_H : Double = 45.0
 ///| Selected-row fill: the active Space's color, deepened toward black until white text on it reaches 4.5:1
 ///| (Arc fills the selected row with the Space theme color). Always opaque.
 pub fn shell_palette_selected(model : ShellModel) -> Int64 {
-  shell_palette_fill_for(shell_space_accent(model))
+  shell_palette_fill_for(shell_space_accent(model), dark=model.dark())
 }
 
 ///| The selected-row fill for an accent (see `shell_palette_selected`): Zen's selected result, its accent button
 ///| color (a neutral Space's is Zen's default blue), over the dark card at 42% in dark, deepened in light until white
 ///| text reaches 4.5:1 (Zen's own light blue does not).
-pub fn shell_palette_fill_for(accent : Int64) -> Int64 {
+pub fn shell_palette_fill_for(accent : Int64, dark~ : Bool = lg::is_dark()) -> Int64 {
   let raw = (accent & 0xFFFFFF00L) | 0xFFL
   let ch = fn(shift : Int) -> Int64 { (raw >> shift) & 0xFFL }
   let hi = if ch(24) > ch(16) { if ch(24) > ch(8) { ch(24) } else { ch(8) } } else if ch(16) > ch(8) { ch(16) } else { ch(8) }
   let lo = if ch(24) < ch(16) { if ch(24) < ch(8) { ch(24) } else { ch(8) } } else if ch(16) < ch(8) { ch(16) } else { ch(8) }
   let hue = if hi - lo < 48L { 0x3B82F6FFL } else { raw }
-  let base = if lg::is_dark() { shell_mix(0x1A1A1AFFL, hue, 0.42) } else { hue }
+  let base = if dark { shell_mix(0x1A1A1AFFL, hue, 0.42) } else { hue }
   let mut c = base
   let mut i = 0
   while i < 12 && ui::contrast_ratio(c, 0xFFFFFFFFL) < 4.5 {
@@ -70,8 +74,14 @@ pub fn shell_palette_field_row(
   leading_host~ : () -> String = fn() { "" },
   scope_by~ : () -> String = fn() { "" },
   switch_pill~ : () -> Bool = fn() { false },
-  pill_bg~ : () -> Int64 = fn() { shell_palette_fill_for(0x3B82F6FFL) },
+  pill_bg? : () -> Int64,
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> Unit {
+  let pal_surface = fn() -> lg::SurfacePalette { lg::surface_for(dark_by()) }
+  let eff_pill_bg = match pill_bg {
+    Some(f) => f
+    None => fn() { shell_palette_fill_for(0x3B82F6FFL, dark=dark_by()) }
+  }
   let _ = parent.box(fn(in_row : view::View) -> Unit {
     let _ = in_row
     .row(view::Live::Is(true))
@@ -89,10 +99,10 @@ pub fn shell_palette_field_row(
     let _ = in_row.box(fn(lead : view::View) -> Unit {
       let _ = lead.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).rigid().center()
       lead.show(has_site, at_once=true, fn(s : view::View) -> Unit {
-        let _ = shell_favicon_tile(s, leading_host, size=SP_20, scope_by=scope_by)
+        let _ = shell_favicon_tile(s, leading_host, size=SP_20, scope_by=scope_by, dark_by=dark_by)
       })
       lead.show(fn() { !has_site() }, at_once=true, fn(g : view::View) -> Unit {
-        let _ = shell_icon(g, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface().ink_secondary })
+        let _ = shell_icon(g, ICON_SEARCH, size=IC_LG, color_by=fn() { pal_surface().ink_secondary })
       })
     })
     // Zen's "Switch to tab:" Accent pill (shown in the input bar when arrowing onto an open tab).
@@ -103,7 +113,7 @@ pub fn shell_palette_field_row(
       .padding(view::Live::Is((SP_8, SP_0, SP_8, SP_0)))
       .radius(view::Live::Is(SP_6))
       .center()
-      .ground(view::Live::By(pill_bg))
+      .ground(view::Live::By(eff_pill_bg))
       .says(view::Live::Is(Some(view::said(view::Role::Text, label="Switch to tab:"))))
       let _ = <ui::Text
         in={pill_wrap}
@@ -130,7 +140,11 @@ pub fn shell_palette_field_row(
         max_lines=1,
         enter_sends=true,
         label=label,
-        colors_by=fn() { (lg::surface().ink, shell_palette_ink_quiet(), lg::surface().accent) },
+        colors_by=fn() {
+          let d = dark_by()
+          let s = lg::surface_for(d)
+          (s.ink, shell_palette_ink_quiet_for(d), s.accent)
+        },
         submitted=submitted,
         edited?=edited,
         edit?=edit,
@@ -154,22 +168,23 @@ pub fn shell_palette_field_row(
           .points(view::Live::Is(false))
           .center()
           .ground(view::Live::By(fn() {
+            let s = pal_surface()
             if info_open() {
-              lg::surface().card_secondary
+              s.card_secondary
             } else {
-              lg::over(lg::surface().card, lg::alpha(lg::surface().row_hover, hover_t()))
+              lg::over(s.card, lg::alpha(s.row_hover, hover_t()))
             }
           }))
           .edge(view::Live::By(fn() {
-            (lg::hairline_w, if lg::is_dark() { 0xFFFFFF18L } else { 0x00000010L })
+            (lg::hairline_w, if dark_by() { 0xFFFFFF18L } else { 0x00000010L })
           }))
           .shadow(view::Live::By(fn() {
-            if lg::is_dark() { (2.0, 1.0, 0x00000030L) } else { (2.0, 1.0, 0x00000012L) }
+            if dark_by() { (2.0, 1.0, 0x00000030L) } else { (2.0, 1.0, 0x00000012L) }
           }))
           .shadow_outside(view::Live::Is(true))
           shell_press(face, fn() { btn.pressed() })
           shell_focus_ring(face, fn() { btn.focus_shown() }, SP_16)
-          let _ = shell_icon(face, ICON_INFO, size=IC_MD, color_by=fn() { lg::surface().ink_secondary })
+          let _ = shell_icon(face, ICON_INFO, size=IC_MD, color_by=fn() { pal_surface().ink_secondary })
         })
       },
     )
@@ -177,30 +192,35 @@ pub fn shell_palette_field_row(
 }
 
 ///| Hairline under the field (Zen's, 10pt in from the card's sides: 7% ink).
-pub fn shell_palette_rule(parent : view::View) -> Unit {
+pub fn shell_palette_rule(parent : view::View, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   let _ = parent.box(fn(rule : view::View) -> Unit {
     let _ = rule
     .height(view::Live::Is(Some(1.0)))
     .rigid()
     .margin(view::Live::Is((SP_10, SP_0, SP_10, SP_10)))
-    .ground(view::Live::By(fn() { if lg::is_dark() { 0xFFFFFF14L } else { 0x00000012L } }))
+    .ground(view::Live::By(fn() { if dark_by() { 0xFFFFFF14L } else { 0x00000012L } }))
   })
 }
 
 ///| The leading 24pt glyph for a row that is not a site: a monochrome glyph on a quiet plate (white over the
 ///| selected fill).
-pub fn shell_palette_glyph(parent : view::View, icon_by : () -> String, selected : () -> Bool) -> Unit {
+pub fn shell_palette_glyph(
+  parent : view::View,
+  icon_by : () -> String,
+  selected : () -> Bool,
+  dark_by~ : () -> Bool = lg::is_dark,
+) -> Unit {
   let _ = parent.box(fn(tile : view::View) -> Unit {
     let _ = tile
     .width(view::Live::Is(Some(SP_24)))
     .height(view::Live::Is(Some(SP_24)))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(shell_tile_radius(SP_24)))
-    .ground(view::Live::By(fn() { if selected() { 0x00000024L } else { lg::surface().card_secondary } }))
+    .ground(view::Live::By(fn() { if selected() { 0x00000024L } else { lg::surface_for(dark_by()).card_secondary } }))
     .points(view::Live::Is(false))
     .center()
     let _ = shell_icon_by(tile, icon_by, size=IC_MD, color_by=fn() {
-      if selected() { 0xFFFFFFFFL } else { lg::surface().ink_secondary }
+      if selected() { 0xFFFFFFFFL } else { lg::surface_for(dark_by()).ink_secondary }
     })
   })
 }
@@ -267,7 +287,7 @@ pub fn shell_palette_row(
         if selected() {
           shell_palette_selected(model)
         } else {
-          lg::alpha(lg::surface().row_hover, hover_t())
+          lg::alpha(lg::surface_for(model.dark()).row_hover, hover_t())
         }
       }))
       .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - 0.012 * press_t() } }))
@@ -291,7 +311,7 @@ pub fn shell_palette_row(
             in={t1}
             size={14.0}
             weight={500}
-            color_by=>{if selected() { white } else { lg::surface().ink }}
+            color_by=>{if selected() { white } else { lg::surface_for(model.dark()).ink }}
             text_by=>{(spec.title)()}
           />.allow_ellipsis(view::Live::Is(true))
         })
@@ -301,7 +321,7 @@ pub fn shell_palette_row(
             in={t2}
             size={14.0}
             weight={500}
-            color_by=>{if selected() { white } else if lg::is_dark() { 0xAAAAAAFFL } else { 0x4A4A4AFFL }}
+            color_by=>{if selected() { white } else if model.dark() { 0xAAAAAAFFL } else { 0x4A4A4AFFL }}
             text_by=>{(spec.detail)()}
           />.allow_ellipsis(view::Live::Is(true))
         })
@@ -317,7 +337,7 @@ pub fn shell_palette_row(
             in={at}
             size={13.0}
             weight={600}
-            color_by=>{if selected() { white } else { shell_palette_ink_quiet() }}
+            color_by=>{if selected() { white } else { shell_palette_ink_quiet_for(model.dark()) }}
             text_by=>{(spec.action)()}
           />
         })
@@ -329,9 +349,9 @@ pub fn shell_palette_row(
           .center()
           .radius(view::Live::Is(2.5))
           .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() { if selected() { white } else { shell_palette_ink_quiet() } }))
+          .ground(view::Live::By(fn() { if selected() { white } else { shell_palette_ink_quiet_for(model.dark()) } }))
           let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=SP_16, color_by=fn() {
-            if selected() { shell_palette_selected(model) } else if lg::is_dark() { 0x1A1A1AFFL } else { white }
+            if selected() { shell_palette_selected(model) } else if model.dark() { 0x1A1A1AFFL } else { white }
           })
         })
       })
@@ -341,7 +361,7 @@ pub fn shell_palette_row(
           in={h}
           size={TX_BODY}
           weight={500}
-          color_by=>{if selected() { white } else { shell_palette_ink_quiet() }}
+          color_by=>{if selected() { white } else { shell_palette_ink_quiet_for(model.dark()) }}
           text_by=>{(spec.hint)()}
         />
       })
@@ -356,10 +376,14 @@ pub fn shell_palette_row(
 }
 
 ///| The keyboard-hints footer the info button shows (arrow keys, Enter, Escape).
-pub fn shell_palette_hints(parent : view::View, run_label : String) -> Unit {
+pub fn shell_palette_hints(
+  parent : view::View,
+  run_label : String,
+  dark_by~ : () -> Bool = lg::is_dark,
+) -> Unit {
   let _ = parent.box(fn(ft : view::View) -> Unit {
     let _ = ft.rigid().padding(view::Live::Is((SP_6, SP_4, SP_6, SP_0)))
-    shell_palette_rule(ft)
-    cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"))
+    shell_palette_rule(ft, dark_by=dark_by)
+    cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"), dark_by=dark_by)
   })
 }

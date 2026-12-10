@@ -274,7 +274,7 @@ fn cmd_glyph_tile_by(parent : view::View, icon_by : () -> String, color_by : () 
 }
 
 ///| One keycap pill (`⌘`, `Shift`, `K`).
-fn cmd_keycap(parent : view::View, text_by : () -> String) -> Unit {
+fn cmd_keycap(parent : view::View, text_by : () -> String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   let _ = parent.box(fn(kc : view::View) -> Unit {
     let _ = kc
     .height(view::Live::Is(Some(SP_20)))
@@ -283,14 +283,14 @@ fn cmd_keycap(parent : view::View, text_by : () -> String) -> Unit {
     .center()
     .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
     .radius(view::Live::Is(SP_4))
-    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
-    let _ = <ui::Text in={kc} size={TX_CAPTION} weight={500} color_by=>{lg::surface().ink_secondary} text_by=>{text_by()} />
+    .ground(view::Live::By(fn() { lg::surface_for(dark_by()).card_secondary }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_for(dark_by()).separator) }))
+    let _ = <ui::Text in={kc} size={TX_CAPTION} weight={500} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{text_by()} />
   })
 }
 
 ///| A keycap holding a vector glyph (arrow keys).
-fn cmd_icon_keycap(parent : view::View, icon_name : String) -> Unit {
+fn cmd_icon_keycap(parent : view::View, icon_name : String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   let _ = parent.box(fn(kc : view::View) -> Unit {
     let _ = kc
     .width(view::Live::Is(Some(SP_20)))
@@ -298,9 +298,9 @@ fn cmd_icon_keycap(parent : view::View, icon_name : String) -> Unit {
     .rigid()
     .center()
     .radius(view::Live::Is(SP_4))
-    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
-    let _ = shell_icon(kc, icon_name, size=IC_SM, color_by=fn() { lg::surface().ink_secondary })
+    .ground(view::Live::By(fn() { lg::surface_for(dark_by()).card_secondary }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_for(dark_by()).separator) }))
+    let _ = shell_icon(kc, icon_name, size=IC_SM, color_by=fn() { lg::surface_for(dark_by()).ink_secondary })
   })
 }
 
@@ -325,42 +325,42 @@ fn cmd_shortcut_keycaps(parent : view::View, shortcut_by : () -> String) -> Unit
 }
 
 ///| Hairline between the field, the results and the footer (inset like the address palette's).
-fn cmd_rule(parent : view::View) -> Unit {
+fn cmd_rule(parent : view::View, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   let _ = parent.box(fn(rule : view::View) -> Unit {
     let _ = rule
     .height(view::Live::Is(Some(lg::hairline_w)))
     .rigid()
     .margin(view::Live::Is((SP_6, SP_4, SP_6, SP_4)))
-    .ground(view::Live::By(fn() { lg::surface().separator }))
+    .ground(view::Live::By(fn() { lg::surface_for(dark_by()).separator }))
   })
 }
 
 ///| Quiet sentence-case caption above a group of rows, aligned with the row tiles.
-fn cmd_caption(parent : view::View, text_by : () -> String) -> Unit {
+fn cmd_caption(parent : view::View, text_by : () -> String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   let _ = parent.box(fn(cap : view::View) -> Unit {
     let _ = cap.padding(view::Live::Is((SP_8, SP_8, SP_8, SP_4))).rigid()
-    let _ = <ui::Text in={cap} size={TX_CAPTION} weight={500} color_by=>{lg::surface().ink_secondary} text_by=>{text_by()} />
+    let _ = <ui::Text in={cap} size={TX_CAPTION} weight={500} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{text_by()} />
   })
 }
 
 ///| One footer hint: keycaps then what they do. Keys `"up"` / `"down"` draw arrow glyphs.
-fn cmd_hint(parent : view::View, keys : Array[String], desc : String) -> Unit {
+fn cmd_hint(parent : view::View, keys : Array[String], desc : String, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   let _ = parent.box(fn(hi : view::View) -> Unit {
     let _ = hi.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid().gap(view::Live::Is(SP_6))
     let _ = hi.box(fn(kr : view::View) -> Unit {
       let _ = kr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid().gap(view::Live::Is(SP_2))
       for key in keys {
         if key == "up" {
-          cmd_icon_keycap(kr, ICON_CHEVRON_UP)
+          cmd_icon_keycap(kr, ICON_CHEVRON_UP, dark_by=dark_by)
         } else if key == "down" {
-          cmd_icon_keycap(kr, ICON_CHEVRON_DOWN)
+          cmd_icon_keycap(kr, ICON_CHEVRON_DOWN, dark_by=dark_by)
         } else {
           let label = key
-          cmd_keycap(kr, fn() { label })
+          cmd_keycap(kr, fn() { label }, dark_by=dark_by)
         }
       }
     })
-    let _ = <ui::Text in={hi} size={TX_CAPTION} color_by=>{lg::surface().ink_secondary} text={desc} />
+    let _ = <ui::Text in={hi} size={TX_CAPTION} color_by=>{lg::surface_for(dark_by()).ink_secondary} text={desc} />
   })
 }
 
@@ -371,6 +371,7 @@ fn cmd_footer(
   lead : Array[(Array[String], String)],
   trail : (Array[String], String),
   lead_when~ : () -> Bool = fn() { true },
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> Unit {
   let _ = parent.box(fn(ftr : view::View) -> Unit {
     let _ = ftr
@@ -384,11 +385,11 @@ fn cmd_footer(
       let hint = h
       ftr.show(lead_when, fn(hs : view::View) -> Unit {
         let _ = hs.rigid()
-        cmd_hint(hs, hint.0, hint.1)
+        cmd_hint(hs, hint.0, hint.1, dark_by=dark_by)
       })
     }
     let _ = ftr.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
-    cmd_hint(ftr, trail.0, trail.1)
+    cmd_hint(ftr, trail.0, trail.1, dark_by=dark_by)
   })
 }
 
@@ -405,6 +406,7 @@ fn cmd_field_row(
   edited? : (String) -> Unit,
   on_clear? : () -> Unit,
   label~ : String = "",
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> Unit {
   let _ = parent.box(fn(in_row : view::View) -> Unit {
     let _ = in_row
@@ -423,7 +425,7 @@ fn cmd_field_row(
         })
       }
       None => {
-        let _ = shell_icon(in_row, icon_name, size=IC_MD, color_by=fn() { lg::surface().ink_secondary })
+        let _ = shell_icon(in_row, icon_name, size=IC_MD, color_by=fn() { lg::surface_for(dark_by()).ink_secondary })
       }
     }
     let _ = in_row.box(fn(fw : view::View) -> Unit {
@@ -442,7 +444,10 @@ fn cmd_field_row(
         font_size=TX_CALLOUT,
         max_lines=1,
         enter_sends=true,
-        colors_by=fn() { (lg::surface().ink, lg::surface().ink_tertiary, lg::surface().accent) },
+        colors_by=fn() {
+          let s = lg::surface_for(dark_by())
+          (s.ink, s.ink_tertiary, s.accent)
+        },
         submitted=submitted,
         edited?=edited,
         label=label,
@@ -473,6 +478,7 @@ fn cmd_title_line(
   title_by : () -> String,
   subtitle_by : () -> String,
   has_subtitle_by? : () -> Bool,
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> Unit {
   let sub_present = match has_subtitle_by {
     Some(f) => f
@@ -490,7 +496,7 @@ fn cmd_title_line(
     .cut()
     let _ = tw.box(fn(t1 : view::View) -> Unit {
       let _ = t1.min_width(view::Live::Is(Some(SP_64))).shrink(view::Live::Is(1.0)).cut()
-      let _ = <ui::Text in={t1} size={TX_BODY} weight={500} color_by=>{lg::surface().ink} text_by=>{title_by()} />.allow_ellipsis(
+      let _ = <ui::Text in={t1} size={TX_BODY} weight={500} color_by=>{lg::surface_for(dark_by()).ink} text_by=>{title_by()} />.allow_ellipsis(
         view::Live::Is(true),
       )
     })
@@ -500,7 +506,7 @@ fn cmd_title_line(
       .max_width(view::Live::Is(Some(SP_160)))
       .shrink(view::Live::Is(0.15))
       .cut()
-      let _ = <ui::Text in={t2} size={TX_FOOTNOTE} color_by=>{lg::surface().ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
+      let _ = <ui::Text in={t2} size={TX_FOOTNOTE} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
         view::Live::Is(true),
       )
     })
@@ -516,7 +522,13 @@ fn cmd_space_col_w() -> Double {
 
 ///| A Space label in its fixed column: the Space's color dot and its name, quiet. `when` says whether the row
 ///| has a Space column at all (Command Bar commands do not); an empty name keeps the column empty.
-fn cmd_space_label(parent : view::View, name_by : () -> String, accent_by : () -> Int64, when~ : () -> Bool = fn() { true }) -> Unit {
+fn cmd_space_label(
+  parent : view::View,
+  name_by : () -> String,
+  accent_by : () -> Int64,
+  when~ : () -> Bool = fn() { true },
+  dark_by~ : () -> Bool = lg::is_dark,
+) -> Unit {
   parent.show(when, fn(slot : view::View) -> Unit {
     let _ = slot.rigid()
     let _ = slot.box(fn(col : view::View) -> Unit {
@@ -543,7 +555,7 @@ fn cmd_space_label(parent : view::View, name_by : () -> String, accent_by : () -
         .basis(view::Live::Is(Some(SP_0)))
         .min_width(view::Live::Is(Some(SP_0)))
         .cut()
-        let _ = <ui::Text in={nm} size={TX_FOOTNOTE} color_by=>{lg::surface().ink_secondary} text_by=>{name_by()} />.allow_ellipsis(
+        let _ = <ui::Text in={nm} size={TX_FOOTNOTE} color_by=>{lg::surface_for(dark_by()).ink_secondary} text_by=>{name_by()} />.allow_ellipsis(
           view::Live::Is(true),
         )
       })
@@ -588,7 +600,7 @@ fn cmd_state_icon_label(item : Option[proto::TabSearchItem]) -> (String, String)
   }
 }
 
-fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String)) -> Unit {
+fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String), dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center().lays_out_alone()
     col.show(fn() { state_by().0 != "" }, fn(st : view::View) -> Unit {
@@ -598,7 +610,7 @@ fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String)) -> 
       .rigid()
       .center()
       .says(view::Live::By(fn() { Some(view::said(view::Role::Image, label=state_by().1)) }))
-      let _ = shell_icon_by(st, fn() { state_by().0 }, size=IC_SM, color_by=fn() { lg::surface().ink_secondary })
+      let _ = shell_icon_by(st, fn() { state_by().0 }, size=IC_SM, color_by=fn() { lg::surface_for(dark_by()).ink_secondary })
     })
   })
 }
@@ -728,6 +740,7 @@ pub fn shell_palette_panel(
   width_by : () -> Double,
   body : (view::View) -> Unit,
   outer? : (view::View) -> Unit,
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> view::View {
   shell_float_rim(parent.box(fn(card : view::View) -> Unit {
     let _ = card
@@ -735,13 +748,13 @@ pub fn shell_palette_panel(
     .radius(view::Live::Is(SP_12))
     .clips(view::Live::Is(true))
     .gap(view::Live::Is(SP_0))
-    .ground(view::Live::By(fn() { if lg::is_dark() { 0x1A1A1AEBL } else { 0xFFFFFFF2L } }))
+    .ground(view::Live::By(fn() { if dark_by() { 0x1A1A1AEBL } else { 0xFFFFFFF2L } }))
     match outer {
       Some(f) => f(card)
       None => ()
     }
     body(card)
-  }))
+  }), dark_by=dark_by)
 }
 
 ///| Panel top in the window of `root`.
@@ -842,7 +855,7 @@ fn cmd_modal_panel(
       on_close,
       fn(dlg : view::View, _d : headless::Dialog) -> Unit {
         let _ = dlg.width(view::Live::By(fn() { Some(pal_w()) }))
-        let _ = shell_palette_panel(dlg, pal_w, body)
+        let _ = shell_palette_panel(dlg, pal_w, body, dark_by=model.dark)
       },
       modal=true,
       close_on_escape=true,
@@ -927,6 +940,7 @@ pub fn build_command_bar_overlay(
             true
           })
         },
+        dark_by=model.dark,
       )
 
       // One ranked list, no captions (Arc): tabs, Spaces, commands, then the web fallback.
@@ -1051,7 +1065,7 @@ pub fn build_command_bar_overlay(
                 },
                 leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
                   lead.show(is_site, at_once=true, fn(st : view::View) -> Unit {
-                    let _ = shell_site_tile(st, site_of, size=SP_24, awaits_cached=true, scope_by=model.favicon_scope, alone=false)
+                    let _ = shell_site_tile(st, site_of, size=SP_24, awaits_cached=true, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
                   })
                   lead.show(fn() { !is_site() }, at_once=true, fn(gt : view::View) -> Unit {
                     shell_palette_glyph(
@@ -1063,6 +1077,7 @@ pub fn build_command_bar_overlay(
                         }
                       },
                       selected,
+                      dark_by=model.dark,
                     )
                   })
                 },
@@ -1093,7 +1108,7 @@ pub fn build_command_bar_overlay(
         })
       })
 
-      panel.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit { shell_palette_hints(h, "Run") })
+      panel.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit { shell_palette_hints(h, "Run", dark_by=model.dark) })
     }, on_reopen=reopen_cb)
     },
     at_once=true,
@@ -1164,8 +1179,9 @@ pub fn build_tab_search_overlay(
             None => ()
           }
         },
+        dark_by=model.dark,
       )
-      cmd_rule(card)
+      cmd_rule(card, dark_by=model.dark)
 
       let open_len = signals::computed(fn(_prev) -> Int { (props.results)().open_items.length() })
       let closed_len = signals::computed(fn(_prev) -> Int { (props.results)().closed_items.length() })
@@ -1198,7 +1214,7 @@ pub fn build_tab_search_overlay(
       // Open tabs
       rows.show(fn() { open_len.get() > 0 }, fn(osec : view::View) -> Unit {
         let _ = osec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
-        cmd_caption(osec, fn() { "Open tabs" })
+        cmd_caption(osec, fn() { "Open tabs" }, dark_by=model.dark)
         let open_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
         let mut osi = 0
         while osi < proto::TAB_SEARCH_MAX_OPEN {
@@ -1292,7 +1308,7 @@ pub fn build_tab_search_overlay(
               if is_selected() {
                 cmd_selected_fill(model.dark())
               } else {
-                lg::alpha(lg::surface().row_hover, hover_t())
+                lg::alpha(lg::surface_for(model.dark()).row_hover, hover_t())
               }
             }))
 
@@ -1325,6 +1341,7 @@ pub fn build_tab_search_overlay(
                   size=SP_24,
                   awaits_cached=true,
                   scope_by=model.favicon_scope,
+                  dark_by=model.dark,
                 )
                 let _ = main_b.box(fn(mid : view::View) -> Unit {
                   let _ = mid
@@ -1343,6 +1360,7 @@ pub fn build_tab_search_overlay(
                     fn() { sig_title.get() },
                     fn() { sig_host.get() },
                     has_subtitle_by=fn() { sig_has_host.get() },
+                    dark_by=model.dark,
                   )
                   // "Current tab" for the tab already in front, then the state column and the Space column.
                   // Keep the non-interactive pill node mounted and collapse it to 0pt when inactive so rapid
@@ -1356,24 +1374,25 @@ pub fn build_tab_search_overlay(
                     .margin(view::Live::By(fn() { if sig_active.get() { (SP_0, SP_0, SP_0, SP_0) } else { (SP_0 - SP_10, SP_0, SP_0, SP_0) } }))
                     .padding(view::Live::By(fn() { if sig_active.get() { (SP_6, SP_2, SP_6, SP_2) } else { (SP_0, SP_0, SP_0, SP_0) } }))
                     .radius(view::Live::Is(SP_6))
-                    .ground(view::Live::By(fn() { if sig_active.get() { lg::surface().card_secondary } else { 0L } }))
+                    .ground(view::Live::By(fn() { if sig_active.get() { lg::surface_for(model.dark()).card_secondary } else { 0L } }))
                     let _ = <ui::Text
                       in={cur}
                       size={TX_CAPTION}
                       weight={500}
-                      color_by=>{lg::surface().ink_secondary}
+                      color_by=>{lg::surface_for(model.dark()).ink_secondary}
                       text_by=>{if sig_active.get() { "Current tab" } else { "" }}
                     />
                   })
                 })
-                cmd_state_slot_by(main_b, fn() { sig_state.get() })
+                cmd_state_slot_by(main_b, fn() { sig_state.get() }, dark_by=model.dark)
                 cmd_space_label(
                   main_b,
                   fn() { sig_space_name.get() },
                   fn() {
                     let a = sig_space_acc.get()
-                    if a != 0L { a } else { lg::surface().accent }
+                    if a != 0L { a } else { lg::surface_for(model.dark()).accent }
                   },
+                  dark_by=model.dark,
                 )
               },
             )
@@ -1410,9 +1429,9 @@ pub fn build_tab_search_overlay(
                       .center()
                       .points(view::Live::Is(false))
                       .radius(view::Live::Is(SP_8))
-                      .ground(view::Live::By(fn() { lg::alpha(lg::surface().row_hover, x_hover()) }))
+                      .ground(view::Live::By(fn() { lg::alpha(lg::surface_for(model.dark()).row_hover, x_hover()) }))
                       shell_press(face, fn() { xbtn.pressed() })
-                      let _ = shell_icon(face, ICON_CLOSE, size=IC_SM, color_by=fn() { lg::surface().ink_secondary })
+                      let _ = shell_icon(face, ICON_CLOSE, size=IC_SM, color_by=fn() { lg::surface_for(model.dark()).ink_secondary })
                     })
                   },
                 )
@@ -1426,7 +1445,7 @@ pub fn build_tab_search_overlay(
       // Recently closed
       rows.show(fn() { closed_len.get() > 0 }, fn(csec : view::View) -> Unit {
         let _ = csec.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_8, SP_2, SP_8, SP_6)))
-        cmd_caption(csec, fn() { "Recently closed" })
+        cmd_caption(csec, fn() { "Recently closed" }, dark_by=model.dark)
         let closed_syncs : Array[Option[(Option[proto::TabSearchItem]) -> Unit]] = []
         let mut csi = 0
         while csi < proto::TAB_SEARCH_MAX_CLOSED {
@@ -1524,7 +1543,7 @@ pub fn build_tab_search_overlay(
                   if is_selected() {
                     cmd_selected_fill(model.dark())
                   } else {
-                    lg::alpha(lg::surface().row_hover, hover_t())
+                    lg::alpha(lg::surface_for(model.dark()).row_hover, hover_t())
                   }
                 }))
                 let _ = shell_site_tile(
@@ -1533,6 +1552,7 @@ pub fn build_tab_search_overlay(
                   size=SP_24,
                   awaits_cached=true,
                   scope_by=model.favicon_scope,
+                  dark_by=model.dark,
                 )
                 let _ = crow.box(fn(mid : view::View) -> Unit {
                   let _ = mid
@@ -1550,6 +1570,7 @@ pub fn build_tab_search_overlay(
                     fn() { sig_title.get() },
                     fn() { sig_host.get() },
                     has_subtitle_by=fn() { sig_has_host.get() },
+                    dark_by=model.dark,
                   )
                 })
                 cmd_space_label(
@@ -1557,13 +1578,14 @@ pub fn build_tab_search_overlay(
                   fn() { sig_space_name.get() },
                   fn() {
                     let a = sig_space_acc.get()
-                    if a != 0L { a } else { lg::surface().ink_tertiary }
+                    if a != 0L { a } else { lg::surface_for(model.dark()).ink_tertiary }
                   },
+                  dark_by=model.dark,
                 )
                 // Says what the row does: Enter or a click reopens it.
                 let _ = crow.box(fn(ri : view::View) -> Unit {
                   let _ = ri.width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SP_24))).rigid().center()
-                  let _ = shell_icon(ri, ICON_UNDO, size=IC_SM, color_by=fn() { lg::surface().ink_secondary })
+                  let _ = shell_icon(ri, ICON_UNDO, size=IC_SM, color_by=fn() { lg::surface_for(model.dark()).ink_secondary })
                 })
               },
             )
@@ -1580,19 +1602,20 @@ pub fn build_tab_search_overlay(
         let _ = <ui::Text
           in={empty_box}
           size={TX_BODY}
-          color_by=>{lg::surface().ink_secondary}
+          color_by=>{lg::surface_for(model.dark()).ink_secondary}
           text_by=>{
             if props.field.text().trim() == "" { "No open or recently closed tabs" } else { "No tabs match your search" }
           }
         />
       })
 
-      cmd_rule(card)
+      cmd_rule(card, dark_by=model.dark)
       cmd_footer(
         card,
         [(["up", "down"], "Navigate"), (["Enter"], "Switch or reopen")],
         (["Esc"], "Close"),
         lead_when=fn() { open_len.get() + closed_len.get() > 0 },
+        dark_by=model.dark,
       )
     }, on_reopen=reopen_cb)
     },

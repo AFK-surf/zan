@@ -1125,16 +1125,21 @@ fn build_zan_settings_extra_general(
                 row,
                 fn() { "Theme: " + title },
                 fn(_e) -> Unit {
+                  let prev = store.theme_override.untracked()
                   store.theme_override.set(key)
-                  let want = if key == "dark" {
-                    true
+                  if key == "dark" {
+                    if !lg::is_dark() { lg::set_dark(Some(true)) }
                   } else if key == "light" {
-                    false
-                  } else {
-                    store.dark_mode.untracked()
-                  }
-                  if want != lg::is_dark() {
-                    lg::set_dark(Some(want))
+                    if lg::is_dark() { lg::set_dark(Some(false)) }
+                  } else if store.has_host_dark_mode.untracked() {
+                    let host_dark = store.dark_mode.untracked()
+                    if host_dark != lg::is_dark() {
+                      lg::set_dark(Some(host_dark))
+                    }
+                  } else if prev == "dark" || prev == "light" {
+                    // Leaving a manual Dark/Light override for System when the host omitted darkMode:
+                    // clear the global manual override so lg::is_dark() returns to the window's theme.
+                    lg::set_dark(None)
                   }
                 },
                 fn(b : view::View, btn : headless::Button) -> Unit {
@@ -1990,13 +1995,23 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   let _ = root.fill().ground(view::Live::Is(0L))
 
   // Follow Chromium host dark mode and explicit Settings theme override.
+  // When theme is auto and the host has not sent an explicit darkMode yet, do not clobber global lg::is_dark(),
+  // while leaving a manual Dark/Light override back to System clears the manual override via lg::set_dark(None).
+  let prev_theme_ov : signals::Ref[String] = ui::ref_new(signals::untracked(fn() { store.theme_override.get() }))
   root.reacts(
-    fn() { (store.theme_override.get(), store.dark_mode.get()) },
-    fn(pair : (String, Bool)) -> Unit {
-      let (ov, host_dark) = pair
-      let want = if ov == "dark" { true } else if ov == "light" { false } else { host_dark }
-      if want != lg::is_dark() {
-        lg::set_dark(Some(want))
+    fn() { (store.theme_override.get(), store.has_host_dark_mode.get(), store.dark_mode.get()) },
+    fn(st : (String, Bool, Bool)) -> Unit {
+      let (ov, has_host, host_dark) = st
+      let prev = prev_theme_ov.v
+      prev_theme_ov.v = ov
+      if ov == "dark" {
+        if !lg::is_dark() { lg::set_dark(Some(true)) }
+      } else if ov == "light" {
+        if lg::is_dark() { lg::set_dark(Some(false)) }
+      } else if has_host {
+        if host_dark != lg::is_dark() { lg::set_dark(Some(host_dark)) }
+      } else if prev == "dark" || prev == "light" {
+        lg::set_dark(None)
       }
     },
     at_start=true,
