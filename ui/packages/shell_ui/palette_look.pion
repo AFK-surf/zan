@@ -130,13 +130,15 @@ pub fn shell_palette_field_row(
       .basis(view::Live::Is(Some(SP_0)))
       .min_width(view::Live::Is(Some(SP_0)))
       .height(view::Live::Is(Some(SP_32 + SP_4)))
+      // The field keeps its words' own line (no `line=`): its caret and the caret rect the host's input method
+      // is told are as tall as the 17pt words, middled in the 36pt box, not the box's whole height.
+      .lies_along(view::Live::Is(view::Lies::Middle))
       .clips(view::Live::Is(true))
       let _ = ui::field(
         fw,
         field,
         placeholder=placeholder,
         font_size=TX_HEADLINE,
-        line=SP_32 + SP_4,
         max_lines=1,
         enter_sends=true,
         label=label,
