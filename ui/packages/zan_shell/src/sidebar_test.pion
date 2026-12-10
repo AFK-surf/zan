@@ -4810,3 +4810,98 @@ test "Open Loop audit Part 1: warm Command Bar & Tab Search scroll/seq reset, sh
   }
   debug_assert(keep_store.tab_count.get() == 1 && keep_store.overlay_open.get() && keep_store.overlay_seq.get() == 9, "escaped overlayOnly updates overlay while keeping existing tabs")
 }
+
+test "favicon bounded per-(scope, host) shards keep 100-tab Today, 65 same-host pinned+folder tabs, and 33 extension icons <= 64" {
+  // 1. 248x800 sidebar with 100 same-site Today tabs: unrelated PNG wakes 0 tiles,
+  //    same-site PNG resolves accurately under fanout_limit=64.
+  shell_ui::shell_site_icons_clear()
+  let fav_store = SidebarStore::new(911, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let tabs_100 = StringBuilder::new()
+  tabs_100.write_string("[")
+  let mut ti = 0
+  while ti < 100 {
+    if ti > 0 { tabs_100.write_string(",") }
+    tabs_100.write_string("{\"id\":\{5000 + ti},\"title\":\"Same Site Tab \{ti}\",\"url\":\"https://same.example.test/p/\{ti}\",\"spaceId\":\"sp-1\"}")
+    ti += 1
+  }
+  tabs_100.write_string("]")
+  let snap_100 = "{\"windowId\":\"w-fav\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":5000,\"activeUrl\":\"https://same.example.test/p/0\",\"sidebarWidth\":248,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":\{tabs_100.to_string()}}"
+  fav_store.apply_snapshot(parse_snapshot_json(snap_100))
+  let tfav = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, fav_store) },
+    w=248.0,
+    h=800.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  tfav.run_for(250.0)
+  let raw_png : Array[Int] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 35, 39, 7, 0, 2, 242, 1, 25, 115, 68, 11, 203, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+  let png_1x1 = Bytes::new(raw_png.length())
+  let mut bi = 0
+  while bi < raw_png.length() {
+    png_1x1[bi] = raw_png[bi].to_byte()
+    bi += 1
+  }
+  tfav.set_fanout_limit(1)
+  shell_ui::shell_site_icon_put_scoped("p:Default", "other-site.example.test", "h-unrel", png_1x1)
+  debug_assert(tfav.fanout_faults().length() == 0, "unrelated PNG must wake 0 tiles on 100-tab sidebar")
+  tfav.set_fanout_limit(64)
+  shell_ui::shell_site_icon_put_scoped("p:Default", "same.example.test", "h-same", png_1x1)
+  tfav.draw()
+  debug_assert(tfav.fanout_faults().length() == 0, "same-site PNG stays <= 64")
+  debug_assert(tfav.contrast_faults().length() == 0, "100-tab favicon light contrast == 0")
+  tfav.dispose()
+
+  // 2. Astra R2 probe: 33 pinned + 32 expanded-folder tabs ALL pointing to `example.com`:
+  //    unrelated PNG wakes 0; same-host insert, hash replace, and clear_scope ALL stay <= 64
+  //    while delivering the final icon key to EVERY single mounted row across all bounded groups.
+  shell_ui::shell_site_icons_clear()
+  let st = SidebarStore::new(912, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let items : Array[String] = []
+  for i in 1..<66 {
+    let placement = if i <= 33 { "\"pinned\":true," } else { "\"folderId\":\"folder-1\"," }
+    items.push("{\"id\":\{i},\{placement}\"title\":\"Tab \{i}\",\"url\":\"https://example.com/\{i}\"}")
+  }
+  st.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"folders\":[{\"id\":\"folder-1\",\"name\":\"Docs\",\"collapsed\":false}],\"tabs\":[" + items.join(",") + "]}"))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, st) }, w=248.0, h=3200.0, theme=lg::ui_theme, fanout_limit=0, scroll_each_limit=50)
+  t.run_for(240.0)
+  t.set_fanout_limit(1)
+  shell_ui::shell_site_icon_put_scoped("p:Default", "r2-other.example", "r2-other", png_1x1)
+  debug_assert(t.fanout_faults().length() == 0, "65 same-host unrelated PNG must wake 0 tiles")
+  t.set_fanout_limit(65)
+  // Before PNG arrives, example.com tiles render monogram "E":
+  debug_assert(t.find("E") is Some(_), "example.com tiles initially show E monogram before PNG")
+  shell_ui::shell_site_icon_put_scoped("p:Default", "example.com", "r2-a", png_1x1)
+  debug_assert(t.fanout_faults().length() == 0, "65 same-host insert must stay <= 64 per signal")
+  t.draw()
+  let dl_a = t.drawlist()
+  let imgs_a = t.drawlist_images()
+  debug_assert(dl_a.contains("fvicon:r2-a") && t.find("E") is None && imgs_a.length() > 0, "all 65 mounted rows across all bounded groups must switch from E monogram to fvicon:r2-a")
+  shell_ui::shell_site_icon_put_scoped("p:Default", "example.com", "r2-b", png_1x1)
+  debug_assert(t.fanout_faults().length() == 0, "65 same-host replace must stay <= 64 per signal")
+  t.draw()
+  let dl_b = t.drawlist()
+  debug_assert(dl_b.contains("fvicon:r2-b") && !dl_b.contains("fvicon:r2-a") && t.find("E") is None, "all 65 mounted rows must switch to fvicon:r2-b with zero stale r2-a")
+  shell_ui::shell_site_icons_clear_scope("p:Default")
+  debug_assert(t.fanout_faults().length() == 0, "65 same-host clear_scope must stay <= 64 per signal")
+  t.draw()
+  let dl_c = t.drawlist()
+  debug_assert(!dl_c.contains("fvicon:r2-b") && t.find("E") is Some(_), "clear_scope must clear fvicon:r2-b from all 65 rows and restore E monogram")
+  t.dispose()
+
+  // 3. Astra R142 probe: 33 mounted `zan_extension_icon_face` nodes sharing one raw `ext:ext1` key
+  //    (66 reactive branches total) stay well below fanout_limit=64 on icon arrival.
+  let ext_st = SidebarStore::new(913, fn(_, _) { () }, fn(_, _, _, _) { () })
+  ext_st.favicon_scope.set("p:Ext")
+  let ext = ExtensionItem::{ id: "ext1", name: "Demo", tooltip: "", badge_text: "", pinned: true, can_pin: true, enabled: true, has_popup: false, icon_key: "ext:ext1" }
+  let text = ui::Tester::tree(fn(root : view::View) -> Unit {
+    for _i in 0..<33 { zan_extension_icon_face(root, ext_st, fn() { ext }, 4.0) }
+  }, w=248.0, h=900.0, theme=lg::ui_theme, fanout_limit=0)
+  text.run_for(240.0)
+  text.set_fanout_limit(65)
+  shell_ui::shell_site_icon_put_scoped("p:Ext", "ext:ext1", "x1", png_1x1)
+  debug_assert(text.fanout_faults().length() == 0, "33 shared extension faces must stay <= 64 per signal")
+  text.dispose()
+  shell_ui::shell_site_icons_clear()
+}

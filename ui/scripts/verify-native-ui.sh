@@ -103,6 +103,7 @@ print(f"CPP20_OFFLINE_TESTS_OK: {len(results)}/{len(results)} passed (auto-disco
 PY
 
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
+(cd "$ROOT" && "$PIONC" test ui/packages/shell_ui)
 (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
 
 # 3. Build macOS cdylib and run the real AppKit ABI/IME/Return/Draft/DragRect/AX smoke test.
