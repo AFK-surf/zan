@@ -1085,7 +1085,7 @@ fn tab_drop_line(host : view::View, inset : Double, on : () -> Bool, foot~ : Boo
     .height(view::Live::Is(Some(SP_2)))
     .radius(view::Live::Is(SP_2))
     .points(view::Live::Is(false))
-    .ground(view::Live::By(fn() { lg::surface().accent }))
+    .ground(view::Live::By(fn() { lg::surface_in(line).accent }))
   })
 }
 
@@ -1119,7 +1119,7 @@ fn shell_tab_tile(
     // (each laid over the 16pt slot: a mark hung in a row's end, its own corner, not the row's)
     slot.show(fn() { !loading() }, fn(tile : view::View) -> Unit {
       let _ = tile.over(view::Live::Is(true))
-      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~, scope_by=model.favicon_scope, alone=false)
+      let _ = shell_favicon_tile(tile, host_by, size=SP_16, awaits_icon~, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
     })
     slot.show(loading, fn(sp : view::View) -> Unit {
       let _ = sp.over(view::Live::Is(true))
@@ -1628,7 +1628,7 @@ fn build_tab_row_by(
               face,
               fn() { if item_by().muted { ICON_VOLUME_MUTE } else { ICON_VOLUME } },
               size=IC_SM,
-              color_by=fn() { shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, face_t()) },
+              color_by=fn() { shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface_for(model.dark()).ink, face_t()) },
             )
           })
         },
@@ -1734,7 +1734,7 @@ fn build_tab_drag_ghost(sb : view::View, model : ShellModel, dr : TabDrag) -> Un
     .radius(view::Live::Is(SHELL_ROW_R))
     // (solid: the rows it passes over never show through it; the strong wash over the card keeps the selected
     // row's tone)
-    .ground(view::Live::By(fn() { lg::over(lg::surface().card, shell_wash_strong(model.dark())) }))
+    .ground(view::Live::By(fn() { lg::over(lg::surface_for(model.dark()).card, shell_wash_strong(model.dark())) }))
     .shadow(view::Live::By(fn() {
       let (blur, dy, c) = shell_row_lift(model.dark())
       (blur, dy, lg::alpha(c, lift.shown(g)))
@@ -1898,7 +1898,7 @@ fn build_address_capsule(
           ic.show(fn() { sec_c.get() is OmniboxSecurity::SecureHttps }, at_once=true, fn(fv : view::View) -> Unit {
             // (laid over its 16pt slot: a mark hung in the field's end, its own 4pt corner, not the field's)
             let _ = fv.over(view::Live::Is(true))
-            let _ = shell_favicon_tile(fv, model.active_url, size=SP_16, scope_by=model.favicon_scope, alone=false)
+            let _ = shell_favicon_tile(fv, model.active_url, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
           })
           ic.show(fn() { !(sec_c.get() is OmniboxSecurity::SecureHttps) }, at_once=true, fn(gl : view::View) -> Unit {
             let _ = shell_icon_by(
@@ -1912,7 +1912,7 @@ fn build_address_capsule(
               },
               size=IC_MD,
               color_by=fn() {
-                if sec_c.get() is OmniboxSecurity::InsecureHttp { lg::surface().warning } else { shell_frame_ink_secondary(model.dark()) }
+                if sec_c.get() is OmniboxSecurity::InsecureHttp { lg::surface_for(model.dark()).warning } else { shell_frame_ink_secondary(model.dark()) }
               },
             )
           })
@@ -2006,7 +2006,7 @@ fn capsule_icon_btn(
 ) -> Unit {
   let _ = shell_capsule_btn(parent, fn() { model.dark() }, fn() { label }, on_press, active=active, ready=ready, fn(face : view::View, act_t : () -> Double) -> Unit {
     let _ = shell_icon(face, icon_name, size=IC_MD, color_by=fn() {
-      shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface().ink, act_t())
+      shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface_for(model.dark()).ink, act_t())
     })
   })
 }
@@ -2105,7 +2105,7 @@ fn shell_menu_trigger_face(
       face,
       icon_name,
       size=IC_MD,
-      color_by=fn() { if active() { lg::surface().ink } else { shell_frame_ink_secondary(model.dark()) } },
+      color_by=fn() { if active() { lg::surface_for(model.dark()).ink } else { shell_frame_ink_secondary(model.dark()) } },
     )
   })
 }
@@ -2291,6 +2291,7 @@ fn build_sidebar_contents(
               letter_by=fn() { fav_sig.get().monogram },
               ground_by=fn() { lg::prominent_accent_fill(fav_sig.get().accent_rgba, high_contrast=true, dark=false) },
               scope_by=model.favicon_scope,
+              dark_by=model.dark,
             )
           },
         )
@@ -2392,10 +2393,13 @@ fn build_sidebar_contents(
     // so `scroll_host` reaching over the sidebar's trailing 2pt never shifts the scrollbar into the docked
     // `Resize Sidebar` handle (`[sb_w, sb_w + 8]`) or makes the drawer gutter asymmetric.
     let sb_bar_base = ui::tree_scroll_bar()
+    let sb_ink = fn(a : Double) -> () -> Int64 {
+      fn() -> Int64 { lg::alpha(lg::surface_for((model.dark)()).ink, a) }
+    }
     let sb_bar = view::ScrollBar::{
       drawn: sb_bar_base.drawn,
-      ink: sb_bar_base.ink,
-      ink_held: sb_bar_base.ink_held,
+      ink: sb_ink(0.26),
+      ink_held: sb_ink(0.45),
       ease: sb_bar_base.ease,
       size: sb_bar_base.size,
       inset: sb_bar_base.inset + SP_2,
@@ -3274,15 +3278,7 @@ pub fn build_embedded_sidebar(
     }
   }
 
-  let init_dark = signals::untracked(model.dark)
-  if init_dark != lg::is_dark() {
-    lg::set_dark(Some(init_dark))
-  }
-  root.reacts(model.dark, fn(d : Bool) -> Unit {
-    if d != lg::is_dark() {
-      lg::set_dark(Some(d))
-    }
-  }, at_start=false)
+  lg::provide_dark_by(root, fn() { Some((model.dark)()) })
 
   let frame_stops = shell_frame_stops_shown(root, model, fn() { frame_built.v })
   let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()

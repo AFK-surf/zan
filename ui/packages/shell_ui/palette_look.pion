@@ -22,10 +22,6 @@ pub fn shell_palette_ink_quiet_for(dark : Bool) -> Int64 {
   lg::alpha(lg::surface_for(dark).ink, 0.66)
 }
 
-pub fn shell_palette_ink_quiet() -> Int64 {
-  shell_palette_ink_quiet_for(lg::is_dark())
-}
-
 ///| The one palette placeholder (Arc's Cmd+T and Cmd+K bars read the same).
 pub let PALETTE_PLACEHOLDER : String = "Search or Enter URL…"
 
@@ -41,7 +37,7 @@ pub fn shell_palette_selected(model : ShellModel) -> Int64 {
 ///| The selected-row fill for an accent (see `shell_palette_selected`): Zen's selected result, its accent button
 ///| color (a neutral Space's is Zen's default blue), over the dark card at 42% in dark, deepened in light until white
 ///| text reaches 4.5:1 (Zen's own light blue does not).
-pub fn shell_palette_fill_for(accent : Int64, dark~ : Bool = lg::is_dark()) -> Int64 {
+pub fn shell_palette_fill_for(accent : Int64, dark~ : Bool) -> Int64 {
   let raw = (accent & 0xFFFFFF00L) | 0xFFL
   let ch = fn(shift : Int) -> Int64 { (raw >> shift) & 0xFFL }
   let hi = if ch(24) > ch(16) { if ch(24) > ch(8) { ch(24) } else { ch(8) } } else if ch(16) > ch(8) { ch(16) } else { ch(8) }
@@ -75,12 +71,16 @@ pub fn shell_palette_field_row(
   scope_by~ : () -> String = fn() { "" },
   switch_pill~ : () -> Bool = fn() { false },
   pill_bg? : () -> Int64,
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
-  let pal_surface = fn() -> lg::SurfacePalette { lg::surface_for(dark_by()) }
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
+  let pal_surface = fn() -> lg::SurfacePalette { lg::surface_for(eff_dark()) }
   let eff_pill_bg = match pill_bg {
     Some(f) => f
-    None => fn() { shell_palette_fill_for(0x3B82F6FFL, dark=dark_by()) }
+    None => fn() { shell_palette_fill_for(0x3B82F6FFL, dark=eff_dark()) }
   }
   let _ = parent.box(fn(in_row : view::View) -> Unit {
     let _ = in_row
@@ -99,7 +99,7 @@ pub fn shell_palette_field_row(
     let _ = in_row.box(fn(lead : view::View) -> Unit {
       let _ = lead.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).rigid().center()
       lead.show(has_site, at_once=true, fn(s : view::View) -> Unit {
-        let _ = shell_favicon_tile(s, leading_host, size=SP_20, scope_by=scope_by, dark_by=dark_by)
+        let _ = shell_favicon_tile(s, leading_host, size=SP_20, scope_by=scope_by, dark_by=eff_dark)
       })
       lead.show(fn() { !has_site() }, at_once=true, fn(g : view::View) -> Unit {
         let _ = shell_icon(g, ICON_SEARCH, size=IC_LG, color_by=fn() { pal_surface().ink_secondary })
@@ -141,7 +141,7 @@ pub fn shell_palette_field_row(
         enter_sends=true,
         label=label,
         colors_by=fn() {
-          let d = dark_by()
+          let d = eff_dark()
           let s = lg::surface_for(d)
           (s.ink, shell_palette_ink_quiet_for(d), s.accent)
         },
@@ -176,14 +176,14 @@ pub fn shell_palette_field_row(
             }
           }))
           .edge(view::Live::By(fn() {
-            (lg::hairline_w, if dark_by() { 0xFFFFFF18L } else { 0x00000010L })
+            (lg::hairline_w, if eff_dark() { 0xFFFFFF18L } else { 0x00000010L })
           }))
           .shadow(view::Live::By(fn() {
-            if dark_by() { (2.0, 1.0, 0x00000030L) } else { (2.0, 1.0, 0x00000012L) }
+            if eff_dark() { (2.0, 1.0, 0x00000030L) } else { (2.0, 1.0, 0x00000012L) }
           }))
           .shadow_outside(view::Live::Is(true))
           shell_press(face, fn() { btn.pressed() })
-          shell_focus_ring(face, fn() { btn.focus_shown() }, SP_16, dark_by=dark_by)
+          shell_focus_ring(face, fn() { btn.focus_shown() }, SP_16, dark_by=eff_dark)
           let _ = shell_icon(face, ICON_INFO, size=IC_MD, color_by=fn() { pal_surface().ink_secondary })
         })
       },
@@ -192,13 +192,17 @@ pub fn shell_palette_field_row(
 }
 
 ///| Hairline under the field (Zen's, 10pt in from the card's sides: 7% ink).
-pub fn shell_palette_rule(parent : view::View, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
+pub fn shell_palette_rule(parent : view::View, dark_by? : () -> Bool) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(rule : view::View) -> Unit {
     let _ = rule
     .height(view::Live::Is(Some(1.0)))
     .rigid()
     .margin(view::Live::Is((SP_10, SP_0, SP_10, SP_10)))
-    .ground(view::Live::By(fn() { if dark_by() { 0xFFFFFF14L } else { 0x00000012L } }))
+    .ground(view::Live::By(fn() { if eff_dark() { 0xFFFFFF14L } else { 0x00000012L } }))
   })
 }
 
@@ -208,19 +212,23 @@ pub fn shell_palette_glyph(
   parent : view::View,
   icon_by : () -> String,
   selected : () -> Bool,
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(tile : view::View) -> Unit {
     let _ = tile
     .width(view::Live::Is(Some(SP_24)))
     .height(view::Live::Is(Some(SP_24)))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(shell_tile_radius(SP_24)))
-    .ground(view::Live::By(fn() { if selected() { 0x00000024L } else { lg::surface_for(dark_by()).card_secondary } }))
+    .ground(view::Live::By(fn() { if selected() { 0x00000024L } else { lg::surface_for(eff_dark()).card_secondary } }))
     .points(view::Live::Is(false))
     .center()
     let _ = shell_icon_by(tile, icon_by, size=IC_MD, color_by=fn() {
-      if selected() { 0xFFFFFFFFL } else { lg::surface_for(dark_by()).ink_secondary }
+      if selected() { 0xFFFFFFFFL } else { lg::surface_for(eff_dark()).ink_secondary }
     })
   })
 }
@@ -382,11 +390,15 @@ pub fn shell_palette_row(
 pub fn shell_palette_hints(
   parent : view::View,
   run_label : String,
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(parent) }
+  }
   let _ = parent.box(fn(ft : view::View) -> Unit {
     let _ = ft.rigid().padding(view::Live::Is((SP_6, SP_4, SP_6, SP_0)))
-    shell_palette_rule(ft, dark_by=dark_by)
-    cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"), dark_by=dark_by)
+    shell_palette_rule(ft, dark_by=eff_dark)
+    cmd_footer(ft, [(["up", "down"], "Navigate"), (["Enter"], run_label)], (["Esc"], "Close"), dark_by=eff_dark)
   })
 }

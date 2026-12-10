@@ -6,8 +6,8 @@ import "lg"
 import "view"
 
 ///| The tile's ground: ink at a crisp neutral tint over the card it sits on (legible in both appearances).
-fn mono_tile_ground() -> Int64 {
-  lg::alpha(lg::surface().ink, if lg::is_dark() { 0.19 } else { 0.11 })
+fn mono_tile_ground_for(dark : Bool) -> Int64 {
+  lg::alpha(lg::surface_for(dark).ink, if dark { 0.19 } else { 0.11 })
 }
 
 ///| A neutral tile `size` square (`round`: a circle) with `icon_by`'s glyph in ink and a subtle hairline edge.
@@ -18,10 +18,10 @@ fn mono_tile(parent : view::View, icon_by : () -> String, size~ : Double = SP_32
     .height(view::Live::Is(Some(size)))
     .shrink(view::Live::Is(0.0))
     .radius(view::Live::Is(if round { size / 2.0 } else { shell_tile_radius(size) }))
-    .ground(view::Live::By(mono_tile_ground))
-    .edge(view::Live::By(fn() { (lg::hairline_w, if lg::is_dark() { 0xFFFFFF1AL } else { 0x00000018L }) }))
+    .ground(view::Live::By(fn() { mono_tile_ground_for(lg::is_dark_in(tile)) }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, if lg::is_dark_in(tile) { 0xFFFFFF1AL } else { 0x00000018L }) }))
     .points(view::Live::Is(false))
     .center()
-    let _ = shell_icon_by(tile, icon_by, size=shell_tile_glyph(size), color_by=fn() { lg::surface().ink })
+    let _ = shell_icon_by(tile, icon_by, size=shell_tile_glyph(size), color_by=fn() { lg::surface_for(lg::is_dark_in(tile)).ink })
   })
 }
