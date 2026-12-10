@@ -339,19 +339,108 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
   }
 }
 
-/// Builds omnibox suggestions for `navigate` (Cmd+L) and `newTab` (Cmd+T),
-/// merging live open tabs, matching built-in browser commands (when query is >= 2
-/// non-URL chars), and Chromium `AutocompleteController` matches.
-fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
-  if !ov_is_omnibox(store) {
-    return proto::OmniSuggestState::empty()
+fn ov_same_omni_action(a : proto::OmniSuggestItem, b : proto::OmniSuggestItem) -> Bool {
+  a.category == b.category && a.tab_id == b.tab_id && a.url == b.url
+}
+
+fn ov_reset_omni_state(store : SidebarStore) -> Unit {
+  store.omni_user_stepped.v = false
+  store.omni_locked_action.v = None
+  store.omni_switch_pill.set(false)
+  store.omni_inline_ac.v = None
+  store.omni_row0_visit.v = None
+  store.omni_accepted_ac.v = None
+}
+
+fn ov_fill_text_for_item(store : SidebarStore, it : proto::OmniSuggestItem) -> String {
+  match it.category {
+    proto::OmniSuggestCategory::Action | proto::OmniSuggestCategory::Calc =>
+      return store.omni_user_query.untracked()
+    proto::OmniSuggestCategory::SwitchTab =>
+      return if it.url != "" { it.url } else { store.omni_user_query.untracked() }
+    _ => ()
   }
-  let q = store.overlay_query_field.text()
+  let res_seq = store.omnibox_result_seq.untracked()
+  let res_query = store.omnibox_result_query.untracked()
+  let cur_q = store.omni_user_query.untracked().trim()
+  let req_ok = if store.omnibox_req_seq.v == 0 {
+    true
+  } else {
+    store.omnibox_active.v && res_seq == store.omnibox_req_seq.v
+  }
+  if res_seq > 0 && req_ok && res_query.trim() == cur_q {
+    let matches = store.omnibox_matches.untracked()
+    for m in matches {
+      if ov_omni_category_from_wire(m.category) == it.category &&
+         m.url == it.url && m.fill_into_edit.trim() != "" {
+        return m.fill_into_edit
+      }
+    }
+  }
+  match it.category {
+    proto::OmniSuggestCategory::Search
+    | proto::OmniSuggestCategory::SiteSearch
+    | proto::OmniSuggestCategory::SearchSuggest =>
+      store.omni_user_query.untracked()
+    _ => if it.url != "" { it.url } else { store.omni_user_query.untracked() }
+  }
+}
+
+/// Replaces field contents via `set_selection` + `Field::insert` so same-session Undo stays intact.
+/// Never mutates the field while IME composition is active (calling `set_selection` would end preedit).
+fn ov_set_field_silently(store : SidebarStore, text : String, sel_start_u16 : Int, sel_end_u16 : Int) -> Unit {
+  if signals::untracked(fn() { store.overlay_query_field.composing() }) {
+    return
+  }
+  store.omni_internal_edit.v = true
+  let cur = store.overlay_query_field.text()
+  if cur != text {
+    store.overlay_query_field.set_selection(0, utf16_code_unit_len(cur))
+    store.overlay_query_field.insert(text)
+  }
+  store.overlay_query_field.set_selection(sel_start_u16, sel_end_u16)
+  store.omni_internal_edit.v = false
+}
+
+fn ov_inline_ac_suffix_intact(store : SidebarStore, ac : InlineAcResult) -> Bool {
+  let cur = store.overlay_query_field.text()
+  let (lo, hi) = store.overlay_query_field.selection_range()
+  cur == ac.display && lo == ac.prefix_u16 && hi == ac.full_u16
+}
+
+/// Builds omnibox suggestions for `navigate` (Cmd+L) and `newTab` (Cmd+T) in a single pass.
+/// When `active_ac` is `Some(ac)`, prepends Row 0 (`DirectUrl` Visit for `ac.nav_url`) while
+/// keeping any matching open tab as a separate `SwitchTab` row below it (1:1 with Zen).
+fn ov_build_omnibox_items(
+  store : SidebarStore,
+  active_ac : Option[InlineAcResult],
+) -> (String, Array[proto::OmniSuggestItem]) {
+  let q = if store.omni_user_stepped.v || (store.omni_inline_ac.v is Some(_)) {
+    store.omni_user_query.get()
+  } else {
+    store.overlay_query_field.text()
+  }
   let trimmed = q.trim()
   let ql = ov_ascii_lower(trimmed)
   let snap = store.snapshot.get()
   let items : Array[proto::OmniSuggestItem] = []
   let seen_urls : Map[String, Bool] = Map::new()
+  match active_ac {
+    Some(ac) => {
+      items.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::DirectUrl,
+        title: ac.display,
+        url: ac.nav_url,
+        subtitle: ac.display,
+        badge_label: "Visit",
+        section_title: "Top Hit",
+        tab_id: "",
+        visits: 1,
+        score: 200.0,
+      })
+    }
+    None => ()
+  }
   let max_tabs = if ql == "" { 4 } else { 3 }
   let mut count = 0
   for t in snap.tabs {
@@ -376,6 +465,10 @@ fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
       }
       count = count + 1
     }
+  }
+  match active_ac {
+    Some(ac) => seen_urls[ac.nav_url] = true
+    None => ()
   }
   // Surface matching high-frequency built-in browser commands in Ctrl+T / Ctrl+L
   // (Arc-style: typing "settings", "extensions", "sidebar", "split", "update" finds
@@ -449,6 +542,14 @@ fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
       })
     }
   }
+  (q, items)
+}
+
+fn ov_build_omnibox_suggest(store : SidebarStore) -> proto::OmniSuggestState {
+  if !ov_is_omnibox(store) {
+    return proto::OmniSuggestState::empty()
+  }
+  let (q, items) = ov_build_omnibox_items(store, store.omni_inline_ac.v)
   let sel = store.overlay_selected_index.get()
   let clamped_sel = if sel >= items.length() { -1 } else { sel }
   proto::OmniSuggestState::{
@@ -518,6 +619,7 @@ fn ov_step_omnibox_in_state(
   let n = st.items.length()
   if n <= 0 {
     store.overlay_selected_index.set(-1)
+    ov_reset_omni_state(store)
     return
   }
   let cur = store.overlay_selected_index.untracked()
@@ -528,6 +630,43 @@ fn ov_step_omnibox_in_state(
     if raw < 0 { -1 } else if raw >= n { -1 } else { raw }
   }
   store.overlay_selected_index.set(next)
+  if next < 0 {
+    let typed = store.omni_user_query.untracked()
+    let had_row0 = store.omni_row0_visit.v is Some(_)
+    let saved_accepted = store.omni_accepted_ac.v
+    ov_reset_omni_state(store)
+    match saved_accepted {
+      Some((acc_disp, acc_nav)) if typed == acc_disp =>
+        store.omni_accepted_ac.v = Some((acc_disp, acc_nav))
+      _ => ()
+    }
+    store.omni_suppress_inline.v = true
+    let u16 = utf16_code_unit_len(typed)
+    ov_set_field_silently(store, typed, u16, u16)
+    if had_row0 {
+      // Remove the stale synthetic Row 0 Visit in the same frame so an unrelated
+      // background tab rename cannot change what the next Down+Enter activates.
+      let (q_out, items) = ov_build_omnibox_items(store, None)
+      omni_sig.set(proto::OmniSuggestState::{
+        open: items.length() > 0,
+        query: q_out,
+        items,
+        selected: -1,
+        touched: false,
+      })
+      return
+    }
+  } else {
+    let it = st.items[next]
+    let fill = ov_fill_text_for_item(store, it)
+    let is_switch = it.category is proto::OmniSuggestCategory::SwitchTab
+    store.omni_user_stepped.v = true
+    store.omni_locked_action.v = Some(it)
+    store.omni_inline_ac.v = None
+    store.omni_switch_pill.set(is_switch)
+    let u16 = utf16_code_unit_len(fill)
+    ov_set_field_silently(store, fill, u16, u16)
+  }
   // Update selection on the cached items array with 0 candidate rebuilds!
   omni_sig.set(proto::OmniSuggestState::{
     open: st.open,
@@ -543,6 +682,7 @@ fn ov_commit_action_item(store : SidebarStore, it : proto::OmniSuggestItem) -> U
     Some(tid) => {
       if ov_live_tab_matches(store.snapshot.untracked(), tid, it.url) {
         (store.invoke)("activateTab", json_obj_int("id", tid))
+        ov_reset_omni_state(store)
         ov_close(store)
         return
       }
@@ -552,6 +692,7 @@ fn ov_commit_action_item(store : SidebarStore, it : proto::OmniSuggestItem) -> U
   if it.category is proto::OmniSuggestCategory::Action {
     if it.url.starts_with("action:") {
       let aid = it.url.slice(7, it.url.length())
+      ov_reset_omni_state(store)
       ov_stop_omnibox(store)
       ov_execute_action_id(store, aid)
     }
@@ -571,6 +712,7 @@ fn ov_commit_action_item(store : SidebarStore, it : proto::OmniSuggestItem) -> U
     }
     if answer != "" {
       (store.invoke)("copyText", json_obj_str("text", answer))
+      ov_reset_omni_state(store)
       ov_close(store)
     }
     return
@@ -581,6 +723,7 @@ fn ov_commit_action_item(store : SidebarStore, it : proto::OmniSuggestItem) -> U
     } else {
       store.submit_url_text(it.url)
     }
+    ov_reset_omni_state(store)
     ov_close(store)
   }
 }
@@ -600,24 +743,74 @@ fn ov_submit_omnibox_from_state(
   st : proto::OmniSuggestState,
   raw_q : String,
 ) -> Unit {
+  if store.omni_user_stepped.v {
+    match store.omni_locked_action.v {
+      Some(locked) => {
+        let stale_tab = match zan_parse_int_opt(locked.tab_id) {
+          Some(tid) => !ov_live_tab_matches(store.snapshot.untracked(), tid, locked.url)
+          None => false
+        }
+        if stale_tab {
+          ov_reset_omni_state(store)
+          store.overlay_selected_index.set(-1)
+        } else {
+          ov_commit_action_item(store, locked)
+          return
+        }
+      }
+      None => ()
+    }
+  } else {
+    match store.omni_inline_ac.v {
+      Some(ac) => {
+        if ov_inline_ac_suffix_intact(store, ac) {
+          let intent = store.overlay_intent.untracked()
+          if intent == "newTab" {
+            (store.invoke)("createTab", json_obj_str("url", ac.nav_url))
+          } else {
+            store.submit_url_text(ac.nav_url)
+          }
+          ov_reset_omni_state(store)
+          ov_close(store)
+          return
+        } else {
+          // User accepted inline text via Right-Arrow or clicked into the field:
+          // preserve the accepted candidate's canonical origin URL (including scheme)
+          // while clearing inline AC & row selection.
+          let accepted_disp = if ac.stripped_www { ac.accepted_display } else { ac.display }
+          store.omni_accepted_ac.v = Some((accepted_disp, ac.nav_url))
+          store.omni_inline_ac.v = None
+          store.omni_row0_visit.v = None
+          store.overlay_selected_index.set(-1)
+        }
+      }
+      None => ()
+    }
+  }
   let sel = store.overlay_selected_index.untracked()
   if sel >= 0 && sel < st.items.length() {
     ov_commit_action_item(store, st.items[sel])
     return
   }
   let trimmed = raw_q.trim()
+  let submit_target = match store.omni_accepted_ac.v {
+    Some((acc_disp, acc_nav)) if trimmed == acc_disp => acc_nav
+    _ => trimmed
+  }
   let intent = store.overlay_intent.untracked()
   if intent == "newTab" {
-    if trimmed == "" {
+    if submit_target == "" {
       (store.invoke)("createTab", "{}")
     } else {
-      (store.invoke)("createTab", json_obj_str("url", trimmed))
+      (store.invoke)("createTab", json_obj_str("url", submit_target))
     }
+    ov_reset_omni_state(store)
     ov_close(store)
   } else {
-    if trimmed != "" {
-      store.submit_url_text(trimmed)
+    if submit_target != "" {
+      store.submit_url_text(submit_target)
     }
+    ov_reset_omni_state(store)
     ov_close(store)
   }
 }
@@ -2071,6 +2264,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         store.tab_search_field.text()
       } else if intent == "command" && sc != "tabs" {
         store.command_bar_field.text()
+      } else if store.omni_user_stepped.v || (store.omni_inline_ac.v is Some(_)) {
+        store.omni_user_query.get()
       } else {
         store.overlay_query_field.text()
       }
@@ -2088,11 +2283,153 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       }
       signals::untracked(fn() -> Unit {
         if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
-          let next_st = ov_build_omnibox_suggest(store)
-          if store.overlay_selected_index.untracked() != next_st.selected {
-            store.overlay_selected_index.set(next_st.selected)
+          let mut active_ac : Option[InlineAcResult] = None
+          let mut sel = store.overlay_selected_index.untracked()
+          if !store.omni_user_stepped.v {
+            let mut can_write = false
+            let raw_typed = store.omni_user_query.untracked()
+            if !store.omni_suppress_inline.v && !store.overlay_query_field.composing() {
+              match store.omni_inline_ac.v {
+                Some(prev_ac) => {
+                  if ov_inline_ac_suffix_intact(store, prev_ac) {
+                    can_write = true
+                  } else {
+                    // User accepted the inline text via Right-Arrow or clicked into the field:
+                    // preserve its canonical nav_url while clearing inline AC and selection.
+                    let cur_txt = store.overlay_query_field.text()
+                    let accepted_disp = if prev_ac.stripped_www { prev_ac.accepted_display } else { prev_ac.display }
+                    if cur_txt == accepted_disp || cur_txt == prev_ac.display {
+                      store.omni_accepted_ac.v = Some((cur_txt, prev_ac.nav_url))
+                    }
+                    store.omni_inline_ac.v = None
+                    store.omni_row0_visit.v = None
+                    store.omni_user_query.set(cur_txt)
+                    if cur_txt != raw_typed {
+                      ov_request_omnibox(store, cur_txt)
+                    }
+                    sel = -1
+                    if store.overlay_selected_index.untracked() != -1 {
+                      store.overlay_selected_index.set(-1)
+                    }
+                  }
+                }
+                None => {
+                  let cur = store.overlay_query_field.text()
+                  let (lo, hi) = store.overlay_query_field.selection_range()
+                  can_write = raw_typed != "" && cur == raw_typed && lo == hi && hi == utf16_code_unit_len(cur)
+                }
+              }
+            }
+            if can_write {
+              let snap = store.snapshot.untracked()
+              let res_seq = store.omnibox_result_seq.untracked()
+              let res_query = store.omnibox_result_query.untracked()
+              let req_ok = if store.omnibox_req_seq.v == 0 {
+                true
+              } else {
+                store.omnibox_active.v && res_seq == store.omnibox_req_seq.v
+              }
+              let valid_matches = if res_seq > 0 && req_ok && res_query.trim() == raw_typed.trim() {
+                store.omnibox_matches.untracked()
+              } else {
+                []
+              }
+              match inline_ac_match(raw_typed, snap.tabs, valid_matches) {
+                Some(ac) => {
+                  let changed = match store.omni_inline_ac.v {
+                    Some(prev_ac) => prev_ac.display != ac.display || prev_ac.prefix_u16 != ac.prefix_u16 || prev_ac.full_u16 != ac.full_u16
+                    None => true
+                  }
+                  store.omni_inline_ac.v = Some(ac)
+                  store.omni_row0_visit.v = Some(ac)
+                  if changed {
+                    ov_set_field_silently(store, ac.display, ac.prefix_u16, ac.full_u16)
+                  }
+                  active_ac = Some(ac)
+                  sel = 0
+                  if store.overlay_selected_index.untracked() != 0 {
+                    store.overlay_selected_index.set(0)
+                  }
+                }
+                None => {
+                  if store.omni_inline_ac.v is Some(_) {
+                    store.omni_inline_ac.v = None
+                    store.omni_row0_visit.v = None
+                    let p_u16 = utf16_code_unit_len(raw_typed)
+                    ov_set_field_silently(store, raw_typed, p_u16, p_u16)
+                    sel = -1
+                    if store.overlay_selected_index.untracked() != -1 {
+                      store.overlay_selected_index.set(-1)
+                    }
+                  }
+                }
+              }
+            }
           }
-          omni_sig.set(next_st)
+          let effective_ac = if store.omni_user_stepped.v {
+            store.omni_row0_visit.v
+          } else {
+            active_ac
+          }
+          let (q_out0, items0) = ov_build_omnibox_items(store, effective_ac)
+          let mut q_out = q_out0
+          let mut items = items0
+          if store.omni_user_stepped.v {
+            match store.omni_locked_action.v {
+              Some(locked) => {
+                let tab_invalid = match zan_parse_int_opt(locked.tab_id) {
+                  Some(tid) => !ov_live_tab_matches(store.snapshot.untracked(), tid, locked.url)
+                  None => false
+                }
+                let mut found = -1
+                if !tab_invalid {
+                  let mut i = 0
+                  while i < items.length() {
+                    if ov_same_omni_action(items[i], locked) {
+                      found = i
+                      break
+                    }
+                    i += 1
+                  }
+                }
+                if tab_invalid || found < 0 {
+                  let typed = store.omni_user_query.untracked()
+                  ov_reset_omni_state(store)
+                  if !store.overlay_query_field.composing() {
+                    let u16 = utf16_code_unit_len(typed)
+                    ov_set_field_silently(store, typed, u16, u16)
+                  }
+                  sel = -1
+                  if store.overlay_selected_index.untracked() != -1 {
+                    store.overlay_selected_index.set(-1)
+                  }
+                  // Rebuild candidates in the SAME frame after clearing stale `omni_row0_visit`
+                  // so a closed tab's synthetic Visit row can never linger for a subsequent Down+Enter.
+                  let (q_evicted, items_evicted) = ov_build_omnibox_items(store, None)
+                  q_out = q_evicted
+                  items = items_evicted
+                } else {
+                  sel = found
+                  if store.overlay_selected_index.untracked() != found {
+                    store.overlay_selected_index.set(found)
+                  }
+                }
+              }
+              None => sel = -1
+            }
+          } else if sel >= items.length() {
+            sel = -1
+            if store.overlay_selected_index.untracked() != -1 {
+              store.overlay_selected_index.set(-1)
+            }
+          }
+          omni_sig.set(proto::OmniSuggestState::{
+            open: items.length() > 0,
+            query: q_out,
+            items,
+            selected: sel,
+            touched: sel >= 0,
+          })
         } else if intent == "command" && sc != "tabs" {
           cb_items_sig.set(ov_build_command_bar_items(store))
         } else if sc == "tabs" && intent != "settings" {
@@ -2139,6 +2476,13 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn(intent : shell_ui::ShellIntent) -> Unit {
       match intent {
         shell_ui::ShellIntent::OmniboxEdit(q) => {
+          if store.omni_internal_edit.v {
+            return
+          }
+          let prev_typed = store.omni_user_query.untracked()
+          let was_inline = store.omni_inline_ac.v is Some(_)
+          store.omni_suppress_inline.v = q.length() < prev_typed.length() || (was_inline && q == prev_typed)
+          ov_reset_omni_state(store)
           store.overlay_selected_index.set(-1)
           let cur_st = omni_sig.untracked()
           if cur_st.selected != -1 || cur_st.touched {
@@ -2150,6 +2494,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
               touched: false,
             })
           }
+          store.omni_user_query.set(q)
           ov_request_omnibox(store, q)
         }
         shell_ui::ShellIntent::OmniboxSubmit(q) =>
@@ -2161,8 +2506,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
         shell_ui::ShellIntent::OmniboxHoverIndex(_idx) => ()
         shell_ui::ShellIntent::OmniboxEscape
         | shell_ui::ShellIntent::OmniboxBlur
-        | shell_ui::ShellIntent::OmniboxClose =>
+        | shell_ui::ShellIntent::OmniboxClose => {
+          ov_reset_omni_state(store)
           ov_close(store)
+        }
         _ => ()
       }
     },
@@ -2172,6 +2519,76 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     omni_col_w,
     fn() { () },
     None,
+    switch_pill=fn() { store.omni_switch_pill.get() },
+    on_field_edit=fn(e : ui::FieldEdit) -> Unit {
+      if store.omni_internal_edit.v {
+        return
+      }
+      let (wa, wb) = e.was_selection
+      let was_lo = if wa < wb { wa } else { wb }
+      let was_hi = if wa < wb { wb } else { wa }
+      let (na, nb) = e.selection
+      let now_lo = if na < nb { na } else { nb }
+      let now_hi = if na < nb { nb } else { na }
+      if e.now == e.was {
+        // Selection/caret moved without altering text (Right-Arrow, Left-Arrow, Cmd+A,
+        // pointer click, or typing the identical final suffix char like "/"):
+        // immediately accept the visible text, clear inline AC, and sync omniboxQuery.
+        if !store.omni_user_stepped.v {
+          match store.omni_inline_ac.v {
+            Some(ac) => {
+              if now_lo != ac.prefix_u16 || now_hi != ac.full_u16 {
+                let prev_typed = store.omni_user_query.untracked()
+                let accepted = if ac.stripped_www { ac.accepted_display } else { e.now }
+                store.omni_inline_ac.v = None
+                store.omni_row0_visit.v = None
+                store.omni_accepted_ac.v = Some((accepted, ac.nav_url))
+                store.omni_suppress_inline.v = true
+                store.overlay_selected_index.set(-1)
+                if accepted != e.now {
+                  let old_u16 = utf16_code_unit_len(e.now)
+                  let new_u16 = utf16_code_unit_len(accepted)
+                  let delta = new_u16 - old_u16
+                  let was_all = now_lo == 0 && now_hi == old_u16
+                  let clamp_u16 = fn(v : Int) -> Int {
+                    if v < 0 { 0 } else if v > new_u16 { new_u16 } else { v }
+                  }
+                  let next_a = if was_all { 0 } else { clamp_u16(na + delta) }
+                  let next_b = if was_all { new_u16 } else { clamp_u16(nb + delta) }
+                  ov_set_field_silently(store, accepted, next_a, next_b)
+                }
+                store.omni_user_query.set(accepted)
+                if accepted != prev_typed {
+                  ov_request_omnibox(store, accepted)
+                }
+                let (q_out, items) = ov_build_omnibox_items(store, None)
+                omni_sig.set(proto::OmniSuggestState::{
+                  open: items.length() > 0,
+                  query: q_out,
+                  items,
+                  selected: -1,
+                  touched: false,
+                })
+              }
+            }
+            None => ()
+          }
+        }
+      } else {
+        // Exact UTF-16 edit classification from Invar's FieldEdit:
+        // suppress inline completion on Undo or pure deletion/shrink; allow on any insertion
+        // (including single-char replacement after Cmd+A or typing over inline suffix).
+        let was_u16 = utf16_code_unit_len(e.was)
+        let now_u16 = utf16_code_unit_len(e.now)
+        let remaining = was_u16 - (was_hi - was_lo)
+        let is_shrink_or_delete = if was_lo < was_hi {
+          now_u16 <= remaining
+        } else {
+          now_u16 < was_u16
+        }
+        store.omni_suppress_inline.v = (e.by is ui::FieldEditBy::Undone) || is_shrink_or_delete
+      }
+    },
   )
 
   // 2. Farview Command Bar (Cmd+K, scope="all").

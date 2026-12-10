@@ -1404,6 +1404,15 @@ pub struct SidebarStore {
   pub omnibox_matches : signals::Signal[Array[OmniMatchItem]]
   pub omnibox_req_seq : signals::Ref[Int]
   pub omnibox_active : signals::Ref[Bool]
+  pub omni_user_query : signals::Signal[String]
+  pub omni_user_stepped : signals::Ref[Bool]
+  pub omni_locked_action : signals::Ref[Option[proto::OmniSuggestItem]]
+  pub omni_switch_pill : signals::Signal[Bool]
+  pub omni_inline_ac : signals::Ref[Option[InlineAcResult]]
+  pub omni_row0_visit : signals::Ref[Option[InlineAcResult]]
+  pub omni_accepted_ac : signals::Ref[Option[(String, String)]]
+  pub omni_suppress_inline : signals::Ref[Bool]
+  pub omni_internal_edit : signals::Ref[Bool]
   pub update_status : signals::Signal[UpdateStatusState]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
@@ -1506,6 +1515,15 @@ pub fn SidebarStore::new(
     omnibox_matches: signals::signal([]),
     omnibox_req_seq: signals::ref_new(0),
     omnibox_active: signals::ref_new(false),
+    omni_user_query: signals::signal(""),
+    omni_user_stepped: signals::ref_new(false),
+    omni_locked_action: signals::ref_new(None),
+    omni_switch_pill: signals::signal(false),
+    omni_inline_ac: signals::ref_new(None),
+    omni_row0_visit: signals::ref_new(None),
+    omni_accepted_ac: signals::ref_new(None),
+    omni_suppress_inline: signals::ref_new(false),
+    omni_internal_edit: signals::ref_new(false),
     update_status: signals::signal(UpdateStatusState::empty()),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
@@ -1930,6 +1948,18 @@ fn utf16_code_unit_len(s : String) -> Int {
   units
 }
 
+fn SidebarStore::reset_omni_draft(self : SidebarStore, query : String) -> Unit {
+  self.omni_user_query.set(query)
+  self.omni_user_stepped.v = false
+  self.omni_locked_action.v = None
+  self.omni_switch_pill.set(false)
+  self.omni_inline_ac.v = None
+  self.omni_row0_visit.v = None
+  self.omni_accepted_ac.v = None
+  self.omni_suppress_inline.v = false
+  self.omni_internal_edit.v = false
+}
+
 pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) -> Unit {
   signals::batch(fn() -> Unit {
     let active_pid = self.active_profile_id.untracked()
@@ -1945,14 +1975,13 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.overlay_intent.set(ov.intent)
       self.overlay_scope.set(ov.ov_scope)
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
-      reset_field_clean(
-        self.overlay_query_field,
-        if ov.ov_scope != "tabs" && (ov.intent == "navigate" || ov.intent == "newTab") {
-          ov.initial_query
-        } else {
-          ""
-        },
-      )
+      let init_omni_q = if ov.ov_scope != "tabs" && (ov.intent == "navigate" || ov.intent == "newTab") {
+        ov.initial_query
+      } else {
+        ""
+      }
+      reset_field_clean(self.overlay_query_field, init_omni_q)
+      self.reset_omni_draft(init_omni_q)
       reset_field_clean(
         self.command_bar_field,
         if ov.intent == "command" && ov.ov_scope != "tabs" { ov.initial_query } else { "" },
@@ -1988,6 +2017,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.overlay_intent.set(ov.intent)
       self.overlay_scope.set(ov.ov_scope)
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
+      self.reset_omni_draft("")
       set_field_if_changed(self.new_profile_field, "")
       set_field_if_changed(self.new_space_field, "")
       if was_open {
@@ -2508,7 +2538,13 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
-    reset_field_clean(self.overlay_query_field, if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })
+    let init_omni_q = if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") {
+      snap.overlay.initial_query
+    } else {
+      ""
+    }
+    reset_field_clean(self.overlay_query_field, init_omni_q)
+    self.reset_omni_draft(init_omni_q)
     reset_field_clean(self.command_bar_field, if snap.overlay.intent == "command" && snap.overlay.ov_scope != "tabs" { snap.overlay.initial_query } else { "" })
     reset_field_clean(self.tab_search_field, if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
     reset_field_clean(self.new_profile_field, "")
@@ -2533,6 +2569,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     // Profile's unsubmitted drafts and Undo/Redo history so they can NEVER leak into Profile B.
     self.overlay_profile_id.v = snap.active_profile_id
     reset_field_clean(self.overlay_query_field, "")
+    self.reset_omni_draft("")
     reset_field_clean(self.command_bar_field, "")
     reset_field_clean(self.tab_search_field, "")
     reset_field_clean(self.new_profile_field, "")
@@ -2551,6 +2588,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
+    self.reset_omni_draft("")
     set_field_if_changed(self.new_profile_field, "")
     set_field_if_changed(self.new_space_field, "")
     if was_open {
