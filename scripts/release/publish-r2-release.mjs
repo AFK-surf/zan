@@ -122,23 +122,22 @@ async function remoteObjectExists(relKey) {
 }
 
 async function downloadFile(url, dstPath, expectedSha) {
-  const res = await fetch(url);
-  if (!res.ok || !res.body) {
-    throw new Error(`GET ${url} failed: HTTP ${res.status}`);
-  }
-  const h = crypto.createHash("sha256");
-  const out = fs.createWriteStream(dstPath);
-  for await (const chunk of res.body) {
-    const b = Buffer.from(chunk);
-    h.update(b);
-    out.write(b);
-  }
-  await new Promise((resolve, reject) => {
-    out.on("finish", resolve);
-    out.on("error", reject);
-    out.end();
-  });
-  const got = h.digest("hex");
+  run("curl", [
+    "-fSL",
+    "--retry",
+    "5",
+    "--retry-delay",
+    "2",
+    "--retry-all-errors",
+    "--connect-timeout",
+    "20",
+    "--max-time",
+    "600",
+    "-o",
+    dstPath,
+    url,
+  ]);
+  const { sha256: got } = sha256AndSize(dstPath);
   if (expectedSha && got !== expectedSha) {
     throw new Error(`SHA-256 mismatch downloading ${url}: got ${got} want ${expectedSha}`);
   }

@@ -12,6 +12,9 @@ permissions:
 jobs:
   renew:
     name: Re-sign latest.json TTL on R2
+    concurrency:
+      group: zan-r2-release-feed
+      cancel-in-progress: false
     environment: release
     runs-on: ubuntu-latest
     steps:
