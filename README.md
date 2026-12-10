@@ -53,7 +53,7 @@ Tagging `v*` or running **Actions → Release Zan** builds and publishes macOS a
 
 ## Website (`site/`)
 
-`site/` is the zero-build, single-screen download page (macOS and Windows buttons only), deployed to Cloudflare Pages by `.github/workflows/pages.yml` on changes to `site/**` (or manually). Set the repo secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (and optionally the variable `CF_PAGES_PROJECT`, default `zan-browser`); without them the workflow only runs `node scripts/site/check.mjs`.
+`site/` is the zero-build, single-screen download page (macOS and Windows buttons only), deployed to Cloudflare Pages by `.github/workflows/pages.yml` on changes to `site/**` (or manually). Set the repo secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (and optionally the variable `CF_PAGES_PROJECT`, default `zan-surf`); without them the workflow only runs `node scripts/site/check.mjs`.
 
 - Download buttons point at `releases/latest`. To link exact assets, edit `site/downloads.json` (`version`, `macos.url`, `windows.url`); the page reads it at load time.
 - Local preview: `npx wrangler pages dev site` or any static server rooted at `site/`.

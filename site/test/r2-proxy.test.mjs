@@ -54,7 +54,7 @@ const bucket = makeBucket({
 
 test("serves latest.json with no-cache and immutable releases with attachment header", async () => {
   const res1 = await onRequest({
-    request: new Request("https://zan-browser.pages.dev/r/latest.json"),
+    request: new Request("https://zan-surf.pages.dev/r/latest.json"),
     env: { ZAN_RELEASES: bucket },
     params: { path: ["latest.json"] },
   });
@@ -64,7 +64,7 @@ test("serves latest.json with no-cache and immutable releases with attachment he
   assert.equal(await res1.text(), '{"schemaVersion":1}');
 
   const res2 = await onRequest({
-    request: new Request("https://zan-browser.pages.dev/r/releases/0.3.0/Zan-0.3.0-darwin-arm64.dmg"),
+    request: new Request("https://zan-surf.pages.dev/r/releases/0.3.0/Zan-0.3.0-darwin-arm64.dmg"),
     env: { ZAN_RELEASES: bucket },
     params: { path: ["releases", "0.3.0", "Zan-0.3.0-darwin-arm64.dmg"] },
   });
@@ -76,7 +76,7 @@ test("serves latest.json with no-cache and immutable releases with attachment he
 
 test("supports single byte Range (206), invalid Range (416), and If-None-Match (304)", async () => {
   const r206 = await onRequest({
-    request: new Request("https://zan-browser.pages.dev/r/releases/0.3.0/Zan-0.3.0-darwin-arm64.dmg", {
+    request: new Request("https://zan-surf.pages.dev/r/releases/0.3.0/Zan-0.3.0-darwin-arm64.dmg", {
       headers: { Range: "bytes=2-5" },
     }),
     env: { ZAN_RELEASES: bucket },
@@ -88,7 +88,7 @@ test("supports single byte Range (206), invalid Range (416), and If-None-Match (
   assert.equal(await r206.text(), "2345");
 
   const r416 = await onRequest({
-    request: new Request("https://zan-browser.pages.dev/r/releases/0.3.0/Zan-0.3.0-darwin-arm64.dmg", {
+    request: new Request("https://zan-surf.pages.dev/r/releases/0.3.0/Zan-0.3.0-darwin-arm64.dmg", {
       headers: { Range: "bytes=99-120" },
     }),
     env: { ZAN_RELEASES: bucket },
@@ -97,7 +97,7 @@ test("supports single byte Range (206), invalid Range (416), and If-None-Match (
   assert.equal(r416.status, 416);
 
   const r304 = await onRequest({
-    request: new Request("https://zan-browser.pages.dev/r/latest.json", {
+    request: new Request("https://zan-surf.pages.dev/r/latest.json", {
       headers: { "If-None-Match": 'W/"etag-latest"' },
     }),
     env: { ZAN_RELEASES: bucket },
@@ -109,14 +109,14 @@ test("supports single byte Range (206), invalid Range (416), and If-None-Match (
 test("blocks path traversal, non-allowlisted keys, and non-GET/HEAD methods", async () => {
   for (const badPath of [["secret.txt"], ["releases", "..", "secret.txt"], ["releases", "a\\b"]]) {
     const res = await onRequest({
-      request: new Request("https://zan-browser.pages.dev/r/bad"),
+      request: new Request("https://zan-surf.pages.dev/r/bad"),
       env: { ZAN_RELEASES: bucket },
       params: { path: badPath },
     });
     assert.equal(res.status, 404);
   }
   const res405 = await onRequest({
-    request: new Request("https://zan-browser.pages.dev/r/latest.json", { method: "POST" }),
+    request: new Request("https://zan-surf.pages.dev/r/latest.json", { method: "POST" }),
     env: { ZAN_RELEASES: bucket },
     params: { path: ["latest.json"] },
   });
