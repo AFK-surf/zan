@@ -1,0 +1,519 @@
+// Pure-function Zen 1:1 Inline URL Prefix Autocomplete Engine.
+//
+// Invariants enforced structurally:
+// 1. Raw untrimmed input guard: any whitespace (including trailing space like "git ") returns None.
+// 2. Scheme isolation: schemeless input matches ONLY http(s):// (never chrome://, about:, file:, etc.);
+//    explicit scheme input ("https://", "http://", "chrome://") matches ONLY the exact same scheme.
+// 3. WYSIWYG origin-first: host-only input ("git", "www.git") completes strictly to origin ("github.com/",
+//    "www.github.com/") and sets `nav_url` to that exact origin (NEVER a deep path like /org/repo).
+// 4. RFC 3986 case rules: host matches ASCII case-insensitively; path/query/fragment matches strictly
+//    case-sensitively so "github.com/org/REP" never shows ".../REPo" while navigating to ".../repo".
+// 5. UTF-16 selection units via zero-alloc `utf16_code_unit_len` (handles CJK & IDN hosts accurately).
+
+pub struct InlineAcResult {
+  pub display : String
+  pub accepted_display : String
+  pub nav_url : String
+  pub prefix_u16 : Int
+  pub full_u16 : Int
+  pub stripped_www : Bool
+}
+
+fn ac_has_whitespace(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+fn ac_index_of_byte(s : String, target : Int, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  while i < n {
+    if (s.code_unit_at(i).to_int() & 0xFF) == target {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn ac_authority_end(s : String, start : Int) -> Int {
+  let n = s.length()
+  let mut i = start
+  while i < n {
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if b == 47 || b == 63 || b == 35 {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+/// Extracts `:port` suffix from a host authority (respecting `[...]` IPv6 literals), or `""`.
+fn ac_host_port(host : String) -> String {
+  let n = host.length()
+  if n == 0 {
+    return ""
+  }
+  let mut from = 0
+  if (host.code_unit_at(0).to_int() & 0xFF) == 91 {
+    let rb = ac_index_of_byte(host, 93, 1)
+    if rb < 0 {
+      return ""
+    }
+    from = rb + 1
+  }
+  let colon = ac_index_of_byte(host, 58, from)
+  if colon < 0 || colon + 1 >= n {
+    return ""
+  }
+  host.slice(colon, n)
+}
+
+/// Splits a URL into `(scheme_with_slashes_lower, raw_host, canonical_path_with_leading_slash_or_empty)`.
+/// Strictly enforces RFC 3986 scheme syntax (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")`)
+/// before `://` so a query/path containing `https://` is never mistaken for an outer scheme,
+/// and terminates authority at `/`, `?`, or `#` so root queries never leak into the origin host.
+fn ac_split_url(url : String) -> Option[(String, String, String)] {
+  let n = url.length()
+  if n < 4 {
+    return None
+  }
+  let b0 = url.code_unit_at(0).to_int() & 0xFF
+  let first_alpha = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
+  if !first_alpha {
+    return None
+  }
+  let mut colon = -1
+  let mut i = 1
+  while i + 2 < n {
+    let b = url.code_unit_at(i).to_int() & 0xFF
+    if b == 58 {
+      if (url.code_unit_at(i + 1).to_int() & 0xFF) == 47 &&
+         (url.code_unit_at(i + 2).to_int() & 0xFF) == 47 {
+        colon = i
+      }
+      break
+    }
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+      (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+    if !ok {
+      return None
+    }
+    i += 1
+  }
+  if colon <= 0 {
+    return None
+  }
+  let scheme = ov_ascii_lower(url.slice(0, colon + 3))
+  let after = colon + 3
+  let auth_end = ac_authority_end(url, after)
+  if auth_end < 0 {
+    let host = url.slice(after, n)
+    if host == "" { None } else { Some((scheme, host, "")) }
+  } else {
+    let host = url.slice(after, auth_end)
+    let raw_tail = url.slice(auth_end, n)
+    let path = if (url.code_unit_at(auth_end).to_int() & 0xFF) == 47 { raw_tail } else { "/" + raw_tail }
+    if host == "" { None } else { Some((scheme, host, path)) }
+  }
+}
+
+/// Splits raw user input with an explicit scheme without normalizing `?`/`#` into `/?`/`/#`,
+/// so `https://docs.example?q=Wo` keeps the user's exact prefix while matching `/?q=Work`.
+fn ac_split_typed_explicit(raw_typed : String) -> Option[(String, String, String)] {
+  match ac_split_url(raw_typed) {
+    None => None
+    Some((scheme, host, _norm_path)) => {
+      let after = scheme.length()
+      let auth_end = ac_authority_end(raw_typed, after)
+      let tail = if auth_end < 0 { "" } else { raw_typed.slice(auth_end, raw_typed.length()) }
+      Some((scheme, host, tail))
+    }
+  }
+}
+
+fn ac_match_tail(match_path : String, typed_tail : String) -> Option[String] {
+  if typed_tail == "" {
+    return None
+  }
+  let b0 = typed_tail.code_unit_at(0).to_int() & 0xFF
+  if b0 == 47 {
+    let eff = if match_path == "" { "/" } else { match_path }
+    if eff.starts_with(typed_tail) {
+      Some(eff.slice(typed_tail.length(), eff.length()))
+    } else {
+      None
+    }
+  } else if b0 == 63 || b0 == 35 {
+    // User typed `?query` or `#fragment` directly after the host without the optional `/`.
+    if match_path.starts_with("/?") || match_path.starts_with("/#") {
+      let root_tail = match_path.slice(1, match_path.length())
+      if root_tail.starts_with(typed_tail) {
+        Some(root_tail.slice(typed_tail.length(), root_tail.length()))
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+  } else {
+    None
+  }
+}
+
+fn ac_ascii_starts_with_ci(hay : String, prefix : String) -> Bool {
+  let pn = prefix.length()
+  if hay.length() < pn {
+    return false
+  }
+  let mut i = 0
+  while i < pn {
+    let mut a = hay.code_unit_at(i).to_int() & 0xFF
+    let mut b = prefix.code_unit_at(i).to_int() & 0xFF
+    if a >= 65 && a <= 90 { a += 32 }
+    if b >= 65 && b <= 90 { b += 32 }
+    if a != b {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn ac_ascii_eq_ci(a : String, b : String) -> Bool {
+  a.length() == b.length() && ac_ascii_starts_with_ci(a, b)
+}
+
+fn ac_is_blank_or_ntp(url : String) -> Bool {
+  if url == "" {
+    return true
+  }
+  if url == "about:blank" ||
+     url == "about:blank/" ||
+     url.starts_with("about:blank?") ||
+     url.starts_with("about:blank#") ||
+     url.starts_with("about:blank/?") ||
+     url.starts_with("about:blank/#") {
+    return true
+  }
+  let rest = if url.starts_with("chrome://") {
+    url.slice(9, url.length())
+  } else if url.starts_with("chrome-native://") {
+    url.slice(16, url.length())
+  } else {
+    return false
+  }
+  let mut end = rest.length()
+  let mut i = 0
+  while i < rest.length() {
+    let ch = rest.code_unit_at(i).to_int() & 0xFF
+    if ch == 47 || ch == 63 || ch == 35 {
+      end = i
+      break
+    }
+    i += 1
+  }
+  let host = rest.slice(0, end)
+  host == "newtab" || host == "new-tab-page" || host == "new-tab-page-third-party"
+}
+
+fn ac_schemeless_authority_colon_valid(raw_typed : String, host_end : Int) -> Bool {
+  if host_end <= 0 {
+    return false
+  }
+  let mut search_from = 0
+  if (raw_typed.code_unit_at(0).to_int() & 0xFF) == 91 {
+    // Bracketed IPv6 literal (`[::1]` or `[::1]:8080`): colons inside `[...]` are part
+    // of the address; only a colon after `]` starts a port.
+    let rb = ac_index_of_byte(raw_typed, 93, 1)
+    if rb < 0 || rb >= host_end {
+      return true
+    }
+    search_from = rb + 1
+    if search_from < host_end && (raw_typed.code_unit_at(search_from).to_int() & 0xFF) != 58 {
+      return false
+    }
+  }
+  let colon = ac_index_of_byte(raw_typed, 58, search_from)
+  if colon < 0 || colon >= host_end {
+    return true
+  }
+  // Reject partial scheme prefixes like "chrome:" or "about:blank": a colon after
+  // the host is valid only when followed strictly by >= 1 ASCII port digits.
+  if colon == 0 || colon + 1 >= host_end {
+    return false
+  }
+  let mut i = colon + 1
+  while i < host_end {
+    let b = raw_typed.code_unit_at(i).to_int() & 0xFF
+    if b < 48 || b > 57 {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+fn ac_try_host(
+  raw_typed : String,
+  cand_scheme : String,
+  raw_host : String,
+  match_host : String,
+  match_path : String,
+  canonical_path : String,
+) -> Option[InlineAcResult] {
+  let typed_scheme_split = ac_split_typed_explicit(raw_typed)
+  match typed_scheme_split {
+    Some((typed_scheme, typed_host, typed_tail)) => {
+      // Explicit scheme: MUST match candidate's exact scheme.
+      if typed_scheme != cand_scheme {
+        return None
+      }
+      if typed_tail == "" {
+        // Host-only with explicit scheme (e.g. "https://git") -> complete strictly to origin!
+        if !ac_ascii_starts_with_ci(match_host, typed_host) {
+          return None
+        }
+        let host_tail = match_host.slice(typed_host.length(), match_host.length())
+        let display = raw_typed + host_tail + "/"
+        let nav_url = cand_scheme + raw_host + "/"
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display: display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www: false,
+          })
+        }
+        return None
+      } else {
+        // Explicit scheme + path/query/fragment: host CI, tail strictly CS (RFC 3986)!
+        if !ac_ascii_eq_ci(match_host, typed_host) {
+          return None
+        }
+        let path_tail = match ac_match_tail(match_path, typed_tail) {
+          Some(t) => t
+          None => return None
+        }
+        let eff_canon = if canonical_path == "" { "/" } else { canonical_path }
+        let display = raw_typed + path_tail
+        let nav_url = cand_scheme + raw_host + eff_canon
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display: display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www: false,
+          })
+        }
+        return None
+      }
+    }
+    None => {
+      // Schemeless input: match ONLY http:// or https:// (NEVER chrome://, about:, file:, etc.)!
+      if cand_scheme != "https://" && cand_scheme != "http://" {
+        return None
+      }
+      let auth_end = ac_authority_end(raw_typed, 0)
+      let host_end = if auth_end >= 0 { auth_end } else { raw_typed.length() }
+      if !ac_schemeless_authority_colon_valid(raw_typed, host_end) {
+        return None
+      }
+      let typed_host = raw_typed.slice(0, host_end)
+      let has_www_host = ac_ascii_starts_with_ci(match_host, "www.")
+      // Preserve literal host prefix first (e.g. "w", "ww", "www", "www.ex" against "www.example.test"),
+      // falling back to stripped `www.` only when the unstripped host does not match!
+      let direct_match = if auth_end < 0 {
+        ac_ascii_starts_with_ci(match_host, typed_host)
+      } else {
+        ac_ascii_eq_ci(match_host, typed_host)
+      }
+      let stripped_www = !direct_match && has_www_host
+      let display_host = if stripped_www {
+        match_host.slice(4, match_host.length())
+      } else {
+        match_host
+      }
+      if auth_end < 0 {
+        // Host-only schemeless input ("git", "ww", "www.git", "localhost:80", "wiki") -> complete STRICTLY to origin!
+        if !direct_match && !ac_ascii_starts_with_ci(display_host, raw_typed) {
+          return None
+        }
+        let host_tail = display_host.slice(raw_typed.length(), display_host.length())
+        let display = raw_typed + host_tail + "/"
+        let accepted_display = if stripped_www { "www." + display } else { display }
+        let nav_url = cand_scheme + raw_host + "/"
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www,
+          })
+        }
+        return None
+      } else {
+        // Schemeless host + path/query/fragment ("github.com/org/RE", "docs.example?q=Wo"): host CI, tail strictly CS!
+        let typed_tail = raw_typed.slice(auth_end, raw_typed.length())
+        if !direct_match && !ac_ascii_eq_ci(display_host, typed_host) {
+          return None
+        }
+        let path_tail = match ac_match_tail(match_path, typed_tail) {
+          Some(t) => t
+          None => return None
+        }
+        let eff_canon = if canonical_path == "" { "/" } else { canonical_path }
+        let display = raw_typed + path_tail
+        let accepted_display = if stripped_www { "www." + display } else { display }
+        let nav_url = cand_scheme + raw_host + eff_canon
+        let p_u16 = utf16_code_unit_len(raw_typed)
+        let f_u16 = utf16_code_unit_len(display)
+        if f_u16 > p_u16 {
+          return Some(InlineAcResult::{
+            display,
+            accepted_display,
+            nav_url,
+            prefix_u16: p_u16,
+            full_u16: f_u16,
+            stripped_www,
+          })
+        }
+        return None
+      }
+    }
+  }
+}
+
+fn ac_try_candidate(
+  raw_typed : String,
+  cand_url : String,
+  cand_fill : String,
+) -> Option[InlineAcResult] {
+  let (cand_scheme, raw_host, cand_path) = match ac_split_url(cand_url) {
+    Some(parts) => parts
+    None => return None
+  }
+  // Never inline-autocomplete URLs carrying authority userinfo (e.g. `https://user@host/`).
+  if ac_index_of_byte(raw_host, 64, 0) >= 0 {
+    return None
+  }
+  let is_punycode = ov_ascii_lower(raw_host).contains("xn--")
+  if cand_fill != "" {
+    let (fill_host_raw, fill_path) = match ac_split_url(cand_fill) {
+      Some((_fs, fh, fp)) => (fh, fp)
+      None => {
+        let ae = ac_authority_end(cand_fill, 0)
+        if ae < 0 {
+          (cand_fill, "")
+        } else {
+          let tail = cand_fill.slice(ae, cand_fill.length())
+          let fp = if (cand_fill.code_unit_at(ae).to_int() & 0xFF) == 47 { tail } else { "/" + tail }
+          (cand_fill.slice(0, ae), fp)
+        }
+      }
+    }
+    if ac_index_of_byte(fill_host_raw, 64, 0) < 0 && fill_host_raw != "" {
+      let mut readable_host = fill_host_raw
+      if ac_ascii_starts_with_ci(raw_host, "www.") && !ac_ascii_starts_with_ci(readable_host, "www.") {
+        readable_host = "www." + readable_host
+      }
+      // Preserve non-default canonical `:port` on readable host aliases so display & nav_url stay identical.
+      let raw_port = ac_host_port(raw_host)
+      if raw_port != "" && ac_host_port(readable_host) == "" {
+        readable_host = readable_host + raw_port
+      }
+      let host_trusted = is_punycode || ac_ascii_eq_ci(readable_host, raw_host)
+      let readable_path = if fill_path != "" { fill_path } else { cand_path }
+      if host_trusted {
+        let try_readable_host = is_punycode && readable_host != raw_host
+        let try_readable_path = readable_path != cand_path
+        // Match host and path spellings independently across all 2x2 combinations
+        // ({readable_host, raw_host} x {readable_path, cand_path}) while keeping
+        // the exact typed prefix and canonical `nav_url`.
+        if try_readable_host && try_readable_path {
+          match ac_try_host(raw_typed, cand_scheme, raw_host, readable_host, readable_path, cand_path) {
+            Some(hit) => return Some(hit)
+            None => ()
+          }
+        }
+        if try_readable_host {
+          match ac_try_host(raw_typed, cand_scheme, raw_host, readable_host, cand_path, cand_path) {
+            Some(hit) => return Some(hit)
+            None => ()
+          }
+        }
+        if try_readable_path {
+          match ac_try_host(raw_typed, cand_scheme, raw_host, raw_host, readable_path, cand_path) {
+            Some(hit) => return Some(hit)
+            None => ()
+          }
+        }
+      }
+    }
+  }
+  ac_try_host(raw_typed, cand_scheme, raw_host, raw_host, cand_path, cand_path)
+}
+
+/// Computes the best WYSIWYG inline URL prefix completion for raw untrimmed `raw_typed`.
+pub fn inline_ac_match(
+  raw_typed : String,
+  tabs : Array[TabItem],
+  matches : Array[OmniMatchItem],
+) -> Option[InlineAcResult] {
+  if raw_typed == "" || ac_has_whitespace(raw_typed) {
+    return None
+  }
+  // 1. Prefer Chromium AutocompleteController URL/history/bookmark matches (ranked by Chromium).
+  // Strictly whitelist URL-bearing wire categories so camelCase searchSuggest/siteSearch/calc/action
+  // never hijack URL inline completion.
+  for m in matches {
+    if m.category != "url" && m.category != "history" && m.category != "bookmark" {
+      continue
+    }
+    // Skip synthetic Chromium URL-what-you-typed echoes (`category == "url"` whose fill literally
+    // equals bare host input `raw_typed`, e.g. `http://wiki/` for `"wiki"` or `http://docs.ex/` for `"docs.ex"`)
+    // so real open tabs/history/bookmarks win, while preserving genuine bookmarks/history/open tabs.
+    if m.category == "url" &&
+       ac_ascii_eq_ci(m.fill_into_edit.trim(), raw_typed) &&
+       ac_authority_end(raw_typed, 0) < 0 &&
+       ac_index_of_byte(raw_typed, 58, 0) < 0 {
+      continue
+    }
+    match ac_try_candidate(raw_typed, m.url, m.fill_into_edit) {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+  }
+  // 2. Fall back to live open tabs (excluding blank/NTP tabs).
+  for t in tabs {
+    if ac_is_blank_or_ntp(t.url) {
+      continue
+    }
+    match ac_try_candidate(raw_typed, t.url, "") {
+      Some(hit) => return Some(hit)
+      None => ()
+    }
+  }
+  None
+}

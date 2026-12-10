@@ -1,0 +1,317 @@
+// Pure unit tests for the Zen 1:1 inline URL prefix autocomplete engine (`inline_ac.pion`).
+
+fn mk_ac_tab(id : Int, title : String, url : String) -> TabItem {
+  TabItem::{
+    id,
+    title,
+    url,
+    pinned: false,
+    space_id: "sp1",
+    folder_id: "",
+    in_split: false,
+    loading: false,
+    audible: false,
+    muted: false,
+  }
+}
+
+fn mk_ac_match(category : String, url : String, fill_into_edit : String) -> OmniMatchItem {
+  OmniMatchItem::{
+    category,
+    title: "",
+    subtitle: "",
+    url,
+    fill_into_edit,
+    relevance: 1000,
+  }
+}
+
+test "inline_ac_match enforces origin-first, strict category whitelist, www preservation, RFC 3986 path CS, scheme isolation, and UTF-16 lengths" {
+  let tabs = [
+    mk_ac_tab(1, "GitHub Repo", "https://github.com/org/repo"),
+    mk_ac_tab(2, "Widget Team", "https://www.widget.example/team"),
+    mk_ac_tab(3, "Settings", "chrome://settings/"),
+  ]
+  let no_m : Array[OmniMatchItem] = []
+
+  // 1. Origin-first WYSIWYG on deep tab/history URL (no deep path hijack).
+  match inline_ac_match("git", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "github.com/" && r.accepted_display == "github.com/" &&
+        r.nav_url == "https://github.com/" && r.prefix_u16 == 3 && r.full_u16 == 11 && !r.stripped_www,
+        "git -> github.com/ origin-first",
+      )
+    None => debug_assert(false, "expected github.com/ match")
+  }
+
+  // 2. Trailing whitespace / multi-word query never inline-completes.
+  debug_assert(inline_ac_match("git ", tabs, no_m) is None, "trailing space must return None")
+  debug_assert(inline_ac_match("", tabs, no_m) is None, "empty query must return None")
+
+  // 3. www. stripping preserves canonical www. host in BOTH nav_url and accepted_display.
+  match inline_ac_match("wid", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "widget.example/" && r.accepted_display == "www.widget.example/" &&
+        r.nav_url == "https://www.widget.example/" && r.stripped_www && r.prefix_u16 == 3 && r.full_u16 == 15,
+        "wid must preserve www.widget.example/ in nav_url and accepted_display",
+      )
+    None => debug_assert(false, "expected www.widget.example match")
+  }
+  match inline_ac_match("www.wid", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "www.widget.example/" && r.accepted_display == "www.widget.example/" &&
+        r.nav_url == "https://www.widget.example/" && !r.stripped_www,
+        "explicit www. prefix keeps display == accepted_display",
+      )
+    None => debug_assert(false, "expected explicit www.widget.example match")
+  }
+
+  // 4. RFC 3986: host is ASCII case-insensitive, path is strictly case-sensitive.
+  debug_assert(inline_ac_match("github.com/org/REP", tabs, no_m) is None, "case-mismatched path must not complete")
+  match inline_ac_match("GITHUB.com/org/re", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "GITHUB.com/org/repo" && r.nav_url == "https://github.com/org/repo",
+        "CI host + CS path match",
+      )
+    None => debug_assert(false, "expected path completion")
+  }
+
+  // 5. Scheme isolation: schemeless "chr" never matches chrome://; explicit "chrome://set" does.
+  debug_assert(inline_ac_match("chr", tabs, no_m) is None, "schemeless chr must not match chrome://settings/")
+  debug_assert(inline_ac_match("chrome:", tabs, no_m) is None, "partial scheme with ':' must not match")
+  match inline_ac_match("chrome://set", tabs, no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "chrome://settings/" && r.nav_url == "chrome://settings/",
+        "explicit chrome:// scheme matches chrome://settings/",
+      )
+    None => debug_assert(false, "expected chrome://settings/ match")
+  }
+
+  // 6. Strict Chromium wire category whitelist: camelCase searchSuggest/siteSearch/calc/action rejected; history/url/bookmark accepted.
+  let blocked = [
+    OmniMatchItem::{ category: "searchSuggest", title: "good morning", url: "https://www.google.com/search?q=good+morning", subtitle: "", fill_into_edit: "good morning", relevance: 1200 },
+    OmniMatchItem::{ category: "siteSearch", title: "XQuery", url: "https://xquery.example/", subtitle: "", fill_into_edit: "xquery.example/", relevance: 1200 },
+    OmniMatchItem::{ category: "search", title: "goo", url: "https://www.google.com/search?q=goo", subtitle: "", fill_into_edit: "goo", relevance: 1200 },
+    OmniMatchItem::{ category: "calc", title: "2", url: "https://calc.example/", subtitle: "", fill_into_edit: "2", relevance: 1200 },
+    OmniMatchItem::{ category: "action", title: "Settings", url: "https://settings.example/", subtitle: "", fill_into_edit: "", relevance: 1200 },
+  ]
+  debug_assert(inline_ac_match("goo", [], blocked) is None, "searchSuggest must not inline-complete")
+  debug_assert(inline_ac_match("xq", [], blocked) is None, "siteSearch must not inline-complete")
+  let allowed = [
+    OmniMatchItem::{ category: "history", title: "Docs", url: "https://docs.example/guide", subtitle: "", fill_into_edit: "docs.example/guide", relevance: 1100 },
+    OmniMatchItem::{ category: "bookmark", title: "IDN", url: "https://xn--fiq228c.example/", subtitle: "", fill_into_edit: "中文.example/", relevance: 1000 },
+  ]
+  match inline_ac_match("doc", [], allowed) {
+    Some(r) => debug_assert(r.display == "docs.example/" && r.nav_url == "https://docs.example/", "history match completes origin")
+    None => debug_assert(false, "expected history match")
+  }
+  match inline_ac_match("中", [], allowed) {
+    Some(r) =>
+      debug_assert(
+        r.display == "中文.example/" && r.prefix_u16 == 1 && r.full_u16 == 11 && r.nav_url == "https://xn--fiq228c.example/",
+        "UTF-16 prefix/full lengths for CJK IDN host must be 1..11 (not UTF-8 byte offsets)",
+      )
+    None => debug_assert(false, "expected CJK IDN bookmark match")
+  }
+
+  // 7. R1 regressions: canonical www on IDN, ASCII Punycode fallback, userinfo rejection,
+  //    schemeless port & path colon, NTP tab exclusion, and bare single-label what-you-typed skip.
+  let idn_www = [
+    OmniMatchItem::{ category: "history", title: "Books", url: "https://www.xn--bcher-kva.example/guide", subtitle: "", fill_into_edit: "bücher.example/guide", relevance: 1000 },
+  ]
+  match inline_ac_match("bü", [], idn_www) {
+    Some(r) =>
+      debug_assert(
+        r.display == "bücher.example/" && r.accepted_display == "www.bücher.example/" &&
+        r.nav_url == "https://www.xn--bcher-kva.example/" && r.stripped_www,
+        "IDN with canonical www must preserve www. in accepted_display",
+      )
+    None => debug_assert(false, "expected IDN www match")
+  }
+  let idn_plain = [
+    OmniMatchItem::{ category: "bookmark", title: "Books", url: "https://xn--bcher-kva.example/guide", subtitle: "", fill_into_edit: "bücher.example/guide", relevance: 1000 },
+  ]
+  match inline_ac_match("xn--bc", [], idn_plain) {
+    Some(r) =>
+      debug_assert(
+        r.display == "xn--bcher-kva.example/" && r.accepted_display == "xn--bcher-kva.example/" &&
+        r.nav_url == "https://xn--bcher-kva.example/",
+        "ASCII Punycode prefix must still match canonical IDN host",
+      )
+    None => debug_assert(false, "expected Punycode fallback match")
+  }
+  debug_assert(
+    inline_ac_match("rea", [mk_ac_tab(10, "Docs", "https://reader@docs.example/guide")], no_m) is None,
+    "userinfo URL must not autocomplete username as host",
+  )
+  match inline_ac_match("localhost:80", [mk_ac_tab(11, "Local", "http://localhost:8080/docs")], no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "localhost:8080/" && r.accepted_display == "localhost:8080/" && r.nav_url == "http://localhost:8080/",
+        "schemeless port prefix must autocomplete origin with port",
+      )
+    None => debug_assert(false, "expected localhost:8080/ match")
+  }
+  match inline_ac_match("docs.example/times/10:3", [mk_ac_tab(12, "Times", "https://docs.example/times/10:30")], no_m) {
+    Some(r) =>
+      debug_assert(
+        r.display == "docs.example/times/10:30" && r.nav_url == "https://docs.example/times/10:30",
+        "colon inside path must still autocomplete",
+      )
+    None => debug_assert(false, "expected path-with-colon match")
+  }
+  debug_assert(
+    inline_ac_match("chrome://new", [mk_ac_tab(13, "New Tab", "chrome://newtab/")], no_m) is None,
+    "blank/NTP tabs must be excluded from open-tab fallback",
+  )
+  let bare_typed = [
+    OmniMatchItem::{ category: "url", title: "git", url: "http://git/", subtitle: "", fill_into_edit: "git", relevance: 1200 },
+  ]
+  match inline_ac_match("git", [mk_ac_tab(14, "GitHub", "https://github.com/guide")], bare_typed) {
+    Some(r) =>
+      debug_assert(
+        r.display == "github.com/" && r.nav_url == "https://github.com/",
+        "bare single-label what-you-typed http://git/ must not shadow github.com/",
+      )
+    None => debug_assert(false, "expected github.com/ over bare http://git/")
+  }
+}
+
+test "inline_ac_match - R2 intranet bookmarks, live single-label tabs, IPv6, and embedded query URLs" {
+  // 1. Exact intranet bookmark wins over unrelated open tab.
+  let marks = [mk_ac_match("bookmark", "https://wiki/handbook", "https://wiki/handbook")]
+  let news = [mk_ac_tab(1, "Wiki News", "https://wikinews.example/archive")]
+  match inline_ac_match("wiki", news, marks) {
+    Some(r) => debug_assert(r.nav_url == "https://wiki/", "intranet bookmark must win: " + r.nav_url)
+    None => debug_assert(false, "expected https://wiki/ intranet bookmark match")
+  }
+  // 2. Real single-label live open tab survives exact typing ("wik" and "wiki").
+  let intranet = [mk_ac_tab(1, "Intranet", "http://wiki/manual")]
+  match (inline_ac_match("wik", intranet, []), inline_ac_match("wiki", intranet, [])) {
+    (Some(r1), Some(r2)) =>
+      debug_assert(r1.nav_url == "http://wiki/" && r2.nav_url == "http://wiki/", "live single-label tab must survive: " + r1.nav_url + " / " + r2.nav_url)
+    _ => debug_assert(false, "expected live single-label tab to match both wik and wiki")
+  }
+  // 3. Synthetic url what-you-typed echo still yields to a real open tab.
+  let echo = [mk_ac_match("url", "http://wiki/", "wiki")]
+  match inline_ac_match("wiki", news, echo) {
+    Some(r) => debug_assert(r.nav_url == "https://wikinews.example/", "synthetic url echo must yield: " + r.nav_url)
+    None => debug_assert(false, "expected wikinews.example/ over synthetic echo")
+  }
+  // 4. Bracketed IPv6 literal works with and without explicit scheme.
+  let ipv6_url = "http://[::1]:8080/docs"
+  let ipv6_tabs = [mk_ac_tab(1, "Local docs", ipv6_url)]
+  match (inline_ac_match("http://[::1]:8080/do", ipv6_tabs, []), inline_ac_match("[::1]:8080/do", ipv6_tabs, [])) {
+    (Some(r1), Some(r2)) =>
+      debug_assert(r1.nav_url == ipv6_url && r2.nav_url == ipv6_url, "IPv6 explicit & bare must both match")
+    _ => debug_assert(false, "expected bracketed IPv6 match for both explicit and bare forms")
+  }
+  // 5. Embedded `https://` inside a query parameter is never mistaken for an outer scheme.
+  let q_url = "https://docs.example/preview?source=https://media.example/index"
+  let q_tabs = [mk_ac_tab(1, "Preview", q_url)]
+  match (inline_ac_match("docs.example/preview?source=https:", q_tabs, []), inline_ac_match("docs.example/preview?source=https://me", q_tabs, [])) {
+    (Some(r1), Some(r2)) =>
+      debug_assert(r1.nav_url == q_url && r2.nav_url == q_url, "embedded query URL must keep matching")
+    _ => debug_assert(false, "expected embedded query URL match")
+  }
+  // 6. Both readable Unicode IDN and ASCII Punycode www spellings retain canonical port and path.
+  let idn_port = "https://www.xn--bcher-kva.example:8443/Guide"
+  let idn_rows = [mk_ac_match("bookmark", idn_port, "bücher.example:8443/Guide")]
+  match (inline_ac_match("bücher.example:8443/Gu", [], idn_rows), inline_ac_match("www.xn--bcher-kva.example:8443/Gu", [], idn_rows)) {
+    (Some(r1), Some(r2)) =>
+      debug_assert(r1.nav_url == idn_port && r2.nav_url == idn_port, "IDN + port must retain canonical URL")
+    _ => debug_assert(false, "expected IDN + port match for both spellings")
+  }
+  // 7. Near-NTP host `chrome://newtab-archive/` is eligible while `chrome://newtab/#new` is excluded.
+  let actual = "chrome://newtab-archive/"
+  let ntp_tabs = [mk_ac_tab(1, "NTP", "chrome://newtab/#new"), mk_ac_tab(2, "Archive", actual)]
+  match inline_ac_match("chrome://new", ntp_tabs, []) {
+    Some(r) => debug_assert(r.nav_url == actual, "near-NTP host must win over fragment NTP: " + r.nav_url)
+    None => debug_assert(false, "expected chrome://newtab-archive/")
+  }
+  // 8. `@` in path is distinct from authority userinfo.
+  let at_url = "https://docs.example/@reader/notes"
+  match inline_ac_match("docs.example/@rea", [mk_ac_tab(1, "Reader", at_url)], []) {
+    Some(r) => debug_assert(r.nav_url == at_url, "@ in path must match: " + r.nav_url)
+    None => debug_assert(false, "expected @ in path match")
+  }
+}
+
+test "inline_ac_match - PR #158 R1 partial www, root query/fragment, readable UTF-8 path, IDN port, and dotted echo" {
+  // 1. Partial `www.` keystrokes ("w", "ww", "www", "www.") stay anchored to literal `www.example.test/`,
+  // while omitting `www.` ("exa") still completes via stripped-www fallback.
+  let www_tabs = [mk_ac_tab(1, "Docs", "https://www.example.test/deep")]
+  for prefix in ["w", "ww", "www", "www."] {
+    match inline_ac_match(prefix, www_tabs, []) {
+      Some(r) => debug_assert(r.display == "www.example.test/" && r.nav_url == "https://www.example.test/", "prefix " + prefix + " -> " + r.display)
+      None => debug_assert(false, "expected literal www match for prefix " + prefix)
+    }
+  }
+  match inline_ac_match("exa", www_tabs, []) {
+    Some(r) => debug_assert(r.display == "example.test/" && r.accepted_display == "www.example.test/" && r.nav_url == "https://www.example.test/", r.display)
+    None => debug_assert(false, "expected stripped-www match for exa")
+  }
+  // 2. Root query/fragment without optional slash (both schemeless and explicit scheme).
+  let rq_tabs = [mk_ac_tab(1, "Docs", "https://docs.example/?q=Work"), mk_ac_tab(2, "Sec", "https://docs.example/#sec-1")]
+  match inline_ac_match("docs.example?q=Wo", rq_tabs, []) {
+    Some(r) => debug_assert(r.display == "docs.example?q=Work" && r.nav_url == "https://docs.example/?q=Work", r.display + " | " + r.nav_url)
+    None => debug_assert(false, "expected root query match without slash")
+  }
+  match inline_ac_match("https://docs.example?q=Wo", rq_tabs, []) {
+    Some(r) => debug_assert(r.display == "https://docs.example?q=Work" && r.nav_url == "https://docs.example/?q=Work", r.display + " | " + r.nav_url)
+    None => debug_assert(false, "expected explicit-scheme root query match without slash")
+  }
+  match inline_ac_match("docs.example#sec", rq_tabs, []) {
+    Some(r) => debug_assert(r.display == "docs.example#sec-1" && r.nav_url == "https://docs.example/#sec-1", r.display + " | " + r.nav_url)
+    None => debug_assert(false, "expected root fragment match without slash")
+  }
+  // 3. Readable UTF-8 path from fill_into_edit keeps canonical percent-encoded nav_url & exact UTF-16 selection.
+  let enc_url = "https://docs.example/%E4%B8%AD%E6%96%87"
+  let utf8_rows = [mk_ac_match("history", enc_url, "docs.example/中文")]
+  match inline_ac_match("docs.example/中", [], utf8_rows) {
+    Some(r) =>
+      debug_assert(
+        r.display == "docs.example/中文" && r.nav_url == enc_url && r.prefix_u16 == 14 && r.full_u16 == 15,
+        r.display + " | " + r.nav_url,
+      )
+    None => debug_assert(false, "expected readable UTF-8 path completion")
+  }
+  // 4. Readable IDN alias omitting non-default port retains canonical `:8443` in display & nav_url.
+  let port_idn = "https://xn--bcher-kva.example:8443/Guide"
+  let port_rows = [mk_ac_match("history", port_idn, "bücher.example/Guide")]
+  match inline_ac_match("bü", [], port_rows) {
+    Some(r) => debug_assert(r.display == "bücher.example:8443/" && r.nav_url == "https://xn--bcher-kva.example:8443/", r.display + " | " + r.nav_url)
+    None => debug_assert(false, "expected IDN port-preserving completion")
+  }
+  // 5. Root query on a slashless raw URL never leaks `?q=Work` into origin.
+  match inline_ac_match("doc", [mk_ac_tab(1, "Docs", "https://docs.example?q=Work")], []) {
+    Some(r) => debug_assert(r.display == "docs.example/" && r.nav_url == "https://docs.example/", r.display + " | " + r.nav_url)
+    None => debug_assert(false, "expected clean origin from slashless query URL")
+  }
+  // 6. Partial dotted what-you-typed url echo yields to real open tab.
+  let dotted_echo = [mk_ac_match("url", "http://docs.ex/", "docs.ex")]
+  match inline_ac_match("docs.ex", [mk_ac_tab(1, "Docs", "https://docs.example/guide")], dotted_echo) {
+    Some(r) => debug_assert(r.display == "docs.example/" && r.nav_url == "https://docs.example/", r.display + " | " + r.nav_url)
+    None => debug_assert(false, "expected docs.example/ over partial dotted echo")
+  }
+  // 7. R2 2x2 IDN host x UTF-8/percent-encoded path spelling matrix all resolve to same canonical nav_url.
+  let idn_utf8_url = "https://xn--bcher-kva.example/%E4%B8%AD%E6%96%87"
+  let idn_utf8_rows = [mk_ac_match("history", idn_utf8_url, "https://bücher.example/中文")]
+  for pair in [
+    ("bücher.example/%E4%B8%AD", "bücher.example/%E4%B8%AD%E6%96%87"),
+    ("bücher.example/中", "bücher.example/中文"),
+    ("xn--bcher-kva.example/%E4%B8%AD", "xn--bcher-kva.example/%E4%B8%AD%E6%96%87"),
+    ("xn--bcher-kva.example/中", "xn--bcher-kva.example/中文"),
+  ] {
+    let (typed_q, want_disp) = pair
+    match inline_ac_match(typed_q, [], idn_utf8_rows) {
+      Some(r) => debug_assert(r.display == want_disp && r.nav_url == idn_utf8_url, typed_q + " -> " + r.display + " | " + r.nav_url)
+      None => debug_assert(false, "expected 2x2 matrix match for " + typed_q)
+    }
+  }
+}
