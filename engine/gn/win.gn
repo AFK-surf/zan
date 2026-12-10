@@ -1,3 +1,8 @@
 target_os = "win"
 target_cpu = "x64"
 branding_file_path = "//chrome/app/theme/zan/BRANDING"
+# Chromium 160 links the renderer twice on Windows: inside chrome.dll and again as
+# chrome_renderer.dll (244 MB unpacked), then picks one per machine from a hash of MachineGuid
+# for a startup experiment (main_dll_loader_win.cc; about half of non-Google-branded installs get
+# the separate one). One renderer for every install, inside chrome.dll, as in Chromium 159.
+enable_separate_renderer_binary = false
