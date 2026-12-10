@@ -1416,6 +1416,8 @@ pub struct SidebarStore {
   pub omnibox_matches : signals::Signal[Array[OmniMatchItem]]
   pub omnibox_req_seq : signals::Ref[Int]
   pub omnibox_active : signals::Ref[Bool]
+  pub ntp_surface_active : signals::Ref[Bool]
+  pub ntp_reset_epoch : signals::Signal[Int]
   pub update_status : signals::Signal[UpdateStatusState]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
@@ -1522,6 +1524,8 @@ pub fn SidebarStore::new(
     omnibox_matches: signals::signal([]),
     omnibox_req_seq: signals::ref_new(0),
     omnibox_active: signals::ref_new(false),
+    ntp_surface_active: signals::ref_new(false),
+    ntp_reset_epoch: signals::signal(0),
     update_status: signals::signal(UpdateStatusState::empty()),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
@@ -2456,6 +2460,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   } else {
     self.has_host_dark_mode.set(false)
   }
+  let prev_active_tab_id = self.active_tab_id.untracked()
+  let prev_active_url = self.active_url.untracked()
   self.active_tab_id.set(snap.active_tab_id)
   self.active_url.set(snap.active_url)
   self.active_security_level.set(snap.active_security_level)
@@ -2518,12 +2524,21 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let overlay_session_changed =
     (snap.overlay.open && (!was_open || snap.overlay.seq != prev_overlay_seq || snap.active_profile_id != self.overlay_profile_id.v)) ||
     (was_open && !snap.overlay.open)
-  if profile_changed || overlay_session_changed {
+  let prev_ntp_active = had_snapshot && ntp_target_is_blank(prev_active_tab_id, prev_active_url)
+  let cur_ntp_active = ntp_target_is_blank(snap.active_tab_id, snap.active_url)
+  let ntp_tab_changed = self.ntp_surface_active.v && had_snapshot && snap.active_tab_id != prev_active_tab_id
+  let ntp_blank_changed = self.ntp_surface_active.v && prev_ntp_active != cur_ntp_active
+  let ntp_context_reset = self.ntp_surface_active.v && (profile_changed || ntp_tab_changed || ntp_blank_changed)
+  if profile_changed || overlay_session_changed || ntp_tab_changed || ntp_blank_changed {
     // Synchronously discard any active OS IME marked/composition text on the embedded
     // surface BEFORE push_snapshot returns — covering Profile switches (with or without
-    // simultaneous overlay.seq changes) and overlay session open/reopen/close boundaries,
-    // while leaving passive same-Profile same-seq refreshes untouched.
+    // simultaneous overlay.seq changes), overlay session open/reopen/close boundaries,
+    // and NTP blank-tab or blank<->regular URL transitions, while leaving passive
+    // same-Profile same-tab refreshes untouched.
     zan_discard_surface_ime(self.surface_id)
+  }
+  if ntp_context_reset {
+    self.ntp_reset_epoch.set(self.ntp_reset_epoch.untracked() + 1)
   }
   self.overlay_open.set(snap.overlay.open)
   if snap.overlay.open && (!was_open || snap.overlay.seq != self.last_overlay_seq.v) {
@@ -2590,9 +2605,13 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   // results and profile switches / closes / overlay re-opens always clear stale
   // matches. Reject stale/out-of-order seq snapshots before touching store so
   // an older response with identical query text can NEVER overwrite newer rows.
-  let reopened_or_switched = !was_open || snap.overlay.seq != prev_overlay_seq ||
-      profile_switched_while_open
-  if !snap.overlay.open {
+  let ntp_on_blank = self.ntp_surface_active.v && cur_ntp_active
+  let reopened_or_switched = if snap.overlay.open {
+    !was_open || snap.overlay.seq != prev_overlay_seq || profile_switched_while_open
+  } else {
+    ntp_context_reset
+  }
+  if !snap.overlay.open && !ntp_on_blank {
     self.omnibox_active.v = false
     if self.omnibox_result_seq.untracked() != 0 {
       self.omnibox_result_seq.set(0)

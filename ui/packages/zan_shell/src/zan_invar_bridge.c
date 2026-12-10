@@ -259,6 +259,10 @@ void zan_bridge_discard_ime(int32_t surface_id) {
   if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(v, responds_sel, clear_sel)) {
     ((void(*)(id, SEL))objc_msgSend)(v, clear_sel);
   }
+  SEL mirror_sel = sel_registerName("setMirror:");
+  if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(v, responds_sel, mirror_sel)) {
+    ((void(*)(id, SEL, id))objc_msgSend)(v, mirror_sel, nil);
+  }
   SEL ctx_sel = sel_registerName("inputContext");
   if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(v, responds_sel, ctx_sel)) {
     id ctx = ((id(*)(id, SEL))objc_msgSend)(v, ctx_sel);
