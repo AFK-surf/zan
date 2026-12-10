@@ -36,6 +36,24 @@ SetCompressor lzma
 SetCompressorDictSize 16
 !endif
 
+; Windows identity of Setup.exe / Uninstall.exe: Zan icon and filled-in version
+; resource (VERSION_NUM is VERSION's numeric a.b.c.0 form, required by NSIS).
+!ifndef VERSION_NUM
+  !define VERSION_NUM "${VERSION}.0"
+!endif
+!define MUI_ICON "${STAGEDIR}\zan.ico"
+!define MUI_UNICON "${STAGEDIR}\zan.ico"
+VIProductVersion "${VERSION_NUM}"
+VIFileVersion "${VERSION_NUM}"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "CompanyName" "${PUBLISHER}"
+VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright AFK-surf contributors"
+VIAddVersionKey "OriginalFilename" "Zan-Setup.exe"
+VIAddVersionKey "InternalName" "Zan-Setup"
+
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchZan
