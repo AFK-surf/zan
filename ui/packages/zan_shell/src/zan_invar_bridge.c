@@ -11,7 +11,9 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <imm.h>
 #define ZAN_INVAR_EXPORT __declspec(dllexport)
+extern void* mb_embed_view(int32_t wid);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -19,6 +21,11 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   }
   return TRUE;
 }
+#elif defined(__APPLE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
+extern void* mb_embed_view(int32_t wid);
 #else
 #define ZAN_INVAR_EXPORT __attribute__((visibility("default")))
 #endif
@@ -231,4 +238,49 @@ void zan_bridge_set_drag_rect(int32_t surface_id,
   r.h = (float)h;
   g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx, &r,
                                             (w > 0.0 && h > 0.0) ? 1u : 0u);
+}
+
+// Synchronously discards active OS IME marked/composition text on an embedded
+// surface right inside `push_snapshot` (before the next display frame) so a
+// Profile or blank-tab context switch can never leak preedit text if the OS
+// sends `unmarkText` before the next frame draws.
+void zan_bridge_discard_ime(int32_t surface_id) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return;
+  }
+#if defined(__APPLE__)
+  id v = (id)mb_embed_view(surface_id);
+  if (!v) {
+    return;
+  }
+  SEL responds_sel = sel_registerName("respondsToSelector:");
+  SEL clear_sel = sel_registerName("clearMarkedState");
+  if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(v, responds_sel, clear_sel)) {
+    ((void(*)(id, SEL))objc_msgSend)(v, clear_sel);
+  }
+  SEL ctx_sel = sel_registerName("inputContext");
+  if (((BOOL(*)(id, SEL, SEL))objc_msgSend)(v, responds_sel, ctx_sel)) {
+    id ctx = ((id(*)(id, SEL))objc_msgSend)(v, ctx_sel);
+    SEL disc_sel = sel_registerName("discardMarkedText");
+    if (ctx && ((BOOL(*)(id, SEL, SEL))objc_msgSend)(ctx, responds_sel, disc_sel)) {
+      ((void(*)(id, SEL))objc_msgSend)(ctx, disc_sel);
+    }
+  }
+#elif defined(_WIN32)
+  HWND hwnd = (HWND)mb_embed_view(surface_id);
+  // Match Invar's Windows focus-ownership guard (`win_ime.h`): all HWNDs on the
+  // UI thread share the thread-default HIMC, so never cancel composition for an
+  // unfocused background surface.
+  if (!hwnd || GetFocus() != hwnd) {
+    return;
+  }
+  HIMC imc = ImmGetContext(hwnd);
+  if (imc) {
+    ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    ImmReleaseContext(hwnd, imc);
+  }
+#else
+  (void)surface_id;
+#endif
 }

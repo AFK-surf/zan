@@ -1934,6 +1934,10 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
   signals::batch(fn() -> Unit {
     let active_pid = self.active_profile_id.untracked()
     let was_open = self.overlay_open.untracked()
+    let session_changed = (ov.open && (!was_open || ov.seq != self.last_overlay_seq.v)) || (was_open && !ov.open)
+    if session_changed {
+      zan_discard_surface_ime(self.surface_id)
+    }
     self.overlay_open.set(ov.open)
     if ov.open && (!was_open || ov.seq != self.last_overlay_seq.v) {
       self.last_overlay_seq.v = ov.seq
@@ -2486,6 +2490,17 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   let was_open = self.overlay_open.untracked()
   let prev_overlay_seq = self.last_overlay_seq.v
   let mut profile_switched_while_open = false
+  let profile_changed = prev_profile_id != "" && snap.active_profile_id != prev_profile_id
+  let overlay_session_changed =
+    (snap.overlay.open && (!was_open || snap.overlay.seq != prev_overlay_seq || snap.active_profile_id != self.overlay_profile_id.v)) ||
+    (was_open && !snap.overlay.open)
+  if profile_changed || overlay_session_changed {
+    // Synchronously discard any active OS IME marked/composition text on the embedded
+    // surface BEFORE push_snapshot returns — covering Profile switches (with or without
+    // simultaneous overlay.seq changes) and overlay session open/reopen/close boundaries,
+    // while leaving passive same-Profile same-seq refreshes untouched.
+    zan_discard_surface_ime(self.surface_id)
+  }
   self.overlay_open.set(snap.overlay.open)
   if snap.overlay.open && (!was_open || snap.overlay.seq != self.last_overlay_seq.v) {
     self.last_overlay_seq.v = snap.overlay.seq

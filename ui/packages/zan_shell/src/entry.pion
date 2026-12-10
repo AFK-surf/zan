@@ -25,6 +25,12 @@ extern "C" fn c_zan_bridge_set_drag_rect(
   h : Double,
 ) -> Unit = "zan_bridge_set_drag_rect"
 
+extern "C" fn c_zan_bridge_discard_ime(surface_id : Int) -> Unit = "zan_bridge_discard_ime"
+
+pub fn zan_discard_surface_ime(surface_id : Int) -> Unit {
+  c_zan_bridge_discard_ime(surface_id)
+}
+
 let embed_started : signals::Ref[Bool] = signals::ref_new(false)
 let next_req_id : signals::Ref[Int64] = signals::ref_new(1L)
 let stores_by_wid : Map[Int, SidebarStore] = Map::new()
