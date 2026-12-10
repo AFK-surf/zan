@@ -5595,3 +5595,66 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   debug_assert(t.get(view::Role::TextField, label="Filter Settings").value == "", "Profile B Settings filter Cmd+Z MUST NOT restore Profile A 'theme'")
   t.dispose()
 }
+
+test "Settings About: Release Notes What's New opens changelog tab and Inspired by credits Arc & Zen Browser" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(16201, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  lg::set_dark(Some(false))
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cl\",\"darkMode\":false,\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=760.0, h=640.0, theme=lg::ui_theme)
+  t.run_for(250.0)
+  // Filter by exact visible labels ("What's New", "Inspired by", "Arc & Zen Browser") -> routes directly to About with zero empty state!
+  t.click(view::Role::TextField, label="Filter Settings")
+  t.type_text("What's New")
+  t.draw()
+  let has_drawn = fn(needle : String) -> Bool {
+    for w in t.drawn_words_found() {
+      let (_, _, _, txt, _) = w
+      if txt.contains(needle) {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(has_drawn("Release") && has_drawn("Notes") && !has_drawn("No matching"), "exact filter 'What's New' matches About Release Notes")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("Inspired by")
+  t.draw()
+  debug_assert(has_drawn("Arc") && has_drawn("Zen") && !has_drawn("No matching"), "exact filter 'Inspired by' matches About homage row")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("Arc & Zen Browser")
+  t.draw()
+  debug_assert(has_drawn("Arc") && has_drawn("Zen") && !has_drawn("No matching"), "exact filter 'Arc & Zen Browser' matches About homage row")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("changelog")
+  t.draw()
+  debug_assert(has_drawn("Release") && has_drawn("Notes"), "About shows Release Notes row")
+  debug_assert(has_drawn("Arc") && has_drawn("Zen"), "About credits Arc & Zen Browser")
+  for fault in t.contrast_faults() {
+    debug_assert(
+      !fault.contains("Release") && !fault.contains("What's New") && !fault.contains("Inspired") && !fault.contains("Arc") && !fault.contains("Zen"),
+      "new Settings About rows must have 0 text contrast faults in Light: " + fault,
+    )
+  }
+
+  // Direct About tab in Dark mode passes full contrast_faults == 0, and What's New dispatches createTab + overlayClose.
+  lg::set_dark(Some(true))
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cl\",\"darkMode\":true,\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"settings\",\"scope\":\"about\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.click(view::Role::Button, label="About")
+  t.draw()
+  t.run_for(250.0)
+  let df = t.contrast_faults()
+  debug_assert(df.length() == 0, "Settings About Dark contrast == 0: " + df.join(" | "))
+  calls.clear()
+  t.click(view::Role::Button, label="What's New")
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"https://zan-surf.pages.dev/changelog\"}"), "What's New opens public changelog URL: " + calls.join(","))
+  debug_assert(calls.contains("overlayClose:{}"), "What's New closes Settings overlay: " + calls.join(","))
+  lg::set_dark(None)
+  t.dispose()
+}

@@ -1,10 +1,11 @@
 # Zan
 
-An open-source, Arc-inspired desktop browser built on Chromium (`//chrome`) with a native GPU interface written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar).
+An open-source desktop browser inspired by [Arc](https://arc.net) and [Zen Browser](https://zen-browser.app), built on Chromium (`//chrome`) with a native GPU interface written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar).
 
-## Download
+## Download & Release Notes
 
-Download the latest signed build for **macOS (Apple Silicon)** or **Windows (x64)** from [zan-surf.pages.dev](https://zan-surf.pages.dev).
+- Download the latest signed build for **macOS (Apple Silicon)** or **Windows (x64)** from [zan-surf.pages.dev](https://zan-surf.pages.dev).
+- See what changed in every release in [CHANGELOG.md](CHANGELOG.md) or on [zan-surf.pages.dev/changelog](https://zan-surf.pages.dev/changelog).
 
 ## Highlights
 
@@ -37,6 +38,10 @@ bash ui/scripts/verify-native-ui.sh
 # Run Go updater tests
 (cd updater && go test ./...)
 ```
+
+## Design & Acknowledgments
+
+Zan's vertical sidebar, Spaces, Essentials, floating Command Bar, and calm workspace ergonomics are deeply inspired by **[Arc](https://arc.net)** (The Browser Company) and **[Zen Browser](https://zen-browser.app)** — reimagined from first principles as a native GPU interface directly on Chromium.
 
 ## License
 

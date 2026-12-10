@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Changelog — Zan Browser</title>
+  <meta name="description" content="Release notes and changelog for Zan Browser on macOS and Windows.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="cl-head">
+    <a class="cl-back" href="/">← Download Zan</a>
+    <h1 class="cl-title">Changelog</h1>
+    <p class="cl-lead">Every release of Zan — a native GPU browser on Chromium, inspired by Arc and Zen Browser.</p>
+  </header>
+
+  <main class="cl-list">
+    <article class="cl-entry" id="v0.3.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.5</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Cloudflare R2 Distribution &amp; Hardened Release Pipeline</h2>
+      <ul class="cl-items">
+        <li><strong><code>zan-surf.pages.dev</code> Distribution</strong>: Migrated direct downloads and automatic update feeds to Cloudflare Pages and R2 with tag-only GitHub releases.</li>
+        <li><strong>Verified Downloads &amp; Updates</strong>: Signed and notarized macOS Apple Silicon DMGs, SHA-256 verified Windows x64 NSIS installers (<code>SHA256SUMS.txt</code>), and Ed25519-verified update manifests and <code>.zdelta</code> binary patches.</li>
+        <li><strong>Release Pipeline Reliability</strong>: GET-only R2 state probing with idempotent retries, CI build artifact reuse, and retried artifact downloads.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.4">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.4</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Pure Pion + Invar Native GPU Shell, Extensions &amp; 240Hz Windows</h2>
+      <ul class="cl-items">
+        <li><strong>Native GPU Shell (Default)</strong>: Replaced the legacy WebUI/React shell with Metal (macOS) and D3D11 (Windows) GPU rendering across the sidebar, Command Bar (with live Chromium <code>AutocompleteController</code>), Tab Search, Settings, Space-tinted Toasts, and Zen-style right-click context menus.</li>
+        <li><strong>Extensions &amp; In-App Updater UI</strong>: Pinned MV3 extension toolbar with live badges and overflow tray, Settings → About Software Update card, sidebar Restart pill, and <code>Ctrl/Cmd+Shift+C</code> quick copy current URL.</li>
+        <li><strong>100+ Tab Performance &amp; Windows 11 Polish</strong>: Virtualized Today tab list, bounded per-site favicon shards, streaming JSON snapshot decoder, warm-parked overlays, 240Hz VSync frame pump, and 150% DPI corner-seam and Compact Mode flyout fixes.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.3">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.3</span>
+        <time class="cl-date" datetime="2026-12-07">December 7, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Arc Inset Frame, Auto-Archive &amp; 31× Faster Delta Updates</h2>
+      <ul class="cl-items">
+        <li><strong>Workspace Controls</strong>: Inset rounded frame, Split View swap/ratio, configurable global shortcuts, tab tear-off, PWA install, 12h idle Today auto-archive, and two-column Zan Settings.</li>
+        <li><strong>Updater &amp; Stability</strong>: 31× faster <code>.zdelta</code> binary delta application with Gear CDC anchors, macOS Passkey provisioning support, and crash-restart stability fixes.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.1">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.1</span>
+        <time class="cl-date" datetime="2026-12-07">December 7, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Ed25519 Delta Updater, Compact Chrome &amp; Rebranding</h2>
+      <ul class="cl-items">
+        <li><strong>Incremental Auto-Updater</strong>: Cross-platform <code>zan-updater</code> verifying Ed25519 manifests and applying compact <code>.zdelta</code> binary patches from Cloudflare R2.</li>
+        <li><strong>Compact Chrome</strong>: Default compact mode, Windows auto-reveal topbar, smooth tab pointer dragging, and Zan UI branding across locales.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.0</span>
+        <time class="cl-date" datetime="2026-12-07">December 7, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">Initial Chromium 159 Desktop Shell</h2>
+      <ul class="cl-items">
+        <li><strong>Browser Workspace Foundation</strong>: Vertical sidebar, Spaces, Favorites, Folders, pinned tabs, Split View, native Arc Peek widget, window-level <code>Cmd+K</code> overlay, macOS hardware entitlements, and Windows default-browser registration.</li>
+      </ul>
+    </article>
+  </main>
+
+  <footer class="foot">
+    <a href="/">Download</a>
+    <span aria-hidden="true">·</span>
+    <a href="https://github.com/AFK-surf/zan/blob/main/CHANGELOG.md">Full Changelog</a>
+    <span aria-hidden="true">·</span>
+    <a href="https://github.com/AFK-surf/zan">GitHub</a>
+  </footer>
+</body>
+</html>
