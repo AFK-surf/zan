@@ -5031,15 +5031,14 @@ test "Zen 1.25.1b parity: 3x2 Essentials, 14pt folder indent, 2em title fade, ho
   debug_assert(long_w > 190.0, "a long title is laid out whole, never cut to an ellipsis (w=\{long_w})")
   debug_assert(fade_end > 225.0 && fade_end < 232.0, "a long title fades out over 2em at its room's end (fade_end=\{fade_end})")
 
-  // 3. At rest the address field shows only its site and host; with the pointer anywhere over the sidebar Site Settings
-  //    and the star come in, and Clear takes the separator's end with the hairline stopped before it.
-  //    (Address-bar Copy URL is deferred to Batch 2 C++ `copyCurrentUrl` RPC to share `kDesktopSharingHubEnabled`.)
-  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "Copy Current URL deferred to host RPC")
+  // 3. At rest the address field shows only its site and host; with the pointer anywhere over the sidebar Copy Current URL,
+  //    Site Settings and the star come in, and Clear takes the separator's end with the hairline stopped before it.
+  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "no Copy Current URL at rest")
   debug_assert(t.query(view::Role::Button, label="Site Settings") is None, "no Site Settings at rest (never a clear, pressable one)")
   debug_assert(t.query(view::Role::Button, label="Clear Today tabs") is None, "no Clear at rest")
   t.move_to(120.0, 700.0)
   t.run_for(250.0)
-  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "Copy Current URL stays off until host copyCurrentUrl RPC lands")
+  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is Some(_), "hovering the sidebar reveals Copy Current URL")
   debug_assert(t.query(view::Role::Button, label="Site Settings") is Some(_), "hovering the sidebar reveals Site Settings")
   let (cx, cy, _, ch) = t.get(view::Role::Button, label="Clear Today tabs").rect
   let mut line_end = -1.0
@@ -5052,10 +5051,13 @@ test "Zen 1.25.1b parity: 3x2 Essentials, 14pt folder indent, 2em title fade, ho
   debug_assert(line_end > 0.0 && line_end <= cx - 4.0, "the hairline ends before Clear, never under it (line_end=\{line_end}, clear_x=\{cx})")
   t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-parity-hover")
   debug_assert(t.contrast_faults().length() == 0, "hovered sidebar contrast == 0")
+  t.click(view::Role::Button, label="Copy Current URL")
+  debug_assert(calls.contains("copyCurrentUrl:{}"), "Copy Current URL invokes host copyCurrentUrl RPC")
   t.click(view::Role::Button, label="Site Settings")
   debug_assert(calls.contains("createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fgithub.com\"}"), "Site Settings opens the site's settings")
   t.move_to(400.0, 300.0)
   t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "leaving the sidebar unmounts Copy Current URL")
   debug_assert(t.query(view::Role::Button, label="Site Settings") is None, "leaving the sidebar unmounts Site Settings")
   debug_assert(t.query(view::Role::Button, label="Clear Today tabs") is None, "leaving the sidebar unmounts Clear")
   t.move_to(120.0, 700.0)
@@ -5655,6 +5657,90 @@ test "Settings About: Release Notes What's New opens changelog tab and Inspired 
   t.draw()
   debug_assert(calls.contains("createTab:{\"url\":\"https://zan-surf.pages.dev/changelog\"}"), "What's New opens public changelog URL: " + calls.join(","))
   debug_assert(calls.contains("overlayClose:{}"), "What's New closes Settings overlay: " + calls.join(","))
+  lg::set_dark(None)
+  t.dispose()
+}
+
+test "activeSecurityLevel wire classification and address-bar copyCurrentUrl RPC wiring" {
+  // 1. Pure classifier contract across all Chromium VisibleSecurityState strings + omitted fallback + editing override.
+  debug_assert(classify_active_security("https://expired.example/", "dangerous", false) is shell_ui::OmniboxSecurity::InsecureHttp, "dangerous HTTPS maps to warning shield")
+  debug_assert(classify_active_security("https://mixed.example/", "warning", false) is shell_ui::OmniboxSecurity::InsecureHttp, "warning HTTPS maps to warning shield")
+  debug_assert(classify_active_security("https://valid.example/", "secure", false) is shell_ui::OmniboxSecurity::SecureHttps, "secure HTTPS maps to SecureHttps")
+  debug_assert(classify_active_security("https://precommit.example/", "none", false) is shell_ui::OmniboxSecurity::InternalPage, "none security level does not falsely claim SecureHttps")
+  debug_assert(classify_active_security("http://localhost:8080/", "none", false) is shell_ui::OmniboxSecurity::InternalPage, "localhost none maps to neutral globe")
+  debug_assert(classify_active_security("chrome://settings/", "internal", false) is shell_ui::OmniboxSecurity::InternalPage, "internal maps to InternalPage")
+  debug_assert(classify_active_security("https://future.example/", "unknown_future_level", false) is shell_ui::OmniboxSecurity::InternalPage, "unrecognized non-empty level fails closed to neutral InternalPage")
+  debug_assert(classify_active_security("https://fallback.example/", "", false) is shell_ui::OmniboxSecurity::SecureHttps, "omitted level falls back to HTTPS scheme")
+  debug_assert(classify_active_security("http://plain.example/", "", false) is shell_ui::OmniboxSecurity::InsecureHttp, "omitted level falls back to HTTP scheme")
+  debug_assert(classify_active_security("https://expired.example/", "dangerous", true) is shell_ui::OmniboxSecurity::EditingSearch, "editing always overrides security state")
+
+  // 2. Live SidebarStore snapshot decoding, overlayOnly preservation, stale clearing, and Copy Current URL hover/NTP guards.
+  let calls : Array[String] = []
+  let store = SidebarStore::new(901, fn(m, a) { calls.push(m + ":" + a) }, fn(_, _, _, _) { () })
+  let model = zan_store_to_shell_model(
+    store,
+    fn() { false },
+    fn() { shell_ui::ExclusiveState::empty() },
+    store.url_field,
+    fn() { proto::OmniSuggestState::empty() },
+  )
+  let base_bad = "{\"windowId\":\"w-sec\",\"darkMode\":false,\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://expired.example/\",\"activeSecurityLevel\":\"dangerous\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Expired\",\"url\":\"https://expired.example/\",\"spaceId\":\"spA\"}]}"
+  store.apply_snapshot(parse_snapshot_json(base_bad))
+  debug_assert(store.active_security_level.get() == "dangerous", "snapshot parses activeSecurityLevel=dangerous")
+  debug_assert(model.omnibox_security() is shell_ui::OmniboxSecurity::InsecureHttp, "model reflects dangerous HTTPS as InsecureHttp")
+
+  // overlayOnly delta must NOT clear active_security_level.
+  match parse_snapshot_packet("{\"overlayOnly\":true,\"overlay\":{\"open\":false,\"seq\":1,\"intent\":\"\"}}") {
+    SnapshotPacket::OverlayDelta(ov) => store.apply_overlay_only(ov)
+    _ => debug_assert(false, "expected OverlayDelta")
+  }
+  debug_assert(store.active_security_level.get() == "dangerous", "overlayOnly preserves active_security_level")
+
+  // Mounted sidebar UI: Copy Current URL is hidden at rest, revealed on hover, invokes copyCurrentUrl:{}, and hides on chrome://newtab/ & about:blank.
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "Copy Current URL hidden at rest")
+  t.move_to(120.0, 400.0)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is Some(_), "Copy Current URL revealed on hover for web URL")
+  debug_assert(t.contrast_faults().length() == 0, "Light hovered sidebar with warning shield + Copy Current URL has 0 contrast faults")
+  calls.clear()
+  t.click(view::Role::Button, label="Copy Current URL")
+  debug_assert(calls.contains("copyCurrentUrl:{}"), "clicking Copy Current URL emits host copyCurrentUrl RPC: " + calls.join(","))
+
+  // Failed copyCurrentUrl reply (ok=false, payload=false) must render friendly notice without leaking internal RPC name.
+  store.track_invoke(7001L, "copyCurrentUrl")
+  store.handle_invoke_reply(7001L, false, "false")
+  t.run_for(250.0)
+  debug_assert(store.status_notice.get() == "Could not copy the current URL", "friendly copy failure notice: " + store.status_notice.get())
+  let mut saw_friendly = false
+  let mut saw_raw = false
+  for wd in t.drawn_words_found() {
+    let (_, _, _, txt, _) = wd
+    if txt.contains("Could not copy the current URL") { saw_friendly = true }
+    if txt.contains("copyCurrentUrl") { saw_raw = true }
+  }
+  debug_assert(saw_friendly && !saw_raw, "rendered sidebar must show friendly copy failure notice without raw RPC method name")
+  store.status_notice.set("")
+
+  // Switch to Dark + secure + omitted activeSecurityLevel -> clears stale dangerous state cleanly.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-sec\",\"darkMode\":true,\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":2,\"activeUrl\":\"https://safe.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":2,\"title\":\"Safe\",\"url\":\"https://safe.example/\",\"spaceId\":\"spA\"}]}",
+  ))
+  t.run_for(250.0)
+  debug_assert(store.active_security_level.get() == "", "full snapshot omitting activeSecurityLevel clears stale value")
+  debug_assert(model.omnibox_security() is shell_ui::OmniboxSecurity::SecureHttps, "cleared level falls back cleanly to SecureHttps")
+  debug_assert(t.contrast_faults().length() == 0, "Dark hovered sidebar with Copy Current URL has 0 contrast faults")
+
+  // Blank/NTP URLs hide Copy Current URL even while hovered.
+  for blank_u in ["chrome://newtab/", "about:blank", ""] {
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-sec\",\"darkMode\":true,\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":3,\"activeUrl\":\"" + blank_u + "\",\"activeSecurityLevel\":\"internal\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":3,\"title\":\"New Tab\",\"url\":\"" + blank_u + "\",\"spaceId\":\"spA\"}]}",
+    ))
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "Copy Current URL hidden for blank/NTP URL: " + blank_u)
+  }
   lg::set_dark(None)
   t.dispose()
 }
