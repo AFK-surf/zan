@@ -1,0 +1,117 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+test "favicon bounded shards reclaim zero-PNG hosts on unmount and skip untracked lookups" {
+  shell_site_icons_clear()
+  let baseline = fav_site_groups.length()
+
+  // 1. 1,025 untracked lookups MUST NOT register any shards even before clear_scope.
+  for i in 0..<1025 {
+    let _ = signals::untracked(fn() { shell_site_icon_scoped("p:R2", "untracked-\{i}.example") })
+    let _ = signals::untracked(fn() { shell_site_icon_raw_scoped("p:R2", "ext:untracked-\{i}") })
+    let _ = signals::untracked(fn() { shell_site_icon_known_scoped("p:R2", "untracked-\{i}.example") })
+  }
+  debug_assert(fav_site_groups.length() == baseline, "untracked lookups retained \{fav_site_groups.length() - baseline} shards before clear_scope")
+
+  // 2. 1,025 tracked zero-PNG navigations MUST reclaim synchronously on unmount BEFORE clear_scope.
+  for i in 0..<1025 {
+    let host = "r2-\{i}.example"
+    let stop = signals::effect_scope(fn() -> Unit {
+      let row = signals::watch(fn() -> Unit { () })
+      let _ = row.read(fn() -> Option[String] { shell_site_icon_scoped("p:R2", host) })
+    })
+    stop()
+  }
+  debug_assert(fav_site_groups.length() == baseline, "unmount before clear_scope retained \{fav_site_groups.length() - baseline} shards")
+  shell_site_icons_clear_scope("p:R2")
+  debug_assert(fav_site_groups.length() == baseline, "clear_scope retained \{fav_site_groups.length() - baseline} shards")
+
+  // 3. Active reader surviving clear_scope still receives subsequent PNG updates and reclaims on stop.
+  let seen : signals::Ref[Option[String]] = ui::ref_new(None)
+  let stop_live = signals::effect_scope(fn() -> Unit {
+    let row = signals::watch(fn() -> Unit {
+      seen.v = shell_site_icon_scoped("p:R2", "live.example")
+    })
+    let _ = row.read(fn() -> Option[String] {
+      let v = shell_site_icon_scoped("p:R2", "live.example")
+      seen.v = v
+      v
+    })
+  })
+  shell_site_icons_clear_scope("p:R2")
+  let png = "live-png".to_bytes()
+  shell_site_icon_put_scoped("p:R2", "live.example", "live-h1", png)
+  debug_assert(seen.v == Some("fvicon:live-h1"), "active reader after clear_scope must still receive subsequent PNG")
+  stop_live()
+  debug_assert(fav_site_groups.length() == baseline, "stopping active reader reclaims its site shard immediately")
+}
+
+test "favicon public scoped, raw, and tile mixed readers stay bounded <= 64" {
+  shell_site_icons_clear()
+  let seen_scoped : signals::Ref[Int] = ui::ref_new(0)
+  let seen_raw : signals::Ref[Int] = ui::ref_new(0)
+  let stop_direct = signals::effect_scope(fn() -> Unit {
+    for _i in 0..<65 {
+      let _ = signals::effect(fn() -> Unit {
+        if shell_site_icon_scoped("p:Mix", "same.example") is Some(_) {
+          seen_scoped.v += 1
+        }
+      })
+    }
+    for _i in 0..<65 {
+      let _ = signals::effect(fn() -> Unit {
+        if shell_site_icon_raw_scoped("p:Mix", "ext:demo") is Some(_) {
+          seen_raw.v += 1
+        }
+      })
+    }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    for _i in 0..<35 {
+      let _ = shell_favicon_tile(root, fn() { "same.example" }, scope_by=fn() { "p:Mix" })
+    }
+  }, w=200.0, h=800.0, theme=lg::ui_theme, fanout_limit=0)
+  t.draw()
+
+  let faults : Array[Int] = []
+  let old_limit = signals::fanout_limit.v
+  let old_hook = signals::on_fanout.v
+  signals::fanout_limit.v = 65
+  signals::on_fanout.v = Some(fn(_loc, n) { faults.push(n) })
+
+  shell_site_icon_put_scoped("p:Mix", "same.example", SHELL_SITE_ICON_MISS, "".to_bytes())
+  shell_site_icon_put_scoped("p:Mix", "same.example", "h1", "png1".to_bytes())
+  shell_site_icon_put_scoped("p:Mix", "same.example", "h2", "png2".to_bytes())
+  shell_site_icon_put_scoped("p:Mix", "ext:demo", "e1", "epng".to_bytes())
+  shell_site_icons_clear_scope("p:Mix")
+
+  signals::fanout_limit.v = old_limit
+  signals::on_fanout.v = old_hook
+  t.dispose()
+  stop_direct()
+  debug_assert(faults.length() == 0, "mixed readers exceeded fanout limit 64: got \{faults.length()} faults")
+  debug_assert(seen_scoped.v > 0 && seen_raw.v > 0, "direct scoped and raw readers must still observe updates")
+  debug_assert(fav_site_groups.length() == 0, "all mixed shards reclaimed after dispose/stop")
+}
+
+test "favicon mounted tile switches host and profile then disposes cleanly" {
+  shell_site_icons_clear()
+  let name = signals::signal("old.example")
+  let ns = signals::signal("p:A")
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = shell_favicon_tile(root, fn() { name.get() }, scope_by=fn() { ns.get() })
+  }, w=200.0, h=300.0, theme=lg::ui_theme)
+  t.draw()
+  let old = fav_scoped_key("p:A", "old.example")
+  let new = fav_scoped_key("p:B", "new.example")
+  debug_assert(fav_site_groups.contains(old), "old host shard acquired")
+  signals::batch(fn() { name.set("new.example"); ns.set("p:B") })
+  t.draw()
+  debug_assert(!fav_site_groups.contains(old) && fav_site_groups.contains(new), "switching host and profile reclaims old shard and acquires new shard")
+  shell_site_icons_clear_scope("p:B")
+  debug_assert(fav_site_groups.contains(new), "mounted tile shard survives clear_scope")
+  t.dispose()
+  debug_assert(!fav_site_groups.contains(new), "disposed tile releases its new shard immediately")
+}

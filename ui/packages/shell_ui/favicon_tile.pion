@@ -68,9 +68,104 @@ let fav_batch_from : signals::Ref[Double] = ui::ref_new(-1.0)
 
 let fav_png : Map[String, Bytes] = Map::new()
 
-let fav_rev : signals::Ref[signals::Signal[Int]] = ui::ref_new(signals::signal(0))
+// Per-(scope, host) bounded notification shards keyed by `active_sub().id / FAV_GROUP_CAP`.
+// Because every live ReactiveNode has a unique `id`, each shard signal can hold at most
+// `FAV_GROUP_CAP` direct subscribers across tiles, direct getters, and raw icon readers,
+// keeping every single-write flush well below Invar's 64 fanout budget while unrelated-site
+// updates wake 0 readers. Untracked reads (`active_sub() == None`) skip registration entirely,
+// and `Signal::on_unwatched` reclaims empty shards synchronously when the last reader detaches.
+let FAV_GROUP_CAP : Int = 16
+
+let fav_site_groups : Map[String, Map[Int, signals::Signal[Int]]] = Map::new()
 
 let fav_hook : signals::Ref[Int] = ui::ref_new(-1)
+
+fn fav_prune_site_groups(sk : String) -> Unit {
+  match fav_site_groups.get(sk) {
+    Some(shards) => {
+      let dead : Array[Int] = []
+      for bucket in shards.keys() {
+        match shards.get(bucket) {
+          Some(sig) => if !sig.watched() { dead.push(bucket) }
+          None => ()
+        }
+      }
+      for bucket in dead {
+        shards.remove(bucket)
+      }
+      if shards.length() == 0 {
+        fav_site_groups.remove(sk)
+      }
+    }
+    None => ()
+  }
+}
+
+fn fav_watch_site(sk : String) -> Unit {
+  match signals::active_sub() {
+    None => ()
+    Some(sub) => {
+      let bucket = if sub.id >= 0 { sub.id / FAV_GROUP_CAP } else { 0 }
+      let shards = match fav_site_groups.get(sk) {
+        Some(m) => m
+        None => {
+          let m : Map[Int, signals::Signal[Int]] = Map::new()
+          fav_site_groups[sk] = m
+          m
+        }
+      }
+      let sig = match shards.get(bucket) {
+        Some(s) => s
+        None => {
+          let s = signals::signal(0)
+          // Never capture `s` here: `SignalState.on_unwatched_cb` retains this closure,
+          // so capturing `s` would form an uncollected ARC cycle in Pion.
+          s.on_unwatched(fn() -> Unit {
+            match fav_site_groups.get(sk) {
+              Some(cur) => {
+                match cur.get(bucket) {
+                  Some(existing) if !existing.watched() => {
+                    cur.remove(bucket)
+                    if cur.length() == 0 {
+                      fav_site_groups.remove(sk)
+                    }
+                  }
+                  _ => ()
+                }
+              }
+              None => ()
+            }
+          })
+          shards[bucket] = s
+          s
+        }
+      }
+      let _ = sig.get()
+    }
+  }
+}
+
+fn fav_notify_site(sk : String) -> Unit {
+  fav_prune_site_groups(sk)
+  match fav_site_groups.get(sk) {
+    Some(shards) => {
+      let sigs : Array[signals::Signal[Int]] = []
+      for bucket in shards.keys() {
+        match shards.get(bucket) {
+          Some(s) if s.watched() => sigs.push(s)
+          _ => ()
+        }
+      }
+      // Notify each bounded shard outside a single `batch` so each signal flush stays <= FAV_GROUP_CAP (< 64).
+      for s in sigs {
+        if s.watched() {
+          s.set(s.untracked() + 1)
+        }
+      }
+    }
+    None => ()
+  }
+}
 
 fn fav_scoped_key(ns : String, host_key : String) -> String {
   if ns == "" { host_key } else { ns + FAV_SCOPE_SEP + host_key }
@@ -138,7 +233,7 @@ fn fav_put_internal(sk : String, hash : String, png : Bytes) -> Unit {
       fav_missed[sk] = true
     }
     if changed {
-      fav_bump()
+      fav_notify_site(sk)
     }
     return
   }
@@ -152,19 +247,25 @@ fn fav_put_internal(sk : String, hash : String, png : Bytes) -> Unit {
       fav_retain_hash(h, png)
       fav_by_site[sk] = h
       fav_release_hash(old_h)
-      fav_bump()
+      fav_notify_site(sk)
       return
     }
     None => ()
   }
+  let evicted : Array[String] = []
   while fav_order.length() >= FAV_MAX_ENTRIES {
     let oldest = fav_order[0]
-    let _ = fav_evict_key(oldest)
+    if fav_evict_key(oldest) {
+      evicted.push(oldest)
+    }
   }
   fav_retain_hash(h, png)
   fav_by_site[sk] = h
   fav_order.push(sk)
-  fav_bump()
+  for ek in evicted {
+    fav_notify_site(ek)
+  }
+  fav_notify_site(sk)
 }
 
 ///| Keeps a site's icon (`key`: host or URL normalized once via `proto::favicon_host_key`).
@@ -203,18 +304,29 @@ pub fn shell_site_icons_clear_scope(ns : String) -> Unit {
       missed_remove.push(k)
     }
   }
-  let mut changed = false
+  let notify_keys : Array[String] = []
   for k in to_remove {
     if fav_evict_key(k) {
-      changed = true
+      notify_keys.push(k)
     }
   }
   for k in missed_remove {
     fav_missed.remove(k)
-    changed = true
+    notify_keys.push(k)
   }
-  if changed {
-    fav_bump()
+  // Reclaim any zero-subscriber revision entries belonging to `ns` (including zero-PNG hosts),
+  // while keeping mounted readers alive so they still receive future icons.
+  let scope_group_keys : Array[String] = []
+  for k in fav_site_groups.keys() {
+    if k.starts_with(prefix) {
+      scope_group_keys.push(k)
+    }
+  }
+  for k in scope_group_keys {
+    fav_prune_site_groups(k)
+  }
+  for k in notify_keys {
+    fav_notify_site(k)
   }
 }
 
@@ -238,21 +350,25 @@ pub fn shell_site_icons_clear() -> Unit {
   fav_missed.clear()
   fav_png.clear()
   fav_batch_from.v = -1.0
-  fav_bump()
-}
-
-fn fav_bump() -> Unit {
-  fav_rev.v.set(fav_rev.v.untracked() + 1)
+  let all_keys : Array[String] = []
+  for k in fav_site_groups.keys() {
+    all_keys.push(k)
+  }
+  for k in all_keys {
+    fav_notify_site(k)
+    fav_prune_site_groups(k)
+  }
 }
 
 ///| The image key of a site's icon within `ns`, if the shell has one (tracked).
 pub fn shell_site_icon_scoped(ns : String, host : String) -> Option[String] {
-  let _ = fav_rev.v.get()
   let k = proto::favicon_host_key(host)
   if k == "" {
     return None
   }
-  match fav_by_site.get(fav_scoped_key(ns, k)) {
+  let sk = fav_scoped_key(ns, k)
+  fav_watch_site(sk)
+  match fav_by_site.get(sk) {
     Some(h) => Some(fav_image_key(h))
     None => None
   }
@@ -266,11 +382,12 @@ pub fn shell_site_icons_ensure_registered() -> Unit {
 ///| The image key for an already-normalized non-URL icon key (e.g. `ext:<id>`)
 ///| within `ns`, without running URL/host normalization (tracked).
 pub fn shell_site_icon_raw_scoped(ns : String, raw_key : String) -> Option[String] {
-  let _ = fav_rev.v.get()
   if raw_key == "" {
     return None
   }
-  match fav_by_site.get(fav_scoped_key(ns, raw_key)) {
+  let sk = fav_scoped_key(ns, raw_key)
+  fav_watch_site(sk)
+  match fav_by_site.get(sk) {
     Some(h) => Some(fav_image_key(h))
     None => None
   }
@@ -283,12 +400,12 @@ pub fn shell_site_icon(host : String) -> Option[String] {
 
 ///| Whether the shell knows the site's answer within `ns`: its icon or an explicit miss (tracked).
 pub fn shell_site_icon_known_scoped(ns : String, host : String) -> Bool {
-  let _ = fav_rev.v.get()
   let k = proto::favicon_host_key(host)
   if k == "" {
     return true
   }
   let sk = fav_scoped_key(ns, k)
+  fav_watch_site(sk)
   fav_by_site.contains(sk) || fav_missed.contains(sk)
 }
 
@@ -366,11 +483,11 @@ pub fn shell_favicon_tile(
     if k == "" {
       return (None, true, dh)
     }
-    let _ = fav_rev.v.get()
+    let sk = fav_scoped_key(ns, k)
+    fav_watch_site(sk)
     if fav_by_site.length() == 0 && fav_missed.length() == 0 {
       return (None, false, dh)
     }
-    let sk = fav_scoped_key(ns, k)
     match fav_by_site.get(sk) {
       Some(h) => (Some(fav_image_key(h)), true, dh)
       None => (None, fav_missed.contains(sk), dh)
@@ -379,15 +496,16 @@ pub fn shell_favicon_tile(
   let icon_state_same = fn(a : (Option[String], Bool, String), b : (Option[String], Bool, String)) -> Bool {
     a.0 == b.0 && a.1 == b.1 && a.2 == b.2
   }
-  let icon_state_c = signals::computed_by(
-    fn(_prev) -> (Option[String], Bool, String) { compute_icon_state() },
+  let init_st = signals::untracked(compute_icon_state)
+  let icon_state : signals::Signal[(Option[String], Bool, String)] = signals::signal_by(
+    init_st,
     same=icon_state_same,
   )
-  let has_icon_c = signals::computed(fn(_prev) -> Bool { icon_state_c.get().0.is_some() })
-  let icon = fn() -> Option[String] { icon_state_c.get().0 }
-  let has_icon = fn() -> Bool { has_icon_c.get() }
-  let icon_known = fn() -> Bool { icon_state_c.get().1 }
-  let display_host = fn() -> String { icon_state_c.get().2 }
+  let has_icon_sig = signals::signal(init_st.0.is_some())
+  let icon = fn() -> Option[String] { icon_state.get().0 }
+  let has_icon = fn() -> Bool { has_icon_sig.get() }
+  let icon_known = fn() -> Bool { icon_state.get().1 }
+  let display_host = fn() -> String { icon_state.get().2 }
   let letter = match letter_by {
     Some(f) => f
     None => fn() { shell_site_monogram(display_host()) }
@@ -427,11 +545,12 @@ pub fn shell_favicon_tile(
         waited.set(false)
         wait_off.v = tile.at_moment(tile.cause_at() + wait_ms, later=true, fn() { waited.set(true) })
       }
-      let init_st = signals::untracked(fn() { icon_state_c.get() })
       let last_host : signals::Ref[String] = ui::ref_new(init_st.2)
-      tile.reacts(fn() { icon_state_c.get().2 }, fn(h : String) -> Unit {
-        if h != last_host.v {
-          last_host.v = h
+      tile.reacts(compute_icon_state, fn(st : (Option[String], Bool, String)) -> Unit {
+        icon_state.set(st)
+        has_icon_sig.set(st.0.is_some())
+        if st.2 != last_host.v {
+          last_host.v = st.2
           if fav_host_answers.v {
             wait()
           }
@@ -444,6 +563,10 @@ pub fn shell_favicon_tile(
         fav_host_answers.v && awaits() && !has_icon() && !waited.get() && !icon_known()
       }
     } else {
+      tile.reacts(compute_icon_state, fn(st : (Option[String], Bool, String)) -> Unit {
+        icon_state.set(st)
+        has_icon_sig.set(st.0.is_some())
+      }, at_start=false)
       fn() -> Bool { false }
     }
     let _ = tile
