@@ -35,6 +35,14 @@ const ALREADY_PATCHED_STUBS = {
 };
 
 const M159_FRAME_BUILD_GN = `
+source_set("browser_view_tabbed_layout_impl") {
+  sources = [ "layout/browser_view_tabbed_layout_impl.cc" ]
+  deps = [
+    ":vertical_tab_strip_background_blur_backdrop",
+    ":vertical_tab_strip_region_view",
+    "//base",
+  ]
+}
 source_set("frame") {
   deps = [
     "//chrome/browser/ui/web_applications",
@@ -785,6 +793,14 @@ void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
 `;
 
   const preUnit0FrameGn = `
+source_set("browser_view_tabbed_layout_impl") {
+  sources = [ "layout/browser_view_tabbed_layout_impl.cc" ]
+  deps = [
+    ":vertical_tab_strip_background_blur_backdrop",
+    ":vertical_tab_strip_region_view",
+    "//base",
+  ]
+}
 source_set("frame") {
   deps = [
     "//chrome/browser/ui/web_applications",

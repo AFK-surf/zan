@@ -11,6 +11,7 @@
      so active M159 locks (`keep_current_state_lock_count_ > 0`) prevent collapse
      and keep the exit poll running until unlocked.
 """
+import hashlib
 import os
 import pathlib
 import subprocess
@@ -1761,27 +1762,274 @@ int main() {
     subprocess.run([str(exe)], check=True)
 
 
+MAIN_TABBED_LAYOUT = ROOT / "ui/scripts/vts_hover_probe_test.main_tabbed_layout.txt"
+MAIN_TABBED_LAYOUT_SHA256 = "c2c94cf152da1e5d1ff2474d9884b0bc0ce28778575e6f27da2f83c12850588d"
+
+PARENT_LAYOUT = r"""namespace @@NS@@ {
+
+@@CURVE_STATE@@
+constexpr int kZanFlyoutCurveStateKey = 7;
+
+namespace {
+@@CURVE_HELPERS@@
+}  // namespace
+
+// The strip as the parent layout reaches it, with this layout's curve state.
+struct Strip {
+  VerticalTabStripRegionView* r = nullptr;
+  std::unique_ptr<ZanFlyoutCurveState> curve;
+  gfx::Size GetPreferredSize() const { return r->GetPreferredSize(); }
+  gfx::Size GetMinimumSize() const { return r->GetMinimumSize(); }
+  int uncollapsed_width() const { return r->uncollapsed_width(); }
+  const zan::ZanShellView* GetViewByID(int id) const { return r->GetViewByID(id); }
+  ZanFlyoutCurveState* GetProperty(int) { return curve.get(); }
+  ZanFlyoutCurveState* SetProperty(int, std::unique_ptr<ZanFlyoutCurveState> v) {
+    curve = std::move(v);
+    return curve.get();
+  }
+};
+
+// browser_view_tabbed_layout_impl.cc: CalculateHorizontalLayout(),
+// DoPreLayoutComputations() and the vertical tab strip's width in
+// CalculateProposedLayout(), transcribed from Chromium (M159 == M160) around
+// the texts named in run_toggle_sidebar_probe().
+struct ParentLayout {
+  struct Views {
+    RawPtr<Strip> vertical_tab_strip_region_view;
+  } v;
+  const Views& views() const { return v; }
+  Strip strip;
+  const World* world = nullptr;
+  int last_vertical_tab_strip_width_ = 0;
+
+  struct HorizontalLayout {
+    VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state =
+        VerticalTabStripCollapsedState::kExpanded;
+    int vertical_tab_strip_width = 0;
+    int min_content_width = 0;
+    int side_panel_padding = 0;
+  };
+  struct OrganizerPanelAnimation {
+    double reveal_amount = 0.0;
+    OrganizerPanelLocation location = OrganizerPanelLocation::kNone;
+  };
+  struct VerticalTabStripAnimation {
+    int current_motion = 0;
+    double expand_on_hover_width = 0.0;
+    double tab_strip_width = 0.0;
+    bool is_expanding_or_collapsing() const {
+      return current_motion == TabStripAnimations::kExpand ||
+             current_motion == TabStripAnimations::kCollapse;
+    }
+  };
+  struct TransientLayoutData {
+    BrowserLayoutParams revised_params;
+    TabStripType tab_strip_type = TabStripType::kVertical;
+    HorizontalLayout horizontal_layout;
+    OrganizerPanelAnimation organizer_panel_animation;
+    VerticalTabStripAnimation vertical_tab_strip_animation;
+@@TRANSIENT_FIELDS@@
+  };
+  std::unique_ptr<TransientLayoutData> layout_data_;
+
+  int GetMinimumGrabHandlePadding() const { return 34; }
+  VerticalTabStripCollapsedState GetVerticalTabStripCollapsedState() const {
+    const int motion = BrowserAnimationController::Get().motion;
+    if (motion == TabStripAnimations::kCollapse) {
+      return VerticalTabStripCollapsedState::kCollapsing;
+    }
+    if (motion == TabStripAnimations::kExpand) {
+      return VerticalTabStripCollapsedState::kExpanding;
+    }
+    return strip.r->state.collapsed ? VerticalTabStripCollapsedState::kCollapsed
+                                    : VerticalTabStripCollapsedState::kExpanded;
+  }
+  OrganizerPanelAnimation CalculateOrganizerPanelAnimation() const {
+    OrganizerPanelAnimation anim;
+    anim.reveal_amount = world->organizer_reveal;
+    if (anim.reveal_amount > 0.0) {
+      anim.location = OrganizerPanelLocation::kVerticalTabStrip;
+    }
+    return anim;
+  }
+  VerticalTabStripAnimation CalculateVerticalTabStripAnimation() {
+    const auto& controller = BrowserAnimationController::Get();
+    return VerticalTabStripAnimation{controller.motion, controller.hover_width, controller.width};
+  }
+
+  HorizontalLayout CalculateHorizontalLayout(BrowserLayoutParams& params) const {
+    HorizontalLayout layout;
+    layout.min_content_width = world->contents_container_minimum_width;
+    const int toolbar_minimum_width = world->toolbar_minimum_width;
+    int min_vertical_tab_strip_width = 0;
+    int preferred_vertical_tab_strip_width = 0;
+    if (layout_data_->tab_strip_type == TabStripType::kVertical) {
+      const auto* const vertical_tab_strip =
+          views().vertical_tab_strip_region_view.get();
+@@READ_PREFERRED@@
+      layout.vertical_tab_strip_collapsed_state =
+          GetVerticalTabStripCollapsedState();
+      if (layout.vertical_tab_strip_collapsed_state ==
+          VerticalTabStripCollapsedState::kCollapsed) {
+        // Collapsed tab strip always gets its preferred size.
+        min_vertical_tab_strip_width = preferred_vertical_tab_strip_width;
+        IncreasePaddingToMinimum(params, GetMinimumGrabHandlePadding());
+      } else {
+        if (layout.vertical_tab_strip_collapsed_state ==
+            VerticalTabStripCollapsedState::kExpanded) {
+          min_vertical_tab_strip_width = std::max(
+              vertical_tab_strip->GetMinimumSize().width(),
+              base::ClampCeil(
+                  params.leading_exclusion.ContentWithPadding().width()));
+          if (layout_data_->organizer_panel_animation.location ==
+              OrganizerPanelLocation::kVerticalTabStrip) {
+            min_vertical_tab_strip_width =
+                std::max(min_vertical_tab_strip_width,
+                         organizer_panel::kOrganizerPanelMinWidth -
+                             organizer_panel::kOrganizerPanelMinOverlap);
+          }
+        } else {
+          min_vertical_tab_strip_width =
+              vertical_tab_strip->GetMinimumSize().width();
+        }
+        // Account for grab handle. This has to be done after the minimum size
+        // calculation.
+        IncreasePaddingToMinimum(params, GetMinimumGrabHandlePadding());
+        const int remainder =
+            params.visual_client_area.width() - toolbar_minimum_width -
+            base::ClampCeil(
+                params.trailing_exclusion.ContentWithPadding().width());
+        preferred_vertical_tab_strip_width =
+            std::max(min_vertical_tab_strip_width,
+                     std::min(remainder, preferred_vertical_tab_strip_width));
+      }
+    }
+    int min_side_panel_width = 0;
+    if (world->side_panel_visible) {
+      min_side_panel_width = world->side_panel_minimum_width;
+      layout.side_panel_padding = world->side_panel_inset;
+    }
+    layout.vertical_tab_strip_width = min_vertical_tab_strip_width;
+    int remaining = params.visual_client_area.width() - layout.min_content_width -
+                    layout.side_panel_padding - min_vertical_tab_strip_width -
+                    min_side_panel_width;
+    if (remaining > 0) {
+      const int vertical_tab_strip_flex_amount =
+          std::min(remaining, preferred_vertical_tab_strip_width -
+                                  min_vertical_tab_strip_width);
+      layout.vertical_tab_strip_width += vertical_tab_strip_flex_amount;
+    }
+    return layout;
+  }
+
+  void DoPreLayoutComputations(const BrowserLayoutParams& params) {
+    layout_data_ = std::make_unique<TransientLayoutData>();
+    layout_data_->revised_params = params;
+    layout_data_->organizer_panel_animation = CalculateOrganizerPanelAnimation();
+    layout_data_->horizontal_layout =
+        CalculateHorizontalLayout(layout_data_->revised_params);
+@@PRE_LAYOUT@@
+  }
+
+  int docked() const { return layout_data_->horizontal_layout.vertical_tab_strip_width; }
+
+  int Width() {
+    DoPreLayoutComputations(world->window);
+    const VerticalTabStripAnimation& vertical_tab_strip_animation =
+        layout_data_->vertical_tab_strip_animation;
+    const HorizontalLayout& horizontal_layout = layout_data_->horizontal_layout;
+@@WIDTH_BLOCK@@
+
+      int vertical_tab_strip_width =
+          horizontal_layout.vertical_tab_strip_width +
+          vertical_tab_strip_hover_width;
+
+      // The overall width during an expand must change monotonically.
+      if (vertical_tab_strip_animation.current_motion ==
+          TabStripAnimations::kExpand) {
+@@CLAMP_TARGET@@
+          vertical_tab_strip_width =
+              std::clamp(vertical_tab_strip_width, target_width,
+                         last_vertical_tab_strip_width_);
+        } else {
+          vertical_tab_strip_width =
+              std::clamp(vertical_tab_strip_width,
+                         last_vertical_tab_strip_width_, target_width);
+        }
+      } else {
+        last_vertical_tab_strip_width_ = vertical_tab_strip_width;
+      }
+    // Whatever allocates again in this pass sees the strip's own sizes.
+    BrowserLayoutParams again = world->window;
+    assert(CalculateHorizontalLayout(again).vertical_tab_strip_width ==
+           horizontal_layout.vertical_tab_strip_width);
+    return vertical_tab_strip_width;
+  }
+
+  // Width this allocation gives the docked part on the last frame of an
+  // expand in this window, asked of the strip's real sizes at that point.
+  int LastExpandFrameWidth() {
+    auto& controller = BrowserAnimationController::Get();
+    const BrowserAnimationController saved_controller = controller;
+    controller.motion = TabStripAnimations::kExpand;
+    controller.width = 1.0;
+    DoPreLayoutComputations(world->window);
+    const int width = docked();
+    controller = saved_controller;
+    return width;
+  }
+};
+
+}  // namespace @@NS@@
+"""
+
+
 def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
-    """Replay the Win11 0.3.6 recording against production code extracted from
-    `apply-patches.mjs`: the `RequestCollapse()` hook, the leading-edge reveal,
-    the `Layout()` shell block (with the production helper methods) and the
-    parent layout's flyout width block with its helpers. Upstream code those
-    call into is transcribed from Chromium M159/M160 (identical in both):
-    `UpdateExpandOnHoverState()`, the region-width sum + monotonic clamp, and
-    the animation controller's values (`gfx::Tween` Bezier constants, start-at-
-    old-value scaling, auto-return-to-default), stepped at real frame times.
+    """Lays out the same frames twice - with the parent-layout text of this
+    tree's `apply-patches.mjs` and with main's - and compares them.
+
+    Main's text is `vts_hover_probe_test.main_tabbed_layout.txt`: the
+    `browser_view_tabbed_layout_impl.cc` patch call of `apply-patches.mjs` at
+    main 836ca69 (blob 20ba072e, lines 4848-5080), byte for byte (SHA-256
+    checked here). Both sides run inside one transcription of the upstream code
+    around them (Chromium M159 == M160): `CalculateHorizontalLayout()`,
+    `DoPreLayoutComputations()`, the region-width sum and its monotonic clamp,
+    `UpdateExpandOnHoverState()`, the strip's size queries, the animation
+    controller's values (`gfx::Tween` Bezier constants, start-at-old-value
+    scaling, return-to-default) stepped at real frame times, the organizer
+    panel hidden 250 ms after a collapse starts, and a side panel that stays
+    visible until its close motion ends. Where this tree patches upstream text
+    main leaves alone, main's side gets the patch's `from` text, which is
+    upstream's.
       1) Clicking the Zan toggle to collapse arms upstream's collapse-button
          latch. The pointer resting there must not bounce the sidebar back open
          when the collapse ends; moving to the leading edge must reveal the
          flyout, and the flyout must then survive the pointer crossing the
          hidden button's bounds.
-      2) Docking an open flyout (pin): on every frame of the parent layout's
-         real width sequence (it holds the flyout width, then moves to the
-         docked width) the shell fills the region from x = 0, for docked widths
-         wider and narrower than the flyout, and from a flyout that is still
-         revealing or already sliding away. Collapsing, expanding from 0 DIP
-         and a collapse reversed mid-way still slide."""
+      2) The recorded case: docking a fully open flyout (pin) in a window that
+         gives the docked part its whole saved width.
+      3) That dock, toggled again at any frame, three and four times: a
+         straight line in the motion's progress from the width on screen to the
+         saved width (or to 0), less than 1 DIP off it and never a step back,
+         with the shell filling the region while it expands. Whether a dock is
+         that case is decided by the test from the scene (flyout fully open, no
+         organizer panel showing, main's allocation would give the docked part
+         its whole saved width on the last frame of an expand), not read back
+         from the code under test.
+      4) Every frame of everything else is equal to main's, width and shell:
+         tight windows, a flyout still revealing or already hiding, plain
+         collapse / expand / reversal, member browsers, an embedded organizer
+         panel, and a side panel, organizer panel, window size, fullscreen,
+         scale factor, caption area or saved width changing under the motion.
+         Under such a change a dock of case 3 is no longer a line; it still
+         covers the docked part, moves only as far as the docked part and the
+         band do, ends on the docked part alone, and its step onto the settled
+         layout is never larger than main's.
+      5) The reviewed counterexamples by value."""
     apply_src = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+    main_bytes = MAIN_TABBED_LAYOUT.read_bytes()
+    assert hashlib.sha256(main_bytes).hexdigest() == MAIN_TABBED_LAYOUT_SHA256
+    main_src = main_bytes.decode("utf-8")
 
     label = '"vts:v5_request_collapse_reset_hover_timers"'
     rc_start = apply_src.rindex(
@@ -1796,12 +2044,35 @@ def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
     layout_start = apply_src.index(layout_anchor) + len(layout_anchor)
     layout_block = apply_src[layout_start:apply_src.index("\n\n  resize_area_->SetBoundsRect(", layout_start)]
 
-    s1 = apply_src.index("struct ZanFlyoutCurveState")
-    curve_state = apply_src[s1:apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)]
-    s2 = apply_src.index("double InvertZanShortExpandTween")
-    curve_helpers = apply_src[s2:apply_src.index("}`,\n      \"tabbed_layout:zen_flyout_curve_helpers\"", s2) + 1]
-    width_end = apply_src.index("`,\n      \"tabbed_layout:zen_hover_width_factor\"")
-    width_block = apply_src[apply_src.rindex("`      ZanFlyoutCurveState* zan_curve_state = nullptr;", 0, width_end) + 1:width_end]
+    def patch_args(label: str) -> tuple[str, str]:
+        """The (`from`, `to`) texts of this tree's replaceOnce() call labelled `label`."""
+        end = apply_src.index('`,\n      "' + label + '"')
+        to_start = apply_src.rindex("`", 0, end) + 1
+        from_end = apply_src.rindex("`,\n", 0, to_start)
+        return apply_src[apply_src.rindex("`", 0, from_end) + 1:from_end], apply_src[to_start:end]
+
+    def parent_layout(ns: str, src: str, side: int) -> str:
+        """`PARENT_LAYOUT` with the curve state, helpers and width block of `src`
+        and side `side` (0 upstream's text, 1 this tree's) of the other patches."""
+        s1 = src.index("struct ZanFlyoutCurveState")
+        s2 = src.index("double InvertZanShortExpandTween")
+        width_end = src.index("`,\n      \"tabbed_layout:zen_hover_width_factor\"")
+        fields = {
+            "NS": ns,
+            "CURVE_STATE": src[s1:src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)],
+            "CURVE_HELPERS": src[s2:src.index("}`,\n      \"tabbed_layout:zen_flyout_curve_helpers\"", s2) + 1],
+            "WIDTH_BLOCK": src[src.rindex("`      ZanFlyoutCurveState* zan_curve_state = nullptr;", 0, width_end) + 1:width_end],
+            "TRANSIENT_FIELDS": patch_args("tabbed_layout:zan_query_flag")[side],
+            "READ_PREFERRED": patch_args("tabbed_layout:zan_query_preferred")[side],
+            "PRE_LAYOUT": patch_args("tabbed_layout:zan_dock_band")[side],
+            "CLAMP_TARGET": patch_args("tabbed_layout:zan_clamp_target")[side],
+        }
+        out = PARENT_LAYOUT
+        for name, text in fields.items():
+            assert out.count("@@" + name + "@@") >= 1
+            out = out.replace("@@" + name + "@@", text)
+        assert "@@" not in out
+        return out
 
     prelude = HARNESS[:HARNESS.index("int main() {")].replace("METHODS", extract_helper_methods()).replace(
         "ZanVtsHelper::", "Harness::")
@@ -1810,9 +2081,12 @@ def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 struct ProbeLogSink {
@@ -1823,7 +2097,14 @@ struct ProbeLogSink {
 
 namespace base {
 inline int ClampRound(double v) { return static_cast<int>(std::lround(v)); }
+inline int ClampCeil(double v) { return static_cast<int>(std::ceil(v)); }
 }  // namespace base
+
+// chrome/browser/ui/tabs/organizer/organizer_panel_utils.h.
+namespace organizer_panel {
+inline constexpr int kOrganizerPanelMinWidth = 240;
+inline constexpr int kOrganizerPanelMinOverlap = 20;
+}  // namespace organizer_panel
 
 namespace gfx {
 struct Size {
@@ -1850,10 +2131,13 @@ inline double SolveCubicBezier(double p1x, double p1y, double p2x, double p2y, d
 
 // ui/gfx/animation/tween.cc + ui/gfx/geometry/three_point_cubic_bezier.cc.
 struct Tween {
-  enum Type { ACCEL_80_DECEL_20, EASE_IN_OUT_EMPHASIZED };
+  enum Type { ACCEL_80_DECEL_20, EASE_IN_OUT_EMPHASIZED, FAST_OUT_SLOW_IN };
   static double CalculateValue(Type type, double x) {
     if (type == ACCEL_80_DECEL_20) {
       return SolveCubicBezier(0.8, 0.0, 0.8, 1.0, x);
+    }
+    if (type == FAST_OUT_SLOW_IN) {
+      return SolveCubicBezier(0.4, 0.0, 0.2, 1.0, x);
     }
     constexpr double mx = 0.166666, my = 0.4;
     if (x < mx) {
@@ -1884,6 +2168,7 @@ constexpr PlatformMotion kContinuous{400, 350, gfx::Tween::EASE_IN_OUT_EMPHASIZE
 
 namespace tabs {
 inline constexpr int kVerticalTabStripDefaultUncollapsedWidth = 240;
+inline constexpr int kVerticalTabStripUncollapsedMinWidth = 126;
 }  // namespace tabs
 
 struct TabStripAnimations {
@@ -1964,13 +2249,6 @@ struct ZanShellView {
   void SetBoundsRect(gfx::Rect r) { rect = r; }
 };
 }  // namespace zan
-
-""" + curve_state + r"""
-constexpr int kZanFlyoutCurveStateKey = 7;
-
-namespace {
-""" + curve_helpers + r"""
-}  // namespace
 
 struct HiddenView {
   void SetVisible(bool) {}
@@ -2057,6 +2335,9 @@ class VerticalTabStripRegionView {
     BrowserAnimationController::Get().Start(
         expand ? TabStripAnimations::kExpandOnHover
                : TabStripAnimations::kCollapseOnHover);
+    if (!expand && on_collapse_motion_started) {
+      on_collapse_motion_started();
+    }
   }
   // Tail of RequestCollapse(): start the docked motion. kExpand reports
   // "expanded" to the state controller when it starts.
@@ -2066,6 +2347,8 @@ class VerticalTabStripRegionView {
     if (!collapse) {
       state.collapsed = false;
       OnCollapseStateChanged();
+    } else if (on_collapse_motion_started) {
+      on_collapse_motion_started();
     }
   }
   // OnAnimationProgressed(kEnded): kCollapse reports "collapsed".
@@ -2078,14 +2361,24 @@ class VerticalTabStripRegionView {
       OnCollapseStateChanged();
     }
   }
-  // CalculatePreferredSize() as patched for the Zan shell (0 DIP collapsed),
-  // then CalculateHorizontalLayout()'s cap by the window's remaining width.
-  int DockedWidth() const {
+  // CalculatePreferredSize() / GetMinimumSize() as patched for the Zan shell
+  // (0 DIP collapsed; a member browser's strip has no size).
+  gfx::Size GetPreferredSize() const {
+    if (member) {
+      return gfx::Size{0, 0};
+    }
     const auto& controller = BrowserAnimationController::Get();
     const double w = docked_w * controller.width;
-    const int preferred = static_cast<int>(
-        controller.motion == TabStripAnimations::kExpand ? std::floor(w) : std::ceil(w));
-    return std::min(preferred, window_cap);
+    return gfx::Size{static_cast<int>(controller.motion == TabStripAnimations::kExpand
+                                          ? std::floor(w)
+                                          : std::ceil(w)),
+                     0};
+  }
+  gfx::Size GetMinimumSize() const {
+    return gfx::Size{(member || state.collapsed || IsAnimatingSize())
+                         ? 0
+                         : tabs::kVerticalTabStripUncollapsedMinWidth,
+                     0};
   }
 
   // --- Model plumbing ------------------------------------------------------
@@ -2097,17 +2390,11 @@ class VerticalTabStripRegionView {
   Widget* GetWidget() { return &widget; }
   FocusManager* GetFocusManager() { return &focus_manager; }
   bool Contains(const void* view) const { return view != nullptr; }
-  zan::ZanShellView* GetViewByID(int id) {
-    return id == zan::kZanShellViewId ? &shell : nullptr;
+  zan::ZanShellView* GetViewByID(int id) const {
+    return (!member && id == zan::kZanShellViewId) ? &shell : nullptr;
   }
   gfx::Rect bounds() const { return gfx::Rect{0, 0, region_w, 800}; }
-  gfx::Size GetMinimumSize() const { return gfx::Size{0, 0}; }
   int uncollapsed_width() const { return docked_w; }
-  ZanFlyoutCurveState* GetProperty(int) { return curve.get(); }
-  ZanFlyoutCurveState* SetProperty(int, std::unique_ptr<ZanFlyoutCurveState> v) {
-    curve = std::move(v);
-    return curve.get();
-  }
 
   struct { bool collapsed = false; } target_collapse_state_;
   bool suppress_expand_on_hover_ = false;
@@ -2124,8 +2411,9 @@ class VerticalTabStripRegionView {
   Browser browser;
   Widget widget;
   FocusManager focus_manager;
-  zan::ZanShellView shell;
-  std::unique_ptr<ZanFlyoutCurveState> curve;
+  mutable zan::ZanShellView shell;
+  std::function<void()> on_collapse_motion_started;
+  bool member = false;
 
   bool pointer_on_hidden_collapse_button = false;
   bool pointer_in_region = false;
@@ -2134,8 +2422,8 @@ class VerticalTabStripRegionView {
   int hides = 0;
   int region_w = 0;
   int docked_w = 240;
-  int window_cap = 1 << 20;
 };
+
 
 """ + request_collapse_head + r"""
   StartDockedMotion(collapse);
@@ -2145,103 +2433,248 @@ void VerticalTabStripRegionView::Layout() {
 """ + layout_block + r"""
 }
 
-// BrowserViewTabbedLayoutImpl::CalculateProposedLayout(), vertical tab strip
-// width: production flyout width block, then upstream's sum and monotonic
-// clamp (browser_view_tabbed_layout_impl.cc, M159 == M160).
-struct ParentLayout {
-  struct Views {
-    VerticalTabStripRegionView* vertical_tab_strip_region_view = nullptr;
-  } v;
-  const Views& views() const { return v; }
-  mutable int last_vertical_tab_strip_width_ = 0;
+// --- Shared by both parent layouts -------------------------------------------
+enum class VerticalTabStripCollapsedState { kCollapsed, kCollapsing, kExpanding, kExpanded };
+enum class OrganizerPanelLocation { kNone, kVerticalTabStrip };
+enum class TabStripType { kVertical };
+struct SidePanelContentAnimation {};
 
-  int Width() const {
-    const auto& controller = BrowserAnimationController::Get();
-    const struct {
-      int current_motion;
-      double expand_on_hover_width;
-      double tab_strip_width;
-    } vertical_tab_strip_animation{controller.motion, controller.hover_width, controller.width};
-    const struct {
-      int vertical_tab_strip_width;
-    } horizontal_layout{v.vertical_tab_strip_region_view->DockedWidth()};
-""" + width_block + r"""
-
-    int vertical_tab_strip_width =
-        horizontal_layout.vertical_tab_strip_width +
-        vertical_tab_strip_hover_width;
-
-    // The overall width during an expand must change monotonically.
-    if (vertical_tab_strip_animation.current_motion ==
-        TabStripAnimations::kExpand) {
-      const int target_width =
-          views().vertical_tab_strip_region_view->uncollapsed_width();
-      if (last_vertical_tab_strip_width_ > target_width) {
-        vertical_tab_strip_width =
-            std::clamp(vertical_tab_strip_width, target_width,
-                       last_vertical_tab_strip_width_);
-      } else {
-        vertical_tab_strip_width =
-            std::clamp(vertical_tab_strip_width,
-                       last_vertical_tab_strip_width_, target_width);
-      }
-    } else {
-      last_vertical_tab_strip_width_ = vertical_tab_strip_width;
+struct BrowserLayoutParams {
+  struct Extent {
+    float w = 0;
+    float width() const { return w; }
+  };
+  struct Area {
+    int w = 2000;
+    int width() const { return w; }
+  } visual_client_area;
+  struct Exclusion {
+    Extent content;
+    float horizontal_padding = 0;
+    Extent ContentWithPadding() const {
+      return Extent{content.w + std::max(0.f, horizontal_padding)};
     }
-    return vertical_tab_strip_width;
-  }
+  } leading_exclusion, trailing_exclusion;
 };
 
+// Increases the leading or trailing exclusion padding to `minimum`.
+void IncreasePaddingToMinimum(BrowserLayoutParams& params, int minimum) {
+  if (params.trailing_exclusion.content.width() > 0.0) {
+    params.trailing_exclusion.horizontal_padding =
+        std::max(params.trailing_exclusion.horizontal_padding,
+                 static_cast<float>(minimum));
+  } else if (params.leading_exclusion.content.width() > 0.0) {
+    params.leading_exclusion.horizontal_padding =
+        std::max(params.leading_exclusion.horizontal_padding,
+                 static_cast<float>(minimum));
+  }
+}
+
+template <class T>
+struct RawPtr {
+  T* p = nullptr;
+  T* get() const { return p; }
+  T* operator->() const { return p; }
+};
+
+// Everything outside the strip that the allocation reads. One instance feeds
+// both layouts.
+struct World {
+  BrowserLayoutParams window;
+  int toolbar_minimum_width = 24;
+  int contents_container_minimum_width = 200;
+  // Contents-height side panel: SidePanel::GetMinimumSize() is constant, and
+  // the panel is visible from the start of its open motion to the end of its
+  // close motion (side_panel.cc OnAnimationProgressed(kEnded)).
+  bool side_panel_visible = false;
+  int side_panel_minimum_width = 360;
+  int side_panel_inset = 8;
+  // OrganizerPanelAnimations::kVisibleWidth of a panel embedded in the strip.
+  double organizer_reveal = 0.0;
+};
+
+""" + parent_layout("change", apply_src, 1) + "\n" + parent_layout("main_text", main_src, 0) + r"""
 namespace {
 
 const auto kLeadingEdgeReveal = """ + edge_reveal + r""";
 
+struct Shell {
+  bool visible = false;
+  bool flyout = false;
+  gfx::Rect rect{0, 0, 0, 0};
+  bool operator==(const Shell& o) const {
+    return visible == o.visible && flyout == o.flyout && rect.x() == o.rect.x() &&
+           rect.y() == o.rect.y() && rect.width() == o.rect.width() &&
+           rect.height() == o.rect.height();
+  }
+};
+
+// One BrowserView layout pass, laid out by this change (`w`, `shell`) and by
+// main's text (`w_main`, `shell_main`) from the same inputs.
+struct Frame {
+  double now = 0.0;
+  double s = 0.0;  // scaled progress of the current motion
+  int motion = 0;
+  double p = 0.0;  // kTabStripWidth
+  double h = 0.0;  // kTabStripHoverWidth
+  int w = 0;
+  int w_main = 0;
+  int docked = 0;
+  int docked_main = 0;
+  Shell shell;
+  Shell shell_main;
+  bool docked_motion() const {
+    return motion == TabStripAnimations::kExpand || motion == TabStripAnimations::kCollapse;
+  }
+};
+
 struct Scene {
-  explicit Scene(int docked_w, PlatformMotion platform = kFlyover) {
+  // Starts docked and settled, in a window that can give the strip
+  // `allocatable` DIP beside the page's 200 DIP minimum (trailing caption
+  // buttons, 140 DIP).
+  explicit Scene(int saved_w, PlatformMotion platform = kFlyover, int allocatable = 1500) {
     BrowserAnimationController::Get() = BrowserAnimationController{};
     BrowserAnimationController::Get().platform = platform;
-    r.docked_w = docked_w;
-    parent.v.vertical_tab_strip_region_view = &r;
+    BrowserAnimationController::Get().width = 1.0;
+    r.docked_w = saved_w;
+    change.strip.r = main.strip.r = &r;
+    change.v.vertical_tab_strip_region_view.p = &change.strip;
+    main.v.vertical_tab_strip_region_view.p = &main.strip;
+    change.world = main.world = &world;
+    world.window.trailing_exclusion.content.w = 140;
+    SetAllocatable(allocatable);
     ZanVtsHelpers()[&r] = std::make_unique<Harness>();
+    // organizer_panel_controller.cc OnVerticalTabStripAnimation(): kCollapse
+    // and kCollapseOnHover hide the panel when they start (kHideInVerticalTabs,
+    // 250 ms).
+    r.on_collapse_motion_started = [this] {
+      if (world.organizer_reveal > 0.0 && organizer_hide_t0 < 0.0) {
+        organizer_hide_t0 = now;
+      }
+    };
   }
   ~Scene() { ZanVtsHelpers().erase(&r); }
 
-  // One BrowserView layout pass: parent width, then the region's own layout.
+  void SetAllocatable(int allocatable) {
+    world.window.visual_client_area.w =
+        allocatable + world.contents_container_minimum_width +
+        (world.side_panel_visible ? world.side_panel_minimum_width + world.side_panel_inset : 0);
+  }
+  // The toolbar's minimum width, not the page's, limits the strip.
+  void BindByToolbar(int allocatable) {
+    world.window.visual_client_area.w = allocatable + 1000;
+    world.contents_container_minimum_width = 0;
+    world.toolbar_minimum_width =
+        1000 - (world.window.trailing_exclusion.content.w > 0 ? 140 + 34 : 0);
+  }
+  void ShowOrganizer() {
+    world.organizer_reveal = 1.0;
+    organizer_hide_t0 = -1.0;
+  }
+  void At(double at_ms, std::function<void(Scene&)> change_world) {
+    schedule.emplace_back(at_ms, std::move(change_world));
+  }
+  void ApplyWorld() {
+    if (organizer_hide_t0 >= 0.0) {
+      const double u = (now - organizer_hide_t0) / 250.0;
+      world.organizer_reveal =
+          u >= 1.0 ? 0.0 : 1.0 - gfx::Tween::CalculateValue(gfx::Tween::FAST_OUT_SLOW_IN, u);
+    }
+    for (auto& [at_ms, change_world] : schedule) {
+      if (change_world && now >= at_ms) {
+        change_world(*this);
+        change_world = nullptr;
+      }
+    }
+  }
+
+  // One BrowserView layout pass in both layouts: parent width, then the
+  // region's own layout (main's first, so the region is left as this change
+  // lays it out).
   int LayoutFrame() {
-    r.region_w = parent.Width();
+    ApplyWorld();
+    const auto& controller = BrowserAnimationController::Get();
+    Frame f;
+    f.now = now;
+    f.s = scaled;
+    f.motion = controller.motion;
+    f.p = controller.width;
+    f.h = controller.hover_width;
+    f.w_main = main.Width();
+    f.docked_main = main.docked();
+    r.region_w = f.w_main;
     r.Layout();
-    return r.region_w;
+    f.shell_main = Shell{r.shell.visible, r.shell.flyout_active, r.shell.rect};
+    f.w = change.Width();
+    f.docked = change.docked();
+    r.region_w = f.w;
+    r.Layout();
+    f.shell = Shell{r.shell.visible, r.shell.flyout_active, r.shell.rect};
+    // The settled-and-expanded query never leaks into the frame's allocation.
+    assert(f.docked == f.docked_main);
+    last = f;
+    if (on_frame) {
+      on_frame(f);
+    }
+    return f.w;
   }
   // Toggle Sidebar as the user reaches it (Zan toggle, shortcut, palette).
-  void ToggleSidebar(bool collapse) { r.RequestCollapse(collapse); }
-  // Runs the current motion at `hz`: the frame at t = 0, every vsync after
-  // it and (unless stopped early) the ended frame. Returns (scaled progress,
+  void ToggleSidebar(bool collapse) {
+    ApplyWorld();
+    const auto& controller = BrowserAnimationController::Get();
+    if (controller.motion != TabStripAnimations::kExpand &&
+        controller.motion != TabStripAnimations::kCollapse) {
+      // A docked motion begins. What this change is expected to do with it,
+      // from the scene alone: the whole band only for a fully open flyout
+      // docked with no organizer panel showing in a window where main's
+      // allocation would give the docked part its whole saved width.
+      expect_whole_band = !collapse && controller.hover_width == 1.0 &&
+                          controller.width == 0.0 && world.organizer_reveal == 0.0 &&
+                          main.LastExpandFrameWidth() == r.docked_w;
+    }
+    r.RequestCollapse(collapse);
+  }
+  // Runs the current motion at `hz`: the frame at `first_ms`, every vsync
+  // after it and (unless stopped early) the 100% frame delivered while the
+  // motion is still set, then the settled frame. Returns (scaled progress,
   // region width) per frame; `each_frame` runs right after each layout.
   std::vector<std::pair<double, int>> Play(
       double hz,
       double stop_at_ms = -1.0,
-      const std::function<void()>& each_frame = [] {}) {
+      const std::function<void()>& each_frame = [] {},
+      double first_ms = 0.0) {
     auto& controller = BrowserAnimationController::Get();
     std::vector<std::pair<double, int>> frames;
     const double duration = controller.duration_ms();
+    const double t0 = now;
     for (int k = 0;; ++k) {
-      const double t = k * 1000.0 / hz;
+      const double t = first_ms + k * 1000.0 / hz;
       if (t >= duration || (stop_at_ms >= 0.0 && t > stop_at_ms)) {
         break;
       }
-      const double s = controller.Advance(t);
-      frames.emplace_back(s, LayoutFrame());
+      now = t0 + t;
+      scaled = controller.Advance(t);
+      frames.emplace_back(scaled, LayoutFrame());
       each_frame();
     }
     if (stop_at_ms < 0.0) {
+      now = t0 + duration;
+      scaled = controller.Advance(duration);
+      frames.emplace_back(1.0, LayoutFrame());
+      each_frame();
       r.EndMotion();
       frames.emplace_back(1.0, LayoutFrame());
       each_frame();
     }
     return frames;
   }
-  void OpenFlyout() {
+  void StartCollapsed() {
     r.state.collapsed = true;
+    BrowserAnimationController::Get().width = 0.0;
+    LayoutFrame();
+  }
+  void OpenFlyout() {
+    StartCollapsed();
     kLeadingEdgeReveal(&r);
     assert(r.is_expanded_on_hover_);
     Play(60.0);
@@ -2254,8 +2687,309 @@ struct Scene {
   }
 
   VerticalTabStripRegionView r;
-  ParentLayout parent;
+  World world;
+  change::ParentLayout change;
+  main_text::ParentLayout main;
+  double now = 0.0;
+  double scaled = 0.0;
+  double organizer_hide_t0 = -1.0;
+  std::vector<std::pair<double, std::function<void(Scene&)>>> schedule;
+  bool expect_whole_band = false;
+  Frame last;
+  std::function<void(const Frame&)> on_frame;
 };
+
+// --- Scenarios ----------------------------------------------------------------
+enum class Start { kPinOpen, kPinRevealing, kPinHiding, kCollapse, kExpandHidden };
+enum class Window { kPlain, kToolbarBound, kLeadingCaption };
+enum class Disturb {
+  kNone,
+  kSidePanelOpens,
+  kSidePanelCloses,   // visible from the start, gone at `at_ms`
+  kOrganizerOpens,
+  kWindowNarrows,     // to 180 DIP allocatable
+  kWindowWidens,      // to ample
+  kDragNarrower,      // 12 DIP narrower on every frame from `at_ms`
+  kDragWider,
+  kFullscreen,        // caption areas go away, client area grows
+  kDpiChange,         // every DIP length of the window x 0.8
+  kLeadingCaption,    // caption buttons move to the leading side (120 DIP)
+  kSavedWidth,        // the saved width changes to 300 DIP
+};
+
+struct Scenario {
+  PlatformMotion platform = kFlyover;
+  double hz = 60.0;
+  int saved_w = 400;
+  int allocatable = 1500;
+  Window window = Window::kPlain;
+  bool organizer = false;  // embedded panel showing at the start
+  bool member = false;
+  Start start = Start::kPinOpen;
+  std::vector<int> plan;   // frame at which each following toggle lands
+  Disturb disturb = Disturb::kNone;
+  double at_ms = 0.0;      // after the first toggle
+  double first_ms = 0.0;   // first layout pass after each toggle
+};
+
+struct Outcome {
+  bool whole_band = false;     // expected (and verified) for the docked motion
+  int frames = 0;
+  int frames_equal_to_main = 0;
+  int frames_differing = 0;
+  int max_step = 0;            // largest move between neighbouring frames
+  int max_step_main = 0;
+  int end_step = 0;            // last animated frame -> settled frame
+  int end_step_main = 0;
+  std::vector<int> widths;
+  std::vector<int> widths_main;
+};
+
+// A failed expectation inside Run() names the scenario and the frame.
+const Scenario* g_scenario = nullptr;
+const Frame* g_frame = nullptr;
+[[noreturn]] void Fail(const char* what, int line) {
+  std::fprintf(stderr, "toggle_sidebar_probe.cc:%d: %s\n", line, what);
+  if (const Scenario* sc = g_scenario) {
+    std::fprintf(stderr,
+                 "  scenario: motion %d ms, %.0f Hz, saved %d, allocatable %d, window %d, "
+                 "organizer %d, member %d, start %d, disturbance %d at %.1f ms, first frame %.1f ms, plan",
+                 sc->platform.long_show_ms, sc->hz, sc->saved_w, sc->allocatable,
+                 static_cast<int>(sc->window), sc->organizer, sc->member,
+                 static_cast<int>(sc->start), static_cast<int>(sc->disturb), sc->at_ms, sc->first_ms);
+    for (const int k : sc->plan) {
+      std::fprintf(stderr, " %d", k);
+    }
+    std::fprintf(stderr, "\n");
+  }
+  if (const Frame* f = g_frame) {
+    std::fprintf(stderr,
+                 "  frame: t %.1f ms, motion %d, s %.4f, width seq %.4f, hover seq %.4f, "
+                 "region %d (main %d), docked %d, shell x %d w %d (main x %d w %d)\n",
+                 f->now, f->motion, f->s, f->p, f->h, f->w, f->w_main, f->docked,
+                 f->shell.rect.x(), f->shell.rect.width(), f->shell_main.rect.x(),
+                 f->shell_main.rect.width());
+  }
+  std::abort();
+}
+#define EXPECT(cond) ((cond) ? void() : Fail(#cond, __LINE__))
+
+void ApplyDisturbance(Scene& scene, const Scenario& sc, double t0) {
+  const double at = t0 + sc.at_ms;
+  switch (sc.disturb) {
+    case Disturb::kNone:
+    case Disturb::kSidePanelCloses:
+      break;
+    case Disturb::kSidePanelOpens:
+      scene.At(at, [](Scene& s) { s.world.side_panel_visible = true; });
+      break;
+    case Disturb::kOrganizerOpens:
+      scene.At(at, [](Scene& s) { s.ShowOrganizer(); });
+      break;
+    case Disturb::kWindowNarrows:
+      scene.At(at, [](Scene& s) { s.SetAllocatable(180); });
+      break;
+    case Disturb::kWindowWidens:
+      scene.At(at, [](Scene& s) { s.SetAllocatable(1500); });
+      break;
+    case Disturb::kDragNarrower:
+    case Disturb::kDragWider:
+      for (int k = 0; k * 1000.0 / sc.hz < 1200.0; ++k) {
+        const int step = sc.disturb == Disturb::kDragNarrower ? -12 : 12;
+        scene.At(at + k * 1000.0 / sc.hz, [step](Scene& s) {
+          s.world.window.visual_client_area.w =
+              std::max(300, s.world.window.visual_client_area.w + step);
+        });
+      }
+      break;
+    case Disturb::kFullscreen:
+      scene.At(at, [](Scene& s) {
+        s.world.window.trailing_exclusion.content.w = 0;
+        s.world.window.leading_exclusion.content.w = 0;
+        s.world.window.visual_client_area.w += 160;
+      });
+      break;
+    case Disturb::kDpiChange:
+      scene.At(at, [](Scene& s) {
+        s.world.window.visual_client_area.w = s.world.window.visual_client_area.w * 4 / 5;
+        s.world.window.trailing_exclusion.content.w *= 0.8f;
+        s.world.window.leading_exclusion.content.w *= 0.8f;
+      });
+      break;
+    case Disturb::kLeadingCaption:
+      scene.At(at, [](Scene& s) {
+        s.world.window.trailing_exclusion.content.w = 0;
+        s.world.window.leading_exclusion.content.w = 120;
+      });
+      break;
+    case Disturb::kSavedWidth:
+      scene.At(at, [](Scene& s) { s.r.docked_w = 300; });
+      break;
+  }
+}
+
+// Plays `sc` and checks every frame against main's text.
+Outcome Run(const Scenario& sc) {
+  g_scenario = &sc;
+  g_frame = nullptr;
+  Scene scene(sc.saved_w, sc.platform, sc.allocatable);
+  auto& r = scene.r;
+  auto& controller = BrowserAnimationController::Get();
+  r.member = sc.member;
+  switch (sc.window) {
+    case Window::kPlain:
+      break;
+    case Window::kToolbarBound:
+      scene.BindByToolbar(sc.allocatable);
+      break;
+    case Window::kLeadingCaption:
+      scene.world.window.trailing_exclusion.content.w = 0;
+      scene.world.window.leading_exclusion.content.w = 120;
+      break;
+  }
+  if (sc.disturb == Disturb::kSidePanelCloses) {
+    // The window keeps its size: the panel's 368 DIP come out of what the
+    // strip can get until the panel goes.
+    scene.world.side_panel_visible = true;
+  }
+
+  Outcome out;
+  bool in_segment = false;
+  bool whole_band = false;
+  bool segment_seen = false;
+  bool has_prev = false;
+  Frame prev;
+  double leg_from = 0.0;
+  int leg_motion = 0;
+  const bool disturbed = sc.disturb != Disturb::kNone;
+  scene.on_frame = [&](const Frame& f) {
+    g_frame = &f;
+    ++out.frames;
+    if (f.docked_motion() && !in_segment) {
+      in_segment = true;
+      segment_seen = true;
+      whole_band = scene.expect_whole_band;
+      out.whole_band = whole_band;
+      leg_motion = 0;
+    } else if (!f.docked_motion() && in_segment) {
+      in_segment = false;
+      // The strip has settled: both layouts are upstream's again. The last
+      // animated frame of the whole-band motion was the docked part alone
+      // (main's own allocation), with nothing held on top of it.
+      EXPECT(f.w == f.w_main && f.shell == f.shell_main);
+      EXPECT(!whole_band || prev.w == prev.docked);
+      out.end_step = std::abs(f.w - prev.w);
+      out.end_step_main = std::abs(f.w_main - prev.w_main);
+      whole_band = false;
+    }
+    if (!(in_segment && whole_band)) {
+      // Outside the one motion this change is for: main's text, frame by
+      // frame, to the DIP.
+      EXPECT(f.w == f.w_main);
+      EXPECT(f.shell == f.shell_main);
+      ++out.frames_equal_to_main;
+    } else {
+      out.frames_differing += f.w != f.w_main;
+      EXPECT(f.w >= f.docked);  // covers the page's edge
+      if (f.motion != leg_motion || f.s < prev.s) {
+        // A toggle: the new motion starts from the width on screen (its
+        // first layout pass may come after its first instant).
+        leg_motion = f.motion;
+        const double to = f.motion == TabStripAnimations::kExpand ? r.docked_w : 0.0;
+        leg_from = (r.docked_w * f.p + 240.0 * f.h - to * f.s) / (1.0 - f.s);
+        EXPECT(f.s > 0.0 || !has_prev || std::abs(f.w - prev.w) <= 1);
+        EXPECT(disturbed || !has_prev || std::fabs(leg_from - prev.w) < 1.0);
+      }
+      if (!disturbed) {
+        // A straight line in the motion's progress from the width on screen
+        // to the saved width (kExpand) or to 0 (kCollapse), rounded once
+        // (never below the docked part, which upstream rounds up while
+        // collapsing): less than 1 DIP off the line, and never a step back.
+        const double to = f.motion == TabStripAnimations::kExpand ? r.docked_w : 0.0;
+        const double line = leg_from + (to - leg_from) * f.s;
+        EXPECT(std::fabs(f.w - line) < 1.0);
+        EXPECT(f.s == 0.0 || (to >= leg_from ? f.w >= prev.w : f.w <= prev.w));
+        if (f.motion == TabStripAnimations::kExpand) {
+          scene.ExpectFilled();
+        }
+      } else if (has_prev && prev.docked_motion()) {
+        // Whatever else changes, the region moves by what the docked part
+        // (main's own allocation, identical in both) and the band move.
+        EXPECT(std::abs(f.w - prev.w) <=
+               std::abs(f.docked - prev.docked) +
+                   static_cast<int>(std::ceil(240.0 * std::fabs(f.h - prev.h))) + 2);
+      }
+    }
+    if (has_prev && segment_seen) {
+      out.max_step = std::max(out.max_step, std::abs(f.w - prev.w));
+      out.max_step_main = std::max(out.max_step_main, std::abs(f.w_main - prev.w_main));
+    }
+    if (segment_seen) {
+      out.widths.push_back(f.w);
+      out.widths_main.push_back(f.w_main);
+    }
+    prev = f;
+    has_prev = true;
+  };
+
+  // Put the strip in its starting state.
+  if (sc.organizer) {
+    scene.ShowOrganizer();
+  }
+  bool collapse = false;
+  switch (sc.start) {
+    case Start::kPinOpen:
+      scene.OpenFlyout();
+      if (sc.organizer) {
+        scene.ShowOrganizer();
+      }
+      scene.LayoutFrame();
+      break;
+    case Start::kPinRevealing:
+      scene.StartCollapsed();
+      kLeadingEdgeReveal(&r);
+      scene.Play(60.0, 50.0);
+      break;
+    case Start::kPinHiding:
+      scene.OpenFlyout();
+      if (sc.organizer) {
+        scene.ShowOrganizer();
+      }
+      scene.LayoutFrame();
+      r.AnimateExpandOnHover(/*expand=*/false);
+      scene.Play(60.0, 17.0);
+      break;
+    case Start::kCollapse:
+      scene.LayoutFrame();
+      collapse = true;
+      break;
+    case Start::kExpandHidden:
+      scene.StartCollapsed();
+      break;
+  }
+
+  ApplyDisturbance(scene, sc, scene.now);
+  scene.ToggleSidebar(collapse);
+  for (size_t leg = 0;; ++leg) {
+    if (leg == sc.plan.size()) {
+      scene.Play(sc.hz, -1.0, [] {}, sc.first_ms);
+      break;
+    }
+    const double stop_ms =
+        std::min(sc.plan[leg] * 1000.0 / sc.hz, controller.duration_ms() - 1.0);
+    scene.Play(sc.hz, std::max(stop_ms, sc.first_ms), [] {}, sc.first_ms);
+    collapse = !collapse;
+    scene.ToggleSidebar(collapse);
+  }
+  // Settled, and it stays there. (Not part of `out.widths`: checked with the
+  // frame observer off.)
+  const int settled_w = scene.last.w;
+  scene.on_frame = nullptr;
+  EXPECT(scene.LayoutFrame() == settled_w && scene.last.w_main == settled_w);
+  g_scenario = nullptr;
+  g_frame = nullptr;
+  return out;
+}
 
 }  // namespace
 
@@ -2279,6 +3013,7 @@ int main() {
     ZanVtsHelpers()[&r] = std::make_unique<Harness>();
     scene.LayoutFrame();
     scene.ExpectFilled();
+    assert(r.region_w == 400);
 
     // Recording 00:30.96: click the Zan toggle while docked. The hidden
     // upstream collapse button lies under it, so upstream sees it hovered and
@@ -2319,81 +3054,405 @@ int main() {
     assert(r.reveals == 1 && !r.is_expanded_on_hover_);
   }
 
-  // 2) Docking an open flyout, at 60 Hz and 240 Hz, flyover (Windows/Linux:
-  //    300 ms ACCEL_80_DECEL_20) and continuous (macOS: 400 ms emphasized).
-  for (const PlatformMotion platform : {kFlyover, kContinuous}) {
-    for (const double hz : {60.0, 240.0}) {
-      for (const int docked_w : {400, 320, 241, 240, 200, 126}) {
-        Scene scene(docked_w, platform);
-        auto& r = scene.r;
-        scene.OpenFlyout();
-        assert(r.region_w == 240 && r.shell.flyout_active);
-        assert(r.shell.rect.x() == 8 && r.shell.rect.y() == 8 &&
-               r.shell.rect.width() == 232 && r.shell.rect.height() == 784);
+  const PlatformMotion kPlatforms[] = {kFlyover, kContinuous};
+  long runs = 0, frames = 0, frames_equal = 0, band_runs = 0;
 
-        // Pin (recording 00:29.99, docked width 400 DIP).
-        scene.ToggleSidebar(/*collapse=*/false);
-        int prev_w = 240;
-        const auto frames = scene.Play(hz, -1.0, [&] {
-          scene.ExpectFilled();
-          assert(r.region_w >= r.DockedWidth());  // never uncovers the page edge
-          assert(docked_w >= 240 ? r.region_w >= prev_w : r.region_w <= prev_w);
-          prev_w = r.region_w;
-        });
-        assert(frames.size() >= 3 && frames.front().second == 240 &&
-               frames.back().second == docked_w);
-        assert(scene.LayoutFrame() == docked_w);  // settled
-        scene.ExpectFilled();
+  // 2) The recorded case (docking a fully open flyout, saved width 400, a
+  //    window with room for it; flyover motion, 60 Hz). 0.3.6 held 240 DIP for
+  //    ~206 ms and then moved 54 DIP in one frame; main still does.
+  {
+    const Outcome o = Run(Scenario{});
+    assert(o.whole_band && o.frames_differing > 0);
+    assert(o.widths.front() == 240 && o.widths.back() == 400);
+    assert(o.max_step <= 23 && o.max_step_main >= 50);
+    assert(o.end_step == 0 && o.end_step_main == 0);
+    assert(o.widths[12] >= 290 && o.widths_main[12] == 240);  // 200 ms in
+  }
 
-        // Collapsing the docked sidebar still slides it off the leading edge,
-        // with the region equal to the docked width that remains.
-        // (Upstream rounds the docked width up while collapsing and down while
-        // expanding, and its clamp holds a reversed first frame: <= 1 DIP.)
-        const auto expect_slide = [&] {
-          assert(r.region_w - r.DockedWidth() >= 0 &&
-                 r.region_w - r.DockedWidth() <= 1);
-          if (r.region_w > 5) {
-            assert(r.shell.visible && r.shell.rect.width() == docked_w - 5 &&
-                   r.shell.rect.x() + r.shell.rect.width() == r.region_w - 5);
+  // 3) Docking a fully open flyout, undisturbed, toggled again at any frame
+  //    (also three and four toggles in a row): every frame is on the straight
+  //    line Run() checks, wherever the window gives the docked part its whole
+  //    saved width; everywhere else every frame equals main's.
+  for (const PlatformMotion platform : kPlatforms) {
+    for (const double hz : {20.0, 60.0, 240.0}) {
+      const int frames_per_motion = static_cast<int>(platform.long_show_ms * hz / 1000.0);
+      const int stride = hz > 100.0 ? 12 : 1;
+      for (const int saved_w : {400, 320, 241, 240, 200, 126}) {
+        for (const int allocatable : {100, 180, 240, 300, 400, 1500}) {
+          for (const Window window : {Window::kPlain, Window::kToolbarBound, Window::kLeadingCaption}) {
+            for (const bool organizer : {false, true}) {
+              Scenario sc;
+              sc.platform = platform;
+              sc.hz = hz;
+              sc.saved_w = saved_w;
+              sc.allocatable = allocatable;
+              sc.window = window;
+              sc.organizer = organizer;
+              // Every frame in the plain window; three of them elsewhere.
+              const bool every_frame = window == Window::kPlain && !organizer;
+              std::vector<std::vector<int>> plans = {
+                  {}, {1}, {frames_per_motion / 2}, {frames_per_motion - 1}};
+              for (int k = 0; every_frame && k < frames_per_motion; k += stride) {
+                plans.push_back({k});
+                if (k % 3 == 0) {
+                  plans.push_back({k, 1});
+                  plans.push_back({k, frames_per_motion / 3, k});
+                }
+              }
+              for (const auto& plan : plans) {
+                sc.plan = plan;
+                const Outcome o = Run(sc);
+                // In scope exactly where the docked part gets its whole saved
+                // width and no organizer panel shows.
+                assert(o.whole_band == (!organizer && saved_w <= allocatable));
+                ++runs;
+                frames += o.frames;
+                frames_equal += o.frames_equal_to_main;
+                band_runs += o.whole_band;
+                if (o.whole_band && plan.empty()) {
+                  assert(o.widths.front() == 240 && o.widths.back() == saved_w);
+                  assert(o.end_step == 0);
+                }
+              }
+            }
           }
-        };
-        scene.ToggleSidebar(/*collapse=*/true);
-        scene.Play(hz, 100.0, expect_slide);
-        // Reversed mid-way (no flyout involved): continuous, region == docked.
-        const int at_reversal = r.region_w;
-        scene.ToggleSidebar(/*collapse=*/false);
-        const auto reversed = scene.Play(hz, -1.0, expect_slide);
-        assert(std::abs(reversed.front().second - at_reversal) <= 1);
-        assert(reversed.back().second == docked_w);
-
-        // Collapse fully, then expand from 0 DIP: still the slide-in.
-        scene.ToggleSidebar(/*collapse=*/true);
-        scene.Play(hz);
-        assert(r.region_w == 0 && !r.shell.visible);
-        scene.ToggleSidebar(/*collapse=*/false);
-        scene.Play(hz, 150.0, expect_slide);
+        }
       }
     }
   }
 
-  // 2b) Pin while the flyout is still revealing, and (shortcut) while it is
-  //     already sliding away: the shell fills the region on every frame.
-  for (const bool sliding_away : {false, true}) {
+  // 4) Everything that is not that motion equals main's text on every frame
+  //    (asserted inside Run()): docking a flyout that is still revealing or
+  //    already hiding, plain collapse / expand / reversal, member browsers,
+  //    an embedded organizer panel (hidden by upstream when a collapse
+  //    starts), and each input that can change under a motion.
+  const Disturb kDisturbances[] = {
+      Disturb::kNone,          Disturb::kSidePanelOpens, Disturb::kSidePanelCloses,
+      Disturb::kOrganizerOpens, Disturb::kWindowNarrows,  Disturb::kWindowWidens,
+      Disturb::kDragNarrower,  Disturb::kDragWider,      Disturb::kFullscreen,
+      Disturb::kDpiChange,     Disturb::kLeadingCaption, Disturb::kSavedWidth};
+  struct Worst {
+    int excess = 0;  // over main's largest step in the same sequence
+    int step = 0;
+    int twin = 0;    // the same dock with nothing changing under it
+    int main_step = 0;
+    int runs = 0;
+    int runs_over_main = 0;
+    int runs_over_twin = 0;
+    Scenario sc;
+  };
+  std::map<int, Worst> worst;
+  for (const PlatformMotion platform : kPlatforms) {
+    for (const double hz : {20.0, 60.0, 240.0}) {
+      const int frames_per_motion = static_cast<int>(platform.long_show_ms * hz / 1000.0);
+      // The full grid at 60 Hz on the flyover motion; the rest sample it.
+      const bool full = hz == 60.0 && platform.long_show_ms == kFlyover.long_show_ms;
+      const std::vector<double> times =
+          full ? std::vector<double>{0.0, 60.0, 150.0, 200.0, 290.0} : std::vector<double>{150.0};
+      std::vector<std::vector<int>> plans = {{}, {frames_per_motion / 2, frames_per_motion / 4}};
+      if (full) {
+        plans.push_back({frames_per_motion / 6});
+        plans.push_back({frames_per_motion * 2 / 3});
+      }
+      for (const int saved_w : {400, 200}) {
+        for (const int allocatable : {180, 548, 1500}) {
+          for (const bool organizer : {false, true}) {
+            for (const bool member : {false, true}) {
+              for (const Start start : {Start::kPinOpen, Start::kPinRevealing, Start::kPinHiding,
+                                        Start::kCollapse, Start::kExpandHidden}) {
+                if (member && (!full || start == Start::kPinRevealing || start == Start::kPinHiding)) {
+                  continue;
+                }
+                for (const auto& plan : plans) {
+                  Scenario twin;
+                  twin.platform = platform;
+                  twin.hz = hz;
+                  twin.saved_w = saved_w;
+                  twin.allocatable = allocatable;
+                  twin.organizer = organizer;
+                  twin.member = member;
+                  twin.start = start;
+                  twin.plan = plan;
+                  const Outcome undisturbed = Run(twin);
+                  for (const Disturb disturb : kDisturbances) {
+                    for (const double at_ms : times) {
+                      if (disturb == Disturb::kNone && at_ms != times.front()) {
+                        continue;
+                      }
+                      Scenario sc = twin;
+                      sc.disturb = disturb;
+                      sc.at_ms = at_ms;
+                      const Outcome o = Run(sc);
+                      ++runs;
+                      frames += o.frames;
+                      frames_equal += o.frames_equal_to_main;
+                      band_runs += o.whole_band;
+                      assert(!member || !o.whole_band);
+                      // The step onto the settled layout is never larger than
+                      // main's.
+                      assert(o.end_step <= o.end_step_main);
+                      if (o.whole_band && full) {
+                        const int excess = o.max_step - o.max_step_main;
+                        Worst& w = worst[static_cast<int>(disturb)];
+                        ++w.runs;
+                        w.runs_over_main += excess > 0;
+                        w.runs_over_twin += o.max_step > undisturbed.max_step;
+                        if (excess > w.excess) {
+                          w.excess = excess;
+                          w.step = o.max_step;
+                          w.twin = undisturbed.max_step;
+                          w.main_step = o.max_step_main;
+                          w.sc = sc;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 4b) A window dragged while the dock plays, staying wide enough for the
+  //     saved width: no frame differs from the undisturbed dock.
+  for (const Disturb drag : {Disturb::kDragNarrower, Disturb::kDragWider}) {
+    for (const double hz : {60.0, 240.0}) {
+      Scenario sc;
+      sc.hz = hz;
+      sc.allocatable = 1500;
+      const Outcome undisturbed = Run(sc);
+      sc.disturb = drag;
+      const Outcome o = Run(sc);
+      assert(o.whole_band && o.widths == undisturbed.widths);
+    }
+  }
+
+  // 4c) The first layout pass after the toggle comes late (20 Hz, 50 ms in):
+  //     the decision does not depend on seeing the motion's first instant.
+  {
+    Scenario sc;
+    sc.hz = 20.0;
+    sc.first_ms = 50.0;
+    const Outcome o = Run(sc);
+    assert(o.whole_band && o.frames_differing > 0 && o.widths.back() == 400);
+    sc.start = Start::kPinHiding;
+    assert(!Run(sc).whole_band);
+  }
+
+  // 4d) The choice ends with the motion: a whole-band dock, then the window
+  //     shrinks, the sidebar is collapsed and its flyout docked again. The
+  //     second dock is main's on every frame.
+  {
     Scene scene(400);
     auto& r = scene.r;
-    if (sliding_away) {
-      scene.OpenFlyout();
-      r.AnimateExpandOnHover(/*expand=*/false);
-    } else {
-      r.state.collapsed = true;
-      kLeadingEdgeReveal(&r);
-    }
-    const int on_screen = scene.Play(60.0, 50.0).back().second;
-    assert(on_screen > 20 && on_screen < 240);
-    assert(r.is_expanded_on_hover_ == !sliding_away);
+    bool docking = false;
+    int differing = 0;
+    scene.on_frame = [&](const Frame& f) {
+      differing += f.w != f.w_main;
+      assert(docking || (f.w == f.w_main && f.shell == f.shell_main));
+    };
+    scene.OpenFlyout();
+    docking = true;
     scene.ToggleSidebar(/*collapse=*/false);
-    const auto frames = scene.Play(60.0, -1.0, [&] { scene.ExpectFilled(); });
-    assert(frames.back().second == 400);
+    scene.Play(60.0);
+    docking = false;
+    assert(differing > 0 && r.region_w == 400);
+    scene.SetAllocatable(180);
+    scene.LayoutFrame();
+    scene.ToggleSidebar(/*collapse=*/true);
+    scene.Play(60.0);
+    kLeadingEdgeReveal(&r);
+    scene.Play(60.0);
+    assert(r.region_w == 240);
+    scene.ToggleSidebar(/*collapse=*/false);
+    assert(!scene.expect_whole_band);
+    scene.Play(60.0);
+    assert(r.region_w == 180);
+  }
+
+  // 4e) The choice is cleared by a layout pass with no docked motion. The worst
+  //     case if a build never ran one between two docked motions: a whole-band
+  //     dock ends (its 100% frame is laid out, the motion is cleared, nothing
+  //     is laid out), the sidebar is collapsed at once and expanded again
+  //     part-way. The second motion inherits the choice. No flyout shows in
+  //     it, so its region stays within 1 DIP of main's (the docked part
+  //     rounded to nearest instead of down while expanding, upstream's clamp
+  //     not applied) and the shell with it, equal while collapsing, and equal
+  //     once settled.
+  {
+    int worst = 0;
+    for (const PlatformMotion platform : kPlatforms) {
+      for (const double hz : {60.0, 240.0}) {
+        for (const int saved_w : {400, 320, 241, 240, 200, 126}) {
+          const int frames_per_motion = static_cast<int>(platform.long_hide_ms * hz / 1000.0);
+          for (int k = 0; k < frames_per_motion; k += hz > 100.0 ? 5 : 1) {
+            Scene scene(saved_w, platform);
+            auto& r = scene.r;
+            auto& controller = BrowserAnimationController::Get();
+            // Runs the current motion through its 100% frame and clears it,
+            // with no layout pass after that.
+            const auto play_without_settled_layout = [&] {
+              const double duration = controller.duration_ms();
+              const double t0 = scene.now;
+              for (int i = 0; i * 1000.0 / hz < duration; ++i) {
+                scene.now = t0 + i * 1000.0 / hz;
+                scene.scaled = controller.Advance(i * 1000.0 / hz);
+                scene.LayoutFrame();
+              }
+              scene.now = t0 + duration;
+              scene.scaled = controller.Advance(duration);
+              scene.LayoutFrame();
+              r.EndMotion();
+            };
+            bool second_motion = false;
+            scene.on_frame = [&](const Frame& f) {
+              if (!second_motion) {
+                return;
+              }
+              const int off = std::abs(f.w - f.w_main);
+              worst = std::max(worst, off);
+              assert(off <= 1);
+              assert(f.motion != TabStripAnimations::kCollapse || off == 0);
+              if (f.shell.visible && f.shell_main.visible) {
+                assert(std::abs(f.shell.rect.x() - f.shell_main.rect.x()) <= 1 &&
+                       std::abs(f.shell.rect.width() - f.shell_main.rect.width()) <= 1);
+              } else {
+                // The shell shows from a 6 DIP region on (5 DIP are the resize
+                // area): one side may show its first DIP a frame early.
+                assert(f.shell.visible == f.shell_main.visible ||
+                       (std::min(f.w, f.w_main) == 5 && std::max(f.w, f.w_main) == 6));
+              }
+            };
+            scene.OpenFlyout();
+            scene.ToggleSidebar(/*collapse=*/false);
+            assert(scene.expect_whole_band);
+            play_without_settled_layout();
+            assert(scene.last.w == saved_w && scene.last.motion == TabStripAnimations::kExpand);
+            second_motion = true;
+            scene.ToggleSidebar(/*collapse=*/true);
+            scene.Play(hz, k * 1000.0 / hz);
+            scene.ToggleSidebar(/*collapse=*/false);
+            play_without_settled_layout();
+            // The first layout pass with no docked motion: main's again.
+            scene.LayoutFrame();
+            assert(scene.last.w == scene.last.w_main && scene.last.shell == scene.last.shell_main);
+            assert(scene.last.w == saved_w);
+          }
+        }
+      }
+    }
+    assert(worst == 1);
+  }
+
+  // 5) Reviewed cases by value.
+  // R1: dock, toggle again at 216.7 ms (flyover) / at the fourth frame
+  // (continuous). A per-motion formula went 319 -> 219 and 304 -> 208.
+  for (const auto& [platform, frame, on_screen] :
+       {std::tuple{kFlyover, 13, 319}, std::tuple{kContinuous, 4, 304}}) {
+    Scenario sc;
+    sc.platform = platform;
+    sc.plan = {frame};
+    const Outcome o = Run(sc);
+    assert(o.whole_band);
+    assert(o.widths[frame] == on_screen && o.widths[frame + 1] == on_screen);
+    assert(o.widths.back() == 0);
+  }
+  // R2: an embedded organizer panel, docked strip (saved 400), collapse, expand
+  // again 50 ms later; upstream hides the panel 250 ms after the collapse began.
+  // The revision under review went 216 -> 150 when the panel was gone.
+  for (const int allocatable : {100, 150, 180}) {
+    for (const double hz : {60.0, 240.0}) {
+      Scenario sc;
+      sc.hz = hz;
+      sc.allocatable = allocatable;
+      sc.organizer = true;
+      sc.start = Start::kCollapse;
+      sc.plan = {static_cast<int>(hz * 0.05)};
+      const Outcome o = Run(sc);
+      assert(!o.whole_band && o.frames == o.frames_equal_to_main);
+      assert(o.max_step == o.max_step_main);
+      if (allocatable == 150 && hz == 60.0) {
+        assert(o.widths[15] == 150 && o.widths[16] == 150);  // 233.3 and 250 ms
+      }
+    }
+  }
+  // R2: the same panel over an open flyout that starts to hide; dock it
+  // 16.7 ms later (216 -> 174 in the revision under review, 213 -> 213 on main).
+  for (const int allocatable : {100, 150, 180}) {
+    Scenario sc;
+    sc.allocatable = allocatable;
+    sc.organizer = true;
+    sc.start = Start::kPinHiding;
+    const Outcome o = Run(sc);
+    assert(!o.whole_band && o.frames == o.frames_equal_to_main);
+    if (allocatable == 150) {
+      assert(o.widths[13] == 213 && o.widths[14] == 213);  // 233.3 and 250 ms
+    }
+  }
+  // R2: a contents side panel finishes closing 200 ms into the dock. Client
+  // width 748 throughout: 180 DIP for the strip while the panel is there, 548
+  // after (216 -> 303 in the revision under review, 240 -> 240 on main).
+  for (const double hz : {60.0, 240.0}) {
+    Scenario sc;
+    sc.hz = hz;
+    sc.allocatable = 548;
+    sc.disturb = Disturb::kSidePanelCloses;
+    sc.at_ms = 200.0;
+    Scene probe(400, kFlyover, 548);
+    assert(probe.world.window.visual_client_area.w == 748);
+    const Outcome o = Run(sc);
+    assert(!o.whole_band && o.frames == o.frames_equal_to_main);
+    const size_t at = static_cast<size_t>(hz * 0.2);
+    assert(o.widths[at - 1] == 240 && o.widths[at] == 240 && o.widths[at + 1] == 240);
+  }
+  // R2: with no flyout, expanding is main's to the DIP (no floor/round
+  // difference, and no early widening where the settled minimum exceeds what
+  // the window gives: allocatable 100, region 100 until the strip settles at
+  // 126).
+  {
+    Scenario sc;
+    sc.allocatable = 100;
+    sc.start = Start::kExpandHidden;
+    const Outcome o = Run(sc);
+    assert(!o.whole_band && o.frames == o.frames_equal_to_main);
+    assert(o.widths[o.widths.size() - 2] == 100 && o.widths.back() == 126);
+  }
+  // R2: a member browser with an embedded organizer panel, expanded with no
+  // flyout: 0 DIP on every animated frame, as on main (0 / 55 / 110 / 165 /
+  // 220 in the revision under review).
+  {
+    Scenario sc;
+    sc.allocatable = 180;
+    sc.organizer = true;
+    sc.member = true;
+    sc.start = Start::kExpandHidden;
+    const Outcome o = Run(sc);
+    assert(!o.whole_band && o.frames == o.frames_equal_to_main);
+    for (size_t i = 0; i + 1 < o.widths.size(); ++i) {
+      assert(o.widths[i] == 0);
+    }
+  }
+
+  std::printf("toggle_sidebar: %ld runs, %ld frames laid out by this change and by main's text; "
+              "%ld frames required equal to main, %ld runs on the whole band\n",
+              runs, frames, frames_equal, band_runs);
+  // Not asserted (flyover motion, 60 Hz): how far a whole-band dock moves in
+  // one frame when another input changes under it, against main in the same
+  // sequence. It is wider than main's region when the docked part is cut, and
+  // when a second toggle collapses it, so it has further to go.
+  static const char* const kNames[] = {"none", "side panel opens", "side panel closes",
+                                       "organizer opens", "window narrows", "window widens",
+                                       "drag narrower", "drag wider", "fullscreen",
+                                       "dpi change", "leading caption", "saved width"};
+  for (const auto& [kind, w] : worst) {
+    std::printf("  whole-band dock, %s: %d runs; largest step over the same dock undisturbed in %d, "
+                "over main's in %d; worst against main %d vs %d (undisturbed %d) "
+                "[saved %d, allocatable %d, at %.0f ms, %zu more toggles]\n",
+                kNames[kind], w.runs, w.runs_over_twin, w.runs_over_main, w.step, w.main_step, w.twin,
+                w.sc.saved_w, w.sc.allocatable, w.sc.at_ms, w.sc.plan.size());
   }
   return 0;
 }
@@ -2402,7 +3461,7 @@ int main() {
     exe = td / f"toggle_sidebar_probe{EXE_EXT}"
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-DTEST_IS_MAC=0", "-I",
+        [CXX, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", *sanitize, "-DTEST_IS_MAC=0", "-I",
          str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
         check=True,
     )

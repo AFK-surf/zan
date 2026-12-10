@@ -372,6 +372,15 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V6", (src) =
       "frame_build_gn:multi_contents_view_deps"
     );
   }
+  // The tabbed layout looks for the Zan shell view in the vertical tab strip.
+  if (!out.includes("# ZAN_TABBED_LAYOUT_DEPS_V1")) {
+    out = replaceOnce(
+      out,
+      '    ":vertical_tab_strip_background_blur_backdrop",\n    ":vertical_tab_strip_region_view",\n    "//base",\n',
+      '    ":vertical_tab_strip_background_blur_backdrop",\n    ":vertical_tab_strip_region_view",\n    # ZAN_TABBED_LAYOUT_DEPS_V1\n    "//chrome/browser/ui/zan:zan_switches",\n    "//base",\n',
+      "frame_build_gn:tabbed_layout_zan_switches_dep"
+    );
+  }
   return out;
 });
 
@@ -4857,12 +4866,21 @@ patchFile(
     );
     out = replaceOnce(
       out,
+      '#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"',
+      '#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+      "tabbed_layout:include_zan_switches"
+    );
+    out = replaceOnce(
+      out,
       "namespace {\n\n// Minimum area next to caption buttons",
       `struct ZanFlyoutCurveState {
   int last_motion = 0;  // 0=settled, 1=expand, 2=collapse
   double start_raw = 0.0;
   double start_factor = 0.0;
   double last_factor = 0.0;
+  // ZAN_VTS_DOCK_FLYOUT_V1: flyout band of the docked motion in progress,
+  // chosen on its first frame: 0=no docked motion, 1=upstream's, 2=whole band.
+  int dock_band = 0;
 };
 DEFINE_UI_CLASS_PROPERTY_TYPE(ZanFlyoutCurveState*)
 DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(ZanFlyoutCurveState,
@@ -5015,6 +5033,98 @@ double ComputeZanHoverWidthFactor(double raw_hover_width,
 }`,
       "tabbed_layout:zen_flyout_curve_helpers"
     );
+    // ZAN_VTS_DOCK_FLYOUT_V1: docking an open flyout (pin). Upstream lays the
+    // flyout over the docked part as (240 - docked) * hover; during kExpand
+    // both factors shrink at once, the sum dips below the flyout width, and
+    // the monotonic clamp holds the region there until the docked part alone
+    // passes it, then lets it jump. With the whole band (240 * hover) on top of
+    // the docked part the region is a straight line from the flyout width to
+    // the saved width, a second toggle continues from the width on screen, and
+    // the last animated frame is the docked part alone, as it is upstream.
+    // That is only right while the window gives the docked part its whole
+    // saved width, so it is chosen once, on the first frame of a docked motion,
+    // and kept until the strip settles; every other motion keeps upstream's
+    // sum.
+    out = replaceOnce(
+      out,
+      `  SidePanelContentAnimation side_panel_content_animation;
+`,
+      `  SidePanelContentAnimation side_panel_content_animation;
+  // ZAN_VTS_DOCK_FLYOUT_V1: while set, CalculateHorizontalLayout() allocates
+  // the vertical tab strip as if it asked for its whole saved width.
+  bool zan_query_saved_width = false;
+`,
+      "tabbed_layout:zan_query_flag"
+    );
+    out = replaceOnce(
+      out,
+      `    preferred_vertical_tab_strip_width =
+        vertical_tab_strip->GetPreferredSize().width();`,
+      `    preferred_vertical_tab_strip_width =
+        layout_data_->zan_query_saved_width
+            ? vertical_tab_strip->uncollapsed_width()
+            : vertical_tab_strip->GetPreferredSize().width();`,
+      "tabbed_layout:zan_query_preferred"
+    );
+    out = replaceOnce(
+      out,
+      `  layout_data_->vertical_tab_strip_animation =
+      CalculateVerticalTabStripAnimation();`,
+      `  layout_data_->vertical_tab_strip_animation =
+      CalculateVerticalTabStripAnimation();
+  // ZAN_VTS_DOCK_FLYOUT_V1: on the first frame of a docked motion. The whole
+  // band needs a flyout that was fully open when the dock began (its hover
+  // width and the docked progress still add up to 1), no organizer panel
+  // showing, the Zan shell in the strip (a member browser has none), and a
+  // window that gives the docked part its whole saved width (this frame's
+  // allocation, asked for all of it).
+  if (layout_data_->tab_strip_type == TabStripType::kVertical) {
+    if (ZanFlyoutCurveState* const zan_state =
+            views().vertical_tab_strip_region_view->GetProperty(
+                kZanFlyoutCurveStateKey)) {
+      const VerticalTabStripAnimation& zan_motion =
+          layout_data_->vertical_tab_strip_animation;
+      if (!zan_motion.is_expanding_or_collapsing()) {
+        zan_state->dock_band = 0;
+      } else if (zan_state->dock_band == 0) {
+        zan_state->dock_band = 1;
+        if (zan_motion.current_motion == TabStripAnimations::kExpand &&
+            zan_motion.expand_on_hover_width > 0.0 &&
+            zan_motion.expand_on_hover_width + zan_motion.tab_strip_width >=
+                1.0 - 1e-6 &&
+            layout_data_->organizer_panel_animation.reveal_amount == 0.0 &&
+            views().vertical_tab_strip_region_view->GetViewByID(
+                zan::kZanShellViewId)) {
+          BrowserLayoutParams zan_params = params;
+          layout_data_->zan_query_saved_width = true;
+          const int zan_docked_width =
+              CalculateHorizontalLayout(zan_params).vertical_tab_strip_width;
+          layout_data_->zan_query_saved_width = false;
+          if (zan_docked_width ==
+              views().vertical_tab_strip_region_view->uncollapsed_width()) {
+            zan_state->dock_band = 2;
+          }
+        }
+      }
+    }
+  }`,
+      "tabbed_layout:zan_dock_band"
+    );
+    out = replaceOnce(
+      out,
+      `        const int target_width =
+            views().vertical_tab_strip_region_view->uncollapsed_width();
+        if (last_vertical_tab_strip_width_ > target_width) {`,
+      `        // ZAN_VTS_DOCK_FLYOUT_V1: the whole-band width is monotonic by
+        // itself; held at the width the motion began with, it could not
+        // follow a docked part the window starts to cap.
+        const int target_width =
+            zan_whole_band
+                ? vertical_tab_strip_width
+                : views().vertical_tab_strip_region_view->uncollapsed_width();
+        if (last_vertical_tab_strip_width_ > target_width) {`,
+      "tabbed_layout:zan_clamp_target"
+    );
     out = replaceOnce(
       out,
       `      const int vertical_tab_strip_hover_width =
@@ -5042,10 +5152,31 @@ double ComputeZanHoverWidthFactor(double raw_hover_width,
                         TabStripAnimations::kCollapseOnHover,
                     zan_curve_state)
               : vertical_tab_strip_animation.expand_on_hover_width;
-      const int vertical_tab_strip_hover_width = base::ClampRound(
-          std::max(0, tabs::kVerticalTabStripDefaultUncollapsedWidth -
-                          horizontal_layout.vertical_tab_strip_width) *
-          zan_hover_factor);`,
+      // ZAN_VTS_DOCK_FLYOUT_V1: the whole band on top of the docked part. The
+      // docked part is taken before upstream rounds it (unless the window caps
+      // it), so the sum is rounded once and never steps back.
+      const bool zan_whole_band =
+          zan_curve_state && zan_curve_state->dock_band == 2;
+      const double zan_docked_exact =
+          views().vertical_tab_strip_region_view->uncollapsed_width() *
+          vertical_tab_strip_animation.tab_strip_width;
+      const int vertical_tab_strip_hover_width =
+          zan_whole_band
+              ? std::max(
+                    0,
+                    base::ClampRound(
+                        (std::abs(zan_docked_exact -
+                                  horizontal_layout.vertical_tab_strip_width) <
+                                 1.0
+                             ? zan_docked_exact
+                             : horizontal_layout.vertical_tab_strip_width) +
+                        tabs::kVerticalTabStripDefaultUncollapsedWidth *
+                            zan_hover_factor) -
+                        horizontal_layout.vertical_tab_strip_width)
+              : base::ClampRound(
+                    std::max(0, tabs::kVerticalTabStripDefaultUncollapsedWidth -
+                                    horizontal_layout.vertical_tab_strip_width) *
+                    zan_hover_factor);`,
       "tabbed_layout:zen_hover_width_factor"
     );
     out = replaceOnce(
