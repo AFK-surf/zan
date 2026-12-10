@@ -123,6 +123,49 @@ void ZanShellView::ShowToast(const std::string& message) {
                top_caption_inset_);
 }
 
+bool ZanShellView::CopyCurrentUrl() {
+  if (!browser_) {
+    return false;
+  }
+  BrowserWindowInterface* active_browser = browser_;
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (BrowserWindowInterface* member = group->active_member()) {
+        active_browser = member;
+      }
+    }
+  }
+  if (!active_browser) {
+    return false;
+  }
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+  Profile* profile = active_browser->GetProfile();
+  const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  if (!prefs || !prefs->GetBoolean(prefs::kDesktopSharingHubEnabled)) {
+    return false;
+  }
+#else
+  if (!chrome::IsCommandEnabled(active_browser, IDC_COPY_URL)) {
+    return false;
+  }
+#endif
+  if (TabStripModel* model = active_browser->GetTabStripModel()) {
+    if (content::WebContents* wc = model->GetActiveWebContents()) {
+      const GURL& visible = wc->GetVisibleURL();
+      const GURL& url =
+          visible.is_valid() ? visible : wc->GetLastCommittedURL();
+      if (url.is_valid() && !url.IsAboutBlank() &&
+          ShouldCopyTabUrl(url.spec())) {
+        ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
+            .WriteText(base::UTF8ToUTF16(url.spec()));
+        ShowToast("Copied current URL!");
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool ZanShellView::ShowCommandOverlay(const std::string& intent,
                                       const std::string& scope,
                                       const std::string& initial_query) {

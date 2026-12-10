@@ -55,6 +55,7 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_tab_meta.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_toast_widget.h"
 #include "chrome/browser/ui/zan/zan_updater_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
@@ -75,6 +76,7 @@
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "content/public/browser/web_contents_user_data.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/mojom/dom_storage/storage_area.mojom.h"
@@ -733,6 +735,69 @@ class ZanInvarSidebar::PendingArchiveObserver
   int tab_id_;
 };
 
+class ZanInvarSidebar::ActiveSecurityObserver
+    : public content::WebContentsObserver {
+ public:
+  ActiveSecurityObserver(content::WebContents* wc, ZanInvarSidebar* owner)
+      : content::WebContentsObserver(wc), owner_(owner) {}
+
+  void DidChangeVisibleSecurityState() override {
+    if (owner_) {
+      owner_->OnActiveSecurityStateChanged();
+    }
+  }
+
+  void WebContentsDestroyed() override { Observe(nullptr); }
+
+ private:
+  raw_ptr<ZanInvarSidebar> owner_;
+};
+
+// Stores a pinned tab's initial URL directly on its WebContents so the origin
+// survives member-window rescue, standalone promotion, and cross-window moves
+// automatically, and is reclaimed with zero leaks when the tab closes.
+class ZanPinnedTabOriginData
+    : public content::WebContentsUserData<ZanPinnedTabOriginData> {
+ public:
+  ~ZanPinnedTabOriginData() override = default;
+
+  static void Set(content::WebContents* wc, const std::string& url) {
+    if (!wc || url.empty()) {
+      return;
+    }
+    CreateForWebContents(wc);
+    if (auto* data = FromWebContents(wc)) {
+      data->origin_url_ = url;
+    }
+  }
+
+  static std::string Get(content::WebContents* wc) {
+    if (!wc) {
+      return std::string();
+    }
+    if (auto* data = FromWebContents(wc)) {
+      return data->origin_url_;
+    }
+    return std::string();
+  }
+
+  static void Clear(content::WebContents* wc) {
+    if (wc) {
+      wc->RemoveUserData(UserDataKey());
+    }
+  }
+
+ private:
+  explicit ZanPinnedTabOriginData(content::WebContents* wc)
+      : content::WebContentsUserData<ZanPinnedTabOriginData>(*wc) {}
+  friend class content::WebContentsUserData<ZanPinnedTabOriginData>;
+
+  std::string origin_url_;
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+};
+
+WEB_CONTENTS_USER_DATA_KEY_IMPL(ZanPinnedTabOriginData);
+
 ZanInvarSidebar::PendingArchive::PendingArchive() = default;
 ZanInvarSidebar::PendingArchive::PendingArchive(PendingArchive&&) = default;
 ZanInvarSidebar::PendingArchive& ZanInvarSidebar::PendingArchive::operator=(
@@ -773,6 +838,7 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   }
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
+  active_security_observer_.reset();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -914,15 +980,18 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
   BrowserWindowInterface* active = GetActiveBrowser();
   TabStripModel* next_model = active ? active->GetTabStripModel() : nullptr;
   if (observed_model_ == next_model) {
+    RebindActiveSecurityObserver();
     return;
   }
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+  active_security_observer_.reset();
   if (next_model) {
     observed_model_ = next_model;
     observed_model_->AddObserver(this);
+    RebindActiveSecurityObserver();
     const std::string pid = GetActiveProfileId();
     if (!pid.empty()) {
       for (int i = 0; i < observed_model_->count(); ++i) {
@@ -1549,12 +1618,34 @@ void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
   }
 }
 
+void ZanInvarSidebar::SeedPinnedTabOrigins() {
+  BrowserWindowInterface* active = GetActiveBrowser();
+  TabStripModel* model = active ? active->GetTabStripModel() : nullptr;
+  if (!model) {
+    return;
+  }
+  for (int i = 0; i < model->count(); ++i) {
+    if (!model->IsTabPinned(i)) {
+      continue;
+    }
+    if (content::WebContents* wc = model->GetWebContentsAt(i)) {
+      if (ZanPinnedTabOriginData::Get(wc).empty()) {
+        const std::string url = wc->GetVisibleURL().spec();
+        if (!url.empty()) {
+          ZanPinnedTabOriginData::Set(wc, url);
+        }
+      }
+    }
+  }
+}
+
 void ZanInvarSidebar::PushSnapshot() {
   snapshot_coalesce_timer_.Stop();
   snapshot_gate_.ClearPending();
   if (surface_id_ <= 0 || !ZanInvarLoader::Get()->is_loaded()) {
     return;
   }
+  SeedPinnedTabOrigins();
   base::DictValue snap = BuildSnapshot();
   std::optional<std::string> encoded = base::WriteJson(snap);
   if (!encoded) {
@@ -1697,6 +1788,29 @@ void ZanInvarSidebar::OnStoredFaviconFetched(
   }
 }
 
+void ZanInvarSidebar::RebindActiveSecurityObserver() {
+  content::WebContents* active_wc =
+      observed_model_ ? observed_model_->GetActiveWebContents() : nullptr;
+  if (active_security_observer_ &&
+      active_security_observer_->web_contents() == active_wc) {
+    return;
+  }
+  active_security_observer_.reset();
+  if (active_wc) {
+    active_security_observer_ =
+        std::make_unique<ActiveSecurityObserver>(active_wc, this);
+  }
+}
+
+void ZanInvarSidebar::OnActiveSecurityStateChanged() {
+  if (snapshot_gate_.RequestCoalesced()) {
+    snapshot_coalesce_timer_.Start(
+        FROM_HERE, base::Milliseconds(16),
+        base::BindOnce(&ZanInvarSidebar::PushSnapshot,
+                       weak_factory_.GetWeakPtr()));
+  }
+}
+
 void ZanInvarSidebar::OnTabStripModelChanged(
     TabStripModel* /*tab_strip_model*/,
     const TabStripModelChange& change,
@@ -1723,6 +1837,13 @@ void ZanInvarSidebar::OnTabStripModelChanged(
   }
   if (change.type() == TabStripModelChange::kReplaced) {
     const auto* replace = change.GetReplace();
+    if (replace->old_contents && replace->new_contents) {
+      const std::string preserved_pin =
+          ZanPinnedTabOriginData::Get(replace->old_contents);
+      if (!preserved_pin.empty()) {
+        ZanPinnedTabOriginData::Set(replace->new_contents, preserved_pin);
+      }
+    }
     if (replace->old_contents) {
       ForgetFaviconSource(replace->old_contents);
     }
@@ -1730,6 +1851,10 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         SyncFaviconForWebContents(replace->new_contents, favicon_scope)) {
       favicon_pushed = true;
     }
+    RebindActiveSecurityObserver();
+  }
+  if (selection.active_tab_changed()) {
+    RebindActiveSecurityObserver();
   }
   if (selection.active_tab_changed() && selection.new_contents) {
     if (surface_id_ > 0 &&
@@ -1866,10 +1991,41 @@ void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
   }
 }
 
-void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabInterface* /*tab*/,
-                                              int /*index*/) {
+void ZanInvarSidebar::HandleTabPinnedStateChanged(content::WebContents* wc,
+                                                  bool is_pinned) {
+  if (!wc) {
+    return;
+  }
+  if (is_pinned) {
+    if (ZanPinnedTabOriginData::Get(wc).empty()) {
+      const std::string url = wc->GetVisibleURL().spec();
+      if (!url.empty()) {
+        ZanPinnedTabOriginData::Set(wc, url);
+      }
+    }
+  } else {
+    ZanPinnedTabOriginData::Clear(wc);
+  }
+}
+
+#if CHROME_VERSION_MAJOR >= 160
+void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle tab_handle) {
+  if (tabs::TabInterface* tab = tab_handle.Get()) {
+    HandleTabPinnedStateChanged(tab->GetContents(), tab->IsPinned());
+  }
   PushSnapshot();
 }
+#else
+void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabInterface* tab,
+                                              int index) {
+  if (observed_model_ && tab && index >= 0 &&
+      index < observed_model_->count()) {
+    HandleTabPinnedStateChanged(tab->GetContents(),
+                                observed_model_->IsTabPinned(index));
+  }
+  PushSnapshot();
+}
+#endif
 
 void ZanInvarSidebar::OnSplitTabChanged(const SplitTabChange& /*change*/) {
   PushSnapshot();
@@ -1877,6 +2033,7 @@ void ZanInvarSidebar::OnSplitTabChanged(const SplitTabChange& /*change*/) {
 
 void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
   if (observed_model_ == tab_strip_model) {
+    active_security_observer_.reset();
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
@@ -2466,6 +2623,47 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     const bool ok = DuplicateTabAtIndex(active_browser, *idx);
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    return;
+  }
+
+  if (method == "copyCurrentUrl") {
+    const bool ok = shell_view_ && shell_view_->CopyCurrentUrl();
+    Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    return;
+  }
+
+  if (method == "resetPinnedTab") {
+    auto id = params.FindInt("id");
+    auto idx = id ? FindTabIndexById(model, *id) : std::nullopt;
+    if (!idx || *idx < 0 || *idx >= model->count()) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    content::WebContents* wc = model->GetWebContentsAt(*idx);
+    if (!wc) {
+      Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
+      return;
+    }
+    const std::string origin_url = ZanPinnedTabOriginData::Get(wc);
+    const std::string current_url = wc->GetVisibleURL().spec();
+    const ResetPinnedTabAction act = DecideResetPinnedTabAction(
+        model->IsTabPinned(*idx), current_url, origin_url);
+    if (act == ResetPinnedTabAction::kResetToOrigin) {
+      GURL target(origin_url);
+      if (target.is_valid()) {
+        wc->GetController().LoadURL(target, content::Referrer(),
+                                    ui::PAGE_TRANSITION_TYPED, std::string());
+        Reply(reply_surface_id, req_id, true, base::Value("reset"));
+        return;
+      }
+    }
+    if (act == ResetPinnedTabAction::kUnload) {
+      const bool ok = DiscardTabContents(wc);
+      Reply(reply_surface_id, req_id, ok,
+            base::Value(ok ? "unloaded" : "unload_failed"));
+      return;
+    }
+    Reply(reply_surface_id, req_id, false, base::Value("not_pinned"));
     return;
   }
 
@@ -3640,6 +3838,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   bool can_go_forward = false;
   bool split_active = false;
   std::string active_url;
+  std::string active_security_level;
 
   if (BrowserWindowInterface* active_browser = GetActiveBrowser()) {
     if (TabStripModel* model = active_browser->GetTabStripModel()) {
@@ -3683,6 +3882,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           split_active = in_split;
           can_go_back = wc->GetController().CanGoBack();
           can_go_forward = wc->GetController().CanGoForward();
+          base::DictValue sec = GetSiteSecurityInfo(wc);
+          if (const std::string* lvl = sec.FindString("securityLevel")) {
+            active_security_level = *lvl;
+          }
         }
         tabs.Append(std::move(entry));
       }
@@ -3691,6 +3894,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
 
   snap.Set("activeTabId", active_tab_id);
   snap.Set("activeUrl", active_url);
+  snap.Set("activeSecurityLevel", active_security_level);
   snap.Set("splitActive", split_active);
   snap.Set("canGoBack", can_go_back);
   snap.Set("canGoForward", can_go_forward);

@@ -72,7 +72,7 @@ base::ListValue ZanOmniboxSession::Query(Profile* profile,
   input.set_focus_type(query.empty()
                            ? metrics::OmniboxFocusType::INTERACTION_FOCUS
                            : metrics::OmniboxFocusType::INTERACTION_DEFAULT);
-  input.set_prevent_inline_autocomplete(true);
+  input.set_prevent_inline_autocomplete(false);
 
   dispatching_query_ = true;
   controller_->Start(input);
@@ -153,6 +153,9 @@ base::ListValue ZanOmniboxSession::SerializeCurrentResult() const {
     item.Set("url", url_spec);
     item.Set("subtitle", std::move(subtitle));
     item.Set("fillIntoEdit", base::UTF16ToUTF8(match.fill_into_edit));
+    item.Set("inlineAutocompletion",
+             base::UTF16ToUTF8(match.inline_autocompletion));
+    item.Set("allowedToBeDefaultMatch", match.allowed_to_be_default_match);
     item.Set("relevance", match.relevance);
     out.Append(std::move(item));
   }

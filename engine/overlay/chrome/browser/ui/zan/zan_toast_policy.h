@@ -10,11 +10,11 @@
 
 namespace zan {
 
-inline constexpr int kZanToastMarginTrailingDip = 16;
-inline constexpr int kZanToastMarginTopDip = 14;
+inline constexpr int kZanToastMarginTrailingDip = 24;
+inline constexpr int kZanToastMarginTopDip = 24;
 inline constexpr int kZanToastHeightDip = 36;
 inline constexpr int kZanToastCornerRadiusDip = 12;
-inline constexpr int kZanToastShadowPadDip = 8;
+inline constexpr int kZanToastShadowPadDip = 24;
 inline constexpr int kZanToastMinWidthDip = 140;
 inline constexpr int kZanToastMaxWidthDip = 340;
 inline constexpr int kZanToastDurationMs = 1800;
@@ -252,6 +252,31 @@ inline bool ShouldCopyTabUrl(std::string_view url) {
     return false;
   }
   return true;
+}
+
+enum class ResetPinnedTabAction {
+  kNone,
+  kResetToOrigin,
+  kUnload,
+};
+
+// Zen-style pinned tab reset policy:
+// - Non-pinned tabs: no-op (`kNone`).
+// - Pinned tab navigated away from its recorded pinned origin URL: reload the
+//   origin URL (`kResetToOrigin`).
+// - Pinned tab already at its origin URL (or without a distinct origin URL):
+//   discard/unload its WebContents (`kUnload`).
+inline ResetPinnedTabAction DecideResetPinnedTabAction(
+    bool is_pinned,
+    std::string_view current_url,
+    std::string_view origin_url) {
+  if (!is_pinned) {
+    return ResetPinnedTabAction::kNone;
+  }
+  if (!origin_url.empty() && origin_url != current_url) {
+    return ResetPinnedTabAction::kResetToOrigin;
+  }
+  return ResetPinnedTabAction::kUnload;
 }
 
 }  // namespace zan

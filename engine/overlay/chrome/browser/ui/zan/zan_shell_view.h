@@ -53,6 +53,7 @@ class ZanShellView : public views::View {
                           const std::string& scope,
                           const std::string& initial_query = std::string());
   void ShowToast(const std::string& message);
+  bool CopyCurrentUrl();
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot);
 
   void SetToolbarHeightInset(int toolbar_height);
