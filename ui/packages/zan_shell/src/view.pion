@@ -119,6 +119,29 @@ pub fn zan_effective_space_id(snap : SidebarSnapshot) -> String {
   }
 }
 
+///| Maps Chromium's live `activeSecurityLevel` snapshot field (`secure` / `warning` / `dangerous` /
+///| `internal` / `none`) to `OmniboxSecurity`, falling back to URL-scheme classification only when
+///| the host omits `activeSecurityLevel`.
+pub fn classify_active_security(
+  url : String,
+  level : String,
+  editing : Bool,
+) -> shell_ui::OmniboxSecurity {
+  if editing {
+    return shell_ui::OmniboxSecurity::EditingSearch
+  }
+  let l = level.trim()
+  if l == "" {
+    shell_ui::classify_omnibox_security(url, false)
+  } else if l == "secure" {
+    shell_ui::OmniboxSecurity::SecureHttps
+  } else if l == "warning" || l == "dangerous" {
+    shell_ui::OmniboxSecurity::InsecureHttp
+  } else {
+    shell_ui::OmniboxSecurity::InternalPage
+  }
+}
+
 pub fn zan_store_to_shell_model(
   store : SidebarStore,
   omnibox_editing : () -> Bool,
@@ -426,7 +449,7 @@ pub fn zan_store_to_shell_model(
     pane_loading: fn(_p : shell_ui::PaneId) { active_loading_fn() },
     can_back: fn() { store.can_go_back.get() },
     can_forward: fn() { store.can_go_forward.get() },
-    omnibox_security: fn() { shell_ui::classify_omnibox_security(active_url_fn(), omnibox_editing()) },
+    omnibox_security: fn() { classify_active_security(active_url_fn(), store.active_security_level.get(), omnibox_editing()) },
     omnibox_editing,
     dark: fn() { dark_c.get() },
     dock: fn() {
@@ -2155,7 +2178,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         },
       )
     }),
-    on_copy_url: None,
+    on_copy_url: Some(fn() {
+      let u = store.active_url.untracked()
+      if sidebar_url_is_copyable(u) {
+        (store.invoke)("copyCurrentUrl", "{}")
+      }
+    }),
     on_site_info: Some(fn() {
       let u = store.active_url.untracked()
       if sidebar_url_is_copyable(u) {
