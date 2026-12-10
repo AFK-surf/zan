@@ -3393,6 +3393,8 @@ pub fn build_embedded_sidebar(
   footer_slot~ : Option[(view::View) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  top_leading_slot~ : Option[(view::View) -> Unit] = None,
+  top_leading_reserved~ : Option[() -> Double] = None,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
   top_banner_slot~ : Option[(view::View) -> Unit] = None,
@@ -3453,6 +3455,11 @@ pub fn build_embedded_sidebar(
       .moves_window(view::Live::Is(true))
       .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Browser Toolbar"))))
 
+      // (what the host puts before the sidebar toggle: Zen's `...` app menu button)
+      match top_leading_slot {
+        Some(f) => f(top)
+        None => ()
+      }
       let _ = shell_frame_icon_btn(
         top,
         model,
@@ -3472,12 +3479,17 @@ pub fn build_embedded_sidebar(
               Some(f) => f
               None => fn() { 0.0 }
             }
-            spacer.reacts(fn() { (root.window_w(), eff_leading_inset(), eff_top_inset(), extra_right()) }, fn(quad : (Double, Double, Double, Double)) -> Unit {
+            let extra_left = match top_leading_reserved {
+              Some(f) => f
+              None => fn() { 0.0 }
+            }
+            spacer.reacts(fn() { ((root.window_w(), eff_leading_inset(), eff_top_inset(), extra_right()), extra_left()) }, fn(state : ((Double, Double, Double, Double), Double)) -> Unit {
+              let (quad, ext_l) = state
               let (ww, inset, top_y, ext_r) = quad
               let eff_w = if ww > 0.0 { ww } else { 240.0 }
               let lead = if inset > SP_8 { inset } else { SP_8 }
-              // Drag strip spans the empty space between Toggle Sidebar (32pt) and Back/Forward/Reload (3 * 32pt = 96pt) plus any inline extension buttons.
-              let rx = lead + SP_32
+              // Drag strip spans the empty space between Toggle Sidebar (32pt, after what `top_leading_slot` holds: `top_leading_reserved`) and Back/Forward/Reload (3 * 32pt = 96pt) plus any inline extension buttons.
+              let rx = lead + (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32
               let reserved_right = SP_2 + SP_32 * 3.0 + (if ext_r > 0.0 { ext_r } else { 0.0 })
               let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
               report_drag(rx, top_y, rw, SHELL_TOP_ROW_H)
