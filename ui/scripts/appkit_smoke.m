@@ -34,6 +34,8 @@ static int g_reload_count = 0;
 static int g_open_overlay_count = 0;
 static char g_last_open_overlay[256] = {0};
 static int g_omnibox_query_count = 0;
+static char g_last_omnibox_query[256] = {0};
+static char g_prev_omnibox_query[256] = {0};
 static int g_omnibox_stop_count = 0;
 static double g_last_drag_x = -1, g_last_drag_y = -1, g_last_drag_w = -1, g_last_drag_h = -1;
 static int g_drag_seen_a = 0, g_drag_seen_b = 0;
@@ -95,6 +97,10 @@ static void on_invoke(void *ctx, uint64_t req, const char *m, uint32_t n,
   }
   if (n == 12 && memcmp(m, "omniboxQuery", 12) == 0) {
     g_omnibox_query_count++;
+    memcpy(g_prev_omnibox_query, g_last_omnibox_query, sizeof(g_prev_omnibox_query));
+    size_t copy = l < sizeof(g_last_omnibox_query) - 1 ? l : sizeof(g_last_omnibox_query) - 1;
+    memcpy(g_last_omnibox_query, p, copy);
+    g_last_omnibox_query[copy] = '\0';
   }
   if (n == 11 && memcmp(m, "omniboxStop", 11) == 0) {
     g_omnibox_stop_count++;
@@ -1411,11 +1417,14 @@ int main(int argc, const char **argv) {
     }
 
     // Gate 18: Cmd+T's first key. The host hands the overlay its snapshot while the overlay's window is
-    // still hidden, then shows it (`ZanOverlayWidget::Show` pushes, then Show/Activate/Focus). Once shown,
-    // with the run loop turning and no key, click or resize to wake the surface, the address field must
-    // already have the keyboard, and "ch" typed then must arrive whole: never "h" (the first key eaten as
-    // an app shortcut because the frame owed since the push was never drawn).
-    {
+    // still hidden, then shows it (`ZanOverlayWidget::Show` pushes, then Show/Activate/Focus).
+    //   (a) Once shown, with the run loop turning and nothing else (no key, click, resize or frame of
+    //       this test's asking), the address field has the keyboard before the deadline, and "ch" typed
+    //       then arrives whole.
+    //   (b) Typed with no run loop turn at all after the window is shown, "ch" arrives whole too.
+    // Either way the host is asked to complete "c", then "ch": never "h" (the first key eaten as an app
+    // shortcut because the host had not yet been told of the field).
+    for (int strict = 0; strict < 2; strict++) {
       int sidFk = attach("overlay", 7, 1, &vt, "winFirstKey");
       NSWindow *winFk = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 80, 960, 640)
                                                     styleMask:NSWindowStyleMaskBorderless
@@ -1437,8 +1446,13 @@ int main(int argc, const char **argv) {
       NSView<NSTextInputClient> *vFk = (id)boxFk.subviews.lastObject;
       [winFk makeKeyAndOrderFront:nil];
       [winFk makeFirstResponder:vFk];
-      pump(0.3);
-      BOOL fieldHasKeys = [[(id)vFk valueForKey:@"imeActive"] boolValue];
+      BOOL fieldHasKeys = YES;
+      if (!strict) {
+        NSDate *ready = [NSDate dateWithTimeIntervalSinceNow:2.0];
+        while (![[(id)vFk valueForKey:@"imeActive"] boolValue] && ready.timeIntervalSinceNow > 0) pump(0.01);
+        fieldHasKeys = [[(id)vFk valueForKey:@"imeActive"] boolValue];
+      }
+      g_prev_omnibox_query[0] = g_last_omnibox_query[0] = '\0';
       unsigned short fkCodes[2] = {8, 4};
       NSString *fkChars[2] = {@"c", @"h"};
       for (int k = 0; k < 2; k++) {
@@ -1455,12 +1469,15 @@ int main(int argc, const char **argv) {
                                              keyCode:fkCodes[k]]];
         }
       }
-      pump(0.25);
+      NSDate *typed = [NSDate dateWithTimeIntervalSinceNow:2.0];
+      while (![[(id)vFk valueForKey:@"mirror"] isEqualToString:@"ch"] && typed.timeIntervalSinceNow > 0) pump(0.01);
       NSString *typedFk = [(id)vFk valueForKey:@"mirror"];
-      if (!fieldHasKeys || ![typedFk isEqualToString:@"ch"]) {
-        fprintf(stderr, "FAIL: Gate 18 — first key after push-then-show (fieldHasKeys=%d typed=%s, want 1 ch)\n",
-                fieldHasKeys, typedFk.UTF8String);
-        return 70;
+      if (!fieldHasKeys || ![typedFk isEqualToString:@"ch"] ||
+          !strstr(g_prev_omnibox_query, "\"query\":\"c\"") || !strstr(g_last_omnibox_query, "\"query\":\"ch\"")) {
+        fprintf(stderr,
+                "FAIL: Gate 18%s — first key after push-then-show (fieldHasKeys=%d typed=%s queries=%s then %s, want 1 ch c ch)\n",
+                strict ? "b" : "a", fieldHasKeys, typedFk.UTF8String, g_prev_omnibox_query, g_last_omnibox_query);
+        return 70 + strict;
       }
       [boxFk removeFromSuperview];
       detach(sidFk);
