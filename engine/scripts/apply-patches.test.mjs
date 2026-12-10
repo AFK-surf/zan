@@ -953,7 +953,24 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(outVts.includes("kZanExpandOnHoverShadowElevation = 12;"));
   assert.ok(outVts.includes("kExpandOnHoverShadowElevation = 4;"));
       assert.ok(outVts.includes("zan::ComputeSidebarShellLayout("));
-      assert.ok(outVts.includes("it->second->ResetHoverTimers();"));
+      // Toggle Sidebar leaves upstream's collapse-button hover latch alone; only
+      // the leading-edge reveal bypasses and releases it (with its one VLOG),
+      // and the shell layout is told when an open flyout is being docked.
+      const requestCollapse = outVts.split("void VerticalTabStripRegionView::RequestCollapse(bool collapse) {")[1]
+        .split("void VerticalTabStripRegionView::AnimateExpandOnHover")[0];
+      assert.ok(requestCollapse.includes("suppress_expand_on_hover_ = IsCollapseButtonHovered();"));
+      assert.ok(requestCollapse.includes("it->second->ResetHoverTimers();"));
+      assert.strictEqual(requestCollapse.split("suppress_expand_on_hover_ = false;").length - 1, 1);
+      assert.ok(!outVts.includes("self->suppress_expand_on_hover_ ||"));
+      assert.match(
+        outVts,
+        /self->suppress_expand_on_hover_ = false;\n\s+self->AnimateExpandOnHover\(\/\*expand=\*\/true\);/
+      );
+      assert.strictEqual(outVts.split("VLOG(").length - 1, 1);
+      assert.ok(outVts.includes('#include "base/logging.h"'));
+      assert.ok(outVts.includes("TabStripAnimations::kTabStripHoverWidth)\n                .value_or(0.0) > 0.0;"));
+      assert.ok(outVts.includes("is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0);"));
+      assert.ok(outVts.includes("card_rect.height(), r.y(), r.height(), win_rect.x(), win_rect.width(),"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
       assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V7"));

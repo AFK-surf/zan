@@ -444,7 +444,7 @@ constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
     out = replaceOnce(
       out,
       '#include "ui/events/event.h"',
-      '#include <map>\n#include "base/no_destructor.h"\n#include "base/timer/timer.h"\n#include "build/build_config.h"\n#include "ui/events/event.h"\n#include "ui/events/event_observer.h"\n#include "ui/views/background.h"\n#include "ui/views/event_monitor.h"',
+      '#include <map>\n#include "base/logging.h"\n#include "base/no_destructor.h"\n#include "base/timer/timer.h"\n#include "build/build_config.h"\n#include "ui/events/event.h"\n#include "ui/events/event_observer.h"\n#include "ui/views/background.h"\n#include "ui/views/event_monitor.h"',
       "vts:v4_flyout_includes"
     );
   }
@@ -616,8 +616,8 @@ class ZanVtsHelper : public ui::EventObserver {
     const bool window_active = widget && widget->ShouldPaintAsActive();
     return zan::IsPointInFlyoutKeepAliveZone(
         cursor.x(), cursor.y(), card_rect.x(), card_rect.y(), card_rect.width(),
-        card_rect.height(), win_rect.x(), win_rect.width(), base::i18n::IsRTL(),
-        is_max_or_fs, window_active);
+        card_rect.height(), r.y(), r.height(), win_rect.x(), win_rect.width(),
+        base::i18n::IsRTL(), is_max_or_fs, window_active);
   }
 
  private:
@@ -797,10 +797,16 @@ ZanVtsHelpers() {
             base::Unretained(this)),
         base::BindRepeating(
             [](VerticalTabStripRegionView* self) {
+              VLOG(1) << "Zan leading-edge reveal: collapse-button latch="
+                      << self->suppress_expand_on_hover_ << " focus in region="
+                      << (self->GetFocusManager() &&
+                          self->Contains(
+                              self->GetFocusManager()->GetFocusedView()))
+                      << " locks=" << self->force_collapse_lock_count_ << "/"
+                      << self->keep_current_state_lock_count_;
               if (!self->state_controller_->ShouldDisplayVerticalTabs() ||
                   !self->state_controller_->IsCollapsed() ||
                   !self->state_controller_->IsExpandOnHoverEnabled() ||
-                  self->suppress_expand_on_hover_ ||
                   self->force_collapse_lock_count_ > 0 ||
                   self->keep_current_state_lock_count_ > 0 ||
                   self->is_expanded_on_hover_) {
@@ -810,6 +816,13 @@ ZanVtsHelpers() {
                   !self->GetWidget()->ShouldPaintAsActive()) {
                 return;
               }
+              // Upstream holds off hover-expand after a collapse until the
+              // pointer leaves its collapse button, and only re-checks on
+              // mouse events over the region. The Zan shell hides that button
+              // and collapses the region to 0 DIP, so nothing would ever
+              // release the latch. A pointer on the leading edge has left the
+              // button: release it here, for this entry only.
+              self->suppress_expand_on_hover_ = false;
               self->AnimateExpandOnHover(/*expand=*/true);
             },
             base::Unretained(this)),
@@ -1020,11 +1033,22 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
          anim_controller->GetCurrentMotion(
              TabStripAnimations::kVerticalTabStrip) ==
              TabStripAnimations::kCollapseOnHover);
+    // kExpand while the hover width is still returning to 0: an open flyout
+    // is being docked.
+    const bool docking_flyout =
+        anim_controller &&
+        anim_controller->GetCurrentMotion(
+            TabStripAnimations::kVerticalTabStrip) ==
+            TabStripAnimations::kExpand &&
+        anim_controller
+                ->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
+                                  TabStripAnimations::kTabStripHoverWidth)
+                .value_or(0.0) > 0.0;
     const zan::SidebarShellLayout shell_layout = zan::ComputeSidebarShellLayout(
         bounds().width(), bounds().height(),
         zan_shell->reserved_top_caption_height(), resize_area_width_,
         uncollapsed_width(), tabs::kVerticalTabStripDefaultUncollapsedWidth,
-        is_member, flying_out, IsAnimatingSize(), 0, 0);
+        is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0);
     if (!shell_layout.visible) {
       zan_shell->SetFlyoutLayoutActive(false);
       zan_shell->SetFlyoutCornerRadii(0, 0);
