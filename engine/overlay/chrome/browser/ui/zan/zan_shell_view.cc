@@ -1,6 +1,10 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 
+#include <optional>
+
 #include "base/functional/bind.h"
+#include "base/functional/callback.h"
+#include "base/functional/callback_helpers.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
@@ -28,6 +32,7 @@
 #include "chrome/browser/ui/zan/zan_window_group.h"
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/web_contents.h"
+#include "ui/base/clipboard/clipboard.h"
 #include "ui/base/clipboard/clipboard_buffer.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -121,6 +126,89 @@ void ZanShellView::ShowToast(const std::string& message) {
   }
   toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
                top_caption_inset_);
+}
+
+void ZanShellView::CopyCurrentUrl(base::OnceCallback<void(bool)> done) {
+  auto finish = [&done](bool ok) {
+    if (done) {
+      std::move(done).Run(ok);
+    }
+  };
+  if (!browser_) {
+    finish(false);
+    return;
+  }
+  BrowserWindowInterface* active_browser = browser_;
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (BrowserWindowInterface* member = group->active_member()) {
+        active_browser = member;
+      }
+    }
+  }
+  if (!active_browser) {
+    finish(false);
+    return;
+  }
+#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+  Profile* profile = active_browser->GetProfile();
+  const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
+  if (!prefs || !prefs->GetBoolean(prefs::kDesktopSharingHubEnabled)) {
+    finish(false);
+    return;
+  }
+#else
+  if (!chrome::IsCommandEnabled(active_browser, IDC_COPY_URL)) {
+    finish(false);
+    return;
+  }
+#endif
+  if (TabStripModel* model = active_browser->GetTabStripModel()) {
+    if (content::WebContents* wc = model->GetActiveWebContents()) {
+      const GURL& visible = wc->GetVisibleURL();
+      const GURL& url =
+          visible.is_valid() ? visible : wc->GetLastCommittedURL();
+      if (url.is_valid() && !url.IsAboutBlank() &&
+          ShouldCopyTabUrl(url.spec())) {
+        ui::Clipboard* clipboard = ui::Clipboard::GetForCurrentThread();
+        if (!clipboard) {
+          finish(false);
+          return;
+        }
+        const std::u16string expected = base::UTF8ToUTF16(url.spec());
+        const ui::ClipboardSequenceNumberToken before =
+            clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste);
+        {
+          ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+          writer.WriteText(expected);
+        }
+        if (clipboard->GetSequenceNumber(ui::ClipboardBuffer::kCopyPaste) ==
+            before) {
+          finish(false);
+          return;
+        }
+        clipboard->ReadText(
+            ui::ClipboardBuffer::kCopyPaste, std::nullopt,
+            base::BindOnce(&ZanShellView::OnCopyCurrentUrlVerified,
+                           weak_factory_.GetWeakPtr(), expected,
+                           std::move(done)));
+        return;
+      }
+    }
+  }
+  finish(false);
+}
+
+void ZanShellView::OnCopyCurrentUrlVerified(std::u16string expected,
+                                            base::OnceCallback<void(bool)> done,
+                                            std::u16string actual) {
+  const bool ok = (actual == expected);
+  if (ok) {
+    ShowToast("Copied current URL!");
+  }
+  if (done) {
+    std::move(done).Run(ok);
+  }
 }
 
 bool ZanShellView::ShowCommandOverlay(const std::string& intent,
@@ -290,52 +378,13 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
     return false;
   }
   if (action == "copy_url") {
-    BrowserWindowInterface* active_browser = browser_;
-    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
-      if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
-        if (BrowserWindowInterface* member = group->active_member()) {
-          active_browser = member;
-        }
-      }
-    }
-    // Enforce live per-Profile sharing policy on the resolved active browser
-    // (Route D Member or Host). On desktop (!Android && !ChromeOS), M159's
-    // BrowserCommandController initializes IDC_COPY_URL from
-    // !SharingIsDisabledByPolicy() and updates kActionCopyUrl visibility on
-    // runtime kDesktopSharingHubEnabled changes without toggling
-    // CommandUpdater; reading the live pref directly handles both tightening
-    // (true -> false) and loosening (false -> true) on already-open windows
-    // without touching upstream BrowserCommandController for non-Zan or
-    // --disable-zan-shell windows. Always return true so normal Zan windows
-    // consume Ctrl/Cmd+Shift+C cleanly without falling through to AppKit's
-    // global Inspect shortcut on macOS.
-    if (!active_browser) {
-      return true;
-    }
-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
-    Profile* profile = active_browser->GetProfile();
-    const PrefService* prefs = profile ? profile->GetPrefs() : nullptr;
-    if (!prefs || !prefs->GetBoolean(prefs::kDesktopSharingHubEnabled)) {
-      return true;
-    }
-#else
-    if (!chrome::IsCommandEnabled(active_browser, IDC_COPY_URL)) {
-      return true;
-    }
-#endif
-    if (TabStripModel* model = active_browser->GetTabStripModel()) {
-      if (content::WebContents* wc = model->GetActiveWebContents()) {
-        const GURL& visible = wc->GetVisibleURL();
-        const GURL& url =
-            visible.is_valid() ? visible : wc->GetLastCommittedURL();
-        if (url.is_valid() && !url.IsAboutBlank() &&
-            ShouldCopyTabUrl(url.spec())) {
-          ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
-              .WriteText(base::UTF8ToUTF16(url.spec()));
-          ShowToast("Copied current URL!");
-        }
-      }
-    }
+    // Delegate to the single CopyCurrentUrl() implementation (live per-Profile
+    // kDesktopSharingHubEnabled policy, blank/NTP guard, and clipboard sequence
+    // + read-back verification so failed Windows clipboard acquisition or
+    // EmptyClipboard-without-SetClipboardData suppresses the toast), while
+    // always returning true so normal Zan windows consume Ctrl/Cmd+Shift+C
+    // cleanly without falling through to AppKit's global Inspect shortcut.
+    CopyCurrentUrl(base::NullCallback());
     return true;
   }
   if (!overlay_) {

@@ -21,6 +21,7 @@
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "chrome/common/chrome_version.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
@@ -126,7 +127,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
       const TabStripSelectionChange& selection) override;
   void OnTabChangedAt(tabs::TabInterface* tab,
                       TabChangeType change_type) override;
+#if CHROME_VERSION_MAJOR >= 160
+  void OnTabPinnedStateChanged(tabs::TabHandle tab) override;
+#else
   void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
+#endif
   void OnSplitTabChanged(const SplitTabChange& change) override;
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
 
@@ -177,7 +182,12 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnUpdaterRelaunchLaunched(int32_t reply_surface_id,
                                  uint64_t req_id,
                                  bool launched);
+  void OnCopyCurrentUrlFinished(int32_t reply_surface_id,
+                                uint64_t req_id,
+                                bool copied);
   void CancelPendingArchive(int tab_id);
+  void RebindActiveSecurityObserver();
+  void OnActiveSecurityStateChanged();
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
   void OnOmniboxResults(const std::string& profile_id,
@@ -222,6 +232,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   int flyout_bottom_corner_radius_dip_ = 0;
 
   class PendingArchiveObserver;
+  class ActiveSecurityObserver;
 
   struct TabPlacement {
     std::string space_id;
@@ -257,6 +268,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   // for still-open tabs in another Profile's member Browser.
   base::flat_map<std::string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
+  std::unique_ptr<ActiveSecurityObserver> active_security_observer_;
   std::set<std::string> restoring_archive_ids_;
   std::set<std::string> requested_favicon_hosts_;
   base::CancelableTaskTracker favicon_task_tracker_;

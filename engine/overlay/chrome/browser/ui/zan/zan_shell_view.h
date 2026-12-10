@@ -5,7 +5,9 @@
 #include <memory>
 #include <string>
 
+#include "base/functional/callback_forward.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -53,6 +55,7 @@ class ZanShellView : public views::View {
                           const std::string& scope,
                           const std::string& initial_query = std::string());
   void ShowToast(const std::string& message);
+  void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot);
 
   void SetToolbarHeightInset(int toolbar_height);
@@ -83,6 +86,9 @@ class ZanShellView : public views::View {
  private:
   void SyncInsets();
   bool HandleBrowserShortcut(const std::string& action);
+  void OnCopyCurrentUrlVerified(std::u16string expected,
+                                base::OnceCallback<void(bool)> done,
+                                std::u16string actual);
 
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
@@ -106,6 +112,7 @@ class ZanShellView : public views::View {
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
   bool needs_fallback_toolbar_ = false;
+  base::WeakPtrFactory<ZanShellView> weak_factory_{this};
 };
 
 }  // namespace zan

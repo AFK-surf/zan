@@ -2472,6 +2472,14 @@ def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
     bcc_patch = patches_js[patches_js.index('patchFile("chrome/browser/ui/browser_command_controller.cc"'):patches_js.index('patchFile("chrome/browser/ui/views/frame/browser_view.cc"')]
     assert "UpdateActionsForSharingHubPolicy" not in bcc_patch
     assert "is_locked_fullscreen_" not in bcc_patch
+    copy_fn_start = shell_cc.index("void ZanShellView::CopyCurrentUrl(")
+    copy_fn_end = shell_cc.index("bool ZanShellView::ShowCommandOverlay(", copy_fn_start)
+    copy_fn_body = (
+        shell_cc[copy_fn_start:copy_fn_end]
+        .replace("void ZanShellView::CopyCurrentUrl(", "void CopyCurrentUrl(")
+        .replace("void ZanShellView::OnCopyCurrentUrlVerified(", "void OnCopyCurrentUrlVerified(")
+        .replace("&ZanShellView::OnCopyCurrentUrlVerified", "&FakeShellView::OnCopyCurrentUrlVerified")
+    )
     start = shell_cc.index('  if (action == "copy_url") {')
     end = shell_cc.index('  if (!overlay_) {', start)
     copy_block = shell_cc[start:end]
@@ -2479,7 +2487,11 @@ def run_copy_url_shortcut_routing_probe(cxx: str) -> None:
         r"""
 #include <cassert>
 #include <cstdio>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 
 #define BUILDFLAG(x) x
@@ -2537,15 +2549,83 @@ namespace chrome {
 }
 }
 namespace base {
-static std::string UTF8ToUTF16(const std::string& s) { return s; }
+static std::u16string UTF8ToUTF16(const std::string& s) {
+  return std::u16string(s.begin(), s.end());
+}
+template <typename Sig>
+class OnceCallback;
+template <typename R, typename... Args>
+class OnceCallback<R(Args...)> {
+ public:
+  OnceCallback() = default;
+  OnceCallback(std::function<R(Args...)> fn) : fn_(std::move(fn)) {}
+  explicit operator bool() const { return static_cast<bool>(fn_); }
+  R Run(Args... args) && {
+    auto f = std::move(fn_);
+    return f(std::forward<Args>(args)...);
+  }
+ private:
+  std::function<R(Args...)> fn_;
+};
+static OnceCallback<void(bool)> NullCallback() { return OnceCallback<void(bool)>(); }
+template <typename T>
+struct WeakPtr { T* p_; };
+template <typename T>
+class WeakPtrFactory {
+ public:
+  explicit WeakPtrFactory(T* p) : p_(p) {}
+  WeakPtr<T> GetWeakPtr() { return WeakPtr<T>{p_}; }
+ private:
+  T* p_;
+};
+template <typename C>
+auto BindOnce(void (C::*m)(std::u16string, OnceCallback<void(bool)>, std::u16string),
+              WeakPtr<C> self,
+              std::u16string expected,
+              OnceCallback<void(bool)> done) {
+  auto shared_done = std::make_shared<OnceCallback<void(bool)>>(std::move(done));
+  return OnceCallback<void(std::u16string)>(
+      [self, m, expected = std::move(expected), shared_done](std::u16string actual) mutable {
+        (self.p_->*m)(std::move(expected), std::move(*shared_done), std::move(actual));
+      });
+}
 }
 static std::string g_clipboard;
 static int g_clipboard_writes = 0;
+static int g_clipboard_seq = 1;
+static bool g_clipboard_acquire_ok = true;
 namespace ui {
 enum class ClipboardBuffer { kCopyPaste };
+struct ClipboardSequenceNumberToken {
+  int v = 0;
+  bool operator==(const ClipboardSequenceNumberToken&) const = default;
+};
+struct DataTransferEndpoint {};
+struct Clipboard {
+  ClipboardSequenceNumberToken tok{1};
+  static Clipboard* GetForCurrentThread() {
+    static Clipboard inst;
+    return &inst;
+  }
+  const ClipboardSequenceNumberToken& GetSequenceNumber(ClipboardBuffer) {
+    tok.v = g_clipboard_seq;
+    return tok;
+  }
+  void ReadText(ClipboardBuffer,
+                const std::optional<DataTransferEndpoint>&,
+                base::OnceCallback<void(std::u16string)> cb) const {
+    std::move(cb).Run(std::u16string(g_clipboard.begin(), g_clipboard.end()));
+  }
+};
 struct ScopedClipboardWriter {
   explicit ScopedClipboardWriter(ClipboardBuffer) {}
-  void WriteText(const std::string& s) { g_clipboard = s; ++g_clipboard_writes; }
+  void WriteText(const std::u16string& s) {
+    if (g_clipboard_acquire_ok) {
+      g_clipboard.assign(s.begin(), s.end());
+      ++g_clipboard_writes;
+      ++g_clipboard_seq;
+    }
+  }
 };
 }
 struct ZanWindowGroup {
@@ -2565,7 +2645,11 @@ struct FakeShellView {
   BrowserWindowInterface* browser_ = nullptr;
   std::string last_toast;
   int toast_calls = 0;
+  base::WeakPtrFactory<FakeShellView> weak_factory_{this};
   void ShowToast(const std::string& msg) { last_toast = msg; ++toast_calls; }
+"""
+        + copy_fn_body
+        + r"""
   bool HandleCopyUrl(const std::string& action) {
 """
         + copy_block

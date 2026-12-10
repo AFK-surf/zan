@@ -10,11 +10,11 @@
 
 namespace zan {
 
-inline constexpr int kZanToastMarginTrailingDip = 16;
-inline constexpr int kZanToastMarginTopDip = 14;
+inline constexpr int kZanToastMarginTrailingDip = 24;
+inline constexpr int kZanToastMarginTopDip = 24;
 inline constexpr int kZanToastHeightDip = 36;
 inline constexpr int kZanToastCornerRadiusDip = 12;
-inline constexpr int kZanToastShadowPadDip = 8;
+inline constexpr int kZanToastShadowPadDip = 24;
 inline constexpr int kZanToastMinWidthDip = 140;
 inline constexpr int kZanToastMaxWidthDip = 340;
 inline constexpr int kZanToastDurationMs = 1800;

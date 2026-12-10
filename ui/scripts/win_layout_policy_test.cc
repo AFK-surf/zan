@@ -786,6 +786,7 @@ void TestCopyUrlToastPolicy() {
   assert(ltr.pill_w == 210 && ltr.pill_h == zan::kZanToastHeightDip);
   assert(ltr.widget_x + ltr.pill_x == 100 + 1280 - zan::kZanToastMarginTrailingDip - 210);
   assert(ltr.widget_y + ltr.pill_y == 50 + zan::kZanToastMarginTopDip);
+  assert(zan::kZanToastShadowPadDip == 24);
   assert(ltr.widget_w == 210 + 2 * zan::kZanToastShadowPadDip);
 
   const auto rtl = zan::ComputeToastBoundsInScreen(100, 50, 1280, 800, 210, 32, true);
@@ -813,11 +814,14 @@ void TestCopyUrlToastPolicy() {
   // signed integer overflow under UBSan.
   const auto extreme = zan::ComputeToastBoundsInScreen(
       0, 100, 800, 600, 200, std::numeric_limits<int>::max(), false);
-  assert(extreme.widget_y == 648);
+  const int expected_widget_h =
+      zan::kZanToastHeightDip + 2 * zan::kZanToastShadowPadDip;
+  assert(extreme.widget_y == 700 - expected_widget_h);
   assert(extreme.widget_y + extreme.widget_h == 700);
   const auto extreme_neg = zan::ComputeToastBoundsInScreen(
       0, 100, 800, 600, 200, std::numeric_limits<int>::min(), true);
-  assert(extreme_neg.widget_y == 100 + zan::kZanToastMarginTopDip - zan::kZanToastShadowPadDip);
+  assert(extreme_neg.widget_y ==
+         100 + zan::kZanToastMarginTopDip - zan::kZanToastShadowPadDip);
 }
 
 }  // namespace
