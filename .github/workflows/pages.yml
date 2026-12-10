@@ -19,12 +19,13 @@ permissions:
 
 concurrency:
   group: pages-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   site:
     name: Check & deploy site
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'zan-surf' }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

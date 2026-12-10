@@ -1,0 +1,26 @@
+name: CI policy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-policy-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci-policy:
+    # Org-wide CI policy gate: explicit job timeouts, no shards, main-branch cache warm-up, main runs never
+    # cancelled, and no heavy cache saves from pull requests.
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@9074c1b98d5a0709a0bccccf143e131339c7abd4
+    with:
+      policy-ref: 9074c1b98d5a0709a0bccccf143e131339c7abd4
+      # Release-only jobs (tag / workflow_dispatch) package, sign and notarize for 6-8 minutes and publish to R2
+      # for up to 15; PR and main CI jobs keep their own tighter caps (3-20).
+      max-timeout: 25
+      require-timing: false
+      forbid-pr-cache-save: true
