@@ -123,3 +123,101 @@ a { color: inherit; }
 @media (prefers-reduced-motion: reduce) {
   .dl { transition: none; }
 }
+
+/* Changelog (/changelog) — matches Zan's calm minimal Light/Dark design system */
+.cl-head {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 56px 24px 28px;
+}
+.cl-back {
+  display: inline-block;
+  font-size: 13px;
+  color: var(--ink-2);
+  text-decoration: none;
+  margin-bottom: 18px;
+}
+.cl-back:hover { color: var(--ink); }
+.cl-title {
+  margin: 0;
+  font-size: 36px;
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.cl-lead {
+  margin: 12px 0 0;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.cl-list {
+  flex: 1;
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 8px 24px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.cl-entry {
+  padding: 22px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+}
+.cl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.cl-ver {
+  font-weight: 600;
+  color: var(--ink);
+}
+.cl-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.cl-summary {
+  margin: 10px 0 12px;
+  font-size: 17px;
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.cl-items {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+.cl-items strong { color: var(--ink); font-weight: 500; }
+.cl-items code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+}
+
+@media (max-width: 560px) {
+  .cl-head { padding: 36px 18px 20px; }
+  .cl-title { font-size: 30px; }
+  .cl-list { padding: 8px 18px 36px; }
+  .cl-entry { padding: 18px; }
+}

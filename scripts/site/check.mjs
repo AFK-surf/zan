@@ -10,7 +10,7 @@ const errors = [];
 const read = (f) => fs.readFileSync(path.join(siteDir, f), "utf8");
 const SAFE_R2_PATH_RE = /^\/r\/releases\/[A-Za-z0-9._/-]+$/;
 
-for (const f of ["index.html", "style.css", "app.js", "downloads.json", "_headers", "favicon.svg", "404.html"]) {
+for (const f of ["index.html", "changelog/index.html", "style.css", "app.js", "downloads.json", "_headers", "favicon.svg", "404.html"]) {
   if (!fs.existsSync(path.join(siteDir, f))) errors.push(`missing ${f}`);
 }
 for (const f of ["wrangler.toml", "functions/r/[[path]].js"]) {
@@ -22,16 +22,35 @@ function isValidDownloadUrl(url) {
   return SAFE_R2_PATH_RE.test(url) || url.startsWith("https://");
 }
 
-if (errors.length === 0) {
-  const html = read("index.html");
-  if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html)) errors.push("index.html has an inline <script> (CSP is script-src 'self')");
-  if (/\sstyle=/i.test(html)) errors.push("index.html has an inline style attribute (CSP is style-src 'self')");
+function checkHtmlPage(relPath) {
+  const html = read(relPath);
+  if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html)) errors.push(`${relPath} has an inline <script> (CSP is script-src 'self')`);
+  if (/<style\b/i.test(html)) errors.push(`${relPath} has an inline <style> (CSP is style-src 'self')`);
+  if (/\sstyle=/i.test(html)) errors.push(`${relPath} has an inline style attribute (CSP is style-src 'self')`);
 
+  const pageDir = path.dirname(path.join(siteDir, relPath));
   for (const m of html.matchAll(/\b(?:src|href|srcset)="([^"]+)"/g)) {
     const ref = m[1];
     if (/^(https?:|mailto:|#)/.test(ref) || ref === "/" || SAFE_R2_PATH_RE.test(ref)) continue;
-    const file = path.join(siteDir, ref.replace(/^\//, "").split(/[?#]/)[0]);
-    if (!fs.existsSync(file)) errors.push(`index.html references missing ${ref}`);
+    const cleanRef = ref.split(/[?#]/)[0];
+    const target = cleanRef.startsWith("/")
+      ? path.resolve(siteDir, cleanRef.slice(1))
+      : path.resolve(pageDir, cleanRef);
+    const insideSite = target === siteDir || target.startsWith(siteDir + path.sep);
+    const ok =
+      insideSite &&
+      ((fs.existsSync(target) && fs.statSync(target).isFile()) ||
+        (fs.existsSync(target) &&
+          fs.statSync(target).isDirectory() &&
+          fs.existsSync(path.join(target, "index.html")) &&
+          fs.statSync(path.join(target, "index.html")).isFile()));
+    if (!ok) errors.push(`${relPath} references missing ${ref}`);
+  }
+}
+
+if (errors.length === 0) {
+  for (const page of ["index.html", "changelog/index.html", "404.html"]) {
+    checkHtmlPage(page);
   }
 
   let cfg;
