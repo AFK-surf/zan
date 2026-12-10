@@ -11,13 +11,21 @@ on:
         type: string
         default: ""
       publish_release:
-        description: "Publish a GitHub Release with all built artifacts"
+        description: "Publish release artifacts to R2 & create/verify Git tag v<version>"
         type: boolean
         default: true
+      create_github_release:
+        description: "Also create/upload a GitHub Release (default false: GitHub tags only, binaries on R2)"
+        type: boolean
+        default: false
       use_afk_signing:
         description: "Sign & notarize macOS DMG with AFK Developer ID keychain secrets (always required on v* tags)"
         type: boolean
         default: true
+      reuse_run_id:
+        description: "Optional prior Release Zan run ID whose signed macOS and packaged Windows artifacts to reuse for R2 publish"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -33,6 +41,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      reuse_run_id: ${{ steps.ver.outputs.reuse_run_id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -46,11 +55,24 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
           INPUT_AFK_SIGN: ${{ inputs.use_afk_signing }}
+          INPUT_REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH}" == "true" && "${INPUT_AFK_SIGN}" == "false" ]]; then
-            echo "ERROR: refusing to publish an unsigned GitHub Release (set publish_release=false for unsigned smoke builds, or use_afk_signing=true to publish)." >&2
+            echo "ERROR: refusing to publish an unsigned release (set publish_release=false for unsigned smoke builds, or use_afk_signing=true to publish)." >&2
             exit 1
+          fi
+          REUSE_ID=""
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_REUSE_RUN_ID}" ]]; then
+            if [[ ! "${INPUT_REUSE_RUN_ID}" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: invalid reuse_run_id '${INPUT_REUSE_RUN_ID}' (expected numeric workflow run ID)" >&2
+              exit 1
+            fi
+            if [[ "${INPUT_PUBLISH}" != "true" || "${INPUT_AFK_SIGN}" != "true" ]]; then
+              echo "ERROR: reuse_run_id requires publish_release=true and use_afk_signing=true" >&2
+              exit 1
+            fi
+            REUSE_ID="${INPUT_REUSE_RUN_ID}"
           fi
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
             RAW="${GITHUB_REF_NAME}"
@@ -66,6 +88,7 @@ jobs:
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          echo "reuse_run_id=${REUSE_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Run release script & patch unit tests
         run: |
@@ -73,6 +96,8 @@ jobs:
 
   test-updater:
     name: Test Go Updater & R2 Proxy
+    needs: [resolve-version]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -100,6 +125,7 @@ jobs:
   macos-arm64:
     name: macOS arm64 (Native GPU UI + DMG + AFK Signing)
     needs: [resolve-version, test-updater]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: macos-15
     timeout-minutes: 25
     env:
@@ -224,6 +250,7 @@ jobs:
   windows-x64:
     name: Windows x64 (Native GPU UI + Installer + Portable Zip)
     needs: [resolve-version, test-updater]
+    if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: windows-2022
     timeout-minutes: 25
     env:
@@ -422,12 +449,22 @@ jobs:
           retention-days: 14
 
   publish-release:
-    name: Publish GitHub Release & R2 Incremental Feed
+    name: Tag & Publish R2 Incremental Feed
     needs: [resolve-version, test-updater, macos-arm64, windows-x64]
-    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.use_afk_signing == true)
+    if: >-
+      ${{ !failure() && !cancelled() &&
+      needs.resolve-version.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.use_afk_signing == true)) &&
+      ((needs.resolve-version.outputs.reuse_run_id != '') ||
+       (needs.test-updater.result == 'success' && needs.macos-arm64.result == 'success' && needs.windows-x64.result == 'success')) }}
+    concurrency:
+      group: zan-r2-release-feed
+      cancel-in-progress: false
     environment: release
     permissions:
       contents: write
+      actions: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -443,42 +480,270 @@ jobs:
           go-version-file: updater/go.mod
           cache-dependency-path: updater/go.sum
 
+      - name: Verify R2 & signing credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [[ -z "${CLOUDFLARE_API_TOKEN}" ]] && MISSING+=("CLOUDFLARE_API_TOKEN")
+          [[ -z "${CLOUDFLARE_ACCOUNT_ID}" ]] && MISSING+=("CLOUDFLARE_ACCOUNT_ID")
+          [[ -z "${ZAN_UPDATE_SIGNING_KEY}" ]] && MISSING+=("ZAN_UPDATE_SIGNING_KEY")
+          if (( ${#MISSING[@]} > 0 )); then
+            echo "ERROR: missing required 'release' environment secret(s): ${MISSING[*]}" >&2
+            exit 1
+          fi
+
       - name: Download macOS artifacts
+        if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: zan-release-darwin-arm64
-          path: release-assets
+          path: stage-mac
 
       - name: Download Windows artifacts
+        if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: zan-release-win32-x64
-          path: release-assets
+          path: stage-win
 
-      - name: Assemble SHA256SUMS.txt
+      - name: Download verified artifacts from prior run
+        id: reuse
+        if: ${{ needs.resolve-version.outputs.reuse_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REUSE_RUN_ID: ${{ needs.resolve-version.outputs.reuse_run_id }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          cd release-assets
-          cat *.sha256 > SHA256SUMS.txt
-          ls -lh
+          RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}")"
+          WF_PATH="$(printf '%s' "$RUN_JSON" | jq -r '.path // ""')"
+          RUN_EVENT="$(printf '%s' "$RUN_JSON" | jq -r '.event // ""')"
+          HEAD_REPO="$(printf '%s' "$RUN_JSON" | jq -r '.head_repository.full_name // ""')"
+          RUN_SHA="$(printf '%s' "$RUN_JSON" | jq -r '.head_sha // ""')"
+          RUN_ATTEMPT="$(printf '%s' "$RUN_JSON" | jq -r '.run_attempt // 1')"
+          if [[ "${WF_PATH}" != ".github/workflows/release.yml" ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} workflow path is '${WF_PATH}', expected '.github/workflows/release.yml'" >&2
+            exit 1
+          fi
+          if [[ "${RUN_EVENT}" != "push" && "${RUN_EVENT}" != "workflow_dispatch" ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} event '${RUN_EVENT}' is not a trusted release trigger" >&2
+            exit 1
+          fi
+          if [[ "${HEAD_REPO}" != "${GITHUB_REPOSITORY}" ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} head_repository '${HEAD_REPO}' != '${GITHUB_REPOSITORY}'" >&2
+            exit 1
+          fi
+          if [[ ! "${RUN_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} has invalid head_sha '${RUN_SHA}'" >&2
+            exit 1
+          fi
 
-      - name: Create or update GitHub Release
+          # Verify required jobs AND macOS signing/notarization steps on this exact run attempt.
+          JOBS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100")"
+          for REQ_JOB in \
+            "Test Go Updater & R2 Proxy" \
+            "macOS arm64 (Native GPU UI + DMG + AFK Signing)" \
+            "Windows x64 (Native GPU UI + Installer + Portable Zip)"; do
+            CONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg n "$REQ_JOB" '[.jobs[] | select(.name == $n) | .conclusion] | first // ""')"
+            if [[ "${CONC}" != "success" ]]; then
+              echo "ERROR: run ${REUSE_RUN_ID} attempt ${RUN_ATTEMPT} job '${REQ_JOB}' conclusion is '${CONC}', expected 'success'" >&2
+              exit 1
+            fi
+          done
+          for REQ_STEP in \
+            "Import AFK Developer ID signing keychain" \
+            "Package, sign, and notarize Zan.app & Zan.dmg"; do
+            SCONC="$(printf '%s' "$JOBS_JSON" | jq -r --arg s "$REQ_STEP" '[.jobs[] | select(.name == "macOS arm64 (Native GPU UI + DMG + AFK Signing)") | .steps[] | select(.name == $s) | .conclusion] | first // ""')"
+            if [[ "${SCONC}" != "success" ]]; then
+              echo "ERROR: run ${REUSE_RUN_ID} macOS signing step '${REQ_STEP}' conclusion is '${SCONC}', refusing unsigned/skipped build" >&2
+              exit 1
+            fi
+          done
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [[ "${RUN_SHA}" != "${TAG_SHA}" ]]; then
+              echo "ERROR: run ${REUSE_RUN_ID} headSha ${RUN_SHA} does not match existing tag ${TAG} (${TAG_SHA})" >&2
+              exit 1
+            fi
+          elif [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
+            echo "ERROR: run ${REUSE_RUN_ID} headSha ${RUN_SHA} does not match workflow sha ${TARGET_SHA} and tag ${TAG} does not exist" >&2
+            exit 1
+          fi
+          if ! diff -u <(git show "${RUN_SHA}:engine-manifest.json") engine-manifest.json; then
+            echo "ERROR: engine-manifest.json differs between reused run ${RUN_SHA} and workflow HEAD" >&2
+            exit 1
+          fi
+
+          # Bind exact non-expired artifact IDs from the verified run and unpack separately.
+          ARTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/artifacts?per_page=100")"
+          download_verified_artifact() {
+            local art_name="$1"
+            local out_dir="$2"
+            local matches
+            matches="$(printf '%s' "$ARTS_JSON" | jq --arg n "$art_name" '[.artifacts[] | select(.name == $n and .expired == false)]')"
+            local count
+            count="$(printf '%s' "$matches" | jq 'length')"
+            if [[ "$count" != "1" ]]; then
+              echo "ERROR: expected exactly 1 non-expired '${art_name}' artifact in run ${REUSE_RUN_ID}, found ${count}" >&2
+              exit 1
+            fi
+            local art_id art_digest
+            art_id="$(printf '%s' "$matches" | jq -r '.[0].id')"
+            art_digest="$(printf '%s' "$matches" | jq -r '.[0].digest // ""')"
+            local zip_path="${RUNNER_TEMP}/${art_name}-${art_id}.zip"
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${art_id}/zip" > "${zip_path}"
+            if [[ "${art_digest}" == sha256:* ]]; then
+              local want_hex="${art_digest#sha256:}"
+              local got_hex
+              got_hex="$(sha256sum "${zip_path}" | awk '{print $1}')"
+              if [[ "${got_hex}" != "${want_hex}" ]]; then
+                echo "ERROR: artifact '${art_name}' (id=${art_id}) zip digest mismatch: got ${got_hex}, want ${want_hex}" >&2
+                exit 1
+              fi
+            fi
+            if unzip -Z1 "${zip_path}" | grep -qE '(^/|/|\.\.)'; then
+              echo "ERROR: artifact '${art_name}' (id=${art_id}) contains nested or unsafe zip paths" >&2
+              exit 1
+            fi
+            mkdir -p "${out_dir}"
+            unzip -q -o "${zip_path}" -d "${out_dir}"
+            rm -f "${zip_path}"
+          }
+          download_verified_artifact "zan-release-darwin-arm64" "stage-mac"
+          download_verified_artifact "zan-release-win32-x64" "stage-win"
+          echo "artifact_sha=${RUN_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release artifacts, version & SHA-256 sidecars
+        env:
+          VER: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          verify_stage() {
+            local dir="$1"
+            local opt_tree="$2"
+            shift 2
+            local bins=("$@")
+            if [[ ! -d "$dir" ]]; then
+              echo "ERROR: missing artifact directory ${dir}" >&2
+              exit 1
+            fi
+            # Reject subdirectories or symlinks inside staged platform directory.
+            if find "$dir" -mindepth 1 \( -type d -o -type l \) | grep -q .; then
+              echo "ERROR: unexpected subdirectory or symlink in ${dir}" >&2
+              exit 1
+            fi
+            declare -A allowed=()
+            for f in "${bins[@]}"; do
+              allowed["$f"]=1
+              allowed["${f}.sha256"]=1
+              if [[ ! -f "${dir}/${f}" || ! -f "${dir}/${f}.sha256" ]]; then
+                echo "ERROR: missing required file or sidecar in ${dir}: ${f}" >&2
+                exit 1
+              fi
+              local line hex
+              line="$(cat "${dir}/${f}.sha256")"
+              hex="${line%%  *}"
+              if [[ ! "$hex" =~ ^[0-9a-f]{64}$ || "$line" != "${hex}  ${f}" ]]; then
+                echo "ERROR: invalid sidecar format in ${dir}/${f}.sha256: ${line}" >&2
+                exit 1
+              fi
+              (cd "$dir" && sha256sum -c "${f}.sha256")
+            done
+            if [[ -n "$opt_tree" && -f "${dir}/${opt_tree}" ]]; then
+              allowed["$opt_tree"]=1
+              local tree_hex
+              tree_hex="$(tr -d '\r\n' < "${dir}/${opt_tree}")"
+              if [[ ! "$tree_hex" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "ERROR: invalid tree-sha256 in ${dir}/${opt_tree}" >&2
+                exit 1
+              fi
+            fi
+            while IFS= read -r -d '' entry; do
+              local bn
+              bn="$(basename "$entry")"
+              if [[ -z "${allowed[$bn]:-}" ]]; then
+                echo "ERROR: unexpected file '${bn}' in ${dir} (version mismatch or extra artifact)" >&2
+                exit 1
+              fi
+            done < <(find "$dir" -maxdepth 1 -mindepth 1 -print0)
+          }
+
+          verify_stage "stage-mac" "Zan-${VER}-darwin-arm64.tree-sha256" \
+            "Zan-${VER}-darwin-arm64.dmg" \
+            "Zan-${VER}-darwin-arm64.tar.gz"
+          verify_stage "stage-win" "Zan-${VER}-win32-x64.tree-sha256" \
+            "Zan-Setup-${VER}-win32-x64.exe" \
+            "Zan-${VER}-win32-x64.zip"
+
+          rm -rf release-assets
+          mkdir -p release-assets
+          for src in stage-mac/* stage-win/*; do
+            bn="$(basename "$src")"
+            if [[ -e "release-assets/${bn}" ]]; then
+              echo "ERROR: duplicate artifact basename '${bn}'" >&2
+              exit 1
+            fi
+            cp "$src" "release-assets/${bn}"
+          done
+          (
+            cd release-assets
+            cat \
+              "Zan-${VER}-darwin-arm64.dmg.sha256" \
+              "Zan-${VER}-darwin-arm64.tar.gz.sha256" \
+              "Zan-Setup-${VER}-win32-x64.exe.sha256" \
+              "Zan-${VER}-win32-x64.zip.sha256" \
+              > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            ls -lh
+          )
+
+      - name: Ensure Git tag v<version>
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          verify_tag_commit() {
+            local tag_sha
+            tag_sha="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [[ "${tag_sha}" != "${ARTIFACT_SHA}" ]]; then
+              echo "ERROR: tag ${TAG} already points to ${tag_sha}, refusing to publish artifacts built from ${ARTIFACT_SHA}" >&2
+              exit 1
+            fi
+            echo "Verified tag ${TAG} -> ${tag_sha}"
+          }
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            verify_tag_commit
+          else
+            if gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${TAG}" \
+              -f "sha=${ARTIFACT_SHA}" >/dev/null 2>&1; then
+              echo "Created tag ${TAG} -> ${ARTIFACT_SHA}"
+            else
+              echo "Tag ${TAG} creation raced; fetching remote ref to verify commit..."
+              git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
+              verify_tag_commit
+            fi
+          fi
+
+      - name: Create or update GitHub Release (opt-in)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_github_release == true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.resolve-version.outputs.tag }}
           VER: ${{ needs.resolve-version.outputs.version }}
-          TARGET_SHA: ${{ github.sha }}
+          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
         run: |
           set -euo pipefail
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
-            if [[ "${TAG_SHA}" != "${TARGET_SHA}" ]]; then
-              echo "ERROR: tag ${TAG} already points to ${TAG_SHA}, refusing to attach artifacts built from ${TARGET_SHA}" >&2
-              exit 1
-            fi
-          fi
           ENGINE_VER="$(node -p "require('./engine-manifest.json').engineVersion")"
-          NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; AFK Developer ID signed & notarized)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (per-user install, no UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n- **Commit**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER" "$TARGET_SHA")
+          NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; AFK Developer ID signed & notarized)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (per-user install, no UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n- **Commit**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER" "$ARTIFACT_SHA")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
@@ -487,7 +752,7 @@ jobs:
               PRE_ARGS=(--prerelease)
             fi
             gh release create "$TAG" release-assets/* \
-              --target "$TARGET_SHA" \
+              --target "$ARTIFACT_SHA" \
               --title "Zan ${VER}" \
               --notes "$NOTES" \
               "${PRE_ARGS[@]}"
@@ -501,10 +766,6 @@ jobs:
           VER: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
-          if [[ -z "${CLOUDFLARE_API_TOKEN}" || -z "${CLOUDFLARE_ACCOUNT_ID}" || -z "${ZAN_UPDATE_SIGNING_KEY}" ]]; then
-            echo "::warning::Skipping R2 incremental feed publish (set CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, and ZAN_UPDATE_SIGNING_KEY in the 'release' environment to enable)."
-            exit 0
-          fi
           node scripts/release/publish-r2-release.mjs \
             --version "${VER}" \
             --assets-dir release-assets
