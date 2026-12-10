@@ -5482,9 +5482,12 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   let f_center = fx + fw / 2.0
   debug_assert((f_center - 479.0).abs() < 30.0, "CMD+T card must center on full 958pt window (got center=\{f_center})")
 
-  // 2. Type "git", feed 2 history matches, arrow down onto Row 1, passive mouse hover over Row 2 does NOT steal keyboard selection.
+  // 2. Type "git" -> inline autocomplete proposes "github.com/" (Row 0 Visit); ArrowDown x1 previews
+  //    Switch-to-tab GitHub (Row 1 + Switch to tab pill), ArrowDown x2 previews history Row 2; passive mouse hover over "ready" does NOT steal keyboard selection.
   t.type_text("git")
   t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/", "inline autocomplete proposes github.com/ on 'git' (got '\{store.overlay_query_field.text()}')")
+  debug_assert(store.overlay_query_field.selection() == (3, 11), "inline suffix 'hub.com/' selected (3,11)")
   let seq1 = store.omnibox_req_seq.v
   store.omnibox_result_seq.set(seq1)
   store.omnibox_result_query.set("git")
@@ -5495,13 +5498,16 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   t.draw()
   t.key(ui::key_code_down)
   t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1 && store.overlay_query_field.text() == "https://github.com/", "ArrowDown x1 previews Switch-to-tab Row 1")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is Some(_), "Switch to tab pill visible while previewing open tab")
   t.key(ui::key_code_down)
   t.draw()
-  debug_assert(store.overlay_selected_index.get() == 1, "ArrowDown x2 selects Row 1 (got sel=\{store.overlay_selected_index.get()} text='\{store.overlay_query_field.text()}' focused=\{store.overlay_query_field.focused()})")
+  debug_assert(store.overlay_selected_index.get() == 2 && store.overlay_query_field.text() == "https://github.com/example/demo-repo", "ArrowDown x2 selects Row 2 (got sel=\{store.overlay_selected_index.get()} text='\{store.overlay_query_field.text()}' focused=\{store.overlay_query_field.focused()})")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "Switch to tab pill hides on non-tab history row")
   let (rx, ry, rw, rh) = t.get(view::Role::Button, label="ready").rect
   t.move_to(rx + rw / 2.0, ry + rh / 2.0)
   t.run_for(120.0)
-  debug_assert(store.overlay_selected_index.get() == 1, "passive mouse hover over 'ready' must NOT steal keyboard selection")
+  debug_assert(store.overlay_selected_index.get() == 2, "passive mouse hover over 'ready' must NOT steal keyboard selection")
 
   // 3. Same-length omnibox match replacement triggers update via zero-alloc content hash.
   store.omnibox_matches.set([
@@ -5511,14 +5517,25 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   t.draw()
   debug_assert(t.query(view::Role::Button, label="GitLab Issues") is Some(_), "same-length content swap must refresh rendered rows via hash")
 
-  // 4. Same-session Undo still works cleanly!
-  t.run_for(1000.0)
-  t.type_text("hub")
+  // 4. Same-session Undo/Redo survives inline autocomplete & arrow preview without preview consuming/wiping history!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 11, intent: "newTab", ov_scope: "all", initial_query: "" })
   t.draw()
-  debug_assert(store.overlay_query_field.text() == "github", "typed 'github'")
+  t.type_text("git")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/" && store.overlay_query_field.selection() == (3, 11), "precondition: 'git' triggers inline autocomplete")
+  t.run_for(1000.0)
+  t.type_text("h")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/" && store.overlay_query_field.selection() == (4, 11), "continuing 'h' stays autocompleted (4,11)")
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com/", "ArrowDown previews tab without wiping Undo stack")
   t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
   t.draw()
-  debug_assert(store.overlay_query_field.text() == "git", "same-session Cmd+Z Undo works (got '\{store.overlay_query_field.text()}')")
+  debug_assert(store.overlay_query_field.text() == "git" && store.overlay_query_field.selection() == (3, 3), "same-session Cmd+Z Undo across inline autocomplete + arrow preview restores 'git' (got '\{store.overlay_query_field.text()}')")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "gith" && store.overlay_query_field.selection() == (4, 4), "same-session Cmd+Shift+Z Redo restores 'gith' (got '\{store.overlay_query_field.text()}')")
 
   // 5. Cross-Profile Undo/Redo isolation when Profile B opens with the EXACT SAME URL as Profile A's field!
   store.apply_snapshot(parse_snapshot_json(
@@ -6437,4 +6454,153 @@ test "Arc Blank Page Part 2 host view: 3-state Evicted fail-closed across snapsh
   t_empty.draw()
   debug_assert(calls_empty.contains("navigate:{\"url\":\"https://first.example/\"}"), "first new input works after initial no-active-tab: " + calls_empty.join(","))
   t_empty.dispose()
+}
+
+test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, continuous typing, Right-arrow www accept, Switch-to-tab pill, wrap-back, live-tab eviction, and IME cancel" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(17801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  let base_snap = "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Widget\",\"url\":\"http://www.widget.example/deep\",\"spaceId\":\"spA\"},{\"id\":3,\"title\":\"Other\",\"url\":\"https://other.example/notes\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+  store.apply_snapshot(parse_snapshot_json(base_snap))
+  t.run_for(250.0)
+
+  // 1. Typing "wid" autocompletes "widget.example/" (3,15), typing "g" continues smoothly to (4,15), Backspace deletes suffix WITHOUT rebound!
+  t.type_text("wid")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && store.overlay_query_field.selection() == (3, 15), "typing 'wid' autocompletes widget.example/ (3,15)")
+  t.type_text("g")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && store.overlay_query_field.selection() == (4, 15), "continuing typing 'g' replaces selected suffix and re-completes (4,15)")
+  t.key(ui::key_code_backspace)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widg" && store.overlay_query_field.selection() == (4, 4), "Backspace deletes suffix cleanly without rebounding inline completion")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"widg\"}"), "Enter after Backspace submits plain 'widg': " + calls.join(","))
+
+  // 2. Right-arrow accepts hidden www. prefix, ArrowDown previews Switch-to-tab with pill, closing tab 2 evicts and restores accepted http://www.widget.example/!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":true,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Widget\",\"url\":\"http://www.widget.example/deep\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("wid")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widget.example/", "reopened Cmd+L autocompletes widget.example/")
+  t.key(ui::key_code_right)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "www.widget.example/", "Right-arrow materializes hidden www. prefix")
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "http://www.widget.example/deep", "ArrowDown previews Switch-to-tab URL")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is Some(_), "Switch to tab pill shown on dark overlay")
+  debug_assert(t.contrast_faults().length() == 0, "dark overlay with Switch-to-tab pill has 0 contrast faults")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="cmdt-dark-pill")
+  // Tab 2 closes in background -> preview evicts, pill hides, accepted http://www.widget.example/ stays intact!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":true,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "www.widget.example/", "eviction restores accepted draft text")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "eviction hides Switch to tab pill")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("navigate:{\"url\":\"http://www.widget.example/\"}"), "Enter after eviction preserves http:// accepted_url: " + calls.join(","))
+
+  // 3. IME composition cancel over reversed inline selection restores (15,3) cleanly without spurious host queries!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Widget\",\"url\":\"http://www.widget.example/deep\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("wid")
+  t.draw()
+  ui::view_text(3, "", a=15, b=3)
+  t.draw()
+  calls.clear()
+  t.compose("ni")
+  t.draw()
+  ui::view_text(2, "")
+  t.draw()
+  let (ime_a, ime_b) = store.overlay_query_field.selection()
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && (ime_a, ime_b) == (15, 3), "IME cancel restores reversed inline selection (15,3), got text='\{store.overlay_query_field.text()}' sel=(\{ime_a},\{ime_b})")
+  debug_assert(calls.length() == 0, "IME compose + cancel emits 0 host queries: " + calls.join(","))
+
+  // 4. PR #180 R1 P1 #1: Same-session Cmd+Z Undo & Cmd+Shift+Z Redo survive inline autocomplete
+  //    ("wid" -> 1s -> "g" over selected suffix -> Cmd+Z -> "wid" -> Cmd+Z -> "" -> Redo -> "wid").
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("wid")
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && store.overlay_query_field.selection() == (3, 15), "wid autocompletes")
+  t.run_for(1000.0)
+  t.type_text("g")
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && store.overlay_query_field.selection() == (4, 15), "widg autocompletes")
+  calls.clear()
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "wid" && store.overlay_query_field.selection() == (3, 3), "Cmd+Z after inline autocomplete restores 'wid' (3,3), got '\{store.overlay_query_field.text()}'")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "" && store.overlay_query_field.selection() == (0, 0), "second Cmd+Z restores empty draft")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "wid" && store.overlay_query_field.selection() == (3, 3), "Cmd+Shift+Z Redo restores 'wid'")
+
+  // 5. PR #180 R1 P1 #2: Async same-key Calc update ("64" -> "64.0") syncs displayed preview
+  //    AND survives a subsequent unrelated snapshot (darkMode toggle) without losing draft/action!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 5, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("8*8")
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set("8*8")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "8*8", url: "https://search.example/calc", subtitle: "", fill_into_edit: "64", relevance: 1000 }])
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "64", "Down previews initial calc answer 64")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "8*8", url: "https://search.example/calc", subtitle: "", fill_into_edit: "64.0", relevance: 1000 }])
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "64.0", "same-key async calc update refreshes displayed preview to 64.0")
+  let snap5 = store.snapshot.untracked()
+  store.apply_snapshot(SidebarSnapshot::{ ..snap5, dark_mode: !snap5.dark_mode, overlay: OverlayState::{ open: true, seq: 5, intent: "newTab", ov_scope: "all", initial_query: "" }, omnibox_seq: store.omnibox_req_seq.v, omnibox_query: "8*8", omnibox_matches: store.omnibox_matches.untracked() })
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "64.0", "unrelated snapshot keeps updated calc preview 64.0")
+  // Wrap-back still restores original draft "8*8", and re-stepping + Enter copies "64.0".
+  t.key(ui::key_code_up)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "8*8", "wrap-back after async calc update preserves original draft '8*8'")
+  t.key(ui::key_code_down)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("copyText:{\"text\":\"64.0\"}"), "Enter after async calc update + unrelated snapshot copies 64.0: " + calls.join(","))
+
+  // 6. PR #180 R1 P2: Empty-answer Calc row behaves identically on mouse click and Enter (0 RPC, never copies raw URL).
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 6, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("8*8")
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set("8*8")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "", url: "https://search.example/calc", subtitle: "", fill_into_edit: "", relevance: 1000 }])
+  t.draw()
+  calls.clear()
+  t.click(view::Role::Button, label="https://search.example/calc")
+  t.draw()
+  let calc_mouse = calls.join(",")
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("8*8")
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set("8*8")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "", url: "https://search.example/calc", subtitle: "", fill_into_edit: "", relevance: 1000 }])
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_enter)
+  t.draw()
+  let calc_enter = calls.join(",")
+  debug_assert(calc_mouse == "" && calc_enter == "", "empty-answer Calc row must emit identical 0 RPC on click & Enter (mouse='\{calc_mouse}' enter='\{calc_enter}')")
+  t.dispose()
 }
