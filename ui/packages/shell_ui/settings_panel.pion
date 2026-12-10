@@ -172,7 +172,7 @@ fn sp_ascii_lower(s : String) -> String {
 }
 
 let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover profiles rename delete spaces folders favorites chromium settings privacy search downloads"
-let sp_kw_about : String = "about zan browser chromium m159 version license mit source pion invar gpu software update updates check restart delta incremental"
+let sp_kw_about : String = "about zan browser chromium m159 version license mit source pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new inspired by arc & zen browser"
 
 fn sp_kw_shortcuts() -> String {
   let sb = StringBuilder::new()
@@ -510,6 +510,10 @@ fn sp_build_about(parent : view::View, q : () -> String, extra_about~ : Option[(
     sp_row(g, "code-filled", "Source", fn(tr : view::View) -> Unit {
       sp_row_value(tr, fn() { "github.com/AFK-surf/zan" })
     }, group=0)
+    sp_rule(g)
+    sp_row(g, "sparkles-filled", "Inspired by", fn(tr : view::View) -> Unit {
+      sp_row_value(tr, fn() { "Arc & Zen Browser" })
+    }, group=1)
   })
 }
 
