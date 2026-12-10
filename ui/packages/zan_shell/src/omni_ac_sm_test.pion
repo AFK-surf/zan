@@ -1,0 +1,512 @@
+// Exhaustive pure-value transition matrix tests for `omni_ac_sm.pion`.
+// Covers every regression from PR #152 R1/R2, PR #161 R1/R2, and PR #163 R1/R2 structurally.
+
+fn sm_test_tab(id : Int, url : String) -> OmniSmItem {
+  OmniSmItem::{
+    key: "tab:\{id}:\{url}",
+    kind: "switch_tab",
+    preview_text: url,
+    target: "\{id}",
+    is_switch_tab: true,
+  }
+}
+
+fn sm_ac_tab(id : Int, url : String) -> TabItem {
+  mk_ac_tab(id, "", url)
+}
+
+fn sm_ac_match(category : String, url : String, fill : String) -> OmniMatchItem {
+  mk_ac_match(category, url, fill)
+}
+
+fn sm_test_ac(
+  display : String,
+  accepted_display : String,
+  nav_url : String,
+  prefix_u16 : Int,
+  stripped_www : Bool,
+) -> InlineAcResult {
+  InlineAcResult::{
+    display,
+    accepted_display,
+    nav_url,
+    prefix_u16,
+    full_u16: utf16_code_unit_len(display),
+    stripped_www,
+  }
+}
+
+fn sm_submit_str(s : OmniSmSubmit) -> String {
+  match s {
+    OmniSmSubmit::SubmitText(t) => "text:" + t
+    OmniSmSubmit::SubmitSwitchTab(id) => "tab:" + id
+    OmniSmSubmit::SubmitCommand(c) => "cmd:" + c
+    OmniSmSubmit::SubmitCopy(v) => "copy:" + v
+    OmniSmSubmit::SubmitItemUrl(u) => "url:" + u
+  }
+}
+
+test "omni_ac_sm: PR #161 R2 P1 - previewed tab eviction/rename NEVER wipes accepted HTTP draft URL" {
+  let widget_ac = sm_test_ac("widget.example/", "widget.example/", "http://widget.example/", 3, false)
+  let tab_widget = sm_test_tab(10, "http://widget.example/deep")
+  let tab_other = sm_test_tab(20, "https://other.example/notes")
+  let base_both = [tab_widget, tab_other]
+
+  // 1. User types "wid", receives inline proposal "widget.example/" -> http://widget.example/
+  let s0 = omni_sm_reset("", suppress_inline=false)
+  let r1 = omni_sm_on_field_edit(s0, "wid", 3, 3, false, true)
+  let r2 = omni_sm_propose_inline(r1.state, Some(widget_ac), false)
+  debug_assert(sm_submit_str(omni_sm_submit(r2.state, base_both)) == "url:http://widget.example/", "inline Enter submits http origin")
+
+  // 2. Right-Arrow accepts "widget.example/" -> locks draft (text="widget.example/", accepted_url=Some("http://widget.example/"))
+  let r3 = omni_sm_on_field_edit(r2.state, "widget.example/", 15, 15, false, false)
+  debug_assert(r3.state.draft.text == "widget.example/", "accepted draft text")
+  debug_assert(r3.state.draft.accepted_url == Some("http://widget.example/"), "accepted draft preserves http scheme")
+  debug_assert(r3.query_host == Some("widget.example/"), "Right-Arrow dispatches host query for accepted text")
+  debug_assert(sm_submit_str(omni_sm_submit(r3.state, base_both)) == "url:http://widget.example/", "Enter after Right-Arrow submits http://widget.example/")
+
+  // 3. Step Down -> widget tab, Step Down -> other tab (previewing https://other.example/notes)
+  let r4 = omni_sm_step_arrow(r3.state, 1, base_both)
+  let r5 = omni_sm_step_arrow(r4.state, 1, base_both)
+  debug_assert(omni_sm_switch_pill(r5.state, base_both), "Switch-to-tab pill active on previewed tab")
+  debug_assert(sm_submit_str(omni_sm_submit(r5.state, base_both)) == "tab:20", "Enter on previewed tab activates tab 20")
+
+  // 4a. Background closes or renames tab 20 out of base_items while widget tab stays open!
+  let base_only_widget = [tab_widget]
+  let r6 = omni_sm_reconcile(r5.state, base_only_widget, [sm_ac_tab(10, "http://widget.example/deep")], [], false)
+  debug_assert(r6.set_field == Some(("widget.example/", 15, 15)), "evicted preview restores draft text to field")
+  debug_assert(r6.state.draft.accepted_url == Some("http://widget.example/"), "CRITICAL: evicted preview MUST preserve accepted_url")
+  debug_assert(!omni_sm_switch_pill(r6.state, base_only_widget), "Switch-to-tab pill clears on eviction")
+  debug_assert(sm_submit_str(omni_sm_submit(r6.state, base_only_widget)) == "url:http://widget.example/", "Enter after preview eviction STILL submits http://widget.example/")
+
+  // 4b. Control: active ArrowUp back to draft produces the exact same submission!
+  let r_up1 = omni_sm_step_arrow(r5.state, -1, base_both)
+  let r_up2 = omni_sm_step_arrow(r_up1.state, -1, base_both)
+  debug_assert(sm_submit_str(omni_sm_submit(r_up2.state, base_both)) == "url:http://widget.example/", "ArrowUp back to draft submits identical http://widget.example/")
+
+  // 5. HTTPS vs HTTP distinction stays exact!
+  let https_ac = sm_test_ac("widget.example/", "widget.example/", "https://widget.example/", 3, false)
+  let s_https = omni_sm_on_field_edit(omni_sm_propose_inline(r1.state, Some(https_ac), false).state, "widget.example/", 15, 15, false, false)
+  debug_assert(sm_submit_str(omni_sm_submit(s_https.state, [])) == "url:https://widget.example/", "HTTPS accepted origin stays https://")
+
+  // 6. Subsequent user text edit clears accepted_url!
+  let r_edit = omni_sm_on_field_edit(r6.state, "widget.example/x", 16, 16, false, true)
+  debug_assert(r_edit.state.draft.accepted_url is None, "editing accepted text clears accepted_url")
+  debug_assert(sm_submit_str(omni_sm_submit(r_edit.state, base_only_widget)) == "text:widget.example/x", "edited text submits raw text")
+}
+
+test "omni_ac_sm: PR #161 R1 P1 & PR #152 R1/R2 - wrap-back drops synthetic Visit immediately, Visit lock survives rename, closed tab cannot reopen" {
+  let tab_gh = sm_test_tab(11, "https://github.com/org/repo")
+  let ac_tabs_gh = [sm_ac_tab(11, "https://github.com/org/repo")]
+  let base = [tab_gh]
+
+  // Type "git" -> inline github.com/ (visible items = [Visit, tab 11])
+  let s0 = omni_sm_reset("", suppress_inline=false)
+  let r1 = omni_sm_on_field_edit(s0, "git", 3, 3, false, true)
+  let r2 = omni_sm_reconcile(r1.state, base, ac_tabs_gh, [], false)
+  debug_assert(omni_sm_visible_items(r2.state, base).length() == 2, "InlineProposed has synthetic Visit + tab 11")
+
+  // Step Down -> tab 11, Step Up -> Visit (locked!)
+  let r_down = omni_sm_step_arrow(r2.state, 1, base)
+  debug_assert(omni_sm_selected_index(r_down.state, base) == 1, "Down lands on Switch-to-tab")
+  let r_up = omni_sm_step_arrow(r_down.state, -1, base)
+  debug_assert(omni_sm_selected_index(r_up.state, base) == 0, "Up returns to Visit")
+
+  // Unrelated tab title update preserves Visit lock!
+  let r_rename = omni_sm_reconcile(r_up.state, base, ac_tabs_gh, [], false)
+  debug_assert(omni_sm_selected_index(r_rename.state, base) == 0, "unrelated rename keeps Visit locked")
+  debug_assert(sm_submit_str(omni_sm_submit(r_rename.state, base)) == "url:https://github.com/", "Enter submits Visit https://github.com/")
+
+  // Wrap-back to draft (Down -> tab 11, Down -> wrap to Idle) IMMEDIATELY drops synthetic Visit!
+  let r_w1 = omni_sm_step_arrow(r2.state, 1, base)
+  let r_w2 = omni_sm_step_arrow(r_w1.state, 1, base)
+  debug_assert(omni_sm_selected_index(r_w2.state, base) == -1, "wrap-back returns to Idle (-1)")
+  debug_assert(omni_sm_visible_items(r_w2.state, base).length() == 1, "wrap-back IMMEDIATELY drops synthetic Visit")
+  let r_next_no_rename = omni_sm_step_arrow(r_w2.state, 1, base)
+  let r_reconciled = omni_sm_reconcile(r_w2.state, base, ac_tabs_gh, [], false)
+  let r_next_with_rename = omni_sm_step_arrow(r_reconciled.state, 1, base)
+  debug_assert(sm_submit_str(omni_sm_submit(r_next_no_rename.state, base)) == "tab:11", "wrap-back Down+Enter activates tab 11 without rename")
+  debug_assert(sm_submit_str(omni_sm_submit(r_next_with_rename.state, base)) == "tab:11", "wrap-back Down+Enter activates tab 11 with rename")
+
+  // Sole matching tab closes while stepped on it -> Down+Enter CANNOT reopen https://github.com/!
+  let r_closed = omni_sm_reconcile(r_down.state, [], [], [], false)
+  debug_assert(omni_sm_visible_items(r_closed.state, []).length() == 0, "closed sole tab immediately empties visible items")
+  let r_after_close_down = omni_sm_step_arrow(r_closed.state, 1, [])
+  debug_assert(sm_submit_str(omni_sm_submit(r_after_close_down.state, [])) == "text:git", "Enter after sole tab close submits raw 'git', never stale github.com")
+
+  // IME composing guard: background tab close during IME composing MUST NOT overwrite field!
+  let r_ime = omni_sm_reconcile(r_down.state, [], [], [], true)
+  debug_assert(r_ime.set_field is None, "composing=true skips set_field on background eviction")
+  debug_assert(!omni_sm_switch_pill(r_ime.state, []), "Switch-to-tab pill still clears during IME")
+}
+
+test "omni_ac_sm: PR #161 R1 P2 - hidden www prefix preserves logical caret & Shift+Left selection" {
+  let www_ac = sm_test_ac("widget.example/", "www.widget.example/", "http://www.widget.example/", 3, true)
+  let s0 = omni_sm_on_field_edit(omni_sm_reset("", suppress_inline=false), "wid", 3, 3, false, true).state
+  let s1 = omni_sm_propose_inline(s0, Some(www_ac), false).state
+
+  let r_left = omni_sm_on_field_edit(s1, "widget.example/", 3, 3, false, false)
+  debug_assert(r_left.set_field == Some(("www.widget.example/", 7, 7)), "Left-Arrow shifts caret by +4 for www.")
+  debug_assert(r_left.state.draft.accepted_url == Some("http://www.widget.example/"), "preserves http://www.widget.example/")
+
+  let r_sleft = omni_sm_on_field_edit(s1, "widget.example/", 3, 14, false, false)
+  debug_assert(r_sleft.set_field == Some(("www.widget.example/", 7, 18)), "Shift+Left shifts partial selection by +4")
+
+  let r_right = omni_sm_on_field_edit(s1, "widget.example/", 15, 15, false, false)
+  debug_assert(r_right.set_field == Some(("www.widget.example/", 19, 19)), "Right-Arrow lands at end 19")
+
+  let r_all = omni_sm_on_field_edit(s1, "widget.example/", 0, 15, false, false)
+  debug_assert(r_all.set_field == Some(("www.widget.example/", 0, 19)), "select-all stays (0, 19)")
+  let r_home = omni_sm_on_field_edit(s1, "widget.example/", 0, 0, false, false)
+  debug_assert(r_home.set_field == Some(("www.widget.example/", 0, 0)), "Home stays at start (0, 0)")
+
+  let r_del = omni_sm_on_field_edit(s1, "wid", 3, 3, true, true)
+  debug_assert(r_del.state.draft.accepted_url is None, "delete clears accepted_url")
+  let r_reprop = omni_sm_propose_inline(r_del.state, Some(www_ac), false)
+  debug_assert(r_reprop.set_field is None, "suppressed after delete does not re-propose")
+}
+
+test "omni_ac_sm: PR #163 R1/R2 regressions - exact matcher Visit liveness, IME pending-restore selection guard, Home/mid-caret, transient clear, reverse selection, origin dedup" {
+  let ac_widget = sm_ac_tab(71, "http://www.widget.example/team")
+  let m_wide = sm_ac_match("history", "https://wide.example/", "wide.example/")
+  let tab_widget = sm_test_tab(71, "http://www.widget.example/team")
+
+  // 1. Locked Visit survives higher-ranked incoming match while live source tab remains open.
+  let s_wid = omni_sm_on_field_edit(omni_sm_reset("", suppress_inline=false), "wid", 3, 3, false, true).state
+  let s_prop = omni_sm_reconcile(s_wid, [tab_widget], [ac_widget], [], false).state
+  let s_lock = omni_sm_step_arrow(omni_sm_step_arrow(s_prop, 1, [tab_widget]).state, -1, [tab_widget]).state
+  let s_rank = omni_sm_reconcile(s_lock, [tab_widget], [ac_widget], [m_wide], false).state
+  debug_assert(sm_submit_str(omni_sm_submit(s_rank, [tab_widget])) == "url:http://www.widget.example/", "locked Visit keeps live source despite higher-ranked match")
+
+  // 2. Sibling path (/guide vs /guidebook), query prefix (?v=alpha vs ?v=alphabet), searchSuggest, and cross-scheme NEVER revive vanished Visit!
+  let lock_visit = fn(q : String, url : String) -> OmniAcState {
+    let t = sm_test_tab(11, url)
+    let p = omni_sm_reconcile(omni_sm_reset(q, suppress_inline=false), [t], [sm_ac_tab(11, url)], [], false)
+    omni_sm_step_arrow(omni_sm_step_arrow(p.state, 1, [t]).state, -1, [t]).state
+  }
+  let l_path = lock_visit("docs.example/gu", "https://docs.example/guide")
+  let r_sib = omni_sm_reconcile(l_path, [sm_test_tab(24, "https://docs.example/guidebook")], [sm_ac_tab(24, "https://docs.example/guidebook")], [], false)
+  debug_assert(sm_submit_str(omni_sm_submit(r_sib.state, [sm_test_tab(24, "https://docs.example/guidebook")])) == "text:docs.example/gu", "/guidebook cannot keep /guide alive")
+  // Control: exact same target tab keeps Visit alive, while different scheme evicts it.
+  let r_exact = omni_sm_reconcile(l_path, [sm_test_tab(92, "https://docs.example/guide")], [sm_ac_tab(92, "https://docs.example/guide")], [], false)
+  debug_assert(sm_submit_str(omni_sm_submit(r_exact.state, [sm_test_tab(92, "https://docs.example/guide")])) == "url:https://docs.example/guide", "exact source keeps Visit alive")
+  let r_scheme = omni_sm_reconcile(l_path, [sm_test_tab(93, "http://docs.example/guide")], [sm_ac_tab(93, "http://docs.example/guide")], [], false)
+  debug_assert(sm_submit_str(omni_sm_submit(r_scheme.state, [sm_test_tab(93, "http://docs.example/guide")])) == "text:docs.example/gu", "http scheme cannot keep https Visit alive")
+
+  let l_query = lock_visit("docs.example/p?v=a", "https://docs.example/p?v=alpha")
+  let r_q = omni_sm_reconcile(l_query, [sm_test_tab(23, "https://docs.example/p?v=alphabet")], [sm_ac_tab(23, "https://docs.example/p?v=alphabet")], [], false)
+  debug_assert(sm_submit_str(omni_sm_submit(r_q.state, [sm_test_tab(23, "https://docs.example/p?v=alphabet")])) == "text:docs.example/p?v=a", "?v=alphabet cannot keep ?v=alpha alive")
+
+  let l_goo = lock_visit("goo", "https://www.google.com/")
+  let search_url = "https://www.google.com/search?q=good+morning"
+  let search_row = OmniSmItem::{ key: "navigate:" + search_url, kind: "navigate", preview_text: "good morning", target: search_url, is_switch_tab: false }
+  let r_search = omni_sm_reconcile(l_goo, [search_row], [], [sm_ac_match("searchSuggest", search_url, "good morning")], false)
+  debug_assert(sm_submit_str(omni_sm_submit(r_search.state, [search_row])) == "text:goo", "searchSuggest alone cannot keep google Visit alive")
+
+  // 3. Real Invar Field + Tester: pending_field_restore ignores selection-only edits during IME & after cancel before snapshot, while genuine commit wins!
+  let run_ime_case = fn(commit : Bool, move_before_cancel : Bool) -> (String, String, Bool) {
+    let row = sm_test_tab(82, "https://other.example/review")
+    let s_acc = omni_sm_reconcile(
+      omni_sm_on_field_edit(s_prop, "widget.example/", 15, 15, false, false).state,
+      [row],
+      [ac_widget, sm_ac_tab(82, "https://other.example/review")],
+      [],
+      false,
+    ).state
+    let st = signals::ref_new(omni_sm_step_arrow(s_acc, 1, [row]).state)
+    let queried = signals::ref_new(false)
+    let fld = ui::Field::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = ui::field(root, fld, max_lines=1, label="IME", edit=fn(e : ui::FieldEdit) {
+        let r = omni_sm_on_field_edit(st.v, e.now, e.selection.0, e.selection.1, false, e.now != e.was, composing=fld.composing())
+        if st.v.pending_field_restore && e.was == e.now && r.query_host is Some(_) {
+          queried.v = true
+        }
+        st.v = r.state
+      })
+    })
+    t.click(view::Role::TextField, label="IME")
+    fld.set(row.preview_text)
+    t.compose("ni")
+    let gone = omni_sm_reconcile(st.v, [], [], [], true)
+    debug_assert(gone.state.pending_field_restore && gone.set_field is None, "eviction deferred while composing")
+    st.v = gone.state
+    if commit {
+      t.type_text("你")
+    } else {
+      if move_before_cancel { ui::view_text(3, "", a=1, b=1) }
+      ui::view_text(2, "")
+      if !move_before_cancel { t.key(3) }
+    }
+    let settled = omni_sm_reconcile(st.v, [], [], [], fld.composing())
+    match settled.set_field { Some((s, _, _)) => fld.set(s); None => () }
+    let out = (fld.text(), sm_submit_str(omni_sm_submit(settled.state, [])), queried.v)
+    t.dispose()
+    out
+  }
+  let (sh1, sub1, q1) = run_ime_case(false, true)
+  debug_assert(!q1 && sh1 == "www.widget.example/" && sub1 == "url:http://www.widget.example/", "selection during preedit preserves accepted draft")
+  let (sh2, sub2, q2) = run_ime_case(false, false)
+  debug_assert(!q2 && sh2 == "www.widget.example/" && sub2 == "url:http://www.widget.example/", "cancel then Left before snapshot preserves accepted draft")
+  let (sh3, sub3, _) = run_ime_case(true, false)
+  debug_assert(sh3 == "https://other.example/review你" && sub3 == "text:" + sh3, "real IME commit supersedes pending restore")
+
+  // 3b. PR #168 R1 P1: selected preview text followed by preedit start/update (Invar delete_selection() emits e.now != e.was while composing==true) and cancel MUST restore accepted draft with 0 host queries!
+  let run_selected_preedit_cancel = fn(evict_before_select : Bool) -> (String, Int) {
+    let row = sm_test_tab(82, "https://other.example/review")
+    let s_acc = omni_sm_reconcile(
+      omni_sm_on_field_edit(s_prop, "widget.example/", 15, 15, false, false).state,
+      [row],
+      [ac_widget, sm_ac_tab(82, "https://other.example/review")],
+      [],
+      false,
+    ).state
+    let st = signals::ref_new(omni_sm_step_arrow(s_acc, 1, [row]).state)
+    let queries : Array[String] = []
+    let fld = ui::Field::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = ui::field(root, fld, max_lines=1, label="IME2", edit=fn(e : ui::FieldEdit) {
+        let r = omni_sm_on_field_edit(st.v, e.now, e.selection.0, e.selection.1, false, e.now != e.was, composing=fld.composing())
+        match r.query_host { Some(q) => queries.push(q); None => () }
+        st.v = r.state
+      })
+    })
+    t.click(view::Role::TextField, label="IME2")
+    fld.set(row.preview_text)
+    if evict_before_select {
+      t.compose("n")
+      st.v = omni_sm_reconcile(st.v, [], [], [], fld.composing()).state
+      debug_assert(st.v.pending_field_restore, "precondition pending restore while composing")
+      ui::view_text(3, "", a=0, b=5)
+      t.compose("ni")
+    } else {
+      ui::view_text(3, "", a=0, b=5)
+      t.compose("ni")
+      st.v = omni_sm_reconcile(st.v, [], [], [], fld.composing()).state
+    }
+    debug_assert(fld.composing(), "preedit active without commit")
+    ui::view_text(2, "")
+    let settled = omni_sm_reconcile(st.v, [], [], [], fld.composing())
+    let sub = sm_submit_str(omni_sm_submit(settled.state, []))
+    t.dispose()
+    (sub, queries.length())
+  }
+  let (sp1, qn1) = run_selected_preedit_cancel(true)
+  debug_assert(sp1 == "url:http://www.widget.example/" && qn1 == 0, "evict -> select -> preedit update -> cancel restores http URL with 0 queries: " + sp1)
+  let (sp2, qn2) = run_selected_preedit_cancel(false)
+  debug_assert(sp2 == "url:http://www.widget.example/" && qn2 == 0, "select -> start composition -> evict -> cancel restores http URL with 0 queries: " + sp2)
+
+  // 3c. PR #168 R2 P1: preedit cancel while candidate stays ALIVE reconciles visible field, selection, and Enter across ALL 3 phases (InlineProposed, Idle accepted, Stepping) with 0 queries!
+  let run_live_cancel = fn(mode : Int, commit : Bool) -> (String, String, String, Int) {
+    let row = sm_test_tab(82, "https://other.example/review")
+    let live_tabs = [ac_widget, sm_ac_tab(82, "https://other.example/review")]
+    let prop = omni_sm_reconcile(omni_sm_reset("wid", suppress_inline=false), [row], live_tabs, [], false)
+    let acc = omni_sm_on_field_edit(prop.state, "widget.example/", 15, 15, false, false).state
+    let step = omni_sm_step_arrow(acc, 1, [row])
+    let init_st = if mode == 0 { prop.state } else if mode == 1 { acc } else { step.state }
+    let st = signals::ref_new(init_st)
+    let fld = ui::Field::new()
+    let qs : Array[String] = []
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = ui::field(root, fld, max_lines=1, label="LiveIME", edit=fn(e : ui::FieldEdit) {
+        let r = omni_sm_on_field_edit(st.v, e.now, e.selection.0, e.selection.1, false, e.now != e.was, composing=fld.composing())
+        st.v = r.state
+        match r.query_host { Some(s) => qs.push(s); None => () }
+      })
+    })
+    let apply = fn(r : OmniSmStepResult) {
+      st.v = r.state
+      match r.set_field { Some((s, a, b)) => { fld.set(s); fld.pick(a, b) }; None => () }
+    }
+    t.click(view::Role::TextField, label="LiveIME")
+    if mode == 0 {
+      apply(prop)
+    } else if mode == 1 {
+      fld.set(acc.draft.text)
+      ui::view_text(3, "", a=0, b=5)
+    } else {
+      apply(step)
+      ui::view_text(3, "", a=0, b=5)
+    }
+    let before = fld.text()
+    t.compose("ni")
+    apply(omni_sm_reconcile(st.v, [row], live_tabs, [], true))
+    if commit {
+      t.type_text("你")
+    } else {
+      ui::view_text(2, "")
+      apply(omni_sm_reconcile(st.v, [row], live_tabs, [], false))
+    }
+    let out = (before, fld.text(), sm_submit_str(omni_sm_submit(st.v, [row])), qs.length())
+    t.dispose()
+    out
+  }
+  let (b0, a0, e0, q0) = run_live_cancel(0, false)
+  debug_assert(a0 == b0 && e0 == "url:http://www.widget.example/" && q0 == 0, "live inline cancel restores field+Enter with 0 queries: " + a0 + " / " + e0)
+  let (b1, a1, e1, q1c) = run_live_cancel(1, false)
+  debug_assert(a1 == b1 && e1 == "url:http://www.widget.example/" && q1c == 0, "live accepted cancel restores field+Enter with 0 queries: " + a1 + " / " + e1)
+  let (b2, a2, e2, q2c) = run_live_cancel(2, false)
+  debug_assert(a2 == b2 && e2 == "tab:82" && q2c == 0, "live stepping cancel restores preview+Enter with 0 queries: " + a2 + " / " + e2)
+  let (_, ac0, ec0, qc0) = run_live_cancel(0, true)
+  debug_assert(ac0 == "wid你" && ec0 == "text:wid你" && qc0 == 1, "live inline commit keeps committed text with 1 query: " + ac0 + " / " + ec0)
+
+  // 3c2. PR #171 R1 P1 & P2: (a) Idle middle-selection preedit cancel preserves (1,2) & caret_at_end=false across repeated refreshes (no spurious Visit!), and (b) cancel then Left before next reconcile in InlineProposed emits 0 queries for both live & withdrawn sources!
+  let run_pending_cancel = fn(inline : Bool, move_left : Bool, source_lives : Bool, commit : Bool) -> String {
+    let sources = [ac_widget]
+    let st = signals::ref_new(omni_sm_reset("wid", suppress_inline=false))
+    let fld = ui::Field::new()
+    let qs : Array[String] = []
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = ui::field(root, fld, label="PendIME", max_lines=1, edit=fn(e : ui::FieldEdit) {
+        let r = omni_sm_on_field_edit(st.v, e.now, e.selection.0, e.selection.1, false, e.now != e.was, composing=fld.composing())
+        st.v = r.state
+        match r.query_host { Some(q) => qs.push(q); None => () }
+      })
+    })
+    let apply = fn(r : OmniSmStepResult) {
+      st.v = r.state
+      match r.set_field { Some((s, a, b)) => { fld.set(s); fld.pick(a, b) }; None => () }
+    }
+    t.click(view::Role::TextField, label="PendIME")
+    fld.set("wid")
+    if inline {
+      apply(omni_sm_reconcile(st.v, [], sources, [], false))
+    } else {
+      ui::view_text(3, "", a=1, b=2)
+    }
+    t.compose("ni")
+    let live = if source_lives { sources } else { [] }
+    apply(omni_sm_reconcile(st.v, [], live, [], true))
+    if commit { t.type_text("你") } else { ui::view_text(2, "") }
+    if move_left { t.key(3) }
+    apply(omni_sm_reconcile(st.v, [], live, [], false))
+    apply(omni_sm_reconcile(st.v, [], live, [], false))
+    let sel = fld.selection()
+    let out = fld.text() + "|" + sm_submit_str(omni_sm_submit(st.v, [])) + "|q=\{qs.length()}|sel=\{sel.0},\{sel.1}"
+    t.dispose()
+    out
+  }
+  debug_assert(run_pending_cancel(true, true, true, false) == "widget.example/|url:http://www.widget.example/|q=0|sel=3,15", "live inline cancel + Left before snapshot emits 0 queries")
+  debug_assert(run_pending_cancel(true, true, false, false) == "wid|text:wid|q=0|sel=3,3", "withdrawn inline cancel + Left before snapshot emits 0 queries")
+  debug_assert(run_pending_cancel(false, false, true, false) == "wid|text:wid|q=0|sel=1,2", "Idle mid-selection cancel preserves (1,2) & raw text Enter across repeated refreshes")
+  debug_assert(run_pending_cancel(true, false, true, true) == "wid你|text:wid你|q=1|sel=4,4", "real commit emits 1 query")
+
+  // 3c3. Invar #874 regression: empty setMarkedText (kind=1, text="") and idle unmark (kind=2, text="") preserve selected inline suffix without deleting it!
+  let fld_ime = ui::Field::new()
+  let st_ime = signals::ref_new(omni_sm_reset("wid", suppress_inline=false))
+  let t_ime = ui::Tester::tree(fn(root : view::View) {
+    let _ = ui::field(root, fld_ime, label="EmptyIME", max_lines=1, edit=fn(e : ui::FieldEdit) {
+      let r = omni_sm_on_field_edit(st_ime.v, e.now, e.selection.0, e.selection.1, false, e.now != e.was, composing=fld_ime.composing())
+      st_ime.v = r.state
+    })
+  })
+  t_ime.click(view::Role::TextField, label="EmptyIME")
+  fld_ime.set("wid")
+  let r_ime0 = omni_sm_reconcile(st_ime.v, [], [ac_widget], [], false)
+  st_ime.v = r_ime0.state
+  match r_ime0.set_field { Some((s, a, b)) => { fld_ime.set(s); fld_ime.pick(a, b) }; None => () }
+  ui::view_text(1, "")
+  ui::view_text(2, "")
+  debug_assert(fld_ime.text() == "widget.example/" && fld_ime.selection() == (3, 15), "empty IME preedit/unmark preserves selected inline proposal: " + fld_ime.text())
+  t_ime.dispose()
+
+  // 3d. Calculator row submits SubmitCopy (preserving clipboard copy semantics on wiring).
+  let calc_row = OmniSmItem::{ key: "calc:2", kind: "calc", preview_text: "2", target: "2", is_switch_tab: false }
+  let s_calc = omni_sm_step_arrow(omni_sm_reset("1+1"), 1, [calc_row]).state
+  debug_assert(sm_submit_str(omni_sm_submit(s_calc, [calc_row])) == "copy:2", "calc row returns SubmitCopy")
+
+  // 4. Home caret (0,0) and mid-string insert (2,2) reject late inline proposals.
+  let s_home = omni_sm_on_field_edit(s_wid, "wid", 0, 0, false, false).state
+  let r_home_late = omni_sm_reconcile(s_home, [], [ac_widget], [], false)
+  debug_assert(r_home_late.set_field is None && sm_submit_str(omni_sm_submit(r_home_late.state, [])) == "text:wid", "Home rejects late autocomplete")
+  let s_mid = omni_sm_on_field_edit(omni_sm_reset("wd"), "wid", 2, 2, false, true).state
+  let r_mid_late = omni_sm_reconcile(s_mid, [], [ac_widget], [], false)
+  debug_assert(r_mid_late.set_field is None && sm_submit_str(omni_sm_submit(r_mid_late.state, [])) == "text:wid", "mid-caret rejects late autocomplete")
+
+  // 5. Transient upstream empty does NOT permanently suppress later fresh autocomplete.
+  let s_empty = omni_sm_reconcile(s_prop, [], [], [], false).state
+  let r_later = omni_sm_reconcile(s_empty, [], [], [m_wide], false)
+  debug_assert(sm_submit_str(omni_sm_submit(r_later.state, [])) == "url:https://wide.example/", "later match applies after transient empty")
+
+  // 6. Reverse select-all (15,0) keeps direction (19,0), and reversed exact suffix (15,3) keeps InlineProposed active!
+  let r_rev_all = omni_sm_on_field_edit(s_prop, "widget.example/", 15, 0, false, false)
+  debug_assert(r_rev_all.set_field == Some(("www.widget.example/", 19, 0)), "reverse select-all preserves direction")
+  let r_rev_sfx = omni_sm_on_field_edit(s_prop, "widget.example/", 15, 3, false, false)
+  debug_assert(r_rev_sfx.set_field is None && r_rev_sfx.query_host is None && r_rev_sfx.state.phase is OmniAcPhase::InlineProposed(_), "reversed exact suffix keeps proposal active")
+
+  // 7. Origin-URL history navigate row deduplicates against synthetic Row 0 Visit (while Switch-to-tab stays) and returns after wrap!
+  let hist_origin = OmniSmItem::{ key: "history:https://wide.example/", kind: "navigate", preview_text: "wide.example/", target: "https://wide.example/", is_switch_tab: false }
+  let tab_origin = sm_test_tab(9, "https://wide.example/")
+  let rows = [hist_origin, tab_origin]
+  let s_wide = omni_sm_reconcile(s_wid, rows, [sm_ac_tab(9, "https://wide.example/")], [m_wide], false).state
+  let vis = omni_sm_visible_items(s_wide, rows)
+  debug_assert(vis.length() == 2 && vis[0].kind == "visit" && vis[1].is_switch_tab, "dedups same-URL navigate row while keeping Switch-to-tab")
+  let d1 = omni_sm_step_arrow(s_wide, 1, rows)
+  let wrap = omni_sm_step_arrow(d1.state, 1, rows)
+  let first = omni_sm_step_arrow(wrap.state, 1, rows)
+  debug_assert(omni_sm_visible_items(wrap.state, rows).length() == 2 && sm_submit_str(omni_sm_submit(first.state, rows)) == "url:https://wide.example/", "original navigation returns after wrap")
+
+  // 8. PR #177 R1 Astra probes: (a) IME cancel preserves reversed inline suffix (15,3) and preview selection (5,1) with 0 extra queries;
+  //    (b) wrap-back and eviction preserve draft_sel (3,1); (c) stale Switch-to-tab URL in `tabs` is evicted cleanly.
+  let run_r1_ime = fn(is_stepping : Bool) -> String {
+    let fld = ui::Field::new()
+    let st = signals::ref_new(omni_sm_reset("", suppress_inline=false))
+    let qs : Array[String] = []
+    let row = sm_test_tab(7, "https://other.example/")
+    let live_row = sm_ac_tab(7, "https://other.example/")
+    let src = sm_ac_tab(2, "http://www.widget.example/deep")
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = ui::field(root, fld, max_lines=1, label="r1probe", edit=fn(e : ui::FieldEdit) {
+        let r = omni_sm_on_field_edit(st.v, e.now, e.selection.0, e.selection.1, false, e.now != e.was, composing=fld.composing())
+        st.v = r.state
+        match r.query_host { Some(q) => qs.push(q); None => () }
+      })
+    })
+    let apply = fn(r : OmniSmStepResult) {
+      st.v = r.state
+      match r.set_field { Some((s, a, b)) => { fld.set(s); fld.pick(a, b) }; None => () }
+    }
+    t.click(view::Role::TextField, label="r1probe")
+    t.type_text("wid")
+    apply(omni_sm_reconcile(st.v, [row], [src, live_row], [], false))
+    if !is_stepping {
+      ui::view_text(3, "", a=15, b=3)
+      ui::view_text(1, "")
+      ui::view_text(2, "")
+    } else {
+      apply(omni_sm_step_arrow(st.v, 1, [row]))
+      ui::view_text(3, "", a=5, b=1)
+    }
+    t.compose("ni")
+    apply(omni_sm_reconcile(st.v, [row], [src, live_row], [], true))
+    ui::view_text(2, "")
+    apply(omni_sm_reconcile(st.v, [row], [src, live_row], [], false))
+    let (a, b) = fld.selection()
+    let out = fld.text() + "|sel=\{a},\{b}|q=\{qs.length()}|" + sm_submit_str(omni_sm_submit(st.v, [row]))
+    t.dispose()
+    out
+  }
+  debug_assert(run_r1_ime(false) == "widget.example/|sel=15,3|q=1|url:http://www.widget.example/", "IME cancel preserves reversed inline suffix (15,3)")
+  debug_assert(run_r1_ime(true) == "https://other.example/|sel=5,1|q=1|tab:7", "IME cancel preserves Stepping preview selection (5,1)")
+
+  let r1_row = sm_test_tab(7, "https://other.example/")
+  let r1_live = sm_ac_tab(7, "https://other.example/")
+  let r1_newer = sm_ac_tab(7, "https://new.example/")
+  let r1_other = sm_ac_tab(8, "https://other.example/")
+  let r1_orig = omni_sm_on_field_edit(omni_sm_reset("abcd"), "abcd", 3, 1, false, false).state
+  let r1_step = omni_sm_step_arrow(r1_orig, 1, [r1_row]).state
+  let r1_wrap = omni_sm_step_arrow(r1_step, 1, [r1_row])
+  let r1_evict = omni_sm_reconcile(r1_step, [], [], [], false)
+  let r1_kept = omni_sm_reconcile(r1_step, [r1_row], [r1_live], [], false)
+  let r1_closed = omni_sm_reconcile(r1_step, [r1_row], [], [], false)
+  let r1_other_id = omni_sm_reconcile(r1_step, [r1_row], [r1_other], [], false)
+  let r1_stale = omni_sm_reconcile(r1_step, [r1_row], [r1_newer], [], false)
+  let r1_reselected = omni_sm_step_arrow(r1_stale.state, 1, [r1_row])
+  debug_assert(r1_wrap.state.draft_sel == (3, 1) && r1_wrap.set_field == Some(("abcd", 3, 1)), "wrap-back preserves draft_sel (3,1)")
+  debug_assert(r1_evict.state.draft_sel == (3, 1) && r1_evict.set_field == Some(("abcd", 3, 1)), "eviction preserves draft_sel (3,1)")
+  debug_assert(sm_submit_str(omni_sm_submit(r1_kept.state, [r1_row])) == "tab:7", "live tab id+URL keeps Switch-to-tab active")
+  debug_assert(sm_submit_str(omni_sm_submit(r1_closed.state, [r1_row])) == "text:abcd" && !omni_sm_switch_pill(r1_closed.state, [r1_row]) && r1_closed.set_field == Some(("abcd", 3, 1)), "closed tab evicted even when stale visible row remains")
+  debug_assert(sm_submit_str(omni_sm_submit(r1_other_id.state, [r1_row])) == "text:abcd" && !omni_sm_switch_pill(r1_other_id.state, [r1_row]), "different tab ID with same URL cannot keep stale Switch-to-tab alive")
+  debug_assert(sm_submit_str(omni_sm_submit(r1_stale.state, [r1_row])) == "text:abcd" && r1_stale.set_field == Some(("abcd", 3, 1)), "stale Switch-to-tab URL in tabs falls back to draft")
+  debug_assert(sm_submit_str(omni_sm_submit(r1_reselected.state, [r1_row])) == "text:abcd" && !omni_sm_switch_pill(r1_reselected.state, [r1_row]), "ArrowDown on stale visible rows cannot re-select closed or navigated tab")
+}
