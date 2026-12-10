@@ -6183,3 +6183,258 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
   t_r2.dispose()
   lg::set_dark(None)
 }
+
+test "Arc Blank Page Part 2 host view: 3-state Evicted fail-closed across snapshots, omniboxStop on blank tab switch, exact about:blank boundary, host darkMode sync, and Calc copyText" {
+  // 0. Exact about:blank boundary parity with C++ zan_toast_policy.h:212.
+  debug_assert(ntp_is_blank_url("about:blank") && ntp_is_blank_url("about:blank/") && ntp_is_blank_url("about:blank?q=1") && ntp_is_blank_url("about:blank#frag") && ntp_is_blank_url("about:blank/?q=1") && ntp_is_blank_url("about:blank/#frag"), "valid about:blank forms are blank")
+  debug_assert(!ntp_is_blank_url("about:blank/path"), "about:blank/path is a regular URL, NOT blank")
+  debug_assert(ntp_is_blank_url("chrome-native://newtab/") && ntp_is_blank_url("chrome://new-tab-page/"), "internal NTP URLs are blank")
+
+  let calls : Array[String] = []
+  let store = SidebarStore::new(15301, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store) }, w=1280.0, h=760.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":99,\"activeUrl\":\"about:blank#frag\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":3,\"title\":\"Gamma\",\"url\":\"https://gamma.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":4,\"title\":\"BlankPath\",\"url\":\"about:blank/path\",\"spaceId\":\"sp-work\"},{\"id\":98,\"title\":\"Native NewTab\",\"url\":\"chrome-native://newtab/\",\"spaceId\":\"sp-work\"},{\"id\":99,\"title\":\"Blank Frag\",\"url\":\"about:blank#frag\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.run_for(250.0)
+
+  // 1. Standalone per-store darkMode model sync (without clobbering process-global lg::is_dark) + exact C++ about:blank/newtab parity.
+  let probe_m = zan_store_to_shell_model(store, fn() { true }, fn() { shell_ui::ExclusiveState::empty() }, ui::Field::new(), fn() { proto::OmniSuggestState::empty() })
+  debug_assert(!probe_m.dark() && t.contrast_faults().length() == 0, "Light host darkMode sync & contrast=0")
+  debug_assert(t.query(view::Role::Button, label="BlankPath") is Some(_), "about:blank/path stays listed as regular tab")
+  debug_assert(t.query(view::Role::Button, label="Native NewTab") is None && t.query(view::Role::Button, label="Blank Frag") is None, "blank/current tabs excluded")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":true,\"activeTabId\":99,\"activeUrl\":\"about:blank#frag\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":4,\"title\":\"MixedBlank\",\"url\":\"about:BLANK\",\"spaceId\":\"sp-work\"},{\"id\":5,\"title\":\"PortNewTab\",\"url\":\"chrome://newtab:123/\",\"spaceId\":\"sp-work\"},{\"id\":99,\"title\":\"Blank Frag\",\"url\":\"about:blank#frag\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  lg::set_dark(Some(false))
+  t.draw()
+  debug_assert(probe_m.dark() && !lg::is_dark() && t.contrast_faults().length() == 0, "Dark host darkMode sync works via per-surface dark_by under global Light with contrast=0")
+  debug_assert(t.query(view::Role::Button, label="MixedBlank") is Some(_) && t.query(view::Role::Button, label="PortNewTab") is Some(_), "about:BLANK and chrome://newtab:123/ must stay regular tabs per C++ zan_toast_policy.h")
+  lg::set_dark(None)
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":99,\"activeUrl\":\"about:blank#frag\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":3,\"title\":\"Gamma\",\"url\":\"https://gamma.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":99,\"title\":\"Blank Frag\",\"url\":\"about:blank#frag\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  debug_assert(!probe_m.dark(), "store model returns to Light on darkMode=false")
+
+  // 1b. Two simultaneous NTP stores keep independent dark() states.
+  let store_b = SidebarStore::new(15302, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let probe_b = zan_store_to_shell_model(store_b, fn() { true }, fn() { shell_ui::ExclusiveState::empty() }, ui::Field::new(), fn() { proto::OmniSuggestState::empty() })
+  store_b.apply_snapshot(parse_snapshot_json("{\"windowId\":\"w-ntp2-b\",\"activeTabId\":101,\"darkMode\":true}"))
+  debug_assert(!probe_m.dark() && probe_b.dark(), "two NTP stores must keep independent dark() states")
+
+  // 2. Explicit deselection via Up from Row 0 persists as `Cleared` across identical snapshots (Enter stays 0 RPC).
+  t.click(view::Role::TextField, label="Search or Enter URL")
+  t.key(ui::key_code_up)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.length() == 0, "Up from Row 0 clears selection so Enter emits 0 RPCs: " + calls.join(","))
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":99,\"activeUrl\":\"about:blank#frag\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":3,\"title\":\"Gamma\",\"url\":\"https://gamma.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":99,\"title\":\"Blank Frag\",\"url\":\"about:blank#frag\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.length() == 0, "identical snapshot must preserve explicit Cleared state (no re-selection): " + calls.join(","))
+
+  // 2b. Open Settings emits real C++ RPC `openCommandOverlay`.
+  calls.clear()
+  t.click(view::Role::Button, label="Open Settings")
+  t.draw()
+  debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "Open Settings emits openCommandOverlay: " + calls.join(","))
+  // Restore Row 0 (Alpha) via Escape before proceeding to step 3 (Down -> Beta).
+  t.click(view::Role::TextField, label="Search or Enter URL")
+  t.key(ui::key_escape)
+  t.draw()
+
+  // 3. Evicted fail-closed across MULTIPLE subsequent snapshots on empty query (Alpha stays unselected, Enter emits 0 RPCs!).
+  t.click(view::Role::TextField, label="Search or Enter URL")
+  t.key(ui::key_code_down)
+  t.draw()
+  // Close Beta (id=2), then push a SECOND identical snapshot (Astra R2 exact case!).
+  let snap_no_beta = "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":99,\"activeUrl\":\"about:blank#frag\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":3,\"title\":\"Gamma\",\"url\":\"https://gamma.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":99,\"title\":\"Blank Frag\",\"url\":\"about:blank#frag\",\"spaceId\":\"sp-work\"}]}"
+  store.apply_snapshot(parse_snapshot_json(snap_no_beta))
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(snap_no_beta))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.length() == 0, "Evicted state must persist across repeated snapshots and fail-closed on Enter: " + calls.join(","))
+
+  // 4. Evicted fail-closed on NON-EMPTY query ("Beta" -> ArrowDown onto Beta -> Beta closes -> Enter must NOT navigate to "Beta"!;
+  //    then pressing Down with 0 rows clears Evicted -> Default so Enter navigates to "Beta"!).
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":99,\"activeUrl\":\"about:blank#frag\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://beta.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":99,\"title\":\"Blank Frag\",\"url\":\"about:blank#frag\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  t.type_text("Beta")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(snap_no_beta))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.length() == 0, "Evicted SwitchTab on non-empty query must fail-closed (no navigate): " + calls.join(","))
+  t.key(ui::key_code_down)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("navigate:{\"url\":\"Beta\"}"), "Down with 0 rows must clear Evicted so Enter navigates: " + calls.join(","))
+
+  // 5. Standalone omnibox Calc row emits copyText (not navigate), AND switching blank tab (99 -> 100) emits `omniboxStop` + clears draft & Undo!
+  t.key(ui::key_escape)
+  t.draw()
+  t.type_text("2+2")
+  t.draw()
+  let req_c = store.omnibox_req_seq.v
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":99,\"activeUrl\":\"about:blank#frag\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":99,\"title\":\"Blank Frag\",\"url\":\"about:blank#frag\",\"spaceId\":\"sp-work\"}],\"omnibox\":{\"seq\":\{req_c},\"query\":\"2+2\",\"matches\":[{\"category\":\"calc\",\"title\":\"= 4\",\"url\":\"https://search.example.org/?q=2%2B2\",\"subtitle\":\"Calculator\",\"fillIntoEdit\":\"4\",\"relevance\":1300}]}}",
+  ))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_down)
+  t.draw()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("copyText:{\"text\":\"4\"}"), "Calc row emits copyText: " + calls.join(","))
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":100,\"activeUrl\":\"chrome://new-tab-page/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":100,\"title\":\"New Tab\",\"url\":\"chrome://new-tab-page/\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  debug_assert(calls.contains("omniboxStop:{}"), "switching blank tab with in-flight query MUST emit omniboxStop: " + calls.join(","))
+  debug_assert(t.get(view::Role::TextField, label="Search or Enter URL").value == "", "new blank tab clears previous draft")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(t.get(view::Role::TextField, label="Search or Enter URL").value == "", "new blank tab Cmd+Z never restores previous blank tab draft")
+
+  // 6. PR #179 R1 P2: Evicted -> explicit Calc row click copies AND unlocks Evicted so subsequent Enter executes Calc (copyText).
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":100,\"activeUrl\":\"about:blank\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"2+2\",\"url\":\"https://before.example/\",\"spaceId\":\"sp-work\"},{\"id\":100,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  t.click(view::Role::TextField, label="Search or Enter URL")
+  t.type_text("2+2")
+  t.draw()
+  let req_r1 = store.omnibox_req_seq.v
+  let calc_tail = ",\"omnibox\":{\"seq\":\{req_r1},\"query\":\"2+2\",\"matches\":[{\"category\":\"calc\",\"title\":\"= 4\",\"url\":\"https://calc.example/\",\"fillIntoEdit\":\"4\",\"relevance\":1300}]}}"
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":100,\"activeUrl\":\"about:blank\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"2+2\",\"url\":\"https://before.example/\",\"spaceId\":\"sp-work\"},{\"id\":100,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sp-work\"}]" + calc_tail,
+  ))
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  // Same tab id=1 navigates to a different URL -> Evicted.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":100,\"activeUrl\":\"about:blank\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"2+2\",\"url\":\"https://after.example/\",\"spaceId\":\"sp-work\"},{\"id\":100,\"title\":\"New Tab\",\"url\":\"about:blank\",\"spaceId\":\"sp-work\"}]" + calc_tail,
+  ))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.length() == 0, "same-id URL change evicts locked SwitchTab")
+  t.click(view::Role::Button, label="= 4")
+  t.draw()
+  debug_assert(calls.contains("copyText:{\"text\":\"4\"}"), "Calc click copies 4")
+  t.click(view::Role::TextField, label="Search or Enter URL")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("copyText:{\"text\":\"4\"}"), "Calc click unlocked Evicted so Enter repeats Calc copyText: " + calls.join(","))
+
+  // 7. PR #179 R1 P1: Leaving about:blank -> regular URL on SAME activeTabId=100 unmounts NTP (omniboxStop, zero ghost controls, rejects Enter),
+  //    and returning to about:blank remounts & restores normal input & navigation cleanly!
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":100,\"activeUrl\":\"https://destination.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":100,\"title\":\"Dest\",\"url\":\"https://destination.example/\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  debug_assert(calls.contains("omniboxStop:{}"), "leaving about:blank -> regular URL on same tab emits omniboxStop: " + calls.join(","))
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None && t.query(view::Role::Button, label="Open Settings") is None, "leaving about:blank unmounts NTP field & buttons")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.length() == 0, "inactive NTP rejects Enter while on regular URL: " + calls.join(","))
+  // Returning to about:blank remounts & restores active NTP input!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":100,\"activeUrl\":\"about:blank\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.org/\",\"spaceId\":\"sp-work\"},{\"id\":100,\"title\":\"Blank\",\"url\":\"about:blank\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  debug_assert(t.get(view::Role::TextField, label="Search or Enter URL").value == "", "returning to about:blank remounts empty NTP field")
+  t.type_text("https://back.example/")
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("navigate:{\"url\":\"https://back.example/\"}"), "returning to about:blank restores NTP navigation: " + calls.join(","))
+
+  // 8. PR #179 R2 P2: No-active-tab snapshots (`activeTabId: -1, activeUrl: "", tabs: []`) stay unmounted
+  //    with 0 omniboxQuery, end prior session on entry/exit, and keep valid-tab empty URL active.
+  debug_assert(!ntp_target_is_blank(-1, "") && !ntp_target_is_blank(-1, "about:blank"), "activeTabId=-1 is never an active blank target")
+  debug_assert(ntp_target_is_blank(100, "") && ntp_target_is_blank(100, "about:blank") && !ntp_target_is_blank(100, "https://example.com/"), "valid tab empty/blank URL stays active while regular URL is inactive")
+  // Entry path A: active blank tab -> no-active-tab -> new blank tab.
+  t.type_text("orphan")
+  t.draw()
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":-1,\"activeUrl\":\"\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[]}",
+  ))
+  t.draw()
+  debug_assert(calls.contains("omniboxStop:{}"), "entering no-active-tab from active blank tab stops omnibox: " + calls.join(","))
+  debug_assert(t.query(view::Role::TextField, label="Search or Enter URL") is None, "no-active-tab unmounts NTP field")
+  calls.clear()
+  t.type_text("ghost")
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.length() == 0, "no-active-tab emits zero omniboxQuery/navigate: " + calls.join(","))
+  // Recovery to a valid tab with empty URL mounts clean field & first new input works.
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"sp-work\",\"darkMode\":false,\"activeTabId\":101,\"activeUrl\":\"\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":101,\"title\":\"New Tab\",\"url\":\"\",\"spaceId\":\"sp-work\"}]}",
+  ))
+  t.draw()
+  debug_assert(t.get(view::Role::TextField, label="Search or Enter URL").value == "", "valid tab with empty URL mounts clean empty NTP field")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(t.get(view::Role::TextField, label="Search or Enter URL").value == "", "Cmd+Z after no-active-tab recovery never restores stale draft")
+  calls.clear()
+  t.type_text("https://recovered.example/")
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("navigate:{\"url\":\"https://recovered.example/\"}"), "first new input after no-active-tab recovery navigates cleanly: " + calls.join(","))
+  t.dispose()
+
+  // Entry path B: very first snapshot is no-active-tab (`activeTabId: -1, activeUrl: ""`).
+  let calls_empty : Array[String] = []
+  let store_empty = SidebarStore::new(15303, fn(m, p) { calls_empty.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t_empty = ui::Tester::tree(fn(root : view::View) -> Unit { build_ntp_view(root, store_empty) }, w=1280.0, h=760.0, theme=lg::ui_theme)
+  t_empty.draw()
+  store_empty.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp-empty\",\"activeProfileId\":\"B\",\"activeTabId\":-1,\"activeUrl\":\"\",\"tabs\":[]}",
+  ))
+  t_empty.draw()
+  debug_assert(t_empty.query(view::Role::TextField, label="Search or Enter URL") is None, "initial no-active-tab snapshot keeps NTP unmounted")
+  calls_empty.clear()
+  t_empty.type_text("orphan")
+  t_empty.key(ui::key_code_enter)
+  t_empty.draw()
+  debug_assert(calls_empty.length() == 0, "initial no-active-tab emits 0 RPCs on input: " + calls_empty.join(","))
+  store_empty.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-ntp-empty\",\"activeProfileId\":\"B\",\"activeTabId\":100,\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":100,\"title\":\"New Tab\",\"url\":\"about:blank\"}]}",
+  ))
+  t_empty.draw()
+  debug_assert(t_empty.get(view::Role::TextField, label="Search or Enter URL").value == "", "first valid blank tab after initial no-active-tab mounts clean")
+  calls_empty.clear()
+  t_empty.type_text("https://first.example/")
+  t_empty.key(ui::key_code_enter)
+  t_empty.draw()
+  debug_assert(calls_empty.contains("navigate:{\"url\":\"https://first.example/\"}"), "first new input works after initial no-active-tab: " + calls_empty.join(","))
+  t_empty.dispose()
+}

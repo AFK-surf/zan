@@ -33,6 +33,8 @@ static int g_set_tab_pinned_count = 0;
 static int g_reload_count = 0;
 static int g_open_overlay_count = 0;
 static char g_last_open_overlay[256] = {0};
+static int g_omnibox_query_count = 0;
+static int g_omnibox_stop_count = 0;
 static double g_last_drag_x = -1, g_last_drag_y = -1, g_last_drag_w = -1, g_last_drag_h = -1;
 static int g_drag_seen_a = 0, g_drag_seen_b = 0;
 
@@ -90,6 +92,12 @@ static void on_invoke(void *ctx, uint64_t req, const char *m, uint32_t n,
     size_t copy = l < sizeof(g_last_open_overlay) - 1 ? l : sizeof(g_last_open_overlay) - 1;
     memcpy(g_last_open_overlay, p, copy);
     g_last_open_overlay[copy] = '\0';
+  }
+  if (n == 12 && memcmp(m, "omniboxQuery", 12) == 0) {
+    g_omnibox_query_count++;
+  }
+  if (n == 11 && memcmp(m, "omniboxStop", 11) == 0) {
+    g_omnibox_stop_count++;
   }
 }
 
@@ -1170,6 +1178,186 @@ int main(int argc, const char **argv) {
       [boxI removeFromSuperview];
       detach(sidI);
       [winI close];
+    }
+
+    // Gate 16: Arc Blank Page ("ntp") synchronous zero-frame AppKit IME discard across
+    // Profile switch (case 0), blank-tab switch (case 1), and same-tab about:blank -> regular URL
+    // navigation (case 3: deactivates surface, rejects unmark/Return, recovers on re-entry),
+    // while passive refresh (case 2) preserves IME.
+    for (int g16 = 0; g16 < 4; g16++) {
+      NSWindow *winNtp = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 960, 680)
+                                                     styleMask:NSWindowStyleMaskTitled
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+      winNtp.releasedWhenClosed = NO;
+      int sidNtp = attach("ntp", 3, 0, &vt, "winNtp");
+      NSView *boxNtp = (__bridge NSView *)nv(sidNtp);
+      if (sidNtp <= 0 || !boxNtp) {
+        fprintf(stderr, "FAIL: Gate 16 — ntp attach failed (case %d)\n", g16);
+        return 60;
+      }
+      boxNtp.frame = winNtp.contentView.bounds;
+      boxNtp.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      [winNtp.contentView addSubview:boxNtp];
+      [winNtp makeKeyAndOrderFront:nil];
+      const char *ntpSnapB =
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":100,"
+          "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
+      push(sidNtp, ntpSnapB, (uint32_t)strlen(ntpSnapB));
+      pump(0.20);
+      NSView<NSTextInputClient> *vNtp = (id)boxNtp.subviews.lastObject;
+      [winNtp makeFirstResponder:vNtp];
+      pump(0.15);
+      [vNtp insertText:@"before" replacementRange:NSMakeRange(NSNotFound, 0)];
+      pump(0.15);
+      [vNtp setMarkedText:@"中" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+      pump(0.15);
+      if (![vNtp hasMarkedText]) {
+        fprintf(stderr, "FAIL: Gate 16 — precondition setMarkedText did not enter marked state (case %d)\n", g16);
+        return 61;
+      }
+      int stopsBefore = g_omnibox_stop_count;
+      const char *ntpSnapNext = NULL;
+      if (g16 == 0) {
+        ntpSnapNext =
+            "{\"windowId\":\"N\",\"activeProfileId\":\"C\",\"activeTabId\":100,"
+            "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
+      } else if (g16 == 1) {
+        ntpSnapNext =
+            "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":101,"
+            "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
+      } else if (g16 == 2) {
+        ntpSnapNext = ntpSnapB;
+      } else {
+        ntpSnapNext =
+            "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":100,"
+            "\"activeUrl\":\"https://destination.example/\",\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
+      }
+      push(sidNtp, ntpSnapNext, (uint32_t)strlen(ntpSnapNext));
+      // Zero frame pumps between push_snapshot and unmarkText!
+      BOOL markedAtReturn = [vNtp hasMarkedText];
+      int queriesBeforeUnmark = g_omnibox_query_count;
+      int navBeforeReturn = g_nav_count;
+      [vNtp unmarkText];
+      pump(0.20);
+      if (g16 == 3) {
+        NSEvent *ret = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                       timestamp:NSProcessInfo.processInfo.systemUptime
+                                    windowNumber:winNtp.windowNumber
+                                         context:nil
+                                      characters:@"\r"
+                     charactersIgnoringModifiers:@"\r"
+                                       isARepeat:NO
+                                         keyCode:36];
+        [vNtp keyDown:ret];
+        pump(0.15);
+      }
+      NSString *mirrorAfter = (NSString *)[vNtp valueForKey:@"mirror"];
+      if (g16 == 2) {
+        if (!markedAtReturn) {
+          fprintf(stderr, "FAIL: Gate 16 case 2 — passive NTP refresh cleared active IME\n");
+          return 62;
+        }
+      } else {
+        if (markedAtReturn || g_omnibox_stop_count <= stopsBefore ||
+            g_omnibox_query_count != queriesBeforeUnmark ||
+            (g16 == 3 && g_nav_count != navBeforeReturn) ||
+            (mirrorAfter && mirrorAfter.length > 0)) {
+          fprintf(stderr, "FAIL: Gate 16 case %d — at_return=%d stopDelta=%d qDelta=%d navDelta=%d mirror=%s\n",
+                  g16, markedAtReturn, g_omnibox_stop_count - stopsBefore,
+                  g_omnibox_query_count - queriesBeforeUnmark,
+                  g_nav_count - navBeforeReturn,
+                  mirrorAfter ? mirrorAfter.UTF8String : "");
+          return 63;
+        }
+      }
+      [boxNtp removeFromSuperview];
+      detach(sidNtp);
+      [winNtp close];
+    }
+
+    // Gate 16b (PR #179 R2 P2): No-active-tab (`activeTabId: -1, activeUrl: "", tabs: []`) from
+    // both initial snapshot (kind=0) and after an active blank tab (kind=1) emits ZERO omniboxQuery,
+    // discards any OS IME composition synchronously when a valid blank tab arrives, emits ZERO
+    // stale navigation on unmark+Return, and accepts clean first new input.
+    for (int kind = 0; kind < 2; kind++) {
+      NSWindow *winNoTab = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 960, 680)
+                                                       styleMask:NSWindowStyleMaskTitled
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+      winNoTab.releasedWhenClosed = NO;
+      int sidNoTab = attach("ntp", 3, 0, &vt, "winNoTab");
+      NSView *boxNoTab = (__bridge NSView *)nv(sidNoTab);
+      if (sidNoTab <= 0 || !boxNoTab) {
+        fprintf(stderr, "FAIL: Gate 16b — ntp attach failed (kind %d)\n", kind);
+        return 64;
+      }
+      boxNoTab.frame = winNoTab.contentView.bounds;
+      boxNoTab.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      [winNoTab.contentView addSubview:boxNoTab];
+      [winNoTab makeKeyAndOrderFront:nil];
+      const char *ntpSnapValid =
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":100,"
+          "\"activeUrl\":\"about:blank\",\"tabs\":[{\"id\":100,\"url\":\"about:blank\"},{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://a.example/\"}]}";
+      const char *ntpSnapEmpty =
+          "{\"windowId\":\"N\",\"activeProfileId\":\"B\",\"activeTabId\":-1,\"activeUrl\":\"\",\"tabs\":[]}";
+      if (kind == 0) {
+        push(sidNoTab, ntpSnapEmpty, (uint32_t)strlen(ntpSnapEmpty));
+      } else {
+        push(sidNoTab, ntpSnapValid, (uint32_t)strlen(ntpSnapValid));
+        pump(0.20);
+        push(sidNoTab, ntpSnapEmpty, (uint32_t)strlen(ntpSnapEmpty));
+      }
+      pump(0.20);
+      NSView<NSTextInputClient> *vNoTab = (id)boxNoTab.subviews.lastObject;
+      [winNoTab makeFirstResponder:vNoTab];
+      pump(0.10);
+      int qBefore = g_omnibox_query_count;
+      [vNoTab insertText:@"orphan" replacementRange:NSMakeRange(NSNotFound, 0)];
+      pump(0.10);
+      [vNoTab setMarkedText:@"中" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+      pump(0.10);
+      int noTabQueries = g_omnibox_query_count - qBefore;
+      push(sidNoTab, ntpSnapValid, (uint32_t)strlen(ntpSnapValid));
+      BOOL markedAtNewTab = [vNoTab hasMarkedText];
+      [vNoTab unmarkText];
+      pump(0.18);
+      NSEvent *ret = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                      location:NSZeroPoint
+                                 modifierFlags:0
+                                     timestamp:NSProcessInfo.processInfo.systemUptime
+                                  windowNumber:winNoTab.windowNumber
+                                       context:nil
+                                    characters:@"\r"
+                   charactersIgnoringModifiers:@"\r"
+                                     isARepeat:NO
+                                       keyCode:36];
+      int navBefore = g_nav_count;
+      [vNoTab keyDown:ret];
+      pump(0.15);
+      int unexpectedNav = g_nav_count - navBefore;
+      if (noTabQueries != 0 || markedAtNewTab || unexpectedNav != 0) {
+        fprintf(stderr, "FAIL: Gate 16b kind %d — noTabQueries=%d markedAtNewTab=%d unexpectedNav=%d payload=%s\n",
+                kind, noTabQueries, markedAtNewTab, unexpectedNav, g_last_nav);
+        return 65;
+      }
+      // First new input after entering the valid blank tab must work normally.
+      int navBeforeFresh = g_nav_count;
+      g_last_nav[0] = '\0';
+      [vNoTab insertText:@"fresh" replacementRange:NSMakeRange(NSNotFound, 0)];
+      pump(0.10);
+      [vNoTab keyDown:ret];
+      pump(0.15);
+      if (g_nav_count - navBeforeFresh != 1 || strcmp(g_last_nav, "{\"url\":\"fresh\"}") != 0) {
+        fprintf(stderr, "FAIL: Gate 16b kind %d — fresh input failed (navDelta=%d payload=%s)\n",
+                kind, g_nav_count - navBeforeFresh, g_last_nav);
+        return 66;
+      }
+      [boxNoTab removeFromSuperview];
+      detach(sidNoTab);
+      [winNoTab close];
     }
 
     [boxA removeFromSuperview];
