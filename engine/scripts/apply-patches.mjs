@@ -4526,8 +4526,16 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         );
       }
 
-      const v2BeforeLayout = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
-  if (zan::IsShellEnabled() && browser_view_ &&
+      const beforeLayoutM160Prefix = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  UpdateTopSeparatorLayer(layout);
+
+`;
+      const beforeLayoutM159Prefix = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+`;
+      const beforeLayoutPrefix = r.includes(beforeLayoutM160Prefix)
+        ? beforeLayoutM160Prefix
+        : beforeLayoutM159Prefix;
+      const v2BeforeLayout = `${beforeLayoutPrefix}  if (zan::IsShellEnabled() && browser_view_ &&
       browser_view_->GetIsNormalType()) {
     const bool is_in_split = IsInSplitView();
     const bool zan_inset = !browser_view_->IsFullscreen();
@@ -4544,8 +4552,7 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
   }
   ApplyZanFrameColorToBackground(background_view_, browser_view_);
   if (!target_content_bounds_) {`;
-      const v1BeforeLayout = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
-  if (zan::IsShellEnabled() && browser_view_ &&
+      const v1BeforeLayout = `${beforeLayoutPrefix}  if (zan::IsShellEnabled() && browser_view_ &&
       browser_view_->GetIsNormalType()) {
     const bool is_in_split = IsInSplitView();
     const bool zan_inset = !browser_view_->IsFullscreen();
@@ -4561,8 +4568,7 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
     }
   }
   if (!target_content_bounds_) {`;
-      const v3BeforeLayout = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
-  const bool is_in_split = IsInSplitView();
+      const v3BeforeLayout = `${beforeLayoutPrefix}  const bool is_in_split = IsInSplitView();
   SyncZanInsetFrameVisuals(this, background_view_, browser_view_,
                            contents_container_views_, is_in_split,
                            MultiContentsView::kSplitViewContentRoundedCorners,
@@ -4732,12 +4738,27 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
   }`,
       "multi_contents_view:arc_inset_layout"
     );
+    const coldBeforeLayoutM160 = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  UpdateTopSeparatorLayer(layout);
+
+  if (!target_content_bounds_) {`;
+    const coldBeforeLayoutM159 = `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  if (!target_content_bounds_) {`;
+    const isM160BeforeLayout = out.includes(coldBeforeLayoutM160);
+    const coldBeforeLayoutAnchor = isM160BeforeLayout
+      ? coldBeforeLayoutM160
+      : coldBeforeLayoutM159;
+    const coldBeforeLayoutPrefix = isM160BeforeLayout
+      ? `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+  UpdateTopSeparatorLayer(layout);
+
+`
+      : `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
+`;
     out = replaceOnce(
       out,
-      `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
-  if (!target_content_bounds_) {`,
-      `void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
-  if (zan::IsShellEnabled() && browser_view_ &&
+      coldBeforeLayoutAnchor,
+      `${coldBeforeLayoutPrefix}  if (zan::IsShellEnabled() && browser_view_ &&
       browser_view_->GetIsNormalType()) {
     const bool is_in_split = IsInSplitView();
     const bool zan_inset = !browser_view_->IsFullscreen();

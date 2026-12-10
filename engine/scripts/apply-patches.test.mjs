@@ -1605,3 +1605,42 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
     fs.rmSync(v4Dir, { recursive: true, force: true });
   }
 });
+
+test("multi_contents_view.cc M160 BeforeApplyLayout preserves UpdateTopSeparatorLayer and is 2x idempotent", () => {
+  const m160Mcv = M159_MULTI_CONTENTS_VIEW_CC.replace(
+    "void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {\n  if (!target_content_bounds_) {",
+    "void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {\n  UpdateTopSeparatorLayer(layout);\n\n  if (!target_content_bounds_) {"
+  );
+  assert.notStrictEqual(m160Mcv, M159_MULTI_CONTENTS_VIEW_CC);
+  const dir = createFixtureTree({
+    "chrome/browser/ui/views/frame/BUILD.gn": M159_FRAME_BUILD_GN,
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": m160Mcv,
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V1,
+    "chrome/app/chrome_main_delegate.cc": M159_CHROME_MAIN_DELEGATE_CC,
+    "chrome/app/chrome_exe_main_mac.c": M159_CHROME_EXE_MAIN_MAC_C,
+    "components/os_crypt/common/keychain_password_mac.mm": M159_KEYCHAIN_PASSWORD_MAC_MM,
+  });
+  try {
+    runApply(dir);
+    const pass1 = fs.readFileSync(
+      path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"),
+      "utf8"
+    );
+    assert.ok(pass1.includes("ZAN_ARC_INSET_FRAME_V5"));
+    assert.ok(
+      pass1.includes(
+        "void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {\n  UpdateTopSeparatorLayer(layout);\n\n  const bool is_in_split = IsInSplitView();"
+      ),
+      "M160 BeforeApplyLayout must preserve UpdateTopSeparatorLayer(layout) before Zan inset visuals"
+    );
+    const log2 = runApply(dir);
+    assert.ok(log2.includes("already patched: chrome/browser/ui/views/frame/multi_contents_view.cc"));
+    const pass2 = fs.readFileSync(
+      path.join(dir, "chrome/browser/ui/views/frame/multi_contents_view.cc"),
+      "utf8"
+    );
+    assert.strictEqual(pass2, pass1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

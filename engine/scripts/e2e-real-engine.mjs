@@ -1020,8 +1020,8 @@ async function runCli(argv = process.argv.slice(2)) {
     // Positive proof that Pion + Invar native GPU sidebar actually mounted and is live in OS AX/UIA.
     const axOptsHome = { windowTitle: "Zan Native E2E - home" };
     const axNodesBoot1 = await waitForNativeAxLabel(activeRun.child.pid, "Address Bar", 15000, axOptsHome);
-    if (!hasNativeAxLabel(axNodesBoot1, "New tab")) {
-      await waitForNativeAxLabel(activeRun.child.pid, "New tab", 10000, axOptsHome);
+    if (!hasNativeAxLabel(axNodesBoot1, "New Tab")) {
+      await waitForNativeAxLabel(activeRun.child.pid, "New Tab", 10000, axOptsHome);
     }
     await waitForNativeAxLabel(activeRun.child.pid, "Zan Native E2E - home", 10000, axOptsHome);
 
@@ -1081,7 +1081,7 @@ async function runCli(argv = process.argv.slice(2)) {
           await browserCdp.send("Target.setDiscoverTargets", { discover: false }).catch(() => {});
         };
       },
-      trigger: () => pressNativeAxLabel(activeRun.child.pid, "New tab", axOptsDocs),
+      trigger: () => pressNativeAxLabel(activeRun.child.pid, "New Tab", axOptsDocs),
     });
 
     const targetsAfter = await fetchJson(targetsUrl1);
