@@ -742,8 +742,9 @@ int main(int argc, const char **argv) {
     detach(sidFilter);
     [winFilter close];
 
-    // Gate 13: 6-Space 240pt sidebar keeps Default & Archive (4) readable (>= 40pt) AND
-    // exposes real AXPress-able Space Work 1, AND dragging Today Tab 3 before Tab 1 emits moveTab!
+    // Gate 13: 6-Space 240pt sidebar keeps Zen's foot (Library, every Space, Create New) whole, Default & Archive (4)
+    // readable (>= 40pt) in the Library menu, exposes real AXPress-able Space Work 1, AND dragging Today Tab 3 before
+    // Tab 1 emits moveTab!
     NSWindow *winR4 = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 160, 240, 720)
                                                   styleMask:NSWindowStyleMaskTitled
                                                     backing:NSBackingStoreBuffered
@@ -773,19 +774,40 @@ int main(int argc, const char **argv) {
     NSView *vR4 = boxR4.subviews.lastObject;
     (void)[vR4 accessibilityChildren];
     pump(0.20);
+    id libBtnR4 = ax_find_button(vR4, @"Library");
+    id newBtnR4 = ax_find_button(vR4, @"Create New");
+    id sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
+    if (!libBtnR4 || !newBtnR4 || !sp1BtnR4) {
+      fprintf(stderr, "FAIL: Gate 13 — 6-Space 240pt bottom bar missing Library/Create New/Space Work 1\n");
+      return 39;
+    }
+    NSRect libF = [libBtnR4 accessibilityFrame], newF = [newBtnR4 accessibilityFrame];
+    if (NSWidth(libF) < 32.0 || NSWidth(newF) < 32.0) {
+      fprintf(stderr, "FAIL: Gate 13 — 240pt 6-Space foot crushed (Library=%.1f Create New=%.1f)\n",
+              NSWidth(libF), NSWidth(newF));
+      return 40;
+    }
+    // The profile and Archive (4) live in the Library menu (Zen's): reachable and readable there, then closed again.
+    BOOL libOk = [libBtnR4 accessibilityPerformPress];
+    pump(0.25);
+    (void)[vR4 accessibilityChildren];
+    pump(0.10);
     id defBtnR4 = ax_find_button(vR4, @"Default");
     id arcBtnR4 = ax_find_button(vR4, @"Archive (4)");
-    id sp1BtnR4 = ax_find_button(vR4, @"Space Work 1");
-    if (!defBtnR4 || !arcBtnR4 || !sp1BtnR4) {
-      fprintf(stderr, "FAIL: Gate 13 — 6-Space 240pt bottom bar missing Default/Archive/Space Work 1\n");
-      return 39;
+    if (!libOk || !defBtnR4 || !arcBtnR4) {
+      fprintf(stderr, "FAIL: Gate 13 — Library menu missing Default/Archive (4) (press=%d)\n", libOk);
+      return 40;
     }
     NSRect defF = [defBtnR4 accessibilityFrame], arcF = [arcBtnR4 accessibilityFrame];
     if (NSWidth(defF) < 40.0 || NSWidth(arcF) < 40.0) {
-      fprintf(stderr, "FAIL: Gate 13 — 240pt 6-Space pills crushed (Default=%.1f Archive=%.1f)\n",
+      fprintf(stderr, "FAIL: Gate 13 — Library menu rows crushed (Default=%.1f Archive=%.1f)\n",
               NSWidth(defF), NSWidth(arcF));
       return 40;
     }
+    [libBtnR4 accessibilityPerformPress];
+    pump(0.25);
+    (void)[vR4 accessibilityChildren];
+    pump(0.10);
     g_last_profile_switch[0] = '\0';
     BOOL sp1Ok = [sp1BtnR4 accessibilityPerformPress];
     pump(0.20);
@@ -917,12 +939,12 @@ int main(int argc, const char **argv) {
               g_create_tab_count - ctBeforeSavedDrag);
       return 47;
     }
-    // Drop-bounds contract: releasing a pinned Folder A tab over the bottom bar ("New Folder"),
+    // Drop-bounds contract: releasing a pinned Folder A tab over the bottom bar ("Create New"),
     // below the window (y=-30), or off the left side (x=-100) MUST cancel cleanly (0 placement/pin/move RPCs);
     // releasing inside blank Today space inside the Tabs viewport DOES move it to Today!
-    id nfBtnR4 = ax_find_button(vR4, @"New Folder");
+    id nfBtnR4 = ax_find_button(vR4, @"Create New");
     if (!nfBtnR4) {
-      fprintf(stderr, "FAIL: Gate 13 — missing New Folder button for footer drop-bounds check\n");
+      fprintf(stderr, "FAIL: Gate 13 — missing Create New button for footer drop-bounds check\n");
       return 48;
     }
     NSRect nfRect = [nfBtnR4 accessibilityFrame];

@@ -1,0 +1,88 @@
+///| Zen's folder icon (`ZenFolder.rawIcon`, a 28pt picture of a 27-unit view box): the folder's back, its tab on top,
+///| and its front, each filled and stroked 1.5 units in the Space's folder colors (`zen-folders.css`), the picture at
+///| contrast 125% and drawn 1 unit up and left. Open, the halves skew apart as `zen-folder-icon.inc.css` turns them:
+///| the back `skewX(16deg) translate(-4px, 2px) scale(0.85)`, the front `skewX(-16deg) translate(8px, 2px) scale(0.85)`.
+
+import "dmath"
+import "paint"
+import "signals"
+import "view"
+
+///| How many outlines an opening is drawn from (made once per color, so a frame of it only picks one).
+let FOLDER_ICON_STEPS : Int = 12
+
+fn fi_cubic(o : Array[Double], x0 : Double, y0 : Double, x1 : Double, y1 : Double, x2 : Double, y2 : Double, x3 : Double, y3 : Double) -> Unit {
+  for i in 1..=6 {
+    let t = i.to_double() / 6.0
+    let u = 1.0 - t
+    o.push(u * u * u * x0 + 3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t * x3)
+    o.push(u * u * u * y0 + 3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t * y3)
+  }
+}
+
+fn fi_body(o : Array[Double], rt : Double, lt : Double) -> Unit {
+  o.push(20.0); o.push(rt)
+  fi_cubic(o, 20.0, rt, 21.3117, rt, 22.375, rt + 1.06332, 22.375, rt + 2.375)
+  o.push(22.375); o.push(20.0)
+  fi_cubic(o, 22.375, 20.0, 22.375, 21.3117, 21.3117, 22.375, 20.0, 22.375)
+  o.push(8.0); o.push(22.375)
+  fi_cubic(o, 8.0, 22.375, 6.68832, 22.375, 5.625, 21.3117, 5.625, 20.0)
+  o.push(5.625); o.push(lt + 2.375)
+  fi_cubic(o, 5.625, lt + 2.375, 5.625, lt + 1.06332, 6.68832, lt, 8.0, lt)
+}
+
+fn fi_turned(pts : Array[Double], t : Double, deg : Double, dx : Double, dy : Double) -> Array[Double] {
+  let s = 1.0 - 0.15 * t
+  let k = dmath::tan(deg * t * 3.141592653589793 / 180.0)
+  let out : Array[Double] = []
+  let mut i = 0
+  while i + 1 < pts.length() {
+    let x = pts[i] * s + dx * t
+    let y = pts[i + 1] * s + dy * t
+    out.push((x + k * y) * 28.0 / 27.0 - 1.0); out.push(y * 28.0 / 27.0 - 1.0)
+    i += 2
+  }
+  out
+}
+
+fn fi_contrast(c : Int64) -> Int64 {
+  let ch = fn(shift : Int) -> Int64 {
+    dmath::clamp((((c >> shift) & 0xFFL).to_double() - 127.5) * 1.25 + 127.5, 0.0, 255.0).to_int64() << shift
+  }
+  ch(24) | ch(16) | ch(8) | 0xFFL
+}
+
+fn folder_icon_frames(p : Int64, dark : Bool) -> Array[Array[paint::Shape]] {
+  let behind = fi_contrast(if dark { shell_mix(0xC1C1C1FFL, p, 0.6) } else { shell_mix(0x808080FFL, p, 0.6) })
+  let front = fi_contrast(if dark { shell_mix(0x000000FFL, p, 0.6) } else { shell_mix(0xFFFFFFFFL, p, 0.3) })
+  let stroke = fi_contrast(if dark { shell_mix(0xEBEBEBFFL, shell_mix(0x101010FFL, p, 0.2), 0.15) } else { shell_mix(0x000000FFL, p, 0.5) })
+  let back : Array[Double] = [8.0, 5.625, 11.9473, 5.625]
+  fi_cubic(back, 11.9473, 5.625, 12.4866, 5.625, 13.0105, 5.80861, 13.4316, 6.14551)
+  back.push(14.2881); back.push(6.83105)
+  fi_cubic(back, 14.2881, 6.83105, 14.9308, 7.34508, 15.7298, 7.625, 16.5527, 7.625)
+  fi_body(back, 7.625, 5.625)
+  let face : Array[Double] = [8.0, 9.625]
+  fi_body(face, 9.625, 9.625)
+  let frames : Array[Array[paint::Shape]] = []
+  for i in 0..<FOLDER_ICON_STEPS {
+    let t = i.to_double() / (FOLDER_ICON_STEPS - 1).to_double()
+    let w = 1.5 * 28.0 / 27.0 * (1.0 - 0.15 * t)
+    frames.push([
+      paint::shape_of([(fi_turned(back, t, 16.0, -4.0, 2.0), true)], fill=behind, stroke=stroke, width=w),
+      paint::shape_of([(fi_turned(face, t, -16.0, 8.0, 2.0), true)], fill=front, stroke=stroke, width=w),
+    ])
+  }
+  frames
+}
+
+pub fn shell_folder_icon(parent : view::View, color : () -> Int64, dark : () -> Bool, open_by : (view::View) -> Double) -> view::View {
+  let made : signals::Ref[(Int64, Array[Array[paint::Shape]])] = signals::ref_new((-1L, []))
+  parent.box(fn(node : view::View) -> Unit {
+    let _ = node.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).shapes(view::Live::By(fn() {
+      let p = color(); let d = dark()
+      let key = (p & 0xFFFFFF00L) | (if d { 1L } else { 0L })
+      if made.v.0 != key { made.v = (key, folder_icon_frames(p, d)) }
+      made.v.1[(dmath::clamp(open_by(node), 0.0, 1.0) * (FOLDER_ICON_STEPS - 1).to_double() + 0.5).to_int()]
+    }))
+  })
+}

@@ -694,7 +694,7 @@ fn sidebar_flat_footer_btn(
         size={font_size}
         weight={500}
         lines={1}
-        color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark())}
+        color_by=>{shell_ui::shell_frame_ink(lg::is_dark())}
         text_by=>{visible_text()}
       />.allow_ellipsis(view::Live::Is(true))
     },
@@ -721,11 +721,31 @@ fn zan_submit_new_folder(store : SidebarStore, raw : String) -> Unit {
   }
 }
 
+fn zan_submit_new_space(store : SidebarStore, raw : String) -> Unit {
+  if store.is_off_the_record.untracked() || store.new_space_in_flight.v { return }
+  let trimmed = raw.trim()
+  if trimmed == "" { store.status_notice.set("Enter a space name"); store.sidebar_new_space_field.focus(); return }
+  store.new_space_in_flight.v = true
+  store.status_notice.set("")
+  (store.invoke)("createSpace", json_obj_str("name", trimmed))
+}
+
+fn zan_close_new_space(store : SidebarStore) -> Unit {
+  store.new_space_open.set(false); store.new_space_in_flight.v = false; store.new_space_epoch.v += 1
+  store.sidebar_new_space_field.set(""); store.status_notice.set("")
+}
+
+fn zan_close_inline_creators(store : SidebarStore) -> Unit {
+  if store.new_folder_open.untracked() { store.new_folder_open.set(false); store.new_folder_field.set(""); store.status_notice.set("") }
+  if store.new_space_open.untracked() { zan_close_new_space(store) }
+}
+
 fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
   // Flat non-glass 2-row inline folder creator toggled by the bottom bar's New Folder icon.
   // Stacked rows keep the input full-width even in a 240pt sidebar, and Escape dismisses it.
   sb.show(fn() { store.new_folder_open.get() }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box
+    .margin(view::Live::Is((0.0, 6.0, 0.0, 2.0)))
     .gap(view::Live::Is(6.0))
     .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
     .radius(view::Live::Is(12.0))
@@ -795,6 +815,25 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
       )
     })
   })
+  // Inline Space creator opened by `Create New -> New Space` (submits `createSpace` directly to host).
+  sb.show(fn() { store.new_space_open.get() && !store.is_off_the_record.get() }, at_once=true, fn(box : view::View) -> Unit {
+    let close_sp = fn() { zan_close_new_space(store) }
+    let _ = box.margin(view::Live::Is((0.0, 6.0, 0.0, 2.0))).gap(view::Live::Is(6.0)).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).radius(view::Live::Is(12.0)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) })).on_key(fn(k : view::Key) -> Bool {
+      if k.mods == 0 && k.code == ui::key_escape {
+        if store.sidebar_new_space_field.composing() { let c = store.sidebar_new_space_field.caret(); store.sidebar_new_space_field.set(store.sidebar_new_space_field.text()); store.sidebar_new_space_field.set_selection(c, c); return true }
+        close_sp(); true
+      } else { false }
+    })
+    let _ = box.box(fn(fw : view::View) -> Unit {
+      let _ = fw.height(view::Live::Is(Some(28.0))).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).radius(view::Live::Is(12.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { lg::surface().card_secondary })).edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+      let _ = ui::field(fw, store.sidebar_new_space_field, placeholder="Space name…", font_size=12.0, max_lines=1, enter_sends=true, label="New Space Name", colors_by=fn() { (lg::surface().ink, shell_ui::shell_frame_ink_secondary(lg::is_dark()), lg::surface().accent) }, submitted=fn(v : String) -> Unit { zan_submit_new_space(store, v) })
+    })
+    let _ = box.box(fn(acts : view::View) -> Unit {
+      let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(6.0)).rigid()
+      sidebar_flat_footer_btn(acts, fn() { "Cancel" }, close_sp)
+      sidebar_flat_footer_btn(acts, fn() { "Create Space" }, fn() { zan_submit_new_space(store, store.sidebar_new_space_field.text()) })
+    })
+  })
 
   // Flat non-glass inline folder action strip opened via folder right-click context menu.
   // Header row carries ellipsized title + Close button; flex action buttons stay within 240pt.
@@ -802,6 +841,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
     let fid_now = fn() { store.active_folder_menu_id.get() }
     let fl_now = fn() { store.folder_signal(fid_now()).get() }
     let _ = bar
+    .margin(view::Live::Is((0.0, 6.0, 0.0, 2.0)))
     .gap(view::Live::Is(6.0))
     .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
     .radius(view::Live::Is(12.0))
@@ -874,7 +914,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
 }
 
 fn sidebar_url_is_copyable(url : String) -> Bool {
-  url != "" && url != "about:blank" && url != "chrome://newtab/" && url != "chrome://newtab"
+  shell_ui::shell_url_copyable(url)
 }
 
 fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, String)] {
@@ -899,11 +939,16 @@ fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, 
 fn sidebar_ctx_divider(parent : view::View) -> Unit {
   let _ = parent.box(fn(sep : view::View) -> Unit {
     let _ = sep
-    .height(view::Live::Is(Some(lg::hairline_w)))
+    .height(view::Live::Is(Some(1.0)))
     .rigid()
-    .margin(view::Live::Is((4.0, 3.0, 4.0, 3.0)))
-    .ground(view::Live::By(fn() { lg::surface().separator }))
+    .margin(view::Live::Is((10.0, 3.0, 10.0, 3.0)))
+    .ground(view::Live::By(fn() { if lg::is_dark() { 0xFFFFFF26L } else { 0x00000026L } }))
   })
+}
+
+/// Zen's panel ground (`--arrowpanel-background`): #F4F4F4 / #1F1F1F.
+fn sidebar_menu_ground() -> Int64 {
+  if lg::is_dark() { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
 }
 
 fn sidebar_ctx_row(
@@ -927,25 +972,24 @@ fn sidebar_ctx_row(
       let _ = b
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .height(view::Live::Is(Some(28.0)))
-      .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
-      .gap(view::Live::Is(8.0))
+      .height(view::Live::Is(Some(30.0)))
+      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+      .gap(view::Live::Is(10.0))
       .radius(view::Live::Is(12.0))
       .rigid()
       .ground(view::Live::By(fn() {
-        lg::over(lg::surface().card, lg::alpha(lg::surface().row_hover, hover_t()))
+        lg::over(sidebar_menu_ground(), lg::alpha(lg::surface().ink, 0.09 * hover_t()))
       }))
       shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0)
       let _ = b.box(fn(ic : view::View) -> Unit {
-        let _ = ic.width(view::Live::Is(Some(14.0))).height(view::Live::Is(Some(14.0))).rigid().center().points(view::Live::Is(false))
-        let _ = shell_ui::shell_icon_by(ic, icon_by, size=13.0, color_by=fn() { lg::surface().ink_secondary })
+        let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
+        let _ = shell_ui::shell_icon_by(ic, icon_by, size=14.0, color_by=fn() { lg::surface().ink_secondary })
       })
       let _ = b.box(fn(lbl : view::View) -> Unit {
         let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
         let _ = <ui::Text
           in={lbl}
-          size={12.5}
-          weight={500}
+          size={13.0}
           lines={1}
           color_by=>{lg::surface().ink}
           text_by=>{label_by()}
@@ -1005,7 +1049,8 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
     let top_pad = fn() -> Double {
       let wh = layer.window_h()
       let h = if wh > 0.0 { wh } else { 800.0 }
-      let est_h = if store.context_menu_kind.get() == "tab" { 356.0 } else { 112.0 }
+      let kind = store.context_menu_kind.get()
+      let est_h = if kind == "tab" { 400.0 } else if kind == "spaces" { 240.0 } else if kind == "library" || kind == "create" { 148.0 } else { 124.0 }
       let raw_y = store.context_menu_anchor_y.get()
       let max_top = if h - est_h - 8.0 > 8.0 { h - est_h - 8.0 } else { 8.0 }
       if raw_y < 8.0 { 8.0 } else if raw_y > max_top { max_top } else { raw_y }
@@ -1013,6 +1058,7 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
     let list_max_h = fn() -> Double {
       let wh = layer.window_h()
       let h = if wh > 0.0 { wh } else { 800.0 }
+      // Card uses symmetric 8pt padding (16pt vertical) + top_pad (>=8pt) + 8pt bottom shadow room (2.5*2.8+1=8pt).
       let avail = h - top_pad() - 24.0
       if avail > 64.0 { avail } else { 64.0 }
     }
@@ -1022,6 +1068,7 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
       .margin(view::Live::By(fn() { (0.0, top_pad(), 0.0, 0.0) }))
       .points(view::Live::Is(false))
 
+      // Symmetric 8pt padding around 12pt rows inside a 20pt (ladder) card satisfies corners.pion in both static & scrolling states (20-8=12).
       let _ = pos.box(fn(card : view::View) -> Unit {
         let _ = card
         .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
@@ -1030,12 +1077,12 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
         .rigid()
         .on_press(fn() -> Unit { () })
         .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
-        .ground(view::Live::By(fn() { lg::surface().card }))
+        .ground(view::Live::By(sidebar_menu_ground))
         .edge(view::Live::By(fn() {
-          (lg::hairline_w, if lg::is_dark() { 0xFFFFFF22L } else { 0x00000018L })
+          (0.5, if lg::is_dark() { 0xFFFFFF26L } else { 0x00000024L })
         }))
         .shadow(view::Live::By(fn() {
-          if lg::is_dark() { (14.0, 4.0, 0x00000058L) } else { (14.0, 4.0, 0x00000024L) }
+          if lg::is_dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) }
         }))
         .shadow_outside(view::Live::Is(true))
 
@@ -1505,6 +1552,116 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
               )
             })
 
+            // 4. The foot's Library (Zen's `zen-library-button`): the profile (its settings), the archive, Search Tabs,
+            //    Downloads.
+            body.show(fn() { store.context_menu_kind.get() == "library" }, at_once=true, fn(lm : view::View) -> Unit {
+              let _ = lm.gap(view::Live::Is(1.0))
+              sidebar_ctx_row(lm, fn() { zan_active_profile_display_name(store) }, fn() { shell_ui::ICON_USER }, fn() {
+                store.close_context_menu()
+                (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+              })
+              lm.show(fn() { store.archived_total_count.get() > 0 }, at_once=true, fn(aw : view::View) -> Unit {
+                sidebar_ctx_row(aw, fn() { "Archive (\{store.archived_total_count.get()})" }, fn() { shell_ui::ICON_ARCHIVE }, fn() {
+                  store.close_context_menu()
+                  store.active_folder_menu_id.set("")
+                  zan_close_inline_creators(store)
+                  store.archive_drawer_open.set(!store.archive_drawer_open.untracked())
+                })
+              })
+              sidebar_ctx_divider(lm)
+              sidebar_ctx_row(lm, fn() { "Search Tabs" }, fn() { shell_ui::ICON_SEARCH }, fn() {
+                store.close_context_menu()
+                (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
+              })
+              sidebar_ctx_row(lm, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, fn() {
+                store.close_context_menu()
+                (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
+              })
+            })
+
+            // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
+            body.show(fn() { store.context_menu_kind.get() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
+              let _ = cm.gap(view::Live::Is(1.0))
+              cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
+                sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
+                  store.close_context_menu(); store.active_folder_menu_id.set(""); store.archive_drawer_open.set(false); zan_close_inline_creators(store)
+                  store.new_space_epoch.v += 1; store.new_space_in_flight.v = false; store.new_space_open.set(true); store.sidebar_new_space_field.focus()
+                })
+              })
+              sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+                store.close_context_menu()
+                store.active_folder_menu_id.set("")
+                store.archive_drawer_open.set(false)
+                zan_close_inline_creators(store)
+                store.new_folder_open.set(true)
+                store.new_folder_field.focus()
+              })
+              sidebar_ctx_divider(cm)
+              sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
+                store.close_context_menu()
+                (store.invoke)("createTab", "{}")
+              })
+            })
+
+            // 6. All-Spaces Overflow Picker (virtualized via scrolls_reused so 16/32+ Spaces stay bounded < 64 fan-out).
+            body.show(fn() { store.context_menu_kind.get() == "spaces" }, at_once=true, fn(sm : view::View) -> Unit {
+              let sp_scroll = view::Scroll::new()
+              let active_sp_keyed : signals::Keyed[String] = signals::keyed()
+              sm.reacts(fn() { store.active_space_id.get() }, fn(cur_sp : String) -> Unit {
+                if cur_sp != "" {
+                  active_sp_keyed.set([cur_sp])
+                } else {
+                  active_sp_keyed.set([])
+                }
+              })
+              let sp_list_h = fn() -> Double {
+                let n = store.space_ids.get().length()
+                let raw = n.to_double() * 31.0
+                let cap = list_max_h()
+                if raw > cap { cap } else if raw < 30.0 { 30.0 } else { raw }
+              }
+              let _ = sm
+              .height(view::Live::By(fn() { Some(sp_list_h()) }))
+              .clips(view::Live::Is(true))
+              .rigid()
+              let _ = sm.box(fn(vp : view::View) -> Unit {
+                let _ = vp
+                .scrolls_reused(
+                  sp_scroll,
+                  fn() { store.space_ids.get() },
+                  fn(row_host : view::View, sid_by : () -> String) -> Unit {
+                    sidebar_ctx_row(
+                      row_host,
+                      fn() {
+                        let sid = sid_by()
+                        if sid == "" { "" } else { store.space_signal(sid).get().name }
+                      },
+                      fn() { shell_ui::ICON_LAYERS },
+                      fn() {
+                        let sid = signals::untracked(sid_by)
+                        store.close_context_menu()
+                        if sid != "" {
+                          handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
+                        }
+                      },
+                      trailing_by=Some(fn() {
+                        let sid = sid_by()
+                        if sid != "" && active_sp_keyed.has(sid) { "✓" } else { "" }
+                      }),
+                      a11y_by=Some(fn() {
+                        let sid = sid_by()
+                        if sid == "" { "Space" } else { "Space " + store.space_signal(sid).get().name }
+                      }),
+                    )
+                  },
+                  est=30.0,
+                  gap=1.0,
+                  slop=ui::touch_slop(),
+                )
+                .fill()
+              })
+            })
+
             // 3. Unloaded Saved Folder Bookmark Context Menu
             body.show(fn() { store.context_menu_kind.get() == "fitem" }, at_once=true, fn(im : view::View) -> Unit {
               let _ = im.gap(view::Live::Is(1.0))
@@ -1615,6 +1772,7 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
     fn(tray : view::View) -> Unit {
       let _ = tray
       .padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+      .margin(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
       .gap(view::Live::Is(2.0))
       .radius(view::Live::Is(12.0))
       .max_height(view::Live::Is(Some(160.0)))
@@ -1775,11 +1933,7 @@ fn build_sidebar_extensions_trailing(top : view::View, root : view::View, store 
         if next {
           store.active_folder_menu_id.set("")
           store.archive_drawer_open.set(false)
-          if store.new_folder_open.untracked() {
-            store.new_folder_open.set(false)
-            store.new_folder_field.set("")
-            store.status_notice.set("")
-          }
+          zan_close_inline_creators(store)
         }
         if next {
           store.close_context_menu()
@@ -1800,7 +1954,7 @@ fn build_sidebar_extensions_trailing(top : view::View, root : view::View, store 
 
 fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : SidebarStore) -> Unit {
   sb.show(fn() { store.extensions_menu_open.get() && store.extensions.get().length() > 0 }, at_once=true, fn(tray : view::View) -> Unit {
-    let _ = tray.padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).gap(view::Live::Is(4.0)).radius(view::Live::Is(12.0)).max_height(view::Live::Is(Some(220.0))).clips(view::Live::Is(true)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) })).on_key(fn(k : view::Key) -> Bool {
+    let _ = tray.padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).margin(view::Live::Is((0.0, 0.0, 0.0, 6.0))).gap(view::Live::Is(4.0)).radius(view::Live::Is(12.0)).max_height(view::Live::Is(Some(220.0))).clips(view::Live::Is(true)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) })).on_key(fn(k : view::Key) -> Bool {
       if k.mods == 0 && k.code == ui::key_escape {
         store.extensions_menu_open.set(false)
         true
@@ -1861,6 +2015,55 @@ fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : Si
   })
 }
 
+/// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
+/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself.
+fn zan_foot_btn(parent : view::View, store : SidebarStore, label : String, icon : String, kind : String) -> Unit {
+  let _ = headless::button(
+    parent,
+    fn() { label },
+    fn(v : view::View) -> Unit {
+      if store.context_menu_kind.untracked() == kind {
+        store.close_context_menu()
+        return
+      }
+      store.active_folder_menu_id.set("")
+      store.extensions_menu_open.set(false)
+      let (_, y, _, _) = v.placed_window_now()
+      store.context_menu_folders_open.set(false)
+      store.context_menu_anchor_y.set(y - 152.0)
+      store.context_menu_target_id.set("")
+      store.context_menu_kind.set(kind)
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind })
+      let _ = b
+      .width(view::Live::Is(Some(32.0)))
+      .height(view::Live::Is(Some(32.0)))
+      .radius(view::Live::Is(8.0))
+      .rigid()
+      .center()
+      .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark()), hover_t()) }))
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 8.0)
+      let _ = shell_ui::shell_icon(b, icon, size=18.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark()) })
+    },
+  )
+}
+
+/// Chromium's Site Settings page for the site of `url` (`chrome://settings/content/siteDetails?site=<origin>`).
+fn zan_site_settings_url(url : String) -> String {
+  if !url.starts_with("http://") && !url.starts_with("https://") { return "chrome://settings/content" }
+  let mut colon = -1; let mut end = url.length(); let mut slashes = 0; let mut i = 0
+  while i < url.length() {
+    let c = url.code_unit_at(i).to_int()
+    if c == 0x3A && colon < 0 { colon = i }
+    if c == 0x2F { slashes += 1; if slashes == 3 { end = i; break } } else if slashes >= 2 && (c == 0x3F || c == 0x23) { end = i; break }
+    i += 1
+  }
+  if colon < 0 || colon + 3 >= end { return "chrome://settings/content" }
+  "chrome://settings/content/siteDetails?site=" + url.slice(0, colon) + "%3A%2F%2F" + url.slice(colon + 3, end)
+}
+
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Follow Chromium host dark mode (`--force-dark-mode` / OS theme) and explicit Settings theme override.
@@ -1907,7 +2110,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
-    address_trailing_slot: Some(fn(cap : view::View) -> Unit {
+    address_trailing_slot: Some(fn(cap : view::View, is_ready : () -> Bool) -> Unit {
       let has_addr_url = signals::computed(fn(_prev) -> Bool {
         let u = store.active_url.get()
         u != "" && u != "chrome://newtab/" && u != "about:blank"
@@ -1931,6 +2134,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
               }
             },
             active=fn() { false },
+            ready=Some(is_ready),
             fn(face : view::View, act_t : () -> Double) -> Unit {
               let _ = shell_ui::shell_icon_by(
                 face,
@@ -1938,7 +2142,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
                 size=14.0,
                 color_by=fn() {
                   if is_fav() {
-                    lg::surface().accent
+                    // (the accent as an icon on the field's wash: deep enough for 3:1)
+                    shell_ui::shell_accent_text()
                   } else {
                     let _ = act_t()
                     shell_ui::shell_frame_ink_secondary(lg::is_dark())
@@ -1949,6 +2154,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           )
         },
       )
+    }),
+    on_copy_url: None,
+    on_site_info: Some(fn() {
+      let u = store.active_url.untracked()
+      if sidebar_url_is_copyable(u) {
+        (store.invoke)("createTab", json_obj_str("url", zan_site_settings_url(u)))
+      }
     }),
     sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
       build_sidebar_folder_slots(sb, store)
@@ -1973,11 +2185,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.active_folder_menu_id.set("")
       store.extensions_menu_open.set(false)
       store.archive_drawer_open.set(false)
-      if store.new_folder_open.untracked() {
-        store.new_folder_open.set(false)
-        store.new_folder_field.set("")
-        store.status_notice.set("")
-      }
+      zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
       store.context_menu_anchor_y.set(y)
       store.context_menu_target_id.set(raw_id)
@@ -1995,11 +2203,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.active_folder_menu_id.set("")
       store.extensions_menu_open.set(false)
       store.archive_drawer_open.set(false)
-      if store.new_folder_open.untracked() {
-        store.new_folder_open.set(false)
-        store.new_folder_field.set("")
-        store.status_notice.set("")
-      }
+      zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
       store.context_menu_anchor_y.set(y)
       store.context_menu_target_id.set(fid)
@@ -2010,12 +2214,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       if store.active_folder_menu_id.untracked() == fid {
         store.active_folder_menu_id.set("")
       } else {
-        // Mutual exclusion: never stack inline New Folder / Archive tray with the folder strip.
-        if store.new_folder_open.untracked() {
-          store.new_folder_open.set(false)
-          store.new_folder_field.set("")
-          store.status_notice.set("")
-        }
+        // Mutual exclusion: never stack inline creators / Archive tray with the folder strip.
+        zan_close_inline_creators(store)
         store.archive_drawer_open.set(false)
         store.active_folder_menu_id.set(fid)
       }
@@ -2025,6 +2225,13 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     on_space_header_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+    }),
+    on_more_spaces: Some(fn() {
+      if store.context_menu_kind.untracked() == "spaces" { store.close_context_menu(); return }
+      store.active_folder_menu_id.set(""); store.extensions_menu_open.set(false); store.context_menu_folders_open.set(false)
+      let wh = root.window_h()
+      store.context_menu_anchor_y.set((if wh > 0.0 { wh } else { 800.0 }) - 260.0)
+      store.context_menu_target_id.set(""); store.context_menu_kind.set("spaces")
     }),
   }
   shell_ui::build_embedded_sidebar(
@@ -2052,83 +2259,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       build_sidebar_extensions_tray(sb, root, store)
     }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
-    bar_leading_slot=Some(fn(bar : view::View) -> Unit {
-      let _ = bar.box(fn(left : view::View) -> Unit {
-        let _ = left
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .gap(view::Live::Is(4.0))
-        .grow(view::Live::Is(1.0))
-        .shrink(view::Live::Is(1.0))
-        .basis(view::Live::Is(Some(0.0)))
-        .min_width(view::Live::Is(Some(0.0)))
-        .clips(view::Live::Is(true))
-        sidebar_flat_footer_btn(
-          left,
-          fn() { zan_active_profile_display_name(store) },
-          fn() { (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all")) },
-          flex=true,
-          flex_grow=1.0,
-          max_w=Some(96.0),
-          font_size=11.5,
-          pad_x=5.0,
-        )
-        left.show(fn() { store.archived_total_count.get() > 0 }, at_once=true, fn(ar_wrap : view::View) -> Unit {
-          let _ = ar_wrap
-          .row(view::Live::Is(true))
-          .grow(view::Live::Is(1.0))
-          .shrink(view::Live::Is(1.0))
-          .basis(view::Live::Is(Some(0.0)))
-          .min_width(view::Live::Is(Some(0.0)))
-          .max_width(view::Live::Is(Some(76.0)))
-          .clips(view::Live::Is(true))
-          sidebar_flat_footer_btn(
-            ar_wrap,
-            fn() { "Archive (\{store.archived_total_count.get()})" },
-            fn() {
-              let next = !store.archive_drawer_open.untracked()
-              if next {
-                store.close_context_menu()
-                store.active_folder_menu_id.set("")
-                if store.new_folder_open.untracked() {
-                  store.new_folder_open.set(false)
-                  store.new_folder_field.set("")
-                  store.status_notice.set("")
-                }
-              }
-              store.archive_drawer_open.set(next)
-            },
-            flex=true,
-            max_w=Some(76.0),
-            font_size=11.0,
-            pad_x=4.0,
-          )
-        })
-      })
-    }),
-    bar_trailing_slot=Some(fn(right : view::View) -> Unit {
-      let _ = shell_ui::shell_icon_face_btn(
-        right,
-        fn() { "New Folder" },
-        fn() {
-          let next = !store.new_folder_open.untracked()
-          if next {
-            store.close_context_menu()
-            store.active_folder_menu_id.set("")
-            store.archive_drawer_open.set(false)
-          }
-          store.new_folder_open.set(next)
-          if next {
-            store.new_folder_field.focus()
-          } else {
-            store.new_folder_field.set("")
-            store.status_notice.set("")
-          }
-        },
-        fn() { shell_ui::ICON_FOLDER },
-        color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark()) },
-      )
-    }),
+    // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
+    bar_leading_slot=Some(fn(bar : view::View) -> Unit { zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library") }),
+    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create") }),
   )
   build_sidebar_context_menu(root, store)
   // Root Escape dismissal hierarchy for floating context menu and inline
@@ -2171,6 +2304,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       if store.archive_drawer_open.untracked() {
         store.archive_drawer_open.set(false)
         return true
+      }
+      if store.new_space_open.untracked() {
+        if store.sidebar_new_space_field.composing() { let c = store.sidebar_new_space_field.caret(); store.sidebar_new_space_field.set(store.sidebar_new_space_field.text()); store.sidebar_new_space_field.set_selection(c, c); return true }
+        zan_close_new_space(store); return true
       }
       if store.new_folder_open.untracked() {
         if store.new_folder_field.composing() {

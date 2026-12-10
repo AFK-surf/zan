@@ -1379,6 +1379,9 @@ pub struct SidebarStore {
   pub archive_page : signals::Signal[Int]
   pub archived_total_count : signals::Signal[Int]
   pub new_folder_open : signals::Signal[Bool]
+  pub new_space_open : signals::Signal[Bool]
+  pub new_space_epoch : signals::Ref[Int]
+  pub new_space_in_flight : signals::Ref[Bool]
   pub extensions_menu_open : signals::Signal[Bool]
   pub extensions : signals::Signal[Array[ExtensionItem]]
   pub active_folder_menu_id : signals::Signal[String]
@@ -1410,8 +1413,9 @@ pub struct SidebarStore {
   pub new_profile_field : ui::Field
   pub rename_profile_field : ui::Field
   pub new_space_field : ui::Field
+  pub sidebar_new_space_field : ui::Field
   pub new_folder_field : ui::Field
-  pub pending_invokes : Map[Int64, (String, String, Int)]
+  pub pending_invokes : Map[Int64, (String, String, Int, Int)]
   pub tab_count : signals::Signal[Int]
   pub pinned_ids : signals::Signal[Array[Int]]
   pub unpinned_ids : signals::Signal[Array[Int]]
@@ -1477,6 +1481,9 @@ pub fn SidebarStore::new(
     archive_page: signals::signal(0),
     archived_total_count: signals::signal(0),
     new_folder_open: signals::signal(false),
+    new_space_open: signals::signal(false),
+    new_space_epoch: signals::ref_new(1),
+    new_space_in_flight: signals::ref_new(false),
     extensions_menu_open: signals::signal(false),
     extensions: signals::signal([]),
     active_folder_menu_id: signals::signal(""),
@@ -1508,6 +1515,7 @@ pub fn SidebarStore::new(
     new_profile_field: ui::Field::new(),
     rename_profile_field: ui::Field::new(),
     new_space_field: ui::Field::new(),
+    sidebar_new_space_field: ui::Field::new(),
     new_folder_field: ui::Field::new(),
     pending_invokes: Map::new(),
     tab_count: signals::signal(0),
@@ -1646,7 +1654,8 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v)
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else { 0 }
+  self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
 }
 
 fn format_invoke_error(method : String, raw_payload : String) -> String {
@@ -1702,11 +1711,8 @@ pub fn SidebarStore::handle_invoke_reply(
   // Ignore stale/untracked replies AND late replies initiated under a previous
   // Profile or previous overlay open sequence so they can never close or
   // pollute a newer Settings session or another Profile's forms.
-  let (method, origin_profile, origin_overlay_seq) = match self.pending_invokes.get(req_id) {
-    Some(triple) => {
-      self.pending_invokes.remove(req_id)
-      triple
-    }
+  let (method, origin_profile, origin_overlay_seq, origin_space_epoch) = match self.pending_invokes.get(req_id) {
+    Some(entry) => { self.pending_invokes.remove(req_id); entry }
     None => return
   }
   if method == "showProfileInWindow" {
@@ -1727,6 +1733,12 @@ pub fn SidebarStore::handle_invoke_reply(
     return
   }
   if origin_profile != "" && origin_profile != self.active_profile_id.get() {
+    return
+  }
+  if method == "createSpace" && origin_space_epoch > 0 {
+    if origin_space_epoch != self.new_space_epoch.v { return }
+    self.new_space_in_flight.v = false
+    if ok { self.status_notice.set(""); self.sidebar_new_space_field.set(""); self.new_space_open.set(false); self.new_space_epoch.v += 1 } else { self.status_notice.set(format_invoke_error(method, payload_json)) }
     return
   }
   if origin_overlay_seq != self.last_overlay_seq.v {
@@ -2287,6 +2299,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
     self.new_folder_open.set(false)
     set_field_if_changed(self.new_folder_field, "")
+    self.new_space_open.set(false); self.new_space_in_flight.v = false; self.new_space_epoch.v += 1
+    set_field_if_changed(self.sidebar_new_space_field, "")
     self.active_folder_menu_id.set("")
     self.close_context_menu()
     self.status_notice.set("")
