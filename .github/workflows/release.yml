@@ -38,6 +38,7 @@ jobs:
   resolve-version:
     name: Resolve Release Version & Patch Budget
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
@@ -99,6 +100,7 @@ jobs:
     needs: [resolve-version]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -466,6 +468,7 @@ jobs:
       contents: write
       actions: read
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:

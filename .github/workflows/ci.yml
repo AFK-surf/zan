@@ -12,6 +12,8 @@ on:
       - ".github/workflows/ci.yml"
       - ".github/scripts/ensure-win-unzip.sh"
       - ".github/scripts/test-ensure-win-unzip.sh"
+      - ".github/scripts/ci-prune-caches.sh"
+      - ".github/scripts/test-ci-prune-caches.sh"
   push:
     branches: [main]
     paths:
@@ -21,6 +23,11 @@ on:
       - "engine/scripts/**"
       - "engine/overlay/**"
       - "scripts/release/**"
+      - ".github/workflows/ci.yml"
+      - ".github/scripts/ensure-win-unzip.sh"
+      - ".github/scripts/test-ensure-win-unzip.sh"
+      - ".github/scripts/ci-prune-caches.sh"
+      - ".github/scripts/test-ci-prune-caches.sh"
 
 permissions:
   contents: read
@@ -33,6 +40,7 @@ jobs:
   changes:
     name: Detect Changed Paths
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     outputs:
       updater: ${{ steps.filter.outputs.updater }}
       installer: ${{ steps.filter.outputs.installer }}
@@ -54,17 +62,17 @@ jobs:
           CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"
           echo "Changed files:"
           echo "${CHANGED}"
-          if echo "${CHANGED}" | grep -qE '^(updater/|installer/|engine/scripts/|engine/overlay/|scripts/release/|\.github/workflows/ci\.yml|\.github/scripts/(test-)?ensure-win-unzip\.sh)'; then
+          if echo "${CHANGED}" | grep -qE '^(updater/|installer/|engine/scripts/|engine/overlay/|scripts/release/|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
             echo "updater=true" >> "$GITHUB_OUTPUT"
           else
             echo "updater=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/cmd/zan-launcher|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml|\.github/scripts/(test-)?ensure-win-unzip\.sh)'; then
+          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/cmd/zan-launcher|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
             echo "installer=true" >> "$GITHUB_OUTPUT"
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?ensure-win-unzip\.sh)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -75,13 +83,35 @@ jobs:
     needs: changes
     if: needs.changes.outputs.updater == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
+        id: setup-go
         with:
           go-version-file: updater/go.mod
-          cache-dependency-path: updater/go.sum
+          # setup-go's own cache also saves from pull requests (~165 MB per PR ref); restore/save it below instead.
+          cache: false
+
+      - name: Locate Go module & build caches
+        id: go-env
+        shell: bash
+        run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      # PRs restore only; main pushes save.
+      - name: Restore Go module & build cache
+        id: go-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.mod }}
+            ${{ steps.go-env.outputs.build }}
+          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
+          restore-keys: |
+            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 
       - uses: actions/setup-node@v4
         with:
@@ -140,6 +170,7 @@ jobs:
             node --check scripts/release/publish-r2-release.mjs
             node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs
             sh .github/scripts/test-ensure-win-unzip.sh
+            sh .github/scripts/test-ci-prune-caches.sh
           ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
           rc=0
           wait "$p_go" || rc=1
@@ -158,6 +189,15 @@ jobs:
           fi
           echo "STATIC_GLASS_GATE_PASS"
 
+      - name: Save Go module & build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.mod }}
+            ${{ steps.go-env.outputs.build }}
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
   updater-win:
     name: Go Updater Tests (Windows)
     needs: changes
@@ -168,9 +208,30 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
+        id: setup-go
         with:
           go-version-file: updater/go.mod
-          cache-dependency-path: updater/go.sum
+          # setup-go's own cache also saves from pull requests (~165 MB per PR ref); restore/save it below instead.
+          cache: false
+
+      - name: Locate Go module & build caches
+        id: go-env
+        shell: bash
+        run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      # PRs restore only; main pushes save.
+      - name: Restore Go module & build cache
+        id: go-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.mod }}
+            ${{ steps.go-env.outputs.build }}
+          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
+          restore-keys: |
+            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 
       - name: Test & Vet Go Updater & Installer (Windows)
         working-directory: updater
@@ -180,12 +241,24 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
+      - name: Save Go module & build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.mod }}
+            ${{ steps.go-env.outputs.build }}
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+
   win-installer-smoke:
     name: Windows Single-File Pion+Invar SFX E2E Smoke
     needs: changes
     if: needs.changes.outputs.installer == 'true'
     runs-on: windows-2022
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
       - name: Configure Git LF
         shell: bash
@@ -205,9 +278,30 @@ jobs:
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
+        id: setup-go
         with:
           go-version-file: updater/go.mod
-          cache-dependency-path: updater/go.sum
+          # setup-go's own cache also saves from pull requests (~165 MB per PR ref); restore/save it below instead.
+          cache: false
+
+      - name: Locate Go module & build caches
+        id: go-env
+        shell: bash
+        run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      # PRs restore only; main pushes save.
+      - name: Restore Go module & build cache
+        id: go-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.mod }}
+            ${{ steps.go-env.outputs.build }}
+          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
+          restore-keys: |
+            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 
       - uses: actions/setup-node@v4
         with:
@@ -280,8 +374,8 @@ jobs:
           gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
           "$OUT_DIR/pionc_win_s3.exe" --version
 
-      - name: Save bootstrapped Windows pionc toolchain
-        if: steps.pion-cache.outputs.cache-hit != 'true'
+      - name: Save bootstrapped Windows pionc toolchain (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -701,11 +795,32 @@ jobs:
           Write-Host "WIN_SINGLE_FILE_PION_INVAR_SFX_E2E_PASS"
 
       - name: Save Windows Pion CAS (main only)
+        id: pion-cas-save
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 CAS snapshots of this toolchain; pull requests only list what main would delete.
+      - name: Prune superseded Windows installer Pion CAS (main keeps 2)
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-"
+
+      - name: Save Go module & build cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.mod }}
+            ${{ steps.go-env.outputs.build }}
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   native-ui:
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
@@ -713,6 +828,9 @@ jobs:
     if: needs.changes.outputs.ui == 'true'
     runs-on: macos-15
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
       - uses: actions/checkout@v4
 
@@ -724,9 +842,10 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
+      # PRs restore only; main pushes save.
       - name: Restore Pion toolchain cache (macOS arm64)
         id: pion-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             .pion/out/pionc2
@@ -755,9 +874,20 @@ jobs:
           PION_RT_LIB="$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pionc1" build -o "$OUT_DIR/pionc2" .pion/compiler/src/core .pion/compiler/src/cli
           rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
 
+      - name: Save Pion toolchain cache (macOS arm64, main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .pion/out/pionc2
+            .pion/out/qbe
+            .pion/out/libpionrt.a
+          key: zan-pion-macos-arm64-${{ steps.deps.outputs.pion_rev }}
+
+      # PRs restore only; main pushes save.
       - name: Restore pinned Invar cache (macOS arm64)
         id: invar-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ui/deps/invar
           key: zan-invar-v1-${{ steps.deps.outputs.invar_rev }}
@@ -774,6 +904,13 @@ jobs:
           CLANG_ID="$(clang --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
           SDK_ID="$(xcrun --show-sdk-version 2>/dev/null || echo unknown)"
           echo "MACOS_TC_ID=${CLANG_ID}-sdk${SDK_ID}" >> "$GITHUB_ENV"
+
+      - name: Save pinned Invar cache (macOS arm64, main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.invar-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ui/deps/invar
+          key: zan-invar-v1-${{ steps.deps.outputs.invar_rev }}
 
       # PRs restore only; main pushes save (keeps PR runs from writing per-PR CAS snapshots).
       - name: Restore macOS Pion CAS
@@ -797,11 +934,22 @@ jobs:
           bash ui/scripts/verify-native-ui.sh
 
       - name: Save macOS Pion CAS (main only)
+        id: pion-cas-save
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 CAS snapshots of this toolchain; pull requests only list what main would delete.
+      - name: Prune superseded macOS UI Pion CAS (main keeps 2)
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-macos-ui-pion-cas-v2-${MACOS_TC_ID}-"
 
   native-ui-win:
     name: Native GPU UI (Pion+Invar Windows DLL & Win32 Embed Smoke)
@@ -809,6 +957,9 @@ jobs:
     if: needs.changes.outputs.ui == 'true'
     runs-on: windows-2022
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write # ci-prune-caches.sh deletes superseded main CAS caches
     steps:
       - name: Configure Git LF
         shell: bash
@@ -894,8 +1045,8 @@ jobs:
           gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
           "$OUT_DIR/pionc_win_s3.exe" --version
 
-      - name: Save bootstrapped Windows pionc toolchain
-        if: steps.pion-cache.outputs.cache-hit != 'true'
+      - name: Save bootstrapped Windows pionc toolchain (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -977,8 +1128,20 @@ jobs:
           )
 
       - name: Save Windows Pion CAS (main only)
+        id: pion-cas-save
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\pion-cas
           key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      # main keeps the newest 2 CAS snapshots of this toolchain; pull requests only list what main would delete.
+      - name: Prune superseded Windows UI Pion CAS (main keeps 2)
+        if: steps.pion-cas-save.outcome == 'success' || github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-"
