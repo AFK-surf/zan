@@ -97,7 +97,7 @@ jobs:
 
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
 
   test-updater:
     name: Test Go Updater & R2 Proxy
@@ -133,7 +133,11 @@ jobs:
     needs: [resolve-version, test-updater]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: macos-15
-    timeout-minutes: 25
+    # 45 on a release (the only way this workflow starts): up to 30 for Apple's two notarizations
+    # (package-mac.mjs, ZAN_MACOS_NOTARY_BUDGET_SEC; 0.4.3 took 9:21 + 5:29), about 3.5 for the rest of the job
+    # (3:36 and 3:29 in the 0.4.2 and 0.4.3 runs) and 7:20 for stapler at its worst (twice four tries of 30 s
+    # with 100 s of pauses): 41, leaving 4. The budget may be set up to 32 (notary-mac.mjs): 43, leaving 2.
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 45 || 25 }}
     env:
       ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
@@ -152,6 +156,7 @@ jobs:
 
       - name: Load pinned Pion & Invar revisions
         id: deps
+        timeout-minutes: 1
         run: |
           set -euo pipefail
           source ui/deps.env
@@ -170,6 +175,7 @@ jobs:
 
       - name: Bootstrap Pion toolchain (Stage 0 -> Stage 2)
         if: steps.pion-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           git clone --filter=blob:none https://github.com/AFK-surf/pion.git .pion
@@ -190,6 +196,7 @@ jobs:
           rm -f "$OUT_DIR/pionc0" "$OUT_DIR/pionc1" "$OUT_DIR/libpionrt_cli.a"
 
       - name: Fetch pinned Invar and build libzan_invar_shell.dylib
+        timeout-minutes: 10
         env:
           PIONC: ${{ github.workspace }}/.pion/out/pionc2
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
@@ -202,6 +209,7 @@ jobs:
 
       - name: Import AFK Developer ID signing keychain
         if: env.REQUIRE_AFK_SIGNING == '1'
+        timeout-minutes: 3
         env:
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_1: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_1 }}
           MACOS_DEVELOPER_ID_KEYCHAIN_B64_2: ${{ secrets.MACOS_DEVELOPER_ID_KEYCHAIN_B64_2 }}
@@ -211,6 +219,9 @@ jobs:
         run: bash scripts/release/configure-afk-signing.sh import
 
       - name: Package, sign, and notarize Zan.app & Zan.dmg
+        # (always true here: this workflow starts from a tag or by hand. It is what the CI policy asks of the one step
+        # allowed to run past the job limit of the others.)
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         env:
           MACOS_PROVISION_PROFILE_B64: ${{ secrets.MACOS_PROVISION_PROFILE_B64 }}
         run: |
@@ -242,6 +253,7 @@ jobs:
 
       - name: Cleanup AFK signing keychain
         if: always() && env.REQUIRE_AFK_SIGNING == '1'
+        timeout-minutes: 2
         run: |
           rm -f "${RUNNER_TEMP}/zan-devid.provisionprofile"
           bash scripts/release/configure-afk-signing.sh cleanup

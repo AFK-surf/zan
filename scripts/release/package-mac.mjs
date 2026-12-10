@@ -32,6 +32,7 @@ import {
   validateProvisionProfilePlistXml,
 } from "./provision-profile-mac.mjs";
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
+import { notarizer, notaryBudgetSec, staple } from "./notary-mac.mjs";
 
 if (process.platform !== "darwin") {
   console.error("package-mac.mjs must run on macOS.");
@@ -76,6 +77,20 @@ const expectedBundleId = EXPECTED_MACOS_BUNDLE_ID;
 const signIdentity = process.env.ZAN_MACOS_SIGN_IDENTITY || "-";
 const signKeychain = process.env.ZAN_MACOS_KEYCHAIN || "";
 const notaryProfile = process.env.ZAN_MACOS_NOTARY_PROFILE || "";
+// Seconds the run's two notarizations (Zan.app, then the DMG) may take together, counted from the first upload; the
+// one in flight when they are used up fails with its submission id. Apple reports 98% of submissions done in 15
+// minutes; the release job's timeout-minutes (45) is this plus the rest of the job, see release.yml.
+let notarizeFile;
+try {
+  notarizeFile = notarizer({
+    profile: notaryProfile,
+    keychain: signKeychain,
+    budgetSec: notaryBudgetSec(process.env.ZAN_MACOS_NOTARY_BUDGET_SEC),
+  });
+} catch (err) {
+  console.error(`ERROR: ${err.message}`);
+  process.exit(1);
+}
 const isDeveloperId = signIdentity !== "-";
 const helperEntitlementsPath = path.join(scriptDir, "entitlements-mac.plist");
 const browserEntitlementsPath = path.join(scriptDir, "entitlements-mac-browser.plist");
@@ -201,78 +216,6 @@ with open(p, "wb") as f:
 function sleepSync(seconds) {
   if (seconds <= 0) return;
   execFileSync("/bin/sleep", [String(seconds)], { stdio: "ignore" });
-}
-
-function notarySubmitWithRetry(targetPath) {
-  let verdictRaw = "";
-  for (const waitSec of [0, 10, 30]) {
-    sleepSync(waitSec);
-    try {
-      verdictRaw = execFileSync(
-        "xcrun",
-        [
-          "notarytool",
-          "submit",
-          targetPath,
-          "--keychain-profile",
-          notaryProfile,
-          "--keychain",
-          signKeychain,
-          "--wait",
-          "--output-format",
-          "json",
-        ],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
-      );
-      break;
-    } catch (err) {
-      const stdout = err && typeof err.stdout === "string" ? err.stdout : "";
-      if (stdout.includes('"status"')) {
-        verdictRaw = stdout;
-        break;
-      }
-      console.warn(`notarytool submit failed with no verdict for ${path.basename(targetPath)}; retrying...`);
-      verdictRaw = "";
-    }
-  }
-  console.log(`notarytool (${path.basename(targetPath)}): ${verdictRaw.trim()}`);
-  let parsed = {};
-  try {
-    parsed = JSON.parse(verdictRaw);
-  } catch {
-    // handled below
-  }
-  if (parsed.status !== "Accepted") {
-    if (parsed.id) {
-      try {
-        run("xcrun", [
-          "notarytool",
-          "log",
-          parsed.id,
-          "--keychain-profile",
-          notaryProfile,
-          "--keychain",
-          signKeychain,
-        ]);
-      } catch {
-        // best-effort log fetch
-      }
-    }
-    throw new Error(`Apple notarization failed for ${path.basename(targetPath)}: ${parsed.status || "no verdict"}`);
-  }
-}
-
-function stapleWithRetry(targetPath) {
-  for (const waitSec of [0, 10, 30, 60]) {
-    sleepSync(waitSec);
-    try {
-      run("xcrun", ["stapler", "staple", targetPath]);
-      return;
-    } catch {
-      console.warn(`stapler staple failed for ${path.basename(targetPath)}; retrying...`);
-    }
-  }
-  throw new Error(`Could not staple notarization ticket to ${path.basename(targetPath)}`);
 }
 
 // 1. Build Pion + Invar native GPU shell library unless --skip-build
@@ -575,11 +518,11 @@ try {
     console.log("Stage 1: submitting Zan.app for Apple notarization ...");
     run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appPath, appZipPath]);
     try {
-      notarySubmitWithRetry(appZipPath);
+      notarizeFile(appZipPath);
     } finally {
       fs.rmSync(appZipPath, { force: true });
     }
-    stapleWithRetry(appPath);
+    staple(appPath);
     run("spctl", ["--assess", "--type", "execute", "-vv", appPath]);
   }
 
@@ -685,8 +628,8 @@ try {
         run("codesign", ["--verify", "--strict", "-vv", dmgPath]);
         if (shouldNotarize) {
           console.log(`Stage 2: submitting ${path.basename(dmgPath)} for Apple notarization ...`);
-          notarySubmitWithRetry(dmgPath);
-          stapleWithRetry(dmgPath);
+          notarizeFile(dmgPath);
+          staple(dmgPath);
           run("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-vv", dmgPath]);
 
           // Mount final DMG and confirm the inner Zan.app carries its offline ticket and passes Gatekeeper.
@@ -695,7 +638,7 @@ try {
           run("hdiutil", ["attach", dmgPath, "-nobrowse", "-readonly", "-mountpoint", verifyMount]);
           try {
             const mountedApp = path.join(verifyMount, "Zan.app");
-            run("xcrun", ["stapler", "validate", mountedApp]);
+            run("xcrun", ["stapler", "validate", mountedApp], { timeout: 30_000, killSignal: "SIGKILL" });
             run("codesign", ["--verify", "--deep", "--strict", mountedApp]);
             run("spctl", ["--assess", "--type", "execute", "-vv", mountedApp]);
           } finally {
