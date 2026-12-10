@@ -22,5 +22,8 @@ jobs:
       # Release-only jobs (tag / workflow_dispatch) package, sign and notarize for 6-8 minutes and publish to R2
       # for up to 15; PR and main CI jobs keep their own tighter caps (3-20).
       max-timeout: 25
+      # The one job that waits on Apple may run to 45 (release.yml says why); every step of it that is not the
+      # notarization keeps an explicit limit of its own.
+      allow-notarize-timeouts: release.yml:macos-arm64
       require-timing: false
       forbid-pr-cache-save: true
