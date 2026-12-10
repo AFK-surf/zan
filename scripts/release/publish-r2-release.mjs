@@ -28,6 +28,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { ensureR2BucketIdempotent, fetchR2JsonObject, probeR2Object } from "./r2-state.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
@@ -35,7 +36,9 @@ const updaterDir = path.join(rootDir, "updater");
 const engineManifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
 
 const R2_BUCKET = process.env.ZAN_RELEASES_BUCKET || "zan-releases";
-const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan-browser.pages.dev/r").replace(/\/$/, "");
+const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan-surf.pages.dev/r").replace(/\/$/, "");
+const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || "";
+const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
 const DELTA_FALLBACK_RATIO = 0.8;
 
 const args = process.argv.slice(2);
@@ -102,22 +105,33 @@ function stripTimestamps(manifestObj) {
   return JSON.stringify(clone);
 }
 
-async function fetchJsonOptional(url) {
+const r2StateOpts = {
+  dryRun,
+  accountId: CF_ACCOUNT_ID,
+  apiToken: CF_API_TOKEN,
+  bucket: R2_BUCKET,
+  publicBaseUrl: PUBLIC_BASE_URL,
+};
+
+function r2BucketExists(bucket) {
   try {
-    const res = await fetch(url, { headers: { "Cache-Control": "no-cache" } });
-    if (!res.ok) return null;
-    return await res.json();
+    execFileSync("npx", ["--yes", "wrangler@4", "r2", "bucket", "info", bucket], { stdio: "ignore" });
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 
-async function remoteObjectExists(relKey) {
-  try {
-    const res = await fetch(`${PUBLIC_BASE_URL}/${relKey}`, { method: "HEAD" });
-    return res.status === 200;
-  } catch {
-    return false;
+function ensureR2Bucket() {
+  const outcome = ensureR2BucketIdempotent(R2_BUCKET, {
+    dryRun,
+    bucketExists: r2BucketExists,
+    createBucket: (bucket) => run("npx", ["--yes", "wrangler@4", "r2", "bucket", "create", bucket]),
+  });
+  if (outcome === "dry-run") {
+    console.log(`[dry-run] ensure R2 bucket ${R2_BUCKET}`);
+  } else if (outcome === "created-concurrently") {
+    console.log(`R2 bucket ${R2_BUCKET} created concurrently in target account; continuing.`);
   }
 }
 
@@ -181,12 +195,13 @@ try {
   // P1-2 + Review P1: Renewal mode — cryptographically verifies live latest.json AND cross-checks
   // against immutable releases/<ver>/manifest.json BEFORE re-signing a fresh TTL (prevents R2 signing oracle).
   if (renewLatestOnly) {
-    const liveEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/latest.json`);
-    if (!liveEnv) {
-      throw new Error(`Could not fetch live latest.json from ${PUBLIC_BASE_URL}/latest.json`);
+    ensureR2Bucket();
+    const liveRes = await fetchR2JsonObject("latest.json", r2StateOpts);
+    if (!liveRes.found) {
+      throw new Error(`Could not fetch live latest.json from R2 bucket ${R2_BUCKET}`);
     }
     const prevEnvPath = path.join(workDir, "prev-latest.json");
-    fs.writeFileSync(prevEnvPath, JSON.stringify(liveEnv));
+    fs.writeFileSync(prevEnvPath, liveRes.rawText);
 
     // 1. Verify Ed25519 signature against pinned keys (allows expired TTL only, rejects any tamper).
     const liveManifest = verifyEnvelopeWithTool(toolBin, prevEnvPath, { allowExpired: true });
@@ -197,12 +212,12 @@ try {
     }
 
     // 2. Cross-check against immutable signed releases/<ver>/manifest.json (non-timestamp fields must match).
-    const immEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/releases/${liveManifest.version}/manifest.json`);
-    if (!immEnv) {
+    const immRes = await fetchR2JsonObject(`releases/${liveManifest.version}/manifest.json`, r2StateOpts);
+    if (!immRes.found) {
       throw new Error(`Missing immutable releases/${liveManifest.version}/manifest.json for renewal verification`);
     }
     const immEnvPath = path.join(workDir, "immutable-manifest.json");
-    fs.writeFileSync(immEnvPath, JSON.stringify(immEnv));
+    fs.writeFileSync(immEnvPath, immRes.rawText);
     const immManifest = verifyEnvelopeWithTool(toolBin, immEnvPath, { allowExpired: true });
     if (stripTimestamps(liveManifest) !== stripTimestamps(immManifest)) {
       throw new Error(
@@ -268,13 +283,14 @@ try {
   console.log(`Current treeSha256 darwin-arm64: ${curMacTree}`);
   console.log(`Current treeSha256 win32-x64:    ${curWinTree}`);
 
-  // 5. Fetch & cryptographically verify live latest.json before trusting minBinaryVersion or base versions.
-  const prevEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/latest.json`);
+  // 5. Ensure target R2 bucket exists, then fetch & cryptographically verify live latest.json directly from R2.
+  ensureR2Bucket();
+  const prevRes = await fetchR2JsonObject("latest.json", r2StateOpts);
   const prevEnvPath = path.join(workDir, "prev-latest.json");
   const baseVersions = [];
   let prevManifest = null;
-  if (prevEnv) {
-    fs.writeFileSync(prevEnvPath, JSON.stringify(prevEnv));
+  if (prevRes.found) {
+    fs.writeFileSync(prevEnvPath, prevRes.rawText);
     prevManifest = verifyEnvelopeWithTool(toolBin, prevEnvPath, { allowExpired: true });
     if (prevManifest && prevManifest.version && prevManifest.version !== version) {
       baseVersions.push(prevManifest);
@@ -283,10 +299,10 @@ try {
       for (const d of macDeltas) {
         if (baseVersions.length >= maxDeltaBases) break;
         if (d.fromVersion && d.fromVersion !== version && !baseVersions.some((b) => b.version === d.fromVersion)) {
-          const oldEnv = await fetchJsonOptional(`${PUBLIC_BASE_URL}/releases/${d.fromVersion}/manifest.json`);
-          if (oldEnv) {
+          const oldRes = await fetchR2JsonObject(`releases/${d.fromVersion}/manifest.json`, r2StateOpts);
+          if (oldRes.found) {
             const oldPath = path.join(workDir, `old-manifest-${d.fromVersion}.json`);
-            fs.writeFileSync(oldPath, JSON.stringify(oldEnv));
+            fs.writeFileSync(oldPath, oldRes.rawText);
             const oldM = verifyEnvelopeWithTool(toolBin, oldPath, { allowExpired: true });
             if (oldM && oldM.version === d.fromVersion) baseVersions.push(oldM);
           }
@@ -458,7 +474,7 @@ try {
   if (allowSameVersion) signArgs.push("--allow-same-version");
   run(toolBin, signArgs);
 
-  // 8. P1-2: Refuse overwriting immutable objects under releases/<version>/
+  // 8. P1-2: Probe each immutable object via documented GET; skip identical bytes on retry, fail loud on mismatch.
   const immutableObjects = [
     { key: `releases/${version}/Zan-${version}-darwin-arm64.dmg`, file: macDmg, ct: "application/x-apple-diskimage" },
     { key: `releases/${version}/Zan-${version}-darwin-arm64.tar.gz`, file: macTar, ct: "application/gzip" },
@@ -469,23 +485,48 @@ try {
       ? [{ key: `releases/${version}/${shellTarName}`, file: shellTarPath, ct: "application/gzip" }]
       : []),
     ...deltaUploads.map((d) => ({ key: d.relKey, file: d.localPath, ct: "application/octet-stream" })),
-    { key: `releases/${version}/manifest.json`, file: signedPath, ct: "application/json; charset=utf-8" },
+    { key: `releases/${version}/manifest.json`, file: signedPath, ct: "application/json; charset=utf-8", isManifest: true },
   ];
 
+  let latestUploadPath = signedPath;
+  const toUpload = [];
   if (!dryRun && !allowOverwriteDev) {
+    const localManifest = verifyEnvelopeWithTool(toolBin, signedPath, { allowExpired: false });
     for (const obj of immutableObjects) {
-      if (await remoteObjectExists(obj.key)) {
-        throw new Error(`Refusing to overwrite existing immutable R2 object: ${obj.key}`);
+      const probe = await probeR2Object(obj.key, { ...r2StateOpts, wantText: !!obj.isManifest });
+      if (!probe.found) {
+        toUpload.push(obj);
+        continue;
       }
+      if (obj.isManifest) {
+        const remoteEnvPath = path.join(workDir, "existing-version-manifest.json");
+        fs.writeFileSync(remoteEnvPath, probe.rawText);
+        const remoteManifest = verifyEnvelopeWithTool(toolBin, remoteEnvPath, { allowExpired: false });
+        if (stripTimestamps(remoteManifest) !== stripTimestamps(localManifest)) {
+          throw new Error(`Refusing to overwrite existing immutable R2 manifest with differing payload: ${obj.key}`);
+        }
+        console.log(`Reusing identical verified immutable manifest ${obj.key}`);
+        latestUploadPath = remoteEnvPath;
+        continue;
+      }
+      const localInfo = sha256AndSize(obj.file);
+      if (probe.sha256 !== localInfo.sha256 || probe.size !== localInfo.size) {
+        throw new Error(
+          `Refusing to overwrite existing immutable R2 object with differing bytes: ${obj.key} (remote ${probe.sha256}/${probe.size} != local ${localInfo.sha256}/${localInfo.size})`,
+        );
+      }
+      console.log(`Skipping already-uploaded identical immutable object ${obj.key}`);
     }
+  } else {
+    toUpload.push(...immutableObjects);
   }
 
-  for (const obj of immutableObjects) {
+  for (const obj of toUpload) {
     r2Put(obj.key, obj.file, obj.ct, "public, max-age=31536000, immutable");
   }
 
   // 9. P1-1: Single atomic PUT flipping live latest.json LAST after all immutable assets exist.
-  r2Put("latest.json", signedPath, "application/json; charset=utf-8", "no-cache");
+  r2Put("latest.json", latestUploadPath, "application/json; charset=utf-8", "no-cache");
   console.log(`Published Zan ${version} to R2 (${R2_BUCKET}) successfully.`);
 } finally {
   fs.rmSync(workDir, { recursive: true, force: true });
