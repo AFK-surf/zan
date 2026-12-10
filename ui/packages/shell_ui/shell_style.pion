@@ -246,8 +246,12 @@ pub fn shell_frame_ink_tertiary(dark : Bool) -> Int64 {
 ///| The accent as the color of words (a text button, a progress line, a link): deeper than `lg::surface().accent`
 ///| in light so 12-13pt text reads at 4.5:1 on the card and the canvas (0x0066CC is 5.6:1 on white; 0x007AFF only
 ///| 4.0:1). Fills, toggles, selection, icons and focus rings keep `lg::surface().accent`.
+pub fn shell_accent_text_for(dark : Bool) -> Int64 {
+  if dark { 0x4DA3FFFFL } else { 0x0066CCFFL }
+}
+
 pub fn shell_accent_text() -> Int64 {
-  if lg::is_dark() { 0x4DA3FFFFL } else { 0x0066CCFFL }
+  shell_accent_text_for(lg::is_dark())
 }
 
 ///| The positive (green) state as the color of words ("Live call"): 0x1E7B34 is 5.3:1 on white.
@@ -383,8 +387,9 @@ pub fn shell_site_tile(
   awaits_cached~ : Bool = false,
   scope_by~ : () -> String = fn() { "" },
   alone~ : Bool = true,
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> view::View {
-  shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached, scope_by=scope_by, alone=alone)
+  shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached, scope_by=scope_by, alone=alone, dark_by=dark_by)
 }
 
 ///| A flat icon button on the frame (sidebar top row, compact toolbar): no capsule at rest, a soft wash on hover,
@@ -1054,14 +1059,47 @@ pub fn shell_popover_reveal(v : view::View, animate : Bool) -> ShellReveal {
 ///| a 2pt accent ring 3pt outside the face, concentric with its `radius`, while `shown` holds. Reading
 ///| `Button::focus_shown` inside `shown` also tells the tree that this stop shows its focus (`Tree::focus_blind`).
 ///| Rows whose focusable node is the visible rect itself use `.focus_ring_theme()` on that node instead.
-pub fn shell_focus_ring(face : view::View, shown : () -> Bool, radius : Double) -> Unit {
+pub fn shell_focus_ring(
+  face : view::View,
+  shown : () -> Bool,
+  radius : Double,
+  dark_by~ : () -> Bool = lg::is_dark,
+) -> Unit {
   face.show(shown, at_once=true, fn(ring : view::View) -> Unit {
     let _ = ring
     .over(view::Live::Is(true))
     .points(view::Live::Is(false))
     .margin(view::Live::Is((-3.0, -3.0, -3.0, -3.0)))
     .radius(view::Live::Is(radius + 3.0))
-    .edge(view::Live::By(fn() { (2.0, lg::surface().accent) }))
+    .edge(view::Live::By(fn() { (2.0, lg::surface_for(dark_by()).accent) }))
+  })
+}
+
+///| Scrollable container whose overlay scrollbar thumb follows this surface's
+///| `dark_by` ink instead of process-global `ui::tree_theme().fg`.
+pub fn shell_scroll_box(
+  parent : view::View,
+  body : (view::View) -> Unit,
+  scroll? : view::Scroll,
+  fill~ : Bool = true,
+  dark_by~ : () -> Bool = lg::is_dark,
+) -> view::View {
+  let s = match scroll {
+    Some(sc) => sc
+    None => view::Scroll::new()
+  }
+  let at = fn(share : Double) {
+    fn() {
+      let fg = lg::surface_for(dark_by()).ink
+      (fg & 0xFFFFFF00L) | ((fg & 0xFFL).to_double() * share).round().to_int64()
+    }
+  }
+  let bar = view::ScrollBar::{ ..ui::tree_scroll_bar(), ink: at(0.26), ink_held: at(0.45) }
+  parent.box(fn(vp : view::View) {
+    let _ = vp.scrolls(s, body, slop=ui::touch_slop(), bar=bar, fill=false)
+    if fill {
+      let _ = vp.fill()
+    }
   })
 }
 
@@ -1089,16 +1127,16 @@ pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_
 ///| The rim every floating surface draws (the palettes, panels): Zen's floating URL bar's 0.5pt outline (20% black,
 ///| #4A4A4A dark) and a deep soft shadow (sigma up to 12, 6pt down), held to the room the surface has in its window
 ///| (2.5 sigma clear of every edge), so no edge ever cuts it.
-pub fn shell_float_rim(v : view::View) -> view::View {
+pub fn shell_float_rim(v : view::View, dark_by~ : () -> Bool = lg::is_dark) -> view::View {
   v
-  .edge(view::Live::By(fn() { (0.5, if lg::is_dark() { 0x4A4A4AFFL } else { 0x00000033L }) }))
+  .edge(view::Live::By(fn() { (0.5, if dark_by() { 0x4A4A4AFFL } else { 0x00000033L }) }))
   .shadow(view::Live::By(fn() {
     let _ = v.laid_size_told()
     let (x, y, w, h) = v.placed_window_now()
     let side = dmath::min(x, v.window_w() - x - w)
     let room = dmath::min(side, dmath::min(y + SP_6, v.window_h() - y - h - SP_6))
     let sigma = dmath::clamp((room - 0.5) / 2.5, 0.0, SP_12)
-    (sigma, SP_6, if lg::is_dark() { 0x0000008CL } else { 0x00000040L })
+    (sigma, SP_6, if dark_by() { 0x0000008CL } else { 0x00000040L })
   }))
   .shadow_outside(view::Live::Is(true))
 }

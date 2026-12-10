@@ -473,6 +473,7 @@ pub fn shell_favicon_tile(
   awaits_cached~ : Bool = false,
   scope_by~ : () -> String = fn() { "" },
   alone~ : Bool = true,
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> view::View {
   fav_register()
   let compute_icon_state = fn() -> (Option[String], Bool, String) {
@@ -580,9 +581,9 @@ pub fn shell_favicon_tile(
     .radius(view::Live::Is(shell_tile_radius(size)))
     .ground(view::Live::By(fn() {
       if has_icon() {
-        shell_favicon_plate(lg::is_dark())
+        shell_favicon_plate(dark_by())
       } else if pending() {
-        lg::alpha(shell_favicon_plate(lg::is_dark()), 0.5)
+        lg::alpha(shell_favicon_plate(dark_by()), 0.5)
       } else {
         ground()
       }
@@ -609,7 +610,7 @@ pub fn shell_favicon_tile(
         in={t}
         size={letter_pt}
         weight={600}
-        color_by=>{if pending() { shell_frame_ink_tertiary(lg::is_dark()) } else { 0xFFFFFFFFL }}
+        color_by=>{if pending() { shell_frame_ink_tertiary(dark_by()) } else { 0xFFFFFFFFL }}
         text_by=>{letter()}
       />
     })

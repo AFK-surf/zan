@@ -196,3 +196,202 @@ test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast
   debug_assert(cy + ch <= 240.5, "short 320x240 NTP card with Keyboard Hints must fit inside viewport (got bottom=\{cy + ch})")
   t_short.dispose()
 }
+
+test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AEB) even while process-global lg::is_dark is false" {
+  lg::set_dark(Some(false))
+  let dark_sig = signals::signal(true)
+  let sug = signals::signal_by(
+    proto::OmniSuggestState::{
+      open: true,
+      query: "",
+      items: [
+        proto::OmniSuggestItem::{
+          category: proto::OmniSuggestCategory::SwitchTab,
+          title: "GitHub",
+          url: "https://github.com/",
+          subtitle: "https://github.com/",
+          badge_label: "Tab",
+          section_title: "Open Tabs",
+          tab_id: "1",
+          visits: 0,
+          score: 100.0,
+        },
+      ],
+      selected: 0,
+      touched: true,
+    },
+    same=fn(_a, _b) { false },
+  )
+  let f = ui::Field::new()
+  let base = ntp_test_model(f, sug)
+  let m = ShellModel::{ ..base, dark: fn() { dark_sig.get() } }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_ntp_surface(root, m, fn(_i) { () }) },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  t.draw()
+  let (rx, ry, rw, rh) = t.get(view::Role::Region, label="Command Bar").rect
+  let mut saw_dark_card = false
+  for dr in t.drawn_rects() {
+    let (dx, dy, dw, dh, fill) = dr
+    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0x1A1A1AEBL {
+      saw_dark_card = true
+    }
+  }
+  debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar ground 0x1A1A1AEB even when global lg::is_dark() is false")
+  debug_assert(t.contrast_faults().length() == 0, "per-surface Dark Command Bar contrast_faults == 0 under global Light")
+  dark_sig.set(false)
+  t.draw()
+  let mut saw_light_card = false
+  for dr in t.drawn_rects() {
+    let (dx, dy, dw, dh, fill) = dr
+    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0xFFFFFFF2L {
+      saw_light_card = true
+    }
+  }
+  debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light 0xFFFFFFF2 with contrast=0")
+  t.dispose()
+
+  // PR #164 R1 P2/P3: Dark NTP with 20 scrolled rows + Keyboard Hints focused under global Light keeps white scrollbar thumb (0xFFFFFF42) and dark focus ring (0x0A84FF)!
+  lg::set_dark(Some(false))
+  let items20 : Array[proto::OmniSuggestItem] = []
+  for i in 0..<20 {
+    items20.push(proto::OmniSuggestItem::{
+      category: proto::OmniSuggestCategory::SwitchTab,
+      title: "Result \{i}",
+      url: "https://example.org/\{i}",
+      subtitle: "https://example.org/\{i}",
+      badge_label: "Tab",
+      section_title: "Open Tabs",
+      tab_id: "\{i + 1}",
+      visits: 0,
+      score: 100.0,
+    })
+  }
+  let sug20 = signals::signal_by(
+    proto::OmniSuggestState::{ open: true, query: "", items: items20, selected: 0, touched: true },
+    same=fn(_a, _b) { false },
+  )
+  let f20 = ui::Field::new()
+  let base20 = ntp_test_model(f20, sug20)
+  let m20 = ShellModel::{ ..base20, dark: fn() { true } }
+  let t20 = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_ntp_surface(root, m20, fn(_i) { () }) },
+    w=800.0,
+    h=400.0,
+    theme=lg::ui_theme,
+  )
+  let thumb_colors = fn() -> String {
+    let out : Array[String] = []
+    for dr in t20.drawn_rects() {
+      let (_, _, dw, dh, fill) = dr
+      if dw > 1.5 && dw <= 8.0 && dh >= 12.0 && fill != 0L {
+        out.push("\{fill}")
+      }
+    }
+    out.join(",")
+  }
+  lg::set_dark(Some(true))
+  t20.draw()
+  let (rx0, ry0, rw0, rh0) = t20.get(view::Role::Button, label="Result 0").rect
+  t20.move_to(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5)
+  t20.wheel(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5, 60.0)
+  t20.advance(200.0)
+  t20.draw()
+  let before_thumb = thumb_colors()
+  lg::set_dark(Some(false))
+  t20.draw()
+  let after_thumb = thumb_colors()
+  debug_assert(before_thumb != "" && before_thumb == after_thumb, "dark surface scrollbar thumb must keep surface ink under global Light (before=\{before_thumb}, after=\{after_thumb})")
+  ui::set_pointing(None)
+  t20.click(view::Role::TextField, label="Search or Enter URL")
+  t20.tab()
+  t20.draw()
+  let (hx, hy, hw, hh) = t20.get(view::Role::Button, label="Keyboard Hints").rect
+  let mut saw_dark_ring = false
+  let mut saw_light_ring = false
+  for v in t20.drawn_instances() {
+    if (v[0] + v[2] / 2.0 - (hx + hw / 2.0)).abs() < 1.0 &&
+        (v[1] + v[3] / 2.0 - (hy + hh / 2.0)).abs() < 1.0 &&
+        v[2] >= 32.0 {
+      let ch_byte = fn(k : Int) { (v[k] * 255.0).round().to_int64() }
+      let col = (ch_byte(12) << 24) | (ch_byte(13) << 16) | (ch_byte(14) << 8) | ch_byte(15)
+      if col == 0x0A84FFFFL { saw_dark_ring = true }
+      if col == 0x007AFFFFL { saw_light_ring = true }
+    }
+  }
+  debug_assert(saw_dark_ring && !saw_light_ring, "dark surface Keyboard Hints focus ring must stay 0x0A84FF under global Light")
+  t20.dispose()
+
+  // PR #164 R2 P3: Command Bar result row keyboard focus ring keeps surface accent (0x0091FF dark / 0x0088FF light) under opposite global theme!
+  let check_row_focus = fn(surface_dark : Bool) -> Unit {
+    lg::set_dark(Some(surface_dark))
+    let f_cb = ui::Field::new()
+    let s_cb = signals::signal_by(
+      proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
+      same=fn(_a, _b) { false },
+    )
+    let ex_cb = ExclusiveState::empty().open(ExclusiveKind::CommandBar, tag="command_bar")
+    let m_cb = ShellModel::{ ..ntp_test_model(f_cb, s_cb), dark: fn() { surface_dark }, exclusive: fn() { ex_cb } }
+    let rows_cb = [proto::CommandBarItem::{
+      kind: proto::CommandKind::NavigateUrl,
+      id: "https://example.org/",
+      title: "Focus Ring Row",
+      subtitle: "",
+      badge: "",
+      shortcut: "",
+      monogram: "",
+      accent: 0L,
+      is_tab: false,
+      is_space: false,
+    }]
+    let p_cb = CommandBarProps::{
+      field: f_cb,
+      items: fn() { rows_cb },
+      selected: fn() { -1 },
+      on_query_change: fn(_q) { () },
+      on_step: fn(_d) { false },
+      on_submit: fn(_q) { () },
+      on_execute: fn(_it) { () },
+      on_close: fn() { () },
+      on_row_view: None,
+      on_clear_rows: None,
+    }
+    let t_cb = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_command_bar_overlay(root, m_cb, p_cb) },
+      w=960.0,
+      h=640.0,
+      theme=lg::ui_theme,
+    )
+    t_cb.draw()
+    t_cb.click(view::Role::TextField, label="Command Bar Search")
+    t_cb.tab()
+    t_cb.tab()
+    t_cb.draw()
+    let (rx_r, ry_r, rw_r, rh_r) = t_cb.get(view::Role::Button, label="Focus Ring Row").rect
+    let ring_col = fn() -> Int64 {
+      for a in t_cb.drawn_instances() {
+        if a[2] > rw_r && a[2] < rw_r + 30.0 &&
+            (a[0] + a[2] / 2.0 - rx_r - rw_r / 2.0).abs() < 1.0 &&
+            (a[1] + a[3] / 2.0 - ry_r - rh_r / 2.0).abs() < 1.0 {
+          let ch = fn(k : Int) { (a[k] * 255.0).round().to_int64() }
+          return (ch(12) << 24) | (ch(13) << 16) | (ch(14) << 8) | ch(15)
+        }
+      }
+      0L
+    }
+    let before_r = ring_col()
+    lg::set_dark(Some(!surface_dark))
+    t_cb.draw()
+    let after_r = ring_col()
+    let want_r = if surface_dark { 0x0091FFFFL } else { 0x0088FFFFL }
+    debug_assert(before_r == want_r && before_r == after_r, "result row focus ring dark=\{surface_dark}: before=\{before_r} after=\{after_r} want=\{want_r}")
+    debug_assert(t_cb.contrast_faults().length() == 0, "result row focus ring contrast_faults == 0")
+    t_cb.dispose()
+  }
+  check_row_focus(true)
+  check_row_focus(false)
+  lg::set_dark(None)
+}

@@ -83,6 +83,7 @@ pub fn build_ntp_surface(
     let _ = shell_palette_panel(
       anchor_wrap,
       pal_w,
+      dark_by=model.dark,
       outer=fn(glass : view::View) -> Unit {
         let _ = glass
         .points(view::Live::Is(true))
@@ -133,6 +134,7 @@ pub fn build_ntp_surface(
               submitted=fn(q : String) -> Unit { emit(ShellIntent::OmniboxSubmit(q)) },
               leading_host=fn() -> String { model.omnibox_field.text().trim() },
               scope_by=model.favicon_scope,
+              dark_by=model.dark,
             )
           })
 
@@ -148,7 +150,7 @@ pub fn build_ntp_surface(
             .max_height(view::Live::By(fn() { Some(max_h()) }))
             .clips(view::Live::Is(true))
             .rigid()
-            shell_palette_rule(rows_wrap)
+            shell_palette_rule(rows_wrap, dark_by=model.dark)
             rows_wrap.reacts(
               fn() { (model.omnibox_suggest().selected, root.window_h(), hints_open.get()) },
               fn(st : (Int, Double, Bool)) -> Unit {
@@ -157,7 +159,7 @@ pub fn build_ntp_surface(
               },
               at_start=true,
             )
-            let _ = ui::scroll_box(rows_wrap, scroll=list_scroll, fn(rows : view::View) -> Unit {
+            let _ = shell_scroll_box(rows_wrap, scroll=list_scroll, dark_by=model.dark, fn(rows : view::View) -> Unit {
               let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_12, SP_0, SP_12, SP_12)))
               rows.each(
                 fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
@@ -184,10 +186,10 @@ pub fn build_ntp_surface(
                       hint: fn() { if kind() is proto::OmniSuggestCategory::Action { row_sig.get().subtitle } else { "" } },
                       leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
                         lead.show(is_glyph, at_once=true, fn(g : view::View) -> Unit {
-                          shell_palette_glyph(g, icon, selected)
+                          shell_palette_glyph(g, icon, selected, dark_by=model.dark)
                         })
                         lead.show(fn() { !is_glyph() }, at_once=true, fn(s : view::View) -> Unit {
-                          let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope, alone=false)
+                          let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
                         })
                       },
                     },
@@ -204,7 +206,7 @@ pub fn build_ntp_surface(
           })
 
           card.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit {
-            shell_palette_hints(h, "Open")
+            shell_palette_hints(h, "Open", dark_by=model.dark)
           })
         })
       },
