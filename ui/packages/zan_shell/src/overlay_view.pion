@@ -1810,7 +1810,7 @@ fn ov_format_update_bytes(bytes : Int64) -> String {
 }
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
-  let kw = "about software update updates check restart delta incremental version r2"
+  let kw = "about software update updates check restart delta incremental version r2 changelog release notes what's new whats new"
   let status_label = fn() -> String {
     let u = store.update_status.get()
     if u.state == "ready" {
@@ -1921,6 +1921,24 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               },
             )
           })
+        },
+        group=1,
+      )
+      shell_ui::shell_settings_rule(g)
+      shell_ui::shell_settings_row(
+        g,
+        "file-filled",
+        "Release Notes",
+        fn(tr : view::View) -> Unit {
+          let _ = shell_ui::shell_text_btn(
+            tr,
+            fn() { "What's New" },
+            fn() {
+              (store.invoke)("createTab", json_obj_str("url", "https://zan-surf.pages.dev/changelog"))
+              ov_close(store)
+            },
+            text_by=fn() { "What's New" },
+          )
         },
         group=1,
       )
