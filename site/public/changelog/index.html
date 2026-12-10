@@ -19,6 +19,51 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.4.1">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.1</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">First Key After Cmd+T</h2>
+      <ul class="cl-items">
+        <li><strong>Command Bar on macOS</strong>: Once the bar opened by <code>Cmd+T</code> / <code>Cmd+L</code> is active, the first character reaches the field even before its first frame.</li>
+        <li><strong>Known Issues</strong>: Keys pressed within a fraction of a second of <code>Cmd+T</code>, before the Command Bar is the active window, can still miss it; on Windows a key that arrives before the bar's first frame can still be lost. The update-status, Windows browser-executable and Windows installer-size issues of <code>v0.4.0</code> remain.</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.4.0">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.0</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Chromium 160, Working Copy URL Button &amp; Site Security State</h2>
+      <ul class="cl-items">
+        <li><strong>Chromium 160</strong>: Engine updated to <code>160.0.8195.19</code> Stable.</li>
+        <li><strong>Address Bar</strong>: The hover copy button copies the current URL, and the address-bar icon reflects the site's live security state.</li>
+        <li><strong>Toasts</strong>: Full soft shadow, and the light/dark theme of the window they belong to.</li>
+        <li><strong>Command Bar &amp; Settings</strong>: The caret in <code>Cmd+T</code> / <code>Cmd+L</code> is as tall as the text; opening Settings at a section no longer lights the search field.</li>
+        <li><strong>Windows File Identity</strong>: The launcher, updater, and installers carry Zan's name, version, and icon in their file properties.</li>
+        <li><strong>Input Methods on Windows</strong>: Windows input methods can position their candidate list below the line being composed.</li>
+        <li><strong>Known Issues</strong>: While an update downloads, Settings → About shows "Checking…" until it finishes; the first character typed right after <code>Cmd+T</code> can be lost; the browser's own executable still shows Chromium's name and icon in its file properties. The Windows installer is 240 MB (161 MB in <code>v0.3.8</code>).</li>
+      </ul>
+    </article>
+
+    <article class="cl-entry" id="v0.3.8">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.3.8</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 159</span>
+      </div>
+      <h2 class="cl-summary">App Menu &amp; Plain About Page</h2>
+      <ul class="cl-items">
+        <li><strong>App Menu</strong>: A <code>...</code> button at the start of the sidebar's top row on Windows opens the browser's main menu, with arrow-key navigation. It shows wherever the top row has room for it.</li>
+        <li><strong>About Page</strong>: Plain descriptions of Zan and of automatic updates; the page fits its dialog, with its last row no longer cut off.</li>
+        <li><strong>Known Issues</strong>: The first character typed right after <code>Cmd+T</code> can be lost; the address-bar hover copy button does not copy on this engine build (use <code>Cmd/Ctrl+Shift+C</code>), and a toast may not match its window's theme.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.3.7">
       <div class="cl-meta">
         <span class="cl-ver">v0.3.7</span>
