@@ -58,6 +58,20 @@ pub fn OmniDraftHistory::redo_len(self : OmniDraftHistory) -> Int {
   self.redos.length()
 }
 
+/// The kept steps as `(text, anchor, caret)` rows for `ui::Field::put(undos=, redos=)`, so the
+/// field's own Undo/Redo availability (native Edit menu validation) mirrors this history.
+pub fn OmniDraftHistory::field_steps(self : OmniDraftHistory) -> (Array[(String, Int, Int)], Array[(String, Int, Int)]) {
+  let undos : Array[(String, Int, Int)] = []
+  for e in self.undos {
+    undos.push((e.draft.text, e.anchor, e.caret))
+  }
+  let redos : Array[(String, Int, Int)] = []
+  for e in self.redos {
+    redos.push((e.draft.text, e.anchor, e.caret))
+  }
+  (undos, redos)
+}
+
 /// Breaks the active typing burst without discarding history (e.g. after IME
 /// composition commits or non-typing selection/session milestones).
 pub fn OmniDraftHistory::break_run(self : OmniDraftHistory) -> Unit {

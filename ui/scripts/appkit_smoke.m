@@ -1360,6 +1360,56 @@ int main(int argc, const char **argv) {
       [winNoTab close];
     }
 
+    // Gate 17 (PR #183 R2 P2): inline autocomplete tells AppKit its picked suffix in the same
+    // frame it is written. `insertText:@"al"` must return with `selectedRange == {2, 9}` over
+    // "alpha.test/", and a `setMarkedText:` right after (no frame pumped) composes over that range:
+    // the input method sees "al하" marked at {2, 1}, never "alpha.test/하".
+    {
+      int sidAc = attach("overlay", 7, 1, &vt, "winInlineAc");
+      NSWindow *winAc = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 80, 960, 640)
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+      winAc.releasedWhenClosed = NO;
+      NSView *boxAc = (__bridge NSView *)nv(sidAc);
+      if (sidAc <= 0 || !boxAc) {
+        fprintf(stderr, "FAIL: Gate 17 — overlay attach failed\n");
+        return 67;
+      }
+      boxAc.frame = winAc.contentView.bounds;
+      [winAc.contentView addSubview:boxAc];
+      [winAc orderFront:nil];
+      const char *acSnap =
+          "{\"windowId\":\"ac\",\"activeProfileId\":\"Default\",\"activeTabId\":11,"
+          "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},"
+          "\"tabs\":[{\"id\":11,\"title\":\"WindowAlphaTab\",\"url\":\"https://alpha.test\"}]}";
+      push(sidAc, acSnap, (uint32_t)strlen(acSnap));
+      pump(0.25);
+      NSView<NSTextInputClient> *vAc = (id)boxAc.subviews.lastObject;
+      [winAc makeKeyAndOrderFront:nil];
+      [winAc makeFirstResponder:vAc];
+      pump(0.1);
+      NSRange nowhere = NSMakeRange(NSNotFound, 0);
+      [vAc insertText:@"al" replacementRange:nowhere];
+      NSRange picked = [vAc selectedRange];
+      NSString *shown = [(id)vAc valueForKey:@"mirror"];
+      [vAc setMarkedText:@"하" selectedRange:NSMakeRange(1, 0) replacementRange:nowhere];
+      NSRange marked = [vAc markedRange];
+      NSString *imeDoc = [vAc attributedSubstringForProposedRange:NSMakeRange(0, 100) actualRange:NULL].string;
+      if (![shown isEqualToString:@"alpha.test/"] || picked.location != 2 || picked.length != 9 ||
+          marked.location != 2 || marked.length != 1 || ![imeDoc isEqualToString:@"al하"]) {
+        fprintf(stderr, "FAIL: Gate 17 — shown=%s picked=%s marked=%s imeDoc=%s (want alpha.test/ {2, 9} {2, 1} al하)\n",
+                shown.UTF8String, NSStringFromRange(picked).UTF8String, NSStringFromRange(marked).UTF8String,
+                imeDoc.UTF8String);
+        return 68;
+      }
+      [vAc setMarkedText:@"" selectedRange:NSMakeRange(0, 0) replacementRange:nowhere];
+      pump(0.1);
+      [boxAc removeFromSuperview];
+      detach(sidAc);
+      [winAc close];
+    }
+
     [boxA removeFromSuperview];
     [boxB removeFromSuperview];
     detach(sidA);

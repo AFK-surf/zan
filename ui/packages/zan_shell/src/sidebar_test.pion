@@ -19,6 +19,11 @@ fn sample_snapshot_json() -> String {
   "{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":102,\"activeUrl\":\"https://example.com/docs\",\"canGoBack\":true,\"canGoForward\":false,\"topInset\":38,\"leadingInset\":72,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-pers\",\"name\":\"Personal\",\"profileId\":\"Profile 1\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"fav-2\",\"title\":\"Mail\",\"url\":\"https://mail.example.com\"}],\"tabs\":[{\"id\":101,\"title\":\"Pinned Mail\",\"url\":\"https://mail.example.com\",\"pinned\":true,\"loading\":false,\"audible\":false,\"muted\":false},{\"id\":102,\"title\":\"Example Docs · 文档\",\"url\":\"https://example.com/docs\",\"pinned\":false,\"loading\":false,\"audible\":true,\"muted\":false},{\"id\":103,\"title\":\"\",\"url\":\"https://news.example.com\",\"pinned\":false,\"loading\":true,\"audible\":false,\"muted\":false}]}"
 }
 
+/// The merged omnibox rows the overlay shows for the field's current words.
+fn tst_omni_items(store : SidebarStore) -> Array[proto::OmniSuggestItem] {
+  ov_build_omnibox_base_for_query(store, store.overlay_query_field.text()).0
+}
+
 test "parse_snapshot_json decodes spaces, per-profile favorites, tabs, CJK title, and fallbacks" {
   let snap = parse_snapshot_json(sample_snapshot_json())
   debug_assert(snap.window_id == "win-1", "window_id")
@@ -2423,16 +2428,16 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
     "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"omnibox\":{\"seq\":\{req_seq},\"query\":\"\",\"matches\":[{\"category\":\"history\",\"title\":\"Duplicate Open Tab\",\"url\":\"https://github.com/AFK-surf/zan\",\"subtitle\":\"https://github.com/AFK-surf/zan\",\"relevance\":1400},{\"category\":\"bookmark\",\"title\":\"Pion Docs\",\"url\":\"https://docs.example.com/pion\",\"subtitle\":\"https://docs.example.com/pion\",\"relevance\":1300},{\"category\":\"searchSuggest\",\"title\":\"zan browser\",\"url\":\"https://www.google.com/search?q=zan+browser\",\"subtitle\":\"Google Search\",\"relevance\":600}]},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Open GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
   ))
   t.draw()
-  let st = ov_build_omnibox_suggest(store)
+  let st = tst_omni_items(store)
   // Duplicate URL of open tab is deduped -> 1 SwitchTab + 1 Bookmark + 1 SearchSuggest = 3 items!
-  debug_assert(st.items.length() == 3, "Expected 3 merged omnibox items (1 tab + 1 bookmark + 1 searchSuggest), got " + st.items.length().to_string())
-  debug_assert(st.items[0].category is proto::OmniSuggestCategory::SwitchTab, "Row 0 is Open Tab")
-  debug_assert(st.items[1].category is proto::OmniSuggestCategory::Bookmark && st.items[1].title == "Pion Docs", "Row 1 is Bookmark from AutocompleteController")
-  debug_assert(st.items[2].category is proto::OmniSuggestCategory::SearchSuggest && st.items[2].title == "zan browser", "Row 2 is SearchSuggest from AutocompleteController")
+  debug_assert(st.length() == 3, "Expected 3 merged omnibox items (1 tab + 1 bookmark + 1 searchSuggest), got " + st.length().to_string())
+  debug_assert(st[0].category is proto::OmniSuggestCategory::SwitchTab, "Row 0 is Open Tab")
+  debug_assert(st[1].category is proto::OmniSuggestCategory::Bookmark && st[1].title == "Pion Docs", "Row 1 is Bookmark from AutocompleteController")
+  debug_assert(st[2].category is proto::OmniSuggestCategory::SearchSuggest && st[2].title == "zan browser", "Row 2 is SearchSuggest from AutocompleteController")
 
   // Selecting Bookmark row under Ctrl+T (newTab) opens in a NEW TAB (`createTab`), NOT overwriting current tab, and sends omniboxStop:
   calls.clear()
-  ov_commit_omnibox_item(store, 1)
+  t.click(view::Role::Button, label="Pion Docs")
   t.draw()
   debug_assert(calls.contains("createTab:{\"url\":\"https://docs.example.com/pion\"}"), "Ctrl+T picking Bookmark must call createTab")
   debug_assert(calls.contains("omniboxStop:{}"), "Closing omnibox must dispatch omniboxStop")
@@ -2443,23 +2448,28 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
     "{\"activeProfileId\":\"Profile 2\",\"activeSpaceId\":\"sp-2\",\"activeTabId\":2,\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\",\"scope\":\"all\"},\"spaces\":[{\"id\":\"sp-2\",\"name\":\"Personal\",\"profileId\":\"Profile 2\"}],\"tabs\":[{\"id\":2,\"title\":\"Home\",\"url\":\"https://example.org/\",\"active\":true,\"spaceId\":\"sp-2\"}]}",
   ))
   t.draw()
-  let st_p2 = ov_build_omnibox_suggest(store)
-  debug_assert(st_p2.items.length() == 1 && st_p2.items[0].url == "https://example.org/", "Switching Profile must clear previous Profile omnibox matches")
+  let st_p2 = tst_omni_items(store)
+  debug_assert(st_p2.length() == 1 && st_p2[0].url == "https://example.org/", "Switching Profile must clear previous Profile omnibox matches")
 
   // Out-of-order stale same-text response (x(1) -> xy(2) -> x(3), host replies 3 then 1)
   // MUST NOT overwrite seq=3 or commit the stale URL:
   let ooo_calls : Array[String] = []
   let ooo_store = SidebarStore::new(55, fn(m : String, p : String) { ooo_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let ooo_t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ooo_store) }, w=960.0, h=640.0, theme=lg::ui_theme)
   let make_ooo = fn(seq : Int, url : String) -> SidebarSnapshot {
     parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"initialQuery\":\"x\"},\"omnibox\":{\"seq\":\{seq},\"query\":\"x\",\"matches\":[{\"category\":\"bookmark\",\"title\":\"X\",\"url\":\"\{url}\"}]}}")
   }
   ooo_store.apply_snapshot(make_ooo(0, "https://unused.example/"))
+  ooo_t.draw()
   ov_request_omnibox(ooo_store, "x")
+  let ooo_stale_seq = ooo_store.omnibox_req_seq.v
   ov_request_omnibox(ooo_store, "xy")
   ov_request_omnibox(ooo_store, "x")
-  ooo_store.apply_snapshot(make_ooo(3, "https://current.example/"))
-  ooo_store.apply_snapshot(make_ooo(1, "https://stale.example/"))
-  ov_commit_omnibox_item(ooo_store, 0)
+  let ooo_cur_seq = ooo_store.omnibox_req_seq.v
+  ooo_store.apply_snapshot(make_ooo(ooo_cur_seq, "https://current.example/"))
+  ooo_store.apply_snapshot(make_ooo(ooo_stale_seq, "https://stale.example/"))
+  ooo_t.draw()
+  ooo_t.click(view::Role::Button, label="X")
   debug_assert(ooo_calls.contains("createTab:{\"url\":\"https://current.example/\"}"), "Out-of-order stale same-text snapshot must NEVER replace current seq=3 URL: " + ooo_calls.join(","))
   debug_assert(!ooo_calls.contains("createTab:{\"url\":\"https://stale.example/\"}"), "Must never commit stale seq=1 URL")
 
@@ -2467,25 +2477,30 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
   // rows display the full expression ("1 + 1 = 2") and copy only the evaluated fillIntoEdit ("2"):
   let nav_calls : Array[String] = []
   let nav_store = SidebarStore::new(56, fn(m : String, p : String) { nav_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let nav_t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, nav_store) }, w=960.0, h=640.0, theme=lg::ui_theme)
   nav_store.apply_snapshot(parse_snapshot_json(
     "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"navigate\",\"initialQuery\":\"1 + 1\"},\"omnibox\":{\"seq\":1,\"query\":\"1 + 1\",\"matches\":[{\"category\":\"calc\",\"title\":\"1 + 1 = 2\",\"url\":\"https://www.google.com/search?q=1+%2B+1\",\"subtitle\":\"\",\"fillIntoEdit\":\"2\"},{\"category\":\"history\",\"title\":\"Math\",\"url\":\"https://math.example/\"}]}}",
   ))
-  ov_request_omnibox(nav_store, "1 + 1")
-  let calc_st = ov_build_omnibox_suggest(nav_store)
-  debug_assert(calc_st.items[0].title == "1 + 1 = 2", "Calculator row displays full expression title")
-  ov_commit_omnibox_item(nav_store, 0)
+  nav_t.draw()
+  let calc_st = tst_omni_items(nav_store)
+  debug_assert(calc_st[0].title == "1 + 1 = 2", "Calculator row displays full expression title")
+  nav_t.click(view::Role::Button, label="1 + 1 = 2")
   debug_assert(nav_calls.contains("copyText:{\"text\":\"2\"}"), "Selecting M159 Calculator row must copy fillIntoEdit evaluated result '2': " + nav_calls.join(","))
   debug_assert(!nav_calls.contains("copyText:{\"text\":\"1 + 1 = 2\"}"), "Calculator row must NOT copy the full expression")
   debug_assert(!nav_calls.contains("navigate:{\"url\":\"https://www.google.com/search?q=1+%2B+1\"}"), "Calculator row must copy, not navigate")
 
   let hist_calls : Array[String] = []
   let hist_store = SidebarStore::new(57, fn(m : String, p : String) { hist_calls.push(m + ":" + p) }, fn(_x, _y, _w, _h) { () })
+  let hist_t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, hist_store) }, w=960.0, h=640.0, theme=lg::ui_theme)
   hist_store.apply_snapshot(parse_snapshot_json(
     "{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"navigate\",\"initialQuery\":\"m\"},\"omnibox\":{\"seq\":1,\"query\":\"m\",\"matches\":[{\"category\":\"history\",\"title\":\"Math\",\"url\":\"https://math.example/\"}]}}",
   ))
-  ov_request_omnibox(hist_store, "m")
-  ov_commit_omnibox_item(hist_store, 0)
+  hist_t.draw()
+  hist_t.click(view::Role::Button, label="Math")
   debug_assert(hist_calls.contains("navigate:{\"url\":\"https://math.example/\"}"), "Cmd+L picking History row must invoke navigate")
+  ooo_t.dispose()
+  nav_t.dispose()
+  hist_t.dispose()
   t.dispose()
 }
 
@@ -2726,9 +2741,9 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
   t.draw()
 
   // Built-in Settings command appears in Ctrl+T omnibox for query "settings":
-  let st = ov_build_omnibox_suggest(store)
-  debug_assert(st.items.length() >= 3, "Expected Settings action + search suggestions, got " + st.items.length().to_string())
-  debug_assert(st.items[0].category is proto::OmniSuggestCategory::Action && st.items[0].title == "Settings", "Exact built-in command Settings must rank first in Ctrl+T omnibox")
+  let st = tst_omni_items(store)
+  debug_assert(st.length() >= 3, "Expected Settings action + search suggestions, got " + st.length().to_string())
+  debug_assert(st[0].category is proto::OmniSuggestCategory::Action && st[0].title == "Settings", "Exact built-in command Settings must rank first in Ctrl+T omnibox")
 
   // Selecting row 2 ("settings google") in Light mode MUST have 0 contrast faults on Frame 0 AND T100:
   store.overlay_selected_index.set(2)
@@ -2754,15 +2769,15 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
 
   // Committing row 0 ("Settings") stops active omnibox session and opens Settings overlay:
   calls.clear()
-  ov_commit_omnibox_item(store, 0)
+  t.click(view::Role::Button, label="Settings")
   debug_assert(calls.contains("omniboxStop:{}"), "Committing Settings action from Ctrl+T must stop active omnibox session: " + calls.join(","))
   debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"settings\",\"scope\":\"all\"}"), "Committing Settings action in Ctrl+T must open Settings overlay: " + calls.join(","))
   debug_assert(!calls.contains("createTab:{\"url\":\"action:open_settings\"}"), "Must never navigate to action: pseudo-URL")
 
   // URL-like query must NOT inject built-in commands:
   store.overlay_query_field.set("https://settings.example.com")
-  let st_url = ov_build_omnibox_suggest(store)
-  for it in st_url.items {
+  let st_url = tst_omni_items(store)
+  for it in st_url {
     debug_assert(!(it.category is proto::OmniSuggestCategory::Action), "URL-like query must not inject built-in commands")
   }
 
@@ -2940,7 +2955,7 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
   store.apply_snapshot(parse_snapshot_json(
     "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"te\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[],\"omnibox\":{\"seq\":" + old_seq.to_string() + ",\"query\":\"te\",\"matches\":[{\"title\":\"STALE_OLD\",\"url\":\"https://stale.example/old\",\"category\":\"history\",\"subtitle\":\"stale.example\"}]}}",
   ))
-  let while_stopped = ov_build_omnibox_suggest(store).items
+  let while_stopped = tst_omni_items(store)
   for it in while_stopped {
     debug_assert(it.title != "STALE_OLD", "Stopped omnibox must reject late replay of old seq")
   }
@@ -2954,7 +2969,7 @@ test "Omnibox selected contrast (T0/T100 Light+Dark), Ctrl+T built-in commands, 
     "{\"activeProfileId\":\"Default\",\"darkMode\":false,\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"te\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[],\"omnibox\":{\"seq\":" + old_seq.to_string() + ",\"query\":\"te\",\"matches\":[{\"title\":\"STALE_OLD\",\"url\":\"https://stale.example/old\",\"category\":\"history\",\"subtitle\":\"stale.example\"}]}}",
   ))
   let mut saw_fresh = false
-  for it in ov_build_omnibox_suggest(store).items {
+  for it in tst_omni_items(store) {
     debug_assert(it.title != "STALE_OLD", "Old seq snapshot must never overwrite newer requery")
     if it.title == "FRESH_NEW" { saw_fresh = true }
   }
@@ -5482,9 +5497,12 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   let f_center = fx + fw / 2.0
   debug_assert((f_center - 479.0).abs() < 30.0, "CMD+T card must center on full 958pt window (got center=\{f_center})")
 
-  // 2. Type "git", feed 2 history matches, arrow down onto Row 1, passive mouse hover over Row 2 does NOT steal keyboard selection.
+  // 2. Type "git" -> inline autocomplete proposes "github.com/" (Row 0 Visit); ArrowDown x1 previews
+  //    Switch-to-tab GitHub (Row 1 + Switch to tab pill), ArrowDown x2 previews history Row 2; passive mouse hover over "ready" does NOT steal keyboard selection.
   t.type_text("git")
   t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/", "inline autocomplete proposes github.com/ on 'git' (got '\{store.overlay_query_field.text()}')")
+  debug_assert(store.overlay_query_field.selection() == (3, 11), "inline suffix 'hub.com/' selected (3,11)")
   let seq1 = store.omnibox_req_seq.v
   store.omnibox_result_seq.set(seq1)
   store.omnibox_result_query.set("git")
@@ -5495,13 +5513,16 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   t.draw()
   t.key(ui::key_code_down)
   t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1 && store.overlay_query_field.text() == "https://github.com/", "ArrowDown x1 previews Switch-to-tab Row 1")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is Some(_), "Switch to tab pill visible while previewing open tab")
   t.key(ui::key_code_down)
   t.draw()
-  debug_assert(store.overlay_selected_index.get() == 1, "ArrowDown x2 selects Row 1 (got sel=\{store.overlay_selected_index.get()} text='\{store.overlay_query_field.text()}' focused=\{store.overlay_query_field.focused()})")
+  debug_assert(store.overlay_selected_index.get() == 2 && store.overlay_query_field.text() == "https://github.com/example/demo-repo", "ArrowDown x2 selects Row 2 (got sel=\{store.overlay_selected_index.get()} text='\{store.overlay_query_field.text()}' focused=\{store.overlay_query_field.focused()})")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "Switch to tab pill hides on non-tab history row")
   let (rx, ry, rw, rh) = t.get(view::Role::Button, label="ready").rect
   t.move_to(rx + rw / 2.0, ry + rh / 2.0)
   t.run_for(120.0)
-  debug_assert(store.overlay_selected_index.get() == 1, "passive mouse hover over 'ready' must NOT steal keyboard selection")
+  debug_assert(store.overlay_selected_index.get() == 2, "passive mouse hover over 'ready' must NOT steal keyboard selection")
 
   // 3. Same-length omnibox match replacement triggers update via zero-alloc content hash.
   store.omnibox_matches.set([
@@ -5511,14 +5532,25 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   t.draw()
   debug_assert(t.query(view::Role::Button, label="GitLab Issues") is Some(_), "same-length content swap must refresh rendered rows via hash")
 
-  // 4. Same-session Undo still works cleanly!
-  t.run_for(1000.0)
-  t.type_text("hub")
+  // 4. Same-session Undo/Redo survives inline autocomplete & arrow preview without preview consuming/wiping history!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 11, intent: "newTab", ov_scope: "all", initial_query: "" })
   t.draw()
-  debug_assert(store.overlay_query_field.text() == "github", "typed 'github'")
+  t.type_text("git")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/" && store.overlay_query_field.selection() == (3, 11), "precondition: 'git' triggers inline autocomplete")
+  t.run_for(1050.0)
+  t.type_text("h")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/" && store.overlay_query_field.selection() == (4, 11), "continuing 'h' stays autocompleted (4,11)")
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com/", "ArrowDown previews tab without wiping Undo stack")
   t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
   t.draw()
-  debug_assert(store.overlay_query_field.text() == "git", "same-session Cmd+Z Undo works (got '\{store.overlay_query_field.text()}')")
+  debug_assert(store.overlay_query_field.text() == "git" && store.overlay_query_field.selection() == (3, 3), "same-session Cmd+Z Undo across inline autocomplete + arrow preview restores 'git' (got '\{store.overlay_query_field.text()}')")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "gith" && store.overlay_query_field.selection() == (4, 4), "same-session Cmd+Shift+Z Redo restores 'gith' (got '\{store.overlay_query_field.text()}')")
 
   // 5. Cross-Profile Undo/Redo isolation when Profile B opens with the EXACT SAME URL as Profile A's field!
   store.apply_snapshot(parse_snapshot_json(
@@ -6643,4 +6675,268 @@ test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 p
   t_pfx.draw()
   debug_assert(pfx_calls.contains("createTab:{\"url\":\"https://second.example/\"}"), "clicking SecondSaved opens second.example/: " + pfx_calls.join(","))
   t_pfx.dispose()
+}
+
+test "Zen CMD+T overlay wiring: inline autocomplete, Backspace suppression, accepted_url Undo/Redo, IME separation & selection replace, mid-word grouping, Calc sync, and Windows Ctrl+Z/Y" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(17801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  let base_snap = "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Widget\",\"url\":\"http://www.widget.example/deep\",\"spaceId\":\"spA\"},{\"id\":3,\"title\":\"Other\",\"url\":\"https://other.example/notes\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+  store.apply_snapshot(parse_snapshot_json(base_snap))
+  t.run_for(250.0)
+
+  // 1. Typing "wid" autocompletes "widget.example/" (3,15), typing "g" continues smoothly to (4,15), Backspace deletes suffix WITHOUT rebound!
+  t.type_text("wid")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && store.overlay_query_field.selection() == (3, 15), "typing 'wid' autocompletes widget.example/ (3,15)")
+  t.type_text("g")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && store.overlay_query_field.selection() == (4, 15), "continuing typing 'g' replaces selected suffix and re-completes (4,15)")
+  t.key(ui::key_code_backspace)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widg" && store.overlay_query_field.selection() == (4, 4), "Backspace deletes suffix cleanly without rebounding inline completion")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"widg\"}"), "Enter after Backspace submits plain 'widg': " + calls.join(","))
+
+  // 2. Right-arrow accepts hidden www. prefix, ArrowDown previews Switch-to-tab with pill, closing tab 2 evicts and restores accepted http://www.widget.example/!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":true,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Widget\",\"url\":\"http://www.widget.example/deep\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("wid")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "widget.example/", "reopened Cmd+L autocompletes widget.example/")
+  t.key(ui::key_code_right)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "www.widget.example/", "Right-arrow materializes hidden www. prefix")
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "http://www.widget.example/deep", "ArrowDown previews Switch-to-tab URL")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is Some(_), "Switch to tab pill shown on dark overlay")
+  debug_assert(t.contrast_faults().length() == 0, "dark overlay with Switch-to-tab pill has 0 contrast faults")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="cmdt-dark-pill")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":true,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "www.widget.example/", "eviction restores accepted draft text")
+  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "eviction hides Switch to tab pill")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("navigate:{\"url\":\"http://www.widget.example/\"}"), "Enter after eviction preserves http:// accepted_url: " + calls.join(","))
+
+  // 3. IME composition cancel over reversed inline selection restores (15,3) cleanly without spurious host queries!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-178\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"Widget\",\"url\":\"http://www.widget.example/deep\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("wid")
+  t.draw()
+  ui::view_text(3, "", a=15, b=3)
+  t.draw()
+  calls.clear()
+  t.compose("ni")
+  t.draw()
+  ui::view_text(2, "")
+  t.draw()
+  let (ime_a, ime_b) = store.overlay_query_field.selection()
+  debug_assert(store.overlay_query_field.text() == "widget.example/" && (ime_a, ime_b) == (15, 3), "IME cancel restores reversed inline selection (15,3), got text='\{store.overlay_query_field.text()}' sel=(\{ime_a},\{ime_b})")
+  debug_assert(calls.length() == 0, "IME compose + cancel emits 0 host queries: " + calls.join(","))
+
+  // 4. Undo/Redo after accepted_url preserves hidden http:// on BOTH Undo and Redo!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 4, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("wid")
+  t.key(ui::key_code_right)
+  debug_assert(store.overlay_query_field.text() == "www.widget.example/", "accept setup")
+  t.type_text("x")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  calls.clear()
+  t.key(ui::key_code_enter)
+  debug_assert(calls.contains("createTab:{\"url\":\"http://www.widget.example/\"}"), "Undo after accepted URL edit preserves http://: " + calls.join(","))
+
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 5, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("wid")
+  t.key(ui::key_code_right)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  calls.clear()
+  t.key(ui::key_code_enter)
+  debug_assert(calls.contains("createTab:{\"url\":\"http://www.widget.example/\"}"), "Redo back to accepted URL preserves http://: " + calls.join(","))
+
+  // 5. Middle-string word grouping & IME candidate separation (zero t.draw() between q -> compose -> commit) & IME reversed-selection replacement!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 6, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("ac")
+  ui::view_text(3, "", a=1, b=1)
+  t.draw()
+  t.type_text(" ")
+  t.type_text("b")
+  debug_assert(store.overlay_query_field.text() == "a bc", "mid-word setup")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  debug_assert(store.overlay_query_field.text() == "a c", "middle word undo restores 'a c', got '\{store.overlay_query_field.text()}'")
+
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("q")
+  t.compose("ni")
+  t.type_text("你")
+  debug_assert(store.overlay_query_field.text() == "q你", "IME setup")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  debug_assert(store.overlay_query_field.text() == "q", "IME commit undo restores 'q', got '\{store.overlay_query_field.text()}'")
+
+  // Reversed selection replaced by IME (even >1000ms pause between preedit & commit) undoes in 1 step!
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 8, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("a旧b")
+  ui::view_text(3, "", a=2, b=1)
+  t.draw()
+  t.compose("ni")
+  t.run_for(1100.0)
+  t.type_text("你")
+  debug_assert(store.overlay_query_field.text() == "a你b", "IME replaced reversed selection")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  let (ru_a, ru_b) = store.overlay_query_field.selection()
+  debug_assert(
+    store.overlay_query_field.text() == "a旧b" && (ru_a, ru_b) == (2, 1),
+    "one Undo restores reversed selection 'a旧b' (2,1), got '\{store.overlay_query_field.text()}' sel=(\{ru_a},\{ru_b})",
+  )
+
+  // 6. Async same-key Calc update ("64" -> "64.0") syncs displayed preview & survives unrelated snapshot; empty-answer Calc matches on click & Enter.
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 9, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("8*8")
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set("8*8")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "8*8", url: "https://search.example/calc", subtitle: "", fill_into_edit: "64", relevance: 1000 }])
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "64", "Down previews initial calc answer 64")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "8*8", url: "https://search.example/calc", subtitle: "", fill_into_edit: "64.0", relevance: 1000 }])
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "64.0", "same-key async calc update refreshes displayed preview to 64.0")
+  let snap9 = store.snapshot.untracked()
+  store.apply_snapshot(SidebarSnapshot::{ ..snap9, dark_mode: !snap9.dark_mode, overlay: OverlayState::{ open: true, seq: 9, intent: "newTab", ov_scope: "all", initial_query: "" }, omnibox_seq: store.omnibox_req_seq.v, omnibox_query: "8*8", omnibox_matches: store.omnibox_matches.untracked() })
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "64.0", "unrelated snapshot keeps updated calc preview 64.0")
+  t.key(ui::key_code_up)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "8*8", "wrap-back after async calc update preserves original draft '8*8'")
+  t.key(ui::key_code_down)
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("copyText:{\"text\":\"64.0\"}"), "Enter after async calc update + unrelated snapshot copies 64.0: " + calls.join(","))
+
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 10, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("8*8")
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set("8*8")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "", url: "https://search.example/calc", subtitle: "", fill_into_edit: "", relevance: 1000 }])
+  t.draw()
+  calls.clear()
+  t.click(view::Role::Button, label="https://search.example/calc")
+  t.draw()
+  let calc_mouse = calls.join(",")
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 11, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  t.type_text("8*8")
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set("8*8")
+  store.omnibox_matches.set([OmniMatchItem::{ category: "calc", title: "", url: "https://search.example/calc", subtitle: "", fill_into_edit: "", relevance: 1000 }])
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_enter)
+  t.draw()
+  let calc_enter = calls.join(",")
+  debug_assert(calc_mouse == "" && calc_enter == "", "empty-answer Calc row must emit identical 0 RPC on click & Enter (mouse='\{calc_mouse}' enter='\{calc_enter}')")
+  t.dispose()
+
+  // 7. Windows Ctrl+Z / Ctrl+Y parity across inline autocomplete!
+  let store_win = SidebarStore::new(17802, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t_win = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_win) }, w=960.0, h=640.0, platform=3, keys=3, theme=lg::ui_theme)
+  t_win.draw()
+  store_win.apply_snapshot(parse_snapshot_json(base_snap))
+  t_win.run_for(250.0)
+  t_win.type_text("wid")
+  t_win.run_for(1200.0)
+  t_win.type_text("g")
+  t_win.key(ui::key_of_char('z'), mods=ui::mod_ctrl)
+  debug_assert(store_win.overlay_query_field.text() == "wid", "Windows Ctrl+Z restores 'wid'")
+  t_win.key(ui::key_of_char('y'), mods=ui::mod_ctrl)
+  debug_assert(store_win.overlay_query_field.text() == "widg", "Windows Ctrl+Y restores 'widg'")
+  t_win.dispose()
+}
+
+test "Zen CMD+T overlay wiring R1: keyboard and Edit-menu Cut are their own Undo step, and Edit-menu Undo/Redo availability follows OmniDraftHistory" {
+  let open_at = fn(seq : Int, initial : String) -> OverlayState {
+    OverlayState::{ open: true, seq, intent: "navigate", ov_scope: "all", initial_query: initial }
+  }
+  // 1. Cut (keyboard chord, then the Edit menu's `key_code_cut`) followed by Backspace undoes separately.
+  for menu_cut in [false, true] {
+    let store = SidebarStore::new(481, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_overlay_only(open_at(1, "abcd"))
+    t.run_for(250.0)
+    ui::view_text(3, "", a=3, b=4)
+    if menu_cut {
+      t.key(ui::key_code_cut, mods=ui::mod_cmd)
+    } else {
+      t.key(ui::key_of_char('x'), mods=ui::mod_cmd)
+    }
+    debug_assert(store.overlay_query_field.text() == "abc", "cut changes abcd to abc (menu=\{menu_cut})")
+    t.key(ui::key_code_backspace)
+    debug_assert(store.overlay_query_field.text() == "ab", "backspace changes abc to ab (menu=\{menu_cut})")
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+    debug_assert(store.overlay_query_field.text() == "abc", "Backspace undoes apart from Cut (menu=\{menu_cut}): " + store.overlay_query_field.text())
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+    debug_assert(store.overlay_query_field.text() == "abcd" && store.overlay_query_field.selection() == (3, 4), "Cut undoes to abcd with d picked (menu=\{menu_cut}): " + store.overlay_query_field.text())
+    t.dispose()
+  }
+
+  // 2. Undo/Redo bits told to the host (`edit_can` 16/32 -> AppKit `validateMenuItem:`) follow the
+  //    draft history through inline autocomplete writes, Undo to empty, and Redo to the end.
+  let store = SidebarStore::new(482, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=960.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
+  store.apply_overlay_only(open_at(1, ""))
+  t.run_for(250.0)
+  t.draw()
+  debug_assert((t.edit_can() & 48) == 0, "nothing to undo or redo on open: \{t.edit_can()}")
+  t.type_text("mai")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "mail.example.com/", "inline autocomplete shown: " + store.overlay_query_field.text())
+  debug_assert((t.edit_can() & 48) == 16, "Undo on, Redo off after typing through inline autocomplete: \{t.edit_can()}")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "", "one Undo takes the typed burst out")
+  debug_assert((t.edit_can() & 48) == 32, "Undo off, Redo on at the first step: \{t.edit_can()}")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "mai", "Redo puts the draft back: " + store.overlay_query_field.text())
+  debug_assert((t.edit_can() & 48) == 16, "Undo on, Redo off at the last step: \{t.edit_can()}")
+  t.dispose()
+
+  // 3. Typing over the open-time select-all restores the words and their UTF-16 selection in one Undo.
+  let store3 = SidebarStore::new(483, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t3 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store3) }, w=960.0, h=640.0, theme=lg::ui_theme)
+  t3.draw()
+  store3.apply_overlay_only(open_at(1, "a🙂b"))
+  t3.run_for(250.0)
+  debug_assert(store3.overlay_query_field.selection() == (0, 4), "initial UTF-16 select-all")
+  t3.type_text("q")
+  t3.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  debug_assert(store3.overlay_query_field.text() == "a🙂b" && store3.overlay_query_field.selection() == (0, 4), "Undo restores the initial selection")
+  t3.dispose()
 }
