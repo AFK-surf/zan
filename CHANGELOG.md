@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-10
+
+### Engine
+- Chromium `160.0.8195.19` Stable (`21/24` minimal patches), same engine build as `0.4.2`.
+
+### Fixed
+- **Reduced Memory Growth After Closing a Window or After the Command Bar Is Reclaimed**: In `0.4.2` memory grew by about 0.2 MB for each window closed and by about 0.3 MB each time the Command Bar (`Cmd+T`) was reclaimed after being hidden for about 30 seconds, adding up over a long session. In a test program on macOS that attached and removed a 100-tab sidebar 400 times and an opened Command Bar 400 times, continued growth of that size was no longer seen. Smaller growth is not ruled out, and the released app has not been measured again.
+- **First Key in the Command Bar on Windows**: A key pressed as soon as the Command Bar becomes active is no longer dropped. Covered by automated tests only; not yet confirmed by hand on a Windows PC.
+
+### Known Issues
+- **Early Keys After `Cmd+T`**: Keys pressed before the Command Bar has become the active window can still miss it.
+
 ## [0.4.2] - 2026-12-10
 
 ### Engine

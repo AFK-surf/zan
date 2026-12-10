@@ -19,6 +19,20 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.4.3">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.3</span>
+        <time class="cl-date" datetime="2026-12-10">December 10, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Reduced Memory Growth After Closing Windows &amp; First Key on Windows</h2>
+      <ul class="cl-items">
+        <li><strong>Reduced Memory Growth</strong>: In <code>v0.4.2</code> memory grew by about 0.2 MB for each window closed and by about 0.3 MB each time the Command Bar (<code>Cmd+T</code>) was reclaimed after being hidden for about 30 seconds, adding up over a long session. In a test program on macOS that attached and removed a 100-tab sidebar 400 times and an opened Command Bar 400 times, continued growth of that size was no longer seen. Smaller growth is not ruled out, and the released app has not been measured again.</li>
+        <li><strong>First Key on Windows</strong>: A key pressed as soon as the Command Bar becomes active is no longer dropped. Covered by automated tests only; not yet confirmed by hand on a Windows PC.</li>
+        <li><strong>Known Issues</strong>: Keys pressed after <code>Cmd+T</code> but before the Command Bar is the active window can still miss it.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.4.2">
       <div class="cl-meta">
         <span class="cl-ver">v0.4.2</span>
