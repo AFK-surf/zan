@@ -18,11 +18,12 @@ import (
 	"github.com/AFK-surf/zan/updater/internal/keys"
 	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/tree"
+	"github.com/AFK-surf/zan/updater/internal/winres"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: zan-release-tool <keygen|shell-pack|tree-hash|delta|apply-delta|extract-archive|verify-envelope|build-manifest> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: zan-release-tool <keygen|shell-pack|tree-hash|delta|apply-delta|extract-archive|verify-envelope|build-manifest|winres> [flags]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
@@ -45,6 +46,8 @@ func main() {
 		err = cmdVerifyEnvelope(args)
 	case "build-manifest":
 		err = cmdBuildManifest(args)
+	case "winres":
+		err = cmdWinRes(args)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", sub)
 		os.Exit(2)
@@ -53,6 +56,38 @@ func main() {
 		fmt.Fprintf(os.Stderr, "zan-release-tool %s: %v\n", sub, err)
 		os.Exit(1)
 	}
+}
+
+// cmdWinRes writes the icon + VERSIONINFO object that `go build` links into
+// one of Zan's Windows executables. scripts/release/win-go-build.mjs runs it in
+// a throwaway copy of this module, never in the checkout.
+func cmdWinRes(args []string) error {
+	fs := flag.NewFlagSet("winres", flag.ExitOnError)
+	pkgDir := fs.String("pkg-dir", "", "Go main package directory to write the resource object into")
+	icoPath := fs.String("ico", "", "Path to zan.ico")
+	version := fs.String("version", "", "Zan version (semver)")
+	description := fs.String("description", "", "FileDescription shown by Explorer and Task Manager")
+	filename := fs.String("filename", "", "OriginalFilename, e.g. ZanLauncher.exe")
+	_ = fs.Parse(args)
+	if *pkgDir == "" || *icoPath == "" {
+		return errors.New("--pkg-dir and --ico are required")
+	}
+	ico, err := os.ReadFile(*icoPath)
+	if err != nil {
+		return err
+	}
+	syso, err := winres.BuildSyso(ico, winres.VersionInfo{
+		Version:          *version,
+		FileDescription:  *description,
+		ProductName:      "Zan",
+		CompanyName:      "AFK-surf",
+		LegalCopyright:   "Copyright AFK-surf contributors",
+		OriginalFilename: *filename,
+	})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(*pkgDir, winres.SysoName), syso, 0o644)
 }
 
 func cmdKeygen(args []string) error {

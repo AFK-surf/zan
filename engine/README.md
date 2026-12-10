@@ -8,6 +8,7 @@ Prebuilt Chromium (`//chrome`) host built from upstream `chrome` target with a m
 - `gn/` — Minimal GN profiles (`common.gn`, `mac.gn`, `win.gn`) merged via `scripts/gen-args.mjs` and verified with `gn gen --fail-on-unused-args`.
 - `scripts/apply-patches.mjs` — Idempotent Chromium M159 patcher (verified cold/2×-idempotent via `node engine/scripts/verify-m159-patches.mjs`) plus overlay files in `engine/overlay/chrome/browser/ui/zan/`.
 - `scripts/gen-args.mjs` — Merges `common.gn` + platform `.gn` into an `args.gn` file.
+- `overlay/chrome/app/theme/` — Windows identity without patches: `gn/win.gn` points `branding_file_path` at `theme/zan/BRANDING` (version resource of `chrome.exe` / `chrome.dll`: `Zan`, `AFK-surf`), and `theme/chromium/win/chromium.ico` replaces the upstream application icon with a byte-identical copy of `scripts/release/zan.ico`. macOS keeps upstream branding (bundle, framework and helper names derive from it).
 - `scripts/package-mac.sh` — Inside-out ad-hoc codesigns `Chromium.app` (Helpers, `Libraries/`, Framework, outer `.app`), verifies with `codesign --verify --deep --strict`, and emits `.tar.gz` + `.sha256`.
 - `scripts/sync-engine.mjs` — Stream-downloads the pinned host archive from R2, verifies SHA-256, and atomically switches `.engine/`.
 

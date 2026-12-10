@@ -1,2 +1,3 @@
 target_os = "win"
 target_cpu = "x64"
+branding_file_path = "//chrome/app/theme/zan/BRANDING"

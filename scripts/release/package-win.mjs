@@ -21,6 +21,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
+import { buildWinGoExe } from "./win-go-build.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -212,16 +213,22 @@ try {
   const updaterDir = path.join(rootDir, "updater");
   if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
     console.log("Compiling win32-x64 ZanLauncher.exe & zan-updater.exe ...");
-    run(
-      "go",
-      ["build", "-trimpath", "-ldflags", "-H=windowsgui -s -w", "-o", path.join(payloadDir, "ZanLauncher.exe"), "./cmd/zan-launcher"],
-      { cwd: updaterDir, env: { ...process.env, GOOS: "windows", GOARCH: "amd64", CGO_ENABLED: "0" } },
-    );
-    run(
-      "go",
-      ["build", "-trimpath", "-ldflags", "-s -w", "-o", path.join(payloadDir, "zan-updater.exe"), "./cmd/zan-updater"],
-      { cwd: updaterDir, env: { ...process.env, GOOS: "windows", GOARCH: "amd64", CGO_ENABLED: "0" } },
-    );
+    buildWinGoExe({
+      pkg: "./cmd/zan-launcher",
+      out: path.join(payloadDir, "ZanLauncher.exe"),
+      ldflags: "-H=windowsgui -s -w",
+      version,
+      description: "Zan",
+      filename: "ZanLauncher.exe",
+    });
+    buildWinGoExe({
+      pkg: "./cmd/zan-updater",
+      out: path.join(payloadDir, "zan-updater.exe"),
+      ldflags: "-s -w",
+      version,
+      description: "Zan Updater",
+      filename: "zan-updater.exe",
+    });
   }
 
   // Windowless launcher for portable zip users (delegates to ZanLauncher.exe when present)
@@ -328,6 +335,7 @@ try {
     console.log(`Building Windows one-click installer (${path.basename(exeOut)}) ...`);
     const nsisArgs = [
       `-DVERSION=${version}`,
+      `-DVERSION_NUM=${version.split("-")[0]}.0`,
       `-DSTAGEDIR=${payloadDir}`,
       `-DOUTFILE=${exeOut}`,
     ];

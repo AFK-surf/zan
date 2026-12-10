@@ -365,6 +365,36 @@ test("package-win.mjs refuses cross-arch Mach-O DLL and refuses 0-UI SFX packagi
   }
 });
 
+test("Windows packaging links the Zan icon + version resource into every Go executable and the NSIS installer", () => {
+  const pkgWin = fs.readFileSync(path.join(scriptDir, "package-win.mjs"), "utf8");
+  const pkgSfx = fs.readFileSync(path.join(scriptDir, "package-win-sfx.mjs"), "utf8");
+  const helper = fs.readFileSync(path.join(scriptDir, "win-go-build.mjs"), "utf8");
+  const nsi = fs.readFileSync(path.join(scriptDir, "zan-installer.nsi"), "utf8");
+
+  // Every shipped Go executable goes through buildWinGoExe; a bare `go build` ships an exe with
+  // an empty version resource and the generic icon (the 0.3.6 ZanLauncher.exe defect).
+  const builds = [...`${pkgWin}\n${pkgSfx}`.matchAll(/buildWinGoExe\(\{\s*pkg: "([^"]+)",[^}]*?description: "([^"]+)",\s*filename: "([^"]+)",\s*\}\)/g)]
+    .map((m) => m.slice(1, 4));
+  assert.deepEqual(builds, [
+    ["./cmd/zan-launcher", "Zan", "ZanLauncher.exe"],
+    ["./cmd/zan-updater", "Zan Updater", "zan-updater.exe"],
+    ["./cmd/zan-setup", "Zan Setup", "Zan-Setup.exe"],
+  ]);
+  for (const [name, src] of [["package-win.mjs", pkgWin], ["package-win-sfx.mjs", pkgSfx]]) {
+    assert.ok(!/"\.\/cmd\/zan-(launcher|updater|setup)"\]/.test(src), `${name} must not build shipped executables without resources`);
+  }
+  assert.ok(helper.includes('"winres"') && helper.includes('path.join(scriptDir, "zan.ico")'));
+
+  assert.ok(nsi.includes('!define MUI_ICON "${STAGEDIR}\\zan.ico"') && nsi.includes('!define MUI_UNICON "${STAGEDIR}\\zan.ico"'));
+  assert.ok(nsi.indexOf("!define MUI_ICON") < nsi.indexOf("!insertmacro MUI_PAGE_WELCOME"), "MUI icons must be defined before the pages");
+  assert.ok(nsi.includes('VIProductVersion "${VERSION_NUM}"') && nsi.includes('VIFileVersion "${VERSION_NUM}"'));
+  for (const key of ["ProductName", "CompanyName", "FileDescription", "FileVersion", "ProductVersion", "LegalCopyright", "OriginalFilename", "InternalName"]) {
+    assert.ok(nsi.includes(`VIAddVersionKey "${key}" "`), `zan-installer.nsi must set ${key}`);
+  }
+  // NSIS rejects a non-numeric VIProductVersion, so prerelease versions need the numeric form.
+  assert.ok(pkgWin.includes('`-DVERSION_NUM=${version.split("-")[0]}.0`'));
+});
+
 test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-budget.sh --require-base fails loud, reports verifier_added, and catches stale local invar checkout", async () => {
   const prRedlinesYml = fs.readFileSync(path.join(rootDir, ".github/workflows/pr-redlines.yml"), "utf8");
   assert.ok(!/^\s*paths\s*:/m.test(prRedlinesYml), "pr-redlines.yml must NOT have a paths: filter");

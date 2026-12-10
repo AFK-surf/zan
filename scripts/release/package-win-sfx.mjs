@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildWinGoExe } from "./win-go-build.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoDir = path.resolve(scriptDir, "..", "..");
@@ -36,10 +37,14 @@ try {
   const stubExe = path.join(tmpDir, "zan-setup.exe");
   const packBin = path.join(tmpDir, process.platform === "win32" ? "zan-setup-pack.exe" : "zan-setup-pack");
 
-  execFileSync("go", ["build", "-trimpath", "-ldflags", "-H=windowsgui -s -w", "-o", stubExe, "./cmd/zan-setup"], {
-    cwd: updaterDir,
-    env: { ...process.env, GOOS: "windows", GOARCH: "amd64" },
-    stdio: "inherit",
+  // The stub is both Zan-Setup-<ver>.exe and the installed Uninstall.exe.
+  buildWinGoExe({
+    pkg: "./cmd/zan-setup",
+    out: stubExe,
+    ldflags: "-H=windowsgui -s -w",
+    version: opts.version,
+    description: "Zan Setup",
+    filename: "Zan-Setup.exe",
   });
   execFileSync("go", ["build", "-trimpath", "-ldflags", "-s -w", "-o", packBin, "./cmd/zan-setup-pack"], {
     cwd: updaterDir,

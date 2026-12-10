@@ -1,0 +1,10 @@
+COMPANY_FULLNAME=AFK-surf
+COMPANY_SHORTNAME=AFK-surf
+PRODUCT_FULLNAME=Zan
+PRODUCT_SHORTNAME=Zan
+PRODUCT_INSTALLER_FULLNAME=Zan Installer
+PRODUCT_INSTALLER_SHORTNAME=Zan Installer
+COPYRIGHT=Copyright The Chromium Authors and AFK-surf contributors. All rights reserved.
+MAC_BUNDLE_ID=org.chromium.Chromium
+MAC_CREATOR_CODE=Cr24
+MAC_TEAM_ID=

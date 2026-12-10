@@ -1644,3 +1644,39 @@ test("multi_contents_view.cc M160 BeforeApplyLayout preserves UpdateTopSeparator
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Windows branding overlay: win.gn selects a placeholder-free Zan BRANDING and chromium.ico is the Zan icon", () => {
+  const engineDir = path.join(scriptDir, "..");
+  const winGn = fs.readFileSync(path.join(engineDir, "gn/win.gn"), "utf8");
+  const brandingRel = winGn.match(/^branding_file_path = "\/\/([^"]+)"$/m)?.[1];
+  assert.ok(brandingRel, "win.gn must set branding_file_path");
+  // macOS keeps upstream branding: its bundle, framework and helper names derive from PRODUCT_FULLNAME.
+  assert.ok(!fs.readFileSync(path.join(engineDir, "gn/mac.gn"), "utf8").includes("branding_file_path"));
+  assert.ok(!fs.readFileSync(path.join(engineDir, "gn/common.gn"), "utf8").includes("branding_file_path"));
+
+  const branding = Object.fromEntries(
+    fs.readFileSync(path.join(engineDir, "overlay", brandingRel), "utf8").trimEnd().split("\n").map((l) => l.split(/=(.*)/s).slice(0, 2)),
+  );
+  // Same key set as upstream chrome/app/theme/chromium/BRANDING (templates substitute every key).
+  assert.deepEqual(Object.keys(branding), [
+    "COMPANY_FULLNAME", "COMPANY_SHORTNAME", "PRODUCT_FULLNAME", "PRODUCT_SHORTNAME",
+    "PRODUCT_INSTALLER_FULLNAME", "PRODUCT_INSTALLER_SHORTNAME", "COPYRIGHT",
+    "MAC_BUNDLE_ID", "MAC_CREATOR_CODE", "MAC_TEAM_ID",
+  ]);
+  assert.equal(branding.PRODUCT_FULLNAME, "Zan");
+  assert.equal(branding.PRODUCT_SHORTNAME, "Zan");
+  assert.equal(branding.COMPANY_FULLNAME, "AFK-surf");
+  // Non-official builds read LASTCHANGE.dummy, which defines no LASTCHANGE_YEAR: upstream's
+  // "Copyright @LASTCHANGE_YEAR@ ..." shipped verbatim in chrome.exe. No placeholders allowed.
+  for (const [k, v] of Object.entries(branding)) {
+    assert.ok(!v.includes("@"), `${k} must not contain an unsubstituted @PLACEHOLDER@: ${v}`);
+  }
+  assert.ok(branding.COPYRIGHT.includes("The Chromium Authors"));
+
+  // chrome_exe.rc / chrome_dll.rc embed theme\chromium\win\chromium.ico as IDR_MAINFRAME (exe, window and taskbar icon).
+  assert.ok(
+    fs.readFileSync(path.join(engineDir, "overlay/chrome/app/theme/chromium/win/chromium.ico"))
+      .equals(fs.readFileSync(path.join(scriptDir, "../../scripts/release/zan.ico"))),
+    "engine chromium.ico overlay must stay byte-identical to scripts/release/zan.ico",
+  );
+});
