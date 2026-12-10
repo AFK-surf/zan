@@ -1,16 +1,17 @@
 # Zan
 
-An open-source, Arc-inspired desktop browser built on Chromium (`//chrome`) with a native GPU interface written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar).
+An open-source desktop browser inspired by [Arc](https://arc.net) and [Zen Browser](https://zen-browser.app), built on Chromium (`//chrome`) with a native GPU interface written in [Pion](https://github.com/AFK-surf/pion) and [Invar](https://github.com/AFK-surf/invar).
 
-## Download
+## Download & Release Notes
 
-Download the latest signed build for **macOS (Apple Silicon)** or **Windows (x64)** from [zan-surf.pages.dev](https://zan-surf.pages.dev).
+- Download **macOS (Apple Silicon, signed & notarized DMG)** or **Windows (x64, SHA-256 verified NSIS installer)** from [zan-surf.pages.dev](https://zan-surf.pages.dev).
+- See what changed in every release in [CHANGELOG.md](CHANGELOG.md) or on [zan-surf.pages.dev/changelog](https://zan-surf.pages.dev/changelog).
 
 ## Highlights
 
 - **Native GPU UI**: Vertical sidebar, compact auto-hide mode, Spaces, Split View, Command Palette, and Settings rendered directly on Metal / D3D11 with zero WebUI or React overhead.
 - **Full Chromium compatibility**: Built directly on upstream `//chrome` with native multi-process sandboxing, Chrome Web Store MV3 extensions, Passkeys, and Autofill.
-- **Signed incremental updates**: Ed25519-verified binary delta updates (`.zdelta`) for macOS and Windows.
+- **Verified incremental updates**: Ed25519-signed update manifests (`latest.json`) with SHA-256 and size verification for full update archives and `.zdelta` binary patches on macOS and Windows.
 
 ## Project Structure
 
@@ -37,6 +38,10 @@ bash ui/scripts/verify-native-ui.sh
 # Run Go updater tests
 (cd updater && go test ./...)
 ```
+
+## Design & Acknowledgments
+
+Zan's vertical sidebar, Spaces, Essentials, floating Command Bar, and calm workspace ergonomics are deeply inspired by **[Arc](https://arc.net)** (The Browser Company) and **[Zen Browser](https://zen-browser.app)** — reimagined from first principles as a native GPU interface directly on Chromium.
 
 ## License
 
