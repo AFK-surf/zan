@@ -1900,6 +1900,36 @@ fn set_field_if_changed(f : ui::Field, want : String) -> Unit {
   }
 }
 
+/// Resets a field at a session or Profile boundary and ALWAYS clears Invar's Undo/Redo stack.
+/// Invar's `Field::set` only calls `forget_edits()` when `st.text != text` (`editor.pion:2434`),
+/// so when the current text already equals `want` we bounce through a distinct sentinel inside
+/// the active `signals::batch` before writing `want`.
+fn reset_field_clean(f : ui::Field, want : String) -> Unit {
+  if signals::untracked(fn() { f.text() == want }) {
+    f.set(if want == "" { " " } else { "" })
+  }
+  f.set(want)
+}
+
+fn utf16_code_unit_len(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n {
+    let b = s.code_unit_at(i).to_int() & 0xFF
+    if b < 0x80 {
+      units += 1; i += 1
+    } else if b < 0xE0 {
+      units += 1; i += 2
+    } else if b < 0xF0 {
+      units += 1; i += 3
+    } else {
+      units += 2; i += 4
+    }
+  }
+  units
+}
+
 pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) -> Unit {
   signals::batch(fn() -> Unit {
     let active_pid = self.active_profile_id.untracked()
@@ -1911,7 +1941,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
       self.overlay_intent.set(ov.intent)
       self.overlay_scope.set(ov.ov_scope)
       self.overlay_selected_index.set(default_overlay_selected_index(ov.intent, ov.ov_scope))
-      set_field_if_changed(
+      reset_field_clean(
         self.overlay_query_field,
         if ov.ov_scope != "tabs" && (ov.intent == "navigate" || ov.intent == "newTab") {
           ov.initial_query
@@ -1919,22 +1949,22 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
           ""
         },
       )
-      set_field_if_changed(
+      reset_field_clean(
         self.command_bar_field,
         if ov.intent == "command" && ov.ov_scope != "tabs" { ov.initial_query } else { "" },
       )
-      set_field_if_changed(
+      reset_field_clean(
         self.tab_search_field,
         if ov.ov_scope == "tabs" && ov.intent != "settings" { ov.initial_query } else { "" },
       )
-      set_field_if_changed(self.new_profile_field, "")
-      set_field_if_changed(self.new_space_field, "")
-      set_field_if_changed(self.new_folder_field, "")
+      reset_field_clean(self.new_profile_field, "")
+      reset_field_clean(self.new_space_field, "")
+      reset_field_clean(self.new_folder_field, "")
       self.status_notice.set("")
       self.confirm_delete_profile_id.set("")
       self.confirm_delete_space_id.set("")
       self.rename_profile_id.set("")
-      set_field_if_changed(self.rename_profile_field, "")
+      reset_field_clean(self.rename_profile_field, "")
       self.omnibox_active.v = false
       self.omnibox_result_seq.set(0)
       self.omnibox_result_query.set("")
@@ -1946,7 +1976,7 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
         let target_field = self.active_overlay_field()
         target_field.focus()
         if ov.initial_query != "" {
-          target_field.set_selection(0, ov.initial_query.length())
+          target_field.set_selection(0, utf16_code_unit_len(ov.initial_query))
         }
       }
     } else if !ov.open {
@@ -2298,16 +2328,16 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       archive_page_reset = true
     }
     self.new_folder_open.set(false)
-    set_field_if_changed(self.new_folder_field, "")
+    reset_field_clean(self.new_folder_field, "")
     self.new_space_open.set(false); self.new_space_in_flight.v = false; self.new_space_epoch.v += 1
-    set_field_if_changed(self.sidebar_new_space_field, "")
+    reset_field_clean(self.sidebar_new_space_field, "")
     self.active_folder_menu_id.set("")
     self.close_context_menu()
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
-    set_field_if_changed(self.rename_profile_field, "")
+    reset_field_clean(self.rename_profile_field, "")
   } else if had_snapshot &&
             (prev_space != snap.active_space_id ||
              prev_eff_space != eff_space_id ||
@@ -2463,41 +2493,41 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     self.overlay_intent.set(snap.overlay.intent)
     self.overlay_scope.set(snap.overlay.ov_scope)
     self.overlay_selected_index.set(default_overlay_selected_index(snap.overlay.intent, snap.overlay.ov_scope))
-    set_field_if_changed(self.overlay_query_field, if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })
-    set_field_if_changed(self.command_bar_field, if snap.overlay.intent == "command" && snap.overlay.ov_scope != "tabs" { snap.overlay.initial_query } else { "" })
-    set_field_if_changed(self.tab_search_field, if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
-    set_field_if_changed(self.new_profile_field, "")
-    set_field_if_changed(self.new_space_field, "")
-    set_field_if_changed(self.new_folder_field, "")
+    reset_field_clean(self.overlay_query_field, if snap.overlay.ov_scope != "tabs" && (snap.overlay.intent == "navigate" || snap.overlay.intent == "newTab") { snap.overlay.initial_query } else { "" })
+    reset_field_clean(self.command_bar_field, if snap.overlay.intent == "command" && snap.overlay.ov_scope != "tabs" { snap.overlay.initial_query } else { "" })
+    reset_field_clean(self.tab_search_field, if snap.overlay.ov_scope == "tabs" && snap.overlay.intent != "settings" { snap.overlay.initial_query } else { "" })
+    reset_field_clean(self.new_profile_field, "")
+    reset_field_clean(self.new_space_field, "")
+    reset_field_clean(self.new_folder_field, "")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
-    set_field_if_changed(self.rename_profile_field, "")
+    reset_field_clean(self.rename_profile_field, "")
     self.overlay_seq.set(snap.overlay.seq)
     if snap.overlay.intent != "settings" {
       let target_field = self.active_overlay_field()
       target_field.focus()
       if snap.overlay.initial_query != "" {
-        target_field.set_selection(0, snap.overlay.initial_query.length())
+        target_field.set_selection(0, utf16_code_unit_len(snap.overlay.initial_query))
       }
     }
   } else if snap.overlay.open && snap.active_profile_id != self.overlay_profile_id.v {
     profile_switched_while_open = true
     // Active Profile changed while the overlay stayed open: clear ALL previous
-    // Profile's unsubmitted drafts so they can NEVER submit into Profile B.
+    // Profile's unsubmitted drafts and Undo/Redo history so they can NEVER leak into Profile B.
     self.overlay_profile_id.v = snap.active_profile_id
-    set_field_if_changed(self.overlay_query_field, "")
-    set_field_if_changed(self.command_bar_field, "")
-    set_field_if_changed(self.tab_search_field, "")
-    set_field_if_changed(self.new_profile_field, "")
-    set_field_if_changed(self.new_space_field, "")
-    set_field_if_changed(self.new_folder_field, "")
+    reset_field_clean(self.overlay_query_field, "")
+    reset_field_clean(self.command_bar_field, "")
+    reset_field_clean(self.tab_search_field, "")
+    reset_field_clean(self.new_profile_field, "")
+    reset_field_clean(self.new_space_field, "")
+    reset_field_clean(self.new_folder_field, "")
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
     self.confirm_delete_space_id.set("")
     self.rename_profile_id.set("")
-    set_field_if_changed(self.rename_profile_field, "")
+    reset_field_clean(self.rename_profile_field, "")
     self.overlay_selected_index.set(
       default_overlay_selected_index(self.overlay_intent.untracked(), self.overlay_scope.untracked()),
     )

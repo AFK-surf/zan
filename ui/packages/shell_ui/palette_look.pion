@@ -228,6 +228,8 @@ pub fn shell_palette_row(
     fn(row : view::View, btn : headless::Button) -> Unit {
       // Instant selection ground so white selected ink NEVER flashes over a transparent/faded
       // background (guaranteed >= 4.5:1 on Frame 0 and every settled frame).
+      // Mouse hover renders Zen's subtle neutral wash independently of keyboard selection.
+      let hover_t = shell_fade_asym(row, fn() { btn.hovered() && !selected() })
       let press_t = shell_fade(row, fn() { btn.pressed() }, duration_ms=MO_PRESS_MS)
       let _ = row
       .row(view::Live::Is(true))
@@ -239,7 +241,13 @@ pub fn shell_palette_row(
       .padding(view::Live::Is((SP_8, SP_0, SP_16, SP_0)))
       .gap(view::Live::Is(SP_12))
       .radius(view::Live::Is(radius))
-      .ground(view::Live::By(fn() { if selected() { shell_palette_selected(model) } else { 0L } }))
+      .ground(view::Live::By(fn() {
+        if selected() {
+          shell_palette_selected(model)
+        } else {
+          lg::alpha(lg::surface().row_hover, hover_t())
+        }
+      }))
       .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - 0.012 * press_t() } }))
       .focus_ring_theme()
       let _ = row.box(fn(lead : view::View) -> Unit {
