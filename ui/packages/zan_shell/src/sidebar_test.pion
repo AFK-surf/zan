@@ -5470,11 +5470,11 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   t.draw()
   t.key(ui::key_code_down)
   t.draw()
-  debug_assert(store.overlay_selected_index.get() == 1, "ArrowDown x2 selects Row 1 (got sel=\{store.overlay_selected_index.get()} text='\{store.overlay_query_field.text()}' focused=\{store.overlay_query_field.focused()})")
+  debug_assert(store.overlay_selected_index.get() == 2, "ArrowDown x2 selects Row 2 (demo-repo after Row 0 Visit & Row 1 SwitchTab, got sel=\{store.overlay_selected_index.get()})")
   let (rx, ry, rw, rh) = t.get(view::Role::Button, label="ready").rect
   t.move_to(rx + rw / 2.0, ry + rh / 2.0)
   t.run_for(120.0)
-  debug_assert(store.overlay_selected_index.get() == 1, "passive mouse hover over 'ready' must NOT steal keyboard selection")
+  debug_assert(store.overlay_selected_index.get() == 2, "passive mouse hover over 'ready' must NOT steal keyboard selection")
 
   // 3. Same-length omnibox match replacement triggers update via zero-alloc content hash.
   store.omnibox_matches.set([
@@ -5486,9 +5486,9 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
 
   // 4. Same-session Undo still works cleanly!
   t.run_for(1000.0)
-  t.type_text("hub")
+  t.type_text("foo")
   t.draw()
-  debug_assert(store.overlay_query_field.text() == "github", "typed 'github'")
+  debug_assert(store.overlay_query_field.text() == "gitfoo", "typed 'gitfoo'")
   t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
   t.draw()
   debug_assert(store.overlay_query_field.text() == "git", "same-session Cmd+Z Undo works (got '\{store.overlay_query_field.text()}')")
@@ -5593,5 +5593,254 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
   t.draw()
   debug_assert(t.get(view::Role::TextField, label="Filter Settings").value == "", "Profile B Settings filter Cmd+Z MUST NOT restore Profile A 'theme'")
+  t.dispose()
+}
+
+test "Zen 1:1 CMD+T inline URL autocomplete, Switch-to-tab pill, RFC 3986 WYSIWYG, Right-Arrow/space/Backspace/IDN/IME/cross-Profile guards" {
+  // 0. Pure-function unit checks (space, www., RFC 3986 case-sensitive path, chrome:// scheme, IDN UTF-16).
+  let unit_tabs = [
+    TabItem::{ id: 1, title: "Settings", url: "chrome://settings/", space_id: "sp1", pinned: false, folder_id: "", audible: false, muted: false, loading: false, in_split: false },
+    TabItem::{ id: 2, title: "GitHub", url: "https://github.com/", space_id: "sp1", pinned: false, folder_id: "", audible: false, muted: false, loading: false, in_split: false },
+  ]
+  let unit_deep = [
+    OmniMatchItem::{ category: "history", title: "Demo Repo", url: "https://www.github.com/org/repo", subtitle: "www.github.com/org/repo", fill_into_edit: "https://www.github.com/org/repo", relevance: 1200 },
+    OmniMatchItem::{ category: "history", title: "IDN Site", url: "https://xn--fiq228c.example/", subtitle: "中文.example/", fill_into_edit: "https://中文.example/", relevance: 1100 },
+  ]
+  debug_assert(inline_ac_match("git ", unit_tabs, unit_deep) is None, "trailing space must NEVER inline-autocomplete")
+  debug_assert(inline_ac_match("chr", unit_tabs, []) is None, "schemeless 'chr' must NEVER autocomplete chrome://settings/")
+  match inline_ac_match("www.git", [], unit_deep) {
+    Some(ac) => {
+      debug_assert(ac.display == "www.github.com/" && ac.nav_url == "https://www.github.com/", "www.git on deep history must WYSIWYG to origin (got \{ac.display} -> \{ac.nav_url})")
+    }
+    None => debug_assert(false, "www.git should autocomplete to origin")
+  }
+  debug_assert(inline_ac_match("www.github.com/org/REP", [], unit_deep) is None, "RFC 3986 path matching must be case-sensitive")
+  match inline_ac_match("www.github.com/org/re", [], unit_deep) {
+    Some(ac) => debug_assert(ac.display == "www.github.com/org/repo" && ac.nav_url == "https://www.github.com/org/repo", "exact-case path prefix completes cleanly")
+    None => debug_assert(false, "exact-case path prefix should match")
+  }
+  match inline_ac_match("中", [], unit_deep) {
+    Some(ac) => debug_assert(ac.prefix_u16 == 1 && ac.display == "中文.example/", "IDN UTF-16 selection start must be 1 (got \{ac.prefix_u16}, display=\{ac.display})")
+    None => debug_assert(false, "IDN readable host should match")
+  }
+
+  // 1. Live interactive CMD+T overlay tests.
+  let calls : Array[String] = []
+  let store = SidebarStore::new(15201, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=958.0, h=590.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-152\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.run_for(250.0)
+
+  // 2. Typing "git" autocompletes to "git[hub.com/]" with suffix selected [3, 11]; Row 0 is Visit, Row 1 is SwitchTab GitHub!
+  t.type_text("git")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/", "typing 'git' inline-autocompletes to github.com/ (got '\{store.overlay_query_field.text()}')")
+  let (s0, s1) = store.overlay_query_field.selection_range()
+  debug_assert(s0 == 3 && s1 == 11, "inline suffix [3, 11] selected (got [\{s0}, \{s1}])")
+  debug_assert(store.overlay_selected_index.get() == 0, "Row 0 Visit highlighted by default")
+
+  // 3. ArrowDown moves to Row 1 (SwitchTab GitHub) and shows Zen's "Switch to tab:" Accent pill (Light & Dark contrast == 0).
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1 && store.omni_switch_pill.get(), "ArrowDown reaches separate Row 1 SwitchTab with pill")
+  debug_assert(t.find("Switch to tab:") is Some(_), "'Switch to tab:' badge rendered")
+  debug_assert(t.contrast_faults().length() == 0, "Switch to tab pill light contrast == 0")
+  lg::set_dark(Some(true))
+  t.draw()
+  debug_assert(t.contrast_faults().length() == 0, "Switch to tab pill dark contrast == 0")
+  lg::set_dark(Some(false))
+  t.draw()
+
+  // 4. Backspace deletes selected suffix cleanly and suppresses re-completion; typing space keeps "git ".
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-152\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/", "precondition: inline completed")
+  t.key(ui::key_code_backspace)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "git", "Backspace removes suffix and suppresses re-completion (got '\{store.overlay_query_field.text()}')")
+  t.type_text(" ")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "git ", "trailing space must stay 'git ' without autocompleting (got '\{store.overlay_query_field.text()}')")
+
+  // 5. Right-Arrow accepts inline completion, then same-seq candidate replacement arrives -> Enter MUST submit visible "github.com/" (NOT replaced candidate)!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-152\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  let seq_ra = store.omnibox_req_seq.v
+  store.omnibox_result_seq.set(seq_ra)
+  store.omnibox_result_query.set("git")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "GitHub", url: "https://github.com/org/repo", subtitle: "github.com/org/repo", fill_into_edit: "https://github.com/org/repo", relevance: 1200 },
+  ])
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/", "inline completed from deep history to origin")
+  t.key(ui::key_code_right)
+  t.draw()
+  // Same-seq replacement arrives with a different URL!
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "Other", url: "https://other.example/", subtitle: "other.example/", fill_into_edit: "https://other.example/", relevance: 1300 },
+  ])
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"github.com/\"}") && !calls.contains("createTab:{\"url\":\"https://other.example/\"}"), "after Right-Arrow + candidate swap, Enter MUST submit visible github.com/: " + calls.join(","))
+
+  // 6. Background tab close during active Japanese IME composition preserves composing=true so first Enter confirms IME!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-152\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  t.compose("にほん")
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-152\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(store.overlay_query_field.composing() && !store.omni_switch_pill.get(), "IME composing preserved and SwitchTab pill evicted on background tab close")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(store.overlay_open.get(), "first Enter during IME confirms preedit without closing/navigating")
+
+  // 7. Cross-Profile same-URL Cmd+Z isolation after arrow-fill!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-152\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("project notes")
+  t.run_for(1000.0)
+  store.overlay_query_field.set_selection(0, utf16_code_unit_len("project notes"))
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com/", "precondition: Profile A arrow-filled GitHub URL")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-152\",\"activeProfileId\":\"B\",\"activeSpaceId\":\"spB\",\"activeTabId\":7,\"activeUrl\":\"https://github.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spB\",\"name\":\"Space B\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":7,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spB\"}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://github.com/\"}}",
+  ))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com/", "Profile B Cmd+Z must NEVER restore Profile A 'project notes' after arrow-fill")
+  t.dispose()
+}
+
+test "Zen 1:1 CMD+T R2 regressions: searchSuggest filter, Visit lock survival, FieldEdit acceptance & delete/replace" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(15299, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=958.0, h=590.0, theme=lg::ui_theme)
+  t.draw()
+
+  let snap_base = fn(seq : Int, landing_title : String) -> String {
+    "{\"windowId\":\"w-152r2\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://landing.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"" + landing_title + "\",\"url\":\"https://landing.example/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":" + seq.to_string() + ",\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+  }
+
+  // 1. Wire camelCase "searchSuggest" must never trigger URL inline autocomplete.
+  store.apply_snapshot(parse_snapshot_json(snap_base(1, "Landing")))
+  t.draw()
+  t.run_for(250.0)
+  t.type_text("goo")
+  t.draw()
+  let req1 = store.omnibox_req_seq.v
+  store.omnibox_result_seq.set(req1)
+  store.omnibox_result_query.set("goo")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "searchSuggest", title: "good morning", url: "https://www.google.com/search?q=good+morning", subtitle: "", fill_into_edit: "good morning", relevance: 1200 },
+  ])
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "goo", "searchSuggest must not inline-complete google.com/")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"goo\"}"), "Enter on searchSuggest-only must submit raw query")
+
+  // 2. Unrelated background tab rename must preserve Row 0 Visit both before and after Up arrow.
+  store.apply_snapshot(parse_snapshot_json(snap_base(2, "Landing")))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(snap_base(2, "Updated Landing")))
+  t.draw()
+  t.key(ui::key_code_up)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(snap_base(2, "Updated Again")))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{\"url\":\"https://github.com/\"}"), "Row 0 Visit lock must survive background tab updates")
+
+  // 3. Typing the identical final suffix '/' collapses selection, updates draft, and requests omniboxQuery.
+  store.apply_snapshot(parse_snapshot_json(snap_base(3, "Landing")))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.type_text("hub.com")
+  t.draw()
+  calls.clear()
+  t.type_text("/")
+  t.draw()
+  let (lo3, hi3) = store.overlay_query_field.selection_range()
+  debug_assert(store.omni_user_query.get() == "github.com/" && lo3 == 11 && hi3 == 11, "typing final '/' must sync draft and collapse selection")
+  debug_assert(calls.join(",").contains("omniboxQuery:{\"query\":\"github.com/\""), "typing final '/' must request omniboxQuery for accepted URL")
+
+  // 4. Right-Arrow acceptance survives async path match, Down+Down wrap restores accepted URL, Backspace suppresses re-completion.
+  store.apply_snapshot(parse_snapshot_json(snap_base(4, "Landing")))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_right)
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/", "Down+Down wrap after Right-Arrow must restore accepted github.com/")
+  let req4 = store.omnibox_req_seq.v
+  store.omnibox_result_seq.set(req4)
+  store.omnibox_result_query.set("github.com/")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "Repo", url: "https://github.com/org/repo", subtitle: "", fill_into_edit: "github.com/org/repo", relevance: 1200 },
+  ])
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com/", "async reply after Right-Arrow acceptance must not hijack accepted URL")
+  t.key(ui::key_code_backspace)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github.com", "Backspace after accepted URL must not re-complete '/'")
+
+  // 5. Backspace after Switch-to-tab arrow-fill stays shortened; Cmd+A then 'l' completes landing.example/.
+  store.apply_snapshot(parse_snapshot_json(snap_base(5, "Landing")))
+  t.draw()
+  t.type_text("git")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  t.key(ui::key_code_backspace)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com", "Backspace after Switch-to-tab arrow-fill must stay shortened")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.draw()
+  t.type_text("l")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "landing.example/", "Cmd+A then 'l' must inline-complete landing.example/")
+
   t.dispose()
 }
