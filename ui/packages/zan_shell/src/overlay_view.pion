@@ -1051,8 +1051,8 @@ fn ov_flat_settings_input(
     .padding(view::Live::Is((10.0, 4.0, 10.0, 4.0)))
     .radius(view::Live::Is(8.0))
     .clips(view::Live::Is(true))
-    .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+    .ground(view::Live::By(fn() { lg::surface_in(box).card_secondary }))
+    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(box).separator) }))
     let _ = ui::field(
       box,
       field,
@@ -1061,7 +1061,7 @@ fn ov_flat_settings_input(
       max_lines=1,
       enter_sends=true,
       label=label,
-      colors_by=fn() { (lg::surface().ink, lg::surface().ink_tertiary, lg::surface().accent) },
+      colors_by=fn() { (lg::surface_in(box).ink, lg::surface_in(box).ink_tertiary, lg::surface_in(box).accent) },
       submitted=submitted,
     )
   })
@@ -1125,16 +1125,14 @@ fn build_zan_settings_extra_general(
                 row,
                 fn() { "Theme: " + title },
                 fn(_e) -> Unit {
+                  let prev = store.theme_override.untracked()
                   store.theme_override.set(key)
-                  let want = if key == "dark" {
-                    true
+                  if key == "dark" {
+                    lg::set_dark(Some(true))
                   } else if key == "light" {
-                    false
-                  } else {
-                    store.dark_mode.untracked()
-                  }
-                  if want != lg::is_dark() {
-                    lg::set_dark(Some(want))
+                    lg::set_dark(Some(false))
+                  } else if prev == "dark" || prev == "light" {
+                    lg::set_dark(None)
                   }
                 },
                 fn(b : view::View, btn : headless::Button) -> Unit {
@@ -1146,18 +1144,18 @@ fn build_zan_settings_extra_general(
                   .center()
                   .ground(view::Live::By(fn() {
                     if active() {
-                      lg::surface().accent
+                      lg::surface_in(b).accent
                     } else if btn.hovered() || btn.pressed() {
-                      lg::surface().row_hover
+                      lg::surface_in(b).row_hover
                     } else {
-                      lg::surface().card_secondary
+                      lg::surface_in(b).card_secondary
                     }
                   }))
                   let _ = <ui::Text
                     in={b}
                     size={12.0}
                     weight={500}
-                    color_by=>{if active() { 0xFFFFFFFFL } else { lg::surface().ink }}
+                    color_by=>{if active() { 0xFFFFFFFFL } else { lg::surface_in(b).ink }}
                     text={title}
                   />
                 },
@@ -1250,13 +1248,13 @@ fn build_zan_settings_extra_general(
           in={otr_row}
           size={13.0}
           weight={500}
-          color_by=>{lg::surface().ink}
+          color_by=>{lg::surface_in(otr_row).ink}
           text={"Guest / Incognito window"}
         />
         let _ = <ui::Text
           in={otr_row}
           size={12.0}
-          color_by=>{lg::surface().ink_secondary}
+          color_by=>{lg::surface_in(otr_row).ink_secondary}
           text={"Read-only"}
         />
       })
@@ -1294,15 +1292,15 @@ fn build_zan_settings_extra_general(
                   in={lbl_wrap}
                   size={13.0}
                   weight={500}
-                  color_by=>{lg::surface().ink}
+                  color_by=>{lg::surface_in(lbl_wrap).ink}
                   text_by=>{pr_now().name}
                 />.allow_ellipsis(view::Live::Is(true))
                 lbl_wrap.show(is_active, at_once=true, fn(badge : view::View) -> Unit {
                   let _ = badge
                   .padding(view::Live::Is((6.0, 2.0, 6.0, 2.0)))
                   .radius(view::Live::Is(6.0))
-                  .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-                  let _ = <ui::Text in={badge} size={11.0} color_by=>{lg::surface().ink_secondary} text="Active" />
+                  .ground(view::Live::By(fn() { lg::surface_in(badge).card_secondary }))
+                  let _ = <ui::Text in={badge} size={11.0} color_by=>{lg::surface_in(badge).ink_secondary} text="Active" />
                 })
               })
               row.show(is_renaming, at_once=true, fn(ren_wrap : view::View) -> Unit {
@@ -1525,7 +1523,7 @@ fn build_zan_settings_extra_general(
                 in={lbl}
                 size={13.0}
                 weight={500}
-                color_by=>{lg::surface().ink}
+                color_by=>{lg::surface_in(lbl).ink}
                 text_by=>{sp_now().name}
               />.allow_ellipsis(view::Live::Is(true))
               lbl.show(is_active_space, at_once=true, fn(badge : view::View) -> Unit {
@@ -1533,8 +1531,8 @@ fn build_zan_settings_extra_general(
                 .padding(view::Live::Is((6.0, 2.0, 6.0, 2.0)))
                 .radius(view::Live::Is(5.0))
                 .rigid()
-                .ground(view::Live::By(fn() { lg::surface().row_hover }))
-                let _ = <ui::Text in={badge} size={11.0} weight={500} color_by=>{lg::surface().ink_secondary} text="Active" />
+                .ground(view::Live::By(fn() { lg::surface_in(badge).row_hover }))
+                let _ = <ui::Text in={badge} size={11.0} weight={500} color_by=>{lg::surface_in(badge).ink_secondary} text="Active" />
               })
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
@@ -1660,7 +1658,7 @@ fn build_zan_settings_extra_general(
                 in={lbl}
                 size={13.0}
                 weight={500}
-                color_by=>{lg::surface().ink}
+                color_by=>{lg::surface_in(lbl).ink}
                 text_by=>{fl_now().name}
               />.allow_ellipsis(view::Live::Is(true))
             })
@@ -1740,7 +1738,7 @@ fn build_zan_settings_extra_general(
                 in={lbl}
                 size={13.0}
                 weight={500}
-                color_by=>{lg::surface().ink}
+                color_by=>{lg::surface_in(lbl).ink}
                 text_by=>{fav_now().title}
               />.allow_ellipsis(view::Live::Is(true))
             })
@@ -1863,7 +1861,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             in={tr}
             size={13.0}
             lines={1}
-            color_by=>{lg::surface().ink_secondary}
+            color_by=>{lg::surface_in(tr).ink_secondary}
             text_by=>{
               let v = store.update_status.get().current_version
               if v != "" { "v" + v } else { "Development" }
@@ -1892,7 +1890,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
                 lines={1}
                 color_by=>{
                   let st = store.update_status.get().state
-                  if st == "error" { lg::surface().warning } else { lg::surface().ink_secondary }
+                  if st == "error" { lg::surface_in(st_wrap).warning } else { lg::surface_in(st_wrap).ink_secondary }
                 }
                 text_by=>{status_label()}
               />
@@ -2007,19 +2005,6 @@ fn ov_omni_suggest_same(a : proto::OmniSuggestState, b : proto::OmniSuggestState
 pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   let _ = root.fill().ground(view::Live::Is(0L))
 
-  // Follow Chromium host dark mode and explicit Settings theme override.
-  root.reacts(
-    fn() { (store.theme_override.get(), store.dark_mode.get()) },
-    fn(pair : (String, Bool)) -> Unit {
-      let (ov, host_dark) = pair
-      let want = if ov == "dark" { true } else if ov == "light" { false } else { host_dark }
-      if want != lg::is_dark() {
-        lg::set_dark(Some(want))
-      }
-    },
-    at_start=true,
-  )
-
   // Register Farview's `CommandBarField` key bindings so Up/Down/Escape work in Command Bar.
   let _ = root.keymap(view::Live::Is(view::Keymap::new([
     view::Binding::{
@@ -2128,6 +2113,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     store.overlay_query_field,
     fn() { omni_sig.get() },
   )
+  lg::provide_dark_by(root, fn() { Some((model.dark)()) })
 
   let col_left = fn() -> Double {
     let w = root.window_w()
@@ -2318,7 +2304,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     root,
     shell_ui::SettingsPanelProps::{
       open: fn() { ov_is_settings(store) },
-      dark: fn() { lg::is_dark() },
+      dark: model.dark,
       active_tab: settings_tab,
       filter_field: Some(settings_filter),
       on_close: fn() -> Unit { ov_close(store) },
@@ -2336,12 +2322,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           let _ = nb
           .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
           .radius(view::Live::Is(10.0))
-          .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-          .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+          .ground(view::Live::By(fn() { lg::surface_in(nb).card_secondary }))
+          .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(nb).separator) }))
           let _ = <ui::Text
             in={nb}
             size={12.0}
-            color_by=>{lg::surface().warning}
+            color_by=>{lg::surface_in(nb).warning}
             text_by=>{store.status_notice.get()}
           />
         })

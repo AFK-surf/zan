@@ -18,6 +18,7 @@ pub struct ToastState {
   pub border_rgba : Int64
   pub rtl : Bool
   pub pad : Double
+  pub dark_mode : Option[Bool]
 }
 
 pub fn ToastState::empty() -> ToastState {
@@ -29,6 +30,7 @@ pub fn ToastState::empty() -> ToastState {
     border_rgba: 0x00000028L,
     rtl: false,
     pad: 8.0,
+    dark_mode: None,
   }
 }
 
@@ -47,6 +49,15 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
         Some(codec::Json::Object(tm)) => {
           let pad_i = json_int(tm, "pad", 8)
           let pad_d = if pad_i < 0 { 0.0 } else if pad_i > 32 { 32.0 } else { pad_i.to_double() }
+          let dark_mode = match tm.get("darkMode") {
+            Some(codec::Json::True) => Some(true)
+            Some(codec::Json::False) => Some(false)
+            _ => match root.get("darkMode") {
+              Some(codec::Json::True) => Some(true)
+              Some(codec::Json::False) => Some(false)
+              _ => None
+            }
+          }
           Some(ToastState::{
             message: json_str(tm, "message", ""),
             fill_rgba: json_int64(tm, "fill", 0xE87A14FFL),
@@ -55,6 +66,7 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
             border_rgba: json_int64(tm, "border", 0x00000028L),
             rtl: json_bool(tm, "rtl", false),
             pad: pad_d,
+            dark_mode,
           })
         }
         _ => Some(ToastState::empty())
@@ -107,13 +119,27 @@ fn build_toast_label(parent : view::View, state : signals::Signal[ToastState]) -
   })
 }
 
+fn toast_effective_dark(st : ToastState, surface_dark : Bool) -> Bool {
+  let ov = zan_theme_override.get()
+  if ov == "dark" {
+    return true
+  }
+  if ov == "light" {
+    return false
+  }
+  match st.dark_mode {
+    Some(d) => d
+    None => surface_dark
+  }
+}
+
 /// The toast's shadow in a window `pad` wider than its pill on every side: Zen's `0 0 22px 2px` glow (sigma 11) as far
 /// as that room holds it (1pt down, 2pt once there are 16pt).
-pub fn toast_shadow(pad : Double) -> (Double, Double, Int64) {
+pub fn toast_shadow(pad : Double, dark~ : Bool = false) -> (Double, Double, Int64) {
   let dy = if pad >= 16.0 { 2.0 } else { 1.0 }
   let sigma = (pad - dy - 0.5) / 2.5
   let s = if sigma > 11.0 { 11.0 } else if sigma > 0.0 { sigma } else { 0.0 }
-  (s, dy, if lg::is_dark() { 0x00000066L } else { 0x0000002EL })
+  (s, dy, if dark { 0x00000066L } else { 0x0000002EL })
 }
 
 /// Mounts the Zan non-activating, click-through toast pill in Pion + Invar.
@@ -155,7 +181,10 @@ pub fn build_toast_view(root : view::View, state : signals::Signal[ToastState]) 
         .radius(view::Live::Is(12.0))
         .points(view::Live::Is(false))
         .ground(view::Live::By(fn() { state.get().fill_rgba }))
-        .shadow(view::Live::By(fn() { toast_shadow(state.get().pad) }))
+        .shadow(view::Live::By(fn() {
+          let st = state.get()
+          toast_shadow(st.pad, dark=toast_effective_dark(st, lg::is_dark_in(bg)))
+        }))
         .shadow_outside(view::Live::Is(true))
       })
 

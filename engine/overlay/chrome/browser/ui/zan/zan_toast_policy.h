@@ -91,6 +91,15 @@ inline uint32_t ArgbToRgba(uint32_t argb) {
   return ((argb & 0x00FFFFFFu) << 8) | a;
 }
 
+// Classifies a Chromium ARGB dialog background (`ui::kColorDialogBackground`)
+// as dark vs light using ITU-R BT.601 luma, matching ZanInvarSidebar.
+inline bool IsDarkDialogBackgroundArgb(uint32_t argb) {
+  const int luma = static_cast<int>((argb >> 16) & 0xFFu) * 299 +
+                   static_cast<int>((argb >> 8) & 0xFFu) * 587 +
+                   static_cast<int>(argb & 0xFFu) * 114;
+  return luma < 128000;
+}
+
 // Computes an opaque Space-tinted pill fill and WCAG AA (>= 4.5:1) foreground
 // ink, gently adjusting fill brightness only if the raw Space color falls in
 // the mid-luminance gap where neither dark nor light ink hits 4.5:1.

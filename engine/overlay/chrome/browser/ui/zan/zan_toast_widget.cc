@@ -24,6 +24,8 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_provider.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
@@ -216,6 +218,13 @@ void ZanToastWidget::PushToastSnapshot(int pad_dip) {
   toast.Set("border", static_cast<double>(ArgbToRgba(colors.border_argb)));
   toast.Set("rtl", base::i18n::IsRTL());
   toast.Set("pad", pad_dip);
+  if (anchor_widget_) {
+    if (const ui::ColorProvider* cp = anchor_widget_->GetColorProvider()) {
+      toast.Set("darkMode",
+                IsDarkDialogBackgroundArgb(
+                    cp->GetColor(ui::kColorDialogBackground)));
+    }
+  }
 
   base::DictValue root;
   root.Set("toastOnly", true);

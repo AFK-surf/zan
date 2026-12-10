@@ -246,7 +246,7 @@ fn cmd_host(display : String) -> String {
 ///| The palette colors this panel shares with the address command palette (`shell_frame.pion`: selected row
 ///| and light tint). They are named here once; `shell_style.pion` is outside this area, so moving them into
 ///| a shared token is left to its owner.
-let CMD_SELECTED_DARK : Int64 = 0x0A84FF4DL
+let CMD_SELECTED_DARK : Int64 = 0x0A84FF3DL
 let CMD_SELECTED_LIGHT : Int64 = 0x007AFF26L
 let CMD_TINT_LIGHT : Int64 = 0xFBFBFDF0L
 
