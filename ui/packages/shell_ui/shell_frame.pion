@@ -816,6 +816,42 @@ fn tab_drag_inside(v : view::View, wy : Double, slack : Double) -> (Bool, Double
   (h > 0.0 && wy >= y - slack && wy < y + h + slack, y + h / 2.0)
 }
 
+///| True only while `v` is alive, laid out, and still attached inside `ancestor` (never parked in a
+///| `scrolls_reused` spare pool, where `v.alive()` and `v.was_placed()` remain true with stale `y=0`).
+fn tab_view_attached_to(v : view::View, ancestor : view::View) -> Bool {
+  if !v.alive() || !v.was_placed() || !ancestor.alive() {
+    return false
+  }
+  let target_id = ancestor.id()
+  let mut cur = v.parent()
+  while true {
+    match cur {
+      Some(p) => {
+        if p.id() == target_id {
+          return true
+        }
+        cur = p.parent()
+      }
+      None => return false
+    }
+  }
+  false
+}
+
+///| True only when `v` is currently attached inside `vp` AND its placed window rect lies fully
+///| within `vp`'s visible window bounds (excluding both parked slots and off-screen overscan rows).
+fn tab_view_visible_in_vp(v : view::View, vp : view::View) -> Bool {
+  if !tab_view_attached_to(v, vp) || !vp.was_placed() {
+    return false
+  }
+  let (_, vy, _, vh) = vp.placed_window_now()
+  if vh <= 0.0 {
+    return false
+  }
+  let (_, ry, _, rh) = v.placed_window_now()
+  rh > 0.0 && ry >= vy && ry + rh <= vy + vh
+}
+
 ///| Where the held tab would land with the pointer at window `(wx, wy)`: (container, before). ("", "") over nothing.
 fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (String, String) {
   let held = dr.id.untracked()
@@ -854,34 +890,61 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
     }
     None => ()
   }
+  let is_attached = fn(v : view::View) -> Bool {
+    match dr.list_vp.v {
+      Some(vp) => tab_view_attached_to(v, vp)
+      None => v.alive() && v.was_placed()
+    }
+  }
   let folders = signals::untracked(model.folders)
   for f in folders {
+    let mut hit_folder = false
     match dr.folders.get(f.id) {
-      Some(fv) => {
+      Some(fv) if is_attached(fv) => {
         let (on, _) = tab_drag_inside(fv, wy, SP_0)
         if on {
-          // Folders are container-membership drop targets only: dropping a tab onto the
-          // same folder it already belongs to is a no-op with zero highlight or insertion line.
-          if sidebar_tab_folder_id(model, held) == f.id {
-            return ("", "")
-          }
-          return (proto::TAB_DROP_FOLDER + f.id, "")
+          hit_folder = true
         }
       }
-      None => ()
+      _ => ()
+    }
+    if !hit_folder && !f.collapsed {
+      let ftabs = signals::untracked(fn() { sidebar_folder_tabs(model, f.id) })
+      for ft in ftabs {
+        match dr.rows.get(ft.id) {
+          Some(rv) if is_attached(rv) => {
+            let (on, _) = tab_drag_inside(rv, wy, SP_0)
+            if on {
+              hit_folder = true
+              break
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    if hit_folder {
+      // Folders are container-membership drop targets only: dropping a tab onto the
+      // same folder it already belongs to is a no-op with zero highlight or insertion line.
+      if sidebar_tab_folder_id(model, held) == f.id {
+        return ("", "")
+      }
+      return (proto::TAB_DROP_FOLDER + f.id, "")
     }
   }
   let rows = signals::untracked(fn() { sidebar_drop_rows(model) })
   let mut k = 0
   let mut bottom = 0.0
+  let mut bottom_container = ""
   while k < rows.length() {
     let (c, id) = rows[k]
     match dr.rows.get(id) {
-      Some(rv) => {
+      Some(rv) if is_attached(rv) => {
         let (_, y, _, h) = rv.laid_window_now()
         if h > 0.0 && id != held {
           if y + h > bottom {
             bottom = y + h
+            bottom_container = c
           }
           // (the held row is drawn where the pointer is, not where it stands: it is no target; over the gap it left
           // there is no target either, so letting go there leaves it where it was)
@@ -890,12 +953,12 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
           }
         }
       }
-      None => ()
+      _ => ()
     }
     k += 1
   }
   match dr.divider.v {
-    Some(dv) => {
+    Some(dv) if is_attached(dv) => {
       let (on, mid) = tab_drag_inside(dv, wy, SP_2)
       if on {
         if wy < mid {
@@ -915,7 +978,13 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
         return (proto::TAB_DROP_TODAY, "")
       }
     }
-    None => ()
+    _ => {
+      // Divider scrolled out of view in a long virtualized list: releasing below the
+      // bottom-most visible Today row still lands at the end of Today.
+      if bottom > 0.0 && wy >= bottom && bottom_container == proto::TAB_DROP_TODAY {
+        return (proto::TAB_DROP_TODAY, "")
+      }
+    }
   }
   ("", "")
 }
@@ -933,7 +1002,7 @@ fn tab_hover_call_off(owner~ : String = "") -> Unit {
 ///| from the keyboard (Ctrl+Tab, Cmd+1...9, the command bar) never leaves its highlight scrolled away. Nothing while the
 ///| person holds or flings the list; nothing for a row already in sight (a click).
 fn shell_bring_row_into_sight(row : view::View, sc : view::Scroll, vp : view::View) -> Unit {
-  if sc.in_hand() || !row.was_placed() {
+  if sc.in_hand() || !tab_view_attached_to(row, vp) {
     return
   }
   let (_, vy, _, vh) = vp.placed_window_now()
@@ -2409,24 +2478,73 @@ fn build_sidebar_contents(
       hold_ms: sb_bar_base.hold_ms,
       fade_ms: sb_bar_base.fade_ms,
     }
-    let today_place : view::ListPlace[String] = view::ListPlace::new()
+    let list_place : view::ListPlace[String] = view::ListPlace::new()
     let active_tab_keyed : signals::Keyed[String] = signals::keyed()
     let init_act_id = signals::untracked(model.active_tab_id)
     if init_act_id != "" {
       active_tab_keyed.set([init_act_id])
+    }
+    // Single unified virtualized key sequence over Folders, expanded Folder tabs, Pinned tabs,
+    // Divider, New Tab button, and Today tabs so ANY combination of 100+ Pinned/Folder/Today
+    // rows stays strictly viewport-bounded (`O(viewport_h / 40pt)` attached rows, zero `View::each`).
+    let sidebar_list_keys = fn() -> Array[String] {
+      let out : Array[String] = []
+      if !pinned_folded.get() {
+        for f in (model.folders)() {
+          out.push("f:" + f.id)
+          if !f.collapsed {
+            for t in sidebar_folder_tabs(model, f.id) {
+              if t.unloaded || t.id.starts_with("fitem:") {
+                out.push("fi:" + t.id)
+              } else {
+                out.push("ft:" + t.id)
+              }
+            }
+          }
+        }
+        for t in sidebar_pinned_tabs(model) {
+          out.push("t:" + t.id)
+        }
+      }
+      out.push("__div__")
+      out.push("__newtab__")
+      for tid in (model.today_tab_ids)() {
+        out.push("t:" + tid)
+      }
+      out
+    }
+    let sidebar_row_shape = fn(k : String) -> Int {
+      if k.starts_with("t:") {
+        0
+      } else if k.starts_with("ft:") {
+        1
+      } else if k.starts_with("fi:") {
+        2
+      } else if k.starts_with("f:") {
+        3
+      } else if k == "__div__" {
+        4
+      } else {
+        5
+      }
+    }
+    let sidebar_row_reuses = fn(k : String) -> Bool {
+      k != "__div__" && k != "__newtab__"
     }
     scroll_host.reacts(model.active_tab_id, fn(aid : String) -> Unit {
       if aid != "" {
         active_tab_keyed.set([aid])
         if list_built.v && !list_scroll.in_hand() {
           let visible_now = match dr.rows.get(aid) {
-            Some(v) => v.alive() && v.was_placed()
+            Some(v) => tab_view_visible_in_vp(v, scroll_host)
             None => false
           }
           if !visible_now {
-            for tid in signals::untracked(model.today_tab_ids) {
-              if tid == aid {
-                today_place.bring(aid, offset=0.0 - SP_8)
+            let k_top = "t:" + aid
+            let k_fld = "ft:" + aid
+            for key in signals::untracked(sidebar_list_keys) {
+              if key == k_top || key == k_fld {
+                list_place.bring(key, offset=0.0 - SP_8)
                 break
               }
             }
@@ -2444,6 +2562,9 @@ fn build_sidebar_contents(
         dr.clear()
       }
     }
+    scroll_host.reacts(fn() { pinned_folded.get() }, fn(_folded : Bool) -> Unit {
+      list_scroll.put(0.0)
+    }, at_start=false)
     scroll_host.reacts(model.active_space_id, fn(_sid : String) -> Unit {
       cancel_active_drag()
     }, at_start=false)
@@ -2470,156 +2591,17 @@ fn build_sidebar_contents(
     let active_keyed_opt = Some(active_tab_keyed)
     // (one read of the Space's color for every folder icon, so a Space switch tells one cell, not each folder)
     let folder_ink_c = signals::computed(fn(_prev) -> Int64 { shell_space_accent(model) })
-    let build_head = fn(list : view::View) -> Unit {
-      // (Zen's rows touch: each 40pt slot carries its own 2pt above and below its 36pt wash)
-      let _ = list.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
-
-      // The pinned area (folders, then pinned tabs), folded away while the Space's name says so.
-      let _ = list.box(fn(pinned_area : view::View) -> Unit {
-        let _ = pinned_area.gone_empty(view::Live::Is(true))
-        pinned_area.show(fn() { !pinned_folded.get() }, fn(pinned_sec : view::View) -> Unit {
-      // Keyed folders list
-      let _ = pinned_sec.box(fn(folders_col : view::View) -> Unit {
-        folders_col.each(
-          model.folders,
-          fn(f : ShellFolderItem) -> String { f.id },
-          fn(fwrap : view::View, folder_sig : signals::Signal[ShellFolderItem]) -> Unit {
-            dr.folders.set(folder_sig.untracked().id, fwrap)
-            let is_collapsed = fn() -> Bool { folder_sig.get().collapsed }
-            // Opening or closing a folder is a person's act: told as a transition, its children open or close their
-            // way down the column (the framework's structural way) while the rows below follow; they fade with it, in
-            // over FOLDER_OPEN_MS and out over LIST_FADE_OUT_MS (on the box holding them, which stays: a row leaving
-            // down a column binds at rest, View::goes), and Zen's folder icon opens or shuts. As built, synced by the
-            // host untold, and under reduced motion, the rows change at once.
-            let folder_turn = motion::NodeWay::new(if signals::untracked(is_collapsed) { 0.0 } else { 1.0 })
-            let kids_in = motion::NodeWay::new(if signals::untracked(is_collapsed) { 0.0 } else { 1.0 })
-            // (the icon eases for every change after it is built, its children's way or not; under reduced motion
-            // it changes at once with the rows (opening it is movement))
-            fwrap.reacts(is_collapsed, fn(c : Bool) -> Unit {
-              let to = if c { 0.0 } else { 1.0 }
-              if ui::reduced_motion() {
-                folder_turn.put(to)
-              } else {
-                shell_go(folder_turn, fwrap, to, if c { FOLDER_CLOSE_MS } else { FOLDER_OPEN_MS })
-              }
-              if view::transition_now() && !ui::reduced_motion() {
-                shell_go(kids_in, fwrap, to, if c { LIST_FADE_OUT_MS } else { FOLDER_OPEN_MS })
-              } else {
-                kids_in.put(to)
-              }
-            }, at_start=false)
-            sidebar_plain_row(
-              fwrap,
-              model,
-              fn() { folder_sig.get().name },
-              fn() {
-                // (reduced motion: no rows sliding, the change at once)
-                let toggle = fn() { emit(ShellIntent::ToggleFolder(folder_sig.untracked().id)) }
-                if ui::reduced_motion() { toggle() } else { view::transition(within=fwrap, toggle) }
-              },
-              edge=edge,
-              strong=fn() { dr.drop_folder_keyed.has(folder_sig.get().id) },
-              fn(lead : view::View) -> Unit {
-                let _ = shell_folder_icon(lead, fn() { folder_ink_c.get() }, model.dark, fn(n) { folder_turn.shown(n) })
-              },
-              on_menu=Some(fn(fh : view::View) -> Unit {
-                match hooks {
-                  Some(h) => match h.on_folder_context {
-                    Some(cb) => {
-                      let (_, fy, _, _) = fh.placed_window_now()
-                      cb(folder_sig.untracked().id, fy)
-                    }
-                    None => ()
-                  }
-                  None => ()
-                }
-              }),
-              weight=600,
-              icon=28.0,
-              icon_in=SP_2,
-              gap=SP_4,
-            )
-            // Folder children tabs (keyed `View::each`), Zen's 14pt in under the folder's name
-            // (the box that stays, holding the children while they come or go: taking no room while it holds none)
-            let _ = fwrap.box(fn(kids : view::View) -> Unit {
-              let _ = kids.gone_empty(view::Live::Is(true)).alpha(view::Live::By(fn() { kids_in.shown(kids) }))
-              kids.show(fn() { !is_collapsed() }, fn(fc : view::View) -> Unit {
-                // (the indent is the rows' own, so their presses still start at the window edge)
-                fc.each(
-                  fn() -> Array[ShellTabItem] { sidebar_folder_tabs(model, folder_sig.get().id) },
-                  fn(t : ShellTabItem) -> String { t.id },
-                  fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
-                    build_tab_row(row, tsig, model, emit, hooks, dr, indent=SHELL_FOLDER_INDENT, list_scroll=in_sight, active_keyed=active_keyed_opt)
-                  },
-                )
-              })
-            })
-          },
-          at_once=true,
-        )
-      })
-
-      // Pinned tabs (not in a folder) above the divider, under the folders: pinning moves a tab up here.
-      let _ = pinned_sec.box(fn(pinned_col : view::View) -> Unit {
-        pinned_col.each(
-          fn() -> Array[ShellTabItem] { sidebar_pinned_tabs(model) },
-          fn(t : ShellTabItem) -> String { t.id },
-          fn(row : view::View, tsig : signals::Signal[ShellTabItem]) -> Unit {
-            build_tab_row(row, tsig, model, emit, hooks, dr, list_scroll=in_sight, active_keyed=active_keyed_opt)
-          },
-          at_once=true,
-        )
-      })
-        })
-      })
-
-      // The Pinned / Unpinned separator (Zen's `.pinned-tabs-container-separator`): 22pt, a 1pt hairline 15pt in
-      // from the window edge. While the sidebar is hovered and a tab below can be cleared, `Clear` takes its end and
-      // the hairline stops 8pt before it (never under it).
-      let _ = list.box(fn(divider : view::View) -> Unit {
-        dr.divider.v = Some(divider)
-        // (its 22pt said: Clear coming and going lays out only the divider, never the list)
-        let _ = divider
-        .rigid()
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .height(view::Live::Is(Some(22.0)))
-        .lays_out_alone()
-        let clear_c = signals::computed(fn(_prev) -> Bool {
-          hovered() && dr.id.get() == "" && sidebar_today_clearable(model)
-        })
-        let _ = divider.box(fn(line : view::View) -> Unit {
-          let _ = line
-          .fill()
-          .height(view::Live::Is(Some(1.0)))
-          .margin(view::Live::By(fn() { (15.0, SP_0, if clear_c.get() { 56.0 } else { 3.0 }, SP_0) }))
-          .ground(view::Live::By(fn() { if model.dark() { 0xFFFFFF1AL } else { 0x0000001AL } }))
-        })
-        build_today_clear(divider, model, emit, fn() { clear_c.get() })
-        // A drop on the empty Pinned area (the upper half of the divider) pins the tab.
-        tab_drop_line(divider, edge + SP_8, fn() {
-          dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_PINNED && dr.before.get() == "" &&
-          sidebar_last_in(model, proto::TAB_DROP_PINNED, dr.id.get()) == ""
-        })
-      })
-
-      // Zen's New Tab (`#tabs-newtab-button`, at the top of the unpinned tabs): the dimmed ink, the 0.985 press.
-      sidebar_plain_row(
-        list,
-        model,
-        fn() { "New Tab" },
-        fn() { emit(ShellIntent::NewTab) },
-        fn(lead : view::View) -> Unit {
-          let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
-        },
-        secondary=true,
-        edge=edge,
-        sinks=true,
-      )
-    }
-    let keep_today_rows = fn() -> Array[String] {
+    let keep_sidebar_rows = fn() -> Array[String] {
       let hid = dr.id.get()
-      if hid != "" { [hid] } else { [] }
+      if hid == "" {
+        return []
+      }
+      let fid = sidebar_tab_folder_id(model, hid)
+      if fid != "" {
+        ["ft:" + hid]
+      } else {
+        ["t:" + hid]
+      }
     }
     let same_tab_item = fn(a : ShellTabItem, b : ShellTabItem) -> Bool {
       a.id == b.id &&
@@ -2635,47 +2617,206 @@ fn build_sidebar_contents(
       a.loading == b.loading &&
       a.unloaded == b.unloaded
     }
-    let make_today_row = fn(row_host : view::View, key_by : () -> String) -> Unit {
+    let same_folder_item = fn(a : ShellFolderItem, b : ShellFolderItem) -> Bool {
+      a.id == b.id && a.name == b.name && a.collapsed == b.collapsed
+    }
+    let make_sidebar_row = fn(row_host : view::View, key_by : () -> String) -> Unit {
       let _ = row_host.padding(view::Live::Is((SP_0, SP_0, SP_2, SP_0)))
-      let item_memo = signals::computed_by(
-        fn(_prev) -> ShellTabItem {
-          let kid = key_by()
-          match (model.tab_by_id)(kid) {
-            Some(t) => t
-            None => ShellTabItem::{
-              id: kid,
-              title: "",
-              url: "",
-              folder_id: "",
-              space_id: "",
-              pinned: false,
-              favorite: false,
-              active: false,
-              playing_audio: false,
-              muted: false,
-              loading: false,
-              unloaded: false,
+      let shape = sidebar_row_shape(signals::untracked(key_by))
+      if shape == 0 || shape == 1 || shape == 2 {
+        let prefix_len = if shape == 0 { 2 } else { 3 }
+        let indent = if shape == 0 { SP_0 } else { SHELL_FOLDER_INDENT }
+        let is_unloaded_shape = shape == 2
+        let item_memo = signals::computed_by(
+          fn(_prev) -> ShellTabItem {
+            let k = key_by()
+            let raw_id = if k.length() > prefix_len { k.slice(prefix_len, k.length()) } else { "" }
+            match (model.tab_by_id)(raw_id) {
+              Some(t) => t
+              None => ShellTabItem::{
+                id: raw_id,
+                title: "",
+                url: "",
+                folder_id: "",
+                space_id: "",
+                pinned: shape != 0,
+                favorite: false,
+                active: false,
+                playing_audio: false,
+                muted: false,
+                loading: false,
+                unloaded: is_unloaded_shape,
+              }
+            }
+          },
+          same=same_tab_item,
+        )
+        let item_by = fn() -> ShellTabItem { item_memo.get() }
+        build_tab_row_by(row_host, item_by, model, emit, hooks, dr, indent=indent, list_scroll=in_sight, active_keyed=active_keyed_opt)
+      } else if shape == 3 {
+        let folder_memo = signals::computed_by(
+          fn(_prev) -> ShellFolderItem {
+            let k = key_by()
+            let fid = if k.length() > 2 { k.slice(2, k.length()) } else { "" }
+            match (model.folder_by_id)(fid) {
+              Some(f) => f
+              None => ShellFolderItem::{ id: fid, name: "", collapsed: false }
+            }
+          },
+          same=same_folder_item,
+        )
+        let folder_id_c = signals::computed(fn(_prev) -> String { folder_memo.get().id })
+        let is_collapsed = fn() -> Bool { folder_memo.get().collapsed }
+        let bound_fid : signals::Ref[String] = ui::ref_new("")
+        let folder_turn = motion::NodeWay::new(if signals::untracked(is_collapsed) { 0.0 } else { 1.0 })
+        let sync_folder_id = fn(next_fid : String) -> Unit {
+          let prev = bound_fid.v
+          if prev != next_fid {
+            if prev != "" {
+              match dr.folders.get(prev) {
+                Some(v) if v.id() == row_host.id() => dr.folders.remove(prev)
+                _ => ()
+              }
+            }
+            bound_fid.v = next_fid
+            if next_fid != "" {
+              dr.folders.set(next_fid, row_host)
+            }
+            folder_turn.put(if signals::untracked(is_collapsed) { 0.0 } else { 1.0 })
+          }
+        }
+        sync_folder_id(signals::untracked(fn() { folder_memo.get().id }))
+        row_host.reacts(fn() { folder_id_c.get() }, sync_folder_id, at_start=false)
+        let _ = row_host.owns(fn() {
+          let cur = bound_fid.v
+          if cur != "" {
+            match dr.folders.get(cur) {
+              Some(v) if v.id() == row_host.id() => dr.folders.remove(cur)
+              _ => ()
             }
           }
-        },
-        same=same_tab_item,
-      )
-      let item_by = fn() -> ShellTabItem { item_memo.get() }
-      build_tab_row_by(row_host, item_by, model, emit, hooks, dr, list_scroll=in_sight, active_keyed=active_keyed_opt)
+        })
+        row_host.reacts(
+          fn() -> (String, Bool) { (folder_id_c.get(), is_collapsed()) },
+          fn(pair : (String, Bool)) -> Unit {
+            let (fid, c) = pair
+            if fid != bound_fid.v {
+              return
+            }
+            let to = if c { 0.0 } else { 1.0 }
+            if ui::reduced_motion() {
+              folder_turn.put(to)
+            } else {
+              shell_go(folder_turn, row_host, to, if c { FOLDER_CLOSE_MS } else { FOLDER_OPEN_MS })
+            }
+          },
+          at_start=false,
+        )
+        sidebar_plain_row(
+          row_host,
+          model,
+          fn() { folder_memo.get().name },
+          fn() {
+            let fid = signals::untracked(fn() { folder_memo.get().id })
+            if fid != "" {
+              let toggle = fn() { emit(ShellIntent::ToggleFolder(fid)) }
+              if ui::reduced_motion() { toggle() } else { view::transition(within=scroll_host, toggle) }
+            }
+          },
+          edge=edge,
+          strong=fn() {
+            let fid = folder_id_c.get()
+            fid != "" && dr.drop_folder_keyed.has(fid)
+          },
+          fn(lead : view::View) -> Unit {
+            let _ = shell_folder_icon(lead, fn() { folder_ink_c.get() }, model.dark, fn(n) { folder_turn.shown(n) })
+          },
+          on_menu=Some(fn(fh : view::View) -> Unit {
+            match hooks {
+              Some(h) => match h.on_folder_context {
+                Some(cb) => {
+                  let fid = signals::untracked(fn() { folder_memo.get().id })
+                  if fid != "" {
+                    let (_, fy, _, _) = fh.placed_window_now()
+                    cb(fid, fy)
+                  }
+                }
+                None => ()
+              }
+              None => ()
+            }
+          }),
+          weight=600,
+          icon=28.0,
+          icon_in=SP_2,
+          gap=SP_4,
+        )
+      } else if shape == 4 {
+        // The Pinned / Unpinned separator (Zen's `.pinned-tabs-container-separator`): 22pt, a 1pt hairline 15pt in
+        // from the window edge. While the sidebar is hovered and a tab below can be cleared, `Clear` takes its end and
+        // the hairline stops 8pt before it (never under it).
+        let _ = row_host.box(fn(divider : view::View) -> Unit {
+          dr.divider.v = Some(divider)
+          let _ = divider.owns(fn() {
+            match dr.divider.v {
+              Some(v) if v.id() == divider.id() => dr.divider.v = None
+              _ => ()
+            }
+          })
+          // (its 22pt said: Clear coming and going lays out only the divider, never the list)
+          let _ = divider
+          .rigid()
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .height(view::Live::Is(Some(22.0)))
+          .lays_out_alone()
+          let clear_c = signals::computed(fn(_prev) -> Bool {
+            hovered() && dr.id.get() == "" && sidebar_today_clearable(model)
+          })
+          let _ = divider.box(fn(line : view::View) -> Unit {
+            let _ = line
+            .fill()
+            .height(view::Live::Is(Some(1.0)))
+            .margin(view::Live::By(fn() { (15.0, SP_0, if clear_c.get() { 56.0 } else { 3.0 }, SP_0) }))
+            .ground(view::Live::By(fn() { if model.dark() { 0xFFFFFF1AL } else { 0x0000001AL } }))
+          })
+          build_today_clear(divider, model, emit, fn() { clear_c.get() })
+          // A drop on the empty Pinned area (the upper half of the divider) pins the tab.
+          tab_drop_line(divider, edge + SP_8, fn() {
+            dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_PINNED && dr.before.get() == "" &&
+            sidebar_last_in(model, proto::TAB_DROP_PINNED, dr.id.get()) == ""
+          })
+        })
+      } else {
+        // Zen's New Tab (`#tabs-newtab-button`, at the top of the unpinned tabs): the dimmed ink, the 0.985 press.
+        sidebar_plain_row(
+          row_host,
+          model,
+          fn() { "New Tab" },
+          fn() { emit(ShellIntent::NewTab) },
+          fn(lead : view::View) -> Unit {
+            let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+          },
+          secondary=true,
+          edge=edge,
+          sinks=true,
+        )
+      }
     }
     let _ = scroll_host.box(fn(vp : view::View) -> Unit {
       let _ = vp
       .scrolls_reused(
         list_scroll,
-        model.today_tab_ids,
-        make_today_row,
+        sidebar_list_keys,
+        make_sidebar_row,
+        shape=sidebar_row_shape,
+        reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,
         gap=SP_0,
         slop=ui::touch_slop(),
         bar=sb_bar,
-        head=build_head,
-        place=today_place,
-        keep_alive=keep_today_rows,
+        place=list_place,
+        keep_alive=keep_sidebar_rows,
         end_room=fn() { SP_6 },
       )
       .fill()

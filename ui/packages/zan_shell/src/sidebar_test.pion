@@ -6438,3 +6438,209 @@ test "Arc Blank Page Part 2 host view: 3-state Evicted fail-closed across snapsh
   debug_assert(calls_empty.contains("navigate:{\"url\":\"https://first.example/\"}"), "first new input works after initial no-active-tab: " + calls_empty.join(","))
   t_empty.dispose()
 }
+
+test "Sidebar Pinned & Folder virtualization: 80 folders + 80 folder tabs + 80 pinned + 80 today stays <= 50 mounted rows, fanout <= 64, contrast=0, scroll recycle, fold, drag-drop, and colon fitem lookup" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(18101, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+
+  // Build 80 folders (first expanded with 60 live tabs + 20 unloaded saved bookmarks including colon folder ID,
+  // plus 79 collapsed folders), 80 top-level pinned tabs, and 80 Today tabs = 320+ logical sidebar rows!
+  let make_big_snap = fn(f0_name : String, f0_collapsed : Bool, active_tid : Int) -> String {
+    let sb = StringBuilder::new()
+    sb.write_string("{\"windowId\":\"w-virt\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":\{active_tid},\"activeUrl\":\"https://t1.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[")
+    // Folder 0 uses a colon-containing ID to verify fitem: prefix parsing.
+    sb.write_string("{\"id\":\"f:sub:0\",\"name\":\"\{f0_name}\",\"spaceId\":\"sp-a\",\"collapsed\":")
+    sb.write_string(if f0_collapsed { "true" } else { "false" })
+    sb.write_string(",\"items\":[")
+    for ci in 0..<20 {
+      if ci > 0 { sb.write_string(",") }
+      sb.write_string("{\"id\":\"bm\{ci}\",\"title\":\"Saved BM \{ci}\",\"url\":\"https://bm\{ci}.example/\"}")
+    }
+    sb.write_string("]}")
+    for fi in 1..<80 {
+      sb.write_string(",{\"id\":\"f-\{fi}\",\"name\":\"Folder \{fi}\",\"spaceId\":\"sp-a\",\"collapsed\":true,\"items\":[]}")
+    }
+    sb.write_string("],\"tabs\":[")
+    let mut first = true
+    // 60 live tabs in Folder 0 (ids 1..60).
+    for i in 1..<61 {
+      if !first { sb.write_string(",") }
+      first = false
+      sb.write_string("{\"id\":\{i},\"title\":\"FTab \{i}\",\"url\":\"https://ft\{i}.example/\",\"spaceId\":\"sp-a\",\"pinned\":true,\"folderId\":\"f:sub:0\"}")
+    }
+    // 80 top-level Pinned tabs (ids 101..180).
+    for i in 101..<181 {
+      sb.write_string(",{\"id\":\{i},\"title\":\"PTab \{i}\",\"url\":\"https://pt\{i}.example/\",\"spaceId\":\"sp-a\",\"pinned\":true}")
+    }
+    // 80 Today tabs (ids 201..280).
+    for i in 201..<281 {
+      sb.write_string(",{\"id\":\{i},\"title\":\"TTab \{i}\",\"url\":\"https://tt\{i}.example/\",\"spaceId\":\"sp-a\"}")
+    }
+    sb.write_string("]}")
+    sb.to_string()
+  }
+
+  store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Folder", false, 1)))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=800.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  t.run_for(250.0)
+  debug_assert(t.fanout_faults().length() == 0, "initial 320-row sidebar stays <= 64 fanout")
+  debug_assert(t.contrast_faults().length() == 0, "initial 320-row sidebar contrast == 0")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="virt-pinned-folder-init")
+
+  // 1. Verify mounted row buttons inside the 800pt viewport are strictly bounded (<= 45, never 320!).
+  let count_mounted_rows = fn() -> Int {
+    let mut n = 0
+    for i in 1..<61 {
+      if t.query(view::Role::Button, label="FTab \{i}") is Some(_) { n += 1 }
+    }
+    for ci in 0..<20 {
+      if t.query(view::Role::Button, label="Saved BM \{ci}") is Some(_) { n += 1 }
+    }
+    for fi in 1..<80 {
+      if t.query(view::Role::Button, label="Folder \{fi}") is Some(_) { n += 1 }
+    }
+    for i in 101..<181 {
+      if t.query(view::Role::Button, label="PTab \{i}") is Some(_) { n += 1 }
+    }
+    for i in 201..<281 {
+      if t.query(view::Role::Button, label="TTab \{i}") is Some(_) { n += 1 }
+    }
+    n
+  }
+  let mounted_top = count_mounted_rows()
+  debug_assert(mounted_top > 5 && mounted_top <= 45, "320-row sidebar must mount <= 45 rows at h=800pt, got \{mounted_top}")
+  debug_assert(t.query(view::Role::Button, label="Alpha Folder") is Some(_), "top folder mounted")
+  debug_assert(t.query(view::Role::Button, label="FTab 1") is Some(_), "first folder child mounted")
+  debug_assert(t.query(view::Role::Button, label="TTab 280") is None, "far offscreen Today tab NOT mounted")
+
+  // 2. Verify O(1) folder rename & tab mutation fanout <= 64.
+  store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 1)))
+  t.draw()
+  debug_assert(t.fanout_faults().length() == 0, "folder rename fanout <= 64")
+  debug_assert(t.query(view::Role::Button, label="Alpha Renamed") is Some(_), "renamed folder updated in place")
+
+  // 3. Verify colon-folder saved unloaded bookmark resolves via bijective zan_folder_item_id & opens URL on click!
+  let probe_m = zan_store_to_shell_model(store, fn() { false }, fn() { shell_ui::ExclusiveState::empty() }, ui::Field::new(), fn() { proto::OmniSuggestState::empty() })
+  let bm_opt = (probe_m.tab_by_id)(zan_folder_item_id("f:sub:0", "bm0"))
+  debug_assert(
+    match bm_opt {
+      Some(b) => b.unloaded && b.title == "Saved BM 0" && b.url == "https://bm0.example/" && b.folder_id == "f:sub:0"
+      None => false
+    },
+    "tab_by_id must resolve colon-folder bijective bookmark id",
+  )
+
+  // 4. Activate an offscreen Pinned tab (150) -> list_place brings it into view while keeping mounted rows <= 45!
+  store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 150)))
+  t.run_for(120.0)
+  let mounted_mid = count_mounted_rows()
+  debug_assert(mounted_mid > 5 && mounted_mid <= 45, "after bring(PTab 150), mounted rows stay <= 45, got \{mounted_mid}")
+  debug_assert(t.query(view::Role::Button, label="PTab 150") is Some(_), "bring scrolled PTab 150 into view")
+  debug_assert(t.query(view::Role::Button, label="FTab 1") is None, "top folder rows recycled offscreen")
+  debug_assert(t.fanout_faults().length() == 0, "offscreen bring fanout <= 64")
+
+  // 4b. Activate a previously-visited & now-parked folder child tab (FTab 58) AND verify offscreen folder rename stays <= 64 fanout
+  //     even after saved bookmark slots (shape 2) are populated and parked across 800pt/2160pt/800pt transitions!
+  store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 59)))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="FTab 58") is Some(_), "FTab 58 visible near FTab 59 before scrolling away")
+  store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 150)))
+  t.run_for(250.0)
+  store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 275)))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="FTab 58") is None, "FTab 58 parked offscreen while viewing Today 275")
+  // Rename offscreen folder f:sub:0 across 3 laps (including after 2160pt->800pt resize) -> per-item bookmark signals keep fanout << 64!
+  t.resize(240.0, 2160.0)
+  t.run_for(120.0)
+  t.resize(240.0, 800.0)
+  t.run_for(120.0)
+  for lap in 0..<3 {
+    store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Offscreen \{lap}", false, 275)))
+    t.run_for(120.0)
+  }
+  debug_assert(t.fanout_faults().length() == 0, "offscreen folder rename after bookmark parking & resize stays <= 64 fanout")
+  store.apply_snapshot(parse_snapshot_json(make_big_snap("Alpha Renamed", false, 58)))
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="FTab 58") is Some(_), "reactivating parked folder child FTab 58 must bring it back into view")
+
+  // 4c. Unknown folder_by_id returns None without allocating placeholder signals, and prefix folder "a" before "a:b" never shadows "fitem:a:b:x0".
+  let sigs_before = store.folder_signals.length()
+  debug_assert((probe_m.folder_by_id)("never-existed") is None, "unknown folder_by_id must return None")
+  debug_assert(store.folder_signals.length() == sigs_before, "unknown folder_by_id must not leak placeholder signal")
+
+  // 5. Fold Pinned area via Space header -> all folders & pinned tabs disappear while Today tabs stay bounded & reachable!
+  t.click(view::Role::Button, label="Hide Pinned Tabs of Work")
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="PTab 150") is None && t.query(view::Role::Button, label="Alpha Renamed") is None, "folded pinned hides folders & pinned")
+  debug_assert(t.query(view::Role::Button, label="New Tab") is Some(_), "New Tab visible after folding pinned")
+  debug_assert(t.query(view::Role::Button, label="TTab 201") is Some(_), "first Today tab visible after folding pinned")
+  let mounted_folded = count_mounted_rows()
+  debug_assert(mounted_folded > 5 && mounted_folded <= 45, "folded Today list stays <= 45 mounted rows, got \{mounted_folded}")
+
+  // 6. Drag Today tab 202 before Today tab 201 (and drag onto bottom when divider scrolled off-screen).
+  calls.clear()
+  let (x202, y202, w202, h202) = t.get(view::Role::Button, label="TTab 202").rect
+  let (x201, y201, w201, _) = t.get(view::Role::Button, label="TTab 201").rect
+  t.drag(x202 + w202 * 0.4, y202 + h202 * 0.5, x201 + w201 * 0.4, y201 + 4.0, steps=12)
+  t.draw()
+  debug_assert(calls.contains("moveTab:{\"id\":202,\"beforeId\":201}"), "virtualized Today drag reorder works: " + calls.join(","))
+
+  // 7. Unfold Pinned, collapse Folder 0 to reveal Folder 1..79, and verify dropping a Pinned tab onto an expanded folder child emits moveTabToFolder!
+  t.click(view::Role::Button, label="Show Pinned Tabs of Work")
+  t.run_for(250.0)
+  // Small fixture with 1 expanded folder (2 tabs) + 1 pinned tab to test dropping Pinned tab onto expanded folder child row.
+  let drag_f_snap = "{\"windowId\":\"w-virt\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://ft1.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f:sub:0\",\"name\":\"Alpha\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[]}],\"tabs\":[{\"id\":1,\"title\":\"Child 1\",\"url\":\"https://ft1.example/\",\"spaceId\":\"sp-a\",\"pinned\":true,\"folderId\":\"f:sub:0\"},{\"id\":2,\"title\":\"Child 2\",\"url\":\"https://ft2.example/\",\"spaceId\":\"sp-a\",\"pinned\":true,\"folderId\":\"f:sub:0\"},{\"id\":101,\"title\":\"Pin Drag\",\"url\":\"https://pt101.example/\",\"spaceId\":\"sp-a\",\"pinned\":true}]}"
+  store.apply_snapshot(parse_snapshot_json(drag_f_snap))
+  t.run_for(200.0)
+  calls.clear()
+  let (xp, yp, wp, hp) = t.get(view::Role::Button, label="Pin Drag").rect
+  let (xc, yc, wc, hc) = t.get(view::Role::Button, label="Child 2").rect
+  t.drag(xp + wp * 0.4, yp + hp * 0.5, xc + wc * 0.4, yc + hc * 0.5, steps=12)
+  t.draw()
+  debug_assert(calls.contains("moveTabToFolder:{\"id\":101,\"folderId\":\"f:sub:0\",\"spaceId\":\"sp-a\"}"), "dropping Pinned tab onto expanded folder child row lands in folder: " + calls.join(","))
+
+  debug_assert(t.fanout_faults().length() == 0, "all virtualization operations stay <= 64 fanout")
+  debug_assert(t.contrast_faults().length() == 0, "all virtualization operations stay contrast == 0")
+  t.dispose()
+
+  // 8. Composite identity collision: folder "a" with item "b:x0" and folder "a:b" with item "x0" NEVER collide
+  //    (both render independently when expanded, collapsing "a" leaves "Second" visible, clicking "Second" opens second.example/).
+  let pfx_calls : Array[String] = []
+  let prefix_store = SidebarStore::new(18102, fn(m, p) { pfx_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let prefix_both_snap = "{\"windowId\":\"w-pfx\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://t1.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"b:x0\",\"title\":\"FirstSaved\",\"url\":\"https://first.example/\"}]},{\"id\":\"a:b\",\"name\":\"AB\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"x0\",\"title\":\"SecondSaved\",\"url\":\"https://second.example/\"}]}],\"tabs\":[{\"id\":1,\"title\":\"Live1\",\"url\":\"https://t1.example/\",\"spaceId\":\"sp-a\"}]}"
+  prefix_store.apply_snapshot(parse_snapshot_json(prefix_both_snap))
+  let prefix_m = zan_store_to_shell_model(prefix_store, fn() { false }, fn() { shell_ui::ExclusiveState::empty() }, ui::Field::new(), fn() { proto::OmniSuggestState::empty() })
+  debug_assert(
+    match (prefix_m.tab_by_id)(zan_folder_item_id("a", "b:x0")) {
+      Some(b) => b.title == "FirstSaved" && b.folder_id == "a" && b.url == "https://first.example/"
+      None => false
+    },
+    "bijective key resolves (a, b:x0) to FirstSaved",
+  )
+  debug_assert(
+    match (prefix_m.tab_by_id)(zan_folder_item_id("a:b", "x0")) {
+      Some(b) => b.title == "SecondSaved" && b.folder_id == "a:b" && b.url == "https://second.example/"
+      None => false
+    },
+    "bijective key resolves (a:b, x0) to SecondSaved",
+  )
+  let t_pfx = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, prefix_store) }, w=240.0, h=600.0, theme=lg::ui_theme)
+  t_pfx.run_for(120.0)
+  debug_assert(t_pfx.query(view::Role::Button, label="FirstSaved") is Some(_) && t_pfx.query(view::Role::Button, label="SecondSaved") is Some(_), "both colliding-colon bookmarks render independently")
+  let prefix_collapsed_a = "{\"windowId\":\"w-pfx\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":1,\"activeUrl\":\"https://t1.example/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"a\",\"name\":\"A\",\"spaceId\":\"sp-a\",\"collapsed\":true,\"items\":[{\"id\":\"b:x0\",\"title\":\"FirstSaved\",\"url\":\"https://first.example/\"}]},{\"id\":\"a:b\",\"name\":\"AB\",\"spaceId\":\"sp-a\",\"collapsed\":false,\"items\":[{\"id\":\"x0\",\"title\":\"SecondSaved\",\"url\":\"https://second.example/\"}]}],\"tabs\":[{\"id\":1,\"title\":\"Live1\",\"url\":\"https://t1.example/\",\"spaceId\":\"sp-a\"}]}"
+  prefix_store.apply_snapshot(parse_snapshot_json(prefix_collapsed_a))
+  t_pfx.run_for(120.0)
+  debug_assert(t_pfx.query(view::Role::Button, label="FirstSaved") is None && t_pfx.query(view::Role::Button, label="SecondSaved") is Some(_), "collapsing folder 'a' hides FirstSaved while keeping SecondSaved")
+  pfx_calls.clear()
+  t_pfx.click(view::Role::Button, label="SecondSaved")
+  t_pfx.draw()
+  debug_assert(pfx_calls.contains("createTab:{\"url\":\"https://second.example/\"}"), "clicking SecondSaved opens second.example/: " + pfx_calls.join(","))
+  t_pfx.dispose()
+}

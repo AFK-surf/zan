@@ -42,6 +42,7 @@ fn ntp_test_model(
     omnibox_suggest: fn() { suggest.get() },
     favorites: fn() { empty_favs },
     folders: fn() { empty_folders },
+    folder_by_id: fn(_fid : String) { None },
     tabs: fn() { empty_tabs },
     active_tab_id: fn() { "" },
     pinned_tabs: fn() { empty_tabs },

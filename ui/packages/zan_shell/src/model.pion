@@ -30,6 +30,43 @@ pub struct ProfileItem {
   pub active : Bool
 }
 
+/// Bijective composite key for a saved folder bookmark `(fid, cid)`:
+/// `"fitem:<fid_byte_len>:<fid>:<cid>"`.
+/// Because `<fid_byte_len>` encodes the exact byte length of `fid`, `(a, b:x0)`
+/// (`"fitem:1:a:b:x0"`) and `(a:b, x0)` (`"fitem:3:a:b:x0"`) never collide.
+pub fn zan_folder_item_id(fid : String, cid : String) -> String {
+  "fitem:\{fid.length()}:\{fid}:\{cid}"
+}
+
+pub fn zan_parse_folder_item_id(raw_id : String) -> Option[(String, String)] {
+  if !raw_id.starts_with("fitem:") {
+    return None
+  }
+  let n = raw_id.length()
+  let mut i = 6
+  let mut fid_len = 0
+  let mut digits = 0
+  while i < n {
+    let c = raw_id.code_unit_at(i).to_int()
+    if c >= 48 && c <= 57 {
+      fid_len = fid_len * 10 + (c - 48)
+      digits += 1
+      i += 1
+    } else {
+      break
+    }
+  }
+  if digits == 0 || i >= n || raw_id.code_unit_at(i).to_int() != 58 {
+    return None
+  }
+  let fid_start = i + 1
+  let sep_pos = fid_start + fid_len
+  if sep_pos >= n || raw_id.code_unit_at(sep_pos).to_int() != 58 {
+    return None
+  }
+  Some((raw_id.slice(fid_start, sep_pos), raw_id.slice(sep_pos + 1, n)))
+}
+
 #derive(Eq)
 pub struct FolderChildItem {
   pub id : String
@@ -1452,6 +1489,7 @@ pub struct SidebarStore {
   pub space_signals : Map[String, signals::Signal[SpaceItem]]
   pub favorite_signals : Map[String, signals::Signal[FavoriteItem]]
   pub folder_signals : Map[String, signals::Signal[FolderItem]]
+  pub folder_item_signals : Map[String, signals::Signal[FolderChildItem]]
   pub folder_tab_signals : Map[String, signals::Signal[Array[Int]]]
   pub archived_signals : Map[String, signals::Signal[ArchivedTabItem]]
   pub drafts_by_target : Map[String, String]
@@ -1560,6 +1598,7 @@ pub fn SidebarStore::new(
     space_signals: Map::new(),
     favorite_signals: Map::new(),
     folder_signals: Map::new(),
+    folder_item_signals: Map::new(),
     folder_tab_signals: Map::new(),
     archived_signals: Map::new(),
     drafts_by_target: Map::new(),
@@ -2091,6 +2130,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     if !folders_same {
       let next_folders : Array[String] = []
       let seen_folders : Map[String, Bool] = Map::new()
+      let seen_fitems : Map[String, Bool] = Map::new()
       for fl in snap.folders {
         if eff_space_id != "" && fl.space_id != "" && valid_spaces.contains(fl.space_id) && fl.space_id != eff_space_id {
           continue
@@ -2103,6 +2143,16 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
             self.folder_signals[fl.id] = signals::signal(fl)
           }
         }
+        for ci in fl.items {
+          let fitem_key = zan_folder_item_id(fl.id, ci.id)
+          seen_fitems[fitem_key] = true
+          match self.folder_item_signals.get(fitem_key) {
+            Some(sig) => sig.set(ci)
+            None => {
+              self.folder_item_signals[fitem_key] = signals::signal(ci)
+            }
+          }
+        }
       }
       let stale_folders : Array[String] = []
       for fid in self.folder_signals.keys() {
@@ -2113,6 +2163,15 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       for fid in stale_folders {
         self.folder_signals.remove(fid)
         self.folder_tab_signals.remove(fid)
+      }
+      let stale_fitems : Array[String] = []
+      for fkey in self.folder_item_signals.keys() {
+        if !seen_fitems.contains(fkey) {
+          stale_fitems.push(fkey)
+        }
+      }
+      for fkey in stale_fitems {
+        self.folder_item_signals.remove(fkey)
       }
       set_str_array_if_changed(self.folder_ids, next_folders)
     }
@@ -2408,22 +2467,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     } else if ctx_kind == "favorite" {
       has_str_id(cur_favs, ctx_id)
     } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {
-      let rest = ctx_id.slice(6, ctx_id.length())
-      let mut found = false
-      for fid in cur_folders {
-        let prefix = fid + ":"
-        if rest.starts_with(prefix) {
-          let item_id = rest.slice(prefix.length(), rest.length())
-          for ci in self.folder_signal(fid).untracked().items {
-            if ci.id == item_id {
-              found = true
-              break
-            }
-          }
-          break
-        }
-      }
-      found
+      self.folder_item_signals.contains(ctx_id)
     } else {
       false
     }
