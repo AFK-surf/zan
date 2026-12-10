@@ -5439,3 +5439,159 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
   debug_assert(tov_all.get(view::Role::TextField, label="Filter Settings").value == "Space", "normal Settings keeps initial focus on Filter Settings")
   tov_all.dispose()
 }
+
+test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len match hash, live-tab URL check, and cross-Profile Undo/Redo isolation" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(15001, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=958.0, h=590.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.run_for(250.0)
+
+  // 1. Full-window horizontal centering (958pt window -> center 479pt, independent of 230pt sidebar).
+  let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Address Bar").rect
+  let f_center = fx + fw / 2.0
+  debug_assert((f_center - 479.0).abs() < 30.0, "CMD+T card must center on full 958pt window (got center=\{f_center})")
+
+  // 2. Type "git", feed 2 history matches, arrow down onto Row 1, passive mouse hover over Row 2 does NOT steal keyboard selection.
+  t.type_text("git")
+  t.draw()
+  let seq1 = store.omnibox_req_seq.v
+  store.omnibox_result_seq.set(seq1)
+  store.omnibox_result_query.set("git")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "example/demo-repo", url: "https://github.com/example/demo-repo", subtitle: "github.com/example/demo-repo", fill_into_edit: "https://github.com/example/demo-repo", relevance: 1200 },
+    OmniMatchItem::{ category: "history", title: "ready", url: "https://lin.example.io/notes/", subtitle: "lin.example.io/notes/", fill_into_edit: "https://lin.example.io/notes/", relevance: 1100 },
+  ])
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1, "ArrowDown x2 selects Row 1 (got sel=\{store.overlay_selected_index.get()} text='\{store.overlay_query_field.text()}' focused=\{store.overlay_query_field.focused()})")
+  let (rx, ry, rw, rh) = t.get(view::Role::Button, label="ready").rect
+  t.move_to(rx + rw / 2.0, ry + rh / 2.0)
+  t.run_for(120.0)
+  debug_assert(store.overlay_selected_index.get() == 1, "passive mouse hover over 'ready' must NOT steal keyboard selection")
+
+  // 3. Same-length omnibox match replacement triggers update via zero-alloc content hash.
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "GitLab Issues", url: "https://gitlab.com/issues", subtitle: "gitlab.com/issues", fill_into_edit: "https://gitlab.com/issues", relevance: 1250 },
+    OmniMatchItem::{ category: "history", title: "ready", url: "https://lin.example.io/notes/", subtitle: "lin.example.io/notes/", fill_into_edit: "https://lin.example.io/notes/", relevance: 1100 },
+  ])
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="GitLab Issues") is Some(_), "same-length content swap must refresh rendered rows via hash")
+
+  // 4. Same-session Undo still works cleanly!
+  t.run_for(1000.0)
+  t.type_text("hub")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "github", "typed 'github'")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "git", "same-session Cmd+Z Undo works (got '\{store.overlay_query_field.text()}')")
+
+  // 5. Cross-Profile Undo/Redo isolation when Profile B opens with the EXACT SAME URL as Profile A's field!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("project notes")
+  t.run_for(1000.0)
+  store.overlay_query_field.set_selection(0, utf16_code_unit_len("project notes"))
+  t.type_text("https://github.com/")
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com/", "precondition: Profile A field equals target URL with Undo history")
+  calls.clear()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"B\",\"activeSpaceId\":\"spB\",\"activeTabId\":7,\"activeUrl\":\"https://github.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spB\",\"name\":\"Space B\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":7,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spB\"}],\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://github.com/\"}}",
+  ))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com/", "Profile B Cmd+Z MUST NOT restore Profile A 'project notes' even with identical URL (got '\{store.overlay_query_field.text()}')")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "https://github.com/", "Profile B Cmd+Shift+Z Redo MUST NOT leak Profile A history")
+  let mut leaked_a = false
+  for c in calls {
+    if c.contains("project notes") {
+      leaked_a = true
+    }
+  }
+  debug_assert(!leaked_a, "Profile B must NEVER query Profile A text on Undo/Redo: " + calls.join(","))
+
+  // 6. Cross-Profile Undo isolation when Profile A cleared field to "" and Profile B opens empty ""!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  t.type_text("secret-a")
+  t.run_for(1000.0)
+  store.overlay_query_field.set_selection(0, utf16_code_unit_len("secret-a"))
+  t.key(ui::key_code_backspace)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "", "precondition: Profile A cleared field to empty with Undo history")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"B\",\"activeSpaceId\":\"spB\",\"activeTabId\":7,\"activeUrl\":\"https://example.org/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spB\",\"name\":\"Space B\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":7,\"title\":\"B\",\"url\":\"https://example.org/\",\"spaceId\":\"spB\"}],\"overlay\":{\"open\":true,\"seq\":5,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  calls.clear()
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == "", "Profile B empty Cmd+T Cmd+Z MUST NOT restore Profile A 'secret-a' (got '\{store.overlay_query_field.text()}')")
+
+  // 7. R1 P2: Empty Cmd+T -> ArrowDown selects Row 0 -> overlayOnly reopen with new seq & identical empty query MUST clear cached visual highlight!
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"},{\"id\":2,\"title\":\"GitHub\",\"url\":\"https://github.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":6,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  let row0_fill = fn() -> Int64 {
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Pokeasel").rect
+    let mut found : Int64 = 0L
+    for r in t.drawn_rects() {
+      let (rx, ry, rw, rh, col) = r
+      if (rx - bx).abs() < 2.0 && (ry - by).abs() < 2.0 && (rw - bw).abs() < 2.0 && (rh - bh).abs() < 2.0 && col != 0L {
+        found = col
+      }
+    }
+    found
+  }
+  let bg_neutral = row0_fill()
+  t.key(ui::key_code_down)
+  t.draw()
+  let bg_selected = row0_fill()
+  debug_assert(store.overlay_selected_index.get() == 0, "precondition: empty Cmd+T ArrowDown selects Row 0")
+  debug_assert(bg_selected != 0L && bg_selected != bg_neutral, "ArrowDown must paint Row 0 highlight fill (neutral=\{bg_neutral}, selected=\{bg_selected})")
+  store.apply_overlay_only(OverlayState::{ open: true, seq: 7, intent: "newTab", ov_scope: "all", initial_query: "" })
+  t.draw()
+  let bg_reopened = row0_fill()
+  debug_assert(store.overlay_selected_index.get() == -1, "overlayOnly reopen with identical empty query & new seq MUST clear model selection")
+  debug_assert(bg_reopened == bg_neutral, "overlayOnly reopen with identical empty query & new seq MUST clear painted Row 0 highlight (expected \{bg_neutral}, got \{bg_reopened})")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls.contains("createTab:{}"), "Enter after overlayOnly reopen opens blank tab: " + calls.join(","))
+
+  // 8. R1 P1: Settings open with unchanged overlay.seq, Profile A -> B MUST clear settings_filter draft & Undo history (while same-Profile typing keeps working).
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://pokeasel.com/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Pokeasel\",\"url\":\"https://pokeasel.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":8,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.run_for(250.0)
+  t.type_text("theme")
+  t.draw()
+  debug_assert(t.get(view::Role::TextField, label="Filter Settings").value == "theme", "same-Profile Settings filter typing works")
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-150\",\"activeProfileId\":\"B\",\"activeSpaceId\":\"spB\",\"activeTabId\":7,\"activeUrl\":\"https://example.org/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spB\",\"name\":\"Space B\",\"profileId\":\"B\"}],\"tabs\":[{\"id\":7,\"title\":\"B\",\"url\":\"https://example.org/\",\"spaceId\":\"spB\"}],\"overlay\":{\"open\":true,\"seq\":8,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.draw()
+  debug_assert(t.get(view::Role::TextField, label="Filter Settings").value == "", "Profile A -> B with unchanged seq MUST clear Settings filter")
+  t.click(view::Role::TextField, label="Filter Settings")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.draw()
+  debug_assert(t.get(view::Role::TextField, label="Filter Settings").value == "", "Profile B Settings filter Cmd+Z MUST NOT restore Profile A 'theme'")
+  t.dispose()
+}

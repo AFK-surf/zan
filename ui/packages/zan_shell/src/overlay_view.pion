@@ -477,53 +477,154 @@ fn ov_step_omnibox(store : SidebarStore, delta : Int) -> Unit {
   store.overlay_selected_index.set(next)
 }
 
-fn ov_commit_omnibox_item(store : SidebarStore, idx : Int) -> Unit {
-  let st = ov_build_omnibox_suggest(store)
-  if idx >= 0 && idx < st.items.length() {
-    let it = st.items[idx]
-    match zan_parse_int_opt(it.tab_id) {
-      Some(tid) => {
+fn ov_hash_str_mix(h0 : Int64, s : String) -> Int64 {
+  let mut h = h0
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    h = (h ^ (s.code_unit_at(i).to_int() & 0xFF).to_int64()) * 1099511628211L
+    i += 1
+  }
+  (h ^ 0xFFL) * 1099511628211L
+}
+
+/// Zero-allocation FNV-1a content fingerprint over all Chromium omnibox matches.
+fn ov_omnibox_matches_hash(ms : Array[OmniMatchItem]) -> Int64 {
+  let mut h : Int64 = -3750763034362895579L
+  for m in ms {
+    h = ov_hash_str_mix(h, m.category)
+    h = ov_hash_str_mix(h, m.url)
+    h = ov_hash_str_mix(h, m.fill_into_edit)
+    h = ov_hash_str_mix(h, m.title)
+  }
+  h
+}
+
+fn ov_live_tab_matches(snap : SidebarSnapshot, tid : Int, url : String) -> Bool {
+  for t in snap.tabs {
+    if t.id == tid {
+      return t.url == url
+    }
+  }
+  false
+}
+
+fn ov_step_omnibox_in_state(
+  store : SidebarStore,
+  omni_sig : signals::Signal[proto::OmniSuggestState],
+  delta : Int,
+) -> Unit {
+  let st = omni_sig.untracked()
+  let n = st.items.length()
+  if n <= 0 {
+    store.overlay_selected_index.set(-1)
+    return
+  }
+  let cur = store.overlay_selected_index.untracked()
+  let next = if cur < 0 {
+    if delta > 0 { 0 } else { n - 1 }
+  } else {
+    let raw = cur + delta
+    if raw < 0 { -1 } else if raw >= n { -1 } else { raw }
+  }
+  store.overlay_selected_index.set(next)
+  // Update selection on the cached items array with 0 candidate rebuilds!
+  omni_sig.set(proto::OmniSuggestState::{
+    open: st.open,
+    query: st.query,
+    items: st.items,
+    selected: next,
+    touched: next >= 0,
+  })
+}
+
+fn ov_commit_action_item(store : SidebarStore, it : proto::OmniSuggestItem) -> Unit {
+  match zan_parse_int_opt(it.tab_id) {
+    Some(tid) => {
+      if ov_live_tab_matches(store.snapshot.untracked(), tid, it.url) {
         (store.invoke)("activateTab", json_obj_int("id", tid))
         ov_close(store)
         return
       }
-      None => ()
     }
-    if it.category is proto::OmniSuggestCategory::Action {
-      if it.url.starts_with("action:") {
-        let aid = it.url.slice(7, it.url.length())
-        ov_stop_omnibox(store)
-        ov_execute_action_id(store, aid)
-      }
-      return
+    None => ()
+  }
+  if it.category is proto::OmniSuggestCategory::Action {
+    if it.url.starts_with("action:") {
+      let aid = it.url.slice(7, it.url.length())
+      ov_stop_omnibox(store)
+      ov_execute_action_id(store, aid)
     }
-    if it.category == proto::OmniSuggestCategory::Calc {
-      let mut answer = ""
-      let matches = store.omnibox_matches.untracked()
-      for m in matches {
-        if m.category == "calc" && m.url == it.url && m.fill_into_edit.trim() != "" {
-          answer = m.fill_into_edit.trim()
-          break
-        }
+    return
+  }
+  if it.category == proto::OmniSuggestCategory::Calc {
+    let mut answer = ""
+    let matches = store.omnibox_matches.untracked()
+    for m in matches {
+      if m.category == "calc" && m.url == it.url && m.fill_into_edit.trim() != "" {
+        answer = m.fill_into_edit.trim()
+        break
       }
-      if answer == "" {
-        answer = if it.title != "" { it.title } else { it.subtitle }
-      }
-      if answer != "" {
-        (store.invoke)("copyText", json_obj_str("text", answer))
-        ov_close(store)
-      }
-      return
     }
-    if it.url != "" {
-      if store.overlay_intent.untracked() == "newTab" {
-        (store.invoke)("createTab", json_obj_str("url", it.url))
-      } else {
-        store.submit_url_text(it.url)
-      }
+    if answer == "" {
+      answer = if it.title != "" { it.title } else { it.subtitle }
+    }
+    if answer != "" {
+      (store.invoke)("copyText", json_obj_str("text", answer))
       ov_close(store)
     }
+    return
   }
+  if it.url != "" {
+    if store.overlay_intent.untracked() == "newTab" {
+      (store.invoke)("createTab", json_obj_str("url", it.url))
+    } else {
+      store.submit_url_text(it.url)
+    }
+    ov_close(store)
+  }
+}
+
+fn ov_commit_omnibox_from_state(
+  store : SidebarStore,
+  st : proto::OmniSuggestState,
+  idx : Int,
+) -> Unit {
+  if idx >= 0 && idx < st.items.length() {
+    ov_commit_action_item(store, st.items[idx])
+  }
+}
+
+fn ov_submit_omnibox_from_state(
+  store : SidebarStore,
+  st : proto::OmniSuggestState,
+  raw_q : String,
+) -> Unit {
+  let sel = store.overlay_selected_index.untracked()
+  if sel >= 0 && sel < st.items.length() {
+    ov_commit_action_item(store, st.items[sel])
+    return
+  }
+  let trimmed = raw_q.trim()
+  let intent = store.overlay_intent.untracked()
+  if intent == "newTab" {
+    if trimmed == "" {
+      (store.invoke)("createTab", "{}")
+    } else {
+      (store.invoke)("createTab", json_obj_str("url", trimmed))
+    }
+    ov_close(store)
+  } else {
+    if trimmed != "" {
+      store.submit_url_text(trimmed)
+    }
+    ov_close(store)
+  }
+}
+
+fn ov_commit_omnibox_item(store : SidebarStore, idx : Int) -> Unit {
+  let st = ov_build_omnibox_suggest(store)
+  ov_commit_omnibox_from_state(store, st, idx)
 }
 
 fn ov_submit_omnibox(store : SidebarStore, raw_q : String) -> Unit {
@@ -1960,10 +2061,12 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     fn() {
       let open = store.overlay_open.get()
       if !open {
-        return (false, "", "", "", 0, 0, 0, 0)
+        return ((false, "", "", 0), ("", 0, 0, "", 0L))
       }
       let intent = store.overlay_intent.get()
       let sc = store.overlay_scope.get()
+      let ov_seq = store.overlay_seq.get()
+      let is_omni = sc != "tabs" && (intent == "navigate" || intent == "newTab")
       let q_active = if sc == "tabs" && intent != "settings" {
         store.tab_search_field.text()
       } else if intent == "command" && sc != "tabs" {
@@ -1971,32 +2074,25 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       } else {
         store.overlay_query_field.text()
       }
-      let sel = if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
-        store.overlay_selected_index.get()
-      } else {
-        0
-      }
       let rev = store.snapshot_rev.get()
-      let omni_seq = if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
-        store.omnibox_result_seq.get()
-      } else {
-        0
-      }
-      let omni_n = if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
-        store.omnibox_matches.get().length()
-      } else {
-        0
-      }
-      (open, intent, sc, q_active, sel, rev, omni_seq, omni_n)
+      let omni_seq = if is_omni { store.omnibox_result_seq.get() } else { 0 }
+      let omni_q = if is_omni { store.omnibox_result_query.get() } else { "" }
+      let omni_hash = if is_omni { ov_omnibox_matches_hash(store.omnibox_matches.get()) } else { 0L }
+      ((open, intent, sc, ov_seq), (q_active, rev, omni_seq, omni_q, omni_hash))
     },
-    fn(state : (Bool, String, String, String, Int, Int, Int, Int)) -> Unit {
-      let (open, intent, sc, _q, _sel, _rev, _oseq, _on) = state
+    fn(state : ((Bool, String, String, Int), (String, Int, Int, String, Int64))) -> Unit {
+      let (hdr, _body) = state
+      let (open, intent, sc, _ov_seq) = hdr
       if !open {
         return
       }
       signals::untracked(fn() -> Unit {
         if sc != "tabs" && (intent == "navigate" || intent == "newTab") {
-          omni_sig.set(ov_build_omnibox_suggest(store))
+          let next_st = ov_build_omnibox_suggest(store)
+          if store.overlay_selected_index.untracked() != next_st.selected {
+            store.overlay_selected_index.set(next_st.selected)
+          }
+          omni_sig.set(next_st)
         } else if intent == "command" && sc != "tabs" {
           cb_items_sig.set(ov_build_command_bar_items(store))
         } else if sc == "tabs" && intent != "settings" {
@@ -2027,6 +2123,13 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     if eff_w > left + 160.0 { eff_w - left } else { eff_w }
   }
 
+  // Center Zen's floating URL bar across the full browser window (1:1 with Zen's window-centered popup).
+  let omni_col_left = fn() -> Double { 0.0 }
+  let omni_col_w = fn() -> Double {
+    let w = root.window_w()
+    if w > 0.0 { w } else { 960.0 }
+  }
+
   // 1. Farview Omnibox Palette (Cmd+L / Cmd+T / Address Bar click).
   let omni_wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let omni_panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
@@ -2037,16 +2140,25 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       match intent {
         shell_ui::ShellIntent::OmniboxEdit(q) => {
           store.overlay_selected_index.set(-1)
+          let cur_st = omni_sig.untracked()
+          if cur_st.selected != -1 || cur_st.touched {
+            omni_sig.set(proto::OmniSuggestState::{
+              open: cur_st.open,
+              query: cur_st.query,
+              items: cur_st.items,
+              selected: -1,
+              touched: false,
+            })
+          }
           ov_request_omnibox(store, q)
         }
         shell_ui::ShellIntent::OmniboxSubmit(q) =>
-          ov_submit_omnibox(store, q)
+          ov_submit_omnibox_from_state(store, omni_sig.untracked(), q)
         shell_ui::ShellIntent::OmniboxMoveSelection(delta) =>
-          ov_step_omnibox(store, delta)
+          ov_step_omnibox_in_state(store, omni_sig, delta)
         shell_ui::ShellIntent::OmniboxSelectIndex(idx) =>
-          ov_commit_omnibox_item(store, idx)
-        shell_ui::ShellIntent::OmniboxHoverIndex(idx) =>
-          store.overlay_selected_index.set(idx)
+          ov_commit_omnibox_from_state(store, omni_sig.untracked(), idx)
+        shell_ui::ShellIntent::OmniboxHoverIndex(_idx) => ()
         shell_ui::ShellIntent::OmniboxEscape
         | shell_ui::ShellIntent::OmniboxBlur
         | shell_ui::ShellIntent::OmniboxClose =>
@@ -2056,8 +2168,8 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     omni_wrap_ref,
     omni_panel_ref,
-    col_left,
-    col_w,
+    omni_col_left,
+    omni_col_w,
     fn() { () },
     None,
   )
@@ -2260,22 +2372,18 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // (placed AFTER all overlay builders so `ui::field` nodes are already mounted).
   // Reopening Settings resets stale filter queries, tab selection, and inline sub-forms.
   root.reacts(
-    fn() { (store.overlay_open.get(), store.overlay_seq.get()) },
-    fn(pair : (Bool, Int)) -> Unit {
-      let (open, _seq) = pair
+    fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.active_profile_id.get()) },
+    fn(triple : (Bool, Int, String)) -> Unit {
+      let (open, _seq, _pid) = triple
       if !open {
         signals::untracked(fn() -> Unit {
-          if settings_filter.text() != "" {
-            settings_filter.set("")
-          }
+          reset_field_clean(settings_filter, "")
         })
         return
       }
       if store.overlay_intent.untracked() == "settings" {
         signals::untracked(fn() -> Unit {
-          if settings_filter.text() != "" {
-            settings_filter.set("")
-          }
+          reset_field_clean(settings_filter, "")
           let want_tab = if store.overlay_scope.untracked() == "about" {
             shell_ui::SETTINGS_TAB_ABOUT
           } else {
@@ -2284,19 +2392,17 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
           if settings_tab.untracked() != want_tab {
             settings_tab.set(want_tab)
           }
-          store.new_folder_field.set("")
+          reset_field_clean(store.new_folder_field, "")
           ov_clear_settings_submodes(store)
         })
       } else {
         signals::untracked(fn() -> Unit {
-          if settings_filter.text() != "" {
-            settings_filter.set("")
-          }
+          reset_field_clean(settings_filter, "")
           let f = store.active_overlay_field()
           f.focus()
           let cur = f.text()
           if cur.length() > 0 {
-            f.set_selection(0, cur.length())
+            f.set_selection(0, utf16_code_unit_len(cur))
           }
           let intent_now = store.overlay_intent.untracked()
           let scope_now = store.overlay_scope.untracked()
