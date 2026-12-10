@@ -6,19 +6,66 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-Planned for `0.4.0` on Chromium 160.
+Planned for `0.4.2`, with the next Chromium 160 engine build.
 
 ### Added
-- **App Menu**: A `...` button at the start of the sidebar's top row on Windows opens the browser's main menu (new tab, reopen closed tab, find, save, history, downloads, bookmarks, extensions, developer tools, settings), with arrow-key navigation.
-- **Update Progress**: Settings → About shows the download's percent with its version and size, then "Preparing update…", in place of a long "Checking…".
-- **Address-Bar Security Level**: Live certificate and security state in the sidebar address bar.
+- **Update Progress**: Settings → About shows the download's percent with its version and size (or "Downloading…" when the size is not known), then "Preparing update…", in place of a long "Checking…". It takes effect for updates downloaded by a build that has it: the update after `0.4.2`, not the update to it.
+- **Windows Identity of the Browser Process**: The browser's own executable carries Zan's product name and icon, with AFK-surf as publisher, in its file properties. Its file name and taskbar grouping do not change.
 
 ### Changed
-- **About Page Wording**: Plain descriptions of Zan and of automatic updates, without build or storage internals.
+- **Windows Download Size**: Planned: build without the separate renderer DLL to reduce the Windows download. The resulting installer size is not yet measured.
 
 ### Fixed
-- **Address-Bar Copy URL Button**: The hover copy button copies the current URL (it shows since `0.3.6` but needs the Chromium 160 host build to work).
-- **Toast Theme per Window**: Toasts follow the light/dark theme of the window they are anchored to.
+- **Hover Sidebar on Windows**: The floating sidebar no longer collapses when the pointer is thrown to the screen edge beside it, no longer shifts its content off the window edge at the moment it is pinned, and can be revealed again after it is collapsed from its own button.
+
+## [0.4.1] - 2026-12-10
+
+### Engine
+- Chromium `160.0.8195.19` Stable (`21/24` minimal patches), same engine build as `0.4.0`.
+
+### Fixed
+- **First Key After `Cmd+T` on macOS**: Once the Command Bar is active, the first character reaches the field even before its first frame (typing `check` entered `heck`).
+
+### Known Issues
+- **Early Keys After `Cmd+T`**: Keys pressed before the Command Bar has become the active window can still miss it. On Windows, a key that arrives before the bar's first frame can still be lost even when it is active.
+- **Update Status**, **Browser Process Identity on Windows** and **Windows Download Size**: as in `0.4.0`.
+
+## [0.4.0] - 2026-12-10
+
+### Engine
+- Chromium `160.0.8195.19` Stable (`21/24` minimal patches).
+
+### Added
+- **Address-Bar Security State**: The address-bar icon reflects the site's live security state.
+- **Windows File Identity**: The launcher, updater, and installers carry Zan's name, company, version, and icon in their file properties.
+
+### Fixed
+- **Address-Bar Copy URL Button**: The hover copy button copies the current URL.
+- **Toast Shadow & Theme**: Toasts get their full soft shadow and follow the light/dark theme of the window they are anchored to.
+- **Command Bar Caret**: The caret in `Cmd+T` / `Cmd+L` is as tall as the text, not the whole input row.
+- **Settings Search Focus**: Opening Settings at a section (About, from "Check for Updates") no longer lights the search field; opening Settings itself still puts the caret there.
+- **Input Method Candidate List on Windows**: Windows input methods can position their candidate list below the line being composed.
+
+### Known Issues
+- **Update Status**: While an update downloads, Settings → About shows "Checking…" until it is ready, up to date, or failed.
+- **First Key After `Cmd+T`**: The first character typed right after the Command Bar opens can be lost.
+- **Browser Process Identity on Windows**: The browser's own executable still shows Chromium's name and icon in its file properties.
+- **Windows Download Size**: The installer is 240 MB (161 MB in `0.3.8`) because Chromium 160 ships its renderer a second time as `chrome_renderer.dll`.
+
+## [0.3.8] - 2026-12-10
+
+### Engine
+- Chromium `159.0.8154.59` Stable (`21/24` minimal patches), same engine build as `0.3.5`.
+
+### Added
+- **App Menu**: A `...` button at the start of the sidebar's top row on Windows opens the browser's main menu (new tab, reopen closed tab, find, save, history, downloads, bookmarks, extensions, developer tools, settings), with arrow-key navigation. It shows wherever the top row has room for it.
+
+### Changed
+- **About Page**: Plain descriptions of Zan and of automatic updates, without build or storage internals; the page fits its dialog, with its last row no longer cut off at the bottom.
+
+### Known Issues
+- **First Key After `Cmd+T`**: The first character typed right after the Command Bar opens can be lost (typing `check` enters `heck`).
+- Carried over from `0.3.6` on this engine build: the address-bar hover copy button does not copy (use `Cmd/Ctrl+Shift+C`), and a toast may not match its window's theme.
 
 ## [0.3.7] - 2026-12-10
 
