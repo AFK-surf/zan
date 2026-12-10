@@ -19,6 +19,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
+EXE_EXT = ".exe" if os.name == "nt" else ""
 
 
 def extract_helper_methods() -> str:
@@ -595,7 +596,7 @@ int main() {
 }
 '''
     src = td / "flyout_region_probe.cc"
-    exe = td / "flyout_region_probe"
+    exe = td / f"flyout_region_probe{EXE_EXT}"
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
         [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, str(src), "-o", str(exe)],
@@ -902,7 +903,7 @@ int main() {
 }
 '''
     src = td / "post_layout_radii_probe.cc"
-    exe = td / "post_layout_radii_probe"
+    exe = td / f"post_layout_radii_probe{EXE_EXT}"
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
         [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
@@ -1456,7 +1457,7 @@ int main() {
 }
 '''
     src = td / "child_hwnd_serializer_probe.cc"
-    exe = td / "child_hwnd_serializer_probe"
+    exe = td / f"child_hwnd_serializer_probe{EXE_EXT}"
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
         [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
@@ -1623,7 +1624,7 @@ int main() {
 }
 '''
     src = td / "input_subclass_probe.cc"
-    exe = td / "input_subclass_probe"
+    exe = td / f"input_subclass_probe{EXE_EXT}"
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
         [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
@@ -1715,7 +1716,7 @@ int main() {
 }
 '''
     src = td / "zen_curve_continuity_probe.cc"
-    exe = td / "zen_curve_continuity_probe"
+    exe = td / f"zen_curve_continuity_probe{EXE_EXT}"
     src.write_text(probe, encoding="utf-8")
     ver = subprocess.run([CXX, "--version"], capture_output=True, text=True).stdout.lower()
     extra_warn = ["-Wunsafe-buffer-usage"] if "clang" in ver else []
@@ -1737,7 +1738,7 @@ def main() -> int:
             encoding="utf-8",
         )
         for label, is_mac in [("mac_cocoa", 1), ("win_aura", 0)]:
-            exe = td_path / f"probe_{label}"
+            exe = td_path / f"probe_{label}{EXE_EXT}"
             cmd = [
                 CXX,
                 "-std=c++20",

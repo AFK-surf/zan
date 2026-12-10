@@ -4651,3 +4651,251 @@ test "Cycle 8: non-nested sibling lays_out_alone boundaries across Tab Search, C
   debug_assert(tsb.contrast_faults().length() == 0, "c8 sidebar dark blank contrast == 0")
   tsb.dispose()
 }
+
+test "Open Loop audit fixes: 100-tab favicon fanout<=64, warm Command Bar scroll reset, short-window Tab Search scroll, and fail-closed/escaped-key packet decode" {
+  // 1. P1 #1 (#133 regression): 248x800 sidebar with 100 same-site Today tabs receiving an
+  //    unrelated-site PNG in the same profile MUST keep single-write fanout <= 64.
+  shell_ui::shell_site_icons_clear()
+  let fav_store = SidebarStore::new(901, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let tabs_100 = StringBuilder::new()
+  tabs_100.write_string("[")
+  let mut ti = 0
+  while ti < 100 {
+    if ti > 0 { tabs_100.write_string(",") }
+    tabs_100.write_string("{\"id\":\{5000 + ti},\"title\":\"Same Site Tab \{ti}\",\"url\":\"https://same.example.test/p/\{ti}\",\"spaceId\":\"sp-1\"}")
+    ti += 1
+  }
+  tabs_100.write_string("]")
+  let snap_100 = "{\"windowId\":\"w-fav\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":5000,\"activeUrl\":\"https://same.example.test/p/0\",\"sidebarWidth\":248,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":\{tabs_100.to_string()}}"
+  fav_store.apply_snapshot(parse_snapshot_json(snap_100))
+  let tfav = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, fav_store) },
+    w=248.0,
+    h=800.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  tfav.run_for(250.0)
+  let png_1x1 = "png-unrelated-1x1".to_bytes()
+  let h_unrel = proto::favicon_hash(png_1x1)
+  shell_ui::shell_site_icon_put_scoped("p:Default", "other-site.example.test", h_unrel, png_1x1)
+  tfav.draw()
+  debug_assert(tfav.contrast_faults().length() == 0, "100-tab favicon fanout test light contrast == 0")
+  // Same-site PNG still propagates and updates visible tiles cleanly within fanout <= 64.
+  let png_same = "png-same-site-1x1".to_bytes()
+  let h_same = proto::favicon_hash(png_same)
+  shell_ui::shell_site_icon_put_scoped("p:Default", "same.example.test", h_same, png_same)
+  tfav.draw()
+  debug_assert(shell_ui::shell_site_icon_scoped("p:Default", "https://same.example.test/p/0") == Some("fvicon:" + h_same), "same-site PNG resolves after unrelated put")
+  tfav.dispose()
+  shell_ui::shell_site_icons_clear()
+
+  // 2. P2 #3 (#124 regression): warm-parked Command Bar (800x320, 11 matching `doc` tabs)
+  //    scrolled down, closed, and reopened with same query MUST restore first option AX top.
+  let cb_store = SidebarStore::new(902, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let doc_tabs = StringBuilder::new()
+  doc_tabs.write_string("[")
+  let mut di = 0
+  while di < 11 {
+    if di > 0 { doc_tabs.write_string(",") }
+    doc_tabs.write_string("{\"id\":\{6000 + di},\"title\":\"Doc Match \{di}\",\"url\":\"https://docs.example.test/doc/\{di}\",\"spaceId\":\"sp-1\"}")
+    di += 1
+  }
+  doc_tabs.write_string("]")
+  let cb_open_json = "{\"windowId\":\"w-cb\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"darkMode\":false,\"activeTabId\":6000,\"activeUrl\":\"https://docs.example.test/doc/0\",\"sidebarWidth\":0,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"doc\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":\{doc_tabs.to_string()}}"
+  cb_store.apply_snapshot(parse_snapshot_json(cb_open_json))
+  let tcb = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, cb_store) },
+    w=800.0,
+    h=320.0,
+    theme=lg::ui_theme,
+    fanout_limit=64,
+  )
+  tcb.run_for(250.0)
+  let first_top_initial = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+  // Scroll down inside the palette rows list.
+  tcb.wheel(400.0, 180.0, 140.0)
+  tcb.run_for(160.0)
+  let first_top_scrolled = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+  debug_assert(first_top_scrolled < first_top_initial - 10.0, "command bar wheel scroll actually shifted first row up")
+  // Close via overlay delta, then reopen with the exact same query `"doc"`.
+  cb_store.apply_overlay_only(OverlayState::closed())
+  tcb.run_for(120.0)
+  cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "all", initial_query: "doc" })
+  tcb.run_for(250.0)
+  let first_top_reopened = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+  debug_assert(
+    (first_top_reopened - first_top_initial).abs() < 1.0,
+    "warm-reopened command bar must reset scroll so first row top (\{first_top_reopened}) matches initial (\{first_top_initial})",
+  )
+  // Stay visible, scroll down again, then receive a fresh open seq (host >150ms dedupe path):
+  tcb.wheel(400.0, 180.0, 180.0)
+  tcb.run_for(180.0)
+  let first_top_scrolled2 = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+  debug_assert(first_top_scrolled2 < first_top_initial - 10.0, "second wheel scroll shifted first row up")
+  cb_store.apply_overlay_only(OverlayState::{ open: true, seq: 3, intent: "command", ov_scope: "all", initial_query: "doc" })
+  tcb.run_for(220.0)
+  let first_top_fresh_seq = tcb.get(view::Role::Button, label="Doc Match 0").rect.1
+  debug_assert(
+    (first_top_fresh_seq - first_top_initial).abs() < 1.0,
+    "visible command bar fresh seq must reset scroll so first row top (\{first_top_fresh_seq}) matches initial (\{first_top_initial})",
+  )
+  debug_assert(tcb.contrast_faults().length() == 0, "command bar reopen light contrast == 0")
+  cb_store.dark_mode.set(true)
+  tcb.run_for(200.0)
+  debug_assert(tcb.contrast_faults().length() == 0, "command bar reopen dark contrast == 0")
+  tcb.dispose()
+
+  // 3. P2 #4 (short-window Tab Search): 800x400 with 8 open + 4 archived items -> pressing
+  //    Down 11 times selects index 11 and scrolls the last archived row into visible viewport.
+  let ts_store = SidebarStore::new(903, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let open8 = StringBuilder::new()
+  open8.write_string("[")
+  let mut oi = 0
+  while oi < 8 {
+    if oi > 0 { open8.write_string(",") }
+    open8.write_string("{\"id\":\{7000 + oi},\"title\":\"Open Short \{oi}\",\"url\":\"https://open\{oi}.example.test/\",\"spaceId\":\"sp-1\"}")
+    oi += 1
+  }
+  open8.write_string("]")
+  let arch4 = StringBuilder::new()
+  arch4.write_string("[")
+  let mut ai = 0
+  while ai < 4 {
+    if ai > 0 { arch4.write_string(",") }
+    arch4.write_string("{\"id\":\"arch-\{ai}\",\"title\":\"Archived Short \{ai}\",\"url\":\"https://arch\{ai}.example.test/\",\"spaceId\":\"sp-1\",\"archivedAt\":\{1700000000 + ai}}")
+    ai += 1
+  }
+  arch4.write_string("]")
+  let ts_json = "{\"windowId\":\"w-ts\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"darkMode\":false,\"activeTabId\":7000,\"activeUrl\":\"https://open0.example.test/\",\"sidebarWidth\":0,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":\{open8.to_string()},\"archivedTotalCount\":4,\"archivedTabs\":\{arch4.to_string()}}"
+  ts_store.apply_snapshot(parse_snapshot_json(ts_json))
+  let tts = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_overlay_view(root, ts_store) },
+    w=800.0,
+    h=400.0,
+    theme=lg::ui_theme,
+    corners_held=false,
+    fanout_limit=64,
+  )
+  tts.run_for(250.0)
+  let first_ts_top = tts.get(view::Role::Button, label="Switch to Open Short 0").rect.1
+  let mut step_k = 0
+  while step_k < 11 {
+    tts.key(ui::key_code_down)
+    step_k += 1
+  }
+  tts.run_for(200.0)
+  debug_assert(ts_store.overlay_selected_index.get() == 11, "11 Down presses select index 11")
+  let last_rect = tts.get(view::Role::Button, label="Reopen Archived Short 3").rect
+  debug_assert(
+    last_rect.1 >= 0.0 && last_rect.1 + last_rect.3 <= 400.0,
+    "short-window Tab Search index 11 must scroll into 400pt viewport (got top=\{last_rect.1}, h=\{last_rect.3})",
+  )
+  // Warm reopen resets Tab Search scroll back to top.
+  ts_store.apply_overlay_only(OverlayState::closed())
+  tts.run_for(120.0)
+  ts_store.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+  tts.run_for(250.0)
+  let reopened_ts_top = tts.get(view::Role::Button, label="Switch to Open Short 0").rect.1
+  debug_assert(
+    (reopened_ts_top - first_ts_top).abs() < 1.0,
+    "warm-reopened Tab Search must reset scroll so first open row top (\{reopened_ts_top}) matches initial (\{first_ts_top})",
+  )
+  debug_assert(tts.contrast_faults().length() == 0, "short-window tab search light contrast == 0")
+  ts_store.dark_mode.set(true)
+  tts.run_for(200.0)
+  debug_assert(tts.contrast_faults().length() == 0, "short-window tab search dark contrast == 0")
+  tts.dispose()
+
+  // 4. P2 #5 & P3 #6: parse_snapshot_packet rejects malformed/truncated/over-deep JSON as
+  //    Invalid (preserving last-known-good state) and decodes escaped `"overl\u0061yOnly"`.
+  let valid_pkt = parse_snapshot_packet("{\"windowId\":\"w-ok\",\"activeProfileId\":\"Default\",\"activeTabId\":11,\"activeUrl\":\"https://ok.test\",\"tabs\":[{\"id\":11,\"title\":\"Keep Me\",\"url\":\"https://ok.test\"}]}")
+  let keep_store = SidebarStore::new(904, fn(_, _) { () }, fn(_, _, _, _) { () })
+  match valid_pkt {
+    SnapshotPacket::FullSnapshot(s) => keep_store.apply_snapshot(s)
+    _ => debug_assert(false, "valid full snapshot must decode as FullSnapshot")
+  }
+  debug_assert(keep_store.tab_count.get() == 1 && keep_store.active_profile_id.get() == "Default", "valid snapshot populated store")
+
+  // Truncated snapshot -> Invalid (entry point drops it, preserving tabs & active profile).
+  match parse_snapshot_packet("{\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":11") {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "truncated snapshot must return SnapshotPacket::Invalid")
+  }
+  // Over-deep unknown field -> Invalid.
+  let deep = StringBuilder::new()
+  deep.write_string("{\"extra\":")
+  let mut dp = 0
+  while dp < 70 { deep.write_string("["); dp += 1 }
+  deep.write_string("1")
+  dp = 0
+  while dp < 70 { deep.write_string("]"); dp += 1 }
+  deep.write_string("}")
+  match parse_snapshot_packet(deep.to_string()) {
+    SnapshotPacket::Invalid => ()
+    _ => debug_assert(false, "depth-exceeded unknown field must return SnapshotPacket::Invalid")
+  }
+  debug_assert(keep_store.tab_count.get() == 1 && keep_store.active_profile_id.get() == "Default", "invalid packets preserve previous valid store state")
+
+  // Escaped `"overl\u0061yOnly":true` routes to OverlayDelta without wiping tabs.
+  match parse_snapshot_packet("{\"overl\\u0061yOnly\":true,\"overlay\":{\"open\":true,\"seq\":9,\"intent\":\"command\",\"scope\":\"all\",\"initialQuery\":\"abc\"}}") {
+    SnapshotPacket::OverlayDelta(ov) => {
+      debug_assert(ov.open && ov.seq == 9 && ov.initial_query == "abc", "escaped overlayOnly decodes OverlayDelta accurately")
+      keep_store.apply_overlay_only(ov)
+    }
+    _ => debug_assert(false, "escaped overlayOnly key must decode as OverlayDelta, not FullSnapshot")
+  }
+  debug_assert(keep_store.tab_count.get() == 1 && keep_store.overlay_open.get() && keep_store.overlay_seq.get() == 9, "escaped overlayOnly updates overlay while keeping existing tabs")
+
+  // 5. P1 R1 probe: 33 pinned + 32 expanded-folder tabs (each list < 50, total 65 mounted
+  //    favicon tiles): unrelated-site PNG wakes 0 tiles (strictly under fanout_limit=64);
+  //    same-site replacement and scope clear still propagate accurately.
+  shell_ui::shell_site_icons_clear()
+  let mix_store = SidebarStore::new(905, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let mix_tabs = StringBuilder::new()
+  mix_tabs.write_string("[")
+  let mut mi = 1
+  while mi <= 65 {
+    if mi > 1 { mix_tabs.write_string(",") }
+    let placement = if mi <= 33 { "\"pinned\":true," } else { "\"folderId\":\"folder-1\"," }
+    mix_tabs.write_string("{\"id\":\{8000 + mi},\{placement}\"title\":\"Mix Tab \{mi}\",\"url\":\"https://site-\{mi}.example.test/\",\"spaceId\":\"sp-1\"}")
+    mi += 1
+  }
+  mix_tabs.write_string("]")
+  let mix_snap = "{\"windowId\":\"w-mix\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"faviconScope\":\"p:Default\",\"darkMode\":false,\"activeTabId\":8001,\"activeUrl\":\"https://site-1.example.test/\",\"sidebarWidth\":248,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"folder-1\",\"name\":\"Docs\",\"spaceId\":\"sp-1\",\"collapsed\":false}],\"tabs\":\{mix_tabs.to_string()}}"
+  mix_store.apply_snapshot(parse_snapshot_json(mix_snap))
+  let tmix = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, mix_store) },
+    w=248.0,
+    h=800.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  tmix.run_for(240.0)
+  let raw_png : Array[Int] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 35, 39, 7, 0, 2, 242, 1, 25, 115, 68, 11, 203, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+  let real_png_1 = Bytes::new(raw_png.length())
+  let mut bi = 0
+  while bi < raw_png.length() {
+    real_png_1[bi] = raw_png[bi].to_byte()
+    bi += 1
+  }
+  // Unrelated host arrival across 65 mounted tiles MUST wake 0 tiles (well below 64):
+  shell_ui::shell_site_icon_put_scoped("p:Default", "unrelated.example.test", "audit-unrel", real_png_1)
+  tmix.draw()
+  debug_assert(tmix.fanout_faults().length() == 0, "65 mixed pinned+folder tiles unrelated PNG must have 0 fanout faults")
+  // Same-site put -> replace -> clear_scope propagates accurately to target host only:
+  shell_ui::shell_site_icon_put_scoped("p:Default", "site-1.example.test", "audit-h1", real_png_1)
+  tmix.draw()
+  debug_assert(shell_ui::shell_site_icon_scoped("p:Default", "https://site-1.example.test/") == Some("fvicon:audit-h1"), "same-site put resolves audit-h1")
+  shell_ui::shell_site_icon_put_scoped("p:Default", "site-1.example.test", "audit-h2", real_png_1)
+  tmix.draw()
+  debug_assert(shell_ui::shell_site_icon_scoped("p:Default", "https://site-1.example.test/") == Some("fvicon:audit-h2"), "same-site replacement resolves audit-h2")
+  shell_ui::shell_site_icons_clear_scope("p:Default")
+  tmix.draw()
+  debug_assert(shell_ui::shell_site_icon_scoped("p:Default", "https://site-1.example.test/") is None, "clear_scope clears p:Default site-1 icon")
+  debug_assert(tmix.fanout_faults().length() == 0, "replace + clear_scope stay under fanout_limit=64")
+  tmix.dispose()
+  shell_ui::shell_site_icons_clear()
+}

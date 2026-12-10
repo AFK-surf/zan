@@ -37,42 +37,36 @@ SANITIZE_FLAGS=()
 if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
   SANITIZE_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
 fi
-GATE_BIN="$(mktemp -t zan_profile_gate_test)"
-WIN_LAYOUT_BIN="$(mktemp -t zan_win_layout_policy_test)"
-trap 'rm -f "$GATE_BIN" "$WIN_LAYOUT_BIN"' EXIT
-# Run the 11 independent C++20 offline unit tests in parallel (bounded by CPU count),
-# preserving deterministic output ordering and propagating any failure.
-ROOT="$ROOT" CXX="$CXX_BIN" GATE_BIN="$GATE_BIN" WIN_LAYOUT_BIN="$WIN_LAYOUT_BIN" \
+GATE_DIR="$(mktemp -d -t zan_cpp20_tests)"
+trap 'rm -rf "$GATE_DIR"' EXIT
+# Auto-discover and run all independent C++20 (*.cc) and Python (*_test.py) offline unit
+# tests in parallel (bounded by CPU count), preserving deterministic output ordering.
+ROOT="$ROOT" CXX="$CXX_BIN" GATE_DIR="$GATE_DIR" \
 SANITIZE_FLAGS_STR="${SANITIZE_FLAGS[*]:-}" python3 - <<'PY'
-import os, subprocess, sys
+import glob, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.environ["ROOT"]
 cxx = os.environ["CXX"]
 san = os.environ.get("SANITIZE_FLAGS_STR", "").split()
-gate_bin = os.environ["GATE_BIN"]
-win_layout_bin = os.environ["WIN_LAYOUT_BIN"]
+gate_dir = os.environ["GATE_DIR"]
 
 base_cxx = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", *san, f"-I{root}/engine/overlay"]
-tasks = [
-    ("profile_gate_test", [
-        [*base_cxx, f"{root}/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc", f"{root}/ui/scripts/profile_gate_test.cc", "-o", gate_bin],
-        [gate_bin],
-    ]),
-    ("win_layout_policy_test", [
-        [*base_cxx, f"{root}/ui/scripts/win_layout_policy_test.cc", "-o", win_layout_bin],
-        [win_layout_bin],
-    ]),
-    ("store_sidebar_regression_test", [["python3", f"{root}/ui/scripts/store_sidebar_regression_test.py"]]),
-    ("store_io_test", [["python3", f"{root}/ui/scripts/store_io_test.py"]]),
-    ("member_rescue_test", [["python3", f"{root}/ui/scripts/member_rescue_test.py"]]),
-    ("delete_lifecycle_test", [["python3", f"{root}/ui/scripts/delete_lifecycle_test.py"]]),
-    ("multiprofile_ux_test", [["python3", f"{root}/ui/scripts/multiprofile_ux_test.py"]]),
-    ("vts_hover_probe_test", [["python3", f"{root}/ui/scripts/vts_hover_probe_test.py"]]),
-    ("compact_header_policy_test", [["python3", f"{root}/ui/scripts/compact_header_policy_test.py"]]),
-    ("vsync_pump_test", [["python3", f"{root}/ui/scripts/vsync_pump_test.py"]]),
-    ("updater_wire_parity_test", [["python3", f"{root}/ui/scripts/updater_wire_parity_test.py"]]),
-]
+extra_cc_srcs = {
+    "profile_gate_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
+}
+cc_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.cc"))
+py_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.py"))
+
+tasks = []
+for src in cc_tests:
+    base = os.path.basename(src)
+    name = base[:-3]
+    out_bin = os.path.join(gate_dir, name)
+    srcs = [*extra_cc_srcs.get(base, []), src]
+    tasks.append((name, [[*base_cxx, *srcs, "-o", out_bin], [out_bin]]))
+for script in py_tests:
+    tasks.append((os.path.basename(script)[:-3], [[sys.executable, script]]))
 
 def run_task(item):
     name, cmds = item
@@ -105,6 +99,7 @@ for name, rc, output in results:
         failed = True
 if failed:
     sys.exit(1)
+print(f"CPP20_OFFLINE_TESTS_OK: {len(results)}/{len(results)} passed (auto-discovered, {workers}-way parallel)")
 PY
 
 # 2. Run Pion + Invar headless ui::Tester & lg::assert_apple_ui unit tests.
@@ -116,7 +111,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
   (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell)
   TMP_BIN="$(mktemp -t zan_appkit_smoke)"
-  trap 'rm -f "$GATE_BIN" "$WIN_LAYOUT_BIN" "$TMP_BIN"' EXIT
+  trap 'rm -rf "$GATE_DIR"; rm -f "$TMP_BIN"' EXIT
   clang -fobjc-arc -O2 -framework Cocoa \
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
     "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN"
