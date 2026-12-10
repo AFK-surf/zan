@@ -25,18 +25,25 @@ type PinnedKey struct {
 const (
 	// PrimaryBaseURL serves releases through Cloudflare Pages Function bound to R2
 	// (production edge streaming, Range/ETag, zero r2.dev rate limits).
-	PrimaryBaseURL = "https://zan-browser.pages.dev/r"
-	// FallbackBaseURL serves the same public R2 bucket directly as a failover mirror.
-	FallbackBaseURL = "https://pub-edebb4ecfe134039bd0777b7de1b268c.r2.dev"
+	PrimaryBaseURL = "https://zan-surf.pages.dev/r"
+	// FallbackBaseURL is reserved for an optional secondary R2 mirror (empty until configured).
+	FallbackBaseURL = ""
 
 	// MacOSTeamID and MacOSBundleID are enforced during codesign verification before swap.
 	MacOSTeamID   = "D9AAN3VJK8"
 	MacOSBundleID = "surf.afk.zan"
 )
 
-// DefaultBaseURLs returns the ordered pinned release feed endpoints.
+// DefaultBaseURLs returns the ordered pinned release feed endpoints (omitting empty entries).
 func DefaultBaseURLs() []string {
-	return []string{PrimaryBaseURL, FallbackBaseURL}
+	out := make([]string, 0, 2)
+	if PrimaryBaseURL != "" {
+		out = append(out, PrimaryBaseURL)
+	}
+	if FallbackBaseURL != "" {
+		out = append(out, FallbackBaseURL)
+	}
+	return out
 }
 
 // Production public keys (base64-encoded raw 32-byte Ed25519 public keys).
