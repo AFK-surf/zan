@@ -1,0 +1,198 @@
+import "lg"
+import "proto"
+import "signals"
+import "ui"
+import "view"
+
+fn ntp_test_model(
+  field : ui::Field,
+  suggest : signals::Signal[proto::OmniSuggestState],
+) -> ShellModel {
+  let empty_favs : Array[ShellFavoriteItem] = []
+  let empty_folders : Array[ShellFolderItem] = []
+  let empty_tabs : Array[ShellTabItem] = []
+  let empty_ids : Array[String] = []
+  let spaces = [
+    ShellSpaceItem::{
+      id: "sp-work",
+      name: "Work",
+      accent_rgba: 0xB58A70FFL,
+      theme: proto::space_theme_unset(),
+    },
+  ]
+  ShellModel::{
+    url: fn() { "" },
+    title: fn() { "" },
+    secondary_url: fn() { "" },
+    secondary_title: fn() { "" },
+    active_url: fn() { "" },
+    active_title: fn() { "" },
+    loading: fn() { false },
+    pane_loading: fn(_p : PaneId) { false },
+    can_back: fn() { false },
+    can_forward: fn() { false },
+    omnibox_security: fn() { OmniboxSecurity::InternalPage },
+    omnibox_editing: fn() { true },
+    dark: fn() { lg::is_dark() },
+    dock: fn() { DockState::default() },
+    page: fn() { PageLayoutState::default() },
+    exclusive: fn() { ExclusiveState::empty() },
+    passive: fn() { PassiveState::empty() },
+    omnibox_field: field,
+    omnibox_suggest: fn() { suggest.get() },
+    favorites: fn() { empty_favs },
+    folders: fn() { empty_folders },
+    tabs: fn() { empty_tabs },
+    active_tab_id: fn() { "" },
+    pinned_tabs: fn() { empty_tabs },
+    folder_tabs: fn(_fid : String) { empty_tabs },
+    today_tab_ids: fn() { empty_ids },
+    tab_by_id: fn(_id : String) { None },
+    spaces: fn() { spaces },
+    active_space_id: fn() { "sp-work" },
+    favicon_scope: fn() { "p:NtpTest" },
+    window_inset_override: None,
+  }
+}
+
+test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast=0, unclipped shadows, centering, and intent dispatch" {
+  let field = ui::Field::new()
+  let suggest = signals::signal_by(proto::OmniSuggestState::{
+    open: true,
+    query: "",
+    items: [
+      proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::SwitchTab,
+        title: "GitHub",
+        url: "https://github.com/",
+        subtitle: "https://github.com/",
+        badge_label: "Tab",
+        section_title: "Open Tabs",
+        tab_id: "1",
+        visits: 0,
+        score: 100.0,
+      },
+      proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::Action,
+        title: "Open Settings",
+        url: "action:open_settings",
+        subtitle: "",
+        badge_label: "Command",
+        section_title: "Commands",
+        tab_id: "",
+        visits: 0,
+        score: 10.0,
+      },
+    ],
+    selected: 0,
+    touched: true,
+  }, same=fn(_a, _b) { false })
+  let model = ntp_test_model(field, suggest)
+  let events : Array[String] = []
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_ntp_surface(root, model, fn(intent : ShellIntent) -> Unit {
+        match intent {
+          ShellIntent::OmniboxEdit(q) => events.push("edit:" + q)
+          ShellIntent::OmniboxSubmit(q) => events.push("submit:" + q)
+          ShellIntent::OmniboxMoveSelection(d) => events.push("move:\{d}")
+          ShellIntent::OmniboxSelectIndex(i) => events.push("select:\{i}")
+          ShellIntent::OmniboxEscape => events.push("escape")
+          _ => ()
+        }
+      })
+    },
+    w=1280.0,
+    h=760.0,
+    theme=lg::ui_theme,
+  )
+  lg::set_dark(Some(false))
+  t.draw()
+
+  // 1. 3 distinct gradient stops + Light & Dark contrast == 0 + unclipped shadows.
+  let light_stops = ntp_canvas_stops(model)
+  debug_assert(light_stops.length() == 3 && light_stops[0] != light_stops[1] && light_stops[1] != light_stops[2], "Light NTP canvas must have 3 distinct gradient stops")
+  debug_assert(t.contrast_faults().length() == 0, "Light NTP surface contrast must be 0")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+  lg::set_dark(Some(true))
+  t.draw()
+  let dark_stops = ntp_canvas_stops(model)
+  debug_assert(dark_stops.length() == 3 && dark_stops[0] != dark_stops[1] && dark_stops[1] != dark_stops[2], "Dark NTP canvas must have 3 distinct gradient stops")
+  debug_assert(t.contrast_faults().length() == 0, "Dark NTP surface contrast must be 0")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+  lg::set_dark(Some(false))
+  t.draw()
+
+  // 2. Centered floating card, zero Chrome NTP clutter.
+  debug_assert(t.find("Customize Zan") is None && t.find("Google") is None, "zero Chrome NTP clutter")
+  let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Search or Enter URL").rect
+  let cx = fx + fw / 2.0
+  debug_assert((cx - 640.0).abs() < 30.0, "NTP command bar must center horizontally (got \{cx})")
+
+  // 3. Intent emission: focus -> type -> arrows -> submit -> click -> escape (and IME Escape guard).
+  t.click(view::Role::TextField, label="Search or Enter URL")
+  t.type_text("zan")
+  t.draw()
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_up)
+  t.key(ui::key_code_enter)
+  t.click(view::Role::Button, label="Open Settings")
+  debug_assert(events.contains("edit:zan"), "typing emits OmniboxEdit")
+  debug_assert(events.contains("move:1") && events.contains("move:-1"), "Down/Up emit OmniboxMoveSelection")
+  debug_assert(events.contains("submit:zan"), "Enter emits OmniboxSubmit")
+  debug_assert(events.contains("select:1"), "row click emits OmniboxSelectIndex")
+  t.click(view::Role::TextField, label="Search or Enter URL")
+  t.compose("に")
+  events.clear()
+  t.key(ui::key_escape)
+  debug_assert(!events.contains("escape"), "IME Escape must not emit OmniboxEscape while composing")
+  t.key(ui::key_escape)
+  debug_assert(events.contains("escape"), "non-IME Escape emits OmniboxEscape")
+
+  // 4. R3 P2 #1: Closing suggestions (`open=false`) with items retained MUST unmount rows immediately.
+  let cur_items = suggest.untracked().items
+  suggest.set(proto::OmniSuggestState::{
+    open: false,
+    query: "",
+    items: cur_items,
+    selected: -1,
+    touched: false,
+  })
+  t.draw()
+  debug_assert(t.query(view::Role::Button, label="GitHub") is None, "open=false must unmount suggestion rows even when items remain")
+  t.dispose()
+
+  // 5. R3 P2 #2: Short viewport (320x240) with 8 rows + Keyboard Hints expanded stays strictly within 240pt height!
+  let many : Array[proto::OmniSuggestItem] = []
+  for i in 0..<8 {
+    many.push(proto::OmniSuggestItem::{
+      category: proto::OmniSuggestCategory::SwitchTab,
+      title: "Tab \{i}",
+      url: "https://example.org/\{i}",
+      subtitle: "https://example.org/\{i}",
+      badge_label: "Tab",
+      section_title: "Open Tabs",
+      tab_id: "\{i + 1}",
+      visits: 0,
+      score: 100.0,
+    })
+  }
+  let s_short = signals::signal_by(
+    proto::OmniSuggestState::{ open: true, query: "", items: many, selected: 0, touched: true },
+    same=fn(_a, _b) { false },
+  )
+  let f_short = ui::Field::new()
+  let m_short = ntp_test_model(f_short, s_short)
+  let t_short = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_ntp_surface(root, m_short, fn(_i) { () }) },
+    w=320.0,
+    h=240.0,
+    theme=lg::ui_theme,
+  )
+  t_short.draw()
+  t_short.click(view::Role::Button, label="Keyboard Hints")
+  t_short.draw()
+  let (_cx, cy, _cw, ch) = t_short.get(view::Role::Region, label="Command Bar").rect
+  debug_assert(cy + ch <= 240.5, "short 320x240 NTP card with Keyboard Hints must fit inside viewport (got bottom=\{cy + ch})")
+  t_short.dispose()
+}
