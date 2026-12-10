@@ -1671,6 +1671,12 @@ test("Windows ships one renderer: win.gn turns off the separate chrome_renderer.
   }
 });
 
+test("macOS framework is stripped: mac.gn turns stripping on for the non-official build", () => {
+  const gnDir = path.join(scriptDir, "..", "gn");
+  assert.match(fs.readFileSync(path.join(gnDir, "mac.gn"), "utf8"), /^enable_stripping = true$/m);
+  assert.match(fs.readFileSync(path.join(gnDir, "common.gn"), "utf8"), /^is_official_build = false$/m);
+});
+
 test("Windows branding overlay: win.gn selects a placeholder-free Zan BRANDING and chromium.ico is the Zan icon", () => {
   const engineDir = path.join(scriptDir, "..");
   const winGn = fs.readFileSync(path.join(engineDir, "gn/win.gn"), "utf8");

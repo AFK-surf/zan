@@ -1,2 +1,5 @@
 target_os = "mac"
 target_cpu = "arm64"
+# Stripping defaults to is_official_build (build/config/apple/symbols.gni), which is off here, so the
+# framework shipped 1.3 million local symbols: 450.6 MB, 274.5 MB after `strip -x`.
+enable_stripping = true
