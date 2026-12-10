@@ -2992,6 +2992,8 @@ pub fn build_omnibox_palette(
   column_w : () -> Double,
   focus_active_pane : () -> Unit,
   hooks : Option[ShellHostHooks],
+  switch_pill~ : () -> Bool = fn() { false },
+  on_field_edit? : (ui::FieldEdit) -> Unit,
 ) -> Unit {
   let is_open = fn() -> Bool { model.omnibox_editing() }
   let has_rows = fn() -> Bool {
@@ -3124,11 +3126,14 @@ pub fn build_omnibox_palette(
                   fn() { hints_open.get() },
                   fn() { hints_open.set(!hints_open.untracked()) },
                   edited=fn(q : String) -> Unit { emit(ShellIntent::OmniboxEdit(q)) },
+                  edit?=on_field_edit,
                   submitted=fn(q : String) -> Unit { emit(ShellIntent::OmniboxSubmit(q)) },
                   leading_host=fn() -> String {
                     model.omnibox_field.text().trim()
                   },
                   scope_by=model.favicon_scope,
+                  switch_pill=switch_pill,
+                  pill_bg=fn() { shell_palette_selected(model) },
                 )
                 // Select all on the idle -> editing transition (never re-selects once already editing).
                 signals::untracked(fn() -> Unit {
