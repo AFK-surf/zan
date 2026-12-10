@@ -383,8 +383,9 @@ pub fn shell_site_tile(
   awaits_cached~ : Bool = false,
   scope_by~ : () -> String = fn() { "" },
   alone~ : Bool = true,
+  dark_by~ : () -> Bool = lg::is_dark,
 ) -> view::View {
-  shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached, scope_by=scope_by, alone=alone)
+  shell_favicon_tile(parent, host_by, size=size, awaits_cached=awaits_cached, scope_by=scope_by, alone=alone, dark_by=dark_by)
 }
 
 ///| A flat icon button on the frame (sidebar top row, compact toolbar): no capsule at rest, a soft wash on hover,
@@ -1089,16 +1090,16 @@ pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_
 ///| The rim every floating surface draws (the palettes, panels): Zen's floating URL bar's 0.5pt outline (20% black,
 ///| #4A4A4A dark) and a deep soft shadow (sigma up to 12, 6pt down), held to the room the surface has in its window
 ///| (2.5 sigma clear of every edge), so no edge ever cuts it.
-pub fn shell_float_rim(v : view::View) -> view::View {
+pub fn shell_float_rim(v : view::View, dark_by~ : () -> Bool = lg::is_dark) -> view::View {
   v
-  .edge(view::Live::By(fn() { (0.5, if lg::is_dark() { 0x4A4A4AFFL } else { 0x00000033L }) }))
+  .edge(view::Live::By(fn() { (0.5, if dark_by() { 0x4A4A4AFFL } else { 0x00000033L }) }))
   .shadow(view::Live::By(fn() {
     let _ = v.laid_size_told()
     let (x, y, w, h) = v.placed_window_now()
     let side = dmath::min(x, v.window_w() - x - w)
     let room = dmath::min(side, dmath::min(y + SP_6, v.window_h() - y - h - SP_6))
     let sigma = dmath::clamp((room - 0.5) / 2.5, 0.0, SP_12)
-    (sigma, SP_6, if lg::is_dark() { 0x0000008CL } else { 0x00000040L })
+    (sigma, SP_6, if dark_by() { 0x0000008CL } else { 0x00000040L })
   }))
   .shadow_outside(view::Live::Is(true))
 }

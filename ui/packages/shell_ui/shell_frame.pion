@@ -3066,6 +3066,7 @@ pub fn build_omnibox_palette(
         let _ = shell_palette_panel(
           anchor_wrap,
           pal_w,
+          dark_by=model.dark,
           outer=fn(glass : view::View) -> Unit {
             omni_panel_ref.v = Some(glass)
             omni_wrap_ref.v = Some(glass)
@@ -3129,6 +3130,7 @@ pub fn build_omnibox_palette(
                     model.omnibox_field.text().trim()
                   },
                   scope_by=model.favicon_scope,
+                  dark_by=model.dark,
                 )
                 // Select all on the idle -> editing transition (never re-selects once already editing).
                 signals::untracked(fn() -> Unit {
@@ -3155,7 +3157,7 @@ pub fn build_omnibox_palette(
                 .clips(view::Live::Is(true))
                 .rigid()
                 // (Zen's hairline under the field)
-                shell_palette_rule(rows_wrap)
+                shell_palette_rule(rows_wrap, dark_by=model.dark)
                 rows_wrap.reacts(
                   fn() { (model.omnibox_suggest().selected, layer.window_h(), hints_open.get()) },
                   fn(st : (Int, Double, Bool)) -> Unit {
@@ -3194,10 +3196,10 @@ pub fn build_omnibox_palette(
                         hint: fn() { if kind() is proto::OmniSuggestCategory::Action { row_sig.get().subtitle } else { "" } },
                         leading: fn(lead : view::View, selected : () -> Bool) -> Unit {
                           lead.show(is_glyph, at_once=true, fn(g : view::View) -> Unit {
-                            shell_palette_glyph(g, icon, selected)
+                            shell_palette_glyph(g, icon, selected, dark_by=model.dark)
                           })
                           lead.show(fn() { !is_glyph() }, at_once=true, fn(s : view::View) -> Unit {
-                            let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope, alone=false)
+                            let _ = shell_favicon_tile(s, fn() { row_sig.get().url }, size=SP_24, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
                           })
                         },
                       },
@@ -3215,7 +3217,7 @@ pub fn build_omnibox_palette(
                 })
               })
               card.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit {
-                shell_palette_hints(h, "Open")
+                shell_palette_hints(h, "Open", dark_by=model.dark)
               })
             })
           },

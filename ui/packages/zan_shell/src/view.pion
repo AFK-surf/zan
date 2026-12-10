@@ -413,7 +413,18 @@ pub fn zan_store_to_shell_model(
     }
     out
   }
-  let dark_c = signals::computed(fn(_prev) -> Bool { lg::is_dark() })
+  let dark_c = signals::computed(fn(_prev) -> Bool {
+    let ov = store.theme_override.get()
+    if ov == "dark" {
+      true
+    } else if ov == "light" {
+      false
+    } else if store.has_host_dark_mode.get() {
+      store.dark_mode.get()
+    } else {
+      lg::is_dark()
+    }
+  })
   dark_c.set_broadcast(true)
   shell_ui::ShellModel::{
     url: active_url_fn,
@@ -2067,13 +2078,17 @@ fn zan_site_settings_url(url : String) -> String {
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Follow Chromium host dark mode (`--force-dark-mode` / OS theme) and explicit Settings theme override.
+  // When theme is auto and the host has not sent an explicit darkMode yet, do not clobber global lg::is_dark().
   root.reacts(
-    fn() { (store.theme_override.get(), store.dark_mode.get()) },
-    fn(pair : (String, Bool)) -> Unit {
-      let (ov, host_dark) = pair
-      let want = if ov == "dark" { true } else if ov == "light" { false } else { host_dark }
-      if want != lg::is_dark() {
-        lg::set_dark(Some(want))
+    fn() { (store.theme_override.get(), store.has_host_dark_mode.get(), store.dark_mode.get()) },
+    fn(st : (String, Bool, Bool)) -> Unit {
+      let (ov, has_host, host_dark) = st
+      if ov == "dark" {
+        if !lg::is_dark() { lg::set_dark(Some(true)) }
+      } else if ov == "light" {
+        if lg::is_dark() { lg::set_dark(Some(false)) }
+      } else if has_host && host_dark != lg::is_dark() {
+        lg::set_dark(Some(host_dark))
       }
     },
     at_start=true,

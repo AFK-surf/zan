@@ -1126,15 +1126,15 @@ fn build_zan_settings_extra_general(
                 fn() { "Theme: " + title },
                 fn(_e) -> Unit {
                   store.theme_override.set(key)
-                  let want = if key == "dark" {
-                    true
+                  if key == "dark" {
+                    if !lg::is_dark() { lg::set_dark(Some(true)) }
                   } else if key == "light" {
-                    false
-                  } else {
-                    store.dark_mode.untracked()
-                  }
-                  if want != lg::is_dark() {
-                    lg::set_dark(Some(want))
+                    if lg::is_dark() { lg::set_dark(Some(false)) }
+                  } else if store.has_host_dark_mode.untracked() {
+                    let host_dark = store.dark_mode.untracked()
+                    if host_dark != lg::is_dark() {
+                      lg::set_dark(Some(host_dark))
+                    }
                   }
                 },
                 fn(b : view::View, btn : headless::Button) -> Unit {
@@ -1990,13 +1990,17 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   let _ = root.fill().ground(view::Live::Is(0L))
 
   // Follow Chromium host dark mode and explicit Settings theme override.
+  // When theme is auto and the host has not sent an explicit darkMode yet, do not clobber global lg::is_dark().
   root.reacts(
-    fn() { (store.theme_override.get(), store.dark_mode.get()) },
-    fn(pair : (String, Bool)) -> Unit {
-      let (ov, host_dark) = pair
-      let want = if ov == "dark" { true } else if ov == "light" { false } else { host_dark }
-      if want != lg::is_dark() {
-        lg::set_dark(Some(want))
+    fn() { (store.theme_override.get(), store.has_host_dark_mode.get(), store.dark_mode.get()) },
+    fn(st : (String, Bool, Bool)) -> Unit {
+      let (ov, has_host, host_dark) = st
+      if ov == "dark" {
+        if !lg::is_dark() { lg::set_dark(Some(true)) }
+      } else if ov == "light" {
+        if lg::is_dark() { lg::set_dark(Some(false)) }
+      } else if has_host && host_dark != lg::is_dark() {
+        lg::set_dark(Some(host_dark))
       }
     },
     at_start=true,

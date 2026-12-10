@@ -5595,3 +5595,138 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   debug_assert(t.get(view::Role::TextField, label="Filter Settings").value == "", "Profile B Settings filter Cmd+Z MUST NOT restore Profile A 'theme'")
   t.dispose()
 }
+
+test "PR #155 - per-surface dark_by isolates dark overlay card from light sidebar and omitted darkMode falls back to global" {
+  lg::set_dark(Some(false))
+  let a = SidebarStore::new(101, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let b = SidebarStore::new(102, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let dark_ov_json = "{\"darkMode\":true,\"activeProfileId\":\"A\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"tabs\":[{\"id\":1,\"title\":\"One\",\"url\":\"https://one.test\"},{\"id\":2,\"title\":\"Two\",\"url\":\"https://two.test\"}]}"
+  a.apply_snapshot(parse_snapshot_json(dark_ov_json))
+  b.apply_snapshot(parse_snapshot_json(dark_ov_json))
+  let ov = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_overlay_view(root, a)
+      let side = root.box(fn(child : view::View) -> Unit {
+        let _ = child
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .width(view::Live::Is(Some(1.0)))
+        .height(view::Live::Is(Some(1.0)))
+        .clips(view::Live::Is(true))
+      })
+      build_sidebar_view(side, b)
+    },
+    w=960.0,
+    h=640.0,
+    theme=lg::ui_theme,
+  )
+  let card_ground = fn() -> Int64 {
+    ov.draw()
+    ov.run_for(400.0)
+    ov.draw()
+    let (x, y, w, h) = ov.get(view::Role::Region, label="Omnibox Suggestions").rect
+    for dr in ov.drawn_rects() {
+      let (dx, dy, dw, dh, c) = dr
+      if (x - dx).abs() < 2.0 && (y - dy).abs() < 2.0 && (w - dw).abs() < 2.0 && (h - dh).abs() < 2.0 &&
+        (c == 0x1A1A1AEBL || c == 0xFFFFFFF2L) {
+        return c
+      }
+    }
+    0L
+  }
+  let g0 = card_ground()
+  debug_assert(g0 == 0x1A1A1AEBL, "initial dark overlay card must be 0x1A1A1AEB (got \{g0})")
+  // Flipping sidebar B to light updates global lg::set_dark(false), but dark overlay A must keep dark card & zero contrast faults!
+  b.apply_snapshot(parse_snapshot_json("{\"darkMode\":false}"))
+  let g1 = card_ground()
+  debug_assert(g1 == 0x1A1A1AEBL, "overlay card must stay dark 0x1A1A1AEB after sidebar flips light (got \{g1})")
+  let faults = ov.contrast_faults()
+  debug_assert(faults.length() == 0, "dark overlay must have zero contrast faults when another surface flips light: " + faults.join(" | "))
+  ov.dispose()
+
+  // Omitting darkMode in a subsequent full snapshot must release has_host_dark_mode so the surface follows global lg::is_dark().
+  let ma = zan_store_to_shell_model(a, fn() { true }, fn() { shell_ui::ExclusiveState::empty() }, a.url_field, fn() { proto::OmniSuggestState::empty() })
+  lg::set_dark(Some(true))
+  a.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"A\"}"))
+  debug_assert(!a.has_host_dark_mode.get(), "omitted darkMode must clear has_host_dark_mode")
+  debug_assert(ma.dark(), "omitted darkMode must fall back to global lg::is_dark()==true")
+  lg::set_dark(Some(false))
+  debug_assert(!ma.dark(), "omitted darkMode must follow global lg::is_dark()==false")
+
+  // R2 P2: Initial mount of overlay or sidebar with a fresh store that never received darkMode MUST NOT clobber global lg::is_dark().
+  lg::set_dark(Some(true))
+  let fresh_ov = SidebarStore::new(103, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let m_fresh_ov = zan_store_to_shell_model(fresh_ov, fn() { true }, fn() { shell_ui::ExclusiveState::empty() }, fresh_ov.url_field, fn() { proto::OmniSuggestState::empty() })
+  let t_fresh_ov = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, fresh_ov) }, w=640.0, h=480.0, theme=lg::ui_theme)
+  t_fresh_ov.draw()
+  debug_assert(lg::is_dark(), "mounting overlay with fresh store must preserve global lg::is_dark()==true")
+  debug_assert(m_fresh_ov.dark(), "fresh overlay model must inherit global dark==true")
+  debug_assert(!fresh_ov.has_host_dark_mode.get(), "fresh overlay store keeps has_host_dark_mode==false")
+  t_fresh_ov.dispose()
+
+  let fresh_sb = SidebarStore::new(104, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let m_fresh_sb = zan_store_to_shell_model(fresh_sb, fn() { false }, fn() { shell_ui::ExclusiveState::empty() }, fresh_sb.url_field, fn() { proto::OmniSuggestState::empty() })
+  let t_fresh_sb = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, fresh_sb) }, w=240.0, h=640.0, theme=lg::ui_theme)
+  t_fresh_sb.draw()
+  debug_assert(lg::is_dark(), "mounting sidebar with fresh store must preserve global lg::is_dark()==true")
+  debug_assert(m_fresh_sb.dark(), "fresh sidebar model must inherit global dark==true")
+  t_fresh_sb.dispose()
+
+  // R2 P3: Dark palette leading favicon plate follows dark_by (0xC7C7CCFF), never flipping to white when global lg::is_dark() flips false.
+  shell_ui::shell_site_icon_put_scoped("p:plate", "plate.test", "h-plate-155", "png1".to_bytes())
+  let dark_ntp_store = SidebarStore::new(105, fn(_, _) { () }, fn(_, _, _, _) { () })
+  dark_ntp_store.apply_snapshot(parse_snapshot_json("{\"darkMode\":true,\"faviconScope\":\"p:plate\"}"))
+  dark_ntp_store.url_field.set("https://plate.test/")
+  let m_plate = zan_store_to_shell_model(dark_ntp_store, fn() { true }, fn() { shell_ui::ExclusiveState::empty() }, dark_ntp_store.url_field, fn() { proto::OmniSuggestState::empty() })
+  lg::set_dark(Some(false))
+  let t_plate = ui::Tester::tree(fn(root : view::View) -> Unit { shell_ui::build_ntp_surface(root, m_plate, fn(_) { () }) }, w=960.0, h=640.0, theme=lg::ui_theme)
+  t_plate.draw()
+  let mut saw_dark_plate = false
+  let mut saw_white_plate = false
+  for dr in t_plate.drawn_rects() {
+    let (_dx, _dy, dw, dh, col) = dr
+    if (dw - 20.0).abs() < 1.0 && (dh - 20.0).abs() < 1.0 {
+      if col == 0xC7C7CCFFL { saw_dark_plate = true }
+      if col == 0xFFFFFFFFL { saw_white_plate = true }
+    }
+  }
+  debug_assert(saw_dark_plate && !saw_white_plate, "dark NTP 20x20 favicon plate must stay dark 0xC7C7CCFF even while global lg::is_dark() is false")
+  t_plate.dispose()
+
+  // R3 P2: Clicking already-selected "Theme: System" in Settings when host omitted darkMode MUST NOT clobber global lg::is_dark()==true.
+  lg::set_dark(Some(true))
+  let sys_store = SidebarStore::new(106, fn(_, _) { () }, fn(_, _, _, _) { () })
+  sys_store.apply_snapshot(parse_snapshot_json(
+    "{\"activeProfileId\":\"A\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\"}}",
+  ))
+  let t_sys = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sys_store) }, w=960.0, h=640.0, theme=lg::ui_theme)
+  t_sys.draw()
+  t_sys.run_for(250.0)
+  t_sys.draw()
+  debug_assert(lg::is_dark() && !sys_store.has_host_dark_mode.get(), "precondition: omitted darkMode Settings keeps global dark==true")
+  t_sys.click(view::Role::Button, label="Theme: System")
+  t_sys.draw()
+  debug_assert(lg::is_dark(), "clicking Theme: System when host omitted darkMode must preserve global lg::is_dark()==true")
+  t_sys.dispose()
+
+  // R3 P3: Dark Tab Search 24x24 site icon plate stays dark (0xC7C7CCFF) when global lg::is_dark() flips false.
+  let ts_store = SidebarStore::new(107, fn(_, _) { () }, fn(_, _, _, _) { () })
+  ts_store.apply_snapshot(parse_snapshot_json(
+    "{\"darkMode\":true,\"faviconScope\":\"p:plate\",\"activeProfileId\":\"A\",\"tabs\":[{\"id\":1,\"title\":\"Plate\",\"url\":\"https://plate.test/\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\"}}",
+  ))
+  let t_ts = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ts_store) }, w=960.0, h=640.0, theme=lg::ui_theme, corners_held=false)
+  t_ts.draw()
+  t_ts.run_for(250.0)
+  lg::set_dark(Some(false))
+  t_ts.draw()
+  let mut ts_dark_plate = 0
+  let mut ts_white_plate = 0
+  for dr in t_ts.drawn_rects() {
+    let (_dx, _dy, dw, dh, col) = dr
+    if (dw - 24.0).abs() < 1.0 && (dh - 24.0).abs() < 1.0 {
+      if col == 0xC7C7CCFFL { ts_dark_plate += 1 }
+      if col == 0xFFFFFFFFL { ts_white_plate += 1 }
+    }
+  }
+  debug_assert(ts_dark_plate >= 1 && ts_white_plate == 0, "dark Tab Search 24x24 favicon plate must stay dark 0xC7C7CCFF (dark=\{ts_dark_plate}, white=\{ts_white_plate})")
+  t_ts.dispose()
+}

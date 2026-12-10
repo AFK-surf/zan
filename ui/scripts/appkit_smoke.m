@@ -1100,6 +1100,58 @@ int main(int argc, const char **argv) {
       [winOvD close];
     }
 
+    // Gate 15: Synchronous zero-frame IME discard on Profile switch (same seq AND
+    // simultaneous seq change), while preserving marked text on passive same-Profile refresh.
+    for (int g15 = 0; g15 < 3; g15++) {
+      int sidI = attach("overlay", 7, 1, &vt, "winImeSync");
+      NSWindow *winI = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 60, 960, 640)
+                                                   styleMask:NSWindowStyleMaskBorderless
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+      winI.releasedWhenClosed = NO;
+      NSView *boxI = (__bridge NSView *)nv(sidI);
+      if (sidI <= 0 || !boxI) {
+        fprintf(stderr, "FAIL: Gate 15 — attach failed (case %d)\n", g15);
+        return 57;
+      }
+      boxI.frame = winI.contentView.bounds;
+      [winI.contentView addSubview:boxI];
+      [winI orderFront:nil];
+      const char *snapA =
+          "{\"windowId\":\"ime\",\"activeProfileId\":\"A\","
+          "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"},\"tabs\":[]}";
+      push(sidI, snapA, (uint32_t)strlen(snapA));
+      pump(0.20);
+      NSView<NSTextInputClient> *vI = (id)boxI.subviews.lastObject;
+      [vI setMarkedText:@"abc" selectedRange:NSMakeRange(3, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+      if (![vI hasMarkedText]) {
+        fprintf(stderr, "FAIL: Gate 15 — precondition setMarkedText did not arm marked text (case %d)\n", g15);
+        return 58;
+      }
+      const char *snapNext =
+          (g15 == 0)
+              ? "{\"windowId\":\"ime\",\"activeProfileId\":\"A\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"},\"tabs\":[]}"
+              : (g15 == 1)
+                    ? "{\"windowId\":\"ime\",\"activeProfileId\":\"B\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"all\"},\"tabs\":[]}"
+                    : "{\"windowId\":\"ime\",\"activeProfileId\":\"B\",\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"command\",\"scope\":\"all\"},\"tabs\":[]}";
+      push(sidI, snapNext, (uint32_t)strlen(snapNext));
+      // Zero frame pumps between push_snapshot and unmarkText!
+      BOOL markedAtReturn = [vI hasMarkedText];
+      [vI unmarkText];
+      pump(0.15);
+      NSString *mirror = [vI valueForKey:@"mirror"];
+      BOOL wantMarked = (g15 == 0);
+      NSUInteger wantLen = (g15 == 0) ? 3 : 0;
+      if (markedAtReturn != wantMarked || mirror.length != wantLen) {
+        fprintf(stderr, "FAIL: Gate 15 case %d — at_return=%d (want %d), mirror_len=%lu (want %lu)\n",
+                g15, markedAtReturn, wantMarked, (unsigned long)mirror.length, (unsigned long)wantLen);
+        return 59;
+      }
+      [boxI removeFromSuperview];
+      detach(sidI);
+      [winI close];
+    }
+
     [boxA removeFromSuperview];
     [boxB removeFromSuperview];
     detach(sidA);
