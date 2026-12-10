@@ -224,7 +224,7 @@ test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, 
     }
     None => panic("parse_toast_only_json must decode LTR payload")
   }
-  lg::set_dark(Some(false))
+  lg::set_dark(Some(false))  // theme-global-ok: test drives both appearances
   t.draw()
   lg::assert_apple_ui(t)
   t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="toast LTR light pad=8")
@@ -251,7 +251,7 @@ test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, 
     }
     None => panic("parse_toast_only_json must decode RTL payload")
   }
-  lg::set_dark(Some(true))
+  lg::set_dark(Some(true))  // theme-global-ok: test drives both appearances
   t.draw()
   lg::assert_apple_ui(t)
   t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="toast RTL dark pad=8")

@@ -1141,11 +1141,11 @@ fn build_zan_settings_extra_general(
                   let prev = store.theme_override.untracked()
                   store.theme_override.set(key)
                   if key == "dark" {
-                    lg::set_dark(Some(true))
+                    lg::set_dark(Some(true))  // theme-global-ok: the person's app-wide Theme choice in Settings
                   } else if key == "light" {
-                    lg::set_dark(Some(false))
+                    lg::set_dark(Some(false))  // theme-global-ok: the person's app-wide Theme choice in Settings
                   } else if prev == "dark" || prev == "light" {
-                    lg::set_dark(None)
+                    lg::set_dark(None)  // theme-global-ok: the person's app-wide Theme choice in Settings
                   }
                 },
                 fn(b : view::View, btn : headless::Button) -> Unit {
@@ -1820,25 +1820,38 @@ fn ov_format_update_bytes(bytes : Int64) -> String {
   }
 }
 
-fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
-  let kw = "about software update updates check restart delta incremental version r2 changelog release notes what's new whats new"
-  let status_label = fn() -> String {
-    let u = store.update_status.get()
-    if u.state == "ready" {
-      if u.available_version != "" { "Ready · v" + u.available_version } else { "Update ready" }
-    } else if u.state == "checking" {
-      "Checking…"
-    } else if u.state == "downloading" {
-      "Downloading…"
-    } else if u.state == "up-to-date" {
-      "Up to date"
-    } else if u.state == "error" {
-      "Failed"
-    } else if u.state == "unsupported" {
-      "Dev build"
+/// What Settings → About says beside "Updates" while no update is ready: the download's
+/// percent once the host passes it on, plain words otherwise. Kept short: the row's label
+/// must stay whole in a 360pt window (the version and sizes go in the footnote).
+fn ov_update_status_label(u : UpdateStatusState) -> String {
+  if u.state == "ready" {
+    if u.available_version != "" { "Ready · v" + u.available_version } else { "Update ready" }
+  } else if u.state == "checking" {
+    "Checking…"
+  } else if u.state == "downloading" {
+    if u.total_bytes > 0L && u.downloaded_bytes >= 0L {
+      let done = if u.downloaded_bytes > u.total_bytes { u.total_bytes } else { u.downloaded_bytes }
+      "Downloading · " + ((done * 100L) / u.total_bytes).to_string() + "%"
     } else {
-      "Automatic"
+      "Downloading…"
     }
+  } else if u.state == "installing" {
+    "Preparing update…"
+  } else if u.state == "up-to-date" {
+    "Up to date"
+  } else if u.state == "error" {
+    "Failed"
+  } else if u.state == "unsupported" {
+    "Dev build"
+  } else {
+    "Automatic"
+  }
+}
+
+fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
+  let kw = "about software update updates check restart download version changelog release notes what's new whats new"
+  let status_label = fn() -> String {
+    ov_update_status_label(store.update_status.get())
   }
   let footnote_by = fn() -> String {
     let u = store.update_status.get()
@@ -1852,10 +1865,20 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
       if u.message != "" && !u.message.starts_with("Update ") { base_msg + " Last check: " + u.message } else { base_msg }
     } else if u.state == "error" && u.message != "" {
       u.message
+    } else if u.state == "downloading" {
+      let ver = if u.available_version != "" { " v" + u.available_version } else { "" }
+      if u.total_bytes > 0L {
+        "Downloading Zan" + ver + " (" + ov_format_update_bytes(u.total_bytes) + ")."
+      } else {
+        "Downloading Zan" + ver + "."
+      }
+    } else if u.state == "installing" {
+      let ver = if u.available_version != "" { " v" + u.available_version } else { "" }
+      "Preparing Zan" + ver + ". You can keep browsing."
     } else if u.state == "unsupported" {
-      "Automatic R2 updates run in packaged Zan builds."
+      "Updates are available in installed builds of Zan."
     } else {
-      "Automatic signed incremental updates via R2."
+      "Zan keeps itself up to date in the background."
     }
   }
   shell_ui::shell_settings_group_dyn(
@@ -1919,7 +1942,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             ctrl.show(
               fn() {
                 let st = store.update_status.get().state
-                st != "ready" && st != "checking" && st != "downloading" && st != "unsupported"
+                st != "ready" && st != "checking" && st != "downloading" && st != "installing" && st != "unsupported"
               },
               at_once=true,
               fn(btn_wrap : view::View) -> Unit {

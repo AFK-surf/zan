@@ -4,6 +4,7 @@
 #include <string>
 
 #include "base/command_line.h"
+#include "base/files/file.h"
 #include "base/files/file_util.h"
 #include "base/json/json_reader.h"
 #include "base/logging.h"
@@ -123,8 +124,11 @@ base::FilePath GetZanExecutableDir() {
   return base::FilePath();
 }
 
-UpdateStatusInfo ReadUpdateStatusBlocking(const base::FilePath& user_data_dir,
-                                          const base::FilePath& exe_dir) {
+namespace {
+
+UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
+                                  const base::FilePath& exe_dir,
+                                  bool updater_known_running) {
   UpdateStatusInfo info;
   const ResolvedUpdaterPaths paths =
       ResolveUpdaterPaths(exe_dir.AsUTF8Unsafe(), IsMacPlatform());
@@ -144,6 +148,9 @@ UpdateStatusInfo ReadUpdateStatusBlocking(const base::FilePath& user_data_dir,
   }
   const base::FilePath updates_dir = user_data_dir.AppendASCII("updates");
   const base::FilePath status_path = updates_dir.AppendASCII("status.json");
+  const bool check_running =
+      updater_known_running ||
+      IsCheckLockHeld(updates_dir.AppendASCII("check.lock"));
   StagedAppTarget staged;
   if (IsMacPlatform()) {
     if (auto pend = ReadJsonDictFile(updates_dir.AppendASCII("pending.json"))) {
@@ -181,7 +188,14 @@ UpdateStatusInfo ReadUpdateStatusBlocking(const base::FilePath& user_data_dir,
                      base::PathExists(target_exe);
     }
   }
+  int64_t status_age_seconds = -1;
   if (auto st = ReadJsonDictFile(status_path)) {
+    base::File::Info status_file;
+    if (base::GetFileInfo(status_path, &status_file)) {
+      const base::TimeDelta age =
+          base::Time::Now() - status_file.last_modified;
+      status_age_seconds = age.is_negative() ? 0 : age.InSeconds();
+    }
     info.state = NormalizeUpdateState(ReadStringField(*st, "state"));
     const std::string st_cur = ReadStringField(*st, "currentVersion");
     if (info.current_version.empty() && !st_cur.empty()) {
@@ -191,17 +205,35 @@ UpdateStatusInfo ReadUpdateStatusBlocking(const base::FilePath& user_data_dir,
     info.layer = NormalizeUpdateLayer(ReadStringField(*st, "layer"));
     info.downloaded_bytes = ReadInt64Field(*st, "downloadedBytes");
     info.full_archive_bytes = ReadInt64Field(*st, "fullArchiveBytes");
+    info.total_bytes = ReadInt64Field(*st, "totalBytes");
     info.checked_at = ReadStringField(*st, "checkedAt");
     info.message = ReadStringField(*st, "message");
   }
   UpdateStatusInfo reconciled = ReconcileUpdateStatus(
       bundle_version, std::move(info), staged, IsMacPlatform());
-  if (reconciled.state != "ready" &&
-      IsCheckLockHeld(updates_dir.AppendASCII("check.lock"))) {
-    reconciled.state = "checking";
-    reconciled.message = "An update check is already running in the background.";
+  if (check_running) {
+    // A running updater's progress is never aged out: a download may pause for
+    // minutes and go on, an install may take long on a slow disk.
+    ApplyUpdateCheckLockHeld(reconciled);
+  } else {
+    SettleStaleUpdateProgress(reconciled, status_age_seconds);
   }
   return reconciled;
+}
+
+}  // namespace
+
+UpdateStatusInfo ReadUpdateStatusBlocking(const base::FilePath& user_data_dir,
+                                          const base::FilePath& exe_dir) {
+  return ReadUpdateStatus(user_data_dir, exe_dir,
+                          /*updater_known_running=*/false);
+}
+
+UpdateStatusInfo ReadInFlightUpdateStatusBlocking(
+    const base::FilePath& user_data_dir,
+    const base::FilePath& exe_dir) {
+  return ReadUpdateStatus(user_data_dir, exe_dir,
+                          /*updater_known_running=*/true);
 }
 
 UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
@@ -317,6 +349,7 @@ base::DictValue UpdateStatusToDict(const UpdateStatusInfo& info) {
   d.Set("layer", info.layer);
   d.Set("downloadedBytes", static_cast<double>(info.downloaded_bytes));
   d.Set("fullArchiveBytes", static_cast<double>(info.full_archive_bytes));
+  d.Set("totalBytes", static_cast<double>(info.total_bytes));
   d.Set("savingsPercent",
         ComputeUpdateSavingsPercent(info.downloaded_bytes,
                                     info.full_archive_bytes));

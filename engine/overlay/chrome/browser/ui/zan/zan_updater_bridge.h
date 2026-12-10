@@ -18,6 +18,14 @@ base::FilePath GetZanExecutableDir();
 UpdateStatusInfo ReadUpdateStatusBlocking(const base::FilePath& user_data_dir,
                                           const base::FilePath& exe_dir);
 
+// The same read while this process waits for the `zan-updater check` it
+// launched: the updater is known to be running, so `check.lock` is not probed
+// (the probe takes the lock for an instant, which a starting updater's own
+// non-blocking attempt could lose to).
+UpdateStatusInfo ReadInFlightUpdateStatusBlocking(
+    const base::FilePath& user_data_dir,
+    const base::FilePath& exe_dir);
+
 // Blocking helper (call on ThreadPool with MayBlock): runs sibling
 // `zan-updater check --force ...` (if packaged) and reloads `status.json`.
 UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,

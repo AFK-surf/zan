@@ -14,6 +14,8 @@ struct UpdateStatusInfo {
   std::string layer;
   int64_t downloaded_bytes = 0;
   int64_t full_archive_bytes = 0;
+  // Size of the download in progress while `state` is "downloading".
+  int64_t total_bytes = 0;
   std::string checked_at;
   std::string message;
 };
@@ -40,10 +42,65 @@ inline std::string NormalizeUpdateState(std::string_view raw) {
     return "error";
   }
   if (raw == "idle" || raw == "checking" || raw == "downloading" ||
-      raw == "unsupported") {
+      raw == "installing" || raw == "unsupported") {
     return std::string(raw);
   }
   return "idle";
+}
+
+// True while zan-updater is still working on an update: the host keeps reading
+// `status.json` and passing what it says on to the UI.
+inline bool IsUpdateInProgressState(std::string_view state) {
+  return state == "checking" || state == "downloading" ||
+         state == "installing";
+}
+
+// `check.lock` is held: zan-updater is running. What the status file says of
+// its own progress ("downloading", "installing") or of a staged update
+// ("ready") stands; anything else is an older run's result and reads as
+// "checking".
+inline void ApplyUpdateCheckLockHeld(UpdateStatusInfo& info) {
+  if (info.state == "ready" || info.state == "downloading" ||
+      info.state == "installing") {
+    return;
+  }
+  info.state = "checking";
+  info.message = "An update check is already running in the background.";
+}
+
+// How long a status that says the updater is working may go unwritten before
+// it is taken for one a dead run left behind. zan-updater writes "checking" as
+// it starts, rewrites "downloading" as bytes arrive, and writes "installing"
+// once before it applies a delta or unpacks a full archive.
+inline constexpr int64_t kUpdateCheckingStaleSeconds = 120;
+inline constexpr int64_t kUpdateDownloadingStaleSeconds = 120;
+inline constexpr int64_t kUpdateInstallingStaleSeconds = 900;
+
+// For a status read while no updater was seen running (`check.lock` free): one
+// still saying the updater is working, last written `seconds_since_written`
+// ago (negative: not known), is left as it is while fresh (a run that finished
+// between the two reads: the next read has its result) and read as an error
+// to try again once stale (a run that died). Never applied to a running
+// updater's progress.
+inline void SettleStaleUpdateProgress(UpdateStatusInfo& info,
+                                      int64_t seconds_since_written) {
+  int64_t limit = 0;
+  if (info.state == "checking") {
+    limit = kUpdateCheckingStaleSeconds;
+  } else if (info.state == "downloading") {
+    limit = kUpdateDownloadingStaleSeconds;
+  } else if (info.state == "installing") {
+    limit = kUpdateInstallingStaleSeconds;
+  } else {
+    return;
+  }
+  if (seconds_since_written < 0 || seconds_since_written <= limit) {
+    return;
+  }
+  info.state = "error";
+  info.message = "The last update did not finish. Check again.";
+  info.downloaded_bytes = 0;
+  info.total_bytes = 0;
 }
 
 inline std::string NormalizeUpdateLayer(std::string_view raw) {

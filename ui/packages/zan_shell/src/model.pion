@@ -154,6 +154,7 @@ pub struct UpdateStatusState {
   pub layer : String
   pub downloaded_bytes : Int64
   pub full_archive_bytes : Int64
+  pub total_bytes : Int64
   pub savings_percent : Int
   pub checked_at : String
   pub message : String
@@ -167,6 +168,7 @@ pub fn UpdateStatusState::empty() -> UpdateStatusState {
     layer: "",
     downloaded_bytes: 0L,
     full_archive_bytes: 0L,
+    total_bytes: 0L,
     savings_percent: 0,
     checked_at: "",
     message: "",
@@ -1081,6 +1083,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
   let mut layer = ""
   let mut downloaded_bytes = 0L
   let mut full_archive_bytes = 0L
+  let mut total_bytes = 0L
   let mut savings_percent = 0
   let mut checked_at = ""
   let mut message = ""
@@ -1093,6 +1096,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
     else if sj_key_eq(j, "layer") { layer = sj_read_str(j, "") }
     else if sj_key_eq(j, "downloadedBytes") { downloaded_bytes = sj_read_int64(j, 0L) }
     else if sj_key_eq(j, "fullArchiveBytes") { full_archive_bytes = sj_read_int64(j, 0L) }
+    else if sj_key_eq(j, "totalBytes") { total_bytes = sj_read_int64(j, 0L) }
     else if sj_key_eq(j, "savingsPercent") { savings_percent = sj_read_int(j, 0) }
     else if sj_key_eq(j, "checkedAt") { checked_at = sj_read_str(j, "") }
     else if sj_key_eq(j, "message") { message = sj_read_str(j, "") }
@@ -1100,7 +1104,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
   }
   UpdateStatusState::{
     state, current_version, available_version, layer, downloaded_bytes,
-    full_archive_bytes, savings_percent, checked_at, message,
+    full_archive_bytes, total_bytes, savings_percent, checked_at, message,
   }
 }
 

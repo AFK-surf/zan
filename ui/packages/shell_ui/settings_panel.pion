@@ -499,7 +499,7 @@ fn sp_build_about(parent : view::View, q : () -> String, extra_about~ : Option[(
       size={TX_FOOTNOTE}
       wrap
       color_by=>{lg::surface_in(hero).ink_secondary}
-      text="Chromium M159 with a native GPU Pion & Invar shell."
+      text="A fast, native browser built on Chromium."
     />
   })
   match extra_about {
@@ -507,8 +507,6 @@ fn sp_build_about(parent : view::View, q : () -> String, extra_about~ : Option[(
     None => ()
   }
   sp_group(parent, "", "", fn() { sp_matches_filter(q(), sp_kw_about) }, fn(g : view::View) -> Unit {
-    sp_row(g, "layers-filled", "Interface", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "Pion + Invar (Native GPU)" }) }, group=0)
-    sp_rule(g)
     sp_row(g, "file-filled", "License", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "MIT" }) }, group=0)
     sp_rule(g)
     sp_row(g, "code-filled", "Source", fn(tr : view::View) -> Unit {

@@ -2,7 +2,29 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+
+# With PIONC unset, use the toolchain bootstrapped for the pinned PION_REV when it is on this
+# machine (~/.cache/shelf/pion-<rev>/out), so a stale `pionc` on PATH is never picked up silently.
+if [ -z "${PIONC:-}" ]; then
+  PION_REV="$(sed -n 's/^PION_REV=//p' "$ROOT/ui/deps.env")"
+  SHELF="$HOME/.cache/shelf/pion-${PION_REV:0:10}/out"
+  if [ -x "$SHELF/pionc2" ]; then
+    export PIONC="$SHELF/pionc2" PION_QBE="$SHELF/qbe" PION_RT_LIB="$SHELF/libpionrt.a"
+  fi
+fi
 PIONC="${PIONC:-pionc}"
+
+# Fast loop while iterating: `verify-native-ui.sh --fast <shell_ui|zan_shell> [test name filter]`
+# runs that package's tests only (seconds). The full gate below still runs once before a push.
+if [ "${1:-}" = "--fast" ]; then
+  PKG="${2:?usage: verify-native-ui.sh --fast <shell_ui|zan_shell> [filter]}"
+  if [ -n "${3:-}" ]; then
+    (cd "$ROOT" && "$PIONC" test "ui/packages/$PKG" --filter "$3")
+  else
+    (cd "$ROOT" && "$PIONC" test "ui/packages/$PKG")
+  fi
+  exit 0
+fi
 
 # 1. Verify zero Glass::liquid, zero liquid_toggle_node, and zero unauthorized `<lg::TextField>`/`<lg::Button>`
 #    across BOTH `ui/packages/zan_shell` and vendored `ui/packages/shell_ui`
@@ -15,6 +37,7 @@ if grep -rn --include='*.pion' "<lg::TextField\|<lg::Button" "$ROOT/ui/packages/
   echo "ERROR: unauthorized <lg::TextField>/<lg::Button> found in ui/packages/{zan_shell,shell_ui} (use flat controls)" >&2
   exit 1
 fi
+bash "$ROOT/ui/scripts/audit-surface-theme.sh"
 bash "$ROOT/ui/scripts/check-pr-budget.sh"
 
 # 1a. Verify installer/deps.env stays in strict lockstep with ui/deps.env (R01 SSOT).

@@ -493,7 +493,7 @@ pub fn zan_store_to_shell_model(
     } else if store.has_host_dark_mode.get() {
       store.dark_mode.get()
     } else {
-      lg::is_dark()
+      lg::is_dark()  // theme-global-ok: fallback when the host reports no darkMode
     }
   })
   dark_c.set_broadcast(true)
@@ -1778,7 +1778,7 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
 }
 
 fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
-  // Arc-style compact Update Ready pill in the sidebar footer when a staged R2
+  // Arc-style compact Update Ready pill in the sidebar footer when a staged
   // incremental update is ready to apply on restart.
   sb.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(wrap : view::View) -> Unit {
     let _ = wrap.padding(view::Live::Is((4.0, 2.0, 4.0, 4.0))).rigid()

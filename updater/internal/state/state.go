@@ -60,6 +60,7 @@ type UpdateStatus struct {
 	Layer            string `json:"layer,omitempty"` // "shell", "delta", "full"
 	DownloadedBytes  int64  `json:"downloadedBytes,omitempty"`
 	FullArchiveBytes int64  `json:"fullArchiveBytes,omitempty"`
+	TotalBytes       int64  `json:"totalBytes,omitempty"` // size of the download in progress ("downloading")
 	CheckedAt        string `json:"checkedAt"`
 	Message          string `json:"message,omitempty"`
 }
