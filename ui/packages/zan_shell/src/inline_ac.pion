@@ -517,3 +517,42 @@ pub fn inline_ac_match(
   }
   None
 }
+
+/// Returns true iff ANY eligible source in `matches` or `tabs` produces the exact
+/// canonical `target_nav_url` for `raw_typed` under the same category whitelist,
+/// echo filter, and blank/NTP exclusions as `inline_ac_match`.
+pub fn inline_ac_supports_nav_url(
+  raw_typed : String,
+  target_nav_url : String,
+  tabs : Array[TabItem],
+  matches : Array[OmniMatchItem],
+) -> Bool {
+  if raw_typed == "" || target_nav_url == "" || ac_has_whitespace(raw_typed) {
+    return false
+  }
+  for m in matches {
+    if m.category != "url" && m.category != "history" && m.category != "bookmark" {
+      continue
+    }
+    if m.category == "url" &&
+       ac_ascii_eq_ci(m.fill_into_edit.trim(), raw_typed) &&
+       ac_authority_end(raw_typed, 0) < 0 &&
+       ac_index_of_byte(raw_typed, 58, 0) < 0 {
+      continue
+    }
+    match ac_try_candidate(raw_typed, m.url, m.fill_into_edit) {
+      Some(hit) if hit.nav_url == target_nav_url => return true
+      _ => ()
+    }
+  }
+  for t in tabs {
+    if ac_is_blank_or_ntp(t.url) {
+      continue
+    }
+    match ac_try_candidate(raw_typed, t.url, "") {
+      Some(hit) if hit.nav_url == target_nav_url => return true
+      _ => ()
+    }
+  }
+  false
+}
