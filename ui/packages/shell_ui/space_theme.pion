@@ -140,8 +140,9 @@ pub fn shell_model_with_space_mode(model : ShellModel) -> ShellModel {
 // Frame colors
 // ============================================================================
 
+///| Zen's `--zen-main-browser-background`: rgb(235, 235, 235) / #1B1B1B.
 fn st_paper(dark : Bool) -> Int64 {
-  if dark { 0x1A1B1EFFL } else { 0xEDEDEFFFL }
+  if dark { 0x1B1B1BFFL } else { 0xEBEBEBFFL }
 }
 
 ///| How much of a theme color the frame takes at full intensity (a quarter of it is the old accent tint).
@@ -160,11 +161,18 @@ pub fn shell_theme_tint(rgba : Int64, dark : Bool, intensity : Double) -> Int64 
   let paper = st_paper(dark)
   let i = if intensity < 0.0 { 0.0 } else if intensity > 1.0 { 1.0 } else { intensity }
   let mut t = i * st_mix_full(dark)
-  let mut c = shell_mix(paper, rgba, t)
+  // (dark: the theme color taken down to a deep tone first, as Zen's dark frames stay deep under any theme)
+  let src = if dark {
+    let (h, s, l) = proto::space_theme_to_hsl(rgba)
+    proto::space_theme_hsl(h, s * 0.6, if l > 0.32 { 0.32 } else { l })
+  } else {
+    rgba
+  }
+  let mut c = shell_mix(paper, src, t)
   while t > 0.0 &&
   (ui::contrast_ratio(shell_frame_ink_secondary(dark), c) < 4.5 || ui::contrast_ratio(st_frame_ink(dark), c) < 4.5) {
     t = t - 0.01
-    c = shell_mix(paper, rgba, if t > 0.0 { t } else { 0.0 })
+    c = shell_mix(paper, src, if t > 0.0 { t } else { 0.0 })
   }
   c
 }

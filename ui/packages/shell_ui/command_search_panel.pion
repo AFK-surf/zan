@@ -625,7 +625,7 @@ pub fn shell_palette_top(window_h : Double) -> Double {
 pub fn shell_palette_rows_max_h(window_h : Double, hints_open : Bool) -> Double {
   let h = if window_h > 0.0 { window_h } else { SP_160 * 5.0 }
   let top = shell_palette_top(h)
-  let chrome = SP_12 + (SP_48 + SP_4) + (if hints_open { 52.0 } else { SP_0 }) + SP_16
+  let chrome = SP_12 + 62.0 + (if hints_open { 52.0 } else { SP_0 }) + SP_16
   let avail = h - top - chrome
   if avail > 0.0 { avail } else { 0.0 }
 }
@@ -640,7 +640,7 @@ pub fn shell_palette_scroll_into_view(
   if sel < 0 || max_h <= 0.0 {
     return
   }
-  let pitch = PALETTE_ROW_H + SP_2
+  let pitch = PALETTE_ROW_H + SP_4
   let row_top = sel.to_double() * pitch + divider_extra
   let row_bot = row_top + PALETTE_ROW_H + SP_4
   let cur = signals::untracked(fn() { scroll.drawn_now() })
@@ -719,39 +719,29 @@ pub fn shell_palette_left(column_left : Double, column_w : Double) -> Double {
   if column_w > pw { column_left + (column_w - pw) / 2.0 } else { column_left + SP_8 }
 }
 
-///| The one palette surface: `lg` dialog glass at radius SP_20 with a solid card, SP_6 in, `width_by` wide; rows
-///| inside use SP_12-SP_16 corners (concentric). Every palette (address, Command Bar, Tab Search) is this.
+///| The one palette surface: Zen's floating URL bar (`#urlbar[zen-floating-urlbar]`), a card of its acrylic colors
+///| (white at 0.95, #1A1A1A at 0.92) with its 0.5pt outline and deep shadow (`shell_float_rim`), `width_by` wide; its
+///| 15px squircle drawn as Invar's smooth 12, rows 12pt in with 6pt corners (Zen's 8px). No glass: every palette
+///| (address, Command Bar, Tab Search) is this.
 pub fn shell_palette_panel(
   parent : view::View,
   width_by : () -> Double,
   body : (view::View) -> Unit,
   outer? : (view::View) -> Unit,
 ) -> view::View {
-  shell_float_rim(lg::liquid_dialog_shell_node(
-    parent,
-    fn(panel : view::View) -> Unit {
-      let _ = panel
-      .width(view::Live::By(fn() { Some(width_by()) }))
-      .padding(view::Live::Is((SP_6, SP_6, SP_6, SP_6)))
-      .gap(view::Live::Is(SP_0))
-      match outer {
-        Some(f) => f(panel)
-        None => ()
-      }
-      // Content sits on one solid card (the glass is only the SP_6 rim), so nothing behind the palette lowers the
-      // contrast of its rows; concentric with the glass.
-      let _ = panel.box(fn(card : view::View) -> Unit {
-        let _ = card
-        .radius(view::Live::Is(lg::concentric(SP_20, SP_6)))
-        .clips(view::Live::Is(true))
-        .ground(view::Live::By(fn() { lg::surface().card }))
-        body(card)
-      })
-    },
-    radius=SP_20,
-    solid=fn() { lg::surface().card },
-    tint_light=CMD_TINT_LIGHT,
-  ))
+  shell_float_rim(parent.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .width(view::Live::By(fn() { Some(width_by()) }))
+    .radius(view::Live::Is(SP_12))
+    .clips(view::Live::Is(true))
+    .gap(view::Live::Is(SP_0))
+    .ground(view::Live::By(fn() { if lg::is_dark() { 0x1A1A1AEBL } else { 0xFFFFFFF2L } }))
+    match outer {
+      Some(f) => f(card)
+      None => ()
+    }
+    body(card)
+  }))
 }
 
 ///| Panel top in the window of `root`.
@@ -986,7 +976,8 @@ pub fn build_command_bar_overlay(
           at_start=false,
         )
         let _ = ui::scroll_box(rows_wrap, scroll=list_scroll, fn(rows : view::View) -> Unit {
-          let _ = rows.gap(view::Live::Is(SP_2)).padding(view::Live::Is((SP_4, SP_0, SP_4, SP_4)))
+          // (Zen's results: 12pt in from the card, 4pt apart, so no lit row stands in its corners)
+          let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_12, SP_0, SP_12, SP_12)))
           let mut cslot = 0
           while cslot < proto::COMMAND_BAR_MAX_ITEMS {
           let cidx = cslot
@@ -1090,7 +1081,7 @@ pub fn build_command_bar_overlay(
                   let _ = (props.on_step)(cidx - cur)
                 }
               },
-              radius=SP_12,
+              radius=SP_6,
             )
             match props.on_row_view {
               Some(cb) => cb(row_v)

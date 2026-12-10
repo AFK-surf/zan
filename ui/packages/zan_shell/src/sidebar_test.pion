@@ -139,9 +139,10 @@ test "sidebar Light & Dark at 240x800 reuse Farview shell_ui, pass Apple UI gate
   t.tap_text("Pinned Mail")
   debug_assert(calls.contains("activateTab:{\"id\":101}"), "activateTab 101")
 
-  // Create tab & Search Tabs
-  t.click(view::Role::Button, label="New tab")
+  // Create tab & Search Tabs (Zen: New Tab heads the unpinned tabs; Search Tabs is in the foot's Library)
+  t.click(view::Role::Button, label="New Tab")
   debug_assert(calls.contains("createTab:{}"), "createTab")
+  t.click(view::Role::Button, label="Library")
   t.click(view::Role::Button, label="Search Tabs")
   debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"command\",\"scope\":\"tabs\"}"), "Search Tabs opens tab search overlay")
 
@@ -415,7 +416,8 @@ test "Stage 3A parity: folders, favorites star/remove, mute, archive drawer rest
     "folder header toggles collapsed",
   )
 
-  // Open Archive Drawer and restore archived tab
+  // Open Archive Drawer (from the foot's Library, Zen's) and restore archived tab
+  t.click(view::Role::Button, label="Library")
   t.tap_text("Archive (1)")
   t.draw()
   lg::assert_apple_ui(t, label="zan-sidebar-3a-archive-light")
@@ -521,9 +523,14 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     theme=lg::ui_theme,
   )
   t_short.draw()
-  let prof_btn = t_short.get(view::Role::Button, label="Default")
+  // (Zen's foot: the Library, whose menu holds the Profile/Settings entry, stays inside the short window)
+  let prof_btn = t_short.get(view::Role::Button, label="Library")
   let (_, sy, _, sh) = prof_btn.rect
-  debug_assert(sy >= 0.0 && sy + sh <= 480.0, "Profile/Settings button must stay visible inside 240x480 with 8 favorites")
+  debug_assert(sy >= 0.0 && sy + sh <= 480.0, "Library (Profile/Settings) button must stay visible inside 240x480 with 8 favorites")
+  t_short.click(view::Role::Button, label="Library")
+  let (_, py, _, ph) = t_short.get(view::Role::Button, label="Default").rect
+  debug_assert(py >= 0.0 && py + ph <= 480.0, "Library menu's Profile/Settings row stays inside 240x480")
+  t_short.key(ui::key_escape)
 
   // 3. Clicking an already-open Favorite activates tab 55 (ZERO createTab)!
   t_short.click(view::Role::Button, label="Fav 1")
@@ -603,6 +610,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
     theme=lg::ui_theme,
   )
   t_arch.draw()
+  t_arch.click(view::Role::Button, label="Library")
   t_arch.tap_text("Archive (200)")
   t_arch.draw()
   debug_assert(arch_store.archived_total_count.get() == 200, "archivedTotalCount preserves 200")
@@ -830,6 +838,8 @@ test "Stage 3B-2b multi-profile UX: footer display name, Switch closes overlay, 
     "{\"activeProfileId\":\"Profile 1\",\"activeUrl\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\",\"active\":false},{\"id\":\"Profile 1\",\"name\":\"WorkQA\",\"active\":true}],\"tabs\":[{\"id\":1,\"title\":\"Probe\",\"url\":\"https://very-long-domain.example.com/path/to/probe?who=WORK_ISO\",\"pinned\":false}]}",
   ))
   t_sb.draw()
+  // (Zen's foot: the Profile is the first row of its Library)
+  t_sb.click(view::Role::Button, label="Library")
   debug_assert(
     t_sb.find("WorkQA") is Some(_) && t_sb.find("Profile 1") is None,
     "sidebar footer renders Profile display name 'WorkQA' rather than directory ID 'Profile 1'",
@@ -1162,6 +1172,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
   debug_assert(lg::is_dark(), "Chromium host darkMode=true propagates to Invar sidebar")
   tsb.click(view::Role::Button, label="Stop Loading")
   debug_assert(sb_calls.contains("executeCommand:{\"command\":\"stop\"}"), "Stop Loading dispatches stop (not reload)")
+  tsb.run_for(250.0)
   tsb.click(view::Role::Button, label="Remove Favorite")
   debug_assert(sb_calls.contains("removeFavorite:{\"id\":\"fav-1\"}"), "Address bar star removes active favorite")
 
@@ -1173,6 +1184,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
   )
 
   // Sidebar New Folder button opens inline creator and submits createFolder!
+  tsb.click(view::Role::Button, label="Create New")
   tsb.click(view::Role::Button, label="New Folder")
   tsb.draw()
   sb_store.new_folder_field.set("Sprint")
@@ -1203,12 +1215,21 @@ test "PR #63 R3 Astra probes: 240pt long-profile bottom bar bounds, drag-out-of-
     theme=lg::ui_theme,
   )
   tbar.draw()
-  for lbl in ["Research and Development", "Archive (4)", "Space Work", "New Folder", "Search Tabs"] {
+  // (Zen's foot: Library, the Spaces, Create New; the Profile, Archive and Search Tabs are the Library's rows)
+  for lbl in ["Library", "Space Main", "Space Work", "Create New"] {
     let node = tbar.get(view::Role::Button, label=lbl)
     let (bx, _, bw, _) = node.rect
     debug_assert(
       bx >= 0.0 && bx + bw <= 240.0 && bw > 0.0,
       "240pt bottom bar control '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw})",
+    )
+  }
+  tbar.click(view::Role::Button, label="Library")
+  for lbl in ["Research and Development", "Archive (4)", "Search Tabs"] {
+    let (bx, _, bw, _) = tbar.get(view::Role::Button, label=lbl).rect
+    debug_assert(
+      bx >= 0.0 && bx + bw <= 240.0 && bw > 0.0,
+      "240pt Library menu row '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw})",
     )
   }
   tbar.dispose()
@@ -1368,16 +1389,19 @@ test "PR #63 R4 Astra probes: same-group tab reorder RPC+render, 6-8 Space AX bu
       theme=lg::ui_theme,
     )
     tsp.draw()
-    let (dx, _, dw, _) = tsp.get(view::Role::Button, label="Default").rect
-    let (ax, _, aw, _) = tsp.get(view::Role::Button, label="Archive (4)").rect
+    // (Zen's foot at many Spaces: the Library and Create New keep their 32pt; each Space a button inside it)
+    let (dx, _, dw, _) = tsp.get(view::Role::Button, label="Library").rect
+    let (ax, _, aw, _) = tsp.get(view::Role::Button, label="Create New").rect
     debug_assert(
-      dx >= 0.0 && dx + dw <= 240.0 && dw >= 40.0,
-      "240pt bottom bar at \{sp_n} Spaces: Default must stay readable >= 40pt (got x=\{dx}, w=\{dw})",
+      dx >= 0.0 && dx + dw <= 240.0 && dw >= 32.0,
+      "240pt bottom bar at \{sp_n} Spaces: Library must keep its 32pt (got x=\{dx}, w=\{dw})",
     )
     debug_assert(
-      ax >= 0.0 && ax + aw <= 240.0 && aw >= 40.0,
-      "240pt bottom bar at \{sp_n} Spaces: Archive (4) must stay readable >= 40pt (got x=\{ax}, w=\{aw})",
+      ax >= 0.0 && ax + aw <= 240.0 && aw >= 32.0,
+      "240pt bottom bar at \{sp_n} Spaces: Create New must keep its 32pt (got x=\{ax}, w=\{aw})",
     )
+    let (wx, _, ww, _) = tsp.get(view::Role::Button, label="Space Work 1").rect
+    debug_assert(wx >= dx + dw && wx + ww <= ax && ww >= 10.0, "240pt bottom bar at \{sp_n} Spaces: Space Work 1 sits between them")
     debug_assert(
       tsp.query(view::Role::Button, label="Switch Space") is None,
       "No broken non-AX Switch Space node at \{sp_n} Spaces",
@@ -1589,6 +1613,7 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
     theme=lg::ui_theme,
   )
   tsb.draw()
+  tsb.click(view::Role::Button, label="Create New")
   tsb.click(view::Role::Button, label="New Folder")
   tsb.draw()
   let field_node = tsb.get(view::Role::TextField, label="New Folder Name")
@@ -1678,6 +1703,7 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
   let ime_store = SidebarStore::new(100, fn(_, _) { () }, fn(_, _, _, _) { () })
   let time = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, ime_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
   time.draw()
+  time.click(view::Role::Button, label="Create New")
   time.click(view::Role::Button, label="New Folder")
   time.type_text("kept")
   time.compose("に")
@@ -1688,13 +1714,14 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
   time.key(ui::key_escape)
   debug_assert(!ime_store.new_folder_open.get() && ime_store.new_folder_field.text() == "", "second Escape dismisses creator and clears draft")
 
-  // 2. Closing New Folder via bottom bar toggle button clears validation notice and draft.
+  // 2. Closing New Folder (opened from the foot's Create New, Zen's `+`) via its Cancel clears validation notice and draft.
+  time.click(view::Role::Button, label="Create New")
   time.click(view::Role::Button, label="New Folder")
   time.click(view::Role::Button, label="Create Folder")
   debug_assert(time.find("Enter a folder name") is Some(_), "empty submit shows folder notice")
-  time.click(view::Role::Button, label="New Folder")
-  debug_assert(!ime_store.new_folder_open.get(), "footer toggle closes creator")
-  debug_assert(time.find("Enter a folder name") is None, "footer toggle clears validation notice")
+  time.click(view::Role::Button, label="Cancel")
+  debug_assert(!ime_store.new_folder_open.get(), "Cancel closes creator")
+  debug_assert(time.find("Enter a folder name") is None, "Cancel clears validation notice")
   time.dispose()
 
   // 3. Settings scrolled down to Spaces / Folders: empty-submit banner stays pinned inside visible pane below header.
@@ -1732,6 +1759,7 @@ test "PR #82 R1 Astra probes: CJK IME Escape preserves draft, scrolled Settings 
   let mid_store = SidebarStore::new(102, fn(_, _) { () }, fn(_, _, _, _) { () })
   let tmid = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, mid_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
   tmid.draw()
+  tmid.click(view::Role::Button, label="Create New")
   tmid.click(view::Role::Button, label="New Folder")
   tmid.type_text("ABCD")
   tmid.press("Left")
@@ -2048,9 +2076,13 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
   // Mutual exclusion: opening New Folder closes Folder Context Strip; opening Archive closes New Folder; Escape closes Archive.
   sb_store.active_folder_menu_id.set("fl-1")
   tsb.draw()
+  tsb.act(view::Role::Button, view::Action::Activate, label="Create New")
+  tsb.draw()
   tsb.act(view::Role::Button, view::Action::Activate, label="New Folder")
   tsb.draw()
   debug_assert(sb_store.new_folder_open.get() && sb_store.active_folder_menu_id.get() == "", "New Folder closes active folder strip")
+  tsb.act(view::Role::Button, view::Action::Activate, label="Library")
+  tsb.draw()
   tsb.act(view::Role::Button, view::Action::Activate, label="Archive (1)")
   tsb.draw()
   debug_assert(sb_store.archive_drawer_open.get() && !sb_store.new_folder_open.get(), "Archive tray closes New Folder")
@@ -4220,6 +4252,10 @@ test "Cycle 5: incremental snapshot fast path, active-favorite isolation, O(draf
   t.run_for(250.0)
   debug_assert(t.find("Alpha 1001") is Some(_), "initial tab row mounted")
   debug_assert(store.active_favorite_id.get() == "" && store.active_favorite_url.get() == "", "non-favorite active tab leaves active_favorite empty")
+  // (Zen's page actions show while the pointer is over the sidebar: their star among them)
+  debug_assert(t.query(view::Role::Button, label="Add Favorite") is None, "the star stays out of the resting address field")
+  t.move_to(120.0, 62.0)
+  t.run_for(200.0)
   debug_assert(t.query(view::Role::Button, label="Add Favorite") is Some(_), "non-favorite shows Add Favorite")
   lg::assert_apple_ui(t, label="c5_fast_path_light")
   debug_assert(t.contrast_faults().length() == 0, "c5 light contrast == 0")
@@ -4449,6 +4485,8 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
     fanout_limit=64,
   )
   tsb.run_for(250.0)
+  tsb.move_to(120.0, 62.0)
+  tsb.run_for(200.0)
   debug_assert(tsb.query(view::Role::Button, label="Add Favorite") is Some(_), "https URL shows Add Favorite")
   lg::assert_apple_ui(tsb, label="c7_sidebar_https_light")
   debug_assert(tsb.contrast_faults().length() == 0, "c7 https light contrast == 0")
@@ -4904,4 +4942,500 @@ test "favicon bounded per-(scope, host) shards keep 100-tab Today, 65 same-host 
   debug_assert(text.fanout_faults().length() == 0, "33 shared extension faces must stay <= 64 per signal")
   text.dispose()
   shell_ui::shell_site_icons_clear()
+}
+
+fn zen_parity_snapshot(active_url : String) -> String {
+  "{\"windowId\":\"w-zen\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"faviconScope\":\"p:Zen\",\"activeTabId\":103,\"activeUrl\":\"" +
+  active_url +
+  "\",\"profiles\":[{\"id\":\"Default\",\"name\":\"Personal\"}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-research\",\"name\":\"Research\",\"profileId\":\"Default\"},{\"id\":\"sp-play\",\"name\":\"Media\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"f1\",\"title\":\"GitHub\",\"url\":\"https://github.com/zen-browser/desktop\"},{\"id\":\"f2\",\"title\":\"Linear\",\"url\":\"https://linear.app\"},{\"id\":\"f3\",\"title\":\"Figma\",\"url\":\"https://figma.com\"},{\"id\":\"f4\",\"title\":\"Calendar\",\"url\":\"https://calendar.google.com\"},{\"id\":\"f5\",\"title\":\"Slack\",\"url\":\"https://app.slack.com\"},{\"id\":\"f6\",\"title\":\"Mail\",\"url\":\"https://mail.google.com\"}],\"folders\":[{\"id\":\"fl-docs\",\"name\":\"Design Docs\",\"collapsed\":false}],\"tabs\":[{\"id\":100,\"title\":\"Zen Desktop Repo\",\"url\":\"https://github.com/zen-browser/desktop\",\"spaceId\":\"sp-work\",\"pinned\":true,\"folderId\":\"fl-docs\"},{\"id\":102,\"title\":\"Build Dashboard\",\"url\":\"https://ci.example.com/zan\",\"spaceId\":\"sp-work\",\"pinned\":true},{\"id\":103,\"title\":\"zen-browser/desktop\",\"url\":\"" +
+  active_url +
+  "\",\"spaceId\":\"sp-work\"},{\"id\":104,\"title\":\"Invar GPU Rendering Pipeline\",\"url\":\"https://invar.dev/docs\",\"spaceId\":\"sp-work\"}]}"
+}
+
+/// The 16pt site tile drawn on the row whose words are centred at `row_y`: its left edge.
+fn zen_tile_x(t : ui::Tester, row_y : Double) -> Double {
+  let mut best = -1.0
+  for r in t.drawn_rects() {
+    let (x, y, w, h, _) = r
+    if (w - 16.0).abs() < 0.6 && (h - 16.0).abs() < 0.6 && (y + 8.0 - row_y).abs() < 3.0 {
+      if best < 0.0 || x < best {
+        best = x
+      }
+    }
+  }
+  best
+}
+
+test "Zen 1.25.1b parity: 3x2 Essentials, 14pt folder indent, 2em title fade, hover-revealed Copy URL & Clear beside the hairline, all-Space foot switcher, folded pinned area, 0.985 row press, and unclipped shadows" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(1251, fn(m, p) { calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(zen_parity_snapshot("https://github.com/zen-browser/desktop")))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+    w=240.0,
+    h=780.0,
+    theme=lg::ui_theme,
+    scroll_each_limit=50,
+    fanout_limit=64,
+  )
+  t.run_for(250.0)
+  lg::assert_apple_ui(t, label="zen-parity-light")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-parity-light")
+  debug_assert(t.contrast_faults().length() == 0, "zen parity light contrast == 0")
+
+  // 1. Six Essentials lay out as Zen's grid does: two rows of three, 8pt apart, inside the sidebar, none overlapping.
+  let tiles : Array[(Double, Double, Double, Double)] = []
+  for l in ["GitHub", "Linear", "Figma", "Calendar", "Slack", "Mail"] {
+    tiles.push(t.get(view::Role::Button, label=l).rect)
+  }
+  for k in 0..<6 {
+    let (x, y, w, h) = tiles[k]
+    let (x0, y0, _, _) = tiles[(k / 3) * 3]
+    debug_assert((y - y0).abs() < 0.5 && (h - 46.0).abs() < 0.5, "Essential \{k} shares its row's top and is 46pt tall (y=\{y}, h=\{h})")
+    debug_assert(x >= 7.5 && x + w <= 238.5, "Essential \{k} stays inside the sidebar's 8pt sides (x=\{x}, w=\{w})")
+    if k % 3 > 0 {
+      let (px, _, pw, _) = tiles[k - 1]
+      debug_assert((x - (px + pw) - 8.0).abs() < 0.6, "Essentials stand 8pt apart (gap=\{x - (px + pw)})")
+    } else {
+      debug_assert((x - x0).abs() < 0.5, "each row starts at the same left edge")
+    }
+  }
+  let (_, r1y, _, r1h) = tiles[0]
+  let (_, r2y, _, _) = tiles[3]
+  debug_assert((r2y - (r1y + r1h) - 8.0).abs() < 0.6, "the second row is 8pt under the first (gap=\{r2y - (r1y + r1h)})")
+
+  // 2. A folder's tabs sit Zen's 14pt in under it: the child's tile 14pt right of a top-level pinned tab's.
+  let child_y = match t.find("Zen Desktop Repo") { Some((_, y)) => y; None => panic("folder child row must be drawn") }
+  let top_y = match t.find("Build Dashboard") { Some((_, y)) => y; None => panic("pinned row must be drawn") }
+  let dx = zen_tile_x(t, child_y) - zen_tile_x(t, top_y)
+  debug_assert((dx - 14.0).abs() < 0.6, "folder child tile is indented 14pt (got \{dx})")
+
+  // 2b. A title longer than its row keeps its words whole (never an ellipsis) and fades out over its last 2em
+  //     (Firefox's `--tab-label-mask-size`), the fade ending where the title's room does.
+  let mut long_w = 0.0
+  let mut long_y = -1.0
+  for w in t.words() {
+    let (s, _, y, ww, hh, _) = w
+    if s == "Invar GPU Rendering Pipeline" {
+      long_w = ww
+      long_y = y + hh / 2.0
+    }
+  }
+  let mut fade_end = -1.0
+  for f in t.drawn_fades_across() {
+    let (_, top, h, _, _, soft, zero) = f
+    if (soft - 27.5).abs() < 0.01 && top <= long_y && top + h >= long_y {
+      fade_end = zero
+    }
+  }
+  debug_assert(long_w > 190.0, "a long title is laid out whole, never cut to an ellipsis (w=\{long_w})")
+  debug_assert(fade_end > 225.0 && fade_end < 232.0, "a long title fades out over 2em at its room's end (fade_end=\{fade_end})")
+
+  // 3. At rest the address field shows only its site and host; with the pointer anywhere over the sidebar Site Settings
+  //    and the star come in, and Clear takes the separator's end with the hairline stopped before it.
+  //    (Address-bar Copy URL is deferred to Batch 2 C++ `copyCurrentUrl` RPC to share `kDesktopSharingHubEnabled`.)
+  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "Copy Current URL deferred to host RPC")
+  debug_assert(t.query(view::Role::Button, label="Site Settings") is None, "no Site Settings at rest (never a clear, pressable one)")
+  debug_assert(t.query(view::Role::Button, label="Clear Today tabs") is None, "no Clear at rest")
+  t.move_to(120.0, 700.0)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="Copy Current URL") is None, "Copy Current URL stays off until host copyCurrentUrl RPC lands")
+  debug_assert(t.query(view::Role::Button, label="Site Settings") is Some(_), "hovering the sidebar reveals Site Settings")
+  let (cx, cy, _, ch) = t.get(view::Role::Button, label="Clear Today tabs").rect
+  let mut line_end = -1.0
+  for r in t.drawn_rects() {
+    let (x, y, w, h, _) = r
+    if (h - 1.0).abs() < 0.3 && w > 80.0 && y > cy && y < cy + ch {
+      line_end = x + w
+    }
+  }
+  debug_assert(line_end > 0.0 && line_end <= cx - 4.0, "the hairline ends before Clear, never under it (line_end=\{line_end}, clear_x=\{cx})")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-parity-hover")
+  debug_assert(t.contrast_faults().length() == 0, "hovered sidebar contrast == 0")
+  t.click(view::Role::Button, label="Site Settings")
+  debug_assert(calls.contains("createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fgithub.com\"}"), "Site Settings opens the site's settings")
+  t.move_to(400.0, 300.0)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="Site Settings") is None, "leaving the sidebar unmounts Site Settings")
+  debug_assert(t.query(view::Role::Button, label="Clear Today tabs") is None, "leaving the sidebar unmounts Clear")
+  t.move_to(120.0, 700.0)
+  t.run_for(250.0)
+  t.click(view::Role::Button, label="Clear Today tabs")
+  debug_assert(calls.contains("archiveTab:{\"id\":104}") && !calls.contains("archiveTab:{\"id\":103}"), "Clear archives the Today tabs but the shown one")
+
+  // 4. The foot shows every Space (the open one too) and a press switches; the Space's name heads the pinned area.
+  for lbl in ["Space Work", "Space Research", "Space Media", "Library", "Create New"] {
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label=lbl).rect
+    debug_assert(bx >= 0.0 && bx + bw <= 240.0 && by + bh <= 780.0 - 5.5, "foot control '\{lbl}' sits inside the sidebar's 6pt foot")
+  }
+  t.click(view::Role::Button, label="Space Research")
+  debug_assert(calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"sp-research\"}"), "a foot Space switches")
+  debug_assert(t.find("Work") is Some(_), "the Space's name heads the pinned area")
+  t.click(view::Role::Button, label="Hide Pinned Tabs of Work")
+  t.run_for(300.0)
+  debug_assert(t.find("Build Dashboard") is None && t.find("Design Docs") is None, "the Space's name folds the pinned area away")
+  t.click(view::Role::Button, label="Show Pinned Tabs of Work")
+  t.run_for(300.0)
+  debug_assert(t.find("Build Dashboard") is Some(_) && t.find("Design Docs") is Some(_), "and back")
+
+  // 5. A pressed row sinks to Zen's 0.985 (its wash 1.5% narrower), back at rest after.
+  let act_y = match t.find("zen-browser/desktop") { Some((_, y)) => y; None => panic("active row must be drawn") }
+  let wash_w = fn() -> Double {
+    let mut out = 0.0
+    for r in t.drawn_rects() {
+      let (_, y, w, h, _) = r
+      if h > 34.0 && h < 37.0 && (y + h / 2.0 - act_y).abs() < 2.0 && w > out {
+        out = w
+      }
+    }
+    out
+  }
+  let w_rest = wash_w()
+  t.button_down(160.0, act_y, 0)
+  t.run_for(150.0)
+  let w_down = wash_w()
+  debug_assert(w_rest > 200.0 && (w_down / w_rest - 0.985).abs() < 0.004, "pressed row scales to 0.985 (rest=\{w_rest}, down=\{w_down})")
+  t.button_up(160.0, act_y, 0)
+  t.run_for(150.0)
+  debug_assert((wash_w() - w_rest).abs() < 0.5, "released row is back at rest")
+
+  // 6. The menus (a tab's, the Library) keep their shadows inside the window.
+  store.context_menu_anchor_y.set(340.0)
+  store.context_menu_target_id.set("103")
+  store.context_menu_kind.set("tab")
+  t.run_for(250.0)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-parity-tab-menu")
+  t.key(ui::key_escape)
+  t.click(view::Role::Button, label="Library")
+  t.run_for(250.0)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-parity-library-menu")
+  lg::set_dark(Some(true))
+  t.draw()
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-parity-library-menu-dark")
+  debug_assert(t.contrast_faults().length() == 0, "zen parity dark contrast == 0")
+  lg::set_dark(Some(false))
+  t.dispose()
+
+  // 7. A blank page has no Copy URL even while the sidebar is hovered.
+  let blank = SidebarStore::new(1252, fn(_, _) { () }, fn(_, _, _, _) { () })
+  blank.apply_snapshot(parse_snapshot_json(zen_parity_snapshot("about:blank")))
+  let tb = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, blank) }, w=240.0, h=780.0, theme=lg::ui_theme)
+  tb.move_to(120.0, 300.0)
+  tb.run_for(250.0)
+  debug_assert(tb.query(view::Role::Button, label="Copy Current URL") is None, "about:blank never offers Copy URL")
+  tb.dispose()
+
+  // 8. The floating URL bar keeps its shadow inside the overlay window, its selected row Zen's accent pill.
+  let ov = SidebarStore::new(1253, fn(_, _) { () }, fn(_, _, _, _) { () })
+  ov.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-zov\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":103,\"activeUrl\":\"https://github.com/zen-browser/desktop\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":103,\"title\":\"zen-browser/desktop\",\"url\":\"https://github.com/zen-browser/desktop\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"zen\"}}",
+  ))
+  let tov = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ov) }, w=780.0, h=500.0, theme=lg::ui_theme)
+  ov.omnibox_result_seq.set(1)
+  ov.omnibox_result_query.set("zen")
+  ov.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "Zen Browser Docs", url: "https://docs.zen-browser.app", subtitle: "docs.zen-browser.app", fill_into_edit: "https://docs.zen-browser.app", relevance: 1100 },
+    OmniMatchItem::{ category: "search", title: "Search Google for \"zen\"", url: "https://google.com/search?q=zen", subtitle: "Google Search", fill_into_edit: "zen", relevance: 1000 },
+  ])
+  ov.overlay_selected_index.set(1)
+  tov.run_for(300.0)
+  tov.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-floating-urlbar-light")
+  debug_assert(tov.contrast_faults().length() == 0, "floating URL bar light contrast == 0 (white words on the accent pill)")
+  lg::set_dark(Some(true))
+  tov.draw()
+  tov.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zen-floating-urlbar-dark")
+  debug_assert(tov.contrast_faults().length() == 0, "floating URL bar dark contrast == 0")
+  lg::set_dark(Some(false))
+  tov.dispose()
+}
+
+test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame click guard, 240x320 menu corner+shadow, 16/32-Space bounded strip + overflow picker, and New Space focus" {
+  // 1. Exact ShouldCopyTabUrl parity for Chromium NTP and about:blank variants.
+  for bad_url in [
+    "",
+    "about:blank",
+    "about:blank/",
+    "about:blank?foo=1",
+    "about:blank#frag",
+    "chrome://newtab",
+    "chrome://newtab/",
+    "chrome://new-tab-page/",
+    "chrome://new-tab-page?x=1",
+    "chrome://new-tab-page-third-party/",
+    "chrome-native://newtab",
+  ] {
+    debug_assert(!shell_ui::shell_url_copyable(bad_url), "must reject non-copyable URL '\{bad_url}'")
+  }
+  debug_assert(shell_ui::shell_url_copyable("https://example.org/?a=1"), "https URL must be copyable")
+  let ntp_calls : Array[String] = []
+  let ntp_store = SidebarStore::new(14801, fn(m, p) { ntp_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  ntp_store.apply_snapshot(parse_snapshot_json(zen_parity_snapshot("chrome://new-tab-page/")))
+  let tntp = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, ntp_store) }, w=240.0, h=780.0, theme=lg::ui_theme)
+  tntp.move_to(120.0, 300.0)
+  tntp.run_for(250.0)
+  debug_assert(tntp.query(view::Role::Button, label="Copy Current URL") is None, "chrome://new-tab-page/ must hide Copy Current URL")
+  debug_assert(tntp.query(view::Role::Button, label="Site Settings") is None, "chrome://new-tab-page/ must hide Site Settings")
+  tntp.dispose()
+
+  // 2. Fade-in first-frame click & hold-across-fade-in guard on Clear Today tabs, Site Settings, and Favorite Star
+  //    (with default strict corner gate ON across press/hold/release frames!).
+  let calls : Array[String] = []
+  let store = SidebarStore::new(14802, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(zen_parity_snapshot("https://github.com/zen-browser/desktop")))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=780.0, theme=lg::ui_theme)
+  // Discover coordinates while settled, then leave sidebar completely.
+  t.move_to(120.0, 300.0)
+  t.run_for(250.0)
+  let (clx, cly, clw, clh) = t.get(view::Role::Button, label="Clear Today tabs").rect
+  let (stx, sty, stw, sth) = t.get(view::Role::Button, label="Remove Favorite").rect
+  let (six, siy, siw, sih) = t.get(view::Role::Button, label="Site Settings").rect
+  t.move_to(400.0, 300.0)
+  t.run_for(250.0)
+  debug_assert(t.query(view::Role::Button, label="Clear Today tabs") is None, "Clear unmounted outside sidebar")
+  calls.clear()
+  // Re-enter directly on Clear coordinates and click on frame 1 (alpha < 0.5) -> ZERO archiveTab!
+  t.move_to(clx + clw / 2.0, cly + clh / 2.0)
+  t.draw()
+  t.button_down(clx + clw / 2.0, cly + clh / 2.0, 0)
+  t.button_up(clx + clw / 2.0, cly + clh / 2.0, 0)
+  t.draw()
+  debug_assert(calls.length() == 0, "first-frame Clear click must be suppressed: " + calls.join(","))
+  // Leave and re-enter, press down during fade-in and hold past 150ms -> STILL suppressed!
+  t.move_to(400.0, 300.0)
+  t.run_for(250.0)
+  t.move_to(clx + clw / 2.0, cly + clh / 2.0)
+  t.draw()
+  t.button_down(clx + clw / 2.0, cly + clh / 2.0, 0)
+  t.run_for(250.0)
+  t.button_up(clx + clw / 2.0, cly + clh / 2.0, 0)
+  t.draw()
+  debug_assert(calls.length() == 0, "hold-across-fade-in Clear click must be suppressed: " + calls.join(","))
+  // Now already visible (alpha >= 0.5): normal click archives tab 104!
+  t.click(view::Role::Button, label="Clear Today tabs")
+  debug_assert(calls.contains("archiveTab:{\"id\":104}"), "visible Clear click archives Today tab 104")
+  // Same frame-1 click AND 250ms hold-across-fade-in guard for Remove Favorite star (default strict corner gate ON!).
+  calls.clear()
+  t.move_to(400.0, 300.0)
+  t.run_for(250.0)
+  t.move_to(stx + stw / 2.0, sty + sth / 2.0)
+  t.draw()
+  t.button_down(stx + stw / 2.0, sty + sth / 2.0, 0)
+  t.button_up(stx + stw / 2.0, sty + sth / 2.0, 0)
+  t.draw()
+  debug_assert(calls.length() == 0, "first-frame Remove Favorite click must be suppressed: " + calls.join(","))
+  t.move_to(400.0, 300.0)
+  t.run_for(250.0)
+  t.move_to(stx + stw / 2.0, sty + sth / 2.0)
+  t.draw()
+  t.button_down(stx + stw / 2.0, sty + sth / 2.0, 0)
+  t.run_for(250.0)
+  t.button_up(stx + stw / 2.0, sty + sth / 2.0, 0)
+  t.draw()
+  debug_assert(calls.length() == 0, "hold-across-fade-in Remove Favorite must NOT emit removeFavorite: " + calls.join(","))
+  // Steady-state press+hold+release on right address action (Site Settings & Star) must pass default corner gate AND emit!
+  t.button_down(six + siw / 2.0, siy + sih / 2.0, 0)
+  t.run_for(60.0)
+  t.run_for(80.0)
+  t.button_up(six + siw / 2.0, siy + sih / 2.0, 0)
+  t.run_for(120.0)
+  debug_assert(calls.contains("createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fgithub.com\"}"), "steady Site Settings press emits & passes corner gate")
+  calls.clear()
+  t.click(view::Role::Button, label="Remove Favorite")
+  debug_assert(calls.contains("removeFavorite:{\"id\":\"f1\"}"), "steady Remove Favorite pointer click emits removeFavorite")
+  calls.clear()
+  // Focus via keyboard Tab traversal (desktop pointer click does not steal keyboard focus), then press Enter.
+  for _ in 0..<25 {
+    match t.focused() {
+      Some(s) if s.label == "Remove Favorite" => break
+      _ => t.key(ui::key_tab)
+    }
+  }
+  t.key(ui::key_enter)
+  debug_assert(calls.contains("removeFavorite:{\"id\":\"f1\"}"), "steady Remove Favorite keyboard Enter emits removeFavorite")
+  t.run_for(200.0)
+  t.dispose()
+  // Also verify Add Favorite on an unfavorited page suppresses frame-1 hold and fires when settled.
+  let uf_calls : Array[String] = []
+  let uf_store = SidebarStore::new(14804, fn(m, p) { uf_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  uf_store.apply_snapshot(parse_snapshot_json(zen_parity_snapshot("https://example.org/unfavorited")))
+  let tuf = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, uf_store) }, w=240.0, h=780.0, theme=lg::ui_theme)
+  tuf.move_to(120.0, 300.0)
+  tuf.run_for(250.0)
+  let (ax, ay, aw, ah) = tuf.get(view::Role::Button, label="Add Favorite").rect
+  tuf.move_to(400.0, 300.0)
+  tuf.run_for(250.0)
+  uf_calls.clear()
+  tuf.move_to(ax + aw / 2.0, ay + ah / 2.0)
+  tuf.draw()
+  tuf.button_down(ax + aw / 2.0, ay + ah / 2.0, 0)
+  tuf.run_for(250.0)
+  tuf.button_up(ax + aw / 2.0, ay + ah / 2.0, 0)
+  tuf.draw()
+  debug_assert(uf_calls.length() == 0, "hold-across-fade-in Add Favorite must NOT emit addFavorite: " + uf_calls.join(","))
+  tuf.click(view::Role::Button, label="Add Favorite")
+  debug_assert(uf_calls.contains("addFavorite:{}"), "steady Add Favorite pointer click emits addFavorite")
+  uf_calls.clear()
+  for _ in 0..<25 {
+    match tuf.focused() {
+      Some(s) if s.label == "Add Favorite" => break
+      _ => tuf.key(ui::key_tab)
+    }
+  }
+  tuf.key(ui::key_enter)
+  debug_assert(uf_calls.contains("addFavorite:{}"), "steady Add Favorite keyboard Enter emits addFavorite")
+  tuf.run_for(200.0)
+  tuf.dispose()
+
+  // 3. Short 240x320 window tab context menu passes default corner gate AND 2.5 sigma viewport shadow clip!
+  let short_calls : Array[String] = []
+  let sshort = SidebarStore::new(14803, fn(m, p) { short_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  sshort.apply_snapshot(parse_snapshot_json(zen_parity_snapshot("https://github.com/zen-browser/desktop")))
+  let ts = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sshort) }, w=240.0, h=320.0, theme=lg::ui_theme)
+  sshort.context_menu_anchor_y.set(140.0)
+  sshort.context_menu_target_id.set("103")
+  sshort.context_menu_kind.set("tab")
+  ts.run_for(250.0)
+  ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="pr148-r2-short-240x320-menu")
+  ts.dispose()
+
+  // 4. 16-Space and 32-Space 240pt sidebar stay under default fanout_limit=64, never clip foot buttons, and switch S0 & last Space!
+  for total_spaces in [16, 32] {
+    let sp_calls : Array[String] = []
+    let sp_store = SidebarStore::new(14810 + total_spaces, fn(m, p) { sp_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let mut sp_json = "["
+    for i in 0..<total_spaces {
+      if i > 0 { sp_json = sp_json + "," }
+      sp_json = sp_json + "{\"id\":\"s\{i}\",\"name\":\"S\{i}\",\"profileId\":\"Default\"}"
+    }
+    sp_json = sp_json + "]"
+    sp_store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"w-sp-\{total_spaces}\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"s0\",\"activeTabId\":1,\"activeUrl\":\"https://example.org/\",\"sidebarWidth\":240,\"spaces\":" + sp_json + ",\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.org/\",\"spaceId\":\"s0\"}]}",
+    ))
+    let tsp = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sp_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    tsp.run_for(250.0)
+    let (lx, _, lw, _) = tsp.get(view::Role::Button, label="Library").rect
+    let (rx, _, _, _) = tsp.get(view::Role::Button, label="Create New").rect
+    let (s0x, _, s0w, _) = tsp.get(view::Role::Button, label="Space S0").rect
+    let (mx, _, mw, _) = tsp.get(view::Role::Button, label="More Spaces").rect
+    debug_assert(s0x >= lx + lw && s0x + s0w <= rx, "\{total_spaces} Spaces: Space S0 stays inside foot strip (x=\{s0x}, w=\{s0w}, strip=\{lx + lw}..\{rx})")
+    debug_assert(mx >= lx + lw && mx + mw <= rx, "\{total_spaces} Spaces: More Spaces stays inside foot strip (x=\{mx}, w=\{mw}, strip=\{lx + lw}..\{rx})")
+    tsp.click(view::Role::Button, label="More Spaces")
+    tsp.run_for(250.0)
+    tsp.assert_shadow_clip(sigma=2.5, include_viewport=true, label="pr148-r2-more-spaces-\{total_spaces}")
+    // Click an overflowed Space (S7 is not in the bottom bar S0..S6), then scroll to the last Space (S15/S31) and click it!
+    tsp.click(view::Role::Button, label="Space S7")
+    debug_assert(sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s7\"}"), "\{total_spaces} Spaces: More Spaces picker switches overflow Space S7")
+    let last_idx = total_spaces - 1
+    tsp.click(view::Role::Button, label="More Spaces")
+    tsp.run_for(250.0)
+    let (mx_c, my_c, mw_c, mh_c) = tsp.get(view::Role::Region, label="Sidebar Context Menu").rect
+    for _ in 0..<20 {
+      tsp.wheel(mx_c + mw_c / 2.0, my_c + mh_c / 2.0, 240.0)
+      tsp.draw()
+    }
+    tsp.click(view::Role::Button, label="Space S\{last_idx}")
+    debug_assert(sp_calls.contains("showProfileInWindow:{\"id\":\"Default\",\"spaceId\":\"s\{last_idx}\"}"), "\{total_spaces} Spaces: scrolling More Spaces picker reaches & switches last Space S\{last_idx}")
+    tsp.dispose()
+  }
+
+  // 5. Create New -> New Space opens inline sidebar creator (isolated sidebar_new_space_field):
+  //    (a) survives passive same-Profile snapshot updates (background tab title change),
+  //    (b) deduplicates double-Enter / double-click while in-flight,
+  //    (c) ignores stale ok reply from a cancelled session so a reopened draft ("Travel") stays intact,
+  //    (d) preserves draft on error and allows retry until ok closes & clears.
+  let ns_calls : Array[String] = []
+  let ns_req : signals::Ref[Int64] = ui::ref_new(200L)
+  let ns_store_ref : signals::Ref[Option[SidebarStore]] = ui::ref_new(None)
+  let ns_store = SidebarStore::new(
+    14850,
+    fn(m, p) {
+      ns_calls.push(m + ":" + p)
+      let rid = ns_req.v
+      ns_req.v = rid + 1L
+      match ns_store_ref.v {
+        Some(st) => st.track_invoke(rid, m)
+        None => ()
+      }
+    },
+    fn(_, _, _, _) { () },
+  )
+  ns_store_ref.v = Some(ns_store)
+  ns_store.apply_snapshot(parse_snapshot_json(zen_parity_snapshot("https://github.com/zen-browser/desktop")))
+  let tns = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, ns_store) }, w=240.0, h=780.0, theme=lg::ui_theme)
+  tns.draw()
+  // (a) Background tab title snapshot mid-typing preserves "Research" -> "Research Lab".
+  tns.click(view::Role::Button, label="Create New")
+  tns.click(view::Role::Button, label="New Space")
+  tns.draw()
+  debug_assert(ns_store.new_space_open.get(), "Create New -> New Space opens inline sidebar Space creator")
+  tns.type_text("Research")
+  // Deliver a realistic full snapshot (same Profile & Space, overlay closed, background tab title changed).
+  let mut snap_updated = zen_parity_snapshot("https://github.com/zen-browser/desktop")
+  snap_updated = snap_updated.replace("Pull requests", "Pull requests (3)")
+  ns_store.apply_snapshot(parse_snapshot_json(snap_updated))
+  tns.draw()
+  debug_assert(
+    ns_store.sidebar_new_space_field.text() == "Research",
+    "same-Profile background tab snapshot must NOT clear inline New Space draft (got '\{ns_store.sidebar_new_space_field.text()}')",
+  )
+  tns.type_text(" Lab")
+  debug_assert(ns_store.sidebar_new_space_field.text() == "Research Lab", "continued typing produces 'Research Lab'")
+  // (b) Double Enter + Create Space click while in-flight emits ONLY ONE createSpace RPC!
+  ns_calls.clear()
+  let req_rl = ns_req.v
+  tns.key(ui::key_enter)
+  tns.key(ui::key_enter)
+  tns.click(view::Role::Button, label="Create Space")
+  let mut rl_count = 0
+  for c in ns_calls {
+    if c == "createSpace:{\"name\":\"Research Lab\"}" { rl_count += 1 }
+  }
+  debug_assert(rl_count == 1, "in-flight guard must emit exactly 1 createSpace RPC (got \{rl_count}): " + ns_calls.join(","))
+  ns_store.handle_invoke_reply(req_rl, true, "true")
+  tns.draw()
+  debug_assert(!ns_store.new_space_open.get() && ns_store.sidebar_new_space_field.text() == "", "ok reply closes & clears inline creator")
+  // (c) Submit "Work", Escape, reopen and type "Travel"; late ok reply for "Work" MUST NOT wipe or close "Travel"!
+  tns.click(view::Role::Button, label="Create New")
+  tns.click(view::Role::Button, label="New Space")
+  tns.draw()
+  tns.type_text("Work")
+  let req_work = ns_req.v
+  tns.key(ui::key_enter)
+  tns.key(ui::key_escape)
+  debug_assert(!ns_store.new_space_open.get(), "Escape dismisses inline New Space creator")
+  tns.click(view::Role::Button, label="Create New")
+  tns.click(view::Role::Button, label="New Space")
+  tns.draw()
+  tns.type_text("Travel")
+  ns_store.handle_invoke_reply(req_work, true, "true")
+  tns.draw()
+  debug_assert(
+    ns_store.new_space_open.get() && ns_store.sidebar_new_space_field.text() == "Travel",
+    "stale createSpace ok reply must NOT close or clear reopened 'Travel' draft",
+  )
+  // (d) Failed reply keeps draft open and unlocks retry; retry ok closes cleanly.
+  ns_calls.clear()
+  let req_fail = ns_req.v
+  tns.key(ui::key_enter)
+  ns_store.handle_invoke_reply(req_fail, false, "\"disk_write_failed\"")
+  tns.draw()
+  debug_assert(ns_store.new_space_open.get() && ns_store.sidebar_new_space_field.text() == "Travel", "failed reply keeps 'Travel' draft open")
+  let req_retry = ns_req.v
+  tns.key(ui::key_enter)
+  debug_assert(ns_calls.length() == 2, "failed reply unlocks retry submit (got \{ns_calls.length()})")
+  ns_store.handle_invoke_reply(req_retry, true, "true")
+  tns.draw()
+  debug_assert(!ns_store.new_space_open.get() && ns_store.sidebar_new_space_field.text() == "", "retry ok reply closes & clears")
+  tns.dispose()
+
+  // 6. Normal Settings (`scope="all"`) preserves initial keyboard focus on Filter Settings!
+  let ov_all = SidebarStore::new(14851, fn(_, _) { () }, fn(_, _, _, _) { () })
+  ov_all.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-set\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"activeUrl\":\"https://example.org/\",\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.org/\",\"spaceId\":\"sp-work\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\"}}",
+  ))
+  let tov_all = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ov_all) }, w=780.0, h=560.0, theme=lg::ui_theme)
+  tov_all.run_for(250.0)
+  tov_all.type_text("Space")
+  debug_assert(tov_all.get(view::Role::TextField, label="Filter Settings").value == "Space", "normal Settings keeps initial focus on Filter Settings")
+  tov_all.dispose()
 }

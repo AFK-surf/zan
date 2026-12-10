@@ -25,8 +25,8 @@ pub fn shell_palette_ink_quiet() -> Int64 {
 ///| The one palette placeholder (Arc's Cmd+T and Cmd+K bars read the same).
 pub let PALETTE_PLACEHOLDER : String = "Search or Enter URL…"
 
-///| Row height of the palette (Arc's ~48pt single-line rows).
-pub let PALETTE_ROW_H : Double = 48.0 // SP_48
+///| Row height of the palette: Zen's `--urlbarview-row-min-height` (45px), 4pt apart (its rows' 2px borders).
+pub let PALETTE_ROW_H : Double = 45.0
 
 ///| Selected-row fill: the active Space's color, deepened toward black until white text on it reaches 4.5:1
 ///| (Arc fills the selected row with the Space theme color). Always opaque.
@@ -34,12 +34,16 @@ pub fn shell_palette_selected(model : ShellModel) -> Int64 {
   shell_palette_fill_for(shell_space_accent(model))
 }
 
-///| The selected-row fill for an accent (see `shell_palette_selected`).
-///| Softly tempers chroma toward a calm neutral slate (Arc's understated Space-tinted selection pill) and
-///| deepens until white text reaches 4.5:1 contrast.
+///| The selected-row fill for an accent (see `shell_palette_selected`): Zen's selected result, its accent button
+///| color (a neutral Space's is Zen's default blue), over the dark card at 42% in dark, deepened in light until white
+///| text reaches 4.5:1 (Zen's own light blue does not).
 pub fn shell_palette_fill_for(accent : Int64) -> Int64 {
   let raw = (accent & 0xFFFFFF00L) | 0xFFL
-  let base = shell_mix(raw, 0x3A3A3EFFL, 0.16)
+  let ch = fn(shift : Int) -> Int64 { (raw >> shift) & 0xFFL }
+  let hi = if ch(24) > ch(16) { if ch(24) > ch(8) { ch(24) } else { ch(8) } } else if ch(16) > ch(8) { ch(16) } else { ch(8) }
+  let lo = if ch(24) < ch(16) { if ch(24) < ch(8) { ch(24) } else { ch(8) } } else if ch(16) < ch(8) { ch(16) } else { ch(8) }
+  let hue = if hi - lo < 48L { 0x3B82F6FFL } else { raw }
+  let base = if lg::is_dark() { shell_mix(0x1A1A1AFFL, hue, 0.42) } else { hue }
   let mut c = base
   let mut i = 0
   while i < 12 && ui::contrast_ratio(c, 0xFFFFFFFFL) < 4.5 {
@@ -69,11 +73,11 @@ pub fn shell_palette_field_row(
     let _ = in_row
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .height(view::Live::Is(Some(SP_48 + SP_4)))
+    .height(view::Live::Is(Some(62.0)))
     .rigid()
     .gap(view::Live::Is(SP_12))
-    // Leading SP_16 matches `rows` (SP_4) + `row` (SP_12) = SP_16 so the input icon aligns with row favicons.
-    .padding(view::Live::Is((SP_16, SP_0, SP_10, SP_0)))
+    // Leading 20pt matches `rows` (12) + `row` (8) so the input icon sits on the rows' 24pt icon rail.
+    .padding(view::Live::Is((SP_20, SP_0, SP_10, SP_0)))
     setup(in_row)
     let has_site = fn() -> Bool {
       let h = leading_host()
@@ -138,8 +142,9 @@ pub fn shell_palette_field_row(
             (lg::hairline_w, if lg::is_dark() { 0xFFFFFF18L } else { 0x00000010L })
           }))
           .shadow(view::Live::By(fn() {
-            if lg::is_dark() { (SP_6, SP_2, 0x00000030L) } else { (SP_6, SP_2, 0x00000012L) }
+            if lg::is_dark() { (2.0, 1.0, 0x00000030L) } else { (2.0, 1.0, 0x00000012L) }
           }))
+          .shadow_outside(view::Live::Is(true))
           shell_press(face, fn() { btn.pressed() })
           shell_focus_ring(face, fn() { btn.focus_shown() }, SP_16)
           let _ = shell_icon(face, ICON_INFO, size=IC_MD, color_by=fn() { lg::surface().ink_secondary })
@@ -149,14 +154,14 @@ pub fn shell_palette_field_row(
   })
 }
 
-///| Hairline under the field (inset like Arc's).
+///| Hairline under the field (Zen's, 10pt in from the card's sides: 7% ink).
 pub fn shell_palette_rule(parent : view::View) -> Unit {
   let _ = parent.box(fn(rule : view::View) -> Unit {
     let _ = rule
-    .height(view::Live::Is(Some(lg::hairline_w)))
+    .height(view::Live::Is(Some(1.0)))
     .rigid()
-    .margin(view::Live::Is((SP_8, SP_0, SP_8, SP_6)))
-    .ground(view::Live::By(fn() { lg::surface().separator }))
+    .margin(view::Live::Is((SP_10, SP_0, SP_10, SP_10)))
+    .ground(view::Live::By(fn() { if lg::is_dark() { 0xFFFFFF14L } else { 0x00000012L } }))
   })
 }
 
@@ -213,7 +218,7 @@ pub fn shell_palette_row(
   selected : () -> Bool,
   on_press : () -> Unit,
   on_point : () -> Unit,
-  radius~ : Double = SP_10,
+  radius~ : Double = SP_6,
 ) -> view::View {
   let white = 0xFFFFFFFFL
   let row_v = headless::button(
@@ -230,8 +235,8 @@ pub fn shell_palette_row(
       .height(view::Live::Is(Some(PALETTE_ROW_H)))
       .rigid()
       .lays_out_alone()
-      // SP_12 each side inside SP_4 row container = SP_16 total inset, matching the input icon's exact rail.
-      .padding(view::Live::Is((SP_12, SP_0, SP_12, SP_0)))
+      // (Zen: `--urlbarview-row-padding-inline` 8pt, the 24pt icon box, the title 12pt on; the arrow badge 16pt in)
+      .padding(view::Live::Is((SP_8, SP_0, SP_16, SP_0)))
       .gap(view::Live::Is(SP_12))
       .radius(view::Live::Is(radius))
       .ground(view::Live::By(fn() { if selected() { shell_palette_selected(model) } else { 0L } }))
@@ -254,7 +259,7 @@ pub fn shell_palette_row(
           let _ = t1.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(1.0)).cut()
           let _ = <ui::Text
             in={t1}
-            size={TX_CALLOUT}
+            size={14.0}
             weight={500}
             color_by=>{if selected() { white } else { lg::surface().ink }}
             text_by=>{(spec.title)()}
@@ -264,38 +269,39 @@ pub fn shell_palette_row(
           let _ = t2.min_width(view::Live::Is(Some(SP_0))).shrink(view::Live::Is(10.0)).cut()
           let _ = <ui::Text
             in={t2}
-            size={TX_BODY}
-            color_by=>{if selected() { white } else { shell_palette_ink_quiet() }}
+            size={14.0}
+            weight={500}
+            color_by=>{if selected() { white } else if lg::is_dark() { 0xAAAAAAFFL } else { 0x4A4A4AFFL }}
             text_by=>{(spec.detail)()}
           />.allow_ellipsis(view::Live::Is(true))
         })
       })
       row.show(fn() { (spec.action)() != "" }, fn(act : view::View) -> Unit {
-        let _ = act.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_12)).rigid()
-        // In a narrow window the title keeps the room: the arrow pill alone says there is an action.
+        // Zen's switch-tab action: 13pt semibold (its 0.93 of 14) in the quiet ink, white when selected, then its
+        // `urlbar-arrow`: a 19.5pt rounded square of that ink with the arrow cut out of it.
+        let _ = act.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(9.5)).rigid()
+        // In a narrow window the title keeps the room: the arrow badge alone says there is an action.
         act.show(fn() { !shell_palette_compact(act) }, fn(at : view::View) -> Unit {
           let _ = at.rigid()
           let _ = <ui::Text
             in={at}
-            size={TX_CALLOUT}
-            weight={500}
+            size={13.0}
+            weight={600}
             color_by=>{if selected() { white } else { shell_palette_ink_quiet() }}
             text_by=>{(spec.action)()}
           />
         })
         let _ = act.box(fn(pill : view::View) -> Unit {
           let _ = pill
-          .width(view::Live::Is(Some(SP_32)))
-          .height(view::Live::Is(Some(SP_32)))
+          .width(view::Live::Is(Some(19.5)))
+          .height(view::Live::Is(Some(19.5)))
           .rigid()
           .center()
-          .radius(view::Live::Is(SP_6))
+          .radius(view::Live::Is(2.5))
           .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() {
-            if selected() { 0x00000024L } else { lg::surface().card_secondary }
-          }))
-          let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=IC_LG, color_by=fn() {
-            if selected() { white } else { shell_palette_ink_quiet() }
+          .ground(view::Live::By(fn() { if selected() { white } else { shell_palette_ink_quiet() } }))
+          let _ = shell_icon(pill, ICON_ARROW_RIGHT, size=SP_16, color_by=fn() {
+            if selected() { shell_palette_selected(model) } else if lg::is_dark() { 0x1A1A1AFFL } else { white }
           })
         })
       })

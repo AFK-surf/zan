@@ -5,6 +5,7 @@
 ///| Everything on the frame (tab rows, the address field, favorites) is a translucent white wash over the tint,
 ///| so a Space change recolors the whole frame at once.
 
+import "dmath"
 import "headless"
 import "lg"
 import "motion"
@@ -41,6 +42,8 @@ pub let TX_CALLOUT : Double = 15.0
 pub let TX_HEADLINE : Double = 17.0
 pub let TX_TITLE3 : Double = 22.0
 pub let TX_TITLE1 : Double = 28.0
+///| A sidebar row's words (tab titles, the address, folders, New Tab): Zen's 13.75px tab font on macOS.
+pub let TX_ROW : Double = 13.75
 
 ///| Icon glyph sizes (pt).
 pub let IC_SM : Double = 12.0
@@ -51,10 +54,18 @@ pub let IC_LG : Double = 20.0
 pub let SHELL_FRAME_GAP : Double = SP_8
 ///| Height of the sidebar's top row (traffic lights + navigation buttons) and of the compact toolbar.
 pub let SHELL_TOP_ROW_H : Double = SP_40
-///| Address field height (sidebar and compact toolbar).
-pub let SHELL_ADDRESS_H : Double = SP_32
-///| Sidebar row height (tabs, folders, New Tab).
-pub let SHELL_ROW_H : Double = SP_32
+///| Address field height (sidebar and compact toolbar): Zen's `--urlbar-height` (36px).
+pub let SHELL_ADDRESS_H : Double = 36.0
+///| Sidebar row wash height (tabs, folders, New Tab): Zen's `--tab-min-height` (36px).
+pub let SHELL_ROW_H : Double = 36.0
+///| A sidebar row's slot: its 36pt wash and Zen's 2pt `--tab-margin-block` above and below it (40pt step).
+pub let SHELL_ROW_SLOT_H : Double = 40.0
+///| Zen's sidebar corner (`--border-radius-medium`: 14px under macOS's `superellipse(1.3)`): tab rows, the address
+///| field, Essentials, folders. Invar draws a corner smooth 1.25 of its radius out (superellipse 1.5), so its 12 (the
+///| ladder's block corner) is the drawn match for Zen's.
+pub let SHELL_ROW_R : Double = 12.0
+///| How far a folder's rows sit in under its name (Zen's `--zen-folder-indent`).
+pub let SHELL_FOLDER_INDENT : Double = 14.0
 ///| (Frame measures built from the tokens live here, after them: a file's globals are made in order, another
 ///| file's may be made before these tokens are.)
 ///| How far the split divider's drag target reaches past the 6pt gap over each card (24pt in all). Little over the
@@ -84,12 +95,17 @@ pub fn shell_mix(a : Int64, b : Int64, t : Double) -> Int64 {
   mix_channel(a, b, 24, t) | mix_channel(a, b, 16, t) | mix_channel(a, b, 8, t) | (a & 0xFFL)
 }
 
+///| Mixes two `0xRRGGBBAA` colors alpha and all (a translucent wash easing into another, as CSS transitions it).
+pub fn shell_mix_rgba(a : Int64, b : Int64, t : Double) -> Int64 {
+  mix_channel(a, b, 24, t) | mix_channel(a, b, 16, t) | mix_channel(a, b, 8, t) | mix_channel(a, b, 0, t)
+}
+
 ///| The window frame color for a Space accent: a light paper or deep graphite carrying a little of the accent.
 pub fn shell_frame_tint(accent : Int64, dark : Bool) -> Int64 {
   if dark {
-    shell_mix(0x1A1B1EFFL, accent, 0.10)
+    shell_mix(0x1B1B1BFFL, accent, 0.10)
   } else {
-    shell_mix(0xEDEDEFFFL, accent, 0.11)
+    shell_mix(0xEBEBEBFFL, accent, 0.11)
   }
 }
 
@@ -117,15 +133,28 @@ pub fn shell_frame_color(model : ShellModel) -> Int64 {
   shell_space_frame_base(model)
 }
 
-///| Wash for the selected sidebar row and raised surfaces: translucent white over the tint.
+///| Wash for the selected sidebar row and raised surfaces: Zen's `--tab-background-color-selected` (measured on
+///| Zen 1.25.1b: rgba(249, 252, 255, 0.80) light, rgba(198, 207, 216, 0.22) dark).
 pub fn shell_wash_strong(dark : Bool) -> Int64 {
-  if dark { 0xFFFFFF22L } else { 0xFFFFFFB8L }
+  if dark { 0xC6CFD838L } else { 0xF9FCFFCDL }
 }
 
-///| Wash for resting translucent surfaces on the sidebar frame (favorites, address field at rest):
-///| subtle black translucency so controls sit gently recessed into the tinted sidebar.
+///| The selected tab's card: `shell_wash_strong` taking Zen's 2% (light) / 5% (dark) of the Space's color.
+pub fn shell_tab_selected(model : ShellModel) -> Int64 {
+  let d = model.dark()
+  let base = shell_wash_strong(d)
+  (shell_mix(base, shell_space_accent(model), if d { 0.05 } else { 0.02 }) & 0xFFFFFF00L) | (base & 0xFFL)
+}
+
+///| Wash for resting surfaces on the sidebar frame (Essentials, the address field at rest): Zen's
+///| `--zen-toolbar-element-bg`, 8% / 15% of the 0.9 toolbar ink (rgba(14, 22, 30, 0.07) / rgba(225, 229, 234, 0.135)).
 pub fn shell_wash(dark : Bool) -> Int64 {
-  if dark { 0x00000033L } else { 0x00000012L }
+  if dark { 0xE1E5EA22L } else { 0x0E161E12L }
+}
+
+///| Ink of words on the frame (tab titles, the address, folder names): Zen's toolbar ink, 0.9 of its color.
+pub fn shell_frame_ink(dark : Bool) -> Int64 {
+  if dark { 0xE1E5EAE6L } else { 0x0E161EE6L }
 }
 
 ///| The mark of an active Site Boost (a state worth seeing, so it has a color: the system purple Boosts use).
@@ -133,9 +162,10 @@ pub fn shell_boost_mark() -> Int64 {
   0xAF52DEFFL
 }
 
-///| Hover wash for rows and icon buttons on the frame.
+///| Hover wash for rows and icon buttons on the frame: Zen's `--toolbarbutton-background-color-hover`, 7% of
+///| #101010 (light) or #E2E2E2 (dark).
 pub fn shell_wash_hover(dark : Bool) -> Int64 {
-  if dark { 0xFFFFFF18L } else { 0x00000010L }
+  if dark { 0xE2E2E212L } else { 0x10101012L }
 }
 
 ///| Arc-style soft luminous Space-accent border ring for the active Favorite tile.
@@ -147,6 +177,35 @@ pub fn shell_favorite_active_ring(accent : Int64, dark : Bool) -> Int64 {
     shell_mix(clean, 0x6EB6FFFFL, 0.28)
   }
   lg::alpha(tinted, if dark { 0.72 } else { 0.82 })
+}
+
+///| How many Essentials a row holds: Zen's grid (`repeat(auto-fit, minmax(max(23.7%, 50px), 1fr))`, with the tracks
+///| its `data-hack-type` sets for 2, 4, 5, 6 and 9 tiles) for `n` tiles in `w` (the sidebar less its 6pt sides);
+///| tracks left empty fold away, so fewer tiles than fit share the row.
+pub fn shell_essentials_cols(n : Int, w : Double) -> Int {
+  let (share, least, pairs) = if n == 6 || n == 9 {
+    (0.30, 50.0, false)
+  } else if n % 2 == 0 && n < 8 {
+    (0.23, 50.0, true)
+  } else if n == 5 {
+    (0.25, 48.0, false)
+  } else {
+    (0.237, 50.0, false)
+  }
+  let track = if share * w > least { share * w } else { least }
+  let fit = ((w + SP_4) / (track + SP_4)).to_int()
+  let cols = if pairs { fit - fit % 2 } else { fit }
+  if n < 1 { 1 } else if n < cols { n } else if cols < 1 { 1 } else { cols }
+}
+
+///| The soft halo tint for an active Essential tile (Zen's blurred favicon under a crisp light/dark card):
+///| derived from the monogram/site accent without opaque dark outlines, or a soft neutral tint for PNG favicons.
+pub fn shell_essential_glow(model : ShellModel, fav : ShellFavoriteItem) -> Int64 {
+  if shell_site_icon_scoped((model.favicon_scope)(), fav.url) is Some(_) {
+    if model.dark() { 0xE1E5EAFFL } else { 0x8E96A0FFL }
+  } else {
+    lg::prominent_accent_fill(fav.accent_rgba, high_contrast=false, dark=model.dark())
+  }
 }
 
 ///| Soft frosted veil behind Arc Peek overlays (matches Arc's airy chrome-tinted wash on the recessed primary card).
@@ -163,9 +222,10 @@ pub fn shell_close_hover_wash(dark : Bool) -> Int64 {
   if dark { 0xFF5A5A26L } else { 0xE5484D18L }
 }
 
-///| Lift shadow for the selected row (one soft layer, never on hover).
+///| Lift shadow for the selected row (one soft layer, never on hover): Zen's `--tab-box-shadow-selected`,
+///| 0 0.8px 1.5px at 15% (light) / 5% (dark) black.
 pub fn shell_row_lift(dark : Bool) -> (Double, Double, Int64) {
-  if dark { (SP_4, SP_2, 0x00000040L) } else { (SP_4, SP_2, 0x00000014L) }
+  if dark { (0.75, 0.8, 0x0000000DL) } else { (0.75, 0.8, 0x00000026L) }
 }
 
 ///| Shadow of the page card over the frame (light & crisp: ~0 4px 20px rgba(0,0,0,0.08..0.22), Gaussian sigma = 10pt).
@@ -367,16 +427,17 @@ pub fn shell_frame_icon_btn(
       .height(view::Live::Is(Some(SP_40)))
       .shrink(view::Live::Is(0.0))
       .center()
+      // (Zen's toolbar button: a 28pt face, `--toolbarbutton-border-radius` 6px)
       let _ = b.box(fn(face : view::View) -> Unit {
         let _ = face
-        .width(view::Live::Is(Some(SP_32)))
-        .height(view::Live::Is(Some(SP_32)))
-        .radius(view::Live::Is(SP_8))
+        .width(view::Live::Is(Some(28.0)))
+        .height(view::Live::Is(Some(28.0)))
+        .radius(view::Live::Is(SP_6))
         .points(view::Live::Is(false))
         .center()
         .ground(view::Live::By(fn() { shell_state_wash(model.dark(), hover_t(), act_t()) }))
         shell_press(face, fn() { btn.pressed() && !disabled() })
-        shell_focus_ring(face, fn() { btn.focus_shown() }, SP_8)
+        shell_focus_ring(face, fn() { btn.focus_shown() }, SP_6)
         let _ = shell_icon_by(
           face,
           icon_now,
@@ -588,6 +649,8 @@ pub let MO_PRESS_MS : Double = 160.0
 pub let MO_RELEASE_MS : Double = 100.0
 ///| How far a pressed face sinks (scale 0.97).
 pub let MO_PRESS_SINK : Double = 0.03
+///| How far a pressed sidebar row sinks: Zen's `--zen-active-tab-scale` on macOS (0.985, `scale 0.1s ease`).
+pub let MO_ROW_PRESS_SINK : Double = 0.015
 ///| Tooltip-class hover cards (tab hover preview), first one only.
 pub let MO_TIP_MS : Double = 120.0
 pub let MO_TIP_SCALE : Double = 0.98
@@ -719,7 +782,7 @@ pub fn shell_desktop_toggle(
           .points(view::Live::Is(false))
           .offset(view::Live::By(fn() { (travel * on_t(), SP_0) }))
           .ground(view::Live::Is(0xFFFFFFFFL))
-          .shadow(view::Live::Is((SP_4, 1.0, 0x00000028L)))
+          .shadow(view::Live::Is((1.5, 0.5, 0x00000028L)))
           .shadow_outside(view::Live::Is(true))
         })
       })
@@ -1005,26 +1068,38 @@ pub fn shell_focus_ring(face : view::View, shown : () -> Bool, radius : Double) 
 ///| Press feedback on a pressable face: it sinks to scale 0.97 over MO_PRESS_MS while `pressed` holds and
 ///| snaps back over MO_RELEASE_MS, faster than the press (both within 100-160ms; never delays the press
 ///| itself). Reduced motion: no scale.
-pub fn shell_press(face : view::View, pressed : () -> Bool) -> Unit {
+///| `sink` other than MO_PRESS_SINK (a sidebar row's Zen 0.985) eases both ways over MO_KEY_MS on `shell_ease`.
+pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_PRESS_SINK) -> Unit {
   let way = motion::NodeWay::new(0.0)
+  let zen = sink != MO_PRESS_SINK
   face.reacts(pressed, fn(on : Bool) -> Unit {
-    if on {
+    if zen {
+      way.go(face, if on { 1.0 } else { 0.0 }, shell_spec(MO_KEY_MS, ease=shell_ease()))
+    } else if on {
       way.go(face, 1.0, shell_spec(MO_PRESS_MS))
     } else {
       way.go(face, 0.0, shell_spec(MO_RELEASE_MS))
     }
   }, at_start=false)
   let _ = face.scale(view::Live::By(fn() {
-    if ui::reduced_motion() { 1.0 } else { 1.0 - MO_PRESS_SINK * way.shown(face) }
+    if ui::reduced_motion() { 1.0 } else { 1.0 - sink * way.shown(face) }
   }))
 }
 
-///| The rim every floating surface draws (menus, popovers, panels): a crisp 1pt border (18% ink on light,
-///| 18% white on dark) so every floating panel keeps a sharp edge over white or dark pages, plus clean elevation.
+///| The rim every floating surface draws (the palettes, panels): Zen's floating URL bar's 0.5pt outline (20% black,
+///| #4A4A4A dark) and a deep soft shadow (sigma up to 12, 6pt down), held to the room the surface has in its window
+///| (2.5 sigma clear of every edge), so no edge ever cuts it.
 pub fn shell_float_rim(v : view::View) -> view::View {
   v
-  .edge(view::Live::By(fn() { (1.0, if lg::is_dark() { 0xFFFFFF2EL } else { 0x0000002EL }) }))
-  .shadow(view::Live::By(fn() { if lg::is_dark() { (SP_24, SP_8, 0x0000007AL) } else { (SP_24, SP_8, 0x0000002AL) } }))
+  .edge(view::Live::By(fn() { (0.5, if lg::is_dark() { 0x4A4A4AFFL } else { 0x00000033L }) }))
+  .shadow(view::Live::By(fn() {
+    let _ = v.laid_size_told()
+    let (x, y, w, h) = v.placed_window_now()
+    let side = dmath::min(x, v.window_w() - x - w)
+    let room = dmath::min(side, dmath::min(y + SP_6, v.window_h() - y - h - SP_6))
+    let sigma = dmath::clamp((room - 0.5) / 2.5, 0.0, SP_12)
+    (sigma, SP_6, if lg::is_dark() { 0x0000008CL } else { 0x00000040L })
+  }))
   .shadow_outside(view::Live::Is(true))
 }
 

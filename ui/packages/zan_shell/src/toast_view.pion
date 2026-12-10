@@ -46,7 +46,7 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
       match root.get("toast") {
         Some(codec::Json::Object(tm)) => {
           let pad_i = json_int(tm, "pad", 8)
-          let pad_d = if pad_i < 0 { 0.0 } else if pad_i > 16 { 16.0 } else { pad_i.to_double() }
+          let pad_d = if pad_i < 0 { 0.0 } else if pad_i > 32 { 32.0 } else { pad_i.to_double() }
           Some(ToastState::{
             message: json_str(tm, "message", ""),
             fill_rgba: json_int64(tm, "fill", 0xE87A14FFL),
@@ -64,12 +64,14 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
   }
 }
 
+/// Zen's toast button (`.zen-toast button`): a 28pt rounded square at the pill's trailing end, 4pt in (its corner the
+/// ladder's least, 12, as the pill's: not squarer in its corner) on the badge wash, its 14pt glyph in the ink.
 fn build_toast_badge(parent : view::View, state : signals::Signal[ToastState]) -> Unit {
   let _ = parent.box(fn(badge : view::View) -> Unit {
     let _ = badge
-    .width(view::Live::Is(Some(22.0)))
-    .height(view::Live::Is(Some(22.0)))
-    .radius(view::Live::Is(11.0))
+    .width(view::Live::Is(Some(28.0)))
+    .height(view::Live::Is(Some(28.0)))
+    .radius(view::Live::Is(12.0))
     .rigid()
     .center()
     .points(view::Live::Is(false))
@@ -80,8 +82,8 @@ fn build_toast_badge(parent : view::View, state : signals::Signal[ToastState]) -
     let _ = shell_ui::shell_icon_by(
       badge,
       fn() { shell_ui::ICON_CHECK },
-      size=12.5,
-      color_by=fn() { state.get().ink_rgba },
+      size=14.0,
+      color_by=fn() { lg::alpha(state.get().ink_rgba, 0.85) },
     )
   })
 }
@@ -96,13 +98,22 @@ fn build_toast_label(parent : view::View, state : signals::Signal[ToastState]) -
     .points(view::Live::Is(false))
     let _ = <ui::Text
       in={tw}
-      size={13.0}
+      size={14.0}
       weight={600}
       lines={1}
       color_by=>{state.get().ink_rgba}
       text_by=>{state.get().message}
     />.allow_ellipsis(view::Live::Is(true))
   })
+}
+
+/// The toast's shadow in a window `pad` wider than its pill on every side: Zen's `0 0 22px 2px` glow (sigma 11) as far
+/// as that room holds it (1pt down, 2pt once there are 16pt).
+pub fn toast_shadow(pad : Double) -> (Double, Double, Int64) {
+  let dy = if pad >= 16.0 { 2.0 } else { 1.0 }
+  let sigma = (pad - dy - 0.5) / 2.5
+  let s = if sigma > 11.0 { 11.0 } else if sigma > 0.0 { sigma } else { 0.0 }
+  (s, dy, if lg::is_dark() { 0x00000066L } else { 0x0000002EL })
 }
 
 /// Mounts the Zan non-activating, click-through toast pill in Pion + Invar.
@@ -121,46 +132,54 @@ pub fn build_toast_view(root : view::View, state : signals::Signal[ToastState]) 
     }))
     .points(view::Live::Is(false))
 
+    // Zen's toast (`#zen-toast-container .zen-toast`): a borderless pill (its 14px squircle as Invar's smooth 12) on
+    // the host's Space-colored fill, laid under what it holds; its words 14pt semibold 12pt in, its button at the
+    // trailing end; Zen's 22px glow held to the shadow room the host's window leaves round it (`pad`: 2.5 sigma clear
+    // of every edge, so no edge of that window cuts it).
     let _ = wrap.box(fn(pill : view::View) -> Unit {
       let _ = pill
       .fill()
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .padding(view::Live::By(fn() {
-        if state.get().rtl { (14.0, 0.0, 10.0, 0.0) } else { (10.0, 0.0, 14.0, 0.0) }
+        if state.get().rtl { (4.0, 0.0, 12.0, 0.0) } else { (12.0, 0.0, 4.0, 0.0) }
       }))
       .gap(view::Live::Is(8.0))
-      .radius(view::Live::Is(12.0))
-      .clips(view::Live::Is(true))
       .points(view::Live::Is(false))
-      .ground(view::Live::By(fn() { state.get().fill_rgba }))
-      .edge(view::Live::By(fn() { (1.0, state.get().border_rgba) }))
-      .shadow(view::Live::Is((10.0, 3.0, 0x00000038L)))
-      .shadow_outside(view::Live::Is(true))
       .says(view::Live::By(fn() {
         Some(view::said(view::Role::Region, label=state.get().message))
       }))
-
-      // Explicit LTR ([badge, label]) vs RTL ([label, badge]) child order so
-      // badge and label never overlap on any platform.
-      pill.show(fn() { !state.get().rtl }, at_once=true, fn(ltr_badge : view::View) -> Unit {
-        let _ = ltr_badge.rigid().points(view::Live::Is(false))
-        build_toast_badge(ltr_badge, state)
+      let _ = pill.box(fn(bg : view::View) -> Unit {
+        let _ = bg
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .radius(view::Live::Is(12.0))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { state.get().fill_rgba }))
+        .shadow(view::Live::By(fn() { toast_shadow(state.get().pad) }))
+        .shadow_outside(view::Live::Is(true))
       })
-      build_toast_label(pill, state)
+
+      // Explicit LTR ([label, button]) vs RTL ([button, label]) child order so
+      // button and label never overlap on any platform.
       pill.show(fn() { state.get().rtl }, at_once=true, fn(rtl_badge : view::View) -> Unit {
         let _ = rtl_badge.rigid().points(view::Live::Is(false))
         build_toast_badge(rtl_badge, state)
+      })
+      build_toast_label(pill, state)
+      pill.show(fn() { !state.get().rtl }, at_once=true, fn(ltr_badge : view::View) -> Unit {
+        let _ = ltr_badge.rigid().points(view::Live::Is(false))
+        build_toast_badge(ltr_badge, state)
       })
     })
   })
 }
 
-test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, and keeps LTR/RTL badge & label non-overlapping" {
+test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, keeps LTR/RTL button & label non-overlapping, and never clips its shadow at the host window's edge" {
   let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
+  // The host's real window for "Copied current URL!": its 202pt x 36pt pill (zan_toast_policy.h) with pad=8 round it.
   let t = ui::Tester::tree(
     fn(r : view::View) -> Unit { build_toast_view(r, state) },
-    w=226.0,
+    w=218.0,
     h=52.0,
     theme=lg::ui_theme,
   )
@@ -179,6 +198,7 @@ test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, 
   lg::set_dark(Some(false))
   t.draw()
   lg::assert_apple_ui(t)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="toast LTR light pad=8")
   let c_ltr = t.contrast_faults()
   if c_ltr.length() > 0 {
     panic("LTR amber toast contrast faults: " + c_ltr.join("; "))
@@ -187,8 +207,8 @@ test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, 
     Some(pt) => pt
     None => panic("LTR toast label must be rendered")
   }
-  if lx < 115.0 {
-    panic("LTR toast label center should sit right of the leading 22px badge: cx=\{lx}")
+  if lx > 109.0 {
+    panic("LTR toast label (Zen: words first) should sit left of the trailing 28pt button: cx=\{lx}")
   }
 
   // 2. RTL dark navy Space fill (white ink)
@@ -205,6 +225,7 @@ test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, 
   lg::set_dark(Some(true))
   t.draw()
   lg::assert_apple_ui(t)
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="toast RTL dark pad=8")
   let c_rtl = t.contrast_faults()
   if c_rtl.length() > 0 {
     panic("RTL navy toast contrast faults: " + c_rtl.join("; "))
@@ -213,9 +234,14 @@ test "Pion/Invar toast surface decodes wire JSON, passes Apple UI & contrast=0, 
     Some(pt) => pt
     None => panic("RTL toast label must be rendered")
   }
-  // In RTL, badge moves to the right edge so the label shifts left by >= 20pt without overlap.
-  if rx > 112.0 || lx - rx < 20.0 {
-    panic("RTL toast label did not shift left of trailing badge: ltr_cx=\{lx} rtl_cx=\{rx}")
+  // In RTL, the button moves to the leading (left) edge so the label shifts right by >= 20pt without overlap.
+  if rx < 109.0 || rx - lx < 20.0 {
+    panic("RTL toast label did not shift right of the leading button: ltr_cx=\{lx} rtl_cx=\{rx}")
+  }
+  // Zen's wider glow grows with the room: 24pt of pad gives sigma 8.6, 2pt down, and still clears the window's edge.
+  let (s24, dy24, _) = toast_shadow(24.0)
+  if s24 < 8.0 || dy24 != 2.0 || 2.5 * s24 + dy24 > 24.0 {
+    panic("toast_shadow(24) must widen toward Zen's 22px glow within the room: sigma=\{s24} dy=\{dy24}")
   }
 
   // 3. Non-toast payloads return None so sidebar/overlay snapshots stay untouched.
