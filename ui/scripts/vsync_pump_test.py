@@ -19,6 +19,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
+EXE_EXT = ".exe" if os.name == "nt" else ""
 INVAR_SCHED = ROOT / "ui/deps/invar/packages/host/native/win_embed_sched.h"
 
 POLICY_AND_INVAR_TEST = r'''
@@ -667,7 +668,7 @@ def main() -> int:
 
         # Test 1: Policy + real Invar win_embed_sched.h
         p_src = td_path / "policy_test.cc"
-        p_exe = td_path / "policy_test"
+        p_exe = td_path / f"policy_test{EXE_EXT}"
         p_src.write_text(POLICY_AND_INVAR_TEST, encoding="utf-8")
         cmd1 = [
             CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize,
@@ -686,7 +687,7 @@ def main() -> int:
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(content, encoding="utf-8")
         r_src = td_path / "runtime_test.cc"
-        r_exe = td_path / "runtime_test"
+        r_exe = td_path / f"runtime_test{EXE_EXT}"
         r_src.write_text(RUNTIME_TEST, encoding="utf-8")
         cmd2 = [
             CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize,

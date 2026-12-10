@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CXX = os.environ.get("CXX", "clang++")
+EXE_EXT = ".exe" if os.name == "nt" else ""
 
 
 CPP_HARNESS = r"""
@@ -126,7 +127,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="zan_updater_wire_") as td:
         tmp = Path(td)
         cpp_src = tmp / "harness.cc"
-        cpp_bin = tmp / "harness"
+        cpp_bin = tmp / f"harness{EXE_EXT}"
         cpp_src.write_text(CPP_HARNESS, encoding="utf-8")
         subprocess.check_call([
             CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror",
@@ -202,7 +203,7 @@ def main() -> None:
         go_bin = shutil.which("go")
         go_cases = 0
         if go_bin:
-            updater_bin = tmp / "zan-updater"
+            updater_bin = tmp / f"zan-updater{EXE_EXT}"
             subprocess.check_call(
                 [go_bin, "build", "-o", str(updater_bin), "./cmd/zan-updater"],
                 cwd=str(ROOT / "updater"),

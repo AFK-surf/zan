@@ -2106,6 +2106,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       on_clear_rows: None,
     },
     column=(col_left, col_w),
+    open_seq=fn() { store.overlay_seq.get() },
   )
 
   // 3. Farview Tab Search (Cmd+Shift+A, scope="tabs").
@@ -2148,6 +2149,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
       store.overlay_selected_index.set(next)
       true
     }),
+    open_seq=fn() { store.overlay_seq.get() },
   )
 
   // 4. Zan Tahoe Settings panel (`intent == "settings"`).
