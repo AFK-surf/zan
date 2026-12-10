@@ -413,7 +413,18 @@ pub fn zan_store_to_shell_model(
     }
     out
   }
-  let dark_c = signals::computed(fn(_prev) -> Bool { lg::is_dark() })
+  let dark_c = signals::computed(fn(_prev) -> Bool {
+    let ov = store.theme_override.get()
+    if ov == "dark" {
+      true
+    } else if ov == "light" {
+      false
+    } else if store.has_host_dark_mode.get() {
+      store.dark_mode.get()
+    } else {
+      lg::is_dark()
+    }
+  })
   dark_c.set_broadcast(true)
   shell_ui::ShellModel::{
     url: active_url_fn,
@@ -671,7 +682,7 @@ fn sidebar_flat_footer_btn(
       .clips(view::Live::Is(true))
       .center()
       .ground(view::Live::By(fn() {
-        let d = lg::is_dark()
+        let d = lg::is_dark_in(b)
         if btn.hovered() || btn.pressed() {
           shell_ui::shell_wash_hover(d)
         } else {
@@ -694,7 +705,7 @@ fn sidebar_flat_footer_btn(
         size={font_size}
         weight={500}
         lines={1}
-        color_by=>{shell_ui::shell_frame_ink(lg::is_dark())}
+        color_by=>{shell_ui::shell_frame_ink(lg::is_dark_in(b))}
         text_by=>{visible_text()}
       />.allow_ellipsis(view::Live::Is(true))
     },
@@ -750,7 +761,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
     .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
     .radius(view::Live::Is(12.0))
     .rigid()
-    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
+    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(box)) }))
     .on_key(fn(k : view::Key) -> Bool {
       if k.mods == 0 && k.code == ui::key_escape {
         // Respect active CJK IME composition: let the first Escape cancel preedit
@@ -778,8 +789,8 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
       .padding(view::Live::Is((8.0, 4.0, 8.0, 4.0)))
       .radius(view::Live::Is(12.0))
       .clips(view::Live::Is(true))
-      .ground(view::Live::By(fn() { lg::surface().card_secondary }))
-      .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
+      .ground(view::Live::By(fn() { lg::surface_in(fw).card_secondary }))
+      .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(fw).separator) }))
       let _ = ui::field(
         fw,
         store.new_folder_field,
@@ -788,7 +799,10 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
         max_lines=1,
         enter_sends=true,
         label="New Folder Name",
-        colors_by=fn() { (lg::surface().ink, shell_ui::shell_frame_ink_secondary(lg::is_dark()), lg::surface().accent) },
+        colors_by=fn() {
+          let s = lg::surface_in(fw)
+          (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent)
+        },
         submitted=fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
       )
     })
@@ -818,15 +832,18 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
   // Inline Space creator opened by `Create New -> New Space` (submits `createSpace` directly to host).
   sb.show(fn() { store.new_space_open.get() && !store.is_off_the_record.get() }, at_once=true, fn(box : view::View) -> Unit {
     let close_sp = fn() { zan_close_new_space(store) }
-    let _ = box.margin(view::Live::Is((0.0, 6.0, 0.0, 2.0))).gap(view::Live::Is(6.0)).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).radius(view::Live::Is(12.0)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) })).on_key(fn(k : view::Key) -> Bool {
+    let _ = box.margin(view::Live::Is((0.0, 6.0, 0.0, 2.0))).gap(view::Live::Is(6.0)).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).radius(view::Live::Is(12.0)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(box)) })).on_key(fn(k : view::Key) -> Bool {
       if k.mods == 0 && k.code == ui::key_escape {
         if store.sidebar_new_space_field.composing() { let c = store.sidebar_new_space_field.caret(); store.sidebar_new_space_field.set(store.sidebar_new_space_field.text()); store.sidebar_new_space_field.set_selection(c, c); return true }
         close_sp(); true
       } else { false }
     })
     let _ = box.box(fn(fw : view::View) -> Unit {
-      let _ = fw.height(view::Live::Is(Some(28.0))).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).radius(view::Live::Is(12.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { lg::surface().card_secondary })).edge(view::Live::By(fn() { (lg::hairline_w, lg::surface().separator) }))
-      let _ = ui::field(fw, store.sidebar_new_space_field, placeholder="Space name…", font_size=12.0, max_lines=1, enter_sends=true, label="New Space Name", colors_by=fn() { (lg::surface().ink, shell_ui::shell_frame_ink_secondary(lg::is_dark()), lg::surface().accent) }, submitted=fn(v : String) -> Unit { zan_submit_new_space(store, v) })
+      let _ = fw.height(view::Live::Is(Some(28.0))).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).radius(view::Live::Is(12.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { lg::surface_in(fw).card_secondary })).edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(fw).separator) }))
+      let _ = ui::field(fw, store.sidebar_new_space_field, placeholder="Space name…", font_size=12.0, max_lines=1, enter_sends=true, label="New Space Name", colors_by=fn() {
+        let s = lg::surface_in(fw)
+        (s.ink, shell_ui::shell_frame_ink_secondary(lg::is_dark_in(fw)), s.accent)
+      }, submitted=fn(v : String) -> Unit { zan_submit_new_space(store, v) })
     })
     let _ = box.box(fn(acts : view::View) -> Unit {
       let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(6.0)).rigid()
@@ -846,7 +863,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
     .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
     .radius(view::Live::Is(12.0))
     .rigid()
-    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
+    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(bar)) }))
     let _ = bar.box(fn(hdr : view::View) -> Unit {
       let _ = hdr
       .row(view::Live::Is(true))
@@ -861,7 +878,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
           size={11.0}
           weight={500}
           lines={1}
-          color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark())}
+          color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(lbl))}
           text_by=>{"Folder: " + fl_now().name}
         />.allow_ellipsis(view::Live::Is(true))
       })
@@ -942,13 +959,13 @@ fn sidebar_ctx_divider(parent : view::View) -> Unit {
     .height(view::Live::Is(Some(1.0)))
     .rigid()
     .margin(view::Live::Is((10.0, 3.0, 10.0, 3.0)))
-    .ground(view::Live::By(fn() { if lg::is_dark() { 0xFFFFFF26L } else { 0x00000026L } }))
+    .ground(view::Live::By(fn() { if lg::is_dark_in(sep) { 0xFFFFFF26L } else { 0x00000026L } }))
   })
 }
 
 /// Zen's panel ground (`--arrowpanel-background`): #F4F4F4 / #1F1F1F.
-fn sidebar_menu_ground() -> Int64 {
-  if lg::is_dark() { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
+fn sidebar_menu_ground_for(dark : Bool) -> Int64 {
+  if dark { 0x1F1F1FFFL } else { 0xF4F4F4FFL }
 }
 
 fn sidebar_ctx_row(
@@ -978,12 +995,12 @@ fn sidebar_ctx_row(
       .radius(view::Live::Is(12.0))
       .rigid()
       .ground(view::Live::By(fn() {
-        lg::over(sidebar_menu_ground(), lg::alpha(lg::surface().ink, 0.09 * hover_t()))
+        lg::over(sidebar_menu_ground_for(lg::is_dark_in(b)), lg::alpha(lg::surface_in(b).ink, 0.09 * hover_t()))
       }))
-      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0)
+      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 12.0, dark_by=fn() { lg::is_dark_in(b) })
       let _ = b.box(fn(ic : view::View) -> Unit {
         let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
-        let _ = shell_ui::shell_icon_by(ic, icon_by, size=14.0, color_by=fn() { lg::surface().ink_secondary })
+        let _ = shell_ui::shell_icon_by(ic, icon_by, size=14.0, color_by=fn() { lg::surface_in(ic).ink_secondary })
       })
       let _ = b.box(fn(lbl : view::View) -> Unit {
         let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
@@ -991,7 +1008,7 @@ fn sidebar_ctx_row(
           in={lbl}
           size={13.0}
           lines={1}
-          color_by=>{lg::surface().ink}
+          color_by=>{lg::surface_in(lbl).ink}
           text_by=>{label_by()}
         />.allow_ellipsis(view::Live::Is(true))
       })
@@ -1004,7 +1021,7 @@ fn sidebar_ctx_row(
               size={11.0}
               weight={500}
               lines={1}
-              color_by=>{lg::surface().ink_secondary}
+              color_by=>{lg::surface_in(tr).ink_secondary}
               text_by=>{tr_fn()}
             />
           })
@@ -1077,12 +1094,12 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
         .rigid()
         .on_press(fn() -> Unit { () })
         .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
-        .ground(view::Live::By(sidebar_menu_ground))
+        .ground(view::Live::By(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) }))
         .edge(view::Live::By(fn() {
-          (0.5, if lg::is_dark() { 0xFFFFFF26L } else { 0x00000024L })
+          (0.5, if lg::is_dark_in(card) { 0xFFFFFF26L } else { 0x00000024L })
         }))
         .shadow(view::Live::By(fn() {
-          if lg::is_dark() { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) }
+          if lg::is_dark_in(card) { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) }
         }))
         .shadow_outside(view::Live::Is(true))
 
@@ -1091,7 +1108,7 @@ fn build_sidebar_context_menu(root : view::View, store : SidebarStore) -> Unit {
           .max_height(view::Live::By(fn() { Some(list_max_h()) }))
           .clips(view::Live::Is(true))
           .rigid()
-          let _ = ui::scroll_box(sc_wrap, fn(body : view::View) -> Unit {
+          let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
             let _ = body.gap(view::Live::Is(1.0))
 
             // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
@@ -1733,7 +1750,7 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
         .radius(view::Live::Is(14.0))
         .rigid()
         .ground(view::Live::By(fn() {
-          let base = lg::prominent_accent_fill(lg::surface().accent, high_contrast=true)
+          let base = lg::prominent_accent_fill(lg::surface_in(b).accent, high_contrast=true, dark=lg::is_dark_in(b))
           if btn.pressed() {
             lg::over(base, 0x00000028L)
           } else if btn.hovered() {
@@ -1760,7 +1777,7 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
     let _ = <ui::Text
       in={notice}
       size={11.0}
-      color_by=>{lg::surface().warning}
+      color_by=>{lg::surface_in(notice).warning}
       text_by=>{store.status_notice.get()}
     />.allow_ellipsis(view::Live::Is(true))
   })
@@ -1778,8 +1795,8 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
       .max_height(view::Live::Is(Some(160.0)))
       .clips(view::Live::Is(true))
       .rigid()
-      .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
-      let _ = ui::scroll_box(tray, fn(sc : view::View) -> Unit {
+      .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(tray)) }))
+      let _ = shell_ui::shell_scroll_box(tray, dark_by=fn() { lg::is_dark_in(tray) }, fn(sc : view::View) -> Unit {
         let _ = sc.gap(view::Live::Is(2.0))
         sc.each(
           fn() { store.visible_archived_ids.get() },
@@ -1810,12 +1827,12 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
                 .lines_up(view::Live::Is(Some(view::Along::Start)))
                 .lies_along(view::Live::Is(view::Lies::Middle))
                 .ground(view::Live::By(fn() {
-                  if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+                  if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark_in(b)) } else { 0L }
                 }))
                 let _ = <ui::Text
                   in={b}
                   size={12.0}
-                  color_by=>{lg::surface().ink}
+                  color_by=>{lg::surface_in(b).ink}
                   text_by=>{store.archived_signal(aid_sig.get()).get().title}
                 />.allow_ellipsis(view::Live::Is(true))
               },
@@ -1867,11 +1884,11 @@ fn zan_inline_pinned_extensions(store : SidebarStore, win_w : Double) -> Array[E
   out
 }
 
-fn zan_extension_active_icon_color() -> Int64 {
-  if lg::is_dark() { lg::surface().ink } else { lg::prominent_accent_fill(lg::surface().accent, high_contrast=true) }
+fn zan_extension_active_icon_color(dark_by~ : () -> Bool = lg::is_dark) -> Int64 {
+  if dark_by() { shell_ui::shell_frame_ink(true) } else { lg::prominent_accent_fill(lg::surface_for(false).accent, high_contrast=true, dark=false) }
 }
 
-fn zan_extension_icon_face(parent : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, icon_radius : Double) -> Unit {
+fn zan_extension_icon_face(parent : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, icon_radius : Double, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   shell_ui::shell_site_icons_ensure_registered()
   let icon_key_by = fn() -> Option[String] { shell_ui::shell_site_icon_raw_scoped(store.favicon_scope.get(), ext_by().icon_key) }
   let _ = parent.box(fn(slot : view::View) -> Unit {
@@ -1885,8 +1902,8 @@ fn zan_extension_icon_face(parent : view::View, store : SidebarStore, ext_by : (
       })).image_contains(view::Live::Is(true))
     })
     slot.show(fn() { icon_key_by().is_none() }, at_once=true, fn(mono : view::View) -> Unit {
-      let _ = mono.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) }))
-      let _ = <ui::Text in={mono} size={10.0} weight={600} color_by=>{if ext_by().enabled { lg::surface().ink } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }} text_by=>{
+      let _ = mono.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { shell_ui::shell_wash(dark_by()) }))
+      let _ = <ui::Text in={mono} size={10.0} weight={600} color_by=>{if ext_by().enabled { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }} text_by=>{
         let n = ext_by().name.trim()
         if n.length() > 0 { n.slice(0, 1) } else { "E" }
       } />
@@ -1894,7 +1911,7 @@ fn zan_extension_icon_face(parent : view::View, store : SidebarStore, ext_by : (
   })
 }
 
-fn build_sidebar_extensions_trailing(top : view::View, root : view::View, store : SidebarStore) -> Unit {
+fn build_sidebar_extensions_trailing(top : view::View, root : view::View, store : SidebarStore, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   top.show(fn() { store.extensions.get().length() > 0 }, at_once=true, fn(wrap : view::View) -> Unit {
     let _ = wrap.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid()
     wrap.each(fn() { zan_inline_pinned_extensions(store, root.window_w()) }, fn(ext : ExtensionItem) { ext.id }, fn(slot : view::View, ext_sig : signals::Signal[ExtensionItem]) -> Unit {
@@ -1914,11 +1931,14 @@ fn build_sidebar_extensions_trailing(top : view::View, root : view::View, store 
         },
         fn(b : view::View, btn : headless::Button) -> Unit {
           let _ = b.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
-            if !btn.disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+            if !btn.disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(dark_by()) } else { 0L }
           }))
-          zan_extension_icon_face(b, store, fn() { ext_sig.get() }, 2.0)
+          zan_extension_icon_face(b, store, fn() { ext_sig.get() }, 2.0, dark_by=dark_by)
           b.show(fn() { ext_sig.get().badge_text != "" }, at_once=true, fn(badge : view::View) -> Unit {
-            let _ = badge.height(view::Live::Is(Some(10.0))).padding(view::Live::Is((2.0, 0.0, 2.0, 0.0))).radius(view::Live::Is(2.0)).rigid().ground(view::Live::By(fn() { lg::prominent_accent_fill(lg::surface().accent, high_contrast=true) }))
+            let _ = badge.height(view::Live::Is(Some(10.0))).padding(view::Live::Is((2.0, 0.0, 2.0, 0.0))).radius(view::Live::Is(2.0)).rigid().ground(view::Live::By(fn() {
+              let d = dark_by()
+              lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d)
+            }))
             let _ = <ui::Text in={badge} size={7.5} weight={700} color_by=>{0xFFFFFFFFL} text_by=>{ext_sig.get().badge_text} />
           })
         },
@@ -1942,25 +1962,25 @@ fn build_sidebar_extensions_trailing(top : view::View, root : view::View, store 
       },
       fn(b : view::View, btn : headless::Button) -> Unit {
         let _ = b.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
-          if store.extensions_menu_open.get() || btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+          if store.extensions_menu_open.get() || btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark_by()) } else { 0L }
         }))
         let _ = shell_ui::shell_icon_by(b, fn() { shell_ui::ICON_LAYERS }, size=14.0, color_by=fn() {
-          if store.extensions_menu_open.get() { zan_extension_active_icon_color() } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }
+          if store.extensions_menu_open.get() { zan_extension_active_icon_color(dark_by=dark_by) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
         })
       },
     )
   })
 }
 
-fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : SidebarStore) -> Unit {
+fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : SidebarStore, dark_by~ : () -> Bool = lg::is_dark) -> Unit {
   sb.show(fn() { store.extensions_menu_open.get() && store.extensions.get().length() > 0 }, at_once=true, fn(tray : view::View) -> Unit {
-    let _ = tray.padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).margin(view::Live::Is((0.0, 0.0, 0.0, 6.0))).gap(view::Live::Is(4.0)).radius(view::Live::Is(12.0)).max_height(view::Live::Is(Some(220.0))).clips(view::Live::Is(true)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark()) })).on_key(fn(k : view::Key) -> Bool {
+    let _ = tray.padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).margin(view::Live::Is((0.0, 0.0, 0.0, 6.0))).gap(view::Live::Is(4.0)).radius(view::Live::Is(12.0)).max_height(view::Live::Is(Some(220.0))).clips(view::Live::Is(true)).rigid().ground(view::Live::By(fn() { shell_ui::shell_wash(dark_by()) })).on_key(fn(k : view::Key) -> Bool {
       if k.mods == 0 && k.code == ui::key_escape {
         store.extensions_menu_open.set(false)
         true
       } else { false }
     })
-    let _ = ui::scroll_box(tray, fn(sc : view::View) -> Unit {
+    let _ = shell_ui::shell_scroll_box(tray, dark_by=dark_by, fn(sc : view::View) -> Unit {
       let _ = sc.gap(view::Live::Is(2.0))
       sc.each(fn() { store.extensions.get() }, fn(ext : ExtensionItem) { ext.id }, fn(row : view::View, ext_sig : signals::Signal[ExtensionItem]) -> Unit {
         let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).rigid()
@@ -1976,10 +1996,10 @@ fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : Si
           },
           fn(b : view::View, btn : headless::Button) -> Unit {
             let _ = b.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).gap(view::Live::Is(8.0)).radius(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).ground(view::Live::By(fn() {
-              if !btn.disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+              if !btn.disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(dark_by()) } else { 0L }
             }))
-            zan_extension_icon_face(b, store, fn() { ext_sig.get() }, 4.0)
-            let _ = <ui::Text in={b} size={12.0} color_by=>{if ext_sig.get().enabled { lg::surface().ink } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }} text_by=>{ext_sig.get().name} />.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true))
+            zan_extension_icon_face(b, store, fn() { ext_sig.get() }, 4.0, dark_by=dark_by)
+            let _ = <ui::Text in={b} size={12.0} color_by=>{if ext_sig.get().enabled { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }} text_by=>{ext_sig.get().name} />.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true))
           },
           disabled=fn() { !ext_sig.get().enabled },
         )
@@ -1998,10 +2018,10 @@ fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : Si
             },
             fn(pb : view::View, pbtn : headless::Button) -> Unit {
               let _ = pb.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(32.0))).radius(view::Live::Is(12.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
-                if pbtn.hovered() || pbtn.pressed() { shell_ui::shell_wash_hover(lg::is_dark()) } else { 0L }
+                if pbtn.hovered() || pbtn.pressed() { shell_ui::shell_wash_hover(dark_by()) } else { 0L }
               }))
               let _ = shell_ui::shell_icon_by(pb, fn() { shell_ui::ICON_PIN }, size=12.0, color_by=fn() {
-                if ext_sig.get().pinned { zan_extension_active_icon_color() } else { shell_ui::shell_frame_ink_secondary(lg::is_dark()) }
+                if ext_sig.get().pinned { zan_extension_active_icon_color(dark_by=dark_by) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
               })
             },
           )
@@ -2017,7 +2037,14 @@ fn build_sidebar_extensions_tray(sb : view::View, _root : view::View, store : Si
 
 /// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
 /// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself.
-fn zan_foot_btn(parent : view::View, store : SidebarStore, label : String, icon : String, kind : String) -> Unit {
+fn zan_foot_btn(
+  parent : view::View,
+  store : SidebarStore,
+  label : String,
+  icon : String,
+  kind : String,
+  dark_by~ : () -> Bool = lg::is_dark,
+) -> Unit {
   let _ = headless::button(
     parent,
     fn() { label },
@@ -2042,10 +2069,10 @@ fn zan_foot_btn(parent : view::View, store : SidebarStore, label : String, icon 
       .radius(view::Live::Is(8.0))
       .rigid()
       .center()
-      .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(lg::is_dark()), hover_t()) }))
+      .ground(view::Live::By(fn() { lg::alpha(shell_ui::shell_wash_hover(dark_by()), hover_t()) }))
       shell_ui::shell_press(b, fn() { btn.pressed() })
-      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 8.0)
-      let _ = shell_ui::shell_icon(b, icon, size=18.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(lg::is_dark()) })
+      shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, 8.0, dark_by=dark_by)
+      let _ = shell_ui::shell_icon(b, icon, size=18.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
     },
   )
 }
@@ -2067,13 +2094,26 @@ fn zan_site_settings_url(url : String) -> String {
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Follow Chromium host dark mode (`--force-dark-mode` / OS theme) and explicit Settings theme override.
+  // When theme is auto and the host has not sent an explicit darkMode yet, do not clobber global lg::is_dark(),
+  // while leaving a manual Dark/Light override back to System clears the manual override via lg::set_dark(None).
+  let prev_theme_state : signals::Ref[(String, Bool)] = ui::ref_new((
+    signals::untracked(fn() { store.theme_override.get() }),
+    signals::untracked(fn() { store.has_host_dark_mode.get() }),
+  ))
   root.reacts(
-    fn() { (store.theme_override.get(), store.dark_mode.get()) },
-    fn(pair : (String, Bool)) -> Unit {
-      let (ov, host_dark) = pair
-      let want = if ov == "dark" { true } else if ov == "light" { false } else { host_dark }
-      if want != lg::is_dark() {
-        lg::set_dark(Some(want))
+    fn() { (store.theme_override.get(), store.has_host_dark_mode.get(), store.dark_mode.get()) },
+    fn(st : (String, Bool, Bool)) -> Unit {
+      let (ov, has_host, host_dark) = st
+      let (prev_ov, prev_has_host) = prev_theme_state.v
+      prev_theme_state.v = (ov, has_host)
+      if ov == "dark" {
+        if !lg::is_dark() { lg::set_dark(Some(true)) }
+      } else if ov == "light" {
+        if lg::is_dark() { lg::set_dark(Some(false)) }
+      } else if has_host {
+        if host_dark != lg::is_dark() { lg::set_dark(Some(host_dark)) }
+      } else if prev_ov == "dark" || prev_ov == "light" || prev_has_host {
+        lg::set_dark(None)
       }
     },
     at_start=true,
@@ -2086,6 +2126,11 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     store.url_field,
     fn() { proto::OmniSuggestState::empty() },
   )
+  // Scope Invar's broadcast dark_ctx to this sidebar surface so all nested
+  // slots (Extensions tray, Archive drawer, inline creators, context menu)
+  // inherit this surface's effective theme without leaking another host's
+  // global lg::is_dark().
+  lg::provide_dark_by(root, fn() { Some((model.dark)()) })
   // Sync Space frame color (stop 0, packed 0xRRGGBBAA) to Chromium host frame
   // surfaces so MultiContentsBackgroundView, sidebar resize seam, and Windows
   // titlebar match the active Space ground with zero default-blue seams.
@@ -2123,7 +2168,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           let is_fav = fn() { zan_active_favorite_id(store) != "" }
           let _ = shell_ui::shell_capsule_btn(
             w,
-            fn() { lg::is_dark() },
+            model.dark,
             fn() { if is_fav() { "Remove Favorite" } else { "Add Favorite" } },
             fn() {
               let fid = signals::untracked(fn() { zan_active_favorite_id(store) })
@@ -2143,10 +2188,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
                 color_by=fn() {
                   if is_fav() {
                     // (the accent as an icon on the field's wash: deep enough for 3:1)
-                    shell_ui::shell_accent_text()
+                    shell_ui::shell_accent_text_for((model.dark)())
                   } else {
                     let _ = act_t()
-                    shell_ui::shell_frame_ink_secondary(lg::is_dark())
+                    shell_ui::shell_frame_ink_secondary((model.dark)())
                   }
                 },
               )
@@ -2244,7 +2289,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
     on_drag_rect=Some(store.set_drag_rect),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
-      build_sidebar_extensions_trailing(top, root, store)
+      build_sidebar_extensions_trailing(top, root, store, dark_by=model.dark)
     }),
     top_trailing_reserved=Some(fn() -> Double {
       let exts = store.extensions.get()
@@ -2256,12 +2301,12 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
     }),
     top_banner_slot=Some(fn(sb : view::View) -> Unit {
-      build_sidebar_extensions_tray(sb, root, store)
+      build_sidebar_extensions_tray(sb, root, store, dark_by=model.dark)
     }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
     // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
-    bar_leading_slot=Some(fn(bar : view::View) -> Unit { zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library") }),
-    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create") }),
+    bar_leading_slot=Some(fn(bar : view::View) -> Unit { zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark) }),
+    bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
   )
   build_sidebar_context_menu(root, store)
   // Root Escape dismissal hierarchy for floating context menu and inline

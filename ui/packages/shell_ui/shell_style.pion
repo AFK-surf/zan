@@ -506,16 +506,22 @@ pub fn shell_panel_icon_btn(
       .shrink(view::Live::Is(0.0))
       .center()
       .radius(view::Live::Is(SP_8))
-      .focus_ring_theme()
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
       .ground(view::Live::By(fn() {
-        if danger { lg::alpha(lg::surface().danger_bg, hover_t()) } else { lg::alpha(lg::surface().row_hover, hover_t()) }
+        let s = lg::surface_in(b)
+        if danger { lg::alpha(s.danger_bg, hover_t()) } else { lg::alpha(s.row_hover, hover_t()) }
       }))
       let ink = fn() -> Int64 {
         let c = match ink_by {
           Some(f) => f()
-          None =>
-          // (the glyph turns ink, or red, with the same progress as its wash, never in one frame half-way)
-          shell_mix(lg::surface().ink_secondary, if danger { lg::surface().danger } else { lg::surface().ink }, hover_t())
+          None => {
+            let s = lg::surface_in(b)
+            // (the glyph turns ink, or red, with the same progress as its wash, never in one frame half-way)
+            shell_mix(s.ink_secondary, if danger { s.danger } else { s.ink }, hover_t())
+          }
         }
         if disabled() { lg::alpha(c, 0.4) } else { c }
       }
@@ -575,13 +581,13 @@ pub fn shell_panel_header(
       // The title sits on a 32pt band so it centers on the close button.
       let _ = col.box(fn(band : view::View) -> Unit {
         let _ = band.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(SP_32))).min_width(view::Live::Is(Some(SP_0))).cut()
-        let _ = <ui::Text in={band} size={size} weight={600} lines={1} color_by=>{lg::surface().ink} text_by=>{title_by()} />.allow_ellipsis(
+        let _ = <ui::Text in={band} size={size} weight={600} lines={1} color_by=>{lg::surface_in(band).ink} text_by=>{title_by()} />.allow_ellipsis(
           view::Live::Is(true),
         )
       })
       col.show(fn() { subtitle_by() != "" }, fn(st : view::View) -> Unit {
         let _ = st.min_width(view::Live::Is(Some(SP_0))).cut()
-        let _ = <ui::Text in={st} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface().ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
+        let _ = <ui::Text in={st} size={TX_FOOTNOTE} lines={1} color_by=>{lg::surface_in(st).ink_secondary} text_by=>{subtitle_by()} />.allow_ellipsis(
           view::Live::Is(true),
         )
       })
@@ -770,10 +776,11 @@ pub fn shell_desktop_toggle(
         .radius(view::Live::Is(track_h / 2.0))
         .points(view::Live::Is(false))
         .ground(view::Live::By(fn() {
-          let off_c = if lg::is_dark() { 0x63636688L } else { 0x78788038L }
+          let d = lg::is_dark_in(track)
+          let off_c = if d { 0x63636688L } else { 0x78788038L }
           let on_c = match on_color {
             Some(c) => c()
-            None => if lg::is_dark() { 0x30D158FFL } else { 0x34C759FFL }
+            None => if d { 0x30D158FFL } else { 0x34C759FFL }
           }
           shell_mix(off_c, on_c, on_t())
         }))
@@ -1063,15 +1070,19 @@ pub fn shell_focus_ring(
   face : view::View,
   shown : () -> Bool,
   radius : Double,
-  dark_by~ : () -> Bool = lg::is_dark,
+  dark_by? : () -> Bool,
 ) -> Unit {
+  let eff_dark = match dark_by {
+    Some(f) => f
+    None => fn() { lg::is_dark_in(face) }
+  }
   face.show(shown, at_once=true, fn(ring : view::View) -> Unit {
     let _ = ring
     .over(view::Live::Is(true))
     .points(view::Live::Is(false))
     .margin(view::Live::Is((-3.0, -3.0, -3.0, -3.0)))
     .radius(view::Live::Is(radius + 3.0))
-    .edge(view::Live::By(fn() { (2.0, lg::surface_for(dark_by()).accent) }))
+    .edge(view::Live::By(fn() { (2.0, lg::surface_for(eff_dark()).accent) }))
   })
 }
 
@@ -1143,7 +1154,7 @@ pub fn shell_float_rim(v : view::View, dark_by~ : () -> Bool = lg::is_dark) -> v
 
 ///| Crisp 1pt border for grouped content cards sitting inside popovers/panels so white cards stay sharp.
 pub fn shell_card_rim(v : view::View) -> view::View {
-  v.edge(view::Live::By(fn() { (1.0, if lg::is_dark() { 0xFFFFFF22L } else { 0x00000020L }) }))
+  v.edge(view::Live::By(fn() { (1.0, if lg::is_dark_in(v) { 0xFFFFFF22L } else { 0x00000020L }) }))
 }
 
 ///| Crisp 1pt hairline divider ink across menus, popovers, and grouped cards.
@@ -1163,7 +1174,7 @@ pub fn shell_full_divider(parent : view::View, pad_top~ : Double = SP_0, pad_bot
     .height(view::Live::Is(Some(1.0)))
     .rigid()
     .margin(view::Live::Is((SP_0, pad_top, SP_0, pad_bottom)))
-    .ground(view::Live::By(shell_divider_color))
+    .ground(view::Live::By(fn() { if lg::is_dark_in(rule) { 0xFFFFFF22L } else { 0x0000001CL } }))
     .says(view::Live::Is(Some(view::said(view::Role::Separator))))
   })
 }
@@ -1210,11 +1221,15 @@ pub fn shell_icon_face_btn(
       // (round, as the lg button it replaces: inside a panel a round face is concentric with any corner)
       .radius(view::Live::Is(SP_16))
       .center()
-      .focus_ring_theme()
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
       .ground(view::Live::By(fn() {
-        let s = lg::surface()
+        let d = lg::is_dark_in(b)
+        let s = lg::surface_for(d)
         let hover = if danger { s.danger_bg } else { s.row_hover }
-        let rest = if lg::is_dark() { 0xFFFFFF22L } else { 0x00000016L }
+        let rest = if d { 0xFFFFFF22L } else { 0x00000016L }
         let a = act_t()
         lg::over(lg::alpha(hover, hover_t() * (1.0 - a)), lg::alpha(rest, a))
       }))
@@ -1223,7 +1238,7 @@ pub fn shell_icon_face_btn(
         Some(f) => f(b)
         None => {
           let _ = shell_icon_by(b, icon_by, size=IC_MD, color_by=fn() {
-            let s = lg::surface()
+            let s = lg::surface_in(b)
             let base = if danger { shell_mix(color_by(), s.danger, hover_t()) } else { color_by() }
             let ink = shell_mix(base, s.accent, act_t())
             shell_mix(ink, s.ink_tertiary, dis_t())
@@ -1241,7 +1256,7 @@ pub fn shell_text_btn(
   label : () -> String,
   on_press : () -> Unit,
   text_by? : () -> String,
-  ink~ : () -> Int64 = fn() { shell_accent_text() },
+  ink? : () -> Int64,
   disabled~ : () -> Bool = fn() { false },
 ) -> view::View {
   let shown = match text_by {
@@ -1267,14 +1282,21 @@ pub fn shell_text_btn(
       .shrink(view::Live::Is(0.0))
       .radius(view::Live::Is(SP_8))
       .center()
-      .focus_ring_theme()
-      .ground(view::Live::By(fn() { lg::alpha(lg::surface().row_hover, hover_t()) }))
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
+      .ground(view::Live::By(fn() { lg::alpha(lg::surface_in(b).row_hover, hover_t()) }))
       shell_press(b, fn() { btn.pressed() && !disabled() })
+      let eff_ink = match ink {
+        Some(f) => f
+        None => fn() { shell_accent_text_for(lg::is_dark_in(b)) }
+      }
       let _ = <ui::Text
         in={b}
         size={TX_BODY}
         weight={500}
-        color_by=>{shell_mix(ink(), lg::surface().ink_tertiary, dis_t())}
+        color_by=>{shell_mix(eff_ink(), lg::surface_in(b).ink_tertiary, dis_t())}
         text_by=>{shown()}
       />
     },
@@ -1314,9 +1336,12 @@ pub fn shell_primary_btn(
       .shrink(view::Live::Is(0.0))
       .radius(view::Live::Is(SP_8))
       .center()
-      .focus_ring_theme()
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
       .ground(view::Live::By(fn() {
-        let s = lg::surface()
+        let s = lg::surface_in(b)
         let base = shell_mix(s.accent, s.separator_strong, dis_t())
         let lit = shell_mix(base, 0xFFFFFFFFL, 0.12 * hover_t())
         shell_mix(lit, 0x000000FFL, 0.14 * press_t())
@@ -1360,14 +1385,18 @@ pub fn shell_danger_btn(
       .shrink(view::Live::Is(0.0))
       .radius(view::Live::Is(SP_8))
       .center()
-      .focus_ring_theme()
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
+      }))
       .ground(view::Live::By(fn() {
-        let s = lg::surface()
+        let d = lg::is_dark_in(b)
+        let s = lg::surface_for(d)
         // WCAG AA >= 4.5:1 for #FFFFFF text in BOTH light and dark themes across
         // normal, +12% white hover, and +14% black pressed states:
         //   Light #B91C1C: normal 6.47:1, hover 5.43:1, press 8.02:1
         //   Dark  #C41E1E: normal 5.91:1, hover 5.02:1, press 7.37:1
-        let danger = if lg::is_dark() { 0xC41E1EFFL } else { 0xB91C1CFFL }
+        let danger = if d { 0xC41E1EFFL } else { 0xB91C1CFFL }
         let base = shell_mix(danger, s.separator_strong, dis_t())
         let lit = shell_mix(base, 0xFFFFFFFFL, 0.12 * hover_t())
         shell_mix(lit, 0x000000FFL, 0.14 * press_t())
