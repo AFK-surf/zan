@@ -764,6 +764,7 @@ pub struct ShellModel {
   pub omnibox_suggest : () -> proto::OmniSuggestState
   pub favorites : () -> Array[ShellFavoriteItem]
   pub folders : () -> Array[ShellFolderItem]
+  pub folder_by_id : (String) -> Option[ShellFolderItem]
   pub tabs : () -> Array[ShellTabItem]
   pub active_tab_id : () -> String
   pub pinned_tabs : () -> Array[ShellTabItem]

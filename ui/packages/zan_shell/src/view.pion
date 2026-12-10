@@ -244,6 +244,25 @@ pub fn zan_store_to_shell_model(
     }
     out
   }
+  let folder_by_id_fn = fn(fid : String) -> Option[shell_ui::ShellFolderItem] {
+    if fid == "" {
+      return None
+    }
+    match store.folder_signals.get(fid) {
+      Some(sig) => {
+        let fl = sig.get()
+        if fl.id != fid {
+          return None
+        }
+        Some(shell_ui::ShellFolderItem::{
+          id: fl.id,
+          name: fl.name,
+          collapsed: fl.collapsed,
+        })
+      }
+      None => None
+    }
+  }
   let active_tab_id_fn = fn() -> String {
     let tid = store.active_tab_id.get()
     if tid >= 0 { tid.to_string() } else { "" }
@@ -272,7 +291,10 @@ pub fn zan_store_to_shell_model(
   }
   let folder_tabs_fn = fn(fid : String) -> Array[shell_ui::ShellTabItem] {
     let eff_space = eff_space_fn()
-    let fl = store.folder_signal(fid).get()
+    let fl = match store.folder_signals.get(fid) {
+      Some(sig) => sig.get()
+      None => return []
+    }
     let out : Array[shell_ui::ShellTabItem] = []
     let open_urls : Map[String, Bool] = Map::new()
     for tid in store.folder_tabs_signal(fid).get() {
@@ -296,7 +318,7 @@ pub fn zan_store_to_shell_model(
     for ci in fl.items {
       if !open_urls.contains(ci.url) {
         out.push(shell_ui::ShellTabItem::{
-          id: "fitem:\{fid}:\{ci.id}",
+          id: zan_folder_item_id(fid, ci.id),
           title: if ci.title != "" { ci.title } else { ci.url },
           url: ci.url,
           folder_id: fid,
@@ -322,6 +344,32 @@ pub fn zan_store_to_shell_model(
     out
   }
   let tab_by_id_fn = fn(id_str : String) -> Option[shell_ui::ShellTabItem] {
+    if id_str.starts_with("fitem:") {
+      match zan_parse_folder_item_id(id_str) {
+        Some((fid, _cid)) =>
+          match store.folder_item_signals.get(id_str) {
+            Some(sig) => {
+              let ci = sig.get()
+              return Some(shell_ui::ShellTabItem::{
+                id: id_str,
+                title: if ci.title != "" { ci.title } else { ci.url },
+                url: ci.url,
+                folder_id: fid,
+                space_id: "",
+                pinned: true,
+                favorite: false,
+                active: false,
+                playing_audio: false,
+                muted: false,
+                loading: false,
+                unloaded: true,
+              })
+            }
+            None => return None
+          }
+        None => return None
+      }
+    }
     match zan_parse_int_opt(id_str) {
       Some(tid) => {
         if !store.visible_tab_ids.has(tid) {
@@ -400,7 +448,7 @@ pub fn zan_store_to_shell_model(
       for ci in fl.items {
         if !open_urls.contains(ci.url) {
           out.push(shell_ui::ShellTabItem::{
-            id: "fitem:\{fid}:\{ci.id}",
+            id: zan_folder_item_id(fid, ci.id),
             title: if ci.title != "" { ci.title } else { ci.url },
             url: ci.url,
             folder_id: fid,
@@ -482,6 +530,7 @@ pub fn zan_store_to_shell_model(
     omnibox_suggest,
     favorites: favorites_fn,
     folders: folders_fn,
+    folder_by_id: folder_by_id_fn,
     tabs: tabs_fn,
     active_tab_id: active_tab_id_fn,
     pinned_tabs: pinned_tabs_fn,
@@ -496,19 +545,10 @@ pub fn zan_store_to_shell_model(
 }
 
 fn find_folder_item_url(store : SidebarStore, composite_id : String) -> String {
-  let snap = store.snapshot.untracked()
-  for fl in snap.folders {
-    let prefix = "fitem:\{fl.id}:"
-    if composite_id.starts_with(prefix) {
-      let target_cid = composite_id.slice(prefix.length(), composite_id.length())
-      for ci in fl.items {
-        if ci.id == target_cid {
-          return ci.url
-        }
-      }
-    }
+  match store.folder_item_signals.get(composite_id) {
+    Some(sig) => sig.untracked().url
+    None => ""
   }
-  ""
 }
 
 fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -> Unit {
@@ -958,22 +998,13 @@ fn sidebar_url_is_copyable(url : String) -> Bool {
 }
 
 fn sidebar_find_fitem(store : SidebarStore, raw_id : String) -> Option[(String, String)] {
-  if !raw_id.starts_with("fitem:") {
-    return None
-  }
-  let rest = raw_id.slice(6, raw_id.length())
-  for fid in store.folder_ids.get() {
-    let prefix = fid + ":"
-    if rest.starts_with(prefix) {
-      let item_id = rest.slice(prefix.length(), rest.length())
-      for ci in store.folder_signal(fid).get().items {
-        if ci.id == item_id {
-          return Some((if ci.title != "" { ci.title } else { ci.url }, ci.url))
-        }
-      }
+  match store.folder_item_signals.get(raw_id) {
+    Some(sig) => {
+      let ci = sig.get()
+      Some((if ci.title != "" { ci.title } else { ci.url }, ci.url))
     }
+    None => None
   }
-  None
 }
 
 fn sidebar_ctx_divider(parent : view::View) -> Unit {
