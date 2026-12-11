@@ -34,6 +34,9 @@ pub let SHELL_SIDEBAR_W_WIDE : Double = 240.0 // SP_160 + SP_80
 pub let SHELL_SIDEBAR_W_NARROW : Double = 208.0 // SP_160 + SP_48
 pub let SHELL_SIDEBAR_BREAKPOINT : Double = 720.0
 pub let SHELL_COMPACT_BREAKPOINT : Double = 560.0
+// The engine patcher also reads these to preserve row width across presentations.
+pub let SHELL_DOCKED_TRAILING_INSET : Double = 2.0
+pub let SHELL_FLYOUT_TRAILING_INSET : Double = 8.0
 pub let SHELL_CANVAS_GAP : Double = 8.0 // SP_8
 pub let SHELL_TRAFFIC_LIGHT_INSET : Double = 80.0 // SP_80
 ///| Trailing room kept clear in the 40pt toolbar for the app's own top-right window controls on Windows/Linux
@@ -3410,6 +3413,7 @@ pub fn build_embedded_sidebar(
   hooks~ : Option[ShellHostHooks] = None,
   leading_inset~ : Option[() -> Double] = None,
   top_inset~ : Option[() -> Double] = None,
+  trailing_inset~ : Option[() -> Double] = None,
   show_address~ : Option[() -> Bool] = None,
   on_drag_rect~ : Option[(Double, Double, Double, Double) -> Unit] = None,
   footer_slot~ : Option[(view::View) -> Unit] = None,
@@ -3433,6 +3437,10 @@ pub fn build_embedded_sidebar(
       None => shell_traffic_light_inset(model)
     }
   }
+  let eff_trailing_inset = match trailing_inset {
+    Some(f) => f
+    None => fn() { SHELL_DOCKED_TRAILING_INSET }
+  }
   let eff_top_inset = fn() -> Double {
     match top_inset {
       Some(f) => {
@@ -3454,7 +3462,7 @@ pub fn build_embedded_sidebar(
     // whose card keeps its own 6pt; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
     let _ = sb
     .fill()
-    .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), SP_2, SP_6) }))
+    .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) }))
     .gap(view::Live::Is(SP_0))
     .min_height(view::Live::Is(Some(0.0)))
     .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sidebar"))))
@@ -3505,14 +3513,14 @@ pub fn build_embedded_sidebar(
               Some(f) => f
               None => fn() { 0.0 }
             }
-            spacer.reacts(fn() { ((root.window_w(), eff_leading_inset(), eff_top_inset(), extra_right()), extra_left()) }, fn(state : ((Double, Double, Double, Double), Double)) -> Unit {
+            spacer.reacts(fn() { ((root.window_w(), eff_leading_inset(), eff_top_inset(), extra_right() + eff_trailing_inset()), extra_left()) }, fn(state : ((Double, Double, Double, Double), Double)) -> Unit {
               let (quad, ext_l) = state
               let (ww, inset, top_y, ext_r) = quad
               let eff_w = if ww > 0.0 { ww } else { 240.0 }
               let lead = if inset > SP_8 { inset } else { SP_8 }
               // Drag strip spans the empty space between Toggle Sidebar (32pt, after what `top_leading_slot` holds: `top_leading_reserved`) and Back/Forward/Reload (3 * 32pt = 96pt) plus any inline extension buttons.
               let rx = lead + (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32
-              let reserved_right = SP_2 + SP_32 * 3.0 + (if ext_r > 0.0 { ext_r } else { 0.0 })
+              let reserved_right = SP_32 * 3.0 + ext_r
               let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
               report_drag(rx, top_y, rw, SHELL_TOP_ROW_H)
             })

@@ -12,7 +12,13 @@
 class BrowserWindowInterface;
 class Profile;
 
+namespace views {
+class View;
+}
+
 namespace zan {
+
+int EffectiveSidebarWidth(views::View* browser_view, int user_width);
 
 using ShortcutHandler = base::RepeatingCallback<bool(const std::string& action)>;
 

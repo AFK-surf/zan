@@ -1529,9 +1529,41 @@ test "collapsed Chromium snapshot clears occupied sidebar width (240 -> 0 -> 240
   let center = left + (w - left) / 2.0
   debug_assert(center == 600.0, "expected collapsed overlay center 600.0, got \{center}")
 
+  store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":126}"))
+  debug_assert(store.sidebar_width.untracked() == 126, "minimum docked width")
+  store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":0}"))
+  debug_assert(store.sidebar_width.untracked() == 0, "flyout after minimum docked width")
+
   // Expanding back to docked 240 restores occupied width.
   store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":240}"))
   debug_assert(store.sidebar_width.untracked() == 240, "restored docked width should be 240")
+}
+
+test "minimum docked width restores the two DIP trailing inset after a flyout" {
+  let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=121.0, h=720.0, theme=lg::ui_theme)
+  for width in [300, 0, 126, 159, 160, 300] {
+    store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"narrow\",\"sidebarWidth\":\{width}}"))
+    t.run_for(250.0)
+    debug_assert(store.sidebar_width.untracked() == width, "host width \{width}")
+    let row = t.get(view::Role::Button, label="New Tab").rect
+    let gap = 121.0 - row.0 - row.2
+    debug_assert(gap == (if width == 0 { 8.0 } else { 2.0 }), "host \{width}, row right gap \{gap}")
+  }
+  t.dispose()
+}
+
+test "sidebar drag region ends at Back in both presentations" {
+  for sample in [(300, 295.0), (0, 301.0)] {
+    let drag_end = ui::ref_new(-1.0)
+    let store = SidebarStore::new(1, fn(_, _) { () }, fn(x, _, w, _) { drag_end.v = x + w })
+    store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":\{sample.0},\"canGoBack\":true}"))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=sample.1, h=780.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    let back = t.get(view::Role::Button, label="Back").rect
+    debug_assert(drag_end.v > 0.0 && drag_end.v <= back.0, "drag end \{drag_end.v}, Back begins \{back.0}")
+    t.dispose()
+  }
 }
 
 test "B03 command bar: exact and substring system actions are never crowded out by 4 matching tabs" {

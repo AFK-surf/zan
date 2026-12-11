@@ -2048,13 +2048,15 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "setSidebarWidth") {
     auto width = params.FindInt("width");
-    if (!width || *width < 160 || *width > 520) {
+    if (!width || *width <= 0) {
       Reply(reply_surface_id, req_id, false, base::Value("invalid_width"));
       return;
     }
-    const bool ok = shell_view_ && shell_view_->ResizeSidebarToWidth(*width);
+    const auto saved = shell_view_ ? shell_view_->ResizeSidebarToWidth(*width)
+                                   : std::nullopt;
     PushSnapshot();
-    Reply(reply_surface_id, req_id, ok, base::Value(ok));
+    Reply(reply_surface_id, req_id, saved.has_value(),
+          saved ? base::Value(*saved) : base::Value(false));
     return;
   }
 

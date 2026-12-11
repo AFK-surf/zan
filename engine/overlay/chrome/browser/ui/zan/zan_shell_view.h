@@ -3,9 +3,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
-#include "base/functional/callback_forward.h"
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
@@ -26,7 +27,6 @@ class VerticalTabStripStateController;
 
 namespace views {
 class NativeViewHost;
-class ResizeAreaDelegate;
 }  // namespace views
 
 namespace zan {
@@ -45,7 +45,7 @@ class ZanShellView : public views::View {
  public:
   ZanShellView(BrowserWindowInterface* browser,
                tabs::VerticalTabStripStateController* state_controller,
-               views::ResizeAreaDelegate* resize_delegate = nullptr);
+               base::RepeatingCallback<void(int)> set_user_width = {});
   ZanShellView(const ZanShellView&) = delete;
   ZanShellView& operator=(const ZanShellView&) = delete;
   ~ZanShellView() override;
@@ -66,7 +66,7 @@ class ZanShellView : public views::View {
   void SetFlyoutCornerRadii(int top_radius_dip,
                             int bottom_radius_dip,
                             ShadowFrameView* shadow);
-  bool ResizeSidebarToWidth(int width);
+  std::optional<int> ResizeSidebarToWidth(int width);
   views::View* PrepareExtensionPopupAnchor(int x, int y, int w, int h);
   views::View* GetExtensionPopupAnchor() const;
   int reserved_top_caption_height() const {
@@ -95,7 +95,7 @@ class ZanShellView : public views::View {
 
   raw_ptr<BrowserWindowInterface> browser_;
   raw_ptr<tabs::VerticalTabStripStateController> state_controller_;
-  raw_ptr<views::ResizeAreaDelegate> resize_delegate_ = nullptr;
+  base::RepeatingCallback<void(int)> set_user_width_;
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
   bool flyout_layout_active_ = false;

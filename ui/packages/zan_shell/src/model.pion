@@ -2562,7 +2562,7 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if self.update_status.untracked() != snap.update_status {
     self.update_status.set(snap.update_status)
   }
-  if snap.sidebar_width == 0 || snap.sidebar_width >= 160 {
+  if snap.sidebar_width >= 0 {
     self.sidebar_width.set(snap.sidebar_width)
   }
   let was_open = self.overlay_open.untracked()
