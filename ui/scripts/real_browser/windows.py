@@ -68,6 +68,9 @@ class DesktopInput:
         self.click(el)
         self.text(value)
 
+    def enter(self, _control):
+        self.shortcut("{ENTER}")
+
 
 if __name__ == "__main__":
     import json

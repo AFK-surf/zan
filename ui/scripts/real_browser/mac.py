@@ -63,3 +63,19 @@ class DesktopInput:
         self.key(0, Q.kCGEventFlagMaskCommand)
         for character in value:
             self.key(0, text=character)
+
+    def enter(self, node):
+        # AXValue changes the model, while a native mouse click also assigns
+        # the AppKit first responder that receives Return.
+        point_ok, point = AX.AXValueGetValue(attr(node, "AXPosition"), AX.kAXValueCGPointType, None)
+        size_ok, size = AX.AXValueGetValue(attr(node, "AXSize"), AX.kAXValueCGSizeType, None)
+        if not (point_ok and size_ok and size.width > 0 and size.height > 0):
+            raise RuntimeError("Cannot locate the Space name field")
+        center = (point.x + size.width / 2, point.y + size.height / 2)
+        error, hit = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), *center, None)
+        if error or not hit or AX.AXUIElementGetPid(hit, None) != (0, self.pid):
+            raise RuntimeError("Another window obscures the Space name field")
+        for kind in (Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp):
+            event = Q.CGEventCreateMouseEvent(None, kind, center, Q.kCGMouseButtonLeft)
+            Q.CGEventPost(Q.kCGHIDEventTap, event)
+        self.key(36)
