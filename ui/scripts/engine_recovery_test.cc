@@ -31,8 +31,8 @@ int main() {
 #endif
   e.utc_ms = today; e.sequence = 2; e.duration_us = 900000;
   store.append(e, today);
-  assert(snap().find("\"duration_us\":900000") != std::string::npos);
-  assert(snap().find("\"duration_us\":500000") == std::string::npos);
+  assert(snap().find("\"duration_lower_us\":900000") != std::string::npos);
+  assert(snap().find("\"duration_lower_us\":500000") == std::string::npos);
   store.append(Frame{today, 45, 1, 2, 20000, 10000}, today);
   assert(fs::create_directory(file.parent_path() / "engine-4.jsonl"));
   auto partial = snap();

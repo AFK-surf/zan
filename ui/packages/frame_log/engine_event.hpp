@@ -9,9 +9,16 @@
 // diagnostics JSON. Never forward file content to an export.
 namespace frame_log {
 struct EngineEvent : ZanDiagEvent {
+  int64_t previous_gap_us = -1;
+  int64_t previous_ack_utc_ms = 0;
+
   bool valid() const {
+    if (previous_gap_us < -1 || previous_ack_utc_ms < 0 ||
+        ((previous_gap_us >= 0) != (previous_ack_utc_ms > 0)) ||
+        (previous_gap_us >= 0 && duration_us > INT64_MAX - previous_gap_us))
+      return false;
     if (!sequence || utc_ms <= 0 || duration_us < 0 || kind < 1 || kind > 3 ||
-        phase < 1 || phase > 3 || action > 9 || frame_count > 32) return false;
+        phase != 2 || action > 9 || frame_count > 32) return false;
     for (uint32_t i = 0; i < frame_count; ++i) {
       auto& id = frames[i].build_id;
       auto end = std::find(std::begin(id), std::end(id), '\0');
@@ -27,6 +34,7 @@ struct EngineEvent : ZanDiagEvent {
       << ',' << action << ',' << frame_count;
     for (uint32_t i = 0; i < frame_count; ++i)
       s << ",\"" << frames[i].build_id << "\"," << frames[i].rva;
+    if (previous_gap_us >= 0) s << ',' << previous_gap_us << ',' << previous_ack_utc_ms;
     s << ']';
     return s.str();
   }
@@ -42,18 +50,26 @@ struct EngineEvent : ZanDiagEvent {
       if (!sep(',') || !sep('"') || !s.getline(e.frames[i].build_id, sizeof(e.frames[i].build_id), '"') ||
           !sep(',') || !(s >> e.frames[i].rva)) return false;
     }
+    e.previous_gap_us = -1;
+    e.previous_ack_utc_ms = 0;
+    if (s.peek() == ',' && (!sep(',') || !(s >> e.previous_gap_us) || !sep(',') || !(s >> e.previous_ack_utc_ms))) return false;
     return sep(']') && s.peek() == EOF && e.valid();
   }
   std::string json(const char* action_name) const {
-    std::string out = "{\"utc_ms\":" + std::to_string(utc_ms) + ",\"duration_us\":" + std::to_string(duration_us) +
-        ",\"recovered\":" + (phase == 2 ? "true" : "false") + ",\"action\":\"" + action_name + "\"";
+    std::string out = "{\"utc_ms\":" + std::to_string(utc_ms) +
+        (kind == 1 ? ",\"duration_lower_us\":" : ",\"duration_us\":") + std::to_string(duration_us) +
+        ",\"action\":\"" + action_name + "\"";
     if (kind == 1) {
+      out += ",\"previous_ack_utc_ms\":" + (previous_gap_us >= 0 ?
+          std::to_string(previous_ack_utc_ms) : std::string("null"));
+      out += ",\"duration_upper_us\":" + (previous_gap_us >= 0 ?
+          std::to_string(duration_us + previous_gap_us) : std::string("null"));
       out += std::string(",\"stack_status\":\"") + (frame_count ? "sampled" : "unavailable") + "\",\"stack\":[";
       for (uint32_t i = 0; i < frame_count; ++i) {
         if (i) out += ',';
         out += std::string("{\"build_id\":\"") + frames[i].build_id + "\",\"rva\":" + std::to_string(frames[i].rva) + "}";
       }
-      out += ']';
+      out += "],\"foreground\":true";
     }
     return out + "}";
   }

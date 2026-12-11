@@ -35,6 +35,7 @@ namespace zan {
 // Whether the host viewport currently belongs to another Profile.
 bool IsHostShowingMember(BrowserWindowInterface* host);
 
+class HeartbeatWindow;
 class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
@@ -143,6 +144,7 @@ class ZanShellView : public views::View {
 #endif
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
+  std::unique_ptr<HeartbeatWindow> heartbeat_;
 #if BUILDFLAG(IS_WIN)
   std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;
 #endif

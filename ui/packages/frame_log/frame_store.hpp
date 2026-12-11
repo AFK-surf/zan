@@ -142,7 +142,11 @@ class Store {
         if (in.bad()) unreadable_.insert(p);
       }
     }
-    struct Entry { uint32_t kind, action; int64_t duration; std::string json; };
+    struct Entry {
+      uint32_t kind, action;
+      int64_t duration, upper;
+      std::string json;
+    };
     std::map<std::pair<int64_t, uint64_t>, Entry> events;
     for (auto day = today - 6; day <= today; ++day) {
       for (bool older : {true, false}) {
@@ -155,8 +159,9 @@ class Store {
           EngineEvent e{};
           if (!EngineEvent::parse(line, e) || e.utc_ms / kDayMs != day) continue;
           auto key = std::make_pair(e.utc_ms, e.sequence);
-          if (e.phase == 3) events.erase(key);
-          else events[key] = {e.kind - 1, e.action, e.duration_us, e.json(actions[e.action])};
+          events[key] = {e.kind - 1, e.action, e.duration_us,
+              e.previous_gap_us >= 0 ? e.duration_us + e.previous_gap_us : -1,
+              e.json(actions[e.action])};
         }
         if (input.bad()) unreadable_.insert(p);
       }
@@ -165,7 +170,7 @@ class Store {
     std::array<size_t, 3> counts{};
     std::array<decltype(events)::const_iterator, 3> latest{events.end(), events.end(), events.end()};
     for (auto it = events.begin(); it != events.end(); ++it) {
-      const auto& [i, action, duration, json] = it->second;
+      const auto& [i, action, duration, upper, json] = it->second;
       latest[i] = it;
       if (counts[i]++) hangs[i] += ',';
       hangs[i] += json;
@@ -184,7 +189,7 @@ class Store {
       if (n && !available) details += " (historical; currently unavailable)";
       details += ".";
     };
-    category("browser_hangs", "Browser UI hangs (duration, action, build IDs and offsets)", capabilities & 1, counts[0], hangs[0]);
+    category("browser_hangs", "Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded)", capabilities & 1, counts[0], hangs[0]);
     category("gpu_hangs", "GPU hangs", capabilities & 2, counts[1], hangs[1]);
     category("renderer_hangs", "Renderer hangs", capabilities & 4, counts[2], hangs[2]);
     category("crash_reports", "Crash reports (time, version, process type and bytes)", crashes.available,
@@ -218,7 +223,9 @@ class Store {
       if (latest[i] == events.end()) continue;
       const auto& [key, event] = *latest[i];
       details += " Latest " + std::string(labels[i]) + " hang: " + utc_date(key.first, true) +
-          " UTC, " + std::to_string(event.duration / 1000) + " ms, " + actions[event.action] + ".";
+          " UTC, " + (i == 0 ? std::string("at least ") : "") + std::to_string(event.duration / 1000) + " ms";
+      if (i == 0) details += event.upper >= 0 ? " (up to " + std::to_string((event.upper / 1000) + (event.upper % 1000 != 0)) + " ms)" : " (upper bound unavailable)";
+      details += ", " + std::string(actions[event.action]) + ".";
     }
     if (crashes.latest_ms) details += " Latest crash: " + utc_date(crashes.latest_ms, true) + " UTC, " + crashes.latest_detail + ".";
     std::string summary = std::to_string(count) + (count == 1 ? " slow frame" : " slow frames");

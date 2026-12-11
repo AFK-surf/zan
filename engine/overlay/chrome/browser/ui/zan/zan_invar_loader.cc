@@ -1,10 +1,11 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 
-#include "chrome/browser/ui/zan/zan_diag_abi.h"
-#include "components/crash/core/app/crashpad.h"
-
+#include "base/command_line.h"
 #include "base/files/file_path.h"
+#include "components/crash/core/app/crashpad.h"
 #include "base/logging.h"
+#include "base/strings/string_util.h"
+#include <algorithm>
 #include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 
@@ -163,9 +164,22 @@ bool ZanInvarLoader::EnsureLoaded() {
   capabilities_ = capabilities_fn_ ? capabilities_fn_() : 0u;
 
   zan_diag_setup_fn setup = nullptr;
-  if (ResolveOptionalSymbol(lib_handle_, "zan_diag_setup_v1", &setup)) {
+  if (ResolveOptionalSymbol(lib_handle_, "zan_diag_setup_v1", &setup) &&
+      ResolveOptionalSymbol(lib_handle_, "zan_diag_event_v1", &diagnostic_event_)) {
+    ResolveOptionalSymbol(lib_handle_, "zan_diag_mark_v1", &mark_);
+    ResolveOptionalSymbol(lib_handle_, "zan_diag_action_v1", &diagnostic_action_);
+    ResolveOptionalSymbol(lib_handle_, "zan_diag_heartbeat_v2", &heartbeat_);
     const auto db = crash_reporter::GetCrashpadDatabasePath();
-    setup(db ? db->AsUTF8Unsafe().c_str() : nullptr, 0);
+    setup(db ? db->AsUTF8Unsafe().c_str() : nullptr,
+          heartbeat_ && !base::CommandLine::ForCurrentProcess()->HasSwitch("zan-disable-ui-heartbeat") ? 1u : 0u);
+    // Direct URL launches are observable here without persisting an argument.
+    // Warm launches without an explicit source remain unknown.
+    const auto args = base::CommandLine::ForCurrentProcess()->GetArgs();
+    const bool external = std::ranges::any_of(args, [](const auto& arg) {
+      return base::StartsWith(arg, FILE_PATH_LITERAL("https://")) ||
+             base::StartsWith(arg, FILE_PATH_LITERAL("http://"));
+    });
+    MarkAction(external ? 5 : 9);
   }
   loaded_ = true;
   LOG(INFO) << "[zan-invar] loaded native GPU shell from "
