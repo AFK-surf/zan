@@ -6,6 +6,7 @@ on:
       - "updater/**"
       - "installer/**"
       - "ui/**"
+      - "engine-manifest.json"
       - "engine/scripts/**"
       - "engine/overlay/**"
       - "scripts/release/**"
@@ -20,6 +21,7 @@ on:
       - "updater/**"
       - "installer/**"
       - "ui/**"
+      - "engine-manifest.json"
       - "engine/scripts/**"
       - "engine/overlay/**"
       - "scripts/release/**"
@@ -72,7 +74,7 @@ jobs:
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine-manifest\.json|engine/scripts/(sync-engine|apply-patches)\.mjs|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_toast_widget|zan_win_layout_policy|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -1127,6 +1129,58 @@ jobs:
             )
             exit /b %RC%
           )
+
+      - name: Read Windows browser engine identity
+        id: browser-engine
+        shell: pwsh
+        run: |
+          $manifest = Get-Content engine-manifest.json -Raw | ConvertFrom-Json
+          "version=$($manifest.engineVersion)" >> $env:GITHUB_OUTPUT
+          "archive=$($manifest.artifacts.'win32-x64'.sha256)" >> $env:GITHUB_OUTPUT
+          "start=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_OUTPUT
+
+      - name: Restore Windows browser engine
+        id: engine-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .engine/${{ steps.browser-engine.outputs.version }}/win32-x64
+          key: zan-browser-engine-win-x64-${{ steps.browser-engine.outputs.version }}-${{ steps.browser-engine.outputs.archive }}
+
+      - name: Capture real Windows browser pixels with the built DLL
+        timeout-minutes: 3
+        # Invar #944 draws solid glass by default on software adapters (thermal_throttled=1).
+        # Select liquid before mb_embed_start so WARP samples the same material across pins.
+        env:
+          MBUI_GLASS: liquid
+        shell: pwsh
+        run: |
+          node engine/scripts/sync-engine.mjs --platform win32-x64 --no-delta
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --quiet --disable-pip-version-check pillow pywin32 websocket-client comtypes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ui/scripts/win_browser_pixels.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $warm = '${{ steps.engine-cache.outputs.cache-hit }}' -eq 'true'
+          $seconds = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]'${{ steps.browser-engine.outputs.start }}'
+          @{engineCacheHit=$warm; restoreThroughCaptureSeconds=$seconds} |
+            ConvertTo-Json | Set-Content ui/out/browser-pixels/timing.json
+          if ($warm -and $seconds -gt 90) { throw "Warm browser smoke took ${seconds}s (limit 90s)" }
+
+      - name: Save Windows browser engine (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.engine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .engine/${{ steps.browser-engine.outputs.version }}/win32-x64
+          key: ${{ steps.engine-cache.outputs.cache-primary-key }}
+
+      - name: Upload Windows CI / WARP / 96 DPI browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-browser-pixels
+          path: ui/out/browser-pixels
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
