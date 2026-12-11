@@ -121,6 +121,15 @@ def main() -> None:
     bridge_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_updater_bridge.cc").read_text(encoding="utf-8")
     assert "IsCheckLockHeld(" in bridge_src, "bridge must probe check.lock contention cleanly"
     assert 'updates_dir.AppendASCII("pending.json")' in bridge_src, "bridge must parse pending.json"
+    assert "paths.is_machine_install" in bridge_src and 'staged.method == "installer"' in bridge_src, (
+        "bridge must reconcile PF64 pending.json installer targets"
+    )
+    assert "ConfirmedWindowsMachineRoot()" in bridge_src, (
+        "bridge must confirm PF64 machine install root before selecting root zan-updater.exe"
+    )
+    assert "opts.current_directory = base::FilePath::FromUTF8Unsafe(paths.install_root);" in bridge_src, (
+        "bridge must set LaunchOptions.current_directory to install_root in machine mode so helper never locks Application"
+    )
     overlay_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_overlay_widget.cc").read_text(encoding="utf-8")
     assert 'scope == "about"' in overlay_src, "ZanOverlayWidget::ShowFromHost must preserve scope=about"
 
@@ -158,6 +167,26 @@ def main() -> None:
         )
         assert run_cpp(cpp_bin, bundle_ver="0.3.0", is_mac=False, status_obj=win_delta, staged=None)[:5] == (
             "up-to-date", "0.3.0", "", "", 0
+        )
+
+        # 1b. Windows PF64 machine install mode: staged Setup pending.json (method="installer") -> ready/full.
+        pf64_status = {
+            "state": "staged_app",
+            "currentVersion": "0.4.6",
+            "availableVersion": "0.4.7",
+            "layer": "full",
+            "downloadedBytes": 95_000_000,
+            "fullArchiveBytes": 95_000_000,
+        }
+        pf64_staged = {
+            "valid": True,
+            "version": "0.4.7",
+            "method": "installer",
+            "downloadedBytes": 95_000_000,
+            "fullArchiveBytes": 95_000_000,
+        }
+        assert run_cpp(cpp_bin, bundle_ver="0.4.6", is_mac=False, status_obj=pf64_status, staged=pf64_staged)[:5] == (
+            "ready", "0.4.6", "0.4.7", "full", 0
         )
         assert run_cpp(cpp_bin, bundle_ver="0.3.1", is_mac=False, status_obj=win_delta, staged=win_staged)[:5] == (
             "up-to-date", "0.3.1", "", "", 0

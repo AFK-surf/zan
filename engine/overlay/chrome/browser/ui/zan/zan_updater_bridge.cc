@@ -16,6 +16,8 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #if defined(_WIN32)
+#include <knownfolders.h>
+#include <shlobj.h>
 #include <windows.h>
 #else
 #include <cerrno>
@@ -40,6 +42,43 @@ bool IsMacPlatform() {
 #else
   return false;
 #endif
+}
+
+std::string ConfirmedWindowsMachineRoot() {
+#if defined(_WIN32)
+  PWSTR pf64 = nullptr;
+  if (FAILED(::SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, 0, nullptr,
+                                    &pf64)) ||
+      !pf64) {
+    return std::string();
+  }
+  const base::FilePath root = base::FilePath(pf64).AppendASCII("Zan");
+  ::CoTaskMemFree(pf64);
+  std::string marker;
+  if (!base::ReadFileToStringWithMaxSize(root.AppendASCII(".zan-installed"),
+                                         &marker, 4096)) {
+    return std::string();
+  }
+  if (marker.find("layout=machine-application-v1") == std::string::npos) {
+    return std::string();
+  }
+  return root.AsUTF8Unsafe();
+#else
+  return std::string();
+#endif
+}
+
+bool IsHexSHA256(std::string_view s) {
+  if (s.size() != 64) {
+    return false;
+  }
+  for (char c : s) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool IsCheckLockHeld(const base::FilePath& lock_path) {
@@ -130,8 +169,8 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
                                   const base::FilePath& exe_dir,
                                   bool updater_known_running) {
   UpdateStatusInfo info;
-  const ResolvedUpdaterPaths paths =
-      ResolveUpdaterPaths(exe_dir.AsUTF8Unsafe(), IsMacPlatform());
+  const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
+      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot());
 
   std::string bundle_version;
   const base::FilePath version_path =
@@ -163,6 +202,28 @@ UpdateStatusInfo ReadUpdateStatus(const base::FilePath& user_data_dir,
           !staged_path.empty() &&
           base::PathExists(base::FilePath::FromUTF8Unsafe(staged_path));
       staged.valid = !staged.version.empty() && staged_present;
+    }
+  } else if (paths.is_machine_install) {
+    if (auto pend = ReadJsonDictFile(updates_dir.AppendASCII("pending.json"))) {
+      staged.version = ReadStringField(*pend, "version");
+      staged.method = ReadStringField(*pend, "method");
+      staged.downloaded_bytes = ReadInt64Field(*pend, "downloadedBytes");
+      staged.full_archive_bytes = ReadInt64Field(*pend, "fullArchiveBytes");
+      const std::string staged_str = ReadStringField(*pend, "stagedPath");
+      const std::string env_str = ReadStringField(*pend, "envelopePath");
+      const std::string sha = ReadStringField(*pend, "installerSha256");
+      const base::FilePath staged_dir = updates_dir.AppendASCII("staged");
+      const base::FilePath staged_file =
+          base::FilePath::FromUTF8Unsafe(staged_str);
+      const base::FilePath env_file = base::FilePath::FromUTF8Unsafe(env_str);
+      const bool paths_ok = !staged_str.empty() && !env_str.empty() &&
+                            staged_dir.IsParent(staged_file) &&
+                            staged_dir.IsParent(env_file) &&
+                            base::PathExists(staged_file) &&
+                            base::PathExists(env_file);
+      staged.valid = !staged.version.empty() && staged.method == "installer" &&
+                     staged.downloaded_bytes > 0 && IsHexSHA256(sha) &&
+                     paths_ok;
     }
   } else if (!paths.install_root.empty()) {
     const base::FilePath install_root_path =
@@ -239,8 +300,8 @@ UpdateStatusInfo ReadInFlightUpdateStatusBlocking(
 UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
                                             const base::FilePath& exe_dir) {
   UpdateStatusInfo fallback = ReadUpdateStatusBlocking(user_data_dir, exe_dir);
-  const ResolvedUpdaterPaths paths =
-      ResolveUpdaterPaths(exe_dir.AsUTF8Unsafe(), IsMacPlatform());
+  const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
+      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot());
   const base::FilePath updater_path =
       base::FilePath::FromUTF8Unsafe(paths.updater_exe);
   if (paths.updater_exe.empty() || !base::PathExists(updater_path)) {
@@ -273,6 +334,9 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
   base::LaunchOptions opts;
 #if BUILDFLAG(IS_WIN)
   opts.start_hidden = true;
+  if (paths.is_machine_install && !paths.install_root.empty()) {
+    opts.current_directory = base::FilePath::FromUTF8Unsafe(paths.install_root);
+  }
 #endif
   base::Process proc = base::LaunchProcess(cmd, opts);
   if (!proc.IsValid()) {
@@ -307,8 +371,8 @@ UpdateStatusInfo RunCheckForUpdatesBlocking(const base::FilePath& user_data_dir,
 
 bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
                            const base::FilePath& exe_dir) {
-  const ResolvedUpdaterPaths paths =
-      ResolveUpdaterPaths(exe_dir.AsUTF8Unsafe(), IsMacPlatform());
+  const ResolvedUpdaterPaths paths = ResolveUpdaterPaths(
+      exe_dir.AsUTF8Unsafe(), IsMacPlatform(), ConfirmedWindowsMachineRoot());
   const base::FilePath updater_path =
       base::FilePath::FromUTF8Unsafe(paths.updater_exe);
   const base::FilePath target_path =
@@ -332,6 +396,11 @@ bool LaunchUpdaterRelaunch(const base::FilePath& user_data_dir,
   base::LaunchOptions opts;
 #if BUILDFLAG(IS_WIN)
   opts.start_hidden = true;
+  if (paths.is_machine_install && !paths.install_root.empty()) {
+    // Keep the low-privilege relaunch helper's CWD outside Application\ so it
+    // never holds a directory lock while elevated Setup renames Application\.
+    opts.current_directory = base::FilePath::FromUTF8Unsafe(paths.install_root);
+  }
 #endif
   base::Process proc = base::LaunchProcess(cmd, opts);
   if (!proc.IsValid()) {

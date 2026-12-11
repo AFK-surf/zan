@@ -107,6 +107,9 @@ inline std::string NormalizeUpdateLayer(std::string_view raw) {
   if (raw == "delta" || raw == "shell" || raw == "full") {
     return std::string(raw);
   }
+  if (raw == "installer") {
+    return "full";
+  }
   return std::string();
 }
 
@@ -362,10 +365,47 @@ struct ResolvedUpdaterPaths {
   std::string install_root;
   std::string version_file;
   std::string relaunch_target;
+  bool is_machine_install = false;
 };
 
-inline ResolvedUpdaterPaths ResolveUpdaterPaths(std::string_view exe_dir_raw,
-                                                bool is_macos) {
+inline bool EqualsIgnoreAsciiCase(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    char ca = a[i];
+    char cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+    if (ca != cb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool WinPathsEqual(std::string_view a_raw, std::string_view b_raw) {
+  const std::string_view a = TrimTrailingSeparators(a_raw);
+  const std::string_view b = TrimTrailingSeparators(b_raw);
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    char ca = (a[i] == '/') ? '\\' : a[i];
+    char cb = (b[i] == '/') ? '\\' : b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+    if (ca != cb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline ResolvedUpdaterPaths ResolveUpdaterPaths(
+    std::string_view exe_dir_raw,
+    bool is_macos,
+    std::string_view confirmed_machine_root_raw = "") {
   ResolvedUpdaterPaths out;
   const std::string_view exe_dir = TrimTrailingSeparators(exe_dir_raw);
   if (exe_dir.empty()) {
@@ -391,7 +431,14 @@ inline ResolvedUpdaterPaths ResolveUpdaterPaths(std::string_view exe_dir_raw,
   out.version_file = JoinPath(exe_dir, "zan-version.json", sep);
   const std::string_view base = PathBasename(exe_dir);
   const std::string_view parent = PathParent(exe_dir);
-  if (base.starts_with("app-") && !parent.empty()) {
+  if (!confirmed_machine_root_raw.empty() &&
+      EqualsIgnoreAsciiCase(base, "Application") && !parent.empty() &&
+      WinPathsEqual(parent, confirmed_machine_root_raw)) {
+    out.is_machine_install = true;
+    out.install_root = std::string(parent);
+    out.updater_exe = JoinPath(parent, "zan-updater.exe", sep);
+    out.relaunch_target = JoinPath(parent, "ZanLauncher.exe", sep);
+  } else if (base.starts_with("app-") && !parent.empty()) {
     out.install_root = std::string(parent);
     out.relaunch_target = JoinPath(parent, "ZanLauncher.exe", sep);
   } else {
