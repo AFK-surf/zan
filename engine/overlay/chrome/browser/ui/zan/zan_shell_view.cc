@@ -52,6 +52,15 @@
 
 namespace zan {
 
+bool IsHostShowingMember(BrowserWindowInterface* host) {
+  if (!IsShellEnabled()) {
+    return false;
+  }
+  const auto* group =
+      ZanWindowGroupManager::GetInstance()->GetGroupForHost(host);
+  return group && group->active_member();
+}
+
 ZanShellView::ZanShellView(
     BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller,

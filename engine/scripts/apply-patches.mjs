@@ -1842,7 +1842,7 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTER
   return out;
 });
 
-patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V7", (src) => {
+patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_HOST_TOOLBAR_OWNERSHIP", (src) => {
   let out = src;
   out = replaceOnce(out, "bool BrowserView::ShouldDrawTabStrip() const {",
       `bool zan::CanFloatSidebarInFullscreen(BrowserWindowInterface* browser) {
@@ -1893,22 +1893,6 @@ bool BrowserView::ShouldDrawTabStrip() const {`,
         '#include "chrome/browser/ui/zan/zan_hooks.h"',
         '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
         "browser_view:include_zan_switches"
-      );
-    }
-
-    if (out.includes("if (zan::IsTopToolbarHiddenForBrowser(browser_)) {")) {
-      out = replaceOnce(
-        out,
-        "if (zan::IsTopToolbarHiddenForBrowser(browser_)) {",
-        "if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {",
-        "browser_view:upgrade_toolbar_visible"
-      );
-    } else if (!out.includes("ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)")) {
-      out = replaceOnce(
-        out,
-        "bool BrowserView::IsToolbarVisible() const {",
-        "bool BrowserView::IsToolbarVisible() const {\n  if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {\n    return false;\n  }",
-        "browser_view:is_toolbar_visible"
       );
     }
 
@@ -1976,6 +1960,19 @@ bool BrowserView::ShouldDrawTabStrip() const {`,
       "browser_view:pre_handle_cmdk"
     );
   }
+
+  const toolbarStart = "bool BrowserView::IsToolbarVisible() const {";
+  const oldToolbarGuards = [
+    "if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {",
+    "if (zan::IsTopToolbarHiddenForBrowser(browser_)) {",
+  ];
+  const oldGuard = oldToolbarGuards.find((guard) => out.includes(toolbarStart + "\n  " + guard));
+  out = replaceOnce(
+    out,
+    oldGuard ? toolbarStart + "\n  " + oldGuard + "\n    return false;\n  }" : toolbarStart,
+    "bool BrowserView::IsToolbarVisible() const {\n  // ZAN_HOST_TOOLBAR_OWNERSHIP\n  if (zan::IsHostShowingMember(browser_) ||\n      (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_))) {\n    return false;\n  }",
+    "browser_view:is_toolbar_visible"
+  );
 
   // ZAN_WAVE9_MEMBER_LAYOUT_V4: Route D member browsers have no OS caption
   // buttons (macOS traffic lights / Windows caption controls), so clear frame
