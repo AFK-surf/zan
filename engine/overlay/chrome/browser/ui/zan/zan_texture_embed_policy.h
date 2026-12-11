@@ -85,20 +85,71 @@ bool HandleTextureFrameReady(TextureSlotCache<SharedImageHandle>& cache,
   return true;
 }
 
-// Handles Viz release_cb for PR-a: a lost resource (`is_lost == true`) must
-// only be destroyed — never returned as writable and never reused.
-template <typename SharedImageHandle, typename ReleaseOps>
-void HandleTextureResourceReleased(TextureSlotCache<SharedImageHandle>& cache,
+// Move-only RAII lease for one in-flight DXGI shared-texture frame.
+// Non-copyable, move-constructible only, and intentionally exposes NO early
+// `release()` / `reset()` method: the Invar slot is returned and the
+// SharedImage handle drops strictly in `~SlotLease()`.
+template <typename SharedImageHandle, typename ReleaseFn>
+class SlotLease {
+ public:
+  SlotLease(SharedImageHandle si, TextureFrameQuad quad, ReleaseFn release_fn)
+      : si_(std::move(si)),
+        quad_(quad),
+        release_fn_(std::move(release_fn)),
+        armed_(true) {}
+  SlotLease(const SlotLease&) = delete;
+  SlotLease& operator=(const SlotLease&) = delete;
+  SlotLease& operator=(SlotLease&&) = delete;
+  SlotLease(SlotLease&& other) noexcept
+      : si_(std::move(other.si_)),
+        quad_(other.quad_),
+        release_fn_(std::move(other.release_fn_)),
+        armed_(other.armed_) {
+    other.armed_ = false;
+  }
+  ~SlotLease() {
+    if (armed_) {
+      armed_ = false;
+      release_fn_(quad_);
+    }
+  }
+
+  const TextureFrameQuad& quad() const { return quad_; }
+
+ private:
+  SharedImageHandle si_;
+  TextureFrameQuad quad_;
+  ReleaseFn release_fn_;
+  bool armed_ = false;
+};
+
+// Handles Viz release_cb for PR-b:
+// - `is_lost == true`: retire probe (if alive), never return writable slot,
+//   destroy `si` at scope exit; does not touch other frames' in-flight leases.
+// - `cache && cache->retired`: already retired, never return writable slot.
+// - Otherwise constructs a move-only `SlotLease`: moves it into
+//   `SignalSyncToken` when `has_sync_token && CanSignalSyncToken()`, or lets
+//   `~SlotLease()` return the slot synchronously on scope exit.
+template <typename SharedImageHandle, typename ReleaseFn, typename DeferOps>
+void CompleteOrDeferTextureRelease(TextureSlotCache<SharedImageHandle>* cache,
+                                   SharedImageHandle si,
                                    const TextureFrameQuad& q,
-                                   bool is_lost, ReleaseOps& ops) {
+                                   bool has_sync_token, bool is_lost,
+                                   ReleaseFn release_fn, DeferOps& ops) {
   if (is_lost) {
-    const bool first_retire = !cache.retired;
-    cache.Retire();
-    if (first_retire) ops.OnRetiredAfterLost();
+    if (cache) {
+      const bool first_retire = !cache->retired;
+      cache->Retire();
+      if (first_retire) ops.OnRetiredAfterLost();
+    }
     return;
   }
-  if (cache.retired) return;
-  ops.ReleaseInvarSlot(q);
+  if (cache && cache->retired) return;
+  SlotLease<SharedImageHandle, ReleaseFn> lease(std::move(si), q,
+                                                std::move(release_fn));
+  if (has_sync_token && ops.CanSignalSyncToken()) {
+    ops.SignalSyncToken(std::move(lease));
+  }
 }
 
 }  // namespace zan
