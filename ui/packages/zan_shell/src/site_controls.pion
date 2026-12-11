@@ -1,0 +1,338 @@
+import "headless"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// Zen's `#zen-unified-site-data-panel`, its CSS pixels as points: a 220pt panel, a 10/9/8 header of four 32pt
+/// tiles 8pt apart, 9/9/9/8 sections under a 13pt 500 title, extension tiles in the header's columns (Zen's 44x32,
+/// 6pt corner, 6% of the ink), a 34pt round mark beside a 12pt and a 10pt line, and an 8pt foot over a hairline.
+let site_panel_w : Double = 220.0
+let site_tile_h : Double = 32.0
+let site_tile_r : Double = 6.0
+// Zen's panel corner: nothing in the panel stands nearer its edge than this, so no tile sits inside its arc.
+let site_panel_r : Double = 8.0
+let site_gap : Double = 8.0
+let site_pad : Double = 9.0
+let site_columns : Int = 4
+let site_title_h : Double = 19.0
+
+fn site_panel_width(root : view::View) -> Double {
+  let avail = root.window_w() - 16.0
+  if avail > 0.0 && avail < site_panel_w { avail } else { site_panel_w }
+}
+
+fn site_tile_ground(dark : Bool, hover : Double) -> Int64 {
+  lg::over(shell_ui::shell_wash(dark), lg::alpha(shell_ui::shell_wash_hover(dark), hover))
+}
+
+fn site_controls_toggle(store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], button : view::View, keys : Bool) -> Unit {
+  opener.v = Some((button.id(), keys))
+  let next = !store.extensions_menu_open.untracked()
+  if next {
+    store.archive_drawer_open.set(false)
+    zan_close_inline_creators(store)
+    store.close_context_menu()
+  }
+  store.extensions_menu_open.set(next)
+}
+
+/// Site Controls in the top row, where the address (and its own button) lives in the native toolbar.
+fn site_controls_toolbar_trigger(wrap : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
+  shell_ui::shell_menu_button(
+    wrap,
+    fn() { "Site Controls" },
+    fn(button, keys) -> Unit { site_controls_toggle(store, opener, button, keys) },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let open = fn() { store.extensions_menu_open.get() }
+      let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let act_t = shell_ui::shell_fade(b, open)
+      let _ = b.width(32.0).height(40.0).rigid().center()
+      let _ = b.box(fn(face : view::View) -> Unit {
+        let _ = face.width(28.0).height(28.0).radius(6.0).points(false).center()
+        .ground(fn() { shell_ui::shell_state_wash(dark_by(), hover_t(), act_t()) })
+        shell_ui::shell_press(face, fn() { btn.pressed() })
+        shell_ui::shell_focus_ring(face, fn() { btn.focus_shown() }, 6.0, dark_by=dark_by)
+        let _ = shell_ui::shell_icon(face, shell_ui::ICON_DRAWER, size=16.0, color_by=fn() {
+          let d = dark_by()
+          shell_ui::shell_mix(shell_ui::shell_frame_ink_secondary(d), lg::surface_for(d).ink, act_t())
+        })
+      })
+    },
+  )
+}
+
+fn site_action_tile(
+  row : view::View,
+  label : () -> String,
+  icon : () -> String,
+  run : () -> Unit,
+  dark_by~ : () -> Bool,
+  lit~ : () -> Bool = fn() { false },
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  let _ = headless::button(row, label, fn(_) { run() }, fn(b : view::View, btn : headless::Button) -> Unit {
+    let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+    let _ = b.grow(1.0).basis(0.0).min_width(0.0).height(site_tile_h).radius(site_tile_r).center()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+    let _ = b.box(fn(inner : view::View) -> Unit {
+      let _ = inner.points(false).center()
+      shell_ui::shell_press(inner, fn() { btn.pressed() && !btn.disabled() })
+      let _ = shell_ui::shell_icon_by(inner, icon, size=18.0, color_by=fn() {
+        let d = dark_by()
+        if btn.disabled() { lg::alpha(shell_ui::shell_frame_ink_tertiary(d), 0.55) }
+        else if lit() { shell_ui::shell_accent_text_for(d) }
+        else { shell_ui::shell_frame_ink_secondary(d) }
+      })
+    })
+  }, disabled=disabled)
+}
+
+fn site_extension_tile(slot : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, width : () -> Double, dark_by~ : () -> Bool) -> Unit {
+  let _ = slot.rigid()
+  let button = headless::button(
+    slot,
+    fn() { ext_by().name },
+    fn(v : view::View) -> Unit {
+      let e = signals::untracked(ext_by)
+      if !e.enabled { return }
+      let (x, y, w, h) = v.rect()
+      store.extensions_menu_open.set(false)
+      (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, x.to_int(), y.to_int(), w.to_int(), h.to_int()))
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let hover_t = shell_ui::shell_fade(b, fn() { !btn.disabled() && (btn.hovered() || btn.pressed()) })
+      let _ = b.width(fn() { Some(width()) }).height(site_tile_h).radius(site_tile_r).rigid().center()
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+      .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+      let _ = b.box(fn(inner : view::View) -> Unit {
+        let _ = inner.points(false).center()
+        shell_ui::shell_press(inner, fn() { btn.pressed() && !btn.disabled() })
+        zan_extension_mark(inner, store, ext_by, dark_by=dark_by)
+      })
+      b.show(fn() { ext_by().pinned }, at_once=true, fn(mark : view::View) -> Unit {
+        let _ = mark.over(true, edges=(None, Some(3.0), Some(3.0), None)).points(false)
+        let _ = shell_ui::shell_icon(mark, shell_ui::ICON_PIN, size=9.0, color_by=fn() { zan_extension_active_icon_color(dark_by=dark_by) })
+      })
+    },
+    disabled=fn() { !ext_by().enabled },
+  )
+  zan_extension_pin_menu(button, store, ext_by)
+}
+
+/// Every installed extension and the way to more of them, four to a row as the header's tiles; a long list scrolls
+/// by whole rows inside the panel.
+fn site_extension_grid(section : view::View, root : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+  let step = site_tile_h + site_gap
+  let rows = fn() -> Int { (store.extensions.get().length() + site_columns) / site_columns }
+  let cell_w = fn() -> Double {
+    (site_panel_width(root) - site_pad * 2.0 - site_gap * (site_columns - 1).to_double()) / site_columns.to_double()
+  }
+  let _ = section.box(fn(grid : view::View) -> Unit {
+    let seen = fn() -> Int {
+      let fit = ((root.window_h() - store.top_inset.get().to_double() - 340.0) / step).to_int()
+      rows().min(fit.min(3).max(1))
+    }
+    // (2pt of the section's own room above and below the rows: a lone row keeps 36pt to be pressed in)
+    let _ = grid.height(fn() { Some(seen().to_double() * step - site_gap + 4.0) }).padding((0.0, 2.0, 0.0, 2.0)).rigid().clips(true)
+    let _ = grid.scrolls_window(view::Scroll::new(), fn() {
+      let indices : Array[Int] = []
+      for i in 0..<rows() { indices.push(i) }
+      indices
+    }, fn(line, index) {
+      let _ = line.row(true).height(site_tile_h).gap(site_gap).rigid()
+      line.each(fn() {
+        let items = store.extensions.get()
+        let batch : Array[ExtensionItem] = []
+        let start = index * site_columns
+        for i in start..<(start + site_columns).min(items.length()) { batch.push(items[i]) }
+        batch
+      }, fn(ext) { ext.id }, fn(slot, ext) {
+        site_extension_tile(slot, store, fn() { ext.get() }, cell_w, dark_by=dark_by)
+      }, at_once=true)
+      line.show(fn() { index == rows() - 1 }, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = slot.width(fn() { Some(cell_w()) }).rigid()
+        site_action_tile(slot, fn() { "Manage Extensions" }, fn() { shell_ui::ICON_PLUS }, fn() {
+          store.extensions_menu_open.set(false)
+          (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
+        }, dark_by=dark_by)
+      })
+    }, est=site_tile_h, gap=site_gap, slop=ui::touch_slop(), at_once=true)
+  })
+}
+
+fn site_section_title(section : view::View, text : String, dark_by~ : () -> Bool) -> Unit {
+  let _ = section.box(fn(title : view::View) -> Unit {
+    let _ = title.row(true).height(site_title_h).rigid().lines_up(Some(view::Along::Middle))
+    let _ = <ui::Text in={title} text={text} size={13.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} />
+  })
+}
+
+/// What the foot says of the page: Chromium's verdict on a web page, `Internal` only for the browser's own pages,
+/// and no verdict where Chromium gives none (a page on localhost, a file).
+fn site_security_words(url : String, level : String) -> String {
+  match classify_active_security(url, level, false) {
+    shell_ui::OmniboxSecurity::SecureHttps => "Secure"
+    shell_ui::OmniboxSecurity::InsecureHttp => "Not Secure"
+    _ => if url == "" || url.starts_with("chrome:") || url.starts_with("chrome-") || url.starts_with("about:") || url.starts_with("zan:") || url.starts_with("devtools:") { "Internal" } else { "Site Info" }
+  }
+}
+
+/// The panel's content, apart from where it hangs: `close` puts the panel away.
+fn build_site_controls_card(card : view::View, root : view::View, store : SidebarStore, close : () -> Unit, dark_by~ : () -> Bool) -> Unit {
+  let url = fn() -> String { store.active_url.get() }
+  let open_url = fn(target : String) -> Unit {
+    close()
+    (store.invoke)("createTab", json_obj_str("url", target))
+  }
+  let run = fn(command : String) -> () -> Unit {
+    fn() {
+      close()
+      (store.invoke)("executeCommand", json_obj_str("command", command))
+    }
+  }
+  let has_page = fn() -> Bool {
+    let u = url()
+    u != "" && u != "chrome://newtab/" && u != "about:blank"
+  }
+  let is_fav = fn() -> Bool { zan_active_favorite_id(store) != "" }
+
+  let _ = card.box(fn(head : view::View) -> Unit {
+    let _ = head.row(true).gap(site_gap).padding((site_pad, 10.0, site_pad, 8.0)).rigid()
+    site_action_tile(head, fn() { if is_fav() { "Remove Favorite" } else { "Add Favorite" } },
+      fn() { if is_fav() { shell_ui::ICON_STAR_FILLED } else { shell_ui::ICON_STAR } },
+      fn() {
+        let fid = signals::untracked(fn() { zan_active_favorite_id(store) })
+        if fid != "" { (store.invoke)("removeFavorite", json_obj_str("id", fid)) } else { (store.invoke)("addFavorite", "{}") }
+      }, dark_by=dark_by, lit=is_fav, disabled=fn() { !has_page() })
+    site_action_tile(head, fn() { "Copy URL" }, fn() { shell_ui::ICON_LINK }, fn() {
+      close()
+      (store.invoke)("copyCurrentUrl", "{}")
+    }, dark_by=dark_by, disabled=fn() { !sidebar_url_is_copyable(url()) })
+    site_action_tile(head, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), dark_by=dark_by)
+    site_action_tile(head, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"), dark_by=dark_by)
+  })
+
+  let _ = card.box(fn(section : view::View) -> Unit {
+    let _ = section.padding((site_pad, site_pad, site_pad, 6.0)).gap(8.0).rigid()
+    site_section_title(section, "Extensions", dark_by=dark_by)
+    site_extension_grid(section, root, store, dark_by=dark_by)
+  })
+
+  let _ = card.box(fn(section : view::View) -> Unit {
+    let _ = section.padding((site_pad, site_pad, site_pad, 12.0)).gap(6.0).rigid()
+    site_section_title(section, "Settings", dark_by=dark_by)
+    let _ = headless::button(section, fn() { "Site Settings" }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
+      let lit_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let _ = b.row(true).gap(site_gap).height(34.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
+      .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+      let _ = b.box(fn(mark : view::View) -> Unit {
+        let _ = mark.width(34.0).height(34.0).rigid().center().points(false)
+        let _ = mark.box(fn(disc : view::View) -> Unit {
+          let _ = disc.width(32.0).height(32.0).radius(16.0).center().ground(fn() {
+            let d = dark_by()
+            lg::alpha(lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d), 0.88 + 0.12 * lit_t())
+          })
+          shell_ui::shell_press(disc, fn() { btn.pressed() })
+          let _ = shell_ui::shell_icon(disc, shell_ui::ICON_DRAWER, size=16.0, color_by=fn() { 0xFFFFFFFFL })
+        })
+      })
+      let _ = b.box(fn(words : view::View) -> Unit {
+        let _ = words.grow(1.0).basis(0.0).min_width(0.0).gap(1.0).points(false)
+        let _ = <ui::Text in={words} text="Site Settings" size={12.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} />.allow_ellipsis(true)
+        let _ = <ui::Text in={words} size={10.0} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} text_by=>{
+          match zan_site_of(url()) {
+            Some((_, host, port)) => if port == "" { host } else { host + ":" + port }
+            None => "All sites"
+          }
+        } />.allow_ellipsis(true)
+      })
+    })
+  })
+
+  let _ = card.box(fn(foot : view::View) -> Unit {
+    let _ = foot.margin((8.0, 2.0, 8.0, 8.0)).gap(8.0).rigid()
+    let _ = foot.box(fn(line : view::View) -> Unit {
+      let _ = line.height(1.0).rigid().ground(fn() { shell_ui::shell_wash_hover(dark_by()) })
+    })
+    let _ = foot.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(true).rigid().lines_up(Some(view::Along::Middle))
+      let state = fn() -> String { site_security_words(url(), store.active_security_level.get()) }
+      let _ = headless::button(bar, fn() { let words = state(); if words == "Site Info" { "Site Information" } else { "Site Information: " + words } }, fn(_) { open_url(zan_site_settings_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.row(true).height(30.0).padding((8.0, 0.0, 10.0, 0.0)).gap(6.0).radius(site_tile_r).rigid().lines_up(Some(view::Along::Middle))
+        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+        .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+        let _ = shell_ui::shell_icon_by(b, fn() {
+          let words = state()
+          if words == "Secure" { shell_ui::ICON_LOCK } else if words == "Not Secure" { shell_ui::ICON_SHIELD } else if words == "Internal" { shell_ui::ICON_GLOBE } else { shell_ui::ICON_INFO }
+        }, size=14.0, color_by=fn() {
+          let d = dark_by()
+          if state() == "Not Secure" { lg::surface_for(d).warning } else { shell_ui::shell_frame_ink(d) }
+        })
+        let _ = <ui::Text in={b} size={13.0} weight={500} color_by=>{shell_ui::shell_frame_ink(dark_by())} text_by=>{state()} />
+      })
+      let _ = bar.box(fn(space : view::View) -> Unit { let _ = space.grow(1.0).basis(0.0).min_width(0.0) })
+      let _ = headless::button(bar, fn() { "Site Data and Permissions" }, fn(_) { open_url(zan_site_data_url(signals::untracked(url))) }, fn(b : view::View, btn : headless::Button) -> Unit {
+        let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        let _ = b.width(30.0).height(30.0).radius(site_tile_r).rigid().center()
+        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+        .ground(fn() { site_tile_ground(dark_by(), hover_t()) })
+        let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=16.0, color_by=fn() { shell_ui::shell_frame_ink(dark_by()) })
+      })
+    })
+  })
+}
+
+/// The panel hung under the button that opened it, inside the sidebar's own window: it never takes part in the
+/// sidebar's layout, and its content (`build_site_controls_card`) knows nothing of where it hangs.
+fn build_site_controls_panel(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
+  let close = fn() -> Unit { store.extensions_menu_open.set(false) }
+  root.show(fn() { store.extensions_menu_open.get() }, fn(layer) {
+    let (id, keys) = match opener.v { Some(pair) => pair; None => return }
+    let reveal = shell_ui::shell_popover_reveal(layer, true)
+    let _ = layer.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).stacked(52)
+    .presses(fn() { store.extensions_menu_open.get() })
+    let _ = layer.box(fn(outside) {
+      let _ = outside.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .ground(0x00000001L).says(Some(view::said(.Button, label="Dismiss Site Controls")))
+      .on_press(close)
+    })
+    let _ = layer.box(fn(card) {
+      let _ = card.beside(id, side=.Bottom, along=.End, offset=4.0, padding=8.0)
+      .width(fn() { Some(site_panel_width(root)) })
+      .radius(site_panel_r).rigid()
+      .says(Some(view::said(.Dialog, label="Site Controls"))).on_press(fn() { () })
+      .ground(fn() { sidebar_menu_ground_for(dark_by()) })
+      .edge(fn() { (0.5, if dark_by() { 0xFFFFFF26L } else { 0x00000024L }) })
+      .shadow(fn() { (2.8, 1.0, if dark_by() { 0x00000066L } else { 0x00000026L }) })
+      .shadow_outside(true)
+      reveal.grows_only(card, ox=1.0, oy=0.0)
+      build_site_controls_card(card, root, store, close, dark_by=dark_by)
+      let first = fn() -> Bool {
+        if card.tree.first_focusable_in(card.id()) is Some(fid) && card.tree.view_of(fid) is Some(button) {
+          return button.ask_focus(visible=true)
+        }
+        false
+      }
+      let _ = card.on_focused_key(fn(k) {
+        card.focused() && k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_tab) && first()
+      })
+      let entered = ui::ref_new(false)
+      card.focusable(true, keys=0).tab_stop(fn() { card.focused() }) |> ignore
+      card.reacts(fn() { (card.focus_within(), root.focus_within()) }, fn(state) {
+        if state.0 { entered.v = true }
+        else if !entered.v {
+          if keys { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+        } else if state.1 { close() }
+        // (a pointer press on a tile leaves the keys nowhere: they stay with the open panel)
+        else if store.extensions_menu_open.untracked() { card.ask_focus(visible=false) |> ignore }
+      }, at_start=true)
+      card.reacts(fn() { ui::this_window_focused() && ui::app_focused() }, fn(active) {
+        if !active { close() }
+      }, at_start=false)
+    })
+  }, leave=100.0, at_once=true)
+}

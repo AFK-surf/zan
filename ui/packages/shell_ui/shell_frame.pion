@@ -57,11 +57,13 @@ pub struct ShellHostHooks {
   pub bottom_dock : Option[(view::View) -> Unit]
   pub sidebar_filter_slot : Option[(view::View) -> Unit]
   pub sidebar_folder_create_slot : Option[(view::View) -> Unit]
-  pub address_trailing_slot : Option[(view::View, () -> Bool) -> Unit]
   ///| Non-pressable state marks inside the Address Bar's own press box, after the host text (e.g. a page zoom
   ///| that is not 100%): they show a state without taking any of the field's width away from its target.
   pub address_inline_slot : Option[(view::View) -> Unit]
-  pub on_site_info : Option[() -> Unit]
+  ///| The address field's last action, on every page: it opens the host's site controls from the button given it
+  ///| (`true` when the keys asked), and stays lit and in the field while `site_info_open` holds.
+  pub on_site_info : Option[(view::View, Bool) -> Unit]
+  pub site_info_open : Option[() -> Bool]
   ///| Copy URL in the sidebar's address field (shown while the sidebar is hovered, on a page with an address).
   pub on_copy_url : Option[() -> Unit]
   pub on_nav_history : Option[(Int, Double) -> Unit]
@@ -115,9 +117,9 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     bottom_dock: None,
     sidebar_filter_slot: None,
     sidebar_folder_create_slot: None,
-    address_trailing_slot: None,
     address_inline_slot: None,
     on_site_info: None,
+    site_info_open: None,
     on_copy_url: None,
     on_nav_history: None,
     on_tab_context: None,
@@ -1943,17 +1945,20 @@ fn sidebar_plain_row(
 ///| The address field on the frame (Zen's sidebar `#urlbar`): a 36pt borderless field with 14pt corners on the frame's
 ///| element wash (deeper while hovered), the site's icon and its bare host (13.75pt 500, faded out at its end).
 ///| Pressing it opens the command palette. While `revealed` holds (Zen's implicit hover: the pointer anywhere over the
-///| sidebar) the page's actions fade in at its end over 150ms: the host's (Zan's Essentials star), Copy URL and Site
-///| Settings, these two only for a page that has an address; they are mounted only then, never left clear and pressable.
+///| sidebar, or the keys in the field) the page's two actions fade in at its end over 150ms: Copy URL for a page that
+///| has an address, and Site Controls; they are mounted only then, never left clear and pressable.
 fn build_address_capsule(
   parent : view::View,
   model : ShellModel,
   emit : (ShellIntent) -> Unit,
   hooks : Option[ShellHostHooks],
-  trailing : (view::View) -> Unit,
   revealed~ : () -> Bool = fn() { true },
 ) -> Unit {
   let _ = parent.box(fn(cap : view::View) -> Unit {
+    let controls_open = match hooks {
+      Some(h) => match h.site_info_open { Some(f) => f; None => fn() { false } }
+      None => fn() { false }
+    }
     let hover_t = shell_fade_asym(cap, fn() { cap.pointed() || cap.pointed_in() })
     let _ = cap
     .fill()
@@ -2058,18 +2063,13 @@ fn build_address_capsule(
         }
       },
     )
-    cap.show(revealed, fn(acts : view::View) -> Unit {
+    cap.show(fn() { revealed() || controls_open() || cap.focus_within() }, fn(acts : view::View) -> Unit {
       let fade_in = motion::NodeWay::new(0.0)
       shell_go(fade_in, acts, 1.0, 150.0)
       let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid().alpha(view::Live::By(fn() { fade_in.shown(acts) }))
       match hooks {
         Some(h) => {
-          let is_ready = fn() { fade_in.shown(acts) >= 0.5 }
-          let ready_fn = Some(is_ready)
-          match h.address_trailing_slot {
-            Some(cb) => cb(acts, is_ready)
-            None => ()
-          }
+          let ready_fn = Some(fn() { fade_in.shown(acts) >= 0.5 })
           acts.show(
             fn() { shell_url_copyable(model.active_url()) },
             at_once=true,
@@ -2079,27 +2079,34 @@ fn build_address_capsule(
                 Some(cb) => capsule_icon_btn(page, model, "Copy Current URL", ICON_LINK, cb, ready=ready_fn)
                 None => ()
               }
-              page.show(
-                fn() {
-                  let u = model.active_url()
-                  u.starts_with("http://") || u.starts_with("https://")
-                },
-                at_once=true,
-                fn(si : view::View) -> Unit {
-                  let _ = si.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid()
-                  match h.on_site_info {
-                    Some(cb) => capsule_icon_btn(si, model, "Site Settings", ICON_DRAWER, cb, ready=ready_fn)
-                    None => ()
-                  }
-                },
-              )
             },
           )
+          match h.on_site_info {
+            Some(open) => {
+              let _ = acts.box(fn(si : view::View) -> Unit {
+                let _ = si.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid()
+                let slot : signals::Ref[Option[view::View]] = ui::ref_new(None)
+                let button = shell_capsule_btn(si, fn() { model.dark() }, fn() { "Site Controls" }, fn() {
+                  match slot.v { Some(b) => open(b, false); None => () }
+                }, active=controls_open, ready=ready_fn, fn(face : view::View, act_t : () -> Double) -> Unit {
+                  let _ = shell_icon(face, ICON_DRAWER, size=IC_MD, color_by=fn() {
+                    shell_mix(shell_frame_ink_secondary(model.dark()), lg::surface_for(model.dark()).ink, act_t())
+                  })
+                })
+                slot.v = Some(button)
+                button.focusable(true, keys=0).on_focused_key(fn(k) {
+                  if k.mods != 0 || (k.code != ui::key_enter && k.code != ui::key_space) { return false }
+                  open(button, true)
+                  true
+                }) |> ignore
+              })
+            }
+            None => ()
+          }
         }
         None => ()
       }
     })
-    trailing(cap)
   })
 }
 
@@ -2168,6 +2175,8 @@ pub fn shell_capsule_btn(
         .points(view::Live::Is(false))
         .center()
         .ground(view::Live::By(fn() { shell_state_wash(dark(), hover_t(), act_t()) }))
+        // (Zen's open page action: a hairline round the lit face)
+        .edge(view::Live::By(fn() { (1.0, lg::alpha(shell_frame_ink(dark()), 0.16 * act_t())) }))
         shell_focus_ring(face, fn() { btn.focus_shown() }, SHELL_ROW_R)
         // Scale the unrounded icon wrapper so `face` stays on the theme ladder (r=12) across every press frame.
         let _ = face.box(fn(inner : view::View) -> Unit {
@@ -3468,8 +3477,6 @@ pub fn build_embedded_sidebar(
   top_leading_reserved~ : Option[() -> Double] = None,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
-  address_trailing~ : (view::View) -> Unit = fn(_) { () },
-  below_address~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let tabs_scroll = view::Scroll::new()
@@ -3631,9 +3638,8 @@ pub fn build_embedded_sidebar(
         address=Some(fn(p : view::View) -> Unit {
           p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
             let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H))).margin(view::Live::Is((SP_0, SP_0, SP_0, 1.0)))
-            build_address_capsule(row, model, emit, hooks, address_trailing, revealed=fn() { sb_hovered.get() })
+            build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() })
           })
-          match below_address { Some(build) => build(p); None => () }
         }),
       )
     })

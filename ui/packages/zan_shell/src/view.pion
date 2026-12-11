@@ -1591,18 +1591,77 @@ fn zan_foot_btn(
   )
 }
 
-/// Chromium's Site Settings page for the site of `url` (`chrome://settings/content/siteDetails?site=<origin>`).
-fn zan_site_settings_url(url : String) -> String {
-  if !url.starts_with("http://") && !url.starts_with("https://") { return "chrome://settings/content" }
-  let mut colon = -1; let mut end = url.length(); let mut slashes = 0; let mut i = 0
+/// The site of an http(s) `url` as (scheme, host, port): the host in lower case without the userinfo a page's
+/// visible URL may carry (an IPv6 literal keeps its brackets), the port "" when the URL has none or the scheme's own.
+fn zan_site_of(url : String) -> Option[(String, String, String)] {
+  let scheme = if url.starts_with("https://") { "https" } else if url.starts_with("http://") { "http" } else { return None }
+  let start = scheme.length() + 3
+  let mut end = url.length()
+  let mut from = start
+  let mut i = start
   while i < url.length() {
     let c = url.code_unit_at(i).to_int()
-    if c == 0x3A && colon < 0 { colon = i }
-    if c == 0x2F { slashes += 1; if slashes == 3 { end = i; break } } else if slashes >= 2 && (c == 0x3F || c == 0x23) { end = i; break }
+    if c == 0x2F || c == 0x3F || c == 0x23 || c == 0x5C { end = i; break }
+    if c == 0x40 { from = i + 1 }
     i += 1
   }
-  if colon < 0 || colon + 3 >= end { return "chrome://settings/content" }
-  "chrome://settings/content/siteDetails?site=" + url.slice(0, colon) + "%3A%2F%2F" + url.slice(colon + 3, end)
+  let mut host_end = end
+  let mut j = end - 1
+  while j >= from {
+    let c = url.code_unit_at(j).to_int()
+    if c == 0x5D { break }
+    if c == 0x3A { host_end = j; break }
+    if c < 0x30 || c > 0x39 { break }
+    j -= 1
+  }
+  if host_end <= from { return None }
+  let lower = "abcdefghijklmnopqrstuvwxyz"
+  let host = StringBuilder()
+  for k in from..<host_end {
+    let c = url.code_unit_at(k).to_int()
+    host.write_string(if c >= 0x41 && c <= 0x5A { lower.slice(c - 0x41, c - 0x40) } else { url.slice(k, k + 1) })
+  }
+  let port = if host_end < end { url.slice(host_end + 1, end) } else { "" }
+  Some((scheme, host.to_string(), if port == (if scheme == "https" { "443" } else { "80" }) { "" } else { port }))
+}
+
+/// `s` as one query value: everything but unreserved characters as its UTF-8 bytes in `%XX`.
+fn zan_query_value(s : String) -> String {
+  let hex = "0123456789ABCDEF"
+  let out = StringBuilder()
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i).to_int()
+    let n = if c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length() { 2 } else { 1 }
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D || c == 0x2E || c == 0x5F || c == 0x7E {
+      out.write_string(s.slice(i, i + 1))
+    } else {
+      let bytes = s.slice(i, i + n).to_bytes()
+      for k in 0..<bytes.length() {
+        let b = bytes[k].to_int()
+        out.write_string("%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1))
+      }
+    }
+    i += n
+  }
+  out.to_string()
+}
+
+/// Chromium's Site Settings page for the site of `url` (`chrome://settings/content/siteDetails?site=<origin>`).
+fn zan_site_settings_url(url : String) -> String {
+  match zan_site_of(url) {
+    Some((scheme, host, port)) =>
+      "chrome://settings/content/siteDetails?site=" + zan_query_value(scheme + "://" + host + (if port == "" { "" } else { ":" + port }))
+    None => "chrome://settings/content"
+  }
+}
+
+/// Chromium's stored data and permissions for the site of `url` (its All Sites page, searched for the host name).
+fn zan_site_data_url(url : String) -> String {
+  match zan_site_of(url) {
+    Some((_, host, _)) => "chrome://settings/content/all?searchSubpage=" + zan_query_value(host)
+    None => "chrome://settings/content/all"
+  }
 }
 
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
@@ -1641,66 +1700,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     },
     at_start=true,
   )
+  let controls_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
-    address_trailing_slot: Some(fn(cap : view::View, is_ready : () -> Bool) -> Unit {
-      let has_addr_url = signals::computed(fn(_prev) -> Bool {
-        let u = store.active_url.get()
-        u != "" && u != "chrome://newtab/" && u != "about:blank"
-      })
-      cap.show(
-        fn() { has_addr_url.get() },
-        at_once=true,
-        fn(w : view::View) -> Unit {
-          let _ = w.rigid()
-          let is_fav = fn() { zan_active_favorite_id(store) != "" }
-          let _ = shell_ui::shell_capsule_btn(
-            w,
-            model.dark,
-            fn() { if is_fav() { "Remove Favorite" } else { "Add Favorite" } },
-            fn() {
-              let fid = signals::untracked(fn() { zan_active_favorite_id(store) })
-              if fid != "" {
-                (store.invoke)("removeFavorite", json_obj_str("id", fid))
-              } else {
-                (store.invoke)("addFavorite", "{}")
-              }
-            },
-            active=fn() { false },
-            ready=Some(is_ready),
-            fn(face : view::View, act_t : () -> Double) -> Unit {
-              let _ = shell_ui::shell_icon_by(
-                face,
-                fn() { if is_fav() { shell_ui::ICON_STAR_FILLED } else { shell_ui::ICON_STAR } },
-                size=14.0,
-                color_by=fn() {
-                  if is_fav() {
-                    // (the accent as an icon on the field's wash: deep enough for 3:1)
-                    shell_ui::shell_accent_text_for((model.dark)())
-                  } else {
-                    let _ = act_t()
-                    shell_ui::shell_frame_ink_secondary((model.dark)())
-                  }
-                },
-              )
-            },
-          )
-        },
-      )
-    }),
     on_copy_url: Some(fn() {
       let u = store.active_url.untracked()
       if sidebar_url_is_copyable(u) {
         (store.invoke)("copyCurrentUrl", "{}")
       }
     }),
-    on_site_info: Some(fn() {
-      let u = store.active_url.untracked()
-      if sidebar_url_is_copyable(u) {
-        (store.invoke)("createTab", json_obj_str("url", zan_site_settings_url(u)))
-      }
-    }),
+    on_site_info: Some(fn(button : view::View, keys : Bool) -> Unit { site_controls_toggle(store, controls_opener, button, keys) }),
+    site_info_open: Some(fn() { store.extensions_menu_open.get() }),
     sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
       build_sidebar_folder_slots(sb, store)
     }),
@@ -1782,7 +1793,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.context_menu_target_id.set(""); store.context_menu_kind.set("spaces")
     }),
   }
-  let extension_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   shell_ui::build_embedded_sidebar(
     root,
     model,
@@ -1794,13 +1804,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
     on_drag_rect=Some(store.set_drag_rect),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {
-      extension_trigger(top, store, extension_opener, dark_by=model.dark)
+      extension_toolbar(top, store, controls_opener, dark_by=model.dark)
     }),
-    top_trailing_reserved=Some(fn() { 28.0 }),
-    address_trailing=fn(cap) { extension_address_shortcuts(cap, store, dark_by=model.dark) },
-    below_address=Some(fn(sb : view::View) -> Unit {
-      extension_overflow_strip(sb, store, dark_by=model.dark)
-    }),
+    top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, root.window_w()) }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
     // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
     // Zen's `...` app menu at the very start of the top row, where the system gives the window no
@@ -1825,7 +1831,9 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     bar_leading_slot=Some(fn(bar : view::View) -> Unit { zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark) }),
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
   )
-  build_extensions_panel(root, store, extension_opener, dark_by=model.dark)
+  build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
+  // (the address and its Site Controls button move between the sidebar and the native toolbar: the panel goes with its anchor)
+  root.reacts(fn() { store.top_toolbar_visible.get() }, fn(_) { store.extensions_menu_open.set(false) }, at_start=false)
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
     store.close_context_menu()
@@ -1848,7 +1856,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       }
       if store.extensions_menu_open.untracked() {
         store.extensions_menu_open.set(false)
-        if extension_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
+        if controls_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
           button.ask_focus(visible=keys) |> ignore
         }
         return true

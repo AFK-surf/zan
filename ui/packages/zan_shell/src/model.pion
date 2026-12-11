@@ -2532,7 +2532,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.active_favorite_url.set(next_active_fav_url)
   let prev_profile_id = self.active_profile_id.untracked()
   self.active_profile_id.set(snap.active_profile_id)
-  if snap.active_profile_id != prev_profile_id {
+  // (Site Controls speaks of the page it was opened on: another tab, Space or Profile shown puts it away)
+  if snap.active_profile_id != prev_profile_id || snap.active_tab_id != prev_active_tab_id ||
+      snap.active_space_id != self.active_space_id.untracked() {
     self.extensions_menu_open.set(false)
   }
   self.active_space_id.set(snap.active_space_id)
