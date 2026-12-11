@@ -519,6 +519,220 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   Assert-True (-not (Test-Path $installDir)) "T12d: cleanup uninstall must remove entire PF64 installDir"
   Remove-IfExists $progDataZan
   Write-Host "PASS T12: real root zan-updater.exe self-replacement E2E (0.4.6 -> 0.4.7 -> 0.4.8) verified"
+
+  # T13: Safe legacy per-user cleanup via unprivileged PF64 ZanLauncher.exe under disposable standard user ($cred)
+  # Never reads or writes the runner's own Profile, Desktop, Start Menu, or HKCU.
+  $rc = Invoke-Setup $setup47 "/S"
+  Assert-Eq $rc 0 "T13: install PF64 0.4.7"
+
+  $t13Script = Join-Path $env:PUBLIC "zan-t13-std-cleanup.ps1"
+  $t13Out = Join-Path $env:PUBLIC "zan-t13-std-out.txt"
+  $t13Err = Join-Path $env:PUBLIC "zan-t13-std-err.txt"
+  Remove-Item $t13Script, $t13Out, $t13Err -Force -ErrorAction SilentlyContinue
+  @"
+`$ErrorActionPreference = 'Stop'
+function Write-NoBom([string]`$p, [string]`$s) { [IO.File]::WriteAllText(`$p, `$s, [Text.UTF8Encoding]::new(`$false)) }
+function Assert-True([bool]`$c, [string]`$m) { if (-not `$c) { throw "T13 FAILED: `$m" } }
+function Assert-Eq(`$a, `$b, [string]`$m) { if (`$a -ne `$b) { throw "T13 FAILED (`$m): got '`$a' want '`$b'" } }
+function Get-Sha256([string]`$p) { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes(`$p))) }
+function Remove-Safe([string]`$p) {
+  if (Test-Path -LiteralPath `$p) {
+    `$it = Get-Item -LiteralPath `$p -Force
+    if (`$it.Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir "`$p" | Out-Null }
+    else { Remove-Item -LiteralPath `$p -Recurse -Force }
+  }
+}
+
+`$inst = '$installDir'
+`$launcher = Join-Path `$inst 'ZanLauncher.exe'
+`$stdRoot = 'C:\Users\$stdUser'
+`$local = Join-Path `$stdRoot 'AppData\Local'
+`$roaming = Join-Path `$stdRoot 'AppData\Roaming'
+`$desktop = Join-Path `$stdRoot 'Desktop'
+`$programs = Join-Path `$roaming 'Microsoft\Windows\Start Menu\Programs'
+`$env:USERPROFILE = `$stdRoot
+`$env:LOCALAPPDATA = `$local
+`$env:APPDATA = `$roaming
+foreach (`$d in @(`$local, `$desktop, `$programs)) {
+  Assert-True (`$d.StartsWith(`$stdRoot + '\', [StringComparison]::OrdinalIgnoreCase)) "path `$d must stay inside `$stdRoot"
+  New-Item -ItemType Directory -Force -Path `$d | Out-Null
+}
+`$legacy = Join-Path `$local 'Programs\Zan'
+`$userPrefs = Join-Path `$local 'Zan\User Data\Default\Preferences'
+`$deskLnk = Join-Path `$desktop 'Zan.lnk'
+`$smDir = Join-Path `$programs 'Zan'
+`$smLnk = Join-Path `$smDir 'Zan.lnk'
+`$smUninstLnk = Join-Path `$smDir 'Uninstall Zan.lnk'
+`$smFlatLnk = Join-Path `$programs 'Zan.lnk'
+`$hkcuUninst = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zan'
+`$hkcuClient = 'HKCU:\Software\Clients\StartMenuInternet\Zan'
+`$hkcuProgId = 'HKCU:\Software\Classes\ZanHTML'
+`$hkcuRegApps = 'HKCU:\Software\RegisteredApplications'
+`$scratch = Join-Path `$local 'ZanT13Scratch'
+`$wsh = New-Object -ComObject WScript.Shell
+
+# Pre-flight: assert disposable user has NO pre-existing legacy paths or Preferences before seeding
+foreach (`$p in @(`$legacy, `$userPrefs, `$deskLnk, `$smDir, `$smFlatLnk, `$hkcuUninst, `$hkcuClient, `$hkcuProgId)) {
+  Assert-True (-not (Test-Path `$p)) "pre-flight: unexpected pre-existing path `$p"
+}
+Assert-True (`$null -eq (Get-ItemProperty -Path `$hkcuRegApps -Name 'Zan' -ErrorAction SilentlyContinue)) 'pre-flight: unexpected HKCU RegisteredApplications\Zan'
+
+New-Item -ItemType Directory -Force -Path (Split-Path `$userPrefs -Parent) | Out-Null
+New-Item -ItemType Directory -Force -Path `$scratch | Out-Null
+[IO.File]::WriteAllBytes(`$userPrefs, [Text.Encoding]::UTF8.GetBytes('{"profile":"disposable","keep":"0123456789"}' + "`n"))
+`$prefsHash = Get-Sha256 `$userPrefs
+
+# T13a: Owned payloads + matching shortcuts + matching HKCU cleaned; unrelated notes.txt & external Desktop Zan.lnk & User Data preserved
+New-Item -ItemType Directory -Force -Path (Join-Path `$legacy 'app-0.4.5\locales') | Out-Null
+Write-NoBom (Join-Path `$legacy '.zan-installed') "zan=0.4.5`r`nlayout=versioned-v1`r`n"
+Write-NoBom (Join-Path `$legacy 'current.json') '{"version":"0.4.5","appDir":"app-0.4.5"}'
+Set-Content -Path (Join-Path `$legacy 'ZanLauncher.exe') -Value 'stub' -Encoding UTF8
+Set-Content -Path (Join-Path `$legacy 'Uninstall.exe') -Value 'stub' -Encoding UTF8
+Set-Content -Path (Join-Path `$legacy 'notes.txt') -Value 'keep-notes' -Encoding UTF8
+Set-Content -Path (Join-Path `$legacy 'app-0.4.5\chrome.exe') -Value 'stub' -Encoding UTF8
+Set-Content -Path (Join-Path `$legacy 'app-0.4.5\locales\en-US.pak') -Value 'stub' -Encoding UTF8
+New-Item -ItemType Directory -Force -Path `$smDir | Out-Null
+`$extExe = Join-Path `$scratch 'OtherApp.exe'
+Set-Content -Path `$extExe -Value 'other' -Encoding UTF8
+`$s1 = `$wsh.CreateShortcut(`$deskLnk); `$s1.TargetPath = `$extExe; `$s1.Save()
+`$s2 = `$wsh.CreateShortcut(`$smLnk); `$s2.TargetPath = (Join-Path `$legacy 'ZanLauncher.exe'); `$s2.Save()
+`$s3 = `$wsh.CreateShortcut(`$smUninstLnk); `$s3.TargetPath = (Join-Path `$legacy 'Uninstall.exe'); `$s3.Save()
+`$s4 = `$wsh.CreateShortcut(`$smFlatLnk); `$s4.TargetPath = (Join-Path `$legacy 'ZanLauncher.exe'); `$s4.Save()
+New-Item -Path `$hkcuUninst -Force | Out-Null
+Set-ItemProperty -Path `$hkcuUninst -Name 'DisplayName' -Value 'Zan'
+Set-ItemProperty -Path `$hkcuUninst -Name 'InstallLocation' -Value `$legacy
+New-Item -Path "`$hkcuClient\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "`$hkcuClient\shell\open\command" -Name '(default)' -Value ('"' + (Join-Path `$legacy 'ZanLauncher.exe') + '"')
+New-Item -Path "`$hkcuProgId\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "`$hkcuProgId\shell\open\command" -Name '(default)' -Value ('"' + (Join-Path `$legacy 'ZanLauncher.exe') + '" --single-argument %1')
+New-Item -Path `$hkcuRegApps -Force | Out-Null
+Set-ItemProperty -Path `$hkcuRegApps -Name 'Zan' -Value 'Software\Clients\StartMenuInternet\Zan\Capabilities'
+
+`$p1 = Start-Process -FilePath `$launcher -Wait -PassThru -NoNewWindow
+Assert-Eq `$p1.ExitCode 0 'T13a: launcher exit 0'
+foreach (`$g in @('app-0.4.5', 'ZanLauncher.exe', 'Uninstall.exe', 'current.json', '.zan-installed', '.install.lock')) {
+  Assert-True (-not (Test-Path (Join-Path `$legacy `$g))) "T13a: `$g must be removed"
+}
+Assert-True (Test-Path (Join-Path `$legacy 'notes.txt')) 'T13a: unrelated notes.txt must survive'
+Assert-True (Test-Path `$deskLnk) 'T13a: external Desktop Zan.lnk must survive'
+Assert-True (-not (Test-Path `$smDir)) 'T13a: legacy Start Menu Zan dir must be removed'
+Assert-True (-not (Test-Path `$smFlatLnk)) 'T13a: legacy flat Start Menu Zan.lnk must be removed'
+Assert-True (-not (Test-Path `$hkcuUninst)) 'T13a: HKCU Uninstall\Zan must be removed'
+Assert-True (-not (Test-Path `$hkcuClient)) 'T13a: HKCU StartMenuInternet\Zan must be removed'
+Assert-True (-not (Test-Path `$hkcuProgId)) 'T13a: HKCU Classes\ZanHTML must be removed'
+Assert-True (`$null -eq (Get-ItemProperty -Path `$hkcuRegApps -Name 'Zan' -ErrorAction SilentlyContinue)) 'T13a: HKCU RegisteredApplications\Zan must be removed'
+Assert-Eq (Get-Sha256 `$userPrefs) `$prefsHash 'T13a: Preferences byte-identical'
+Remove-Item `$deskLnk -Force
+Remove-Safe `$legacy
+
+# T13b: Unmarked directory with live ZanLauncher.exe + pointing shortcut & HKCU open command + forged HKCU InstallLocation -> all untouched
+New-Item -ItemType Directory -Force -Path `$legacy | Out-Null
+Set-Content -Path (Join-Path `$legacy 'ZanLauncher.exe') -Value 'unmarked' -Encoding UTF8
+Set-Content -Path (Join-Path `$legacy 'current.json') -Value '{"version":"0.4.5","appDir":"app-0.4.5"}' -Encoding UTF8
+`$sLive = `$wsh.CreateShortcut(`$deskLnk); `$sLive.TargetPath = (Join-Path `$legacy 'ZanLauncher.exe'); `$sLive.Save()
+New-Item -Path "`$hkcuClient\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path "`$hkcuClient\shell\open\command" -Name '(default)' -Value ('"' + (Join-Path `$legacy 'ZanLauncher.exe') + '"')
+`$extCanary = Join-Path `$scratch 'ExternalCanary'
+New-Item -ItemType Directory -Force -Path `$extCanary | Out-Null
+Set-Content -Path (Join-Path `$extCanary 'keep.txt') -Value 'keep' -Encoding UTF8
+New-Item -Path `$hkcuUninst -Force | Out-Null
+Set-ItemProperty -Path `$hkcuUninst -Name 'DisplayName' -Value 'Zan'
+Set-ItemProperty -Path `$hkcuUninst -Name 'InstallLocation' -Value `$extCanary
+`$p2 = Start-Process -FilePath `$launcher -Wait -PassThru -NoNewWindow
+Assert-Eq `$p2.ExitCode 0 'T13b: launcher exit 0'
+Assert-True (Test-Path (Join-Path `$legacy 'ZanLauncher.exe')) 'T13b: unmarked dir untouched'
+Assert-True (Test-Path `$deskLnk) 'T13b: shortcut to live unmarked ZanLauncher.exe untouched'
+Assert-True (Test-Path "`$hkcuClient\shell\open\command") 'T13b: HKCU client command to live unmarked ZanLauncher.exe untouched'
+Assert-True (Test-Path (Join-Path `$extCanary 'keep.txt')) 'T13b: external canary untouched'
+Assert-True (Test-Path `$hkcuUninst) 'T13b: foreign HKCU Uninstall untouched'
+Remove-Item `$deskLnk -Force
+Remove-Item `$hkcuClient -Recurse -Force
+Remove-Item `$hkcuUninst -Recurse -Force
+Remove-Safe `$legacy
+
+# T13c: Top-level & nested junctions skipped without deleting target canaries
+`$jTop = Join-Path `$scratch 'jTop'
+New-Item -ItemType Directory -Force -Path `$jTop | Out-Null
+Write-NoBom (Join-Path `$jTop '.zan-installed') "zan=0.4.5`r`nlayout=versioned-v1`r`n"
+Set-Content -Path (Join-Path `$jTop 'canary.txt') -Value 'keep' -Encoding UTF8
+cmd /c mklink /J "`$legacy" "`$jTop" | Out-Null
+Assert-Eq `$LASTEXITCODE 0 'T13c-1: mklink /J'
+`$p3 = Start-Process -FilePath `$launcher -Wait -PassThru -NoNewWindow
+Assert-Eq `$p3.ExitCode 0 'T13c-1: launcher exit 0'
+Assert-True (Test-Path (Join-Path `$jTop 'canary.txt')) 'T13c-1: top-level junction target intact'
+Remove-Safe `$legacy
+
+`$jNested = Join-Path `$scratch 'jNested'
+New-Item -ItemType Directory -Force -Path `$jNested | Out-Null
+Set-Content -Path (Join-Path `$jNested 'canary.txt') -Value 'keep' -Encoding UTF8
+New-Item -ItemType Directory -Force -Path `$legacy | Out-Null
+Write-NoBom (Join-Path `$legacy '.zan-installed') "zan=0.4.5`r`nlayout=versioned-v1`r`n"
+Set-Content -Path (Join-Path `$legacy 'Uninstall.exe') -Value 'u' -Encoding UTF8
+cmd /c mklink /J "`$(Join-Path `$legacy 'app-0.4.5')" "`$jNested" | Out-Null
+Assert-Eq `$LASTEXITCODE 0 'T13c-2: mklink /J nested'
+`$p4 = Start-Process -FilePath `$launcher -Wait -PassThru -NoNewWindow
+Assert-Eq `$p4.ExitCode 0 'T13c-2: launcher exit 0'
+Assert-True (Test-Path (Join-Path `$jNested 'canary.txt')) 'T13c-2: nested junction target intact'
+Assert-True (Test-Path (Join-Path `$legacy '.zan-installed')) 'T13c-2: marker preserved when junction skipped'
+Remove-Safe (Join-Path `$legacy 'app-0.4.5')
+Remove-Safe `$legacy
+
+# T13d: Locked legacy chrome.exe skips entire cleanup (unlocked pak, ZanLauncher.exe, current.json, marker, Uninstall.exe, HKCU all preserved); retry after unlock converges cleanly
+New-Item -ItemType Directory -Force -Path (Join-Path `$legacy 'app-0.4.5\locales') | Out-Null
+Write-NoBom (Join-Path `$legacy '.zan-installed') "zan=0.4.5`r`nlayout=versioned-v1`r`n"
+Write-NoBom (Join-Path `$legacy 'current.json') '{"version":"0.4.5","appDir":"app-0.4.5"}'
+Set-Content -Path (Join-Path `$legacy 'ZanLauncher.exe') -Value 'stub' -Encoding UTF8
+Set-Content -Path (Join-Path `$legacy 'Uninstall.exe') -Value 'u' -Encoding UTF8
+`$lockedChrome = Join-Path `$legacy 'app-0.4.5\chrome.exe'
+`$unlockedPak = Join-Path `$legacy 'app-0.4.5\locales\en-US.pak'
+Set-Content -Path `$lockedChrome -Value 'locked' -Encoding UTF8
+Set-Content -Path `$unlockedPak -Value 'pak' -Encoding UTF8
+New-Item -Path `$hkcuUninst -Force | Out-Null
+Set-ItemProperty -Path `$hkcuUninst -Name 'DisplayName' -Value 'Zan'
+Set-ItemProperty -Path `$hkcuUninst -Name 'InstallLocation' -Value `$legacy
+`$lk = [IO.File]::Open(`$lockedChrome, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+try {
+  `$p5 = Start-Process -FilePath `$launcher -Wait -PassThru -NoNewWindow
+  Assert-Eq `$p5.ExitCode 0 'T13d-locked: launcher exit 0'
+  foreach (`$keep in @('app-0.4.5\locales\en-US.pak', 'ZanLauncher.exe', 'current.json', '.zan-installed', 'Uninstall.exe')) {
+    Assert-True (Test-Path (Join-Path `$legacy `$keep)) "T13d-locked: `$keep preserved"
+  }
+  Assert-True (Test-Path `$hkcuUninst) 'T13d-locked: HKCU Uninstall preserved'
+} finally {
+  `$lk.Dispose()
+}
+`$p6 = Start-Process -FilePath `$launcher -Wait -PassThru -NoNewWindow
+Assert-Eq `$p6.ExitCode 0 'T13d-retry: launcher exit 0'
+Assert-True (-not (Test-Path `$legacy)) 'T13d-retry: empty legacy dir removed'
+Assert-True (-not (Test-Path `$hkcuUninst)) 'T13d-retry: HKCU Uninstall removed'
+Assert-Eq (Get-Sha256 `$userPrefs) `$prefsHash 'T13d: Preferences byte-identical'
+
+# T13e: Orphaned Start Menu shortcut (no LegacyDir/HKCU) cleaned; Desktop shortcut pointing to unrelated file inside LegacyDir preserved
+New-Item -ItemType Directory -Force -Path `$smDir | Out-Null
+`$sOrph = `$wsh.CreateShortcut(`$smLnk); `$sOrph.TargetPath = (Join-Path `$legacy 'ZanLauncher.exe'); `$sOrph.Save()
+`$sUnrel = `$wsh.CreateShortcut(`$deskLnk); `$sUnrel.TargetPath = (Join-Path `$legacy 'notes.txt'); `$sUnrel.Save()
+`$p7 = Start-Process -FilePath `$launcher -Wait -PassThru -NoNewWindow
+Assert-Eq `$p7.ExitCode 0 'T13e: launcher exit 0'
+Assert-True (-not (Test-Path `$smLnk)) 'T13e: orphaned Start Menu Zan.lnk removed'
+Assert-True (-not (Test-Path `$smDir)) 'T13e: empty Start Menu dir removed'
+Assert-True (Test-Path `$deskLnk) 'T13e: Desktop Zan.lnk pointing to LegacyDir\notes.txt preserved'
+Remove-Item `$deskLnk -Force
+Remove-Safe `$scratch
+Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
+"@ | Set-Content -Path $t13Script -Encoding UTF8
+
+  $t13Proc = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $t13Script) -Credential $cred -LoadUserProfile -WindowStyle Hidden -RedirectStandardError $t13Err -Wait -PassThru
+  if ($t13Proc.ExitCode -ne 0) {
+    if (Test-Path $t13Err) { Write-Host (Get-Content $t13Err -Raw) }
+    throw "ASSERTION FAILED (T13 disposable standard user cleanup failed): exit=$($t13Proc.ExitCode)"
+  }
+  Assert-Eq ((Get-Content $t13Out -Raw).Trim()) "PASS_T13_ALL" "T13: disposable user output marker"
+  Remove-Item $t13Script, $t13Out, $t13Err -Force -ErrorAction SilentlyContinue
+  Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -NoNewWindow | Out-Null
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+  Assert-True (-not (Test-Path $installDir)) "T13: final cleanup uninstall"
+  Write-Host "PASS T13: unprivileged PF64 ZanLauncher.exe legacy per-user cleanup (a/b/c/d/e) verified under disposable standard user"
   Write-Host "ALL_PF64_MACHINE_INSTALLER_TESTS_PASSED"
 } finally {
   if ($heldProc -and -not $heldProc.HasExited) {
