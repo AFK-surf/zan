@@ -542,9 +542,8 @@ fn sp_nav_item(
     fn(b : view::View, btn : headless::Button) -> Unit {
       // (the selected face is not this row's: one face slides between the rows, drawn by the list)
       let hov_t = sk_face(b, fn() { btn.hovered() && !is_act() }, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
-      // (at once: the sliding face is the selection's motion; dimming follows typing)
+      // (at once: the sliding face is the selection's motion)
       let sel_t = fn() { if is_act() { 1.0 } else { 0.0 } }
-      let dim_t = fn() { if dimmed() { 1.0 } else { 0.0 } }
       let _ = b
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -558,14 +557,14 @@ fn sp_nav_item(
       }))
       // (hover is half the sidebar's hover wash: always well under the selected face, never a second selection)
       .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
-      .alpha(view::Live::By(fn() { 1.0 - 0.55 * dim_t() }))
       let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24, ink=fn() {
         let d = lg::is_dark_in(b)
         shell_mix(sk_ink_soft(d), lg::surface_for(d).ink, sel_t())
       })
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
-        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(tw).ink} text={cat.name} />
+        // (a page with no match reads in the secondary ink, which keeps 4.5:1, not faded below it)
+        <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{if dimmed() { lg::surface_in(tw).ink_secondary } else { lg::surface_in(tw).ink }} text={cat.name} />
       })
     },
   )
@@ -623,8 +622,7 @@ fn sp_strip_item(
           Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
         }))
         .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
-        .alpha(view::Live::By(fn() { if dimmed() { 0.45 } else { 1.0 } }))
-        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{lg::surface_in(b).ink} text={cat.name} />.allow_ellipsis(
+        let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{if dimmed() { lg::surface_in(b).ink_secondary } else { lg::surface_in(b).ink }} text={cat.name} />.allow_ellipsis(
           view::Live::Is(true),
         )
       },
@@ -1096,7 +1094,7 @@ pub fn build_settings_panel(
                   at_once=true,
                   fn(emp : view::View) -> Unit {
                     let _ = emp.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_96, SP_0, SP_0)))
-                    let _ = shell_icon(emp, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface_in(emp).ink_tertiary })
+                    let _ = shell_icon(emp, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface_in(emp).ink_secondary })
                     <ui::Text in={emp} size={TX_BODY} weight={500} color_by=>{lg::surface_in(emp).ink} text="No matching settings in this section" />
                     <ui::Text
                       in={emp}
