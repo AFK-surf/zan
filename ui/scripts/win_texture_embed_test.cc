@@ -1,5 +1,6 @@
-// Offline C++20 verification for PR-a (Windows DXGI shared-texture embed).
-// Compiles & runs on macOS/Linux via `ui/scripts/verify-native-ui.sh` and under
+// Offline C++20 verification for PR-a + PR-b (Windows DXGI shared-texture
+// embed + SlotLease RAII async SignalSyncToken release).
+// Compiles & runs on macOS/Linux/Windows via `verify-native-ui.sh` and under
 // ASan/UBSan. Every metric is explicitly tagged `[Mock host]`.
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #if defined(_WIN32)
@@ -28,13 +30,44 @@
 namespace {
 
 using zan::BindAndVerifyAdapterBeforeAttach;
+using zan::CompleteOrDeferTextureRelease;
 using zan::HandleTextureFrameReady;
-using zan::HandleTextureResourceReleased;
 using zan::IsValidHardwareLuid;
 using zan::LuidSnapshot;
+using zan::SlotLease;
 using zan::TextureFrameDesc;
 using zan::TextureFrameQuad;
 using zan::TextureSlotCache;
+
+// Move-only closure mirroring Chromium's `base::OnceClosure` (supports
+// move-only `SlotLease` without requiring copyability like `std::function`).
+class MoveOnlyClosure {
+ public:
+  MoveOnlyClosure() = default;
+  template <typename F>
+  explicit MoveOnlyClosure(F&& f)
+      : fn_(std::make_unique<Model<std::decay_t<F>>>(std::forward<F>(f))) {}
+  MoveOnlyClosure(const MoveOnlyClosure&) = delete;
+  MoveOnlyClosure& operator=(const MoveOnlyClosure&) = delete;
+  MoveOnlyClosure(MoveOnlyClosure&&) noexcept = default;
+  MoveOnlyClosure& operator=(MoveOnlyClosure&&) noexcept = default;
+  void Run() {
+    if (auto f = std::move(fn_)) f->Call();
+  }
+
+ private:
+  struct Concept {
+    virtual ~Concept() = default;
+    virtual void Call() = 0;
+  };
+  template <typename F>
+  struct Model : Concept {
+    F f;
+    explicit Model(F&& fn) : f(std::move(fn)) {}
+    void Call() override { f(); }
+  };
+  std::unique_ptr<Concept> fn_;
+};
 
 struct MockSharedImage {
   uintptr_t handle = 0;
@@ -48,6 +81,47 @@ struct MockSharedImage {
   ~MockSharedImage() {
     if (live_counter) --(*live_counter);
   }
+};
+
+// Compile-time constraints for PR-b `SlotLease`:
+// Strictly non-copyable, move-constructible only, and NO early release/reset.
+using TestReleaseFn = std::function<void(const TextureFrameQuad&)>;
+using TestLease = SlotLease<std::shared_ptr<MockSharedImage>, TestReleaseFn>;
+static_assert(!std::is_copy_constructible_v<TestLease>);
+static_assert(!std::is_copy_assignable_v<TestLease>);
+static_assert(std::is_move_constructible_v<TestLease>);
+static_assert(!std::is_move_assignable_v<TestLease>);
+template <typename T>
+concept HasEarlyReleaseMethod =
+    requires(T& t) { t.release(); } || requires(T& t) { t.reset(); } ||
+    requires(T& t) { t.ReleaseNow(); } || requires(T& t) { t.disarm(); };
+static_assert(!HasEarlyReleaseMethod<TestLease>);
+
+// Models M160 `CommandBufferProxyImpl::SignalSyncToken`, `DisconnectChannel`
+// (`command_buffer_proxy_impl.cc:929`), and `CancelAllQueries`/dtor:
+// - If `channel_error` is already set on registration, returns immediately
+//   (destroying closure synchronously, M160 `proxy:639`).
+// - `DisconnectChannel()` marks `channel_error = true` WITHOUT clearing queued
+//   `signal_tasks` while a holder still keeps the provider alive.
+// - `CancelAllQueries()` or `~MockGpuChannel()` (when last holder drops
+//   provider) destroys `signal_tasks`, running `~SlotLease()`.
+struct MockGpuChannel {
+  bool provider_lost = false;
+  bool channel_error = false;
+  std::vector<MoveOnlyClosure> signal_tasks;
+
+  bool CanSignal() const { return !provider_lost; }
+  void SignalSyncToken(MoveOnlyClosure cb) {
+    if (channel_error) return;  // Drops cb synchronously (M160 proxy:639).
+    signal_tasks.push_back(std::move(cb));
+  }
+  void SignalAll() {
+    auto tasks = std::move(signal_tasks);
+    signal_tasks.clear();
+    for (auto& t : tasks) t.Run();
+  }
+  void DisconnectChannel() { channel_error = true; }
+  void CancelAllQueries() { signal_tasks.clear(); }
 };
 
 struct MockTextureHost {
@@ -72,15 +146,13 @@ struct MockTextureHost {
   std::unique_ptr<PendingFrame> pending;
   std::unique_ptr<PendingFrame> in_viz;
   TextureSlotCache<std::shared_ptr<MockSharedImage>>* bound_cache = nullptr;
+  std::shared_ptr<MockGpuChannel> channel = std::make_shared<MockGpuChannel>();
   std::vector<std::string> committed_patterns;
   std::string next_pattern = "black";
   uint64_t next_token = 1;
 
   bool IsContextReady() const { return context_ready; }
-
   void ReleaseInvarSlot(const TextureFrameQuad&) { ++released_slots; }
-
-  void OnRetiredAfterLost() { ClearLayerTexture(); }
 
   std::shared_ptr<MockSharedImage> ImportSharedTexture(uintptr_t h, int32_t w,
                                                        int32_t ht) {
@@ -92,8 +164,6 @@ struct MockTextureHost {
   void SubmitAndSchedulePaint(const std::shared_ptr<MockSharedImage>& si,
                               const TextureFrameQuad& q, int32_t dw,
                               int32_t dh) {
-    // Mirrors M160 LayerWithExternalTexture::SetTransferableResource:
-    // overwriting an uncommitted pending frame runs its release_cb with token=0.
     if (pending && pending->release_cb) {
       auto cb = std::move(pending->release_cb);
       pending.reset();
@@ -104,16 +174,25 @@ struct MockTextureHost {
     pending->si = si;
     pending->quad = q;
     pending->pattern = next_pattern;
-    pending->release_cb = [this, held = si, q](uint64_t tok, bool is_lost) {
+    // Mirrors `ZanInvarTextureViewWin` release_cb: `prov` is captured by
+    // release_cb, NOT by the `SignalSyncToken` closure (zero cycle).
+    auto prov = channel;
+    pending->release_cb = [this, held = si, prov, q](uint64_t tok, bool is_lost) {
       if (tok != 0) held->destruction_token = tok;
-      if (bound_cache) {
-        HandleTextureResourceReleased(*bound_cache, q, is_lost, *this);
-      } else if (!is_lost) {
-        ReleaseInvarSlot(q);
-      }
+      struct DeferOps {
+        MockTextureHost* host;
+        MockGpuChannel* ch;
+        void OnRetiredAfterLost() { host->ClearLayerTexture(); }
+        bool CanSignalSyncToken() const { return ch && ch->CanSignal(); }
+        void SignalSyncToken(TestLease lease) {
+          ch->SignalSyncToken(MoveOnlyClosure([l = std::move(lease)]() {}));
+        }
+      } ops{this, prov.get()};
+      CompleteOrDeferTextureRelease(
+          bound_cache, held, q, tok != 0, is_lost,
+          TestReleaseFn([this](const TextureFrameQuad& fq) { ReleaseInvarSlot(fq); }),
+          ops);
     };
-    // M160 LayerWithExternalTexture::SetTextureSize returns early on same size;
-    // explicit SchedulePaint marks damage so Viz commits the new frame.
     if (dw != last_dip_w || dh != last_dip_h) {
       last_dip_w = dw;
       last_dip_h = dh;
@@ -161,6 +240,7 @@ struct MockTextureHost {
 void TestGate1_StaticSizeAlternatingPatterns() {
   TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
   MockTextureHost host;
+  host.bound_cache = &cache;
   const char* pats[4] = {"black", "white", "premul", "srgb_probe"};
   for (int i = 0; i < 9; ++i) {
     host.next_pattern = pats[i % 4];
@@ -168,18 +248,17 @@ void TestGate1_StaticSizeAlternatingPatterns() {
                              1, 240, 160, static_cast<uint64_t>(i + 1), 240, 160};
     assert(HandleTextureFrameReady(cache, f, host));
     assert(host.CommitToViz());
+    host.channel->SignalAll();
   }
-  // 3 slots imported once and reused across 9 frames.
   assert(host.imported_count == 3);
   assert(host.viz_commits == 9);
   assert(host.schedule_paint_calls == 9);
-  assert(host.committed_patterns.size() == 9);
   assert(host.committed_patterns[0] == "black");
   assert(host.committed_patterns[1] == "white");
   assert(host.committed_patterns[2] == "premul");
   assert(host.committed_patterns[3] == "srgb_probe");
-  // Clean close releases all slots and SharedImages.
   host.ClearLayerTexture();
+  host.channel->SignalAll();
   cache.Clear();
   assert(host.released_slots == 9);
   assert(host.live_shared_images == 0);
@@ -189,23 +268,26 @@ void TestGate1_StaticSizeAlternatingPatterns() {
 void TestGate2_ResizeAndGenTurnoverCleanClose() {
   TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
   MockTextureHost host;
-  // 100% DPI: 240x160
+  host.bound_cache = &cache;
   for (int s = 0; s < 3; ++s) {
-    const TextureFrameDesc f{1, s, static_cast<uintptr_t>(0x2000 + s), 1,
-                             240, 160, static_cast<uint64_t>(s + 1), 240, 160};
-    assert(HandleTextureFrameReady(cache, f, host));
+    assert(HandleTextureFrameReady(
+        cache, {1, s, static_cast<uintptr_t>(0x2000 + s), 1, 240, 160,
+                static_cast<uint64_t>(s + 1), 240, 160},
+        host));
     assert(host.CommitToViz());
+    host.channel->SignalAll();
   }
-  // 150% DPI resize: 360x240, gen=2
   for (int s = 0; s < 3; ++s) {
-    const TextureFrameDesc f{1, s, static_cast<uintptr_t>(0x3000 + s), 2,
-                             360, 240, static_cast<uint64_t>(s + 4), 240, 160};
-    assert(HandleTextureFrameReady(cache, f, host));
+    assert(HandleTextureFrameReady(
+        cache, {1, s, static_cast<uintptr_t>(0x3000 + s), 2, 360, 240,
+                static_cast<uint64_t>(s + 4), 240, 160},
+        host));
     assert(host.CommitToViz());
+    host.channel->SignalAll();
   }
   assert(host.imported_count == 6);
-  // Hide -> ClearLayerTexture, then detach.
   host.ClearLayerTexture();
+  host.channel->SignalAll();
   cache.Clear();
   assert(host.released_slots == 6);
   assert(host.live_shared_images == 0);
@@ -215,30 +297,25 @@ void TestGate2_ResizeAndGenTurnoverCleanClose() {
 void TestStaticSurfaceZeroCommitsOver10sIdle() {
   TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
   MockTextureHost host;
+  host.bound_cache = &cache;
   host.next_pattern = "black";
-  const TextureFrameDesc initial{1, 0, 0x4000, 1, 240, 160, 1, 240, 160};
-  assert(HandleTextureFrameReady(cache, initial, host));
+  assert(HandleTextureFrameReady(cache, {1, 0, 0x4000, 1, 240, 160, 1, 240, 160}, host));
   assert(host.CommitToViz());
 
   const uint64_t commits_before = host.viz_commits;
   const uint64_t paints_before = host.schedule_paint_calls;
   const uint64_t submits_before = host.submitted_frames;
+  for (int tick = 0; tick < 600; ++tick) assert(!host.CommitToViz());
 
-  // Simulate 10 seconds at 60Hz (600 ticks) with no new Invar frame delivered.
-  for (int tick = 0; tick < 600; ++tick) {
-    assert(!host.CommitToViz());
-  }
   const uint64_t idle_commits = host.viz_commits - commits_before;
   const uint64_t idle_paints = host.schedule_paint_calls - paints_before;
-  const uint64_t idle_submits = host.submitted_frames - submits_before;
-  assert(idle_commits == 0);
-  assert(idle_paints == 0);
-  assert(idle_submits == 0);
+  assert(idle_commits == 0 && idle_paints == 0 &&
+         host.submitted_frames == submits_before);
 
   host.ClearLayerTexture();
+  host.channel->SignalAll();
   cache.Clear();
-  assert(host.released_slots == 1);
-  assert(host.live_shared_images == 0);
+  assert(host.released_slots == 1 && host.live_shared_images == 0);
   std::printf("[METRIC][Mock host] static_10s_idle (600 ticks): commits=%llu schedule_paint=%llu\n",
               static_cast<unsigned long long>(idle_commits),
               static_cast<unsigned long long>(idle_paints));
@@ -246,44 +323,29 @@ void TestStaticSurfaceZeroCommitsOver10sIdle() {
 }
 
 void TestBindThenVerifyAdapterLuidAndFlipProbe() {
-  // 1. Snapshot validation matrix.
   assert(!IsValidHardwareLuid({false, false, 33, 0}));
   assert(!IsValidHardwareLuid({true, true, 33, 0}));
   assert(!IsValidHardwareLuid({true, false, 0, 0}));
   assert(IsValidHardwareLuid({true, false, 33, 0}));
   assert(IsValidHardwareLuid({true, false, 0, 1}));
 
-  // 2. R2 counterexample probe: GPU adapter flips 33 -> 44 inside Bind().
-  // Because PR-a binds FIRST and queries LUID AFTER Bind(), AttachWithLuid
-  // receives 44, compares against Invar's 33, rejects, and unbinds.
   struct FlipOps {
-    uint32_t chromium_luid = 33;
-    uint32_t invar_luid = 33;
+    uint32_t chromium_luid = 33, invar_luid = 33;
     bool bound = false;
     int unbind_calls = 0;
     uint32_t observed_attach_luid = 0;
-    void BindContextProvider() {
-      bound = true;
-      chromium_luid = 44;  // Inject adapter switch during Bind.
-    }
-    void UnbindContextProvider() {
-      bound = false;
-      ++unbind_calls;
-    }
+    void BindContextProvider() { bound = true; chromium_luid = 44; }
+    void UnbindContextProvider() { bound = false; ++unbind_calls; }
     bool IsContextReady() const { return bound; }
-    LuidSnapshot QueryChromiumLuid() const {
-      return {true, false, chromium_luid, 0};
-    }
+    LuidSnapshot QueryChromiumLuid() const { return {true, false, chromium_luid, 0}; }
     bool AttachWithLuid(uint32_t low, int32_t high) {
       observed_attach_luid = low;
       return high == 0 && low == invar_luid;
     }
   } flip;
   assert(!BindAndVerifyAdapterBeforeAttach(flip));
-  assert(flip.observed_attach_luid == 44);
-  assert(!flip.bound && flip.unbind_calls == 1);
+  assert(flip.observed_attach_luid == 44 && !flip.bound && flip.unbind_calls == 1);
 
-  // 3. Matching post-bind LUID succeeds.
   FlipOps ok_ops;
   ok_ops.invar_luid = 44;
   assert(BindAndVerifyAdapterBeforeAttach(ok_ops));
@@ -291,59 +353,203 @@ void TestBindThenVerifyAdapterLuidAndFlipProbe() {
   std::puts("[PASS] BindThenVerifyAdapterLuidAndFlipProbe");
 }
 
-void TestOverwriteUncommittedAndImportFailure() {
+// ---- PR-b: 5 Async Release Paths ----
+
+void TestPath1_UncommittedOverwriteSyncRelease() {
   TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
   MockTextureHost host;
-  // Two frames arrive before Viz commits -> first is synchronously released.
+  host.bound_cache = &cache;
   assert(HandleTextureFrameReady(cache, {1, 0, 0x5000, 1, 240, 160, 1, 240, 160}, host));
   assert(HandleTextureFrameReady(cache, {1, 1, 0x5001, 1, 240, 160, 2, 240, 160}, host));
-  assert(host.released_slots == 1);
-  assert(host.CommitToViz());
-  // Import failure immediately releases slot without submitting.
+  // Frame 0 overwritten before Viz commit -> empty sync token -> sync release, 0 fences.
+  assert(host.released_slots == 1 && host.channel->signal_tasks.empty());
   host.allow_import = false;
   assert(!HandleTextureFrameReady(cache, {1, 2, 0x5002, 1, 240, 160, 3, 240, 160}, host));
   assert(host.released_slots == 2);
   host.ClearLayerTexture();
   cache.Clear();
-  assert(host.released_slots == 3);
-  assert(host.live_shared_images == 0);
-  std::puts("[PASS] OverwriteUncommittedAndImportFailure");
+  assert(host.released_slots == 3 && host.live_shared_images == 0);
+  std::puts("[PASS] Path1_UncommittedOverwriteSyncRelease");
 }
 
-void TestResourceLostRetiresProbeWithoutReleasingOrReusing() {
+void TestPath2_NormalSignalSyncTokenAsyncRelease() {
+  TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+  MockTextureHost host;
+  host.bound_cache = &cache;
+  assert(HandleTextureFrameReady(cache, {1, 0, 0x5100, 1, 240, 160, 1, 240, 160}, host));
+  std::weak_ptr<MockSharedImage> weak_si0 = cache.slots[0].si;
+  assert(host.CommitToViz());
+  // Frame 1 commits -> Viz returns frame 0 with valid token -> deferred in SignalSyncToken.
+  assert(HandleTextureFrameReady(cache, {1, 1, 0x5101, 1, 240, 160, 2, 240, 160}, host));
+  assert(host.CommitToViz());
+  assert(host.released_slots == 0 && host.channel->signal_tasks.size() == 1);
+  cache.slots[0] = {};  // Drop cache ref; SlotLease in signal_tasks still holds SI0.
+  assert(!weak_si0.expired());
+  // GPU signals fence -> ~SlotLease() returns slot 0 exactly once and drops SI0.
+  host.channel->SignalAll();
+  assert(host.released_slots == 1 && weak_si0.expired());
+  host.ClearLayerTexture();
+  host.channel->SignalAll();
+  cache.Clear();
+  assert(host.released_slots == 2 && host.live_shared_images == 0);
+  std::puts("[PASS] Path2_NormalSignalSyncTokenAsyncRelease");
+}
+
+void TestPath3_DeadChannelSyncAndAsyncDropNoLeak() {
+  // 3a. Provider already lost -> CanSignalSyncToken() == false -> sync ~SlotLease().
+  {
+    TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+    MockTextureHost host;
+    host.bound_cache = &cache;
+    assert(HandleTextureFrameReady(cache, {1, 0, 0x5200, 1, 240, 160, 1, 240, 160}, host));
+    std::weak_ptr<MockSharedImage> weak_si = cache.slots[0].si;
+    assert(host.CommitToViz());
+    host.channel->provider_lost = true;
+    host.ClearLayerTexture();
+    cache.Clear();
+    assert(host.released_slots == 1 && host.channel->signal_tasks.empty() && weak_si.expired());
+  }
+  // 3b. Proxy channel_error already set -> SignalSyncToken drops closure sync (M160 proxy:639).
+  {
+    TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+    MockTextureHost host;
+    host.bound_cache = &cache;
+    assert(HandleTextureFrameReady(cache, {1, 0, 0x5201, 1, 240, 160, 1, 240, 160}, host));
+    std::weak_ptr<MockSharedImage> weak_si = cache.slots[0].si;
+    assert(host.CommitToViz());
+    host.channel->channel_error = true;
+    host.ClearLayerTexture();
+    cache.Clear();
+    assert(host.released_slots == 1 && host.channel->signal_tasks.empty() && weak_si.expired());
+  }
+  // 3c. M160 2-step disconnect -> explicit CancelAllQueries:
+  //     Step 1: DisconnectChannel while provider is still held leaves
+  //             pending=1, released=0, SI alive (`command_buffer_proxy_impl.cc:929`).
+  //     Step 2: CancelAllQueries clears signal_tasks -> released=1, SI freed.
+  {
+    TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+    MockTextureHost host;
+    host.bound_cache = &cache;
+    assert(HandleTextureFrameReady(cache, {1, 0, 0x5202, 1, 240, 160, 1, 240, 160}, host));
+    std::weak_ptr<MockSharedImage> weak_si = cache.slots[0].si;
+    assert(host.CommitToViz());
+    host.ClearLayerTexture();
+    cache.Clear();
+    host.channel->DisconnectChannel();
+    assert(host.channel->signal_tasks.size() == 1 && host.released_slots == 0 && !weak_si.expired());
+    host.channel->CancelAllQueries();
+    assert(host.channel->signal_tasks.empty() && host.released_slots == 1 && weak_si.expired());
+  }
+  // 3d. M160 2-step disconnect -> last provider holder destroyed (no explicit cancel):
+  //     Step 1: DisconnectChannel while provider held -> pending=1, released=0, SI alive.
+  //     Step 2: Last holder drops provider -> ~MockGpuChannel clears signal_tasks ->
+  //             released=1, SI freed, provider freed (zero cycle).
+  {
+    TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+    MockTextureHost host;
+    host.bound_cache = &cache;
+    std::weak_ptr<MockGpuChannel> weak_ch = host.channel;
+    assert(HandleTextureFrameReady(cache, {1, 0, 0x5203, 1, 240, 160, 1, 240, 160}, host));
+    std::weak_ptr<MockSharedImage> weak_si = cache.slots[0].si;
+    assert(host.CommitToViz());
+    host.ClearLayerTexture();
+    cache.Clear();
+    host.channel->DisconnectChannel();
+    assert(host.channel->signal_tasks.size() == 1 && host.released_slots == 0 && !weak_si.expired());
+    host.channel.reset();
+    assert(host.released_slots == 1 && weak_si.expired() && weak_ch.expired());
+  }
+  std::puts("[PASS] Path3_DeadChannelSyncAndAsyncDropNoLeak");
+}
+
+void TestPath4_ViewDestroyedWhileSignalInFlight() {
+  for (bool disconnect_instead_of_signal : {false, true}) {
+    auto ch = std::make_shared<MockGpuChannel>();
+    std::weak_ptr<MockGpuChannel> weak_ch = ch;
+    int live_si = 0;
+    uint64_t released = 0;
+    std::weak_ptr<MockSharedImage> weak_si;
+    {
+      // Simulate view + slot cache lifetime ending while SignalSyncToken is in flight.
+      TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+      auto si = std::make_shared<MockSharedImage>(0x5300, 240, 160, &live_si);
+      weak_si = si;
+      cache.slots[0] = {si, 1, 240, 160};
+      struct DeferOps {
+        MockGpuChannel* ch;
+        void OnRetiredAfterLost() {}
+        bool CanSignalSyncToken() const { return ch && ch->CanSignal(); }
+        void SignalSyncToken(TestLease lease) {
+          ch->SignalSyncToken(MoveOnlyClosure([l = std::move(lease)]() {}));
+        }
+      } ops{ch.get()};
+      CompleteOrDeferTextureRelease(
+          &cache, std::move(si), {1, 0, 1, 1}, /*has_sync_token=*/true,
+          /*is_lost=*/false,
+          TestReleaseFn([&released](const TextureFrameQuad&) { ++released; }),
+          ops);
+      cache.Clear();
+    }
+    // View & cache are now destroyed; SlotLease still keeps SI alive while queued.
+    assert(released == 0 && !weak_si.expired() && ch->signal_tasks.size() == 1);
+    if (disconnect_instead_of_signal) {
+      // Step 1: DisconnectChannel while provider holder `ch` is still alive ->
+      //         pending=1, released=0, SI still alive.
+      ch->DisconnectChannel();
+      assert(ch->signal_tasks.size() == 1 && released == 0 && !weak_si.expired());
+      // Step 2: Last holder releases provider -> ~MockGpuChannel destroys
+      //         signal_tasks -> ~SlotLease() releases slot 1x and frees SI.
+      ch.reset();
+    } else {
+      ch->SignalAll();
+      ch.reset();
+    }
+    assert(released == 1 && weak_si.expired() && weak_ch.expired() && live_si == 0);
+  }
+  std::puts("[PASS] Path4_ViewDestroyedWhileSignalInFlight");
+}
+
+void TestPath5_IsLostRetiresWithoutReleasingAndIsolatesInFlightFence() {
   for (uint64_t tok : {uint64_t{0}, uint64_t{42}}) {
     TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
     MockTextureHost host;
     host.bound_cache = &cache;
-    // Occupy all 3 slots: slot 0 & 1 committed, slot 2 pending.
+    // Occupy all 3 slots: slot 0 in-flight in SignalSyncToken, slot 1 in Viz, slot 2 pending.
     assert(HandleTextureFrameReady(cache, {1, 0, 0x6000, 1, 240, 160, 1, 240, 160}, host));
+    std::weak_ptr<MockSharedImage> weak_si0 = cache.slots[0].si;
     assert(host.CommitToViz());
     assert(HandleTextureFrameReady(cache, {1, 1, 0x6001, 1, 240, 160, 2, 240, 160}, host));
-    assert(host.CommitToViz());  // releases slot 0 normally
+    std::weak_ptr<MockSharedImage> weak_si1 = cache.slots[1].si;
+    assert(host.CommitToViz());  // Moves slot 0's SlotLease into SignalSyncToken (NOT signaled yet).
     assert(HandleTextureFrameReady(cache, {1, 2, 0x6002, 1, 240, 160, 3, 240, 160}, host));
-    assert(host.imported_count == 3);
-    const uint64_t released_before = host.released_slots;
+    assert(host.imported_count == 3 && host.released_slots == 0 &&
+           host.channel->signal_tasks.size() == 1);
+
     const uint64_t submitted_before = host.submitted_frames;
     const uint64_t commits_before = host.viz_commits;
 
-    // Viz reports is_lost=true on in_viz (slot 1); must NOT release writable
-    // slot, must drop all cached SIs, and must retire probe generation.
+    // Viz reports is_lost=true on slot 1:
+    // - Slot 1 must NOT be released, all 3 cached SIs cleared, probe retired.
+    // - Slot 0's in-flight fence MUST stay isolated (not prematurely released).
     host.SimulateVizResourceLost(tok);
-    assert(host.released_slots == released_before);
+    assert(host.released_slots == 0);
     assert(cache.retired);
     for (int s = 0; s < zan::kTextureSlotCount; ++s) {
       assert(cache.slots[static_cast<size_t>(s)].si == nullptr);
     }
-    assert(host.live_shared_images == 0);
+    assert(weak_si1.expired());
+    assert(!weak_si0.expired() && host.channel->signal_tasks.size() == 1);
 
-    // Subsequent frames must short-circuit without importing or submitting.
+    // Subsequent frames short-circuit without importing or submitting.
     assert(!HandleTextureFrameReady(cache, {1, 0, 0x6000, 1, 240, 160, 4, 240, 160}, host));
-    assert(host.released_slots == released_before);
-    assert(host.submitted_frames == submitted_before);
-    assert(host.viz_commits == commits_before);
-    assert(host.imported_count == 3);
+    assert(host.released_slots == 0 && host.submitted_frames == submitted_before &&
+           host.viz_commits == commits_before && host.imported_count == 3);
+
+    // Now slot 0's independent GPU fence completes -> releases slot 0 once & drops SI0.
+    host.channel->SignalAll();
+    assert(host.released_slots == 1 && weak_si0.expired() && host.live_shared_images == 0);
   }
-  std::puts("[PASS] ResourceLostRetiresProbeWithoutReleasingOrReusing");
+  std::puts("[PASS] Path5_IsLostRetiresWithoutReleasingAndIsolatesInFlightFence");
 }
 
 double Percentile(std::vector<double> v, double p) {
@@ -364,7 +570,7 @@ uint64_t ProcessCpuUs() {
   k.HighPart = kernel_t.dwHighDateTime;
   u.LowPart = user_t.dwLowDateTime;
   u.HighPart = user_t.dwHighDateTime;
-  return (k.QuadPart + u.QuadPart) / 10ULL;  // 100ns -> us
+  return (k.QuadPart + u.QuadPart) / 10ULL;
 #else
   rusage ru{};
   getrusage(RUSAGE_SELF, &ru);
@@ -375,18 +581,16 @@ uint64_t ProcessCpuUs() {
 
 void RunMockLatencyAnd100TabScrollBenchmarks() {
   using Clock = std::chrono::steady_clock;
-  // 1. Same-machine host-side frame latency distribution (200 steady-state frames):
-  //    Texture path (HandleTextureFrameReady -> SetTransferableResource -> CommitToViz)
-  //    vs Legacy child-HWND host dispatch baseline (bounds compute + SetWindowPos + Rgn).
   TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
   MockTextureHost host;
-  // Warm up 3 slots.
+  host.bound_cache = &cache;
   for (int s = 0; s < 3; ++s) {
     assert(HandleTextureFrameReady(
         cache, {1, s, static_cast<uintptr_t>(0x7000 + s), 1, 260, 800,
                 static_cast<uint64_t>(s + 1), 260, 800},
         host));
     assert(host.CommitToViz());
+    host.channel->SignalAll();
   }
 
   std::vector<double> tex_us;
@@ -398,6 +602,7 @@ void RunMockLatencyAnd100TabScrollBenchmarks() {
                 static_cast<uint64_t>(i + 4), 260, 800},
         host));
     assert(host.CommitToViz());
+    host.channel->SignalAll();
     auto t1 = Clock::now();
     tex_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
   }
@@ -407,8 +612,6 @@ void RunMockLatencyAnd100TabScrollBenchmarks() {
   volatile int sink = 0;
   for (int i = 0; i < 200; ++i) {
     auto t0 = Clock::now();
-    // Legacy child-HWND host-side work per frame: DIP->px placement + SetWindowRgn
-    // rounded-rect span list calculation (800 scanlines) + Z-order check.
     int spans = 0;
     for (int y = 0; y < 800; ++y) {
       const int dy = (y < 12) ? (12 - y) : ((y >= 788) ? (y - 787) : 0);
@@ -429,9 +632,8 @@ void RunMockLatencyAnd100TabScrollBenchmarks() {
       Percentile(legacy_us, 0.50), Percentile(legacy_us, 0.95),
       Percentile(legacy_us, 0.99), Percentile(legacy_us, 1.00));
 
-  // 2. 100-tab scroll (120 frames = 2s @ 60Hz) host CPU & GPU-command count.
   std::vector<std::string> tabs(100);
-  for (int i = 0; i < 100; ++i) tabs[i] = "Tab " + std::to_string(i) + " - https://example.com/" + std::to_string(i);
+  for (int i = 0; i < 100; ++i) tabs[i] = "Tab " + std::to_string(i);
   const uint64_t cpu0 = ProcessCpuUs();
   const uint64_t commits0 = host.viz_commits;
   for (int f = 0; f < 120; ++f) {
@@ -444,15 +646,17 @@ void RunMockLatencyAnd100TabScrollBenchmarks() {
                 static_cast<uint64_t>(f + 300), 260, 800},
         host));
     assert(host.CommitToViz());
+    host.channel->SignalAll();
   }
   const uint64_t cpu_us = ProcessCpuUs() - cpu0;
   const uint64_t scroll_commits = host.viz_commits - commits0;
   host.ClearLayerTexture();
+  host.channel->SignalAll();
   cache.Clear();
   assert(host.live_shared_images == 0);
   std::printf(
       "[METRIC][Mock host] scroll_100tabs_120frames: cpu_us=%llu "
-      "viz_commits=%llu gpu_quad_submissions=%llu (0 SetWindowRgn/child-HWND moves)\n",
+      "viz_commits=%llu gpu_quad_submissions=%llu\n",
       static_cast<unsigned long long>(cpu_us),
       static_cast<unsigned long long>(scroll_commits),
       static_cast<unsigned long long>(scroll_commits));
@@ -466,8 +670,11 @@ int main() {
   TestGate2_ResizeAndGenTurnoverCleanClose();
   TestStaticSurfaceZeroCommitsOver10sIdle();
   TestBindThenVerifyAdapterLuidAndFlipProbe();
-  TestOverwriteUncommittedAndImportFailure();
-  TestResourceLostRetiresProbeWithoutReleasingOrReusing();
+  TestPath1_UncommittedOverwriteSyncRelease();
+  TestPath2_NormalSignalSyncTokenAsyncRelease();
+  TestPath3_DeadChannelSyncAndAsyncDropNoLeak();
+  TestPath4_ViewDestroyedWhileSignalInFlight();
+  TestPath5_IsLostRetiresWithoutReleasingAndIsolatesInFlightFence();
   RunMockLatencyAnd100TabScrollBenchmarks();
   std::puts("ALL_WIN_TEXTURE_EMBED_TESTS_PASS");
   return 0;

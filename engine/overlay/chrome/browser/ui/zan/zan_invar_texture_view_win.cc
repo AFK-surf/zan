@@ -19,6 +19,7 @@
 #include "components/viz/common/resources/shared_image_format.h"
 #include "components/viz/common/resources/transferable_resource.h"
 #include "content/public/browser/gpu_data_manager.h"
+#include "gpu/command_buffer/client/context_support.h"
 #include "gpu/command_buffer/client/shared_image_interface.h"
 #include "gpu/command_buffer/common/shared_image_info.h"
 #include "gpu/command_buffer/common/shared_image_usage.h"
@@ -223,6 +224,7 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
           res,
           base::BindOnce(
               [](scoped_refptr<gpu::ClientSharedImage> held,
+                 scoped_refptr<viz::RasterContextProvider> prov,
                  base::WeakPtr<ZanInvarTextureViewWin> weak_self,
                  TextureFrameQuad quad, const gpu::SyncToken& tok,
                  bool is_lost) {
@@ -230,21 +232,32 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
                   held->EndDisplayCompositorAccess(tok);
                   held->UpdateDestructionSyncToken(tok);
                 }
-                if (weak_self) {
-                  struct ReleaseOps {
-                    ZanInvarTextureViewWin* view;
-                    void OnRetiredAfterLost() { view->RetireAfterResourceLost(); }
-                    void ReleaseInvarSlot(const TextureFrameQuad& fq) {
-                      ReleaseSlotViaLoader(fq);
-                    }
-                  } r_ops{weak_self.get()};
-                  HandleTextureResourceReleased(weak_self->slots_, quad, is_lost,
-                                                r_ops);
-                } else if (!is_lost) {
-                  ReleaseSlotViaLoader(quad);
-                }
+                using WinSlotLease =
+                    SlotLease<scoped_refptr<gpu::ClientSharedImage>,
+                              void (*)(const TextureFrameQuad&)>;
+                struct DeferOps {
+                  ZanInvarTextureViewWin* view;
+                  viz::RasterContextProvider* provider;
+                  const gpu::SyncToken& token;
+                  void OnRetiredAfterLost() {
+                    if (view) view->RetireAfterResourceLost();
+                  }
+                  bool CanSignalSyncToken() const {
+                    return provider && !provider->IsLost() &&
+                           provider->ContextSupport() != nullptr;
+                  }
+                  void SignalSyncToken(WinSlotLease lease) {
+                    // Closure owns ONLY `lease` (never `provider` or `view`).
+                    provider->ContextSupport()->SignalSyncToken(
+                        token,
+                        base::BindOnce([](WinSlotLease) {}, std::move(lease)));
+                  }
+                } d_ops{weak_self.get(), prov.get(), tok};
+                CompleteOrDeferTextureRelease(
+                    weak_self ? &weak_self->slots_ : nullptr, std::move(held),
+                    quad, tok.HasData(), is_lost, &ReleaseSlotViaLoader, d_ops);
               },
-              si, self->weak_factory_.GetWeakPtr(), q),
+              si, self->context_provider_, self->weak_factory_.GetWeakPtr(), q),
           gfx::Size(dw, dh));
       // SchedulePaint ONLY when Invar delivers a new frame (0 idle redraws).
       self->layer()->SchedulePaint(gfx::Rect(0, 0, dw, dh));
