@@ -3,7 +3,8 @@ from ctypes import c_void_p, windll
 
 windll.user32.SetProcessDpiAwarenessContext(c_void_p(-4))
 
-from pywinauto import Desktop, keyboard
+from pywinauto import Desktop, keyboard, mouse
+import time
 import win32gui
 import win32process
 
@@ -34,12 +35,32 @@ class DesktopInput:
         return [el for root in self.roots() for el in root.descendants(title=label)
                 if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
 
-    def click(self, el):
+    def click(self, el, button="left"):
         rect = el.rectangle()
         hit = win32gui.WindowFromPoint((rect.mid_point().x, rect.mid_point().y))
         if win32process.GetWindowThreadProcessId(hit)[1] != self.pid:
             raise RuntimeError("Control is obscured by another process")
-        el.click_input()
+        el.click_input(button=button)
+
+    @staticmethod
+    def row_point(el, height_fraction=.5):
+        rect = el.rectangle()
+        return int(rect.left + rect.width() * .4), int(rect.top + rect.height() * height_fraction)
+
+    def drag(self, start, end):
+        for point in (start, end):
+            if win32process.GetWindowThreadProcessId(win32gui.WindowFromPoint(point))[1] != self.pid:
+                raise RuntimeError("Another process obscured the tab drag")
+        mouse.press(coords=start)
+        try:
+            for i in range(1, 9):
+                time.sleep(.025)
+                mouse.move(coords=tuple(round(a + (b - a) * i / 8) for a, b in zip(start, end)))
+        finally:
+            mouse.release(coords=end)
+
+    def context_menu(self, el):
+        self.click(el, button="right")
 
     def require_focus(self):
         if win32process.GetWindowThreadProcessId(win32gui.GetForegroundWindow())[1] != self.pid:
