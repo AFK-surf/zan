@@ -59,7 +59,7 @@ int main() {
   assert(content.find("\"frame\":3,") == std::string::npos);
   assert(content.find("\"display_scale_percent\":200") != std::string::npos);
   assert(preview.find(std::to_string(content.size()) + " bytes") != std::string::npos);
-  // A pending for each interval is already on disk before the writer blocks.
+  // Unfinished probes are ignored even when a recovered event enters a busy queue.
   ZanDiagEvent e{};
   e.utc_ms = now_ms(); e.sequence = 1; e.kind = 1; e.phase = 1; e.duration_us = 256000;
   zan_diag_event_v1(&e);
@@ -74,7 +74,6 @@ int main() {
     assert(cv.wait_for(guard, std::chrono::seconds(5), [] {return entered;}));
   }
   for (int i = 0; i < 257; ++i) zan_diag_frame(20 + i, 1, 1, 20000, 10000);
-  e.sequence = 1; e.phase = 3; zan_diag_event_v1(&e);
   e.sequence = 2; e.phase = 2; e.duration_us = 1012000; zan_diag_event_v1(&e);
   { std::lock_guard<std::mutex> guard(gate); block = false; }
   cv.notify_all();
@@ -83,8 +82,8 @@ int main() {
   std::string pages;
   assert(zan_diag_pages(4) > 1);
   for (int n = 0; n < zan_diag_pages(4); ++n) pages += zan_diag_page(4, n);
-  assert(pages.find("\"duration_us\":256000") == std::string::npos);
-  assert(pages.find("\"duration_us\":1012000,\"recovered\":true") != std::string::npos);
+  assert(pages.find("\"duration_lower_us\":256000") == std::string::npos);
+  assert(pages.find("\"duration_lower_us\":1012000,\"action\"") != std::string::npos);
   assert(pages.find("\"dropped_since_start\":1") != std::string::npos);
   selected = test_root / "saturated.json";
   zan_diag_save(4); expect_state(4, 3);

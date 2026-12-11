@@ -31,6 +31,7 @@ class ResizeAreaDelegate;
 
 namespace zan {
 
+class HeartbeatWindow;
 class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
@@ -114,6 +115,7 @@ class ZanShellView : public views::View {
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
+  std::unique_ptr<HeartbeatWindow> heartbeat_;
   bool needs_fallback_toolbar_ = false;
   base::WeakPtrFactory<ZanShellView> weak_factory_{this};
 };

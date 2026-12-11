@@ -1,6 +1,7 @@
 #pragma once
 #include "frame_store.hpp"
 #include <functional>
+#include <atomic>
 
 namespace frame_log {
 fs::path user_data_dir();
@@ -35,27 +36,17 @@ class Recorder {
     wake_.notify_one();
   }
 
-  // Admission reserves the terminal write, independent of slow-frame capacity.
-  // A sampled stack may extend a pending record at most once per added frame.
   void event(EngineEvent event) {
-    const auto key = std::make_pair(event.utc_ms, event.sequence);
     std::lock_guard<std::mutex> guard(lock_);
-    auto it = admitted_.find(key);
-    if (it == admitted_.end()) {
-      if (admitted_.size() == kQueueLimit) { ++lost_; return; }
-      it = admitted_.emplace(key, -1).first;
-    }
-    const bool terminal = event.phase != 1;
-    const int frames = static_cast<int>(event.frame_count);
-    if (it->second > 32 || (!terminal && it->second >= frames)) return;
-    it->second = terminal ? 33 : frames;
-    queue_.push_back([this, key, event, terminal](Store& store) {
+    if (queued_events_ >= kQueueLimit) { ++lost_; return; }
+    ++queued_events_;
+    queue_.push_back([this, event](Store& store) {
       bool failed = false;
       try { store.append(event, now_ms()); }
       catch (const std::exception&) { failed = true; }
       std::lock_guard<std::mutex> guard(lock_);
       if (failed) ++lost_;
-      if (terminal) admitted_.erase(key);
+      --queued_events_;
     });
     wake_.notify_one();
   }
@@ -159,7 +150,7 @@ class Recorder {
   std::condition_variable wake_;
   std::deque<std::function<void(Store&)>> queue_;
   std::array<std::shared_ptr<Preview>, 32> slots_;
-  std::map<std::pair<int64_t, uint64_t>, int> admitted_;
+  size_t queued_events_ = 0;
   uint64_t lost_ = 0;
   uint32_t capabilities_ = 0;
   fs::path crash_dir_;
@@ -221,4 +212,29 @@ extern "C" ZAN_DIAG_EXPORT void zan_diag_event_v1(const ZanDiagEvent* input) {
   frame_log::EngineEvent event{};
   static_cast<ZanDiagEvent&>(event) = *input;
   if (event.valid()) frame_log::recorder().event(event);
+}
+
+extern "C" ZAN_DIAG_EXPORT void zan_diag_heartbeat_v2(const ZanDiagEvent* input, int64_t previous_gap_us, int64_t previous_ack_utc_ms) {
+  if (!input || input->kind != 1) return;
+  frame_log::EngineEvent event{};
+  static_cast<ZanDiagEvent&>(event) = *input;
+  event.previous_gap_us = previous_gap_us;
+  event.previous_ack_utc_ms = previous_ack_utc_ms;
+  if (event.valid()) frame_log::recorder().event(event);
+}
+
+namespace frame_log {
+inline std::atomic<uint64_t> scene{0};
+inline uint64_t steady_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+extern "C" ZAN_DIAG_EXPORT void zan_diag_mark_v1(uint32_t action) {
+  if (action && action < std::size(frame_log::actions))
+    frame_log::scene.store((frame_log::steady_ms() << 8) | action, std::memory_order_relaxed);
+}
+extern "C" ZAN_DIAG_EXPORT uint32_t zan_diag_action_v1() {
+  const auto packed = frame_log::scene.load(std::memory_order_relaxed);
+  return frame_log::steady_ms() - (packed >> 8) <= 2000 ? packed & 255 : 0;
 }
