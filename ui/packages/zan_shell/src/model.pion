@@ -1447,6 +1447,7 @@ pub struct SidebarStore {
   pub confirm_delete_space_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
+  sidebar_occupies_space : signals::Signal[Bool]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
   pub overlay_intent : signals::Signal[String]
@@ -1556,6 +1557,7 @@ pub fn SidebarStore::new(
     confirm_delete_space_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
+    sidebar_occupies_space: signals::signal(true),
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
     overlay_intent: signals::signal("command"),
@@ -2561,6 +2563,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   if self.update_status.untracked() != snap.update_status {
     self.update_status.set(snap.update_status)
+  }
+  if snap.sidebar_width >= 0 {
+    self.sidebar_occupies_space.set(snap.sidebar_width > 0)
   }
   if snap.sidebar_width == 0 || snap.sidebar_width >= 160 {
     self.sidebar_width.set(snap.sidebar_width)
