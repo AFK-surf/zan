@@ -22,11 +22,11 @@ runs:
         else
           if [[ "$RUNNER_OS" == Windows ]]; then
             platform=win32-x64
-            library=ui/out/zan_invar_shell.dll
+            library=ui/out/mute/zan_invar_shell.dll
           else
             platform=darwin-arm64
-            library=ui/out/libzan_invar_shell.dylib
+            library=ui/out/mute/libzan_invar_shell.dylib
           fi
           node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta
-          python ui/scripts/real_browser/profiles.py --ui "$library"
+          python ui/scripts/real_browser/profiles.py --mute-study --ui "$library"
         fi

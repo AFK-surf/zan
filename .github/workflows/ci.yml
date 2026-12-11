@@ -947,6 +947,7 @@ jobs:
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
+          python3 ui/scripts/real_browser/build_mute_probe.py
 
       - name: Run real browser profile cases
         if: needs.changes.outputs.browser == 'true'
@@ -1126,6 +1127,8 @@ jobs:
           "%PIONC%" test ui/packages/zan_shell
           if errorlevel 1 exit /b 1
           "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          python ui/scripts/real_browser/build_mute_probe.py
           if errorlevel 1 exit /b 1
           dir ui\out\zan_invar_shell.dll
           "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
