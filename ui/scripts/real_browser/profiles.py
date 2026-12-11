@@ -1,6 +1,6 @@
 """Exercise Settings on the candidate browser in an isolated user-data directory."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import plistlib
@@ -13,6 +13,9 @@ import time
 import websocket
 
 from crashpad import environment, no_dumps, verify_handler
+from runtime_inventory import ActionTrace, check_receipts
+
+TRACE = ActionTrace()
 
 NAME = "BrowserProfile"
 RENAMED = "RenamedProfile"
@@ -84,8 +87,24 @@ class Browser:
             return matches[0] if matches else None
         return until(label, unique, self.proc)
 
-    def click(self, label):
-        self.desktop.click(self.control(label))
+    def click(self, label, *, witness=None, invoke=False):
+        control = self.control(label)
+        scope = nullcontext()
+        if witness and TRACE.enabled:
+            if sys.platform == "win32":
+                if control.element_info.control_type != "Button" or control.window_text() != label:
+                    raise AssertionError(f"Unexpected native button for {label}")
+            else:
+                from mac import attr
+                if attr(control, "AXRole") != "AXButton" or label not in (attr(control, "AXTitle"), attr(control, "AXDescription")):
+                    raise AssertionError(f"Unexpected native button for {label}")
+            case, state = witness
+            scope = TRACE.input(self, case, state, label, until)
+        with scope:
+            if invoke and sys.platform == "win32":
+                control.iface_invoke.Invoke()
+            else:
+                self.desktop.click(control)
 
     def fill(self, label, value):
         self.desktop.fill(self.control(label), value)
@@ -113,7 +132,7 @@ class Browser:
 
 def case_create(browser):
     browser.fill("New Profile Name", NAME)
-    browser.click("Add Profile")
+    browser.click("Add Profile", witness=("case_create", "settings-profiles"))
     browser.control("Rename Profile " + NAME)
     profile_id = browser.profile_id(NAME)
     browser.check("create")
@@ -121,9 +140,12 @@ def case_create(browser):
 
 
 def case_rename(browser, profile_id):
+    if profile_id == "Default":
+        raise AssertionError("Rename fixture requires the newly created secondary Profile")
+    browser.control("Switch to Profile " + NAME)
     browser.click("Rename Profile " + NAME)
     browser.fill("Rename Profile", RENAMED)
-    browser.click("Save Rename Profile " + NAME)
+    browser.click("Save Rename Profile " + NAME, witness=("case_rename", "settings-rename-secondary"))
     browser.control("Switch to Profile " + RENAMED)
     if browser.profile_id(RENAMED) != profile_id:
         raise RuntimeError("Rename changed the persisted profile identity")
@@ -162,7 +184,8 @@ def check_active_profile_path(browser, expected_id):
 def case_switch(browser, original):
     for target, previous in ((RENAMED, original), (original, RENAMED)):
         switch = "Switch to Profile " + target
-        browser.click(switch)
+        witness = ("case_switch", "settings-profiles") if target == RENAMED else None
+        browser.click(switch, witness=witness)
         # Activating the other Chromium window can dismiss the Settings surface.
         until("switch action left the old profile", lambda: not browser.desktop.find(switch), browser.proc)
         if not browser.desktop.find("Filter Settings"):
@@ -178,13 +201,8 @@ def case_delete(browser, profile_id):
     if browser.profile_id(RENAMED) != profile_id:
         raise RuntimeError("Renamed profile did not survive restart")
     for action in ("Delete Profile ", "Confirm Delete Profile "):
-        control = browser.control(action + RENAMED)
-        if sys.platform == "win32":
-            # Settings rows can scroll when a different Profile is active after
-            # relaunch. Activate the named UIA button even if it is clipped.
-            control.iface_invoke.Invoke()
-        else:
-            browser.desktop.click(control)
+        witness = ("case_delete", "settings-delete") if action.startswith("Confirm") else None
+        browser.click(action + RENAMED, invoke=True, witness=witness)
     def removed():
         profiles = catalog(browser.profile)
         return ("Default" in profiles and profile_id not in profiles
@@ -210,7 +228,10 @@ def launch(exe, profile, lib):
         args.append("--use-mock-keychain")
     if lib:
         args.append("--zan-invar-lib=" + str(lib))
-    with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=environment(profile)) as proc:
+    env = environment(profile)
+    if TRACE.enabled:
+        env["ZAN_TEST_ACTION_TRACE_FILE"] = str(profile / "native-actions.tsv")
+    with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=env) as proc:
         ws = None
         browser = None
         try:
@@ -308,6 +329,8 @@ def main():
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
                     "--address-panel", "--input-python", sys.executable,
                     *(["--invar-lib", str(lib)] if lib else [])], check=True)
+    if TRACE.enabled:
+        check_receipts(TRACE.reviewed, TRACE.observed)
     print(f"Real profile gate passed in {time.monotonic() - start:.1f}s")
 
 
