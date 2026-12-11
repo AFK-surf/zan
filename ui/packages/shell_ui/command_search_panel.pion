@@ -772,10 +772,16 @@ pub fn shell_palette_left(column_left : Double, column_w : Double) -> Double {
   if column_w > pw { column_left + (column_w - pw) / 2.0 } else { column_left + SP_8 }
 }
 
-///| The one palette surface: Zen's floating URL bar (`#urlbar[zen-floating-urlbar]`), a card of its acrylic colors
-///| (white at 0.95, #1A1A1A at 0.92) with its 0.5pt outline and deep shadow (`shell_float_rim`), `width_by` wide; its
-///| corner radius supplied by the caller (12pt for command and tab search), rows 12pt in. No glass: every palette
-///| (address, Command Bar, Tab Search) is this.
+///| Ground of the palette card (`shell_palette_panel`): opaque white, opaque #1A1A1A in dark.
+pub fn shell_palette_ground(dark : Bool) -> Int64 {
+  if dark { 0x1A1A1AFFL } else { 0xFFFFFFFFL }
+}
+
+///| The one palette surface: Zen's floating URL bar (`#urlbar[zen-floating-urlbar]`), a card of its colors (white,
+///| #1A1A1A) with its 0.5pt outline and deep shadow (`shell_float_rim`), `width_by` wide; its corner radius supplied
+///| by the caller (12pt for command and tab search), rows 12pt in. No glass: every palette (address, Command Bar,
+///| Tab Search) is this. Fully opaque (`shell_palette_ground`): nothing blurs the page under it, so at Zen's acrylic
+///| 0.95 / 0.92 the page's words and pictures stood sharp behind the rows.
 pub fn shell_palette_panel(
   parent : view::View,
   width_by : () -> Double,
@@ -797,7 +803,7 @@ pub fn shell_palette_panel(
     .radius(view::Live::Is(radius))
     .clips(view::Live::Is(true))
     .gap(view::Live::Is(SP_0))
-    .ground(view::Live::By(fn() { if eff_dark() { 0x1A1A1AEBL } else { 0xFFFFFFF2L } }))
+    .ground(view::Live::By(fn() { shell_palette_ground(eff_dark()) }))
     match outer {
       Some(f) => f(card)
       None => ()

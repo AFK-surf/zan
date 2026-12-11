@@ -25,7 +25,7 @@ test "Address panel follows the window while command and tab search follow the p
       let radius = if address { 15.0 } else { 12.0 }
       let mut found = false
       for card in t.drawn() {
-        if card.ground == 0xFFFFFFF2L && card.w > 100.0 {
+        if card.ground == 0xFFFFFFFFL && card.w > 100.0 {
           debug_assert(card.w > expected - 0.1 && card.w < expected + 0.1 && card.x > left - 0.1 && card.x < left + 0.1 && card.radius == radius, "\{mode} at \{width}: x=\{card.x} w=\{card.w} r=\{card.radius}")
           found = true
         }

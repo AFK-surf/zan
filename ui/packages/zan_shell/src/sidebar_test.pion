@@ -4691,9 +4691,9 @@ test "Cycle 7: zero-show address security/star chrome, Computed tab-row projecti
   tcb.run_for(250.0)
   let mut cb_saw_dark = false
   for dr in tcb.drawn_rects() {
-    if dr.4 == 0x1A1A1AEBL { cb_saw_dark = true }
+    if dr.4 == 0x1A1A1AFFL { cb_saw_dark = true }
   }
-  debug_assert(cb_saw_dark, "c7 command bar dark mode must actually paint dark card 0x1A1A1AEB")
+  debug_assert(cb_saw_dark, "c7 command bar dark mode must actually paint dark card 0x1A1A1AFF")
   debug_assert(tcb.contrast_faults().length() == 0, "c7 command bar dark contrast == 0")
   tcb.dispose()
 }
@@ -4758,9 +4758,9 @@ test "Cycle 8: non-nested sibling lays_out_alone boundaries across Tab Search, C
   tts.run_for(250.0)
   let mut ts_saw_dark = false
   for dr in tts.drawn_rects() {
-    if dr.4 == 0x1A1A1AEBL { ts_saw_dark = true }
+    if dr.4 == 0x1A1A1AFFL { ts_saw_dark = true }
   }
-  debug_assert(ts_saw_dark, "c8 wide tab search dark mode must actually paint dark card 0x1A1A1AEB")
+  debug_assert(ts_saw_dark, "c8 wide tab search dark mode must actually paint dark card 0x1A1A1AFF")
   debug_assert(tts.contrast_faults().length() == 0, "c8 wide tab search dark contrast == 0")
   tts.dispose()
 
@@ -5922,18 +5922,18 @@ test "PR #155 - per-surface dark_by isolates dark overlay card from light sideba
     for dr in ov.drawn_rects() {
       let (dx, dy, dw, dh, c) = dr
       if (x - dx).abs() < 2.0 && (y - dy).abs() < 2.0 && (w - dw).abs() < 2.0 && (h - dh).abs() < 2.0 &&
-        (c == 0x1A1A1AEBL || c == 0xFFFFFFF2L) {
+        (c == 0x1A1A1AFFL || c == 0xFFFFFFFFL) {
         return c
       }
     }
     0L
   }
   let g0 = card_ground()
-  debug_assert(g0 == 0x1A1A1AEBL, "initial dark overlay card must be 0x1A1A1AEB (got \{g0})")
+  debug_assert(g0 == 0x1A1A1AFFL, "initial dark overlay card must be 0x1A1A1AFF (got \{g0})")
   // Flipping sidebar B to light updates global lg::set_dark(false), but dark overlay A must keep dark card & zero contrast faults!
   b.apply_snapshot(parse_snapshot_json("{\"darkMode\":false}"))
   let g1 = card_ground()
-  debug_assert(g1 == 0x1A1A1AEBL, "overlay card must stay dark 0x1A1A1AEB after sidebar flips light (got \{g1})")
+  debug_assert(g1 == 0x1A1A1AFFL, "overlay card must stay dark 0x1A1A1AFF after sidebar flips light (got \{g1})")
   let faults = ov.contrast_faults()
   debug_assert(faults.length() == 0, "dark overlay must have zero contrast faults when another surface flips light: " + faults.join(" | "))
   ov.dispose()

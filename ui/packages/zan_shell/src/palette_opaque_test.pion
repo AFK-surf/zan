@@ -1,0 +1,45 @@
+import "lg"
+import "shell_ui"
+import "ui"
+import "view"
+
+test "Address, Command Bar and Tab Search cards are fully opaque over the page in light and dark" {
+  debug_assert(
+    shell_ui::shell_palette_ground(false) == 0xFFFFFFFFL && shell_ui::shell_palette_ground(true) == 0x1A1A1AFFL,
+    "the palette ground is opaque white, opaque #1A1A1A in dark",
+  )
+  for dark in [false, true] {
+    for mode in ["navigate", "newTab", "command", "tabs"] {
+      let address = mode == "navigate" || mode == "newTab"
+      let intent = if mode == "tabs" { "command" } else { mode }
+      let search_scope = if mode == "tabs" { "tabs" } else { "all" }
+      let store = SidebarStore::new(93, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"opaque\",\"sidebarWidth\":240,\"darkMode\":\{dark}}",
+      ))
+      store.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: intent, ov_scope: search_scope, initial_query: "" })
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=1280.0, h=840.0, theme=lg::ui_theme)
+      t.run_for(400.0)
+      t.draw()
+      let want_w = if address { 750.0 } else { 640.0 }
+      let want_r = if address { 15.0 } else { 12.0 }
+      let tone = if dark { "dark" } else { "light" }
+      let mut cards = 0
+      for card in t.drawn() {
+        if card.radius == want_r && card.w > want_w - 0.1 && card.w < want_w + 0.1 && card.h > 40.0 {
+          cards += 1
+          debug_assert(
+            (card.ground & 0xFFL) == 0xFFL && card.ground == (if dark { 0x1A1A1AFFL } else { 0xFFFFFFFFL }) && card.alpha == 1.0,
+            "\{mode} \{tone}: the palette card must be opaque (ground=\{card.ground} alpha=\{card.alpha})",
+          )
+        }
+      }
+      debug_assert(cards == 1, "\{mode} \{tone}: one palette card drawn (got \{cards})")
+      // Nothing of the old acrylic (white at 0.95, #1A1A1A at 0.92) is left on any node.
+      for d in t.drawn() {
+        debug_assert(d.ground != 0xFFFFFFF2L && d.ground != 0x1A1A1AEBL, "\{mode} \{tone}: a node still has the translucent palette ground")
+      }
+      t.dispose()
+    }
+  }
+}

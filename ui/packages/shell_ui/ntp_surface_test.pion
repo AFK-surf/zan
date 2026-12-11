@@ -198,7 +198,7 @@ test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast
   t_short.dispose()
 }
 
-test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AEB) even while process-global lg::is_dark is false" {
+test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) even while process-global lg::is_dark is false" {
   lg::set_dark(Some(false))
   let dark_sig = signals::signal(true)
   let sug = signals::signal_by(
@@ -237,22 +237,22 @@ test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AEB) ev
   let mut saw_dark_card = false
   for dr in t.drawn_rects() {
     let (dx, dy, dw, dh, fill) = dr
-    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0x1A1A1AEBL {
+    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0x1A1A1AFFL {
       saw_dark_card = true
     }
   }
-  debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar ground 0x1A1A1AEB even when global lg::is_dark() is false")
+  debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar ground 0x1A1A1AFF even when global lg::is_dark() is false")
   debug_assert(t.contrast_faults().length() == 0, "per-surface Dark Command Bar contrast_faults == 0 under global Light")
   dark_sig.set(false)
   t.draw()
   let mut saw_light_card = false
   for dr in t.drawn_rects() {
     let (dx, dy, dw, dh, fill) = dr
-    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0xFFFFFFF2L {
+    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0xFFFFFFFFL {
       saw_light_card = true
     }
   }
-  debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light 0xFFFFFFF2 with contrast=0")
+  debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light 0xFFFFFFFF with contrast=0")
   t.dispose()
 
   // PR #164 R1 P2/P3: Dark NTP with 20 scrolled rows + Keyboard Hints focused under global Light keeps white scrollbar thumb (0xFFFFFF42) and dark focus ring (0x0A84FF)!
@@ -557,7 +557,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     let mut lr = 0L
     let mut rr = 0L
     for r in t_sib.drawn_rects() {
-      if r.4 == 0x1A1A1AEBL || r.4 == 0xFFFFFFF2L {
+      if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
         if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
       }
       if r.2 > 100.0 && r.3 == 1.0 {
@@ -574,8 +574,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
   t_sib.dispose()
   lg::set_dark(None)
   debug_assert(
-    sib_before == (0x1A1A1AEBL, 0xFFFFFFF2L, 0xFFFFFF14L, 0x00000012L) &&
-      sib_flipped == (0xFFFFFFF2L, 0x1A1A1AEBL, 0x00000012L, 0xFFFFFF14L) &&
+    sib_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
+      sib_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
       sib_after == sib_flipped,
     "sibling palette panels/rules with omitted dark_by must follow lg::provide_dark_by and ignore global lg::set_dark",
   )
@@ -605,7 +605,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
     let mut lr = 0L
     let mut rr = 0L
     for r in t_exp.drawn_rects() {
-      if r.4 == 0x1A1A1AEBL || r.4 == 0xFFFFFFF2L {
+      if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
         if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
       }
       if r.2 > 100.0 && r.3 == 1.0 {
@@ -622,8 +622,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
   t_exp.dispose()
   lg::set_dark(None)
   debug_assert(
-    exp_before == (0x1A1A1AEBL, 0xFFFFFFF2L, 0xFFFFFF14L, 0x00000012L) &&
-      exp_flipped == (0xFFFFFFF2L, 0x1A1A1AEBL, 0x00000012L, 0xFFFFFF14L) &&
+    exp_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
+      exp_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
       exp_after == exp_flipped,
     "explicit dark_by on shell_palette_panel must provide dark theme to default child controls",
   )
