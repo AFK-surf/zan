@@ -14,6 +14,7 @@ import "lg"
 import "proto"
 import "shell_ui"
 import "signals"
+import "strs"
 import "ui"
 import "view"
 
@@ -625,11 +626,10 @@ fn ov_dispatch_omni_submit(
       let trimmed = raw_q.trim()
       let intent = store.overlay_intent.untracked()
       if intent == "newTab" {
-        if trimmed == "" {
-          (store.invoke)("createTab", "{}")
-        } else {
-          (store.invoke)("createTab", json_obj_str("url", trimmed))
+        if strs::trim_space(trimmed) == "" {
+          return
         }
+        (store.invoke)("createTab", json_obj_str("url", trimmed))
         ov_close(store)
       } else {
         if trimmed != "" {
