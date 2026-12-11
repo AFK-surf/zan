@@ -16,9 +16,11 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #if defined(_WIN32)
-#include <knownfolders.h>
-#include <shlobj.h>
 #include <windows.h>
+
+#include <knownfolders.h>
+#include <objbase.h>
+#include <shlobj.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
