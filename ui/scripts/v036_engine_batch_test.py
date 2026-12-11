@@ -6,6 +6,8 @@ Extracts and runs REAL production code from:
      - `OnTabPinnedStateChanged` compiled under BOTH `CHROME_VERSION_MAJOR=159`
        (`TabInterface*, int`) and `CHROME_VERSION_MAJOR=160` (`tabs::TabHandle`)
        verifying exact `override` signature + snapshot push.
+     - M160 audio-only notifications publish the current mute and audible bits
+       for a changed background tab, without a selection or command event.
   2. `zan_shell_view.cc`:
      - `ZanShellView::CopyCurrentUrl` + `OnCopyCurrentUrlVerified` compiled under
        BOTH desktop (`IS_CHROMEOS=0`) and ChromeOS (`IS_CHROMEOS=1`), verifying:
@@ -56,55 +58,174 @@ COPY_CURRENT_URL_FN = take(
 
 
 def make_m160_pin_harness() -> str:
-    return f"""
+    general = take(SIDEBAR_CC, "void ZanInvarSidebar::OnTabChangedAt(", "#if CHROME_VERSION_MAJOR")
+    push = take(SIDEBAR_CC, "void ZanInvarSidebar::PushSnapshot()", "std::string ZanInvarSidebar::GetFaviconScopeKey")
+    schedule = take(SIDEBAR_CC, "void ZanInvarSidebar::ScheduleCoalescedSnapshot()", "void ZanInvarSidebar::OnTabStripModelChanged")
+    return r"""
+#include <array>
 #include <cassert>
+#include <functional>
 #include <iostream>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
-namespace tabs {{
-class TabInterface {{}};
-class TabHandle {{
+#define BUILDFLAG(X) 0
+#define FROM_HERE 0
+
+namespace base {
+using DictValue = std::string;
+std::optional<std::string> WriteJson(const DictValue& v) { return v; }
+int Milliseconds(int value) { return value; }
+template<class T> auto BindOnce(void (T::*method)(), T* target) {
+  return [=] { (target->*method)(); };
+}
+}
+
+struct FakeTimer {
+  std::function<void()> pending;
+  int starts = 0;
+  void Start(int, int ms, std::function<void()> cb) {
+    assert(ms == 16);
+    ++starts;
+    pending = std::move(cb);
+  }
+  void Stop() { pending = nullptr; }
+  void Fire() { if (auto cb = std::exchange(pending, nullptr)) cb(); }
+};
+
+struct ZanInvarLoader {
+  std::vector<std::string> snapshots;
+  static ZanInvarLoader* Get() { static ZanInvarLoader loader; return &loader; }
+  bool is_loaded() { return true; }
+  auto push_snapshot() {
+    return [this](int, const char* data, uint32_t len) { snapshots.emplace_back(data, len); };
+  }
+};
+
+namespace tabs {
+struct AudioState {
+  bool audible = false;
+  bool muted = false;
+};
+struct TabInterface { AudioState audio; TabInterface* GetContents() { return this; } };
+class TabHandle {
  public:
-  explicit TabHandle(TabInterface* t) : t_(t) {{}}
-  TabInterface* Get() const {{ return t_; }}
+  explicit TabHandle(TabInterface* t) : t_(t) {}
+  TabInterface* Get() const { return t_; }
  private:
   TabInterface* t_;
-}};
-}}  // namespace tabs
+};
+}  // namespace tabs
 
-class TabStripModelObserver {{
+class TabStripModelObserver {
  public:
   virtual ~TabStripModelObserver() = default;
 #if CHROME_VERSION_MAJOR >= 160
-  virtual void OnTabPinnedStateChanged(tabs::TabHandle) {{}}
+  virtual void OnTabPinnedStateChanged(tabs::TabHandle) {}
+  virtual void OnTabAudioChanged(tabs::TabInterface*) {}
 #else
-  virtual void OnTabPinnedStateChanged(tabs::TabInterface*, int) {{}}
+  virtual void OnTabPinnedStateChanged(tabs::TabInterface*, int) {}
 #endif
-}};
+};
 
-class ZanInvarSidebar : public TabStripModelObserver {{
+enum class TabChangeType { kAll };
+class ZanInvarSidebar : public TabStripModelObserver {
  public:
-  int push_count_ = 0;
-  void PushSnapshot() {{ ++push_count_; }}
-{PIN_HDR_BLOCK.group(0)}
-}};
+  std::array<tabs::TabInterface, 3> tabs{};
+  int builds = 0;
+  base::DictValue BuildSnapshot() {
+    ++builds;
+    std::string rows;
+    for (const auto& tab : tabs) {
+      rows += tab.audio.audible ? '1' : '0';
+      rows += tab.audio.muted ? '1' : '0';
+    }
+    return rows;
+  }
+  int surface_id_ = 1;
+  zan::ZanSnapshotGate snapshot_gate_;
+  FakeTimer snapshot_coalesce_timer_;
+  struct Shell { void NotifyOverlaySnapshotUpdated(const base::DictValue&) {} };
+  Shell* shell_view_ = nullptr;
+  struct WeakFactory {
+    ZanInvarSidebar* sidebar;
+    ZanInvarSidebar* GetWeakPtr() { return sidebar; }
+  } weak_factory_{this};
+  int GetFaviconScopeKey() { return 0; }
+  bool SyncFaviconForWebContents(tabs::TabInterface*, int) { return false; }
+  void PushSnapshot();
+  void ScheduleCoalescedSnapshot();
+  void OnTabChangedAt(tabs::TabInterface*, TabChangeType);
+""" + PIN_HDR_BLOCK.group(0) + "};\n" + push + schedule + general + PIN_CC_BLOCK.group(0) + r"""
 
-{PIN_CC_BLOCK.group(0)}
-
-int main() {{
+int main() {
   ZanInvarSidebar sidebar;
-  tabs::TabInterface tab;
+  auto& tabs = sidebar.tabs;
+  auto& snapshots = ZanInvarLoader::Get()->snapshots;
   TabStripModelObserver* obs = &sidebar;
 #if CHROME_VERSION_MAJOR >= 160
-  obs->OnTabPinnedStateChanged(tabs::TabHandle(&tab));
+  obs->OnTabPinnedStateChanged(tabs::TabHandle(&tabs[0]));
   obs->OnTabPinnedStateChanged(tabs::TabHandle(nullptr));
 #else
-  obs->OnTabPinnedStateChanged(&tab, 0);
+  obs->OnTabPinnedStateChanged(&tabs[0], 0);
   obs->OnTabPinnedStateChanged(nullptr, 0);
 #endif
-  assert(sidebar.push_count_ == 2);
-  std::cout << "ON_TAB_PINNED_M" << CHROME_VERSION_MAJOR << "_PASS\\n";
-  return 0;
-}}
+  assert(sidebar.builds == 2);
+  assert(snapshots == std::vector<std::string>{"000000"});
+
+#if CHROME_VERSION_MAJOR >= 160
+  sidebar.builds = 0;
+  snapshots.clear();
+  auto& timer = sidebar.snapshot_coalesce_timer_;
+  // M160 processes general and audio invalidations together on navigation.
+  for (auto& tab : tabs) {
+    sidebar.OnTabChangedAt(&tab, TabChangeType::kAll);
+    obs->OnTabAudioChanged(&tab);
+  }
+  tabs[0].audio.muted = true;
+  obs->OnTabAudioChanged(&tabs[0]);
+  tabs[1].audio = {true, true};
+  obs->OnTabAudioChanged(&tabs[1]);
+  tabs[2].audio.audible = true;
+  obs->OnTabAudioChanged(&tabs[2]);
+  timer.Fire();
+  std::cout << "Mixed notifications: builds=" << sidebar.builds
+            << " timer starts=" << timer.starts << std::endl;
+  assert(sidebar.builds == 1 && timer.starts == 1);
+  assert(snapshots == std::vector<std::string>{"011110"});
+
+  // Even if JSON deduplication drops a quiet batch, construction costs count.
+  for (auto& tab : tabs) {
+    sidebar.OnTabChangedAt(&tab, TabChangeType::kAll);
+    obs->OnTabAudioChanged(&tab);
+  }
+  assert(sidebar.builds == 1);
+  timer.Fire();
+  assert(sidebar.builds == 2 && timer.starts == 2 && snapshots.size() == 1);
+
+  // Audio-only transitions on a background tab need no RPC or selection event.
+  const std::vector<tabs::AudioState> transitions = {
+      {false, true}, {false, false}, {true, false}, {true, true}, {false, true}, {false, false}};
+  snapshots.clear();
+  for (auto state : transitions) {
+    tabs[2].audio = state;
+    obs->OnTabAudioChanged(&tabs[2]);
+    timer.Fire();
+  }
+  const std::vector<std::string> expected = {
+      "011101", "011100", "011110", "011111", "011101", "011100"};
+  assert(snapshots == expected);
+  assert(sidebar.builds == 8 && timer.starts == 8);
+  sidebar.OnTabChangedAt(&tabs[0], TabChangeType::kAll);
+  assert(sidebar.builds == 8);
+  timer.Fire();
+  assert(sidebar.builds == 9 && timer.starts == 9 && snapshots == expected);
+#endif
+  std::cout << "ON_TAB_PINNED_M" << CHROME_VERSION_MAJOR << "_PASS\n";
+}
 """
 
 

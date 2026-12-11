@@ -129,6 +129,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                       TabChangeType change_type) override;
 #if CHROME_VERSION_MAJOR >= 160
   void OnTabPinnedStateChanged(tabs::TabHandle tab) override;
+  void OnTabAudioChanged(tabs::TabInterface* tab) override;
 #else
   void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
 #endif
@@ -196,7 +197,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                 bool copied);
   void CancelPendingArchive(int tab_id);
   void RebindActiveSecurityObserver();
-  void OnActiveSecurityStateChanged();
+  void ScheduleCoalescedSnapshot();
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
   void OnOmniboxResults(const std::string& profile_id,
