@@ -1,6 +1,7 @@
 #pragma once
 #include "frame_store.hpp"
 #include <functional>
+#include <atomic>
 
 namespace frame_log {
 fs::path user_data_dir();
@@ -19,7 +20,8 @@ class Recorder {
  public:
   Recorder() { std::thread([this] { run(); }).detach(); }
 
-  void frame(Frame frame) {
+  template<class Row>
+  void frame(Row frame) {
     std::lock_guard<std::mutex> guard(lock_);
     if (queue_.size() >= kQueueLimit) {
       ++lost_;
@@ -35,16 +37,27 @@ class Recorder {
     wake_.notify_one();
   }
 
+  void setup(const char* path, uint32_t capabilities) {
+    std::lock_guard<std::mutex> guard(lock_);
+#if defined(__cpp_char8_t)
+    std::u8string utf8;
+    if (path) for (const unsigned char c : std::string_view(path)) utf8.push_back(static_cast<char8_t>(c));
+    crash_dir_ = fs::path(utf8);
+#else
+    crash_dir_ = path ? fs::u8path(path) : fs::path();
+#endif
+    capabilities_ = capabilities;
+  }
   void prepare(int sid, std::string version, int scale, int hz) {
     std::lock_guard<std::mutex> guard(lock_);
     auto request = std::make_shared<Preview>();
     slots_.at(sid) = request;
-    queue_.push_back([this, request, version, scale, hz](Store& store) {
+    queue_.push_back([this, request, version, scale, hz, dir = crash_dir_, caps = capabilities_](Store& store) {
       std::shared_ptr<const Snapshot> snapshot;
       try {
         uint64_t lost;
         { std::lock_guard<std::mutex> guard(lock_); lost = lost_; }
-        snapshot = std::make_shared<Snapshot>(store.snapshot(now_ms(), version, os_version(), scale, hz, lost));
+        snapshot = std::make_shared<Snapshot>(store.snapshot(now_ms(), version, os_version(), scale, hz, lost, caps, dir));
       } catch (const std::exception&) {}
       std::lock_guard<std::mutex> guard(lock_);
       request->snapshot = snapshot;
@@ -115,6 +128,8 @@ class Recorder {
   std::deque<std::function<void(Store&)>> queue_;
   std::array<std::shared_ptr<Preview>, 32> slots_;
   uint64_t lost_ = 0;
+  uint32_t capabilities_ = 0;
+  fs::path crash_dir_;
 };
 
 inline Recorder& recorder() {
@@ -148,4 +163,36 @@ extern "C" void zan_diag_save(int sid) {
 }
 extern "C" void zan_diag_forget(int sid) {
   if (frame_log::slot(sid)) frame_log::recorder().forget(sid);
+}
+
+
+#if defined(_WIN32)
+#define ZAN_DIAG_EXPORT __declspec(dllexport)
+#else
+#define ZAN_DIAG_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" ZAN_DIAG_EXPORT void zan_diag_setup_v1(const char* path, uint32_t capabilities) {
+  frame_log::recorder().setup(path, capabilities);
+}
+extern "C" ZAN_DIAG_EXPORT void zan_diag_event_v1(const ZanDiagEvent* input) {
+  if (!input) return;
+  frame_log::EngineEvent event{};
+  static_cast<ZanDiagEvent&>(event) = *input;
+  if (event.valid()) frame_log::recorder().frame(event);
+}
+
+namespace frame_log {
+inline std::atomic<uint64_t> scene{0};
+inline uint64_t steady_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+extern "C" ZAN_DIAG_EXPORT void zan_diag_mark_v1(uint32_t action) {
+  if (action && action < std::size(frame_log::actions))
+    frame_log::scene.store((frame_log::steady_ms() << 8) | action, std::memory_order_relaxed);
+}
+extern "C" ZAN_DIAG_EXPORT uint32_t zan_diag_action_v1() {
+  const auto packed = frame_log::scene.load(std::memory_order_relaxed);
+  return frame_log::steady_ms() - (packed >> 8) <= 2000 ? packed & 255 : 0;
 }

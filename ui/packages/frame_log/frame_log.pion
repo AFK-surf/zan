@@ -15,3 +15,5 @@ pub fn prepare(sid : Int, version : String, scale : Int, hz : Int) -> Unit {
 pub fn message(sid : Int) -> String {
   cstr_to_str(message_native(sid))
 }
+
+pub extern "C" fn mark(action : Int) -> Unit = "zan_diag_mark_v1"

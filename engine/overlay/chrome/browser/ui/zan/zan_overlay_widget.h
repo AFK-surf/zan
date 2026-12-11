@@ -25,6 +25,7 @@ class View;
 
 namespace zan {
 
+class HeartbeatWindow;
 class ZanInvarSidebar;
 class ZanPeekWidget;
 
@@ -105,6 +106,7 @@ class ZanOverlayWidget : public views::WidgetObserver {
   const std::string window_id_;
 
   std::unique_ptr<views::Widget> widget_;
+  std::unique_ptr<HeartbeatWindow> heartbeat_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   raw_ptr<ZanInvarSidebar> invar_sidebar_ = nullptr;
   int32_t invar_surface_id_ = -1;
