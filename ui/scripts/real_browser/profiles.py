@@ -13,6 +13,7 @@ import time
 import websocket
 
 from crashpad import environment, no_dumps, verify_handler
+from sidebar_navigation import exercise as exercise_sidebar_navigation
 from runtime_inventory import ActionTrace, check_receipts
 
 TRACE = ActionTrace()
@@ -303,6 +304,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)
         with launch(exe, profile, lib) as browser:
+            exercise_sidebar_navigation(browser, until)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
