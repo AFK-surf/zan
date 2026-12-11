@@ -27,6 +27,7 @@
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "ui/base/base_window.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
@@ -482,6 +483,10 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
   }
 
   active_profile_ = target_profile;
+  // Withdraw the host's omnibox before presenting or focusing member content.
+  if (!IsTopToolbarHiddenForBrowser(host_)) {
+    SetTopToolbarVisible(host_, false);
+  }
   if (views::Widget* mw = WidgetForBrowser(member)) {
     const gfx::Rect bounds = GetHostContentBoundsInScreen();
     if (!bounds.IsEmpty()) {

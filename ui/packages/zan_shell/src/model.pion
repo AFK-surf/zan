@@ -190,6 +190,8 @@ pub struct SidebarSnapshot {
   pub can_go_back : Bool
   pub can_go_forward : Bool
   pub top_toolbar_visible : Bool
+  pub top_toolbar_preferred_visible : Bool
+  pub top_toolbar_requires_own_window : Bool
   pub sidebar_expand_on_hover : Bool
   pub split_active : Bool
   pub sidebar_width : Int
@@ -225,6 +227,8 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     can_go_back: false,
     can_go_forward: false,
     top_toolbar_visible: false,
+    top_toolbar_preferred_visible: false,
+    top_toolbar_requires_own_window: false,
     sidebar_expand_on_hover: false,
     split_active: false,
     sidebar_width: 240,
@@ -1137,6 +1141,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut can_go_back = false
   let mut can_go_forward = false
   let mut top_toolbar_visible = false
+  let mut top_toolbar_preferred_visible : Option[Bool] = None
+  let mut top_toolbar_requires_own_window = false
   let mut sidebar_expand_on_hover = false
   let mut split_active = false
   let mut sidebar_width = 240
@@ -1176,6 +1182,8 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "canGoBack") { can_go_back = sj_read_bool(j, false) }
     else if sj_key_eq(j, "canGoForward") { can_go_forward = sj_read_bool(j, false) }
     else if sj_key_eq(j, "topToolbarVisible") { top_toolbar_visible = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "topToolbarPreferredVisible") { top_toolbar_preferred_visible = Some(sj_read_bool(j, false)) }
+    else if sj_key_eq(j, "topToolbarRequiresOwnWindow") { top_toolbar_requires_own_window = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarExpandOnHover") { sidebar_expand_on_hover = sj_read_bool(j, false) }
     else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
@@ -1231,6 +1239,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width,
+    top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
@@ -1426,6 +1435,8 @@ pub struct SidebarStore {
   pub can_go_back : signals::Signal[Bool]
   pub can_go_forward : signals::Signal[Bool]
   pub top_toolbar_visible : signals::Signal[Bool]
+  pub top_toolbar_preferred_visible : signals::Signal[Bool]
+  pub top_toolbar_requires_own_window : signals::Signal[Bool]
   pub sidebar_expand_on_hover : signals::Signal[Bool]
   pub split_active : signals::Signal[Bool]
   pub archive_drawer_open : signals::Signal[Bool]
@@ -1536,6 +1547,8 @@ pub fn SidebarStore::new(
     can_go_back: signals::signal(false),
     can_go_forward: signals::signal(false),
     top_toolbar_visible: signals::signal(false),
+    top_toolbar_preferred_visible: signals::signal(false),
+    top_toolbar_requires_own_window: signals::signal(false),
     sidebar_expand_on_hover: signals::signal(false),
     split_active: signals::signal(false),
     archive_drawer_open: signals::signal(false),
@@ -2550,6 +2563,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   self.can_go_back.set(snap.can_go_back)
   self.can_go_forward.set(snap.can_go_forward)
   self.top_toolbar_visible.set(snap.top_toolbar_visible)
+  self.top_toolbar_preferred_visible.set(snap.top_toolbar_preferred_visible)
+  self.top_toolbar_requires_own_window.set(snap.top_toolbar_requires_own_window)
   self.sidebar_expand_on_hover.set(snap.sidebar_expand_on_hover)
   self.split_active.set(snap.split_active)
   if snap.extensions != self.extensions.untracked() {
