@@ -1534,7 +1534,7 @@ test "collapsed Chromium snapshot clears occupied sidebar width (240 -> 0 -> 240
   debug_assert(center == 600.0, "expected collapsed overlay center 600.0, got \{center}")
 
   store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":126}"))
-  debug_assert(store.sidebar_width.untracked() == 0 && store.sidebar_occupies_space.untracked(), "narrow sidebar occupies space while overlay keeps its previous width")
+  debug_assert(store.sidebar_width.untracked() == 0 && store.sidebar_pinned.untracked(), "narrow sidebar occupies space while overlay keeps its previous width")
   store.apply_snapshot(parse_snapshot_json("{\"sidebarWidth\":0}"))
   debug_assert(store.sidebar_width.untracked() == 0, "flyout after minimum docked width")
 
@@ -1555,6 +1555,30 @@ test "minimum docked width restores the two DIP trailing inset after a flyout" {
     debug_assert(gap == (if width == 0 { 8.0 } else { 2.0 }), "host \{width}, row right gap \{gap}")
   }
   t.dispose()
+}
+
+test "sidebar presentation changes the painted row on the first draw" {
+  for platform in [0, 3] {
+    let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=398.0, h=640.0, theme=lg::ui_theme, platform=platform)
+    // The logical occupied width can lead or lag the native card.
+    for sample in [("pinned",400,398,2), ("floating",400,232,8), ("floating",0,232,8),
+                   ("pinned",0,235,2), ("pinned",126,121,2), ("pinned",0,398,2),
+                   ("floating",126,232,8), ("pinned",126,235,2)] {
+      let (presentation, occupied, child, inset) = sample
+      store.apply_snapshot(parse_snapshot_json("{\"activeTabId\":1,\"tabs\":[{\"id\":1,\"title\":\"Selected\",\"url\":\"https://example.com\"}],\"sidebarWidth\":\{occupied},\"sidebarPresentation\":\"\{presentation}\"}"))
+      t.resize(child.to_double(), 640.0)
+      t.draw()
+      let row = t.get(view::Role::Button, label="Selected").rect
+      let mut painted = 0.0
+      for rect in t.drawn_rects() {
+          let (x, y, w, h, _) = rect
+        if x == 8.0 && h == 36.0 && y >= row.1 - 2.0 && y < row.1 + row.3 && w > painted { painted = w }
+      }
+      debug_assert(painted == (child - 8 - inset).to_double(), "\{presentation} first draw: \{painted}")
+    }
+    t.dispose()
+  }
 }
 
 test "sidebar drag region ends at Back in both presentations" {

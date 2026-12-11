@@ -690,6 +690,10 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) ->
     shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text()
     radius_body = shell_src[shell_src.index("void ZanShellView::SetFlyoutLayoutActive("):
                             shell_src.index("bool ZanShellView::IsPointInDraggableRegion(")]
+    sidebar_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text()
+    bounds_changed = sidebar_src.split("void ZanInvarSidebar::OnHostBoundsChanged()", 1)[1]
+    dirty_start = bounds_changed.index("      if (legacy_snapshot_dirty_) {")
+    dirty_replay = bounds_changed[dirty_start:bounds_changed.index(" else {", dirty_start)]
     probe = r'''
 #include <algorithm>
 #include <array>
@@ -747,7 +751,22 @@ bool IsShellEnabled() { return true; }
 bool IsMemberBrowser(const void*) { return false; }
 
 struct MockSidebar {
-  int top = 0, bottom = 0;
+  int top = 0, bottom = 0, pushes = 0;
+  const bool* card_active = nullptr;
+  bool published_floating = true;
+  bool legacy_snapshot_dirty_ = false;
+  int attempts = 0;
+  ZanSnapshotGate snapshot_gate_{};
+  void ReplayDirtyLegacySnapshot() {
+''' + dirty_replay + r'''
+  }
+  void PushSnapshot() {
+    ++attempts;
+    if (!snapshot_gate_.ShouldPush(*card_active ? "floating" : "pinned"))
+      return;
+    published_floating = *card_active;
+    ++pushes;
+  }
   void SetFlyoutCornerRadii(int t, int b) { top = t; bottom = b; }
 };
 }  // namespace zan
@@ -769,11 +788,12 @@ class ZanShellView {
   void SetFlyoutCornerRadii(int, int, ShadowFrameView*);
   void SyncWinFlyoutTextureHost(ShadowFrameView* = nullptr) {
     ++win_texture_sync_calls;
+    if (!flyout_layout_active_) sidebar.ReplayDirtyLegacySnapshot();
   }
   bool flyout_layout_active_ = true, visible_ = true;
   int flyout_top_corner_radius_dip_ = 0, flyout_bottom_corner_radius_dip_ = 0;
   int win_texture_sync_calls = 0;
-  MockSidebar sidebar;
+  MockSidebar sidebar{.card_active = &flyout_layout_active_};
   MockSidebar* invar_sidebar_ = &sidebar;
 };
 ''' + radius_body + r'''
@@ -950,8 +970,11 @@ int main() {
     assert(shadow.tl == card.top && shadow.tr == card.top &&
            shadow.bl == card.bottom && shadow.br == card.bottom);
 
-    // Pinning updates both surfaces immediately, before the next layout.
+    // The fallback to HWND replays the dirty snapshot before the setter publishes.
+    bv.vts.shell.sidebar.legacy_snapshot_dirty_ = true;
     bv.vts.shell.SetFlyoutLayoutActive(false, bv.vts.shadow_frame());
+    assert(!card.legacy_snapshot_dirty_ && card.attempts == 2);
+    assert(!card.published_floating && card.pushes == 1);
     assert(card.top == 0 && card.bottom == 0);
     assert(shadow.tl == 0 && shadow.tr == 0 && shadow.bl == 0 && shadow.br == 0);
     for (int stock_radius : {8, 6, 4, 2, 0}) {
@@ -960,6 +983,11 @@ int main() {
       assert(shadow.tl == card.top && shadow.tr == card.top &&
              shadow.bl == card.bottom && shadow.br == card.bottom);
     }
+    assert(card.pushes == 1);
+    bv.vts.shell.SetFlyoutLayoutActive(true, bv.vts.shadow_frame());
+    assert(card.published_floating && card.pushes == 2);
+    bv.vts.shell.SetFlyoutLayoutActive(false, bv.vts.shadow_frame());
+    assert(!card.published_floating && card.pushes == 3);
     bv.vts.shell.visible_ = false;
     bv.RunFrame({12, 12}, false);
     assert(bv.vts.shell.sidebar.top == 0 && bv.vts.shell.sidebar.bottom == 0);

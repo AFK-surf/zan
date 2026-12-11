@@ -224,6 +224,7 @@ pub struct SidebarSnapshot {
   pub sidebar_expand_on_hover : Bool
   pub split_active : Bool
   pub sidebar_width : Int
+  pub sidebar_presentation : String
   pub top_inset : Int
   pub leading_inset : Int
   pub overlay : OverlayState
@@ -262,6 +263,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     sidebar_expand_on_hover: false,
     split_active: false,
     sidebar_width: 240,
+    sidebar_presentation: "",
     top_inset: 0,
     leading_inset: 0,
     overlay: OverlayState::closed(),
@@ -1215,6 +1217,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut top_toolbar_requires_own_window = false
   let mut sidebar_expand_on_hover = false
   let mut split_active = false
+  let mut sidebar_presentation = ""
   let mut sidebar_width = 240
   let mut top_inset = 0
   let mut leading_inset = 0
@@ -1257,6 +1260,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "topToolbarRequiresOwnWindow") { top_toolbar_requires_own_window = sj_read_bool(j, false) }
     else if sj_key_eq(j, "sidebarExpandOnHover") { sidebar_expand_on_hover = sj_read_bool(j, false) }
     else if sj_key_eq(j, "splitActive") { split_active = sj_read_bool(j, false) }
+    else if sj_key_eq(j, "sidebarPresentation") { sidebar_presentation = sj_read_str(j, "") }
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "topInset") { top_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
@@ -1310,7 +1314,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level, can_go_back, can_go_forward,
-    top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width,
+    top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation,
     top_toolbar_preferred_visible: top_toolbar_preferred_visible.unwrap_or(top_toolbar_visible), top_toolbar_requires_own_window,
     top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
     extensions, update_status, downloads, profiles, spaces, favorites, folders,
@@ -1530,7 +1534,7 @@ pub struct SidebarStore {
   pub confirm_delete_space_id : signals::Signal[String]
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
-  sidebar_occupies_space : signals::Signal[Bool]
+  sidebar_pinned : signals::Signal[Bool]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
   pub overlay_intent : signals::Signal[String]
@@ -1643,7 +1647,7 @@ pub fn SidebarStore::new(
     confirm_delete_space_id: signals::signal(""),
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
-    sidebar_occupies_space: signals::signal(true),
+    sidebar_pinned: signals::signal(true),
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
     overlay_intent: signals::signal("command"),
@@ -2653,8 +2657,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if self.downloads.untracked() != snap.downloads {
     self.downloads.set(snap.downloads)
   }
-  if snap.sidebar_width >= 0 {
-    self.sidebar_occupies_space.set(snap.sidebar_width > 0)
+  match snap.sidebar_presentation {
+    "pinned" => self.sidebar_pinned.set(true)
+    "floating" => self.sidebar_pinned.set(false)
+    _ => if snap.sidebar_width >= 0 { self.sidebar_pinned.set(snap.sidebar_width > 0) }
   }
   if snap.sidebar_width == 0 || snap.sidebar_width >= 160 {
     self.sidebar_width.set(snap.sidebar_width)

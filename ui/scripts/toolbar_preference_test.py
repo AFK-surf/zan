@@ -244,7 +244,11 @@ start = bind_call("bool ZanInvarSidebar::Init()", "bool ZanInvarSidebar::OnAdded
 # not deliver the new profile's fields to an already-open Settings panel.
 switch_method = method("OnActiveProfileChanged")
 switch = switch_method[switch_method.index("  BindTopToolbarPreference("):switch_method.rindex("}")]
-fields = SRC[SRC.index('  snap.Set("topToolbarVisible"'):SRC.index('  snap.Set("sidebarWidth"')]
+toolbar_fields = ("topToolbarVisible", "topToolbarPreferredVisible", "topToolbarRequiresOwnWindow")
+fields = "\n".join(
+    re.search(rf'^  snap\.Set\("{field}",[^;]+;', SRC, re.M).group()
+    for field in toolbar_fields
+)
 helper = re.search(r"PrefService\* TopToolbarPrefsFor\(Profile\* profile\) \{.*?\n}", SRC, re.S).group()
 code = (HARNESS.replace("PROFILE_PREFS", helper).replace("TOOLBAR_FIELDS", fields).replace("START_BINDING", start).replace("SWITCH_BINDING", switch)
         .replace("KEY", key.group()).replace("RPC", rpc).replace("BINDING", "\n".join(methods)))
