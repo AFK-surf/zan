@@ -1,6 +1,8 @@
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 
+#include <algorithm>
 #include <optional>
+#include <utility>
 
 #include "base/functional/bind.h"
 #include "base/i18n/rtl.h"
@@ -19,6 +21,7 @@
 #endif
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
@@ -48,7 +51,6 @@
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
-#include "ui/views/controls/resize_area_delegate.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
@@ -66,10 +68,10 @@ bool IsHostShowingMember(BrowserWindowInterface* host) {
 ZanShellView::ZanShellView(
     BrowserWindowInterface* browser,
     tabs::VerticalTabStripStateController* state_controller,
-    views::ResizeAreaDelegate* resize_delegate)
+    base::RepeatingCallback<void(int)> set_user_width)
     : browser_(browser),
       state_controller_(state_controller),
-      resize_delegate_(resize_delegate),
+      set_user_width_(std::move(set_user_width)),
       window_id_(base::NumberToString(browser->GetSessionID().id())) {
   SetID(kZanShellViewId);
   SetBackground(nullptr);
@@ -359,17 +361,15 @@ void ZanShellView::SetToolbarHeightInset(int toolbar_height) {
   SyncInsets();
 }
 
-bool ZanShellView::ResizeSidebarToWidth(int width) {
-  if (!resize_delegate_ || !parent()) {
-    return false;
+std::optional<int> ZanShellView::ResizeSidebarToWidth(int width) {
+  if (!set_user_width_ || !state_controller_ || !parent() || parent()->width() <= 0) {
+    return std::nullopt;
   }
-  const int current_width = parent()->width();
-  if (current_width <= 0) {
-    return false;
-  }
+  const int target = std::clamp(width, tabs::kVerticalTabStripUncollapsedMinWidth,
+                                tabs::kVerticalTabStripUncollapsedMaxWidth);
   ZanInvarLoader::Get()->MarkAction(4);
-  resize_delegate_->OnResize(width - current_width, /*done_resizing=*/true);
-  return true;
+  set_user_width_.Run(target);
+  return state_controller_->GetUncollapsedWidth();
 }
 
 views::View* ZanShellView::PrepareExtensionPopupAnchor(int x,

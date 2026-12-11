@@ -101,7 +101,17 @@ try {
     const method = code.slice(start, code.indexOf("\n}", start) + 2);
     const src = path.join(work, `docked-${index}.cc`);
     const exe = path.join(work, `docked-${index}`);
-    fs.writeFileSync(src, fixture.replace("ON_RESIZE_DEFINITION", () => method));
+    const cls = code.match(/class ZanSidebarResizeArea : public views::ResizeArea \{[\s\S]*?BEGIN_METADATA\(ZanSidebarResizeArea\)\nEND_METADATA/);
+    if (index === 1 && !cls) throw new Error("Missing floating handle or metadata");
+    const shell = fs.readFileSync(path.join(repoDir, "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc"), "utf8");
+    const setter = shell.match(/std::optional<int> ZanShellView::ResizeSidebarToWidth\(int width\) \{[\s\S]*?\n\}/);
+    const callback = patchedVts.match(/\[\]\(VerticalTabStripRegionView\* vts, int width\) \{([\s\S]*?)\n        \},/);
+    if (!callback || !setter) throw new Error("Missing absolute RPC setter");
+    const area = cls ? "#define ZAN_FLOATING_HANDLE\n" + cls[0] : "";
+    fs.writeFileSync(src, fixture.replace("RESIZE_AREA_DEFINITION", () => area)
+      .replace("ON_RESIZE_DEFINITION", () => method)
+      .replace("WIDTH_RPC_METHOD", () => setter[0])
+      .replace("WIDTH_RPC_CALLBACK", () => callback[1]));
     execFileSync(process.env.CXX || "c++", ["-std=c++20", src, "-o", exe]);
     return execFileSync(exe, { encoding: "utf8" });
   });

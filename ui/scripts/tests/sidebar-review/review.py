@@ -26,6 +26,11 @@ def cold(root,out,source,cache):
     if tag!='160.0.8195.19':raise ValueError(f'M160 fixture expects 160.0.8195.19, received {tag}')
     script=root/'engine/scripts/apply-patches.mjs'
     files=set(re.findall(r'patchFile\(\s*"([^"]+)"',script.read_text()))|{str(AREA),'chrome/VERSION'}
+    # Later versions also read sources they do not patch before applying anything.
+    probe=root/'engine/scripts/verify-child-probe-binding.mjs'
+    if probe.exists():
+        files|=set(json.loads(subprocess.check_output(['node','--input-type=module','-e',
+            'import(process.argv[1]).then(m=>console.log(JSON.stringify(m.childProbeSources)))',probe.as_uri()])))
     patched=out/'chromium'; patched.mkdir()
     for rel in sorted(files):
         f=patched/rel; f.parent.mkdir(exist_ok=True,parents=True)

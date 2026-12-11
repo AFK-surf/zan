@@ -26,21 +26,76 @@ struct Controller {
   void SetUncollapsedWidth(int w) { saved = w; ++writes; }
   int GetUncollapsedWidth() const { return saved; }
   void SetIsResizing(bool r) { resizing = r; }
-  void RequestCollapse(bool) { ++collapse_requests; }
+  void RequestCollapse(bool collapse) { ++collapse_requests; if (!collapse) ++pins; }
+  int pins = 0;
 };
 struct Child { void SetIsAnimatingSize(bool) {} void SetVisible(bool) {} };
+struct VerticalTabStripRegionView;
+template<class T> using raw_ptr = T*;
+namespace base {
+template<class T> class AutoReset {
+ public:
+  AutoReset(T* ptr, T value) : ptr_(ptr), saved_(*ptr) { *ptr = value; }
+  ~AutoReset() { *ptr_ = saved_; }
+ private:
+  T* ptr_;
+  T saved_;
+};
+}
+namespace zan { inline bool IsShellEnabled() { return true; } constexpr int kZanShellViewId=1; }
+namespace ui {
+enum class EventType { kGestureTapDown, kGestureScrollBegin, kGestureScrollUpdate, kGestureEnd };
+struct MouseEvent { int amount = 0; };
+struct GestureEvent {
+  EventType kind;
+  int amount;
+  EventType type() const { return kind; }
+};
+}
+namespace zan {
+struct ZanShellView {
+  int w = 0;
+  bool visible = true, floating = false;
+  bool GetVisible() const { return visible; }
+  bool flyout_layout_active() const { return floating; }
+  int width() const { return w; }
+};
+}
+namespace views {
+struct ResizeArea : Child {
+  explicit ResizeArea(VerticalTabStripRegionView* owner) : owner(owner) {}
+  virtual bool OnMousePressed(const ui::MouseEvent&) { return true; }
+  virtual void OnMouseReleased(const ui::MouseEvent&);
+  virtual void OnGestureEvent(ui::GestureEvent*);
+  virtual void OnMouseCaptureLost();
+  bool is_resizing() { return dragging; }
+  VerticalTabStripRegionView* owner;
+  bool dragging = false;
+};
+}
+constexpr int kResizeAreaWidth = 5;
 struct VerticalTabStripRegionView {
   explicit VerticalTabStripRegionView(int user, int cap)
       : controller{user}, target_collapse_state_{false, user}, limit(cap) {}
   Controller controller;
   Controller* state_controller_ = &controller;
   Child child;
-  Child* resize_area_ = &child;
+  bool is_expanded_on_hover_ = false;
+  bool is_expanded_on_hover() const { return is_expanded_on_hover_; }
+  int uncollapsed_width() const { return target_collapse_state_.uncollapsed_width; }
+  zan::ZanShellView shell;
+  zan::ZanShellView* GetViewByID(int) { return &shell; }
+  views::ResizeArea initial_handle{this};
+  struct HandlePtr {
+    views::ResizeArea* ptr;
+    views::ResizeArea* operator->() const {return ptr;}
+    views::ResizeArea* get() const {return ptr;}
+  } resize_area_{&initial_handle};
   Child* tab_strip_view() { return &child; }
   tabs::VerticalTabStripState target_collapse_state_;
   int limit;
   std::optional<int> starting_width_on_resize_;
-  int width() const { return std::min(limit, target_collapse_state_.uncollapsed_width); }
+  int width() const { return std::min(limit, target_collapse_state_.uncollapsed_width) + (is_expanded_on_hover_ ? 14 : 0); }
   bool ShouldShowResizeArea() const { return true; }
   bool IsAnimatingSize() const { return false; }
   void InvalidateLayout() {}
@@ -52,19 +107,140 @@ struct VerticalTabStripRegionView {
   }
 };
 
+void views::ResizeArea::OnMouseReleased(const ui::MouseEvent& e) {
+  if (dragging) {
+    dragging = false;
+    owner->OnResize(e.amount, true);
+  }
+}
+void views::ResizeArea::OnGestureEvent(ui::GestureEvent* e) {
+  if (e->type() == ui::EventType::kGestureScrollBegin ||
+      e->type() == ui::EventType::kGestureScrollUpdate) {
+    dragging = true;
+    owner->OnResize(e->amount, false);
+  } else if (e->type() == ui::EventType::kGestureEnd) {
+    OnMouseReleased({e->amount});
+  }
+}
+void views::ResizeArea::OnMouseCaptureLost() {
+  dragging = false;
+  // The upstream delegate receives a bogus local-to-screen delta after capture loss.
+  owner->OnResize(1000, true);
+}
+#define METADATA_HEADER(name, base_class)
+#define BEGIN_METADATA(name)
+#define END_METADATA
+RESIZE_AREA_DEFINITION
 ON_RESIZE_DEFINITION
+
+#ifdef ZAN_FLOATING_HANDLE
+struct ZanInvarLoader {
+  static ZanInvarLoader* Get() { static ZanInvarLoader loader; return &loader; }
+  void MarkAction(unsigned action) { last_action = action; }
+  unsigned last_action = 0;
+};
+struct ZanShellView {
+  struct Setter {
+    VerticalTabStripRegionView* vts;
+    explicit operator bool() const { return vts != nullptr; }
+    void Run(int width) { WIDTH_RPC_CALLBACK
+    }
+  } set_user_width_;
+  Controller* state_controller_;
+  bool flyout_layout_active_;
+  VerticalTabStripRegionView* parent() const { return set_user_width_.vts; }
+  std::optional<int> ResizeSidebarToWidth(int);
+};
+WIDTH_RPC_METHOD
+#endif
 
 int main() {
   VerticalTabStripRegionView narrow(400, 260);
+#ifdef ZAN_FLOATING_HANDLE
+  ZanSidebarResizeArea narrow_handle(&narrow);
+  narrow.resize_area_.ptr = &narrow_handle;
+  assert(narrow_handle.OnMousePressed({}));
+#endif
   narrow.frame(-36, false);
   assert(narrow.width() == 224 && narrow.controller.writes == 0);
   narrow.frame(-36, true);
   assert(narrow.controller.saved == 224 && narrow.controller.writes == 1);
   VerticalTabStripRegionView release(300, 400);
+#ifdef ZAN_FLOATING_HANDLE
+  ZanSidebarResizeArea release_handle(&release);
+  release.resize_area_.ptr = &release_handle;
+  assert(release_handle.OnMousePressed({}));
+#endif
   release.frame(16, false);
   assert(release.width() == 316 && release.controller.saved == 300);
   release.frame(40, true);
   assert(release.controller.saved == 340 && release.controller.writes == 1);
+#ifdef ZAN_FLOATING_HANDLE
+  for (bool closing : {false, true}) {
+    VerticalTabStripRegionView target(300, 400);
+    target.target_collapse_state_.collapsed = true;
+    target.is_expanded_on_hover_ = !closing;
+    ZanShellView rpc{{&target}, &target.controller, true};
+    ZanInvarLoader::Get()->last_action = 0;
+    assert(rpc.ResizeSidebarToWidth(320) == 320);
+    assert(ZanInvarLoader::Get()->last_action == 4);  // still marked as a resize
+    assert(target.controller.saved == 320 && target.controller.writes == 1);
+    assert(target.target_collapse_state_.collapsed && target.controller.pins == 0);
+  }
+  for (auto [saved, available] : {std::pair{300, 300}, std::pair{400, 260}}) {
+    const int move = saved == 400 ? -36 : 36;
+    const int release_delta = saved == 400 ? -36 : 40;
+    for (bool closing : {false, true}) {
+      for (bool cancel : {false, true}) {
+        for (bool touch : {false, true}) {
+          VerticalTabStripRegionView flyout(saved, available);
+          ZanSidebarResizeArea handle(&flyout);
+          flyout.resize_area_.ptr = &handle;
+          flyout.is_expanded_on_hover_ = true;
+          flyout.target_collapse_state_.collapsed = true;
+          flyout.shell.w = available - 5 + 6;
+          assert(handle.OnMousePressed({}));
+          flyout.is_expanded_on_hover_ = false;
+          handle.OnMouseCaptureLost();
+          assert(flyout.controller.writes == 0 && flyout.controller.pins == 0);
+          flyout.is_expanded_on_hover_ = true;
+          if (touch) {
+            ui::GestureEvent start{ui::EventType::kGestureTapDown, 0};
+            handle.OnGestureEvent(&start);
+          } else {
+            assert(handle.OnMousePressed({}));
+          }
+          // The geometry and mode may change even before the first move.
+          flyout.shell.w += 60;
+          if (closing) {
+            flyout.is_expanded_on_hover_ = false;
+            flyout.shell.visible = false;
+          }
+          if (touch) {
+            ui::GestureEvent update{ui::EventType::kGestureScrollBegin, move};
+            handle.OnGestureEvent(&update);
+          } else {
+            handle.dragging = true;
+            flyout.OnResize(move, false);
+          }
+          assert(flyout.uncollapsed_width() == available + move);
+          assert(flyout.controller.writes == 0);
+          if (cancel) {
+            handle.OnMouseCaptureLost();
+          } else if (touch) {
+            ui::GestureEvent end{ui::EventType::kGestureEnd, release_delta};
+            handle.OnGestureEvent(&end);
+          } else {
+            handle.OnMouseReleased({release_delta});
+          }
+          assert(flyout.controller.saved == available + (cancel ? move : release_delta));
+          assert(flyout.controller.writes == 1 && !flyout.controller.resizing);
+          assert(flyout.target_collapse_state_.collapsed && flyout.controller.pins == 0);
+        }
+      }
+    }
+  }
+#endif
   for (int delta : {1000, -1000, -70, 32}) {
     release.frame(delta / 2, false);
     release.frame(delta, true);

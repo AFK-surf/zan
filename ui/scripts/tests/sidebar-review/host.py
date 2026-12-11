@@ -132,7 +132,9 @@ def events(out,patched,v,cfg,drag):
     if drag and not handle:
         raise ValueError('drag contract selected but floating resize class was not found; update the adapter for a renamed class')
     s=(FIX/'pointer.cc.in').read_text()
-    prod=[method(area,'void ResizeArea::'+n).replace('void ResizeArea::','void views::ResizeArea::').replace('delegate_->','owner->') for n in ('OnMouseCaptureLost','ReportResizeAmount','SetInitialPosition')]
+    names = [('void',n) for n in ('OnMouseCaptureLost','ReportResizeAmount','SetInitialPosition','OnMouseReleased','OnGestureEvent')]
+    names += [('bool',n) for n in ('OnMousePressed','OnMouseDragged')]
+    prod = [method(area, ret+' ResizeArea::'+name).replace(ret+' ResizeArea::', ret+' views::ResizeArea::').replace('delegate_->','owner->') for ret,name in names]
     s=s.replace('POINTER_METHODS','\n'.join(prod)).replace('HANDLE_CLASS',handle[0] if handle else 'using ZanSidebarResizeArea=views::ResizeArea;').replace('RESIZE_METHOD',method(v,'void VerticalTabStripRegionView::OnResize('))
     exe=binary(out,'pointer',[s+(FIX/'pointer-main.cc.in').read_text()])
     cases=[c for c in cfg['pointer'] if drag or c['mode']=='fixed']
@@ -153,7 +155,7 @@ def events(out,patched,v,cfg,drag):
         exe=binary(out,'rpc',[s+rpc+'''
 int main(){int current,target,closing;while(std::scanf("%d%d%d",&current,&target,&closing)==3){
  VerticalTabStripRegionView v(current,400);v.target_collapse_state_.collapsed=true;
- v.is_expanded_on_hover_=!closing;v.shell.w=current+1;
+ v.is_expanded_on_hover_=!closing;v.shell.floating=true;v.shell.w=current+1;
  ZanSidebarResizeArea h(&v);v.resize_area_.ptr=&h;
  ZanShellView shell{{&v},&v.controller,true};
  auto result=shell.ResizeSidebarToWidth(target);
