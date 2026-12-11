@@ -1,0 +1,40 @@
+name: Packaged 0.4.6 fullscreen pointer evidence
+on:
+  push:
+    branches: [diag/fullscreen-edge-046]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          set -eu
+          python -m pip install -q -r ui/scripts/real_browser/requirements.txt pillow
+          mkdir -p pointer-evidence package
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            asset=Zan-0.4.6-win32-x64.zip
+            sha=cffca294da3b806ab210c1990e8565a39f14580ca947081c6f232b8affd3e879
+          else
+            asset=Zan-0.4.6-darwin-arm64.tar.gz
+            sha=ef3905e93ae47b71559635eb2828fc54addb91fc99fff97dac6326e370aa83ee
+          fi
+          curl -fLsS --retry 3 "https://zan-surf.pages.dev/r/releases/0.4.6/$asset" -o "$asset"
+          python -c 'import hashlib,sys;f=open(sys.argv[1],"rb");digest=hashlib.file_digest(f,"sha256").hexdigest();print(digest);assert digest==sys.argv[2]' "$asset" "$sha"
+          if [[ "$RUNNER_OS" == Windows ]]; then 7z x -opackage "$asset" >/dev/null; else tar -xzf "$asset" -C package; fi
+          python -u ui/scripts/real_browser/fullscreen_pointer.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fullscreen-pointer-${{ matrix.os }}
+          path: pointer-evidence/
