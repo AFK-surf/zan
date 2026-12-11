@@ -125,6 +125,7 @@ func runCheck(args []string) error {
 		CheckInstallWritable: makeWritableChecker(instRoot),
 		VerifyStagedApp:      makeStagedVerifier(),
 		ActivateWindowsApp:   makeWindowsActivator(paths, instRoot),
+		MachineInstallerMode: isMachineInstallerMode(instRoot),
 	}
 	if *baseURL != "" {
 		cfg.BaseURLs = []string{*baseURL}

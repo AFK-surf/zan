@@ -808,6 +808,42 @@ void TestUpdaterPolicyPathResolutionAndDeltaSavings() {
   const auto portable = zan::ResolveUpdaterPaths("C:\\Zan-Portable", false);
   assert(portable.relaunch_target == "C:\\Zan-Portable\\ZanLauncher.exe");
   assert(portable.install_root == "C:\\Zan-Portable");
+  assert(!portable.is_machine_install);
+
+  // Confirmed PF64 machine install selects protected root zan-updater.exe & ZanLauncher.exe:
+  const auto pf64 = zan::ResolveUpdaterPaths(
+      "C:\\Program Files\\Zan\\Application", false, "C:\\Program Files\\Zan");
+  assert(pf64.is_machine_install);
+  assert(pf64.updater_exe == "C:\\Program Files\\Zan\\zan-updater.exe");
+  assert(pf64.bundle_dir == "C:\\Program Files\\Zan\\Application");
+  assert(pf64.install_root == "C:\\Program Files\\Zan");
+  assert(pf64.version_file == "C:\\Program Files\\Zan\\Application\\zan-version.json");
+  assert(pf64.relaunch_target == "C:\\Program Files\\Zan\\ZanLauncher.exe");
+
+  // Portable directory also named "Application" outside PF64 keeps in-bundle updater:
+  const auto portable_app = zan::ResolveUpdaterPaths(
+      "D:\\Portable\\Zan\\Application", false, "C:\\Program Files\\Zan");
+  assert(!portable_app.is_machine_install);
+  assert(portable_app.updater_exe == "D:\\Portable\\Zan\\Application\\zan-updater.exe");
+  assert(portable_app.install_root == "D:\\Portable\\Zan\\Application");
+
+  // PF64 staged installer pending.json (method="installer") reconciles to ready/full:
+  zan::UpdateStatusInfo pf64_status;
+  pf64_status.state = zan::NormalizeUpdateState("staged_app");
+  pf64_status.current_version = "0.4.6";
+  pf64_status.available_version = "0.4.7";
+  pf64_status.layer = zan::NormalizeUpdateLayer("full");
+  zan::StagedAppTarget pf64_staged;
+  pf64_staged.valid = true;
+  pf64_staged.version = "0.4.7";
+  pf64_staged.method = "installer";
+  pf64_staged.downloaded_bytes = 95000000;
+  pf64_staged.full_archive_bytes = 95000000;
+  const auto pf64_ready = zan::ReconcileUpdateStatus("0.4.6", pf64_status, pf64_staged, /*is_macos=*/false);
+  assert(pf64_ready.state == "ready");
+  assert(pf64_ready.current_version == "0.4.6");
+  assert(pf64_ready.available_version == "0.4.7");
+  assert(pf64_ready.layer == "full");
 }
 
 void TestCopyUrlToastPolicy() {

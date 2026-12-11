@@ -132,11 +132,12 @@ func TestWindowsAdminPrivateDirAndTamperRejection(t *testing.T) {
 	jZan := filepath.Join(jParent, "Zan")
 	_ = createAdminOnlyDirAtomic(jZan, winAllowedNonAdminRXMask)
 	jUpd := filepath.Join(jZan, "Updater")
-	if err := exec.Command("cmd", "/c", "mklink", "/J", jUpd, jTarget).Run(); err == nil {
-		if err := EnsureAdminUpdaterDataDir(jParent, jZan, jUpd); err == nil {
-			t.Fatalf("expected junction Updater dir to fail closed")
-		}
-		_ = exec.Command("cmd", "/c", "rmdir", jUpd).Run()
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", jUpd, jTarget).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J %s -> %s failed: %v (%s)", jUpd, jTarget, err, string(out))
+	}
+	defer exec.Command("cmd", "/c", "rmdir", jUpd).Run()
+	if err := EnsureAdminUpdaterDataDir(jParent, jZan, jUpd); err == nil {
+		t.Fatalf("expected junction Updater dir to fail closed")
 	}
 }
 
@@ -193,21 +194,22 @@ func TestWindowsOpenLocalRegularFileGuards(t *testing.T) {
 	_ = os.MkdirAll(jTarget, 0o755)
 	_ = os.WriteFile(filepath.Join(jTarget, "leaf.bin"), []byte("ok"), 0o600)
 	jLink := filepath.Join(dir, "junc-sub")
-	if err := exec.Command("cmd", "/c", "mklink", "/J", jLink, jTarget).Run(); err == nil {
-		defer exec.Command("cmd", "/c", "rmdir", jLink).Run()
-		var jSteps []openStep
-		if f, err := openLocalRegularFileObserved(filepath.Join(jLink, "leaf.bin"), func(root syscall.Handle, name string, isDir bool) {
-			jSteps = append(jSteps, openStep{root: root, name: name, isDir: isDir})
-		}); !errors.Is(err, ErrInvalidCandidate) {
-			if f != nil {
-				_ = f.Close()
-			}
-			t.Fatalf("ancestor junction: got err=%v, want ErrInvalidCandidate", err)
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", jLink, jTarget).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J %s -> %s failed: %v (%s)", jLink, jTarget, err, string(out))
+	}
+	defer exec.Command("cmd", "/c", "rmdir", jLink).Run()
+	var jSteps []openStep
+	if f, err := openLocalRegularFileObserved(filepath.Join(jLink, "leaf.bin"), func(root syscall.Handle, name string, isDir bool) {
+		jSteps = append(jSteps, openStep{root: root, name: name, isDir: isDir})
+	}); !errors.Is(err, ErrInvalidCandidate) {
+		if f != nil {
+			_ = f.Close()
 		}
-		for _, s := range jSteps {
-			if s.name == "leaf.bin" {
-				t.Fatalf("traversal must stop at junction ancestor and never attempt to open leaf.bin: %+v", jSteps)
-			}
+		t.Fatalf("ancestor junction: got err=%v, want ErrInvalidCandidate", err)
+	}
+	for _, s := range jSteps {
+		if s.name == "leaf.bin" {
+			t.Fatalf("traversal must stop at junction ancestor and never attempt to open leaf.bin: %+v", jSteps)
 		}
 	}
 
@@ -312,9 +314,9 @@ func TestWindowsRealRootUpdaterSelfReplacementE2E(t *testing.T) {
 	updaterHash46 := fileSHA256Hex(t, rootUpdater)
 	launcherHash46 := fileSHA256Hex(t, rootLauncher)
 
-	runRootUpdater := func(envPath, setupPath string) (string, error) {
+	runRootUpdater := func(workDir, envPath, setupPath string) (string, error) {
 		cmd := exec.Command(rootUpdater, "machine-apply", "--envelope", envPath, "--installer", setupPath)
-		cmd.Dir = installRoot
+		cmd.Dir = workDir
 		cmd.Env = append(os.Environ(), "ZAN_TEST_PINNED_KEY_B64="+pubB64)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
@@ -332,9 +334,10 @@ func TestWindowsRealRootUpdaterSelfReplacementE2E(t *testing.T) {
 		return func() { _ = syscall.CloseHandle(h) }
 	}
 
-	// Step 1: Real v0.4.6 root zan-updater.exe process self-replaces to v0.4.7 while ZanLauncher.exe is held open.
+	// Step 1: Real v0.4.6 root zan-updater.exe process self-replaces to v0.4.7 even when
+	// launched with CWD inside Application\ (while ZanLauncher.exe is held open).
 	releaseLauncher46 := holdFile(rootLauncher)
-	out, err := runRootUpdater(env47Path, setup47)
+	out, err := runRootUpdater(filepath.Join(installRoot, MachineAppDirName), env47Path, setup47)
 	releaseLauncher46()
 	if err != nil {
 		t.Fatalf("real root zan-updater.exe (0.4.6 -> 0.4.7) failed: %v\n%s", err, out)
@@ -360,13 +363,13 @@ func TestWindowsRealRootUpdaterSelfReplacementE2E(t *testing.T) {
 	}
 
 	// Step 2: Newly installed v0.4.7 root zan-updater.exe MUST reject replay/downgrade of 0.4.7.
-	if out, err := runRootUpdater(env47Path, setup47); err == nil {
+	if out, err := runRootUpdater(installRoot, env47Path, setup47); err == nil {
 		t.Fatalf("expected v0.4.7 root updater to reject replay of 0.4.7, got exit 0:\n%s", out)
 	}
 
 	// Step 3: Newly installed v0.4.7 root zan-updater.exe upgrades cleanly to v0.4.8 while ZanLauncher.exe (0.4.7) is held open.
 	releaseLauncher47 := holdFile(rootLauncher)
-	out, err = runRootUpdater(env48Path, setup48)
+	out, err = runRootUpdater(installRoot, env48Path, setup48)
 	releaseLauncher47()
 	if err != nil {
 		t.Fatalf("new root zan-updater.exe (0.4.7 -> 0.4.8) failed: %v\n%s", err, out)
