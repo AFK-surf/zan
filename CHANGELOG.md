@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-11
+
+### Engine
+- Reuses Chromium `160.0.8195.19` Stable (`0.4.7-m160.0.8195.19`); UI, Windows per-machine installer, and Authenticode code signing release.
+
+### Added
+- **Windows Per-Machine `Program Files` Installer & Certum Authenticode Code Signing**: `Zan-Setup-0.4.8-win32-x64.exe` now installs per-machine into `C:\Program Files\Zan\Application` (fixed layout instead of `%LOCALAPPDATA%\Programs\Zan`) with UAC elevation. All Zan Windows binaries (`chrome.exe`, `chrome.dll`, `zan_invar_shell.dll`, `zan-updater.exe`, `ZanLauncher.exe`, `Uninstall.exe`, and `Zan-Setup-0.4.8-win32-x64.exe`) use SHA-256 Certum Authenticode signing with an RFC 3161 timestamp, while keeping Microsoft's signature on `d3dcompiler_47.dll`. Verified in automated NSIS/updater/signing tests (`node --test scripts/release/*.test.mjs`) and on a GitHub Actions Windows runner test build of the signing pipeline; physical Windows 11 UAC prompt and 1Password passkey handshake have not yet been verified interactively and will be checked on the published `0.4.8` installer.
+- **Sidebar Foot Downloads Button**: Added a one-click Downloads icon button beside Library in the sidebar foot that opens `chrome://downloads`. Verified in automated UI tests and offscreen Metal 2× renders on macOS; not yet tested interactively on Windows.
+- **Settings Browsing Data & Privacy Card**: Added a Browsing Data & Privacy card under Settings → General with direct rows for History, Downloads, Bookmarks, and Chromium Privacy Settings, and readable icon tooltips inside the dialog. Verified in automated UI tests and offscreen renders.
+
+### Changed
+- **Zen-Style Sidebar Top Row, Two-Action Address Bar & Unified Site Controls Panel**: Removed the bookmark star and pinned extension icons from inside the address bar—leaving only Copy Link and Site Controls so domains remain readable in narrow sidebars—moved pinned extension shortcuts to the top toolbar beside Reload (removing the redundant Extensions layers button), and replaced the Site Settings link with a unified Site Controls popover containing four quick actions (Bookmark, Copy URL, Find in Page, Developer Tools), an Extensions icon grid with `+` to open extension management, a Site Settings row, and a `Secure` / `Not Secure` / `Site Info` / `Internal` status footer. Verified in automated UI tests (`zan_shell 124/124`, surface leak gate `8/8`) and offscreen Metal 2× renders across 240pt and 260pt Light and Dark layouts; live extension-popup anchor placement in Chromium has not yet been tested interactively.
+
+### Fixed
+- **Address Panel Ranking, Case-Insensitive Search Deduplication & URL Preview**: Visited sites, bookmarks, and open tabs now rank ahead of generic search suggestions in the address panel, search suggestions that differ only by case (including Unicode case folding) are collapsed to one row, and stepping onto a long URL places the caret at the start so the domain stays visible instead of scrolling to the query tail. Verified in automated UI tests and offscreen Metal 2× renders on macOS; not yet tested interactively on Windows.
+- **Settings Search No-Results Contrast**: Settings pages with no search matches remain readable in secondary ink and the no-results magnifier keeps 3:1 contrast. Verified in automated UI contrast checks.
+
+### Known Issues
+- Upgrading from `0.4.7` (installed in `%LOCALAPPDATA%\Programs\Zan`) to `0.4.8` (`C:\Program Files\Zan`) requires running `Zan-Setup-0.4.8-win32-x64.exe`; automatic in-app UAC elevation for per-machine Windows updates is still in progress.
+- Engine-dependent fixes already merged on `main` (keeping windows open on last tab close, `F11` browser fullscreen floating sidebar reveal, and Windows DXGI shared-texture compositing) are not active on the reused `0.4.7-m160.0.8195.19` engine and will ship in the next engine build. Existing `0.4.7` known issues (region-clipped floating sidebar corners on Windows, `F11` left-edge hover on Windows, and floating sidebar resize) remain unchanged in this release.
+
 ## [0.4.7] - 2026-12-11
 
 ### Engine
