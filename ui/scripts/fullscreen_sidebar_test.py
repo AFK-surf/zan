@@ -36,7 +36,7 @@ def generate(chromium):
                            "animations->Reset(group, TabStripAnimations::kCollapseOnHover);\n          }"),
         "PREFERRED": between(layout, "    const bool fullscreen_flyout =",
                              "fullscreen_flyout ? 0 : vertical_tab_strip->GetPreferredSize().width();"),
-        "COLLAPSED": between(layout, "    layout.vertical_tab_strip_collapsed_state =\n        fullscreen_flyout",
+        "COLLAPSED": between(layout, "    layout.vertical_tab_strip_collapsed_state =\n        fully_expanded",
                              ": GetVerticalTabStripCollapsedState();"),
     }
     template = Path(__file__).with_suffix(".cc.in").read_text()

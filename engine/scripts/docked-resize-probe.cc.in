@@ -1,0 +1,72 @@
+// Compiled twice by verify-m159-patches.mjs with the pinned and patched OnResize.
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <optional>
+
+#define CHECK assert
+namespace base {
+struct UserMetricsAction { explicit UserMetricsAction(const char*) {} };
+void RecordAction(UserMetricsAction) {}
+void UmaHistogramCounts1000(const char*, int) {}
+}
+namespace tabs {
+constexpr int kVerticalTabStripCollapseSnapWidth = 91;
+constexpr int kVerticalTabStripUncollapsedMinWidth = 126;
+constexpr int kVerticalTabStripUncollapsedMaxWidth = 400;
+constexpr int kVerticalTabStripDefaultUncollapsedWidth = 240;
+constexpr int kVerticalTabStripCollapsedWidth = 56;
+struct VerticalTabStripState { bool collapsed = false; int uncollapsed_width = 300; };
+}
+constexpr int kSnapDistance = 15;
+struct Controller {
+  int saved, writes = 0, collapse_requests = 0;
+  bool resizing = false;
+  void SetUncollapsedWidth(int w) { saved = w; ++writes; }
+  int GetUncollapsedWidth() const { return saved; }
+  void SetIsResizing(bool r) { resizing = r; }
+  void RequestCollapse(bool) { ++collapse_requests; }
+};
+struct Child { void SetIsAnimatingSize(bool) {} void SetVisible(bool) {} };
+struct VerticalTabStripRegionView {
+  explicit VerticalTabStripRegionView(int user, int cap)
+      : controller{user}, target_collapse_state_{false, user}, limit(cap) {}
+  Controller controller;
+  Controller* state_controller_ = &controller;
+  Child child;
+  Child* resize_area_ = &child;
+  Child* tab_strip_view() { return &child; }
+  tabs::VerticalTabStripState target_collapse_state_;
+  int limit;
+  std::optional<int> starting_width_on_resize_;
+  int width() const { return std::min(limit, target_collapse_state_.uncollapsed_width); }
+  bool ShouldShowResizeArea() const { return true; }
+  bool IsAnimatingSize() const { return false; }
+  void InvalidateLayout() {}
+  void OnResize(int, bool);
+  void frame(int delta, bool done) {
+    OnResize(delta, done);
+    std::printf("%d %d %d %d %d %d\n", width(), target_collapse_state_.uncollapsed_width,
+                controller.saved, controller.writes, controller.resizing, controller.collapse_requests);
+  }
+};
+
+ON_RESIZE_DEFINITION
+
+int main() {
+  VerticalTabStripRegionView narrow(400, 260);
+  narrow.frame(-36, false);
+  assert(narrow.width() == 224 && narrow.controller.writes == 0);
+  narrow.frame(-36, true);
+  assert(narrow.controller.saved == 224 && narrow.controller.writes == 1);
+  VerticalTabStripRegionView release(300, 400);
+  release.frame(16, false);
+  assert(release.width() == 316 && release.controller.saved == 300);
+  release.frame(40, true);
+  assert(release.controller.saved == 340 && release.controller.writes == 1);
+  for (int delta : {1000, -1000, -70, 32}) {
+    release.frame(delta / 2, false);
+    release.frame(delta, true);
+  }
+}

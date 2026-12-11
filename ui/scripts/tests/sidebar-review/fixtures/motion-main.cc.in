@@ -1,0 +1,29 @@
+int main() {
+  int profile,hz,cap,user,pin_ms,undo_ms;
+  std::puts("scenario,stage,frame,region,x,child,visible,collapsed,snapshot_width,viewport,flyout,hz,cap,user,presentation");
+  while(std::scanf("%d%d%d%d%d%d",&profile,&hz,&cap,&user,&pin_ms,&undo_ms)==6){
+    Scene scene(user,profile==300?kFlyover:kContinuous);
+    auto& r=scene.r;
+    r.window_cap=cap;
+    r.shell.ReadFreshSnapshot();
+    int frame=0;
+    auto sample=[&](const char* phase){
+      std::printf("%d-%d-%d-%d-%d-%d,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s\n",
+        profile,hz,cap,user,pin_ms,undo_ms,phase,frame++,r.region_w,r.shell.rect.x(),r.shell.rect.width(),
+        r.shell.visible,r.state.collapsed,zan::OccupiedSidebarWidthDip(r.state.collapsed,r.docked_w),
+        r.shell.docked_viewport,r.shell.flyout_active,hz,cap,user,r.shell.presentation);
+    };
+    scene.OpenFlyout();sample("float");
+    scene.ToggleSidebar(false);scene.Play(hz,-1,[&]{sample("pin");});
+    scene.ToggleSidebar(true);scene.Play(hz,-1,[&]{sample("collapse");});
+    scene.ToggleSidebar(false);scene.Play(hz,-1,[&]{sample("expand");});
+    scene.ToggleSidebar(true);scene.Play(hz,75,[&]{sample("reverse-out");});
+    scene.ToggleSidebar(false);scene.Play(hz,-1,[&]{sample("reverse-in");});
+    scene.ToggleSidebar(true);scene.Play(hz,-1);
+    sample("handoff-hidden");
+    scene.OpenFlyout();sample("handoff-float");
+    scene.ToggleSidebar(false);scene.Play(hz,pin_ms,[&]{sample("handoff-pin");});
+    scene.ToggleSidebar(true);scene.Play(hz,undo_ms,[&]{sample("handoff-undo");});
+    scene.ToggleSidebar(false);scene.Play(hz,-1,[&]{sample("handoff-repin");});
+  }
+}

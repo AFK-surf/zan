@@ -44,6 +44,7 @@ struct Region {
   Region* GetViewByID(int) { return window.shell ? this : nullptr; }
   bool GetTabStripView() const { return initialized; }
   const Region& GetPreferredSize() const { return *this; }
+  int uncollapsed_width() const { return 300; }
   int width() const { return window.collapsed ? 0 : 300; }
 };
 
@@ -99,7 +100,7 @@ struct Layout {
     return window.collapsed ? VerticalTabStripCollapsedState::kCollapsed :
                               VerticalTabStripCollapsedState::kExpanded;
   }
-  int Rail() {
+  int Rail(bool fully_expanded = false) {
     Horizontal layout;
     auto* vertical_tab_strip = vertical_tab_strip_region_view;
     int preferred_vertical_tab_strip_width = 0;
@@ -170,8 +171,8 @@ int main() {
       assert(zan::IsPointInLeadingEdgeTrigger(x_dip, 300, 2560, 1440, false, false, true, false, true));
       state.is_expanded_on_hover_ = state.timer = true;
       state.SyncFullscreenMode(Mode::kBrowserFullscreen);
-      assert(state.is_expanded_on_hover_ && state.timer && layout.Rail() == 0);
-      auto card = zan::ComputeSidebarShellLayout(240, 1440, 0, 6, 300, 240, false, true,
+      assert(state.is_expanded_on_hover_ && state.timer && layout.Rail() == 0 && layout.Rail(true) == 300);
+      auto card = zan::ComputeSidebarShellLayout(311, 1440, 0, 5, 300, 6, false, true,
                                                  false, false, 0, 0, zan::FlyoutWindowInset(true, false));
       assert(card.visible && card.x == 5 && card.y == 5);
     }
@@ -187,7 +188,7 @@ int main() {
     assert(!view.Draw() && !ZanSidebarCanFloat(&view, &window) && !state.is_expanded_on_hover_ && !state.timer);
     window.content_full = false;
     state.SyncFullscreenMode(Mode::kBrowserFullscreen);
-    assert(view.Draw() && !state.is_expanded_on_hover_ && layout.Rail() == 0);
+    assert(view.Draw() && !state.is_expanded_on_hover_ && layout.Rail() == 0 && layout.Rail(true) == 300);
     state.is_expanded_on_hover_ = state.timer = true;
     window.window_full = layout.data.window_state = false;
     state.SyncFullscreenMode(Mode::kWindowed);

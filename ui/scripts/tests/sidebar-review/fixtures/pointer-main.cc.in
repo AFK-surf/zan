@@ -1,0 +1,19 @@
+int main(){
+  int user,cap,fly,rtl,moved,delta,closing,lost,release,shift,new_cap;
+  while(std::scanf("%d%d%d%d%d%d%d%d%d%d%d",&user,&cap,&fly,&rtl,&moved,&delta,&closing,&lost,&release,&shift,&new_cap)==11){
+    base::i18n::rtl=rtl;
+    VerticalTabStripRegionView v(user,cap);
+    v.is_expanded_on_hover_=fly; v.target_collapse_state_.collapsed=fly;
+    v.shell.w=std::min(user,cap)-5+6;
+    ZanSidebarResizeArea h(&v);v.resize_area_.ptr=&h;
+    h.SetInitialPosition(2);
+    int sign=rtl?-1:1;
+    if(moved)h.ReportResizeAmount(2+delta*sign,false);
+    int after_move=v.uncollapsed_width(),saved_before=v.controller.saved;
+    if(closing)v.is_expanded_on_hover_=false; // M160 sets this at the start of kCollapseOnHover.
+    v.limit=new_cap;h.origin+=shift;
+    if(lost)h.OnMouseCaptureLost();
+    else if(h.is_resizing())h.ReportResizeAmount(2+sign*release-shift,true);
+    std::printf("%d,%d,%d,%d,%d,%d\n",v.controller.saved,v.controller.writes,v.controller.collapse_requests,v.controller.resizing,after_move,saved_before);
+  }
+}

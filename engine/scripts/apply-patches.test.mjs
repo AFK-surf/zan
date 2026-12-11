@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const applyPatchesPath = path.join(scriptDir, "apply-patches.mjs");
 const applyPatchesSrc = fs.readFileSync(applyPatchesPath, "utf8");
-const applyPatchesScriptHash = crypto.createHash("sha256").update(applyPatchesSrc, "utf8").digest("hex");
+const applyPatchesScriptHash = crypto.createHash("sha256").update(applyPatchesSrc, "utf8").update("6").digest("hex");
 const APPLY_PATCH_MARKERS = Object.fromEntries(
   [...applyPatchesSrc.matchAll(/patchFile\(\s*"([^"]+)",\s*(?:'([^']+)'|"([^"]+)")/g)].map((m) => [m[1], m[2] ?? m[3]]),
 );
@@ -41,6 +41,8 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/browser_tabrestore.cc": "// ZAN_BIND_RESTORED_TAB\n",
   "chrome/browser/sessions/session_service_base.cc": "// ZAN_REBUILD_SESSION_PLACEMENT\n",
   "chrome/browser/sessions/session_restore.cc": "// ZAN_SESSION_RESTORE_EMPTY_PLACEHOLDER_V1\n",
+  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h": "// LayoutZanSidebar(\n",
+  "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h": "// bool fully_expanded\n",
   "base/check.cc": "// ZAN_RELEASE_DUMP_SEVERITY\n",
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
@@ -1189,7 +1191,7 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.strictEqual(outVts.split("VLOG(").length - 1, 1);
       assert.ok(outVts.includes('#include "base/logging.h"'));
       assert.ok(outVts.includes("TabStripAnimations::kTabStripHoverWidth)\n                .value_or(0.0) > 0.0;"));
-      assert.ok(outVts.includes("flying_out ? zan_shell->GetFlyoutWindowInset() : 0);"));
+      assert.ok(outVts.includes("floating_geometry ? zan_shell->GetFlyoutWindowInset() : 0);"));
       assert.ok(outVts.includes("card_rect.height(), r.y(), r.height(), win_rect.x(), win_rect.width(),"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive(false, shadow_frame());"));

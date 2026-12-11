@@ -113,6 +113,7 @@ struct Event {
 }  // namespace ui
 
 struct Browser {
+  int window_cap = 1 << 20;
   int origin_x = 100;
   int width() const { return 1000; }
   int height() const { return 800; }
@@ -125,7 +126,8 @@ struct Browser {
 };
 
 namespace views {
-struct View {
+class View {
+ public:
   static void ConvertPointFromScreen(Browser* b, gfx::Point* p) { p->X -= b->origin_x; }
   static void ConvertPointFromWidget(Browser* /*b*/, gfx::Point* /*p*/) {}
 };
@@ -195,6 +197,14 @@ struct Timer {
 ELIGIBILITY
 
 struct Harness {
+  const bool* flyout_active = nullptr;
+  int space_color = 0x87a3b2;
+  std::optional<int> handle_color;
+  int color_updates = 0;
+  void ApplyFrameColor() {
+    ++color_updates;
+    handle_color = flyout_active && *flyout_active ? std::nullopt : std::optional(space_color);
+  }
   Browser b;
   zan::SidebarWindowMode fullscreen_mode_ = zan::SidebarWindowMode::kWindowed;
   struct Dismiss { Harness* h; void Run(bool) { h->expanded = false; } } dismiss_hover_cb_{this};
@@ -1932,10 +1942,11 @@ def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
     reveal_end = apply_src.index(reveal_tail) + len(reveal_tail)
     edge_reveal = apply_src[apply_src.rindex("[](VerticalTabStripRegionView* self) {", 0, reveal_end):reveal_end]
 
-    layout_anchor = "    const v5LayoutBlock = `"
+    layout_anchor = "    const positionShell = `void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {\n"
     layout_start = apply_src.index(layout_anchor) + len(layout_anchor)
-    layout_block = apply_src[layout_start:apply_src.index("\n\n  resize_area_->SetBoundsRect(", layout_start)]
+    layout_block = apply_src[layout_start:apply_src.index("\n}\n\n`;", layout_start)].replace("${flyoutExtraPadding}", "6")
 
+    layout_block = layout_block.replace("    if (flying_out || state_controller_->IsCollapsed()) {\n      shadow_frame_->SetBoundsRect(zan_shell->bounds());\n      zan_shell->UpdateFlyoutShadowClip(shadow_frame());\n    }", "")
     s1 = apply_src.index("struct ZanFlyoutCurveState")
     curve_state = apply_src[s1:apply_src.index("DEFINE_UI_CLASS_PROPERTY_TYPE", s1)]
     s2 = apply_src.index("double InvertZanShortExpandTween")
@@ -1943,8 +1954,14 @@ def run_toggle_sidebar_probe(td: pathlib.Path, sanitize: list[str]) -> None:
     width_end = apply_src.index("`,\n      \"tabbed_layout:zen_hover_width_factor\"")
     width_block = apply_src[apply_src.rindex("`      ZanFlyoutCurveState* zan_curve_state = nullptr;", 0, width_end) + 1:width_end]
 
+    width_block = width_block.replace("${flyoutExtraPadding}", "6")
     prelude = HARNESS[:HARNESS.index("int main() {")].replace("METHODS", extract_helper_methods()).replace(
         "ZanVtsHelper::", "Harness::")
+    dock_target_marker = '"tabbed_layout:clamp_dock_target"'
+    end = apply_src.index(";`,", apply_src.index("`        const int target_width = zan::IsShellEnabled()"))
+    target_start = apply_src.rindex("`", 0, end)
+    dock_target = apply_src[target_start + 1:end + 1]
+    assert dock_target_marker in apply_src[end:end + 100]
     probe = prelude + r"""
 #include <algorithm>
 #include <array>
@@ -2100,6 +2117,8 @@ struct ZanShellView {
   bool dom_fullscreen = false;
   int GetFlyoutWindowInset() const { return dom_fullscreen ? 0 : 4; }
   int reserved_top_caption_height() const { return 0; }
+  bool flyout_layout_active() const { return flyout_active; }
+  bool GetVisible() const { return visible; }
   void SetFlyoutLayoutActive(bool a, void*) { flyout_active = a; }
   void SetFlyoutCornerRadii(int, int) {}
   void SetVisible(bool v) { visible = v; }
@@ -2191,7 +2210,10 @@ class VerticalTabStripRegionView {
     // that expands a resting pointer after 50 ms.
     ++native_expand_timer_starts;
   }
-  void OnCollapseStateChanged() { UpdateExpandOnHoverState(); }
+  void OnCollapseStateChanged() {
+    resize_area_width_ = state.collapsed || BrowserAnimationController::Get().motion == TabStripAnimations::kCollapse ? 2 : 5;
+    UpdateExpandOnHoverState();
+  }
   void OnMouseMoved() { UpdateExpandOnHoverState(true); }
   void AnimateExpandOnHover(bool expand) {
     is_expanded_on_hover_ = expand;
@@ -2205,10 +2227,8 @@ class VerticalTabStripRegionView {
   void StartDockedMotion(bool collapse) {
     BrowserAnimationController::Get().Start(
         collapse ? TabStripAnimations::kCollapse : TabStripAnimations::kExpand);
-    if (!collapse) {
-      state.collapsed = false;
-      OnCollapseStateChanged();
-    }
+    if (!collapse) state.collapsed = false;
+    OnCollapseStateChanged();
   }
   // OnAnimationProgressed(kEnded): kCollapse reports "collapsed".
   void EndMotion() {
@@ -2227,7 +2247,7 @@ class VerticalTabStripRegionView {
     const double w = docked_w * controller.width;
     const int preferred = static_cast<int>(
         controller.motion == TabStripAnimations::kExpand ? std::floor(w) : std::ceil(w));
-    return std::min(preferred, window_cap);
+    return std::min(preferred, browser.window_cap);
   }
 
   void* shadow_frame() { return nullptr; }
@@ -2277,7 +2297,7 @@ class VerticalTabStripRegionView {
   int hides = 0;
   int region_w = 0;
   int docked_w = 240;
-  int window_cap = 1 << 20;
+  int& window_cap = browser.window_cap;
 };
 
 """ + request_collapse_head + r"""
@@ -2285,6 +2305,8 @@ class VerticalTabStripRegionView {
 }
 
 void VerticalTabStripRegionView::Layout() {
+  const int kResizeAreaWidth = 5;
+  const int allocated_width = std::min(window_cap, docked_w);
 """ + layout_block + r"""
 }
 
@@ -2292,8 +2314,12 @@ void VerticalTabStripRegionView::Layout() {
 // width: production flyout width block, then upstream's sum and monotonic
 // clamp (browser_view_tabbed_layout_impl.cc, M159 == M160).
 struct ParentLayout {
+  struct Data { bool window_state = false; } data;
+  const Data* layout_data_ = &data;
+  bool is_fullscreen(bool state) const { return state; }
   struct Views {
     VerticalTabStripRegionView* vertical_tab_strip_region_view = nullptr;
+    Browser* browser_view = nullptr;
   } v;
   const Views& views() const { return v; }
   mutable int last_vertical_tab_strip_width_ = 0;
@@ -2307,7 +2333,9 @@ struct ParentLayout {
     } vertical_tab_strip_animation{controller.motion, controller.hover_width, controller.width};
     const struct {
       int vertical_tab_strip_width;
-    } horizontal_layout{v.vertical_tab_strip_region_view->DockedWidth()};
+      int zan_expanded_width;
+    } horizontal_layout{v.vertical_tab_strip_region_view->DockedWidth(),
+        std::min(v.vertical_tab_strip_region_view->window_cap, v.vertical_tab_strip_region_view->docked_w)};
 """ + width_block + r"""
 
     int vertical_tab_strip_width =
@@ -2317,8 +2345,7 @@ struct ParentLayout {
     // The overall width during an expand must change monotonically.
     if (vertical_tab_strip_animation.current_motion ==
         TabStripAnimations::kExpand) {
-      const int target_width =
-          views().vertical_tab_strip_region_view->uncollapsed_width();
+""" + dock_target + r"""
       if (last_vertical_tab_strip_width_ > target_width) {
         vertical_tab_strip_width =
             std::clamp(vertical_tab_strip_width, target_width,
@@ -2328,7 +2355,8 @@ struct ParentLayout {
             std::clamp(vertical_tab_strip_width,
                        last_vertical_tab_strip_width_, target_width);
       }
-    } else {
+    }
+    if (zan::IsShellEnabled() || vertical_tab_strip_animation.current_motion != TabStripAnimations::kExpand) {
       last_vertical_tab_strip_width_ = vertical_tab_strip_width;
     }
     return vertical_tab_strip_width;
@@ -2345,7 +2373,9 @@ struct Scene {
     BrowserAnimationController::Get().platform = platform;
     r.docked_w = docked_w;
     parent.v.vertical_tab_strip_region_view = &r;
+    parent.v.browser_view = &r.browser;
     ZanVtsHelpers()[&r] = std::make_unique<Harness>();
+    ZanVtsHelpers()[&r]->flyout_active = &r.shell.flyout_active;
   }
   ~Scene() { ZanVtsHelpers().erase(&r); }
 
@@ -2446,7 +2476,7 @@ int main() {
     kLeadingEdgeReveal(&r);
     assert(r.reveals == 1 && r.is_expanded_on_hover_ && !r.suppress_expand_on_hover_);
     scene.Play(60.0);
-    assert(r.region_w == 240 && r.shell.flyout_active);
+    assert(r.region_w == r.docked_w + zan::kFlyoutWindowInsetDip + 6 && r.shell.flyout_active);
     // The flyout is open; the pointer crosses the strip of the hidden button
     // that the card does not cover (mouse-move on the region). A latch still
     // armed would collapse the flyout right here.
@@ -2472,25 +2502,30 @@ int main() {
   //    300 ms ACCEL_80_DECEL_20) and continuous (macOS: 400 ms emphasized).
   for (const PlatformMotion platform : {kFlyover, kContinuous}) {
     for (const double hz : {60.0, 240.0}) {
-      for (const int docked_w : {400, 320, 241, 240, 200, 126}) {
+      for (const int docked_w : {400, 320, 241, 240, 200, 159, 126}) {
         Scene scene(docked_w, platform);
         auto& r = scene.r;
         scene.OpenFlyout();
-        assert(r.region_w == 240 && r.shell.flyout_active);
-        assert(r.shell.rect.x() == 4 && r.shell.rect.y() == 4 &&
-               r.shell.rect.width() == 232 && r.shell.rect.height() == 792);
+        assert(r.region_w == r.docked_w + zan::kFlyoutWindowInsetDip + 6 && r.shell.flyout_active);
+        assert(r.shell.rect.x() == zan::kFlyoutWindowInsetDip && r.shell.rect.y() == 4 &&
+               r.shell.rect.width() == docked_w + 1 && r.shell.rect.height() == 792);
 
         // Pin (recording 00:29.99, docked width 400 DIP).
         scene.ToggleSidebar(/*collapse=*/false);
-        int prev_w = 240;
+        const int outer = r.region_w;
+        int prev_w = outer;
+        int largest_step = 0;
         const auto frames = scene.Play(hz, -1.0, [&] {
-          scene.ExpectFilled();
+          assert(r.shell.rect.width() - 8 - 2 == docked_w - 5 - 8 - 2);
           assert(r.region_w >= r.DockedWidth());  // never uncovers the page edge
-          assert(docked_w >= 240 ? r.region_w >= prev_w : r.region_w <= prev_w);
+          assert(r.region_w <= prev_w);
+          largest_step = std::max(largest_step, prev_w - r.region_w);
           prev_w = r.region_w;
         });
-        assert(frames.size() >= 3 && frames.front().second == 240 &&
+        assert(frames.size() >= 3 && frames.front().second == outer &&
                frames.back().second == docked_w);
+        if (docked_w == 400) std::printf("pin width 400 hz %.0f platform %d: %d -> %d, max step %d DIP\n", hz, platform.long_show_ms, outer, docked_w, largest_step);
+        assert(largest_step <= 4);
         assert(scene.LayoutFrame() == docked_w);  // settled
         scene.ExpectFilled();
 
@@ -2501,9 +2536,12 @@ int main() {
         const auto expect_slide = [&] {
           assert(r.region_w - r.DockedWidth() >= 0 &&
                  r.region_w - r.DockedWidth() <= 1);
-          if (r.region_w > 5) {
-            assert(r.shell.visible && r.shell.rect.width() == docked_w - 5 &&
-                   r.shell.rect.x() + r.shell.rect.width() == r.region_w - 5);
+          const int handle = r.resize_area_width_;
+          assert(r.shell.visible == (r.region_w > handle));
+          if (r.shell.visible) {
+            const int parent_width = std::max(docked_w, r.region_w) - handle;
+            assert(r.shell.rect.width() == parent_width);
+            assert(r.shell.rect.x() == r.region_w - handle - parent_width);
           }
         };
         scene.ToggleSidebar(/*collapse=*/true);
@@ -2525,6 +2563,60 @@ int main() {
     }
   }
 
+  // Recompute the available width at every layout, including the final frame
+  // without an active motion. A window resize itself may change it immediately.
+  for (const auto platform : {kFlyover, kContinuous}) {
+    for (const double hz : {60.0, 240.0}) {
+      for (const bool shrink_mid_animation : {false, true}) {
+        Scene scene(400, platform);
+        auto& r = scene.r;
+        r.window_cap = shrink_mid_animation ? 400 : 260;
+        scene.OpenFlyout();
+        assert(r.region_w == r.window_cap + zan::kFlyoutWindowInsetDip + 6);
+        assert(r.shell.rect.width() == r.window_cap + 1);
+        scene.ToggleSidebar(false);
+        int previous_outer = r.region_w;
+        int previous_row = r.shell.rect.width() - 8 - 8;
+        int frame = 0;
+        int max_outer_step = 0, max_row_step = 0;
+        scene.Play(hz, -1.0, [&] {
+          // Frame five is the first layout that sees the new window size.
+          if (!(shrink_mid_animation && frame == 5)) {
+            max_outer_step = std::max(max_outer_step, std::abs(r.region_w - previous_outer));
+            max_row_step = std::max(max_row_step, std::abs(r.shell.rect.width() - 8 - 2 - previous_row));
+          }
+          assert(r.region_w >= r.window_cap && r.region_w <= r.window_cap + zan::kFlyoutWindowInsetDip + 6);
+          assert(r.shell.rect.width() >= r.window_cap - 5 &&
+                 r.shell.rect.width() <= r.window_cap + 1);
+          previous_outer = r.region_w;
+          previous_row = r.shell.rect.width() - 8 - 2;
+          if (++frame == 5 && shrink_mid_animation) r.window_cap = 260;
+        });
+        assert(r.region_w == 260 && r.shell.rect.width() == 255);
+        assert(max_outer_step <= 4 && max_row_step == 0);
+        r.window_cap = 400;
+        assert(scene.LayoutFrame() == 400 && r.shell.rect.width() == 395);
+        std::printf("cap pin: %dms %.0fHz shrink-at-5=%d frames=%d max outer/row=%d/%d\n",
+                    platform.long_show_ms, hz, shrink_mid_animation, frame,
+                    max_outer_step, max_row_step);
+      }
+    }
+  }
+
+  {
+    Scene scene(300);
+    auto& helper = *ZanVtsHelpers().at(&scene.r);
+    scene.OpenFlyout();
+    assert(helper.color_updates && !helper.handle_color);
+    scene.r.AnimateExpandOnHover(false);
+    scene.Play(60.0);
+    assert(!scene.r.shell.visible);
+    const int previous_updates = helper.color_updates;
+    scene.ToggleSidebar(false);
+    scene.Play(60.0);
+    assert(helper.color_updates > previous_updates && helper.handle_color == helper.space_color);
+  }
+
   // 2b) Pin while the flyout is still revealing, and (shortcut) while it is
   //     already sliding away: the shell fills the region on every frame.
   for (const bool sliding_away : {false, true}) {
@@ -2538,11 +2630,88 @@ int main() {
       kLeadingEdgeReveal(&r);
     }
     const int on_screen = scene.Play(60.0, 50.0).back().second;
-    assert(on_screen > 20 && on_screen < 240);
+    assert(on_screen > 0 && on_screen < 400 + zan::kFlyoutWindowInsetDip + 6);
     assert(r.is_expanded_on_hover_ == !sliding_away);
     scene.ToggleSidebar(/*collapse=*/false);
-    const auto frames = scene.Play(60.0, -1.0, [&] { scene.ExpectFilled(); });
+    const auto frames = scene.Play(60.0, -1.0, [&] { assert(r.shell.rect.width() == r.docked_w - 5); });
     assert(frames.back().second == 400);
+  }
+
+  // 2c) The same pin at any moment of the reveal or the slide away, on a
+  //     window too narrow for the preferred width or not: the first pinned
+  //     frame (no time has passed) draws the rows where the floating frame
+  //     before it did, and from there the rows and the frame only move out.
+  for (const PlatformMotion platform : {kFlyover, kContinuous}) {
+    for (const double hz : {60.0, 240.0}) {
+      for (const int cap : {260, 400}) {
+        for (const bool sliding_away : {false, true}) {
+          // Every 240 Hz frame of the motion, which takes in every 60 Hz
+          // one: 8 frames at 60 Hz is where the 400/260 reveal has just
+          // brought the whole card on screen (266 DIP shown).
+          for (int tick = 1; tick <= 96; ++tick) {
+            const double at_ms = tick * 1000.0 / 240.0;
+            Scene scene(400, platform);
+            auto& r = scene.r;
+            r.window_cap = cap;
+            if (sliding_away) {
+              scene.OpenFlyout();
+              r.AnimateExpandOnHover(/*expand=*/false);
+            } else {
+              r.state.collapsed = true;
+              kLeadingEdgeReveal(&r);
+            }
+            // The floating card is 6 DIP wider and pads its rows 6 DIP more.
+            const auto row_right = [&] {
+              const int w = r.shell.rect.width();
+              return r.shell.rect.x() + w - (w == cap + 1 ? 8 : 2);
+            };
+            scene.Play(hz, at_ms);
+            if (!r.shell.visible) continue;  // already slid away: a plain expand
+            const int row_before = row_right();
+            const int outer_before = r.region_w;
+            scene.ToggleSidebar(/*collapse=*/false);
+            int frame = 0, row_prev = row_before, outer_prev = outer_before;
+            int first_row_step = 0;
+            // A card wholly on screen only gives up its margin; one still
+            // part-way out keeps coming.
+            bool from_outside = false;
+            scene.Play(hz, -1.0, [&] {
+              // A sliver thinner than the resize strip draws no card yet.
+              if (!r.shell.visible) {
+                assert(r.region_w <= 5 && r.region_w >= outer_prev - 6);
+                ++frame;
+                outer_prev = r.region_w;
+                return;
+              }
+              assert(r.shell.rect.width() == cap - 5);
+              if (frame++ == 0) {
+                first_row_step = row_right() - row_before;
+                // Zen's reveal overshoots the open card by a few DIP near its
+                // end; a pin there settles that overshoot at once.
+                const int overshoot =
+                    std::max(0, outer_before - (cap + zan::kFlyoutWindowInsetDip + 6));
+                assert(first_row_step <= 1 && first_row_step >= -1 - overshoot);
+                assert(r.region_w <= outer_before && r.region_w >= outer_before - 6);
+                from_outside = r.region_w > cap;
+              } else if (from_outside) {
+                assert(row_right() <= row_prev && row_right() >= cap - 5 - 2);
+                assert(r.region_w <= outer_prev && r.region_w >= cap);
+              } else {
+                assert(row_right() >= row_prev);
+                assert(r.region_w >= outer_prev);
+              }
+              row_prev = row_right();
+              outer_prev = r.region_w;
+            });
+            assert(frame >= 3 && r.region_w == cap && row_right() == cap - 5 - 2);
+            if (cap == 260 && tick == 12 && platform.long_show_ms == kFlyover.long_show_ms)
+              std::printf("mid-slide pin: cap 260 %.0fHz %s at 50ms: row %d -> %d, frame %d -> first pinned\n",
+                          hz, sliding_away ? "sliding away" : "revealing", row_before,
+                          row_before + first_row_step, outer_before);
+          }
+        }
+      }
+    }
   }
   return 0;
 }

@@ -1,0 +1,102 @@
+// Compiled twice by verify-m159-patches.mjs with the pinned and patched OnResize.
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <optional>
+
+#define CHECK assert
+namespace base {
+struct UserMetricsAction { explicit UserMetricsAction(const char*) {} };
+void RecordAction(UserMetricsAction) {}
+void UmaHistogramCounts1000(const char*, int) {}
+}
+namespace tabs {
+constexpr int kVerticalTabStripCollapseSnapWidth = 91;
+constexpr int kVerticalTabStripUncollapsedMinWidth = 126;
+constexpr int kVerticalTabStripUncollapsedMaxWidth = 400;
+constexpr int kVerticalTabStripDefaultUncollapsedWidth = 240;
+constexpr int kVerticalTabStripCollapsedWidth = 56;
+struct VerticalTabStripState { bool collapsed = false; int uncollapsed_width = 300; };
+}
+constexpr int kSnapDistance = 15;
+struct Controller {
+  int saved, writes = 0, collapse_requests = 0;
+  bool resizing = false;
+  void SetUncollapsedWidth(int w) { saved = w; ++writes; }
+  int GetUncollapsedWidth() const { return saved; }
+  void SetIsResizing(bool r) { resizing = r; }
+  void RequestCollapse(bool) { ++collapse_requests; }
+};
+struct Child { void SetIsAnimatingSize(bool) {} void SetVisible(bool) {} };
+struct VerticalTabStripRegionView;
+template<class T> using raw_ptr = T*;
+namespace base {
+template<class T> class AutoReset {
+ public:
+  AutoReset(T* ptr, T value) : ptr_(ptr), saved_(*ptr) { *ptr = value; }
+  ~AutoReset() { *ptr_ = saved_; }
+ private:
+  T* ptr_;
+  T saved_;
+};
+}
+namespace zan { inline bool IsShellEnabled() { return true; } constexpr int kZanShellViewId=1; }
+
+namespace base::i18n { bool rtl=false; bool IsRTL(){return rtl;} }
+namespace gfx { struct Point{int X,Y; Point(int x,int y):X(x),Y(y){} int x()const{return X;} int y()const{return Y;}}; }
+struct View{template<typename H>static void ConvertPointToScreen(H* h,gfx::Point* p){p->X+=h->origin;}};
+enum class Axis{kHorizontal,kVertical};
+namespace views {
+struct ResizeArea : Child {
+  explicit ResizeArea(VerticalTabStripRegionView* owner) : owner(owner) {}
+  virtual void OnMouseCaptureLost();
+  bool is_resizing() { return is_resizing_; }
+  VerticalTabStripRegionView* owner;
+  bool is_resizing_=false; int initial_position_=0,origin=330; Axis axis_=Axis::kHorizontal; void SetInitialPosition(int); void ReportResizeAmount(int,bool);
+};
+}
+constexpr int kResizeAreaWidth = 5;
+struct VerticalTabStripRegionView {
+  explicit VerticalTabStripRegionView(int user, int cap)
+      : controller{user}, target_collapse_state_{false, user}, limit(cap) {}
+  Controller controller;
+  Controller* state_controller_ = &controller;
+  Child child;
+  bool is_expanded_on_hover_ = false;
+  bool is_expanded_on_hover() const { return is_expanded_on_hover_; }
+  int uncollapsed_width() const { return target_collapse_state_.uncollapsed_width; }
+  struct Shell {
+    int w;
+    bool GetVisible() const { return true; }
+    int width() const { return w; }
+  } shell{};
+  Shell* GetViewByID(int) { return &shell; }
+  views::ResizeArea initial_handle{this};
+  struct HandlePtr {
+    views::ResizeArea* ptr;
+    views::ResizeArea* operator->() const {return ptr;}
+    views::ResizeArea* get() const {return ptr;}
+  } resize_area_{&initial_handle};
+  Child* tab_strip_view() { return &child; }
+  tabs::VerticalTabStripState target_collapse_state_;
+  int limit;
+  std::optional<int> starting_width_on_resize_;
+  int width() const { return std::min(limit, target_collapse_state_.uncollapsed_width) + (is_expanded_on_hover_ ? 14 : 0); }
+  bool ShouldShowResizeArea() const { return true; }
+  bool IsAnimatingSize() const { return false; }
+  void InvalidateLayout() {}
+  void OnResize(int, bool);
+  void frame(int delta, bool done) {
+    OnResize(delta, done);
+    std::printf("%d %d %d %d %d %d\n", width(), target_collapse_state_.uncollapsed_width,
+                controller.saved, controller.writes, controller.resizing, controller.collapse_requests);
+  }
+};
+
+POINTER_METHODS
+#define METADATA_HEADER(name, base_class)
+#define BEGIN_METADATA(name)
+#define END_METADATA
+HANDLE_CLASS
+RESIZE_METHOD
