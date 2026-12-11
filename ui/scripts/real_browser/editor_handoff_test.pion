@@ -1,0 +1,18 @@
+import "lg"
+import "ui"
+import "view"
+
+test "secondary to active Profile rename editor handoff" {
+  let store = SidebarStore::new(6110, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=800.0, platform=3, keys=3, theme=lg::ui_theme)
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"BrowserProfile\"}]}"))
+  t.draw()
+  t.act(view::Role::TextField, view::Action::SetText("Profiles"), label="Filter Settings")
+  t.act(view::Role::Button, view::Action::Activate, label="Rename Profile BrowserProfile")
+  t.act(view::Role::TextField, view::Action::SetText("Unsaved draft"), label="Rename Profile")
+  t.act(view::Role::Button, view::Action::Activate, label="Rename Profile Home")
+  t.draw()
+  debug_assert(t.all(view::Role::TextField, label="Rename Profile").length() == 1, "Exactly one rename editor")
+  debug_assert(store.rename_profile_field.text() == "Home", "The editor holds the active Profile name")
+  t.dispose()
+}
