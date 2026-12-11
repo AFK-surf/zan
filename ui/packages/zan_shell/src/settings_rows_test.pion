@@ -224,3 +224,51 @@ test "Settings rows: each new entry asks the host for its own page, command or s
     t.dispose()
   }
 }
+
+test "Settings rows: Rename on one profile while another's name is being edited moves the one editor there" {
+  for order in [("Personal", "Work"), ("Work", "Personal")] {
+    let (first, second) = order
+    let calls : Array[String] = []
+    let (t, store) = rows_open(19420, "all", calls=calls)
+    t.type_text("Profiles")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Rename Profile " + first)
+    t.run_for(200.0)
+    t.click(view::Role::Button, label="Rename Profile " + second)
+    t.run_for(300.0)
+    t.draw()
+    let want = if second == "Work" { "Default" } else { "Profile 1" }
+    debug_assert(store.rename_profile_id.get() == want, "the editor must be on \{second}")
+    debug_assert(t.all(view::Role::TextField, label="Rename Profile").length() == 1, "one editor, on \{second}'s row")
+    debug_assert(store.rename_profile_field.text() == second, "the editor holds \{second}'s name")
+    debug_assert(
+      match t.focused() {
+        Some(f) => f.label == "Rename Profile"
+        None => false
+      },
+      "the editor on \{second}'s row has the focus",
+    )
+    store.rename_profile_field.set(second + " 2")
+    calls.clear()
+    t.click(view::Role::Button, label="Save Rename Profile " + second)
+    t.run_for(100.0)
+    debug_assert(calls.contains("renameProfile:{\"id\":\"\{want}\",\"name\":\"\{second} 2\"}"), "Save renames \{second}: \{calls.join(" | ")}")
+    t.dispose()
+  }
+}
+
+test "Settings rows: Rename on the profile in use while another's unsaved draft is open drops the draft and edits the one in use (accessibility actions)" {
+  let store = SidebarStore::new(6110, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=800.0, platform=3, keys=3, theme=lg::ui_theme)
+  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"BrowserProfile\"}]}"))
+  t.draw()
+  t.act(view::Role::TextField, view::Action::SetText("Profiles"), label="Filter Settings")
+  t.act(view::Role::Button, view::Action::Activate, label="Rename Profile BrowserProfile")
+  t.act(view::Role::TextField, view::Action::SetText("Unsaved draft"), label="Rename Profile")
+  t.act(view::Role::Button, view::Action::Activate, label="Rename Profile Home")
+  t.draw()
+  debug_assert(t.all(view::Role::TextField, label="Rename Profile").length() == 1, "Exactly one rename editor")
+  debug_assert(store.rename_profile_field.text() == "Home", "The editor holds the active Profile name")
+  debug_assert(store.rename_profile_id.get() == "Default", "the editor is on the profile in use")
+  t.dispose()
+}
