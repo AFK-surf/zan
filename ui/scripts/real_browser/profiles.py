@@ -12,6 +12,8 @@ import time
 
 import websocket
 
+from mute_study import exercise
+
 from crashpad import environment, no_dumps, verify_handler
 
 NAME = "BrowserProfile"
@@ -267,7 +269,9 @@ def launch(exe, profile, lib):
         args.append("--use-mock-keychain")
     if lib:
         args.append("--zan-invar-lib=" + str(lib))
-    with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=environment(profile)) as proc:
+    env = environment(profile)
+    env["ZAN_MUTE_DIAG_PATH"] = str(profile / "mute-probe.log")
+    with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=env) as proc:
         ws = None
         browser = None
         try:
@@ -314,6 +318,7 @@ def main():
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--ui", type=Path)
     parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
+    parser.add_argument("--mute-study", action="store_true")
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text())
     version = manifest["engineVersion"]
@@ -335,6 +340,19 @@ def main():
     print("Real Chromium", manifest["chromiumVersion"], version, exe,
           "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
           flush=True)
+    if args.mute_study:
+        results = []
+        for playing in (False, True):
+            try:
+                with tempfile.TemporaryDirectory(prefix="zan-mute-") as directory:
+                    with launch(exe, Path(directory), lib) as browser:
+                        results.append(exercise(browser, playing, until))
+            except Exception as error:
+                print("Fixture failed:", playing, repr(error), flush=True)
+                results.append("incomplete")
+        if results != ["Unmute Tab", "Unmute Tab"]:
+            raise AssertionError(f"Silent and audible menus immediately after mute: {results}")
+        return
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)

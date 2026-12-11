@@ -53,9 +53,13 @@ class DesktopInput:
 
     def context_menu(self, node):
         center = self.row_point(node)
-        for event_type in (Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp):
-            event = Q.CGEventCreateMouseEvent(None, event_type, center, Q.kCGMouseButtonRight)
-            Q.CGEventPostToPid(self.pid, event)
+        system = AX.AXUIElementCreateSystemWide()
+        error, hit = AX.AXUIElementCopyElementAtPosition(system, *center, None)
+        if error or not hit or AX.AXUIElementGetPid(hit, None) != (0, self.pid):
+            raise RuntimeError(f"Fixture tab is obscured at {center}")
+        for kind in (Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp):
+            event = Q.CGEventCreateMouseEvent(None, kind, center, Q.kCGMouseButtonRight)
+            Q.CGEventPost(Q.kCGHIDEventTap, event)
 
     def drag(self, start, end):
         def send(kind, pos):
