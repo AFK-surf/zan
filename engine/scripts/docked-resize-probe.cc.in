@@ -29,18 +29,55 @@ struct Controller {
   void RequestCollapse(bool) { ++collapse_requests; }
 };
 struct Child { void SetIsAnimatingSize(bool) {} void SetVisible(bool) {} };
+struct VerticalTabStripRegionView;
+template<class T> using raw_ptr = T*;
+namespace base {
+template<class T> class AutoReset {
+ public:
+  AutoReset(T* ptr, T value) : ptr_(ptr), saved_(*ptr) { *ptr = value; }
+  ~AutoReset() { *ptr_ = saved_; }
+ private:
+  T* ptr_;
+  T saved_;
+};
+}
+namespace zan { inline bool IsShellEnabled() { return true; } constexpr int kZanShellViewId=1; }
+namespace views {
+struct ResizeArea : Child {
+  explicit ResizeArea(VerticalTabStripRegionView* owner) : owner(owner) {}
+  virtual void OnMouseCaptureLost();
+  bool is_resizing() { return dragging; }
+  VerticalTabStripRegionView* owner;
+  bool dragging = false;
+};
+}
+constexpr int kResizeAreaWidth = 5;
 struct VerticalTabStripRegionView {
   explicit VerticalTabStripRegionView(int user, int cap)
       : controller{user}, target_collapse_state_{false, user}, limit(cap) {}
   Controller controller;
   Controller* state_controller_ = &controller;
   Child child;
-  Child* resize_area_ = &child;
+  bool is_expanded_on_hover_ = false;
+  bool is_expanded_on_hover() const { return is_expanded_on_hover_; }
+  int uncollapsed_width() const { return target_collapse_state_.uncollapsed_width; }
+  struct Shell {
+    int w;
+    bool GetVisible() const { return true; }
+    int width() const { return w; }
+  } shell{};
+  Shell* GetViewByID(int) { return &shell; }
+  views::ResizeArea initial_handle{this};
+  struct HandlePtr {
+    views::ResizeArea* ptr;
+    views::ResizeArea* operator->() const {return ptr;}
+    views::ResizeArea* get() const {return ptr;}
+  } resize_area_{&initial_handle};
   Child* tab_strip_view() { return &child; }
   tabs::VerticalTabStripState target_collapse_state_;
   int limit;
   std::optional<int> starting_width_on_resize_;
-  int width() const { return std::min(limit, target_collapse_state_.uncollapsed_width); }
+  int width() const { return std::min(limit, target_collapse_state_.uncollapsed_width) + (is_expanded_on_hover_ ? 14 : 0); }
   bool ShouldShowResizeArea() const { return true; }
   bool IsAnimatingSize() const { return false; }
   void InvalidateLayout() {}
@@ -52,7 +89,32 @@ struct VerticalTabStripRegionView {
   }
 };
 
+void views::ResizeArea::OnMouseCaptureLost() {
+  dragging = false;
+  // The upstream delegate receives a bogus local-to-screen delta after capture loss.
+  owner->OnResize(1000, true);
+}
+#define METADATA_HEADER(name, base_class)
+#define BEGIN_METADATA(name)
+#define END_METADATA
+RESIZE_AREA_DEFINITION
 ON_RESIZE_DEFINITION
+
+#ifdef ZAN_FLOATING_HANDLE
+struct ZanShellView {
+  struct Setter {
+    VerticalTabStripRegionView* vts;
+    explicit operator bool() const { return vts != nullptr; }
+    void Run(int width) { WIDTH_RPC_CALLBACK
+    }
+  } set_user_width_;
+  Controller* state_controller_;
+  bool flyout_layout_active_;
+  VerticalTabStripRegionView* parent() const { return set_user_width_.vts; }
+  std::optional<int> ResizeSidebarToWidth(int);
+};
+WIDTH_RPC_METHOD
+#endif
 
 int main() {
   VerticalTabStripRegionView narrow(400, 260);
@@ -65,6 +127,38 @@ int main() {
   assert(release.width() == 316 && release.controller.saved == 300);
   release.frame(40, true);
   assert(release.controller.saved == 340 && release.controller.writes == 1);
+#ifdef ZAN_FLOATING_HANDLE
+  VerticalTabStripRegionView target(300, 400);
+  target.is_expanded_on_hover_ = true;
+  ZanShellView rpc{{&target}, &target.controller, true};
+  assert(target.width() == 314);
+  assert(rpc.ResizeSidebarToWidth(320) == 320 && target.controller.saved == 320);
+  for (auto [saved, available] : {std::pair{300, 300}, std::pair{400, 260}}) {
+    for (bool cancel : {false, true}) {
+      VerticalTabStripRegionView flyout(saved, available);
+      ZanSidebarResizeArea handle(&flyout);
+      flyout.resize_area_.ptr = &handle;
+      flyout.is_expanded_on_hover_ = true;
+      flyout.target_collapse_state_.collapsed = true;
+      flyout.shell.w = available - 5 + 6;
+      handle.OnMouseCaptureLost();
+      assert(flyout.controller.writes == 0);
+      const int move = saved == 400 ? -36 : 36;
+      handle.dragging = true;
+      flyout.OnResize(move, false);
+      assert(flyout.uncollapsed_width() == available + move);
+      assert(flyout.controller.writes == 0);
+      if (cancel) {
+        handle.OnMouseCaptureLost();
+      } else {
+        flyout.OnResize(saved == 400 ? -36 : 40, true);
+      }
+      assert(flyout.controller.saved == (saved == 400 ? 224 : (cancel ? 336 : 340)));
+      assert(flyout.controller.writes == 1 && !flyout.controller.resizing);
+      assert(flyout.target_collapse_state_.collapsed && flyout.controller.collapse_requests == 0);
+    }
+  }
+#endif
   for (int delta : {1000, -1000, -70, 32}) {
     release.frame(delta / 2, false);
     release.frame(delta, true);

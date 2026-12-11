@@ -189,6 +189,13 @@ struct Timer {
 };
 
 struct Harness {
+  struct Handle {
+    bool captured = false;
+    bool is_resizing() const { return captured; }
+    bool GetVisible() const { return false; }
+    gfx::Rect GetBoundsInScreen() const { return {0, 0, 0, 0}; }
+  } handle;
+  Handle* resize_area_ = &handle;
   const bool* flyout_active = nullptr;
   int space_color = 0x87a3b2;
   std::optional<int> handle_color;
@@ -399,6 +406,21 @@ int main() {
 #endif
   assert(h.expand_calls == before_max + 1 && h.expanded);
 
+  // Captured pointer can leave both the VTS and the browser for longer than
+  // the exit debounce. Releasing it re-enables the normal exit timer.
+  h.expanded = true;
+  h.handle.captured = true;
+  display::Screen::Get()->p = {900, 900};
+  base::now = 1000;
+  h.CheckFlyoutExit();
+  base::now = 1400;
+  h.CheckFlyoutExit();
+  assert(h.expanded);
+  h.handle.captured = false;
+  h.CheckFlyoutExit();
+  base::now = 1700;
+  h.CheckFlyoutExit();
+  assert(!h.expanded);
   // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[40, 792))
   // collapses flyout cleanly after 150ms in BOTH windowed & maximized:
   h.v.card.bounds = gfx::Rect{108, 40, 232, 752};

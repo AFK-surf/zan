@@ -486,10 +486,43 @@ constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
     );
   }
 
+  const metadata = '#include "ui/base/metadata/metadata_impl_macros.h"';
+  out = replaceOnce(out, metadata,
+    '#include "base/auto_reset.h"\n#include "ui/base/metadata/metadata_header_macros.h"\n' + metadata,
+    "vts:resize_metadata_headers");
+
   const zanVtsHelperClass = `// ZAN_VTS_HELPER_V9: Bridges Space frame color to resize_area_ and provides
 // Zen-calibrated 0ms leading-edge hover reveal, windowed left-edge crossing
 // reveal (_getCrossedEdge parity), and 150ms debounced flyout exit using the
 // laid-out floating card + Zen outside-leading-edge keep-alive zone.
+class ZanSidebarResizeArea : public views::ResizeArea {
+  METADATA_HEADER(ZanSidebarResizeArea, views::ResizeArea)
+
+ public:
+  explicit ZanSidebarResizeArea(VerticalTabStripRegionView* owner)
+      : views::ResizeArea(owner), owner_(owner) {}
+
+  void OnMouseCaptureLost() override {
+    if (!zan::IsShellEnabled() || !owner_->is_expanded_on_hover()) {
+      views::ResizeArea::OnMouseCaptureLost();
+      return;
+    }
+    if (is_resizing()) {
+      base::AutoReset<bool> reset(&finishing_capture_loss_, true);
+      views::ResizeArea::OnMouseCaptureLost();
+    }
+  }
+
+  bool finishing_capture_loss() const { return finishing_capture_loss_; }
+
+ private:
+  raw_ptr<VerticalTabStripRegionView> owner_;
+  bool finishing_capture_loss_ = false;
+};
+
+BEGIN_METADATA(ZanSidebarResizeArea)
+END_METADATA
+
 class ZanVtsHelper : public ui::EventObserver {
  public:
   ZanVtsHelper(VerticalTabStripRegionView* vts,
@@ -638,6 +671,10 @@ class ZanVtsHelper : public ui::EventObserver {
 
   bool IsCursorInKeepAliveZone() const {
     const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+    if (resize_area_->is_resizing() ||
+        (resize_area_->GetVisible() && resize_area_->GetBoundsInScreen().Contains(cursor))) {
+      return true;
+    }
     const gfx::Rect r = vts_->GetBoundsInScreen();
     const auto* card_view = vts_->GetViewByID(zan::kZanShellViewId);
     gfx::Rect card_rect;
@@ -741,6 +778,9 @@ ZanVtsHelpers() {
       );
     }
   }
+
+  out = replaceOnce(out, "std::make_unique<views::ResizeArea>(this)",
+      "std::make_unique<ZanSidebarResizeArea>(this)", "vts:ignore_capture_loss_before_drag");
 
   const zanShellMountBlock = `  if (zan::IsShellEnabled()) {
     if (!zan::IsMemberBrowser(browser_view->browser())) {
@@ -1202,6 +1242,33 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     }
   }
 
+  out = replaceOnce(out,
+    "  if (zan::IsShellEnabled()) {\n    if (!zan::IsMemberBrowser(browser_view->browser())) {",
+    `  if (zan::IsShellEnabled()) {
+    auto set_user_width = base::BindRepeating(
+        [](VerticalTabStripRegionView* vts, int width) {
+          if (!vts->is_expanded_on_hover_) {
+            vts->OnResize(width - vts->width(), /*done_resizing=*/true);
+            return;
+          }
+          vts->target_collapse_state_.uncollapsed_width = width;
+          vts->state_controller_->SetUncollapsedWidth(width);
+          vts->InvalidateLayout();
+        },
+        base::Unretained(this));
+    if (!zan::IsMemberBrowser(browser_view->browser())) {`, "vts:absolute_width_callback");
+  out = replaceOnce(out, "browser_view->browser(), state_controller_, this));",
+    "browser_view->browser(), state_controller_, set_user_width));", "vts:absolute_width_shell");
+  out = replaceOnce(out, "tabs::VerticalTabStripStateController* sc) {\n                auto* zan_shell",
+    "tabs::VerticalTabStripStateController* sc, base::RepeatingCallback<void(int)> set_width) {\n                auto* zan_shell",
+    "vts:absolute_width_promoter_parameter");
+  out = replaceOnce(out, "std::make_unique<zan::ZanShellView>(browser, sc, vts));",
+    "std::make_unique<zan::ZanShellView>(browser, sc, std::move(set_width)));",
+    "vts:absolute_width_promoted_shell");
+  out = replaceOnce(out, "base::Unretained(this), browser_view->browser(),\n              state_controller_));",
+    "base::Unretained(this), browser_view->browser(),\n              state_controller_, std::move(set_user_width)));",
+    "vts:absolute_width_promoter_binding");
+
   if (!out.includes("zan_shell->SetToolbarHeightInset(toolbar_height);")) {
     out = replaceOnce(
       out,
@@ -1228,23 +1295,56 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     );
   }
 
-  // Keep native resize_area_ hidden when collapsed (0 DIP), member browser, or
-  // flying out across all 4 ShouldShowResizeArea() call sites.
-  if (!out.includes("is_expanded_on_hover_ ||\n       !zan::ShouldShowSidebarShell(")) {
-    out = replaceOnce(
-      out,
-      "bool VerticalTabStripRegionView::ShouldShowResizeArea() const {",
-      `bool VerticalTabStripRegionView::ShouldShowResizeArea() const {
-  if (zan::IsShellEnabled() &&
-      (is_expanded_on_hover_ ||
-       !zan::ShouldShowSidebarShell(
-           bounds().width(),
-           zan::IsMemberBrowser(browser_view()->browser())))) {
+  out = replaceOnce(
+    out,
+    "bool VerticalTabStripRegionView::ShouldShowResizeArea() const {",
+    `bool VerticalTabStripRegionView::ShouldShowResizeArea() const {
+  if (zan::IsShellEnabled() && !zan::ShouldShowSidebarShell(
+          width(), zan::IsMemberBrowser(browser_view()->browser()))) {
     return false;
-  }`,
-      "vts:v4_hide_resize_area_in_flyout"
-    );
   }
+  if (zan::IsShellEnabled() && is_expanded_on_hover_) {
+    return organizer_panel_show_percent_ == 0.0;
+  }`,
+    "vts:flyout_resize_visibility"
+  );
+  const handleBounds = "  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,\n                                        0, resize_area_width_,";
+  out = replaceOnce(out, handleBounds, `  const int handle_width = zan::IsShellEnabled() && is_expanded_on_hover_
+      ? kResizeAreaWidth : resize_area_width_;
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - handle_width,
+                                        0, handle_width,`, "vts:flyout_handle_bounds");
+  const resizeBegin = "  CHECK(tab_strip_view());\n  tab_strip_view()->SetIsAnimatingSize(!done_resizing);";
+  out = replaceOnce(out, resizeBegin, `  if (zan::IsShellEnabled() && is_expanded_on_hover_) {
+    auto* shell = GetViewByID(zan::kZanShellViewId);
+    if (!shell || !shell->GetVisible())
+      return;
+    if (!starting_width_on_resize_) {
+      // Child width is stable while sliding and already reflects this window's allocation.
+      starting_width_on_resize_ = shell->width() + kResizeAreaWidth - ${flyoutExtraPadding};
+      state_controller_->SetIsResizing(true);
+    }
+    const auto* handle = static_cast<ZanSidebarResizeArea*>(resize_area_.get());
+    if (!handle->finishing_capture_loss()) {
+      int requested = std::clamp(*starting_width_on_resize_ + resize_amount,
+          tabs::kVerticalTabStripUncollapsedMinWidth, tabs::kVerticalTabStripUncollapsedMaxWidth);
+      if (std::abs(requested - tabs::kVerticalTabStripDefaultUncollapsedWidth) < kSnapDistance)
+        requested = tabs::kVerticalTabStripDefaultUncollapsedWidth;
+      target_collapse_state_.uncollapsed_width = requested;
+    }
+    if (done_resizing) {
+      starting_width_on_resize_.reset();
+      state_controller_->SetUncollapsedWidth(uncollapsed_width());
+      state_controller_->SetIsResizing(false);
+    }
+    InvalidateLayout();
+    return;
+  }
+` + resizeBegin, "vts:hover_only_resize");
+  out = replaceOnce(out,
+    "  if (keep_current_state_lock_count_ > 0) {",
+    `  if (keep_current_state_lock_count_ > 0 ||
+      (zan::IsShellEnabled() && is_expanded_on_hover_ && resize_area_->is_resizing())) {`,
+    "vts:keep_flyout_during_resize");
 
   if (!out.includes("if (auto* zan_shell = GetViewByID(zan::kZanShellViewId);\n        zan_shell && zan_shell->GetVisible())")) {
     if (out.includes("  shadow_frame_->SetBoundsRect(GetLocalBounds());")) {

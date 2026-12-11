@@ -562,8 +562,21 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
 });
 
 test("apply-patches.mjs Wave 9 Unit 0 member-browser patches are byte-identical across cold and upgrade states", () => {
+  const resizeFixture = `void VerticalTabStripRegionView::OnResize(int resize_amount, bool done_resizing) {
+  CHECK(tab_strip_view());
+  tab_strip_view()->SetIsAnimatingSize(!done_resizing);
+    starting_width_on_resize_ = width();
+  if (!new_state.collapsed) {
+    new_state.uncollapsed_width = 240;
+  }
+  target_collapse_state_ = new_state;
+}
+void VerticalTabStripRegionView::OnCollapseStateChanged() {
+  resize_area_width_ = collapsed ? kCollapsedResizeAreaWidth : kResizeAreaWidth;
+}`;
   const coldVts = `
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
+#include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/events/event.h"
 
 namespace {
@@ -577,6 +590,7 @@ constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
 }
 
 VerticalTabStripRegionView::VerticalTabStripRegionView() {
+  resize_area_ = AddChildView(std::make_unique<views::ResizeArea>(this));
   shadow_frame_ = AddChildView(std::make_unique<ShadowFrameView>(
       kExpandOnHoverShadowElevation, kExpandOnHoverShadowAlpha));
 }
@@ -637,9 +651,12 @@ void VerticalTabStripRegionView::SetCaptionWidth(int caption_button_width) {
 }
 
 void VerticalTabStripRegionView::Layout() {
-  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_, 0, 6, height()));
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,
+                                        0, resize_area_width_, height()));
   resize_area_->SetVisible(ShouldShowResizeArea());
 }
+
+${resizeFixture}
 
 bool VerticalTabStripRegionView::ShouldShowResizeArea() const {
   return true;
@@ -650,6 +667,9 @@ void VerticalTabStripRegionView::HandleMouseExited() {
 }
 
 void VerticalTabStripRegionView::UpdateExpandOnHoverState(std::optional<bool> hovered) {
+  if (keep_current_state_lock_count_ > 0) {
+    return;
+  }
   const bool should_expand =
       !suppress_expand_on_hover_ &&
       state_controller_->IsExpandOnHoverEnabled() &&
@@ -682,6 +702,7 @@ void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/events/event.h"
 
 namespace {
@@ -695,6 +716,7 @@ constexpr ShadowFrameView::ShadowAlpha kExpandOnHoverShadowAlpha(
 }
 
 VerticalTabStripRegionView::VerticalTabStripRegionView() {
+  resize_area_ = AddChildView(std::make_unique<views::ResizeArea>(this));
   if (zan::IsShellEnabled()) {
     auto* zan_shell = AddChildView(std::make_unique<zan::ZanShellView>(
         browser_view->browser(), state_controller_));
@@ -794,9 +816,12 @@ void VerticalTabStripRegionView::Layout() {
     zan_shell->SetVisible(true);
   }
 
-  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_, 0, 6, height()));
+  resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,
+                                        0, resize_area_width_, height()));
   resize_area_->SetVisible(ShouldShowResizeArea());
 }
+
+${resizeFixture}
 
 bool VerticalTabStripRegionView::ShouldShowResizeArea() const {
   return true;
@@ -807,6 +832,9 @@ void VerticalTabStripRegionView::HandleMouseExited() {
 }
 
 void VerticalTabStripRegionView::UpdateExpandOnHoverState(std::optional<bool> hovered) {
+  if (keep_current_state_lock_count_ > 0) {
+    return;
+  }
   const bool should_expand =
       !suppress_expand_on_hover_ &&
       state_controller_->IsExpandOnHoverEnabled() &&
@@ -1047,7 +1075,11 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.strictEqual(guardCount, 1, `HandleMouseExited must contain exactly 1 keep-alive guard, got ${guardCount}`);
       assert.ok(outVts.includes("bool VerticalTabStripRegionView::ShouldShowResizeArea() const {\n  if (zan::IsShellEnabled() &&"));
       assert.ok(outVts.includes("it->second->Start(vts->GetWidget()->GetNativeWindow());"));
-      assert.ok(outVts.includes("browser_view->browser(), state_controller_, this"));
+      assert.ok(outVts.includes("browser_view->browser(), state_controller_, set_user_width"));
+      for (const [, name, parent] of outVts.matchAll(/class (Zan\w+) : public views::(\w+)\s*\{/g)) {
+        assert.ok(outVts.includes(`METADATA_HEADER(${name}, views::${parent})`), name);
+        assert.ok(outVts.includes(`BEGIN_METADATA(${name})\nEND_METADATA`), name);
+      }
       assert.ok(outVts.includes("!zan::IsMemberBrowser(browser_view->browser())"));
       assert.ok(outVts.includes("zan::RegisterMemberShellPromoter("));
       assert.ok(outVts.includes("resize_area_->SetVisible(false);"));
