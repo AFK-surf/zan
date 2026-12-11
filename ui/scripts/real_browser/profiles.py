@@ -12,6 +12,8 @@ import time
 
 import websocket
 
+import window_actions
+
 from crashpad import environment, no_dumps, verify_handler
 
 NAME = "BrowserProfile"
@@ -282,6 +284,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)
         with launch(exe, profile, lib) as browser:
+            window_actions.exercise(browser, until)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
