@@ -3,6 +3,7 @@ import "proto"
 import "signals"
 import "ui"
 import "view"
+import "test_state"
 
 fn ntp_test_model(
   field : ui::Field,
@@ -57,152 +58,9 @@ fn ntp_test_model(
 }
 
 test "Arc Blank Page design-system surface: 3-stop gradient, Light/Dark contrast=0, unclipped shadows, centering, and intent dispatch" {
-  let field = ui::Field::new()
-  let suggest = signals::signal_by(proto::OmniSuggestState::{
-    open: true,
-    query: "",
-    items: [
-      proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::SwitchTab,
-        title: "GitHub",
-        url: "https://github.com/",
-        subtitle: "https://github.com/",
-        badge_label: "Tab",
-        section_title: "Open Tabs",
-        tab_id: "1",
-        visits: 0,
-        score: 100.0,
-      },
-      proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::Action,
-        title: "Open Settings",
-        url: "action:open_settings",
-        subtitle: "",
-        badge_label: "Command",
-        section_title: "Commands",
-        tab_id: "",
-        visits: 0,
-        score: 10.0,
-      },
-    ],
-    selected: 0,
-    touched: true,
-  }, same=fn(_a, _b) { false })
-  let model = ntp_test_model(field, suggest)
-  let events : Array[String] = []
-  let t = ui::Tester::tree(
-    fn(root : view::View) -> Unit {
-      build_ntp_surface(root, model, fn(intent : ShellIntent) -> Unit {
-        match intent {
-          ShellIntent::OmniboxEdit(q) => events.push("edit:" + q)
-          ShellIntent::OmniboxSubmit(q) => events.push("submit:" + q)
-          ShellIntent::OmniboxMoveSelection(d) => events.push("move:\{d}")
-          ShellIntent::OmniboxSelectIndex(i) => events.push("select:\{i}")
-          ShellIntent::OmniboxEscape => events.push("escape")
-          _ => ()
-        }
-      })
-    },
-    w=1280.0,
-    h=760.0,
-    theme=lg::ui_theme,
-  )
-  lg::set_dark(Some(false))
-  t.draw()
-
-  // 1. 3 distinct gradient stops + Light & Dark contrast == 0 + unclipped shadows.
-  let light_stops = ntp_canvas_stops(model)
-  debug_assert(light_stops.length() == 3 && light_stops[0] != light_stops[1] && light_stops[1] != light_stops[2], "Light NTP canvas must have 3 distinct gradient stops")
-  debug_assert(t.contrast_faults().length() == 0, "Light NTP surface contrast must be 0")
-  t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-  lg::set_dark(Some(true))
-  t.draw()
-  let dark_stops = ntp_canvas_stops(model)
-  debug_assert(dark_stops.length() == 3 && dark_stops[0] != dark_stops[1] && dark_stops[1] != dark_stops[2], "Dark NTP canvas must have 3 distinct gradient stops")
-  debug_assert(t.contrast_faults().length() == 0, "Dark NTP surface contrast must be 0")
-  t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-  lg::set_dark(Some(false))
-  t.draw()
-
-  // 2. Centered floating card, zero Chrome NTP clutter.
-  debug_assert(t.find("Customize Zan") is None && t.find("Google") is None, "zero Chrome NTP clutter")
-  let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Search or Enter URL").rect
-  let cx = fx + fw / 2.0
-  debug_assert((cx - 640.0).abs() < 30.0, "NTP command bar must center horizontally (got \{cx})")
-
-  // 3. Intent emission: focus -> type -> arrows -> submit -> click -> escape (and IME Escape guard).
-  t.click(view::Role::TextField, label="Search or Enter URL")
-  t.type_text("zan")
-  t.draw()
-  t.key(ui::key_code_down)
-  t.key(ui::key_code_up)
-  t.key(ui::key_code_enter)
-  t.click(view::Role::Button, label="Open Settings")
-  debug_assert(events.contains("edit:zan"), "typing emits OmniboxEdit")
-  debug_assert(events.contains("move:1") && events.contains("move:-1"), "Down/Up emit OmniboxMoveSelection")
-  debug_assert(events.contains("submit:zan"), "Enter emits OmniboxSubmit")
-  debug_assert(events.contains("select:1"), "row click emits OmniboxSelectIndex")
-  t.click(view::Role::TextField, label="Search or Enter URL")
-  t.compose("に")
-  events.clear()
-  t.key(ui::key_escape)
-  debug_assert(!events.contains("escape"), "IME Escape must not emit OmniboxEscape while composing")
-  t.key(ui::key_escape)
-  debug_assert(events.contains("escape"), "non-IME Escape emits OmniboxEscape")
-
-  // 4. R3 P2 #1: Closing suggestions (`open=false`) with items retained MUST unmount rows immediately.
-  let cur_items = suggest.untracked().items
-  suggest.set(proto::OmniSuggestState::{
-    open: false,
-    query: "",
-    items: cur_items,
-    selected: -1,
-    touched: false,
-  })
-  t.draw()
-  debug_assert(t.query(view::Role::Button, label="GitHub") is None, "open=false must unmount suggestion rows even when items remain")
-  t.dispose()
-
-  // 5. R3 P2 #2: Short viewport (320x240) with 8 rows + Keyboard Hints expanded stays strictly within 240pt height!
-  let many : Array[proto::OmniSuggestItem] = []
-  for i in 0..<8 {
-    many.push(proto::OmniSuggestItem::{
-      category: proto::OmniSuggestCategory::SwitchTab,
-      title: "Tab \{i}",
-      url: "https://example.org/\{i}",
-      subtitle: "https://example.org/\{i}",
-      badge_label: "Tab",
-      section_title: "Open Tabs",
-      tab_id: "\{i + 1}",
-      visits: 0,
-      score: 100.0,
-    })
-  }
-  let s_short = signals::signal_by(
-    proto::OmniSuggestState::{ open: true, query: "", items: many, selected: 0, touched: true },
-    same=fn(_a, _b) { false },
-  )
-  let f_short = ui::Field::new()
-  let m_short = ntp_test_model(f_short, s_short)
-  let t_short = ui::Tester::tree(
-    fn(root : view::View) -> Unit { build_ntp_surface(root, m_short, fn(_i) { () }) },
-    w=320.0,
-    h=240.0,
-    theme=lg::ui_theme,
-  )
-  t_short.draw()
-  t_short.click(view::Role::Button, label="Keyboard Hints")
-  t_short.draw()
-  let (_cx, cy, _cw, ch) = t_short.get(view::Role::Region, label="Command Bar").rect
-  debug_assert(cy + ch <= 240.5, "short 320x240 NTP card with Keyboard Hints must fit inside viewport (got bottom=\{cy + ch})")
-  t_short.dispose()
-}
-
-test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) even while process-global lg::is_dark is false" {
-  lg::set_dark(Some(false))
-  let dark_sig = signals::signal(true)
-  let sug = signals::signal_by(
-    proto::OmniSuggestState::{
+  test_state::isolated(fn() {
+    let field = ui::Field::new()
+    let suggest = signals::signal_by(proto::OmniSuggestState::{
       open: true,
       query: "",
       items: [
@@ -217,414 +75,563 @@ test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) ev
           visits: 0,
           score: 100.0,
         },
+        proto::OmniSuggestItem::{
+          category: proto::OmniSuggestCategory::Action,
+          title: "Open Settings",
+          url: "action:open_settings",
+          subtitle: "",
+          badge_label: "Command",
+          section_title: "Commands",
+          tab_id: "",
+          visits: 0,
+          score: 10.0,
+        },
       ],
       selected: 0,
       touched: true,
-    },
-    same=fn(_a, _b) { false },
-  )
-  let f = ui::Field::new()
-  let base = ntp_test_model(f, sug)
-  let m = ShellModel::{ ..base, dark: fn() { dark_sig.get() } }
-  let t = ui::Tester::tree(
-    fn(root : view::View) -> Unit { build_ntp_surface(root, m, fn(_i) { () }) },
-    w=960.0,
-    h=640.0,
-    theme=lg::ui_theme,
-  )
-  t.draw()
-  let (rx, ry, rw, rh) = t.get(view::Role::Region, label="Command Bar").rect
-  let mut saw_dark_card = false
-  for dr in t.drawn_rects() {
-    let (dx, dy, dw, dh, fill) = dr
-    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0x1A1A1AFFL {
-      saw_dark_card = true
-    }
-  }
-  debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar ground 0x1A1A1AFF even when global lg::is_dark() is false")
-  debug_assert(t.contrast_faults().length() == 0, "per-surface Dark Command Bar contrast_faults == 0 under global Light")
-  dark_sig.set(false)
-  t.draw()
-  let mut saw_light_card = false
-  for dr in t.drawn_rects() {
-    let (dx, dy, dw, dh, fill) = dr
-    if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0xFFFFFFFFL {
-      saw_light_card = true
-    }
-  }
-  debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light 0xFFFFFFFF with contrast=0")
-  t.dispose()
+    }, same=fn(_a, _b) { false })
+    let model = ntp_test_model(field, suggest)
+    let events : Array[String] = []
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_ntp_surface(root, model, fn(intent : ShellIntent) -> Unit {
+          match intent {
+            ShellIntent::OmniboxEdit(q) => events.push("edit:" + q)
+            ShellIntent::OmniboxSubmit(q) => events.push("submit:" + q)
+            ShellIntent::OmniboxMoveSelection(d) => events.push("move:\{d}")
+            ShellIntent::OmniboxSelectIndex(i) => events.push("select:\{i}")
+            ShellIntent::OmniboxEscape => events.push("escape")
+            _ => ()
+          }
+        })
+      },
+      w=1280.0,
+      h=760.0,
+      theme=lg::ui_theme,
+    )
+    lg::set_dark(Some(false))
+    t.draw()
 
-  // PR #164 R1 P2/P3: Dark NTP with 20 scrolled rows + Keyboard Hints focused under global Light keeps white scrollbar thumb (0xFFFFFF42) and dark focus ring (0x0A84FF)!
-  lg::set_dark(Some(false))
-  let items20 : Array[proto::OmniSuggestItem] = []
-  for i in 0..<20 {
-    items20.push(proto::OmniSuggestItem::{
-      category: proto::OmniSuggestCategory::SwitchTab,
-      title: "Result \{i}",
-      url: "https://example.org/\{i}",
-      subtitle: "https://example.org/\{i}",
-      badge_label: "Tab",
-      section_title: "Open Tabs",
-      tab_id: "\{i + 1}",
-      visits: 0,
-      score: 100.0,
+    // 1. 3 distinct gradient stops + Light & Dark contrast == 0 + unclipped shadows.
+    let light_stops = ntp_canvas_stops(model)
+    debug_assert(light_stops.length() == 3 && light_stops[0] != light_stops[1] && light_stops[1] != light_stops[2], "Light NTP canvas must have 3 distinct gradient stops")
+    debug_assert(t.contrast_faults().length() == 0, "Light NTP surface contrast must be 0")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+    lg::set_dark(Some(true))
+    t.draw()
+    let dark_stops = ntp_canvas_stops(model)
+    debug_assert(dark_stops.length() == 3 && dark_stops[0] != dark_stops[1] && dark_stops[1] != dark_stops[2], "Dark NTP canvas must have 3 distinct gradient stops")
+    debug_assert(t.contrast_faults().length() == 0, "Dark NTP surface contrast must be 0")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+    lg::set_dark(Some(false))
+    t.draw()
+
+    // 2. Centered floating card, zero Chrome NTP clutter.
+    debug_assert(t.find("Customize Zan") is None && t.find("Google") is None, "zero Chrome NTP clutter")
+    let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Search or Enter URL").rect
+    let cx = fx + fw / 2.0
+    debug_assert((cx - 640.0).abs() < 30.0, "NTP command bar must center horizontally (got \{cx})")
+
+    // 3. Intent emission: focus -> type -> arrows -> submit -> click -> escape (and IME Escape guard).
+    t.click(view::Role::TextField, label="Search or Enter URL")
+    t.type_text("zan")
+    t.draw()
+    t.key(ui::key_code_down)
+    t.key(ui::key_code_up)
+    t.key(ui::key_code_enter)
+    t.click(view::Role::Button, label="Open Settings")
+    debug_assert(events.contains("edit:zan"), "typing emits OmniboxEdit")
+    debug_assert(events.contains("move:1") && events.contains("move:-1"), "Down/Up emit OmniboxMoveSelection")
+    debug_assert(events.contains("submit:zan"), "Enter emits OmniboxSubmit")
+    debug_assert(events.contains("select:1"), "row click emits OmniboxSelectIndex")
+    t.click(view::Role::TextField, label="Search or Enter URL")
+    t.compose("に")
+    events.clear()
+    t.key(ui::key_escape)
+    debug_assert(!events.contains("escape"), "IME Escape must not emit OmniboxEscape while composing")
+    t.key(ui::key_escape)
+    debug_assert(events.contains("escape"), "non-IME Escape emits OmniboxEscape")
+
+    // 4. R3 P2 #1: Closing suggestions (`open=false`) with items retained MUST unmount rows immediately.
+    let cur_items = suggest.untracked().items
+    suggest.set(proto::OmniSuggestState::{
+      open: false,
+      query: "",
+      items: cur_items,
+      selected: -1,
+      touched: false,
     })
-  }
-  let sug20 = signals::signal_by(
-    proto::OmniSuggestState::{ open: true, query: "", items: items20, selected: 0, touched: true },
-    same=fn(_a, _b) { false },
-  )
-  let f20 = ui::Field::new()
-  let base20 = ntp_test_model(f20, sug20)
-  let m20 = ShellModel::{ ..base20, dark: fn() { true } }
-  let t20 = ui::Tester::tree(
-    fn(root : view::View) -> Unit { build_ntp_surface(root, m20, fn(_i) { () }) },
-    w=800.0,
-    h=400.0,
-    theme=lg::ui_theme,
-  )
-  let thumb_colors = fn() -> String {
-    let out : Array[String] = []
-    for dr in t20.drawn_rects() {
-      let (_, _, dw, dh, fill) = dr
-      if dw > 1.5 && dw <= 8.0 && dh >= 12.0 && fill != 0L {
-        out.push("\{fill}")
-      }
-    }
-    out.join(",")
-  }
-  lg::set_dark(Some(true))
-  t20.draw()
-  let (rx0, ry0, rw0, rh0) = t20.get(view::Role::Button, label="Result 0").rect
-  t20.move_to(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5)
-  t20.wheel(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5, 60.0)
-  t20.advance(200.0)
-  t20.draw()
-  let before_thumb = thumb_colors()
-  lg::set_dark(Some(false))
-  t20.draw()
-  let after_thumb = thumb_colors()
-  debug_assert(before_thumb != "" && before_thumb == after_thumb, "dark surface scrollbar thumb must keep surface ink under global Light (before=\{before_thumb}, after=\{after_thumb})")
-  ui::set_pointing(None)
-  t20.click(view::Role::TextField, label="Search or Enter URL")
-  t20.tab()
-  t20.draw()
-  let (hx, hy, hw, hh) = t20.get(view::Role::Button, label="Keyboard Hints").rect
-  let mut saw_dark_ring = false
-  let mut saw_light_ring = false
-  for v in t20.drawn_instances() {
-    if (v[0] + v[2] / 2.0 - (hx + hw / 2.0)).abs() < 1.0 &&
-        (v[1] + v[3] / 2.0 - (hy + hh / 2.0)).abs() < 1.0 &&
-        v[2] >= 32.0 {
-      let ch_byte = fn(k : Int) { (v[k] * 255.0).round().to_int64() }
-      let col = (ch_byte(12) << 24) | (ch_byte(13) << 16) | (ch_byte(14) << 8) | ch_byte(15)
-      if col == 0x0A84FFFFL { saw_dark_ring = true }
-      if col == 0x007AFFFFL { saw_light_ring = true }
-    }
-  }
-  debug_assert(saw_dark_ring && !saw_light_ring, "dark surface Keyboard Hints focus ring must stay 0x0A84FF under global Light")
-  t20.dispose()
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="GitHub") is None, "open=false must unmount suggestion rows even when items remain")
+    t.dispose()
 
-  // PR #164 R2 P3: Command Bar result row keyboard focus ring keeps surface accent (0x0091FF dark / 0x0088FF light) under opposite global theme!
-  let check_row_focus = fn(surface_dark : Bool) -> Unit {
-    lg::set_dark(Some(surface_dark))
-    let f_cb = ui::Field::new()
-    let s_cb = signals::signal_by(
-      proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
+    // 5. R3 P2 #2: Short viewport (320x240) with 8 rows + Keyboard Hints expanded stays strictly within 240pt height!
+    let many : Array[proto::OmniSuggestItem] = []
+    for i in 0..<8 {
+      many.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::SwitchTab,
+        title: "Tab \{i}",
+        url: "https://example.org/\{i}",
+        subtitle: "https://example.org/\{i}",
+        badge_label: "Tab",
+        section_title: "Open Tabs",
+        tab_id: "\{i + 1}",
+        visits: 0,
+        score: 100.0,
+      })
+    }
+    let s_short = signals::signal_by(
+      proto::OmniSuggestState::{ open: true, query: "", items: many, selected: 0, touched: true },
       same=fn(_a, _b) { false },
     )
-    let ex_cb = ExclusiveState::empty().open(ExclusiveKind::CommandBar, tag="command_bar")
-    let m_cb = ShellModel::{ ..ntp_test_model(f_cb, s_cb), dark: fn() { surface_dark }, exclusive: fn() { ex_cb } }
-    let rows_cb = [proto::CommandBarItem::{
-      kind: proto::CommandKind::NavigateUrl,
-      id: "https://example.org/",
-      title: "Focus Ring Row",
-      subtitle: "",
-      badge: "",
-      shortcut: "",
-      monogram: "",
-      accent: 0L,
-      is_tab: false,
-      is_space: false,
-    }]
-    let p_cb = CommandBarProps::{
-      field: f_cb,
-      items: fn() { rows_cb },
-      selected: fn() { -1 },
-      on_query_change: fn(_q) { () },
-      on_step: fn(_d) { false },
-      on_submit: fn(_q) { () },
-      on_execute: fn(_it) { () },
-      on_close: fn() { () },
-      on_row_view: None,
-      on_clear_rows: None,
-    }
-    let t_cb = ui::Tester::tree(
-      fn(root : view::View) -> Unit { build_command_bar_overlay(root, m_cb, p_cb) },
+    let f_short = ui::Field::new()
+    let m_short = ntp_test_model(f_short, s_short)
+    let t_short = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_ntp_surface(root, m_short, fn(_i) { () }) },
+      w=320.0,
+      h=240.0,
+      theme=lg::ui_theme,
+    )
+    t_short.draw()
+    t_short.click(view::Role::Button, label="Keyboard Hints")
+    t_short.draw()
+    let (_cx, cy, _cw, ch) = t_short.get(view::Role::Region, label="Command Bar").rect
+    debug_assert(cy + ch <= 240.5, "short 320x240 NTP card with Keyboard Hints must fit inside viewport (got bottom=\{cy + ch})")
+    t_short.dispose()
+  })
+}
+
+test "Arc Blank Page per-surface dark_by paints Dark Command Bar (0x1A1A1AFF) even while process-global lg::is_dark is false" {
+  test_state::isolated(fn() {
+    lg::set_dark(Some(false))
+    let dark_sig = signals::signal(true)
+    let sug = signals::signal_by(
+      proto::OmniSuggestState::{
+        open: true,
+        query: "",
+        items: [
+          proto::OmniSuggestItem::{
+            category: proto::OmniSuggestCategory::SwitchTab,
+            title: "GitHub",
+            url: "https://github.com/",
+            subtitle: "https://github.com/",
+            badge_label: "Tab",
+            section_title: "Open Tabs",
+            tab_id: "1",
+            visits: 0,
+            score: 100.0,
+          },
+        ],
+        selected: 0,
+        touched: true,
+      },
+      same=fn(_a, _b) { false },
+    )
+    let f = ui::Field::new()
+    let base = ntp_test_model(f, sug)
+    let m = ShellModel::{ ..base, dark: fn() { dark_sig.get() } }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_ntp_surface(root, m, fn(_i) { () }) },
       w=960.0,
       h=640.0,
       theme=lg::ui_theme,
     )
-    t_cb.draw()
-    t_cb.click(view::Role::TextField, label="Command Bar Search")
-    t_cb.tab()
-    t_cb.tab()
-    t_cb.draw()
-    let (rx_r, ry_r, rw_r, rh_r) = t_cb.get(view::Role::Button, label="Focus Ring Row").rect
-    let ring_col = fn() -> Int64 {
-      for a in t_cb.drawn_instances() {
-        if a[2] > rw_r && a[2] < rw_r + 30.0 &&
-            (a[0] + a[2] / 2.0 - rx_r - rw_r / 2.0).abs() < 1.0 &&
-            (a[1] + a[3] / 2.0 - ry_r - rh_r / 2.0).abs() < 1.0 {
-          let ch = fn(k : Int) { (a[k] * 255.0).round().to_int64() }
-          return (ch(12) << 24) | (ch(13) << 16) | (ch(14) << 8) | ch(15)
+    t.draw()
+    let (rx, ry, rw, rh) = t.get(view::Role::Region, label="Command Bar").rect
+    let mut saw_dark_card = false
+    for dr in t.drawn_rects() {
+      let (dx, dy, dw, dh, fill) = dr
+      if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0x1A1A1AFFL {
+        saw_dark_card = true
+      }
+    }
+    debug_assert(!lg::is_dark() && saw_dark_card, "Dark surface must paint Command Bar ground 0x1A1A1AFF even when global lg::is_dark() is false")
+    debug_assert(t.contrast_faults().length() == 0, "per-surface Dark Command Bar contrast_faults == 0 under global Light")
+    dark_sig.set(false)
+    t.draw()
+    let mut saw_light_card = false
+    for dr in t.drawn_rects() {
+      let (dx, dy, dw, dh, fill) = dr
+      if (dx - rx).abs() < 2.0 && (dy - ry).abs() < 2.0 && (dw - rw).abs() < 2.0 && (dh - rh).abs() < 2.0 && fill == 0xFFFFFFFFL {
+        saw_light_card = true
+      }
+    }
+    debug_assert(saw_light_card && t.contrast_faults().length() == 0, "flipping per-surface dark_sig to false restores Light 0xFFFFFFFF with contrast=0")
+    t.dispose()
+
+    // PR #164 R1 P2/P3: Dark NTP with 20 scrolled rows + Keyboard Hints focused under global Light keeps white scrollbar thumb (0xFFFFFF42) and dark focus ring (0x0A84FF)!
+    lg::set_dark(Some(false))
+    let items20 : Array[proto::OmniSuggestItem] = []
+    for i in 0..<20 {
+      items20.push(proto::OmniSuggestItem::{
+        category: proto::OmniSuggestCategory::SwitchTab,
+        title: "Result \{i}",
+        url: "https://example.org/\{i}",
+        subtitle: "https://example.org/\{i}",
+        badge_label: "Tab",
+        section_title: "Open Tabs",
+        tab_id: "\{i + 1}",
+        visits: 0,
+        score: 100.0,
+      })
+    }
+    let sug20 = signals::signal_by(
+      proto::OmniSuggestState::{ open: true, query: "", items: items20, selected: 0, touched: true },
+      same=fn(_a, _b) { false },
+    )
+    let f20 = ui::Field::new()
+    let base20 = ntp_test_model(f20, sug20)
+    let m20 = ShellModel::{ ..base20, dark: fn() { true } }
+    let t20 = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_ntp_surface(root, m20, fn(_i) { () }) },
+      w=800.0,
+      h=400.0,
+      theme=lg::ui_theme,
+    )
+    let thumb_colors = fn() -> String {
+      let out : Array[String] = []
+      for dr in t20.drawn_rects() {
+        let (_, _, dw, dh, fill) = dr
+        if dw > 1.5 && dw <= 8.0 && dh >= 12.0 && fill != 0L {
+          out.push("\{fill}")
         }
       }
-      0L
+      out.join(",")
     }
-    let before_r = ring_col()
-    lg::set_dark(Some(!surface_dark))
-    t_cb.draw()
-    let after_r = ring_col()
-    let want_r = if surface_dark { 0x0091FFFFL } else { 0x0088FFFFL }
-    debug_assert(before_r == want_r && before_r == after_r, "result row focus ring dark=\{surface_dark}: before=\{before_r} after=\{after_r} want=\{want_r}")
-    debug_assert(t_cb.contrast_faults().length() == 0, "result row focus ring contrast_faults == 0")
-    t_cb.dispose()
-  }
-  check_row_focus(true)
-  check_row_focus(false)
-  lg::set_dark(None)
+    lg::set_dark(Some(true))
+    t20.draw()
+    let (rx0, ry0, rw0, rh0) = t20.get(view::Role::Button, label="Result 0").rect
+    t20.move_to(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5)
+    t20.wheel(rx0 + rw0 - 1.0, ry0 + rh0 * 0.5, 60.0)
+    t20.advance(200.0)
+    t20.draw()
+    let before_thumb = thumb_colors()
+    lg::set_dark(Some(false))
+    t20.draw()
+    let after_thumb = thumb_colors()
+    debug_assert(before_thumb != "" && before_thumb == after_thumb, "dark surface scrollbar thumb must keep surface ink under global Light (before=\{before_thumb}, after=\{after_thumb})")
+    ui::set_pointing(None)
+    t20.click(view::Role::TextField, label="Search or Enter URL")
+    t20.tab()
+    t20.draw()
+    let (hx, hy, hw, hh) = t20.get(view::Role::Button, label="Keyboard Hints").rect
+    let mut saw_dark_ring = false
+    let mut saw_light_ring = false
+    for v in t20.drawn_instances() {
+      if (v[0] + v[2] / 2.0 - (hx + hw / 2.0)).abs() < 1.0 &&
+          (v[1] + v[3] / 2.0 - (hy + hh / 2.0)).abs() < 1.0 &&
+          v[2] >= 32.0 {
+        let ch_byte = fn(k : Int) { (v[k] * 255.0).round().to_int64() }
+        let col = (ch_byte(12) << 24) | (ch_byte(13) << 16) | (ch_byte(14) << 8) | ch_byte(15)
+        if col == 0x0A84FFFFL { saw_dark_ring = true }
+        if col == 0x007AFFFFL { saw_light_ring = true }
+      }
+    }
+    debug_assert(saw_dark_ring && !saw_light_ring, "dark surface Keyboard Hints focus ring must stay 0x0A84FF under global Light")
+    t20.dispose()
+
+    // PR #164 R2 P3: Command Bar result row keyboard focus ring keeps surface accent (0x0091FF dark / 0x0088FF light) under opposite global theme!
+    let check_row_focus = fn(surface_dark : Bool) -> Unit {
+      lg::set_dark(Some(surface_dark))
+      let f_cb = ui::Field::new()
+      let s_cb = signals::signal_by(
+        proto::OmniSuggestState::{ open: false, query: "", items: [], selected: -1, touched: false },
+        same=fn(_a, _b) { false },
+      )
+      let ex_cb = ExclusiveState::empty().open(ExclusiveKind::CommandBar, tag="command_bar")
+      let m_cb = ShellModel::{ ..ntp_test_model(f_cb, s_cb), dark: fn() { surface_dark }, exclusive: fn() { ex_cb } }
+      let rows_cb = [proto::CommandBarItem::{
+        kind: proto::CommandKind::NavigateUrl,
+        id: "https://example.org/",
+        title: "Focus Ring Row",
+        subtitle: "",
+        badge: "",
+        shortcut: "",
+        monogram: "",
+        accent: 0L,
+        is_tab: false,
+        is_space: false,
+      }]
+      let p_cb = CommandBarProps::{
+        field: f_cb,
+        items: fn() { rows_cb },
+        selected: fn() { -1 },
+        on_query_change: fn(_q) { () },
+        on_step: fn(_d) { false },
+        on_submit: fn(_q) { () },
+        on_execute: fn(_it) { () },
+        on_close: fn() { () },
+        on_row_view: None,
+        on_clear_rows: None,
+      }
+      let t_cb = ui::Tester::tree(
+        fn(root : view::View) -> Unit { build_command_bar_overlay(root, m_cb, p_cb) },
+        w=960.0,
+        h=640.0,
+        theme=lg::ui_theme,
+      )
+      t_cb.draw()
+      t_cb.click(view::Role::TextField, label="Command Bar Search")
+      t_cb.tab()
+      t_cb.tab()
+      t_cb.draw()
+      let (rx_r, ry_r, rw_r, rh_r) = t_cb.get(view::Role::Button, label="Focus Ring Row").rect
+      let ring_col = fn() -> Int64 {
+        for a in t_cb.drawn_instances() {
+          if a[2] > rw_r && a[2] < rw_r + 30.0 &&
+              (a[0] + a[2] / 2.0 - rx_r - rw_r / 2.0).abs() < 1.0 &&
+              (a[1] + a[3] / 2.0 - ry_r - rh_r / 2.0).abs() < 1.0 {
+            let ch = fn(k : Int) { (a[k] * 255.0).round().to_int64() }
+            return (ch(12) << 24) | (ch(13) << 16) | (ch(14) << 8) | ch(15)
+          }
+        }
+        0L
+      }
+      let before_r = ring_col()
+      lg::set_dark(Some(!surface_dark))
+      t_cb.draw()
+      let after_r = ring_col()
+      let want_r = if surface_dark { 0x0091FFFFL } else { 0x0088FFFFL }
+      debug_assert(before_r == want_r && before_r == after_r, "result row focus ring dark=\{surface_dark}: before=\{before_r} after=\{after_r} want=\{want_r}")
+      debug_assert(t_cb.contrast_faults().length() == 0, "result row focus ring contrast_faults == 0")
+      t_cb.dispose()
+    }
+    check_row_focus(true)
+    check_row_focus(false)
+    lg::set_dark(None)
+  })
 }
 
 test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation, and dragged tab ghost ignore opposite global lg::is_dark" {
-  // 1. Dark Settings panel keeps pane ground #0B0C0E and outer float rim shadow #0000008C when global lg::is_dark() flips false!
-  lg::set_dark(Some(true))
-  let tab_sig = signals::signal(SETTINGS_TAB_GENERAL)
-  let ff = ui::Field::new()
-  let ts = ui::Tester::tree(
-    fn(root : view::View) -> Unit {
-      build_settings_panel(
-        root,
-        SettingsPanelProps::{
-          open: fn() { true },
-          dark: fn() { true },
-          active_tab: tab_sig,
-          filter_field: Some(ff),
-          on_close: fn() { () },
-        },
-      )
-    },
-    w=960.0,
-    h=640.0,
-    theme=lg::ui_theme,
-  )
-  ts.draw()
-  ts.run_for(400.0)
-  ts.draw()
-  let mut pane_rect = (0.0, 0.0, 0.0, 0.0)
-  for dr in ts.drawn_rects() {
-    let (x, y, w, h, c) = dr
-    if w > 240.0 && h > 220.0 && c == 0x0B0C0EFFL {
-      pane_rect = (x, y, w, h)
+  test_state::isolated(fn() {
+    // 1. Dark Settings panel keeps pane ground #0B0C0E and outer float rim shadow #0000008C when global lg::is_dark() flips false!
+    lg::set_dark(Some(true))
+    let tab_sig = signals::signal(SETTINGS_TAB_GENERAL)
+    let ff = ui::Field::new()
+    let ts = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_settings_panel(
+          root,
+          SettingsPanelProps::{
+            open: fn() { true },
+            dark: fn() { true },
+            active_tab: tab_sig,
+            filter_field: Some(ff),
+            on_close: fn() { () },
+          },
+        )
+      },
+      w=960.0,
+      h=640.0,
+      theme=lg::ui_theme,
+    )
+    ts.draw()
+    ts.run_for(400.0)
+    ts.draw()
+    let mut pane_rect = (0.0, 0.0, 0.0, 0.0)
+    for dr in ts.drawn_rects() {
+      let (x, y, w, h, c) = dr
+      if w > 240.0 && h > 220.0 && c == 0x0B0C0EFFL {
+        pane_rect = (x, y, w, h)
+      }
     }
-  }
-  debug_assert(pane_rect.2 > 0.0, "initial dark Settings pane #0B0C0E present")
-  let mut shadow_rect = (0.0, 0.0, 0.0, 0.0)
-  for sh in ts.drawn_shadows() {
-    if sh.2 > 400.0 && sh.3 > 220.0 && sh.6 == 0x0000008CL {
-      shadow_rect = (sh.0, sh.1, sh.2, sh.3)
+    debug_assert(pane_rect.2 > 0.0, "initial dark Settings pane #0B0C0E present")
+    let mut shadow_rect = (0.0, 0.0, 0.0, 0.0)
+    for sh in ts.drawn_shadows() {
+      if sh.2 > 400.0 && sh.3 > 220.0 && sh.6 == 0x0000008CL {
+        shadow_rect = (sh.0, sh.1, sh.2, sh.3)
+      }
     }
-  }
-  debug_assert(shadow_rect.2 > 0.0, "initial dark Settings shadow 0x0000008C present")
-  lg::set_dark(Some(false))
-  ts.draw()
-  let mut saw_dark_pane = false
-  let mut saw_light_pane = false
-  for dr in ts.drawn_rects() {
-    let (x, y, w, h, c) = dr
-    if (x, y, w, h) == pane_rect {
-      if c == 0x0B0C0EFFL { saw_dark_pane = true }
-      if c == 0xF2F2F7FFL { saw_light_pane = true }
+    debug_assert(shadow_rect.2 > 0.0, "initial dark Settings shadow 0x0000008C present")
+    lg::set_dark(Some(false))
+    ts.draw()
+    let mut saw_dark_pane = false
+    let mut saw_light_pane = false
+    for dr in ts.drawn_rects() {
+      let (x, y, w, h, c) = dr
+      if (x, y, w, h) == pane_rect {
+        if c == 0x0B0C0EFFL { saw_dark_pane = true }
+        if c == 0xF2F2F7FFL { saw_light_pane = true }
+      }
     }
-  }
-  let mut shadow_after = -1L
-  for sh in ts.drawn_shadows() {
-    if (sh.0, sh.1, sh.2, sh.3) == shadow_rect {
-      shadow_after = sh.6
+    let mut shadow_after = -1L
+    for sh in ts.drawn_shadows() {
+      if (sh.0, sh.1, sh.2, sh.3) == shadow_rect {
+        shadow_after = sh.6
+      }
     }
-  }
-  debug_assert(saw_dark_pane && !saw_light_pane, "Settings pane must stay #0B0C0E under global Light")
-  debug_assert(shadow_after == 0x0000008CL, "Settings dialog rim shadow must stay 0x0000008C under global Light, got \{shadow_after}")
-  debug_assert(ts.contrast_faults().length() == 0, "Dark Settings under global Light must have 0 contrast faults")
-  ts.dispose()
+    debug_assert(saw_dark_pane && !saw_light_pane, "Settings pane must stay #0B0C0E under global Light")
+    debug_assert(shadow_after == 0x0000008CL, "Settings dialog rim shadow must stay 0x0000008C under global Light, got \{shadow_after}")
+    debug_assert(ts.contrast_faults().length() == 0, "Dark Settings under global Light must have 0 contrast faults")
+    ts.dispose()
 
-  // 2. Mounting a Light build_embedded_sidebar MUST NOT clobber process-global lg::is_dark()==true!
-  lg::set_dark(Some(true))
-  let f_sb = ui::Field::new()
-  let s_sb = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
-  let m_light = ShellModel::{ ..ntp_test_model(f_sb, s_sb), dark: fn() { false } }
-  let t_light = ui::Tester::tree(
-    fn(root : view::View) -> Unit { build_embedded_sidebar(root, m_light, fn(_i) { () }) },
-    w=240.0,
-    h=640.0,
-    theme=lg::ui_theme,
-  )
-  t_light.draw()
-  debug_assert(lg::is_dark(), "mounting a Light embedded sidebar must NOT mutate process-global lg::is_dark()")
-  t_light.dispose()
+    // 2. Mounting a Light build_embedded_sidebar MUST NOT clobber process-global lg::is_dark()==true!
+    lg::set_dark(Some(true))
+    let f_sb = ui::Field::new()
+    let s_sb = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+    let m_light = ShellModel::{ ..ntp_test_model(f_sb, s_sb), dark: fn() { false } }
+    let t_light = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_embedded_sidebar(root, m_light, fn(_i) { () }) },
+      w=240.0,
+      h=640.0,
+      theme=lg::ui_theme,
+    )
+    t_light.draw()
+    debug_assert(lg::is_dark(), "mounting a Light embedded sidebar must NOT mutate process-global lg::is_dark()")
+    t_light.dispose()
 
-  // 3. Dark sidebar dragged tab ghost keeps dark card ground + >=4.5:1 title contrast when global lg::is_dark() flips false!
-  lg::set_dark(Some(true))
-  let tab1 = ShellTabItem::{ id: "1", title: "First Tab", url: "https://one.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: true, playing_audio: false, muted: false, loading: false, unloaded: false }
-  let tab2 = ShellTabItem::{ id: "2", title: "Second Tab", url: "https://two.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: false, playing_audio: false, muted: false, loading: false, unloaded: false }
-  let f_dr = ui::Field::new()
-  let s_dr = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
-  let base_dr = ntp_test_model(f_dr, s_dr)
-  let m_dark = ShellModel::{
-    ..base_dr,
-    omnibox_editing: fn() { false },
-    dark: fn() { true },
-    tabs: fn() { [tab1, tab2] },
-    today_tab_ids: fn() { ["1", "2"] },
-    tab_by_id: fn(id : String) -> Option[ShellTabItem] { if id == "1" { Some(tab1) } else if id == "2" { Some(tab2) } else { None } },
-    active_tab_id: fn() { "1" },
-  }
-  let t_dr = ui::Tester::tree(
-    fn(root : view::View) -> Unit { build_embedded_sidebar(root, m_dark, fn(_i) { () }) },
-    w=240.0,
-    h=800.0,
-    theme=lg::ui_theme,
-  )
-  t_dr.draw()
-  t_dr.run_for(250.0)
-  let (tx, ty, tw, th) = t_dr.get(view::Role::Button, label="Second Tab").rect
-  let dcx = tx + tw * 0.4
-  let dcy = ty + th * 0.5
-  t_dr.move_to(dcx, dcy)
-  t_dr.press_at(dcx, dcy)
-  t_dr.hold_move(dcx, dcy + 40.0)
-  t_dr.draw()
-  debug_assert(shell_tab_drag_active(), "drag ghost must be active")
-  let ghost_expected = lg::over(lg::surface_for(true).card, shell_wash_strong(true))
-  let ghost_wrong = lg::over(lg::surface_for(false).card, shell_wash_strong(true))
-  let mut ghost_rect = (0.0, 0.0, 0.0, 0.0)
-  for r in t_dr.drawn_rects() {
-    let (rx, ry, rw, rh, rc) = r
-    if rw > 120.0 && rh >= 30.0 && rh <= 44.0 && rc == ghost_expected {
-      ghost_rect = (rx, ry, rw, rh)
+    // 3. Dark sidebar dragged tab ghost keeps dark card ground + >=4.5:1 title contrast when global lg::is_dark() flips false!
+    lg::set_dark(Some(true))
+    let tab1 = ShellTabItem::{ id: "1", title: "First Tab", url: "https://one.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: true, playing_audio: false, muted: false, loading: false, unloaded: false }
+    let tab2 = ShellTabItem::{ id: "2", title: "Second Tab", url: "https://two.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: false, playing_audio: false, muted: false, loading: false, unloaded: false }
+    let f_dr = ui::Field::new()
+    let s_dr = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
+    let base_dr = ntp_test_model(f_dr, s_dr)
+    let m_dark = ShellModel::{
+      ..base_dr,
+      omnibox_editing: fn() { false },
+      dark: fn() { true },
+      tabs: fn() { [tab1, tab2] },
+      today_tab_ids: fn() { ["1", "2"] },
+      tab_by_id: fn(id : String) -> Option[ShellTabItem] { if id == "1" { Some(tab1) } else if id == "2" { Some(tab2) } else { None } },
+      active_tab_id: fn() { "1" },
     }
-  }
-  debug_assert(ghost_rect.2 > 0.0, "dark drag ghost rect present")
-  lg::set_dark(Some(false))
-  t_dr.draw()
-  let mut ghost_kept_dark = false
-  let mut ghost_flipped_light = false
-  for r in t_dr.drawn_rects() {
-    let (rx, ry, rw, rh, rc) = r
-    if (rx, ry, rw, rh) == ghost_rect {
-      if rc == ghost_expected { ghost_kept_dark = true }
-      if rc == ghost_wrong { ghost_flipped_light = true }
+    let t_dr = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_embedded_sidebar(root, m_dark, fn(_i) { () }) },
+      w=240.0,
+      h=800.0,
+      theme=lg::ui_theme,
+    )
+    t_dr.draw()
+    t_dr.run_for(250.0)
+    let (tx, ty, tw, th) = t_dr.get(view::Role::Button, label="Second Tab").rect
+    let dcx = tx + tw * 0.4
+    let dcy = ty + th * 0.5
+    t_dr.move_to(dcx, dcy)
+    t_dr.press_at(dcx, dcy)
+    t_dr.hold_move(dcx, dcy + 40.0)
+    t_dr.draw()
+    debug_assert(shell_tab_drag_active(), "drag ghost must be active")
+    let ghost_expected = lg::over(lg::surface_for(true).card, shell_wash_strong(true))
+    let ghost_wrong = lg::over(lg::surface_for(false).card, shell_wash_strong(true))
+    let mut ghost_rect = (0.0, 0.0, 0.0, 0.0)
+    for r in t_dr.drawn_rects() {
+      let (rx, ry, rw, rh, rc) = r
+      if rw > 120.0 && rh >= 30.0 && rh <= 44.0 && rc == ghost_expected {
+        ghost_rect = (rx, ry, rw, rh)
+      }
     }
-  }
-  debug_assert(ghost_kept_dark && !ghost_flipped_light, "dark drag ghost must stay dark card ground under global Light")
-  let dr_faults = t_dr.contrast_faults()
-  debug_assert(dr_faults.length() == 0, "Dark sidebar dragged tab ghost under global Light must have 0 contrast faults: " + dr_faults.join(" | "))
-  let _ = shell_tab_drag_cancel()
-  t_dr.dispose()
-  lg::set_dark(None)
+    debug_assert(ghost_rect.2 > 0.0, "dark drag ghost rect present")
+    lg::set_dark(Some(false))
+    t_dr.draw()
+    let mut ghost_kept_dark = false
+    let mut ghost_flipped_light = false
+    for r in t_dr.drawn_rects() {
+      let (rx, ry, rw, rh, rc) = r
+      if (rx, ry, rw, rh) == ghost_rect {
+        if rc == ghost_expected { ghost_kept_dark = true }
+        if rc == ghost_wrong { ghost_flipped_light = true }
+      }
+    }
+    debug_assert(ghost_kept_dark && !ghost_flipped_light, "dark drag ghost must stay dark card ground under global Light")
+    let dr_faults = t_dr.contrast_faults()
+    debug_assert(dr_faults.length() == 0, "Dark sidebar dragged tab ghost under global Light must have 0 contrast faults: " + dr_faults.join(" | "))
+    let _ = shell_tab_drag_cancel()
+    t_dr.dispose()
+    lg::set_dark(None)
 
-  // 4. Sibling dark/light subtrees calling shell_palette_panel & shell_palette_rule WITHOUT dark_by inherit lg::provide_dark_by.
-  lg::set_dark(Some(false))
-  let flip = signals::signal(false)
-  let t_sib = ui::Tester::tree(fn(root : view::View) -> Unit {
-    let _ = root.row(view::Live::Is(true))
-    for i in [0, 1] {
-      let side = i
-      let _ = root.box(fn(branch : view::View) -> Unit {
-        lg::provide_dark_by(branch, fn() { Some(if side == 0 { !flip.get() } else { flip.get() }) })
-        let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, fn(card : view::View) -> Unit {
-          let _ = card.height(view::Live::Is(Some(80.0)))
-          shell_palette_rule(card)
+    // 4. Sibling dark/light subtrees calling shell_palette_panel & shell_palette_rule WITHOUT dark_by inherit lg::provide_dark_by.
+    lg::set_dark(Some(false))
+    let flip = signals::signal(false)
+    let t_sib = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.row(view::Live::Is(true))
+      for i in [0, 1] {
+        let side = i
+        let _ = root.box(fn(branch : view::View) -> Unit {
+          lg::provide_dark_by(branch, fn() { Some(if side == 0 { !flip.get() } else { flip.get() }) })
+          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, fn(card : view::View) -> Unit {
+            let _ = card.height(view::Live::Is(Some(80.0)))
+            shell_palette_rule(card)
+          })
         })
-      })
-    }
-  }, w=500.0, h=240.0, theme=lg::ui_theme)
-  let sample_sib = fn() -> (Int64, Int64, Int64, Int64) {
-    t_sib.draw()
-    let mut lp = 0L
-    let mut rp = 0L
-    let mut lr = 0L
-    let mut rr = 0L
-    for r in t_sib.drawn_rects() {
-      if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
-        if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
       }
-      if r.2 > 100.0 && r.3 == 1.0 {
-        if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
-      }
-    }
-    (lp, rp, lr, rr)
-  }
-  let sib_before = sample_sib()
-  flip.set(true)
-  let sib_flipped = sample_sib()
-  lg::set_dark(Some(true))
-  let sib_after = sample_sib()
-  t_sib.dispose()
-  lg::set_dark(None)
-  debug_assert(
-    sib_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
-      sib_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
-      sib_after == sib_flipped,
-    "sibling palette panels/rules with omitted dark_by must follow lg::provide_dark_by and ignore global lg::set_dark",
-  )
-
-  // 5. Explicit dark_by on shell_palette_panel propagates to default children (shell_palette_rule) even when parent has opposite/no provider.
-  lg::set_dark(Some(false))
-  let flip2 = signals::signal(false)
-  let t_exp = ui::Tester::tree(fn(root : view::View) -> Unit {
-    let _ = root.row(view::Live::Is(true))
-    for i in [0, 1] {
-      let side = i
-      let _ = root.box(fn(branch : view::View) -> Unit {
-        if side == 0 {
-          lg::provide_dark(branch, Some(false))
+    }, w=500.0, h=240.0, theme=lg::ui_theme)
+    let sample_sib = fn() -> (Int64, Int64, Int64, Int64) {
+      t_sib.draw()
+      let mut lp = 0L
+      let mut rp = 0L
+      let mut lr = 0L
+      let mut rr = 0L
+      for r in t_sib.drawn_rects() {
+        if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
+          if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
         }
-        let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, fn(card : view::View) -> Unit {
-          let _ = card.height(view::Live::Is(Some(80.0)))
-          shell_palette_rule(card)
+        if r.2 > 100.0 && r.3 == 1.0 {
+          if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
+        }
+      }
+      (lp, rp, lr, rr)
+    }
+    let sib_before = sample_sib()
+    flip.set(true)
+    let sib_flipped = sample_sib()
+    lg::set_dark(Some(true))
+    let sib_after = sample_sib()
+    t_sib.dispose()
+    lg::set_dark(None)
+    debug_assert(
+      sib_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
+        sib_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
+        sib_after == sib_flipped,
+      "sibling palette panels/rules with omitted dark_by must follow lg::provide_dark_by and ignore global lg::set_dark",
+    )
+
+    // 5. Explicit dark_by on shell_palette_panel propagates to default children (shell_palette_rule) even when parent has opposite/no provider.
+    lg::set_dark(Some(false))
+    let flip2 = signals::signal(false)
+    let t_exp = ui::Tester::tree(fn(root : view::View) -> Unit {
+      let _ = root.row(view::Live::Is(true))
+      for i in [0, 1] {
+        let side = i
+        let _ = root.box(fn(branch : view::View) -> Unit {
+          if side == 0 {
+            lg::provide_dark(branch, Some(false))
+          }
+          let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, fn(card : view::View) -> Unit {
+            let _ = card.height(view::Live::Is(Some(80.0)))
+            shell_palette_rule(card)
+          })
         })
-      })
-    }
-  }, w=500.0, h=240.0, theme=lg::ui_theme)
-  let sample_exp = fn() -> (Int64, Int64, Int64, Int64) {
-    t_exp.draw()
-    let mut lp = 0L
-    let mut rp = 0L
-    let mut lr = 0L
-    let mut rr = 0L
-    for r in t_exp.drawn_rects() {
-      if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
-        if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
       }
-      if r.2 > 100.0 && r.3 == 1.0 {
-        if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
+    }, w=500.0, h=240.0, theme=lg::ui_theme)
+    let sample_exp = fn() -> (Int64, Int64, Int64, Int64) {
+      t_exp.draw()
+      let mut lp = 0L
+      let mut rp = 0L
+      let mut lr = 0L
+      let mut rr = 0L
+      for r in t_exp.drawn_rects() {
+        if r.4 == 0x1A1A1AFFL || r.4 == 0xFFFFFFFFL {
+          if r.0 < 100.0 { lp = r.4 } else { rp = r.4 }
+        }
+        if r.2 > 100.0 && r.3 == 1.0 {
+          if r.0 < 100.0 { lr = r.4 } else { rr = r.4 }
+        }
       }
+      (lp, rp, lr, rr)
     }
-    (lp, rp, lr, rr)
-  }
-  let exp_before = sample_exp()
-  flip2.set(true)
-  let exp_flipped = sample_exp()
-  lg::set_dark(Some(true))
-  let exp_after = sample_exp()
-  t_exp.dispose()
-  lg::set_dark(None)
-  debug_assert(
-    exp_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
-      exp_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
-      exp_after == exp_flipped,
-    "explicit dark_by on shell_palette_panel must provide dark theme to default child controls",
-  )
+    let exp_before = sample_exp()
+    flip2.set(true)
+    let exp_flipped = sample_exp()
+    lg::set_dark(Some(true))
+    let exp_after = sample_exp()
+    t_exp.dispose()
+    lg::set_dark(None)
+    debug_assert(
+      exp_before == (0x1A1A1AFFL, 0xFFFFFFFFL, 0xFFFFFF14L, 0x00000012L) &&
+        exp_flipped == (0xFFFFFFFFL, 0x1A1A1AFFL, 0x00000012L, 0xFFFFFF14L) &&
+        exp_after == exp_flipped,
+      "explicit dark_by on shell_palette_panel must provide dark theme to default child controls",
+    )
+  })
 }

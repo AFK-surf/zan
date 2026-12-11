@@ -39,88 +39,90 @@ fn seen_whole(t : ui::Tester, n : ui::SemNode) -> Bool {
 }
 
 test "Top row and Site Controls: pinned extensions after Reload by room, two actions in the address field, panel geometry across platforms and widths" {
-  for plat in [0, 3] {
-    let lead = if plat == 0 { 76 } else { 0 }
-    for width in [160, 180, 212, 240, 260, 320] {
-      // What the top row has left after the caption inset, Zan Menu (Windows), the toggle and Back/Forward/Reload, in 32pt buttons.
-      let room = if plat == 0 {
-        if width >= 320 { 3 } else if width >= 240 { 1 } else { 0 }
-      } else {
-        if width >= 320 { 4 } else if width >= 240 { 2 } else if width >= 212 { 1 } else { 0 }
-      }
-      let store = SidebarStore::new(6120, fn(_, _) { () }, fn(_, _, _, _) { () })
-      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=580.0, platform=plat, keys=plat, theme=lg::ui_theme)
-      store.apply_snapshot(extension_fixture(12, 0, lead))
-      t.run_for(250.0)
-      let address = t.get(.Region, label="Address Bar Host").rect
-      let tab = t.get(.Button, label="Alpha").rect
-      for n in 0..<13 {
-        store.apply_snapshot(extension_fixture(12, n, lead))
-        t.run_for(120.0)
-        debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Button, label="Alpha").rect == tab, "pinning moves neither the address field nor the tabs: \{width}/\{n}")
-        let reload = t.get(.Button, label="Reload").rect
-        for i in 0..<12 {
-          guard t.query(.Button, label="Launch " + i.to_string()) is Some(node) else {
-            debug_assert(i >= n.min(room), "pinned extension \{i} of \{n} has room in the top row at \{width}")
-            continue
-          }
-          debug_assert(i < n.min(room), "only pinned extensions that fit stand in the top row: \{width}/\{n}/\{i}")
-          let (x, y, w, h) = node.rect
-          debug_assert(w == 32.0 && h == 40.0 && (x - (reload.0 + reload.2 + i.to_double() * 32.0)).abs() < 0.01 && y == reload.1, "pinned extension follows Reload at the navigation buttons' size")
-          debug_assert(x + w <= width.to_double() + 0.01 && y + h <= address.1 && seen_whole(t, node), "pinned extension is whole, above the address field")
+  with_zan_test_globals(fn() {
+    for plat in [0, 3] {
+      let lead = if plat == 0 { 76 } else { 0 }
+      for width in [160, 180, 212, 240, 260, 320] {
+        // What the top row has left after the caption inset, Zan Menu (Windows), the toggle and Back/Forward/Reload, in 32pt buttons.
+        let room = if plat == 0 {
+          if width >= 320 { 3 } else if width >= 240 { 1 } else { 0 }
+        } else {
+          if width >= 320 { 4 } else if width >= 240 { 2 } else if width >= 212 { 1 } else { 0 }
         }
-      }
-      for label in ["Toggle Sidebar", "Back", "Forward", "Reload"] {
-        let nav = t.get(.Button, label=label).rect
-        debug_assert(nav.0 >= 0.0 && nav.0 + nav.2 <= width.to_double() + 0.01, label + " fits beside the pinned extensions")
-      }
-      debug_assert(t.query(.Button, label="Extensions") is None, "no Extensions list button in the top row")
-      debug_assert(t.all(.Button, within=t.get(.Region, label="Address Bar Host")).length() == 1, "the resting address field holds nothing but itself")
+        let store = SidebarStore::new(6120, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=580.0, platform=plat, keys=plat, theme=lg::ui_theme)
+        store.apply_snapshot(extension_fixture(12, 0, lead))
+        t.run_for(250.0)
+        let address = t.get(.Region, label="Address Bar Host").rect
+        let tab = t.get(.Button, label="Alpha").rect
+        for n in 0..<13 {
+          store.apply_snapshot(extension_fixture(12, n, lead))
+          t.run_for(120.0)
+          debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Button, label="Alpha").rect == tab, "pinning moves neither the address field nor the tabs: \{width}/\{n}")
+          let reload = t.get(.Button, label="Reload").rect
+          for i in 0..<12 {
+            guard t.query(.Button, label="Launch " + i.to_string()) is Some(node) else {
+              debug_assert(i >= n.min(room), "pinned extension \{i} of \{n} has room in the top row at \{width}")
+              continue
+            }
+            debug_assert(i < n.min(room), "only pinned extensions that fit stand in the top row: \{width}/\{n}/\{i}")
+            let (x, y, w, h) = node.rect
+            debug_assert(w == 32.0 && h == 40.0 && (x - (reload.0 + reload.2 + i.to_double() * 32.0)).abs() < 0.01 && y == reload.1, "pinned extension follows Reload at the navigation buttons' size")
+            debug_assert(x + w <= width.to_double() + 0.01 && y + h <= address.1 && seen_whole(t, node), "pinned extension is whole, above the address field")
+          }
+        }
+        for label in ["Toggle Sidebar", "Back", "Forward", "Reload"] {
+          let nav = t.get(.Button, label=label).rect
+          debug_assert(nav.0 >= 0.0 && nav.0 + nav.2 <= width.to_double() + 0.01, label + " fits beside the pinned extensions")
+        }
+        debug_assert(t.query(.Button, label="Extensions") is None, "no Extensions list button in the top row")
+        debug_assert(t.all(.Button, within=t.get(.Region, label="Address Bar Host")).length() == 1, "the resting address field holds nothing but itself")
 
-      site_controls_open_by_pointer(t)
-      let host = t.get(.Region, label="Address Bar Host")
-      let actions : Array[String] = []
-      for b in t.all(.Button, within=host) { if b.label != "Address Bar" { actions.push(b.label) } }
-      debug_assert(actions == ["Copy Current URL", "Site Controls"], "the address field holds Copy URL and Site Controls only: " + actions.join(","))
-      let trigger = t.get(.Button, label="Site Controls").rect
-      let panel = t.get(.Dialog, label="Site Controls")
-      debug_assert(panel.rect.1 >= trigger.1 + trigger.3 && panel.rect.0 >= 8.0 && panel.rect.0 + panel.rect.2 <= width.to_double() - 8.0 && panel.rect.1 + panel.rect.3 <= 572.0, "panel hangs under its button inside the window's shadow margins at \{width}")
-      debug_assert(panel.rect.2 == (if width >= 236 { 220.0 } else { width.to_double() - 16.0 }), "Zen's 220pt panel, narrowed only by a narrower sidebar")
-      debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Button, label="Alpha").rect == tab, "opening leaves address and tab geometry fixed")
-      let tiles : Array[(Double, Double, Double, Double)] = []
-      for label in ["Add Favorite", "Copy URL", "Find in Page", "Developer Tools"] { tiles.push(t.get(.Button, label=label, within=panel).rect) }
-      for i in 0..<4 {
-        debug_assert(tiles[i].3 == 32.0 && (tiles[i].2 - tiles[0].2).abs() < 0.01 && tiles[i].1 == tiles[0].1, "four equal header tiles in one row")
-        debug_assert(i == 0 || (tiles[i].0 - (tiles[i - 1].0 + tiles[i - 1].2 + 8.0)).abs() < 0.01, "header tiles stand 8pt apart, never over each other")
-        let ext = t.get(.Button, label="Tool " + i.to_string(), within=panel).rect
-        debug_assert((ext.0 - tiles[i].0).abs() < 0.01 && (ext.2 - tiles[i].2).abs() < 0.01 && ext.3 == 32.0, "extension tiles keep the header's columns")
-      }
-      for b in t.all(.Button, within=panel) {
-        debug_assert(rect_inside(b.rect, panel.rect) && seen_whole(t, b), b.label + " is whole inside the panel at \{width}")
-      }
-      t.assert_shadow_clip(sigma=2.5, include_viewport=true)
-      debug_assert(t.contrast_faults().length() == 0, "open panel contrast at \{width}: " + t.contrast_faults().join(" | "))
-      lg::assert_apple_ui(t, label="site_controls_\{plat}_\{width}")
-      t.key(ui::key_escape)
-      t.run_for(240.0)
-      debug_assert(!store.extensions_menu_open.get() && t.query(.Dialog, label="Site Controls") is None, "Escape closes the panel")
+        site_controls_open_by_pointer(t)
+        let host = t.get(.Region, label="Address Bar Host")
+        let actions : Array[String] = []
+        for b in t.all(.Button, within=host) { if b.label != "Address Bar" { actions.push(b.label) } }
+        debug_assert(actions == ["Copy Current URL", "Site Controls"], "the address field holds Copy URL and Site Controls only: " + actions.join(","))
+        let trigger = t.get(.Button, label="Site Controls").rect
+        let panel = t.get(.Dialog, label="Site Controls")
+        debug_assert(panel.rect.1 >= trigger.1 + trigger.3 && panel.rect.0 >= 8.0 && panel.rect.0 + panel.rect.2 <= width.to_double() - 8.0 && panel.rect.1 + panel.rect.3 <= 572.0, "panel hangs under its button inside the window's shadow margins at \{width}")
+        debug_assert(panel.rect.2 == (if width >= 236 { 220.0 } else { width.to_double() - 16.0 }), "Zen's 220pt panel, narrowed only by a narrower sidebar")
+        debug_assert(t.get(.Region, label="Address Bar Host").rect == address && t.get(.Button, label="Alpha").rect == tab, "opening leaves address and tab geometry fixed")
+        let tiles : Array[(Double, Double, Double, Double)] = []
+        for label in ["Add Favorite", "Copy URL", "Find in Page", "Developer Tools"] { tiles.push(t.get(.Button, label=label, within=panel).rect) }
+        for i in 0..<4 {
+          debug_assert(tiles[i].3 == 32.0 && (tiles[i].2 - tiles[0].2).abs() < 0.01 && tiles[i].1 == tiles[0].1, "four equal header tiles in one row")
+          debug_assert(i == 0 || (tiles[i].0 - (tiles[i - 1].0 + tiles[i - 1].2 + 8.0)).abs() < 0.01, "header tiles stand 8pt apart, never over each other")
+          let ext = t.get(.Button, label="Tool " + i.to_string(), within=panel).rect
+          debug_assert((ext.0 - tiles[i].0).abs() < 0.01 && (ext.2 - tiles[i].2).abs() < 0.01 && ext.3 == 32.0, "extension tiles keep the header's columns")
+        }
+        for b in t.all(.Button, within=panel) {
+          debug_assert(rect_inside(b.rect, panel.rect) && seen_whole(t, b), b.label + " is whole inside the panel at \{width}")
+        }
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+        debug_assert(t.contrast_faults().length() == 0, "open panel contrast at \{width}: " + t.contrast_faults().join(" | "))
+        lg::assert_apple_ui(t, label="site_controls_\{plat}_\{width}")
+        t.key(ui::key_escape)
+        t.run_for(240.0)
+        debug_assert(!store.extensions_menu_open.get() && t.query(.Dialog, label="Site Controls") is None, "Escape closes the panel")
 
-      let pinned = extension_fixture(12, 1, lead)
-      store.apply_snapshot(SidebarSnapshot::{ ..pinned, top_toolbar_visible: true })
-      t.run_for(250.0)
-      debug_assert(t.query(.Region, label="Address Bar Host") is None, "the address lives in the native toolbar")
-      let moved = t.get(.Button, label="Site Controls").rect
-      debug_assert(moved.3 == 40.0 && moved.0 + moved.2 <= width.to_double() + 0.01 && moved.1 == t.get(.Button, label="Reload").rect.1, "Site Controls moves to the top row's end")
-      debug_assert((t.query(.Button, label="Launch 0") is Some(_)) == (room >= 2), "the pinned extension keeps the top row only where Site Controls leaves it room")
-      t.click(.Button, label="Site Controls")
-      t.run_for(250.0)
-      debug_assert(t.query(.Button, label="Tool 0") is Some(_), "every extension stays in reach when the address lives in the native toolbar")
-      store.apply_snapshot(pinned)
-      t.run_for(250.0)
-      debug_assert(!store.extensions_menu_open.get(), "the panel goes when its button moves back into the address field")
-      t.dispose()
+        let pinned = extension_fixture(12, 1, lead)
+        store.apply_snapshot(SidebarSnapshot::{ ..pinned, top_toolbar_visible: true })
+        t.run_for(250.0)
+        debug_assert(t.query(.Region, label="Address Bar Host") is None, "the address lives in the native toolbar")
+        let moved = t.get(.Button, label="Site Controls").rect
+        debug_assert(moved.3 == 40.0 && moved.0 + moved.2 <= width.to_double() + 0.01 && moved.1 == t.get(.Button, label="Reload").rect.1, "Site Controls moves to the top row's end")
+        debug_assert((t.query(.Button, label="Launch 0") is Some(_)) == (room >= 2), "the pinned extension keeps the top row only where Site Controls leaves it room")
+        t.click(.Button, label="Site Controls")
+        t.run_for(250.0)
+        debug_assert(t.query(.Button, label="Tool 0") is Some(_), "every extension stays in reach when the address lives in the native toolbar")
+        store.apply_snapshot(pinned)
+        t.run_for(250.0)
+        debug_assert(!store.extensions_menu_open.get(), "the panel goes when its button moves back into the address field")
+        t.dispose()
+      }
     }
-  }
+  })
 }
 
 fn extension_grid_fanout(height : Double) -> Unit {
@@ -141,131 +143,133 @@ test "Site Controls grid: pin fan-out at 320x900" { extension_grid_fanout(900.0)
 test "Site Controls grid: pin fan-out at 320x1080" { extension_grid_fanout(1080.0) }
 
 test "Site Controls: input source, focus destinations, quick actions, extension grid and site rows" {
-  let calls : Array[String] = []
-  let store = SidebarStore::new(6121, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
-  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64, scroll_each_limit=50)
-  let open = fn(keys : Bool) {
-    if keys {
-      for _ in 0..<40 {
-        if t.query(.Button, label="Site Controls") is Some(b) && b.focused { break }
-        t.key(ui::key_tab)
-        t.draw()
-      }
-      debug_assert(t.get(.Button, label="Site Controls").focused, "Tab reaches Site Controls through the address field")
-      t.key(ui::key_enter)
-      t.run_for(250.0)
-    } else { site_controls_open_by_pointer(t) }
-    debug_assert(store.extensions_menu_open.get(), "Site Controls opens (keys=\{keys})")
-  }
-  let closes = fn(label : String, want : String) {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(6121, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64, scroll_each_limit=50)
+    let open = fn(keys : Bool) {
+      if keys {
+        for _ in 0..<40 {
+          if t.query(.Button, label="Site Controls") is Some(b) && b.focused { break }
+          t.key(ui::key_tab)
+          t.draw()
+        }
+        debug_assert(t.get(.Button, label="Site Controls").focused, "Tab reaches Site Controls through the address field")
+        t.key(ui::key_enter)
+        t.run_for(250.0)
+      } else { site_controls_open_by_pointer(t) }
+      debug_assert(store.extensions_menu_open.get(), "Site Controls opens (keys=\{keys})")
+    }
+    let closes = fn(label : String, want : String) {
+      calls.clear()
+      open(false)
+      t.click(.Button, label=label)
+      t.run_for(230.0)
+      debug_assert(calls.contains(want) && !store.extensions_menu_open.get(), label + " runs its command and puts the panel away: " + calls.join(","))
+    }
+    store.apply_snapshot(extension_fixture(0,0,0))
+    t.draw()
+    open(true)
+    debug_assert(t.get(.Button, label="Add Favorite").focused, "a keyboard open starts on the first tile")
+    for _ in 0..<4 { t.key(ui::key_tab); t.draw() }
+    debug_assert(t.get(.Button, label="Manage Extensions").focused, "with nothing installed the grid is its + tile, after the four actions")
+    t.key(ui::key_enter)
+    t.run_for(230.0)
+    debug_assert(calls.contains("executeCommand:{\"command\":\"openExtensions\"}") && !store.extensions_menu_open.get(), "the + tile reaches the manager")
+
+    closes("Copy URL", "copyCurrentUrl:{}")
+    closes("Find in Page", "executeCommand:{\"command\":\"find\"}")
+    closes("Developer Tools", "executeCommand:{\"command\":\"toggleDevTools\"}")
+    closes("Site Settings", "createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com\"}")
+    closes("Site Information: Secure", "createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com\"}")
+    closes("Site Data and Permissions", "createTab:{\"url\":\"chrome://settings/content/all?searchSubpage=example.com\"}")
     calls.clear()
     open(false)
-    t.click(.Button, label=label)
-    t.run_for(230.0)
-    debug_assert(calls.contains(want) && !store.extensions_menu_open.get(), label + " runs its command and puts the panel away: " + calls.join(","))
-  }
-  store.apply_snapshot(extension_fixture(0,0,0))
-  t.draw()
-  open(true)
-  debug_assert(t.get(.Button, label="Add Favorite").focused, "a keyboard open starts on the first tile")
-  for _ in 0..<4 { t.key(ui::key_tab); t.draw() }
-  debug_assert(t.get(.Button, label="Manage Extensions").focused, "with nothing installed the grid is its + tile, after the four actions")
-  t.key(ui::key_enter)
-  t.run_for(230.0)
-  debug_assert(calls.contains("executeCommand:{\"command\":\"openExtensions\"}") && !store.extensions_menu_open.get(), "the + tile reaches the manager")
-
-  closes("Copy URL", "copyCurrentUrl:{}")
-  closes("Find in Page", "executeCommand:{\"command\":\"find\"}")
-  closes("Developer Tools", "executeCommand:{\"command\":\"toggleDevTools\"}")
-  closes("Site Settings", "createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com\"}")
-  closes("Site Information: Secure", "createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.com\"}")
-  closes("Site Data and Permissions", "createTab:{\"url\":\"chrome://settings/content/all?searchSubpage=example.com\"}")
-  calls.clear()
-  open(false)
-  t.click(.Button, label="Add Favorite")
-  t.draw()
-  debug_assert(calls.contains("addFavorite:{}") && store.extensions_menu_open.get(), "the star toggles in place")
-  t.key(ui::key_escape)
-  t.run_for(200.0)
-
-  store.apply_snapshot(extension_fixture(100,100,0))
-  t.run_for(250.0)
-  for keys in [false,true] {
-    open(keys)
-    store.apply_snapshot(extension_fixture(100, if keys { 98 } else { 99 }, 0))
-    t.run_for(200.0)
-    let first = t.get(.Button, label="Add Favorite")
-    debug_assert(first.focused == keys, "initial focus follows input source " + keys.to_string())
-    let rect = first.rect
-    let mut ringed = false
-    for face in t.drawn() {
-      if face.x == rect.0 && face.y == rect.1 && face.w == rect.2 && face.h == rect.3 && face.ring.0 >= 1.0 { ringed = true }
-    }
-    debug_assert(ringed == keys, "keyboard paints an in-tile outline, pointer paints none")
+    t.click(.Button, label="Add Favorite")
+    t.draw()
+    debug_assert(calls.contains("addFavorite:{}") && store.extensions_menu_open.get(), "the star toggles in place")
     t.key(ui::key_escape)
     t.run_for(200.0)
-    debug_assert(!store.extensions_menu_open.get() && t.get(.Button, label="Site Controls").focused, "Escape closes and returns to the button")
-    guard ui::view_tree() is Some(tree) else { panic("missing view") }
-    debug_assert(tree.focused_now().1 == keys, "the button's ring follows input source")
-  }
-  calls.clear()
-  open(true)
-  for _ in 0..<8 {
-    if t.get(.Button, label="Tool 2").focused { break }
-    t.key(ui::key_tab)
-    t.draw()
-  }
-  t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-  t.draw()
-  debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-2\",\"pinned\":false}") && store.extensions_menu_open.get(), "Shift+F10 on a focused tile changes its pin as a secondary press does: " + calls.join(","))
-  t.key(ui::key_escape)
-  t.run_for(200.0)
-  calls.clear()
-  open(false)
-  let badge = t.get(.Button, label="Tool 1").rect
-  let mut badged = false
-  for face in t.drawn() {
-    if face.h == 10.0 && face.x > badge.0 && face.x + face.w <= badge.0 + badge.2 && face.y > badge.1 && face.y + face.h <= badge.1 + badge.3 && face.ground != 0L { badged = true }
-  }
-  debug_assert(badged, "an extension's badge is drawn inside its tile")
-  let tile = t.get(.Button, label="Tool 0").rect
-  t.right_click(tile.0 + tile.2 / 2.0, tile.1 + tile.3 / 2.0)
-  t.draw()
-  debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-0\",\"pinned\":false}") && store.extensions_menu_open.get(), "a secondary press unpins and keeps the panel open")
-  t.tap(2.0,560.0)
-  t.run_for(200.0)
-  debug_assert(!store.extensions_menu_open.get() && t.focused() is None, "blank scrim closes without taking focus")
-  let pin = t.get(.Button, label="Launch 1").rect
-  t.right_click(pin.0 + pin.2 / 2.0, pin.1 + pin.3 / 2.0)
-  t.draw()
-  debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-1\",\"pinned\":false}"), "a secondary press on a top-row extension unpins it")
-  open(false)
-  t.click(.Button, label="Tool 0")
-  t.run_for(180.0)
-  debug_assert(calls.contains("triggerExtensionAction:" + json_obj_extension_trigger("example-0",tile.0.to_int(),tile.1.to_int(),tile.2.to_int(),tile.3.to_int())) && !store.extensions_menu_open.get(), "a tile forwards its actual bounds and dismisses")
-  open(true)
-  guard ui::view_tree() is Some(tree) else { panic("missing view") }
-  for n in tree.said_order() {
-    if n.said is Some(s) && s.label == "Create New" { tree.focus_to(Some(n.id), visible=true) |> ignore; break }
-  }
-  t.run_for(200.0)
-  debug_assert(!store.extensions_menu_open.get() && t.get(.Button,label="Create New").focused, "explicit focus transfer keeps the destination")
-  store.apply_snapshot(extension_fixture(1,0,0))
-  for backwards in [false,true] {
-    open(true)
-    for _ in 0..<16 {
-      t.key(ui::key_tab, mods=if backwards { ui::mod_shift_key } else { 0 })
-      t.draw()
-      if !store.extensions_menu_open.get() { break }
+
+    store.apply_snapshot(extension_fixture(100,100,0))
+    t.run_for(250.0)
+    for keys in [false,true] {
+      open(keys)
+      store.apply_snapshot(extension_fixture(100, if keys { 98 } else { 99 }, 0))
+      t.run_for(200.0)
+      let first = t.get(.Button, label="Add Favorite")
+      debug_assert(first.focused == keys, "initial focus follows input source " + keys.to_string())
+      let rect = first.rect
+      let mut ringed = false
+      for face in t.drawn() {
+        if face.x == rect.0 && face.y == rect.1 && face.w == rect.2 && face.h == rect.3 && face.ring.0 >= 1.0 { ringed = true }
+      }
+      debug_assert(ringed == keys, "keyboard paints an in-tile outline, pointer paints none")
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert(!store.extensions_menu_open.get() && t.get(.Button, label="Site Controls").focused, "Escape closes and returns to the button")
+      guard ui::view_tree() is Some(tree) else { panic("missing view") }
+      debug_assert(tree.focused_now().1 == keys, "the button's ring follows input source")
     }
-    debug_assert(!store.extensions_menu_open.get() && t.focused() is Some(_), "Tab exits to another control")
-  }
-  open(true)
-  t.app_state(true, false)
-  t.app_state(true, true)
-  t.run_for(200.0)
-  debug_assert(!store.extensions_menu_open.get(), "deactivation dismisses the panel")
-  t.dispose()
+    calls.clear()
+    open(true)
+    for _ in 0..<8 {
+      if t.get(.Button, label="Tool 2").focused { break }
+      t.key(ui::key_tab)
+      t.draw()
+    }
+    t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+    t.draw()
+    debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-2\",\"pinned\":false}") && store.extensions_menu_open.get(), "Shift+F10 on a focused tile changes its pin as a secondary press does: " + calls.join(","))
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    calls.clear()
+    open(false)
+    let badge = t.get(.Button, label="Tool 1").rect
+    let mut badged = false
+    for face in t.drawn() {
+      if face.h == 10.0 && face.x > badge.0 && face.x + face.w <= badge.0 + badge.2 && face.y > badge.1 && face.y + face.h <= badge.1 + badge.3 && face.ground != 0L { badged = true }
+    }
+    debug_assert(badged, "an extension's badge is drawn inside its tile")
+    let tile = t.get(.Button, label="Tool 0").rect
+    t.right_click(tile.0 + tile.2 / 2.0, tile.1 + tile.3 / 2.0)
+    t.draw()
+    debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-0\",\"pinned\":false}") && store.extensions_menu_open.get(), "a secondary press unpins and keeps the panel open")
+    t.tap(2.0,560.0)
+    t.run_for(200.0)
+    debug_assert(!store.extensions_menu_open.get() && t.focused() is None, "blank scrim closes without taking focus")
+    let pin = t.get(.Button, label="Launch 1").rect
+    t.right_click(pin.0 + pin.2 / 2.0, pin.1 + pin.3 / 2.0)
+    t.draw()
+    debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-1\",\"pinned\":false}"), "a secondary press on a top-row extension unpins it")
+    open(false)
+    t.click(.Button, label="Tool 0")
+    t.run_for(180.0)
+    debug_assert(calls.contains("triggerExtensionAction:" + json_obj_extension_trigger("example-0",tile.0.to_int(),tile.1.to_int(),tile.2.to_int(),tile.3.to_int())) && !store.extensions_menu_open.get(), "a tile forwards its actual bounds and dismisses")
+    open(true)
+    guard ui::view_tree() is Some(tree) else { panic("missing view") }
+    for n in tree.said_order() {
+      if n.said is Some(s) && s.label == "Create New" { tree.focus_to(Some(n.id), visible=true) |> ignore; break }
+    }
+    t.run_for(200.0)
+    debug_assert(!store.extensions_menu_open.get() && t.get(.Button,label="Create New").focused, "explicit focus transfer keeps the destination")
+    store.apply_snapshot(extension_fixture(1,0,0))
+    for backwards in [false,true] {
+      open(true)
+      for _ in 0..<16 {
+        t.key(ui::key_tab, mods=if backwards { ui::mod_shift_key } else { 0 })
+        t.draw()
+        if !store.extensions_menu_open.get() { break }
+      }
+      debug_assert(!store.extensions_menu_open.get() && t.focused() is Some(_), "Tab exits to another control")
+    }
+    open(true)
+    t.app_state(true, false)
+    t.app_state(true, true)
+    t.run_for(200.0)
+    debug_assert(!store.extensions_menu_open.get(), "deactivation dismisses the panel")
+    t.dispose()
+  })
 }
 
 fn site_controls_tabs_snapshot(active : Int, space : String) -> SidebarSnapshot {
@@ -276,114 +280,120 @@ fn site_controls_tabs_snapshot(active : Int, space : String) -> SidebarSnapshot 
 }
 
 test "Site Controls: another tab or Space shown puts the panel away, and a press while it leaves reaches no page" {
-  let calls : Array[String] = []
-  let store = SidebarStore::new(6130, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
-  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
-  for next in [(2, "s0"), (3, "s1")] {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(6130, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
+    for next in [(2, "s0"), (3, "s1")] {
+      store.apply_snapshot(site_controls_tabs_snapshot(1, "s0"))
+      t.run_for(250.0)
+      site_controls_open_by_pointer(t)
+      let (x, y, w, h) = t.get(.Button, label="Site Settings").rect
+      let foot = t.get(.Button, label="Site Data and Permissions").rect
+      calls.clear()
+      store.apply_snapshot(site_controls_tabs_snapshot(next.0, next.1))
+      debug_assert(!store.extensions_menu_open.get(), "tab \{next.0} in \{next.1} shown closes Site Controls at once")
+      // (inside the 100ms the panel takes to leave)
+      t.run_for(30.0)
+      t.button_down(x + w / 2.0, y + h / 2.0, 0)
+      t.button_up(x + w / 2.0, y + h / 2.0, 0)
+      t.run_for(30.0)
+      t.button_down(foot.0 + foot.2 / 2.0, foot.1 + foot.3 / 2.0, 0)
+      t.button_up(foot.0 + foot.2 / 2.0, foot.1 + foot.3 / 2.0, 0)
+      t.run_for(300.0)
+      for call in calls {
+        debug_assert(!call.contains("chrome://settings"), "a press on the leaving panel opens nothing for the new page: " + call)
+      }
+      debug_assert(t.query(.Dialog, label="Site Controls") is None && !store.extensions_menu_open.get(), "the panel is gone after the switch to tab \{next.0}")
+    }
+    // The same tab going to another address keeps its panel, which now speaks of that address.
     store.apply_snapshot(site_controls_tabs_snapshot(1, "s0"))
     t.run_for(250.0)
     site_controls_open_by_pointer(t)
-    let (x, y, w, h) = t.get(.Button, label="Site Settings").rect
-    let foot = t.get(.Button, label="Site Data and Permissions").rect
+    let alpha = site_controls_tabs_snapshot(1, "s0")
+    store.apply_snapshot(SidebarSnapshot::{ ..alpha, active_url: "https://moved.example/page" })
+    t.run_for(250.0)
+    debug_assert(store.extensions_menu_open.get() && words_in(t, "moved.example", t.get(.Dialog, label="Site Controls").rect), "a navigation in the same tab keeps the panel on the new site")
     calls.clear()
-    store.apply_snapshot(site_controls_tabs_snapshot(next.0, next.1))
-    debug_assert(!store.extensions_menu_open.get(), "tab \{next.0} in \{next.1} shown closes Site Controls at once")
-    // (inside the 100ms the panel takes to leave)
-    t.run_for(30.0)
-    t.button_down(x + w / 2.0, y + h / 2.0, 0)
-    t.button_up(x + w / 2.0, y + h / 2.0, 0)
-    t.run_for(30.0)
-    t.button_down(foot.0 + foot.2 / 2.0, foot.1 + foot.3 / 2.0, 0)
-    t.button_up(foot.0 + foot.2 / 2.0, foot.1 + foot.3 / 2.0, 0)
-    t.run_for(300.0)
-    for call in calls {
-      debug_assert(!call.contains("chrome://settings"), "a press on the leaving panel opens nothing for the new page: " + call)
-    }
-    debug_assert(t.query(.Dialog, label="Site Controls") is None && !store.extensions_menu_open.get(), "the panel is gone after the switch to tab \{next.0}")
-  }
-  // The same tab going to another address keeps its panel, which now speaks of that address.
-  store.apply_snapshot(site_controls_tabs_snapshot(1, "s0"))
-  t.run_for(250.0)
-  site_controls_open_by_pointer(t)
-  let alpha = site_controls_tabs_snapshot(1, "s0")
-  store.apply_snapshot(SidebarSnapshot::{ ..alpha, active_url: "https://moved.example/page" })
-  t.run_for(250.0)
-  debug_assert(store.extensions_menu_open.get() && words_in(t, "moved.example", t.get(.Dialog, label="Site Controls").rect), "a navigation in the same tab keeps the panel on the new site")
-  calls.clear()
-  t.click(.Button, label="Site Settings")
-  t.run_for(200.0)
-  debug_assert(calls.contains("createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fmoved.example\"}"), "and its rows open that site: " + calls.join(","))
-  t.dispose()
+    t.click(.Button, label="Site Settings")
+    t.run_for(200.0)
+    debug_assert(calls.contains("createTab:{\"url\":\"chrome://settings/content/siteDetails?site=https%3A%2F%2Fmoved.example\"}"), "and its rows open that site: " + calls.join(","))
+    t.dispose()
+  })
 }
 
 test "Site Controls: a site's settings and data are named by its origin and host, never its userinfo" {
-  let cases = [
-    ("https://reader@example.test/", "https%3A%2F%2Fexample.test", "example.test"),
-    ("https://user:secret@Example.TEST:8443/path?q=a@b#f", "https%3A%2F%2Fexample.test%3A8443", "example.test"),
-    ("https://a@b@example.test/", "https%3A%2F%2Fexample.test", "example.test"),
-    ("https://example.test:443/", "https%3A%2F%2Fexample.test", "example.test"),
-    ("http://example.test:80", "http%3A%2F%2Fexample.test", "example.test"),
-    ("http://localhost:8080/", "http%3A%2F%2Flocalhost%3A8080", "localhost"),
-    ("http://reader@[::1]:8080/", "http%3A%2F%2F%5B%3A%3A1%5D%3A8080", "%5B%3A%3A1%5D"),
-    ("https://[2001:db8::1]/", "https%3A%2F%2F%5B2001%3Adb8%3A%3A1%5D", "%5B2001%3Adb8%3A%3A1%5D"),
-    ("https://xn--bcher-kva.example/", "https%3A%2F%2Fxn--bcher-kva.example", "xn--bcher-kva.example"),
-    ("https://b\u{fc}cher.example/a b", "https%3A%2F%2Fb%C3%BCcher.example", "b%C3%BCcher.example"),
-    ("https://example.test?next=https://evil.test/", "https%3A%2F%2Fexample.test", "example.test"),
-  ]
-  for c in cases {
-    debug_assert(zan_site_settings_url(c.0) == "chrome://settings/content/siteDetails?site=" + c.1, c.0 + " -> " + zan_site_settings_url(c.0))
-    debug_assert(zan_site_data_url(c.0) == "chrome://settings/content/all?searchSubpage=" + c.2, c.0 + " -> " + zan_site_data_url(c.0))
-  }
-  for none in ["", "about:blank", "chrome://settings/", "https://", "https://reader@/", "https://:8080/", "file:///tmp/a.html"] {
-    debug_assert(zan_site_settings_url(none) == "chrome://settings/content" && zan_site_data_url(none) == "chrome://settings/content/all", "no site in '" + none + "'")
-  }
-  let calls : Array[String] = []
-  let store = SidebarStore::new(6131, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
-  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
-  let snap = extension_fixture(0, 0, 0)
-  store.apply_snapshot(SidebarSnapshot::{ ..snap, active_url: "https://reader@example.test:8443/inbox" })
-  t.run_for(250.0)
-  for row in [("Site Settings", "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.test%3A8443"), ("Site Information: Secure", "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.test%3A8443"), ("Site Data and Permissions", "chrome://settings/content/all?searchSubpage=example.test")] {
-    calls.clear()
-    site_controls_open_by_pointer(t)
-    let panel = t.get(.Dialog, label="Site Controls")
-    debug_assert(words_in(t, "example.test:8443", panel.rect) && !words_in(t, "reader@", panel.rect), "the panel names the host and port, not the userinfo")
-    t.click(.Button, label=row.0)
-    t.run_for(230.0)
-    debug_assert(calls.contains("createTab:{\"url\":\"" + row.1 + "\"}"), row.0 + " leaves the userinfo out: " + calls.join(","))
-    for call in calls { debug_assert(!call.contains("reader"), "no userinfo reaches the host: " + call) }
-  }
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let cases = [
+      ("https://reader@example.test/", "https%3A%2F%2Fexample.test", "example.test"),
+      ("https://user:secret@Example.TEST:8443/path?q=a@b#f", "https%3A%2F%2Fexample.test%3A8443", "example.test"),
+      ("https://a@b@example.test/", "https%3A%2F%2Fexample.test", "example.test"),
+      ("https://example.test:443/", "https%3A%2F%2Fexample.test", "example.test"),
+      ("http://example.test:80", "http%3A%2F%2Fexample.test", "example.test"),
+      ("http://localhost:8080/", "http%3A%2F%2Flocalhost%3A8080", "localhost"),
+      ("http://reader@[::1]:8080/", "http%3A%2F%2F%5B%3A%3A1%5D%3A8080", "%5B%3A%3A1%5D"),
+      ("https://[2001:db8::1]/", "https%3A%2F%2F%5B2001%3Adb8%3A%3A1%5D", "%5B2001%3Adb8%3A%3A1%5D"),
+      ("https://xn--bcher-kva.example/", "https%3A%2F%2Fxn--bcher-kva.example", "xn--bcher-kva.example"),
+      ("https://b\u{fc}cher.example/a b", "https%3A%2F%2Fb%C3%BCcher.example", "b%C3%BCcher.example"),
+      ("https://example.test?next=https://evil.test/", "https%3A%2F%2Fexample.test", "example.test"),
+    ]
+    for c in cases {
+      debug_assert(zan_site_settings_url(c.0) == "chrome://settings/content/siteDetails?site=" + c.1, c.0 + " -> " + zan_site_settings_url(c.0))
+      debug_assert(zan_site_data_url(c.0) == "chrome://settings/content/all?searchSubpage=" + c.2, c.0 + " -> " + zan_site_data_url(c.0))
+    }
+    for none in ["", "about:blank", "chrome://settings/", "https://", "https://reader@/", "https://:8080/", "file:///tmp/a.html"] {
+      debug_assert(zan_site_settings_url(none) == "chrome://settings/content" && zan_site_data_url(none) == "chrome://settings/content/all", "no site in '" + none + "'")
+    }
+    let calls : Array[String] = []
+    let store = SidebarStore::new(6131, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
+    let snap = extension_fixture(0, 0, 0)
+    store.apply_snapshot(SidebarSnapshot::{ ..snap, active_url: "https://reader@example.test:8443/inbox" })
+    t.run_for(250.0)
+    for row in [("Site Settings", "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.test%3A8443"), ("Site Information: Secure", "chrome://settings/content/siteDetails?site=https%3A%2F%2Fexample.test%3A8443"), ("Site Data and Permissions", "chrome://settings/content/all?searchSubpage=example.test")] {
+      calls.clear()
+      site_controls_open_by_pointer(t)
+      let panel = t.get(.Dialog, label="Site Controls")
+      debug_assert(words_in(t, "example.test:8443", panel.rect) && !words_in(t, "reader@", panel.rect), "the panel names the host and port, not the userinfo")
+      t.click(.Button, label=row.0)
+      t.run_for(230.0)
+      debug_assert(calls.contains("createTab:{\"url\":\"" + row.1 + "\"}"), row.0 + " leaves the userinfo out: " + calls.join(","))
+      for call in calls { debug_assert(!call.contains("reader"), "no userinfo reaches the host: " + call) }
+    }
+    t.dispose()
+  })
 }
 
 test "Site Controls: the foot says Internal only of the browser's own pages" {
-  let cases = [
-    ("https://example.test/", "secure", "Site Information: Secure", "Secure"),
-    ("https://example.test/", "dangerous", "Site Information: Not Secure", "Not Secure"),
-    ("http://plain.example/", "", "Site Information: Not Secure", "Not Secure"),
-    ("http://localhost:8080/", "none", "Site Information", "Site Info"),
-    ("https://precommit.example/", "none", "Site Information", "Site Info"),
-    ("file:///tmp/a.html", "none", "Site Information", "Site Info"),
-    ("chrome://settings/", "internal", "Site Information: Internal", "Internal"),
-    ("chrome://newtab/", "", "Site Information: Internal", "Internal"),
-    ("about:blank", "none", "Site Information: Internal", "Internal"),
-    ("zan://welcome/", "internal", "Site Information: Internal", "Internal"),
-  ]
-  let store = SidebarStore::new(6132, fn(_,_) { () }, fn(_,_,_,_) { () })
-  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
-  let snap = extension_fixture(0, 0, 0)
-  store.apply_snapshot(snap)
-  t.run_for(250.0)
-  site_controls_open_by_pointer(t)
-  for c in cases {
-    debug_assert(site_security_words(c.0, c.1) == c.3, c.0 + " (" + c.1 + ") reads " + site_security_words(c.0, c.1))
-    store.apply_snapshot(SidebarSnapshot::{ ..snap, active_url: c.0, active_security_level: c.1 })
-    t.run_for(120.0)
-    let panel = t.get(.Dialog, label="Site Controls")
-    let foot = t.get(.Button, label=c.2, within=panel)
-    debug_assert(words_in(t, c.3, foot.rect), c.0 + " shows " + c.3)
-    debug_assert(c.3 == "Internal" || t.query(.Button, label="Site Information: Internal", within=panel) is None, c.0 + " is not called Internal")
-    debug_assert(t.contrast_faults().length() == 0, c.0 + " foot contrast: " + t.contrast_faults().join(" | "))
-  }
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let cases = [
+      ("https://example.test/", "secure", "Site Information: Secure", "Secure"),
+      ("https://example.test/", "dangerous", "Site Information: Not Secure", "Not Secure"),
+      ("http://plain.example/", "", "Site Information: Not Secure", "Not Secure"),
+      ("http://localhost:8080/", "none", "Site Information", "Site Info"),
+      ("https://precommit.example/", "none", "Site Information", "Site Info"),
+      ("file:///tmp/a.html", "none", "Site Information", "Site Info"),
+      ("chrome://settings/", "internal", "Site Information: Internal", "Internal"),
+      ("chrome://newtab/", "", "Site Information: Internal", "Internal"),
+      ("about:blank", "none", "Site Information: Internal", "Internal"),
+      ("zan://welcome/", "internal", "Site Information: Internal", "Internal"),
+    ]
+    let store = SidebarStore::new(6132, fn(_,_) { () }, fn(_,_,_,_) { () })
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme)
+    let snap = extension_fixture(0, 0, 0)
+    store.apply_snapshot(snap)
+    t.run_for(250.0)
+    site_controls_open_by_pointer(t)
+    for c in cases {
+      debug_assert(site_security_words(c.0, c.1) == c.3, c.0 + " (" + c.1 + ") reads " + site_security_words(c.0, c.1))
+      store.apply_snapshot(SidebarSnapshot::{ ..snap, active_url: c.0, active_security_level: c.1 })
+      t.run_for(120.0)
+      let panel = t.get(.Dialog, label="Site Controls")
+      let foot = t.get(.Button, label=c.2, within=panel)
+      debug_assert(words_in(t, c.3, foot.rect), c.0 + " shows " + c.3)
+      debug_assert(c.3 == "Internal" || t.query(.Button, label="Site Information: Internal", within=panel) is None, c.0 + " is not called Internal")
+      debug_assert(t.contrast_faults().length() == 0, c.0 + " foot contrast: " + t.contrast_faults().join(" | "))
+    }
+    t.dispose()
+  })
 }

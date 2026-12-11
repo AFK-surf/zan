@@ -3,145 +3,148 @@ import "proto"
 import "signals"
 import "ui"
 import "view"
+import "test_state"
 
 test "Switch to tab pill visibility and on_field_edit delivery in build_omnibox_palette" {
-  lg::set_dark(Some(false))
-  let field = ui::Field::new()
-  let pill_on = signals::signal(false)
-  let edits : Array[String] = []
-  let suggest = proto::OmniSuggestState::{
-    open: true,
-    query: "git",
-    items: [
-      proto::OmniSuggestItem::{
-        category: proto::OmniSuggestCategory::SwitchTab,
-        title: "GitHub",
-        url: "https://github.com/",
-        subtitle: "https://github.com/",
-        badge_label: "Switch to tab",
-        section_title: "Open Tabs",
-        tab_id: "2",
-        visits: 1,
-        score: 100.0,
-      },
-    ],
-    selected: 0,
-    touched: true,
-  }
-  let ex = ExclusiveState::empty().open(ExclusiveKind::OmniboxSuggest, tag="omnibox")
-  let model = ShellModel::{
-    url: fn() { "" },
-    title: fn() { "" },
-    secondary_url: fn() { "" },
-    secondary_title: fn() { "" },
-    active_url: fn() { "" },
-    active_title: fn() { "" },
-    loading: fn() { false },
-    pane_loading: fn(_) { false },
-    can_back: fn() { false },
-    can_forward: fn() { false },
-    omnibox_security: fn() { OmniboxSecurity::InternalPage },
-    omnibox_editing: fn() { true },
-    dark: fn() { lg::is_dark() },
-    dock: fn() { DockState::default() },
-    page: fn() { PageLayoutState::default() },
-    exclusive: fn() { ex },
-    passive: fn() { PassiveState::empty() },
-    omnibox_field: field,
-    omnibox_suggest: fn() { suggest },
-    favorites: fn() { [] },
-    folders: fn() { [] },
-    folder_by_id: fn(_) { None },
-    tabs: fn() { [] },
-    active_tab_id: fn() { "" },
-    pinned_tabs: fn() { [] },
-    folder_tabs: fn(_) { [] },
-    today_tab_ids: fn() { [] },
-    tab_by_id: fn(_) { None },
-    spaces: fn() { [] },
-    active_space_id: fn() { "" },
-    favicon_scope: fn() { "" },
-    window_inset_override: None,
-  }
-  let wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
-  let panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
-  let t = ui::Tester::tree(
-    fn(root : view::View) -> Unit {
-      build_omnibox_palette(
-        root,
-        model,
-        fn(_) { () },
-        wrap_ref,
-        panel_ref,
-        fn() { 0.0 },
-        fn() { 960.0 },
-        fn() { () },
-        None,
-        switch_pill=fn() { pill_on.get() },
-        on_field_edit=fn(e : ui::FieldEdit) -> Unit {
-          edits.push("\{e.was}->\{e.now}@\{e.selection.0}:\{e.selection.1}")
+  test_state::isolated(fn() {
+    lg::set_dark(Some(false))
+    let field = ui::Field::new()
+    let pill_on = signals::signal(false)
+    let edits : Array[String] = []
+    let suggest = proto::OmniSuggestState::{
+      open: true,
+      query: "git",
+      items: [
+        proto::OmniSuggestItem::{
+          category: proto::OmniSuggestCategory::SwitchTab,
+          title: "GitHub",
+          url: "https://github.com/",
+          subtitle: "https://github.com/",
+          badge_label: "Switch to tab",
+          section_title: "Open Tabs",
+          tab_id: "2",
+          visits: 1,
+          score: 100.0,
         },
-      )
-    },
-    w=960.0,
-    h=640.0,
-    theme=lg::ui_theme,
-  )
-  t.draw()
-  t.run_for(250.0)
-  // Programmatic Field::set must NOT fire on_field_edit.
-  field.set("git")
-  t.draw()
-  debug_assert(edits.length() == 0, "programmatic Field::set must not invoke on_field_edit: " + edits.join(","))
-  // Pill starts hidden, mounts when switch_pill flips true, passes Light & Dark contrast, and unmounts when false.
-  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "pill must be hidden when switch_pill is false")
-  pill_on.set(true)
-  t.draw()
-  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is Some(_), "Switch to tab: pill must appear when switch_pill is true")
-  debug_assert(t.contrast_faults().length() == 0, "Light Switch-to-tab pill contrast_faults == 0: " + t.contrast_faults().join(" | "))
-  lg::set_dark(Some(true))
-  t.draw()
-  debug_assert(t.contrast_faults().length() == 0, "Dark Switch-to-tab pill contrast_faults == 0: " + t.contrast_faults().join(" | "))
-  lg::set_dark(Some(false))
-  pill_on.set(false)
-  t.draw()
-  debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "Switch to tab: pill must unmount when switch_pill returns false")
-  // Caret collapse via ArrowRight MUST fire on_field_edit even when text is unchanged.
-  field.focus()
-  field.set("github.com/")
-  field.set_selection(3, 11)
-  t.draw()
-  edits.clear()
-  t.key(ui::key_code_right)
-  t.draw()
-  debug_assert(edits.length() == 1, "ArrowRight collapsing selection must invoke on_field_edit once (got \{edits.length()})")
-  debug_assert(edits[0] == "github.com/->github.com/@11:11", "expected collapsed selection @11:11, got: " + edits.join(","))
-  t.dispose()
+      ],
+      selected: 0,
+      touched: true,
+    }
+    let ex = ExclusiveState::empty().open(ExclusiveKind::OmniboxSuggest, tag="omnibox")
+    let model = ShellModel::{
+      url: fn() { "" },
+      title: fn() { "" },
+      secondary_url: fn() { "" },
+      secondary_title: fn() { "" },
+      active_url: fn() { "" },
+      active_title: fn() { "" },
+      loading: fn() { false },
+      pane_loading: fn(_) { false },
+      can_back: fn() { false },
+      can_forward: fn() { false },
+      omnibox_security: fn() { OmniboxSecurity::InternalPage },
+      omnibox_editing: fn() { true },
+      dark: fn() { lg::is_dark() },
+      dock: fn() { DockState::default() },
+      page: fn() { PageLayoutState::default() },
+      exclusive: fn() { ex },
+      passive: fn() { PassiveState::empty() },
+      omnibox_field: field,
+      omnibox_suggest: fn() { suggest },
+      favorites: fn() { [] },
+      folders: fn() { [] },
+      folder_by_id: fn(_) { None },
+      tabs: fn() { [] },
+      active_tab_id: fn() { "" },
+      pinned_tabs: fn() { [] },
+      folder_tabs: fn(_) { [] },
+      today_tab_ids: fn() { [] },
+      tab_by_id: fn(_) { None },
+      spaces: fn() { [] },
+      active_space_id: fn() { "" },
+      favicon_scope: fn() { "" },
+      window_inset_override: None,
+    }
+    let wrap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let panel_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_omnibox_palette(
+          root,
+          model,
+          fn(_) { () },
+          wrap_ref,
+          panel_ref,
+          fn() { 0.0 },
+          fn() { 960.0 },
+          fn() { () },
+          None,
+          switch_pill=fn() { pill_on.get() },
+          on_field_edit=fn(e : ui::FieldEdit) -> Unit {
+            edits.push("\{e.was}->\{e.now}@\{e.selection.0}:\{e.selection.1}")
+          },
+        )
+      },
+      w=960.0,
+      h=640.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+    t.run_for(250.0)
+    // Programmatic Field::set must NOT fire on_field_edit.
+    field.set("git")
+    t.draw()
+    debug_assert(edits.length() == 0, "programmatic Field::set must not invoke on_field_edit: " + edits.join(","))
+    // Pill starts hidden, mounts when switch_pill flips true, passes Light & Dark contrast, and unmounts when false.
+    debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "pill must be hidden when switch_pill is false")
+    pill_on.set(true)
+    t.draw()
+    debug_assert(t.query(view::Role::Text, label="Switch to tab:") is Some(_), "Switch to tab: pill must appear when switch_pill is true")
+    debug_assert(t.contrast_faults().length() == 0, "Light Switch-to-tab pill contrast_faults == 0: " + t.contrast_faults().join(" | "))
+    lg::set_dark(Some(true))
+    t.draw()
+    debug_assert(t.contrast_faults().length() == 0, "Dark Switch-to-tab pill contrast_faults == 0: " + t.contrast_faults().join(" | "))
+    lg::set_dark(Some(false))
+    pill_on.set(false)
+    t.draw()
+    debug_assert(t.query(view::Role::Text, label="Switch to tab:") is None, "Switch to tab: pill must unmount when switch_pill returns false")
+    // Caret collapse via ArrowRight MUST fire on_field_edit even when text is unchanged.
+    field.focus()
+    field.set("github.com/")
+    field.set_selection(3, 11)
+    t.draw()
+    edits.clear()
+    t.key(ui::key_code_right)
+    t.draw()
+    debug_assert(edits.length() == 1, "ArrowRight collapsing selection must invoke on_field_edit once (got \{edits.length()})")
+    debug_assert(edits[0] == "github.com/->github.com/@11:11", "expected collapsed selection @11:11, got: " + edits.join(","))
+    t.dispose()
 
-  // Direct shell_palette_field_row call with default pill_bg MUST pass >=4.5:1 contrast in Light & Dark.
-  let df = ui::Field::new()
-  let dt = ui::Tester::tree(
-    fn(root : view::View) -> Unit {
-      shell_palette_field_row(
-        root,
-        df,
-        PALETTE_PLACEHOLDER,
-        "Direct Field",
-        fn() { false },
-        fn() { () },
-        switch_pill=fn() { true },
-      )
-    },
-    w=480.0,
-    h=96.0,
-    theme=lg::ui_theme,
-  )
-  lg::set_dark(Some(false))
-  dt.draw()
-  debug_assert(dt.contrast_faults().length() == 0, "direct shell_palette_field_row Light default pill_bg contrast_faults == 0: " + dt.contrast_faults().join(" | "))
-  lg::set_dark(Some(true))
-  dt.draw()
-  debug_assert(dt.contrast_faults().length() == 0, "direct shell_palette_field_row Dark default pill_bg contrast_faults == 0: " + dt.contrast_faults().join(" | "))
-  lg::set_dark(Some(false))
-  dt.dispose()
+    // Direct shell_palette_field_row call with default pill_bg MUST pass >=4.5:1 contrast in Light & Dark.
+    let df = ui::Field::new()
+    let dt = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        shell_palette_field_row(
+          root,
+          df,
+          PALETTE_PLACEHOLDER,
+          "Direct Field",
+          fn() { false },
+          fn() { () },
+          switch_pill=fn() { true },
+        )
+      },
+      w=480.0,
+      h=96.0,
+      theme=lg::ui_theme,
+    )
+    lg::set_dark(Some(false))
+    dt.draw()
+    debug_assert(dt.contrast_faults().length() == 0, "direct shell_palette_field_row Light default pill_bg contrast_faults == 0: " + dt.contrast_faults().join(" | "))
+    lg::set_dark(Some(true))
+    dt.draw()
+    debug_assert(dt.contrast_faults().length() == 0, "direct shell_palette_field_row Dark default pill_bg contrast_faults == 0: " + dt.contrast_faults().join(" | "))
+    lg::set_dark(Some(false))
+    dt.dispose()
+  })
 }

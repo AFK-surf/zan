@@ -3,55 +3,57 @@ import "ui"
 import "view"
 
 test "Audio control stays between the tab icon and title when muted or playing" {
-  for width in [180.0, 230.0] {
-    for pinned in [false,true] {
-      let calls : Array[String] = []
-      let st = SidebarStore::new(41, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
-      let tabs = StringBuilder::new()
-      for i in 2..<101 {
-        tabs.write_string(",{\"id\":\{i},\"title\":\"Page \{i}\",\"url\":\"https://example.org/\{i}\"}")
-      }
-      let snap = fn(audible : Bool, muted : Bool) {
-        parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":2,\"tabs\":[{\"id\":1,\"title\":\"Audio report and listening notes\",\"url\":\"https://example.org/\",\"pinned\":\{pinned},\"audible\":\{audible},\"muted\":\{muted}}\{tabs.to_string()}]}")
-      }
-      st.apply_snapshot(snap(true,false))
-      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=width,h=840.0,theme=lg::ui_theme,fanout_limit=64)
-      t.run_for(200.0)
-      let role = view::Role::Button
-      let title = "Audio report and listening notes"
-      let (ax,_,aw,ah) = t.get(role, label="Mute " + title).rect
-      debug_assert(ax > 38.0 && ax < 42.0 && aw == 24.0 && ah == 24.0, "leading audio control: x=\{ax} w=\{aw} h=\{ah}")
-      t.move_to(ax + 12.0, t.get(role, label=title).rect.1 + 16.0)
-      t.run_for(240.0)
-      let close_x = t.get(role,label="Close " + title).rect.0
-      let mut title_y = -1.0
-      for words in t.words() {
-        if words.0 == title {
-          debug_assert(words.1 >= ax + aw + 1.0, "title starts past the audio hitbox")
-          title_y = words.2 + words.4 / 2.0
+  with_zan_test_globals(fn() {
+    for width in [180.0, 230.0] {
+      for pinned in [false,true] {
+        let calls : Array[String] = []
+        let st = SidebarStore::new(41, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+        let tabs = StringBuilder::new()
+        for i in 2..<101 {
+          tabs.write_string(",{\"id\":\{i},\"title\":\"Page \{i}\",\"url\":\"https://example.org/\{i}\"}")
         }
-      }
-      let mut fade_ok = false
-      let mut end_x = -1.0
-      for fade in t.drawn_fades_across() {
-        if (fade.5 - 27.5).abs() < 0.01 && fade.1 <= title_y && fade.1 + fade.2 >= title_y {
-          end_x = fade.6
-          fade_ok = fade.6 > ax + aw && fade.6 <= close_x + 2.0
+        let snap = fn(audible : Bool, muted : Bool) {
+          parse_snapshot_json("{\"activeProfileId\":\"Default\",\"activeTabId\":2,\"tabs\":[{\"id\":1,\"title\":\"Audio report and listening notes\",\"url\":\"https://example.org/\",\"pinned\":\{pinned},\"audible\":\{audible},\"muted\":\{muted}}\{tabs.to_string()}]}")
         }
+        st.apply_snapshot(snap(true,false))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=width,h=840.0,theme=lg::ui_theme,fanout_limit=64)
+        t.run_for(200.0)
+        let role = view::Role::Button
+        let title = "Audio report and listening notes"
+        let (ax,_,aw,ah) = t.get(role, label="Mute " + title).rect
+        debug_assert(ax > 38.0 && ax < 42.0 && aw == 24.0 && ah == 24.0, "leading audio control: x=\{ax} w=\{aw} h=\{ah}")
+        t.move_to(ax + 12.0, t.get(role, label=title).rect.1 + 16.0)
+        t.run_for(240.0)
+        let close_x = t.get(role,label="Close " + title).rect.0
+        let mut title_y = -1.0
+        for words in t.words() {
+          if words.0 == title {
+            debug_assert(words.1 >= ax + aw + 1.0, "title starts past the audio hitbox")
+            title_y = words.2 + words.4 / 2.0
+          }
+        }
+        let mut fade_ok = false
+        let mut end_x = -1.0
+        for fade in t.drawn_fades_across() {
+          if (fade.5 - 27.5).abs() < 0.01 && fade.1 <= title_y && fade.1 + fade.2 >= title_y {
+            end_x = fade.6
+            fade_ok = fade.6 > ax + aw && fade.6 <= close_x + 2.0
+          }
+        }
+        debug_assert(fade_ok, "fade=\{end_x} close=\{close_x} titleY=\{title_y} audio=\{ax} width=\{width} pinned=\{pinned}")
+        st.apply_snapshot(snap(false,true))
+        t.run_for(200.0)
+        let unmute = t.get(role,label="Unmute " + title)
+        debug_assert(unmute.rect.0 == ax, "muting keeps the control in place")
+        calls.clear()
+        t.click(role,label="Unmute " + title)
+        debug_assert(calls.join(",") == "setTabMuted:{\"id\":1,\"muted\":false}", "unmute targets the tab without activating it: " + calls.join(","))
+        st.apply_snapshot(snap(false,false))
+        t.draw()
+        debug_assert(t.query(role,label="Unmute " + title) is None && t.query(role,label="Mute " + title) is None, "quiet unmuted tab has no audio control")
+        debug_assert(t.fanout_faults().length() == 0, "100 tabs stay within 64 subscribers")
+        t.dispose()
       }
-      debug_assert(fade_ok, "fade=\{end_x} close=\{close_x} titleY=\{title_y} audio=\{ax} width=\{width} pinned=\{pinned}")
-      st.apply_snapshot(snap(false,true))
-      t.run_for(200.0)
-      let unmute = t.get(role,label="Unmute " + title)
-      debug_assert(unmute.rect.0 == ax, "muting keeps the control in place")
-      calls.clear()
-      t.click(role,label="Unmute " + title)
-      debug_assert(calls.join(",") == "setTabMuted:{\"id\":1,\"muted\":false}", "unmute targets the tab without activating it: " + calls.join(","))
-      st.apply_snapshot(snap(false,false))
-      t.draw()
-      debug_assert(t.query(role,label="Unmute " + title) is None && t.query(role,label="Mute " + title) is None, "quiet unmuted tab has no audio control")
-      debug_assert(t.fanout_faults().length() == 0, "100 tabs stay within 64 subscribers")
-      t.dispose()
     }
-  }
+  })
 }

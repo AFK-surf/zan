@@ -22,43 +22,45 @@ fn look_faults(t : ui::Tester, tag : String, out : Array[String]) -> Unit {
 }
 
 test "Settings has no contrast faults on any page or update state (Light+Dark), scrolled through" {
-  let faults : Array[String] = []
-  let mut id = 19300
-  for dark in [false, true] {
-    let tone = if dark { "dark" } else { "light" }
-    // General, Shortcuts (from the sidebar), each scrolled to its end too.
-    id += 1
-    let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-    t.draw()
-    store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", "all")))
-    t.run_for(400.0)
-    t.draw()
-    look_faults(t, tone + " General", faults)
-    let _ = t.scroll_all_to_end()
-    t.run_for(400.0)
-    t.draw()
-    look_faults(t, tone + " General scrolled", faults)
-    t.click(view::Role::Button, label="Shortcuts")
-    t.run_for(400.0)
-    t.draw()
-    look_faults(t, tone + " Shortcuts", faults)
-    t.dispose()
-    // About in each update state.
-    for state in ["up-to-date", "checking", "downloading", "ready", "error"] {
+  with_zan_test_globals(fn() {
+    let faults : Array[String] = []
+    let mut id = 19300
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      // General, Shortcuts (from the sidebar), each scrolled to its end too.
       id += 1
-      let sa = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
-      let ta = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sa) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-      ta.draw()
-      sa.apply_snapshot(parse_snapshot_json(look_snapshot(dark, state, "about")))
-      ta.run_for(400.0)
-      ta.draw()
-      look_faults(ta, tone + " About " + state, faults)
-      lg::assert_apple_ui(ta, label="zan-settings-look-about-" + tone + "-" + state)
-      ta.dispose()
+      let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.draw()
+      store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", "all")))
+      t.run_for(400.0)
+      t.draw()
+      look_faults(t, tone + " General", faults)
+      let _ = t.scroll_all_to_end()
+      t.run_for(400.0)
+      t.draw()
+      look_faults(t, tone + " General scrolled", faults)
+      t.click(view::Role::Button, label="Shortcuts")
+      t.run_for(400.0)
+      t.draw()
+      look_faults(t, tone + " Shortcuts", faults)
+      t.dispose()
+      // About in each update state.
+      for state in ["up-to-date", "checking", "downloading", "ready", "error"] {
+        id += 1
+        let sa = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let ta = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sa) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+        ta.draw()
+        sa.apply_snapshot(parse_snapshot_json(look_snapshot(dark, state, "about")))
+        ta.run_for(400.0)
+        ta.draw()
+        look_faults(ta, tone + " About " + state, faults)
+        lg::assert_apple_ui(ta, label="zan-settings-look-about-" + tone + "-" + state)
+        ta.dispose()
+      }
     }
-  }
-  debug_assert(faults.length() == 0, "Settings contrast faults (\{faults.length()}):\n" + faults.join("\n"))
+    debug_assert(faults.length() == 0, "Settings contrast faults (\{faults.length()}):\n" + faults.join("\n"))
+  })
 }
 
 fn look_lum(c : Int64) -> Double {
@@ -76,66 +78,70 @@ fn look_ratio(a : Int64, b : Int64) -> Double {
 }
 
 test "Settings switches: the thumb is told from its track by 3:1 or more, off and on (Light+Dark)" {
-  let mut id = 19400
-  for dark in [false, true] {
-    id += 1
-    let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-    t.draw()
-    store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", "all")))
-    t.run_for(400.0)
-    t.draw()
-    let tone = if dark { "dark" } else { "light" }
-    let card = if dark { lg::surface_dark.card } else { lg::surface_light.card }
-    let mut seen = 0
-    for d in t.drawn() {
-      if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 {
-        // the track as it shows over the card (its ground composited), and the thumb in it
-        let a = (d.ground & 0xFFL).to_double() / 255.0
-        let mix = fn(sh : Int) -> Int64 {
-          let f = ((d.ground >> sh) & 0xFFL).to_double()
-          let g = ((card >> sh) & 0xFFL).to_double()
-          (f * a + g * (1.0 - a)).round().to_int64()
+  with_zan_test_globals(fn() {
+    let mut id = 19400
+    for dark in [false, true] {
+      id += 1
+      let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.draw()
+      store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", "all")))
+      t.run_for(400.0)
+      t.draw()
+      let tone = if dark { "dark" } else { "light" }
+      let card = if dark { lg::surface_dark.card } else { lg::surface_light.card }
+      let mut seen = 0
+      for d in t.drawn() {
+        if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 {
+          // the track as it shows over the card (its ground composited), and the thumb in it
+          let a = (d.ground & 0xFFL).to_double() / 255.0
+          let mix = fn(sh : Int) -> Int64 {
+            let f = ((d.ground >> sh) & 0xFFL).to_double()
+            let g = ((card >> sh) & 0xFFL).to_double()
+            (f * a + g * (1.0 - a)).round().to_int64()
+          }
+          let track = (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | 0xFFL
+          for th in t.drawn() {
+            if th.w == 18.0 && th.h == 18.0 && th.x >= d.x && th.x + th.w <= d.x + d.w && th.y >= d.y && th.y <= d.y + d.h {
+              let (ew, ec) = th.edge
+              let face = look_ratio(th.ground, track)
+              let outline = if ew > 0.0 && (ec & 0xFFL) == 0xFFL { look_ratio(ec, track) } else { 0.0 }
+              let best = if face > outline { face } else { outline }
+              debug_assert(best >= 3.0, "\{tone}: a switch's thumb is told from its track at \{best}:1, under 3:1 (track \{track}, thumb \{th.ground})")
+              seen += 1
+            }
+          }
         }
-        let track = (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | 0xFFL
-        for th in t.drawn() {
-          if th.w == 18.0 && th.h == 18.0 && th.x >= d.x && th.x + th.w <= d.x + d.w && th.y >= d.y && th.y <= d.y + d.h {
-            let (ew, ec) = th.edge
-            let face = look_ratio(th.ground, track)
-            let outline = if ew > 0.0 && (ec & 0xFFL) == 0xFFL { look_ratio(ec, track) } else { 0.0 }
-            let best = if face > outline { face } else { outline }
-            debug_assert(best >= 3.0, "\{tone}: a switch's thumb is told from its track at \{best}:1, under 3:1 (track \{track}, thumb \{th.ground})")
-            seen += 1
+      }
+      debug_assert(seen >= 2, "\{tone}: the switches are measured (on and off), got \{seen}")
+      t.dispose()
+    }
+  })
+}
+
+test "Settings search keeps every word and icon readable: pages with no match, and no results, at 1280 and 360 (Light+Dark)" {
+  with_zan_test_globals(fn() {
+    let faults : Array[String] = []
+    let mut id = 19470
+    for dark in [false, true] {
+      for size in [(1280.0, 900.0), (360.0, 640.0)] {
+        for page in ["all", "about"] {
+          for typed in ["privacy", "qqqq"] {
+            id += 1
+            let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+            let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=size.0, h=size.1, theme=lg::ui_theme)
+            t.draw()
+            store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", page)))
+            t.run_for(400.0)
+            t.act(view::Role::TextField, view::Action::SetText(typed), label="Filter Settings")
+            t.run_for(400.0)
+            t.draw()
+            look_faults(t, "\{if dark { "dark" } else { "light" }} \{size.0} \{page} \"\{typed}\"", faults)
+            t.dispose()
           }
         }
       }
     }
-    debug_assert(seen >= 2, "\{tone}: the switches are measured (on and off), got \{seen}")
-    t.dispose()
-  }
-}
-
-test "Settings search keeps every word and icon readable: pages with no match, and no results, at 1280 and 360 (Light+Dark)" {
-  let faults : Array[String] = []
-  let mut id = 19470
-  for dark in [false, true] {
-    for size in [(1280.0, 900.0), (360.0, 640.0)] {
-      for page in ["all", "about"] {
-        for typed in ["privacy", "qqqq"] {
-          id += 1
-          let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
-          let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=size.0, h=size.1, theme=lg::ui_theme)
-          t.draw()
-          store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", page)))
-          t.run_for(400.0)
-          t.act(view::Role::TextField, view::Action::SetText(typed), label="Filter Settings")
-          t.run_for(400.0)
-          t.draw()
-          look_faults(t, "\{if dark { "dark" } else { "light" }} \{size.0} \{page} \"\{typed}\"", faults)
-          t.dispose()
-        }
-      }
-    }
-  }
-  debug_assert(faults.length() == 0, "Settings search contrast faults (\{faults.length()}):\n" + faults.join("\n"))
+    debug_assert(faults.length() == 0, "Settings search contrast faults (\{faults.length()}):\n" + faults.join("\n"))
+  })
 }

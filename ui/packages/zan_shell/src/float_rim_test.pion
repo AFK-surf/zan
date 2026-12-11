@@ -51,101 +51,107 @@ fn rim_near(a : Double, b : Double) -> Bool {
 }
 
 test "a floating surface just opened casts the shadow its room where it rests asks, the one it casts once laid out again (Settings, Command Bar, Tab Search, address palette; Light+Dark)" {
-  // (Tab Search with words no tab has: its rows' tiles are not what is held here)
-  let scenes : Array[(String, String, String, String, Double, Double)] = [
-    ("Settings 639x800", "settings", "all", "", 639.0, 800.0),
-    ("Settings 360x800", "settings", "all", "", 360.0, 800.0),
-    ("Settings 780x670", "settings", "all", "", 780.0, 670.0),
-    ("Settings 1280x900", "settings", "all", "", 1280.0, 900.0),
-    ("Command Bar 1100x480", "command", "all", "", 1100.0, 480.0),
-    ("Tab Search 1100x480", "command", "tabs", "qqq", 1100.0, 480.0),
-    ("address palette 900x480", "newTab", "all", "", 900.0, 480.0),
-  ]
-  let mut id = 19700
-  for dark in [false, true] {
-    let tone = if dark { "dark" } else { "light" }
-    for scene in scenes {
-      let (name, intent, ov_scope, query, w, h) = scene
-      let what = "\{tone} \{name}"
-      id += 1
-      let (t, _) = rim_open(id, w, h, dark, intent, ov_scope, query=query)
-      let (fresh, asked) = rim_cast(t, w, h, dark, what)
-      debug_assert(rim_near(fresh.4, asked), "\{what}: just opened, sigma \{fresh.4} for the \{asked} its room asks")
-      t.resize(w, h + 1.0)
-      t.resize(w, h)
-      t.run_for(400.0)
-      t.draw()
-      let (laid, _) = rim_cast(t, w, h, dark, what + " laid out again")
-      debug_assert(
-        fresh.0 == laid.0 && fresh.1 == laid.1 && fresh.2 == laid.2 && fresh.3 == laid.3 && fresh.4 == laid.4,
-        "\{what}: laid out again, the shadow it opened with (sigma \{fresh.4}, then \{laid.4})",
-      )
-      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-float-rim-\{tone}-\{intent}-\{ov_scope}-\{w.to_int()}")
-      t.dispose()
+  with_zan_test_globals(fn() {
+    // (Tab Search with words no tab has: its rows' tiles are not what is held here)
+    let scenes : Array[(String, String, String, String, Double, Double)] = [
+      ("Settings 639x800", "settings", "all", "", 639.0, 800.0),
+      ("Settings 360x800", "settings", "all", "", 360.0, 800.0),
+      ("Settings 780x670", "settings", "all", "", 780.0, 670.0),
+      ("Settings 1280x900", "settings", "all", "", 1280.0, 900.0),
+      ("Command Bar 1100x480", "command", "all", "", 1100.0, 480.0),
+      ("Tab Search 1100x480", "command", "tabs", "qqq", 1100.0, 480.0),
+      ("address palette 900x480", "newTab", "all", "", 900.0, 480.0),
+    ]
+    let mut id = 19700
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      for scene in scenes {
+        let (name, intent, ov_scope, query, w, h) = scene
+        let what = "\{tone} \{name}"
+        id += 1
+        let (t, _) = rim_open(id, w, h, dark, intent, ov_scope, query=query)
+        let (fresh, asked) = rim_cast(t, w, h, dark, what)
+        debug_assert(rim_near(fresh.4, asked), "\{what}: just opened, sigma \{fresh.4} for the \{asked} its room asks")
+        t.resize(w, h + 1.0)
+        t.resize(w, h)
+        t.run_for(400.0)
+        t.draw()
+        let (laid, _) = rim_cast(t, w, h, dark, what + " laid out again")
+        debug_assert(
+          fresh.0 == laid.0 && fresh.1 == laid.1 && fresh.2 == laid.2 && fresh.3 == laid.3 && fresh.4 == laid.4,
+          "\{what}: laid out again, the shadow it opened with (sigma \{fresh.4}, then \{laid.4})",
+        )
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-float-rim-\{tone}-\{intent}-\{ov_scope}-\{w.to_int()}")
+        t.dispose()
+      }
     }
-  }
-  // (the room a narrow Settings has under it: 16pt less the 6pt fall)
-  let (t, _) = rim_open(19790, 639.0, 800.0, false, "settings", "all")
-  let (cast, _) = rim_cast(t, 639.0, 800.0, false, "Settings 639x800")
-  debug_assert(rim_near(cast.4, 3.8), "Settings just opened at 639x800pt casts sigma 3.8, got \{cast.4}")
-  t.dispose()
+    // (the room a narrow Settings has under it: 16pt less the 6pt fall)
+    let (t, _) = rim_open(19790, 639.0, 800.0, false, "settings", "all")
+    let (cast, _) = rim_cast(t, 639.0, 800.0, false, "Settings 639x800")
+    debug_assert(rim_near(cast.4, 3.8), "Settings just opened at 639x800pt casts sigma 3.8, got \{cast.4}")
+    t.dispose()
+  })
 }
 
 test "a floating surface its window moves without resizing is cast by the layout that moved it (Settings 780 <-> 800pt)" {
-  let (t, _) = rim_open(19795, 780.0, 670.0, false, "settings", "all")
-  let mut was = rim_cast(t, 780.0, 670.0, false, "780pt").0
-  for w in [800.0, 780.0, 800.0, 780.0] {
-    t.resize(w, 670.0)
-    t.run_for(400.0)
-    t.draw()
-    let (cast, asked) = rim_cast(t, w, 670.0, false, "\{w}pt")
-    debug_assert(cast.2 == was.2 && cast.3 == was.3 && cast.0 != was.0, "\{w}pt: Settings moved, as big as it was")
-    debug_assert(rim_near(cast.4, asked), "\{w}pt: sigma \{cast.4} for the \{asked} its room asks")
-    was = cast
-  }
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let (t, _) = rim_open(19795, 780.0, 670.0, false, "settings", "all")
+    let mut was = rim_cast(t, 780.0, 670.0, false, "780pt").0
+    for w in [800.0, 780.0, 800.0, 780.0] {
+      t.resize(w, 670.0)
+      t.run_for(400.0)
+      t.draw()
+      let (cast, asked) = rim_cast(t, w, 670.0, false, "\{w}pt")
+      debug_assert(cast.2 == was.2 && cast.3 == was.3 && cast.0 != was.0, "\{w}pt: Settings moved, as big as it was")
+      debug_assert(rim_near(cast.4, asked), "\{w}pt: sigma \{cast.4} for the \{asked} its room asks")
+      was = cast
+    }
+    t.dispose()
+  })
 }
 
 test "a palette the sidebar's width moves in the same window is cast by where it stands then, as one opened there (Command Bar, Tab Search; 240 <-> 272pt; Light+Dark)" {
-  let scenes : Array[(String, String, String, String)] = [
-    ("Command Bar", "command", "all", ""),
-    ("Tab Search", "command", "tabs", "qqq"),
-  ]
-  let (w, h) = (960.0, 670.0)
-  let mut id = 19800
-  for dark in [false, true] {
-    let tone = if dark { "dark" } else { "light" }
-    for scene in scenes {
-      let (name, intent, ov_scope, query) = scene
-      let what = "\{tone} \{name}"
-      // (opened where the sidebar is 272pt wide: what one moved there is to cast)
-      id += 1
-      let (there, _) = rim_open(id, w, h, dark, intent, ov_scope, query=query, sidebar=272)
-      let (opened, _) = rim_cast(there, w, h, dark, what + " opened at 272pt")
-      there.dispose()
-      id += 1
-      let (t, store) = rim_open(id, w, h, dark, intent, ov_scope, query=query)
-      let mut was = rim_cast(t, w, h, dark, what + " at 240pt").0
-      for sidebar in [272, 240, 272] {
-        store.apply_snapshot(parse_snapshot_json(rim_snapshot(dark, intent, ov_scope, query, sidebar=sidebar)))
-        t.run_for(450.0)
-        t.draw()
-        let at = "\{what} moved to \{sidebar}pt"
-        let (cast, asked) = rim_cast(t, w, h, dark, at)
-        debug_assert(cast.2 == was.2 && cast.3 == was.3 && cast.0 != was.0, "\{at}: moved, as big as it was (x \{was.0} -> \{cast.0})")
-        debug_assert(rim_near(cast.4, asked), "\{at}: sigma \{cast.4} for the \{asked} its room asks")
-        if sidebar == 272 {
-          debug_assert(
-            cast.0 == opened.0 && cast.1 == opened.1 && cast.2 == opened.2 && cast.3 == opened.3 && cast.4 == opened.4,
-            "\{at}: the shadow of one opened there (sigma \{cast.4}, opened \{opened.4})",
-          )
+  with_zan_test_globals(fn() {
+    let scenes : Array[(String, String, String, String)] = [
+      ("Command Bar", "command", "all", ""),
+      ("Tab Search", "command", "tabs", "qqq"),
+    ]
+    let (w, h) = (960.0, 670.0)
+    let mut id = 19800
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      for scene in scenes {
+        let (name, intent, ov_scope, query) = scene
+        let what = "\{tone} \{name}"
+        // (opened where the sidebar is 272pt wide: what one moved there is to cast)
+        id += 1
+        let (there, _) = rim_open(id, w, h, dark, intent, ov_scope, query=query, sidebar=272)
+        let (opened, _) = rim_cast(there, w, h, dark, what + " opened at 272pt")
+        there.dispose()
+        id += 1
+        let (t, store) = rim_open(id, w, h, dark, intent, ov_scope, query=query)
+        let mut was = rim_cast(t, w, h, dark, what + " at 240pt").0
+        for sidebar in [272, 240, 272] {
+          store.apply_snapshot(parse_snapshot_json(rim_snapshot(dark, intent, ov_scope, query, sidebar=sidebar)))
+          t.run_for(450.0)
+          t.draw()
+          let at = "\{what} moved to \{sidebar}pt"
+          let (cast, asked) = rim_cast(t, w, h, dark, at)
+          debug_assert(cast.2 == was.2 && cast.3 == was.3 && cast.0 != was.0, "\{at}: moved, as big as it was (x \{was.0} -> \{cast.0})")
+          debug_assert(rim_near(cast.4, asked), "\{at}: sigma \{cast.4} for the \{asked} its room asks")
+          if sidebar == 272 {
+            debug_assert(
+              cast.0 == opened.0 && cast.1 == opened.1 && cast.2 == opened.2 && cast.3 == opened.3 && cast.4 == opened.4,
+              "\{at}: the shadow of one opened there (sigma \{cast.4}, opened \{opened.4})",
+            )
+          }
+          t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-float-rim-moved-\{tone}-\{intent}-\{ov_scope}-\{sidebar}")
+          was = cast
         }
-        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-float-rim-moved-\{tone}-\{intent}-\{ov_scope}-\{sidebar}")
-        was = cast
+        t.dispose()
       }
-      t.dispose()
     }
-  }
+  })
 }
 
 /// A store whose host answers a close as the browser does: the next snapshot has the overlay shut.
@@ -172,54 +178,56 @@ fn rim_top(t : ui::Tester) -> Double {
 }
 
 test "a floating surface's shadow is cut by no edge of its window in any frame of its way in or out, at 60 and 120Hz (Settings 639x350, palettes 960x480; Light+Dark)" {
-  let scenes : Array[(String, String, String, String, Double, Double)] = [
-    ("Settings 639x350", "settings", "all", "", 639.0, 350.0),
-    ("Command Bar 960x480", "command", "all", "", 960.0, 480.0),
-    ("Tab Search 960x480", "command", "tabs", "qqq", 960.0, 480.0),
-    ("address palette 960x480", "navigate", "all", "", 960.0, 480.0),
-    ("new tab palette 960x480", "newTab", "all", "", 960.0, 480.0),
-  ]
-  let mut id = 19900
-  for dark in [false, true] {
-    let tone = if dark { "dark" } else { "light" }
-    for scene in scenes {
-      let (name, intent, ov_scope, query, w, h) = scene
-      for hz in [60.0, 120.0] {
-        let what = "\{tone} \{name} at \{hz.to_int()}Hz"
-        id += 1
-        let store = rim_closing_store(id, dark, intent, ov_scope, query)
-        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
-        t.set_frame_period(1000.0 / hz)
-        t.draw()
-        store.apply_snapshot(parse_snapshot_json(rim_snapshot(dark, intent, ov_scope, query)))
-        let frames = (0.4 * hz).to_int()
-        let tops : Array[Double] = []
-        for k in 0..<frames {
-          t.frame()
-          let faults = t.shadow_clip_faults(sigma=2.5, include_viewport=true)
-          debug_assert(faults.length() == 0, "\{what}: frame \{k} of its way in: " + faults.join(" | "))
-          let top = rim_top(t)
-          if top >= 0.0 {
-            tops.push(top)
+  with_zan_test_globals(fn() {
+    let scenes : Array[(String, String, String, String, Double, Double)] = [
+      ("Settings 639x350", "settings", "all", "", 639.0, 350.0),
+      ("Command Bar 960x480", "command", "all", "", 960.0, 480.0),
+      ("Tab Search 960x480", "command", "tabs", "qqq", 960.0, 480.0),
+      ("address palette 960x480", "navigate", "all", "", 960.0, 480.0),
+      ("new tab palette 960x480", "newTab", "all", "", 960.0, 480.0),
+    ]
+    let mut id = 19900
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      for scene in scenes {
+        let (name, intent, ov_scope, query, w, h) = scene
+        for hz in [60.0, 120.0] {
+          let what = "\{tone} \{name} at \{hz.to_int()}Hz"
+          id += 1
+          let store = rim_closing_store(id, dark, intent, ov_scope, query)
+          let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
+          t.set_frame_period(1000.0 / hz)
+          t.draw()
+          store.apply_snapshot(parse_snapshot_json(rim_snapshot(dark, intent, ov_scope, query)))
+          let frames = (0.4 * hz).to_int()
+          let tops : Array[Double] = []
+          for k in 0..<frames {
+            t.frame()
+            let faults = t.shadow_clip_faults(sigma=2.5, include_viewport=true)
+            debug_assert(faults.length() == 0, "\{what}: frame \{k} of its way in: " + faults.join(" | "))
+            let top = rim_top(t)
+            if top >= 0.0 {
+              tops.push(top)
+            }
           }
-        }
-        // (its way in is as it was: it still comes from off where it rests)
-        debug_assert(tops.length() > 2 && tops[0] != tops[tops.length() - 1], "\{what}: it comes in from off where it rests (first \{tops[0]}, at rest \{tops[tops.length() - 1]})")
-        let (cast, asked) = rim_cast(t, w, h, dark, what + " at rest")
-        debug_assert(rim_near(cast.4, asked), "\{what}: at rest, sigma \{cast.4} for the \{asked} its room asks")
-        t.key(ui::key_escape)
-        let mut going = 0
-        for k in 0..<frames {
-          t.frame()
-          let faults = t.shadow_clip_faults(sigma=2.5, include_viewport=true)
-          debug_assert(faults.length() == 0, "\{what}: frame \{k} of its way out: " + faults.join(" | "))
-          if rim_top(t) >= 0.0 {
-            going += 1
+          // (its way in is as it was: it still comes from off where it rests)
+          debug_assert(tops.length() > 2 && tops[0] != tops[tops.length() - 1], "\{what}: it comes in from off where it rests (first \{tops[0]}, at rest \{tops[tops.length() - 1]})")
+          let (cast, asked) = rim_cast(t, w, h, dark, what + " at rest")
+          debug_assert(rim_near(cast.4, asked), "\{what}: at rest, sigma \{cast.4} for the \{asked} its room asks")
+          t.key(ui::key_escape)
+          let mut going = 0
+          for k in 0..<frames {
+            t.frame()
+            let faults = t.shadow_clip_faults(sigma=2.5, include_viewport=true)
+            debug_assert(faults.length() == 0, "\{what}: frame \{k} of its way out: " + faults.join(" | "))
+            if rim_top(t) >= 0.0 {
+              going += 1
+            }
           }
+          debug_assert(going < frames, "\{what}: Escape closed it (its shadow drawn in \{going} of \{frames} frames after)")
+          t.dispose()
         }
-        debug_assert(going < frames, "\{what}: Escape closed it (its shadow drawn in \{going} of \{frames} frames after)")
-        t.dispose()
       }
     }
-  }
+  })
 }

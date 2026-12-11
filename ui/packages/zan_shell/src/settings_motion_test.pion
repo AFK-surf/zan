@@ -63,95 +63,101 @@ fn mo_open(id : Int) -> (ui::Tester, SidebarStore) {
 }
 
 test "Settings opens rising and fading in, frame by frame, with no jump, and rests without drifting" {
-  let (t, store) = mo_open(19501)
-  store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
-  let ys : Array[Double] = []
-  let alphas : Array[Double] = []
-  let mids : Array[Double] = []
-  for _ in 0..<24 {
-    t.frame(ms=16.0)
-    mids.push(mo_shell_mid(t))
-    let (y, a) = mo_words(t, "Zan Browser")
-    if y >= 0.0 {
-      ys.push(y)
-      alphas.push(a)
+  with_zan_test_globals(fn() {
+    let (t, store) = mo_open(19501)
+    store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
+    let ys : Array[Double] = []
+    let alphas : Array[Double] = []
+    let mids : Array[Double] = []
+    for _ in 0..<24 {
+      t.frame(ms=16.0)
+      mids.push(mo_shell_mid(t))
+      let (y, a) = mo_words(t, "Zan Browser")
+      if y >= 0.0 {
+        ys.push(y)
+        alphas.push(a)
+      }
     }
-  }
-  debug_assert(ys.length() >= 20, "the title is drawn from the first frames on (\{ys.length()} of 24)")
-  let rest = ys[ys.length() - 1]
-  debug_assert(ys[0] > rest + 2.0, "it rises into place: first \{ys[0]}, at rest \{rest}")
-  debug_assert(mids[0] > mids[mids.length() - 1] + 4.0, "the shell itself rises (not only its scale): its middle first \{mids[0]}, at rest \{mids[mids.length() - 1]}")
-  let mut i = 1
-  while i < ys.length() {
-    let dy = ys[i - 1] - ys[i]
-    debug_assert(dy >= -0.01, "it never goes back down: frame \{i} \{ys[i - 1]} -> \{ys[i]}")
-    debug_assert(dy <= 4.0, "no jump between frames (the whole rise is 8pt): frame \{i} moved \{dy}")
-    debug_assert(alphas[i] >= alphas[i - 1] - 0.001, "it only fades in: frame \{i} \{alphas[i - 1]} -> \{alphas[i]}")
-    i += 1
-  }
-  for k in (ys.length() - 8)..<ys.length() {
-    debug_assert(ys[k] == rest, "at rest it does not drift: frame \{k} at \{ys[k]}, rest \{rest}")
-  }
-  t.dispose()
+    debug_assert(ys.length() >= 20, "the title is drawn from the first frames on (\{ys.length()} of 24)")
+    let rest = ys[ys.length() - 1]
+    debug_assert(ys[0] > rest + 2.0, "it rises into place: first \{ys[0]}, at rest \{rest}")
+    debug_assert(mids[0] > mids[mids.length() - 1] + 4.0, "the shell itself rises (not only its scale): its middle first \{mids[0]}, at rest \{mids[mids.length() - 1]}")
+    let mut i = 1
+    while i < ys.length() {
+      let dy = ys[i - 1] - ys[i]
+      debug_assert(dy >= -0.01, "it never goes back down: frame \{i} \{ys[i - 1]} -> \{ys[i]}")
+      debug_assert(dy <= 4.0, "no jump between frames (the whole rise is 8pt): frame \{i} moved \{dy}")
+      debug_assert(alphas[i] >= alphas[i - 1] - 0.001, "it only fades in: frame \{i} \{alphas[i - 1]} -> \{alphas[i]}")
+      i += 1
+    }
+    for k in (ys.length() - 8)..<ys.length() {
+      debug_assert(ys[k] == rest, "at rest it does not drift: frame \{k} at \{ys[k]}, rest \{rest}")
+    }
+    t.dispose()
+  })
 }
 
 test "Settings closing lets go of presses on its first frame" {
-  let (t, store) = mo_open(19502)
-  store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
-  t.run_for(400.0)
-  t.draw()
-  let (gx, gy, gw, gh) = t.get(view::Role::Button, label="General").rect
-  let (cx, cy) = (gx + gw / 2.0, gy + gh / 2.0)
-  debug_assert(t.press_lands_at(cx, cy) == "pressed", "open: a press on General is the button's")
-  // (Escape: a person's close, played out)
-  t.key(ui::key_escape)
-  t.frame(ms=16.0)
-  let (_, a) = mo_words(t, "Zan Browser")
-  debug_assert(a > 0.0, "the first frame of closing still draws Settings going (alpha \{a})")
-  debug_assert(t.press_lands_at(cx, cy) != "pressed", "the first frame of closing: a press there no longer lands on Settings")
-  t.run_for(300.0)
-  t.draw()
-  let (gone, _) = mo_words(t, "Zan Browser")
-  debug_assert(gone < 0.0, "closed and gone after its 120ms")
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let (t, store) = mo_open(19502)
+    store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
+    t.run_for(400.0)
+    t.draw()
+    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="General").rect
+    let (cx, cy) = (gx + gw / 2.0, gy + gh / 2.0)
+    debug_assert(t.press_lands_at(cx, cy) == "pressed", "open: a press on General is the button's")
+    // (Escape: a person's close, played out)
+    t.key(ui::key_escape)
+    t.frame(ms=16.0)
+    let (_, a) = mo_words(t, "Zan Browser")
+    debug_assert(a > 0.0, "the first frame of closing still draws Settings going (alpha \{a})")
+    debug_assert(t.press_lands_at(cx, cy) != "pressed", "the first frame of closing: a press there no longer lands on Settings")
+    t.run_for(300.0)
+    t.draw()
+    let (gone, _) = mo_words(t, "Zan Browser")
+    debug_assert(gone < 0.0, "closed and gone after its 120ms")
+    t.dispose()
+  })
 }
 
 test "Settings: the selected face slides between pages with no jump, and turned back half-way goes back from where it is" {
-  let (t, store) = mo_open(19503)
-  store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "all", 2)))
-  t.run_for(400.0)
-  t.draw()
-  let start = mo_face_y(t)
-  debug_assert(start >= 0.0, "the selected face is drawn on General")
-  let ys : Array[Double] = [start]
-  t.click(view::Role::Button, label="About")
-  for _ in 0..<2 {
-    t.frame(ms=16.0)
-    ys.push(mo_face_y(t))
-  }
-  let turned_at = ys[ys.length() - 1]
-  debug_assert(turned_at > start + 8.0 && turned_at < start + 72.0 - 4.0, "after 2 frames it is on its way to About: \{start} -> \{turned_at}")
-  t.click(view::Role::Button, label="General")
-  for _ in 0..<20 {
-    t.frame(ms=16.0)
-    ys.push(mo_face_y(t))
-  }
-  let mut i = 1
-  while i < ys.length() {
-    let dy = (ys[i] - ys[i - 1]).abs()
-    // (two rows, 72pt, on the strong ease-out over 120ms: its first 16ms frame covers under half, 36pt; a jump is a
-    // frame covering most of it)
-    debug_assert(dy <= 36.0, "no jump between frames (About is 72pt from General): frame \{i} \{ys[i - 1]} -> \{ys[i]}")
-    i += 1
-  }
-  debug_assert((ys[3] - turned_at).abs() <= 36.0, "turned back, it goes from where it was: \{turned_at} -> \{ys[3]}")
-  debug_assert(ys[ys.length() - 1] == start, "it comes back to rest on General: \{ys[ys.length() - 1]} vs \{start}")
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let (t, store) = mo_open(19503)
+    store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "all", 2)))
+    t.run_for(400.0)
+    t.draw()
+    let start = mo_face_y(t)
+    debug_assert(start >= 0.0, "the selected face is drawn on General")
+    let ys : Array[Double] = [start]
+    t.click(view::Role::Button, label="About")
+    for _ in 0..<2 {
+      t.frame(ms=16.0)
+      ys.push(mo_face_y(t))
+    }
+    let turned_at = ys[ys.length() - 1]
+    debug_assert(turned_at > start + 8.0 && turned_at < start + 72.0 - 4.0, "after 2 frames it is on its way to About: \{start} -> \{turned_at}")
+    t.click(view::Role::Button, label="General")
+    for _ in 0..<20 {
+      t.frame(ms=16.0)
+      ys.push(mo_face_y(t))
+    }
+    let mut i = 1
+    while i < ys.length() {
+      let dy = (ys[i] - ys[i - 1]).abs()
+      // (two rows, 72pt, on the strong ease-out over 120ms: its first 16ms frame covers under half, 36pt; a jump is a
+      // frame covering most of it)
+      debug_assert(dy <= 36.0, "no jump between frames (About is 72pt from General): frame \{i} \{ys[i - 1]} -> \{ys[i]}")
+      i += 1
+    }
+    debug_assert((ys[3] - turned_at).abs() <= 36.0, "turned back, it goes from where it was: \{turned_at} -> \{ys[3]}")
+    debug_assert(ys[ys.length() - 1] == start, "it comes back to rest on General: \{ys[ys.length() - 1]} vs \{start}")
+    t.dispose()
+  })
 }
 
-test "Settings under reduced motion: nothing rises or slides, it only fades" {
-  ui::set_reduced_motion(Some(true))
-  let (t, store) = mo_open(19504)
+fn mo_check_reduced_motion(id : Int) -> Unit {
+  let (t, store) = mo_open(id)
+  t.set_reduce_motion(true)
   store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
   let ys : Array[Double] = []
   for _ in 0..<16 {
@@ -172,6 +178,20 @@ test "Settings under reduced motion: nothing rises or slides, it only fades" {
   t.frame(ms=16.0)
   let next = mo_face_y(t)
   debug_assert((next - start).abs() == 36.0, "reduced motion: the selected face is on Shortcuts in the first frame (\{start} -> \{next})")
-  ui::set_reduced_motion(None)
   t.dispose()
+}
+
+test "Settings under reduced motion: nothing rises or slides, it only fades" {
+  with_zan_test_globals(fn() {
+    let saved = ui::reduced_motion_override()
+    ui::set_reduced_motion(None)
+    mo_check_reduced_motion(19504)
+    let host_only = ui::reduced_motion_override()
+    ui::set_reduced_motion(Some(true))
+    mo_check_reduced_motion(19505)
+    let explicit = ui::reduced_motion_override()
+    ui::set_reduced_motion(saved)
+    debug_assert(host_only == None, "host reduced motion must leave the app override unset")
+    debug_assert(explicit == Some(true), "host reduced motion must preserve an explicit app override")
+  })
 }

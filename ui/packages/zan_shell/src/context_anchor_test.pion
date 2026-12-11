@@ -4,131 +4,137 @@ import "ui"
 import "view"
 
 test "Folder and tab menus follow the target and restore focus on Escape" {
-  let calls : Array[String] = []
-  let st = SidebarStore::new(507, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
-  let saved = "{\"id\":\"saved\",\"title\":\"Saved article\",\"url\":\"https://reading.example/\"}"
-  let snapshot = fn(url : String, items : String) { parse_snapshot_json("{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\",\"items\":[\{items}]}],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"\{url}\",\"spaceId\":\"w\"},{\"id\":2,\"title\":\"Open article\",\"folderId\":\"f\",\"spaceId\":\"w\",\"url\":\"https://open.example/\"}]}") }
-  st.apply_snapshot(snapshot("https://example.org", saved))
-  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
-  t.run_for(200.0)
-  for target in ["Notes", "Reading"] {
-    let (x,y,_,h) = t.get(view::Role::Button, label=target).rect
-    t.right_click(x + 42.0,y + h/2.0)
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = SidebarStore::new(507, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    let saved = "{\"id\":\"saved\",\"title\":\"Saved article\",\"url\":\"https://reading.example/\"}"
+    let snapshot = fn(url : String, items : String) { parse_snapshot_json("{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\",\"items\":[\{items}]}],\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"\{url}\",\"spaceId\":\"w\"},{\"id\":2,\"title\":\"Open article\",\"folderId\":\"f\",\"spaceId\":\"w\",\"url\":\"https://open.example/\"}]}") }
+    st.apply_snapshot(snapshot("https://example.org", saved))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
     t.run_for(200.0)
-    let (px,py,pw,_) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
-    debug_assert(px == x + 42.0 && py == y + h/2.0 && pw == 196.0, target + " at pointer: x=\{px} y=\{py} w=\{pw}")
-    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=target)
-    debug_assert(t.contrast_faults().length() == 0, "context menu text contrast")
-    t.key(ui::key_escape)
-    t.run_for(200.0)
-    debug_assert(t.get(view::Role::Button, label=target).focused, "Escape returns focus to " + target)
-    guard ui::view_tree() is Some(tree) else { panic("missing menu tree") }
-    debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
-    t.key(ui::key_code_f10, mods=ui::mod_shift_key)
-    t.run_for(200.0)
-    let _ = t.get(view::Role::Region, label="Sidebar Context Menu")
-    t.key(ui::key_escape)
-    t.run_for(200.0)
-    debug_assert(t.get(view::Role::Button, label=target).focused && tree.focused_now().1, "keyboard Escape restores visible focus to " + target)
+    for target in ["Notes", "Reading"] {
+      let (x,y,_,h) = t.get(view::Role::Button, label=target).rect
+      t.right_click(x + 42.0,y + h/2.0)
+      t.run_for(200.0)
+      let (px,py,pw,_) = t.get(view::Role::Region, label="Sidebar Context Menu").rect
+      debug_assert(px == x + 42.0 && py == y + h/2.0 && pw == 196.0, target + " at pointer: x=\{px} y=\{py} w=\{pw}")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=target)
+      debug_assert(t.contrast_faults().length() == 0, "context menu text contrast")
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert(t.get(view::Role::Button, label=target).focused, "Escape returns focus to " + target)
+      guard ui::view_tree() is Some(tree) else { panic("missing menu tree") }
+      debug_assert(!tree.focused_now().1, "pointer Escape returns without a ring")
+      t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+      t.run_for(200.0)
+      let _ = t.get(view::Role::Region, label="Sidebar Context Menu")
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      debug_assert(t.get(view::Role::Button, label=target).focused && tree.focused_now().1, "keyboard Escape restores visible focus to " + target)
 
-  }
-  for action in ["Cancel", "Escape", "Delete Folder"] {
-    let (x,y,_,h) = t.get(view::Role::Button, label="Reading").rect
-    t.right_click(x + 42.0, y + h / 2.0)
+    }
+    for action in ["Cancel", "Escape", "Delete Folder"] {
+      let (x,y,_,h) = t.get(view::Role::Button, label="Reading").rect
+      t.right_click(x + 42.0, y + h / 2.0)
+      t.run_for(200.0)
+      calls.clear()
+      t.click(view::Role::Button, label="Remove Reading")
+      t.run_for(200.0)
+      debug_assert(calls.length() == 0, "opening removal confirmation keeps the saved links")
+      let _ = t.get(view::Role::Button, label="Cancel")
+      let _ = t.get(view::Role::Button, label="Delete Folder")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="folder removal")
+      debug_assert(t.contrast_faults().length() == 0, "folder removal text contrast")
+      if action == "Escape" { t.key(ui::key_escape) } else { t.click(view::Role::Button, label=action) }
+      t.run_for(200.0)
+      let expected = if action == "Delete Folder" { "deleteFolder:{\"id\":\"f\"}" } else { "" }
+      debug_assert(calls.join(",") == expected, action + " dispatches only the confirmed deletion: " + calls.join(","))
+      debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None, "removal menu closed")
+    }
+    let (fx,fy,_,fh) = t.get(view::Role::Button, label="Reading").rect
+    t.right_click(fx + 42.0, fy + fh / 2.0)
+    for url in ["about:blank", "chrome://newtab/", "chrome://newtab", "", "https://example.org"] {
+      st.apply_snapshot(snapshot(url, saved))
+      t.run_for(200.0)
+      let available = t.query(view::Role::Button, label="Add Tab to Reading") is Some(_)
+      debug_assert(available == (url == "https://example.org"), "Add Active Tab tracks the active URL: " + url)
+    }
+    st.apply_snapshot(snapshot("https://example.org", ""))
     t.run_for(200.0)
     calls.clear()
-    t.click(view::Role::Button, label="Remove Reading")
+    t.click(view::Role::Button, label="Unpack Reading")
     t.run_for(200.0)
-    debug_assert(calls.length() == 0, "opening removal confirmation keeps the saved links")
-    let _ = t.get(view::Role::Button, label="Cancel")
-    let _ = t.get(view::Role::Button, label="Delete Folder")
-    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="folder removal")
-    debug_assert(t.contrast_faults().length() == 0, "folder removal text contrast")
-    if action == "Escape" { t.key(ui::key_escape) } else { t.click(view::Role::Button, label=action) }
-    t.run_for(200.0)
-    let expected = if action == "Delete Folder" { "deleteFolder:{\"id\":\"f\"}" } else { "" }
-    debug_assert(calls.join(",") == expected, action + " dispatches only the confirmed deletion: " + calls.join(","))
-    debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is None, "removal menu closed")
-  }
-  let (fx,fy,_,fh) = t.get(view::Role::Button, label="Reading").rect
-  t.right_click(fx + 42.0, fy + fh / 2.0)
-  for url in ["about:blank", "chrome://newtab/", "chrome://newtab", "", "https://example.org"] {
-    st.apply_snapshot(snapshot(url, saved))
-    t.run_for(200.0)
-    let available = t.query(view::Role::Button, label="Add Tab to Reading") is Some(_)
-    debug_assert(available == (url == "https://example.org"), "Add Active Tab tracks the active URL: " + url)
-  }
-  st.apply_snapshot(snapshot("https://example.org", ""))
-  t.run_for(200.0)
-  calls.clear()
-  t.click(view::Role::Button, label="Unpack Reading")
-  t.run_for(200.0)
-  debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"}", "unpacking live tabs removes the folder without closing its members")
-  t.dispose()
+    debug_assert(calls.join(",") == "deleteFolder:{\"id\":\"f\"}", "unpacking live tabs removes the folder without closing its members")
+    t.dispose()
+  })
 }
 
 test "A caller mounts the tab menu at its own anchor and supplies the close destination" {
-  let calls : Array[String] = []
-  let closes : Array[Bool] = []
-  let st = SidebarStore::new(512, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
-  st.apply_snapshot(parse_snapshot_json("{\"activeTabId\":2,\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\"},{\"id\":2,\"title\":\"Active\",\"url\":\"https://active.example\"}]}"))
-  let kind = signals::signal("tab")
-  let anchor_x = signals::signal(430.0)
-  let t = ui::Tester::tree(fn(root) {
-    build_context_menu_surface(root, st, fn() { kind.get() }, fn() { "1" },
-      fn() { (anchor_x.get(), 76.0) }, fn() { (840.0, 650.0) },
-      fn(restore) { closes.push(restore); kind.set("") })
-  }, w=1000.0, h=760.0, theme=lg::ui_theme)
-  t.run_for(200.0)
-  let role = view::Role::Region
-  let label = "Sidebar Context Menu"
-  let (x,y,w,_) = t.get(role, label=label).rect
-  debug_assert(x == 430.0 && y == 76.0 && w == 196.0, "caller-provided window anchor")
-  anchor_x.set(830.0)
-  t.run_for(200.0)
-  debug_assert(t.get(role, label=label).rect.0 == 636.0, "clamp to the supplied 840 DIP area")
-  t.key(ui::key_escape)
-  t.run_for(200.0)
-  debug_assert(closes.length() == 1 && closes[0], "Escape requests focus restoration from the caller")
-  kind.set("tab")
-  t.run_for(200.0)
-  calls.clear()
-  t.click(view::Role::Button, label="Mute Tab")
-  debug_assert(calls.join(",") == "setTabMuted:{\"id\":1,\"muted\":true}", "action uses caller target")
-  debug_assert(closes.length() == 2 && !closes[1], "running a command closes without requesting focus")
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let closes : Array[Bool] = []
+    let st = SidebarStore::new(512, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    st.apply_snapshot(parse_snapshot_json("{\"activeTabId\":2,\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://example.org\"},{\"id\":2,\"title\":\"Active\",\"url\":\"https://active.example\"}]}"))
+    let kind = signals::signal("tab")
+    let anchor_x = signals::signal(430.0)
+    let t = ui::Tester::tree(fn(root) {
+      build_context_menu_surface(root, st, fn() { kind.get() }, fn() { "1" },
+        fn() { (anchor_x.get(), 76.0) }, fn() { (840.0, 650.0) },
+        fn(restore) { closes.push(restore); kind.set("") })
+    }, w=1000.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(200.0)
+    let role = view::Role::Region
+    let label = "Sidebar Context Menu"
+    let (x,y,w,_) = t.get(role, label=label).rect
+    debug_assert(x == 430.0 && y == 76.0 && w == 196.0, "caller-provided window anchor")
+    anchor_x.set(830.0)
+    t.run_for(200.0)
+    debug_assert(t.get(role, label=label).rect.0 == 636.0, "clamp to the supplied 840 DIP area")
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(closes.length() == 1 && closes[0], "Escape requests focus restoration from the caller")
+    kind.set("tab")
+    t.run_for(200.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Mute Tab")
+    debug_assert(calls.join(",") == "setTabMuted:{\"id\":1,\"muted\":true}", "action uses caller target")
+    debug_assert(closes.length() == 2 && !closes[1], "running a command closes without requesting focus")
+    t.dispose()
+  })
 }
 
 test "Nested tab buttons regain visible keyboard focus after Escape" {
-  let st = SidebarStore::new(518, fn(_,_) { () }, fn(_,_,_,_) { () })
-  st.apply_snapshot(parse_snapshot_json("{\"activeTabId\":2,\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":1,\"title\":\"Music\",\"url\":\"https://music.example/\",\"audible\":true},{\"id\":2,\"title\":\"Active\",\"url\":\"https://active.example/\"}]}"))
-  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
-  t.run_for(200.0)
-  let (x,y,w,h) = t.get(view::Role::Button, label="Music").rect
-  t.move_to(x + w/2.0, y + h/2.0)
-  t.run_for(200.0)
-  guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
-  for label in ["Mute Music", "Close Music"] {
-    for _ in 0..<50 {
-      if t.get(view::Role::Button, label=label).focused { break }
-      t.key(ui::key_tab)
-      t.draw()
-    }
-    debug_assert(t.get(view::Role::Button, label=label).focused, "Tab reaches " + label)
-    let opener = tree.focused_now().0
-    t.key(ui::key_code_f10, mods=ui::mod_shift_key)
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(518, fn(_,_) { () }, fn(_,_,_,_) { () })
+    st.apply_snapshot(parse_snapshot_json("{\"activeTabId\":2,\"activeProfileId\":\"Default\",\"tabs\":[{\"id\":1,\"title\":\"Music\",\"url\":\"https://music.example/\",\"audible\":true},{\"id\":2,\"title\":\"Active\",\"url\":\"https://active.example/\"}]}"))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=360.0, h=840.0, theme=lg::ui_theme)
     t.run_for(200.0)
-    debug_assert(st.context_menu_kind.untracked() == "tab" && st.context_menu_target_id.untracked() == "1", "opens the Music tab menu from " + label)
-    if label == "Close Music" { t.move_to(0.0, 0.0); t.run_for(200.0) }
-    t.key(ui::key_escape)
+    let (x,y,w,h) = t.get(view::Role::Button, label="Music").rect
+    t.move_to(x + w/2.0, y + h/2.0)
     t.run_for(200.0)
-    let (focus, ring) = tree.focused_now()
-    debug_assert(focus == opener && ring, "Escape returns visible focus to " + label + ", ring=\{ring}")
-    if label == "Close Music" {
-      t.key(ui::key_tab)
+    guard ui::view_tree() is Some(tree) else { panic("missing sidebar tree") }
+    for label in ["Mute Music", "Close Music"] {
+      for _ in 0..<50 {
+        if t.get(view::Role::Button, label=label).focused { break }
+        t.key(ui::key_tab)
+        t.draw()
+      }
+      debug_assert(t.get(view::Role::Button, label=label).focused, "Tab reaches " + label)
+      let opener = tree.focused_now().0
+      t.key(ui::key_code_f10, mods=ui::mod_shift_key)
       t.run_for(200.0)
-      debug_assert(t.query(view::Role::Button, label=label) is None, "Close hides after focus leaves the unhovered row")
+      debug_assert(st.context_menu_kind.untracked() == "tab" && st.context_menu_target_id.untracked() == "1", "opens the Music tab menu from " + label)
+      if label == "Close Music" { t.move_to(0.0, 0.0); t.run_for(200.0) }
+      t.key(ui::key_escape)
+      t.run_for(200.0)
+      let (focus, ring) = tree.focused_now()
+      debug_assert(focus == opener && ring, "Escape returns visible focus to " + label + ", ring=\{ring}")
+      if label == "Close Music" {
+        t.key(ui::key_tab)
+        t.run_for(200.0)
+        debug_assert(t.query(view::Role::Button, label=label) is None, "Close hides after focus leaves the unhovered row")
+      }
     }
-  }
-  t.dispose()
+    t.dispose()
+  })
 }

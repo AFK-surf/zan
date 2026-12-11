@@ -16,113 +16,115 @@ fn folder_drawn_dots(t : ui::Tester) -> Array[(Double, Double, Double)] {
 }
 
 test "Folder hierarchy: the active child and three dots survive collapse with the Zen indent" {
-  for dark in [false, true] {
-    let store = SidebarStore::new(1831, fn(_,_) { () }, fn(_,_,_,_) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=230.0, h=560.0, theme=lg::ui_theme, scale=4.0)
-    let snapshot = fn(active : Int, closed : Bool) {
-      let json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":" + active.to_string() +
-        ",\"darkMode\":" + dark.to_string() + ",\"spaces\":[{\"id\":\"work\",\"profileId\":\"Default\"}]," +
-        "\"folders\":[{\"id\":\"design\",\"name\":\"Design System\",\"spaceId\":\"work\",\"collapsed\":" + closed.to_string() + "}]," +
-        "\"tabs\":[{\"id\":1,\"title\":\"Peer tab\",\"pinned\":true,\"spaceId\":\"work\"},{\"id\":2,\"title\":\"Child tab\",\"folderId\":\"design\",\"spaceId\":\"work\"},{\"id\":3,\"title\":\"Sibling tab\",\"folderId\":\"design\",\"spaceId\":\"work\"}]}"
-      store.apply_snapshot(parse_snapshot_json(json))
-    }
-    for closed in [false,true] {
-      for active in [1,2,3,1] {
-        snapshot(active,closed)
-        t.run_for(400.0)
-        let marked = closed && active != 1
-        debug_assert(folder_drawn_dots(t).length() == (if marked { 3 } else { 0 }), "folded folder marks its active child with three dots")
-        for child in [2,3] {
-          let name = if child == 2 { "Child tab" } else { "Sibling tab" }
-          let visible = !closed || active == child
-          debug_assert((t.query(.Button,label=name) is Some(_)) == visible, "only the selected child remains in a closed folder")
-          if visible {
-            guard t.find(name) is Some((_, row_y)) else { panic("visible child has no title") }
-            debug_assert((zen_tile_x(t,row_y)-31.3333).abs()<0.1, "child icon starts at Zen's 31.33 DIP")
-            for bounds in t.words() {
-              let (word,x,_,_,_,_) = bounds
-              if word == name { debug_assert((x-57.3333).abs()<0.1, "child title starts at Zen's 57.33 DIP") }
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(1831, fn(_,_) { () }, fn(_,_,_,_) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=230.0, h=560.0, theme=lg::ui_theme, scale=4.0)
+      let snapshot = fn(active : Int, closed : Bool) {
+        let json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":" + active.to_string() +
+          ",\"darkMode\":" + dark.to_string() + ",\"spaces\":[{\"id\":\"work\",\"profileId\":\"Default\"}]," +
+          "\"folders\":[{\"id\":\"design\",\"name\":\"Design System\",\"spaceId\":\"work\",\"collapsed\":" + closed.to_string() + "}]," +
+          "\"tabs\":[{\"id\":1,\"title\":\"Peer tab\",\"pinned\":true,\"spaceId\":\"work\"},{\"id\":2,\"title\":\"Child tab\",\"folderId\":\"design\",\"spaceId\":\"work\"},{\"id\":3,\"title\":\"Sibling tab\",\"folderId\":\"design\",\"spaceId\":\"work\"}]}"
+        store.apply_snapshot(parse_snapshot_json(json))
+      }
+      for closed in [false,true] {
+        for active in [1,2,3,1] {
+          snapshot(active,closed)
+          t.run_for(400.0)
+          let marked = closed && active != 1
+          debug_assert(folder_drawn_dots(t).length() == (if marked { 3 } else { 0 }), "folded folder marks its active child with three dots")
+          for child in [2,3] {
+            let name = if child == 2 { "Child tab" } else { "Sibling tab" }
+            let visible = !closed || active == child
+            debug_assert((t.query(.Button,label=name) is Some(_)) == visible, "only the selected child remains in a closed folder")
+            if visible {
+              guard t.find(name) is Some((_, row_y)) else { panic("visible child has no title") }
+              debug_assert((zen_tile_x(t,row_y)-31.3333).abs()<0.1, "child icon starts at Zen's 31.33 DIP")
+              for bounds in t.words() {
+                let (word,x,_,_,_,_) = bounds
+                if word == name { debug_assert((x-57.3333).abs()<0.1, "child title starts at Zen's 57.33 DIP") }
+              }
             }
           }
         }
       }
-    }
-    // The two filled vector faces share a stroke. Its width changes with the same
-    // transform as the face, giving a geometric clock independent of item layout.
-    let has_colored_face = fn() -> Bool {
-      guard t.find("Design System") is Some((_, cy)) else { return false }
-      for band in t.drawn_shapes() {
-        let (x,y,w,h,half,color) = band
-        if x < 32.0 && w > 10.0 && y < cy && y+h > cy && half == 0.0 {
-          // The 8-bit compositor and Pion round intermediate color mixes differently.
-          let expected = if dark { 0x00001FFFL } else { 0xC7F1FFFFL }
-          let channel = fn(c : Int64, shift : Int) -> Int { ((c >> shift) & 255L).to_int() }
-          if (channel(color,24)-channel(expected,24)).abs() <= 2 &&
-            (channel(color,16)-channel(expected,16)).abs() <= 2 &&
-            (channel(color,8)-channel(expected,8)).abs() <= 2 { return true }
+      // The two filled vector faces share a stroke. Its width changes with the same
+      // transform as the face, giving a geometric clock independent of item layout.
+      let has_colored_face = fn() -> Bool {
+        guard t.find("Design System") is Some((_, cy)) else { return false }
+        for band in t.drawn_shapes() {
+          let (x,y,w,h,half,color) = band
+          if x < 32.0 && w > 10.0 && y < cy && y+h > cy && half == 0.0 {
+            // The 8-bit compositor and Pion round intermediate color mixes differently.
+            let expected = if dark { 0x00001FFFL } else { 0xC7F1FFFFL }
+            let channel = fn(c : Int64, shift : Int) -> Int { ((c >> shift) & 255L).to_int() }
+            if (channel(color,24)-channel(expected,24)).abs() <= 2 &&
+              (channel(color,16)-channel(expected,16)).abs() <= 2 &&
+              (channel(color,8)-channel(expected,8)).abs() <= 2 { return true }
+          }
+        }
+        false
+      }
+      debug_assert(has_colored_face(), "the default Space uses a colored folder face in both themes")
+      let stroke = fn() -> Double {
+        guard t.find("Design System") is Some((_, cy)) else { panic("missing folder heading") }
+        for band in t.drawn_shapes() {
+          let (x,y,w,h,half,_) = band
+          if x < 32.0 && w > 10.0 && y < cy && y+h > cy && half > 0.0 { return half }
+        }
+        panic("missing painted folder stroke")
+      }
+      snapshot(2,true)
+      t.run_for(400.0)
+      let shut = stroke()
+      let origin = folder_drawn_dots(t)[0]
+      snapshot(2,false)
+      t.run_for(300.0)
+      let open = stroke()
+      // Zen 1.25.1b, 28pt icon. Each sample is opacity, first dot displacement from
+      // its closed center, and center-to-center pitch, from the front SVG's matrix.
+      let sample = fn(alpha : Double, dx : Double, dy : Double, pitch : Double) {
+        let progress = (shut-stroke())/(shut-open)
+        debug_assert((progress-(1.0-alpha)).abs()<0.018, "folder face progress: " + progress.to_string() + ", expected " + (1.0-alpha).to_string())
+        let dots = folder_drawn_dots(t)
+        debug_assert(dots.length()==3, "all three dots are painted during the turn")
+        for i in 0..<3 {
+          let (x,y,opacity) = dots[i]
+          debug_assert((opacity-alpha).abs()<0.018, "dot opacity follows the turn: " + opacity.to_string())
+          debug_assert((x-origin.0-dx-pitch*i.to_double()).abs()<0.15 && (y-origin.1-dy).abs()<0.15,
+            "dot center follows the front face: " + x.to_string() + ", " + y.to_string())
         }
       }
-      false
+      snapshot(2,true)
+      t.run_for(15.0)
+      sample(0.0055, 2.091, -0.413, 3.529)
+      t.run_for(35.0)
+      sample(0.0993, 1.904, -0.374, 3.588)
+      t.run_for(50.0)
+      sample(0.6402, 0.768, -0.149, 3.924)
+      t.run_for(50.0)
+      sample(0.8595, 0.298, -0.058, 4.061)
+      t.run_for(150.0)
+      snapshot(2,false)
+      t.run_for(15.0)
+      sample(0.9945, 0.012, -0.002, 4.145)
+      t.run_for(35.0)
+      sample(0.9007, 0.210, -0.041, 4.086)
+      t.run_for(50.0)
+      sample(0.3598, 1.365, -0.266, 3.750)
+      t.run_for(50.0)
+      sample(0.1405, 1.820, -0.357, 3.613)
+      snapshot(2,true)
+      t.run_for(300.0)
+      snapshot(2,false)
+      t.run_for(100.0)
+      sample(0.3598, 1.365, -0.266, 3.750)
+      snapshot(2,true)
+      t.run_for(100.0)
+      sample(0.9290, 0.150, -0.030, 4.104)
+      t.run_for(93.0)
+      debug_assert((shut-stroke()).abs()<0.000001, "a turn reversed at 100 ms returns to rest within 193 ms")
+      t.dispose()
     }
-    debug_assert(has_colored_face(), "the default Space uses a colored folder face in both themes")
-    let stroke = fn() -> Double {
-      guard t.find("Design System") is Some((_, cy)) else { panic("missing folder heading") }
-      for band in t.drawn_shapes() {
-        let (x,y,w,h,half,_) = band
-        if x < 32.0 && w > 10.0 && y < cy && y+h > cy && half > 0.0 { return half }
-      }
-      panic("missing painted folder stroke")
-    }
-    snapshot(2,true)
-    t.run_for(400.0)
-    let shut = stroke()
-    let origin = folder_drawn_dots(t)[0]
-    snapshot(2,false)
-    t.run_for(300.0)
-    let open = stroke()
-    // Zen 1.25.1b, 28pt icon. Each sample is opacity, first dot displacement from
-    // its closed center, and center-to-center pitch, from the front SVG's matrix.
-    let sample = fn(alpha : Double, dx : Double, dy : Double, pitch : Double) {
-      let progress = (shut-stroke())/(shut-open)
-      debug_assert((progress-(1.0-alpha)).abs()<0.018, "folder face progress: " + progress.to_string() + ", expected " + (1.0-alpha).to_string())
-      let dots = folder_drawn_dots(t)
-      debug_assert(dots.length()==3, "all three dots are painted during the turn")
-      for i in 0..<3 {
-        let (x,y,opacity) = dots[i]
-        debug_assert((opacity-alpha).abs()<0.018, "dot opacity follows the turn: " + opacity.to_string())
-        debug_assert((x-origin.0-dx-pitch*i.to_double()).abs()<0.15 && (y-origin.1-dy).abs()<0.15,
-          "dot center follows the front face: " + x.to_string() + ", " + y.to_string())
-      }
-    }
-    snapshot(2,true)
-    t.run_for(15.0)
-    sample(0.0055, 2.091, -0.413, 3.529)
-    t.run_for(35.0)
-    sample(0.0993, 1.904, -0.374, 3.588)
-    t.run_for(50.0)
-    sample(0.6402, 0.768, -0.149, 3.924)
-    t.run_for(50.0)
-    sample(0.8595, 0.298, -0.058, 4.061)
-    t.run_for(150.0)
-    snapshot(2,false)
-    t.run_for(15.0)
-    sample(0.9945, 0.012, -0.002, 4.145)
-    t.run_for(35.0)
-    sample(0.9007, 0.210, -0.041, 4.086)
-    t.run_for(50.0)
-    sample(0.3598, 1.365, -0.266, 3.750)
-    t.run_for(50.0)
-    sample(0.1405, 1.820, -0.357, 3.613)
-    snapshot(2,true)
-    t.run_for(300.0)
-    snapshot(2,false)
-    t.run_for(100.0)
-    sample(0.3598, 1.365, -0.266, 3.750)
-    snapshot(2,true)
-    t.run_for(100.0)
-    sample(0.9290, 0.150, -0.030, 4.104)
-    t.run_for(93.0)
-    debug_assert((shut-stroke()).abs()<0.000001, "a turn reversed at 100 ms returns to rest within 193 ms")
-    t.dispose()
-  }
+  })
 }

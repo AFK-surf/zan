@@ -40,37 +40,39 @@ test "update status label: download percent, version, and plain fallbacks" {
 }
 
 test "Settings About update card: progress from the host snapshot, no Check button mid-update, and no storage internals in its words" {
-  let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
-  let states = [
-    ("{\"state\":\"up-to-date\",\"currentVersion\":\"0.3.7\"}", "Up to date", true),
-    ("{\"state\":\"checking\",\"currentVersion\":\"0.3.7\"}", "Checking…", false),
-    ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"delta\",\"downloadedBytes\":1002676,\"totalBytes\":2387324}", "41%", false),
-    ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"full\",\"downloadedBytes\":1002676}", "Downloading…", false),
-    ("{\"state\":\"installing\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\"}", "Preparing update…", false),
-    ("{\"state\":\"unsupported\",\"currentVersion\":\"\"}", "Dev build", false),
-  ]
-  for row in states {
-    let (json, label, can_check) = row
-    store.apply_snapshot(us_snapshot(json))
-    t.draw()
-    t.run_for(200.0)
-    let words = us_words(t)
-    debug_assert(words.contains(label), "About shows '" + label + "' for " + json + ": " + words)
-    for jargon in ["R2", "signed", "incremental", "Pion", "Invar", "GPU", "M159"] {
-      debug_assert(!words.contains(jargon), "no build or storage internals in About ('" + jargon + "'): " + words)
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=800.0, theme=lg::ui_theme)
+    let states = [
+      ("{\"state\":\"up-to-date\",\"currentVersion\":\"0.3.7\"}", "Up to date", true),
+      ("{\"state\":\"checking\",\"currentVersion\":\"0.3.7\"}", "Checking…", false),
+      ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"delta\",\"downloadedBytes\":1002676,\"totalBytes\":2387324}", "41%", false),
+      ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"full\",\"downloadedBytes\":1002676}", "Downloading…", false),
+      ("{\"state\":\"installing\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\"}", "Preparing update…", false),
+      ("{\"state\":\"unsupported\",\"currentVersion\":\"\"}", "Dev build", false),
+    ]
+    for row in states {
+      let (json, label, can_check) = row
+      store.apply_snapshot(us_snapshot(json))
+      t.draw()
+      t.run_for(200.0)
+      let words = us_words(t)
+      debug_assert(words.contains(label), "About shows '" + label + "' for " + json + ": " + words)
+      for jargon in ["R2", "signed", "incremental", "Pion", "Invar", "GPU", "M159"] {
+        debug_assert(!words.contains(jargon), "no build or storage internals in About ('" + jargon + "'): " + words)
+      }
+      if json.contains("totalBytes") {
+        debug_assert(words.contains("Downloading Zan v0.4.0 (2.2 MB)."), "footnote names the version and size: " + words)
+      }
+      if label == "Preparing update…" {
+        debug_assert(words.contains("Preparing Zan v0.4.0. You can keep browsing."), "footnote while preparing: " + words)
+      }
+      debug_assert((t.query(view::Role::Button, label="Check for Updates") is Some(_)) == can_check, "Check button shown only when idle (" + label + ")")
+      lg::assert_apple_ui(t, label="Settings About " + label)
     }
-    if json.contains("totalBytes") {
-      debug_assert(words.contains("Downloading Zan v0.4.0 (2.2 MB)."), "footnote names the version and size: " + words)
-    }
-    if label == "Preparing update…" {
-      debug_assert(words.contains("Preparing Zan v0.4.0. You can keep browsing."), "footnote while preparing: " + words)
-    }
-    debug_assert((t.query(view::Role::Button, label="Check for Updates") is Some(_)) == can_check, "Check button shown only when idle (" + label + ")")
-    lg::assert_apple_ui(t, label="Settings About " + label)
-  }
-  debug_assert(store.update_status.get().total_bytes == 0L, "totalBytes absent parses as 0")
-  t.dispose()
+    debug_assert(store.update_status.get().total_bytes == 0L, "totalBytes absent parses as 0")
+    t.dispose()
+  })
 }
 
 fn us_exact_word_rect(t : ui::Tester, target : String) -> Option[(Double, Double, Double, Double)] {
@@ -84,59 +86,61 @@ fn us_exact_word_rect(t : ui::Tester, target : String) -> Option[(Double, Double
 }
 
 test "Settings About Chromium row: shown below Version when present, hidden without stray rule when absent, unclipped at 360pt/400pt/1280pt" {
-  let snap_with_cr = us_snapshot("{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.8\",\"chromiumVersion\":\"160.0.8195.19\"}")
-  debug_assert(snap_with_cr.update_status.chromium_version == "160.0.8195.19", "parses chromiumVersion")
-  let snap_without_cr = us_snapshot("{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.8\"}")
-  debug_assert(snap_without_cr.update_status.chromium_version == "", "defaults chromiumVersion to empty")
+  with_zan_test_globals(fn() {
+    let snap_with_cr = us_snapshot("{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.8\",\"chromiumVersion\":\"160.0.8195.19\"}")
+    debug_assert(snap_with_cr.update_status.chromium_version == "160.0.8195.19", "parses chromiumVersion")
+    let snap_without_cr = us_snapshot("{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.8\"}")
+    debug_assert(snap_without_cr.update_status.chromium_version == "", "defaults chromiumVersion to empty")
 
-  // Absent chromiumVersion (older host): Version row renders normally, Chromium row is omitted cleanly.
-  {
-    let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=360.0, h=640.0, theme=lg::ui_theme)
-    store.apply_snapshot(snap_without_cr)
-    t.draw()
-    t.run_for(200.0)
-    let words = us_words(t)
-    debug_assert(words.contains("v0.4.8"), "absent chromiumVersion keeps v0.4.8: " + words)
-    debug_assert(!words.contains("160.0.8195.19"), "absent chromiumVersion hides Chromium version: " + words)
-    debug_assert(us_exact_word_rect(t, "Chromium") is None, "absent chromiumVersion hides Chromium row")
-    lg::assert_apple_ui(t, label="Settings About absent chromiumVersion 360", allow_large_overlay=true)
-    t.dispose()
-  }
-
-  for cfg in [(1280.0, 800.0, false, false, false, "light-1280"), (1280.0, 800.0, true, false, false, "dark-1280"), (700.0, 640.0, false, true, false, "light-700"), (640.0, 640.0, false, true, true, "light-640"), (400.0, 640.0, false, true, true, "light-400"), (360.0, 640.0, false, true, true, "light-360"), (360.0, 640.0, true, true, true, "dark-360")] {
-    let (w, h, dark, allow_large, narrow, tag) = cfg
-    for ver in [("0.4.8", "v0.4.8"), ("", "Development")] {
-      let (cur_ver, want_zan) = ver
-      let store = SidebarStore::new(4302, fn(_, _) { () }, fn(_, _, _, _) { () })
-      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
-      let dark_str = if dark { "true" } else { "false" }
-      let snap = parse_snapshot_json(
-        "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"darkMode\":" + dark_str + ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"" + cur_ver + "\",\"chromiumVersion\":\"160.0.8195.19\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
-      )
-      store.apply_snapshot(snap)
+    // Absent chromiumVersion (older host): Version row renders normally, Chromium row is omitted cleanly.
+    {
+      let store = SidebarStore::new(4301, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=360.0, h=640.0, theme=lg::ui_theme)
+      store.apply_snapshot(snap_without_cr)
       t.draw()
       t.run_for(200.0)
       let words = us_words(t)
-      let (vx, _, vw, _) = us_exact_word_rect(t, "Version").unwrap_or((0.0, 0.0, 0.0, 0.0))
-      debug_assert(vw >= 42.0, "Version title must stay whole (" + tag + "): width=" + vw.to_string())
-      if narrow {
-        debug_assert(words.contains(want_zan) && words.contains("160.0.8195.19"), "rendered versions (" + tag + "): " + words)
-        let (zx, _, zw, _) = us_exact_word_rect(t, want_zan).unwrap_or((0.0, 0.0, 0.0, 0.0))
-        debug_assert(zw >= 35.0 && zx >= vx + vw && zx + zw <= w, "Zan version must fit cleanly (" + tag + "): zx=" + zx.to_string() + " zw=" + zw.to_string())
-        let (cx, _, cw, _) = us_exact_word_rect(t, "Chromium").unwrap_or((0.0, 0.0, 0.0, 0.0))
-        let (crx, _, crw, _) = us_exact_word_rect(t, "160.0.8195.19").unwrap_or((0.0, 0.0, 0.0, 0.0))
-        debug_assert(cw >= 55.0, "Chromium title must stay whole (" + tag + "): width=" + cw.to_string())
-        debug_assert(crw >= 70.0 && crx >= cx + cw && crx + crw <= w, "Chromium version must fit cleanly (" + tag + "): crx=" + crx.to_string() + " crw=" + crw.to_string())
-      } else {
-        let want_inline = want_zan + " (Chromium 160.0.8195.19)"
-        debug_assert(words.contains(want_inline), "wide inline version (" + tag + "): " + words)
-        debug_assert(us_exact_word_rect(t, "Chromium") is None, "wide desktop keeps single row height (" + tag + ")")
-        let (ix, _, iw, _) = us_exact_word_rect(t, want_inline).unwrap_or((0.0, 0.0, 0.0, 0.0))
-        debug_assert(iw >= 140.0 && ix >= vx + vw && ix + iw <= w, "inline version fits cleanly (" + tag + "): ix=" + ix.to_string() + " iw=" + iw.to_string())
-      }
-      lg::assert_apple_ui(t, label="Settings About Chromium version " + tag + " " + want_zan, allow_large_overlay=allow_large)
+      debug_assert(words.contains("v0.4.8"), "absent chromiumVersion keeps v0.4.8: " + words)
+      debug_assert(!words.contains("160.0.8195.19"), "absent chromiumVersion hides Chromium version: " + words)
+      debug_assert(us_exact_word_rect(t, "Chromium") is None, "absent chromiumVersion hides Chromium row")
+      lg::assert_apple_ui(t, label="Settings About absent chromiumVersion 360", allow_large_overlay=true)
       t.dispose()
     }
-  }
+
+    for cfg in [(1280.0, 800.0, false, false, false, "light-1280"), (1280.0, 800.0, true, false, false, "dark-1280"), (700.0, 640.0, false, true, false, "light-700"), (640.0, 640.0, false, true, true, "light-640"), (400.0, 640.0, false, true, true, "light-400"), (360.0, 640.0, false, true, true, "light-360"), (360.0, 640.0, true, true, true, "dark-360")] {
+      let (w, h, dark, allow_large, narrow, tag) = cfg
+      for ver in [("0.4.8", "v0.4.8"), ("", "Development")] {
+        let (cur_ver, want_zan) = ver
+        let store = SidebarStore::new(4302, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
+        let dark_str = if dark { "true" } else { "false" }
+        let snap = parse_snapshot_json(
+          "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"darkMode\":" + dark_str + ",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"about\"},\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"" + cur_ver + "\",\"chromiumVersion\":\"160.0.8195.19\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[]}",
+        )
+        store.apply_snapshot(snap)
+        t.draw()
+        t.run_for(200.0)
+        let words = us_words(t)
+        let (vx, _, vw, _) = us_exact_word_rect(t, "Version").unwrap_or((0.0, 0.0, 0.0, 0.0))
+        debug_assert(vw >= 42.0, "Version title must stay whole (" + tag + "): width=" + vw.to_string())
+        if narrow {
+          debug_assert(words.contains(want_zan) && words.contains("160.0.8195.19"), "rendered versions (" + tag + "): " + words)
+          let (zx, _, zw, _) = us_exact_word_rect(t, want_zan).unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(zw >= 35.0 && zx >= vx + vw && zx + zw <= w, "Zan version must fit cleanly (" + tag + "): zx=" + zx.to_string() + " zw=" + zw.to_string())
+          let (cx, _, cw, _) = us_exact_word_rect(t, "Chromium").unwrap_or((0.0, 0.0, 0.0, 0.0))
+          let (crx, _, crw, _) = us_exact_word_rect(t, "160.0.8195.19").unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(cw >= 55.0, "Chromium title must stay whole (" + tag + "): width=" + cw.to_string())
+          debug_assert(crw >= 70.0 && crx >= cx + cw && crx + crw <= w, "Chromium version must fit cleanly (" + tag + "): crx=" + crx.to_string() + " crw=" + crw.to_string())
+        } else {
+          let want_inline = want_zan + " (Chromium 160.0.8195.19)"
+          debug_assert(words.contains(want_inline), "wide inline version (" + tag + "): " + words)
+          debug_assert(us_exact_word_rect(t, "Chromium") is None, "wide desktop keeps single row height (" + tag + ")")
+          let (ix, _, iw, _) = us_exact_word_rect(t, want_inline).unwrap_or((0.0, 0.0, 0.0, 0.0))
+          debug_assert(iw >= 140.0 && ix >= vx + vw && ix + iw <= w, "inline version fits cleanly (" + tag + "): ix=" + ix.to_string() + " iw=" + iw.to_string())
+        }
+        lg::assert_apple_ui(t, label="Settings About Chromium version " + tag + " " + want_zan, allow_large_overlay=allow_large)
+        t.dispose()
+      }
+    }
+  })
 }

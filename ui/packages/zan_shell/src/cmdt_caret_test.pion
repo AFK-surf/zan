@@ -21,74 +21,76 @@ fn cmdt_drawn_caret(t : ui::Tester, x : Double, accent : Int64) -> Option[(Doubl
 }
 
 test "Ctrl+T caret stands as tall as its 17pt line, middled on the input row, and the IME caret rect hugs that line (empty, typed, composing; Light+Dark)" {
-  for dark in [false, true] {
-    let store = SidebarStore::new(if dark { 18602 } else { 18601 }, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1040.0, h=920.0, theme=lg::ui_theme)
-    t.draw()
-    store.apply_snapshot(parse_snapshot_json(cmdt_caret_snapshot(dark)))
-    t.run_for(450.0)
-    t.draw()
-    let tag = if dark { "dark" } else { "light" }
-    let accent = lg::surface_for(dark).accent
-    // (the 62pt input row's middle: its trailing 40pt Keyboard Hints button is middled on it)
-    let (_, hy, _, hh) = t.get(view::Role::Button, label="Keyboard Hints").rect
-    let row_mid = hy + hh / 2.0
-    let font = 17.0
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(if dark { 18602 } else { 18601 }, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1040.0, h=920.0, theme=lg::ui_theme)
+      t.draw()
+      store.apply_snapshot(parse_snapshot_json(cmdt_caret_snapshot(dark)))
+      t.run_for(450.0)
+      t.draw()
+      let tag = if dark { "dark" } else { "light" }
+      let accent = lg::surface_for(dark).accent
+      // (the 62pt input row's middle: its trailing 40pt Keyboard Hints button is middled on it)
+      let (_, hy, _, hh) = t.get(view::Role::Button, label="Keyboard Hints").rect
+      let row_mid = hy + hh / 2.0
+      let font = 17.0
 
-    let check = fn(state : String) -> Unit {
-      let (ix, iy, iw, ih) = t.ime_rect()
-      debug_assert(iw == 2.0, "\{tag} \{state}: the host is told a caret rect (w=\{iw})")
-      // The line the caret stands on is the words' own (17pt: 17 to 25.5pt), not the 36pt box around it.
-      debug_assert(
-        ih >= font && ih <= font * 1.5,
-        "\{tag} \{state}: IME caret rect must be as tall as the 17pt words' line, got h=\{ih} (y=\{iy})",
-      )
-      debug_assert(
-        (iy + ih / 2.0 - row_mid).abs() <= 0.5,
-        "\{tag} \{state}: the caret's line must stay middled on the input row (line mid \{iy + ih / 2.0}, row mid \{row_mid})",
-      )
-      match cmdt_drawn_caret(t, ix, accent) {
-        Some((_, cy, _, ch)) => {
-          debug_assert(
-            cy == iy + 2.0 && ch == ih - 4.0,
-            "\{tag} \{state}: drawn caret stands 2pt inside its line (caret y=\{cy} h=\{ch}, line y=\{iy} h=\{ih})",
-          )
-          debug_assert(ch <= font * 1.3, "\{tag} \{state}: drawn caret must not tower over 17pt words, got \{ch}pt")
-        }
-        None => debug_assert(false, "\{tag} \{state}: no caret drawn at x=\{ix}")
-      }
-    }
-
-    check("empty")
-    // The placeholder's line is the caret's line: same top and bottom, its baseline inside it.
-    let (_, ey, _, eh) = t.ime_rect()
-    let mut hint_seen = false
-    for run in t.text_runs() {
-      if run.text.contains("Search or Enter URL") {
-        hint_seen = true
+      let check = fn(state : String) -> Unit {
+        let (ix, iy, iw, ih) = t.ime_rect()
+        debug_assert(iw == 2.0, "\{tag} \{state}: the host is told a caret rect (w=\{iw})")
+        // The line the caret stands on is the words' own (17pt: 17 to 25.5pt), not the 36pt box around it.
         debug_assert(
-          run.top == ey && run.bottom == ey + eh && run.base > ey && run.base < ey + eh,
-          "\{tag}: placeholder line \{run.top}..\{run.bottom} (base \{run.base}) must be the caret's line \{ey}..\{ey + eh}",
+          ih >= font && ih <= font * 1.5,
+          "\{tag} \{state}: IME caret rect must be as tall as the 17pt words' line, got h=\{ih} (y=\{iy})",
         )
+        debug_assert(
+          (iy + ih / 2.0 - row_mid).abs() <= 0.5,
+          "\{tag} \{state}: the caret's line must stay middled on the input row (line mid \{iy + ih / 2.0}, row mid \{row_mid})",
+        )
+        match cmdt_drawn_caret(t, ix, accent) {
+          Some((_, cy, _, ch)) => {
+            debug_assert(
+              cy == iy + 2.0 && ch == ih - 4.0,
+              "\{tag} \{state}: drawn caret stands 2pt inside its line (caret y=\{cy} h=\{ch}, line y=\{iy} h=\{ih})",
+            )
+            debug_assert(ch <= font * 1.3, "\{tag} \{state}: drawn caret must not tower over 17pt words, got \{ch}pt")
+          }
+          None => debug_assert(false, "\{tag} \{state}: no caret drawn at x=\{ix}")
+        }
       }
+
+      check("empty")
+      // The placeholder's line is the caret's line: same top and bottom, its baseline inside it.
+      let (_, ey, _, eh) = t.ime_rect()
+      let mut hint_seen = false
+      for run in t.text_runs() {
+        if run.text.contains("Search or Enter URL") {
+          hint_seen = true
+          debug_assert(
+            run.top == ey && run.bottom == ey + eh && run.base > ey && run.base < ey + eh,
+            "\{tag}: placeholder line \{run.top}..\{run.bottom} (base \{run.base}) must be the caret's line \{ey}..\{ey + eh}",
+          )
+        }
+      }
+      debug_assert(hint_seen, "\{tag}: placeholder drawn")
+
+      t.type_text("zz")
+      t.draw()
+      check("typed")
+      let (tx, ty, _, th) = t.ime_rect()
+      debug_assert(ty == ey && th == eh, "\{tag}: typing must not move the caret's line (empty \{ey}/\{eh}, typed \{ty}/\{th})")
+
+      t.compose("ce")
+      t.draw()
+      check("composing")
+      let (cx, cy, _, ch) = t.ime_rect()
+      debug_assert(cy == ey && ch == eh, "\{tag}: composing must not move the caret's line (empty \{ey}/\{eh}, composing \{cy}/\{ch})")
+      debug_assert(cx > tx, "\{tag}: the IME caret rect follows the composition's end (typed x=\{tx}, composing x=\{cx})")
+
+      lg::assert_apple_ui(t, label="zan-cmdt-caret-" + tag)
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-cmdt-caret-" + tag)
+      t.dispose()
     }
-    debug_assert(hint_seen, "\{tag}: placeholder drawn")
-
-    t.type_text("zz")
-    t.draw()
-    check("typed")
-    let (tx, ty, _, th) = t.ime_rect()
-    debug_assert(ty == ey && th == eh, "\{tag}: typing must not move the caret's line (empty \{ey}/\{eh}, typed \{ty}/\{th})")
-
-    t.compose("ce")
-    t.draw()
-    check("composing")
-    let (cx, cy, _, ch) = t.ime_rect()
-    debug_assert(cy == ey && ch == eh, "\{tag}: composing must not move the caret's line (empty \{ey}/\{eh}, composing \{cy}/\{ch})")
-    debug_assert(cx > tx, "\{tag}: the IME caret rect follows the composition's end (typed x=\{tx}, composing x=\{cx})")
-
-    lg::assert_apple_ui(t, label="zan-cmdt-caret-" + tag)
-    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-cmdt-caret-" + tag)
-    t.dispose()
-  }
+  })
 }

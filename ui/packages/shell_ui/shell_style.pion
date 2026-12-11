@@ -857,14 +857,11 @@ fn shell_motion_kept(f : () -> Unit) -> Unit {
     f()
     return
   }
-  // What the host says without an override tells which override to put back: none when the host itself asks
-  // for reduced motion, a forced `Some(true)` otherwise.
-  ui::set_reduced_motion(None)
-  let host_reduces = ui::reduced_motion()
+  let override_before = ui::reduced_motion_override()
   signals::start_batch()
   ui::set_reduced_motion(Some(false))
   f()
-  ui::set_reduced_motion(if host_reduces { None } else { Some(true) })
+  ui::set_reduced_motion(override_before)
   signals::end_batch_in_turn()
 }
 

@@ -11,16 +11,18 @@ test "diagnostic frame budgets follow refresh rate and exclude exact-budget fram
 }
 
 test "diagnostic preview text follows the Zan surface when it differs from the system" {
-  for system_dark in [false, true] {
-    lg::set_dark(Some(system_dark))
-    let t = ui::Tester::tree(fn(root : view::View) {
-      lg::provide_dark_by(root, fn() { Some(!system_dark) })
-      let _ = root.ground(view::Live::By(fn() { lg::surface_in(root).card }))
-      diagnostic_summary(root, fn() { "Diagnostic preview" })
-    }, w=320.0, h=80.0, theme=lg::ui_theme)
-    t.draw()
-    debug_assert(t.drawn_words_found().length() > 0, "preview text is visible")
-    t.assert_contrast(label="diagnostic preview opposite system theme")
-  }
-  lg::set_dark(None)
+  with_zan_test_globals(fn() {
+    for system_dark in [false, true] {
+      lg::set_dark(Some(system_dark))
+      let t = ui::Tester::tree(fn(root : view::View) {
+        lg::provide_dark_by(root, fn() { Some(!system_dark) })
+        let _ = root.ground(view::Live::By(fn() { lg::surface_in(root).card }))
+        diagnostic_summary(root, fn() { "Diagnostic preview" })
+      }, w=320.0, h=80.0, theme=lg::ui_theme)
+      t.draw()
+      debug_assert(t.drawn_words_found().length() > 0, "preview text is visible")
+      t.assert_contrast(label="diagnostic preview opposite system theme")
+    }
+    lg::set_dark(None)
+  })
 }
