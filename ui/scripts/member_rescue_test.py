@@ -32,6 +32,8 @@ and Astra R1 probes:
   7. Normal Host close (not deleting), OTR-safe host lookup, and clean teardown.
 """
 
+import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
@@ -48,6 +50,14 @@ SIDEBAR_SRC = (ZAN_DIR / "zan_invar_sidebar.cc").read_text(encoding="utf-8")
 def take(source: str, start: str, end: str) -> str:
     idx = source.index(start)
     return source[idx : source.index(end, idx)]
+
+
+PATCHER = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+TOOLBAR_PREFIX = json.loads(re.search(
+    r'("bool BrowserView::IsToolbarVisible\(\) const \{[^"\n]+"),\n *"browser_view:is_toolbar_visible"',
+    PATCHER,
+).group(1))
+SHELL_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 
 
 HARNESS_CODE = (
@@ -85,6 +95,12 @@ struct GURL {
 };
 
 namespace base {
+template <class T> struct AutoReset {
+  T* ptr;
+  T old;
+  AutoReset(T* p, T value) : ptr(p), old(*p) { *ptr = value; }
+  ~AutoReset() { *ptr = old; }
+};
 template <class K, class V>
 using flat_map = std::map<K, V>;
 
@@ -173,6 +189,7 @@ struct Profile {
   bool otr = false;
   bool guest = false;
   Profile* original = nullptr;
+  bool vertical = true;
   Profile* GetOriginalProfile() { return original ? original : this; }
   const Profile* GetOriginalProfile() const { return original ? original : this; }
   bool IsOffTheRecord() const { return otr; }
@@ -260,6 +277,13 @@ struct Widget {
   int* non_empty_close_counter = nullptr;
   int size_constraints_updates = 0;
   BrowserWindowInterface* owner = nullptr;
+  bool visible = false;
+  std::vector<bool> visibility_calls;
+  void Show() { visible = true; visibility_calls.push_back(true); }
+  void Hide() { visible = false; visibility_calls.push_back(false); }
+  bool IsVisible() const { return visible; }
+  void Activate() {}
+  void LayoutRootViewIfNecessary();
   void Close() {
     if (close_counter) ++*close_counter;
     if (non_empty_close_counter && owner && !owner->model.empty()) {
@@ -296,6 +320,14 @@ struct BrowserView {
     fullscreen_allowed_by_pref = allowed;
     SetCanFullscreen(bound_initial_fullscreen && fullscreen_allowed_by_pref);
   }
+  bool hidden = false;
+  bool fullscreen = false;
+  bool reveal_fullscreen_toolbar = false;
+  bool layout_dirty = false;
+  std::vector<bool> toolbar_visibility_calls;
+  void InvalidateLayout() { layout_dirty = true; }
+  bool ShouldDrawVerticalTabStrip() const { return browser_->prof->vertical; }
+  bool IsToolbarVisible() const;
   bool CanResize() const;
   bool CanMaximize() const;
   bool CanFullscreen() const;
@@ -513,6 +545,31 @@ BrowserView* BrowserView::GetBrowserViewForBrowser(BrowserWindowInterface* b) {
   return &bv;
 }
 
+namespace zan {
+bool IsShellEnabled() { return true; }
+bool IsTopToolbarHiddenForBrowser(BrowserWindowInterface* browser) {
+  return g_browser_views.at(browser).hidden;
+}
+bool IsHostShowingMember(BrowserWindowInterface* host);
+std::vector<std::pair<const BrowserWindowInterface*, bool>> route_d_hidden_calls;
+void SetHostContentHiddenByRouteD(const BrowserWindowInterface* host, bool hidden) {
+  route_d_hidden_calls.emplace_back(host, hidden);
+}
+}  // namespace zan
+"""
+    + TOOLBAR_PREFIX
+    + r"""
+  return !fullscreen || reveal_fullscreen_toolbar;
+}
+
+void views::Widget::LayoutRootViewIfNecessary() {
+  auto& view = g_browser_views.at(owner);
+  if (view.layout_dirty) {
+    view.toolbar_visibility_calls.push_back(view.IsToolbarVisible());
+    view.layout_dirty = false;
+  }
+}
+
 bool BrowserView::CanResize() const {
   return !zan::IsMemberBrowser(browser_) && wd_can_resize;
 }
@@ -706,9 +763,10 @@ struct ZanWindowGroup {
   BrowserWindowInterface* host_ = nullptr;
   Profile* active_profile_ = nullptr;
   bool host_was_deleting_ = false;
-  int show_profile_calls = 0;
+
   std::map<Profile*, raw_ptr<BrowserWindowInterface>> members_;
   struct DummyMemberObs {
+    void RemoveAllObservations() {}
     bool IsObservingSource(views::Widget*) const { return false; }
     void RemoveObservation(views::Widget*) {}
   } member_widget_observations_;
@@ -719,19 +777,28 @@ struct ZanWindowGroup {
   std::map<Profile*, raw_ptr<BrowserWindowInterface>> GetSurvivingMembers() const {
     return members_;
   }
-  bool ShowProfile(Profile* target_profile, const GURL&) {
-    ++show_profile_calls;
-    active_profile_ = target_profile;
-    auto it = LiveSidebarsByHost().find(host_);
-    if (it != LiveSidebarsByHost().end() && it->second && host_) {
-      it->second->active_profile_override_ = ProfileIdFor(target_profile);
-      it->second->SimulateRebindDrain(host_->GetTabStripModel());
-    }
-    return true;
+  bool ShowProfile(Profile*, const GURL&);
+  bool CloseProfileMember(Profile*);
+  BrowserWindowInterface* active_member() const;
+  void SetActiveProfile(Profile*);
+  std::vector<bool> host_content_visibility;
+  void SetHostContentVisible(bool visible) { host_content_visibility.push_back(visible); }
+  void HideMember(BrowserWindowInterface* member) { WidgetForBrowser(member)->Hide(); }
+  BrowserWindowInterface* EnsureMember(Profile* target, const GURL&) {
+    return members_.at(target);
   }
+  struct Bounds { bool IsEmpty() const { return true; } };
+  Bounds GetHostContentBoundsInScreen() const { return {}; }
+  bool syncing_member_bounds_ = false;
+  struct Observation {
+    void Reset() {}
+    void RemoveAllObservations() {}
+  } host_widget_observation_, view_observations_;
+  std::vector<void*> hidden_host_web_views_;
+  void* host_contents_container_ = nullptr;
   void RescueSurvivingMembers();
   void DestroyAllMembers();
-  void OnBrowserClosed(BrowserWindowInterface*) {}
+  void OnBrowserClosed(BrowserWindowInterface*);
 };
 
 struct ZanWindowGroupManager : public ProfileManagerObserver,
@@ -748,6 +815,14 @@ struct ZanWindowGroupManager : public ProfileManagerObserver,
   static ZanWindowGroupManager* GetInstance() {
     static ZanWindowGroupManager mgr;
     return &mgr;
+  }
+  std::map<BrowserWindowInterface*, int> active_profile_notifications;
+  void NotifyActiveProfileChanged(BrowserWindowInterface* host, Profile* profile) {
+    ++active_profile_notifications[host];
+    if (auto it = LiveSidebarsByHost().find(host); it != LiveSidebarsByHost().end()) {
+      it->second->active_profile_override_ = ProfileIdFor(profile);
+      it->second->SimulateRebindDrain(host->GetTabStripModel());
+    }
   }
   void EnsureProfileManagerObserved() {
 """
@@ -850,6 +925,25 @@ void UnregisterMemberBrowser(BrowserWindowInterface* b) {
 }
 
 """
+    + take(GROUP_SRC, "BrowserWindowInterface* ZanWindowGroup::active_member()",
+           "views::Widget* ZanWindowGroup::GetActiveMemberWidget").replace("it->second.get()", "it->second")
+    + r"""
+namespace gfx { using Rect = ZanWindowGroup::Bounds; }
+void SyncMemberWindowBoundsPlatform(views::Widget*, views::Widget*, const gfx::Rect&) {}
+namespace mock {
+struct AutoReset {
+  bool* ptr;
+  bool old;
+  AutoReset(bool* p, bool value) : ptr(p), old(*p) { *p = value; }
+  ~AutoReset() { *ptr = old; }
+};
+}
+"""
+    + take(GROUP_SRC, "bool ZanWindowGroup::ShowProfile(", "void ZanWindowGroup::SyncActiveMemberBounds(")
+      .replace("it->second.get()", "it->second")
+    + take(GROUP_SRC, "void ZanWindowGroup::OnBrowserClosed(", "void ZanWindowGroup::OnWidgetBoundsChanged(")
+    + take(GROUP_SRC, "void ZanWindowGroup::SetActiveProfile(", "void ZanWindowGroup::HideMember(")
+    + take(SHELL_SRC, "bool IsHostShowingMember(", "ZanShellView::ZanShellView(")
     + take(
         GROUP_SRC,
         "void ZanWindowGroup::RescueSurvivingMembers() {",
@@ -866,6 +960,78 @@ int main() {
   g_browser_process = &bp;
   auto* col = GlobalBrowserCollection::GetInstance();
   auto* mgr = ZanWindowGroupManager::GetInstance();
+
+  // The mock widget records applied toolbar visibility. Reading the predicate
+  // alone would miss a stale toolbar after a close, switch or rescue.
+  {
+    Profile a{"A"}, b{"B"};
+    BrowserWindowInterface a1, a2, member;
+    a1.prof = a2.prof = &a;
+    member.prof = &b;
+    auto* host = BrowserView::GetBrowserViewForBrowser(&a1);
+    auto* sibling = BrowserView::GetBrowserViewForBrowser(&a2);
+    auto* member_view = BrowserView::GetBrowserViewForBrowser(&member);
+    host->hidden = sibling->hidden = true;
+    member_view->hidden = false;
+    auto* group = mgr->GetOrCreateGroup(&a1);
+    group->members_[&b] = &member;
+    auto relayout = [](BrowserView* view) {
+      view->InvalidateLayout();
+      view->GetWidget()->LayoutRootViewIfNecessary();
+    };
+    auto change_orientation_from_a2 = [&](bool vertical) {
+      a2.prof->vertical = vertical;
+      relayout(host);
+      relayout(sibling);
+    };
+    auto transition = [&](bool ok, bool expected, const char* message) {
+      Expect(ok && host->toolbar_visibility_calls == std::vector<bool>{expected}, message);
+      host->toolbar_visibility_calls.clear();
+    };
+
+    Expect(group->ShowProfile(&b, GURL()) && group->active_member() == &member &&
+               WidgetForBrowser(&member)->IsVisible(), "A1 is displaying B");
+    change_orientation_from_a2(false);
+    Expect(!host->toolbar_visibility_calls.back(), "A2 changed to horizontal: A1 still hides A toolbar");
+    Expect(sibling->toolbar_visibility_calls == std::vector<bool>{true},
+           "only the presenting window suppresses its original horizontal toolbar");
+    Expect(group->host_content_visibility == std::vector<bool>{false} &&
+               WidgetForBrowser(&member)->visibility_calls == std::vector<bool>{true},
+           "A host content was hidden and the member was presented");
+    host->toolbar_visibility_calls.clear();
+    transition(group->ShowProfile(&a, GURL()), true, "switch back restores horizontal toolbar");
+    transition(group->ShowProfile(&b, GURL()), false, "horizontal first, then show B");
+    transition(group->CloseProfileMember(&b), true, "close active member restores toolbar through layout");
+    transition(group->ShowProfile(&b, GURL()), false, "active member shown before external close");
+    pm.NotifyMarkedForPermanentDeletion(&b);
+    mgr->OnBrowserClosed(&member);
+    transition(!group->active_member(), true, "external close or deletion restores toolbar through layout");
+
+    GlobalProfileMigrationGate().ResetProfile("B");
+    group->members_[&b] = &member;
+    host->fullscreen = true;
+    host->reveal_fullscreen_toolbar = true;
+    transition(group->ShowProfile(&b, GURL()), false, "fullscreen reveal cannot show A toolbar over B");
+    transition(group->ShowProfile(&a, GURL()), true, "host resumes fullscreen reveal policy");
+    host->reveal_fullscreen_toolbar = false;
+    relayout(host);
+    Expect(!host->toolbar_visibility_calls.back(), "fullscreen suppresses toolbar when reveal disabled");
+    host->fullscreen = false;
+    change_orientation_from_a2(true);
+    Expect(!host->toolbar_visibility_calls.back(), "A retains its vertical Hidden setting");
+    host->hidden = false;
+    host->toolbar_visibility_calls.clear();
+    transition(group->ShowProfile(&b, GURL()), false, "vertical Shown cannot expose the host toolbar");
+    transition(group->ShowProfile(&a, GURL()), true, "vertical Shown restored");
+    Expect(sibling->toolbar_visibility_calls == std::vector<bool>({true, false}),
+           "member changes and fullscreen in A1 never relayout A2");
+    group->OnBrowserClosed(&a1);
+    Expect(route_d_hidden_calls.size() == 1 && route_d_hidden_calls[0].first == &a1 &&
+               !route_d_hidden_calls[0].second, "closing A1 clears its Route D visibility state");
+    mgr->groups_.clear();
+    g_browser_views.clear();
+    g_widgets.clear();
+  }
 
   // 1. P1-1 (Astra R1): Default non-Invar startup NEVER calls ZanInvarSidebar::Init().
   //    Creating a ZanWindowGroup via GetOrCreateGroup attaches ProfileManagerObserver
@@ -897,6 +1063,10 @@ int main() {
            "P1-1: GetOrCreateGroup observes ProfileManager in default non-Invar mode");
 
     pm.NotifyMarkedForPermanentDeletion(&a);
+    auto* rescued_host = BrowserView::GetBrowserViewForBrowser(&host_a);
+    Expect(rescued_host->toolbar_visibility_calls == std::vector<bool>{true},
+           "rescue restores host toolbar through layout");
+    g_browser_views.erase(&host_a);
     group->DestroyAllMembers();
     Expect(g_non_empty_member_closes == 0 && g_create_browser_calls == 1 &&
                g_created_browsers[0]->model.count() == 2,
@@ -975,6 +1145,10 @@ int main() {
     promoted_bv->GetWidget()->size_constraints_updates = 0;
 
     pm.NotifyMarkedForPermanentDeletion(&a);
+    auto* rescued_host = BrowserView::GetBrowserViewForBrowser(&host_a);
+    Expect(rescued_host->toolbar_visibility_calls == std::vector<bool>{true},
+           "rescue restores host toolbar through layout");
+    g_browser_views.erase(&host_a);
     LiveSidebarsByHost().erase(&host_a);
     Expect(g_denied_create_attempts == 0 && g_create_browser_calls == 0,
            "P1-2: CreateBrowserWindow NEVER called when CreationStatus != kOk");
@@ -1056,10 +1230,11 @@ int main() {
     ZanWindowGroup* group_b = mgr->GetOrCreateGroup(&host_b);
     group_b->active_profile_ = &c;  // Host B is currently showing Member C!
 
+    mgr->active_profile_notifications.erase(&host_b);
     pm.NotifyMarkedForPermanentDeletion(&a);
     Expect(g_create_browser_calls == 0 && host_b.model.count() == 3,
            "P2-2: reused existing Host B with 0 CreateBrowserWindow calls");
-    Expect(group_b->active_profile() == &b && group_b->show_profile_calls == 1,
+    Expect(group_b->active_profile() == &b && mgr->active_profile_notifications[&host_b] == 1,
            "P2-2: switched Host B from Member C back to Profile B so rescued tabs are visible");
     Expect(dst_sb.tab_placements_by_profile_["Profile 1"][1].space_id == "Work",
            "P2-1: implicit tab 1 preserved Space=Work (not General)");

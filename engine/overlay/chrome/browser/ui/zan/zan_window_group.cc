@@ -370,6 +370,20 @@ void ZanWindowGroup::SetHostContentVisible(bool visible) {
   }
 }
 
+void ZanWindowGroup::SetActiveProfile(Profile* profile) {
+  if (active_profile_ == profile) {
+    return;
+  }
+  active_profile_ = profile;
+  // Recompute the host toolbar and member bounds before showing the new owner.
+  if (auto* view = BrowserView::GetBrowserViewForBrowser(host_)) {
+    view->InvalidateLayout();
+    if (auto* widget = view->GetWidget()) {
+      widget->LayoutRootViewIfNecessary();
+    }
+  }
+}
+
 void ZanWindowGroup::HideMember(BrowserWindowInterface* member) {
   if (!member) {
     return;
@@ -484,7 +498,7 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
     if (BrowserWindowInterface* prev = active_member()) {
       HideMember(prev);
     }
-    active_profile_ = target_profile;
+    SetActiveProfile(target_profile);
     SetHostContentVisible(true);
     host_widget->Activate();
     ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
@@ -515,7 +529,7 @@ bool ZanWindowGroup::ShowProfile(Profile* target_profile,
     SetHostContentVisible(false);
   }
 
-  active_profile_ = target_profile;
+  SetActiveProfile(target_profile);
   if (views::Widget* mw = WidgetForBrowser(member)) {
     const gfx::Rect bounds = GetHostContentBoundsInScreen();
     if (!bounds.IsEmpty()) {
@@ -544,7 +558,7 @@ bool ZanWindowGroup::CloseProfileMember(Profile* target_profile) {
   BrowserWindowInterface* member = it->second.get();
   if (active_profile_ == target_profile) {
     HideMember(member);
-    active_profile_ = host_->GetProfile();
+    SetActiveProfile(host_->GetProfile());
     SetHostContentVisible(true);
     ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
         host_, active_profile_);
@@ -651,7 +665,7 @@ void ZanWindowGroup::RescueSurvivingMembers() {
       if (src_model->empty()) {
         members_.erase(member_profile);
         if (active_profile_ == member_profile && host_) {
-          active_profile_ = host_->GetProfile();
+          SetActiveProfile(host_->GetProfile());
         }
         if (views::Widget* mw = WidgetForBrowser(member)) {
           mw->Close();
@@ -674,7 +688,7 @@ void ZanWindowGroup::RescueSurvivingMembers() {
     PromoteMemberShellForBrowser(member);
     members_.erase(member_profile);
     if (active_profile_ == member_profile && host_) {
-      active_profile_ = host_->GetProfile();
+      SetActiveProfile(host_->GetProfile());
     }
   }
 }
@@ -742,7 +756,7 @@ void ZanWindowGroup::OnBrowserClosed(BrowserWindowInterface* browser) {
       Profile* closing_profile = it->first;
       members_.erase(it);
       if (active_profile_ == closing_profile && host_) {
-        active_profile_ = host_->GetProfile();
+        SetActiveProfile(host_->GetProfile());
         SetHostContentVisible(true);
         ZanWindowGroupManager::GetInstance()->NotifyActiveProfileChanged(
             host_, active_profile_);
