@@ -1,0 +1,32 @@
+name: DIAG released Windows sidebar edge
+on:
+  push:
+    branches: [diag/sidebar-edge-045]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture the published Windows 0.4.5 portable
+        shell: pwsh
+        run: |
+          $base = "https://zan-surf.pages.dev/r/"
+          $envelope = Invoke-RestMethod "${base}releases/0.4.5/manifest.json"
+          $manifest = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.signed)) | ConvertFrom-Json
+          $zip = $manifest.platforms.'win32-x64'.archive
+          curl.exe -fsSL --retry 2 "${base}$($zip.url)" -o portable.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash portable.zip).Hash.ToLowerInvariant()
+          if ($hash -ne $zip.sha256 -or $hash -ne 'f69de020be2a2b5846d9d3369a88f56668df0169f8665cccb3a91d69fc0fd12e') { throw "Archive hash mismatch" }
+          7z x portable.zip -oportable -bso0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -q pillow pywin32
+          python ui/scripts/diag/release-edge.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-045-edge
+          path: evidence/
