@@ -1974,6 +1974,135 @@ void TestPrE4_InteractiveActionLoopAndPreHandoffEventGate() {
   std::puts("[PASS] TestPrE4_InteractiveActionLoopAndPreHandoffEventGate");
 }
 
+void TestLuid1_StartupPreferredAdapterDedupAndCrossAdapterFallback() {
+  using namespace zan;
+  uint32_t low = 1u;
+  int32_t high = 1;
+
+  // 1. Disabled GPU, SwiftShader, and all-zero LUID must NOT pin a LUID.
+  PreferredAdapterLuidGate gate;
+  assert(!gate.ShouldApply({false, false, 0x1234u, 0}, &low, &high));
+  assert(low == 0u && high == 0);
+  assert(!gate.ShouldApply({true, true, 0x1234u, 0}, &low, &high));
+  assert(low == 0u && high == 0);
+  assert(!gate.ShouldApply({true, false, 0u, 0}, &low, &high));
+  assert(low == 0u && high == 0);
+
+  // Simulated Invar `win_render.cpp:3343-3371` preferred LUID + 5-min cooldown.
+  constexpr uint64_t kCooldownMs = 300000ULL;
+  struct MockInvarPreferredState {
+    uint32_t pref_low = 0u;
+    int32_t pref_high = 0;
+    bool pref_set = false;
+    uint32_t degraded_low = 0u;
+    int32_t degraded_high = 0;
+    bool degraded_set = false;
+    uint64_t degraded_until_ms = 0;
+    uint32_t actual_device_low = 0u;
+    int32_t actual_device_high = 0;
+    int setter_calls = 0;
+    std::vector<std::string> order;
+
+    void SetPreferred(uint32_t l, int32_t h) {
+      ++setter_calls;
+      pref_low = l;
+      pref_high = h;
+      pref_set = (l != 0u || h != 0);
+      // Mirrors Invar `mb_render_set_preferred_adapter_luid`: unconditionally
+      // clears degraded cooldown on every call.
+      degraded_set = false;
+      degraded_until_ms = 0;
+      order.push_back("set_preferred_luid");
+    }
+    void InitDevice() {
+      order.push_back("zan_invar_init");
+      actual_device_low = pref_set ? pref_low : 1u;
+      actual_device_high = pref_set ? pref_high : 0;
+    }
+    void MarkDegraded(uint32_t l, int32_t h, uint64_t now_ms) {
+      if (pref_set && pref_low == l && pref_high == h) {
+        degraded_low = l;
+        degraded_high = h;
+        degraded_set = true;
+        degraded_until_ms = now_ms + kCooldownMs;
+      }
+    }
+    bool IsDegraded(uint32_t l, int32_t h, uint64_t now_ms) const {
+      return degraded_set && degraded_low == l && degraded_high == h &&
+             now_ms < degraded_until_ms;
+    }
+    bool BridgeAttachCheck(uint32_t req_low, int32_t req_high) const {
+      return actual_device_low == req_low && actual_device_high == req_high;
+    }
+  };
+
+  // 2. Startup binds preferred LUID strictly BEFORE `zan_invar_init()`, and
+  // subsequent same-adapter attaches (2 views) or repeated load checks NEVER
+  // re-call the setter, preserving Invar's 5-minute degraded cooldown.
+  MockInvarPreferredState invar;
+  const LuidSnapshot gpu_a{true, false, 33u, 0};
+  if (gate.ShouldApply(gpu_a, &low, &high)) {
+    invar.SetPreferred(low, high);
+  }
+  invar.InitDevice();
+  assert(invar.order.size() == 2 && invar.order[0] == "set_preferred_luid" &&
+         invar.order[1] == "zan_invar_init");
+  assert(invar.actual_device_low == 33u && invar.actual_device_high == 0);
+
+  invar.MarkDegraded(33u, 0, 1000ULL);
+  assert(invar.degraded_until_ms == 301000ULL);
+  assert(invar.IsDegraded(33u, 0, 1000ULL));
+
+  // Same-LUID gate check + 2 sequential views attaching to adapter 33.
+  assert(!gate.ShouldApply(gpu_a, &low, &high));
+  assert(invar.BridgeAttachCheck(33u, 0));  // View 1 attach (no setter call)
+  assert(invar.BridgeAttachCheck(33u, 0));  // View 2 attach (no setter call)
+  assert(invar.setter_calls == 1);
+  assert(invar.degraded_until_ms == 301000ULL);
+  assert(invar.IsDegraded(33u, 0, 1000ULL));
+
+  // 3. Runtime cross-adapter switch (Chromium moves 33 -> 44 while Invar's live
+  // D3D11 device stays on 33): AttachInvarSurfaceWithLuid does NOT call the
+  // setter; bridge rejects actual(33) != req(44), bounded recovery halts and
+  // falls back safely to legacy HWND.
+  struct CrossAdapterOps {
+    MockInvarPreferredState* invar = nullptr;
+    uint32_t chromium_low = 44u;
+    int attach_attempts = 0;
+    void StopRecoveryTimer() {}
+    void UnbindLostProvider() {}
+    void StartRecoveryTimer(int) {}
+    void BindContextProvider() {}
+    void UnbindContextProvider() {}
+    bool IsContextReady() const { return true; }
+    void RequestInvarRedraw() {}
+    LuidSnapshot QueryChromiumLuid() const { return {true, false, chromium_low, 0}; }
+    bool AttachWithLuid(uint32_t l, int32_t h) {
+      ++attach_attempts;
+      return invar->BridgeAttachCheck(l, h);
+    }
+  };
+  CrossAdapterOps ops{&invar, 44u, 0};
+  TextureSlotCache<int> cache;
+  TextureRecoveryState r;
+  r.ever_presented = true;
+  assert(HandleContextLostForEpoch(cache, r, r.context_epoch, ops));
+  while (r.needs_rebind) {
+    AttemptBoundedRecovery(cache, r, ops);
+  }
+  assert(r.halted);
+  assert(ops.attach_attempts == 2);
+  assert(invar.setter_calls == 1);
+  assert(invar.actual_device_low == 33u && invar.pref_low == 33u);
+  assert(invar.IsDegraded(33u, 0, 1000ULL));
+
+  // Gate still permits updating if a genuinely new LUID is ever applied.
+  assert(gate.ShouldApply({true, false, 44u, 0}, &low, &high));
+  assert(low == 44u && high == 0);
+  std::puts(
+      "[PASS] TestLuid1_StartupPreferredAdapterDedupAndCrossAdapterFallback");
+}
+
 }  // namespace
 
 int main() {
@@ -2005,6 +2134,7 @@ int main() {
   TestPrE2_WheelTranslationShiftHorizontalAndModifiers();
   TestPrE3_CursorMappingAnd100msThrottledVsyncRenewal();
   TestPrE4_InteractiveActionLoopAndPreHandoffEventGate();
+  TestLuid1_StartupPreferredAdapterDedupAndCrossAdapterFallback();
   RunMockLatencyAnd100TabScrollBenchmarks();
   std::puts("ALL_WIN_TEXTURE_EMBED_TESTS_PASS");
   return 0;

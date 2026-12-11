@@ -7,6 +7,10 @@
 
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
+
+#include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
+#include "content/public/browser/gpu_data_manager.h"
+#include "gpu/config/gpu_info.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -95,6 +99,35 @@ bool ZanInvarLoader::EnsureLoaded() {
     // Intentionally never dlclose/FreeLibrary.
     return false;
   }
+
+#if BUILDFLAG(IS_WIN)
+  if (IsWinTextureEmbedEnabled()) {
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_set_preferred_adapter_luid",
+                          &set_preferred_adapter_luid_);
+    if (set_preferred_adapter_luid_) {
+      LuidSnapshot snap;
+      if (auto* gpu = content::GpuDataManager::GetInstance();
+          gpu && gpu->HardwareAccelerationEnabled()) {
+        const gpu::GPUInfo info = gpu->GetGPUInfo();
+        snap.hardware_enabled = true;
+        snap.uses_swiftshader = info.UsesSwiftShader();
+        snap.low = static_cast<uint32_t>(info.active_gpu().luid.LowPart);
+        snap.high = static_cast<int32_t>(info.active_gpu().luid.HighPart);
+      }
+      uint32_t pref_low = 0u;
+      int32_t pref_high = 0;
+      if (preferred_luid_gate_.ShouldApply(snap, &pref_low, &pref_high)) {
+        // Startup-only adapter selection: must run BEFORE `zan_invar_init`
+        // (`mb_embed_start` / `mb_render_init`) so Invar creates its initial
+        // D3D11 device on Chromium's active hardware adapter on hybrid-GPU
+        // Windows systems. Runtime cross-adapter switches while Invar still
+        // holds a live D3D11 device are rejected by `zan_invar_attach_texture`
+        // and fall back safely to the legacy HWND.
+        set_preferred_adapter_luid_(pref_low, pref_high);
+      }
+    }
+  }
+#endif
 
   const int32_t init_rc = init_(ZAN_INVAR_ABI_VERSION);
   if (init_rc <= 0) {

@@ -4,6 +4,7 @@
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/no_destructor.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 
 namespace zan {
 
@@ -69,6 +70,8 @@ class ZanInvarLoader {
   zan_invar_inject_pointer_fn inject_pointer_ = nullptr;
   zan_invar_inject_wheel_fn inject_wheel_ = nullptr;
   zan_invar_get_cursor_fn get_cursor_ = nullptr;
+  zan_invar_set_preferred_adapter_luid_fn set_preferred_adapter_luid_ = nullptr;
+  PreferredAdapterLuidGate preferred_luid_gate_;
   zan_invar_native_view_fn native_view_ = nullptr;
   zan_invar_push_snapshot_fn push_snapshot_ = nullptr;
   zan_invar_invoke_reply_fn invoke_reply_ = nullptr;
