@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Offline unit tests for check-pr-budget.sh 4f Win32 SDK header ordering gate."""
+
+from __future__ import annotations
+
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+CHECKER = ROOT / "ui" / "scripts" / "check_win_sdk_headers.py"
+
+
+def run_checker(files: dict[str, str | bytes]) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory(prefix="zan_win_hdr_gate_") as td:
+        td_path = pathlib.Path(td)
+        for rel, content in files.items():
+            dst = td_path / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                dst.write_bytes(content)
+            else:
+                dst.write_text(content, encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(CHECKER), str(td_path)],
+            capture_output=True,
+            text=True,
+        )
+
+
+def main() -> int:
+    # 1. Repro #346: <knownfolders.h> / <shlobj.h> before <windows.h> must fail with earliest offending header.
+    res = run_checker({
+        "engine/overlay/chrome/browser/ui/zan/zan_updater_bridge.cc": (
+            "#include <knownfolders.h>\n"
+            "#include <shlobj.h>\n"
+            "#include <windows.h>\n"
+        ),
+    })
+    assert res.returncode != 0, "expected failure for #346 repro, got rc=0"
+    assert "knownfolders.h" in res.stderr, f"expected knownfolders.h in stderr, got: {res.stderr!r}"
+    assert "engine/overlay/chrome/browser/ui/zan/zan_updater_bridge.cc" in res.stderr, res.stderr
+
+    # 2. Case-insensitive matching: uppercase <KnownFolders.h> before <Windows.h> fails; <Windows.h> first passes.
+    res_bad_case = run_checker({
+        "engine/overlay/sub/upper_bad.cc": (
+            "#include <KnownFolders.h>\n"
+            "#include <Windows.h>\n"
+        ),
+    })
+    assert res_bad_case.returncode != 0, "expected failure for <KnownFolders.h> before <Windows.h>"
+    assert "KnownFolders.h" in res_bad_case.stderr, res_bad_case.stderr
+
+    res_ok_case = run_checker({
+        "engine/overlay/sub/upper_ok.c": (
+            "#include <Windows.h>\n"
+            "#include <KnownFolders.h>\n"
+            "#include <ShlObj.h>\n"
+        ),
+    })
+    assert res_ok_case.returncode == 0, f"expected pass for uppercase <Windows.h> first, got: {res_ok_case.stderr!r}"
+
+    # 3. Correct ordering (<windows.h> first) passes across .cc/.c/.mm/.h.
+    res_ok = run_checker({
+        "engine/overlay/ok.cc": "#include <windows.h>\n#include <knownfolders.h>\n#include <shlobj.h>\n",
+        "engine/overlay/ok.c": "#include <windows.h>\n#include <d3d11.h>\n#include <dxgi1_6.h>\n",
+        "engine/overlay/ok.mm": "#include <windows.h>\n#include <dcomp.h>\n",
+        "engine/overlay/ok.h": "#include <windows.h>\n#include <shobjidl_core.h>\n",
+    })
+    assert res_ok.returncode == 0, f"expected pass for valid ordering, got: {res_ok.stderr!r}"
+
+    # 4. Missing <windows.h> with only <objbase.h> must fail across .cc/.c/.mm/.h.
+    for ext in ("cc", "c", "mm", "h"):
+        res_missing = run_checker({
+            f"engine/overlay/missing_win.{ext}": "#include <objbase.h>\n",
+        })
+        assert res_missing.returncode != 0, f"expected failure for missing <windows.h> in .{ext}"
+        assert "objbase.h" in res_missing.stderr, res_missing.stderr
+
+    # 5. Commented-out #include <shlobj.h> (line and block comments) must not false-positive.
+    res_comments = run_checker({
+        "engine/overlay/comments_only.cc": (
+            "// #include <shlobj.h>\n"
+            "/*\n"
+            " * Example:\n"
+            "#include <shlobj.h>\n"
+            " */\n"
+            'const char* url = "https://example.com/*not-a-comment*/";\n'
+        ),
+        "engine/overlay/comments_before_win.cc": (
+            "// #include <knownfolders.h>\n"
+            "/* #include <shlobj.h> */\n"
+            "#include <windows.h>\n"
+            "#include <shlobj.h>\n"
+        ),
+    })
+    assert res_comments.returncode == 0, f"expected pass for commented includes, got: {res_comments.stderr!r}"
+
+    # 6. Preprocessor branch scoping and full #if/#elif/#else/#endif confluence.
+    res_branch_after_endif = run_checker({
+        "engine/overlay/branch_after_endif.cc": (
+            "#ifdef _DEBUG\n"
+            "#include <windows.h>\n"
+            "#endif\n"
+            "#include <knownfolders.h>\n"
+        ),
+    })
+    assert res_branch_after_endif.returncode != 0, "expected failure when <windows.h> only in #ifdef _DEBUG"
+    assert "knownfolders.h" in res_branch_after_endif.stderr, res_branch_after_endif.stderr
+
+    res_branch_else = run_checker({
+        "engine/overlay/branch_else.cc": (
+            "#ifdef FOO\n"
+            "#include <windows.h>\n"
+            "#else\n"
+            "#include <knownfolders.h>\n"
+            "#endif\n"
+        ),
+    })
+    assert res_branch_else.returncode != 0, "expected failure when <windows.h> in #ifdef and dep in #else"
+    assert "knownfolders.h" in res_branch_else.stderr, res_branch_else.stderr
+
+    res_branch_confluence_ok = run_checker({
+        "engine/overlay/branch_confluence_ok.cc": (
+            "#ifdef _DEBUG\n"
+            "#include <windows.h>\n"
+            "#else\n"
+            "#include <windows.h>\n"
+            "#endif\n"
+            "#include <knownfolders.h>\n"
+        ),
+    })
+    assert res_branch_confluence_ok.returncode == 0, (
+        f"expected pass when all #ifdef/#else branches include <windows.h>, got: {res_branch_confluence_ok.stderr!r}"
+    )
+
+    res_branch_elif_gap = run_checker({
+        "engine/overlay/branch_elif_gap.cc": (
+            "#ifdef A\n"
+            "#include <windows.h>\n"
+            "#elif B\n"
+            "// missing windows.h here\n"
+            "#else\n"
+            "#include <windows.h>\n"
+            "#endif\n"
+            "#include <knownfolders.h>\n"
+        ),
+    })
+    assert res_branch_elif_gap.returncode != 0, "expected failure when #elif branch omits <windows.h>"
+    assert "knownfolders.h" in res_branch_elif_gap.stderr, res_branch_elif_gap.stderr
+
+    res_branch_same = run_checker({
+        "engine/overlay/branch_same.cc": (
+            "#if BUILDFLAG(IS_WIN)\n"
+            "#include <windows.h>\n"
+            "#include <knownfolders.h>\n"
+            "#endif\n"
+        ),
+    })
+    assert res_branch_same.returncode == 0, f"expected pass for same #if branch, got: {res_branch_same.stderr!r}"
+
+    res_branch_outer = run_checker({
+        "engine/overlay/branch_outer.cc": (
+            "#include <windows.h>\n"
+            "#ifdef FOO\n"
+            "#include <knownfolders.h>\n"
+            "#else\n"
+            "#include <shlobj.h>\n"
+            "#endif\n"
+        ),
+    })
+    assert res_branch_outer.returncode == 0, f"expected pass for outer <windows.h>, got: {res_branch_outer.stderr!r}"
+
+    # 7. UTF-8 BOM handling (both valid and reversed order on first line).
+    res_bom_ok = run_checker({
+        "engine/overlay/bom_ok.cc": b"\xef\xbb\xbf#include <windows.h>\n#include <knownfolders.h>\n",
+    })
+    assert res_bom_ok.returncode == 0, f"expected pass for UTF-8 BOM valid order, got: {res_bom_ok.stderr!r}"
+
+    res_bom_bad = run_checker({
+        "engine/overlay/bom_bad.cc": b"\xef\xbb\xbf#include <knownfolders.h>\n#include <windows.h>\n",
+    })
+    assert res_bom_bad.returncode != 0, "expected failure for UTF-8 BOM reversed order"
+    assert "knownfolders.h" in res_bom_bad.stderr, res_bom_bad.stderr
+
+    # 8. C++ raw strings R"delim(...)delim", double-quoted #include "...", inline block comments, and line splicing.
+    res_raw_fake_win = run_checker({
+        "engine/overlay/raw_fake_win.cc": (
+            'const char* sample = R"delim(\n'
+            "#include <windows.h>\n"
+            ')delim";\n'
+            "#include <knownfolders.h>\n"
+        ),
+    })
+    assert res_raw_fake_win.returncode != 0, "expected failure when <windows.h> is only inside raw string"
+    assert "knownfolders.h" in res_raw_fake_win.stderr, res_raw_fake_win.stderr
+
+    res_raw_fake_dep = run_checker({
+        "engine/overlay/raw_fake_dep.cc": (
+            'const char* sample = u8R"(\n'
+            "#include <knownfolders.h>\n"
+            ')";\n'
+        ),
+    })
+    assert res_raw_fake_dep.returncode == 0, f"expected pass for raw-string fake dep, got: {res_raw_fake_dep.stderr!r}"
+
+    res_quoted_bad = run_checker({
+        "engine/overlay/quoted_bad.cc": (
+            '#include "knownfolders.h"\n'
+            '#include "windows.h"\n'
+        ),
+    })
+    assert res_quoted_bad.returncode != 0, 'expected failure for quoted "knownfolders.h" before "windows.h"'
+    assert "knownfolders.h" in res_quoted_bad.stderr, res_quoted_bad.stderr
+
+    res_quoted_ok = run_checker({
+        "engine/overlay/quoted_ok.cc": (
+            '#include "windows.h"\n'
+            '#include "knownfolders.h"\n'
+        ),
+    })
+    assert res_quoted_ok.returncode == 0, f'expected pass for quoted "windows.h" first, got: {res_quoted_ok.stderr!r}'
+
+    res_inline_comment_bad = run_checker({
+        "engine/overlay/inline_comment_bad.cc": (
+            '#include /* SDK */ "knownfolders.h"\n'
+            '#include "windows.h"\n'
+        ),
+    })
+    assert res_inline_comment_bad.returncode != 0, 'expected failure for #include /* SDK */ "knownfolders.h" before windows.h'
+    assert "knownfolders.h" in res_inline_comment_bad.stderr, res_inline_comment_bad.stderr
+
+    res_inline_comment_ok = run_checker({
+        "engine/overlay/inline_comment_ok.cc": (
+            '#include /* SDK */ "windows.h"\n'
+            '#include /* SDK */ "knownfolders.h"\n'
+        ),
+    })
+    assert res_inline_comment_ok.returncode == 0, f"expected pass for inline-commented windows.h first, got: {res_inline_comment_ok.stderr!r}"
+
+    res_multiline_block_bad = run_checker({
+        "engine/overlay/multiline_block_bad.cc": (
+            "#include /* Windows SDK\n"
+            '            dependency */ "knownfolders.h"\n'
+            "#include <windows.h>\n"
+        ),
+    })
+    assert res_multiline_block_bad.returncode != 0, "expected failure for multiline block comment before knownfolders.h"
+    assert "knownfolders.h" in res_multiline_block_bad.stderr, res_multiline_block_bad.stderr
+
+    res_multiline_block_ok = run_checker({
+        "engine/overlay/multiline_block_ok.cc": (
+            "#include /* Windows SDK\n"
+            '            base */ "windows.h"\n'
+            "#include /* Windows SDK\n"
+            '            dependency */ "knownfolders.h"\n'
+        ),
+    })
+    assert res_multiline_block_ok.returncode == 0, f"expected pass for multiline block comment windows.h first, got: {res_multiline_block_ok.stderr!r}"
+
+    res_splice_bad = run_checker({
+        "engine/overlay/splice_bad.cc": (
+            "#include \\\n"
+            ' "knownfolders.h"\n'
+            '#include "windows.h"\n'
+        ),
+    })
+    assert res_splice_bad.returncode != 0, "expected failure for line-spliced knownfolders.h before windows.h"
+    assert "knownfolders.h" in res_splice_bad.stderr, res_splice_bad.stderr
+
+    res_splice_ok = run_checker({
+        "engine/overlay/splice_ok.cc": (
+            "#include \\\n"
+            ' "windows.h"\n'
+            "#include \\\n"
+            ' "knownfolders.h"\n'
+        ),
+    })
+    assert res_splice_ok.returncode == 0, f"expected pass for line-spliced windows.h first, got: {res_splice_ok.stderr!r}"
+
+    # 9. Real repository passes the standalone Win32 SDK header checker.
+    res_repo = subprocess.run(
+        [sys.executable, str(CHECKER), str(ROOT)],
+        capture_output=True,
+        text=True,
+    )
+    assert res_repo.returncode == 0, f"real repo failed Win32 header check: {res_repo.stderr!r}"
+
+    print("CHECK_PR_BUDGET_WIN_SDK_HEADER_GATE_PASS (9/9 cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
