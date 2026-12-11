@@ -1,0 +1,205 @@
+name: DIAG real browser Sidebar Width
+on:
+  push:
+    branches: [diag/sidebar-width-pointer]
+permissions:
+  contents: read
+jobs:
+  width:
+    runs-on: windows-2022
+    timeout-minutes: 4
+    steps:
+      - name: Verify the published portable archive and start a fresh profile
+        shell: pwsh
+        run: |
+          $base = "https://zan-surf.pages.dev/r/"
+          $envelope = Invoke-RestMethod "${base}releases/0.4.3/manifest.json"
+          $m = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.signed)) | ConvertFrom-Json
+          $zip = $m.platforms.'win32-x64'.archive
+          if ($m.version -ne "0.4.3" -or $zip.url -ne "releases/0.4.3/Zan-0.4.3-win32-x64.zip") { throw "Unexpected release" }
+          curl.exe --fail --silent --show-error --location --retry 2 "${base}$($zip.url)" -o portable.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash portable.zip).Hash.ToLowerInvariant()
+          if ($hash -ne $zip.sha256 -or $hash -ne "8295961d604ee105e56b21ee6bcb30cd324940ac77808f5395d95f10226aa8f1") { throw "Hash mismatch" }
+          7z x portable.zip -oportable -bso0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -q pillow pywin32 websocket-client
+      - name: Drag and measure the sidebar on the runner desktop
+        shell: pwsh
+        run: |
+          @'
+          """Capture the shipped browser with this checkout's UI DLL on the CI desktop."""
+          from contextlib import closing
+          import ctypes
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+          import time
+          
+          from PIL import Image, ImageChops, ImageDraw, ImageGrab
+          import websocket
+          import win32api
+          import win32con as K
+          import win32gui as G
+          import win32process
+          
+          
+          USER = ctypes.windll.user32
+          USER.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+          OUTPUT = Path("evidence")
+          PAGE_WHITE = (255, 255, 255)
+          PAGE_DARK = (32, 38, 45)
+          
+          
+          def wait(description, observe, timeout=6):
+              deadline = time.monotonic() + timeout
+              while time.monotonic() < deadline:
+                  result = observe()
+                  if result:
+                      return result
+                  time.sleep(.08)
+              raise RuntimeError(f"Timed out waiting for {description}")
+          
+          
+          def browser_adapter(profile):
+              endpoint = profile / "DevToolsActivePort"
+              wait("browser GPU diagnostics", endpoint.is_file)
+              port, path = endpoint.read_text().splitlines()[:2]
+              with closing(websocket.create_connection(f"ws://127.0.0.1:{port}{path}",
+                                                       timeout=6, suppress_origin=True)) as ws:
+                  ws.send(json.dumps({"id": 1, "method": "SystemInfo.getInfo"}))
+                  gpu = json.loads(ws.recv())["result"]["gpu"]
+              return {"renderer": gpu["auxAttributes"]["glRenderer"], "devices": gpu["devices"]}
+          
+          
+          def keys(*codes):
+              for code in codes:
+                  win32api.keybd_event(code, 0, 0, 0)
+              for code in reversed(codes):
+                  win32api.keybd_event(code, 0, K.KEYEVENTF_KEYUP, 0)
+          
+          
+          def click(point):
+              win32api.SetCursorPos(point)
+              win32api.mouse_event(K.MOUSEEVENTF_LEFTDOWN, 0, 0)
+              win32api.mouse_event(K.MOUSEEVENTF_LEFTUP, 0, 0)
+          
+          
+          def windows(pid, parent=None, classname=None):
+              found = []
+          
+              def visit(hwnd, _):
+                  if (G.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+                          and (classname is None or G.GetClassName(hwnd) == classname)):
+                      found.append(hwnd)
+          
+              if parent is None:
+                  G.EnumWindows(visit, None)
+              else:
+                  G.EnumChildWindows(parent, visit, None)
+              return found
+          
+          
+          def screen():
+              return ImageGrab.grab().convert("RGB")
+          
+          
+          def measure(hwnd, name):
+              rect = G.GetWindowRect(hwnd)
+              im = screen().crop(rect)
+              im.save(OUTPUT / (name + ".png"))
+              # The selected tab is the broad light row below New Tab. Look through
+              # its straight sides across several scanlines to avoid text and corners.
+              from collections import Counter
+              candidates = []
+              for y in range(130, min(im.height-12, 350)):
+                  ref = im.getpixel((im.width//2, y))
+                  if min(ref) < 240:
+                      continue
+                  xs = [x for x in range(im.width) if im.getpixel((x,y)) == ref]
+                  if len(xs) > im.width*.65:
+                      candidates.append((xs[0], im.width-1-xs[-1]))
+              common = Counter(candidates).most_common(1)
+              if not common or common[0][1] < 4:
+                  raise RuntimeError("Selected row was not measurable")
+              return {"rect":rect,"gaps":common[0][0],"rows":common[0][1]}
+          
+          def drag(start, dx):
+              win32api.SetCursorPos(start)
+              time.sleep(.08)
+              win32api.mouse_event(K.MOUSEEVENTF_LEFTDOWN,0,0)
+              try:
+                  for step in range(1,13):
+                      win32api.SetCursorPos((start[0]+round(dx*step/12),start[1]))
+                      time.sleep(.035)
+              finally:
+                  win32api.mouse_event(K.MOUSEEVENTF_LEFTUP,0,0)
+              time.sleep(.4)
+          
+          def capture():
+              OUTPUT.mkdir(exist_ok=True,parents=True)
+              exe,=Path("portable").rglob("chrome.exe")
+              root=Path(os.environ["RUNNER_TEMP"],"width-profile")
+              page=Path(os.environ["RUNNER_TEMP"],"width.html")
+              page.write_text('<title>Width sample</title><body style="background:#20262d">')
+              dll=next(exe.parent.rglob("zan_invar_shell.dll"))
+              proc=subprocess.Popen([str(exe.resolve()),"--no-first-run","--no-default-browser-check",
+                  "--user-data-dir="+str(root),"--use-angle=d3d11-warp","--ignore-gpu-blocklist",
+                  "--remote-debugging-port=0","--window-size=920,650","--window-position=25,25",page.as_uri()])
+              try:
+                  top=wait("browser",lambda:windows(proc.pid,classname="Chrome_WidgetWin_1"),25)[0]
+                  G.SetWindowPos(top,K.HWND_TOP,25,25,920,650,K.SWP_SHOWWINDOW)
+                  left,upper=G.ClientToScreen(top,(0,0))
+                  def sidebar():
+                      hs=[h for h in windows(proc.pid,top,"mbui") if G.GetWindowRect(h)[3]-G.GetWindowRect(h)[1]>300]
+                      return hs[0] if hs else None
+                  child=wait("docked sidebar",sidebar,20)
+                  time.sleep(1)
+                  data={"platform":"Windows CI / WARP / 96 DPI","dpi":USER.GetDpiForWindow(top),
+                        "adapter":browser_adapter(root),"input":"SetCursorPos + mouse_event left-down/up",
+                        "engineSha256":hashlib.sha256((exe.parent/"chrome.dll").read_bytes()).hexdigest(),
+                        "dllSha256":hashlib.sha256(dll.read_bytes()).hexdigest()}
+                  assert data["dpi"]==96 and "Microsoft Basic Render Driver" in data["adapter"]["renderer"]
+                  def toggle():
+                      keys(K.VK_CONTROL,K.VK_SHIFT,ord("S"))
+                      time.sleep(.7)
+                  def width(row): return row["rect"][2]-row["rect"][0]
+                  def right(row): return (row["rect"][2]+2,(row["rect"][1]+row["rect"][3])//2)
+                  data["before"]=measure(child,"docked-before")
+                  drag(right(data["before"]),64)
+                  data["docked"]=measure(child,"docked-resized")
+                  click((left+650,upper+350))
+                  toggle()
+                  win32api.SetCursorPos((left+2,upper+175))
+                  child=wait("flyout",sidebar,10)
+                  time.sleep(.7)
+                  win32api.SetCursorPos((G.GetWindowRect(child)[0]+32,upper+120))
+                  data["float"]=measure(child,"floating")
+                  drag(right(data["float"]),36)
+                  if sidebar():
+                      data["after"]=measure(child,"after-drag")
+                  else:
+                      screen().save(OUTPUT/"after-drag-hidden.png")
+                  data["checks"]={
+                      "dockedPointerControl":width(data["docked"])-width(data["before"])==64,
+                      "sameInnerWidth":width(data["docked"])-sum(data["docked"]["gaps"])==width(data["float"])-sum(data["float"]["gaps"]),
+                      "symmetric":list(data["float"]["gaps"])==[8,8],
+                      "floatingDrag":bool(data.get("after")) and width(data["after"])-width(data["float"])==36}
+                  (OUTPUT/"checks.json").write_text(json.dumps(data,indent=2))
+                  print(json.dumps(data["checks"]),flush=True)
+                  if not all(data["checks"].values()): raise SystemExit(1)
+              finally:
+                  for h in windows(proc.pid): G.PostMessage(h,K.WM_CLOSE,0,0)
+          
+          capture()
+          '@ | Set-Content -Encoding utf8 sidebar_width.py
+          python sidebar_width.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: width-evidence
+          path: evidence/
+          retention-days: 7
