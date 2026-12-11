@@ -3268,32 +3268,24 @@ pub fn build_omnibox_palette(
       let pal_top = fn() -> Double { shell_palette_top(layer.window_h()) }
 
       let _ = layer.box(fn(anchor_wrap : view::View) -> Unit {
+        let rise = fn() -> (Double, Double, Double) { shell_palette_rise(reveal.shown_on(anchor_wrap)) }
         let _ = anchor_wrap
         .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
         .margin(view::Live::By(fn() { (pal_left(), pal_top(), 0.0, 0.0) }))
         .width(view::Live::By(fn() { Some(pal_w()) }))
         .alpha(view::Live::By(fn() { reveal.shown_on(anchor_wrap) }))
-        .scale(view::Live::By(fn() {
-          if ui::reduced_motion() {
-            1.0
-          } else {
-            let p = reveal.shown_on(anchor_wrap)
-            if p >= MO_SCALE_LANDS { 1.0 } else { 0.975 + 0.025 * p }
-          }
-        }))
+        .scale(view::Live::By(fn() { rise().2 }))
         .offset(view::Live::By(fn() {
-          if ui::reduced_motion() {
-            (SP_0, SP_0)
-          } else {
-            let p = reveal.shown_on(anchor_wrap)
-            if p >= MO_SCALE_LANDS { (SP_0, SP_0) } else { (SP_0, -4.0 * (1.0 - p)) }
-          }
+          let (dx, dy, _) = rise()
+          (dx, dy)
         }))
         .points(view::Live::By(is_open))
 
         let _ = shell_palette_panel(
           anchor_wrap,
           pal_w,
+          rests=fn() { (pal_left(), pal_top()) },
+          enters=rise,
           radius=15.0,
           dark_by=model.dark,
           outer=fn(glass : view::View) -> Unit {

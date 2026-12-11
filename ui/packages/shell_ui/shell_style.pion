@@ -1150,8 +1150,18 @@ pub fn shell_press(face : view::View, pressed : () -> Bool, sink~ : Double = MO_
 
 ///| The rim every floating surface draws (the palettes, panels): Zen's floating URL bar's 0.5pt outline (20% black,
 ///| #4A4A4A dark) and a deep soft shadow (sigma up to 12, 6pt down), held to the room the surface has in its window
-///| (2.5 sigma clear of every edge), so no edge ever cuts it.
-pub fn shell_float_rim(v : view::View, dark_by? : () -> Bool) -> view::View {
+///| where it rests (2.5 sigma clear of every edge), so no edge ever cuts it.
+///| `rests`: its top left in the window, said by the figures that put it there, so its shadow follows whatever moves
+///| it (the window, the sidebar's width) in the frame that does. Never read back from where it was last placed: that
+///| counts the way it comes in by, is a layout behind as the window changes, and is told to nothing when it moves.
+///| `enters`: how far it is drawn off (dx, dy) and how big about its middle on its way in or out; where it has less
+///| room there than at rest its shadow is held to that, for as long as it is on its way.
+pub fn shell_float_rim(
+  v : view::View,
+  rests : () -> (Double, Double),
+  dark_by? : () -> Bool,
+  enters? : () -> (Double, Double, Double),
+) -> view::View {
   let eff_dark = match dark_by {
     Some(f) => f
     None => fn() { lg::is_dark_in(v) }
@@ -1159,14 +1169,32 @@ pub fn shell_float_rim(v : view::View, dark_by? : () -> Bool) -> view::View {
   v
   .edge(view::Live::By(fn() { (0.5, if eff_dark() { 0x4A4A4AFFL } else { 0x00000033L }) }))
   .shadow(view::Live::By(fn() {
-    let _ = v.laid_size_told()
-    let (x, y, w, h) = v.placed_window_now()
-    let side = dmath::min(x, v.window_w() - x - w)
-    let room = dmath::min(side, dmath::min(y + SP_6, v.window_h() - y - h - SP_6))
+    let room = match v.laid_size_told() {
+      Some((w, h)) => {
+        let (x, y) = rests()
+        let (ww, wh) = (v.window_w(), v.window_h())
+        let rest = shell_float_room(x, y, w, h, ww, wh)
+        match enters {
+          Some(f) => {
+            let (dx, dy, s) = f()
+            let drawn = shell_float_room(x + dx + (1.0 - s) * w / 2.0, y + dy + (1.0 - s) * h / 2.0, w * s, h * s, ww, wh)
+            dmath::min(rest, drawn)
+          }
+          None => rest
+        }
+      }
+      None => 0.0
+    }
     let sigma = dmath::clamp((room - 0.5) / 2.5, 0.0, SP_12)
     (sigma, SP_6, if eff_dark() { 0x0000008CL } else { 0x00000040L })
   }))
   .shadow_outside(view::Live::Is(true))
+}
+
+///| How far a box at (`x`, `y`), `w` by `h`, is from the nearest edge of its `ww` by `wh` window, a shadow's SP_6
+///| fall counted.
+fn shell_float_room(x : Double, y : Double, w : Double, h : Double, ww : Double, wh : Double) -> Double {
+  dmath::min(dmath::min(x, ww - x - w), dmath::min(y + SP_6, wh - y - h - SP_6))
 }
 
 ///| Crisp 1pt border for grouped content cards sitting inside popovers/panels so white cards stay sharp.

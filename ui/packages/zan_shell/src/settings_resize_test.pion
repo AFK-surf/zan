@@ -35,12 +35,8 @@ fn cross_strip(t : ui::Tester) -> Bool {
 }
 
 /// What a Settings opened at `w` by `h` draws once `typed` is typed into it and it has come to rest.
-/// (Laid out once more first, a point taller and back: its shell's shadow is as wide as its room in the window was
-/// when it was last laid out, `shell_float_rim`, and one just opened still has its room as it rose into place.)
 fn cross_fresh(id : Int, w : Double, h : Double, dark : Bool, page : String, typed : String) -> String {
   let t = cross_open(id, w, h, dark=dark, page=page)
-  t.resize(w, h + 1.0)
-  t.resize(w, h)
   if typed != "" {
     t.type_text(typed)
   }

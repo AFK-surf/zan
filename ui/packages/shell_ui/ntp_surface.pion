@@ -83,6 +83,7 @@ pub fn build_ntp_surface(
     let _ = shell_palette_panel(
       anchor_wrap,
       pal_w,
+      rests=fn() { (pal_left(), pal_top()) },
       dark_by=model.dark,
       outer=fn(glass : view::View) -> Unit {
         let _ = glass

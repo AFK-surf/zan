@@ -939,9 +939,8 @@ pub fn build_settings_panel(
       close_now,
       fn(dlg_box : view::View, _d : headless::Dialog) -> Unit {
         reveal.grows(dlg_box)
-        let _ = dlg_box.offset(view::Live::By(fn() {
-          if ui::reduced_motion() { (SP_0, SP_0) } else { (SP_0, SK_OPEN_LIFT * (1.0 - reveal.progress_on(dlg_box))) }
-        }))
+        let lift = fn() -> Double { if ui::reduced_motion() { SP_0 } else { SK_OPEN_LIFT * (1.0 - reveal.progress_on(dlg_box)) } }
+        let _ = dlg_box.offset(view::Live::By(fn() { (SP_0, lift()) }))
         // A new session (`open_seq`) reaching a Settings already open follows the same rule as one that opens it
         // (`first_takes` below, run once as the layer opens): at large the filter field takes the focus; at a
         // section the dialog itself does, wherever the focus was (the field: no ring or caret left lit; a
@@ -963,7 +962,12 @@ pub fn build_settings_panel(
         let _ = lg::liquid_dialog_shell_node(
           dlg_box,
           fn(shell : view::View) -> Unit {
-            let _ = shell_float_rim(shell)
+            // (in the middle of its window, as `body` centres it)
+            let _ = shell_float_rim(
+              shell,
+              fn() { ((live_win_w() - dlg_w()) / 2.0, (live_win_h() - dlg_h()) / 2.0) },
+              enters=fn() { (SP_0, lift(), reveal.scale_on(dlg_box)) },
+            )
             let _ = shell
             .width(view::Live::By(fn() { Some(dlg_w()) }))
             .height(view::Live::By(fn() { Some(dlg_h()) }))
