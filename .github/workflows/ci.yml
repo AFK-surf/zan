@@ -23,6 +23,7 @@ jobs:
       installer: ${{ steps.filter.outputs.installer }}
       ui: ${{ steps.filter.outputs.ui }}
       browser: ${{ steps.filter.outputs.browser }}
+      leak_long: ${{ steps.filter.outputs.leak_long }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -914,6 +915,7 @@ jobs:
           PION_QBE: ${{ github.workspace }}/.pion/out/qbe
           PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
           PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+          ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1' || '0' }}
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
