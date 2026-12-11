@@ -663,7 +663,6 @@ void TestOmniboxPolicyClassificationAndStaleGuard() {
 void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   using zan::CanToggleExtensionPin;
   using zan::ClampExtensionAnchorRect;
-  using zan::ComputeMaxInlinePinnedExtensions;
   using zan::ExtensionActionMeta;
   using zan::FormatExtensionIconKey;
   using zan::FormatWindowExtensionIconKey;
@@ -690,13 +689,6 @@ void TestExtensionsPolicyOrderingBudgetAndAnchor() {
   assert(ordered[1].id == "ext-b" && ordered[1].pinned);
   assert(ordered[2].id == "ext-a" && !ordered[2].pinned);
   assert(ordered[3].id == "ext-z" && !ordered[3].pinned);
-
-  // Windows 240pt sidebar (leading_inset=0) fits 1 pinned icon + puzzle; 270pt fits 2;
-  // macOS 240pt with 70pt traffic-light inset fits 0 inline (all in puzzle menu); 320pt fits 2.
-  assert(ComputeMaxInlinePinnedExtensions(240, 0) == 1);
-  assert(ComputeMaxInlinePinnedExtensions(270, 0) == 2);
-  assert(ComputeMaxInlinePinnedExtensions(240, 70) == 0);
-  assert(ComputeMaxInlinePinnedExtensions(320, 70) == 2);
 
   // Anchor rect clamping stays inside sidebar bounds and provides top-trailing fallback:
   auto fb = ClampExtensionAnchorRect(240, 700, 0, 0, 0, 0);

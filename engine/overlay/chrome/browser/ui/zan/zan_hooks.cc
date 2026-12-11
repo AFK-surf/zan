@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -37,14 +38,6 @@ std::map<const BrowserWindowInterface*, bool>& ToolbarHiddenMap() {
 std::map<const BrowserWindowInterface*, RegisteredShortcut>& ShortcutHandlerMap() {
   static base::NoDestructor<
       std::map<const BrowserWindowInterface*, RegisteredShortcut>>
-      map;
-  return *map;
-}
-
-std::map<const BrowserWindowInterface*, std::set<std::string>>&
-DisabledShortcutsMap() {
-  static base::NoDestructor<
-      std::map<const BrowserWindowInterface*, std::set<std::string>>>
       map;
   return *map;
 }
@@ -198,7 +191,6 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
     return;
   }
   ToolbarHiddenMap().erase(browser);
-  DisabledShortcutsMap().erase(browser);
   MemberHostMap().erase(browser);
   for (auto it = MemberHostMap().begin(); it != MemberHostMap().end();) {
     if (it->second == browser) {
@@ -210,27 +202,6 @@ void ClearTopToolbarStateForBrowser(const BrowserWindowInterface* browser) {
   MemberShellPromoters().erase(browser);
   FrameColorMap().erase(browser);
   FrameColorCallbacks().erase(browser);
-}
-
-void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
-                                    std::set<std::string> disabled_actions) {
-  if (!browser) {
-    return;
-  }
-  if (disabled_actions.empty()) {
-    DisabledShortcutsMap().erase(browser);
-  } else {
-    DisabledShortcutsMap()[browser] = std::move(disabled_actions);
-  }
-}
-
-bool IsBrowserShortcutDisabled(const BrowserWindowInterface* browser,
-                               const std::string& action) {
-  if (!browser || action.empty()) {
-    return false;
-  }
-  auto it = DisabledShortcutsMap().find(browser);
-  return it != DisabledShortcutsMap().end() && it->second.contains(action);
 }
 
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface* browser,
@@ -268,9 +239,6 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
   const BrowserWindowInterface* target = GetHostForMemberBrowser(browser);
   if (!target) {
     target = browser;
-  }
-  if (IsBrowserShortcutDisabled(target, action)) {
-    return false;
   }
   auto it = ShortcutHandlerMap().find(target);
   if (it == ShortcutHandlerMap().end() || !it->second.handler) {

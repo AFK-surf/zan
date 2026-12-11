@@ -3,7 +3,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
 
 #include "base/functional/callback.h"
@@ -40,11 +39,6 @@ void UnregisterShortcutHandler(const BrowserWindowInterface* browser,
                                uint64_t token);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface* browser,
                               int command_id);
-
-void SetDisabledShortcutsForBrowser(const BrowserWindowInterface* browser,
-                                    std::set<std::string> disabled_actions);
-bool IsBrowserShortcutDisabled(const BrowserWindowInterface* browser,
-                               const std::string& action);
 
 // Route D single-window multi-Profile membership tracking.
 // Member browsers are reparented as frameless content-area child widgets of a
