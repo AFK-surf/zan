@@ -23,7 +23,8 @@ func main() {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
-	instDir := filepath.Dir(exe)
+	exeDir := filepath.Dir(exe)
+	instDir := exeDir
 
 	strictCurrent := os.Getenv("ZAN_LAUNCHER_STRICT_CURRENT") == "1"
 	appDir, activeDirName, isMachine, err := resolveActiveAppDir(instDir, strictCurrent)
@@ -37,7 +38,7 @@ func main() {
 	chromeExe := filepath.Join(appDir, "chrome.exe")
 	bundledShell := filepath.Join(appDir, "zan-shell")
 	versionFile := filepath.Join(appDir, "zan-version.json")
-	updaterExe := filepath.Join(appDir, "zan-updater.exe")
+	updaterExe := resolveUpdaterExe(exeDir, appDir, isMachine)
 
 	rawCmdLine := platform.GetRawWindowsCommandLine()
 	beforeArgs, _ := platform.SplitWindowsCommandLine(rawCmdLine)

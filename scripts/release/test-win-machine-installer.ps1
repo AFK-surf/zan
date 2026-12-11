@@ -186,7 +186,7 @@ func main() {
   # T5: Clean PF64 install (0.4.6)
   $rc = Invoke-Setup $setup46 "/S"
   Assert-Eq $rc 0 "T5: clean install 0.4.6"
-  foreach ($rel in @("Application\chrome.exe", "Application\zan-version.json", "Application\zan-updater.exe", "ZanLauncher.exe", "zan.ico", ".zan-installed", "Uninstall.exe")) {
+  foreach ($rel in @("Application\chrome.exe", "Application\zan-version.json", "Application\zan-updater.exe", "ZanLauncher.exe", "zan-updater.exe", "zan.ico", ".zan-installed", "Uninstall.exe")) {
     Assert-True (Test-Path (Join-Path $installDir $rel)) "T5: missing $rel"
   }
   Assert-True (-not (Test-Path (Join-Path $installDir "current.json"))) "T5: current.json must not exist"

@@ -116,3 +116,18 @@ func resolveActiveAppDir(instDir string, strictCurrent bool) (string, string, bo
 
 	return "", "", true, fmt.Errorf("Zan installation is incomplete (%s/zan-version.json missing); please re-run Zan Setup", platform.MachineAppDirName)
 }
+
+// resolveUpdaterExe chooses the zan-updater.exe to spawn alongside the running
+// ZanLauncher.exe. In machine layout it checks only the directory containing
+// ZanLauncher.exe itself (never climbing to a parent directory, so a portable
+// folder named "Application" cannot be hijacked by a sibling parent updater),
+// falling back to appDir\zan-updater.exe for SFX/legacy layouts.
+func resolveUpdaterExe(exeDir, appDir string, isMachine bool) string {
+	if isMachine {
+		sibling := filepath.Join(exeDir, "zan-updater.exe")
+		if info, err := os.Stat(sibling); err == nil && !info.IsDir() {
+			return sibling
+		}
+	}
+	return filepath.Join(appDir, "zan-updater.exe")
+}

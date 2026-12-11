@@ -44,7 +44,9 @@ type PendingAppUpdate struct {
 	TreeSHA256       string `json:"treeSha256"`
 	StagedPath       string `json:"stagedPath"`
 	InstallPath      string `json:"installPath"`
-	Method           string `json:"method"` // "delta" or "full"
+	Method           string `json:"method"` // "delta", "full", or "installer"
+	InstallerSHA256  string `json:"installerSha256,omitempty"`
+	EnvelopePath     string `json:"envelopePath,omitempty"`
 	DownloadedBytes  int64  `json:"downloadedBytes"`
 	FullArchiveBytes int64  `json:"fullArchiveBytes"`
 	ReadyAt          string `json:"readyAt"`
