@@ -1849,7 +1849,7 @@ fn ov_update_status_label(u : UpdateStatusState) -> String {
 }
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
-  let kw = "about software update updates check restart download version changelog release notes what's new whats new"
+  let kw = "diagnostics diagnostic export slow frames about software update updates check restart download version changelog release notes what's new whats new"
   let status_label = fn() -> String {
     ov_update_status_label(store.update_status.get())
   }
@@ -1958,6 +1958,8 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
         },
         group=1,
       )
+      shell_ui::shell_settings_rule(g)
+      build_diagnostics_row(g, store)
       shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(
         g,

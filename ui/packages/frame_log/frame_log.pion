@@ -1,0 +1,17 @@
+pub extern "C" fn display_hz(sid : Int) -> Double = "zan_diag_display_hz"
+pub extern "C" fn start() -> Unit = "zan_diag_start"
+pub extern "C" fn frame(seq : Int64, surface : Int, action : Int, work_us : Int, budget_us : Int) -> Unit = "zan_diag_frame"
+extern "C" fn prepare_native(sid : Int, version : Ptr, len : Int, scale : Int, hz : Int) -> Unit = "zan_diag_prepare"
+pub extern "C" fn state(sid : Int) -> Int = "zan_diag_state"
+extern "C" fn message_native(sid : Int) -> Ptr = "zan_diag_message"
+pub extern "C" fn save(sid : Int) -> Unit = "zan_diag_save"
+pub extern "C" fn forget(sid : Int) -> Unit = "zan_diag_forget"
+
+pub fn prepare(sid : Int, version : String, scale : Int, hz : Int) -> Unit {
+  let data = version.to_bytes()
+  prepare_native(sid, bytes_data_ptr(data), data.length(), scale, hz)
+}
+
+pub fn message(sid : Int) -> String {
+  cstr_to_str(message_native(sid))
+}

@@ -1,0 +1,142 @@
+// Native frame callbacks give the work done for a specific embedded surface. Time between
+// callbacks includes intentional rest (Invar sleeps when nothing was invalidated).
+import "frame_log"
+import "hostapi"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+struct FrameSurface {
+  kind : Int
+  mut surface : Int
+  mut action : Int
+  mut action_at : Double
+  mut budget : Int
+  mut hz_at : Double
+}
+
+let diagnostic_surfaces : Map[Int, FrameSurface] = Map::new()
+let diagnostic_frame_id : signals::Ref[Int64] = signals::ref_new(0L)
+
+fn diagnostic_attach(wid : Int, kind : String) -> Unit {
+  if diagnostic_surfaces.contains(wid) { return }
+  let code = if kind == "sidebar" { 1 } else if kind == "overlay" { 2 }
+             else if kind == "ntp" { 5 } else if kind == "toast" { 6 } else { 0 }
+  diagnostic_surfaces[wid] = FrameSurface::{kind: code, surface: code, action: 9, action_at: hostapi::now(),
+    budget: 16667, hz_at: -1000.0}
+}
+
+fn diagnostic_mark(s : FrameSurface, action : Int) -> Unit {
+  s.action = action
+  s.action_at = hostapi::now()
+}
+
+// Observe context only when a source signal changes. Scrolling a stable sidebar
+// does not need to inspect the active tab, menu, dimensions or overlay intent.
+fn diagnostic_root(wid : Int, root : view::View, kind : String) -> Unit {
+  diagnostic_attach(wid, kind)
+  guard diagnostic_surfaces.get(wid) is Some(s) else { return }
+  root.reacts(fn() { root.window() }, fn(_) { diagnostic_mark(s, 8) }, at_start=false)
+  guard stores_by_wid.get(wid) is Some(store) else { return }
+  if s.kind == 1 {
+    root.reacts(fn() { store.active_tab_id.get() }, fn(_) { diagnostic_mark(s, 1) }, at_start=false)
+    root.reacts(fn() { store.sidebar_width.get() }, fn(_) { diagnostic_mark(s, 4) }, at_start=false)
+    root.reacts(fn() { store.context_menu_kind.get() != "" || store.extensions_menu_open.get() },
+      fn(open) {
+        s.surface = if open { 3 } else { 1 }
+        diagnostic_mark(s, if open { 2 } else { 3 })
+      }, at_start=false)
+  } else if s.kind == 2 {
+    root.reacts(fn() {
+      if !store.overlay_open.get() { 0 } else if store.overlay_intent.get() == "settings" { 4 }
+      else if store.overlay_scope.get() == "tabs" { 8 } else if store.overlay_intent.get() == "command" { 2 }
+      else { 7 }
+    }, fn(surface) {
+      s.surface = surface
+      if surface == 2 || surface == 4 { diagnostic_mark(s, if surface == 4 { 6 } else { 7 }) }
+    }, at_start=true)
+  }
+}
+
+fn diagnostic_budget(hz : Double) -> Int {
+  let rate = if hz >= 1.0 && hz <= 1000.0 { hz } else { 60.0 }
+  (1000000.0 / rate).round().to_int()
+}
+
+fn diagnostic_late(ms : Double, budget : Int) -> Bool {
+  ms * 1000.0 >= budget.to_double() + 0.5
+}
+
+fn diagnostic_observe(stats : ui::FrameStats) -> Unit {
+  diagnostic_frame_id.v += 1L
+  // Even the highest accepted display rate has a 1 ms budget.
+  if stats.total_ms < 1.0 { return }
+  guard diagnostic_surfaces.get(stats.wid) is Some(s) else { return }
+  if stats.frame_at_ms < s.hz_at || stats.frame_at_ms - s.hz_at >= 500.0 {
+    s.budget = diagnostic_budget(frame_log::display_hz(stats.wid))
+    s.hz_at = stats.frame_at_ms
+  }
+  if !diagnostic_late(stats.total_ms, s.budget) { return }
+  if s.surface == 0 || hostapi::frame_unpresented() { return }
+  let elapsed = hostapi::now() - s.action_at
+  let action = if elapsed >= 0.0 && elapsed <= stats.total_ms + 32.0 { s.action } else { 0 }
+  let work = if stats.total_ms > 2147483.0 { 2147483000 } else { (stats.total_ms * 1000.0).round().to_int() }
+  frame_log::frame(diagnostic_frame_id.v, if action == 3 { 3 } else { s.surface }, action, work, s.budget)
+}
+
+fn diagnostic_begin() -> Unit {
+  frame_log::start()
+  let _ = ui::on_frame_stats(diagnostic_observe)
+}
+
+fn diagnostic_detach(wid : Int) -> Unit {
+  diagnostic_surfaces.remove(wid)
+  frame_log::forget(wid)
+}
+
+fn diagnostic_wait(row : view::View, sid : Int, label : signals::Signal[String], phase : signals::Signal[Int]) -> Unit {
+  let state = frame_log::state(sid)
+  if state == 0 || state == 2 {
+    let _ = row.at_moment(row.cause_at() + 50.0, fn() { diagnostic_wait(row, sid, label, phase) })
+  } else {
+    label.set(frame_log::message(sid))
+    phase.set(state)
+  }
+}
+
+fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
+  let phase = signals::signal(-2)
+  let summary = signals::signal("")
+  shell_ui::shell_settings_row(g, "file-filled", "Local diagnostics", fn(tr : view::View) -> Unit {
+    let name = fn() -> String {
+      let p = phase.get()
+      if p == 1 { "Save file…" } else if p == 0 { "Preparing…" } else if p == 2 { "Saving…" } else { "Preview export" }
+    }
+    let _ = tr.owns(fn() { if phase.untracked() != -2 { frame_log::forget(store.surface_id) } })
+    let _ = shell_ui::shell_text_btn(tr, name, fn() {
+      let p = phase.untracked()
+      if p == 0 || p == 2 { return }
+      if p == 1 {
+        phase.set(2)
+        frame_log::save(store.surface_id)
+      } else {
+        phase.set(0)
+        let ver = store.update_status.untracked().current_version
+        frame_log::prepare(store.surface_id, ver, (100.0 * tr.pixel_scale()).round().to_int(),
+                           frame_log::display_hz(store.surface_id).round().to_int())
+      }
+      diagnostic_wait(tr, store.surface_id, summary, phase)
+    }, text_by=name)
+  }, group=1)
+  g.show(fn() { summary.get() != "" }, at_once=true, fn(box : view::View) -> Unit {
+    let _ = box.padding((12.0, 8.0, 12.0, 10.0))
+    diagnostic_summary(box, fn() { summary.get() })
+  })
+}
+
+
+fn diagnostic_summary(box : view::View, text : () -> String) -> Unit {
+  let _ = <ui::Text in={box} size={12.0} wrap color_by=>{lg::surface_in(box).ink} text_by=>{text()} />
+}
