@@ -664,6 +664,9 @@ def run_post_layout_radii_timing_probe(td: pathlib.Path, sanitize: list[str]) ->
     la_end = apply_src.index("      }`,", la_start) + len("      }")
     tabbed_layout_snippet = apply_src[la_start:la_end]
 
+    shell_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc").read_text()
+    radius_body = shell_src[shell_src.index("void ZanShellView::SetFlyoutLayoutActive("):
+                            shell_src.index("bool ZanShellView::IsPointInDraggableRegion(")]
     probe = r'''
 #include <algorithm>
 #include <array>
@@ -720,17 +723,32 @@ inline constexpr int kZanShellViewId = 42;
 bool IsShellEnabled() { return true; }
 bool IsMemberBrowser(const void*) { return false; }
 
+struct MockSidebar {
+  int top = 0, bottom = 0;
+  void SetFlyoutCornerRadii(int t, int b) { top = t; bottom = b; }
+};
+}  // namespace zan
+namespace gfx {
+struct RoundedCornersF { int tl, tr, br, bl; };
+}
+struct ShadowFrameView {
+  gfx::RoundedCornersF seen{};
+  void SetShadowCornerRadii(gfx::RoundedCornersF r) { seen = r; }
+};
+#define BUILDFLAG(flag) 1
+namespace zan {
 class ZanShellView {
  public:
-  bool flyout_layout_active() const { return active_; }
+  bool flyout_layout_active() const { return flyout_layout_active_; }
   bool GetVisible() const { return visible_; }
-  void SetFlyoutLayoutActive(bool a) { active_ = a; }
-  void SetFlyoutCornerRadii(int t, int b) { top_ = t; bottom_ = b; }
-  bool active_ = true;
-  bool visible_ = true;
-  int top_ = 0;
-  int bottom_ = 0;
+  void SetFlyoutLayoutActive(bool, ShadowFrameView*);
+  void SetFlyoutCornerRadii(int, int, ShadowFrameView*);
+  bool flyout_layout_active_ = true, visible_ = true;
+  int flyout_top_corner_radius_dip_ = 0, flyout_bottom_corner_radius_dip_ = 0;
+  MockSidebar sidebar;
+  MockSidebar* invar_sidebar_ = &sidebar;
 };
+''' + radius_body + r'''
 }  // namespace zan
 
 struct Corners {
@@ -771,6 +789,8 @@ struct FloatingCornerView {
 
 struct VtsView {
   CustomCornersBackground bg;
+  ShadowFrameView shadow;
+  ShadowFrameView* shadow_frame() { return &shadow; }
   zan::ZanShellView shell;
   int min_w = 0;
   gfx::Size GetMinimumSize() const { return {min_w, 0}; }
@@ -790,10 +810,10 @@ struct BrowserViewHarness {
   FloatingCornerView* vertical_tab_strip_top_corner_ = &top_corner;
   FloatingCornerView* vertical_tab_strip_bottom_corner_ = &bottom_corner;
   RawBrowser browser_;
-  void RunFrame(Corners next_bg_radii) {
+  void RunFrame(Corners next_bg_radii, bool floating = true) {
     top_corner.visible = true;
     bottom_corner.visible = true;
-    vts.shell.SetFlyoutLayoutActive(true);
+    vts.shell.SetFlyoutLayoutActive(floating, vts.shadow_frame());
     vts.bg.current = next_bg_radii;
 ''' + post_layout_snippet + r'''
   }
@@ -879,7 +899,8 @@ int main() {
     bv.vts.bg.current = {12, 0};
     for (Corners next : std::array<Corners, 2>{{{12, 6}, {12, 12}}}) {
       bv.RunFrame(next);
-      assert(bv.vts.shell.top_ == next.top && bv.vts.shell.bottom_ == next.bottom);
+      assert(bv.vts.shell.sidebar.top == std::max(12, next.top));
+      assert(bv.vts.shell.sidebar.bottom == std::max(12, next.bottom));
       assert(bv.top_corner.layer_.opacity == 0.0f && bv.bottom_corner.layer_.opacity == 0.0f);
       assert(!bv.vts.bg.visible);
     }
@@ -890,9 +911,28 @@ int main() {
       bv.RunFrame({0, 0});
     }
     assert(bv.top_corner.visibility_changes == 0 && bv.bottom_corner.visibility_changes == 0);
+    // kExpand starts before kBottomCorner loses its negative value. The
+    // shadow is still visible as its own opacity animates out.
+    bv.RunFrame({18, 14});
+    const auto& card = bv.vts.shell.sidebar;
+    const auto& shadow = bv.vts.shadow.seen;
+    assert(card.top == 18 && card.bottom == 14);
+    assert(shadow.tl == card.top && shadow.tr == card.top &&
+           shadow.bl == card.bottom && shadow.br == card.bottom);
+
+    // Pinning updates both surfaces immediately, before the next layout.
+    bv.vts.shell.SetFlyoutLayoutActive(false, bv.vts.shadow_frame());
+    assert(card.top == 0 && card.bottom == 0);
+    assert(shadow.tl == 0 && shadow.tr == 0 && shadow.bl == 0 && shadow.br == 0);
+    for (int stock_radius : {8, 6, 4, 2, 0}) {
+      bv.RunFrame({stock_radius, stock_radius}, false);
+      assert(card.top == 0 && card.bottom == 0);
+      assert(shadow.tl == card.top && shadow.tr == card.top &&
+             shadow.bl == card.bottom && shadow.br == card.bottom);
+    }
     bv.vts.shell.visible_ = false;
-    bv.RunFrame({12, 12});
-    assert(bv.vts.shell.top_ == 0 && bv.vts.shell.bottom_ == 0);
+    bv.RunFrame({12, 12}, false);
+    assert(bv.vts.shell.sidebar.top == 0 && bv.vts.shell.sidebar.bottom == 0);
   }
 
   // 2) Full 256+ case BrowserViewTabbedLayoutImpl pre-intersection matrix:
@@ -1958,7 +1998,7 @@ struct ZanShellView {
   bool flyout_active = false;
   gfx::Rect rect{0, 0, 0, 0};
   int reserved_top_caption_height() const { return 0; }
-  void SetFlyoutLayoutActive(bool a) { flyout_active = a; }
+  void SetFlyoutLayoutActive(bool a, void*) { flyout_active = a; }
   void SetFlyoutCornerRadii(int, int) {}
   void SetVisible(bool v) { visible = v; }
   void SetBoundsRect(gfx::Rect r) { rect = r; }
@@ -2088,6 +2128,7 @@ class VerticalTabStripRegionView {
     return std::min(preferred, window_cap);
   }
 
+  void* shadow_frame() { return nullptr; }
   // --- Model plumbing ------------------------------------------------------
   bool IsCollapseButtonHovered() const { return pointer_on_hidden_collapse_button; }
   bool IsMouseHovered() const { return pointer_in_region; }

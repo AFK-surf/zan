@@ -345,6 +345,16 @@ struct TrailingCornerRadiiDip {
   int bottom = 0;
 };
 
+inline TrailingCornerRadiiDip FlyoutCardRadii(bool floating,
+                                             int top_radius_dip,
+                                             int bottom_radius_dip) {
+  if (!floating) {
+    return {};
+  }
+  return {std::max(top_radius_dip, kZanFlyoutMinCornerRadiusDip),
+          std::max(bottom_radius_dip, kZanFlyoutMinCornerRadiusDip)};
+}
+
 // Extracts the physical trailing-edge (top & bottom) corner radii from a
 // `views::Background::GetRoundedCornerRadii()` value (which already mirrors
 // corners for RTL).
@@ -438,20 +448,10 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
   const int v_inset = is_flying_out ? FlyoutCardVerticalInsetDip(shell_h) : 0;
   const int final_y = safe_top + v_inset;
   const int final_h = shell_h - 2 * v_inset;
-  const int top_r =
-      is_flying_out
-          ? (flyout_top_radius_dip > kZanFlyoutMinCornerRadiusDip
-                 ? flyout_top_radius_dip
-                 : kZanFlyoutMinCornerRadiusDip)
-          : 0;
-  const int bottom_r =
-      is_flying_out
-          ? (flyout_bottom_radius_dip > kZanFlyoutMinCornerRadiusDip
-                 ? flyout_bottom_radius_dip
-                 : kZanFlyoutMinCornerRadiusDip)
-          : 0;
-  return SidebarShellLayout{true, slide_x, final_y, full_w, final_h, top_r,
-                            bottom_r};
+  const auto radii = FlyoutCardRadii(is_flying_out, flyout_top_radius_dip,
+                                     flyout_bottom_radius_dip);
+  return SidebarShellLayout{true, slide_x, final_y, full_w, final_h, radii.top,
+                            radii.bottom};
 }
 
 // Occupied docked width reported to overlay surfaces (Command Bar / Omnibox /

@@ -14,6 +14,7 @@
 #include "ui/views/view.h"
 
 class BrowserWindowInterface;
+class ShadowFrameView;
 
 namespace gfx {
 class Point;
@@ -60,9 +61,11 @@ class ZanShellView : public views::View {
 
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
-  void SetFlyoutLayoutActive(bool active) { flyout_layout_active_ = active; }
+  void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
-  void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
+  void SetFlyoutCornerRadii(int top_radius_dip,
+                            int bottom_radius_dip,
+                            ShadowFrameView* shadow);
   bool ResizeSidebarToWidth(int width);
   views::View* PrepareExtensionPopupAnchor(int x, int y, int w, int h);
   views::View* GetExtensionPopupAnchor() const;

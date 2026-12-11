@@ -372,6 +372,10 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V6", (src) =
       "frame_build_gn:multi_contents_view_deps"
     );
   }
+  const tabbedLayoutEnd = '}\n\nsource_set("browser_frame_view") {';
+  out = replaceOnce(out, tabbedLayoutEnd,
+      '  deps += [ "//chrome/browser/ui/zan:zan_switches" ]\n' + tabbedLayoutEnd,
+      "frame_build_gn:flyout_shadow_policy");
   return out;
 });
 
@@ -1050,17 +1054,13 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
         uncollapsed_width(), tabs::kVerticalTabStripDefaultUncollapsedWidth,
         is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0);
     if (!shell_layout.visible) {
-      zan_shell->SetFlyoutLayoutActive(false);
-      zan_shell->SetFlyoutCornerRadii(0, 0);
+      zan_shell->SetFlyoutLayoutActive(false, shadow_frame());
       zan_shell->SetVisible(false);
       zan_shell->SetBoundsRect(gfx::Rect());
       resize_area_->SetVisible(false);
       return;
     }
-    zan_shell->SetFlyoutLayoutActive(flying_out);
-    if (!flying_out) {
-      zan_shell->SetFlyoutCornerRadii(0, 0);
-    }
+    zan_shell->SetFlyoutLayoutActive(flying_out, shadow_frame());
     zan_shell->SetBoundsRect(gfx::Rect(shell_layout.x, shell_layout.y,
                                        shell_layout.w, shell_layout.h));
     zan_shell->SetVisible(true);
@@ -1648,7 +1648,8 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
               radii->lower_left(), base::i18n::IsRTL());
         }
       }
-      zan_shell->SetFlyoutCornerRadii(flyout_radii.top, flyout_radii.bottom);
+      zan_shell->SetFlyoutCornerRadii(flyout_radii.top, flyout_radii.bottom,
+                                      vertical_tab_strip_region_view_->shadow_frame());
     }
   }`;
 
@@ -4842,9 +4843,9 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
 // Align M159's kClipAndSingleReflow unclipped_contents_region with Zan's 0-DIP
 // collapsed VerticalTabStrip width and fractional-DPI content overlap BEFORE
 // SidePanel/shadow_box insets and BEFORE contents_layout.bounds.Intersect().
-// Leaves macOS kRelayoutEveryFrame completely untouched and requires 0 new
-// includes or BUILD.gn deps (VerticalTabStripRegionView::GetMinimumSize().width()
-// already returns 0 in Zan shell mode and 56 in --disable-zan-shell mode).
+// VerticalTabStripRegionView::GetMinimumSize().width() returns 0 in Zan shell
+// mode and 56 in --disable-zan-shell mode. Windows uses the same trailing
+// corner geometry for the hover shadow and the child window.
 patchFile(
   "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc",
   "ZAN_VTS_ZERO_DIP_SINGLE_REFLOW_V2",
@@ -4854,6 +4855,24 @@ patchFile(
       "#include <algorithm>",
       "#include <algorithm>\n#include <array>",
       "tabbed_layout:include_array"
+    );
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#if BUILDFLAG(IS_WIN)\n#include "chrome/browser/ui/zan/zan_switches.h"\n#endif',
+      "tabbed_layout:flyout_shadow_includes"
+    );
+    out = replaceOnce(
+      out,
+      "      shadow_frame->SetShadowCornerRadius(vertical_tabs_bottom_corner_size);",
+      `#if BUILDFLAG(IS_WIN)
+      // ZanShellView sets both radii after this frame's layout has resolved.
+      if (!views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId))
+#endif
+      {
+        shadow_frame->SetShadowCornerRadius(vertical_tabs_bottom_corner_size);
+      }`,
+      "tabbed_layout:flyout_shadow_radii"
     );
     out = replaceOnce(
       out,
