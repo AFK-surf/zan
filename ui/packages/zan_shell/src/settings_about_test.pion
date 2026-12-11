@@ -35,11 +35,11 @@ fn about_open(
 }
 
 /// The foot of the content pane (the dialog's glass shell keeps 8pt round it), and the foot of About's last row
-/// ("Inspired by", a 44pt row with its label middled in it).
+/// ("Source", a 44pt row with its label middled in it).
 fn about_feet(t : ui::Tester, tag : String) -> (Double, Double) {
   let (_, dy, _, dh) = t.get(view::Role::Dialog, label="Settings").rect
-  let last = t.rect_of("Inspired by")
-  debug_assert(last is Some(_), "\{tag}: About's last row (\"Inspired by\") must be laid out, or nothing here is measured")
+  let last = t.rect_of("Source")
+  debug_assert(last is Some(_), "\{tag}: About's last row (\"Source\") must be laid out, or nothing here is measured")
   let (_, ly, _, lh) = last.unwrap_or((0.0, 0.0, 0.0, 0.0))
   (dy + dh - 8.0, ly + lh / 2.0 + 22.0)
 }
@@ -53,7 +53,21 @@ test "Settings About shows whole in its default dialog with its 24pt foot margin
       // 1. A desktop window with room for the dialog's whole height: About ends above the pane's foot.
       let t = about_open(id, dark, state, 1280.0, 900.0)
       let (pane_foot, row_foot) = about_feet(t, tag)
-      debug_assert(t.find("Inspired by") is Some(_), "\{tag}: About's last row is drawn")
+      guard t.rect_of("License") is Some((_, ly, _, lh)) else { panic("missing License row") }
+      let top = ly + lh / 2.0 - 22.0
+      let mut cards = 0
+      for card in t.drawn() {
+        if card.y == top && card.y + card.h == row_foot && card.clips && card.radius == 12.0 {
+          cards += 1
+          debug_assert(card.h == 89.0, "two 44pt rows and one 1pt separator")
+          let mut rules = 0
+          for n in t.semantics() {
+            if n.role == view::Role::Separator && n.rect == (card.x, top + 44.0, card.w, 1.0) { rules += 1 }
+          }
+          debug_assert(rules == 1, "one full-width rule between License and Source")
+        }
+      }
+      debug_assert(cards == 1, "License and Source share one 12pt rounded card")
       debug_assert(
         row_foot + 24.0 <= pane_foot + 0.5,
         "\{tag}: About's last row must show whole with its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})",
@@ -214,7 +228,7 @@ test "An open Settings follows each new session's focus rule both ways: About ->
   debug_assert(filter().value == "", "at large -> About: the new session starts with an empty filter, got '\{filter().value}'")
   t.type_text("zz")
   debug_assert(filter().value == "", "at large -> About: typing must not filter About, got '\{filter().value}'")
-  debug_assert(t.find("Inspired by") is Some(_), "at large -> About: About is shown, unfiltered")
+  debug_assert(t.find("Source") is Some(_), "at large -> About: About is shown, unfiltered")
   // (the keyboard still reaches the field: the first Tab lands on it)
   t.tab()
   t.run_for(300.0)
@@ -298,11 +312,11 @@ test "An open Settings follows each new session's focus rule both ways: About ->
       None => "none"
     }
     debug_assert(after == "Settings", "\{w}pt, at large (focus on General) -> About: the focus goes to the dialog itself, got '\{after}'")
-    debug_assert(tb.find("Inspired by") is Some(_), "\{w}pt: About is shown")
+    debug_assert(tb.find("Source") is Some(_), "\{w}pt: About is shown")
     tb.key(ui::key_enter)
     tb.run_for(300.0)
     tb.draw()
-    debug_assert(tb.find("Inspired by") is Some(_), "\{w}pt: Enter after the About session must not press General and leave About")
+    debug_assert(tb.find("Source") is Some(_), "\{w}pt: Enter after the About session must not press General and leave About")
     tb.tab()
     tb.run_for(300.0)
     tb.draw()

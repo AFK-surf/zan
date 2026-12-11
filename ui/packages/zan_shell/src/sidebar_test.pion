@@ -5655,7 +5655,7 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   t.dispose()
 }
 
-test "Settings About: Release Notes What's New opens changelog tab and Inspired by credits Arc & Zen Browser" {
+test "Settings About: Release Notes What's New opens changelog tab and the project card only lists License and Source" {
   let calls : Array[String] = []
   let store = SidebarStore::new(16201, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
   lg::set_dark(Some(false))
@@ -5664,7 +5664,6 @@ test "Settings About: Release Notes What's New opens changelog tab and Inspired 
   ))
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=760.0, h=640.0, theme=lg::ui_theme)
   t.run_for(250.0)
-  // Filter by exact visible labels ("What's New", "Inspired by", "Arc & Zen Browser") -> routes directly to About with zero empty state!
   t.click(view::Role::TextField, label="Filter Settings")
   t.type_text("What's New")
   t.draw()
@@ -5678,22 +5677,29 @@ test "Settings About: Release Notes What's New opens changelog tab and Inspired 
     false
   }
   debug_assert(has_drawn("Release") && has_drawn("Notes") && !has_drawn("No matching"), "exact filter 'What's New' matches About Release Notes")
+  for removed in ["Inspired", "Zen", "Inspired by", "Arc & Zen Browser"] {
+    t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+    t.type_text(removed)
+    t.draw()
+    debug_assert(has_drawn("No matching"), "removed credit must not match Settings search: " + removed)
+  }
+  // "Arc" also matches "search" in General. The matching category stays usable.
   t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
-  t.type_text("Inspired by")
+  t.type_text("Arc")
   t.draw()
-  debug_assert(has_drawn("Arc") && has_drawn("Zen") && !has_drawn("No matching"), "exact filter 'Inspired by' matches About homage row")
-  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
-  t.type_text("Arc & Zen Browser")
+  debug_assert(t.query(view::Role::Button, label="Open Chromium Settings") is Some(_), "Arc matches General search settings")
+  t.click(view::Role::Button, label="About")
   t.draw()
-  debug_assert(has_drawn("Arc") && has_drawn("Zen") && !has_drawn("No matching"), "exact filter 'Arc & Zen Browser' matches About homage row")
+  debug_assert(has_drawn("No matching") && !has_drawn("License") &&
+    !has_drawn("Release") && !has_drawn("MIT"), "Arc must not match About or draw its project card")
+  t.click(view::Role::TextField, label="Filter Settings")
   t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
   t.type_text("changelog")
   t.draw()
   debug_assert(has_drawn("Release") && has_drawn("Notes"), "About shows Release Notes row")
-  debug_assert(has_drawn("Arc") && has_drawn("Zen"), "About credits Arc & Zen Browser")
   for fault in t.contrast_faults() {
     debug_assert(
-      !fault.contains("Release") && !fault.contains("What's New") && !fault.contains("Inspired") && !fault.contains("Arc") && !fault.contains("Zen"),
+      !fault.contains("Release") && !fault.contains("What's New"),
       "new Settings About rows must have 0 text contrast faults in Light: " + fault,
     )
   }
@@ -5707,6 +5713,8 @@ test "Settings About: Release Notes What's New opens changelog tab and Inspired 
   t.click(view::Role::Button, label="About")
   t.draw()
   t.run_for(250.0)
+  debug_assert(t.find("License") is Some(_) && t.find("Source") is Some(_), "About shows License and Source")
+  debug_assert(t.find("Inspired by") is None && t.find("Arc & Zen Browser") is None, "About omits the inspiration credit")
   let df = t.contrast_faults()
   debug_assert(df.length() == 0, "Settings About Dark contrast == 0: " + df.join(" | "))
   calls.clear()
