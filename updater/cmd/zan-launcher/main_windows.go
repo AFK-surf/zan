@@ -88,6 +88,10 @@ func main() {
 		os.Exit(exitCodeEngineEarlyCrash)
 	}
 
+	if isMachine {
+		platform.CleanupLegacyPerUserInstall(instDir, userDataDir)
+	}
+
 	if _, err := os.Stat(updaterExe); err == nil {
 		if usedLayerA && incremented {
 			spawnDetachedWindows(updaterExe,
