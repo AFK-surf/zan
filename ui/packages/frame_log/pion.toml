@@ -1,0 +1,20 @@
+[package]
+name = "frame_log"
+version = "0.1.0"
+license = "MIT"
+
+[link.macos]
+c_sources = ["desktop_mac.mm"]
+cc_flags = ["-std=c++17", "-O2", "-fobjc-arc"]
+libs = ["c++"]
+frameworks = ["AppKit"]
+
+[link.windows]
+c_sources = ["desktop_win.cpp"]
+cc_flags = ["-std=c++17", "-O2"]
+libs = ["comdlg32", "shell32", "advapi32"]
+
+[link.linux]
+c_sources = ["desktop_linux.cpp"]
+cc_flags = ["-std=c++17", "-O2"]
+libs = ["stdc++", "pthread"]

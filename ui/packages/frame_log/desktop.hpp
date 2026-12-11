@@ -1,0 +1,151 @@
+#pragma once
+#include "frame_store.hpp"
+#include <functional>
+
+namespace frame_log {
+fs::path user_data_dir();
+std::string os_version();
+fs::path choose_destination(int sid);
+bool save_atomically(const fs::path& path, const std::string& data);
+
+// User actions and frame writes are sequenced here, so Preview includes all the writes
+// queued before the click. No disk/JSON work is done while holding the UI-facing lock.
+struct Preview {
+  int state = 0;  // 0 preparing, 1 ready, 2 saving, 3 saved, -1 failed
+  std::shared_ptr<const Snapshot> snapshot;
+  std::string message;
+};
+class Recorder {
+ public:
+  Recorder() { std::thread([this] { run(); }).detach(); }
+
+  void frame(Frame frame) {
+    std::lock_guard<std::mutex> guard(lock_);
+    if (queue_.size() >= kQueueLimit) {
+      ++lost_;
+      return;
+    }
+    queue_.push_back([this, frame](Store& store) {
+      try { store.append(frame, now_ms()); }
+      catch (const std::exception&) {
+        std::lock_guard<std::mutex> guard(lock_);
+        ++lost_;
+      }
+    });
+    wake_.notify_one();
+  }
+
+  void prepare(int sid, std::string version, int scale, int hz) {
+    std::lock_guard<std::mutex> guard(lock_);
+    auto request = std::make_shared<Preview>();
+    slots_.at(sid) = request;
+    queue_.push_back([this, request, version, scale, hz](Store& store) {
+      std::shared_ptr<const Snapshot> snapshot;
+      try {
+        uint64_t lost;
+        { std::lock_guard<std::mutex> guard(lock_); lost = lost_; }
+        snapshot = std::make_shared<Snapshot>(store.snapshot(now_ms(), version, os_version(), scale, hz, lost));
+      } catch (const std::exception&) {}
+      std::lock_guard<std::mutex> guard(lock_);
+      request->snapshot = snapshot;
+      request->state = snapshot ? 1 : -1;
+      request->message = snapshot ? snapshot->summary : "Local diagnostics could not be read.";
+    });
+    wake_.notify_one();
+  }
+
+  int status(int sid, std::string* message = nullptr) {
+    std::lock_guard<std::mutex> guard(lock_);
+    auto request = slots_.at(sid);
+    if (!request) return -1;
+    if (message) *message = request->message;
+    return request->state;
+  }
+
+  void save(int sid) {
+    std::shared_ptr<Preview> request;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      request = slots_.at(sid);
+      if (!request || request->state != 1) return;
+      request->state = 2;
+    }
+    // Native chooser belongs to the current UI/window. Its nested loop may close the surface.
+    auto path = choose_destination(sid);
+    std::lock_guard<std::mutex> guard(lock_);
+    if (slots_.at(sid) != request) return;
+    if (path.empty()) {
+      request->state = 1;
+      return;
+    }
+    queue_.push_back([this, request, path](Store&) {
+      bool ok = false;
+      try { ok = save_atomically(path, request->snapshot->body); } catch (const std::exception&) {}
+      std::lock_guard<std::mutex> guard(lock_);
+      request->message = ok ? "Diagnostics saved." : "Could not save the diagnostics file.";
+      request->state = ok ? 3 : -1;
+      request->snapshot.reset();
+    });
+    wake_.notify_one();
+  }
+
+  void forget(int sid) {
+    std::lock_guard<std::mutex> guard(lock_);
+    slots_.at(sid).reset();
+  }
+ private:
+  void run() {
+    Store store(user_data_dir());
+    for (;;) {
+      try { store.clean(now_ms() / kDayMs); } catch (const std::exception&) {}
+      auto midnight = Clock::time_point(std::chrono::milliseconds((now_ms() / kDayMs + 1) * kDayMs));
+      std::unique_lock<std::mutex> guard(lock_);
+      while (Clock::now() < midnight) {
+        if (!wake_.wait_until(guard, midnight, [this] { return !queue_.empty(); })) break;
+        auto work = std::move(queue_.front());
+        queue_.pop_front();
+        guard.unlock();
+        work(store);
+        guard.lock();
+      }
+    }
+  }
+  std::mutex lock_;
+  std::condition_variable wake_;
+  std::deque<std::function<void(Store&)>> queue_;
+  std::array<std::shared_ptr<Preview>, 32> slots_;
+  uint64_t lost_ = 0;
+};
+
+inline Recorder& recorder() {
+  // The embed ABI keeps this library loaded until the browser process exits.
+  static auto* recorder = new Recorder();
+  return *recorder;
+}
+inline bool slot(int sid) { return sid > 0 && sid < 32; }
+}  // namespace frame_log
+
+extern "C" void zan_diag_start() { (void)frame_log::recorder(); }
+extern "C" void zan_diag_frame(int64_t seq, int surface, int action, int work, int budget) {
+  frame_log::Frame f{frame_log::now_ms(), seq, surface, action, work, budget};
+  if (f.valid()) frame_log::recorder().frame(f);
+}
+extern "C" void zan_diag_prepare(int sid, const char* ver, int len, int scale, int hz) {
+  if (frame_log::slot(sid)) frame_log::recorder().prepare(sid,
+      ver && len > 0 && len <= 32 ? std::string(ver, len) : "", scale, hz);
+}
+extern "C" int zan_diag_state(int sid) {
+  return frame_log::slot(sid) ? frame_log::recorder().status(sid) : -1;
+}
+extern "C" const char* zan_diag_message(int sid) {
+  static thread_local std::string message;
+  message = "Diagnostics unavailable.";
+  if (frame_log::slot(sid)) frame_log::recorder().status(sid, &message);
+  return message.c_str();
+}
+extern "C" void zan_diag_save(int sid) {
+  if (frame_log::slot(sid)) frame_log::recorder().save(sid);
+}
+extern "C" void zan_diag_forget(int sid) {
+  if (frame_log::slot(sid)) frame_log::recorder().forget(sid);
+}
