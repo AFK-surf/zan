@@ -9,6 +9,8 @@
 
 #include "base/functional/bind.h"
 #include "base/logging.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
 #include "base/time/time.h"
 #include "base/win/scoped_handle.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
@@ -154,7 +156,7 @@ bool ZanInvarTextureViewWin::AttachIfSupported() {
     return false;
   }
   struct Ops {
-    ZanInvarTextureViewWin* self;
+    raw_ptr<ZanInvarTextureViewWin> self;
     void BindContextProvider() { self->BindContextProvider(); }
     void UnbindContextProvider() { self->UnbindContextProvider(); }
     bool IsContextReady() const { return self->IsContextReady(); }
@@ -487,7 +489,7 @@ void ZanInvarTextureViewWin::StartFirstFrameTimerIfNeeded() {
 void ZanInvarTextureViewWin::StopFirstFrameTimer() { first_frame_timer_.Stop(); }
 void ZanInvarTextureViewWin::OnFirstFrameTimeout() {
   struct HaltOps {
-    ZanInvarTextureViewWin* v;
+    raw_ptr<ZanInvarTextureViewWin> v;
     void StopRecoveryTimer() { v->StopRecoveryTimer(); }
     void UnbindLostProvider() { v->UnbindLostProvider(); }
   } h_ops{this};
@@ -497,7 +499,7 @@ void ZanInvarTextureViewWin::OnFirstFrameTimeout() {
 }
 void ZanInvarTextureViewWin::OnContextLost() {
   struct Ops {
-    ZanInvarTextureViewWin* v;
+    raw_ptr<ZanInvarTextureViewWin> v;
     void UnbindLostProvider() { v->UnbindLostProvider(); }
     void StopRecoveryTimer() { v->StopRecoveryTimer(); }
     void StartRecoveryTimer(int ms) { v->StartRecoveryTimer(ms); }
@@ -508,7 +510,7 @@ void ZanInvarTextureViewWin::OnContextLost() {
 }
 void ZanInvarTextureViewWin::AttemptRecovery() {
   struct Ops {
-    ZanInvarTextureViewWin* v;
+    raw_ptr<ZanInvarTextureViewWin> v;
     void UnbindLostProvider() { v->UnbindLostProvider(); }
     void StopRecoveryTimer() { v->StopRecoveryTimer(); }
     void StartRecoveryTimer(int ms) { v->StartRecoveryTimer(ms); }
@@ -521,7 +523,7 @@ void ZanInvarTextureViewWin::AttemptRecovery() {
       // AttachInvarSurfaceWithLuid already pushed `last_snapshot_` once when
       // drawn (or marked it dirty when hidden); only kick VSync here.
       if (v->visibility_gate_.effective_visible) {
-        ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(v));
+        ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(v.get()));
         v->StartFirstFrameTimerIfNeeded();
       }
     }
@@ -552,7 +554,7 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
   const base::TimeTicks ready_ts = base::TimeTicks::Now();
   const uint64_t submitted_epoch = self->recovery_.context_epoch;
   struct Ops {
-    ZanInvarTextureViewWin* self;
+    raw_ptr<ZanInvarTextureViewWin> self;
     uint64_t epoch;
     bool IsContextReady() const { return self->IsContextReady(); }
     void ReleaseInvarSlot(const TextureFrameQuad& q) { ReleaseSlotViaLoader(q); }
@@ -597,18 +599,18 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
                 using WinSlotLease = SlotLease<scoped_refptr<gpu::ClientSharedImage>,
                                                void (*)(const TextureFrameQuad&)>;
                 struct DeferOps {
-                  ZanInvarTextureViewWin* v;
-                  viz::RasterContextProvider* p;
-                  const gpu::SyncToken& t;
+                  raw_ptr<ZanInvarTextureViewWin> v;
+                  raw_ptr<viz::RasterContextProvider> p;
+                  raw_ref<const gpu::SyncToken> t;
                   void OnRetiredAfterLost() {}
                   void UnbindLostProvider() { if (v) v->UnbindLostProvider(); }
                   void StopRecoveryTimer() { if (v) v->StopRecoveryTimer(); }
                   void StartRecoveryTimer(int ms) { if (v) v->StartRecoveryTimer(ms); }
                   bool CanSignalSyncToken() const { return p && !p->IsLost() && p->ContextSupport(); }
                   void SignalSyncToken(WinSlotLease lease) {
-                    p->ContextSupport()->SignalSyncToken(t, base::BindOnce([](WinSlotLease) {}, std::move(lease)));
+                    p->ContextSupport()->SignalSyncToken(*t, base::BindOnce([](WinSlotLease) {}, std::move(lease)));
                   }
-                } d_ops{weak_self.get(), prov.get(), tok};
+                } d_ops{weak_self.get(), prov.get(), raw_ref<const gpu::SyncToken>(tok)};
                 CompleteOrDeferTextureRelease(
                     weak_self ? &weak_self->slots_ : nullptr, std::move(held),
                     quad, tok.HasData(), is_lost, &ReleaseSlotViaLoader, d_ops,
@@ -635,7 +637,7 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
       ops);
   if (!ok) {
     struct HaltOps {
-      ZanInvarTextureViewWin* v;
+      raw_ptr<ZanInvarTextureViewWin> v;
       void StopRecoveryTimer() { v->StopRecoveryTimer(); }
       void UnbindLostProvider() { v->UnbindLostProvider(); }
     } h_ops{self};
