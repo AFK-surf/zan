@@ -1088,13 +1088,13 @@ fn ov_flat_settings_input(
 // Single source of truth for General Settings group filter keywords (shared by group visibility
 // AND `build_settings_panel(general_has_match=...)` so empty-state never disagrees with groups).
 let ov_kw_appearance : String = "general appearance theme light dark system color mode"
-let ov_kw_chrome : String = "general chrome sidebar top address toolbar hover expand"
+let ov_kw_chrome : String = "general chrome; sidebar & toolbar; top address toolbar; expand sidebar on hover"
 let ov_kw_profiles : String = "general profiles profile switch rename delete add account"
 let ov_kw_spaces : String = "general spaces space workspace switch create delete"
 let ov_kw_folders : String = "general folders folder create delete move tab"
 let ov_kw_favorites : String = "general favorites favorite star pin remove"
-let ov_kw_chromium : String = "general chromium settings privacy cookies search engine downloads passwords extensions"
-let ov_kw_extensions : String = "general extensions extension add-ons addons pin sidebar manage"
+let ov_kw_chromium : String = "general browsing data & privacy; history; downloads; bookmarks; passwords & privacy; chromium settings; search engine; cookies; site permissions; clear browsing data; extensions"
+let ov_kw_extensions : String = "general extensions extension add-ons addons pin sidebar; manage extensions"
 
 fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
@@ -1871,25 +1871,26 @@ fn build_zan_settings_extra_general(
     },
   )
 
-  // 6. Chromium engine settings (Privacy, Search, Downloads, Passwords, Extensions).
+  // 6. What Chromium keeps for Zan, each on Chromium's own page (opened in a tab).
   shell_ui::shell_settings_group(
     parent,
-    "Chromium Engine",
-    "Privacy, cookies, default search engine, downloads, passwords, and extensions are managed in Chromium Settings.",
+    "Browsing Data & Privacy",
+    "Search engine, cookies, site permissions and clearing browsing data are in Chromium Settings.",
     fn() { matches(ov_kw_chromium) },
     fn(g : view::View) -> Unit {
-      shell_ui::shell_settings_press_row(
-        g,
-        "Open Chromium Settings",
-        "shield-filled",
-        "Open Chromium Settings…",
-        fn() { "chrome://settings" },
-        fn() {
-          (store.invoke)("executeCommand", json_obj_str("command", "openSettings"))
+      let page_row = fn(a11y : String, icon : String, label : String, command : String) -> Unit {
+        shell_ui::shell_settings_press_row(g, a11y, icon, label, fn() { "" }, fn() {
+          (store.invoke)("executeCommand", json_obj_str("command", command))
           ov_close(store)
-        },
-        group=2,
-      )
+        })
+      }
+      page_row("Open History", shell_ui::ICON_CLOCK, "History", "openHistory")
+      shell_ui::shell_settings_rule(g)
+      page_row("Open Downloads", shell_ui::ICON_DOWNLOAD, "Downloads", "openDownloads")
+      shell_ui::shell_settings_rule(g)
+      page_row("Open Bookmarks", shell_ui::ICON_BOOKMARK, "Bookmarks", "openBookmarks")
+      shell_ui::shell_settings_rule(g)
+      page_row("Open Passwords & Privacy in Chromium Settings", shell_ui::ICON_SHIELD, "Passwords & Privacy", "openSettings")
     },
   )
 }
@@ -1939,7 +1940,7 @@ fn ov_update_status_label(u : UpdateStatusState) -> String {
 }
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
-  let kw = "diagnostics diagnostic export slow frames about software update updates check restart download version changelog release notes what's new whats new"
+  let kw = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version changelog release notes what's new whats new"
   let status_label = fn() -> String {
     ov_update_status_label(store.update_status.get())
   }

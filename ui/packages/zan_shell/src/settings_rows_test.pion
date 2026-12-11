@@ -98,7 +98,7 @@ test "Settings rows: Two Settings each keep their own tips: rows A builds after 
   t.run_for(400.0)
   t.draw()
   rows_rest_on(t, "Rename Profile Work")
-  debug_assert(t.find("Rename") is Some(_), "A's row must show its tip")
+  debug_assert(t.query(view::Role::Tooltip, label="Rename") is Some(_), "A's row must show its tip")
   t.dispose()
 }
 
@@ -193,14 +193,20 @@ test "Settings rows: an icon button reached with Tab shows its tip, as the point
   debug_assert(on_rename(), "Tab must reach Rename Profile Work")
   t.run_for(1200.0)
   t.draw()
-  debug_assert(t.find("Rename") is Some(_), "the focused icon button must show its tip")
+  debug_assert(t.query(view::Role::Tooltip, label="Rename") is Some(_), "the focused icon button must show its tip")
   t.dispose()
 }
 
 test "Settings rows: each new entry asks the host for its own page, command or setting" {
   // (page, what is typed to bring the row into view, the control, what the host must be asked)
   let cases : Array[(String, String, view::Role, String, String)] = [
-    ("all", "Chromium", view::Role::Button, "Open Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+    ("all", "Chromium", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+    ("all", "site permissions", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+    ("all", "clear browsing data", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+    ("all", "history", view::Role::Button, "Open History", "executeCommand:{\"command\":\"openHistory\"}"),
+    ("all", "downloads", view::Role::Button, "Open Downloads", "executeCommand:{\"command\":\"openDownloads\"}"),
+    ("all", "bookmarks", view::Role::Button, "Open Bookmarks", "executeCommand:{\"command\":\"openBookmarks\"}"),
+    ("all", "history", view::Role::Button, "Open History", "overlayClose:{}"),
     ("all", "Extensions", view::Role::Button, "Manage Extensions", "executeCommand:{\"command\":\"openExtensions\"}"),
     ("all", "Extensions", view::Role::Switch, "Pin Ad Blocker in the sidebar: On", "setExtensionPinned:{\"id\":\"ext-a\",\"pinned\":false}"),
     ("about", "", view::Role::Button, "Source", "createTab:{\"url\":\"https://github.com/AFK-surf/zan\"}"),
@@ -271,4 +277,107 @@ test "Settings rows: Rename on the profile in use while another's unsaved draft 
   debug_assert(store.rename_profile_field.text() == "Home", "The editor holds the active Profile name")
   debug_assert(store.rename_profile_id.get() == "Default", "the editor is on the profile in use")
   t.dispose()
+}
+
+fn rows_has_letter(w : String) -> Bool {
+  let mut i = 0
+  while i < w.length() {
+    let c = w.code_unit_at(i).to_int()
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+/// What `page` draws as a card's title (caption) or a row's own name (body text in the main ink), each once, leaving
+/// out what the host's snapshot supplies (profile, Space, folder, favorite and extension names), key caps and the search field.
+fn rows_titles(t : ui::Tester, snap : String) -> Array[String] {
+  let (fx, fy, fw, fh) = t.get(view::Role::TextField, label="Filter Settings").rect
+  let ink = lg::surface_for(false).ink
+  let out : Array[String] = []
+  match ui::view_tree() {
+    Some(tree) => tree.each_drawn_scaled(fn(c : view::Content, x, y, _a, _s) {
+      let w = c.words.trim()
+      let in_field = x >= fx && x <= fx + fw && y >= fy && y <= fy + fh
+      let caption = c.words_look.size == shell_ui::TX_FOOTNOTE && c.words_look.weight == 500
+      let row_name = c.words_look.size == shell_ui::TX_BODY && c.ink == ink
+      if rows_has_letter(w) && !in_field && (caption || row_name) && !snap.contains("\"" + w + "\"") && !out.contains(w) {
+        out.push(w)
+      }
+    })
+    None => ()
+  }
+  out
+}
+
+/// Whether `words` is drawn somewhere other than in the search field.
+fn rows_shows(t : ui::Tester, words : String) -> Bool {
+  let (fx, fy, fw, fh) = t.get(view::Role::TextField, label="Filter Settings").rect
+  let mut seen = false
+  match ui::view_tree() {
+    Some(tree) => tree.each_drawn_scaled(fn(c : view::Content, x, y, _a, _s) {
+      if c.words.trim() == words && !(x >= fx && x <= fx + fw && y >= fy && y <= fy + fh) {
+        seen = true
+      }
+    })
+    None => ()
+  }
+  seen
+}
+
+test "Settings search: every card title and row name shown on each page, typed as it reads, finds itself" {
+  // (page, the sidebar button to reach it, or "" for the page the overlay opens at)
+  let pages : Array[(String, String)] = [("all", ""), ("all", "Shortcuts"), ("about", "")]
+  let missed : Array[String] = []
+  let mut id = 19430
+  let mut seen = 0
+  for p in pages {
+    let (page, via) = p
+    let snap = look_snapshot(false, "up-to-date", page)
+    id += 1
+    let (t, _) = rows_open(id, page)
+    if via != "" {
+      t.click(view::Role::Button, label=via)
+      t.run_for(400.0)
+    }
+    let titles = rows_titles(t, snap)
+    let _ = t.scroll_all_to_end()
+    t.run_for(300.0)
+    t.draw()
+    for w in rows_titles(t, snap) {
+      if !titles.contains(w) {
+        titles.push(w)
+      }
+    }
+    t.dispose()
+    for w in titles {
+      seen += 1
+      id += 1
+      let (tq, _) = rows_open(id, page)
+      if via != "" {
+        tq.click(view::Role::Button, label=via)
+        tq.run_for(400.0)
+      }
+      // (set on the field itself: About opens with the field unfocused, where typing would reach nothing)
+      tq.act(view::Role::TextField, view::Action::SetText(w), label="Filter Settings")
+      tq.run_for(300.0)
+      tq.draw()
+      debug_assert(tq.get(view::Role::TextField, label="Filter Settings").value == w, "the search field must hold \"\{w}\"")
+      let mut found = rows_shows(tq, w)
+      if !found {
+        let _ = tq.scroll_all_to_end()
+        tq.run_for(300.0)
+        tq.draw()
+        found = rows_shows(tq, w)
+      }
+      if !found {
+        missed.push(page + "/" + via + ": " + w)
+      }
+      tq.dispose()
+    }
+  }
+  debug_assert(seen >= 20, "the walk must find Settings' titles (found \{seen})")
+  debug_assert(missed.length() == 0, "typed as shown, these find nothing (\{missed.length()} of \{seen}):\n" + missed.join("\n"))
 }
