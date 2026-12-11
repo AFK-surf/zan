@@ -27,10 +27,10 @@ gap:historical	settings-profiles	Button/Close Settings	0	activate	overlayClose
 gap:historical	settings-rename-secondary	Button/Add Profile	0	activate	createProfile
 gap:historical	settings-rename-secondary	Button/Close Settings	0	activate	overlayClose
 gap:historical	sidebar	Button/1Password	0	activate	triggerExtensionAction
-gap:historical	sidebar	Button/Address Bar	0	activate	openCommandOverlay
+case_sidebar_address	sidebar	Button/Address Bar	0	activate	openCommandOverlay
 gap:historical	sidebar	Button/Alpha	0	activate	activateTab
 gap:historical	sidebar	Button/New Tab	0	activate	openCommandOverlay
-gap:historical	sidebar	Button/Reload	0	activate	executeCommand
+case_sidebar_reload	sidebar	Button/Reload	0	activate	executeCommand
 gap:historical	sidebar	Button/Space Work	0	activate	showProfileInWindow
 gap:historical	sidebar	Button/Toggle Sidebar	0	activate	toggleSidebar
 gap:historical	tab-menu	Button/1Password	0	activate	triggerExtensionAction
