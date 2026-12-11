@@ -15,6 +15,25 @@ const APPLY_PATCH_MARKERS = Object.fromEntries(
   [...applyPatchesSrc.matchAll(/patchFile\(\s*"([^"]+)",\s*(?:'([^']+)'|"([^"]+)")/g)].map((m) => [m[1], m[2] ?? m[3]]),
 );
 
+// Read-only Chromium registrations consumed during both cold and warm apply.
+const CHILD_BINDINGS = {
+  "content/gpu/gpu_child_thread.cc":
+    "ExposeInterfacesToBrowser(std::move(binders));",
+  "content/child/child_thread_impl.cc":
+    "ExposeChildInterfacesToBrowser(GetIOTaskRunner(), IsInBrowserProcess(), &binders);",
+  "content/child/browser_exposed_child_interfaces.cc":
+    `binders->Add<mojom::SyntheticTrialConfiguration>(
+        &ChildProcessSyntheticTrialSyncer::Create,
+        base::SequencedTaskRunner::GetCurrentDefault());`,
+  "content/child/child_process_synthetic_trial_syncer.cc":
+    `mojo::MakeSelfOwnedReceiver(std::make_unique<ChildProcessSyntheticTrialSyncer>(),
+        std::move(receiver));`,
+  "content/renderer/browser_exposed_renderer_interfaces.cc":
+    `binders->Add<mojom::ResourceUsageReporter>(
+        base::BindRepeating(&CreateResourceUsageReporter, render_thread),
+        base::SingleThreadTaskRunner::GetCurrentDefault());`,
+};
+
 const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/tabs/tab_strip_model.h": "// ZAN_TAB_LIFECYCLE\n",
   "chrome/browser/ui/navigator/browser_navigator.cc": "// ZAN_RELATED_TAB\n",
@@ -332,7 +351,7 @@ ${M159_WIN_FRAME_COMMON}`;
 
 function createFixtureTree(overrides) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-patches-test-"));
-  const files = { ...ALREADY_PATCHED_STUBS, ...overrides };
+  const files = { ...CHILD_BINDINGS, ...ALREADY_PATCHED_STUBS, ...overrides };
   const stubState = {};
   for (const [rel, content] of Object.entries(files)) {
     const full = path.join(dir, rel);
@@ -354,6 +373,17 @@ function createFixtureTree(overrides) {
 function runApply(dir) {
   return execFileSync(process.execPath, [applyPatchesPath, dir], { encoding: "utf8" });
 }
+
+test("cold apply detects a GPU binding moved off the main sequence", () => {
+  const file = "content/child/browser_exposed_child_interfaces.cc";
+  const dir = createFixtureTree({ [file]: CHILD_BINDINGS[file].replace(
+      "base::SequencedTaskRunner::GetCurrentDefault()", "io_task_runner") });
+  try {
+    assert.throws(() => runApply(dir), /Recheck Zan child probe receiver sequence/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("release dump severity edits only the staged-check build guard and stays idempotent", () => {
   const original = [

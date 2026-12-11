@@ -6,6 +6,7 @@
 #include "ui/views/widget/widget_observer.h"
 
 namespace zan {
+void SetChildMonitoringActive(bool active);
 // One observer per browser window. All active windows share a single probe.
 class HeartbeatWindow : public views::WidgetObserver {
  public:

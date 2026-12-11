@@ -3,6 +3,7 @@
 // in os.tmpdir()) and verifies cold-apply + 2x idempotency + patch-surface budget before push.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { childProbeSources } from "./verify-child-probe-binding.mjs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,10 +63,11 @@ if (files.length > MAX_PATCHED_FILES) {
   process.exit(1);
 }
 
+const sourceInputs = new Set([...files, ...childProbeSources]);
 const cacheDir = path.join(os.tmpdir(), `zan-m159-upstream-${tag}`);
 fs.mkdirSync(cacheDir, { recursive: true });
 
-for (const rel of files) {
+for (const rel of sourceInputs) {
   const cached = path.join(cacheDir, rel);
   if (fs.existsSync(cached) && fs.statSync(cached).size > 0) continue;
   fs.mkdirSync(path.dirname(cached), { recursive: true });
@@ -78,7 +80,7 @@ const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-m159-verify-"));
 try {
   fs.mkdirSync(path.join(work, "chrome"), { recursive: true });
   fs.writeFileSync(path.join(work, "chrome/VERSION"), `MAJOR=${tag.split(".")[0]}\n`);
-  for (const rel of files) {
+  for (const rel of sourceInputs) {
     const dst = path.join(work, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(path.join(cacheDir, rel), dst);
@@ -91,7 +93,7 @@ try {
   if (nonIdempotent.length > 0) {
     throw new Error(`Non-idempotent on pass 2: ${nonIdempotent.join(", ")}`);
   }
-  console.log(`OK: ${files.length}/${MAX_PATCHED_FILES} pinned M159 (${tag}) files cold-patched + 2x idempotent.`);
+  console.log(`OK: ${files.length}/${MAX_PATCHED_FILES} pinned Chromium (${tag}) files cold-patched + 2x idempotent.`);
 } finally {
   fs.rmSync(work, { recursive: true, force: true });
 }
