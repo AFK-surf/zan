@@ -403,9 +403,8 @@ fn shell_page_progress(card : view::View, model : ShellModel, loading : () -> Bo
 ///| How close to the middle a Split View drag holds at exactly 0.5 (the soft detent).
 let SPLIT_DETENT : Double = 0.015
 
-///| A folder opening (its children coming in, its chevron turning) and closing (faster): ms.
-let FOLDER_OPEN_MS : Double = 180.0
-let FOLDER_CLOSE_MS : Double = 120.0
+/// Zen animates both folder faces independently of the timing of the child rows.
+let folder_icon_ease : (Double) -> Double = motion::cubic_bezier(0.42, 0.0, 0.0, 1.0)
 
 ///| A row closing (a tab closed by its X, a folder's children as it closes) fades out over this long, from its first
 ///| frame, so its text is never seen cut by the height closing under it: ms.
@@ -901,6 +900,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
     }
   }
   let folders = signals::untracked(model.folders)
+  let selected_folder = sidebar_tab_folder_id(model, signals::untracked(model.active_tab_id))
   for f in folders {
     let mut hit_folder = false
     match dr.folders.get(f.id) {
@@ -912,7 +912,7 @@ fn tab_drag_aim(dr : TabDrag, model : ShellModel, wx : Double, wy : Double) -> (
       }
       _ => ()
     }
-    if !hit_folder && !f.collapsed {
+    if !hit_folder && (!f.collapsed || selected_folder == f.id) {
       let ftabs = signals::untracked(fn() { sidebar_folder_tabs(model, f.id) })
       for ft in ftabs {
         match dr.rows.get(ft.id) {
@@ -2494,12 +2494,22 @@ fn build_sidebar_contents(
     // Single unified virtualized key sequence over Folders, expanded Folder tabs, Pinned tabs,
     // Divider, New Tab button, and Today tabs so ANY combination of 100+ Pinned/Folder/Today
     // rows stays strictly viewport-bounded (`O(viewport_h / 40pt)` attached rows, zero `View::each`).
+    let active_child = signals::computed(fn(_) -> (String, String) {
+      let id = model.active_tab_id()
+      match model.tab_by_id(id) {
+        Some(tab) => (tab.folder_id, id)
+        None => ("", "")
+      }
+    })
     let sidebar_list_keys = fn() -> Array[String] {
       let out : Array[String] = []
       if !pinned_folded.get() {
         for f in (model.folders)() {
           out.push("f:" + f.id)
-          if !f.collapsed {
+          if f.collapsed {
+            let (folder, child) = active_child.get()
+            if folder == f.id { out.push("ft:" + child) }
+          } else {
             for t in sidebar_folder_tabs(model, f.id) {
               if t.unloaded || t.id.starts_with("fitem:") {
                 out.push("fi:" + t.id)
@@ -2596,8 +2606,17 @@ fn build_sidebar_contents(
       }
     }, at_start=false)
     let active_keyed_opt = Some(active_tab_keyed)
-    // (one read of the Space's color for every folder icon, so a Space switch tells one cell, not each folder)
-    let folder_ink_c = signals::computed(fn(_prev) -> Int64 { shell_space_accent(model) })
+    // Paper supplies the frame background only. Give its folders the browser accent,
+    // while keeping the folder color of a tinted Space.
+    let (px, py) = proto::paper_theme_spot
+    let paper = proto::space_theme_point_at(px, py).rgba
+    let folder_ink_c = signals::computed(fn(_prev) -> Int64 {
+      let color = shell_space_accent(model)
+      if color != paper { return color }
+      // Resolved AccentColor of the default Zen 1.25.1b profile (before face mixing
+      // and the SVG contrast filter). An explicit browser accent takes precedence.
+      lg::accent_override_now().unwrap_or(if model.dark() { 0x022954FFL } else { 0x1683FFFFL })
+    })
     let keep_sidebar_rows = fn() -> Array[String] {
       let hid = dr.id.get()
       if hid == "" {
@@ -2714,7 +2733,9 @@ fn build_sidebar_contents(
             if ui::reduced_motion() {
               folder_turn.put(to)
             } else {
-              shell_go(folder_turn, row_host, to, if c { FOLDER_CLOSE_MS } else { FOLDER_OPEN_MS })
+              // A reversal travels only the remaining fraction of a full 300 ms turn.
+              let distance = (to - folder_turn.value_at(row_host.cause_at())).abs()
+              shell_go(folder_turn, row_host, to, 300.0 * distance, ease=folder_icon_ease)
             }
           },
           at_start=false,
@@ -2736,7 +2757,7 @@ fn build_sidebar_contents(
             fid != "" && dr.drop_folder_keyed.has(fid)
           },
           fn(lead : view::View) -> Unit {
-            let _ = shell_folder_icon(lead, fn() { folder_ink_c.get() }, model.dark, fn(n) { folder_turn.shown(n) })
+            let _ = shell_folder_icon(lead, fn() { folder_ink_c.get() }, model.dark, fn(n) { folder_turn.shown(n) }, marked=fn() { active_child.get().0 == folder_id_c.get() })
           },
           on_menu=Some(fn(fh : view::View) -> Unit {
             match hooks {

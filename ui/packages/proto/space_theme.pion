@@ -302,11 +302,14 @@ fn st_preset(key : String, label : String, spots : Array[(Double, Double)]) -> S
   SpaceThemePreset::{ key, label, theme: SpaceTheme::{ ..space_theme_unset(), points: pts, intensity: 0.4 } }
 }
 
+/// First Space's neutral Paper point, shared by the frame and its foreground controls.
+pub let paper_theme_spot : (Double, Double) = (0.10, 0.04)
+
 ///| The swatch row's themes, in the order shown: single colors round the hue circle, then blends. A preset is a
 ///| choice of colors: applying one sets the points and keeps the Space's appearance, grain and intensity.
 pub fn space_theme_presets() -> Array[SpaceThemePreset] {
   [
-    st_preset("paper", "Paper", [(0.10, 0.04)]),
+    st_preset("paper", "Paper", [paper_theme_spot]),
     st_preset("blossom", "Blossom", [(0.93, 0.34)]),
     st_preset("plum", "Plum", [(0.83, 0.56)]),
     st_preset("coral", "Coral", [(0.99, 0.44)]),
