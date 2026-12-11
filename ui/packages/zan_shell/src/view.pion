@@ -1523,8 +1523,6 @@ fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
   )
 }
 
-/// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
-/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself.
 /// The side of the `...` app menu button in the sidebar's top row.
 fn zan_app_menu_btn_side() -> Double {
   28.0
@@ -1537,6 +1535,9 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
   w <= 0.0 || w - (8.0 + 32.0 + 98.0 + ext) >= zan_app_menu_btn_side() + 8.0
 }
 
+/// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
+/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself,
+/// or with `run` does that at once instead.
 fn zan_foot_btn(
   parent : view::View,
   store : SidebarStore,
@@ -1549,11 +1550,16 @@ fn zan_foot_btn(
   icon_size~ : Double = 18.0,
   below~ : Bool = false,
   opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
+  run~ : Option[() -> Unit] = None,
 ) -> Unit {
   shell_ui::shell_menu_button(
     parent,
     fn() { label },
     fn(v : view::View, by_keys : Bool) -> Unit {
+      if run is Some(act) {
+        act()
+        return
+      }
       if store.context_menu_kind.untracked() == kind {
         store.close_context_menu()
         return
@@ -1808,7 +1814,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     }),
     top_trailing_reserved=Some(fn() { extension_toolbar_reserved(store, root.window_w()) }),
     footer_slot=Some(fn(sb : view::View) -> Unit { build_sidebar_footer(sb, store) }),
-    // Zen's foot: the Library at its start, the `+` (Create New) at its end, every Space between them.
+    // Zen's foot: the Library and Downloads at its start, the `+` (Create New) at its end, every Space between them.
     // Zen's `...` app menu at the very start of the top row, where the system gives the window no
     // menu bar of its own (Windows, Linux): macOS keeps its menu bar and traffic lights there.
     top_leading_slot=if proto::keys_are_macos(ui::platform()) {
@@ -1828,8 +1834,15 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     } else {
       Some(fn() { if zan_app_menu_fits(root.window_w(), 0.0) { zan_app_menu_btn_side() } else { 0.0 } })
     },
-    bar_leading_slot=Some(fn(bar : view::View) -> Unit { zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark) }),
+    // (Zen's `downloads-button`: one press opens the Downloads page, no menu between)
+    bar_leading_slot=Some(fn(bar : view::View) -> Unit {
+      zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark)
+      zan_foot_btn(bar, store, "Downloads", shell_ui::ICON_DOWNLOAD, "downloads", dark_by=model.dark, run=Some(fn() {
+        (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
+      }))
+    }),
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
+    bar_reserved=116.0,
   )
   build_site_controls_panel(root, store, controls_opener, dark_by=model.dark)
   // (the address and its Site Controls button move between the sidebar and the native toolbar: the panel goes with its anchor)

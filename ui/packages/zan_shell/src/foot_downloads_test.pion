@@ -1,0 +1,60 @@
+// Zen's `downloads-button` in the sidebar's foot, beside the Library: one press opens the Downloads page, and the
+// foot keeps every control whole, apart and readable from the narrowest sidebar (160pt) to a wide one.
+
+import "lg"
+import "ui"
+import "view"
+
+fn fd_snapshot() -> SidebarSnapshot {
+  parse_snapshot_json(
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-c\",\"name\":\"Media\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"sp-a\"}]}",
+  )
+}
+
+test "sidebar foot: Downloads opens the Downloads page in one press, beside the Library, whole and apart at 160/240/320pt" {
+  for w in [160.0, 240.0, 320.0] {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5301, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot())
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme)
+    t.draw()
+    // Library, Downloads, the Spaces (as many as fit, else More Spaces), Create New: left to right, none over another.
+    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
+    let (dx, dy, dw, dh) = t.get(view::Role::Button, label="Downloads").rect
+    let (cx, _, cw, _) = t.get(view::Role::Button, label="Create New").rect
+    debug_assert(dw == 32.0 && dh == 32.0 && dy == ly && dh == lh, "\{w}pt: Downloads is the Library's 32pt square on its line (got \{dw}x\{dh} at y=\{dy})")
+    debug_assert(lx >= 0.0 && dx >= lx + lw && dx + dw <= cx && cx + cw <= w, "\{w}pt: Library, Downloads, Create New in order inside the foot")
+    let mut spaces = 0
+    for lbl in ["Space Main", "Space Work", "Space Media", "More Spaces"] {
+      match t.query(view::Role::Button, label=lbl) {
+        Some(n) => {
+          let (sx, _, sw, _) = n.rect
+          debug_assert(sx >= dx + dw && sx + sw <= cx && sw >= 10.0, "\{w}pt: '\{lbl}' sits between Downloads and Create New (x=\{sx}, w=\{sw})")
+          spaces += 1
+        }
+        None => ()
+      }
+    }
+    debug_assert(spaces >= 2, "\{w}pt: the foot still shows the Spaces (saw \{spaces})")
+    debug_assert(t.contrast_faults().length() == 0, "\{w}pt light contrast: " + t.contrast_faults().join("; "))
+    lg::assert_apple_ui(t, label="foot downloads \{w} light")
+    lg::set_dark(Some(true))
+    t.draw()
+    debug_assert(t.contrast_faults().length() == 0, "\{w}pt dark contrast: " + t.contrast_faults().join("; "))
+    lg::assert_apple_ui(t, label="foot downloads \{w} dark")
+    lg::set_dark(Some(false))
+    t.draw()
+
+    calls.clear()
+    t.click(view::Role::Button, label="Downloads")
+    t.draw()
+    debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "\{w}pt: one press opens Downloads, no menu: " + calls.join(","))
+    debug_assert(store.context_menu_kind.get() == "", "\{w}pt: no menu opens")
+    // And by its accessibility action (VoiceOver / UIA), the same one call.
+    calls.clear()
+    t.act(view::Role::Button, view::Action::Activate, label="Downloads")
+    t.draw()
+    debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "\{w}pt: Downloads by its action: " + calls.join(","))
+    t.dispose()
+  }
+}

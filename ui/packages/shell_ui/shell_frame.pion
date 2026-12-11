@@ -2243,6 +2243,7 @@ fn build_sidebar_contents(
   footer_slot~ : Option[(view::View) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  bar_reserved~ : Double = 80.0,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
   hovered~ : () -> Bool = fn() { false },
@@ -2906,7 +2907,7 @@ fn build_sidebar_contents(
 
   // 5. Space bar (Arc style): optional host leading pill(s), remaining (inactive) Spaces as GPU-animated
   //    monochrome dots in the center, and trailing search/action icon(s) on the right — one clean 40pt row.
-  build_space_carousel_bar(sb, model, emit, hooks, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot)
+  build_space_carousel_bar(sb, model, emit, hooks, leading_slot=bar_leading_slot, trailing_slot=bar_trailing_slot, reserved=bar_reserved)
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(sb, model, dr)
@@ -2996,7 +2997,8 @@ pub fn space_dot_metrics(
 ///| Space in the middle (Zen's `#zen-workspaces-button`), the host's buttons at its end. When all Spaces fit within
 ///| the strip at >=17pt each (up to 8 at 240pt), every Space sits centered inside the strip; when more Spaces exist
 ///| (16/32+), a centered window around the active Space plus a "More Spaces" overflow button keep every button
-///| strictly inside the strip and signal fan-out bounded well below 64.
+///| strictly inside the strip and signal fan-out bounded well below 64. `reserved`: the width the host's buttons
+///| and the foot's margins take beside the strip (80 for one button at each end, 36 more for each other).
 fn build_space_carousel_bar(
   sb : view::View,
   model : ShellModel,
@@ -3004,6 +3006,7 @@ fn build_space_carousel_bar(
   hooks : Option[ShellHostHooks],
   leading_slot~ : Option[(view::View) -> Unit] = None,
   trailing_slot~ : Option[(view::View) -> Unit] = None,
+  reserved~ : Double = 80.0,
 ) -> Unit {
   let _ = sb.box(fn(bar : view::View) -> Unit {
     let _ = bar
@@ -3031,7 +3034,7 @@ fn build_space_carousel_bar(
       .cut()
       let strip_cap = fn() -> (Double, Int) {
         let ww = strip.window_w()
-        let room = dmath::max(SP_32, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - 80.0)
+        let room = dmath::max(SP_32, (if ww > 0.0 { ww } else { SHELL_SIDEBAR_W_WIDE }) - reserved)
         let cap = dmath::max(1.0, ((room + 3.0) / 20.0).floor()).to_int()
         (room, cap)
       }
@@ -3473,6 +3476,7 @@ pub fn build_embedded_sidebar(
   footer_slot~ : Option[(view::View) -> Unit] = None,
   bar_leading_slot~ : Option[(view::View) -> Unit] = None,
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
+  bar_reserved~ : Double = 80.0,
   top_leading_slot~ : Option[(view::View) -> Unit] = None,
   top_leading_reserved~ : Option[() -> Double] = None,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
@@ -3634,6 +3638,7 @@ pub fn build_embedded_sidebar(
         footer_slot=footer_slot,
         bar_leading_slot=bar_leading_slot,
         bar_trailing_slot=bar_trailing_slot,
+        bar_reserved=bar_reserved,
         hovered=fn() { sb_hovered.get() },
         address=Some(fn(p : view::View) -> Unit {
           p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
