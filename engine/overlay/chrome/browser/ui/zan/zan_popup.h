@@ -1,0 +1,96 @@
+#ifndef CHROME_BROWSER_UI_ZAN_ZAN_POPUP_H_
+#define CHROME_BROWSER_UI_ZAN_ZAN_POPUP_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <string>
+#include <string_view>
+
+namespace zan {
+
+// The surface and window are taken from the calling host, never from guest
+// pointers. Generations remain unique across reuse of a warm overlay.
+struct PopupSurface {
+  int slot = -1;
+  uint64_t instance = 0;
+  bool operator==(const PopupSurface&) const = default;
+};
+
+struct PopupOrigin {
+  std::string window;
+  std::string profile;
+  PopupSurface surface;
+  uint64_t profile_revision = 0;
+  bool operator==(const PopupOrigin&) const = default;
+};
+
+// The numeric ABI slot can be recycled. A reply may only settle a request
+// in the instance that issued it, including when the result is rejection.
+struct PopupCaller {
+  PopupSurface surface;
+  bool sidebar;
+
+  bool IsLive(PopupSurface current_sidebar,
+              PopupSurface current_overlay) const {
+    return surface.slot > 0 &&
+           surface == (sidebar ? current_sidebar : current_overlay);
+  }
+};
+
+enum class PopupFocusReturn { kNone, kSidebar, kPrevious };
+
+// Input is synchronous, but the popup opens after a geometry round trip.
+template <class Target>
+struct PopupPointerFocus {
+  void Begin(Target current) {
+    // A handoff may already have requested the old menu's close.
+    if (!open)
+      pending.reset();
+    pressed = open.value_or(current);
+  }
+  void Request() {
+    // A direct handoff requests close during the press, then geometry after
+    // close completes. Only that next request may inherit the old owner.
+    if (pressed || !handoff_requested)
+      pending = pressed;
+    handoff_requested = open.has_value() && pressed.has_value();
+    pressed.reset();
+  }
+  Target Open(Target current, bool keyboard) {
+    handoff_requested = false;
+    auto previous = std::exchange(pending, {});
+    open = keyboard ? current : previous.value_or(current);
+    return *open;
+  }
+
+  std::optional<Target> pressed;
+  std::optional<Target> pending;
+  std::optional<Target> open;
+  bool handoff_requested = false;
+};
+
+struct PopupOwner {
+  PopupOrigin origin;
+  std::string id;
+  int generation = 0;
+  PopupFocusReturn focus = PopupFocusReturn::kNone;
+
+  bool ShouldRestoreFocus(std::string_view reason, bool owns_focus) const {
+    return generation > 0 && reason == "escape" && owns_focus;
+  }
+
+  bool Matches(const PopupOrigin& candidate,
+               std::string_view candidate_id,
+               int candidate_generation) const {
+    return generation > 0 && candidate == origin && candidate_id == id &&
+           candidate_generation == generation;
+  }
+};
+
+inline constexpr size_t kPopupPayloadBytes = 8192;
+
+}  // namespace zan
+
+#endif  // CHROME_BROWSER_UI_ZAN_ZAN_POPUP_H_
