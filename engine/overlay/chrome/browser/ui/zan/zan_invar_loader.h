@@ -3,6 +3,7 @@
 
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/no_destructor.h"
+#include "chrome/browser/ui/zan/zan_diag_abi.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 
 namespace zan {
@@ -29,6 +30,9 @@ class ZanInvarLoader {
   zan_invar_tick_fn tick() const { return tick_; }
   zan_invar_set_host_pump_fn set_host_pump() const { return set_host_pump_; }
   zan_invar_put_site_icon_fn put_site_icon() const { return put_site_icon_; }
+  zan_diag_event_fn diagnostic_event() const { return diagnostic_event_; }
+  zan_diag_action_fn diagnostic_action() const { return diagnostic_action_; }
+  void MarkAction(uint32_t action) const { if (mark_) mark_(action); }
   uint32_t capabilities() const { return capabilities_; }
   bool HasCapability(uint32_t cap) const { return (capabilities_ & cap) != 0; }
 
@@ -53,6 +57,9 @@ class ZanInvarLoader {
   zan_invar_put_site_icon_fn put_site_icon_ = nullptr;
   zan_invar_capabilities_fn capabilities_fn_ = nullptr;
   uint32_t capabilities_ = 0;
+  zan_diag_event_fn diagnostic_event_ = nullptr;
+  zan_diag_action_fn diagnostic_action_ = nullptr;
+  void (*mark_)(uint32_t) = nullptr;
 };
 
 }  // namespace zan

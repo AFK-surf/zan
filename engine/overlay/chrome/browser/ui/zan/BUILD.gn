@@ -1,3 +1,17 @@
+import("//testing/test.gni")
+
+source_set("zan_ui_watchdog") {
+  sources = [ "zan_ui_watchdog.cc", "zan_ui_watchdog.h", "zan_diag_abi.h" ]
+  public_deps = [ "//base" ]
+}
+
+if (is_mac || is_win) {
+  test("zan_ui_heartbeat_tests") {
+    sources = [ "zan_ui_heartbeat_test.cc" ]
+    deps = [ ":zan_ui_watchdog", "//base/test:test_support", "//base/test:run_all_unittests", "//testing/gtest" ]
+  }
+}
+
 source_set("crash_recovery") {
   public = [ "zan_crash_recovery.h" ]
   sources = [
@@ -77,6 +91,9 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_diag_abi.h",
+    "zan_heartbeat.cc",
+    "zan_heartbeat.h",
     "zan_extension_actions.cc",
     "zan_extension_actions.h",
     "zan_extensions_policy.h",
@@ -122,6 +139,7 @@ source_set("zan") {
   ]
   deps = [
     "//base:i18n",
+    ":zan_ui_watchdog",
     "//cc/paint",
     "//chrome/app:command_ids",
     "//chrome/browser:browser_process",
@@ -166,6 +184,7 @@ source_set("zan") {
     "//components/bookmarks/common",
     "//components/content_settings/core/browser",
     "//components/content_settings/core/common",
+    "//components/crash/core/app",
     "//components/download/public/common:public",
     "//components/favicon_base",
     "//components/history/core/browser",

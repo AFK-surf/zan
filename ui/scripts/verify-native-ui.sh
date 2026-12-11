@@ -38,7 +38,12 @@ if grep -rn --include='*.pion' "<lg::TextField\|<lg::Button" "$ROOT/ui/packages/
   exit 1
 fi
 bash "$ROOT/ui/scripts/audit-surface-theme.sh"
-bash "$ROOT/ui/scripts/check-pr-budget.sh"
+# A stacked PR is measured against its immediate base, as in pr-redlines.yml.
+if [ "${1:-}" = "--base" ]; then
+  bash "$ROOT/ui/scripts/check-pr-budget.sh" --require-base "${2:?expected PR base ref}"
+else
+  bash "$ROOT/ui/scripts/check-pr-budget.sh"
+fi
 
 # 1a. Verify installer/deps.env stays in strict lockstep with ui/deps.env (R01 SSOT).
 UI_PINS="$(grep -E '^(PION_REV|INVAR_REV)=' "$ROOT/ui/deps.env" | sort)"
