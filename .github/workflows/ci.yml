@@ -950,7 +950,7 @@ jobs:
 
       - name: Run real browser profile cases
         if: needs.changes.outputs.browser == 'true'
-        timeout-minutes: 3
+        timeout-minutes: 5
         uses: ./.github/actions/real-browser
 
       - name: Save macOS Pion CAS (main only)
@@ -1149,7 +1149,7 @@ jobs:
 
       - name: Run real browser profile cases
         if: needs.changes.outputs.browser == 'true'
-        timeout-minutes: 3
+        timeout-minutes: 5
         uses: ./.github/actions/real-browser
 
       - name: Save Windows Pion CAS (main only)

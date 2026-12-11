@@ -56,6 +56,22 @@ class DesktopInput:
                 Q.CGEventKeyboardSetUnicodeString(event, len(text), text)
             Q.CGEventPostToPid(self.pid, event)
 
+    def native_address_visible(self):
+        return any(attr(node, "AXRole") in ("AXTextField", "AXComboBox")
+                   for node in self.find("Address and search bar"))
+
+    def fullscreen(self):
+        bar = attr(self.app, "AXMenuBar")
+        view, = [item for item in attr(bar, "AXChildren") if attr(item, "AXTitle") == "View"]
+        self.click(view)
+        menu, = attr(view, "AXChildren")
+        items = attr(menu, "AXChildren")
+        matches = [item for item in items if attr(item, "AXTitle") in
+                   ("Enter Full Screen", "Exit Full Screen") and attr(item, "AXEnabled")]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected a fullscreen command in View: {[attr(item, 'AXTitle') for item in items]}")
+        self.click(matches[0])
+
     def settings(self):
         self.key(43, Q.kCGEventFlagMaskCommand)
 
