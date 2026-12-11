@@ -391,8 +391,11 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     }
     ov_close(store)
   } else if action_id == "toggle_split_view" {
+    // (with one tab the host opens a New Tab panel for the split's other side before this returns: that panel is
+    // the person's next step and stays; only this one, still the open one, is closed)
+    let before = store.last_overlay_seq.v
     (store.invoke)("toggleSplit", "{}")
-    ov_close(store)
+    if store.last_overlay_seq.v == before { ov_close(store) }
   } else if action_id == "swap_split_panes" {
     (store.invoke)("swapSplitPanes", "{}")
     ov_close(store)

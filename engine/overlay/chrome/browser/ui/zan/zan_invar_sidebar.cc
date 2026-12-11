@@ -2560,11 +2560,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                  !model->GetSplitForTab(active - 1).has_value()) {
         partner = active - 1;
       } else {
-        content::WebContents* created = chrome::AddAndReturnTabAt(
-            active_browser, GURL("chrome://newtab/"), -1, false);
-        active = model->active_index();
-        partner = created ? model->GetIndexOfWebContents(created)
-                          : TabStripModel::kNoTab;
+        const bool opened =
+            shell_view_ && shell_view_->HandleBrowserShortcut("new_tab");
+        Reply(reply_surface_id, req_id, opened,
+              opened ? base::Value(true) : base::Value("cannot_split"));
+        return;
       }
     }
     if (active >= 0 && active < model->count() && partner >= 0 &&
