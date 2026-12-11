@@ -9,6 +9,8 @@
 #   HEAD_SHA         commit SHA being tested (defaults to ${GITHUB_SHA:-HEAD})
 #   REPO_DIR         git repository root (defaults to ".")
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
+#
+# Outputs: updater, installer, ui, browser (which jobs run) and leak_long (see the end of this script).
 set -euo pipefail
 
 EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
@@ -22,19 +24,19 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" installer="$2" ui="$3" browser="$4"
+  local updater="$1" installer="$2" ui="$3" browser="$4" leak_long="$5"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\n' \
-      "${updater}" "${installer}" "${ui}" "${browser}" >> "${GITHUB_OUTPUT}"
+    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
+      "${updater}" "${installer}" "${ui}" "${browser}" "${leak_long}" >> "${GITHUB_OUTPUT}"
   else
-    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\n' \
-      "${updater}" "${installer}" "${ui}" "${browser}"
+    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
+      "${updater}" "${installer}" "${ui}" "${browser}" "${leak_long}"
   fi
 }
 
 fallback_all_true() {
   echo "Fallback to full CI matrix: $1" >&2
-  emit_outputs true true true true
+  emit_outputs true true true true true
   exit 0
 }
 
@@ -86,6 +88,12 @@ while IFS= read -r -d '' p; do
       updater=true
       installer=true
       ;;
+    ui/scripts/verify-native-ui.sh)
+      # a ui/* path, and what answers leak_long below: updater runs test-classify-ci-changes.sh, which holds it to its list
+      updater=true
+      ui=true
+      browser=true
+      ;;
     ui/*)
       ui=true
       browser=true
@@ -107,4 +115,12 @@ if [[ "${seen}" -eq 0 ]]; then
   echo "(none)" >&2
 fi
 
-emit_outputs "${updater}" "${installer}" "${ui}" "${browser}"
+# leak_long: whether the native UI job runs the long form of its leak gate too. ui/scripts/verify-native-ui.sh holds
+# the list of paths that is due for and exits 0 only when this range changes none of them; the script missing or
+# failing leaves it due.
+leak_long=true
+if bash "${REPO_DIR}/ui/scripts/verify-native-ui.sh" --leak-long-not-due "${BASE_SHA}" "${HEAD_SHA}"; then
+  leak_long=false
+fi
+
+emit_outputs "${updater}" "${installer}" "${ui}" "${browser}" "${leak_long}"

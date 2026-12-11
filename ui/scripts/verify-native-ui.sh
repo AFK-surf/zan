@@ -3,6 +3,37 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
+# What the long leak gate (step 4) is for: the pins and what the packages are built from, the embed layer and what
+# it keeps for a surface and lets go at its detach (entry.pion's two maps, diagnostics.pion's, frame_log's records),
+# the gate, and what runs it (this script, the CI workflow). The one list, and the one place that says what changed:
+# `--leak-long-not-due <base> [<head>]` exits 0 only when it can tell that the long form is not due (so this script
+# failing in any way never says so), and CI's .github/scripts/classify-ci-changes.sh asks it. A file renamed counts
+# under both its names (--no-renames), so one of these moved elsewhere and changed is still one of these; and where
+# what changed cannot be told, the long form is due. (Before anything below that needs the toolchain or the pins:
+# the classifier runs this on Linux.)
+LEAK_LONG_PATHS='^(ui/deps\.env|ui/packages/(zan_shell|shell_ui)/pion\.(toml|lock)|ui/packages/zan_shell/src/(entry\.pion|diagnostics\.pion|zan_invar_bridge\.c)|ui/packages/frame_log/.*|engine/overlay/chrome/browser/ui/zan/zan_invar_abi\.h|ui/scripts/(appkit_leak_gate\.m|verify-native-ui\.sh)|\.github/workflows/ci\.yml)$'
+leak_long_due() { # <base> [<head>]: what changed since <base>, to <head> or else in the tree as it stands
+  local changed path due=1
+  changed="$(mktemp)"
+  # -z: the paths as they are, each ended by a NUL (without it git quotes one that is not plain ASCII, and no
+  # quoted path is one of these).
+  if ! git -C "$ROOT" diff -z --name-only --no-renames "$@" >"$changed"; then
+    rm -f "$changed"
+    echo "leak gate: what changed cannot be told (git diff $* failed), so the long form is due" >&2
+    return 0
+  fi
+  while IFS= read -r -d '' path; do
+    if [[ "$path" =~ $LEAK_LONG_PATHS ]]; then due=0; break; fi
+  done <"$changed"
+  rm -f "$changed"
+  return "$due"
+}
+if [ "${1:-}" = "--leak-long-not-due" ]; then
+  if [ -z "${2:-}" ]; then echo "usage: verify-native-ui.sh --leak-long-not-due <base> [<head>]" >&2; exit 2; fi
+  if leak_long_due "${@:2}"; then exit 1; fi
+  exit 0
+fi
+
 # With PIONC unset, use the toolchain bootstrapped for the pinned PION_REV when it is on this
 # machine (~/.cache/shelf/pion-<rev>/out), so a stale `pionc` on PATH is never picked up silently.
 if [ -z "${PIONC:-}" ]; then
@@ -135,9 +166,60 @@ if [ "$(uname -s)" = "Darwin" ]; then
   DYLIB="$ROOT/ui/out/libzan_invar_shell.dylib"
   (cd "$ROOT" && "$PIONC" build --no-main --emit-cdylib "$DYLIB" ui/packages/zan_shell)
   TMP_BIN="$(mktemp -t zan_appkit_smoke)"
-  trap 'rm -rf "$GATE_DIR"; rm -f "$TMP_BIN"' EXIT
+  LEAK_BIN="$(mktemp -t zan_appkit_leak_gate)"
+  trap 'rm -rf "$GATE_DIR"; rm -f "$TMP_BIN" "$LEAK_BIN"' EXIT
   clang -fobjc-arc -O2 -framework Cocoa \
     -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
     "$ROOT/ui/scripts/appkit_smoke.m" -o "$TMP_BIN"
   "$TMP_BIN" "$DYLIB"
+
+  # 4. Leak gate: a surface attached and detached gives its memory back (appkit_leak_gate.m says how it is judged).
+  #    The long form (stretches of 400 rounds against 3 KB a round, about three and a half minutes) runs after the
+  #    short one when this branch changes one of LEAK_LONG_PATHS, and when that cannot be told (no merge base with
+  #    origin/main here). ZAN_LEAK_LONG=1 or 0 says so outright (CI does, from its changed paths).
+  LEAK_LONG="${ZAN_LEAK_LONG:-}"
+  if [ -z "$LEAK_LONG" ]; then
+    if BASE="$(git -C "$ROOT" merge-base origin/main HEAD 2>/dev/null)"; then
+      if leak_long_due "$BASE"; then LEAK_LONG=1; else LEAK_LONG=0; fi
+    else
+      echo "leak gate: what this branch changes cannot be told (no merge base with origin/main), so the long form runs" >&2
+      LEAK_LONG=1
+    fi
+  fi
+  if [ "$LEAK_LONG" != "0" ] && [ "$LEAK_LONG" != "1" ]; then
+    echo "ERROR: ZAN_LEAK_LONG=$LEAK_LONG is not 0 or 1" >&2
+    exit 1
+  fi
+  clang -fobjc-arc -O2 -framework Cocoa \
+    -I"$ROOT/engine/overlay/chrome/browser/ui/zan" \
+    "$ROOT/ui/scripts/appkit_leak_gate.m" -o "$LEAK_BIN"
+  #    First that the gate can fail, in a few rounds each: a setting that is not valid, a memory reading that fails
+  #    (named by surface and stretch), and memory kept on one surface, which must fail that surface and no other.
+  leak_gate_fails() { # <exit code> <what its one FAIL line must hold> <settings...>
+    local want="$1" text="$2" out rc=0
+    shift 2
+    out="$(env "$@" "$LEAK_BIN" "$DYLIB" 2>&1)" || rc=$?
+    if [ "$rc" != "$want" ] || [ "$(grep -c '^FAIL: ' <<<"$out")" != "1" ] || ! grep -qF -- "FAIL: Leak gate: $text" <<<"$out"; then
+      echo "ERROR: leak gate self-check: with $* it exited $rc (want $want, and one FAIL line holding '$text'):" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+  }
+  leak_gate_fails 2 'ZAN_LEAK_STRETCH=oops is not' ZAN_LEAK_STRETCH=oops ZAN_LEAK_WARM=0
+  leak_gate_fails 2 'ZAN_LEAK_STRETCH=0 is not' ZAN_LEAK_STRETCH=0
+  leak_gate_fails 2 'ZAN_LEAK_LIMIT_KB=0 is not' ZAN_LEAK_LIMIT_KB=0
+  leak_gate_fails 2 'ZAN_LEAK_LONG=yes is not' ZAN_LEAK_LONG=yes
+  #    (the limit out of reach here: a surface over it is measured a second time, and at one round a stretch the
+  #    sidebar often is, which would put the seventh reading in the sidebar's second measurement, not the overlay's first)
+  leak_gate_fails 5 'overlay: the process'"'"'s memory could not be read after stretch 2 of measurement 1' \
+    ZAN_LEAK_WARM=1 ZAN_LEAK_STRETCH=1 ZAN_LEAK_LIMIT_KB=1000000 ZAN_LEAK_SELFTEST_BLIND=7
+  for SURFACE in sidebar overlay toast; do
+    leak_gate_fails 80 "$SURFACE keeps at least" ZAN_LEAK_WARM=4 ZAN_LEAK_STRETCH=4 ZAN_LEAK_LIMIT_KB=1000 \
+      ZAN_LEAK_SELFTEST_KB=4096 ZAN_LEAK_SELFTEST_SURFACE="$SURFACE"
+  done
+  echo "LEAK_GATE_SELF_CHECK_OK: 8/8 failed as they must"
+  ZAN_LEAK_LONG=0 "$LEAK_BIN" "$DYLIB"
+  if [ "$LEAK_LONG" = "1" ]; then
+    ZAN_LEAK_LONG=1 "$LEAK_BIN" "$DYLIB"
+  fi
 fi
