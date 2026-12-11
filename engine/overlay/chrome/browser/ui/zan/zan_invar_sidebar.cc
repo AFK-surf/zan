@@ -3609,6 +3609,10 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("topToolbarVisible",
            host_bv ? host_bv->IsToolbarVisible()
                    : !IsTopToolbarHiddenForBrowser(browser_));
+  if (shell_view_) {
+    snap.Set("sidebarPresentation",
+             shell_view_->flyout_layout_active() ? "floating" : "pinned");
+  }
   snap.Set("sidebarWidth",
            state_controller_
                ? OccupiedSidebarWidthDip(state_controller_->IsCollapsed(),

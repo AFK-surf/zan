@@ -724,7 +724,13 @@ bool IsShellEnabled() { return true; }
 bool IsMemberBrowser(const void*) { return false; }
 
 struct MockSidebar {
-  int top = 0, bottom = 0;
+  int top = 0, bottom = 0, pushes = 0;
+  const bool* card_active = nullptr;
+  bool published_floating = true;
+  void PushSnapshot() {
+    published_floating = *card_active;
+    ++pushes;
+  }
   void SetFlyoutCornerRadii(int t, int b) { top = t; bottom = b; }
 };
 }  // namespace zan
@@ -745,7 +751,7 @@ class ZanShellView {
   void SetFlyoutCornerRadii(int, int, ShadowFrameView*);
   bool flyout_layout_active_ = true, visible_ = true;
   int flyout_top_corner_radius_dip_ = 0, flyout_bottom_corner_radius_dip_ = 0;
-  MockSidebar sidebar;
+  MockSidebar sidebar{.card_active = &flyout_layout_active_};
   MockSidebar* invar_sidebar_ = &sidebar;
 };
 ''' + radius_body + r'''
@@ -922,6 +928,7 @@ int main() {
 
     // Pinning updates both surfaces immediately, before the next layout.
     bv.vts.shell.SetFlyoutLayoutActive(false, bv.vts.shadow_frame());
+    assert(!card.published_floating && card.pushes == 1);
     assert(card.top == 0 && card.bottom == 0);
     assert(shadow.tl == 0 && shadow.tr == 0 && shadow.bl == 0 && shadow.br == 0);
     for (int stock_radius : {8, 6, 4, 2, 0}) {
@@ -930,6 +937,11 @@ int main() {
       assert(shadow.tl == card.top && shadow.tr == card.top &&
              shadow.bl == card.bottom && shadow.br == card.bottom);
     }
+    assert(card.pushes == 1);
+    bv.vts.shell.SetFlyoutLayoutActive(true, bv.vts.shadow_frame());
+    assert(card.published_floating && card.pushes == 2);
+    bv.vts.shell.SetFlyoutLayoutActive(false, bv.vts.shadow_frame());
+    assert(!card.published_floating && card.pushes == 3);
     bv.vts.shell.visible_ = false;
     bv.RunFrame({12, 12}, false);
     assert(bv.vts.shell.sidebar.top == 0 && bv.vts.shell.sidebar.bottom == 0);

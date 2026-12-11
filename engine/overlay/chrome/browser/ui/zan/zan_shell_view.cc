@@ -269,6 +269,9 @@ void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
   if (flyout_layout_active_ != active) {
     flyout_layout_active_ = active;
     SetFlyoutCornerRadii(0, 0, shadow);
+    // Publish the card state in this layout pass before sizing its native child.
+    if (invar_sidebar_)
+      invar_sidebar_->PushSnapshot();
   }
 }
 
