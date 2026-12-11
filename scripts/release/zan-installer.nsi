@@ -199,8 +199,12 @@ VIAddVersionKey "InternalName" "Zan-Setup"
       System::Call 'kernel32::LocalFree(p r3)'
       Goto bad_acl_${UN}
     ${EndIf}
-    System::Call '*$4(&w128 .r5)'
+    System::Call 'kernel32::lstrcpynW(w .r5, p r4, i 128) p .r0'
     System::Call 'kernel32::LocalFree(p r4)'
+    ${If} $0 == 0
+      System::Call 'kernel32::LocalFree(p r3)'
+      Goto bad_acl_${UN}
+    ${EndIf}
     ${If} $5 != "S-1-5-32-544"
     ${AndIf} $5 != "S-1-5-18"
     ${AndIf} $5 != "${TRUSTED_INSTALLER_SID}"
@@ -243,8 +247,12 @@ VIAddVersionKey "InternalName" "Zan-Setup"
         System::Call 'kernel32::LocalFree(p r3)'
         Goto bad_acl_${UN}
       ${EndIf}
-      System::Call '*$R4(&w128 .R5)'
+      System::Call 'kernel32::lstrcpynW(w .R5, p R4, i 128) p .r0'
       System::Call 'kernel32::LocalFree(p R4)'
+      ${If} $0 == 0
+        System::Call 'kernel32::LocalFree(p r3)'
+        Goto bad_acl_${UN}
+      ${EndIf}
 
       ${If} $R5 == "S-1-5-18"
       ${OrIf} $R5 == "S-1-5-32-544"
