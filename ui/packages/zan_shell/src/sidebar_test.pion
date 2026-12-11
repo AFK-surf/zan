@@ -146,7 +146,7 @@ test "sidebar Light & Dark at 240x800 reuse Farview shell_ui, pass Apple UI gate
 
   // Create tab & Search Tabs (Zen: New Tab heads the unpinned tabs; Search Tabs is in the foot's Library)
   t.click(view::Role::Button, label="New Tab")
-  debug_assert(calls.contains("createTab:{}"), "createTab")
+  debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"), "New Tab opens the address panel")
   t.click(view::Role::Button, label="Library")
   t.click(view::Role::Button, label="Search Tabs")
   debug_assert(calls.contains("openCommandOverlay:{\"intent\":\"command\",\"scope\":\"tabs\"}"), "Search Tabs opens tab search overlay")
@@ -6964,4 +6964,87 @@ test "Zen CMD+T overlay wiring R1: keyboard and Edit-menu Cut are their own Undo
   t3.key(ui::key_of_char('z'), mods=ui::mod_cmd)
   debug_assert(store3.overlay_query_field.text() == "a🙂b" && store3.overlay_query_field.selection() == (0, 4), "Undo restores the initial selection")
   t3.dispose()
+}
+test "New Tab row routes primary middle and keyboard activation" {
+  let calls : Array[String] = []
+  let st = SidebarStore::new(73, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+  st.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=800.0, theme=lg::ui_theme)
+  t.draw()
+  let role = view::Role::Button
+  let row = t.get(role, label="New Tab")
+  let (x, y, w, h) = row.rect
+  for input in ["click", "Shift+click", "Cmd+click", "Ctrl+click", "middle", "Enter", "Space"] {
+    if input == "Enter" || input == "Space" {
+      for _i in 0..<64 {
+        if t.get(role, label="New Tab").focused { break }
+        t.key(ui::key_tab)
+        t.draw()
+      }
+      debug_assert(t.get(role, label="New Tab").focused, "New Tab receives keyboard focus")
+    }
+    calls.clear()
+    match input {
+      "click" | "Shift+click" | "Cmd+click" | "Ctrl+click" => {
+        let mods = match input {
+          "Shift+click" => ui::mod_shift_key
+          "Cmd+click" => ui::mod_cmd
+          "Ctrl+click" => ui::mod_ctrl
+          _ => 0
+        }
+        t.key(0, mods=mods)
+        t.tap(x + w/2.0, y + h/2.0)
+        t.key_release(0)
+      }
+      "middle" => {
+        t.button_down(x + w/2.0, y + h/2.0, 3)
+        t.button_up(x + w/2.0, y + h/2.0, 3)
+      }
+      "Enter" => t.key(ui::key_enter)
+      _ => t.key(ui::key_space)
+    }
+    t.draw()
+    debug_assert(calls.join(",") == "openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}", input + ": " + calls.join(","))
+  }
+  calls.clear()
+  t.button_down(x + w/2.0, y + h/2.0, 3)
+  t.button_up(x + w/2.0, y + h + 10.0, 3)
+  t.draw()
+  debug_assert(calls.length() == 0, "releasing middle click outside cancels")
+  t.run_for(200.0)
+  t.dispose()
+
+  // Replay the host's response on the separate overlay surface, as for Cmd+T.
+  for key in [ui::key_escape, ui::key_enter] {
+    let overlay = SidebarStore::new(74, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+    overlay.apply_snapshot(parse_snapshot_json(sample_snapshot_json()))
+    let panel = ui::Tester::tree(fn(root) { build_overlay_view(root, overlay) }, w=960.0, h=720.0, theme=lg::ui_theme)
+    calls.clear()
+    overlay.apply_overlay_only(OverlayState::{ open: true, seq: 1, intent: "newTab", ov_scope: "all", initial_query: "" })
+    panel.run_for(250.0)
+    debug_assert(overlay.overlay_query_field.focused(), "new tab address field receives focus")
+    let mut queried = false
+    for call in calls { if call.starts_with("omniboxQuery:") { queried = true } }
+    debug_assert(queried, "new tab requests suggestions before typing")
+    panel.assert_shadow_clip(sigma=2.5, include_viewport=true, label="new tab")
+    calls.clear()
+    if key == ui::key_enter {
+      panel.type_text("https://reading.example/")
+      panel.draw()
+      calls.clear()
+    }
+    panel.key(key)
+    let mut created = 0
+    let mut closed = 0
+    for call in calls {
+      if call.starts_with("createTab:") {
+        debug_assert(call == "createTab:{\"url\":\"https://reading.example/\"}", "create tab at the submitted address: " + call)
+        created += 1
+      }
+      if call == "overlayClose:{}" { closed += 1 }
+      debug_assert(!call.starts_with("activateTab:") && !call.starts_with("navigate:"), "original tab stays active")
+    }
+    debug_assert(created == (if key == ui::key_enter { 1 } else { 0 }) && closed == 1, "exactly one close and expected creations: " + calls.join(","))
+    panel.dispose()
+  }
 }

@@ -2807,6 +2807,13 @@ fn build_sidebar_contents(
           fn(lead : view::View) -> Unit {
             let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
           },
+          made=fn(row : view::View) -> Unit {
+            let _ = row.on_middle(fn(event) {
+              if event.went == .ButtonUp && row.finger_target(event.wx, event.wy) {
+                row.press() |> ignore
+              }
+            })
+          },
           secondary=true,
           edge=edge,
           sinks=true,

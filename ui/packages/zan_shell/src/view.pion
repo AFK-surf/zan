@@ -569,7 +569,7 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
       (store.invoke)("openCommandOverlay", json_obj_overlay_query("navigate", "all", q))
     }
     shell_ui::ShellIntent::NewTab =>
-      (store.invoke)("createTab", "{}")
+      (store.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
     shell_ui::ShellIntent::SelectTab(id_str) => {
       if id_str.starts_with("fitem:") {
         let u = find_folder_item_url(store, id_str)
