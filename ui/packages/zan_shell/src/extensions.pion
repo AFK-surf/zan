@@ -96,7 +96,6 @@ fn extension_trigger(wrap : view::View, store : SidebarStore, opener : signals::
       opener.v = Some((op.id(), keys))
       let next = !store.extensions_menu_open.untracked()
       if next {
-        store.active_folder_menu_id.set("")
         store.archive_drawer_open.set(false)
         zan_close_inline_creators(store)
         store.close_context_menu()

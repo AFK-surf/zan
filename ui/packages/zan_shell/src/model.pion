@@ -1437,7 +1437,7 @@ pub struct SidebarStore {
   pub new_space_in_flight : signals::Ref[Bool]
   pub extensions_menu_open : signals::Signal[Bool]
   pub extensions : signals::Signal[Array[ExtensionItem]]
-  pub active_folder_menu_id : signals::Signal[String]
+  pub context_menu_anchor_x : signals::Signal[Double]
   pub context_menu_kind : signals::Signal[String]
   pub context_menu_target_id : signals::Signal[String]
   pub context_menu_anchor_y : signals::Signal[Double]
@@ -1547,7 +1547,7 @@ pub fn SidebarStore::new(
     new_space_in_flight: signals::ref_new(false),
     extensions_menu_open: signals::signal(false),
     extensions: signals::signal([]),
-    active_folder_menu_id: signals::signal(""),
+    context_menu_anchor_x: signals::signal(8.0),
     context_menu_kind: signals::signal(""),
     context_menu_target_id: signals::signal(""),
     context_menu_anchor_y: signals::signal(0.0),
@@ -2422,7 +2422,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     reset_field_clean(self.new_folder_field, "")
     self.new_space_open.set(false); self.new_space_in_flight.v = false; self.new_space_epoch.v += 1
     reset_field_clean(self.sidebar_new_space_field, "")
-    self.active_folder_menu_id.set("")
     self.close_context_menu()
     self.status_notice.set("")
     self.confirm_delete_profile_id.set("")
@@ -2458,10 +2457,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     }
   }
 
-  let active_fmenu = self.active_folder_menu_id.untracked()
-  if active_fmenu != "" && !has_str_id(cur_folders, active_fmenu) {
-    self.active_folder_menu_id.set("")
-  }
   let ctx_kind = self.context_menu_kind.untracked()
   if ctx_kind != "" {
     let ctx_id = self.context_menu_target_id.untracked()
@@ -2470,6 +2465,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
         Some(tid) => self.visible_tab_set.v.contains(tid)
         None => false
       }
+    } else if ctx_kind == "folder" {
+      has_str_id(cur_folders, ctx_id)
     } else if ctx_kind == "favorite" {
       has_str_id(cur_favs, ctx_id)
     } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {

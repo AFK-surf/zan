@@ -1660,7 +1660,7 @@ test "B02 dialog reveal settles to scale=1.0 and alpha>=0.999 within 110ms" {
   t.dispose()
 }
 
-test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dismiss, long-name folder strip, Settings empty feedback, and OTR Profiles card" {
+test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dismiss, long-name folder menu, Settings empty feedback, and OTR Profiles card" {
   // 1. 240pt sidebar: New Folder 2-row card gives full-width input (>= 160pt), clean empty-input notice, and Esc dismiss.
   let sb_calls : Array[String] = []
   let sb_store = SidebarStore::new(98, fn(m, p) { sb_calls.push("\{m}:\{p}") }, fn(_, _, _, _) { () })
@@ -1709,13 +1709,13 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
   debug_assert(sb_store.new_folder_field.text() == "", "Escape must clear New Folder draft")
   debug_assert(sb_store.status_notice.get() == "", "Escape must clear status_notice")
 
-  // 2. 240pt Folder right-click inline strip with long name stays strictly inside [0, 240) and Close dismisses it.
-  sb_store.active_folder_menu_id.set("fld-long")
+  // 2. 240pt Folder right-click menu with long name stays strictly inside [0, 240) and Escape dismisses it.
+  sb_store.context_menu_target_id.set("fld-long")
+  sb_store.context_menu_kind.set("folder")
   tsb.draw()
   for lbl in [
-    "Close Folder Menu",
     "Add Tab to Engineering Documentation & Specs",
-    "Delete Engineering Documentation & Specs",
+    "Unpack Engineering Documentation & Specs",
   ] {
     let btn = tsb.get(view::Role::Button, label=lbl)
     let (bx, _, bw, bh) = btn.rect
@@ -1724,9 +1724,9 @@ test "Computer Use rubric R1-R6: 240pt sidebar New Folder 2-row bounds, Esc dism
       "240pt Folder strip control '\{lbl}' must stay strictly inside [0, 240) (got x=\{bx}, w=\{bw}, h=\{bh})",
     )
   }
-  tsb.click(view::Role::Button, label="Close Folder Menu")
+  tsb.key(ui::key_escape)
   tsb.draw()
-  debug_assert(sb_store.active_folder_menu_id.get() == "", "Close Folder Menu must dismiss folder strip")
+  debug_assert(sb_store.context_menu_kind.get() != "folder", "Escape dismisses folder menu")
   tsb.dispose()
 
   // 3. Settings empty-input feedback for Add Profile, Add Space, and Add Folder (0 RPCs + clear status_notice).
@@ -2116,7 +2116,7 @@ test "overlay-only delta fast path, batched snapshot, and unchanged array suppre
 }
 
 test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, deleted-folder cleanup, Settings Escape hierarchy and clean reopen" {
-  // 1. Sidebar inline sub-panels: Folder Context Strip Escape + mutual exclusion with New Folder / Archive + deleted-folder auto-clear.
+  // 1. Sidebar inline sub-panels: Folder Context Menu Escape + mutual exclusion with New Folder / Archive + deleted-folder auto-clear.
   let sb_calls : Array[String] = []
   let sb_store = SidebarStore::new(240, fn(m, p) { sb_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
   let sb_base_json = "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"fl-1\",\"name\":\"Docs\",\"spaceId\":\"sp-1\",\"collapsed\":false,\"items\":[]}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}],\"archivedTabs\":[{\"id\":\"ar-1\",\"title\":\"Old Tab\",\"url\":\"https://old.example.com\",\"spaceId\":\"sp-1\"}]}"
@@ -2124,24 +2124,26 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
   let tsb = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, sb_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
   tsb.run_for(250.0)
 
-  // Open Folder Context Strip -> press Escape -> MUST dismiss (Gate 2 Defect #4).
-  sb_store.active_folder_menu_id.set("fl-1")
+  // Open Folder Context Menu -> press Escape -> MUST dismiss (Gate 2 Defect #4).
+  sb_store.context_menu_target_id.set("fl-1")
+  sb_store.context_menu_kind.set("folder")
   tsb.draw()
-  debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is Some(_), "Folder context strip radiates Add Active Tab")
-  debug_assert(tsb.query(view::Role::Button, label="Delete Docs") is Some(_), "Folder context strip radiates Delete")
+  debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is Some(_), "Folder context menu radiates Add Active Tab")
+  debug_assert(tsb.query(view::Role::Button, label="Unpack Docs") is Some(_), "Folder context menu offers removal")
   tsb.key(ui::key_escape)
   tsb.draw()
-  debug_assert(sb_store.active_folder_menu_id.get() == "", "Escape dismisses Folder Context Strip")
-  debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is None, "Folder context strip unmounted after Escape")
+  debug_assert(sb_store.context_menu_kind.get() != "folder", "Escape dismisses Folder Context Menu")
+  debug_assert(tsb.query(view::Role::Button, label="Add Tab to Docs") is None, "Folder context menu unmounted after Escape")
 
-  // Mutual exclusion: opening New Folder closes Folder Context Strip; opening Archive closes New Folder; Escape closes Archive.
-  sb_store.active_folder_menu_id.set("fl-1")
+  // Mutual exclusion: opening New Folder closes Folder Context Menu; opening Archive closes New Folder; Escape closes Archive.
+  sb_store.context_menu_target_id.set("fl-1")
+  sb_store.context_menu_kind.set("folder")
   tsb.draw()
   tsb.act(view::Role::Button, view::Action::Activate, label="Create New")
   tsb.draw()
   tsb.act(view::Role::Button, view::Action::Activate, label="New Folder")
   tsb.draw()
-  debug_assert(sb_store.new_folder_open.get() && sb_store.active_folder_menu_id.get() == "", "New Folder closes active folder strip")
+  debug_assert(sb_store.new_folder_open.get() && sb_store.context_menu_kind.get() != "folder", "New Folder closes active folder menu")
   tsb.act(view::Role::Button, view::Action::Activate, label="Library")
   tsb.draw()
   tsb.act(view::Role::Button, view::Action::Activate, label="Archive (1)")
@@ -2152,14 +2154,15 @@ test "Computer Use Click-Graph C1-C5: sidebar inline Escape, mutual exclusion, d
   tsb.draw()
   debug_assert(!sb_store.archive_drawer_open.get(), "Escape closes Archive tray")
 
-  // Zombie strip guard: if active folder is deleted by snapshot, active_folder_menu_id auto-clears.
-  sb_store.active_folder_menu_id.set("fl-1")
+  // Zombie strip guard: if active folder is deleted by snapshot, menu auto-closes.
+  sb_store.context_menu_target_id.set("fl-1")
+  sb_store.context_menu_kind.set("folder")
   tsb.draw()
   sb_store.apply_snapshot(parse_snapshot_json(
     "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
   ))
   tsb.draw()
-  debug_assert(sb_store.active_folder_menu_id.get() == "", "Deleted folder auto-clears active_folder_menu_id")
+  debug_assert(sb_store.context_menu_kind.get() != "folder", "Deleted folder closes folder menu")
   tsb.dispose()
 
   // 2. Settings radiated buttons: Profile Rename empty focus/Cancel/Escape hierarchy, Delete Confirm Escape hierarchy, and clean reopen reset.
