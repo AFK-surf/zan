@@ -622,6 +622,7 @@ struct ZanWindowGroupManager {
 };
 
 struct OverlayHarness {
+  static constexpr uint64_t root_revision_ = 0;
   BrowserWindowInterface* browser_ = nullptr;
   views::Widget* browser_widget_ = nullptr;
   views::Widget* peek_ = nullptr;
@@ -630,10 +631,11 @@ struct OverlayHarness {
   bool Hide() { return HideInternal(/*restore_member_focus=*/true); }
   bool HideInternal(bool restore_member_focus) {
     ++hide_calls;
+    const auto revision = root_revision_;
     const bool weak_self = true;
 """
     + take(
-        OVERLAY_SRC.split("bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {", 1)[1],
+        OVERLAY_SRC.split("bool ZanOverlayWidget::HideInternal(", 1)[1],
         "  if (restore_member_focus) {",
         "  if (invar_surface_id_ > 0) {",
     )
@@ -1502,7 +1504,7 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
     prod_block = take(
         src,
         "#if BUILDFLAG(IS_WIN)\nnamespace {\n\nconstexpr UINT_PTR kZanOverlayParentFocusSubclassId",
-        "void ZanOverlayWidget::HideIfFocusMovedToBrowser() {",
+        "void ZanOverlayWidget::HideIfFocusMovedToBrowser(",
     )
     sync_bounds_block = take(
         src,
@@ -1511,12 +1513,12 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
     )
     act_block = take(
         src,
-        "void ZanOverlayWidget::OnWidgetActivationChanged(",
+        "void ZanOverlayWidget::OnWidgetVisibilityChanged(",
         "void ZanOverlayWidget::OnWidgetDestroying(",
     )
     hide_internal_body = take(
-        src.split("bool ZanOverlayWidget::HideInternal(bool restore_member_focus) {", 1)[1],
-        "  if (!IsShowing()) {",
+        src.split("bool ZanOverlayWidget::HideInternal(", 1)[1],
+        "  const bool showing = IsShowing();",
         "  if (invar_surface_id_ > 0) {",
     )
     overlay_close_branch = take(
@@ -1534,7 +1536,9 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
 #include <set>
 #include <string>
 
-#define BUILDFLAG(x) 1
+#define IS_WIN 1
+#define IS_MAC 0
+#define BUILDFLAG(x) (x)
 #define CALLBACK
 #define FROM_HERE 0
 #define METADATA_HEADER(cls, base_cls)
@@ -1602,7 +1606,7 @@ struct SequencedTaskRunner {
   void PostDelayedTask(int, Cb, TimeDelta) { ++g_delayed_hide_posts; }
 };
 template <typename Method, typename Ptr>
-int BindOnce(Method, Ptr) { return 0; }
+int BindOnce(Method, Ptr, uint64_t) { return 0; }
 }  // namespace base
 
 namespace views {
@@ -1680,6 +1684,7 @@ static std::map<HWND, HWND> g_root_ancestor_map;
 static std::set<HWND> g_destroyed_hwnds;
 static int g_set_focus_calls = 0;
 static int g_invoke_reply_calls = 0;
+static bool g_last_reply_ok = false;
 static int g_focus_native_calls = 0;
 static void* g_last_focused_nv = nullptr;
 static bool g_window_valid = true;
@@ -1711,6 +1716,7 @@ bool RemoveWindowSubclass(HWND h, SUBCLASSPROC p, UINT_PTR id) {
 bool IsWindow(HWND h) {
   return h != nullptr && g_window_valid && !g_destroyed_hwnds.contains(h);
 }
+bool IsWindowEnabled(HWND h) { return IsWindow(h); }
 HWND GetFocus() { return g_os_focus; }
 HWND GetForegroundWindow() { return g_os_foreground; }
 HWND GetAncestor(HWND h, UINT flags) {
@@ -1768,7 +1774,8 @@ struct ZanInvarLoader {
   }
   bool is_loaded() const { return loaded; }
   static void* NativeViewFn(int32_t id) { return id > 0 ? g_fake_child_nv : nullptr; }
-  static void InvokeReplyFn(int32_t, uint64_t, int32_t, const char*, uint32_t) {
+  static void InvokeReplyFn(int32_t, uint64_t, int32_t ok, const char*, uint32_t) {
+    g_last_reply_ok = ok;
     ++g_invoke_reply_calls;
   }
   auto native_view() const { return &NativeViewFn; }
@@ -1807,6 +1814,19 @@ class ZanOverlayWidget {
     ZanWindowGroup* GetGroupForHost(void*) const { return active_group; }
   };
   void* browser_ = nullptr;
+  struct { int generation = 0; } popup_owner_;
+  void ReleasePopupKeyboard(bool to_sidebar);
+  void RefreshPopupMouseAccess(bool = true) {}
+  bool CanPresentPopup() const { return true; }
+  struct Surface {
+    int slot;
+    uint64_t instance;
+    bool operator==(const Surface&) const = default;
+  };
+  uint64_t instance = 1;
+  Surface surface() const { return {invar_surface_id_, instance}; }
+  int popup_screen_bounds_ = 0;
+  uint64_t root_revision_ = 0;
   MockSidebar* invar_sidebar_ = nullptr;
   std::unique_ptr<views::Widget> widget_ = std::make_unique<views::Widget>();
   views::Widget* browser_widget_ = nullptr;
@@ -1823,12 +1843,14 @@ class ZanOverlayWidget {
   void KickVsyncPump();
   void SyncBounds();
   bool RunShowLockAndPresent(views::Widget* browser_widget) {
+    const auto revision = root_revision_;
 """
         + show_lock_and_present
         + r"""
   }
   bool Hide() { return RunHideInternalWin(/*restore_member_focus=*/true); }
-  bool RunHideInternalWin(bool restore_member_focus) {
+  bool RunHideInternalWin(bool restore_member_focus, bool externally_hidden = false) {
+    const auto revision = root_revision_;
 """
         + hide_internal_body
         + r"""
@@ -1839,15 +1861,19 @@ class ZanOverlayWidget {
         + overlay_close_branch
         + r"""
   }
-  void HideIfFocusMovedToBrowser() {}
+  void HideIfFocusMovedToBrowser(uint64_t) {}
   void InstallParentFocusSubclass();
   void UninstallParentFocusSubclass();
   void HandleParentNativeSetFocus();
   void FocusInvarSurface(bool request_view_focus);
   void OnInvarHostFocused();
+  bool ClosePopup(const char*) { popup_owner_.generation = 0; return true; }
+  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible);
+  void OnWidgetVisibilityOnScreenChanged(views::Widget* widget, bool visible);
   void OnWidgetActivationChanged(views::Widget* widget, bool active);
 };
 """
+        + take(src, "void ZanOverlayWidget::ReleasePopupKeyboard(", "void ZanOverlayWidget::DismissPopup()")
         + prod_block
         + "\n"
         + sync_bounds_block
@@ -2063,6 +2089,40 @@ int main() {
     owned_swap->SyncBounds();
     Check(!owned_swap && g_sync_native_bounds_calls == sync_before,
           "SyncBounds() owner destroy during SetBounds() exits with 0 UAF");
+  }
+
+  {
+    ZanOverlayWidget ov;
+    ov.browser_widget_ = &browser_w;
+    auto* same = ov.widget_.get();
+    same->on_set_bounds = [&]() { ++ov.root_revision_; };
+    Check(!ov.RunShowLockAndPresent(&browser_w) && same->show_calls == 0 &&
+              same->activate_calls == 0, "replacement root on same widget aborts old Show");
+    ov.popup_owner_.generation = 1;
+    const int before = g_invoke_reply_calls;
+    ov.RunOverlayCloseInvoke(123, "overlayClose");
+    Check(g_invoke_reply_calls == before + 1 && same->hide_calls == 0 &&
+              !g_last_reply_ok, "legacy close returns rejection without hiding popup");
+  }
+
+  {
+    ZanOverlayWidget ov;
+    views::Widget clicked, host;
+    ov.browser_widget_ = &host;
+    HWND hidden = views::HWNDForWidget(ov.widget_.get());
+    HWND target = views::HWNDForWidget(&host);
+    host.on_activate = [&]() { g_os_foreground = target; };
+    g_os_foreground = hidden;
+    g_os_focus = hidden;
+    ov.ReleasePopupKeyboard(false);
+    Check(g_os_foreground == target && g_os_focus == target,
+          "action releases native keyboard stuck on hidden popup to browser");
+    g_os_foreground = g_os_focus = views::HWNDForWidget(&clicked);
+    ov.ReleasePopupKeyboard(false);
+    Check(g_os_foreground == views::HWNDForWidget(&clicked) && host.activate_calls == 1,
+          "an outside click that took focus keeps it");
+    g_os_foreground = nullptr;
+    g_os_focus = nullptr;
   }
 
   // 16. Production Show() LockPaintAsActive() re-entrancy (PR #105 R1 P1):
@@ -2404,6 +2464,7 @@ struct ZanOverlayWidget {
   void UnregisterHiddenWarm() {}
   void UninstallParentFocusSubclass() {}
   void DestroyWidget() { invar_sidebar_->StopOmniboxSession(); }
+  void InvalidatePopupSurface() {}
   void OnWidgetDestroying(views::Widget*);
 };
 """

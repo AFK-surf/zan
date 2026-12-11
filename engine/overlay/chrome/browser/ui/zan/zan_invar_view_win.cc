@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "base/i18n/rtl.h"
@@ -320,6 +322,8 @@ struct FlyoutWinEventHookGuard {
 struct ChildInputConfig {
   bool forward_shortcuts = false;
   uint64_t vsync_surface_key = 0;
+  PopupPointerFocus<bool> pointer_focus{};
+  UINT32 touch_id = 0;
   int64_t last_vsync_kick_ms = -1;
 };
 
@@ -356,6 +360,24 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
     ChildInputConfigs().erase(child_key);
     RemoveWindowSubclass(hwnd, ZanInvarShortcutSubclassProc, u_id_subclass);
     return DefSubclassProc(hwnd, msg, wparam, lparam);
+  }
+  const bool mouse_down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
+                          msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
+  auto config = ChildInputConfigs().find(child_key);
+  if (config != ChildInputConfigs().end() && config->second.forward_shortcuts) {
+    auto& input = config->second;
+    const UINT32 pointer = GET_POINTERID_WPARAM(wparam);
+    const bool contact = msg == WM_POINTERDOWN && !input.touch_id;
+    if (contact || (mouse_down && !input.touch_id)) {
+      input.pointer_focus.Begin(InvarNativeViewHasFocusPlatform(hwnd));
+      if (contact)
+        input.touch_id = pointer;
+    } else if ((pointer == input.touch_id &&
+                (msg == WM_POINTERUP || msg == WM_POINTERCAPTURECHANGED)) ||
+               msg == WM_CANCELMODE || msg == WM_KILLFOCUS) {
+      input.touch_id = 0;
+      input.pointer_focus.pressed.reset();
+    }
   }
   if (msg == WM_MOUSEACTIVATE) {
     const LRESULT res = DefSubclassProc(hwnd, msg, wparam, lparam);
@@ -436,7 +458,14 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
       return 0;
     }
   }
-  return DefSubclassProc(hwnd, msg, wparam, lparam);
+  const LRESULT result = DefSubclassProc(hwnd, msg, wparam, lparam);
+  // The native handler may have destroyed the child or replaced its attachment.
+  if (mouse_down) {
+    auto live = ChildInputConfigs().find(child_key);
+    if (live != ChildInputConfigs().end() && !live->second.touch_id)
+      live->second.pointer_focus.pressed.reset();
+  }
+  return result;
 }
 
 void PositionChildHwnd(views::NativeViewHost* host,
@@ -745,7 +774,8 @@ bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
   ChildInputConfigs().erase(child_key);
   if (forward_browser_shortcuts || vsync_surface_key != 0) {
     ChildInputConfigs()[child_key] =
-        ChildInputConfig{forward_browser_shortcuts, vsync_surface_key, -1};
+        ChildInputConfig{.forward_shortcuts = forward_browser_shortcuts,
+                         .vsync_surface_key = vsync_surface_key};
     if (!SetWindowSubclass(child, ZanInvarShortcutSubclassProc,
                            kZanInvarShortcutSubclassId, 0)) {
       ChildInputConfigs().erase(child_key);
@@ -828,6 +858,45 @@ void FocusInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
   if (IsWindow(child) && GetFocus() != child) {
     SetFocus(child);
   }
+}
+
+bool InvarNativeViewHasFocusPlatform(void* native_view) {
+  HWND child = static_cast<HWND>(native_view);
+  HWND focused = GetFocus();
+  return child && focused && (focused == child || IsChild(child, focused));
+}
+
+bool PointerStartedInSidebarPlatform(void* native_view, bool keyboard) {
+  auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
+  const bool current = keyboard || InvarNativeViewHasFocusPlatform(native_view);
+  return it == ChildInputConfigs().end() ? current :
+      it->second.pointer_focus.Open(current, keyboard);
+}
+
+void NotePopupPointerRequestPlatform(void* native_view) {
+  auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
+  if (it != ChildInputConfigs().end())
+    it->second.pointer_focus.Request();
+}
+
+bool FinishPopupPointerPlatform(void* native_view, bool /*restore_previous*/) {
+  auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
+  if (it != ChildInputConfigs().end())
+    it->second.pointer_focus.open.reset();
+  return true;
+}
+
+void ResetPopupPointerPlatform(void* native_view) {
+  auto it = ChildInputConfigs().find(reinterpret_cast<uintptr_t>(native_view));
+  if (it != ChildInputConfigs().end()) {
+    it->second.pointer_focus = {};
+    it->second.touch_id = 0;
+  }
+}
+
+bool CanFocusPopupWindowPlatform(views::Widget* widget) {
+  HWND window = widget ? views::HWNDForWidget(widget) : nullptr;
+  return window && IsWindowEnabled(window) && GetForegroundWindow() == window;
 }
 
 }  // namespace zan

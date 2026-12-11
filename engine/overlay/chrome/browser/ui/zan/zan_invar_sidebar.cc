@@ -1277,6 +1277,8 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   if (shell_view_) {
     shell_view_->DismissActionToast();
   }
+  ResetPopupPointerPlatform(NativePopupOpenerView(false));
+  ++profile_revision_;
   RebindActiveTabStripObserver();
   // Clear cached per-Profile collections from previous Profile immediately
   // until the new Profile's ZanSharedStore read resolves, preventing bleed.
@@ -1594,6 +1596,9 @@ base::DictValue ZanInvarSidebar::BuildOverlayPayloadDict(
   } else {
     ov.Set("initialQuery", "");
   }
+  if (const auto* popup = overlay_request.FindDict("popup"); popup && open) {
+    ov.Set("popup", popup->Clone());
+  }
   ov.Set("seq", seq);
   return ov;
 }
@@ -1606,6 +1611,113 @@ base::DictValue ZanInvarSidebar::AttachOverlayToSnapshot(
   base_snapshot.Set("overlay",
                     BuildOverlayPayloadDict(overlay_request, open, seq));
   return base_snapshot;
+}
+
+gfx::Rect ZanInvarSidebar::PopupWorkArea() const {
+  if (!host_view_ || !host_view_->GetWidget() || !host_view_->IsDrawn())
+    return {};
+  auto* browser = host_view_->GetWidget()->GetTopLevelWidget();
+  if (!browser)
+    return {};
+  gfx::Rect rect = browser->GetClientAreaBoundsInScreen();
+  auto origin = host_view_->GetBoundsInScreen().origin();
+  rect.Offset(-origin.x(), -origin.y());
+  return rect;
+}
+
+PopupOrigin ZanInvarSidebar::CurrentPopupOrigin() const {
+  return {window_id_,
+          GetActiveProfileId(),
+          {surface_id_, surface_instance_},
+          profile_revision_};
+}
+
+void* ZanInvarSidebar::NativePopupOpenerView(bool require_drawn) const {
+  auto* loader = ZanInvarLoader::Get();
+  return attached_to_host_view_ && host_view_ && (!require_drawn || host_view_->IsDrawn()) &&
+                 surface_id_ > 0 && loader->is_loaded()
+             ? loader->native_view()(surface_id_)
+             : nullptr;
+}
+
+bool ZanInvarSidebar::PointerStartedInSidebar(bool keyboard) const {
+  return PointerStartedInSidebarPlatform(NativePopupOpenerView(), keyboard);
+}
+
+void ZanInvarSidebar::FinishPopupPointer(const PopupOrigin& origin, bool restore_previous) {
+  if (origin != CurrentPopupOrigin())
+    return;
+  if (!FinishPopupPointerPlatform(NativePopupOpenerView(false), restore_previous) && restore_previous) {
+    if (auto* active = GetActiveBrowser()) {
+      if (auto* page = active->GetTabStripModel()->GetActiveWebContents())
+        page->Focus();
+    }
+  }
+}
+
+void ZanInvarSidebar::PreparePopupEscapeFocus(const PopupOrigin& origin) {
+  if (origin == CurrentPopupOrigin()) {
+    if (void* native = NativePopupOpenerView())
+      FocusInvarNativeViewPlatform(host_view_, native);
+  }
+}
+
+void ZanInvarSidebar::PopupClosed(const PopupOrigin& origin,
+                                  uint64_t revision,
+                                  base::DictValue event,
+                                  PopupFocusReturn focus) {
+  auto weak = weak_factory_.GetWeakPtr();
+  const auto is_current = [&] {
+    return weak && origin == CurrentPopupOrigin() && shell_view_ &&
+           shell_view_->overlay() &&
+           shell_view_->overlay()->root_revision() == revision;
+  };
+  if (!is_current())
+    return;
+  auto* loader = ZanInvarLoader::Get();
+  const auto owns_window = [&] {
+    auto* widget = shell_view_->GetWidget();
+    return widget && CanFocusPopupWindowPlatform(widget->GetTopLevelWidget());
+  };
+#if BUILDFLAG(IS_WIN)
+  // Invar focuses its child HWND on right-down. Restore the active page after
+  // returning the keyboard to that browser, including its active Profile member.
+  if (focus == PopupFocusReturn::kPrevious) {
+    auto* manager = ZanWindowGroupManager::GetInstance();
+    auto* group = manager ? manager->GetGroupForHost(browser_) : nullptr;
+    auto* member = group ? group->GetActiveMemberWidget() : nullptr;
+    if (member ? CanFocusPopupWindowPlatform(member) : owns_window()) {
+      auto* active = GetActiveBrowser();
+      if (auto* page = active ? active->GetTabStripModel()->GetActiveWebContents() : nullptr)
+        page->Focus();
+    }
+    if (!is_current())
+      return;
+  }
+#endif
+  // Cocoa prepared the parent's responder before native Hide.
+  const bool restore = focus == PopupFocusReturn::kSidebar && owns_window();
+  if (restore) {
+    if (void* native = NativePopupOpenerView()) {
+      FocusInvarNativeViewPlatform(host_view_, native);
+    } else if (auto* active = GetActiveBrowser()) {
+      if (auto* tab = active->GetTabStripModel()->GetActiveWebContents())
+        tab->Focus();
+    }
+  }
+  // Requesting native focus can synchronously open a different root.
+  if (!is_current())
+    return;
+  auto snap = BuildSnapshot();
+  if (!is_current())
+    return;
+  event.Set("restoreFocus", restore && owns_window() &&
+                                InvarNativeViewHasFocusPlatform(NativePopupOpenerView()));
+  snap.Set("popupClosed", std::move(event));
+  auto json = base::WriteJson(snap);
+  if (json && surface_id_ > 0 && loader->is_loaded())
+    loader->push_snapshot()(surface_id_, json->data(),
+                            static_cast<uint32_t>(json->size()));
 }
 
 void ZanInvarSidebar::StopOmniboxSession() {
@@ -1997,6 +2109,8 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     TabStripModel* tab_strip_model,
     const TabStripModelChange& change,
     const TabStripSelectionChange& selection) {
+  if (shell_view_ && shell_view_->overlay())
+    shell_view_->overlay()->RefreshPopupMouseAccess();
   const std::string active_pid = GetActiveProfileId();
 #if BUILDFLAG(IS_WIN)
   auto weak_self = weak_factory_.GetWeakPtr();
@@ -2240,6 +2354,8 @@ void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabInterface* /*tab*/,
 #endif
 
 void ZanInvarSidebar::OnSplitTabChanged(const SplitTabChange& /*change*/) {
+  if (shell_view_ && shell_view_->overlay())
+    shell_view_->overlay()->RefreshPopupMouseAccess();
   PushSnapshot();
 }
 
@@ -2339,6 +2455,56 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       params_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
   const base::DictValue empty_params;
   const base::DictValue& params = parsed ? *parsed : empty_params;
+
+  if (method == "popupGeometry" || method == "popupOpen" ||
+      method == "popupUpdate" || method == "popupClose") {
+    auto* overlay = shell_view_ ? shell_view_->overlay() : nullptr;
+    if (!overlay || !parsed) {
+      Reply(reply_surface_id, req_id, false, base::Value(false));
+      return;
+    }
+    // Invar may invoke while it is building its tree. Surface creation,
+    // hiding and snapshot delivery must run outside that callback.
+    const PopupOrigin origin = CurrentPopupOrigin();
+    const bool from_sidebar = reply_surface_id == origin.surface.slot;
+    // Claim within the actual input callback, before posting the geometry
+    // task. A direct A -> B handoff first issues the old popup's close.
+    if (from_sidebar && (method == "popupGeometry" || method == "popupClose"))
+      NotePopupPointerRequestPlatform(NativePopupOpenerView());
+    const PopupCaller caller{from_sidebar ? origin.surface : overlay->surface(),
+                             from_sidebar};
+    if (caller.surface.slot != reply_surface_id || caller.surface.slot <= 0)
+      return;
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<ZanInvarSidebar> self, uint64_t revision,
+               PopupOrigin origin, PopupCaller caller, uint64_t id,
+               std::string method, base::DictValue params) {
+              auto caller_is_live = [&] {
+                return self && self->shell_view_ &&
+                       self->shell_view_->overlay() &&
+                       caller.IsLive(self->CurrentPopupOrigin().surface,
+                                     self->shell_view_->overlay()->surface());
+              };
+              if (!caller_is_live())
+                return;
+              auto* w = self->shell_view_->overlay();
+              base::Value result;
+              if (revision == w->root_revision() &&
+                  origin == self->CurrentPopupOrigin())
+                result = w->HandlePopup(method, params, caller.surface, origin,
+                                        self->PopupWorkArea());
+              if (caller_is_live()) {
+                if (origin != self->CurrentPopupOrigin())
+                  result = base::Value();
+                self->Reply(caller.surface.slot, id, !result.is_none(), result);
+              }
+            },
+            weak_factory_.GetWeakPtr(), overlay->root_revision(), origin,
+            caller, req_id, method, std::move(*parsed)));
+    return;
+  }
 
   if (method == "getSnapshot") {
     Reply(reply_surface_id, req_id, true, base::Value(BuildSnapshot()));
@@ -4139,6 +4305,9 @@ void ZanInvarSidebar::Reply(int32_t target_surface_id,
 base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   base::DictValue snap;
   const std::string active_profile_id = GetActiveProfileId();
+  base::DictValue caps;
+  caps.Set("popupV1", true);
+  snap.Set("hostCaps", std::move(caps));
   snap.Set("windowId", window_id_);
   snap.Set("activeProfileId", active_profile_id);
   snap.Set("activeSpaceId", active_space_id_);
@@ -4438,6 +4607,7 @@ std::optional<int> ZanInvarSidebar::FindTabIndexById(TabStripModel* model,
 }
 
 void ZanInvarSidebar::DetachSurface() {
+  ++surface_instance_;
 #if BUILDFLAG(IS_WIN)
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 #endif

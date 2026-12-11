@@ -586,6 +586,8 @@ def run_flyout_region_probe(td: pathlib.Path, sanitize: list[str]) -> None:
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace base {
@@ -1111,8 +1113,12 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path, sanitize: list[str]) -> No
 #include <cstdio>
 #include <functional>
 #include <map>
+#include <optional>
+#include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_popup.h"
+using UINT32 = uint32_t;
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace base {
@@ -1693,14 +1699,18 @@ def run_input_subclass_probe(td: pathlib.Path, sanitize: list[str]) -> None:
          MA_NOACTIVATEANDEAT -> MA_NOACTIVATE while preserving MA_NOACTIVATE;
       4) WM_NCDESTROY cleans up ChildInputConfigs and removes subclass."""
     win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    focus = win_src[win_src.index("bool PointerStartedInSidebarPlatform("):win_src.index("bool CanFocusPopupWindowPlatform(")]
     body = win_src[win_src.index("struct ChildInputConfig"):win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,")]
     probe = r'''
 #include <cassert>
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
 
 namespace base {
 template <typename T>
@@ -1755,6 +1765,12 @@ constexpr UINT WM_SYSKEYUP = 0x0105;
 constexpr UINT WM_SYSCHAR = 0x0106;
 constexpr UINT WM_MOUSEMOVE = 0x0200;
 constexpr UINT WM_LBUTTONDOWN = 0x0201;
+constexpr UINT WM_RBUTTONDOWN = 0x0204;
+constexpr UINT WM_MBUTTONDOWN=0x207, WM_XBUTTONDOWN=0x20b, WM_CANCELMODE=0x1f;
+constexpr UINT WM_POINTERDOWN=0x246, WM_POINTERUP=0x247, WM_POINTERCAPTURECHANGED=0x24c;
+using UINT32=uint32_t;
+#define GET_POINTERID_WPARAM(w) ((w)&0xffff)
+static void (*native_pointer)(HWND,UINT)=nullptr;
 constexpr UINT WM_MOUSEWHEEL = 0x020A;
 constexpr UINT WM_PAINT = 0x000F;
 constexpr LRESULT MA_ACTIVATE = 1;
@@ -1779,21 +1795,75 @@ SHORT GetKeyState(int vk) { return (vk == VK_CONTROL && g_ctrl_down) ? static_ca
 LRESULT SendMessageW(HWND, UINT, WPARAM, LPARAM) { ++g_send_calls; return 0; }
 using SUBCLASSPROC = LRESULT (*)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 BOOL RemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR) { ++g_remove_calls; return 1; }
-LRESULT DefSubclassProc(HWND, UINT, WPARAM, LPARAM) { return g_def_return; }
+LRESULT DefSubclassProc(HWND h, UINT msg, WPARAM, LPARAM) {
+  if (native_pointer) native_pointer(h,msg);
+  return g_def_return;
+}
 
 namespace zan {
-''' + body + r'''
+bool held_sidebar_focus=false;
+bool InvarNativeViewHasFocusPlatform(void*) { return held_sidebar_focus; }
+''' + body + focus + r'''
 }  // namespace zan
 
+void CheckEscapeCharacter(bool sidebar, bool expect_page);
 int main() {
   using namespace zan;
   HWND overlay_hwnd = reinterpret_cast<HWND>(0x2001);
   HWND sidebar_hwnd = reinterpret_cast<HWND>(0x2002);
   ChildInputConfigs()[reinterpret_cast<uintptr_t>(overlay_hwnd)] =
-      ChildInputConfig{/*forward_shortcuts=*/false, /*vsync_surface_key=*/0xCAFE, -1};
+      ChildInputConfig{.forward_shortcuts=false, .vsync_surface_key=0xCAFE};
   ChildInputConfigs()[reinterpret_cast<uintptr_t>(sidebar_hwnd)] =
-      ChildInputConfig{/*forward_shortcuts=*/true, /*vsync_surface_key=*/0xBEEF, -1};
+      ChildInputConfig{.forward_shortcuts=true, .vsync_surface_key=0xBEEF};
 
+  auto message = [&](UINT m, WPARAM id=0) {
+    ZanInvarShortcutSubclassProc(sidebar_hwnd,m,id,0,kZanInvarShortcutSubclassId,0);
+  };
+  native_pointer = [](HWND h, UINT m) {
+    if (m==WM_RBUTTONDOWN || m==WM_LBUTTONDOWN || m==WM_POINTERDOWN)
+      held_sidebar_focus=true;  // pinned Invar SetFocus before calling Pion
+    if (m==WM_RBUTTONDOWN) NotePopupPointerRequestPlatform(h);
+  };
+  for (int mode=0; mode<6; ++mode) {
+    held_sidebar_focus=false;
+    if (mode==1) message(WM_LBUTTONDOWN); // ordinary click, then secondary click
+    if (mode==2 || mode==3) { // long hold vs canceled touch, then AX
+      message(WM_POINTERDOWN,9);
+      if (mode==2) NotePopupPointerRequestPlatform(sidebar_hwnd);
+      message(mode==2 ? WM_POINTERUP : WM_POINTERCAPTURECHANGED,9);
+    } else if (mode<2) message(WM_RBUTTONDOWN);
+    else message(WM_LBUTTONDOWN); // unclaimed mouse down followed by AX or F10
+    bool sidebar=PointerStartedInSidebarPlatform(sidebar_hwnd,mode==5);
+    CheckEscapeCharacter(sidebar, mode==0 || mode==2);
+    FinishPopupPointerPlatform(sidebar_hwnd,false);
+  }
+  auto request_touch_geometry = [&] {
+    held_sidebar_focus=false; // touch starts on the sidebar with page focus
+    message(WM_POINTERDOWN,9);
+    NotePopupPointerRequestPlatform(sidebar_hwnd);
+    assert(held_sidebar_focus);
+  };
+  // A is abandoned before open. B requests geometry without a second press.
+  for (bool lifted_before_request : {false,true}) {
+    request_touch_geometry();
+    if (lifted_before_request) message(WM_POINTERUP,9);
+    NotePopupPointerRequestPlatform(sidebar_hwnd);
+    if (!lifted_before_request) message(WM_POINTERUP,9);
+    CheckEscapeCharacter(PointerStartedInSidebarPlatform(sidebar_hwnd,false),false);
+    FinishPopupPointerPlatform(sidebar_hwnd,false);
+  }
+  // When A did open, B inherits its page owner through the close receipt.
+  request_touch_geometry();
+  message(WM_POINTERUP,9);
+  assert(!PointerStartedInSidebarPlatform(sidebar_hwnd,false));
+  message(WM_RBUTTONDOWN);
+  FinishPopupPointerPlatform(sidebar_hwnd,false);
+  NotePopupPointerRequestPlatform(sidebar_hwnd);
+  CheckEscapeCharacter(PointerStartedInSidebarPlatform(sidebar_hwnd,false),true);
+  FinishPopupPointerPlatform(sidebar_hwnd,false);
+  native_pointer=nullptr;
+
+  ZanWinVsyncPump::Get()->kicks.clear();
   // 1. Overlay WM_MOUSEWHEEL kicks pump once per 100ms; WM_PAINT does not kick.
   auto* pump = ZanWinVsyncPump::Get();
   base::TimeTicks::g_now_ms = 1000;
@@ -1838,12 +1908,46 @@ int main() {
   return 0;
 }
 '''
+    # Link the Windows branch of the production close receipt to the native
+    # input probe. The page and sidebar focus APIs select distinct key sinks.
+    receipt_source = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text()
+    receipt = receipt_source[receipt_source.index("void* ZanInvarSidebar::NativePopupOpenerView"):
+                             receipt_source.index("void ZanInvarSidebar::StopOmniboxSession")]
+    fixture = (ROOT / "ui/scripts/popup_host_test.inc").read_text().split('#include "receipt.inc"')[0]
+    fixture = fixture.replace("namespace zan {", "namespace win_receipt { using namespace zan;")
+    fixture = fixture.replace("using Widget = zan::Widget;", "using Widget = win_receipt::Widget;")
+    fixture = fixture.replace("#define IS_MAC 1", "#define IS_MAC 0\n#define IS_WIN 1")
+    fixture = fixture.replace("void Focus() {}", "std::function<void()> on_focus; void Focus() { on_focus(); }")
+    fixture = fixture.replace("struct Sidebar {", "struct Sidebar { void* browser_ = nullptr;")
+    receipt_file = td / "win_receipt.cc"
+    receipt_file.write_text(fixture + receipt.replace("ZanInvarSidebar::", "Sidebar::") + r"""
+}
+void CheckEscapeCharacter(bool sidebar, bool expect_page) {
+  using namespace win_receipt;
+  (void)kDeactivationSettleDelay;
+  Sidebar s;
+  uint64_t revision=1;
+  s.host.revision=&revision;
+  std::string page, row, elsewhere;
+  for (bool foreground : {false,true}) {
+    std::string* recipient=&elsewhere;
+    s.host.focused=foreground;
+    s.host.on_focus=[&]{recipient=&row;};
+    s.model.on_focus=[&]{recipient=&page;};
+    s.PopupClosed(s.origin,revision,{},sidebar ? PopupFocusReturn::kSidebar : PopupFocusReturn::kPrevious);
+    recipient->push_back('x');
+    assert(elsewhere=="x");
+    assert(page==(foreground && expect_page ? "x" : ""));
+    assert(row==(foreground && !expect_page ? "x" : ""));
+  }
+}
+""")
     src = td / "input_subclass_probe.cc"
     exe = td / f"input_subclass_probe{EXE_EXT}"
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
-        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"), str(src), "-o", str(exe)],
-        check=True,
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, "-I", str(ROOT / "engine/overlay"),
+         str(src), str(receipt_file), "-o", str(exe)], check=True,
     )
     subprocess.run([str(exe)], check=True)
 

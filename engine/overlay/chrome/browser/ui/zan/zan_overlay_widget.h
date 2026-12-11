@@ -4,7 +4,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "build/build_config.h"
+
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_multi_source_observation.h"
@@ -12,11 +16,15 @@
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
 
 class BrowserWindowInterface;
+namespace tabs {
+class ScopedAcceptMouseEventsWhileWindowInactive;
+}
 
 namespace views {
 class NativeViewHost;
@@ -26,6 +34,7 @@ class View;
 namespace zan {
 
 class HeartbeatWindow;
+class PopupMouseDispatch;
 class ZanInvarSidebar;
 class ZanPeekWidget;
 
@@ -47,6 +56,17 @@ class ZanOverlayWidget : public views::WidgetObserver {
                     const std::string& scope,
                     const std::string& initial_query = std::string());
   bool Hide();
+  uint64_t root_revision() const { return root_revision_; }
+  PopupSurface surface() const {
+    return {invar_surface_id_, surface_instance_};
+  }
+  void RefreshPopupMouseAccess(bool key_window = true);
+  base::Value HandlePopup(const std::string& method,
+                          const base::DictValue& params,
+                          PopupSurface caller,
+                          const PopupOrigin& origin,
+                          const gfx::Rect& work_area);
+  void DismissPopup();
 
   bool IsShowing() const;
   static bool ReclaimOneHiddenOverlay();
@@ -60,6 +80,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
   // views::WidgetObserver:
   void OnWidgetBoundsChanged(views::Widget* widget,
                              const gfx::Rect& new_bounds) override;
+  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible) override;
+  void OnWidgetVisibilityOnScreenChanged(views::Widget* widget,
+                                         bool visible) override;
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   void OnWidgetDestroying(views::Widget* widget) override;
 
@@ -97,8 +120,21 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void InstallParentFocusSubclass();
   void FocusInvarSurface(bool request_view_focus);
   void OnInvarHostFocused();
-  bool HideInternal(bool restore_member_focus);
-  void HideIfFocusMovedToBrowser();
+  bool HideInternal(bool restore_member_focus, bool externally_hidden = false);
+  void HideIfFocusMovedToBrowser(uint64_t revision);
+  bool ClosePopup(const std::string& reason);
+  PopupOwner popup_owner_;
+  void InvalidatePopupSurface();
+  void ReleasePopupKeyboard(bool to_sidebar);
+  bool CanPresentPopup() const;
+  uint64_t surface_instance_ = 1;
+#if BUILDFLAG(IS_MAC)
+  std::vector<std::unique_ptr<tabs::ScopedAcceptMouseEventsWhileWindowInactive>>
+      popup_mouse_access_;
+  std::unique_ptr<PopupMouseDispatch> popup_mouse_dispatch_;
+#endif
+  gfx::Rect popup_screen_bounds_;
+  uint64_t root_revision_ = 0;
 
   raw_ptr<views::View> anchor_view_;
   raw_ptr<BrowserWindowInterface> browser_;

@@ -11,6 +11,7 @@
 #include "base/callback_list.h"
 #include "base/containers/flat_map.h"
 #include "base/files/file_path.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
@@ -21,13 +22,15 @@
 #include "chrome/browser/profiles/profile_attributes_storage.h"
 #include "chrome/browser/profiles/profile_manager_observer.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
-#include "chrome/common/chrome_version.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
+#include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "chrome/common/chrome_version.h"
 #include "components/prefs/pref_change_registrar.h"
+#include "ui/gfx/geometry/rect.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -44,6 +47,7 @@ struct FaviconImageResult;
 
 namespace views {
 class NativeViewHost;
+class Widget;
 }
 
 namespace zoom {
@@ -57,6 +61,22 @@ class ZanExtensionsBridge;
 class ZanOmniboxSession;
 class ZanShellView;
 
+// True only while a specific browser/overlay owns foreground input and may
+// accept focus without displacing a system dialog or another application.
+bool CanFocusPopupWindowPlatform(views::Widget* widget);
+#if BUILDFLAG(IS_MAC)
+class PopupMouseDispatch {
+ public:
+  virtual ~PopupMouseDispatch() = default;
+  virtual bool RetainForOwner(views::Widget* owner, base::OnceClosure finished) = 0;
+};
+std::unique_ptr<PopupMouseDispatch> ObservePopupMouseDispatch();
+#endif
+bool InvarNativeViewHasFocusPlatform(void* native_view);
+void NotePopupPointerRequestPlatform(void* native_view);
+bool PointerStartedInSidebarPlatform(void* native_view, bool keyboard);
+bool FinishPopupPointerPlatform(void* native_view, bool restore_previous);
+void ResetPopupPointerPlatform(void* native_view);
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view,
                                    bool forward_browser_shortcuts = false,
@@ -111,6 +131,16 @@ class ZanInvarSidebar : public TabStripModelObserver,
       bool open,
       int seq);
   void StopOmniboxSession();
+  PopupOrigin CurrentPopupOrigin() const;
+  bool PointerStartedInSidebar(bool keyboard) const;
+  void FinishPopupPointer(const PopupOrigin& origin, bool restore_previous);
+  void PreparePopupEscapeFocus(const PopupOrigin& origin);
+  void PopupClosed(const PopupOrigin& origin,
+                   uint64_t revision,
+                   base::DictValue event,
+                   PopupFocusReturn focus);
+  BrowserWindowInterface* GetActiveBrowser() const;
+  gfx::Rect PopupWorkArea() const;
   base::DictValue AttachOverlayToSnapshot(
       base::DictValue base_snapshot,
       const base::DictValue& overlay_request,
@@ -164,6 +194,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnProfileIsOmittedChanged(const base::FilePath& profile_path) override;
 
  private:
+  void* NativePopupOpenerView(bool require_drawn = true) const;
   static const ZanInvarHostVtable& GetHostVtable();
   static void OnInvokeJsonThunk(void* host_ctx,
                                 uint64_t req_id,
@@ -178,7 +209,6 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                   uint32_t key_code,
                                   uint32_t mods);
 
-  BrowserWindowInterface* GetActiveBrowser() const;
   std::string GetActiveProfileId() const;
   void ApplyTransferredPlacementOrDefault(const std::string& profile_id,
                                           int tab_id);
@@ -271,6 +301,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   raw_ptr<TabStripModel> observed_model_ = nullptr;
   const std::string window_id_;
 
+  uint64_t surface_instance_ = 1;
+  uint64_t profile_revision_ = 0;
   int32_t surface_id_ = -1;
   bool attached_to_host_view_ = false;
   bool initial_snapshot_pushed_ = false;

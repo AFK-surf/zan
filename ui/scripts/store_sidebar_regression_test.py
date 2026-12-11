@@ -164,9 +164,13 @@ constexpr size_t kMaxFavoritesPerProfile = 8;
     + r"""
 struct Profile {};
 struct BrowserWindowInterface {};
+void ResetPopupPointerPlatform(void* p) { ++*static_cast<int*>(p); }
 struct ZanInvarSidebar {
   struct ShellView { void DismissActionToast() {} };
   ShellView* shell_view_ = nullptr;
+  int pointer_resets = 0;
+  void* NativePopupOpenerView(bool) { return &pointer_resets; }
+  unsigned profile_revision_ = 0;
   BrowserWindowInterface* browser_ = nullptr;
   string active;
   string active_space_id_;
@@ -368,7 +372,7 @@ int main() {
     sb.cached_favorites_profile_id_ = "Profile 1";
     sb.active = "Default";
     sb.OnActiveProfileChanged(nullptr, nullptr);
-    Expect(sb.tab_placements_by_profile_["Default"].contains(42) &&
+    Expect(sb.pointer_resets == 2 && sb.profile_revision_ == 2 && sb.tab_placements_by_profile_["Default"].contains(42) &&
                sb.tab_placements_by_profile_["Default"][42] ==
                    std::make_pair(string("life"), string("reading")),
            "A -> B -> A preserves live tab 42 space and folder");

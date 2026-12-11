@@ -2,6 +2,21 @@
 
 namespace zan {
 
+bool InvarNativeViewHasFocusPlatform(void* /*native_view*/) {
+  return false;
+}
+
+bool PointerStartedInSidebarPlatform(void*, bool keyboard) {
+  return keyboard;
+}
+void NotePopupPointerRequestPlatform(void*) {}
+bool FinishPopupPointerPlatform(void*, bool) { return true; }
+void ResetPopupPointerPlatform(void*) {}
+
+bool CanFocusPopupWindowPlatform(views::Widget* /*widget*/) {
+  return false;
+}
+
 bool AttachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
                                    void* /*native_view*/,
                                    bool /*forward_browser_shortcuts*/,

@@ -64,6 +64,7 @@ class ZanShellView : public views::View {
   bool ShowCommandOverlay(const std::string& intent,
                           const std::string& scope,
                           const std::string& initial_query = std::string());
+  ZanOverlayWidget* overlay() const { return overlay_.get(); }
   void ShowToast(const std::string& message);
   void ShowActionToast(const std::string& message,
                        const std::string& action_kind,
