@@ -1,0 +1,155 @@
+// Settings while its window is dragged across 640pt, where the pages' names go from a list beside the pane to a
+// strip above it: the "Find a setting" field is one field, made once, so its words, caret and focus stay through
+// every crossing, and what is drawn at each size is what a Settings opened at that size draws.
+// (A field made for each layout faulted at 639 -> 640pt, "one Field given to two fields of the tree's", and lost
+// the focus at 640 -> 639pt.)
+
+import "lg"
+import "ui"
+import "view"
+
+fn cross_open(id : Int, w : Double, h : Double, dark~ : Bool = false, page~ : String = "all") -> ui::Tester {
+  let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=w, h=h, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", page)))
+  t.run_for(400.0)
+  t.draw()
+  t
+}
+
+/// The search field: the one there is (`get` fails the test on none, and on two).
+fn cross_filter(t : ui::Tester) -> ui::SemNode {
+  t.get(view::Role::TextField, label="Filter Settings")
+}
+
+/// Whether the pages' names lie along a strip above the pane (under 640pt) and not down a list beside it.
+fn cross_strip(t : ui::Tester) -> Bool {
+  let (gx, gy, _, _) = t.get(view::Role::Button, label="General").rect
+  let (sx, sy, _, _) = t.get(view::Role::Button, label="Shortcuts").rect
+  let (ax, ay, _, _) = t.get(view::Role::Button, label="About").rect
+  let strip = gy == sy && sy == ay && gx < sx && sx < ax
+  let list = gx == sx && sx == ax && gy < sy && sy < ay
+  debug_assert(strip != list, "the pages' names lie along one strip or down one list (General \{gx},\{gy} Shortcuts \{sx},\{sy} About \{ax},\{ay})")
+  strip
+}
+
+/// What a Settings opened at `w` by `h` draws once `typed` is typed into it and it has come to rest.
+/// (Laid out once more first, a point taller and back: its shell's shadow is as wide as its room in the window was
+/// when it was last laid out, `shell_float_rim`, and one just opened still has its room as it rose into place.)
+fn cross_fresh(id : Int, w : Double, h : Double, dark : Bool, page : String, typed : String) -> String {
+  let t = cross_open(id, w, h, dark=dark, page=page)
+  t.resize(w, h + 1.0)
+  t.resize(w, h)
+  if typed != "" {
+    t.type_text(typed)
+  }
+  t.run_for(400.0)
+  t.draw()
+  let said = t.drawn_instances_text()
+  t.dispose()
+  said
+}
+
+let cross_path : Array[(Double, Double)] = [(640.0, 800.0), (639.0, 800.0), (1280.0, 900.0), (360.0, 800.0), (640.0, 800.0)]
+
+test "Settings dragged 639 -> 640 -> 639 -> 1280 -> 360 -> 640pt keeps its one search field, its words and its focus, and draws each size as opened there (Light+Dark)" {
+  let letters = ["v", "a", "c", "y", " "]
+  let mut id = 19600
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    // what each size draws opened there, with the words typed by then
+    let fresh : Array[String] = []
+    let mut words = "pri"
+    for k, size in cross_path {
+      words = words + letters[k]
+      id += 1
+      fresh.push(cross_fresh(id, size.0, size.1, dark, "all", words))
+    }
+    id += 1
+    let t = cross_open(id, 639.0, 800.0, dark=dark)
+    debug_assert(cross_strip(t), "\{tone}: at 639pt the pages' names lie along the strip")
+    debug_assert(cross_filter(t).focused, "\{tone}: opened at large, the search field has the focus")
+    t.type_text("pri")
+    t.run_for(300.0)
+    let session = t.ime_field_session()
+    let let_go = t.ime_let_go()
+    let mut typed = "pri"
+    for k, size in cross_path {
+      let (w, h) = size
+      t.resize(w, h)
+      debug_assert(cross_strip(t) == (w < 640.0), "\{tone} \{w}pt: the strip under 640pt, the list from 640pt, in the frame the window comes to it")
+      let f = cross_filter(t)
+      debug_assert(f.focused && f.value == typed, "\{tone} \{w}pt: the search field keeps its focus and words (focused \{f.focused}, '\{f.value}')")
+      debug_assert(
+        t.ime_field_session() == session && t.ime_let_go() == let_go,
+        "\{tone} \{w}pt: the host's input method stays on the same field (session \{t.ime_field_session()} from \{session}, let go \{t.ime_let_go() - let_go} times)",
+      )
+      t.run_for(300.0)
+      typed = typed + letters[k]
+      t.type_text(letters[k])
+      t.run_for(400.0)
+      t.draw()
+      debug_assert(cross_filter(t).value == typed, "\{tone} \{w}pt: typing goes on in the search field, got '\{cross_filter(t).value}'")
+      debug_assert(t.drawn_instances_text() == fresh[k], "\{tone} \{w}pt: dragged there, Settings draws what one opened there does")
+      if k == 0 || k == 3 {
+        lg::assert_apple_ui(t, label="zan-settings-cross-\{tone}-\{w.to_int()}", allow_large_overlay=true)
+      }
+    }
+    t.dispose()
+  }
+}
+
+test "Settings opened at a section and dragged across 640pt leaves the search field alone, as opened there; Tab still reaches it first" {
+  let wide = cross_fresh(19650, 640.0, 800.0, false, "about", "")
+  let strip = cross_fresh(19651, 639.0, 800.0, false, "about", "")
+  let t = cross_open(19652, 640.0, 800.0, page="about")
+  debug_assert(!cross_filter(t).focused, "opened at About: the search field does not take the focus")
+  for size in [(639.0, strip), (640.0, wide), (639.0, strip)] {
+    t.resize(size.0, 800.0)
+    t.run_for(400.0)
+    t.draw()
+    let f = cross_filter(t)
+    debug_assert(!f.focused && f.value == "", "\{size.0}pt: a search field nobody reached for stays empty and without the focus")
+    debug_assert(t.ime_field_session() == 0, "\{size.0}pt: no field for the host's input method")
+    debug_assert(t.drawn_instances_text() == size.1, "\{size.0}pt: dragged there, Settings at About draws what one opened there does")
+  }
+  t.key(ui::key_tab)
+  t.run_for(200.0)
+  debug_assert(cross_filter(t).focused, "the first Tab lands on the search field in the strip's layout too")
+  t.resize(640.0, 800.0)
+  t.type_text("mit")
+  t.run_for(300.0)
+  let f = cross_filter(t)
+  debug_assert(f.focused && f.value == "mit", "the focus the keyboard gave it stays across 640pt (focused \{f.focused}, '\{f.value}')")
+  t.dispose()
+}
+
+test "Settings dragged back and forth across 640pt a hundred times holds no more nodes than after the first time" {
+  let t = cross_open(19660, 639.0, 800.0)
+  t.type_text("privacy")
+  t.run_for(300.0)
+  let nodes = fn() -> Int {
+    match ui::view_tree() {
+      Some(tree) => tree.alive()
+      None => 0
+    }
+  }
+  let cross = fn() -> Unit {
+    t.resize(640.0, 800.0)
+    t.run_for(50.0)
+    t.resize(639.0, 800.0)
+    t.run_for(50.0)
+  }
+  cross()
+  t.run_for(400.0)
+  let after_one = nodes()
+  for _ in 0..<100 {
+    cross()
+  }
+  t.run_for(400.0)
+  debug_assert(after_one > 0 && nodes() == after_one, "nodes alive after 100 more crossings: \{nodes()}, after the first: \{after_one}")
+  let f = cross_filter(t)
+  debug_assert(f.focused && f.value == "privacy", "the search field as it was (focused \{f.focused}, '\{f.value}')")
+  t.dispose()
+}

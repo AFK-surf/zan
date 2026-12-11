@@ -982,35 +982,30 @@ pub fn build_settings_panel(
               .ground(view::Live::By(fn() { if lg::is_dark_in(veil) { 0x1C1C1EB3L } else { 0xF7F7FAC7L } }))
             })
 
-            shell.show(fn() { !is_narrow() }, at_once=true, fn(side : view::View) -> Unit {
-              let _ = side
-              .width(view::Live::Is(Some(SP_160 + SP_32)))
+            // The filter and the pages' names: a column beside the pane, or under 640pt a band above it with the names
+            // along a strip. One node either way, so the filter's field is made once and stays as the window crosses
+            // 640pt (its words, caret and focus kept): a Field is one field's, and one made for each layout had the
+            // one coming made while the one going still held it.
+            let _ = shell.box(fn(nav : view::View) -> Unit {
+              let _ = nav
+              .width(view::Live::By(fn() { if is_narrow() { None } else { Some(SP_160 + SP_32) } }))
               .shrink(view::Live::Is(0.0))
               .padding(view::Live::Is((SP_4, SP_16, SP_4, SP_0)))
-              .gap(view::Live::Is(SP_16))
+              .gap(view::Live::By(fn() { if is_narrow() { SP_12 } else { SP_16 } }))
               match props.filter_field {
-                Some(ff) => sp_filter_bar(side, ff)
+                Some(ff) => sp_filter_bar(nav, ff)
                 None => ()
               }
-              let cats = sp_categories()
-              let _ = side.box(fn(grp : view::View) -> Unit {
+              nav.show(fn() { !is_narrow() }, at_once=true, fn(grp : view::View) -> Unit {
                 let _ = grp.gap(view::Live::Is(SP_4))
                 // One selected face for the list, sliding to the page shown (from a pick, or the search taking you to
                 // the page that has the match): the sidebar's selected-tab wash and lift.
                 sp_sliding_face(grp, fn() { sp_cat_pos(props.active_tab.get()).to_double() })
-                for c in cats {
+                for c in sp_categories() {
                   sp_nav_item(grp, c, props, filter_query, general_has_match, pick)
                 }
               })
-            })
-
-            shell.show(is_narrow, at_once=true, fn(top : view::View) -> Unit {
-              let _ = top.rigid().gap(view::Live::Is(SP_12)).padding(view::Live::Is((SP_4, SP_16, SP_4, SP_0)))
-              match props.filter_field {
-                Some(ff) => sp_filter_bar(top, ff)
-                None => ()
-              }
-              let _ = top.box(fn(line : view::View) -> Unit {
+              nav.show(is_narrow, at_once=true, fn(line : view::View) -> Unit {
                 let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
                 sp_sliding_face(line, fn() { sp_cat_pos(props.active_tab.get()).to_double() }, across=true)
                 for c in sp_categories() {
