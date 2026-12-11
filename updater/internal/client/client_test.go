@@ -12,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -166,8 +168,8 @@ func TestClient_LayerBDeltaAndFullFallback(t *testing.T) {
 	_, _ = rand.Read(big)
 	_ = os.MkdirAll(filepath.Join(oldApp, "Contents", "MacOS"), 0o755)
 	_ = os.MkdirAll(filepath.Join(newApp, "Contents", "MacOS"), 0o755)
-	_ = os.WriteFile(filepath.Join(oldApp, "Contents", "MacOS", "blob"), big, 0o755)
-	_ = os.WriteFile(filepath.Join(newApp, "Contents", "MacOS", "blob"), big, 0o755)
+	_ = os.WriteFile(filepath.Join(oldApp, "Contents", "MacOS", "Chromium"), big, 0o755)
+	_ = os.WriteFile(filepath.Join(newApp, "Contents", "MacOS", "Chromium"), big, 0o755)
 	_ = os.WriteFile(filepath.Join(oldApp, "Contents", "ver"), []byte("0.3.0"), 0o644)
 	_ = os.WriteFile(filepath.Join(newApp, "Contents", "ver"), []byte("0.3.1"), 0o644)
 
@@ -212,11 +214,15 @@ func TestClient_LayerBDeltaAndFullFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/latest.json":
 			_, _ = w.Write(envBytes)
 		case "/releases/0.3.1/deltas/darwin-arm64-from-0.3.0.zdelta":
+			if _, _, authenticated := r.BasicAuth(); authenticated {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			_, _ = w.Write(deltaBytes)
 		case "/releases/0.3.1/Zan-0.3.1-darwin-arm64.tar.gz":
 			_, _ = w.Write(fullBytes)
@@ -226,18 +232,31 @@ func TestClient_LayerBDeltaAndFullFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Case 1: Clean local app hits Layer B .zdelta!
+	// Running Chromium on macOS holds a hard link outside the installed bundle.
+	// Reproduce that layout after the release artifacts and manifest have been built.
+	installedExe := filepath.Join(oldApp, "Contents", "MacOS", "Chromium")
+	cloneExe := filepath.Join(t.TempDir(), "Chromium")
+	if err := os.Link(installedExe, cloneExe); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := tree.HashDirForPlatform(oldApp, "darwin-arm64"); err == nil {
+			t.Fatal("release and staging checks must still reject the hard-linked executable")
+		}
+	}
+	// Case 1: The running app still stages the delta.
 	paths1 := state.NewPaths(t.TempDir())
-	res1, err := CheckAndStage(context.Background(), Config{
-		Paths:                 paths1,
-		Bundle:                state.BundleVersion{Version: "0.3.0", EngineVersion: "0.3.0-m159.0.8154.59", Platform: "darwin-arm64"},
-		BundleDir:             oldApp,
-		InstallRoot:           oldApp,
-		BaseURLs:              []string{srv.URL},
-		PinnedKeys:            pinned,
-		AllowInsecureTestHTTP: true,
-		Now:                   func() time.Time { return now.Add(time.Minute) },
-	})
+	cfg := Config{
+		Paths:       paths1,
+		Bundle:      state.BundleVersion{Version: "0.3.0", EngineVersion: "0.3.0-m159.0.8154.59", Platform: "darwin-arm64"},
+		BundleDir:   oldApp,
+		InstallRoot: oldApp,
+		BaseURLs:    []string{srv.URL},
+		PinnedKeys:  pinned,
+		HTTPClient:  srv.Client(),
+		Now:         func() time.Time { return now.Add(time.Minute) },
+	}
+	res1, err := CheckAndStage(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("Layer B delta CheckAndStage failed: %v", err)
 	}
@@ -249,24 +268,92 @@ func TestClient_LayerBDeltaAndFullFallback(t *testing.T) {
 		t.Fatalf("staged delta tree mismatch")
 	}
 
+	fallbackLog := func(t *testing.T, testCfg Config) string {
+		t.Helper()
+		testCfg.Paths = state.NewPaths(t.TempDir())
+		res, err := CheckAndStage(context.Background(), testCfg)
+		if err != nil || res.Status.Layer != "full" {
+			t.Fatalf("expected full fallback: %+v, %v", res, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(testCfg.Paths.UpdatesDir, "last-delta-fallback.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	t.Run("source scan failure is recorded", func(t *testing.T) {
+		missing := cfg
+		missing.BundleDir = filepath.Join(t.TempDir(), "missing.app")
+		if log := fallbackLog(t, missing); !strings.Contains(log, "scan installed delta base:") {
+			t.Fatalf("missing scan diagnostic: %q", log)
+		}
+	})
+
+	t.Run("delta reconstruction failure is recorded", func(t *testing.T) {
+		// Move a required source out of the bundle after the source digest matches.
+		saved := filepath.Join(t.TempDir(), "Chromium")
+		interrupted := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/"+m.Platforms["darwin-arm64"].Deltas[0].URL {
+				if err := os.Rename(installedExe, saved); err != nil {
+					t.Errorf("move delta source: %v", err)
+				}
+			}
+			srv.Config.Handler.ServeHTTP(w, r)
+		}))
+		defer interrupted.Close()
+		testCfg := cfg
+		testCfg.BaseURLs = []string{interrupted.URL}
+		testCfg.HTTPClient = interrupted.Client()
+		log := fallbackLog(t, testCfg)
+		if err := os.Rename(saved, installedExe); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(log, "apply delta:") {
+			t.Fatalf("missing reconstruction diagnostic: %q", log)
+		}
+	})
+
+	t.Run("private mirror HTTP failure logs only the artifact path and status", func(t *testing.T) {
+		mirror, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mirror.User = url.UserPassword("fixture-user", "fixture-password")
+		private := cfg
+		private.BaseURLs = []string{mirror.String()}
+		log := fallbackLog(t, private)
+		want := "download delta: GET " + m.Platforms["darwin-arm64"].Deltas[0].URL + ": HTTP 503"
+		if !strings.Contains(log, want) || strings.Contains(log, mirror.Host) ||
+			strings.Contains(log, "fixture-user") || strings.Contains(log, "fixture-password") {
+			t.Fatal("fallback log must contain the relative delta path and HTTP status without mirror details")
+		}
+	})
+
 	// Case 2: Modified local app automatically falls back to full archive!
-	_ = os.WriteFile(filepath.Join(oldApp, "Contents", "ver"), []byte("modified-locally"), 0o644)
+	if err := os.WriteFile(cloneExe, []byte("modified-locally"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	paths2 := state.NewPaths(t.TempDir())
 	res2, err := CheckAndStage(context.Background(), Config{
-		Paths:                 paths2,
-		Bundle:                state.BundleVersion{Version: "0.3.0", EngineVersion: "0.3.0-m159.0.8154.59", Platform: "darwin-arm64"},
-		BundleDir:             oldApp,
-		InstallRoot:           oldApp,
-		BaseURLs:              []string{srv.URL},
-		PinnedKeys:            pinned,
-		AllowInsecureTestHTTP: true,
-		Now:                   func() time.Time { return now.Add(time.Minute) },
+		Paths:       paths2,
+		Bundle:      state.BundleVersion{Version: "0.3.0", EngineVersion: "0.3.0-m159.0.8154.59", Platform: "darwin-arm64"},
+		BundleDir:   oldApp,
+		InstallRoot: oldApp,
+		BaseURLs:    []string{srv.URL},
+		PinnedKeys:  pinned,
+		HTTPClient:  srv.Client(),
+		Now:         func() time.Time { return now.Add(time.Minute) },
 	})
 	if err != nil {
 		t.Fatalf("Layer B full fallback failed: %v", err)
 	}
 	if res2.Status.Layer != "full" || res2.Pending == nil {
 		t.Fatalf("expected full fallback, got status=%+v", res2.Status)
+	}
+	reason, err := os.ReadFile(filepath.Join(paths2.UpdatesDir, "last-delta-fallback.log"))
+	if err != nil || !strings.Contains(string(reason), "installed delta base hash mismatch") {
+		t.Fatalf("missing fallback diagnostic: %q, %v", reason, err)
 	}
 	gotHash2, _ := tree.HashDir(res2.Pending.StagedPath)
 	if gotHash2 != dStats.ToTreeSHA {
@@ -275,14 +362,14 @@ func TestClient_LayerBDeltaAndFullFallback(t *testing.T) {
 
 	// Case 3: Expired manifest keeps already-staged pending.json intact (P2).
 	resExp, err := CheckAndStage(context.Background(), Config{
-		Paths:                 paths1,
-		Bundle:                state.BundleVersion{Version: "0.3.0", EngineVersion: "0.3.0-m159.0.8154.59", Platform: "darwin-arm64"},
-		BundleDir:             oldApp,
-		InstallRoot:           oldApp,
-		BaseURLs:              []string{srv.URL},
-		PinnedKeys:            pinned,
-		AllowInsecureTestHTTP: true,
-		Now:                   func() time.Time { return now.Add(31 * 24 * time.Hour) },
+		Paths:       paths1,
+		Bundle:      state.BundleVersion{Version: "0.3.0", EngineVersion: "0.3.0-m159.0.8154.59", Platform: "darwin-arm64"},
+		BundleDir:   oldApp,
+		InstallRoot: oldApp,
+		BaseURLs:    []string{srv.URL},
+		PinnedKeys:  pinned,
+		HTTPClient:  srv.Client(),
+		Now:         func() time.Time { return now.Add(31 * 24 * time.Hour) },
 	})
 	if !errors.Is(err, manifest.ErrManifestExpired) || resExp.Status.State != "manifest_expired" {
 		t.Fatalf("expected manifest_expired, got err=%v status=%+v", err, resExp.Status)

@@ -436,38 +436,21 @@ func stageLayerB(
 		}
 	}()
 
-	var (
-		usedMethod      string
-		downloadedBytes int64
-		reconstructed   bool
-	)
-
-	// Attempt Layer B .zdelta binary patch if a matching delta for bundle.Version exists
-	// and is below the 80% full-archive threshold.
-	if chosen := findEligibleDelta(plat, cfg.Bundle.Version); chosen != nil {
-		localTreeSHA, hashErr := tree.HashDirForPlatform(cfg.BundleDir, cfg.Bundle.Platform)
-		if hashErr == nil && localTreeSHA == chosen.FromTreeSHA256 {
-			deltaTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, chosen.URL, chosen.SHA256, chosen.Size, cfg.AllowInsecureTestHTTP,
-				downloadStatus(writeStat, m.Version, "delta", chosen.Size))
-			if dlErr == nil {
-				writeStat(state.UpdateStatus{State: "installing", AvailableVersion: m.Version, Layer: "delta"})
-				_, applyErr := delta.ApplyDelta(cfg.BundleDir, deltaTmp, stagedDir, plat.TreeSHA256)
-				_ = os.Remove(deltaTmp)
-				if applyErr == nil {
-					usedMethod = "delta"
-					downloadedBytes = chosen.Size
-					reconstructed = true
-				} else {
-					// Clean partial staging dir before full-archive fallback.
-					_ = os.RemoveAll(stagedDir)
-					_ = os.MkdirAll(stagedDir, 0o755)
-				}
-			}
+	usedMethod := "delta"
+	downloadedBytes, fallback := stageDelta(ctx, httpClient, baseURL, cfg, m.Version, plat, stagedDir, writeStat)
+	if fallback != nil {
+		// Detached launcher checks discard stderr. Retain the latest decision across checks.
+		line := fmt.Sprintf("%s %s %s -> %s: %v\n", now.Format(time.RFC3339), cfg.Bundle.Platform, cfg.Bundle.Version, m.Version, fallback)
+		if err := state.WriteFileAtomic(filepath.Join(cfg.Paths.UpdatesDir, "last-delta-fallback.log"), []byte(line), 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "record delta fallback: %v; %s", err, line)
 		}
-	}
-
-	// Automatic fallback to full archive (.tar.gz / .zip) if delta unavailable or failed.
-	if !reconstructed {
+		// A failed apply may have left a partial target.
+		if err := os.RemoveAll(stagedDir); err != nil {
+			return nil, err
+		}
+		if err := os.Mkdir(stagedDir, 0o755); err != nil {
+			return nil, err
+		}
 		archTmp, dlErr := downloadVerified(ctx, httpClient, baseURL, plat.Archive.URL, plat.Archive.SHA256, plat.Archive.Size, cfg.AllowInsecureTestHTTP,
 			downloadStatus(writeStat, m.Version, "full", plat.Archive.Size))
 		if dlErr != nil {
@@ -567,15 +550,51 @@ func stageLayerB(
 	return &CheckResult{Status: st, Pending: &pending}, nil
 }
 
-func findEligibleDelta(plat manifest.PlatformArtifact, fromBundleVersion string) *manifest.DeltaArtifact {
+func stageDelta(ctx context.Context, httpClient *http.Client, baseURL string, cfg Config, version string,
+	plat manifest.PlatformArtifact, stagedDir string, writeStat func(state.UpdateStatus)) (int64, error) {
+	chosen, err := findEligibleDelta(plat, cfg.Bundle.Version)
+	if err != nil {
+		return 0, err
+	}
+	baseSHA, err := tree.HashInstalledDeltaBase(cfg.BundleDir, cfg.Bundle.Platform)
+	if err != nil {
+		return 0, fmt.Errorf("scan installed delta base: %w", err)
+	}
+	if baseSHA != chosen.FromTreeSHA256 {
+		return 0, fmt.Errorf("installed delta base hash mismatch: got %s want %s", baseSHA, chosen.FromTreeSHA256)
+	}
+	tmp, err := downloadVerified(ctx, httpClient, baseURL, chosen.URL, chosen.SHA256, chosen.Size, cfg.AllowInsecureTestHTTP,
+		downloadStatus(writeStat, version, "delta", chosen.Size))
+	if err != nil {
+		return 0, fmt.Errorf("download delta: %w", err)
+	}
+	defer os.Remove(tmp)
+	writeStat(state.UpdateStatus{State: "installing", AvailableVersion: version, Layer: "delta"})
+	if _, err := delta.ApplyDelta(cfg.BundleDir, tmp, stagedDir, plat.TreeSHA256); err != nil {
+		return 0, fmt.Errorf("apply delta: %w", err)
+	}
+	return chosen.Size, nil
+}
+
+func findEligibleDelta(plat manifest.PlatformArtifact, fromBundleVersion string) (*manifest.DeltaArtifact, error) {
 	maxDeltaBytes := (plat.Archive.Size * DeltaFallbackRatioPct) / 100
+	reason := fmt.Errorf("no delta from %s", fromBundleVersion)
 	for i := range plat.Deltas {
 		d := &plat.Deltas[i]
-		if d.FromVersion == fromBundleVersion && d.Format == delta.DeltaFormatV1 && d.Size < maxDeltaBytes {
-			return d
+		if d.FromVersion != fromBundleVersion {
+			continue
 		}
+		if d.Format != delta.DeltaFormatV1 {
+			reason = fmt.Errorf("unsupported delta format %q", d.Format)
+			continue
+		}
+		if d.Size >= maxDeltaBytes {
+			reason = fmt.Errorf("delta size %d reaches fallback threshold %d", d.Size, maxDeltaBytes)
+			continue
+		}
+		return d, nil
 	}
-	return nil
+	return nil, reason
 }
 
 func newSafeHTTPClient(allowInsecureTestHTTP bool) *http.Client {
@@ -601,17 +620,7 @@ func fetchLatestEnvelope(ctx context.Context, httpClient *http.Client, baseURLs 
 	var lastErr error
 	for _, rawBase := range baseURLs {
 		base := strings.TrimRight(rawBase, "/")
-		if err := validateBaseURL(base, allowInsecure); err != nil {
-			lastErr = err
-			continue
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/latest.json", nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("Cache-Control", "no-cache")
-		resp, err := httpClient.Do(req)
+		resp, err := getReleaseFile(ctx, httpClient, base, "latest.json", allowInsecure)
 		if err != nil {
 			lastErr = err
 			continue
@@ -619,11 +628,7 @@ func fetchLatestEnvelope(ctx context.Context, httpClient *http.Client, baseURLs 
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxManifestHTTPBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("GET %s/latest.json: HTTP %d", base, resp.StatusCode)
+			lastErr = errors.New("read latest.json response failed")
 			continue
 		}
 		if len(body) > maxManifestHTTPBytes {
@@ -677,22 +682,11 @@ func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, rel
 	if err := manifest.ValidateRelativeURL(relPath); err != nil {
 		return "", err
 	}
-	if err := validateBaseURL(baseURL, allowInsecure); err != nil {
-		return "", err
-	}
-	fullURL := strings.TrimRight(baseURL, "/") + "/" + relPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := httpClient.Do(req)
+	resp, err := getReleaseFile(ctx, httpClient, baseURL, relPath, allowInsecure)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET %s: HTTP %d", fullURL, resp.StatusCode)
-	}
 
 	tmp, err := os.CreateTemp("", "zan-dl-*")
 	if err != nil {
@@ -714,7 +708,7 @@ func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, rel
 	}
 	n, err := io.Copy(io.MultiWriter(sinks...), io.LimitReader(resp.Body, expectedSize+1))
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("transfer %s failed", relPath)
 	}
 	if n != expectedSize {
 		return "", fmt.Errorf("download size mismatch for %s: got %d want %d", relPath, n, expectedSize)
@@ -730,13 +724,43 @@ func downloadVerified(ctx context.Context, httpClient *http.Client, baseURL, rel
 	return tmpPath, nil
 }
 
+// Request errors reach status files and fallback logs. Keep mirror URLs and transport
+// error strings (which can themselves contain URLs) out of those diagnostics.
+func getReleaseFile(ctx context.Context, client *http.Client, baseURL, relPath string, allowInsecure bool) (*http.Response, error) {
+	if err := validateBaseURL(baseURL, allowInsecure); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/"+relPath, nil)
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: invalid request", relPath)
+	}
+	if relPath == "latest.json" {
+		req.Header.Set("Cache-Control", "no-cache")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("GET %s: %w", relPath, context.DeadlineExceeded)
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, fmt.Errorf("GET %s: %w", relPath, context.Canceled)
+		}
+		return nil, fmt.Errorf("GET %s: request failed", relPath)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("GET %s: HTTP %d", relPath, resp.StatusCode)
+	}
+	return resp, nil
+}
+
 func validateBaseURL(raw string, allowInsecure bool) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid base URL %q", raw)
+		return errors.New("invalid base URL")
 	}
 	if !allowInsecure && u.Scheme != "https" {
-		return fmt.Errorf("refusing non-HTTPS base URL %q", raw)
+		return errors.New("refusing non-HTTPS base URL")
 	}
 	return nil
 }

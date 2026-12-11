@@ -81,6 +81,9 @@ func TestScanDir_DeterminismSymlinksAndHardlinks(t *testing.T) {
 		if _, err := HashDir(hlDir); err == nil {
 			t.Fatal("expected hardlink to fail HashDir")
 		}
+		if _, err := HashInstalledDeltaBase(hlDir, "darwin-arm64"); err == nil {
+			t.Fatal("installed base must reject hard links on files other than the main executable")
+		}
 	}
 }
 
