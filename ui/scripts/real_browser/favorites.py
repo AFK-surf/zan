@@ -1,0 +1,73 @@
+"""Save, reopen and remove a Favorite on the native desktop."""
+import json
+import sys
+
+TITLE = "Saved page fixture"
+
+
+def pages(browser):
+    return {target["targetId"]: target["url"] for target in browser.cdp("Target.getTargets")["targetInfos"]
+            if target["type"] == "page"}
+
+
+def records(profile):
+    path = profile / "Zan" / "profiles" / "Default.json"
+    try:
+        return json.loads(path.read_text(encoding="utf8")).get("favorites", [])
+    except (FileNotFoundError, PermissionError):
+        return None
+
+
+def press(browser, label):
+    control = browser.control(label)
+    if sys.platform == "win32":
+        control.iface_invoke.Invoke()
+    else:
+        browser.desktop.click(control)
+
+
+def save(browser, until):
+    target = browser.cdp("Target.createTarget", url="data:text/html,<title>Saved%20page%20fixture</title>")["targetId"]
+    browser.control(TITLE)
+    url = pages(browser)[target]
+    browser.settings()
+    browser.fill("Filter Settings", "Favorites")
+    press(browser, "Favorite Current Tab")
+    def saved():
+        entries = records(browser.profile)
+        return next((f for f in entries or [] if f["title"] == TITLE and f["url"] == url and f["id"]), None)
+    favorite = until("favorite ID, URL and title persisted together", saved, browser.proc)
+    # Writing Favorites may dismiss Settings when the browser refocuses the tab.
+    if browser.desktop.find("Close Settings"):
+        press(browser, "Close Settings")
+    browser.cdp("Target.closeTarget", targetId=target)
+    until("only the Essentials tile retains the closed title",
+          lambda: target not in pages(browser) and len(browser.desktop.find(TITLE)) == 1, browser.proc)
+    browser.check("favorite saved to Default")
+    return favorite
+
+
+def reopen_and_remove(browser, favorite, until):
+    if favorite not in (records(browser.profile) or []):
+        raise AssertionError("Favorite identity changed across restart")
+    press(browser, "Close Settings")
+    before = pages(browser)
+    if favorite["url"] in before.values():
+        raise AssertionError("Fixture URL already open before tile activation")
+    press(browser, TITLE)
+    def opened():
+        current = pages(browser)
+        fresh = current.keys() - before.keys()
+        return (len(fresh) == 1 and before.keys() <= current.keys()
+                and current[next(iter(fresh))] == favorite["url"])
+    until("one new page with the saved URL", opened, browser.proc)
+    browser.check("Essentials tile reopened its saved page")
+    browser.settings()
+    browser.fill("Filter Settings", "Favorites")
+    press(browser, "Remove Favorite " + TITLE)
+    def removed():
+        entries = records(browser.profile)
+        return (entries is not None and not any(f["id"] == favorite["id"] for f in entries)
+                and not browser.desktop.find("Remove Favorite " + TITLE))
+    until("favorite removed from the native settings and profile file", removed, browser.proc)
+    browser.check("favorite removed")
