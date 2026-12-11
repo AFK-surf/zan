@@ -118,18 +118,20 @@ func main() {
     Pop-Location
   }
 
-  function Build-NsisSetup([string]$ver) {
-    $stage = Join-Path $work "stage-$ver"
+  function Build-NsisSetup([string]$ver, [string]$lBin = "", [string]$uBin = "", [string]$suffix = "") {
+    if (-not $lBin) { $lBin = $launcherBin }
+    if (-not $uBin) { $uBin = $updaterBin }
+    $stage = Join-Path $work "stage-$ver$suffix"
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item $chromeBin (Join-Path $stage "chrome.exe")
-    Copy-Item $launcherBin (Join-Path $stage "ZanLauncher.exe")
-    Copy-Item $updaterBin (Join-Path $stage "zan-updater.exe")
+    Copy-Item $lBin (Join-Path $stage "ZanLauncher.exe")
+    Copy-Item $uBin (Join-Path $stage "zan-updater.exe")
     Copy-Item (Join-Path $repoRoot "scripts\release\zan.ico") (Join-Path $stage "zan.ico")
     Set-Content -Path (Join-Path $stage "zan-version.json") -Value "{`"version`":`"$ver`",`"platform`":`"win32-x64`"}" -Encoding UTF8
-    $outExe = Join-Path $work "Zan-Setup-$ver-win32-x64.exe"
+    $outExe = Join-Path $work "Zan-Setup-$ver$suffix-win32-x64.exe"
     $nsi = Join-Path $repoRoot "scripts\release\zan-installer.nsi"
     & makensis.exe "/DVERSION=$ver" "/DVERSION_NUM=$ver.0" "/DSTAGEDIR=$stage" "/DOUTFILE=$outExe" $nsi | Out-Host
-    Assert-Eq $LASTEXITCODE 0 "makensis $ver"
+    Assert-Eq $LASTEXITCODE 0 "makensis $ver$suffix"
     return $outExe
   }
 
@@ -458,12 +460,73 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   }
   Assert-True (-not (Test-Path $installDir)) "T11c: final cleanup uninstall"
   Write-Host "PASS T11: first-install .zan-staging.tmp & staging-only interruptions recovered cleanly"
+
+  # T12: Real PF64 root zan-updater.exe process self-replacement E2E (0.4.6 -> 0.4.7 -> 0.4.8)
+  # + non-admin denial + remote-input rejection before ProgramData creation
+  $progDataZan = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"
+  Remove-IfExists $progDataZan
+
+  $e2eSetups = @{}
+  Push-Location $updaterDir
+  try {
+    foreach ($v in @("0.4.6", "0.4.7", "0.4.8")) {
+      $lV = Join-Path $work "ZanLauncher-e2e-$v.exe"
+      $uV = Join-Path $work "zan-updater-e2e-$v.exe"
+      & go build -trimpath -ldflags "-H=windowsgui -s -w -buildid=zan-e2e-$v" -o $lV ./cmd/zan-launcher
+      Assert-Eq $LASTEXITCODE 0 "go build zan-launcher e2e $v"
+      & go build -trimpath -tags zan_test_keys -ldflags "-s -w -buildid=zan-e2e-$v" -o $uV ./cmd/zan-updater
+      Assert-Eq $LASTEXITCODE 0 "go build zan-updater e2e $v"
+      $e2eSetups[$v] = Build-NsisSetup $v $lV $uV "-e2e"
+    }
+  } finally {
+    Pop-Location
+  }
+
+  $rc = Invoke-Setup $e2eSetups["0.4.6"] "/S"
+  Assert-Eq $rc 0 "T12: install 0.4.6 e2e bundle"
+  $rootUpdater = Join-Path $installDir "zan-updater.exe"
+  $rootLauncher = Join-Path $installDir "ZanLauncher.exe"
+  Assert-True (Test-Path $rootUpdater) "T12: root zan-updater.exe must be installed outside Application\"
+
+  # T12a: Standard user invoking root zan-updater.exe machine-apply MUST exit 5 with zero ProgramData side effects
+  $nonAdminProc = Start-Process -FilePath $rootUpdater -ArgumentList "machine-apply --envelope C:\nonexistent.json --installer C:\nonexistent.exe" -Credential $cred -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
+  Assert-Eq $nonAdminProc.ExitCode 5 "T12a: non-admin machine-apply must exit 5"
+  Assert-True (-not (Test-Path $progDataZan)) "T12a: non-admin machine-apply must not create ProgramData\Zan"
+
+  # T12b: Admin invoking machine-apply with UNC/remote paths MUST fail BEFORE creating ProgramData\Zan
+  $uncProc = Start-Process -FilePath $rootUpdater -ArgumentList 'machine-apply --envelope \\localhost\c$\bad.json --installer \\localhost\c$\bad.exe' -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
+  Assert-Eq $uncProc.ExitCode 1 "T12b: UNC input must fail with exit 1"
+  Assert-True (-not (Test-Path $progDataZan)) "T12b: invalid/remote input must not create ProgramData\Zan"
+
+  # T12c: Real running root zan-updater.exe self-replacement (0.4.6 -> 0.4.7 -> downgrade reject -> 0.4.7 -> 0.4.8)
+  # including live ZanLauncher.exe handle hold on each upgrade to verify .old swap while running
+  $env:ZAN_WIN_E2E_SETUP47 = $e2eSetups["0.4.7"]
+  $env:ZAN_WIN_E2E_SETUP48 = $e2eSetups["0.4.8"]
+  Push-Location $updaterDir
+  try {
+    & go test -v -count=1 ./internal/platform -run "^TestWindowsRealRootUpdaterSelfReplacementE2E$"
+    Assert-Eq $LASTEXITCODE 0 "T12c: real root zan-updater.exe self-replacement 0.4.6 -> 0.4.7 -> 0.4.8 E2E"
+  } finally {
+    Pop-Location
+    Remove-Item Env:ZAN_WIN_E2E_SETUP47 -ErrorAction SilentlyContinue
+    Remove-Item Env:ZAN_WIN_E2E_SETUP48 -ErrorAction SilentlyContinue
+  }
+
+  # T12d: Clean uninstall removes all root binaries, .old backups, and Application\ with zero residuals
+  Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -NoNewWindow | Out-Null
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+  Assert-True (-not (Test-Path $installDir)) "T12d: cleanup uninstall must remove entire PF64 installDir"
+  Remove-IfExists $progDataZan
+  Write-Host "PASS T12: real root zan-updater.exe self-replacement E2E (0.4.6 -> 0.4.7 -> 0.4.8) verified"
   Write-Host "ALL_PF64_MACHINE_INSTALLER_TESTS_PASSED"
 } finally {
   if ($heldProc -and -not $heldProc.HasExited) {
     Stop-Process -Id $heldProc.Id -Force -ErrorAction SilentlyContinue
   }
   Remove-IfExists $installDir
+  $progDataCleanup = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"
+  Remove-IfExists $progDataCleanup
   if ($stdUserCreated) {
     Remove-LocalUser -Name $stdUser -ErrorAction SilentlyContinue
   }
