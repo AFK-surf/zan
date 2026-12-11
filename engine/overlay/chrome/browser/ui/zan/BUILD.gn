@@ -18,6 +18,19 @@ source_set("crash_recovery") {
   ]
 }
 
+source_set("session_placement") {
+  public = [ "zan_session_placement.h" ]
+  sources = [ "zan_session_placement.cc" ]
+  deps = [
+    "//base",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/sessions",
+    "//chrome/browser/ui/browser_window",
+    "//components/sessions",
+    "//content/public/browser",
+  ]
+}
+
 source_set("zan_switches") {
   public = [
     "zan_switches.h",
@@ -112,6 +125,7 @@ source_set("zan") {
     "zan_window_group.h",
   ]
   public_deps = [
+    ":session_placement",
     ":zan_hooks",
     ":zan_switches",
     "//base",

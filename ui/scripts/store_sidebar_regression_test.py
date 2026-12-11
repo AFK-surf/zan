@@ -163,6 +163,7 @@ struct BrowserWindowInterface {};
 struct ZanInvarSidebar {
   BrowserWindowInterface* browser_ = nullptr;
   string active;
+  string active_space_id_;
   string cached_favorites_profile_id_;
   string cached_favorites_;
   string cached_folders_;
@@ -189,6 +190,9 @@ struct ZanInvarSidebar {
   std::vector<int> cached_omnibox_matches_;
 
   string GetActiveProfileId() { return active; }
+  int* GetActiveBrowser() { return nullptr; }
+  static string WindowSpace(int*) { return {}; }
+  void ImportSessionPlacements() {}
   void RebindActiveTabStripObserver() {}
   void ReconcileActiveSpaceId() {}
   void RefreshSharedStoreState() {}
@@ -242,7 +246,9 @@ struct DeleteRestoreSidebar {
     + r"""
   }
 
+  void SaveSessionTab(int) {}
   void ApplyRestoreWithSpace(const string& archived_space_id) {
+    constexpr int created_wc = 42;
     auto* target_sidebar = this;
     string restore_pid = "Default";
 """

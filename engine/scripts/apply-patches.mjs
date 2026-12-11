@@ -1338,14 +1338,81 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
   return out;
 });
 
-patchFile("chrome/browser/ui/BUILD.gn", '"//chrome/browser/ui/zan:zan_hooks"', (src) =>
-  replaceOnce(
+patchFile("chrome/browser/ui/BUILD.gn", '"//chrome/browser/ui/zan:session_placement"', (src) => {
+  const out = replaceOnce(
     src,
     '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [',
     '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [\n      "//chrome/browser/ui/zan:zan_hooks",',
     "ui_build_gn:command_controller_zan_hooks"
-  )
-);
+  );
+  // Browser session restore consumers already depend on :browser_tabrestore.
+  return replaceOnce(out,
+    'public = [ "browser_tabrestore.h" ]\n    public_deps = [',
+    'public = [ "browser_tabrestore.h" ]\n    public_deps = [\n      "//chrome/browser/ui/zan:session_placement",',
+    "ui_build_gn:browser_tabrestore_placement");
+});
+
+patchFile("chrome/browser/sessions/session_service_base.cc", "ZAN_REBUILD_SESSION_PLACEMENT", (src) => {
+  let out = replaceOnce(src, '#include "chrome/browser/sessions/session_service_base.h"',
+    '#include "chrome/browser/sessions/session_service_base.h"\n#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_REBUILD_SESSION_PLACEMENT',
+    "session_service_base:placement_include");
+  const tab = "      sessions::CreateSetTabWindowCommand(window_id, session_id));";
+  out = replaceOnce(out, tab, tab + `
+  if (auto data = zan::SerializedTabPlacement(tab); !data.empty()) {
+    command_storage_manager()->AppendRebuildCommand(
+        sessions::CreateAddTabExtraDataCommand(session_id, zan::kTabPlacement, data));
+  }`, "session_service_base:tab_placement");
+  const window = "  windows_to_track->insert(browser->GetSessionID());";
+  return replaceOnce(out, window, `  if (auto space = zan::SerializedWindowSpace(browser); !space.empty()) {
+    command_storage_manager()->AppendRebuildCommand(
+        sessions::CreateAddWindowExtraDataCommand(
+            browser->GetSessionID(), zan::kWindowSpace, space));
+  }
+` + window, "session_service_base:window_space");
+});
+
+patchFile("chrome/browser/sessions/session_restore.cc", "ZAN_READ_SESSION_PLACEMENT", (src) => {
+  let out = replaceOnce(src, '#include "chrome/browser/sessions/session_restore.h"',
+    '#include "chrome/browser/sessions/session_restore.h"\n#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_READ_SESSION_PLACEMENT',
+    "session_restore:placement_include");
+  // Local placement IDs have no meaning on another device. Preserve every
+  // unrelated extra-data entry when handling remote sessions.
+  const foreignTab = "    WebContents* web_contents;\n    if (disposition ==";
+  out = replaceOnce(out, foreignTab, `    auto foreign_extra = tab.extra_data;
+    foreign_extra.erase(zan::kTabPlacement);
+` + foreignTab, "session_restore:foreign_tab");
+  for (const end of [");", ", std::nullopt);"]) {
+    const anchor = "tab.user_agent_override, tab.extra_data,\n          true /* from_session_restore */" + end;
+    out = replaceOnce(out, anchor, anchor.replace("tab.extra_data", "foreign_extra"),
+                      "session_restore:foreign_data");
+  }
+  const group = "    // Apply the stored group.";
+  out = replaceOnce(out, group, `    std::map<std::string, std::string> foreign_extra;
+    if (is_foreign_session_restore_) {
+      foreign_extra = tab.extra_data;
+      foreign_extra.erase(zan::kTabPlacement);
+    }
+` + group, "session_restore:foreign_window_data");
+  out = replaceOnce(out, "        tab.extra_data, true /* from_session_restore */, is_active_browser);",
+    "        is_foreign_session_restore_ ? foreign_extra : tab.extra_data,\n        true /* from_session_restore */, is_active_browser);",
+    "session_restore:local_tab_data");
+  const window = "      // 2. Track TYPE_NORMAL browsers.";
+  return replaceOnce(out, window, `      if (is_normal_window && !is_foreign_session_restore_) {
+        zan::RestoreWindowSpace(browser, window->extra_data);
+      }
+` + window, "session_restore:window_space");
+});
+
+patchFile("chrome/browser/ui/browser_tabrestore.cc", "ZAN_BIND_RESTORED_TAB", (src) => {
+  const out = replaceOnce(src, '#include "chrome/browser/ui/browser_tabrestore.h"',
+    '#include "chrome/browser/ui/browser_tabrestore.h"\n#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_BIND_RESTORED_TAB',
+    "browser_tabrestore:placement_include");
+  const anchor = "  glic::RestoreGlicStateFromExtraData(web_contents.get(), extra_data);";
+  return replaceOnce(out, anchor, `  if (from_session_restore && browser->GetProfile()->IsRegularProfile()) {
+    zan::RestoreTabPlacement(web_contents.get(), extra_data);
+  }
+` + anchor, "browser_tabrestore:bind_before_insert");
+});
 
 patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTERCEPT_V2", (src) => {
   let out = src;

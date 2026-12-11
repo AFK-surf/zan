@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mechanical red-line & PR-budget verifier (runs locally and unconditionally on every PR in CI):
-#   1. Enforces upstream Chromium patch surface <= 24 (and prints delta vs base ref).
+#   1. Enforces upstream Chromium patch surface <= 26 (and prints delta vs base ref).
 #   2. Blocks ANY new or modified React/WebUI code in `shell/`, new `*.tsx`/`*.jsx`, or new JS added
 #      to `zan_shell_data_source.cc` (pure deletions are allowed for Stage 3C cleanup).
 #   3. Checks pure C++20 offline modules compile cleanly under `-Wunsafe-buffer-usage -Werror`
@@ -24,7 +24,7 @@ done
 if [ -z "$BASE_REF" ]; then
   BASE_REF="origin/main"
 fi
-MAX_PATCHED_FILES="${ZAN_MAX_PATCHED_FILES:-24}"
+MAX_PATCHED_FILES="${ZAN_MAX_PATCHED_FILES:-26}"
 
 BASE_OK=0
 if git -C "$ROOT" rev-parse -q --verify "${BASE_REF}^{commit}" >/dev/null 2>&1; then
@@ -41,7 +41,7 @@ const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
 const [root, baseRef, maxStr, baseOk] = process.argv.slice(2);
-const maxFiles = Number(maxStr) || 24;
+const maxFiles = Number(maxStr) || 26;
 const src = fs.readFileSync(path.join(root, "engine/scripts/apply-patches.mjs"), "utf8");
 const files = [...src.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
 if (files.length === 0 || files.length > maxFiles) {

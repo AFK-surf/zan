@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <map>
 #include <memory>
 #include <set>
 #include <utility>
@@ -35,6 +36,7 @@
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_metrics.h"
 #include "chrome/browser/profiles/profiles_state.h"
+#include "chrome/browser/sessions/session_restore.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -52,6 +54,7 @@
 #include "chrome/browser/ui/zan/zan_omnibox_session.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
+#include "chrome/browser/ui/zan/zan_session_placement.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
@@ -1058,12 +1061,75 @@ void ZanInvarSidebar::RefreshSharedStoreState() {
                           weak_factory_.GetWeakPtr(), seq, pid));
 }
 
+void ZanInvarSidebar::ImportSessionPlacements() {
+  auto* browser = GetActiveBrowser();
+  if (!browser || !browser->GetProfile()->IsRegularProfile()) {
+    return;
+  }
+  const auto profile_id = GetActiveProfileId();
+  auto* model = browser->GetTabStripModel();
+  for (int index = 0; index < model->count(); ++index) {
+    ImportSessionTab(model->GetWebContentsAt(index), profile_id);
+  }
+  if (auto space = TakeRestoredWindowSpace(browser)) {
+    active_space_id_ = std::move(*space);
+  }
+}
+
+void ZanInvarSidebar::ImportSessionTab(content::WebContents* tab,
+                                       const std::string& profile_id) {
+  if (auto saved = TakeRestoredPlacement(tab)) {
+    const int id = sessions::SessionTabHelper::IdForTab(tab).id();
+    tab_placements_by_profile_[profile_id][id] =
+        TabPlacement{std::move(saved->space_id), std::move(saved->folder_id)};
+  }
+}
+
+void ZanInvarSidebar::SaveSessionTab(content::WebContents* tab) {
+  auto* browser = GetActiveBrowser();
+  if (!browser || !tab || browser->GetProfile() != tab->GetBrowserContext() ||
+      !browser->GetProfile()->IsRegularProfile()) {
+    return;
+  }
+  const int id = sessions::SessionTabHelper::IdForTab(tab).id();
+  if (id <= 0) {
+    return;
+  }
+  auto& placement = tab_placements_by_profile_[GetActiveProfileId()][id];
+  if (placement.space_id.empty() && placement.folder_id.empty()) {
+    placement.space_id = active_space_id_;
+  }
+  SaveTabPlacement(browser, tab, {placement.space_id, placement.folder_id});
+}
+
+void ZanInvarSidebar::SaveSessionPlacements() {
+  auto* browser = GetActiveBrowser();
+  if (!browser || !browser->GetProfile()->IsRegularProfile()) {
+    return;
+  }
+  SaveWindowSpace(browser, active_space_id_);
+  auto* model = browser->GetTabStripModel();
+  for (int index = 0; index < model->count(); ++index) {
+    SaveSessionTab(model->GetWebContentsAt(index));
+  }
+}
+
+void ZanInvarSidebar::OnSessionRestored(Profile* profile, int tab_count) {
+  auto* browser = GetActiveBrowser();
+  if (tab_count > 0 && browser && profile == browser->GetProfile()) {
+    ImportSessionPlacements();
+    RefreshSharedStoreState();
+    PushSnapshot();
+  }
+}
+
 void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
                                         std::string profile_id,
                                         base::DictValue state) {
   if (seq != shared_read_seq_) {
     return;
   }
+  ImportSessionPlacements();
   const std::string* raw_global_status = state.FindString("globalStatus");
   const std::string global_status =
       raw_global_status ? *raw_global_status : std::string("error");
@@ -1131,12 +1197,13 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
 
     if (profile_status == "ok" ||
         GlobalProfileMigrationGate().IsWritable(profile_id)) {
-      std::set<std::string> valid_folder_ids;
+      std::map<std::string, std::string> folder_spaces;
       for (const base::Value& item : cached_folders_) {
         if (const base::DictValue* fd = item.GetIfDict()) {
           if (const std::string* fid = fd->FindString("id");
               fid && !fid->empty()) {
-            valid_folder_ids.insert(*fid);
+            const auto* space = fd->FindString("spaceId");
+            folder_spaces[*fid] = space ? *space : std::string();
           }
         }
       }
@@ -1160,19 +1227,26 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
       if (auto p_it = tab_placements_by_profile_.find(profile_id);
           p_it != tab_placements_by_profile_.end()) {
         for (auto& [tid, pl] : p_it->second) {
-          if (!pl.folder_id.empty() &&
-              !valid_folder_ids.contains(pl.folder_id)) {
-            pl.folder_id.clear();
-          }
-          if (!valid_space_ids.empty() &&
+          if ((global_status == "ok" || global_status == "not_found") &&
+              (!pl.space_id.empty() || pl.folder_id.empty()) &&
               !valid_space_ids.contains(pl.space_id)) {
             pl.space_id = first_profile_space;
+          }
+          if (!pl.folder_id.empty()) {
+            auto folder = folder_spaces.find(pl.folder_id);
+            if (folder == folder_spaces.end() ||
+                (!folder->second.empty() && folder->second != pl.space_id)) {
+              pl.folder_id.clear();
+            }
           }
         }
       }
     }
   }
-  ReconcileActiveSpaceId();
+  if (global_status == "ok" || global_status == "not_found") {
+    ReconcileActiveSpaceId();
+    SaveSessionPlacements();
+  }
   PushSnapshot();
 }
 
@@ -1252,7 +1326,14 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   cached_omnibox_seq_ = 0;
   cached_omnibox_query_.clear();
   cached_omnibox_matches_.clear();
-  ReconcileActiveSpaceId();
+  if (auto* active = GetActiveBrowser()) {
+    active_space_id_ = WindowSpace(active);
+  }
+  ImportSessionPlacements();
+  // Validate restored selection against the fresh catalog when the read returns.
+  if (active_space_id_.empty()) {
+    ReconcileActiveSpaceId();
+  }
   RefreshSharedStoreState();
   SyncAllOpenTabFavicons();
   SyncExtensionsBridge();
@@ -1280,7 +1361,10 @@ bool ZanInvarSidebar::Init() {
   }
 
   if (browser_) {
+    session_restored_subscription_ = SessionRestore::RegisterOnSessionRestoredCallback(
+        base::BindRepeating(&ZanInvarSidebar::OnSessionRestored, weak_factory_.GetWeakPtr()));
     RebindActiveTabStripObserver();
+    ImportSessionPlacements();
     if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
       window_group_subscription_ = mgr->RegisterActiveProfileChangedCallback(
           base::BindRepeating(&ZanInvarSidebar::OnActiveProfileChanged,
@@ -1755,6 +1839,11 @@ void ZanInvarSidebar::OnTabStripModelChanged(
   const std::string favicon_scope = GetFaviconScopeKey();
   bool favicon_pushed = false;
   if (change.type() == TabStripModelChange::kInserted) {
+    if (auto* active = GetActiveBrowser()) {
+      if (auto space = TakeRestoredWindowSpace(active)) {
+        active_space_id_ = std::move(*space);
+      }
+    }
     for (const auto& inserted : change.GetInsert()->contents) {
       if (!inserted.contents) {
         continue;
@@ -1762,6 +1851,8 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       const int tid =
           sessions::SessionTabHelper::IdForTab(inserted.contents).id();
       ApplyTransferredPlacementOrDefault(active_pid, tid);
+      ImportSessionTab(inserted.contents, active_pid);
+      SaveSessionTab(inserted.contents);
       if (surface_id_ > 0 &&
           SyncFaviconForWebContents(inserted.contents, favicon_scope)) {
         favicon_pushed = true;
@@ -1772,6 +1863,22 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     const auto* replace = change.GetReplace();
     if (replace->old_contents) {
       ForgetFaviconSource(replace->old_contents);
+      if (replace->new_contents && replace->new_contents->GetBrowserContext() ==
+                                       replace->old_contents->GetBrowserContext()) {
+        const int old_id =
+            sessions::SessionTabHelper::IdForTab(replace->old_contents).id();
+        const int new_id =
+            sessions::SessionTabHelper::IdForTab(replace->new_contents).id();
+        auto& placements = tab_placements_by_profile_[active_pid];
+        if (auto previous = placements.find(old_id);
+            old_id != new_id && new_id > 0 && previous != placements.end()) {
+          auto placement = std::move(previous->second);
+          placements.erase(previous);
+          placements[new_id] = std::move(placement);
+        }
+        ImportSessionTab(replace->new_contents, active_pid);
+        SaveSessionTab(replace->new_contents);
+      }
     }
     if (surface_id_ > 0 && replace->new_contents &&
         SyncFaviconForWebContents(replace->new_contents, favicon_scope)) {
@@ -2115,7 +2222,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                 self->active_space_id_ = requested_space_id;
               }
               self->RebindActiveTabStripObserver();
-              self->ReconcileActiveSpaceId();
+              if (self->active_space_id_.empty()) {
+                self->ReconcileActiveSpaceId();
+              }
+              if (auto* active = self->GetActiveBrowser(); ok && active) {
+                SaveWindowSpace(active, self->active_space_id_);
+              }
               self->RefreshSharedStoreState();
               self->PushSnapshot();
               self->Reply(reply_sid, rid, ok,
@@ -2816,6 +2928,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                       }
                     }
                   }
+                  self->SaveSessionPlacements();
                   self->PushSnapshot();
                 }
                 self->Reply(
@@ -2871,10 +2984,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           return;
         }
       }
-      // Live session placement keyed strictly by (profile_id, tab_id) (zero
-      // URL-keyed cross-tab leakage, preserved across A -> B -> A switches;
-      // cross-restart persistence via native SessionService lands in 3A-2).
       tab_placements_by_profile_[pid][tid] = TabPlacement{space_id, folder_id};
+      SaveSessionTab(wc);
       PushSnapshot();
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
@@ -3087,6 +3198,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                       target_sidebar
                           ->tab_placements_by_profile_[restore_pid][new_tid] =
                           TabPlacement{resolved_space_id, std::string()};
+                      target_sidebar->SaveSessionTab(created_wc);
                       target_sidebar->PushSnapshot();
                     }
                   }
