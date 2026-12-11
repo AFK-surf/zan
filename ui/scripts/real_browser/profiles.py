@@ -196,7 +196,7 @@ def case_delete(browser, profile_id):
 
 
 @contextmanager
-def launch(exe, profile, lib, profile_id=None, title="Profile smoke"):
+def launch(exe, profile, lib, profile_id=None, title="Profile smoke", body=""):
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -214,7 +214,7 @@ def launch(exe, profile, lib, profile_id=None, title="Profile smoke"):
         args.append("--zan-invar-lib=" + str(lib))
     if profile_id is not None:
         args.append("--profile-directory=" + profile_id)
-    with subprocess.Popen([*args, f"data:text/html,<title>{title}</title>"], env=environment(profile)) as proc:
+    with subprocess.Popen([*args, f"data:text/html,<title>{title}</title>{body}"], env=environment(profile)) as proc:
         ws = None
         browser = None
         try:

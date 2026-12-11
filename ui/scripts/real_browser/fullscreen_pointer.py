@@ -107,12 +107,13 @@ def run(browser):
     shot("windowed-pinned")
     browser.click("Toggle Sidebar")
     normal = sweep(browser, "windowed-collapsed")
-    # Return to pinned, as in the original failure, before entering fullscreen.
-    left,top,width,height=bounds(browser)
-    move(left+1,top+height//2)
-    if browser.desktop.find("Toggle Sidebar"):
-        browser.click("Toggle Sidebar")
-    move(left+width//2, top+height//2)
+    if not normal:
+        raise RuntimeError("Ordinary collapsed window failed the menu-click control")
+    # Keep the same collapsed state on both sides of the fullscreen transition.
+    left, top, width, height = bounds(browser)
+    move(left + width//2, top + height//2)
+    until("sidebar retracted before fullscreen", lambda: not visible_menu(browser), browser.proc)
+    shot("retracted-before-fullscreen")
     if WIN:
         browser.desktop.fullscreen()
     else:
@@ -128,7 +129,8 @@ def run(browser):
 exe, = list(Path("package").rglob("chrome.exe" if WIN else "Zan.app/Contents/MacOS/Chromium"))
 with tempfile.TemporaryDirectory(prefix="zan-pointer-") as d:
     try:
-        with launch(exe.resolve(), Path(d), None, title="Zan pointer test") as browser:
+        with launch(exe.resolve(), Path(d), None, title="Zan pointer test",
+                    body="<main style='margin:25vh auto;text-align:center;font:24px sans-serif'>Zan fullscreen pointer test</main>") as browser:
             try:
                 run(browser)
             finally:
