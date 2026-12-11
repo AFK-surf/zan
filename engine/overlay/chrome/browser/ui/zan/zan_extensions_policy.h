@@ -115,18 +115,6 @@ inline std::vector<ExtensionActionMeta> OrderExtensionActions(
   return out;
 }
 
-inline int ComputeMaxInlinePinnedExtensions(int sidebar_width_dip,
-                                            int leading_inset_dip) {
-  const int eff_w = sidebar_width_dip > 0 ? sidebar_width_dip : 240;
-  const int lead = leading_inset_dip > 8 ? leading_inset_dip : 8;
-  const int remaining = eff_w - lead - 184;
-  if (remaining < 28) {
-    return 0;
-  }
-  const int count = remaining / 28;
-  return count > 4 ? 4 : count;
-}
-
 inline ExtensionAnchorRect ClampExtensionAnchorRect(int host_w,
                                                     int host_h,
                                                     int x,

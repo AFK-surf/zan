@@ -479,8 +479,6 @@ class ScopedPendingMemberProfile {
 void SetTopToolbarHiddenForBrowser(const BrowserWindowInterface*, bool);
 bool IsTopToolbarHiddenForBrowser(const BrowserWindowInterface*);
 void ClearTopToolbarStateForBrowser(const BrowserWindowInterface*);
-void SetDisabledShortcutsForBrowser(const BrowserWindowInterface*, std::set<std::string>);
-bool IsBrowserShortcutDisabled(const BrowserWindowInterface*, const std::string&);
 uint64_t RegisterShortcutHandler(const BrowserWindowInterface*, ShortcutHandler);
 void UnregisterShortcutHandler(const BrowserWindowInterface*, uint64_t);
 bool TryHandleBrowserShortcut(const BrowserWindowInterface*, int);
@@ -853,10 +851,6 @@ int main() {
     Expect(!TryHandleBrowserShortcut(&member, IDC_OPTIONS),
            "1i: ScopedBypassShortcutIntercept lets explicit openSettings reach Chromium");
   }
-  SetDisabledShortcutsForBrowser(&host, {"open_settings"});
-  Expect(!TryHandleBrowserShortcut(&member, IDC_OPTIONS),
-         "1j: host disabled shortcuts respected when invoked from member");
-  SetDisabledShortcutsForBrowser(&host, {});
   UnregisterMemberBrowser(&member);
   Expect(GetHostForMemberBrowser(&member) == nullptr &&
              !TryHandleBrowserShortcut(&member, IDC_FOCUS_SEARCH),
