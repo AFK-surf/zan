@@ -21,6 +21,14 @@ class ZanInvarLoader {
   bool is_loaded() const { return loaded_; }
 
   zan_invar_attach_fn attach() const { return attach_; }
+  zan_invar_attach_texture_fn attach_texture() const { return attach_texture_; }
+  zan_invar_resize_texture_fn resize_texture() const { return resize_texture_; }
+  zan_invar_set_texture_visible_fn set_texture_visible() const {
+    return set_texture_visible_;
+  }
+  zan_invar_release_texture_slot_fn release_texture_slot() const {
+    return release_texture_slot_;
+  }
   zan_invar_native_view_fn native_view() const { return native_view_; }
   zan_invar_push_snapshot_fn push_snapshot() const { return push_snapshot_; }
   zan_invar_invoke_reply_fn invoke_reply() const { return invoke_reply_; }
@@ -31,6 +39,10 @@ class ZanInvarLoader {
   zan_invar_put_site_icon_fn put_site_icon() const { return put_site_icon_; }
   uint32_t capabilities() const { return capabilities_; }
   bool HasCapability(uint32_t cap) const { return (capabilities_ & cap) != 0; }
+  bool HasTextureSurfaceSupport() const {
+    return HasCapability(ZAN_INVAR_CAP_TEXTURE_SURFACE) && attach_texture_ &&
+           resize_texture_ && set_texture_visible_ && release_texture_slot_;
+  }
 
  private:
   friend class base::NoDestructor<ZanInvarLoader>;
@@ -43,6 +55,10 @@ class ZanInvarLoader {
 
   zan_invar_init_fn init_ = nullptr;
   zan_invar_attach_fn attach_ = nullptr;
+  zan_invar_attach_texture_fn attach_texture_ = nullptr;
+  zan_invar_resize_texture_fn resize_texture_ = nullptr;
+  zan_invar_set_texture_visible_fn set_texture_visible_ = nullptr;
+  zan_invar_release_texture_slot_fn release_texture_slot_ = nullptr;
   zan_invar_native_view_fn native_view_ = nullptr;
   zan_invar_push_snapshot_fn push_snapshot_ = nullptr;
   zan_invar_invoke_reply_fn invoke_reply_ = nullptr;

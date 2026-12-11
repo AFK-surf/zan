@@ -33,6 +33,9 @@
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "chrome/browser/ui/zan/zan_window_bridge.h"
 #include "chrome/browser/ui/zan/zan_window_group.h"
+#if BUILDFLAG(IS_WIN)
+#include "chrome/browser/ui/zan/zan_invar_texture_view_win.h"
+#endif
 #include "components/sessions/core/session_id.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/base/clipboard/clipboard.h"
@@ -110,6 +113,9 @@ ZanShellView::~ZanShellView() {
   }
   ClearTopToolbarStateForBrowser(browser_);
   toast_.reset();
+#if BUILDFLAG(IS_WIN)
+  win_texture_probe_.reset();
+#endif
   overlay_.reset();
   peek_.reset();
 }
@@ -388,9 +394,17 @@ void ZanShellView::AddedToWidget() {
   if (needs_fallback_toolbar_) {
     SetTopToolbarVisible(browser_, true);
   }
+#if BUILDFLAG(IS_WIN)
+  if (!win_texture_probe_ && IsWinTextureProbeEnabled() && GetWidget()) {
+    win_texture_probe_ = std::make_unique<ZanWinTextureProbeHost>(GetWidget());
+  }
+#endif
 }
 
 void ZanShellView::RemovedFromWidget() {
+#if BUILDFLAG(IS_WIN)
+  win_texture_probe_.reset();
+#endif
   if (toast_) {
     toast_->Dismiss();
   }
