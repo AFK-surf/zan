@@ -28,8 +28,10 @@ def take(source: str, start: str, end: str) -> str:
 HARNESS_CODE = (
     r"""
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -91,6 +93,11 @@ struct DictValue : std::map<string, Value> {
   const Value* Find(const string& s) const {
     auto i = find(s);
     return i == end() ? nullptr : &i->second;
+  }
+  std::optional<double> FindDouble(const string& s) const {
+    auto v = Find(s);
+    if (!v || !v->numeric) return std::nullopt;
+    return v->number;
   }
   const string* FindString(const string& s) const {
     auto v = Find(s);
@@ -195,8 +202,10 @@ struct ZanInvarSidebar {
   void ReconcileActiveSpaceId() {}
   void RefreshSharedStoreState() {}
   int extensions_sync_count = 0;
+  int downloads_sync_count = 0;
   void SyncAllOpenTabFavicons() {}
   void SyncExtensionsBridge() { ++extensions_sync_count; }
+  void SyncDownloadObserver() { ++downloads_sync_count; }
   void PushSnapshot() {}
   void OnActiveProfileChanged(BrowserWindowInterface*, Profile*);
 };
@@ -259,6 +268,13 @@ struct DeleteRestoreSidebar {
   }
 };
 
+"""
+    + take(
+        SIDEBAR_SRC,
+        "std::optional<uint32_t> ParseDownloadIdParam(",
+        "void OnDeleteProfileSurvivorLoaded(",
+    )
+    + r"""
 struct SidebarRpcDispatchProbe {
   struct MockExtBridge {
     int calls = 0;
@@ -271,8 +287,18 @@ struct SidebarRpcDispatchProbe {
       return true;
     }
   };
+  struct MockDownloadObserver {
+    int calls = 0;
+    string last_method;
+    uint32_t last_id = 0;
+    bool PerformAction(const string& m, uint32_t id) {
+      ++calls; last_method = m; last_id = id; return true;
+    }
+  };
   std::unique_ptr<MockExtBridge> extensions_bridge_;
+  std::unique_ptr<MockDownloadObserver> download_observer_;
   int sync_calls = 0;
+  int download_sync_calls = 0;
   int refresh_calls = 0;
   int reply_count = 0;
   bool last_ok = false;
@@ -281,6 +307,10 @@ struct SidebarRpcDispatchProbe {
   void SyncExtensionsBridge() {
     ++sync_calls;
     extensions_bridge_ = std::make_unique<MockExtBridge>();
+  }
+  void SyncDownloadObserver() {
+    ++download_sync_calls;
+    download_observer_ = std::make_unique<MockDownloadObserver>();
   }
   void RefreshUpdateStatusAsync() { ++refresh_calls; }
   D UpdateStatusToDict(const string& s) { return D{{"state", s}}; }
@@ -324,6 +354,7 @@ int main() {
     sb.OnActiveProfileChanged(nullptr, nullptr);
     Expect(sb.omnibox_session_->reset_count == 1 &&
                sb.extensions_sync_count == 1 &&
+               sb.downloads_sync_count == 1 &&
                sb.cached_omnibox_profile_id_.empty() &&
                sb.cached_omnibox_seq_ == 0 &&
                sb.cached_omnibox_query_.empty() &&
@@ -432,6 +463,26 @@ int main() {
     rpc.Dispatch("getUpdateStatus", D{}, 1, 11);
     Expect(rpc.refresh_calls == 1 && rpc.reply_count == 2 && rpc.last_ok,
            "getUpdateStatus dispatches independently at top level");
+    rpc.Dispatch("openDownloadItem", D{{"id", 7.0}}, 1, 12);
+    Expect(rpc.download_sync_calls == 1 && rpc.download_observer_ &&
+               rpc.download_observer_->calls == 1 &&
+               rpc.download_observer_->last_method == "openDownloadItem" &&
+               rpc.download_observer_->last_id == 7u && rpc.last_ok,
+           "openDownloadItem dispatches to download_observer_->PerformAction");
+    rpc.Dispatch("showDownloadInFolder", D{{"id", 8.0}}, 1, 13);
+    rpc.Dispatch("cancelDownload", D{{"id", 9.0}}, 1, 14);
+    rpc.Dispatch("pauseDownload", D{{"id", 10.0}}, 1, 15);
+    rpc.Dispatch("resumeDownload", D{{"id", 11.0}}, 1, 16);
+    Expect(rpc.download_observer_->calls == 5 &&
+               rpc.download_observer_->last_method == "resumeDownload" &&
+               rpc.download_observer_->last_id == 11u && rpc.last_ok,
+           "all five download IPC methods dispatch cleanly");
+    rpc.Dispatch("cancelDownload", D{{"id", 0.0}}, 1, 17);
+    Expect(!rpc.last_ok && rpc.download_observer_->calls == 5,
+           "zero download id is rejected");
+    rpc.Dispatch("cancelDownload", D{{"id", 1.5}}, 1, 18);
+    Expect(!rpc.last_ok && rpc.download_observer_->calls == 5,
+           "fractional download id is rejected");
   }
 
   std::cout << "STORE_SIDEBAR_REGRESSION_OK (" << g_assertions

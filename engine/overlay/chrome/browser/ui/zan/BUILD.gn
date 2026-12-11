@@ -96,6 +96,9 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_download_observer.cc",
+    "zan_download_observer.h",
+    "zan_download_policy.h",
     "zan_extension_actions.cc",
     "zan_extension_actions.h",
     "zan_extensions_policy.h",
