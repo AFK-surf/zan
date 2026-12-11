@@ -12,6 +12,8 @@ import time
 
 import websocket
 
+import extensions
+
 from crashpad import environment, no_dumps, verify_handler
 
 NAME = "BrowserProfile"
@@ -194,7 +196,7 @@ def case_delete(browser, profile_id):
 
 
 @contextmanager
-def launch(exe, profile, lib):
+def launch(exe, profile, lib, extension):
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -202,7 +204,7 @@ def launch(exe, profile, lib):
     endpoint = profile / "DevToolsActivePort"
     endpoint.unlink(missing_ok=True)
     args = [exe, "--user-data-dir=" + str(profile), "--remote-debugging-port=0",
-            "--lang=en-US", "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check",
+            "--load-extension=" + str(extension), "--lang=en-US", "--force-renderer-accessibility", "--no-first-run", "--no-default-browser-check",
             "--window-size=1000,760"]
     if sys.platform == "win32":
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
@@ -280,21 +282,25 @@ def main():
           flush=True)
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
-        profile = Path(directory)
-        with launch(exe, profile, lib) as browser:
+        extension = Path(directory) / "extension"
+        extensions.fixture(extension)
+        profile = Path(directory) / "user-data"
+        profile.mkdir()
+        with launch(exe, profile, lib, extension) as browser:
+            extension_id = extensions.pin(browser, until)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
             created = case_create(browser)
             case_rename(browser, created)
             case_switch(browser, original)
-        with launch(exe, profile, lib) as browser:
+        with launch(exe, profile, lib, extension) as browser:
             browser.settings()
             case_delete(browser, created)
         final = catalog(profile)
         if created in final or "Default" not in final:
             raise RuntimeError("Deleted profile persisted after shutdown")
-        with launch(exe, profile, lib) as browser:
+        with launch(exe, profile, lib, extension) as browser:
             browser.settings()
             if browser.profile_id(original) != "Default" or created in catalog(profile):
                 raise RuntimeError("Unexpected Profile catalog after restarting following deletion")
@@ -303,6 +309,8 @@ def main():
                 raise RuntimeError("Deleted Profile returned in Settings after restart")
             check_active_profile_path(browser, "Default")
             browser.check("post-delete restart and surviving Profile")
+            browser.click("Close Settings")
+            extensions.verify_and_unpin(browser, extension_id, until)
     # Run the original shell mount, scoped New Tab and web navigation checks
     # against the very same binary and UI library used by the profile cases.
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
