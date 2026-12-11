@@ -782,19 +782,22 @@ pub fn shell_palette_ground(dark : Bool) -> Int64 {
 ///| by the caller (12pt for command and tab search), rows 12pt in. No glass: every palette (address, Command Bar,
 ///| Tab Search) is this. Fully opaque (`shell_palette_ground`): nothing blurs the page under it, so at Zen's acrylic
 ///| 0.95 / 0.92 the page's words and pictures stood sharp behind the rows.
+///| `rests` and `enters`: where its top left is in the window and how it comes in, for its rim (`shell_float_rim`).
 pub fn shell_palette_panel(
   parent : view::View,
   width_by : () -> Double,
   body : (view::View) -> Unit,
+  rests~ : () -> (Double, Double),
   outer? : (view::View) -> Unit,
   radius~ : Double = SP_12,
   dark_by? : () -> Bool,
+  enters? : () -> (Double, Double, Double),
 ) -> view::View {
   let eff_dark = match dark_by {
     Some(f) => f
     None => fn() { lg::is_dark_in(parent) }
   }
-  shell_float_rim(parent.box(fn(card : view::View) -> Unit {
+  let card = parent.box(fn(card : view::View) -> Unit {
     if dark_by is Some(_) {
       lg::provide_dark_by(card, fn() { Some(eff_dark()) })
     }
@@ -809,7 +812,14 @@ pub fn shell_palette_panel(
       None => ()
     }
     body(card)
-  }), dark_by=eff_dark)
+  })
+  shell_float_rim(card, rests, dark_by=eff_dark, enters?=enters)
+}
+
+///| How a palette comes in, `p` of the way (0 to 1): how far it is drawn off (dx, dy) and how big, 4pt up and 0.975
+///| of its size at first, landing whole at MO_SCALE_LANDS; nothing under reduced motion.
+pub fn shell_palette_rise(p : Double) -> (Double, Double, Double) {
+  if ui::reduced_motion() || p >= MO_SCALE_LANDS { (SP_0, SP_0, 1.0) } else { (SP_0, -4.0 * (1.0 - p), 0.975 + 0.025 * p) }
 }
 
 ///| Panel top in the window of `root`.
@@ -882,26 +892,20 @@ fn cmd_modal_panel(
   let _ = layer.box(fn(bg : view::View) -> Unit {
     let _ = bg.over_at(view::Live::Is((Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))).points(view::Live::Is(true))
   })
+  let pal_at = fn() -> (Double, Double) { (shell_palette_left(col_left(), col_w()), cmd_panel_top(root)) }
   let _ = layer.box(fn(anchor : view::View) -> Unit {
+    let rise = fn() -> (Double, Double, Double) { shell_palette_rise(reveal.shown(anchor)) }
     let _ = anchor
-    .over_at(view::Live::By(fn() { (Some(shell_palette_left(col_left(), col_w())), Some(cmd_panel_top(root)), None, None) }))
+    .over_at(view::Live::By(fn() {
+      let (x, y) = pal_at()
+      (Some(x), Some(y), None, None)
+    }))
     .width(view::Live::By(fn() { Some(pal_w()) }))
     .alpha(view::Live::By(fn() { reveal.shown(anchor) }))
-    .scale(view::Live::By(fn() {
-      if ui::reduced_motion() {
-        1.0
-      } else {
-        let p = reveal.shown(anchor)
-        if p >= MO_SCALE_LANDS { 1.0 } else { 0.975 + 0.025 * p }
-      }
-    }))
+    .scale(view::Live::By(fn() { rise().2 }))
     .offset(view::Live::By(fn() {
-      if ui::reduced_motion() {
-        (SP_0, SP_0)
-      } else {
-        let p = reveal.shown(anchor)
-        if p >= MO_SCALE_LANDS { (SP_0, SP_0) } else { (SP_0, -4.0 * (1.0 - p)) }
-      }
+      let (dx, dy, _) = rise()
+      (dx, dy)
     }))
     let _ = headless::dialog(
       anchor,
@@ -910,7 +914,7 @@ fn cmd_modal_panel(
       on_close,
       fn(dlg : view::View, _d : headless::Dialog) -> Unit {
         let _ = dlg.width(view::Live::By(fn() { Some(pal_w()) }))
-        let _ = shell_palette_panel(dlg, pal_w, body, dark_by=model.dark)
+        let _ = shell_palette_panel(dlg, pal_w, body, rests=pal_at, dark_by=model.dark, enters=rise)
       },
       modal=true,
       close_on_escape=true,

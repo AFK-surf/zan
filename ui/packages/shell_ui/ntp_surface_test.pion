@@ -543,7 +543,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
       let side = i
       let _ = root.box(fn(branch : view::View) -> Unit {
         lg::provide_dark_by(branch, fn() { Some(if side == 0 { !flip.get() } else { flip.get() }) })
-        let _ = shell_palette_panel(branch, fn() { 176.0 }, fn(card : view::View) -> Unit {
+        let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, fn(card : view::View) -> Unit {
           let _ = card.height(view::Live::Is(Some(80.0)))
           shell_palette_rule(card)
         })
@@ -591,7 +591,7 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
         if side == 0 {
           lg::provide_dark(branch, Some(false))
         }
-        let _ = shell_palette_panel(branch, fn() { 176.0 }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, fn(card : view::View) -> Unit {
+        let _ = shell_palette_panel(branch, fn() { 176.0 }, rests=fn() { (0.0, 0.0) }, dark_by=fn() { if side == 0 { !flip2.get() } else { flip2.get() } }, fn(card : view::View) -> Unit {
           let _ = card.height(view::Live::Is(Some(80.0)))
           shell_palette_rule(card)
         })
