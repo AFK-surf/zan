@@ -1049,7 +1049,7 @@ test "PR #63 R2 gates: live search re-filtering, Folder/Favorite CRUD, StopLoadi
     "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"activeUrl\":\"https://t1.example\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs12}}",
   ))
   t.draw()
-  debug_assert(t.find("Tab 1") is Some(_), "Omnibox initially lists Tab 1")
+  debug_assert(t.find("Tab 2") is Some(_) && t.find("Tab 1") is None, "Omnibox initially lists Tab 2, not the shown Tab 1")
   store.overlay_query_field.set("Tab 5")
   t.draw()
   debug_assert(t.find("Tab 5") is Some(_), "Omnibox live-filters to Tab 5 on keystroke")
@@ -2467,7 +2467,7 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
 
   // Opening Ctrl+T (newTab) dispatches an initial omniboxQuery (zero-suggest):
   store.apply_snapshot(parse_snapshot_json(
-    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Open GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":2,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Open GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"New Tab\",\"url\":\"chrome://newtab/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
   ))
   t.draw()
   let mut saw_initial_query = false
@@ -2481,15 +2481,15 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
   // Host returns Chromium AutocompleteController matches (1 duplicate of open tab + 1 Bookmark + 1 History + 1 SearchSuggest):
   let req_seq = store.omnibox_req_seq.v
   store.apply_snapshot(parse_snapshot_json(
-    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"omnibox\":{\"seq\":\{req_seq},\"query\":\"\",\"matches\":[{\"category\":\"history\",\"title\":\"Duplicate Open Tab\",\"url\":\"https://github.com/AFK-surf/zan\",\"subtitle\":\"https://github.com/AFK-surf/zan\",\"relevance\":1400},{\"category\":\"bookmark\",\"title\":\"Pion Docs\",\"url\":\"https://docs.example.com/pion\",\"subtitle\":\"https://docs.example.com/pion\",\"relevance\":1300},{\"category\":\"searchSuggest\",\"title\":\"zan browser\",\"url\":\"https://www.google.com/search?q=zan+browser\",\"subtitle\":\"Google Search\",\"relevance\":600}]},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Open GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":2,\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\"},\"omnibox\":{\"seq\":\{req_seq},\"query\":\"\",\"matches\":[{\"category\":\"history\",\"title\":\"Duplicate Open Tab\",\"url\":\"https://github.com/AFK-surf/zan\",\"subtitle\":\"https://github.com/AFK-surf/zan\",\"relevance\":1400},{\"category\":\"bookmark\",\"title\":\"Pion Docs\",\"url\":\"https://docs.example.com/pion\",\"subtitle\":\"https://docs.example.com/pion\",\"relevance\":1300},{\"category\":\"searchSuggest\",\"title\":\"zan browser\",\"url\":\"https://www.google.com/search?q=zan+browser\",\"subtitle\":\"Google Search\",\"relevance\":600}]},\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Open GitHub\",\"url\":\"https://github.com/AFK-surf/zan\",\"spaceId\":\"sp-1\"},{\"id\":2,\"title\":\"New Tab\",\"url\":\"chrome://newtab/\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
   ))
   t.draw()
   let st = tst_omni_items(store)
-  // Duplicate URL of open tab is deduped -> 1 SwitchTab + 1 Bookmark + 1 SearchSuggest = 3 items!
-  debug_assert(st.length() == 3, "Expected 3 merged omnibox items (1 tab + 1 bookmark + 1 searchSuggest), got " + st.length().to_string())
-  debug_assert(st[0].category is proto::OmniSuggestCategory::SwitchTab, "Row 0 is Open Tab")
+  // Duplicate URL of open tab is deduped, the shown New Tab page is no row, and with sites given nothing typed
+  // shows no past searches -> 1 SwitchTab + 1 Bookmark = 2 items!
+  debug_assert(st.length() == 2, "Expected 2 merged omnibox items (1 tab + 1 bookmark), got " + st.length().to_string())
+  debug_assert(st[0].category is proto::OmniSuggestCategory::SwitchTab && st[0].title == "Open GitHub", "Row 0 is Open Tab")
   debug_assert(st[1].category is proto::OmniSuggestCategory::Bookmark && st[1].title == "Pion Docs", "Row 1 is Bookmark from AutocompleteController")
-  debug_assert(st[2].category is proto::OmniSuggestCategory::SearchSuggest && st[2].title == "zan browser", "Row 2 is SearchSuggest from AutocompleteController")
 
   // Selecting Bookmark row under Ctrl+T (newTab) opens in a NEW TAB (`createTab`), NOT overwriting current tab, and sends omniboxStop:
   calls.clear()
@@ -2505,7 +2505,8 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
   ))
   t.draw()
   let st_p2 = tst_omni_items(store)
-  debug_assert(st_p2.length() == 1 && st_p2[0].url == "https://example.org/", "Switching Profile must clear previous Profile omnibox matches")
+  // (and its one tab is the one shown, so with nothing typed there is no row at all)
+  debug_assert(st_p2.length() == 0, "Switching Profile must clear previous Profile omnibox matches")
 
   // Out-of-order stale same-text response (x(1) -> xy(2) -> x(3), host replies 3 then 1)
   // MUST NOT overwrite seq=3 or commit the stale URL:
@@ -5689,7 +5690,7 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   ))
   t.draw()
   let row0_fill = fn() -> Int64 {
-    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Pokeasel").rect
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="GitHub").rect
     let mut found : Int64 = 0L
     for r in t.drawn_rects() {
       let (rx, ry, rw, rh, col) = r

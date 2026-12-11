@@ -462,6 +462,10 @@ fn ov_omni_active_matches(store : SidebarStore, trimmed : String) -> Array[OmniM
 /// Chromium's matches with its default match (`matches[0]`, what Enter does) kept first,
 /// then the person's own (sites visited, bookmarked or typed, and the calculator), then
 /// the engine's searches and suggestions, each group in Chromium's order.
+fn ov_omni_is_search(cat : proto::OmniSuggestCategory) -> Bool {
+  cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest
+}
+
 fn ov_omni_own_first(matches : Array[OmniMatchItem]) -> Array[OmniMatchItem] {
   let own : Array[OmniMatchItem] = []
   let rest : Array[OmniMatchItem] = []
@@ -469,7 +473,7 @@ fn ov_omni_own_first(matches : Array[OmniMatchItem]) -> Array[OmniMatchItem] {
     let cat = ov_omni_category_from_wire(m.category)
     if i == 0 {
       own.push(m)
-    } else if cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest {
+    } else if ov_omni_is_search(cat) {
       rest.push(m)
     } else {
       own.push(m)
@@ -497,6 +501,10 @@ fn ov_build_omnibox_base_for_query(
   for t in snap.tabs {
     if count >= max_tabs {
       break
+    }
+    // (never a blank or New Tab page, nor, with nothing typed, the tab already shown: nothing to switch to)
+    if ntp_is_blank_url(t.url) || (ql == "" && t.id == snap.active_tab_id) {
+      continue
     }
     let title = tab_display_title(t)
     if ql == "" || ov_contains_ci(title, ql) || ov_contains_ci(t.url, ql) {
@@ -577,7 +585,15 @@ fn ov_build_omnibox_base_for_query(
   // the person's own sites before the engine's suggestions (ov_omni_own_first),
   // and a search that differs from one already shown only in case (`tripo` /
   // `Tripo`) once.
+  // With nothing typed, the sites the person visits (Zen's empty panel) and none of their past searches when
+  // the engine gives any (a calculator answer is not a site); an engine that gives no site still shows its searches.
   let matches = ov_omni_own_first(ov_omni_active_matches(store, trimmed))
+  let mut sites_only = false
+  for m in matches {
+    let c = ov_omni_category_from_wire(m.category)
+    let site = c == proto::OmniSuggestCategory::History || c == proto::OmniSuggestCategory::Bookmark || c == proto::OmniSuggestCategory::DirectUrl
+    sites_only = sites_only || (ql == "" && site)
+  }
   let seen_queries : Map[String, Bool] = Map::new()
   for m in matches {
     if items.length() >= 8 {
@@ -587,6 +603,9 @@ fn ov_build_omnibox_base_for_query(
       continue
     }
     let cat = ov_omni_category_from_wire(m.category)
+    if sites_only && ov_omni_is_search(cat) {
+      continue
+    }
     if cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest {
       let words = if m.fill_into_edit.trim() != "" { m.fill_into_edit } else { m.title }
       let qk = ov_fold_case(words.trim())
