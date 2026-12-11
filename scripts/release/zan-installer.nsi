@@ -60,6 +60,13 @@ VIAddVersionKey "LegalCopyright" "Copyright AFK-surf contributors"
 VIAddVersionKey "OriginalFilename" "Zan-Setup.exe"
 VIAddVersionKey "InternalName" "Zan-Setup"
 
+; Uninstall.exe only exists once Setup writes it out, so it is Authenticode-signed here, while the
+; installer is compiled (package-win.mjs defines UNINST_SIGN_CMD when signing is on); unsigned, it
+; would ask for elevation as an unknown publisher. A failed signing fails the build.
+!ifdef UNINST_SIGN_CMD
+  !uninstfinalize '${UNINST_SIGN_CMD} "%1"' = 0
+!endif
+
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_TEXT "${APP_NAME} ${VERSION} has been installed to $INSTDIR.$\r$\n$\r$\nOpen ${APP_NAME} from the Start Menu or Desktop shortcut so it starts with your standard user profile."
 

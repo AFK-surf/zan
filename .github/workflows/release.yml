@@ -26,6 +26,10 @@ on:
         description: "Optional prior Release Zan run ID whose signed macOS and packaged Windows artifacts to reuse for R2 publish"
         type: string
         default: ""
+      require_win_signing:
+        description: "Require Authenticode-signed Windows artifacts even when not publishing (a publishing run always requires them)"
+        type: boolean
+        default: false
       allow_size_growth:
         description: 'Let named artifacts exceed the size gate: "<platform>/<role>[,...]: <reason>" (e.g. "win32-x64/installer: Chromium 161 adds X")'
         type: string
@@ -37,6 +41,10 @@ permissions:
 env:
   NSIS_VER: "3.12"
   NSIS_SHA256: 56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f
+  # Jsign's CERTUMCLOUD keystore (Certum SimplySign) is only in the unreleased 8.0, so every signing run builds
+  # Jsign from this commit of ebourg/jsign (a cached jar would not be checked against it); once 8.0 is out,
+  # download its release jar and pin the SHA-256 like NSIS above.
+  JSIGN_REV: 60d95025dcafe1e7450c66d3128992951cac93d5
 
 jobs:
   resolve-version:
@@ -50,6 +58,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
       reuse_run_id: ${{ steps.ver.outputs.reuse_run_id }}
+      win_signing_required: ${{ steps.winsign.outputs.required }}
     steps:
       - uses: actions/checkout@v4
 
@@ -109,9 +118,16 @@ jobs:
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
           echo "reuse_run_id=${REUSE_ID}" >> "$GITHUB_OUTPUT"
 
+      - name: Decide whether the Windows artifacts must be signed
+        id: winsign
+        env:
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
+        run: node scripts/release/win-signing-gate.mjs required
+
       - name: Run release script & patch unit tests
         run: |
-          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+          node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/sign-win.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
           bash .github/scripts/test-verify-reuse-run-sha.sh
 
   test-updater:
@@ -296,6 +312,9 @@ jobs:
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: windows-2022
     timeout-minutes: 25
+    # The Certum SimplySign credentials are secrets of the release environment, which may be limited to main
+    # and v* tags. A build that need not be signed stays out of it, so a smoke build still runs from any branch.
+    environment: ${{ needs.resolve-version.outputs.win_signing_required == 'true' && 'release' || '' }}
     env:
       ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
@@ -311,6 +330,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+
+      - name: Resolve Windows code signing
+        id: winsign
+        shell: bash
+        env:
+          CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
+          CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
+        run: node scripts/release/win-signing-gate.mjs build
 
       - uses: actions/setup-go@v5
         with:
@@ -447,15 +476,51 @@ jobs:
           fi
           cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
 
-      - name: Package Windows one-click Setup.exe & portable zip
+      - name: Setup Java for Jsign
+        if: steps.winsign.outputs.enabled == '1'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build pinned Jsign (CERTUMCLOUD keystore)
+        if: steps.winsign.outputs.enabled == '1'
         shell: bash
+        timeout-minutes: 10
         run: |
           set -euo pipefail
+          SRC="$RUNNER_TEMP/jsign-src"
+          rm -rf "$SRC"
+          git init -q "$SRC"
+          git -C "$SRC" fetch -q --depth 1 https://github.com/ebourg/jsign.git "$JSIGN_REV"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$JSIGN_REV"
+          (cd "$SRC" && mvn -B -q -DskipTests -pl jsign -am package)
+          mkdir -p "$RUNNER_TEMP/jsign"
+          cp "$SRC"/jsign/target/jsign-*-SNAPSHOT.jar "$RUNNER_TEMP/jsign/jsign.jar"
+          java -jar "$RUNNER_TEMP/jsign/jsign.jar" --version
+
+      - name: Package Windows one-click Setup.exe & portable zip
+        shell: bash
+        env:
+          CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
+          CERTUM_SIMPLYSIGN_TOTP_SECRET: ${{ secrets.CERTUM_SIMPLYSIGN_TOTP_SECRET }}
+          CERTUM_SIMPLYSIGN_CARD: ${{ secrets.CERTUM_SIMPLYSIGN_CARD }}
+          CERTUM_SIMPLYSIGN_ALIAS: ${{ secrets.CERTUM_SIMPLYSIGN_ALIAS }}
+          ZAN_JSIGN_JAR: ${{ runner.temp }}\jsign\jsign.jar
+          WIN_SIGNING: ${{ steps.winsign.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          SIGNING_ARG="--skip-signing"
+          if [[ "${WIN_SIGNING}" == "1" ]]; then
+            SIGNING_ARG="--require-signing"
+          fi
           node scripts/release/package-win.mjs \
             --version "${ZAN_VERSION}" \
             --out-dir dist/win32-x64 \
             --invar-lib ui/out/zan_invar_shell.dll \
-            --skip-build
+            --skip-build \
+            "${SIGNING_ARG}"
 
       - name: Smoke test Windows Setup.exe PF64 silent install
         shell: pwsh
@@ -479,6 +544,24 @@ jobs:
           if ($dispVer -ne $env:ZAN_VERSION) {
             throw "HKLM DisplayVersion mismatch: got '$dispVer', want '$($env:ZAN_VERSION)'"
           }
+
+      # Uninstall.exe is signed inside Setup.exe while NSIS compiles it and only exists once installed, so this
+      # is where its signature is seen. The reuse_run_id path asks for this step by name.
+      - name: Verify Authenticode signatures of Setup.exe and the installed files
+        if: steps.winsign.outputs.enabled == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          INSTALL_DIR="C:/Program Files/Zan"
+          node scripts/release/sign-win.mjs --verify \
+            "dist/win32-x64/Zan-Setup-${ZAN_VERSION}-win32-x64.exe" \
+            "${INSTALL_DIR}" \
+            "${INSTALL_DIR}/Uninstall.exe" \
+            "${INSTALL_DIR}/ZanLauncher.exe" \
+            "${INSTALL_DIR}/Application/chrome.exe" \
+            "${INSTALL_DIR}/Application/chrome.dll" \
+            "${INSTALL_DIR}/Application/zan_invar_shell.dll" \
+            "${INSTALL_DIR}/Application/zan-updater.exe"
 
       - name: Verify packaged browser profile actions
         timeout-minutes: 3
@@ -584,6 +667,8 @@ jobs:
           REUSE_RUN_ID: ${{ needs.resolve-version.outputs.reuse_run_id }}
           TAG: ${{ needs.resolve-version.outputs.tag }}
           TARGET_SHA: ${{ github.sha }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_REQUIRE_WIN_SIGNING: ${{ inputs.require_win_signing }}
         run: |
           set -euo pipefail
           RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}")"
@@ -634,6 +719,8 @@ jobs:
               exit 1
             fi
           done
+          printf '%s' "$JOBS_JSON" > "${RUNNER_TEMP}/reused-run-jobs.json"
+          node scripts/release/win-signing-gate.mjs reuse "${RUNNER_TEMP}/reused-run-jobs.json"
 
           RUN_SHA="${RUN_SHA}" \
           TARGET_SHA="${TARGET_SHA}" \
@@ -808,7 +895,7 @@ jobs:
         run: |
           set -euo pipefail
           ENGINE_VER="$(git show "${ARTIFACT_SHA}:engine-manifest.json" | node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(0,'utf8')).engineVersion)")"
-          NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; AFK Developer ID signed & notarized)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (per-user install, no UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n- **Commit**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER" "$ARTIFACT_SHA")
+          NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; AFK Developer ID signed & notarized)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (installs to Program Files for all users after a UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n- **Commit**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER" "$ARTIFACT_SHA")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
           else
