@@ -12,6 +12,8 @@ import time
 
 import websocket
 
+from mute import check_mute
+
 from crashpad import environment, no_dumps, verify_handler
 
 NAME = "BrowserProfile"
@@ -349,6 +351,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)
         with launch(exe, profile, lib) as browser:
+            check_mute(browser, until)
             case_tab_context(browser)
             browser.settings()
             original = until("original profile name",

@@ -1,5 +1,7 @@
 """Windows input via the native mbui window's UIA controls, as in the pixel smoke."""
 from ctypes import c_void_p, windll
+from _ctypes import COMError
+import time
 
 windll.user32.SetProcessDpiAwarenessContext(c_void_p(-4))
 
@@ -32,8 +34,16 @@ class DesktopInput:
         return [self.desktop.window(handle=h).wrapper_object() for h in handles]
 
     def find(self, label):
-        return [el for root in self.roots() for el in root.descendants(title=label)
-                if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+        # Closing a native menu can invalidate its UIA provider between the
+        # enumeration and bounds query. Require a fresh complete enumeration.
+        for attempt in range(3):
+            try:
+                return [el for root in self.roots() for el in root.descendants(title=label)
+                        if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+            except COMError as error:
+                if error.hresult != -2147220991 or attempt == 2:
+                    raise
+                time.sleep(.05)
 
     def click(self, el, button="left"):
         rect = el.rectangle()
