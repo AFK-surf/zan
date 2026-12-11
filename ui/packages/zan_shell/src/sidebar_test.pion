@@ -7121,3 +7121,163 @@ test "empty window state disables Back, Forward, and Reload and keeps Essentials
     t.dispose()
   }
 }
+
+test "Address panel tripo: own sites before engine suggestions, no case twins, one ArrowDown to the site, and its URL shown from the start" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(16001, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-160\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://example.com/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.run_for(250.0)
+  t.type_text("tripo")
+  t.draw()
+  let studio = "https://studio.tripo3d.ai/workspace/generate?utm_source=partner&utm_medium=affiliate&irclickid=Wx3k9pQ2zT&_ref=WwPyocSh-xyZWeZ1l1xAFXGoUkrW220Y:RsP340&sharedid=&irgwc=1&afsrc=1"
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set("tripo")
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "search", title: "tripo", url: "https://www.google.com/search?q=tripo", subtitle: "Google Search", fill_into_edit: "tripo", relevance: 1300 },
+    OmniMatchItem::{ category: "suggest", title: "Tripo", url: "https://www.google.com/search?q=Tripo", subtitle: "", fill_into_edit: "Tripo", relevance: 1252 },
+    OmniMatchItem::{ category: "suggest", title: "Tripoli", url: "https://www.google.com/search?q=Tripoli", subtitle: "", fill_into_edit: "Tripoli", relevance: 1251 },
+    OmniMatchItem::{ category: "suggest", title: "tripo ai", url: "https://www.google.com/search?q=tripo+ai", subtitle: "", fill_into_edit: "tripo ai", relevance: 1250 },
+    OmniMatchItem::{ category: "suggest", title: "tripod fracture", url: "https://www.google.com/search?q=tripod+fracture", subtitle: "", fill_into_edit: "tripod fracture", relevance: 1249 },
+    OmniMatchItem::{ category: "history", title: "Tripo Studio", url: studio, subtitle: "studio.tripo3d.ai", fill_into_edit: studio, relevance: 900 },
+    OmniMatchItem::{ category: "history", title: "Quick Start — Tripo Developers", url: "https://developers.tripo3d.ai/docs/quick-start", subtitle: "developers.tripo3d.ai", fill_into_edit: "https://developers.tripo3d.ai/docs/quick-start", relevance: 850 },
+    OmniMatchItem::{ category: "history", title: "Tripo Developers — AI 3D Generation API", url: "https://developers.tripo3d.ai/", subtitle: "developers.tripo3d.ai", fill_into_edit: "https://developers.tripo3d.ai/", relevance: 800 },
+  ])
+  t.draw()
+  let titles : Array[String] = []
+  for it in tst_omni_items(store) {
+    titles.push(it.title)
+  }
+  debug_assert(
+    titles == ["tripo", "Tripo Studio", "Quick Start — Tripo Developers", "Tripo Developers — AI 3D Generation API", "Tripoli", "tripo ai", "tripod fracture"],
+    "default row first, own sites next, engine suggestions last, no 'Tripo' twin (got \{titles.join(" | ")})",
+  )
+
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(store.overlay_selected_index.get() == 1, "ArrowDown x1 selects studio.tripo3d.ai (got \{store.overlay_selected_index.get()})")
+  debug_assert(store.overlay_query_field.text() == studio && store.overlay_query_field.selection() == (0, 0), "the field previews the URL with its caret at the start (got \{store.overlay_query_field.selection().0},\{store.overlay_query_field.selection().1})")
+  let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Address Bar").rect
+  let mut start_x = -1.0e9
+  for r in t.text_runs() {
+    if r.text.starts_with("https://studio.tripo3d.ai") {
+      start_x = r.x0
+    }
+  }
+  debug_assert(start_x >= fx && start_x < fx + fw, "the URL's start is drawn inside the field, not scrolled out to its tail (x0=\{start_x}, field \{fx}..\{fx + fw})")
+
+  calls.clear()
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(calls.length() > 0 && calls.contains("createTab:" + json_obj_str("url", studio)), "Enter opens the whole original URL (got \{calls.join(", ")})")
+  t.dispose()
+}
+
+test "Address panel: the inline-autocomplete Visit row previews a long URL from its start, and searches differing only in non-ASCII case show once" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(16101, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-161\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.run_for(250.0)
+  let typed = "https://example.com/work"
+  let long = typed + "space/projects/2026/q4/roadmap?utm_source=newsletter&utm_medium=email&utm_campaign=december&ref=WwPyocSh-xyZWeZ1l1xAFXGoUkrW220Y:RsP340&sharedid=&irgwc=1&afsrc=1&session=8f14e45fceea167a5a36dedd4bea2543&view=board&filter=open"
+  t.type_text(typed)
+  t.draw()
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set(typed)
+  store.omnibox_matches.set([
+    OmniMatchItem::{ category: "history", title: "Roadmap", url: long, subtitle: "example.com", fill_into_edit: long, relevance: 1400 },
+    OmniMatchItem::{ category: "suggest", title: "example work", url: "https://www.google.com/search?q=example+work", subtitle: "", fill_into_edit: "example work", relevance: 1200 },
+  ])
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == long, "typing autocompletes the long history URL inline (got \{store.overlay_query_field.text()})")
+  debug_assert(store.overlay_selected_index.get() == 0 && store.overlay_query_field.selection() == (utf16_code_unit_len(typed), utf16_code_unit_len(long)), "the inline completion keeps its suffix selected until an arrow key steps")
+  t.key(ui::key_code_down)
+  t.draw()
+  t.key(ui::key_code_up)
+  t.draw()
+  debug_assert(store.overlay_query_field.text() == long && store.overlay_query_field.selection() == (0, 0), "ArrowDown then ArrowUp back to the Visit row puts the caret at the URL's start (got \{store.overlay_query_field.selection().0},\{store.overlay_query_field.selection().1})")
+  let (fx, _fy, fw, _fh) = t.get(view::Role::TextField, label="Address Bar").rect
+  let mut start_x = -1.0e9
+  for r in t.text_runs() {
+    if r.text.starts_with("https://example.com") {
+      start_x = r.x0
+    }
+  }
+  debug_assert(start_x >= fx && start_x < fx + fw, "the Visit URL's start is drawn inside the field (x0=\{start_x}, field \{fx}..\{fx + fw})")
+  t.dispose()
+
+  let store2 = SidebarStore::new(16102, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t2 = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store2) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+  t2.draw()
+  store2.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-162\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t2.run_for(250.0)
+  t2.type_text("caf")
+  t2.draw()
+  store2.omnibox_result_seq.set(store2.omnibox_req_seq.v)
+  store2.omnibox_result_query.set("caf")
+  store2.omnibox_matches.set([
+    OmniMatchItem::{ category: "search", title: "caf", url: "https://www.google.com/search?q=caf", subtitle: "Google Search", fill_into_edit: "caf", relevance: 1300 },
+    OmniMatchItem::{ category: "suggest", title: "café", url: "https://www.google.com/search?q=caf%C3%A9", subtitle: "", fill_into_edit: "café", relevance: 1252 },
+    OmniMatchItem::{ category: "suggest", title: "CAFÉ", url: "https://www.google.com/search?q=CAF%C3%89", subtitle: "", fill_into_edit: "CAFÉ", relevance: 1251 },
+    OmniMatchItem::{ category: "suggest", title: "ΚΑΦΕΣ", url: "https://www.google.com/search?q=kafes1", subtitle: "", fill_into_edit: "ΚΑΦΕΣ", relevance: 1250 },
+    OmniMatchItem::{ category: "suggest", title: "καφες", url: "https://www.google.com/search?q=kafes2", subtitle: "", fill_into_edit: "καφες", relevance: 1249 },
+    OmniMatchItem::{ category: "suggest", title: "Кафе", url: "https://www.google.com/search?q=kafe1", subtitle: "", fill_into_edit: "Кафе", relevance: 1248 },
+    OmniMatchItem::{ category: "suggest", title: "кафе", url: "https://www.google.com/search?q=kafe2", subtitle: "", fill_into_edit: "кафе", relevance: 1247 },
+  ])
+  t2.draw()
+  let titles : Array[String] = []
+  for it in tst_omni_items(store2) {
+    titles.push(it.title)
+  }
+  debug_assert(titles == ["caf", "café", "ΚΑΦΕΣ", "Кафе"], "searches differing only in Latin-1 / Greek / Cyrillic case show once (got \{titles.join(" | ")})")
+  t2.dispose()
+
+  // `KİR` (dotted capital I) and `kır` (dotless small i) are different words under both
+  // default and Turkish folding: both stay, each with its own URL.
+  let tr = tst_omni_fold_titles(16103, "k", [
+    OmniMatchItem::{ category: "search", title: "k", url: "https://www.google.com/search?q=k", subtitle: "Google Search", fill_into_edit: "k", relevance: 1300 },
+    OmniMatchItem::{ category: "suggest", title: "KİR", url: "https://www.google.com/search?q=K%C4%B0R", subtitle: "", fill_into_edit: "KİR", relevance: 1252 },
+    OmniMatchItem::{ category: "suggest", title: "kır", url: "https://www.google.com/search?q=k%C4%B1r", subtitle: "", fill_into_edit: "kır", relevance: 1251 },
+  ])
+  debug_assert(tr == ["k|https://www.google.com/search?q=k", "KİR|https://www.google.com/search?q=K%C4%B0R", "kır|https://www.google.com/search?q=k%C4%B1r"], "KİR and kır both stay with their own URLs (got \{tr.join(" ; ")})")
+
+  // `ß` folds to `ss`, so `Straße` and `STRASSE` are one search.
+  let de = tst_omni_fold_titles(16104, "str", [
+    OmniMatchItem::{ category: "suggest", title: "Straße", url: "https://www.google.com/search?q=Stra%C3%9Fe", subtitle: "", fill_into_edit: "Straße", relevance: 1252 },
+    OmniMatchItem::{ category: "suggest", title: "STRASSE", url: "https://www.google.com/search?q=STRASSE", subtitle: "", fill_into_edit: "STRASSE", relevance: 1251 },
+  ])
+  debug_assert(de == ["Straße|https://www.google.com/search?q=Stra%C3%9Fe"], "Straße / STRASSE show once (got \{de.join(" ; ")})")
+}
+
+/// Types `typed` into a fresh address panel, lets the engine answer with `matches`, and
+/// returns the shown rows as `title|url`.
+fn tst_omni_fold_titles(port : Int, typed : String, matches : Array[OmniMatchItem]) -> Array[String] {
+  let store = SidebarStore::new(port, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-163\",\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://home.example/\",\"spaces\":[{\"id\":\"spA\",\"name\":\"Space A\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://home.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"}}",
+  ))
+  t.run_for(250.0)
+  t.type_text(typed)
+  t.draw()
+  store.omnibox_result_seq.set(store.omnibox_req_seq.v)
+  store.omnibox_result_query.set(typed)
+  store.omnibox_matches.set(matches)
+  t.draw()
+  let out : Array[String] = []
+  for it in tst_omni_items(store) {
+    out.push(it.title + "|" + it.url)
+  }
+  t.dispose()
+  out
+}
