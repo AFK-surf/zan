@@ -1,10 +1,14 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_OMNIBOX_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_OMNIBOX_POLICY_H_
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace zan {
 
@@ -153,6 +157,143 @@ inline bool ShouldAcceptOmniboxResult(std::string_view active_profile_id,
     return false;
   }
   return true;
+}
+
+inline constexpr size_t kMaxEmptyQueryTopSites = 8;
+
+struct ZanTopSiteEntry {
+  std::string url;
+  std::string title;
+  bool is_prepopulated = false;
+  bool is_default_search_results_page = false;
+};
+
+struct ZanTopSiteRow {
+  std::string category;
+  std::string title;
+  std::string url;
+  std::string subtitle;
+};
+
+inline bool IsAsciiWhitespace(char ch) {
+  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+inline std::string_view TrimAsciiView(std::string_view sv) {
+  while (!sv.empty() && IsAsciiWhitespace(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && IsAsciiWhitespace(sv.back())) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+inline bool StartsWithCaseInsensitive(std::string_view text,
+                                      std::string_view prefix) {
+  if (text.size() < prefix.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    const unsigned char a = static_cast<unsigned char>(text[i]);
+    const unsigned char b = static_cast<unsigned char>(prefix[i]);
+    if (std::tolower(a) != std::tolower(b)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Only regular web pages (`http://` / `https://` with a non-empty host) are
+// eligible as empty-query Command Bar top sites; internal URLs (`chrome://`,
+// `chrome-extension://`, `about:`, `devtools://`, `file://`, etc.) are dropped.
+inline bool IsAllowedTopSiteUrl(std::string_view raw_url) {
+  const std::string_view url = TrimAsciiView(raw_url);
+  std::string_view rest;
+  if (StartsWithCaseInsensitive(url, "https://")) {
+    rest = url.substr(8);
+  } else if (StartsWithCaseInsensitive(url, "http://")) {
+    rest = url.substr(7);
+  } else {
+    return false;
+  }
+  if (rest.empty()) {
+    return false;
+  }
+  const size_t slash = rest.find_first_of("/?#");
+  const std::string_view authority =
+      slash == std::string_view::npos ? rest : rest.substr(0, slash);
+  return !authority.empty() && authority != "." && authority != "..";
+}
+
+// Only site-bearing omnibox rows display a site favicon in the Command Bar;
+// search / calculator / action rows do not and should not trigger FaviconService.
+inline bool ShouldPrefetchFaviconForOmniboxCategory(std::string_view category) {
+  return category == "history" || category == "bookmark" || category == "url";
+}
+
+// Formats a compact host/path subtitle (e.g. `x.com/home`, `bilibili.com`),
+// stripping scheme, leading `www.`, and bare-origin root slash while preserving
+// query parameters (matching the Zen Command Bar reference).
+inline std::string FormatTopSiteSubtitle(std::string_view raw_url) {
+  std::string_view s = TrimAsciiView(raw_url);
+  if (StartsWithCaseInsensitive(s, "https://")) {
+    s.remove_prefix(8);
+  } else if (StartsWithCaseInsensitive(s, "http://")) {
+    s.remove_prefix(7);
+  }
+  if (StartsWithCaseInsensitive(s, "www.") && s.size() > 4) {
+    s.remove_prefix(4);
+  }
+  while (s.size() > 1 && s.back() == '/') {
+    // Strip trailing slash only when there is no deeper path (bare origin)
+    // or a single trailing slash on the root path.
+    const size_t first_slash = s.find('/');
+    if (first_slash == s.size() - 1) {
+      s.remove_suffix(1);
+    } else {
+      break;
+    }
+  }
+  return std::string(s);
+}
+
+inline std::vector<ZanTopSiteRow> FilterAndFormatTopSites(
+    const std::vector<ZanTopSiteEntry>& raw,
+    size_t max_items = kMaxEmptyQueryTopSites) {
+  std::vector<ZanTopSiteRow> out;
+  if (max_items == 0) {
+    return out;
+  }
+  out.reserve(std::min(raw.size(), max_items));
+  std::set<std::string> seen_urls;
+  for (const ZanTopSiteEntry& entry : raw) {
+    if (out.size() >= max_items) {
+      break;
+    }
+    if (entry.is_prepopulated || entry.is_default_search_results_page) {
+      continue;
+    }
+    const std::string_view trimmed_url = TrimAsciiView(entry.url);
+    if (!IsAllowedTopSiteUrl(trimmed_url)) {
+      continue;
+    }
+    std::string url_str(trimmed_url);
+    if (!seen_urls.insert(url_str).second) {
+      continue;
+    }
+    std::string subtitle = FormatTopSiteSubtitle(url_str);
+    const std::string_view trimmed_title = TrimAsciiView(entry.title);
+    std::string title =
+        trimmed_title.empty() ? subtitle : std::string(trimmed_title);
+    out.push_back(ZanTopSiteRow{
+        .category = std::string(ZanOmniMatchCategoryName(ZanOmniMatchKind::kHistory)),
+        .title = std::move(title),
+        .url = std::move(url_str),
+        .subtitle = std::move(subtitle),
+    });
+  }
+  return out;
 }
 
 }  // namespace zan

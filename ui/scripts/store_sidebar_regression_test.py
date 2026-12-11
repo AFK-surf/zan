@@ -172,6 +172,7 @@ struct ZanInvarSidebar {
     void TryCancelAll() { ++cancels; }
   } favicon_task_tracker_;
   string requested_favicon_hosts_;
+  string requested_omnibox_favicon_urls_;
   base::flat_map<string, base::flat_map<int, std::pair<string, string>>>
       tab_placements_by_profile_;
 
