@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "base/functional/bind.h"
+#include "base/i18n/rtl.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
 #include "base/strings/string_number_conversions.h"
@@ -21,6 +22,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -37,10 +39,12 @@
 #include "ui/base/clipboard/clipboard_buffer.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
+#include "ui/compositor/layer.h"
 #include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/resize_area_delegate.h"
+#include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
 namespace zan {
@@ -265,16 +269,51 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   SyncInsets();
 }
 
+int ZanShellView::GetFlyoutWindowInset() const {
+  auto* contents = browser_->GetTabStripModel()->GetActiveWebContents();
+  return FlyoutWindowInset(GetWidget() && GetWidget()->IsFullscreen(),
+                           contents && contents->IsFullscreen());
+}
+
+void ZanShellView::UpdateFlyoutShadowClip(ShadowFrameView* shadow) const {
+  // The decoration and the card are siblings in the compositor. Keep the
+  // existing shadow on the page side and clip the other three sides to the
+  // real window padding. Layer clips are relative to the decoration itself.
+  if (!shadow || !shadow->layer()) {
+    return;
+  }
+  for (ui::Layer* decoration : shadow->GetLayersInOrder(views::ViewLayer::kExclude)) {
+    gfx::Rect clip;
+    if (flyout_layout_active_) {
+      const int inset = GetFlyoutWindowInset();
+      const gfx::Rect card = shadow->layer()->bounds();
+      clip = decoration->bounds();
+      const int left = base::i18n::IsRTL() ? clip.x() : card.x() - inset;
+      const int right = base::i18n::IsRTL() ? card.right() + inset : clip.right();
+      clip.Intersect(gfx::Rect(left, card.y() - inset, right - left,
+                               card.height() + 2 * inset));
+      clip.Offset(-decoration->bounds().OffsetFromOrigin());
+    }
+    decoration->SetClipRect(clip);
+  }
+}
+
 void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
   if (flyout_layout_active_ != active) {
     flyout_layout_active_ = active;
     SetFlyoutCornerRadii(0, 0, shadow);
+    if (!active) {
+      UpdateFlyoutShadowClip(shadow);
+    }
   }
 }
 
 void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
                                         int bottom_radius_dip,
                                         ShadowFrameView* shadow) {
+  if (flyout_layout_active_) {
+    UpdateFlyoutShadowClip(shadow);
+  }
   const auto radii =
       FlyoutCardRadii(flyout_layout_active_, top_radius_dip, bottom_radius_dip);
 #if BUILDFLAG(IS_WIN)

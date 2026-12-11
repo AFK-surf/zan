@@ -419,7 +419,7 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(mcv.includes("SyncFromAppliedLayout("));
     assert.ok(mcv.includes("ComputeZanClipCorners("));
     assert.ok(mcv.includes("GetInactiveContentsContainerView()->SetRoundedCorners("));
-    assert.ok(mcv.includes("gfx::Insets::TLBR(zan_top_inset, 6, 6, 6)"));
+    assert.ok(mcv.includes("gfx::Insets::TLBR(zan_top_inset, zan::kPageFrameInsetDip,"));
 
     // V1 -> V2 -> V4 -> V5 -> V6 -> V7 upgrade must preserve metadata, Alt+Shift+Y, touch, Space color, view ID & watchdog
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");
@@ -1038,7 +1038,7 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.strictEqual(outVts.split("VLOG(").length - 1, 1);
       assert.ok(outVts.includes('#include "base/logging.h"'));
       assert.ok(outVts.includes("TabStripAnimations::kTabStripHoverWidth)\n                .value_or(0.0) > 0.0;"));
-      assert.ok(outVts.includes("is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0);"));
+      assert.ok(outVts.includes("flying_out ? zan_shell->GetFlyoutWindowInset() : 0);"));
       assert.ok(outVts.includes("card_rect.height(), r.y(), r.height(), win_rect.x(), win_rect.width(),"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive(false, shadow_frame());"));

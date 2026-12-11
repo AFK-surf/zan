@@ -63,6 +63,8 @@ class ZanShellView : public views::View {
   void SetCaptionWidthInset(int caption_width);
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
+  int GetFlyoutWindowInset() const;
+  void UpdateFlyoutShadowClip(ShadowFrameView* shadow) const;
   void SetFlyoutCornerRadii(int top_radius_dip,
                             int bottom_radius_dip,
                             ShadowFrameView* shadow);

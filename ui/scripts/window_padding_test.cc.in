@@ -1,0 +1,134 @@
+// Mock host with the production region layout spliced in at build time.
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <optional>
+
+namespace gfx {
+struct Rect {
+  int l = 0, t = 0, w = 0, h = 0;
+  int x() const { return l; }
+  int y() const { return t; }
+  int width() const { return w; }
+  int bottom() const { return t + h; }
+  bool operator==(const Rect&) const = default;
+};
+}
+
+struct Widget;
+namespace views {
+struct View {
+  gfx::Rect rect;
+  View* owner = nullptr;
+  Widget* widget = nullptr;
+  bool zan_shell = false, hover = true, rtl = false;
+  View* parent() const { return owner; }
+  View* GetViewByID(int) { return zan_shell ? this : nullptr; }
+  Widget* GetWidget() const { return widget; }
+  bool is_expanded_on_hover() const { return hover; }
+  gfx::Rect GetLocalBounds() const { return {0, 0, rect.w, rect.h}; }
+  gfx::Rect GetMirroredRect(gfx::Rect r) const {
+    if (rtl) r.l = rect.w - r.l - r.w;
+    return r;
+  }
+  static gfx::Rect ConvertRectToTarget(const View* from, const View* to, gfx::Rect r) {
+    r.l += from->rect.l - to->rect.l;
+    r.t += from->rect.t - to->rect.t;
+    return r;
+  }
+};
+}
+struct Widget {
+  views::View root;
+  bool fullscreen = false;
+  views::View* GetRootView() { return &root; }
+  bool IsFullscreen() const { return fullscreen; }
+};
+struct Ref {
+  views::View* v;
+  operator views::View*() const { return v; }
+  views::View* get() const { return v; }
+};
+struct Views { Ref browser_view, vertical_tab_strip_region_view, bookmark_bar; };
+struct Proposed { gfx::Rect bounds; };
+struct Layout {
+  std::map<views::View*, Proposed> children;
+  std::optional<gfx::Rect> GetBoundsFor(views::View* v, views::View*) const {
+    return v->rect;
+  }
+};
+namespace zan { constexpr int kZanShellViewId = 1; }
+enum class TabStripAnimations { kCollapseOnHover };
+struct Data {
+  struct { std::optional<TabStripAnimations> current_motion; } vertical_tab_strip_animation;
+};
+struct Harness {
+  Widget widget;
+  views::View browser{}, region{}, bookmarks{};
+  bool toolbar = false, has_bookmarks = false;
+  Views refs{&browser, &region, &bookmarks};
+  Layout layout;
+  Data data;
+  Data* layout_data_ = &data;
+  Views& views() { return refs; }
+  Harness& delegate() { return *this; }
+  bool IsToolbarVisible() const { return toolbar; }
+  bool IsBookmarkBarVisible() const { return has_bookmarks; }
+  void Apply(std::optional<gfx::Rect> toolbar_bounds) {
+/* REGION_LAYOUT */
+  }
+};
+
+int main(int argc, char** argv) {
+  if (argc == 5) {
+    // Return the production child layout for projection on an actual 96 DPI client.
+    const int height = std::atoi(argv[1]), width = std::atoi(argv[2]);
+    const int bar = std::atoi(argv[3]), inset = std::atoi(argv[4]);
+    Harness h;
+    h.widget.root.rect = h.browser.rect = {0, 0, 1000, height};
+    h.browser.widget = &h.widget;
+    h.region.owner = &h.browser;
+    h.region.widget = &h.widget;
+    h.region.zan_shell = true;
+    h.widget.fullscreen = inset == 5;
+    h.toolbar = bar > 0;
+    h.layout.children[&h.region] = {{0, 0, width, height}};
+    h.Apply(gfx::Rect{0, 0, 1000, bar});
+    const auto region = h.layout.children[&h.region].bounds;
+    const auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,width,width,
+                                                      false,true,false,false,12,12,inset);
+    std::printf("%d %d %d %d\n",region.l+card.x,region.t+card.y,card.w,card.h);
+    return 0;
+  }
+  int count = 0;
+  for (bool rtl : {false,true}) for (int origin : {0,7})
+  for (bool fs : {false,true}) for (int bars : {0,1,2}) for (int width : {30,240,243})
+  for (bool closing : {false,true}) for (int panel_offset : {0,300,450}) {
+    Harness h;
+    h.widget.root.rect = {0,0,1000,810};
+    h.widget.fullscreen = fs;
+    h.browser = {{origin,2,1000-2*origin,808},nullptr,&h.widget,false,true,rtl};
+    h.region = {{panel_offset,5,width,790},&h.browser,&h.widget,true,!closing};
+    if (closing) h.data.vertical_tab_strip_animation.current_motion = TabStripAnimations::kCollapseOnHover;
+    h.toolbar = bars > 0;
+    h.has_bookmarks = bars == 2;
+    h.bookmarks.rect = {0,38,1000,24};
+    h.layout.children[&h.region] = {h.region.rect};
+    h.Apply(gfx::Rect{0,0,1000,38});
+    auto region = h.layout.children[&h.region].bounds;
+    const int inset = zan::FlyoutWindowInset(fs,false);
+    assert(inset == (fs ? 5 : 4));
+    auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,320,240,
+                                                false,true,false,false,12,12,inset);
+    assert(card.visible && card.w == 232);
+    assert(origin+region.l+card.x == inset+width-240);
+    assert(2+region.t+card.y == (bars == 0 ? inset : (bars == 1 ? 40 : 64)-inset));
+    assert(2+region.t+card.y+card.h == 810-inset);
+    ++count;
+  }
+  const int dom = zan::FlyoutWindowInset(true,true);
+  assert(!zan::ComputeSidebarShellLayout(240,800,0,5,320,240,false,true,false,false,12,12,dom).visible);
+  std::printf("Window padding: %d layouts passed; DOM fullscreen hidden\n", count);
+}

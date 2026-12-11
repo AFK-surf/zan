@@ -3505,7 +3505,7 @@ pub fn build_embedded_sidebar(
 
   let _ = root.box(fn(sb : view::View) -> Unit {
     // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; 2pt on the page side,
-    // whose card keeps its own 6pt; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
+    // whose card keeps its own 8pt; Zen's 6pt foot. Sections touch, each carrying Zen's own rhythm.)
     let _ = sb
     .fill()
     .padding(view::Live::By(fn() { (SP_8, eff_top_inset(), eff_trailing_inset(), SP_6) }))

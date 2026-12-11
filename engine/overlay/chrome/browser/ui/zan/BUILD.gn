@@ -33,6 +33,7 @@ source_set("session_placement") {
 
 source_set("zan_switches") {
   public = [
+    "zan_frame_spacing.h",
     "zan_switches.h",
   ]
   sources = [
@@ -213,6 +214,7 @@ source_set("zan") {
     "//ui/base/mojom",
     "//ui/color",
     "//ui/color:color_headers",
+    "//ui/compositor",
     "//ui/events",
     "//ui/events:event_constants",
     "//ui/events:events_base",
@@ -241,7 +243,6 @@ source_set("zan") {
     ]
     deps += [
       "//ui/aura",
-      "//ui/compositor",
       "//ui/display",
     ]
     libs = [
