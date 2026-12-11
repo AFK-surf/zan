@@ -1128,14 +1128,27 @@ jobs:
           "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
           if errorlevel 1 exit /b 1
           dir ui\out\zan_invar_shell.dll
-          "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
+          "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -lgdi32 -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
           if errorlevel 1 exit /b 1
           dumpbin /headers ui\out\zan_invar_shell.dll | findstr /I "entry point subsystem characteristics"
-          set "MBUI_NO_DCOMP=1"
+          set "MBUI_NO_DCOMP="
           set "MBUI_ALLOW_OPAQUE_CLEAR="
+          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --sidebar-corners
+          if errorlevel 1 exit /b 1
+          set "MBUI_NO_DCOMP=1"
           ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --expect-clear-fail
           if errorlevel 1 exit /b 1
+          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --sidebar-opaque-fallback
+          if errorlevel 1 exit /b 1
           set "MBUI_NO_DCOMP="
+          cl /nologo /O2 /EHsc /utf-8 /Iui/deps/invar/packages/host/native /Iui/deps/invar/packages/host/tests ui/scripts/win_rebuild_repro_exp.cpp /Fe:ui\out\win_rebuild_repro_exp.exe /link d3d11.lib d3dcompiler.lib dcomp.lib dwmapi.lib dxgi.lib gdi32.lib user32.lib windowscodecs.lib ole32.lib
+          if errorlevel 1 exit /b 1
+          ui\out\win_rebuild_repro_exp.exe opaque
+          if errorlevel 1 exit /b 1
+          ui\out\win_rebuild_repro_exp.exe strict
+          if errorlevel 1 exit /b 1
+          ui\out\win_rebuild_repro_exp.exe optin
+          if errorlevel 1 exit /b 1
           set "MBUI_ALLOW_OPAQUE_CLEAR=1"
           ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
           set "RC=%ERRORLEVEL%"
@@ -1151,6 +1164,14 @@ jobs:
         if: needs.changes.outputs.browser == 'true'
         timeout-minutes: 3
         uses: ./.github/actions/real-browser
+
+      - name: Upload experimental sidebar frames
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exp-212-invar-985-frames
+          path: ui/out/sidebar_*.bmp
+          if-no-files-found: ignore
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save

@@ -29,6 +29,7 @@ struct FlyoutRgnState {
   int top_radius_px = 0;
   int bottom_radius_px = 0;
   bool is_rtl = false;
+  bool composited = false;
   bool operator==(const FlyoutRgnState&) const = default;
 };
 
@@ -72,12 +73,40 @@ HRGN CreateHalfAllCornersRoundedRgn(int px_w,
   return rounded;
 }
 
+// The DComp surface supplies coverage. Keep each pixel intersected by the
+// quarter-circle for painting and hit testing. Exclude the empty corner so
+// clicks there reach the browser beneath this child.
+HRGN CreateCoverageHalf(int width, int y0, int y1, int radius, bool top) {
+  HRGN region = CreateRectRgn(0, top ? y0 + radius : y0, width,
+                              top ? y1 : y1 - radius);
+  if (!region) {
+    return nullptr;
+  }
+  for (int row = 0; row < radius; ++row) {
+    const double dy = radius - row - 1;
+    const int inset = static_cast<int>(std::floor(
+        radius - std::sqrt(static_cast<double>(radius) * radius - dy * dy)));
+    const int y = top ? y0 + row : y1 - row - 1;
+    HRGN span = CreateRectRgn(inset, y, width - inset, y + 1);
+    const bool ok = span && CombineRgn(region, region, span, RGN_OR) != ERROR;
+    if (span) {
+      DeleteObject(span);
+    }
+    if (!ok) {
+      DeleteObject(region);
+      return nullptr;
+    }
+  }
+  return region;
+}
+
 void SyncChildFlyoutRegion(HWND child,
                            int px_w,
                            int px_h,
                            int top_radius_px,
                            int bottom_radius_px,
-                           bool is_rtl) {
+                           bool is_rtl,
+                           bool composited = false) {
   const int mid_y = px_h / 2;
   const int tr = std::clamp(top_radius_px, 0, std::min(px_w / 2, mid_y));
   const int br = std::clamp(bottom_radius_px, 0, std::min(px_w / 2, px_h - mid_y));
@@ -93,17 +122,16 @@ void SyncChildFlyoutRegion(HWND child,
     return;
   }
 
-  const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl};
+  const FlyoutRgnState next{px_w, px_h, tr, br, is_rtl, composited};
   if (auto it = regions.find(key); it != regions.end() && it->second == next) {
     return;
   }
 
   // Round all four corners of the floating flyout card (supporting independent
   // top/bottom radii while remaining symmetric across LTR and RTL).
-  HRGN top_half =
-      CreateHalfAllCornersRoundedRgn(px_w, 0, mid_y, tr, /*is_top=*/true);
-  HRGN bot_half =
-      CreateHalfAllCornersRoundedRgn(px_w, mid_y, px_h, br, /*is_top=*/false);
+  auto create_half = composited ? CreateCoverageHalf : CreateHalfAllCornersRoundedRgn;
+  HRGN top_half = create_half(px_w, 0, mid_y, tr, true);
+  HRGN bot_half = create_half(px_w, mid_y, px_h, br, false);
   if (!top_half || !bot_half) {
     if (top_half) {
       DeleteObject(top_half);
@@ -131,7 +159,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        int flyout_top_radius_dip,
                        int flyout_bottom_radius_dip,
                        bool flyout_active = false,
-                       bool force_raise = false);
+                       bool force_raise = false,
+                       bool composited = false);
 
 struct DesiredChildPlacement {
   uintptr_t parent_key = 0;
@@ -140,6 +169,7 @@ struct DesiredChildPlacement {
   int bottom_r_px = 0;
   bool is_rtl = false;
   bool force_raise = false;
+  bool composited = false;
 };
 
 struct ChildHwndSyncState {
@@ -443,7 +473,8 @@ void PositionChildHwnd(views::NativeViewHost* host,
                        int flyout_top_radius_dip,
                        int flyout_bottom_radius_dip,
                        bool flyout_active,
-                       bool force_raise) {
+                       bool force_raise,
+                       bool composited) {
   if (!host || !child || !IsWindow(child)) {
     return;
   }
@@ -465,6 +496,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
   desired.placement.member_z_epoch = member_z_epoch;
   desired.is_rtl = base::i18n::IsRTL();
   desired.force_raise = force_raise;
+  desired.composited = composited;
   if (host->IsDrawn() && !dip_bounds.IsEmpty()) {
     const UINT dpi = GetDpiForWindow(parent);
     const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
@@ -555,7 +587,7 @@ void PositionChildHwnd(views::NativeViewHost* host,
 
     if (req.placement.visible) {
       SyncChildFlyoutRegion(child, req.placement.w, req.placement.h,
-                            req.top_r_px, req.bottom_r_px, req.is_rtl);
+                            req.top_r_px, req.bottom_r_px, req.is_rtl, req.composited);
       it = states.find(key);
       if (it == states.end() || it->second.parent_key != parent_key ||
           !IsWindow(child) || GetParent(child) != parent) {
@@ -752,13 +784,14 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip,
                                        int flyout_bottom_radius_dip,
-                                       bool flyout_active) {
+                                       bool flyout_active,
+                                       bool composited_corners) {
   if (!host || !native_view) {
     return;
   }
   PositionChildHwnd(host, static_cast<HWND>(native_view),
                     flyout_top_radius_dip, flyout_bottom_radius_dip,
-                    flyout_active);
+                    flyout_active, /*force_raise=*/false, composited_corners);
 }
 
 void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,

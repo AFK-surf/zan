@@ -2,6 +2,7 @@
 // (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
 
 import "host"
+import "hostapi"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -27,6 +28,14 @@ extern "C" fn c_zan_bridge_set_drag_rect(
 
 extern "C" fn c_zan_bridge_discard_ime(surface_id : Int) -> Unit = "zan_bridge_discard_ime"
 
+extern "C" fn c_zan_bridge_sync_composed(surface_id : Int, composed : Int) -> Unit = "zan_bridge_sync_composed"
+
+extern "C" fn c_zan_bridge_log_after_frame(
+  surface_id : Int,
+  composed : Int,
+  presented : Int,
+) -> Unit = "zan_bridge_log_after_frame"
+
 pub fn zan_discard_surface_ime(surface_id : Int) -> Unit {
   c_zan_bridge_discard_ime(surface_id)
 }
@@ -34,6 +43,7 @@ pub fn zan_discard_surface_ime(surface_id : Int) -> Unit {
 let embed_started : signals::Ref[Bool] = signals::ref_new(false)
 let next_req_id : signals::Ref[Int64] = signals::ref_new(1L)
 let stores_by_wid : Map[Int, SidebarStore] = Map::new()
+let sidebar_wids : Map[Int, Bool] = Map::new()
 let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
 
 fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
@@ -124,6 +134,31 @@ fn ensure_embed_started() -> Unit {
     theme=lg::ui_theme,
   )
   diagnostic_begin()
+  let _ = ui::on_before_frame(fn() -> Unit {
+    let wid = hostapi::window_current()
+    if !sidebar_wids.contains(wid) {
+      return
+    }
+    match stores_by_wid.get(wid) {
+      Some(store) => {
+        let composed = hostapi::render_composed(wid)
+        if store.render_composed.untracked() != composed {
+          store.render_composed.set(composed)
+        }
+        c_zan_bridge_sync_composed(wid, if composed { 1 } else { 0 })
+        ui::after_drawn_frame(fn() -> Unit {
+          let presented = !hostapi::frame_unpresented()
+          let composed_after = hostapi::render_composed(wid)
+          c_zan_bridge_log_after_frame(
+            wid,
+            if composed_after { 1 } else { 0 },
+            if presented { 1 } else { 0 },
+          )
+        })
+      }
+      None => ()
+    }
+  })
 }
 
 pub extern "C" fn zan_pion_init() -> Int {
@@ -134,11 +169,16 @@ pub extern "C" fn zan_pion_init() -> Int {
 pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
   ensure_embed_started()
   let kind = cstr_to_str(kind_cstr)
-  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0)
+  let is_clear = clear_bg != 0
+  let opt_opaque = is_clear && kind == "sidebar"
+  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=is_clear, opaque_fallback=opt_opaque)
   if wid <= 0 {
     return -1
   }
   diagnostic_attach(wid, kind)
+  if kind == "sidebar" {
+    sidebar_wids[wid] = true
+  }
   if kind == "toast" {
     if !toasts_by_wid.contains(wid) {
       toasts_by_wid[wid] = signals::signal(ToastState::empty())
@@ -227,10 +267,20 @@ pub extern "C" fn zan_pion_set_insets(
   }
 }
 
+pub extern "C" fn zan_pion_set_sidebar_corners(surface_id : Int, top : Int, bottom : Int) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) => ui::in_window(surface_id, fn() -> Unit {
+      store.flyout_radii.set((top.to_double(), bottom.to_double()))
+    })
+    None => ()
+  }
+}
+
 pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
   diagnostic_detach(surface_id)
   ui::embed_detach(surface_id)
   stores_by_wid.remove(surface_id)
+  sidebar_wids.remove(surface_id)
   toasts_by_wid.remove(surface_id)
 }
 

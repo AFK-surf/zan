@@ -1609,6 +1609,19 @@ fn zan_site_settings_url(url : String) -> String {
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   // Escape returns to the live trigger, with the focus visibility of its opening input.
   let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
+  root.corners(fn() {
+    if !store.render_composed.get() {
+      return Some((0.0, 0.0, 0.0, 0.0))
+    }
+    let (top, bottom) = store.flyout_radii.get()
+    Some((top, top, bottom, bottom))
+  }).clips(fn() {
+    if !store.render_composed.get() {
+      return false
+    }
+    let (top, bottom) = store.flyout_radii.get()
+    top > 0.0 || bottom > 0.0
+  })
   let model = zan_store_to_shell_model(
     store,
     fn() { false },

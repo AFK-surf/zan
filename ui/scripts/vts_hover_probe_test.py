@@ -515,6 +515,7 @@ def run_flyout_region_probe(td: pathlib.Path, sanitize: list[str]) -> None:
     probe = r'''
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <map>

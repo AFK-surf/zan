@@ -5,6 +5,7 @@
 #include "zan_invar_abi.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +15,7 @@
 #include <imm.h>
 #define ZAN_INVAR_EXPORT __declspec(dllexport)
 extern void* mb_embed_view(int32_t wid);
+extern int32_t mb_render_composed(int32_t wid);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -36,6 +38,12 @@ typedef struct ZanHostSlot {
   int active;
   ZanInvarHostVtable vtable;
   void* host_ctx;
+  zan_invar_composed_cb_fn composed_cb;
+  void* composed_ctx;
+  int last_composed;
+  int before_composed;
+  int frame_seq;
+  int mode_mismatch_count;
 } ZanHostSlot;
 
 static ZanHostSlot g_hosts[ZAN_MAX_SURFACES];
@@ -52,6 +60,7 @@ extern void zan_pion_invoke_reply(int32_t surface_id,
 extern void zan_pion_set_insets(int32_t surface_id,
                                 int32_t top_inset,
                                 int32_t leading_inset);
+extern void zan_pion_set_sidebar_corners(int32_t surface_id, int32_t top, int32_t bottom);
 extern void zan_pion_detach(int32_t surface_id);
 extern void zan_pion_tick(void);
 extern void zan_pion_set_host_pump(int32_t active);
@@ -101,6 +110,12 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = *vtable;
   g_hosts[sid].host_ctx = host_ctx;
+  g_hosts[sid].composed_cb = NULL;
+  g_hosts[sid].composed_ctx = NULL;
+  g_hosts[sid].last_composed = -1;
+  g_hosts[sid].before_composed = -1;
+  g_hosts[sid].frame_seq = 0;
+  g_hosts[sid].mode_mismatch_count = 0;
   return sid;
 }
 
@@ -152,6 +167,40 @@ ZAN_INVAR_EXPORT void zan_invar_set_insets(int32_t surface_id,
     return;
   }
   zan_pion_set_insets(surface_id, top_inset, leading_inset);
+}
+
+ZAN_INVAR_EXPORT void zan_invar_set_sidebar_corners(int32_t surface_id,
+                                                    int32_t top,
+                                                    int32_t bottom) {
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && g_hosts[surface_id].active) {
+    zan_pion_set_sidebar_corners(surface_id, top, bottom);
+  }
+}
+
+ZAN_INVAR_EXPORT void zan_invar_set_composed_cb(int32_t surface_id,
+                                                zan_invar_composed_cb_fn cb,
+                                                void* host_ctx) {
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && g_hosts[surface_id].active) {
+    g_hosts[surface_id].composed_cb = cb;
+    g_hosts[surface_id].composed_ctx = host_ctx;
+    g_hosts[surface_id].last_composed = -1;
+  }
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_exp_mode_mismatch_count(int32_t surface_id) {
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && g_hosts[surface_id].active) {
+    return g_hosts[surface_id].mode_mismatch_count;
+  }
+  return -1;
+}
+
+ZAN_INVAR_EXPORT void zan_invar_exp_set_no_dcomp(int32_t enabled) {
+#if defined(_WIN32)
+  _wputenv_s(L"MBUI_NO_DCOMP", enabled ? L"1" : L"");
+  SetEnvironmentVariableW(L"MBUI_NO_DCOMP", enabled ? L"1" : NULL);
+#else
+  (void)enabled;
+#endif
 }
 
 ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
@@ -238,6 +287,57 @@ void zan_bridge_set_drag_rect(int32_t surface_id,
   r.h = (float)h;
   g_hosts[surface_id].vtable.set_drag_rects(g_hosts[surface_id].host_ctx, &r,
                                             (w > 0.0 && h > 0.0) ? 1u : 0u);
+}
+
+void zan_bridge_sync_composed(int32_t surface_id, int32_t composed) {
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return;
+  }
+  g_hosts[surface_id].frame_seq += 1;
+  g_hosts[surface_id].before_composed = composed;
+  int seq = g_hosts[surface_id].frame_seq;
+  int changed = (g_hosts[surface_id].last_composed != composed);
+  if (seq <= 8 || changed) {
+#if defined(_WIN32)
+    fprintf(stderr,
+            "[exp-composed] BEFORE_FRAME wid=%d seq=%d hostapi_render_composed=%d mb_render_composed=%d changed=%d\n",
+            surface_id, seq, composed, mb_render_composed(surface_id), changed);
+#else
+    fprintf(stderr,
+            "[exp-composed] BEFORE_FRAME wid=%d seq=%d hostapi_render_composed=%d changed=%d\n",
+            surface_id, seq, composed, changed);
+#endif
+    fflush(stderr);
+  }
+  if (changed) {
+    g_hosts[surface_id].last_composed = composed;
+    if (g_hosts[surface_id].composed_cb) {
+      g_hosts[surface_id].composed_cb(g_hosts[surface_id].composed_ctx, composed);
+    }
+  }
+}
+
+void zan_bridge_log_after_frame(int32_t surface_id, int32_t composed, int32_t presented) {
+  (void)presented;
+  if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES ||
+      !g_hosts[surface_id].active) {
+    return;
+  }
+  int seq = g_hosts[surface_id].frame_seq;
+  int before = g_hosts[surface_id].before_composed;
+  if (seq <= 10 || before != composed) {
+#if defined(_WIN32)
+    fprintf(stderr,
+            "[exp-composed] AFTER_FRAME wid=%d seq=%d before=%d after=%d mb_render_composed=%d mode_changed_in_frame=%d\n",
+            surface_id, seq, before, composed, mb_render_composed(surface_id), before != composed);
+#else
+    fprintf(stderr,
+            "[exp-composed] AFTER_FRAME wid=%d seq=%d before=%d after=%d mode_changed_in_frame=%d\n",
+            surface_id, seq, before, composed, before != composed);
+#endif
+    fflush(stderr);
+  }
 }
 
 // Synchronously discards active OS IME marked/composition text on an embedded

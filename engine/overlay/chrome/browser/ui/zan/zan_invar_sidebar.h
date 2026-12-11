@@ -58,7 +58,8 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* host,
                                        void* native_view,
                                        int flyout_top_radius_dip = 0,
                                        int flyout_bottom_radius_dip = 0,
-                                       bool flyout_active = false);
+                                       bool flyout_active = false,
+                                       bool composited_corners = false);
 void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
                                    void* native_view);
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
@@ -235,6 +236,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   const std::string window_id_;
 
   int32_t surface_id_ = -1;
+  bool composited_corners_ = false;
   bool attached_to_host_view_ = false;
   int top_inset_ = 0;
   int leading_inset_ = 0;
