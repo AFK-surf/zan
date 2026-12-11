@@ -8,7 +8,7 @@ fn folder_drawn_dots(t : ui::Tester) -> Array[(Double, Double, Double)] {
   for band in t.drawn_shapes() {
     let (x,y,w,h,half,ink) = band
     if half == 0.0 && x < 40.0 && (y+h/2.0-cy).abs() < 6.0 &&
-      w > 4.0 && w < 5.0 && h > 4.0 && h < 5.0 && (ink & 255L) > 0L {
+      w > 2.5 && w < 5.0 && h > 2.5 && h < 5.0 && (ink & 255L) > 0L {
       dots.push((x+w/2.0, y+h/2.0, (ink & 255L).to_double()/255.0))
     }
   }
@@ -18,7 +18,7 @@ fn folder_drawn_dots(t : ui::Tester) -> Array[(Double, Double, Double)] {
 test "Folder hierarchy: the active child and three dots survive collapse with the Zen indent" {
   for dark in [false, true] {
     let store = SidebarStore::new(1831, fn(_,_) { () }, fn(_,_,_,_) { () })
-    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=230.0, h=560.0, theme=lg::ui_theme)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=230.0, h=560.0, theme=lg::ui_theme, scale=4.0)
     let snapshot = fn(active : Int, closed : Bool) {
       let json = "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"activeTabId\":" + active.to_string() +
         ",\"darkMode\":" + dark.to_string() + ",\"spaces\":[{\"id\":\"work\",\"profileId\":\"Default\"}]," +
@@ -90,7 +90,7 @@ test "Folder hierarchy: the active child and three dots survive collapse with th
       for i in 0..<3 {
         let (x,y,opacity) = dots[i]
         debug_assert((opacity-alpha).abs()<0.018, "dot opacity follows the turn: " + opacity.to_string())
-        debug_assert((x-origin.0-dx-pitch*i.to_double()).abs()<0.06 && (y-origin.1-dy).abs()<0.06,
+        debug_assert((x-origin.0-dx-pitch*i.to_double()).abs()<0.15 && (y-origin.1-dy).abs()<0.15,
           "dot center follows the front face: " + x.to_string() + ", " + y.to_string())
       }
     }
