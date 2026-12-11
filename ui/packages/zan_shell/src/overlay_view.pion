@@ -1291,10 +1291,16 @@ fn build_zan_settings_extra_general(
   )
 
   // 2. Chrome & Sidebar group.
-  shell_ui::shell_settings_group(
+  shell_ui::shell_settings_group_dyn(
     parent,
     "Sidebar & Toolbar",
-    "A hidden sidebar slides out when the pointer reaches the window's edge.",
+    fn() {
+      if store.top_toolbar_requires_own_window.get() {
+        "The toolbar appears in this profile’s own window."
+      } else {
+        "A hidden sidebar slides out when the pointer reaches the window's edge."
+      }
+    },
     fn() { matches(ov_kw_chrome) },
     fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(
@@ -1304,12 +1310,12 @@ fn build_zan_settings_extra_general(
         fn(tr : view::View) -> Unit {
           let _ = shell_ui::shell_settings_toggle(
             tr,
-            fn() { store.top_toolbar_visible.get() },
+            fn() { store.top_toolbar_preferred_visible.get() },
             fn(next : Bool) -> Unit {
               (store.invoke)("setTopToolbarVisible", json_obj_bool("visible", next))
             },
             fn() {
-              if store.top_toolbar_visible.get() {
+              if store.top_toolbar_preferred_visible.get() {
                 "Top Address Toolbar: Shown"
               } else {
                 "Top Address Toolbar: Hidden"

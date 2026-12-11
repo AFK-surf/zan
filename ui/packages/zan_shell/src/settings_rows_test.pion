@@ -381,3 +381,22 @@ test "Settings search: every card title and row name shown on each page, typed a
   debug_assert(seen >= 20, "the walk must find Settings' titles (found \{seen})")
   debug_assert(missed.length() == 0, "typed as shown, these find nothing (\{missed.length()} of \{seen}):\n" + missed.join("\n"))
 }
+
+test "Settings toolbar uses the saved preference while the native toolbar is hidden" {
+  let calls : Array[String] = []
+  let (t, store) = rows_open(19448, "all", calls=calls)
+  let base = look_snapshot(false, "up-to-date", "all")
+  for member in [false, true] {
+    let snap = base.replace("\"topToolbarVisible\":false", "\"topToolbarPreferredVisible\":true,\"topToolbarRequiresOwnWindow\":\{member},\"topToolbarVisible\":false")
+    store.apply_snapshot(parse_snapshot_json(snap))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(!store.top_toolbar_visible.get(), "sidebar uses actual visibility")
+    debug_assert(t.query(view::Role::Switch, label="Top Address Toolbar: Shown") is Some(_), "Settings reads the saved preference")
+    debug_assert((t.find("The toolbar appears in this profile’s own window.") is Some(_)) == member, "explain the member-window restriction only when active")
+    calls.clear()
+    t.click(view::Role::Switch, label="Top Address Toolbar: Shown")
+    debug_assert(calls.contains("setTopToolbarVisible:{\"visible\":false}"), "fullscreen and member windows can save Hidden")
+  }
+  t.dispose()
+}

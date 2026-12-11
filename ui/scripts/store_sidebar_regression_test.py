@@ -207,6 +207,7 @@ struct ZanInvarSidebar {
   void SyncExtensionsBridge() { ++extensions_sync_count; }
   void SyncDownloadObserver() { ++downloads_sync_count; }
   void PushSnapshot() {}
+  void BindTopToolbarPreference(Profile*) {}
   void OnActiveProfileChanged(BrowserWindowInterface*, Profile*);
 };
 """
