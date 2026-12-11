@@ -22,7 +22,7 @@ for (let i = 0; i < cliArgs.length; i++) {
   }
 }
 const repoDir = path.resolve(positionalRepo || defaultRepoDir);
-const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 26);
+const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 28);
 
 const applyScript = path.join(repoDir, "engine/scripts/apply-patches.mjs");
 const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, "engine-manifest.json"), "utf8"));
@@ -95,3 +95,40 @@ try {
 } finally {
   fs.rmSync(work, { recursive: true, force: true });
 }
+
+// Verify every IDC_* symbol referenced in Zan overlay C++ and mock harnesses
+// exists in pinned Chromium chrome/app/chrome_command_ids.h.
+const cmdIdsRel = "chrome/app/chrome_command_ids.h";
+const cmdIdsCached = path.join(cacheDir, cmdIdsRel);
+if (!fs.existsSync(cmdIdsCached) || fs.statSync(cmdIdsCached).size === 0) {
+  fs.mkdirSync(path.dirname(cmdIdsCached), { recursive: true });
+  const url = `https://chromium.googlesource.com/chromium/src/+/refs/tags/${tag}/${cmdIdsRel}?format=TEXT`;
+  const b64 = execFileSync("curl", ["-fsSL", url], { encoding: "utf8" });
+  fs.writeFileSync(cmdIdsCached, Buffer.from(b64, "base64"));
+}
+const cmdIdsSrc = fs.readFileSync(cmdIdsCached, "utf8");
+const definedIdcs = new Set(
+  [...cmdIdsSrc.matchAll(/^\s*#define\s+(IDC_[A-Z0-9_]+)\b/gm)].map((m) => m[1]),
+);
+const scanFiles = [
+  ...fs.readdirSync(path.join(repoDir, "engine/overlay/chrome/browser/ui/zan"))
+    .filter((f) => f.endsWith(".cc") || f.endsWith(".h") || f.endsWith(".mm"))
+    .map((f) => path.join(repoDir, "engine/overlay/chrome/browser/ui/zan", f)),
+  path.join(repoDir, "ui/scripts/multiprofile_ux_test.py"),
+];
+const missingIdcs = [];
+for (const filePath of scanFiles) {
+  if (!fs.existsSync(filePath)) continue;
+  const text = fs.readFileSync(filePath, "utf8");
+  for (const m of text.matchAll(/\b(IDC_[A-Z0-9_]+)\b/g)) {
+    if (!definedIdcs.has(m[1])) {
+      missingIdcs.push(`${path.relative(repoDir, filePath)}: ${m[1]}`);
+    }
+  }
+}
+if (missingIdcs.length > 0) {
+  const unique = [...new Set(missingIdcs)];
+  console.error(`ERROR: undefined IDC_* symbols missing from pinned ${tag} ${cmdIdsRel}:\n  ${unique.join("\n  ")}`);
+  process.exit(1);
+}
+console.log(`OK: all IDC_* references verified against pinned ${tag} ${cmdIdsRel}.`);

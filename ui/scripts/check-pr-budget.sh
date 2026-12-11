@@ -24,7 +24,7 @@ done
 if [ -z "$BASE_REF" ]; then
   BASE_REF="origin/main"
 fi
-MAX_PATCHED_FILES="${ZAN_MAX_PATCHED_FILES:-26}"
+MAX_PATCHED_FILES="${ZAN_MAX_PATCHED_FILES:-28}"
 
 BASE_OK=0
 if git -C "$ROOT" rev-parse -q --verify "${BASE_REF}^{commit}" >/dev/null 2>&1; then

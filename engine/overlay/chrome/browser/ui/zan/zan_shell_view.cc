@@ -8,9 +8,9 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "build/build_config.h"
+#include "chrome/browser/ui/browser_commands.h"
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
 #include "chrome/app/chrome_command_ids.h"
-#include "chrome/browser/ui/browser_commands.h"
 #else
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/common/pref_names.h"
@@ -167,6 +167,10 @@ void ZanShellView::CopyCurrentUrl(base::OnceCallback<void(bool)> done) {
 #endif
   if (TabStripModel* model = active_browser->GetTabStripModel()) {
     if (content::WebContents* wc = model->GetActiveWebContents()) {
+      if (IsEmptyPlaceholderTab(wc)) {
+        finish(false);
+        return;
+      }
       const GURL& visible = wc->GetVisibleURL();
       const GURL& url =
           visible.is_valid() ? visible : wc->GetLastCommittedURL();
@@ -374,6 +378,27 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   if (!browser_) {
     return false;
   }
+  BrowserWindowInterface* active_browser = browser_;
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      if (BrowserWindowInterface* member = group->active_member()) {
+        active_browser = member;
+      }
+    }
+  }
+  content::WebContents* active_wc =
+      (active_browser && active_browser->GetTabStripModel())
+          ? active_browser->GetTabStripModel()->GetActiveWebContents()
+          : nullptr;
+  const EmptyTabCommandAction empty_action = DecideCommandOnEmptyPlaceholder(
+      action, IsEmptyPlaceholderTab(active_wc));
+  if (empty_action == EmptyTabCommandAction::kCloseWindow) {
+    chrome::CloseWindow(browser_);
+    return true;
+  }
+  if (empty_action == EmptyTabCommandAction::kSuppress) {
+    return true;
+  }
   if (action == "toggle_sidebar") {
     if (state_controller_) {
       SidebarCollapseState cur = SidebarCollapseState::kExpanded;
@@ -408,22 +433,11 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
   }
   if (action == "focus_location") {
     std::string initial;
-    BrowserWindowInterface* active_browser = browser_;
-    if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
-      if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
-        if (BrowserWindowInterface* member = group->active_member()) {
-          active_browser = member;
-        }
-      }
-    }
-    if (TabStripModel* model =
-            active_browser ? active_browser->GetTabStripModel() : nullptr) {
-      if (content::WebContents* wc = model->GetActiveWebContents()) {
-        const GURL& url = wc->GetLastCommittedURL();
-        if (url.is_valid() && url.spec() != "about:blank" &&
-            url.spec() != "chrome://newtab/") {
-          initial = url.spec();
-        }
+    if (active_wc && !IsEmptyPlaceholderTab(active_wc)) {
+      const GURL& url = active_wc->GetLastCommittedURL();
+      if (url.is_valid() && url.spec() != "about:blank" &&
+          url.spec() != "chrome://newtab/") {
+        initial = url.spec();
       }
     }
     return overlay_->ShowFromHost("navigate", "all", initial);

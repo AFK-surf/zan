@@ -27,6 +27,8 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/startup/startup_browser_creator_impl.cc": "// ZAN_NATIVE_CRASH_STARTUP\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:session_placement"\n',
+  "chrome/browser/ui/tabs/BUILD.gn": "# ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1\n",
+  "chrome/browser/ui/tabs/tab_strip_model.cc": "// ZAN_KEEP_WINDOW_ON_LAST_TAB_CLOSE_V1\n",
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
   "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V7\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
@@ -465,7 +467,7 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
 test("apply-patches.mjs upgrades Windows compact topbar V3 -> V7 cleanly", () => {
   const dir = createFixtureTree({
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -537,7 +539,7 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app, bool is_post_cras
 `;
   const commonStubs = {
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -549,6 +551,14 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app, bool is_post_cras
       restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
   BrowserWindowInterface* browser = RestoreOrCreateBrowser(
       tabs, behavior, restore_options, process_startup, is_post_crash_launch);
+  browser = OpenTabsInBrowser(
+      browser, process_startup,
+      (tabs.empty()
+           ? StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())})
+           : tabs),
+      (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
+           ? (TabOverWrite::kYes)
+           : (TabOverWrite::kNo)));
 `;
   const outputs = [];
   for (const initial of [coldInfobar, mainPatchedInfobar, v1PatchedInfobar]) {
@@ -962,7 +972,7 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
   return true;
 }
 `,
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -1138,7 +1148,7 @@ void BrowserCommandController::HandleCommandWithDisposition(
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1210,7 +1220,7 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1283,7 +1293,7 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1638,6 +1648,11 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
   // and verify warm upgrade matches cold V6 byte-for-byte.
   const v4WarmMcv = outPair[0]
     .replace("ZAN_ARC_INSET_FRAME_V5", "ZAN_ARC_INSET_FRAME_V4")
+    .replace("  std::set<uintptr_t> hidden_empty_contents_views;\n", "")
+    .replace(
+      /  \/\/ ZAN_EMPTY_TAB_HIDE_CONTENT_V2:[\s\S]*?\n  \}\n\n/,
+      ""
+    )
     .replace(
       /bool IsZanBrowserFullscreen\(const BrowserView\* browser_view\) \{[\s\S]*?\n\}\n\n/,
       ""
@@ -1799,7 +1814,7 @@ test("session journal rebuild and restore cover native window and per-tab extra 
         '        tab.extra_data, true /* from_session_restore */, is_active_browser);\n' +
         '      // 2. Track TYPE_NORMAL browsers.\n',
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -1815,6 +1830,112 @@ test("session journal rebuild and restore cover native window and per-tab extra 
     assert.match(read(load), /is_foreign_session_restore_ \? foreign_extra : tab.extra_data/);
     assert.match(read(load), /RestoreWindowSpace\(browser, window->extra_data\)/);
     assert.match(runApply(dir), /already patched: chrome\/browser\/sessions\/session_restore.cc/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("tab_strip_model.cc CloseTabs + tabs/BUILD.gn + startup empty restore patches are cold-applicable and 2x idempotent", () => {
+  const tabsBuildGn = `  source_set("tab_strip_impl") {
+    sources = [
+      "tab_close_types_data.cc",
+      "tab_strip_model.cc",
+      "tab_strip_model_delegate.cc",
+      "tab_strip_model_selection_state.cc",
+      "tab_strip_model_stats_recorder.cc",
+      "tab_strip_prefs.cc",
+      "tab_strip_scrubbing_metrics.cc",
+    ]
+
+    deps = [
+      ":tab_group",
+    ]
+  }
+`;
+  const tabStripModelCc = `#include "chrome/browser/ui/tabs/tab_strip_model.h"
+
+void TabStripModel::ExecuteCloseTabs(
+    base::RepeatingCallback<std::vector<tabs::TabHandle>()> get_tabs_to_close,
+    uint32_t close_types) {
+  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
+  const std::vector<tabs::TabHandle> tab_handles_to_close =
+      std::move(get_tabs_to_close).Run();
+
+  std::vector<tabs::TabInterface*> tabs_to_close;
+  std::vector<content::WebContents*> web_contents_to_close;
+  for (tabs::TabHandle handle : tab_handles_to_close) {
+    if (tabs::TabInterface* t = handle.Get()) {
+      tabs_to_close.push_back(t);
+      web_contents_to_close.push_back(t->GetContents());
+    }
+  }
+
+  CreateHistoricalSplitIfClosing(tabs_to_close, close_types);
+  CloseTabs(web_contents_to_close, close_types);
+}
+
+void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
+                              uint32_t close_types) {
+  if (filtered_items.empty()) {
+    return;
+  }
+
+  const bool closing_all = static_cast<int>(filtered_items.size()) == count();
+  if (closing_all) {
+    // CloseAllTabsStopped is sent with reason kCloseAllCompleted if
+    // closed_all; otherwise kCloseAllCanceled is sent.
+    for (auto& observer : observers_) {
+      observer.CloseAllTabsStopped(
+          this, closed_all ? TabStripModelObserver::kCloseAllCompleted
+                           : TabStripModelObserver::kCloseAllCanceled);
+    }
+  }
+}
+`;
+  const startupCreator = `#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
+
+void StartupBrowserCreatorImpl::DetermineURLsAndLaunch() {
+  SessionRestore::BehaviorBitmask restore_options =
+      SessionRestore::SYNCHRONOUS;
+}
+
+BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser() {
+  browser = OpenTabsInBrowser(
+      browser, process_startup,
+      (tabs.empty()
+           ? StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())})
+           : tabs),
+      (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
+           ? (TabOverWrite::kYes)
+           : (TabOverWrite::kNo)));
+  return browser;
+}
+`;
+  const dir = createFixtureTree({
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V2\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+    "chrome/browser/ui/tabs/BUILD.gn": tabsBuildGn,
+    "chrome/browser/ui/tabs/tab_strip_model.cc": tabStripModelCc,
+  });
+  try {
+    runApply(dir);
+    const t1 = fs.readFileSync(path.join(dir, "chrome/browser/ui/tabs/tab_strip_model.cc"), "utf8");
+    const g1 = fs.readFileSync(path.join(dir, "chrome/browser/ui/tabs/BUILD.gn"), "utf8");
+
+    assert.ok(t1.includes("ZAN_KEEP_WINDOW_ON_LAST_TAB_CLOSE_V1"));
+    assert.ok(t1.includes("zan::ShouldKeepEmptyWindowOnLastTabClose("));
+    assert.ok(t1.includes("zan::MarkAsEmptyPlaceholderTab(wc.get())"));
+    assert.ok(!t1.includes("AutoReset"), "must never reset reentrancy_guard_");
+    assert.ok(g1.includes("ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1"));
+    assert.ok(g1.includes('"//chrome/browser/ui/zan:zan_hooks"'));
+
+    runApply(dir);
+    assert.strictEqual(fs.readFileSync(path.join(dir, "chrome/browser/ui/tabs/tab_strip_model.cc"), "utf8"), t1);
+    assert.strictEqual(fs.readFileSync(path.join(dir, "chrome/browser/ui/tabs/BUILD.gn"), "utf8"), g1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1,4 +1,5 @@
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
+#include "chrome/browser/ui/zan/zan_hooks.h"
 
 #include <utility>
 #include <vector>
@@ -313,6 +314,9 @@ bool ZanExtensionsBridge::TriggerAction(BrowserWindowInterface* browser,
       (ext && action_mgr) ? action_mgr->GetExtensionAction(*ext) : nullptr;
   TabStripModel* tsm = browser->GetTabStripModel();
   content::WebContents* active_wc = tsm ? tsm->GetActiveWebContents() : nullptr;
+  if (IsEmptyPlaceholderTab(active_wc)) {
+    active_wc = nullptr;
+  }
   if (!action || !active_wc) {
     return false;
   }

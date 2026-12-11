@@ -101,6 +101,7 @@ class ZanWindowGroup : public views::WidgetObserver,
   Profile* active_profile() const { return active_profile_; }
   BrowserWindowInterface* active_member() const;
   views::Widget* GetActiveMemberWidget() const;
+  bool OwnsTabStripModel(const TabStripModel* model) const;
 
   bool ShowProfile(Profile* target_profile, const GURL& initial_url);
   bool CloseProfileMember(Profile* target_profile);

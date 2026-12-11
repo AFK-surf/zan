@@ -741,6 +741,9 @@ struct BrowserView {{
 
 struct ContentsWebView : views::View, content::WebContentsObserver {{
   bool background_visible = true;
+  bool visible = true;
+  bool GetVisible() const {{ return visible; }}
+  void SetVisible(bool v) {{ visible = v; }}
   void SetWebContents(content::WebContents* wc) {{ Observe(wc); }}
   void SetBackgroundVisible(bool show) {{
     background_visible = show;
@@ -776,6 +779,22 @@ inline bool g_shell_enabled = true;
 inline std::optional<uint32_t> g_space_color = 0xFF123456u;
 inline int g_unregister_calls = 0;
 bool IsShellEnabled() {{ return g_shell_enabled; }}
+inline const content::WebContents* g_empty_placeholder_wc = nullptr;
+bool IsEmptyPlaceholderTab(const content::WebContents* wc) {{
+  return wc && wc == g_empty_placeholder_wc;
+}}
+enum class EmptyContentsVisibilityOp {{ kNoChange, kHideAndTrack, kRestoreTracked }};
+constexpr EmptyContentsVisibilityOp DecideEmptyContentsVisibilityOp(
+    bool shell_enabled, bool is_normal_type, bool active_is_placeholder,
+    bool currently_visible, bool hidden_by_empty_gate) {{
+  const bool want_hidden = shell_enabled && is_normal_type && active_is_placeholder;
+  if (want_hidden) {{
+    return currently_visible ? EmptyContentsVisibilityOp::kHideAndTrack
+                             : EmptyContentsVisibilityOp::kNoChange;
+  }}
+  return hidden_by_empty_gate ? EmptyContentsVisibilityOp::kRestoreTracked
+                              : EmptyContentsVisibilityOp::kNoChange;
+}}
 std::optional<uint32_t> GetFrameColorForBrowser(const BrowserWindowInterface*) {{
   return g_space_color;
 }}
@@ -963,6 +982,32 @@ int main() {{
   sync_now(false, true);
   check(bg.GetRoundedCorners() == gfx::RoundedCornersF(0.0f),
         "Exiting fullscreen re-squares MultiContentsBackgroundView");
+
+  // 5e. Empty-window placeholder hides ContentsWebView and restores ONLY views
+  //     hidden by this gate — never un-hiding a Route D hidden Host ContentsWebView!
+  c0.cw.SetVisible(true);
+  zan::g_empty_placeholder_wc = &wc;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(), "Empty placeholder hides visible ContentsWebView");
+  zan::g_empty_placeholder_wc = nullptr;
+  sync_now(false, true);
+  check(c0.cw.GetVisible(), "Exiting empty placeholder restores tracked ContentsWebView");
+
+  // Simulate Route D SetHostContentVisible(false) while Member Profile is active:
+  c0.cw.SetVisible(false);
+  zan::g_empty_placeholder_wc = nullptr;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(),
+        "Route D hidden Host ContentsWebView must stay hidden across SyncZanInsetFrameVisuals");
+  // Even if the hidden Host transiently holds an empty placeholder and exits it:
+  zan::g_empty_placeholder_wc = &wc;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(), "Route D hidden Host stays hidden on empty placeholder");
+  zan::g_empty_placeholder_wc = nullptr;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(),
+        "Route D hidden Host stays hidden after empty placeholder exits (not tracked)");
+  c0.cw.SetVisible(true);
 
   // 6. DestroyZanMcvState unregisters callback, detaches masks, and disconnects observers
   DestroyZanMcvState(&mcv);
