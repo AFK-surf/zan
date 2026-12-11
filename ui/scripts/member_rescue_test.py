@@ -939,6 +939,12 @@ int main() {
     src.active_profile_override_ = "Profile 1";
     src.active_space_id_ = "Work";
     src.tab_placements_by_profile_["Profile 1"][2] = {"Work", "Drafts"};
+    // A link from tab 2 opens at the root of Work, outside its parent's folder.
+    src.ApplyTransferredPlacementOrDefault("Profile 1", 90);
+    Expect(src.tab_placements_by_profile_["Profile 1"][90].space_id == "Work" &&
+               src.tab_placements_by_profile_["Profile 1"][90].folder_id.empty() &&
+               src.tab_placements_by_profile_["Profile 1"][2].folder_id == "Drafts",
+           "folder link leaves parent in Drafts and creates child in Work root");
     LiveSidebarsByHost()[&host_a] = &src;
 
     // Register the real VTS promoter callback that mounts ZanShellView/ZanInvarSidebar

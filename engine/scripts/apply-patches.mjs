@@ -1409,6 +1409,72 @@ VerticalTabStripRegionView::~VerticalTabStripRegionView() {`, "vts:sync_fullscre
   return out;
 });
 
+patchFile("chrome/browser/ui/tabs/tab_strip_model.h", "ZAN_TAB_LIFECYCLE", (src) => {
+  let out = replaceOnce(src, '#include "chrome/browser/ui/tabs/tab_model.h"',
+    '#include "chrome/browser/ui/tabs/tab_model.h"\n#include "chrome/browser/ui/tabs/zan_tab_lifecycle.h"', "lifecycle:include");
+  out = replaceOnce(out, "  Profile* profile() const { return profile_; }",
+    "  zan::TabLifecycle& zan_lifecycle() { return zan_lifecycle_; }\n  Profile* profile() const { return profile_; }", "lifecycle:access");
+  return replaceOnce(out, "  std::unique_ptr<tabs::TabStripCollection> contents_data_;",
+    "  zan::TabLifecycle zan_lifecycle_;  // ZAN_TAB_LIFECYCLE\n  std::unique_ptr<tabs::TabStripCollection> contents_data_;", "lifecycle:storage");
+});
+
+patchFile("chrome/browser/ui/navigator/browser_navigator.cc", "ZAN_RELATED_TAB", (src) => {
+  const capture = "  if (!params->source_contents && params->browser) {";
+  let out = replaceOnce(src, capture, "  const bool zan_has_link_source = params->source_contents != nullptr;  // ZAN_RELATED_TAB\n" + capture,
+    "lifecycle:capture_link_source");
+  const open = "      // The navigation should insert a new tab into the target Browser.";
+  return replaceOnce(out, open, `      if (zan_has_link_source && params->source_contents && params->tabstrip_index == -1 &&
+          !(params->tabstrip_add_types & AddTabTypes::ADD_FORCE_INDEX) &&
+          ui::PageTransitionCoreTypeIs(params->transition, ui::PAGE_TRANSITION_LINK) &&
+          (params->disposition == ui::mojom::WindowOpenDisposition::kNewForegroundTab ||
+           params->disposition == ui::mojom::WindowOpenDisposition::kNewBackgroundTab)) {
+        auto* strip = params->browser->GetTabStripModel();
+        auto* source = strip->zan_lifecycle().LinkSource(*strip, params->source_contents);
+        const int index = strip->zan_lifecycle().OpenRelated(
+            *strip, source, tab_to_insert.get(),
+            params->disposition == ui::mojom::WindowOpenDisposition::kNewForegroundTab);
+        if (index != TabStripModel::kNoTab) {
+          params->tabstrip_index = index;
+          params->tabstrip_add_types |= AddTabTypes::ADD_FORCE_INDEX;
+          if (ui::PageTransitionTypeIncludingQualifiersIs(params->transition,
+                                                         ui::PAGE_TRANSITION_LINK)) {
+            params->tabstrip_add_types |= AddTabTypes::ADD_INHERIT_OPENER;
+          }
+          if (!group) {
+            group = strip->GetTabGroupForTab(strip->GetIndexOfWebContents(source));
+          }
+        }
+      }
+` + open, "lifecycle:related");
+});
+
+patchFile("chrome/browser/ui/browser_commands.cc", "ZAN_BACK_WITHOUT_HISTORY", (src) => {
+  const query = "bool CanGoBack(content::WebContents* web_contents) {";
+  let out = replaceOnce(src, query, query + `
+  if (auto available = zan::TabLifecycle::BackWithoutHistory(web_contents, false)) {
+    return *available || (web_contents && web_contents->GetController().CanGoBack());
+  }  // ZAN_BACK_WITHOUT_HISTORY`, "lifecycle:can_back");
+  const button = "  // If no regular back navigation, check for back-to-opener.";
+  out = replaceOnce(out, button, `  if (auto available = zan::TabLifecycle::BackWithoutHistory(web_contents, false)) {
+    return *available;
+  }
+` + button, "lifecycle:back_button");
+  const command = `void GoBack(BrowserWindowInterface* browser,
+            ui::mojom::WindowOpenDisposition disposition) {`;
+  out = replaceOnce(out, command, command + `
+  auto* current = browser->GetTabStripModel()->GetActiveWebContents();
+  if (current && disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
+      !current->GetController().CanGoBack() &&
+      zan::TabLifecycle::BackWithoutHistory(current, false).has_value()) {
+    return;
+  }`, "lifecycle:modified_back");
+  const back = "  // If no regular back navigation, try back-to-opener.";
+  return replaceOnce(out, back, `  if (zan::TabLifecycle::BackWithoutHistory(web_contents, true).has_value()) {
+    return;
+  }
+` + back, "lifecycle:back");
+});
+
 patchFile("chrome/browser/ui/BUILD.gn", '"//chrome/browser/ui/zan:session_placement"', (src) => {
   const out = replaceOnce(
     src,
@@ -1485,14 +1551,21 @@ patchFile("chrome/browser/ui/browser_tabrestore.cc", "ZAN_BIND_RESTORED_TAB", (s
 ` + anchor, "browser_tabrestore:bind_before_insert");
 });
 
-patchFile("chrome/browser/ui/tabs/BUILD.gn", "ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1", (src) =>
-  replaceOnce(
+patchFile("chrome/browser/ui/tabs/BUILD.gn", "ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1", (src) => {
+  let out = replaceOnce(
     src,
     '  source_set("tab_strip_impl") {\n    sources = [\n      "tab_close_types_data.cc",\n      "tab_strip_model.cc",\n      "tab_strip_model_delegate.cc",\n      "tab_strip_model_selection_state.cc",\n      "tab_strip_model_stats_recorder.cc",\n      "tab_strip_prefs.cc",\n      "tab_strip_scrubbing_metrics.cc",\n    ]\n\n    deps = [',
     '  source_set("tab_strip_impl") {\n    sources = [\n      "tab_close_types_data.cc",\n      "tab_strip_model.cc",\n      "tab_strip_model_delegate.cc",\n      "tab_strip_model_selection_state.cc",\n      "tab_strip_model_stats_recorder.cc",\n      "tab_strip_prefs.cc",\n      "tab_strip_scrubbing_metrics.cc",\n    ]\n\n    deps = [\n      # ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1\n      "//chrome/browser/ui/zan:zan_hooks",',
     "tabs_build_gn:tab_strip_impl_zan_hooks"
-  )
-);
+  );
+  out = replaceOnce(out, '      "tab_strip_model_stats_recorder.h",',
+    '      "tab_strip_model_stats_recorder.h",\n      "zan_tab_lifecycle.h",', "lifecycle:header");
+  out = replaceOnce(out, '      "tab_strip_model_stats_recorder.cc",',
+    '      "tab_strip_model_stats_recorder.cc",\n      "zan_tab_lifecycle.cc",', "lifecycle:impl");
+  return replaceOnce(out, "      # ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1",
+    '      "//chrome/browser/ui/performance_controls",\n      "//chrome/browser/ui/zan:session_placement",\n      # ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1',
+    "lifecycle:impl_deps");
+});
 
 patchFile("chrome/browser/ui/tabs/tab_strip_model.cc", "ZAN_KEEP_WINDOW_ON_LAST_TAB_CLOSE_V1", (src) => {
   let out = replaceOnce(
@@ -1705,7 +1778,20 @@ patchFile("chrome/browser/ui/tabs/tab_strip_model.cc", "ZAN_KEEP_WINDOW_ON_LAST_
   }`,
     "tab_strip_model:close_tabs_placeholder_cleanup"
   );
-  return out;
+  out = replaceOnce(out, "  OnActiveTabChanged(selection);",
+    "  zan_lifecycle_.OnChange(change, selection);\n  OnActiveTabChanged(selection);", "lifecycle:selection");
+  const batch = "  for (WebContents* contents : items) {\n    const int index = GetIndexOfWebContents(contents);";
+  out = replaceOnce(out, batch,
+    "  auto closing_batch = zan_lifecycle_.ClosingBatch(items);\n" + batch, "lifecycle:batch");
+  const close = "  const bool removed_tab_is_split = tab_to_remove->IsSplit();";
+  return replaceOnce(out, close, `  // ZAN_CLOSE_SELECTION: explicit selection and native split handling below take precedence.
+  if (tab_detach_reason == tabs::TabInterface::DetachReason::kDelete &&
+      !tab_to_remove->IsSplit() && selection_model_.size() == 1) {
+    if (auto next = zan_lifecycle_.AfterClosing(*this, index)) {
+      next_selected_index = *next;
+    }
+  }
+` + close, "lifecycle:close");
 });
 
 patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTERCEPT_V2", (src) => {

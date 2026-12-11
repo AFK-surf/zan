@@ -1,0 +1,49 @@
+#ifndef CHROME_BROWSER_UI_TABS_ZAN_TAB_LIFECYCLE_H_
+#define CHROME_BROWSER_UI_TABS_ZAN_TAB_LIFECYCLE_H_
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <vector>
+
+#include "base/auto_reset.h"
+#include "base/containers/span.h"
+#include "base/memory/weak_ptr.h"
+#include "components/tabs/public/tab_interface.h"
+
+class TabStripModel;
+class TabStripModelChange;
+struct TabStripSelectionChange;
+
+namespace zan {
+
+// Owned by one tab strip. Handles survive a discard, and are forgotten on
+// detach so moving a tab back to its original window cannot revive an owner.
+class TabLifecycle {
+ public:
+  void RememberPreview(content::WebContents* preview, tabs::TabInterface* parent);
+  content::WebContents* LinkSource(const TabStripModel& strip,
+                                   content::WebContents* source) const;
+  int OpenRelated(const TabStripModel& strip, content::WebContents* source,
+                  tabs::TabInterface* child, bool foreground);
+  void OnChange(const TabStripModelChange& change,
+                const TabStripSelectionChange& selection);
+  base::AutoReset<std::vector<tabs::TabHandle>> ClosingBatch(
+      base::span<content::WebContents* const> contents);
+  std::optional<int> AfterClosing(const TabStripModel& strip, int index) const;
+  // nullopt delegates to the normal Chromium command when Zan is disabled.
+  static std::optional<bool> BackWithoutHistory(content::WebContents* contents,
+                                                 bool close);
+
+ private:
+  std::map<tabs::TabHandle, tabs::TabHandle> owner_;
+  std::map<tabs::TabHandle, tabs::TabHandle> last_related_;
+  uint64_t visit_sequence_ = 0;
+  std::map<tabs::TabHandle, uint64_t> last_visit_;
+  std::vector<tabs::TabHandle> closing_;
+  base::WeakPtr<content::WebContents> preview_;
+  std::optional<tabs::TabHandle> preview_parent_;
+};
+
+}  // namespace zan
+#endif  // CHROME_BROWSER_UI_TABS_ZAN_TAB_LIFECYCLE_H_

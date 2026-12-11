@@ -24,6 +24,7 @@ struct SessionPlacement {
 // Called by the native session reader/writer, including full journal rebuilds.
 std::string SerializedTabPlacement(content::WebContents* tab);
 std::string SerializedWindowSpace(BrowserWindowInterface* browser);
+bool IsTabInWindowSpace(content::WebContents* tab, const std::string& space);
 std::string WindowSpace(BrowserWindowInterface* browser);
 void RestoreTabPlacement(content::WebContents* tab,
                          const std::map<std::string, std::string>& extra);
