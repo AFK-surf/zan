@@ -5,11 +5,8 @@
 
 import "dmath"
 import "paint"
-import "signals"
+import "lg"
 import "view"
-
-///| How many outlines an opening is drawn from (made once per color, so a frame of it only picks one).
-let FOLDER_ICON_STEPS : Int = 12
 
 fn fi_cubic(o : Array[Double], x0 : Double, y0 : Double, x1 : Double, y1 : Double, x2 : Double, y2 : Double, x3 : Double, y3 : Double) -> Unit {
   for i in 1..=6 {
@@ -52,37 +49,61 @@ fn fi_contrast(c : Int64) -> Int64 {
   ch(24) | ch(16) | ch(8) | 0xFFL
 }
 
-fn folder_icon_frames(p : Int64, dark : Bool) -> Array[Array[paint::Shape]] {
-  let behind = fi_contrast(if dark { shell_mix(0xC1C1C1FFL, p, 0.6) } else { shell_mix(0x808080FFL, p, 0.6) })
-  let front = fi_contrast(if dark { shell_mix(0x000000FFL, p, 0.6) } else { shell_mix(0xFFFFFFFFL, p, 0.3) })
-  let stroke = fi_contrast(if dark { shell_mix(0xEBEBEBFFL, shell_mix(0x101010FFL, p, 0.2), 0.15) } else { shell_mix(0x000000FFL, p, 0.5) })
+fn folder_stroke(p : Int64, dark : Bool) -> Int64 {
+  fi_contrast(if dark { shell_mix(0xEBEBEBFFL, shell_mix(0x101010FFL, p, 0.2), 0.15) } else { shell_mix(0x000000FFL, p, 0.5) })
+}
+
+fn folder_back_outline() -> Array[Double] {
   let back : Array[Double] = [8.0, 5.625, 11.9473, 5.625]
   fi_cubic(back, 11.9473, 5.625, 12.4866, 5.625, 13.0105, 5.80861, 13.4316, 6.14551)
   back.push(14.2881); back.push(6.83105)
   fi_cubic(back, 14.2881, 6.83105, 14.9308, 7.34508, 15.7298, 7.625, 16.5527, 7.625)
   fi_body(back, 7.625, 5.625)
-  let face : Array[Double] = [8.0, 9.625]
-  fi_body(face, 9.625, 9.625)
-  let frames : Array[Array[paint::Shape]] = []
-  for i in 0..<FOLDER_ICON_STEPS {
-    let t = i.to_double() / (FOLDER_ICON_STEPS - 1).to_double()
-    let w = 1.5 * 28.0 / 27.0 * (1.0 - 0.15 * t)
-    frames.push([
-      paint::shape_of([(fi_turned(back, t, 16.0, -4.0, 2.0), true)], fill=behind, stroke=stroke, width=w),
-      paint::shape_of([(fi_turned(face, t, -16.0, 8.0, 2.0), true)], fill=front, stroke=stroke, width=w),
-    ])
-  }
-  frames
+  back
 }
 
-pub fn shell_folder_icon(parent : view::View, color : () -> Int64, dark : () -> Bool, open_by : (view::View) -> Double) -> view::View {
-  let made : signals::Ref[(Int64, Array[Array[paint::Shape]])] = signals::ref_new((-1L, []))
-  parent.box(fn(node : view::View) -> Unit {
-    let _ = node.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).shapes(view::Live::By(fn() {
-      let p = color(); let d = dark()
-      let key = (p & 0xFFFFFF00L) | (if d { 1L } else { 0L })
-      if made.v.0 != key { made.v = (key, folder_icon_frames(p, d)) }
-      made.v.1[(dmath::clamp(open_by(node), 0.0, 1.0) * (FOLDER_ICON_STEPS - 1).to_double() + 0.5).to_int()]
-    }))
+fn folder_front_outline() -> Array[Double] {
+  let face : Array[Double] = [8.0, 9.625]
+  fi_body(face, 9.625, 9.625)
+  face
+}
+
+fn folder_dot_outline(cx : Double) -> Array[Double] {
+  let pts : Array[Double] = []
+  for i in 0..<16 {
+    let angle = i.to_double() * 3.141592653589793 / 8.0
+    pts.push(cx + 1.25 * dmath::cos(angle))
+    pts.push(16.0 + 1.25 * dmath::sin(angle))
+  }
+  pts
+}
+
+let folder_back : Array[Double] = folder_back_outline()
+let folder_front : Array[Double] = folder_front_outline()
+let folder_dots : Array[Array[Double]] = [folder_dot_outline(10.0), folder_dot_outline(14.0), folder_dot_outline(18.0)]
+
+pub fn shell_folder_icon(parent : view::View, color : () -> Int64, dark : () -> Bool, open_by : (view::View) -> Double, marked~ : () -> Bool = fn() { false }) -> view::View {
+  parent.box(fn(node) {
+    node.width(28.0).height(28.0).shrink(0.0).points(false).shapes(fn() {
+      let p = color()
+      let d = dark()
+      let behind = fi_contrast(if d { shell_mix(0xC1C1C1FFL, p, 0.6) } else { shell_mix(0x808080FFL, p, 0.6) })
+      let front = fi_contrast(if d { shell_mix(0x000000FFL, p, 0.6) } else { shell_mix(0xFFFFFFFFL, p, 0.3) })
+      let stroke = folder_stroke(p, d)
+      let t = dmath::clamp(open_by(node), 0.0, 1.0)
+      let w = 1.5 * 28.0 / 27.0 * (1.0 - 0.15 * t)
+      let on_front = fn(pts : Array[Double]) { fi_turned(pts, t, -16.0, 8.0, 2.0) }
+      let layers = [
+        paint::shape_of([(fi_turned(folder_back, t, 16.0, -4.0, 2.0), true)], fill=behind, stroke=stroke, width=w),
+        paint::shape_of([(on_front(folder_front), true)], fill=front, stroke=stroke, width=w),
+      ]
+      if t < 1.0 && marked() {
+        let ink = lg::alpha(stroke, 1.0 - t)
+        for dot in folder_dots {
+          layers.push(paint::shape_of([(on_front(dot), true)], fill=ink))
+        }
+      }
+      layers
+    }) |> ignore
   })
 }
