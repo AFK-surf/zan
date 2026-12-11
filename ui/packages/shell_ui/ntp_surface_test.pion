@@ -47,6 +47,7 @@ fn ntp_test_model(
     active_tab_id: fn() { "" },
     pinned_tabs: fn() { empty_tabs },
     folder_tabs: fn(_fid : String) { empty_tabs },
+    live_tab_ids: fn() { None },
     today_tab_ids: fn() { empty_ids },
     tab_by_id: fn(_id : String) { None },
     spaces: fn() { spaces },

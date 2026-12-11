@@ -1,0 +1,113 @@
+import "lg"
+import "ui"
+import "view"
+
+fn motion_snapshot(tabs : Array[TabItem], active~ : Int = 1) -> SidebarSnapshot {
+  SidebarSnapshot::{
+    ..parse_snapshot_json("{\"windowId\":\"motion-test\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"work\",\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"folders\":[{\"id\":\"folder\",\"name\":\"Folder\",\"spaceId\":\"work\",\"collapsed\":false}]}"),
+    tabs,
+    active_tab_id: active,
+  }
+}
+
+fn motion_tab(id : Int, title : String, pinned~ : Bool = false, folder_id~ : String = "") -> TabItem {
+  TabItem::{ ..TabItem::empty(id), id, title, space_id: "work", pinned, folder_id, url: "https://example.com/" }
+}
+
+test "sidebar tab motion matches the ease-out stride and can reverse a partially opened row" {
+  let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let a = motion_tab(1, "Anchor tab")
+  let b = motion_tab(2, "New tab beside anchor")
+  store.apply_snapshot(motion_snapshot([a]))
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=600.0, theme=lg::ui_theme)
+  t.check_looks(false)
+  t.run_for(200.0)
+  let anchor_y = fn() { t.get(view::Role::Button, label="Anchor tab").rect.1 }
+  let base = anchor_y()
+
+  store.apply_snapshot(motion_snapshot([b, a]))
+  t.frame(ms=16.0)
+  let first = anchor_y() - base
+  debug_assert(first >= 0.0 && first < 16.0, "first enter frame advances a fraction of one row: {first}")
+  t.frame(ms=16.0)
+  let second = anchor_y() - base
+  debug_assert(second > first && second < 28.0, "second enter frame follows ease-out: {second}")
+  store.apply_snapshot(motion_snapshot([a]))
+  t.frame(ms=16.0)
+  let reverse = anchor_y() - base
+  debug_assert(reverse > 0.0 && reverse <= second + 1.0, "interrupted enter closes from its drawn height: {second} → {reverse}")
+  debug_assert(t.query(view::Role::Button, label="New tab beside anchor") is None, "the outgoing face stops taking actions")
+  t.run_for(140.0)
+  debug_assert((anchor_y() - base).abs() < 1.0, "row returns exactly to its original position")
+  debug_assert(t.drawn_of("New tab beside anchor") is None, "the retained closing face is released")
+
+  store.apply_snapshot(motion_snapshot([a, b]))
+  t.run_for(160.0)
+  debug_assert((anchor_y() - base).abs() < 1.0, "opening the last tab leaves preceding rows in place")
+  store.apply_snapshot(motion_snapshot([a]))
+  t.frame(ms=40.0)
+  debug_assert((anchor_y() - base).abs() < 1.0, "closing the last tab leaves preceding rows in place")
+  t.run_for(120.0)
+  lg::assert_apple_ui(t, label="Zan sidebar tab motion")
+  t.dispose()
+}
+
+test "sidebar tab motion remains virtualized with 100 tabs and preserves the scrolled list" {
+  let store = SidebarStore::new(2, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let a = motion_tab(1, "Pinned anchor", pinned=true)
+  let b = motion_tab(2, "Folder anchor", folder_id="folder")
+  let tabs : Array[TabItem] = [a, b, motion_tab(3, "Tab 3")]
+  for id in 4..=100 { tabs.push(motion_tab(id, "Tab {id}")) }
+  store.apply_snapshot(motion_snapshot(tabs, active=3))
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=320.0, h=420.0, theme=lg::ui_theme, fanout_limit=64)
+  t.check_looks(false)
+  t.run_for(150.0)
+  let pinned = t.get(view::Role::Button, label="Pinned anchor").rect
+  let folder = t.get(view::Role::Button, label="Folder anchor").rect
+
+  let edited : Array[TabItem] = [motion_tab(101, "New pinned", pinned=true), motion_tab(102, "New folder tab", folder_id="folder")]
+  for tab in tabs { edited.push(tab) }
+  store.apply_snapshot(motion_snapshot(edited, active=3))
+  t.frame(ms=16.0)
+  let pinned_mid = t.get(view::Role::Button, label="Pinned anchor").rect
+  let folder_mid = t.get(view::Role::Button, label="Folder anchor").rect
+  debug_assert(pinned_mid.1 > pinned.1 && pinned_mid.1 < pinned.1 + 40.0, "pinned rows move in place")
+  debug_assert(folder_mid.1 > folder.1 && folder_mid.1 < folder.1 + 40.0, "folder children use the same timed stride")
+  t.run_for(150.0)
+
+  t.wheel(130.0, 290.0, 330.0)
+  t.run_for(150.0)
+  debug_assert(t.drawn_of("Tab 10") is Some(_), "scroll past the pinned section into recycled rows")
+  let started = t.get(view::Role::Button, label="Tab 11").rect
+  let kept : Array[TabItem] = []
+  for tab in edited { if tab.id != 10 { kept.push(tab) } }
+  store.apply_snapshot(motion_snapshot(kept, active=3))
+  t.frame(ms=16.0)
+  let partial = t.get(view::Role::Button, label="Tab 11").rect
+  t.run_for(150.0)
+  let settled = t.get(view::Role::Button, label="Tab 11").rect
+  debug_assert(partial.1 < started.1 && partial.1 > settled.1, "visible follower travels through an intermediate position after scrolling")
+  debug_assert((started.1 - settled.1 - 40.0).abs() < 1.0, "the follower moves by exactly one row")
+  debug_assert(t.scroll_faults().length() == 0, "virtual list bounds remain coherent")
+  t.dispose()
+}
+
+// Minimal case for Invar's list enter/leave overlap allowance (words_over.pion): an unselected middle tab closes,
+// its leaving face fading under the next row as that row slides up (Zen's 100 ms easeOut). Its words and the next
+// row's meet for at most 2 frames at 90 fps, at an opacity of at most 0.23; until the allowance lands this test
+// fails on words_over, as Zen's own curve would.
+test "sidebar tab motion: closing an unselected middle tab (words over words repro)" {
+  let store = SidebarStore::new(3, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let a = motion_tab(1, "Selected tab")
+  let b = motion_tab(2, "Middle tab closing")
+  let c = motion_tab(3, "Tab sliding up")
+  store.apply_snapshot(motion_snapshot([a, b, c], active=1))
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=420.0, theme=lg::ui_theme)
+  t.check_looks(false)
+  t.run_for(200.0)
+  store.apply_snapshot(motion_snapshot([a, c], active=1))
+  for _ in 0..<12 {
+    t.frame(ms=1000.0 / 90.0)
+  }
+  t.dispose()
+}

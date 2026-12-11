@@ -56,6 +56,7 @@ test "Switch to tab pill visibility and on_field_edit delivery in build_omnibox_
     active_tab_id: fn() { "" },
     pinned_tabs: fn() { [] },
     folder_tabs: fn(_) { [] },
+    live_tab_ids: fn() { None },
     today_tab_ids: fn() { [] },
     tab_by_id: fn(_) { None },
     spaces: fn() { [] },
