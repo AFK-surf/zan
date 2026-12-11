@@ -16,6 +16,7 @@ const APPLY_PATCH_MARKERS = Object.fromEntries(
 );
 
 const ALREADY_PATCHED_STUBS = {
+  "base/check.cc": "// ZAN_RELEASE_DUMP_SEVERITY\n",
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
@@ -343,6 +344,46 @@ function createFixtureTree(overrides) {
 
 function runApply(dir) {
   return execFileSync(process.execPath, [applyPatchesPath, dir], { encoding: "utf8" });
+}
+
+test("release dump severity edits only the staged-check build guard and stays idempotent", () => {
+  const original = [
+    "LogSeverity GetDumpSeverity() {",
+    "#if defined(OFFICIAL_BUILD)",
+    "  return DCHECK_IS_ON() ? LOGGING_DCHECK : LOGGING_ERROR;",
+    "#else",
+    "  return LOGGING_FATAL;",
+    "#endif",
+    "}",
+  ].join("\n");
+  const dir = createFixtureTree({ ...APPLY_PATCH_MARKERS, "base/check.cc": original });
+  try {
+    const expected = original.replace("#if defined(OFFICIAL_BUILD)",
+      "// ZAN_RELEASE_DUMP_SEVERITY\n#if defined(OFFICIAL_BUILD) || (!DCHECK_IS_ON() && defined(NDEBUG))");
+    for (let pass = 0; pass < 3; ++pass) {
+      runApply(dir);
+      assert.equal(fs.readFileSync(path.join(dir, "base/check.cc"), "utf8"), expected);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [name, directive] of [
+  ["extra condition", "#if defined(OFFICIAL_BUILD) && defined(OTHER)"],
+  ["missing anchor", "#ifdef OFFICIAL_BUILD"],
+  ["changed return", "#if defined(OFFICIAL_BUILD)\n  return LOGGING_FATAL;"],
+]) {
+  test(`release dump severity rejects ${name} without rewriting base/check.cc`, () => {
+    const src = `LogSeverity GetDumpSeverity() {\n${directive}\n  return DCHECK_IS_ON() ? LOGGING_DCHECK : LOGGING_ERROR;\n}\n`;
+    const dir = createFixtureTree({ ...APPLY_PATCH_MARKERS, "base/check.cc": src });
+    try {
+      assert.throws(() => runApply(dir), /Anchor not found \(base_check:release_dump_severity\)/);
+      assert.equal(fs.readFileSync(path.join(dir, "base/check.cc"), "utf8"), src);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 }
 
 test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent", () => {

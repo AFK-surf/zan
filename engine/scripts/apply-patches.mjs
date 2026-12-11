@@ -199,6 +199,17 @@ function runRegisteredPatches() {
   }
 }
 
+patchFile("base/check.cc", "// ZAN_RELEASE_DUMP_SEVERITY", (src) => {
+  const severityReturn = "  return DCHECK_IS_ON() ? LOGGING_DCHECK : LOGGING_ERROR;\n";
+  return replaceOnce(
+    src,
+    "LogSeverity GetDumpSeverity() {\n#if defined(OFFICIAL_BUILD)\n" + severityReturn,
+    "LogSeverity GetDumpSeverity() {\n// ZAN_RELEASE_DUMP_SEVERITY\n" +
+      "#if defined(OFFICIAL_BUILD) || (!DCHECK_IS_ON() && defined(NDEBUG))\n" + severityReturn,
+    "base_check:release_dump_severity"
+  );
+});
+
 patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_TABS", (src) =>
   replaceOnce(
     src,
