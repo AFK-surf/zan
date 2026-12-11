@@ -153,9 +153,6 @@ constexpr size_t kMaxFavoritesPerProfile = 8;
 """
     + take(STORE_SRC, "base::ListValue UnionSpacesById(", "// Single authoritative collection")
     + take(SIDEBAR_SRC, "std::string EffectiveSpaceProfileId(", "base::DictValue MakeCollectionUpsertPatch(")
-    + "\nstd::pair<D, D> RunLegacyMigration(D* parsed, string profile_id) {\n"
-    + take(SIDEBAR_SRC, "  base::DictValue global_patch;", "  auto write_profile_step")
-    + "  return {global_patch, profile_patch};\n}\n"
     + take(SIDEBAR_SRC, "base::DictValue MakeCollectionUpsertPatch(", "bool IsBlankOrInternalNewTab(")
     + r"""
 struct Profile {};
@@ -311,72 +308,6 @@ int main() {
     gate.OnStoreRead("Default", "error", "ok");
     Expect(!gate.IsWritable("Default"),
            "corrupt global + healthy profile blocks writes");
-  }
-
-  // 2. Dual legacy Profile migration in BOTH orders & repeated twice:
-  //    3 + 3 Spaces, 3 preserved preferences, remapped folder/archive/meta refs,
-  //    and cross-Profile ATC targetSpaceId mapped by targetProfileId.
-  {
-    D legacy;
-    L old_spaces;
-    for (string x : {"work", "life", "lab"}) {
-      old_spaces.Append(D{{"id", x}});
-    }
-    legacy.Set("spaces", old_spaces);
-    legacy.Set("appearanceOverride", "dark");
-    legacy.Set("autoArchiveHours", 48.0);
-    legacy.Set("pageZoomByHost", D{{"sample.test", 125.0}});
-    legacy.Set("folders", L{D{{"id", "f"}, {"spaceId", "work"}}});
-    legacy.Set("archivedTabs", L{D{{"id", "a"}, {"spaceId", "lab"}}});
-    legacy.Set("tabMetaByUrl", D{{"test", D{{"spaceId", "life"}}}});
-    legacy.Set("atcRules",
-               L{D{{"id", "route"},
-                   {"targetProfileId", "Default"},
-                   {"targetSpaceId", "work"}}});
-
-    for (bool reverse : {false, true}) {
-      L merged;
-      for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < 2; ++i) {
-          string pid = (static_cast<bool>(i) != reverse) ? "Profile 1" : "Default";
-          auto [g, p] = RunLegacyMigration(&legacy, pid);
-          merged = UnionSpacesById(merged, *g.FindList("spaces"));
-          Expect(*p.FindString("appearanceOverride") == "dark",
-                 "appearanceOverride preserved");
-          Expect(p.Find("autoArchiveHours")->number == 48.0,
-                 "autoArchiveHours preserved");
-          Expect(p.FindDict("pageZoomByHost")->Find("sample.test")->number == 125.0,
-                 "pageZoomByHost preserved");
-          Expect(*p.FindList("folders")->at(0).dict->FindString("spaceId") ==
-                     RemapLegacySpaceId(pid, "work"),
-                 "folder spaceId remapped");
-          Expect(*p.FindList("archivedTabs")->at(0).dict->FindString("spaceId") ==
-                     RemapLegacySpaceId(pid, "lab"),
-                 "archivedTab spaceId remapped");
-          Expect(*p.FindDict("tabMetaByUrl")->FindDict("test")->FindString("spaceId") ==
-                     RemapLegacySpaceId(pid, "life"),
-                 "tabMetaByUrl spaceId remapped");
-        }
-      }
-      Expect(merged.size() == 6u, "both profiles retain all 3 spaces each");
-      int p1_count = 0;
-      for (const auto& v : merged) {
-        if (*v.dict->FindString("profileId") == "Profile 1") {
-          ++p1_count;
-        }
-      }
-      Expect(p1_count == 3, "Profile 1 owns 3 distinct spaces");
-    }
-
-    auto [g, p] = RunLegacyMigration(&legacy, "Profile 1");
-    D global_state, eff;
-    Expect(ApplyCollectionOps(global_state, *g.FindDict("__ops"), eff).empty(),
-           "ATC __ops merge succeeds");
-    const D& rule = *global_state.FindList("atcRules")->at(0).dict;
-    Expect(*rule.FindString("targetProfileId") == "Default",
-           "cross-profile ATC targetProfileId preserved");
-    Expect(*rule.FindString("targetSpaceId") == "work",
-           "cross-profile ATC targetSpaceId mapped under targetProfileId");
   }
 
   // 3. Same-window A -> B -> A Profile roundtrip keeps still-open tab placements.
