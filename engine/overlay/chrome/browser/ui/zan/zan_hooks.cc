@@ -8,6 +8,7 @@
 #include "base/no_destructor.h"
 #include "base/supports_user_data.h"
 #include "chrome/app/chrome_command_ids.h"
+#include "chrome/browser/headless/headless_mode_util.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
@@ -487,6 +488,31 @@ bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,
   in.closing_whole_strip = closing_whole_strip;
   in.has_non_placeholder_target = has_non_placeholder_target;
   return ShouldInsertPlaceholderBeforeClose(in);
+}
+
+bool ShouldUseEmptyPlaceholderForStartupTab(
+    const BrowserWindowInterface* browser,
+    std::string_view url,
+    bool is_pinned) {
+  StartupEmptyPlaceholderInput in;
+  in.shell_enabled = IsShellEnabled();
+  in.is_normal_type =
+      browser && browser->GetType() == BrowserWindowInterface::TYPE_NORMAL;
+  in.is_headless = headless::IsHeadlessMode();
+  in.is_active_tab_overwrite = false;
+  in.tab_strip_empty = true;
+  in.tab_count = 1;
+  in.first_tab_pinned = is_pinned;
+  in.first_tab_url = url;
+  return ShouldUseEmptyPlaceholderOnStartup(in);
+}
+
+bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    const BrowserWindowInterface* browser) {
+  return ShouldUseEmptyPlaceholderForEmptyBrowser(
+      IsShellEnabled(),
+      browser && browser->GetType() == BrowserWindowInterface::TYPE_NORMAL,
+      headless::IsHeadlessMode());
 }
 
 }  // namespace zan

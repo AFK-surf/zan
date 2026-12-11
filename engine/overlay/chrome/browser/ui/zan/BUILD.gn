@@ -62,6 +62,7 @@ source_set("zan_hooks") {
   ]
   deps = [
     "//chrome/app:command_ids",
+    "//chrome/browser/headless",
     "//chrome/browser/ui:unload_controller",
     "//chrome/browser/ui/browser_window",
     "//url",

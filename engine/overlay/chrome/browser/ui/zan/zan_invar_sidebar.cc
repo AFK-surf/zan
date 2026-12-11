@@ -103,7 +103,7 @@ ResolvedNav ResolveNavUrl(Profile* profile, const std::string& raw) {
   std::string trimmed;
   base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &trimmed);
   if (trimmed.empty()) {
-    return {GURL("chrome://newtab/"), ui::PAGE_TRANSITION_TYPED};
+    return {GURL(), ui::PAGE_TRANSITION_TYPED};
   }
   if (profile) {
     if (AutocompleteClassifier* classifier =
@@ -307,6 +307,9 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
     return {nullptr, nullptr};
   }
   const GURL resolved = ResolveNavUrl(profile, url).url;
+  if (!resolved.is_valid()) {
+    return {nullptr, nullptr};
+  }
   BrowserWindowInterface* target = nullptr;
   if (preferred_browser && preferred_browser->GetProfile() == profile &&
       preferred_browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
@@ -1970,8 +1973,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     const GURL target = url && !url->empty()
                             ? ResolveNavUrl(active_browser->GetProfile(), *url).url
                             : GURL();
-    chrome::AddTabAt(active_browser, target, model->IndexOfFirstNonPinnedTab(),
-                     true);
+    if (target.is_valid()) {
+      chrome::AddTabAt(active_browser, target,
+                       model->IndexOfFirstNonPinnedTab(), true);
+    } else if (shell_view_) {
+      shell_view_->HandleBrowserShortcut("new_tab");
+    }
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
@@ -2022,6 +2029,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     }
     const ResolvedNav nav =
         ResolveNavUrl(active_browser->GetProfile(), *raw_url);
+    if (!nav.url.is_valid()) {
+      Reply(reply_surface_id, req_id, true, base::Value(false));
+      return;
+    }
     if (IsEmptyPlaceholderTab(wc)) {
       // Never mutate the invisible empty-window placeholder into a real tab;
       // open a fresh real tab and let OnTabStripModelChanged prune the
@@ -2416,11 +2427,13 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                  !model->GetSplitForTab(active - 1).has_value()) {
         partner = active - 1;
       } else {
-        content::WebContents* created = chrome::AddAndReturnTabAt(
-            active_browser, GURL("chrome://newtab/"), -1, false);
-        active = model->active_index();
-        partner = created ? model->GetIndexOfWebContents(created)
-                          : TabStripModel::kNoTab;
+        // No second real tab to split with: open the Command Bar instead of
+        // spawning a Google Doodle chrome://newtab/ partner tab.
+        if (shell_view_) {
+          shell_view_->HandleBrowserShortcut("new_tab");
+        }
+        Reply(reply_surface_id, req_id, false, base::Value("needs_partner_tab"));
+        return;
       }
     }
     if (active >= 0 && active < model->count() && partner >= 0 &&

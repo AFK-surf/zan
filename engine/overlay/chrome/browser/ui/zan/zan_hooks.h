@@ -112,6 +112,12 @@ bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,
                                          bool closing_all_tabs_for_window_close,
                                          bool closing_whole_strip,
                                          bool has_non_placeholder_target);
+bool ShouldUseEmptyPlaceholderForStartupTab(
+    const BrowserWindowInterface* browser,
+    std::string_view url,
+    bool is_pinned);
+bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    const BrowserWindowInterface* browser);
 
 }  // namespace zan
 

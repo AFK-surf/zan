@@ -8,6 +8,7 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
+#include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/location.h"
 #include "base/logging.h"
@@ -230,14 +231,29 @@ void ZanOverlayWidget::HandleInvarInvoke(uint64_t req_id,
                                          const std::string& method,
                                          const std::string& params_json) {
   if (method == "overlayClose") {
+    bool has_seq = false;
+    uint64_t req_seq = 0;
+    if (!params_json.empty()) {
+      if (auto parsed =
+              base::JSONReader::ReadDict(params_json, base::JSON_PARSE_RFC)) {
+        if (auto s = parsed->FindDouble("seq"); s && *s >= 0.0) {
+          has_seq = true;
+          req_seq = static_cast<uint64_t>(*s);
+        }
+      }
+    }
+    const bool accepted =
+        ShouldAcceptOverlayClose(has_seq, req_seq, overlay_open_seq_);
     base::WeakPtr<ZanOverlayWidget> weak_self = weak_factory_.GetWeakPtr();
-    Hide();
+    if (accepted) {
+      Hide();
+    }
     if (weak_self && req_id != 0 && weak_self->invar_surface_id_ > 0 &&
         ZanInvarLoader::Get()->is_loaded()) {
-      constexpr char kTrue[] = "true";
+      const char* reply = accepted ? "true" : "false";
+      const size_t reply_len = accepted ? 4 : 5;
       ZanInvarLoader::Get()->invoke_reply()(weak_self->invar_surface_id_,
-                                            req_id, 1, kTrue,
-                                            sizeof(kTrue) - 1);
+                                            req_id, 1, reply, reply_len);
     }
     return;
   }

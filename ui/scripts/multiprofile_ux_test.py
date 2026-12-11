@@ -262,6 +262,24 @@ std::u16string UTF8ToUTF16(const string& s) {
   }
   return out;
 }
+struct DictStub {
+  std::optional<double> seq;
+  std::optional<double> FindDouble(const char* key) const {
+    if (std::string_view(key) == "seq") return seq;
+    return std::nullopt;
+  }
+};
+inline constexpr int JSON_PARSE_RFC = 0;
+struct JSONReader {
+  static std::optional<DictStub> ReadDict(const std::string& raw, int) {
+    DictStub d;
+    const auto pos = raw.find("\"seq\":");
+    if (pos != std::string::npos) {
+      d.seq = std::stod(raw.substr(pos + 6));
+    }
+    return d;
+  }
+};
 }  // namespace base
 
 namespace gfx {
@@ -349,9 +367,12 @@ BrowserProcess* g_browser_process = nullptr;
 
 struct GURL {
   string spec_str;
+  GURL() = default;
+  GURL(string s) : spec_str(std::move(s)) {}
   bool is_valid() const { return !spec_str.empty(); }
   bool IsAboutBlank() const { return spec_str == "about:blank"; }
   const string& spec() const { return spec_str; }
+  operator const string&() const { return spec_str; }
 };
 
 namespace content {
@@ -415,6 +436,10 @@ struct UnloadController {
   static UnloadController* From(BrowserWindowInterface*) { return nullptr; }
 };
 
+namespace headless {
+inline bool IsHeadlessMode() { return false; }
+}  // namespace headless
+
 namespace zan {
 struct EmptyLastTabCloseInput {
   bool shell_enabled = false;
@@ -429,6 +454,32 @@ constexpr bool ShouldInsertPlaceholderBeforeClose(const EmptyLastTabCloseInput& 
          !in.closing_all_tabs_for_window_close &&
          !in.attempting_to_close_browser && in.closing_whole_strip &&
          in.has_non_placeholder_target;
+}
+constexpr bool IsDefaultNewTabUrl(std::string_view url) noexcept {
+  return url.empty() || url == "chrome://newtab" || url == "chrome://newtab/" ||
+         url == "chrome://new-tab-page" || url == "chrome://new-tab-page/";
+}
+struct StartupEmptyPlaceholderInput {
+  bool shell_enabled = false;
+  bool is_normal_type = false;
+  bool is_headless = false;
+  bool is_active_tab_overwrite = false;
+  bool tab_strip_empty = false;
+  size_t tab_count = 0;
+  bool first_tab_pinned = false;
+  std::string_view first_tab_url;
+};
+constexpr bool ShouldUseEmptyPlaceholderOnStartup(
+    const StartupEmptyPlaceholderInput& in) noexcept {
+  return in.shell_enabled && in.is_normal_type && !in.is_headless &&
+         !in.is_active_tab_overwrite && !in.first_tab_pinned &&
+         IsDefaultNewTabUrl(in.first_tab_url);
+}
+constexpr bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    bool shell_enabled,
+    bool is_normal_type,
+    bool is_headless = false) noexcept {
+  return shell_enabled && is_normal_type && !is_headless;
 }
 
 bool IsShellEnabled() { return true; }
@@ -472,6 +523,12 @@ bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,
                                          bool closing_all_tabs_for_window_close,
                                          bool closing_whole_strip,
                                          bool has_non_placeholder_target);
+bool ShouldUseEmptyPlaceholderForStartupTab(
+    const BrowserWindowInterface* browser,
+    std::string_view url,
+    bool is_pinned);
+bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    const BrowserWindowInterface* browser);
 
 """
     + take(HOOKS_SRC, "namespace {\n", "}  // namespace zan")
@@ -707,11 +764,11 @@ struct MoveTabHarness {
 // Minimal WebContents / NavigationController harness (defined above).
 
 struct ResolvedNav {
-  string url;
+  GURL url;
   int transition = 0;
 };
 ResolvedNav ResolveNavUrl(Profile*, const string& raw) {
-  return ResolvedNav{raw, 1};
+  return ResolvedNav{GURL(raw), 1};
 }
 struct FakeNavTabStripModel {
   struct Slot {
@@ -1448,8 +1505,10 @@ def run_overlay_focus_subclass_probe(cxx: str) -> None:
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 
 #define BUILDFLAG(x) 1
 #define CALLBACK
@@ -1520,6 +1579,24 @@ struct SequencedTaskRunner {
 };
 template <typename Method, typename Ptr>
 int BindOnce(Method, Ptr) { return 0; }
+struct DictStub {
+  std::optional<double> seq;
+  std::optional<double> FindDouble(const char* key) const {
+    if (std::string_view(key) == "seq") return seq;
+    return std::nullopt;
+  }
+};
+inline constexpr int JSON_PARSE_RFC = 0;
+struct JSONReader {
+  static std::optional<DictStub> ReadDict(const std::string& raw, int) {
+    DictStub d;
+    const auto pos = raw.find("\"seq\":");
+    if (pos != std::string::npos) {
+      d.seq = std::stod(raw.substr(pos + 6));
+    }
+    return d;
+  }
+};
 }  // namespace base
 
 namespace views {
@@ -1751,7 +1828,14 @@ class ZanOverlayWidget {
         + r"""
     return true;
   }
-  void RunOverlayCloseInvoke(uint64_t req_id, const std::string& method) {
+  static constexpr bool ShouldAcceptOverlayClose(
+      bool has_seq, uint64_t req_seq, uint64_t cur_seq) noexcept {
+    return !has_seq || req_seq >= cur_seq;
+  }
+  uint64_t overlay_open_seq_ = 0;
+  void RunOverlayCloseInvoke(uint64_t req_id,
+                             const std::string& method,
+                             const std::string& params_json = "{}") {
 """
         + overlay_close_branch
         + r"""
@@ -2243,6 +2327,19 @@ int main() {
       owned_close->RunOverlayCloseInvoke(/*req_id=*/42u, "overlayClose");
       Check(!owned_close && g_invoke_reply_calls == prev_replies,
             "HandleInvarInvoke(overlayClose) checks weak_self after Hide() with 0 UAF and 0 stale reply");
+    }
+
+    // 19f. Stale overlayClose({"seq": 7}) when a newer newTab overlay opened
+    //      at seq=8 MUST NOT Hide() the newly opened overlay:
+    {
+      views::Widget bw_stale;
+      ZanOverlayWidget ov_stale;
+      ov_stale.browser_widget_ = &bw_stale;
+      ov_stale.overlay_open_seq_ = 8;
+      const int prev_hide = ov_stale.widget_->hide_calls;
+      ov_stale.RunOverlayCloseInvoke(/*req_id=*/43u, "overlayClose", "{\"seq\":7}");
+      Check(ov_stale.widget_->hide_calls == prev_hide,
+            "Stale overlayClose(seq=7 < 8) keeps newly opened overlay visible");
     }
 
     g_child_parent_hwnd = nullptr;

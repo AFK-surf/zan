@@ -223,6 +223,16 @@ fn ov_close(store : SidebarStore) -> Unit {
   (store.invoke)("overlayClose", "{}")
 }
 
+fn ov_close_seq(store : SidebarStore) -> Unit {
+  ov_stop_omnibox(store)
+  let seq = store.overlay_seq.untracked()
+  if seq > 0 {
+    (store.invoke)("overlayClose", "{\"seq\":" + seq.to_string() + "}")
+  } else {
+    (store.invoke)("overlayClose", "{}")
+  }
+}
+
 fn ov_request_omnibox(store : SidebarStore, query : String) -> Unit {
   store.omnibox_req_seq.v = store.omnibox_req_seq.v + 1
   store.omnibox_active.v = true
@@ -352,8 +362,7 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
 fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
   let tid = store.active_tab_id.untracked()
   if action_id == "new_tab" {
-    (store.invoke)("createTab", "{}")
-    ov_close(store)
+    (store.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
   } else if action_id == "reload" {
     (store.invoke)("executeCommand", json_obj_str("command", "reload"))
     ov_close(store)
@@ -393,7 +402,7 @@ fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
     ov_close(store)
   } else if action_id == "toggle_split_view" {
     (store.invoke)("toggleSplit", "{}")
-    ov_close(store)
+    ov_close_seq(store)
   } else if action_id == "swap_split_panes" {
     (store.invoke)("swapSplitPanes", "{}")
     ov_close(store)

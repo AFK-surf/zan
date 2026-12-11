@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_EMPTY_TAB_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_EMPTY_TAB_POLICY_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace zan {
@@ -132,6 +134,60 @@ constexpr bool ShouldShowHostWebViewOnRouteDRestore(
     bool has_web_contents,
     bool web_view_is_placeholder) noexcept {
   return has_web_contents && !web_view_is_placeholder;
+}
+
+// Returns true when `url` is an empty or default Chromium New Tab Page URL
+// that Zan replaces with its invisible empty-window placeholder on startup /
+// new-window creation (never matching real web URLs or other chrome:// pages).
+constexpr bool IsDefaultNewTabUrl(std::string_view url) noexcept {
+  return url.empty() || url == "chrome://newtab" || url == "chrome://newtab/" ||
+         url == "chrome://new-tab-page" || url == "chrome://new-tab-page/";
+}
+
+struct StartupEmptyPlaceholderInput {
+  bool shell_enabled = false;
+  bool is_normal_type = false;
+  bool is_headless = false;
+  bool is_active_tab_overwrite = false;
+  bool tab_strip_empty = false;
+  size_t tab_count = 0;
+  bool first_tab_pinned = false;
+  std::string_view first_tab_url;
+};
+
+// Returns true when `StartupBrowserCreatorImpl::OpenTabsInBrowser` should skip
+// a synthetic unpinned default NTP tab in a normal non-headless Zan window
+// (both solo `[NTP]` startup and `[NTP, pinned_1, ...]` startup when the user
+// has pinned tabs). When all tabs are skipped, the empty-strip fallback seeds
+// the invisible empty-window placeholder; when pinned tabs exist, the pinned
+// tab activates cleanly with zero Google Doodle NTP.
+constexpr bool ShouldUseEmptyPlaceholderOnStartup(
+    const StartupEmptyPlaceholderInput& in) noexcept {
+  return in.shell_enabled && in.is_normal_type && !in.is_headless &&
+         !in.is_active_tab_overwrite && !in.first_tab_pinned &&
+         IsDefaultNewTabUrl(in.first_tab_url);
+}
+
+// Returns true when an empty normal Zan window fallback (`count() == 0`) should
+// insert the invisible empty-window placeholder instead of `chrome::AddTabAt(GURL())`.
+constexpr bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    bool shell_enabled,
+    bool is_normal_type,
+    bool is_headless = false) noexcept {
+  return shell_enabled && is_normal_type && !is_headless;
+}
+
+// Rejects stale `overlayClose` RPCs carrying an older `seq` when an action
+// (e.g. single-tab `toggleSplit` or empty `createTab`) opened a newer overlay
+// session (`current_open_seq > requested_seq`). Omitting `seq` remains
+// accepted for backwards compatibility with legacy `overlayClose:{}` callers.
+constexpr bool ShouldAcceptOverlayClose(bool has_seq,
+                                        uint64_t requested_seq,
+                                        uint64_t current_open_seq) noexcept {
+  if (!has_seq) {
+    return true;
+  }
+  return requested_seq >= current_open_seq;
 }
 
 }  // namespace zan

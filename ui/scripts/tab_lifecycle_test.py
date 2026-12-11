@@ -16,7 +16,14 @@ program = r"""
 #include <cassert>
 #include <string>
 #include <vector>
-using GURL = std::string;
+struct GURL {
+  std::string spec;
+  GURL() = default;
+  GURL(std::string s) : spec(std::move(s)) {}
+  bool is_valid() const { return !spec.empty(); }
+  bool empty() const { return spec.empty(); }
+  bool operator==(const char* rhs) const { return spec == rhs; }
+};
 struct Strip {
   int pinned;
   int IndexOfFirstNonPinnedTab() const { return pinned; }
@@ -31,9 +38,15 @@ struct Params {
   const std::string* FindString(const char*) { return &value; }
 };
 struct Navigation { GURL url; };
-Navigation ResolveNavUrl(int, const std::string& value) { return {value}; }
+Navigation ResolveNavUrl(int, const std::string& value) { return {GURL(value)}; }
 struct Call { Browser* window; GURL url; int position; bool active; };
 std::vector<Call> calls;
+std::vector<std::string> shortcuts;
+struct ShellView {
+  void HandleBrowserShortcut(const char* action) { shortcuts.emplace_back(action); }
+};
+ShellView g_shell_view;
+ShellView* shell_view_ = &g_shell_view;
 namespace chrome {
 void AddTabAt(Browser* window, const GURL& url, int position, bool active) {
   calls.push_back({window, url, position, active});
@@ -53,11 +66,10 @@ int main() {
   Browser first{{2}}, second{{0}};
   Invoke(&first, {"https://example.test/"});
   Invoke(&second, {""});
-  assert(calls.size() == 2);
+  assert(calls.size() == 1);
   assert(calls[0].window == &first && calls[0].position == 2);
   assert(calls[0].active && calls[0].url == "https://example.test/");
-  assert(calls[1].window == &second && calls[1].position == 0);
-  assert(calls[1].active && calls[1].url.empty());
+  assert(shortcuts.size() == 1 && shortcuts[0] == "new_tab");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

@@ -882,6 +882,92 @@ void TestRouteDHostVisibilityOwnership() {
       /*has_web_contents=*/false, /*web_view_is_placeholder=*/false));
 }
 
+// 7. Startup & OpenEmptyWindow empty-placeholder eligibility:
+//    default NTP / empty URL on fresh normal Zan windows uses invisible
+//    placeholder, while external URLs, multi-tab restores, pinned tabs,
+//    non-normal (app/PWA/DevTools) windows, headless, and overwrites are untouched.
+void TestStartupAndNewWindowEmptyPlaceholderPolicy() {
+  assert(zan::IsDefaultNewTabUrl(""));
+  assert(zan::IsDefaultNewTabUrl("chrome://newtab"));
+  assert(zan::IsDefaultNewTabUrl("chrome://newtab/"));
+  assert(zan::IsDefaultNewTabUrl("chrome://new-tab-page"));
+  assert(zan::IsDefaultNewTabUrl("chrome://new-tab-page/"));
+  assert(!zan::IsDefaultNewTabUrl("https://example.com/"));
+  assert(!zan::IsDefaultNewTabUrl("chrome://settings/"));
+  assert(!zan::IsDefaultNewTabUrl("chrome://extensions/"));
+  assert(!zan::IsDefaultNewTabUrl("about:blank"));
+
+  zan::StartupEmptyPlaceholderInput base;
+  base.shell_enabled = true;
+  base.is_normal_type = true;
+  base.is_headless = false;
+  base.is_active_tab_overwrite = false;
+  base.tab_strip_empty = true;
+  base.tab_count = 1;
+  base.first_tab_pinned = false;
+  base.first_tab_url = "chrome://newtab/";
+  assert(zan::ShouldUseEmptyPlaceholderOnStartup(base));
+
+  {
+    auto external_url = base;
+    external_url.first_tab_url = "https://github.com/AFK-surf/zan";
+    assert(!zan::ShouldUseEmptyPlaceholderOnStartup(external_url));
+  }
+  {
+    // Startup with 1+ pinned tabs + synthetic NTP (`tabs = [NTP, pinned]`):
+    // synthetic unpinned NTP MUST still be skipped, while pinned tab is kept.
+    auto ntp_with_pinned = base;
+    ntp_with_pinned.tab_count = 2;
+    ntp_with_pinned.first_tab_pinned = false;
+    ntp_with_pinned.first_tab_url = "chrome://newtab/";
+    assert(zan::ShouldUseEmptyPlaceholderOnStartup(ntp_with_pinned));
+    auto pinned_tab = base;
+    pinned_tab.tab_count = 2;
+    pinned_tab.first_tab_pinned = true;
+    pinned_tab.first_tab_url = "https://pinned.example/";
+    assert(!zan::ShouldUseEmptyPlaceholderOnStartup(pinned_tab));
+  }
+  {
+    auto pinned = base;
+    pinned.first_tab_pinned = true;
+    assert(!zan::ShouldUseEmptyPlaceholderOnStartup(pinned));
+  }
+  {
+    auto app_win = base;
+    app_win.is_normal_type = false;
+    assert(!zan::ShouldUseEmptyPlaceholderOnStartup(app_win));
+  }
+  {
+    // Plain `--headless` mode MUST NOT replace NTP with placeholder.
+    auto headless = base;
+    headless.is_headless = true;
+    assert(!zan::ShouldUseEmptyPlaceholderOnStartup(headless));
+  }
+  {
+    auto overwrite = base;
+    overwrite.is_active_tab_overwrite = true;
+    assert(!zan::ShouldUseEmptyPlaceholderOnStartup(overwrite));
+  }
+  {
+    auto shell_off = base;
+    shell_off.shell_enabled = false;
+    assert(!zan::ShouldUseEmptyPlaceholderOnStartup(shell_off));
+  }
+
+  assert(zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, true, false));
+  assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(false, true, false));
+  assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, false, false));
+  assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, true, true));
+
+  // Overlay close seq guard: stale seq from pre-toggleSplit/createTab Command
+  // Palette MUST NOT close a newly opened newTab overlay (seq + 1), while
+  // matching seq and legacy seq-less overlayClose remain accepted.
+  assert(!zan::ShouldAcceptOverlayClose(/*has_seq=*/true, 5, 6));
+  assert(zan::ShouldAcceptOverlayClose(/*has_seq=*/true, 6, 6));
+  assert(zan::ShouldAcceptOverlayClose(/*has_seq=*/true, 7, 6));
+  assert(zan::ShouldAcceptOverlayClose(/*has_seq=*/false, 0, 6));
+}
+
 }  // namespace
 
 int main() {
@@ -891,9 +977,11 @@ int main() {
   TestGuardBoundaryAndInPlacePromotion();
   TestWindowVariantsAndPinnedTabs();
   TestRouteDHostVisibilityOwnership();
+  TestStartupAndNewWindowEmptyPlaceholderPolicy();
   std::puts(
-      "empty_tab_policy_test: PASS (6 contract suites, CloseTabs + "
+      "empty_tab_policy_test: PASS (7 contract suites, CloseTabs + "
       "OnWindowClosing + async beforeunload + M160 guard/promotion + foreign "
-      "handle + WeakPtr<Browser> cleanup + Route D visibility ownership)");
+      "handle + WeakPtr<Browser> cleanup + Route D visibility ownership + "
+      "startup/new-window placeholder)");
   return 0;
 }

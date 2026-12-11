@@ -7313,3 +7313,28 @@ fn tst_omni_fold_titles(port : Int, typed : String, matches : Array[OmniMatchIte
   t.dispose()
   out
 }
+
+test "Command Palette New Tab switches directly to newTab overlay without closing, and Toggle Split View sends seq-guarded overlayClose" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(9811, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+  store.apply_snapshot(parse_snapshot_json(
+    "{\"windowId\":\"w-cp\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Personal\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Only Tab\",\"url\":\"https://only.example/\",\"active\":true,\"spaceId\":\"sp-1\"}],\"overlay\":{\"open\":true,\"seq\":7,\"intent\":\"command\",\"scope\":\"all\"}}",
+  ))
+  ov_execute_action_id(store, "new_tab")
+  debug_assert(
+    calls.contains("openCommandOverlay:{\"intent\":\"newTab\",\"scope\":\"all\"}"),
+    "Command Palette New Tab must open newTab overlay directly: " + calls.join(","),
+  )
+  debug_assert(
+    !calls.contains("overlayClose:{}") && !calls.contains("overlayClose:{\"seq\":7}"),
+    "Command Palette New Tab must NOT emit trailing overlayClose: " + calls.join(","),
+  )
+
+  calls.clear()
+  ov_execute_action_id(store, "toggle_split_view")
+  debug_assert(calls.contains("toggleSplit:{}"), "Toggle Split View dispatches toggleSplit: " + calls.join(","))
+  debug_assert(
+    calls.contains("overlayClose:{\"seq\":7}"),
+    "Toggle Split View carries current overlay seq so host ignores stale close if newTab opened: " + calls.join(","),
+  )
+}
