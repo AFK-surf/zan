@@ -35,6 +35,46 @@ let embed_started : signals::Ref[Bool] = signals::ref_new(false)
 let next_req_id : signals::Ref[Int64] = signals::ref_new(1L)
 let stores_by_wid : Map[Int, SidebarStore] = Map::new()
 let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
+let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
+
+fn build_tex_probe_view(root : view::View, pattern : signals::Signal[String]) -> Unit {
+  let probe_color = fn(expected : Int64) -> Int64 {
+    if pattern.get() == "srgb_probe" { expected } else { 0x00000000L }
+  }
+  let _ = root.box(fn(box : view::View) -> Unit {
+    let _ = box.fill().as_col().points(view::Live::Is(false)).ground(view::Live::By(fn() {
+      let p = pattern.get()
+      if p == "black" { 0x000000FFL }
+      else if p == "white" { 0xFFFFFFFFL }
+      else if p == "premul" { 0xE0802080L }
+      else { 0x00000000L }
+    }))
+    let _ = box.box(fn(top_row : view::View) -> Unit {
+      let _ = top_row.fill().row(view::Live::Is(true)).points(view::Live::Is(false))
+      let _ = top_row.box(fn(tl : view::View) -> Unit {
+        let _ = tl.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(0x000000FFL) }))
+      })
+      let _ = top_row.box(fn(tr : view::View) -> Unit {
+        let _ = tr.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(0xFFFFFFFFL) }))
+      })
+    })
+    let _ = box.box(fn(bot_row : view::View) -> Unit {
+      let _ = bot_row.fill().row(view::Live::Is(true)).points(view::Live::Is(false))
+      let _ = bot_row.box(fn(bl : view::View) -> Unit {
+        let _ = bl.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(0x808080FFL) }))
+      })
+      let _ = bot_row.box(fn(br : view::View) -> Unit {
+        let _ = br.fill().row(view::Live::Is(true)).points(view::Live::Is(false))
+        let alphas : Array[Int64] = [0xFFFFFF00L, 0xFFFFFF33L, 0xFFFFFF66L, 0xFFFFFF99L, 0xFFFFFFCCL]
+        for rgba in alphas {
+          let _ = br.box(fn(step : view::View) -> Unit {
+            let _ = step.fill().points(view::Live::Is(false)).ground(view::Live::By(fn() { probe_color(rgba) }))
+          })
+        }
+      })
+    })
+  })
+}
 
 fn invoke_host(surface_id : Int, method : String, params_json : String) -> Unit {
   let req = next_req_id.v
@@ -65,6 +105,64 @@ pub fn zan_apply_desktop_press_rules() -> Unit {
   })
 }
 
+fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
+  if tex_probes_by_wid.length() > 0 {
+    match tex_probes_by_wid.get(wid) {
+      Some(probe_sig) =>
+        return fn(root : view::View) -> Unit {
+          build_tex_probe_view(root, probe_sig)
+        }
+      None => ()
+    }
+  }
+  if kind == "toast" {
+    let toast_sig = match toasts_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(ToastState::empty())
+        toasts_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      build_toast_view(root, toast_sig)
+    }
+  }
+  let store = match stores_by_wid.get(wid) {
+    Some(existing) => existing
+    None => {
+      let created = SidebarStore::new(
+        wid,
+        fn(method : String, params : String) -> Unit {
+          invoke_host(wid, method, params)
+        },
+        fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
+          c_zan_bridge_set_drag_rect(wid, x, y, w, h)
+        },
+      )
+      stores_by_wid[wid] = created
+      created
+    }
+  }
+  if kind == "overlay" {
+    fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      build_overlay_view(root, store)
+    }
+  } else if kind == "ntp" {
+    fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      build_ntp_view(root, store)
+    }
+  } else {
+    fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      build_sidebar_view(root, store)
+    }
+  }
+}
+
 fn ensure_embed_started() -> Unit {
   if embed_started.v {
     return
@@ -72,57 +170,7 @@ fn ensure_embed_started() -> Unit {
   embed_started.v = true
   host::install()
   zan_apply_desktop_press_rules()
-  ui::embed_start(
-    fn(wid : Int, kind : String) -> (view::View) -> Unit {
-      if kind == "toast" {
-        let toast_sig = match toasts_by_wid.get(wid) {
-          Some(existing) => existing
-          None => {
-            let created = signals::signal(ToastState::empty())
-            toasts_by_wid[wid] = created
-            created
-          }
-        }
-        return fn(root : view::View) -> Unit {
-          diagnostic_root(wid, root, kind)
-          build_toast_view(root, toast_sig)
-        }
-      }
-      let store = match stores_by_wid.get(wid) {
-        Some(existing) => existing
-        None => {
-          let created = SidebarStore::new(
-            wid,
-            fn(method : String, params : String) -> Unit {
-              invoke_host(wid, method, params)
-            },
-            fn(x : Double, y : Double, w : Double, h : Double) -> Unit {
-              c_zan_bridge_set_drag_rect(wid, x, y, w, h)
-            },
-          )
-          stores_by_wid[wid] = created
-          created
-        }
-      }
-      if kind == "overlay" {
-        fn(root : view::View) -> Unit {
-          diagnostic_root(wid, root, kind)
-          build_overlay_view(root, store)
-        }
-      } else if kind == "ntp" {
-        fn(root : view::View) -> Unit {
-          diagnostic_root(wid, root, kind)
-          build_ntp_view(root, store)
-        }
-      } else {
-        fn(root : view::View) -> Unit {
-          diagnostic_root(wid, root, kind)
-          build_sidebar_view(root, store)
-        }
-      }
-    },
-    theme=lg::ui_theme,
-  )
+  ui::embed_start(resolve_surface_builder, theme=lg::ui_theme)
   diagnostic_begin()
 }
 
@@ -159,12 +207,42 @@ pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
   wid
 }
 
+pub extern "C" fn zan_pion_attach_texture(
+  kind_cstr : Ptr,
+  pw : Int,
+  ph : Int,
+  scale : Double,
+  clear_bg : Int,
+) -> Int {
+  ensure_embed_started()
+  let kind = cstr_to_str(kind_cstr)
+  let wid = ui::embed_attach_texture(pw, ph, scale, kind, clear_bg=clear_bg != 0)
+  if wid <= 0 {
+    return -1
+  }
+  if kind == "tex_probe" && !tex_probes_by_wid.contains(wid) {
+    tex_probes_by_wid[wid] = signals::signal("srgb_probe")
+  }
+  wid
+}
+
 pub extern "C" fn zan_pion_container(surface_id : Int) -> Ptr {
   ui::embed_container(surface_id)
 }
 
 pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> Unit {
   let raw = cstr_to_str(json_cstr)
+  if tex_probes_by_wid.length() > 0 {
+    match tex_probes_by_wid.get(surface_id) {
+      Some(probe_sig) => {
+        ui::in_window(surface_id, fn() -> Unit {
+          probe_sig.set(raw)
+        })
+        return
+      }
+      None => ()
+    }
+  }
   match toasts_by_wid.get(surface_id) {
     Some(toast_sig) => {
       match parse_toast_only_json(raw) {
@@ -232,6 +310,9 @@ pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
   ui::embed_detach(surface_id)
   stores_by_wid.remove(surface_id)
   toasts_by_wid.remove(surface_id)
+  if tex_probes_by_wid.length() > 0 {
+    tex_probes_by_wid.remove(surface_id)
+  }
 }
 
 pub extern "C" fn zan_pion_tick() -> Unit {

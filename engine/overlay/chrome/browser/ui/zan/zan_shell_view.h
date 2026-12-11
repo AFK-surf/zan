@@ -35,6 +35,9 @@ class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;
 class ZanToastWidget;
+#if BUILDFLAG(IS_WIN)
+class ZanWinTextureProbeHost;
+#endif
 
 // Native GPU (Pion + Invar) sidebar container view. Also owns the window-scoped
 // native surfaces (floating Cmd+K / Settings overlay and Peek) so their
@@ -116,6 +119,9 @@ class ZanShellView : public views::View {
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
+#if BUILDFLAG(IS_WIN)
+  std::unique_ptr<ZanWinTextureProbeHost> win_texture_probe_;
+#endif
   bool needs_fallback_toolbar_ = false;
   base::WeakPtrFactory<ZanShellView> weak_factory_{this};
 };

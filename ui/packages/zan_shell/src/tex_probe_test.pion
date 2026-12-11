@@ -1,0 +1,73 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn has_drawn_ground(t : ui::Tester, expected_rgba : Int64) -> Bool {
+  for entry in t.drawn_words_found() {
+    let (d, _, _, _, _) = entry
+    if d.ground == expected_rgba {
+      return true
+    }
+  }
+  false
+}
+
+fn has_any_nonempty_words(t : ui::Tester) -> Bool {
+  for entry in t.drawn_words_found() {
+    let (_, _, _, w, _) = entry
+    if w.length() > 0 {
+      return true
+    }
+  }
+  false
+}
+
+test "deferred tex_probe builder mounts probe tree and updates on subsequent snapshots" {
+  // Simulate Invar's lazy builder contract (`embed.pion:72-90`):
+  // `zan_pion_attach_texture` registers `tex_probes_by_wid[wid]` and returns;
+  // the builder closure runs later on the first `in_window` / first frame with
+  // no call-stack flag active.
+  let wid = 7701
+  let probe_sig = signals::signal("srgb_probe")
+  tex_probes_by_wid[wid] = probe_sig
+  let builder = resolve_surface_builder(wid, "tex_probe")
+  let t = ui::Tester::tree(builder, w=240.0, h=160.0, theme=lg::ui_theme)
+  t.draw()
+  // Probe tree has no SidebarStore, zero text words, and draws srgb_probe colors.
+  debug_assert(!stores_by_wid.contains(wid), "tex_probe must not create a SidebarStore")
+  debug_assert(!has_any_nonempty_words(t), "tex_probe must not fall back to sidebar builder")
+  debug_assert(has_drawn_ground(t, 0x808080FFL), "initial srgb_probe mid-gray box drawn")
+  debug_assert(has_drawn_ground(t, 0xFFFFFF66L), "initial srgb_probe alpha ramp drawn")
+
+  // Subsequent snapshot updates mutate the same mounted probe tree's drawn grounds.
+  let cases : Array[(String, Int64)] = [
+    ("black", 0x000000FFL),
+    ("white", 0xFFFFFFFFL),
+    ("premul", 0xE0802080L),
+    ("srgb_probe", 0x808080FFL),
+  ]
+  for pair in cases {
+    let (pat, expected_rgba) = pair
+    match tex_probes_by_wid.get(wid) {
+      Some(sig) => sig.set(pat)
+      None => debug_assert(false, "tex_probe signal missing")
+    }
+    t.draw()
+    debug_assert(has_drawn_ground(t, expected_rgba), "mounted probe tree updated to expected ground")
+    debug_assert(!has_any_nonempty_words(t), "probe stays pure color tree after snapshot")
+  }
+  tex_probes_by_wid.remove(wid)
+}
+
+test "default-off sidebar builder stays unaffected when no tex_probe is attached" {
+  let wid = 7702
+  debug_assert(tex_probes_by_wid.length() == 0, "no tex_probe registered")
+  let builder = resolve_surface_builder(wid, "sidebar")
+  let t = ui::Tester::tree(builder, w=240.0, h=400.0, theme=lg::ui_theme)
+  t.draw()
+  debug_assert(stores_by_wid.contains(wid), "sidebar builder creates SidebarStore")
+  debug_assert(has_any_nonempty_words(t), "sidebar builder renders sidebar words")
+  debug_assert(tex_probes_by_wid.length() == 0, "sidebar attach leaves tex_probes_by_wid empty")
+  stores_by_wid.remove(wid)
+}

@@ -1,6 +1,7 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_INVAR_ABI_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_INVAR_ABI_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -28,6 +29,7 @@ extern "C" {
 #define ZAN_INVAR_CAP_OVERLAY_DELTA (1u << 0)
 #define ZAN_INVAR_CAP_HOST_PUMP (1u << 1)
 #define ZAN_INVAR_CAP_SITE_ICON (1u << 2)
+#define ZAN_INVAR_CAP_TEXTURE_SURFACE (1u << 3)
 
 typedef struct ZanInvarRect {
   float x;
@@ -35,6 +37,11 @@ typedef struct ZanInvarRect {
   float w;
   float h;
 } ZanInvarRect;
+
+typedef void (*zan_invar_texture_ready_fn)(void* host_ctx, int32_t surface_id,
+                                           int32_t slot_idx, void* nt_handle,
+                                           uint64_t gen, int32_t pw, int32_t ph,
+                                           uint64_t frame_serial);
 
 typedef struct ZanInvarHostVtable {
   uint32_t struct_size;
@@ -51,12 +58,33 @@ typedef struct ZanInvarHostVtable {
   void (*on_unhandled_key)(void* host_ctx, uint32_t key_code, uint32_t mods);
 } ZanInvarHostVtable;
 
+// Extended host vtable for headless DXGI shared-texture surfaces.
+typedef struct ZanInvarTextureVtable {
+  uint32_t struct_size;
+  uint32_t reserved;
+  ZanInvarHostVtable base;
+  zan_invar_texture_ready_fn on_texture_ready;
+} ZanInvarTextureVtable;
+
 typedef int32_t (*zan_invar_init_fn)(uint32_t abi_version);
 typedef int32_t (*zan_invar_attach_fn)(const char* surface_kind,
                                        uint32_t kind_len,
                                        int32_t clear_bg,
                                        const ZanInvarHostVtable* vtable,
                                        void* host_ctx);
+typedef int32_t (*zan_invar_attach_texture_fn)(
+    const char* surface_kind, uint32_t kind_len, int32_t pw, int32_t ph,
+    double scale, int32_t clear_bg, uint32_t expected_luid_low,
+    int32_t expected_luid_high, const ZanInvarTextureVtable* vtable,
+    void* host_ctx);
+typedef void (*zan_invar_resize_texture_fn)(int32_t surface_id, int32_t pw,
+                                            int32_t ph, double scale);
+typedef void (*zan_invar_set_texture_visible_fn)(int32_t surface_id,
+                                                 int32_t visible);
+typedef int32_t (*zan_invar_release_texture_slot_fn)(int32_t surface_id,
+                                                     int32_t slot_idx,
+                                                     uint64_t gen,
+                                                     uint64_t frame_serial);
 typedef void* (*zan_invar_native_view_fn)(int32_t surface_id);
 typedef void (*zan_invar_push_snapshot_fn)(int32_t surface_id,
                                            const char* json,
