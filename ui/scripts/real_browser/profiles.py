@@ -12,6 +12,8 @@ import time
 
 import websocket
 
+import favorites
+
 from crashpad import environment, no_dumps, verify_handler
 
 NAME = "BrowserProfile"
@@ -282,6 +284,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)
         with launch(exe, profile, lib) as browser:
+            favorite = favorites.save(browser, until)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
@@ -303,6 +306,10 @@ def main():
                 raise RuntimeError("Deleted Profile returned in Settings after restart")
             check_active_profile_path(browser, "Default")
             browser.check("post-delete restart and surviving Profile")
+            favorites.reopen_and_remove(browser, favorite, until)
+        remaining = favorites.records(profile)
+        if remaining is None or any(f["id"] == favorite["id"] for f in remaining):
+            raise AssertionError("Favorite removal did not survive shutdown")
     # Run the original shell mount, scoped New Tab and web navigation checks
     # against the very same binary and UI library used by the profile cases.
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
