@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -46,6 +47,7 @@
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/browser/ui/zan/zan_download_observer.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_extension_actions.h"
 #include "chrome/browser/ui/zan/zan_favicon_policy.h"
@@ -349,6 +351,14 @@ std::pair<content::WebContents*, BrowserWindowInterface*> ReopenUrlInProfile(
   return {nullptr, nullptr};
 }
 
+std::optional<uint32_t> ParseDownloadIdParam(const base::DictValue& params) {
+  const std::optional<double> raw = params.FindDouble("id");
+  if (!raw || !std::isfinite(*raw) || *raw < 1.0 ||
+      *raw > static_cast<double>(std::numeric_limits<uint32_t>::max()) ||
+      std::floor(*raw) != *raw) return std::nullopt;
+  return static_cast<uint32_t>(*raw);
+}
+
 void OnDeleteProfileSurvivorLoaded(std::string deleted_pid,
                                    bool had_open_host,
                                    Profile* survivor) {
@@ -454,6 +464,9 @@ ZanInvarSidebar::~ZanInvarSidebar() {
     extensions_bridge_->CloseActivePopup(
         shell_view_ ? shell_view_->GetExtensionPopupAnchor() : nullptr);
     extensions_bridge_->Reset();
+  }
+  if (download_observer_) {
+    download_observer_->Reset();
   }
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;
@@ -976,6 +989,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   RefreshSharedStoreState();
   SyncAllOpenTabFavicons();
   SyncExtensionsBridge();
+  SyncDownloadObserver();
   PushSnapshot();
 }
 
@@ -1111,6 +1125,7 @@ bool ZanInvarSidebar::Init() {
   SyncAllOpenTabFavicons();
   PrefetchStoredFavicons();
   SyncExtensionsBridge();
+  SyncDownloadObserver();
   RefreshUpdateStatusAsync();
   update_status_poll_timer_.Start(
       FROM_HERE, base::Minutes(5),
@@ -1158,6 +1173,7 @@ bool ZanInvarSidebar::OnAddedToWidget() {
   SyncAllOpenTabFavicons();
   PrefetchStoredFavicons();
   SyncExtensionsBridge();
+  SyncDownloadObserver();
   PushSnapshot();
   return true;
 }
@@ -2325,6 +2341,21 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     return;
   }
 
+  if (method == "openDownloadItem" || method == "showDownloadInFolder" ||
+      method == "cancelDownload" || method == "pauseDownload" ||
+      method == "resumeDownload") {
+    const std::optional<uint32_t> download_id = ParseDownloadIdParam(params);
+    if (!download_id.has_value()) {
+      Reply(reply_surface_id, req_id, false, base::Value("invalid_download_id"));
+      return;
+    }
+    if (!download_observer_) SyncDownloadObserver();
+    const bool ok = download_observer_->PerformAction(method, *download_id);
+    Reply(reply_surface_id, req_id, ok,
+          ok ? base::Value(true) : base::Value("download_action_failed"));
+    return;
+  }
+
   if (method == "getUpdateStatus") {
     RefreshUpdateStatusAsync();
     Reply(reply_surface_id, req_id, true,
@@ -3489,6 +3520,43 @@ void ZanInvarSidebar::OnExtensionsChanged() {
   }
 }
 
+void ZanInvarSidebar::SyncDownloadObserver() {
+  if (!download_observer_) {
+    download_observer_ = std::make_unique<ZanDownloadObserver>(
+        base::BindRepeating(&ZanInvarSidebar::OnDownloadsChanged,
+                            weak_factory_.GetWeakPtr()),
+        base::BindRepeating(&ZanInvarSidebar::OnDownloadToast,
+                            weak_factory_.GetWeakPtr()));
+  }
+  BrowserWindowInterface* active_browser = GetActiveBrowser();
+  download_observer_->SetProfile(active_browser ? active_browser->GetProfile()
+                                                : nullptr);
+}
+
+void ZanInvarSidebar::OnDownloadsChanged() {
+  if (surface_id_ > 0) PushSnapshot();
+}
+
+bool ZanInvarSidebar::IsActiveHostWindow() const {
+  if (!shell_view_ || !browser_) return false;
+  views::Widget* host_widget = shell_view_->GetWidget();
+  if (!host_widget || host_widget->IsClosed() || !host_widget->IsVisible()) {
+    return false;
+  }
+  if (host_widget->IsActive()) return true;
+  if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
+    if (ZanWindowGroup* group = mgr->GetGroupForHost(browser_)) {
+      views::Widget* mw = group->GetActiveMemberWidget();
+      if (mw && !mw->IsClosed() && mw->IsVisible() && mw->IsActive()) return true;
+    }
+  }
+  return false;
+}
+
+void ZanInvarSidebar::OnDownloadToast(const std::string& message) {
+  if (!message.empty() && IsActiveHostWindow()) shell_view_->ShowToast(message);
+}
+
 void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,
                                          uint32_t /*mods*/) {
   // Host-level Cmd+K/T/W/L shortcuts pass through AppKit's performKeyEquivalent
@@ -3774,6 +3842,13 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
     (void)ext_icon_pushed;
 #endif
   }
+  if (download_observer_) {
+    snap.Set("downloads", download_observer_->BuildSnapshotDict());
+  } else {
+    base::DictValue dl;
+    dl.Set("activeCount", 0); dl.Set("aggregatePercent", -1); dl.Set("items", base::ListValue());
+    snap.Set("downloads", std::move(dl));
+  }
   return snap;
 }
 
@@ -3808,6 +3883,9 @@ void ZanInvarSidebar::DetachSurface() {
     extensions_bridge_->CloseActivePopup(
         shell_view_ ? shell_view_->GetExtensionPopupAnchor() : nullptr);
     extensions_bridge_->Reset();
+  }
+  if (download_observer_) {
+    download_observer_->Reset();
   }
   cached_omnibox_profile_id_.clear();
   cached_omnibox_seq_ = 0;

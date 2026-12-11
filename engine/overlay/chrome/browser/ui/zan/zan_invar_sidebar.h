@@ -46,6 +46,7 @@ class NativeViewHost;
 
 namespace zan {
 
+class ZanDownloadObserver;
 class ZanExtensionsBridge;
 class ZanOmniboxSession;
 class ZanShellView;
@@ -206,6 +207,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
                         base::ListValue matches);
   void SyncExtensionsBridge();
   void OnExtensionsChanged();
+  void SyncDownloadObserver();
+  void OnDownloadsChanged();
+  void OnDownloadToast(const std::string& message);
+  bool IsActiveHostWindow() const;
 
   void HandleInvokeJson(uint64_t req_id,
                         int32_t reply_surface_id,
@@ -290,6 +295,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::CancelableTaskTracker favicon_task_tracker_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;
+  std::unique_ptr<ZanDownloadObserver> download_observer_;
   std::string cached_omnibox_profile_id_;
   uint64_t cached_omnibox_seq_ = 0;
   std::string cached_omnibox_query_;
