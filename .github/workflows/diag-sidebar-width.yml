@@ -17,7 +17,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          ref: 8a8954630a2663aae84d0a194982c16cdb287aac
+          ref: e28367e49320d2bb0b974cef8a59dc13800859de
 
       - name: Load pinned Pion & Invar revisions
         id: deps
