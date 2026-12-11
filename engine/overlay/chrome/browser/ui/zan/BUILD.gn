@@ -21,6 +21,7 @@ source_set("crash_recovery") {
 source_set("session_placement") {
   public = [ "zan_session_placement.h" ]
   sources = [ "zan_session_placement.cc" ]
+  public_deps = [ ":zan_hooks" ]
   deps = [
     "//base",
     "//chrome/browser/profiles:profile",
@@ -62,6 +63,7 @@ source_set("zan_hooks") {
   ]
   deps = [
     "//chrome/app:command_ids",
+    "//chrome/browser/headless",
     "//chrome/browser/ui:unload_controller",
     "//chrome/browser/ui/browser_window",
     "//url",

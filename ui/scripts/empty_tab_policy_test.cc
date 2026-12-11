@@ -882,6 +882,150 @@ void TestRouteDHostVisibilityOwnership() {
       /*has_web_contents=*/false, /*web_view_is_placeholder=*/false));
 }
 
+// 7. Startup & OpenEmptyWindow empty-placeholder eligibility:
+//    suppresses synthetic default NTP at source (DetermineStartupTabs /
+//    RestoreOrCreateBrowser) while preserving user-configured startup prefs
+//    (including explicit chrome://newtab/), pinned tabs, plain `--headless`,
+//    non-normal (app/PWA/DevTools) windows, and active-tab overwrites.
+void TestStartupAndNewWindowEmptyPlaceholderPolicy() {
+  // Source-level suppression of synthetic NTP:
+  assert(zan::ShouldSuppressSyntheticStartupNtp(/*shell_enabled=*/true,
+                                                /*is_headless=*/false));
+  assert(!zan::ShouldSuppressSyntheticStartupNtp(/*shell_enabled=*/false,
+                                                 /*is_headless=*/false));
+  // Plain `--headless` mode MUST NOT suppress synthetic NTP.
+  assert(!zan::ShouldSuppressSyntheticStartupNtp(/*shell_enabled=*/true,
+                                                 /*is_headless=*/true));
+
+  // Replay DetermineStartupTabs + OpenTabsInBrowser for two key cases:
+  auto simulate_startup = [](bool shell_enabled, bool is_normal,
+                             bool is_headless, bool overwrite,
+                             const std::vector<std::string>& prefs_urls,
+                             const std::vector<std::string>& pinned_urls) {
+    std::vector<std::string> tabs = prefs_urls;
+    const bool prefs_originally_empty = prefs_urls.empty();
+    if (prefs_originally_empty &&
+        !zan::ShouldSuppressSyntheticStartupNtp(shell_enabled, is_headless)) {
+      tabs.push_back("chrome://newtab/");
+    }
+    for (const auto& p : pinned_urls) {
+      tabs.push_back(p);
+    }
+    if (tabs.empty()) {
+      tabs.push_back(
+          zan::ShouldSuppressSyntheticStartupNtp(shell_enabled, is_headless)
+              ? ""
+              : "chrome://newtab/");
+    }
+    std::vector<std::string> opened;
+    for (const auto& u : tabs) {
+      if (zan::ShouldSkipSyntheticStartupSentinel(shell_enabled, is_normal,
+                                                  is_headless, overwrite,
+                                                  u.empty())) {
+        continue;
+      }
+      opened.push_back(u);
+    }
+    if (opened.empty()) {
+      opened.push_back(zan::ShouldUseEmptyPlaceholderForEmptyBrowser(
+                           shell_enabled, is_normal, is_headless)
+                           ? "<placeholder>"
+                           : "chrome://newtab/");
+    }
+    return opened;
+  };
+
+  // 7a. Default startup, no pinned tabs -> sole invisible placeholder.
+  {
+    const auto opened = simulate_startup(true, true, false, false, {}, {});
+    assert(opened.size() == 1 && opened[0] == "<placeholder>");
+  }
+  // 7b. Default startup + 1 pinned tab -> pinned tab ONLY, zero Google NTP.
+  {
+    const auto opened = simulate_startup(true, true, false, false, {},
+                                         {"https://pinned.example/"});
+    assert(opened.size() == 1 && opened[0] == "https://pinned.example/");
+  }
+  // 7c. User manually configured `[https://example.org/, chrome://newtab/]` ->
+  //     BOTH user-configured tabs preserved (zero dropped tabs!).
+  {
+    const auto opened = simulate_startup(
+        true, true, false, false,
+        {"https://example.org/", "chrome://newtab/"}, {});
+    assert(opened.size() == 2 && opened[0] == "https://example.org/" &&
+           opened[1] == "chrome://newtab/");
+  }
+  // 7d. Plain `--headless` -> keeps standard chrome://newtab/.
+  {
+    const auto opened = simulate_startup(true, true, true, false, {}, {});
+    assert(opened.size() == 1 && opened[0] == "chrome://newtab/");
+  }
+  // 7e. Non-normal (App/PWA/DevTools) window -> keeps standard fallback.
+  {
+    const auto opened = simulate_startup(true, false, false, false, {}, {});
+    assert(opened.size() == 1 && opened[0] == "");
+  }
+  // 7f. Empty browser fallback (`OpenEmptyWindow` / `count() == 0`):
+  assert(zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, true, false));
+  assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(false, true, false));
+  assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, false, false));
+  assert(!zan::ShouldUseEmptyPlaceholderForEmptyBrowser(true, true, true));
+
+  // 7g. SessionRestoreImpl::FinishedTabCreation(false, false, ...) replay when
+  //     always_create_tabbed_browser_ == true (Continue where you left off with
+  //     no restorable normal windows, returning a non-null browser to
+  //     RestoreOrCreateBrowser):
+  auto simulate_empty_session_restore =
+      [](bool shell_enabled, bool is_normal, bool is_headless,
+         bool whats_new_enabled, std::vector<std::string> startup_tabs) {
+        const std::string kWhatsNew = "chrome://whats-new/";
+        if (startup_tabs.empty() ||
+            (startup_tabs.size() == 1 && whats_new_enabled &&
+             startup_tabs[0] == kWhatsNew)) {
+          if (!zan::ShouldSuppressSyntheticStartupNtp(shell_enabled,
+                                                      is_headless)) {
+            startup_tabs.push_back("chrome://newtab/");
+          }
+        }
+        std::vector<std::string> tabs;
+        for (const auto& url : startup_tabs) {
+          if (url == kWhatsNew) {
+            // StartWhatsNewFetch(browser); continue; (no synchronous tab)
+            continue;
+          }
+          tabs.push_back(url);
+        }
+        if (tabs.empty() && zan::ShouldUseEmptyPlaceholderForEmptyBrowser(
+                                shell_enabled, is_normal, is_headless)) {
+          tabs.push_back("<placeholder>");
+        }
+        return tabs;
+      };
+
+  // Empty restore on normal desktop Zan -> non-null window with sole placeholder, zero NTP.
+  {
+    const auto tabs = simulate_empty_session_restore(true, true, false, true, {});
+    assert(tabs.size() == 1 && tabs[0] == "<placeholder>");
+  }
+  // Empty restore with What's New only -> zero synchronous NTP, placeholder seeded before Show().
+  {
+    const auto tabs = simulate_empty_session_restore(
+        true, true, false, true, {"chrome://whats-new/"});
+    assert(tabs.size() == 1 && tabs[0] == "<placeholder>");
+  }
+  // Empty restore with CLI/user URL -> opens real URL, no placeholder.
+  {
+    const auto tabs = simulate_empty_session_restore(
+        true, true, false, true, {"https://example.org/"});
+    assert(tabs.size() == 1 && tabs[0] == "https://example.org/");
+  }
+  // Empty restore under plain `--headless` -> keeps upstream chrome://newtab/.
+  {
+    const auto tabs = simulate_empty_session_restore(true, true, true, true, {});
+    assert(tabs.size() == 1 && tabs[0] == "chrome://newtab/");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -891,9 +1035,11 @@ int main() {
   TestGuardBoundaryAndInPlacePromotion();
   TestWindowVariantsAndPinnedTabs();
   TestRouteDHostVisibilityOwnership();
+  TestStartupAndNewWindowEmptyPlaceholderPolicy();
   std::puts(
-      "empty_tab_policy_test: PASS (6 contract suites, CloseTabs + "
+      "empty_tab_policy_test: PASS (7 contract suites, CloseTabs + "
       "OnWindowClosing + async beforeunload + M160 guard/promotion + foreign "
-      "handle + WeakPtr<Browser> cleanup + Route D visibility ownership)");
+      "handle + WeakPtr<Browser> cleanup + Route D visibility ownership + "
+      "startup/new-window placeholder)");
   return 0;
 }

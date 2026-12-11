@@ -18,18 +18,18 @@ const APPLY_PATCH_MARKERS = Object.fromEntries(
 const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/tabs/tab_strip_model.h": "// ZAN_TAB_LIFECYCLE\n",
   "chrome/browser/ui/navigator/browser_navigator.cc": "// ZAN_RELATED_TAB\n",
-  "chrome/browser/ui/browser_commands.cc": "// ZAN_BACK_WITHOUT_HISTORY\n",
+  "chrome/browser/ui/browser_commands.cc": "// ZAN_OPEN_EMPTY_WINDOW_PLACEHOLDER_V1\n",
   "chrome/browser/ui/browser_tabrestore.cc": "// ZAN_BIND_RESTORED_TAB\n",
   "chrome/browser/sessions/session_service_base.cc": "// ZAN_REBUILD_SESSION_PLACEMENT\n",
-  "chrome/browser/sessions/session_restore.cc": "// ZAN_READ_SESSION_PLACEMENT\n",
+  "chrome/browser/sessions/session_restore.cc": "// ZAN_SESSION_RESTORE_EMPTY_PLACEHOLDER_V1\n",
   "base/check.cc": "// ZAN_RELEASE_DUMP_SEVERITY\n",
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
-  "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:crash_recovery"\n',
+  "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_RECOVERY_PROMPTS_V3\n",
-  "chrome/browser/ui/startup/startup_browser_creator_impl.cc": "// ZAN_NATIVE_CRASH_STARTUP\n",
+  "chrome/browser/ui/startup/startup_browser_creator_impl.cc": "// ZAN_STARTUP_EMPTY_PLACEHOLDER_V1\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
-  "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:session_placement"\n',
+  "chrome/browser/ui/BUILD.gn": "# ZAN_UI_BUILD_GN_V2\n",
   "chrome/browser/ui/tabs/BUILD.gn": "# ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1\n",
   "chrome/browser/ui/tabs/tab_strip_model.cc": "// ZAN_KEEP_WINDOW_ON_LAST_TAB_CLOSE_V1\n",
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
@@ -562,6 +562,20 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app, bool is_post_cras
       (behavior == BrowserOpenBehavior::USE_EXISTING_AND_OVERWRITE_ACTIVE_TAB
            ? (TabOverWrite::kYes)
            : (TabOverWrite::kNo)));
+  bool first_tab = true;
+  bool process_headless_commands = headless::ShouldProcessHeadlessCommands();
+  for (auto& tab : tabs) {
+  }
+    if (!browser->GetTabStripModel()->count()) {
+      chrome::AddTabAt(browser, GURL(), -1, true);
+    } else {
+      browser->GetTabStripModel()->ActivateTabAt(0);
+    }
+    return {StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())}),
+            launch_result};
+    if (prefs_tabs_originally_empty) {
+      AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
+    }
 `;
   const outputs = [];
   for (const initial of [coldInfobar, mainPatchedInfobar, v1PatchedInfobar]) {
@@ -1835,7 +1849,17 @@ test("session journal rebuild and restore cover native window and per-tab extra 
         'tab.user_agent_override, tab.extra_data,\n          true /* from_session_restore */, std::nullopt);\n' +
         '    // Apply the stored group.\n' +
         '        tab.extra_data, true /* from_session_restore */, is_active_browser);\n' +
-        '      // 2. Track TYPE_NORMAL browsers.\n',
+        '      // 2. Track TYPE_NORMAL browsers.\n' +
+        '      if (startup_tabs_.empty() ||\n' +
+        '          (startup_tabs_.size() == 1 && whats_new::IsEnabled() &&\n' +
+        '           startup_tabs_[0].url == whats_new::GetWebUIStartupURL())) {\n' +
+        '        // No tab browsers were created and no URLs were supplied on the command\n' +
+        '        // line, or only the What\'s New page is specified at startup and may or\n' +
+        '        // may not add a tab. Open the new tab page.\n' +
+        '        startup_tabs_.emplace_back(chrome::ChromeUINewTabURLAsGURL());\n' +
+        '      }\n' +
+        '      AppendURLsToBrowser(browser, startup_tabs_);\n' +
+        '      browser->GetWindow()->Show();\n',
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
@@ -1992,7 +2016,8 @@ test("native lifecycle hooks preserve explicit position, selected tabs, split su
   }
       // The navigation should insert a new tab into the target Browser.
       strip->AddTab(std::move(tab_to_insert), params->tabstrip_index);`,
-    [commands]: `bool CanGoBack(content::WebContents* web_contents) {
+    [commands]: `#include "chrome/browser/ui/browser_commands.h"
+bool CanGoBack(content::WebContents* web_contents) {
   return chromium_can_go_back;
 }
   // If no regular back navigation, check for back-to-opener.
@@ -2004,7 +2029,12 @@ void GoBack(BrowserWindowInterface* browser,
     web_contents->GetController().GoBack();
     return;
   }
-  // If no regular back navigation, try back-to-opener.`,
+  // If no regular back navigation, try back-to-opener.
+  // Startup tabs could be created during browser creation. Add an empty tab
+  // only if no tabs are created.
+  if (browser->GetTabStripModel()->empty()) {
+    AddTabAt(browser, GURL(), -1, true);
+  }`,
   });
   try {
     runApply(dir);
@@ -2019,6 +2049,126 @@ void GoBack(BrowserWindowInterface* browser,
     const back = read(commands);
     assert.match(back, /disposition != ui::mojom::WindowOpenDisposition::kCurrentTab[\s\S]*?return;[\s\S]*?GetTabAndRevertIfNecessary/);
     assert.match(back, /GetController\(\)\.GoBack\(\);\s+return;\s+}[\s\S]*?BackWithoutHistory\(web_contents, true\)/);
+    assert.doesNotMatch(runApply(dir), /^patched:/m);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("startup and OpenEmptyWindow empty-placeholder patches are cold-applicable and 2x idempotent", () => {
+  const coldStartupBuild = `    deps += [
+      ":startup_tab",
+      "//apps",
+    ]`;
+  const coldStartupImpl = `#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
+  SessionRestore::BehaviorBitmask restore_options =
+      restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
+  bool first_tab = true;
+  bool process_headless_commands = headless::ShouldProcessHeadlessCommands();
+  for (auto& tab : tabs) {
+    Navigate(&params);
+  }
+    if (!browser->GetTabStripModel()->count()) {
+      chrome::AddTabAt(browser, GURL(), -1, true);
+    } else {
+      browser->GetTabStripModel()->ActivateTabAt(0);
+    }
+    return {StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())}),
+            launch_result};
+    if (prefs_tabs_originally_empty) {
+      AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
+    }
+      (tabs.empty()
+           ? StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())})
+           : tabs),
+`;
+  const coldUiBuild = `  source_set("browser_command_controller_impl") {
+    sources = [ "browser_command_controller.cc" ]
+    public_deps = [ ":browser_command_controller" ]
+    deps = [
+    ]
+  }
+  source_set("browser_tabrestore") {
+    public = [ "browser_tabrestore.h" ]
+    public_deps = [
+    ]
+  }
+  source_set("browser_commands_impl") {
+    sources = [ "browser_commands.cc" ]
+    public_deps = [ ":browser_commands" ]
+    deps = [
+    ]
+  }
+`;
+  const coldCommands = `#include "chrome/browser/ui/browser_commands.h"
+bool CanGoBack(content::WebContents* web_contents) {
+  return chromium_can_go_back;
+}
+  // If no regular back navigation, check for back-to-opener.
+void GoBack(BrowserWindowInterface* browser,
+            ui::mojom::WindowOpenDisposition disposition) {
+  auto* tab = GetTabAndRevertIfNecessary(browser, disposition);
+}
+  // If no regular back navigation, try back-to-opener.
+  // Startup tabs could be created during browser creation. Add an empty tab
+  // only if no tabs are created.
+  if (browser->GetTabStripModel()->empty()) {
+    AddTabAt(browser, GURL(), -1, true);
+  }
+`;
+  const coldSessionRestore = `#include "chrome/browser/sessions/session_restore.h"
+    WebContents* web_contents;
+    if (disposition ==
+tab.user_agent_override, tab.extra_data,
+          true /* from_session_restore */);
+tab.user_agent_override, tab.extra_data,
+          true /* from_session_restore */, std::nullopt);
+    // Apply the stored group.
+        tab.extra_data, true /* from_session_restore */, is_active_browser);
+      // 2. Track TYPE_NORMAL browsers.
+      if (startup_tabs_.empty() ||
+          (startup_tabs_.size() == 1 && whats_new::IsEnabled() &&
+           startup_tabs_[0].url == whats_new::GetWebUIStartupURL())) {
+        // No tab browsers were created and no URLs were supplied on the command
+        // line, or only the What's New page is specified at startup and may or
+        // may not add a tab. Open the new tab page.
+        startup_tabs_.emplace_back(chrome::ChromeUINewTabURLAsGURL());
+      }
+      AppendURLsToBrowser(browser, startup_tabs_);
+      browser->GetWindow()->Show();
+`;
+  const dir = createFixtureTree({
+    ...APPLY_PATCH_MARKERS,
+    "chrome/browser/ui/startup/BUILD.gn": coldStartupBuild,
+    "chrome/browser/ui/startup/startup_browser_creator_impl.cc": coldStartupImpl,
+    "chrome/browser/ui/BUILD.gn": coldUiBuild,
+    "chrome/browser/ui/browser_commands.cc": coldCommands,
+    "chrome/browser/sessions/session_restore.cc": coldSessionRestore,
+  });
+  try {
+    runApply(dir);
+    const read = (rel) => fs.readFileSync(path.join(dir, rel), "utf8");
+    const sb = read("chrome/browser/ui/startup/BUILD.gn");
+    const si = read("chrome/browser/ui/startup/startup_browser_creator_impl.cc");
+    const ub = read("chrome/browser/ui/BUILD.gn");
+    const bc = read("chrome/browser/ui/browser_commands.cc");
+    const sr = read("chrome/browser/sessions/session_restore.cc");
+
+    assert.ok(sb.includes('"//chrome/browser/ui/zan:zan_hooks"'));
+    assert.ok(si.includes("ZAN_STARTUP_EMPTY_PLACEHOLDER_V1"));
+    assert.ok(si.includes("zan::ShouldSuppressSyntheticStartupNtp()"));
+    assert.ok(si.includes("zan::ShouldSkipSyntheticStartupSentinel("));
+    assert.ok(si.includes("zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)"));
+    assert.ok(ub.includes("ZAN_UI_BUILD_GN_V2"));
+    assert.ok(bc.includes("ZAN_OPEN_EMPTY_WINDOW_PLACEHOLDER_V1"));
+    assert.ok(bc.includes("zan::MarkAsEmptyPlaceholderTab(wc.get())"));
+    assert.ok(sr.includes("ZAN_SESSION_RESTORE_EMPTY_PLACEHOLDER_V1"));
+    assert.ok(sr.includes('#include "chrome/browser/ui/zan/zan_hooks.h"'));
+    assert.ok(sr.includes("zan::ShouldSuppressSyntheticStartupNtp()"));
+    assert.ok(sr.includes("zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)"));
+    assert.ok(sr.includes("zan::MarkAsEmptyPlaceholderTab(wc.get())"));
+
+    assert.doesNotMatch(runApply(dir), /^patched:/m);
     assert.doesNotMatch(runApply(dir), /^patched:/m);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

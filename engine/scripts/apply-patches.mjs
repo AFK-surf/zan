@@ -219,14 +219,25 @@ patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_
   )
 );
 
-patchFile("chrome/browser/ui/startup/BUILD.gn", '"//chrome/browser/ui/zan:crash_recovery"', (src) =>
-  replaceOnce(
-    src,
-    '    deps += [\n      ":startup_tab",\n      "//apps",',
-    '    deps += [\n      ":startup_tab",\n      "//apps",\n      "//chrome/browser/ui/zan:crash_recovery",\n      "//chrome/browser/ui/zan:zan_switches",',
-    "startup_build_gn:crash_recovery_dep"
-  )
-);
+patchFile("chrome/browser/ui/startup/BUILD.gn", '"//chrome/browser/ui/zan:zan_hooks"', (src) => {
+  let out = src;
+  if (!out.includes('"//chrome/browser/ui/zan:crash_recovery"')) {
+    out = replaceOnce(
+      out,
+      '    deps += [\n      ":startup_tab",\n      "//apps",',
+      '    deps += [\n      ":startup_tab",\n      "//apps",\n      "//chrome/browser/ui/zan:crash_recovery",\n      "//chrome/browser/ui/zan:zan_switches",\n      "//chrome/browser/ui/zan:zan_hooks",',
+      "startup_build_gn:crash_recovery_dep"
+    );
+  } else {
+    out = replaceOnce(
+      out,
+      '      "//chrome/browser/ui/zan:zan_switches",',
+      '      "//chrome/browser/ui/zan:zan_switches",\n      "//chrome/browser/ui/zan:zan_hooks",',
+      "startup_build_gn:zan_hooks_dep"
+    );
+  }
+  return out;
+});
 
 patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_RECOVERY_PROMPTS_V3", (src) => {
   let out = src;
@@ -294,12 +305,27 @@ patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_RECOVERY_P
     "infobar_utils:suppress_recovery_infobar");
 });
 
-patchFile("chrome/browser/ui/startup/startup_browser_creator_impl.cc", "ZAN_NATIVE_CRASH_STARTUP", (src) => {
-  let out = replaceOnce(src, '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"',
-    '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"\n#include "chrome/browser/ui/zan/zan_crash_recovery.h"',
-    "startup_browser_creator_impl:crash_recovery_include");
-  const anchor = "  SessionRestore::BehaviorBitmask restore_options =\n";
-  return replaceOnce(out, anchor, `  // ZAN_NATIVE_CRASH_STARTUP
+patchFile("chrome/browser/ui/startup/startup_browser_creator_impl.cc", "ZAN_STARTUP_EMPTY_PLACEHOLDER_V1", (src) => {
+  let out = src;
+  if (!out.includes('#include "chrome/browser/ui/zan/zan_crash_recovery.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"',
+      '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"\n#include "chrome/browser/ui/zan/zan_crash_recovery.h"',
+      "startup_browser_creator_impl:crash_recovery_include"
+    );
+  }
+  if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/zan/zan_crash_recovery.h"',
+      '#include "chrome/browser/ui/zan/zan_crash_recovery.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "content/public/browser/web_contents.h"',
+      "startup_browser_creator_impl:zan_hooks_include"
+    );
+  }
+  if (!out.includes("ZAN_NATIVE_CRASH_STARTUP")) {
+    const anchor = "  SessionRestore::BehaviorBitmask restore_options =\n";
+    out = replaceOnce(out, anchor, `  // ZAN_NATIVE_CRASH_STARTUP
   zan::CrashStartup zan_crash;
   if (is_post_crash_launch &&
       process_startup == chrome::startup::IsProcessStartup::kYes &&
@@ -317,6 +343,76 @@ patchFile("chrome/browser/ui/startup/startup_browser_creator_impl.cc", "ZAN_NATI
   }
 
 ` + anchor, "startup_browser_creator_impl:crash_recovery");
+  }
+  out = replaceOnce(
+    out,
+    "  for (auto& tab : tabs) {",
+    `  // ZAN_STARTUP_EMPTY_PLACEHOLDER_V1: skip synthetic empty-URL startup
+  // sentinels emitted when Zan suppresses Chromium's default NTP; user-configured
+  // startup URLs (including explicit chrome://newtab/) remain non-empty and untouched.
+  for (auto& tab : tabs) {
+    if (!process_headless_commands &&
+        zan::ShouldSkipSyntheticStartupSentinel(
+            browser, is_active_tab_overwrite == TabOverWrite::kYes,
+            tab.url.is_empty())) {
+      continue;
+    }`,
+    "startup_browser_creator_impl:empty_placeholder_skip_loop"
+  );
+  out = replaceOnce(
+    out,
+    `    if (!browser->GetTabStripModel()->count()) {
+      chrome::AddTabAt(browser, GURL(), -1, true);
+    } else {`,
+    `    if (!browser->GetTabStripModel()->count()) {
+      if (zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)) {
+        std::unique_ptr<content::WebContents> wc = content::WebContents::Create(
+            content::WebContents::CreateParams(profile_));
+        zan::MarkAsEmptyPlaceholderTab(wc.get());
+        browser->GetTabStripModel()->AppendWebContents(std::move(wc),
+                                                       /*foreground=*/true);
+      } else {
+        chrome::AddTabAt(browser, GURL(), -1, true);
+      }
+    } else {`,
+    "startup_browser_creator_impl:empty_placeholder_fallback"
+  );
+  out = replaceOnce(
+    out,
+    `    return {StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())}),
+            launch_result};`,
+    `    return {StartupTabs({StartupTab(
+                zan::ShouldSuppressSyntheticStartupNtp()
+                    ? GURL()
+                    : chrome::ChromeUINewTabURLAsGURL())}),
+            launch_result};`,
+    "startup_browser_creator_impl:suppress_incognito_crash_ntp"
+  );
+  out = replaceOnce(
+    out,
+    `    if (prefs_tabs_originally_empty) {
+      AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
+    }`,
+    `    if (prefs_tabs_originally_empty &&
+        !zan::ShouldSuppressSyntheticStartupNtp()) {
+      AppendTabs(provider.GetNewTabPageTabs(*command_line_, profile_), &tabs);
+    }`,
+    "startup_browser_creator_impl:suppress_synthetic_ntp"
+  );
+  out = replaceOnce(
+    out,
+    `      (tabs.empty()
+           ? StartupTabs({StartupTab(chrome::ChromeUINewTabURLAsGURL())})
+           : tabs),`,
+    `      (tabs.empty()
+           ? StartupTabs({StartupTab(
+                 zan::ShouldSuppressSyntheticStartupNtp()
+                     ? GURL()
+                     : chrome::ChromeUINewTabURLAsGURL())})
+           : tabs),`,
+    "startup_browser_creator_impl:suppress_empty_restore_ntp"
+  );
+  return out;
 });
 
 patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V6", (src) => {
@@ -1448,45 +1544,94 @@ patchFile("chrome/browser/ui/navigator/browser_navigator.cc", "ZAN_RELATED_TAB",
 ` + open, "lifecycle:related");
 });
 
-patchFile("chrome/browser/ui/browser_commands.cc", "ZAN_BACK_WITHOUT_HISTORY", (src) => {
-  const query = "bool CanGoBack(content::WebContents* web_contents) {";
-  let out = replaceOnce(src, query, query + `
+patchFile("chrome/browser/ui/browser_commands.cc", "ZAN_OPEN_EMPTY_WINDOW_PLACEHOLDER_V1", (src) => {
+  let out = src;
+  if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/browser_commands.h"',
+      '#include "chrome/browser/ui/browser_commands.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
+      "browser_commands:zan_hooks_include"
+    );
+  }
+  if (!out.includes("ZAN_BACK_WITHOUT_HISTORY")) {
+    const query = "bool CanGoBack(content::WebContents* web_contents) {";
+    out = replaceOnce(out, query, query + `
   if (auto available = zan::TabLifecycle::BackWithoutHistory(web_contents, false)) {
     return *available || (web_contents && web_contents->GetController().CanGoBack());
   }  // ZAN_BACK_WITHOUT_HISTORY`, "lifecycle:can_back");
-  const button = "  // If no regular back navigation, check for back-to-opener.";
-  out = replaceOnce(out, button, `  if (auto available = zan::TabLifecycle::BackWithoutHistory(web_contents, false)) {
+    const button = "  // If no regular back navigation, check for back-to-opener.";
+    out = replaceOnce(out, button, `  if (auto available = zan::TabLifecycle::BackWithoutHistory(web_contents, false)) {
     return *available;
   }
 ` + button, "lifecycle:back_button");
-  const command = `void GoBack(BrowserWindowInterface* browser,
+    const command = `void GoBack(BrowserWindowInterface* browser,
             ui::mojom::WindowOpenDisposition disposition) {`;
-  out = replaceOnce(out, command, command + `
+    out = replaceOnce(out, command, command + `
   auto* current = browser->GetTabStripModel()->GetActiveWebContents();
   if (current && disposition != ui::mojom::WindowOpenDisposition::kCurrentTab &&
       !current->GetController().CanGoBack() &&
       zan::TabLifecycle::BackWithoutHistory(current, false).has_value()) {
     return;
   }`, "lifecycle:modified_back");
-  const back = "  // If no regular back navigation, try back-to-opener.";
-  return replaceOnce(out, back, `  if (zan::TabLifecycle::BackWithoutHistory(web_contents, true).has_value()) {
+    const back = "  // If no regular back navigation, try back-to-opener.";
+    out = replaceOnce(out, back, `  if (zan::TabLifecycle::BackWithoutHistory(web_contents, true).has_value()) {
     return;
   }
 ` + back, "lifecycle:back");
+  }
+  out = replaceOnce(
+    out,
+    `  // Startup tabs could be created during browser creation. Add an empty tab
+  // only if no tabs are created.
+  if (browser->GetTabStripModel()->empty()) {
+    AddTabAt(browser, GURL(), -1, true);
+  }`,
+    `  // Startup tabs could be created during browser creation. Add an empty tab
+  // only if no tabs are created.
+  // ZAN_OPEN_EMPTY_WINDOW_PLACEHOLDER_V1: seed fresh normal Zan windows with
+  // the invisible empty placeholder instead of loading chrome://newtab/.
+  if (browser->GetTabStripModel()->empty()) {
+    if (zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)) {
+      std::unique_ptr<content::WebContents> wc = content::WebContents::Create(
+          content::WebContents::CreateParams(profile));
+      zan::MarkAsEmptyPlaceholderTab(wc.get());
+      browser->GetTabStripModel()->AppendWebContents(std::move(wc),
+                                                     /*foreground=*/true);
+    } else {
+      AddTabAt(browser, GURL(), -1, true);
+    }
+  }`,
+    "browser_commands:open_empty_window_placeholder"
+  );
+  return out;
 });
 
-patchFile("chrome/browser/ui/BUILD.gn", '"//chrome/browser/ui/zan:session_placement"', (src) => {
-  const out = replaceOnce(
-    src,
-    '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [',
-    '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [\n      "//chrome/browser/ui/zan:zan_hooks",',
-    "ui_build_gn:command_controller_zan_hooks"
+patchFile("chrome/browser/ui/BUILD.gn", "ZAN_UI_BUILD_GN_V2", (src) => {
+  let out = src;
+  if (!out.includes('source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [\n      "//chrome/browser/ui/zan:zan_hooks",')) {
+    out = replaceOnce(
+      out,
+      '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [',
+      '  source_set("browser_command_controller_impl") {\n    sources = [ "browser_command_controller.cc" ]\n    public_deps = [ ":browser_command_controller" ]\n    deps = [\n      "//chrome/browser/ui/zan:zan_hooks",',
+      "ui_build_gn:command_controller_zan_hooks"
+    );
+  }
+  if (!out.includes('"//chrome/browser/ui/zan:session_placement"')) {
+    out = replaceOnce(
+      out,
+      'public = [ "browser_tabrestore.h" ]\n    public_deps = [',
+      'public = [ "browser_tabrestore.h" ]\n    public_deps = [\n      "//chrome/browser/ui/zan:session_placement",',
+      "ui_build_gn:browser_tabrestore_placement"
+    );
+  }
+  out = replaceOnce(
+    out,
+    '  source_set("browser_commands_impl") {\n    sources = [ "browser_commands.cc" ]\n    public_deps = [ ":browser_commands" ]\n    deps = [',
+    '  # ZAN_UI_BUILD_GN_V2\n  source_set("browser_commands_impl") {\n    sources = [ "browser_commands.cc" ]\n    public_deps = [ ":browser_commands" ]\n    deps = [\n      "//chrome/browser/ui/zan:zan_hooks",',
+    "ui_build_gn:browser_commands_zan_hooks"
   );
-  // Browser session restore consumers already depend on :browser_tabrestore.
-  return replaceOnce(out,
-    'public = [ "browser_tabrestore.h" ]\n    public_deps = [',
-    'public = [ "browser_tabrestore.h" ]\n    public_deps = [\n      "//chrome/browser/ui/zan:session_placement",',
-    "ui_build_gn:browser_tabrestore_placement");
+  return out;
 });
 
 patchFile("chrome/browser/sessions/session_service_base.cc", "ZAN_REBUILD_SESSION_PLACEMENT", (src) => {
@@ -1508,31 +1653,82 @@ patchFile("chrome/browser/sessions/session_service_base.cc", "ZAN_REBUILD_SESSIO
 ` + window, "session_service_base:window_space");
 });
 
-patchFile("chrome/browser/sessions/session_restore.cc", "ZAN_READ_SESSION_PLACEMENT", (src) => {
-  let out = replaceOnce(src, '#include "chrome/browser/sessions/session_restore.h"',
-    '#include "chrome/browser/sessions/session_restore.h"\n#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_READ_SESSION_PLACEMENT',
-    "session_restore:placement_include");
-  // Local placement IDs have no meaning on another device. Preserve every
-  // unrelated extra-data entry when handling remote sessions.
-  const foreignTab = "    WebContents* web_contents;\n    if (disposition ==";
-  out = replaceOnce(out, foreignTab, `    auto foreign_extra = tab.extra_data;
+patchFile("chrome/browser/sessions/session_restore.cc", "ZAN_SESSION_RESTORE_EMPTY_PLACEHOLDER_V1", (src) => {
+  let out = src;
+  if (!out.includes("ZAN_READ_SESSION_PLACEMENT")) {
+    out = replaceOnce(out, '#include "chrome/browser/sessions/session_restore.h"',
+      '#include "chrome/browser/sessions/session_restore.h"\n#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_READ_SESSION_PLACEMENT',
+      "session_restore:placement_include");
+    // Local placement IDs have no meaning on another device. Preserve every
+    // unrelated extra-data entry when handling remote sessions.
+    const foreignTab = "    WebContents* web_contents;\n    if (disposition ==";
+    out = replaceOnce(out, foreignTab, `    auto foreign_extra = tab.extra_data;
     foreign_extra.erase(zan::kTabPlacement);
 ` + foreignTab, "session_restore:foreign_tab");
-  for (const end of [");", ", std::nullopt);"]) {
-    const anchor = "tab.user_agent_override, tab.extra_data,\n          true /* from_session_restore */" + end;
-    out = replaceOnce(out, anchor, anchor.replace("tab.extra_data", "foreign_extra"),
-                      "session_restore:foreign_data");
-  }
-  const group = "    // Apply the stored group.";
-  out = replaceOnce(out, group, `    std::map<std::string, std::string> foreign_extra;
+    for (const end of [");", ", std::nullopt);"]) {
+      const anchor = "tab.user_agent_override, tab.extra_data,\n          true /* from_session_restore */" + end;
+      out = replaceOnce(out, anchor, anchor.replace("tab.extra_data", "foreign_extra"),
+                        "session_restore:foreign_data");
+    }
+    const group = "    // Apply the stored group.";
+    out = replaceOnce(out, group, `    std::map<std::string, std::string> foreign_extra;
     if (is_foreign_session_restore_) {
       foreign_extra = tab.extra_data;
       foreign_extra.erase(zan::kTabPlacement);
     }
 ` + group, "session_restore:foreign_window_data");
-  out = replaceOnce(out, "        tab.extra_data, true /* from_session_restore */, is_active_browser);",
-    "        is_foreign_session_restore_ ? foreign_extra : tab.extra_data,\n        true /* from_session_restore */, is_active_browser);",
-    "session_restore:local_tab_data");
+    out = replaceOnce(out, "        tab.extra_data, true /* from_session_restore */, is_active_browser);",
+      "        is_foreign_session_restore_ ? foreign_extra : tab.extra_data,\n        true /* from_session_restore */, is_active_browser);",
+      "session_restore:local_tab_data");
+  }
+  if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
+    out = replaceOnce(
+      out,
+      '#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_READ_SESSION_PLACEMENT',
+      '#include "chrome/browser/ui/zan/zan_session_placement.h"  // ZAN_READ_SESSION_PLACEMENT\n#include "chrome/browser/ui/zan/zan_hooks.h"',
+      "session_restore:zan_hooks_include"
+    );
+  }
+  out = replaceOnce(
+    out,
+    `      if (startup_tabs_.empty() ||
+          (startup_tabs_.size() == 1 && whats_new::IsEnabled() &&
+           startup_tabs_[0].url == whats_new::GetWebUIStartupURL())) {
+        // No tab browsers were created and no URLs were supplied on the command
+        // line, or only the What's New page is specified at startup and may or
+        // may not add a tab. Open the new tab page.
+        startup_tabs_.emplace_back(chrome::ChromeUINewTabURLAsGURL());
+      }
+      AppendURLsToBrowser(browser, startup_tabs_);
+      browser->GetWindow()->Show();`,
+    `      // ZAN_SESSION_RESTORE_EMPTY_PLACEHOLDER_V1: suppress synthetic default
+      // NTP on empty session restore (including What's New-only startup) and
+      // seed the invisible empty-window placeholder before Show().
+      if (startup_tabs_.empty() ||
+          (startup_tabs_.size() == 1 && whats_new::IsEnabled() &&
+           startup_tabs_[0].url == whats_new::GetWebUIStartupURL())) {
+        // No tab browsers were created and no URLs were supplied on the command
+        // line, or only the What's New page is specified at startup and may or
+        // may not add a tab. Open the new tab page.
+        if (!zan::ShouldSuppressSyntheticStartupNtp()) {
+          startup_tabs_.emplace_back(chrome::ChromeUINewTabURLAsGURL());
+        }
+      }
+      AppendURLsToBrowser(browser, startup_tabs_);
+      if (!browser->GetTabStripModel()->count() &&
+          zan::ShouldUseEmptyPlaceholderForEmptyBrowser(browser)) {
+        std::unique_ptr<content::WebContents> wc = content::WebContents::Create(
+            content::WebContents::CreateParams(profile_));
+        zan::MarkAsEmptyPlaceholderTab(wc.get());
+        browser->GetTabStripModel()->AppendWebContents(std::move(wc),
+                                                       /*foreground=*/true);
+      }
+      browser->GetWindow()->Show();`,
+    "session_restore:empty_placeholder_fallback"
+  );
+  if (out.includes("zan::RestoreWindowSpace(browser, window->extra_data);")) {
+    return out;
+  }
   const window = "      // 2. Track TYPE_NORMAL browsers.";
   return replaceOnce(out, window, `      if (is_normal_window && !is_foreign_session_restore_) {
         zan::RestoreWindowSpace(browser, window->extra_data);
