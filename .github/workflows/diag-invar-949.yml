@@ -1,0 +1,105 @@
+name: DIAG Invar 949 two-surface recovery
+on:
+  push:
+    branches: [diag/invar-949-recovery]
+permissions:
+  contents: read
+jobs:
+  device-rebuild:
+    runs-on: windows-2022
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/invar
+          ref: bcfcb9258ed14810ed84d35cda5c7d9527a326bb
+          persist-credentials: false
+      - name: Compile the pinned renderer with its native test harness
+        shell: pwsh
+        run: |
+          @'
+          // Downstream two-HWND reproducer, built against the pinned upstream renderer.
+          #define main invar_existing_vbuf_tests
+          #include "win_vbuf_test.cpp"
+          #undef main
+
+          static int present_probe(int wid, double red) {
+            rw = &render_wins[wid];
+            if (!dev || !ctx) return -1;
+            mb_render_set_size(120, 120, 120.0, 120.0, 1.0);
+            float rect[MB_INST];
+            fill_p0_rect(rect, 0, 0, 120, 120, 0, red, .2, .3, 1, 0);
+            mb_host_render_dirty(0, 0, 120, 120);
+            return mb_render_present_opts(rect, 1, 0.0, 0.0, 0.0, 1);
+          }
+
+          int main(int argc, char** argv) {
+            const int strict = argc == 2 && strcmp(argv[1], "strict") == 0;
+            SetEnvironmentVariableW(L"MBUI_ALLOW_OPAQUE_CLEAR", NULL);
+            SetEnvironmentVariableW(L"MBUI_NO_DCOMP", NULL);
+            HWND primary = CreateWindowExW(0, L"STATIC", L"Rebuild control", WS_POPUP|WS_VISIBLE,
+                                            30, 30, 520, 200, NULL, NULL, NULL, NULL);
+            HWND side = CreateWindowExW(0, L"STATIC", L"Sidebar", WS_CHILD|WS_VISIBLE,
+                                        0, 0, 120, 120, primary, NULL, NULL, NULL);
+            HWND sibling = CreateWindowExW(0, L"STATIC", L"Opaque sibling", WS_CHILD|WS_VISIBLE,
+                                           200, 0, 120, 120, primary, NULL, NULL, NULL);
+            if (!primary || !side || !sibling || !mb_render_init(primary) || !dcomp ||
+                !mb_render_open_ex(1, side, strict) || !mb_render_open_ex(2, sibling, 0)) return 2;
+            IDXGIDevice* dxgi_device = nullptr;
+            IDXGIAdapter* adapter = nullptr;
+            DXGI_ADAPTER_DESC desc = {};
+            if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi_device))) ||
+                FAILED(dxgi_device->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc))) return 7;
+            printf("ADAPTER %ls vendor=%04x device=%04x dpi=%u\n", desc.Description,
+                   desc.VendorId, desc.DeviceId, GetDpiForWindow(primary));
+            adapter->Release();
+            dxgi_device->Release();
+            const int before_side = present_probe(1, .9), before_sibling = present_probe(2, .8);
+            if (before_side != 1 || before_sibling != 1) return 3;
+            rw = &render_wins[0];
+            const uint32_t before = dev_rebuild_count;
+            // This process's renderer only: enter the same handler as DEVICE_REMOVED.
+            // No OS-wide reset or driver change. DComp stays unavailable across retries.
+            SetEnvironmentVariableW(L"MBUI_NO_DCOMP", L"1");
+            win_handle_device_lost();
+            for (int attempt = 0; attempt < 2 && !dev; ++attempt) {
+              Sleep(450);
+              win_device_rebuild();
+            }
+            const int after_side = present_probe(1, .25), after_sibling = present_probe(2, .35);
+            const uint32_t rebuilds = dev_rebuild_count - before;
+            printf("REBUILD policy=%s before=%d/%d after=%d/%d completed=%u device=%d dcomp=%d bothHwndLive=%d\n",
+                   strict ? "strict" : "opaque", before_side, before_sibling, after_side, after_sibling,
+                   rebuilds, dev != NULL, dcomp != NULL, IsWindow(side) && IsWindow(sibling));
+            const int live = IsWindow(side) && IsWindow(sibling);
+            if (!dev || dcomp || !live || rebuilds != 1 || after_sibling != 1) return 4;
+            if (!strict) return after_side == 1 ? 0 : 5;
+            rw = &render_wins[1];
+            const bool chain_during_fault = chain != NULL;
+            printf("WAIT strictChain=%d composed=%d strictPresent=%d opaquePresent=%d\n",
+                   chain_during_fault, mb_render_composed(1), after_side, after_sibling);
+            if (chain_during_fault || mb_render_composed(1) || after_side != 0) return 6;
+            // Let the existing per-surface backoff expire on its normal clock.
+            SetEnvironmentVariableW(L"MBUI_NO_DCOMP", NULL);
+            Sleep(550);
+            const int resumed_side = present_probe(1, .65);
+            const int resumed_sibling = present_probe(2, .55);
+            rw = &render_wins[1];
+            const bool has_chain = chain != NULL;
+            const int composed = mb_render_composed(1);
+            printf("RESTORED strictChain=%d composed=%d strictPresent=%d opaquePresent=%d totalRebuilds=%u\n",
+                   has_chain, composed, resumed_side, resumed_sibling, dev_rebuild_count - before);
+            return has_chain && composed && resumed_side == 1 && resumed_sibling == 1 &&
+                   dev_rebuild_count - before == 1 ? 0 : 8;
+          }
+          '@ | Set-Content -Encoding utf8 packages/host/tests/zan_rebuild.cpp
+      - name: Exercise renderer recovery with two live child windows
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /EHsc /utf-8 /Ipackages/host/native packages/host/tests/zan_rebuild.cpp /Fe:rebuild.exe /link d3d11.lib d3dcompiler.lib dcomp.lib dwmapi.lib dxgi.lib gdi32.lib user32.lib windowscodecs.lib ole32.lib
+          if errorlevel 1 exit /b 1
+          rebuild.exe opaque
+          if errorlevel 1 exit /b 1
+          rebuild.exe strict
