@@ -953,6 +953,20 @@ jobs:
         timeout-minutes: 3
         uses: ./.github/actions/real-browser
 
+      - name: Verify strict Profile editor ownership
+        if: needs.changes.outputs.browser == 'true'
+        env:
+          PIONC: ${{ github.workspace }}/.pion/out/pionc2
+          PION_QBE: ${{ github.workspace }}/.pion/out/qbe
+          PION_RT_LIB: ${{ github.workspace }}/.pion/out/libpionrt.a
+          PION_CACHE_DIR: ${{ runner.temp }}/pion-cas
+        run: |
+          fixture=ui/packages/zan_shell/src/editor_handoff_test.pion
+          test ! -e "$fixture"
+          cp ui/scripts/real_browser/editor_handoff_test.pion "$fixture"
+          trap 'rm -f "$fixture"' EXIT
+          bash ui/scripts/verify-native-ui.sh --fast zan_shell 'secondary to active Profile rename editor handoff'
+
       - name: Save macOS Pion CAS (main only)
         id: pion-cas-save
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'

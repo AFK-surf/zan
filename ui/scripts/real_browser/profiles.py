@@ -120,6 +120,23 @@ def case_create(browser):
     return profile_id
 
 
+def switch_rename_editor(browser, original, second):
+    browser.click("Rename Profile " + NAME)
+    browser.fill("Rename Profile", "Unsaved draft")
+    print("Secondary Profile draft open; moving to active Profile", flush=True)
+    browser.click("Rename Profile " + original)
+    field = browser.control("Rename Profile")
+    if browser.desktop.field_value(field) != original:
+        raise AssertionError("The active Profile editor did not load its own name")
+    changed = "HandoffHome"
+    browser.fill("Rename Profile", changed)
+    browser.click("Save Rename Profile " + original)
+    if browser.profile_id(changed) != "Default" or browser.profile_id(NAME) != second:
+        raise AssertionError("Editor handoff wrote a different Profile")
+    browser.check("editor moved to active Profile; both persisted identities verified")
+    return changed
+
+
 def case_rename(browser, profile_id):
     browser.click("Rename Profile " + NAME)
     browser.fill("Rename Profile", RENAMED)
@@ -286,6 +303,7 @@ def main():
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
             created = case_create(browser)
+            original = switch_rename_editor(browser, original, created)
             case_rename(browser, created)
             case_switch(browser, original)
         with launch(exe, profile, lib) as browser:
