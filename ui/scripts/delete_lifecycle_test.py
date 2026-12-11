@@ -572,6 +572,7 @@ void UnregisterMemberBrowser(BrowserWindowInterface* b) {
   g_member_browsers.erase(b);
 }
 void UnregisterMemberShellPromoter(BrowserWindowInterface*) {}
+inline bool IsEmptyPlaceholderTab(const content::WebContents*) { return false; }
 
 struct ZanSharedStore {
   struct DeleteCall {

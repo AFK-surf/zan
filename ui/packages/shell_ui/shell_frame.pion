@@ -3602,6 +3602,7 @@ pub fn build_embedded_sidebar(
         fn() { emit(if signals::untracked(model.loading) { ShellIntent::StopLoading } else { ShellIntent::Reload }) },
         label_by=fn() { if model.loading() { "Stop Loading" } else { "Reload" } },
         icon_by=fn() { if model.loading() { ICON_CLOSE } else { ICON_RELOAD } },
+        disabled=fn() { model.active_tab_id() == "" },
       ).shrink(1.0)
       match top_trailing_slot {
         Some(build_trailing) => build_trailing(top)

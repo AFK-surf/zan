@@ -394,6 +394,7 @@ struct ZanWindowGroupManager {{
 }};
 
 using zan::ShouldCopyTabUrl;
+inline bool IsEmptyPlaceholderTab(const content::WebContents*) {{ return false; }}
 
 class ZanShellView {{
  public:

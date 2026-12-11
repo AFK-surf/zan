@@ -437,6 +437,14 @@ views::Widget* WidgetForBrowser(BrowserWindowInterface* b) {
 }
 
 bool IsMemberBrowser(BrowserWindowInterface* b);
+inline bool IsEmptyPlaceholderTab(const content::WebContents*) { return false; }
+inline bool HasNonPlaceholderTabs(TabStripModel* model) {
+  if (!model) return false;
+  for (int i = 0; i < model->count(); ++i) {
+    if (!IsEmptyPlaceholderTab(model->GetWebContentsAt(i))) return true;
+  }
+  return false;
+}
 
 struct ZanSharedStore {
   static bool IsSafeProfileId(const string& id) { return !id.empty(); }

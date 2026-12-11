@@ -1,0 +1,826 @@
+// Stateful Mock-host C++20 lifecycle & contract tests for Zan's empty-window
+// placeholder policy (`zan_empty_tab_policy.h`).
+// Evidence tier: Mock host (uses production-named state sources:
+// `TabStripModel::closing_all_`, `UnloadController::is_attempting_to_close_browser()`,
+// `ReentrancyCheck` held across `InsertDetachedTabAt::OnChange`, `TabHandle`
+// same-model re-verification, `WillCloseAllTabs` recomputation, async
+// `beforeunload` pending / Stay / Leave / partial-allow / window-close-while-pending,
+// in-place placeholder promotion protection, and WeakPtr<Browser> delayed cleanup —
+// NOT Real Chromium 160).
+
+#include <cassert>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
+
+namespace {
+
+enum class CloseFlag {
+  kNone,
+  kCreateHistoricalTab,
+};
+
+struct MockWebContents {
+  int id = 0;
+  std::string url;
+  bool is_placeholder = false;
+  bool pinned = false;
+  bool async_beforeunload_pending = false;
+  bool destroyed = false;
+};
+
+struct MockHostLog {
+  std::vector<std::string> events;
+  std::vector<std::string> tab_restore_stack;
+  int reentrancy_violations = 0;
+  int window_close_calls = 0;
+  int window_destroyed_calls = 0;
+  int will_close_all_tabs_calls = 0;
+  int snapshot_pushes = 0;
+};
+
+struct MockBrowser {
+  bool shell_enabled = true;
+  bool is_normal_type = true;
+  bool is_incognito = false;
+  bool is_member = false;
+
+  // Production-named state sources (never manually forced by tests):
+  enum class UnloadState { kIdle, kUnloadCompleted };
+  UnloadState unload_state_ = UnloadState::kIdle;  // UnloadController::state_
+  bool closing_all_ = false;                       // TabStripModel::closing_all_
+  bool attempting_to_close_browser_ = false;       // UnloadController::is_attempting_to_close_browser()
+  bool reentrancy_guard_ = false;                  // TabStripModel::reentrancy_guard_
+  bool window_hidden_for_close_ = false;           // BrowserView::OnWindowClosing hide
+  bool window_destroyed_ = false;
+
+  // WeakPtr simulation for delayed cleanup bound to BrowserWindowInterface:
+  std::shared_ptr<bool> browser_alive_token = std::make_shared<bool>(true);
+
+  int next_tab_id = 1;
+  int active_index = -1;
+
+  std::vector<std::unique_ptr<MockWebContents>> tabs;
+  std::vector<std::function<void()>> posted_tasks;
+  // Optional synchronous observer hook fired INSIDE InsertDetachedTabAt's guard:
+  std::function<void(MockBrowser&, MockWebContents*)> on_tab_inserted_observer;
+  MockHostLog* log = nullptr;
+
+  ~MockBrowser() { *browser_alive_token = false; }
+
+  MockWebContents* ActiveWebContents() const {
+    if (active_index < 0 || active_index >= static_cast<int>(tabs.size())) {
+      return nullptr;
+    }
+    return tabs[static_cast<size_t>(active_index)].get();
+  }
+
+  int IndexOf(const MockWebContents* wc) const {
+    for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
+      if (tabs[static_cast<size_t>(i)].get() == wc) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  // Simulates global tabs::TabHandle::Get() across all live windows, paired
+  // with `GetIndexOfWebContents(t->GetContents()) != kNoTab` ownership check.
+  MockWebContents* ResolveHandleInThisModel(
+      MockWebContents* raw_live_handle) const {
+    if (!raw_live_handle || raw_live_handle->destroyed) {
+      return nullptr;
+    }
+    return IndexOf(raw_live_handle) >= 0 ? raw_live_handle : nullptr;
+  }
+
+  MockWebContents* ResolveHandle(int tab_id) const {
+    for (const auto& t : tabs) {
+      if (t->id == tab_id && !t->destroyed) {
+        return t.get();
+      }
+    }
+    return nullptr;
+  }
+
+  int RealTabCount() const {
+    int count = 0;
+    for (const auto& t : tabs) {
+      if (!t->is_placeholder) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  void SyncSnapshot() { ++log->snapshot_pushes; }
+
+  MockWebContents* AppendWebContents(const std::string& url,
+                                     bool is_placeholder,
+                                     bool pinned = false,
+                                     bool async_beforeunload = false) {
+    if (reentrancy_guard_) {
+      ++log->reentrancy_violations;
+    }
+    // Mirrors M160 TabStripModel::InsertDetachedTabAt:570: ReentrancyCheck is
+    // held across InsertTabAtIndexImpl -> OnChange(kInserted).
+    reentrancy_guard_ = true;
+    auto wc = std::make_unique<MockWebContents>();
+    wc->id = next_tab_id++;
+    wc->url = url;
+    wc->is_placeholder = is_placeholder;
+    wc->pinned = pinned;
+    wc->async_beforeunload_pending = async_beforeunload;
+    MockWebContents* raw = wc.get();
+    tabs.push_back(std::move(wc));
+    active_index = static_cast<int>(tabs.size()) - 1;
+    log->events.push_back(is_placeholder ? "insert_placeholder"
+                                         : "insert_real:" + url);
+
+    bool has_placeholder = false;
+    for (const auto& t : tabs) {
+      if (t->is_placeholder) {
+        has_placeholder = true;
+        break;
+      }
+    }
+    if (zan::ShouldPrunePlaceholderOnInsert(is_placeholder, has_placeholder)) {
+      std::weak_ptr<bool> weak_browser = browser_alive_token;
+      posted_tasks.push_back([this, weak_browser]() {
+        auto alive = weak_browser.lock();
+        if (!alive || !*alive) {
+          return;
+        }
+        if (RealTabCount() <= 0) {
+          return;
+        }
+        for (int i = static_cast<int>(tabs.size()) - 1; i >= 0; --i) {
+          if (tabs[static_cast<size_t>(i)]->is_placeholder) {
+            CloseWebContentsAt(i, CloseFlag::kNone);
+          }
+        }
+      });
+    }
+    SyncSnapshot();
+    if (on_tab_inserted_observer) {
+      auto cb = on_tab_inserted_observer;
+      on_tab_inserted_observer = nullptr;
+      cb(*this, raw);
+    }
+    reentrancy_guard_ = false;
+    return raw;
+  }
+
+  // Mirrors all 3 synchronous cleanup sites in tab_strip_model.cc:
+  // re-checks `IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))` so a
+  // placeholder promoted in-place to a real page is never discarded.
+  void CleanupPlaceholderIfRealTabsRemain(MockWebContents* placeholder) {
+    if (!placeholder) {
+      return;
+    }
+    if (zan::ShouldCleanupPlaceholderAfterClose(true, RealTabCount())) {
+      const int idx = IndexOf(placeholder);
+      if (idx >= 0 && tabs[static_cast<size_t>(idx)]->is_placeholder) {
+        CloseWebContentsAt(idx, CloseFlag::kNone);
+      }
+    }
+  }
+
+  // Mirrors M160 TabStripModel::CloseAllTabs() called by UnloadController::OnWindowClosing.
+  void CloseAllTabs() {
+    if (reentrancy_guard_) {
+      ++log->reentrancy_violations;
+    }
+    reentrancy_guard_ = true;
+    closing_all_ = true;
+    std::vector<MockWebContents*> all;
+    for (int i = static_cast<int>(tabs.size()) - 1; i >= 0; --i) {
+      all.push_back(tabs[static_cast<size_t>(i)].get());
+    }
+    CloseTabs(all, CloseFlag::kCreateHistoricalTab);
+    reentrancy_guard_ = false;
+  }
+
+  // Mirrors M160 TabStripModel::ExecuteCloseTabs (prepares placeholder OUTSIDE
+  // reentrancy_guard_, re-verifies TabHandles belong to `this` model).
+  void ExecuteCloseTabs(const std::vector<MockWebContents*>& tab_handles,
+                        CloseFlag flag) {
+    if (reentrancy_guard_) {
+      ++log->reentrancy_violations;
+    }
+    MockWebContents* placeholder = nullptr;
+    {
+      int closable = 0;
+      bool has_real = false;
+      for (MockWebContents* h : tab_handles) {
+        if (MockWebContents* wc = ResolveHandleInThisModel(h)) {
+          ++closable;
+          if (!wc->is_placeholder) {
+            has_real = true;
+          }
+        }
+      }
+      zan::EmptyLastTabCloseInput in{
+          .shell_enabled = shell_enabled,
+          .is_normal_type = is_normal_type,
+          .closing_all_tabs_for_window_close = closing_all_,
+          .attempting_to_close_browser = attempting_to_close_browser_,
+          .closing_whole_strip = (closable == static_cast<int>(tabs.size())),
+          .has_non_placeholder_target = has_real,
+      };
+      if (zan::ShouldInsertPlaceholderBeforeClose(in)) {
+        placeholder = AppendWebContents("about:blank", /*is_placeholder=*/true);
+      }
+    }
+    reentrancy_guard_ = true;
+    std::vector<MockWebContents*> targets;
+    for (MockWebContents* h : tab_handles) {
+      if (MockWebContents* wc = ResolveHandleInThisModel(h);
+          wc && wc != placeholder) {
+        targets.push_back(wc);
+      }
+    }
+    if (!targets.empty()) {
+      CloseTabs(targets, flag);
+    }
+    reentrancy_guard_ = false;
+    CleanupPlaceholderIfRealTabsRemain(placeholder);
+  }
+
+  void CloseWebContentsAt(int idx, CloseFlag flag) {
+    assert(idx >= 0 && idx < static_cast<int>(tabs.size()));
+    CloseTabs({tabs[static_cast<size_t>(idx)].get()}, flag);
+  }
+
+  // Mirrors M160 TabStripModel::CloseTabs (single-tab path prepares placeholder
+  // OUTSIDE guard; async beforeunload returns while real tabs remain in strip).
+  void CloseTabs(std::vector<MockWebContents*> items, CloseFlag flag) {
+    if (items.empty()) {
+      return;
+    }
+    MockWebContents* placeholder = nullptr;
+    if (!reentrancy_guard_ && !closing_all_) {
+      bool has_real = false;
+      for (MockWebContents* c : items) {
+        if (ResolveHandleInThisModel(c) && !c->is_placeholder) {
+          has_real = true;
+          break;
+        }
+      }
+      zan::EmptyLastTabCloseInput in{
+          .shell_enabled = shell_enabled,
+          .is_normal_type = is_normal_type,
+          .closing_all_tabs_for_window_close = closing_all_,
+          .attempting_to_close_browser = attempting_to_close_browser_,
+          .closing_whole_strip = (static_cast<int>(items.size()) ==
+                                  static_cast<int>(tabs.size())),
+          .has_non_placeholder_target = has_real,
+      };
+      if (zan::ShouldInsertPlaceholderBeforeClose(in)) {
+        std::vector<MockWebContents*> handles = items;
+        placeholder = AppendWebContents("about:blank", /*is_placeholder=*/true);
+        items.clear();
+        for (MockWebContents* h : handles) {
+          if (MockWebContents* wc = ResolveHandleInThisModel(h);
+              wc && wc != placeholder) {
+            items.push_back(wc);
+          }
+        }
+        if (items.empty()) {
+          CleanupPlaceholderIfRealTabsRemain(placeholder);
+          return;
+        }
+      }
+    }
+
+    // Recompute closing_all AFTER placeholder pre-insertion!
+    const bool closing_all =
+        static_cast<int>(items.size()) == static_cast<int>(tabs.size());
+    if (closing_all) {
+      ++log->will_close_all_tabs_calls;
+      log->events.push_back("WillCloseAllTabs");
+    }
+
+    // Close each target unless its renderer has an async beforeunload pending.
+    // Note: in M160, tabs awaiting async beforeunload remain in the strip when
+    // CloseTabs returns, and renderer reply arrives later via ResolveAsyncBeforeUnload.
+    for (MockWebContents* target : items) {
+      const int idx = IndexOf(target);
+      if (idx < 0) {
+        continue;
+      }
+      if (target->async_beforeunload_pending) {
+        log->events.push_back("beforeunload_pending:" + target->url);
+        continue;
+      }
+      if (flag == CloseFlag::kCreateHistoricalTab && !target->is_placeholder) {
+        log->tab_restore_stack.push_back(target->url);
+      }
+      log->events.push_back(target->is_placeholder
+                                ? "close_placeholder"
+                                : "close_real:" + target->url);
+      target->destroyed = true;
+      tabs.erase(tabs.begin() + idx);
+      if (tabs.empty()) {
+        active_index = -1;
+      } else if (active_index >= static_cast<int>(tabs.size())) {
+        active_index = static_cast<int>(tabs.size()) - 1;
+      }
+    }
+
+    if (tabs.empty()) {
+      // M160 UnloadController::TabStripEmpty() + Browser::TabStripEmpty()
+      unload_state_ = UnloadState::kUnloadCompleted;
+      log->events.push_back("TabStripEmpty->DestroyWindow");
+      ++log->window_destroyed_calls;
+      window_destroyed_ = true;
+      *browser_alive_token = false;
+      return;
+    }
+
+    SyncSnapshot();
+    CleanupPlaceholderIfRealTabsRemain(placeholder);
+  }
+
+  // Mirrors M160 UnloadController::CancelWindowClose() called when user picks
+  // Stay on a beforeunload dialog during window close.
+  void CancelWindowClose() {
+    attempting_to_close_browser_ = false;
+    closing_all_ = false;
+    window_hidden_for_close_ = false;
+    unload_state_ = UnloadState::kIdle;
+    log->events.push_back("CancelWindowClose");
+  }
+
+  // Simulates renderer replying asynchronously to a pending beforeunload prompt.
+  void ResolveAsyncBeforeUnload(MockWebContents* target, bool allow_close) {
+    assert(target && target->async_beforeunload_pending);
+    target->async_beforeunload_pending = false;
+    if (!allow_close) {
+      log->events.push_back("beforeunload_stay:" + target->url);
+      if (attempting_to_close_browser_ || closing_all_) {
+        CancelWindowClose();
+      }
+      return;
+    }
+    log->events.push_back("beforeunload_leave:" + target->url);
+    const int idx = IndexOf(target);
+    if (idx < 0) {
+      return;
+    }
+    if (attempting_to_close_browser_ || closing_all_) {
+      // Window close in progress: close remaining tabs without placeholder.
+      CloseAllTabs();
+    } else {
+      // Native UnloadController re-enters CloseWebContentsAt on Leave.
+      CloseWebContentsAt(idx, CloseFlag::kCreateHistoricalTab);
+    }
+  }
+
+  // Mirrors M160 BrowserView::OnWindowClosing -> UnloadController::OnWindowClosing -> CloseAllTabs.
+  void OnWindowClosing() {
+    ++log->window_close_calls;
+    log->events.push_back("OnWindowClosing");
+    attempting_to_close_browser_ = true;
+    window_hidden_for_close_ = true;
+    CloseAllTabs();
+  }
+
+  // Mirrors M160 chrome::MoveTabsToExistingWindow (detach without CloseTabs).
+  std::unique_ptr<MockWebContents> DetachAt(int idx) {
+    assert(idx >= 0 && idx < static_cast<int>(tabs.size()));
+    auto wc = std::move(tabs[static_cast<size_t>(idx)]);
+    tabs.erase(tabs.begin() + idx);
+    if (tabs.empty()) {
+      active_index = -1;
+      unload_state_ = UnloadState::kUnloadCompleted;
+      log->events.push_back("DetachLast->TabStripEmpty->DestroyWindow");
+      ++log->window_destroyed_calls;
+      window_destroyed_ = true;
+      *browser_alive_token = false;
+    } else if (active_index >= static_cast<int>(tabs.size())) {
+      active_index = static_cast<int>(tabs.size()) - 1;
+    }
+    return wc;
+  }
+
+  void ExecuteCommand(std::string_view action) {
+    const bool on_empty =
+        ActiveWebContents() && ActiveWebContents()->is_placeholder;
+    const auto decision =
+        zan::DecideCommandOnEmptyPlaceholder(action, on_empty);
+    if (decision == zan::EmptyTabCommandAction::kCloseWindow) {
+      OnWindowClosing();
+    } else if (decision == zan::EmptyTabCommandAction::kSuppress) {
+      log->events.push_back(std::string("suppress:") + std::string(action));
+    } else {
+      log->events.push_back(std::string("pass:") + std::string(action));
+      if (action == "new_tab") {
+        AppendWebContents("chrome://newtab/", /*is_placeholder=*/false);
+      } else if (action == "restore_tab" && !log->tab_restore_stack.empty()) {
+        std::string url = log->tab_restore_stack.back();
+        log->tab_restore_stack.pop_back();
+        AppendWebContents(url, /*is_placeholder=*/false);
+      } else if (action == "close_tab" && active_index >= 0) {
+        CloseWebContentsAt(active_index, CloseFlag::kCreateHistoricalTab);
+      }
+    }
+  }
+
+  void DrainTasks() {
+    auto tasks = std::move(posted_tasks);
+    posted_tasks.clear();
+    for (auto& fn : tasks) {
+      fn();
+    }
+  }
+};
+
+// 1. Last real tab close keeps window open, UnloadController stays kIdle,
+//    Ctrl+Shift+T restores real tab, and WeakPtr<Browser> delayed cleanup is safe.
+void TestNonEmptyWindowCloseAndWeakPtrCleanup() {
+  MockHostLog log;
+  auto win = std::make_unique<MockBrowser>();
+  win->log = &log;
+  win->AppendWebContents("https://example.com/one", /*is_placeholder=*/false);
+
+  // Close last real tab via CloseWebContentsAt (Cmd+W / ✕ / window.close).
+  win->ExecuteCommand("close_tab");
+  assert(!win->window_destroyed_);
+  assert(win->unload_state_ == MockBrowser::UnloadState::kIdle);
+  assert(log.will_close_all_tabs_calls == 0);
+  assert(log.reentrancy_violations == 0);
+  assert(win->tabs.size() == 1);
+  assert(win->RealTabCount() == 0);
+  assert(win->ActiveWebContents()->is_placeholder);
+  assert(log.tab_restore_stack.size() == 1);
+  assert(log.tab_restore_stack[0] == "https://example.com/one");
+
+  // Page actions suppressed on empty placeholder.
+  for (const char* act : {"reload", "stop", "back", "forward", "duplicate_tab",
+                          "pin_tab", "copy_url", "find", "mute_site",
+                          "split_tab"}) {
+    assert(zan::DecideCommandOnEmptyPlaceholder(act, true) ==
+           zan::EmptyTabCommandAction::kSuppress);
+  }
+  assert(zan::DecideCommandOnEmptyPlaceholder("new_tab", true) ==
+         zan::EmptyTabCommandAction::kPassThrough);
+  assert(zan::DecideCommandOnEmptyPlaceholder("restore_tab", true) ==
+         zan::EmptyTabCommandAction::kPassThrough);
+
+  // Ctrl+Shift+T restores the closed real tab and prunes placeholder with CLOSE_NONE.
+  win->ExecuteCommand("restore_tab");
+  win->DrainTasks();
+  assert(win->tabs.size() == 1);
+  assert(win->RealTabCount() == 1);
+  assert(!win->ActiveWebContents()->is_placeholder);
+  assert(win->ActiveWebContents()->url == "https://example.com/one");
+  assert(win->unload_state_ == MockBrowser::UnloadState::kIdle);
+  assert(log.tab_restore_stack.empty());  // placeholder never entered TabRestore
+
+  // Second round: close last tab again -> open real tab -> destroy member Browser
+  // BEFORE delayed cleanup task runs -> WeakPtr<Browser> prevents dangling deref.
+  win->ExecuteCommand("close_tab");
+  win->ExecuteCommand("new_tab");
+  auto pending_tasks = std::move(win->posted_tasks);
+  win->posted_tasks.clear();
+  assert(!pending_tasks.empty());
+  win.reset();  // Destroys MockBrowser before delayed task fires!
+  for (auto& fn : pending_tasks) {
+    fn();  // Must safely no-op without touching destroyed MockBrowser!
+  }
+}
+
+// 2. Explicit window close, second Cmd+W, non-normal window, cross-window detach,
+//    and foreign-window live TabHandle rejection.
+void TestExplicitWindowCloseAndForeignHandleRejection() {
+  // 2a. Second Cmd+W on empty window closes window via native OnWindowClosing.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    win.AppendWebContents("https://a.test", false);
+    win.ExecuteCommand("close_tab");
+    assert(!win.window_destroyed_);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+
+    win.ExecuteCommand("close_tab");  // second Cmd+W on empty placeholder
+    assert(win.window_destroyed_);
+    assert(log.window_close_calls == 1);
+    assert(log.window_destroyed_calls == 1);
+    assert(win.closing_all_);
+    assert(win.attempting_to_close_browser_);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kUnloadCompleted);
+  }
+
+  // 2b. Explicit window X / Cmd+Q on non-empty window closes cleanly;
+  //     direct CloseAllTabs (closing_all_=true even before attempting_to_close_browser_)
+  //     must never insert a placeholder.
+  {
+    assert(!zan::ShouldInsertPlaceholderBeforeClose(zan::EmptyLastTabCloseInput{
+        .shell_enabled = true,
+        .is_normal_type = true,
+        .closing_all_tabs_for_window_close = true,
+        .attempting_to_close_browser = false,
+        .closing_whole_strip = true,
+        .has_non_placeholder_target = true,
+    }));
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    win.AppendWebContents("https://b.test", false);
+    win.OnWindowClosing();
+    assert(win.window_destroyed_);
+    assert(log.window_destroyed_calls == 1);
+    assert(log.reentrancy_violations == 0);
+  }
+
+  // 2c. Non-normal (popup) window closes normally on last tab close.
+  {
+    MockHostLog log;
+    MockBrowser popup;
+    popup.log = &log;
+    popup.is_normal_type = false;
+    popup.AppendWebContents("https://popup.test", false);
+    popup.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    assert(popup.window_destroyed_);
+  }
+
+  // 2d. Cross-window drag / tabs.move detaches without CloseTabs -> source closes.
+  {
+    MockHostLog log;
+    MockBrowser src;
+    src.log = &log;
+    src.AppendWebContents("https://drag.test", false);
+    auto moved = src.DetachAt(0);
+    assert(moved != nullptr);
+    assert(src.window_destroyed_);
+  }
+
+  // 2e. Foreign-window live TabHandle passed into ExecuteCloseTabs / CloseTabs
+  //     must be rejected by GetIndexOfWebContents ownership check!
+  {
+    MockHostLog log;
+    MockBrowser win_a, win_b;
+    win_a.log = &log;
+    win_b.log = &log;
+    MockWebContents* a_tab = win_a.AppendWebContents("https://a.test", false);
+    MockWebContents* b_tab = win_b.AppendWebContents("https://b.test", false);
+
+    // Passing win_b's live tab handle to win_a's ExecuteCloseTabs must NOT close b_tab.
+    win_a.ExecuteCloseTabs({a_tab, b_tab}, CloseFlag::kCreateHistoricalTab);
+    assert(win_a.RealTabCount() == 0);
+    assert(win_a.ActiveWebContents()->is_placeholder);
+    assert(win_b.RealTabCount() == 1);
+    assert(!b_tab->destroyed);
+    assert(win_b.ActiveWebContents() == b_tab);
+  }
+}
+
+// 3. True async beforeunload: pending reply, Stay, Leave, multi-tab partial allow,
+//    and explicit window close while pending.
+void TestAsyncBeforeUnloadFlows() {
+  // 3a. Single tab with async beforeunload -> pending cleans temp placeholder -> Stay.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* dirty =
+        win.AppendWebContents("https://dirty.test", false, false,
+                              /*async_beforeunload=*/true);
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    // CloseTabs returned while renderer reply is still pending:
+    // temporary placeholder must already be cleaned up, real tab still active, kIdle.
+    assert(!win.window_destroyed_);
+    assert(win.tabs.size() == 1);
+    assert(win.RealTabCount() == 1);
+    assert(win.ActiveWebContents() == dirty);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+
+    // User clicks Stay (reject):
+    win.ResolveAsyncBeforeUnload(dirty, /*allow_close=*/false);
+    assert(!win.window_destroyed_);
+    assert(win.tabs.size() == 1);
+    assert(win.RealTabCount() == 1);
+    assert(win.ActiveWebContents() == dirty);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+  }
+
+  // 3b. Single tab with async beforeunload -> Leave re-enters CloseTabs -> empty window!
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* dirty =
+        win.AppendWebContents("https://dirty-leave.test", false, false,
+                              /*async_beforeunload=*/true);
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    assert(win.tabs.size() == 1 && win.ActiveWebContents() == dirty);
+
+    // User clicks Leave (allow): native callback re-enters CloseWebContentsAt.
+    win.ResolveAsyncBeforeUnload(dirty, /*allow_close=*/true);
+    assert(!win.window_destroyed_);
+    assert(win.tabs.size() == 1);
+    assert(win.RealTabCount() == 0);
+    assert(win.ActiveWebContents()->is_placeholder);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+    assert(log.tab_restore_stack.size() == 1);
+    assert(log.tab_restore_stack[0] == "https://dirty-leave.test");
+  }
+
+  // 3c. Multi-tab close-all with async beforeunload: Tab A allows, Tab B rejects.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* t1 =
+        win.AppendWebContents("https://t1.test", false, false,
+                              /*async_beforeunload=*/true);
+    MockWebContents* t2 =
+        win.AppendWebContents("https://t2.test", false, false,
+                              /*async_beforeunload=*/true);
+    win.ExecuteCloseTabs({t1, t2}, CloseFlag::kCreateHistoricalTab);
+    // Both pending -> temp placeholder cleaned immediately.
+    assert(win.tabs.size() == 2);
+    assert(win.RealTabCount() == 2);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+
+    // Tab 1 allows, Tab 2 stays:
+    win.ResolveAsyncBeforeUnload(t1, /*allow_close=*/true);
+    win.ResolveAsyncBeforeUnload(t2, /*allow_close=*/false);
+    assert(!win.window_destroyed_);
+    assert(win.tabs.size() == 1);
+    assert(win.RealTabCount() == 1);
+    assert(win.ActiveWebContents() == t2);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+  }
+
+  // 3d. Explicit OnWindowClosing while beforeunload is pending -> closes cleanly.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* dirty =
+        win.AppendWebContents("https://pending-x.test", false, false,
+                              /*async_beforeunload=*/true);
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    assert(win.tabs.size() == 1 && win.ActiveWebContents() == dirty);
+
+    // User clicks window X while dialog is pending, then confirms Leave:
+    win.OnWindowClosing();
+    assert(!win.window_destroyed_);  // still waiting for renderer reply
+    assert(win.attempting_to_close_browser_);
+    win.ResolveAsyncBeforeUnload(dirty, /*allow_close=*/true);
+    assert(win.window_destroyed_);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kUnloadCompleted);
+    assert(log.window_destroyed_calls == 1);
+  }
+
+  // 3e. Explicit OnWindowClosing while beforeunload is pending -> user clicks
+  //     Stay -> M160 CancelWindowClose() resets hidden/attempting/closing_all_
+  //     to kIdle, and a subsequent normal last-tab close still keeps empty window.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    MockWebContents* dirty =
+        win.AppendWebContents("https://pending-x-stay.test", false, false,
+                              /*async_beforeunload=*/true);
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    assert(win.tabs.size() == 1 && win.ActiveWebContents() == dirty);
+
+    win.OnWindowClosing();
+    assert(!win.window_destroyed_);
+    assert(win.attempting_to_close_browser_);
+    assert(win.window_hidden_for_close_);
+
+    // User clicks Stay -> CancelWindowClose resets state back to kIdle:
+    win.ResolveAsyncBeforeUnload(dirty, /*allow_close=*/false);
+    assert(!win.window_destroyed_);
+    assert(!win.attempting_to_close_browser_);
+    assert(!win.closing_all_);
+    assert(!win.window_hidden_for_close_);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+    assert(win.tabs.size() == 1 && win.ActiveWebContents() == dirty);
+
+    // Subsequent normal close of that last real tab must STILL keep window open!
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    assert(!win.window_destroyed_);
+    assert(win.tabs.size() == 1);
+    assert(win.RealTabCount() == 0);
+    assert(win.ActiveWebContents()->is_placeholder);
+    assert(win.unload_state_ == MockBrowser::UnloadState::kIdle);
+  }
+}
+
+// 4. M160 InsertDetachedTabAt guard boundary & in-place placeholder promotion.
+void TestGuardBoundaryAndInPlacePromotion() {
+  // 4a. Legal observer action inside InsertDetachedTabAt guard: promotes
+  //     placeholder in-place (clears is_placeholder, no strip mutation).
+  //     Captured-pointer cleanup MUST re-check IsEmptyPlaceholderTab and NOT
+  //     discard the newly promoted real page!
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    win.AppendWebContents("https://old.test", false);
+    win.on_tab_inserted_observer = [](MockBrowser&, MockWebContents* ph) {
+      ph->url = "https://example.org/promoted";
+      ph->is_placeholder = false;
+    };
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    win.DrainTasks();
+    assert(log.reentrancy_violations == 0);
+    assert(!win.window_destroyed_);
+    assert(win.RealTabCount() == 1);
+    assert(win.tabs.size() == 1);
+    assert(!win.ActiveWebContents()->is_placeholder);
+    assert(win.ActiveWebContents()->url == "https://example.org/promoted");
+  }
+
+  // 4b. Verify Mock faithfully mirrors M160 InsertDetachedTabAt:570 guard:
+  //     attempting a synchronous strip mutation inside on_tab_inserted_observer
+  //     MUST be detected by reentrancy_guard_ (reentrancy_violations > 0).
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    win.on_tab_inserted_observer = [](MockBrowser& b, MockWebContents*) {
+      b.AppendWebContents("https://illegal-reentrant.test", false);
+    };
+    win.AppendWebContents("https://trigger.test", false);
+    assert(log.reentrancy_violations == 1);
+  }
+}
+
+// 5. Multi-window, Incognito, pinned/essential tabs, Route D member window.
+void TestWindowVariantsAndPinnedTabs() {
+  // 5a. Two independent normal windows: closing last tab in W1 leaves W1 empty
+  //     without affecting W2.
+  {
+    MockHostLog log;
+    MockBrowser w1, w2;
+    w1.log = &log;
+    w2.log = &log;
+    w1.AppendWebContents("https://w1.test", false);
+    w2.AppendWebContents("https://w2.test", false);
+    w1.ExecuteCommand("close_tab");
+    assert(!w1.window_destroyed_ && w1.RealTabCount() == 0);
+    assert(!w2.window_destroyed_ && w2.RealTabCount() == 1);
+  }
+
+  // 5b. Incognito and Route D member normal windows keep open on last tab close.
+  {
+    MockHostLog log;
+    MockBrowser incog;
+    incog.log = &log;
+    incog.is_incognito = true;
+    incog.AppendWebContents("https://private.test", false);
+    incog.ExecuteCommand("close_tab");
+    assert(!incog.window_destroyed_ && incog.RealTabCount() == 0);
+
+    MockBrowser member;
+    member.log = &log;
+    member.is_member = true;
+    member.AppendWebContents("https://member.test", false);
+    member.ExecuteCommand("close_tab");
+    assert(!member.window_destroyed_ && member.RealTabCount() == 0);
+  }
+
+  // 5c. Pinned tab + regular tab: closing last regular tab selects pinned tab
+  //     (no placeholder); closing pinned tab then enters empty state.
+  {
+    MockHostLog log;
+    MockBrowser win;
+    win.log = &log;
+    win.AppendWebContents("https://pinned.test", false, /*pinned=*/true);
+    win.AppendWebContents("https://regular.test", false, /*pinned=*/false);
+    win.CloseWebContentsAt(1, CloseFlag::kCreateHistoricalTab);
+    assert(win.tabs.size() == 1 && win.RealTabCount() == 1);
+    assert(win.ActiveWebContents()->pinned);
+
+    win.CloseWebContentsAt(0, CloseFlag::kCreateHistoricalTab);
+    assert(!win.window_destroyed_ && win.RealTabCount() == 0);
+    assert(win.ActiveWebContents()->is_placeholder);
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestNonEmptyWindowCloseAndWeakPtrCleanup();
+  TestExplicitWindowCloseAndForeignHandleRejection();
+  TestAsyncBeforeUnloadFlows();
+  TestGuardBoundaryAndInPlacePromotion();
+  TestWindowVariantsAndPinnedTabs();
+  std::puts(
+      "empty_tab_policy_test: PASS (5 contract suites, CloseTabs + "
+      "OnWindowClosing + async beforeunload + M160 guard/promotion + foreign "
+      "handle + WeakPtr<Browser> cleanup)");
+  return 0;
+}

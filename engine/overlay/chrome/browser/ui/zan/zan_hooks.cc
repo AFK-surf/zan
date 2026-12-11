@@ -6,9 +6,15 @@
 #include <vector>
 
 #include "base/no_destructor.h"
+#include "base/supports_user_data.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+#include "content/public/browser/navigation_handle.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "url/gurl.h"
 
 namespace zan {
 
@@ -81,6 +87,32 @@ const Profile*& PendingMemberProfile() {
   return profile;
 }
 
+constexpr char kZanEmptyTabMarkerKey[] = "zan_empty_tab_marker";
+
+class ZanEmptyTabMarker : public base::SupportsUserData::Data,
+                          public content::WebContentsObserver {
+ public:
+  explicit ZanEmptyTabMarker(content::WebContents* contents)
+      : content::WebContentsObserver(contents) {}
+  ~ZanEmptyTabMarker() override = default;
+
+  // If any caller (e.g. extension chrome.tabs.update) navigates the
+  // placeholder WebContents in-place to a real URL, immediately promote it
+  // to a real tab by removing the marker so it becomes visible and is never
+  // pruned as a placeholder.
+  void DidStartNavigation(content::NavigationHandle* handle) override {
+    if (!handle || !handle->IsInPrimaryMainFrame()) {
+      return;
+    }
+    const GURL& url = handle->GetURL();
+    if (url.is_valid() && !url.IsAboutBlank()) {
+      if (content::WebContents* wc = web_contents()) {
+        wc->RemoveUserData(kZanEmptyTabMarkerKey);
+      }
+    }
+  }
+};
+
 const char* MapCommandIdToAction(int command_id) {
   switch (command_id) {
     case IDC_FOCUS_LOCATION:
@@ -97,6 +129,24 @@ const char* MapCommandIdToAction(int command_id) {
       return "open_settings";
     case IDC_COPY_URL:
       return "copy_url";
+    case IDC_CLOSE_TAB:
+      return "close_tab";
+    case IDC_RELOAD:
+    case IDC_RELOAD_BYPASSING_CACHE:
+      return "reload";
+    case IDC_STOP:
+      return "stop";
+    case IDC_BACK:
+      return "back";
+    case IDC_FORWARD:
+      return "forward";
+    case IDC_DUPLICATE_TAB:
+      return "duplicate_tab";
+    case IDC_WINDOW_PIN_TAB:
+    case IDC_PIN_TARGET_TAB:
+      return "pin_tab";
+    case IDC_FIND:
+      return "find";
     default:
       return nullptr;
   }
@@ -377,6 +427,45 @@ void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
   if (vec.empty()) {
     callbacks.erase(it);
   }
+}
+
+void MarkAsEmptyPlaceholderTab(content::WebContents* contents) {
+  if (!contents) {
+    return;
+  }
+  if (!contents->GetUserData(kZanEmptyTabMarkerKey)) {
+    contents->SetUserData(kZanEmptyTabMarkerKey,
+                          std::make_unique<ZanEmptyTabMarker>(contents));
+  }
+}
+
+void ClearEmptyPlaceholderTab(content::WebContents* contents) {
+  if (contents) {
+    contents->RemoveUserData(kZanEmptyTabMarkerKey);
+  }
+}
+
+bool IsEmptyPlaceholderTab(const content::WebContents* contents) {
+  return contents && contents->GetUserData(kZanEmptyTabMarkerKey) != nullptr;
+}
+
+bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,
+                                         bool closing_all_tabs_for_window_close,
+                                         bool closing_whole_strip,
+                                         bool has_non_placeholder_target) {
+  const UnloadController* uc =
+      browser ? UnloadController::From(
+                    const_cast<BrowserWindowInterface*>(browser))
+              : nullptr;
+  EmptyLastTabCloseInput in;
+  in.shell_enabled = IsShellEnabled();
+  in.is_normal_type =
+      browser && browser->GetType() == BrowserWindowInterface::TYPE_NORMAL;
+  in.closing_all_tabs_for_window_close = closing_all_tabs_for_window_close;
+  in.attempting_to_close_browser = uc && uc->is_attempting_to_close_browser();
+  in.closing_whole_strip = closing_whole_strip;
+  in.has_non_placeholder_target = has_non_placeholder_target;
+  return ShouldInsertPlaceholderBeforeClose(in);
 }
 
 }  // namespace zan

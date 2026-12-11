@@ -48,6 +48,7 @@ source_set("zan_switches") {
 source_set("zan_hooks") {
   public = [
     "zan_compact_header_policy.h",
+    "zan_empty_tab_policy.h",
     "zan_hooks.h",
     "zan_win_layout_policy.h",
   ]
@@ -57,10 +58,13 @@ source_set("zan_hooks") {
   public_deps = [
     ":zan_switches",
     "//base",
+    "//content/public/browser",
   ]
   deps = [
     "//chrome/app:command_ids",
+    "//chrome/browser/ui:unload_controller",
     "//chrome/browser/ui/browser_window",
+    "//url",
   ]
 }
 

@@ -94,8 +94,12 @@ constexpr int IDC_MANAGE_EXTENSIONS = 40022;
 constexpr int IDC_BACK = 33000;
 constexpr int IDC_FORWARD = 33001;
 constexpr int IDC_RELOAD = 33002;
+constexpr int IDC_RELOAD_BYPASSING_CACHE = 33007;
 constexpr int IDC_STOP = 33006;
 constexpr int IDC_CLOSE_TAB = 34015;
+constexpr int IDC_DUPLICATE_TAB = 34027;
+constexpr int IDC_WINDOW_PIN_TAB = 35013;
+constexpr int IDC_PIN_TARGET_TAB = 35051;
 constexpr int IDC_RESTORE_TAB = 34028;
 constexpr int IDC_DEV_TOOLS = 40004;
 constexpr int IDC_SHOW_DOWNLOADS = 40012;
@@ -104,6 +108,12 @@ constexpr int IDC_SHOW_HISTORY = 40010;
 constexpr int IDC_FIND = 37000;
 
 namespace base {
+struct SupportsUserData {
+  struct Data {
+    virtual ~Data() = default;
+  };
+};
+
 template <class T>
 class NoDestructor {
  public:
@@ -337,7 +347,89 @@ struct BrowserProcess {
 };
 BrowserProcess* g_browser_process = nullptr;
 
+struct GURL {
+  string spec_str;
+  bool is_valid() const { return !spec_str.empty(); }
+  bool IsAboutBlank() const { return spec_str == "about:blank"; }
+  const string& spec() const { return spec_str; }
+};
+
+namespace content {
+struct Referrer {};
+struct NavigationHandle {
+  GURL url;
+  bool primary_main_frame = true;
+  bool IsInPrimaryMainFrame() const { return primary_main_frame; }
+  const GURL& GetURL() const { return url; }
+};
+struct NavigationController {
+  string url;
+  int load_count = 0;
+  void LoadURL(const string& u, const Referrer&, int, const string&) {
+    url = u;
+    ++load_count;
+  }
+};
+struct WebContents {
+  int session_tab_id = -1;
+  NavigationController ctrl;
+  NavigationController& GetController() { return ctrl; }
+  static std::map<const WebContents*, std::map<string, std::unique_ptr<base::SupportsUserData::Data>>>& Store() {
+    static std::map<const WebContents*, std::map<string, std::unique_ptr<base::SupportsUserData::Data>>> s;
+    return s;
+  }
+  void SetUserData(const void* key, std::unique_ptr<base::SupportsUserData::Data> data) {
+    Store()[this][static_cast<const char*>(key)] = std::move(data);
+  }
+  void RemoveUserData(const void* key) {
+    auto it = Store().find(this);
+    if (it != Store().end()) {
+      it->second.erase(static_cast<const char*>(key));
+    }
+  }
+  base::SupportsUserData::Data* GetUserData(const void* key) const {
+    auto it = Store().find(this);
+    if (it == Store().end()) return nullptr;
+    auto kit = it->second.find(static_cast<const char*>(key));
+    return kit == it->second.end() ? nullptr : kit->second.get();
+  }
+};
+class WebContentsObserver {
+ public:
+  explicit WebContentsObserver(WebContents* wc) : wc_(wc) {}
+  virtual ~WebContentsObserver() = default;
+  virtual void DidStartNavigation(NavigationHandle*) {}
+  WebContents* web_contents() const { return wc_; }
+ private:
+  WebContents* wc_;
+};
+}  // namespace content
+
+namespace chrome {
+inline void AddTabAt(BrowserWindowInterface*, const string&, int, bool) {}
+}  // namespace chrome
+
+struct UnloadController {
+  bool attempting_to_close = false;
+  bool is_attempting_to_close_browser() const { return attempting_to_close; }
+  static UnloadController* From(BrowserWindowInterface*) { return nullptr; }
+};
+
 namespace zan {
+struct EmptyLastTabCloseInput {
+  bool shell_enabled = false;
+  bool is_normal_type = false;
+  bool closing_all_tabs_for_window_close = false;
+  bool attempting_to_close_browser = false;
+  bool closing_whole_strip = false;
+  bool has_non_placeholder_target = false;
+};
+constexpr bool ShouldInsertPlaceholderBeforeClose(const EmptyLastTabCloseInput& in) noexcept {
+  return in.shell_enabled && in.is_normal_type &&
+         !in.closing_all_tabs_for_window_close &&
+         !in.attempting_to_close_browser && in.closing_whole_strip &&
+         in.has_non_placeholder_target;
+}
 
 bool IsShellEnabled() { return true; }
 bool IsTopToolbarHiddenByDefault() { return true; }
@@ -373,6 +465,13 @@ const BrowserWindowInterface* GetHostForMemberBrowser(const BrowserWindowInterfa
 void RegisterMemberShellPromoter(const BrowserWindowInterface*, base::OnceClosure);
 void UnregisterMemberShellPromoter(const BrowserWindowInterface*);
 bool PromoteMemberShellForBrowser(const BrowserWindowInterface*);
+void MarkAsEmptyPlaceholderTab(content::WebContents* contents);
+void ClearEmptyPlaceholderTab(content::WebContents* contents);
+bool IsEmptyPlaceholderTab(const content::WebContents* contents);
+bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,
+                                         bool closing_all_tabs_for_window_close,
+                                         bool closing_whole_strip,
+                                         bool has_non_placeholder_target);
 
 """
     + take(HOOKS_SRC, "namespace {\n", "}  // namespace zan")
@@ -605,23 +704,7 @@ struct MoveTabHarness {
   }
 };
 
-// Minimal WebContents / NavigationController harness for REAL production `navigate` RPC (B04).
-namespace content {
-struct Referrer {};
-struct NavigationController {
-  string url;
-  int load_count = 0;
-  void LoadURL(const string& u, const Referrer&, int, const string&) {
-    url = u;
-    ++load_count;
-  }
-};
-struct WebContents {
-  int session_tab_id = -1;
-  NavigationController ctrl;
-  NavigationController& GetController() { return ctrl; }
-};
-}  // namespace content
+// Minimal WebContents / NavigationController harness (defined above).
 
 struct ResolvedNav {
   string url;
@@ -2641,6 +2724,7 @@ struct ZanWindowGroupManager {
   ZanWindowGroup* GetGroupForHost(BrowserWindowInterface*) { return group; }
 };
 using zan::ShouldCopyTabUrl;
+inline bool IsEmptyPlaceholderTab(const content::WebContents*) { return false; }
 struct FakeShellView {
   BrowserWindowInterface* browser_ = nullptr;
   std::string last_toast;

@@ -7083,3 +7083,41 @@ test "New Tab row routes primary middle and keyboard activation" {
     panel.dispose()
   }
 }
+
+test "empty window state disables Back, Forward, and Reload and keeps Essentials + New Tab" {
+  let empty_json = fn(dark : Bool) -> String {
+    let dm = if dark { "true" } else { "false" }
+    "{\"windowId\":\"win-empty\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":-1,\"activeUrl\":\"\",\"canGoBack\":false,\"canGoForward\":false,\"darkMode\":" +
+    dm +
+    ",\"topInset\":12,\"leadingInset\":12,\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Space\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"},{\"id\":\"fav-2\",\"title\":\"GitHub\",\"url\":\"https://github.com\"}],\"tabs\":[]}"
+  }
+  for dark in [false, true] {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(88, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(empty_json(dark)))
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_sidebar_view(root, store) },
+      w=240.0,
+      h=800.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+    debug_assert(store.active_tab_id.get() == -1, "no active tab in empty window")
+    debug_assert(store.snapshot.get().tabs.length() == 0, "zero tabs listed")
+    calls.clear()
+    t.click(view::Role::Button, label="Back")
+    t.click(view::Role::Button, label="Forward")
+    t.click(view::Role::Button, label="Reload")
+    debug_assert(calls.length() == 0, "Back/Forward/Reload must be disabled in empty window, got: " + calls.join(","))
+    t.tap_text("New Tab")
+    let mut opened_new_tab = false
+    for call in calls {
+      if call.starts_with("openCommandOverlay:") && call.contains("\"newTab\"") {
+        opened_new_tab = true
+      }
+    }
+    debug_assert(opened_new_tab, "New Tab opens command overlay in empty window: " + calls.join(","))
+    lg::assert_apple_ui(t, label=if dark { "empty-window-dark" } else { "empty-window-light" })
+    t.dispose()
+  }
+}
