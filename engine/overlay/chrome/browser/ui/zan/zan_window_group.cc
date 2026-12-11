@@ -80,6 +80,18 @@ bool IsRegularNonMemberHost(BrowserWindowInterface* browser) {
   return prof && !prof->IsOffTheRecord() && !prof->IsGuestSession();
 }
 
+[[maybe_unused]] bool HasNonPlaceholderTabs(TabStripModel* model) {
+  if (!model) {
+    return false;
+  }
+  for (int i = 0; i < model->count(); ++i) {
+    if (!IsEmptyPlaceholderTab(model->GetWebContentsAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 bool& OrphanReconcileNeeded() {
@@ -547,8 +559,8 @@ void ZanWindowGroup::RescueSurvivingMembers() {
   }
   std::vector<std::pair<Profile*, BrowserWindowInterface*>> to_rescue;
   for (auto& [profile, member] : members_) {
-    if (!profile || !member || !member->GetTabStripModel() ||
-        member->GetTabStripModel()->empty()) {
+    if (!profile || !member ||
+        !HasNonPlaceholderTabs(member->GetTabStripModel())) {
       continue;
     }
     if (profile->IsOffTheRecord() || profile->IsGuestSession() ||
@@ -595,9 +607,13 @@ void ZanWindowGroup::RescueSurvivingMembers() {
       std::vector<int> indices;
       indices.reserve(static_cast<size_t>(src_model->count()));
       for (int i = 0; i < src_model->count(); ++i) {
-        indices.push_back(i);
+        if (!IsEmptyPlaceholderTab(src_model->GetWebContentsAt(i))) {
+          indices.push_back(i);
+        }
       }
-      chrome::MoveTabsToExistingWindow(member, target, indices);
+      if (!indices.empty()) {
+        chrome::MoveTabsToExistingWindow(member, target, indices);
+      }
       // If the reused destination Host was currently displaying a different
       // member Profile (hiding its own web contents & sidebar binding), switch
       // it back to `member_profile` so the rescued tabs become immediately
@@ -662,8 +678,7 @@ void ZanWindowGroup::DestroyAllMembers() {
         host_deleting && m_prof &&
         GlobalProfileMigrationGate().state(ProfileIdFor(m_prof)) !=
             ProfileMigrationState::kDeleting &&
-        member && member->GetTabStripModel() &&
-        !member->GetTabStripModel()->empty();
+        member && HasNonPlaceholderTabs(member->GetTabStripModel());
     if (surviving_non_empty) {
       ++it;
       continue;

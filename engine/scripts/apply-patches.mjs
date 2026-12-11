@@ -1485,6 +1485,229 @@ patchFile("chrome/browser/ui/browser_tabrestore.cc", "ZAN_BIND_RESTORED_TAB", (s
 ` + anchor, "browser_tabrestore:bind_before_insert");
 });
 
+patchFile("chrome/browser/ui/tabs/BUILD.gn", "ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1", (src) =>
+  replaceOnce(
+    src,
+    '  source_set("tab_strip_impl") {\n    sources = [\n      "tab_close_types_data.cc",\n      "tab_strip_model.cc",\n      "tab_strip_model_delegate.cc",\n      "tab_strip_model_selection_state.cc",\n      "tab_strip_model_stats_recorder.cc",\n      "tab_strip_prefs.cc",\n      "tab_strip_scrubbing_metrics.cc",\n    ]\n\n    deps = [',
+    '  source_set("tab_strip_impl") {\n    sources = [\n      "tab_close_types_data.cc",\n      "tab_strip_model.cc",\n      "tab_strip_model_delegate.cc",\n      "tab_strip_model_selection_state.cc",\n      "tab_strip_model_stats_recorder.cc",\n      "tab_strip_prefs.cc",\n      "tab_strip_scrubbing_metrics.cc",\n    ]\n\n    deps = [\n      # ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1\n      "//chrome/browser/ui/zan:zan_hooks",',
+    "tabs_build_gn:tab_strip_impl_zan_hooks"
+  )
+);
+
+patchFile("chrome/browser/ui/tabs/tab_strip_model.cc", "ZAN_KEEP_WINDOW_ON_LAST_TAB_CLOSE_V1", (src) => {
+  let out = replaceOnce(
+    src,
+    '#include "chrome/browser/ui/tabs/tab_strip_model.h"',
+    '#include "chrome/browser/ui/tabs/tab_strip_model.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "content/public/browser/web_contents.h"',
+    "tab_strip_model:include_zan_hooks"
+  );
+  out = replaceOnce(
+    out,
+    `void TabStripModel::ExecuteCloseTabs(
+    base::RepeatingCallback<std::vector<tabs::TabHandle>()> get_tabs_to_close,
+    uint32_t close_types) {
+  ReentrancyCheck reentrancy_check(&reentrancy_guard_);
+  const std::vector<tabs::TabHandle> tab_handles_to_close =
+      std::move(get_tabs_to_close).Run();
+
+  std::vector<tabs::TabInterface*> tabs_to_close;
+  std::vector<content::WebContents*> web_contents_to_close;
+  for (tabs::TabHandle handle : tab_handles_to_close) {
+    if (tabs::TabInterface* t = handle.Get()) {
+      tabs_to_close.push_back(t);
+      web_contents_to_close.push_back(t->GetContents());
+    }
+  }
+
+  CreateHistoricalSplitIfClosing(tabs_to_close, close_types);
+  CloseTabs(web_contents_to_close, close_types);
+}`,
+    `void TabStripModel::ExecuteCloseTabs(
+    base::RepeatingCallback<std::vector<tabs::TabHandle>()> get_tabs_to_close,
+    uint32_t close_types) {
+  // ZAN_KEEP_WINDOW_ON_LAST_TAB_CLOSE_V1: Prepare invisible placeholder
+  // OUTSIDE reentrancy_guard_ (same precedent as CloseAllTabsInGroup:1548-1563),
+  // re-verify TabHandles after synchronous insertion observers run, then
+  // acquire ReentrancyCheck for the close.
+  ReentrancyCheck::ValidateNotReentrant(&reentrancy_guard_);
+  const std::vector<tabs::TabHandle> tab_handles_to_close =
+      std::move(get_tabs_to_close).Run();
+  base::WeakPtr<TabStripModel> zan_ref = weak_factory_.GetWeakPtr();
+  content::WebContents* zan_placeholder = nullptr;
+  {
+    int closable_count = 0;
+    bool has_real = false;
+    for (tabs::TabHandle handle : tab_handles_to_close) {
+      if (tabs::TabInterface* t = handle.Get();
+          t && GetIndexOfWebContents(t->GetContents()) != kNoTab &&
+          IsTabClosable(t)) {
+        ++closable_count;
+        if (!zan::IsEmptyPlaceholderTab(t->GetContents())) {
+          has_real = true;
+        }
+      }
+    }
+    if (zan::ShouldKeepEmptyWindowOnLastTabClose(
+            delegate_->GetBrowserWindowInterface(), closing_all_,
+            closable_count == count(), has_real)) {
+      std::unique_ptr<content::WebContents> wc =
+          content::WebContents::Create(
+              content::WebContents::CreateParams(profile_));
+      zan::MarkAsEmptyPlaceholderTab(wc.get());
+      zan_placeholder = wc.get();
+      AppendWebContents(std::move(wc), /*foreground=*/true);
+      if (!zan_ref) {
+        return;
+      }
+    }
+  }
+  {
+    ReentrancyCheck reentrancy_check(&reentrancy_guard_);
+    std::vector<tabs::TabInterface*> tabs_to_close;
+    std::vector<content::WebContents*> web_contents_to_close;
+    for (tabs::TabHandle handle : tab_handles_to_close) {
+      if (tabs::TabInterface* t = handle.Get();
+          t && t->GetContents() != zan_placeholder &&
+          GetIndexOfWebContents(t->GetContents()) != kNoTab) {
+        tabs_to_close.push_back(t);
+        web_contents_to_close.push_back(t->GetContents());
+      }
+    }
+    if (!web_contents_to_close.empty()) {
+      CreateHistoricalSplitIfClosing(tabs_to_close, close_types);
+      CloseTabs(web_contents_to_close, close_types);
+    }
+  }
+  if (zan_ref && zan_placeholder) {
+    int remaining_real = 0;
+    for (int i = 0; i < count(); ++i) {
+      if (!zan::IsEmptyPlaceholderTab(GetWebContentsAt(i))) {
+        ++remaining_real;
+      }
+    }
+    if (zan::ShouldCleanupPlaceholderAfterClose(true, remaining_real)) {
+      const int ph_idx = GetIndexOfWebContents(zan_placeholder);
+      if (ph_idx != kNoTab &&
+          zan::IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))) {
+        CloseWebContentsAt(ph_idx, TabCloseTypes::CLOSE_NONE);
+      }
+    }
+  }
+}`,
+    "tab_strip_model:execute_close_tabs_placeholder"
+  );
+  out = replaceOnce(
+    out,
+    `  if (filtered_items.empty()) {
+    return;
+  }
+
+  const bool closing_all = static_cast<int>(filtered_items.size()) == count();`,
+    `  if (filtered_items.empty()) {
+    return;
+  }
+
+  base::WeakPtr<TabStripModel> zan_ref = weak_factory_.GetWeakPtr();
+  content::WebContents* zan_placeholder = nullptr;
+  if (!reentrancy_guard_ && !closing_all_) {
+    bool has_real = false;
+    for (content::WebContents* c : filtered_items) {
+      if (!zan::IsEmptyPlaceholderTab(c)) {
+        has_real = true;
+        break;
+      }
+    }
+    if (zan::ShouldKeepEmptyWindowOnLastTabClose(
+            delegate_->GetBrowserWindowInterface(), closing_all_,
+            static_cast<int>(filtered_items.size()) == count(), has_real)) {
+      std::vector<tabs::TabHandle> target_handles;
+      target_handles.reserve(filtered_items.size());
+      for (content::WebContents* c : filtered_items) {
+        if (tabs::TabInterface* t = GetTabForWebContents(c)) {
+          target_handles.push_back(t->GetHandle());
+        }
+      }
+      std::unique_ptr<content::WebContents> wc =
+          content::WebContents::Create(
+              content::WebContents::CreateParams(profile_));
+      zan::MarkAsEmptyPlaceholderTab(wc.get());
+      zan_placeholder = wc.get();
+      AppendWebContents(std::move(wc), /*foreground=*/true);
+      if (!zan_ref) {
+        return;
+      }
+      filtered_items.clear();
+      for (tabs::TabHandle h : target_handles) {
+        if (tabs::TabInterface* t = h.Get();
+            t && t->GetContents() != zan_placeholder &&
+            GetIndexOfWebContents(t->GetContents()) != kNoTab &&
+            IsTabClosable(t)) {
+          filtered_items.push_back(t->GetContents());
+        }
+      }
+      if (filtered_items.empty()) {
+        int remaining_real = 0;
+        for (int i = 0; i < count(); ++i) {
+          if (!zan::IsEmptyPlaceholderTab(GetWebContentsAt(i))) {
+            ++remaining_real;
+          }
+        }
+        if (zan::ShouldCleanupPlaceholderAfterClose(true, remaining_real)) {
+          const int ph_idx = GetIndexOfWebContents(zan_placeholder);
+          if (ph_idx != kNoTab &&
+              zan::IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))) {
+            CloseWebContentsAt(ph_idx, TabCloseTypes::CLOSE_NONE);
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  const bool closing_all = static_cast<int>(filtered_items.size()) == count();`,
+    "tab_strip_model:close_tabs_placeholder_insert"
+  );
+  out = replaceOnce(
+    out,
+    `  if (closing_all) {
+    // CloseAllTabsStopped is sent with reason kCloseAllCompleted if
+    // closed_all; otherwise kCloseAllCanceled is sent.
+    for (auto& observer : observers_) {
+      observer.CloseAllTabsStopped(
+          this, closed_all ? TabStripModelObserver::kCloseAllCompleted
+                           : TabStripModelObserver::kCloseAllCanceled);
+    }
+  }`,
+    `  if (closing_all) {
+    // CloseAllTabsStopped is sent with reason kCloseAllCompleted if
+    // closed_all; otherwise kCloseAllCanceled is sent.
+    for (auto& observer : observers_) {
+      observer.CloseAllTabsStopped(
+          this, closed_all ? TabStripModelObserver::kCloseAllCompleted
+                           : TabStripModelObserver::kCloseAllCanceled);
+    }
+  }
+
+  if (zan_ref && zan_placeholder) {
+    int remaining_real = 0;
+    for (int i = 0; i < count(); ++i) {
+      if (!zan::IsEmptyPlaceholderTab(GetWebContentsAt(i))) {
+        ++remaining_real;
+      }
+    }
+    if (zan::ShouldCleanupPlaceholderAfterClose(true, remaining_real)) {
+      const int ph_idx = GetIndexOfWebContents(zan_placeholder);
+      if (ph_idx != kNoTab &&
+          zan::IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))) {
+        CloseWebContentsAt(ph_idx, TabCloseTypes::CLOSE_NONE);
+      }
+    }
+  }`,
+    "tab_strip_model:close_tabs_placeholder_cleanup"
+  );
+  return out;
+});
+
 patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTERCEPT_V2", (src) => {
   let out = src;
   if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {

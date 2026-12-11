@@ -8,9 +8,14 @@
 
 #include "base/functional/callback.h"
 #include "base/memory/stack_allocated.h"
+#include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
 
 class BrowserWindowInterface;
 class Profile;
+
+namespace content {
+class WebContents;
+}  // namespace content
 
 namespace zan {
 
@@ -85,6 +90,21 @@ uint64_t RegisterFrameColorChangedCallback(const BrowserWindowInterface* browser
                                            base::RepeatingClosure callback);
 void UnregisterFrameColorChangedCallback(const BrowserWindowInterface* browser,
                                          uint64_t token);
+
+// Single source of truth for the on-demand invisible empty-window placeholder
+// tab (`ZanEmptyTabMarker` attached via `SupportsUserData` before insertion).
+void MarkAsEmptyPlaceholderTab(content::WebContents* contents);
+void ClearEmptyPlaceholderTab(content::WebContents* contents);
+bool IsEmptyPlaceholderTab(const content::WebContents* contents);
+
+// Returns true when `TabStripModel::CloseTabs` / `ExecuteCloseTabs` should
+// pre-insert an invisible placeholder tab before closing the last real tab(s),
+// using production `TabStripModel::closing_all_` and
+// `UnloadController::is_attempting_to_close_browser()`.
+bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,
+                                         bool closing_all_tabs_for_window_close,
+                                         bool closing_whole_strip,
+                                         bool has_non_placeholder_target);
 
 }  // namespace zan
 
