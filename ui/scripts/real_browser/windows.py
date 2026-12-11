@@ -3,7 +3,7 @@ from ctypes import c_void_p, windll
 
 windll.user32.SetProcessDpiAwarenessContext(c_void_p(-4))
 
-from pywinauto import Desktop, keyboard
+from pywinauto import Desktop, keyboard, mouse
 import win32gui
 import win32process
 
@@ -40,6 +40,33 @@ class DesktopInput:
         if win32process.GetWindowThreadProcessId(hit)[1] != self.pid:
             raise RuntimeError("Control is obscured by another process")
         el.click_input()
+
+    def native_address_visible(self):
+        windows = self.desktop.windows(process=self.pid, class_name="Chrome_WidgetWin_1",
+                                       visible_only=True)
+        for window in windows:
+            for field in window.descendants(title="Address and search bar", control_type="Edit"):
+                bounds = field.rectangle()
+                if bounds.width() <= 0 or bounds.height() <= 0:
+                    continue
+                center = bounds.mid_point()
+                hit = self.desktop.from_point(center.x, center.y)
+                while hit is not None and hit.process_id() == self.pid:
+                    if hit == field:
+                        return True
+                    hit = hit.parent()
+        return False
+
+    def reveal_sidebar(self):
+        self.require_focus()
+        hwnd = win32gui.GetForegroundWindow()
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        mid_y = (top + bottom) // 2
+        mouse.move(coords=((left + right) // 2, mid_y))
+        mouse.move(coords=(left + 1, mid_y))
+
+    def fullscreen(self):
+        self.shortcut("{F11}")
 
     def require_focus(self):
         if win32process.GetWindowThreadProcessId(win32gui.GetForegroundWindow())[1] != self.pid:
