@@ -19,6 +19,24 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.4.7">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.7</span>
+        <time class="cl-date" datetime="2026-12-11">December 11, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Floating Sidebar &amp; Page Frame Alignment on Windows, Top Separator Fix, Immediate Tab Sound State &amp; Space/Folder Crash Recovery</h2>
+      <ul class="cl-items">
+        <li><strong>Engine</strong>: Chromium <code>160.0.8195.19</code> Stable (<code>26/26</code> minimal patches), rebuilt; Invar updated to <code>574cc00b</code>.</li>
+        <li><strong>Floating Sidebar &amp; Page Frame Padding on Windows</strong>: The floating sidebar now anchors directly to the window frame (4 DIP from the left, top, and bottom edges; 5 DIP in browser fullscreen) while the page card keeps 8 DIP padding on all four sides (0 DIP in browser fullscreen), so the floating sidebar cleanly overlaps the page card instead of sitting inside it. Hovering inside the leftmost 8 DIP of the page no longer falsely opens the floating sidebar. Verified on a physical Windows 11 PC at 150% display scaling (144 DPI) at even and odd window positions (<code>X=210</code> and <code>211</code>), maximized, and with DevTools docked left, bottom, and right: floating sidebar margins <code>6/6/6 px</code> (<code>4.0 DIP</code>), zero pixels of page-color bleed along left, top, and bottom edges (checked on 8× corner crops), and <code>3/3</code> in-page leftmost-8-DIP probes staying quiet; 100%, 125%, and 175% physical displays were not measured, and macOS was not re-measured.</li>
+        <li><strong>Extra 1 DIP Top Content Separator in Empty Page Frame</strong>: When the top toolbar is hidden and no auxiliary bar is open, Chromium no longer reserves or draws the 1 DIP content separator line above the page frame. Verified on a physical Windows 11 PC at 150% display scaling: in a maximized window the top 12 rows (<code>y=0..11</code>) are uniform frame background with no gray separator line and the page card begins at <code>y=12</code> (<code>12/12/12/12 px</code>, exact <code>8.0 DIP</code> on all four sides).</li>
+        <li><strong>Tab Sound Shown Immediately</strong>: Zan now subscribes to Chromium 160's tab audio state change notifications so muting, unmuting, or starting/stopping sound refreshes the sidebar's speaker button and Mute Tab menu item right away instead of waiting for the next unrelated tab change. Verified in automated engine tests (<code>v036_engine_batch_test.py</code>) and macOS M160 Gate 0; not yet tried interactively with live audio playback in the running browser on macOS or Windows.</li>
+        <li><strong>Restored Tabs Keep Their Space and Folder</strong>: Each tab's Space and folder membership is recorded in Chromium's native session journal so tabs recovered after an unexpected quit return to the Space and folder they belonged to. Verified in real-browser unexpected-quit recovery on macOS (clean first-write <code>SIGKILL</code> followed by relaunch) and automated unit tests; not tried on Windows.</li>
+        <li><strong>Settings Profile Rename Handoff</strong>: Clicking Rename on one profile in Settings while another profile's name is already being edited moves the single rename editor to the newly chosen profile instead of binding one text field to two rows. Verified in automated interface unit tests (<code>settings_rows_test.pion</code>); not tried in the running browser.</li>
+        <li><strong>Known issues</strong>: On Windows, while page-color bleed along the straight edges is gone, all four rounded corners of the floating sidebar window are still region-clipped without a soft transparent edge (shared-texture compositing is on a separate track). In <code>F11</code> browser fullscreen on Windows, moving the pointer to the left screen edge (<code>x=0..3</code>) does not open the floating sidebar (reproduced at 150% scaling on both <code>v0.4.6</code> and <code>v0.4.7</code> whether entering fullscreen docked or collapsed; maximized and ordinary windows work normally). The floating sidebar's width still does not follow the pinned sidebar's and cannot be resized by dragging while floating. For automatic recovery after an unexpected quit, only the first profile opened on a cold start is eligible, command-line launches with URLs are not restored automatically, and a quit before the initial session write completes (~10 seconds) may not recover. Keys pressed after <code>Cmd+T</code> before the Command Bar becomes active can still miss it, and the <code>v0.4.3</code> first-key fix on Windows remains covered by automated tests only.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.4.6">
       <div class="cl-meta">
         <span class="cl-ver">v0.4.6</span>
