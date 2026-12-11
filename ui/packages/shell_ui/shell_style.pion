@@ -907,12 +907,17 @@ pub fn shell_fade(
   v : view::View,
   active : () -> Bool,
   duration_ms~ : Double = MO_HOVER_MS,
+  instant_on~ : () -> Bool = fn() -> Bool { false },
   instant_off~ : () -> Bool = fn() -> Bool { false },
 ) -> () -> Double {
   let way = motion::NodeWay::new(if signals::untracked(active) { 1.0 } else { 0.0 })
   v.reacts(active, fn(on : Bool) -> Unit {
     if on {
-      shell_go(way, v, 1.0, duration_ms, ease=shell_ease())
+      if signals::untracked(instant_on) {
+        way.put(1.0)
+      } else {
+        shell_go(way, v, 1.0, duration_ms, ease=shell_ease())
+      }
     } else if signals::untracked(instant_off) {
       way.put(0.0)
     } else {

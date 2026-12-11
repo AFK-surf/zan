@@ -91,6 +91,8 @@ pub struct ShellHostHooks {
   pub on_downloads_activity : Option[() -> Unit]
   ///| Called with `true` when interactive sidebar/split divider drag starts and `false` on release.
   pub on_interactive_resize : Option[(Bool) -> Unit]
+  ///| Tab id whose active card should snap to 1.0 immediately (e.g. successor after closing the active tab).
+  pub active_tab_snap_id : Option[() -> String]
 }
 
 ///| What the sidebar's download row shows.
@@ -140,6 +142,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_downloads_activity: None,
     on_interactive_resize: None,
     pane_loading: None,
+    active_tab_snap_id: None,
   }
 }
 
@@ -410,12 +413,20 @@ let SPLIT_DETENT : Double = 0.015
 /// Zen animates both folder faces independently of the timing of the child rows.
 let folder_icon_ease : (Double) -> Double = motion::cubic_bezier(0.42, 0.0, 0.0, 1.0)
 
-///| A row closing (a tab closed by its X, a folder's children as it closes) fades out over this long, from its first
-///| frame, so its text is never seen cut by the height closing under it: ms.
-pub let LIST_FADE_OUT_MS : Double = 80.0
-
-///| One frame: a row faded out is told to close this long after its fade ends, once that end is drawn.
+///| One frame: what waits for a frame to be drawn first waits this long: ms.
 let LIST_FADE_FRAME_MS : Double = 16.0
+
+///| A tab opening in the sidebar: its room opens, the row drawn whole over it fading in (Invar's list row on its way,
+///| `uncut`), as the rows under it move down, all as one, over this long (Zen's tab open, its 60 fps recording on
+///| Windows, 2026-12-11): ms.
+let TAB_OPEN_MS : Double = 120.0
+
+///| A tab closing (by its X, Cmd+W, the host): its row fades out as its room closes and the rows under it move up, all
+///| as one, over this long (Zen's tab close, measured as TAB_OPEN_MS): ms.
+let TAB_CLOSE_MS : Double = 100.0
+
+///| The curve both take (CSS `ease-out`).
+let tab_way_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
 
 ///| How long a tab's close X takes to draw itself in as it shows (Zen's 0.12s `rotate` / `width` transition): ms.
 let TAB_X_IN_MS : Double = 120.0
@@ -423,36 +434,36 @@ let TAB_X_IN_MS : Double = 120.0
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
 let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
 
-///| The tab a person closed by its X: its row fades out over LIST_FADE_OUT_MS, then the close is told as a transition
-///| (the row closing its way down the column, the rows below following). A row leaving down a column on a Move binds
-///| at rest (View::goes: "what it and what it holds bind at rest meanwhile"), so its fade is played before it leaves,
-///| never by reading View::going inside it. (Rows by tab id, each with how it fades and closes.)
+///| Tab rows built now, by tab id, each with its close (its X's: the host asked to close it; the row goes as the
+///| host's answer takes the tab away, SidebarStore::apply_snapshot telling that as a transition).
 let tab_close_rows : signals::Ref[Array[(() -> String, view::View, () -> Unit)]] = signals::ref_new([])
 
 ///| The sidebar tab lists built now (the docked sidebar's, the drawer's), latest last.
 let tab_list_views : signals::Ref[Array[view::View]] = signals::ref_new([])
 
-///| `f` told as a transition within the sidebar's tab list (the latest built and alive): what a host's answer to a
-///| person's act in the list changes there (a tab closed by its X, a folder opened, a tab dropped) makes its way,
-///| and nothing else in the window moves with it. With no list, `f` at once.
+///| `f` told as a transition within every mounted alive sidebar tab list (e.g. docked sidebar and flyout drawer):
+///| what a host's answer to a person's act in the list changes there makes its way in all of them, and nothing else
+///| in the window moves with it. With no alive list, `f` at once.
 pub fn shell_tab_list_transition(f : () -> Unit) -> Unit {
-  let mut at : Option[view::View] = None
+  let alive : Array[view::View] = []
   for v in tab_list_views.v {
     if v.alive() {
-      at = Some(v)
+      alive.push(v)
     }
   }
-  match at {
-    Some(v) => view::transition(f, within=v)
-    None => f()
+  if alive.length() < tab_list_views.v.length() {
+    tab_list_views.v = alive.copy()
   }
+  let mut run = f
+  for v in alive {
+    let inner = run
+    let host = v
+    run = fn() { view::transition(inner, within=host) }
+  }
+  run()
 }
 
-///| How long a row closed by its X waits, faded out, for the close to be carried out before it comes back: ms.
-let TAB_CLOSE_ANSWER_MS : Double = 2000.0
-
-///| Closes tab `id` as the person's act by its X: its row fades out, then it closes its way (shell_shots' motion
-///| scene plays it so). Under reduced motion the row's close emits at once.
+///| Closes tab `id` as the person's act by its X (the row closes its way as the host's answer comes).
 pub fn shell_close_tab_by_pointer(id : String) -> Unit {
   let mut close : Option[() -> Unit] = None
   for r in tab_close_rows.v {
@@ -1378,18 +1389,27 @@ fn build_tab_row_by(
       }
     })
     // Selected wash and lift cross-fade over MO_KEY_MS (tab switches are often Cmd+1...9 / Ctrl+Tab); the page
-    // itself switches at once. A row built selected is selected at once.
-    let act_t = shell_fade(slot, is_active, duration_ms=MO_KEY_MS)
+    // itself switches at once. A row built selected, or promoted when the active tab closes, is selected at once.
+    let act_t = shell_fade(
+      slot,
+      is_active,
+      duration_ms=MO_KEY_MS,
+      instant_on=fn() {
+        match hooks {
+          Some(h) => match h.active_tab_snap_id {
+            Some(f) => f() == item_untracked().id
+            None => false
+          }
+          None => false
+        }
+      },
+    )
     // Pressed: half the selected wash, over MO_KEY_MS, so a press is answered before the host is.
     let press_t = shell_fade(slot, fn() { pressed.get() && !is_active() }, duration_ms=MO_KEY_MS)
     // Held in a drag: lifted (1.02 and the selected row's shadow) over MO_KEY_MS; it follows the pointer 1:1.
     let lift_t = shell_fade(slot, held, duration_ms=MO_KEY_MS)
     let home = motion::NodeWay::new(0.0)
     let home_from = view::ref_new((0.0, 0.0))
-    // (a row closed by its X: faded out first, then its close told as a transition, so the row closes its way already
-    // unseen and the rows below follow it up; under reduced motion, at once)
-    let fade_out = motion::NodeWay::new(0.0)
-    let closing = ui::ref_new(false)
     let sync_row_id = fn(next_id : String) -> Unit {
       let prev = bound_id.v
       if prev != next_id {
@@ -1399,8 +1419,6 @@ fn build_tab_row_by(
             _ => ()
           }
           // Reset transient per-row motion state when a pooled slot is recycled to another tab.
-          closing.v = false
-          fade_out.put(0.0)
           home.put(0.0)
           pressed.set(false)
         }
@@ -1412,29 +1430,8 @@ fn build_tab_row_by(
     }
     sync_row_id(item_untracked().id)
     slot.reacts(fn() { row_id_c.get() }, sync_row_id, at_start=false)
-    let fade_close = fn() -> Unit {
-      let id = item_untracked().id
-      if closing.v {
-        return
-      }
-      if ui::reduced_motion() {
-        emit(ShellIntent::CloseTab(id))
-        return
-      }
-      closing.v = true
-      shell_go(fade_out, slot, 1.0, LIST_FADE_OUT_MS)
-      // (a frame after the fade is over: what the row leaving down the column is drawn as is what was drawn last, as
-      // it binds at rest from then on, so that frame has drawn it wholly out)
-      let _ = slot.at_moment(slot.cause_at() + LIST_FADE_OUT_MS + LIST_FADE_FRAME_MS, fn() {
-        view::transition(within=parent, fn() { emit(ShellIntent::CloseTab(id)) })
-      })
-      // (a close the host never carried out (a tab it keeps): the row back once its answer would have come)
-      let _ = slot.at_moment(slot.cause_at() + LIST_FADE_OUT_MS + TAB_CLOSE_ANSWER_MS, fn() {
-        closing.v = false
-        shell_go(fade_out, slot, 0.0, MO_HOVER_MS)
-      })
-    }
-    tab_close_rows.v.push((fn() { item_untracked().id }, slot, fade_close))
+    let close = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
+    tab_close_rows.v.push((fn() { item_untracked().id }, slot, close))
     let _ = slot.owns(fn() {
       let cur = bound_id.v
       if cur != "" {
@@ -1459,8 +1456,8 @@ fn build_tab_row_by(
     shell_press(slot, fn() { pressed.get() && !held() }, sink=MO_ROW_PRESS_SINK)
     let _ = slot
     // (held, it is drawn as the lifted copy over the sidebar, `build_tab_drag_ghost`; its own place stays as the
-    // gap it left. Called off, it eases home from where it was let go. Closed by its X, it fades out first.)
-    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 - fade_out.shown(slot) } }))
+    // gap it left. Called off, it eases home from where it was let go.)
+    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 } }))
     .offset(view::Live::By(fn() {
       if held() {
         (SP_0, SP_0)
@@ -1769,9 +1766,6 @@ fn build_tab_row_by(
       let _ = headless::button(
         close_wrap,
         fn() { "Close " + tab_title() },
-        // A pointer close fades the row out, then is told as a transition: the row closes its height down the
-        // column and the rows below follow it up, so the eye can follow the list (tab_close_rows). Cmd+W and every
-        // other close stay instant (not told as one).
         fn(_e) -> Unit {
           if !armed_at_down.v {
             armed_at_down.v = true
@@ -2907,6 +2901,11 @@ fn build_sidebar_contents(
         list_scroll,
         sidebar_list_keys,
         make_sidebar_row,
+        // (a tab opening or closing, told as a transition (SidebarStore::apply_snapshot): its row's way the list's,
+        // as Zen's, drawn whole over the room it opens or closes)
+        uncut=fn(k) { sidebar_row_shape(k) == 0 },
+        comes_way=fn(k) { if sidebar_row_shape(k) == 0 { Some((TAB_OPEN_MS, tab_way_ease)) } else { None } },
+        goes_way=fn(k) { if sidebar_row_shape(k) == 0 { Some((TAB_CLOSE_MS, tab_way_ease)) } else { None } },
         shape=sidebar_row_shape,
         reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,

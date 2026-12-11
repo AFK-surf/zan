@@ -6,6 +6,7 @@
 
 import "codec"
 import "collections"
+import "shell_ui"
 import "signals"
 import "ui"
 
@@ -1496,6 +1497,7 @@ pub struct SidebarStore {
   pub surface_id : Int
   pub snapshot : signals::Signal[SidebarSnapshot]
   pub snapshot_rev : signals::Signal[Int]
+  pub snap_active_tab_id : signals::Ref[Int]
   pub dark_mode : signals::Signal[Bool]
   pub has_host_dark_mode : signals::Signal[Bool]
   pub theme_override : signals::Signal[String]
@@ -1613,6 +1615,7 @@ pub fn SidebarStore::new(
     has_host_dark_mode,
     theme_override: zan_theme_override,
     active_tab_id: signals::signal(-1),
+    snap_active_tab_id: signals::ref_new(-1),
     active_url: signals::signal(""),
     active_security_level: signals::signal(""),
     active_favorite_id: signals::signal(""),
@@ -2166,9 +2169,68 @@ pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) 
 }
 
 pub fn SidebarStore::apply_snapshot(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
-  signals::batch(fn() -> Unit {
-    self.apply_snapshot_inner(snap)
-  })
+  let prev = self.snapshot.untracked()
+  let had = self.has_applied_snapshot.v
+  if snapshot_active_tab_closed(had, prev, snap) {
+    self.snap_active_tab_id.v = snap.active_tab_id
+  } else if snap.active_tab_id != prev.active_tab_id || prev.active_profile_id != snap.active_profile_id || prev.active_space_id != snap.active_space_id {
+    self.snap_active_tab_id.v = -1
+  }
+  let apply = fn() {
+    signals::batch(fn() -> Unit {
+      self.apply_snapshot_inner(snap)
+    })
+  }
+  // A tab opened or closed in the Space shown (by its X, Cmd+T / Cmd+W, a link, the host) is told as a transition
+  // within the tab list, as Zen animates every tab it opens or closes: the row grows in or closes down the column and
+  // the rows under it follow in the same motion. A Space or Profile switched, or the first snapshot, is there at once.
+  if snapshot_tabs_come_or_go(had, prev, snap) {
+    shell_ui::shell_tab_list_transition(apply)
+  } else {
+    apply()
+  }
+}
+
+///| Whether `next` removed `prev`'s active tab and moved selection to another tab in the same Profile and Space.
+fn snapshot_active_tab_closed(had : Bool, prev : SidebarSnapshot, next : SidebarSnapshot) -> Bool {
+  if !had || prev.active_profile_id != next.active_profile_id || prev.active_space_id != next.active_space_id {
+    return false
+  }
+  if prev.active_tab_id <= 0 || next.active_tab_id <= 0 || next.active_tab_id == prev.active_tab_id {
+    return false
+  }
+  for t in next.tabs {
+    if t.id == prev.active_tab_id {
+      return false
+    }
+  }
+  true
+}
+
+///| The most tabs one snapshot opens and closes together that still make their way: more (a window's tabs restored,
+///| a Space's tabs replaced) are there at once, as Zen's session restore.
+let SNAPSHOT_TABS_WAY_MAX : Int = 4
+
+///| Whether `next` opens or closes a few tabs (1 to SNAPSHOT_TABS_WAY_MAX) in the same Profile and Space as `prev`.
+fn snapshot_tabs_come_or_go(had : Bool, prev : SidebarSnapshot, next : SidebarSnapshot) -> Bool {
+  if !had || prev.active_profile_id != next.active_profile_id || prev.active_space_id != next.active_space_id {
+    return false
+  }
+  let was : Map[Int, Bool] = Map::new()
+  for t in prev.tabs {
+    was[t.id] = true
+  }
+  let mut kept = 0
+  let mut came = 0
+  for t in next.tabs {
+    if was.contains(t.id) {
+      kept += 1
+    } else {
+      came += 1
+    }
+  }
+  let changed = came + (prev.tabs.length() - kept)
+  changed > 0 && changed <= SNAPSHOT_TABS_WAY_MAX
 }
 
 fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
