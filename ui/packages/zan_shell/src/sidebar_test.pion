@@ -2553,7 +2553,7 @@ test "Omnibox overlay mock-host contract: live suggestions, dedup with open tabs
   t.dispose()
 }
 
-test "Extensions Toolbar: pinned 1Password icon + live PNG drawlist, triggerExtensionAction popup, overflow pin/manage, drag rect shrink, Command Palette" {
+test "Extensions Toolbar: pinned 1Password icon + live PNG drawlist, triggerExtensionAction popup, overflow pin/manage, stable drag rect, Command Palette" {
   shell_ui::shell_site_icons_clear()
   let calls : Array[String] = []
   let drag_w : signals::Ref[Double] = signals::ref_new(-1.0)
@@ -2564,7 +2564,7 @@ test "Extensions Toolbar: pinned 1Password icon + live PNG drawlist, triggerExte
   )
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=700.0, theme=lg::ui_theme)
 
-  // Baseline with 0 extensions keeps full drag rect width:
+  // With zero extensions the manager is still reachable.
   store.apply_snapshot(parse_snapshot_json(
     "{\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}]}",
   ))
@@ -2595,8 +2595,8 @@ test "Extensions Toolbar: pinned 1Password icon + live PNG drawlist, triggerExte
     "{\"activeProfileId\":\"Default\",\"faviconScope\":\"p:Default\",\"activeSpaceId\":\"sp-1\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Home\",\"url\":\"https://example.com\",\"active\":true,\"spaceId\":\"sp-1\"}],\"extensions\":[{\"id\":\"onepassword\",\"name\":\"1Password\",\"tooltip\":\"1Password – Locked\",\"badgeText\":\"!\",\"pinned\":true,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:onepassword\"},{\"id\":\"ublock\",\"name\":\"uBlock\",\"tooltip\":\"uBlock\",\"badgeText\":\"\",\"pinned\":false,\"canPin\":true,\"enabled\":true,\"hasPopup\":true,\"iconKey\":\"ext:w1:ublock\"},{\"id\":\"forced\",\"name\":\"CorpPolicy\",\"tooltip\":\"CorpPolicy\",\"badgeText\":\"\",\"pinned\":false,\"canPin\":false,\"enabled\":false,\"hasPopup\":false,\"iconKey\":\"ext:w1:forced\"}]}",
   ))
   t.draw()
-  // Drag rect shrinks by inline pinned (28pt) + puzzle button (28pt) = 56pt so extension icons stay clickable:
-  debug_assert(drag_w.v < baseline_drag_w - 50.0, "Drag rect must shrink when extension buttons appear")
+  // The panel trigger is already present. Pinning one 28pt shortcut reserves its own hit box.
+  debug_assert(drag_w.v == baseline_drag_w, "Address-row shortcuts preserve the toolbar drag rect")
 
   // Real live PNG for 1Password is rendered in the drawlist and passes full CRC + zlib PNG decode (1x1 #1A8CFF):
   let dl = t.drawlist()

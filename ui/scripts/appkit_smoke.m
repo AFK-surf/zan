@@ -145,9 +145,12 @@ static void pump(double sec) {
   }
 }
 
-static void click_at(NSView *v, CGFloat x, CGFloat y) {
-  NSPoint pt = [v convertPoint:NSMakePoint(x, v.isFlipped ? y : v.bounds.size.height - y)
-                        toView:nil];
+static void click_button_center(NSView *v, NSString *label) {
+  id button = ax_find_button(v, label);
+  if (!button) return;
+  NSRect frame = [button accessibilityFrame];
+  if (NSIsEmptyRect(frame)) return;
+  NSPoint pt = [v.window convertPointFromScreen:NSMakePoint(NSMidX(frame), NSMidY(frame))];
   for (NSInteger i = 0; i < 2; i++) {
     NSEvent *e = [NSEvent mouseEventWithType:i ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown
                                     location:pt
@@ -287,16 +290,16 @@ int main(int argc, const char **argv) {
       return 10;
     }
     double dragW240 = g_last_drag_w;
-    click_at(vA, 210, 26);
+    click_button_center(vA, @"Reload");
     for (int r = 0; r < 10 && g_reload_count < 1; r++) {
       pump(0.05);
     }
     if (g_reload_count < 1) {
-      click_at(vA, 210, 26);
+      click_button_center(vA, @"Reload");
       pump(0.15);
     }
     if (g_reload_count < 1) {
-      fprintf(stderr, "FAIL: Gate 1 — clicking Reload at (210,26) did not invoke reload\n");
+      fprintf(stderr, "FAIL: Gate 1 — clicking the center of Reload did not invoke reload\n");
       return 11;
     }
 

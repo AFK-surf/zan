@@ -265,7 +265,7 @@ test "app menu: opened from cold by the keyboard alone (Tab to its button, Enter
   t5.dispose()
 }
 
-test "app menu: the button shows wherever the top row has room (180pt bare, 219pt with an extension), not where it has none (180pt with an extension), and the drag strip follows" {
+test "app menu: the button keeps its place when extensions wrap at narrow widths and the drag strip follows" {
   let drag : Array[(Double, Double, Double, Double)] = []
   let store = SidebarStore::new(5104, fn(_, _) { () }, fn(x, y, w, h) { drag.push((x, y, w, h)) })
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=180.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme)
@@ -293,10 +293,10 @@ test "app menu: the button shows wherever the top row has room (180pt bare, 219p
   t.draw()
   check_row("180pt bare", 180.0, true)
 
-  // 180pt with a pinned extension: no room, no button, nothing pushed out of the window.
+  // At 180pt the extension controls wrap, leaving the app menu and drag strip in place.
   store.apply_snapshot(am_snapshot_with_extension())
   t.draw()
-  check_row("180pt with an extension", 180.0, false)
+  check_row("180pt with an extension", 180.0, true)
 
   // 219pt with the extension: room again.
   t.resize(219.0, 720.0)
