@@ -1,0 +1,177 @@
+import "codec"
+import "collections"
+
+#derive(Eq)
+pub struct PopupRect {
+  x : Int
+  y : Int
+  w : Int
+  h : Int
+}
+
+fn popup_axis(pos : Int, anchor_end : Int, size : Int, lo : Int, hi : Int) -> Int {
+  if anchor_end + size <= hi { return anchor_end.max(lo) }
+  (pos - size).min(hi - size).max(lo)
+}
+
+/// The shell chooses the edge. The host only clips the requested native
+/// rectangle. All arguments are in DIPs relative to the sidebar surface.
+fn popup_placement(area : PopupRect, anchor : PopupRect, card_w : Int, card_h : Int, shadow : Int) -> Option[PopupRect] {
+  if card_w <= 0 || card_h <= 0 || shadow < 0 ||
+      area.w <= shadow * 2 || area.h <= shadow * 2 { return None }
+  let w = (card_w + 2 * shadow).min(area.w)
+  let h = (card_h + 2 * shadow).min(area.h)
+  // Place the card edge at the anchor while retaining its painted shadow.
+  let x = popup_axis(anchor.x + shadow, anchor.x + anchor.w - shadow, w, area.x, area.x + area.w)
+  let y = popup_axis(anchor.y + shadow, anchor.y + anchor.h - shadow, h, area.y, area.y + area.h)
+  Some(PopupRect::{ x, y, w, h })
+}
+
+fn PopupRect::json(self : PopupRect) -> codec::Json {
+  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  obj.set("x", codec::Json::number(self.x.to_double()))
+  obj.set("y", codec::Json::number(self.y.to_double()))
+  obj.set("w", codec::Json::number(self.w.to_double()))
+  obj.set("h", codec::Json::number(self.h.to_double()))
+  codec::Json::object(obj)
+}
+
+fn popup_work_area(raw : String) -> Option[PopupRect] {
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(obj)) => {
+      let x = json_int(obj, "x", -65537)
+      let y = json_int(obj, "y", -65537)
+      let w = json_int(obj, "w", 0)
+      let h = json_int(obj, "h", 0)
+      if x < -65536 || x > 65536 || y < -65536 || y > 65536 ||
+          w <= 0 || w > 65536 || h <= 0 || h > 65536 { return None }
+      Some(PopupRect::{x, y, w, h})
+    }
+    _ => None
+  }
+}
+
+fn popup_open_json(id : String, token : String, kind : String, target : String,
+                   keyboard : Bool, anchor : PopupRect, placement : PopupRect) -> String {
+  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  obj.set("popupId", codec::Json::string(id))
+  obj.set("openerToken", codec::Json::string(token))
+  obj.set("inputSource", codec::Json::string(if keyboard { "keyboard" } else { "pointer" }))
+  obj.set("payload", codec::Json::string(json_obj_str2("kind", kind, "target", target)))
+  obj.set("anchorLocalDip", anchor.json())
+  obj.set("boundsLocalDip", placement.json())
+  codec::Json::object(obj).stringify()
+}
+
+#derive(Eq)
+pub struct PopupMenuState {
+  window_id : String
+  id : String
+  generation : Int
+  keyboard : Bool
+  kind : String
+  target : String
+  anchor : PopupRect
+  area : PopupRect
+  bounds : PopupRect
+}
+
+fn sj_popup_rect(j : SnapJson) -> PopupRect {
+  let mut x = 0
+  let mut y = 0
+  let mut w = 0
+  let mut h = 0
+  if sj_eat(j, 123) {
+    let mut first = true
+    while sj_next_key(j, first) {
+      first = false
+      if sj_key_eq(j, "x") { x = sj_read_int(j, 0) }
+      else if sj_key_eq(j, "y") { y = sj_read_int(j, 0) }
+      else if sj_key_eq(j, "w") { w = sj_read_int(j, 0) }
+      else if sj_key_eq(j, "h") { h = sj_read_int(j, 0) }
+      else { sj_skip_value(j, 0) }
+    }
+  } else { sj_skip_value(j, 0) }
+  PopupRect::{ x, y, w, h }
+}
+
+fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return None }
+  let mut window_id = ""
+  let mut id = ""
+  let mut generation = 0
+  let mut input_source = ""
+  let mut payload = ""
+  let mut anchor = PopupRect::{x:0, y:0, w:0, h:0}
+  let mut area = anchor
+  let mut bounds = anchor
+  let mut first = true
+  while sj_next_key(j, first) {
+    first = false
+    if sj_key_eq(j, "windowId") { window_id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "inputSource") { input_source = sj_read_str(j, "") }
+    else if sj_key_eq(j, "payload") { payload = sj_read_str(j, "") }
+    else if sj_key_eq(j, "anchorLocalDip") { anchor = sj_popup_rect(j) }
+    else if sj_key_eq(j, "workAreaLocalDip") { area = sj_popup_rect(j) }
+    else if sj_key_eq(j, "boundsLocalDip") { bounds = sj_popup_rect(j) }
+    else { sj_skip_value(j, 0) }
+  }
+  if window_id == "" || id == "" || generation <= 0 || area.w <= 0 || area.h <= 0 ||
+      bounds.w <= 0 || bounds.h <= 0 || payload.length() > 8192 { return None }
+  if input_source != "keyboard" && input_source != "pointer" { return None }
+  match codec::parse_json(payload) {
+    Ok(codec::Json::Object(obj)) => {
+      let kind = json_str(obj, "kind", "")
+      let target = json_str(obj, "target", "")
+      if (kind != "folder" && kind != "tab") || target == "" { return None }
+      Some(PopupMenuState::{ window_id, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
+    }
+    _ => None
+  }
+}
+
+fn PopupMenuState::message(self : PopupMenuState, reason : String, bounds : Option[PopupRect]) -> String {
+  popup_message(self.window_id, self.id, self.generation, reason, bounds)
+}
+
+fn popup_message(window : String, id : String, gen : Int, reason : String, bounds : Option[PopupRect]) -> String {
+  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  obj.set("windowId", codec::Json::string(window))
+  obj.set("popupId", codec::Json::string(id))
+  obj.set("generation", codec::Json::number(gen.to_double()))
+  if bounds is Some(rect) { obj.set("boundsLocalDip", rect.json()) }
+  if reason != "" { obj.set("reason", codec::Json::string(reason)) }
+  codec::Json::object(obj).stringify()
+}
+
+#derive(Eq)
+pub struct PopupCloseReceipt {
+  id : String
+  generation : Int
+  opener : String
+  restore : Bool
+  failed : Bool
+}
+
+fn sj_popup_close(j : SnapJson) -> Option[PopupCloseReceipt] {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return None }
+  let mut id = ""
+  let mut generation = 0
+  let mut opener = ""
+  let mut reason = ""
+  let mut restore = false
+  let mut first = true
+  while sj_next_key(j, first) {
+    first = false
+    if sj_key_eq(j, "popupId") { id = sj_read_str(j, "") }
+    else if sj_key_eq(j, "generation") { generation = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "openerToken") { opener = sj_read_str(j, "") }
+    else if sj_key_eq(j, "reason") { reason = sj_read_str(j, "") }
+    else if sj_key_eq(j, "restoreFocus") { restore = sj_read_bool(j, false) }
+    else { sj_skip_value(j, 0) }
+  }
+  if id == "" || generation <= 0 || opener == "" { return None }
+  Some(PopupCloseReceipt::{ id, generation, opener, failed:reason == "failed", restore:restore && reason == "escape" })
+}

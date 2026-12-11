@@ -312,6 +312,8 @@ pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> U
   match stores_by_wid.get(surface_id) {
     Some(store) => {
       match parse_snapshot_packet(raw) {
+        SnapshotPacket::PopupDelta(menu) =>
+          ui::in_window(surface_id, fn() -> Unit { store.set_popup_surface(Some(menu)) })
         SnapshotPacket::OverlayDelta(ov) =>
           ui::in_window(surface_id, fn() -> Unit {
             store.apply_overlay_only(ov)

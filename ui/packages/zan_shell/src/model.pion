@@ -208,6 +208,9 @@ pub fn DownloadsState::empty() -> DownloadsState {
 
 #derive(Eq)
 pub struct SidebarSnapshot {
+  pub popup_capable : Bool
+  pub popup_surface : Option[PopupMenuState]
+  pub popup_closed : Option[PopupCloseReceipt]
   pub window_id : String
   pub active_profile_id : String
   pub active_space_id : String
@@ -247,6 +250,7 @@ pub struct SidebarSnapshot {
 
 pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
   SidebarSnapshot::{
+    popup_capable:false, popup_surface:None, popup_closed:None,
     window_id: "",
     active_profile_id: "",
     active_space_id: "",
@@ -791,8 +795,9 @@ fn sj_read_int64(j : SnapJson, fallback : Int64) -> Int64 {
   fallback
 }
 
-fn sj_parse_overlay(j : SnapJson) -> OverlayState {
-  if !sj_eat(j, 123) { sj_skip_value(j, 0); return OverlayState::closed() }
+fn sj_parse_overlay(j : SnapJson) -> (OverlayState, Option[PopupMenuState]) {
+  let mut popup = None
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return (OverlayState::closed(), None) }
   let mut open = false
   let mut seq = 0
   let mut intent = "command"
@@ -805,10 +810,11 @@ fn sj_parse_overlay(j : SnapJson) -> OverlayState {
     else if sj_key_eq(j, "seq") { seq = sj_read_int(j, 0) }
     else if sj_key_eq(j, "intent") { intent = sj_read_str(j, "command") }
     else if sj_key_eq(j, "scope") { ov_scope = sj_read_str(j, "all") }
+    else if sj_key_eq(j, "popup") { popup = sj_popup_menu(j) }
     else if sj_key_eq(j, "initialQuery") { initial_query = sj_read_str(j, "") }
     else { sj_skip_value(j, 0) }
   }
-  OverlayState::{ open, seq, intent, ov_scope, initial_query }
+  (OverlayState::{ open, seq, intent, ov_scope, initial_query }, popup)
 }
 
 fn sj_parse_spaces(j : SnapJson) -> Array[SpaceItem] {
@@ -1193,6 +1199,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
 /// Decoded top-level message pushed from the C++ host.
 pub enum SnapshotPacket {
   OverlayDelta(OverlayState)
+  PopupDelta(PopupMenuState)
   FullSnapshot(SidebarSnapshot)
   Invalid
 }
@@ -1205,6 +1212,9 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let j = SnapJson::new(raw)
   sj_skip_ws(j)
   if !sj_eat(j, 123) { return SnapshotPacket::Invalid }
+  let mut popup_capable = false
+  let mut popup_closed = None
+  let mut popup_surface = None
   let mut is_ov_only = false
   let mut window_id = ""
   let mut active_profile_id = ""
@@ -1270,7 +1280,13 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     else if sj_key_eq(j, "sidebarWidth") { sidebar_width = sj_read_int(j, 240) }
     else if sj_key_eq(j, "topInset") { top_inset = sj_read_int(j, 0) }
     else if sj_key_eq(j, "leadingInset") { leading_inset = sj_read_int(j, 0) }
-    else if sj_key_eq(j, "overlay") { overlay = sj_parse_overlay(j) }
+    else if sj_key_eq(j, "overlay") {
+      let (ov, menu) = sj_parse_overlay(j)
+      overlay = ov
+      popup_surface = menu
+    }
+    else if sj_key_eq(j, "hostCaps") { popup_capable = sj_popup_caps(j) }
+    else if sj_key_eq(j, "popupClosed") { popup_closed = sj_popup_close(j) }
     else if sj_key_eq(j, "omnibox") {
       omnibox_seq = 0
       omnibox_query = ""
@@ -1302,6 +1318,11 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   }
   sj_skip_ws(j)
   if j.failed || j.pos != j.len { return SnapshotPacket::Invalid }
+  if overlay.open && overlay.intent == "popup" {
+    guard popup_surface is Some(menu) && menu.generation == overlay.seq else { return SnapshotPacket::Invalid }
+    if is_ov_only { return SnapshotPacket::PopupDelta(menu) }
+    overlay = OverlayState::closed()
+  } else { popup_surface = None }
   if is_ov_only { return SnapshotPacket::OverlayDelta(overlay) }
   if is_off_the_record {
     let mut i = 0
@@ -1318,6 +1339,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
   }
   SnapshotPacket::FullSnapshot(SidebarSnapshot::{
+    popup_capable, popup_surface, popup_closed,
     window_id, active_profile_id, active_space_id, is_off_the_record, favicon_scope,
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width, sidebar_presentation,
@@ -1499,6 +1521,7 @@ pub let zan_theme_override : signals::Signal[String] = signals::signal("system")
 
 /// Per-surface fine-grained reactive sidebar state (one instance per Chromium window).
 pub struct SidebarStore {
+  pub popup : PopupClient
   pub surface_id : Int
   pub snapshot : signals::Signal[SidebarSnapshot]
   pub snapshot_rev : signals::Signal[Int]
@@ -1613,6 +1636,7 @@ pub fn SidebarStore::new(
   has_host_dark_mode.set_broadcast(true)
   zan_theme_override.set_broadcast(true)
   SidebarStore::{
+    popup:PopupClient::new(),
     surface_id,
     snapshot: signals::signal(SidebarSnapshot::empty()),
     snapshot_rev: signals::signal(0),
@@ -1736,6 +1760,7 @@ pub fn parse_tab_id_str(raw : String) -> Option[Int] {
 }
 
 pub fn SidebarStore::close_context_menu(self : SidebarStore) -> Unit {
+  self.cancel_popup_request()
   if self.context_menu_kind.untracked() != "" {
     self.context_menu_kind.set("")
     self.context_menu_target_id.set("")
@@ -1818,7 +1843,7 @@ pub fn SidebarStore::folder_tabs_signal(self : SidebarStore, fid : String) -> si
 }
 
 pub fn SidebarStore::track_invoke(self : SidebarStore, req_id : Int64, method : String) -> Unit {
-  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else { 0 }
+  let sp_epoch = if method == "createSpace" && self.new_space_in_flight.v { self.new_space_epoch.v } else if method == "popupClose" && self.popup.closing.v is Some(old) { old.epoch } else if method.starts_with("popup") { self.popup.epoch.v } else { 0 }
   self.pending_invokes[req_id] = (method, self.active_profile_id.get(), self.last_overlay_seq.v, sp_epoch)
 }
 
@@ -1881,6 +1906,10 @@ pub fn SidebarStore::handle_invoke_reply(
     Some(entry) => { self.pending_invokes.remove(req_id); entry }
     None => return
   }
+  if method.starts_with("popup") {
+    self.popup_reply(method, origin_space_epoch, ok, payload_json)
+    return
+  }
   if method == "showProfileInWindow" {
     if origin_overlay_seq != self.last_overlay_seq.v {
       return
@@ -1922,7 +1951,7 @@ pub fn SidebarStore::handle_invoke_reply(
     } else if method == "createFolder" {
       self.new_folder_field.set("")
       self.new_folder_open.set(false)
-    } else if (method == "archiveTab" || method == "addFavorite") && self.overlay_open.get() {
+    } else if (method == "archiveTab" || method == "addFavorite") && self.popup.surface.untracked() is None && self.overlay_open.get() {
       (self.invoke)("overlayClose", "{}")
     }
   } else {
@@ -2096,8 +2125,16 @@ fn utf16_code_unit_len(s : String) -> Int {
   units
 }
 
+fn SidebarStore::superseded_overlay_close(self : SidebarStore, ov : OverlayState) -> Bool {
+  if ov.open || ov.seq <= 0 { return false }
+  if self.popup.surface.untracked() is Some(menu) { return ov.seq < menu.generation }
+  self.overlay_open.untracked() && ov.seq < self.last_overlay_seq.v
+}
+
 pub fn SidebarStore::apply_overlay_only(self : SidebarStore, ov : OverlayState) -> Unit {
+  if self.superseded_overlay_close(ov) { return }
   signals::batch(fn() -> Unit {
+    self.set_popup_surface(None)
     let active_pid = self.active_profile_id.untracked()
     let was_open = self.overlay_open.untracked()
     let session_changed = (ov.open && (!was_open || ov.seq != self.last_overlay_seq.v)) || (was_open && !ov.open)
@@ -2239,6 +2276,24 @@ fn snapshot_tabs_come_or_go(had : Bool, prev : SidebarSnapshot, next : SidebarSn
 }
 
 fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapshot) -> Unit {
+  if snap.popup_surface is None && self.superseded_overlay_close(snap.overlay) { return }
+  let same_origin = fn(req : PopupAttempt) { req.window == snap.window_id && req.profile == snap.active_profile_id }
+  if self.popup.opening.v is Some(old) && !same_origin(old) {
+    self.popup.opening.v = None
+    self.popup.presented.set(false)
+  }
+  if self.popup.closing.v is Some(old) && !same_origin(old) { self.popup.closing.v = None }
+  if self.popup.deleted_opener.v is Some(old) && !same_origin(old) { self.popup.deleted_opener.v = None }
+  if self.popup.focused.v is Some((req, node)) {
+    let prev = self.snapshot.untracked()
+    if !same_origin(req) || !req.root.alive() || req.root.tree.focused_now().0 != Some(node) {
+      self.popup.focused.v = None
+    } else if prev.tabs != snap.tabs || prev.folders != snap.folders {
+      self.restore_popup_focus(req, snap, previous=Some(node))
+    }
+  }
+  self.set_popup_surface(snap.popup_surface)
+  if snap.popup_closed is Some(receipt) { self.receive_popup_close(receipt, snap) }
   let prev = self.snapshot.untracked()
   let had_snapshot = self.has_applied_snapshot.v
   let prev_eff_space = self.last_effective_space_id.v
@@ -2589,7 +2644,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   } else if had_snapshot &&
             (prev_space != snap.active_space_id ||
              prev_eff_space != eff_space_id ||
-             prev_profile != snap.active_profile_id) {
+             prev_profile != snap.active_profile_id ||
+             (prev.active_tab_id > 0 && prev.active_tab_id != snap.active_tab_id)) {
     self.close_context_menu()
   }
   self.has_applied_snapshot.v = true
@@ -2634,6 +2690,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
       ctx_kind == "downloads"
     }
     if !still_exists {
+      if self.popup.opening.v is Some(req) && req.submitted && req.profile == snap.active_profile_id {
+        self.popup.deleted_opener.v = Some(req)
+      }
       self.close_context_menu()
     } else if ctx_kind == "tab" && self.context_menu_folders_open.untracked() {
       let submenu_valid = if snap.is_off_the_record {

@@ -493,24 +493,24 @@ void TestChildHwndShortcutForwardingPolicy() {
   assert(tracker.empty());
   assert(!tracker.ConsumeForwardedUp('S'));
   // Initial down + 3 auto-repeat downs deduplicate to one tracked 'S':
-  tracker.RecordForwardedDown('S');
-  tracker.RecordForwardedDown('S');
-  tracker.RecordForwardedDown('S');
+  tracker.RecordForwardedDown('S', 42);
+  tracker.RecordForwardedDown('S', 42);
+  tracker.RecordForwardedDown('S', 42);
   assert(!tracker.empty());
   // Releasing 'S' (even after Ctrl/Shift released) consumes exactly once:
-  assert(tracker.ConsumeForwardedUp('S'));
+  assert(tracker.ConsumeForwardedUp('S') == 42);
   assert(tracker.empty());
   assert(!tracker.ConsumeForwardedUp('S'));
   // Quick second press-release cycle works identically:
-  tracker.RecordForwardedDown('S');
-  assert(tracker.ConsumeForwardedUp('S'));
+  tracker.RecordForwardedDown('S', 42);
+  assert(tracker.ConsumeForwardedUp('S') == 42);
   // Focus loss / detach clears any lingering down state:
-  tracker.RecordForwardedDown('K');
+  tracker.RecordForwardedDown('K', 37);
   tracker.Clear();
   assert(tracker.empty() && !tracker.ConsumeForwardedUp('K'));
   // Capacity overflow retains most recent keys cleanly without OOB:
   for (uint32_t k = 'A'; k < 'A' + 12; ++k) {
-    tracker.RecordForwardedDown(k);
+    tracker.RecordForwardedDown(k, 37);
   }
   assert(tracker.ConsumeForwardedUp('L'));
   assert(!tracker.ConsumeForwardedUp('A'));

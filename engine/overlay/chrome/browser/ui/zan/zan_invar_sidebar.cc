@@ -2473,8 +2473,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       NotePopupPointerRequestPlatform(NativePopupOpenerView());
     const PopupCaller caller{from_sidebar ? origin.surface : overlay->surface(),
                              from_sidebar};
-    if (caller.surface.slot != reply_surface_id || caller.surface.slot <= 0)
+    if (caller.surface.slot != reply_surface_id || caller.surface.slot <= 0) {
+      if (reply_surface_id > 0)
+        Reply(reply_surface_id, req_id, false, base::Value(false));
       return;
+    }
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
         base::BindOnce(

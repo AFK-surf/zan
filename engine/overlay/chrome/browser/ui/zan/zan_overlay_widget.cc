@@ -208,6 +208,16 @@ void ZanOverlayWidget::OnSidebarSnapshotUpdated(
   PushInvarOverlayState(last_overlay_request_, /*open=*/true, &base_snapshot);
 }
 
+#if BUILDFLAG(IS_WIN)
+void ZanOverlayWidget::SyncPopupShortcutTarget(const base::DictValue& request,
+                                               bool open) {
+  auto* browser = open && request.FindDict("popup") ? GetBrowserWidget() : nullptr;
+  auto* native_view = ZanInvarLoader::Get()->native_view()(invar_surface_id_);
+  SetInvarPopupShortcutTarget(native_view,
+                              browser ? views::HWNDForWidget(browser) : nullptr);
+}
+#endif
+
 void ZanOverlayWidget::PushInvarOverlayDeltaOnly(const base::DictValue& request,
                                                  bool open) {
   ZanInvarLoader* loader = ZanInvarLoader::Get();
@@ -218,6 +228,9 @@ void ZanOverlayWidget::PushInvarOverlayDeltaOnly(const base::DictValue& request,
     PushInvarOverlayState(request, open);
     return;
   }
+#if BUILDFLAG(IS_WIN)
+  SyncPopupShortcutTarget(request, open);
+#endif
   base::DictValue delta;
   delta.Set("overlayOnly", true);
   delta.Set("overlay", ZanInvarSidebar::BuildOverlayPayloadDict(
@@ -244,6 +257,9 @@ void ZanOverlayWidget::PushInvarOverlayState(
       !ZanInvarLoader::Get()->is_loaded()) {
     return;
   }
+#if BUILDFLAG(IS_WIN)
+  SyncPopupShortcutTarget(request, open);
+#endif
   const int seq = static_cast<int>(overlay_open_seq_);
   base::DictValue full =
       prebuilt_base

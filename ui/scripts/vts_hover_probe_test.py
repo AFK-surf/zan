@@ -1701,6 +1701,7 @@ def run_input_subclass_probe(td: pathlib.Path, sanitize: list[str]) -> None:
     win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
     focus = win_src[win_src.index("bool PointerStartedInSidebarPlatform("):win_src.index("bool CanFocusPopupWindowPlatform(")]
     body = win_src[win_src.index("struct ChildInputConfig"):win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,")]
+    body += win_src[win_src.index("void SetInvarPopupShortcutTarget("):win_src.index("void NotifyMemberWindowRaisedPlatform(")]
     probe = r'''
 #include <cassert>
 #include <cstdint>
@@ -1757,6 +1758,7 @@ using SHORT = short;
 
 constexpr UINT WM_NCDESTROY = 0x0082;
 constexpr UINT WM_MOUSEACTIVATE = 0x0021;
+constexpr UINT WM_SETFOCUS = 0x0007;
 constexpr UINT WM_KILLFOCUS = 0x0008;
 constexpr UINT WM_KEYDOWN = 0x0100;
 constexpr UINT WM_KEYUP = 0x0101;
@@ -1786,13 +1788,19 @@ static HWND g_parent = reinterpret_cast<HWND>(0x100);
 static LRESULT g_def_return = MA_ACTIVATE;
 static int g_send_calls = 0;
 static int g_remove_calls = 0;
-static bool g_ctrl_down = false;
+static bool g_ctrl_down = false, g_shift_down = false, g_alt_down = false;
+static HWND last_target;
+static UINT last_msg;
+static WPARAM last_vk;
+static LPARAM last_bits;
 
 HWND GetAncestor(HWND, UINT) { return g_parent; }
 HWND GetParent(HWND) { return g_parent; }
 BOOL IsWindow(HWND h) { return h != nullptr; }
-SHORT GetKeyState(int vk) { return (vk == VK_CONTROL && g_ctrl_down) ? static_cast<SHORT>(0x8000) : 0; }
-LRESULT SendMessageW(HWND, UINT, WPARAM, LPARAM) { ++g_send_calls; return 0; }
+SHORT GetKeyState(int vk) { return ((vk == VK_CONTROL && g_ctrl_down) || (vk == VK_SHIFT && g_shift_down) || (vk == VK_MENU && g_alt_down)) ? static_cast<SHORT>(0x8000) : 0; }
+LRESULT SendMessageW(HWND dest, UINT msg, WPARAM vk, LPARAM bits) {
+  last_target = dest; last_msg = msg; last_vk = vk; last_bits = bits; ++g_send_calls; return 0;
+}
 using SUBCLASSPROC = LRESULT (*)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 BOOL RemoveWindowSubclass(HWND, SUBCLASSPROC, UINT_PTR) { ++g_remove_calls; return 1; }
 LRESULT DefSubclassProc(HWND h, UINT msg, WPARAM, LPARAM) {
@@ -1890,6 +1898,81 @@ int main() {
   ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYDOWN, 'K', 0, kZanInvarShortcutSubclassId, 0);
   assert(g_send_calls == 1);
   assert(pump->kicks.size() == 4 && pump->kicks.back() == 0xBEEF);
+
+  ZanInvarShortcutSubclassProc(sidebar_hwnd, WM_KEYUP, 'K', 0, kZanInvarShortcutSubclassId, 0);
+  HWND browser = reinterpret_cast<HWND>(0x300);
+  SetInvarPopupShortcutTarget(overlay_hwnd, browser);
+  for (int mods = 0; mods < 8; ++mods) {
+    g_ctrl_down = mods & 1;
+    g_shift_down = mods & 2;
+    g_alt_down = mods & 4;
+    for (bool sys : {false, true}) {
+      for (unsigned vk = 0; vk < 256; ++vk) {
+        const UINT down = sys ? WM_SYSKEYDOWN : WM_KEYDOWN;
+        const UINT up = sys ? WM_SYSKEYUP : WM_KEYUP;
+        const LPARAM bits = 0x12345;
+        const bool expected = ShouldForwardChildHwndKeyToParent(
+            vk, g_ctrl_down, g_alt_down, g_shift_down, sys);
+        for (HWND source : {sidebar_hwnd, overlay_hwnd}) {
+          for (auto msg : {down, up}) {
+            g_send_calls = 0;
+            ZanInvarShortcutSubclassProc(source, msg, vk, bits, kZanInvarShortcutSubclassId, 0);
+            assert(g_send_calls == (expected ? 1 : 0));
+            if (expected) {
+              assert(last_target == (source == overlay_hwnd ? browser : g_parent));
+              assert(last_msg == msg && last_vk == vk && last_bits == bits);
+            }
+          }
+        }
+      }
+    }
+  }
+  SetInvarPopupShortcutTarget(overlay_hwnd, nullptr);
+  g_ctrl_down = true; g_alt_down = false; g_shift_down = false; g_send_calls = 0;
+  ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, 'L', 0, kZanInvarShortcutSubclassId, 0);
+  assert(g_send_calls == 0);
+
+  HWND second_owner = reinterpret_cast<HWND>(0x301);
+  for (HWND next : {static_cast<HWND>(nullptr), second_owner}) {
+    SetInvarPopupShortcutTarget(overlay_hwnd, browser);
+    g_send_calls=0;
+    ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYDOWN, 'L', 0x123, kZanInvarShortcutSubclassId, 0);
+    assert(g_send_calls==1 && last_target==browser && last_msg==WM_KEYDOWN);
+    SetInvarPopupShortcutTarget(overlay_hwnd, next);
+    // The replacement editor's unmodified text stays in the editor.
+    g_ctrl_down=false;
+    for (auto msg : {WM_KEYDOWN, WM_KEYUP})
+      ZanInvarShortcutSubclassProc(overlay_hwnd, msg, 'A', 0, kZanInvarShortcutSubclassId, 0);
+    assert(g_send_calls==1);
+    ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYUP, 'L', 0x321, kZanInvarShortcutSubclassId, 0);
+    assert(g_send_calls==2 && last_target==browser && last_msg==WM_KEYUP && last_bits==0x321);
+    ZanInvarShortcutSubclassProc(overlay_hwnd, WM_KEYUP, 'L', 0x321, kZanInvarShortcutSubclassId, 0);
+    assert(g_send_calls==2);
+    g_ctrl_down=true;
+  }
+
+  // Full owner round-trip, external loss, and a new press after the owner
+  // received the original release while the shared child was unfocused.
+  for (int route = 0; route < 4; ++route) {
+    auto input = [&](UINT message, WPARAM value) {
+      ZanInvarShortcutSubclassProc(overlay_hwnd, message, value, 0,
+                                   kZanInvarShortcutSubclassId, 0);
+    };
+    g_ctrl_down=true; g_send_calls=0;
+    SetInvarPopupShortcutTarget(overlay_hwnd,browser);
+    input(WM_KEYDOWN,'L');
+    assert(g_send_calls==1 && last_target==browser);
+    input(WM_KILLFOCUS,reinterpret_cast<WPARAM>(route==1 ? second_owner : browser));
+    SetInvarPopupShortcutTarget(overlay_hwnd,nullptr);
+    input(WM_SETFOCUS,reinterpret_cast<WPARAM>(route==2 ? second_owner : browser));
+    g_ctrl_down=false;
+    if (route==3) input(WM_KEYDOWN,'L');  // a fresh press in the editor
+    input(WM_KEYUP,'L');
+    assert(g_send_calls==(route==0 ? 2 : 1));
+    if (route==0) assert(last_target==browser && last_msg==WM_KEYUP);
+    input(WM_KEYUP,'L');
+    assert(g_send_calls==(route==0 ? 2 : 1));
+  }
 
   // 3. WM_MOUSEACTIVATE turns MA_ACTIVATEANDEAT -> MA_ACTIVATE while strictly
   //    preserving MA_NOACTIVATEANDEAT and MA_NOACTIVATE so a non-activating

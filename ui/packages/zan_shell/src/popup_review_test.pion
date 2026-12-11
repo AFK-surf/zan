@@ -1,0 +1,185 @@
+import "lg"
+import "ui"
+import "view"
+
+fn review_snapshot(crowded : Bool, extra : String) -> String {
+  let mut tabs = ""
+  if crowded {
+    for id in 2..<90 {
+      tabs += "{\"id\":" + id.to_string() + ",\"title\":\"Other " + id.to_string() + "\",\"url\":\"https://elsewhere.example/\",\"spaceId\":\"w\"},"
+    }
+  }
+  "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":1,\"hostCaps\":{\"popupV1\":true},\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"favorite\",\"title\":\"Favorite example\",\"url\":\"https://example.com\"}],\"tabs\":[" + tabs + "{\"id\":1,\"title\":\"Opener\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}]" + extra + "}"
+}
+
+fn review_open(st : SidebarStore,t : ui::Tester,calls : Array[(String,String)]) -> Unit {
+  let (x,y,w,h) = t.get(view::Role::Button,label="Opener").rect
+  t.right_click(x+w/2.0,y+h/2.0)
+  t.run_for(100.0)
+  st.track_invoke(1L,"popupGeometry")
+  st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  t.run_for(100.0)
+  debug_assert(calls[calls.length()-1].0 == "popupOpen", "popupOpen missing")
+  st.track_invoke(2L,"popupOpen")
+  st.handle_invoke_reply(2L,true,"14")
+  t.run_for(100.0)
+}
+fn review_receipt(reason : String) -> String {
+  ",\"popupClosed\":{\"popupId\":\"sidebar-1\",\"openerToken\":\"sidebar-1\",\"generation\":14,\"reason\":\"" + reason + "\",\"restoreFocus\":true}"
+}
+
+test "Review267 new local menu survives asynchronous outside receipt" {
+  let calls : Array[(String,String)] = []
+  let st = SidebarStore::new(601,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+  st.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+  let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+  t.run_for(140.0)
+  review_open(st,t,calls)
+  let (fx,fy,fw,fh) = t.get(view::Role::Button,label="Favorite example").rect
+  t.right_click(fx+fw/2.0,fy+fh/2.0)
+  t.run_for(60.0)
+  debug_assert(st.context_menu_kind.untracked() == "favorite", "favorite received outside right-click; current=" + st.context_menu_kind.untracked())
+  debug_assert(t.query(view::Role::Region, label="Sidebar Context Menu") is Some(_), "new favorite immediately visible")
+  st.apply_snapshot(parse_snapshot_json(review_snapshot(false,review_receipt("deactivate"))))
+  t.run_for(100.0)
+  debug_assert(st.context_menu_kind.untracked() == "favorite", "earlier tab receipt cleared newer favorite: kind=" + st.context_menu_kind.untracked())
+  t.dispose()
+}
+
+test "Review267 refocus after virtual row rebinding" {
+  for same_snapshot in [false, true] {
+    let calls : Array[(String,String)] = []
+    let st = SidebarStore::new(602,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+    st.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+    let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+    t.run_for(140.0)
+    review_open(st,t,calls)
+    if !same_snapshot {
+      st.apply_snapshot(parse_snapshot_json(review_snapshot(true,"")))
+      t.run_for(120.0)
+      debug_assert(st.popup.presented.untracked(), "popup remains open over reorder")
+    }
+    st.apply_snapshot(parse_snapshot_json(review_snapshot(true,review_receipt("escape"))))
+    t.run_for(100.0)
+    for i in 2..<90 {
+      if t.query(view::Role::Button,label="Other "+i.to_string()) is Some(row) {
+        debug_assert(!row.focused, "Escape focused a different tab: "+t.focus_said())
+      }
+    }
+    t.dispose()
+  }
+}
+
+test "Review267 Windows browser shortcuts while menu owns keys" {
+  let calls : Array[(String,String)] = []
+  let st = SidebarStore::new(603,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+  let r = PopupRect::{x:0,y:0,w:212,h:430}
+  let open = popup_open_json("x","x","tab","1",false,r,r)
+  let packet = open.slice(0,open.length()-1) + ",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  let overlay = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet + "}"
+  let t = ui::Tester::tree(fn(root){build_overlay_view(root,st)},w=212.0,h=430.0,platform=3,keys=3,theme=lg::ui_theme)
+  st.apply_snapshot(parse_snapshot_json(review_snapshot(false,overlay)))
+  t.run_for(100.0)
+  calls.clear()
+  t.key(ui::key_of_char('t'), mods=ui::mod_ctrl)
+  debug_assert(calls.length() == 1 && calls[0].0 == "openCommandOverlay", "Ctrl+T positive control")
+  calls.clear()
+  t.key(ui::key_of_char('l'), mods=ui::mod_ctrl)
+  t.key(ui::key_of_char('k'), mods=ui::mod_ctrl)
+  // Win32 delivers these before Pion. The paired vts_hover_probe drives the
+  // production subclass and checks the destination and both native messages.
+  debug_assert(calls.length() == 0, "Pion duplicated browser-owned shortcuts")
+  t.dispose()
+}
+
+test "Review267 split-view right half refocuses right half after virtual rebinding" {
+  let calls : Array[(String,String)] = []
+  let st = SidebarStore::new(604,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+  let split_pair = "{\"id\":10,\"title\":\"Split Left\",\"url\":\"https://left.example/\",\"spaceId\":\"w\",\"splitId\":\"sp1\"},{\"id\":11,\"title\":\"Split Right\",\"url\":\"https://right.example/\",\"spaceId\":\"w\",\"splitId\":\"sp1\"}"
+  let make_snap = fn(reordered : Bool, extra : String) -> String {
+    let prefix = if reordered { "{\"id\":2,\"title\":\"Inserted\",\"url\":\"https://other.example/\",\"spaceId\":\"w\"}," } else { "" }
+    "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":11,\"hostCaps\":{\"popupV1\":true},\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + prefix + split_pair + "]" + extra + "}"
+  }
+  st.apply_snapshot(parse_snapshot_json(make_snap(false,"")))
+  let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=220.0,h=600.0,theme=lg::ui_theme)
+  t.run_for(140.0)
+  let (x,y,w,h) = t.get(view::Role::Button,label="Split Right").rect
+  t.right_click(x+w/2.0,y+h/2.0)
+  t.run_for(100.0)
+  st.track_invoke(1L,"popupGeometry")
+  st.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  t.run_for(100.0)
+  st.track_invoke(2L,"popupOpen")
+  st.handle_invoke_reply(2L,true,"14")
+  t.run_for(100.0)
+  // Reorder the list and deliver the Escape close receipt with restoreFocus.
+  st.apply_snapshot(parse_snapshot_json(make_snap(true,review_receipt("escape"))))
+  t.run_for(100.0)
+  debug_assert(t.get(view::Role::Button,label="Split Right").focused, "Escape must refocus Split Right, not Split Left")
+  debug_assert(!t.get(view::Role::Button,label="Split Left").focused, "Split Left must not steal right-half focus")
+  t.dispose()
+}
+
+test "Review267 active tab switch in same space closes pending and presented popup" {
+  let make_snap = fn(active_id : Int, reordered : Bool) -> String {
+    let t1 = "{\"id\":1,\"title\":\"Tab One\",\"url\":\"https://one.example/\",\"spaceId\":\"w\"}"
+    let t2 = "{\"id\":2,\"title\":\"Tab Two\",\"url\":\"https://two.example/\",\"spaceId\":\"w\"}"
+    let tabs = if reordered { t2 + "," + t1 } else { t1 + "," + t2 }
+    "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"activeTabId\":" + active_id.to_string() + ",\"hostCaps\":{\"popupV1\":true},\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs + "]}"
+  }
+  // 1. Pending (submitted popupOpen awaiting reply): switching activeTabId 1 -> 2 closes menu and sends popupClose when reply arrives.
+  let calls1 : Array[(String,String)] = []
+  let st1 = SidebarStore::new(605,fn(m,p){calls1.push((m,p))},fn(_,_,_,_){()})
+  st1.apply_snapshot(parse_snapshot_json(make_snap(1, false)))
+  let t1 = ui::Tester::tree(fn(root){build_sidebar_view(root,st1)}, w=220.0,h=600.0,theme=lg::ui_theme)
+  t1.run_for(120.0)
+  let (x1,y1,w1,h1) = t1.get(view::Role::Button,label="Tab One").rect
+  t1.right_click(x1+w1/2.0,y1+h1/2.0)
+  t1.run_for(100.0)
+  st1.track_invoke(1L,"popupGeometry")
+  st1.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  t1.run_for(100.0)
+  debug_assert(calls1[calls1.length()-1].0 == "popupOpen", "pending case submitted popupOpen")
+  st1.track_invoke(2L,"popupOpen")
+  calls1.clear()
+  // Reorder with unchanged activeTabId must keep pending menu alive.
+  st1.apply_snapshot(parse_snapshot_json(make_snap(1, true)))
+  t1.run_for(80.0)
+  debug_assert(st1.context_menu_kind.untracked() == "tab" && st1.popup.opening.v is Some(_), "same activeTabId reorder keeps pending popup")
+  // Switch activeTabId 1 -> 2 in same space cancels pending menu; late popupOpen reply issues popupClose.
+  st1.apply_snapshot(parse_snapshot_json(make_snap(2, true)))
+  t1.run_for(80.0)
+  debug_assert(st1.context_menu_kind.untracked() == "" && st1.popup.opening.v is None, "activeTabId change clears pending popup")
+  st1.handle_invoke_reply(2L,true,"19")
+  t1.run_for(80.0)
+  debug_assert(calls1.length() == 1 && calls1[0].0 == "popupClose" && calls1[0].1.contains("\"generation\":19"), "late popupOpen reply after activeTabId switch emits popupClose")
+  t1.dispose()
+
+  // 2. Presented popup: switching activeTabId 1 -> 2 immediately clears menu and emits popupClose.
+  let calls2 : Array[(String,String)] = []
+  let st2 = SidebarStore::new(606,fn(m,p){calls2.push((m,p))},fn(_,_,_,_){()})
+  st2.apply_snapshot(parse_snapshot_json(make_snap(1, false)))
+  let t2 = ui::Tester::tree(fn(root){build_sidebar_view(root,st2)}, w=220.0,h=600.0,theme=lg::ui_theme)
+  t2.run_for(120.0)
+  let (x2,y2,w2,h2) = t2.get(view::Role::Button,label="Tab One").rect
+  t2.right_click(x2+w2/2.0,y2+h2/2.0)
+  t2.run_for(100.0)
+  st2.track_invoke(1L,"popupGeometry")
+  st2.handle_invoke_reply(1L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+  t2.run_for(100.0)
+  st2.track_invoke(2L,"popupOpen")
+  st2.handle_invoke_reply(2L,true,"21")
+  t2.run_for(100.0)
+  debug_assert(st2.popup.presented.untracked(), "popup is presented")
+  calls2.clear()
+  // Reorder with same activeTabId keeps presented popup open.
+  st2.apply_snapshot(parse_snapshot_json(make_snap(1, true)))
+  t2.run_for(80.0)
+  debug_assert(st2.popup.presented.untracked() && calls2.length() == 0, "same activeTabId reorder keeps presented popup")
+  // Switching activeTabId 1 -> 2 immediately closes presented popup and emits popupClose.
+  st2.apply_snapshot(parse_snapshot_json(make_snap(2, true)))
+  t2.run_for(80.0)
+  debug_assert(!st2.popup.presented.untracked() && st2.context_menu_kind.untracked() == "", "activeTabId switch closes presented popup")
+  debug_assert(calls2.length() == 1 && calls2[0].0 == "popupClose" && calls2[0].1.contains("\"generation\":21"), "activeTabId switch emits popupClose for presented popup")
+  t2.dispose()
+}

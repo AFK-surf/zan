@@ -323,6 +323,7 @@ struct TabDrag {
   cancelled : signals::Ref[Bool]
   ///| what is laid out where, by id: tab rows, folder headers, the Favorites grid, the Today divider
   rows : Map[String, view::View]
+  split_halves : Map[String, view::View]
   folders : Map[String, view::View]
   favs : signals::Ref[Option[view::View]]
   sb_box : signals::Ref[Option[view::View]]
@@ -339,6 +340,29 @@ struct TabDrag {
   ghost_url : signals::Ref[String]
 }
 
+let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
+
+/// Restore the logical row even if a virtual list has rebound the original button.
+pub fn sidebar_menu_refocus(button : view::View, kind : String, id : String) -> () -> Bool {
+  let owner = sidebar_rows.try_untracked(button)
+  fn() {
+    guard owner is Some(rows) else { return false }
+    let current = if kind == "folder" {
+      rows.folders.get(id)
+    } else {
+      match rows.split_halves.get(id) {
+        Some(half) => Some(half)
+        None => rows.rows.get(id)
+      }
+    }
+    guard current is Some(row) && row.alive() else { return false }
+    if row.tree.holds(row.id(), button.id()) && button.ask_focus(visible=true) { return true }
+    for item in row.tree.focus_order() {
+      if row.tree.holds(row.id(), item.id) && row.tree.focus_to(Some(item.id), visible=true) { return true }
+    }
+    false
+  }
+}
 ///| How far a press moves before it drags the tab (pt).
 let TAB_DRAG_SLOP : Double = 4.0 // SP_4
 
@@ -359,6 +383,7 @@ fn TabDrag::new(edge : Double) -> TabDrag {
     before: signals::signal(""),
     cancelled: view::ref_new(false),
     rows: Map::new(),
+    split_halves: Map::new(),
     folders: Map::new(),
     favs: view::ref_new(None),
     sb_box: view::ref_new(None),
@@ -1681,11 +1706,27 @@ fn build_split_tab_half(
   dr : TabDrag,
 ) -> Unit {
   let item_untracked = fn() -> ShellTabItem { signals::untracked(item_by) }
+  let id_c = signals::computed(fn(_prev) -> String { item_by().id })
   let url_c = signals::computed(fn(_prev) -> String { item_by().url })
   let loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
   let unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
   let tab_title = fn() -> String { item_by().title }
   let _ = card.box(fn(half : view::View) -> Unit {
+    let bound_id : signals::Ref[String] = ui::ref_new("")
+    let sync_half_id = fn(next_id : String) -> Unit {
+      let prev_id = bound_id.v
+      if prev_id == next_id { return }
+      if prev_id != "" {
+        match dr.split_halves.get(prev_id) {
+          Some(v) if v.id() == half.id() => dr.split_halves.remove(prev_id)
+          _ => ()
+        }
+      }
+      bound_id.v = next_id
+      if next_id != "" { dr.split_halves.set(next_id, half) }
+    }
+    sync_half_id(item_untracked().id)
+    half.reacts(fn() { id_c.get() }, sync_half_id, at_start=false)
     let pressed = signals::signal(false)
     let closable : signals::Signal[Bool] = signals::signal(false)
     let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
@@ -1698,6 +1739,13 @@ fn build_split_tab_half(
     let close_half = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
     tab_close_rows.v.push((fn() { item_untracked().id }, half, close_half))
     let _ = half.owns(fn() {
+      let cur_id = bound_id.v
+      if cur_id != "" {
+        match dr.split_halves.get(cur_id) {
+          Some(v) if v.id() == half.id() => dr.split_halves.remove(cur_id)
+          _ => ()
+        }
+      }
       let keep : Array[(() -> String, view::View, () -> Unit)] = []
       for r in tab_close_rows.v {
         if r.1.alive() && r.1.id() != half.id() {
@@ -2475,6 +2523,7 @@ fn build_sidebar_contents(
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
   let dr = TabDrag::new(edge)
+  sidebar_rows.provide_is(sb, dr)
   dr.sb_box.v = Some(sb)
   // 1. Top row: traffic-light clearance + navigation (docked only), then the address field.
   if include_top_row {

@@ -1111,13 +1111,13 @@ fn build_sidebar_context_menu(
   dismiss : (Bool) -> Unit,
 ) -> Unit {
   build_context_menu_surface(root, store,
-    fn() { store.context_menu_kind.get() }, fn() { store.context_menu_target_id.get() },
+    fn() { if store.popup.presented.get() { "" } else { store.context_menu_kind.get() } }, fn() { store.context_menu_target_id.get() },
     fn() { (store.context_menu_anchor_x.get(), store.context_menu_anchor_y.get()) },
     fn() {
       let w = root.window_w()
       let h = root.window_h()
       (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
-    }, dismiss, extra_rows=Some(fn(body : view::View, list_max_h : () -> Double) {
+    }, dismiss, measured=Some(fn(h) { store.measure_popup_opener(h) }), extra_rows=Some(fn(body : view::View, list_max_h : () -> Double) {
     // 2. Favorite Tile Context Menu
     body.show(fn() { store.context_menu_kind.get() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
       let _ = fm.gap(view::Live::Is(1.0))
@@ -1595,12 +1595,11 @@ fn zan_foot_btn(
       store.context_menu_folders_open.set(false)
       // (a foot button's menu opens above it, a top button's below it)
       store.context_menu_anchor_y.set(if below { y + h + 4.0 } else if rises { y - v.window_h() } else { y - 152.0 })
-      store.context_menu_target_id.set("")
       match opener {
         Some(r) => r.v = Some((v.id(), by_keys))
         None => ()
       }
-      store.context_menu_kind.set(kind)
+      store.select_context_menu(kind, "")
     },
     fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_ui::shell_fade(b, fn() { btn.hovered() || btn.pressed() || store.context_menu_kind.get() == kind })
@@ -1772,8 +1771,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       let (_, row_y, _, _) = button.placed_window_now()
       store.context_menu_anchor_x.set(m.wx)
       store.context_menu_anchor_y.set(if next_kind == "tab" { m.wy } else { row_y })
-      store.context_menu_target_id.set(raw_id)
-      store.context_menu_kind.set(next_kind)
+      store.select_context_menu(next_kind, raw_id)
+      if next_kind == "tab" { store.begin_popup("tab", raw_id, button, root, m.wx, m.wy, by_keys) }
     }),
     context_holds_button: Some(fn(id) {
       menu_opener.v is Some((opener, true)) && opener == id && store.context_menu_kind.get() == "tab"
@@ -1792,8 +1791,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
       store.context_menu_anchor_y.set(y)
-      store.context_menu_target_id.set(fid)
-      store.context_menu_kind.set("favorite")
+      store.select_context_menu("favorite", fid)
     }),
     on_folder_context: Some(fn(fid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
       if store.context_menu_kind.untracked() == "folder" && store.context_menu_target_id.untracked() == fid {
@@ -1807,8 +1805,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       menu_opener.v = Some((button.id(), by_keys))
       store.context_menu_anchor_x.set(m.wx)
       store.context_menu_anchor_y.set(m.wy)
-      store.context_menu_target_id.set(fid)
-      store.context_menu_kind.set("folder")
+      store.select_context_menu("folder", fid)
+      store.begin_popup("folder", fid, button, root, m.wx, m.wy, by_keys)
     }),
     on_tab_count_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
@@ -1822,7 +1820,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.extensions_menu_open.set(false); store.context_menu_folders_open.set(false)
       let wh = root.window_h()
       store.context_menu_anchor_y.set((if wh > 0.0 { wh } else { 800.0 }) - 260.0)
-      store.context_menu_target_id.set(""); store.context_menu_kind.set("spaces")
+      store.select_context_menu("spaces", "")
     }),
   }
   shell_ui::build_embedded_sidebar(

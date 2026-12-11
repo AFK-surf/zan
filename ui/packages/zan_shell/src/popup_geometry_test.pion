@@ -1,0 +1,61 @@
+test "Popup menu placement retains the painted shadow across the sidebar edge and flips inside the client" {
+  let area = PopupRect::{x: -12, y: -30, w: 1000, h: 640}
+  let point = PopupRect::{x: 223, y: 116, w: 0, h: 0}
+  debug_assert(popup_placement(area, point, 196, 90, 8) == Some(PopupRect::{x:215, y:108, w:212, h:106}), "cross sidebar edge")
+  let edge = PopupRect::{x:980, y:598, w:0, h:0}
+  debug_assert(popup_placement(area, edge, 196, 90, 8) == Some(PopupRect::{x:776, y:500, w:212, h:106}), "flip left and up")
+  debug_assert(popup_placement(area, point, 1800, 900, 8) == Some(area), "scroll within work area")
+  debug_assert(popup_placement(area, point, 196, 0, 8) == None, "empty content")
+  debug_assert(popup_work_area("{\"x\":-12,\"y\":-30,\"w\":1000,\"h\":640}") == Some(area), "sidebar-relative origin")
+  debug_assert(popup_work_area("{\"w\":20,\"h\":20}") == None, "missing origin")
+}
+
+test "Popup codec validates bounded envelopes and quotes target identities" {
+  let rect = PopupRect::{x: 3, y: 9, w: 40, h: 20}
+  let raw = popup_open_json("req", "r12", "folder", "f:1\"q", true, rect, rect)
+  debug_assert(raw.contains("\"inputSource\":\"keyboard\""), "keyboard origin")
+  let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"w\",\"generation\":27,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":600,\"h\":400}}"
+  guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { debug_assert(false, "decode"); return }
+  debug_assert(menu.target == "f:1\"q" && menu.generation == 27 && menu.keyboard && menu.bounds == rect, "round trip")
+  let close = menu.message("escape", None)
+  debug_assert(close.contains("\"generation\":27") && close.contains("\"reason\":\"escape\"") && close.contains("\"windowId\":\"w\""), "close identity")
+  debug_assert(sj_popup_menu(SnapJson::new(raw)) == None, "open request without signed generation")
+}
+
+test "Popup close receipts keep keyboard restoration specific to Escape and its opener" {
+  let root = "{\"popupId\":\"menu\",\"generation\":9,\"openerToken\":\"row-7\","
+  let escape = root + "\"reason\":\"escape\",\"restoreFocus\":true}"
+  debug_assert(sj_popup_close(SnapJson::new(escape)) == Some(PopupCloseReceipt::{
+    id:"menu", generation:9, opener:"row-7", failed:false, restore:true
+  }), "restore the keyboard opener")
+  for reason in ["action", "outside", "deactivate", "geometry"] {
+    let closed = root + "\"reason\":\"" + reason + "\",\"restoreFocus\":true}"
+    guard sj_popup_close(SnapJson::new(closed)) is Some(receipt) else { debug_assert(false, "receipt"); return }
+    debug_assert(!receipt.restore, "closing elsewhere leaves its new target focused")
+  }
+  debug_assert(sj_popup_close(SnapJson::new(root + "\"reason\":\"escape\"}")) ==
+    Some(PopupCloseReceipt::{ id:"menu", generation:9, opener:"row-7", failed:false, restore:false }),
+    "absent native ownership never grants focus")
+  debug_assert(sj_popup_close(SnapJson::new("{\"popupId\":\"menu\"}")) == None, "incomplete receipt")
+}
+
+test "Popup placement flips each axis independently for keyboard rows and pointer anchors" {
+  let area = PopupRect::{ x:-260, y:-20, w:1000, h:640 }
+  for keys in [false, true] {
+    for right in [false, true] {
+      for bottom in [false, true] {
+        let anchor = PopupRect::{
+          x:if right { 715 } else { -259 }, y:if bottom { 591 } else { -19 },
+          w:if keys { 24 } else { 0 }, h:if keys { 28 } else { 0 },
+        }
+        let expected = PopupRect::{
+          x:if right { 511 } else if keys { -243 } else { -260 },
+          y:if bottom { 493 } else if keys { 1 } else { -20 },
+          w:212, h:106,
+        }
+        debug_assert(popup_placement(area, anchor, 196, 90, 8) == Some(expected),
+          "card and painted shadow fit the signed work area at every corner")
+      }
+    }
+  }
+}

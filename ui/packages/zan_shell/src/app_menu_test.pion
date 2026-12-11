@@ -453,6 +453,13 @@ test "sidebar menus: pointer opens with no selection, keyboard navigation shows 
         }
         debug_assert(found, "painted first row in " + kind)
       }
+      // Baseline local-menu case: the initiating control already has focus.
+      let opener = if kind == "tab" { "Alpha" } else { button }
+      for _ in 0..<64 {
+        if t.get(view::Role::Button, label=opener).focused { break }
+        t.key(ui::key_tab)
+      }
+      debug_assert(t.get(view::Role::Button, label=opener).focused, "sidebar owns focus before pointer menu")
       open_pointer()
       check(false, false, "open")
       let (x,y,w,h) = row().rect
