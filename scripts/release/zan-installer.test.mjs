@@ -36,6 +36,8 @@ export function validateNsisScript(src) {
   assert.ok(src.includes("MoveFileExW"), "NSIS installer must commit .zan-installed atomically");
   assert.ok(src.includes("GetAclInformation") && src.includes("GetAce"), "NSIS installer must inspect binary Win32 ACLs without fixed SDDL truncation");
   assert.ok(!src.includes("ConvertSecurityDescriptorToStringSecurityDescriptorW"), "NSIS installer must not use fixed-length SDDL string parsing");
+  assert.ok(!/\*\$[rR]?\d+\(&w/.test(src), "NSIS installer must not fixed-length read wide strings via *$N(&w...) from heap pointers (use kernel32::lstrcpynW)");
+  assert.ok(src.includes("kernel32::lstrcpynW("), "NSIS installer must copy ConvertSidToStringSidW pointers with bounded NUL-terminated kernel32::lstrcpynW");
   assert.ok(src.includes("Call un.AssertProtectedTree"), "Uninstaller must validate root & child ACLs/reparse points before mutating machine state");
   assert.ok(src.includes("AssertSafeExistingObject"), "Installer/uninstaller must validate independent per-file ACLs on existing objects");
   assert.ok(src.includes("ZAN_STAGING_MARKER"), "Installer must write staging marker before payload extraction for first-install recovery");
@@ -54,4 +56,8 @@ export function validateNsisScript(src) {
 test("zan-installer.nsi satisfies machine-install security invariants and sets SetOutPath before File /r", () => {
   const src = fs.readFileSync(nsiPath, "utf8");
   validateNsisScript(src);
+  assert.throws(
+    () => validateNsisScript(src.replace("kernel32::lstrcpynW(w .r5, p r4, i 128) p .r0", "*$4(&w128 .r5)")),
+    /lstrcpynW|fixed-length/,
+  );
 });
