@@ -1,0 +1,936 @@
+// Mock host for zan_sidebar_resize_grip.cc. sidebar_resize_grip_test.py puts everything above the
+// TEST line behind each Chromium header the production file includes, then compiles this file with
+// the production source. views::ResizeArea below follows M160's ui/views/controls/resize_area.cc.
+#ifndef SIDEBAR_RESIZE_GRIP_MOCK_H_
+#define SIDEBAR_RESIZE_GRIP_MOCK_H_
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+using SkColor = uint32_t;
+using U8CPU = unsigned;
+constexpr SkColor SK_ColorWHITE = 0xFFFFFFFFu;
+constexpr U8CPU SkColorGetA(SkColor c) { return c >> 24; }
+constexpr SkColor SkColorSetA(SkColor c, U8CPU a) { return (c & 0xFFFFFFu) | (a << 24); }
+
+#define FROM_HERE 0
+#define METADATA_HEADER(cls, base)
+#define BEGIN_METADATA(cls)
+#define END_METADATA
+
+namespace base {
+struct TimeDelta { int ms = 0; };
+struct TimeTicks { static TimeTicks Now() { return {}; } };
+inline TimeDelta Milliseconds(int ms) { return {ms}; }
+template <class Sig> class RepeatingCallback;
+template <class R, class... A>
+class RepeatingCallback<R(A...)> {
+ public:
+  RepeatingCallback() = default;
+  RepeatingCallback(std::function<R(A...)> f) : f_(std::move(f)) {}
+  R Run(A... a) const { return f_(a...); }
+ private:
+  std::function<R(A...)> f_;
+};
+template <class T> T* Unretained(T* p) { return p; }
+template <class Source, class Observer>
+class ScopedObservation {
+ public:
+  explicit ScopedObservation(Observer* observer) : observer_(observer) {}
+  ~ScopedObservation() { Reset(); }
+  void Observe(Source* source) {
+    source_ = source;
+    source_->AddObserver(observer_);
+  }
+  void Reset() {
+    if (source_) source_->RemoveObserver(observer_);
+    source_ = nullptr;
+  }
+  bool IsObserving() const { return source_ != nullptr; }
+ private:
+  Observer* observer_;
+  Source* source_ = nullptr;
+};
+template <class C> std::function<void()> BindOnce(void (C::*m)(), C* self) {
+  return [m, self] { (self->*m)(); };
+}
+class OneShotTimer {
+ public:
+  void Start(int, TimeDelta delay, std::function<void()> task) {
+    delay_ = delay;
+    task_ = std::move(task);
+  }
+  void Stop() { task_ = nullptr; }
+  bool IsRunning() const { return static_cast<bool>(task_); }
+  int delay_ms() const { return delay_.ms; }
+  void Fire() {
+    auto task = std::move(task_);
+    task_ = nullptr;
+    task();
+  }
+ private:
+  TimeDelta delay_;
+  std::function<void()> task_;
+};
+namespace i18n {
+inline bool g_rtl = false;
+inline bool IsRTL() { return g_rtl; }
+}  // namespace i18n
+}  // namespace base
+
+namespace gfx {
+struct Point {
+  int X = 0, Y = 0;
+  int x() const { return X; }
+  int y() const { return Y; }
+};
+struct Rect {
+  int X = 0, Y = 0, W = 0, H = 0;
+  Rect() = default;
+  Rect(int x, int y, int w, int h) : X(x), Y(y), W(w), H(h) {}
+  int x() const { return X; }
+  int right() const { return X + W; }
+  bool operator==(const Rect&) const = default;
+};
+struct RectF {
+  float X, Y, W, H;
+  RectF(float x, float y, float w, float h) : X(x), Y(y), W(w), H(h) {}
+  void Inset(float d) { X += d; Y += d; W -= 2 * d; H -= 2 * d; }
+};
+struct Tween { enum Type { EASE_IN_OUT }; };
+class Animation {
+ public:
+  static inline bool rich = true;
+  static bool ShouldRenderRichAnimation() { return rich; }
+};
+class AnimationDelegate {
+ public:
+  virtual ~AnimationDelegate() = default;
+  virtual void AnimationProgressed(const Animation*) {}
+  virtual void AnimationEnded(const Animation*) {}
+};
+class SlideAnimation : public Animation {
+ public:
+  explicit SlideAnimation(AnimationDelegate* delegate) : delegate_(delegate) {}
+  void SetSlideDuration(base::TimeDelta d) { duration_ms = d.ms; }
+  void SetTweenType(Tween::Type) {}
+  void Show() { showing_ = true; }
+  void Hide() { showing_ = false; }
+  void Reset(double value = 0) { showing_ = false; value_ = value; }
+  double GetCurrentValue() const { return value_; }
+  bool showing() const { return showing_; }
+  void Advance(double value) {
+    value_ = value;
+    delegate_->AnimationProgressed(this);
+  }
+  void Finish() { Advance(showing_ ? 1.0 : 0.0); }
+  int duration_ms = 0;
+ private:
+  AnimationDelegate* delegate_;
+  bool showing_ = false;
+  double value_ = 0.0;
+};
+}  // namespace gfx
+
+namespace cc {
+struct PaintFlags {
+  enum Style { kFill_Style, kStroke_Style };
+  void setAntiAlias(bool) {}
+  void setColor(SkColor c) { color = c; }
+  void setStyle(Style s) { style = s; }
+  void setStrokeWidth(float) {}
+  SkColor color = 0;
+  Style style = kFill_Style;
+};
+}  // namespace cc
+
+namespace gfx {
+struct Canvas {
+  struct Draw { RectF rect; float radius; SkColor color; cc::PaintFlags::Style style; };
+  std::vector<Draw> draws;
+  void DrawRoundRect(const RectF& r, float radius, const cc::PaintFlags& f) {
+    draws.push_back({r, radius, f.color, f.style});
+  }
+};
+}  // namespace gfx
+
+namespace ui {
+namespace mojom { enum class CursorType { kNull, kEastWestResize }; }
+struct Cursor {
+  Cursor() = default;
+  explicit Cursor(mojom::CursorType t) : type(t) {}
+  mojom::CursorType type = mojom::CursorType::kNull;
+};
+enum ColorId { kColorFrameActive };
+struct ColorProvider { SkColor GetColor(ColorId) const { return 0xFF202020u; } };
+struct Layer { void SetFillsBoundsOpaquely(bool) {} };
+enum class EventType { kMousePressed, kMouseDragged, kMouseReleased, kMouseEntered, kMouseExited,
+                       kGestureTapDown, kGestureScrollBegin, kGestureScrollUpdate, kGestureEnd };
+constexpr int EF_LEFT_MOUSE_BUTTON = 1;
+struct Event {
+  explicit Event(EventType kind) : kind(kind) {}
+  EventType type() const { return kind; }
+  EventType kind;
+};
+template <class T> int Converted(int x, T* source, T* target) {
+  gfx::Point p{x, 0};
+  T::ConvertPointToTarget(source, target, &p);
+  return p.x();
+}
+struct MouseEvent : Event {
+  explicit MouseEvent(int x, bool left = true) : Event(EventType::kMousePressed), pos(x), left(left) {}
+  MouseEvent(EventType type, gfx::Point p, gfx::Point, base::TimeTicks, int, int)
+      : Event(type), pos(p.x()), left(true) {}
+  template <class T> MouseEvent(const MouseEvent& model, T* source, T* target)
+      : Event(model.type()), pos(Converted(model.pos, source, target)), left(model.left) {}
+  gfx::Point location() const { return {pos, 0}; }
+  int x() const { return pos; }
+  int y() const { return 0; }
+  bool IsOnlyLeftMouseButton() const { return left; }
+  bool IsLeftMouseButton() const { return left; }
+  int pos;
+  bool left;
+};
+struct GestureEvent : Event {
+  GestureEvent(EventType kind, int x) : Event(kind), pos(x) {}
+  template <class T> GestureEvent(const GestureEvent& model, T* source, T* target)
+      : Event(model.type()), pos(Converted(model.pos, source, target)) {}
+  gfx::Point location() const { return {pos, 0}; }
+  int x() const { return pos; }
+  int y() const { return 0; }
+  bool handled() const { return is_handled; }
+  void SetHandled() { is_handled = true; }
+  int pos;
+  bool is_handled = false;
+};
+}  // namespace ui
+
+namespace views {
+class View;
+struct ViewTargeterDelegate {
+  virtual ~ViewTargeterDelegate() = default;
+  virtual bool DoesIntersectRect(const View*, const gfx::Rect&) const { return true; }
+};
+struct ViewTargeter {
+  explicit ViewTargeter(ViewTargeterDelegate* d) : delegate(d) {}
+  ViewTargeterDelegate* delegate;
+};
+struct Widget {
+  View* root = nullptr;
+  View* GetRootView() { return root; }
+};
+struct ViewAccessibility { void SetIsIgnored(bool) {} };
+struct ViewObserver {
+  virtual ~ViewObserver() = default;
+  virtual void OnViewBoundsChanged(View*) {}
+  virtual void OnViewIsDeleting(View*) {}
+};
+class View {
+ public:
+  View() = default;
+  View(const View&) = delete;
+  virtual ~View() {
+    for (View** slot : trackers_) *slot = nullptr;
+    for (ViewObserver* o : std::vector<ViewObserver*>(observers_)) o->OnViewIsDeleting(this);
+    for (View* c : children_) delete c;
+  }
+  void AddObserver(ViewObserver* o) { observers_.push_back(o); }
+  void RemoveObserver(ViewObserver* o) { std::erase(observers_, o); }
+  template <class T> T* AddChildView(std::unique_ptr<T> child) {
+    T* raw = child.release();
+    raw->parent_ = this;
+    children_.push_back(raw);
+    if (GetWidget()) raw->AddedToWidget();
+    return raw;
+  }
+  View* parent() { return parent_; }
+  void DeleteChild(View* child) {
+    std::erase(children_, child);
+    delete child;
+  }
+  void SetID(int id) { id_ = id; }
+  View* GetViewByID(int id) {
+    ++lookups;
+    if (id_ == id) return this;
+    for (View* c : children_)
+      if (View* hit = c->GetViewByID(id)) return hit;
+    return nullptr;
+  }
+  Widget* GetWidget() {
+    View* v = this;
+    while (v->parent_) v = v->parent_;
+    return v->widget_;
+  }
+  void set_widget(Widget* w) { widget_ = w; w->root = this; }
+  void SetBoundsRect(const gfx::Rect& r) {
+    if (r == bounds_) return;
+    const gfx::Rect old = bounds_;
+    bounds_ = r;
+    OnBoundsChanged(old);
+    for (ViewObserver* o : std::vector<ViewObserver*>(observers_)) o->OnViewBoundsChanged(this);
+    for (View* c : children_)
+      if (c->fills_parent) c->SetBoundsRect(gfx::Rect(0, 0, r.W, r.H));
+  }
+  void SetVisible(bool v) {
+    if (v == visible_) return;
+    visible_ = v;
+    Propagate(this, v);
+  }
+  bool GetVisible() const { return visible_; }
+  bool IsDrawn() const {
+    for (const View* v = this; v; v = v->parent_)
+      if (!v->visible_) return false;
+    return true;
+  }
+  int width() const { return bounds_.W; }
+  int height() const { return bounds_.H; }
+  int ScreenX() const {
+    int x = 0;
+    for (const View* v = this; v; v = v->parent_) x += v->bounds_.X;
+    return x;
+  }
+  gfx::Rect GetBoundsInScreen() const { return gfx::Rect(ScreenX(), 0, bounds_.W, bounds_.H); }
+  static void ConvertPointToTarget(const View* source, const View* target, gfx::Point* p) {
+    p->X += source->ScreenX() - target->ScreenX();
+  }
+  static void ConvertPointToScreen(const View* source, gfx::Point* p) { p->X += source->ScreenX(); }
+  static gfx::Point ConvertPointToScreen(const View* source, gfx::Point p) {
+    p.X += source->ScreenX();
+    return p;
+  }
+  static gfx::Point ConvertPointFromScreen(const View* target, gfx::Point p) {
+    p.X -= target->ScreenX();
+    return p;
+  }
+  void SetEventTargeter(std::unique_ptr<ViewTargeter> targeter) { targeter_ = std::move(targeter); }
+  bool HitTestRect(const gfx::Rect& r) const {
+    return !targeter_ || targeter_->delegate->DoesIntersectRect(this, r);
+  }
+  bool IsMouseHovered() const { return under_pointer; }
+  bool under_pointer = false;
+  void SetPaintToLayer() { has_layer = true; }
+  ui::Layer* layer() { return &layer_; }
+  ViewAccessibility& GetViewAccessibility() { return ax_; }
+  const ui::ColorProvider* GetColorProvider() const { return &colors_; }
+  void SchedulePaint() { ++paints_scheduled; }
+
+  virtual bool GetCanProcessEventsWithinSubtree() const {
+    return !parent_ || parent_->GetCanProcessEventsWithinSubtree();
+  }
+  virtual bool CanAcceptEvent(const ui::Event&) {
+    return IsDrawn() && GetCanProcessEventsWithinSubtree();
+  }
+  virtual ui::Cursor GetCursor(const ui::MouseEvent&) { return ui::Cursor(); }
+  virtual bool OnMousePressed(const ui::MouseEvent&) { return false; }
+  virtual bool OnMouseDragged(const ui::MouseEvent&) { return false; }
+  virtual void OnMouseReleased(const ui::MouseEvent&) {}
+  virtual void OnMouseCaptureLost() {}
+  virtual void OnMouseEntered(const ui::MouseEvent&) {}
+  virtual void OnMouseExited(const ui::MouseEvent&) {}
+  virtual void OnGestureEvent(ui::GestureEvent*) {}
+  virtual void OnPaint(gfx::Canvas*) {}
+  virtual void OnBoundsChanged(const gfx::Rect&) {}
+  virtual void VisibilityChanged(View*, bool) {}
+  virtual void AddedToWidget() {}
+  virtual void RemovedFromWidget() {}
+
+  bool fills_parent = false;
+  bool has_layer = false;
+  int paints_scheduled = 0;
+  static inline int lookups = 0;
+
+ private:
+  friend class ViewTracker;
+  std::unique_ptr<ViewTargeter> targeter_;
+  void Propagate(View* from, bool visible) {
+    VisibilityChanged(from, visible);
+    for (View* c : children_) c->Propagate(from, visible);
+  }
+  View* parent_ = nullptr;
+  Widget* widget_ = nullptr;
+  std::vector<View*> children_;
+  std::vector<View**> trackers_;
+  std::vector<ViewObserver*> observers_;
+  gfx::Rect bounds_;
+  bool visible_ = true;
+  int id_ = 0;
+  ui::Layer layer_;
+  ViewAccessibility ax_;
+  ui::ColorProvider colors_;
+};
+class ViewTracker {
+ public:
+  ~ViewTracker() { SetView(nullptr); }
+  void SetView(View* v) {
+    if (view_) std::erase(view_->trackers_, &view_);
+    view_ = v;
+    if (view_) view_->trackers_.push_back(&view_);
+  }
+  View* view() { return view_; }
+  const View* view() const { return view_; }
+ private:
+  View* view_ = nullptr;
+};
+template <class T> T* AsViewClass(View* v) { return dynamic_cast<T*>(v); }
+
+struct ResizeAreaDelegate {
+  virtual ~ResizeAreaDelegate() = default;
+  virtual void OnResize(int amount, bool done) = 0;
+};
+class ResizeArea : public View {
+ public:
+  explicit ResizeArea(ResizeAreaDelegate* delegate) : delegate_(delegate) {}
+  bool OnMousePressed(const ui::MouseEvent& event) override {
+    if (!event.IsOnlyLeftMouseButton()) return false;
+    SetInitialPosition(event.x());
+    return true;
+  }
+  bool OnMouseDragged(const ui::MouseEvent& event) override {
+    if (!event.IsLeftMouseButton()) return false;
+    ReportResizeAmount(event.x(), false);
+    return true;
+  }
+  void OnMouseReleased(const ui::MouseEvent& event) override {
+    if (is_resizing_) ReportResizeAmount(event.x(), true);
+  }
+  void OnMouseCaptureLost() override { ReportResizeAmount(initial_position_, true); }
+  void OnGestureEvent(ui::GestureEvent* event) override {
+    if (event->type() == ui::EventType::kGestureTapDown) {
+      SetInitialPosition(event->x());
+      event->SetHandled();
+    } else if (event->type() == ui::EventType::kGestureScrollBegin ||
+               event->type() == ui::EventType::kGestureScrollUpdate) {
+      ReportResizeAmount(event->x(), false);
+      event->SetHandled();
+    } else if (event->type() == ui::EventType::kGestureEnd) {
+      if (is_resizing_) ReportResizeAmount(event->x(), true);
+      event->SetHandled();
+    }
+  }
+  bool is_resizing() const { return is_resizing_; }
+ private:
+  void ReportResizeAmount(int x, bool last) {
+    gfx::Point p{x, 0};
+    View::ConvertPointToScreen(this, &p);
+    const int amount = p.x() - initial_position_;
+    is_resizing_ = !last;
+    delegate_->OnResize(base::i18n::IsRTL() ? -amount : amount, last);
+  }
+  void SetInitialPosition(int x) {
+    gfx::Point p{x, 0};
+    View::ConvertPointToScreen(this, &p);
+    initial_position_ = p.x();
+  }
+  ResizeAreaDelegate* delegate_;
+  int initial_position_ = 0;
+  bool is_resizing_ = false;
+};
+}  // namespace views
+
+#endif  // SIDEBAR_RESIZE_GRIP_MOCK_H_
+// TEST
+#define private public
+#include "chrome/browser/ui/zan/zan_sidebar_resize_grip.cc"
+#undef private
+
+#include "chrome/browser/ui/zan/zan_frame_spacing.h"
+
+namespace {
+
+int g_checks = 0;
+#define EXPECT(cond)                                                    \
+  do {                                                                  \
+    ++g_checks;                                                         \
+    if (!(cond)) {                                                      \
+      std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond);      \
+      std::exit(1);                                                     \
+    }                                                                   \
+  } while (0)
+
+using zan::SidebarResizeGrip;
+using Events = std::vector<std::pair<int, bool>>;
+
+// A browser window: the sidebar region with Chromium's ResizeArea and its strip grip, and the
+// contents view with the gap grip beside the web card.
+struct Window : views::ResizeAreaDelegate {
+  static constexpr int kStrip = 5;
+  static constexpr int kGap = zan::kPageFrameInsetDip;
+  static constexpr int kHeight = 700;
+
+  explicit Window(bool rtl = false, int window_x = 40) : rtl(rtl), window_x(window_x) {
+    base::i18n::g_rtl = rtl;
+    root.set_widget(&widget);
+    region = root.AddChildView(std::make_unique<views::View>());
+    area = region->AddChildView(std::make_unique<views::ResizeArea>(this));
+    strip = area->AddChildView(std::make_unique<SidebarResizeGrip>(
+        SidebarResizeGrip::Role::kStrip, Color()));
+    strip->fills_parent = true;
+    contents = root.AddChildView(std::make_unique<views::View>());
+    gap = contents->AddChildView(std::make_unique<SidebarResizeGrip>(
+        SidebarResizeGrip::Role::kGap, Color()));
+    Dock(260);
+  }
+  ~Window() override { base::i18n::g_rtl = false; }
+
+  SidebarResizeGrip::FrameColor Color() {
+    return SidebarResizeGrip::FrameColor(
+        [this]() -> std::optional<SkColor> { return frame; });
+  }
+  void OnResize(int amount, bool done) override { events.emplace_back(amount, done); }
+
+  // Screen x of a point `x` DIP from the window's leading edge, `w` wide.
+  int Lead(int x, int w) const { return rtl ? window_x + kWindow - x - w : window_x + x; }
+  void Place(views::View* v, int x, int w) {
+    v->SetBoundsRect(gfx::Rect(Lead(x, w) - (v->parent() ? v->parent()->ScreenX() : 0), 0, w, kHeight));
+  }
+  // Runs what the grips left for after layout.
+  void Settle() {
+    for (SidebarResizeGrip* grip : {strip, gap})
+      if (grip->after_layout_.IsRunning()) grip->after_layout_.Fire();
+  }
+  // Docked: the region is `width` wide and the contents view begins where it ends.
+  void Dock(int width, int overlap = 0) {
+    root.SetBoundsRect(gfx::Rect(window_x, 0, kWindow, kHeight));
+    Place(region, 0, width);
+    Place(area, width - kStrip, kStrip);
+    Place(contents, width - overlap, kWindow - width + overlap);
+    Place(gap, width - overlap, kGap);
+    region->SetVisible(width > 0);
+    area->SetVisible(width > 0);
+    Settle();
+  }
+  // Floating: the region covers the card over the page; the contents view fills the window.
+  void Float(int card) {
+    Place(region, 0, card + 4 + kStrip + 6);
+    Place(area, 4 + card, kStrip);
+    Place(contents, 0, kWindow);
+    Place(gap, 0, kGap);
+    region->SetVisible(true);
+    area->SetVisible(true);
+    Settle();
+  }
+  // A mouse event `x` DIP into `grip`, counted from its leading edge.
+  ui::MouseEvent At(SidebarResizeGrip* grip, int x, bool left = true) const {
+    return ui::MouseEvent(rtl ? grip->width() - 1 - x : x, left);
+  }
+  Events Drag(SidebarResizeGrip* grip, int from, std::vector<int> moves, int release) {
+    events.clear();
+    EXPECT(grip->OnMousePressed(At(grip, from)));
+    for (int by : moves) EXPECT(grip->OnMouseDragged(At(grip, from + by)));
+    grip->OnMouseReleased(At(grip, from + release));
+    return events;
+  }
+
+  static constexpr int kWindow = 1024;
+  const bool rtl;
+  const int window_x;
+  std::optional<SkColor> frame = 0xFFECE9E4u;
+  views::Widget widget;
+  views::View root;
+  views::View* region;
+  views::ResizeArea* area;
+  SidebarResizeGrip* strip;
+  views::View* contents;
+  SidebarResizeGrip* gap;
+  Events events;
+};
+
+bool Shown(SidebarResizeGrip* grip) {
+  return grip->fade_.showing() || grip->show_delay_.IsRunning();
+}
+
+std::vector<gfx::Canvas::Draw> Paint(SidebarResizeGrip* grip) {
+  gfx::Canvas canvas;
+  grip->OnPaint(&canvas);
+  return canvas.draws;
+}
+
+void DockedGapResizesLikeTheStrip(bool rtl) {
+  Window w(rtl);
+  const ui::MouseEvent any(0);
+  // Every DIP of the gap is live: it takes events and shows the resize cursor.
+  EXPECT(w.gap->GetCanProcessEventsWithinSubtree());
+  EXPECT(w.gap->HitTestRect(gfx::Rect(2, 0, 1, 1)));
+  EXPECT(w.strip->GetCanProcessEventsWithinSubtree());
+  EXPECT(w.gap->GetCursor(any).type == ui::mojom::CursorType::kEastWestResize);
+  EXPECT(w.strip->GetCursor(any).type == ui::mojom::CursorType::kEastWestResize);
+  // The same pointer travel reports the same widths wherever in the seam it starts, and a drag
+  // towards the page widens in both directions of text.
+  const Events want = {{12, false}, {30, false}, {-7, false}, {21, true}};
+  for (int from = 0; from < Window::kStrip; ++from)
+    EXPECT(w.Drag(w.strip, from, {12, 30, -7}, 21) == want);
+  for (int from = 0; from < Window::kGap; ++from)
+    EXPECT(w.Drag(w.gap, from, {12, 30, -7}, 21) == want);
+  // The gap's last DIP is the one against the web card.
+  EXPECT(w.gap->GetBoundsInScreen().right() - w.gap->GetBoundsInScreen().x() == Window::kGap);
+  EXPECT(rtl ? w.gap->GetBoundsInScreen().right() == w.area->GetBoundsInScreen().x()
+             : w.gap->GetBoundsInScreen().x() == w.area->GetBoundsInScreen().right());
+  // A gesture keeps the ResizeArea it began on while layout moves the seam under the pointer.
+  w.events.clear();
+  EXPECT(w.gap->OnMousePressed(w.At(w.gap, 3)));
+  EXPECT(w.gap->OnMouseDragged(w.At(w.gap, 3 + 40)));
+  w.Dock(300);
+  EXPECT(w.gap->OnMouseDragged(w.At(w.gap, 3)));
+  w.gap->OnMouseReleased(w.At(w.gap, 3));
+  EXPECT((w.events == Events{{40, false}, {40, false}, {40, true}}));
+  // Other buttons are not a resize; the press is left for whatever is below.
+  w.events.clear();
+  EXPECT(!w.gap->OnMousePressed(w.At(w.gap, 3, false)));
+  EXPECT(!w.gap->dragging() && w.events.empty());
+  // Capture lost mid-drag ends the gesture exactly as it does on the strip itself.
+  Events lost[2];
+  int n = 0;
+  for (SidebarResizeGrip* part : {w.strip, w.gap}) {
+    w.events.clear();
+    EXPECT(part->OnMousePressed(w.At(part, 3)));
+    EXPECT(part->OnMouseDragged(w.At(part, 20)));
+    part->OnMouseCaptureLost();
+    EXPECT(w.events.size() == 2 && w.events[0] == std::make_pair(17, false) && w.events[1].second);
+    EXPECT(!part->dragging() && !part->drag_area_.view() && !w.area->is_resizing());
+    lost[n++] = w.events;
+  }
+  EXPECT(lost[0] == lost[1]);
+  // Touch goes the same way.
+  w.events.clear();
+  const auto touch = [&](ui::EventType type, int x) {
+    ui::GestureEvent e(type, w.At(w.gap, x).x());
+    w.gap->OnGestureEvent(&e);
+    EXPECT(e.handled());
+  };
+  touch(ui::EventType::kGestureTapDown, 2);
+  touch(ui::EventType::kGestureScrollBegin, 2);
+  EXPECT(w.gap->dragging());
+  touch(ui::EventType::kGestureScrollUpdate, 26);
+  touch(ui::EventType::kGestureEnd, 26);
+  EXPECT((w.events == Events{{0, false}, {24, false}, {24, true}}));
+  EXPECT(!w.gap->dragging());
+  // On fractional scales the page overlaps the sidebar by 1 DIP and is still docked.
+  w.Dock(260, 1);
+  EXPECT(w.gap->GetCanProcessEventsWithinSubtree());
+  EXPECT((w.Drag(w.gap, 0, {9}, 9) == Events{{9, false}, {9, true}}));
+}
+
+void GapPassesThroughWithoutADockedSidebar(bool rtl) {
+  Window w(rtl);
+  const ui::MouseEvent any(0);
+  const auto inert = [&] {
+    EXPECT(!w.gap->GetCanProcessEventsWithinSubtree());
+    EXPECT(w.gap->GetCursor(any).type == ui::mojom::CursorType::kNull);
+    w.events.clear();
+    EXPECT(!w.gap->OnMousePressed(w.At(w.gap, 3)));
+    EXPECT(w.events.empty() && !w.gap->dragging());
+    ui::GestureEvent tap(ui::EventType::kGestureTapDown, 3);
+    w.gap->OnGestureEvent(&tap);
+    EXPECT(!tap.handled() && w.events.empty());
+    EXPECT(!Shown(w.gap) && Paint(w.gap).empty());
+  };
+  // Collapsed: no sidebar, and the leading gap is the hover edge that reveals it.
+  w.Dock(0);
+  inert();
+  // Floating over the page: the strip beside the card resizes, the window's gap does not.
+  w.Float(255);
+  inert();
+  EXPECT(w.strip->GetCanProcessEventsWithinSubtree());
+  EXPECT((w.Drag(w.strip, 2, {15}, 15) == Events{{15, false}, {15, true}}));
+  // Something between the sidebar and the page (a side panel, a drop target).
+  w.Dock(260);
+  w.Place(w.contents, 580, Window::kWindow - 580);
+  w.Place(w.gap, 580, Window::kGap);
+  inert();
+  // Fullscreen hides the sidebar region; a window without the inset hides the gap.
+  w.Dock(260);
+  w.region->SetVisible(false);
+  inert();
+  w.region->SetVisible(true);
+  EXPECT(w.gap->GetCanProcessEventsWithinSubtree());
+  w.gap->SetVisible(false);
+  EXPECT(!w.gap->ResizeArea());
+  w.gap->SetVisible(true);
+  EXPECT(w.gap->ResizeArea() == w.area);
+}
+
+void DockedBarShowsInTheGapOnly() {
+  Window w;
+  const ui::MouseEvent any(0);
+  EXPECT(w.gap->has_layer && w.strip->has_layer);
+  EXPECT(w.gap->fade_.duration_ms == 200);
+  EXPECT(Paint(w.gap).empty() && Paint(w.strip).empty());
+
+  // Hover on either part of the seam: after Zen's 200 ms rest the gap's bar fades in.
+  for (SidebarResizeGrip* part : {w.gap, w.strip}) {
+    part->OnMouseEntered(any);
+    EXPECT(w.gap->show_delay_.IsRunning() && w.gap->show_delay_.delay_ms() == 200);
+    EXPECT(!w.gap->fade_.showing() && Paint(w.gap).empty());
+    EXPECT(!Shown(w.strip));
+    w.gap->show_delay_.Fire();
+    EXPECT(w.gap->fade_.showing());
+    w.gap->fade_.Advance(0.5);
+    EXPECT(w.gap->paints_scheduled > 0);
+    auto half = Paint(w.gap);
+    EXPECT(half.size() == 1 && SkColorGetA(half[0].color) == 58);
+    w.gap->fade_.Finish();
+    auto bar = Paint(w.gap);
+    // 4 DIP, centered in the 8 DIP gap, 8 DIP short of each end: 2 DIP clear of the sidebar and
+    // of the web card, so not one page pixel is covered.
+    EXPECT(bar.size() == 1 && bar[0].rect.X == 2 && bar[0].rect.W == 4);
+    EXPECT(bar[0].rect.Y == 8 && bar[0].rect.H == Window::kHeight - 16 && bar[0].radius == 2);
+    EXPECT(bar[0].color == 0x73000000u && bar[0].style == cc::PaintFlags::kFill_Style);
+    EXPECT(Paint(w.strip).empty());
+    part->OnMouseExited(any);
+    EXPECT(!w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
+    w.gap->fade_.Finish();
+    EXPECT(Paint(w.gap).empty());
+  }
+  // Passing over the seam without resting on it shows nothing.
+  w.gap->OnMouseEntered(any);
+  w.gap->OnMouseExited(any);
+  EXPECT(!Shown(w.gap));
+  // Crossing from one part to the other keeps one bar, with no second wait.
+  w.strip->OnMouseEntered(any);
+  w.gap->show_delay_.Fire();
+  w.gap->OnMouseEntered(any);
+  w.strip->OnMouseExited(any);
+  EXPECT(w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
+  w.gap->OnMouseExited(any);
+  EXPECT(!Shown(w.gap));
+
+  // A drag shows the bar at once and keeps it while the pointer is anywhere, from either part.
+  for (SidebarResizeGrip* part : {w.gap, w.strip}) {
+    part->OnMouseEntered(any);
+    EXPECT(part->OnMousePressed(w.At(part, 1)));
+    EXPECT(w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
+    part->OnMouseExited(any);
+    EXPECT(part->OnMouseDragged(w.At(part, 300)));
+    w.Dock(300);
+    EXPECT(w.gap->fade_.showing());
+    part->OnMouseReleased(w.At(part, 300));
+    EXPECT(!Shown(w.gap));
+    w.Dock(260);
+  }
+  // The bar follows the Space's frame colour: light on a dark frame.
+  w.frame = 0xFF1C1C1Eu;
+  w.gap->OnMouseEntered(any);
+  w.gap->show_delay_.Fire();
+  w.gap->fade_.Finish();
+  EXPECT(Paint(w.gap)[0].color == 0x73FFFFFFu);
+  // A themed frame with no solid colour falls back to the theme's frame colour.
+  w.frame.reset();
+  EXPECT(Paint(w.gap)[0].color == 0x73FFFFFFu);
+  // Collapsing under the pointer hides it.
+  w.Dock(0);
+  EXPECT(!Shown(w.gap));
+  w.Dock(260);
+  w.gap->OnMouseExited(any);
+  // Reduced motion: no wait, no fade.
+  gfx::Animation::rich = false;
+  w.gap->OnMouseEntered(any);
+  EXPECT(w.gap->fade_.showing() && !w.gap->show_delay_.IsRunning());
+  w.gap->OnMouseExited(any);
+  gfx::Animation::rich = true;
+}
+
+void FloatingBarShowsBesideTheCard() {
+  Window w;
+  const ui::MouseEvent any(0);
+  w.Dock(0);
+  w.Float(255);
+  w.strip->OnMouseEntered(any);
+  EXPECT(w.strip->show_delay_.IsRunning() && !Shown(w.gap));
+  w.strip->show_delay_.Fire();
+  w.strip->fade_.Finish();
+  auto bar = Paint(w.strip);
+  // 3 DIP in the 5 DIP strip right of the card, filled dark and outlined light for any page.
+  EXPECT(bar.size() == 2 && bar[0].rect.X == 1 && bar[0].rect.W == 3 && bar[0].rect.Y == 8);
+  EXPECT(bar[0].color == 0x99000000u && bar[0].style == cc::PaintFlags::kFill_Style);
+  EXPECT(bar[1].color == 0x80FFFFFFu && bar[1].style == cc::PaintFlags::kStroke_Style);
+  EXPECT(Paint(w.gap).empty());
+  // Pinning the card docks it: the gap takes the bar over while the pointer stays.
+  w.strip->under_pointer = true;
+  w.Dock(260);
+  EXPECT(!Shown(w.strip) && Shown(w.gap));
+  w.strip->OnMouseExited(any);
+  EXPECT(!Shown(w.gap));
+  // The card hiding takes its bar with it.
+  w.Dock(0);
+  w.Float(255);
+  w.strip->OnMouseEntered(any);
+  w.strip->show_delay_.Fire();
+  w.region->SetVisible(false);
+  EXPECT(!Shown(w.strip) && !w.strip->hovered_);
+}
+
+// RootView keeps the pressed handler, but EventDispatcher checks CanAcceptEvent
+// and View::OnEvent checks the subtree again, even on that target. Widget
+// suppresses capture loss on a normal release.
+bool Dispatch(SidebarResizeGrip* grip, ui::EventType type, int screen_x) {
+  using T = ui::EventType;
+  const int x = screen_x - grip->ScreenX();
+  if ((type == T::kMousePressed || type == T::kGestureTapDown) &&
+      !grip->HitTestRect(gfx::Rect(x, 0, 1, 1))) return false;
+  if (type >= T::kGestureTapDown) {
+    ui::GestureEvent event(type, x);
+    if (!grip->CanAcceptEvent(event) || !grip->GetCanProcessEventsWithinSubtree()) return false;
+    grip->OnGestureEvent(&event);
+    return event.handled();
+  }
+  ui::MouseEvent event(x);
+  event.kind = type;
+  if (!grip->CanAcceptEvent(event) || !grip->GetCanProcessEventsWithinSubtree()) return false;
+  switch (type) {
+    case T::kMousePressed: return grip->OnMousePressed(event);
+    case T::kMouseDragged: return grip->OnMouseDragged(event);
+    case T::kMouseReleased: grip->OnMouseReleased(event); break;
+    case T::kMouseEntered: grip->OnMouseEntered(event); break;
+    case T::kMouseExited: grip->OnMouseExited(event); break;
+    default: return false;
+  }
+  return true;
+}
+
+void GapDragAcrossModes(bool rtl, bool touch, bool collapse, bool keep_moving) {
+  using T = ui::EventType;
+  Window w(rtl, -340);
+  const auto send = [&](T mouse, T gesture, int delta) {
+    return Dispatch(w.gap, touch ? gesture : mouse, w.Lead(263 + delta, 1));
+  };
+  const int move = collapse ? -230 : 28;
+  EXPECT(send(T::kMousePressed, T::kGestureTapDown, 0));
+  EXPECT(send(T::kMouseDragged, T::kGestureScrollBegin, move));
+  EXPECT(w.area->is_resizing());
+  if (collapse) w.Dock(0);
+  else w.Float(255);
+  EXPECT(w.gap->GetCanProcessEventsWithinSubtree());
+  EXPECT(!w.gap->HitTestRect(gfx::Rect(2, 0, 1, 1)));
+  EXPECT(!send(T::kMousePressed, T::kGestureTapDown, 0));
+  Events expected = {{move, false}};
+  if (keep_moving) {
+    EXPECT(send(T::kMouseDragged, T::kGestureScrollUpdate, move + 1));
+    expected.emplace_back(move + 1, false);
+  }
+  EXPECT(send(T::kMouseReleased, T::kGestureEnd, move + 2));
+  w.gap->OnMouseCaptureLost();
+  expected.emplace_back(move + 2, true);
+  EXPECT(w.events == expected);
+  EXPECT(!w.gap->drag_area_.view() && !w.area->is_resizing());
+  EXPECT(!send(T::kMouseReleased, T::kGestureEnd, move + 3));
+  w.Dock(260);
+  EXPECT(send(T::kMousePressed, T::kGestureTapDown, 0));
+  EXPECT(send(T::kMouseDragged, T::kGestureScrollBegin, 11));
+  EXPECT(send(T::kMouseReleased, T::kGestureEnd, 12));
+  EXPECT(w.events.size() == expected.size() + 2 && w.events.back() == std::make_pair(12, true));
+}
+
+void InterruptedDrag(bool rtl, bool touch) {
+  using T = ui::EventType;
+  for (int stop = 0; stop < 4; ++stop) {
+    Window w(rtl);
+    EXPECT(Dispatch(w.gap, touch ? T::kGestureTapDown : T::kMousePressed, w.Lead(263, 1)));
+    EXPECT(Dispatch(w.gap, touch ? T::kGestureScrollBegin : T::kMouseDragged, w.Lead(286, 1)));
+    w.Dock(283);
+    if (stop == 0) w.contents->SetVisible(false);
+    if (stop == 1) w.gap->RemovedFromWidget();
+    if (stop == 2) w.strip->RemovedFromWidget();
+    if (stop == 3) w.gap->OnMouseCaptureLost();
+    EXPECT(!w.gap->drag_area_.view() && !w.area->is_resizing());
+    w.gap->OnMouseCaptureLost();
+    Dispatch(w.gap, touch ? T::kGestureEnd : T::kMouseReleased, w.Lead(300, 1));
+    EXPECT((w.events == Events{{23, false}, {23, true}}));
+  }
+  Window w(rtl);
+  EXPECT(Dispatch(w.strip, touch ? T::kGestureTapDown : T::kMousePressed, w.Lead(258, 1)));
+  w.Dock(0);
+  EXPECT(!w.strip->dragging() && w.events.empty());
+  w.Dock(260);
+  EXPECT(Dispatch(w.strip, touch ? T::kGestureTapDown : T::kMousePressed, w.Lead(258, 1)));
+  EXPECT(Dispatch(w.strip, touch ? T::kGestureScrollBegin : T::kMouseDragged, w.Lead(23, 1)));
+  w.Dock(0);
+  w.strip->OnMouseCaptureLost();
+  EXPECT(!w.strip->dragging() && !w.area->is_resizing());
+  EXPECT((w.events == Events{{-235, false}, {-235, true}}));
+}
+
+void NoStaleHover(bool rtl) {
+  using T = ui::EventType;
+  Window w(rtl);
+  EXPECT(Dispatch(w.gap, T::kMouseEntered, w.Lead(263, 1)));
+  w.gap->show_delay_.Fire();
+  w.gap->fade_.Finish();
+  EXPECT(Paint(w.gap).size() == 1);
+  w.Float(255);
+  EXPECT(!Dispatch(w.gap, T::kMouseExited, w.Lead(600, 1)));
+  EXPECT(!w.gap->hovered_ && Paint(w.gap).empty() && Paint(w.strip).empty());
+  w.Dock(260);
+  EXPECT(!Shown(w.gap) && Paint(w.gap).empty() && Paint(w.strip).empty());
+}
+
+void BarChangesOwner(bool rtl) {
+  using T = ui::EventType;
+  Window w(rtl);
+  w.Float(255);
+  w.strip->under_pointer = true;
+  EXPECT(Dispatch(w.strip, T::kMouseEntered, w.Lead(259, 1)));
+  w.strip->show_delay_.Fire();
+  w.strip->fade_.Advance(0.5);
+  w.Dock(260);
+  auto bar = Paint(w.gap);
+  EXPECT(Paint(w.strip).empty());
+  EXPECT(bar.size() == 1 && bar[0].rect.X == 2 && SkColorGetA(bar[0].color) == 58);
+  EXPECT(!w.gap->show_delay_.IsRunning());
+  w.gap->fade_.Finish();
+  EXPECT(Dispatch(w.gap, T::kMousePressed, w.Lead(263, 1)));
+  w.strip->under_pointer = false;
+  w.Float(255);
+  bar = Paint(w.strip);
+  EXPECT(Paint(w.gap).empty());
+  EXPECT(bar.size() == 2 && bar[0].rect.X == 1 && SkColorGetA(bar[0].color) == 153);
+  EXPECT(Dispatch(w.gap, T::kMouseReleased, w.Lead(263, 1)));
+  EXPECT(!Shown(w.strip) && !Paint(w.strip).empty());
+  w.strip->fade_.Finish();
+  EXPECT(Paint(w.strip).empty());
+}
+
+void GripsFindEachOtherOnceAndSurviveTeardown() {
+  auto w = std::make_unique<Window>();
+  w->gap->GetCanProcessEventsWithinSubtree();
+  const int before = views::View::lookups;
+  for (int i = 0; i < 50; ++i) w->gap->GetCanProcessEventsWithinSubtree();
+  EXPECT(views::View::lookups == before);
+  // A window whose sidebar goes away first: the gap forgets it and passes events through.
+  EXPECT(w->gap->OnMousePressed(w->At(w->gap, 3)));
+  w->root.DeleteChild(w->region);
+  EXPECT(!w->gap->drag_area_.view() && !w->gap->peer_.view());
+  EXPECT(!w->gap->OnMouseDragged(w->At(w->gap, 9)));
+  w->gap->OnMouseReleased(w->At(w->gap, 9));
+  EXPECT(!w->gap->dragging() && !w->gap->GetCanProcessEventsWithinSubtree());
+  w.reset();
+}
+
+}  // namespace
+
+int main() {
+  for (bool rtl : {false, true}) {
+    for (bool touch : {false, true}) {
+      for (bool collapse : {false, true}) {
+        GapDragAcrossModes(rtl, touch, collapse, false);
+        GapDragAcrossModes(rtl, touch, collapse, true);
+      }
+      InterruptedDrag(rtl, touch);
+    }
+    NoStaleHover(rtl);
+    BarChangesOwner(rtl);
+    DockedGapResizesLikeTheStrip(rtl);
+    GapPassesThroughWithoutADockedSidebar(rtl);
+  }
+  DockedBarShowsInTheGapOnly();
+  FloatingBarShowsBesideTheCard();
+  GripsFindEachOtherOnceAndSurviveTeardown();
+  std::printf("SIDEBAR_RESIZE_GRIP_TEST_OK (%d assertions passed; production grip, mock host)\n", g_checks);
+  return 0;
+}

@@ -143,6 +143,7 @@ if command -v "$CXX_BIN" >/dev/null 2>&1 && "$CXX_BIN" --version 2>/dev/null | g
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_win_layout_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_compact_header_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_inset_corner_policy.h" \
+    "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_sidebar_resize_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_vsync_pump_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_favicon_policy.h" \
     "$ROOT/engine/overlay/chrome/browser/ui/zan/zan_extensions_policy.h" \

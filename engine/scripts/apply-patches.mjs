@@ -1699,6 +1699,27 @@ VerticalTabStripRegionView::~VerticalTabStripRegionView() {`, "vts:sync_fullscre
     );
   }
 
+  // The resize strip hands its events through a grip that draws the handle
+  // beside a floating card and lights the frame gap's handle when docked.
+  out = replaceOnce(out, '#include "chrome/browser/ui/zan/zan_shell_view.h"',
+      '#include "chrome/browser/ui/zan/zan_shell_view.h"\n#include "chrome/browser/ui/zan/zan_sidebar_resize_grip.h"\n#include "ui/views/layout/fill_layout.h"',
+      "vts:resize_grip_headers");
+  out = replaceOnce(out, "  resize_area_ = AddChildView(std::make_unique<ZanSidebarResizeArea>(this));\n",
+      `  resize_area_ = AddChildView(std::make_unique<ZanSidebarResizeArea>(this));
+  if (zan::IsShellEnabled()) {
+    resize_area_->SetLayoutManager(std::make_unique<views::FillLayout>());
+    resize_area_->AddChildView(std::make_unique<zan::SidebarResizeGrip>(
+        zan::SidebarResizeGrip::Role::kStrip,
+        base::BindRepeating(
+            [](BrowserView* view) -> std::optional<SkColor> {
+              const auto argb = zan::GetFrameColorForBrowser(view->browser());
+              return argb ? std::optional<SkColor>(static_cast<SkColor>(*argb))
+                          : std::nullopt;
+            },
+            base::Unretained(browser_view))));
+  }
+`, "vts:resize_grip");
+
   return out;
 });
 
@@ -5024,6 +5045,7 @@ struct ZanMcvState {
   uint64_t frame_color_token = 0;
   raw_ptr<zan::ZanEmptyCanvasView> empty_canvas = nullptr;
   std::unique_ptr<zan::ZanInsetCornerMasks> corner_masks;
+  raw_ptr<zan::SidebarResizeGrip> sidebar_resize_gap = nullptr;
   std::array<std::unique_ptr<ZanBackdropWebContentsObserver>, 2> wc_observers;
   bool mask_enabled = false;
   std::set<uintptr_t> overrode_contents_bgs;
@@ -5854,6 +5876,43 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         r = replaceOnce(r, "TLBR(zan_top_inset, 6, 6, 6)",
             "TLBR(zan_top_inset, zan::kPageFrameInsetDip,\n                                         zan::kPageFrameInsetDip, zan::kPageFrameInsetDip)",
             "multi_contents_view:frame_spacing_edges");
+      }
+      // The frame gap between a docked sidebar and the web card resizes the
+      // sidebar and shows its handle; it sits above the corner pieces.
+      if (!r.includes('#include "chrome/browser/ui/zan/zan_sidebar_resize_grip.h"')) {
+        r = replaceOnce(r, '#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"',
+            '#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"\n#include "chrome/browser/ui/zan/zan_sidebar_resize_grip.h"',
+            "multi_contents_view:resize_gap_header");
+      }
+      if (!r.includes("zan_state->sidebar_resize_gap =")) {
+        r = replaceOnce(r, "  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));",
+            `  if (ZanMcvState* zan_state = GetZanMcvState(this)) {
+    zan_state->sidebar_resize_gap =
+        AddChildView(std::make_unique<zan::SidebarResizeGrip>(
+            zan::SidebarResizeGrip::Role::kGap,
+            base::BindRepeating(
+                [](MultiContentsView* self) {
+                  return PeekZanSolidFrameColor(self->background_view_,
+                                                self->browser_view_);
+                },
+                base::Unretained(this))));
+  }
+  lens_overlay_view_ = AddChildView(std::move(lens_overlay_view));`,
+            "multi_contents_view:resize_gap_view");
+      }
+      if (!r.includes("zan_state->sidebar_resize_gap.get()")) {
+        r = replaceOnce(r, "  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),",
+            `  if (ZanMcvState* zan_state = GetZanMcvState(this);
+      zan_state && zan_state->sidebar_resize_gap) {
+    const int gap =
+        IsInSplitView() ? split_view_insets_.left() : zan::kPageFrameInsetDip;
+    layouts.child_layouts.emplace_back(
+        zan_state->sidebar_resize_gap.get(), zan_inset && gap > 0,
+        gfx::Rect(start_rect.x() - gap, start_rect.y(), gap,
+                  available_space.height()));
+  }
+  layouts.child_layouts.emplace_back(lens_overlay_view_.get(),`,
+            "multi_contents_view:resize_gap_layout");
       }
       return r;
     };

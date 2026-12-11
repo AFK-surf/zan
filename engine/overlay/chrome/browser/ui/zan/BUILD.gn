@@ -86,6 +86,34 @@ source_set("zan_hooks") {
   ]
 }
 
+source_set("zan_sidebar_resize") {
+  public = [
+    "zan_sidebar_resize_grip.h",
+    "zan_sidebar_resize_policy.h",
+  ]
+  sources = [ "zan_sidebar_resize_grip.cc" ]
+  public_deps = [
+    "//base",
+    "//skia",
+    "//ui/base/metadata",
+    "//ui/gfx/animation",
+    "//ui/views",
+  ]
+  deps = [
+    "//base:i18n",
+    "//cc/paint",
+    "//ui/base/cursor",
+    "//ui/base/cursor/mojom:cursor_type_shared",
+    "//ui/color",
+    "//ui/color:color_headers",
+    "//ui/compositor",
+    "//ui/events",
+    "//ui/events:events_base",
+    "//ui/gfx",
+    "//ui/gfx/geometry",
+  ]
+}
+
 source_set("zan_inset_corners") {
   public = [
     "zan_inset_corner_masks.h",
@@ -95,6 +123,7 @@ source_set("zan_inset_corners") {
     "zan_inset_corner_masks.cc",
   ]
   public_deps = [
+    ":zan_sidebar_resize",
     "//base",
     "//skia",
     "//ui/gfx/geometry",
@@ -158,6 +187,7 @@ source_set("zan") {
   public_deps = [
     ":session_placement",
     ":zan_hooks",
+    ":zan_sidebar_resize",
     ":zan_switches",
     "//base",
     "//content/public/browser",

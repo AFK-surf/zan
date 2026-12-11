@@ -1203,6 +1203,17 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(outVts.includes("kZanExpandOnHoverShadowElevation = 12;"));
   assert.ok(outVts.includes("kExpandOnHoverShadowElevation = 4;"));
       assert.ok(outVts.includes("zan::ComputeSidebarShellLayout("));
+      // The strip grip is the ResizeArea's only laid-out child, so it follows the area's bounds
+      // and visibility in every state the area already has.
+      assert.ok(outVts.includes(
+        "  resize_area_ = AddChildView(std::make_unique<ZanSidebarResizeArea>(this));\n" +
+        "  if (zan::IsShellEnabled()) {\n" +
+        "    resize_area_->SetLayoutManager(std::make_unique<views::FillLayout>());\n" +
+        "    resize_area_->AddChildView(std::make_unique<zan::SidebarResizeGrip>(\n" +
+        "        zan::SidebarResizeGrip::Role::kStrip,"));
+      for (const once of ["zan_sidebar_resize_grip.h", "ui/views/layout/fill_layout.h", "SidebarResizeGrip::Role::kStrip"]) {
+        assert.strictEqual(outVts.split(once).length - 1, 1, once);
+      }
       // Toggle Sidebar leaves upstream's collapse-button hover latch alone; only
       // the leading-edge reveal bypasses and releases it (with its one VLOG),
       // and the shell layout is told when an open flyout is being docked.
@@ -1809,6 +1820,19 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
       assert.ok(patched.includes("ZanMcvStates()"));
       assert.ok(patched.includes("requested_bg_radii"));
       assert.ok(patched.includes("corner_masks->AttachToHost(this)"));
+      // The gap grip is added once, above the corner pieces and below the Lens overlay, and laid
+      // out in the leading frame inset of the first pane.
+      const gapView = patched.indexOf("zan_state->sidebar_resize_gap =\n        AddChildView(");
+      assert.ok(gapView > patched.indexOf("corner_masks->AttachToHost(this)"));
+      assert.ok(gapView < patched.indexOf("lens_overlay_view_ = AddChildView("));
+      const gapLayout = patched.indexOf("zan_state->sidebar_resize_gap.get(), zan_inset && gap > 0,");
+      assert.ok(gapLayout > patched.indexOf("corner_masks->PopulateChildLayouts("));
+      assert.ok(gapLayout < patched.indexOf("layouts.child_layouts.emplace_back(lens_overlay_view_.get(),"));
+      assert.ok(patched.includes("gfx::Rect(start_rect.x() - gap, start_rect.y(), gap,"));
+      for (const once of ["zan_sidebar_resize_grip.h", "SidebarResizeGrip::Role::kGap",
+          "raw_ptr<zan::SidebarResizeGrip> sidebar_resize_gap", "zan_state->sidebar_resize_gap.get()"]) {
+        assert.strictEqual(patched.split(once).length - 1, 1, once);
+      }
       outPair.push(patched);
       const log2 = runApply(dir);
       assert.ok(log2.includes("already patched: chrome/browser/ui/views/frame/multi_contents_view.cc"));
