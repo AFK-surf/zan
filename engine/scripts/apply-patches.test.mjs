@@ -667,6 +667,10 @@ void VerticalTabStripRegionView::HandleMouseExited() {
 }
 
 void VerticalTabStripRegionView::UpdateExpandOnHoverState(std::optional<bool> hovered) {
+  if (!state_controller_->ShouldDisplayVerticalTabs() ||
+      !state_controller_->IsCollapsed()) {
+    return;
+  }
   const bool should_expand =
       !suppress_expand_on_hover_ &&
       state_controller_->IsExpandOnHoverEnabled() &&
@@ -824,6 +828,10 @@ void VerticalTabStripRegionView::HandleMouseExited() {
 }
 
 void VerticalTabStripRegionView::UpdateExpandOnHoverState(std::optional<bool> hovered) {
+  if (!state_controller_->ShouldDisplayVerticalTabs() ||
+      !state_controller_->IsCollapsed()) {
+    return;
+  }
   const bool should_expand =
       !suppress_expand_on_hover_ &&
       state_controller_->IsExpandOnHoverEnabled() &&
@@ -896,6 +904,13 @@ source_set("multi_contents_view_impl") {
     "chrome/browser/ui/views/frame/browser_view.cc": `#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+bool BrowserView::ShouldDrawTabStrip() const {
+  if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(
+          WindowFeatureController::WindowFeature::kFeatureTabStrip)) {
+    return false;
+  }
+  return true;
+}
 // ZAN_WAVE5_PREHANDLE_KBD
   if (zan::IsShellEnabled()) {
     if (is_internal_or_blank && !keyboard_locked &&
