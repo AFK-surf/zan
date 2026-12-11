@@ -223,6 +223,48 @@
       "writes": 1,
       "requests": 0,
       "new_cap": 180
+    },
+    {
+      "name": "unmoved-release",
+      "mode": "float",
+      "user": 400,
+      "cap": 260,
+      "move": null,
+      "release": 0,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 400,
+      "writes": 0,
+      "requests": 0
+    },
+    {
+      "name": "zero-delta-release",
+      "mode": "float",
+      "user": 400,
+      "cap": 260,
+      "move": 0,
+      "release": 0,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 400,
+      "writes": 0,
+      "requests": 0
+    },
+    {
+      "name": "zero-delta-loss",
+      "mode": "float",
+      "user": 400,
+      "cap": 260,
+      "move": 0,
+      "release": null,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 400,
+      "writes": 0,
+      "requests": 0
     }
   ],
   "rpc": [

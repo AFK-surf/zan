@@ -197,6 +197,13 @@ struct Timer {
 ELIGIBILITY
 
 struct Harness {
+  struct Handle {
+    bool captured = false;
+    bool is_resizing() const { return captured; }
+    bool GetVisible() const { return false; }
+    gfx::Rect GetBoundsInScreen() const { return {0, 0, 0, 0}; }
+  } handle;
+  Handle* resize_area_ = &handle;
   const bool* flyout_active = nullptr;
   int space_color = 0x87a3b2;
   std::optional<int> handle_color;
@@ -413,6 +420,21 @@ int main() {
 #endif
   assert(h.expand_calls == before_max + 1 && h.expanded);
 
+  // Captured pointer can leave both the VTS and the browser for longer than
+  // the exit debounce. Releasing it re-enables the normal exit timer.
+  h.expanded = true;
+  h.handle.captured = true;
+  display::Screen::Get()->p = {900, 900};
+  base::now = 1000;
+  h.CheckFlyoutExit();
+  base::now = 1400;
+  h.CheckFlyoutExit();
+  assert(h.expanded);
+  h.handle.captured = false;
+  h.CheckFlyoutExit();
+  base::now = 1700;
+  h.CheckFlyoutExit();
+  assert(!h.expanded);
   // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[36, 796))
   // collapses flyout cleanly after 150ms in BOTH windowed & maximized:
   h.v.card.bounds = gfx::Rect{104, 36, 232, 760};
@@ -529,7 +551,8 @@ int main() {
 
 # The toggle replay has a second state-controller mock with the same interface.
 _patch = (ROOT / "engine/scripts/apply-patches.mjs").read_text()
-_gate = _patch[_patch.index("bool ZanSidebarCanFloat("):_patch.index("class ZanVtsHelper :")]
+_gate_start = _patch.index("bool ZanSidebarCanFloat(")
+_gate = _patch[_gate_start:_patch.index("\n}", _gate_start) + 2]
 HARNESS = HARNESS.replace("ELIGIBILITY", "template<class StateT>\n" +
                           _gate.replace("BrowserView*", "Browser*").replace(
                               "tabs::VerticalTabStripStateController*", "StateT*"))
@@ -2134,6 +2157,8 @@ namespace {
 }  // namespace
 
 struct HiddenView {
+  gfx::Rect rect;
+  void SetBoundsRect(gfx::Rect r) { rect = r; }
   void SetVisible(bool) {}
 };
 
@@ -2280,6 +2305,7 @@ class VerticalTabStripRegionView {
   int resize_area_width_ = 5;
   StateController state;
   StateController* state_controller_ = &state;
+  bool ShouldShowResizeArea() const { return true; }
   HiddenView hidden;
   HiddenView* top_button_container_ = &hidden;
   HiddenView* content_area_view_ = &hidden;
@@ -2509,6 +2535,9 @@ int main() {
         assert(r.region_w == r.docked_w + zan::kFlyoutWindowInsetDip + 6 && r.shell.flyout_active);
         assert(r.shell.rect.x() == zan::kFlyoutWindowInsetDip && r.shell.rect.y() == 4 &&
                r.shell.rect.width() == docked_w + 1 && r.shell.rect.height() == 792);
+        const auto handle = r.resize_area_->rect;
+        assert(handle.x() == r.shell.rect.x() + r.shell.rect.width() && handle.width() == 5);
+        assert(handle.y() == r.shell.rect.y() && handle.height() == r.shell.rect.height());
 
         // Pin (recording 00:29.99, docked width 400 DIP).
         scene.ToggleSidebar(/*collapse=*/false);

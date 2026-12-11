@@ -809,6 +809,7 @@ class VerticalTabStripRegionView {
   int resize_area_width_ = 5;
   StateController state;
   StateController* state_controller_ = &state;
+  bool ShouldShowResizeArea() const { return true; }
   HiddenView hidden;
   HiddenView* shadow_frame_ = &hidden;
   HiddenView* top_button_container_ = &hidden;

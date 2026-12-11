@@ -1,3 +1,8 @@
+struct ZanInvarLoader {
+  static ZanInvarLoader* Get() { static ZanInvarLoader loader; return &loader; }
+  void MarkAction(unsigned action) { last_action = action; }
+  unsigned last_action = 0;
+};
 struct ZanShellView {
   struct Setter {
     VerticalTabStripRegionView* vts;
