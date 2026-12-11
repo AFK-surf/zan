@@ -19,7 +19,12 @@ def region_block(chromium):
 
 def generate(chromium):
     template = Path(__file__).with_suffix('.cc.in').read_text()
-    return template.replace('/* REGION_LAYOUT */', region_block(chromium))
+    source = ((chromium / FRAME) if chromium else
+              (ROOT / 'engine/scripts/apply-patches.mjs')).read_text()
+    start = source.index('  const bool page_frame_owns_top_edge =')
+    end = source.index('!page_frame_owns_top_edge);', start) + len('!page_frame_owns_top_edge);')
+    return template.replace('/* REGION_LAYOUT */', region_block(chromium)).replace(
+        '/* SEPARATOR_LAYOUT */', source[start:end])
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
