@@ -6,13 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-11
+
+### Engine
+- Chromium `160.0.8195.19` Stable (`22/24` minimal patches), rebuilt.
+
+### Fixed
+- **Add Profile Crash**: Adding a profile in Settings no longer makes the browser quit (`0.4.0` through `0.4.3`). Tried in the app on macOS on this release's engine, where a new profile is created; not verified on a Windows machine.
+- **Internal Checks**: When certain internal checks of Chromium fail, the ones Chromium itself does not yet treat as fatal in release builds, the whole browser no longer quits.
+- **Floating Sidebar Corners on Windows**: The floating sidebar's panel and its shadow are given the same corner radius, 12, so that the page does not show through outside the rounded corners. What was tried, on a Windows test machine at 100% display scaling, was the old panel cut to the old shadow's radius of 8; the pairing at 12 that ships is still to be confirmed there, and on a physical display at 150%.
+- **Sidebar Menus**: The keyboard focus ring is drawn whole (it was cut down to four corner arcs); separators line up with the menu rows; a menu opened with the mouse no longer highlights its first row, and shows the focus once you move with the keyboard; the tab's context menu can be walked with the arrow keys; in More Spaces the keyboard reaches the Spaces below the visible ones; Escape returns the focus to where the menu was opened from. Checked in the interface's own tests and offscreen renders; not yet exercised in the running Windows browser.
+- **Return in an Empty New Tab Panel**: Return with nothing typed, or only spaces (full-width ones too), keeps the new tab address panel open with its field focused; it opened an empty tab and closed the panel.
+- **Settings Switches**: A switch that is on is drawn in its full color; it was a pale, greyish wash.
+
+### Changed
+- **New Tab Row**: The New Tab row in the sidebar opens the address panel first and adds the tab once a new address is confirmed; it added an empty tab at once.
+- **Address Panel**: The floating address panel (address-bar focus, `Cmd+L`, `Cmd+T`) is centered in the browser window and follows its width: about 90% of a narrow window, and at most 750 wide, where it stopped at 640. Its corners are rounder (15, were 12) and its results have a wider margin (16, was 12).
+- **About**: The project card in Settings → About lists the License and the Source.
+
+### Known Issues
+- **Tabs After an Unexpected Quit**: After the browser quits unexpectedly, the next start does not restore its tabs by itself. A fix is in review.
+- **Floating Sidebar**: Its right margin is too small, its width does not follow the pinned sidebar's, and it cannot be resized by dragging its edge while it floats. A fix is in the works for the next release.
+- **Floating Sidebar Corners on Windows**: The rounded corners are still jagged.
+- **Early Keys After `Cmd+T`**: Keys pressed before the Command Bar has become the active window can still miss it.
+- **First Key in the Command Bar on Windows**: The `0.4.3` fix is still covered by automated tests only.
+
 ## [0.4.3] - 2026-12-10
 
 ### Engine
 - Chromium `160.0.8195.19` Stable (`21/24` minimal patches), same engine build as `0.4.2`.
 
 ### Fixed
-- **Reduced Memory Growth After Closing a Window or After the Command Bar Is Reclaimed**: In `0.4.2` memory grew by about 0.2 MB for each window closed and by about 0.3 MB each time the Command Bar (`Cmd+T`) was reclaimed after being hidden for about 30 seconds, adding up over a long session. In a test program on macOS that attached and removed a 100-tab sidebar 400 times and an opened Command Bar 400 times, continued growth of that size was no longer seen. Smaller growth is not ruled out, and the released app has not been measured again.
+- **Reduced Memory Growth After Closing a Window or After the Command Bar Is Reclaimed**: In `0.4.2` memory grew each time a window was closed and each time the Command Bar (`Cmd+T`) was reclaimed after being hidden for about 30 seconds, adding up over a long session. Measured in the released macOS apps, on one machine with one script: opening and closing a window 50 times added about 27 MB in `0.4.2` and about 0.01 MB in `0.4.3`; over 6 reclaims of the idle Command Bar, `0.4.2` grew each time and `0.4.3` showed no continued growth. Not measured on Windows.
 - **First Key in the Command Bar on Windows**: A key pressed as soon as the Command Bar becomes active is no longer dropped. Covered by automated tests only; not yet confirmed by hand on a Windows PC.
 
 ### Known Issues
