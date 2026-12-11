@@ -1,0 +1,84 @@
+import "ui"
+import "view"
+import "lg"
+
+fn r2_drop() -> String {
+  review_snapshot(false,"").replace("{\"id\":1,\"title\":\"Opener\",\"url\":\"https://example.org\",\"spaceId\":\"w\"}", "")
+}
+fn r2_snapshot(extra : String, step : String) -> String {
+  let raw = if step == "removed" { r2_drop() } else if step == "kept" {review_snapshot(false,"")}
+    else if step == "moved" {review_snapshot(false,"").replace("\"tabs\":[","\"tabs\":[{\"id\":2,\"title\":\"Another\",\"url\":\"https://example.net\",\"spaceId\":\"w\"},")}
+    else {review_snapshot(true,"")}
+  raw.slice(0,raw.length()-1)+extra+"}"
+}
+
+fn r2_focus_check(step : String) -> Unit {
+    let calls : Array[(String,String)] = []
+    let store = SidebarStore::new(611,fn(m,p){calls.push((m,p))},fn(_,_,_,_) {()})
+    store.apply_snapshot(parse_snapshot_json(review_snapshot(false,"")))
+    let t = ui::Tester::tree(fn(root){
+      build_sidebar_view(root,store)
+      root.says(view::Live::Is(Some(view::said(view::Role::Region,label="R2 sidebar root")))) |> ignore
+    },w=180.0,h=600.0,theme=lg::ui_theme)
+    t.run_for(150.0)
+    review_open(store,t,calls)
+    if step == "removed_first" {
+      store.apply_snapshot(parse_snapshot_json(r2_snapshot("", "removed")))
+      t.run_for(100.0)
+    }
+    let at_receipt = if step == "later" {"kept"} else if step == "removed_first" {"removed"} else {step}
+    store.apply_snapshot(parse_snapshot_json(r2_snapshot(review_receipt("escape"), at_receipt)))
+    t.run_for(100.0)
+    let expect_row = step == "moved" || step == "later"
+    let correct = if expect_row { t.get(view::Role::Button,label="Opener").focused } else {t.get(view::Role::Region,label="R2 sidebar root").focused}
+    debug_assert(correct,step+" initial focus="+t.focus_said())
+    if step == "later" {
+      store.apply_snapshot(parse_snapshot_json(review_snapshot(true,"")))
+      t.run_for(100.0)
+      let safe = t.get(view::Role::Region,label="R2 sidebar root").focused || (t.query(view::Role::Button,label="Opener") is Some(node) && node.focused)
+      debug_assert(safe,"late reorder moved focus to "+t.focus_said())
+    }
+    t.dispose()
+}
+
+test "R2independent two native menus require close and geometry in separate generations" {
+  for reply_first in [false,true] {
+    let calls : Array[(String,String)] = []
+    let st = SidebarStore::new(604,fn(m,p){calls.push((m,p))},fn(_,_,_,_){()})
+    let snap = r2_snapshot("","moved")
+    st.apply_snapshot(parse_snapshot_json(snap))
+    let t = ui::Tester::tree(fn(root){build_sidebar_view(root,st)}, w=180.0,h=600.0,theme=lg::ui_theme)
+    t.run_for(150.0)
+    review_open(st,t,calls)
+    calls.clear()
+    let (x,y,w,h) = t.get(view::Role::Button,label="Another").rect
+    t.right_click(x+w/2.0,y+h/2.0)
+    t.run_for(100.0)
+    debug_assert(calls.length()==1 && calls[0].0=="popupClose","B must wait for A to relinquish the native root")
+    st.track_invoke(3L,"popupClose")
+    if reply_first { st.handle_invoke_reply(3L,true,"true") }
+    st.apply_snapshot(parse_snapshot_json(r2_snapshot(review_receipt("outside"),"moved")))
+    if !reply_first { st.handle_invoke_reply(3L,true,"true") }
+    debug_assert(calls.length()==2 && calls[1].0=="popupGeometry","new host revision queried once")
+    st.track_invoke(4L,"popupGeometry")
+    st.handle_invoke_reply(4L,true,"{\"x\":0,\"y\":0,\"w\":920,\"h\":720}")
+    t.run_for(100.0)
+    debug_assert(calls.length()==3 && calls[2].0=="popupOpen","B opens on the native surface")
+    st.track_invoke(5L,"popupOpen")
+    st.handle_invoke_reply(5L,true,"15")
+    t.run_for(100.0)
+    debug_assert(st.context_menu_target_id.untracked()=="2" && st.popup.presented.untracked() &&
+      t.query(view::Role::Region,label="Sidebar Context Menu") is None,"B moved beyond the sidebar")
+    t.dispose()
+  }
+}
+
+test "R2independent focus removed" {r2_focus_check("removed")}
+
+test "R2independent focus moved" {r2_focus_check("moved")}
+
+test "R2independent focus recycled" {r2_focus_check("recycled")}
+
+test "R2independent focus later" {r2_focus_check("later")}
+
+test "R2independent deletion preceded the delayed Escape receipt" {r2_focus_check("removed_first")}

@@ -15,6 +15,7 @@
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_popup.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
@@ -107,6 +108,9 @@ class ZanOverlayWidget : public views::WidgetObserver {
   void ReleaseHiddenInvarOverlay();
   void RegisterHiddenWarm();
   void UnregisterHiddenWarm();
+#if BUILDFLAG(IS_WIN)
+  void SyncPopupShortcutTarget(const base::DictValue& request, bool open);
+#endif
   void PushInvarOverlayState(const base::DictValue& request,
                              bool open,
                              const base::DictValue* prebuilt_base = nullptr);

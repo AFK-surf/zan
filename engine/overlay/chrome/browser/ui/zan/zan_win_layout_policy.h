@@ -658,38 +658,52 @@ class ForwardedChildKeyTracker {
  public:
   static constexpr size_t kMaxTrackedKeys = 8;
 
-  void RecordForwardedDown(uint32_t vk) {
+  void RecordForwardedDown(uint32_t vk, uintptr_t target) {
     for (size_t i = 0; i < count_; ++i) {
-      if (keys_[i] == vk) {
+      if (keys_[i].vk == vk) {
         return;
       }
     }
     if (count_ < kMaxTrackedKeys) {
-      keys_[count_++] = vk;
+      keys_[count_++] = {vk, target};
     } else {
       // Shift left to keep the most recently forwarded keys.
       for (size_t i = 1; i < kMaxTrackedKeys; ++i) {
         keys_[i - 1] = keys_[i];
       }
-      keys_[kMaxTrackedKeys - 1] = vk;
+      keys_[kMaxTrackedKeys - 1] = {vk, target};
     }
   }
 
-  bool ConsumeForwardedUp(uint32_t vk) {
+  uintptr_t ConsumeForwardedUp(uint32_t vk) {
     for (size_t i = 0; i < count_; ++i) {
-      if (keys_[i] == vk) {
+      if (keys_[i].vk == vk) {
+        const uintptr_t target = keys_[i].target;
         keys_[i] = keys_[--count_];
-        return true;
+        return target;
       }
     }
-    return false;
+    return 0;
+  }
+
+  void KeepTarget(uintptr_t target) {
+    size_t kept = 0;
+    for (size_t i = 0; i < count_; ++i) {
+      if (keys_[i].target == target)
+        keys_[kept++] = keys_[i];
+    }
+    count_ = kept;
   }
 
   void Clear() { count_ = 0; }
   bool empty() const { return count_ == 0; }
 
  private:
-  std::array<uint32_t, kMaxTrackedKeys> keys_{};
+  struct Key {
+    uint32_t vk;
+    uintptr_t target;
+  };
+  std::array<Key, kMaxTrackedKeys> keys_{};
   size_t count_ = 0;
 };
 

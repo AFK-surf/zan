@@ -2568,6 +2568,7 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   // synthetic inline autocomplete & arrow-preview `Field::set` calls never wipe Undo
   // history, while preserving full `OmniDraft` (including `accepted_url`) & selection.
   let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+    if store.popup_key(k) { return true }
     omni_cut_pending.v = false
     if !ov_is_omnibox(store) || !store.overlay_query_field.focused() || store.overlay_query_field.composing() {
       return false
@@ -3077,4 +3078,5 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     },
     at_start=true,
   )
+  build_popup_menu(root, store)
 }

@@ -325,6 +325,7 @@ struct ChildInputConfig {
   PopupPointerFocus<bool> pointer_focus{};
   UINT32 touch_id = 0;
   int64_t last_vsync_kick_ms = -1;
+  uintptr_t popup_browser = 0;
 };
 
 std::map<uintptr_t, ChildInputConfig>& ChildInputConfigs() {
@@ -340,7 +341,9 @@ std::map<uintptr_t, ForwardedChildKeyTracker>& ForwardedChildKeys() {
 
 constexpr UINT_PTR kZanInvarShortcutSubclassId = 0x5A414E53;
 
-HWND ShortcutForwardTarget(HWND hwnd) {
+HWND ShortcutForwardTarget(HWND hwnd, HWND popup_browser) {
+  if (popup_browser)
+    return IsWindow(popup_browser) ? popup_browser : nullptr;
   HWND target = GetAncestor(hwnd, GA_ROOT);
   if (!target || target == hwnd) {
     target = GetParent(hwnd);
@@ -390,10 +393,12 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
     return res;
   }
   bool forward_shortcuts = false;
+  HWND popup_browser = nullptr;
   uint64_t vsync_key_to_kick = 0;
   if (auto cfg_it = ChildInputConfigs().find(child_key);
       cfg_it != ChildInputConfigs().end()) {
-    forward_shortcuts = cfg_it->second.forward_shortcuts;
+    popup_browser = reinterpret_cast<HWND>(cfg_it->second.popup_browser);
+    forward_shortcuts = cfg_it->second.forward_shortcuts || popup_browser;
     if (cfg_it->second.vsync_surface_key != 0 &&
         IsVsyncKickInputMessage(static_cast<uint32_t>(msg))) {
       const int64_t now_ms =
@@ -407,9 +412,39 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
   if (vsync_key_to_kick != 0) {
     ZanWinVsyncPump::Get()->Kick(vsync_key_to_kick);
   }
-  if (msg == WM_KILLFOCUS) {
-    ForwardedChildKeys().erase(child_key);
+  if (msg == WM_KILLFOCUS || msg == WM_SETFOCUS) {
+    // wParam names the other window on both sides of a focus transfer.
+    // Only the browser which received the down can bridge the round trip.
+    auto& trackers = ForwardedChildKeys();
+    auto it = trackers.find(child_key);
+    if (it != trackers.end()) {
+      it->second.KeepTarget(wparam);
+      if (it->second.empty())
+        trackers.erase(it);
+    }
     return DefSubclassProc(hwnd, msg, wparam, lparam);
+  }
+  const bool key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+  const bool fresh_down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) &&
+                          !(lparam & (1L << 30));
+  // The browser may already have received the release while the child was
+  // unfocused. A new physical press starts a new pair even in the editor.
+  if (key_up || fresh_down) {
+    auto& trackers = ForwardedChildKeys();
+    auto it = trackers.find(child_key);
+    if (it != trackers.end()) {
+      HWND target = reinterpret_cast<HWND>(
+          it->second.ConsumeForwardedUp(static_cast<uint32_t>(wparam)));
+      if (it->second.empty())
+        trackers.erase(it);
+      if (key_up && target) {
+        if (IsWindow(target))
+          SendMessageW(target, msg, wparam, lparam);
+        return 0;
+      }
+    }
+    if (key_up)
+      return DefSubclassProc(hwnd, msg, wparam, lparam);
   }
   if (!forward_shortcuts) {
     return DefSubclassProc(hwnd, msg, wparam, lparam);
@@ -422,24 +457,10 @@ LRESULT CALLBACK ZanInvarShortcutSubclassProc(HWND hwnd,
     const bool is_syskey = (msg == WM_SYSKEYDOWN);
     const uint32_t vk = static_cast<uint32_t>(wparam);
     if (ShouldForwardChildHwndKeyToParent(vk, ctrl, alt, shift, is_syskey)) {
-      if (HWND target = ShortcutForwardTarget(hwnd)) {
-        // Record BEFORE SendMessageW so synchronous focus loss inside the
-        // forwarded handler (e.g. sidebar collapse/overlay open) clears it
-        // cleanly without leaving a stale entry.
-        ForwardedChildKeys()[child_key].RecordForwardedDown(vk);
-        SendMessageW(target, msg, wparam, lparam);
-        return 0;
-      }
-    }
-  } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
-    const uint32_t vk = static_cast<uint32_t>(wparam);
-    auto& trackers = ForwardedChildKeys();
-    auto it = trackers.find(child_key);
-    if (it != trackers.end() && it->second.ConsumeForwardedUp(vk)) {
-      if (it->second.empty()) {
-        trackers.erase(it);
-      }
-      if (HWND target = ShortcutForwardTarget(hwnd)) {
+      if (HWND target = ShortcutForwardTarget(hwnd, popup_browser)) {
+        // The forwarded handler can synchronously transfer focus.
+        ForwardedChildKeys()[child_key].RecordForwardedDown(
+            vk, reinterpret_cast<uintptr_t>(target));
         SendMessageW(target, msg, wparam, lparam);
         return 0;
       }
@@ -668,6 +689,14 @@ void PositionChildHwnd(views::NativeViewHost* host,
 }
 
 }  // namespace
+
+void SetInvarPopupShortcutTarget(void* native_view, void* browser_hwnd) {
+  const auto key = reinterpret_cast<uintptr_t>(native_view);
+  auto it = ChildInputConfigs().find(key);
+  const auto target = reinterpret_cast<uintptr_t>(browser_hwnd);
+  if (it != ChildInputConfigs().end())
+    it->second.popup_browser = target;
+}
 
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr) {
   HWND host_hwnd = static_cast<HWND>(host_hwnd_ptr);

@@ -1,0 +1,249 @@
+import "codec"
+import "signals"
+import "shell_ui"
+import "ui"
+import "view"
+import "proto"
+
+struct PopupAttempt {
+  id : String
+  epoch : Int
+  root : view::View
+  window : String
+  profile : String
+  kind : String
+  target : String
+  anchor : PopupRect
+  keyboard : Bool
+  refocus : (Bool) -> Option[view::NodeId]
+  mut asked_geometry : Bool
+  mut area : Option[PopupRect]
+  mut card_height : Int
+  mut submitted : Bool
+  mut generation : Int
+}
+
+pub struct PopupClient {
+  epoch : signals::Ref[Int]
+  opening : signals::Ref[Option[PopupAttempt]]
+  closing : signals::Ref[Option[PopupAttempt]]
+  deleted_opener : signals::Ref[Option[PopupAttempt]]
+  focused : signals::Ref[Option[(PopupAttempt, view::NodeId)]]
+  presented : signals::Signal[Bool]
+  surface : signals::Signal[Option[PopupMenuState]]
+  sent_bounds : signals::Ref[Option[PopupRect]]
+}
+
+fn PopupClient::new() -> PopupClient {
+  PopupClient::{epoch:signals::ref_new(0), opening:signals::ref_new(None),
+    closing:signals::ref_new(None), deleted_opener:signals::ref_new(None), focused:signals::ref_new(None),
+    presented:signals::signal(false), surface:signals::signal(None), sent_bounds:signals::ref_new(None)}
+}
+
+fn sj_popup_caps(j : SnapJson) -> Bool {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return false }
+  let mut first = true
+  let mut supported = false
+  while sj_next_key(j, first) {
+    first = false
+    if sj_key_eq(j, "popupV1") { supported = sj_read_bool(j, false) } else { sj_skip_value(j, 0) }
+  }
+  supported
+}
+
+fn popup_id(epoch : Int) -> String { "sidebar-" + epoch.to_string() }
+
+fn SidebarStore::select_context_menu(self : SidebarStore, kind : String, target : String) -> Unit {
+  self.popup.deleted_opener.v = None
+  self.popup.focused.v = None
+  self.cancel_popup_request()
+  self.context_menu_target_id.set(target)
+  self.context_menu_kind.set(kind)
+}
+
+fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String,
+    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool) -> Unit {
+  self.cancel_popup_request()
+  let snap = self.snapshot.untracked()
+  if !snap.popup_capable { return }
+  let (bx, by, bw, bh) = button.placed_window_now()
+  let anchor = if keyboard {
+    PopupRect::{x:bx.to_int(), y:by.to_int(), w:bw.ceil().to_int(), h:bh.ceil().to_int()}
+  } else { PopupRect::{x:x.to_int(), y:y.to_int(), w:0, h:0} }
+  let refocus = shell_ui::sidebar_menu_refocus(button, kind, target)
+  self.popup.epoch.v += 1
+  self.popup.opening.v = Some(PopupAttempt::{
+    id:popup_id(self.popup.epoch.v), epoch:self.popup.epoch.v, root, asked_geometry:false, window:snap.window_id, profile:snap.active_profile_id,
+    kind, target, anchor, keyboard, area:None, card_height:0, submitted:false, generation:0,
+    refocus:fn(alive) {
+      if alive && refocus() { return root.tree.focused_now().0 }
+      if root.alive() { root.focusable(true, keys=0).ask_focus(visible=true) |> ignore }
+      None
+    },
+  })
+  self.request_popup_geometry()
+}
+
+fn SidebarStore::request_popup_geometry(self : SidebarStore) -> Unit {
+  guard self.popup.closing.v is None && self.popup.opening.v is Some(req) &&
+      !req.asked_geometry && req.profile == self.active_profile_id.untracked() &&
+      self.context_menu_kind.untracked() == req.kind && self.context_menu_target_id.untracked() == req.target else { return }
+  req.asked_geometry = true
+  (self.invoke)("popupGeometry", "{}")
+}
+
+fn SidebarStore::measure_popup_opener(self : SidebarStore, height : Int) -> Unit {
+  guard self.popup.opening.v is Some(req) else { return }
+  req.card_height = height
+  self.submit_popup_if_ready(req)
+}
+
+fn SidebarStore::submit_popup_if_ready(self : SidebarStore, req : PopupAttempt) -> Unit {
+  guard !req.submitted && self.context_menu_kind.untracked() == req.kind &&
+      self.context_menu_target_id.untracked() == req.target && req.area is Some(area) &&
+      popup_placement(area, req.anchor, 196, req.card_height, 8) is Some(bounds) else { return }
+  req.submitted = true
+  (self.invoke)("popupOpen", popup_open_json(req.id, req.id, req.kind, req.target,
+    req.keyboard, req.anchor, bounds))
+}
+
+fn SidebarStore::cancel_popup_request(self : SidebarStore) -> Unit {
+  guard self.popup.opening.v is Some(req) else { return }
+  self.popup.opening.v = None
+  self.popup.presented.set(false)
+  if !req.submitted { return }
+  self.popup.closing.v = Some(req)
+  if req.generation > 0 {
+    (self.invoke)("popupClose", popup_message(req.window, req.id, req.generation, "outside", None))
+  }
+}
+
+fn SidebarStore::popup_reply(self : SidebarStore, method : String, epoch : Int,
+    ok : Bool, raw : String) -> Unit {
+  if method == "popupClose" {
+    if self.popup.closing.v is Some(old) && old.epoch == epoch {
+      self.popup.closing.v = None
+      self.request_popup_geometry()
+    }
+    return
+  }
+  if method != "popupOpen" && method != "popupGeometry" { return }
+  let gen = if method == "popupOpen" && ok {
+    match codec::parse_json(raw) { Ok(codec::Json::Number(n, _)) => n.to_int(); _ => 0 }
+  } else { 0 }
+  guard self.popup.opening.v is Some(req) && req.id == popup_id(epoch) &&
+      req.profile == self.active_profile_id.untracked() && self.context_menu_kind.untracked() == req.kind &&
+      self.context_menu_target_id.untracked() == req.target else {
+    if method == "popupOpen" && self.popup.closing.v is Some(old) && old.epoch == epoch {
+      if gen > 0 {
+        old.generation = gen
+        (self.invoke)("popupClose", popup_message(old.window, old.id, gen, "outside", None))
+      } else {
+        self.popup.closing.v = None
+        self.request_popup_geometry()
+      }
+    }
+    return
+  }
+  if method == "popupGeometry" && ok {
+    req.area = popup_work_area(raw)
+    if req.area is Some(_) { self.submit_popup_if_ready(req); return }
+  } else if gen > 0 {
+    req.generation = gen
+    self.popup.presented.set(true)
+    return
+  }
+  // Unsupported, clipped, or busy: keep the already-mounted local menu.
+  self.popup.opening.v = None
+}
+
+fn SidebarStore::receive_popup_close(self : SidebarStore, receipt : PopupCloseReceipt, snap : SidebarSnapshot) -> Unit {
+  let matches = fn(req : PopupAttempt) {
+    req.window == snap.window_id && req.profile == snap.active_profile_id && req.id == receipt.id &&
+      receipt.opener == req.id && req.submitted && (req.generation == 0 || req.generation == receipt.generation)
+  }
+  if self.popup.closing.v is Some(old) && matches(old) {
+    self.popup.closing.v = None
+    self.request_popup_geometry()
+  }
+  if self.popup.deleted_opener.v is Some(old) && matches(old) {
+    self.popup.deleted_opener.v = None
+    if receipt.restore { self.restore_popup_focus(old, snap) }
+    return
+  }
+  guard self.popup.opening.v is Some(req) && matches(req) else { return }
+  self.popup.opening.v = None
+  self.popup.presented.set(false)
+  if receipt.failed { return }
+  self.close_context_menu()
+  if receipt.restore { self.restore_popup_focus(req, snap) }
+}
+
+fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, snap : SidebarSnapshot,
+    previous~ : Option[view::NodeId] = None) -> Unit {
+  signals::after_flush(fn() {
+    if !req.root.alive() || self.popup.opening.v is Some(_) || self.context_menu_kind.untracked() != "" ||
+        self.active_profile_id.untracked() != req.profile || self.overlay_open.untracked() { return }
+    if previous is Some(id) && req.root.tree.focused_now().0 is Some(now) && now != id { return }
+    let mut alive = false
+    if req.kind == "tab" && parse_tab_id_str(req.target) is Some(id) {
+      for tab in snap.tabs { if tab.id == id { alive = true; break } }
+    } else if req.kind == "folder" {
+      for folder in snap.folders { if folder.id == req.target { alive = true; break } }
+    }
+    self.popup.focused.v = match req.refocus(alive) {
+      Some(node) => Some((req,node))
+      None => None
+    }
+  })
+}
+
+fn SidebarStore::set_popup_surface(self : SidebarStore, menu : Option[PopupMenuState]) -> Unit {
+  let prev = self.popup.surface.untracked()
+  if prev == menu { return }
+  if !(prev is Some(old) && menu is Some(next) && old.generation == next.generation) {
+    self.context_menu_folders_open.set(false)
+    self.popup.sent_bounds.v = None
+  }
+  self.popup.surface.set(menu)
+}
+
+fn build_popup_menu(root : view::View, store : SidebarStore) -> Unit {
+  let current = fn() { store.popup.surface.get() }
+  let close = fn(reason : String) {
+    if store.popup.surface.untracked() is Some(menu) { (store.invoke)("popupClose", menu.message(reason, None)) }
+  }
+  build_context_menu_surface(root, store,
+    fn() { match current() { Some(m) => m.kind; None => "" } },
+    fn() { match current() { Some(m) => m.target; None => "" } },
+    fn() { (8.0, 8.0) }, fn() { (root.window_w(), root.window_h()) },
+    fn(escape) { close(if escape { "escape" } else { "action" }) },
+    outside=Some(fn() { close("outside") }),
+    keys_by=fn() { match current() { Some(m) => m.keyboard; None => false } },
+    height_limit=Some(fn() { match current() { Some(m) => m.area.h.to_double(); None => 0.0 } }),
+    measured=Some(fn(h) {
+      guard store.popup.surface.untracked() is Some(m) &&
+        popup_placement(m.area, m.anchor, 196, h, 8) is Some(bounds) else { return }
+      if m.bounds != bounds && store.popup.sent_bounds.v != Some(bounds) {
+        store.popup.sent_bounds.v = Some(bounds)
+        (store.invoke)("popupUpdate", m.message("", Some(bounds)))
+      } else if m.bounds == bounds { store.popup.sent_bounds.v = None }
+    }),
+  )
+}
+
+fn SidebarStore::popup_key(self : SidebarStore, k : view::Key) -> Bool {
+  guard self.popup.surface.untracked() is Some(menu) else { return false }
+  if k.mods == 0 && k.code == ui::key_escape {
+    context_menu_escape(self, menu.kind, menu.target, fn(_) {
+      (self.invoke)("popupClose", menu.message("escape", None))
+    })
+    return true
+  }
+  let cmd = if proto::keys_are_macos(ui::platform()) { ui::mod_cmd } else { ui::mod_ctrl }
+  if k.mods == cmd && k.code == ui::key_of_char('t') {
+    (self.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
+    return true
+  }
+  false
+}

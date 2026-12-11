@@ -15,6 +15,10 @@ pub fn build_context_menu_surface(
   anchor_by : () -> (Double, Double),
   area_by : () -> (Double, Double),
   dismiss : (Bool) -> Unit,
+  measured~ : Option[(Int) -> Unit] = None,
+  outside~ : Option[() -> Unit] = None,
+  keys_by~ : () -> Bool = fn() { false },
+  height_limit~ : Option[() -> Double] = None,
   extra_rows~ : Option[(view::View, () -> Double) -> Unit] = None,
 ) -> Unit {
   let is_open = fn() -> Bool { kind_by() != "" }
@@ -42,7 +46,7 @@ pub fn build_context_menu_surface(
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .ground(view::Live::Is(0x00000001L))
         .says(view::Live::Is(Some(view::said(view::Role::Button, label="Dismiss Context Menu"))))
-        .on_press(fn() -> Unit { dismiss(false) })
+        .on_press(fn() -> Unit { match outside { Some(f) => f(); None => dismiss(false) } })
       })
 
       let anchored = fn() -> Bool {
@@ -69,6 +73,7 @@ pub fn build_context_menu_surface(
       let list_max_h = fn() -> Double {
         let h = area_by().1
         // Card uses symmetric 8pt padding (16pt vertical) + top_pad (>=8pt) + 8pt bottom shadow room (2.5*2.8+1=8pt).
+        if height_limit is Some(limit) { return (limit() - 32.0).max(0.0) }
         let avail = if anchored() { h - 32.0 } else { h - top_pad() - 24.0 }
         if avail > 64.0 { avail } else { 64.0 }
       }
@@ -104,6 +109,14 @@ pub fn build_context_menu_surface(
           }))
           .shadow_outside(view::Live::Is(true))
 
+          if measured is Some(report) {
+            card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
+              let (kind, _, size) = state
+              if (kind == "folder" || kind == "tab") && size is Some((_, h)) && h > 0.0 {
+                report(h.ceil().to_int())
+              }
+            }, at_start=true)
+          }
           let _ = card.box(fn(sc_wrap : view::View) -> Unit {
             let _ = sc_wrap
             .max_height(view::Live::By(fn() { Some(list_max_h()) }))
@@ -112,7 +125,7 @@ pub fn build_context_menu_surface(
             let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
               let _ = body.gap(view::Live::Is(1.0))
 
-              build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) })
+              build_tab_folder_menu_body(body, root, store, kind_by, target_id_by, fn() { dismiss(false) }, keys_by)
               match extra_rows { Some(add_rows) => add_rows(body, list_max_h), None => () }
             })
           })
@@ -147,7 +160,7 @@ fn context_menu_escape(store : SidebarStore, kind : String, target_id : String, 
 
 fn build_tab_folder_menu_body(
   body : view::View, root : view::View, store : SidebarStore,
-  kind_by : () -> String, target_id_by : () -> String, close : () -> Unit,
+  kind_by : () -> String, target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
 ) -> Unit {
   // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
   body.show(fn() { kind_by() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
@@ -548,7 +561,7 @@ fn build_tab_folder_menu_body(
         (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
       },
     )
-    sidebar_enter_menu(tm, root, store, false, fn() { arrows.focus_first() })
+    sidebar_enter_menu(tm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 
   body.show(fn() { kind_by() == "folder" }, at_once=true, fn(fm : view::View) -> Unit {
@@ -598,7 +611,7 @@ fn build_tab_folder_menu_body(
         close()
       })
     })
-    sidebar_enter_menu(fm, root, store, false, fn() { arrows.focus_first() })
+    sidebar_enter_menu(fm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 
 }

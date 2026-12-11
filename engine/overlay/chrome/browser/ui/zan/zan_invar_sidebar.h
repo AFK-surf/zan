@@ -91,6 +91,7 @@ void DetachInvarNativeViewPlatform(views::NativeViewHost* host,
 void FocusInvarNativeViewPlatform(views::NativeViewHost* host,
                                   void* native_view);
 #if BUILDFLAG(IS_WIN)
+void SetInvarPopupShortcutTarget(void* native_view, void* browser_hwnd);
 void NotifyMemberWindowRaisedPlatform(void* host_hwnd_ptr);
 void RaiseFlyoutAboveSiblingsPlatform(views::NativeViewHost* host);
 #endif
