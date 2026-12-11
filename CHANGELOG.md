@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-11
+
+### Engine
+- Chromium `160.0.8195.19` Stable (`26/26` minimal patches), rebuilt; Invar updated to `574cc00b`.
+
+### Fixed
+- **Floating Sidebar & Page Frame Padding on Windows**: The floating sidebar now anchors directly to the window frame (4 DIP from the left, top, and bottom edges; 5 DIP in browser fullscreen) while the page card keeps 8 DIP padding on all four sides (0 DIP in browser fullscreen), so the floating sidebar cleanly overlaps the page card instead of sitting inside it. Hovering inside the leftmost 8 DIP of the page no longer falsely opens the floating sidebar. Verified on a physical Windows 11 PC at 150% display scaling (144 DPI) at even and odd window positions (`X=210` and `211`), maximized, and with DevTools docked left, bottom, and right: floating sidebar margins `6/6/6 px` (`4.0 DIP`), zero pixels of page-color bleed along left, top, and bottom edges (checked on 8× corner crops), and `3/3` in-page leftmost-8-DIP probes staying quiet; 100%, 125%, and 175% physical displays were not measured, and macOS was not re-measured.
+- **Extra 1 DIP Top Content Separator in Empty Page Frame**: When the top toolbar is hidden and no auxiliary bar is open, Chromium no longer reserves or draws the 1 DIP content separator line above the page frame. Verified on a physical Windows 11 PC at 150% display scaling: in a maximized window the top 12 rows (`y=0..11`) are uniform frame background with no gray separator line and the page card begins at `y=12` (`12/12/12/12 px`, exact `8.0 DIP` on all four sides).
+- **Tab Sound Shown Immediately**: Zan now subscribes to Chromium 160's tab audio state change notifications so muting, unmuting, or starting/stopping sound refreshes the sidebar's speaker button and Mute Tab menu item right away instead of waiting for the next unrelated tab change. Verified in automated engine tests (`v036_engine_batch_test.py`) and macOS M160 Gate 0; not yet tried interactively with live audio playback in the running browser on macOS or Windows.
+- **Restored Tabs Keep Their Space and Folder**: Each tab's Space and folder membership is recorded in Chromium's native session journal so tabs recovered after an unexpected quit return to the Space and folder they belonged to. Verified in real-browser unexpected-quit recovery on macOS (clean first-write `SIGKILL` followed by relaunch) and automated unit tests; not tried on Windows.
+- **Settings Profile Rename Handoff**: Clicking Rename on one profile in Settings while another profile's name is already being edited moves the single rename editor to the newly chosen profile instead of binding one text field to two rows. Verified in automated interface unit tests (`settings_rows_test.pion`); not tried in the running browser.
+
+### Known Issues
+- **Floating Sidebar Rounded Corners on Windows**: While page-color bleed along the straight edges is gone, all four rounded corners of the floating sidebar window are still region-clipped without a soft transparent edge; DComp / shared-texture compositing is on a separate track.
+- **Floating Sidebar in F11 Browser Fullscreen on Windows**: Moving the pointer to the left screen edge (`x=0..3`) in `F11` browser fullscreen does not open the floating sidebar (reproduced on Windows 11 at 150% scaling in both `0.4.6` and `0.4.7`, whether entering fullscreen with the sidebar docked or collapsed; maximized and ordinary windows work normally).
+- **Floating Sidebar Width**: Its width does not follow the pinned sidebar's, and it cannot be resized by dragging its edge while it floats. Still in the works.
+- **Tabs After an Unexpected Quit**: Only the first profile opened on a cold start is eligible for automatic recovery; a window of another profile opened while Zan is already running is not restored, nor when Zan is started with addresses on the command line (such as clicking a link in another app on Windows). If Zan quits before the session write completes, usually within about the first ten seconds after starting, automatic recovery may not run.
+- **Early Keys After `Cmd+T`**: Keys pressed before the Command Bar has become the active window can still miss it.
+- **First Key in the Command Bar on Windows**: The `0.4.3` fix is still covered by automated tests only.
+
 ## [0.4.6] - 2026-12-11
 
 ### Engine
