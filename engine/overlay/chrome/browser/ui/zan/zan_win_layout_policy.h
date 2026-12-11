@@ -392,7 +392,7 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
     int top_y_dip,
     int resize_area_width_dip,
     int uncollapsed_width_dip,
-    int default_uncollapsed_width_dip,
+    int flyout_extra_padding_dip,
     bool is_member,
     bool is_flying_out,
     bool is_animating_size,
@@ -405,46 +405,30 @@ inline SidebarShellLayout ComputeSidebarShellLayout(
     return SidebarShellLayout{};
   }
   const int safe_resize_w = resize_area_width_dip > 0 ? resize_area_width_dip : 0;
-  const int avail_w =
-      is_flying_out ? region_width_dip : (region_width_dip - safe_resize_w);
+  const int avail_w = region_width_dip - safe_resize_w;
   if (avail_w <= 0) {
-    return SidebarShellLayout{};
+    return {};
+  }
+  if (!is_flying_out && !is_animating_size) {
+    return {true, 0, safe_top, avail_w, shell_h};
   }
 
-  // Stationary docked: exact 1:1 width matching the user's resized width.
-  // Docking an open flyout (pin) fills the region the same way while Chromium
-  // animates it from the flyout band to the docked width (wider or narrower):
-  // that sidebar is already on screen, and the slide-in below would throw its
-  // leading content off the window edge until the region caught up.
-  if (!is_flying_out && (!is_animating_size || is_docking_flyout)) {
-    return SidebarShellLayout{true, 0, safe_top, avail_w, shell_h, 0, 0};
+  // The row has six more DIPs of padding only while the native card is drawn.
+  // On pin, remove those DIPs together with the card, keeping the row stationary.
+  const int base_w = std::max(1, uncollapsed_width_dip - safe_resize_w);
+  int full_w = std::max(base_w, avail_w);
+  int slide_x = avail_w - full_w;
+  if (is_flying_out) {
+    full_w = base_w + flyout_extra_padding_dip;
+    slide_x = avail_w - full_w;
+  } else if (is_docking_flyout) {
+    full_w = base_w;
+    const int margin = FlyoutCardLeadingMarginDip(uncollapsed_width_dip);
+    const int decoration = margin + flyout_extra_padding_dip;
+    const int remaining = std::clamp(region_width_dip - uncollapsed_width_dip, 0, decoration);
+    slide_x = region_width_dip < uncollapsed_width_dip ? avail_w - full_w :
+        (decoration > 0 ? (margin * remaining + decoration / 2) / decoration : 0);
   }
-
-  // Flyout targets a constant floating card width (`default_uncollapsed_width -
-  // leading_margin`, e.g. 232 DIP inside Chromium's 240 DIP flyout band) so:
-  // - resizing the docked sidebar wider never clips the flyout,
-  // - width stays 100% constant during reveal/overshoot/hide (0 Pion reflow),
-  // - at settled progress=1.0 (`avail_w == 240`), `slide_x == +8 DIP` gives a
-  //   crisp 8 DIP leading floating margin (and +11 DIP at 1.1% spring peak).
-  // Docked collapse/expand animates at the docked target width.
-  const int flyout_margin =
-      is_flying_out ? FlyoutCardLeadingMarginDip(default_uncollapsed_width_dip)
-                    : 0;
-  const int full_w =
-      is_flying_out
-          ? (default_uncollapsed_width_dip > flyout_margin
-                 ? (default_uncollapsed_width_dip - flyout_margin)
-                 : avail_w)
-          : (((uncollapsed_width_dip > region_width_dip
-                   ? uncollapsed_width_dip
-                   : region_width_dip) -
-              safe_resize_w) > avail_w
-                 ? ((uncollapsed_width_dip > region_width_dip
-                         ? uncollapsed_width_dip
-                         : region_width_dip) -
-                    safe_resize_w)
-                 : avail_w);
-  const int slide_x = avail_w - full_w;
   const int v_inset = is_flying_out ? FlyoutCardVerticalInsetDip(shell_h) : 0;
   const int final_y = safe_top + v_inset;
   const int final_h = shell_h - 2 * v_inset;
