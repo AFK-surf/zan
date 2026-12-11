@@ -111,6 +111,63 @@ class Browser:
                                    if v.get("name") == name), None), self.proc)
 
 
+def case_tab_context(browser):
+    # Keep the original tab as a control while closing and restoring its neighbor.
+    title = "Tab actions fixture"
+    url = "data:text/html,<title>Tab%20actions%20fixture</title>"
+    target = browser.cdp("Target.createTarget", url=url)["targetId"]
+
+    def targets():
+        return {t["targetId"]: t["url"] for t in browser.cdp("Target.getTargets")["targetInfos"]
+                if t["type"] == "page"}
+
+    baseline = set(targets()) - {target}
+    if len(baseline) != 1:
+        raise AssertionError(f"Expected a single control tab, got {baseline}")
+    # Chromium may canonicalize the data URL. Compare its actual committed URL after restore.
+    browser.control(title)
+    committed = targets()[target]
+    def menu(row, action):
+        browser.desktop.context_menu(browser.control(row))
+        item = browser.control(action)
+        if sys.platform == "win32":
+            item.iface_invoke.Invoke()
+        else:
+            browser.desktop.click(item)
+
+    def row_y(label):
+        return browser.desktop.row_point(browser.control(label))[1]
+
+    # Drag the lower of two Today tabs before its neighbor. Compare their
+    # settled screen order, then assert both Chromium targets kept their IDs.
+    upper, lower = sorted(("Profile smoke", title), key=row_y)
+    browser.desktop.drag(browser.desktop.row_point(browser.control(lower)),
+                         browser.desktop.row_point(browser.control(upper), .22))
+    until("drag changed the order of the two tab rows", lambda: row_y(lower) < row_y(upper), browser.proc)
+    if set(targets()) != baseline | {target}:
+        raise AssertionError("Tab identities changed on drag")
+    browser.check("tabs reordered")
+    menu(title, "Pin Tab")
+    menu(title, "Unpin Tab")
+    browser.check("tab pinned then unpinned")
+    menu(title, "Mute Tab")
+    menu(title, "Unmute Tab")
+    browser.desktop.context_menu(browser.control(title))
+    browser.control("Mute Tab")
+    browser.check("tab muted then unmuted")
+    browser.click("Close Tab")
+    until("only control tab remains", lambda: set(targets()) == baseline, browser.proc)
+    browser.check("tab closed")
+    menu("Profile smoke", "Reopen Closed Tab")
+    browser.control(title)
+    def restored():
+        current = targets()
+        return (baseline <= current.keys() and len(current) == 2
+                and any(value == committed for key, value in current.items() if key not in baseline))
+    until("closed URL restored alongside the retained tab", restored, browser.proc)
+    browser.check("tab restored")
+
+
 def case_create(browser):
     browser.fill("New Profile Name", NAME)
     browser.click("Add Profile")
@@ -282,6 +339,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)
         with launch(exe, profile, lib) as browser:
+            case_tab_context(browser)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
