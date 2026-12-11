@@ -39,7 +39,8 @@ test "Settings switches draw their on color opaque, their off track as before (L
     let tracks = toggle_tracks(t)
     let tag = if dark { "dark" } else { "light" }
     debug_assert(tracks.length() == 2, "\{tag}: two switches (Top Address Toolbar off, Expand Sidebar on Hover on), got \{tracks.length()}")
-    let on_c = if dark { 0x30D158FFL } else { 0x34C759FFL }
+    // (the accent: a switch that is on is the one state Settings marks with it)
+    let on_c = if dark { lg::surface_dark.accent } else { lg::surface_light.accent }
     let off_c = if dark { 0x63636688L } else { 0x78788038L }
     debug_assert(tracks.contains(on_c), "\{tag}: the on switch is drawn in its on color, opaque: " + toggle_words(tracks))
     debug_assert(tracks.contains(off_c), "\{tag}: the off switch keeps its translucent track: " + toggle_words(tracks))

@@ -1,13 +1,16 @@
 ///| Zan Tahoe Settings panel (`Cmd+,` / `Ctrl+,`, adapted from Farview shell_ui, MIT).
 ///|
 ///| - One layer of `lg` glass (`lg::liquid_dialog_shell_node`) holds the category sidebar and a solid
-///|   content pane of grouped inset lists (caption above, solid card, footnote below).
+///|   content pane of grouped inset lists (caption above, solid card, footnote below). A veil inside the glass
+///|   keeps the sidebar's words on a steady ground whatever page is under it.
+///| - Icons are line glyphs alone, neutral ink; the accent only marks state. Controls and motion: `settings_kit`.
 ///| - Categories shown are strictly live & Chromium-backed: General, Shortcuts, About.
 ///| - Below 640pt the sidebar collapses into a compact labeled strip above the pane.
 ///| - `headless::dialog` provides focus trap, Escape (respecting IME preedit), and outside-click close.
 
 import "headless"
 import "lg"
+import "motion"
 import "proto"
 import "signals"
 import "ui"
@@ -16,6 +19,10 @@ import "view"
 pub let SETTINGS_TAB_GENERAL : Int = 0
 pub let SETTINGS_TAB_SHORTCUTS : Int = 6
 pub let SETTINGS_TAB_ABOUT : Int = 7
+
+///| The tips of the Settings a view is in: provided on that panel's dialog, so each window's panel has its own and
+///| drops them with the panel.
+let sp_tips : ui::Context[Option[SkTips]] = ui::Context::new(fn() -> Option[SkTips] { None })
 
 ///| Strongly typed props for `build_settings_panel`.
 pub struct SettingsPanelProps {
@@ -79,52 +86,23 @@ fn sp_zan_shortcut_groups() -> Array[SpShortcutGroup] {
   sp_zan_shortcut_groups_for(proto::keys_are_macos(ui::platform()))
 }
 
-fn sp_tile_gray(dark : Bool) -> Int64 {
-  if dark { 0x636366FFL } else { 0xA1A1A6FFL }
-}
-
-fn sp_tile_blue(dark : Bool) -> Int64 {
-  if dark { 0x0A84FFFFL } else { 0x0088FFFFL }
-}
-
-fn sp_tile_obsidian(dark : Bool) -> Int64 {
-  if dark { 0x2C2C2EFFL } else { 0x1C1C1EFFL }
-}
-
-fn sp_group_color(group : Int, dark : Bool) -> Int64 {
-  if group == 1 {
-    sp_tile_blue(dark)
-  } else if group == 2 {
-    sp_tile_obsidian(dark)
-  } else {
-    sp_tile_gray(dark)
-  }
-}
-
+///| A row's or page's icon: a line glyph alone in a 24pt column (no tile behind it: one shape fewer, and nothing
+///| greyed over the glass).
 fn sp_filled_tile(
   parent : view::View,
   icon_name : String,
   group : Int,
   size~ : Double = SP_24,
+  ink? : () -> Int64,
 ) -> view::View {
-  parent.box(fn(tile : view::View) -> Unit {
-    let _ = tile
-    .width(view::Live::Is(Some(size)))
-    .height(view::Live::Is(Some(size)))
-    .shrink(view::Live::Is(0.0))
-    .radius(view::Live::Is(size / 2.0))
-    .ground(view::Live::By(fn() { sp_group_color(group, lg::is_dark_in(tile)) }))
-    .edge(view::Live::By(fn() {
-      if group == 2 && lg::is_dark_in(tile) {
-        (lg::hairline_w, 0xFFFFFF22L)
-      } else {
-        (0.0, 0x00000000L)
-      }
-    }))
-    .points(view::Live::Is(false))
-    .center()
-    let glyph_sz = if size <= SP_20 { IC_SM } else { SP_12 + SP_2 }
-    let _ = shell_icon(tile, icon_name, size=glyph_sz, color_by=fn() { 0xFFFFFFFFL })
+  let _ = group
+  parent.box(fn(col : view::View) -> Unit {
+    let _ = col.width(view::Live::Is(Some(size))).height(view::Live::Is(Some(size))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).center()
+    let color = match ink {
+      Some(f) => f
+      None => fn() { sk_ink_soft(lg::is_dark_in(col)) }
+    }
+    let _ = shell_icon(col, icon_name, size=IC_MD, color_by=color)
   })
 }
 
@@ -139,9 +117,9 @@ struct SpCategory {
 
 fn sp_categories() -> Array[SpCategory] {
   [
-    SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings-filled", name: "General" },
-    SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "keyboard-filled", name: "Shortcuts" },
-    SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info-filled", name: "About" },
+    SpCategory::{ idx: SETTINGS_TAB_GENERAL, group: 0, icon: "settings", name: "General" },
+    SpCategory::{ idx: SETTINGS_TAB_SHORTCUTS, group: 2, icon: "command", name: "Shortcuts" },
+    SpCategory::{ idx: SETTINGS_TAB_ABOUT, group: 0, icon: "info", name: "About" },
   ]
 }
 
@@ -153,6 +131,18 @@ fn sp_category(idx : Int) -> SpCategory {
     }
   }
   cats[0]
+}
+
+fn sp_cat_pos(idx : Int) -> Int {
+  let cats = sp_categories()
+  let mut i = 0
+  while i < cats.length() {
+    if cats[i].idx == idx {
+      return i
+    }
+    i += 1
+  }
+  0
 }
 
 fn sp_ascii_lower(s : String) -> String {
@@ -172,7 +162,7 @@ fn sp_ascii_lower(s : String) -> String {
 }
 
 let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover profiles rename delete spaces folders favorites chromium settings privacy search downloads"
-let sp_kw_about : String = "diagnostics diagnostic export slow frames about zan browser chromium m159 version license mit source pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new"
+let sp_kw_about : String = "diagnostics diagnostic export slow frames about zan browser chromium m159 version license mit source github open-source notices credits report an issue bug feedback pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new"
 
 fn sp_kw_shortcuts() -> String {
   let sb = StringBuilder::new()
@@ -227,12 +217,16 @@ fn sp_toggle(
   turn : (Bool) -> Unit,
   label : () -> String,
 ) -> view::View {
-  shell_desktop_toggle(parent, on, turn, label)
+  sk_switch(parent, on, turn, label)
 }
 
-fn sp_row_label(row : view::View, text_by : () -> String, color_by? : () -> Int64) -> Unit {
+fn sp_row_label(row : view::View, text_by : () -> String, color_by? : () -> Int64, whole~ : Bool = false) -> Unit {
   let _ = row.box(fn(tw : view::View) -> Unit {
-    let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
+    // (`whole`: never cut, what is beside it gives way)
+    let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(if whole { None } else { Some(SP_0) })).min_width(view::Live::Is(Some(SP_0)))
+    if whole {
+      let _ = tw.shrink(view::Live::Is(0.0))
+    }
     let ink = match color_by {
       Some(f) => f
       None => fn() { lg::surface_in(tw).ink }
@@ -243,8 +237,8 @@ fn sp_row_label(row : view::View, text_by : () -> String, color_by? : () -> Int6
 
 fn sp_row_value(row : view::View, text_by : () -> String) -> Unit {
   let _ = row.box(fn(vw : view::View) -> Unit {
-    let _ = vw.shrink(view::Live::Is(0.0))
-    <ui::Text in={vw} size={TX_BODY} lines={1} color_by=>{lg::surface_in(vw).ink_secondary} text_by=>{text_by()} />
+    let _ = vw.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(SP_0)))
+    <ui::Text in={vw} size={TX_BODY} lines={1} color_by=>{lg::surface_in(vw).ink_secondary} text_by=>{text_by()} />.allow_ellipsis(view::Live::Is(true))
   })
 }
 
@@ -255,6 +249,7 @@ fn sp_row(
   trailing : (view::View) -> Unit,
   lead? : (view::View) -> Unit,
   group~ : Int = 0,
+  whole~ : Bool = false,
 ) -> Unit {
   let _ = parent.box(fn(row : view::View) -> Unit {
     sp_row_layout(row)
@@ -265,7 +260,7 @@ fn sp_row(
         let _ = sp_filled_tile(row, icon_name, group, size=SP_24)
       }
     }
-    sp_row_label(row, fn() { label })
+    sp_row_label(row, fn() { label }, whole=whole)
     trailing(row)
   })
 }
@@ -281,7 +276,7 @@ fn sp_press_row(
     fn() { a11y },
     fn(_v : view::View) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      let wash_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      let wash_t = sk_face(b, fn() { btn.hovered() }, fn() { btn.pressed() }, sink=0.0)
       sp_row_layout(b)
       let _ = b.ground(view::Live::By(fn() { lg::alpha(lg::surface_in(b).row_hover, wash_t()) }))
       body(b)
@@ -392,32 +387,15 @@ fn sp_shortcut_combos(keys : String) -> Array[Array[String]] {
 
 fn sp_keycaps(parent : view::View, keys : String) -> Unit {
   let _ = parent.box(fn(kc_row : view::View) -> Unit {
-    let _ = kc_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(SP_6))
+    let _ = kc_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(SP_8))
     let combos = sp_shortcut_combos(keys)
     let mut ci = 0
     while ci < combos.length() {
-      let combo = combos[ci]
       if ci > 0 {
-        <ui::Text in={kc_row} size={TX_FOOTNOTE} color_by=>{lg::surface_in(kc_row).ink_tertiary} text="/" />
+        <ui::Text in={kc_row} size={TX_FOOTNOTE} color_by=>{lg::surface_in(kc_row).ink_secondary} text="or" />
       }
+      sk_keys(kc_row, combos[ci])
       ci += 1
-      let _ = kc_row.box(fn(cb : view::View) -> Unit {
-        let _ = cb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4))
-        for cap in combo {
-          let _ = cb.box(fn(k : view::View) -> Unit {
-            let _ = k
-            .height(view::Live::Is(Some(SP_24)))
-            .min_width(view::Live::Is(Some(SP_24)))
-            .shrink(view::Live::Is(0.0))
-            .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
-            .radius(view::Live::Is(SP_6))
-            .center()
-            .ground(view::Live::By(fn() { lg::surface_in(k).card_secondary }))
-            .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(k).separator_strong) }))
-            <ui::Text in={k} size={TX_FOOTNOTE} weight={500} color_by=>{lg::surface_in(k).ink_secondary} text={cap} />
-          })
-        }
-      })
     }
   })
 }
@@ -487,13 +465,30 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String) -> Unit {
   }
 }
 
-fn sp_build_about(parent : view::View, q : () -> String, extra_about~ : Option[(view::View, () -> String) -> Unit] = None) -> Unit {
+///| A row that opens a page in a new tab (its value, then the external-link glyph).
+fn sp_link_row(parent : view::View, icon_name : String, label : String, value : String, url : String, open_url : (String) -> Unit) -> Unit {
+  sp_press_row(parent, label, fn() { open_url(url) }, fn(b : view::View) -> Unit {
+    let _ = sp_filled_tile(b, icon_name, 0, size=SP_24)
+    sp_row_label(b, fn() { label }, whole=true)
+    if value != "" {
+      sp_row_value(b, fn() { value })
+    }
+    let _ = shell_icon(b, ICON_EXTERNAL, size=IC_SM, color_by=fn() { lg::surface_in(b).ink_tertiary })
+  })
+}
+
+fn sp_build_about(
+  parent : view::View,
+  q : () -> String,
+  extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
+  open_url~ : Option[(String) -> Unit] = None,
+) -> Unit {
   parent.show(fn() { sp_matches_filter(q(), sp_kw_about) }, at_once=true, fn(hero : view::View) -> Unit {
     let _ = hero
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .padding(view::Live::Is((SP_0, SP_16, SP_0, SP_8)))
+    .padding(view::Live::Is((SP_0, SP_8, SP_0, SP_8)))
     .gap(view::Live::Is(SP_4))
-    <ui::Text in={hero} size={TX_TITLE3} weight={500} color_by=>{lg::surface_in(hero).ink} text="Zan Browser" />
+    <ui::Text in={hero} size={TX_TITLE3} weight={600} color_by=>{lg::surface_in(hero).ink} text="Zan Browser" />
     <ui::Text
       in={hero}
       size={TX_FOOTNOTE}
@@ -507,11 +502,21 @@ fn sp_build_about(parent : view::View, q : () -> String, extra_about~ : Option[(
     None => ()
   }
   sp_group(parent, "", "", fn() { sp_matches_filter(q(), sp_kw_about) }, fn(g : view::View) -> Unit {
-    sp_row(g, "file-filled", "License", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "MIT" }) }, group=0)
+    sp_row(g, "file-text", "License", fn(tr : view::View) -> Unit { sp_row_value(tr, fn() { "MIT" }) }, group=0)
     sp_rule(g)
-    sp_row(g, "code-filled", "Source", fn(tr : view::View) -> Unit {
-      sp_row_value(tr, fn() { "github.com/AFK-surf/zan" })
-    }, group=0)
+    match open_url {
+      Some(open) => {
+        sp_link_row(g, "code", "Source", "github.com/AFK-surf/zan", "https://github.com/AFK-surf/zan", open)
+        sp_rule(g)
+        sp_link_row(g, "list", "Open-Source Notices", "", "chrome://credits", open)
+        sp_rule(g)
+        sp_link_row(g, "bug", "Report an Issue", "", "https://github.com/AFK-surf/zan/issues/new", open)
+      }
+      None =>
+        sp_row(g, "code", "Source", fn(tr : view::View) -> Unit {
+          sp_row_value(tr, fn() { "github.com/AFK-surf/zan" })
+        }, group=0)
+    }
   })
 }
 
@@ -521,7 +526,7 @@ fn sp_nav_item(
   props : SettingsPanelProps,
   q : () -> String,
   general_has_match : Option[(String) -> Bool],
-  on_manual_pick : () -> Unit,
+  pick : (Int) -> Unit,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
@@ -531,27 +536,31 @@ fn sp_nav_item(
   let _ = headless::button(
     parent,
     fn() { cat.name },
-    fn(_v : view::View) -> Unit {
-      on_manual_pick()
-      props.active_tab.set(cat.idx)
-    },
+    fn(_v : view::View) -> Unit { pick(cat.idx) },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      let sel_t = shell_fade(b, is_act)
-      let hov_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+      // (the selected face is not this row's: one face slides between the rows, drawn by the list)
+      let hov_t = sk_face(b, fn() { btn.hovered() && !is_act() }, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
+      // (at once: the sliding face is the selection's motion; dimming follows typing)
+      let sel_t = fn() { if is_act() { 1.0 } else { 0.0 } }
+      let dim_t = fn() { if dimmed() { 1.0 } else { 0.0 } }
       let _ = b
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .height(view::Live::Is(Some(SP_32 + SP_4)))
+      .height(view::Live::Is(Some(SP_32)))
       .padding(view::Live::Is((SP_6, SP_0, SP_10, SP_0)))
-      .gap(view::Live::Is(SP_10))
-      .radius(view::Live::Is(SP_16 + SP_2))
-      .ground(view::Live::By(fn() {
-        let s = lg::surface_in(b)
-        let t = sel_t()
-        lg::over(lg::alpha(s.row_hover, hov_t() * (1.0 - t)), lg::alpha(s.row_selected, t))
+      .gap(view::Live::Is(SP_8))
+      .radius(view::Live::Is(SHELL_ROW_R))
+      .focus_ring(view::Live::By(fn() {
+        let t = ui::tree_theme()
+        Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
       }))
-      .alpha(view::Live::By(fn() { if dimmed() { 0.45 } else { 1.0 } }))
-      let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24)
+      // (hover is half the sidebar's hover wash: always well under the selected face, never a second selection)
+      .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
+      .alpha(view::Live::By(fn() { 1.0 - 0.55 * dim_t() }))
+      let _ = sp_filled_tile(b, cat.icon, cat.group, size=SP_24, ink=fn() {
+        let d = lg::is_dark_in(b)
+        shell_mix(sk_ink_soft(d), lg::surface_for(d).ink, sel_t())
+      })
       let _ = b.box(fn(tw : view::View) -> Unit {
         let _ = tw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0)))
         <ui::Text in={tw} size={TX_BODY} weight={500} lines={1} color_by=>{lg::surface_in(tw).ink} text={cat.name} />
@@ -560,13 +569,32 @@ fn sp_nav_item(
   )
 }
 
+///| The one selected face of a list of 32pt rows (`across`: a strip of equal cells, 2pt apart), sliding to the `at`th:
+///| the sidebar's selected-tab wash and lift.
+fn sp_sliding_face(list : view::View, at : () -> Double, across~ : Bool = false) -> Unit {
+  let slide = sk_follow(list, at, ms=SK_SLIDE_MS)
+  let cell_w = fn() { ((list.laid_size_told().unwrap_or((0.0, 0.0)).0) - SP_2 * 2.0) / 3.0 }
+  let _ = list.box(fn(face : view::View) -> Unit {
+    let _ = face
+    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), if across { None } else { Some(SP_0) }, None))
+    .width(view::Live::By(fn() { if across { Some(cell_w()) } else { None } }))
+    .height(view::Live::Is(Some(SP_32)))
+    .radius(view::Live::Is(SHELL_ROW_R))
+    .points(view::Live::Is(false))
+    .offset(view::Live::By(fn() { if across { (slide() * (cell_w() + SP_2), SP_0) } else { (SP_0, slide() * (SP_32 + SP_4)) } }))
+    .ground(view::Live::By(fn() { shell_wash_strong(lg::is_dark_in(face)) }))
+    .shadow(view::Live::By(fn() { shell_row_lift(lg::is_dark_in(face)) }))
+    .shadow_outside(view::Live::Is(true))
+  })
+}
+
 fn sp_strip_item(
   parent : view::View,
   cat : SpCategory,
   props : SettingsPanelProps,
   q : () -> String,
   general_has_match : Option[(String) -> Bool],
-  on_manual_pick : () -> Unit,
+  pick : (Int) -> Unit,
 ) -> Unit {
   let is_act = fn() -> Bool { props.active_tab.get() == cat.idx }
   let dimmed = fn() -> Bool {
@@ -578,24 +606,21 @@ fn sp_strip_item(
     let _ = headless::button(
       cell,
       fn() { cat.name },
-      fn(_v : view::View) -> Unit {
-        on_manual_pick()
-        props.active_tab.set(cat.idx)
-      },
+      fn(_v : view::View) -> Unit { pick(cat.idx) },
       fn(b : view::View, btn : headless::Button) -> Unit {
-        let sel_t = shell_fade(b, is_act)
-        let hov_t = shell_fade(b, fn() { btn.hovered() || btn.pressed() })
+        // (as the sidebar's rows: the selected face slides under them, drawn by the strip; hover is half its wash)
+        let hov_t = sk_face(b, fn() { btn.hovered() && !is_act() }, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
         let _ = b
         .height(view::Live::Is(Some(SP_32)))
         .padding(view::Live::Is((SP_4, SP_0, SP_4, SP_0)))
-        .radius(view::Live::Is(SP_16 + SP_2))
+        .radius(view::Live::Is(SHELL_ROW_R))
         .center()
         .cut()
-        .ground(view::Live::By(fn() {
-          let s = lg::surface_in(b)
-          let t = sel_t()
-          if t > 0.01 { lg::alpha(s.row_selected, t) } else { lg::alpha(s.row_hover, hov_t()) }
+        .focus_ring(view::Live::By(fn() {
+          let t = ui::tree_theme()
+          Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
         }))
+        .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(lg::is_dark_in(b)), 0.5 * hov_t()) }))
         .alpha(view::Live::By(fn() { if dimmed() { 0.45 } else { 1.0 } }))
         let _ = <ui::Text in={b} size={TX_BODY} lines={1} color_by=>{lg::surface_in(b).ink} text={cat.name} />.allow_ellipsis(
           view::Live::Is(true),
@@ -605,24 +630,84 @@ fn sp_strip_item(
   })
 }
 
+///| The search field: a recessed capsule that, focused, rises to the raised face with a hairline and its caret; the
+///| full focus ring only when the keyboard brought it there (Tab), as every other control here.
 fn sp_filter_bar(parent : view::View, ff : ui::Field) -> Unit {
+  let h = SK_CTRL_H + SP_2
   let _ = parent.box(fn(host : view::View) -> Unit {
-    let _ = host.height(view::Live::Is(Some(SP_32))).rigid().radius(view::Live::Is(SP_16)).ground(view::Live::By(fn() {
+    let typed_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let focused = fn() -> Bool { ff.focused() }
+    let lit_t = shell_fade(host, focused, duration_ms=MO_KEY_MS)
+    let _ = host
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(h)))
+    .rigid()
+    .padding(view::Live::Is((SP_10, SP_0, SP_6, SP_0)))
+    .gap(view::Live::Is(SP_6))
+    .radius(view::Live::Is(SHELL_ROW_R))
+    // (recessed as the sidebar's address field, never the selected page's white; focused, it deepens and draws a hairline)
+    .ground(view::Live::By(fn() {
       let d = lg::is_dark_in(host)
-      let s = lg::surface_for(d)
-      if d { s.canvas } else { s.card }
+      shell_mix_rgba(shell_wash(d), if d { 0xFFFFFF24L } else { 0x0000001AL }, lit_t())
     }))
-    let _ = lg::liquid_search_bar_node(
-      host,
-      ff,
-      placeholder="Find a setting",
-      height_by=fn() { SP_32 },
-      flat=true,
-      label=fn() { "Filter Settings" },
-      leading=fn(lead : view::View, ink : () -> Int64) -> Unit {
-        let _ = shell_icon(lead, ICON_SEARCH, size=IC_SM, color_by=ink)
-      },
-    )
+    .edge(view::Live::By(fn() {
+      let d = lg::is_dark_in(host)
+      (0.5, lg::alpha(if d { 0xFFFFFF3DL } else { 0x00000033L }, lit_t()))
+    }))
+    let _ = shell_icon(host, ICON_SEARCH, size=IC_SM + 1.0, color_by=fn() { sk_ink_soft(lg::is_dark_in(host)) })
+    let _ = host.box(fn(fwrap : view::View) -> Unit {
+      let _ = fwrap.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(SP_0))).min_width(view::Live::Is(Some(SP_0))).clips(view::Live::Is(true))
+      let typed = ui::field(
+        fwrap,
+        ff,
+        placeholder="Find a setting",
+        font_size=TX_BODY,
+        max_lines=1,
+        enter_sends=true,
+        label="Filter Settings",
+        colors_by=fn() {
+          let s = lg::surface_in(fwrap)
+          (s.ink, sk_ink_soft(lg::is_dark_in(fwrap)), s.accent)
+        },
+      )
+      typed_ref.v = Some(typed)
+    })
+    // (after the field is made: what the ring reads is its focus)
+    let _ = host.ring(view::Live::By(fn() {
+      let shown = match typed_ref.v {
+        Some(t) => t.focus_shown()
+        None => false
+      }
+      if shown { (2.0, 1.0, lg::surface_in(host).accent) } else { (0.0, 0.0, 0L) }
+    }))
+    host.show(fn() { ff.text() != "" }, at_once=true, fn(cl : view::View) -> Unit {
+      let _ = headless::button(
+        cl,
+        fn() { "Clear" },
+        fn(_e) -> Unit {
+          ff.set("")
+          ff.focus()
+        },
+        fn(b : view::View, btn : headless::Button) -> Unit {
+          let hov_t = fn() { if btn.hovered() || btn.pressed() { 1.0 } else { 0.0 } }
+          let _ = b
+          .width(view::Live::Is(Some(SP_20 - SP_2)))
+          .height(view::Live::Is(Some(SP_20 - SP_2)))
+          .radius(view::Live::Is((SP_20 - SP_2) / 2.0))
+          .center()
+          .focus_ring(view::Live::By(fn() {
+            let t = ui::tree_theme()
+            Some((t.focus_w, t.focus_gap, lg::surface_in(b).accent))
+          }))
+          .ground(view::Live::By(fn() {
+            let d = lg::is_dark_in(b)
+            shell_mix_rgba(sk_fill(d), if d { 0xFFFFFF33L } else { 0x00000026L }, hov_t())
+          }))
+          let _ = shell_icon(b, ICON_CLOSE, size=IC_SM - SP_2, color_by=fn() { sk_ink_soft(lg::is_dark_in(b)) })
+        },
+      )
+    })
   })
 }
 
@@ -654,8 +739,9 @@ pub fn shell_settings_row(
   label : String,
   trailing : (view::View) -> Unit,
   group~ : Int = 0,
+  whole~ : Bool = false,
 ) -> Unit {
-  sp_row(parent, icon_name, label, trailing, group=group)
+  sp_row(parent, icon_name, label, trailing, group=group, whole=whole)
 }
 
 pub fn shell_settings_press_row(
@@ -700,6 +786,7 @@ pub fn build_settings_panel(
   extra_general~ : Option[(view::View, () -> String) -> Unit] = None,
   general_has_match~ : Option[(String) -> Bool] = None,
   extra_about~ : Option[(view::View, () -> String) -> Unit] = None,
+  open_url~ : Option[(String) -> Unit] = None,
   banner~ : Option[(view::View) -> Unit] = None,
   on_escape~ : Option[() -> Bool] = None,
   focus_filter~ : () -> Bool = fn() { true },
@@ -739,7 +826,7 @@ pub fn build_settings_panel(
   }
   let dlg_h = fn() -> Double {
     let room = live_win_h() - (if is_narrow() { SP_32 } else { SP_48 })
-    let full = if is_narrow() { room } else { SP_160 * 3.0 + SP_80 }
+    let full = if is_narrow() { room } else { (SP_160 * 3.0 + SP_96 + SP_48).min((live_win_w() * live_win_h() * 0.45 / dlg_w()).floor().max(live_win_h() * 0.75)) }
     if room < full { if room > SP_160 * 2.0 { room } else { SP_160 * 2.0 } } else { full }
   }
   let shell_r = SP_20
@@ -752,13 +839,32 @@ pub fn build_settings_panel(
   // cleared by it must not bring back the section of the session before.
   let pre_filter_seq : signals::Ref[Int] = ui::ref_new(0)
   let clear_pre_filter = fn() -> Unit { pre_filter_tab.v = None }
+  // A page a person picks (the sidebar, the narrow strip, an empty state's button) is brought in; a page the search
+  // jumps to as one types is there at once (typing is no cause to move the page under the caret).
+  let picks : signals::Ref[Int] = ui::ref_new(0)
+  let pick = fn(idx : Int) -> Unit {
+    clear_pre_filter()
+    if props.active_tab.untracked() != idx {
+      picks.v = picks.v + 1
+      props.active_tab.set(idx)
+    }
+  }
 
-  root.show(props.open, leave=MO_DIALOG_OUT_MS, fn(dlg_wrap : view::View) -> Unit {
+  root.show(props.open, leave=SK_CLOSE_MS, fn(dlg_wrap : view::View) -> Unit {
     if filter_query().trim() == "" {
       pre_filter_tab.v = None
     }
     let close_now = shell_closes(dlg_wrap, props.on_close)
-    let reveal = shell_dialog_reveal(dlg_wrap, built.v)
+    // Opening: fades in over SK_FADE_MS while it grows from SK_OPEN_SCALE and rises SK_OPEN_LIFT over SK_OPEN_MS;
+    // closing: back over SK_CLOSE_MS (show's leave), its presses let go on the first frame of the way out.
+    let reveal = shell_reveal(
+      dlg_wrap,
+      built.v,
+      enter_ms=SK_OPEN_MS,
+      exit_ms=SK_CLOSE_MS,
+      from_scale=SK_OPEN_SCALE,
+      fade_ms=SK_FADE_MS,
+    )
     let _ = dlg_wrap.over(view::Live::Is(true)).center().points(view::Live::By(props.open))
     dlg_wrap.reacts(filter_query, fn(raw : String) -> Unit {
       let qq = raw.trim()
@@ -821,13 +927,27 @@ pub fn build_settings_panel(
         lg::alpha(base, reveal.shown_on(scrim))
       }))
     })
+    // The dialog's box, then the layer its tips show in: made in that order before what the dialog holds is built, so
+    // the tips are drawn over the dialog and each icon button's tip has its layer as it is made.
+    let tips = sk_tips_new(root)
+    let body = dlg_wrap.box(fn(b : view::View) -> Unit {
+      sp_tips.provide_is(b, Some(tips))
+      let _ = b.over(view::Live::Is(true)).center()
+    })
+    let _ = dlg_wrap.box(fn(layer : view::View) -> Unit {
+      let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
+      tips.layer(layer)
+    })
     let _ = headless::dialog(
-      dlg_wrap,
+      body,
       fn() { "Settings" },
       props.open,
       close_now,
       fn(dlg_box : view::View, _d : headless::Dialog) -> Unit {
         reveal.grows(dlg_box)
+        let _ = dlg_box.offset(view::Live::By(fn() {
+          if ui::reduced_motion() { (SP_0, SP_0) } else { (SP_0, SK_OPEN_LIFT * (1.0 - reveal.progress_on(dlg_box))) }
+        }))
         // A new session (`open_seq`) reaching a Settings already open follows the same rule as one that opens it
         // (`first_takes` below, run once as the layer opens): at large the filter field takes the focus; at a
         // section the dialog itself does, wherever the focus was (the field: no ring or caret left lit; a
@@ -858,6 +978,15 @@ pub fn build_settings_panel(
             .row(view::Live::By(fn() { !is_narrow() }))
             .presses(view::Live::Is(true))
             .on_press(fn() -> Unit { () })
+            tips.arm_by(shell)
+            // The veil: denser glass, so the sidebar's words keep a steady ground over a bright or busy page.
+            let _ = shell.box(fn(veil : view::View) -> Unit {
+              let _ = veil
+              .over(view::Live::Is(true))
+              .radius(view::Live::Is(shell_r))
+              .points(view::Live::Is(false))
+              .ground(view::Live::By(fn() { if lg::is_dark_in(veil) { 0x1C1C1EB3L } else { 0xF7F7FAC7L } }))
+            })
 
             shell.show(fn() { !is_narrow() }, at_once=true, fn(side : view::View) -> Unit {
               let _ = side
@@ -871,9 +1000,12 @@ pub fn build_settings_panel(
               }
               let cats = sp_categories()
               let _ = side.box(fn(grp : view::View) -> Unit {
-                let _ = grp.gap(view::Live::Is(SP_2))
+                let _ = grp.gap(view::Live::Is(SP_4))
+                // One selected face for the list, sliding to the page shown (from a pick, or the search taking you to
+                // the page that has the match): the sidebar's selected-tab wash and lift.
+                sp_sliding_face(grp, fn() { sp_cat_pos(props.active_tab.get()).to_double() })
                 for c in cats {
-                  sp_nav_item(grp, c, props, filter_query, general_has_match, clear_pre_filter)
+                  sp_nav_item(grp, c, props, filter_query, general_has_match, pick)
                 }
               })
             })
@@ -886,8 +1018,9 @@ pub fn build_settings_panel(
               }
               let _ = top.box(fn(line : view::View) -> Unit {
                 let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2))
+                sp_sliding_face(line, fn() { sp_cat_pos(props.active_tab.get()).to_double() }, across=true)
                 for c in sp_categories() {
-                  sp_strip_item(line, c, props, filter_query, general_has_match, clear_pre_filter)
+                  sp_strip_item(line, c, props, filter_query, general_has_match, pick)
                 }
               })
             })
@@ -899,6 +1032,23 @@ pub fn build_settings_panel(
               .radius(view::Live::Is(pane_r))
               .ground(view::Live::By(fn() { sp_pane_ground_for((props.dark)()) }))
               .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(pane).separator) }))
+              // The page coming in when picked: from SK_PAGE_SHIFT on the side the selection moved to, over SK_PAGE_MS.
+              let page_way = motion::NodeWay::new(1.0)
+              let page_dir : signals::Ref[Double] = ui::ref_new(0.0)
+              let page_seen = ui::ref_new(picks.v)
+              let last_tab = ui::ref_new(props.active_tab.untracked())
+              pane.reacts(fn() { props.active_tab.get() }, fn(tab : Int) -> Unit {
+                let from = sp_cat_pos(last_tab.v)
+                last_tab.v = tab
+                if picks.v == page_seen.v {
+                  page_way.put(1.0)
+                  return
+                }
+                page_seen.v = picks.v
+                page_dir.v = if sp_cat_pos(tab) > from { 1.0 } else { -1.0 }
+                page_way.put(0.0)
+                shell_go(page_way, pane, 1.0, SK_PAGE_MS, ease=shell_ease_out())
+              }, at_start=false)
 
               let _ = pane.box(fn(hdr : view::View) -> Unit {
                 let _ = hdr
@@ -908,6 +1058,7 @@ pub fn build_settings_panel(
                 .margin(view::Live::Is((SP_0, SP_8, SP_0, SP_0)))
                 .padding(view::Live::Is((SP_20, SP_0, SP_8, SP_0)))
                 let _ = shell_panel_header(hdr, fn() { sp_category(props.active_tab.get()).name }, "Close Settings", close_now)
+
               })
 
               match banner {
@@ -917,8 +1068,15 @@ pub fn build_settings_panel(
 
               let _ = shell_scroll_box(pane, dark_by=props.dark, fn(sc : view::View) -> Unit {
                 let _ = sc.padding(view::Live::Is((SP_20, SP_4, SP_20, SP_24))).gap(view::Live::Is(SP_24))
+                let _ = sc.box(fn(pg : view::View) -> Unit {
+                let _ = pg
+                .gap(view::Live::Is(SP_24))
+                // (moved only, by whole pixels: no fade, so what it draws stays as it was recorded)
+                .offset_snapped(view::Live::By(fn() {
+                  if ui::reduced_motion() { (SP_0, SP_0) } else { (SP_0, page_dir.v * SK_PAGE_SHIFT * (1.0 - page_way.shown(pg))) }
+                }))
                 let tab_view = fn(idx : Int, build : (view::View) -> Unit) -> Unit {
-                  sc.show(fn() { props.active_tab.get() == idx }, at_once=true, fn(v : view::View) -> Unit {
+                  pg.show(fn() { props.active_tab.get() == idx }, at_once=true, fn(v : view::View) -> Unit {
                     let _ = v.gap(view::Live::Is(SP_24))
                     build(v)
                   })
@@ -931,17 +1089,18 @@ pub fn build_settings_panel(
                 })
                 tab_view(SETTINGS_TAB_SHORTCUTS, fn(v) { sp_build_shortcuts(v, filter_query) })
                 tab_view(SETTINGS_TAB_ABOUT, fn(v) {
-                  sp_build_about(v, filter_query, extra_about=extra_about)
+                  sp_build_about(v, filter_query, extra_about=extra_about, open_url=open_url)
                 })
 
-                sc.show(
+                pg.show(
                   fn() -> Bool {
                     let qq = filter_query().trim()
                     qq != "" && !sp_tab_has_match(props.active_tab.get(), qq, general_has_match)
                   },
                   at_once=true,
                   fn(emp : view::View) -> Unit {
-                    let _ = emp.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_0, SP_48, SP_0, SP_0)))
+                    let _ = emp.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_96, SP_0, SP_0)))
+                    let _ = shell_icon(emp, ICON_SEARCH, size=IC_LG, color_by=fn() { lg::surface_in(emp).ink_tertiary })
                     <ui::Text in={emp} size={TX_BODY} weight={500} color_by=>{lg::surface_in(emp).ink} text="No matching settings in this section" />
                     <ui::Text
                       in={emp}
@@ -951,21 +1110,30 @@ pub fn build_settings_panel(
                       text_by=>{
                         let qq = filter_query().trim()
                         let cur = props.active_tab.get()
-                        let hints : Array[String] = []
+                        let mut any = false
                         for c in sp_categories() {
                           if c.idx != cur && sp_tab_has_match(c.idx, qq, general_has_match) {
-                            hints.push(c.name)
+                            any = true
                           }
                         }
-                        if hints.length() > 0 {
-                          "Found in " + hints.join(", ")
-                        } else {
-                          "Try another word, like theme, sidebar, profiles, or shortcuts."
-                        }
+                        if any { "Found in another section:" } else { "Try another word, like theme, sidebar, profiles, or shortcuts." }
                       }
                     />
+                    let _ = emp.box(fn(acts : view::View) -> Unit {
+                      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(SP_6)).padding(view::Live::Is((SP_0, SP_6, SP_0, SP_0)))
+                      for c in sp_categories() {
+                        acts.show(
+                          fn() { c.idx != props.active_tab.get() && sp_tab_has_match(c.idx, filter_query().trim(), general_has_match) },
+                          at_once=true,
+                          fn(slot : view::View) -> Unit {
+                            let _ = sk_button(slot, fn() { "Found in " + c.name }, fn() { pick(c.idx) }, text_by=fn() { c.name })
+                          },
+                        )
+                      }
+                    })
                   },
                 )
+                })
               })
             })
           },
@@ -998,4 +1166,66 @@ pub fn build_settings_panel(
     )
   })
   built.v = true
+}
+
+///| Settings buttons by what they do (settings_kit's `SkButton`): the one primary action of a row, a plain action,
+///| an action among several on a row, a confirmed removal.
+pub fn shell_settings_primary(parent : view::View, label : () -> String, on_press : () -> Unit, text_by? : () -> String) -> view::View {
+  sk_button(parent, label, on_press, kind=SkButton::Primary, text_by?=text_by)
+}
+
+pub fn shell_settings_secondary(parent : view::View, label : () -> String, on_press : () -> Unit, text_by? : () -> String) -> view::View {
+  sk_button(parent, label, on_press, kind=SkButton::Secondary, text_by?=text_by)
+}
+
+pub fn shell_settings_danger(parent : view::View, label : () -> String, on_press : () -> Unit, text_by? : () -> String) -> view::View {
+  sk_button(parent, label, on_press, kind=SkButton::Danger, text_by?=text_by)
+}
+
+///| A row's small outlined action (Cancel beside a confirming step), 64pt at least so a row's actions keep columns.
+pub fn shell_settings_action(parent : view::View, label : () -> String, on_press : () -> Unit, text_by~ : () -> String) -> view::View {
+  sk_button(parent, label, on_press, kind=SkButton::Secondary, text_by=text_by, small=true, min_w=64.0)
+}
+
+///| An empty column `slot_w` wide where a row has no such action (the next action keeps its column).
+pub fn shell_settings_action_gap(parent : view::View, slot_w~ : Double = SK_CTRL_H) -> Unit {
+  let _ = parent.box(fn(gap : view::View) -> Unit {
+    let _ = gap.width(view::Live::Is(Some(slot_w))).height(view::Live::Is(Some(SK_CTRL_H - SP_4))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+  })
+}
+
+///| The foot of a list card where something is added (a name field and its button): a band of its own under the
+///| list's rows, set apart by its ground and a hairline, so it reads as adding rather than as one more row.
+pub fn shell_settings_add_bar(parent : view::View, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .padding(view::Live::Is((SP_12, SP_8, SP_12, SP_8)))
+    .gap(view::Live::Is(SP_8))
+    .ground(view::Live::By(fn() { lg::surface_in(bar).card_secondary }))
+    let _ = shell_icon(bar, ICON_PLUS, size=IC_MD, color_by=fn() { sk_ink_soft(lg::is_dark_in(bar)) })
+    body(bar)
+  })
+}
+
+///| A row's action as `icon` (see `sk_icon_button`), `tip` its words as the pointer or the keyboard rests on it, shown
+///| in the tips of the Settings it is in; `label` is what assistive tech and tests call it.
+pub fn shell_settings_icon_action(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  icon : String,
+  tip : String,
+  danger~ : Bool = false,
+) -> view::View {
+  sk_icon_button(parent, label, tip, icon, on_press, tips=sp_tips.untracked(parent), danger=danger)
+}
+
+///| A row's leading glyph in the avatar's column (a folder's).
+pub fn shell_settings_row_glyph(parent : view::View, icon_name : String) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.width(view::Live::Is(Some(SP_24 + SP_4))).height(view::Live::Is(Some(SP_24 + SP_4))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).center()
+    let _ = shell_icon(col, icon_name, size=IC_MD, color_by=fn() { sk_ink_soft(lg::is_dark_in(col)) })
+  })
 }

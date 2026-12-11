@@ -1,0 +1,116 @@
+// Settings, every page and update state in Light and Dark: no contrast faults (words and marks, `contrast_faults`),
+// which `lg::assert_apple_ui` does not check on its own.
+
+import "lg"
+import "ui"
+import "view"
+
+fn look_snapshot(dark : Bool, update_state : String, ov_scope : String) -> String {
+  let ready = update_state == "ready"
+  let downloading = update_state == "downloading"
+  let available = if ready || downloading { "0.4.5" } else { "" }
+  let bytes = if ready { 18193000 } else if downloading { 10120000 } else { 0 }
+  let total = if downloading { 22003000 } else { 0 }
+  let message = if update_state == "error" { "Could not reach the update server." } else { "" }
+  "{\"windowId\":\"w-look\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":true,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-read\",\"name\":\"Reading\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}],\"extensions\":[{\"id\":\"ext-a\",\"name\":\"Ad Blocker\",\"pinned\":true,\"canPin\":true,\"enabled\":true},{\"id\":\"ext-b\",\"name\":\"Reader View\",\"pinned\":false,\"canPin\":true,\"enabled\":true}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"updateStatus\":{\"state\":\"\{update_state}\",\"currentVersion\":\"0.4.4\",\"availableVersion\":\"\{available}\",\"layer\":\"delta\",\"downloadedBytes\":\{bytes},\"totalBytes\":\{total},\"savingsPercent\":\{if ready { 92 } else { 0 }},\"message\":\"\{message}\"},\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+}
+
+fn look_faults(t : ui::Tester, tag : String, out : Array[String]) -> Unit {
+  for f in t.contrast_faults() {
+    out.push(tag + ": " + f)
+  }
+}
+
+test "Settings has no contrast faults on any page or update state (Light+Dark), scrolled through" {
+  let faults : Array[String] = []
+  let mut id = 19300
+  for dark in [false, true] {
+    let tone = if dark { "dark" } else { "light" }
+    // General, Shortcuts (from the sidebar), each scrolled to its end too.
+    id += 1
+    let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", "all")))
+    t.run_for(400.0)
+    t.draw()
+    look_faults(t, tone + " General", faults)
+    let _ = t.scroll_all_to_end()
+    t.run_for(400.0)
+    t.draw()
+    look_faults(t, tone + " General scrolled", faults)
+    t.click(view::Role::Button, label="Shortcuts")
+    t.run_for(400.0)
+    t.draw()
+    look_faults(t, tone + " Shortcuts", faults)
+    t.dispose()
+    // About in each update state.
+    for state in ["up-to-date", "checking", "downloading", "ready", "error"] {
+      id += 1
+      let sa = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let ta = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, sa) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      ta.draw()
+      sa.apply_snapshot(parse_snapshot_json(look_snapshot(dark, state, "about")))
+      ta.run_for(400.0)
+      ta.draw()
+      look_faults(ta, tone + " About " + state, faults)
+      lg::assert_apple_ui(ta, label="zan-settings-look-about-" + tone + "-" + state)
+      ta.dispose()
+    }
+  }
+  debug_assert(faults.length() == 0, "Settings contrast faults (\{faults.length()}):\n" + faults.join("\n"))
+}
+
+fn look_lum(c : Int64) -> Double {
+  let ch = fn(v : Int64) -> Double {
+    let x = v.to_double() / 255.0
+    if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+  }
+  0.2126 * ch((c >> 24) & 0xFFL) + 0.7152 * ch((c >> 16) & 0xFFL) + 0.0722 * ch((c >> 8) & 0xFFL)
+}
+
+fn look_ratio(a : Int64, b : Int64) -> Double {
+  let la = look_lum(a)
+  let lb = look_lum(b)
+  if la > lb { (la + 0.05) / (lb + 0.05) } else { (lb + 0.05) / (la + 0.05) }
+}
+
+test "Settings switches: the thumb is told from its track by 3:1 or more, off and on (Light+Dark)" {
+  let mut id = 19400
+  for dark in [false, true] {
+    id += 1
+    let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", "all")))
+    t.run_for(400.0)
+    t.draw()
+    let tone = if dark { "dark" } else { "light" }
+    let card = if dark { lg::surface_dark.card } else { lg::surface_light.card }
+    let mut seen = 0
+    for d in t.drawn() {
+      if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 {
+        // the track as it shows over the card (its ground composited), and the thumb in it
+        let a = (d.ground & 0xFFL).to_double() / 255.0
+        let mix = fn(sh : Int) -> Int64 {
+          let f = ((d.ground >> sh) & 0xFFL).to_double()
+          let g = ((card >> sh) & 0xFFL).to_double()
+          (f * a + g * (1.0 - a)).round().to_int64()
+        }
+        let track = (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | 0xFFL
+        for th in t.drawn() {
+          if th.w == 18.0 && th.h == 18.0 && th.x >= d.x && th.x + th.w <= d.x + d.w && th.y >= d.y && th.y <= d.y + d.h {
+            let (ew, ec) = th.edge
+            let face = look_ratio(th.ground, track)
+            let outline = if ew > 0.0 && (ec & 0xFFL) == 0xFFL { look_ratio(ec, track) } else { 0.0 }
+            let best = if face > outline { face } else { outline }
+            debug_assert(best >= 3.0, "\{tone}: a switch's thumb is told from its track at \{best}:1, under 3:1 (track \{track}, thumb \{th.ground})")
+            seen += 1
+          }
+        }
+      }
+    }
+    debug_assert(seen >= 2, "\{tone}: the switches are measured (on and off), got \{seen}")
+    t.dispose()
+  }
+}

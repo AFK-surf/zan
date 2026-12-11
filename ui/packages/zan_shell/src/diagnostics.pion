@@ -109,13 +109,13 @@ fn diagnostic_wait(row : view::View, sid : Int, label : signals::Signal[String],
 fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
   let phase = signals::signal(-2)
   let summary = signals::signal("")
-  shell_ui::shell_settings_row(g, "file-filled", "Local diagnostics", fn(tr : view::View) -> Unit {
+  shell_ui::shell_settings_row(g, "zap", "Local diagnostics", fn(tr : view::View) -> Unit {
     let name = fn() -> String {
       let p = phase.get()
       if p == 1 { "Save file…" } else if p == 0 { "Preparing…" } else if p == 2 { "Saving…" } else { "Preview export" }
     }
     let _ = tr.owns(fn() { if phase.untracked() != -2 { frame_log::forget(store.surface_id) } })
-    let _ = shell_ui::shell_text_btn(tr, name, fn() {
+    let _ = shell_ui::shell_settings_secondary(tr, name, fn() {
       let p = phase.untracked()
       if p == 0 || p == 2 { return }
       if p == 1 {

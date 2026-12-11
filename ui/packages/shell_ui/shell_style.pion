@@ -795,6 +795,11 @@ pub fn shell_desktop_toggle(
           .points(view::Live::Is(false))
           .offset(view::Live::By(fn() { (travel * on_t(), SP_0) }))
           .ground(view::Live::Is(0xFFFFFFFFL))
+          // (off, in Light, the white thumb on its pale track is told apart by a 3:1 outline; on, the on color is
+          // enough, and Dark's off track already is)
+          .edge(view::Live::By(fn() {
+            if lg::is_dark_in(thumb) { (0.0, 0L) } else { (1.0, lg::alpha(0x76767BFFL, 1.0 - on_t())) }
+          }))
           .shadow(view::Live::Is((1.5, 0.5, 0x00000028L)))
           .shadow_outside(view::Live::Is(true))
         })
