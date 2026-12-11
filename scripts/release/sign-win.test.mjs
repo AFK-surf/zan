@@ -12,6 +12,7 @@ import {
   WINDOWS_JOB,
   winSigningRequired,
 } from "./win-signing-gate.mjs";
+import { packWinSfx } from "./package-win-sfx.mjs";
 import {
   createWinSigner,
   CREDENTIAL_ENV_KEYS,
@@ -543,11 +544,16 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
   assert.match(src.slice(src.lastIndexOf("\n", src.lastIndexOf("if (", uninstDefine)), uninstDefine), /if \(signer\.enabled\) \{\s*nsisArgs\.push\(`$/);
   assert.ok(src.includes('"sign-win.mjs")}" --require-signing`'), "the uninstaller hook fails closed");
   assert.ok(at("createWinSigner({") < at("assertNativeInvarLib(invarLibPath"), "signing is refused before anything is built");
-  assert.ok(src.includes('installerFormat === "sfx"') && src.includes("not supported with --installer-format sfx"));
+  // The ZANSFX02 installer goes through the same signer, in this process: packWinSfx signs what it packs and
+  // the installer, and nothing it starts is handed the credentials.
+  assert.ok(!src.includes("not supported with --installer-format sfx"), "a signed ZANSFX02 installer is no longer refused");
+  const packSfx = at("await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, signer });");
+  assert.ok(signTree < packSfx && packSfx < at("writeSha256(exeOut)", packSfx), "the ZANSFX02 installer is packed from the signed payload and signed before its .sha256 is written");
+  assert.ok(!src.includes('"package-win-sfx.mjs")'), "package-win-sfx.mjs is not started as a process of its own, which would need the credentials");
 
   const dropCredentials = at("for (const key of CREDENTIAL_ENV_KEYS) {\n  delete process.env[key];\n}");
   assert.ok(at("createWinSigner({") < dropCredentials, "the signer reads the credentials before they are dropped");
-  for (const child of ["function run(", "function runAsync(", "assertNativeInvarLib(invarLibPath", "ensureWinHostCache()", "buildWinGoExe({"]) {
+  for (const child of ["function run(", "function runAsync(", "assertNativeInvarLib(invarLibPath", "ensureWinHostCache()", "buildWinGoExe({", "packWinSfx({"]) {
     assert.ok(dropCredentials < at(child), `the credentials leave the environment before ${child}`);
   }
   assert.equal(src.split("credentialEnv").length, 2, "only makensis is handed the credentials back");
@@ -597,7 +603,214 @@ test("package-win.mjs and the sign-win.mjs CLI refuse to continue unsigned when 
   const cliNoFile = runNode("sign-win.mjs", ["--require-signing"]);
   assert.equal(cliNoFile.status, 1);
   assert.match(cliNoFile.out, /Usage: node scripts\/release\/sign-win\.mjs/);
+
+  // Each of these stops before anything is packed, and none may leave the installer of an earlier run at --out.
+  const sfxDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-sfx-cli-"));
+  try {
+    const sfxOut = path.join(sfxDir, "Zan-Setup-1.2.3-win32-x64.exe");
+    const sfxArgs = ["--src", sfxDir, "--version", "1.2.3", "--out", sfxOut];
+    const withStaleOut = (args, env) => {
+      fs.writeFileSync(sfxOut, "installer of an earlier run");
+      const res = runNode("package-win-sfx.mjs", args, env);
+      assert.equal(res.status, 1);
+      assert.ok(!fs.existsSync(sfxOut), `a run that failed (${args.join(" ")}) must not leave an earlier installer at --out`);
+      assert.ok(!/Packed |Verified /.test(res.out), "nothing is built or packed before signing is settled");
+      return res;
+    };
+    const sfxRequired = withStaleOut([...sfxArgs, "--require-signing"]);
+    assert.match(sfxRequired.out, /ERROR: --require-signing set, but .* \(refusing an unsigned build\)/);
+    const sfxHalf = withStaleOut(sfxArgs, { CERTUM_SIMPLYSIGN_TOTP_SECRET: SEED });
+    assert.match(sfxHalf.out, /refusing a half-configured signing setup/);
+    assert.ok(!sfxHalf.out.includes(SEED));
+    const sfxNoJsign = withStaleOut([...sfxArgs, "--require-signing"], { ...CREDS, ZAN_JSIGN_JAR: path.join(sfxDir, "no-such-jsign.jar") });
+    assert.match(sfxNoJsign.out, /needs Windows|ZAN_JSIGN_JAR points at a missing file/);
+    assert.ok(!sfxNoJsign.out.includes(SEED) && !sfxNoJsign.out.includes(USER));
+    const sfxBoth = withStaleOut([...sfxArgs, "--require-signing", "--skip-signing"]);
+    assert.match(sfxBoth.out, /cannot be combined/);
+    const sfxNoSrc = withStaleOut(["--version", "1.2.3", "--out", sfxOut]);
+    assert.match(sfxNoSrc.out, /ERROR: Usage: node scripts\/release\/package-win-sfx\.mjs/);
+  } finally {
+    fs.rmSync(sfxDir, { recursive: true, force: true });
+  }
+  const sfxNoArgs = runNode("package-win-sfx.mjs", ["--require-signing"]);
+  assert.equal(sfxNoArgs.status, 1);
+  assert.match(sfxNoArgs.out, /ERROR: Usage: node scripts\/release\/package-win-sfx\.mjs/);
 });
+
+// packWinSfx refuses to start anything while the environment holds a Certum credential; a developer's or a
+// release shell's must not decide what these tests see.
+async function withoutCredentialEnv(fn) {
+  const saved = Object.fromEntries(CREDENTIAL_ENV_KEYS.map((key) => [key, process.env[key]]));
+  for (const key of CREDENTIAL_ENV_KEYS) delete process.env[key];
+  try {
+    return await fn();
+  } finally {
+    for (const key of CREDENTIAL_ENV_KEYS) {
+      if (saved[key] !== undefined) process.env[key] = saved[key];
+    }
+  }
+}
+
+// A test PE file without what markSigned added: its 1024 bytes with an empty certificate table entry.
+function unsignedImage(filePath) {
+  const buf = Buffer.from(fs.readFileSync(filePath).subarray(0, 1024));
+  buf.fill(0, securityEntryOffset(buf), securityEntryOffset(buf) + 8);
+  return buf;
+}
+
+// Stands in for the Go build and zan-setup-pack: the "installer" it packs is a copy of the stub, so the
+// signer has a PE file to sign. Every step is recorded with what was signed at that moment.
+function fakeSfxTools(events, { failVerify = false } = {}) {
+  const arg = (args, name) => args[args.indexOf(name) + 1];
+  const credentialsInEnv = () => CREDENTIAL_ENV_KEYS.some((key) => process.env[key] !== undefined);
+  return {
+    buildWinGoExe: (opts) => {
+      events.push({ step: "build-stub", pkg: opts.pkg, filename: opts.filename, credentialsInEnv: credentialsInEnv() });
+      writePe(opts.out);
+    },
+    execFileSync: (cmd, args, opts = {}) => {
+      assert.equal(opts.env, undefined, "the tools inherit the environment, which holds no credentials");
+      if (cmd === "go") {
+        events.push({ step: "build-packer", credentialsInEnv: credentialsInEnv() });
+      } else if (args[0] === "--verify") {
+        events.push({ step: "verify", args, installerSigned: hasAuthenticodeSignature(args[1]) });
+        if (failVerify) throw new Error("zan-setup-pack --verify failed");
+      } else {
+        const stub = arg(args, "--stub");
+        const ui = args.includes("--ui") ? arg(args, "--ui") : "";
+        const uninstaller = args.includes("--uninstaller") ? arg(args, "--uninstaller") : "";
+        events.push({
+          step: "pack",
+          args,
+          stub,
+          uninstaller,
+          ui,
+          stubSigned: hasAuthenticodeSignature(stub),
+          uninstallerSigned: uninstaller ? hasAuthenticodeSignature(uninstaller) : null,
+          uninstallerIsTheStub: uninstaller ? unsignedImage(uninstaller).equals(unsignedImage(stub)) : null,
+          uiSigned: ui ? hasAuthenticodeSignature(ui) : null,
+          credentialsInEnv: credentialsInEnv(),
+        });
+        fs.copyFileSync(stub, arg(args, "--out"));
+      }
+    },
+  };
+}
+
+test("packWinSfx signs Uninstall.exe and the UI before packing them, the installer after, and reads the signed installer back", () =>
+  withoutCredentialEnv(() => withTmp(async (tmp) => {
+    const tools = fakeTools();
+    const { signer } = makeSigner(tools);
+    const events = [];
+    const callerUi = writePe(path.join(tmp, "ui", "zan-setup-ui.exe"));
+    const outPath = path.join(tmp, "out", "Zan-Setup-1.2.3-win32-x64.exe");
+    fs.mkdirSync(path.dirname(outPath));
+    fs.writeFileSync(outPath, "stale installer of an earlier run");
+
+    await packWinSfx({ src: tmp, version: "1.2.3", outPath, uiExe: callerUi, signer, tools: fakeSfxTools(events) });
+
+    assert.deepEqual(events.map((e) => e.step), ["build-stub", "build-packer", "pack", "verify"]);
+    const [build, , pack, verify] = events;
+    assert.deepEqual([build.pkg, build.filename], ["./cmd/zan-setup", "Zan-Setup.exe"]);
+    assert.deepEqual(
+      tools.calls.sign.map((s) => s.files.map((f) => path.basename(f))),
+      [["Uninstall.exe", "zan-setup-ui.exe"], [path.basename(outPath)]],
+      "one Jsign run for what goes into the installer, one for the installer",
+    );
+    assert.deepEqual(tools.calls.verify.map((files) => files.map((f) => path.basename(f))), [["Uninstall.exe", "zan-setup-ui.exe"], [path.basename(outPath)]]);
+    assert.deepEqual(
+      { stubSigned: pack.stubSigned, uninstallerSigned: pack.uninstallerSigned, uninstallerIsTheStub: pack.uninstallerIsTheStub, uiSigned: pack.uiSigned },
+      { stubSigned: false, uninstallerSigned: true, uninstallerIsTheStub: true, uiSigned: true },
+      "the stub is packed unsigned; the uninstaller is its separately signed copy",
+    );
+    assert.notEqual(pack.uninstaller, pack.stub);
+    assert.deepEqual(pack.args, ["--stub", pack.stub, "--src", tmp, "--version", "1.2.3", "--out", outPath, "--ui", pack.ui, "--uninstaller", pack.uninstaller]);
+    assert.notEqual(pack.ui, callerUi);
+    assert.equal(hasAuthenticodeSignature(callerUi), false, "the caller's UI build is not modified");
+    assert.deepEqual(verify.args, ["--verify", outPath, "--version", "1.2.3", "--require-signature"]);
+    assert.equal(verify.installerSigned, true, "the installer is read back after it was signed");
+    assert.equal(hasAuthenticodeSignature(outPath), true);
+    assert.ok(!fs.existsSync(path.dirname(pack.stub)), "the unsigned stub and the packer do not outlive the run");
+    assert.ok(events.every((e) => !e.credentialsInEnv));
+    assert.ok(tools.calls.sign.every((s) => s.env[STOREPASS_ENV] === `${USER}|${SEED}`));
+    assert.equal(tools.calls.envs.filter((c) => c.env[STOREPASS_ENV] !== undefined).length, 2, "only the two Jsign signing runs are handed the storepass");
+  })));
+
+test("packWinSfx without a signer runs the packer exactly as before signing existed, and reads the installer back", () =>
+  withoutCredentialEnv(() => withTmp(async (tmp) => {
+    const outPath = path.join(tmp, "Zan-Setup.exe");
+    const callerUi = writePe(path.join(tmp, "ui", "zan-setup-ui.exe"));
+    const uiBefore = fs.readFileSync(callerUi);
+    // Not signing takes three forms: no signer given, a signer without credentials, and --skip-signing.
+    const noCredentials = createWinSigner({ env: {} });
+    const skipped = createWinSigner({ env: CREDS, skipSigning: true });
+    for (const signer of [undefined, noCredentials, skipped]) {
+      const events = [];
+      await packWinSfx({ src: tmp, version: "1.2.3", outPath, uiExe: callerUi, ...(signer ? { signer } : {}), tools: fakeSfxTools(events) });
+      assert.deepEqual(events.map((e) => e.step), ["build-stub", "build-packer", "pack", "verify"]);
+      const [, , pack, verify] = events;
+      // The arguments package-win-sfx.mjs has always passed: no uninstaller in the payload, the caller's UI as it is.
+      assert.deepEqual(pack.args, ["--stub", pack.stub, "--src", tmp, "--version", "1.2.3", "--out", outPath, "--ui", callerUi]);
+      assert.equal(pack.stubSigned, false);
+      assert.deepEqual(verify.args, ["--verify", outPath, "--version", "1.2.3"]);
+      assert.equal(hasAuthenticodeSignature(outPath), false);
+    }
+    assert.ok(fs.readFileSync(callerUi).equals(uiBefore));
+
+    const noUi = [];
+    await packWinSfx({ src: tmp, version: "1.2.3", outPath, tools: fakeSfxTools(noUi) });
+    assert.deepEqual(noUi[2].args, ["--stub", noUi[2].stub, "--src", tmp, "--version", "1.2.3", "--out", outPath]);
+  })));
+
+test("packWinSfx leaves no installer behind when signing it or reading it back fails", () =>
+  withoutCredentialEnv(() => withTmp(async (tmp) => {
+    const outPath = path.join(tmp, "Zan-Setup.exe");
+    const unreadable = makeSigner(fakeTools()).signer;
+    await assert.rejects(
+      packWinSfx({ src: tmp, version: "1.2.3", outPath, signer: unreadable, tools: fakeSfxTools([], { failVerify: true }) }),
+      /zan-setup-pack --verify failed/,
+    );
+    assert.ok(!fs.existsSync(outPath), "an installer its own stub cannot read is not left in the output directory");
+
+    // Jsign signs the uninstaller and then fails on the installer, on every attempt.
+    const failing = makeSigner(fakeTools({ sign: (files, n) => (n === 1 ? files.forEach(markSigned) : { status: 1, output: "Certum said no" }) })).signer;
+    const events = [];
+    await assert.rejects(packWinSfx({ src: tmp, version: "1.2.3", outPath, signer: failing, tools: fakeSfxTools(events) }), /Authenticode signing still failing/);
+    assert.deepEqual(events.map((e) => e.step), ["build-stub", "build-packer", "pack"]);
+    assert.ok(!fs.existsSync(outPath), "an unsigned installer is not left where a signed one was asked for");
+
+    // Signing that fails before packing packs nothing, and an installer of an earlier run does not survive it.
+    const refused = makeSigner(fakeTools({ sign: () => ({ status: 1, output: "Certum said no" }) })).signer;
+    const early = [];
+    fs.writeFileSync(outPath, "installer of an earlier run");
+    await assert.rejects(packWinSfx({ src: tmp, version: "1.2.3", outPath, signer: refused, tools: fakeSfxTools(early) }), /Authenticode signing still failing/);
+    assert.deepEqual(early.map((e) => e.step), ["build-stub", "build-packer"]);
+    assert.ok(!fs.existsSync(outPath));
+  })));
+
+test("packWinSfx starts nothing while the Certum credentials are still in the environment", () =>
+  withTmp(async (tmp) => {
+    const saved = Object.fromEntries(CREDENTIAL_ENV_KEYS.map((key) => [key, process.env[key]]));
+    const events = [];
+    try {
+      for (const key of CREDENTIAL_ENV_KEYS) delete process.env[key];
+      process.env.CERTUM_SIMPLYSIGN_TOTP_SECRET = SEED;
+      process.env[STOREPASS_ENV] = `${USER}|${SEED}`;
+      const outPath = path.join(tmp, "Zan-Setup.exe");
+      fs.writeFileSync(outPath, "installer of an earlier run");
+      await assert.rejects(
+        packWinSfx({ src: tmp, version: "1.2.3", outPath, tools: fakeSfxTools(events) }),
+        (err) => /take CERTUM_SIMPLYSIGN_TOTP_SECRET, ZAN_JSIGN_STOREPASS out of it first/.test(err.message) && !err.message.includes(SEED),
+      );
+      assert.deepEqual(events, []);
+      assert.ok(!fs.existsSync(outPath));
+    } finally {
+      for (const key of CREDENTIAL_ENV_KEYS) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+    }
+  }));
 
 test("release.yml signs on the Windows job from the release environment's secrets with a Jsign pinned by commit", () => {
   const yml = fs.readFileSync(path.join(rootDir, ".github/workflows/release.yml"), "utf8");
