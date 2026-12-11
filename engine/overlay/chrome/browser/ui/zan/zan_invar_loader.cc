@@ -1,5 +1,8 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 
+#include "chrome/browser/ui/zan/zan_diag_abi.h"
+#include "components/crash/core/app/crashpad.h"
+
 #include "base/files/file_path.h"
 #include "base/logging.h"
 #include "build/build_config.h"
@@ -111,6 +114,11 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &capabilities_fn_);
   capabilities_ = capabilities_fn_ ? capabilities_fn_() : 0u;
 
+  zan_diag_setup_fn setup = nullptr;
+  if (ResolveOptionalSymbol(lib_handle_, "zan_diag_setup_v1", &setup)) {
+    const auto db = crash_reporter::GetCrashpadDatabasePath();
+    setup(db ? db->AsUTF8Unsafe().c_str() : nullptr, 0);
+  }
   loaded_ = true;
   LOG(INFO) << "[zan-invar] loaded native GPU shell from "
             << lib_path.AsUTF8Unsafe();

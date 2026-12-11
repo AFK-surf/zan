@@ -77,6 +77,7 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_diag_abi.h",
     "zan_extension_actions.cc",
     "zan_extension_actions.h",
     "zan_extensions_policy.h",
@@ -166,6 +167,7 @@ source_set("zan") {
     "//components/bookmarks/common",
     "//components/content_settings/core/browser",
     "//components/content_settings/core/common",
+    "//components/crash/core/app",
     "//components/download/public/common:public",
     "//components/favicon_base",
     "//components/history/core/browser",
