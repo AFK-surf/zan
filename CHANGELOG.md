@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-12
+
+### Engine
+- Chromium `160.0.8195.19` Stable (`31/31` minimal patches), rebuilt (`0.4.9-m160.0.8195.19`); Invar updated to `bd068994` and Pion to `6e7ad618`.
+
+### Added
+- **Live Downloads Progress, Popover & Toast Notifications**: Zan now observes Chromium downloads to show live progress directly on the sidebar foot Downloads button, open a recent downloads popover above it (supporting pause, resume, cancel, open, and reveal in folder), and display start and completion toasts. Verified in automated engine/UI unit tests and 2× Metal offscreen renders on macOS; interactive Windows verification pending on the published `0.4.9` build.
+- **Keep Window Open on Last Tab Close**: Closing the last tab in a window now keeps an empty Zan window open instead of closing the window or quitting the browser (shipped with the rebuilt `0.4.9-m160.0.8195.19` engine). Verified in automated engine tests; interactive Windows 11 verification pending on `0.4.9`.
+- **Chromium Version in Settings → About**: Settings → About now displays the underlying Chromium version alongside the Zan version. Verified in automated UI/engine tests and offscreen renders.
+- **Windows `Program Files` Update Bridge, Safe Legacy Cleanup & `ZANSFX02` Signing Support**: Wired the `Program Files` About update bridge (`MachineInstallerMode`, root updater selection) and non-elevated cleanup of leftover per-user install shortcuts/entries on `Program Files` launch, and added Authenticode signing compatibility for `ZANSFX02` installers. Verified in Go, Node, and C++20 automated tests; interactive Windows 11 upgrade and cleanup will be checked on `0.4.9`.
+
+### Changed
+- **Opt-In Windows Floating Sidebar Shared-Texture Compositing (`--zan-win-texture-embed`)**: Behind the opt-in `--zan-win-texture-embed` flag (disabled by default; pinned sidebars and fallback remain on HWND), floating sidebar rendering on Windows uses DXGI shared-texture compositing with fast rounded corners, full pointer/wheel/cursor/sidebar action forwarding, and startup DXGI adapter LUID binding to Chromium's active GPU. Verified in C++20/Pion automated tests and Windows CI embed smoke; physical Windows 11 GPU memory and visual checks under `--zan-win-texture-embed` will be measured on `0.4.9`.
+- **Tab Insertion, Close Selection & Back-Without-History Behavior**: Rebuilt engine ships updated tab insertion placement, post-close selection order, and back-navigation handling when a tab has no prior history, plus hiding the host toolbar while displaying a member Profile window. Verified in automated engine tests; interactive verification pending on `0.4.9`.
+- **Opaque Palettes & Empty-Query TopSites**: The address/new-tab panel, Command Bar, and Tab Search palettes now render with 100% opaque solid surfaces so underlying pages do not bleed through. On an empty query in the address/new-tab suggestion panel (`Ctrl/Cmd+L`, `Ctrl/Cmd+T`), Zan lists visited TopSites instead of past searches or redundant Switch-to-Tab rows (Command Bar `Cmd/Ctrl+K` continues to list tabs/Spaces/commands, and Tab Search continues to list open and recently closed tabs). Verified in automated UI tests and 2× Metal offscreen renders.
+- **Profile-Scoped Top Address Toolbar Preference**: The top address toolbar toggle now persists per regular profile rather than being window-only temporary state; private/incognito windows still toggle only the current window. Verified in automated engine tests.
+
+### Fixed
+- **Smooth Web Card Rounded Corners & Soft Shadow on Windows**: Replaced concave path clipping (which quantized to three grey levels under Skia Graphite 4× MSAA) with analytic rounded-rect clipping (`clipRRect`) for smooth anti-aliased corners, and added a soft outer card shadow without tinting page edge pixels or drawing on empty windows. Verified in offline Skia pixel tests at `100%`, `125%`, `150%`, `175%`, and `200%` display scaling; physical 150% Windows 11 display verification pending on `0.4.9`.
+- **Windows Compact Header Concave Cutout & Seamless Shadow**: Sliding the compact top header down on Windows now preserves the web card's rounded top corners and continuous shadow under its bottom edge instead of cutting the page square. Verified in offline Skia pixel checks at `100%`, `125%`, `150%`, `175%`, and `200%` display scaling and automated tests; physical Windows 11 verification pending on `0.4.9`.
+- **Floating Sidebar Reveal in `F11` Browser Fullscreen**: Rebuilt engine activates edge-hover floating sidebar reveal in `F11` browser fullscreen while distinguishing HTML5 page fullscreen so videos/games stay undisturbed. Verified in automated engine tests; physical Windows 11 `F11` verification pending on `0.4.9`.
+- **No Dark-Grey Flash on Tab Switch Transitions**: Fixed `shell_mix_rgba` to interpolate in premultiplied alpha so transitioning between transparent/hover washes and active white tabs no longer flashes dark grey. Verified in automated UI tests and 2× Metal renders.
+- **Floating Surface Shadows, Presentation Frame Sync & Settings Resize**: Fixed floating surface shadow sizing on first open and sidebar-width translation (`shell_float_rim`), published floating/docked sidebar presentation in the same layout frame to eliminate first-frame margin jitter, and unified Settings' narrow/wide search box into one `Field` so dragging across `640pt` keeps text and focus. Verified in automated UI/engine tests and 2× Metal renders.
+- **No Residual Google New Tab Pages**: Cold startup and new windows now use a hidden empty placeholder instead of creating a visible default Google New Tab entry while preserving explicitly configured startup URLs (including user-configured `chrome://newtab/`), and single-tab `toggleSplit` opens Zan's New Tab overlay instead of `chrome://newtab/`. Verified in automated engine tests.
+
+### Known Issues
+- Floating sidebar width still does not follow the pinned sidebar's width and cannot yet be resized by dragging while floating (follow-up stack ready for the next release).
+- Windows floating sidebar shared-texture compositing remains opt-in behind `--zan-win-texture-embed` (disabled by default; default floating sidebar still uses HWND).
+- Interactive physical Windows 11 checks for the new `0.4.9-m160.0.8195.19` engine (150% DPI corners/shadows, compact header cutout, opt-in `--zan-win-texture-embed` shared-texture floating sidebar and RTX 5080 VRAM baseline, live downloads, `F11` fullscreen reveal, keep-window-open on last tab close, and `Program Files` upgrade/cleanup) will be run on the published `0.4.9` build.
+
 ## [0.4.8] - 2026-12-11
 
 ### Engine
