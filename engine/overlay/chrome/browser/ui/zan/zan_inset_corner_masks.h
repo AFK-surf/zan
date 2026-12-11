@@ -82,6 +82,51 @@ class ZanInsetCornerMasks : public views::ViewObserver {
   std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
 };
 
+// Redraws the web card's top edge under a bar that slides over it, so the card
+// keeps its rounded corners and its shadow where it now meets the bar: two
+// corner tiles and the top shadow strip between them. They are children of the
+// bar, the tiles hanging below its bottom edge outside its bounds: they move
+// with the bar's layer transform, and the bar's bounds and hit-testing are
+// unchanged. Where the
+// card is, and whether it has corner tiles at all, is read from the card's own
+// top corner tiles.
+class ZanBarCardCutout : public views::ViewObserver {
+ public:
+  static constexpr size_t kPieceCount = 3;
+  static constexpr size_t kCardTileCount = 2;
+
+  ZanBarCardCutout();
+  ZanBarCardCutout(const ZanBarCardCutout&) = delete;
+  ZanBarCardCutout& operator=(const ZanBarCardCutout&) = delete;
+  ~ZanBarCardCutout() override;
+
+  void AttachToBar(views::View* bar);
+
+  // Call after the bar's bounds or colour change. Card changes are observed.
+  void Sync(SkColor frame_color);
+
+  // views::ViewObserver:
+  void OnViewBoundsChanged(views::View* observed_view) override;
+  void OnViewLayerBoundsSet(views::View* observed_view) override;
+  void OnViewVisibilityChanged(views::View* observed_view,
+                               views::View* starting_view,
+                               bool visible) override;
+  void OnViewIsDeleting(views::View* observed_view) override;
+
+  // The card's page was hidden or shown (empty window).
+  void OnCardContentChanged();
+
+ private:
+  void Watch(views::View* top_left, views::View* top_right);
+  void Place();
+
+  raw_ptr<views::View> bar_ = nullptr;
+  // Left tile, right tile, top strip.
+  std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
+  std::array<raw_ptr<views::View>, kCardTileCount> card_tiles_{};
+  SkColor color_ = SK_ColorTRANSPARENT;
+};
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_INSET_CORNER_MASKS_H_

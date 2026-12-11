@@ -29,6 +29,10 @@ inline constexpr int kZanCardShadowOffsetY = 3;
 inline constexpr float kZanCardShadowSigma = 4.0f;
 inline constexpr int kZanCardShadowAlphaOnLight = 61;  // 0.24
 inline constexpr int kZanCardShadowAlphaOnDark = 102;  // 0.40
+// View IDs of the card's top-left and top-right corner tiles. A bar that
+// slides over the card's top edge finds them by ID to learn where the card is.
+inline constexpr int kZanInsetTopLeftTileViewId = 0x5A414E4C;   // 'ZANL'
+inline constexpr int kZanInsetTopRightTileViewId = 0x5A414E52;  // 'ZANR'
 
 struct InsetRect {
   int x = 0;
@@ -277,6 +281,122 @@ inline InsetCardEdges SnapCardToDevicePixels(const InsetRect& card_in_piece,
   return InsetCardEdges{
       static_cast<float>(left / s), static_cast<float>(top / s),
       static_cast<float>(right / s), static_cast<float>(bottom / s)};
+}
+
+// How far a bar cutout tile reaches below the bar. The card's side shadow
+// (sigma 4, offset 3) is within 1/255 of its steady value 24 DIP below the
+// card's top, so the tile's bottom edge meets the card's own side strip with
+// no visible step.
+inline constexpr int kZanBarCutoutDrop = 24;
+
+// The card's top edge redrawn where a bar covers it, in the bar's logical
+// coordinates: left corner tile, right corner tile, and the top shadow strip
+// between them, named by where they are painted. The card is taken to start at
+// the bar's bottom edge. The tiles start one shadow reach above that edge,
+// inside the bar's last rows, and hang `kZanBarCutoutDrop` below it, outside
+// the bar's bounds; the strip lies entirely in the bar's last rows. The bar's
+// own bounds, and what it hit-tests, stay as they are. `bar` and `card` are
+// visual rects in one coordinate space. The horizontal cuts are the card's own
+// (`ComputeInsetAxisCuts`): every piece starts a grid multiple from the card's
+// left edge, whatever the bar's own origin is. A bar that covers only part of
+// the card's width (a floating sidebar open over the card's leading end)
+// keeps the pieces that still reach into it. The piece at the bar's edge
+// still starts on a cut, up to 3 DIP outside the bar, so its layer stays in
+// the card's pixel frame; whoever paints it clips it to the bar.
+inline std::array<CornerMaskTileSpec, 3> ComputeBarCutoutPieces(
+    const InsetRect& bar,
+    const InsetRect& card,
+    float radius,
+    bool is_rtl,
+    bool enabled) {
+  std::array<CornerMaskTileSpec, 3> pieces{};
+  if (!enabled || radius <= 0.0f || bar.empty() || card.empty() ||
+      card.right() <= bar.x || card.x >= bar.right() ||
+      card.y >= bar.bottom() || card.bottom() <= bar.bottom()) {
+    return pieces;
+  }
+  const int below = card.bottom() - bar.bottom();
+  const InsetRect host{0, 0, bar.w, bar.h + below};
+  // The card under the bar as it is painted, and the same in logical
+  // coordinates, which is what a piece stores.
+  const InsetRect painted{card.x - bar.x, bar.h, card.w, below};
+  const InsetRect shape = MirrorInsetRectInHost(host, painted, is_rtl);
+  const float effective_radius = std::min(
+      radius, std::min(static_cast<float>(shape.w),
+                       static_cast<float>(shape.h)) *
+                  0.5f);
+  const InsetAxisCuts cx = ComputeInsetAxisCuts(
+      painted.w, std::max(painted.x, 0),
+      std::max(host.right() - painted.right(), 0));
+  const int out_top =
+      FloorToInsetGrid(std::clamp(bar.h, 0, kZanCardShadowReach));
+  const int drop = std::min(kZanBarCutoutDrop, below);
+
+  auto make = [&](int left, int top, int right, int bottom) {
+    CornerMaskTileSpec spec;
+    if (right <= left || bottom <= top) {
+      return spec;
+    }
+    spec.visible = true;
+    spec.bounds_in_host = MirrorInsetRectInHost(
+        host, InsetRect{left, top, right - left, bottom - top}, is_rtl);
+    spec.container_in_tile =
+        InsetRect{shape.x - spec.bounds_in_host.x,
+                  shape.y - spec.bounds_in_host.y, shape.w, shape.h};
+    spec.radius = effective_radius;
+    return spec;
+  };
+
+  // Last cut at or left of the bar's left edge.
+  const int lo = painted.x >= 0
+                     ? painted.x - cx.out_near
+                     : painted.x + FloorToInsetGrid(-painted.x);
+  // First cut at or right of the bar's right edge.
+  const int hi = painted.right() <= host.right()
+                     ? painted.right() + cx.out_far
+                     : painted.x + FloorToInsetGrid(host.right() - painted.x +
+                                                    kZanInsetPieceGrid - 1);
+  if (lo >= hi) {
+    return pieces;
+  }
+  const int xb = std::clamp(painted.x + cx.near_end, lo, hi);
+  const int xc = std::clamp(painted.x + cx.far_start, lo, hi);
+  pieces[0] = make(lo, bar.h - out_top, xb, bar.h + drop);
+  pieces[1] = make(xc, bar.h - out_top, hi, bar.h + drop);
+  pieces[2] = make(xb, bar.h - out_top, xc, bar.h);
+  return pieces;
+}
+
+// A bar piece is a child layer of the bar, and ui::Layer rounds each layer's
+// offset from its parent on its own: bar origin rounded, plus piece offset
+// rounded, is not where the card's own layers land (bar at 241 DIP, card at
+// 248 DIP, 150%: 362 + 5 + 6 = 373 against the page's 372). So the piece is
+// pinned instead: this is the device pixel, from the bar layer's origin, where
+// a piece `from_card_left_dip` (a grid multiple) from the card's left edge
+// must start, given where the card's left edge and the bar's origin really
+// are in device pixels.
+inline int BarPieceOriginPx(int card_left_px,
+                            int bar_origin_px,
+                            int from_card_left_dip,
+                            float scale) {
+  return card_left_px - bar_origin_px +
+         static_cast<int>(std::lround(from_card_left_dip * scale));
+}
+
+// How far the bar slides to hide, in DIP: its own height, the tiles' drop
+// under it, and its distance from the window's top (1 DIP in a restored
+// window) rounded up to the grid, so the tiles' bottom edge ends at or above
+// the window's top and the far end stays on a whole pixel.
+inline constexpr int BarSlideTravel(int bar_height, int bar_y) {
+  const int top = bar_y > 0 ? bar_y : 0;
+  return bar_height + kZanBarCutoutDrop +
+         FloorToInsetGrid(top + kZanInsetPieceGrid - 1);
+}
+
+// The ui::Layer subpixel offset (DIP) that lands a layer whose bounds start at
+// `origin_dip` on `want_px`.
+inline float SubpixelOffsetForPx(int origin_dip, int want_px, float scale) {
+  return static_cast<float>(want_px) / scale - static_cast<float>(origin_dip);
 }
 
 }  // namespace zan
