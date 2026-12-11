@@ -15,6 +15,7 @@
 #include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "components/viz/common/frame_timing_details.h"
 #include "components/viz/common/resources/shared_image_format.h"
 #include "components/viz/common/resources/transferable_resource.h"
@@ -26,11 +27,15 @@
 #include "gpu/config/gpu_info.h"
 #include "third_party/skia/include/core/SkImageInfo.h"
 #include "third_party/skia/include/gpu/ganesh/GrTypes.h"
+#include "ui/base/cursor/cursor.h"
+#include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/compositor/compositor.h"
 #include "ui/compositor/layer.h"
 #include "ui/compositor/layer_type.h"
 #include "ui/compositor/layer_with_external_texture.h"
+#include "ui/events/event.h"
+#include "ui/events/event_constants.h"
 #include "ui/gfx/color_space.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
@@ -59,6 +64,37 @@ LuidSnapshot QueryChromiumHardwareLuid() {
   out.high = static_cast<int32_t>(info.active_gpu().luid.HighPart);
   return out;
 }
+int32_t MapMouseEventButtonToInvar(const ui::MouseEvent& event) {
+  return MapChangedButtonFlagsToInvar(event.changed_button_flags(),
+                                      ui::EF_LEFT_MOUSE_BUTTON,
+                                      ui::EF_RIGHT_MOUSE_BUTTON,
+                                      ui::EF_MIDDLE_MOUSE_BUTTON);
+}
+ui::mojom::CursorType MapInvarCursorToMojom(int32_t kind) {
+  switch (NormalizeInvarCursorKind(kind)) {
+    case kInvarCursorHand:
+      return ui::mojom::CursorType::kHand;
+    case kInvarCursorIBeam:
+      return ui::mojom::CursorType::kIBeam;
+    case kInvarCursorSizeWE:
+      return ui::mojom::CursorType::kEastWestResize;
+    case kInvarCursorSizeNS:
+      return ui::mojom::CursorType::kNorthSouthResize;
+    case kInvarCursorSizeAll:
+    case kInvarCursorGrabbing:
+      return ui::mojom::CursorType::kMove;
+    case kInvarCursorCross:
+      return ui::mojom::CursorType::kCross;
+    case kInvarCursorNotAllowed:
+      return ui::mojom::CursorType::kNotAllowed;
+    case kInvarCursorSizeNWSE:
+      return ui::mojom::CursorType::kNorthWestSouthEastResize;
+    case kInvarCursorSizeNESW:
+      return ui::mojom::CursorType::kNorthEastSouthWestResize;
+    default:
+      return ui::mojom::CursorType::kPointer;
+  }
+}
 }  // namespace
 
 ZanInvarTextureViewWin::ZanInvarTextureViewWin(std::string surface_kind)
@@ -82,6 +118,8 @@ bool ZanInvarTextureViewWin::AttachInvarSurfaceWithLuid(uint32_t low,
   ZanInvarTextureVtable vt = {};
   vt.struct_size = sizeof(vt);
   vt.base.struct_size = sizeof(vt.base);
+  vt.base.invoke_json = &ZanInvarTextureViewWin::OnInvokeJsonThunk;
+  vt.base.set_drag_rects = &ZanInvarTextureViewWin::OnSetDragRectsThunk;
   vt.on_texture_ready = &ZanInvarTextureViewWin::OnInvarTextureReadyThunk;
   surface_id_ = loader->attach_texture()(
       surface_kind_.data(), static_cast<uint32_t>(surface_kind_.size()), px.w,
@@ -109,7 +147,12 @@ bool ZanInvarTextureViewWin::AttachIfSupported() {
   if (recovery_.halted) return false;
   if (surface_id_ > 0 || recovery_.needs_rebind) return true;
   auto* loader = ZanInvarLoader::Get();
-  if (!loader->EnsureLoaded() || !loader->HasTextureSurfaceSupport()) return false;
+  if (!loader->EnsureLoaded() ||
+      !IsTextureHostEligibleForAttach(interactive_,
+                                      loader->HasTextureSurfaceSupport(),
+                                      loader->HasTexturePointerInputSupport())) {
+    return false;
+  }
   struct Ops {
     ZanInvarTextureViewWin* self;
     void BindContextProvider() { self->BindContextProvider(); }
@@ -171,6 +214,21 @@ void ZanInvarTextureViewWin::SetCornerRadii(int top_radius_dip,
   }
 }
 
+void ZanInvarTextureViewWin::SetInteractive(bool interactive) {
+  if (interactive_ == interactive) return;
+  interactive_ = interactive;
+  if (!interactive_) CancelPointerCaptureAndLeave();
+  SyncEventProcessingEnabled();
+}
+
+void ZanInvarTextureViewWin::SetInvokeJsonCallback(InvokeJsonCallback callback) {
+  on_invoke_json_ = std::move(callback);
+}
+
+void ZanInvarTextureViewWin::SetDragRectsCallback(DragRectsCallback callback) {
+  on_drag_rects_ = std::move(callback);
+}
+
 void ZanInvarTextureViewWin::SetHaltedCallback(base::RepeatingClosure callback) {
   on_halted_ = std::move(callback);
 }
@@ -202,6 +260,7 @@ void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
 }
 
 void ZanInvarTextureViewWin::Detach() {
+  CancelPointerCaptureAndLeave();
   StopRecoveryTimer();
   StopFirstFrameTimer();
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
@@ -209,6 +268,7 @@ void ZanInvarTextureViewWin::Detach() {
   ResetRecoveryForDetach(recovery_);
   slots_.Clear();
   DetachInvarSurfaceOnly();
+  SyncEventProcessingEnabled();
 }
 
 void ZanInvarTextureViewWin::OnBoundsChanged(const gfx::Rect&) { SyncTextureSize(); }
@@ -238,6 +298,7 @@ void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
   auto* l = ZanInvarLoader::Get();
   if (surface_id_ <= 0 || !l->is_loaded() || !l->set_texture_visible()) return;
   if (!drawn) {
+    CancelPointerCaptureAndLeave();
     StopFirstFrameTimer();
     ClearLayerTexture();
     l->set_texture_visible()(surface_id_, 0);
@@ -262,6 +323,117 @@ void ZanInvarTextureViewWin::RemovedFromWidget() {
   Detach();
   UnbindContextProvider();
   views::View::RemovedFromWidget();
+}
+bool ZanInvarTextureViewWin::IsAcceptingPointerInput() const {
+  auto* l = ZanInvarLoader::Get();
+  return interactive_ && surface_id_ > 0 && recovery_.has_active_layer_resource &&
+         !recovery_.needs_rebind && !recovery_.halted && l->is_loaded() &&
+         l->HasTexturePointerInputSupport();
+}
+void ZanInvarTextureViewWin::SyncEventProcessingEnabled() {
+  SetCanProcessEventsWithinSubtree(IsAcceptingPointerInput());
+}
+void ZanInvarTextureViewWin::RenewInputVsyncBurst() {
+  const int64_t now_ms =
+      (base::TimeTicks::Now() - base::TimeTicks()).InMilliseconds();
+  if (ShouldKickInputVsyncPump(last_input_vsync_kick_ms_, now_ms)) {
+    last_input_vsync_kick_ms_ = now_ms;
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  }
+}
+void ZanInvarTextureViewWin::InjectPointerEvent(const InvarPointerEvent& ev) {
+  auto* l = ZanInvarLoader::Get();
+  if (surface_id_ <= 0 || !l->is_loaded() || !l->inject_pointer()) return;
+  l->inject_pointer()(surface_id_, ev.kind, ev.x, ev.y, ev.button);
+  RenewInputVsyncBurst();
+}
+void ZanInvarTextureViewWin::CancelPointerCaptureAndLeave() {
+  pointer_state_.CancelAllAndLeave([this](const InvarPointerEvent& ev) {
+    auto* l = ZanInvarLoader::Get();
+    if (surface_id_ > 0 && l->is_loaded() && l->inject_pointer()) {
+      l->inject_pointer()(surface_id_, ev.kind, ev.x, ev.y, ev.button);
+    }
+  });
+}
+bool ZanInvarTextureViewWin::OnMousePressed(const ui::MouseEvent& event) {
+  if (!IsAcceptingPointerInput()) return false;
+  const int32_t btn = MapMouseEventButtonToInvar(event);
+  InvarPointerEvent ev;
+  if (!pointer_state_.OnDown(btn, event.x(), event.y(), &ev)) return false;
+  InjectPointerEvent(ev);
+  return true;
+}
+bool ZanInvarTextureViewWin::OnMouseDragged(const ui::MouseEvent& event) {
+  if (!IsAcceptingPointerInput()) return false;
+  InjectPointerEvent(pointer_state_.OnMove(event.x(), event.y()));
+  return true;
+}
+void ZanInvarTextureViewWin::OnMouseReleased(const ui::MouseEvent& event) {
+  if (surface_id_ <= 0) return;
+  const int32_t btn = MapMouseEventButtonToInvar(event);
+  InvarPointerEvent ev;
+  if (pointer_state_.OnUp(btn, event.x(), event.y(), &ev)) {
+    InjectPointerEvent(ev);
+  }
+}
+void ZanInvarTextureViewWin::OnMouseMoved(const ui::MouseEvent& event) {
+  if (!IsAcceptingPointerInput()) return;
+  InjectPointerEvent(pointer_state_.OnMove(event.x(), event.y()));
+}
+void ZanInvarTextureViewWin::OnMouseExited(const ui::MouseEvent&) {
+  InvarPointerEvent ev;
+  if (pointer_state_.OnExited(&ev)) {
+    InjectPointerEvent(ev);
+  }
+}
+void ZanInvarTextureViewWin::OnMouseCaptureLost() {
+  CancelPointerCaptureAndLeave();
+}
+bool ZanInvarTextureViewWin::OnMouseWheel(const ui::MouseWheelEvent& event) {
+  if (!IsAcceptingPointerInput()) return false;
+  auto* l = ZanInvarLoader::Get();
+  if (!l->is_loaded() || !l->inject_wheel()) return false;
+  UINT scroll_lines = 3;
+  ::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scroll_lines, 0);
+  const InvarWheelParams w = TranslateWheelEventToInvar(
+      event.x_offset(), event.y_offset(), event.IsShiftDown(),
+      event.IsControlDown(), event.IsAltDown(),
+      static_cast<uint32_t>(scroll_lines));
+  l->inject_wheel()(surface_id_, event.x(), event.y(), w.dx, w.dy, w.mods);
+  RenewInputVsyncBurst();
+  return true;
+}
+ui::Cursor ZanInvarTextureViewWin::GetCursor(const ui::MouseEvent&) {
+  auto* l = ZanInvarLoader::Get();
+  if (!IsAcceptingPointerInput() || !l->is_loaded() || !l->get_cursor()) {
+    return ui::Cursor();
+  }
+  return ui::Cursor(MapInvarCursorToMojom(l->get_cursor()(surface_id_)));
+}
+// static
+void ZanInvarTextureViewWin::OnInvokeJsonThunk(void* host_ctx,
+                                               uint64_t req_id,
+                                               const char* method,
+                                               uint32_t method_len,
+                                               const char* params_json,
+                                               uint32_t params_len) {
+  auto* self = static_cast<ZanInvarTextureViewWin*>(host_ctx);
+  if (!self || !method || self->surface_id_ <= 0 || !self->on_invoke_json_) {
+    return;
+  }
+  std::string m(method, method_len);
+  std::string p = (params_json && params_len > 0)
+                      ? std::string(params_json, params_len)
+                      : std::string("{}");
+  self->on_invoke_json_.Run(req_id, self->surface_id_, m, p);
+}
+// static
+void ZanInvarTextureViewWin::OnSetDragRectsThunk(void* host_ctx,
+                                                 const ZanInvarRect* rects,
+                                                 uint32_t count) {
+  auto* self = static_cast<ZanInvarTextureViewWin*>(host_ctx);
+  if (!self || !self->on_drag_rects_) return;
+  self->on_drag_rects_.Run(rects, count);
 }
 bool ZanInvarTextureViewWin::IsContextReady() const {
   return context_provider_ && !context_provider_->IsLost() &&
@@ -288,8 +460,10 @@ void ZanInvarTextureViewWin::ClearLayerTexture() {
   InvalidatePendingPresentations(recovery_);
   if (layer() && layer()->type() == ui::LAYER_WITH_EXTERNAL_TEXTURE)
     layer()->AsWithExternalTexture()->ClearTexture();
+  SyncEventProcessingEnabled();
 }
 void ZanInvarTextureViewWin::UnbindLostProvider() {
+  CancelPointerCaptureAndLeave();
   StopFirstFrameTimer();
   UnbindContextProvider();
   ClearLayerTexture();
@@ -472,6 +646,7 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
   }
   self->StopFirstFrameTimer();
   if (!had_active_frame && self->recovery_.has_active_layer_resource) {
+    self->SyncEventProcessingEnabled();
     self->NotifyFrameStateChanged();
   }
   if (ok) {

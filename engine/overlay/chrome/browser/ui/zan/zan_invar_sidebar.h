@@ -113,6 +113,13 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                int32_t reply_surface_id,
                                const std::string& method,
                                const std::string& params_json);
+#if BUILDFLAG(IS_WIN)
+  void HandleTextureInvokeJson(uint64_t req_id,
+                               int32_t reply_surface_id,
+                               const std::string& method,
+                               const std::string& params_json);
+  void HandleTextureSetDragRects(const ZanInvarRect* rects, uint32_t count);
+#endif
 
   // Snapshots effective per-tab (Space, Folder) placements owned by `host` for
   // EVERY live tab in `member` (explicit entries plus active-Space fallback)

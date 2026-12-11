@@ -223,6 +223,7 @@ source_set("zan") {
     "//third_party/metrics_proto",
     "//ui/base",
     "//ui/base/clipboard",
+    "//ui/base/cursor",
     "//ui/base/mojom",
     "//ui/color",
     "//ui/color:color_headers",

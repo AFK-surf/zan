@@ -1329,6 +1329,20 @@ void ZanInvarSidebar::HandleOverlayInvokeJson(uint64_t req_id,
   HandleInvokeJson(req_id, reply_surface_id, method, params_json);
 }
 
+#if BUILDFLAG(IS_WIN)
+void ZanInvarSidebar::HandleTextureInvokeJson(uint64_t req_id,
+                                              int32_t reply_surface_id,
+                                              const std::string& method,
+                                              const std::string& params_json) {
+  HandleInvokeJson(req_id, reply_surface_id, method, params_json);
+}
+
+void ZanInvarSidebar::HandleTextureSetDragRects(const ZanInvarRect* rects,
+                                                uint32_t count) {
+  HandleSetDragRects(rects, count);
+}
+#endif
+
 void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
   top_inset_ = top_inset;
   leading_inset_ = leading_inset;

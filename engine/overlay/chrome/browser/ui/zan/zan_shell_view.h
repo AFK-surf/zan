@@ -15,6 +15,7 @@
 
 class BrowserWindowInterface;
 class ShadowFrameView;
+struct ZanInvarRect;
 
 namespace gfx {
 class Point;
@@ -105,6 +106,11 @@ class ZanShellView : public views::View {
   void SyncWinFlyoutTextureHost(ShadowFrameView* shadow = nullptr);
   void OnWinFlyoutTextureHalted();
   void OnWinFlyoutTextureFrameStateChanged();
+  void OnWinFlyoutTextureInvokeJson(uint64_t req_id,
+                                    int32_t surface_id,
+                                    const std::string& method,
+                                    const std::string& params_json);
+  void OnWinFlyoutTextureDragRects(const ZanInvarRect* rects, uint32_t count);
 #endif
   bool HandleBrowserShortcut(const std::string& action);
   void OnCopyCurrentUrlVerified(std::u16string expected,
