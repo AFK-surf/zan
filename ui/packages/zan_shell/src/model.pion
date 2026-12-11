@@ -1448,6 +1448,7 @@ pub struct SidebarStore {
   pub rename_profile_id : signals::Signal[String]
   pub sidebar_width : signals::Signal[Int]
   sidebar_occupies_space : signals::Signal[Bool]
+  docked_viewport : signals::Signal[Int]
   pub overlay_open : signals::Signal[Bool]
   pub overlay_seq : signals::Signal[Int]
   pub overlay_intent : signals::Signal[String]
@@ -1558,6 +1559,7 @@ pub fn SidebarStore::new(
     rename_profile_id: signals::signal(""),
     sidebar_width: signals::signal(240),
     sidebar_occupies_space: signals::signal(true),
+    docked_viewport: signals::signal(-1),
     overlay_open: signals::signal(false),
     overlay_seq: signals::signal(0),
     overlay_intent: signals::signal("command"),

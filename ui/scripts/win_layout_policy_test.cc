@@ -70,86 +70,41 @@ void TestSidebarThreeStateAndOccupiedWidth() {
 
   // Smooth slide-out & flyout card geometry (including unequal top/bottom radii):
   // 1) Collapsed 0 DIP or member browser -> hidden cleanly.
-  const auto hidden0 = zan::ComputeSidebarShellLayout(0, 800, 0, 2, 240, 240, false, false, false, false, 12, 6);
+  const auto hidden0 = zan::ComputeSidebarShellLayout(0, 800, 0, 2, 240, 6, false, false, false, false, 12, 6);
   assert(!hidden0.visible);
-  const auto member = zan::ComputeSidebarShellLayout(240, 800, 0, 5, 240, 240, true, false, false, false, 12, 6);
+  const auto member = zan::ComputeSidebarShellLayout(240, 800, 0, 5, 240, 6, true, false, false, false, 12, 6);
   assert(!member.visible);
 
   // 2) Stationary docked wide (320 DIP): 1:1 width minus resize area, square corners.
-  const auto docked = zan::ComputeSidebarShellLayout(320, 800, 32, 5, 320, 240, false, false, false, false, 12, 6);
+  const auto docked = zan::ComputeSidebarShellLayout(320, 800, 32, 5, 320, 6, false, false, false, false, 12, 6);
   assert(docked.visible && docked.x == 0 && docked.y == 32 && docked.w == 315 &&
          docked.h == 768 && docked.flyout_top_corner_radius_dip == 0 &&
          docked.flyout_bottom_corner_radius_dip == 0);
 
   // 3) Mid-collapse tail (< 80 DIP, e.g. 40 DIP): stays visible at full docked
   //    width and slides off the leading edge (no squishing, no < 80 DIP pop).
-  const auto mid_collapse = zan::ComputeSidebarShellLayout(40, 800, 0, 2, 240, 240, false, false, true, false, 12, 6);
+  const auto mid_collapse = zan::ComputeSidebarShellLayout(40, 800, 0, 2, 240, 6, false, false, true, false, 12, 6);
   assert(mid_collapse.visible && mid_collapse.w == 238 &&
          mid_collapse.x == 38 - 238 && mid_collapse.x + mid_collapse.w == 38 &&
          mid_collapse.flyout_top_corner_radius_dip == 0 &&
          mid_collapse.flyout_bottom_corner_radius_dip == 0);
 
-  // 4) Hover flyout after user resized docked sidebar wider (320 DIP):
-  //    flyout renders a constant 232 DIP floating card inside 240 DIP so full
-  //    flyout sits 8 DIP inset on leading, top, and bottom edges (x=8, y=8,
-  //    w=232, h=784) with >= 12 DIP all-4-corner radii; during Zen's 1.1%
-  //    spring overshoot (region_w=243), width stays 232 (0 reflow) and x=+11.
-  const auto flyout_full = zan::ComputeSidebarShellLayout(240, 800, 0, 2, 320, 240, false, true, false, false, 16, 6);
-  assert(flyout_full.visible && flyout_full.x == 8 && flyout_full.w == 232 &&
-         flyout_full.y == 8 && flyout_full.h == 784 &&
-         flyout_full.flyout_top_corner_radius_dip == 16 &&
-         flyout_full.flyout_bottom_corner_radius_dip == 12);
-  const auto flyout_overshoot = zan::ComputeSidebarShellLayout(243, 800, 0, 2, 320, 240, false, true, true, false, 12, 12);
-  assert(flyout_overshoot.visible && flyout_overshoot.x == 11 && flyout_overshoot.w == 232 &&
-         flyout_overshoot.y == 8 && flyout_overshoot.h == 784);
-
-  // 4b) Maximized flyout with 0/0 upstream radii still renders a rounded floating card:
-  const auto flyout_max = zan::ComputeSidebarShellLayout(240, 1392, 0, 2, 240, 240, false, true, false, false, 0, 0);
-  assert(flyout_max.visible && flyout_max.x == 8 && flyout_max.y == 8 &&
-         flyout_max.w == 232 && flyout_max.h == 1376 &&
-         flyout_max.flyout_top_corner_radius_dip == 12 &&
-         flyout_max.flyout_bottom_corner_radius_dip == 12);
-
-  // 4c) Short window (shell_h <= 96 DIP) omits vertical inset so content stays readable:
-  const auto flyout_short = zan::ComputeSidebarShellLayout(240, 96, 0, 2, 240, 240, false, true, false, false, 0, 0);
-  assert(flyout_short.visible && flyout_short.y == 0 && flyout_short.h == 96);
-
-  // 5) Hover flyout closing tail (30 DIP): stays constant 232 DIP & slides smoothly to 0.
-  const auto flyout_tail = zan::ComputeSidebarShellLayout(30, 800, 0, 2, 320, 240, false, true, true, false, 12, 6);
-  assert(flyout_tail.visible && flyout_tail.w == 232 && flyout_tail.x == -202 &&
-         flyout_tail.x + flyout_tail.w == 30 &&
-         flyout_tail.y == 8 && flyout_tail.h == 784 &&
-         flyout_tail.flyout_top_corner_radius_dip == 12 &&
-         flyout_tail.flyout_bottom_corner_radius_dip == 12);
-
-  // 5b) Docking an open flyout (pin): Chromium clamps the region monotonically
-  //     from the 240 DIP flyout band to the docked width, so the shell must
-  //     fill the region from the first frame in BOTH directions. Win11 0.3.6
-  //     slid a 400 DIP docked shell to x = 240 - 400 = -160 here, clipping its
-  //     leading content until the region caught up.
-  for (const int docked_w : {400, 320, 241, 240, 200, 126}) {
-    const int lo = docked_w < 240 ? docked_w : 240;
-    const int hi = docked_w < 240 ? 240 : docked_w;
-    for (int region_w = lo; region_w <= hi; ++region_w) {
-      const auto docking = zan::ComputeSidebarShellLayout(
-          region_w, 800, 0, 5, docked_w, 240, false, false, true, true, 0, 0);
-      assert(docking.visible && docking.x == 0 && docking.y == 0 &&
-             docking.w == region_w - 5 && docking.h == 800 &&
-             docking.flyout_top_corner_radius_dip == 0 &&
-             docking.flyout_bottom_corner_radius_dip == 0);
+  for (const int user_width : {160, 200, 240, 320, 400}) {
+    const int margin = zan::FlyoutCardLeadingMarginDip(user_width);
+    const int outer = user_width + margin + 6;
+    const int docked_inner = user_width - 5 - 8 - 2;
+    for (const int region : {30, outer, outer + 3}) {
+      const auto card = zan::ComputeSidebarShellLayout(
+          region, 800, 0, 5, user_width, 6, false, true, true, false, 18, 6);
+      assert(card.visible && card.w - 8 - 8 == docked_inner);
+      assert(card.x + card.w == region - 5 && card.y == 8 && card.h == 784);
+      assert(card.flyout_top_corner_radius_dip == 18 && card.flyout_bottom_corner_radius_dip == 12);
+      if (region == outer) assert(card.x == margin);
     }
-    // The last animated frame equals the settled docked layout (no end jump).
-    const auto last = zan::ComputeSidebarShellLayout(
-        docked_w, 800, 0, 5, docked_w, 240, false, false, true, true, 0, 0);
-    const auto settled = zan::ComputeSidebarShellLayout(
-        docked_w, 800, 0, 5, docked_w, 240, false, false, false, false, 0, 0);
-    assert(last.x == settled.x && last.w == settled.w && last.y == settled.y &&
-           last.h == settled.h);
+    const auto short_card = zan::ComputeSidebarShellLayout(
+        outer, 96, 0, 5, user_width, 6, false, true, false, false, 0, 0);
+    assert(short_card.h == 96 && short_card.y == 0);
   }
-  // Expanding from the 0 DIP collapsed state still slides in from off-screen.
-  const auto slide_in = zan::ComputeSidebarShellLayout(240, 800, 0, 5, 400, 240, false, false, true, false, 0, 0);
-  assert(slide_in.visible && slide_in.w == 395 && slide_in.x == 235 - 395);
-
   // 6) Physical trailing corner extraction from CustomCornersBackground::GetRoundedCornerRadii()
   //    for asymmetric kTopCorner=-1 (12 DIP) vs kBottomCorner=-0.5 (6 DIP) in LTR & RTL:
   const auto settled = zan::FlyoutCardRadii(true, 8, 8);

@@ -13,6 +13,19 @@ if (!chromiumSrc || !fs.existsSync(path.join(chromiumSrc, "chrome", "VERSION")))
 const engineDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const overlayDir = path.join(engineDir, "overlay");
 
+// Host and UI ship separately. Bake the shell's declared spacing into this
+// host when applying its patches; this adds no per-window state or ABI field.
+const shellUiDir = path.join(engineDir, "../ui/packages/shell_ui");
+const frameSource = fs.readFileSync(path.join(shellUiDir, "shell_frame.pion"), "utf8");
+const spacingSource = fs.readFileSync(path.join(shellUiDir, "shell_style.pion"), "utf8");
+function sidebarInset(kind) {
+  const token = frameSource.match(new RegExp(`^pub let SHELL_${kind}_TRAILING_INSET : Double = (SP_\\d+)$`, "m"))?.[1];
+  const value = token && spacingSource.match(new RegExp(`^pub let ${token} : Double = (\\d+)\\.0$`, "m"))?.[1];
+  if (!value) throw new Error(`Missing integral ${kind} sidebar spacing token`);
+  return Number(value);
+}
+const flyoutExtraPadding = sidebarInset("FLYOUT") - sidebarInset("DOCKED");
+
 // Explicit allowlist of the 14 retired Stage 3C-2 legacy WebUI overlay files.
 // Never recursively delete unknown files/dirs inside chrome/browser/ui/zan so
 // maintainers' local WIP files are never lost on incremental patch runs.
@@ -110,6 +123,7 @@ const selfScriptPath = fileURLToPath(import.meta.url);
 const selfScriptHash = crypto
   .createHash("sha256")
   .update(fs.readFileSync(selfScriptPath, "utf8"), "utf8")
+  .update(String(flyoutExtraPadding))
   .digest("hex");
 
 const patchStatePath = path.join(chromiumSrc, ".zan-patch-state.json");
@@ -415,10 +429,18 @@ patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V6", (src) =
   }
   const tabbedLayoutEnd = '}\n\nsource_set("browser_frame_view") {';
   out = replaceOnce(out, tabbedLayoutEnd,
-      '  deps += [ "//chrome/browser/ui/zan:zan_switches" ]\n' + tabbedLayoutEnd,
+      '  deps += [\n    "//chrome/browser/ui/zan:zan_hooks",\n    "//chrome/browser/ui/zan:zan_switches",\n  ]\n' + tabbedLayoutEnd,
       "frame_build_gn:flyout_shadow_policy");
   return out;
 });
+
+patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h", "LayoutZanSidebar(", (src) =>
+  replaceOnce(src, "  ShadowFrameView* shadow_frame()", "  void LayoutZanSidebar(int allocated_width);\n  ShadowFrameView* shadow_frame()", "vts:layout_declaration"));
+
+patchFile("chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h", "bool fully_expanded", (src) =>
+  replaceOnce(src, "HorizontalLayout CalculateHorizontalLayout(BrowserLayoutParams& params) const;",
+    "HorizontalLayout CalculateHorizontalLayout(BrowserLayoutParams& params, bool fully_expanded = false) const;",
+    "tabbed_layout:expanded_allocation_declaration"));
 
 patchFile("chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc", "ZAN_VTS_MEMBER_BROWSER_V7", (src) => {
   let out = src;
@@ -555,7 +577,10 @@ class ZanVtsHelper : public ui::EventObserver {
     }
     if (auto argb = zan::GetFrameColorForBrowser(browser_view_->browser())) {
       const SkColor c = static_cast<SkColor>(*argb);
-      resize_area_->SetBackground(views::CreateSolidBackground(c));
+      const auto* shell = static_cast<const zan::ZanShellView*>(
+          vts_->GetViewByID(zan::kZanShellViewId));
+      resize_area_->SetBackground(shell && shell->flyout_layout_active()
+                                      ? nullptr : views::CreateSolidBackground(c));
       resize_area_->SchedulePaint();
       if (!zan::IsMemberBrowser(browser_view_->browser())) {
         browser_view_->SetBackground(views::CreateSolidBackground(c));
@@ -1058,18 +1083,14 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
   }
 
   if (!out.includes("zan::ComputeSidebarShellLayout(")) {
-    const v5LayoutBlock = `  const bool is_member = zan::IsMemberBrowser(browser_view()->browser());
+    const positionShell = `void VerticalTabStripRegionView::LayoutZanSidebar(int allocated_width) {
+  const bool is_member = zan::IsMemberBrowser(browser_view()->browser());
   if (is_member) {
-    top_button_container_->SetVisible(false);
-    content_area_view_->SetVisible(false);
-    resize_area_->SetVisible(false);
     return;
   }
 
   if (auto* zan_shell = static_cast<zan::ZanShellView*>(
           GetViewByID(zan::kZanShellViewId))) {
-    top_button_container_->SetVisible(false);
-    content_area_view_->SetVisible(false);
     const auto* anim_controller =
         BrowserAnimationController::From(browser_view()->browser());
     const bool flying_out =
@@ -1089,10 +1110,13 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
                 ->GetCurrentValue(TabStripAnimations::kVerticalTabStrip,
                                   TabStripAnimations::kTabStripHoverWidth)
                 .value_or(0.0) > 0.0;
+    const bool floating_geometry = flying_out || docking_flyout;
+    const int handle_width = floating_geometry ? kResizeAreaWidth : resize_area_width_;
+    const int target_width = floating_geometry ? allocated_width : uncollapsed_width();
     const zan::SidebarShellLayout shell_layout = zan::ComputeSidebarShellLayout(
         bounds().width(), bounds().height(),
-        zan_shell->reserved_top_caption_height(), resize_area_width_,
-        uncollapsed_width(), tabs::kVerticalTabStripDefaultUncollapsedWidth,
+        zan_shell->reserved_top_caption_height(), handle_width,
+        target_width, ${flyoutExtraPadding},
         is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0);
     if (!shell_layout.visible) {
       zan_shell->SetFlyoutLayoutActive(false, shadow_frame());
@@ -1101,10 +1125,37 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
       resize_area_->SetVisible(false);
       return;
     }
+    // The native viewport may resize a frame after an occupancy snapshot. The
+    // UI derives padding from its actual surface width against this fixed target.
+    zan_shell->SetDockedViewportWidth(floating_geometry || IsAnimatingSize()
+        ? allocated_width - kResizeAreaWidth : 0);
+    const bool presentation_changed =
+        !zan_shell->GetVisible() || zan_shell->flyout_layout_active() != flying_out;
     zan_shell->SetFlyoutLayoutActive(flying_out, shadow_frame());
+    if (presentation_changed) {
+      if (auto it = ZanVtsHelpers().find(this); it != ZanVtsHelpers().end()) {
+        it->second->ApplyFrameColor();
+      }
+    }
     zan_shell->SetBoundsRect(gfx::Rect(shell_layout.x, shell_layout.y,
                                        shell_layout.w, shell_layout.h));
     zan_shell->SetVisible(true);
+    if (state_controller_->IsCollapsed())
+      shadow_frame_->SetBoundsRect(zan_shell->bounds());
+  }
+}
+
+`;
+    const minimumSize = "gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {";
+    out = replaceOnce(out, minimumSize, positionShell + minimumSize, "vts:position_shell_from_parent");
+    const v5LayoutBlock = `  const bool member = zan::IsMemberBrowser(browser_view()->browser());
+  if (member || GetViewByID(zan::kZanShellViewId)) {
+    top_button_container_->SetVisible(false);
+    content_area_view_->SetVisible(false);
+    if (member) {
+      resize_area_->SetVisible(false);
+      return;
+    }
   }
 
   resize_area_->SetBoundsRect(gfx::Rect(bounds().right() - resize_area_width_,`;
@@ -1232,7 +1283,7 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     );
   }
 
-  if (!out.includes("shadow_frame_->SetBoundsRect(zan_shell->bounds());")) {
+  if (!out.includes("if (auto* zan_shell = GetViewByID(zan::kZanShellViewId);\n        zan_shell && zan_shell->GetVisible())")) {
     if (out.includes("  shadow_frame_->SetBoundsRect(GetLocalBounds());")) {
       out = replaceOnce(
         out,
@@ -4900,9 +4951,40 @@ patchFile(
     out = replaceOnce(
       out,
       '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
-      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#if BUILDFLAG(IS_WIN)\n#include "chrome/browser/ui/zan/zan_switches.h"\n#endif',
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n#include "chrome/browser/ui/zan/zan_win_layout_policy.h"',
       "tabbed_layout:flyout_shadow_includes"
     );
+    out = replaceOnce(out, "  int vertical_tab_strip_width = 0;",
+      "  int vertical_tab_strip_width = 0;\n  int zan_expanded_width = 0;", "tabbed_layout:frame_allocation");
+    out = replaceOnce(out, "CalculateHorizontalLayout(\n    BrowserLayoutParams& params) const {",
+      "CalculateHorizontalLayout(\n    BrowserLayoutParams& params, bool fully_expanded) const {",
+      "tabbed_layout:expanded_allocation");
+    out = replaceOnce(out, "        vertical_tab_strip->GetPreferredSize().width();",
+      "        fully_expanded ? vertical_tab_strip->uncollapsed_width() : vertical_tab_strip->GetPreferredSize().width();",
+      "tabbed_layout:allocation_preference");
+    out = replaceOnce(out, "        GetVerticalTabStripCollapsedState();",
+      "        fully_expanded ? VerticalTabStripCollapsedState::kExpanded : GetVerticalTabStripCollapsedState();",
+      "tabbed_layout:allocation_state");
+    out = replaceOnce(out, "            vertical_tab_strip->GetMinimumSize().width(),",
+      "            fully_expanded ? tabs::kVerticalTabStripUncollapsedMinWidth : vertical_tab_strip->GetMinimumSize().width(),",
+      "tabbed_layout:allocation_minimum");
+    const allocation = "  layout_data_->horizontal_layout =\n      CalculateHorizontalLayout(layout_data_->revised_params);";
+    out = replaceOnce(out, allocation, allocation + `
+  if (zan::IsShellEnabled() && layout_data_->tab_strip_type == TabStripType::kVertical) {
+    auto& actual = layout_data_->horizontal_layout;
+    if (actual.vertical_tab_strip_collapsed_state == VerticalTabStripCollapsedState::kExpanded) {
+      actual.zan_expanded_width = actual.vertical_tab_strip_width;
+    } else {
+      auto expanded_params = params;
+      actual.zan_expanded_width = CalculateHorizontalLayout(expanded_params, true).vertical_tab_strip_width;
+    }
+  }`, "tabbed_layout:share_expanded_allocation");
+    const post = "void BrowserViewTabbedLayoutImpl::DoPostLayoutVisualAdjustments(\n    const BrowserLayoutParams& params) {";
+    out = replaceOnce(out, post, post + `
+  if (zan::IsShellEnabled() && layout_data_->tab_strip_type == TabStripType::kVertical &&
+      IsParentedTo(views().vertical_tab_strip_region_view, views().browser_view)) {
+    views().vertical_tab_strip_region_view->LayoutZanSidebar(layout_data_->horizontal_layout.zan_expanded_width);
+  }`, "tabbed_layout:position_allocated_sidebar");
     out = replaceOnce(
       out,
       "      shadow_frame->SetShadowCornerRadius(vertical_tabs_bottom_corner_size);",
@@ -5102,12 +5184,27 @@ double ComputeZanHoverWidthFactor(double raw_hover_width,
                         TabStripAnimations::kCollapseOnHover,
                     zan_curve_state)
               : vertical_tab_strip_animation.expand_on_hover_width;
+      const int zan_target_width = zan::IsShellEnabled()
+          ? horizontal_layout.zan_expanded_width
+          : tabs::kVerticalTabStripDefaultUncollapsedWidth;
       const int vertical_tab_strip_hover_width = base::ClampRound(
-          std::max(0, tabs::kVerticalTabStripDefaultUncollapsedWidth -
+          std::max(0, zan_target_width -
                           horizontal_layout.vertical_tab_strip_width) *
           zan_hover_factor);`,
       "tabbed_layout:zen_hover_width_factor"
     );
+    out = replaceOnce(out, "        const int target_width =\n            views().vertical_tab_strip_region_view->uncollapsed_width();",
+      `        const int target_width = zan::IsShellEnabled() ? zan_target_width :
+            views().vertical_tab_strip_region_view->uncollapsed_width();`,
+      "tabbed_layout:clamp_dock_target");
+    out = replaceOnce(out, "      vertical_tab_strip_bounds =\n          gfx::Rect(params.visual_client_area.x(),",
+      `      // Keep visual margins outside the user width and the dock monotonic clamp.
+      if (zan::IsShellEnabled()) {
+        vertical_tab_strip_width += base::ClampRound(zan_hover_factor *
+            (zan::FlyoutCardLeadingMarginDip(zan_target_width) + ${flyoutExtraPadding}));
+      }
+      vertical_tab_strip_bounds =
+          gfx::Rect(params.visual_client_area.x(),`, "tabbed_layout:flyout_outer_margin");
     out = replaceOnce(
       out,
       `      // Let the vertical tab strip animate out over the content.

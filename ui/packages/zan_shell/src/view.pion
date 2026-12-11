@@ -2536,7 +2536,19 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     hooks=Some(hooks),
     leading_inset=Some(fn() { store.leading_inset.get().to_double() }),
     top_inset=Some(fn() { store.top_inset.get().to_double() }),
-    trailing_inset=Some(fn() { if store.sidebar_occupies_space.get() { shell_ui::SHELL_DOCKED_TRAILING_INSET } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET } }),
+    trailing_inset=Some(fn() {
+      let docked = store.docked_viewport.get()
+      let lo = shell_ui::SHELL_DOCKED_TRAILING_INSET
+      let hi = shell_ui::SHELL_FLYOUT_TRAILING_INSET
+      if docked < 0 { // Older host only reports whether the sidebar occupies page space.
+        if store.sidebar_occupies_space.get() { lo } else { hi }
+      } else if docked == 0 {
+        lo
+      } else {
+        let inset = lo + root.window_w() - docked.to_double()
+        if inset < lo { lo } else { inset }
+      }
+    }),
     show_address=Some(fn() { !store.top_toolbar_visible.get() }),
     on_drag_rect=Some(store.set_drag_rect),
     top_trailing_slot=Some(fn(top : view::View) -> Unit {

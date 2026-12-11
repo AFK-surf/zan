@@ -87,6 +87,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   bool OnAddedToWidget();
   void OnRemovedFromWidget();
   void OnHostBoundsChanged();
+  void SetDockedViewportWidth(int width);
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
   void PushSnapshot();

@@ -1564,6 +1564,13 @@ void ZanInvarSidebar::HandleOverlayInvokeJson(uint64_t req_id,
   HandleInvokeJson(req_id, reply_surface_id, method, params_json);
 }
 
+void ZanInvarSidebar::SetDockedViewportWidth(int width) {
+  if (surface_id_ > 0) {
+    if (auto set_width = ZanInvarLoader::Get()->set_docked_viewport())
+      set_width(surface_id_, width);
+  }
+}
+
 void ZanInvarSidebar::SetInsets(int top_inset, int leading_inset) {
   top_inset_ = top_inset;
   leading_inset_ = leading_inset;

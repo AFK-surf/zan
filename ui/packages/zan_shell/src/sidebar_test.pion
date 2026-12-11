@@ -1553,6 +1553,37 @@ test "minimum docked width restores the two DIP trailing inset after a flyout" {
   t.dispose()
 }
 
+test "floating and docked animation keep the painted selected row width" {
+  let store = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let snap = fn(w : Int) {
+    parse_snapshot_json("{\"windowId\":\"1\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"tabs\":[{\"id\":1,\"title\":\"Selected\",\"url\":\"https://example.com\"}],\"sidebarWidth\":\{w}}")
+  }
+  store.apply_snapshot(snap(0))
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=261.0, h=780.0, theme=lg::ui_theme)
+  for allocation in [260, 400] {
+    let docked = allocation - 5
+    // Pin, reverse twice, and unpin. Snapshot and surface may each lead the other.
+    for widths in [[6,6,5,4,3,2,1,0], [0,1,2,3,2,1,0], [0,1,2,3,4,5,6], [6,5,4,5,6]] {
+      store.docked_viewport.set(docked)
+      for i in 0..<widths.length() {
+        let extra = widths[i]
+        store.apply_snapshot(snap(if i == 0 || i == widths.length() - 1 { 0 } else { 400 }))
+        t.resize((docked + extra).to_double(), 780.0)
+        t.run_for(33.0)
+        let row = t.get(view::Role::Button, label="Selected").rect
+        let expected = (docked - 10).to_double()
+        let mut painted = 0.0
+        for r in t.drawn_rects() {
+          let (x, y, w, h, _) = r
+          if x == 8.0 && h == 36.0 && y >= row.1 - 2.0 && y < row.1 + row.3 && w > painted { painted = w }
+        }
+        debug_assert(painted == expected, "selected fill width \{painted}, expected \{expected} at child \{docked + extra}")
+      }
+    }
+  }
+  t.dispose()
+}
+
 test "sidebar drag region ends at Back in both presentations" {
   for sample in [(300, 295.0), (0, 301.0)] {
     let drag_end = ui::ref_new(-1.0)

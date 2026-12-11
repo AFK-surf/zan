@@ -265,6 +265,11 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   SyncInsets();
 }
 
+void ZanShellView::SetDockedViewportWidth(int width) {
+  if (invar_sidebar_)
+    invar_sidebar_->SetDockedViewportWidth(width);
+}
+
 void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
   if (flyout_layout_active_ != active) {
     flyout_layout_active_ = active;

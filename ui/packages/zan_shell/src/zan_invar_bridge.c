@@ -49,6 +49,7 @@ extern void zan_pion_invoke_reply(int32_t surface_id,
                                   int64_t req_id,
                                   int32_t ok,
                                   const char* json_cstr);
+extern void zan_pion_set_docked_viewport(int32_t surface_id, int32_t width);
 extern void zan_pion_set_insets(int32_t surface_id,
                                 int32_t top_inset,
                                 int32_t leading_inset);
@@ -142,6 +143,11 @@ ZAN_INVAR_EXPORT void zan_invar_invoke_reply(int32_t surface_id,
   }
   zan_pion_invoke_reply(surface_id, (int64_t)req_id, ok, copy);
   free(copy);
+}
+
+ZAN_INVAR_EXPORT void zan_invar_set_docked_viewport(int32_t surface_id, int32_t width) {
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && g_hosts[surface_id].active)
+    zan_pion_set_docked_viewport(surface_id, width);
 }
 
 ZAN_INVAR_EXPORT void zan_invar_set_insets(int32_t surface_id,

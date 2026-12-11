@@ -66,6 +66,7 @@ typedef void (*zan_invar_invoke_reply_fn)(int32_t surface_id,
                                           int32_t ok,
                                           const char* json,
                                           uint32_t json_len);
+typedef void (*zan_invar_set_docked_viewport_fn)(int32_t surface_id, int32_t width);
 typedef void (*zan_invar_set_insets_fn)(int32_t surface_id,
                                         int32_t top_inset,
                                         int32_t leading_inset);

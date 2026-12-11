@@ -207,6 +207,15 @@ pub extern "C" fn zan_pion_invoke_reply(
   }
 }
 
+pub extern "C" fn zan_pion_set_docked_viewport(surface_id : Int, width : Int) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) => if store.docked_viewport.untracked() != width {
+      ui::in_window(surface_id, fn() { store.docked_viewport.set(width) })
+    }
+    None => ()
+  }
+}
+
 pub extern "C" fn zan_pion_set_insets(
   surface_id : Int,
   top_inset : Int,
