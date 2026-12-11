@@ -5,34 +5,40 @@
 #include <cstddef>
 
 #include "base/memory/raw_ptr.h"
+#include "base/scoped_observation.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/layout/proposed_layout.h"
-
-namespace views {
-class View;
-}  // namespace views
+#include "ui/views/view.h"
+#include "ui/views/view_observer.h"
 
 namespace zan {
 
 class ZanCornerMaskView;
 
-// Manages 4 compact LAYER_TEXTURED Skia anti-aliased corner-mask views
-// attached as children of MultiContentsView (above the single active web pane
-// and below LensOverlay). Each tile is ~11x11 DIP (~1.1 KB VRAM at 150% DPI),
-// click-through, invisible to accessibility, and only repaints on resize or
-// Space/theme color change.
-class ZanInsetCornerMasks {
+// Manages the 8 LAYER_TEXTURED pieces drawn around the single active web pane
+// of MultiContentsView (above the pane, below LensOverlay): 4 corner tiles that
+// paint the frame colour outside the card's rounded corner, and 4 gutter strips
+// between them. All 8 carry the card shadow. They are click-through, invisible
+// to accessibility, and repaint only on resize or Space/theme colour change.
+//
+// An empty window keeps its ContentsContainerView visible and hides only the
+// ContentsWebView inside it, without a layout of MultiContentsView. The pieces
+// therefore watch that web view themselves and paint nothing while it is
+// hidden.
+class ZanInsetCornerMasks : public views::ViewObserver {
  public:
   static constexpr size_t kCornerCount = 4;
+  static constexpr size_t kEdgeCount = 4;
+  static constexpr size_t kPieceCount = kCornerCount + kEdgeCount;
 
   ZanInsetCornerMasks();
   ZanInsetCornerMasks(const ZanInsetCornerMasks&) = delete;
   ZanInsetCornerMasks& operator=(const ZanInsetCornerMasks&) = delete;
-  ~ZanInsetCornerMasks();
+  ~ZanInsetCornerMasks() override;
 
-  // Adds the 4 corner-mask child views to `host`. Must be called in
+  // Adds the 8 child views to `host`. Must be called in
   // MultiContentsView's constructor after contents_container_views_ and before
   // lens_overlay_view_ so z-order sits above web panes and below LensOverlay.
   void AttachToHost(views::View* host);
@@ -61,8 +67,19 @@ class ZanInsetCornerMasks {
   // Clears raw child pointers before MultiContentsView destruction.
   void Detach();
 
+  // views::ViewObserver:
+  void OnViewVisibilityChanged(views::View* observed_view,
+                               views::View* starting_view,
+                               bool visible) override;
+  void OnViewIsDeleting(views::View* observed_view) override;
+
  private:
-  std::array<raw_ptr<ZanCornerMaskView>, kCornerCount> tiles_{};
+  void SetContentHidden(bool hidden);
+
+  base::ScopedObservation<views::View, views::ViewObserver>
+      web_view_observation_{this};
+  // Corners first (InsetCorner order), then edges (InsetEdge order).
+  std::array<raw_ptr<ZanCornerMaskView>, kPieceCount> pieces_{};
 };
 
 }  // namespace zan
