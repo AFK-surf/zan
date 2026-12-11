@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 
+#include "build/build_config.h"
 #include "base/functional/callback_forward.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -63,6 +64,13 @@ class ZanShellView : public views::View {
   void SetCaptionWidthInset(int caption_width);
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
+#if BUILDFLAG(IS_WIN)
+  void DeferFlyoutBounds(const gfx::Rect& bounds, int resting_x) {
+    flyout_bounds_ = bounds;
+    flyout_resting_x_ = resting_x;
+  }
+  void ApplyFlyoutPageBounds(const gfx::Rect& page_in_root, ShadowFrameView* shadow);
+#endif
   void SetFlyoutCornerRadii(int top_radius_dip,
                             int bottom_radius_dip,
                             ShadowFrameView* shadow);
@@ -99,6 +107,10 @@ class ZanShellView : public views::View {
   int top_caption_inset_ = 0;
   int leading_caption_inset_ = 0;
   bool flyout_layout_active_ = false;
+#if BUILDFLAG(IS_WIN)
+  gfx::Rect flyout_bounds_;
+  int flyout_resting_x_ = 0;
+#endif
   int flyout_top_corner_radius_dip_ = 0;
   int flyout_bottom_corner_radius_dip_ = 0;
   const std::string window_id_;

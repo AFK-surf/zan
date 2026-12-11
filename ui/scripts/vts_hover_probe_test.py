@@ -741,6 +741,7 @@ class ZanShellView {
  public:
   bool flyout_layout_active() const { return flyout_layout_active_; }
   bool GetVisible() const { return visible_; }
+  void ApplyFlyoutPageBounds(gfx::Rect, ShadowFrameView*) {}
   void SetFlyoutLayoutActive(bool, ShadowFrameView*);
   void SetFlyoutCornerRadii(int, int, ShadowFrameView*);
   bool flyout_layout_active_ = true, visible_ = true;
@@ -802,7 +803,19 @@ struct RawBrowser {
   void* get() const { return const_cast<RawBrowser*>(this); }
 };
 
+struct PageForCorners {
+  PageForCorners* GetRenderWidgetHostView() { return this; }
+  PageForCorners* GetNativeView() { return this; }
+  PageForCorners* GetRootWindow() { return this; }
+  gfx::Rect GetBoundsInRootWindow() { return {}; }
+};
 struct BrowserViewHarness {
+  bool GetIsNormalType() const { return true; }
+  bool multi_contents_view() const { return true; }
+  bool IsInSplitView() const { return false; }
+  PageForCorners* GetActiveWebContents() { return &page; }
+  PageForCorners* GetNativeWindow() { return &page; }
+  PageForCorners page;
   VtsView vts;
   VtsView* vertical_tab_strip_region_view_ = &vts;
   FloatingCornerView top_corner;
@@ -1039,6 +1052,8 @@ class Rect {
   int y() const { return y_; }
   int width() const { return w_; }
   int height() const { return h_; }
+  int right() const { return x_ + w_; }
+  int bottom() const { return y_ + h_; }
   bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
  private:
   int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
@@ -1167,7 +1182,21 @@ BOOL UnhookWinEvent(HWINEVENTHOOK) {
   ++g_hook_uninstalls;
   return TRUE;
 }
-UINT GetDpiForWindow(HWND) { return 96; }
+UINT mock_dpi = 96;
+UINT GetDpiForWindow(HWND) { return mock_dpi; }
+namespace display::win {
+struct ScreenWin {
+  gfx::Rect DIPToClientRect(HWND, const gfx::Rect& rect) {
+    const double scale = mock_dpi / 96.0;
+    const int x = std::floor(rect.x() * scale);
+    const int y = std::floor(rect.y() * scale);
+    const int right = std::ceil((rect.x() + rect.width()) * scale);
+    const int bottom = std::ceil((rect.y() + rect.height()) * scale);
+    return gfx::Rect(x, y, right - x, bottom - y);
+  }
+};
+ScreenWin* GetScreenWin() { static ScreenWin screen; return &screen; }
+}  // namespace display::win
 void SetLastError(int) {}
 int GetLastError() { return 0; }
 bool g_fail_set_window_subclass = false;
@@ -1268,6 +1297,16 @@ int main() {
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
   assert(g_wins[childA].visible);
 
+  // Published M160 page edges. At 150% an odd local origin matters.
+  for (auto [dpi, origin, left, bottom] :
+       {std::array<int,4>{120,0,7,797}, {144,1,10,957}, {168,0,10,1115}}) {
+    mock_dpi = dpi;
+    hostA.bounds = gfx::Rect(origin + 6, origin + 8, 232, 643 - 8 - 6);
+    PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+    assert(g_wins[childA].x == left);
+    assert(g_wins[childA].y + g_wins[childA].h == bottom);
+  }
+  mock_dpi = 96;
   // Case 2: Nested resize 240 -> 320 during SetWindowPos -> native 320, cache 320.
   hostA.bounds = gfx::Rect(0, 0, 260, 600);
   g_on_set_window_pos = [&](HWND h, int w_arg) {

@@ -2,6 +2,7 @@
 
 #include <optional>
 
+#include "base/i18n/rtl.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/functional/callback_helpers.h"
@@ -264,6 +265,24 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   leading_caption_inset_ = caption_width;
   SyncInsets();
 }
+
+#if BUILDFLAG(IS_WIN)
+void ZanShellView::ApplyFlyoutPageBounds(const gfx::Rect& page_in_root,
+                                         ShadowFrameView* shadow) {
+  gfx::Rect card = flyout_bounds_;
+  if (!page_in_root.IsEmpty()) {
+    const gfx::Rect region = parent()->ConvertRectToWidget(parent()->GetLocalBounds());
+    const int leading = base::i18n::IsRTL() ? region.right() - page_in_root.right()
+                                            : page_in_root.x() - region.x();
+    // The raw X still contains the reveal spring, including its overshoot.
+    card.Offset(leading - flyout_resting_x_, 0);
+    card.set_height(std::max(0, page_in_root.bottom() - region.y() - card.y()));
+  }
+  SetBoundsRect(card);
+  if (shadow)
+    shadow->SetBoundsRect(card);
+}
+#endif
 
 void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
   if (flyout_layout_active_ != active) {

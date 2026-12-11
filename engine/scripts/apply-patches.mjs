@@ -1102,8 +1102,18 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
       return;
     }
     zan_shell->SetFlyoutLayoutActive(flying_out, shadow_frame());
-    zan_shell->SetBoundsRect(gfx::Rect(shell_layout.x, shell_layout.y,
-                                       shell_layout.w, shell_layout.h));
+    const gfx::Rect desired(shell_layout.x, shell_layout.y,
+                            shell_layout.w, shell_layout.h);
+#if BUILDFLAG(IS_WIN)
+    if (flying_out && browser_view()->GetIsNormalType() &&
+        browser_view()->multi_contents_view() && !browser_view()->IsInSplitView()) {
+      zan_shell->DeferFlyoutBounds(desired, zan::FlyoutCardLeadingMarginDip(
+          tabs::kVerticalTabStripDefaultUncollapsedWidth));
+    } else
+#endif
+    {
+      zan_shell->SetBoundsRect(desired);
+    }
     zan_shell->SetVisible(true);
   }
 
@@ -1679,6 +1689,19 @@ patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAY
     if (auto* zan_shell = static_cast<zan::ZanShellView*>(
             vertical_tab_strip_region_view_->GetViewByID(
                 zan::kZanShellViewId))) {
+#if BUILDFLAG(IS_WIN)
+      if (zan_shell->flyout_layout_active() && zan_shell->GetVisible() &&
+          GetIsNormalType() && multi_contents_view() && !IsInSplitView()) {
+        auto* contents = GetActiveWebContents();
+        auto* render_view = contents ? contents->GetRenderWidgetHostView() : nullptr;
+        auto* native_page = render_view ? render_view->GetNativeView() : nullptr;
+        const gfx::Rect page = native_page && GetNativeWindow() &&
+                native_page->GetRootWindow() &&
+                native_page->GetRootWindow() == GetNativeWindow()->GetRootWindow()
+            ? native_page->GetBoundsInRootWindow() : gfx::Rect();
+        zan_shell->ApplyFlyoutPageBounds(page, vertical_tab_strip_region_view_->shadow_frame());
+      }
+#endif
       zan::TrailingCornerRadiiDip flyout_radii;
       if (zan_shell->flyout_layout_active() && zan_shell->GetVisible() &&
           vertical_tab_strip_region_view_->background()) {

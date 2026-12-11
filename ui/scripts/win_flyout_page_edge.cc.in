@@ -1,0 +1,128 @@
+// Mock M160 layout and Windows endpoints. The Python driver inserts the actual
+// region, BrowserView and shell methods at the four marked positions.
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#define BUILDFLAG(flag) 1
+namespace tabs { constexpr int kVerticalTabStripDefaultUncollapsedWidth = 240; }
+namespace base::i18n { bool rtl; bool IsRTL() { return rtl; } }
+namespace gfx {
+struct Rect {
+  int l=0,t=0,w=0,h=0;
+  constexpr bool operator==(const Rect&) const = default;
+  int x() const { return l; }
+  int y() const { return t; }
+  int width() const { return w; }
+  int right() const { return l+w; }
+  int bottom() const { return t+h; }
+  void Offset(int x,int y) { l+=x; t+=y; }
+  void set_height(int value) { h=value; }
+  bool IsEmpty() const { return w<=0 || h<=0; }
+};
+}
+struct Surface {
+  gfx::Rect seen;
+  void SetBoundsRect(gfx::Rect r) { seen=r; }
+};
+using ShadowFrameView=Surface;
+struct Region {
+  gfx::Rect region;
+  ShadowFrameView shadow;
+  auto GetLocalBounds() const { return gfx::Rect{0,0,region.w,region.h}; }
+  auto ConvertRectToWidget(gfx::Rect) const { return region; }
+  auto* shadow_frame() { return &shadow; }
+};
+namespace zan {
+struct ZanShellView : Surface {
+  gfx::Rect flyout_bounds_;
+  int flyout_resting_x_=0;
+  Region* owner;
+  bool active=true,visible=true;
+  bool flyout_layout_active() const { return active; }
+  bool GetVisible() const { return visible; }
+  Region* parent() { return owner; }
+  /* DEFER_METHOD */
+  void ApplyFlyoutPageBounds(const gfx::Rect&,ShadowFrameView*);
+};
+/* APPLY_METHOD */
+}
+struct Page {
+  gfx::Rect bounds;
+  Page* GetRootWindow() { return this; }
+  Page* GetRenderWidgetHostView() { return this; }
+  Page* GetNativeView() { return this; }
+  gfx::Rect GetBoundsInRootWindow() { return bounds; }
+};
+struct Browser {
+  Region region;
+  zan::ZanShellView shell;
+  Region* vertical_tab_strip_region_view_=&region;
+  zan::ZanShellView* zan_shell=&shell;
+  Page page;
+  bool split=false;
+  Browser() { shell.owner=&region; }
+  bool GetIsNormalType() const { return true; }
+  bool multi_contents_view() const { return true; }
+  bool IsInSplitView() const { return split; }
+  Browser* browser_view() { return this; }
+  Page* GetActiveWebContents() { return &page; }
+  Page* GetNativeWindow() { return &page; }
+  void Layout(int region_width,bool flying_out) {
+    shell.active=flying_out;
+    auto shell_layout=zan::ComputeSidebarShellLayout(region_width,region.region.h,
+        0,2,240,240,false,flying_out,false,false,12,12);
+    /* REGION_LAYOUT */
+  }
+  void PostLayout() {
+    /* POST_LAYOUT */
+  }
+};
+static int left_px(int dip,double scale) { return static_cast<int>(std::floor(dip*scale)); }
+static int bottom_px(int dip,double scale) { return static_cast<int>(std::ceil(dip*scale)); }
+int main(int argc,char** argv) {
+  // The Windows projection runs at 96 DPI. Take both real window rectangles.
+  if (argc==9) {
+    int v[8]; for(int i=0;i<8;++i) v[i]=std::atoi(argv[i+1]);
+    Browser browser;
+    browser.region.region={v[0]-8,v[1]-8,240,v[3]-v[1]+16};
+    browser.page.bounds={v[4],v[5],v[6]-v[4],v[7]-v[5]};
+    browser.Layout(240,true);
+    browser.PostLayout();
+    auto c=browser.shell.seen;
+    std::printf("%d %d %d %d\n",c.l+browser.region.region.l-v[0],c.t+browser.region.region.t-v[1],
+                c.w-(v[2]-v[0]),c.h-(v[3]-v[1]));
+    return 0;
+  }
+  for (int origin:{0,1,6,7}) for(int height:{642,643,812,813})
+    for(double scale:{1.0,1.25,1.5,1.75}) for(bool rtl:{false,true}) {
+      base::i18n::rtl=rtl;
+      Browser b; b.region.region={origin,0,240,height};
+      // Inputs after M160 InsetHorizontal(-GetVerticalTabStripContentOverlap()).
+      const int margin=scale==1.0?6:5;
+      const int edge=rtl?b.region.region.right()-margin:origin+margin;
+      const int bottom=height-6;
+      b.page.bounds={rtl?edge-900:edge,6,900,bottom-6};
+      for (int region:{100,238,240,243,242,240}) {
+        b.Layout(region,true);
+        b.PostLayout();
+        const auto card=b.shell.seen;
+        assert(card==b.region.shadow.seen && card.w==232 && card.t==8);
+        const int travel=region-240;
+        const int actual=rtl?b.region.region.right()-card.l:origin+card.l;
+        assert(actual==edge+(rtl?-travel:travel));
+        assert((rtl?bottom_px(actual,scale):left_px(actual,scale))==
+               (rtl?bottom_px(edge-travel,scale):left_px(edge+travel,scale)));
+        assert(bottom_px(card.bottom(),scale)==bottom_px(bottom,scale));
+      }
+      if (!rtl && origin==7 && height==813 && scale==1.5) {
+        assert(std::lround((origin+8)*scale)==23 && std::lround((height-8)*scale)==1208);
+        assert(std::lround((origin+6)*scale)==20 && std::lround((height-6)*scale)==1211);
+        assert(left_px(origin+b.shell.seen.x(),scale)==18 && bottom_px(b.shell.seen.bottom(),scale)==1211);
+      }
+      b.split=true; b.Layout(240,true); b.PostLayout();
+      assert(b.shell.seen.x()==8 && b.shell.seen.bottom()==height-8);
+      b.split=false; b.Layout(240,false); b.PostLayout();
+      assert(b.shell.seen.x()==0 && b.shell.seen.bottom()==height);
+    }
+}
