@@ -340,6 +340,13 @@ jobs:
         with:
           package: ${{ runner.temp }}/Zan.app
 
+      - name: Verify packaged browser layout actions
+        timeout-minutes: 2
+        uses: ./.github/actions/real-browser
+        with:
+          package: ${{ runner.temp }}/Zan.app
+          suite: layout
+
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -617,6 +624,13 @@ jobs:
         with:
           package: C:/Program Files/Zan/Application/chrome.exe
 
+      - name: Verify packaged browser layout actions
+        timeout-minutes: 2
+        uses: ./.github/actions/real-browser
+        with:
+          package: C:/Program Files/Zan/Application/chrome.exe
+          suite: layout
+
       - name: Verify silent PF64 uninstall
         shell: pwsh
         run: |
@@ -772,7 +786,8 @@ jobs:
           done
           jq -e '[.jobs[] | select(.name == "macOS arm64 (Native GPU UI + DMG + AFK Signing)" or
             .name == "Windows x64 (Native GPU UI + Installer + Portable Zip)") |
-            any(.steps[]; .name == "Verify packaged browser profile actions" and .conclusion == "success")]
+            (any(.steps[]; .name == "Verify packaged browser profile actions" and .conclusion == "success") and
+             any(.steps[]; .name == "Verify packaged browser layout actions" and .conclusion == "success"))]
             | length == 2 and all' <<< "$JOBS_JSON" >/dev/null
           for REQ_STEP in \
             "Import AFK Developer ID signing keychain" \

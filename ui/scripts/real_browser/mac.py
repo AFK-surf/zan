@@ -125,6 +125,111 @@ class DesktopInput:
                 Q.CGEventKeyboardSetUnicodeString(event, len(text), text)
             Q.CGEventPostToPid(self.pid, event)
 
+    def native_address_visible(self):
+        for node in self.find("Address and search bar"):
+            if attr(node, "AXRole") not in ("AXTextField", "AXComboBox") or attr(node, "AXHidden"):
+                continue
+            size = attr(node, "AXSize")
+            if size is not None:
+                ok, bounds = AX.AXValueGetValue(size, AX.kAXValueTypeCGSize, None)
+                if ok and bounds.width > 0 and bounds.height > 0:
+                    return True
+        return False
+
+    def fullscreen_focus(self):
+        window = attr(self.app, "AXFocusedWindow")
+        if (window and attr(self.app, "AXFrontmost") and window == attr(self.app, "AXMainWindow")
+                and attr(window, "AXFullScreen") and AX.AXUIElementGetPid(window, None) == (0, self.pid)):
+            return window
+
+    def fullscreen_settings(self, browser, until):
+        window = until("focused fullscreen browser window", self.fullscreen_focus, browser.proc)
+        bar = attr(self.app, "AXMenuBar")
+        matches = []
+        for top in attr(bar, "AXChildren") or []:
+            for menu in attr(top, "AXChildren") or []:
+                for item in attr(menu, "AXChildren") or []:
+                    if attr(item, "AXTitle") in ("Settings…", "Settings...", "Settings"):
+                        matches.append((top, item))
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one application Settings menu item, found {len(matches)}")
+        top, item = matches[0]
+        if any(AX.AXUIElementGetPid(node, None) != (0, self.pid) for node in (top, item)):
+            raise RuntimeError("Settings menu does not belong to the browser")
+        self.click(top)
+        if not attr(item, "AXEnabled"):
+            raise RuntimeError("Application Settings menu item is disabled")
+        self.click(item)
+        return window
+
+    def exit_fullscreen(self, browser, until, window, bounds):
+        from layout import wait_stable
+
+        def ready():
+            if self.find("Filter Settings") or self.find("Close Settings") or self.fullscreen_focus() != window:
+                return None
+            rect = bounds()
+            if rect["windowState"] == "fullscreen" and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                return rect
+
+        def usable(node):
+            return (not attr(node, "AXHidden") and attr(node, "AXEnabled")
+                    and AX.AXUIElementGetPid(node, None) == (0, self.pid))
+
+        def entries(view):
+            for menu in attr(view, "AXChildren") or []:
+                if attr(menu, "AXRole") != "AXMenu":
+                    continue
+                visible = attr(menu, "AXVisibleChildren")
+                for item in attr(menu, "AXChildren") or []:
+                    if attr(item, "AXRole") == "AXMenuItem":
+                        yield item, visible is None or item in visible
+
+        # Chromium updates the title when AppKit validates View. The alternate
+        # shortcut has the same selector, so never dispatch by shortcut alone.
+        def exit_choice():
+            matches = [item for item, visible in entries(view)
+                       if visible and not attr(item, "AXHidden") and attr(item, "AXTitle") == "Exit Full Screen"]
+            if len(matches) == 1 and usable(matches[0]):
+                # Revealing the menu bar can change the fullscreen content bounds.
+                current = ready()
+                if current is not None:
+                    return matches[0], current
+
+        def view_menus():
+            bar = attr(self.app, "AXMenuBar")
+            return [top for top in attr(bar, "AXChildren") or []
+                    if attr(top, "AXRole") == "AXMenuBarItem" and attr(top, "AXTitle") == "View"
+                    and not attr(top, "AXHidden")]
+
+        try:
+            rect = wait_stable(browser, until, "Settings closed and original fullscreen window refocused", ready)
+            views = view_menus()
+            if len(views) != 1 or not usable(views[0]) or ready() != rect:
+                raise RuntimeError(f"Expected one enabled View menu in the original window, found {len(views)}")
+            view, = views
+            self.click(view)
+            choice = wait_stable(browser, until, "one enabled Exit Full Screen in View", exit_choice)
+        finally:
+            # Capture both variants before pressing, including when the later CDP wait fails.
+            try:
+                keys = ("AXTitle", "AXMenuItemCmdChar", "AXMenuItemCmdModifiers", "AXEnabled", "AXHidden")
+                items = [{**{k: attr(node, k) for k in keys}, "visible": visible,
+                          "pid": AX.AXUIElementGetPid(node, None)} for top in view_menus()
+                         for node, visible in entries(top) if "Full Screen" in (attr(node, "AXTitle") or "")]
+                print("Fullscreen exit:", "frontmost", attr(self.app, "AXFrontmost"),
+                      "original focused", attr(self.app, "AXFocusedWindow") == window,
+                      "original main", attr(self.app, "AXMainWindow") == window,
+                      "fullscreen", attr(window, "AXFullScreen"), "View items", items, flush=True)
+            except Exception as detail:
+                print(f"Could not inspect fullscreen menu: {detail}", flush=True)
+        if view_menus() != [view] or not usable(view) or exit_choice() != choice:
+            raise RuntimeError("Fullscreen menu or focused window changed before exit")
+        self.click(choice[0])
+
+    def fullscreen(self):
+        self.key(3, Q.kCGEventFlagMaskControl | Q.kCGEventFlagMaskCommand)  # Ctrl+Cmd+F
+
     def settings(self):
         self.key(43, Q.kCGEventFlagMaskCommand)
 

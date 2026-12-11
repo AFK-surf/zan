@@ -1,0 +1,219 @@
+"""Observe the native layout switches through Chromium's page and profile store."""
+import json
+import sys
+import time
+from urllib.parse import quote
+
+from userdata import read
+
+TOOLBAR = "Top Address Toolbar: "
+HOVER = "Expand Sidebar on Hover: "
+
+
+def switch_value(browser, until, prefix, on, off, expected=None):
+    wanted = None if expected is None else (on if expected else off)
+
+    def unique():
+        labels = [value for value in (on, off) for _ in browser.desktop.find(prefix + value)]
+        if len(labels) == 1 and (wanted is None or labels[0] == wanted):
+            return labels[0]
+
+    return until("exactly one " + prefix + (wanted or f"{on} or {off}"), unique, browser.proc) == on
+
+
+def probe_url(title):
+    return "data:text/html," + quote(f"<title>{title}</title>", safe="")
+
+
+def probe_target(browser, targets=None):
+    if targets is None:
+        targets = browser.cdp("Target.getTargets")["targetInfos"]
+    title = browser.launch_title
+    pages = [t for t in targets if t["type"] == "page" and t["title"] == title]
+    if len(pages) != 1:
+        raise AssertionError(f"Expected one launch page for {title!r}, found {len(pages)}")
+    page, = pages
+    if page["url"] != probe_url(title):
+        raise AssertionError(f"Wrong launch URL for {title!r}: {page['url']}")
+    return page["targetId"]
+
+
+def viewport(browser, expected=None):
+    target = probe_target(browser)
+    session = browser.cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+    try:
+        def document():
+            current = browser.cdp("Runtime.evaluate", session=session, returnByValue=True,
+                                  expression="[document.title, location.href, document.visibilityState]")
+            title = browser.launch_title
+            if current["result"].get("value") != [title, probe_url(title), "visible"]:
+                raise AssertionError(f"Expected visible launch document for {title!r}, found {current}")
+            frame = browser.cdp("Page.getFrameTree", session=session)["frameTree"]["frame"]
+            return target, frame["loaderId"]
+
+        page = document()
+        if not page[1] or (expected is not None and page != expected):
+            raise AssertionError(f"Expected document {expected}, found {page}")
+        height = browser.cdp("Page.getLayoutMetrics", session=session)["cssLayoutViewport"]["clientHeight"]
+        if document() != page:
+            raise AssertionError("Page reloaded while measuring the viewport")
+        return page, height
+    finally:
+        browser.cdp("Target.detachFromTarget", sessionId=session)
+
+
+def open_layout(browser):
+    browser.open_settings()
+    browser.fill("Filter Settings", "Toolbar")
+
+
+def change(browser, until):
+    open_layout(browser)
+    hover = not switch_value(browser, until, HOVER, "On", "Off")
+    browser.click(HOVER + ("Off" if hover else "On"))
+    switch_value(browser, until, HOVER, "On", "Off", hover)
+    browser.check("hover preference changed")
+    shown = not switch_value(browser, until, TOOLBAR, "Shown", "Hidden")
+    page, before = viewport(browser)
+    browser.click(TOOLBAR + ("Hidden" if shown else "Shown"))
+    toolbar(browser, until, shown)
+    def resized():
+        _, height = viewport(browser, page)
+        return height if (height < before if shown else height > before) else None
+    after = until("page gained or lost toolbar height", resized, browser.proc)
+    browser.check(f"top toolbar visible={shown}, viewport {before} -> {after}")
+    return hover, shown, after
+
+
+def verify_disk(profile, hover, shown, until):
+    path = profile / "Default" / "Preferences"
+    prefs = json.loads(until("readable Preferences after shutdown", lambda: read(path)))
+    actual = prefs.get("vertical_tabs", {}).get("expand_on_hover")
+    if actual is not hover:
+        raise AssertionError(f"Persisted expand_on_hover={actual}, expected {hover}")
+    actual = prefs.get("zan", {}).get("top_toolbar_visible")
+    if actual is not shown:
+        raise AssertionError(f"Persisted top_toolbar_visible={actual}, expected {shown}")
+
+
+def verify_restart(browser, until, hover, shown, height):
+    open_layout(browser)
+    switch_value(browser, until, HOVER, "On", "Off", hover)
+    toolbar(browser, until, shown)
+    _, current_height = viewport(browser)
+    if current_height != height:
+        raise AssertionError(f"After restart viewport={current_height}, before shutdown viewport={height}")
+    browser.check("both layout settings survived restart")
+
+
+def restart_case(start, profile, until):
+    with start() as browser:
+        hover, shown, height = change(browser, until)
+    verify_disk(profile, hover, shown, until)
+    # The original launch page can be restored alongside the new command-line tab.
+    with start(title="Layout restart probe") as browser:
+        verify_restart(browser, until, hover, shown, height)
+
+
+def toolbar(browser, until, shown):
+    switch_value(browser, until, TOOLBAR, "Shown", "Hidden", shown)
+
+
+def wait_stable(browser, until, description, observe):
+    # Ignore the brief loss of controls and intermediate bounds during a window transition.
+    previous, since = None, None
+
+    def settled():
+        nonlocal previous, since
+        value = observe()
+        now = time.monotonic()
+        if value is None or value != previous:
+            previous, since = value, now
+            return False
+        return now - since >= .5
+
+    until(description, settled, browser.proc)
+    return previous
+
+
+def native_toolbar(browser, until, shown):
+    browser.click("Close Settings")
+
+    def visible():
+        if browser.desktop.find("Close Settings"):
+            return None
+        if not shown and not browser.desktop.find("Address Bar"):
+            return None
+        return True if browser.desktop.native_address_visible() == shown else None
+
+    wait_stable(browser, until, f"Chromium native address field visible={shown}", visible)
+
+
+def set_toolbar(browser, until, shown):
+    if switch_value(browser, until, TOOLBAR, "Shown", "Hidden") != shown:
+        browser.click(TOOLBAR + ("Hidden" if shown else "Shown"))
+    toolbar(browser, until, shown)
+    native_toolbar(browser, until, shown)
+
+
+def fullscreen_case(start, profile, until):
+    with start() as browser:
+        open_layout(browser)
+        set_toolbar(browser, until, True)
+        if sys.platform == "win32":
+            open_layout(browser)
+            if not switch_value(browser, until, HOVER, "On", "Off"):
+                browser.click(HOVER + "Off")
+            switch_value(browser, until, HOVER, "On", "Off", True)
+            browser.click("Close Settings")
+        target = probe_target(browser)
+
+        def bounds():
+            return browser.cdp("Browser.getWindowForTarget", targetId=target)["bounds"]
+
+        def wait_window(expected):
+            def at_destination():
+                window = bounds()
+                return window if window["windowState"] == expected else None
+            wait_stable(browser, until, "stable window in " + expected, at_destination)
+
+        previous = bounds()["windowState"]
+        if previous == "fullscreen":
+            raise AssertionError("Expected a windowed browser before entering fullscreen")
+        stage = "enter fullscreen"
+        try:
+            browser.desktop.fullscreen()
+            wait_window("fullscreen")
+            stage = "open native Settings in fullscreen"
+            print("Fullscreen Settings entry", bounds(), flush=True)
+            window = browser.desktop.fullscreen_settings(browser, until)
+            stage = "filter fullscreen Settings"
+            browser.fill("Filter Settings", "Toolbar")
+            toolbar(browser, until, True)
+            stage = "hide the toolbar once"
+            browser.click(TOOLBAR + "Shown")
+            toolbar(browser, until, False)
+            browser.click("Close Settings")
+            stage = "exit fullscreen"
+            if sys.platform == "darwin":
+                browser.desktop.exit_fullscreen(browser, until, window, bounds)
+            else:
+                browser.desktop.fullscreen()
+            wait_window(previous)
+            stage = "verify the restored window"
+            open_layout(browser)
+            toolbar(browser, until, False)
+            native_toolbar(browser, until, False)
+            browser.check("one fullscreen toggle kept toolbar hidden after exit")
+        except Exception as error:
+            print(f"Fullscreen stage {stage} failed: {error}", flush=True)
+            try:
+                desktop = browser.desktop
+                labels = ("Create New", "Zan Menu", "Settings", "Filter Settings",
+                          TOOLBAR + "Shown", TOOLBAR + "Hidden", HOVER + "On", HOVER + "Off")
+                print("Fullscreen failure:", stage, bounds(), "focused fullscreen:", bool(desktop.fullscreen_focus()),
+                      "native address:", desktop.native_address_visible(),
+                      {label: len(desktop.find(label)) for label in labels}, flush=True)
+            except Exception as detail:
+                print(f"Could not inspect fullscreen controls: {detail}", flush=True)
+            raise

@@ -11,6 +11,7 @@ import time
 
 import websocket
 
+import layout
 from address_search import check_search, search_provider
 from crashpad import WIND_DOWN, environment, no_dumps, verify_handler
 from session_recovery import verify_recovery
@@ -44,7 +45,8 @@ def catalog(profile):
 
 
 class Browser:
-    def __init__(self, proc, profile, ws, desktop):
+    def __init__(self, proc, profile, ws, desktop, launch_title):
+        self.launch_title = launch_title
         self.proc, self.profile, self.ws, self.desktop = proc, profile, ws, desktop
         self.seq = 0
         self.gpu_pid = None
@@ -92,7 +94,7 @@ class Browser:
             return len(matches) == 1 and self.desktop.field_value(matches[0]) == value
         until("exact value in " + label, entered, self.proc)
 
-    def settings(self):
+    def open_settings(self):
         if sys.platform == "win32":
             # A newly activated Profile can have focus in its web contents.
             # Use the native sidebar rather than sending a shortcut to that page.
@@ -100,6 +102,9 @@ class Browser:
             self.click("Settings")
         else:
             self.desktop.settings()
+
+    def settings(self):
+        self.open_settings()
         self.fill("Filter Settings", "Profiles")
         self.control("New Profile Name")
 
@@ -180,6 +185,7 @@ def check_active_profile_path(browser, expected_id):
     # observed page alive until the disposable browser exits.
     browser.cdp("Target.detachFromTarget", sessionId=session)
     browser.settings()
+    return target
 
 
 def case_switch(browser, original):
@@ -217,7 +223,7 @@ def case_delete(browser, profile_id):
 
 
 @contextmanager
-def launch(exe, profile, lib, *, search_base=None):
+def launch(exe, profile, lib, *, search_base=None, profile_id=None, title="Profile smoke"):
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -236,7 +242,9 @@ def launch(exe, profile, lib, *, search_base=None):
                      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
     if lib:
         args.append("--zan-invar-lib=" + str(lib))
-    with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=environment(profile)) as proc:
+    if profile_id is not None:
+        args.append("--profile-directory=" + profile_id)
+    with subprocess.Popen([*args, layout.probe_url(title)], env=environment(profile)) as proc:
         ws = None
         browser = None
         failed = True
@@ -248,12 +256,13 @@ def launch(exe, profile, lib, *, search_base=None):
             ws = websocket.create_connection(f"ws://127.0.0.1:{port}{route}",
                                              timeout=8, suppress_origin=True)
             verify_handler(proc.pid, profile)
-            browser = Browser(proc, profile, ws, DesktopInput(proc.pid))
+            browser = Browser(proc, profile, ws, DesktopInput(proc.pid), title)
             browser.cdp("Target.setDiscoverTargets", discover=True)
             version = browser.cdp("Browser.getVersion")["product"].split("/")[-1]
             if version != Path("engine/VERSION").read_text().strip():
                 raise RuntimeError(f"Unexpected Chromium version: {version}")
-            browser.control("Address Bar")
+            # A saved top toolbar replaces the sidebar address button.
+            browser.control("Create New" if profile_id else "Address Bar")
             browser.check("startup")
             yield browser
             browser.cdp("Browser.close")
@@ -288,8 +297,76 @@ def mac_executable(app):
     return app / "Contents/MacOS" / info["CFBundleExecutable"]
 
 
+def check_member_pages(browser, host_target, active_target):
+    targets = browser.cdp("Target.getTargets")["targetInfos"]
+    if layout.probe_target(browser, targets) != host_target or active_target == host_target:
+        raise AssertionError("Expected the original host page and a separate member page")
+    if not any(t["type"] == "page" and t["targetId"] == active_target and t["url"] == "chrome://version/"
+               for t in targets):
+        raise AssertionError("The verified member page disappeared")
+
+
+def member_case(start, profile, until):
+    with start(profile_id="Default", title="Standalone A") as browser:
+        browser.settings()
+        original = until("original profile name",
+                         lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
+        member_id = case_create(browser)
+        browser.fill("Filter Settings", "Toolbar")
+        layout.set_toolbar(browser, until, True)
+        layout.open_layout(browser)
+        layout.set_toolbar(browser, until, False)
+    with start(profile_id=member_id, title="Standalone B") as browser:
+        layout.open_layout(browser)
+        layout.set_toolbar(browser, until, True)
+    with start(profile_id="Default", title="Route A") as browser:
+        layout.open_layout(browser)
+        layout.toolbar(browser, until, False)
+        layout.native_toolbar(browser, until, False)
+        host_target = layout.probe_target(browser)
+        for name, previous, shown in ((NAME, original, True), (original, NAME, False)):
+            browser.settings()
+            switch = "Switch to Profile " + name
+            browser.click(switch)
+            until("Profile switch", lambda: not browser.desktop.find(switch), browser.proc)
+            if not browser.desktop.find("Filter Settings"):
+                browser.settings()
+            browser.control("Switch to Profile " + previous)
+            active_target = check_active_profile_path(browser, member_id if shown else "Default")
+            if shown:
+                check_member_pages(browser, host_target, active_target)
+            browser.fill("Filter Settings", "Toolbar")
+            actual = layout.switch_value(browser, until, layout.TOOLBAR, "Shown", "Hidden")
+            if actual != shown:
+                raise AssertionError(f"active {name}: toolbar setting shown={actual}, expected {shown}")
+            print(f"active {name}: toolbar setting shown={actual}, expected {shown}", flush=True)
+            layout.native_toolbar(browser, until, False)
+            browser.check(f"active {name}: host address hidden")
+
+
+def layout_cases(exe, lib):
+    for name, run_case in (
+        ("restart", layout.restart_case),
+        ("fullscreen", layout.fullscreen_case),
+        ("member", member_case),
+    ):
+        began = time.monotonic()
+        print(f"Starting layout case: {name}", flush=True)
+        try:
+            with scratch("zan-layout-" + name + "-") as profile:
+                def start(profile_id="Default", title="Profile smoke"):
+                    return launch(exe, profile, lib, profile_id=profile_id, title=title)
+                run_case(start, profile, until)
+        except Exception as error:
+            print(f"Layout case {name} failed: {error}", flush=True)
+            raise
+        finally:
+            print(f"Layout case {name} took {time.monotonic() - began:.1f}s", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("profiles", "layout"), default="profiles")
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--ui", type=Path)
     parser.add_argument("--manifest", type=Path, default=Path("engine-manifest.json"))
@@ -315,6 +392,10 @@ def main():
           "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
           flush=True)
     start = time.monotonic()
+    if args.suite == "layout":
+        layout_cases(exe, lib)
+        print(f"Real layout gate passed in {time.monotonic() - start:.1f}s")
+        return
     verify_recovery(exe, lib, until)
     with scratch("zan-search-") as profile, search_provider() as provider:
         with launch(exe, profile, lib, search_base=provider[0]) as browser:

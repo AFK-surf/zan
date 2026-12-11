@@ -1,0 +1,313 @@
+"""Mock host counterexamples for the real-browser layout checks."""
+from pathlib import Path
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "real_browser"))
+import layout
+with mock.patch.dict(sys.modules, {"psutil": mock.Mock(), "websocket": mock.Mock(),
+                                   "ApplicationServices": mock.Mock(), "Quartz": mock.Mock()}):
+    import profiles
+    import mac
+
+
+def until(description, observe, proc):
+    for _ in range(3):
+        value = observe()
+        if value:
+            return value
+    raise AssertionError(description)
+
+
+class FullscreenExitTest(unittest.TestCase):
+    def setUp(self):
+        self.desktop = object.__new__(mac.DesktopInput)
+        self.desktop.app, self.desktop.pid = "app", 12
+        self.desktop.click = mock.Mock()
+        self.desktop.find = mock.Mock(return_value=[])
+        self.tree = {
+            "app": dict(AXFrontmost=True, AXMainWindow="main", AXFocusedWindow="main", AXMenuBar="bar"),
+            "main": dict(AXFullScreen=True), "other": dict(AXFullScreen=True),
+            "bar": dict(AXChildren=["view"]),
+            "view": dict(AXRole="AXMenuBarItem", AXTitle="View", AXEnabled=True, AXChildren=["menu"]),
+            "menu": dict(AXRole="AXMenu", AXChildren=["exit", "alternate"]),
+            "exit": dict(AXRole="AXMenuItem", AXTitle="Exit Full Screen", AXEnabled=True),
+            "alternate": dict(AXRole="AXMenuItem", AXTitle="Exit Full Screen", AXEnabled=True, AXHidden=True),
+        }
+        self.rect = dict(windowState="fullscreen", top=1, width=1024, height=767)
+        self.tick = 0
+
+    def run_exit(self, update=lambda tick: None, foreign=None):
+        def observe(description, predicate, proc):
+            for _ in range(10):
+                self.tick += 1
+                update(self.tick)
+                if predicate():
+                    return
+            raise RuntimeError("Timed out: " + description)
+
+        with mock.patch.object(mac, "attr", lambda node, key: self.tree[node].get(key)), \
+                mock.patch.object(mac.AX, "AXUIElementGetPid", lambda node, _: (0, 7 if node == foreign else 12)), \
+                mock.patch.object(layout, "time") as clock, mock.patch("builtins.print"):
+            clock.monotonic.side_effect = lambda: self.tick * .25
+            self.desktop.exit_fullscreen(mock.Mock(), observe, "main", self.rect.copy)
+
+    def test_waits_for_overlay_focus_geometry_and_dynamic_title_then_presses_once(self):
+        self.desktop.find.side_effect = lambda label: (self.tick == 1 and label == "Filter Settings"
+                                                      or self.tick == 2 and label == "Close Settings")
+        self.tree["exit"]["AXTitle"] = "Enter Full Screen"
+        presses = []
+        self.desktop.click.side_effect = lambda node: presses.append((node, self.tick))
+
+        def update(tick):
+            self.tree["app"]["AXFocusedWindow"] = "other" if tick == 3 else "main"
+            self.rect["height"] = 721 if tick == 4 else 767
+            if tick == 9:
+                self.tree["exit"]["AXTitle"] = "Exit Full Screen"
+
+        self.run_exit(update)
+        self.assertEqual(presses, [("view", 7), ("exit", 11)])
+
+    def test_view_menu_can_change_the_stable_fullscreen_bounds(self):
+        presses = []
+        self.desktop.click.side_effect = lambda node: presses.append((node, self.tick))
+
+        def update(tick):
+            if tick == 5:
+                self.rect.update(top=47, height=721)
+
+        self.run_exit(update)
+        self.assertEqual(presses, [("view", 3), ("exit", 7)])
+
+    def test_moving_bounds_under_view_never_press_exit(self):
+        def update(tick):
+            if self.desktop.click.called:
+                self.rect.update(top=tick, height=768 - tick)
+
+        with self.assertRaisesRegex(RuntimeError, "Exit Full Screen"):
+            self.run_exit(update)
+        self.desktop.click.assert_called_once_with("view")
+
+    def test_never_opens_view_for_missing_focus_or_another_window(self):
+        for change in (dict(AXFrontmost=False), dict(AXFocusedWindow=None),
+                       dict(AXFocusedWindow="other", AXMainWindow="other")):
+            with self.subTest(change=change), mock.patch.dict(self.tree["app"], change):
+                with self.assertRaisesRegex(RuntimeError, "original fullscreen window"):
+                    self.run_exit()
+                self.desktop.click.assert_not_called()
+
+    def test_missing_duplicate_hidden_disabled_or_foreign_exit_is_not_pressed(self):
+        for node, changes, foreign in (
+                ("menu", {"AXChildren": []}, None), ("alternate", {"AXHidden": False}, None),
+                ("menu", {"AXVisibleChildren": ["alternate"]}, None), ("exit", {"AXEnabled": False}, None),
+                ("exit", {"AXRole": "AXMenu"}, None), ("exit", {}, "exit"), ("view", {}, "view")):
+            with self.subTest(node=node, changes=changes, foreign=foreign), mock.patch.dict(self.tree[node], changes):
+                self.desktop.click.reset_mock()
+                with self.assertRaises(RuntimeError):
+                    self.run_exit(foreign=foreign)
+                self.assertEqual(self.desktop.click.call_args_list, [] if foreign == "view" else [mock.call("view")])
+
+    def test_focus_lost_after_view_opened_blocks_exit(self):
+        self.desktop.click.side_effect = lambda node: self.tree["app"].update(AXFrontmost=False)
+        with self.assertRaisesRegex(RuntimeError, "Exit Full Screen"):
+            self.run_exit()
+        self.desktop.click.assert_called_once_with("view")
+
+
+class LayoutTest(unittest.TestCase):
+    def test_filter_only_the_requested_settings_section(self):
+        browser = mock.Mock()
+        profiles.Browser.settings(browser)
+        self.assertEqual(browser.method_calls, [mock.call.open_settings(), mock.call.fill("Filter Settings", "Profiles"),
+                                                mock.call.control("New Profile Name")])
+        browser.reset_mock()
+        layout.open_layout(browser)
+        self.assertEqual(browser.method_calls, [mock.call.open_settings(), mock.call.fill("Filter Settings", "Toolbar")])
+
+    def test_member_settings_open_only_for_the_next_action(self):
+        launches = [mock.MagicMock() for _ in range(3)]
+        a, b, route = [launch.__enter__.return_value for launch in launches]
+        route.desktop.find.side_effect = lambda label: [1] if label == "Filter Settings" else []
+        switches = iter([True, False, True, True, False])
+
+        def value(browser, until, label, on, off, expected=None):
+            return next(switches) if expected is None else expected
+
+        with mock.patch.object(profiles, "catalog", return_value={"Default": {"name": "Home"}}), \
+                mock.patch.object(profiles, "case_create", return_value="Profile 1"), \
+                mock.patch.object(profiles, "check_active_profile_path"), mock.patch.object(profiles, "check_member_pages"), \
+                mock.patch.object(layout, "probe_target"), mock.patch.object(layout, "switch_value", value), \
+                mock.patch.object(layout, "wait_stable") as stable:
+            profiles.member_case(mock.Mock(side_effect=launches), "profile", until)
+        self.assertEqual(stable.call_count, 6)
+        close = mock.call.click("Close Settings")
+        toolbar = mock.call.fill("Filter Settings", "Toolbar")
+        self.assertEqual(a.method_calls, [mock.call.settings(), toolbar, close, mock.call.open_settings(), toolbar, close])
+        self.assertEqual(b.method_calls, [mock.call.open_settings(), toolbar, close])
+        actions = [c for c in route.method_calls if c[0] in ("settings", "open_settings", "fill", "click")]
+        self.assertEqual(actions, [
+            mock.call.open_settings(), toolbar, close,
+            mock.call.settings(), mock.call.click("Switch to Profile BrowserProfile"), toolbar, close,
+            mock.call.settings(), mock.call.click("Switch to Profile Home"), toolbar, close,
+        ])
+
+    def test_fullscreen_opens_hover_only_on_windows_and_leaves_settings_closed(self):
+        for platform in ("win32", "darwin"):
+            start = mock.MagicMock()
+            browser = start.return_value.__enter__.return_value
+            browser.cdp.return_value = {"bounds": {"windowState": "normal"}}
+            def value(browser, until, label, on, off, expected=None):
+                return label == layout.TOOLBAR if expected is None else expected
+
+            with mock.patch.object(sys, "platform", platform), mock.patch.object(layout, "probe_target"), \
+                    mock.patch.object(layout, "switch_value", value), mock.patch.object(layout, "wait_stable") as stable:
+                layout.fullscreen_case(start, "profile", until)
+            self.assertEqual(stable.call_count, 4)
+            actions = [c for c in browser.mock_calls if c[0] in (
+                "settings", "open_settings", "fill", "click", "desktop.fullscreen", "desktop.fullscreen_settings",
+                "desktop.exit_fullscreen")]
+            close = mock.call.click("Close Settings")
+            toolbar = mock.call.fill("Filter Settings", "Toolbar")
+            windowed = [mock.call.open_settings(), toolbar, close]
+            hover = [mock.call.open_settings(), toolbar, mock.call.click(layout.HOVER + "Off"), close]
+            leave = (mock.call.desktop.fullscreen() if platform == "win32" else
+                     mock.call.desktop.exit_fullscreen(browser, until, browser.desktop.fullscreen_settings.return_value,
+                                                       mock.ANY))
+            self.assertEqual(actions, windowed + (hover if platform == "win32" else []) + [
+                mock.call.desktop.fullscreen(), mock.call.desktop.fullscreen_settings(browser, until),
+                toolbar, mock.call.click(layout.TOOLBAR + "Shown"), close, leave,
+            ] + windowed)
+
+    def test_first_failure_skips_remaining_cases(self):
+        error = RuntimeError("fullscreen failure")
+        with mock.patch.object(layout, "restart_case"), mock.patch.object(
+                layout, "fullscreen_case", side_effect=error), mock.patch.object(profiles, "member_case") as member:
+            with self.assertRaises(RuntimeError) as caught:
+                profiles.layout_cases("zan", None)
+            self.assertIs(caught.exception, error)
+            member.assert_not_called()
+
+    def test_mac_menu_requires_one_enabled_entry_in_the_browser_process(self):
+        desktop = mock.Mock(app="browser", pid=12)
+        tree = {"browser": {"AXMenuBar": "bar"}, "bar": {"AXChildren": ["top"]},
+                "top": {"AXChildren": ["menu"]}, "menu": {"AXChildren": ["entry"]},
+                "entry": {"AXTitle": "Settings…", "AXEnabled": True}}
+        with mock.patch.object(mac, "attr", lambda node, key: tree[node].get(key)):
+            mac.AX.AXUIElementGetPid.return_value = (0, 12)
+            window = mac.DesktopInput.fullscreen_settings(desktop, mock.Mock(), until)
+            self.assertIs(window, desktop.fullscreen_focus.return_value)
+            self.assertEqual(desktop.click.call_args_list, [mock.call("top"), mock.call("entry")])
+            desktop.click.reset_mock()
+            for entries, enabled, pid in (([], True, 12), (["entry"] * 2, True, 12),
+                                          (["entry"], True, 9), (["entry"], False, 12)):
+                tree["menu"]["AXChildren"] = entries
+                tree["entry"]["AXEnabled"] = enabled
+                mac.AX.AXUIElementGetPid.return_value = (0, pid)
+                with self.assertRaises(RuntimeError):
+                    mac.DesktopInput.fullscreen_settings(desktop, mock.Mock(), until)
+                self.assertNotIn(mock.call("entry"), desktop.click.call_args_list)
+
+    def test_restart_uses_a_distinct_launch_title(self):
+        start = mock.MagicMock()
+        with mock.patch.object(layout, "change", return_value=(True, False, 600)), mock.patch.object(
+                layout, "verify_disk") as disk, mock.patch.object(layout, "verify_restart") as verify:
+            layout.restart_case(start, "profile", until)
+        self.assertEqual(start.call_args_list, [mock.call(), mock.call(title="Layout restart probe")])
+        disk.assert_called_once_with("profile", True, False, until)
+        verify.assert_called_once_with(start.return_value.__enter__.return_value, until, True, False, 600)
+
+    def test_viewport_tracks_the_original_document(self):
+        browser = mock.Mock(launch_title="Profile smoke")
+        target, loader = "page-a", "loader-1"
+        title = browser.launch_title
+        url = layout.probe_url(title)
+
+        def cdp(method, **params):
+            if method == "Target.getTargets":
+                return {"targetInfos": [dict(type="page", title=title, url=url, targetId=target)]}
+            if method == "Target.attachToTarget":
+                self.assertEqual(params["targetId"], target)
+                return {"sessionId": "session"}
+            if method == "Runtime.evaluate":
+                return {"result": {"value": [title, url, "visible"]}}
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"loaderId": loader}}}
+            if method == "Page.getLayoutMetrics":
+                return {"cssLayoutViewport": {"clientHeight": 600}}
+            self.assertEqual(method, "Target.detachFromTarget")
+
+        browser.cdp.side_effect = cdp
+        original, _ = layout.viewport(browser)
+        self.assertEqual(layout.viewport(browser, original), (original, 600))
+        for target, loader in (("page-b", "loader-1"), ("page-a", "loader-2")):
+            with self.assertRaisesRegex(AssertionError, "Expected document"):
+                layout.viewport(browser, original)
+            self.assertEqual(layout.viewport(browser)[0], (target, loader))
+
+    def test_restart_ignores_restored_pages_but_rejects_missing_or_duplicate_probe(self):
+        title = "Layout restart probe"
+        browser = mock.Mock(launch_title=title)
+        old = dict(type="page", title="Profile smoke", url=layout.probe_url("Profile smoke"), targetId="old")
+        probe = dict(type="page", title=title, url=layout.probe_url(title), targetId="new")
+        history = [old, dict(old, targetId="restored")]
+        for pages in (history + [probe], [probe] + history):
+            browser.cdp.return_value = {"targetInfos": pages}
+            self.assertEqual(layout.probe_target(browser), "new")
+        for pages in (history, [probe, dict(probe, targetId="duplicate")], [dict(probe, url=old["url"])]):
+            browser.cdp.return_value = {"targetInfos": pages}
+            with self.assertRaises(AssertionError):
+                layout.viewport(browser)
+
+    def test_member_pages_reject_replacements_and_stale_version_tabs(self):
+        browser = mock.Mock(launch_title="Route A")
+        host = dict(type="page", title="Route A", url=layout.probe_url("Route A"), targetId="host")
+        member = dict(type="page", title="Version", url="chrome://version/", targetId="member")
+        old = dict(member, targetId="old")
+        browser.cdp.return_value = {"targetInfos": [old, host, member]}
+        profiles.check_member_pages(browser, "host", "member")
+        for pages in ([old, host], [member, dict(host, targetId="other")], [host, member, dict(host, targetId="old")]):
+            browser.cdp.return_value = {"targetInfos": pages}
+            with self.assertRaises(AssertionError):
+                profiles.check_member_pages(browser, "host", "member")
+
+    def test_measurement_requires_the_same_visible_launch_document(self):
+        title = "Layout restart probe"
+        url = layout.probe_url(title)
+        visible = [title, url, "visible"]
+        for value, loader, error in ((visible, "loader-2", "reloaded"),
+                                     ([title, url, "hidden"], "loader-1", "visible launch"),
+                                     ([title, "data:text/html,wrong", "visible"], "loader-1", "visible launch"),
+                                     (["Profile smoke", url, "visible"], "loader-1", "visible launch")):
+            browser = mock.Mock(launch_title=title)
+            browser.cdp.side_effect = [
+                {"targetInfos": [dict(type="page", title=title, url=url, targetId="page-a")]},
+                {"sessionId": "session"},
+                {"result": {"value": visible}},
+                {"frameTree": {"frame": {"loaderId": "loader-1"}}},
+                {"cssLayoutViewport": {"clientHeight": 560}},
+                {"result": {"value": value}},
+                {"frameTree": {"frame": {"loaderId": loader}}},
+                {},
+            ]
+            with self.assertRaisesRegex(AssertionError, error):
+                layout.viewport(browser, ("page-a", "loader-1"))
+            browser.cdp.assert_called_with("Target.detachFromTarget", sessionId="session")
+
+    def test_restart_rejects_contradictory_switches(self):
+        browser = mock.Mock()
+        for duplicate in (layout.HOVER + "Off", layout.TOOLBAR + "Hidden", layout.TOOLBAR + "Shown"):
+            labels = [layout.HOVER + "On", layout.TOOLBAR + "Shown", duplicate]
+            browser.desktop.find.side_effect = lambda label: [item for item in labels if item == label]
+            with self.assertRaisesRegex(AssertionError, "exactly one"):
+                layout.verify_restart(browser, until, True, True, 600)
+
+    def test_toolbar_waits_for_one_matching_switch(self):
+        browser = mock.Mock()
+        browser.desktop.find.side_effect = [[], [1], [1], [1], [1], []]
+        layout.toolbar(browser, until, True)
+        self.assertEqual(browser.desktop.find.call_count, 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
