@@ -1293,7 +1293,7 @@ fn build_tab_row_by(
   let row_active_flag_c = signals::computed(fn(_prev) -> Bool { item_by().active })
   let row_url_c = signals::computed(fn(_prev) -> String { item_by().url })
   let row_loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
-  let row_audio_c = signals::computed(fn(_prev) -> Bool { item_by().playing_audio })
+  let row_audio_c = signals::computed(fn(_prev) -> Bool { let it = item_by(); it.playing_audio || it.muted })
   let row_pinned_c = signals::computed(fn(_prev) -> Bool { item_by().pinned })
   let row_unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
   let is_active = fn() -> Bool {
@@ -1639,10 +1639,8 @@ fn build_tab_row_by(
           .row(view::Live::Is(true))
           .padding(view::Live::By(fn() {
             let close_room = if closable.get() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
-            // (the speaker's 32pt button, laid over the row's end, left of the close button while that shows; at
-            // rest it ends at the row's edge, so the row's own SP_6 trailing padding is part of its 32pt)
-            let speaker_room = if row_audio_c.get() { if closable.get() { SP_32 } else { SP_32 - SP_6 } } else { SP_0 }
-            (SP_0, SP_0, close_room + speaker_room, SP_0)
+            // Icon-to-title spacing is 10pt normally. The audio button adds 22pt (6 + 24 + 2 - 10).
+            (if row_audio_c.get() { 22.0 } else { SP_0 }, SP_0, close_room, SP_0)
           }))
           let _ = tw.box(fn(fw : view::View) -> Unit {
             let _ = fw
@@ -1673,10 +1671,7 @@ fn build_tab_row_by(
       }
     })
 
-    // Playing / muted media: a real state, shown only while it holds. The speaker is its own button (Arc's): a press
-    // mutes that tab, or lets it play again, and never switches to it. It sits at the row's end, and moves left of
-    // the close button while that shows (a transform: the title's room is the only thing laid out again).
-    // (only the row being dragged lets it go: the others keep showing what plays while one moves)
+    // A sibling of the tab button so muting never selects or starts dragging the tab.
     slot.show(fn() {
       if !row_audio_c.get() {
         return false
@@ -1684,9 +1679,9 @@ fn build_tab_row_by(
       let tid = row_id_c.get()
       !dr.held_keyed.has(tid)
     }, fn(au_wrap : view::View) -> Unit {
+      let audio_x = lead + SP_8 + 4.0 / 3.0 + SP_16 + SP_6
       let _ = au_wrap
-      .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
-      .offset(view::Live::By(fn() { (if closable.get() { SP_0 - SP_32 } else { SP_0 }, SP_0) }))
+      .over(view::Live::Is(true), edges=(Some(audio_x), Some((SHELL_ROW_SLOT_H - SP_24) / 2.0), None, None))
       let _ = headless::button(
         au_wrap,
         fn() { (if item_by().muted { "Unmute " } else { "Mute " }) + tab_title() },
@@ -1696,7 +1691,7 @@ fn build_tab_row_by(
         },
         fn(ab : view::View, btn : headless::Button) -> Unit {
           let face_t = shell_fade(ab, fn() { btn.hovered() || btn.pressed() })
-          let _ = ab.width(view::Live::Is(Some(SP_32))).height(view::Live::Is(Some(SHELL_ROW_SLOT_H))).center()
+          let _ = ab.width(view::Live::Is(Some(SP_24))).height(view::Live::Is(Some(SP_24))).center()
           let _ = ab.box(fn(face : view::View) -> Unit {
             let _ = face
             .width(view::Live::Is(Some(SP_24)))
