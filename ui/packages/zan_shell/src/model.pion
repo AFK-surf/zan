@@ -150,6 +150,7 @@ pub fn OverlayState::closed() -> OverlayState {
 pub struct UpdateStatusState {
   pub state : String
   pub current_version : String
+  pub chromium_version : String
   pub available_version : String
   pub layer : String
   pub downloaded_bytes : Int64
@@ -164,6 +165,7 @@ pub fn UpdateStatusState::empty() -> UpdateStatusState {
   UpdateStatusState::{
     state: "idle",
     current_version: "",
+    chromium_version: "",
     available_version: "",
     layer: "",
     downloaded_bytes: 0L,
@@ -1079,6 +1081,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
   if !sj_eat(j, 123) { sj_skip_value(j, 0); return UpdateStatusState::empty() }
   let mut state = "idle"
   let mut current_version = ""
+  let mut chromium_version = ""
   let mut available_version = ""
   let mut layer = ""
   let mut downloaded_bytes = 0L
@@ -1092,6 +1095,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
     of = false
     if sj_key_eq(j, "state") { state = sj_read_str(j, "idle") }
     else if sj_key_eq(j, "currentVersion") { current_version = sj_read_str(j, "") }
+    else if sj_key_eq(j, "chromiumVersion") { chromium_version = sj_read_str(j, "") }
     else if sj_key_eq(j, "availableVersion") { available_version = sj_read_str(j, "") }
     else if sj_key_eq(j, "layer") { layer = sj_read_str(j, "") }
     else if sj_key_eq(j, "downloadedBytes") { downloaded_bytes = sj_read_int64(j, 0L) }
@@ -1103,7 +1107,7 @@ fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
     else { sj_skip_value(j, 0) }
   }
   UpdateStatusState::{
-    state, current_version, available_version, layer, downloaded_bytes,
+    state, current_version, chromium_version, available_version, layer, downloaded_bytes,
     full_archive_bytes, total_bytes, savings_percent, checked_at, message,
   }
 }

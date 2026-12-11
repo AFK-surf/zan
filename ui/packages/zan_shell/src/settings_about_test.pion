@@ -11,7 +11,7 @@ fn about_snapshot(dark : Bool, update_state : String, ov_scope~ : String = "abou
   let layer = if ready { "delta" } else { "" }
   let bytes = if ready { 18193000 } else { 0 }
   let message = if update_state == "error" { "Could not reach the update server." } else { "" }
-  "{\"windowId\":\"w-about\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"updateStatus\":{\"state\":\"\{update_state}\",\"currentVersion\":\"0.3.6\",\"availableVersion\":\"\{available}\",\"layer\":\"\{layer}\",\"downloadedBytes\":\{bytes},\"fullArchiveBytes\":220030000,\"savingsPercent\":\{if ready { 92 } else { 0 }},\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"\{message}\"},\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+  "{\"windowId\":\"w-about\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"activeUrl\":\"https://docs.example/\",\"sidebarWidth\":230,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"updateStatus\":{\"state\":\"\{update_state}\",\"currentVersion\":\"0.3.6\",\"chromiumVersion\":\"160.0.8195.19\",\"availableVersion\":\"\{available}\",\"layer\":\"\{layer}\",\"downloadedBytes\":\{bytes},\"fullArchiveBytes\":220030000,\"savingsPercent\":\{if ready { 92 } else { 0 }},\"checkedAt\":\"2026-12-09T11:00:00Z\",\"message\":\"\{message}\"},\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
 }
 
 /// Settings opened at About (`ov_scope`: "all" for Settings opened at large, on General) in a `w` by `h` window, its
@@ -377,4 +377,67 @@ test "An open Settings follows each new session's focus rule both ways: About ->
   tk.type_text("do")
   debug_assert(ks.tab_search_field.text() == "do", "Settings at About -> Tab Search: typing goes into Tab Search, got '\{ks.tab_search_field.text()}'")
   tk.dispose()
+}
+
+fn about_selected_face_y(t : ui::Tester, dark : Bool) -> Double {
+  let wash = shell_ui::shell_wash_strong(dark)
+  for d in t.drawn() {
+    // Allow minor opening scale transform on the first frame (32pt at rest).
+    if d.ground == wash && d.h >= 24.0 && d.h <= 36.0 && d.w > 100.0 {
+      return d.y
+    }
+  }
+  -1.0
+}
+
+test "Settings opened directly at About aligns the sidebar selected capsule with About on the first frame and at rest (Light+Dark)" {
+  let mut id = 18850
+  for dark in [false, true] {
+    let tag = if dark { "dark" } else { "light" }
+
+    // Case A: closed -> opened directly at scope="about" (real menu / Check for Updates flow).
+    id += 1
+    let store_a = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let ta = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_a) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    ta.draw()
+    store_a.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="about", seq=1, open=true)))
+    ta.frame(ms=16.0)
+    let (_, ay_first, _, _) = ta.get(view::Role::Button, label="About").rect
+    let face_first = about_selected_face_y(ta, dark)
+    debug_assert(
+      face_first >= 0.0 && (face_first - ay_first).abs() <= 1.0,
+      "\{tag} open-from-closed first frame: selected capsule y=\{face_first} must align with About row y=\{ay_first}",
+    )
+    ta.run_for(300.0)
+    ta.draw()
+    let (_, ay_rest, _, _) = ta.get(view::Role::Button, label="About").rect
+    let face_rest = about_selected_face_y(ta, dark)
+    debug_assert(
+      face_rest >= 0.0 && (face_rest - ay_rest).abs() <= 0.5,
+      "\{tag} open-from-closed at rest: selected capsule y=\{face_rest} must align with About row y=\{ay_rest}",
+    )
+    ta.dispose()
+
+    // Case B: mounted while snapshot is already open at scope="about".
+    id += 1
+    let store_b = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store_b.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="about", seq=1, open=true)))
+    let tb = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_b) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    tb.frame(ms=16.0)
+    let (_, by_first, _, _) = tb.get(view::Role::Button, label="About").rect
+    let b_face_first = about_selected_face_y(tb, dark)
+    debug_assert(
+      b_face_first >= 0.0 && (b_face_first - by_first).abs() <= 1.0,
+      "\{tag} initial-mount first frame: selected capsule y=\{b_face_first} must align with About row y=\{by_first}",
+    )
+    tb.run_for(300.0)
+    tb.draw()
+    let (_, by_rest, _, _) = tb.get(view::Role::Button, label="About").rect
+    let b_face_rest = about_selected_face_y(tb, dark)
+    debug_assert(
+      b_face_rest >= 0.0 && (b_face_rest - by_rest).abs() <= 0.5,
+      "\{tag} initial-mount at rest: selected capsule y=\{b_face_rest} must align with About row y=\{by_rest}",
+    )
+    tb.dispose()
+  }
 }

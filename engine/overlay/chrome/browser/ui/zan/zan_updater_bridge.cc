@@ -26,6 +26,7 @@
 #include <unistd.h>
 #endif
 #include "chrome/common/chrome_paths.h"
+#include "components/version_info/version_info.h"
 
 namespace zan {
 
@@ -414,6 +415,7 @@ base::DictValue UpdateStatusToDict(const UpdateStatusInfo& info) {
   base::DictValue d;
   d.Set("state", info.state);
   d.Set("currentVersion", info.current_version);
+  d.Set("chromiumVersion", std::string(version_info::GetVersionNumber()));
   d.Set("availableVersion", info.available_version);
   d.Set("layer", info.layer);
   d.Set("downloadedBytes", static_cast<double>(info.downloaded_bytes));

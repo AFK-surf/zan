@@ -2049,7 +2049,7 @@ fn ov_update_status_label(u : UpdateStatusState) -> String {
 }
 
 fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q : () -> String) -> Unit {
-  let kw = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version changelog release notes what's new whats new"
+  let kw = "local diagnostics; preview export; diagnostics diagnostic export slow frames about software update updates check restart download version chromium changelog release notes what's new whats new"
   let status_label = fn() -> String {
     ov_update_status_label(store.update_status.get())
   }
@@ -2081,6 +2081,11 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
       "Zan keeps itself up to date in the background."
     }
   }
+  let stack_chromium = fn() -> Bool {
+    let _ = parent.laid_size_told()
+    let ww = parent.window_w()
+    ww > 96.0 && ww < 700.0
+  }
   shell_ui::shell_settings_group_dyn(
     parent,
     "Software Update",
@@ -2099,13 +2104,37 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             lines={1}
             color_by=>{lg::surface_in(tr).ink_secondary}
             text_by=>{
-              let v = store.update_status.get().current_version
-              if v != "" { "v" + v } else { "Development" }
+              let u = store.update_status.get()
+              let base = if u.current_version != "" { "v" + u.current_version } else { "Development" }
+              if !stack_chromium() && u.chromium_version != "" {
+                base + " (Chromium " + u.chromium_version + ")"
+              } else {
+                base
+              }
             }
           />
         },
         group=0,
       )
+      g.show(fn() { stack_chromium() && store.update_status.get().chromium_version != "" }, at_once=true, fn(cr_wrap : view::View) -> Unit {
+        let _ = cr_wrap.gap(view::Live::Is(0.0))
+        shell_ui::shell_settings_rule(cr_wrap)
+        shell_ui::shell_settings_row(
+          cr_wrap,
+          "globe",
+          "Chromium",
+          fn(tr : view::View) -> Unit {
+            let _ = <ui::Text
+              in={tr}
+              size={13.0}
+              lines={1}
+              color_by=>{lg::surface_in(tr).ink_secondary}
+              text_by=>{store.update_status.get().chromium_version}
+            />
+          },
+          group=0,
+        )
+      })
       shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(
         g,
@@ -2843,8 +2872,46 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
   )
 
   // 4. Zan Tahoe Settings panel (`intent == "settings"`).
-  let settings_tab = signals::signal(shell_ui::SETTINGS_TAB_GENERAL)
+  let settings_tab = signals::signal(
+    if store.overlay_intent.untracked() == "settings" &&
+       store.overlay_scope.untracked() == "about" {
+      shell_ui::SETTINGS_TAB_ABOUT
+    } else {
+      shell_ui::SETTINGS_TAB_GENERAL
+    },
+  )
   let settings_filter = ui::Field::new()
+  // Sync Settings tab and inline sub-forms BEFORE `build_settings_panel` mounts
+  // `sp_sliding_face`, so opening directly to `scope == "about"` lands flush on
+  // the About row on the very first frame (no 120ms slide from General).
+  root.reacts(
+    fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.active_profile_id.get()) },
+    fn(triple : (Bool, Int, String)) -> Unit {
+      let (open, _seq, _pid) = triple
+      if !open {
+        signals::untracked(fn() -> Unit {
+          reset_field_clean(settings_filter, "")
+        })
+        return
+      }
+      if store.overlay_intent.untracked() == "settings" {
+        signals::untracked(fn() -> Unit {
+          reset_field_clean(settings_filter, "")
+          let want_tab = if store.overlay_scope.untracked() == "about" {
+            shell_ui::SETTINGS_TAB_ABOUT
+          } else {
+            shell_ui::SETTINGS_TAB_GENERAL
+          }
+          if settings_tab.untracked() != want_tab {
+            settings_tab.set(want_tab)
+          }
+          reset_field_clean(store.new_folder_field, "")
+          ov_clear_settings_submodes(store)
+        })
+      }
+    },
+    at_start=true,
+  )
   root.reacts(
     fn() { (settings_tab.get(), settings_filter.text(), store.is_off_the_record.get()) },
     fn(state : (Int, String, Bool)) -> Unit {
@@ -2952,49 +3019,29 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     }),
   )
 
-  // Re-focus and select-all whenever a palette opens or receives a fresh overlay `seq`
-  // (placed AFTER all overlay builders so `ui::field` nodes are already mounted).
-  // Reopening Settings resets stale filter queries, tab selection, and inline sub-forms.
+  // Re-focus and select-all whenever a non-Settings palette opens or receives a fresh
+  // overlay `seq` (placed AFTER all overlay builders so `ui::field` nodes are already mounted).
   root.reacts(
     fn() { (store.overlay_open.get(), store.overlay_seq.get(), store.active_profile_id.get()) },
     fn(triple : (Bool, Int, String)) -> Unit {
       let (open, _seq, _pid) = triple
-      if !open {
-        signals::untracked(fn() -> Unit {
-          reset_field_clean(settings_filter, "")
-        })
+      if !open || store.overlay_intent.untracked() == "settings" {
         return
       }
-      if store.overlay_intent.untracked() == "settings" {
-        signals::untracked(fn() -> Unit {
-          reset_field_clean(settings_filter, "")
-          let want_tab = if store.overlay_scope.untracked() == "about" {
-            shell_ui::SETTINGS_TAB_ABOUT
-          } else {
-            shell_ui::SETTINGS_TAB_GENERAL
-          }
-          if settings_tab.untracked() != want_tab {
-            settings_tab.set(want_tab)
-          }
-          reset_field_clean(store.new_folder_field, "")
-          ov_clear_settings_submodes(store)
-        })
-      } else {
-        signals::untracked(fn() -> Unit {
-          reset_field_clean(settings_filter, "")
-          let f = store.active_overlay_field()
-          f.focus()
-          let cur = f.text()
-          if cur.length() > 0 {
-            f.set_selection(0, utf16_code_unit_len(cur))
-          }
-          let intent_now = store.overlay_intent.untracked()
-          let scope_now = store.overlay_scope.untracked()
-          if scope_now != "tabs" && (intent_now == "navigate" || intent_now == "newTab") {
-            ov_request_omnibox(store, cur)
-          }
-        })
-      }
+      signals::untracked(fn() -> Unit {
+        reset_field_clean(settings_filter, "")
+        let f = store.active_overlay_field()
+        f.focus()
+        let cur = f.text()
+        if cur.length() > 0 {
+          f.set_selection(0, utf16_code_unit_len(cur))
+        }
+        let intent_now = store.overlay_intent.untracked()
+        let scope_now = store.overlay_scope.untracked()
+        if scope_now != "tabs" && (intent_now == "navigate" || intent_now == "newTab") {
+          ov_request_omnibox(store, cur)
+        }
+      })
     },
     at_start=true,
   )
