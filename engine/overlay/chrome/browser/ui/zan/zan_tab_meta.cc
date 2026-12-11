@@ -221,38 +221,11 @@ bool SetTabMuted(content::WebContents* wc, bool muted) {
   return true;
 }
 
-bool SetTabZoom(content::WebContents* wc, int percent) {
-  if (!wc) {
-    return false;
-  }
-  auto* zoom_ctrl = zoom::ZoomController::FromWebContents(wc);
-  if (!zoom_ctrl) {
-    return false;
-  }
-  if (percent <= 0 || percent == 100) {
-    return zoom_ctrl->SetZoomLevel(0.0);
-  }
-  const double factor = std::clamp(percent, 25, 500) / 100.0;
-  return zoom_ctrl->SetZoomLevel(blink::ZoomFactorToZoomLevel(factor));
-}
-
 bool DuplicateTabAtIndex(BrowserWindowInterface* browser, int index) {
   if (!browser || index < 0 || !chrome::CanDuplicateTabAt(browser, index)) {
     return false;
   }
   return chrome::DuplicateTabAt(browser, index) != nullptr;
-}
-
-bool DiscardTabContents(content::WebContents* wc) {
-  if (!wc) {
-    return false;
-  }
-  auto* lifecycle =
-      resource_coordinator::TabLifecycleUnitExternal::FromWebContents(wc);
-  if (!lifecycle) {
-    return false;
-  }
-  return lifecycle->DiscardTab(::mojom::LifecycleUnitDiscardReason::EXTERNAL);
 }
 
 }  // namespace zan

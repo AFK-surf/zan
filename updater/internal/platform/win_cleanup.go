@@ -35,14 +35,6 @@ type winActivateHooks struct {
 	updateRegistry func(instDir, targetDir, version string)
 }
 
-func isSymlinkPath(p string) (bool, error) {
-	fi, err := os.Lstat(p)
-	if err != nil {
-		return false, err
-	}
-	return fi.Mode()&os.ModeSymlink != 0, nil
-}
-
 // swapRunningWindowsExe replaces dstExe with newExe using rename-to-.old so a
 // running executable can be swapped on Windows. It returns a transaction-scoped
 // undo callback ONLY when dstExe was actually modified (so a no-op identical
