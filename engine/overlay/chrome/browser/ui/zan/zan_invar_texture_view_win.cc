@@ -75,32 +75,36 @@ ZanInvarTextureViewWin::~ZanInvarTextureViewWin() {
   UnbindContextProvider();
 }
 
+bool ZanInvarTextureViewWin::AttachInvarSurfaceWithLuid(uint32_t low,
+                                                        int32_t high) {
+  auto* loader = ZanInvarLoader::Get();
+  if (!loader->is_loaded() || !loader->attach_texture()) return false;
+  const double scale = CurrentScaleFactor();
+  const int32_t pw = ScalePx(width(), scale), ph = ScalePx(height(), scale);
+  ZanInvarTextureVtable vt = {};
+  vt.struct_size = sizeof(vt);
+  vt.base.struct_size = sizeof(vt.base);
+  vt.on_texture_ready = &ZanInvarTextureViewWin::OnInvarTextureReadyThunk;
+  surface_id_ = loader->attach_texture()(
+      surface_kind_.data(), static_cast<uint32_t>(surface_kind_.size()), pw, ph,
+      scale, /*clear_bg=*/1, low, high, &vt, this);
+  return surface_id_ > 0;
+}
+
 bool ZanInvarTextureViewWin::AttachIfSupported() {
   if (surface_id_ > 0) return true;
   auto* loader = ZanInvarLoader::Get();
   if (!loader->EnsureLoaded() || !loader->HasTextureSurfaceSupport()) return false;
-  const double scale = CurrentScaleFactor();
-  const int32_t pw = ScalePx(width(), scale), ph = ScalePx(height(), scale);
   struct Ops {
     ZanInvarTextureViewWin* self;
-    ZanInvarLoader* loader;
-    int32_t pw, ph;
-    double scale;
     void BindContextProvider() { self->BindContextProvider(); }
     void UnbindContextProvider() { self->UnbindContextProvider(); }
     bool IsContextReady() const { return self->IsContextReady(); }
     LuidSnapshot QueryChromiumLuid() const { return QueryChromiumHardwareLuid(); }
     bool AttachWithLuid(uint32_t low, int32_t high) {
-      ZanInvarTextureVtable vt = {};
-      vt.struct_size = sizeof(vt);
-      vt.base.struct_size = sizeof(vt.base);
-      vt.on_texture_ready = &ZanInvarTextureViewWin::OnInvarTextureReadyThunk;
-      self->surface_id_ = loader->attach_texture()(
-          self->surface_kind_.data(), static_cast<uint32_t>(self->surface_kind_.size()),
-          pw, ph, scale, /*clear_bg=*/1, low, high, &vt, self);
-      return self->surface_id_ > 0;
+      return self->AttachInvarSurfaceWithLuid(low, high);
     }
-  } ops{this, loader, pw, ph, scale};
+  } ops{this};
   if (!BindAndVerifyAdapterBeforeAttach(ops)) {
     LOG(WARNING) << "[zan-tex] attach rejected (context/LUID/WARP); legacy";
     return false;
@@ -113,21 +117,27 @@ bool ZanInvarTextureViewWin::AttachIfSupported() {
 }
 
 void ZanInvarTextureViewWin::PushSnapshot(const std::string& payload) {
+  last_snapshot_ = payload;
   auto* l = ZanInvarLoader::Get();
   if (surface_id_ <= 0 || !l->is_loaded() || !l->push_snapshot()) return;
   l->push_snapshot()(surface_id_, payload.data(), static_cast<uint32_t>(payload.size()));
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 }
 
-void ZanInvarTextureViewWin::Detach() {
-  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
-  ClearLayerTexture();
-  slots_.Clear();
+void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
   if (surface_id_ > 0) {
     const int32_t sid = surface_id_;
     surface_id_ = 0;
     if (auto* l = ZanInvarLoader::Get(); l->is_loaded() && l->detach()) l->detach()(sid);
   }
+}
+
+void ZanInvarTextureViewWin::Detach() {
+  StopRecoveryTimer();
+  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+  ClearLayerTexture();
+  slots_.Clear();
+  DetachInvarSurfaceOnly();
 }
 
 void ZanInvarTextureViewWin::OnBoundsChanged(const gfx::Rect&) { SyncTextureSize(); }
@@ -162,17 +172,63 @@ void ZanInvarTextureViewWin::BindContextProvider() {
   if (context_provider_) return;
   views::Widget* w = GetWidget();
   ui::Compositor* c = w ? w->GetCompositor() : nullptr;
-  if (c && c->context_factory())
+  if (c && c->context_factory()) {
     context_provider_ = c->context_factory()->SharedMainThreadRasterContextProvider();
+    if (context_provider_) {
+      context_provider_->AddObserver(this);
+      observing_context_ = true;
+    }
+  }
 }
-void ZanInvarTextureViewWin::UnbindContextProvider() { context_provider_.reset(); }
+void ZanInvarTextureViewWin::UnbindContextProvider() {
+  if (context_provider_ && observing_context_) context_provider_->RemoveObserver(this);
+  observing_context_ = false;
+  context_provider_.reset();
+}
 void ZanInvarTextureViewWin::ClearLayerTexture() {
+  InvalidatePendingPresentations(recovery_);
   if (layer() && layer()->type() == ui::LAYER_WITH_EXTERNAL_TEXTURE)
     layer()->AsWithExternalTexture()->ClearTexture();
 }
-void ZanInvarTextureViewWin::RetireAfterResourceLost() {
-  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+void ZanInvarTextureViewWin::UnbindLostProvider() {
+  UnbindContextProvider();
   ClearLayerTexture();
+  // Retire the dead Invar surface so recovery allocates a fresh 3-slot ring.
+  DetachInvarSurfaceOnly();
+}
+void ZanInvarTextureViewWin::StartRecoveryTimer(int delay_ms) {
+  recovery_timer_.Start(FROM_HERE, base::Milliseconds(delay_ms), this,
+                        &ZanInvarTextureViewWin::AttemptRecovery);
+}
+void ZanInvarTextureViewWin::StopRecoveryTimer() { recovery_timer_.Stop(); }
+void ZanInvarTextureViewWin::OnContextLost() {
+  struct Ops {
+    ZanInvarTextureViewWin* v;
+    void UnbindLostProvider() { v->UnbindLostProvider(); }
+    void StopRecoveryTimer() { v->StopRecoveryTimer(); }
+    void StartRecoveryTimer(int ms) { v->StartRecoveryTimer(ms); }
+  } ops{this};
+  HandleContextLostForEpoch(slots_, recovery_, recovery_.context_epoch, ops);
+  if (recovery_.halted) ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+}
+void ZanInvarTextureViewWin::AttemptRecovery() {
+  struct Ops {
+    ZanInvarTextureViewWin* v;
+    void UnbindLostProvider() { v->UnbindLostProvider(); }
+    void StopRecoveryTimer() { v->StopRecoveryTimer(); }
+    void StartRecoveryTimer(int ms) { v->StartRecoveryTimer(ms); }
+    void BindContextProvider() { v->BindContextProvider(); }
+    void UnbindContextProvider() { v->UnbindContextProvider(); }
+    bool IsContextReady() const { return v->IsContextReady(); }
+    LuidSnapshot QueryChromiumLuid() const { return QueryChromiumHardwareLuid(); }
+    bool AttachWithLuid(uint32_t low, int32_t high) { return v->AttachInvarSurfaceWithLuid(low, high); }
+    void RequestInvarRedraw() {
+      if (!v->last_snapshot_.empty()) v->PushSnapshot(v->last_snapshot_);
+      else ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(v));
+    }
+  } ops{this};
+  AttemptBoundedRecovery(slots_, recovery_, ops);
+  if (recovery_.halted) ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
 }
 double ZanInvarTextureViewWin::CurrentScaleFactor() const {
   const views::Widget* w = GetWidget();
@@ -185,13 +241,16 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
     void* host_ctx, int32_t sid, int32_t slot, void* nt_handle, uint64_t gen,
     int32_t pw, int32_t ph, uint64_t serial) {
   auto* self = static_cast<ZanInvarTextureViewWin*>(host_ctx);
-  if (!self || self->surface_id_ != sid) {
+  if (!self || self->surface_id_ != sid || self->recovery_.halted ||
+      self->recovery_.needs_rebind) {
     ReleaseSlotViaLoader({sid, slot, gen, serial});
     return;
   }
   const base::TimeTicks ready_ts = base::TimeTicks::Now();
+  const uint64_t submitted_epoch = self->recovery_.context_epoch;
   struct Ops {
     ZanInvarTextureViewWin* self;
+    uint64_t epoch;
     bool IsContextReady() const { return self->IsContextReady(); }
     void ReleaseInvarSlot(const TextureFrameQuad& q) { ReleaseSlotViaLoader(q); }
     scoped_refptr<gpu::ClientSharedImage> ImportSharedTexture(
@@ -205,8 +264,18 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
                                 gfx::ColorSpace::CreateSRGB(), kTopLeft_GrSurfaceOrigin,
                                 kPremul_SkAlphaType, gpu::SHARED_IMAGE_USAGE_DISPLAY_READ,
                                 "ZanInvarSharedTexture");
-      return self->context_provider_->SharedImageInterface()->CreateSharedImage(
+      auto si = self->context_provider_->SharedImageInterface()->CreateSharedImage(
           info, std::move(gmb));
+      if (!si && !self->recovery_.ever_presented) {
+        struct HaltOps {
+          ZanInvarTextureViewWin* v;
+          void StopRecoveryTimer() { v->StopRecoveryTimer(); }
+          void UnbindLostProvider() { v->UnbindLostProvider(); }
+        } h_ops{self};
+        HaltTextureSurface(self->slots_, self->recovery_, h_ops);
+        ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(self));
+      }
+      return si;
     }
     void SubmitAndSchedulePaint(const scoped_refptr<gpu::ClientSharedImage>& si,
                                 const TextureFrameQuad& q, int32_t dw, int32_t dh) {
@@ -226,57 +295,62 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
               [](scoped_refptr<gpu::ClientSharedImage> held,
                  scoped_refptr<viz::RasterContextProvider> prov,
                  base::WeakPtr<ZanInvarTextureViewWin> weak_self,
-                 TextureFrameQuad quad, const gpu::SyncToken& tok,
-                 bool is_lost) {
+                 uint64_t frame_epoch, TextureFrameQuad quad,
+                 const gpu::SyncToken& tok, bool is_lost) {
                 if (tok.HasData()) {
                   held->EndDisplayCompositorAccess(tok);
                   held->UpdateDestructionSyncToken(tok);
                 }
-                using WinSlotLease =
-                    SlotLease<scoped_refptr<gpu::ClientSharedImage>,
-                              void (*)(const TextureFrameQuad&)>;
+                using WinSlotLease = SlotLease<scoped_refptr<gpu::ClientSharedImage>,
+                                               void (*)(const TextureFrameQuad&)>;
                 struct DeferOps {
-                  ZanInvarTextureViewWin* view;
-                  viz::RasterContextProvider* provider;
-                  const gpu::SyncToken& token;
-                  void OnRetiredAfterLost() {
-                    if (view) view->RetireAfterResourceLost();
-                  }
-                  bool CanSignalSyncToken() const {
-                    return provider && !provider->IsLost() &&
-                           provider->ContextSupport() != nullptr;
-                  }
+                  ZanInvarTextureViewWin* v;
+                  viz::RasterContextProvider* p;
+                  const gpu::SyncToken& t;
+                  void OnRetiredAfterLost() {}
+                  void UnbindLostProvider() { if (v) v->UnbindLostProvider(); }
+                  void StopRecoveryTimer() { if (v) v->StopRecoveryTimer(); }
+                  void StartRecoveryTimer(int ms) { if (v) v->StartRecoveryTimer(ms); }
+                  bool CanSignalSyncToken() const { return p && !p->IsLost() && p->ContextSupport(); }
                   void SignalSyncToken(WinSlotLease lease) {
-                    // Closure owns ONLY `lease` (never `provider` or `view`).
-                    provider->ContextSupport()->SignalSyncToken(
-                        token,
-                        base::BindOnce([](WinSlotLease) {}, std::move(lease)));
+                    p->ContextSupport()->SignalSyncToken(t, base::BindOnce([](WinSlotLease) {}, std::move(lease)));
                   }
                 } d_ops{weak_self.get(), prov.get(), tok};
                 CompleteOrDeferTextureRelease(
                     weak_self ? &weak_self->slots_ : nullptr, std::move(held),
-                    quad, tok.HasData(), is_lost, &ReleaseSlotViaLoader, d_ops);
+                    quad, tok.HasData(), is_lost, &ReleaseSlotViaLoader, d_ops,
+                    weak_self ? &weak_self->recovery_ : nullptr, frame_epoch);
+                if (weak_self && weak_self->recovery_.halted)
+                  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(weak_self.get()));
               },
-              si, self->context_provider_, self->weak_factory_.GetWeakPtr(), q),
+              si, self->context_provider_, self->weak_factory_.GetWeakPtr(), epoch, q),
           gfx::Size(dw, dh));
+      self->recovery_.has_active_layer_resource = true;
       // SchedulePaint ONLY when Invar delivers a new frame (0 idle redraws).
       self->layer()->SchedulePaint(gfx::Rect(0, 0, dw, dh));
     }
-  } ops{self};
+  } ops{self, submitted_epoch};
   const bool ok = HandleTextureFrameReady(
       self->slots_,
       TextureFrameDesc{sid, slot, reinterpret_cast<uintptr_t>(nt_handle), gen, pw, ph,
                        serial, std::max(1, self->width()), std::max(1, self->height())},
       ops);
-  if (self->surface_kind_ == "tex_probe" && ok) {
+  if (ok) {
+    const uint64_t pres_gen = self->recovery_.presentation_gen;
     if (views::Widget* w = self->GetWidget(); w && w->GetCompositor()) {
       w->GetCompositor()->RequestSuccessfulPresentationTimeForNextFrame(base::BindOnce(
-          [](uint64_t s, base::TimeTicks t, const viz::FrameTimingDetails& d) {
-            LOG(INFO) << "[zan-tex-probe] next_present serial=" << s
-                      << " next_present_after_ready_us="
-                      << (d.presentation_feedback.timestamp - t).InMicroseconds();
+          [](base::WeakPtr<ZanInvarTextureViewWin> weak_self, uint64_t ep,
+             uint64_t pg, bool log_probe, uint64_t s, base::TimeTicks t,
+             const viz::FrameTimingDetails& d) {
+            if (weak_self) MarkPresentedForEpoch(weak_self->recovery_, ep, pg);
+            if (log_probe) {
+              LOG(INFO) << "[zan-tex-probe] next_present serial=" << s
+                        << " next_present_after_ready_us="
+                        << (d.presentation_feedback.timestamp - t).InMicroseconds();
+            }
           },
-          serial, ready_ts));
+          self->weak_factory_.GetWeakPtr(), submitted_epoch, pres_gen,
+          self->surface_kind_ == "tex_probe", serial, ready_ts));
     }
   }
 }

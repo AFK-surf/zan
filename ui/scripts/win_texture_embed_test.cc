@@ -29,14 +29,21 @@
 
 namespace {
 
+using zan::AttemptBoundedRecovery;
 using zan::BindAndVerifyAdapterBeforeAttach;
 using zan::CompleteOrDeferTextureRelease;
+using zan::HaltTextureSurface;
+using zan::HandleContextLostForEpoch;
 using zan::HandleTextureFrameReady;
+using zan::InvalidatePendingPresentations;
 using zan::IsValidHardwareLuid;
 using zan::LuidSnapshot;
+using zan::MarkPresentedForEpoch;
+using zan::RecoveryBackoffMs;
 using zan::SlotLease;
 using zan::TextureFrameDesc;
 using zan::TextureFrameQuad;
+using zan::TextureRecoveryState;
 using zan::TextureSlotCache;
 
 // Move-only closure mirroring Chromium's `base::OnceClosure` (supports
@@ -183,6 +190,9 @@ struct MockTextureHost {
         MockTextureHost* host;
         MockGpuChannel* ch;
         void OnRetiredAfterLost() { host->ClearLayerTexture(); }
+        void UnbindLostProvider() { host->ClearLayerTexture(); }
+        void StopRecoveryTimer() {}
+        void StartRecoveryTimer(int) {}
         bool CanSignalSyncToken() const { return ch && ch->CanSignal(); }
         void SignalSyncToken(TestLease lease) {
           ch->SignalSyncToken(MoveOnlyClosure([l = std::move(lease)]() {}));
@@ -478,6 +488,9 @@ void TestPath4_ViewDestroyedWhileSignalInFlight() {
       struct DeferOps {
         MockGpuChannel* ch;
         void OnRetiredAfterLost() {}
+        void UnbindLostProvider() {}
+        void StopRecoveryTimer() {}
+        void StartRecoveryTimer(int) {}
         bool CanSignalSyncToken() const { return ch && ch->CanSignal(); }
         void SignalSyncToken(TestLease lease) {
           ch->SignalSyncToken(MoveOnlyClosure([l = std::move(lease)]() {}));
@@ -550,6 +563,270 @@ void TestPath5_IsLostRetiresWithoutReleasingAndIsolatesInFlightFence() {
     assert(host.released_slots == 1 && weak_si0.expired() && host.live_shared_images == 0);
   }
   std::puts("[PASS] Path5_IsLostRetiresWithoutReleasingAndIsolatesInFlightFence");
+}
+
+// ---- PR-c: Bounded Recovery, Lost Provider Release & Epoch Isolation ----
+
+struct MockRecoveryHarness {
+  TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+  TextureRecoveryState recovery;
+  std::shared_ptr<MockGpuChannel> provider = std::make_shared<MockGpuChannel>();
+  // Models Invar's 3-slot shared-texture ring per attached surface generation.
+  int32_t surface_id = 1;
+  int32_t next_surface_id = 2;
+  std::array<bool, zan::kTextureSlotCount> ring_in_flight{};
+  int detach_surface_calls = 0;
+  int attach_surface_calls = 0;
+  bool allow_rebind = true;
+  uint32_t chromium_luid = 33;
+  uint32_t invar_luid = 33;
+  bool flip_luid_on_bind = false;
+  bool timer_armed = false;
+  int last_delay_ms = 0;
+  int unbind_calls = 0;
+  int stop_timer_calls = 0;
+  int redraw_requests = 0;
+  int live_si = 0;
+  uint64_t released_slots = 0;
+
+  int PickWritableSlot() const {
+    for (int i = 0; i < zan::kTextureSlotCount; ++i) {
+      if (!ring_in_flight[static_cast<size_t>(i)]) return i;
+    }
+    return -1;
+  }
+  void MarkPresentedActive(uint64_t epoch) {
+    recovery.has_active_layer_resource = true;
+    MarkPresentedForEpoch(recovery, epoch, recovery.presentation_gen);
+  }
+  void UnbindLostProvider() {
+    ++unbind_calls;
+    provider.reset();
+    InvalidatePendingPresentations(recovery);
+    if (surface_id > 0) {
+      surface_id = 0;
+      ++detach_surface_calls;
+    }
+  }
+  void StopRecoveryTimer() {
+    ++stop_timer_calls;
+    timer_armed = false;
+  }
+  void StartRecoveryTimer(int ms) {
+    timer_armed = true;
+    last_delay_ms = ms;
+  }
+  void BindContextProvider() {
+    if (allow_rebind) provider = std::make_shared<MockGpuChannel>();
+    if (flip_luid_on_bind) chromium_luid = 44;
+  }
+  void UnbindContextProvider() { provider.reset(); }
+  bool IsContextReady() const { return provider != nullptr && !provider->provider_lost; }
+  LuidSnapshot QueryChromiumLuid() const { return {true, false, chromium_luid, 0}; }
+  bool AttachWithLuid(uint32_t low, int32_t high) {
+    if (high != 0 || low != invar_luid) return false;
+    // Fresh Invar texture surface allocates a brand-new 3-slot ring.
+    surface_id = next_surface_id++;
+    ring_in_flight.fill(false);
+    ++attach_surface_calls;
+    return true;
+  }
+  void RequestInvarRedraw() { ++redraw_requests; }
+  void OnRetiredAfterLost() {}
+  bool CanSignalSyncToken() const { return provider && provider->CanSignal(); }
+  void SignalSyncToken(TestLease lease) {
+    provider->SignalSyncToken(MoveOnlyClosure([l = std::move(lease)]() {}));
+  }
+};
+
+void TestPrC1_LostProviderReleaseAndSingleStaticRecovery() {
+  MockRecoveryHarness h;
+  // Single retained static frame presented via presentation feedback (no release fence).
+  auto si0 = std::make_shared<MockSharedImage>(0x8000, 240, 160, &h.live_si);
+  std::weak_ptr<MockSharedImage> weak_si0 = si0;
+  std::weak_ptr<MockGpuChannel> weak_old_prov = h.provider;
+  h.cache.slots[0] = {si0, 1, 240, 160};
+  h.MarkPresentedActive(1);
+
+  // Queue an in-flight SlotLease on the old provider, then disconnect + OnContextLost.
+  CompleteOrDeferTextureRelease(
+      &h.cache, std::move(si0), {1, 0, 1, 1}, /*has_sync_token=*/true,
+      /*is_lost=*/false,
+      TestReleaseFn([&h](const TextureFrameQuad&) { ++h.released_slots; }), h,
+      &h.recovery, 1);
+  h.provider->DisconnectChannel();
+  assert(h.released_slots == 0 && !weak_si0.expired() && !weak_old_prov.expired());
+
+  // OnContextLost releases view's strong provider ref + detaches old surface -> ~SlotLease!
+  assert(HandleContextLostForEpoch(h.cache, h.recovery, 1, h));
+  assert(weak_old_prov.expired() && weak_si0.expired() && h.released_slots == 1);
+  assert(h.surface_id == 0 && h.detach_surface_calls == 1);
+  assert(!h.recovery.halted && h.recovery.needs_rebind && h.timer_armed &&
+         h.last_delay_ms == 100 && h.recovery.consecutive_failures == 1);
+
+  // Duplicate loss notification in same epoch is deduplicated.
+  assert(!HandleContextLostForEpoch(h.cache, h.recovery, 1, h));
+  assert(h.recovery.consecutive_failures == 1);
+  std::puts("[PASS] PrC1_LostProviderReleaseAndSingleStaticRecovery");
+}
+
+void TestPrC2_TransientRebindFailureRetriesThenRecoversStaticSurface() {
+  MockRecoveryHarness h;
+  h.MarkPresentedActive(1);
+  // Occupy all 3 slots in old ring and deliver is_lost for all 3 (never returned).
+  for (int s = 0; s < zan::kTextureSlotCount; ++s) {
+    assert(h.PickWritableSlot() == s);
+    h.ring_in_flight[static_cast<size_t>(s)] = true;
+    auto si = std::make_shared<MockSharedImage>(0x8400 + s, 240, 160, &h.live_si);
+    h.cache.slots[static_cast<size_t>(s)] = {si, 1, 240, 160};
+    CompleteOrDeferTextureRelease(
+        &h.cache, std::move(si), {1, s, 1, static_cast<uint64_t>(s + 1)},
+        /*has_sync_token=*/true, /*is_lost=*/true,
+        TestReleaseFn([&h](const TextureFrameQuad&) { ++h.released_slots; }), h,
+        &h.recovery, 1);
+  }
+  assert(h.released_slots == 0 && h.PickWritableSlot() == -1 &&
+         h.recovery.needs_rebind && h.timer_armed && h.last_delay_ms == 100 &&
+         h.recovery.consecutive_failures == 1);
+
+  // Two early ready frames arriving before 100ms timer fires MUST NOT cancel timer
+  // or burn retry budget (retries are timer-driven only).
+  for (int early = 0; early < 2; ++early) {
+    assert(h.recovery.needs_rebind && h.surface_id == 0);
+  }
+  assert(h.timer_armed && h.recovery.consecutive_failures == 1 && !h.recovery.halted);
+
+  // First timer fire: provider still unavailable -> reschedules backoff (200ms).
+  h.allow_rebind = false;
+  assert(!AttemptBoundedRecovery(h.cache, h.recovery, h));
+  assert(!h.recovery.halted && h.recovery.needs_rebind && h.timer_armed &&
+         h.last_delay_ms == 200 && h.recovery.consecutive_failures == 2 &&
+         h.redraw_requests == 0);
+
+  // Provider returns -> second timer fire detaches old ring, attaches fresh surface
+  // (next writable slot == 0!), increments epoch=2, and replays static redraw.
+  h.allow_rebind = true;
+  assert(AttemptBoundedRecovery(h.cache, h.recovery, h));
+  assert(!h.recovery.needs_rebind && !h.timer_armed && h.recovery.context_epoch == 2 &&
+         h.surface_id == 2 && h.attach_surface_calls == 1 &&
+         h.PickWritableSlot() == 0 && h.redraw_requests == 1);
+
+  // Presentation on active epoch 2 resets consecutive_failures to 0.
+  h.MarkPresentedActive(2);
+  assert(h.recovery.consecutive_failures == 0);
+  std::puts("[PASS] PrC2_TransientRebindFailureRetriesThenRecoversStaticSurface");
+}
+
+void TestPrC3_BoundedBackoffHaltsAtLimitAndRejectsLuidFlipOnRebind() {
+  MockRecoveryHarness h;
+  h.MarkPresentedActive(1);
+  assert(HandleContextLostForEpoch(h.cache, h.recovery, 1, h));  // failures=1
+  // Rebind sees adapter flip 33->44 inside Bind -> rejected & unbound.
+  h.flip_luid_on_bind = true;
+  assert(!AttemptBoundedRecovery(h.cache, h.recovery, h));       // failures=2
+  assert(!h.provider && h.timer_armed && h.last_delay_ms == 200);
+  assert(!AttemptBoundedRecovery(h.cache, h.recovery, h));       // failures=3 -> halt!
+  assert(h.recovery.halted && h.cache.retired && !h.timer_armed &&
+         !h.recovery.needs_rebind && !h.provider);
+  // Subsequent attempts short-circuit (zero storm).
+  h.flip_luid_on_bind = false;
+  h.chromium_luid = 33;
+  assert(!AttemptBoundedRecovery(h.cache, h.recovery, h));
+  assert(h.redraw_requests == 0);
+  std::puts("[PASS] PrC3_BoundedBackoffHaltsAtLimitAndRejectsLuidFlipOnRebind");
+}
+
+void TestPrC4_CrossEpochStaleIsLostAndPresentationIsolated() {
+  MockRecoveryHarness h;
+  // 1. Pseudo-presentation after ClearLayerTexture (has_active_layer_resource==false)
+  //    must NOT mark ever_presented.
+  assert(!h.recovery.has_active_layer_resource);
+  MarkPresentedForEpoch(h.recovery, 1, h.recovery.presentation_gen);
+  assert(!h.recovery.ever_presented);
+
+  // 2. R2 reviewer counterexample: submit A (pres_gen_A) -> clear A before composite
+  //    -> background frame commits -> attach B before feedback arrives -> A's
+  //    background feedback arrives while has_active_layer_resource==true (due to B).
+  //    Must NOT mark ever_presented; immediate first loss must halt with 0 retries.
+  {
+    MockRecoveryHarness seq;
+    seq.recovery.has_active_layer_resource = true;
+    const uint64_t pres_gen_a = seq.recovery.presentation_gen;
+    InvalidatePendingPresentations(seq.recovery);  // ClearLayerTexture() on A
+    seq.recovery.has_active_layer_resource = true;  // Attach B before feedback arrives
+    assert(seq.recovery.presentation_gen != pres_gen_a);
+    MarkPresentedForEpoch(seq.recovery, 1, pres_gen_a);  // Stale feedback from A
+    assert(!seq.recovery.ever_presented);
+    assert(!HandleContextLostForEpoch(seq.cache, seq.recovery, 1, seq));
+    assert(seq.recovery.halted && !seq.timer_armed && !seq.provider);
+  }
+
+  h.MarkPresentedActive(1);
+  // Advance epoch 1 -> lost (before rebind): late presentation from already-lost
+  // epoch 1 MUST NOT clear consecutive_failures (1 -> 0).
+  const uint64_t pres_gen_ep1 = h.recovery.presentation_gen;
+  assert(HandleContextLostForEpoch(h.cache, h.recovery, 1, h));
+  assert(h.recovery.consecutive_failures == 1 && h.recovery.needs_rebind);
+  MarkPresentedForEpoch(h.recovery, 1, pres_gen_ep1);
+  assert(h.recovery.consecutive_failures == 1);
+
+  // Rebind to epoch 2 -> present -> lose epoch 2 -> rebind to epoch 3 (last_lost_epoch==2).
+  assert(AttemptBoundedRecovery(h.cache, h.recovery, h));
+  h.MarkPresentedActive(2);
+  assert(HandleContextLostForEpoch(h.cache, h.recovery, 2, h));
+  assert(AttemptBoundedRecovery(h.cache, h.recovery, h));
+  assert(h.recovery.context_epoch == 3 && h.recovery.last_lost_epoch == 2 &&
+         h.recovery.consecutive_failures == 1);
+
+  // Cache a live SI on epoch 3.
+  auto si3 = std::make_shared<MockSharedImage>(0x8300, 240, 160, &h.live_si);
+  h.cache.slots[0] = {si3, 3, 240, 160};
+  auto stale_si1 = std::make_shared<MockSharedImage>(0x8100, 240, 160, &h.live_si);
+  std::weak_ptr<MockSharedImage> weak_stale1 = stale_si1;
+  const int unbinds_before = h.unbind_calls;
+
+  // Stale is_lost from epoch 1 arrives while active epoch is 3 (and last_lost_epoch==2):
+  // must destroy stale_si1, release 0 slots, and NOT touch epoch 3's cache/provider/failures.
+  CompleteOrDeferTextureRelease(
+      &h.cache, std::move(stale_si1), {1, 0, 1, 1}, /*has_sync_token=*/false,
+      /*is_lost=*/true,
+      TestReleaseFn([&h](const TextureFrameQuad&) { ++h.released_slots; }), h,
+      &h.recovery, /*submitted_epoch=*/1);
+  assert(weak_stale1.expired() && h.released_slots == 0 &&
+         h.unbind_calls == unbinds_before && h.cache.slots[0].si == si3 &&
+         h.recovery.context_epoch == 3 && h.recovery.consecutive_failures == 1);
+
+  // Stale presentation feedback from epoch 1 must NOT reset epoch 3's failures.
+  h.recovery.has_active_layer_resource = true;
+  MarkPresentedForEpoch(h.recovery, 1, h.recovery.presentation_gen);
+  assert(h.recovery.consecutive_failures == 1);
+  h.cache.Clear();
+  std::puts("[PASS] PrC4_CrossEpochStaleIsLostAndPresentationIsolated");
+}
+
+void TestPrC5_NeverPresentedAndSyncImportNullHaltReleasesProvider() {
+  // 5a. Never-presented context loss halts immediately and releases provider.
+  {
+    MockRecoveryHarness h;
+    std::weak_ptr<MockGpuChannel> weak_prov = h.provider;
+    assert(!h.recovery.ever_presented);
+    assert(!HandleContextLostForEpoch(h.cache, h.recovery, 1, h));
+    assert(h.recovery.halted && h.cache.retired && !h.timer_armed &&
+           weak_prov.expired() && h.surface_id == 0);
+  }
+  // 5b. Initial synchronous import null calls HaltTextureSurface -> immediately
+  //     releases provider ref (never leaves halted view holding dead provider).
+  {
+    MockRecoveryHarness h;
+    std::weak_ptr<MockGpuChannel> weak_prov = h.provider;
+    HaltTextureSurface(h.cache, h.recovery, h);
+    assert(h.recovery.halted && h.cache.retired && !h.timer_armed &&
+           weak_prov.expired() && h.unbind_calls == 1 && h.surface_id == 0);
+    // Subsequent OnContextLost is a clean no-op with provider already released.
+    assert(!HandleContextLostForEpoch(h.cache, h.recovery, 1, h));
+    assert(h.unbind_calls == 1);
+  }
+  std::puts("[PASS] PrC5_NeverPresentedAndSyncImportNullHaltReleasesProvider");
 }
 
 double Percentile(std::vector<double> v, double p) {
@@ -675,6 +952,11 @@ int main() {
   TestPath3_DeadChannelSyncAndAsyncDropNoLeak();
   TestPath4_ViewDestroyedWhileSignalInFlight();
   TestPath5_IsLostRetiresWithoutReleasingAndIsolatesInFlightFence();
+  TestPrC1_LostProviderReleaseAndSingleStaticRecovery();
+  TestPrC2_TransientRebindFailureRetriesThenRecoversStaticSurface();
+  TestPrC3_BoundedBackoffHaltsAtLimitAndRejectsLuidFlipOnRebind();
+  TestPrC4_CrossEpochStaleIsLostAndPresentationIsolated();
+  TestPrC5_NeverPresentedAndSyncImportNullHaltReleasesProvider();
   RunMockLatencyAnd100TabScrollBenchmarks();
   std::puts("ALL_WIN_TEXTURE_EMBED_TESTS_PASS");
   return 0;

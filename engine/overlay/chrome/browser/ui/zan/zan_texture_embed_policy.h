@@ -8,6 +8,36 @@
 namespace zan {
 
 inline constexpr int kTextureSlotCount = 3;
+inline constexpr int kMaxRecoveryAttempts = 3;
+
+struct TextureRecoveryState {
+  uint64_t context_epoch = 1;
+  uint64_t last_lost_epoch = 0;
+  uint64_t presentation_gen = 1;
+  int consecutive_failures = 0;
+  bool ever_presented = false;
+  bool has_active_layer_resource = false;
+  bool needs_rebind = false;
+  bool halted = false;
+};
+
+inline int RecoveryBackoffMs(int attempt) {
+  const int shift = (attempt > 1) ? (attempt - 1) : 0;
+  return 100 << (shift < 3 ? shift : 3);
+}
+
+inline void InvalidatePendingPresentations(TextureRecoveryState& r) {
+  r.has_active_layer_resource = false;
+  ++r.presentation_gen;
+}
+inline void MarkPresentedForEpoch(TextureRecoveryState& r, uint64_t epoch, uint64_t pres_gen) {
+  if (r.halted || r.needs_rebind || !r.has_active_layer_resource ||
+      epoch != r.context_epoch || epoch == r.last_lost_epoch || pres_gen != r.presentation_gen) {
+    return;
+  }
+  r.ever_presented = true;
+  r.consecutive_failures = 0;
+}
 
 struct TextureFrameQuad {
   int32_t surface_id = 0, slot_idx = -1;
@@ -123,21 +153,90 @@ class SlotLease {
   bool armed_ = false;
 };
 
-// Handles Viz release_cb for PR-b:
-// - `is_lost == true`: retire probe (if alive), never return writable slot,
-//   destroy `si` at scope exit; does not touch other frames' in-flight leases.
+// Permanently halts the surface, retiring all cached slots, stopping any timer,
+// and immediately releasing the provider ref so halted views hold no provider.
+template <typename SharedImageHandle, typename LossOps>
+void HaltTextureSurface(TextureSlotCache<SharedImageHandle>& cache,
+                        TextureRecoveryState& r, LossOps& ops) {
+  r.halted = true;
+  r.needs_rebind = false;
+  InvalidatePendingPresentations(r);
+  cache.Retire();
+  ops.StopRecoveryTimer();
+  ops.UnbindLostProvider();
+}
+
+// Deduplicated context-loss handler for `lost_epoch`:
+// - Ignores stale epochs (`lost_epoch != context_epoch`) and duplicate loss
+//   signals within the same epoch (`last_lost_epoch == lost_epoch`).
+// - Drops cached SIs and releases the lost provider + detaches old Invar surface
+//   immediately so in-flight `SlotLease`s tear down once last holder drops.
+// - Halts permanently if never presented or `consecutive_failures >= 3`;
+//   otherwise arms bounded backoff recovery via the single `OneShotTimer`.
+template <typename SharedImageHandle, typename LossOps>
+bool HandleContextLostForEpoch(TextureSlotCache<SharedImageHandle>& cache,
+                               TextureRecoveryState& r, uint64_t lost_epoch,
+                               LossOps& ops) {
+  if (r.halted || lost_epoch != r.context_epoch ||
+      r.last_lost_epoch == lost_epoch) {
+    return false;
+  }
+  r.last_lost_epoch = lost_epoch;
+  InvalidatePendingPresentations(r);
+  cache.Clear();
+  ++r.consecutive_failures;
+  if (!r.ever_presented || r.consecutive_failures >= kMaxRecoveryAttempts) {
+    HaltTextureSurface(cache, r, ops);
+    return false;
+  }
+  r.needs_rebind = true;
+  ops.UnbindLostProvider();
+  ops.StartRecoveryTimer(RecoveryBackoffMs(r.consecutive_failures));
+  return true;
+}
+
+// Bounded recovery attempt (driven ONLY by the single `OneShotTimer`):
+// Binds new provider FIRST, verifies Chromium active GPU LUID, and attaches a
+// fresh Invar texture surface with a new 3-slot ring (`AttachWithLuid`).
+template <typename SharedImageHandle, typename RebindOps>
+bool AttemptBoundedRecovery(TextureSlotCache<SharedImageHandle>& cache,
+                            TextureRecoveryState& r, RebindOps& ops) {
+  if (r.halted || !r.needs_rebind) return false;
+  ops.StopRecoveryTimer();
+  if (BindAndVerifyAdapterBeforeAttach(ops)) {
+    ++r.context_epoch;
+    r.needs_rebind = false;
+    ops.RequestInvarRedraw();
+    return true;
+  }
+  ++r.consecutive_failures;
+  if (r.consecutive_failures >= kMaxRecoveryAttempts) {
+    HaltTextureSurface(cache, r, ops);
+    return false;
+  }
+  ops.StartRecoveryTimer(RecoveryBackoffMs(r.consecutive_failures));
+  return false;
+}
+
+// Handles Viz release_cb for PR-b + PR-c:
+// - `is_lost == true`: never return writable slot, destroy `si` at scope exit;
+//   cross-epoch stale `is_lost` is ignored; current-epoch `is_lost` routes into
+//   `HandleContextLostForEpoch` (or retires when `recovery == nullptr`).
 // - `cache && cache->retired`: already retired, never return writable slot.
-// - Otherwise constructs a move-only `SlotLease`: moves it into
-//   `SignalSyncToken` when `has_sync_token && CanSignalSyncToken()`, or lets
-//   `~SlotLease()` return the slot synchronously on scope exit.
+// - Otherwise constructs move-only `SlotLease` and hands to `SignalSyncToken`
+//   or lets `~SlotLease()` return the slot synchronously on scope exit.
 template <typename SharedImageHandle, typename ReleaseFn, typename DeferOps>
 void CompleteOrDeferTextureRelease(TextureSlotCache<SharedImageHandle>* cache,
                                    SharedImageHandle si,
                                    const TextureFrameQuad& q,
                                    bool has_sync_token, bool is_lost,
-                                   ReleaseFn release_fn, DeferOps& ops) {
+                                   ReleaseFn release_fn, DeferOps& ops,
+                                   TextureRecoveryState* recovery = nullptr,
+                                   uint64_t submitted_epoch = 0) {
   if (is_lost) {
-    if (cache) {
+    if (cache && recovery) {
+      HandleContextLostForEpoch(*cache, *recovery, submitted_epoch, ops);
+    } else if (cache) {
       const bool first_retire = !cache->retired;
       cache->Retire();
       if (first_retire) ops.OnRetiredAfterLost();

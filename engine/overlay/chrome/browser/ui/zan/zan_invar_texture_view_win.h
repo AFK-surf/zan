@@ -10,6 +10,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
+#include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
 #include "gpu/command_buffer/client/client_shared_image.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -19,7 +20,8 @@ namespace views { class Widget; }
 
 namespace zan {
 
-class ZanInvarTextureViewWin : public views::View {
+class ZanInvarTextureViewWin : public views::View,
+                               public viz::ContextLostObserver {
   METADATA_HEADER(ZanInvarTextureViewWin, views::View)
 
  public:
@@ -38,6 +40,9 @@ class ZanInvarTextureViewWin : public views::View {
   void VisibilityChanged(views::View* starting_from, bool is_visible) override;
   void RemovedFromWidget() override;
 
+  // viz::ContextLostObserver:
+  void OnContextLost() override;
+
  private:
   static void OnInvarTextureReadyThunk(void* host_ctx, int32_t sid,
                                        int32_t slot, void* nt_handle,
@@ -48,13 +53,22 @@ class ZanInvarTextureViewWin : public views::View {
   void UnbindContextProvider();
   void SyncTextureSize();
   void ClearLayerTexture();
-  void RetireAfterResourceLost();
+  void DetachInvarSurfaceOnly();
+  bool AttachInvarSurfaceWithLuid(uint32_t low, int32_t high);
+  void UnbindLostProvider();
+  void StartRecoveryTimer(int delay_ms);
+  void StopRecoveryTimer();
+  void AttemptRecovery();
   double CurrentScaleFactor() const;
 
   std::string surface_kind_;
+  std::string last_snapshot_;
   int32_t surface_id_ = 0;
+  bool observing_context_ = false;
   scoped_refptr<viz::RasterContextProvider> context_provider_;
   TextureSlotCache<scoped_refptr<gpu::ClientSharedImage>> slots_;
+  TextureRecoveryState recovery_;
+  base::OneShotTimer recovery_timer_;
   base::WeakPtrFactory<ZanInvarTextureViewWin> weak_factory_{this};
 };
 
