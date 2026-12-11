@@ -72,17 +72,12 @@
 #include "components/keyed_service/core/service_access_type.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
-#include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/navigation_controller.h"
-#include "content/public/browser/storage_partition.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
-#include "mojo/public/cpp/bindings/remote.h"
-#include "third_party/blink/public/common/storage_key/storage_key.h"
-#include "third_party/blink/public/mojom/dom_storage/storage_area.mojom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkRect.h"
@@ -94,7 +89,6 @@
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
-#include "url/origin.h"
 
 namespace zan {
 
@@ -252,44 +246,6 @@ std::string FavoriteIdForUrl(const std::string& url) {
   return "fav-" + base::ToLowerASCII(base::HexEncode(bytes));
 }
 
-// Decodes Chromium LocalStorage blink::mojom::KeyValue byte arrays
-// (StorageFormat::UTF16 = 0, StorageFormat::Latin1 = 1).
-std::string DecodeLocalStorageBytes(const std::vector<uint8_t>& raw) {
-  if (raw.empty()) {
-    return std::string();
-  }
-  const uint8_t tag = raw[0];
-  if (tag == 0u && ((raw.size() - 1u) % 2u) == 0u) {
-    if (raw.size() == 1u) {
-      return std::string();
-    }
-    std::u16string u16;
-    u16.reserve((raw.size() - 1u) / 2u);
-    for (size_t i = 1u; i + 1u < raw.size(); i += 2u) {
-      char16_t ch = static_cast<char16_t>(
-          static_cast<uint16_t>(raw[i]) |
-          (static_cast<uint16_t>(raw[i + 1u]) << 8));
-      u16.push_back(ch);
-    }
-    return base::UTF16ToUTF8(u16);
-  }
-  if (tag == 1u) {
-    std::string out;
-    out.reserve(raw.size() - 1u);
-    for (size_t i = 1u; i < raw.size(); ++i) {
-      const uint8_t b = raw[i];
-      if (b < 0x80u) {
-        out.push_back(static_cast<char>(b));
-      } else {
-        out.push_back(static_cast<char>(0xC0u | (b >> 6)));
-        out.push_back(static_cast<char>(0x80u | (b & 0x3Fu)));
-      }
-    }
-    return out;
-  }
-  return std::string(raw.begin(), raw.end());
-}
-
 // Finds any live TYPE_NORMAL browser belonging to `profile` (for safe async
 // rollback/restore even if the originating sidebar switched Profiles or closed).
 BrowserWindowInterface* FindLiveBrowserForProfile(Profile* profile) {
@@ -399,316 +355,6 @@ void OnDeleteProfileSurvivorLoaded(std::string deleted_pid,
   if (had_open_host) {
     EnsureSurvivingHostWindowForProfile(deleted_pid, survivor);
   }
-}
-
-void StartLegacyLocalStorageMigration(Profile* profile,
-                                      const std::string& profile_id,
-                                      uint64_t migration_token,
-                                      bool use_fallback_origin);
-
-void OnLegacyLocalStorageLoaded(
-    std::string profile_id,
-    uint64_t migration_token,
-    bool use_fallback_origin,
-    std::shared_ptr<bool> settled,
-    std::unique_ptr<mojo::Remote<blink::mojom::StorageArea>> /*area*/,
-    std::vector<blink::mojom::KeyValuePtr> data) {
-  if (*settled) {
-    return;
-  }
-  *settled = true;
-  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
-                                                           migration_token)) {
-    return;
-  }
-  auto* store = ZanSharedStore::GetInstance();
-  if (!store || !ZanSharedStore::IsSafeProfileId(profile_id)) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
-                                                     migration_token);
-    return;
-  }
-  std::string raw_json;
-  for (const auto& kv : data) {
-    if (!kv) {
-      continue;
-    }
-    if (DecodeLocalStorageBytes(kv->key) == "zan.shell.v1") {
-      raw_json = DecodeLocalStorageBytes(kv->value);
-      break;
-    }
-  }
-  if (raw_json.empty()) {
-    if (!use_fallback_origin) {
-      Profile* loaded_match = nullptr;
-      if (g_browser_process && g_browser_process->profile_manager()) {
-        for (Profile* loaded :
-             g_browser_process->profile_manager()->GetLoadedProfiles()) {
-          if (loaded && ProfileIdFor(loaded) == profile_id) {
-            loaded_match = loaded;
-            break;
-          }
-        }
-      }
-      if (loaded_match) {
-        StartLegacyLocalStorageMigration(loaded_match, profile_id,
-                                         migration_token,
-                                         /*use_fallback_origin=*/true);
-      } else {
-        GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
-                                                         migration_token);
-      }
-      return;
-    }
-    // Neither primary nor fallback origin holds legacy zan.shell.v1 data:
-    // genuine fresh Profile, transition kMigrating -> kReady cleanly.
-    GlobalProfileMigrationGate().OnNoLegacyData(profile_id, migration_token);
-    return;
-  }
-  std::optional<base::DictValue> parsed = base::JSONReader::ReadDict(
-      raw_json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
-  if (!parsed) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
-                                                     migration_token);
-    return;
-  }
-
-  base::DictValue global_patch;
-  base::flat_map<std::string, std::string> space_id_remap;
-  auto remap_space_ref = [&space_id_remap, &profile_id](
-                             const std::string& old_sid) -> std::string {
-    if (old_sid.empty()) {
-      return std::string();
-    }
-    if (auto it = space_id_remap.find(old_sid); it != space_id_remap.end()) {
-      return it->second;
-    }
-    return RemapLegacySpaceId(profile_id, old_sid);
-  };
-  if (const base::ListValue* spaces = parsed->FindList("spaces")) {
-    base::ListValue migrated_spaces;
-    for (const base::Value& item : *spaces) {
-      const base::DictValue* sp = item.GetIfDict();
-      if (!sp) {
-        continue;
-      }
-      base::DictValue copy = sp->Clone();
-      if (const std::string* old_id = copy.FindString("id");
-          old_id && !old_id->empty()) {
-        const std::string new_id = RemapLegacySpaceId(profile_id, *old_id);
-        space_id_remap[*old_id] = new_id;
-        copy.Set("id", new_id);
-      }
-      if (!copy.FindString("profileId") ||
-          copy.FindString("profileId")->empty()) {
-        copy.Set("profileId", profile_id);
-      }
-      migrated_spaces.Append(std::move(copy));
-    }
-    if (!migrated_spaces.empty()) {
-      global_patch.Set("spaces", std::move(migrated_spaces));
-      global_patch.Set("__mergeSpaces", true);
-    }
-  }
-  if (const base::ListValue* atc = parsed->FindList("atcRules");
-      atc && !atc->empty()) {
-    base::ListValue migrated_atc;
-    for (const base::Value& item : *atc) {
-      const base::DictValue* rule = item.GetIfDict();
-      if (!rule) {
-        continue;
-      }
-      base::DictValue copy = rule->Clone();
-      if (const std::string* old_id = copy.FindString("id");
-          old_id && !old_id->empty()) {
-        copy.Set("id", RemapLegacySpaceId(profile_id, *old_id));
-      }
-      const std::string* existing_target_pid =
-          copy.FindString("targetProfileId");
-      const std::string target_pid =
-          (existing_target_pid && !existing_target_pid->empty())
-              ? *existing_target_pid
-              : profile_id;
-      copy.Set("targetProfileId", target_pid);
-      if (const std::string* old_sp = copy.FindString("targetSpaceId");
-          old_sp && !old_sp->empty()) {
-        copy.Set("targetSpaceId",
-                 target_pid == profile_id
-                     ? remap_space_ref(*old_sp)
-                     : RemapLegacySpaceId(target_pid, *old_sp));
-      }
-      migrated_atc.Append(std::move(copy));
-    }
-    if (!migrated_atc.empty()) {
-      base::DictValue atc_op;
-      atc_op.Set("upsert", std::move(migrated_atc));
-      base::DictValue ops;
-      ops.Set("atcRules", std::move(atc_op));
-      global_patch.Set("__ops", std::move(ops));
-    }
-  }
-
-  base::DictValue profile_patch;
-  if (const base::ListValue* favs = parsed->FindList("favorites")) {
-    profile_patch.Set("favorites", favs->Clone());
-  } else {
-    profile_patch.Set("favorites", base::ListValue());
-  }
-  if (const base::ListValue* folders = parsed->FindList("folders")) {
-    base::ListValue migrated_folders;
-    for (const base::Value& item : *folders) {
-      const base::DictValue* fd = item.GetIfDict();
-      if (!fd) {
-        continue;
-      }
-      base::DictValue copy = fd->Clone();
-      if (const std::string* sp = copy.FindString("spaceId");
-          sp && !sp->empty()) {
-        copy.Set("spaceId", remap_space_ref(*sp));
-      }
-      migrated_folders.Append(std::move(copy));
-    }
-    profile_patch.Set("folders", std::move(migrated_folders));
-  } else {
-    profile_patch.Set("folders", base::ListValue());
-  }
-  if (const base::ListValue* archived = parsed->FindList("archivedTabs")) {
-    base::ListValue migrated_archived;
-    for (const base::Value& item : *archived) {
-      const base::DictValue* ad = item.GetIfDict();
-      if (!ad) {
-        continue;
-      }
-      base::DictValue copy = ad->Clone();
-      if (const std::string* sp = copy.FindString("spaceId");
-          sp && !sp->empty()) {
-        copy.Set("spaceId", remap_space_ref(*sp));
-      }
-      migrated_archived.Append(std::move(copy));
-    }
-    profile_patch.Set("archivedTabs", std::move(migrated_archived));
-  } else {
-    profile_patch.Set("archivedTabs", base::ListValue());
-  }
-  if (const base::DictValue* meta = parsed->FindDict("tabMetaByUrl")) {
-    base::DictValue migrated_meta;
-    for (const auto [url_key, mv] : *meta) {
-      if (const base::DictValue* md = mv.GetIfDict()) {
-        base::DictValue copy = md->Clone();
-        if (const std::string* sp = copy.FindString("spaceId");
-            sp && !sp->empty()) {
-          copy.Set("spaceId", remap_space_ref(*sp));
-        }
-        migrated_meta.Set(url_key, std::move(copy));
-      }
-    }
-    profile_patch.Set("tabMetaByUrl", std::move(migrated_meta));
-  } else {
-    profile_patch.Set("tabMetaByUrl", base::DictValue());
-  }
-  if (const base::ListValue* boosts = parsed->FindList("boosts")) {
-    profile_patch.Set("boosts", boosts->Clone());
-  }
-  // Preserve legacy v0.3.3 per-Profile preferences losslessly on migration.
-  if (const base::Value* appearance = parsed->Find("appearanceOverride");
-      appearance && !appearance->is_none()) {
-    profile_patch.Set("appearanceOverride", appearance->Clone());
-  }
-  if (const base::Value* auto_archive = parsed->Find("autoArchiveHours");
-      auto_archive && !auto_archive->is_none()) {
-    profile_patch.Set("autoArchiveHours", auto_archive->Clone());
-  }
-  if (const base::DictValue* zoom_by_host = parsed->FindDict("pageZoomByHost")) {
-    profile_patch.Set("pageZoomByHost", zoom_by_host->Clone());
-  }
-  profile_patch.Set("migratedFromLegacyLocalStorage", true);
-
-  auto write_profile_step = base::BindOnce(
-      [](std::string pid, uint64_t tok, base::DictValue p_patch, bool global_ok,
-         uint64_t /*ver*/, std::string /*err*/, base::DictValue /*applied*/) {
-        if (!GlobalProfileMigrationGate().IsMigrationTokenActive(pid, tok)) {
-          return;
-        }
-        if (!global_ok) {
-          GlobalProfileMigrationGate().OnMigrationFinished(pid, false, tok);
-          return;
-        }
-        auto* s = ZanSharedStore::GetInstance();
-        if (!s) {
-          GlobalProfileMigrationGate().OnMigrationFinished(pid, false, tok);
-          return;
-        }
-        s->WriteProfile(
-            pid, std::move(p_patch), /*origin_id=*/0,
-            base::BindOnce(
-                [](std::string inner_pid, uint64_t inner_tok, bool prof_ok,
-                   uint64_t /*ver*/, std::string /*err*/,
-                   base::DictValue /*applied*/) {
-                  GlobalProfileMigrationGate().OnMigrationFinished(
-                      inner_pid, prof_ok, inner_tok);
-                },
-                pid, tok));
-      },
-      profile_id, migration_token, std::move(profile_patch));
-
-  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
-                                                           migration_token)) {
-    return;
-  }
-  if (!global_patch.empty()) {
-    store->WriteGlobal(std::move(global_patch), /*origin_id=*/0,
-                       std::move(write_profile_step));
-  } else {
-    std::move(write_profile_step)
-        .Run(true, 0, std::string(), base::DictValue());
-  }
-}
-
-void StartLegacyLocalStorageMigration(Profile* profile,
-                                      const std::string& profile_id,
-                                      uint64_t migration_token,
-                                      bool use_fallback_origin) {
-  if (!GlobalProfileMigrationGate().IsMigrationTokenActive(profile_id,
-                                                           migration_token)) {
-    return;
-  }
-  if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession() ||
-      !ZanSharedStore::IsSafeProfileId(profile_id)) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
-                                                     migration_token);
-    return;
-  }
-  content::StoragePartition* partition = profile->GetDefaultStoragePartition();
-  storage::mojom::LocalStorageControl* control =
-      partition ? partition->GetLocalStorageControl() : nullptr;
-  if (!control) {
-    GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
-                                                     migration_token);
-    return;
-  }
-  auto area = std::make_unique<mojo::Remote<blink::mojom::StorageArea>>();
-  auto* raw_area = area.get();
-  auto settled = std::make_shared<bool>(false);
-  // Real v0.3.3 / M159 Zan sidebar WebUI uses kZanShellUrl
-  // ("chrome://zan-shell.top-chrome/"). Fall back once to "chrome://zan-shell/"
-  // only if no zan.shell.v1 record exists under the primary origin.
-  const GURL origin_url =
-      use_fallback_origin ? GURL("chrome://zan-shell/") : GURL(kZanShellUrl);
-  const blink::StorageKey key =
-      blink::StorageKey::CreateFirstParty(url::Origin::Create(origin_url));
-  control->BindStorageArea(key, raw_area->BindNewPipeAndPassReceiver());
-  raw_area->set_disconnect_handler(base::BindOnce(
-      [](std::string pid, uint64_t tok, std::shared_ptr<bool> done) {
-        if (*done) {
-          return;
-        }
-        *done = true;
-        GlobalProfileMigrationGate().OnMigrationFinished(pid, false, tok);
-      },
-      profile_id, migration_token, settled));
-  (*raw_area)->GetAll(
-      mojo::NullRemote(),
-      base::BindOnce(&OnLegacyLocalStorageLoaded, profile_id, migration_token,
-                     use_fallback_origin, settled, std::move(area)));
 }
 
 }  // namespace
@@ -1184,15 +830,7 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
     if (action == StoreReadAction::kStartLegacyMigration) {
       const uint64_t migration_token =
           GlobalProfileMigrationGate().current_migration_token(profile_id);
-      if (BrowserWindowInterface* active = GetActiveBrowser();
-          active && active->GetProfile()) {
-        StartLegacyLocalStorageMigration(active->GetProfile(), profile_id,
-                                         migration_token,
-                                         /*use_fallback_origin=*/false);
-      } else {
-        GlobalProfileMigrationGate().OnMigrationFinished(profile_id, false,
-                                                         migration_token);
-      }
+      GlobalProfileMigrationGate().OnNoLegacyData(profile_id, migration_token);
     }
 
     if (profile_status == "ok" ||

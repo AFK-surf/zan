@@ -779,7 +779,7 @@ namespace {
     + take(SIDEBAR_SRC, "ProfileAttributesEntry* FindProfileEntryById(", "std::string EffectiveSpaceProfileId(")
     + take(SIDEBAR_SRC, "base::DictValue MakeCollectionUpsertPatch(", "base::DictValue MakeCollectionRemovePatch(")
     + take(SIDEBAR_SRC, "bool IsBlankOrInternalNewTab(", "// Deterministic FNV-1a")
-    + take(SIDEBAR_SRC, "void OnDeleteProfileSurvivorLoaded(", "void StartLegacyLocalStorageMigration(")
+    + take(SIDEBAR_SRC, "void OnDeleteProfileSurvivorLoaded(", "}  // namespace")
     + r"""
 }  // namespace
 

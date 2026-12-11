@@ -10,9 +10,6 @@ inline constexpr char kZanHideToolbarSwitch[] = "zan-hide-toolbar";
 inline constexpr char kZanShowToolbarSwitch[] = "zan-show-toolbar";
 inline constexpr char kZanInvarUiSwitch[] = "zan-invar-ui";
 inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
-// Historical WebUI origin retained solely for one-time migration of v0.3.3
-// `zan.shell.v1` localStorage data into `ZanSharedStore`.
-inline constexpr char kZanShellUrl[] = "chrome://zan-shell.top-chrome/";
 inline constexpr int kZanShellViewId = 0x5A414E01;
 inline constexpr int kZanCompactTopbarHeight = 32;
 
