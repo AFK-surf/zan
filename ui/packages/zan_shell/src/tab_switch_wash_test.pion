@@ -1,0 +1,127 @@
+// A tab switch, frame by frame: the row pressed eases from its hover wash into the selected card while the row left
+// eases from the card to nothing, and neither ever shows a color outside the two it eases between (channel by
+// channel a half-opaque gray came between them: both rows flashed dark in the light theme).
+
+import "lg"
+import "ui"
+import "view"
+
+fn tsw_snapshot(dark : Bool, active : Int) -> String {
+  "{\"windowId\":\"w-tsw\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":\{active},\"sidebarWidth\":240,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Mail\",\"url\":\"https://mail.example.com/\",\"spaceId\":\"sp-work\"},{\"id\":3,\"title\":\"News\",\"url\":\"https://news.example.com/\",\"spaceId\":\"sp-work\"}]}"
+}
+
+/// The ground of the wash of the row at `row_y` (36pt in its 40pt row) in the last frame.
+fn tsw_wash(t : ui::Tester, row_y : Double) -> Int64 {
+  for d in t.drawn() {
+    if d.radius == shell_ui::SHELL_ROW_R && (d.y - row_y - 2.0).abs() < 1.0 && (d.h - 36.0).abs() < 1.0 && d.w > 200.0 {
+      return d.ground
+    }
+  }
+  -1L
+}
+
+/// `c` laid over the opaque `bg`: (r, g, b).
+fn tsw_over(c : Int64, bg : Int64) -> Array[Double] {
+  let a = (c & 0xFFL).to_double() / 255.0
+  let out : Array[Double] = []
+  for shift in [24, 16, 8] {
+    out.push(((c >> shift) & 0xFFL).to_double() * a + ((bg >> shift) & 0xFFL).to_double() * (1.0 - a))
+  }
+  out
+}
+
+fn tsw_luma(p : Array[Double]) -> Double {
+  0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+}
+
+/// Holds that every frame of `seen` lies between `from` and `to` over `bg` in each channel, moves only toward `to`,
+/// and that the way between them was seen (not a jump); gives the luma of each frame.
+fn tsw_held(what : String, seen : Array[Int64], from : Int64, to : Int64, bg : Int64) -> Unit {
+  let a = tsw_over(from, bg)
+  let b = tsw_over(to, bg)
+  let rising = tsw_luma(b) >= tsw_luma(a)
+  let lumas : Array[Double] = []
+  let said_each : Array[String] = []
+  for c in seen {
+    let l = tsw_luma(tsw_over(c, bg))
+    lumas.push(l)
+    said_each.push(l.to_int().to_string())
+  }
+  let said = said_each.join(" ")
+  let mut between = 0
+  let mut last = tsw_luma(a)
+  for i in 0..<seen.length() {
+    let p = tsw_over(seen[i], bg)
+    for k in 0..<3 {
+      let lo = if a[k] < b[k] { a[k] } else { b[k] }
+      let hi = if a[k] < b[k] { b[k] } else { a[k] }
+      debug_assert(
+        p[k] >= lo - 1.5 && p[k] <= hi + 1.5,
+        "\{what}: frame \{i} shows \{seen[i]}, channel \{k} at \{p[k]} outside \{lo} ... \{hi} (luma by frame: \{said})",
+      )
+    }
+    let l = lumas[i]
+    debug_assert(
+      if rising { l >= last - 1.5 } else { l <= last + 1.5 },
+      "\{what}: frame \{i} goes back from \{last} to \{l} (luma by frame: \{said})",
+    )
+    if (l - tsw_luma(a)).abs() > 2.0 && (l - tsw_luma(b)).abs() > 2.0 {
+      between += 1
+    }
+    last = l
+  }
+  debug_assert(between >= 3, "\{what}: the way between the two was seen in \{between} frames (luma by frame: \{said})")
+  debug_assert(seen[seen.length() - 1] == to || ((to & 0xFFL) == 0L && (seen[seen.length() - 1] & 0xFFL) == 0L), "\{what}: ends at \{to} (luma by frame: \{said})")
+}
+
+test "A tab switch eases both rows between their two washes with no darker or grayer frame, light and dark, pressed and by the keyboard" {
+  for dark in [false, true] {
+    for pressed in [true, false] {
+      let calls : Array[String] = []
+      let st = SidebarStore::new(9701, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      st.apply_snapshot(parse_snapshot_json(tsw_snapshot(dark, 1)))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=600.0, theme=lg::ui_theme)
+      t.run_for(300.0)
+      let mut frame_bg = 0L
+      for d in t.drawn() {
+        if d.w == 240.0 && d.h == 600.0 && (d.ground & 0xFFL) == 0xFFL {
+          frame_bg = d.ground
+        }
+      }
+      debug_assert(frame_bg != 0L, "the frame's ground is drawn")
+      let docs_y = t.get(view::Role::Button, label="Docs").rect.1
+      let (mx, my, mw, mh) = t.get(view::Role::Button, label="Mail").rect
+      if pressed {
+        t.move_to(mx + mw / 2.0, my + mh / 2.0)
+        t.run_for(300.0)
+      }
+      let docs_from = tsw_wash(t, docs_y)
+      let mail_from = tsw_wash(t, my)
+      let selected = if dark { 0xC6CFD838L } else { 0xF9FCFFCDL }
+      debug_assert(
+        (docs_from & 0xFFL) == (selected & 0xFFL) && mail_from == (if pressed { shell_ui::shell_wash_hover(dark) } else { 0L }),
+        "before: the selected card on Docs (\{docs_from}), \{if pressed { "the hover wash" } else { "nothing" }} on Mail (\{mail_from})",
+      )
+      if pressed {
+        // (a mouse's press selects as it goes down; the host answers with the tab selected)
+        t.press_at(mx + mw / 2.0, my + mh / 2.0)
+        debug_assert(calls.contains("activateTab:{\"id\":2}"), "the press asks for the tab: " + calls.join(","))
+      }
+      st.apply_snapshot(parse_snapshot_json(tsw_snapshot(dark, 2)))
+      let docs_seen : Array[Int64] = []
+      let mail_seen : Array[Int64] = []
+      for i in 0..<30 {
+        t.frame(ms=8.0)
+        docs_seen.push(tsw_wash(t, docs_y))
+        mail_seen.push(tsw_wash(t, my))
+        if pressed && i == 14 {
+          t.release(mx + mw / 2.0, my + mh / 2.0)
+        }
+      }
+      let tone = (if dark { "dark" } else { "light" }) + (if pressed { ", pressed" } else { ", by the keyboard" })
+      tsw_held("\{tone}: the row selected", mail_seen, mail_from, docs_from, frame_bg)
+      tsw_held("\{tone}: the row left", docs_seen, docs_from, 0x00000000L, frame_bg)
+      t.dispose()
+    }
+  }
+}

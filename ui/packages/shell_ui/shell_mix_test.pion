@@ -1,0 +1,74 @@
+import "lg"
+
+/// One channel of `c` laid over the opaque `bg`.
+fn mixt_over(c : Int64, bg : Int64, shift : Int) -> Double {
+  let a = (c & 0xFFL).to_double() / 255.0
+  ((c >> shift) & 0xFFL).to_double() * a + ((bg >> shift) & 0xFFL).to_double() * (1.0 - a)
+}
+
+test "shell_mix_rgba mixes premultiplied, as CSS transitions do: a wash easing into a lighter one never passes through gray" {
+  // Clear black into the white card keeps white all the way (channel by channel this was 0x80808073 half-way).
+  debug_assert(shell_mix_rgba(0x00000000L, 0xFFFFFFE6L, 0.25) == 0xFFFFFF3AL, "clear to white at 0.25")
+  debug_assert(shell_mix_rgba(0x00000000L, 0xFFFFFFE6L, 0.5) == 0xFFFFFF73L, "clear to white at 0.5")
+  debug_assert(shell_mix_rgba(0x00000000L, 0xFFFFFFE6L, 0.75) == 0xFFFFFFADL, "clear to white at 0.75")
+  // The tab row's own colors: the hover wash into the selected card, light and dark.
+  debug_assert(shell_wash_hover(false) == 0x10101012L && shell_wash_strong(false) == 0xF9FCFFCDL, "the light row's washes")
+  debug_assert(shell_wash_hover(true) == 0xE2E2E212L && shell_wash_strong(true) == 0xC6CFD838L, "the dark row's washes")
+  debug_assert(shell_mix_rgba(0x10101012L, 0xF9FCFFCDL, 0.25) == 0xC8CBCD41L, "light hover to selected at 0.25")
+  debug_assert(shell_mix_rgba(0x10101012L, 0xF9FCFFCDL, 0.5) == 0xE6E9EC70L, "light hover to selected at 0.5 (was 0x85868870)")
+  debug_assert(shell_mix_rgba(0x10101012L, 0xF9FCFFCDL, 0.75) == 0xF2F5F89EL, "light hover to selected at 0.75")
+  debug_assert(shell_mix_rgba(0xE2E2E212L, 0xC6CFD838L, 0.5) == 0xCDD4DA25L, "dark hover to selected at 0.5")
+  for dark in [false, true] {
+    let idle = lg::alpha(shell_wash_hover(dark), 0.0)
+    let sel = shell_wash_strong(dark)
+    debug_assert(shell_mix_rgba(idle, sel, 0.0) == 0x00000000L, "a clear end is clear")
+    for i in 1..<21 {
+      let t = i.to_double() / 20.0
+      let m = shell_mix_rgba(idle, sel, t)
+      debug_assert(
+        (m & 0xFFFFFF00L) == (sel & 0xFFFFFF00L) && (m & 0xFFL) == ((sel & 0xFFL).to_double() * t + 0.5).to_int64(),
+        "an idle row easing into the selected card is the card's color at its share of alpha (dark=\{dark} t=\{t} got \{m})",
+      )
+    }
+  }
+  // Two opaque colors mix as `shell_mix` does; one color at two alphas keeps its color.
+  for i in 0..<21 {
+    let t = i.to_double() / 20.0
+    debug_assert(shell_mix_rgba(0x1C1C1EFFL, 0xF2F2F4FFL, t) == shell_mix(0x1C1C1EFFL, 0xF2F2F4FFL, t), "opaque ends at \{t}")
+    debug_assert((shell_mix_rgba(0x0E161E0DL, 0x0E161E26L, t) & 0xFFFFFF00L) == 0x0E161E00L, "one color at two alphas at \{t}")
+    debug_assert(shell_mix_rgba(0x10101000L, 0xFFFFFF00L, t) == 0x00000000L, "two clear ends at \{t}")
+  }
+  debug_assert(shell_mix_rgba(0x0000000DL, 0x00000026L, 0.5) == 0x0000001AL, "alpha alone eases")
+  // Each end is given back as it is, and laid over any backdrop the mix is the plain blend of the two ends laid
+  // over it: never outside them, whatever the two alphas.
+  let pairs : Array[(Int64, Int64)] = [
+    (0x10101012L, 0xF9FCFFCDL),
+    (0xE2E2E212L, 0xC6CFD838L),
+    (0x0E161E12L, 0xFFFFFFF2L),
+    (0x78788038L, 0x34C759FFL),
+    (0x63636688L, 0x30D158FFL),
+    (0xFFFFFFFFL, 0xFF3B301AL),
+    (0xC41E1EFFL, 0xFFFFFF0AL),
+    (0xFFFFFF1AL, 0xFF453A26L),
+  ]
+  for pair in pairs {
+    let (a, b) = pair
+    debug_assert(shell_mix_rgba(a, b, 0.0) == a && shell_mix_rgba(a, b, 1.0) == b, "the ends of \{a} and \{b} as they are")
+    debug_assert(shell_mix_rgba(b, a, 0.0) == b && shell_mix_rgba(b, a, 1.0) == a, "the ends of \{b} and \{a} as they are")
+    for bg in [0xFFFFFFFFL, 0x000000FFL, 0xEDEAE5FFL, 0x1B1B1BFFL, 0x3478F6FFL] {
+      for i in 0..<21 {
+        let t = i.to_double() / 20.0
+        let m = shell_mix_rgba(a, b, t)
+        for shift in [24, 16, 8] {
+          let from = mixt_over(a, bg, shift)
+          let to = mixt_over(b, bg, shift)
+          let got = mixt_over(m, bg, shift)
+          debug_assert(
+            (got - (from + (to - from) * t)).abs() <= 1.5,
+            "\{a} to \{b} at \{t} over \{bg}, channel \{shift}: \{got} is not between \{from} and \{to} by \{t}",
+          )
+        }
+      }
+    }
+  }
+}
