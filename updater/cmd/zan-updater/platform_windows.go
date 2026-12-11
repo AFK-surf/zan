@@ -13,6 +13,9 @@ import (
 
 func makeWritableChecker(installRoot string) func() error {
 	return func() error {
+		if _, ok := platform.MachineAppLayoutRoot(installRoot); ok {
+			return platform.ErrMachineInstallUpdate
+		}
 		if !platform.IsInstalledMode(installRoot) {
 			return platform.ErrPortableInstall
 		}
@@ -25,6 +28,9 @@ func makeStagedVerifier() func(stagedDir, expectedTreeSHA string) error {
 }
 
 func makeWindowsActivator(p state.Paths, installRoot string) func(stagedDir, version, expectedTreeSHA string) error {
+	if _, ok := platform.MachineAppLayoutRoot(installRoot); ok {
+		return nil
+	}
 	return func(stagedDir, version, expectedTreeSHA string) error {
 		return platform.ActivateWindowsVersionedApp(p, installRoot, stagedDir, version, expectedTreeSHA)
 	}
@@ -39,6 +45,9 @@ func waitAndApplyOnExit(_ state.Paths, _ state.PendingAppUpdate, _ int) error {
 }
 
 func cleanupOldInstallArtifacts(p state.Paths, installRoot string) {
+	if _, ok := platform.MachineAppLayoutRoot(installRoot); ok {
+		return
+	}
 	var ptr platform.WindowsCurrentPointer
 	if err := state.ReadJSON(filepath.Join(installRoot, "current.json"), &ptr); err == nil && ptr.AppDir != "" {
 		platform.CleanupOldWindowsVersions(p, installRoot, ptr.AppDir)

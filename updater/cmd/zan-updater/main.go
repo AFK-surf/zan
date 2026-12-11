@@ -279,11 +279,14 @@ func resolveBundleLocations(bundleDir, installRoot, versionFile string) (string,
 		}
 		return bundleDir, installRoot, versionFile
 	}
-	// Windows: INSTDIR\app-<ver>\zan-updater.exe
+	// Windows: INSTDIR\Application\zan-updater.exe (machine install) or legacy INSTDIR\app-<ver>\zan-updater.exe
 	if bundleDir == "" {
 		bundleDir = exeDir
 	}
-	if installRoot == "" {
+	if root, ok := platform.MachineAppLayoutRoot(bundleDir); ok {
+		installRoot = root
+		bundleDir = filepath.Join(root, platform.MachineAppDirName)
+	} else if installRoot == "" {
 		base := filepath.Base(bundleDir)
 		if strings.HasPrefix(base, "app-") {
 			installRoot = filepath.Dir(bundleDir)

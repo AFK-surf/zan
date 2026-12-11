@@ -256,6 +256,27 @@ jobs:
           go vet ./...
           go test -count=1 ./...
 
+      - name: Setup NSIS 3.12 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NSIS_VER="3.12"
+          NSIS_SHA256="56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f"
+          TOOLS="$RUNNER_TEMP/nsis-tools"
+          mkdir -p "$TOOLS"
+          if [ ! -f "$TOOLS/nsis-$NSIS_VER/makensis.exe" ]; then
+            curl -sSfL --retry 3 -o "$RUNNER_TEMP/nsis.zip" \
+              "https://sourceforge.net/projects/nsis/files/NSIS%203/$NSIS_VER/nsis-$NSIS_VER.zip/download"
+            echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum -c -
+            python -m zipfile -e "$(cygpath -w "$RUNNER_TEMP/nsis.zip")" "$(cygpath -w "$TOOLS")"
+          fi
+          cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
+
+      - name: Run Windows PF64 Machine Installer Acceptance Tests
+        shell: pwsh
+        run: |
+          & "$PWD\scripts\release\test-win-machine-installer.ps1"
+
       - name: Save Go module & build cache (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
