@@ -16,6 +16,9 @@ const APPLY_PATCH_MARKERS = Object.fromEntries(
 );
 
 const ALREADY_PATCHED_STUBS = {
+  "chrome/browser/ui/browser_tabrestore.cc": "// ZAN_BIND_RESTORED_TAB\n",
+  "chrome/browser/sessions/session_service_base.cc": "// ZAN_REBUILD_SESSION_PLACEMENT\n",
+  "chrome/browser/sessions/session_restore.cc": "// ZAN_READ_SESSION_PLACEMENT\n",
   "base/check.cc": "// ZAN_RELEASE_DUMP_SEVERITY\n",
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
@@ -23,7 +26,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_RECOVERY_PROMPTS_V3\n",
   "chrome/browser/ui/startup/startup_browser_creator_impl.cc": "// ZAN_NATIVE_CRASH_STARTUP\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
-  "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
+  "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:session_placement"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
   "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V7\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
@@ -1777,4 +1780,42 @@ test("Windows branding overlay: win.gn selects a placeholder-free Zan BRANDING a
       .equals(fs.readFileSync(path.join(scriptDir, "../../scripts/release/zan.ico"))),
     "engine chromium.ico overlay must stay byte-identical to scripts/release/zan.ico",
   );
+});
+
+test("session journal rebuild and restore cover native window and per-tab extra data", () => {
+  const save = "chrome/browser/sessions/session_service_base.cc";
+  const load = "chrome/browser/sessions/session_restore.cc";
+  const dir = createFixtureTree({
+    "chrome/browser/ui/browser_tabrestore.cc": '#include "chrome/browser/ui/browser_tabrestore.h"\n' +
+        '  glic::RestoreGlicStateFromExtraData(web_contents.get(), extra_data);\n',
+    [save]: '#include "chrome/browser/sessions/session_service_base.h"\n' +
+        '      sessions::CreateSetTabWindowCommand(window_id, session_id));\n' +
+        '  windows_to_track->insert(browser->GetSessionID());\n',
+    [load]: '#include "chrome/browser/sessions/session_restore.h"\n' +
+        '    WebContents* web_contents;\n    if (disposition ==\n' +
+        'tab.user_agent_override, tab.extra_data,\n          true /* from_session_restore */);\n' +
+        'tab.user_agent_override, tab.extra_data,\n          true /* from_session_restore */, std::nullopt);\n' +
+        '    // Apply the stored group.\n' +
+        '        tab.extra_data, true /* from_session_restore */, is_active_browser);\n' +
+        '      // 2. Track TYPE_NORMAL browsers.\n',
+    "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_ARC_INSET_FRAME_V5\n",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V8\n",
+    "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
+    "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
+    "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
+  });
+  try {
+    runApply(dir);
+    const read = name => fs.readFileSync(path.join(dir, name), "utf8");
+    assert.match(read(save), /CreateAddTabExtraDataCommand\(session_id, zan::kTabPlacement/);
+    assert.match(read(save), /CreateAddWindowExtraDataCommand\(/);
+    assert.match(read("chrome/browser/ui/browser_tabrestore.cc"),
+                 /RestoreTabPlacement\(web_contents.get\(\), extra_data\);[\s\S]+RestoreGlicState/);
+    assert.match(read(load), /is_foreign_session_restore_ \? foreign_extra : tab.extra_data/);
+    assert.match(read(load), /RestoreWindowSpace\(browser, window->extra_data\)/);
+    assert.match(runApply(dir), /already patched: chrome\/browser\/sessions\/session_restore.cc/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
