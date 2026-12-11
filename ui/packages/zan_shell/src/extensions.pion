@@ -13,7 +13,7 @@ fn extension_toolbar_capacity(store : SidebarStore, width : Double) -> Int {
   let w = if width > 0.0 { width } else { 240.0 }
   let lead = store.leading_inset.get().to_double()
   let menu = if !proto::keys_are_macos(ui::platform()) && zan_app_menu_fits(w, 0.0) { zan_app_menu_btn_side() } else { 0.0 }
-  let trail = if store.sidebar_occupies_space.get() { shell_ui::SHELL_DOCKED_TRAILING_INSET } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET }
+  let trail = if store.sidebar_pinned.get() { shell_ui::SHELL_DOCKED_TRAILING_INSET } else { shell_ui::SHELL_FLYOUT_TRAILING_INSET }
   let own = if store.top_toolbar_visible.get() { 32.0 } else { 0.0 }
   let free = w - (if lead > 8.0 { lead } else { 8.0 }) - menu - 32.0 - 96.0 - trail - own
   if free < 32.0 { 0 } else { (free / 32.0).to_int() }
