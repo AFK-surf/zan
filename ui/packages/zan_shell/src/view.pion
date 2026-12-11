@@ -1211,6 +1211,9 @@ fn build_sidebar_context_menu(
       })
     })
 
+    // 5a. The foot's Downloads: the recent downloads and All Downloads.
+    zan_dl_popover(body, root, store, fn() { menu_opener.v is Some((_, true)) })
+
     // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
     // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
     // focus moving on (Tab).
@@ -1536,8 +1539,10 @@ fn zan_app_menu_fits(w : Double, ext : Double) -> Bool {
 }
 
 /// A button of the sidebar's foot (Zen's `#zen-sidebar-foot-buttons`): a 32pt square with an 8pt corner, its 18pt
-/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself,
-/// or with `run` does that at once instead.
+/// glyph in the dimmed ink, the hover wash (kept while its menu is open). It opens its menu (`kind`) above itself
+/// (`rises`: the menu's own height above the button's top, kept as its distance from the window's foot so a resize
+/// moves the menu with the button), or with `run` does that at once instead; `adorn` adds
+/// to its face.
 fn zan_foot_btn(
   parent : view::View,
   store : SidebarStore,
@@ -1551,6 +1556,8 @@ fn zan_foot_btn(
   below~ : Bool = false,
   opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
   run~ : Option[() -> Unit] = None,
+  rises~ : Bool = false,
+  adorn~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   shell_ui::shell_menu_button(
     parent,
@@ -1573,7 +1580,7 @@ fn zan_foot_btn(
       let (_, y, _, h) = v.placed_window_now()
       store.context_menu_folders_open.set(false)
       // (a foot button's menu opens above it, a top button's below it)
-      store.context_menu_anchor_y.set(if below { y + h + 4.0 } else { y - 152.0 })
+      store.context_menu_anchor_y.set(if below { y + h + 4.0 } else if rises { y - v.window_h() } else { y - 152.0 })
       store.context_menu_target_id.set("")
       match opener {
         Some(r) => r.v = Some((v.id(), by_keys))
@@ -1593,6 +1600,7 @@ fn zan_foot_btn(
       shell_ui::shell_press(b, fn() { btn.pressed() })
       shell_ui::shell_focus_ring(b, fn() { btn.focus_shown() }, radius, dark_by=dark_by)
       let _ = shell_ui::shell_icon(b, icon, size=icon_size, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+      match adorn { Some(f) => f(b), None => () }
     },
   )
 }
@@ -1834,12 +1842,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     } else {
       Some(fn() { if zan_app_menu_fits(root.window_w(), 0.0) { zan_app_menu_btn_side() } else { 0.0 } })
     },
-    // (Zen's `downloads-button`: one press opens the Downloads page, no menu between)
+    // (Zen's `downloads-button`: its progress while anything downloads, the recent downloads above it)
     bar_leading_slot=Some(fn(bar : view::View) -> Unit {
       zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark)
-      zan_foot_btn(bar, store, "Downloads", shell_ui::ICON_DOWNLOAD, "downloads", dark_by=model.dark, run=Some(fn() {
-        (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
-      }))
+      zan_foot_btn(bar, store, "Downloads", shell_ui::ICON_DOWNLOAD, "downloads", dark_by=model.dark, rises=true, opener=Some(menu_opener), adorn=Some(fn(b) { zan_dl_foot_progress(b, store) }))
     }),
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
     bar_reserved=116.0,
@@ -1850,7 +1856,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
     store.close_context_menu()
-    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "folder") &&
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "folder" || kind == "downloads") &&
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }
