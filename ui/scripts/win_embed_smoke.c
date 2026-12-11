@@ -78,20 +78,75 @@ static void on_unhandled_key(void* host_ctx, uint32_t key_code, uint32_t mods) {
   (void)mods;
 }
 
-static void pump_ms(DWORD ms) {
+typedef int (*smoke_pred_fn)(void* ctx);
+
+static int pred_drag_ready(void* ctx) {
+  (void)ctx;
+  return g_last_drag_w > 0.0f;
+}
+
+static int pred_drag_grew(void* ctx) {
+  return g_last_drag_w > *(const float*)ctx;
+}
+
+static int pred_tabs_activated(void* ctx) {
+  (void)ctx;
+  return g_activate_count >= 1 && g_close_count >= 1;
+}
+
+static int pred_nav_submitted(void* ctx) {
+  return g_nav_count >= 1 && g_close_count >= *(const int*)ctx + 1;
+}
+
+static int pred_toolbar_toggled(void* ctx) {
+  return g_toolbar_toggle_count >= *(const int*)ctx + 1;
+}
+
+static void pump_ms(DWORD min_quiet_ms) {
   // Pure Win32 message loop — NO manual host tick polling (proves WM_APP /
-  // WM_TIMER drive embedded frames autonomously!).
-  DWORD end = GetTickCount() + ms;
+  // WM_TIMER drive embedded frames autonomously!). Extend the quiet window if
+  // a single DispatchMessageW stalls >= 30ms (e.g. WARP software present, given
+  // GetTickCount()'s 15.6ms resolution), up to a hard 2500ms cap. Check bounds
+  // before every dispatch so a steady message stream cannot overrun the deadline.
+  DWORD start = GetTickCount();
+  DWORD hard_end = start + (min_quiet_ms > 2500 ? min_quiet_ms : 2500);
+  DWORD quiet_end = start + min_quiet_ms;
   for (;;) {
-    MSG msg;
-    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
-    }
-    if ((int32_t)(GetTickCount() - end) >= 0) {
+    DWORD now = GetTickCount();
+    if ((int32_t)(now - quiet_end) >= 0 || (int32_t)(now - hard_end) >= 0) {
       break;
     }
-    Sleep(8);
+    MSG msg;
+    if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+      DWORD t0 = GetTickCount();
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+      DWORD t1 = GetTickCount();
+      if ((int32_t)(t1 - t0) >= 30) {
+        quiet_end = t1 + min_quiet_ms;
+      }
+    } else {
+      Sleep(8);
+    }
+  }
+}
+
+static int pump_until(smoke_pred_fn pred, void* ctx, DWORD max_ms) {
+  DWORD end = GetTickCount() + max_ms;
+  for (;;) {
+    if (pred(ctx)) {
+      return 1;
+    }
+    if ((int32_t)(GetTickCount() - end) >= 0) {
+      return 0;
+    }
+    MSG msg;
+    if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    } else {
+      Sleep(8);
+    }
   }
 }
 
@@ -115,6 +170,65 @@ static IUIAutomationElement* uia_find_by_name(IUIAutomation* uia,
   VariantClear(&v);
   root->lpVtbl->Release(root);
   return found;
+}
+
+static int uia_has_focused_edit(IUIAutomation* uia, HWND hwnd) {
+  if (!uia) {
+    return 0;
+  }
+  IUIAutomationElement* root = NULL;
+  if (FAILED(uia->lpVtbl->ElementFromHandle(uia, hwnd, &root)) || !root) {
+    return 0;
+  }
+  VARIANT v_type;
+  VariantInit(&v_type);
+  v_type.vt = VT_I4;
+  v_type.lVal = UIA_EditControlTypeId;
+  VARIANT v_focus;
+  VariantInit(&v_focus);
+  v_focus.vt = VT_BOOL;
+  v_focus.boolVal = VARIANT_TRUE;
+  IUIAutomationCondition* c_type = NULL;
+  IUIAutomationCondition* c_focus = NULL;
+  IUIAutomationCondition* c_and = NULL;
+  IUIAutomationElement* found = NULL;
+  if (SUCCEEDED(uia->lpVtbl->CreatePropertyCondition(uia, UIA_ControlTypePropertyId, v_type, &c_type)) && c_type &&
+      SUCCEEDED(uia->lpVtbl->CreatePropertyCondition(uia, UIA_HasKeyboardFocusPropertyId, v_focus, &c_focus)) && c_focus &&
+      SUCCEEDED(uia->lpVtbl->CreateAndCondition(uia, c_type, c_focus, &c_and)) && c_and) {
+    (void)root->lpVtbl->FindFirst(root, TreeScope_Descendants, c_and, &found);
+  }
+  int ok = found != NULL;
+  if (found) found->lpVtbl->Release(found);
+  if (c_and) c_and->lpVtbl->Release(c_and);
+  if (c_focus) c_focus->lpVtbl->Release(c_focus);
+  if (c_type) c_type->lpVtbl->Release(c_type);
+  root->lpVtbl->Release(root);
+  return ok;
+}
+
+typedef struct {
+  IUIAutomation* uia;
+  HWND hwnd;
+  const wchar_t* name;
+  int require_focused_edit;
+} UiaReadyCtx;
+
+static int pred_uia_ready(void* ctx) {
+  const UiaReadyCtx* c = (const UiaReadyCtx*)ctx;
+  if (!c || !c->uia) {
+    return 0;
+  }
+  if (c->name) {
+    IUIAutomationElement* el = uia_find_by_name(c->uia, c->hwnd, c->name);
+    if (!el) {
+      return 0;
+    }
+    el->lpVtbl->Release(el);
+  }
+  if (c->require_focused_edit && !uia_has_focused_edit(c->uia, c->hwnd)) {
+    return 0;
+  }
+  return 1;
 }
 
 static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -229,12 +343,28 @@ int main(int argc, char** argv) {
       "\"activeUrl\":\"https://example.com\",\"topInset\":38,\"leadingInset\":76,"
       "\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://example.com\"}]}";
   fn_push(sid_side, side_snap, (uint32_t)strlen(side_snap));
-  pump_ms(160);
+  pump_until(pred_drag_ready, NULL, 2000);
 
   float drag_w240 = g_last_drag_w;
   SetWindowPos(child_side, NULL, 0, 0, 320, 720, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-  pump_ms(160);
+  if (drag_w240 > 0.0f) {
+    pump_until(pred_drag_grew, &drag_w240, 2000);
+  }
   float drag_w320 = g_last_drag_w;
+
+  // Initialize UIA upfront and wake WM_GETOBJECT on both child HWNDs so each
+  // overlay step can deterministically wait for its target UIA tree + focused
+  // edit before injecting keyboard input (zero fixed-delay timing guesses).
+  IUIAutomation* uia = NULL;
+  if (SUCCEEDED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
+                                 &IID_IUIAutomation, (void**)&uia)) && uia) {
+    IUIAutomationElement* wake_s = NULL;
+    IUIAutomationElement* wake_o = NULL;
+    if (SUCCEEDED(uia->lpVtbl->ElementFromHandle(uia, child_side, &wake_s)) && wake_s)
+      wake_s->lpVtbl->Release(wake_s);
+    if (SUCCEEDED(uia->lpVtbl->ElementFromHandle(uia, child_ov, &wake_o)) && wake_o)
+      wake_o->lpVtbl->Release(wake_o);
+  }
 
   // 1. Tab search (`scope=tabs`) Enter activates tab with ZERO navigate calls!
   const char* ov_tabs =
@@ -243,27 +373,33 @@ int main(int argc, char** argv) {
       "\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"command\",\"scope\":\"tabs\",\"initialQuery\":\"\"},"
       "\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://example.com\"}]}";
   fn_push(sid_ov, ov_tabs, (uint32_t)strlen(ov_tabs));
-  pump_ms(160);
-  SendMessageW(child_ov, WM_KEYDOWN, VK_RETURN, 1);
-  SendMessageW(child_ov, WM_KEYUP, VK_RETURN, 1);
-  pump_ms(160);
+  UiaReadyCtx tabs_ready = {uia, child_ov, L"Switch to Example", 1};
+  int tabs_ready_ok = pump_until(pred_uia_ready, &tabs_ready, 2500);
+  if (tabs_ready_ok) {
+    SendMessageW(child_ov, WM_KEYDOWN, VK_RETURN, 1);
+    SendMessageW(child_ov, WM_KEYUP, VK_RETURN, 1);
+    (void)pump_until(pred_tabs_activated, NULL, 2500);
+  }
 
   // 2. Cmd+L (`intent=navigate` with prefilled URL): typing Chinese Unicode "你好Win" replaces old URL!
+  int close_before_nav = g_close_count;
   const char* ov_snap =
       "{\"windowId\":\"w1\",\"activeProfileId\":\"Default\",\"activeTabId\":1,"
       "\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,"
       "\"overlay\":{\"open\":true,\"seq\":2,\"intent\":\"navigate\",\"scope\":\"all\",\"initialQuery\":\"https://old.example/path\"},"
       "\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://old.example/path\"}]}";
   fn_push(sid_ov, ov_snap, (uint32_t)strlen(ov_snap));
-  pump_ms(160);
-
-  const wchar_t kQuery[] = {0x4F60, 0x597D, L'W', L'i', L'n'};
-  for (size_t i = 0; i < sizeof(kQuery) / sizeof(kQuery[0]); ++i) {
-    SendMessageW(child_ov, WM_CHAR, (WPARAM)kQuery[i], 1);
+  UiaReadyCtx nav_ready = {uia, child_ov, L"Omnibox Suggestions", 1};
+  int nav_ready_ok = pump_until(pred_uia_ready, &nav_ready, 2500);
+  if (nav_ready_ok) {
+    const wchar_t kQuery[] = {0x4F60, 0x597D, L'W', L'i', L'n'};
+    for (size_t i = 0; i < sizeof(kQuery) / sizeof(kQuery[0]); ++i) {
+      SendMessageW(child_ov, WM_CHAR, (WPARAM)kQuery[i], 1);
+    }
+    SendMessageW(child_ov, WM_KEYDOWN, VK_RETURN, 1);
+    SendMessageW(child_ov, WM_KEYUP, VK_RETURN, 1);
+    (void)pump_until(pred_nav_submitted, &close_before_nav, 2500);
   }
-  SendMessageW(child_ov, WM_KEYDOWN, VK_RETURN, 1);
-  SendMessageW(child_ov, WM_KEYUP, VK_RETURN, 1);
-  pump_ms(160);
 
   // 3. Real Windows UI Automation on BOTH embedded child HWNDs (sidebar + Settings overlay)!
   const char* ov_settings =
@@ -272,21 +408,14 @@ int main(int argc, char** argv) {
       "\"overlay\":{\"open\":true,\"seq\":3,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"},"
       "\"tabs\":[{\"id\":1,\"title\":\"Example\",\"url\":\"https://example.com\"}]}";
   fn_push(sid_ov, ov_settings, (uint32_t)strlen(ov_settings));
-  pump_ms(160);
 
   int uia_side_ok = 0;
   int uia_ov_invoke_ok = 0;
-  IUIAutomation* uia = NULL;
-  if (SUCCEEDED(CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
-                                 &IID_IUIAutomation, (void**)&uia)) && uia) {
-    // First query wakes WM_GETOBJECT (setting slot.asked = true); pump so trees publish.
-    IUIAutomationElement* wake_s = NULL;
-    IUIAutomationElement* wake_o = NULL;
-    if (SUCCEEDED(uia->lpVtbl->ElementFromHandle(uia, child_side, &wake_s)) && wake_s)
-      wake_s->lpVtbl->Release(wake_s);
-    if (SUCCEEDED(uia->lpVtbl->ElementFromHandle(uia, child_ov, &wake_o)) && wake_o)
-      wake_o->lpVtbl->Release(wake_o);
-    pump_ms(220);
+  if (uia) {
+    UiaReadyCtx side_ready = {uia, child_side, L"Reload", 0};
+    UiaReadyCtx settings_ready = {uia, child_ov, L"Top Address Toolbar: Hidden", 0};
+    pump_until(pred_uia_ready, &side_ready, 2500);
+    pump_until(pred_uia_ready, &settings_ready, 2500);
 
     IUIAutomationElement* side_btn = uia_find_by_name(uia, child_side, L"Reload");
     if (side_btn) {
@@ -302,7 +431,7 @@ int main(int argc, char** argv) {
                                                         &IID_IUIAutomationTogglePattern,
                                                         (void**)&tog)) && tog) {
         if (SUCCEEDED(tog->lpVtbl->Toggle(tog))) {
-          pump_ms(180);
+          pump_until(pred_toolbar_toggled, &before, 2500);
           if (g_toolbar_toggle_count == before + 1) {
             uia_ov_invoke_ok = 1;
           }
@@ -314,7 +443,7 @@ int main(int argc, char** argv) {
                                                           &IID_IUIAutomationInvokePattern,
                                                           (void**)&inv)) && inv) {
           if (SUCCEEDED(inv->lpVtbl->Invoke(inv))) {
-            pump_ms(180);
+            pump_until(pred_toolbar_toggled, &before, 2500);
             if (g_toolbar_toggle_count == before + 1) {
               uia_ov_invoke_ok = 1;
             }
@@ -346,7 +475,10 @@ int main(int argc, char** argv) {
   CoUninitialize();
 
   const char kExpectedExact[] = "{\"url\":\"\xE4\xBD\xA0\xE5\xA5\xBDWin\"}";
-  int ok = (drag_w320 > drag_w240) &&
+  int ok = (drag_w240 > 0.0f) &&
+           (drag_w320 > drag_w240) &&
+           tabs_ready_ok &&
+           nav_ready_ok &&
            (g_activate_count == 1) &&
            (g_nav_count == 1) &&
            (g_close_count >= 2) &&
@@ -354,8 +486,10 @@ int main(int argc, char** argv) {
            uia_side_ok &&
            uia_ov_invoke_ok;
 
-  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s}\n",
-         ok ? "true" : "false", drag_w240, drag_w320, g_activate_count, g_nav_count, g_close_count,
+  printf("{\"ok\":%s,\"dragW240\":%.1f,\"dragW320\":%.1f,\"tabsReadyOk\":%s,\"navReadyOk\":%s,\"activateCount\":%d,\"navCount\":%d,\"closeCount\":%d,\"lastNav\":%s,\"pureMsgLoop\":true,\"uiaSideOk\":%s,\"uiaOverlayInvokeOk\":%s}\n",
+         ok ? "true" : "false", drag_w240, drag_w320,
+         tabs_ready_ok ? "true" : "false", nav_ready_ok ? "true" : "false",
+         g_activate_count, g_nav_count, g_close_count,
          g_last_nav[0] ? g_last_nav : "null",
          uia_side_ok ? "true" : "false",
          uia_ov_invoke_ok ? "true" : "false");
