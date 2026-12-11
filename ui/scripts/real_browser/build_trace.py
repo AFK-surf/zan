@@ -1,0 +1,37 @@
+"""Build a separate test UI library and verify the runtime tree on this platform."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from runtime_inventory import TABLE, check_tree, table
+
+root = Path.cwd()
+package = root / "ui/packages/zan_shell"
+pion = os.environ["PIONC"]
+reviewed = table(TABLE.read_text(encoding="utf8").splitlines())
+run = subprocess.run([pion, "test", str(package), "--filter", "runtime native host entry inventory"],
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf8", errors="replace")
+if run.returncode:
+    sys.exit(run.stdout)
+check_tree(run.stdout.splitlines(), reviewed)
+# Keep relative manifest dependencies intact. The production package and output
+# library are never edited; only this disposable manifest enables the trace.
+out = root / "ui/out/trace" / ("zan_invar_shell.dll" if os.name == "nt" else "libzan_invar_shell.dylib")
+out.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix=".inventory-", dir=package.parent) as temporary:
+    test_package = Path(temporary)
+    shutil.copytree(package, test_package, dirs_exist_ok=True)
+    manifest = test_package / "pion.toml"
+    original = manifest.read_text(encoding="utf8")
+    if original.count("cc_flags = [") != 1:
+        raise ValueError("Expected one native compiler flags list")
+    manifest.write_text(original.replace("cc_flags = [", 'cc_flags = ["-DZAN_TEST_ACTION_TRACE", '),
+                        encoding="utf8")
+    subprocess.run([pion, "build", "--no-main", "--emit-cdylib", str(out), str(test_package)], check=True)
+marker = b"ZAN_TEST_ACTION_TRACE_FILE"
+if marker not in out.read_bytes() or marker in (out.parent.parent / out.name).read_bytes():
+    raise RuntimeError("Unexpected trace capability in test or production UI library")
+print(f"{len(reviewed)} runtime actions verified; test and production binaries checked")

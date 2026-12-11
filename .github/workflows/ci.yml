@@ -56,6 +56,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Check reviewed native action gaps and exemptions
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -B ui/scripts/real_browser/runtime_inventory.py --base "$BASE"
+          python3 -B ui/scripts/real_browser/runtime_inventory_test.py
+
       - name: Classify changed paths
         id: filter
         run: |
@@ -947,6 +955,9 @@ jobs:
         run: |
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
+          if [[ "${{ needs.changes.outputs.browser }}" == true ]]; then
+            python3 -B ui/scripts/real_browser/build_trace.py
+          fi
 
       - name: Run real browser profile cases
         if: needs.changes.outputs.browser == 'true'
@@ -1128,6 +1139,8 @@ jobs:
           "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
           if errorlevel 1 exit /b 1
           dir ui\out\zan_invar_shell.dll
+          if "${{ needs.changes.outputs.browser }}"=="true" python -B ui/scripts/real_browser/build_trace.py
+          if errorlevel 1 exit /b 1
           "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
           if errorlevel 1 exit /b 1
           dumpbin /headers ui\out\zan_invar_shell.dll | findstr /I "entry point subsystem characteristics"

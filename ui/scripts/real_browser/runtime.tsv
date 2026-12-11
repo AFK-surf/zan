@@ -1,0 +1,156 @@
+case_create	settings-profiles	Button/Add Profile	0	activate	createProfile
+case_delete	settings-delete	Button/Confirm Delete Profile RenamedProfile	0	activate	deleteProfile
+case_rename	settings-rename-secondary	Button/Save Rename Profile BrowserProfile	0	activate	renameProfile
+case_switch	settings-profiles	Button/Switch to Profile RenamedProfile	0	activate	showProfileInWindow
+gap:historical	app-menu	Button/1Password	0	activate	triggerExtensionAction
+gap:historical	app-menu	Button/Address Bar	0	activate	openCommandOverlay
+gap:historical	app-menu	Button/Alpha	0	activate	activateTab
+gap:historical	app-menu	Button/New Tab	0	activate	openCommandOverlay
+gap:historical	app-menu	Button/Reload	0	activate	executeCommand
+gap:historical	app-menu	Button/Space Work	0	activate	showProfileInWindow
+gap:historical	app-menu	Button/Toggle Sidebar	0	activate	toggleSidebar
+gap:historical	app-menu	MenuItem/Bookmarks	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/Developer Tools	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/Downloads	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/Extensions	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/Find in Page	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/History	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/Open a New Tab	0	activate	openCommandOverlay
+gap:historical	app-menu	MenuItem/Reopen Closed Tab	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/Save Page As…	0	activate	executeCommand
+gap:historical	app-menu	MenuItem/Settings	0	activate	openCommandOverlay
+gap:historical	new-tab-page	Button/Open Settings	0	activate	openCommandOverlay
+gap:historical	new-tab-page	Button/Sibling	0	activate	activateTab
+gap:historical	settings-delete	Button/Add Profile	0	activate	createProfile
+gap:historical	settings-delete	Button/Close Settings	0	activate	overlayClose
+gap:historical	settings-profiles	Button/Close Settings	0	activate	overlayClose
+gap:historical	settings-rename-secondary	Button/Add Profile	0	activate	createProfile
+gap:historical	settings-rename-secondary	Button/Close Settings	0	activate	overlayClose
+gap:historical	sidebar	Button/1Password	0	activate	triggerExtensionAction
+gap:historical	sidebar	Button/Address Bar	0	activate	openCommandOverlay
+gap:historical	sidebar	Button/Alpha	0	activate	activateTab
+gap:historical	sidebar	Button/New Tab	0	activate	openCommandOverlay
+gap:historical	sidebar	Button/Reload	0	activate	executeCommand
+gap:historical	sidebar	Button/Space Work	0	activate	showProfileInWindow
+gap:historical	sidebar	Button/Toggle Sidebar	0	activate	toggleSidebar
+gap:historical	tab-menu	Button/1Password	0	activate	triggerExtensionAction
+gap:historical	tab-menu	Button/Add Split View	0	activate	toggleSplit
+gap:historical	tab-menu	Button/Add to Favorites	0	activate	addFavorite
+gap:historical	tab-menu	Button/Address Bar	0	activate	openCommandOverlay
+gap:historical	tab-menu	Button/Alpha	0	activate	activateTab
+gap:historical	tab-menu	Button/Archive Tab	0	activate	archiveTab
+gap:historical	tab-menu	Button/Close Tab	0	activate	closeTab
+gap:historical	tab-menu	Button/Copy URL	0	activate	copyText
+gap:historical	tab-menu	Button/Duplicate Tab	0	activate	duplicateTab
+gap:historical	tab-menu	Button/Mute Tab	0	activate	setTabMuted
+gap:historical	tab-menu	Button/New Tab	0	activate	openCommandOverlay
+gap:historical	tab-menu	Button/New Tab	1	activate	createTab
+gap:historical	tab-menu	Button/Pin Tab	0	activate	setTabPinned
+gap:historical	tab-menu	Button/Reload	0	activate	executeCommand
+gap:historical	tab-menu	Button/Reload Tab	0	activate	executeCommand
+gap:historical	tab-menu	Button/Reopen Closed Tab	0	activate	executeCommand
+gap:historical	tab-menu	Button/Space Work	0	activate	showProfileInWindow
+gap:historical	tab-menu	Button/Toggle Sidebar	0	activate	toggleSidebar
+gap:historical	virtual-bottom	Button/Address Bar	0	activate	openCommandOverlay
+gap:historical	virtual-bottom	Button/Reload	0	activate	executeCommand
+gap:historical	virtual-bottom	Button/Row 49	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 50	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 51	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 52	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 53	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 54	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 55	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 56	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 57	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 58	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 59	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 60	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 61	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 62	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 63	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Row 64	0	activate	activateTab
+gap:historical	virtual-bottom	Button/Space Work	0	activate	showProfileInWindow
+gap:historical	virtual-bottom	Button/Toggle Sidebar	0	activate	toggleSidebar
+gap:historical	virtual-top	Button/Address Bar	0	activate	openCommandOverlay
+gap:historical	virtual-top	Button/New Tab	0	activate	openCommandOverlay
+gap:historical	virtual-top	Button/Reload	0	activate	executeCommand
+gap:historical	virtual-top	Button/Row 1	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 10	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 11	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 12	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 13	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 14	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 15	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 16	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 2	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 2	0	drag-before:Row 1	activateTab,moveTab
+gap:historical	virtual-top	Button/Row 3	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 4	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 5	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 6	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 7	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 8	0	activate	activateTab
+gap:historical	virtual-top	Button/Row 9	0	activate	activateTab
+gap:historical	virtual-top	Button/Space Work	0	activate	showProfileInWindow
+gap:historical	virtual-top	Button/Toggle Sidebar	0	activate	toggleSidebar
+local	app-menu	Button/Create New	0	activate	-
+local	app-menu	Button/Dismiss Context Menu	0	activate	-
+local	app-menu	Button/Extensions	0	activate	-
+local	app-menu	Button/Hide Pinned Tabs of Work	0	activate	-
+local	app-menu	Button/Library	0	activate	-
+local	app-menu	Button/Zan Menu	0	activate	-
+local	app-menu	Region/Sidebar Context Menu	0	activate	-
+local	new-tab-page	Button/Keyboard Hints	0	activate	-
+local	new-tab-page	TextField/Search or Enter URL	0	activate	-
+local	settings-delete	Button/About	0	activate	-
+local	settings-delete	Button/Cancel Delete Profile	0	activate	-
+local	settings-delete	Button/Clear	0	activate	-
+local	settings-delete	Button/Delete Profile Home	0	activate	-
+local	settings-delete	Button/General	0	activate	-
+local	settings-delete	Button/Rename Profile Home	0	activate	-
+local	settings-delete	Button/Shortcuts	0	activate	-
+local	settings-delete	TextField/Filter Settings	0	activate	-
+local	settings-delete	TextField/New Profile Name	0	activate	-
+local	settings-profiles	Button/About	0	activate	-
+local	settings-profiles	Button/Clear	0	activate	-
+local	settings-profiles	Button/Delete Profile Home	0	activate	-
+local	settings-profiles	Button/Delete Profile RenamedProfile	0	activate	-
+local	settings-profiles	Button/General	0	activate	-
+local	settings-profiles	Button/Rename Profile Home	0	activate	-
+local	settings-profiles	Button/Rename Profile RenamedProfile	0	activate	-
+local	settings-profiles	Button/Shortcuts	0	activate	-
+local	settings-profiles	TextField/Filter Settings	0	activate	-
+local	settings-profiles	TextField/New Profile Name	0	activate	-
+local	settings-rename-secondary	Button/About	0	activate	-
+local	settings-rename-secondary	Button/Cancel Rename Profile	0	activate	-
+local	settings-rename-secondary	Button/Clear	0	activate	-
+local	settings-rename-secondary	Button/Delete Profile Home	0	activate	-
+local	settings-rename-secondary	Button/General	0	activate	-
+local	settings-rename-secondary	Button/Rename Profile Home	0	activate	-
+local	settings-rename-secondary	Button/Shortcuts	0	activate	-
+local	settings-rename-secondary	TextField/Filter Settings	0	activate	-
+local	settings-rename-secondary	TextField/New Profile Name	0	activate	-
+local	settings-rename-secondary	TextField/Rename Profile	0	activate	-
+local	sidebar	Button/Alpha	0	context-menu	-
+local	sidebar	Button/Create New	0	activate	-
+local	sidebar	Button/Extensions	0	activate	-
+local	sidebar	Button/Hide Pinned Tabs of Work	0	activate	-
+local	sidebar	Button/Library	0	activate	-
+local	sidebar	Button/Zan Menu	0	activate	-
+local	tab-menu	Button/Create New	0	activate	-
+local	tab-menu	Button/Dismiss Context Menu	0	activate	-
+local	tab-menu	Button/Extensions	0	activate	-
+local	tab-menu	Button/Hide Pinned Tabs of Work	0	activate	-
+local	tab-menu	Button/Library	0	activate	-
+local	tab-menu	Button/Zan Menu	0	activate	-
+local	tab-menu	Region/Sidebar Context Menu	0	activate	-
+local	virtual-bottom	Button/Create New	0	activate	-
+local	virtual-bottom	Button/Extensions	0	activate	-
+local	virtual-bottom	Button/Hide Pinned Tabs of Work	0	activate	-
+local	virtual-bottom	Button/Library	0	activate	-
+local	virtual-bottom	Button/Zan Menu	0	activate	-
+local	virtual-top	Button/Create New	0	activate	-
+local	virtual-top	Button/Extensions	0	activate	-
+local	virtual-top	Button/Hide Pinned Tabs of Work	0	activate	-
+local	virtual-top	Button/Library	0	activate	-
+local	virtual-top	Button/Zan Menu	0	activate	-
