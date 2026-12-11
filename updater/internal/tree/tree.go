@@ -54,6 +54,9 @@ type ScanOptions struct {
 	// IgnoreExecBit forces Executable=false on all regular files (required for win32-x64
 	// because Windows NTFS / Go os.Lstat never exposes POSIX 0111 executable bits).
 	IgnoreExecBit bool
+	// macOS Chromium keeps a hard link to its main executable outside the bundle.
+	// Only an installed delta source may have this alias; its bytes are hashed as usual.
+	allowLinkedChromium bool
 }
 
 // IgnoreExecBitForPlatform returns true for Windows targets where POSIX exec bits do not exist.
@@ -135,8 +138,10 @@ func ScanDirWithOptions(root string, opts ScanOptions) (*Snapshot, error) {
 				LinkTarget: normTarget,
 			})
 		case mode.IsRegular():
-			if err := checkNoHardlink(linfo, rel); err != nil {
-				return err
+			if !opts.allowLinkedChromium || rel != "Contents/MacOS/Chromium" {
+				if err := checkNoHardlink(linfo, rel); err != nil {
+					return err
+				}
 			}
 			execBit := !opts.IgnoreExecBit && (mode&0o111 != 0)
 			hashJobs = append(hashJobs, hashJob{entryIdx: len(entries), fullPath: full, linfo: linfo})
@@ -241,6 +246,18 @@ func HashDir(root string) (string, error) {
 // HashDirForPlatform returns the canonical treeSha256 for root matching target platform.
 func HashDirForPlatform(root, plat string) (string, error) {
 	snap, err := ScanDirForPlatform(root, plat)
+	if err != nil {
+		return "", err
+	}
+	return snap.TreeSHA256, nil
+}
+
+// HashInstalledDeltaBase uses the same canonical digest as release and staging checks.
+func HashInstalledDeltaBase(root, plat string) (string, error) {
+	snap, err := ScanDirWithOptions(root, ScanOptions{
+		IgnoreExecBit:       IgnoreExecBitForPlatform(plat),
+		allowLinkedChromium: plat == "darwin-arm64",
+	})
 	if err != nil {
 		return "", err
 	}
