@@ -944,8 +944,6 @@ pub fn build_command_bar_overlay(
     let ex = model.exclusive()
     (ex.active is ExclusiveKind::CommandBar) && ex.tag == "command_bar"
   }
-  let built : signals::Ref[Bool] = ui::ref_new(false)
-  let reopen_cb : signals::Ref[() -> Unit] = ui::ref_new(fn() { () })
   let hints_open = signals::signal(false)
   let cb_open_gen = signals::signal(0)
   root.pick_kept(
@@ -966,7 +964,8 @@ pub fn build_command_bar_overlay(
         is_open,
         props.on_close,
         props.field,
-        built.v,
+        // (there at once as it opens, as Zen's floating address bar: its recording shows it whole within a frame)
+        false,
         column,
         fn(panel : view::View) -> Unit {
           panel.reacts(fn() { props.field.text() }, fn(q : String) -> Unit {
@@ -1168,7 +1167,7 @@ pub fn build_command_bar_overlay(
       })
 
       panel.show(fn() { hints_open.get() }, at_once=true, fn(h : view::View) -> Unit { shell_palette_hints(h, "Run", dark_by=model.dark) })
-    }, on_reopen=reopen_cb)
+    })
     },
     at_once=true,
     keeps=true,
@@ -1176,11 +1175,9 @@ pub fn build_command_bar_overlay(
       if on {
         hints_open.set(false)
         cb_open_gen.set(signals::untracked(fn() { cb_open_gen.get() }) + 1)
-        (reopen_cb.v)()
       }
     },
   )
-  built.v = true
 }
 
 ///| Builds the Tab Search overlay (`Cmd+Shift+A`, exact tag `"tab_search"`): open tabs across Spaces, then

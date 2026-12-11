@@ -417,6 +417,9 @@ pub let LIST_FADE_OUT_MS : Double = 80.0
 ///| One frame: a row faded out is told to close this long after its fade ends, once that end is drawn.
 let LIST_FADE_FRAME_MS : Double = 16.0
 
+///| How long a tab's close X takes to draw itself in as it shows (Zen's 0.12s `rotate` / `width` transition): ms.
+let TAB_X_IN_MS : Double = 120.0
+
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
 let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
 
@@ -1345,7 +1348,10 @@ fn build_tab_row_by(
     let bound_id : signals::Ref[String] = ui::ref_new("")
     // (the button's press, lifted to the row: the wash is the row's)
     let pressed = signals::signal(false)
-    let hover_t = shell_fade(slot, fn() { (slot.pointed() || slot.pointed_in() || pressed.get()) && dr.id.get() == "" })
+    // (the hover wash on and off at once, as Zen's `.tab-background`, which has no transition)
+    let hover_t = fn() -> Double {
+      if (slot.pointed() || slot.pointed_in() || pressed.get()) && dr.id.get() == "" { 1.0 } else { 0.0 }
+    }
     // (whether the close button shows, as a cell the title's room reads while it is laid out)
     let closable : signals::Signal[Bool] = signals::signal(false)
     // Keep a hover-mounted close button alive while it owns keyboard focus or
@@ -1358,7 +1364,12 @@ fn build_tab_row_by(
     }
     let on_hover_change : signals::Ref[(Bool) -> Unit] = ui::ref_new(fn(_on : Bool) -> Unit { () })
     let pointed_started : signals::Ref[Bool] = ui::ref_new(false)
+    // (the tree's frame count as the pointer came onto the row, -1 while it is off: a press on the close button closes
+    // only once two frames have begun since, the first drawing the button and the next following it, so the button
+    // has been on screen under the pointer for a whole frame)
+    let pointed_from_frame : signals::Ref[Int] = ui::ref_new(-1)
     slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit {
+      pointed_from_frame.v = if on { slot.tree.frame_seq() } else { -1 }
       closable.set(on)
       if pointed_started.v {
         (on_hover_change.v)(on)
@@ -1745,18 +1756,16 @@ fn build_tab_row_by(
       )
     })
 
-    // Hover-revealed close button: mounted via `show` (NEVER `alpha=0`), overlaid on the trailing edge.
-    // Latches `armed_at_down` when the pointer goes down: if the close icon has not yet faded past
-    // 50% opacity at press-down (e.g. a direct 0ms-dwell click on an unhovered tab's trailing edge),
-    // the click selects the tab instead of accidentally closing it.
+    // Hover-revealed close button: mounted via `show` (NEVER `alpha=0`), overlaid on the trailing edge, whole from
+    // its first frame as Zen's (`display: none` to `block` on hover). One more than Zen, on purpose: a press closes
+    // only once the button has been on screen under the pointer for a whole frame (`armed_at_down`, by the tree's
+    // frame count, never the clock): a 0ms-dwell tap on an unhovered row's trailing edge (touch, automation), or a
+    // pointer coming back onto a row whose button stayed for its keyboard focus, selects the tab instead.
     slot.show(fn() { show_close() && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
-      let close_in = motion::NodeWay::new(0.0)
       let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
-      shell_go(close_in, close_wrap, 1.0, MO_HOVER_MS)
       let _ = close_wrap
       .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
       .center()
-      .alpha(view::Live::By(fn() { close_in.shown(close_wrap) }))
       let _ = headless::button(
         close_wrap,
         fn() { "Close " + tab_title() },
@@ -1775,7 +1784,8 @@ fn build_tab_row_by(
           close_id.v = Some(cb.id())
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
-              armed_at_down.v = close_in.shown(close_wrap) >= 0.5
+              let from = pointed_from_frame.v
+              armed_at_down.v = from >= 0 && cb.tree.frame_seq() >= from + 2
             } else {
               // Always clear any disarmed latch once the pointer press ends
               // (including cancelled drag-off presses) so subsequent keyboard
@@ -1783,8 +1793,16 @@ fn build_tab_row_by(
               armed_at_down.v = true
             }
           }, at_start=false)
-          let face_t = shell_fade_asym(cb, fn() { btn.hovered() || btn.pressed() })
+          // (its hover wash on and off at once, as Zen's `.tab-close-button`, which has no transition)
+          let face_t = fn() -> Double { if btn.hovered() || btn.pressed() { 1.0 } else { 0.0 } }
           let down_t = shell_fade(cb, fn() { btn.pressed() }, duration_ms=MO_KEY_MS)
+          // Zen's X draws itself in as it shows (`@starting-style`): its strokes from flat and 12pt long to crossed at
+          // 45 degrees and 15pt, over 120ms on CSS `ease` (`vertical-tabs.css` `.tab-close-button::before/::after`).
+          let reduced = signals::untracked(ui::reduced_motion)
+          let x_in = motion::NodeWay::new(if reduced { 1.0 } else { 0.0 })
+          if !reduced {
+            x_in.go(cb, 1.0, shell_spec(TAB_X_IN_MS, ease=shell_ease()))
+          }
           // 32pt wide to the row's trailing edge: Zen's 24pt button, its corner concentric with the wash 6pt round it,
           // its middle 18pt in from the wash's end.
           let _ = cb
@@ -1808,9 +1826,14 @@ fn build_tab_row_by(
               // Honest close glyph (Zen's 1.5pt crossed X) matching CloseTab until Batch 2 adds a real C++ resetPinnedTab RPC.
               let _ = row_pinned_c.get()
               let ink = shell_frame_ink(model.dark())
+              let k = x_in.shown(face)
+              let turn = 0.7853981633974483 * k
+              let half = (12.0 + 3.0 * k) * 0.5
+              let dx = half * turn.cos()
+              let dy = half * turn.sin()
               [
-                paint::line([(6.7, 6.7), (17.3, 17.3)], width=1.5, color=ink),
-                paint::line([(17.3, 6.7), (6.7, 17.3)], width=1.5, color=ink),
+                paint::line([(12.0 - dx, 12.0 - dy), (12.0 + dx, 12.0 + dy)], width=1.5, color=ink),
+                paint::line([(12.0 + dx, 12.0 - dy), (12.0 - dx, 12.0 + dy)], width=1.5, color=ink),
               ]
             }))
             shell_press(face, fn() { btn.pressed() })
@@ -3224,13 +3247,12 @@ pub fn build_omnibox_palette(
     (ex.active is ExclusiveKind::OmniboxSuggest) &&
     (ex.matches_tag("shell_omnibox") || ex.matches_tag("omnibox"))
   }
-  // Opened by the person: fade in. Already open when the shell is built: there at once.
-  let built : signals::Ref[Bool] = ui::ref_new(false)
   let _ = host.box(fn(ov_host : view::View) -> Unit {
     let _ = ov_host.over(view::Live::Is(true)).points(view::Live::Is(false))
     // Closes at once: Cmd+L, type, Enter, Cmd+L again must never meet a palette still on its way out.
     ov_host.show(is_open, fn(layer : view::View) -> Unit {
-      let reveal = shell_reveal(layer, built.v, enter_ms=MO_KEY_MS, exit_ms=0.0)
+      // (there at once, opened or closed, as Zen's address bar: no fade in or out)
+      let reveal = shell_reveal(layer, false, enter_ms=MO_KEY_MS, exit_ms=0.0)
       let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
 
       // Non-swallowing click-outside observer: a press outside the palette closes it and still lands on the page.
@@ -3448,7 +3470,6 @@ pub fn build_omnibox_palette(
       })
     })
   })
-  built.v = true
 }
 
 ///| building a page column. Reuses the exact Space-tinted frame ground,

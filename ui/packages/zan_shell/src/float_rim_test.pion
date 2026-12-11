@@ -179,18 +179,20 @@ fn rim_top(t : ui::Tester) -> Double {
 
 test "a floating surface's shadow is cut by no edge of its window in any frame of its way in or out, at 60 and 120Hz (Settings 639x350, palettes 960x480; Light+Dark)" {
   with_zan_test_globals(fn() {
-    let scenes : Array[(String, String, String, String, Double, Double)] = [
-      ("Settings 639x350", "settings", "all", "", 639.0, 350.0),
-      ("Command Bar 960x480", "command", "all", "", 960.0, 480.0),
-      ("Tab Search 960x480", "command", "tabs", "qqq", 960.0, 480.0),
-      ("address palette 960x480", "navigate", "all", "", 960.0, 480.0),
-      ("new tab palette 960x480", "newTab", "all", "", 960.0, 480.0),
+    // (the last: whether it comes in from off where it rests; the Command Bar and the address palettes are there at
+    // once, as Zen's floating address bar)
+    let scenes : Array[(String, String, String, String, Double, Double, Bool)] = [
+      ("Settings 639x350", "settings", "all", "", 639.0, 350.0, true),
+      ("Command Bar 960x480", "command", "all", "", 960.0, 480.0, false),
+      ("Tab Search 960x480", "command", "tabs", "qqq", 960.0, 480.0, true),
+      ("address palette 960x480", "navigate", "all", "", 960.0, 480.0, false),
+      ("new tab palette 960x480", "newTab", "all", "", 960.0, 480.0, false),
     ]
     let mut id = 19900
     for dark in [false, true] {
       let tone = if dark { "dark" } else { "light" }
       for scene in scenes {
-        let (name, intent, ov_scope, query, w, h) = scene
+        let (name, intent, ov_scope, query, w, h, rises) = scene
         for hz in [60.0, 120.0] {
           let what = "\{tone} \{name} at \{hz.to_int()}Hz"
           id += 1
@@ -210,8 +212,13 @@ test "a floating surface's shadow is cut by no edge of its window in any frame o
               tops.push(top)
             }
           }
-          // (its way in is as it was: it still comes from off where it rests)
-          debug_assert(tops.length() > 2 && tops[0] != tops[tops.length() - 1], "\{what}: it comes in from off where it rests (first \{tops[0]}, at rest \{tops[tops.length() - 1]})")
+          if rises {
+            // (its way in is as it was: it still comes from off where it rests)
+            debug_assert(tops.length() > 2 && tops[0] != tops[tops.length() - 1], "\{what}: it comes in from off where it rests (first \{tops[0]}, at rest \{tops[tops.length() - 1]})")
+          } else {
+            // (there at once: its shadow is where it rests from its first frame)
+            debug_assert(tops.length() > 2 && tops[0] == tops[tops.length() - 1], "\{what}: there at once, where it rests (first \{tops[0]}, at rest \{tops[tops.length() - 1]})")
+          }
           let (cast, asked) = rim_cast(t, w, h, dark, what + " at rest")
           debug_assert(rim_near(cast.4, asked), "\{what}: at rest, sigma \{cast.4} for the \{asked} its room asks")
           t.key(ui::key_escape)
