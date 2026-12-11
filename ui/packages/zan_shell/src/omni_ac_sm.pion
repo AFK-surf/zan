@@ -531,12 +531,19 @@ pub fn omni_sm_step_arrow(
   if n == 0 {
     return omni_sm_no_effect(state)
   }
+  // A first row that only searches for the draft as typed (Chromium's default
+  // what-you-typed match) is the draft itself, as Chromium's selected default row is:
+  // ArrowDown goes past it to the next row and ArrowUp onto it is back at the draft.
+  let lo = if items[0].kind == "navigate" && !items[0].is_switch_tab && items[0].preview_text == state.draft.text.trim() { 1 } else { 0 }
+  if n <= lo {
+    return omni_sm_no_effect(state)
+  }
   let cur_idx = omni_sm_selected_index(state, base_items)
   let next_idx = if cur_idx < 0 {
-    if delta > 0 { 0 } else { n - 1 }
+    if delta > 0 { lo } else { n - 1 }
   } else {
     let raw = cur_idx + delta
-    if raw < 0 || raw >= n { -1 } else { raw }
+    if raw < lo || raw >= n { -1 } else { raw }
   }
   if next_idx < 0 {
     // Wrap back to draft: preserve `state.draft` and `state.draft_sel` intact, drop synthetic row0_visit!
@@ -563,21 +570,30 @@ pub fn omni_sm_step_arrow(
     OmniAcPhase::Idle(_) => None
   }
   let picked = items[next_idx]
-  let end_u16 = utf16_code_unit_len(picked.preview_text)
+  // A previewed URL (a site, an open tab) puts its caret at its start, as Firefox shows
+  // "the start of the URL visible": the field scrolls to follow its caret, and one at the
+  // end of a long tracking query hid the site's name. Words to search keep it at the end.
+  let at = if omni_sm_preview_is_url(picked) { 0 } else { utf16_code_unit_len(picked.preview_text) }
   let next_state = OmniAcState::{
     draft: state.draft,
     phase: OmniAcPhase::Stepping(picked.key, row0),
     caret_at_end: true,
     draft_sel: state.draft_sel,
-    active_sel: Some((end_u16, end_u16)),
+    active_sel: Some((at, at)),
     pending_field_restore: false,
     live_tabs: state.live_tabs,
   }
   OmniSmStepResult::{
     state: next_state,
-    set_field: Some((picked.preview_text, end_u16, end_u16)),
+    set_field: Some((picked.preview_text, at, at)),
     query_host: None,
   }
+}
+
+/// Whether row `it` previews a URL (the inline-autocomplete Visit row, an open tab, or a row
+/// whose field text is the URL it opens) rather than words, a command or an answer.
+pub fn omni_sm_preview_is_url(it : OmniSmItem) -> Bool {
+  it.kind == "visit" || it.is_switch_tab || (it.kind == "navigate" && it.preview_text == it.target)
 }
 
 /// Reconciles `state` after a background snapshot or omnibox match refresh.

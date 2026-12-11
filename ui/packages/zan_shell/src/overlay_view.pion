@@ -45,6 +45,83 @@ fn ov_ascii_lower(s : String) -> String {
   out.to_string()
 }
 
+/// Case-folds `s` for telling whether two searches are the same words: ASCII, Latin-1,
+/// Latin Extended-A, Greek and Cyrillic capitals (all two-byte UTF-8 at most) map to their
+/// small letters, and a final sigma to sigma, so `café` / `CAFÉ` fold alike. As Unicode's
+/// full case folding does, `İ` folds to `i` + U+0307 (so `KİR` stays apart from `kır`),
+/// and `ß` / `ẞ` to `ss` (so `Straße` / `STRASSE` fold alike).
+fn ov_fold_case(s : String) -> String {
+  let n = s.length()
+  let mut plain = true
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i).to_int() & 0xFF
+    if (c >= 65 && c <= 90) || c >= 0x80 {
+      plain = false
+      break
+    }
+    i = i + 1
+  }
+  if plain {
+    return s
+  }
+  let sb = StringBuilder::new()
+  let mut k = 0
+  while k < n {
+    let c = s.code_unit_at(k).to_int() & 0xFF
+    if c < 0x80 {
+      sb.write_char((if c >= 65 && c <= 90 { c + 32 } else { c }).unsafe_to_char())
+      k = k + 1
+    } else if c >= 0xC2 && c <= 0xDF && k + 1 < n {
+      let cp = ((c & 0x1F) << 6) | (s.code_unit_at(k + 1).to_int() & 0x3F)
+      if cp == 0x130 {
+        sb.write_char('i')
+        sb.write_char((0x307).unsafe_to_char())
+      } else if cp == 0xDF {
+        sb.write_char('s')
+        sb.write_char('s')
+      } else {
+        sb.write_char(ov_fold_cp(cp).unsafe_to_char())
+      }
+      k = k + 2
+    } else if c == 0xE1 && k + 2 < n && (s.code_unit_at(k + 1).to_int() & 0xFF) == 0xBA && (s.code_unit_at(k + 2).to_int() & 0xFF) == 0x9E {
+      sb.write_char('s')
+      sb.write_char('s')
+      k = k + 3
+    } else {
+      sb.write_byte(c.to_byte())
+      k = k + 1
+    }
+  }
+  sb.to_string()
+}
+
+fn ov_fold_cp(cp : Int) -> Int {
+  if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) || (cp >= 0x391 && cp <= 0x3AB && cp != 0x3A2) || (cp >= 0x410 && cp <= 0x42F) {
+    cp + 32
+  } else if (cp >= 0x100 && cp <= 0x12F) || (cp >= 0x132 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177) {
+    cp | 1
+  } else if (cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E) {
+    if cp % 2 == 1 { cp + 1 } else { cp }
+  } else if cp == 0x178 {
+    0xFF
+  } else if cp >= 0x400 && cp <= 0x40F {
+    cp + 80
+  } else if cp == 0x386 {
+    0x3AC
+  } else if cp >= 0x388 && cp <= 0x38A {
+    cp + 37
+  } else if cp == 0x38C {
+    0x3CC
+  } else if cp == 0x38E || cp == 0x38F {
+    cp + 63
+  } else if cp == 0x3C2 {
+    0x3C3
+  } else {
+    cp
+  }
+}
+
 fn ov_contains_ci(haystack : String, needle_lower : String) -> Bool {
   let m = needle_lower.length()
   if m == 0 {
@@ -380,6 +457,26 @@ fn ov_omni_active_matches(store : SidebarStore, trimmed : String) -> Array[OmniM
   }
 }
 
+/// Chromium's matches with its default match (`matches[0]`, what Enter does) kept first,
+/// then the person's own (sites visited, bookmarked or typed, and the calculator), then
+/// the engine's searches and suggestions, each group in Chromium's order.
+fn ov_omni_own_first(matches : Array[OmniMatchItem]) -> Array[OmniMatchItem] {
+  let own : Array[OmniMatchItem] = []
+  let rest : Array[OmniMatchItem] = []
+  for i, m in matches {
+    let cat = ov_omni_category_from_wire(m.category)
+    if i == 0 {
+      own.push(m)
+    } else if cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest {
+      rest.push(m)
+    } else {
+      own.push(m)
+    }
+  }
+  own.extend(rest)
+  own
+}
+
 fn ov_build_omnibox_base_for_query(
   store : SidebarStore,
   q : String,
@@ -474,8 +571,12 @@ fn ov_build_omnibox_base_for_query(
     }
   }
   // Append real Chromium AutocompleteController suggestions strictly for the
-  // active request sequence AND matching query without duplicating open tabs.
-  let matches = ov_omni_active_matches(store, trimmed)
+  // active request sequence AND matching query without duplicating open tabs,
+  // the person's own sites before the engine's suggestions (ov_omni_own_first),
+  // and a search that differs from one already shown only in case (`tripo` /
+  // `Tripo`) once.
+  let matches = ov_omni_own_first(ov_omni_active_matches(store, trimmed))
+  let seen_queries : Map[String, Bool] = Map::new()
   for m in matches {
     if items.length() >= 8 {
       break
@@ -483,8 +584,16 @@ fn ov_build_omnibox_base_for_query(
     if m.url == "" || seen_urls.contains(m.url) {
       continue
     }
-    seen_urls[m.url] = true
     let cat = ov_omni_category_from_wire(m.category)
+    if cat == proto::OmniSuggestCategory::Search || cat == proto::OmniSuggestCategory::SearchSuggest {
+      let words = if m.fill_into_edit.trim() != "" { m.fill_into_edit } else { m.title }
+      let qk = ov_fold_case(words.trim())
+      if qk != "" && seen_queries.contains(qk) {
+        continue
+      }
+      seen_queries[qk] = true
+    }
+    seen_urls[m.url] = true
     let title = if m.title != "" { m.title } else { m.url }
     items.push(proto::OmniSuggestItem::{
       category: cat,

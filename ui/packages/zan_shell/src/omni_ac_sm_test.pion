@@ -510,3 +510,51 @@ test "omni_ac_sm: PR #163 R1/R2 regressions - exact matcher Visit liveness, IME 
   debug_assert(sm_submit_str(omni_sm_submit(r1_stale.state, [r1_row])) == "text:abcd" && r1_stale.set_field == Some(("abcd", 3, 1)), "stale Switch-to-tab URL in tabs falls back to draft")
   debug_assert(sm_submit_str(omni_sm_submit(r1_reselected.state, [r1_row])) == "text:abcd" && !omni_sm_switch_pill(r1_reselected.state, [r1_row]), "ArrowDown on stale visible rows cannot re-select closed or navigated tab")
 }
+
+fn sm_nav(url : String, preview : String) -> OmniSmItem {
+  OmniSmItem::{ key: "nav:" + url, kind: "navigate", preview_text: preview, target: url, is_switch_tab: false }
+}
+
+test "omni_ac_sm: what-you-typed row is the draft, and a previewed URL shows its start" {
+  let studio = "https://studio.tripo3d.ai/workspace/generate?utm_source=partner&_ref=WwPyocSh-xyZWeZ1l1xAFXGoUkrW220Y:RsP340&sharedid=&irgwc=1&afsrc=1"
+  let base = [
+    sm_nav("https://www.google.com/search?q=tripo", "tripo"),
+    sm_nav(studio, studio),
+    sm_nav("https://developers.tripo3d.ai/", "https://developers.tripo3d.ai/"),
+    sm_nav("https://www.google.com/search?q=Tripoli", "Tripoli"),
+  ]
+  let s0 = omni_sm_on_field_edit(omni_sm_reset("", suppress_inline=false), "tripo", 5, 5, false, true).state
+
+  // One ArrowDown goes past the what-you-typed row to the first site; its caret sits at the
+  // URL's start (so the field shows the site's name), and Enter opens the whole URL.
+  let d1 = omni_sm_step_arrow(s0, 1, base)
+  debug_assert(omni_sm_selected_index(d1.state, base) == 1, "ArrowDown x1 selects studio.tripo3d.ai")
+  debug_assert(d1.set_field == Some((studio, 0, 0)), "URL preview puts the caret at its start")
+  debug_assert(d1.state.active_sel == Some((0, 0)), "IME restore keeps the start caret")
+  debug_assert(sm_submit_str(omni_sm_submit(d1.state, base)) == "url:" + studio, "Enter opens the full original URL")
+
+  // Words to search keep the caret at their end.
+  let d3 = omni_sm_step_arrow(omni_sm_step_arrow(d1.state, 1, base).state, 1, base)
+  debug_assert(d3.set_field == Some(("Tripoli", 7, 7)), "search preview keeps the caret at its end")
+
+  // ArrowUp from the first site is back at the draft; ArrowUp from the draft wraps to the last row
+  // and never stops on the what-you-typed row.
+  let u1 = omni_sm_step_arrow(d1.state, -1, base)
+  debug_assert(omni_sm_selected_index(u1.state, base) == -1 && u1.set_field == Some(("tripo", 5, 5)), "ArrowUp from row 1 returns to the draft")
+  let w1 = omni_sm_step_arrow(s0, -1, base)
+  debug_assert(omni_sm_selected_index(w1.state, base) == 3, "ArrowUp from the draft wraps to the last row")
+
+  // Editing after a URL preview makes the field's words the draft as usual.
+  let e1 = omni_sm_on_field_edit(d1.state, "x" + studio, 1, 1, false, true)
+  debug_assert(e1.state.draft.text == "x" + studio && e1.query_host == Some("x" + studio), "editing a URL preview becomes the draft")
+
+  // A list holding only the what-you-typed row has nothing to step to; a first row that is not
+  // the draft is still the first stop.
+  debug_assert(omni_sm_step_arrow(s0, 1, [base[0]]).set_field is None, "only the draft row: ArrowDown does nothing")
+  let other = [sm_nav("https://www.google.com/search?q=tripod", "tripod"), base[1]]
+  debug_assert(omni_sm_selected_index(omni_sm_step_arrow(s0, 1, other).state, other) == 0, "a different first row is still stepped onto")
+
+  // An open tab previews its URL from the start too.
+  let tab = sm_test_tab(7, studio)
+  debug_assert(omni_sm_step_arrow(s0, 1, [tab]).set_field == Some((studio, 0, 0)), "Switch-to-tab preview shows the URL's start")
+}
