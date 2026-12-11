@@ -3309,8 +3309,6 @@ pub fn build_omnibox_palette(
             let _ = glass
             .points(view::Live::Is(true))
             .says(view::Live::Is(Some(view::said(view::Role::Region, label="Omnibox Suggestions"))))
-            // A press anywhere on the palette (rim, captions, gaps) stays in it and never reaches the page under it.
-            .on_press(fn() -> Unit { () })
           },
           fn(panel : view::View) -> Unit {
             let _ = panel
