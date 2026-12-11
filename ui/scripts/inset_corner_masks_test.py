@@ -2490,6 +2490,7 @@ struct ZanEmptyCanvasView {{
     shadow_frame_color = sf;
   }}
 }};
+class SidebarResizeGrip;
 struct ZanInsetCornerMasks {{
   SkColor last_color = 0;
   bool detached = false;
