@@ -114,3 +114,28 @@ test "Settings switches: the thumb is told from its track by 3:1 or more, off an
     t.dispose()
   }
 }
+
+test "Settings search keeps every word and icon readable: pages with no match, and no results, at 1280 and 360 (Light+Dark)" {
+  let faults : Array[String] = []
+  let mut id = 19470
+  for dark in [false, true] {
+    for size in [(1280.0, 900.0), (360.0, 640.0)] {
+      for page in ["all", "about"] {
+        for typed in ["privacy", "qqqq"] {
+          id += 1
+          let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+          let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=size.0, h=size.1, theme=lg::ui_theme)
+          t.draw()
+          store.apply_snapshot(parse_snapshot_json(look_snapshot(dark, "up-to-date", page)))
+          t.run_for(400.0)
+          t.act(view::Role::TextField, view::Action::SetText(typed), label="Filter Settings")
+          t.run_for(400.0)
+          t.draw()
+          look_faults(t, "\{if dark { "dark" } else { "light" }} \{size.0} \{page} \"\{typed}\"", faults)
+          t.dispose()
+        }
+      }
+    }
+  }
+  debug_assert(faults.length() == 0, "Settings search contrast faults (\{faults.length()}):\n" + faults.join("\n"))
+}
