@@ -91,6 +91,43 @@ class DesktopInput:
     def context_menu(self, el):
         self.click(el, button="right")
 
+    def native_address_visible(self):
+        windows = self.desktop.windows(process=self.pid, class_name="Chrome_WidgetWin_1",
+                                       visible_only=True)
+        for window in windows:
+            for field in window.descendants(title="Address and search bar", control_type="Edit"):
+                bounds = field.rectangle()
+                if bounds.width() <= 0 or bounds.height() <= 0:
+                    continue
+                center = bounds.mid_point()
+                hit = self.desktop.from_point(center.x, center.y)
+                while hit is not None and hit.process_id() == self.pid:
+                    if hit == field:
+                        return True
+                    hit = hit.parent()
+        return False
+
+    def fullscreen_focus(self):
+        hwnd = win32gui.GetForegroundWindow()
+        return bool(hwnd and win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid
+                    and win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1")
+
+    def fullscreen_settings(self, browser, until):
+        until("foreground fullscreen browser window", self.fullscreen_focus, browser.proc)
+        hwnd = win32gui.GetForegroundWindow()
+        _, _, width, height = win32gui.GetClientRect(hwnd)
+        for x in (width // 2, 1):
+            point = win32gui.ClientToScreen(hwnd, (x, height // 2))
+            self.require_focus()
+            if win32process.GetWindowThreadProcessId(win32gui.WindowFromPoint(point))[1] != self.pid:
+                raise RuntimeError("Fullscreen sidebar trigger is obscured")
+            mouse.move(coords=point)
+        browser.click("Zan Menu")
+        browser.click("Settings")
+
+    def fullscreen(self):
+        self.shortcut("{F11}")
+
     def require_focus(self):
         if win32process.GetWindowThreadProcessId(win32gui.GetForegroundWindow())[1] != self.pid:
             raise RuntimeError("Zan must own keyboard focus")

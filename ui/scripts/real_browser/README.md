@@ -5,7 +5,13 @@ The CI gate downloads the archive pinned by version and SHA-256 in
 same job. Changes to the engine manifest, the native shell packages or this
 gate exercise both real desktops. Release packaging runs the same checks on the unpacked app
 and installed Windows executable before upload. Publishing a reused run checks
-that both packaging jobs passed their real-browser step.
+that both packaging jobs passed both real-browser steps.
+
+The first step runs the profile, tab and navigation cases (three minutes including
+setup). In the same job, `--suite layout` reuses Python and the same browser and
+library for the toolbar and sidebar cases (two minutes). It checks saved preferences
+across a restart, a single toggle in fullscreen, and separate profile choices in
+a shared window. Each case reports its duration and the first failure stops the run.
 
 Run from the repository root with the dependencies in `requirements.txt`.
 Pass `--ui` to `profiles.py` for the CI engine layout, or `--exe` for an

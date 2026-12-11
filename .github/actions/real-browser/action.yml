@@ -1,6 +1,10 @@
 name: Real Zan browser actions
 description: Exercise the native shell with its candidate Chromium on an isolated desktop profile
 inputs:
+  suite:
+    description: Run profiles first to prepare Python and the engine, then layout in the same job
+    default: profiles
+    required: false
   package:
     description: Installed chrome.exe or unpacked Zan.app for a release
     required: false
@@ -9,16 +13,20 @@ runs:
   using: composite
   steps:
     - uses: actions/setup-python@v5
+      if: inputs.suite == 'profiles'
       with:
         python-version: '3.12'
     - shell: bash
       env:
+        SUITE: ${{ inputs.suite }}
         PACKAGED_BROWSER: ${{ inputs.package }}
       run: |
         set -euo pipefail
-        python -m pip install --disable-pip-version-check -r ui/scripts/real_browser/requirements.txt
+        if [[ "$SUITE" == profiles ]]; then
+          python -m pip install --disable-pip-version-check -r ui/scripts/real_browser/requirements.txt
+        fi
         if [[ -n "$PACKAGED_BROWSER" ]]; then
-          python ui/scripts/real_browser/profiles.py --exe "$PACKAGED_BROWSER"
+          candidate=(--exe "$PACKAGED_BROWSER")
         else
           if [[ "$RUNNER_OS" == Windows ]]; then
             platform=win32-x64
@@ -27,6 +35,9 @@ runs:
             platform=darwin-arm64
             library=ui/out/libzan_invar_shell.dylib
           fi
-          node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta
-          python ui/scripts/real_browser/profiles.py --ui "$library"
+          if [[ "$SUITE" == profiles ]]; then
+            node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta
+          fi
+          candidate=(--ui "$library")
         fi
+        python ui/scripts/real_browser/profiles.py --suite "$SUITE" "${candidate[@]}"

@@ -967,6 +967,13 @@ jobs:
         timeout-minutes: 3
         uses: ./.github/actions/real-browser
 
+      - name: Run real browser layout cases
+        if: needs.changes.outputs.browser == 'true'
+        timeout-minutes: 2
+        uses: ./.github/actions/real-browser
+        with:
+          suite: layout
+
       - name: Save macOS Pion CAS (main only)
         id: pion-cas-save
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
@@ -1116,6 +1123,13 @@ jobs:
         if: needs.changes.outputs.browser == 'true'
         timeout-minutes: 3
         uses: ./.github/actions/real-browser
+
+      - name: Run real browser layout cases
+        if: needs.changes.outputs.browser == 'true'
+        timeout-minutes: 2
+        uses: ./.github/actions/real-browser
+        with:
+          suite: layout
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save

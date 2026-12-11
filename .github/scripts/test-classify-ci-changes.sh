@@ -496,13 +496,19 @@ if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not 
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win_sfx.group("body"):
     sys.exit("ci.yml updater-win-sfx must run on if: needs.changes.outputs.updater_win == 'true'")
-browser_step = (
-    "      - name: Run real browser profile cases\n"
-    "        if: needs.changes.outputs.browser == 'true'\n"
-)
 for job, m_job in (("native-ui", m_mac), ("native-ui-win", m_win)):
-    if m_job.group("body").count(browser_step) != 1 or m_job.group("body").count("./.github/actions/real-browser") != 1:
-        sys.exit(f"ci.yml {job} must run the real browser cases once, on needs.changes.outputs.browser == 'true'")
+    body = m_job.group("body")
+    browser_steps = []
+    for suite, minutes in (("profile", 3), ("layout", 2)):
+        step = (f"      - name: Run real browser {suite} cases\n"
+                "        if: needs.changes.outputs.browser == 'true'\n"
+                f"        timeout-minutes: {minutes}\n"
+                "        uses: ./.github/actions/real-browser\n")
+        if suite == "layout":
+            step += "        with:\n          suite: layout\n"
+        browser_steps.append(step)
+    if body.count("./.github/actions/real-browser") != 2 or "\n".join(browser_steps) not in body:
+        sys.exit(f"ci.yml {job} must run profiles then layout once each on browser changes")
 
 # native-ui-win builds the updater in its offline tests from the Go build cache the updater jobs save: the same
 # composite action (same key and updater/go.mod), and no save of its own
