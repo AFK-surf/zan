@@ -32,6 +32,7 @@ class ZanInvarLoader {
   zan_invar_put_site_icon_fn put_site_icon() const { return put_site_icon_; }
   zan_diag_event_fn diagnostic_event() const { return diagnostic_event_; }
   zan_diag_heartbeat_fn heartbeat() const { return heartbeat_; }
+  zan_diag_event_fn child_event() const { return child_event_; }
   zan_diag_action_fn diagnostic_action() const { return diagnostic_action_; }
   void MarkAction(uint32_t action) const { if (mark_) mark_(action); }
   uint32_t capabilities() const { return capabilities_; }
@@ -59,6 +60,7 @@ class ZanInvarLoader {
   zan_invar_capabilities_fn capabilities_fn_ = nullptr;
   uint32_t capabilities_ = 0;
   zan_diag_heartbeat_fn heartbeat_ = nullptr;
+  zan_diag_event_fn child_event_ = nullptr;
   zan_diag_event_fn diagnostic_event_ = nullptr;
   zan_diag_action_fn diagnostic_action_ = nullptr;
   void (*mark_)(uint32_t) = nullptr;

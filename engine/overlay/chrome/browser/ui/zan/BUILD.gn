@@ -92,6 +92,7 @@ source_set("zan") {
   ]
   sources = [
     "zan_diag_abi.h",
+    "zan_child_responsiveness.cc",
     "zan_heartbeat.cc",
     "zan_heartbeat.h",
     "zan_extension_actions.cc",

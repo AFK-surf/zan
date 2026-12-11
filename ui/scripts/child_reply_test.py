@@ -1,0 +1,196 @@
+"""Run the production reply and host invalidation paths with a controllable Mojo sequence."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+repo = Path(__file__).resolve().parents[2]
+overlay = repo / "engine/overlay/chrome/browser/ui/zan"
+source = (overlay / "zan_child_responsiveness.cc").read_text()
+
+
+def section(start, end):
+    return source[source.index(start):source.index(end, source.index(start))]
+
+
+cpp = r'''
+#include <atomic>
+#include <cassert>
+#include <compare>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+#include "zan_diag_abi.h"
+
+int64_t ticks = 1, dispatch_us = 0;
+bool drop_on_send = false, sleep_on_utc = false;
+unsigned suspend_count = 0;
+bool clock_valid = true, browser_clear = true, child_clear = true;
+bool NoDebugger(int handle) { return handle == 1 ? browser_clear : child_clear; }
+namespace base {
+int GetCurrentProcessHandle() { return 1; }
+struct Process {
+  bool IsValid() const { return true; }
+  int Handle() const { return 2; }
+};
+struct Delta {
+  int64_t value;
+  int64_t InMicroseconds() const { return value; }
+  auto operator<=>(const Delta&) const = default;
+};
+Delta Seconds(int n) { return {n * 1000000}; }
+struct TimeTicks {
+  int64_t value;
+  static TimeTicks Now() { return {ticks}; }
+  Delta operator-(TimeTicks other) const { return {value - other.value}; }
+};
+struct Time {
+  static Time Now() {
+    if (std::exchange(sleep_on_utc, false)) ++suspend_count;
+    return {};
+  }
+  int64_t InMillisecondsSinceUnixEpoch() const { return 2000000000000 + ticks/1000; }
+};
+struct ElapsedNoSleepTimer {
+  unsigned at_start = suspend_count;
+  bool Elapsed() const { return clock_valid && at_start == suspend_count; }
+};
+uint64_t RandUint64() { return 42; }
+template<class F, class T> auto BindOnce(F f, T* owner) { return std::bind_front(f, owner); }
+}
+struct Pipe {
+  std::function<void(uint32_t)> reply;
+  std::function<void()> drop;
+  void Run(Pipe callbacks) {
+    ticks += dispatch_us;
+    if (drop_on_send) callbacks.drop();
+    else *this = std::move(callbacks);
+  }
+};
+namespace mojo {
+Pipe WrapCallbackWithDropHandler(auto reply, auto drop) { return {reply, drop}; }
+}
+std::vector<ZanDiagEvent> events;
+struct ZanInvarLoader {
+  static ZanInvarLoader* Get() { static ZanInvarLoader instance; return &instance; }
+  zan_diag_action_fn diagnostic_action() { return nullptr; }
+  zan_diag_event_fn child_event() { return [](const ZanDiagEvent* e){ events.push_back(*e); }; }
+};
+struct Peer {
+  base::Process process_;
+  std::shared_ptr<std::atomic_bool> visible_ = std::make_shared<std::atomic_bool>(true);
+  Pipe query_;
+  ZanDiagEvent event_{};
+  base::TimeTicks start_{};
+  std::optional<base::ElapsedNoSleepTimer> clock_;
+  bool ready_=false, busy_=false;
+  struct Weak { Peer* p; Peer* GetWeakPtr(){return p;} } weak_{this};
+  void Ack() { query_.reply(0); }
+'''
+cpp += section('  ~Peer()', '  base::Process process_;').replace(' private:', ' public:')
+cpp += r'''};
+namespace content {struct RenderProcessHost{}; struct RenderWidgetHost{}; struct ChildProcessTerminationInfo {bool running;};}
+struct Target {
+  std::shared_ptr<std::atomic_bool> visible_ = std::make_shared<std::atomic_bool>(true);
+  struct Handle {
+    std::unique_ptr<Peer> p = std::make_unique<Peer>();
+    bool delay_reset = false;
+    void AsyncCall(void(Peer::*f)()) { (p.get()->*f)(); }
+    void Reset() { if (!delay_reset) p.reset(); }
+  } peer_;
+  struct Obs { void Reset(){}; } widget_, process_;
+  Target() { peer_.p->visible_ = visible_; }
+'''
+cpp += section('  void RenderWidgetHostVisibilityChanged', '\n\n private:').replace(' override', '')
+loader = (overlay / "zan_invar_loader.cc").read_text()
+routing = (overlay / "zan_heartbeat.cc").read_text()
+cpp += r'''};
+int timer_starts = 0;
+void SetChildMonitoringActive(bool active) { if (active) ++timer_starts; }
+struct Switches { bool disabled; bool HasSwitch(const char*) const { return disabled; } };
+struct Feature {
+  void* lib_handle_ = nullptr;
+  bool child_event_ = false;
+  void ResolveOptionalSymbol(void*, const char*, bool* slot) { *slot = true; }
+  bool child_event() { return child_event_; }
+  void load(const Switches* command) {
+'''
+cpp += loader[loader.index('    if (!command->HasSwitch("zan-disable-process-probes")'):
+              loader.index('    const uint32_t diagnostics =')]
+cpp += "} void sync(bool foreground) { auto* loader = this;\n"
+cpp += routing[routing.index('    if (loader->child_event())'):routing.index('    if (!foreground')]
+cpp += r'''} };
+void reset() { ticks=1000; clock_valid=browser_clear=child_clear=true; events.clear(); }
+void armed(Target& target) {
+  target.Visit(); ticks+=8000000; target.peer_.p->Ack(); // receiver initialization
+  assert(events.empty() && !target.peer_.p->clock_); target.Visit();
+  assert(target.peer_.p->clock_);
+}
+void interrupted() {
+  assert(events.size()==1 && events[0].phase==4 && events[0].duration_us==0);
+}
+int main() {
+  Switches off{true}, on{false};
+  Feature disabled, enabled;
+  disabled.load(&off); disabled.sync(true); disabled.sync(false);
+  assert(!disabled.child_event() && timer_starts == 0 && events.empty());
+  enabled.load(&on); enabled.sync(true); assert(enabled.child_event() && timer_starts == 1);
+  reset(); { Target t; armed(t); ticks+=8000000; clock_valid=false; t.peer_.p->Ack(); interrupted(); }
+  reset(); { Target t; armed(t); ticks+=3300000; t.Visit();
+             t.RenderProcessExited(nullptr,{true}); interrupted(); }
+  reset(); { Target t; armed(t); ticks+=3300000; clock_valid=false; t.Visit();
+             clock_valid=true; t.peer_.p->Ack(); interrupted(); }
+  for (bool* flag : {&browser_clear,&child_clear}) {
+    reset(); { Target t; armed(t); *flag=false; t.Visit(); *flag=true;
+               ticks+=4000000; t.peer_.p->Ack(); interrupted(); }
+    reset(); { Target t; armed(t); ticks+=4000000; *flag=false; t.peer_.p->Ack(); interrupted(); }
+    reset(); { Target t; *flag=false; t.Visit(); assert(!t.peer_.p->query_.reply); }
+  }
+  reset(); { Target t; t.Visit(); ticks+=15000000; t.Visit(); t.peer_.p->Ack(); assert(events.empty()); }
+  reset(); { Target t; armed(t); t.peer_.delay_reset = true;
+             t.RenderProcessExited(nullptr,{true}); ticks+=4000000; t.peer_.p->Ack(); interrupted(); }
+  reset(); { Target t; armed(t); t.RenderWidgetHostVisibilityChanged(nullptr,false);
+             ticks+=850000; interrupted(); }
+  reset(); { Target t; armed(t); ticks+=2200000; t.peer_.p->Ack();
+             ticks+=1200000; t.Visit(); assert(events.empty()); }
+  reset(); { Target t; armed(t); ticks+=4150000; t.peer_.p->Ack(); ticks+=950000;
+             assert(events.size()==1 && events.front().phase==2 && events.front().duration_us==4150000); }
+  reset(); {
+    auto t = std::make_unique<Target>();
+    armed(*t);
+    ticks+=5000000; t->peer_.p->query_.drop(); interrupted();
+    assert(t->retired());
+    t = std::make_unique<Target>();
+    t->Visit(); ticks+=8000000; t->peer_.p->Ack(); interrupted(); // fresh handshake
+    t->Visit(); ticks+=3100000; t->peer_.p->Ack();
+    assert(events.size()==2 && events.back().phase==2 && events.back().duration_us==3100000);
+  }
+  reset(); {
+    Target t; t.Visit(); t.peer_.p->Ack();
+    dispatch_us=2000000; t.Visit(); dispatch_us=0;
+    const auto sent=base::Time::Now().InMillisecondsSinceUnixEpoch();
+    ticks+=3100000; t.peer_.p->Ack();
+    assert(events.size()==1 && events[0].utc_ms==sent && events[0].duration_us==3100000);
+  }
+  reset(); {
+    Target t; t.Visit(); t.peer_.p->Ack(); drop_on_send=true; t.Visit(); drop_on_send=false;
+    interrupted(); assert(t.retired() && events.front().utc_ms==base::Time::Now().InMillisecondsSinceUnixEpoch());
+  }
+  reset(); {
+    Target t; t.Visit(); t.peer_.p->Ack();
+    sleep_on_utc=true; t.Visit(); ticks+=3100000; t.peer_.p->Ack();
+    interrupted();
+  }
+  reset(); { Target t; armed(t); } interrupted();
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "child.cc"
+    path.write_text(cpp)
+    exe = path.with_suffix(".exe")
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra",
+                    "-Werror", "-I" + str(overlay), str(path), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

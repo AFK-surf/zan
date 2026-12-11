@@ -122,8 +122,14 @@ bool ZanInvarLoader::EnsureLoaded() {
     ResolveOptionalSymbol(lib_handle_, "zan_diag_action_v1", &diagnostic_action_);
     ResolveOptionalSymbol(lib_handle_, "zan_diag_heartbeat_v2", &heartbeat_);
     const auto db = crash_reporter::GetCrashpadDatabasePath();
+    const auto* command = base::CommandLine::ForCurrentProcess();
+    if (!command->HasSwitch("zan-disable-process-probes"))
+      ResolveOptionalSymbol(lib_handle_, "zan_diag_child_v1", &child_event_);
+    const uint32_t diagnostics =
+        (heartbeat_ && !command->HasSwitch("zan-disable-ui-heartbeat") ? 1u : 0u) |
+        (child_event_ ? 6u : 0u);
     setup(db ? db->AsUTF8Unsafe().c_str() : nullptr,
-          heartbeat_ && !base::CommandLine::ForCurrentProcess()->HasSwitch("zan-disable-ui-heartbeat") ? 1u : 0u);
+          diagnostics);
     // Direct URL launches are observable here without persisting an argument.
     // Warm launches without an explicit source remain unknown.
     const auto args = base::CommandLine::ForCurrentProcess()->GetArgs();

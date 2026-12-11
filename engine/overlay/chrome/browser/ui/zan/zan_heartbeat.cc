@@ -54,14 +54,17 @@ struct Monitor : public base::PowerSuspendObserver,
     Sync();
   }
   void Sync() {
-    if (!active || nested || suspended || closing) {
+    const bool foreground = active && !nested && !suspended && !closing;
+    auto* loader = ZanInvarLoader::Get();
+    if (loader->child_event()) SetChildMonitoringActive(foreground);
+    if (!foreground || !loader->heartbeat() || base::CommandLine::ForCurrentProcess()->HasSwitch(
+                           "zan-disable-ui-heartbeat")) {
       if (cancel)
         std::move(cancel).Run();
       return;
     }
     if (cancel)
       return;
-    auto* loader = ZanInvarLoader::Get();
     cancel = StartUiHeartbeat(loader->heartbeat(),
                               loader->diagnostic_action());
   }
@@ -74,9 +77,9 @@ Monitor& GetMonitor() {
 
 std::unique_ptr<HeartbeatWindow> HeartbeatWindow::Observe(
     views::Widget* widget) {
-  if (!widget || !ZanInvarLoader::Get()->heartbeat() ||
-      base::CommandLine::ForCurrentProcess()->HasSwitch(
-          "zan-disable-ui-heartbeat"))
+  auto* loader = ZanInvarLoader::Get();
+  const bool heartbeat = loader->heartbeat() && !base::CommandLine::ForCurrentProcess()->HasSwitch("zan-disable-ui-heartbeat");
+  if (!widget || (!heartbeat && !loader->child_event()))
     return nullptr;
   return std::unique_ptr<HeartbeatWindow>(new HeartbeatWindow(widget));
 }
