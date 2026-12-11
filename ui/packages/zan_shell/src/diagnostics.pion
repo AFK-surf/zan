@@ -109,6 +109,7 @@ fn diagnostic_wait(row : view::View, sid : Int, label : signals::Signal[String],
 fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
   let phase = signals::signal(-2)
   let summary = signals::signal("")
+  let page = signals::signal(0)
   shell_ui::shell_settings_row(g, "zap", "Local diagnostics", fn(tr : view::View) -> Unit {
     let name = fn() -> String {
       let p = phase.get()
@@ -122,6 +123,7 @@ fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
         phase.set(2)
         frame_log::save(store.surface_id)
       } else {
+        page.set(0)
         phase.set(0)
         let ver = store.update_status.untracked().current_version
         frame_log::prepare(store.surface_id, ver, (100.0 * tr.pixel_scale()).round().to_int(),
@@ -134,8 +136,29 @@ fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
     let _ = box.padding((12.0, 8.0, 12.0, 10.0))
     diagnostic_summary(box, fn() { summary.get() })
   })
+  g.show(fn() { phase.get() == 1 }, at_once=true, fn(box : view::View) -> Unit {
+    let _ = box.padding((12.0, 0.0, 12.0, 10.0))
+    diagnostic_pages(box, page, frame_log::pages(store.surface_id), fn(n) { frame_log::contents(store.surface_id, n) })
+  })
 }
 
+fn diagnostic_pages(box : view::View, page : signals::Signal[Int], count : Int, contents : (Int) -> String) -> Unit {
+  diagnostic_summary(box, fn() {
+    "Export contents · " + (page.get() + 1).to_string() + " / " + count.to_string()
+  })
+  diagnostic_summary(box, fn() { contents(page.get()).replace(",", ", ") })
+  if count > 1 {
+    let _ = box.box(fn(row : view::View) -> Unit {
+      let _ = row.row(true).padding((0.0, 8.0, 0.0, 0.0)).gap(8.0)
+      row.show(fn() { page.get() > 0 }, at_once=true, fn(prev : view::View) -> Unit {
+        let _ = shell_ui::shell_settings_secondary(prev, fn() { "Previous page" }, fn() { page.set(page.untracked() - 1) })
+      })
+      row.show(fn() { page.get() + 1 < count }, at_once=true, fn(next : view::View) -> Unit {
+        let _ = shell_ui::shell_settings_secondary(next, fn() { "Next page" }, fn() { page.set(page.untracked() + 1) })
+      })
+    })
+  }
+}
 
 fn diagnostic_summary(box : view::View, text : () -> String) -> Unit {
   let _ = <ui::Text in={box} size={12.0} wrap color_by=>{lg::surface_in(box).ink} text_by=>{text()} />
