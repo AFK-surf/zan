@@ -32,6 +32,8 @@ extern void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x,
 extern void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx,
                                   double dy, int32_t mods);
 extern int32_t mb_embed_get_cursor(int32_t wid);
+extern void mb_render_set_preferred_adapter_luid(uint32_t low_part,
+                                                 int32_t high_part);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -239,6 +241,11 @@ ZAN_INVAR_EXPORT int32_t zan_invar_get_cursor(int32_t sid) {
   if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
     return mb_embed_get_cursor(sid);
   return 0;
+}
+
+ZAN_INVAR_EXPORT void zan_invar_set_preferred_adapter_luid(uint32_t low_part,
+                                                           int32_t high_part) {
+  mb_render_set_preferred_adapter_luid(low_part, high_part);
 }
 #endif
 

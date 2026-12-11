@@ -66,6 +66,55 @@ inline bool IsValidHardwareLuid(const LuidSnapshot& s) {
          !(s.low == 0u && s.high == 0);
 }
 
+// Resolves a valid non-zero hardware adapter LUID for
+// `mb_render_set_preferred_adapter_luid`. Returns false (and writes 0, 0) when
+// hardware acceleration is disabled, SwiftShader is active, or the LUID is not
+// yet populated so we never pin an invalid/zero adapter.
+inline bool ResolvePreferredAdapterLuid(const LuidSnapshot& snap,
+                                        uint32_t* out_low,
+                                        int32_t* out_high) {
+  if (IsValidHardwareLuid(snap)) {
+    if (out_low) *out_low = snap.low;
+    if (out_high) *out_high = snap.high;
+    return true;
+  }
+  if (out_low) *out_low = 0u;
+  if (out_high) *out_high = 0;
+  return false;
+}
+
+// Deduplicates process-wide `mb_render_set_preferred_adapter_luid` writes so
+// repeated loads or multiple views on the same adapter never re-invoke the
+// setter and never clear Invar's 5-minute degraded-adapter cooldown.
+struct PreferredAdapterLuidGate {
+  bool applied = false;
+  uint32_t last_low = 0u;
+  int32_t last_high = 0;
+
+  bool ShouldApply(const LuidSnapshot& snap,
+                   uint32_t* out_low,
+                   int32_t* out_high) {
+    uint32_t low = 0u;
+    int32_t high = 0;
+    if (!ResolvePreferredAdapterLuid(snap, &low, &high)) {
+      if (out_low) *out_low = 0u;
+      if (out_high) *out_high = 0;
+      return false;
+    }
+    if (applied && last_low == low && last_high == high) {
+      if (out_low) *out_low = low;
+      if (out_high) *out_high = high;
+      return false;
+    }
+    applied = true;
+    last_low = low;
+    last_high = high;
+    if (out_low) *out_low = low;
+    if (out_high) *out_high = high;
+    return true;
+  }
+};
+
 // Bind RasterContextProvider first, then read and verify Chromium's active LUID
 // before attaching Invar, so an adapter switch inside Bind cannot slip past.
 template <typename AttachOps>

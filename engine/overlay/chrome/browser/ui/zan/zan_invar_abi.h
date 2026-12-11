@@ -97,6 +97,8 @@ typedef void (*zan_invar_inject_wheel_fn)(int32_t surface_id,
                                           double dy,
                                           int32_t mods);
 typedef int32_t (*zan_invar_get_cursor_fn)(int32_t surface_id);
+typedef void (*zan_invar_set_preferred_adapter_luid_fn)(uint32_t low_part,
+                                                        int32_t high_part);
 typedef void* (*zan_invar_native_view_fn)(int32_t surface_id);
 typedef void (*zan_invar_push_snapshot_fn)(int32_t surface_id,
                                            const char* json,
