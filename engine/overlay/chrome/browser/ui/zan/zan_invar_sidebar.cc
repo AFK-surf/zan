@@ -956,6 +956,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
     cached_favorites_profile_id_.clear();
     favicon_task_tracker_.TryCancelAll();
     requested_favicon_hosts_.clear();
+    requested_omnibox_favicon_urls_.clear();
   }
   if (omnibox_session_) {
     omnibox_session_->Reset();
@@ -1423,6 +1424,57 @@ void ZanInvarSidebar::PrefetchStoredFavicons() {
     if (const base::DictValue* d = cached_archived_tabs_[i - 1].GetIfDict()) {
       request_url(d->FindString("url"));
     }
+  }
+}
+
+void ZanInvarSidebar::PrefetchFaviconsForMatchList(
+    const base::ListValue& matches) {
+  if (surface_id_ <= 0 || matches.empty()) {
+    return;
+  }
+  BrowserWindowInterface* active = GetActiveBrowser();
+  Profile* profile = active ? active->GetProfile() : nullptr;
+  if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession()) {
+    return;
+  }
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (!loader->is_loaded() || !loader->put_site_icon()) {
+    return;
+  }
+  favicon::FaviconService* svc = FaviconServiceFactory::GetForProfile(
+      profile, ServiceAccessType::EXPLICIT_ACCESS);
+  if (!svc) {
+    return;
+  }
+  const std::string scope = GetFaviconScopeKey();
+  for (const base::Value& item : matches) {
+    const base::DictValue* d = item.GetIfDict();
+    const std::string* category = d ? d->FindString("category") : nullptr;
+    if (!category || !ShouldPrefetchFaviconForOmniboxCategory(*category)) {
+      continue;
+    }
+    const std::string* url_str = d ? d->FindString("url") : nullptr;
+    if (!url_str || url_str->empty()) {
+      continue;
+    }
+    GURL url(*url_str);
+    if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
+      continue;
+    }
+    const std::string host_key = NormalizeFaviconHostKey(url.spec());
+    if (host_key.empty() || IsFaviconHostCached(scope, host_key) ||
+        requested_omnibox_favicon_urls_.contains(url.spec())) {
+      continue;
+    }
+    if (requested_omnibox_favicon_urls_.size() >= 256) {
+      requested_omnibox_favicon_urls_.clear();
+    }
+    requested_omnibox_favicon_urls_.insert(url.spec());
+    svc->GetFaviconImageForPageURL(
+        url,
+        base::BindOnce(&ZanInvarSidebar::OnStoredFaviconFetched,
+                       weak_factory_.GetWeakPtr(), scope, host_key),
+        &favicon_task_tracker_);
   }
 }
 
@@ -2162,6 +2214,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
     cached_omnibox_query_ = query;
     cached_omnibox_matches_ =
         omnibox_session_->Query(active_profile, active_pid, seq, query, is_new_tab);
+    PrefetchFaviconsForMatchList(cached_omnibox_matches_);
     Reply(reply_surface_id, req_id, true, base::Value(true));
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
@@ -3374,6 +3427,7 @@ void ZanInvarSidebar::OnOmniboxResults(const std::string& profile_id,
   cached_omnibox_profile_id_ = profile_id;
   cached_omnibox_query_ = query;
   cached_omnibox_matches_ = std::move(matches);
+  PrefetchFaviconsForMatchList(cached_omnibox_matches_);
   if (shell_view_) {
     shell_view_->NotifyOverlaySnapshotUpdated(BuildSnapshot());
   }

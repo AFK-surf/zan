@@ -222,6 +222,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::string GetFaviconScopeKey() const;
   void SyncAllOpenTabFavicons();
   void PrefetchStoredFavicons();
+  void PrefetchFaviconsForMatchList(const base::ListValue& matches);
   void OnStoredFaviconFetched(std::string scope,
                               std::string host_key,
                               const favicon_base::FaviconImageResult& result);
@@ -282,6 +283,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::unique_ptr<ActiveSecurityObserver> active_security_observer_;
   std::set<std::string> restoring_archive_ids_;
   std::set<std::string> requested_favicon_hosts_;
+  std::set<std::string> requested_omnibox_favicon_urls_;
   base::CancelableTaskTracker favicon_task_tracker_;
   std::unique_ptr<ZanOmniboxSession> omnibox_session_;
   std::unique_ptr<ZanExtensionsBridge> extensions_bridge_;

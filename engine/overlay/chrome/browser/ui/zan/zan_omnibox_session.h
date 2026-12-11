@@ -3,13 +3,16 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/scoped_observation.h"
 #include "base/values.h"
 #include "chrome/browser/profiles/profile_observer.h"
+#include "components/history/core/browser/history_types.h"
 #include "components/omnibox/browser/autocomplete_controller.h"
 
 class Profile;
@@ -57,6 +60,13 @@ class ZanOmniboxSession : public AutocompleteController::Observer,
  private:
   void EnsureController(Profile* profile);
   base::ListValue SerializeCurrentResult() const;
+  base::ListValue SerializeTopSites(
+      const history::MostVisitedURLList& urls,
+      const std::set<std::string>& prepopulated_urls) const;
+  void OnTopSitesAvailable(const std::string& profile_id,
+                           uint64_t seq,
+                           std::set<std::string> prepopulated_urls,
+                           const history::MostVisitedURLList& urls);
 
   ResultsCallback on_results_;
   raw_ptr<Profile> profile_ = nullptr;
@@ -68,9 +78,11 @@ class ZanOmniboxSession : public AutocompleteController::Observer,
 
   bool active_ = false;
   bool dispatching_query_ = false;
+  raw_ptr<base::ListValue> sync_top_sites_out_ = nullptr;
   std::string active_profile_id_;
   uint64_t active_seq_ = 0;
   std::string active_query_;
+  base::WeakPtrFactory<ZanOmniboxSession> top_sites_weak_factory_{this};
 };
 
 }  // namespace zan
