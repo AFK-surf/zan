@@ -1,0 +1,17 @@
+# Real Chromium UI gate
+
+The CI gate downloads the archive pinned by version and SHA-256 in
+`engine-manifest.json` and starts that browser with the UI library built by the
+same job. Changes to the engine manifest, the native shell packages or this
+gate exercise both real desktops. Release packaging runs the same checks on the unpacked app
+and installed Windows executable before upload. Publishing a reused run checks
+that both packaging jobs passed their real-browser step.
+
+Run from the repository root with the dependencies in `requirements.txt`.
+Pass `--ui` to `profiles.py` for the CI engine layout, or `--exe` for an
+installed candidate. The suite uses an empty temporary user-data directory.
+It locates controls using macOS Accessibility or Windows UI Automation.
+CDP uses a local ephemeral port for observations and clean shutdown. The shell
+receives ordinary native input. Chromium's Local State supplies the persistent
+profile IDs and names. Chromium's built-in version page reports the active profile path.
+Every launch must have a live Crashpad handler reporting the isolated database. These tests require a desktop with input permission.
