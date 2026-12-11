@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Classify changed repository paths for .github/workflows/ci.yml using
+# coarse directory boundaries with fail-closed defaults for unknown paths.
+#
+# Inputs (via environment variables):
+#   EVENT_NAME       GitHub event name (defaults to $GITHUB_EVENT_NAME)
+#   PR_BASE_SHA      pull_request.base.sha
+#   PUSH_BEFORE_SHA  push event before SHA
+#   HEAD_SHA         commit SHA being tested (defaults to ${GITHUB_SHA:-HEAD})
+#   REPO_DIR         git repository root (defaults to ".")
+#   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
+set -euo pipefail
+
+EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
+PR_BASE_SHA="${PR_BASE_SHA:-}"
+PUSH_BEFORE_SHA="${PUSH_BEFORE_SHA:-}"
+HEAD_SHA="${HEAD_SHA:-${GITHUB_SHA:-HEAD}}"
+REPO_DIR="${REPO_DIR:-.}"
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+CHANGED_RAW="$(mktemp)"
+trap 'rm -f "${CHANGED_RAW}"' EXIT
+
+emit_outputs() {
+  local updater="$1" installer="$2" ui="$3" browser="$4"
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\n' \
+      "${updater}" "${installer}" "${ui}" "${browser}" >> "${GITHUB_OUTPUT}"
+  else
+    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\n' \
+      "${updater}" "${installer}" "${ui}" "${browser}"
+  fi
+}
+
+fallback_all_true() {
+  echo "Fallback to full CI matrix: $1" >&2
+  emit_outputs true true true true
+  exit 0
+}
+
+case "${EVENT_NAME}" in
+  pull_request) BASE_SHA="${PR_BASE_SHA}" ;;
+  push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
+  *) fallback_all_true "event '${EVENT_NAME}' has no diff base" ;;
+esac
+
+if [[ -z "${BASE_SHA}" || "${BASE_SHA}" == "${ZERO_SHA}" ]]; then
+  fallback_all_true "empty or all-zero base SHA for event '${EVENT_NAME}'"
+fi
+if [[ -z "${HEAD_SHA}" ]]; then
+  fallback_all_true "empty HEAD SHA"
+fi
+if ! git -C "${REPO_DIR}" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+  fallback_all_true "base commit '${BASE_SHA}' is not reachable locally"
+fi
+if ! git -C "${REPO_DIR}" cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+  fallback_all_true "head commit '${HEAD_SHA}' is not reachable locally"
+fi
+
+git -C "${REPO_DIR}" diff -z --no-renames --name-only "${BASE_SHA}" "${HEAD_SHA}" > "${CHANGED_RAW}"
+
+updater=false
+installer=false
+ui=false
+browser=false
+seen=0
+
+echo "Changed files (${EVENT_NAME} ${BASE_SHA:0:12}..${HEAD_SHA:0:12}):" >&2
+while IFS= read -r -d '' p; do
+  seen=1
+  printf '%s\n' "${p}" >&2
+  case "${p}" in
+    docs/*|site/*|scripts/site/*|*.md|LICENSE|.gitignore|.github/workflows/pages.yml|.github/workflows/pr-redlines.yml)
+      ;;
+    ui/deps.env|installer/deps.env)
+      installer=true
+      ui=true
+      browser=true
+      ;;
+    engine/*|engine-manifest.json|scripts/release/native-host-check.mjs)
+      updater=true
+      ui=true
+      browser=true
+      ;;
+    updater/*|installer/*|scripts/release/*)
+      updater=true
+      installer=true
+      ;;
+    ui/*)
+      ui=true
+      browser=true
+      ;;
+    .github/scripts/classify-ci-changes.sh|.github/scripts/test-classify-ci-changes.sh)
+      updater=true
+      ;;
+    *)
+      # Fail-closed: any unknown path, ci.yml, release.yml, .github/actions/*, other .github/scripts/*, etc.
+      updater=true
+      installer=true
+      ui=true
+      browser=true
+      ;;
+  esac
+done < "${CHANGED_RAW}"
+
+if [[ "${seen}" -eq 0 ]]; then
+  echo "(none)" >&2
+fi
+
+emit_outputs "${updater}" "${installer}" "${ui}" "${browser}"

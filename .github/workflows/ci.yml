@@ -2,38 +2,9 @@ name: CI (Native UI & Updater)
 
 on:
   pull_request:
-    paths:
-      - "updater/**"
-      - "installer/**"
-      - "ui/**"
-      - "engine-manifest.json"
-      - ".github/actions/real-browser/**"
-      - "engine/scripts/**"
-      - "engine/overlay/**"
-      - "scripts/release/**"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/release.yml"
-      - ".github/scripts/ensure-win-unzip.sh"
-      - ".github/scripts/test-ensure-win-unzip.sh"
-      - ".github/scripts/ci-prune-caches.sh"
-      - ".github/scripts/test-ci-prune-caches.sh"
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-    paths:
-      - "updater/**"
-      - "installer/**"
-      - "ui/**"
-      - "engine-manifest.json"
-      - ".github/actions/real-browser/**"
-      - "engine/scripts/**"
-      - "engine/overlay/**"
-      - "scripts/release/**"
-      - ".github/workflows/ci.yml"
-      - ".github/workflows/release.yml"
-      - ".github/scripts/ensure-win-unzip.sh"
-      - ".github/scripts/test-ensure-win-unzip.sh"
-      - ".github/scripts/ci-prune-caches.sh"
-      - ".github/scripts/test-ci-prune-caches.sh"
 
 permissions:
   contents: read
@@ -58,38 +29,12 @@ jobs:
           fetch-depth: 0
       - name: Classify changed paths
         id: filter
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
-            echo "updater=true" >> "$GITHUB_OUTPUT"
-            echo "installer=true" >> "$GITHUB_OUTPUT"
-            echo "ui=true" >> "$GITHUB_OUTPUT"
-            echo "browser=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"
-          if echo "${CHANGED}" | grep -qE '^(engine-manifest\.json|engine/scripts/e2e-|ui/packages/(zan_shell|shell_ui)/|ui/scripts/real_browser/|\.github/(actions/real-browser/|workflows/(ci|release)\.yml))'; then
-            echo "browser=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "browser=false" >> "$GITHUB_OUTPUT"
-          fi
-          echo "Changed files:"
-          echo "${CHANGED}"
-          if echo "${CHANGED}" | grep -qE '^(updater/|installer/|engine/scripts/|engine/overlay/|scripts/release/|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
-            echo "updater=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "updater=false" >> "$GITHUB_OUTPUT"
-          fi
-          if echo "${CHANGED}" | grep -qE '^(installer/|ui/deps\.env|updater/internal/installer/|updater/cmd/zan-setup|updater/cmd/zan-launcher|updater/internal/platform/apply_windows\.go|scripts/release/package-win-sfx\.mjs|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
-            echo "installer=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "installer=false" >> "$GITHUB_OUTPUT"
-          fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine-manifest\.json|engine/scripts/(sync-engine\.mjs|e2e-)|\.github/workflows/release\.yml|\.github/actions/real-browser/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
-            echo "ui=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ui=false" >> "$GITHUB_OUTPUT"
-          fi
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: bash .github/scripts/classify-ci-changes.sh
 
   updater:
     name: Go Updater Tests & Cross-Compile
@@ -142,6 +87,9 @@ jobs:
           go test -race -skip '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$' ./...
           go test -v -count=1 ./internal/delta -run '^TestBsdiff_(LargeBinaryUnalignedShiftAndSymmetricWindow|ExhaustedOldTailAndPrepend)$'
 
+      - name: Go <-> C++ Updater Wire Parity Test
+        run: CXX="${CXX:-$(command -v clang++ || command -v g++ || echo c++)}" python3 ui/scripts/updater_wire_parity_test.py
+
       - name: Cross-Compile Go Binaries & Test Scripts in Parallel
         run: |
           set -euo pipefail
@@ -186,6 +134,7 @@ jobs:
             node --test engine/scripts/sync-engine.test.mjs engine/scripts/apply-patches.test.mjs engine/scripts/probe-window-group.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/zan-installer.test.mjs scripts/release/packaging.test.mjs scripts/release/win-go-build.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
             sh .github/scripts/test-ensure-win-unzip.sh
             sh .github/scripts/test-ci-prune-caches.sh
+            bash .github/scripts/test-classify-ci-changes.sh
           ) > "$log_dir/node-scripts.log" 2>&1 & p_node=$!
           rc=0
           wait "$p_go" || rc=1
@@ -861,7 +810,7 @@ jobs:
   native-ui:
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
     needs: changes
-    if: needs.changes.outputs.ui == 'true'
+    if: needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: macos-15
     timeout-minutes: 10
     permissions:
