@@ -19,6 +19,27 @@
   </header>
 
   <main class="cl-list">
+    <article class="cl-entry" id="v0.4.5">
+      <div class="cl-meta">
+        <span class="cl-ver">v0.4.5</span>
+        <time class="cl-date" datetime="2026-12-11">December 11, 2026</time>
+        <span class="cl-chip">Chromium 160</span>
+      </div>
+      <h2 class="cl-summary">Add Profile Crash Fix, Floating Sidebar Corners &amp; Sidebar Menus</h2>
+      <ul class="cl-items">
+        <li><strong>Engine</strong>: Chromium <code>160.0.8195.19</code> Stable (<code>22/24</code> minimal patches), rebuilt.</li>
+        <li><strong>Add Profile Crash</strong>: Adding a profile in Settings no longer makes the browser quit (<code>v0.4.0</code> through <code>v0.4.3</code>). Tried in the app on macOS on this release's engine; not verified on a Windows machine.</li>
+        <li><strong>Internal Checks</strong>: When certain internal checks of Chromium fail, the ones Chromium itself does not yet treat as fatal in release builds, the whole browser no longer quits.</li>
+        <li><strong>Floating Sidebar Corners on Windows</strong>: The floating sidebar's panel and its shadow are given the same corner radius, 12, so that the page does not show through outside the rounded corners. What was tried, on a Windows test machine at 100% display scaling, was the old panel cut to the old shadow's radius of 8; the pairing at 12 that ships is still to be confirmed there, and on a physical display at 150%.</li>
+        <li><strong>Sidebar Menus</strong>: The keyboard focus ring is drawn whole (it was cut down to four corner arcs); separators line up with the menu rows; a menu opened with the mouse no longer highlights its first row, and shows the focus once you move with the keyboard; the tab's context menu can be walked with the arrow keys; in More Spaces the keyboard reaches the Spaces below the visible ones; Escape returns the focus to where the menu was opened from. Checked in the interface's own tests and offscreen renders; not yet exercised in the running Windows browser.</li>
+        <li><strong>Address Panel</strong>: The floating address panel (address-bar focus, <code>Cmd+L</code>, <code>Cmd+T</code>) is centered in the browser window and follows its width: about 90% of a narrow window, and at most 750 wide, where it stopped at 640. Its corners are rounder (15, were 12) and its results have a wider margin (16, was 12).</li>
+        <li><strong>Return in an Empty New Tab Panel</strong>: Return with nothing typed, or only spaces (full-width ones too), keeps the new tab address panel open with its field focused; it opened an empty tab and closed the panel.</li>
+        <li><strong>New Tab Row</strong>: The New Tab row in the sidebar opens the address panel first and adds the tab once a new address is confirmed; it added an empty tab at once.</li>
+        <li><strong>Settings</strong>: A switch that is on is drawn in its full color, not a pale wash. The project card in About lists the License and the Source.</li>
+        <li><strong>Known Issues</strong>: After an unexpected quit the next start does not restore the tabs by itself (a fix is in review). The floating sidebar's right margin is too small, its width does not follow the pinned sidebar's, and it cannot be resized by dragging while it floats (a fix is in the works for the next release). The floating sidebar's rounded corners on Windows are still jagged. Keys pressed after <code>Cmd+T</code> but before the Command Bar is the active window can still miss it. The <code>v0.4.3</code> fix for the first key on Windows is still covered by automated tests only.</li>
+      </ul>
+    </article>
+
     <article class="cl-entry" id="v0.4.3">
       <div class="cl-meta">
         <span class="cl-ver">v0.4.3</span>
@@ -27,7 +48,7 @@
       </div>
       <h2 class="cl-summary">Reduced Memory Growth After Closing Windows &amp; First Key on Windows</h2>
       <ul class="cl-items">
-        <li><strong>Reduced Memory Growth</strong>: In <code>v0.4.2</code> memory grew by about 0.2 MB for each window closed and by about 0.3 MB each time the Command Bar (<code>Cmd+T</code>) was reclaimed after being hidden for about 30 seconds, adding up over a long session. In a test program on macOS that attached and removed a 100-tab sidebar 400 times and an opened Command Bar 400 times, continued growth of that size was no longer seen. Smaller growth is not ruled out, and the released app has not been measured again.</li>
+        <li><strong>Reduced Memory Growth</strong>: In <code>v0.4.2</code> memory grew each time a window was closed and each time the Command Bar (<code>Cmd+T</code>) was reclaimed after being hidden for about 30 seconds, adding up over a long session. Measured in the released macOS apps, on one machine with one script: opening and closing a window 50 times added about 27 MB in <code>v0.4.2</code> and about 0.01 MB in <code>v0.4.3</code>; over 6 reclaims of the idle Command Bar, <code>v0.4.2</code> grew each time and <code>v0.4.3</code> showed no continued growth. Not measured on Windows.</li>
         <li><strong>First Key on Windows</strong>: A key pressed as soon as the Command Bar becomes active is no longer dropped. Covered by automated tests only; not yet confirmed by hand on a Windows PC.</li>
         <li><strong>Known Issues</strong>: Keys pressed after <code>Cmd+T</code> but before the Command Bar is the active window can still miss it.</li>
       </ul>
