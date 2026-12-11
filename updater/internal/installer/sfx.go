@@ -22,9 +22,13 @@ const (
 	TrailerSize  = 144
 	TrailerMagic = "ZANSFX02"
 	MarkerFile   = ".zan-installed"
+	// UninstallerName is the uninstaller in the install root and, when the
+	// installer ships one of its own, at the root of the payload.
+	UninstallerName = "Uninstall.exe"
 
-	maxEmbeddedUIBytes = 64 << 20 // 64 MiB hard cap for embedded native UI binary
-	maxPayloadBytes    = 2 << 30  // 2 GiB hard cap for uncompressed payload
+	maxEmbeddedUIBytes  = 64 << 20 // 64 MiB hard cap for embedded native UI binary
+	maxUninstallerBytes = 64 << 20 // 64 MiB hard cap for a payload Uninstall.exe
+	maxPayloadBytes     = 2 << 30  // 2 GiB hard cap for uncompressed payload
 )
 
 // ErrInstallCancelled is returned when extraction is cancelled gracefully before activation.
@@ -36,6 +40,7 @@ var ErrInstallCancelled = errors.New("installation cancelled")
 //	[zstd(zan-setup-ui.exe) (UIOffset..PayloadOffset), optional when UISize == 0]
 //	[solid tar.zst(Zan payload) (PayloadOffset..PayloadOffset+PayloadSize)]
 //	[144-byte ZANSFX02 trailer]
+//	[only once Authenticode-signed: 0..7 zero bytes up to an 8-byte boundary, PE certificate table]
 type Trailer struct {
 	Version          string
 	UIOffset         uint64
@@ -145,6 +150,17 @@ func validateArchivePathComponent(comp string) error {
 // optional embedded native UI binary uiPath (pass "" for stub+payload only),
 // and a solid zstd-compressed tar archive of srcDir.
 func PackSFX(stubPath, uiPath, srcDir, version, outPath string) (Trailer, error) {
+	return PackSFXWithUninstaller(stubPath, uiPath, "", srcDir, version, outPath)
+}
+
+// PackSFXWithUninstaller is PackSFX with uninstallerPath (unless "") added to
+// the payload as its root Uninstall.exe, for an installer that is then
+// Authenticode-signed: once signed, WriteVersionedInstall installs that file
+// as it is instead of cutting the stub out of the running installer, whose
+// stub is no longer a complete file on its own. The stub itself must be
+// unsigned; the packed installer is what gets signed. Left unsigned, the
+// installer treats the file as any other payload file.
+func PackSFXWithUninstaller(stubPath, uiPath, uninstallerPath, srcDir, version, outPath string) (Trailer, error) {
 	var zero Trailer
 	if err := ValidateVersion(version); err != nil {
 		return zero, err
@@ -155,6 +171,23 @@ func PackSFX(stubPath, uiPath, srcDir, version, outPath string) (Trailer, error)
 	}
 	if len(stubBytes) == 0 {
 		return zero, errors.New("empty installer stub")
+	}
+	if hdr, isPE, err := readPEHeader(bytes.NewReader(stubBytes), int64(len(stubBytes))); err != nil {
+		return zero, fmt.Errorf("installer stub %s: %w", stubPath, err)
+	} else if isPE && hdr.hasCertificateTable() {
+		return zero, fmt.Errorf("installer stub %s is already Authenticode-signed: pack the unsigned stub and sign the packed installer", stubPath)
+	}
+	var uninstBytes []byte
+	if uninstallerPath != "" {
+		if uninstBytes, err = os.ReadFile(uninstallerPath); err != nil {
+			return zero, fmt.Errorf("read uninstaller %s: %w", uninstallerPath, err)
+		}
+		if len(uninstBytes) == 0 || uint64(len(uninstBytes)) > maxUninstallerBytes {
+			return zero, fmt.Errorf("uninstaller %s size out of bounds: %d", uninstallerPath, len(uninstBytes))
+		}
+		if _, err := authenticodeSigned(bytes.NewReader(uninstBytes), int64(len(uninstBytes))); err != nil {
+			return zero, fmt.Errorf("uninstaller %s: %w", uninstallerPath, err)
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
@@ -286,6 +319,21 @@ func PackSFX(stubPath, uiPath, srcDir, version, outPath string) (Trailer, error)
 		}
 		return nil
 	})
+	if err == nil && uninstBytes != nil {
+		prev, dup := seenLower[strings.ToLower(UninstallerName)]
+		uncompressedTotal += uint64(len(uninstBytes))
+		switch {
+		case dup:
+			err = fmt.Errorf("payload already carries %q; refusing to add a second %s", prev, UninstallerName)
+		case uncompressedTotal > maxPayloadBytes:
+			err = fmt.Errorf("payload uncompressed size exceeds limit %d", maxPayloadBytes)
+		default:
+			hdr := &tar.Header{Name: UninstallerName, Mode: 0o755, Size: int64(len(uninstBytes)), Typeflag: tar.TypeReg}
+			if err = tw.WriteHeader(hdr); err == nil {
+				_, err = tw.Write(uninstBytes)
+			}
+		}
+	}
 	if err != nil {
 		_ = tw.Close()
 		_ = zw.Close()
@@ -338,8 +386,51 @@ func encodeTrailer(tr Trailer) []byte {
 	return buf
 }
 
-// ReadTrailer inspects the trailing 144 bytes of exePath. Returns os.ErrNotExist
-// if the binary is an unbundled stub (e.g. installed Uninstall.exe).
+// trailerEnd returns the offset just past the ZANSFX02 trailer of an installer
+// of the given size: the end of the file, or, once the installer is
+// Authenticode-signed, the start of what the signer appended. A signer pads
+// the file with zeros to an 8-byte boundary (0..7 bytes), appends the
+// certificate table and records it in the PE header, so the trailer is looked
+// for only at those eight places, and only in front of padding that is all
+// zeros and a table that ends the file. Returns os.ErrNotExist when a signed
+// file has no trailer there (a signed stub, such as an installed Uninstall.exe).
+func trailerEnd(f io.ReaderAt, size int64) (int64, error) {
+	hdr, isPE, err := readPEHeader(f, size)
+	if err != nil {
+		return 0, err
+	}
+	if !isPE || !hdr.hasCertificateTable() {
+		return size, nil
+	}
+	if err := validateCertificateTable(f, size, hdr); err != nil {
+		return 0, err
+	}
+	const maxPad = 7
+	certOff := int64(hdr.certOff)
+	if certOff < TrailerSize {
+		return 0, fmt.Errorf("PE certificate table at offset %d leaves no room for an SFX trailer", certOff)
+	}
+	tail := make([]byte, min(certOff, TrailerSize+maxPad))
+	if _, err := f.ReadAt(tail, certOff-int64(len(tail))); err != nil {
+		return 0, err
+	}
+	for pad := 0; pad <= maxPad && pad+TrailerSize <= len(tail); pad++ {
+		end := len(tail) - pad
+		if string(tail[end-TrailerSize:end-TrailerSize+len(TrailerMagic)]) != TrailerMagic {
+			continue
+		}
+		if !bytes.Equal(tail[end:], make([]byte, pad)) {
+			return 0, errors.New("non-zero bytes between the SFX trailer and the PE certificate table")
+		}
+		return certOff - int64(pad), nil
+	}
+	return 0, os.ErrNotExist
+}
+
+// ReadTrailer reads the 144-byte trailer of exePath: the last bytes of the
+// file, or the last bytes in front of its Authenticode signature (see
+// trailerEnd). Returns os.ErrNotExist if the binary is an unbundled stub
+// (e.g. installed Uninstall.exe).
 func ReadTrailer(exePath string) (Trailer, error) {
 	var tr Trailer
 	f, err := os.Open(exePath)
@@ -354,8 +445,12 @@ func ReadTrailer(exePath string) (Trailer, error) {
 	if st.Size() < TrailerSize {
 		return tr, os.ErrNotExist
 	}
+	end, err := trailerEnd(f, st.Size())
+	if err != nil {
+		return tr, err
+	}
 	buf := make([]byte, TrailerSize)
-	if _, err := f.ReadAt(buf, st.Size()-TrailerSize); err != nil {
+	if _, err := f.ReadAt(buf, end-TrailerSize); err != nil {
 		return tr, err
 	}
 	if string(buf[0:8]) != TrailerMagic {
@@ -376,12 +471,16 @@ func ReadTrailer(exePath string) (Trailer, error) {
 	if tr.UIOffset == 0 || tr.PayloadOffset == 0 || tr.PayloadSize == 0 {
 		return tr, errors.New("corrupt SFX trailer offsets")
 	}
+	// No field may exceed the file, so none of the sums below can wrap around.
+	if limit := uint64(end); tr.UIOffset > limit || tr.UISize > limit || tr.PayloadOffset > limit || tr.PayloadSize > limit {
+		return tr, errors.New("corrupt SFX trailer offsets")
+	}
 	if tr.UIOffset+tr.UISize != tr.PayloadOffset {
 		return tr, errors.New("corrupt SFX UI/payload boundary")
 	}
-	if tr.PayloadOffset+tr.PayloadSize+TrailerSize != uint64(st.Size()) {
-		return tr, fmt.Errorf("SFX payload bounds mismatch: offset=%d size=%d file=%d",
-			tr.PayloadOffset, tr.PayloadSize, st.Size())
+	if tr.PayloadOffset+tr.PayloadSize+TrailerSize != uint64(end) {
+		return tr, fmt.Errorf("SFX payload bounds mismatch: offset=%d size=%d trailer end=%d file=%d",
+			tr.PayloadOffset, tr.PayloadSize, end, st.Size())
 	}
 	if tr.UncompressedSize == 0 || tr.UncompressedSize > maxPayloadBytes {
 		return tr, fmt.Errorf("SFX uncompressed size out of range: %d", tr.UncompressedSize)
@@ -832,6 +931,16 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 			return "", fmt.Errorf("payload missing required file %s", req)
 		}
 	}
+	// Settle where Uninstall.exe comes from while nothing live has been touched.
+	ownUninstaller, err := payloadUninstaller(exePath, tr, stageDir)
+	if err != nil {
+		if createdInstDir {
+			_ = os.RemoveAll(stageDir)
+			cleanupStage = false
+			cleanupCreatedRoot()
+		}
+		return "", err
+	}
 
 	if hooks != nil && hooks.PreActivate != nil {
 		if onProgress != nil {
@@ -987,11 +1096,23 @@ func WriteVersionedInstall(exePath string, tr Trailer, instDir string, onProgres
 		ownedRootFiles = append(ownedRootFiles, "zan.ico")
 	}
 
-	// Copy ONLY the lightweight Go stub prefix [0..tr.UIOffset] as Uninstall.exe.
+	// Uninstall.exe is the payload's own signed file in a signed installer, else
+	// ONLY the lightweight Go stub prefix [0..tr.UIOffset] of this unsigned one.
 	if bak, err := backupRootFile(uninstDst); err == nil {
 		uninstBackup = bak
 	}
-	if err := copyFilePrefix(exePath, uninstDst, int64(tr.UIOffset)); err != nil {
+	if ownUninstaller {
+		uninstSrc := filepath.Join(finalAppDir, UninstallerName)
+		if err = copyFile(uninstSrc, uninstDst); err == nil {
+			// app-<version> must hash as the release tree does, or the updater
+			// takes the full archive instead of a delta. A copy that cannot be
+			// removed costs that one download; it is not worth failing the install.
+			_ = os.Remove(uninstSrc)
+		}
+	} else {
+		err = copyFilePrefix(exePath, uninstDst, int64(tr.UIOffset))
+	}
+	if err != nil {
 		rollback()
 		return "", fmt.Errorf("install Uninstall.exe: %w", err)
 	}
