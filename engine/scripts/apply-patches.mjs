@@ -2671,7 +2671,7 @@ patchFile(
     out = replaceOnce(
       out,
       "  void OnWindowControlsOverlayEnabledChanged();",
-      "  void OnWindowControlsOverlayEnabledChanged();\n  void SetZanCompactMode(bool enabled);",
+      "  void OnWindowControlsOverlayEnabledChanged();\n  void SetZanCompactMode(bool enabled);\n  void SetZanOverlayBackground(SkColor color);",
       "caption_container_win_h:setter"
     );
     out = replaceOnce(
@@ -2719,13 +2719,13 @@ void BrowserCaptionButtonContainer::OnThemeChanged() {
   if (needs_overlay_layer) {
     const SkColor bg = frame_view_->GetTitlebarColor();
     zan_compact_bg_color_ = bg;
-    SetBackground(views::CreateSolidBackground(bg));
 
     // BrowserView paints to a layer, so this view must do the same to ensure
     // that it paints on top of the BrowserView.
     if (!layer()) {
       SetPaintToLayer();
     }
+    SetZanOverlayBackground(bg);
   } else {
     zan_compact_bg_color_ = SK_ColorTRANSPARENT;
     SetBackground(nullptr);
@@ -2740,7 +2740,7 @@ void BrowserCaptionButtonContainer::SetZanCompactMode(bool enabled) {
       const SkColor bg = frame_view_->GetTitlebarColor();
       if (bg != zan_compact_bg_color_) {
         zan_compact_bg_color_ = bg;
-        SetBackground(views::CreateSolidBackground(bg));
+        SetZanOverlayBackground(bg);
         if (layer()) {
           SchedulePaint();
         }
@@ -2752,12 +2752,30 @@ void BrowserCaptionButtonContainer::SetZanCompactMode(bool enabled) {
   OnWindowControlsOverlayEnabledChanged();
 }
 
+// In Zan compact mode the buttons sit on the compact header bar, which is
+// already the titlebar colour. A fill of their own would hide the web card's
+// shadow that the bar carries along its bottom edge. Without the fill the
+// layer must not claim to be opaque either (a new layer does by default), or
+// the compositor drops the bar and its shadow behind the buttons.
+void BrowserCaptionButtonContainer::SetZanOverlayBackground(SkColor color) {
+  const bool fills =
+      frame_view_->GetBrowserView()->IsWindowControlsOverlayEnabled();
+  if (fills) {
+    SetBackground(views::CreateSolidBackground(color));
+  } else {
+    SetBackground(nullptr);
+  }
+  if (layer()) {
+    layer()->SetFillsBoundsOpaquely(fills);
+  }
+}
+
 void BrowserCaptionButtonContainer::OnThemeChanged() {
   if (frame_view_->GetBrowserView()->IsWindowControlsOverlayEnabled() ||
       zan_compact_mode_) {
     const SkColor bg = frame_view_->GetTitlebarColor();
     zan_compact_bg_color_ = bg;
-    SetBackground(views::CreateSolidBackground(bg));
+    SetZanOverlayBackground(bg);
   }
   views::View::OnThemeChanged();
 }`,
@@ -2775,15 +2793,21 @@ void BrowserCaptionButtonContainer::OnThemeChanged() {
   }`,
       `  if (frame_view_->GetBrowserView()->IsWindowControlsOverlayEnabled() ||
       zan_compact_mode_) {
-    SetBackground(
-        views::CreateSolidBackground(frame_view_->GetTitlebarColor()));
     // BrowserView paints to a layer, so this must do the same to ensure that it
     // paints on top of the BrowserView.
     if (!layer()) {
       SetPaintToLayer();
     }
+    SetZanOverlayBackground(frame_view_->GetTitlebarColor());
   }`,
       "caption_container_win_cc:added_to_widget"
+    );
+
+    out = replaceOnce(
+      out,
+      '#include "ui/base/metadata/metadata_impl_macros.h"',
+      '#include "ui/base/metadata/metadata_impl_macros.h"\n#include "ui/compositor/layer.h"',
+      "caption_container_win_cc:layer_include"
     );
 
     return out;
@@ -2881,18 +2905,24 @@ patchFile(
 
 patchFile(
   "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
-  "ZAN_COMPACT_TOPBAR_WIN_V8",
+  "ZAN_COMPACT_TOPBAR_WIN_V9",
   (src) => {
     let out = src;
 
-    const v8ClassesBlock = `// ZAN_COMPACT_TOPBAR_WIN_V8
+    const v9ClassesBlock = `// ZAN_COMPACT_TOPBAR_WIN_V9
 // Floating auto-reveal compact titlebar strip shown on top-edge hover,
 // touch-edge gesture, or Alt+Shift+Y keyboard toggle when Zan hides the
 // permanent top toolbar on Windows. Styled borderless and title-free to match
 // the Space frame seamlessly with solid slide layer animation (0px page
 // reflow, zero translucent mid-frame bleed), a screen-cursor exit watchdog,
 // Space-matched GetFrameColor(), and native HTCAPTION drag/dblclick routing.
+// Under its bottom edge the web card keeps its rounded top corners.
 namespace {
+
+// The corner tiles under the bar start on a whole pixel at 125/150/175%, and
+// so does the bar at the far end of its slide.
+static_assert(zan::kZanCompactTopbarHeight % zan::kZanInsetPieceGrid == 0);
+static_assert(zan::kZanBarCutoutDrop % zan::kZanInsetPieceGrid == 0);
 
 zan::CompactHeaderRect ToCompactRect(const gfx::Rect& r) {
   return zan::CompactHeaderRect{r.x(), r.y(), r.width(), r.height()};
@@ -2905,7 +2935,11 @@ void AnimateCompactLayer(ui::Layer* layer,
   if (!layer) {
     return;
   }
-  const float hidden_y = zan::ComputeCompactSlideOffsetY(false, bar_height);
+  // The card's corner tiles hang kZanBarCutoutDrop under the bar: the slide
+  // carries them off the window too, so hiding the bar when it ends changes
+  // no pixel. The bar and the caption buttons both sit at WindowTopY().
+  const int travel = zan::BarSlideTravel(bar_height, layer->bounds().y());
+  const float hidden_y = zan::ComputeCompactSlideOffsetY(false, travel);
   if (reveal && snap_start) {
     layer->SetTransform(gfx::Transform::MakeTranslation(0.0f, hidden_y));
   }
@@ -2917,7 +2951,7 @@ void AnimateCompactLayer(ui::Layer* layer,
       reveal ? zan::kZanCompactRevealAnimMs : zan::kZanCompactHideAnimMs));
   settings.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
   layer->SetTransform(gfx::Transform::MakeTranslation(
-      0.0f, zan::ComputeCompactSlideOffsetY(reveal, bar_height)));
+      0.0f, zan::ComputeCompactSlideOffsetY(reveal, travel)));
 }
 
 void ResetCompactLayerState(ui::Layer* layer) {
@@ -2941,12 +2975,14 @@ class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {
     layer()->SetFillsBoundsOpaquely(false);
     SetCanProcessEventsWithinSubtree(false);
     SetVisible(false);
+    card_cutout_.AttachToBar(this);
   }
   ZanCompactTopbarView(const ZanCompactTopbarView&) = delete;
   ZanCompactTopbarView& operator=(const ZanCompactTopbarView&) = delete;
   ~ZanCompactTopbarView() override = default;
 
   void UpdateAppearance(SkColor bg_color) {
+    card_cutout_.Sync(bg_color);
     if (!appearance_initialized_ || bg_color != last_bg_color_) {
       last_bg_color_ = bg_color;
       SetBackground(views::CreateSolidBackground(bg_color));
@@ -2961,6 +2997,7 @@ class BrowserFrameViewWin::ZanCompactTopbarView : public views::View {
  private:
   bool appearance_initialized_ = false;
   SkColor last_bg_color_ = SK_ColorTRANSPARENT;
+  zan::ZanBarCardCutout card_cutout_;
 };
 
 BEGIN_METADATA(BrowserFrameViewWin, ZanCompactTopbarView)
@@ -3225,13 +3262,37 @@ class BrowserFrameViewWin::ZanCompactHoverMonitor : public ui::EventObserver {
   zan::CompactRevealSource reveal_source_ = zan::CompactRevealSource::kNone;
 };`;
 
+    // V8 -> V9: the bar redraws the web card's top corners under its bottom edge.
+    const applyV8ToV9 = (s) => {
+      let r = s;
+      if (!r.includes('#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"')) {
+        r = replaceOnce(
+          r,
+          '#include "chrome/browser/ui/zan/zan_compact_header_policy.h"',
+          '#include "chrome/browser/ui/zan/zan_compact_header_policy.h"\n#include "chrome/browser/ui/zan/zan_inset_corner_masks.h"',
+          "frame_view_win_cc:v9_includes"
+        );
+      }
+      const v8HeaderRe = /\/\/ ZAN_COMPACT_TOPBAR_WIN_V8[\s\S]*?class BrowserFrameViewWin::ZanCompactHoverMonitor/;
+      if (v8HeaderRe.test(r)) {
+        r = r.replace(v8HeaderRe, () =>
+          v9ClassesBlock.slice(0, v9ClassesBlock.indexOf("class BrowserFrameViewWin::ZanCompactHoverMonitor")) +
+            "class BrowserFrameViewWin::ZanCompactHoverMonitor"
+        );
+      }
+      if (!r.includes("// ZAN_COMPACT_TOPBAR_WIN_V9")) {
+        throw new Error("Anchor not found (frame_view_win_cc:v9_classes_block)");
+      }
+      return r;
+    };
+
     const applyV7ToV8 = (s) => {
       let r = s;
       const v7HeaderRe = /\/\/ ZAN_COMPACT_TOPBAR_WIN_V7[\s\S]*?class BrowserFrameViewWin::ZanCompactHoverMonitor/;
       if (v7HeaderRe.test(r)) {
         r = r.replace(
           v7HeaderRe,
-          v8ClassesBlock.slice(0, v8ClassesBlock.indexOf("class BrowserFrameViewWin::ZanCompactHoverMonitor")) +
+          v9ClassesBlock.slice(0, v9ClassesBlock.indexOf("class BrowserFrameViewWin::ZanCompactHoverMonitor")) +
             "class BrowserFrameViewWin::ZanCompactHoverMonitor"
         );
       }
@@ -3267,7 +3328,7 @@ SkColor BrowserFrameViewWin::GetTitlebarColor() const {
           "frame_view_win_cc:v8_get_frame_color"
         );
       }
-      return r;
+      return applyV8ToV9(r);
     };
 
     const applyV6ToV7 = (s) => {
@@ -3292,7 +3353,7 @@ SkColor BrowserFrameViewWin::GetTitlebarColor() const {
 
       const v6ClassesRe = /\/\/ ZAN_COMPACT_TOPBAR_WIN_V6[\s\S]*?class BrowserFrameViewWin::ZanCompactHoverMonitor[\s\S]*?\n\};/;
       if (v6ClassesRe.test(r)) {
-        r = r.replace(v6ClassesRe, v8ClassesBlock);
+        r = r.replace(v6ClassesRe, v9ClassesBlock);
       } else {
         throw new Error("Anchor not found (frame_view_win_cc:v7_classes_block)");
       }
@@ -3747,6 +3808,10 @@ void UnregisterZanWinFrameColorSub(BrowserFrameViewWin* view) {
       }
       return applyV6ToV7(r);
     };
+
+    if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V8")) {
+      return applyV8ToV9(out);
+    }
 
     if (out.includes("ZAN_COMPACT_TOPBAR_WIN_V7")) {
       return applyV7ToV8(out);

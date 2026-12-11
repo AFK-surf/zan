@@ -27,7 +27,8 @@ Compiles and executes three layers under `-std=c++20 -Wall -Wextra -Werror`
        `y=60` -> `CheckCompactExit()` stops `hide_timer_` (`timer_still_armed=0`),
        AND even if `OnHideTimerFired()` fires directly while cursor is in Snap,
        live re-adjudication keeps the header open; leaving Snap hides it.
-  4. Real `apply-patches.mjs` V7 generated output assertions (no tautologies).
+  4. Real `apply-patches.mjs` V9 generated output assertions (no tautologies): the card
+     corner tiles hang under the bar, outside its bounds, and never widen what it hit-tests.
 """
 
 import os
@@ -213,7 +214,7 @@ def run_extracted_descent_and_snap_probes(compiler: str, tmp_path: pathlib.Path)
 
     # Extract ZanCompactHoverMonitor
     m_start = js.index("class BrowserFrameViewWin::ZanCompactHoverMonitor")
-    m_end = js.index("`;\n\n    const applyV7ToV8", m_start)
+    m_end = js.index("`;\n", m_start)
     monitor_cpp = js[m_start:m_end].replace(
         "class BrowserFrameViewWin::ZanCompactHoverMonitor",
         "class ZanCompactHoverMonitor",
@@ -714,6 +715,18 @@ int main() {{
     // Docked LTR sidebar point (100, 16) is outside header [240,1280) -> descends normally!
     check(content_win.targeter()->FindTargetForEvent(&content_win, &hit_sidebar) == &custom_child,
           "Docked LTR sidebar point is not intercepted by compact header");
+    // The card's corner tiles hang under the bar at y [33, 57), x [240, 260) and [1260, 1280).
+    // They are outside the header's bounds: every point there goes to the page.
+    for (int x : {{240, 248, 259, 600, 1260, 1271, 1279}}) {{
+      for (int y : {{33, 38, 44, 56}}) {{
+        ui::LocatedEvent under_bar(ui::EventType::kMousePressed, {{x, y}});
+        check(content_win.targeter()->FindTargetForEvent(&content_win, &under_bar) == &custom_child,
+              "Rows under the bar, corner tiles included, descend to the page");
+      }}
+    }}
+    ui::LocatedEvent last_bar_row(ui::EventType::kMousePressed, {{248, 32}});
+    check(content_win.targeter()->FindTargetForEvent(&content_win, &last_bar_row) == &content_win,
+          "The bar's own last row still stays on the root widget");
 
     // 4. Hidden header (visible=false after slide-out completes) allows normal descent everywhere!
     header1.visible = false;
@@ -915,9 +928,9 @@ int main() {{
     assert "COMPACT_HEADER_EXTRACTED_PROBES_PASS" in out
 
 
-def verify_v8_patch_contracts() -> None:
+def verify_v9_patch_contracts() -> None:
     src = PATCHES_MJS.read_text(encoding="utf-8")
-    assert "ZAN_COMPACT_TOPBAR_WIN_V8" in src, "Missing V8 compact topbar marker"
+    assert '"ZAN_COMPACT_TOPBAR_WIN_V9"' in src, "Missing V9 compact topbar marker"
     assert "ZAN_COMPACT_TOPBAR_WIN_H_V3" in src, "Missing V3 compact topbar header marker"
     assert "ZAN_WAVE9_MEMBER_LAYOUT_V6" in src, "Missing V6 BrowserView descent marker"
     assert "SkColor BrowserFrameViewWin::GetFrameColor(" in src, "Missing BrowserFrameViewWin::GetFrameColor override"
@@ -945,7 +958,170 @@ def verify_v8_patch_contracts() -> None:
     cls_body = src[cls_start:cls_end]
     assert "title_label_" not in cls_body, "V8 ZanCompactTopbarView must NOT contain title_label_"
     assert "CreateSolidSidedBorder" not in cls_body, "V8 ZanCompactTopbarView must NOT paint a bottom border"
+
+    # V9: the card's top corners are redrawn by tiles hanging under the bar. The bar never
+    # sets its own bounds, so GetZanCompactTopbarBounds() stays the only source of the
+    # hit-test, hover and slide rect.
+    assert "card_cutout_.AttachToBar(this);" in cls_body, "Topbar must own the card cutout tiles"
+    assert "card_cutout_.Sync(bg_color);" in cls_body, "Topbar must sync the cutout with its colour"
+    assert "SetBounds" not in cls_body, "Topbar must not grow its own bounds for the cutout"
+    assert "compact_header->GetLocalBounds().Contains(pt_in_header)" in src, "Descent guard must test the bar's own bounds"
+    assert "static_assert(zan::kZanCompactTopbarHeight % zan::kZanInsetPieceGrid == 0);" in src, "Bar height must sit on the tile pixel grid"
+    # The slide carries the corner tiles off the window too: hiding the bar when it ends
+    # changes no pixel.
+    assert "const int travel = zan::BarSlideTravel(bar_height, layer->bounds().y());" in anim_body
+    assert anim_body.count("zan::ComputeCompactSlideOffsetY(") == 2
+    assert "zan::ComputeCompactSlideOffsetY(false, travel)" in anim_body
+    assert "zan::ComputeCompactSlideOffsetY(reveal, travel)" in anim_body
+
+    assert src.count("zan_compact_topbar_->SetBoundsRect(") == src.count("zan_compact_topbar_->SetBoundsRect(GetZanCompactTopbarBounds())") + src.count("zan_compact_topbar_->SetBoundsRect(bar_bounds)"), "Topbar bounds only ever come from GetZanCompactTopbarBounds()"
     print("COMPACT_HEADER_CONTRACTS_PASS")
+
+
+def caption_container_patch_cpp() -> str:
+    """The C++ that apply-patches.mjs writes into browser_caption_button_container_win.cc."""
+    src = PATCHES_MJS.read_text(encoding="utf-8")
+    start = src.index('"chrome/browser/ui/views/frame/browser_caption_button_container_win.cc"')
+    end = src.index('"chrome/browser/ui/views/frame/browser_frame_view_win.h"', start)
+    return "".join(src[start:end].split("`")[3::4])
+
+
+def cpp_method(source: str, signature: str) -> str:
+    pos = source.index(signature)
+    i = source.index("{", pos) + 1
+    depth = 1
+    while depth:
+        depth += (source[i] == "{") - (source[i] == "}")
+        i += 1
+    return source[pos:i]
+
+
+def run_caption_fill_probe(compiler: str, tmp_path: pathlib.Path) -> None:
+    """Replays the real patched BrowserCaptionButtonContainer methods against a layer that,
+    like M160's, claims to be opaque when it is created. On the compact bar the buttons have
+    no fill, so their layer must not claim to be opaque, or the compositor drops the bar and
+    the card's shadow behind them. Window Controls Overlay keeps its solid, opaque fill."""
+    cap = caption_container_patch_cpp()
+    assert cap.count("views::CreateSolidBackground(") == 1, "Caption container may fill itself in one place only"
+    added = cap[cap.index("    // BrowserView paints to a layer, so this must do the same"):]
+    assert added.index("SetPaintToLayer();") < added.index("SetZanOverlayBackground("), (
+        "AddedToWidget must create the layer before the fill is decided")
+    methods = "\n".join(
+        cpp_method(cap, f"void BrowserCaptionButtonContainer::{name}(")
+        for name in ("OnWindowControlsOverlayEnabledChanged", "SetZanCompactMode",
+                     "SetZanOverlayBackground", "OnThemeChanged"))
+    probe = r"""
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+using SkColor = unsigned;
+constexpr SkColor SK_ColorTRANSPARENT = 0;
+namespace views {
+struct View { void OnThemeChanged() {} };
+inline int CreateSolidBackground(SkColor) { return 1; }
+}
+struct Frame {
+  bool overlay = false;
+  Frame* GetBrowserView() { return this; }
+  bool IsWindowControlsOverlayEnabled() { return overlay; }
+  SkColor GetTitlebarColor() { return color; }
+  SkColor color = 0xffcccccc;
+};
+// M160: a new layer fills its bounds opaquely until told otherwise.
+struct Layer {
+  bool opaque = true;
+  void SetFillsBoundsOpaquely(bool v) { opaque = v; }
+};
+struct BrowserCaptionButtonContainer : views::View {
+  Frame storage;
+  Frame* frame_view_ = &storage;
+  bool zan_compact_mode_ = false;
+  SkColor zan_compact_bg_color_ = 0;
+  bool has_layer = false, fill = false;
+  Layer state;
+  Layer* layer() { return has_layer ? &state : nullptr; }
+  void SetBackground(int) { fill = true; }
+  void SetBackground(std::nullptr_t) { fill = false; }
+  void SetPaintToLayer() { has_layer = true; state = Layer{}; }
+  void DestroyLayer() { has_layer = false; }
+  void SchedulePaint() {}
+  void UpdateButtonToolTipsForWindowControlsOverlay() {}
+  void OnThemeChanged();
+  void OnWindowControlsOverlayEnabledChanged();
+  void SetZanCompactMode(bool);
+  void SetZanOverlayBackground(SkColor);
+};
+""" + methods + r"""
+static int g_checks = 0;
+static void check(bool cond, const char* msg) {
+  ++g_checks;
+  if (!cond) { std::fprintf(stderr, "CAPTION FAIL: %s\n", msg); std::exit(1); }
+}
+int main() {
+  BrowserCaptionButtonContainer b;
+  auto wco = [&](bool on) {
+    b.storage.overlay = on;
+    b.OnWindowControlsOverlayEnabledChanged();
+  };
+  // BrowserFrameViewWin::SetZanCompactTopbarRevealed: only a layer it creates itself is
+  // told it is not opaque.
+  auto reveal = [&] {
+    if (!b.layer()) { b.SetPaintToLayer(); b.layer()->SetFillsBoundsOpaquely(false); }
+  };
+  auto is = [&](bool fill, bool has_layer, bool opaque) {
+    return b.fill == fill && b.has_layer == has_layer && (!has_layer || b.state.opaque == opaque);
+  };
+
+  check(is(false, false, false), "Outside compact and WCO: no fill, no layer");
+  // First entry into compact mode: the layer is created here, opaque by default.
+  b.SetZanCompactMode(true);
+  check(is(false, true, false), "First compact entry: no fill and the new layer is not opaque");
+  reveal();
+  check(is(false, true, false), "Revealed: still no fill, not opaque");
+  b.SetZanCompactMode(true);
+  check(is(false, true, false), "Repeated compact sync changes nothing");
+  b.storage.color = 0xff202020;
+  b.SetZanCompactMode(true);
+  check(is(false, true, false), "Space colour change in compact: still no fill, not opaque");
+  b.OnThemeChanged();
+  check(is(false, true, false), "Theme change in compact: still no fill, not opaque");
+
+  // WCO on -> off -> on with compact mode staying on: the same layer goes through it all.
+  wco(true);
+  check(is(true, true, true), "WCO on: solid fill, opaque layer");
+  b.OnThemeChanged();
+  check(is(true, true, true), "Theme change in WCO: solid fill, opaque layer");
+  wco(false);
+  check(is(false, true, false), "WCO off, back on the compact bar: no fill and the existing layer is not opaque");
+  reveal();
+  check(is(false, true, false), "Revealed after WCO off: not opaque");
+  wco(true);
+  check(is(true, true, true), "WCO on again: solid fill, opaque layer");
+  wco(false);
+  check(is(false, true, false), "WCO off again: no fill, not opaque");
+
+  // Leaving compact mode destroys the layer; coming back creates a fresh, opaque-by-default one.
+  b.SetZanCompactMode(false);
+  check(is(false, false, false), "Out of compact: no fill, no layer");
+  b.SetZanCompactMode(true);
+  check(is(false, true, false), "Compact again: the fresh layer is not opaque");
+
+  // WCO alone, never compact.
+  b.SetZanCompactMode(false);
+  wco(true);
+  check(is(true, true, true), "WCO without compact: solid fill, opaque layer, as upstream");
+  wco(false);
+  check(is(false, false, false), "WCO off without compact: no fill, no layer, as upstream");
+
+  std::printf("COMPACT_HEADER_CAPTION_FILL_PASS checks=%d\n", g_checks);
+  return 0;
+}
+"""
+    cc_path = tmp_path / "caption_fill.cc"
+    cc_path.write_text(probe, encoding="utf-8")
+    out = compile_and_run(compiler, cc_path, tmp_path / "caption_fill")
+    print(out)
+    assert "COMPACT_HEADER_CAPTION_FILL_PASS" in out
 
 
 def main() -> None:
@@ -954,7 +1130,8 @@ def main() -> None:
         td_path = pathlib.Path(td)
         run_policy_probe(compiler, td_path)
         run_extracted_descent_and_snap_probes(compiler, td_path)
-    verify_v8_patch_contracts()
+        run_caption_fill_probe(compiler, td_path)
+    verify_v9_patch_contracts()
     print("COMPACT_HEADER_POLICY_TEST_PASS")
 
 

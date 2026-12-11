@@ -432,6 +432,336 @@ int main() {
   check(zan::kZanCardShadowReach % zan::kZanInsetPieceGrid == 0,
         "Shadow reach sits on the pixel grid");
 
+  // 11. Bar cutout: the card's top corners redrawn under a bar that covers the
+  // card's top edge (Windows compact header, 32 DIP tall at frame y 1).
+  {
+    const zan::InsetRect bar{240, 1, 1040, 32};
+    const zan::InsetRect card{248, 9, 1024, 783};
+    const auto cut = zan::ComputeBarCutoutPieces(bar, card, 10.0f, false, true);
+    check(cut[0].visible && cut[1].visible && cut[2].visible,
+          "Both cutout tiles and the top strip show");
+    check(cut[0].bounds_in_host == (zan::InsetRect{0, 24, 20, 32}),
+          "Left tile: 8 DIP gutter + 12 DIP corner, from 8 DIP above the bar's bottom to 24 DIP below");
+    check(cut[1].bounds_in_host == (zan::InsetRect{1020, 24, 20, 32}),
+          "Right tile ends at the bar's right edge");
+    check(cut[2].bounds_in_host == (zan::InsetRect{20, 24, 1000, 8}),
+          "Top strip: the bar's last 8 DIP between the tiles");
+    check(cut[0].container_in_tile == (zan::InsetRect{8, 8, 1024, 759}),
+          "Left tile draws the card from the bar's bottom edge down");
+    check(cut[1].container_in_tile == (zan::InsetRect{-1012, 8, 1024, 759}),
+          "Right tile draws the same card");
+    check(cut[2].container_in_tile == (zan::InsetRect{-12, 8, 1024, 759}),
+          "Top strip draws the same card");
+    check(cut[0].radius == 10.0f && cut[1].radius == 10.0f,
+          "Cutout keeps the card's 10 DIP radius");
+    for (const auto& t : cut) {
+      check(t.bounds_in_host.y == bar.h - zan::kZanCardShadowReach,
+            "Every piece starts one shadow reach above the bar's bottom edge");
+      check(t.bounds_in_host.x >= 0 && t.bounds_in_host.right() <= bar.w,
+            "Pieces stay within the bar's width");
+    }
+    check(cut[2].bounds_in_host.bottom() == bar.h,
+          "The top strip never reaches below the bar: no web pixel under it");
+    check(cut[0].bounds_in_host.bottom() == bar.h + zan::kZanBarCutoutDrop &&
+              cut[1].bounds_in_host.bottom() == bar.h + zan::kZanBarCutoutDrop,
+          "Tiles hang 24 DIP below the bar, where the side shadow has settled");
+    check(zan::kZanBarCutoutDrop % zan::kZanInsetPieceGrid == 0,
+          "The drop sits on the pixel grid");
+    // Gaussian tail of the side shadow still missing at the tile's bottom edge:
+    // 0.5 * erfc((drop - offset) / (sigma * sqrt 2)) of the edge alpha.
+    const double missing =
+        0.5 * std::erfc((zan::kZanBarCutoutDrop - zan::kZanCardShadowOffsetY) /
+                        (zan::kZanCardShadowSigma * std::sqrt(2.0)));
+    check(missing * zan::kZanCardShadowAlphaOnDark < 0.01,
+          "At the tile's bottom edge the side shadow is within 0.01/255 of steady");
+
+    // RTL: Views mirrors the bar and its children, so the same card seen at
+    // its mirrored visual place gives the same logical tiles.
+    const zan::InsetRect rtl_bar{0, 1, 1040, 32};
+    const zan::InsetRect ltr_card{248, 9, 1020, 783};   // 8 left, 12 right
+    const zan::InsetRect rtl_card{12, 9, 1020, 783};    // mirrored: 12 left, 8 right
+    const auto ltr_cut = zan::ComputeBarCutoutPieces(bar, ltr_card, 10.0f, false, true);
+    const auto rtl_cut = zan::ComputeBarCutoutPieces(rtl_bar, rtl_card, 10.0f, true, true);
+    check(ltr_cut[1].bounds_in_host == (zan::InsetRect{1016, 24, 20, 32}),
+          "A 12 DIP trailing gutter is covered for the 8 DIP shadow reach only");
+    // Pieces are named by where they are painted and cut from the painted
+    // card's left edge; their stored bounds are mirrored back to logical.
+    check(rtl_cut[0].bounds_in_host == (zan::InsetRect{1016, 24, 20, 32}),
+          "RTL: the piece painted at the left (bar x 4..24) is logical x 1016");
+    check(rtl_cut[1].bounds_in_host == (zan::InsetRect{0, 24, 20, 32}),
+          "RTL: the piece painted at the right (bar x 1020..1040) is logical x 0");
+    check(rtl_cut[2].bounds_in_host == (zan::InsetRect{20, 24, 996, 8}),
+          "RTL: the top strip fills between them");
+    for (int i = 0; i < 3; ++i) {
+      const auto& b = rtl_cut[i].bounds_in_host;
+      const auto in_paint = zan::MirrorContainerInTileForPaint(
+          b.w, rtl_cut[i].container_in_tile, /*is_rtl=*/true);
+      const int painted_x = 1040 - b.right();
+      check(painted_x + in_paint.x == 12 && in_paint.w == 1020 && in_paint.y == 8,
+            "RTL: every piece paints the card at its painted place, bar x 12");
+    }
+
+    // Whole-pixel registration at every scale, odd sizes included: each tile
+    // origin is a whole pixel count from the card edge it draws and from the
+    // bar's top-left, which is the tile layer's parent origin.
+    for (double scale : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+      // 1018 / 1015 / 1014 with 8 DIP gutters are cards 1002 / 999 / 998 wide:
+      // far edges that fall between pixels at 125% / 150% / 175%.
+      for (int bar_w : {1040, 1041, 1017, 723, 1018, 1015, 1014}) {
+        for (int lead : {0, 4, 6, 8, 11}) {
+          for (int trail : {0, 5, 8, 9}) {
+            const zan::InsetRect b{240, 1, bar_w, 32};
+            const zan::InsetRect c{240 + lead, 9, bar_w - lead - trail, 700};
+            const auto t = zan::ComputeBarCutoutPieces(b, c, 10.0f, false, true);
+            check(t[0].visible && t[1].visible, "Tiles show for any gutter");
+            check(IsWholePixels(t[0].bounds_in_host.x - lead, scale) &&
+                      IsWholePixels(t[1].bounds_in_host.x - lead, scale),
+                  "Both tile origins are whole pixel counts from the card's left edge, like the card's own pieces");
+            check(t[1].bounds_in_host.right() ==
+                      lead + c.w + std::min(trail, zan::kZanCardShadowReach) &&
+                      t[1].bounds_in_host.x <= lead + c.w - 12 &&
+                      t[1].bounds_in_host.x > lead + c.w - 16,
+                  "Right tile covers the corner and the gutter's shadow reach");
+            const auto own = zan::ComputeInsetFramePieces(
+                zan::InsetRect{0, 0, bar_w, 800},
+                zan::InsetRect{lead, 8, c.w, 784}, 10.0f, true);
+            check(own.corners[0].bounds_in_host.x == t[0].bounds_in_host.x &&
+                      own.corners[0].bounds_in_host.right() == t[0].bounds_in_host.right() &&
+                      own.corners[1].bounds_in_host.x == t[1].bounds_in_host.x &&
+                      own.corners[1].bounds_in_host.right() == t[1].bounds_in_host.right(),
+                  "Tiles span exactly the columns of the card's own top corner tiles");
+            check(IsWholePixels(t[0].bounds_in_host.y, scale) &&
+                      IsWholePixels(t[1].bounds_in_host.y, scale) &&
+                      IsWholePixels(t[0].bounds_in_host.bottom(), scale),
+                  "Tile top and bottom are whole pixel counts from the bar's top");
+            for (const auto& piece : t) {
+              const auto e = zan::SnapCardToDevicePixels(
+                  piece.container_in_tile, static_cast<float>(scale));
+              const double want_left = std::round((lead - piece.bounds_in_host.x) * scale);
+              check(std::fabs(e.left * scale - want_left) < 1e-3 &&
+                        std::fabs(e.right * scale - (want_left + std::ceil(c.w * scale - 1e-4))) < 1e-3 &&
+                        std::fabs(e.top * scale - std::round(8 * scale)) < 1e-3,
+                    "Every piece clips out the same whole-pixel card, far edge rounded outward");
+            }
+            check(t[2].visible &&
+                      IsWholePixels(t[2].bounds_in_host.x - lead, scale) &&
+                      t[2].bounds_in_host.x == t[0].bounds_in_host.right() &&
+                      t[2].bounds_in_host.right() == t[1].bounds_in_host.x,
+                  "Top strip fills the gap between the tiles on the same grid");
+            check(t[0].bounds_in_host.x >= 0 && t[1].bounds_in_host.right() <= bar_w,
+                  "Tiles never leave the bar's width");
+            check(t[0].container_in_tile.x + t[0].bounds_in_host.x == lead &&
+                      t[1].container_in_tile.x + t[1].bounds_in_host.x == lead,
+                  "Both tiles draw the card at its real x");
+          }
+        }
+      }
+    }
+
+    // No leading gutter: the tile is the corner alone.
+    const auto flush = zan::ComputeBarCutoutPieces(
+        bar, zan::InsetRect{240, 9, 1032, 783}, 10.0f, false, true);
+    check(flush[0].bounds_in_host == (zan::InsetRect{0, 24, 12, 32}),
+          "Card flush with the bar's leading edge: 12 DIP corner only");
+
+    // Narrow card and short card: radius clamps, tiles never overlap.
+    const auto narrow = zan::ComputeBarCutoutPieces(
+        bar, zan::InsetRect{248, 9, 16, 783}, 10.0f, false, true);
+    check(narrow[0].radius == 8.0f, "Narrow card clamps the radius to half its width");
+    check(!RectsOverlap(narrow[0].bounds_in_host, narrow[1].bounds_in_host),
+          "Narrow card tiles do not overlap");
+    check(!narrow[2].visible, "Narrow card: no room for a top strip");
+    const auto shallow = zan::ComputeBarCutoutPieces(
+        bar, zan::InsetRect{248, 9, 1024, 34}, 10.0f, false, true);
+    check(narrow[0].bounds_in_host == (zan::InsetRect{0, 24, 16, 32}) &&
+              narrow[1].bounds_in_host == (zan::InsetRect{16, 24, 16, 32}),
+          "Narrow card: one cut in the middle, on the grid");
+    check(shallow[0].radius == 5.0f && shallow[0].bounds_in_host.bottom() == 32 + 10,
+          "Only 10 DIP of card left under the bar: radius halves, tile stops at the card's bottom");
+
+    // Off: card masks off (split view, fullscreen, image theme), card not
+    // under the bar, card wider than the bar, nothing to draw.
+    auto hidden = [&](const std::array<zan::CornerMaskTileSpec, 3>& t) {
+      return !t[0].visible && !t[1].visible && !t[2].visible;
+    };
+    check(hidden(zan::ComputeBarCutoutPieces(bar, card, 10.0f, false, false)),
+          "Card corner masks off: no cutout");
+    check(hidden(zan::ComputeBarCutoutPieces(bar, zan::InsetRect{248, 33, 1024, 700}, 10.0f, false, true)),
+          "Card starts below the bar: no cutout");
+    check(hidden(zan::ComputeBarCutoutPieces(bar, zan::InsetRect{248, 9, 1024, 24}, 10.0f, false, true)),
+          "Card ends at the bar's bottom edge: no cutout");
+    check(hidden(zan::ComputeBarCutoutPieces(bar, zan::InsetRect{0, 9, 240, 783}, 10.0f, false, true)),
+          "Card wholly left of the bar: no cutout");
+    check(hidden(zan::ComputeBarCutoutPieces(bar, zan::InsetRect{1280, 9, 100, 783}, 10.0f, false, true)),
+          "Card wholly right of the bar: no cutout");
+    check(hidden(zan::ComputeBarCutoutPieces(bar, zan::InsetRect{}, 10.0f, false, true)),
+          "No card: no cutout");
+    check(hidden(zan::ComputeBarCutoutPieces(zan::InsetRect{}, card, 10.0f, false, true)),
+          "No bar: no cutout");
+    check(hidden(zan::ComputeBarCutoutPieces(bar, card, 0.0f, false, true)),
+          "Square card: no cutout");
+  }
+
+  // 12. Floating sidebar open over the card: the bar covers only the card's
+  // far part. 1000 DIP window, 241 DIP sidebar: LTR bar [241, 1000), card
+  // [8, 992). The covered corner tile goes; the other corner and the strip
+  // over the uncovered part stay.
+  {
+    const auto f = zan::ComputeBarCutoutPieces(
+        zan::InsetRect{241, 0, 759, 32}, zan::InsetRect{8, 8, 984, 144}, 10.0f, false, true);
+    check(!f[0].visible, "LTR floating sidebar: the covered left corner has no tile");
+    check(f[1].visible && f[1].bounds_in_host == (zan::InsetRect{739, 24, 20, 32}),
+          "LTR floating sidebar: the right corner tile stays");
+    check(f[2].visible && f[2].bounds_in_host == (zan::InsetRect{-1, 24, 740, 8}),
+          "LTR floating sidebar: the top strip starts on the last cut before the bar's edge, 1 DIP outside it");
+    // RTL: the sidebar is at the right, bar [0, 759), card still [8, 992).
+    const auto g = zan::ComputeBarCutoutPieces(
+        zan::InsetRect{0, 0, 759, 32}, zan::InsetRect{8, 8, 984, 144}, 10.0f, true, true);
+    check(g[0].visible && !g[1].visible && g[2].visible,
+          "RTL floating sidebar: the left corner and the strip stay, the covered right corner goes");
+    check(zan::MirrorInsetRectInHost(zan::InsetRect{0, 0, 759, 176}, g[0].bounds_in_host, true) ==
+              (zan::InsetRect{0, 24, 20, 32}),
+          "RTL floating sidebar: the left tile is painted at the bar's left end");
+    check(zan::MirrorInsetRectInHost(zan::InsetRect{0, 0, 759, 176}, g[2].bounds_in_host, true) ==
+              (zan::InsetRect{20, 24, 740, 8}),
+          "RTL floating sidebar: the strip ends on the first cut past the bar's edge, 1 DIP outside it");
+
+    int combos = 0;
+    for (double scale : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+      for (int win_w : {999, 1000}) {
+        for (int rail : {160, 240, 241, 242, 243, 400, 975, 990}) {
+          for (bool rtl : {false, true}) {
+            // Visual rects: collapsed layout (card across the window), bar
+            // beside the floating sidebar.
+            const zan::InsetRect fbar{rtl ? 0 : rail, 0, win_w - rail, 32};
+            const zan::InsetRect fcard{8, 8, win_w - 16, 144};
+            const auto t = zan::ComputeBarCutoutPieces(fbar, fcard, 10.0f, rtl, true);
+            const zan::InsetRect fhost{0, 0, fbar.w, 176};
+            const int card_x_in_bar = fcard.x - fbar.x;
+            const auto& open_tile = t[rtl ? 0 : 1];
+            const auto& covered_tile = t[rtl ? 1 : 0];
+            ++combos;
+            check(open_tile.visible,
+                  "Floating sidebar: the uncovered corner keeps its tile, down to a 9 DIP bar");
+            check(!covered_tile.visible || rail < 8 + 12,
+                  "Floating sidebar: a corner under the sidebar has no tile");
+            for (const auto& piece : t) {
+              if (!piece.visible) {
+                continue;
+              }
+              const auto painted = zan::MirrorInsetRectInHost(fhost, piece.bounds_in_host, rtl);
+              check(painted.x > -zan::kZanInsetPieceGrid &&
+                        painted.right() < fbar.w + zan::kZanInsetPieceGrid &&
+                        (rtl ? painted.x >= 0 : painted.right() <= fbar.w),
+                    "Floating sidebar: a piece reaches less than one grid step past the bar, on the sidebar's side only");
+              check((painted.x - card_x_in_bar) % zan::kZanInsetPieceGrid == 0 &&
+                        IsWholePixels(painted.x - card_x_in_bar, scale),
+                    "Floating sidebar: every piece starts on the card's grid");
+              const auto in_paint = zan::MirrorContainerInTileForPaint(
+                  painted.w, piece.container_in_tile, rtl);
+              check(painted.x + in_paint.x == card_x_in_bar && in_paint.w == fcard.w,
+                    "Floating sidebar: every piece paints the card at its real place");
+            }
+            if (t[2].visible && open_tile.visible) {
+              const auto strip = zan::MirrorInsetRectInHost(fhost, t[2].bounds_in_host, rtl);
+              const auto tile = zan::MirrorInsetRectInHost(fhost, open_tile.bounds_in_host, rtl);
+              check(rtl ? tile.right() == strip.x : strip.right() == tile.x,
+                    "Floating sidebar: the strip runs up to the corner tile");
+              check(rtl ? strip.right() >= fbar.w : strip.x <= 0,
+                    "Floating sidebar: the strip covers the bar right up to the sidebar's edge");
+            }
+          }
+        }
+      }
+    }
+    check(combos == 160, "5 scales x 32 floating combinations");
+  }
+
+  // 12b. The slide's length: bar height + the tiles' drop + the bar's distance
+  // from the window's top rounded up to the grid. A restored window's bar is
+  // at y 1 (WindowTopY), a maximized one's at 0.
+  check(zan::BarSlideTravel(32, 0) == 56, "Bar at the window's top slides 56 DIP");
+  check(zan::BarSlideTravel(32, 1) == 60, "Bar at y 1 slides 60 DIP");
+  check(zan::BarSlideTravel(32, 4) == 60 && zan::BarSlideTravel(32, 5) == 64 &&
+            zan::BarSlideTravel(32, -3) == 56,
+        "The top offset is rounded up to the grid; a negative one counts as 0");
+  for (int bar_y = 0; bar_y <= 12; ++bar_y) {
+    const int travel = zan::BarSlideTravel(32, bar_y);
+    check(bar_y + 32 + zan::kZanBarCutoutDrop - travel <= 0,
+          "At the slide's end the tiles' bottom edge is at or above the window's top");
+    check(bar_y + 32 + zan::kZanBarCutoutDrop - travel > -zan::kZanInsetPieceGrid,
+          "and no further than it needs to be");
+    for (double scale : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+      check(IsWholePixels(travel, scale), "The slide's end is a whole pixel count away");
+    }
+  }
+
+  // 13. The bar and the card hang off different layer chains. M160 lets a
+  // pinned sidebar overlap the content by 1 DIP at fractional scales, so the
+  // bar starts 7 DIP, not 8, left of the card. Rounded on their own, bar
+  // origin + piece offset land the card 1 px off the page (150% / 241 DIP:
+  // 373 against 372). Pinned with BarPieceOriginPx they cannot.
+  {
+    auto px = [](int dip, double scale) {
+      return static_cast<int>(std::lround(dip * scale));
+    };
+    int off_by_one = 0;
+    for (double scale : {1.0, 1.25, 1.5, 1.75, 2.0}) {
+      for (int rail : {0, 240, 241, 242, 243}) {
+        for (int overlap : {0, 1}) {
+          for (int win_w : {999, 1000, 1280}) {
+            if (rail == 0 && overlap) {
+              continue;
+            }
+            const int mcv_x = rail - overlap;
+            const zan::InsetRect pbar{rail, 0, win_w - rail, 32};
+            const zan::InsetRect pcard{mcv_x + 8, 8, win_w - mcv_x - 16, 144};
+            const auto t = zan::ComputeBarCutoutPieces(pbar, pcard, 10.0f, false, true);
+            // The card's own top-left tile is a layer at mcv_x in the same
+            // parent as the page; the card's left edge is 8 DIP into it.
+            const int card_left_px = px(mcv_x, scale) + px(8, scale);
+            const int page_left_px = px(mcv_x + 8, scale);
+            check(card_left_px == page_left_px || scale == 1.0 || scale == 2.0 ||
+                      IsWholePixels(8, scale),
+                  "The card's own tile shares the page's pixel column");
+            const int bar_px = px(rail, scale);
+            for (const auto& piece : t) {
+              check(piece.visible, "Pinned sidebar: all three pieces show");
+              const int from_card = piece.bounds_in_host.x - (pcard.x - pbar.x);
+              const int origin_px = bar_px + zan::BarPieceOriginPx(
+                  card_left_px, bar_px, from_card, static_cast<float>(scale));
+              const auto e = zan::SnapCardToDevicePixels(
+                  piece.container_in_tile, static_cast<float>(scale));
+              const int drawn_left = origin_px + px(0, scale) +
+                  static_cast<int>(std::lround(e.left * scale));
+              check(drawn_left == page_left_px,
+                    "Pinned piece clips the card out exactly at the page's left pixel column");
+              const float sub = zan::SubpixelOffsetForPx(
+                  piece.bounds_in_host.x, origin_px - bar_px, static_cast<float>(scale));
+              check(std::fabs((piece.bounds_in_host.x + sub) * scale - (origin_px - bar_px)) < 1e-3 &&
+                        std::fabs(sub) * scale <= 1.0 + 1e-3,
+                    "The layer offset lands the piece on that pixel, within one pixel of its bounds");
+              const int naive_left = bar_px + px(piece.bounds_in_host.x, scale) +
+                  static_cast<int>(std::lround(e.left * scale));
+              off_by_one += naive_left != page_left_px;
+              if (scale == 1.5 && rail == 241 && overlap == 1 && &piece == &t[0]) {
+                check(page_left_px == 372 && naive_left == 373,
+                      "150% / 241 DIP: rounding each layer on its own gave 373 against the page's 372");
+              }
+              if (scale == 1.25 && rail == 242 && overlap == 1 && &piece == &t[0]) {
+                check(naive_left - page_left_px == 1, "125% / 242 DIP was +1 px");
+              }
+              if (scale == 1.75 && rail == 243 && overlap == 1 && &piece == &t[0]) {
+                check(naive_left - page_left_px == -1, "175% / 243 DIP was -1 px");
+              }
+            }
+          }
+        }
+      }
+    }
+    check(off_by_one > 0, "The sweep contains the cases the unpinned layers got wrong");
+  }
+
   std::printf("INSET_CORNER_MASKS_POLICY_PASS assertions=%d\n", g_assertions);
   return 0;
 }
@@ -579,7 +909,7 @@ class PaintFlags {
 #include "third_party/skia/include/core/SkRRect.h"
 namespace cc {
 struct RecordedOp {
-  enum Kind { kClipRRect, kDrawColor, kDrawRRect };
+  enum Kind { kClipRRect, kDrawColor, kDrawRRect, kClipRect };
   Kind kind;
   SkRRect rrect{};
   SkClipOp clip_op = SkClipOp::kIntersect;
@@ -592,6 +922,13 @@ class PaintCanvas {
   void clipRRect(const SkRRect& rrect, SkClipOp op, bool do_anti_alias) {
     RecordedOp rec{RecordedOp::kClipRRect};
     rec.rrect = rrect;
+    rec.clip_op = op;
+    rec.clip_aa = do_anti_alias;
+    ops_.push_back(rec);
+  }
+  void clipRect(const SkRect& rect, SkClipOp op, bool do_anti_alias) {
+    RecordedOp rec{RecordedOp::kClipRect};
+    rec.rrect.rect = rect;
     rec.clip_op = op;
     rec.clip_aa = do_anti_alias;
     ops_.push_back(rec);
@@ -619,13 +956,41 @@ class PaintCanvas {
 """,
     "ui/compositor/layer.h": """
 #pragma once
+#include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/vector2d_f.h"
 namespace ui {
 enum LayerType { LAYER_TEXTURED, LAYER_SOLID_COLOR };
+inline float g_device_scale_factor = 1.0f;
 class Layer {
  public:
   LayerType type_ = LAYER_TEXTURED;
   bool fills_opaquely_ = true;
   void SetFillsBoundsOpaquely(bool v) { fills_opaquely_ = v; }
+  const Layer* parent() const { return parent_; }
+  const gfx::Rect& bounds() const { return bounds_; }
+  float device_scale_factor() const { return g_device_scale_factor; }
+  void SetSubpixelPositionOffset(const gfx::Vector2dF& o) {
+    subpixel_ = o;
+    explicit_subpixel_ = true;
+  }
+  Layer* parent_ = nullptr;
+  gfx::Rect bounds_{};
+  gfx::Vector2dF subpixel_{};
+  bool explicit_subpixel_ = false;
+};
+}
+""",
+    "ui/gfx/geometry/vector2d_f.h": """
+#pragma once
+namespace gfx {
+class Vector2dF {
+ public:
+  constexpr Vector2dF() = default;
+  constexpr Vector2dF(float x, float y) : x_(x), y_(y) {}
+  constexpr float x() const { return x_; }
+  constexpr float y() const { return y_; }
+ private:
+  float x_ = 0, y_ = 0;
 };
 }
 """,
@@ -736,6 +1101,8 @@ class View;
 class ViewObserver {
  public:
   virtual ~ViewObserver() = default;
+  virtual void OnViewBoundsChanged(View*) {}
+  virtual void OnViewLayerBoundsSet(View*) {}
   virtual void OnViewVisibilityChanged(View*, View*, bool) {}
   virtual void OnViewIsDeleting(View*) {}
 };
@@ -746,6 +1113,7 @@ class ViewObserver {
 #include <algorithm>
 #include <memory>
 #include <vector>
+#include "base/i18n/rtl.h"
 #include "ui/base/metadata/metadata_types.h"
 #include "ui/compositor/layer.h"
 #include "ui/gfx/canvas.h"
@@ -753,6 +1121,7 @@ class ViewObserver {
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/view_observer.h"
 namespace views {
+class Widget;
 class View {
  public:
   virtual ~View() {
@@ -762,8 +1131,47 @@ class View {
   template <typename T>
   T* AddChildView(std::unique_ptr<T> v) {
     T* raw = v.get();
+    raw->parent_ = this;
     children_.push_back(std::move(v));
     return raw;
+  }
+  View* parent() { return parent_; }
+  const View* parent() const { return parent_; }
+  void SetID(int id) { id_ = id; }
+  View* GetViewByID(int id) {
+    if (id_ == id) return this;
+    for (auto& c : children_) {
+      if (View* found = c->GetViewByID(id)) return found;
+    }
+    return nullptr;
+  }
+  Widget* GetWidget() const {
+    const View* v = this;
+    while (v->parent_) v = v->parent_;
+    return v->widget_;
+  }
+  // Views keeps child bounds logical and mirrors them inside the parent's
+  // width when it places them.
+  gfx::Rect GetMirroredRect(const gfx::Rect& r) const {
+    if (!base::i18n::IsRTL()) return r;
+    return gfx::Rect(width() - r.x() - r.width(), r.y(), r.width(), r.height());
+  }
+  gfx::Rect GetMirroredBounds() const {
+    return parent_ ? parent_->GetMirroredRect(bounds_) : bounds_;
+  }
+  static gfx::Rect ConvertRectToTarget(const View* source,
+                                       const View* target,
+                                       const gfx::Rect& rect) {
+    int dx = 0, dy = 0;
+    for (const View* v = source; v && v->parent_; v = v->parent_) {
+      dx += v->GetMirroredBounds().x();
+      dy += v->y();
+    }
+    for (const View* v = target; v && v->parent_; v = v->parent_) {
+      dx -= v->GetMirroredBounds().x();
+      dy -= v->y();
+    }
+    return gfx::Rect(rect.x() + dx, rect.y() + dy, rect.width(), rect.height());
   }
   std::vector<View*> children() const {
     std::vector<View*> out;
@@ -780,7 +1188,20 @@ class View {
     layer_ = std::make_unique<ui::Layer>();
     layer_->type_ = t;
   }
-  ui::Layer* layer() { return layer_.get(); }
+  // A layer's bounds are its view's painted offset from the nearest ancestor
+  // that has a layer, which is its parent layer.
+  ui::Layer* layer() {
+    if (!layer_) return nullptr;
+    int dx = GetMirroredBounds().x(), dy = bounds_.y();
+    View* p = parent_;
+    for (; p && !p->layer_; p = p->parent_) {
+      dx += p->GetMirroredBounds().x();
+      dy += p->bounds_.y();
+    }
+    layer_->parent_ = p ? p->layer_.get() : nullptr;
+    layer_->bounds_ = gfx::Rect(dx, dy, bounds_.width(), bounds_.height());
+    return layer_.get();
+  }
   void SetCanProcessEventsWithinSubtree(bool v) { can_process_events_ = v; }
   bool GetCanProcessEventsWithinSubtree() const { return can_process_events_; }
   // Like the real View: tells observers, lays nothing out.
@@ -791,7 +1212,26 @@ class View {
     for (ViewObserver* o : observers) o->OnViewVisibilityChanged(this, this, v);
   }
   bool GetVisible() const { return visible_; }
-  void SetBoundsRect(const gfx::Rect& r) { bounds_ = r; }
+  void SetBoundsRect(const gfx::Rect& r) {
+    if (bounds_ == r) return;
+    bounds_ = r;
+    const auto observers = observers_;
+    for (ViewObserver* o : observers) o->OnViewBoundsChanged(this);
+    NotifyLayerBoundsSet();
+  }
+  // Like the real View: a view that moves resets the layer bounds of every
+  // layered view below it, and each tells its observers.
+  void NotifyLayerBoundsSet() {
+    if (layer_) {
+      const auto observers = observers_;
+      for (ViewObserver* o : observers) o->OnViewLayerBoundsSet(this);
+      return;
+    }
+    for (auto& c : children_) c->NotifyLayerBoundsSet();
+  }
+  const gfx::Rect& bounds() const { return bounds_; }
+  int x() const { return bounds_.x(); }
+  int y() const { return bounds_.y(); }
   int width() const { return bounds_.width(); }
   int height() const { return bounds_.height(); }
   void SchedulePaint() { ++paint_count_; }
@@ -807,6 +1247,34 @@ class View {
   gfx::Rect bounds_{};
   int paint_count_ = 0;
   ViewAccessibility a11y_{};
+  View* parent_ = nullptr;
+  Widget* widget_ = nullptr;
+  int id_ = 0;
+};
+}
+""",
+    "ui/views/view_utils.h": """
+#pragma once
+#include "ui/views/view.h"
+namespace views {
+template <typename V>
+const V* AsViewClass(const View* view) {
+  return dynamic_cast<const V*>(view);
+}
+template <typename V>
+V* AsViewClass(View* view) {
+  return dynamic_cast<V*>(view);
+}
+}
+""",
+    "ui/views/widget/widget.h": """
+#pragma once
+#include "ui/views/view.h"
+namespace views {
+class Widget {
+ public:
+  View* GetRootView() { return root_view_; }
+  View* root_view_ = nullptr;
 };
 }
 """,
@@ -842,12 +1310,14 @@ RUNTIME_HARNESS = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <utility>
 
 #include "base/i18n/rtl.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_masks.h"
 #include "ui/gfx/canvas.h"
 #include "ui/views/layout/proposed_layout.h"
 #include "ui/views/view.h"
+#include "ui/views/widget/widget.h"
 
 namespace {
 int g_checks = 0;
@@ -857,6 +1327,442 @@ void check(bool cond, const char* msg) {
     std::cerr << "RUNTIME FAIL: " << msg << "\n";
     std::exit(1);
   }
+}
+
+// A window as Windows lays it out with the top toolbar hidden: a 240 DIP
+// sidebar, then MultiContentsView with the web card inset 8 DIP, and in the
+// frame view the 32 DIP compact header bar over the card's top.
+struct CompactWindow {
+  views::Widget widget;
+  std::unique_ptr<views::View> root = std::make_unique<views::View>();
+  views::View* frame = nullptr;
+  views::View* bar = nullptr;
+  views::View* mcv = nullptr;
+  views::View pane;
+  views::View* web = nullptr;
+  zan::ZanInsetCornerMasks masks;
+
+  CompactWindow() {
+    root->widget_ = &widget;
+    root->SetPaintToLayer();
+    widget.root_view_ = root.get();
+    views::View* browser_view = root->AddChildView(std::make_unique<views::View>());
+    mcv = browser_view->AddChildView(std::make_unique<views::View>());
+    masks.AttachToHost(mcv);
+    frame = root->AddChildView(std::make_unique<views::View>());
+    bar = frame->AddChildView(std::make_unique<views::View>());
+    bar->SetPaintToLayer();
+    bar->SetVisible(false);
+    web = pane.AddChildView(std::make_unique<views::View>());
+    web->meta_.type_name_ = "ContentsWebView";
+  }
+
+  // `card_inset` is the trailing gutter; the leading one is always 8.
+  void LayOutCard(int window_w, bool masks_on, int trailing_gutter = 8,
+                  int mcv_x = 240) {
+    root->SetBoundsRect(gfx::Rect(0, 0, window_w, 800));
+    root->children_[0]->SetBoundsRect(gfx::Rect(0, 0, window_w, 800));
+    mcv->SetBoundsRect(gfx::Rect(mcv_x, 0, window_w - mcv_x, 800));
+    views::ProposedLayout layout;
+    const gfx::Rect pane_rect(8, 8, window_w - mcv_x - 8 - trailing_gutter, 784);
+    layout.child_layouts.emplace_back(&pane, true, pane_rect);
+    masks.PopulateChildLayouts(gfx::Rect(0, 0, window_w - mcv_x, 800), masks_on,
+                               10.0f, true, pane_rect, &layout.child_layouts);
+    masks.SyncFromAppliedLayout(layout, &pane, masks_on, 10.0f, 0xFFF1EFEC);
+    for (const auto& cl : layout.child_layouts) {
+      cl.child_view->SetVisible(cl.visible);
+      cl.child_view->SetBoundsRect(cl.bounds);
+    }
+  }
+
+  void LayOutFrame(int window_w, int bar_x = 240) {
+    frame->SetBoundsRect(gfx::Rect(0, 0, window_w, 800));
+    bar->SetBoundsRect(gfx::Rect(bar_x, 1, window_w - bar_x, 32));
+  }
+
+  // Device pixel column of a bar piece's layer: every layer up the chain is
+  // rounded on its own, the piece by the offset the cutout pinned it with.
+  int PiecePx(views::View* piece) {
+    const float s = ui::g_device_scale_factor;
+    const ui::Layer* layer = piece->layer();
+    const ui::Layer* bar_layer = bar->layer();
+    return static_cast<int>(std::lround(bar_layer->bounds().x() * s)) +
+           static_cast<int>(std::lround(
+               (layer->bounds().x() + layer->subpixel_.x()) * s));
+  }
+};
+
+void TestBarCardCutout() {
+  constexpr SkColor kSpaceBg = 0xFFF1EFEC;
+  base::i18n::g_is_rtl = false;
+  auto window = std::make_unique<CompactWindow>();
+  CompactWindow& w = *window;
+  w.LayOutCard(1280, /*masks_on=*/true);
+  w.LayOutFrame(1280);
+  check(w.mcv->GetViewByID(zan::kZanInsetTopLeftTileViewId) == w.mcv->children_[0].get() &&
+            w.mcv->GetViewByID(zan::kZanInsetTopRightTileViewId) == w.mcv->children_[1].get(),
+        "The card's top corner tiles carry their view IDs");
+
+  auto cutout = std::make_unique<zan::ZanBarCardCutout>();
+  cutout->AttachToBar(w.bar);
+  check(w.bar->children_.size() == 3, "AttachToBar adds 2 tiles and the top strip to the bar");
+  views::View* left = w.bar->children_[0].get();
+  views::View* right = w.bar->children_[1].get();
+  views::View* strip = w.bar->children_[2].get();
+  for (views::View* tile : {left, right, strip}) {
+    check(tile->layer() && tile->layer()->type_ == ui::LAYER_TEXTURED &&
+              !tile->layer()->fills_opaquely_,
+          "Cutout tile is a translucent textured layer: it rides the bar's transform");
+    check(!tile->GetCanProcessEventsWithinSubtree(), "Cutout tile is click-through");
+    check(tile->GetViewAccessibility().invisible_, "Cutout tile is hidden from a11y");
+    check(!tile->GetVisible(), "Cutout tile starts hidden");
+  }
+
+  // 1. Reveal: Sync, then the bar shows.
+  cutout->Sync(kSpaceBg);
+  w.bar->SetVisible(true);
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Pieces show with the card masks on");
+  check(left->bounds_ == gfx::Rect(0, 24, 20, 32),
+        "Left tile: gutter + corner, from the bar's last 8 DIP to 24 DIP below it");
+  check(right->bounds_ == gfx::Rect(1020, 24, 20, 32),
+        "Right tile at the bar's right end");
+  check(strip->bounds_ == gfx::Rect(20, 24, 1000, 8),
+        "Top strip stays inside the bar's last 8 DIP");
+  {
+    gfx::Canvas canvas;
+    strip->OnPaint(&canvas);
+    const auto& ops = canvas.ops();
+    check(ops.size() == 2 && ops[0].kind == cc::RecordedOp::kClipRRect &&
+              ops[1].kind == cc::RecordedOp::kDrawRRect,
+          "Top strip: clip + shadow, no fill over the bar");
+    check(ops[0].rrect.rect.y == 8.0f && ops[0].rrect.rect.x == -12.0f &&
+              ops[0].rrect.rect.w == 1024.0f,
+          "Top strip's shadow is cast by the card under the bar's bottom edge");
+  }
+  check(w.bar->bounds_ == gfx::Rect(240, 1, 1040, 32),
+        "The bar keeps its own bounds: what it hit-tests is unchanged");
+  for (views::View* tile : {left, right}) {
+    gfx::Canvas canvas;
+    tile->OnPaint(&canvas);
+    const auto& ops = canvas.ops();
+    check(ops.size() == 3 && canvas.balanced(), "Tile: clip + frame fill + shadow");
+    check(ops[0].kind == cc::RecordedOp::kClipRRect &&
+              ops[0].clip_op == SkClipOp::kDifference && ops[0].clip_aa,
+          "Same anti-aliased rounded-rect difference clip as the card's own tiles");
+    check(ops[0].rrect.rx == 10.0f && ops[0].rrect.rect.w == 1024.0f &&
+              ops[0].rrect.rect.h == 759.0f && ops[0].rrect.rect.y == 8.0f,
+          "The card is drawn from the bar's bottom edge down at the 10 DIP radius");
+    check(ops[0].rrect.rect.x == static_cast<float>(8 - tile->bounds_.x()),
+          "The card is drawn at its real x: 8 DIP right of the bar's left edge");
+    check(ops[1].kind == cc::RecordedOp::kDrawColor && ops[1].color == kSpaceBg,
+          "Outside the card the tile is the bar's colour");
+    check(ops[2].kind == cc::RecordedOp::kDrawRRect &&
+              ops[2].flags.looper_.layers.size() == 1 &&
+              ops[2].flags.looper_.layers[0].offset.fY == 3.0f &&
+              ops[2].flags.looper_.layers[0].blur_sigma == 4.0f &&
+              ops[2].flags.looper_.layers[0].color.argb == 0x3D000000,
+          "Same 0 3px 8px card shadow as the card's own tiles");
+  }
+
+  // 2. Unchanged Sync does not repaint; a Space colour change does, with the
+  // denser shadow on a dark frame.
+  const int paints = left->paint_count_;
+  cutout->Sync(kSpaceBg);
+  check(left->paint_count_ == paints, "Unchanged Sync skips the repaint");
+  cutout->Sync(0xFF1A1D24);
+  check(left->paint_count_ == paints + 1, "Colour change repaints");
+  {
+    gfx::Canvas canvas;
+    left->OnPaint(&canvas);
+    check(canvas.ops()[1].color == 0xFF1A1D24 &&
+              canvas.ops()[2].flags.looper_.layers[0].color.argb == 0x66000000,
+          "Dark frame: dark fill and the 0.40 shadow");
+  }
+
+  // 3. Window grows while the bar is revealed (Maximize clicked in the bar).
+  // The frame lays out first, against the card's old place; the card's own
+  // layout follows and moves the tiles with no further Sync.
+  w.LayOutFrame(1400);
+  cutout->Sync(kSpaceBg);
+  check(right->bounds_ == gfx::Rect(1020, 24, 20, 32),
+        "Before the card lays out the right tile is still at the old card edge");
+  w.LayOutCard(1400, true);
+  check(right->bounds_ == gfx::Rect(1140, 24, 20, 32),
+        "The card's layout moves the right tile to the new card edge");
+  check(left->bounds_ == gfx::Rect(0, 24, 20, 32), "Left tile stays");
+  {
+    gfx::Canvas canvas;
+    right->OnPaint(&canvas);
+    check(canvas.ops()[0].rrect.rect.w == 1144.0f, "Right tile draws the wider card");
+  }
+
+  // 4. Card masks go off under a revealed bar (split view, image theme): the
+  // tiles hide by themselves, and come back with the masks.
+  w.LayOutCard(1400, /*masks_on=*/false);
+  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
+        "Card masks off hides the cutout");
+  {
+    gfx::Canvas canvas;
+    left->OnPaint(&canvas);
+    check(canvas.ops().empty(), "Hidden cutout tile paints nothing");
+  }
+  w.LayOutCard(1400, true);
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Card masks back on shows the cutout");
+
+  // 5. While the bar is hidden, card layouts are ignored; the next reveal syncs.
+  w.bar->SetVisible(false);
+  w.LayOutFrame(1280);
+  w.LayOutCard(1280, true);
+  check(right->bounds_ == gfx::Rect(1140, 24, 20, 32), "Hidden bar: no work on card layout");
+  cutout->Sync(kSpaceBg);
+  w.bar->SetVisible(true);
+  check(right->bounds_ == gfx::Rect(1020, 24, 20, 32), "Reveal places the tiles afresh");
+
+  // 6. RTL with a 12 DIP gutter on the card's trailing side. Views mirrors
+  // the sidebar to the right, the bar to [0, 1040) and the pieces inside it;
+  // the card is painted at bar x 12..1032.
+  w.LayOutCard(1280, true, /*trailing_gutter=*/12);
+  check(right->bounds_ == gfx::Rect(1016, 24, 20, 32), "LTR: trailing tile covers 8 of the 12 DIP");
+  base::i18n::g_is_rtl = true;
+  w.LayOutCard(1280, true, /*trailing_gutter=*/12);
+  cutout->Sync(kSpaceBg);
+  check(left->bounds_ == gfx::Rect(1016, 24, 20, 32) &&
+            right->bounds_ == gfx::Rect(0, 24, 20, 32),
+        "RTL: the piece painted at the left is stored mirrored, at logical x 1016");
+  {
+    gfx::Canvas canvas;
+    left->OnPaint(&canvas);
+    // Logical x 1016..1036 is painted at bar x 4..24.
+    check(canvas.ops()[0].rrect.rect.x == 12.0f - 4.0f &&
+              canvas.ops()[0].rrect.rect.w == 1020.0f,
+          "RTL: the left-painted tile draws the card's left corner");
+    gfx::Canvas far_side;
+    right->OnPaint(&far_side);
+    // Logical x 0..20 is painted at bar x 1020..1040.
+    check(far_side.ops()[0].rrect.rect.x == 12.0f - 1020.0f,
+          "RTL: the right-painted tile draws the card's right corner");
+  }
+  base::i18n::g_is_rtl = false;
+  w.LayOutCard(1280, true);
+  cutout->Sync(kSpaceBg);
+
+  // 6b. Empty window: the page is hidden with no layout and the card's own
+  // pieces stop painting. The cutout goes with them, and comes back.
+  w.web->SetVisible(false);
+  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
+        "Empty window hides the cutout with no layout and no Sync");
+  w.web->SetVisible(true);
+  check(left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "A real page brings the cutout back");
+  w.web->SetVisible(false);
+  w.bar->SetVisible(false);
+  cutout->Sync(kSpaceBg);
+  w.bar->SetVisible(true);
+  check(!left->GetVisible(), "Revealing the bar over an empty window shows no cutout");
+  w.web->SetVisible(true);
+  check(left->GetVisible(), "The page arriving under a revealed bar shows it");
+
+  // 6c. A card whose right edge falls between pixels (999 DIP at 150%): every
+  // piece clips out the card rounded outward to whole pixels, as the card's
+  // own pieces do, so the last part-page column is never shaded.
+  w.LayOutFrame(1255);
+  w.LayOutCard(1255, true);
+  cutout->Sync(kSpaceBg);
+  for (views::View* piece : {left, right, strip}) {
+    gfx::Canvas canvas(1.5f);
+    piece->OnPaint(&canvas);
+    const SkRect& rc = canvas.ops()[0].rrect.rect;
+    check(rc.w * 1.5f == 1499.0f, "999 DIP card is clipped out 1499 px wide, not 1498.5");
+    check(rc.x * 1.5f == static_cast<float>((8 - piece->bounds_.x()) * 3 / 2) &&
+              rc.y * 1.5f == 12.0f,
+          "The clipped card starts on a whole pixel");
+    views::View* own = w.mcv->children_[piece == right ? 1 : 0].get();
+    gfx::Canvas own_canvas(1.5f);
+    own->OnPaint(&own_canvas);
+    check(piece == strip ||
+              own_canvas.ops()[0].rrect.rect.x == rc.x,
+          "Same card columns as the card's own top corner tile");
+    check(own_canvas.ops()[0].rrect.rect.w == rc.w, "Same card width as the card's own tile");
+  }
+  w.LayOutFrame(1280);
+  w.LayOutCard(1280, true);
+  cutout->Sync(kSpaceBg);
+
+  // 6d. Pinned sidebar at a fractional scale: M160 overlaps the content by
+  // 1 DIP, so the bar starts at 241 and MultiContentsView at 240. The page's
+  // left edge is at round(248 x 1.5) = 372 px. Each piece's layer is pinned so
+  // that the card it clips out starts on that very column; rounded on their
+  // own, the bar (362) and the piece (round(3 x 1.5) = 5, card 6 px in) gave
+  // 373 and shaded the page's first column.
+  for (const auto& [scale, rail] : {std::pair{1.5f, 241}, {1.25f, 242}, {1.75f, 243},
+                                    {1.5f, 243}, {1.0f, 241}, {2.0f, 241}}) {
+    ui::g_device_scale_factor = scale;
+    w.LayOutFrame(1280, rail);
+    w.LayOutCard(1280, true, 8, rail - 1);
+    cutout->Sync(kSpaceBg);
+    const int page_left_px = static_cast<int>(std::lround((rail - 1 + 8) * scale));
+    const int card_tile_px = static_cast<int>(std::lround(
+        w.mcv->children_[0]->layer()->bounds().x() * scale));
+    {
+      gfx::Canvas own(scale);
+      w.mcv->children_[0]->OnPaint(&own);
+      check(card_tile_px + static_cast<int>(std::lround(
+                               own.ops()[0].rrect.rect.x * scale)) == page_left_px,
+            "The card's own tile clips the card out at the page's left column");
+    }
+    for (views::View* piece : {left, right, strip}) {
+      check(piece->GetVisible(), "Pinned sidebar with 1 DIP overlap: all pieces show");
+      check(piece->layer()->explicit_subpixel_, "Each piece's layer is pinned");
+      gfx::Canvas canvas(scale);
+      piece->OnPaint(&canvas);
+      const int card_in_piece_px =
+          static_cast<int>(std::lround(canvas.ops()[0].rrect.rect.x * scale));
+      check(w.PiecePx(piece) + card_in_piece_px == page_left_px,
+            "Bar piece clips the card out at the page's left column, not 1 px beside it");
+      const float sy = piece->layer()->subpixel_.y();
+      check(std::fabs((piece->bounds_.y() + sy) * scale -
+                      std::lround(piece->bounds_.y() * scale)) < 1e-3,
+            "Vertically the piece keeps its own whole-pixel row");
+    }
+    if (scale == 1.5f && rail == 241) {
+      check(page_left_px == 372, "150% / 241 DIP: the page starts at 372 px");
+      check(left->bounds_.x() == 3, "The left tile is 3 DIP into the bar");
+      check(static_cast<int>(std::lround(241 * 1.5f)) +
+                    static_cast<int>(std::lround(3 * 1.5f)) + 6 == 373,
+            "Unpinned it would have clipped the card out from 373 px");
+    }
+  }
+  // The card moves under a still bar (sidebar resized): its tile's layer
+  // bounds are reset, and the pieces are pinned afresh with no Sync.
+  ui::g_device_scale_factor = 1.5f;
+  w.LayOutFrame(1280, 241);
+  w.LayOutCard(1280, true, 8, 240);
+  cutout->Sync(kSpaceBg);
+  auto drawn_card_left_px = [&](views::View* piece) {
+    gfx::Canvas canvas(1.5f);
+    piece->OnPaint(&canvas);
+    return w.PiecePx(piece) +
+           static_cast<int>(std::lround(canvas.ops()[0].rrect.rect.x * 1.5f));
+  };
+  check(drawn_card_left_px(right) == 372, "Before the move the card is clipped out from 372 px");
+  w.root->children_[0]->SetBoundsRect(gfx::Rect(4, 0, 1280, 800));
+  for (views::View* piece : {left, right, strip}) {
+    check(drawn_card_left_px(piece) == 378,
+          "A card that moves 4 DIP takes the clipped-out card 6 px with it at once");
+  }
+  w.root->children_[0]->SetBoundsRect(gfx::Rect(0, 0, 1280, 800));
+  ui::g_device_scale_factor = 1.0f;
+
+  // 6e. Floating sidebar open over the card: the content is laid out across
+  // the window (MultiContentsView at 0) and the bar starts at the sidebar's
+  // edge, 241. The covered left corner has no tile; the right corner and the
+  // strip over the uncovered part stay.
+  w.LayOutFrame(1000, 241);
+  w.LayOutCard(1000, true, 8, 0);
+  cutout->Sync(kSpaceBg);
+  check(!left->GetVisible() && right->GetVisible() && strip->GetVisible(),
+        "Floating sidebar: only the covered corner goes");
+  check(right->bounds_ == gfx::Rect(739, 24, 20, 32) &&
+            strip->bounds_ == gfx::Rect(-1, 24, 740, 8),
+        "Floating sidebar: right tile at the bar's end, strip from the last cut before the bar's edge");
+  {
+    gfx::Canvas canvas;
+    strip->OnPaint(&canvas);
+    const auto& ops = canvas.ops();
+    check(ops.size() == 3 && ops[0].kind == cc::RecordedOp::kClipRect &&
+              ops[0].clip_op == SkClipOp::kIntersect && !ops[0].clip_aa,
+          "Floating sidebar: the strip is first held to the bar's own pixel columns");
+    check(ops[0].rrect.rect.x == 1.0f && ops[0].rrect.rect.x + ops[0].rrect.rect.w == 760.0f,
+          "The strip starts 1 px left of the bar and paints from the bar's first column to its last");
+    check(ops[1].kind == cc::RecordedOp::kClipRRect &&
+              ops[1].rrect.rect.x == 8.0f - 241.0f + 1.0f &&
+              ops[1].rrect.rect.w == 984.0f,
+          "Floating sidebar: the strip still draws the whole card at its real place");
+    gfx::Canvas tile;
+    right->OnPaint(&tile);
+    check(tile.ops().size() == 3 && tile.ops()[0].kind == cc::RecordedOp::kClipRRect,
+          "A piece wholly inside the bar is not clipped");
+  }
+  // The same at 150%: the strip's layer is pinned 1 px (round(-1 x 1.5) from
+  // the card grid) left of the bar's first column and paints from there on.
+  ui::g_device_scale_factor = 1.5f;
+  cutout->Sync(kSpaceBg);
+  {
+    gfx::Canvas canvas(1.5f);
+    strip->OnPaint(&canvas);
+    const int origin_px = w.PiecePx(strip);
+    const int bar_px = static_cast<int>(std::lround(241 * 1.5f));
+    const SkRect& clip = canvas.ops()[0].rrect.rect;
+    check(canvas.ops()[0].kind == cc::RecordedOp::kClipRect &&
+              origin_px + static_cast<int>(std::lround(clip.x * 1.5f)) == bar_px,
+          "150%: the strip's first painted column is the bar's first column");
+    check(origin_px + static_cast<int>(std::lround((clip.x + clip.w) * 1.5f)) ==
+              bar_px + static_cast<int>(std::lround(759 * 1.5f)),
+          "150%: its last painted column is the bar's last");
+    check(origin_px <= bar_px && bar_px - origin_px < 6,
+          "150%: the layer itself starts less than one grid step before the bar");
+  }
+  ui::g_device_scale_factor = 1.0f;
+  base::i18n::g_is_rtl = true;
+  w.LayOutCard(1000, true, 8, 0);
+  cutout->Sync(kSpaceBg);
+  check(left->GetVisible() && !right->GetVisible() && strip->GetVisible(),
+        "RTL floating sidebar: the left-painted corner stays, the covered right one goes");
+  check(left->GetMirroredBounds() == gfx::Rect(0, 24, 20, 32) &&
+            strip->GetMirroredBounds() == gfx::Rect(20, 24, 740, 8),
+        "RTL floating sidebar: painted from the bar's left end to the first cut past its right edge");
+  {
+    gfx::Canvas canvas;
+    strip->OnPaint(&canvas);
+    check(canvas.ops()[0].kind == cc::RecordedOp::kClipRect &&
+              canvas.ops()[0].rrect.rect.x == 0.0f && canvas.ops()[0].rrect.rect.w == 739.0f,
+          "RTL floating sidebar: the strip stops at the bar's last column, 1 px short of its own end");
+  }
+  base::i18n::g_is_rtl = false;
+  w.LayOutFrame(1280);
+  w.LayOutCard(1280, true);
+  cutout->Sync(kSpaceBg);
+
+  // 7. The bar is not in a widget (frame being rebuilt): no card, no tiles.
+  w.root->widget_ = nullptr;
+  cutout->Sync(kSpaceBg);
+  check(!left->GetVisible() && !right->GetVisible(), "No widget hides the cutout");
+  check(w.mcv->children_[0]->observers_.empty() && w.mcv->children_[1]->observers_.empty(),
+        "Card tiles are no longer watched");
+  w.root->widget_ = &w.widget;
+  cutout->Sync(kSpaceBg);
+  check(left->GetVisible(), "Back in the widget shows the cutout");
+  check(w.mcv->children_[0]->observers_.size() == 1 &&
+            w.mcv->children_[1]->observers_.size() == 1,
+        "Each card top tile is watched once, however many Syncs ran");
+
+  // 8. The card's tiles die first (BrowserView torn down before the frame).
+  views::View* browser_view = w.root->children_[0].get();
+  w.masks.Detach();
+  w.web = nullptr;
+  browser_view->children_.clear();
+  w.mcv = nullptr;
+  check(!left->GetVisible() && !right->GetVisible() && !strip->GetVisible(),
+        "Card gone hides the cutout");
+  cutout->Sync(kSpaceBg);
+  check(!left->GetVisible(), "Sync with no card keeps it hidden");
+
+  // 9. The cutout dies before the card's tiles: it stops watching them.
+  auto window2 = std::make_unique<CompactWindow>();
+  window2->LayOutCard(1280, true);
+  window2->LayOutFrame(1280);
+  auto cutout2 = std::make_unique<zan::ZanBarCardCutout>();
+  cutout2->AttachToBar(window2->bar);
+  cutout2->Sync(kSpaceBg);
+  check(window2->mcv->children_[0]->observers_.size() == 1, "Watching the card");
+  cutout2.reset();
+  check(window2->mcv->children_[0]->observers_.empty() &&
+            window2->mcv->children_[1]->observers_.empty(),
+        "Destroyed cutout leaves no observer behind");
+  window2->masks.Detach();
+  w.masks.Detach();
 }
 }  // namespace
 
@@ -1142,6 +2048,9 @@ int main() {
   // 7. Detach clears raw pointers safely.
   masks.Detach();
   masks.SetColor(0xFF000000);
+
+  // 8. The card's top edge redrawn under the Windows compact header bar.
+  TestBarCardCutout();
 
   std::printf("INSET_CORNER_MASKS_RUNTIME_PASS checks=%d\n", g_checks);
   return 0;
@@ -1695,6 +2604,11 @@ def main():
     assert '"zan_inset_corner_masks.cc"' in build_gn
     assert '"zan_inset_corner_policy.h"' in build_gn
     assert "class ZanInsetCornerMasks" in masks_h
+    assert "class ZanBarCardCutout : public views::ViewObserver" in masks_h
+    assert "ComputeBarCutoutPieces(" in masks_cc
+    # browser_frame_view_win_impl depends on zan_hooks only; the cutout reaches it from there.
+    hooks_gn = build_gn[build_gn.index('source_set("zan_hooks")'):build_gn.index('source_set("zan_inset_corners")')]
+    assert '":zan_inset_corners",' in hooks_gn
 
     compiler = os.environ.get("CXX", "clang++")
     with tempfile.TemporaryDirectory() as tmp:
@@ -1729,6 +2643,12 @@ def main():
         rt_src = tmp_path / "runtime_test.cc"
         rt_exe = tmp_path / "runtime_bin"
         rt_src.write_text(RUNTIME_HARNESS, encoding="utf-8")
+        # The cutout watches views it does not own: run its teardown orders under ASan.
+        sanitizers = (
+            ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+            if platform.system() in ("Darwin", "Linux")
+            else []
+        )
         subprocess.run(
             [
                 compiler,
@@ -1736,6 +2656,7 @@ def main():
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                *sanitizers,
                 f"-I{ROOT / 'engine/overlay'}",
                 f"-I{stub_inc}",
                 str(MASKS_CC),

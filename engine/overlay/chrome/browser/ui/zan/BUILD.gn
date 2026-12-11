@@ -57,6 +57,8 @@ source_set("zan_hooks") {
     "zan_hooks.cc",
   ]
   public_deps = [
+    # browser_frame_view_win.cc reaches ZanBarCardCutout through this target.
+    ":zan_inset_corners",
     ":zan_switches",
     "//base",
     "//content/public/browser",
