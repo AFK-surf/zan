@@ -1,0 +1,32 @@
+name: Real Zan browser actions
+description: Exercise the native shell with its candidate Chromium on an isolated desktop profile
+inputs:
+  package:
+    description: Installed chrome.exe or unpacked Zan.app for a release
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - shell: bash
+      env:
+        PACKAGED_BROWSER: ${{ inputs.package }}
+      run: |
+        set -euo pipefail
+        python -m pip install --disable-pip-version-check -r ui/scripts/real_browser/requirements.txt
+        if [[ -n "$PACKAGED_BROWSER" ]]; then
+          python ui/scripts/real_browser/profiles.py --exe "$PACKAGED_BROWSER"
+        else
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            platform=win32-x64
+            library=ui/out/zan_invar_shell.dll
+          else
+            platform=darwin-arm64
+            library=ui/out/libzan_invar_shell.dylib
+          fi
+          node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta
+          python ui/scripts/real_browser/profiles.py --ui "$library"
+        fi
