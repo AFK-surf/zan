@@ -390,5 +390,175 @@ struct TextureVisibilityGate {
   }
 };
 
+// ============================================================================
+// PR-e: Pointer / wheel / cursor / capture policy for headless texture views.
+// Matches Invar `packages/host/native/win_app.c` (`pointer_by`, `wheel`,
+// `cursor_name`, `mb_embed_inject_pointer`, `mb_embed_inject_wheel`).
+// ============================================================================
+
+inline constexpr int32_t kInvarPointerDown = 0;
+inline constexpr int32_t kInvarPointerMove = 1;
+inline constexpr int32_t kInvarPointerUp = 2;
+inline constexpr int32_t kInvarPointerCancel = 3;
+inline constexpr int32_t kInvarPointerLeave = 7;
+
+inline constexpr int32_t kInvarButtonPrimary = 0;
+inline constexpr int32_t kInvarButtonSecondary = 2;
+inline constexpr int32_t kInvarButtonMiddle = 3;
+
+inline constexpr int32_t kInvarCursorDefault = 0;
+inline constexpr int32_t kInvarCursorHand = 1;
+inline constexpr int32_t kInvarCursorIBeam = 2;
+inline constexpr int32_t kInvarCursorSizeWE = 3;
+inline constexpr int32_t kInvarCursorSizeNS = 4;
+inline constexpr int32_t kInvarCursorSizeAll = 5;
+inline constexpr int32_t kInvarCursorGrabbing = 6;
+inline constexpr int32_t kInvarCursorCross = 7;
+inline constexpr int32_t kInvarCursorNotAllowed = 8;
+inline constexpr int32_t kInvarCursorSizeNWSE = 9;
+inline constexpr int32_t kInvarCursorSizeNESW = 10;
+
+inline constexpr uint32_t kWinWheelPageScroll = 0xFFFFFFFFu;
+
+inline bool IsTextureHostEligibleForAttach(bool interactive,
+                                           bool has_texture_support,
+                                           bool has_input_support) {
+  return interactive ? (has_texture_support && has_input_support)
+                     : has_texture_support;
+}
+
+inline int32_t MapChangedButtonFlagsToInvar(int changed_button_flags,
+                                            int left_flag,
+                                            int right_flag,
+                                            int middle_flag) {
+  if (changed_button_flags & left_flag) return kInvarButtonPrimary;
+  if (changed_button_flags & right_flag) return kInvarButtonSecondary;
+  if (changed_button_flags & middle_flag) return kInvarButtonMiddle;
+  return -1;
+}
+
+inline int32_t NormalizeInvarCursorKind(int32_t kind) {
+  return (kind >= kInvarCursorDefault && kind <= kInvarCursorSizeNESW)
+             ? kind
+             : kInvarCursorDefault;
+}
+
+struct InvarWheelParams {
+  double dx = 0.0;
+  double dy = 0.0;
+  int32_t mods = 4;  // phase 4 (discrete eased wheel), 0 modifiers.
+};
+
+// Converts Chromium `ui::MouseWheelEvent` offsets (±120 per notch on Windows),
+// modifier flags, and Windows `SPI_GETWHEELSCROLLLINES` (`wheel_scroll_lines`,
+// with `0xFFFFFFFF` = `WHEEL_PAGESCROLL` -> 20 lines) into Invar
+// `mb_embed_inject_wheel` deltas and `4 | (mods << 4)` bitmask, matching
+// Invar `packages/host/native/win_app.c:1581-1594`.
+inline InvarWheelParams TranslateWheelEventToInvar(
+    int x_offset,
+    int y_offset,
+    bool shift,
+    bool ctrl,
+    bool alt,
+    uint32_t wheel_scroll_lines = 3u) {
+  const uint32_t eff_lines =
+      (wheel_scroll_lines == kWinWheelPageScroll) ? 20u : wheel_scroll_lines;
+  const double scale =
+      (static_cast<double>(eff_lines) * (100.0 / 3.0)) / 120.0;
+  const int32_t mod_bits =
+      (shift ? 1 : 0) | (ctrl ? 2 : 0) | (alt ? 4 : 0);
+  InvarWheelParams out;
+  out.mods = 4 | (mod_bits << 4);
+  const double d_x = static_cast<double>(x_offset) * scale;
+  const double d_y = static_cast<double>(y_offset) * scale;
+  // Shift turns a vertical mouse wheel sideways with negated delta
+  // (`win_app.c:1592`); native horizontal wheel keeps positive sign (`+d_x`),
+  // while vertical wheel negates (`-d_y`).
+  if (x_offset == 0 && y_offset != 0 && shift) {
+    out.dx = -d_y;
+    out.dy = 0.0;
+  } else {
+    out.dx = d_x;
+    out.dy = -d_y;
+  }
+  return out;
+}
+
+struct InvarPointerEvent {
+  int32_t kind = kInvarPointerMove;
+  double x = 0.0;
+  double y = 0.0;
+  int32_t button = kInvarButtonPrimary;
+};
+
+// Tracks held pointer buttons and hover state so capture loss, hide, or detach
+// deterministically cancels every held button and never leaves Invar stuck in
+// a pressed/drag-resize state.
+struct TexturePointerState {
+  uint8_t pressed_mask = 0;
+  bool hovered = false;
+
+  static uint8_t ButtonBit(int32_t button) {
+    switch (button) {
+      case kInvarButtonPrimary:
+        return 1u << 0;
+      case kInvarButtonSecondary:
+        return 1u << 1;
+      case kInvarButtonMiddle:
+        return 1u << 2;
+      default:
+        return 0;
+    }
+  }
+
+  bool OnDown(int32_t button, double x, double y, InvarPointerEvent* out) {
+    const uint8_t bit = ButtonBit(button);
+    if (bit == 0) return false;
+    pressed_mask |= bit;
+    hovered = true;
+    *out = {kInvarPointerDown, x, y, button};
+    return true;
+  }
+
+  InvarPointerEvent OnMove(double x, double y) {
+    hovered = true;
+    return {kInvarPointerMove, x, y, kInvarButtonPrimary};
+  }
+
+  bool OnUp(int32_t button, double x, double y, InvarPointerEvent* out) {
+    const uint8_t bit = ButtonBit(button);
+    if (bit == 0 || (pressed_mask & bit) == 0) return false;
+    pressed_mask &= static_cast<uint8_t>(~bit);
+    *out = {kInvarPointerUp, x, y, button};
+    return true;
+  }
+
+  bool OnExited(InvarPointerEvent* out) {
+    // Do not emit leave while a button is held (e.g. dragging sidebar width
+    // past the card edge).
+    if (pressed_mask != 0 || !hovered) return false;
+    hovered = false;
+    *out = {kInvarPointerLeave, -1.0, -1.0, kInvarButtonPrimary};
+    return true;
+  }
+
+  template <typename EmitFn>
+  void CancelAllAndLeave(EmitFn&& emit) {
+    constexpr int32_t kButtons[3] = {
+        kInvarButtonPrimary, kInvarButtonSecondary, kInvarButtonMiddle};
+    for (int32_t btn : kButtons) {
+      const uint8_t bit = ButtonBit(btn);
+      if (pressed_mask & bit) {
+        pressed_mask &= static_cast<uint8_t>(~bit);
+        emit(InvarPointerEvent{kInvarPointerCancel, -1.0, -1.0, btn});
+      }
+    }
+    if (hovered) {
+      hovered = false;
+      emit(InvarPointerEvent{kInvarPointerLeave, -1.0, -1.0, kInvarButtonPrimary});
+    }
+  }
+};
+
 }  // namespace zan
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_TEXTURE_EMBED_POLICY_H_

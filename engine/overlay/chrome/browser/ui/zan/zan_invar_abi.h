@@ -85,6 +85,18 @@ typedef int32_t (*zan_invar_release_texture_slot_fn)(int32_t surface_id,
                                                      int32_t slot_idx,
                                                      uint64_t gen,
                                                      uint64_t frame_serial);
+typedef void (*zan_invar_inject_pointer_fn)(int32_t surface_id,
+                                            int32_t kind,
+                                            double x,
+                                            double y,
+                                            int32_t button);
+typedef void (*zan_invar_inject_wheel_fn)(int32_t surface_id,
+                                          double x,
+                                          double y,
+                                          double dx,
+                                          double dy,
+                                          int32_t mods);
+typedef int32_t (*zan_invar_get_cursor_fn)(int32_t surface_id);
 typedef void* (*zan_invar_native_view_fn)(int32_t surface_id);
 typedef void (*zan_invar_push_snapshot_fn)(int32_t surface_id,
                                            const char* json,

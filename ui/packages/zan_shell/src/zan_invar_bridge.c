@@ -27,6 +27,11 @@ extern void mb_embed_set_texture_ready_callback(zan_mb_tex_ready_fn fn);
 extern int32_t mb_embed_release_texture_slot(int32_t wid, int32_t slot_idx,
                                              uint64_t gen,
                                              uint64_t frame_serial);
+extern void mb_embed_inject_pointer(int32_t wid, int32_t kind, double x,
+                                    double y, int32_t button);
+extern void mb_embed_inject_wheel(int32_t wid, double x, double y, double dx,
+                                  double dy, int32_t mods);
+extern int32_t mb_embed_get_cursor(int32_t wid);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
@@ -214,6 +219,26 @@ ZAN_INVAR_EXPORT void zan_invar_set_texture_visible(int32_t sid, int32_t vis) {
 ZAN_INVAR_EXPORT int32_t zan_invar_release_texture_slot(
     int32_t sid, int32_t slot, uint64_t gen, uint64_t serial) {
   return mb_embed_release_texture_slot(sid, slot, gen, serial);
+}
+
+ZAN_INVAR_EXPORT void zan_invar_inject_pointer(int32_t sid, int32_t kind,
+                                               double x, double y,
+                                               int32_t button) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    mb_embed_inject_pointer(sid, kind, x, y, button);
+}
+
+ZAN_INVAR_EXPORT void zan_invar_inject_wheel(int32_t sid, double x, double y,
+                                             double dx, double dy,
+                                             int32_t mods) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    mb_embed_inject_wheel(sid, x, y, dx, dy, mods);
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_get_cursor(int32_t sid) {
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && g_hosts[sid].active)
+    return mb_embed_get_cursor(sid);
+  return 0;
 }
 #endif
 

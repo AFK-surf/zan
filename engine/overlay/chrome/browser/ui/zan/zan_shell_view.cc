@@ -91,6 +91,13 @@ ZanShellView::ZanShellView(
     invar_texture_view_ =
         AddChildView(std::make_unique<ZanInvarTextureViewWin>("sidebar"));
     invar_texture_view_->SetVisible(false);
+    invar_texture_view_->SetInteractive(true);
+    invar_texture_view_->SetInvokeJsonCallback(base::BindRepeating(
+        &ZanShellView::OnWinFlyoutTextureInvokeJson,
+        weak_factory_.GetWeakPtr()));
+    invar_texture_view_->SetDragRectsCallback(base::BindRepeating(
+        &ZanShellView::OnWinFlyoutTextureDragRects,
+        weak_factory_.GetWeakPtr()));
     invar_texture_view_->SetHaltedCallback(base::BindRepeating(
         &ZanShellView::OnWinFlyoutTextureHalted, weak_factory_.GetWeakPtr()));
     invar_texture_view_->SetFrameStateCallback(base::BindRepeating(
@@ -281,6 +288,23 @@ void ZanShellView::OnWinFlyoutTextureHalted() {
 
 void ZanShellView::OnWinFlyoutTextureFrameStateChanged() {
   SyncWinFlyoutTextureHost();
+}
+
+void ZanShellView::OnWinFlyoutTextureInvokeJson(uint64_t req_id,
+                                                int32_t surface_id,
+                                                const std::string& method,
+                                                const std::string& params_json) {
+  if (invar_sidebar_) {
+    invar_sidebar_->HandleTextureInvokeJson(req_id, surface_id, method,
+                                            params_json);
+  }
+}
+
+void ZanShellView::OnWinFlyoutTextureDragRects(const ZanInvarRect* rects,
+                                               uint32_t count) {
+  if (invar_sidebar_) {
+    invar_sidebar_->HandleTextureSetDragRects(rects, count);
+  }
 }
 
 void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {

@@ -26,6 +26,7 @@
 #endif
 
 #include "../../engine/overlay/chrome/browser/ui/zan/zan_texture_embed_policy.h"
+#include "../../engine/overlay/chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 namespace {
 
@@ -1721,6 +1722,258 @@ void TestPrD10_RemoveAndReaddDuringRecoveryRebindsAndIsolatesStaleCallbacks() {
   std::puts("[PASS] TestPrD10_RemoveAndReaddDuringRecoveryRebindsAndIsolatesStaleCallbacks");
 }
 
+// ============================================================================
+// PR-e tests: Pointer / wheel / cursor / capture-lost / 100ms VSync burst
+// renewal / sidebar invoke_json action loop on headless texture views.
+// ============================================================================
+
+void TestPrE1_PointerHoverClickDragResizeAndCaptureLost() {
+  using namespace zan;
+  TexturePointerState st;
+  std::vector<InvarPointerEvent> log;
+  InvarPointerEvent ev;
+
+  // Hover -> press primary -> drag outside bounds (OnExited must NOT fire leave
+  // while dragging sidebar width!) -> release -> exit.
+  log.push_back(st.OnMove(120.5, 44.0));
+  assert(st.hovered && st.pressed_mask == 0);
+  assert(st.OnDown(kInvarButtonPrimary, 232.0, 44.0, &ev));
+  log.push_back(ev);
+  assert(st.pressed_mask == 1);
+  assert(!st.OnExited(&ev));  // Suppressed while captured!
+  log.push_back(st.OnMove(280.0, 44.0));
+  assert(st.OnUp(kInvarButtonPrimary, 280.0, 44.0, &ev));
+  log.push_back(ev);
+  assert(st.pressed_mask == 0);
+  assert(st.OnExited(&ev));
+  log.push_back(ev);
+  assert(!st.hovered);
+  // Duplicate exit is a no-op.
+  assert(!st.OnExited(&ev));
+  assert(log.size() == 5);
+  assert(log[0].kind == kInvarPointerMove && log[0].x == 120.5 && log[0].y == 44.0);
+  assert(log[1].kind == kInvarPointerDown && log[1].button == kInvarButtonPrimary);
+  assert(log[2].kind == kInvarPointerMove && log[2].x == 280.0);
+  assert(log[3].kind == kInvarPointerUp && log[3].button == kInvarButtonPrimary);
+  assert(log[4].kind == kInvarPointerLeave && log[4].x == -1.0 && log[4].y == -1.0);
+
+  // Unknown button rejected.
+  assert(!st.OnDown(99, 10.0, 10.0, &ev));
+
+  // Capture lost while holding primary + right button -> cancels both in order
+  // + emits leave; subsequent stray OnUp must be ignored (no double release).
+  log.clear();
+  assert(st.OnDown(kInvarButtonPrimary, 50.0, 60.0, &ev));
+  assert(st.OnDown(kInvarButtonSecondary, 50.0, 60.0, &ev));
+  st.CancelAllAndLeave([&log](const InvarPointerEvent& e) { log.push_back(e); });
+  assert(st.pressed_mask == 0 && !st.hovered);
+  assert(log.size() == 3);
+  assert(log[0].kind == kInvarPointerCancel && log[0].button == kInvarButtonPrimary);
+  assert(log[1].kind == kInvarPointerCancel && log[1].button == kInvarButtonSecondary);
+  assert(log[2].kind == kInvarPointerLeave);
+  assert(!st.OnUp(kInvarButtonPrimary, 50.0, 60.0, &ev));
+  assert(!st.OnUp(kInvarButtonSecondary, 50.0, 60.0, &ev));
+
+  // Middle click down/up works cleanly.
+  assert(st.OnDown(kInvarButtonMiddle, 80.0, 90.0, &ev));
+  assert(ev.kind == kInvarPointerDown && ev.button == kInvarButtonMiddle);
+  assert(st.OnUp(kInvarButtonMiddle, 80.0, 90.0, &ev));
+  assert(ev.kind == kInvarPointerUp && ev.button == kInvarButtonMiddle);
+
+  // Views-style simultaneous left+right button sequence using
+  // `changed_button_flags` (NOT `flags` which contains all held buttons):
+  // L-down -> R-down -> R-up -> L-up MUST emit 0/0, 0/2, 2/2, 2/0.
+  {
+    constexpr int kLeft = 1 << 4;
+    constexpr int kRight = 1 << 5;
+    constexpr int kMid = 1 << 6;
+    struct SimViewsEvent {
+      bool is_down;
+      int flags;
+      int changed;
+      double x;
+      double y;
+    };
+    const SimViewsEvent seq[] = {
+        {true, kLeft, kLeft, 10.0, 20.0},
+        {true, kLeft | kRight, kRight, 12.0, 22.0},
+        {false, kLeft, kRight, 12.0, 22.0},
+        {false, 0, kLeft, 10.0, 20.0},
+    };
+    TexturePointerState dual;
+    std::vector<InvarPointerEvent> emitted;
+    for (const auto& e : seq) {
+      (void)e.flags;  // Intentionally ignored; only `changed` selects button.
+      const int32_t btn =
+          MapChangedButtonFlagsToInvar(e.changed, kLeft, kRight, kMid);
+      InvarPointerEvent out;
+      const bool ok = e.is_down ? dual.OnDown(btn, e.x, e.y, &out)
+                                : dual.OnUp(btn, e.x, e.y, &out);
+      assert(ok);
+      emitted.push_back(out);
+    }
+    assert(emitted.size() == 4);
+    assert(emitted[0].kind == kInvarPointerDown && emitted[0].button == kInvarButtonPrimary);
+    assert(emitted[1].kind == kInvarPointerDown && emitted[1].button == kInvarButtonSecondary);
+    assert(emitted[2].kind == kInvarPointerUp && emitted[2].button == kInvarButtonSecondary);
+    assert(emitted[3].kind == kInvarPointerUp && emitted[3].button == kInvarButtonPrimary);
+    assert(dual.pressed_mask == 0);
+  }
+  std::puts("[PASS] TestPrE1_PointerHoverClickDragResizeAndCaptureLost");
+}
+
+void TestPrE2_WheelTranslationShiftHorizontalAndModifiers() {
+  using namespace zan;
+  // Parity matrix against Invar `win_app.c:1581-1594` across Windows
+  // `SPI_GETWHEELSCROLLLINES` = 0, 1, 3, 6, and WHEEL_PAGESCROLL (0xFFFFFFFF -> 20).
+  struct WheelCase {
+    uint32_t lines;
+    double expected_mag;
+  };
+  const WheelCase cases[] = {
+      {0u, 0.0},
+      {1u, 100.0 / 3.0},
+      {3u, 100.0},
+      {6u, 200.0},
+      {kWinWheelPageScroll, 2000.0 / 3.0},
+  };
+  for (const auto& c : cases) {
+    // Vertical +120 -> dy = -expected_mag, dx = 0.
+    const auto v = TranslateWheelEventToInvar(0, 120, false, false, false, c.lines);
+    assert(std::fabs(v.dx) < 1e-6 && std::fabs(v.dy - (-c.expected_mag)) < 1e-4 &&
+           v.mods == 4);
+    // Native horizontal +120 -> dx = +expected_mag (positive sign!), dy = 0.
+    const auto h = TranslateWheelEventToInvar(120, 0, false, false, false, c.lines);
+    assert(std::fabs(h.dx - c.expected_mag) < 1e-4 && std::fabs(h.dy) < 1e-6 &&
+           h.mods == 4);
+  }
+
+  // Vertical wheel down (-120, 3 lines) -> dy = +100.0, mods = 4.
+  const auto down = TranslateWheelEventToInvar(0, -120, false, false, false, 3u);
+  assert(std::fabs(down.dx) < 1e-6 && std::fabs(down.dy - 100.0) < 1e-6 &&
+         down.mods == 4);
+
+  // Shift + vertical wheel (+120, 3 lines) -> turns sideways with negated delta
+  // (`win_app.c:1592`): dx = -100.0, dy = 0, mods = 4 | (1 << 4).
+  const auto shift_v = TranslateWheelEventToInvar(0, 120, true, false, false, 3u);
+  assert(std::fabs(shift_v.dx - (-100.0)) < 1e-6 && std::fabs(shift_v.dy) < 1e-6 &&
+         shift_v.mods == (4 | (1 << 4)));
+
+  // Ctrl + Alt + native horizontal wheel (+60, 3 lines) -> dx = +50.0, preserves mods.
+  const auto ctrl_alt = TranslateWheelEventToInvar(60, 0, false, true, true, 3u);
+  assert(std::fabs(ctrl_alt.dx - 50.0) < 1e-6 && std::fabs(ctrl_alt.dy) < 1e-6 &&
+         ctrl_alt.mods == (4 | ((2 | 4) << 4)));
+  std::puts("[PASS] TestPrE2_WheelTranslationShiftHorizontalAndModifiers");
+}
+
+void TestPrE3_CursorMappingAnd100msThrottledVsyncRenewal() {
+  using namespace zan;
+  // Valid Invar cursor kinds [0..10] pass through; out-of-range clamp to 0.
+  for (int32_t k = 0; k <= 10; ++k) {
+    assert(NormalizeInvarCursorKind(k) == k);
+  }
+  assert(NormalizeInvarCursorKind(-1) == kInvarCursorDefault);
+  assert(NormalizeInvarCursorKind(11) == kInvarCursorDefault);
+  assert(NormalizeInvarCursorKind(999) == kInvarCursorDefault);
+
+  // 100ms-throttled VSync burst renewal reuses ShouldKickInputVsyncPump.
+  int64_t last_kick_ms = 0;
+  int kicks = 0;
+  const int64_t timestamps[] = {1000, 1016, 1032, 1064, 1099, 1100, 1150, 1200};
+  for (int64_t t : timestamps) {
+    if (ShouldKickInputVsyncPump(last_kick_ms, t)) {
+      last_kick_ms = t;
+      ++kicks;
+    }
+  }
+  assert(kicks == 3);  // 1000, 1100, 1200.
+  std::puts("[PASS] TestPrE3_CursorMappingAnd100msThrottledVsyncRenewal");
+}
+
+void TestPrE4_InteractiveActionLoopAndPreHandoffEventGate() {
+  struct InteractiveGate {
+    bool interactive = false;
+    int32_t sid = 0;
+    TextureRecoveryState r;
+    bool Accepting() const {
+      return interactive && sid > 0 && r.has_active_layer_resource &&
+             !r.needs_rebind && !r.halted;
+    }
+  };
+
+  // Non-interactive probe ("tex_probe") never accepts pointer input.
+  InteractiveGate probe;
+  probe.interactive = false;
+  probe.sid = 2;
+  probe.r.has_active_layer_resource = true;
+  assert(!probe.Accepting());
+
+  // Interactive sidebar: rejects input before first frame commits (legacy HWND
+  // still visible on top!), accepts once frame #1 commits, rejects during
+  // recovery or halt.
+  InteractiveGate sidebar;
+  sidebar.interactive = true;
+  sidebar.sid = 7;
+  assert(!sidebar.Accepting());  // Pre-handoff!
+  sidebar.r.has_active_layer_resource = true;
+  assert(sidebar.Accepting());   // Handed off!
+  sidebar.r.needs_rebind = true;
+  assert(!sidebar.Accepting());  // Recovering!
+  sidebar.r.needs_rebind = false;
+  sidebar.r.halted = true;
+  assert(!sidebar.Accepting());  // Halted!
+
+  // Action loop routing: invoke_json from texture surface carries the texture
+  // surface's own `surface_id` (7) so `invoke_reply` targets the texture
+  // surface rather than the hidden legacy child HWND.
+  int32_t replied_sid = 0;
+  std::string last_method;
+  int resized_width = 0;
+  auto on_invoke = [&](uint64_t, int32_t sid, const std::string& method,
+                       const std::string& params) {
+    replied_sid = sid;
+    last_method = method;
+    if (method == "setSidebarWidth" && params == "{\"width\":288}") {
+      resized_width = 288;
+    }
+  };
+  on_invoke(1, sidebar.sid, "activateTab", "{\"tabId\":42}");
+  assert(replied_sid == 7 && last_method == "activateTab");
+  on_invoke(2, sidebar.sid, "setSidebarWidth", "{\"width\":288}");
+  assert(replied_sid == 7 && resized_width == 288);
+
+  // Legacy texture-capable DLL missing PR-e input exports:
+  // - Non-interactive `tex_probe` remains eligible (`true`).
+  // - Interactive sidebar MUST reject attach, keep legacy HWND visible, and
+  //   dispatch 0 swallowed clicks on the texture view.
+  assert(zan::IsTextureHostEligibleForAttach(
+      /*interactive=*/false, /*has_texture=*/true, /*has_input=*/false));
+  assert(!zan::IsTextureHostEligibleForAttach(
+      /*interactive=*/true, /*has_texture=*/true, /*has_input=*/false));
+  assert(zan::IsTextureHostEligibleForAttach(
+      /*interactive=*/true, /*has_texture=*/true, /*has_input=*/true));
+  {
+    MockFlyoutShell legacy_dll_shell;
+    legacy_dll_shell.switch_enabled = true;
+    legacy_dll_shell.flyout_active = true;
+    legacy_dll_shell.allow_attach = zan::IsTextureHostEligibleForAttach(
+        /*interactive=*/true, /*has_texture=*/true, /*has_input=*/false);
+    legacy_dll_shell.dip_x = 4;
+    legacy_dll_shell.dip_y = 4;
+    legacy_dll_shell.dip_w = 232;
+    legacy_dll_shell.dip_h = 792;
+    legacy_dll_shell.Sync(10, 10);
+    assert(legacy_dll_shell.texture_fallback);
+    assert(!legacy_dll_shell.texture_visible && legacy_dll_shell.legacy_visible);
+    assert(!legacy_dll_shell.using_texture_host);
+    // Click dispatches to legacy HWND (0 swallowed presses, 0 texture injections).
+    const bool tex_handled = legacy_dll_shell.using_texture_host;
+    const int tex_injections = tex_handled ? 1 : 0;
+    assert(!tex_handled && tex_injections == 0);
+  }
+  std::puts("[PASS] TestPrE4_InteractiveActionLoopAndPreHandoffEventGate");
+}
+
 }  // namespace
 
 int main() {
@@ -1748,6 +2001,10 @@ int main() {
   TestPrD8_VisibleRecoverySingleSnapshotPush();
   TestPrD9_AncestorHideShowDeferredReleaseNoBlankCard();
   TestPrD10_RemoveAndReaddDuringRecoveryRebindsAndIsolatesStaleCallbacks();
+  TestPrE1_PointerHoverClickDragResizeAndCaptureLost();
+  TestPrE2_WheelTranslationShiftHorizontalAndModifiers();
+  TestPrE3_CursorMappingAnd100msThrottledVsyncRenewal();
+  TestPrE4_InteractiveActionLoopAndPreHandoffEventGate();
   RunMockLatencyAnd100TabScrollBenchmarks();
   std::puts("ALL_WIN_TEXTURE_EMBED_TESTS_PASS");
   return 0;

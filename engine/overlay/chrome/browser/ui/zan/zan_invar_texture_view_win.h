@@ -10,6 +10,7 @@
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
+#include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_texture_embed_policy.h"
 #include "components/viz/common/gpu/context_lost_observer.h"
 #include "components/viz/common/gpu/raster_context_provider.h"
@@ -31,13 +32,25 @@ class ZanInvarTextureViewWin : public views::View,
   ZanInvarTextureViewWin& operator=(const ZanInvarTextureViewWin&) = delete;
   ~ZanInvarTextureViewWin() override;
 
+  using InvokeJsonCallback =
+      base::RepeatingCallback<void(uint64_t req_id,
+                                   int32_t surface_id,
+                                   const std::string& method,
+                                   const std::string& params_json)>;
+  using DragRectsCallback =
+      base::RepeatingCallback<void(const ZanInvarRect* rects, uint32_t count)>;
+
   bool AttachIfSupported();
   void PushSnapshot(const std::string& payload);
   void SetInsets(int top_inset, int leading_inset);
   void SetCornerRadii(int top_radius_dip, int bottom_radius_dip);
+  void SetInteractive(bool interactive);
+  void SetInvokeJsonCallback(InvokeJsonCallback callback);
+  void SetDragRectsCallback(DragRectsCallback callback);
   void SetHaltedCallback(base::RepeatingClosure callback);
   void SetFrameStateCallback(base::RepeatingClosure callback);
   void Detach();
+  int32_t surface_id() const { return surface_id_; }
   bool is_attached() const { return surface_id_ > 0; }
   bool is_recovering() const { return recovery_.needs_rebind && !recovery_.halted; }
   bool has_committed_frame() const { return recovery_.has_active_layer_resource; }
@@ -47,6 +60,14 @@ class ZanInvarTextureViewWin : public views::View,
   void OnDeviceScaleFactorChanged(float old_scale, float new_scale) override;
   void VisibilityChanged(views::View* starting_from, bool is_visible) override;
   void RemovedFromWidget() override;
+  bool OnMousePressed(const ui::MouseEvent& event) override;
+  bool OnMouseDragged(const ui::MouseEvent& event) override;
+  void OnMouseReleased(const ui::MouseEvent& event) override;
+  void OnMouseMoved(const ui::MouseEvent& event) override;
+  void OnMouseExited(const ui::MouseEvent& event) override;
+  void OnMouseCaptureLost() override;
+  bool OnMouseWheel(const ui::MouseWheelEvent& event) override;
+  ui::Cursor GetCursor(const ui::MouseEvent& event) override;
 
   // viz::ContextLostObserver:
   void OnContextLost() override;
@@ -56,6 +77,20 @@ class ZanInvarTextureViewWin : public views::View,
                                        int32_t slot, void* nt_handle,
                                        uint64_t gen, int32_t pw, int32_t ph,
                                        uint64_t serial);
+  static void OnInvokeJsonThunk(void* host_ctx,
+                                uint64_t req_id,
+                                const char* method,
+                                uint32_t method_len,
+                                const char* params_json,
+                                uint32_t params_len);
+  static void OnSetDragRectsThunk(void* host_ctx,
+                                  const ZanInvarRect* rects,
+                                  uint32_t count);
+  bool IsAcceptingPointerInput() const;
+  void SyncEventProcessingEnabled();
+  void InjectPointerEvent(const InvarPointerEvent& ev);
+  void CancelPointerCaptureAndLeave();
+  void RenewInputVsyncBurst();
   bool IsContextReady() const;
   void BindContextProvider();
   void UnbindContextProvider();
@@ -85,8 +120,13 @@ class ZanInvarTextureViewWin : public views::View,
   TexturePixelSize last_backing_px_{0, 0};
   double last_backing_scale_ = 0.0;
   int32_t surface_id_ = 0;
+  bool interactive_ = false;
   bool observing_context_ = false;
   bool halted_notified_ = false;
+  int64_t last_input_vsync_kick_ms_ = 0;
+  TexturePointerState pointer_state_;
+  InvokeJsonCallback on_invoke_json_;
+  DragRectsCallback on_drag_rects_;
   base::RepeatingClosure on_halted_;
   base::RepeatingClosure on_frame_state_changed_;
   scoped_refptr<viz::RasterContextProvider> context_provider_;

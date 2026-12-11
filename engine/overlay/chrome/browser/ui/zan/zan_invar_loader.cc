@@ -116,6 +116,11 @@ bool ZanInvarLoader::EnsureLoaded() {
                           &set_texture_visible_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_release_texture_slot",
                           &release_texture_slot_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_pointer",
+                          &inject_pointer_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_wheel",
+                          &inject_wheel_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_get_cursor", &get_cursor_);
   }
   ResolveOptionalSymbol(lib_handle_, "zan_invar_capabilities",
                         &capabilities_fn_);
