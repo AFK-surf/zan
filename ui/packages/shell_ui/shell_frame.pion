@@ -65,10 +65,11 @@ pub struct ShellHostHooks {
   ///| Copy URL in the sidebar's address field (shown while the sidebar is hovered, on a page with an address).
   pub on_copy_url : Option[() -> Unit]
   pub on_nav_history : Option[(Int, Double) -> Unit]
-  pub on_tab_context : Option[(String, view::View) -> Unit]
+  pub on_tab_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
+  pub context_holds_button : Option[(view::NodeId) -> Bool]
   pub on_favorite_context : Option[(String, Double) -> Unit]
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
-  pub on_folder_context : Option[(String, Double) -> Unit]
+  pub on_folder_context : Option[(String, view::View, view::Menu, Bool) -> Unit]
   pub on_space_header_click : Option[() -> Unit]
   ///| Overflow picker when the sidebar's foot has more Spaces than fit comfortably between Library and Create New.
   pub on_more_spaces : Option[(view::View, Bool) -> Unit]
@@ -120,6 +121,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_copy_url: None,
     on_nav_history: None,
     on_tab_context: None,
+    context_holds_button: None,
     on_favorite_context: None,
     on_tab_hover: None,
     on_folder_context: None,
@@ -703,6 +705,28 @@ pub fn shell_url_copyable(url : String) -> Bool {
     if host == "newtab" || host == "new-tab-page" || host == "new-tab-page-third-party" { return false }
   }
   true
+}
+
+// Invar supplies the same Menu payload for a secondary press and Shift+F10.
+// Use its normal focused-node dispatch for keyboard anchors and remember the
+// source only for that synchronous callback.
+fn shell_context_trigger(host : view::View, button : view::View, open : (view::View, view::Menu, Bool) -> Unit) -> Unit {
+  let key_opener : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  host.on_menu(fn(m) {
+    match key_opener.v {
+      Some(control) => open(control, m, true)
+      None => open(button, m, false)
+    }
+  }) |> ignore
+  host.on_focused_key(fn(k) {
+    if !((k.code == ui::key_code_context_menu && k.mods == 0) ||
+        (k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key)) { return false }
+    guard host.tree.focused_now().0 is Some(id) && host.tree.view_of(id) is Some(control) else { return false }
+    key_opener.v = Some(control)
+    let opened = host.tree.menu_for(id, control.cause_at())
+    key_opener.v = None
+    opened
+  }) |> ignore
 }
 
 ///| The separator's Clear (Zen's `.zen-workspace-close-unpinned-tabs-button`): `↓ Clear` at 10pt 500 over the
@@ -1322,6 +1346,14 @@ fn build_tab_row_by(
     let hover_t = shell_fade(slot, fn() { (slot.pointed() || slot.pointed_in() || pressed.get()) && dr.id.get() == "" })
     // (whether the close button shows, as a cell the title's room reads while it is laid out)
     let closable : signals::Signal[Bool] = signals::signal(false)
+    // Keep a hover-mounted close button alive while it owns keyboard focus or
+    // its menu is using it as the Escape destination.
+    let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
+    let show_close = fn() -> Bool {
+      if closable.get() { return true }
+      guard close_id.v is Some(id) && slot.tree.view_of(id) is Some(control) else { return false }
+      control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
+    }
     let on_hover_change : signals::Ref[(Bool) -> Unit] = ui::ref_new(fn(_on : Bool) -> Unit { () })
     let pointed_started : signals::Ref[Bool] = ui::ref_new(false)
     slot.reacts(fn() { slot.pointed() || slot.pointed_in() }, fn(on : Bool) -> Unit {
@@ -1638,7 +1670,7 @@ fn build_tab_row_by(
           .min_width(view::Live::Is(Some(0.0)))
           .row(view::Live::Is(true))
           .padding(view::Live::By(fn() {
-            let close_room = if closable.get() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
+            let close_room = if show_close() { SHELL_TAB_CLOSE_ROOM } else { SP_0 }
             // Icon-to-title spacing is 10pt normally. The audio button adds 22pt (6 + 24 + 2 - 10).
             (if row_audio_c.get() { 22.0 } else { SP_0 }, SP_0, close_room, SP_0)
           }))
@@ -1665,11 +1697,9 @@ fn build_tab_row_by(
       },
     )
 
-    let _ = slot.on_menu(fn(_m : view::Menu) -> Unit {
-      if hooks is Some(h) && h.on_tab_context is Some(open) {
-        open(item_untracked().id, tab_button)
-      }
-    })
+    if hooks is Some(h) && h.on_tab_context is Some(open) {
+      shell_context_trigger(slot, tab_button, fn(control, m, by_keys) { open(item_untracked().id, control, m, by_keys) })
+    }
 
     // A sibling of the tab button so muting never selects or starts dragging the tab.
     slot.show(fn() {
@@ -1717,7 +1747,7 @@ fn build_tab_row_by(
     // Latches `armed_at_down` when the pointer goes down: if the close icon has not yet faded past
     // 50% opacity at press-down (e.g. a direct 0ms-dwell click on an unhovered tab's trailing edge),
     // the click selects the tab instead of accidentally closing it.
-    slot.show(fn() { (slot.pointed() || slot.pointed_in()) && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
+    slot.show(fn() { show_close() && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
       let close_in = motion::NodeWay::new(0.0)
       let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
       shell_go(close_in, close_wrap, 1.0, MO_HOVER_MS)
@@ -1740,6 +1770,7 @@ fn build_tab_row_by(
           shell_close_tab_by_pointer(item_untracked().id)
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
+          close_id.v = Some(cb.id())
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
               armed_at_down.v = close_in.shown(close_wrap) >= 0.5
@@ -1844,7 +1875,7 @@ fn sidebar_plain_row(
   label : () -> String,
   on_press : () -> Unit,
   leading : (view::View) -> Unit,
-  on_menu~ : Option[(view::View) -> Unit] = None,
+  on_menu~ : Option[(view::View, view::Menu, Bool) -> Unit] = None,
   weight~ : Int = 400,
   secondary~ : Bool = false,
   edge~ : Double = SP_0,
@@ -1886,7 +1917,7 @@ fn sidebar_plain_row(
       })
       match on_menu {
         Some(cb) => {
-          let _ = fh.on_menu(fn(_m : view::Menu) -> Unit { cb(fh) })
+          shell_context_trigger(fh, fh, cb)
         }
         None => ()
       }
@@ -2343,7 +2374,7 @@ fn build_sidebar_contents(
               },
             )
             let _ = tile
-            .on_menu(fn(_m : view::Menu) -> Unit {
+            .on_menu(fn(m : view::Menu) -> Unit {
               match hooks {
                 Some(h) => match h.on_favorite_context {
                   Some(cb) => {
@@ -2352,7 +2383,7 @@ fn build_sidebar_contents(
                   }
                   None => match h.on_tab_context {
                     Some(cb) => {
-                      cb(fav_sig.untracked().id, tile)
+                      cb(fav_sig.untracked().id, tile, m, false)
                     }
                     None => ()
                   }
@@ -2759,14 +2790,13 @@ fn build_sidebar_contents(
           fn(lead : view::View) -> Unit {
             let _ = shell_folder_icon(lead, fn() { folder_ink_c.get() }, model.dark, fn(n) { folder_turn.shown(n) }, marked=fn() { active_child.get().0 == folder_id_c.get() })
           },
-          on_menu=Some(fn(fh : view::View) -> Unit {
+          on_menu=Some(fn(fh : view::View, m : view::Menu, by_keys : Bool) -> Unit {
             match hooks {
               Some(h) => match h.on_folder_context {
                 Some(cb) => {
                   let fid = signals::untracked(fn() { folder_memo.get().id })
                   if fid != "" {
-                    let (_, fy, _, _) = fh.placed_window_now()
-                    cb(fid, fy)
+                    cb(fid, fh, m, by_keys)
                   }
                 }
                 None => ()

@@ -915,82 +915,7 @@ fn build_sidebar_folder_slots(sb : view::View, store : SidebarStore) -> Unit {
     })
   })
 
-  // Flat non-glass inline folder action strip opened via folder right-click context menu.
-  // Header row carries ellipsized title + Close button; flex action buttons stay within 240pt.
-  sb.show(fn() { store.active_folder_menu_id.get() != "" }, at_once=true, fn(bar : view::View) -> Unit {
-    let fid_now = fn() { store.active_folder_menu_id.get() }
-    let fl_now = fn() { store.folder_signal(fid_now()).get() }
-    let _ = bar
-    .margin(view::Live::Is((0.0, 6.0, 0.0, 2.0)))
-    .gap(view::Live::Is(6.0))
-    .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
-    .radius(view::Live::Is(12.0))
-    .rigid()
-    .ground(view::Live::By(fn() { shell_ui::shell_wash(lg::is_dark_in(bar)) }))
-    let _ = bar.box(fn(hdr : view::View) -> Unit {
-      let _ = hdr
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .lies_along(view::Live::Is(view::Lies::Between))
-      .gap(view::Live::Is(4.0))
-      .rigid()
-      let _ = hdr.box(fn(lbl : view::View) -> Unit {
-        let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-        let _ = <ui::Text
-          in={lbl}
-          size={11.0}
-          weight={500}
-          lines={1}
-          color_by=>{shell_ui::shell_frame_ink_secondary(lg::is_dark_in(lbl))}
-          text_by=>{"Folder: " + fl_now().name}
-        />.allow_ellipsis(view::Live::Is(true))
-      })
-      sidebar_flat_footer_btn(
-        hdr,
-        fn() { "Close Folder Menu" },
-        fn() { store.active_folder_menu_id.set("") },
-        text_by=Some(fn() { "×" }),
-        pad_x=8.0,
-      )
-    })
-    let _ = bar.box(fn(acts : view::View) -> Unit {
-      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
-      sidebar_flat_footer_btn(
-        acts,
-        fn() { "Add Tab to " + fl_now().name },
-        fn() {
-          let tid = store.active_tab_id.untracked()
-          let fid = store.active_folder_menu_id.untracked()
-          if tid >= 0 && fid != "" {
-            let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-            (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
-          }
-          store.active_folder_menu_id.set("")
-        },
-        text_by=Some(fn() { "Add Active Tab" }),
-        flex=true,
-        flex_grow=1.4,
-        font_size=11.0,
-        pad_x=6.0,
-      )
-      sidebar_flat_footer_btn(
-        acts,
-        fn() { "Delete " + fl_now().name },
-        fn() {
-          let fid = store.active_folder_menu_id.untracked()
-          if fid != "" {
-            (store.invoke)("deleteFolder", json_obj_str("id", fid))
-          }
-          store.active_folder_menu_id.set("")
-        },
-        text_by=Some(fn() { "Delete" }),
-        flex=true,
-        flex_grow=1.0,
-        font_size=11.0,
-        pad_x=6.0,
-      )
-    })
-  })
+
 }
 
 fn sidebar_url_is_copyable(url : String) -> Bool {
@@ -1165,789 +1090,306 @@ fn sidebar_menu_item(
   )
 }
 
-/// Floating Zen-style sidebar context menu (rendered inside the sidebar's Invar
-/// overlay layer so right-clicking in hover-flyout never steals OS focus or
-/// collapses the flyout). Supports live Tabs, Favorites tiles, and unloaded
-/// saved folder items, with clamped vertical positioning and scrolling on short
-/// viewports.
 fn build_sidebar_context_menu(
   root : view::View,
   store : SidebarStore,
   menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
+  dismiss : (Bool) -> Unit,
 ) -> Unit {
-  let is_open = fn() -> Bool { store.context_menu_kind.get() != "" }
-  let _ = root.box(fn(ctx_host : view::View) -> Unit {
-    let _ = ctx_host
-    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-    .presses(view::Live::By(is_open))
-    ctx_host.show(is_open, at_once=true, fn(layer : view::View) -> Unit {
-      let _ = layer
-      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
-      .width(view::Live::By(fn() {
-        let ww = layer.window_w()
-        Some(if ww > 0.0 { ww } else { 240.0 })
-      }))
-      .height(view::Live::By(fn() {
-        let wh = layer.window_h()
-        Some(if wh > 0.0 { wh } else { 800.0 })
-      }))
-      .stacked(view::Live::Is(50))
-      let _ = layer.box(fn(scrim : view::View) -> Unit {
-        let _ = scrim
-        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-        .ground(view::Live::Is(0x00000001L))
-        .says(view::Live::Is(Some(view::said(view::Role::Button, label="Dismiss Context Menu"))))
-        .on_press(fn() -> Unit { store.close_context_menu() })
-      })
-
-    let top_pad = fn() -> Double {
-      let wh = layer.window_h()
-      let h = if wh > 0.0 { wh } else { 800.0 }
-      let kind = store.context_menu_kind.get()
-      let est_h = if kind == "tab" { 400.0 } else if kind == "app" { 372.0 } else if kind == "spaces" { 240.0 } else if kind == "library" || kind == "create" { 148.0 } else { 124.0 }
-      let raw_y = store.context_menu_anchor_y.get()
-      // (the app menu hangs under its button and scrolls in a short window: moved up it would
-      // lie over the button, a second click on which must close it, not run its first row)
-      if kind == "app" {
-        return if raw_y < 8.0 { 8.0 } else { raw_y }
+  build_context_menu_surface(root, store,
+    fn() { store.context_menu_kind.get() }, fn() { store.context_menu_target_id.get() },
+    fn() { (store.context_menu_anchor_x.get(), store.context_menu_anchor_y.get()) },
+    fn() {
+      let w = root.window_w()
+      let h = root.window_h()
+      (if w > 0.0 { w } else { 240.0 }, if h > 0.0 { h } else { 800.0 })
+    }, dismiss, extra_rows=Some(fn(body : view::View, list_max_h : () -> Double) {
+    // 2. Favorite Tile Context Menu
+    body.show(fn() { store.context_menu_kind.get() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
+      let _ = fm.gap(view::Live::Is(1.0))
+      let get_fav = fn() -> FavoriteItem {
+        store.favorite_signal(store.context_menu_target_id.get()).get()
       }
-      let max_top = if h - est_h - 8.0 > 8.0 { h - est_h - 8.0 } else { 8.0 }
-      if raw_y < 8.0 { 8.0 } else if raw_y > max_top { max_top } else { raw_y }
-    }
-    let list_max_h = fn() -> Double {
-      let wh = layer.window_h()
-      let h = if wh > 0.0 { wh } else { 800.0 }
-      // Card uses symmetric 8pt padding (16pt vertical) + top_pad (>=8pt) + 8pt bottom shadow room (2.5*2.8+1=8pt).
-      let avail = h - top_pad() - 24.0
-      if avail > 64.0 { avail } else { 64.0 }
-    }
-    let _ = layer.box(fn(pos : view::View) -> Unit {
-      let _ = pos
-      .over(view::Live::Is(true), edges=(Some(8.0), Some(0.0), Some(8.0), None))
-      .margin(view::Live::By(fn() { (0.0, top_pad(), 0.0, 0.0) }))
-      .points(view::Live::Is(false))
-
-      // Symmetric 8pt padding around 12pt rows inside a 20pt (ladder) card satisfies corners.pion in both static & scrolling states (20-8=12).
-      let _ = pos.box(fn(card : view::View) -> Unit {
-        let _ = card
-        .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
-        .radius(view::Live::Is(20.0))
-        .clips(view::Live::Is(true))
-        .rigid()
-        .on_press(fn() -> Unit { () })
-        .says(view::Live::Is(Some(view::said(view::Role::Region, label="Sidebar Context Menu"))))
-        .ground(view::Live::By(fn() { sidebar_menu_ground_for(lg::is_dark_in(card)) }))
-        .edge(view::Live::By(fn() {
-          (0.5, if lg::is_dark_in(card) { 0xFFFFFF26L } else { 0x00000024L })
-        }))
-        .shadow(view::Live::By(fn() {
-          if lg::is_dark_in(card) { (2.8, 1.0, 0x00000066L) } else { (2.8, 1.0, 0x00000026L) }
-        }))
-        .shadow_outside(view::Live::Is(true))
-
-        let _ = card.box(fn(sc_wrap : view::View) -> Unit {
-          let _ = sc_wrap
-          .max_height(view::Live::By(fn() { Some(list_max_h()) }))
-          .clips(view::Live::Is(true))
-          .rigid()
-          let _ = shell_ui::shell_scroll_box(sc_wrap, dark_by=fn() { lg::is_dark_in(card) }, fn(body : view::View) -> Unit {
-            let _ = body.gap(view::Live::Is(1.0))
-
-            // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
-            body.show(fn() { store.context_menu_kind.get() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
-              let arrows = sidebar_button_menu(tm)
-              let _ = tm.gap(view::Live::Is(1.0))
-              let get_tab = fn() -> Option[TabItem] {
-                match parse_tab_id_str(store.context_menu_target_id.get()) {
-                  Some(tid) =>
-                    if store.live_tab_ids.has(tid) {
-                      let t = store.tab_signal(tid).get()
-                      if t.id == tid { Some(t) } else { None }
-                    } else {
-                      None
-                    }
-                  None => None
-                }
+      sidebar_ctx_row(
+        fm,
+        fn() { "Open Tab" },
+        fn() { shell_ui::ICON_EXTERNAL },
+        fn() {
+          let f = store.favorite_signal(store.context_menu_target_id.untracked()).untracked()
+          store.close_context_menu()
+          if f.url != "" {
+            let mut open_id = -1
+            for t in store.snapshot.untracked().tabs {
+              if t.url == f.url {
+                open_id = t.id
+                break
               }
-              let tab_fav_id = fn() -> String {
-                match get_tab() {
-                  Some(t) if t.url != "" => {
-                    for fid in store.favorite_ids.get() {
-                      if store.favorite_signal(fid).get().url == t.url {
-                        return fid
-                      }
-                    }
-                    ""
-                  }
-                  _ => ""
-                }
-              }
+            }
+            if open_id >= 0 {
+              (store.invoke)("activateTab", json_obj_int("id", open_id))
+            } else {
+              (store.invoke)("createTab", json_obj_str("url", f.url))
+            }
+          }
+        },
+      )
+      fm.show(fn() { sidebar_url_is_copyable(get_fav().url) }, at_once=true, fn(cp_w : view::View) -> Unit {
+        sidebar_ctx_row(
+          cp_w,
+          fn() { "Copy URL" },
+          fn() { shell_ui::ICON_COPY },
+          fn() {
+            let f = store.favorite_signal(store.context_menu_target_id.untracked()).untracked()
+            if sidebar_url_is_copyable(f.url) {
+              (store.invoke)("copyText", json_obj_str2("text", f.url, "toast", "Copied current URL!"))
+            }
+            store.close_context_menu()
+          },
+        )
+      })
+      sidebar_ctx_divider(fm)
+      sidebar_ctx_row(
+        fm,
+        fn() { "Remove from Favorites" },
+        fn() { shell_ui::ICON_STAR_FILLED },
+        fn() {
+          let fid = store.context_menu_target_id.untracked()
+          store.close_context_menu()
+          if fid != "" {
+            (store.invoke)("removeFavorite", json_obj_str("id", fid))
+          }
+        },
+      )
+    })
 
-              // Keyed active-folder membership for the target tab so muting/updating
-              // other fields of the tab notifies 0 folder submenu rows (O(1) fanout).
-              let target_folder_keyed : signals::Keyed[String] = signals::keyed()
-              let last_target_fid : signals::Ref[String] = signals::ref_new("")
-              tm.reacts(
-                fn() -> String {
-                  match get_tab() {
-                    Some(t) => t.folder_id
-                    None => ""
-                  }
-                },
-                fn(fid : String) -> Unit {
-                  if fid == last_target_fid.v {
-                    return
-                  }
-                  last_target_fid.v = fid
-                  if fid != "" {
-                    target_folder_keyed.set([fid])
-                  } else {
-                    target_folder_keyed.set([])
-                  }
-                },
-                at_start=true,
-              )
-
-              // Group 1: New Tab, Move to Folder, Split View
-              sidebar_ctx_row(
-                tm,
-                fn() { "New Tab" },
-                fn() { shell_ui::ICON_PLUS },
-                fn() {
-                  store.close_context_menu()
-                  (store.invoke)("createTab", "{}")
-                },
-              )
-              tm.show(
-                fn() {
-                  if store.is_off_the_record.get() {
-                    return false
-                  }
-                  match get_tab() {
-                    Some(t) =>
-                      sidebar_url_is_copyable(t.url) &&
-                      (t.folder_id != "" || store.folder_ids.get().length() > 0)
-                    None => false
-                  }
-                },
-                at_once=true,
-                fn(fw : view::View) -> Unit {
-                  let _ = fw.gap(view::Live::Is(1.0))
-                  sidebar_ctx_row(
-                    fw,
-                    fn() { "Move to Folder" },
-                    fn() { shell_ui::ICON_FOLDER },
-                    fn() { store.context_menu_folders_open.set(!store.context_menu_folders_open.untracked()) },
-                    trailing_by=Some(fn() { if store.context_menu_folders_open.get() { "▾" } else { "▸" } }),
-                  )
-                  fw.show(fn() { store.context_menu_folders_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
-                    let _ = sub
-                    .gap(view::Live::Is(1.0))
-                    .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
-                    sub.show(fn() { store.folder_ids.get().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
-                      let sub_scroll = view::Scroll::new()
-                      let list_h = fn() -> Double {
-                        let n = store.folder_ids.get().length()
-                        let raw = n.to_double() * 29.0
-                        if raw > 148.0 { 148.0 } else if raw < 28.0 { 28.0 } else { raw }
-                      }
-                      let _ = flist_wrap
-                      .height(view::Live::By(fn() { Some(list_h()) }))
-                      .clips(view::Live::Is(true))
-                      .rigid()
-                      let _ = flist_wrap.box(fn(vp : view::View) -> Unit {
-                        let _ = vp
-                        .scrolls_reused(
-                          sub_scroll,
-                          fn() { store.folder_ids.get() },
-                          fn(row_host : view::View, fid_by : () -> String) -> Unit {
-                            sidebar_ctx_row(
-                              row_host,
-                              fn() {
-                                let fid = fid_by()
-                                if fid == "" { "" } else { store.folder_signal(fid).get().name }
-                              },
-                              fn() { shell_ui::ICON_FOLDER },
-                              fn() {
-                                let fid = signals::untracked(fid_by)
-                                if fid != "" {
-                                  match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                                    Some(tid) => {
-                                      let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-                                      (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
-                                    }
-                                    None => ()
-                                  }
-                                }
-                                store.close_context_menu()
-                              },
-                              trailing_by=Some(fn() {
-                                let fid = fid_by()
-                                if fid != "" && target_folder_keyed.has(fid) { "✓" } else { "" }
-                              }),
-                              a11y_by=Some(fn() {
-                                let fid = fid_by()
-                                if fid == "" { "Move to Folder" } else { "Move to Folder " + store.folder_signal(fid).get().name }
-                              }),
-                            )
-                          },
-                          est=28.0,
-                          gap=1.0,
-                          slop=ui::touch_slop(),
-                        )
-                        .fill()
-                      })
-                    })
-                    sub.show(
-                      fn() {
-                        match get_tab() {
-                          Some(t) => t.folder_id != ""
-                          None => false
-                        }
-                      },
-                      at_once=true,
-                      fn(rmw : view::View) -> Unit {
-                        sidebar_ctx_row(
-                          rmw,
-                          fn() { "Remove from Folder" },
-                          fn() { shell_ui::ICON_CLOSE },
-                          fn() {
-                            match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                              Some(tid) => {
-                                let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-                                (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, "", eff_sp))
-                              }
-                              None => ()
-                            }
-                            store.close_context_menu()
-                          },
-                        )
-                      },
-                    )
-                  })
-                },
-              )
-              sidebar_ctx_row(
-                tm,
-                fn() {
-                  let in_split = match get_tab() {
-                    Some(t) => t.in_split
-                    None => false
-                  }
-                  if in_split { "Exit Split View" } else { "Add Split View" }
-                },
-                fn() { shell_ui::ICON_SPLIT },
-                fn() {
-                  match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                    Some(tid) => (store.invoke)("toggleSplit", json_obj_int("id", tid))
-                    None => ()
-                  }
-                  store.close_context_menu()
-                },
-              )
-
-              sidebar_ctx_divider(tm)
-
-              // Group 2: Reload, Mute/Unmute, Add/Remove Favorites
-              sidebar_ctx_row(
-                tm,
-                fn() { "Reload Tab" },
-                fn() { shell_ui::ICON_RELOAD },
-                fn() {
-                  match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                    Some(tid) => {
-                      if store.active_tab_id.untracked() != tid {
-                        (store.invoke)("activateTab", json_obj_int("id", tid))
-                      }
-                      (store.invoke)("executeCommand", json_obj_str("command", "reload"))
-                    }
-                    None => ()
-                  }
-                  store.close_context_menu()
-                },
-              )
-              sidebar_ctx_row(
-                tm,
-                fn() {
-                  match get_tab() {
-                    Some(t) if t.muted => "Unmute Tab"
-                    _ => "Mute Tab"
-                  }
-                },
-                fn() {
-                  match get_tab() {
-                    Some(t) if t.muted => shell_ui::ICON_VOLUME
-                    _ => shell_ui::ICON_VOLUME_MUTE
-                  }
-                },
-                fn() {
-                  match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                    Some(tid) => {
-                      let next_muted = match store.tab_by_id(tid) {
-                        Some(t) => !t.muted
-                        None => true
-                      }
-                      (store.invoke)("setTabMuted", json_obj_int_bool(tid, "muted", next_muted))
-                    }
-                    None => ()
-                  }
-                  store.close_context_menu()
-                },
-              )
-              tm.show(
-                fn() {
-                  if store.is_off_the_record.get() {
-                    return false
-                  }
-                  if tab_fav_id() != "" {
-                    true
-                  } else {
-                    let ok_url = match get_tab() {
-                      Some(t) => sidebar_url_is_copyable(t.url)
-                      None => false
-                    }
-                    ok_url && store.favorite_ids.get().length() < 8
-                  }
-                },
-                at_once=true,
-                fn(fav_w : view::View) -> Unit {
-                  sidebar_ctx_row(
-                    fav_w,
-                    fn() { if tab_fav_id() != "" { "Remove from Favorites" } else { "Add to Favorites" } },
-                    fn() { if tab_fav_id() != "" { shell_ui::ICON_STAR_FILLED } else { shell_ui::ICON_STAR } },
-                    fn() {
-                      let existing = signals::untracked(tab_fav_id)
-                      if existing != "" {
-                        (store.invoke)("removeFavorite", json_obj_str("id", existing))
-                      } else {
-                        match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                          Some(tid) =>
-                            match store.tab_by_id(tid) {
-                              Some(t) if sidebar_url_is_copyable(t.url) =>
-                                (store.invoke)("addFavorite", json_obj_str2("url", t.url, "title", tab_display_title(t)))
-                              _ => ()
-                            }
-                          None => ()
-                        }
-                      }
-                      store.close_context_menu()
-                    },
-                    trailing_by=Some(fn() {
-                      if tab_fav_id() != "" {
-                        ""
-                      } else {
-                        store.favorite_ids.get().length().to_string() + "/8"
-                      }
-                    }),
-                  )
-                },
-              )
-
-              sidebar_ctx_divider(tm)
-
-              // Group 3: Pin/Unpin, Duplicate, Copy URL
-              sidebar_ctx_row(
-                tm,
-                fn() {
-                  match get_tab() {
-                    Some(t) if t.pinned => "Unpin Tab"
-                    _ => "Pin Tab"
-                  }
-                },
-                fn() { shell_ui::ICON_PIN },
-                fn() {
-                  match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                    Some(tid) => {
-                      let next_pinned = match store.tab_by_id(tid) {
-                        Some(t) => !t.pinned
-                        None => true
-                      }
-                      (store.invoke)("setTabPinned", json_obj_int_bool(tid, "pinned", next_pinned))
-                    }
-                    None => ()
-                  }
-                  store.close_context_menu()
-                },
-              )
-              sidebar_ctx_row(
-                tm,
-                fn() { "Duplicate Tab" },
-                fn() { shell_ui::ICON_LAYERS },
-                fn() {
-                  match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                    Some(tid) => (store.invoke)("duplicateTab", json_obj_int("id", tid))
-                    None => ()
-                  }
-                  store.close_context_menu()
-                },
-              )
-              tm.show(
-                fn() {
-                  match get_tab() {
-                    Some(t) => sidebar_url_is_copyable(t.url)
-                    None => false
-                  }
-                },
-                at_once=true,
-                fn(cp_w : view::View) -> Unit {
-                  sidebar_ctx_row(
-                    cp_w,
-                    fn() { "Copy URL" },
-                    fn() { shell_ui::ICON_COPY },
-                    fn() {
-                      match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                        Some(tid) =>
-                          match store.tab_by_id(tid) {
-                            Some(t) if sidebar_url_is_copyable(t.url) =>
-                              (store.invoke)("copyText", json_obj_str2("text", t.url, "toast", "Copied current URL!"))
-                            _ => ()
-                          }
-                        None => ()
-                      }
-                      store.close_context_menu()
-                    },
-                  )
-                },
-              )
-
-              sidebar_ctx_divider(tm)
-
-              // Group 4: Archive (hidden in OTR/Guest), Close, Reopen Closed Tab
-              tm.show(
-                fn() { !store.is_off_the_record.get() },
-                at_once=true,
-                fn(ar_w : view::View) -> Unit {
-                  sidebar_ctx_row(
-                    ar_w,
-                    fn() { "Archive Tab" },
-                    fn() { shell_ui::ICON_CLOCK },
-                    fn() {
-                      match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                        Some(tid) => (store.invoke)("archiveTab", json_obj_int("id", tid))
-                        None => ()
-                      }
-                      store.close_context_menu()
-                    },
-                  )
-                },
-              )
-              sidebar_ctx_row(
-                tm,
-                fn() { "Close Tab" },
-                fn() { shell_ui::ICON_CLOSE },
-                fn() {
-                  match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-                    Some(tid) => (store.invoke)("closeTab", json_obj_int("id", tid))
-                    None => ()
-                  }
-                  store.close_context_menu()
-                },
-              )
-              sidebar_ctx_row(
-                tm,
-                fn() { "Reopen Closed Tab" },
-                fn() { shell_ui::ICON_UNDO },
-                fn() {
-                  store.close_context_menu()
-                  (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
-                },
-              )
-              sidebar_enter_menu(tm, root, store, false, fn() { arrows.focus_first() })
-            })
-
-            // 2. Favorite Tile Context Menu
-            body.show(fn() { store.context_menu_kind.get() == "favorite" }, at_once=true, fn(fm : view::View) -> Unit {
-              let _ = fm.gap(view::Live::Is(1.0))
-              let get_fav = fn() -> FavoriteItem {
-                store.favorite_signal(store.context_menu_target_id.get()).get()
-              }
-              sidebar_ctx_row(
-                fm,
-                fn() { "Open Tab" },
-                fn() { shell_ui::ICON_EXTERNAL },
-                fn() {
-                  let f = store.favorite_signal(store.context_menu_target_id.untracked()).untracked()
-                  store.close_context_menu()
-                  if f.url != "" {
-                    let mut open_id = -1
-                    for t in store.snapshot.untracked().tabs {
-                      if t.url == f.url {
-                        open_id = t.id
-                        break
-                      }
-                    }
-                    if open_id >= 0 {
-                      (store.invoke)("activateTab", json_obj_int("id", open_id))
-                    } else {
-                      (store.invoke)("createTab", json_obj_str("url", f.url))
-                    }
-                  }
-                },
-              )
-              fm.show(fn() { sidebar_url_is_copyable(get_fav().url) }, at_once=true, fn(cp_w : view::View) -> Unit {
-                sidebar_ctx_row(
-                  cp_w,
-                  fn() { "Copy URL" },
-                  fn() { shell_ui::ICON_COPY },
-                  fn() {
-                    let f = store.favorite_signal(store.context_menu_target_id.untracked()).untracked()
-                    if sidebar_url_is_copyable(f.url) {
-                      (store.invoke)("copyText", json_obj_str2("text", f.url, "toast", "Copied current URL!"))
-                    }
-                    store.close_context_menu()
-                  },
-                )
-              })
-              sidebar_ctx_divider(fm)
-              sidebar_ctx_row(
-                fm,
-                fn() { "Remove from Favorites" },
-                fn() { shell_ui::ICON_STAR_FILLED },
-                fn() {
-                  let fid = store.context_menu_target_id.untracked()
-                  store.close_context_menu()
-                  if fid != "" {
-                    (store.invoke)("removeFavorite", json_obj_str("id", fid))
-                  }
-                },
-              )
-            })
-
-            // 4. The foot's Library (Zen's `zen-library-button`): the profile (its settings), the archive, Search Tabs,
-            //    Downloads.
-            body.show(fn() { store.context_menu_kind.get() == "library" }, at_once=true, fn(lm : view::View) -> Unit {
-              let _ = lm.gap(view::Live::Is(1.0))
-              sidebar_ctx_row(lm, fn() { zan_active_profile_display_name(store) }, fn() { shell_ui::ICON_USER }, fn() {
-                store.close_context_menu()
-                (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
-              })
-              lm.show(fn() { store.archived_total_count.get() > 0 }, at_once=true, fn(aw : view::View) -> Unit {
-                sidebar_ctx_row(aw, fn() { "Archive (\{store.archived_total_count.get()})" }, fn() { shell_ui::ICON_ARCHIVE }, fn() {
-                  store.close_context_menu()
-                  store.active_folder_menu_id.set("")
-                  zan_close_inline_creators(store)
-                  store.archive_drawer_open.set(!store.archive_drawer_open.untracked())
-                })
-              })
-              sidebar_ctx_divider(lm)
-              sidebar_ctx_row(lm, fn() { "Search Tabs" }, fn() { shell_ui::ICON_SEARCH }, fn() {
-                store.close_context_menu()
-                (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
-              })
-              sidebar_ctx_row(lm, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, fn() {
-                store.close_context_menu()
-                (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
-              })
-            })
-
-            // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
-            body.show(fn() { store.context_menu_kind.get() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
-              let _ = cm.gap(view::Live::Is(1.0))
-              cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
-                sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
-                  store.close_context_menu(); store.active_folder_menu_id.set(""); store.archive_drawer_open.set(false); zan_close_inline_creators(store)
-                  store.new_space_epoch.v += 1; store.new_space_in_flight.v = false; store.new_space_open.set(true); store.sidebar_new_space_field.focus()
-                })
-              })
-              sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
-                store.close_context_menu()
-                store.active_folder_menu_id.set("")
-                store.archive_drawer_open.set(false)
-                zan_close_inline_creators(store)
-                store.new_folder_open.set(true)
-                store.new_folder_field.focus()
-              })
-              sidebar_ctx_divider(cm)
-              sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
-                store.close_context_menu()
-                (store.invoke)("createTab", "{}")
-              })
-            })
-
-            // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
-            // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
-            // focus moving on (Tab).
-            body.show(fn() { store.context_menu_kind.get() == "app" }, at_once=true, fn(am : view::View) -> Unit {
-              let mac = proto::keys_are_macos(ui::platform())
-              let run = fn(command : String) -> () -> Unit {
-                fn() {
-                  store.close_context_menu()
-                  (store.invoke)("executeCommand", json_obj_str("command", command))
-                }
-              }
-              let open_overlay = fn(intent : String) -> () -> Unit {
-                fn() {
-                  store.close_context_menu()
-                  (store.invoke)("openCommandOverlay", json_obj_overlay(intent, "all"))
-                }
-              }
-              // (a shortcut beside a row only where the sidebar is wide enough to keep its label whole)
-              let keys = fn(k : String) -> Option[() -> String] { Some(fn() { if am.window_w() >= 220.0 { k } else { "" } }) }
-              let _ = headless::menu(
-                am,
-                fn(panel : view::View, menu : headless::Menu) -> Unit {
-                  let _ = panel.gap(view::Live::Is(1.0))
-                  sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), trailing_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))
-                  sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"))
-                  sidebar_ctx_divider(panel)
-                  sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), trailing_by=keys(proto::shortcut_mod_label(mac, "F")))
-                  sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), trailing_by=keys(proto::shortcut_mod_label(mac, "S")))
-                  sidebar_ctx_divider(panel)
-                  sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"))
-                  sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"))
-                  sidebar_menu_item(menu, panel, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"))
-                  sidebar_menu_item(menu, panel, fn() { "Extensions" }, fn() { shell_ui::ICON_ZAP }, run("openExtensions"))
-                  sidebar_ctx_divider(panel)
-                  sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"))
-                  sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"))
-                  sidebar_enter_menu(panel, root, store, menu_opener.v is Some((_, true)), fn() { menu.focus_first() })
-                },
-                label=fn() { "Zan Menu" },
-                roving=true,
-              )
-            })
-
-            // 6. All-Spaces Overflow Picker (virtualized via scrolls_reused so 16/32+ Spaces stay bounded < 64 fan-out).
-            body.show(fn() { store.context_menu_kind.get() == "spaces" }, at_once=true, fn(sm : view::View) -> Unit {
-              let sp_scroll = view::Scroll::new()
-              let active_sp_keyed : signals::Keyed[String] = signals::keyed()
-              sm.reacts(fn() { store.active_space_id.get() }, fn(cur_sp : String) -> Unit {
-                if cur_sp != "" {
-                  active_sp_keyed.set([cur_sp])
-                } else {
-                  active_sp_keyed.set([])
-                }
-              })
-              let sp_list_h = fn() -> Double {
-                let n = store.space_ids.get().length()
-                let raw = n.to_double() * 31.0
-                let cap = list_max_h()
-                if raw > cap { cap } else if raw < 30.0 { 30.0 } else { raw }
-              }
-              // Move by Space ID, including rows the virtual list has not mounted yet.
-              let requested : signals::Keyed[String] = signals::keyed()
-              let focus_space = fn(index : Int) -> Bool {
-                let ids = store.space_ids.untracked()
-                if index < 0 || index >= ids.length() { return false }
-                let y = index.to_double() * 31.0
-                let top = sp_scroll.drawn_now()
-                let height = sp_list_h()
-                if y < top {
-                  sp_scroll.put(y)
-                } else if y + 30.0 > top + height {
-                  sp_scroll.put(y + 30.0 - height)
-                }
-                requested.set([ids[index]])
-                true
-              }
-              sm.on_focused_key(fn(k) {
-                if !sm.focused() || k.mods != 0 { return false }
-                if k.code == ui::key_code_up { return focus_space(store.space_ids.untracked().length() - 1) }
-                k.code == ui::key_code_down && focus_space(0)
-              }) |> ignore
-              let _ = sm
-              .height(view::Live::By(fn() { Some(sp_list_h()) }))
-              .clips(view::Live::Is(true))
-              .rigid()
-              let _ = sm.box(fn(vp : view::View) -> Unit {
-                let _ = vp
-                .scrolls_reused(
-                  sp_scroll,
-                  fn() { store.space_ids.get() },
-                  fn(row_host : view::View, sid_by : () -> String) -> Unit {
-                    sidebar_ctx_row(
-                      row_host,
-                      fn() {
-                        let sid = sid_by()
-                        if sid == "" { "" } else { store.space_signal(sid).get().name }
-                      },
-                      fn() { shell_ui::ICON_LAYERS },
-                      fn() {
-                        let sid = signals::untracked(sid_by)
-                        store.close_context_menu()
-                        if sid != "" {
-                          handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
-                        }
-                      },
-                      trailing_by=Some(fn() {
-                        let sid = sid_by()
-                        if sid != "" && active_sp_keyed.has(sid) { "✓" } else { "" }
-                      }),
-                      a11y_by=Some(fn() {
-                        let sid = sid_by()
-                        if sid == "" { "Space" } else { "Space " + store.space_signal(sid).get().name }
-                      }),
-                    )
-                    row_host.reacts(fn() { requested.has(sid_by()) }, fn(wanted) {
-                      if wanted && row_host.tree.first_focusable_in(row_host.id()) is Some(id) &&
-                          row_host.tree.view_of(id) is Some(button) && button.ask_focus(visible=true) {
-                        requested.remove(sid_by())
-                      }
-                    }, at_start=true)
-                    row_host.on_focused_key(fn(k) {
-                      if k.mods != 0 || (k.code != ui::key_code_down && k.code != ui::key_code_up) { return false }
-                      let ids = store.space_ids.untracked()
-                      let current = sid_by()
-                      for i, id in ids {
-                        if id == current {
-                          let step = if k.code == ui::key_code_down { 1 } else { -1 }
-                          return focus_space((i + step + ids.length()) % ids.length())
-                        }
-                      }
-                      false
-                    }) |> ignore
-                  },
-                  est=30.0,
-                  gap=1.0,
-                  slop=ui::touch_slop(),
-                )
-                .fill()
-              })
-              sidebar_enter_menu(sm, root, store, menu_opener.v is Some((_, true)), fn() { focus_space(0) })
-            })
-
-            // 3. Unloaded Saved Folder Bookmark Context Menu
-            body.show(fn() { store.context_menu_kind.get() == "fitem" }, at_once=true, fn(im : view::View) -> Unit {
-              let _ = im.gap(view::Live::Is(1.0))
-              let get_url = fn() -> String {
-                match sidebar_find_fitem(store, store.context_menu_target_id.get()) {
-                  Some((_, u)) => u
-                  None => ""
-                }
-              }
-              sidebar_ctx_row(
-                im,
-                fn() { "Open Tab" },
-                fn() { shell_ui::ICON_EXTERNAL },
-                fn() {
-                  let u = signals::untracked(get_url)
-                  store.close_context_menu()
-                  if u != "" {
-                    (store.invoke)("createTab", json_obj_str("url", u))
-                  }
-                },
-              )
-              im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {
-                sidebar_ctx_row(
-                  cp_w,
-                  fn() { "Copy URL" },
-                  fn() { shell_ui::ICON_COPY },
-                  fn() {
-                    let u = signals::untracked(get_url)
-                    if sidebar_url_is_copyable(u) {
-                      (store.invoke)("copyText", json_obj_str2("text", u, "toast", "Copied current URL!"))
-                    }
-                    store.close_context_menu()
-                  },
-                )
-              })
-            })
-          })
+    // 4. The foot's Library (Zen's `zen-library-button`): the profile (its settings), the archive, Search Tabs,
+    //    Downloads.
+    body.show(fn() { store.context_menu_kind.get() == "library" }, at_once=true, fn(lm : view::View) -> Unit {
+      let _ = lm.gap(view::Live::Is(1.0))
+      sidebar_ctx_row(lm, fn() { zan_active_profile_display_name(store) }, fn() { shell_ui::ICON_USER }, fn() {
+        store.close_context_menu()
+        (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
+      })
+      lm.show(fn() { store.archived_total_count.get() > 0 }, at_once=true, fn(aw : view::View) -> Unit {
+        sidebar_ctx_row(aw, fn() { "Archive (\{store.archived_total_count.get()})" }, fn() { shell_ui::ICON_ARCHIVE }, fn() {
+          store.close_context_menu()
+          zan_close_inline_creators(store)
+          store.archive_drawer_open.set(!store.archive_drawer_open.untracked())
         })
       })
+      sidebar_ctx_divider(lm)
+      sidebar_ctx_row(lm, fn() { "Search Tabs" }, fn() { shell_ui::ICON_SEARCH }, fn() {
+        store.close_context_menu()
+        (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
+      })
+      sidebar_ctx_row(lm, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, fn() {
+        store.close_context_menu()
+        (store.invoke)("executeCommand", json_obj_str("command", "openDownloads"))
+      })
     })
+
+    // 5. The foot's `+` (Zen's `zenCreateNewPopup`): New Space, New Folder, then New Tab.
+    body.show(fn() { store.context_menu_kind.get() == "create" }, at_once=true, fn(cm : view::View) -> Unit {
+      let _ = cm.gap(view::Live::Is(1.0))
+      cm.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(sw : view::View) -> Unit {
+        sidebar_ctx_row(sw, fn() { "New Space" }, fn() { shell_ui::ICON_LAYERS }, fn() {
+          store.close_context_menu(); store.archive_drawer_open.set(false); zan_close_inline_creators(store)
+          store.new_space_epoch.v += 1; store.new_space_in_flight.v = false; store.new_space_open.set(true); store.sidebar_new_space_field.focus()
+        })
+      })
+      sidebar_ctx_row(cm, fn() { "New Folder" }, fn() { shell_ui::ICON_FOLDER }, fn() {
+        store.close_context_menu()
+        store.archive_drawer_open.set(false)
+        zan_close_inline_creators(store)
+        store.new_folder_open.set(true)
+        store.new_folder_field.focus()
+      })
+      sidebar_ctx_divider(cm)
+      sidebar_ctx_row(cm, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, fn() {
+        store.close_context_menu()
+        (store.invoke)("createTab", "{}")
+      })
     })
-  })
+
+    // 5b. App menu (Zen's `...`): the browser's own commands, each with the shortcut it really has.
+    // A keyboard menu: the arrows move along its rows, Escape closes it, and so does the
+    // focus moving on (Tab).
+    body.show(fn() { store.context_menu_kind.get() == "app" }, at_once=true, fn(am : view::View) -> Unit {
+      let mac = proto::keys_are_macos(ui::platform())
+      let run = fn(command : String) -> () -> Unit {
+        fn() {
+          store.close_context_menu()
+          (store.invoke)("executeCommand", json_obj_str("command", command))
+        }
+      }
+      let open_overlay = fn(intent : String) -> () -> Unit {
+        fn() {
+          store.close_context_menu()
+          (store.invoke)("openCommandOverlay", json_obj_overlay(intent, "all"))
+        }
+      }
+      // (a shortcut beside a row only where the sidebar is wide enough to keep its label whole)
+      let keys = fn(k : String) -> Option[() -> String] { Some(fn() { if am.window_w() >= 220.0 { k } else { "" } }) }
+      let _ = headless::menu(
+        am,
+        fn(panel : view::View, menu : headless::Menu) -> Unit {
+          let _ = panel.gap(view::Live::Is(1.0))
+          sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), trailing_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))
+          sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"))
+          sidebar_ctx_divider(panel)
+          sidebar_menu_item(menu, panel, fn() { "Find in Page" }, fn() { shell_ui::ICON_SEARCH }, run("find"), trailing_by=keys(proto::shortcut_mod_label(mac, "F")))
+          sidebar_menu_item(menu, panel, fn() { "Save Page As…" }, fn() { shell_ui::ICON_ARROW_DOWN }, run("savePage"), trailing_by=keys(proto::shortcut_mod_label(mac, "S")))
+          sidebar_ctx_divider(panel)
+          sidebar_menu_item(menu, panel, fn() { "History" }, fn() { shell_ui::ICON_CLOCK }, run("openHistory"))
+          sidebar_menu_item(menu, panel, fn() { "Downloads" }, fn() { shell_ui::ICON_DOWNLOAD }, run("openDownloads"))
+          sidebar_menu_item(menu, panel, fn() { "Bookmarks" }, fn() { shell_ui::ICON_BOOKMARK }, run("openBookmarks"))
+          sidebar_menu_item(menu, panel, fn() { "Extensions" }, fn() { shell_ui::ICON_ZAP }, run("openExtensions"))
+          sidebar_ctx_divider(panel)
+          sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"))
+          sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"))
+          sidebar_enter_menu(panel, root, store, menu_opener.v is Some((_, true)), fn() { menu.focus_first() })
+        },
+        label=fn() { "Zan Menu" },
+        roving=true,
+      )
+    })
+
+    // 6. All-Spaces Overflow Picker (virtualized via scrolls_reused so 16/32+ Spaces stay bounded < 64 fan-out).
+    body.show(fn() { store.context_menu_kind.get() == "spaces" }, at_once=true, fn(sm : view::View) -> Unit {
+      let sp_scroll = view::Scroll::new()
+      let active_sp_keyed : signals::Keyed[String] = signals::keyed()
+      sm.reacts(fn() { store.active_space_id.get() }, fn(cur_sp : String) -> Unit {
+        if cur_sp != "" {
+          active_sp_keyed.set([cur_sp])
+        } else {
+          active_sp_keyed.set([])
+        }
+      })
+      let sp_list_h = fn() -> Double {
+        let n = store.space_ids.get().length()
+        let raw = n.to_double() * 31.0
+        let cap = list_max_h()
+        if raw > cap { cap } else if raw < 30.0 { 30.0 } else { raw }
+      }
+      // Move by Space ID, including rows the virtual list has not mounted yet.
+      let requested : signals::Keyed[String] = signals::keyed()
+      let focus_space = fn(index : Int) -> Bool {
+        let ids = store.space_ids.untracked()
+        if index < 0 || index >= ids.length() { return false }
+        let y = index.to_double() * 31.0
+        let top = sp_scroll.drawn_now()
+        let height = sp_list_h()
+        if y < top {
+          sp_scroll.put(y)
+        } else if y + 30.0 > top + height {
+          sp_scroll.put(y + 30.0 - height)
+        }
+        requested.set([ids[index]])
+        true
+      }
+      sm.on_focused_key(fn(k) {
+        if !sm.focused() || k.mods != 0 { return false }
+        if k.code == ui::key_code_up { return focus_space(store.space_ids.untracked().length() - 1) }
+        k.code == ui::key_code_down && focus_space(0)
+      }) |> ignore
+      let _ = sm
+      .height(view::Live::By(fn() { Some(sp_list_h()) }))
+      .clips(view::Live::Is(true))
+      .rigid()
+      let _ = sm.box(fn(vp : view::View) -> Unit {
+        let _ = vp
+        .scrolls_reused(
+          sp_scroll,
+          fn() { store.space_ids.get() },
+          fn(row_host : view::View, sid_by : () -> String) -> Unit {
+            sidebar_ctx_row(
+              row_host,
+              fn() {
+                let sid = sid_by()
+                if sid == "" { "" } else { store.space_signal(sid).get().name }
+              },
+              fn() { shell_ui::ICON_LAYERS },
+              fn() {
+                let sid = signals::untracked(sid_by)
+                store.close_context_menu()
+                if sid != "" {
+                  handle_sidebar_intent(store, shell_ui::ShellIntent::SelectSpace(sid))
+                }
+              },
+              trailing_by=Some(fn() {
+                let sid = sid_by()
+                if sid != "" && active_sp_keyed.has(sid) { "✓" } else { "" }
+              }),
+              a11y_by=Some(fn() {
+                let sid = sid_by()
+                if sid == "" { "Space" } else { "Space " + store.space_signal(sid).get().name }
+              }),
+            )
+            row_host.reacts(fn() { requested.has(sid_by()) }, fn(wanted) {
+              if wanted && row_host.tree.first_focusable_in(row_host.id()) is Some(id) &&
+                  row_host.tree.view_of(id) is Some(button) && button.ask_focus(visible=true) {
+                requested.remove(sid_by())
+              }
+            }, at_start=true)
+            row_host.on_focused_key(fn(k) {
+              if k.mods != 0 || (k.code != ui::key_code_down && k.code != ui::key_code_up) { return false }
+              let ids = store.space_ids.untracked()
+              let current = sid_by()
+              for i, id in ids {
+                if id == current {
+                  let step = if k.code == ui::key_code_down { 1 } else { -1 }
+                  return focus_space((i + step + ids.length()) % ids.length())
+                }
+              }
+              false
+            }) |> ignore
+          },
+          est=30.0,
+          gap=1.0,
+          slop=ui::touch_slop(),
+        )
+        .fill()
+      })
+      sidebar_enter_menu(sm, root, store, menu_opener.v is Some((_, true)), fn() { focus_space(0) })
+    })
+
+    // 3. Unloaded Saved Folder Bookmark Context Menu
+    body.show(fn() { store.context_menu_kind.get() == "fitem" }, at_once=true, fn(im : view::View) -> Unit {
+      let _ = im.gap(view::Live::Is(1.0))
+      let get_url = fn() -> String {
+        match sidebar_find_fitem(store, store.context_menu_target_id.get()) {
+          Some((_, u)) => u
+          None => ""
+        }
+      }
+      sidebar_ctx_row(
+        im,
+        fn() { "Open Tab" },
+        fn() { shell_ui::ICON_EXTERNAL },
+        fn() {
+          let u = signals::untracked(get_url)
+          store.close_context_menu()
+          if u != "" {
+            (store.invoke)("createTab", json_obj_str("url", u))
+          }
+        },
+      )
+      im.show(fn() { sidebar_url_is_copyable(get_url()) }, at_once=true, fn(cp_w : view::View) -> Unit {
+        sidebar_ctx_row(
+          cp_w,
+          fn() { "Copy URL" },
+          fn() { shell_ui::ICON_COPY },
+          fn() {
+            let u = signals::untracked(get_url)
+            if sidebar_url_is_copyable(u) {
+              (store.invoke)("copyText", json_obj_str2("text", u, "toast", "Copied current URL!"))
+            }
+            store.close_context_menu()
+          },
+        )
+      })
+    })
+  }))
 }
 
 fn build_sidebar_footer(sb : view::View, store : SidebarStore) -> Unit {
@@ -2116,7 +1558,6 @@ fn zan_foot_btn(
         store.close_context_menu()
         return
       }
-      store.active_folder_menu_id.set("")
       store.extensions_menu_open.set(false)
       // (as a tab's right-click does: no inline creator or drawer stays open under the menu)
       zan_close_inline_creators(store)
@@ -2263,7 +1704,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
       build_sidebar_folder_slots(sb, store)
     }),
-    on_tab_context: Some(fn(raw_id : String, button : view::View) -> Unit {
+    on_tab_context: Some(fn(raw_id : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
       let next_kind = if raw_id.starts_with("fitem:") {
         "fitem"
       } else {
@@ -2280,16 +1721,19 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         store.close_context_menu()
         return
       }
-      store.active_folder_menu_id.set("")
       store.extensions_menu_open.set(false)
       store.archive_drawer_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
-      if next_kind == "tab" { menu_opener.v = Some((button.id(), false)) }
-      let (_, y, _, _) = button.placed_window_now()
-      store.context_menu_anchor_y.set(y)
+      if next_kind == "tab" { menu_opener.v = Some((button.id(), by_keys)) }
+      let (_, row_y, _, _) = button.placed_window_now()
+      store.context_menu_anchor_x.set(m.wx)
+      store.context_menu_anchor_y.set(if next_kind == "tab" { m.wy } else { row_y })
       store.context_menu_target_id.set(raw_id)
       store.context_menu_kind.set(next_kind)
+    }),
+    context_holds_button: Some(fn(id) {
+      menu_opener.v is Some((opener, true)) && opener == id && store.context_menu_kind.get() == "tab"
     }),
     on_favorite_context: Some(fn(fid : String, y : Double) -> Unit {
       if fid == "" {
@@ -2300,7 +1744,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         store.close_context_menu()
         return
       }
-      store.active_folder_menu_id.set("")
       store.extensions_menu_open.set(false)
       store.archive_drawer_open.set(false)
       zan_close_inline_creators(store)
@@ -2309,16 +1752,20 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.context_menu_target_id.set(fid)
       store.context_menu_kind.set("favorite")
     }),
-    on_folder_context: Some(fn(fid : String, _y : Double) -> Unit {
-      store.close_context_menu()
-      if store.active_folder_menu_id.untracked() == fid {
-        store.active_folder_menu_id.set("")
-      } else {
-        // Mutual exclusion: never stack inline creators / Archive tray with the folder strip.
-        zan_close_inline_creators(store)
-        store.archive_drawer_open.set(false)
-        store.active_folder_menu_id.set(fid)
+    on_folder_context: Some(fn(fid : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
+      if store.context_menu_kind.untracked() == "folder" && store.context_menu_target_id.untracked() == fid {
+        store.close_context_menu()
+        return
       }
+      zan_close_inline_creators(store)
+      store.extensions_menu_open.set(false)
+      store.archive_drawer_open.set(false)
+      store.context_menu_folders_open.set(false)
+      menu_opener.v = Some((button.id(), by_keys))
+      store.context_menu_anchor_x.set(m.wx)
+      store.context_menu_anchor_y.set(m.wy)
+      store.context_menu_target_id.set(fid)
+      store.context_menu_kind.set("folder")
     }),
     on_tab_count_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("command", "tabs"))
@@ -2329,7 +1776,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     on_more_spaces: Some(fn(button, by_keys) {
       if store.context_menu_kind.untracked() == "spaces" { store.close_context_menu(); return }
       menu_opener.v = Some((button.id(), by_keys))
-      store.active_folder_menu_id.set(""); store.extensions_menu_open.set(false); store.context_menu_folders_open.set(false)
+      store.extensions_menu_open.set(false); store.context_menu_folders_open.set(false)
       let wh = root.window_h()
       store.context_menu_anchor_y.set((if wh > 0.0 { wh } else { 800.0 }) - 260.0)
       store.context_menu_target_id.set(""); store.context_menu_kind.set("spaces")
@@ -2379,7 +1826,15 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
   )
   build_extensions_panel(root, store, extension_opener, dark_by=model.dark)
-  build_sidebar_context_menu(root, store, menu_opener)
+  let dismiss_context_menu = fn(escape : Bool) -> Unit {
+    let kind = store.context_menu_kind.untracked()
+    store.close_context_menu()
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "folder") &&
+        menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+      button.ask_focus(visible=visible) |> ignore
+    }
+  }
+  build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu)
   // Root Escape dismissal hierarchy for floating context menu and inline
   // sidebar sub-panels so pressing Escape closes them in LIFO order even when
   // focus is not inside a text input (while respecting IME preedit inside New
@@ -2388,30 +1843,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     if k.mods == 0 && k.code == ui::key_escape {
       let kind = store.context_menu_kind.untracked()
       if kind != "" {
-        if store.context_menu_folders_open.untracked() {
-          let folder_row_visible =
-            kind == "tab" &&
-            !store.is_off_the_record.untracked() &&
-            (match parse_tab_id_str(store.context_menu_target_id.untracked()) {
-              Some(tid) =>
-                match store.tab_by_id(tid) {
-                  Some(t) =>
-                    sidebar_url_is_copyable(t.url) &&
-                    (t.folder_id != "" || store.folder_ids.untracked().length() > 0)
-                  None => false
-                }
-              None => false
-            })
-          store.context_menu_folders_open.set(false)
-          if folder_row_visible {
-            return true
-          }
-        }
-        store.close_context_menu()
-        if (kind == "app" || kind == "spaces" || kind == "tab") &&
-            menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
-          button.ask_focus(visible=visible) |> ignore
-        }
+        context_menu_escape(store, kind, store.context_menu_target_id.untracked(), dismiss_context_menu)
         return true
       }
       if store.extensions_menu_open.untracked() {
@@ -2419,10 +1851,6 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         if extension_opener.v is Some((id, keys)) && root.tree.view_of(id) is Some(button) {
           button.ask_focus(visible=keys) |> ignore
         }
-        return true
-      }
-      if store.active_folder_menu_id.untracked() != "" {
-        store.active_folder_menu_id.set("")
         return true
       }
       if store.archive_drawer_open.untracked() {
