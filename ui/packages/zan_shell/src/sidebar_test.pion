@@ -297,13 +297,30 @@ test "native GPU overlay Command Palette & Settings pass Apple UI Light/Dark, ta
   debug_assert(calls.contains("activateTab:{\"id\":102}"), "Cmd+L Arrow Down + Enter activates highlighted tab 102")
   debug_assert(!calls.contains("navigate:{\"url\":\"example\"}"), "Cmd+L Arrow-selected Enter must not navigate")
 
-  // 4. Cmd+T (`intent=newTab`): empty Enter opens blank tab; Arrow Down + Enter activates highlighted tab!
+  // 4. Cmd+T (`intent=newTab`): empty Enter keeps the panel open; Arrow Down + Enter activates highlighted tab!
   calls.clear()
   store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":4,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
   t.draw()
+  // Ideographic space, NBSP and a mixture containing an em space.
+  for input in ["", "   ", "\u{3000}", "\u{a0}", " \u{2003}\u{a0}\u{3000}"] {
+    store.overlay_query_field.set(input)
+    t.draw()
+    calls.clear()
+    t.key(ui::key_enter)
+    debug_assert(calls.length() == 0, "blank Enter leaves suggestions open: " + calls.join(","))
+    debug_assert(store.overlay_query_field.focused(), "blank Enter retains address focus")
+  }
+  store.overlay_query_field.set("https://reading.example/")
+  t.draw()
+  calls.clear()
   t.key(ui::key_enter)
-  debug_assert(calls.contains("createTab:{}"), "empty Cmd+T Enter opens new tab")
-  debug_assert(calls.contains("overlayClose:{}"), "empty Cmd+T Enter closes overlay")
+  let mut created = 0
+  let mut closed = 0
+  for call in calls {
+    if call == "createTab:{\"url\":\"https://reading.example/\"}" { created += 1 }
+    if call == "overlayClose:{}" { closed += 1 }
+  }
+  debug_assert(created == 1 && closed == 1, "nonempty Enter creates and closes exactly once")
 
   calls.clear()
   store.apply_snapshot(parse_snapshot_json("{\"windowId\":\"win-1\",\"activeProfileId\":\"Default\",\"activeTabId\":101,\"activeUrl\":\"https://old.example/path\",\"topToolbarVisible\":false,\"sidebarWidth\":240,\"overlay\":{\"open\":true,\"seq\":41,\"intent\":\"newTab\",\"scope\":\"all\",\"initialQuery\":\"\"},\"tabs\":\{tabs_json}}"))
@@ -5633,7 +5650,7 @@ test "Zen CMD+T foundation: full-window centering, decoupled hover, same-len mat
   calls.clear()
   t.key(ui::key_code_enter)
   t.draw()
-  debug_assert(calls.contains("createTab:{}"), "Enter after overlayOnly reopen opens blank tab: " + calls.join(","))
+  debug_assert(calls.length() == 0, "empty Enter after reopen keeps the panel and original tab: " + calls.join(","))
 
   // 8. R1 P1: Settings open with unchanged overlay.seq, Profile A -> B MUST clear settings_filter draft & Undo history (while same-Profile typing keeps working).
   store.apply_snapshot(parse_snapshot_json(

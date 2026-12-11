@@ -468,7 +468,7 @@ int main(int argc, const char **argv) {
     }
 
     // Gate 10: Overlay user-path matrix (scope=tabs Enter -> activateTab & 0 navigate;
-    // Cmd+L prefilled URL select-all replace; empty Cmd+T -> createTab; VoiceOver AXPress on Reload & Settings!)
+    // Cmd+L prefilled URL select-all replace; empty Cmd+T stays open; VoiceOver AXPress on Reload & Settings!)
     const char *ovTabs =
         "{\"windowId\":\"A\",\"activeProfileId\":\"Default\",\"activeTabId\":11,"
         "\"topToolbarVisible\":false,\"sidebarWidth\":240,"
@@ -512,10 +512,21 @@ int main(int argc, const char **argv) {
     push(sidOv, ovCmdT, (uint32_t)strlen(ovCmdT));
     pump(0.20);
     int ctBefore = g_create_tab_count;
+    int closeBeforeEmpty = g_overlay_close_count;
     [vOv keyDown:ovRet];
     pump(0.15);
-    if (g_create_tab_count != ctBefore + 1) {
-      fprintf(stderr, "FAIL: Gate 10c — empty Cmd+T Enter did not createTab\n");
+    if (g_create_tab_count != ctBefore || g_overlay_close_count != closeBeforeEmpty) {
+      fprintf(stderr, "FAIL: Gate 10c — empty Cmd+T Enter created a tab or closed the overlay\n");
+      return 24;
+    }
+
+    // The same field must still accept a destination without reopening or refocusing.
+    [vOv insertText:@"https://reading.example/" replacementRange:NSMakeRange(NSNotFound, 0)];
+    pump(0.10);
+    [vOv keyDown:ovRet];
+    pump(0.15);
+    if (g_create_tab_count != ctBefore + 1 || g_overlay_close_count != closeBeforeEmpty + 1) {
+      fprintf(stderr, "FAIL: Gate 10c — typing a destination after empty Enter must create and close once\n");
       return 24;
     }
 
