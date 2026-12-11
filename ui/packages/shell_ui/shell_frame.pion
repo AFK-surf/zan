@@ -408,20 +408,12 @@ let SPLIT_DETENT : Double = 0.015
 /// Zen animates both folder faces independently of the timing of the child rows.
 let folder_icon_ease : (Double) -> Double = motion::cubic_bezier(0.42, 0.0, 0.0, 1.0)
 
-///| A row closing (a tab closed by its X, a folder's children as it closes) fades out over this long, from its first
-///| frame, so its text is never seen cut by the height closing under it: ms.
-pub let LIST_FADE_OUT_MS : Double = 80.0
-
-///| One frame: a row faded out is told to close this long after its fade ends, once that end is drawn.
 let LIST_FADE_FRAME_MS : Double = 16.0
 
 ///| A folder's chevron turned open: a quarter turn (radians), right to down.
 let FOLDER_CHEVRON_TURN : Double = 1.5707963267948966
 
-///| The tab a person closed by its X: its row fades out over LIST_FADE_OUT_MS, then the close is told as a transition
-///| (the row closing its way down the column, the rows below following). A row leaving down a column on a Move binds
-///| at rest (View::goes: "what it and what it holds bind at rest meanwhile"), so its fade is played before it leaves,
-///| never by reading View::going inside it. (Rows by tab id, each with how it fades and closes.)
+///| Mounted tab rows and their close action, for middle-click and hover controls.
 let tab_close_rows : signals::Ref[Array[(() -> String, view::View, () -> Unit)]] = signals::ref_new([])
 
 ///| The sidebar tab lists built now (the docked sidebar's, the drawer's), latest last.
@@ -443,11 +435,7 @@ pub fn shell_tab_list_transition(f : () -> Unit) -> Unit {
   }
 }
 
-///| How long a row closed by its X waits, faded out, for the close to be carried out before it comes back: ms.
-let TAB_CLOSE_ANSWER_MS : Double = 2000.0
-
-///| Closes tab `id` as the person's act by its X: its row fades out, then it closes its way (shell_shots' motion
-///| scene plays it so). Under reduced motion the row's close emits at once.
+///| Ask the host to close the tab. Its removal from the tab model drives the visual exit.
 pub fn shell_close_tab_by_pointer(id : String) -> Unit {
   let mut close : Option[() -> Unit] = None
   for r in tab_close_rows.v {
@@ -462,7 +450,7 @@ pub fn shell_close_tab_by_pointer(id : String) -> Unit {
 }
 
 ///| The middle mouse button went down: over a tab row (the one the pointer is in), that tab closes as its X closes it
-///| (the row fades out and the rows below follow it up), and the press is the shell's: true. Anywhere else false,
+///| and the press is the shell's: true. Anywhere else false,
 ///| the press left to what is under it.
 pub fn shell_middle_press() -> Bool {
   for r in tab_close_rows.v {
@@ -1373,10 +1361,6 @@ fn build_tab_row_by(
     let lift_t = shell_fade(slot, held, duration_ms=MO_KEY_MS)
     let home = motion::NodeWay::new(0.0)
     let home_from = view::ref_new((0.0, 0.0))
-    // (a row closed by its X: faded out first, then its close told as a transition, so the row closes its way already
-    // unseen and the rows below follow it up; under reduced motion, at once)
-    let fade_out = motion::NodeWay::new(0.0)
-    let closing = ui::ref_new(false)
     let sync_row_id = fn(next_id : String) -> Unit {
       let prev = bound_id.v
       if prev != next_id {
@@ -1386,8 +1370,6 @@ fn build_tab_row_by(
             _ => ()
           }
           // Reset transient per-row motion state when a pooled slot is recycled to another tab.
-          closing.v = false
-          fade_out.put(0.0)
           home.put(0.0)
           pressed.set(false)
         }
@@ -1399,29 +1381,8 @@ fn build_tab_row_by(
     }
     sync_row_id(item_untracked().id)
     slot.reacts(fn() { row_id_c.get() }, sync_row_id, at_start=false)
-    let fade_close = fn() -> Unit {
-      let id = item_untracked().id
-      if closing.v {
-        return
-      }
-      if ui::reduced_motion() {
-        emit(ShellIntent::CloseTab(id))
-        return
-      }
-      closing.v = true
-      shell_go(fade_out, slot, 1.0, LIST_FADE_OUT_MS)
-      // (a frame after the fade is over: what the row leaving down the column is drawn as is what was drawn last, as
-      // it binds at rest from then on, so that frame has drawn it wholly out)
-      let _ = slot.at_moment(slot.cause_at() + LIST_FADE_OUT_MS + LIST_FADE_FRAME_MS, fn() {
-        view::transition(within=parent, fn() { emit(ShellIntent::CloseTab(id)) })
-      })
-      // (a close the host never carried out (a tab it keeps): the row back once its answer would have come)
-      let _ = slot.at_moment(slot.cause_at() + LIST_FADE_OUT_MS + TAB_CLOSE_ANSWER_MS, fn() {
-        closing.v = false
-        shell_go(fade_out, slot, 0.0, MO_HOVER_MS)
-      })
-    }
-    tab_close_rows.v.push((fn() { item_untracked().id }, slot, fade_close))
+    let close = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
+    tab_close_rows.v.push((fn() { item_untracked().id }, slot, close))
     let _ = slot.owns(fn() {
       let cur = bound_id.v
       if cur != "" {
@@ -1446,8 +1407,8 @@ fn build_tab_row_by(
     shell_press(slot, fn() { pressed.get() && !held() }, sink=MO_ROW_PRESS_SINK)
     let _ = slot
     // (held, it is drawn as the lifted copy over the sidebar, `build_tab_drag_ghost`; its own place stays as the
-    // gap it left. Called off, it eases home from where it was let go. Closed by its X, it fades out first.)
-    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 - fade_out.shown(slot) } }))
+    // gap it left. Called off, it eases home from where it was let go.)
+    .alpha(view::Live::By(fn() { if held() { 0.0 } else { 1.0 } }))
     .offset(view::Live::By(fn() {
       if held() {
         (SP_0, SP_0)
@@ -1758,9 +1719,6 @@ fn build_tab_row_by(
       let _ = headless::button(
         close_wrap,
         fn() { "Close " + tab_title() },
-        // A pointer close fades the row out, then is told as a transition: the row closes its height down the
-        // column and the rows below follow it up, so the eye can follow the list (tab_close_rows). Cmd+W and every
-        // other close stay instant (not told as one).
         fn(_e) -> Unit {
           if !armed_at_down.v {
             armed_at_down.v = true
@@ -2561,6 +2519,55 @@ fn build_sidebar_contents(
       }
       out
     }
+    let ways : signals::KeyedList[String, SidebarTabWay] = signals::keyed_list()
+    let visible_items : Map[String, (view::NodeId, ShellTabItem)] = Map::new()
+    let visual_keys = signals::signal(signals::untracked(sidebar_list_keys))
+    let previous = ui::ref_new(visual_keys.untracked())
+    let previous_ids : signals::Ref[Option[Array[String]]] = ui::ref_new(signals::untracked(model.live_tab_ids))
+    let previous_scope = ui::ref_new(signals::untracked(fn() { (model.active_space_id(), model.favicon_scope()) }))
+    let refresh = fn() {
+      visual_keys.set(sidebar_keys_with_exits(signals::untracked(sidebar_list_keys), visual_keys.untracked(), ways))
+    }
+    scroll_host.reacts(fn() { (sidebar_list_keys(), model.live_tab_ids(), model.active_space_id(), model.favicon_scope()) },
+      fn(state) {
+        let (keys, live_ids, space, favicon_scope) = state
+        let same_scope = previous_scope.v == (space, favicon_scope)
+        if !ui::reduced_motion() && same_scope && previous_ids.v is Some(old_ids) && live_ids is Some(new_ids) {
+          let now : Map[String, Bool] = Map::new()
+          let was : Map[String, Bool] = Map::new()
+          for id in new_ids { now[id] = true }
+          for id in old_ids { was[id] = true }
+          let at = scroll_host.cause_at()
+          let last = previous.v.length() - 1
+          for i, key in previous.v {
+            if sidebar_live_tab_key(key) is Some(id) && !now.contains(id) && was.contains(id) &&
+              visible_items.get(key) is Some((_, item)) {
+              let (alpha, room) = match ways.peek(key) {
+                Some(way) => way.values(way.progress.value_at(at))
+                None => (1.0, 1.0)
+              }
+              sidebar_tab_way_start(scroll_host, key, ways, (alpha, room), (0.0, if i == last { room } else { 0.0 }), Some(item), refresh)
+            }
+          }
+          let last_new = keys.length() - 1
+          for i, key in keys {
+            if sidebar_live_tab_key(key) is Some(id) && !was.contains(id) && now.contains(id) {
+              let room = if i == last_new { 1.0 } else { 0.0 }
+              let from = match ways.peek(key) {
+                Some(way) => way.values(way.progress.value_at(at))
+                None => (0.0, room)
+              }
+              sidebar_tab_way_start(scroll_host, key, ways, from, (1.0, 1.0), None, fn() { () })
+            }
+          }
+        } else {
+          for key in ways.peek_keys() { ways.drop(key) }
+        }
+        previous.v = keys
+        previous_ids.v = live_ids
+        previous_scope.v = (space, favicon_scope)
+        refresh()
+      }, at_start=false)
     let sidebar_row_shape = fn(k : String) -> Int {
       if k.starts_with("t:") {
         0
@@ -2708,8 +2715,39 @@ fn build_sidebar_contents(
           },
           same=same_tab_item,
         )
-        let item_by = fn() -> ShellTabItem { item_memo.get() }
-        build_tab_row_by(row_host, item_by, model, emit, hooks, dr, indent=indent, list_scroll=in_sight, active_keyed=active_keyed_opt)
+        let row_way = fn() { ways.get(key_by()) }
+        let face_values = signals::computed(fn(_) -> (Double, Double) {
+          match row_way() {
+            Some(way) => way.values(way.progress.shown(row_host))
+            None => (1.0, 1.0)
+          }
+        })
+        let _ = row_host.height(view::Live::By(fn() { Some(SHELL_ROW_SLOT_H * face_values.get().1) }))
+        let last_key = ui::ref_new("")
+        let forget_item = fn() {
+          if visible_items.get(last_key.v) is Some((owner, _)) && owner == row_host.id() {
+            visible_items.remove(last_key.v)
+          }
+        }
+        row_host.reacts(fn() { (key_by(), item_memo.get()) }, fn(value) {
+          let (key, item) = value
+          if key != last_key.v { forget_item() }
+          last_key.v = key
+          if item.title != "" { visible_items[key] = (row_host.id(), item) }
+        })
+        let _ = row_host.owns(forget_item)
+        let _ = row_host.box(fn(face : view::View) -> Unit {
+          let _ = face
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(SP_2), None))
+          .height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
+          .alpha(view::Live::By(fn() { face_values.get().0 }))
+          .scale(view::Live::By(fn() { 0.95 + 0.05 * face_values.get().0 }), moves_besides=false)
+          .presses(view::Live::By(fn() { !(row_way() is Some(way) && way.leaving is Some(_)) }))
+          let item_by = fn() -> ShellTabItem {
+            if row_way() is Some(way) && way.leaving is Some(item) { item } else { item_memo.get() }
+          }
+          build_tab_row_by(face, item_by, model, emit, hooks, dr, indent=indent, list_scroll=in_sight, active_keyed=active_keyed_opt)
+        })
       } else if shape == 3 {
         let folder_memo = signals::computed_by(
           fn(_prev) -> ShellFolderItem {
@@ -2872,8 +2910,16 @@ fn build_sidebar_contents(
       let _ = vp
       .scrolls_reused(
         list_scroll,
-        sidebar_list_keys,
+        fn() { visual_keys.get() },
         make_sidebar_row,
+        comes=fn(k) { ways.peek(k) is None },
+        goes=fn(k) {
+          if sidebar_live_tab_key(k) is Some(id) && signals::untracked(model.live_tab_ids) is Some(ids) {
+            ids.contains(id)
+          } else {
+            true
+          }
+        },
         shape=sidebar_row_shape,
         reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,

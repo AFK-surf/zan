@@ -497,6 +497,13 @@ pub fn zan_store_to_shell_model(
     }
   })
   dark_c.set_broadcast(true)
+  let live_tab_ids = signals::computed(fn(_) -> Option[Array[String]] {
+    let snap = store.snapshot.get()
+    if !store.has_applied_snapshot.v { return None }
+    let ids : Array[String] = []
+    for tab in snap.tabs { ids.push(tab.id.to_string()) }
+    Some(ids)
+  })
   shell_ui::ShellModel::{
     url: active_url_fn,
     title: active_title_fn,
@@ -536,6 +543,7 @@ pub fn zan_store_to_shell_model(
     pinned_tabs: pinned_tabs_fn,
     folder_tabs: folder_tabs_fn,
     today_tab_ids: today_tab_ids_fn,
+    live_tab_ids: fn() { live_tab_ids.get() },
     tab_by_id: tab_by_id_fn,
     spaces: spaces_fn,
     active_space_id: eff_space_fn,

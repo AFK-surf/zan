@@ -1,0 +1,94 @@
+import "motion"
+import "signals"
+import "view"
+
+let TAB_ENTER_MS : Double = 120.0
+let TAB_CLOSE_MS : Double = 100.0
+let tab_presence_ease : (Double) -> Double = motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)
+
+struct SidebarTabWay {
+  progress : motion::NodeWay
+  from_alpha : Double
+  to_alpha : Double
+  from_room : Double
+  to_room : Double
+  leaving : Option[ShellTabItem]
+}
+
+fn SidebarTabWay::values(self : SidebarTabWay, progress : Double) -> (Double, Double) {
+  (
+    self.from_alpha + (self.to_alpha - self.from_alpha) * progress,
+    self.from_room + (self.to_room - self.from_room) * progress,
+  )
+}
+
+fn sidebar_live_tab_key(key : String) -> Option[String] {
+  if key.starts_with("t:") {
+    Some(key.slice(2, key.length()))
+  } else if key.starts_with("ft:") {
+    Some(key.slice(3, key.length()))
+  } else {
+    None
+  }
+}
+
+// Keep a closing face before the next surviving row in the existing scroll
+// list. Its allocated room shrinks while its full-size face fades and scales.
+fn sidebar_keys_with_exits(
+  keys : Array[String],
+  previous : Array[String],
+  ways : signals::KeyedList[String, SidebarTabWay],
+) -> Array[String] {
+  let present : Map[String, Bool] = Map::new()
+  for key in keys { present[key] = true }
+  let before : Map[String, Array[String]] = Map::new()
+  let mut next = ""
+  for let mut i = previous.length() - 1; i >= 0; i -= 1 {
+    let key = previous[i]
+    if present.contains(key) {
+      next = key
+    } else if ways.peek(key) is Some(way) && way.leaving is Some(_) {
+      match before.get(next) {
+        Some(group) => group.push(key)
+        None => before[next] = [key]
+      }
+    }
+  }
+  let merged : Array[String] = []
+  let push_exits = fn(k : String) {
+    if before.get(k) is Some(group) {
+      for let mut i = group.length() - 1; i >= 0; i -= 1 {
+        merged.push(group[i])
+      }
+    }
+  }
+  for key in keys {
+    push_exits(key)
+    merged.push(key)
+  }
+  push_exits("")
+  merged
+}
+
+fn sidebar_tab_way_start(
+  host : view::View,
+  key : String,
+  ways : signals::KeyedList[String, SidebarTabWay],
+  from : (Double, Double),
+  to : (Double, Double),
+  item : Option[ShellTabItem],
+  done : () -> Unit,
+) -> Unit {
+  let progress = motion::NodeWay::new(0.0)
+  let ms = if item is Some(_) { TAB_CLOSE_MS } else { TAB_ENTER_MS }
+  progress.go(host, 1.0, shell_spec(ms, ease=tab_presence_ease))
+  ways.put(key, SidebarTabWay::{
+    progress, from_alpha: from.0, to_alpha: to.0, from_room: from.1, to_room: to.1, leaving: item,
+  })
+  let _ = host.at_moment(progress.end(), fn() {
+    if ways.peek(key) is Some(current) && physical_equal(current.progress, progress) {
+      ways.drop(key)
+      done()
+    }
+  })
+}
