@@ -3418,8 +3418,9 @@ pub fn build_omnibox_palette(
                       PaletteRowSpec::{
                         label: fn() { row_sig.get().title },
                         title: fn() { row_sig.get().title },
+                        // (Zen's `Title — x.com/home`: the site and its path, no scheme or `www.`)
                         detail: fn() {
-                          if is_tab() || is_glyph() { "" } else { shell_url_parts(row_sig.get().subtitle).0 }
+                          if is_tab() || is_glyph() { "" } else { let (host, rest) = shell_url_parts(row_sig.get().subtitle); let shown = host + rest; if shown == "" { "" } else { "— " + shown } }
                         },
                         action: fn() { omnibox_row_action(kind(), is_sel()) },
                         // A command row (Cmd+K's catalog) shows its shortcut, as in the Command Bar.
