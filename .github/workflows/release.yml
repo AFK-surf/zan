@@ -258,6 +258,16 @@ jobs:
           rm -f "${RUNNER_TEMP}/zan-devid.provisionprofile"
           bash scripts/release/configure-afk-signing.sh cleanup
 
+      - name: Unpack candidate app for the native UI gate
+        timeout-minutes: 2
+        run: tar -xzf "dist/darwin-arm64/Zan-${ZAN_VERSION}-darwin-arm64.tar.gz" -C "$RUNNER_TEMP"
+
+      - name: Verify packaged browser profile actions
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          package: ${{ runner.temp }}/Zan.app
+
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -449,6 +459,16 @@ jobs:
           if (Test-Path (Join-Path $smokeDir "app-$($env:ZAN_VERSION)\zan-shell")) {
             throw "Unexpected legacy zan-shell directory found in native GPU package"
           }
+      - name: Verify packaged browser profile actions
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+        with:
+          package: ${{ runner.temp }}/zan-nsis-smoke/app-${{ env.ZAN_VERSION }}/chrome.exe
+
+      - name: Verify silent uninstall
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP "zan-nsis-smoke"
           Write-Host "Uninstalling silently from $smokeDir ..."
           $uninst = Join-Path $smokeDir "Uninstall.exe"
           & cmd /c """$uninst"" /S _?=$smokeDir"
@@ -574,6 +594,10 @@ jobs:
               exit 1
             fi
           done
+          jq -e '[.jobs[] | select(.name == "macOS arm64 (Native GPU UI + DMG + AFK Signing)" or
+            .name == "Windows x64 (Native GPU UI + Installer + Portable Zip)") |
+            any(.steps[]; .name == "Verify packaged browser profile actions" and .conclusion == "success")]
+            | length == 2 and all' <<< "$JOBS_JSON" >/dev/null
           for REQ_STEP in \
             "Import AFK Developer ID signing keychain" \
             "Package, sign, and notarize Zan.app & Zan.dmg"; do

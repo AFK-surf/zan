@@ -9,6 +9,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const windowsInput = fileURLToPath(new URL("../../ui/scripts/real_browser/windows.py", import.meta.url));
 
 const MAC_AX_SRC = String.raw`
 #import <ApplicationServices/ApplicationServices.h>
@@ -321,6 +324,12 @@ export function listNativeAxNodes(pid, opts = {}) {
     return out ? JSON.parse(out) : [];
   }
   if (process.platform === "win32") {
+    if (opts.python && !hwnd) {
+      const out = execFileSync(opts.python, [windowsInput, String(pid), windowTitle], {
+        encoding: "utf8", timeout: 10000, windowsHide: true,
+      });
+      return JSON.parse(out).map(title => ({ title }));
+    }
     const out = runWinUia("list", pid, "", { windowTitle, hwnd }).trim();
     if (!out) return [];
     const parsed = JSON.parse(out);
@@ -343,6 +352,12 @@ export function pressNativeAxLabel(pid, exactLabel, opts = {}) {
     return;
   }
   if (process.platform === "win32") {
+    if (opts.python && !hwnd) {
+      execFileSync(opts.python, [windowsInput, String(pid), windowTitle, exactLabel], {
+        timeout: 10000, windowsHide: true,
+      });
+      return;
+    }
     runWinUia("press", pid, exactLabel, { windowTitle, hwnd });
     return;
   }

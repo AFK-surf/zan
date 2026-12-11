@@ -6,10 +6,13 @@ on:
       - "updater/**"
       - "installer/**"
       - "ui/**"
+      - "engine-manifest.json"
+      - ".github/actions/real-browser/**"
       - "engine/scripts/**"
       - "engine/overlay/**"
       - "scripts/release/**"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/release.yml"
       - ".github/scripts/ensure-win-unzip.sh"
       - ".github/scripts/test-ensure-win-unzip.sh"
       - ".github/scripts/ci-prune-caches.sh"
@@ -20,10 +23,13 @@ on:
       - "updater/**"
       - "installer/**"
       - "ui/**"
+      - "engine-manifest.json"
+      - ".github/actions/real-browser/**"
       - "engine/scripts/**"
       - "engine/overlay/**"
       - "scripts/release/**"
       - ".github/workflows/ci.yml"
+      - ".github/workflows/release.yml"
       - ".github/scripts/ensure-win-unzip.sh"
       - ".github/scripts/test-ensure-win-unzip.sh"
       - ".github/scripts/ci-prune-caches.sh"
@@ -45,6 +51,7 @@ jobs:
       updater: ${{ steps.filter.outputs.updater }}
       installer: ${{ steps.filter.outputs.installer }}
       ui: ${{ steps.filter.outputs.ui }}
+      browser: ${{ steps.filter.outputs.browser }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,9 +64,15 @@ jobs:
             echo "updater=true" >> "$GITHUB_OUTPUT"
             echo "installer=true" >> "$GITHUB_OUTPUT"
             echo "ui=true" >> "$GITHUB_OUTPUT"
+            echo "browser=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")"
+          if echo "${CHANGED}" | grep -qE '^(engine-manifest\.json|engine/scripts/e2e-|ui/packages/(zan_shell|shell_ui)/|ui/scripts/real_browser/|\.github/(actions/real-browser/|workflows/(ci|release)\.yml))'; then
+            echo "browser=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "browser=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "Changed files:"
           echo "${CHANGED}"
           if echo "${CHANGED}" | grep -qE '^(updater/|installer/|engine/scripts/|engine/overlay/|scripts/release/|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
@@ -72,7 +85,7 @@ jobs:
           else
             echo "installer=false" >> "$GITHUB_OUTPUT"
           fi
-          if echo "${CHANGED}" | grep -qE '^(ui/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
+          if echo "${CHANGED}" | grep -qE '^(ui/|engine-manifest\.json|engine/scripts/(sync-engine\.mjs|e2e-)|\.github/workflows/release\.yml|\.github/actions/real-browser/|engine/overlay/chrome/browser/ui/zan/(zan_invar|zan_overlay_widget|zan_shell_view|zan_profile_gate|zan_shared_store|zan_window_group|zan_hooks|zan_atc)|\.github/workflows/ci\.yml|\.github/scripts/(test-)?(ensure-win-unzip|ci-prune-caches)\.sh)'; then
             echo "ui=true" >> "$GITHUB_OUTPUT"
           else
             echo "ui=false" >> "$GITHUB_OUTPUT"
@@ -935,6 +948,11 @@ jobs:
           chmod +x "$PIONC" "$PION_QBE"
           bash ui/scripts/verify-native-ui.sh
 
+      - name: Run real browser profile cases
+        if: needs.changes.outputs.browser == 'true'
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
+
       - name: Save macOS Pion CAS (main only)
         id: pion-cas-save
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
@@ -1128,6 +1146,11 @@ jobs:
             )
             exit /b %RC%
           )
+
+      - name: Run real browser profile cases
+        if: needs.changes.outputs.browser == 'true'
+        timeout-minutes: 3
+        uses: ./.github/actions/real-browser
 
       - name: Save Windows Pion CAS (main only)
         id: pion-cas-save
