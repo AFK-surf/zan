@@ -88,6 +88,52 @@ constexpr bool ShouldPrunePlaceholderOnInsert(
   return !inserted_is_placeholder && has_existing_placeholder;
 }
 
+// Single-source-of-truth visibility decision for a ContentsWebView inside
+// `MultiContentsView::SyncZanInsetFrameVisuals`:
+// - While `host_hidden_by_route_d` is true (a Route D member Profile is active
+//   over this Host), NEVER un-hide the Host ContentsWebView even if the Host
+//   receives a background real tab or in-place navigation.
+// - Otherwise, hide when the WebContents is the invisible empty placeholder,
+//   and show when a real WebContents is attached and currently hidden.
+enum class EmptyContentsVisibilityOp {
+  kNoChange,
+  kHide,
+  kShow,
+};
+
+constexpr EmptyContentsVisibilityOp DecideEmptyContentsVisibilityOp(
+    bool shell_enabled,
+    bool is_normal_type,
+    bool has_web_contents,
+    bool active_is_placeholder,
+    bool currently_visible,
+    bool host_hidden_by_route_d) noexcept {
+  if (host_hidden_by_route_d) {
+    return (has_web_contents && currently_visible)
+               ? EmptyContentsVisibilityOp::kHide
+               : EmptyContentsVisibilityOp::kNoChange;
+  }
+  const bool want_hidden =
+      shell_enabled && is_normal_type && active_is_placeholder;
+  if (want_hidden) {
+    return currently_visible ? EmptyContentsVisibilityOp::kHide
+                             : EmptyContentsVisibilityOp::kNoChange;
+  }
+  if (!currently_visible && has_web_contents) {
+    return EmptyContentsVisibilityOp::kShow;
+  }
+  return EmptyContentsVisibilityOp::kNoChange;
+}
+
+// Single-source-of-truth decision for `ZanWindowGroup::SetHostContentVisible(true)`:
+// when switching back from a Route D member to the Host, skip `SetVisible(true)`
+// on any unbound empty slot (`wc == nullptr`) or empty placeholder WebView.
+constexpr bool ShouldShowHostWebViewOnRouteDRestore(
+    bool has_web_contents,
+    bool web_view_is_placeholder) noexcept {
+  return has_web_contents && !web_view_is_placeholder;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_EMPTY_TAB_POLICY_H_

@@ -38,6 +38,7 @@ POLICY_HARNESS = r"""
 #include <cstdlib>
 #include <iostream>
 
+#include "zan_empty_tab_policy.h"
 #include "zan_inset_corner_policy.h"
 
 namespace {
@@ -588,6 +589,7 @@ def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
 #include <utility>
 #include <vector>
 
+#include "zan_empty_tab_policy.h"
 #include "zan_inset_corner_policy.h"
 
 using SkColor = uint32_t;
@@ -741,6 +743,9 @@ struct BrowserView {{
 
 struct ContentsWebView : views::View, content::WebContentsObserver {{
   bool background_visible = true;
+  bool visible_ = true;
+  bool GetVisible() const {{ return visible_; }}
+  void SetVisible(bool v) {{ visible_ = v; }}
   void SetWebContents(content::WebContents* wc) {{ Observe(wc); }}
   void SetBackgroundVisible(bool show) {{
     background_visible = show;
@@ -775,7 +780,15 @@ namespace zan {{
 inline bool g_shell_enabled = true;
 inline std::optional<uint32_t> g_space_color = 0xFF123456u;
 inline int g_unregister_calls = 0;
+inline const content::WebContents* g_empty_placeholder_wc = nullptr;
+inline bool g_host_hidden_by_route_d = false;
 bool IsShellEnabled() {{ return g_shell_enabled; }}
+bool IsEmptyPlaceholderTab(const content::WebContents* wc) {{
+  return wc != nullptr && wc == g_empty_placeholder_wc;
+}}
+bool IsHostContentHiddenByRouteD(const BrowserWindowInterface*) {{
+  return g_host_hidden_by_route_d;
+}}
 std::optional<uint32_t> GetFrameColorForBrowser(const BrowserWindowInterface*) {{
   return g_space_color;
 }}
@@ -963,6 +976,87 @@ int main() {{
   sync_now(false, true);
   check(bg.GetRoundedCorners() == gfx::RoundedCornersF(0.0f),
         "Exiting fullscreen re-squares MultiContentsBackgroundView");
+
+  // 5e. Single-source-of-truth empty-state visibility + Route D Host ownership:
+  // Basic hide/show + untouched null-WebContents inactive split container:
+  c0.cw.SetVisible(true);
+  c1.cw.SetWebContents(nullptr);
+  c1.cw.SetVisible(false);
+  zan::g_host_hidden_by_route_d = false;
+  zan::g_empty_placeholder_wc = &wc;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(), "Empty placeholder hides visible ContentsWebView");
+  check(!c1.cw.GetVisible(), "Null-WebContents inactive container stays untouched");
+  zan::g_empty_placeholder_wc = nullptr;
+  sync_now(false, true);
+  check(c0.cw.GetVisible(), "Exiting empty placeholder restores ContentsWebView");
+  check(!c1.cw.GetVisible(), "Null-WebContents inactive container still untouched");
+
+  // Forward order: Route D hides Host first -> Host becomes empty -> Host gets real tab:
+  zan::g_host_hidden_by_route_d = true;
+  c0.cw.SetVisible(false);
+  zan::g_empty_placeholder_wc = &wc;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(), "Forward order: Route D hidden Host stays hidden on empty placeholder");
+  zan::g_empty_placeholder_wc = nullptr;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(), "Forward order: Route D hidden Host stays hidden when Host gets real tab");
+
+  // Reverse order (R2 counterexample): Host hidden by empty gate FIRST ->
+  // switch to Member -> Host receives background real tab / in-place navigation
+  // while Member is still active -> Host MUST remain hidden!
+  zan::g_host_hidden_by_route_d = false;
+  c0.cw.SetVisible(true);
+  zan::g_empty_placeholder_wc = &wc;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(), "Reverse order: empty gate hides Host first");
+  // Switch to Member (SetHostContentVisible(false)):
+  zan::g_host_hidden_by_route_d = true;
+  // Background real tab / in-place navigation clears placeholder while Member active:
+  zan::g_empty_placeholder_wc = nullptr;
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(),
+        "Reverse order: Host MUST stay hidden while Member is active even after background real tab");
+
+  // Switch back to Host while Host is STILL empty -> SetHostContentVisible(true)
+  // skips placeholder -> subsequent real tab restores visibility immediately:
+  zan::g_empty_placeholder_wc = &wc;
+  zan::g_host_hidden_by_route_d = false;  // SetHostContentVisible(true) clears flag
+  if (zan::ShouldShowHostWebViewOnRouteDRestore(
+          c0.cw.web_contents() != nullptr,
+          zan::IsEmptyPlaceholderTab(c0.cw.web_contents()))) {{
+    c0.cw.SetVisible(true);
+  }}
+  check(!c0.cw.GetVisible(),
+        "Switch back to empty Host skips SetVisible(true) on placeholder");
+  sync_now(false, true);
+  check(!c0.cw.GetVisible(), "Empty Host stays hidden after SyncZanInsetFrameVisuals");
+  zan::g_empty_placeholder_wc = nullptr;  // User opens real tab in Host
+  sync_now(false, true);
+  check(c0.cw.GetVisible(), "Opening real tab in previously empty Host restores visibility");
+
+  // Split-view second pane appearing while Member is active MUST be hidden by
+  // SyncZanInsetFrameVisuals, and restored when switching back to Host:
+  content::WebContents wc_split;
+  zan::g_host_hidden_by_route_d = true;
+  c0.cw.SetVisible(false);
+  c1.cw.SetWebContents(&wc_split);
+  c1.cw.SetVisible(true);  // Default views::View visible_=true on newly bound slot
+  sync_now(true, true);
+  check(!c0.cw.GetVisible() && !c1.cw.GetVisible(),
+        "Newly populated split pane while Member is active MUST be hidden");
+  // Returning to Host restores BOTH populated split panes, while skipping unbound slots:
+  zan::g_host_hidden_by_route_d = false;
+  sync_now(true, true);
+  check(c0.cw.GetVisible() && c1.cw.GetVisible(),
+        "Returning to Host restores both populated split panes");
+  // Collapsing split view while Member is active leaves unbound slot hidden on restore:
+  c1.cw.SetWebContents(nullptr);
+  c1.cw.SetVisible(false);
+  check(!zan::ShouldShowHostWebViewOnRouteDRestore(
+            c1.cw.web_contents() != nullptr,
+            zan::IsEmptyPlaceholderTab(c1.cw.web_contents())),
+        "Route D restore skips unbound null-WebContents split slot");
 
   // 6. DestroyZanMcvState unregisters callback, detaches masks, and disconnects observers
   DestroyZanMcvState(&mcv);

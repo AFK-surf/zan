@@ -810,6 +810,78 @@ void TestWindowVariantsAndPinnedTabs() {
   }
 }
 
+// 6. Route D single-source-of-truth Host visibility ownership (forward order,
+//    reverse order with background real tab / in-place navigation, switch-back
+//    to empty Host skipping placeholder, and subsequent real-tab restore).
+void TestRouteDHostVisibilityOwnership() {
+  bool host_visible = true;
+  bool route_d_hidden = false;
+  auto sync_host = [&](bool has_wc, bool is_placeholder) {
+    const auto op = zan::DecideEmptyContentsVisibilityOp(
+        /*shell_enabled=*/true, /*is_normal_type=*/true, has_wc,
+        is_placeholder, host_visible, route_d_hidden);
+    if (op == zan::EmptyContentsVisibilityOp::kHide) {
+      host_visible = false;
+    } else if (op == zan::EmptyContentsVisibilityOp::kShow) {
+      host_visible = true;
+    }
+  };
+  auto set_host_content_visible = [&](bool visible, bool has_wc,
+                                      bool active_is_placeholder) {
+    route_d_hidden = !visible;
+    if (!visible) {
+      host_visible = false;
+    } else if (zan::ShouldShowHostWebViewOnRouteDRestore(
+                   has_wc, active_is_placeholder)) {
+      host_visible = true;
+    }
+  };
+
+  // 6a. Forward order: Route D hides Host first -> Host becomes empty -> gets real tab.
+  set_host_content_visible(/*visible=*/false, /*has_wc=*/true,
+                           /*active_is_placeholder=*/false);
+  assert(!host_visible && route_d_hidden);
+  sync_host(/*has_wc=*/true, /*is_placeholder=*/true);
+  assert(!host_visible);
+  sync_host(/*has_wc=*/true, /*is_placeholder=*/false);
+  assert(!host_visible);  // Member still active -> MUST stay hidden!
+
+  // 6b. Reverse order (R2 counterexample): Host hidden by empty gate FIRST ->
+  //     switch to Member -> Host receives background real tab / in-place promotion
+  //     while Member is still active -> Host MUST remain hidden!
+  set_host_content_visible(/*visible=*/true, /*has_wc=*/true,
+                           /*active_is_placeholder=*/false);
+  assert(host_visible && !route_d_hidden);
+  sync_host(/*has_wc=*/true, /*is_placeholder=*/true);
+  assert(!host_visible);
+  set_host_content_visible(/*visible=*/false, /*has_wc=*/true,
+                           /*active_is_placeholder=*/true);
+  assert(!host_visible && route_d_hidden);
+  sync_host(/*has_wc=*/true, /*is_placeholder=*/false);
+  assert(!host_visible);  // Member still active -> MUST stay hidden!
+
+  // 6c. Switch back to Host while Host is STILL empty -> SetHostContentVisible(true)
+  //     skips placeholder -> subsequent real tab restores visibility immediately.
+  set_host_content_visible(/*visible=*/true, /*has_wc=*/true,
+                           /*active_is_placeholder=*/true);
+  assert(!route_d_hidden && !host_visible);
+  sync_host(/*has_wc=*/true, /*is_placeholder=*/true);
+  assert(!host_visible);
+  sync_host(/*has_wc=*/true, /*is_placeholder=*/false);
+  assert(host_visible);
+
+  // 6d. Split-view second pane appearing while Member is active MUST be hidden,
+  //     and unbound null-WebContents slot MUST NOT be shown on restore.
+  route_d_hidden = true;
+  bool split_pane_visible = true;  // default views::View visible_=true
+  assert(zan::DecideEmptyContentsVisibilityOp(
+             /*shell_enabled=*/true, /*is_normal_type=*/true, /*has_wc=*/true,
+             /*active_is_placeholder=*/false, split_pane_visible,
+             route_d_hidden) == zan::EmptyContentsVisibilityOp::kHide);
+  assert(!zan::ShouldShowHostWebViewOnRouteDRestore(
+      /*has_web_contents=*/false, /*web_view_is_placeholder=*/false));
+}
+
 }  // namespace
 
 int main() {
@@ -818,9 +890,10 @@ int main() {
   TestAsyncBeforeUnloadFlows();
   TestGuardBoundaryAndInPlacePromotion();
   TestWindowVariantsAndPinnedTabs();
+  TestRouteDHostVisibilityOwnership();
   std::puts(
-      "empty_tab_policy_test: PASS (5 contract suites, CloseTabs + "
+      "empty_tab_policy_test: PASS (6 contract suites, CloseTabs + "
       "OnWindowClosing + async beforeunload + M160 guard/promotion + foreign "
-      "handle + WeakPtr<Browser> cleanup)");
+      "handle + WeakPtr<Browser> cleanup + Route D visibility ownership)");
   return 0;
 }
