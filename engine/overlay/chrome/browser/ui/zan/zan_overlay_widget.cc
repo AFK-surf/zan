@@ -1,5 +1,7 @@
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 
+#include "chrome/browser/ui/zan/zan_heartbeat.h"
+
 #include <algorithm>
 #include <map>
 #include <string>
@@ -551,6 +553,7 @@ void ZanOverlayWidget::EnsureWidget() {
   params.dont_show_in_taskbar = true;
 #endif
   widget_->Init(std::move(params));
+  heartbeat_ = HeartbeatWindow::Observe(widget_.get());
   widget_->SetVisibilityChangedAnimationsEnabled(false);
 
   ZanInvarLoader* loader = ZanInvarLoader::Get();

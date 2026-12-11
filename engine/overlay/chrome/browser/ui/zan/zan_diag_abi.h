@@ -14,7 +14,7 @@ typedef struct ZanDiagEvent {
   uint64_t sequence;
   int64_t duration_us;
   uint32_t kind;    // 1 browser, 2 GPU, 3 renderer.
-  uint32_t phase;   // 1 pending, 2 recovered, 3 invalidated.
+  uint32_t phase;   // 2 recovered; other browser-event phases are ignored.
   uint32_t action;  // Same closed enum as local frame records.
   uint32_t frame_count;
   ZanDiagFrame frames[32];
@@ -26,6 +26,8 @@ typedef void (*zan_diag_setup_fn)(const char* crash_dir_utf8,
                                   uint32_t capabilities);
 // Called on the watchdog sequence. No Pion or UI code may run on this path.
 typedef void (*zan_diag_event_fn)(const ZanDiagEvent* event);
+// A separate symbol keeps the original event layout valid for older UI packages.
+typedef void (*zan_diag_heartbeat_fn)(const ZanDiagEvent*, int64_t previous_ack_gap_us, int64_t previous_ack_utc_ms);
 // A single numeric scene hint, safe to query from any thread.
 typedef uint32_t (*zan_diag_action_fn)(void);
 #endif

@@ -1773,6 +1773,7 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     RebindActiveSecurityObserver();
   }
   if (selection.active_tab_changed()) {
+    ZanInvarLoader::Get()->MarkAction(1);
     RebindActiveSecurityObserver();
   }
   if (selection.active_tab_changed() && selection.new_contents) {

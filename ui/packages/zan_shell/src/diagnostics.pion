@@ -29,6 +29,7 @@ fn diagnostic_attach(wid : Int, kind : String) -> Unit {
 }
 
 fn diagnostic_mark(s : FrameSurface, action : Int) -> Unit {
+  frame_log::mark(action)
   s.action = action
   s.action_at = hostapi::now()
 }

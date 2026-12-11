@@ -23,7 +23,9 @@
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_frame_spacing.h"
+#include "chrome/browser/ui/zan/zan_heartbeat.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_invar_loader.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
 #include "chrome/browser/ui/zan/zan_peek_widget.h"
@@ -261,6 +263,8 @@ void ZanShellView::OnCopyCurrentUrlVerified(std::u16string expected,
 bool ZanShellView::ShowCommandOverlay(const std::string& intent,
                                       const std::string& scope,
                                       const std::string& initial_query) {
+  if (intent == "settings" || intent == "command")
+    ZanInvarLoader::Get()->MarkAction(intent == "settings" ? 6 : 7);
   return overlay_ && overlay_->ShowFromHost(intent, scope, initial_query);
 }
 
@@ -363,6 +367,7 @@ bool ZanShellView::ResizeSidebarToWidth(int width) {
   if (current_width <= 0) {
     return false;
   }
+  ZanInvarLoader::Get()->MarkAction(4);
   resize_delegate_->OnResize(width - current_width, /*done_resizing=*/true);
   return true;
 }
@@ -506,6 +511,7 @@ void ZanShellView::VisibilityChanged(views::View* /*starting_from*/,
 
 void ZanShellView::AddedToWidget() {
   views::View::AddedToWidget();
+  heartbeat_ = HeartbeatWindow::Observe(GetWidget());
   if (invar_sidebar_) {
     if (!invar_sidebar_->OnAddedToWidget()) {
       if (overlay_) {
@@ -531,6 +537,7 @@ void ZanShellView::AddedToWidget() {
 }
 
 void ZanShellView::RemovedFromWidget() {
+  heartbeat_.reset();
 #if BUILDFLAG(IS_WIN)
   win_texture_probe_.reset();
   win_flyout_texture_active_ = false;
