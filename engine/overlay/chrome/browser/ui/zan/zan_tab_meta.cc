@@ -56,7 +56,7 @@ void PopulateTabMeta(content::WebContents* wc, base::DictValue& entry) {
     return;
   }
   auto& nav = wc->GetController();
-  entry.Set("canGoBack", nav.CanGoBack());
+  entry.Set("canGoBack", chrome::CanGoBack(wc));
   entry.Set("canGoForward", nav.CanGoForward());
   entry.Set("audible", wc->IsCurrentlyAudible());
   entry.Set("muted", wc->IsAudioMuted());

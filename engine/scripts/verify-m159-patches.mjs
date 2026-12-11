@@ -22,7 +22,7 @@ for (let i = 0; i < cliArgs.length; i++) {
   }
 }
 const repoDir = path.resolve(positionalRepo || defaultRepoDir);
-const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 28);
+const MAX_PATCHED_FILES = Number(process.env.ZAN_MAX_PATCHED_FILES || 31);
 
 const applyScript = path.join(repoDir, "engine/scripts/apply-patches.mjs");
 const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, "engine-manifest.json"), "utf8"));

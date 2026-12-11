@@ -1967,14 +1967,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
 
   if (method == "createTab") {
     const std::string* url = params.FindString("url");
-    if (url && !url->empty()) {
-      chrome::AddTabAt(active_browser,
-                       ResolveNavUrl(active_browser->GetProfile(), *url).url,
-                       -1, true);
-    } else {
-      ScopedBypassShortcutIntercept bypass;
-      chrome::ExecuteCommand(active_browser, IDC_NEW_TAB);
-    }
+    const GURL target = url && !url->empty()
+                            ? ResolveNavUrl(active_browser->GetProfile(), *url).url
+                            : GURL();
+    chrome::AddTabAt(active_browser, target, model->IndexOfFirstNonPinnedTab(),
+                     true);
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;
   }
@@ -3649,7 +3646,7 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           active_tab_id = tab_id;
           active_url = url;
           split_active = in_split;
-          can_go_back = wc->GetController().CanGoBack();
+          can_go_back = chrome::CanGoBack(wc);
           can_go_forward = wc->GetController().CanGoForward();
           base::DictValue sec = GetSiteSecurityInfo(wc);
           if (const std::string* lvl = sec.FindString("securityLevel")) {

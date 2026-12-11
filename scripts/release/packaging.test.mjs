@@ -149,7 +149,7 @@ test("Stage 3C-2 completely removed tracked legacy React shell/ and WebUI C++ re
   const patchedFiles = [...applySrc.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
   assert.ok(!patchedFiles.includes("chrome/browser/ui/webui/chrome_web_ui_configs.cc"), "chrome_web_ui_configs.cc WebUI patch must be removed");
   assert.ok(!patchedFiles.includes("chrome/browser/ui/webui/BUILD.gn"), "chrome/browser/ui/webui/BUILD.gn WebUI patch must be removed");
-  assert.ok(patchedFiles.length <= 28, `Expected <= 28 authorized upstream patches, got ${patchedFiles.length}`);
+  assert.ok(patchedFiles.length <= 31, `Expected <= 31 authorized upstream patches, got ${patchedFiles.length}`);
 });
 
 test("zan_switches.cc marker survives real -O2 compilation (arm64/host) via external linkage + base::debug::Alias", () => {

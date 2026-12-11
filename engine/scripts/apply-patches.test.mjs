@@ -16,6 +16,9 @@ const APPLY_PATCH_MARKERS = Object.fromEntries(
 );
 
 const ALREADY_PATCHED_STUBS = {
+  "chrome/browser/ui/tabs/tab_strip_model.h": "// ZAN_TAB_LIFECYCLE\n",
+  "chrome/browser/ui/navigator/browser_navigator.cc": "// ZAN_RELATED_TAB\n",
+  "chrome/browser/ui/browser_commands.cc": "// ZAN_BACK_WITHOUT_HISTORY\n",
   "chrome/browser/ui/browser_tabrestore.cc": "// ZAN_BIND_RESTORED_TAB\n",
   "chrome/browser/sessions/session_service_base.cc": "// ZAN_REBUILD_SESSION_PLACEMENT\n",
   "chrome/browser/sessions/session_restore.cc": "// ZAN_READ_SESSION_PLACEMENT\n",
@@ -1849,24 +1852,7 @@ test("session journal rebuild and restore cover native window and per-tab extra 
   }
 });
 
-test("tab_strip_model.cc CloseTabs + tabs/BUILD.gn patches are cold-applicable and 2x idempotent", () => {
-  const tabsBuildGn = `  source_set("tab_strip_impl") {
-    sources = [
-      "tab_close_types_data.cc",
-      "tab_strip_model.cc",
-      "tab_strip_model_delegate.cc",
-      "tab_strip_model_selection_state.cc",
-      "tab_strip_model_stats_recorder.cc",
-      "tab_strip_prefs.cc",
-      "tab_strip_scrubbing_metrics.cc",
-    ]
-
-    deps = [
-      ":tab_group",
-    ]
-  }
-`;
-  const tabStripModelCc = `#include "chrome/browser/ui/tabs/tab_strip_model.h"
+const CLOSE_TABS_MODEL = `#include "chrome/browser/ui/tabs/tab_strip_model.h"
 
 void TabStripModel::ExecuteCloseTabs(
     base::RepeatingCallback<std::vector<tabs::TabHandle>()> get_tabs_to_close,
@@ -1905,7 +1891,35 @@ void TabStripModel::CloseTabs(base::span<content::WebContents* const> items,
     }
   }
 }
+  OnActiveTabChanged(selection);
+  for (WebContents* contents : items) {
+    const int index = GetIndexOfWebContents(contents);
+  }
+  const bool removed_tab_is_split = tab_to_remove->IsSplit();
+  if (removed_tab_is_split) {
+    next_selected_index = first_split_index;
+  }
 `;
+
+test("tab_strip_model.cc CloseTabs + tabs/BUILD.gn patches are cold-applicable and 2x idempotent", () => {
+  const tabsBuildGn = `      "tab_strip_model_stats_recorder.h",
+  source_set("tab_strip_impl") {
+    sources = [
+      "tab_close_types_data.cc",
+      "tab_strip_model.cc",
+      "tab_strip_model_delegate.cc",
+      "tab_strip_model_selection_state.cc",
+      "tab_strip_model_stats_recorder.cc",
+      "tab_strip_prefs.cc",
+      "tab_strip_scrubbing_metrics.cc",
+    ]
+
+    deps = [
+      ":tab_group",
+    ]
+  }
+`;
+
   const startupCreator = `#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
 
 void StartupBrowserCreatorImpl::DetermineURLsAndLaunch() {
@@ -1933,7 +1947,7 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser() {
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
     "chrome/browser/ui/tabs/BUILD.gn": tabsBuildGn,
-    "chrome/browser/ui/tabs/tab_strip_model.cc": tabStripModelCc,
+    "chrome/browser/ui/tabs/tab_strip_model.cc": CLOSE_TABS_MODEL,
   });
   try {
     runApply(dir);
@@ -1947,11 +1961,59 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser() {
     assert.ok(t1.includes("zan::IsEmptyPlaceholderTab(GetWebContentsAt(ph_idx))"));
     assert.ok(!t1.includes("AutoReset"), "must never reset reentrancy_guard_");
     assert.ok(g1.includes("ZAN_TAB_STRIP_IMPL_ZAN_HOOKS_V1"));
-    assert.ok(g1.includes('"//chrome/browser/ui/zan:zan_hooks"'));
+    assert.equal(g1.split('"//chrome/browser/ui/zan:zan_hooks"').length - 1, 1);
+    assert.match(g1, /"zan_tab_lifecycle\.cc"/);
+    assert.match(g1, /"zan_tab_lifecycle\.h"/);
+    assert.match(t1, /zan_lifecycle_\.ClosingBatch\(items\)/);
 
     runApply(dir);
     assert.strictEqual(fs.readFileSync(path.join(dir, "chrome/browser/ui/tabs/tab_strip_model.cc"), "utf8"), t1);
     assert.strictEqual(fs.readFileSync(path.join(dir, "chrome/browser/ui/tabs/BUILD.gn"), "utf8"), g1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("native lifecycle hooks preserve explicit position, selected tabs, split successors and normal back history", () => {
+  const model = "chrome/browser/ui/tabs/tab_strip_model.cc";
+  const navigator = "chrome/browser/ui/navigator/browser_navigator.cc";
+  const commands = "chrome/browser/ui/browser_commands.cc";
+  const dir = createFixtureTree({
+    ...APPLY_PATCH_MARKERS,
+    [model]: CLOSE_TABS_MODEL,
+    [navigator]: `  if (!params->source_contents && params->browser) {
+    params->source_contents = selected;
+  }
+      // The navigation should insert a new tab into the target Browser.
+      strip->AddTab(std::move(tab_to_insert), params->tabstrip_index);`,
+    [commands]: `bool CanGoBack(content::WebContents* web_contents) {
+  return chromium_can_go_back;
+}
+  // If no regular back navigation, check for back-to-opener.
+void GoBack(BrowserWindowInterface* browser,
+            ui::mojom::WindowOpenDisposition disposition) {
+  auto* tab = GetTabAndRevertIfNecessary(browser, disposition);
+}
+  if (web_contents->GetController().CanGoBack()) {
+    web_contents->GetController().GoBack();
+    return;
+  }
+  // If no regular back navigation, try back-to-opener.`,
+  });
+  try {
+    runApply(dir);
+    const read = (rel) => fs.readFileSync(path.join(dir, rel), "utf8");
+    const open = read(navigator);
+    assert.ok(open.indexOf("const bool zan_has_link_source") < open.indexOf("params->source_contents = selected"));
+    assert.match(open, /zan_has_link_source && params->source_contents && params->tabstrip_index == -1 &&[\s\S]*?ADD_FORCE_INDEX[\s\S]*?PAGE_TRANSITION_LINK[\s\S]*?kNewForegroundTab[\s\S]*?kNewBackgroundTab[\s\S]*?LinkSource[\s\S]*?OpenRelated[\s\S]*?tabstrip_index = index;[\s\S]*?ADD_FORCE_INDEX[\s\S]*?strip->AddTab/);
+    const close = read(model);
+    assert.match(close, /OnChange\(change, selection\);\n  OnActiveTabChanged/);
+    assert.match(close, /ClosingBatch\(items\);\n  for/);
+    assert.match(close, /tab_detach_reason == tabs::TabInterface::DetachReason::kDelete &&\s+!tab_to_remove->IsSplit\(\) && selection_model_\.size\(\) == 1[\s\S]*?AfterClosing[\s\S]*?next_selected_index = \*next;[\s\S]*?next_selected_index = first_split_index/);
+    const back = read(commands);
+    assert.match(back, /disposition != ui::mojom::WindowOpenDisposition::kCurrentTab[\s\S]*?return;[\s\S]*?GetTabAndRevertIfNecessary/);
+    assert.match(back, /GetController\(\)\.GoBack\(\);\s+return;\s+}[\s\S]*?BackWithoutHistory\(web_contents, true\)/);
+    assert.doesNotMatch(runApply(dir), /^patched:/m);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

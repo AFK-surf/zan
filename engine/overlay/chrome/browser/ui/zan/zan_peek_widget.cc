@@ -303,6 +303,8 @@ bool ZanPeekWidget::Open(const GURL& url) {
     contents_ = content::WebContents::Create(
         content::WebContents::CreateParams(profile));
     contents_->SetDelegate(this);
+    auto* strip = browser_->GetTabStripModel();
+    strip->zan_lifecycle().RememberPreview(contents_.get(), strip->GetActiveTab());
   }
   if (!EnsureWidget()) {
     return false;
@@ -639,9 +641,9 @@ content::WebContents* ZanPeekWidget::OpenURLFromTab(
   // delegate does, instead of a browser-initiated OpenGURL().
   NavigateParams nav_params(browser_.get(), params.url, params.transition);
   nav_params.FillNavigateParamsFromOpenURLParams(params);
-  // The Peek WebContents is not a tab of this window; don't let the navigator
-  // treat it as the source tab for placement/opener bookkeeping.
-  nav_params.source_contents = nullptr;
+  // Keep the preview as the navigation source. The navigator resolves its
+  // parent only when it chooses a tab-strip position and a UI owner.
+  nav_params.source_contents = source;
   base::WeakPtr<content::NavigationHandle> handle = ::Navigate(&nav_params);
   if (handle && navigation_handle_callback) {
     std::move(navigation_handle_callback).Run(*handle);

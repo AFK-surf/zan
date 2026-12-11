@@ -88,6 +88,12 @@ std::string SerializedTabPlacement(content::WebContents* tab) {
   return json ? std::string(kWireVersion) + *json : std::string();
 }
 
+bool IsTabInWindowSpace(content::WebContents* tab, const std::string& space) {
+  auto* state = UserData<TabState>(tab, false);
+  return !state || state->placement.space_id.empty() || space.empty() ||
+         state->placement.space_id == space;
+}
+
 std::string WindowSpace(BrowserWindowInterface* browser) {
   auto* state = ForWindow(browser, false);
   return state ? state->space : std::string();
