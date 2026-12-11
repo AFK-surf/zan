@@ -7,22 +7,28 @@
 
 namespace zan {
 
-// Visual corner radius (DIP) for single-pane Arc-style inset web contents in
+// Visual corner radius (DIP) for the single-pane inset web contents in
 // MultiContentsView (where ContentsContainerView has 0 DIP inner padding).
 inline constexpr float kZanInsetCornerRadius = 10.0f;
-// On Aura/DirectComposition, native rounded-corner clipping uses fast 1-bit
-// hardware clipping (`SetIsFastRoundedCorner(true)`). Shrinking the underlying
-// hardware clip by 2 DIP (10 -> 8 DIP) gives a 0.828 DIP (1.24 px @ 150% DPI)
-// margin at the 45-degree corner diagonal (tapering smoothly to 0.202 DIP at
-// x=8 and 0 at the tangents) so live web pixels back the smooth Skia AA arc.
-inline constexpr float kZanAuraCornerClipMargin = 2.0f;
-// 1 DIP outward overlap into the surrounding frame gutter prevents hairline
-// seams at fractional DPI scales (125%, 150%, 175%).
-inline constexpr int kZanCornerMaskOutwardBleed = 1;
-// Outer spandrel path bleed (DIP) beyond the tile's outer edges so Skia AA
-// only touches the curved arc facing the webpage, never the tile's inner
-// straight edges (eliminating the 150% DPI half-pixel 1px grey inner seam).
-inline constexpr float kZanCornerSpandrelOuterBleed = 2.0f;
+// The web layer's own rounded clip is drawn 4 DIP tighter than the visual
+// radius, so the mask arc always has live web pixels behind it. 2 DIP is not
+// enough: where an 8 DIP clip arc ends the mask arc is only 0.2 DIP off the
+// edge, less than the 0.75 px a far edge between pixels is snapped outward,
+// and the clip's own edge shows beside the mask.
+inline constexpr float kZanAuraCornerClipMargin = 4.0f;
+// ui::Layer rounds every layer origin to a whole device pixel on its own. A
+// piece whose origin is N DIP from the web layer's origin is rounded the same
+// way as the web layer only when N * scale is a whole number: 4 DIP is the
+// smallest step that holds at 125%, 150% and 175%. A 1 DIP step lands the arc
+// 0.5 px off the web edge at 150%.
+inline constexpr int kZanInsetPieceGrid = 4;
+// Card shadow: CSS `0 3px 8px` (blur 8px is a Gaussian sigma of 4), drawn in
+// the frame gutter around the web card.
+inline constexpr int kZanCardShadowReach = 8;
+inline constexpr int kZanCardShadowOffsetY = 3;
+inline constexpr float kZanCardShadowSigma = 4.0f;
+inline constexpr int kZanCardShadowAlphaOnLight = 61;  // 0.24
+inline constexpr int kZanCardShadowAlphaOnDark = 102;  // 0.40
 
 struct InsetRect {
   int x = 0;
@@ -43,103 +49,12 @@ enum class InsetCorner : int {
   kBottomRight = 3,
 };
 
-// Pure geometry for a single outer-corner spandrel path (filled with kWinding).
-// The path traces ONLY the outer corner + quarter-circle arc facing the webpage:
-//   outer_corner -> pre_arc_outer -> arc_start --(arcTo)--> arc_end -> post_arc_outer -> close
-// Because no segment lies on the tile's inner straight edges inside the webpage,
-// fractional DPI (125%/150%/175%) cannot produce an anti-aliased inner seam.
-struct CornerSpandrelSpec {
-  float outer_x = 0.0f;
-  float outer_y = 0.0f;
-  float pre_arc_x = 0.0f;
-  float pre_arc_y = 0.0f;
-  float arc_start_x = 0.0f;
-  float arc_start_y = 0.0f;
-  float post_arc_x = 0.0f;
-  float post_arc_y = 0.0f;
-  float oval_x = 0.0f;
-  float oval_y = 0.0f;
-  float oval_size = 0.0f;
-  float start_angle_deg = 0.0f;
-  float sweep_angle_deg = 0.0f;
+enum class InsetEdge : int {
+  kTop = 0,
+  kLeft = 1,
+  kRight = 2,
+  kBottom = 3,
 };
-
-inline constexpr InsetCorner MirrorInsetCornerForPaint(InsetCorner corner,
-                                                       bool is_rtl) {
-  if (!is_rtl) {
-    return corner;
-  }
-  switch (corner) {
-    case InsetCorner::kTopLeft:
-      return InsetCorner::kTopRight;
-    case InsetCorner::kTopRight:
-      return InsetCorner::kTopLeft;
-    case InsetCorner::kBottomLeft:
-      return InsetCorner::kBottomRight;
-    case InsetCorner::kBottomRight:
-      return InsetCorner::kBottomLeft;
-  }
-  return corner;
-}
-
-inline constexpr CornerSpandrelSpec ComputeCornerSpandrelSpec(
-    InsetCorner physical_corner,
-    int tile_w,
-    int tile_h,
-    const InsetRect& paint_container,
-    float radius) {
-  const float l = static_cast<float>(paint_container.x);
-  const float t = static_cast<float>(paint_container.y);
-  const float r = static_cast<float>(paint_container.right());
-  const float b = static_cast<float>(paint_container.bottom());
-  const float tw = static_cast<float>(tile_w);
-  const float th = static_cast<float>(tile_h);
-  const float outer_l = (l < 0.0f ? l : 0.0f) - kZanCornerSpandrelOuterBleed;
-  const float outer_t = (t < 0.0f ? t : 0.0f) - kZanCornerSpandrelOuterBleed;
-  const float outer_r = (r > tw ? r : tw) + kZanCornerSpandrelOuterBleed;
-  const float outer_b = (b > th ? b : th) + kZanCornerSpandrelOuterBleed;
-  const float diam = 2.0f * radius;
-
-  switch (physical_corner) {
-    case InsetCorner::kTopLeft:
-      return CornerSpandrelSpec{
-          outer_l, outer_t,
-          l + radius, outer_t,
-          l + radius, t,
-          outer_l, t + radius,
-          l, t, diam,
-          270.0f, -90.0f,
-      };
-    case InsetCorner::kTopRight:
-      return CornerSpandrelSpec{
-          outer_r, outer_t,
-          outer_r, t + radius,
-          r, t + radius,
-          r - radius, outer_t,
-          r - diam, t, diam,
-          0.0f, -90.0f,
-      };
-    case InsetCorner::kBottomLeft:
-      return CornerSpandrelSpec{
-          outer_l, outer_b,
-          outer_l, b - radius,
-          l, b - radius,
-          l + radius, outer_b,
-          l, b - diam, diam,
-          180.0f, -90.0f,
-      };
-    case InsetCorner::kBottomRight:
-      return CornerSpandrelSpec{
-          outer_r, outer_b,
-          r - radius, outer_b,
-          r - radius, b,
-          outer_r, b - radius,
-          r - diam, b - diam, diam,
-          90.0f, -90.0f,
-      };
-  }
-  return CornerSpandrelSpec{};
-}
 
 struct CornerMaskTileSpec {
   bool visible = false;
@@ -151,9 +66,9 @@ struct CornerMaskTileSpec {
 };
 
 // Only single-pane non-fullscreen Aura windows with a solid frame backdrop use
-// the 4-corner AA mask. Split View already renders Chromium's anti-aliased
-// ContentsContainerOutline with 5 DIP inner padding + mini-toolbar, and macOS
-// uses native CoreAnimation anti-aliased CALayer corner radii.
+// the corner mask and card shadow. Split View already renders Chromium's
+// anti-aliased ContentsContainerOutline with 5 DIP inner padding + mini-toolbar,
+// and macOS uses native CoreAnimation anti-aliased CALayer corner radii.
 inline constexpr bool ShouldUseInsetCornerMask(bool shell_enabled,
                                                bool is_normal_type,
                                                bool is_fullscreen,
@@ -193,81 +108,175 @@ inline constexpr InsetRect MirrorContainerInTileForPaint(
   };
 }
 
-// Computes the 4 compact corner-mask tiles for the single active
-// ContentsContainerView inside MultiContentsView. Opposite tiles are clamped to
-// half the container size so they never overlap in narrow windows, and outward
-// bleed is clamped strictly inside `host` (e.g. top bleed becomes 0 when the
-// top toolbar is shown and `container.y == 0`).
-inline std::array<CornerMaskTileSpec, 4> ComputeCornerMaskTiles(
-    const InsetRect& host,
-    const InsetRect& container,
-    float radius,
-    bool enabled) {
-  std::array<CornerMaskTileSpec, 4> tiles{};
-  if (!enabled || host.empty() || container.empty() || radius <= 0.0f) {
-    return tiles;
-  }
+// Black reads weaker on a dark frame, so the shadow there is denser.
+inline constexpr int CardShadowAlphaForFrame(int red, int green, int blue) {
+  const int luma = (red * 299 + green * 587 + blue * 114) / 1000;
+  return luma < 128 ? kZanCardShadowAlphaOnDark : kZanCardShadowAlphaOnLight;
+}
 
+inline constexpr int FloorToInsetGrid(int dip) {
+  return dip / kZanInsetPieceGrid * kZanInsetPieceGrid;
+}
+
+// Where one axis of the card is cut into pieces, in DIP from the card's near
+// edge (left or top). Every cut a piece starts at is a grid multiple, so every
+// piece layer is rounded to the same device pixel offset as the web layer and
+// the 8 pieces share one pixel frame: no seam between neighbours at any size.
+//   [-out_near, near_end)   near corner tiles
+//   [near_end, far_start)   the strip between them (empty on a narrow card)
+//   [far_start, len + out_far)  far corner tiles
+//   [far_strip, len + out_far)  the far side's strip
+// The far pieces start up to 3 DIP inside the card; they paint nothing there
+// (the card is clipped out), it only keeps their origin on the grid.
+struct InsetAxisCuts {
+  int out_near = 0;
+  int near_end = 0;
+  int far_start = 0;
+  int far_strip = 0;
+  int out_far = 0;
+};
+
+inline constexpr InsetAxisCuts ComputeInsetAxisCuts(int len,
+                                                    int gutter_near,
+                                                    int gutter_far) {
+  const int two_corners = 2 * (kZanInsetPieceGrid * 3);
+  InsetAxisCuts cuts;
+  cuts.out_near =
+      FloorToInsetGrid(std::clamp(gutter_near, 0, kZanCardShadowReach));
+  cuts.out_far = std::clamp(gutter_far, 0, kZanCardShadowReach);
+  if (len >= two_corners) {
+    cuts.near_end = two_corners / 2;
+    cuts.far_start = FloorToInsetGrid(len - two_corners / 2);
+  } else {
+    // Too narrow for two full corners: one cut near the middle, still on the
+    // grid. Every piece paints the whole card's outside, so it does not matter
+    // which piece an arc falls in.
+    cuts.near_end = FloorToInsetGrid(len / 2);
+    cuts.far_start = cuts.near_end;
+  }
+  cuts.far_strip = FloorToInsetGrid(len);
+  return cuts;
+}
+
+inline constexpr InsetRect MirrorInsetRectInHost(const InsetRect& host,
+                                                 const InsetRect& rect,
+                                                 bool is_rtl) {
+  if (!is_rtl) {
+    return rect;
+  }
+  return InsetRect{host.x + host.right() - rect.right(), rect.y, rect.w,
+                   rect.h};
+}
+
+struct InsetFramePieces {
+  // InsetCorner order, then InsetEdge order, named by where they are painted.
+  std::array<CornerMaskTileSpec, 4> corners{};
+  std::array<CornerMaskTileSpec, 4> strips{};
+};
+
+// The 4 corner tiles and 4 shadow strips around the single active
+// ContentsContainerView inside MultiContentsView. `host` and `container` are
+// logical; Views mirrors child bounds in RTL, so the cuts are made on the
+// mirrored (painted) card and the bounds mirrored back.
+inline InsetFramePieces ComputeInsetFramePieces(const InsetRect& host,
+                                                const InsetRect& container,
+                                                float radius,
+                                                bool enabled,
+                                                bool is_rtl = false) {
+  InsetFramePieces pieces;
+  if (!enabled || host.empty() || container.empty() || radius <= 0.0f) {
+    return pieces;
+  }
   const float effective_radius = std::min(
       radius,
       std::min(static_cast<float>(container.w),
                static_cast<float>(container.h)) *
           0.5f);
-  if (effective_radius <= 0.0f) {
-    return tiles;
-  }
+  const InsetRect card = MirrorInsetRectInHost(host, container, is_rtl);
+  const InsetAxisCuts cx = ComputeInsetAxisCuts(
+      card.w, card.x - host.x, host.right() - card.right());
+  const InsetAxisCuts cy = ComputeInsetAxisCuts(
+      card.h, card.y - host.y, host.bottom() - card.bottom());
 
-  const int ceil_r = static_cast<int>(std::ceil(effective_radius));
-  const int inward_w = std::min(ceil_r, container.w / 2);
-  const int inward_h = std::min(ceil_r, container.h / 2);
-  if (inward_w <= 0 || inward_h <= 0) {
-    return tiles;
-  }
-
-  const int bleed_l =
-      std::min(kZanCornerMaskOutwardBleed, std::max(0, container.x - host.x));
-  const int bleed_t =
-      std::min(kZanCornerMaskOutwardBleed, std::max(0, container.y - host.y));
-  const int bleed_r = std::min(kZanCornerMaskOutwardBleed,
-                               std::max(0, host.right() - container.right()));
-  const int bleed_b = std::min(kZanCornerMaskOutwardBleed,
-                               std::max(0, host.bottom() - container.bottom()));
-
-  auto make_tile = [&](int left, int top, int right, int bottom) {
+  auto make = [&](int left, int top, int right, int bottom) {
     CornerMaskTileSpec spec;
-    const int clamped_l = std::max(host.x, left);
-    const int clamped_t = std::max(host.y, top);
-    const int clamped_r = std::min(host.right(), right);
-    const int clamped_b = std::min(host.bottom(), bottom);
-    const int w = clamped_r - clamped_l;
-    const int h = clamped_b - clamped_t;
-    if (w <= 0 || h <= 0) {
+    if (right <= left || bottom <= top) {
       return spec;
     }
     spec.visible = true;
-    spec.bounds_in_host = InsetRect{clamped_l, clamped_t, w, h};
-    spec.container_in_tile = InsetRect{container.x - clamped_l,
-                                       container.y - clamped_t,
-                                       container.w,
-                                       container.h};
+    spec.bounds_in_host = MirrorInsetRectInHost(
+        host, InsetRect{left, top, right - left, bottom - top}, is_rtl);
+    spec.container_in_tile =
+        InsetRect{container.x - spec.bounds_in_host.x,
+                  container.y - spec.bounds_in_host.y, container.w,
+                  container.h};
     spec.radius = effective_radius;
     return spec;
   };
 
-  tiles[static_cast<int>(InsetCorner::kTopLeft)] = make_tile(
-      container.x - bleed_l, container.y - bleed_t, container.x + inward_w,
-      container.y + inward_h);
-  tiles[static_cast<int>(InsetCorner::kTopRight)] = make_tile(
-      container.right() - inward_w, container.y - bleed_t,
-      container.right() + bleed_r, container.y + inward_h);
-  tiles[static_cast<int>(InsetCorner::kBottomLeft)] = make_tile(
-      container.x - bleed_l, container.bottom() - inward_h,
-      container.x + inward_w, container.bottom() + bleed_b);
-  tiles[static_cast<int>(InsetCorner::kBottomRight)] = make_tile(
-      container.right() - inward_w, container.bottom() - inward_h,
-      container.right() + bleed_r, container.bottom() + bleed_b);
+  const int xa = card.x - cx.out_near;
+  const int xb = card.x + cx.near_end;
+  const int xc = card.x + cx.far_start;
+  const int xs = card.x + cx.far_strip;
+  const int xd = card.right() + cx.out_far;
+  const int ya = card.y - cy.out_near;
+  const int yb = card.y + cy.near_end;
+  const int yc = card.y + cy.far_start;
+  const int ys = card.y + cy.far_strip;
+  const int yd = card.bottom() + cy.out_far;
 
-  return tiles;
+  pieces.corners[static_cast<int>(InsetCorner::kTopLeft)] = make(xa, ya, xb, yb);
+  pieces.corners[static_cast<int>(InsetCorner::kTopRight)] =
+      make(xc, ya, xd, yb);
+  pieces.corners[static_cast<int>(InsetCorner::kBottomLeft)] =
+      make(xa, yc, xb, yd);
+  pieces.corners[static_cast<int>(InsetCorner::kBottomRight)] =
+      make(xc, yc, xd, yd);
+  // A side with no gutter has no strip.
+  if (cy.out_near > 0) {
+    pieces.strips[static_cast<int>(InsetEdge::kTop)] =
+        make(xb, ya, xc, card.y);
+  }
+  if (cx.out_near > 0) {
+    pieces.strips[static_cast<int>(InsetEdge::kLeft)] =
+        make(xa, yb, card.x, yc);
+  }
+  if (cx.out_far > 0) {
+    pieces.strips[static_cast<int>(InsetEdge::kRight)] = make(xs, yb, xd, yc);
+  }
+  if (cy.out_far > 0) {
+    pieces.strips[static_cast<int>(InsetEdge::kBottom)] = make(xb, ys, xc, yd);
+  }
+  return pieces;
+}
+
+// The card a piece clips out, in the piece's own DIP space but on whole device
+// pixels. The web layer starts on a whole pixel and its far edge may not: viz
+// then draws the page into every pixel the layer touches (the surface quad is
+// the enclosing rect, under an anti-aliased rounded clip), so the last column
+// is part page. The pieces clip out every touched pixel, or the shadow darkens
+// that column.
+struct InsetCardEdges {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+};
+
+inline InsetCardEdges SnapCardToDevicePixels(const InsetRect& card_in_piece,
+                                             float scale) {
+  if (scale <= 0.0f) {
+    scale = 1.0f;
+  }
+  const double s = scale;
+  const double left = std::round(card_in_piece.x * s);
+  const double top = std::round(card_in_piece.y * s);
+  // The tolerance only absorbs float error in `scale`.
+  const double right = left + std::ceil(card_in_piece.w * s - 1e-4);
+  const double bottom = top + std::ceil(card_in_piece.h * s - 1e-4);
+  return InsetCardEdges{
+      static_cast<float>(left / s), static_cast<float>(top / s),
+      static_cast<float>(right / s), static_cast<float>(bottom / s)};
 }
 
 }  // namespace zan
