@@ -1921,13 +1921,73 @@ test "Win11 Computer Use G2/G5/G6 fixes: unhovered tab right-edge click never cl
     ttab.draw()
     debug_assert(!tab_calls.contains("closeTab:{\"id\":2}"), "0ms-dwell unhovered right-edge click must NEVER close Beta Docs")
     debug_assert(tab_calls.contains("activateTab:{\"id\":2}"), "0ms-dwell unhovered right-edge click must activate Beta Docs")
-    // Now dwell 120ms so the close button fades past 50% opacity and becomes clickable.
+    // Now dwell (a frame is enough) so a press on the close button closes.
     tab_calls.clear()
     ttab.run_for(120.0)
     ttab.tap_once(close_x, close_y)
     ttab.run_for(200.0)
     debug_assert(tab_calls.contains("closeTab:{\"id\":2}"), "clicking close button after hover dwell closes Beta Docs")
     ttab.dispose()
+
+    // 1b. The close button is whole from its first frame (Zen's display:none to block): one frame of hover, then a
+    //     click on it closes.
+    let one_calls : Array[String] = []
+    let one_store = SidebarStore::new(203, fn(m, p) { one_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    one_store.apply_snapshot(parse_snapshot_json(
+      "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"active\":true},{\"id\":2,\"title\":\"Beta Docs\",\"url\":\"https://beta.example.com\",\"active\":false}]}",
+    ))
+    let tone = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, one_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    tone.run_for(250.0)
+    let obeta = tone.get(view::Role::Button, label="Beta Docs").rect
+    let ox = obeta.0 + obeta.2 - 14.0
+    let oy = obeta.1 + obeta.3 * 0.5
+    tone.move_to(ox, oy)
+    tone.frame(ms=16.0)
+    debug_assert(tone.drawn_of("Close Beta Docs") is Some(_) || tone.query(view::Role::Button, label="Close Beta Docs") is Some(_), "close button shown after one frame of hover")
+    tone.tap_once(ox, oy)
+    tone.run_for(200.0)
+    debug_assert(one_calls.contains("closeTab:{\"id\":2}"), "one frame of hover, then a click on the close button closes, got " + one_calls.join(","))
+    tone.dispose()
+
+    // 1c. No frame drawn since the pointer came onto the row (the clock moved 1ms, nothing painted): the button was
+    //     never drawn under the pointer, so a click selects the tab. And a button kept for keyboard focus while the
+    //     pointer left: coming back and clicking at once selects too; a frame later, the click closes.
+    let nf_calls : Array[String] = []
+    let nf_store = SidebarStore::new(204, fn(m, p) { nf_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    nf_store.apply_snapshot(parse_snapshot_json(
+      "{\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-1\",\"spaces\":[{\"id\":\"sp-1\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.example.com\",\"active\":true},{\"id\":2,\"title\":\"Beta Docs\",\"url\":\"https://beta.example.com\",\"active\":false},{\"id\":3,\"title\":\"Gamma\",\"url\":\"https://gamma.example.com\",\"active\":false}]}",
+    ))
+    let tnf = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, nf_store) }, w=240.0, h=720.0, theme=lg::ui_theme)
+    tnf.run_for(250.0)
+    let g = tnf.get(view::Role::Button, label="Gamma").rect
+    let gx = g.0 + g.2 - 14.0
+    let gy = g.1 + g.3 * 0.5
+    tnf.move_to(gx, gy)
+    tnf.advance(1.0)
+    tnf.tap_once(gx, gy)
+    tnf.run_for(200.0)
+    debug_assert(nf_calls.contains("activateTab:{\"id\":3}") && !nf_calls.contains("closeTab:{\"id\":3}"), "hover, +1ms with no frame, click: selects, got " + nf_calls.join(","))
+    nf_calls.clear()
+    let b2 = tnf.get(view::Role::Button, label="Beta Docs").rect
+    let bx = b2.0 + b2.2 - 14.0
+    let by = b2.1 + b2.3 * 0.5
+    tnf.move_to(bx, by)
+    tnf.frame(ms=16.0)
+    tnf.act(view::Role::Button, view::Action::Focus, label="Close Beta Docs")
+    tnf.move_to(b2.0 + 20.0, b2.1 - 200.0)
+    tnf.run_for(100.0)
+    tnf.move_to(bx, by)
+    tnf.advance(1.0)
+    tnf.tap_once(bx, by)
+    tnf.run_for(200.0)
+    debug_assert(!nf_calls.contains("closeTab:{\"id\":2}"), "pointer back onto a focus-kept close button, clicked at once: never closes, got " + nf_calls.join(","))
+    nf_calls.clear()
+    tnf.move_to(bx, by)
+    tnf.frame(ms=16.0)
+    tnf.tap_once(bx, by)
+    tnf.run_for(200.0)
+    debug_assert(nf_calls.contains("closeTab:{\"id\":2}"), "a frame after the pointer came back, the click closes, got " + nf_calls.join(","))
+    tnf.dispose()
 
     // 2. G5 P1 Settings Filter: typing "z" then "zzzzzz" must NOT strand user on About,
     //    and clearing filter keeps user on General.
