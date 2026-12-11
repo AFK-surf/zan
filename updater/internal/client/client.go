@@ -50,6 +50,10 @@ type Config struct {
 	ActivateWindowsApp func(stagedDir, version, expectedTreeSHA string) error
 	// CheckInstallWritable checks read-only / permission constraints before Layer B staging.
 	CheckInstallWritable func() error
+	// MachineInstallerMode downloads and SHA-256-verifies the signed full Windows Setup
+	// installer into the user-profile staged directory (without writing to Program Files)
+	// for subsequent UAC-elevated machine-apply.
+	MachineInstallerMode bool
 }
 
 // CheckResult summarizes the outcome of a single CheckAndStage call.
@@ -207,6 +211,10 @@ func CheckAndStage(ctx context.Context, cfg Config) (res *CheckResult, err error
 		return nil, fmt.Errorf("manifest missing platform %q", cfg.Bundle.Platform)
 	}
 
+	if cfg.MachineInstallerMode {
+		return stageMachineInstaller(ctx, httpClient, activeBaseURL, cfg, m, plat, rawEnv, writeStat, now)
+	}
+
 	// Machine installations never stage Layer A/B or reuse stale user-profile pending
 	// records; report permission_required immediately with availableVersion.
 	if cfg.CheckInstallWritable != nil {
@@ -249,6 +257,156 @@ func enforceShellKillSwitch(p state.Paths, m *manifest.Manifest) {
 		_ = os.Remove(p.ShellActiveFile)
 		_ = os.RemoveAll(filepath.Join(p.ShellVersions, active.Version))
 	}
+}
+
+func stageMachineInstaller(
+	ctx context.Context,
+	httpClient *http.Client,
+	baseURL string,
+	cfg Config,
+	m *manifest.Manifest,
+	plat manifest.PlatformArtifact,
+	rawEnv []byte,
+	writeStat func(state.UpdateStatus),
+	now time.Time,
+) (*CheckResult, error) {
+	if plat.Installer.Size <= 0 || plat.Installer.Size > platform.MaxMachineInstallerBytes {
+		return nil, fmt.Errorf("manifest installer size %d out of bounds", plat.Installer.Size)
+	}
+	if plat.Installer.SHA256 == "" {
+		return nil, errors.New("manifest installer missing sha256")
+	}
+	if err := manifest.ValidateRelativeURL(plat.Installer.URL); err != nil {
+		return nil, err
+	}
+
+	// Reuse already-staged verified installer if version, SHA-256, and size match,
+	// always refreshing the cached envelope with the newly verified rawEnv so renewed
+	// manifests never leave an expired envelope on disk.
+	var existing state.PendingAppUpdate
+	if err := state.ReadJSON(cfg.Paths.PendingFile, &existing); err == nil &&
+		existing.Method == "installer" &&
+		existing.Version == m.Version &&
+		existing.InstallerSHA256 == plat.Installer.SHA256 &&
+		existing.EnvelopePath != "" {
+		if vErr := platform.ValidateStagedInstallerCandidate(cfg.Paths.StagedDir, existing.StagedPath, plat.Installer.SHA256, plat.Installer.Size); vErr == nil {
+			if err := state.WriteFileAtomic(existing.EnvelopePath, rawEnv, 0o600); err == nil {
+				st := state.UpdateStatus{
+					State:            "staged_app",
+					AvailableVersion: m.Version,
+					Layer:            "full",
+					DownloadedBytes:  plat.Installer.Size,
+					FullArchiveBytes: plat.Installer.Size,
+					Message:          fmt.Sprintf("Update %s ready · Click Update to install", m.Version),
+				}
+				writeStat(st)
+				return &CheckResult{Status: st, Pending: &existing}, nil
+			}
+		}
+	}
+
+	tmpExe, err := downloadVerified(ctx, httpClient, baseURL, plat.Installer.URL, plat.Installer.SHA256, plat.Installer.Size, cfg.AllowInsecureTestHTTP,
+		downloadStatus(writeStat, m.Version, "full", plat.Installer.Size))
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmpExe)
+
+	if err := os.MkdirAll(cfg.Paths.StagedDir, 0o700); err != nil {
+		return nil, err
+	}
+	finalExe := filepath.Join(cfg.Paths.StagedDir, fmt.Sprintf("Zan-Setup-%s-win32-x64.exe", m.Version))
+	finalEnv := filepath.Join(cfg.Paths.StagedDir, fmt.Sprintf("Zan-Setup-%s-latest.json", m.Version))
+
+	// Move or copy verified download into user-profile StagedDir (handles cross-volume TEMP -> LOCALAPPDATA).
+	if err := moveOrCopyFileAtomic(tmpExe, finalExe, 0o600); err != nil {
+		return nil, err
+	}
+	if err := state.WriteFileAtomic(finalEnv, rawEnv, 0o600); err != nil {
+		_ = os.Remove(finalExe)
+		return nil, err
+	}
+
+	// Clean older staged installers in StagedDir.
+	if entries, err := os.ReadDir(cfg.Paths.StagedDir); err == nil {
+		keepExe := filepath.Base(finalExe)
+		keepEnv := filepath.Base(finalEnv)
+		for _, de := range entries {
+			name := de.Name()
+			if strings.HasPrefix(name, "Zan-Setup-") && name != keepExe && name != keepEnv {
+				_ = os.Remove(filepath.Join(cfg.Paths.StagedDir, name))
+			}
+		}
+	}
+
+	pending := state.PendingAppUpdate{
+		Version:          m.Version,
+		FromVersion:      cfg.Bundle.Version,
+		EngineVersion:    m.EngineVersion,
+		TreeSHA256:       plat.TreeSHA256,
+		StagedPath:       finalExe,
+		InstallPath:      cfg.InstallRoot,
+		Method:           "installer",
+		InstallerSHA256:  plat.Installer.SHA256,
+		EnvelopePath:     finalEnv,
+		DownloadedBytes:  plat.Installer.Size,
+		FullArchiveBytes: plat.Installer.Size,
+		ReadyAt:          now.Format(time.RFC3339),
+	}
+	if err := state.WriteJSONAtomic(cfg.Paths.PendingFile, pending); err != nil {
+		return nil, err
+	}
+
+	st := state.UpdateStatus{
+		State:            "staged_app",
+		AvailableVersion: m.Version,
+		Layer:            "full",
+		DownloadedBytes:  plat.Installer.Size,
+		FullArchiveBytes: plat.Installer.Size,
+		Message:          fmt.Sprintf("Update %s ready · Click Update to install", m.Version),
+	}
+	writeStat(st)
+	return &CheckResult{Status: st, Pending: &pending}, nil
+}
+
+func moveOrCopyFileAtomic(src, dst string, perm os.FileMode) error {
+	if err := os.Rename(src, dst); err == nil {
+		_ = os.Chmod(dst, perm)
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-setup-*")
+	if err != nil {
+		return err
+	}
+	tmpName, ok := tmp.Name(), false
+	defer func() {
+		if !ok {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 func stageLayerA(

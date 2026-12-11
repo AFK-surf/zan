@@ -458,12 +458,55 @@ if (-not (Test-Path `$probePath)) { throw "Standard-user chrome-probe.json not w
   }
   Assert-True (-not (Test-Path $installDir)) "T11c: final cleanup uninstall"
   Write-Host "PASS T11: first-install .zan-staging.tmp & staging-only interruptions recovered cleanly"
+
+  # T12: Real PF64 machine-apply E2E (0.4.6 -> 0.4.7) + root zan-updater.exe non-admin denial
+  $progDataZan = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"
+  Remove-IfExists $progDataZan
+  $rc = Invoke-Setup $setup46 "/S"
+  Assert-Eq $rc 0 "T12: install 0.4.6 for real machine-apply E2E"
+  $rootUpdater = Join-Path $installDir "zan-updater.exe"
+  Assert-True (Test-Path $rootUpdater) "T12: root zan-updater.exe must be installed outside Application\"
+
+  # Standard user invoking root zan-updater.exe machine-apply MUST exit 5 with zero ProgramData side effects
+  $nonAdminProc = Start-Process -FilePath $rootUpdater -ArgumentList "machine-apply --envelope C:\nonexistent.json --installer C:\nonexistent.exe" -Credential $cred -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
+  Assert-Eq $nonAdminProc.ExitCode 5 "T12a: non-admin machine-apply must exit 5"
+  Assert-True (-not (Test-Path $progDataZan)) "T12a: non-admin machine-apply must not create ProgramData\Zan"
+
+  # Run real RunMachineApply (real Win32 lock, real ProgramData admin-only SD, real NSIS 0.4.7 Setup /S)
+  # while holding a read handle on root zan-updater.exe (simulating the running elevated root binary
+  # during NSIS swap; Application\ must still swap cleanly without directory lock failure).
+  $updaterHold = [IO.File]::Open($rootUpdater, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+  try {
+    $env:ZAN_WIN_E2E_SETUP47 = $setup47
+    Push-Location $updaterDir
+    try {
+      & go test -v -count=1 ./internal/platform -run "^TestWindowsRealMachineApplyNSISUpgrade$"
+      Assert-Eq $LASTEXITCODE 0 "T12b: real RunMachineApply NSIS 0.4.6 -> 0.4.7 upgrade E2E"
+    } finally {
+      Pop-Location
+      Remove-Item Env:ZAN_WIN_E2E_SETUP47 -ErrorAction SilentlyContinue
+    }
+  } finally {
+    $updaterHold.Dispose()
+  }
+  $verJson = Get-Content (Join-Path $installDir "Application\zan-version.json") -Raw | ConvertFrom-Json
+  Assert-Eq $verJson.version "0.4.7" "T12b: PF64 Application\zan-version.json upgraded to 0.4.7"
+  Assert-True (-not (Test-Path (Join-Path $installDir "Application.old"))) "T12b: Application.old cleanly removed"
+  Assert-True (Test-Path (Join-Path $progDataZan "Updater\watermark.json")) "T12b: ProgramData watermark.json persisted"
+  Start-Process -FilePath (Join-Path $installDir "Uninstall.exe") -ArgumentList "/S" -NoNewWindow | Out-Null
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+  Assert-True (-not (Test-Path $installDir)) "T12: cleanup uninstall"
+  Remove-IfExists $progDataZan
+  Write-Host "PASS T12: real PF64 machine-apply E2E (0.4.6 -> 0.4.7) & non-admin denial verified"
   Write-Host "ALL_PF64_MACHINE_INSTALLER_TESTS_PASSED"
 } finally {
   if ($heldProc -and -not $heldProc.HasExited) {
     Stop-Process -Id $heldProc.Id -Force -ErrorAction SilentlyContinue
   }
   Remove-IfExists $installDir
+  $progDataCleanup = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)) "Zan"
+  Remove-IfExists $progDataCleanup
   if ($stdUserCreated) {
     Remove-LocalUser -Name $stdUser -ErrorAction SilentlyContinue
   }

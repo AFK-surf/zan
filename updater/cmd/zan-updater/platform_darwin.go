@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os/exec"
 	"strings"
 	"time"
@@ -10,6 +11,14 @@ import (
 	"github.com/AFK-surf/zan/updater/internal/platform"
 	"github.com/AFK-surf/zan/updater/internal/state"
 )
+
+func isMachineInstallerMode(_ string) bool { return false }
+
+func maybeHandOffRelaunchToRoot(_ []string) (bool, error) { return false, nil }
+
+func runMachineApply(_ []string) (int, error) {
+	return 2, errors.New("machine-apply is only supported on Windows")
+}
 
 func makeWritableChecker(installRoot string) func() error {
 	return func() error {

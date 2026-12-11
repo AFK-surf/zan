@@ -37,6 +37,11 @@ type relaunchDoneRecord struct {
 const relaunchDedupeWindowSec = 3600
 
 func runRelaunch(args []string) error {
+	if handedOff, err := maybeHandOffRelaunchToRoot(args); err != nil {
+		return err
+	} else if handedOff {
+		return nil
+	}
 	fs := flag.NewFlagSet("relaunch", flag.ExitOnError)
 	userData := fs.String("user-data-dir", defaultUserDataDir(), "Zan User Data directory")
 	waitPID := fs.Int("wait-pid", 0, "Browser PID to wait for before applying pending update and relaunching")

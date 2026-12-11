@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -157,5 +159,138 @@ func TestCheckAndStageMachineInstallReportsPermissionRequiredBeforePendingAndShe
 				t.Fatalf("machine install root was modified: %v", entries)
 			}
 		})
+	}
+}
+
+func TestCheckAndStageMachineInstallerDownloadsVerifiesAndReuses(t *testing.T) {
+	installerBytes := []byte("fake-signed-zan-setup-0.4.7-exe-payload")
+	sum := sha256.Sum256(installerBytes)
+	shaHex := hex.EncodeToString(sum[:])
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	signEnv := func(exp time.Time) []byte {
+		m := manifest.Manifest{
+			SchemaVersion:    1,
+			Channel:          "stable",
+			Version:          "0.4.7",
+			EngineVersion:    "160.0.8195.19",
+			PublishedAt:      now.Format(time.RFC3339),
+			ExpiresAt:        exp.Format(time.RFC3339),
+			MinBinaryVersion: "0.4.0",
+			RolloutPercent:   100,
+			Platforms: map[string]manifest.PlatformArtifact{
+				"win32-x64": {
+					TreeSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					Installer: manifest.FileArtifact{
+						URL:    "releases/0.4.7/Zan-Setup-0.4.7-win32-x64.exe",
+						SHA256: shaHex,
+						Size:   int64(len(installerBytes)),
+					},
+					Archive: manifest.FileArtifact{
+						URL:    "releases/0.4.7/Zan-0.4.7-win32-x64.zip",
+						SHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+						Size:   1024,
+					},
+				},
+			},
+		}
+		rawM, _ := json.Marshal(m)
+		sig := ed25519.Sign(priv, append([]byte(manifest.SignatureDomainSep), rawM...))
+		out, _ := json.Marshal(manifest.Envelope{
+			SchemaVersion: 1,
+			Signed:        base64.StdEncoding.EncodeToString(rawM),
+			Sigs:          []manifest.Signature{{KeyID: "test-rel-1", Sig: base64.StdEncoding.EncodeToString(sig)}},
+		})
+		return out
+	}
+	rawEnv := signEnv(now.Add(7 * 24 * time.Hour))
+	rawEnvRenewed := signEnv(now.Add(14 * 24 * time.Hour))
+	currentEnv := rawEnv
+	pinned := []keys.PinnedKey{{ID: "test-rel-1", Role: keys.RoleRelease, PublicKey: pub}}
+
+	installerDownloads := 0
+	serveTampered := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest.json":
+			_, _ = w.Write(currentEnv)
+		case "/releases/0.4.7/Zan-Setup-0.4.7-win32-x64.exe":
+			installerDownloads++
+			if serveTampered {
+				_, _ = w.Write([]byte("corrupted-bytes-same-length-mismatch!!"))
+				return
+			}
+			_, _ = w.Write(installerBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	appDir := filepath.Join(root, platform.MachineAppDirName)
+	_ = os.MkdirAll(appDir, 0o755)
+	_ = os.WriteFile(filepath.Join(appDir, "zan-version.json"), []byte(`{"version":"0.4.6","engineVersion":"160.0.8195.19","platform":"win32-x64"}`), 0o644)
+
+	// 1. Tampered installer download MUST fail and leave no pending.json.
+	serveTampered = true
+	udBad := t.TempDir()
+	pathsBad := state.NewPaths(udBad)
+	_, err = CheckAndStage(context.Background(), Config{
+		Paths: pathsBad, Bundle: state.BundleVersion{Version: "0.4.6", EngineVersion: "160.0.8195.19", Platform: "win32-x64"},
+		BundleDir: appDir, InstallRoot: root, BaseURLs: []string{srv.URL}, PinnedKeys: pinned,
+		AllowInsecureTestHTTP: true, MachineInstallerMode: true,
+	})
+	if err == nil {
+		t.Fatalf("expected tampered installer download to fail")
+	}
+	if _, statErr := os.Stat(pathsBad.PendingFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("pending.json must not exist after tampered download")
+	}
+
+	// 2. Clean download succeeds, writes pending.json + envelope, zero writes to install root.
+	serveTampered = false
+	installerDownloads = 0
+	ud := t.TempDir()
+	paths := state.NewPaths(ud)
+	cfg := Config{
+		Paths: paths, Bundle: state.BundleVersion{Version: "0.4.6", EngineVersion: "160.0.8195.19", Platform: "win32-x64"},
+		BundleDir: appDir, InstallRoot: root, BaseURLs: []string{srv.URL}, PinnedKeys: pinned,
+		AllowInsecureTestHTTP: true, MachineInstallerMode: true,
+	}
+	res, err := CheckAndStage(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("CheckAndStage machine installer failed: %v", err)
+	}
+	if res.Status.State != "staged_app" || res.Pending == nil || res.Pending.Method != "installer" || res.Pending.InstallerSHA256 != shaHex {
+		t.Fatalf("unexpected result: status=%+v pending=%+v", res.Status, res.Pending)
+	}
+	if installerDownloads != 1 {
+		t.Fatalf("expected 1 download, got %d", installerDownloads)
+	}
+
+	// 3. Second check with renewed envelope reuses verified staged installer without
+	// re-downloading AND refreshes the persisted envelope file with the renewed bytes.
+	currentEnv = rawEnvRenewed
+	res2, err := CheckAndStage(context.Background(), cfg)
+	if err != nil || res2.Status.State != "staged_app" {
+		t.Fatalf("second CheckAndStage failed: res=%+v err=%v", res2, err)
+	}
+	if installerDownloads != 1 {
+		t.Fatalf("expected cached reuse (1 download), got %d", installerDownloads)
+	}
+	gotEnv, readErr := os.ReadFile(res2.Pending.EnvelopePath)
+	if readErr != nil || string(gotEnv) != string(rawEnvRenewed) {
+		t.Fatalf("expected cached reuse to refresh envelope with renewed bytes, err=%v", readErr)
+	}
+
+	// 4. Zero writes to machine install root.
+	entries, _ := os.ReadDir(root)
+	if len(entries) != 1 || entries[0].Name() != platform.MachineAppDirName {
+		t.Fatalf("machine install root was modified: %v", entries)
 	}
 }

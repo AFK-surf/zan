@@ -19,7 +19,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: zan-updater <check|apply|relaunch|verify-boot|prepare-shell|status> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: zan-updater <check|apply|machine-apply|relaunch|verify-boot|prepare-shell|status> [flags]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
@@ -32,6 +32,12 @@ func main() {
 		code, applyErr := runApply(args)
 		if applyErr != nil {
 			fmt.Fprintln(os.Stderr, "zan-updater apply:", applyErr)
+		}
+		os.Exit(code)
+	case "machine-apply":
+		code, mErr := runMachineApply(args)
+		if mErr != nil {
+			fmt.Fprintln(os.Stderr, "zan-updater machine-apply:", mErr)
 		}
 		os.Exit(code)
 	case "relaunch":
@@ -119,6 +125,7 @@ func runCheck(args []string) error {
 		CheckInstallWritable: makeWritableChecker(instRoot),
 		VerifyStagedApp:      makeStagedVerifier(),
 		ActivateWindowsApp:   makeWindowsActivator(paths, instRoot),
+		MachineInstallerMode: isMachineInstallerMode(instRoot),
 	}
 	if *baseURL != "" {
 		cfg.BaseURLs = []string{*baseURL}
@@ -152,6 +159,10 @@ func runApply(args []string) (int, error) {
 		return 1, err
 	}
 	if err := applyPendingNow(paths, pending, *callerPID); err != nil {
+		var ce interface{ ExitCode() int }
+		if errors.As(err, &ce) && ce.ExitCode() != 0 {
+			return ce.ExitCode(), err
+		}
 		return 1, err
 	}
 	return 0, nil

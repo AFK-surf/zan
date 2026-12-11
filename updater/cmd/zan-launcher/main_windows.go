@@ -38,6 +38,12 @@ func main() {
 	bundledShell := filepath.Join(appDir, "zan-shell")
 	versionFile := filepath.Join(appDir, "zan-version.json")
 	updaterExe := filepath.Join(appDir, "zan-updater.exe")
+	if isMachine {
+		rootUpdater := filepath.Join(instDir, "zan-updater.exe")
+		if info, err := os.Stat(rootUpdater); err == nil && !info.IsDir() {
+			updaterExe = rootUpdater
+		}
+	}
 
 	rawCmdLine := platform.GetRawWindowsCommandLine()
 	beforeArgs, _ := platform.SplitWindowsCommandLine(rawCmdLine)
