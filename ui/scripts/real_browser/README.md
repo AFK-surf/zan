@@ -10,6 +10,12 @@ that both packaging jobs passed their real-browser step.
 Run from the repository root with the dependencies in `requirements.txt`.
 Pass `--ui` to `profiles.py` for the CI engine layout, or `--exe` for an
 installed candidate. The suite uses an empty temporary user-data directory.
+Every launch closes the same way, and looks for crash dumps last, two seconds
+after the browser has exited so that its crash handler has finished too. A fault
+while closing fails a passing run and is only printed after a failing one. The
+directory is deleted at the end, retrying for up to ten seconds while the
+browser's children or another process still hold a file, then naming what
+remains and who holds it.
 It locates controls using macOS Accessibility or Windows UI Automation.
 CDP uses a local ephemeral port for observations and clean shutdown. The shell
 receives ordinary native input. Chromium's Local State supplies the persistent
