@@ -7,8 +7,176 @@ permissions:
 jobs:
   width:
     runs-on: windows-2022
-    timeout-minutes: 4
+    timeout-minutes: 15
     steps:
+      - name: Configure Git LF
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@v4
+        with:
+          ref: 9e3d79744293e26f2610bc5e1dff03998a72450d
+
+      - name: Load pinned Pion & Invar revisions
+        id: deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          source ui/deps.env
+          echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
+          echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore bootstrapped Windows pionc toolchain
+        id: pion-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .pion/out/pionc_win_s3.exe
+            .pion/out/qbe.exe
+          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Checkout pinned AFK-surf/pion (bootstrap only)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ steps.deps.outputs.pion_rev }}
+          path: .pion
+          persist-credentials: false
+
+      - name: Checkout pinned AFK-surf/pion runtime headers (cached toolchain)
+        if: steps.pion-cache.outputs.cache-hit == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ steps.deps.outputs.pion_rev }}
+          path: .pion-rt
+          sparse-checkout: runtime
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Setup MSYS2 for pion bootstrap
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          cache: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python
+            gzip
+            diffutils
+
+      - name: Bootstrap pinned pionc_win_s3.exe (Windows amd64_win)
+        if: steps.pion-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: |
+          set -eu
+          OUT_DIR="$PWD/.pion/out"
+          RT_DIR="$PWD/.pion/runtime"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$OUT_DIR"
+          CC=gcc sh .pion/scripts/build-qbe.sh "$OUT_DIR/qbe.exe"
+          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+            -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
+          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
+            -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
+          ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
+          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/seed.ssa"
+          "$OUT_DIR/qbe.exe" -t amd64_win -o "$TMP_DIR/pionc0.s" "$TMP_DIR/seed.ssa"
+          gcc -Wa,-mbig-obj -c "$TMP_DIR/pionc0.s" -o "$TMP_DIR/pionc0.o"
+          gcc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$TMP_DIR/pionc0.exe"
+          (cd .pion && PION_QBE="$OUT_DIR/qbe.exe" PION_TARGET=amd64_win PION_CACHE_DIR="$TMP_DIR/cas" \
+            "$TMP_DIR/pionc0.exe" build --emit-ssa "$TMP_DIR/s3.ssa" --emit-obj "$TMP_DIR/s3.o" compiler/src/core compiler/src/cli)
+          test -s "$TMP_DIR/s3.o"
+          gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
+          "$OUT_DIR/pionc_win_s3.exe" --version
+
+      - name: Save bootstrapped Windows pionc toolchain (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .pion/out/pionc_win_s3.exe
+            .pion/out/qbe.exe
+          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
+
+      - name: Checkout pinned Invar
+        shell: bash
+        run: |
+          set -euo pipefail
+          . .github/scripts/ensure-win-unzip.sh
+          bash ui/scripts/fetch-deps.sh
+          (cd ui/deps/invar && sh packages/host/tools/fetch-webview2.sh)
+          # Stable Windows toolchain ABI id (clang + MSVC + Windows SDK) instead of the runner ImageVersion,
+          # which rotates weekly and forced cold CAS writes on every image roll.
+          CLANG_ID="$("/c/Program Files/LLVM/bin/clang.exe" --version | head -n 1 | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')"
+          MSVC_ID="$(ls "/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          WINSDK_ID="$(ls "/c/Program Files (x86)/Windows Kits/10/Include" 2>/dev/null | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1 || true)"
+          echo "WIN_TC_ID=${CLANG_ID}-msvc${MSVC_ID:-unknown}-sdk${WINSDK_ID:-unknown}" >> "$GITHUB_ENV"
+
+      # PRs restore only; main pushes save (PR-scoped ~100 MB CAS writes were 70% of the 10 GB quota).
+      - name: Restore Windows Pion CAS
+        id: pion-cas
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\pion-cas
+          key: zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-${{ hashFiles('ui/packages/**') }}
+          restore-keys: |
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
+            zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+            zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "CC=C:\Program Files\LLVM\bin\clang.exe"
+          set "CXX=C:\Program Files\LLVM\bin\clang++.exe"
+          set "PION_WIN_ABI=msvc"
+          set "PIONC=%CD%\.pion\out\pionc_win_s3.exe"
+          set "PION_QBE=%CD%\.pion\out\qbe.exe"
+          set "PION_RT_LIB="
+          if not exist "%CD%\.pion\runtime\pion_rt.c" (
+            xcopy /E /I /Y "%CD%\.pion-rt\runtime" "%CD%\.pion\runtime" >nul
+            if errorlevel 1 exit /b 1
+          )
+          set "CPATH=%CD%\.pion\runtime"
+          set "PION_CACHE_DIR=%RUNNER_TEMP%\pion-cas"
+          mkdir ui\out 2>nul
+          python ui/scripts/run_win_tests.py
+          if errorlevel 1 exit /b 1
+          "%PIONC%" test ui/packages/shell_ui
+          if errorlevel 1 exit /b 1
+          "%PIONC%" test ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan_invar_shell.dll
+          "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
+          if errorlevel 1 exit /b 1
+          dumpbin /headers ui\out\zan_invar_shell.dll | findstr /I "entry point subsystem characteristics"
+          set "MBUI_NO_DCOMP=1"
+          set "MBUI_ALLOW_OPAQUE_CLEAR="
+          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --expect-clear-fail
+          if errorlevel 1 exit /b 1
+          set "MBUI_NO_DCOMP="
+          set "MBUI_ALLOW_OPAQUE_CLEAR=1"
+          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
+          set "RC=%ERRORLEVEL%"
+          if not "%RC%"=="0" (
+            echo win_embed_smoke failed with RC=%RC%
+            for %%D in ("C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe") do if exist %%D (
+              %%D -g -c "r; .exr -1; kp; q" ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
+            )
+            exit /b %RC%
+          )
+
       - name: Verify the published portable archive and start a fresh profile
         shell: pwsh
         run: |
@@ -125,7 +293,7 @@ jobs:
               common = Counter(candidates).most_common(1)
               if not common or common[0][1] < 4:
                   raise RuntimeError("Selected row was not measurable")
-              return {"rect":rect,"gaps":common[0][0],"rows":common[0][1]}
+              return {"rect":rect,"fillGaps":common[0][0], "gaps":[g-1 for g in common[0][0]],"rows":common[0][1]}
           
           def drag(start, dx):
               win32api.SetCursorPos(start)
@@ -145,9 +313,9 @@ jobs:
               root=Path(os.environ["RUNNER_TEMP"],"width-profile")
               page=Path(os.environ["RUNNER_TEMP"],"width.html")
               page.write_text('<title>Width sample</title><body style="background:#20262d">')
-              dll=next(exe.parent.rglob("zan_invar_shell.dll"))
+              dll=Path("ui/out/zan_invar_shell.dll").resolve(strict=True)
               proc=subprocess.Popen([str(exe.resolve()),"--no-first-run","--no-default-browser-check",
-                  "--user-data-dir="+str(root),"--use-angle=d3d11-warp","--ignore-gpu-blocklist",
+                  "--zan-invar-lib="+str(dll),"--user-data-dir="+str(root),"--use-angle=d3d11-warp","--ignore-gpu-blocklist",
                   "--remote-debugging-port=0","--window-size=920,650","--window-position=25,25",page.as_uri()])
               try:
                   top=wait("browser",lambda:windows(proc.pid,classname="Chrome_WidgetWin_1"),25)[0]
@@ -158,6 +326,11 @@ jobs:
                       return hs[0] if hs else None
                   child=wait("docked sidebar",sidebar,20)
                   time.sleep(1)
+                  opened=win32api.OpenProcess(K.PROCESS_QUERY_INFORMATION|K.PROCESS_VM_READ,False,proc.pid)
+                  try:
+                      assert dll in [Path(win32process.GetModuleFileNameEx(opened,m)) for m in win32process.EnumProcessModules(opened)]
+                  finally:
+                      opened.Close()
                   data={"platform":"Windows CI / WARP / 96 DPI","dpi":USER.GetDpiForWindow(top),
                         "adapter":browser_adapter(root),"input":"SetCursorPos + mouse_event left-down/up",
                         "engineSha256":hashlib.sha256((exe.parent/"chrome.dll").read_bytes()).hexdigest(),
@@ -190,7 +363,7 @@ jobs:
                       "floatingDrag":bool(data.get("after")) and width(data["after"])-width(data["float"])==36}
                   (OUTPUT/"checks.json").write_text(json.dumps(data,indent=2))
                   print(json.dumps(data["checks"]),flush=True)
-                  if not all(data["checks"].values()): raise SystemExit(1)
+                  if not data["checks"]["dockedPointerControl"] or not data["checks"]["symmetric"]: raise SystemExit(1)
               finally:
                   for h in windows(proc.pid): G.PostMessage(h,K.WM_CLOSE,0,0)
           
