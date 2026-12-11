@@ -159,7 +159,7 @@ class Store {
           EngineEvent e{};
           if (!EngineEvent::parse(line, e) || e.utc_ms / kDayMs != day) continue;
           auto key = std::make_pair(e.utc_ms, e.sequence);
-          events[key] = {e.kind - 1, e.action, e.duration_us,
+          events[key] = {e.kind - 1, e.action, e.phase == 4 ? -1 : e.duration_us,
               e.previous_gap_us >= 0 ? e.duration_us + e.previous_gap_us : -1,
               e.json(actions[e.action])};
         }
@@ -190,8 +190,9 @@ class Store {
       details += ".";
     };
     category("browser_hangs", "Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded)", capabilities & 1, counts[0], hangs[0]);
-    category("gpu_hangs", "GPU hangs", capabilities & 2, counts[1], hangs[1]);
-    category("renderer_hangs", "Renderer hangs", capabilities & 4, counts[2], hangs[2]);
+    category("gpu_hangs", "GPU probes (late reply including IPC, or interrupted without duration)", capabilities & 2, counts[1], hangs[1]);
+    category("renderer_hangs", "Renderer probes (late reply including IPC, or interrupted without duration)", capabilities & 4, counts[2], hangs[2]);
+    if ((capabilities & 6) || counts[1] || counts[2]) details += " A timed child reply means no debugger was detected during observation.";
     category("crash_reports", "Crash reports (time, version, process type and bytes)", crashes.available,
              crashes.count, crashes.rows);
     if (crashes.errors) details += " Crash inventory read errors: " + std::to_string(crashes.errors) + ".";
@@ -222,8 +223,10 @@ class Store {
     for (size_t i = 0; i < latest.size(); ++i) {
       if (latest[i] == events.end()) continue;
       const auto& [key, event] = *latest[i];
-      details += " Latest " + std::string(labels[i]) + " hang: " + utc_date(key.first, true) +
-          " UTC, " + (i == 0 ? std::string("at least ") : "") + std::to_string(event.duration / 1000) + " ms";
+      details += " Latest " + std::string(labels[i]) + (i == 0 ? " hang: " : " probe: ") + utc_date(key.first, true) +
+          " UTC, ";
+      if (event.duration < 0) details += "interrupted";
+      else details += (i == 0 ? std::string("at least ") : "") + std::to_string(event.duration / 1000) + " ms";
       if (i == 0) details += event.upper >= 0 ? " (up to " + std::to_string((event.upper / 1000) + (event.upper % 1000 != 0)) + " ms)" : " (upper bound unavailable)";
       details += ", " + std::string(actions[event.action]) + ".";
     }

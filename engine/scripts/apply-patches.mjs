@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { verifyChildProbeBinding } from "./verify-child-probe-binding.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -142,6 +143,7 @@ function patchFile(relPath, marker, transform) {
 }
 
 function runRegisteredPatches() {
+  verifyChildProbeBinding(chromiumSrc);
   // Phase 1 (Preflight): verify ALL already-marked files BEFORE mutating any
   // file on disk so a stale/legacy warm tree surfaces every file to revert in
   // one deterministic error (1-shot recovery instead of N iterative failures).

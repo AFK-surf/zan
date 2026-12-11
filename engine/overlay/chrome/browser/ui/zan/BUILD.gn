@@ -114,6 +114,7 @@ source_set("zan") {
     "zan_shell_view.h",
   ]
   sources = [
+    "zan_child_responsiveness.cc",
     "zan_diag_abi.h",
     "zan_download_observer.cc",
     "zan_download_observer.h",

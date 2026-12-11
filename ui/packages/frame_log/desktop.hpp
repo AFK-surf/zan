@@ -214,6 +214,9 @@ extern "C" ZAN_DIAG_EXPORT void zan_diag_event_v1(const ZanDiagEvent* input) {
   if (event.valid()) frame_log::recorder().event(event);
 }
 
+extern "C" ZAN_DIAG_EXPORT void zan_diag_child_v1(const ZanDiagEvent* event) {
+  if (event && (event->kind == 2 || event->kind == 3)) zan_diag_event_v1(event);
+}
 extern "C" ZAN_DIAG_EXPORT void zan_diag_heartbeat_v2(const ZanDiagEvent* input, int64_t previous_gap_us, int64_t previous_ack_utc_ms) {
   if (!input || input->kind != 1) return;
   frame_log::EngineEvent event{};
