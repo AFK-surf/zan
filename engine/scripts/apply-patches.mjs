@@ -498,6 +498,15 @@ constexpr ShadowFrameView::ShadowAlpha kZanExpandOnHoverShadowAlpha(
 // Zen-calibrated 0ms leading-edge hover reveal, windowed left-edge crossing
 // reveal (_getCrossedEdge parity), and 150ms debounced flyout exit using the
 // laid-out floating card + Zen outside-leading-edge keep-alive zone.
+bool ZanSidebarCanFloat(BrowserView* view,
+                        tabs::VerticalTabStripStateController* state) {
+  if (!view->browser_widget() || !view->IsFullscreen() ||
+      !zan::IsShellEnabled() || !view->GetIsNormalType()) {
+    return state->IsCollapsed();
+  }
+  return zan::CanFloatSidebarInFullscreen(view->browser());
+}
+
 class ZanVtsHelper : public ui::EventObserver {
  public:
   ZanVtsHelper(VerticalTabStripRegionView* vts,
@@ -506,14 +515,16 @@ class ZanVtsHelper : public ui::EventObserver {
                tabs::VerticalTabStripStateController* state_controller,
                base::RepeatingCallback<bool()> is_expanded_cb,
                base::RepeatingClosure try_expand_cb,
-               base::RepeatingClosure try_collapse_cb)
+               base::RepeatingClosure try_collapse_cb,
+               base::RepeatingCallback<void(bool)> dismiss_hover_cb)
       : vts_(vts),
         browser_view_(browser_view),
         resize_area_(resize_area),
         state_controller_(state_controller),
         is_expanded_cb_(std::move(is_expanded_cb)),
         try_expand_cb_(std::move(try_expand_cb)),
-        try_collapse_cb_(std::move(try_collapse_cb)) {}
+        try_collapse_cb_(std::move(try_collapse_cb)),
+        dismiss_hover_cb_(std::move(dismiss_hover_cb)) {}
   ZanVtsHelper(const ZanVtsHelper&) = delete;
   ZanVtsHelper& operator=(const ZanVtsHelper&) = delete;
   ~ZanVtsHelper() override { Stop(); }
@@ -585,10 +596,18 @@ class ZanVtsHelper : public ui::EventObserver {
     outside_since_.reset();
   }
 
+  void SyncFullscreenMode(zan::SidebarWindowMode mode) {
+    if (fullscreen_mode_ != mode) {
+      fullscreen_mode_ = mode;
+      ResetHoverTimers();
+      dismiss_hover_cb_.Run(mode == zan::SidebarWindowMode::kWindowed);
+    }
+  }
+
   void OnEvent(const ui::Event& event) override {
     if (!zan::IsShellEnabled() || !browser_view_ || !state_controller_ ||
         zan::IsMemberBrowser(browser_view_->browser()) ||
-        !state_controller_->IsCollapsed() ||
+        !ZanSidebarCanFloat(browser_view_, state_controller_) ||
         !state_controller_->IsExpandOnHoverEnabled() ||
         is_expanded_cb_.Run() || !vts_->GetWidget() ||
         !vts_->GetWidget()->ShouldPaintAsActive()) {
@@ -669,7 +688,7 @@ class ZanVtsHelper : public ui::EventObserver {
  private:
   void TriggerFlyoutIfStillInEdge() {
     if (!zan::IsShellEnabled() || !browser_view_ || !state_controller_ ||
-        !state_controller_->IsCollapsed() ||
+        !ZanSidebarCanFloat(browser_view_, state_controller_) ||
         !state_controller_->IsExpandOnHoverEnabled() ||
         is_expanded_cb_.Run() || !vts_->GetWidget() ||
         !vts_->GetWidget()->ShouldPaintAsActive()) {
@@ -688,7 +707,7 @@ class ZanVtsHelper : public ui::EventObserver {
   }
 
   void CheckFlyoutExit() {
-    if (!state_controller_ || !state_controller_->IsCollapsed() ||
+    if (!state_controller_ || !ZanSidebarCanFloat(browser_view_, state_controller_) ||
         !is_expanded_cb_.Run()) {
       StopFlyoutExitPoll();
       return;
@@ -719,6 +738,8 @@ class ZanVtsHelper : public ui::EventObserver {
   base::RepeatingCallback<bool()> is_expanded_cb_;
   base::RepeatingClosure try_expand_cb_;
   base::RepeatingClosure try_collapse_cb_;
+  base::RepeatingCallback<void(bool)> dismiss_hover_cb_;
+  zan::SidebarWindowMode fullscreen_mode_ = zan::SidebarWindowMode::kWindowed;
   uint64_t frame_color_token_ = 0;
   std::unique_ptr<views::EventMonitor> edge_monitor_;
   base::OneShotTimer edge_hover_timer_;
@@ -856,7 +877,7 @@ ZanVtsHelpers() {
                 return;
               }
               if (!self->state_controller_->ShouldDisplayVerticalTabs() ||
-                  !self->state_controller_->IsCollapsed() ||
+                  !ZanSidebarCanFloat(self->browser_view(), self->state_controller_) ||
                   !self->state_controller_->IsExpandOnHoverEnabled() ||
                   self->force_collapse_lock_count_ > 0 ||
                   self->keep_current_state_lock_count_ > 0 ||
@@ -879,7 +900,30 @@ ZanVtsHelpers() {
             base::Unretained(this)),
         base::BindRepeating(
             &VerticalTabStripRegionView::UpdateExpandOnHoverState,
-            base::Unretained(this), /*hovered=*/false));
+            base::Unretained(this), /*hovered=*/false),
+        base::BindRepeating([](VerticalTabStripRegionView* self, bool windowed) {
+          self->ResetExpandOnHoverTimers();
+          self->expand_on_hover_start_time_.reset();
+          auto* animations =
+              BrowserAnimationController::From(self->browser_view()->browser());
+          const auto group = TabStripAnimations::kVerticalTabStrip;
+          const auto motion = animations->GetCurrentMotion(group);
+          const bool hovered = self->is_expanded_on_hover_;
+          self->is_expanded_on_hover_ = false;
+          // Hover motions implicitly return kTabStripWidth to zero. Restore
+          // its expanded endpoint before laying out a pinned window again.
+          if (windowed && !self->target_collapse_state_.collapsed &&
+              !self->state_controller_->IsCollapsed() &&
+              motion != TabStripAnimations::kExpand &&
+              motion != TabStripAnimations::kCollapse &&
+              (hovered || animations->GetCurrentValue(
+                              group, TabStripAnimations::kTabStripWidth) != 1.0)) {
+            animations->Reset(group, TabStripAnimations::kExpand);
+          } else if (hovered || motion == TabStripAnimations::kCollapseOnHover ||
+                     motion == TabStripAnimations::kExpandOnHover) {
+            animations->Reset(group, TabStripAnimations::kCollapseOnHover);
+          }
+        }, base::Unretained(this)));
     helper->Start(GetWidget()->GetNativeWindow());
     ZanVtsHelpers()[this] = std::move(helper);
   }
@@ -1245,7 +1289,7 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
         out,
         "  shadow_frame_->SetBoundsRect(GetLocalBounds());",
         `  if (zan::IsShellEnabled() && state_controller_ &&
-      state_controller_->IsCollapsed()) {
+      ZanSidebarCanFloat(browser_view(), state_controller_)) {
     if (auto* zan_shell = GetViewByID(zan::kZanShellViewId);
         zan_shell && zan_shell->GetVisible()) {
       shadow_frame_->SetBoundsRect(zan_shell->bounds());
@@ -1321,6 +1365,25 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
       "vts:v5_request_collapse_reset_hover_timers"
     );
   }
+
+  out = replaceOnce(out,
+      "  if (!state_controller_->ShouldDisplayVerticalTabs() ||\n      !state_controller_->IsCollapsed()) {",
+      "  if (!state_controller_->ShouldDisplayVerticalTabs() ||\n      !ZanSidebarCanFloat(browser_view(), state_controller_)) {",
+      "vts:fullscreen_hover_state");
+
+  out = replaceOnce(out, "VerticalTabStripRegionView::~VerticalTabStripRegionView() {",
+      `void zan::SyncFullscreenSidebar(VerticalTabStripRegionView* region,
+                                SidebarWindowMode mode) {
+  if (auto it = ZanVtsHelpers().find(region); it != ZanVtsHelpers().end()) {
+    it->second->SyncFullscreenMode(mode);
+  }
+}
+
+VerticalTabStripRegionView::~VerticalTabStripRegionView() {`, "vts:sync_fullscreen_mode");
+
+  out = replaceOnce(out, '#include "chrome/browser/ui/zan/zan_hooks.h"',
+      '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"',
+      "vts:fullscreen_sidebar_header");
 
   // Sync flyout exit watchdog with AnimateExpandOnHover(expand).
   if (!out.includes("it->second->StartFlyoutExitPoll();")) {
@@ -1472,6 +1535,40 @@ patchFile("chrome/browser/ui/browser_command_controller.cc", "ZAN_SHORTCUT_INTER
 
 patchFile("chrome/browser/ui/views/frame/browser_view.cc", "ZAN_WAVE9_MEMBER_LAYOUT_V7", (src) => {
   let out = src;
+  out = replaceOnce(out, "bool BrowserView::ShouldDrawTabStrip() const {",
+      `bool zan::CanFloatSidebarInFullscreen(BrowserWindowInterface* browser) {
+  if (!browser || !IsShellEnabled() || IsMemberBrowser(browser) ||
+      browser->GetType() != BrowserWindowInterface::Type::TYPE_NORMAL ||
+      IsRunningInAppMode() ||
+      BrowserWindowFullscreenController::From(browser)->IsForceFullscreen()) {
+    return false;
+  }
+  const auto* state = tabs::VerticalTabStripStateController::From(browser);
+  auto* access = ExclusiveAccessManager::From(browser);
+  if (!state || !state->ShouldDisplayVerticalTabs() || !access) {
+    return false;
+  }
+  auto* fullscreen = access->fullscreen_controller();
+  auto* contents = browser->GetTabStripModel()->GetActiveWebContents();
+  return contents && !contents->IsFullscreen() &&
+         fullscreen->IsFullscreenForBrowser() &&
+         !fullscreen->IsWindowFullscreenForTabOrPending() &&
+         !fullscreen->IsExtensionFullscreenOrPending();
+}
+
+bool BrowserView::ShouldDrawTabStrip() const {`,
+      "browser_view:fullscreen_flyout_eligibility");
+  out = replaceOnce(out,
+      "  if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(\n          WindowFeatureController::WindowFeature::kFeatureTabStrip)) {",
+      `  if (browser_widget_ && IsFullscreen() && zan::IsShellEnabled() &&
+      GetIsNormalType() && vertical_tab_strip_region_view_ &&
+      vertical_tab_strip_region_view_->GetViewByID(zan::kZanShellViewId)) {
+    return vertical_tab_strip_region_view_->GetTabStripView() &&
+           zan::CanFloatSidebarInFullscreen(browser_);
+  }
+  if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(
+          WindowFeatureController::WindowFeature::kFeatureTabStrip)) {`,
+      "browser_view:fullscreen_tab_strip");
   if (!out.includes("ZAN_WAVE5_PREHANDLE_KBD")) {
     if (!out.includes('#include "chrome/browser/ui/zan/zan_hooks.h"')) {
       out = replaceOnce(
@@ -2041,6 +2138,9 @@ bool BrowserView::CanMaximize() const {
     );
   }
 
+  out = replaceOnce(out, '#include "chrome/browser/ui/zan/zan_hooks.h"',
+      '#include "chrome/browser/ui/zan/zan_hooks.h"\n#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"',
+      "browser_view:fullscreen_sidebar_header");
   return out;
 });
 
@@ -4985,9 +5085,36 @@ patchFile(
     out = replaceOnce(
       out,
       '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
-      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_frame_spacing.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_frame_spacing.h"\n#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
       "tabbed_layout:flyout_shadow_includes"
     );
+    out = replaceOnce(out,
+        "  layout_data_->tab_strip_type = delegate().GetTabStripType();",
+        `  layout_data_->tab_strip_type = delegate().GetTabStripType();
+  if (auto* region = views().vertical_tab_strip_region_view.get();
+      region && region->GetViewByID(zan::kZanShellViewId)) {
+    auto fullscreen_mode = zan::SidebarWindowMode::kWindowed;
+    if (is_fullscreen(layout_data_->window_state)) {
+      fullscreen_mode = layout_data_->tab_strip_type == TabStripType::kVertical
+                            ? zan::SidebarWindowMode::kBrowserFullscreen
+                            : zan::SidebarWindowMode::kHiddenFullscreen;
+    }
+    zan::SyncFullscreenSidebar(region, fullscreen_mode);
+  }`, "tabbed_layout:reset_hover_on_mode_change");
+    out = replaceOnce(out,
+        "    preferred_vertical_tab_strip_width =\n        vertical_tab_strip->GetPreferredSize().width();",
+        `    const bool fullscreen_flyout =
+        is_fullscreen(layout_data_->window_state) &&
+        views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId);
+    preferred_vertical_tab_strip_width =
+        fullscreen_flyout ? 0 : vertical_tab_strip->GetPreferredSize().width();`,
+        "tabbed_layout:fullscreen_zero_rail");
+    out = replaceOnce(out,
+        "    layout.vertical_tab_strip_collapsed_state =\n        GetVerticalTabStripCollapsedState();",
+        `    layout.vertical_tab_strip_collapsed_state =
+        fullscreen_flyout ? VerticalTabStripCollapsedState::kCollapsed
+                          : GetVerticalTabStripCollapsedState();`,
+        "tabbed_layout:fullscreen_transient_collapse");
     out = replaceOnce(out,
         "    views().vertical_tab_strip_region_view->SetToolbarHeightForLayout(",
         `    auto* region = views().vertical_tab_strip_region_view.get();

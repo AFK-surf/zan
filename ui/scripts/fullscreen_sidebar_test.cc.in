@@ -1,0 +1,213 @@
+#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include <cassert>
+#include <cstdio>
+#include <optional>
+
+struct BrowserWindowInterface {
+  enum class Type { TYPE_NORMAL, TYPE_POPUP };
+  Type type = Type::TYPE_NORMAL;
+  bool shell = true, member = false, app_mode = false, vertical = true;
+  bool window_full = false, content_full = false, pending = false, extension = false;
+  bool collapsed = false, has_tab = true, forced = false;
+  Type GetType() const { return type; }
+  BrowserWindowInterface* GetTabStripModel() { return this; }
+  BrowserWindowInterface* GetActiveWebContents() { return has_tab ? this : nullptr; }
+  bool IsFullscreen() const { return content_full; }
+  bool IsFullscreenForBrowser() const { return window_full; }
+  bool IsWindowFullscreenForTabOrPending() const { return pending; }
+  bool IsForceFullscreen() const { return forced; }
+  bool IsExtensionFullscreenOrPending() const { return extension; }
+  bool ShouldDisplayVerticalTabs() const { return vertical; }
+  bool IsExpandOnHoverEnabled() const { return true; }
+  bool IsCollapsed() const { return collapsed; }
+  BrowserWindowInterface* fullscreen_controller() { return this; }
+  static BrowserWindowInterface* From(BrowserWindowInterface* browser) { return browser; }
+} window;
+
+using BrowserWindowFullscreenController = BrowserWindowInterface;
+using ExclusiveAccessManager = BrowserWindowInterface;
+namespace tabs { using VerticalTabStripStateController = BrowserWindowInterface; }
+bool IsRunningInAppMode() { return window.app_mode; }
+namespace zan {
+bool IsShellEnabled() { return window.shell; }
+bool IsMemberBrowser(BrowserWindowInterface* browser) { return browser->member; }
+constexpr int kZanShellViewId = 1;
+}
+
+/* ELIGIBLE */
+
+struct Region {
+  Region* GetWidget() { return this; }
+  bool ShouldPaintAsActive() const { return true; }
+  bool initialized = true;
+  Region* GetViewByID(int) { return window.shell ? this : nullptr; }
+  bool GetTabStripView() const { return initialized; }
+  const Region& GetPreferredSize() const { return *this; }
+  int width() const { return window.collapsed ? 0 : 300; }
+};
+
+struct BrowserView {
+  bool browser_widget_ = true;
+  Region region;
+  Region* vertical_tab_strip_region_view_ = &region;
+  BrowserWindowInterface* browser_ = &window;
+  BrowserWindowInterface* browser() { return browser_; }
+  bool browser_widget() const { return browser_widget_; }
+  bool IsFullscreen() const { return window.window_full; }
+  bool GetIsNormalType() const { return window.type == BrowserWindowInterface::Type::TYPE_NORMAL; }
+  bool Draw() {
+    /* TABSTRIP */
+    return !IsFullscreen() && GetIsNormalType() && window.vertical && region.initialized;
+  }
+};
+
+/* HOVER */
+
+struct Input {
+  BrowserView* browser_view_;
+  Region* vts_;
+  tabs::VerticalTabStripStateController* state_controller_ = &window;
+  bool is_expanded_on_hover_ = false;
+  int force_collapse_lock_count_ = 0, keep_current_state_lock_count_ = 0;
+  struct Query { const Input& self; bool Run() const { return self.is_expanded_on_hover_; } } is_expanded_cb_{*this};
+  BrowserView* browser_view() { return browser_view_; }
+  bool Admit() {
+    /* EVENT_GUARD */
+      return false;
+    }
+    auto* self = this;
+    /* EXPAND_GUARD */
+      return false;
+    }
+    return true;
+  }
+};
+
+enum class VerticalTabStripCollapsedState { kExpanded, kCollapsed };
+struct Horizontal {
+  VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state;
+};
+
+struct Layout {
+  Region* vertical_tab_strip_region_view;
+  Layout& views() { return *this; }
+  struct Data { bool window_state; } data;
+  Data* layout_data_ = &data;
+  bool is_fullscreen(bool value) const { return value; }
+  VerticalTabStripCollapsedState GetVerticalTabStripCollapsedState() const {
+    return window.collapsed ? VerticalTabStripCollapsedState::kCollapsed :
+                              VerticalTabStripCollapsedState::kExpanded;
+  }
+  int Rail() {
+    Horizontal layout;
+    auto* vertical_tab_strip = vertical_tab_strip_region_view;
+    int preferred_vertical_tab_strip_width = 0;
+    /* PREFERRED */
+    /* COLLAPSED */
+    return layout.vertical_tab_strip_collapsed_state == VerticalTabStripCollapsedState::kCollapsed
+               ? preferred_vertical_tab_strip_width
+               : std::max(120, preferred_vertical_tab_strip_width);
+  }
+};
+
+enum class TabStripAnimations { kVerticalTabStrip, kTabStripWidth, kExpand, kCollapse,
+                               kExpandOnHover, kCollapseOnHover, kIdle };
+struct BrowserAnimationController {
+  TabStripAnimations motion = TabStripAnimations::kIdle;
+  double dock_fraction = 1;
+  static BrowserAnimationController* From(BrowserWindowInterface*) {
+    static BrowserAnimationController instance;
+    return &instance;
+  }
+  auto GetCurrentMotion(TabStripAnimations) const { return motion; }
+  double GetCurrentValue(TabStripAnimations, TabStripAnimations) const { return dock_fraction; }
+  void Reset(TabStripAnimations, TabStripAnimations end) {
+    dock_fraction = end == TabStripAnimations::kExpand ? 1 : 0;
+    motion = TabStripAnimations::kIdle;
+  }
+};
+
+struct Transition {
+  zan::SidebarWindowMode fullscreen_mode_ = zan::SidebarWindowMode::kWindowed;
+  bool timer = false, is_expanded_on_hover_ = false;
+  struct { bool collapsed; } target_collapse_state_{window.collapsed};
+  BrowserWindowInterface* state_controller_ = &window;
+  BrowserView view;
+  BrowserView* browser_view() { return &view; }
+  std::optional<int> expand_on_hover_start_time_;
+  void ResetHoverTimers() { timer = false; }
+  void ResetExpandOnHoverTimers() {}
+  struct Callback {
+    Transition* self;
+    void Run(bool windowed) {
+      /* DISMISS */
+    }
+  } dismiss_hover_cb_{this};
+  /* MODE */
+};
+
+int main() {
+  using Mode = zan::SidebarWindowMode;
+  for (bool collapsed : {false, true}) {
+    window = {};
+    window.collapsed = collapsed;
+    BrowserView view;
+    Input input{&view, &view.region};
+    Layout layout{&view.region, {false}};
+    Transition state;
+    auto* anim = BrowserAnimationController::From(&window);
+    anim->dock_fraction = collapsed ? 0 : 1;
+    const int original = layout.Rail();
+    assert(original == (collapsed ? 0 : 300));
+    assert(ZanSidebarCanFloat(&view, &window) == collapsed);
+    window.window_full = layout.data.window_state = true;
+    assert(view.Draw() && ZanSidebarCanFloat(&view, &window));
+    state.SyncFullscreenMode(Mode::kBrowserFullscreen);
+    for (int x_px : {3, 1, 0}) {
+      const int x_dip = x_px * 2 / 3;
+      assert(input.Admit());
+      assert(zan::IsPointInLeadingEdgeTrigger(x_dip, 300, 2560, 1440, false, false, true, false, true));
+      state.is_expanded_on_hover_ = state.timer = true;
+      state.SyncFullscreenMode(Mode::kBrowserFullscreen);
+      assert(state.is_expanded_on_hover_ && state.timer && layout.Rail() == 0);
+      auto card = zan::ComputeSidebarShellLayout(240, 1440, 0, 6, 300, 240, false, true,
+                                                 false, false, 0, 0, zan::FlyoutWindowInset(true, false));
+      assert(card.visible && card.x == 5 && card.y == 5);
+    }
+    input.keep_current_state_lock_count_ = 1;
+    assert(!input.Admit());
+    input.keep_current_state_lock_count_ = 0;
+    anim->dock_fraction = 0;  // M160's hover motion auto-returns the dock channel.
+    window.pending = true;
+    assert(!view.Draw() && !input.Admit());
+    window.pending = false;
+    window.content_full = true;
+    state.SyncFullscreenMode(Mode::kHiddenFullscreen);
+    assert(!view.Draw() && !ZanSidebarCanFloat(&view, &window) && !state.is_expanded_on_hover_ && !state.timer);
+    window.content_full = false;
+    state.SyncFullscreenMode(Mode::kBrowserFullscreen);
+    assert(view.Draw() && !state.is_expanded_on_hover_ && layout.Rail() == 0);
+    state.is_expanded_on_hover_ = state.timer = true;
+    window.window_full = layout.data.window_state = false;
+    state.SyncFullscreenMode(Mode::kWindowed);
+    assert(!state.is_expanded_on_hover_ && !state.timer && window.collapsed == collapsed);
+    assert(anim->dock_fraction == (collapsed ? 0 : 1) && layout.Rail() == original);
+  }
+  BrowserView view;
+  window = {};
+  window.window_full = true;
+  for (auto flag : {&window.extension, &window.app_mode, &window.member, &window.forced}) {
+    *flag = true;
+    assert(!view.Draw());
+    *flag = false;
+  }
+  for (auto flag : {&window.shell, &window.vertical, &window.has_tab, &view.region.initialized}) {
+    *flag = false;
+    assert(!view.Draw());
+    *flag = true;
+  }
+  window.type = BrowserWindowInterface::Type::TYPE_POPUP;
+  assert(!view.Draw());
+  std::puts("Fullscreen sidebar: docked/collapsed x=3/1/0, zero rail, 5-DIP card, nested DOM, exit/restore and bypass gates passed");
+}

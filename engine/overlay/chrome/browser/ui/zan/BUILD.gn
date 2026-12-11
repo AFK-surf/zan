@@ -34,6 +34,7 @@ source_set("session_placement") {
 source_set("zan_switches") {
   public = [
     "zan_frame_spacing.h",
+    "zan_fullscreen_sidebar.h",
     "zan_switches.h",
   ]
   sources = [

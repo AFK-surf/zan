@@ -33,6 +33,7 @@ HARNESS = r'''
 #include <cassert>
 #include <cstdio>
 #include <optional>
+#include "chrome/browser/ui/zan/zan_fullscreen_sidebar.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 
 #define BUILDFLAG(X) BUILDFLAG_##X
@@ -116,6 +117,10 @@ struct Browser {
   int width() const { return 1000; }
   int height() const { return 800; }
   gfx::Rect GetBoundsInScreen() const { return gfx::Rect{origin_x, 0, width(), height()}; }
+  bool fullscreen = false;
+  bool browser_widget() const { return true; }
+  bool IsFullscreen() const { return fullscreen; }
+  bool GetIsNormalType() const { return true; }
   int browser() const { return 1; }
 };
 
@@ -141,6 +146,7 @@ namespace zan {
 inline constexpr int kZanShellViewId = 0x5A414E01;
 bool IsShellEnabled() { return true; }
 bool IsMemberBrowser(int) { return false; }
+bool CanFloatSidebarInFullscreen(int) { return true; }
 }  // namespace zan
 
 struct Widget {
@@ -186,8 +192,12 @@ struct Timer {
   void Start(int, int, int) { on = true; }
 };
 
+ELIGIBILITY
+
 struct Harness {
   Browser b;
+  zan::SidebarWindowMode fullscreen_mode_ = zan::SidebarWindowMode::kWindowed;
+  struct Dismiss { Harness* h; void Run(bool) { h->expanded = false; } } dismiss_hover_cb_{this};
   Browser* browser_view_ = &b;
   Vts v;
   Vts* vts_ = &v;
@@ -460,7 +470,8 @@ int main() {
 
   // Fullscreen omits the webpage inset -> tight 4 DIP trigger [0, 4), rejecting x=4/5:
   h.v.w.maximized = false;
-  h.v.w.fullscreen = true;
+  h.b.fullscreen = h.v.w.fullscreen = true;
+  h.s.collapsed = false;
   const int before_fs = h.expand_calls;
 #if TEST_IS_MAC
   h.OnEvent({{5, 300}, 0});
@@ -475,7 +486,7 @@ int main() {
 #endif
   assert(h.expand_calls == before_fs + 1 && h.expanded);
   h.expanded = false;
-  h.v.w.fullscreen = false;
+  h.b.fullscreen = h.v.w.fullscreen = false;
 
   // 6. RTL leading-edge trigger: x=1 on left does NOT trigger; x=992 on right
   //    reveals immediately in windowed mode, and kMouseExited at x=1002 also reveals!
@@ -505,6 +516,14 @@ int main() {
   return 0;
 }
 '''
+
+# The toggle replay has a second state-controller mock with the same interface.
+_patch = (ROOT / "engine/scripts/apply-patches.mjs").read_text()
+_gate = _patch[_patch.index("bool ZanSidebarCanFloat("):_patch.index("class ZanVtsHelper :")]
+HARNESS = HARNESS.replace("ELIGIBILITY", "template<class StateT>\n" +
+                          _gate.replace("BrowserView*", "Browser*").replace(
+                              "tabs::VerticalTabStripStateController*", "StateT*"))
+
 
 
 def run_flyout_region_probe(td: pathlib.Path, sanitize: list[str]) -> None:
