@@ -33,6 +33,7 @@
 #include "ui/compositor/layer_with_external_texture.h"
 #include "ui/gfx/color_space.h"
 #include "ui/gfx/geometry/rect.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/geometry/size.h"
 #include "ui/gfx/gpu_memory_buffer_handle.h"
 #include "ui/views/widget/widget.h"
@@ -42,9 +43,6 @@ namespace {
 constexpr int kProbeDipW = 240, kProbeDipH = 160;
 constexpr std::array<const char*, 4> kProbePatterns = {
     "black", "white", "premul", "srgb_probe"};
-int32_t ScalePx(int dip, double s) {
-  return std::max(1, static_cast<int32_t>(std::lround(dip * s)));
-}
 void ReleaseSlotViaLoader(const TextureFrameQuad& q) {
   auto* l = ZanInvarLoader::Get();
   if (l->is_loaded() && l->release_texture_slot())
@@ -80,19 +78,36 @@ bool ZanInvarTextureViewWin::AttachInvarSurfaceWithLuid(uint32_t low,
   auto* loader = ZanInvarLoader::Get();
   if (!loader->is_loaded() || !loader->attach_texture()) return false;
   const double scale = CurrentScaleFactor();
-  const int32_t pw = ScalePx(width(), scale), ph = ScalePx(height(), scale);
+  const TexturePixelSize px = ComputeTextureBackingSizePx(width(), height(), scale);
   ZanInvarTextureVtable vt = {};
   vt.struct_size = sizeof(vt);
   vt.base.struct_size = sizeof(vt.base);
   vt.on_texture_ready = &ZanInvarTextureViewWin::OnInvarTextureReadyThunk;
   surface_id_ = loader->attach_texture()(
-      surface_kind_.data(), static_cast<uint32_t>(surface_kind_.size()), pw, ph,
-      scale, /*clear_bg=*/1, low, high, &vt, this);
-  return surface_id_ > 0;
+      surface_kind_.data(), static_cast<uint32_t>(surface_kind_.size()), px.w,
+      px.h, scale, /*clear_bg=*/1, low, high, &vt, this);
+  if (surface_id_ <= 0) return false;
+  last_backing_px_ = px;
+  last_backing_scale_ = scale;
+  visibility_gate_.effective_visible = IsDrawn();
+  if (!visibility_gate_.effective_visible && loader->set_texture_visible()) {
+    loader->set_texture_visible()(surface_id_, 0);
+  }
+  if (loader->set_insets() && (top_inset_ != 0 || leading_inset_ != 0)) {
+    loader->set_insets()(surface_id_, top_inset_, leading_inset_);
+  }
+  if (!last_snapshot_.empty() &&
+      visibility_gate_.OnSnapshotPushed(/*attached=*/true) &&
+      loader->push_snapshot()) {
+    loader->push_snapshot()(surface_id_, last_snapshot_.data(),
+                            static_cast<uint32_t>(last_snapshot_.size()));
+  }
+  return true;
 }
 
 bool ZanInvarTextureViewWin::AttachIfSupported() {
-  if (surface_id_ > 0) return true;
+  if (recovery_.halted) return false;
+  if (surface_id_ > 0 || recovery_.needs_rebind) return true;
   auto* loader = ZanInvarLoader::Get();
   if (!loader->EnsureLoaded() || !loader->HasTextureSurfaceSupport()) return false;
   struct Ops {
@@ -111,7 +126,10 @@ bool ZanInvarTextureViewWin::AttachIfSupported() {
   }
   if (views::Widget* w = GetWidget()) {
     ZanWinVsyncPump::Get()->RegisterSurface(reinterpret_cast<uint64_t>(this), w);
-    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+    if (visibility_gate_.effective_visible) {
+      ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+      StartFirstFrameTimerIfNeeded();
+    }
   }
   return true;
 }
@@ -119,12 +137,63 @@ bool ZanInvarTextureViewWin::AttachIfSupported() {
 void ZanInvarTextureViewWin::PushSnapshot(const std::string& payload) {
   last_snapshot_ = payload;
   auto* l = ZanInvarLoader::Get();
-  if (surface_id_ <= 0 || !l->is_loaded() || !l->push_snapshot()) return;
+  if (!visibility_gate_.OnSnapshotPushed(surface_id_ > 0) || !l->is_loaded() ||
+      !l->push_snapshot()) {
+    return;
+  }
   l->push_snapshot()(surface_id_, payload.data(), static_cast<uint32_t>(payload.size()));
   ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 }
 
+void ZanInvarTextureViewWin::SetInsets(int top_inset, int leading_inset) {
+  if (top_inset_ == top_inset && leading_inset_ == leading_inset) return;
+  top_inset_ = top_inset;
+  leading_inset_ = leading_inset;
+  auto* l = ZanInvarLoader::Get();
+  if (surface_id_ > 0 && l->is_loaded() && l->set_insets()) {
+    l->set_insets()(surface_id_, top_inset_, leading_inset_);
+  }
+}
+
+void ZanInvarTextureViewWin::SetCornerRadii(int top_radius_dip,
+                                            int bottom_radius_dip) {
+  const int top = std::max(0, top_radius_dip);
+  const int bottom = std::max(0, bottom_radius_dip);
+  if (top_corner_radius_dip_ == top && bottom_corner_radius_dip_ == bottom) {
+    return;
+  }
+  top_corner_radius_dip_ = top;
+  bottom_corner_radius_dip_ = bottom;
+  if (layer()) {
+    layer()->SetRoundedCornerRadius(
+        gfx::RoundedCornersF(top, top, bottom, bottom));
+    layer()->SetIsFastRoundedCorner(top > 0 || bottom > 0);
+  }
+}
+
+void ZanInvarTextureViewWin::SetHaltedCallback(base::RepeatingClosure callback) {
+  on_halted_ = std::move(callback);
+}
+
+void ZanInvarTextureViewWin::SetFrameStateCallback(base::RepeatingClosure callback) {
+  on_frame_state_changed_ = std::move(callback);
+}
+
+void ZanInvarTextureViewWin::NotifyHaltedIfNeeded() {
+  if (!recovery_.halted || halted_notified_) return;
+  halted_notified_ = true;
+  StopFirstFrameTimer();
+  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+  if (on_halted_) on_halted_.Run();
+}
+
+void ZanInvarTextureViewWin::NotifyFrameStateChanged() {
+  if (on_frame_state_changed_) on_frame_state_changed_.Run();
+}
+
 void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
+  last_backing_px_ = {0, 0};
+  last_backing_scale_ = 0.0;
   if (surface_id_ > 0) {
     const int32_t sid = surface_id_;
     surface_id_ = 0;
@@ -134,8 +203,10 @@ void ZanInvarTextureViewWin::DetachInvarSurfaceOnly() {
 
 void ZanInvarTextureViewWin::Detach() {
   StopRecoveryTimer();
+  StopFirstFrameTimer();
   ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
   ClearLayerTexture();
+  ResetRecoveryForDetach(recovery_);
   slots_.Clear();
   DetachInvarSurfaceOnly();
 }
@@ -143,21 +214,49 @@ void ZanInvarTextureViewWin::Detach() {
 void ZanInvarTextureViewWin::OnBoundsChanged(const gfx::Rect&) { SyncTextureSize(); }
 void ZanInvarTextureViewWin::OnDeviceScaleFactorChanged(float old_s, float new_s) {
   views::View::OnDeviceScaleFactorChanged(old_s, new_s);
+  if (new_s > 0.0f) device_scale_factor_ = new_s;
   SyncTextureSize();
 }
 void ZanInvarTextureViewWin::SyncTextureSize() {
   auto* l = ZanInvarLoader::Get();
   if (surface_id_ <= 0 || !l->is_loaded() || !l->resize_texture()) return;
   const double s = CurrentScaleFactor();
-  l->resize_texture()(surface_id_, ScalePx(width(), s), ScalePx(height(), s), s);
-  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  const TexturePixelSize px = ComputeTextureBackingSizePx(width(), height(), s);
+  if (px == last_backing_px_ && s == last_backing_scale_) return;
+  last_backing_px_ = px;
+  last_backing_scale_ = s;
+  l->resize_texture()(surface_id_, px.w, px.h, s);
+  if (visibility_gate_.effective_visible) {
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  }
 }
-void ZanInvarTextureViewWin::VisibilityChanged(views::View*, bool visible) {
+void ZanInvarTextureViewWin::VisibilityChanged(views::View* starting_from,
+                                               bool visible) {
+  const bool drawn = visible && IsDrawn();
+  const bool should_flush = visibility_gate_.OnVisibilityChanged(
+      drawn, surface_id_ > 0, !last_snapshot_.empty());
   auto* l = ZanInvarLoader::Get();
   if (surface_id_ <= 0 || !l->is_loaded() || !l->set_texture_visible()) return;
-  if (!visible) ClearLayerTexture();
-  l->set_texture_visible()(surface_id_, visible ? 1 : 0);
-  if (visible) ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  if (!drawn) {
+    StopFirstFrameTimer();
+    ClearLayerTexture();
+    l->set_texture_visible()(surface_id_, 0);
+    if (starting_from != this) {
+      NotifyFrameStateChanged();
+    }
+    return;
+  }
+  l->set_texture_visible()(surface_id_, 1);
+  if (should_flush && l->push_snapshot()) {
+    l->push_snapshot()(surface_id_, last_snapshot_.data(),
+                       static_cast<uint32_t>(last_snapshot_.size()));
+  }
+  SyncTextureSize();
+  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  StartFirstFrameTimerIfNeeded();
+  if (starting_from != this && !recovery_.has_active_layer_resource) {
+    NotifyFrameStateChanged();
+  }
 }
 void ZanInvarTextureViewWin::RemovedFromWidget() {
   Detach();
@@ -191,6 +290,7 @@ void ZanInvarTextureViewWin::ClearLayerTexture() {
     layer()->AsWithExternalTexture()->ClearTexture();
 }
 void ZanInvarTextureViewWin::UnbindLostProvider() {
+  StopFirstFrameTimer();
   UnbindContextProvider();
   ClearLayerTexture();
   // Retire the dead Invar surface so recovery allocates a fresh 3-slot ring.
@@ -201,6 +301,26 @@ void ZanInvarTextureViewWin::StartRecoveryTimer(int delay_ms) {
                         &ZanInvarTextureViewWin::AttemptRecovery);
 }
 void ZanInvarTextureViewWin::StopRecoveryTimer() { recovery_timer_.Stop(); }
+void ZanInvarTextureViewWin::StartFirstFrameTimerIfNeeded() {
+  if (surface_id_ <= 0 || recovery_.has_active_layer_resource ||
+      recovery_.halted || recovery_.needs_rebind ||
+      !visibility_gate_.effective_visible || first_frame_timer_.IsRunning()) {
+    return;
+  }
+  first_frame_timer_.Start(FROM_HERE, base::Milliseconds(kFirstFrameTimeoutMs),
+                           this, &ZanInvarTextureViewWin::OnFirstFrameTimeout);
+}
+void ZanInvarTextureViewWin::StopFirstFrameTimer() { first_frame_timer_.Stop(); }
+void ZanInvarTextureViewWin::OnFirstFrameTimeout() {
+  struct HaltOps {
+    ZanInvarTextureViewWin* v;
+    void StopRecoveryTimer() { v->StopRecoveryTimer(); }
+    void UnbindLostProvider() { v->UnbindLostProvider(); }
+  } h_ops{this};
+  if (HandleFirstFrameTimeout(slots_, recovery_, h_ops)) {
+    NotifyHaltedIfNeeded();
+  }
+}
 void ZanInvarTextureViewWin::OnContextLost() {
   struct Ops {
     ZanInvarTextureViewWin* v;
@@ -209,7 +329,8 @@ void ZanInvarTextureViewWin::OnContextLost() {
     void StartRecoveryTimer(int ms) { v->StartRecoveryTimer(ms); }
   } ops{this};
   HandleContextLostForEpoch(slots_, recovery_, recovery_.context_epoch, ops);
-  if (recovery_.halted) ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+  NotifyHaltedIfNeeded();
+  NotifyFrameStateChanged();
 }
 void ZanInvarTextureViewWin::AttemptRecovery() {
   struct Ops {
@@ -223,14 +344,22 @@ void ZanInvarTextureViewWin::AttemptRecovery() {
     LuidSnapshot QueryChromiumLuid() const { return QueryChromiumHardwareLuid(); }
     bool AttachWithLuid(uint32_t low, int32_t high) { return v->AttachInvarSurfaceWithLuid(low, high); }
     void RequestInvarRedraw() {
-      if (!v->last_snapshot_.empty()) v->PushSnapshot(v->last_snapshot_);
-      else ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(v));
+      // AttachInvarSurfaceWithLuid already pushed `last_snapshot_` once when
+      // drawn (or marked it dirty when hidden); only kick VSync here.
+      if (v->visibility_gate_.effective_visible) {
+        ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(v));
+        v->StartFirstFrameTimerIfNeeded();
+      }
     }
   } ops{this};
-  AttemptBoundedRecovery(slots_, recovery_, ops);
-  if (recovery_.halted) ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(this));
+  const bool recovered = AttemptBoundedRecovery(slots_, recovery_, ops);
+  NotifyHaltedIfNeeded();
+  if (recovered) {
+    NotifyFrameStateChanged();
+  }
 }
 double ZanInvarTextureViewWin::CurrentScaleFactor() const {
+  if (device_scale_factor_ > 0.0f) return device_scale_factor_;
   const views::Widget* w = GetWidget();
   const ui::Compositor* c = w ? w->GetCompositor() : nullptr;
   return (c && c->device_scale_factor() > 0.0f) ? c->device_scale_factor() : 1.0;
@@ -264,18 +393,8 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
                                 gfx::ColorSpace::CreateSRGB(), kTopLeft_GrSurfaceOrigin,
                                 kPremul_SkAlphaType, gpu::SHARED_IMAGE_USAGE_DISPLAY_READ,
                                 "ZanInvarSharedTexture");
-      auto si = self->context_provider_->SharedImageInterface()->CreateSharedImage(
+      return self->context_provider_->SharedImageInterface()->CreateSharedImage(
           info, std::move(gmb));
-      if (!si && !self->recovery_.ever_presented) {
-        struct HaltOps {
-          ZanInvarTextureViewWin* v;
-          void StopRecoveryTimer() { v->StopRecoveryTimer(); }
-          void UnbindLostProvider() { v->UnbindLostProvider(); }
-        } h_ops{self};
-        HaltTextureSurface(self->slots_, self->recovery_, h_ops);
-        ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(self));
-      }
-      return si;
     }
     void SubmitAndSchedulePaint(const scoped_refptr<gpu::ClientSharedImage>& si,
                                 const TextureFrameQuad& q, int32_t dw, int32_t dh) {
@@ -320,8 +439,12 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
                     weak_self ? &weak_self->slots_ : nullptr, std::move(held),
                     quad, tok.HasData(), is_lost, &ReleaseSlotViaLoader, d_ops,
                     weak_self ? &weak_self->recovery_ : nullptr, frame_epoch);
-                if (weak_self && weak_self->recovery_.halted)
-                  ZanWinVsyncPump::Get()->UnregisterSurface(reinterpret_cast<uint64_t>(weak_self.get()));
+                if (weak_self) {
+                  weak_self->NotifyHaltedIfNeeded();
+                  if (!weak_self->recovery_.has_active_layer_resource) {
+                    weak_self->NotifyFrameStateChanged();
+                  }
+                }
               },
               si, self->context_provider_, self->weak_factory_.GetWeakPtr(), epoch, q),
           gfx::Size(dw, dh));
@@ -330,11 +453,27 @@ void ZanInvarTextureViewWin::OnInvarTextureReadyThunk(
       self->layer()->SchedulePaint(gfx::Rect(0, 0, dw, dh));
     }
   } ops{self, submitted_epoch};
+  const bool had_active_frame = self->recovery_.has_active_layer_resource;
   const bool ok = HandleTextureFrameReady(
       self->slots_,
       TextureFrameDesc{sid, slot, reinterpret_cast<uintptr_t>(nt_handle), gen, pw, ph,
                        serial, std::max(1, self->width()), std::max(1, self->height())},
       ops);
+  if (!ok) {
+    struct HaltOps {
+      ZanInvarTextureViewWin* v;
+      void StopRecoveryTimer() { v->StopRecoveryTimer(); }
+      void UnbindLostProvider() { v->UnbindLostProvider(); }
+    } h_ops{self};
+    if (HandleFirstFrameImportFailure(self->slots_, self->recovery_, h_ops)) {
+      self->NotifyHaltedIfNeeded();
+    }
+    return;
+  }
+  self->StopFirstFrameTimer();
+  if (!had_active_frame && self->recovery_.has_active_layer_resource) {
+    self->NotifyFrameStateChanged();
+  }
   if (ok) {
     const uint64_t pres_gen = self->recovery_.presentation_gen;
     if (views::Widget* w = self->GetWidget(); w && w->GetCompositor()) {

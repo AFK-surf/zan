@@ -1,7 +1,9 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_TEXTURE_EMBED_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_TEXTURE_EMBED_POLICY_H_
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 
@@ -250,6 +252,143 @@ void CompleteOrDeferTextureRelease(TextureSlotCache<SharedImageHandle>* cache,
     ops.SignalSyncToken(std::move(lease));
   }
 }
+
+struct TexturePixelSize {
+  int32_t w = 1;
+  int32_t h = 1;
+  bool operator==(const TexturePixelSize&) const = default;
+};
+
+// Computes physical backing pixel size for a logical DIP rect at `scale`.
+// Uses ceiling (with 1e-6 epsilon for exact binary-float multiples) so
+// fractional DPIs (125%, 150%, 175%) never under-allocate by 1 physical pixel
+// and leave a sub-pixel edge gap between the texture quad and shadow frame.
+inline TexturePixelSize ComputeTextureBackingSizePx(int dip_w,
+                                                    int dip_h,
+                                                    double scale) {
+  const double s = (scale > 0.0) ? scale : 1.0;
+  auto to_px = [s](int dip) -> int32_t {
+    if (dip <= 0) return 1;
+    return std::max<int32_t>(
+        1, static_cast<int32_t>(std::ceil(static_cast<double>(dip) * s - 1e-6)));
+  };
+  return {to_px(dip_w), to_px(dip_h)};
+}
+
+inline constexpr int kFirstFrameTimeoutMs = 1500;
+
+inline void ResetRecoveryForDetach(TextureRecoveryState& r) {
+  InvalidatePendingPresentations(r);
+  ++r.context_epoch;
+  r.needs_rebind = false;
+}
+
+template <typename SharedImageHandle, typename HaltOps>
+inline bool HandleFirstFrameImportFailure(
+    TextureSlotCache<SharedImageHandle>& cache,
+    TextureRecoveryState& r,
+    HaltOps& ops) {
+  if (r.ever_presented || r.halted || r.needs_rebind) return false;
+  HaltTextureSurface(cache, r, ops);
+  return true;
+}
+
+template <typename SharedImageHandle, typename HaltOps>
+inline bool HandleFirstFrameTimeout(TextureSlotCache<SharedImageHandle>& cache,
+                                    TextureRecoveryState& r,
+                                    HaltOps& ops) {
+  if (r.has_active_layer_resource || r.halted || r.needs_rebind) return false;
+  HaltTextureSurface(cache, r, ops);
+  return true;
+}
+
+// Single-owner presentation plan for the Windows floating sidebar under
+// `--zan-win-texture-embed`. Invariants:
+// - When `switch_enabled == false`, always keeps the legacy path untouched.
+// - During `texture_recovering`, recovery timer exclusively owns re-attach
+//   (`should_attach_texture == false`).
+// - Legacy HWND stays visible until `texture_has_frame == true` (no blank card
+//   on first attach, late first frame, missing first frame, or recovery gap).
+// - When flying out on the texture path, card corner radii match shadow radii
+//   1:1 with `fast_rounded_corner = true` so only the card is clipped while
+//   `ShadowFrameView` paints the shadow outside the clip at identical bounds.
+struct FlyoutTexturePresentationPlan {
+  bool use_texture_view = false;
+  bool should_attach_texture = false;
+  bool show_texture_view = false;
+  bool show_legacy_host = true;
+  int card_top_radius_dip = 0;
+  int card_bottom_radius_dip = 0;
+  bool fast_rounded_corner = false;
+  int shadow_top_radius_dip = 0;
+  int shadow_bottom_radius_dip = 0;
+};
+
+inline FlyoutTexturePresentationPlan ResolveFlyoutTexturePresentation(
+    bool switch_enabled,
+    bool flyout_active,
+    bool has_non_empty_bounds,
+    bool texture_attached,
+    bool texture_fallback,
+    int top_radius_dip,
+    int bottom_radius_dip,
+    int min_flyout_radius_dip = 8,
+    bool texture_has_frame = false,
+    bool texture_recovering = false) {
+  FlyoutTexturePresentationPlan plan;
+  if (flyout_active) {
+    const int min_r = std::max(0, min_flyout_radius_dip);
+    plan.shadow_top_radius_dip = std::max(top_radius_dip, min_r);
+    plan.shadow_bottom_radius_dip = std::max(bottom_radius_dip, min_r);
+  }
+  if (!switch_enabled || !flyout_active || texture_fallback) {
+    return plan;
+  }
+  const bool has_lifecycle = texture_attached || texture_recovering;
+  plan.use_texture_view = has_lifecycle || has_non_empty_bounds;
+  plan.should_attach_texture =
+      !texture_attached && !texture_recovering && has_non_empty_bounds;
+  plan.show_texture_view = texture_attached;
+  const bool handoff_ready =
+      texture_attached && texture_has_frame && !texture_recovering;
+  plan.show_legacy_host = !handoff_ready;
+  if (plan.show_texture_view) {
+    plan.card_top_radius_dip = plan.shadow_top_radius_dip;
+    plan.card_bottom_radius_dip = plan.shadow_bottom_radius_dip;
+    plan.fast_rounded_corner =
+        plan.card_top_radius_dip > 0 || plan.card_bottom_radius_dip > 0;
+  }
+  return plan;
+}
+
+// Tracks effective drawn visibility (self AND ancestors) so a texture view
+// whose own `GetVisible()` stays true while an ancestor (`ZanShellView`) is
+// hidden never pushes snapshots or kicks VSync until actually drawn again.
+struct TextureVisibilityGate {
+  bool effective_visible = false;
+  bool snapshot_dirty = false;
+
+  bool OnSnapshotPushed(bool attached) {
+    if (!attached || !effective_visible) {
+      snapshot_dirty = true;
+      return false;
+    }
+    snapshot_dirty = false;
+    return true;
+  }
+
+  bool OnVisibilityChanged(bool is_drawn, bool attached, bool has_snapshot) {
+    effective_visible = is_drawn;
+    if (!effective_visible || !attached) {
+      return false;
+    }
+    if (snapshot_dirty && has_snapshot) {
+      snapshot_dirty = false;
+      return true;
+    }
+    return false;
+  }
+};
 
 }  // namespace zan
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_TEXTURE_EMBED_POLICY_H_

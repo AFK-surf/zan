@@ -71,3 +71,22 @@ test "default-off sidebar builder stays unaffected when no tex_probe is attached
   debug_assert(tex_probes_by_wid.length() == 0, "sidebar attach leaves tex_probes_by_wid empty")
   stores_by_wid.remove(wid)
 }
+
+test "texture sidebar eager registration retains pre-first-frame snapshot and insets" {
+  // PR-d: `zan_pion_attach_texture("sidebar", ...)` calls `register_attached_surface`
+  // before Invar's lazy first-frame builder runs, so initial `push_snapshot` and
+  // `set_insets` calls land in `stores_by_wid[wid]` instead of being dropped.
+  let wid = 7703
+  register_attached_surface(wid, "sidebar")
+  debug_assert(stores_by_wid.contains(wid), "sidebar texture attach eagerly creates SidebarStore")
+  debug_assert(!tex_probes_by_wid.contains(wid), "sidebar texture attach does not register tex_probe")
+  match stores_by_wid.get(wid) {
+    Some(store) => store.apply_insets(32, 12)
+    None => debug_assert(false, "sidebar store missing after eager registration")
+  }
+  let builder = resolve_surface_builder(wid, "sidebar")
+  let t = ui::Tester::tree(builder, w=232.0, h=792.0, theme=lg::ui_theme)
+  t.draw()
+  debug_assert(has_any_nonempty_words(t), "texture sidebar renders sidebar content")
+  stores_by_wid.remove(wid)
+}

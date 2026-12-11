@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
@@ -32,8 +33,15 @@ class ZanInvarTextureViewWin : public views::View,
 
   bool AttachIfSupported();
   void PushSnapshot(const std::string& payload);
+  void SetInsets(int top_inset, int leading_inset);
+  void SetCornerRadii(int top_radius_dip, int bottom_radius_dip);
+  void SetHaltedCallback(base::RepeatingClosure callback);
+  void SetFrameStateCallback(base::RepeatingClosure callback);
   void Detach();
   bool is_attached() const { return surface_id_ > 0; }
+  bool is_recovering() const { return recovery_.needs_rebind && !recovery_.halted; }
+  bool has_committed_frame() const { return recovery_.has_active_layer_resource; }
+  bool is_halted() const { return recovery_.halted; }
 
   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
   void OnDeviceScaleFactorChanged(float old_scale, float new_scale) override;
@@ -58,17 +66,34 @@ class ZanInvarTextureViewWin : public views::View,
   void UnbindLostProvider();
   void StartRecoveryTimer(int delay_ms);
   void StopRecoveryTimer();
+  void StartFirstFrameTimerIfNeeded();
+  void StopFirstFrameTimer();
+  void OnFirstFrameTimeout();
   void AttemptRecovery();
+  void NotifyHaltedIfNeeded();
+  void NotifyFrameStateChanged();
   double CurrentScaleFactor() const;
 
   std::string surface_kind_;
   std::string last_snapshot_;
+  TextureVisibilityGate visibility_gate_;
+  int top_inset_ = 0;
+  int leading_inset_ = 0;
+  int top_corner_radius_dip_ = 0;
+  int bottom_corner_radius_dip_ = 0;
+  float device_scale_factor_ = 0.0f;
+  TexturePixelSize last_backing_px_{0, 0};
+  double last_backing_scale_ = 0.0;
   int32_t surface_id_ = 0;
   bool observing_context_ = false;
+  bool halted_notified_ = false;
+  base::RepeatingClosure on_halted_;
+  base::RepeatingClosure on_frame_state_changed_;
   scoped_refptr<viz::RasterContextProvider> context_provider_;
   TextureSlotCache<scoped_refptr<gpu::ClientSharedImage>> slots_;
   TextureRecoveryState recovery_;
   base::OneShotTimer recovery_timer_;
+  base::OneShotTimer first_frame_timer_;
   base::WeakPtrFactory<ZanInvarTextureViewWin> weak_factory_{this};
 };
 

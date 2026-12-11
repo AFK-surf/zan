@@ -1198,7 +1198,16 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
                                       flyout_bottom_corner_radius_dip_,
                                       flyout_active);
 #if BUILDFLAG(IS_WIN)
-    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+    const bool using_tex = shell_view_ && shell_view_->IsUsingTextureHost();
+    if (!using_tex) {
+      if (legacy_snapshot_dirty_) {
+        legacy_snapshot_dirty_ = false;
+        snapshot_gate_.Reset();
+        PushSnapshot();
+      } else {
+        ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+      }
+    }
 #endif
   }
 }
@@ -1273,8 +1282,22 @@ base::DictValue ZanInvarSidebar::FlushAndBuildOverlaySnapshot(
   if (surface_id_ > 0 && ZanInvarLoader::Get()->is_loaded()) {
     if (std::optional<std::string> encoded = base::WriteJson(snap);
         encoded && snapshot_gate_.ShouldPush(*encoded)) {
+#if BUILDFLAG(IS_WIN)
+      if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+        legacy_snapshot_dirty_ = true;
+        shell_view_->OnSidebarSnapshotEncoded(*encoded);
+      } else {
+        legacy_snapshot_dirty_ = false;
+        ZanInvarLoader::Get()->push_snapshot()(
+            surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+        if (shell_view_) {
+          shell_view_->OnSidebarSnapshotEncoded(*encoded);
+        }
+      }
+#else
       ZanInvarLoader::Get()->push_snapshot()(
           surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+#endif
     }
   }
   return AttachOverlayToSnapshot(std::move(snap), overlay_request, open, seq);
@@ -1310,10 +1333,22 @@ void ZanInvarSidebar::PushSnapshot() {
   if (!snapshot_gate_.ShouldPush(*encoded)) {
     return;
   }
+#if BUILDFLAG(IS_WIN)
+  if (shell_view_ && shell_view_->IsUsingTextureHost()) {
+    legacy_snapshot_dirty_ = true;
+    shell_view_->OnSidebarSnapshotEncoded(*encoded);
+  } else {
+    legacy_snapshot_dirty_ = false;
+    ZanInvarLoader::Get()->push_snapshot()(
+        surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
+    if (shell_view_) {
+      shell_view_->OnSidebarSnapshotEncoded(*encoded);
+    }
+    ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
+  }
+#else
   ZanInvarLoader::Get()->push_snapshot()(
       surface_id_, encoded->data(), static_cast<uint32_t>(encoded->size()));
-#if BUILDFLAG(IS_WIN)
-  ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
   if (shell_view_) {
     shell_view_->NotifyOverlaySnapshotUpdated(snap);
