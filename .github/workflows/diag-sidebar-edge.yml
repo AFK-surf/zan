@@ -31,8 +31,26 @@ jobs:
           if ($hash -ne $zip.sha256 -or $hash -ne 'f69de020be2a2b5846d9d3369a88f56668df0169f8665cccb3a91d69fc0fd12e') { throw "Archive hash mismatch" }
           7z x portable.zip -oportable -bso0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install -q pillow pywin32
-          python ui/scripts/diag/release-edge.py
+          foreach ($mode in 0,1) {
+            $lab = ./ui/scripts/diag/lab/start.ps1 -EngineZip portable.zip -Sha256 $hash -Opaque:([bool]$mode)
+            $launch = Get-Content "$lab/launch.json" -Raw | ConvertFrom-Json
+            try {
+              $p = Get-Process -Id $launch.BrowserPID
+              if (-not $p.WaitForInputIdle(30000)) { throw 'Candidate failed to start' }
+              Start-Sleep -Seconds 3
+              $shell = New-Object -ComObject WScript.Shell
+              [void]$shell.AppActivate($p.Id)
+              ./ui/scripts/diag/lab/capture.ps1 -Dir $lab -Label initial
+              New-Item -ItemType Directory -Force evidence | Out-Null
+              Copy-Item "$lab/initial.json" "evidence/lab-$mode.json"
+              Copy-Item "$lab/initial.png" "evidence/lab-$mode.png"
+              if ((Get-Item "evidence/lab-$mode.png").Length -lt 1000) {throw 'Empty screenshot'}
+            } finally {
+              if (Get-Process -Id $launch.BrowserPID -ErrorAction SilentlyContinue) {
+                taskkill /PID $launch.BrowserPID /T /F
+              }
+            }
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
