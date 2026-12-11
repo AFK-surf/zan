@@ -1718,6 +1718,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
+    active_tab_snap_id: Some(fn() {
+      let id = store.snap_active_tab_id.v
+      if id >= 0 { id.to_string() } else { "" }
+    }),
     on_copy_url: Some(fn() {
       let u = store.active_url.untracked()
       if sidebar_url_is_copyable(u) {

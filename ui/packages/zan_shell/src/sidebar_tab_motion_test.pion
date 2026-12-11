@@ -1,0 +1,289 @@
+import "lg"
+import "ui"
+import "view"
+
+// A tab opened or closed in the Space shown makes its way as Zen's (SidebarStore::apply_snapshot tells it as a
+// transition; the list's TAB_OPEN_MS / TAB_CLOSE_MS ease-out way, the row drawn whole over the room it opens or
+// closes, fading as it goes). Its words meet the next row's for a frame or two, faded: Invar's list motion
+// allowance (`list_motion_overlap_allowed`), as Zen's own curve has them.
+
+fn tm_snapshot(tabs : Array[TabItem], active~ : Int = 1, space~ : String = "work", dark~ : Bool = false) -> SidebarSnapshot {
+  SidebarSnapshot::{
+    ..parse_snapshot_json("{\"windowId\":\"motion-test\",\"darkMode\":\{dark},\"activeProfileId\":\"Default\",\"activeSpaceId\":\"\{space}\",\"spaces\":[{\"id\":\"work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"home\",\"name\":\"Home\",\"profileId\":\"Default\"}]}"),
+    tabs,
+    active_tab_id: active,
+  }
+}
+
+fn tm_tab(id : Int, title : String) -> TabItem {
+  TabItem::{ ..TabItem::empty(id), id, title, space_id: "work", url: "https://example.com/\{id}" }
+}
+
+fn tm_tree(store : SidebarStore) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=300.0, h=520.0, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+  t.check_looks(false)
+  t.run_for(200.0)
+  t
+}
+
+/// `ms` of frames at 60 Hz.
+fn tm_frames(t : ui::Tester, ms : Double) -> Unit {
+  let n = (ms * 60.0 / 1000.0).ceil().to_int()
+  for _ in 0..<n {
+    t.frame(ms=1000.0 / 60.0)
+  }
+}
+
+fn tm_y(t : ui::Tester, words : String) -> Double {
+  match t.drawn_of(words) {
+    Some(p) => p.1
+    None => -1.0
+  }
+}
+
+/// The ground of the tab wash box containing `words`'s drawn text in the last frame.
+fn tm_wash_of(t : ui::Tester, words : String) -> Int64 {
+  match t.drawn_of(words) {
+    Some(p) => {
+      for d in t.drawn() {
+        if d.radius == shell_ui::SHELL_ROW_R && (d.h - 36.0).abs() < 1.0 && d.w > 200.0 && p.1 >= d.y && p.1 <= d.y + d.h {
+          return d.ground
+        }
+      }
+      -1L
+    }
+    None => -1L
+  }
+}
+
+test "sidebar tab motion: a closed tab fades as its room closes and the row under it moves up the way, 100ms ease-out" {
+  with_zan_test_globals(fn() {
+    for selected in [1, 2] {
+      let store = SidebarStore::new(31, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let (a, b, c) = (tm_tab(1, "Alpha row"), tm_tab(2, "Bravo closing"), tm_tab(3, "Charlie follows"))
+      store.apply_snapshot(tm_snapshot([a, b, c], active=selected))
+      let t = tm_tree(store)
+      let (from, row) = (tm_y(t, "Charlie follows"), tm_y(t, "Charlie follows") - tm_y(t, "Bravo closing"))
+      debug_assert(row > 20.0, "rows a row apart: \{row}")
+      store.apply_snapshot(tm_snapshot([a, c], active=if selected == 2 { 3 } else { 1 }))
+      t.frame(ms=1000.0 / 60.0)
+      let first = from - tm_y(t, "Charlie follows")
+      debug_assert(first > 0.0 && first < row, "selected \{selected}: first frame moved part of the way: \{first} of \{row}")
+      debug_assert(t.drawn_of("Bravo closing") is Some(_), "selected \{selected}: the closing row is still drawn, fading")
+      debug_assert(t.query(view::Role::Button, label="Bravo closing") is None, "selected \{selected}: a closing row takes no press")
+      t.frame(ms=1000.0 / 60.0)
+      let second = from - tm_y(t, "Charlie follows")
+      debug_assert(second > first && second < row, "selected \{selected}: second frame further, still on its way: \{second}")
+      // (ease-out: the first frame goes further than the second)
+      debug_assert(first > second - first, "selected \{selected}: eases out: \{first} then \{second - first}")
+      t.run_for(120.0)
+      debug_assert((from - tm_y(t, "Charlie follows") - row).abs() < 0.5, "selected \{selected}: ends a row up")
+      debug_assert(t.drawn_of("Bravo closing") is None, "selected \{selected}: the closed row is let go")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: closing the active tab snaps the successor's selected card to full on frame 1 (light and dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let store = SidebarStore::new(35, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let (a, b, c) = (tm_tab(1, "Alpha active"), tm_tab(2, "Bravo successor"), tm_tab(3, "Charlie tail"))
+      store.apply_snapshot(tm_snapshot([a, b, c], active=1, dark=dark))
+      let t = tm_tree(store)
+      let selected_card = tm_wash_of(t, "Alpha active")
+      debug_assert(selected_card != -1L && (selected_card & 0xFFL) > 0L, "\{tone}: active tab has solid selected card: \{selected_card}")
+      debug_assert(tm_wash_of(t, "Bravo successor") == 0L, "\{tone}: successor starts unselected")
+      let from = tm_y(t, "Bravo successor")
+      let row = from - tm_y(t, "Alpha active")
+      // Close the active tab; Bravo becomes the new active tab and slides up.
+      store.apply_snapshot(tm_snapshot([b, c], active=2, dark=dark))
+      t.frame(ms=1000.0 / 60.0)
+      let moved = from - tm_y(t, "Bravo successor")
+      debug_assert(moved > 0.0 && moved < row, "\{tone}: frame 1 successor is mid-slide (\{moved} of \{row})")
+      let frame1_wash = tm_wash_of(t, "Bravo successor")
+      debug_assert(
+        frame1_wash == selected_card,
+        "\{tone}: frame 1 successor must already have full selected card \{selected_card}, got \{frame1_wash}",
+      )
+      t.run_for(120.0)
+      debug_assert((from - tm_y(t, "Bravo successor") - row).abs() < 0.5, "\{tone}: successor settled a row up")
+      debug_assert(tm_wash_of(t, "Bravo successor") == selected_card, "\{tone}: successor keeps full selected card at rest")
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: real pointer click on active tab close button snaps successor card on frame 1, and later live switches still ease (light and dark)" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let tone = if dark { "dark" } else { "light" }
+      let (a, b, c) = (tm_tab(1, "Alpha active"), tm_tab(2, "Bravo successor"), tm_tab(3, "Charlie tail"))
+      let answer : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+      let called = signals::ref_new(false)
+      let st = SidebarStore::new(39, fn(m, _) { if m == "closeTab" { called.v = true; (answer.v)() } }, fn(_, _, _, _) { () })
+      answer.v = fn() { st.apply_snapshot(tm_snapshot([b, c], active=2, dark=dark)) }
+      st.apply_snapshot(tm_snapshot([a, b, c], active=1, dark=dark))
+      let t = tm_tree(st)
+      let rect = t.get(view::Role::Button, label="Alpha active").rect
+      let x = rect.0 + rect.2 - 14.0
+      let y = rect.1 + rect.3 * 0.5
+      let expected = tm_wash_of(t, "Alpha active")
+      let start = tm_y(t, "Bravo successor")
+      t.move_to(x, y)
+      t.frame(ms=16.0)
+      t.tap_once(x, y)
+      t.frame(ms=16.0)
+      let observed = tm_wash_of(t, "Bravo successor")
+      let dy = start - tm_y(t, "Bravo successor")
+      debug_assert(called.v, "\{tone}: closeTab callback fired")
+      debug_assert(dy > 0.0, "\{tone}: successor moved up on frame 1, dy=\{dy}")
+      debug_assert(observed == expected, "\{tone}: pointer close frame 1 wash=\{observed} expected=\{expected} dy=\{dy}")
+      t.run_for(180.0)
+      debug_assert(tm_wash_of(t, "Bravo successor") == expected, "\{tone}: settled at selected card")
+      // Now switch to another live tab (Charlie) and back to Bravo: both must ease (not snap on frame 1).
+      t.move_to(0.0, 0.0)
+      t.run_for(120.0)
+      st.apply_snapshot(tm_snapshot([b, c], active=3, dark=dark))
+      t.frame(ms=8.0)
+      let charlie_f1 = tm_wash_of(t, "Charlie tail")
+      debug_assert(charlie_f1 != expected, "\{tone}: switching to live Charlie must ease, not snap: \{charlie_f1}")
+      t.run_for(200.0)
+      debug_assert(tm_wash_of(t, "Charlie tail") == expected, "\{tone}: Charlie settled selected")
+      st.apply_snapshot(tm_snapshot([b, c], active=2, dark=dark))
+      t.frame(ms=8.0)
+      let bravo_back_f1 = tm_wash_of(t, "Bravo successor")
+      debug_assert(bravo_back_f1 != expected, "\{tone}: switching back to live Bravo must ease, not snap: \{bravo_back_f1}")
+      t.run_for(200.0)
+      debug_assert(tm_wash_of(t, "Bravo successor") == expected, "\{tone}: Bravo settled selected again")
+      answer.v = fn() { () }
+      t.dispose()
+    }
+  })
+}
+
+test "sidebar tab motion: an opened tab grows in and the rows under it move down over 120ms, and closing it on its way goes back from where it is" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(32, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let (a, b) = (tm_tab(1, "Alpha row"), tm_tab(2, "Bravo stays"))
+    store.apply_snapshot(tm_snapshot([a, b]))
+    let t = tm_tree(store)
+    let from = tm_y(t, "Bravo stays")
+    let row = from - tm_y(t, "Alpha row")
+    let n = tm_tab(9, "New tab opening")
+    store.apply_snapshot(tm_snapshot([n, a, b], active=9))
+    t.frame(ms=1000.0 / 60.0)
+    let first = tm_y(t, "Bravo stays") - from
+    debug_assert(first > 0.0 && first < row, "first frame moved part of a row: \{first} of \{row}")
+    t.frame(ms=1000.0 / 60.0)
+    t.frame(ms=1000.0 / 60.0)
+    let third = tm_y(t, "Bravo stays") - from
+    debug_assert(third > first && third < row, "third frame further, still on its way: \{third}")
+    // (closed on its way: back from where it is, never jumping to where it would have ended)
+    store.apply_snapshot(tm_snapshot([a, b]))
+    t.frame(ms=1000.0 / 60.0)
+    let back = tm_y(t, "Bravo stays") - from
+    debug_assert(back >= 0.0 && back <= third + 0.5, "goes back from \{third}, at \{back}")
+    t.run_for(160.0)
+    debug_assert((tm_y(t, "Bravo stays") - from).abs() < 0.5, "back where it was")
+    debug_assert(t.drawn_of("New tab opening") is None, "the row closed on its way is let go")
+    t.dispose()
+  })
+}
+
+test "sidebar tab motion: five tabs opened 70ms apart, then closed 70ms apart, end where they would at once" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(33, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let a = tm_tab(1, "Alpha row")
+    store.apply_snapshot(tm_snapshot([a]))
+    let t = tm_tree(store)
+    let from = tm_y(t, "Alpha row")
+    let tabs : Array[TabItem] = [a]
+    for i in 0..<5 {
+      tabs.insert(0, tm_tab(10 + i, "Opened \{i}"))
+      store.apply_snapshot(tm_snapshot(tabs.copy(), active=10 + i))
+      tm_frames(t, 70.0)
+    }
+    tm_frames(t, 200.0)
+    let row = tm_y(t, "Opened 0") - tm_y(t, "Opened 1")
+    debug_assert((tm_y(t, "Alpha row") - from - 5.0 * row).abs() < 0.5, "five rows down: \{tm_y(t, "Alpha row") - from} for \{row}")
+    for _ in 0..<5 {
+      let _ = tabs.remove(0)
+      store.apply_snapshot(tm_snapshot(tabs.copy()))
+      tm_frames(t, 70.0)
+    }
+    tm_frames(t, 200.0)
+    debug_assert((tm_y(t, "Alpha row") - from).abs() < 0.5, "back where it was: \{tm_y(t, "Alpha row") - from}")
+    for i in 0..<5 {
+      debug_assert(t.drawn_of("Opened \{i}") is None, "Opened \{i} let go")
+    }
+    lg::assert_apple_ui(t, label="Zan sidebar tab motion")
+    t.dispose()
+  })
+}
+
+test "sidebar tab motion: a Space switched or many tabs at once are there at once" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(34, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let a = tm_tab(1, "Alpha row")
+    store.apply_snapshot(tm_snapshot([a]))
+    let t = tm_tree(store)
+    let from = tm_y(t, "Alpha row")
+    let many : Array[TabItem] = []
+    for i in 0..<5 {
+      many.push(tm_tab(20 + i, "Restored \{i}"))
+    }
+    many.push(a)
+    store.apply_snapshot(tm_snapshot(many))
+    t.frame(ms=1000.0 / 60.0)
+    let row = tm_y(t, "Restored 1") - tm_y(t, "Restored 0")
+    debug_assert((tm_y(t, "Alpha row") - from - 5.0 * row).abs() < 0.5, "five restored at once: \{tm_y(t, "Alpha row") - from}")
+    store.apply_snapshot(tm_snapshot([TabItem::{ ..tm_tab(40, "Home tab"), space_id: "home" }], active=40, space="home"))
+    t.frame(ms=1000.0 / 60.0)
+    debug_assert(t.drawn_of("Alpha row") is None, "a Space switched: the last Space's rows gone at once")
+    t.dispose()
+  })
+}
+
+fn tm_card_y_side(t : ui::Tester, color : Int64, right : Bool) -> Double {
+  let mut bottom = -1.0
+  for d in t.drawn() {
+    if d.ground == color && d.radius == shell_ui::SHELL_ROW_R && (d.h - 36.0).abs() < 1.0 && d.w > 200.0 && (d.x > 300.0) == right && d.y > bottom {
+      bottom = d.y
+    }
+  }
+  bottom
+}
+
+test "sidebar tab motion: two mounted sidebar lists sharing one store both animate in sync on close" {
+  with_zan_test_globals(fn() {
+    let st = SidebarStore::new(981, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let (a, b, c) = (tm_tab(1, "Alpha"), tm_tab(2, "Bravo"), tm_tab(3, "Charlie"))
+    st.apply_snapshot(tm_snapshot([a, b, c]))
+    let t = ui::Tester::tree(fn(root) {
+      let _ = root.row(true)
+      for _ in 0..<2 {
+        let _ = root.box(fn(half : view::View) {
+          let _ = half.grow(1.0).basis(0.0)
+          build_sidebar_view(half, st)
+        })
+      }
+    }, w=600.0, h=520.0, theme=lg::ui_theme, list_motion_overlap_allowed=true)
+    t.check_looks(false)
+    t.run_for(200.0)
+    let color = tm_wash_of(t, "Alpha")
+    let row = tm_y(t, "Bravo") - tm_y(t, "Alpha")
+    let (l, r) = (tm_card_y_side(t, color, false), tm_card_y_side(t, color, true))
+    st.apply_snapshot(tm_snapshot([b, c], active=2))
+    t.frame(ms=16.0)
+    let (ll, rr) = (tm_card_y_side(t, color, false), tm_card_y_side(t, color, true))
+    t.run_for(180.0)
+    let (lf, rf) = (tm_card_y_side(t, color, false), tm_card_y_side(t, color, true))
+    t.dispose()
+    debug_assert(
+      l >= 0.0 && r >= 0.0 && ll > l && rr > r && ll < l + row && rr < r + row && (lf - l).abs() < 0.5 && (rf - r).abs() < 0.5,
+      "color=\{color} row=\{row} before=\{l}/\{r} first=\{ll}/\{rr} end=\{lf}/\{rf}",
+    )
+  })
+}
