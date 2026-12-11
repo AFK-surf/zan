@@ -10,6 +10,14 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Set the isolated runner display to 150 percent
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cl /nologo /EHsc ui/scripts/diag/system-dpi.cc user32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./system-dpi.exe
       - name: Capture the published Windows 0.4.5 portable
         shell: pwsh
         run: |

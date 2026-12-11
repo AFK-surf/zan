@@ -144,7 +144,7 @@ def capture(scale):
     prefix = "scale-" + scale + "-"
     browser = subprocess.Popen([str(exe.resolve()), "--no-first-run", "--no-default-browser-check",
         "--disable-background-networking", "--window-position=28,28", "--window-size=880,620",
-        "--force-device-scale-factor=" + scale,
+
         "--user-data-dir=" + str(Path(os.environ["RUNNER_TEMP"], prefix + "profile")), page.as_uri()])
     try:
         deadline = time.monotonic() + 40
@@ -191,18 +191,25 @@ def capture(scale):
             save(prefix + background + "-open", browser.pid)
             if shaped_sidebar(top) != child:
                 raise RuntimeError("Flyout did not remain open")
-            if scale == "1" and background == "red":
+            if background == "red":
                 # Shift only the child relative to the native shadow and webpage.
-                parent = G.GetParent(child)
-                px, py = G.ScreenToClient(parent, (cr[0], cr[1]))
-                try:
-                    G.SetWindowPos(child, 0, px + 4, py - 3, 0, 0,
-                                   K.SWP_NOSIZE | K.SWP_NOZORDER | K.SWP_NOACTIVATE)
-                    time.sleep(.15)
-                    save(prefix + "red-shift-child", browser.pid)
-                finally:
-                    G.SetWindowPos(child, 0, px, py, 0, 0,
-                                   K.SWP_NOSIZE | K.SWP_NOZORDER | K.SWP_NOACTIVATE)
+                page_windows = [G.GetWindowRect(h) for h in descendants(top)
+                                if G.GetClassName(h) == "Chrome_RenderWidgetHostHWND" and G.IsWindowVisible(h)]
+                pages = [rect for rect in page_windows if rect[0] <= cr[0] and rect[3] >= cr[3] and rect[2] > cr[2]]
+                if pages:
+                    page_bounds = min(pages, key=lambda rect: abs(cr[0]-rect[0])+abs(rect[3]-cr[3]))
+                    print("native child / page / dpi", cr, page_bounds, user.GetDpiForWindow(child), flush=True)
+                    parent = G.GetParent(child)
+                    px, py = G.ScreenToClient(parent, (cr[0], cr[1]))
+                    dx, dy = page_bounds[0]-cr[0], page_bounds[3]-cr[3]
+                    try:
+                        G.SetWindowPos(child, 0, px+dx, py+dy, 0, 0,
+                                       K.SWP_NOSIZE | K.SWP_NOZORDER | K.SWP_NOACTIVATE)
+                        time.sleep(.15)
+                        save(prefix + "red-align-child", browser.pid)
+                    finally:
+                        G.SetWindowPos(child, 0, px, py, 0, 0,
+                                       K.SWP_NOSIZE | K.SWP_NOZORDER | K.SWP_NOACTIVATE)
             if scale == "1":
                 # Temporary OS-only A/B: keep the application and its shadow
                 # as shipped, give the child the 8 DIP settled shadow radius.
@@ -267,7 +274,7 @@ def capture(scale):
             browser.wait(timeout=5)
 
 errors = []
-for scale in ("1", "1.25", "1.5"):
+for scale in ("system",):
     try:
         capture(scale)
     except Exception as ex:
