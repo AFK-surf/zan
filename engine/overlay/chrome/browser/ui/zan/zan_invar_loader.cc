@@ -107,6 +107,20 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &set_host_pump_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_put_site_icon",
                         &put_site_icon_);
+  if (IsWinTextureEmbedEnabled()) {
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_attach_texture",
+                          &attach_texture_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_resize_texture",
+                          &resize_texture_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_set_texture_visible",
+                          &set_texture_visible_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_release_texture_slot",
+                          &release_texture_slot_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_verify_adapter_luid",
+                          &verify_adapter_luid_);
+    ResolveOptionalSymbol(lib_handle_, "zan_invar_request_texture_frame",
+                          &request_texture_frame_);
+  }
   ResolveOptionalSymbol(lib_handle_, "zan_invar_capabilities",
                         &capabilities_fn_);
   capabilities_ = capabilities_fn_ ? capabilities_fn_() : 0u;

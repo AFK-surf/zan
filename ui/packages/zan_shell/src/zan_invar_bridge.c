@@ -11,14 +11,21 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <imm.h>
 #define ZAN_INVAR_EXPORT __declspec(dllexport)
 extern void* mb_embed_view(int32_t wid);
+extern void* mb_render_device_acquire(uint64_t* gen_out);
+extern int mb_render_is_software_fallback(void);
+typedef void (*zan_mb_tex_ready_fn)(int32_t, int32_t, void*, uint64_t, int32_t, int32_t, uint64_t);
+extern void mb_embed_resize_texture(int32_t wid, int32_t pw, int32_t ph, double scale);
+extern void mb_embed_set_texture_visible(int32_t wid, int32_t visible);
+extern void mb_embed_set_texture_ready_callback(zan_mb_tex_ready_fn fn);
+extern int32_t mb_embed_release_texture_slot(int32_t wid, int32_t slot_idx, uint64_t gen, uint64_t frame_serial);
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   (void)reserved;
-  if (reason == DLL_PROCESS_ATTACH) {
-    DisableThreadLibraryCalls(hinst);
-  }
+  if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(hinst);
   return TRUE;
 }
 #elif defined(__APPLE__)
@@ -35,6 +42,7 @@ extern void* mb_embed_view(int32_t wid);
 typedef struct ZanHostSlot {
   int active;
   ZanInvarHostVtable vtable;
+  zan_invar_texture_ready_fn on_texture_ready;
   void* host_ctx;
 } ZanHostSlot;
 
@@ -43,6 +51,11 @@ static ZanHostSlot g_hosts[ZAN_MAX_SURFACES];
 // Implemented in Pion (`src/entry.pion`).
 extern int32_t zan_pion_init(void);
 extern int32_t zan_pion_attach(const char* kind_cstr, int32_t clear_bg);
+extern int32_t zan_pion_attach_texture(const char* kind_cstr,
+                                       int32_t pw,
+                                       int32_t ph,
+                                       double scale,
+                                       int32_t clear_bg);
 extern void* zan_pion_container(int32_t surface_id);
 extern void zan_pion_push_snapshot(int32_t surface_id, const char* json_cstr);
 extern void zan_pion_invoke_reply(int32_t surface_id,
@@ -80,6 +93,55 @@ ZAN_INVAR_EXPORT int32_t zan_invar_init(uint32_t abi_version) {
   return zan_pion_init();
 }
 
+#if defined(_WIN32)
+static int g_tex_ready_registered = 0;
+
+static void zan_bridge_on_invar_texture_ready(int32_t wid, int32_t slot_idx,
+    void* nt_handle, uint64_t gen, int32_t pw, int32_t ph, uint64_t frame_serial) {
+  if (wid <= 0 || wid >= ZAN_MAX_SURFACES || !g_hosts[wid].active ||
+      !g_hosts[wid].on_texture_ready) {
+    (void)mb_embed_release_texture_slot(wid, slot_idx, gen, frame_serial);
+    return;
+  }
+  g_hosts[wid].on_texture_ready(g_hosts[wid].host_ctx, wid, slot_idx,
+                                nt_handle, gen, pw, ph, frame_serial);
+}
+
+// Queries Invar's live D3D11 device (`mb_render_device_acquire`, win_render.cpp:4314)
+// and verifies it is hardware-backed and matches Chromium GPU's non-zero adapter LUID.
+static int zan_bridge_verify_adapter_luid(uint32_t expected_luid_low,
+                                          int32_t expected_luid_high) {
+  // Unknown/default zero LUID is never a wildcard; refuse before import.
+  if ((expected_luid_low == 0u && expected_luid_high == 0) ||
+      mb_render_is_software_fallback()) {
+    return 0;
+  }
+  ID3D11Device* d3d = (ID3D11Device*)mb_render_device_acquire(NULL);
+  if (!d3d) return 0;
+  static const GUID kIidDxgiDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+  static const GUID kIidDxgiAdapter1 = {0x29038f61, 0x3839, 0x4626, {0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05}};
+  IDXGIDevice* xdev = NULL;
+  IDXGIAdapter* adapter = NULL;
+  IDXGIAdapter1* a1 = NULL;
+  DXGI_ADAPTER_DESC1 desc;
+  memset(&desc, 0, sizeof(desc));
+  int ok = 0;
+  if (SUCCEEDED(d3d->lpVtbl->QueryInterface(d3d, &kIidDxgiDevice, (void**)&xdev)) && xdev &&
+      SUCCEEDED(xdev->lpVtbl->GetAdapter(xdev, &adapter)) && adapter &&
+      SUCCEEDED(adapter->lpVtbl->QueryInterface(adapter, &kIidDxgiAdapter1, (void**)&a1)) && a1 &&
+      SUCCEEDED(a1->lpVtbl->GetDesc1(a1, &desc)) &&
+      (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+    ok = ((uint32_t)desc.AdapterLuid.LowPart == expected_luid_low &&
+          (int32_t)desc.AdapterLuid.HighPart == expected_luid_high);
+  }
+  if (a1) a1->lpVtbl->Release(a1);
+  if (adapter) adapter->lpVtbl->Release(adapter);
+  if (xdev) xdev->lpVtbl->Release(xdev);
+  d3d->lpVtbl->Release(d3d);
+  return ok;
+}
+#endif
+
 ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
                          uint32_t kind_len,
                          int32_t clear_bg,
@@ -90,18 +152,100 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
   }
   char* kind_cstr = copy_n_cstr(surface_kind ? surface_kind : "sidebar",
                                 surface_kind ? kind_len : 7u);
-  if (!kind_cstr) {
-    return -1;
-  }
+  if (!kind_cstr) return -1;
   int32_t sid = zan_pion_attach(kind_cstr, clear_bg);
   free(kind_cstr);
-  if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
-    return -1;
-  }
+  if (sid <= 0 || sid >= ZAN_MAX_SURFACES) return -1;
+  memset(&g_hosts[sid], 0, sizeof(g_hosts[sid]));
   g_hosts[sid].active = 1;
   g_hosts[sid].vtable = *vtable;
   g_hosts[sid].host_ctx = host_ctx;
   return sid;
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_attach_texture(
+    const char* surface_kind, uint32_t kind_len, int32_t pw, int32_t ph,
+    double scale, int32_t clear_bg, uint32_t expected_luid_low,
+    int32_t expected_luid_high, const ZanInvarTextureVtable* vtable,
+    void* host_ctx) {
+#if defined(_WIN32)
+  if (!vtable || vtable->struct_size < sizeof(ZanInvarTextureVtable) ||
+      !vtable->on_texture_ready) return -1;
+  if (!zan_bridge_verify_adapter_luid(expected_luid_low, expected_luid_high)) {
+    return -1;
+  }
+  char* kind_cstr = copy_n_cstr(surface_kind ? surface_kind : "tex_probe",
+                                surface_kind ? kind_len : 9u);
+  if (!kind_cstr) return -1;
+  int32_t sid = zan_pion_attach_texture(kind_cstr, pw, ph, scale, clear_bg);
+  free(kind_cstr);
+  if (sid <= 0 || sid >= ZAN_MAX_SURFACES) return -1;
+  memset(&g_hosts[sid], 0, sizeof(g_hosts[sid]));
+  g_hosts[sid].active = 1;
+  g_hosts[sid].vtable = vtable->base;
+  g_hosts[sid].on_texture_ready = vtable->on_texture_ready;
+  g_hosts[sid].host_ctx = host_ctx;
+  if (!g_tex_ready_registered) {
+    g_tex_ready_registered = 1;
+    mb_embed_set_texture_ready_callback(zan_bridge_on_invar_texture_ready);
+  }
+  return sid;
+#else
+  (void)surface_kind; (void)kind_len; (void)pw; (void)ph; (void)scale;
+  (void)clear_bg; (void)expected_luid_low; (void)expected_luid_high;
+  (void)vtable; (void)host_ctx;
+  return -1;
+#endif
+}
+
+ZAN_INVAR_EXPORT void zan_invar_resize_texture(int32_t surface_id, int32_t pw,
+                                               int32_t ph, double scale) {
+#if defined(_WIN32)
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && g_hosts[surface_id].active)
+    mb_embed_resize_texture(surface_id, pw, ph, scale);
+#else
+  (void)surface_id; (void)pw; (void)ph; (void)scale;
+#endif
+}
+
+ZAN_INVAR_EXPORT void zan_invar_set_texture_visible(int32_t surface_id, int32_t visible) {
+#if defined(_WIN32)
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && g_hosts[surface_id].active)
+    mb_embed_set_texture_visible(surface_id, visible);
+#else
+  (void)surface_id; (void)visible;
+#endif
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_release_texture_slot(
+    int32_t surface_id, int32_t slot_idx, uint64_t gen, uint64_t frame_serial) {
+#if defined(_WIN32)
+  return mb_embed_release_texture_slot(surface_id, slot_idx, gen, frame_serial);
+#else
+  (void)surface_id; (void)slot_idx; (void)gen; (void)frame_serial;
+  return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT int32_t zan_invar_verify_adapter_luid(
+    uint32_t expected_luid_low, int32_t expected_luid_high) {
+#if defined(_WIN32)
+  return zan_bridge_verify_adapter_luid(expected_luid_low, expected_luid_high);
+#else
+  (void)expected_luid_low; (void)expected_luid_high;
+  return 0;
+#endif
+}
+
+ZAN_INVAR_EXPORT void zan_invar_request_texture_frame(void) {
+#if defined(_WIN32)
+  // Re-registering the process-wide trampoline clears `shown_ok = 0` and
+  // sets `want_frame = 1` + `embed_schedule_wake()` (win_app.c:2898-2910,
+  // win_render.cpp:3817-3829) so static surfaces redraw after context loss.
+  if (g_tex_ready_registered) {
+    mb_embed_set_texture_ready_callback(zan_bridge_on_invar_texture_ready);
+  }
+#endif
 }
 
 ZAN_INVAR_EXPORT void* zan_invar_native_view(int32_t surface_id) {
@@ -173,8 +317,12 @@ ZAN_INVAR_EXPORT void zan_invar_set_host_pump(int32_t active) {
 }
 
 ZAN_INVAR_EXPORT uint32_t zan_invar_capabilities(void) {
-  return ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
-         ZAN_INVAR_CAP_SITE_ICON;
+  uint32_t caps = ZAN_INVAR_CAP_OVERLAY_DELTA | ZAN_INVAR_CAP_HOST_PUMP |
+                  ZAN_INVAR_CAP_SITE_ICON;
+#if defined(_WIN32)
+  caps |= ZAN_INVAR_CAP_TEXTURE_SURFACE;
+#endif
+  return caps;
 }
 
 ZAN_INVAR_EXPORT void zan_invar_put_site_icon(const char* key_utf8,

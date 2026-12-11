@@ -29,6 +29,23 @@ bool IsTopToolbarHiddenByDefault() {
   return IsShellEnabled() && !cmd->HasSwitch(kZanShowToolbarSwitch);
 }
 
+bool IsWinTextureEmbedEnabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return IsInvarUiEnabled() && cmd->HasSwitch(kZanWinTextureEmbedSwitch);
+}
+
+bool IsWinTextureProbeEnabled() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  return IsWinTextureEmbedEnabled() &&
+         cmd->HasSwitch(kZanWinTextureProbeSwitch);
+}
+
+std::string GetWinTextureProbeMode() {
+  const auto* cmd = base::CommandLine::ForCurrentProcess();
+  std::string mode = cmd->GetSwitchValueASCII(kZanWinTextureProbeSwitch);
+  return mode.empty() ? "cycle" : mode;
+}
+
 base::FilePath GetInvarLibraryPath() {
   const auto* cmd = base::CommandLine::ForCurrentProcess();
   if (cmd->HasSwitch(kZanInvarLibSwitch)) {

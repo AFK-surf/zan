@@ -219,13 +219,19 @@ source_set("zan") {
     ]
   } else if (is_win) {
     sources += [
+      "zan_invar_texture_view_win.cc",
+      "zan_invar_texture_view_win.h",
       "zan_invar_view_win.cc",
+      "zan_texture_embed_policy.h",
       "zan_vsync_pump.cc",
       "zan_vsync_pump.h",
       "zan_vsync_pump_policy.h",
       "zan_window_group_win.cc",
     ]
     deps += [
+      "//gpu/command_buffer/client",
+      "//gpu/command_buffer/common",
+      "//gpu/config",
       "//ui/aura",
       "//ui/compositor",
       "//ui/display",
