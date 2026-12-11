@@ -1,6 +1,8 @@
 #ifndef CHROME_BROWSER_UI_ZAN_ZAN_EMPTY_TAB_POLICY_H_
 #define CHROME_BROWSER_UI_ZAN_ZAN_EMPTY_TAB_POLICY_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace zan {
@@ -132,6 +134,37 @@ constexpr bool ShouldShowHostWebViewOnRouteDRestore(
     bool has_web_contents,
     bool web_view_is_placeholder) noexcept {
   return has_web_contents && !web_view_is_placeholder;
+}
+
+// Returns true when `StartupBrowserCreatorImpl::DetermineStartupTabs` /
+// `RestoreOrCreateBrowser` should suppress Chromium's synthetic default NTP
+// (distinct from user-configured startup URLs in prefs, which are never
+// suppressed even if the user explicitly configured `chrome://newtab/`).
+constexpr bool ShouldSuppressSyntheticStartupNtp(bool shell_enabled,
+                                                 bool is_headless) noexcept {
+  return shell_enabled && !is_headless;
+}
+
+// Returns true when `StartupBrowserCreatorImpl::OpenTabsInBrowser` should skip
+// the synthetic empty-URL startup sentinel (`StartupTab(GURL())`) so that the
+// empty-strip fallback seeds the invisible empty-window placeholder.
+constexpr bool ShouldSkipSyntheticStartupSentinel(
+    bool shell_enabled,
+    bool is_normal_type,
+    bool is_headless,
+    bool is_active_tab_overwrite,
+    bool tab_url_empty) noexcept {
+  return shell_enabled && is_normal_type && !is_headless &&
+         !is_active_tab_overwrite && tab_url_empty;
+}
+
+// Returns true when an empty normal Zan window fallback (`count() == 0`) should
+// insert the invisible empty-window placeholder instead of `chrome::AddTabAt(GURL())`.
+constexpr bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    bool shell_enabled,
+    bool is_normal_type,
+    bool is_headless = false) noexcept {
+  return shell_enabled && is_normal_type && !is_headless;
 }
 
 }  // namespace zan

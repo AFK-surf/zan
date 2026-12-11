@@ -352,8 +352,7 @@ fn ov_builtin_actions(store : SidebarStore) -> Array[(String, String, String)] {
 fn ov_execute_action_id(store : SidebarStore, action_id : String) -> Unit {
   let tid = store.active_tab_id.untracked()
   if action_id == "new_tab" {
-    (store.invoke)("createTab", "{}")
-    ov_close(store)
+    (store.invoke)("openCommandOverlay", json_obj_overlay("newTab", "all"))
   } else if action_id == "reload" {
     (store.invoke)("executeCommand", json_obj_str("command", "reload"))
     ov_close(store)

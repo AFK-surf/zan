@@ -349,9 +349,12 @@ BrowserProcess* g_browser_process = nullptr;
 
 struct GURL {
   string spec_str;
+  GURL() = default;
+  GURL(string s) : spec_str(std::move(s)) {}
   bool is_valid() const { return !spec_str.empty(); }
   bool IsAboutBlank() const { return spec_str == "about:blank"; }
   const string& spec() const { return spec_str; }
+  operator const string&() const { return spec_str; }
 };
 
 namespace content {
@@ -415,6 +418,10 @@ struct UnloadController {
   static UnloadController* From(BrowserWindowInterface*) { return nullptr; }
 };
 
+namespace headless {
+inline bool IsHeadlessMode() { return false; }
+}  // namespace headless
+
 namespace zan {
 struct EmptyLastTabCloseInput {
   bool shell_enabled = false;
@@ -429,6 +436,25 @@ constexpr bool ShouldInsertPlaceholderBeforeClose(const EmptyLastTabCloseInput& 
          !in.closing_all_tabs_for_window_close &&
          !in.attempting_to_close_browser && in.closing_whole_strip &&
          in.has_non_placeholder_target;
+}
+constexpr bool ShouldSuppressSyntheticStartupNtp(bool shell_enabled,
+                                                 bool is_headless) noexcept {
+  return shell_enabled && !is_headless;
+}
+constexpr bool ShouldSkipSyntheticStartupSentinel(
+    bool shell_enabled,
+    bool is_normal_type,
+    bool is_headless,
+    bool is_active_tab_overwrite,
+    bool tab_url_empty) noexcept {
+  return shell_enabled && is_normal_type && !is_headless &&
+         !is_active_tab_overwrite && tab_url_empty;
+}
+constexpr bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    bool shell_enabled,
+    bool is_normal_type,
+    bool is_headless = false) noexcept {
+  return shell_enabled && is_normal_type && !is_headless;
 }
 
 bool IsShellEnabled() { return true; }
@@ -472,6 +498,12 @@ bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,
                                          bool closing_all_tabs_for_window_close,
                                          bool closing_whole_strip,
                                          bool has_non_placeholder_target);
+bool ShouldSuppressSyntheticStartupNtp();
+bool ShouldSkipSyntheticStartupSentinel(const BrowserWindowInterface* browser,
+                                        bool is_active_tab_overwrite,
+                                        bool tab_url_empty);
+bool ShouldUseEmptyPlaceholderForEmptyBrowser(
+    const BrowserWindowInterface* browser);
 
 """
     + take(HOOKS_SRC, "namespace {\n", "}  // namespace zan")
@@ -707,11 +739,11 @@ struct MoveTabHarness {
 // Minimal WebContents / NavigationController harness (defined above).
 
 struct ResolvedNav {
-  string url;
+  GURL url;
   int transition = 0;
 };
 ResolvedNav ResolveNavUrl(Profile*, const string& raw) {
-  return ResolvedNav{raw, 1};
+  return ResolvedNav{GURL(raw), 1};
 }
 struct FakeNavTabStripModel {
   struct Slot {
