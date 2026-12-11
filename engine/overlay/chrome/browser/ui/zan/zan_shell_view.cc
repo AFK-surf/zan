@@ -247,7 +247,7 @@ views::View* ZanShellView::PrepareExtensionPopupAnchor(int x,
                                                        int y,
                                                        int w,
                                                        int h) {
-  if (!extension_popup_anchor_) {
+  if (!extension_popup_anchor_ || !extension_popup_anchor_->GetWidget()) {
     return nullptr;
   }
   const ExtensionAnchorRect rect =

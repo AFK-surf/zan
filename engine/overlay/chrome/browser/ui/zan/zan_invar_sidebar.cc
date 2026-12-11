@@ -31,6 +31,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_attributes_entry.h"
 #include "chrome/browser/profiles/profile_attributes_storage.h"
+#include "chrome/browser/profiles/profile_avatar_icon_util.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/browser/profiles/profile_metrics.h"
 #include "chrome/browser/profiles/profiles_state.h"
@@ -2166,10 +2167,13 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
       return;
     }
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
     model->CloseWebContentsAt(
         *idx, TabCloseTypes::CLOSE_USER_GESTURE |
                   TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
-    Reply(reply_surface_id, req_id, true, base::Value(true));
+    if (self) {
+      self->Reply(reply_surface_id, req_id, true, base::Value(true));
+    }
     return;
   }
 
@@ -2215,9 +2219,12 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("unknown_command"));
       return;
     }
+    base::WeakPtr<ZanInvarSidebar> self = weak_factory_.GetWeakPtr();
     ScopedBypassShortcutIntercept bypass;
-    chrome::ExecuteCommand(active_browser, cmd_id);
-    Reply(reply_surface_id, req_id, true, base::Value(true));
+    const bool executed = chrome::ExecuteCommand(active_browser, cmd_id);
+    if (self) {
+      self->Reply(reply_surface_id, req_id, executed, base::Value(executed));
+    }
     return;
   }
 
@@ -3209,7 +3216,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     ProfileManager::CreateMultiProfileAsync(
-        name16, /*icon_index=*/0, /*is_hidden=*/false,
+        name16, profiles::GetPlaceholderAvatarIndex(), /*is_hidden=*/false,
         base::BindOnce(
             [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
                Profile* created) {
