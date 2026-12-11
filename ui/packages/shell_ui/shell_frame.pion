@@ -61,13 +61,13 @@ pub struct ShellHostHooks {
   ///| Copy URL in the sidebar's address field (shown while the sidebar is hovered, on a page with an address).
   pub on_copy_url : Option[() -> Unit]
   pub on_nav_history : Option[(Int, Double) -> Unit]
-  pub on_tab_context : Option[(String, Double) -> Unit]
+  pub on_tab_context : Option[(String, view::View) -> Unit]
   pub on_favorite_context : Option[(String, Double) -> Unit]
   pub on_tab_hover : Option[(String, Double, Bool) -> Unit]
   pub on_folder_context : Option[(String, Double) -> Unit]
   pub on_space_header_click : Option[() -> Unit]
   ///| Overflow picker when the sidebar's foot has more Spaces than fit comfortably between Library and Create New.
-  pub on_more_spaces : Option[() -> Unit]
+  pub on_more_spaces : Option[(view::View, Bool) -> Unit]
   pub on_tab_count_click : Option[() -> Unit]
   pub hide_demo_export_pdf : Bool
   pub peek_can_back : Option[() -> Bool]
@@ -1225,6 +1225,22 @@ pub fn shell_spinner(parent : view::View, model : ShellModel, size : Double) -> 
   })
 }
 
+// Enter or Space can reopen a menu on a trigger whose returned focus is invisible.
+// Carry that activation's source with the press instead of inferring it from focus visibility.
+pub fn shell_menu_button(
+  parent : view::View,
+  label : () -> String,
+  open : (view::View, Bool) -> Unit,
+  look : (view::View, headless::Button) -> Unit,
+) -> Unit {
+  let button = headless::button(parent, label, fn(v) { open(v, false) }, look)
+  button.focusable(true, keys=0).on_focused_key(fn(k) {
+    if k.mods != 0 || (k.code != ui::key_enter && k.code != ui::key_space) { return false }
+    open(button, true)
+    true
+  }) |> ignore
+}
+
 ///| Renders a single sidebar tab row (keyed `Signal[ShellTabItem]`).
 ///| The selected tab is a raised white wash with one soft lift; others are bare until hovered. The row's press
 ///| reaches from the window edge (`dr.edge` left of the drawn wash, Fitts) to its trailing edge, and its lit area
@@ -1405,18 +1421,6 @@ fn build_tab_row_by(
         (SP_0, hy * k)
       }
     }))
-    .on_menu(fn(_m : view::Menu) -> Unit {
-      match hooks {
-        Some(h) => match h.on_tab_context {
-          Some(cb) => {
-            let (_, sy, _, _) = slot.placed_window_now()
-            cb(item_untracked().id, sy)
-          }
-          None => ()
-        }
-        None => ()
-      }
-    })
     // The hover preview waits TAB_PREVIEW_DELAY_MS of rest on the row before it opens (reaching for a tab to click it,
     // or crossing the list, never pops a card over the page); once one is open, or within MO_TIP_WARM_MS of one
     // closing, the next opens at once. Leaving the row, or pressing it, closes it at once.
@@ -1556,7 +1560,7 @@ fn build_tab_row_by(
       tid != "" && dr.drop_foot_keyed.has(tid)
     })
 
-    let _ = headless::button(
+    let tab_button = headless::button(
       slot,
       tab_title,
       fn(_e) -> Unit {
@@ -1658,6 +1662,12 @@ fn build_tab_row_by(
         })
       },
     )
+
+    let _ = slot.on_menu(fn(_m : view::Menu) -> Unit {
+      if hooks is Some(h) && h.on_tab_context is Some(open) {
+        open(item_untracked().id, tab_button)
+      }
+    })
 
     // Playing / muted media: a real state, shown only while it holds. The speaker is its own button (Arc's): a press
     // mutes that tab, or lets it play again, and never switches to it. It sits at the row's end, and moves left of
@@ -2344,8 +2354,7 @@ fn build_sidebar_contents(
                   }
                   None => match h.on_tab_context {
                     Some(cb) => {
-                      let (_, ty, _, _) = tile.placed_window_now()
-                      cb(fav_sig.untracked().id, ty)
+                      cb(fav_sig.untracked().id, tile)
                     }
                     None => ()
                   }
@@ -3022,13 +3031,13 @@ fn build_space_carousel_bar(
         at_once=true,
       )
       strip.show(fn() { has_more.get() }, at_once=true, fn(more_slot : view::View) -> Unit {
-        let _ = headless::button(
+        shell_menu_button(
           more_slot,
           fn() { "More Spaces" },
-          fn(_e) -> Unit {
+          fn(button, by_keys) -> Unit {
             match hooks {
               Some(h) => match h.on_more_spaces {
-                Some(cb) => cb()
+                Some(cb) => cb(button, by_keys)
                 None => {
                   let all = model.spaces()
                   if all.length() > 1 {

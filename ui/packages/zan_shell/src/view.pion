@@ -1012,7 +1012,7 @@ fn sidebar_ctx_divider(parent : view::View) -> Unit {
     let _ = sep
     .height(view::Live::Is(Some(1.0)))
     .rigid()
-    .margin(view::Live::Is((10.0, 3.0, 10.0, 3.0)))
+    .margin(view::Live::Is((0.0, 3.0, 0.0, 3.0)))
     .ground(view::Live::By(fn() { if lg::is_dark_in(sep) { 0xFFFFFF26L } else { 0x00000026L } }))
   })
 }
@@ -1023,11 +1023,10 @@ fn sidebar_menu_ground_for(dark : Bool) -> Int64 {
 }
 
 /// How a row of the sidebar's menus looks: `lit` while a pointer is on it or it is pressed (or,
-/// in a keyboard menu, the keys are on it), `focus_shown` while its focus ring shows.
+/// in a keyboard menu, the keys are on it).
 fn sidebar_ctx_row_look(
   b : view::View,
   lit : () -> Bool,
-  focus_shown : () -> Bool,
   label_by : () -> String,
   icon_by : () -> String,
   trailing_by : Option[() -> String],
@@ -1044,7 +1043,9 @@ fn sidebar_ctx_row_look(
     .ground(view::Live::By(fn() {
       lg::over(sidebar_menu_ground_for(lg::is_dark_in(b)), lg::alpha(lg::surface_in(b).ink, 0.09 * hover_t()))
     }))
-    shell_ui::shell_focus_ring(b, fn() { focus_shown() }, 12.0, dark_by=fn() { lg::is_dark_in(b) })
+    // The scroller clips at the row edges. Paint keyboard focus inside the row's own rounded face.
+    .focus_ring(view::Live::By(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }))
+    .ring_inset(true)
     let _ = b.box(fn(ic : view::View) -> Unit {
       let _ = ic.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().center().points(view::Live::Is(false))
       let _ = shell_ui::shell_icon_by(ic, icon_by, size=14.0, color_by=fn() { lg::surface_in(ic).ink_secondary })
@@ -1077,6 +1078,45 @@ fn sidebar_ctx_row_look(
     }
 }
 
+// The tab context menu keeps its existing button roles and registers rows as submenus open.
+let sidebar_menu_arrows : ui::Context[headless::RovingFocus] = ui::Context::new(fn() { headless::RovingFocus::new() })
+
+fn sidebar_button_menu(panel : view::View) -> headless::RovingFocus {
+  let arrows = headless::RovingFocus::new(roving=false, wraps=true)
+  sidebar_menu_arrows.provide_is(panel, arrows)
+  panel.on_focused_key(fn(k) {
+    if k.mods != 0 { return false }
+    if panel.focused() && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
+      return if k.code == ui::key_code_down { arrows.focus_first() } else { arrows.focus_last() }
+    }
+    arrows.step(k.code) is Some(_)
+  }) |> ignore
+  arrows
+}
+
+// Give a pointer-opened menu's keys to the panel until the user navigates. Tab enters the
+// first row from the panel. Once a row has focus, the panel leaves the Tab order.
+fn sidebar_enter_menu(
+  panel : view::View,
+  root : view::View,
+  store : SidebarStore,
+  by_keys : Bool,
+  first : () -> Bool,
+) -> Unit {
+  panel.focusable(true, keys=0).tab_stop(fn() { panel.focused() }) |> ignore
+  let was_inside = ui::ref_new(false)
+  panel.reacts(fn() { (panel.focus_within(), root.focus_within()) }, fn(state) {
+    let (inside, somewhere) = state
+    if inside {
+      was_inside.v = true
+    } else if !was_inside.v {
+      if by_keys { first() |> ignore } else { panel.ask_focus(visible=false) |> ignore }
+    } else if somewhere && store.context_menu_kind.untracked() == "app" {
+      store.close_context_menu()
+    }
+  }, at_start=true)
+}
+
 fn sidebar_ctx_row(
   parent : view::View,
   label_by : () -> String,
@@ -1089,14 +1129,15 @@ fn sidebar_ctx_row(
     Some(f) => f
     None => label_by
   }
-  let _ = headless::button(
+  let row = headless::button(
     parent,
     a11y_fn,
     fn(_e) -> Unit { on_press() },
     fn(b : view::View, btn : headless::Button) -> Unit {
-      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() }, fn() { btn.focus_shown() }, label_by, icon_by, trailing_by)
+      sidebar_ctx_row_look(b, fn() { btn.hovered() || btn.pressed() || btn.focus_shown() }, label_by, icon_by, trailing_by)
     },
   )
+  if sidebar_menu_arrows.try_untracked(parent) is Some(arrows) { arrows.add(row) }
 }
 
 /// A row of a keyboard menu (`headless::menu`): the arrows move the focus along its rows, so the
@@ -1119,7 +1160,7 @@ fn sidebar_menu_item(
     a11y_fn,
     fn(_v) -> Unit { on_press() },
     fn(b : view::View, it : headless::MenuItem) -> Unit {
-      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focused() }, fn() { it.focus_shown() }, label_by, icon_by, trailing_by)
+      sidebar_ctx_row_look(b, fn() { it.hovered() || it.pressed() || it.focus_shown() }, label_by, icon_by, trailing_by)
     },
   )
 }
@@ -1132,7 +1173,7 @@ fn sidebar_menu_item(
 fn build_sidebar_context_menu(
   root : view::View,
   store : SidebarStore,
-  app_menu_opener : signals::Ref[Option[view::View]],
+  menu_opener : signals::Ref[Option[(view::NodeId, Bool)]],
 ) -> Unit {
   let is_open = fn() -> Bool { store.context_menu_kind.get() != "" }
   let _ = root.box(fn(ctx_host : view::View) -> Unit {
@@ -1214,6 +1255,7 @@ fn build_sidebar_context_menu(
 
             // 1. Live Tab Context Menu (Zen-style 4 semantic groups)
             body.show(fn() { store.context_menu_kind.get() == "tab" }, at_once=true, fn(tm : view::View) -> Unit {
+              let arrows = sidebar_button_menu(tm)
               let _ = tm.gap(view::Live::Is(1.0))
               let get_tab = fn() -> Option[TabItem] {
                 match parse_tab_id_str(store.context_menu_target_id.get()) {
@@ -1610,6 +1652,7 @@ fn build_sidebar_context_menu(
                   (store.invoke)("executeCommand", json_obj_str("command", "restoreTab"))
                 },
               )
+              sidebar_enter_menu(tm, root, store, false, fn() { arrows.focus_first() })
             })
 
             // 2. Favorite Tile Context Menu
@@ -1740,11 +1783,9 @@ fn build_sidebar_context_menu(
               }
               // (a shortcut beside a row only where the sidebar is wide enough to keep its label whole)
               let keys = fn(k : String) -> Option[() -> String] { Some(fn() { if am.window_w() >= 220.0 { k } else { "" } }) }
-              let menu_ref : signals::Ref[Option[headless::Menu]] = ui::ref_new(None)
               let _ = headless::menu(
                 am,
                 fn(panel : view::View, menu : headless::Menu) -> Unit {
-                  menu_ref.v = Some(menu)
                   let _ = panel.gap(view::Live::Is(1.0))
                   sidebar_menu_item(menu, panel, fn() { "New Tab" }, fn() { shell_ui::ICON_PLUS }, open_overlay("newTab"), trailing_by=keys(proto::shortcut_mod_label(mac, "T")), a11y_by=Some(fn() { "Open a New Tab" }))
                   sidebar_menu_item(menu, panel, fn() { "Reopen Closed Tab" }, fn() { shell_ui::ICON_UNDO }, run("restoreTab"))
@@ -1759,43 +1800,10 @@ fn build_sidebar_context_menu(
                   sidebar_ctx_divider(panel)
                   sidebar_menu_item(menu, panel, fn() { "Developer Tools" }, fn() { shell_ui::ICON_TERMINAL }, run("toggleDevTools"))
                   sidebar_menu_item(menu, panel, fn() { "Settings" }, fn() { shell_ui::ICON_SETTINGS }, open_overlay("settings"))
+                  sidebar_enter_menu(panel, root, store, menu_opener.v is Some((_, true)), fn() { menu.focus_first() })
                 },
                 label=fn() { "Zan Menu" },
-                // Escape: closed, the focus back on the button that opened it.
-                on_close=fn() {
-                  store.close_context_menu()
-                  match app_menu_opener.v {
-                    Some(btn) => btn.ask_focus(visible=true) |> ignore
-                    None => ()
-                  }
-                },
-              )
-              // The focus goes onto its first row as it opens, and it closes when the focus moves on
-              // from it to something else in the window (Tab, Shift+Tab): it
-              // never stays open behind a focus that left it. A pointer press that leaves the focus
-              // nowhere is not that (the press itself is what the row or the scrim under it answers).
-              let was_inside : signals::Ref[Bool] = ui::ref_new(false)
-              am.reacts(
-                fn() { (store.context_menu_kind.get() == "app", am.focus_within(), root.focus_within()) },
-                fn(state : (Bool, Bool, Bool)) -> Unit {
-                  let (open, inside, somewhere) = state
-                  if !open {
-                    was_inside.v = false
-                  } else if inside {
-                    was_inside.v = true
-                  } else if was_inside.v && somewhere {
-                    was_inside.v = false
-                    store.close_context_menu()
-                  } else if !was_inside.v {
-                    // Just opened, by the pointer or by Enter on its button (which still has the
-                    // focus): the focus goes onto the first row, so the arrows and Enter are the menu's.
-                    match menu_ref.v {
-                      Some(menu) => menu.focus_first(visible=true) |> ignore
-                      None => ()
-                    }
-                  }
-                },
-                at_start=true,
+                roving=true,
               )
             })
 
@@ -1816,6 +1824,27 @@ fn build_sidebar_context_menu(
                 let cap = list_max_h()
                 if raw > cap { cap } else if raw < 30.0 { 30.0 } else { raw }
               }
+              // Move by Space ID, including rows the virtual list has not mounted yet.
+              let requested : signals::Keyed[String] = signals::keyed()
+              let focus_space = fn(index : Int) -> Bool {
+                let ids = store.space_ids.untracked()
+                if index < 0 || index >= ids.length() { return false }
+                let y = index.to_double() * 31.0
+                let top = sp_scroll.drawn_now()
+                let height = sp_list_h()
+                if y < top {
+                  sp_scroll.put(y)
+                } else if y + 30.0 > top + height {
+                  sp_scroll.put(y + 30.0 - height)
+                }
+                requested.set([ids[index]])
+                true
+              }
+              sm.on_focused_key(fn(k) {
+                if !sm.focused() || k.mods != 0 { return false }
+                if k.code == ui::key_code_up { return focus_space(store.space_ids.untracked().length() - 1) }
+                k.code == ui::key_code_down && focus_space(0)
+              }) |> ignore
               let _ = sm
               .height(view::Live::By(fn() { Some(sp_list_h()) }))
               .clips(view::Live::Is(true))
@@ -1849,6 +1878,24 @@ fn build_sidebar_context_menu(
                         if sid == "" { "Space" } else { "Space " + store.space_signal(sid).get().name }
                       }),
                     )
+                    row_host.reacts(fn() { requested.has(sid_by()) }, fn(wanted) {
+                      if wanted && row_host.tree.first_focusable_in(row_host.id()) is Some(id) &&
+                          row_host.tree.view_of(id) is Some(button) && button.ask_focus(visible=true) {
+                        requested.remove(sid_by())
+                      }
+                    }, at_start=true)
+                    row_host.on_focused_key(fn(k) {
+                      if k.mods != 0 || (k.code != ui::key_code_down && k.code != ui::key_code_up) { return false }
+                      let ids = store.space_ids.untracked()
+                      let current = sid_by()
+                      for i, id in ids {
+                        if id == current {
+                          let step = if k.code == ui::key_code_down { 1 } else { -1 }
+                          return focus_space((i + step + ids.length()) % ids.length())
+                        }
+                      }
+                      false
+                    }) |> ignore
                   },
                   est=30.0,
                   gap=1.0,
@@ -1856,6 +1903,7 @@ fn build_sidebar_context_menu(
                 )
                 .fill()
               })
+              sidebar_enter_menu(sm, root, store, menu_opener.v is Some((_, true)), fn() { focus_space(0) })
             })
 
             // 3. Unloaded Saved Folder Bookmark Context Menu
@@ -2242,12 +2290,12 @@ fn zan_foot_btn(
   radius~ : Double = 8.0,
   icon_size~ : Double = 18.0,
   below~ : Bool = false,
-  opener~ : Option[signals::Ref[Option[view::View]]] = None,
+  opener~ : Option[signals::Ref[Option[(view::NodeId, Bool)]]] = None,
 ) -> Unit {
-  let _ = headless::button(
+  shell_ui::shell_menu_button(
     parent,
     fn() { label },
-    fn(v : view::View) -> Unit {
+    fn(v : view::View, by_keys : Bool) -> Unit {
       if store.context_menu_kind.untracked() == kind {
         store.close_context_menu()
         return
@@ -2265,7 +2313,7 @@ fn zan_foot_btn(
       store.context_menu_anchor_y.set(if below { y + h + 4.0 } else { y - 152.0 })
       store.context_menu_target_id.set("")
       match opener {
-        Some(r) => r.v = Some(v)
+        Some(r) => r.v = Some((v.id(), by_keys))
         None => ()
       }
       store.context_menu_kind.set(kind)
@@ -2302,6 +2350,8 @@ fn zan_site_settings_url(url : String) -> String {
 
 /// Mounts the Zan embedded sidebar directly via vendored `shell_ui::build_embedded_sidebar`.
 pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
+  // Escape returns to the live trigger, with the focus visibility of its opening input.
+  let menu_opener : signals::Ref[Option[(view::NodeId, Bool)]] = ui::ref_new(None)
   let model = zan_store_to_shell_model(
     store,
     fn() { false },
@@ -2397,7 +2447,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     sidebar_folder_create_slot: Some(fn(sb : view::View) -> Unit {
       build_sidebar_folder_slots(sb, store)
     }),
-    on_tab_context: Some(fn(raw_id : String, y : Double) -> Unit {
+    on_tab_context: Some(fn(raw_id : String, button : view::View) -> Unit {
       let next_kind = if raw_id.starts_with("fitem:") {
         "fitem"
       } else {
@@ -2419,6 +2469,8 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.archive_drawer_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
+      if next_kind == "tab" { menu_opener.v = Some((button.id(), false)) }
+      let (_, y, _, _) = button.placed_window_now()
       store.context_menu_anchor_y.set(y)
       store.context_menu_target_id.set(raw_id)
       store.context_menu_kind.set(next_kind)
@@ -2458,16 +2510,15 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     on_space_header_click: Some(fn() {
       (store.invoke)("openCommandOverlay", json_obj_overlay("settings", "all"))
     }),
-    on_more_spaces: Some(fn() {
+    on_more_spaces: Some(fn(button, by_keys) {
       if store.context_menu_kind.untracked() == "spaces" { store.close_context_menu(); return }
+      menu_opener.v = Some((button.id(), by_keys))
       store.active_folder_menu_id.set(""); store.extensions_menu_open.set(false); store.context_menu_folders_open.set(false)
       let wh = root.window_h()
       store.context_menu_anchor_y.set((if wh > 0.0 { wh } else { 800.0 }) - 260.0)
       store.context_menu_target_id.set(""); store.context_menu_kind.set("spaces")
     }),
   }
-  // (the app menu's button, as it opens its menu: where Escape gives the focus back)
-  let app_menu_opener : signals::Ref[Option[view::View]] = ui::ref_new(None)
   // (the width the inline extension buttons take at the end of the top row)
   let top_ext_reserved = fn() -> Double {
     let exts = store.extensions.get()
@@ -2505,7 +2556,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         // (not in a sidebar too narrow to hold it beside the toggle, the nav buttons and an extension)
         top.show(fn() { zan_app_menu_fits(root.window_w(), top_ext_reserved()) }, at_once=true, fn(slot : view::View) -> Unit {
           let _ = slot.rigid()
-          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=model.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=16.0, below=true, opener=Some(app_menu_opener))
+          zan_foot_btn(slot, store, "Zan Menu", shell_ui::ICON_MORE, "app", dark_by=model.dark, side=zan_app_menu_btn_side(), radius=6.0, icon_size=16.0, below=true, opener=Some(menu_opener))
         })
       })
     },
@@ -2518,17 +2569,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
     bar_leading_slot=Some(fn(bar : view::View) -> Unit { zan_foot_btn(bar, store, "Library", shell_ui::ICON_ARCHIVE, "library", dark_by=model.dark) }),
     bar_trailing_slot=Some(fn(right : view::View) -> Unit { zan_foot_btn(right, store, "Create New", shell_ui::ICON_PLUS, "create", dark_by=model.dark) }),
   )
-  build_sidebar_context_menu(root, store, app_menu_opener)
+  build_sidebar_context_menu(root, store, menu_opener)
   // Root Escape dismissal hierarchy for floating context menu and inline
   // sidebar sub-panels so pressing Escape closes them in LIFO order even when
   // focus is not inside a text input (while respecting IME preedit inside New
   // Folder).
   let _ = root.on_key(fn(k : view::Key) -> Bool {
     if k.mods == 0 && k.code == ui::key_escape {
-      if store.context_menu_kind.untracked() != "" {
+      let kind = store.context_menu_kind.untracked()
+      if kind != "" {
         if store.context_menu_folders_open.untracked() {
           let folder_row_visible =
-            store.context_menu_kind.untracked() == "tab" &&
+            kind == "tab" &&
             !store.is_off_the_record.untracked() &&
             (match parse_tab_id_str(store.context_menu_target_id.untracked()) {
               Some(tid) =>
@@ -2546,6 +2598,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
           }
         }
         store.close_context_menu()
+        if (kind == "app" || kind == "spaces" || kind == "tab") &&
+            menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
+          button.ask_focus(visible=visible) |> ignore
+        }
         return true
       }
       if store.extensions_menu_open.untracked() {
