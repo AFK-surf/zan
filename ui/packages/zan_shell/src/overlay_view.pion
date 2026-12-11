@@ -1370,10 +1370,16 @@ fn build_zan_settings_extra_general(
                     fn() { "Rename Profile " + pr_now().name },
                     fn() {
                       let cur = store.profile_signal(pid_sig.untracked()).untracked()
+                      // (one Field, one editor: one open on another row is closed first, and this one opened once
+                      // that row has let the Field go, after the signals' flush that closed it, whatever brought it)
+                      let elsewhere = store.rename_profile_id.get() != ""
                       ov_clear_settings_submodes(store)
-                      store.rename_profile_id.set(cur.id)
-                      store.rename_profile_field.set(cur.name)
-                      store.rename_profile_field.focus()
+                      let open = fn() {
+                        store.rename_profile_id.set(cur.id)
+                        store.rename_profile_field.set(cur.name)
+                        store.rename_profile_field.focus()
+                      }
+                      if elsewhere { signals::after_flush(open) } else { open() }
                     },
                     "pen",
                     "Rename",
