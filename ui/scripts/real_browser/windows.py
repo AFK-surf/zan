@@ -68,6 +68,13 @@ class DesktopInput:
         self.click(el)
         self.text(value)
 
+    def tab_buttons(self):
+        group, = self.find("Tabs")
+        return [el.window_text() for el in group.descendants(control_type="Button") if el.is_visible()]
+
+    def quit_browser(self):
+        self.shortcut("%{F4}")
+
 
 if __name__ == "__main__":
     import json

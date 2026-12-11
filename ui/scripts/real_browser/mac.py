@@ -63,3 +63,21 @@ class DesktopInput:
         self.key(0, Q.kCGEventFlagMaskCommand)
         for character in value:
             self.key(0, text=character)
+
+    def tab_buttons(self):
+        group, = self.find("Tabs")
+        nodes = [group]
+        labels = []
+        while nodes:
+            node = nodes.pop()
+            if attr(node, "AXRole") == "AXButton":
+                labels.append(attr(node, "AXDescription") or attr(node, "AXTitle") or "")
+            nodes.extend(attr(node, "AXChildren") or [])
+        return labels
+
+    def quit_browser(self):
+        from AppKit import NSRunningApplication
+
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(self.pid)
+        if app is None or not app.terminate():
+            raise RuntimeError("macOS rejected the normal termination request for the fixture browser")
