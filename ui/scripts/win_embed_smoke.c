@@ -117,6 +117,54 @@ static IUIAutomationElement* uia_find_by_name(IUIAutomation* uia,
   return found;
 }
 
+// Sample the final desktop over two solid parent colors. The transparent
+// exterior follows the parent, the interior stays fixed, and the 12 DIP arc
+// must contain pixels with fractional coverage.
+static int sample_sidebar(HWND parent, HWND child, zan_invar_set_sidebar_corners_fn corners,
+                          int32_t sid, zan_invar_tick_fn tick) {
+  COLORREF samples[2][144];
+  const COLORREF bg[] = {RGB(200, 32, 56), RGB(32, 88, 208)};
+  POINT origin = {0};
+  ClientToScreen(child, &origin);
+  corners(sid, 12, 12);
+  for (int phase = 0; phase < 2; ++phase) {
+    HBRUSH brush = CreateSolidBrush(bg[phase]);
+    SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, (LONG_PTR)brush);
+    RedrawWindow(parent, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    for (int frame = 0; frame < 6; ++frame) {
+      tick();
+      pump_ms(40);
+    }
+    HDC screen = GetDC(NULL);
+    for (int y = 0; y < 12; ++y) {
+      for (int x = 0; x < 12; ++x) {
+        samples[phase][12*y+x] = GetPixel(screen, origin.x+x, origin.y+y);
+      }
+    }
+    ReleaseDC(NULL, screen);
+    SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, 0);
+    DeleteObject(brush);
+  }
+  int partial = 0;
+  for (int i = 0; i < 144; ++i) {
+    int transmitted = GetRValue(samples[0][i]) - GetRValue(samples[1][i]);
+    if (transmitted > 18 && transmitted < 150) ++partial;
+  }
+  corners(sid, 0, 0);
+  for (int frame = 0; frame < 6; ++frame) {
+    tick();
+    pump_ms(40);
+  }
+  HDC screen = GetDC(NULL);
+  COLORREF docked = GetPixel(screen, origin.x, origin.y);
+  ReleaseDC(NULL, screen);
+  printf("Windows CI / WARP / 96 DPI: sidebar partial coverage %d/144, "
+         "outside %06lx/%06lx, inside %06lx/%06lx, docked corner %06lx\n",
+         partial, samples[0][0], samples[1][0], samples[0][143], samples[1][143], docked);
+  return partial >= 3 && samples[0][0] == bg[0] && samples[1][0] == bg[1] &&
+         samples[0][143] == samples[1][143] && docked == samples[1][143];
+}
+
 static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -126,6 +174,8 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail]\n", argv[0]);
     return 2;
   }
+  SetProcessDPIAware();
+  int test_corners = argc >= 3 && strcmp(argv[2], "--sidebar-corners") == 0;
   int expect_clear_fail = (argc >= 3 && strcmp(argv[2], "--expect-clear-fail") == 0);
 
   CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -147,7 +197,8 @@ int main(int argc, char** argv) {
   zan_invar_set_insets_fn fn_insets = (zan_invar_set_insets_fn)GetProcAddress(dll, "zan_invar_set_insets");
   zan_invar_detach_fn fn_detach = (zan_invar_detach_fn)GetProcAddress(dll, "zan_invar_detach");
   zan_invar_tick_fn fn_tick = (zan_invar_tick_fn)GetProcAddress(dll, "zan_invar_tick");
-  if (!fn_init || !fn_attach || !fn_view || !fn_push || !fn_reply || !fn_insets ||
+  zan_invar_set_sidebar_corners_fn corners = (zan_invar_set_sidebar_corners_fn)GetProcAddress(dll, "zan_invar_set_sidebar_corners");
+  if (!corners || !fn_init || !fn_attach || !fn_view || !fn_push || !fn_reply || !fn_insets ||
       !fn_detach || !fn_tick) {
     fprintf(stderr, "FAIL: missing exported zan_invar_* symbol in DLL\n");
     return 1;
@@ -173,8 +224,11 @@ int main(int argc, char** argv) {
            sid_fail <= 0 ? "true" : "false",
            sid_fail <= 0 ? "true" : "false",
            sid_fail);
+    int32_t clear = fn_attach("sidebar", 7, 1, &vt, NULL);
+    int32_t opaque = fn_attach("sidebar", 7, 0, &vt, NULL);
+    if (opaque > 0) fn_detach(opaque);
     CoUninitialize();
-    return sid_fail <= 0 ? 0 : 1;
+    return sid_fail <= 0 && clear <= 0 && opaque > 0 ? 0 : 1;
   }
 
   WNDCLASSEXW wc = {0};
@@ -184,6 +238,22 @@ int main(int argc, char** argv) {
   wc.lpszClassName = L"ZanWinEmbedSmokeHost";
   RegisterClassExW(&wc);
 
+  if (test_corners) {
+    HWND parent = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"Sidebar pixels",
+        WS_POPUP | WS_VISIBLE, 40, 40, 320, 400, NULL, NULL, wc.hInstance, NULL);
+    int32_t sid = fn_attach("sidebar", 7, 1, &vt, NULL);
+    HWND child = sid > 0 ? (HWND)fn_view(sid) : NULL;
+    if (!parent || !child || GetDpiForWindow(parent) != 96) return 1;
+    SetParent(child, parent);
+    SetWindowPos(child, HWND_TOP, 32, 32, 232, 290, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    int ok = GetParent(child) == parent && sample_sidebar(parent, child, corners, sid, fn_tick);
+    ShowWindow(child, SW_HIDE);
+    SetParent(child, HWND_MESSAGE);
+    fn_detach(sid);
+    DestroyWindow(parent);
+    CoUninitialize();
+    return ok ? 0 : 1;
+  }
   HWND host_side = CreateWindowExW(
       0, wc.lpszClassName, L"ZanSidebarHost", WS_OVERLAPPEDWINDOW,
       CW_USEDEFAULT, CW_USEDEFAULT, 320, 760, NULL, NULL, wc.hInstance, NULL);

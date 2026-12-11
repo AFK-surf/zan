@@ -25,6 +25,9 @@ class ZanInvarLoader {
   zan_invar_push_snapshot_fn push_snapshot() const { return push_snapshot_; }
   zan_invar_invoke_reply_fn invoke_reply() const { return invoke_reply_; }
   zan_invar_set_insets_fn set_insets() const { return set_insets_; }
+  zan_invar_set_sidebar_corners_fn set_sidebar_corners() const {
+    return set_sidebar_corners_;
+  }
   zan_invar_detach_fn detach() const { return detach_; }
   zan_invar_tick_fn tick() const { return tick_; }
   zan_invar_set_host_pump_fn set_host_pump() const { return set_host_pump_; }
@@ -47,6 +50,7 @@ class ZanInvarLoader {
   zan_invar_push_snapshot_fn push_snapshot_ = nullptr;
   zan_invar_invoke_reply_fn invoke_reply_ = nullptr;
   zan_invar_set_insets_fn set_insets_ = nullptr;
+  zan_invar_set_sidebar_corners_fn set_sidebar_corners_ = nullptr;
   zan_invar_detach_fn detach_ = nullptr;
   zan_invar_tick_fn tick_ = nullptr;
   zan_invar_set_host_pump_fn set_host_pump_ = nullptr;

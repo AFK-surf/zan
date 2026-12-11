@@ -69,6 +69,10 @@ typedef void (*zan_invar_invoke_reply_fn)(int32_t surface_id,
 typedef void (*zan_invar_set_insets_fn)(int32_t surface_id,
                                         int32_t top_inset,
                                         int32_t leading_inset);
+// Optional. Its presence lets a new host request an alpha-composited sidebar.
+typedef void (*zan_invar_set_sidebar_corners_fn)(int32_t surface_id,
+                                                 int32_t top_dip,
+                                                 int32_t bottom_dip);
 typedef void (*zan_invar_detach_fn)(int32_t surface_id);
 typedef void (*zan_invar_tick_fn)(void);
 typedef void (*zan_invar_set_host_pump_fn)(int32_t active);

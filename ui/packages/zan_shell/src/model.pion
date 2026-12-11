@@ -1498,6 +1498,7 @@ pub struct SidebarStore {
   pub archived_signals : Map[String, signals::Signal[ArchivedTabItem]]
   pub drafts_by_target : Map[String, String]
   pub current_target_key : signals::Ref[String]
+  pub flyout_radii : signals::Signal[(Double, Double)]
   pub top_inset : signals::Signal[Int]
   pub leading_inset : signals::Signal[Int]
   pub last_synced_url : signals::Ref[String]
@@ -1607,6 +1608,7 @@ pub fn SidebarStore::new(
     archived_signals: Map::new(),
     drafts_by_target: Map::new(),
     current_target_key: signals::ref_new(""),
+    flyout_radii: signals::signal((0.0, 0.0)),
     top_inset: signals::signal(0),
     leading_inset: signals::signal(0),
     last_synced_url: signals::ref_new(""),
