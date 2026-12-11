@@ -1,0 +1,49 @@
+// Settings switches: "on" is the on color itself, opaque (0.4.3 drew it as a pale wash: the mix kept the off track's
+// alpha).
+
+import "lg"
+import "ui"
+import "view"
+
+fn toggle_snapshot(dark : Bool) -> String {
+  "{\"windowId\":\"w-toggle\",\"darkMode\":\{dark},\"activeProfileId\":\"A\",\"activeSpaceId\":\"spA\",\"activeTabId\":1,\"topToolbarVisible\":false,\"sidebarExpandOnHover\":true,\"spaces\":[{\"id\":\"spA\",\"name\":\"Work\",\"profileId\":\"A\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example/\",\"spaceId\":\"spA\"}],\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+/// The grounds of the switch tracks drawn in the last frame (38 by 22, fully round), left to right then top down.
+fn toggle_tracks(t : ui::Tester) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for d in t.drawn() {
+    if d.w == 38.0 && d.h == 22.0 && d.radius == 11.0 {
+      out.push(d.ground)
+    }
+  }
+  out
+}
+
+fn toggle_words(cs : Array[Int64]) -> String {
+  let parts : Array[String] = []
+  for c in cs {
+    parts.push(c.to_string())
+  }
+  parts.join(", ")
+}
+
+test "Settings switches draw their on color opaque, their off track as before (Light+Dark)" {
+  for dark in [false, true] {
+    let store = SidebarStore::new(18901, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(toggle_snapshot(dark)))
+    t.run_for(400.0)
+    t.draw()
+    let tracks = toggle_tracks(t)
+    let tag = if dark { "dark" } else { "light" }
+    debug_assert(tracks.length() == 2, "\{tag}: two switches (Top Address Toolbar off, Expand Sidebar on Hover on), got \{tracks.length()}")
+    let on_c = if dark { 0x30D158FFL } else { 0x34C759FFL }
+    let off_c = if dark { 0x63636688L } else { 0x78788038L }
+    debug_assert(tracks.contains(on_c), "\{tag}: the on switch is drawn in its on color, opaque: " + toggle_words(tracks))
+    debug_assert(tracks.contains(off_c), "\{tag}: the off switch keeps its translucent track: " + toggle_words(tracks))
+    lg::assert_apple_ui(t, label="zan-settings-toggle-" + tag)
+    t.dispose()
+  }
+}

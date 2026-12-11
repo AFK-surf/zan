@@ -781,7 +781,9 @@ pub fn shell_desktop_toggle(
             Some(c) => c()
             None => if d { 0x30D158FFL } else { 0x34C759FFL }
           }
-          shell_mix(off_c, on_c, on_t())
+          // (alpha and all: the off track is translucent and the on color is not; `shell_mix` keeps the first
+          // color's alpha, which drew "on" as a pale wash of the off track's)
+          shell_mix_rgba(off_c, on_c, on_t())
         }))
         shell_focus_ring(track, fn() { sw.focus_shown() }, track_h / 2.0)
         let _ = track.box(fn(thumb : view::View) -> Unit {
