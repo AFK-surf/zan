@@ -165,6 +165,8 @@ PY
 (cd "$ROOT" && "$PIONC" test ui/packages/shell_ui)
 (cd "$ROOT" && "$PIONC" test ui/packages/zan_shell)
 
+python3 -I "$ROOT/ui/scripts/tests/legacy-045/replay.py"
+
 # 3. Build macOS cdylib and run the real AppKit ABI/IME/Return/Draft/DragRect/AX smoke test.
 if [ "$(uname -s)" = "Darwin" ]; then
   mkdir -p "$ROOT/ui/out"

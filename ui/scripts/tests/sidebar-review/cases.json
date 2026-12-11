@@ -1,0 +1,240 @@
+{
+  "allocation": {
+    "user": [
+      126,
+      159,
+      260,
+      400
+    ],
+    "window": [
+      420,
+      600,
+      1000
+    ],
+    "leading": [
+      0,
+      225
+    ],
+    "trailing": [
+      0,
+      120
+    ],
+    "organizer": [
+      0,
+      1
+    ],
+    "panel": [
+      0,
+      1
+    ]
+  },
+  "handoffs": [
+    [126, 260, 0, 130], [159, 400, 30, 10], [200, 260, 120, 30],
+    [300, 260, 25, 130], [400, 260, 125, 25], [400, 400, 225, 150]
+  ],
+  "motion": [
+    [
+      300,
+      60,
+      260,
+      400
+    ],
+    [
+      300,
+      60,
+      400,
+      400
+    ],
+    [
+      300,
+      240,
+      260,
+      400
+    ],
+    [
+      300,
+      240,
+      400,
+      400
+    ],
+    [
+      400,
+      60,
+      260,
+      400
+    ],
+    [
+      400,
+      60,
+      400,
+      400
+    ],
+    [
+      400,
+      240,
+      260,
+      400
+    ],
+    [
+      400,
+      240,
+      400,
+      400
+    ]
+  ],
+  "pointer": [
+    {
+      "name": "fixed-cap",
+      "mode": "fixed",
+      "user": 400,
+      "cap": 260,
+      "move": -36,
+      "release": -36,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 224,
+      "writes": 1,
+      "requests": 0
+    },
+    {
+      "name": "fixed-release",
+      "mode": "fixed",
+      "user": 300,
+      "cap": 400,
+      "move": 16,
+      "release": 40,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 340,
+      "writes": 1,
+      "requests": 0
+    },
+    {
+      "name": "float-cap",
+      "mode": "float",
+      "user": 400,
+      "cap": 260,
+      "move": -36,
+      "release": -36,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 224,
+      "writes": 1,
+      "requests": 0
+    },
+    {
+      "name": "float-release",
+      "mode": "float",
+      "user": 300,
+      "cap": 400,
+      "move": 36,
+      "release": 40,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 340,
+      "writes": 1,
+      "requests": 0
+    },
+    {
+      "name": "float-loss",
+      "mode": "float",
+      "user": 300,
+      "cap": 400,
+      "move": 36,
+      "release": null,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 336,
+      "writes": 1,
+      "requests": 0
+    },
+    {
+      "name": "unmoved-loss",
+      "mode": "float",
+      "user": 300,
+      "cap": 400,
+      "move": null,
+      "release": null,
+      "closing": false,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 300,
+      "writes": 0,
+      "requests": 0
+    },
+    {
+      "name": "closing-loss",
+      "mode": "float",
+      "user": 300,
+      "cap": 400,
+      "move": 36,
+      "release": null,
+      "closing": true,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 336,
+      "writes": 1,
+      "requests": 0
+    },
+    {
+      "name": "closing-release",
+      "mode": "float",
+      "user": 300,
+      "cap": 400,
+      "move": 36,
+      "release": 40,
+      "closing": true,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 340,
+      "writes": 1,
+      "requests": 0
+    },
+    {
+      "name": "closing-unmoved-loss",
+      "mode": "float",
+      "user": 300,
+      "cap": 400,
+      "move": null,
+      "release": null,
+      "closing": true,
+      "rtl": 0,
+      "origin_shift": 36,
+      "saved": 300,
+      "writes": 0,
+      "requests": 0
+    },
+    {
+      "name": "rtl-resize-window",
+      "mode": "float",
+      "user": 400,
+      "cap": 260,
+      "move": -36,
+      "release": -36,
+      "closing": false,
+      "rtl": 1,
+      "origin_shift": 36,
+      "saved": 224,
+      "writes": 1,
+      "requests": 0,
+      "new_cap": 180
+    }
+  ],
+  "rpc": [
+    [
+      300,
+      320,
+      0
+    ],
+    [
+      300,
+      320,
+      1
+    ]
+  ]
+}

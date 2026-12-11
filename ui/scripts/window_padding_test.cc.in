@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
     h.layout.children[&h.region] = {{0, 0, width, height}};
     h.Apply(gfx::Rect{0, 0, 1000, bar});
     const auto region = h.layout.children[&h.region].bounds;
-    const auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,width,width,
+    const auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,width-inset-6,6,
                                                       false,true,false,false,12,12,inset);
     std::printf("%d %d %d %d\n",region.l+card.x,region.t+card.y,card.w,card.h);
     return 0;
@@ -170,15 +170,15 @@ int main(int argc, char** argv) {
     auto region = h.layout.children[&h.region].bounds;
     const int inset = zan::FlyoutWindowInset(fs,false);
     assert(inset == (fs ? 5 : 4));
-    auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,320,240,
+    auto card = zan::ComputeSidebarShellLayout(width,region.h,0,5,320,6,
                                                 false,true,false,false,12,12,inset);
-    assert(card.visible && card.w == 232);
-    assert(origin+region.l+card.x == inset+width-240);
+    assert(card.visible && card.w == 321);
+    assert(origin+region.l+card.x == width-326);
     assert(2+region.t+card.y == (bars == 0 ? inset : (bars == 1 ? 40 : 64)-inset));
     assert(2+region.t+card.y+card.h == 810-inset);
     ++count;
   }
   const int dom = zan::FlyoutWindowInset(true,true);
-  assert(!zan::ComputeSidebarShellLayout(240,800,0,5,320,240,false,true,false,false,12,12,dom).visible);
+  assert(!zan::ComputeSidebarShellLayout(240,800,0,5,320,6,false,true,false,false,12,12,dom).visible);
   std::printf("Window padding: %d layouts passed; DOM fullscreen hidden\n", count);
 }

@@ -1,0 +1,23 @@
+test "sidebar review draw narrow occupancy sequence" {
+  for platform in [0, 3] {
+    let st = SidebarStore::new(1, fn(_,_) { () }, fn(_,_,_,_) { () })
+    let t = ui::Tester::tree(fn(root : view::View) { build_sidebar_view(root,st) },
+        w=300.0,h=640.0,theme=lg::ui_theme,platform=platform)
+    for item in [(300,295,285),(0,232,216),(126,121,111),
+                                (159,154,144),(160,155,145),(300,295,285)] {
+      let (sw,child,expected)=item
+      st.apply_snapshot(parse_snapshot_json("{\"windowId\":\"1\",\"activeProfileId\":\"Default\",\"activeTabId\":1,\"tabs\":[{\"id\":1,\"title\":\"Tab 1\",\"url\":\"https://example.com\"}],\"sidebarWidth\":\{sw}}"))
+      t.resize(child.to_double(),640.0)
+      t.draw()
+      let row=t.get(view::Role::Button,label="Tab 1").rect
+      let mut measured=0.0
+      for rect in t.drawn_rects() {
+        if rect.0==8.0 && rect.1>=row.1-2.0 && rect.1<row.1+row.3 && rect.3==36.0 && rect.2>measured {
+          measured=rect.2
+        }
+      }
+      film::say("BOUNDARY,\{platform},\{sw},\{measured},\{expected}")
+    }
+    t.dispose()
+  }
+}

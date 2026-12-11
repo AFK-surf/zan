@@ -1,0 +1,13 @@
+struct ZanShellView {
+  struct Setter {
+    VerticalTabStripRegionView* vts;
+    explicit operator bool() const { return vts != nullptr; }
+    void Run(int width) {RPC_CALLBACK
+    }
+  } set_user_width_;
+  Controller* state_controller_;
+  bool flyout_layout_active_;
+  VerticalTabStripRegionView* parent() const { return set_user_width_.vts; }
+  std::optional<int> ResizeSidebarToWidth(int);
+};
+RPC_METHOD

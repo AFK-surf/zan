@@ -1,0 +1,57 @@
+// Fixture types supply measured view sizes. Allocation itself is compiled from the patched M160 source.
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+namespace zan { constexpr int kZanShellViewId = 1; }
+bool is_fullscreen(bool value){return value;}
+namespace base {
+int ClampCeil(double d) {return int(std::ceil(d));}
+int ClampFloor(double d) {return int(std::floor(d));}
+}
+namespace tabs { constexpr int kVerticalTabStripUncollapsedMinWidth=126; }
+namespace organizer_panel { constexpr int kOrganizerPanelMinWidth=320, kOrganizerPanelMinOverlap=40; }
+enum class TabStripType {kHorizontal,kVertical};
+enum class SidePanelType {kContent};
+enum class OrganizerPanelLocation {kVerticalTabStrip,kOther};
+enum class VerticalTabStripCollapsedState {kExpanded,kCollapsed};
+enum class LayoutConstant {kSidePanelInset};
+constexpr double kMaxContentsHeightSidePanelFraction=0.66;
+constexpr int kContentsContainerMinimumWidth=200;
+int GetLayoutConstant(LayoutConstant){return 10;}
+struct Size {int w; int width() const{return w;} Size ContentWithPadding() const{return *this;}};
+struct BrowserLayoutParams {Size visual_client_area,leading_exclusion,trailing_exclusion;};
+struct View {
+ int pref=0,min=0,user=0;
+ bool visible=true;
+ const View* GetViewByID(int)const{return this;}
+ Size GetMinimumSize()const{return {min};}
+ Size GetPreferredSize()const{return {pref};}
+ int uncollapsed_width()const{return user;}
+ SidePanelType GetCurrentEntryType()const{return SidePanelType::kContent;}
+};
+bool IsParentedToAndVisible(const View* v,const View*){return v&&v->visible;}
+struct BrowserViewTabbedLayoutImpl {
+ struct HorizontalLayout {
+  int vertical_tab_strip_width=0,side_panel_width=0,min_content_width=0,side_panel_padding=0;
+  bool force_top_container_to_top=false,is_split_view=false;
+  VerticalTabStripCollapsedState vertical_tab_strip_collapsed_state{};
+ };
+ struct Views {View* browser_view=nullptr;std::unique_ptr<View> side_panel,vertical_tab_strip_region_view,toolbar;} v;
+ struct Data {
+  bool window_state=false;
+  TabStripType tab_strip_type=TabStripType::kVertical;
+  struct{OrganizerPanelLocation location=OrganizerPanelLocation::kOther;} organizer_panel_animation;
+ } data;
+ Data* layout_data_=&data;
+ VerticalTabStripCollapsedState state=VerticalTabStripCollapsedState::kCollapsed;
+ const Views& views()const{return v;}
+ const auto& delegate() const{return *this;}
+ bool IsActiveTabSplit()const{return false;}
+ auto GetVerticalTabStripCollapsedState()const{return state;}
+ int GetMinimumGrabHandlePadding()const{return 40;}
+ void IncreasePaddingToMinimum(BrowserLayoutParams& p,int w)const{p.trailing_exclusion.w=std::max(w,p.trailing_exclusion.w);}
+ HorizontalLayout CalculateHorizontalLayout(BrowserLayoutParams&ALLOCATION_ARGUMENT) const;
+};
+ALLOCATION_METHOD
