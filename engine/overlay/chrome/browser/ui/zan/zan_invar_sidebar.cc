@@ -746,7 +746,7 @@ class ZanInvarSidebar::ActiveSecurityObserver
 
   void DidChangeVisibleSecurityState() override {
     if (owner_) {
-      owner_->OnActiveSecurityStateChanged();
+      owner_->ScheduleCoalescedSnapshot();
     }
   }
 
@@ -1819,7 +1819,7 @@ void ZanInvarSidebar::RebindActiveSecurityObserver() {
   }
 }
 
-void ZanInvarSidebar::OnActiveSecurityStateChanged() {
+void ZanInvarSidebar::ScheduleCoalescedSnapshot() {
   if (snapshot_gate_.RequestCoalesced()) {
     snapshot_coalesce_timer_.Start(
         FROM_HERE, base::Milliseconds(16),
@@ -2016,17 +2016,17 @@ void ZanInvarSidebar::OnTabChangedAt(tabs::TabInterface* tab,
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
   }
-  if (snapshot_gate_.RequestCoalesced()) {
-    snapshot_coalesce_timer_.Start(
-        FROM_HERE, base::Milliseconds(16),
-        base::BindOnce(&ZanInvarSidebar::PushSnapshot,
-                       weak_factory_.GetWeakPtr()));
-  }
+  ScheduleCoalescedSnapshot();
 }
 
 #if CHROME_VERSION_MAJOR >= 160
 void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabHandle /*tab_handle*/) {
   PushSnapshot();
+}
+
+// M160 delivers mute and audibility changes separately from OnTabChangedAt.
+void ZanInvarSidebar::OnTabAudioChanged(tabs::TabInterface* /*tab*/) {
+  ScheduleCoalescedSnapshot();
 }
 #else
 void ZanInvarSidebar::OnTabPinnedStateChanged(tabs::TabInterface* /*tab*/,
