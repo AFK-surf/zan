@@ -1503,3 +1503,10 @@ pub fn shell_pop_in(v : view::View, on : () -> Bool, confirms~ : () -> Bool = fn
   }, at_start=false)
   fn() -> Double { way.shown(v) }
 }
+
+/// Animate a layout height when a toolbar row wraps or unwraps.
+pub fn shell_animated_height(node : view::View, target : () -> Double) -> () -> Double {
+  let height = motion::NodeWay::new(signals::untracked(target))
+  node.reacts(target, fn(h) { shell_go(height, node, h, MO_KEY_MS) }, at_start=false)
+  fn() { height.shown(node) }
+}

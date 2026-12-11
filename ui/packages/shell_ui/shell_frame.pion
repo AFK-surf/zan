@@ -2205,7 +2205,6 @@ fn build_sidebar_contents(
   bar_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
-  top_banner_slot~ : Option[(view::View) -> Unit] = None,
   hovered~ : () -> Bool = fn() { false },
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
@@ -3418,7 +3417,8 @@ pub fn build_embedded_sidebar(
   top_leading_reserved~ : Option[() -> Double] = None,
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
-  top_banner_slot~ : Option[(view::View) -> Unit] = None,
+  address_trailing~ : (view::View) -> Unit = fn(_) { () },
+  below_address~ : Option[(view::View) -> Unit] = None,
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let tabs_scroll = view::Scroll::new()
@@ -3491,7 +3491,7 @@ pub fn build_embedded_sidebar(
         "Toggle Sidebar",
         ICON_SIDEBAR,
         fn() { emit(ShellIntent::ToggleSidebar) },
-      )
+      ).shrink(1.0)
       let _ = top.box(fn(spacer : view::View) -> Unit {
         let _ = spacer
         .grow(view::Live::Is(1.0))
@@ -3534,7 +3534,7 @@ pub fn build_embedded_sidebar(
         ICON_BACK,
         fn() { emit(ShellIntent::GoBack) },
         disabled=fn() { !model.can_back() },
-      )
+      ).shrink(1.0)
       let _ = shell_frame_icon_btn(
         top,
         model,
@@ -3542,7 +3542,7 @@ pub fn build_embedded_sidebar(
         ICON_FORWARD,
         fn() { emit(ShellIntent::GoForward) },
         disabled=fn() { !model.can_forward() },
-      )
+      ).shrink(1.0)
       let _ = shell_frame_icon_btn(
         top,
         model,
@@ -3551,17 +3551,12 @@ pub fn build_embedded_sidebar(
         fn() { emit(if signals::untracked(model.loading) { ShellIntent::StopLoading } else { ShellIntent::Reload }) },
         label_by=fn() { if model.loading() { "Stop Loading" } else { "Reload" } },
         icon_by=fn() { if model.loading() { ICON_CLOSE } else { ICON_RELOAD } },
-      )
+      ).shrink(1.0)
       match top_trailing_slot {
         Some(build_trailing) => build_trailing(top)
         None => ()
       }
     })
-
-    match top_banner_slot {
-      Some(build_banner) => build_banner(sb)
-      None => ()
-    }
 
     let _ = sb.box(fn(tabs : view::View) -> Unit {
       let _ = tabs.fill().gap(view::Live::Is(SP_0)).min_height(view::Live::Is(Some(0.0)))
@@ -3584,8 +3579,9 @@ pub fn build_embedded_sidebar(
         address=Some(fn(p : view::View) -> Unit {
           p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
             let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H))).margin(view::Live::Is((SP_0, SP_0, SP_0, 1.0)))
-            build_address_capsule(row, model, emit, hooks, fn(_cap) { () }, revealed=fn() { sb_hovered.get() })
+            build_address_capsule(row, model, emit, hooks, address_trailing, revealed=fn() { sb_hovered.get() })
           })
+          match below_address { Some(build) => build(p); None => () }
         }),
       )
     })

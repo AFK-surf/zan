@@ -1,0 +1,331 @@
+import "headless"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// Zen budgets 55% of the address field for 26pt actions, including its two built-in actions.
+fn extension_inline_capacity(width : Double) -> Int {
+  (((width - 12.0) * 0.55 / 26.0).to_int() - 2).max(0)
+}
+
+fn extension_pins(store : SidebarStore, width : Double, overflow : Bool) -> Array[ExtensionItem] {
+  let pins : Array[ExtensionItem] = []
+  for item in store.extensions.get() { if item.pinned { pins.push(item) } }
+  let use_grid = store.top_toolbar_visible.get() || pins.length() > extension_inline_capacity(width)
+  if use_grid == overflow { pins } else { [] }
+}
+
+fn zan_extension_active_icon_color(dark_by~ : () -> Bool) -> Int64 {
+  if dark_by() { shell_ui::shell_frame_ink(true) } else { lg::prominent_accent_fill(lg::surface_for(false).accent, high_contrast=true, dark=false) }
+}
+
+fn zan_extension_icon_face(parent : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, icon_radius : Double, dark_by~ : () -> Bool) -> Unit {
+  shell_ui::shell_site_icons_ensure_registered()
+  let icon_key_by = fn() -> Option[String] { shell_ui::shell_site_icon_raw_scoped(store.favicon_scope.get(), ext_by().icon_key) }
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    slot.show(fn() { icon_key_by().is_some() }, at_once=true, fn(img_wrap : view::View) -> Unit {
+      let _ = img_wrap.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(icon_radius)).clips(view::Live::Is(true)).rigid().image(view::Live::By(fn() -> Option[(String, String, Int)] {
+        match icon_key_by() {
+          Some(k) => Some((k, "", 0))
+          None => None
+        }
+      })).image_contains(view::Live::Is(true))
+    })
+    slot.show(fn() { icon_key_by().is_none() }, at_once=true, fn(mono : view::View) -> Unit {
+      let _ = mono.width(view::Live::Is(Some(16.0))).height(view::Live::Is(Some(16.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { shell_ui::shell_wash(dark_by()) }))
+      let _ = <ui::Text in={mono} size={10.0} weight={600} color_by=>{if ext_by().enabled { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }} text_by=>{
+        let n = ext_by().name.trim()
+        if n.length() > 0 { n.slice(0, 1) } else { "E" }
+      } />
+    })
+  })
+}
+
+fn extension_shortcut(slot : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, dark_by~ : () -> Bool, grid_width~ : Option[() -> Double] = None) -> Unit {
+  let _ = slot.rigid()
+  let _ = headless::button(
+    slot,
+    fn() {
+      let e = ext_by()
+      if e.tooltip != "" { e.tooltip } else { e.name }
+    },
+    fn(btn_view : view::View) -> Unit {
+      let e = signals::untracked(ext_by)
+      if !e.enabled { return }
+      store.extensions_menu_open.set(false)
+      let (rx, ry, rw, rh) = btn_view.rect()
+      (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, rx.to_int(), ry.to_int(), rw.to_int(), rh.to_int()))
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let _ = b.width(fn() { Some(match grid_width { Some(w) => w(); None => 26.0 }) }).height(26.0).radius(12.0).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
+        if !btn.disabled() && (btn.hovered() || btn.pressed()) { shell_ui::shell_wash_hover(dark_by()) } else if grid_width is Some(_) { shell_ui::shell_wash(dark_by()) } else { 0L }
+      }))
+      zan_extension_icon_face(b, store, fn() { ext_by() }, 2.0, dark_by=dark_by)
+      b.show(fn() { ext_by().badge_text != "" }, at_once=true, fn(badge : view::View) -> Unit {
+        let _ = badge.height(view::Live::Is(Some(10.0))).padding(view::Live::Is((2.0, 0.0, 2.0, 0.0))).radius(view::Live::Is(2.0)).rigid().ground(view::Live::By(fn() {
+          let d = dark_by()
+          lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d)
+        }))
+        let _ = <ui::Text in={badge} size={7.5} weight={700} color_by=>{0xFFFFFFFFL} text_by=>{ext_by().badge_text} />
+      })
+    },
+    disabled=fn() { !ext_by().enabled },
+  )
+
+}
+
+fn extension_address_shortcuts(cap : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+  let pins = signals::computed(fn(_) { extension_pins(store, cap.window_w(), false) })
+  cap.show(fn() { pins.get().length() > 0 }, at_once=true, fn(group) {
+    // Anchor the action group when its first member arrives. Later pins fill toward the end.
+    let _ = group.row(true).rigid().width(fn() { Some(extension_inline_capacity(cap.window_w()).to_double() * 26.0) })
+    group.each(fn() { pins.get() }, fn(ext) { ext.id }, fn(slot, ext) {
+      extension_shortcut(slot, store, fn() { ext.get() }, dark_by=dark_by)
+    }, at_once=true)
+  })
+}
+
+fn extension_trigger(wrap : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
+  shell_ui::shell_menu_button(
+    wrap,
+    fn() { "Extensions" },
+    fn(op, keys) -> Unit {
+      opener.v = Some((op.id(), keys))
+      let next = !store.extensions_menu_open.untracked()
+      if next {
+        store.active_folder_menu_id.set("")
+        store.archive_drawer_open.set(false)
+        zan_close_inline_creators(store)
+        store.close_context_menu()
+      }
+      store.extensions_menu_open.set(next)
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      b.owns(fn() {
+        if opener.v is Some((id, _)) && id == b.id() {
+          opener.v = None
+          store.extensions_menu_open.set(false)
+        }
+      }) |> ignore
+      let _ = b.focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true).width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).radius(view::Live::Is(8.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
+        if store.extensions_menu_open.get() || btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark_by()) } else { 0L }
+      }))
+      let _ = shell_ui::shell_icon_by(b, fn() { shell_ui::ICON_LAYERS }, size=14.0, color_by=fn() {
+        if store.extensions_menu_open.get() { zan_extension_active_icon_color(dark_by=dark_by) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
+      })
+    },
+  )
+}
+
+/// All shortcuts move together. The viewport grows below the address while complete rows fade in.
+fn extension_overflow_strip(parent : view::View, store : SidebarStore, dark_by~ : () -> Bool) -> Unit {
+  let pins = signals::computed(fn(_) { extension_pins(store, parent.window_w(), true) })
+  let columns = fn() -> Int { ((parent.window_w().to_int() - 8) / 40).max(1) }
+  let rows = fn() -> Int { (pins.get().length() + columns() - 1) / columns() }
+  let _ = parent.box(fn(grid) {
+    let target_height = fn() {
+      let visible = (parent.window_h().to_int() / 3 / 34).max(1)
+      rows().min(visible).to_double() * 34.0
+    }
+    let height = shell_ui::shell_animated_height(grid, target_height)
+    let _ = grid.height(fn() { Some(height()) }).rigid().clips(true)
+    let _ = grid.scrolls_window(view::Scroll::new(), fn() {
+      let indices : Array[Int] = []
+      for i in 0..<rows() { indices.push(i) }
+      indices
+    }, fn(row, index) {
+      let _ = row.row(true).height(34.0).padding((0.0, 8.0, 0.0, 0.0)).gap(8.0).rigid()
+      // Hold a new row until its last pixel fits the opening viewport. Existing rows and
+      // rows reached later by scrolling are mounted normally once the grid has settled.
+      row.show(fn() { height() >= target_height() || height() >= (index + 1).to_double() * 34.0 }, at_once=true, fn(line) {
+        let _ = line.row(true).gap(8.0).fill()
+        let fade = shell_ui::shell_reveal(line, true, enter_ms=100.0)
+        fade.fades(line)
+        let measure_cell = fn() -> Double {
+          let tracks = columns().min(pins.get().length()).max(1)
+          (parent.window_w() - 10.0 - 8.0 * (tracks - 1).to_double()) / tracks.to_double()
+        }
+        let cell_width = signals::signal(signals::untracked(measure_cell))
+        line.reacts(measure_cell, fn(w) { cell_width.set(w) }, at_start=false)
+        line.each(fn() {
+          let items = pins.get()
+          let batch : Array[ExtensionItem] = []
+          let start = index * columns()
+          for i in start..<(start + columns()).min(items.length()) { batch.push(items[i]) }
+          batch
+        }, fn(ext) { ext.id }, fn(slot, ext) {
+          extension_shortcut(slot, store, fn() { ext.get() }, dark_by=dark_by, grid_width=Some(fn() { cell_width.get() }))
+        }, at_once=true)
+      })
+    }, est=34.0, slop=ui::touch_slop(), at_once=true)
+  })
+}
+
+fn extension_panel_row(row : view::View, store : SidebarStore, ext_by : () -> ExtensionItem, dark_by~ : () -> Bool) -> Unit {
+  let _ = row.row(true).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(2.0).rigid()
+  let _ = headless::button(
+    row,
+    fn() { ext_by().name },
+    fn(btn_view : view::View) -> Unit {
+      let e = signals::untracked(ext_by)
+      if !e.enabled { return }
+      let (rx, ry, rw, rh) = btn_view.rect()
+      store.extensions_menu_open.set(false)
+      (store.invoke)("triggerExtensionAction", json_obj_extension_trigger(e.id, rx.to_int(), ry.to_int(), rw.to_int(), rh.to_int()))
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let _ = b.focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true).row(view::Live::Is(true)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(32.0))).padding((4.0, 0.0, 4.0, 0.0)).gap(4.0).radius(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).ground(view::Live::By(fn() {
+        if !btn.disabled() && (btn.hovered() || btn.pressed() || btn.focus_shown()) { shell_ui::shell_wash_hover(dark_by()) } else { 0L }
+      }))
+      zan_extension_icon_face(b, store, fn() { ext_by() }, 4.0, dark_by=dark_by)
+      let _ = <ui::Text in={b} size={12.0} color_by=>{if ext_by().enabled { shell_ui::shell_frame_ink(dark_by()) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }} text_by=>{ext_by().name} />.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).allow_ellipsis(view::Live::Is(true))
+    },
+    disabled=fn() { !ext_by().enabled },
+  )
+  row.show(fn() { ext_by().can_pin && !store.is_off_the_record.get() }, at_once=true, fn(pin_wrap : view::View) -> Unit {
+    let _ = pin_wrap.rigid()
+    let _ = headless::button(
+      pin_wrap,
+      fn() {
+        let e = ext_by()
+        if e.pinned { "Unpin " + e.name } else { "Pin " + e.name }
+      },
+      fn(_ev) -> Unit {
+        let e = signals::untracked(ext_by)
+        if !e.can_pin || store.is_off_the_record.untracked() { return }
+        (store.invoke)("setExtensionPinned", json_obj_extension_pin(e.id, !e.pinned))
+      },
+      fn(pb : view::View, pbtn : headless::Button) -> Unit {
+        let _ = pb.focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(pb).accent)) }).ring_inset(true).width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(32.0))).radius(view::Live::Is(12.0)).rigid().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() {
+          if pbtn.hovered() || pbtn.pressed() { shell_ui::shell_wash_hover(dark_by()) } else if ext_by().pinned { shell_ui::shell_wash(dark_by()) } else { 0L }
+        }))
+        let _ = shell_ui::shell_icon_by(pb, fn() { shell_ui::ICON_PIN }, size=12.0, color_by=fn() {
+          if ext_by().pinned { zan_extension_active_icon_color(dark_by=dark_by) } else { shell_ui::shell_frame_ink_secondary(dark_by()) }
+        })
+      },
+    )
+  })
+
+  let _ = headless::button(row, fn() { "More options for " + ext_by().name }, fn(_) {
+    let item = signals::untracked(ext_by)
+    store.extensions_menu_open.set(false)
+    (store.invoke)("createTab", json_obj_str("url", "chrome://extensions/?id=" + item.id))
+  }, fn(b, btn) {
+    let _ = b.width(28.0).height(32.0).radius(12.0).center().rigid()
+    .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+    .ground(fn() { if btn.hovered() || btn.pressed() { shell_ui::shell_wash_hover(dark_by()) } else { 0L } })
+    let _ = shell_ui::shell_icon(b, shell_ui::ICON_MORE, size=14.0, color_by=fn() { shell_ui::shell_frame_ink_secondary(dark_by()) })
+  })
+}
+
+/// The panel is positioned by the trigger's live layout box. Opening it never
+/// participates in the sidebar's flex layout.
+fn build_extensions_panel(root : view::View, store : SidebarStore, opener : signals::Ref[Option[(view::NodeId, Bool)]], dark_by~ : () -> Bool) -> Unit {
+  root.show(fn() { store.extensions_menu_open.get() }, fn(layer) {
+    let (id, keys) = match opener.v { Some(pair) => pair; None => return }
+    let reveal = shell_ui::shell_popover_reveal(layer, true)
+    let _ = layer.over(true, edges=(Some(0.0),Some(0.0),Some(0.0),Some(0.0))).stacked(52)
+    .presses(fn() { store.extensions_menu_open.get() })
+    let _ = layer.box(fn(outside) {
+      let _ = outside.over(true, edges=(Some(0.0),Some(0.0),Some(0.0),Some(0.0)))
+      .ground(0x00000001L).says(Some(view::said(.Button, label="Dismiss Extensions")))
+      .on_press(fn() { store.extensions_menu_open.set(false) })
+    })
+    let _ = layer.box(fn(card) {
+      let _ = card.beside(id, side=.Bottom, along=.End, offset=4.0, padding=8.0)
+      .width(fn() { let avail = root.window_w() - 16.0; Some(if avail < 300.0 { avail } else { 300.0 }) })
+      .padding((8.0,8.0,8.0,8.0)).radius(20.0).rigid()
+      .says(Some(view::said(.Dialog, label="Extensions panel"))).on_press(fn() { () })
+      .ground(fn() { sidebar_menu_ground_for(dark_by()) })
+      .edge(fn() { (0.5, if dark_by() { 0xFFFFFF26L } else { 0x00000024L }) })
+      .shadow(fn() { (2.8,1.0,if dark_by() { 0x00000066L } else { 0x00000026L }) })
+      .shadow_outside(true)
+      reveal.grows_only(card, ox=1.0, oy=0.0)
+      let _ = <ui::Text in={card} text="Extensions" size={13.0} weight={600} color_by=>{shell_ui::shell_frame_ink(dark_by())} />.margin((8.0,5.0,8.0,6.0))
+      let scroll = view::Scroll::new()
+      let requested = signals::signal("")
+      let items = card.keyed_by(fn() { store.extensions.get() }, fn(e) { e.id })
+      let row_height = 34.0
+      let list_height = fn() {
+        let avail = root.window_h() - store.top_inset.get().to_double() - 136.0
+        let height = items.count().to_double() * row_height
+        if height < avail && height < 204.0 { height } else if avail < 204.0 { if avail > 0.0 { avail } else { 0.0 } } else { 204.0 }
+      }
+      let select = fn(index : Int) -> Bool {
+        let exts = store.extensions.untracked()
+        if index < 0 || index >= exts.length() { return false }
+        let y = index.to_double() * row_height
+        if y < scroll.drawn_now() { scroll.put(y) }
+        else if y + row_height > scroll.drawn_now() + list_height() { scroll.put(y + row_height - list_height()) }
+        requested.set(exts[index].id)
+        true
+      }
+      card.show(fn() { items.count() == 0 }, at_once=true, fn(empty) {
+        let _ = <ui::Text in={empty} text="None installed" wrap size={12.0} color_by=>{shell_ui::shell_frame_ink_secondary(dark_by())} />.margin((8.0,8.0,8.0,10.0))
+      })
+      let _ = card.box(fn(list) {
+        let _ = list.height(fn() { Some(list_height()) }).clips(true).rigid()
+        .scrolls_window(scroll, fn() { items.keys() }, fn(row, eid : String) {
+          let initial = match items.peek(eid) { Some(item) => item; None => return }
+          let _ = row.height(row_height)
+          extension_panel_row(row, store, fn() { items.get(eid).unwrap_or(initial) }, dark_by=dark_by)
+          row.reacts(fn() { requested.get() == eid }, fn(wanted) {
+            if wanted && row.tree.first_focusable_in(row.id()) is Some(fid) &&
+            row.tree.view_of(fid) is Some(button) && button.ask_focus(visible=true) {
+              requested.set("")
+            }
+          }, at_start=true)
+          let _ = row.on_focused_key(fn(k) {
+            if k.mods != 0 || (k.code != ui::key_code_up && k.code != ui::key_code_down) { return false }
+            let all = store.extensions.untracked()
+            for index, e in all {
+              if e.id == eid {
+                let step = if k.code == ui::key_code_down { 1 } else { -1 }
+                return select((index + step + all.length()) % all.length())
+              }
+            }
+            false
+          })
+        }, est=row_height, slop=ui::touch_slop(), at_once=true)
+      })
+      let _ = card.box(fn(line) {
+        let _ = line.height(1.0).margin((0.0,4.0,0.0,4.0)).rigid().ground(fn() { shell_ui::shell_wash_hover(dark_by()) })
+      })
+      let _ = headless::button(card, fn() { "Manage Extensions" }, fn(_) {
+        store.extensions_menu_open.set(false)
+        (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
+      }, fn(b, btn) {
+        let _ = b.height(30.0).radius(12.0).rigid().center()
+        .focus_ring(fn() { Some((2.0, 0.0, lg::surface_in(b).accent)) }).ring_inset(true)
+        .ground(fn() { if btn.hovered() || btn.pressed() || btn.focus_shown() { shell_ui::shell_wash_hover(dark_by()) } else { 0L } })
+        let _ = <ui::Text in={b} size={12.0} weight={500} text="Manage Extensions" color_by=>{shell_ui::shell_frame_ink(dark_by())} />
+      })
+      let first = fn() -> Bool {
+        if select(0) { return true }
+        if card.tree.first_focusable_in(card.id()) is Some(fid) && card.tree.view_of(fid) is Some(button) {
+          return button.ask_focus(visible=true)
+        }
+        false
+      }
+      let _ = card.on_focused_key(fn(k) {
+        if !card.focused() || k.mods != 0 { return false }
+        if k.code == ui::key_code_up { return select(store.extensions.untracked().length() - 1) }
+        (k.code == ui::key_code_down || k.code == ui::key_tab) && first()
+      })
+      let entered = ui::ref_new(false)
+      card.focusable(true, keys=0).tab_stop(fn() { card.focused() }) |> ignore
+      card.reacts(fn() { (card.focus_within(), root.focus_within()) }, fn(state) {
+        if state.0 { entered.v = true }
+        else if !entered.v {
+          if keys { first() |> ignore } else { card.ask_focus(visible=false) |> ignore }
+        } else if state.1 { store.extensions_menu_open.set(false) }
+      }, at_start=true)
+      card.reacts(fn() { ui::this_window_focused() && ui::app_focused() }, fn(active) {
+        if !active { store.extensions_menu_open.set(false) }
+      }, at_start=false)
+    })
+  }, leave=100.0, at_once=true)
+}

@@ -2558,9 +2558,6 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   if snap.extensions != self.extensions.untracked() {
     self.extensions.set(snap.extensions)
   }
-  if snap.extensions.length() == 0 && self.extensions_menu_open.untracked() {
-    self.extensions_menu_open.set(false)
-  }
   if self.update_status.untracked() != snap.update_status {
     self.update_status.set(snap.update_status)
   }

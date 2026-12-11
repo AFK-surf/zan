@@ -1,0 +1,212 @@
+import "lg"
+import "ui"
+import "view"
+
+fn extension_fixture(count : Int, pins : Int, caption : Int) -> SidebarSnapshot {
+  let snap = sidebar_menu_test_snapshot()
+  let exts : Array[ExtensionItem] = []
+  for i in 0..<count {
+    exts.push(ExtensionItem::{ id: "example-" + i.to_string(), name: "Tool " + i.to_string(),
+      tooltip: "Launch " + i.to_string(), badge_text: "", pinned: i < pins, can_pin: true,
+      enabled: true, has_popup: true, icon_key: "" })
+  }
+  SidebarSnapshot::{ ..snap, extensions: exts, leading_inset: caption }
+}
+
+test "Extensions panel: capacity, overflow animation and overlay geometry across platforms" {
+  for plat in [0, 3] {
+    let lead = if plat == 0 { 76 } else { 0 }
+    for width in [160, 180, 212, 240, 320] {
+      let calls : Array[String] = []
+      let store = SidebarStore::new(6120, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=width.to_double(), h=580.0, platform=plat, keys=plat, theme=lg::ui_theme)
+      // Real Zen 1.25.1b clamps its minimum to 169px. At Zan's 160 DIP the same
+      // 32pt tracks and 8pt gaps fit three columns.
+      let capacity = if width <= 180 { 1 } else if width <= 240 { 2 } else { 4 }
+      let columns = if width == 160 { 3 } else if width == 180 { 4 } else if width == 320 { 7 } else { 5 }
+      store.apply_snapshot(extension_fixture(12, 0, lead))
+      t.run_for(250.0)
+      let addr = fn() { t.get(.Region, label="Address Bar Host").rect }
+      let address = addr()
+      let base_tab = t.get(.Button, label="Alpha").rect
+      debug_assert(address.1 == 44.0 && base_tab.1 == 187.0, "zero pins preserves parent address and tab positions: "+address.1.to_string()+"/"+base_tab.1.to_string())
+      for n in 1..<13 {
+        store.apply_snapshot(extension_fixture(12, n, lead))
+        let rows = if n <= capacity { 0 } else { (n + columns - 1) / columns }
+        for frame in 0..<(if width == 240 { 24 } else { 1 }) {
+          t.run_for(if width == 240 { 1000.0 / 60.0 } else { 300.0 })
+          debug_assert(addr() == address, "pinning must leave the address capsule fixed")
+          if width == 240 && frame == 2 && (n == 3 || n == 6 || n == 11) {
+            let offset = t.get(.Button, label="Alpha").rect.1 - base_tab.1
+            debug_assert(offset > (rows-1).to_double()*34.0 && offset < rows.to_double()*34.0, "tags move smoothly while the address stays put")
+          }
+          let settled = width != 240 || frame == 23
+          debug_assert(!settled || t.get(.Button, label="Alpha").rect.1 == base_tab.1 + rows.to_double() * 34.0, "only tabs move by complete rows: "+width.to_string()+"/"+n.to_string())
+          for i in 0..<n {
+            guard t.query(.Button, label="Launch " + i.to_string()) is Some(node) else {
+              debug_assert(!settled && rows > 0, "every pinned shortcut is present when the row has opened")
+              continue
+            }
+            let (x,y,w,h) = node.rect
+            let (l,top,r,btm) = t.seen_bounds_of(node)
+            debug_assert(w >= 25.9 && h == 26.0 && x >= l-0.01 && x+w <= r+0.01 && y >= top-0.01 && y+h <= btm+0.01, "shortcut is fully visible on every sampled frame")
+            if rows == 0 {
+              debug_assert(y >= address.1 && y+h <= address.1+address.3, "all shortcuts fit in the address row")
+            } else {
+              let anchor = t.get(.Button, label="Launch 0").rect
+              debug_assert(anchor.1 >= address.1+address.3 && (y-anchor.1 - (i / columns).to_double()*34.0).abs() < 0.01, "all shortcuts move below the address into equal-height rows")
+            }
+          }
+        }
+      }
+      for label in ["Toggle Sidebar", "Back", "Forward", "Reload", "Extensions"] {
+        let nav = t.get(.Button, label=label).rect
+        debug_assert(nav.0 >= 0.0 && nav.0 + nav.2 <= width.to_double()+0.01, label + " fits beside the caption buttons")
+      }
+      let trigger = t.get(.Button, label="Extensions").rect
+      let tab = t.get(.Button, label="Alpha").rect
+      t.click(.Button, label="Extensions")
+      t.run_for(250.0)
+      let panel = t.get(.Dialog, label="Extensions panel").rect
+      debug_assert(panel.1 >= trigger.1 + trigger.3 && panel.0 >= 8.0 && panel.0 + panel.2 <= width.to_double() - 8.0, "panel is anchored under the trigger inside shadow margins")
+      debug_assert(addr() == address && t.get(.Button, label="Alpha").rect == tab, "opening leaves address and tab geometry fixed")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true)
+      t.key(ui::key_escape)
+      t.run_for(240.0)
+      store.apply_snapshot(extension_fixture(12, capacity, lead))
+      t.run_for(250.0)
+      debug_assert(addr() == address && t.get(.Button,label="Alpha").rect == base_tab && t.query(.Button, label="Launch " + capacity.to_string()) is None, "unpin removes its shortcut and restores address geometry")
+      let pinned = extension_fixture(12, 1, lead)
+      store.apply_snapshot(SidebarSnapshot::{ ..pinned, top_toolbar_visible: true })
+      t.run_for(250.0)
+      debug_assert(t.query(.Region, label="Address Bar Host") is None && t.get(.Button, label="Launch 0").rect.3 == 26.0, "shortcut stays accessible when the address lives in the native toolbar")
+      t.dispose()
+    }
+  }
+}
+
+fn extension_grid_fanout(height : Double) -> Unit {
+  let store = SidebarStore::new(6177, fn(_,_) { () }, fn(_,_,_,_) { () })
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=320.0, h=height, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+  for count in [0, 100, 99, 100] {
+    store.apply_snapshot(extension_fixture(100, count, 0))
+    t.run_for(300.0)
+    debug_assert(t.fanout_faults().length() == 0, "hot pin updates stay within fan-out budget at height " + height.to_string())
+  }
+  t.dispose()
+}
+
+test "Extensions grid: pin fan-out at 320x720" { extension_grid_fanout(720.0) }
+test "Extensions grid: pin fan-out at 320x900" { extension_grid_fanout(900.0) }
+test "Extensions grid: pin fan-out at 320x1080" { extension_grid_fanout(1080.0) }
+
+test "Extensions panel: input source, focus destinations, commands and large lists" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(6121, fn(m,p) { calls.push(m + ":" + p) }, fn(_,_,_,_) { () })
+  let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=240.0, h=600.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64, scroll_each_limit=50)
+  let open = fn(keys : Bool) {
+    if keys {
+      for _ in 0..<40 {
+        if t.get(.Button, label="Extensions").focused { break }
+        t.key(ui::key_tab)
+        t.draw()
+      }
+      debug_assert(t.get(.Button,label="Extensions").focused, "Tab reaches the panel trigger")
+      t.key(ui::key_enter)
+    } else { t.click(.Button, label="Extensions") }
+    t.run_for(250.0)
+  }
+  store.apply_snapshot(extension_fixture(0,0,0))
+  t.draw()
+  open(true)
+  debug_assert(t.get(.Button, label="Manage Extensions").focused, "empty keyboard panel starts on management")
+  store.apply_snapshot(extension_fixture(0,0,0))
+  t.draw()
+  t.key(ui::key_enter)
+  t.run_for(230.0)
+  debug_assert(calls.contains("executeCommand:{\"command\":\"openExtensions\"}") && !store.extensions_menu_open.get(), "empty panel reaches manager")
+  store.apply_snapshot(extension_fixture(100,100,0))
+  t.run_for(250.0)
+  for keys in [false,true] {
+    open(keys)
+    // Invalidate the live collection with both the virtual panel and shelf mounted.
+    store.apply_snapshot(extension_fixture(100, if keys { 98 } else { 99 }, 0))
+    t.run_for(200.0)
+    let first = t.get(.Button, label="Tool 0")
+    debug_assert(first.focused == keys, "initial focused row follows input source " + keys.to_string())
+    let rect = first.rect
+    let ring_at_first = fn() -> Bool {
+      for face in t.drawn() {
+        if face.x == rect.0 && face.y == rect.1 && face.w == rect.2 && face.h == rect.3 && face.ring.0 >= 1.0 { return true }
+      }
+      false
+    }
+    debug_assert(ring_at_first() == keys, "keyboard paints a complete in-row outline, pointer paints none")
+    if !keys {
+      t.move_to(rect.0 + rect.2/2.0, rect.1 + rect.3/2.0)
+      t.run_for(100.0)
+      let mut hovered = false
+      for face in t.drawn() {
+        if face.x == rect.0 && face.y == rect.1 && face.w == rect.2 && face.h == rect.3 && face.radius == 12.0 && face.ground != 0L { hovered = true }
+      }
+      debug_assert(hovered && !ring_at_first(), "pointer hover highlights the action without a keyboard outline")
+    }
+    t.key(ui::key_escape)
+    t.run_for(200.0)
+    debug_assert(t.get(.Button, label="Extensions").focused, "Escape returns to trigger")
+    guard ui::view_tree() is Some(tree) else { panic("missing view") }
+    debug_assert(tree.focused_now().1 == keys, "trigger ring follows input source")
+  }
+  open(false)
+  t.key(ui::key_code_up)
+  t.run_for(200.0)
+  debug_assert(t.get(.Button, label="Tool 99").focused, "Up reaches last extension beyond the viewport")
+  t.click(.Button, label="More options for Tool 99")
+  t.run_for(200.0)
+  debug_assert(calls.contains("createTab:{\"url\":\"chrome://extensions/?id=example-99\"}") && !store.extensions_menu_open.get(), "more opens the selected extension's details")
+  open(false)
+  t.key(ui::key_code_down)
+  t.draw()
+  debug_assert(t.get(.Button, label="Tool 0").focused, "Down from pointer opens selects first extension")
+  t.key(ui::key_tab)
+  t.draw()
+  debug_assert(t.get(.Button, label="Unpin Tool 0").focused, "Tab reaches row pin")
+  t.key(ui::key_enter)
+  t.draw()
+  debug_assert(calls.contains("setExtensionPinned:{\"id\":\"example-0\",\"pinned\":false}") && store.extensions_menu_open.get(), "pin keeps the panel open")
+  t.tap(2.0,420.0)
+  t.run_for(200.0)
+  debug_assert(!store.extensions_menu_open.get() && t.focused() is None, "blank scrim closes without taking focus")
+  open(true)
+  guard ui::view_tree() is Some(tree) else { panic("missing view") }
+  for n in tree.said_order() {
+    if n.said is Some(s) && s.label == "Create New" { tree.focus_to(Some(n.id), visible=true) |> ignore; break }
+  }
+  t.run_for(200.0)
+  debug_assert(!store.extensions_menu_open.get() && t.get(.Button,label="Create New").focused, "explicit focus transfer keeps the destination")
+  // Tab/Shift+Tab hand the next control focus. Following Enter must go to that control.
+  store.apply_snapshot(extension_fixture(1,0,0))
+  for backwards in [false,true] {
+    open(true)
+    for _ in 0..<12 {
+      t.key(ui::key_tab, mods=if backwards { ui::mod_shift_key } else { 0 })
+      t.draw()
+      if !store.extensions_menu_open.get() { break }
+    }
+    debug_assert(!store.extensions_menu_open.get() && t.focused() is Some(_), "Tab exits to another control")
+  }
+  open(false)
+  t.key(ui::key_tab)
+  t.draw()
+  debug_assert(t.get(.Button,label="Tool 0").focused, "first Tab enters the first extension")
+  let action = t.get(.Button,label="Tool 0").rect
+  t.key(ui::key_enter)
+  t.run_for(180.0)
+  debug_assert(calls.contains("triggerExtensionAction:" + json_obj_extension_trigger("example-0",action.0.to_int(),action.1.to_int(),action.2.to_int(),action.3.to_int())) && !store.extensions_menu_open.get(), "activation forwards the row's actual bounds and dismisses")
+  open(true)
+  t.app_state(true, false)
+  t.app_state(true, true)
+  t.run_for(200.0)
+  debug_assert(!store.extensions_menu_open.get() && !t.get(.Button,label="Extensions").focused, "deactivation dismisses without stealing focus on return")
+  t.dispose()
+}
