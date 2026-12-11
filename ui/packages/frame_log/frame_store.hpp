@@ -190,8 +190,8 @@ class Store {
       details += ".";
     };
     category("browser_hangs", "Recovered browser UI hangs (queue delay bounds, action and stack; a hang that lasts until the browser exits is not recorded)", capabilities & 1, counts[0], hangs[0]);
-    category("gpu_hangs", "GPU hangs", capabilities & 2, counts[1], hangs[1]);
-    category("renderer_hangs", "Renderer hangs", capabilities & 4, counts[2], hangs[2]);
+    category("gpu_hangs", "GPU hangs (elapsed to browser reply including IPC, or to last observation)", capabilities & 2, counts[1], hangs[1]);
+    category("renderer_hangs", "Renderer hangs (elapsed to browser reply including IPC, or to last observation)", capabilities & 4, counts[2], hangs[2]);
     category("crash_reports", "Crash reports (time, version, process type and bytes)", crashes.available,
              crashes.count, crashes.rows);
     if (crashes.errors) details += " Crash inventory read errors: " + std::to_string(crashes.errors) + ".";

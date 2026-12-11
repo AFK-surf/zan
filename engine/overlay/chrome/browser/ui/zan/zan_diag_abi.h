@@ -14,7 +14,7 @@ typedef struct ZanDiagEvent {
   uint64_t sequence;
   int64_t duration_us;
   uint32_t kind;    // 1 browser, 2 GPU, 3 renderer.
-  uint32_t phase;   // 2 recovered; other browser-event phases are ignored.
+  uint32_t phase;   // 2 recovered, or child observation ended (4 interrupted, 5 confirmed exit).
   uint32_t action;  // Same closed enum as local frame records.
   uint32_t frame_count;
   ZanDiagFrame frames[32];

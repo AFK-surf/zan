@@ -18,7 +18,7 @@ struct EngineEvent : ZanDiagEvent {
         (previous_gap_us >= 0 && duration_us > INT64_MAX - previous_gap_us))
       return false;
     if (!sequence || utc_ms <= 0 || duration_us < 0 || kind < 1 || kind > 3 ||
-        phase != 2 || action > 9 || frame_count > 32) return false;
+        (phase != 2 && (kind == 1 || (phase != 4 && phase != 5))) || action > 9 || frame_count > 32) return false;
     for (uint32_t i = 0; i < frame_count; ++i) {
       auto& id = frames[i].build_id;
       auto end = std::find(std::begin(id), std::end(id), '\0');
@@ -70,6 +70,10 @@ struct EngineEvent : ZanDiagEvent {
         out += std::string("{\"build_id\":\"") + frames[i].build_id + "\",\"rva\":" + std::to_string(frames[i].rva) + "}";
       }
       out += "],\"foreground\":true";
+    } else {
+      const char* status = phase == 2 ? "responded" : phase == 4 ? "interrupted" : "exited";
+      out += std::string(",\"duration_basis\":\"") + (phase == 2 ? "browser_reply_receipt" : "last_browser_observation") +
+             "\",\"observation\":\"" + status + "\"";
     }
     return out + "}";
   }
