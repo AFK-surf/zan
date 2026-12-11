@@ -84,6 +84,27 @@ try {
     fs.copyFileSync(path.join(cacheDir, rel), dst);
   }
   execFileSync(process.execPath, [applyScript, work], { stdio: "pipe" });
+  // The parent at b91ae1f uses the pinned Chromium OnResize verbatim.
+  const vts = "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc";
+  const patchedVts = fs.readFileSync(path.join(work, vts), "utf8");
+  const layoutStart = patchedVts.indexOf("void VerticalTabStripRegionView::Layout(PassKey)");
+  const layout = patchedVts.slice(layoutStart, patchedVts.indexOf("\n}", layoutStart));
+  if (!layout.includes("shadow_frame_->SetBoundsRect(zan_shell->bounds());"))
+    throw new Error("A subsequent Views layout can overwrite the floating card shadow");
+  const fixture = fs.readFileSync(path.join(scriptDir, "docked-resize-probe.cc.in"), "utf8");
+  const traces = [cacheDir, work].map((root, index) => {
+    const code = fs.readFileSync(path.join(root, vts), "utf8");
+    const start = code.indexOf("void VerticalTabStripRegionView::OnResize(");
+    if (start < 0) throw new Error("Missing pinned OnResize");
+    const method = code.slice(start, code.indexOf("\n}", start) + 2);
+    const src = path.join(work, `docked-${index}.cc`);
+    const exe = path.join(work, `docked-${index}`);
+    fs.writeFileSync(src, fixture.replace("ON_RESIZE_DEFINITION", () => method));
+    execFileSync(process.env.CXX || "c++", ["-std=c++20", src, "-o", exe]);
+    return execFileSync(exe, { encoding: "utf8" });
+  });
+  if (traces[0] !== traces[1]) throw new Error("Docked resize diverged from pinned Chromium");
+  console.log("Docked resize matched pinned Chromium on every event (260 to 224, release at 340).");
   const pass2 = execFileSync(process.execPath, [applyScript, work], { encoding: "utf8" });
   const nonIdempotent = pass2
     .split("\n")

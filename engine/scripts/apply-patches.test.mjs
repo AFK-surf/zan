@@ -10,12 +10,14 @@ import { fileURLToPath } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const applyPatchesPath = path.join(scriptDir, "apply-patches.mjs");
 const applyPatchesSrc = fs.readFileSync(applyPatchesPath, "utf8");
-const applyPatchesScriptHash = crypto.createHash("sha256").update(applyPatchesSrc, "utf8").digest("hex");
+const applyPatchesScriptHash = crypto.createHash("sha256").update(applyPatchesSrc, "utf8").update("6").digest("hex");
 const APPLY_PATCH_MARKERS = Object.fromEntries(
   [...applyPatchesSrc.matchAll(/patchFile\(\s*"([^"]+)",\s*(?:'([^']+)'|"([^"]+)")/g)].map((m) => [m[1], m[2] ?? m[3]]),
 );
 
 const ALREADY_PATCHED_STUBS = {
+  "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h": "// LayoutZanSidebar(\n",
+  "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h": "// bool fully_expanded\n",
   "base/check.cc": "// ZAN_RELEASE_DUMP_SEVERITY\n",
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
