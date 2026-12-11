@@ -28,7 +28,7 @@ const ALREADY_PATCHED_STUBS = {
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:session_placement"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
-  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_WAVE9_MEMBER_LAYOUT_V7\n",
+  "chrome/browser/ui/views/frame/browser_view.cc": "// ZAN_HOST_TOOLBAR_OWNERSHIP\n",
   "chrome/browser/global_keyboard_shortcuts_mac.mm": "// ZAN_MAC_CMD_K_SHORTCUT\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.h": "// SetZanCompactMode\n",
   "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc": "// SetZanCompactMode\n",
@@ -896,6 +896,12 @@ source_set("multi_contents_view_impl") {
     "chrome/browser/ui/views/frame/browser_view.cc": `#include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
+bool BrowserView::IsToolbarVisible() const {
+  if (ShouldDrawVerticalTabStrip() && zan::IsTopToolbarHiddenForBrowser(browser_)) {
+    return false;
+  }
+  return toolbar_;
+}
 // ZAN_WAVE5_PREHANDLE_KBD
   if (zan::IsShellEnabled()) {
     if (is_internal_or_blank && !keyboard_locked &&

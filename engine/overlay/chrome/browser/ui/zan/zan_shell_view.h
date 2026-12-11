@@ -31,6 +31,9 @@ class ResizeAreaDelegate;
 
 namespace zan {
 
+// Whether the host viewport currently belongs to another Profile.
+bool IsHostShowingMember(BrowserWindowInterface* host);
+
 class ZanInvarSidebar;
 class ZanOverlayWidget;
 class ZanPeekWidget;

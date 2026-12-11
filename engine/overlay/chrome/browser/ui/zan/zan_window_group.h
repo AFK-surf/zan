@@ -126,6 +126,7 @@ class ZanWindowGroup : public views::WidgetObserver,
   BrowserWindowInterface* EnsureMember(Profile* member_profile,
                                        const GURL& initial_url);
   void SyncActiveMemberBounds();
+  void SetActiveProfile(Profile* profile);
   void HideMember(BrowserWindowInterface* member);
   void SetHostContentVisible(bool visible);
   void DestroyAllMembers();
