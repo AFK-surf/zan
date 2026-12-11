@@ -49,9 +49,24 @@ struct Widget {
 struct Ref {
   views::View* v;
   operator views::View*() const { return v; }
+  views::View* operator->() const { return v; }
   views::View* get() const { return v; }
 };
-struct Views { Ref browser_view, vertical_tab_strip_region_view, bookmark_bar; };
+struct Contents {
+  bool show_separator = false;
+  void SetShouldShowTopSeparator(bool visible) { show_separator = visible; }
+};
+struct Views {
+  Ref browser_view, vertical_tab_strip_region_view, bookmark_bar;
+  Contents* multi_contents_view;
+};
+enum class WindowState { kNormal, kMaximized, kFullscreen };
+enum class TabStripType { kNone, kVertical };
+struct HorizontalLayout {
+  bool panel = false;
+  bool is_split_view = false;
+  bool has_side_panel() const { return panel; }
+};
 struct Proposed { gfx::Rect bounds; };
 struct Layout {
   std::map<views::View*, Proposed> children;
@@ -62,13 +77,16 @@ struct Layout {
 namespace zan { constexpr int kZanShellViewId = 1; }
 enum class TabStripAnimations { kCollapseOnHover };
 struct Data {
+  WindowState window_state = WindowState::kNormal;
+  TabStripType tab_strip_type = TabStripType::kVertical;
   struct { std::optional<TabStripAnimations> current_motion; } vertical_tab_strip_animation;
 };
 struct Harness {
   Widget widget;
   views::View browser{}, region{}, bookmarks{};
   bool toolbar = false, has_bookmarks = false;
-  Views refs{&browser, &region, &bookmarks};
+  Contents contents;
+  Views refs{&browser, &region, &bookmarks, &contents};
   Layout layout;
   Data data;
   Data* layout_data_ = &data;
@@ -76,6 +94,10 @@ struct Harness {
   Harness& delegate() { return *this; }
   bool IsToolbarVisible() const { return toolbar; }
   bool IsBookmarkBarVisible() const { return has_bookmarks; }
+  void ApplySeparator(HorizontalLayout horizontal_layout, bool infobar_visible, bool upstream) {
+    struct { bool multi_contents_separator; } separator_info{upstream};
+/* SEPARATOR_LAYOUT */
+  }
   void Apply(std::optional<gfx::Rect> toolbar_bounds) {
 /* REGION_LAYOUT */
   }
@@ -101,6 +123,34 @@ int main(int argc, char** argv) {
                                                       false,true,false,false,12,12,inset);
     std::printf("%d %d %d %d\n",region.l+card.x,region.t+card.y,card.w,card.h);
     return 0;
+  }
+  for (const bool upstream : {false, true}) {
+    for (const auto state : {WindowState::kNormal, WindowState::kMaximized, WindowState::kFullscreen}) {
+      for (int flags = 0; flags < 64; ++flags) {
+        Harness h;
+        h.data.window_state = state;
+        h.toolbar = flags & 1;
+        h.has_bookmarks = flags & 2;
+        const bool panel = flags & 4;
+        const bool infobar = flags & 8;
+        h.region.zan_shell = !(flags & 16);
+        const bool split = flags & 32;
+        h.ApplySeparator({panel, split}, infobar, upstream);
+        const bool owns_edge = state != WindowState::kFullscreen && flags == 0;
+        assert(h.contents.show_separator == (upstream && !owns_edge));
+        if (owns_edge) {
+          const int separator_height = h.contents.show_separator ? 1 : 0;
+          assert(separator_height == 0);
+          for (int origin = 0; origin < 8; ++origin) {
+            const int page_y = origin + separator_height + zan::kPageFrameInsetDip;
+            for (int quarter = 4; quarter <= 7; ++quarter) {
+              const int physical_gap = page_y * quarter / 4 - origin * quarter / 4;
+              assert(physical_gap == 2 * quarter);
+            }
+          }
+        }
+      }
+    }
   }
   int count = 0;
   for (bool rtl : {false,true}) for (int origin : {0,7})

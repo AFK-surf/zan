@@ -5022,6 +5022,19 @@ patchFile(
     views().vertical_tab_strip_region_view->SetToolbarHeightForLayout(`,
         "tabbed_layout:window_relative_flyout");
     out = replaceOnce(out,
+        "  views().multi_contents_view->SetShouldShowTopSeparator(\n      separator_info.multi_contents_separator);",
+        `  const bool page_frame_owns_top_edge =
+      (layout_data_->window_state == WindowState::kNormal ||
+       layout_data_->window_state == WindowState::kMaximized) &&
+      layout_data_->tab_strip_type == TabStripType::kVertical &&
+      views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId) &&
+      !delegate().IsToolbarVisible() && !delegate().IsBookmarkBarVisible() &&
+      !horizontal_layout.has_side_panel() && !horizontal_layout.is_split_view &&
+      !infobar_visible;
+  views().multi_contents_view->SetShouldShowTopSeparator(
+      separator_info.multi_contents_separator && !page_frame_owns_top_edge);`,
+        "tabbed_layout:hidden_toolbar_page_separator");
+    out = replaceOnce(out,
         "      params.InsetHorizontal(inset_amount, /*leading=*/true);",
         `      const bool no_rail = horizontal_layout.vertical_tab_strip_width == 0 &&
           views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId);
