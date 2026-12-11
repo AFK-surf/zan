@@ -111,6 +111,60 @@ class Browser:
                                    if v.get("name") == name), None), self.proc)
 
 
+def folders(browser):
+    path = browser.profile / "Zan" / "profiles" / "Default.json"
+    try:
+        items = json.loads(path.read_text(encoding="utf8")).get("folders", [])
+    except (FileNotFoundError, PermissionError):
+        return {}
+    return {item["name"]: item for item in items}
+
+
+def case_folders(browser):
+    browser.fill("Filter Settings", "Folders")
+    for name in ("FolderToKeep", "FolderToExercise"):
+        browser.fill("New Folder Name", name)
+        browser.click("Add Folder")
+        browser.control("Delete Folder " + name)
+        until("folder saved: " + name, lambda: folders(browser).get(name), browser.proc)
+    records = folders(browser)
+    retained = {name: records[name]["id"] for name in ("FolderToKeep", "FolderToExercise")}
+    if len(set(retained.values())) != 2:
+        raise RuntimeError("Distinct native folders share an ID")
+    browser.click("Add Active Tab to Folder FolderToExercise")
+    browser.click("Close Settings")
+    browser.control("Profile smoke")
+    for collapsed in (True, False):
+        browser.click("FolderToExercise")
+        def changed():
+            record = folders(browser).get("FolderToExercise", {})
+            return (record.get("id") == retained["FolderToExercise"] and record.get("collapsed") is collapsed
+                    and bool(browser.desktop.find("Profile smoke")) != collapsed)
+        until("folder disclosure and child tab visibility", changed, browser.proc)
+        browser.check("folder collapsed" if collapsed else "folder expanded")
+    browser.settings()
+    return retained
+
+
+def case_delete_folder(browser, retained):
+    records = folders(browser)
+    if not all(records.get(name, {}).get("id") == fid for name, fid in retained.items()):
+        raise RuntimeError("Folder IDs did not survive a browser restart")
+    browser.fill("Filter Settings", "Folders")
+    delete = browser.control("Delete Folder FolderToExercise")
+    if sys.platform == "win32":
+        delete.iface_invoke.Invoke()
+    else:
+        browser.desktop.click(delete)
+    def removed():
+        current = folders(browser)
+        return (current.get("FolderToKeep", {}).get("id") == retained["FolderToKeep"]
+                and "FolderToExercise" not in current and not browser.desktop.find("Delete Folder FolderToExercise"))
+    until("only selected folder removed from disk and Settings", removed, browser.proc)
+    browser.check("folder deleted")
+    browser.fill("Filter Settings", "Profiles")
+
+
 def case_create(browser):
     browser.fill("New Profile Name", NAME)
     browser.click("Add Profile")
@@ -285,6 +339,7 @@ def main():
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
+            retained = case_folders(browser)
             created = case_create(browser)
             case_rename(browser, created)
             case_switch(browser, original)
@@ -303,6 +358,7 @@ def main():
                 raise RuntimeError("Deleted Profile returned in Settings after restart")
             check_active_profile_path(browser, "Default")
             browser.check("post-delete restart and surviving Profile")
+            case_delete_folder(browser, retained)
     # Run the original shell mount, scoped New Tab and web navigation checks
     # against the very same binary and UI library used by the profile cases.
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
