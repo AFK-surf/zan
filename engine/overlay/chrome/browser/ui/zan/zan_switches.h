@@ -8,9 +8,7 @@
 namespace zan {
 
 inline constexpr char kDisableZanShellSwitch[] = "disable-zan-shell";
-inline constexpr char kZanHideToolbarSwitch[] = "zan-hide-toolbar";
 inline constexpr char kZanShowToolbarSwitch[] = "zan-show-toolbar";
-inline constexpr char kZanInvarUiSwitch[] = "zan-invar-ui";
 inline constexpr char kZanInvarLibSwitch[] = "zan-invar-lib";
 inline constexpr char kZanWinTextureEmbedSwitch[] = "zan-win-texture-embed";
 inline constexpr char kZanWinTextureProbeSwitch[] = "zan-win-texture-probe";
