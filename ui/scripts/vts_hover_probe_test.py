@@ -767,8 +767,12 @@ class ZanShellView {
   void UpdateFlyoutShadowClip(ShadowFrameView*) const {}
   void SetFlyoutLayoutActive(bool, ShadowFrameView*);
   void SetFlyoutCornerRadii(int, int, ShadowFrameView*);
+  void SyncWinFlyoutTextureHost(ShadowFrameView* = nullptr) {
+    ++win_texture_sync_calls;
+  }
   bool flyout_layout_active_ = true, visible_ = true;
   int flyout_top_corner_radius_dip_ = 0, flyout_bottom_corner_radius_dip_ = 0;
+  int win_texture_sync_calls = 0;
   MockSidebar sidebar;
   MockSidebar* invar_sidebar_ = &sidebar;
 };

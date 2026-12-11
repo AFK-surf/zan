@@ -179,19 +179,19 @@ pub extern "C" fn zan_pion_init() -> Int {
   1
 }
 
-pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
-  ensure_embed_started()
-  let kind = cstr_to_str(kind_cstr)
-  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0)
-  if wid <= 0 {
-    return -1
+fn register_attached_surface(wid : Int, kind : String) -> Unit {
+  if kind == "tex_probe" {
+    if !tex_probes_by_wid.contains(wid) {
+      tex_probes_by_wid[wid] = signals::signal("srgb_probe")
+    }
+    return
   }
   diagnostic_attach(wid, kind)
   if kind == "toast" {
     if !toasts_by_wid.contains(wid) {
       toasts_by_wid[wid] = signals::signal(ToastState::empty())
     }
-    return wid
+    return
   }
   if !stores_by_wid.contains(wid) {
     stores_by_wid[wid] = SidebarStore::new(
@@ -204,6 +204,16 @@ pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
       },
     )
   }
+}
+
+pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
+  ensure_embed_started()
+  let kind = cstr_to_str(kind_cstr)
+  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0)
+  if wid <= 0 {
+    return -1
+  }
+  register_attached_surface(wid, kind)
   wid
 }
 
@@ -220,9 +230,7 @@ pub extern "C" fn zan_pion_attach_texture(
   if wid <= 0 {
     return -1
   }
-  if kind == "tex_probe" && !tex_probes_by_wid.contains(wid) {
-    tex_probes_by_wid[wid] = signals::signal("srgb_probe")
-  }
+  register_attached_surface(wid, kind)
   wid
 }
 

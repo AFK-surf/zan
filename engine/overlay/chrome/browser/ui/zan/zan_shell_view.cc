@@ -86,6 +86,18 @@ ZanShellView::ZanShellView(
 #endif
 
   invar_host_ = AddChildView(std::make_unique<views::NativeViewHost>());
+#if BUILDFLAG(IS_WIN)
+  if (IsWinTextureEmbedEnabled()) {
+    invar_texture_view_ =
+        AddChildView(std::make_unique<ZanInvarTextureViewWin>("sidebar"));
+    invar_texture_view_->SetVisible(false);
+    invar_texture_view_->SetHaltedCallback(base::BindRepeating(
+        &ZanShellView::OnWinFlyoutTextureHalted, weak_factory_.GetWeakPtr()));
+    invar_texture_view_->SetFrameStateCallback(base::BindRepeating(
+        &ZanShellView::OnWinFlyoutTextureFrameStateChanged,
+        weak_factory_.GetWeakPtr()));
+  }
+#endif
   auto anchor = std::make_unique<views::View>();
   anchor->SetCanProcessEventsWithinSubtree(false);
   anchor->SetBounds(0, 0, 28, 28);
@@ -115,6 +127,9 @@ ZanShellView::~ZanShellView() {
   }
   invar_sidebar_.reset();
   extension_popup_anchor_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  invar_texture_view_ = nullptr;
+#endif
   invar_host_ = nullptr;
   if (shortcut_token_ != 0 && browser_) {
     UnregisterShortcutHandler(browser_, shortcut_token_);
@@ -249,6 +264,68 @@ void ZanShellView::NotifyOverlaySnapshotUpdated(
   }
 }
 
+#if BUILDFLAG(IS_WIN)
+void ZanShellView::OnSidebarSnapshotEncoded(const std::string& encoded_json) {
+  if (invar_texture_view_) {
+    invar_texture_view_->PushSnapshot(encoded_json);
+  }
+}
+
+void ZanShellView::OnWinFlyoutTextureHalted() {
+  win_flyout_texture_fallback_ = true;
+  if (invar_texture_view_) {
+    invar_texture_view_->Detach();
+  }
+  SyncWinFlyoutTextureHost();
+}
+
+void ZanShellView::OnWinFlyoutTextureFrameStateChanged() {
+  SyncWinFlyoutTextureHost();
+}
+
+void ZanShellView::SyncWinFlyoutTextureHost(ShadowFrameView* shadow) {
+  if (!invar_texture_view_) {
+    return;
+  }
+  const gfx::Rect content_bounds = GetContentsBounds();
+  auto compute_plan = [&]() {
+    return ResolveFlyoutTexturePresentation(
+        IsWinTextureEmbedEnabled(), flyout_layout_active_,
+        !content_bounds.IsEmpty(), invar_texture_view_->is_attached(),
+        win_flyout_texture_fallback_, flyout_top_corner_radius_dip_,
+        flyout_bottom_corner_radius_dip_, kZanFlyoutMinCornerRadiusDip,
+        invar_texture_view_->has_committed_frame(),
+        invar_texture_view_->is_recovering());
+  };
+  FlyoutTexturePresentationPlan plan = compute_plan();
+  if (plan.should_attach_texture && GetWidget()) {
+    invar_texture_view_->SetBoundsRect(content_bounds);
+    if (!invar_texture_view_->AttachIfSupported()) {
+      win_flyout_texture_fallback_ = true;
+      invar_texture_view_->Detach();
+    }
+    plan = compute_plan();
+  }
+  invar_texture_view_->SetCornerRadii(plan.card_top_radius_dip,
+                                      plan.card_bottom_radius_dip);
+  win_flyout_texture_active_ = plan.show_texture_view && !plan.show_legacy_host;
+  if (invar_texture_view_->GetVisible() != plan.show_texture_view) {
+    invar_texture_view_->SetVisible(plan.show_texture_view);
+  }
+  if (invar_host_ && invar_host_->GetVisible() != plan.show_legacy_host) {
+    invar_host_->SetVisible(plan.show_legacy_host);
+    if (invar_sidebar_) {
+      invar_sidebar_->OnHostBoundsChanged();
+    }
+  }
+  if (shadow) {
+    shadow->SetShadowCornerRadii(gfx::RoundedCornersF(
+        plan.shadow_top_radius_dip, plan.shadow_top_radius_dip,
+        plan.shadow_bottom_radius_dip, plan.shadow_bottom_radius_dip));
+  }
+}
+#endif
+
 void ZanShellView::SetToolbarHeightInset(int toolbar_height) {
   top_caption_inset_ = toolbar_height;
   SyncInsets();
@@ -324,6 +401,9 @@ void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
     if (!active) {
       UpdateFlyoutShadowClip(shadow);
     }
+#if BUILDFLAG(IS_WIN)
+    SyncWinFlyoutTextureHost(shadow);
+#endif
   }
 }
 
@@ -343,6 +423,9 @@ void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
 #endif
   if (flyout_top_corner_radius_dip_ == radii.top &&
       flyout_bottom_corner_radius_dip_ == radii.bottom) {
+#if BUILDFLAG(IS_WIN)
+    SyncWinFlyoutTextureHost(shadow);
+#endif
     return;
   }
   flyout_top_corner_radius_dip_ = radii.top;
@@ -350,6 +433,9 @@ void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
   if (invar_sidebar_) {
     invar_sidebar_->SetFlyoutCornerRadii(radii.top, radii.bottom);
   }
+#if BUILDFLAG(IS_WIN)
+  SyncWinFlyoutTextureHost(shadow);
+#endif
 }
 
 bool ZanShellView::IsPointInDraggableRegion(
@@ -367,6 +453,12 @@ void ZanShellView::Layout(PassKey) {
   if (invar_host_) {
     invar_host_->SetBoundsRect(GetContentsBounds());
   }
+#if BUILDFLAG(IS_WIN)
+  if (invar_texture_view_) {
+    invar_texture_view_->SetBoundsRect(GetContentsBounds());
+    SyncWinFlyoutTextureHost();
+  }
+#endif
   if (invar_sidebar_) {
     invar_sidebar_->OnHostBoundsChanged();
   }
@@ -404,6 +496,7 @@ void ZanShellView::AddedToWidget() {
     SetTopToolbarVisible(browser_, true);
   }
 #if BUILDFLAG(IS_WIN)
+  SyncWinFlyoutTextureHost();
   if (!win_texture_probe_ && IsWinTextureProbeEnabled() && GetWidget()) {
     win_texture_probe_ = std::make_unique<ZanWinTextureProbeHost>(GetWidget());
   }
@@ -413,6 +506,14 @@ void ZanShellView::AddedToWidget() {
 void ZanShellView::RemovedFromWidget() {
 #if BUILDFLAG(IS_WIN)
   win_texture_probe_.reset();
+  win_flyout_texture_active_ = false;
+  if (invar_texture_view_) {
+    invar_texture_view_->Detach();
+    invar_texture_view_->SetVisible(false);
+  }
+  if (invar_host_) {
+    invar_host_->SetVisible(true);
+  }
 #endif
   if (toast_) {
     toast_->Dismiss();
@@ -434,6 +535,11 @@ void ZanShellView::SyncInsets() {
   if (invar_sidebar_) {
     invar_sidebar_->SetInsets(top_caption_inset_, leading_caption_inset_);
   }
+#if BUILDFLAG(IS_WIN)
+  if (invar_texture_view_) {
+    invar_texture_view_->SetInsets(top_caption_inset_, leading_caption_inset_);
+  }
+#endif
 }
 
 bool ZanShellView::HandleBrowserShortcut(const std::string& action) {

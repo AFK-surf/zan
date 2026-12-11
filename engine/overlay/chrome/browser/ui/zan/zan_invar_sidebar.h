@@ -237,6 +237,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   int32_t surface_id_ = -1;
   bool attached_to_host_view_ = false;
+#if BUILDFLAG(IS_WIN)
+  bool legacy_snapshot_dirty_ = false;
+#endif
   int top_inset_ = 0;
   int leading_inset_ = 0;
   int flyout_top_corner_radius_dip_ = 0;

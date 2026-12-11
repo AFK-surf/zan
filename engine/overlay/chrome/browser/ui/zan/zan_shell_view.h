@@ -39,6 +39,7 @@ class ZanOverlayWidget;
 class ZanPeekWidget;
 class ZanToastWidget;
 #if BUILDFLAG(IS_WIN)
+class ZanInvarTextureViewWin;
 class ZanWinTextureProbeHost;
 #endif
 
@@ -64,6 +65,10 @@ class ZanShellView : public views::View {
   void ShowToast(const std::string& message);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot);
+#if BUILDFLAG(IS_WIN)
+  void OnSidebarSnapshotEncoded(const std::string& encoded_json);
+  bool IsUsingTextureHost() const { return win_flyout_texture_active_; }
+#endif
 
   void SetToolbarHeightInset(int toolbar_height);
   void SetCaptionWidthInset(int caption_width);
@@ -96,6 +101,11 @@ class ZanShellView : public views::View {
 
  private:
   void SyncInsets();
+#if BUILDFLAG(IS_WIN)
+  void SyncWinFlyoutTextureHost(ShadowFrameView* shadow = nullptr);
+  void OnWinFlyoutTextureHalted();
+  void OnWinFlyoutTextureFrameStateChanged();
+#endif
   bool HandleBrowserShortcut(const std::string& action);
   void OnCopyCurrentUrlVerified(std::u16string expected,
                                 base::OnceCallback<void(bool)> done,
@@ -120,6 +130,11 @@ class ZanShellView : public views::View {
   std::unique_ptr<ZanOverlayWidget> overlay_;
   std::unique_ptr<ZanToastWidget> toast_;
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
+#if BUILDFLAG(IS_WIN)
+  raw_ptr<ZanInvarTextureViewWin> invar_texture_view_ = nullptr;
+  bool win_flyout_texture_fallback_ = false;
+  bool win_flyout_texture_active_ = false;
+#endif
   raw_ptr<views::View> extension_popup_anchor_ = nullptr;
   std::unique_ptr<ZanInvarSidebar> invar_sidebar_;
 #if BUILDFLAG(IS_WIN)

@@ -32,6 +32,8 @@ namespace {
 using zan::AttemptBoundedRecovery;
 using zan::BindAndVerifyAdapterBeforeAttach;
 using zan::CompleteOrDeferTextureRelease;
+using zan::ComputeTextureBackingSizePx;
+using zan::FlyoutTexturePresentationPlan;
 using zan::HaltTextureSurface;
 using zan::HandleContextLostForEpoch;
 using zan::HandleTextureFrameReady;
@@ -40,11 +42,14 @@ using zan::IsValidHardwareLuid;
 using zan::LuidSnapshot;
 using zan::MarkPresentedForEpoch;
 using zan::RecoveryBackoffMs;
+using zan::ResolveFlyoutTexturePresentation;
 using zan::SlotLease;
 using zan::TextureFrameDesc;
 using zan::TextureFrameQuad;
+using zan::TexturePixelSize;
 using zan::TextureRecoveryState;
 using zan::TextureSlotCache;
+using zan::TextureVisibilityGate;
 
 // Move-only closure mirroring Chromium's `base::OnceClosure` (supports
 // move-only `SlotLease` without requiring copyability like `std::function`).
@@ -940,6 +945,782 @@ void RunMockLatencyAnd100TabScrollBenchmarks() {
   std::puts("[PASS] MockLatencyAnd100TabScrollBenchmarks");
 }
 
+// ============================================================================
+// PR-d tests: Floating sidebar texture embed, single-owner corner/shadow parity,
+// 100%/150%/200% DPI backing sizing, zero idle on slide, and fail-open fallback.
+// ============================================================================
+
+struct MockFlyoutShell {
+  bool switch_enabled = false;
+  bool flyout_active = false;
+  bool texture_attached = false;
+  bool texture_has_frame = false;
+  bool texture_recovering = false;
+  bool texture_fallback = false;
+  bool allow_attach = true;
+  int attach_calls = 0;
+  int resize_calls = 0;
+  int dip_x = 0, dip_y = 0, dip_w = 0, dip_h = 0;
+  double scale = 1.0;
+  TexturePixelSize last_px{0, 0};
+  double last_scale = 0.0;
+  bool texture_visible = false;
+  bool legacy_visible = true;
+  bool using_texture_host = false;
+  int card_top_r = 0, card_bottom_r = 0;
+  bool fast_rounded = false;
+  int shadow_top_r = 0, shadow_bottom_r = 0;
+  int shadow_x = 0, shadow_y = 0, shadow_w = 0, shadow_h = 0;
+
+  void Sync(int req_top_r, int req_bottom_r) {
+    const bool non_empty = dip_w > 0 && dip_h > 0;
+    auto plan = ResolveFlyoutTexturePresentation(
+        switch_enabled, flyout_active, non_empty, texture_attached,
+        texture_fallback, req_top_r, req_bottom_r, 8, texture_has_frame,
+        texture_recovering);
+    if (plan.should_attach_texture) {
+      ++attach_calls;
+      if (allow_attach) {
+        texture_attached = true;
+        last_px = ComputeTextureBackingSizePx(dip_w, dip_h, scale);
+        last_scale = scale;
+      } else {
+        texture_fallback = true;
+      }
+      plan = ResolveFlyoutTexturePresentation(
+          switch_enabled, flyout_active, non_empty, texture_attached,
+          texture_fallback, req_top_r, req_bottom_r, 8, texture_has_frame,
+          texture_recovering);
+    }
+    texture_visible = plan.show_texture_view;
+    legacy_visible = plan.show_legacy_host;
+    using_texture_host = plan.show_texture_view && !plan.show_legacy_host;
+    card_top_r = plan.card_top_radius_dip;
+    card_bottom_r = plan.card_bottom_radius_dip;
+    fast_rounded = plan.fast_rounded_corner;
+    shadow_top_r = plan.shadow_top_radius_dip;
+    shadow_bottom_r = plan.shadow_bottom_radius_dip;
+    // ShadowFrameView shares identical logical bounds outside the card clip.
+    shadow_x = dip_x;
+    shadow_y = dip_y;
+    shadow_w = dip_w;
+    shadow_h = dip_h;
+    if (texture_attached) {
+      const TexturePixelSize px = ComputeTextureBackingSizePx(dip_w, dip_h, scale);
+      if (px != last_px || scale != last_scale) {
+        last_px = px;
+        last_scale = scale;
+        ++resize_calls;
+      }
+    }
+  }
+};
+
+void TestPrD1_SwitchOffZeroIntrusionAndDockedLegacyPath() {
+  MockFlyoutShell s;
+  s.switch_enabled = false;
+  s.flyout_active = true;
+  s.dip_x = 4; s.dip_y = 4; s.dip_w = 232; s.dip_h = 792;
+  s.Sync(10, 10);
+  assert(s.attach_calls == 0);
+  assert(!s.texture_attached);
+  assert(!s.texture_visible);
+  assert(s.legacy_visible);
+  assert(s.card_top_r == 0 && s.card_bottom_r == 0 && !s.fast_rounded);
+  assert(s.shadow_top_r == 10 && s.shadow_bottom_r == 10);
+
+  // Switch ON, but docked (flyout_active == false) -> stays on legacy path.
+  s.switch_enabled = true;
+  s.flyout_active = false;
+  s.dip_x = 0; s.dip_y = 0; s.dip_w = 240; s.dip_h = 800;
+  s.Sync(0, 0);
+  assert(s.attach_calls == 0);
+  assert(!s.texture_visible);
+  assert(s.legacy_visible);
+  assert(s.card_top_r == 0 && s.card_bottom_r == 0 && !s.fast_rounded);
+  assert(s.shadow_top_r == 0 && s.shadow_bottom_r == 0);
+  std::puts("[PASS] TestPrD1_SwitchOffZeroIntrusionAndDockedLegacyPath");
+}
+
+void TestPrD2_FlyoutTextureMountingSingleOwnerAndRadiiParity() {
+  MockFlyoutShell s;
+  s.switch_enabled = true;
+  s.flyout_active = true;
+  // Empty bounds before Layout() must NOT allocate a throwaway 1x1 surface.
+  s.dip_w = 0; s.dip_h = 0;
+  s.Sync(0, 0);
+  assert(s.attach_calls == 0);
+  assert(!s.texture_visible && s.legacy_visible);
+
+  // #288 4/8 window margins: 232 DIP card at x=4, y=4 inside 800 DIP window.
+  // Before frame #1 commits, legacy HWND MUST remain visible (no blank card).
+  s.dip_x = 4; s.dip_y = 4; s.dip_w = 232; s.dip_h = 792;
+  s.Sync(0, 0);
+  assert(s.attach_calls == 1);
+  assert(s.texture_attached && s.texture_visible && s.legacy_visible &&
+         !s.using_texture_host);
+  // Once frame #1 commits, hand off cleanly and hide legacy HWND.
+  s.texture_has_frame = true;
+  s.Sync(0, 0);
+  assert(s.texture_attached && s.texture_visible && !s.legacy_visible &&
+         s.using_texture_host);
+  assert(s.card_top_r == 8 && s.card_bottom_r == 8);
+  assert(s.shadow_top_r == 8 && s.shadow_bottom_r == 8);
+  assert(s.fast_rounded);
+  assert(s.shadow_x == s.dip_x && s.shadow_y == s.dip_y &&
+         s.shadow_w == s.dip_w && s.shadow_h == s.dip_h);
+
+  // Custom asymmetric radii propagate 1:1 to both card clip and shadow.
+  s.Sync(12, 10);
+  assert(s.card_top_r == 12 && s.card_bottom_r == 10);
+  assert(s.shadow_top_r == 12 && s.shadow_bottom_r == 10);
+  assert(s.fast_rounded);
+
+  // Closing flyout hides texture, clears card radii, and restores legacy host.
+  s.flyout_active = false;
+  s.Sync(0, 0);
+  assert(!s.texture_visible && s.legacy_visible);
+  assert(s.card_top_r == 0 && s.card_bottom_r == 0 && !s.fast_rounded);
+  assert(s.shadow_top_r == 0 && s.shadow_bottom_r == 0);
+
+  // Reopening flyout reuses existing attached surface without re-attaching.
+  s.flyout_active = true;
+  s.Sync(10, 10);
+  assert(s.attach_calls == 1);
+  assert(s.texture_visible && !s.legacy_visible);
+  assert(s.card_top_r == 10 && s.card_bottom_r == 10 && s.fast_rounded);
+  std::puts("[PASS] TestPrD2_FlyoutTextureMountingSingleOwnerAndRadiiParity");
+}
+
+void TestPrD3_Dpi100_150_200_NoSubpixelGapAndZeroIdleOnSlide() {
+  // Verify 100%, 125%, 150%, 175%, 200% DPI across even and odd #288 heights.
+  const double scales[] = {1.0, 1.25, 1.5, 1.75, 2.0};
+  const int heights[] = {792, 793, 1072, 1079};
+  for (double sc : scales) {
+    for (int h : heights) {
+      const TexturePixelSize px = ComputeTextureBackingSizePx(232, h, sc);
+      // Backing pixels must cover full physical extent with 0 sub-pixel deficit.
+      assert(static_cast<double>(px.w) + 1e-6 >= 232.0 * sc);
+      assert(static_cast<double>(px.h) + 1e-6 >= static_cast<double>(h) * sc);
+      // Never overshoot by a full pixel.
+      assert(static_cast<double>(px.w) < 232.0 * sc + 1.0);
+      assert(static_cast<double>(px.h) < static_cast<double>(h) * sc + 1.0);
+    }
+  }
+  // Exact spot-checks at 100%/150%/200% DPI.
+  assert((ComputeTextureBackingSizePx(232, 793, 1.0) == TexturePixelSize{232, 793}));
+  assert((ComputeTextureBackingSizePx(232, 793, 1.5) == TexturePixelSize{348, 1190}));
+  assert((ComputeTextureBackingSizePx(232, 793, 2.0) == TexturePixelSize{464, 1586}));
+  assert((ComputeTextureBackingSizePx(232, 793, 1.25) == TexturePixelSize{290, 992}));
+
+  // Slide-in animation (only x moves from -228 to +4 at constant 232x793 DIP):
+  // must trigger 0 redundant resize_texture calls.
+  MockFlyoutShell s;
+  s.switch_enabled = true;
+  s.flyout_active = true;
+  s.dip_x = -228; s.dip_y = 4; s.dip_w = 232; s.dip_h = 793;
+  s.scale = 1.0;
+  s.Sync(10, 10);
+  assert(s.attach_calls == 1 && s.resize_calls == 0);
+  for (int x = -200; x <= 4; x += 24) {
+    s.dip_x = x;
+    s.Sync(10, 10);
+  }
+  assert(s.resize_calls == 0);
+
+  // Cross-DPI monitor transitions: 100% -> 150% -> 200% -> 100%.
+  MockTextureHost host;
+  TextureSlotCache<std::shared_ptr<MockSharedImage>> cache;
+  const double seq[] = {1.5, 2.0, 1.0};
+  uint64_t gen = 1;
+  uint64_t serial = 1;
+  for (double next_scale : seq) {
+    s.scale = next_scale;
+    s.Sync(10, 10);
+    ++gen;
+    const TexturePixelSize px = s.last_px;
+    assert(HandleTextureFrameReady(
+        cache, {1, 0, static_cast<uintptr_t>(0x9000 + gen), gen, px.w, px.h,
+                serial++, s.dip_w, s.dip_h},
+        host));
+    assert(host.CommitToViz());
+    host.channel->SignalAll();
+  }
+  assert(s.resize_calls == 3);
+  host.ClearLayerTexture();
+  host.channel->SignalAll();
+  cache.Clear();
+  assert(host.live_shared_images == 0);
+  assert(host.released_slots == 3);
+  std::puts("[PASS] TestPrD3_Dpi100_150_200_NoSubpixelGapAndZeroIdleOnSlide");
+}
+
+void TestPrD4_AttachFailureAndMidSessionHaltFallbackToLegacy() {
+  // Attach rejected (e.g. dual-GPU LUID mismatch) -> sticky fallback to legacy.
+  MockFlyoutShell s;
+  s.switch_enabled = true;
+  s.flyout_active = true;
+  s.allow_attach = false;
+  s.dip_x = 4; s.dip_y = 4; s.dip_w = 232; s.dip_h = 792;
+  s.Sync(10, 10);
+  assert(s.attach_calls == 1);
+  assert(s.texture_fallback && !s.texture_visible && s.legacy_visible);
+  // Subsequent layouts must NOT spam AttachIfSupported.
+  s.Sync(10, 10);
+  assert(s.attach_calls == 1);
+  assert(!s.texture_visible && s.legacy_visible);
+
+  // Mid-session halt (e.g. 3x context loss) -> immediate fail-open to legacy.
+  MockFlyoutShell s2;
+  s2.switch_enabled = true;
+  s2.flyout_active = true;
+  s2.dip_x = 4; s2.dip_y = 4; s2.dip_w = 232; s2.dip_h = 792;
+  s2.Sync(10, 10);
+  s2.texture_has_frame = true;
+  s2.Sync(10, 10);
+  assert(s2.texture_visible && !s2.legacy_visible);
+  s2.texture_fallback = true;
+  s2.Sync(10, 10);
+  assert(!s2.texture_visible && s2.legacy_visible);
+  assert(s2.card_top_r == 0 && s2.card_bottom_r == 0 && !s2.fast_rounded);
+  std::puts("[PASS] TestPrD4_AttachFailureAndMidSessionHaltFallbackToLegacy");
+}
+
+void TestPrD5_AncestorHiddenZeroKickAndSingleFlushOnRestore() {
+  // 1) Self GetVisible() == true, but ancestor (ZanShellView) hides via
+  //    VisibilityChanged(ancestor, false) -> 0 push, 0 Kick, snapshot_dirty=true.
+  TextureVisibilityGate gate;
+  int tex_pushes = 0;
+  int tex_kicks = 0;
+  std::string last_snapshot;
+  const bool self_visible = true;  // View's own flag remains true!
+  bool ancestor_visible = true;
+
+  auto is_drawn = [&]() { return self_visible && ancestor_visible; };
+  auto push_snapshot = [&](const std::string& s) {
+    last_snapshot = s;
+    if (gate.OnSnapshotPushed(/*attached=*/true)) {
+      ++tex_pushes;
+      ++tex_kicks;
+    }
+  };
+  auto sync_size = [&]() {
+    if (gate.effective_visible) ++tex_kicks;
+  };
+  auto on_vis_changed = [&](bool vis) {
+    const bool drawn = vis && is_drawn();
+    const bool flush = gate.OnVisibilityChanged(drawn, /*attached=*/true,
+                                                !last_snapshot.empty());
+    if (drawn) {
+      if (flush) ++tex_pushes;
+      ++tex_kicks;
+    }
+  };
+
+  // Attach while drawn -> initial snapshot pushes and kicks once.
+  gate.effective_visible = is_drawn();
+  push_snapshot("snap-1");
+  assert(tex_pushes == 1 && tex_kicks == 1 && !gate.snapshot_dirty);
+
+  // Ancestor hides while self_visible stays true.
+  ancestor_visible = false;
+  on_vis_changed(false);
+  assert(!gate.effective_visible);
+  const int pushes_before = tex_pushes;
+  const int kicks_before = tex_kicks;
+
+  // Multiple snapshots + size sync while ancestor is hidden: 0 push, 0 Kick!
+  push_snapshot("snap-2");
+  push_snapshot("snap-3");
+  sync_size();
+  assert(gate.snapshot_dirty);
+  assert(tex_pushes == pushes_before && tex_kicks == kicks_before);
+
+  // Ancestor restores visibility -> exactly 1 flush of latest snapshot + 1 Kick!
+  ancestor_visible = true;
+  on_vis_changed(true);
+  assert(gate.effective_visible && !gate.snapshot_dirty);
+  assert(tex_pushes == pushes_before + 1);
+  assert(tex_kicks == kicks_before + 1);
+  assert(last_snapshot == "snap-3");
+
+  // Re-entering visible without new dirty snapshot must not double-push.
+  on_vis_changed(true);
+  assert(tex_pushes == pushes_before + 1);
+
+  // 2) Dual-render avoidance while texture host is active:
+  //    legacy child HWND gets 0 push & 0 Kick while texture host is active,
+  //    and flushes once when returning to docked/legacy mode.
+  bool using_texture_host = true;
+  bool legacy_dirty = false;
+  int legacy_pushes = 0, legacy_kicks = 0;
+  int active_tex_pushes = 0;
+  auto sidebar_push = [&]() {
+    if (using_texture_host) {
+      legacy_dirty = true;
+      ++active_tex_pushes;
+    } else {
+      legacy_dirty = false;
+      ++legacy_pushes;
+      ++legacy_kicks;
+    }
+  };
+  sidebar_push();
+  sidebar_push();
+  assert(active_tex_pushes == 2 && legacy_pushes == 0 && legacy_kicks == 0 &&
+         legacy_dirty);
+  // Switch back to docked (legacy host restored) -> single flush to legacy.
+  using_texture_host = false;
+  if (legacy_dirty) {
+    legacy_dirty = false;
+    sidebar_push();
+  }
+  assert(legacy_pushes == 1 && legacy_kicks == 1 && !legacy_dirty);
+  std::puts("[PASS] TestPrD5_AncestorHiddenZeroKickAndSingleFlushOnRestore");
+}
+
+void TestPrD6_RecoveryWindowLayoutDoesNotDoubleAttachOrLatchFallback() {
+  struct RecoveryShellHarness {
+    TextureRecoveryState r;
+    TextureSlotCache<int> cache;
+    std::vector<int> live_surfaces;
+    int sid = 0;
+    int next_sid = 0;
+    int delay_ms = 0;
+    bool provider_ready = true;
+    bool fallback = false;
+    bool tex_visible = false;
+    bool legacy_visible = true;
+    int redraws = 0;
+
+    void EraseSid(int id) {
+      live_surfaces.erase(
+          std::remove(live_surfaces.begin(), live_surfaces.end(), id),
+          live_surfaces.end());
+    }
+    void BindContextProvider() {}
+    void UnbindContextProvider() {}
+    bool IsContextReady() const { return provider_ready; }
+    LuidSnapshot QueryChromiumLuid() const { return {true, false, 1, 0}; }
+    bool AttachWithLuid(uint32_t, int32_t) {
+      sid = ++next_sid;
+      live_surfaces.push_back(sid);
+      return true;
+    }
+    void UnbindLostProvider() {
+      InvalidatePendingPresentations(r);
+      if (sid > 0) {
+        EraseSid(sid);
+        sid = 0;
+      }
+    }
+    void StopRecoveryTimer() { delay_ms = 0; }
+    void StartRecoveryTimer(int ms) { delay_ms = ms; }
+    void RequestInvarRedraw() { ++redraws; }
+    bool AttachIfSupported() {
+      if (r.halted) return false;
+      if (sid > 0 || r.needs_rebind) return true;
+      return BindAndVerifyAdapterBeforeAttach(*this);
+    }
+    void Detach() {
+      StopRecoveryTimer();
+      UnbindLostProvider();
+    }
+    void SyncLayout() {
+      auto plan = ResolveFlyoutTexturePresentation(
+          /*switch_enabled=*/true, /*flyout_active=*/true,
+          /*has_non_empty_bounds=*/true, sid > 0, fallback, 12, 12, 8,
+          r.has_active_layer_resource, r.needs_rebind && !r.halted);
+      if (plan.should_attach_texture) {
+        if (!AttachIfSupported()) {
+          fallback = true;
+          Detach();
+        }
+        plan = ResolveFlyoutTexturePresentation(
+            true, true, true, sid > 0, fallback, 12, 12, 8,
+            r.has_active_layer_resource, r.needs_rebind && !r.halted);
+      }
+      tex_visible = plan.show_texture_view;
+      legacy_visible = plan.show_legacy_host;
+    }
+    void DeliverFrame() {
+      r.has_active_layer_resource = true;
+      MarkPresentedForEpoch(r, r.context_epoch, r.presentation_gen);
+      SyncLayout();
+    }
+  };
+
+  // Case A: provider already ready during 100ms recovery window.
+  // Layout must NOT re-attach; timer creates the single replacement surface.
+  {
+    RecoveryShellHarness h;
+    h.SyncLayout();
+    h.DeliverFrame();
+    assert(h.live_surfaces.size() == 1 && !h.legacy_visible && h.tex_visible);
+
+    assert(HandleContextLostForEpoch(h.cache, h.r, h.r.context_epoch, h));
+    assert(h.delay_ms == 100 && h.sid == 0 && h.r.needs_rebind &&
+           h.live_surfaces.empty());
+
+    // Layout during 100ms window: must not create a surface or latch fallback.
+    h.SyncLayout();
+    assert(h.sid == 0 && h.live_surfaces.empty() && !h.fallback &&
+           h.legacy_visible && !h.tex_visible && h.delay_ms == 100);
+
+    // Timer fires -> exactly 1 live surface, legacy stays visible until frame #1.
+    assert(AttemptBoundedRecovery(h.cache, h.r, h));
+    h.SyncLayout();
+    assert(h.live_surfaces.size() == 1 && h.sid > 0 && h.tex_visible &&
+           h.legacy_visible);
+    h.DeliverFrame();
+    assert(!h.legacy_visible && h.tex_visible);
+
+    // Detaching current surface leaves 0 orphans.
+    h.Detach();
+    assert(h.live_surfaces.empty());
+  }
+
+  // Case B: provider unavailable during 100ms recovery window.
+  // Layout must NOT prematurely latch legacy fallback; recovery succeeds later.
+  {
+    RecoveryShellHarness h;
+    h.SyncLayout();
+    h.DeliverFrame();
+    assert(HandleContextLostForEpoch(h.cache, h.r, h.r.context_epoch, h));
+    h.provider_ready = false;
+
+    h.SyncLayout();
+    assert(!h.fallback && h.delay_ms == 100 && h.legacy_visible &&
+           !h.tex_visible);
+
+    h.provider_ready = true;
+    assert(AttemptBoundedRecovery(h.cache, h.r, h));
+    h.SyncLayout();
+    assert(!h.fallback && h.live_surfaces.size() == 1 && h.tex_visible &&
+           h.legacy_visible);
+    h.DeliverFrame();
+    assert(!h.fallback && h.tex_visible && !h.legacy_visible);
+    h.Detach();
+    assert(h.live_surfaces.empty());
+  }
+
+  std::puts("[PASS] TestPrD6_RecoveryWindowLayoutDoesNotDoubleAttachOrLatchFallback");
+}
+
+void TestPrD7_FirstFrameHandoffFailureLateAndMissingFrame() {
+  struct FirstFrameHarness {
+    TextureRecoveryState r;
+    TextureSlotCache<int> cache;
+    int sid = 1;
+    int returned = 0;
+    int submitted = 0;
+    int unbinds = 0;
+    int first_frame_timer_armed = 0;
+    bool import_succeeds = true;
+    bool fallback = false;
+    bool tex_visible = false;
+    bool legacy_visible = true;
+
+    bool IsContextReady() const { return !r.halted && !r.needs_rebind; }
+    void ReleaseInvarSlot(const TextureFrameQuad&) { ++returned; }
+    int ImportSharedTexture(uintptr_t, int32_t, int32_t) {
+      return import_succeeds ? 42 : 0;
+    }
+    void SubmitAndSchedulePaint(int, const TextureFrameQuad&, int32_t, int32_t) {
+      ++submitted;
+      r.has_active_layer_resource = true;
+      first_frame_timer_armed = 0;
+    }
+    void StopRecoveryTimer() {}
+    void UnbindLostProvider() {
+      ++unbinds;
+      first_frame_timer_armed = 0;
+      InvalidatePendingPresentations(r);
+      sid = 0;
+    }
+    void Sync() {
+      auto plan = ResolveFlyoutTexturePresentation(
+          true, true, true, sid > 0, fallback, 12, 12, 8,
+          r.has_active_layer_resource, r.needs_rebind && !r.halted);
+      tex_visible = plan.show_texture_view;
+      legacy_visible = plan.show_legacy_host;
+    }
+  };
+
+  // 7a. First-frame DuplicateHandle / null import failure halts & falls back.
+  {
+    FirstFrameHarness h;
+    h.import_succeeds = false;
+    h.first_frame_timer_armed = zan::kFirstFrameTimeoutMs;
+    h.Sync();
+    assert(h.tex_visible && h.legacy_visible && h.submitted == 0);
+
+    const bool ok = HandleTextureFrameReady(
+        h.cache, TextureFrameDesc{1, 0, 9, 1, 240, 160, 1, 240, 160}, h);
+    assert(!ok && h.returned == 1 && h.submitted == 0);
+    assert(HandleFirstFrameImportFailure(h.cache, h.r, h));
+    h.fallback = true;
+    h.Sync();
+    assert(h.r.halted && h.sid == 0 && h.unbinds == 1 &&
+           h.first_frame_timer_armed == 0 && h.fallback && !h.tex_visible &&
+           h.legacy_visible);
+  }
+
+  // 7b. Late first frame (arrives before timeout): legacy stays visible until
+  //     frame commits, then hands off cleanly to texture view.
+  {
+    FirstFrameHarness h;
+    h.first_frame_timer_armed = zan::kFirstFrameTimeoutMs;
+    h.Sync();
+    assert(h.legacy_visible && h.tex_visible);
+    const bool ok = HandleTextureFrameReady(
+        h.cache, TextureFrameDesc{1, 0, 9, 1, 240, 160, 1, 240, 160}, h);
+    assert(ok && h.submitted == 1 && h.first_frame_timer_armed == 0);
+    h.Sync();
+    assert(h.tex_visible && !h.legacy_visible && !h.fallback);
+  }
+
+  // 7c. Missing first frame (silent stall): legacy never hidden; timeout halts,
+  //     detaches surface, and permanently latches fallback.
+  {
+    FirstFrameHarness h;
+    h.first_frame_timer_armed = zan::kFirstFrameTimeoutMs;
+    h.Sync();
+    assert(h.legacy_visible && h.tex_visible);
+    assert(HandleFirstFrameTimeout(h.cache, h.r, h));
+    h.fallback = true;
+    h.Sync();
+    assert(h.r.halted && h.sid == 0 && h.unbinds == 1 &&
+           h.first_frame_timer_armed == 0 && h.fallback && !h.tex_visible &&
+           h.legacy_visible);
+  }
+
+  std::puts("[PASS] TestPrD7_FirstFrameHandoffFailureLateAndMissingFrame");
+}
+
+void TestPrD8_VisibleRecoverySingleSnapshotPush() {
+  // Mirrors ZanInvarTextureViewWin::AttachInvarSurfaceWithLuid + AttemptRecovery
+  // when `last_snapshot_` is non-empty and view is drawn: snapshot must be
+  // pushed EXACTLY once (not twice) and VSync kicked once.
+  struct VisibleRecoveryOps {
+    TextureVisibilityGate gate;
+    std::string last_snapshot = "{\"tabs\":[]}";
+    int sid = 1;
+    int push_calls = 0;
+    int kick_calls = 0;
+    int unbinds = 0;
+    int delay_ms = 0;
+
+    void UnbindLostProvider() {
+      ++unbinds;
+      sid = 0;
+    }
+    void StopRecoveryTimer() { delay_ms = 0; }
+    void StartRecoveryTimer(int ms) { delay_ms = ms; }
+    void BindContextProvider() {}
+    void UnbindContextProvider() {}
+    bool IsContextReady() const { return true; }
+    LuidSnapshot QueryChromiumLuid() const { return {true, false, 1, 0}; }
+    bool AttachWithLuid(uint32_t, int32_t) {
+      sid = 2;
+      gate.effective_visible = true;
+      if (!last_snapshot.empty() && gate.OnSnapshotPushed(/*attached=*/true)) {
+        ++push_calls;
+      }
+      return true;
+    }
+    void RequestInvarRedraw() {
+      if (gate.effective_visible) {
+        ++kick_calls;
+      }
+    }
+  };
+
+  TextureSlotCache<int> cache;
+  TextureRecoveryState r;
+  r.has_active_layer_resource = true;
+  MarkPresentedForEpoch(r, r.context_epoch, r.presentation_gen);
+  VisibleRecoveryOps ops;
+  assert(HandleContextLostForEpoch(cache, r, r.context_epoch, ops));
+  assert(AttemptBoundedRecovery(cache, r, ops));
+  assert(ops.push_calls == 1);
+  assert(ops.kick_calls == 1);
+  assert(!ops.gate.snapshot_dirty);
+  std::puts("[PASS] TestPrD8_VisibleRecoverySingleSnapshotPush");
+}
+
+void TestPrD9_AncestorHideShowDeferredReleaseNoBlankCard() {
+  // Handed-off view: ancestor hides (ClearLayerTexture runs, Viz release still
+  // deferred), then ancestor shows again with NO intervening Layout().
+  // Legacy HWND MUST be visible until the new frame commits (no blank card).
+  TextureRecoveryState r;
+  bool tex_visible = true;
+  bool legacy_visible = false;
+  int watchdog_ms = 0;
+  bool viz_release_pending = true;
+
+  auto sync_host = [&]() {
+    auto plan = ResolveFlyoutTexturePresentation(
+        true, true, true, /*texture_attached=*/true, /*texture_fallback=*/false,
+        12, 12, 8, r.has_active_layer_resource, r.needs_rebind && !r.halted);
+    tex_visible = plan.show_texture_view;
+    legacy_visible = plan.show_legacy_host;
+  };
+
+  // Start already handed off with an active frame.
+  r.has_active_layer_resource = true;
+  sync_host();
+  assert(tex_visible && !legacy_visible);
+
+  // Ancestor hides (starting_from != this): clears layer, notifies host.
+  InvalidatePendingPresentations(r);
+  watchdog_ms = 0;
+  sync_host();
+  assert(!r.has_active_layer_resource && legacy_visible && viz_release_pending);
+
+  // Ancestor shows again with NO Layout() and Viz release STILL deferred:
+  // watchdog arms, host sync keeps legacy_visible == true until new frame.
+  watchdog_ms = zan::kFirstFrameTimeoutMs;
+  if (!r.has_active_layer_resource) sync_host();
+  assert(tex_visible && legacy_visible && watchdog_ms == zan::kFirstFrameTimeoutMs);
+
+  // Deferred Viz release arrives later (non-lost) -> does not disrupt handoff.
+  viz_release_pending = false;
+  assert(legacy_visible && !r.has_active_layer_resource);
+
+  // New frame commits -> watchdog stops, legacy hides cleanly.
+  r.has_active_layer_resource = true;
+  watchdog_ms = 0;
+  sync_host();
+  assert(tex_visible && !legacy_visible && watchdog_ms == 0);
+  std::puts("[PASS] TestPrD9_AncestorHideShowDeferredReleaseNoBlankCard");
+}
+
+void TestPrD10_RemoveAndReaddDuringRecoveryRebindsAndIsolatesStaleCallbacks() {
+  // View loses context (enters 100ms recovery backoff), is removed from Widget
+  // (`Detach()` stops timer and calls `ResetRecoveryForDetach`), then re-added
+  // to a Widget: must re-attach on the next sync AND isolate stale epoch-1
+  // `is_lost` / presentation callbacks.
+  struct ReaddHarness {
+    TextureRecoveryState r;
+    TextureSlotCache<int> cache;
+    int sid = 0;
+    int next_sid = 0;
+    int timer_ms = 0;
+    int unbinds = 0;
+    int released = 0;
+    bool provider_ready = true;
+    bool tex_visible = false;
+    bool legacy_visible = true;
+
+    void BindContextProvider() {}
+    void UnbindContextProvider() {}
+    bool IsContextReady() const { return provider_ready; }
+    LuidSnapshot QueryChromiumLuid() const { return {true, false, 1, 0}; }
+    bool AttachWithLuid(uint32_t, int32_t) {
+      sid = ++next_sid;
+      return true;
+    }
+    void UnbindLostProvider() {
+      ++unbinds;
+      InvalidatePendingPresentations(r);
+      sid = 0;
+    }
+    void StopRecoveryTimer() { timer_ms = 0; }
+    void StartRecoveryTimer(int ms) { timer_ms = ms; }
+    void OnRetiredAfterLost() {}
+    bool CanSignalSyncToken() const { return false; }
+    void SignalSyncToken(SlotLease<int, TestReleaseFn>) {}
+    void Detach() {
+      StopRecoveryTimer();
+      InvalidatePendingPresentations(r);
+      ResetRecoveryForDetach(r);
+      cache.Clear();
+      sid = 0;
+    }
+    void Sync() {
+      auto plan = ResolveFlyoutTexturePresentation(
+          true, true, true, sid > 0, false, 12, 12, 8,
+          r.has_active_layer_resource, r.needs_rebind && !r.halted);
+      if (plan.should_attach_texture) {
+        assert(BindAndVerifyAdapterBeforeAttach(*this));
+        plan = ResolveFlyoutTexturePresentation(
+            true, true, true, sid > 0, false, 12, 12, 8,
+            r.has_active_layer_resource, r.needs_rebind && !r.halted);
+      }
+      tex_visible = plan.show_texture_view;
+      legacy_visible = plan.show_legacy_host;
+    }
+  };
+
+  ReaddHarness h;
+  h.Sync();
+  h.r.has_active_layer_resource = true;
+  MarkPresentedForEpoch(h.r, h.r.context_epoch, h.r.presentation_gen);
+  h.Sync();
+  const uint64_t stale_epoch = h.r.context_epoch;
+  const uint64_t stale_pres_gen = h.r.presentation_gen;
+  assert(stale_epoch == 1 && h.sid == 1 && !h.legacy_visible);
+
+  // Context loss -> enters 100ms recovery backoff.
+  assert(HandleContextLostForEpoch(h.cache, h.r, stale_epoch, h));
+  assert(h.r.needs_rebind && h.timer_ms == 100 && h.sid == 0);
+
+  // RemovedFromWidget() during backoff -> Detach() stops timer and clears
+  // `needs_rebind` while advancing `context_epoch` to isolate old callbacks.
+  h.Detach();
+  assert(!h.r.needs_rebind && h.timer_ms == 0 && h.sid == 0 &&
+         h.r.context_epoch > stale_epoch);
+
+  // Re-added to Widget -> next layout immediately attaches fresh surface #2.
+  h.Sync();
+  assert(h.sid == 2 && h.tex_visible && h.legacy_visible);
+
+  // Stale epoch-1 `is_lost` and presentation callbacks arrive -> MUST be ignored!
+  const int unbinds_before = h.unbinds;
+  CompleteOrDeferTextureRelease(
+      &h.cache, 99, {1, 0, 1, 1}, /*has_sync_token=*/false, /*is_lost=*/true,
+      TestReleaseFn([&h](const TextureFrameQuad&) { ++h.released; }), h, &h.r,
+      stale_epoch);
+  MarkPresentedForEpoch(h.r, stale_epoch, stale_pres_gen);
+  assert(h.sid == 2 && h.unbinds == unbinds_before && !h.r.needs_rebind &&
+         !h.r.halted && h.released == 0);
+
+  // Fresh frame on surface #2 commits -> hands off cleanly.
+  h.r.has_active_layer_resource = true;
+  h.Sync();
+  assert(h.tex_visible && !h.legacy_visible);
+
+  // Normal Detach (not in recovery) before AND after ever_presented:
+  // late `is_lost` from surface #1's epoch MUST NOT halt or tear down surface #2.
+  for (bool was_presented : {false, true}) {
+    ReaddHarness n;
+    n.Sync();
+    n.r.has_active_layer_resource = true;
+    if (was_presented) {
+      MarkPresentedForEpoch(n.r, n.r.context_epoch, n.r.presentation_gen);
+    }
+    const uint64_t ep1 = n.r.context_epoch;
+    assert(ep1 == 1 && n.sid == 1 && !n.r.needs_rebind);
+
+    // Normal remove/re-add while active (needs_rebind == false).
+    n.Detach();
+    assert(!n.r.needs_rebind && !n.r.halted && n.r.context_epoch > ep1);
+    n.Sync();
+    assert(n.sid == 2);
+
+    // Deliver late Viz `is_lost` from surface #1 (epoch 1).
+    const int unbinds_before_n = n.unbinds;
+    CompleteOrDeferTextureRelease(
+        &n.cache, 101, {1, 0, 1, 1}, /*has_sync_token=*/false, /*is_lost=*/true,
+        TestReleaseFn([&n](const TextureFrameQuad&) { ++n.released; }), n,
+        &n.r, ep1);
+    assert(n.sid == 2 && !n.r.halted && !n.r.needs_rebind && n.timer_ms == 0 &&
+           n.unbinds == unbinds_before_n && n.released == 0);
+  }
+  std::puts("[PASS] TestPrD10_RemoveAndReaddDuringRecoveryRebindsAndIsolatesStaleCallbacks");
+}
+
 }  // namespace
 
 int main() {
@@ -957,6 +1738,16 @@ int main() {
   TestPrC3_BoundedBackoffHaltsAtLimitAndRejectsLuidFlipOnRebind();
   TestPrC4_CrossEpochStaleIsLostAndPresentationIsolated();
   TestPrC5_NeverPresentedAndSyncImportNullHaltReleasesProvider();
+  TestPrD1_SwitchOffZeroIntrusionAndDockedLegacyPath();
+  TestPrD2_FlyoutTextureMountingSingleOwnerAndRadiiParity();
+  TestPrD3_Dpi100_150_200_NoSubpixelGapAndZeroIdleOnSlide();
+  TestPrD4_AttachFailureAndMidSessionHaltFallbackToLegacy();
+  TestPrD5_AncestorHiddenZeroKickAndSingleFlushOnRestore();
+  TestPrD6_RecoveryWindowLayoutDoesNotDoubleAttachOrLatchFallback();
+  TestPrD7_FirstFrameHandoffFailureLateAndMissingFrame();
+  TestPrD8_VisibleRecoverySingleSnapshotPush();
+  TestPrD9_AncestorHideShowDeferredReleaseNoBlankCard();
+  TestPrD10_RemoveAndReaddDuringRecoveryRebindsAndIsolatesStaleCallbacks();
   RunMockLatencyAnd100TabScrollBenchmarks();
   std::puts("ALL_WIN_TEXTURE_EMBED_TESTS_PASS");
   return 0;
