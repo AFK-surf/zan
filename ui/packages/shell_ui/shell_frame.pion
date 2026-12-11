@@ -14,6 +14,7 @@
 ///| 5. Primary `PaneSlot` mounts once (live == 1, mount delta == 0 across all layout/resize/swap); Secondary
 ///|    `PaneSlot` is reused across `Split <-> Peek` and unmounts cleanly on `Single`.
 
+import "dmath"
 import "headless"
 import "hostapi"
 import "icons"
@@ -3190,9 +3191,13 @@ pub fn build_omnibox_palette(
         }
       })
 
-      // The one palette's geometry (`shell_palette_*`, shared with the Command Bar and Tab Search).
-      let pal_w = fn() -> Double { shell_palette_w(column_w()) }
-      let pal_left = fn() -> Double { shell_palette_left(column_left(), column_w()) }
+      // Zen centers min(2/3 of the window, 750px), subject to min-width: min(90%, 62rem).
+      // The desktop chrome root is 11px. Command and tab search have their own column geometry.
+      let pal_w = fn() -> Double {
+        let w = column_w()
+        dmath::max(dmath::min(w / 1.5, 750.0), dmath::min(0.9 * w, 682.0))
+      }
+      let pal_left = fn() -> Double { column_left() + (column_w() - pal_w()) / 2.0 }
       let pal_top = fn() -> Double { shell_palette_top(layer.window_h()) }
 
       let _ = layer.box(fn(anchor_wrap : view::View) -> Unit {
@@ -3222,6 +3227,7 @@ pub fn build_omnibox_palette(
         let _ = shell_palette_panel(
           anchor_wrap,
           pal_w,
+          radius=15.0,
           dark_by=model.dark,
           outer=fn(glass : view::View) -> Unit {
             omni_panel_ref.v = Some(glass)
@@ -3326,7 +3332,7 @@ pub fn build_omnibox_palette(
                   at_start=true,
                 )
                 let _ = shell_scroll_box(rows_wrap, scroll=list_scroll, dark_by=model.dark, fn(rows : view::View) -> Unit {
-                  let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_12, SP_0, SP_12, SP_12)))
+                  let _ = rows.gap(view::Live::Is(SP_4)).padding(view::Live::Is((SP_16, SP_0, SP_16, SP_16)))
                   rows.each(
                     fn() -> Array[ShellOmniboxRow] { palette_rows(model.omnibox_suggest().items) },
                     fn(r : ShellOmniboxRow) -> String { r.key },

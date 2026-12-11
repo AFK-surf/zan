@@ -774,13 +774,14 @@ pub fn shell_palette_left(column_left : Double, column_w : Double) -> Double {
 
 ///| The one palette surface: Zen's floating URL bar (`#urlbar[zen-floating-urlbar]`), a card of its acrylic colors
 ///| (white at 0.95, #1A1A1A at 0.92) with its 0.5pt outline and deep shadow (`shell_float_rim`), `width_by` wide; its
-///| 15px squircle drawn as Invar's smooth 12, rows 12pt in with 6pt corners (Zen's 8px). No glass: every palette
+///| corner radius supplied by the caller (12pt for command and tab search), rows 12pt in. No glass: every palette
 ///| (address, Command Bar, Tab Search) is this.
 pub fn shell_palette_panel(
   parent : view::View,
   width_by : () -> Double,
   body : (view::View) -> Unit,
   outer? : (view::View) -> Unit,
+  radius~ : Double = SP_12,
   dark_by? : () -> Bool,
 ) -> view::View {
   let eff_dark = match dark_by {
@@ -793,7 +794,7 @@ pub fn shell_palette_panel(
     }
     let _ = card
     .width(view::Live::By(fn() { Some(width_by()) }))
-    .radius(view::Live::Is(SP_12))
+    .radius(view::Live::Is(radius))
     .clips(view::Live::Is(true))
     .gap(view::Live::Is(SP_0))
     .ground(view::Live::By(fn() { if eff_dark() { 0x1A1A1AEBL } else { 0xFFFFFFF2L } }))
