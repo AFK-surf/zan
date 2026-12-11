@@ -869,13 +869,15 @@ export function buildLaunchArgs(profileDir, cdpPort, url, { invarLib = "", platf
   return launchArgs;
 }
 
-function spawnChromium(chromiumBin, launchArgs, runId) {
+function spawnChromium(chromiumBin, launchArgs, runId, profileDir) {
+  const database = path.join(profileDir, "Crashpad");
+  fs.mkdirSync(database, { recursive: true });
   assertZeroZanUiSwitches(launchArgs);
   const detached = process.platform !== "win32";
   const child = spawn(chromiumBin, launchArgs, {
     stdio: ["ignore", "pipe", "pipe"],
     detached,
-    env: { ...process.env, ZAN_E2E_RUN_ID: runId },
+    env: { ...process.env, ZAN_E2E_RUN_ID: runId, BREAKPAD_DUMP_LOCATION: database },
   });
   let stderrTail = "";
   child.stderr.on("data", (d) => {
@@ -943,6 +945,10 @@ async function runCli(argv = process.argv.slice(2)) {
 
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zan-native-e2e-"));
     const tmpProfileDir = path.join(tmpRoot, "user-data");
+    const checkCrashpad = (pid) => execFileSync(flag("--input-python", "python3"), [
+      path.resolve(SCRIPT_DIR, "../../ui/scripts/real_browser/crashpad.py"), tmpProfileDir,
+      ...(pid ? [String(pid)] : []),
+    ], { stdio: "inherit", timeout: 20000 });
     fs.mkdirSync(tmpProfileDir, { recursive: true });
 
     if (persistedFixture) {
@@ -976,7 +982,7 @@ async function runCli(argv = process.argv.slice(2)) {
 
     // --- Boot #1: Zero-flag default native GPU verification ---
     const cdpPort1 = await pickFreePort();
-    activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort1, startUrl, { invarLib }), runId);
+    activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort1, startUrl, { invarLib }), runId, tmpProfileDir);
 
     const versionInfo = await waitFor(
       () => fetchJson(`http://127.0.0.1:${cdpPort1}/json/version`),
@@ -1018,7 +1024,9 @@ async function runCli(argv = process.argv.slice(2)) {
     }
 
     // Positive proof that Pion + Invar native GPU sidebar actually mounted and is live in OS AX/UIA.
-    const axOptsHome = { windowTitle: "Zan Native E2E - home" };
+    const nativeInput = { python: flag("--input-python") };
+    const axOptsHome = { ...nativeInput, windowTitle: "Zan Native E2E - home" };
+    checkCrashpad(activeRun.child.pid);
     const axNodesBoot1 = await waitForNativeAxLabel(activeRun.child.pid, "Address Bar", 15000, axOptsHome);
     if (!hasNativeAxLabel(axNodesBoot1, "New Tab")) {
       await waitForNativeAxLabel(activeRun.child.pid, "New Tab", 10000, axOptsHome);
@@ -1060,7 +1068,7 @@ async function runCli(argv = process.argv.slice(2)) {
     // Real window-scoped native GPU UI interaction: wait for window AX title sync,
     // enable CDP discovery FIRST so pre-existing tabs are in the post-discovery baseline,
     // then trigger press and verify exact +1 page target in expectedWindowId.
-    const axOptsDocs = { windowTitle: "Zan Native E2E - docs" };
+    const axOptsDocs = { ...nativeInput, windowTitle: "Zan Native E2E - docs" };
     await waitForNativeAxLabel(activeRun.child.pid, "Zan Native E2E - docs", 10000, axOptsDocs);
     const nativeNewTabAction = await observeExactNewTabAction({
       expectedWindowId,
@@ -1081,9 +1089,23 @@ async function runCli(argv = process.argv.slice(2)) {
           await browserCdp.send("Target.setDiscoverTargets", { discover: false }).catch(() => {});
         };
       },
-      trigger: () => pressNativeAxLabel(activeRun.child.pid, "New Tab", axOptsDocs),
+      trigger: async () => {
+        pressNativeAxLabel(activeRun.child.pid, "New Tab", axOptsDocs);
+        if (argv.includes("--address-panel")) {
+          await waitForNativeAxLabel(activeRun.child.pid, "Omnibox Suggestions", 10000, nativeInput);
+          execFileSync(flag("--input-python", "python3"), [
+            path.resolve(SCRIPT_DIR, "../../ui/scripts/real_browser/submit_address.py"),
+            String(activeRun.child.pid), startUrl,
+          ], { timeout: 10000, stdio: "inherit" });
+        }
+      },
     });
 
+    if (argv.includes("--address-panel")) {
+      await waitFor(async () => (await fetchJson(targetsUrl1)).some(
+        t => t.id === nativeNewTabAction.addedTargetId && t.url === startUrl),
+        10000, "address submitted to newly created tab");
+    }
     const targetsAfter = await fetchJson(targetsUrl1);
     const zanShellTargetsAfter = targetsAfter.filter(
       (t) => typeof t.url === "string" && t.url.startsWith("chrome://zan-shell.top-chrome"),
@@ -1108,6 +1130,7 @@ async function runCli(argv = process.argv.slice(2)) {
       throw new Error(`Expected clean Chromium boot #1 exit code 0, got ${JSON.stringify(exit1)}`);
     }
     activeRun = null;
+    checkCrashpad();
     const boot1Residual = await waitForNoResidualProcesses(mem.members, {
       profileDir: tmpProfileDir,
       runnerPid: process.pid,
@@ -1120,13 +1143,14 @@ async function runCli(argv = process.argv.slice(2)) {
     let boot2Residual = null;
     if (persistedFixture) {
       const cdpPort2 = await pickFreePort();
-      activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort2, startUrl, { invarLib }), runId);
+      activeRun = spawnChromium(chromiumBin, buildLaunchArgs(tmpProfileDir, cdpPort2, startUrl, { invarLib }), runId, tmpProfileDir);
       const versionInfo2 = await waitFor(
         () => fetchJson(`http://127.0.0.1:${cdpPort2}/json/version`),
         20000,
         "CDP /json/version (restart)",
       );
       assertValidBrowserVersion(versionInfo2);
+      checkCrashpad(activeRun.child.pid);
       await waitForNativeAxLabel(activeRun.child.pid, "Address Bar", 15000, axOptsHome);
       await waitForNativeAxLabel(activeRun.child.pid, FIXTURE_FAV_TITLE, 10000, axOptsHome);
       await waitForNativeAxLabel(activeRun.child.pid, `Space ${FIXTURE_SPACE_NAME}`, 10000, axOptsHome);
@@ -1144,6 +1168,7 @@ async function runCli(argv = process.argv.slice(2)) {
         throw new Error(`Expected clean Chromium boot #2 exit code 0, got ${JSON.stringify(exit2)}`);
       }
       activeRun = null;
+      checkCrashpad();
       boot2Residual = await waitForNoResidualProcesses(boot2Mem.members, {
         profileDir: tmpProfileDir,
         runnerPid: process.pid,
