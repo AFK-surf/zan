@@ -1,0 +1,54 @@
+name: Windows flyout page edge
+on:
+  pull_request:
+    paths:
+      - 'engine/overlay/chrome/browser/ui/zan/zan_win_layout_policy.h'
+      - 'engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc'
+      - 'engine/overlay/chrome/browser/ui/zan/zan_shell_view.*'
+      - 'engine/overlay/chrome/browser/ui/zan/zan_flyout_frame.*'
+      - 'engine/overlay/chrome/browser/ui/zan/zan_switches.h'
+      - 'engine/scripts/apply-patches.mjs'
+      - 'ui/scripts/win_flyout_page_edge*'
+      - '.github/workflows/win-flyout-page-edge.yml'
+  workflow_dispatch:
+concurrency:
+  group: win-flyout-page-edge-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+permissions:
+  contents: read
+jobs:
+  pixels:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build production geometry probe
+        shell: cmd
+        run: |
+          python -I ui/scripts/win_flyout_page_edge_test.py --emit win_flyout_page_edge_test.cc || exit /b 1
+          cl /nologo /EHsc /std:c++20 /Iengine\overlay win_flyout_page_edge_test.cc || exit /b 1
+          win_flyout_page_edge_test.exe
+      - name: Retrieve release control
+        shell: pwsh
+        run: |
+          $root = 'https://zan-surf.pages.dev/r/'
+          $envelope = Invoke-RestMethod "${root}releases/0.4.5/manifest.json"
+          $manifest = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.signed)) | ConvertFrom-Json
+          $archive = $manifest.platforms.'win32-x64'.archive
+          curl.exe -fsSL --retry 2 "$root$($archive.url)" -o portable.zip
+          if ($LASTEXITCODE -or (Get-FileHash portable.zip).Hash -ne 'f69de020be2a2b5846d9d3369a88f56668df0169f8665cccb3a91d69fc0fd12e') { throw 'Release archive mismatch' }
+          7z x portable.zip -oportable -bso0
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+      - name: Compare real desktop pixels before and after projecting the candidate layout
+        shell: pwsh
+        run: |
+          python -m pip install -q pillow pywin32
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $chrome = (Get-ChildItem portable -Recurse -Filter chrome.exe).FullName
+          python ui/scripts/win_flyout_page_edge_pixels.py $chrome evidence --project ./win_flyout_page_edge_test.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sidebar-page-edge
+          path: evidence/

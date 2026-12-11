@@ -9,6 +9,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
+#include "build/build_config.h"
 #include "third_party/skia/include/core/SkRegion.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/views/view.h"
@@ -17,6 +18,7 @@ class BrowserWindowInterface;
 class ShadowFrameView;
 
 namespace gfx {
+class Insets;
 class Point;
 }
 
@@ -63,6 +65,9 @@ class ZanShellView : public views::View {
   void SetCaptionWidthInset(int caption_width);
   void SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow);
   bool flyout_layout_active() const { return flyout_layout_active_; }
+#if BUILDFLAG(IS_WIN)
+  const gfx::Insets* flyout_frame_insets() const;
+#endif
   void SetFlyoutCornerRadii(int top_radius_dip,
                             int bottom_radius_dip,
                             ShadowFrameView* shadow);

@@ -1039,6 +1039,8 @@ class Rect {
   int y() const { return y_; }
   int width() const { return w_; }
   int height() const { return h_; }
+  int right() const { return x_ + w_; }
+  int bottom() const { return y_ + h_; }
   bool IsEmpty() const { return w_ <= 0 || h_ <= 0; }
  private:
   int x_ = 0, y_ = 0, w_ = 0, h_ = 0;
@@ -1101,14 +1103,23 @@ static std::function<void(HWND, HRGN)> g_on_set_window_rgn;
 static bool g_fail_next_unclip = false;
 static int g_unclip_attempts = 0;
 
+namespace zan {
+struct ZanShellView {
+  bool aligned = false;
+  const void* flyout_frame_insets() const { return aligned ? this : nullptr; }
+};
+}
 struct views_Widget { HWND hwnd = nullptr; };
+namespace views { template<typename T> T* AsViewClass(T* view) { return view; } }
 namespace views {
 using Widget = views_Widget;
 class NativeViewHost {
  public:
+  zan::ZanShellView* parent() { return &shell; }
   Widget* widget = nullptr;
   bool drawn = true;
   gfx::Rect bounds;
+  zan::ZanShellView shell{};
   Widget* GetWidget() const { return widget; }
   bool IsDrawn() const { return drawn; }
   gfx::Rect GetLocalBounds() const { return bounds; }
@@ -1167,7 +1178,21 @@ BOOL UnhookWinEvent(HWINEVENTHOOK) {
   ++g_hook_uninstalls;
   return TRUE;
 }
-UINT GetDpiForWindow(HWND) { return 96; }
+UINT mock_dpi = 96;
+UINT GetDpiForWindow(HWND) { return mock_dpi; }
+namespace display::win {
+struct ScreenWin {
+  gfx::Rect DIPToClientRect(HWND, const gfx::Rect& rect) {
+    const double scale = mock_dpi / 96.0;
+    const int x = std::floor(rect.x() * scale);
+    const int y = std::floor(rect.y() * scale);
+    const int right = std::ceil((rect.x() + rect.width()) * scale);
+    const int bottom = std::ceil((rect.y() + rect.height()) * scale);
+    return gfx::Rect(x, y, right - x, bottom - y);
+  }
+};
+ScreenWin* GetScreenWin() { static ScreenWin screen; return &screen; }
+}  // namespace display::win
 void SetLastError(int) {}
 int GetLastError() { return 0; }
 bool g_fail_set_window_subclass = false;
@@ -1268,6 +1293,24 @@ int main() {
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
   assert(g_wins[childA].visible);
 
+  // Record actual SetWindowPos arguments on both sides of a split toggle.
+  for (auto [dpi, origin] : {std::array<int,2>{120,6}, {144,7}, {168,7}}) {
+    mock_dpi = dpi;
+    const double scale = dpi / 96.0;
+    for (bool aligned : {true, false, true}) {
+      hostA.shell.aligned = aligned;
+      hostA.bounds = gfx::Rect(origin + (aligned ? 5 : 8), 8, 232, aligned ? 799 : 797);
+      PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+      const int expected_left = aligned ? std::floor(hostA.bounds.x() * scale)
+                                        : std::lround(hostA.bounds.x() * scale);
+      const int expected_bottom = aligned ? std::ceil(hostA.bounds.bottom() * scale)
+                                          : std::lround(hostA.bounds.bottom() * scale);
+      assert(g_wins[childA].x == expected_left);
+      assert(g_wins[childA].y + g_wins[childA].h == expected_bottom);
+    }
+  }
+  hostA.shell.aligned = false;
+  mock_dpi = 96;
   // Case 2: Nested resize 240 -> 320 during SetWindowPos -> native 320, cache 320.
   hostA.bounds = gfx::Rect(0, 0, 260, 600);
   g_on_set_window_pos = [&](HWND h, int w_arg) {

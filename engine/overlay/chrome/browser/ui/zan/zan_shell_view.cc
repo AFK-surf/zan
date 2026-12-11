@@ -21,6 +21,7 @@
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
 #include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
+#include "chrome/browser/ui/zan/zan_flyout_frame.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_overlay_widget.h"
@@ -41,6 +42,7 @@
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/resize_area_delegate.h"
+#include "ui/views/view_class_properties.h"
 #include "url/gurl.h"
 
 namespace zan {
@@ -264,6 +266,14 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   leading_caption_inset_ = caption_width;
   SyncInsets();
 }
+
+#if BUILDFLAG(IS_WIN)
+const gfx::Insets* ZanShellView::flyout_frame_insets() const {
+  if (!flyout_layout_active_ || browser_->GetType() != BrowserWindowInterface::TYPE_NORMAL)
+    return nullptr;
+  return GetProperty(kFlyoutFrameInsets);
+}
+#endif
 
 void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
   if (flyout_layout_active_ != active) {

@@ -1,0 +1,184 @@
+// Recording endpoints for the M160 tabbed layout and Zan child HWND.
+#include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include <cassert>
+#include <cstdio>
+#include <optional>
+#include <cstdlib>
+#include <string_view>
+#define BUILDFLAG_IS_WIN 1
+#define BUILDFLAG(x) BUILDFLAG_##x
+namespace gfx {
+struct Point {
+  int l=0,t=0;
+  int x() const { return l; }
+  int y() const { return t; }
+  bool operator==(const Point&) const = default;
+};
+struct Insets {
+  int t,l,b,r;
+  int left() const { return l; }
+  int bottom() const { return b; }
+  bool operator==(const Insets&) const = default;
+  static Insets TLBR(int t,int l,int b,int r) { return {t,l,b,r}; }
+};
+struct Rect {
+  int l=0,t=0,w=0,h=0;
+  int x() const { return l; }
+  int y() const { return t; }
+  int width() const { return w; }
+  int height() const { return h; }
+  int bottom() const { return t+h; }
+  int right() const { return l+w; }
+  void Offset(int dx,int dy) { l+=dx; t+=dy; }
+  void set_height(int ht) { h=ht; }
+  void Inset(Insets i) { Offset(i.l,i.t); w-=i.l+i.r; h-=i.t+i.b; }
+  bool operator==(const Rect&) const = default;
+};
+}
+struct BrowserWindowInterface {
+  enum Type { TYPE_NORMAL, TYPE_OTHER };
+  Type type=TYPE_NORMAL;
+  Type GetType() const { return type; }
+};
+struct Surface {
+  gfx::Rect last;
+  void SetBoundsRect(gfx::Rect r) { last=r; }
+  gfx::Rect bounds() const { return last; }
+  bool GetVisible() const { return true; }
+  void InvalidateLayout(bool) {}
+};
+namespace tabs { constexpr int kVerticalTabStripDefaultUncollapsedWidth=240; }
+namespace zan {
+/* INSET */
+constexpr int kZanShellViewId=1;
+struct ZanShellView : Surface {
+  std::optional<gfx::Insets> insets;
+  bool flyout_layout_active_=true;
+  BrowserWindowInterface browser;
+  BrowserWindowInterface* browser_=&browser;
+  Surface* parent() { return this; }
+  const gfx::Insets* GetProperty(int) const { return insets ? &*insets : nullptr; }
+  void SetProperty(int,gfx::Insets value) { insets=value; }
+  void ClearProperty(int) { insets.reset(); }
+  const gfx::Insets* flyout_frame_insets() const;
+};
+constexpr int kFlyoutFrameInsets=2;
+/* READ */
+}
+namespace views { template<class T> T* AsViewClass(T* parent) { return parent; } }
+namespace display::win {
+struct ScreenWin {
+  double scale=1;
+  gfx::Rect DIPToClientRect(void*,gfx::Rect rect) const {
+    int x=std::floor(rect.x()*scale), y=std::floor(rect.y()*scale);
+    return {x,y,int(std::ceil(rect.right()*scale))-x,int(std::ceil(rect.bottom()*scale))-y};
+  }
+};
+ScreenWin* GetScreenWin() { static ScreenWin screen; return &screen; }
+}
+enum class WindowState { kNormal,kMaximized,kFullscreen,kFullscreenWithToolbar };
+struct Recorder {
+  zan::ZanShellView shell;
+  zan::ZanShellView* zan_shell=&shell;
+  Surface shadow;
+  Surface* shadow_frame_=&shadow;
+  struct RegionRef { Recorder* v; Recorder* get() const { return v; } };
+  RegionRef vertical_tab_strip_region_view{this};
+  void InvalidateLayout(bool) {}
+  gfx::Rect bounds() const { return region; }
+  struct { WindowState window_state=WindowState::kNormal; } data;
+  decltype(data)* layout_data_=&data;
+  struct { bool is_split_view=false; } horizontal_layout;
+  Recorder& views() { return *this; }
+  auto* GetViewByID(int) { return &shell; }
+  auto* parent() { return &shell; }
+  gfx::Rect region;
+  gfx::Rect GetLocalBounds() const { return {0,0,region.w,region.h}; }
+  void LayoutOuter(gfx::Rect visual) {
+    struct { gfx::Rect visual_client_area; } params{visual};
+    const auto vertical_tab_strip_bounds=region;
+    /* OUTER */
+  }
+  gfx::Rect LayoutPage(gfx::Rect available_space) {
+    const int zan_top_inset=0;
+    /* PAGE */
+    return available_space;
+  }
+  void LayoutCard(int raw_width,bool floating=true) {
+    shell.flyout_layout_active_=floating;
+    const auto shell_layout=zan::ComputeSidebarShellLayout(raw_width,region.h,0,2,240,240,
+        false,floating,false,false,12,12);
+    /* CARD */
+    /* SHADOW */
+  }
+  zan::ScaledPixelRect Native(double scale,bool rtl) {
+    using namespace zan;
+    const auto card=shell.bounds();
+    const gfx::Rect dip_bounds{rtl?region.right()-card.right():region.x()+card.x(),
+                               region.y()+card.y(),card.w,card.h};
+    display::win::GetScreenWin()->scale=scale;
+    struct { bool is_rtl; } desired{rtl};
+    Recorder* host=this;
+    void* child=nullptr;
+    /* NATIVE */
+    return px;
+  }
+};
+int main(int argc,char** argv) {
+  if(argc==9) {
+    // Reconstruct the 96-DPI release tab region from its unmodified HWND.
+    // The projection does not take its target position from the renderer.
+    int v[4]; for(int i=0;i<4;++i) v[i]=std::atoi(argv[i+1]);
+    Recorder r; r.region={v[0]-8,v[1]-8,240,v[3]-v[1]+16};
+    r.LayoutOuter(r.region);r.LayoutCard(240);
+    const auto p=r.Native(1,false);
+    std::printf("%d %d %d %d\n",p.x-v[0],p.y-v[1],p.w-(v[2]-v[0]),p.h-(v[3]-v[1]));
+    return 0;
+  }
+  const bool csv=argc==2 && std::string_view(argv[1])=="--csv";
+  if(csv) std::puts("layout,scale,local_x,left,top,right,bottom");
+  const int frame=zan::kZanSinglePageFrameInsetDip;
+  for (std::string_view mode : {"page","devtools-left","devtools-bottom","devtools-right",
+                                "leading-panel","split","fullscreen","trailing-panel","maximized"})
+    for(double scale : {1.,1.25,1.5,1.75}) for(int origin : {6,7}) for(bool rtl : {false,true}) {
+      Recorder r;
+      const bool bypass=mode=="split" || mode=="fullscreen";
+      r.region={mode=="maximized"?origin-7:origin,0,240,813};
+      r.horizontal_layout.is_split_view=mode=="split";
+      r.data.window_state=mode=="fullscreen"?WindowState::kFullscreen:
+          mode=="maximized"?WindowState::kMaximized:WindowState::kNormal;
+      const int overlap=scale==1?0:1;
+      gfx::Rect outer{r.region.x()-overlap,0,900+overlap,813};
+      r.LayoutOuter(outer);
+      const auto page=r.LayoutPage(outer);
+      assert(page.l==outer.l+frame && page.bottom()==outer.bottom()-frame);
+      // Subsequent chrome panels change MCV. Docked DevTools resize its renderer.
+      auto mcv=outer;
+      if(mode=="leading-panel") mcv.Inset({0,300,0,0});
+      if(mode=="trailing-panel") mcv.Inset({0,0,0,300});
+      auto inspected=r.LayoutPage(mcv);
+      if(mode=="devtools-left") inspected.Inset({0,300,0,0});
+      if(mode=="devtools-right") inspected.Inset({0,0,0,300});
+      if(mode=="devtools-bottom") inspected.Inset({0,0,240,0});
+      assert(inspected.w>0 && inspected.h>0);
+      for(int width : {160,238,240,243,242,240}) {
+        r.LayoutCard(width);
+        assert(r.shell.last==r.shadow.last);
+        const auto p=r.Native(scale,rtl);
+        const int x=(bypass?8:page.l-r.region.x())+width-240;
+        const int expectedBottom=bypass?805:page.bottom();
+        const int logical=rtl?r.region.right()-x:r.region.x()+x;
+        const auto old=zan::ComputeScaledChildRect(rtl?logical-232:logical,8,232,797,scale);
+        const int leading=bypass?(rtl?old.x+old.w:old.x):
+            rtl?int(std::ceil(logical*scale)):int(std::floor(logical*scale));
+        assert((rtl?p.x+p.w:p.x)==leading && p.w==old.w && p.y==old.y);
+        assert(p.y+p.h==(bypass?old.y+old.h:int(std::ceil(expectedBottom*scale))));
+      }
+      if(csv && !rtl) {
+        const auto p=r.Native(scale,false);
+        std::printf("%s,%.2f,%d,%d,%d,%d,%d\n",mode.data(),scale,origin,p.x,p.y,p.x+p.w,p.y+p.h);
+      }
+      r.LayoutCard(240,false);
+      assert(!r.shell.flyout_frame_insets());
+    }
+}

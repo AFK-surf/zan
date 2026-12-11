@@ -1,4 +1,5 @@
 import test from "node:test";
+import { verifyFlyoutIncludes } from "./verify-flyout-includes.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -401,6 +402,21 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(out1.includes("All Zan overlays and hooks applied."));
 
     const frameGn = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn"), "utf8");
+    const overlay = path.resolve(scriptDir, "../overlay");
+    const property = '#include "chrome/browser/ui/zan/zan_flyout_frame.h"';
+    verifyFlyoutIncludes(dir, overlay, property);
+    // Reproduce the original Gate 0 failure: a Windows-only dep is invisible
+    // to the macOS graph, even when the source wraps the include in #if.
+    const buildFile = path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn");
+    fs.writeFileSync(buildFile, frameGn.replace('source_set("browser_view_tabbed_layout_impl") {',
+      'source_set("browser_view_tabbed_layout_impl") {\n  if (is_win) {\n    deps += [ "//chrome/browser/ui/zan:zan" ]\n  }'));
+    try {
+      assert.throws(() => verifyFlyoutIncludes(dir, overlay,
+        '#if BUILDFLAG(IS_WIN)\n#include "chrome/browser/ui/zan/zan_shell_view.h"\n#endif'),
+        /macOS: .*cannot include .*zan_shell_view.h/);
+    } finally {
+      fs.writeFileSync(buildFile, frameGn);
+    }
     assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V6"));
     assert.ok(frameGn.includes("ZAN_FRAME_WIN_DEPS_V2"));
     assert.ok(frameGn.includes('"//chrome/browser/ui/zan:zan_hooks"'));
@@ -416,7 +432,8 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
     assert.ok(mcv.includes("SyncFromAppliedLayout("));
     assert.ok(mcv.includes("ComputeZanClipCorners("));
     assert.ok(mcv.includes("GetInactiveContentsContainerView()->SetRoundedCorners("));
-    assert.ok(mcv.includes("gfx::Insets::TLBR(zan_top_inset, 6, 6, 6)"));
+    assert.ok(mcv.includes("const int frame = zan::kZanSinglePageFrameInsetDip;"));
+    assert.ok(mcv.includes("gfx::Insets::TLBR(zan_top_inset, frame, frame, frame)"));
 
     // V1 -> V2 -> V4 -> V5 -> V6 -> V7 upgrade must preserve metadata, Alt+Shift+Y, touch, Space color, view ID & watchdog
     const winCc = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/browser_frame_view_win.cc"), "utf8");

@@ -3,6 +3,7 @@
 // in os.tmpdir()) and verifies cold-apply + 2x idempotency + patch-surface budget before push.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { verifyFlyoutIncludes } from "./verify-flyout-includes.mjs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -84,6 +85,8 @@ try {
     fs.copyFileSync(path.join(cacheDir, rel), dst);
   }
   execFileSync(process.execPath, [applyScript, work], { stdio: "pipe" });
+  verifyFlyoutIncludes(work, path.join(repoDir, "engine/overlay"));
+  console.log("Flyout include owners visible on macOS and Windows");
   const pass2 = execFileSync(process.execPath, [applyScript, work], { encoding: "utf8" });
   const nonIdempotent = pass2
     .split("\n")

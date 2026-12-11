@@ -13,9 +13,12 @@
 #include "base/i18n/rtl.h"
 #include "base/no_destructor.h"
 #include "base/time/time.h"
+#include "chrome/browser/ui/zan/zan_shell_view.h"
 #include "chrome/browser/ui/zan/zan_vsync_pump.h"
+#include "ui/display/win/screen_win.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/win/hwnd_util.h"
 
@@ -468,9 +471,19 @@ void PositionChildHwnd(views::NativeViewHost* host,
   if (host->IsDrawn() && !dip_bounds.IsEmpty()) {
     const UINT dpi = GetDpiForWindow(parent);
     const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
-    const ScaledPixelRect px = ComputeScaledChildRect(
+    ScaledPixelRect px = ComputeScaledChildRect(
         dip_bounds.x(), dip_bounds.y(), dip_bounds.width(), dip_bounds.height(),
         scale);
+    // The floating card shares its leading and bottom tangents with the
+    // page. Use LegacyRenderWidgetHostHWND's conversion for those two edges.
+    // Keep the native width and top during reveal and on RTL displays.
+    const auto* shell = views::AsViewClass<ZanShellView>(host->parent());
+    if (shell && shell->flyout_frame_insets()) {
+      const gfx::Rect enclosing =
+          display::win::GetScreenWin()->DIPToClientRect(child, dip_bounds);
+      px.x = desired.is_rtl ? enclosing.right() - px.w : enclosing.x();
+      px.h = enclosing.bottom() - px.y;
+    }
     if (px.w > 0 && px.h > 0) {
       desired.placement.visible = true;
       desired.placement.flyout = flyout_active || flyout_top_radius_dip > 0 ||

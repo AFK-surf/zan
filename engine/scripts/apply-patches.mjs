@@ -1102,8 +1102,15 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
       return;
     }
     zan_shell->SetFlyoutLayoutActive(flying_out, shadow_frame());
-    zan_shell->SetBoundsRect(gfx::Rect(shell_layout.x, shell_layout.y,
-                                       shell_layout.w, shell_layout.h));
+    gfx::Rect card(shell_layout.x, shell_layout.y, shell_layout.w, shell_layout.h);
+#if BUILDFLAG(IS_WIN)
+    if (const auto* insets = zan_shell->flyout_frame_insets()) {
+      card.Offset(insets->left() - zan::FlyoutCardLeadingMarginDip(
+          tabs::kVerticalTabStripDefaultUncollapsedWidth), 0);
+      card.set_height(std::max(0, bounds().height() - insets->bottom() - card.y()));
+    }
+#endif
+    zan_shell->SetBoundsRect(card);
     zan_shell->SetVisible(true);
   }
 
@@ -4721,6 +4728,17 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         );
       }
 
+      if (!r.includes('#include "chrome/browser/ui/zan/zan_flyout_frame.h"')) {
+        r = replaceOnce(r, '#include "chrome/browser/ui/zan/zan_switches.h"',
+                        '#include "chrome/browser/ui/zan/zan_flyout_frame.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
+                        "multi_contents_view:shared_frame_header");
+      }
+      // Older patched trees still spell the single-page frame inset literally.
+      r = r.replace("          ? 6\n          : 0;\n  if (IsInSplitView())",
+                    "          ? zan::kZanSinglePageFrameInsetDip\n          : 0;\n  if (IsInSplitView())");
+      r = r.replace("    available_space.Inset(gfx::Insets::TLBR(zan_top_inset, 6, 6, 6));",
+                    "    const int frame = zan::kZanSinglePageFrameInsetDip;\n    available_space.Inset(gfx::Insets::TLBR(zan_top_inset, frame, frame, frame));");
+
       return r;
     };
 
@@ -4791,7 +4809,7 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
 
   const int zan_top_inset =
       (zan_inset && zan::IsTopToolbarHiddenForBrowser(browser_view_->browser()))
-          ? 6
+          ? zan::kZanSinglePageFrameInsetDip
           : 0;
   if (IsInSplitView()) {
     gfx::Insets effective_split = split_view_insets_;
@@ -4800,7 +4818,8 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
     }
     available_space.Inset(effective_split);
   } else if (zan_inset) {
-    available_space.Inset(gfx::Insets::TLBR(zan_top_inset, 6, 6, 6));
+    const int frame = zan::kZanSinglePageFrameInsetDip;
+    available_space.Inset(gfx::Insets::TLBR(zan_top_inset, frame, frame, frame));
   }`,
       "multi_contents_view:arc_inset_layout"
     );
@@ -4900,7 +4919,7 @@ patchFile(
     out = replaceOnce(
       out,
       '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
-      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#if BUILDFLAG(IS_WIN)\n#include "chrome/browser/ui/zan/zan_switches.h"\n#endif',
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#if BUILDFLAG(IS_WIN)\n#include "chrome/browser/ui/zan/zan_flyout_frame.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n#endif',
       "tabbed_layout:flyout_shadow_includes"
     );
     out = replaceOnce(
@@ -5120,7 +5139,28 @@ double ComputeZanHoverWidthFactor(double raw_hover_width,
         unclipped_contents_region.Inset(gfx::Insets::TLBR(
             0, horizontal_layout.vertical_tab_strip_width, 0, 0));
       }`,
-      `      // Let the vertical tab strip animate out over the content.
+      `#if BUILDFLAG(IS_WIN)
+      auto* region = views().vertical_tab_strip_region_view.get();
+      if (auto* shell = region->GetViewByID(zan::kZanShellViewId)) {
+        const auto* previous = shell->GetProperty(zan::kFlyoutFrameInsets);
+        if (!horizontal_layout.is_split_view &&
+            (layout_data_->window_state == WindowState::kNormal ||
+             layout_data_->window_state == WindowState::kMaximized)) {
+          const int frame = zan::kZanSinglePageFrameInsetDip;
+          const auto insets = gfx::Insets::TLBR(
+              0, params.visual_client_area.x() - vertical_tab_strip_bounds.x() + frame,
+              vertical_tab_strip_bounds.bottom() - params.visual_client_area.bottom() + frame, 0);
+          if (!previous || *previous != insets) {
+            shell->SetProperty(zan::kFlyoutFrameInsets, insets);
+            region->InvalidateLayout(/*avoid_propagate_during_layout=*/true);
+          }
+        } else if (previous) {
+          shell->ClearProperty(zan::kFlyoutFrameInsets);
+          region->InvalidateLayout(/*avoid_propagate_during_layout=*/true);
+        }
+      }
+#endif
+      // Let the vertical tab strip animate out over the content.
       if (vertical_tab_strip_animation.current_motion) {
         clip_content_for_animation =
             vertical_tab_strip_animation.is_expanding_or_collapsing();
