@@ -26,9 +26,12 @@ func main() {
 	instDir := filepath.Dir(exe)
 
 	strictCurrent := os.Getenv("ZAN_LAUNCHER_STRICT_CURRENT") == "1"
-	appDir, activeDirName, err := resolveActiveAppDir(instDir, strictCurrent)
+	appDir, activeDirName, isMachine, err := resolveActiveAppDir(instDir, strictCurrent)
 	if err != nil {
 		os.Exit(exitCodeEngineSpawnFailed)
+	}
+	if isMachine {
+		instDir = filepath.Dir(appDir)
 	}
 
 	chromeExe := filepath.Join(appDir, "chrome.exe")
@@ -41,8 +44,8 @@ func main() {
 	userDataDir := platform.ExtractUserDataDir(beforeArgs, defaultWinUserDataDir())
 
 	paths := state.NewPaths(userDataDir)
-	if activeDirName != "" {
-		// P0-3: Only clean old app-* when NO browser instance is running and apply/check locks are free.
+	if !isMachine && activeDirName != "" {
+		// Legacy SFX only: clean old app-* when NO browser instance is running and apply/check locks are free.
 		platform.CleanupOldWindowsVersions(paths, instDir, activeDirName)
 	}
 	var bv state.BundleVersion

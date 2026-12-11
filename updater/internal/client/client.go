@@ -207,6 +207,20 @@ func CheckAndStage(ctx context.Context, cfg Config) (res *CheckResult, err error
 		return nil, fmt.Errorf("manifest missing platform %q", cfg.Bundle.Platform)
 	}
 
+	// Machine installations never stage Layer A/B or reuse stale user-profile pending
+	// records; report permission_required immediately with availableVersion.
+	if cfg.CheckInstallWritable != nil {
+		if wErr := cfg.CheckInstallWritable(); errors.Is(wErr, platform.ErrMachineInstallUpdate) {
+			st := state.UpdateStatus{
+				State:            "permission_required",
+				AvailableVersion: m.Version,
+				Message:          wErr.Error(),
+			}
+			writeStat(st)
+			return &CheckResult{Status: st}, wErr
+		}
+	}
+
 	// 6. Decide Layer A (Shell-only ~150 KB) vs Layer B (Binary delta / full app).
 	bundleVsMinBin, err := manifest.CompareSemver(cfg.Bundle.Version, m.MinBinaryVersion)
 	if err != nil {

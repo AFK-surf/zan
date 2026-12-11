@@ -28,66 +28,91 @@ func isSafeChildAppDir(name string) bool {
 
 // resolveActiveAppDir locates the engine directory containing chrome.exe under instDir.
 //
-// When strictCurrent is true (set by Zan Setup's post-install "Launch Zan" button via
-// ZAN_LAUNCHER_STRICT_CURRENT=1), it requires current.json to point to a direct child
-// directory whose chrome.exe exists and NEVER silently falls back to an older app-*
-// version. When strictCurrent is false (daily Start Menu / Desktop launch), existing
-// fallback resilience to the highest semver app-* or portable flat layout is preserved.
-func resolveActiveAppDir(instDir string, strictCurrent bool) (string, string, error) {
-	var ptr platform.WindowsCurrentPointer
-	readErr := state.ReadJSON(filepath.Join(instDir, "current.json"), &ptr)
-	if readErr == nil && isSafeChildAppDir(ptr.AppDir) {
-		if strictCurrent {
-			if verErr := installer.ValidateVersion(ptr.Version); verErr != nil {
-				return "", "", fmt.Errorf("strict current launch: invalid current.json version %q: %w", ptr.Version, verErr)
-			}
-			expectedDir := "app-" + ptr.Version
-			if ptr.AppDir != expectedDir {
-				return "", "", fmt.Errorf("strict current launch: current.json appDir %q does not match version %q (expected %q)", ptr.AppDir, ptr.Version, expectedDir)
-			}
+// Resolution order:
+//  1. Fixed machine layout (`<root>\Application\zan-version.json`, shared with
+//     zan-updater via platform.MachineAppLayoutRoot): strictly validates
+//     Application\zan-version.json and Application\chrome.exe and NEVER falls
+//     back to app-*, Application.old, or Application.staging.
+//  2. Legacy SFX layout (`current.json` present): kept only for the optional
+//     ZANSFX02 installer until it migrates to Application\.
+//  3. Portable flat layout (`chrome.exe` beside ZanLauncher.exe).
+//  4. Otherwise returns an error asking the user to re-run Zan Setup (including
+//     interrupted swap states where Application was moved to Application.old).
+func resolveActiveAppDir(instDir string, strictCurrent bool) (string, string, bool, error) {
+	if platform.IsTempMachineAppDir(instDir) {
+		return "", "", true, fmt.Errorf("refusing to launch from temporary directory %s; please re-run Zan Setup", filepath.Base(filepath.Clean(instDir)))
+	}
+	if root, ok := platform.MachineAppLayoutRoot(instDir); ok {
+		appDir, err := platform.ValidateMachineAppDir(root)
+		if err != nil {
+			return "", "", true, err
 		}
-		cand := filepath.Join(instDir, ptr.AppDir)
-		if info, err := os.Stat(filepath.Join(cand, "chrome.exe")); err == nil && !info.IsDir() {
-			return cand, ptr.AppDir, nil
-		}
-		if strictCurrent {
-			return "", "", fmt.Errorf("strict current launch: chrome.exe missing in %s", ptr.AppDir)
-		}
-	} else if strictCurrent {
-		if readErr != nil {
-			return "", "", fmt.Errorf("strict current launch: read current.json: %w", readErr)
-		}
-		return "", "", errors.New("strict current launch: invalid or empty current.json appDir")
+		return appDir, platform.MachineAppDirName, true, nil
 	}
 
-	// Daily launch fallback: pick highest semver app-<ver>\ containing chrome.exe.
-	if entries, err := os.ReadDir(instDir); err == nil {
-		type verDir struct {
-			name string
-			ver  string
+	ptrPath := filepath.Join(instDir, "current.json")
+	if _, statErr := os.Stat(ptrPath); statErr == nil {
+		var ptr platform.WindowsCurrentPointer
+		readErr := state.ReadJSON(ptrPath, &ptr)
+		if readErr == nil && isSafeChildAppDir(ptr.AppDir) {
+			if strictCurrent {
+				if verErr := installer.ValidateVersion(ptr.Version); verErr != nil {
+					return "", "", false, fmt.Errorf("strict current launch: invalid current.json version %q: %w", ptr.Version, verErr)
+				}
+				expectedDir := "app-" + ptr.Version
+				if ptr.AppDir != expectedDir {
+					return "", "", false, fmt.Errorf("strict current launch: current.json appDir %q does not match version %q (expected %q)", ptr.AppDir, ptr.Version, expectedDir)
+				}
+			}
+			cand := filepath.Join(instDir, ptr.AppDir)
+			if info, err := os.Stat(filepath.Join(cand, "chrome.exe")); err == nil && !info.IsDir() {
+				return cand, ptr.AppDir, false, nil
+			}
+			if strictCurrent {
+				return "", "", false, fmt.Errorf("strict current launch: chrome.exe missing in %s", ptr.AppDir)
+			}
+		} else if strictCurrent {
+			if readErr != nil {
+				return "", "", false, fmt.Errorf("strict current launch: read current.json: %w", readErr)
+			}
+			return "", "", false, errors.New("strict current launch: invalid or empty current.json appDir")
 		}
-		var dirs []verDir
-		for _, de := range entries {
-			if !de.IsDir() || !strings.HasPrefix(de.Name(), "app-") {
-				continue
+
+		// Legacy SFX fallback: pick highest semver app-<ver>\ containing chrome.exe.
+		if entries, err := os.ReadDir(instDir); err == nil {
+			type verDir struct {
+				name string
+				ver  string
 			}
-			ver := strings.TrimPrefix(de.Name(), "app-")
-			if _, err := manifest.ParseSemver(ver); err != nil {
-				continue
+			var dirs []verDir
+			for _, de := range entries {
+				if !de.IsDir() || !strings.HasPrefix(de.Name(), "app-") {
+					continue
+				}
+				ver := strings.TrimPrefix(de.Name(), "app-")
+				if _, err := manifest.ParseSemver(ver); err != nil {
+					continue
+				}
+				if info, err := os.Stat(filepath.Join(instDir, de.Name(), "chrome.exe")); err == nil && !info.IsDir() {
+					dirs = append(dirs, verDir{name: de.Name(), ver: ver})
+				}
 			}
-			if info, err := os.Stat(filepath.Join(instDir, de.Name(), "chrome.exe")); err == nil && !info.IsDir() {
-				dirs = append(dirs, verDir{name: de.Name(), ver: ver})
+			if len(dirs) > 0 {
+				sort.Slice(dirs, func(i, j int) bool {
+					c, _ := manifest.CompareSemver(dirs[i].ver, dirs[j].ver)
+					return c > 0
+				})
+				return filepath.Join(instDir, dirs[0].name), dirs[0].name, false, nil
 			}
-		}
-		if len(dirs) > 0 {
-			sort.Slice(dirs, func(i, j int) bool {
-				c, _ := manifest.CompareSemver(dirs[i].ver, dirs[j].ver)
-				return c > 0
-			})
-			return filepath.Join(instDir, dirs[0].name), dirs[0].name, nil
 		}
 	}
 
-	// Portable flat layout fallback.
-	return instDir, "", nil
+	// Portable flat layout (chrome.exe directly beside ZanLauncher.exe).
+	if !strictCurrent {
+		if info, err := os.Stat(filepath.Join(instDir, "chrome.exe")); err == nil && !info.IsDir() {
+			return instDir, "", false, nil
+		}
+	}
+
+	return "", "", true, fmt.Errorf("Zan installation is incomplete (%s/zan-version.json missing); please re-run Zan Setup", platform.MachineAppDirName)
 }
