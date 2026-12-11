@@ -1,0 +1,19 @@
+import "lg"
+import "signals"
+
+/// Scope a test that changes shared state. The package can also restore its own
+/// state before the appearance and signal checks are put back.
+pub fn isolated(run : () -> Unit, restore~ : () -> Unit = fn() { () }) -> Unit {
+  let dark = lg::dark_override()
+  let fanout_limit = signals::fanout_limit.v
+  let on_fanout = signals::on_fanout.v
+  let on_untracked_read = signals::on_untracked_read.v
+  let on_effect_in_view = signals::on_effect_in_view.v
+  run()
+  restore()
+  lg::set_dark(dark)
+  signals::fanout_limit.v = fanout_limit
+  signals::on_fanout.v = on_fanout
+  signals::on_untracked_read.v = on_untracked_read
+  signals::on_effect_in_view.v = on_effect_in_view
+}

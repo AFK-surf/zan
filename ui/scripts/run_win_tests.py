@@ -15,7 +15,7 @@ EXTRA_CC_SRCS = {
 def run_cmds(cmds: list[list[str]]) -> tuple[int, str]:
     chunks: list[str] = []
     for cmd in cmds:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         if proc.stdout:
             chunks.append(proc.stdout)
         if proc.returncode != 0:

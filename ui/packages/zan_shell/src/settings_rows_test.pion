@@ -30,99 +30,106 @@ fn rows_rest_on(t : ui::Tester, label : String) -> Unit {
 }
 
 test "Settings rows: A favorite in Settings shows its site's own icon from the window's favicon scope, not its letter" {
-  let png_raw = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 35, 39, 7, 0, 2, 242, 1, 25, 115, 68, 11, 203, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
-  let png = Bytes::new(png_raw.length())
-  for i, v in png_raw {
-    png[i] = v.to_byte()
-  }
-  let h = proto::favicon_hash(png)
-  shell_ui::shell_site_icon_put_scoped("p:rows", "docs.example.com", h, png)
-  let (t, _) = rows_open(19401, "all", fav_scope="p:rows")
-  let _ = t.scroll_all_to_end()
-  t.draw()
-  t.run_for(200.0)
-  debug_assert(t.find("Docs") is Some(_), "the Favorites row (\"Docs\") must be in view")
-  let shown : Array[String] = []
-  match ui::view_tree() {
-    Some(tree) => tree.each_drawn_scaled(fn(c : view::Content, _x, _y, _a, _s) {
-      match c.image {
-        Some((src, _, _)) => shown.push(src)
-        None => ()
-      }
-    })
-    None => ()
-  }
-  debug_assert(shown.contains("fvicon:" + h), "the favorite must show the icon cached in its window's scope (shows: \{shown.join(", ")})")
-  t.dispose()
-  shell_ui::shell_site_icons_clear_scope("p:rows")
+  with_zan_test_globals(fn() {
+    let png_raw = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 184, 35, 39, 7, 0, 2, 242, 1, 25, 115, 68, 11, 203, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+    let png = Bytes::new(png_raw.length())
+    for i, v in png_raw {
+      png[i] = v.to_byte()
+    }
+    let h = proto::favicon_hash(png)
+    shell_ui::shell_site_icon_put_scoped("p:rows", "docs.example.com", h, png)
+    let (t, _) = rows_open(19401, "all", fav_scope="p:rows")
+    let _ = t.scroll_all_to_end()
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(t.find("Docs") is Some(_), "the Favorites row (\"Docs\") must be in view")
+    let shown : Array[String] = []
+    match ui::view_tree() {
+      Some(tree) => tree.each_drawn_scaled(fn(c : view::Content, _x, _y, _a, _s) {
+        match c.image {
+          Some((src, _, _)) => shown.push(src)
+          None => ()
+        }
+      })
+      None => ()
+    }
+    debug_assert(shown.contains("fvicon:" + h), "the favorite must show the icon cached in its window's scope (shows: \{shown.join(", ")})")
+    t.dispose()
+  }, favicon_scopes=["p:rows"])
 }
 
 test "Settings rows: Switching to a Space says so, and switching profiles says that (each tip in its own words)" {
-  let (t, _) = rows_open(19402, "all")
-  t.type_text("Spaces")
-  t.run_for(300.0)
-  rows_rest_on(t, "Switch to Space Reading")
-  debug_assert(t.find("Switch to this space") is Some(_), "a Space's switch must be told as switching Spaces")
-  debug_assert(t.find("Use this profile") is None, "a Space's switch must not be told as using a profile")
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let (t, _) = rows_open(19402, "all")
+    t.type_text("Spaces")
+    t.run_for(300.0)
+    rows_rest_on(t, "Switch to Space Reading")
+    debug_assert(t.find("Switch to this space") is Some(_), "a Space's switch must be told as switching Spaces")
+    debug_assert(t.find("Use this profile") is None, "a Space's switch must not be told as using a profile")
+    t.dispose()
+  })
 }
 
 test "Settings rows: Two Settings each keep their own tips: rows A builds after B opened and closed show their tip" {
-  // Two overlays side by side, each with its own store, as two windows' are: A opens at About, B opens at large and
-  // closes, then A goes to General; A's rows, made after B's Settings, must show their tips from A's, not B's gone one.
-  let sa = SidebarStore::new(19403, fn(_, _) { () }, fn(_, _, _, _) { () })
-  let sb = SidebarStore::new(19404, fn(_, _) { () }, fn(_, _, _, _) { () })
-  let t = ui::Tester::tree(
-    fn(root : view::View) -> Unit {
-      let _ = root.row(view::Live::Is(true))
-      for st in [sa, sb] {
-        let _ = root.box(fn(half : view::View) -> Unit {
-          let _ = half.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
-          build_overlay_view(half, st)
-        })
-      }
-    },
-    w=2560.0,
-    h=900.0,
-    theme=lg::ui_theme,
-  )
-  t.draw()
-  sa.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "about").replace("w-look", "w-a")))
-  t.run_for(400.0)
-  sb.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "all").replace("w-look", "w-b")))
-  t.run_for(400.0)
-  sb.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "all").replace("w-look", "w-b").replace("\"open\":true", "\"open\":false")))
-  t.run_for(400.0)
-  let (gx, gy, gw, gh) = t.get(view::Role::Button, label="General").rect
-  t.tap(gx + gw / 2.0, gy + gh / 2.0)
-  t.run_for(400.0)
-  t.draw()
-  rows_rest_on(t, "Rename Profile Work")
-  debug_assert(t.query(view::Role::Tooltip, label="Rename") is Some(_), "A's row must show its tip")
-  t.dispose()
+  with_zan_test_globals(fn() {
+    // Two overlays side by side, each with its own store, as two windows' are: A opens at About, B opens at large and
+    // closes, then A goes to General; A's rows, made after B's Settings, must show their tips from A's, not B's gone one.
+    let sa = SidebarStore::new(19403, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let sb = SidebarStore::new(19404, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let _ = root.row(view::Live::Is(true))
+        for st in [sa, sb] {
+          let _ = root.box(fn(half : view::View) -> Unit {
+            let _ = half.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+            build_overlay_view(half, st)
+          })
+        }
+      },
+      w=2560.0,
+      h=900.0,
+      theme=lg::ui_theme,
+    )
+    t.draw()
+    sa.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "about").replace("w-look", "w-a")))
+    t.run_for(400.0)
+    sb.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "all").replace("w-look", "w-b")))
+    t.run_for(400.0)
+    sb.apply_snapshot(parse_snapshot_json(look_snapshot(false, "up-to-date", "all").replace("w-look", "w-b").replace("\"open\":true", "\"open\":false")))
+    t.run_for(400.0)
+    let (gx, gy, gw, gh) = t.get(view::Role::Button, label="General").rect
+    t.tap(gx + gw / 2.0, gy + gh / 2.0)
+    t.run_for(400.0)
+    t.draw()
+    rows_rest_on(t, "Rename Profile Work")
+    debug_assert(t.query(view::Role::Tooltip, label="Rename") is Some(_), "A's row must show its tip")
+    t.dispose()
+  })
 }
 
 test "Settings rows: General in a 360pt window holds the corner rule from its first settled frame and keeps its words whole (Light+Dark)" {
-  for dark in [false, true] {
-    let (t, _) = rows_open(19405, "all", w=360.0, h=800.0)
-    lg::set_dark(Some(dark))
-    t.draw()
-    let tone = if dark { "dark" } else { "light" }
-    lg::assert_apple_ui(t, label="zan-settings-narrow-general-" + tone, allow_large_overlay=true)
-    // (its words whole: the Theme row's title beside its control, a profile's name beside its Delete and Cancel)
-    let theme_w = t.rect_of("Theme").unwrap_or((0.0, 0.0, 0.0, 0.0)).2
-    debug_assert(theme_w >= 30.0, "\{tone}: the Theme row's title must show whole at 360pt, not cut to an ellipsis (\{theme_w}pt)")
-    t.type_text("Profiles")
-    t.run_for(300.0)
-    t.click(view::Role::Button, label="Delete Profile Personal")
-    t.run_for(300.0)
-    t.draw()
-    let name_w = t.rect_of("Personal").unwrap_or((0.0, 0.0, 0.0, 0.0)).2
-    debug_assert(name_w >= 45.0, "\{tone}: the profile asked about must keep its name beside Delete and Cancel (\{name_w}pt)")
-    lg::assert_apple_ui(t, label="zan-settings-narrow-confirm-" + tone, allow_large_overlay=true)
-    lg::set_dark(Some(false))
-    t.dispose()
-  }
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let (t, _) = rows_open(19405, "all", w=360.0, h=800.0)
+      lg::set_dark(Some(dark))
+      t.draw()
+      let tone = if dark { "dark" } else { "light" }
+      lg::assert_apple_ui(t, label="zan-settings-narrow-general-" + tone, allow_large_overlay=true)
+      // (its words whole: the Theme row's title beside its control, a profile's name beside its Delete and Cancel)
+      let theme_w = t.rect_of("Theme").unwrap_or((0.0, 0.0, 0.0, 0.0)).2
+      debug_assert(theme_w >= 30.0, "\{tone}: the Theme row's title must show whole at 360pt, not cut to an ellipsis (\{theme_w}pt)")
+      t.type_text("Profiles")
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Delete Profile Personal")
+      t.run_for(300.0)
+      t.draw()
+      let name_w = t.rect_of("Personal").unwrap_or((0.0, 0.0, 0.0, 0.0)).2
+      debug_assert(name_w >= 45.0, "\{tone}: the profile asked about must keep its name beside Delete and Cancel (\{name_w}pt)")
+      lg::assert_apple_ui(t, label="zan-settings-narrow-confirm-" + tone, allow_large_overlay=true)
+      lg::set_dark(Some(false))
+      t.dispose()
+    }
+  })
 }
 
 /// Settings at large with `n` profiles and `n` Spaces, one each (the `active`-th in use), `n` extensions (pinned where `pinned(i)`) and `n`
@@ -152,131 +159,141 @@ fn rows_many(n : Int, active : Int, pinned : (Int) -> Bool, rooms~ : Int = n) ->
 }
 
 test "Settings rows: Settings with 32 profiles, extensions and favorites (one Space, or one Space each): switching the profile in use, pinning two extensions and renaming a favorite each wake 64 or fewer" {
-  // (Tester's own fan-out gate: 64 per signal write; each step below fails it if one write wakes more.)
-  for rooms in [1, 32] {
-    let store = SidebarStore::new(19406 + rooms, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-    t.draw()
-    let evens = fn(i : Int) { i % 2 == 0 }
-    store.apply_snapshot(parse_snapshot_json(rows_many(32, 0, evens, rooms=rooms)))
-    t.run_for(400.0)
-    let _ = t.scroll_all_to_end()
-    t.run_for(200.0)
-    store.apply_snapshot(parse_snapshot_json(rows_many(32, 7, evens, rooms=rooms)))
-    t.run_for(200.0)
-    let two_flipped = fn(i : Int) { if i == 2 || i == 3 { !evens(i) } else { evens(i) } }
-    store.apply_snapshot(parse_snapshot_json(rows_many(32, 7, two_flipped, rooms=rooms)))
-    t.run_for(200.0)
-    store.apply_snapshot(parse_snapshot_json(rows_many(32, 7, two_flipped, rooms=rooms).replace("Site 3\"", "Site three\"")))
-    t.run_for(200.0)
-    debug_assert(t.get(view::Role::Switch, label="Pin Tool 2 in the sidebar: Off").rect.2 > 0.0, "Settings must be showing the extension rows it changed")
-    t.dispose()
-  }
+  with_zan_test_globals(fn() {
+    // (Tester's own fan-out gate: 64 per signal write; each step below fails it if one write wakes more.)
+    for rooms in [1, 32] {
+      let store = SidebarStore::new(19406 + rooms, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.draw()
+      let evens = fn(i : Int) { i % 2 == 0 }
+      store.apply_snapshot(parse_snapshot_json(rows_many(32, 0, evens, rooms=rooms)))
+      t.run_for(400.0)
+      let _ = t.scroll_all_to_end()
+      t.run_for(200.0)
+      store.apply_snapshot(parse_snapshot_json(rows_many(32, 7, evens, rooms=rooms)))
+      t.run_for(200.0)
+      let two_flipped = fn(i : Int) { if i == 2 || i == 3 { !evens(i) } else { evens(i) } }
+      store.apply_snapshot(parse_snapshot_json(rows_many(32, 7, two_flipped, rooms=rooms)))
+      t.run_for(200.0)
+      store.apply_snapshot(parse_snapshot_json(rows_many(32, 7, two_flipped, rooms=rooms).replace("Site 3\"", "Site three\"")))
+      t.run_for(200.0)
+      debug_assert(t.get(view::Role::Switch, label="Pin Tool 2 in the sidebar: Off").rect.2 > 0.0, "Settings must be showing the extension rows it changed")
+      t.dispose()
+    }
+  })
 }
 
 test "Settings rows: an icon button reached with Tab shows its tip, as the pointer resting on it does" {
-  let (t, _) = rows_open(19407, "all")
-  t.type_text("Profiles")
-  t.run_for(300.0)
-  let on_rename = fn() {
-    match t.focused() {
-      Some(f) => f.label == "Rename Profile Work"
-      None => false
+  with_zan_test_globals(fn() {
+    let (t, _) = rows_open(19407, "all")
+    t.type_text("Profiles")
+    t.run_for(300.0)
+    let on_rename = fn() {
+      match t.focused() {
+        Some(f) => f.label == "Rename Profile Work"
+        None => false
+      }
     }
-  }
-  let mut n = 0
-  while n < 30 && !on_rename() {
-    t.key(ui::key_tab)
-    t.run_for(50.0)
-    n += 1
-  }
-  debug_assert(on_rename(), "Tab must reach Rename Profile Work")
-  t.run_for(1200.0)
-  t.draw()
-  debug_assert(t.query(view::Role::Tooltip, label="Rename") is Some(_), "the focused icon button must show its tip")
-  t.dispose()
+    let mut n = 0
+    while n < 30 && !on_rename() {
+      t.key(ui::key_tab)
+      t.run_for(50.0)
+      n += 1
+    }
+    debug_assert(on_rename(), "Tab must reach Rename Profile Work")
+    t.run_for(1200.0)
+    t.draw()
+    debug_assert(t.query(view::Role::Tooltip, label="Rename") is Some(_), "the focused icon button must show its tip")
+    t.dispose()
+  })
 }
 
 test "Settings rows: each new entry asks the host for its own page, command or setting" {
-  // (page, what is typed to bring the row into view, the control, what the host must be asked)
-  let cases : Array[(String, String, view::Role, String, String)] = [
-    ("all", "Chromium", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
-    ("all", "site permissions", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
-    ("all", "clear browsing data", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
-    ("all", "history", view::Role::Button, "Open History", "executeCommand:{\"command\":\"openHistory\"}"),
-    ("all", "downloads", view::Role::Button, "Open Downloads", "executeCommand:{\"command\":\"openDownloads\"}"),
-    ("all", "bookmarks", view::Role::Button, "Open Bookmarks", "executeCommand:{\"command\":\"openBookmarks\"}"),
-    ("all", "history", view::Role::Button, "Open History", "overlayClose:{}"),
-    ("all", "Extensions", view::Role::Button, "Manage Extensions", "executeCommand:{\"command\":\"openExtensions\"}"),
-    ("all", "Extensions", view::Role::Switch, "Pin Ad Blocker in the sidebar: On", "setExtensionPinned:{\"id\":\"ext-a\",\"pinned\":false}"),
-    ("about", "", view::Role::Button, "Source", "createTab:{\"url\":\"https://github.com/AFK-surf/zan\"}"),
-    ("about", "", view::Role::Button, "Open-Source Notices", "createTab:{\"url\":\"chrome://credits\"}"),
-    ("about", "", view::Role::Button, "Report an Issue", "createTab:{\"url\":\"https://github.com/AFK-surf/zan/issues/new\"}"),
-  ]
-  let mut id = 19410
-  for c in cases {
-    let (page, typed, role, label, asked) = c
-    id += 1
-    let calls : Array[String] = []
-    let (t, _) = rows_open(id, page, calls=calls)
-    if typed != "" {
-      t.type_text(typed)
-      t.run_for(300.0)
+  with_zan_test_globals(fn() {
+    // (page, what is typed to bring the row into view, the control, what the host must be asked)
+    let cases : Array[(String, String, view::Role, String, String)] = [
+      ("all", "Chromium", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+      ("all", "site permissions", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+      ("all", "clear browsing data", view::Role::Button, "Open Passwords & Privacy in Chromium Settings", "executeCommand:{\"command\":\"openSettings\"}"),
+      ("all", "history", view::Role::Button, "Open History", "executeCommand:{\"command\":\"openHistory\"}"),
+      ("all", "downloads", view::Role::Button, "Open Downloads", "executeCommand:{\"command\":\"openDownloads\"}"),
+      ("all", "bookmarks", view::Role::Button, "Open Bookmarks", "executeCommand:{\"command\":\"openBookmarks\"}"),
+      ("all", "history", view::Role::Button, "Open History", "overlayClose:{}"),
+      ("all", "Extensions", view::Role::Button, "Manage Extensions", "executeCommand:{\"command\":\"openExtensions\"}"),
+      ("all", "Extensions", view::Role::Switch, "Pin Ad Blocker in the sidebar: On", "setExtensionPinned:{\"id\":\"ext-a\",\"pinned\":false}"),
+      ("about", "", view::Role::Button, "Source", "createTab:{\"url\":\"https://github.com/AFK-surf/zan\"}"),
+      ("about", "", view::Role::Button, "Open-Source Notices", "createTab:{\"url\":\"chrome://credits\"}"),
+      ("about", "", view::Role::Button, "Report an Issue", "createTab:{\"url\":\"https://github.com/AFK-surf/zan/issues/new\"}"),
+    ]
+    let mut id = 19410
+    for c in cases {
+      let (page, typed, role, label, asked) = c
+      id += 1
+      let calls : Array[String] = []
+      let (t, _) = rows_open(id, page, calls=calls)
+      if typed != "" {
+        t.type_text(typed)
+        t.run_for(300.0)
+      }
+      calls.clear()
+      t.click(role, label=label)
+      t.run_for(100.0)
+      debug_assert(calls.contains(asked), "\{label} must ask the host \{asked}; it asked: \{calls.join(" | ")}")
+      t.dispose()
     }
-    calls.clear()
-    t.click(role, label=label)
-    t.run_for(100.0)
-    debug_assert(calls.contains(asked), "\{label} must ask the host \{asked}; it asked: \{calls.join(" | ")}")
-    t.dispose()
-  }
+  })
 }
 
 test "Settings rows: Rename on one profile while another's name is being edited moves the one editor there" {
-  for order in [("Personal", "Work"), ("Work", "Personal")] {
-    let (first, second) = order
-    let calls : Array[String] = []
-    let (t, store) = rows_open(19420, "all", calls=calls)
-    t.type_text("Profiles")
-    t.run_for(300.0)
-    t.click(view::Role::Button, label="Rename Profile " + first)
-    t.run_for(200.0)
-    t.click(view::Role::Button, label="Rename Profile " + second)
-    t.run_for(300.0)
-    t.draw()
-    let want = if second == "Work" { "Default" } else { "Profile 1" }
-    debug_assert(store.rename_profile_id.get() == want, "the editor must be on \{second}")
-    debug_assert(t.all(view::Role::TextField, label="Rename Profile").length() == 1, "one editor, on \{second}'s row")
-    debug_assert(store.rename_profile_field.text() == second, "the editor holds \{second}'s name")
-    debug_assert(
-      match t.focused() {
-        Some(f) => f.label == "Rename Profile"
-        None => false
-      },
-      "the editor on \{second}'s row has the focus",
-    )
-    store.rename_profile_field.set(second + " 2")
-    calls.clear()
-    t.click(view::Role::Button, label="Save Rename Profile " + second)
-    t.run_for(100.0)
-    debug_assert(calls.contains("renameProfile:{\"id\":\"\{want}\",\"name\":\"\{second} 2\"}"), "Save renames \{second}: \{calls.join(" | ")}")
-    t.dispose()
-  }
+  with_zan_test_globals(fn() {
+    for order in [("Personal", "Work"), ("Work", "Personal")] {
+      let (first, second) = order
+      let calls : Array[String] = []
+      let (t, store) = rows_open(19420, "all", calls=calls)
+      t.type_text("Profiles")
+      t.run_for(300.0)
+      t.click(view::Role::Button, label="Rename Profile " + first)
+      t.run_for(200.0)
+      t.click(view::Role::Button, label="Rename Profile " + second)
+      t.run_for(300.0)
+      t.draw()
+      let want = if second == "Work" { "Default" } else { "Profile 1" }
+      debug_assert(store.rename_profile_id.get() == want, "the editor must be on \{second}")
+      debug_assert(t.all(view::Role::TextField, label="Rename Profile").length() == 1, "one editor, on \{second}'s row")
+      debug_assert(store.rename_profile_field.text() == second, "the editor holds \{second}'s name")
+      debug_assert(
+        match t.focused() {
+          Some(f) => f.label == "Rename Profile"
+          None => false
+        },
+        "the editor on \{second}'s row has the focus",
+      )
+      store.rename_profile_field.set(second + " 2")
+      calls.clear()
+      t.click(view::Role::Button, label="Save Rename Profile " + second)
+      t.run_for(100.0)
+      debug_assert(calls.contains("renameProfile:{\"id\":\"\{want}\",\"name\":\"\{second} 2\"}"), "Save renames \{second}: \{calls.join(" | ")}")
+      t.dispose()
+    }
+  })
 }
 
 test "Settings rows: Rename on the profile in use while another's unsaved draft is open drops the draft and edits the one in use (accessibility actions)" {
-  let store = SidebarStore::new(6110, fn(_, _) { () }, fn(_, _, _, _) { () })
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=800.0, platform=3, keys=3, theme=lg::ui_theme)
-  store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"BrowserProfile\"}]}"))
-  t.draw()
-  t.act(view::Role::TextField, view::Action::SetText("Profiles"), label="Filter Settings")
-  t.act(view::Role::Button, view::Action::Activate, label="Rename Profile BrowserProfile")
-  t.act(view::Role::TextField, view::Action::SetText("Unsaved draft"), label="Rename Profile")
-  t.act(view::Role::Button, view::Action::Activate, label="Rename Profile Home")
-  t.draw()
-  debug_assert(t.all(view::Role::TextField, label="Rename Profile").length() == 1, "Exactly one rename editor")
-  debug_assert(store.rename_profile_field.text() == "Home", "The editor holds the active Profile name")
-  debug_assert(store.rename_profile_id.get() == "Default", "the editor is on the profile in use")
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(6110, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=940.0, h=800.0, platform=3, keys=3, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"BrowserProfile\"}]}"))
+    t.draw()
+    t.act(view::Role::TextField, view::Action::SetText("Profiles"), label="Filter Settings")
+    t.act(view::Role::Button, view::Action::Activate, label="Rename Profile BrowserProfile")
+    t.act(view::Role::TextField, view::Action::SetText("Unsaved draft"), label="Rename Profile")
+    t.act(view::Role::Button, view::Action::Activate, label="Rename Profile Home")
+    t.draw()
+    debug_assert(t.all(view::Role::TextField, label="Rename Profile").length() == 1, "Exactly one rename editor")
+    debug_assert(store.rename_profile_field.text() == "Home", "The editor holds the active Profile name")
+    debug_assert(store.rename_profile_id.get() == "Default", "the editor is on the profile in use")
+    t.dispose()
+  })
 }
 
 fn rows_has_letter(w : String) -> Bool {
@@ -328,75 +345,79 @@ fn rows_shows(t : ui::Tester, words : String) -> Bool {
 }
 
 test "Settings search: every card title and row name shown on each page, typed as it reads, finds itself" {
-  // (page, the sidebar button to reach it, or "" for the page the overlay opens at)
-  let pages : Array[(String, String)] = [("all", ""), ("all", "Shortcuts"), ("about", "")]
-  let missed : Array[String] = []
-  let mut id = 19430
-  let mut seen = 0
-  for p in pages {
-    let (page, via) = p
-    let snap = look_snapshot(false, "up-to-date", page)
-    id += 1
-    let (t, _) = rows_open(id, page)
-    if via != "" {
-      t.click(view::Role::Button, label=via)
-      t.run_for(400.0)
-    }
-    let titles = rows_titles(t, snap)
-    let _ = t.scroll_all_to_end()
-    t.run_for(300.0)
-    t.draw()
-    for w in rows_titles(t, snap) {
-      if !titles.contains(w) {
-        titles.push(w)
-      }
-    }
-    t.dispose()
-    for w in titles {
-      seen += 1
+  with_zan_test_globals(fn() {
+    // (page, the sidebar button to reach it, or "" for the page the overlay opens at)
+    let pages : Array[(String, String)] = [("all", ""), ("all", "Shortcuts"), ("about", "")]
+    let missed : Array[String] = []
+    let mut id = 19430
+    let mut seen = 0
+    for p in pages {
+      let (page, via) = p
+      let snap = look_snapshot(false, "up-to-date", page)
       id += 1
-      let (tq, _) = rows_open(id, page)
+      let (t, _) = rows_open(id, page)
       if via != "" {
-        tq.click(view::Role::Button, label=via)
-        tq.run_for(400.0)
+        t.click(view::Role::Button, label=via)
+        t.run_for(400.0)
       }
-      // (set on the field itself: About opens with the field unfocused, where typing would reach nothing)
-      tq.act(view::Role::TextField, view::Action::SetText(w), label="Filter Settings")
-      tq.run_for(300.0)
-      tq.draw()
-      debug_assert(tq.get(view::Role::TextField, label="Filter Settings").value == w, "the search field must hold \"\{w}\"")
-      let mut found = rows_shows(tq, w)
-      if !found {
-        let _ = tq.scroll_all_to_end()
+      let titles = rows_titles(t, snap)
+      let _ = t.scroll_all_to_end()
+      t.run_for(300.0)
+      t.draw()
+      for w in rows_titles(t, snap) {
+        if !titles.contains(w) {
+          titles.push(w)
+        }
+      }
+      t.dispose()
+      for w in titles {
+        seen += 1
+        id += 1
+        let (tq, _) = rows_open(id, page)
+        if via != "" {
+          tq.click(view::Role::Button, label=via)
+          tq.run_for(400.0)
+        }
+        // (set on the field itself: About opens with the field unfocused, where typing would reach nothing)
+        tq.act(view::Role::TextField, view::Action::SetText(w), label="Filter Settings")
         tq.run_for(300.0)
         tq.draw()
-        found = rows_shows(tq, w)
+        debug_assert(tq.get(view::Role::TextField, label="Filter Settings").value == w, "the search field must hold \"\{w}\"")
+        let mut found = rows_shows(tq, w)
+        if !found {
+          let _ = tq.scroll_all_to_end()
+          tq.run_for(300.0)
+          tq.draw()
+          found = rows_shows(tq, w)
+        }
+        if !found {
+          missed.push(page + "/" + via + ": " + w)
+        }
+        tq.dispose()
       }
-      if !found {
-        missed.push(page + "/" + via + ": " + w)
-      }
-      tq.dispose()
     }
-  }
-  debug_assert(seen >= 20, "the walk must find Settings' titles (found \{seen})")
-  debug_assert(missed.length() == 0, "typed as shown, these find nothing (\{missed.length()} of \{seen}):\n" + missed.join("\n"))
+    debug_assert(seen >= 20, "the walk must find Settings' titles (found \{seen})")
+    debug_assert(missed.length() == 0, "typed as shown, these find nothing (\{missed.length()} of \{seen}):\n" + missed.join("\n"))
+  })
 }
 
 test "Settings toolbar uses the saved preference while the native toolbar is hidden" {
-  let calls : Array[String] = []
-  let (t, store) = rows_open(19448, "all", calls=calls)
-  let base = look_snapshot(false, "up-to-date", "all")
-  for member in [false, true] {
-    let snap = base.replace("\"topToolbarVisible\":false", "\"topToolbarPreferredVisible\":true,\"topToolbarRequiresOwnWindow\":\{member},\"topToolbarVisible\":false")
-    store.apply_snapshot(parse_snapshot_json(snap))
-    t.run_for(300.0)
-    t.draw()
-    debug_assert(!store.top_toolbar_visible.get(), "sidebar uses actual visibility")
-    debug_assert(t.query(view::Role::Switch, label="Top Address Toolbar: Shown") is Some(_), "Settings reads the saved preference")
-    debug_assert((t.find("The toolbar appears in this profile’s own window.") is Some(_)) == member, "explain the member-window restriction only when active")
-    calls.clear()
-    t.click(view::Role::Switch, label="Top Address Toolbar: Shown")
-    debug_assert(calls.contains("setTopToolbarVisible:{\"visible\":false}"), "fullscreen and member windows can save Hidden")
-  }
-  t.dispose()
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let (t, store) = rows_open(19448, "all", calls=calls)
+    let base = look_snapshot(false, "up-to-date", "all")
+    for member in [false, true] {
+      let snap = base.replace("\"topToolbarVisible\":false", "\"topToolbarPreferredVisible\":true,\"topToolbarRequiresOwnWindow\":\{member},\"topToolbarVisible\":false")
+      store.apply_snapshot(parse_snapshot_json(snap))
+      t.run_for(300.0)
+      t.draw()
+      debug_assert(!store.top_toolbar_visible.get(), "sidebar uses actual visibility")
+      debug_assert(t.query(view::Role::Switch, label="Top Address Toolbar: Shown") is Some(_), "Settings reads the saved preference")
+      debug_assert((t.find("The toolbar appears in this profile’s own window.") is Some(_)) == member, "explain the member-window restriction only when active")
+      calls.clear()
+      t.click(view::Role::Switch, label="Top Address Toolbar: Shown")
+      debug_assert(calls.contains("setTopToolbarVisible:{\"visible\":false}"), "fullscreen and member windows can save Hidden")
+    }
+    t.dispose()
+  })
 }

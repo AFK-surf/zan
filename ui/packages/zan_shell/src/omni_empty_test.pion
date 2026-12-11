@@ -33,63 +33,67 @@ fn oe_answer(store : SidebarStore, q : String, matches : Array[OmniMatchItem]) -
 }
 
 test "address panel, nothing typed: visited sites without past searches, no Switch to Tab to a blank page or the shown tab" {
-  let store = SidebarStore::new(17001, fn(_, _) { () }, fn(_, _, _, _) { () })
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
-  t.draw()
-  store.apply_snapshot(parse_snapshot_json(oe_snapshot()))
-  t.run_for(250.0)
+  let appearance = lg::dark_override()
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(17001, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1100.0, h=640.0, theme=lg::ui_theme)
+    t.draw()
+    store.apply_snapshot(parse_snapshot_json(oe_snapshot()))
+    t.run_for(250.0)
 
-  // An engine that gives only past searches: those, after the other open tabs (`chrome://newtab-archive/` is one).
-  oe_answer(store, "", [oe_search("extensions"), oe_search("pinshot")])
-  t.draw()
-  let rows = oe_rows(store)
-  debug_assert(rows == ["tab:Newtab Archive", "tab:Beta", "extensions", "pinshot"], "searches only (got \{rows.join(" | ")})")
+    // An engine that gives only past searches: those, after the other open tabs (`chrome://newtab-archive/` is one).
+    oe_answer(store, "", [oe_search("extensions"), oe_search("pinshot")])
+    t.draw()
+    let rows = oe_rows(store)
+    debug_assert(rows == ["tab:Newtab Archive", "tab:Beta", "extensions", "pinshot"], "searches only (got \{rows.join(" | ")})")
 
-  // A calculator answer is not a site: the searches stay beside it.
-  let calc = OmniMatchItem::{ category: "calc", title: "2 + 2", url: "https://calc.example/", subtitle: "4", fill_into_edit: "4", relevance: 700 }
-  oe_answer(store, "", [oe_search("extensions"), calc])
-  t.draw()
-  let rows1 = oe_rows(store)
-  debug_assert(rows1.contains("extensions") && rows1.contains("2 + 2"), "calc + search keeps the search (got \{rows1.join(" | ")})")
+    // A calculator answer is not a site: the searches stay beside it.
+    let calc = OmniMatchItem::{ category: "calc", title: "2 + 2", url: "https://calc.example/", subtitle: "4", fill_into_edit: "4", relevance: 700 }
+    oe_answer(store, "", [oe_search("extensions"), calc])
+    t.draw()
+    let rows1 = oe_rows(store)
+    debug_assert(rows1.contains("extensions") && rows1.contains("2 + 2"), "calc + search keeps the search (got \{rows1.join(" | ")})")
 
-  // Sites given too: the sites, and none of the searches, whatever order the engine gave them in.
-  let bare = OmniMatchItem::{ category: "bookmark", title: "Bare", url: "https://bare.example/", subtitle: "", fill_into_edit: "", relevance: 700 }
-  oe_answer(store, "", [oe_search("extensions"), oe_site("Home / X", "https://x.com/home"), oe_search("pinshot"), oe_site("bilibili", "https://www.bilibili.com/"), bare])
-  t.draw()
-  let rows2 = oe_rows(store)
-  debug_assert(rows2 == ["tab:Newtab Archive", "tab:Beta", "Home / X", "bilibili", "Bare"], "sites only (got \{rows2.join(" | ")})")
-  // Each site row reads `Title — site/path` (no scheme, no `www.`, no lone `/`).
-  let mut saw_x = false
-  let mut saw_bili = false
-  for r in t.text_runs() {
-    saw_x = saw_x || r.text == "— x.com/home"
-    saw_bili = saw_bili || r.text == "— bilibili.com"
-    debug_assert(r.text.trim() != "—", "a site row with no subtitle draws no lone dash")
-  }
-  debug_assert(saw_x && saw_bili, "site rows show `— x.com/home` and `— bilibili.com`")
-  debug_assert(t.contrast_faults().length() == 0, "light contrast: " + t.contrast_faults().join("; "))
-  lg::assert_apple_ui(t, label="omni empty light", allow_large_overlay=true)
-  lg::set_dark(Some(true))
-  t.draw()
-  debug_assert(t.contrast_faults().length() == 0, "dark contrast: " + t.contrast_faults().join("; "))
-  lg::assert_apple_ui(t, label="omni empty dark", allow_large_overlay=true)
-  lg::set_dark(Some(false))
-  t.draw()
+    // Sites given too: the sites, and none of the searches, whatever order the engine gave them in.
+    let bare = OmniMatchItem::{ category: "bookmark", title: "Bare", url: "https://bare.example/", subtitle: "", fill_into_edit: "", relevance: 700 }
+    oe_answer(store, "", [oe_search("extensions"), oe_site("Home / X", "https://x.com/home"), oe_search("pinshot"), oe_site("bilibili", "https://www.bilibili.com/"), bare])
+    t.draw()
+    let rows2 = oe_rows(store)
+    debug_assert(rows2 == ["tab:Newtab Archive", "tab:Beta", "Home / X", "bilibili", "Bare"], "sites only (got \{rows2.join(" | ")})")
+    // Each site row reads `Title — site/path` (no scheme, no `www.`, no lone `/`).
+    let mut saw_x = false
+    let mut saw_bili = false
+    for r in t.text_runs() {
+      saw_x = saw_x || r.text == "— x.com/home"
+      saw_bili = saw_bili || r.text == "— bilibili.com"
+      debug_assert(r.text.trim() != "—", "a site row with no subtitle draws no lone dash")
+    }
+    debug_assert(saw_x && saw_bili, "site rows show `— x.com/home` and `— bilibili.com`")
+    debug_assert(t.contrast_faults().length() == 0, "light contrast: " + t.contrast_faults().join("; "))
+    lg::assert_apple_ui(t, label="omni empty light", allow_large_overlay=true)
+    lg::set_dark(Some(true))
+    t.draw()
+    debug_assert(t.contrast_faults().length() == 0, "dark contrast: " + t.contrast_faults().join("; "))
+    lg::assert_apple_ui(t, label="omni empty dark", allow_large_overlay=true)
+    lg::set_dark(Some(false))
+    t.draw()
 
-  // Typed words: still no blank or New Tab page ("new" is in their titles), the shown tab may match.
-  t.type_text("new")
-  t.draw()
-  oe_answer(store, "new", [])
-  t.draw()
-  let tabs3 : Array[String] = []
-  for r in oe_rows(store) {
-    if r.starts_with("tab:") { tabs3.push(r) }
-  }
-  debug_assert(tabs3 == ["tab:Newtab Archive"], "typed 'new': only the real tab to switch to (got \{tabs3.join(" | ")})")
-  store.overlay_query_field.set("")
-  t.type_text("alpha")
-  t.draw()
-  let rows4 = oe_rows(store)
-  debug_assert(rows4.length() > 0 && rows4[0] == "tab:Alpha", "typed 'alpha' finds the shown tab (got \{rows4.join(" | ")})")
-  t.dispose()
+    // Typed words: still no blank or New Tab page ("new" is in their titles), the shown tab may match.
+    t.type_text("new")
+    t.draw()
+    oe_answer(store, "new", [])
+    t.draw()
+    let tabs3 : Array[String] = []
+    for r in oe_rows(store) {
+      if r.starts_with("tab:") { tabs3.push(r) }
+    }
+    debug_assert(tabs3 == ["tab:Newtab Archive"], "typed 'new': only the real tab to switch to (got \{tabs3.join(" | ")})")
+    store.overlay_query_field.set("")
+    t.type_text("alpha")
+    t.draw()
+    let rows4 = oe_rows(store)
+    debug_assert(rows4.length() > 0 && rows4[0] == "tab:Alpha", "typed 'alpha' finds the shown tab (got \{rows4.join(" | ")})")
+    t.dispose()
+  })
+  debug_assert(lg::dark_override() == appearance, "the test must preserve the caller's appearance override")
 }

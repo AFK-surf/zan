@@ -25,6 +25,9 @@ pixels = { path = "../../deps/invar/packages/pixels" }
 proto = { path = "../proto" }
 shell_ui = { path = "../shell_ui" }
 
+[dev-dependencies]
+test_state = { path = "../test_state" }
+
 [link.macos]
 frameworks = [
   "Foundation",

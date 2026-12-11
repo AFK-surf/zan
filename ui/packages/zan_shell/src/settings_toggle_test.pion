@@ -29,22 +29,24 @@ fn toggle_words(cs : Array[Int64]) -> String {
 }
 
 test "Settings switches draw their on color opaque, their off track as before (Light+Dark)" {
-  for dark in [false, true] {
-    let store = SidebarStore::new(18901, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-    t.draw()
-    store.apply_snapshot(parse_snapshot_json(toggle_snapshot(dark)))
-    t.run_for(400.0)
-    t.draw()
-    let tracks = toggle_tracks(t)
-    let tag = if dark { "dark" } else { "light" }
-    debug_assert(tracks.length() == 2, "\{tag}: two switches (Top Address Toolbar off, Expand Sidebar on Hover on), got \{tracks.length()}")
-    // (the accent: a switch that is on is the one state Settings marks with it)
-    let on_c = if dark { lg::surface_dark.accent } else { lg::surface_light.accent }
-    let off_c = if dark { 0x63636688L } else { 0x78788038L }
-    debug_assert(tracks.contains(on_c), "\{tag}: the on switch is drawn in its on color, opaque: " + toggle_words(tracks))
-    debug_assert(tracks.contains(off_c), "\{tag}: the off switch keeps its translucent track: " + toggle_words(tracks))
-    lg::assert_apple_ui(t, label="zan-settings-toggle-" + tag)
-    t.dispose()
-  }
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let store = SidebarStore::new(18901, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      t.draw()
+      store.apply_snapshot(parse_snapshot_json(toggle_snapshot(dark)))
+      t.run_for(400.0)
+      t.draw()
+      let tracks = toggle_tracks(t)
+      let tag = if dark { "dark" } else { "light" }
+      debug_assert(tracks.length() == 2, "\{tag}: two switches (Top Address Toolbar off, Expand Sidebar on Hover on), got \{tracks.length()}")
+      // (the accent: a switch that is on is the one state Settings marks with it)
+      let on_c = if dark { lg::surface_dark.accent } else { lg::surface_light.accent }
+      let off_c = if dark { 0x63636688L } else { 0x78788038L }
+      debug_assert(tracks.contains(on_c), "\{tag}: the on switch is drawn in its on color, opaque: " + toggle_words(tracks))
+      debug_assert(tracks.contains(off_c), "\{tag}: the off switch keeps its translucent track: " + toggle_words(tracks))
+      lg::assert_apple_ui(t, label="zan-settings-toggle-" + tag)
+      t.dispose()
+    }
+  })
 }

@@ -45,79 +45,81 @@ fn about_feet(t : ui::Tester, tag : String) -> (Double, Double) {
 }
 
 test "Settings About shows whole in its default dialog with its 24pt foot margin and nothing to scroll (up-to-date, ready, error; Light+Dark), and a short window scrolls to that margin" {
-  let mut id = 18700
-  for dark in [false, true] {
-    for state in ["up-to-date", "ready", "error"] {
-      id += 1
-      let tag = (if dark { "dark" } else { "light" }) + " " + state
-      // 1. A desktop window with room for the dialog's whole height: About ends above the pane's foot.
-      let t = about_open(id, dark, state, 1280.0, 900.0)
-      let (pane_foot, row_foot) = about_feet(t, tag)
-      guard t.rect_of("License") is Some((_, ly, _, lh)) else { panic("missing License row") }
-      let top = ly + lh / 2.0 - 22.0
-      let mut cards = 0
-      for card in t.drawn() {
-        if card.y == top && card.y + card.h == row_foot && card.clips && card.radius == 12.0 {
-          cards += 1
-          debug_assert(card.h == 179.0, "four 44pt rows and three 1pt separators")
-          let mut rules = 0
-          for n in t.semantics() {
-            if n.role == view::Role::Separator && n.rect.0 == card.x && n.rect.2 == card.w && n.rect.3 == 1.0 && n.rect.1 > top && n.rect.1 < row_foot { rules += 1 }
-          }
-          debug_assert(rules == 3, "a full-width rule between each two of License, Source, Open-Source Notices and Report an Issue")
-        }
-      }
-      debug_assert(cards == 1, "License, Source, Open-Source Notices and Report an Issue share one 12pt rounded card")
-      debug_assert(
-        row_foot + 24.0 <= pane_foot + 0.5,
-        "\{tag}: About's last row must show whole with its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})",
-      )
-      let scrolled = t.scroll_all_to_end()
-      t.run_for(400.0)
-      t.draw()
-      let (_, row_foot_end) = about_feet(t, tag + " scrolled")
-      debug_assert(
-        row_foot_end == row_foot,
-        "\{tag}: About must have nothing to scroll in its default dialog (\{scrolled} scroller(s) tried, row foot \{row_foot} -> \{row_foot_end})",
-      )
-      lg::assert_apple_ui(t, label="zan-settings-about-" + tag)
-      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-settings-about-" + tag)
-      t.dispose()
-    }
-  }
-
-  // 2. A window too short for it (480pt): the pane scrolls, and its end shows the last row over the same margin.
-  let ts = about_open(18790, false, "up-to-date", 1040.0, 480.0)
-  let (short_pane_foot, before) = about_feet(ts, "480pt window")
-  debug_assert(before > short_pane_foot, "480pt window: About runs past the pane's foot before scrolling (row foot \{before}, pane foot \{short_pane_foot})")
-  let _ = ts.scroll_all_to_end()
-  ts.run_for(400.0)
-  ts.draw()
-  let (_, after) = about_feet(ts, "480pt window scrolled")
-  debug_assert(
-    (after + 24.0 - short_pane_foot).abs() <= 0.5,
-    "480pt window: scrolled to its end, About's last row stands 24pt over the pane's foot (row foot \{after}, pane foot \{short_pane_foot})",
-  )
-  // (the dialog fills most of a 480pt window, as every Settings test in a small window allows)
-  lg::assert_apple_ui(ts, label="zan-settings-about-short", allow_large_overlay=true)
-  ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-settings-about-short")
-  ts.dispose()
-
-  // 3. Common laptop heights (720, 768, 800pt): the dialog's glass stays within the default 45% of the window with
-  // no fault (its height yields to the window, About scrolling if it must), and an 800pt window still shows About whole.
-  for h in [720.0, 768.0, 800.0] {
+  with_zan_test_globals(fn() {
+    let mut id = 18700
     for dark in [false, true] {
-      let tag = "1280x\{h} " + (if dark { "dark" } else { "light" })
-      let tw = about_open(18791, dark, "up-to-date", 1280.0, h)
-      let faults = lg::audit_glass(tw, label="zan-settings-about-" + tag)
-      debug_assert(faults.length() == 0, "\{tag}: Settings' glass must stay within 45% of the window with no fault: \{faults.join("; ")}")
-      if h == 800.0 {
-        let (pane_foot, row_foot) = about_feet(tw, tag)
-        debug_assert(row_foot + 24.0 <= pane_foot + 0.5, "\{tag}: About shows whole over its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})")
+      for state in ["up-to-date", "ready", "error"] {
+        id += 1
+        let tag = (if dark { "dark" } else { "light" }) + " " + state
+        // 1. A desktop window with room for the dialog's whole height: About ends above the pane's foot.
+        let t = about_open(id, dark, state, 1280.0, 900.0)
+        let (pane_foot, row_foot) = about_feet(t, tag)
+        guard t.rect_of("License") is Some((_, ly, _, lh)) else { panic("missing License row") }
+        let top = ly + lh / 2.0 - 22.0
+        let mut cards = 0
+        for card in t.drawn() {
+          if card.y == top && card.y + card.h == row_foot && card.clips && card.radius == 12.0 {
+            cards += 1
+            debug_assert(card.h == 179.0, "four 44pt rows and three 1pt separators")
+            let mut rules = 0
+            for n in t.semantics() {
+              if n.role == view::Role::Separator && n.rect.0 == card.x && n.rect.2 == card.w && n.rect.3 == 1.0 && n.rect.1 > top && n.rect.1 < row_foot { rules += 1 }
+            }
+            debug_assert(rules == 3, "a full-width rule between each two of License, Source, Open-Source Notices and Report an Issue")
+          }
+        }
+        debug_assert(cards == 1, "License, Source, Open-Source Notices and Report an Issue share one 12pt rounded card")
+        debug_assert(
+          row_foot + 24.0 <= pane_foot + 0.5,
+          "\{tag}: About's last row must show whole with its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})",
+        )
+        let scrolled = t.scroll_all_to_end()
+        t.run_for(400.0)
+        t.draw()
+        let (_, row_foot_end) = about_feet(t, tag + " scrolled")
+        debug_assert(
+          row_foot_end == row_foot,
+          "\{tag}: About must have nothing to scroll in its default dialog (\{scrolled} scroller(s) tried, row foot \{row_foot} -> \{row_foot_end})",
+        )
+        lg::assert_apple_ui(t, label="zan-settings-about-" + tag)
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-settings-about-" + tag)
+        t.dispose()
       }
-      tw.dispose()
     }
-  }
+
+    // 2. A window too short for it (480pt): the pane scrolls, and its end shows the last row over the same margin.
+    let ts = about_open(18790, false, "up-to-date", 1040.0, 480.0)
+    let (short_pane_foot, before) = about_feet(ts, "480pt window")
+    debug_assert(before > short_pane_foot, "480pt window: About runs past the pane's foot before scrolling (row foot \{before}, pane foot \{short_pane_foot})")
+    let _ = ts.scroll_all_to_end()
+    ts.run_for(400.0)
+    ts.draw()
+    let (_, after) = about_feet(ts, "480pt window scrolled")
+    debug_assert(
+      (after + 24.0 - short_pane_foot).abs() <= 0.5,
+      "480pt window: scrolled to its end, About's last row stands 24pt over the pane's foot (row foot \{after}, pane foot \{short_pane_foot})",
+    )
+    // (the dialog fills most of a 480pt window, as every Settings test in a small window allows)
+    lg::assert_apple_ui(ts, label="zan-settings-about-short", allow_large_overlay=true)
+    ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-settings-about-short")
+    ts.dispose()
+
+    // 3. Common laptop heights (720, 768, 800pt): the dialog's glass stays within the default 45% of the window with
+    // no fault (its height yields to the window, About scrolling if it must), and an 800pt window still shows About whole.
+    for h in [720.0, 768.0, 800.0] {
+      for dark in [false, true] {
+        let tag = "1280x\{h} " + (if dark { "dark" } else { "light" })
+        let tw = about_open(18791, dark, "up-to-date", 1280.0, h)
+        let faults = lg::audit_glass(tw, label="zan-settings-about-" + tag)
+        debug_assert(faults.length() == 0, "\{tag}: Settings' glass must stay within 45% of the window with no fault: \{faults.join("; ")}")
+        if h == 800.0 {
+          let (pane_foot, row_foot) = about_feet(tw, tag)
+          debug_assert(row_foot + 24.0 <= pane_foot + 0.5, "\{tag}: About shows whole over its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})")
+        }
+        tw.dispose()
+      }
+    }
+  })
 }
 
 /// Whether the search capsule is lit as the focus's home (raised, its hairline drawn) in the last frame: what a focus
@@ -147,66 +149,68 @@ fn about_filter_ring(t : ui::Tester) -> Bool {
 }
 
 test "Settings opened at About leaves the search field alone (no focus, ring, or IME caret; Tab reaches it first, Escape closes); opened at large it has the focus; its ring is always its real focus" {
-  // 1. Opened at a section someone asked for ("Check for Updates" opens About): nothing lit on the search field.
-  let calls : Array[String] = []
-  let t = about_open(18795, false, "up-to-date", 1280.0, 900.0, calls=calls)
-  let filter = fn() -> ui::SemNode { t.get(view::Role::TextField, label="Filter Settings") }
-  debug_assert(!filter().focused, "opened at About: the search field must not take the focus")
-  debug_assert(!about_filter_ring(t) && !about_filter_lit(t), "opened at About: the search field must not draw its focus ring or be lit")
-  let (_, _, aw, ah) = t.ime_rect()
-  debug_assert(aw == 0.0 && ah == 0.0, "opened at About: no caret is given to the host's input method (w=\{aw} h=\{ah})")
-  t.type_text("zz")
-  debug_assert(filter().value == "", "opened at About: stray typing must not land in the search field, got '\{filter().value}'")
-  lg::assert_apple_ui(t, label="zan-settings-about-unfocused")
+  with_zan_test_globals(fn() {
+    // 1. Opened at a section someone asked for ("Check for Updates" opens About): nothing lit on the search field.
+    let calls : Array[String] = []
+    let t = about_open(18795, false, "up-to-date", 1280.0, 900.0, calls=calls)
+    let filter = fn() -> ui::SemNode { t.get(view::Role::TextField, label="Filter Settings") }
+    debug_assert(!filter().focused, "opened at About: the search field must not take the focus")
+    debug_assert(!about_filter_ring(t) && !about_filter_lit(t), "opened at About: the search field must not draw its focus ring or be lit")
+    let (_, _, aw, ah) = t.ime_rect()
+    debug_assert(aw == 0.0 && ah == 0.0, "opened at About: no caret is given to the host's input method (w=\{aw} h=\{ah})")
+    t.type_text("zz")
+    debug_assert(filter().value == "", "opened at About: stray typing must not land in the search field, got '\{filter().value}'")
+    lg::assert_apple_ui(t, label="zan-settings-about-unfocused")
 
-  // The keyboard still reaches everything: Tab goes to the search field first, and then it is lit and takes the keys.
-  t.tab()
-  t.run_for(300.0)
-  t.draw()
-  debug_assert(filter().focused && about_filter_ring(t), "the first Tab lands on the search field, which shows its ring")
-  let (_, _, iw, ih) = t.ime_rect()
-  debug_assert(iw == 2.0 && ih > 0.0, "the focused search field gives the host's input method its caret")
-  t.type_text("mit")
-  debug_assert(filter().value == "mit", "typing goes into the focused search field, got '\{filter().value}'")
+    // The keyboard still reaches everything: Tab goes to the search field first, and then it is lit and takes the keys.
+    t.tab()
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(filter().focused && about_filter_ring(t), "the first Tab lands on the search field, which shows its ring")
+    let (_, _, iw, ih) = t.ime_rect()
+    debug_assert(iw == 2.0 && ih > 0.0, "the focused search field gives the host's input method its caret")
+    t.type_text("mit")
+    debug_assert(filter().value == "mit", "typing goes into the focused search field, got '\{filter().value}'")
 
-  // Picking a section with the pointer leaves the keys with the field (a press beside a field does not take them).
-  t.click(view::Role::Button, label="Shortcuts")
-  t.draw()
-  debug_assert(
-    filter().focused && !about_filter_ring(t) && about_filter_lit(t),
-    "after picking Shortcuts the search field still has the focus, lit with its caret; the ring is the keyboard's, and the pointer moved last",
-  )
-  t.type_text("x")
-  debug_assert(filter().value == "mitx", "typing after picking a section still goes into the search field, got '\{filter().value}'")
+    // Picking a section with the pointer leaves the keys with the field (a press beside a field does not take them).
+    t.click(view::Role::Button, label="Shortcuts")
+    t.draw()
+    debug_assert(
+      filter().focused && !about_filter_ring(t) && about_filter_lit(t),
+      "after picking Shortcuts the search field still has the focus, lit with its caret; the ring is the keyboard's, and the pointer moved last",
+    )
+    t.type_text("x")
+    debug_assert(filter().value == "mitx", "typing after picking a section still goes into the search field, got '\{filter().value}'")
 
-  // The focus moved on: no ring, no caret for the host's input method.
-  t.tab()
-  t.run_for(300.0)
-  t.draw()
-  debug_assert(!filter().focused, "Tab moves the focus off the search field")
-  debug_assert(!about_filter_ring(t), "a search field without the focus must not draw its focus ring")
-  let (_, _, ow, oh) = t.ime_rect()
-  debug_assert(ow == 0.0 && oh == 0.0, "a search field without the focus gives the host's input method no caret (w=\{ow} h=\{oh})")
-  t.dispose()
+    // The focus moved on: no ring, no caret for the host's input method.
+    t.tab()
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(!filter().focused, "Tab moves the focus off the search field")
+    debug_assert(!about_filter_ring(t), "a search field without the focus must not draw its focus ring")
+    let (_, _, ow, oh) = t.ime_rect()
+    debug_assert(ow == 0.0 && oh == 0.0, "a search field without the focus gives the host's input method no caret (w=\{ow} h=\{oh})")
+    t.dispose()
 
-  // 2. Opened at About, Escape closes Settings at once (nothing typed, nothing focused to swallow it).
-  let esc_calls : Array[String] = []
-  let te = about_open(18796, false, "up-to-date", 1280.0, 900.0, calls=esc_calls)
-  esc_calls.clear()
-  te.key(ui::key_escape)
-  debug_assert(esc_calls.contains("overlayClose:{}"), "opened at About: Escape closes Settings, host was asked: " + esc_calls.join(","))
-  te.dispose()
+    // 2. Opened at About, Escape closes Settings at once (nothing typed, nothing focused to swallow it).
+    let esc_calls : Array[String] = []
+    let te = about_open(18796, false, "up-to-date", 1280.0, 900.0, calls=esc_calls)
+    esc_calls.clear()
+    te.key(ui::key_escape)
+    debug_assert(esc_calls.contains("overlayClose:{}"), "opened at About: Escape closes Settings, host was asked: " + esc_calls.join(","))
+    te.dispose()
 
-  // 3. Opened at large (Cmd+, or the menu: scope "all", on General): the search field has the focus, ready to type.
-  let ta = about_open(18797, false, "up-to-date", 1280.0, 900.0, ov_scope="all")
-  let all_filter = fn() -> ui::SemNode { ta.get(view::Role::TextField, label="Filter Settings") }
-  debug_assert(
-    all_filter().focused && about_filter_lit(ta) && !about_filter_ring(ta),
-    "opened at large: the search field has the focus, lit with its caret, and no ring (the keyboard did not bring it there)",
-  )
-  ta.type_text("theme")
-  debug_assert(all_filter().value == "theme", "opened at large: typing filters at once, got '\{all_filter().value}'")
-  ta.dispose()
+    // 3. Opened at large (Cmd+, or the menu: scope "all", on General): the search field has the focus, ready to type.
+    let ta = about_open(18797, false, "up-to-date", 1280.0, 900.0, ov_scope="all")
+    let all_filter = fn() -> ui::SemNode { ta.get(view::Role::TextField, label="Filter Settings") }
+    debug_assert(
+      all_filter().focused && about_filter_lit(ta) && !about_filter_ring(ta),
+      "opened at large: the search field has the focus, lit with its caret, and no ring (the keyboard did not bring it there)",
+    )
+    ta.type_text("theme")
+    debug_assert(all_filter().value == "theme", "opened at large: typing filters at once, got '\{all_filter().value}'")
+    ta.dispose()
+  })
 }
 
 /// A new Settings session (`seq`) sent to the window `t` draws while its Settings is already open, settled.
@@ -217,166 +221,168 @@ fn about_resend(t : ui::Tester, store : SidebarStore, ov_scope : String, seq : I
 }
 
 test "An open Settings follows each new session's focus rule both ways: About -> at large gives the search field the focus, at large -> About takes it away (focus, ring, IME caret, where typing goes)" {
-  // 1. Open at About, then the Settings shortcut asks for Settings at large in the same open window, then back.
-  let calls : Array[String] = []
-  let store = SidebarStore::new(18801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-  t.draw()
-  about_resend(t, store, "about", 1)
-  let filter = fn() -> ui::SemNode { t.get(view::Role::TextField, label="Filter Settings") }
-  debug_assert(!filter().focused, "session 1 (About): the search field has no focus")
+  with_zan_test_globals(fn() {
+    // 1. Open at About, then the Settings shortcut asks for Settings at large in the same open window, then back.
+    let calls : Array[String] = []
+    let store = SidebarStore::new(18801, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    t.draw()
+    about_resend(t, store, "about", 1)
+    let filter = fn() -> ui::SemNode { t.get(view::Role::TextField, label="Filter Settings") }
+    debug_assert(!filter().focused, "session 1 (About): the search field has no focus")
 
-  about_resend(t, store, "all", 2)
-  debug_assert(filter().focused, "About -> at large: the new session gives the search field the focus")
-  debug_assert(about_filter_lit(t) && !about_filter_ring(t), "About -> at large: the focused search field is lit, with no ring")
-  let (_, _, iw, ih) = t.ime_rect()
-  debug_assert(iw == 2.0 && ih > 0.0, "About -> at large: the host's input method is given the field's caret (w=\{iw} h=\{ih})")
-  t.type_text("theme")
-  debug_assert(filter().value == "theme", "About -> at large: typing filters at once, got '\{filter().value}'")
+    about_resend(t, store, "all", 2)
+    debug_assert(filter().focused, "About -> at large: the new session gives the search field the focus")
+    debug_assert(about_filter_lit(t) && !about_filter_ring(t), "About -> at large: the focused search field is lit, with no ring")
+    let (_, _, iw, ih) = t.ime_rect()
+    debug_assert(iw == 2.0 && ih > 0.0, "About -> at large: the host's input method is given the field's caret (w=\{iw} h=\{ih})")
+    t.type_text("theme")
+    debug_assert(filter().value == "theme", "About -> at large: typing filters at once, got '\{filter().value}'")
 
-  // A refresh of the same session (same `seq`, its update status changed) leaves the focus where the person put it.
-  t.tab()
-  t.run_for(300.0)
-  t.draw()
-  let moved_to = match t.focused() {
-    Some(n) => n.label
-    None => "none"
-  }
-  debug_assert(!filter().focused && moved_to != "none", "at large: Tab moved the focus off the search field (to '\{moved_to}')")
-  store.apply_snapshot(parse_snapshot_json(about_snapshot(false, "ready", ov_scope="all", seq=2)))
-  t.run_for(300.0)
-  t.draw()
-  let kept_at = match t.focused() {
-    Some(n) => n.label
-    None => "none"
-  }
-  debug_assert(
-    kept_at == moved_to && !filter().focused && filter().value == "theme",
-    "at large, same seq refreshed: the focus stays on '\{moved_to}' and the filter keeps its words (focus '\{kept_at}', filter '\{filter().value}')",
-  )
-
-  about_resend(t, store, "about", 3)
-  debug_assert(!filter().focused, "at large -> About: the new session takes the focus off the search field")
-  debug_assert(!about_filter_ring(t) && !about_filter_lit(t), "at large -> About: the search field draws no focus ring and is not lit")
-  let (_, _, ow, oh) = t.ime_rect()
-  debug_assert(ow == 0.0 && oh == 0.0, "at large -> About: no caret is left with the host's input method (w=\{ow} h=\{oh})")
-  debug_assert(filter().value == "", "at large -> About: the new session starts with an empty filter, got '\{filter().value}'")
-  t.type_text("zz")
-  debug_assert(filter().value == "", "at large -> About: typing must not filter About, got '\{filter().value}'")
-  debug_assert(t.find("Source") is Some(_), "at large -> About: About is shown, unfiltered")
-  // (the keyboard still reaches the field: the first Tab lands on it)
-  t.tab()
-  t.run_for(300.0)
-  t.draw()
-  debug_assert(filter().focused && about_filter_ring(t), "at large -> About: the first Tab lands on the search field")
-  // (and a refresh of this same About session does not take the focus the person just gave the field)
-  store.apply_snapshot(parse_snapshot_json(about_snapshot(false, "ready", ov_scope="about", seq=3)))
-  t.run_for(300.0)
-  t.draw()
-  debug_assert(filter().focused && about_filter_ring(t), "About, same seq refreshed: the search field keeps the focus the person gave it")
-  lg::assert_apple_ui(t, label="zan-settings-session-focus")
-
-  // A session that replaces Settings with Ctrl+T gives the focus to that overlay's field, never back to the
-  // search field of the Settings that is going.
-  store.apply_snapshot(parse_snapshot_json(cmdt_caret_snapshot(false, seq=4)))
-  t.run_for(450.0)
-  t.draw()
-  let now_focused = match t.focused() {
-    Some(n) => n.label
-    None => "none"
-  }
-  debug_assert(now_focused == "Address Bar", "Settings -> Ctrl+T: the Ctrl+T field has the focus, got '\{now_focused}'")
-  t.type_text("q")
-  debug_assert(store.overlay_query_field.text() == "q", "Settings -> Ctrl+T: typing goes into the Ctrl+T field, got '\{store.overlay_query_field.text()}'")
-  t.dispose()
-
-  // 2. At large -> About, then Escape: Settings closes at once (no field holds the key).
-  let esc_calls : Array[String] = []
-  let es = SidebarStore::new(18802, fn(m, p) { esc_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
-  let te = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, es) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-  te.draw()
-  about_resend(te, es, "all", 1)
-  debug_assert(te.get(view::Role::TextField, label="Filter Settings").focused, "session 1 (at large): the search field has the focus")
-  about_resend(te, es, "about", 2)
-  debug_assert(!te.get(view::Role::TextField, label="Filter Settings").focused, "at large -> About: focus off the search field")
-  esc_calls.clear()
-  te.key(ui::key_escape)
-  debug_assert(esc_calls.contains("overlayClose:{}"), "at large -> About: Escape closes Settings, host was asked: " + esc_calls.join(","))
-  te.dispose()
-
-  // 3. Settings at large replaced by Ctrl+T, closed, then opened at About: the search field stays unlit (no focus
-  // asked of it while it was going is handed to it as it comes back).
-  let hs = SidebarStore::new(18803, fn(_, _) { () }, fn(_, _, _, _) { () })
-  let th = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, hs) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-  th.draw()
-  about_resend(th, hs, "all", 1)
-  hs.apply_snapshot(parse_snapshot_json(cmdt_caret_snapshot(false, seq=2)))
-  th.run_for(450.0)
-  th.draw()
-  hs.apply_snapshot(parse_snapshot_json(about_snapshot(false, "up-to-date", seq=2, open=false)))
-  th.run_for(450.0)
-  th.draw()
-  about_resend(th, hs, "about", 3)
-  debug_assert(!th.get(view::Role::TextField, label="Filter Settings").focused, "at large -> Ctrl+T -> closed -> About: the search field has no focus")
-  debug_assert(!about_filter_ring(th), "at large -> Ctrl+T -> closed -> About: the search field draws no ring")
-  let (_, _, hw, hh) = th.ime_rect()
-  debug_assert(hw == 0.0 && hh == 0.0, "at large -> Ctrl+T -> closed -> About: no caret for the host's input method (w=\{hw} h=\{hh})")
-  th.dispose()
-
-  // 4. The focus on a section's button (Tab from the search field) when the About session arrives, in the wide
-  // and the narrow (strip) layout: the new session takes the focus to the dialog itself, so Enter does not press
-  // the old button (back to General) and the first Tab lands on the search field.
-  let mut bid = 18810
-  for w in [1280.0, 480.0] {
-    bid += 1
-    let bs = SidebarStore::new(bid, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let tb = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, bs) }, w=w, h=900.0, theme=lg::ui_theme)
-    tb.draw()
-    about_resend(tb, bs, "all", 1)
-    tb.tab()
-    tb.run_for(300.0)
-    tb.draw()
-    let on_button = match tb.focused() {
+    // A refresh of the same session (same `seq`, its update status changed) leaves the focus where the person put it.
+    t.tab()
+    t.run_for(300.0)
+    t.draw()
+    let moved_to = match t.focused() {
       Some(n) => n.label
       None => "none"
     }
-    debug_assert(on_button == "General", "\{w}pt, at large: Tab from the search field lands on General, got '\{on_button}'")
-    about_resend(tb, bs, "about", 2)
-    let after = match tb.focused() {
+    debug_assert(!filter().focused && moved_to != "none", "at large: Tab moved the focus off the search field (to '\{moved_to}')")
+    store.apply_snapshot(parse_snapshot_json(about_snapshot(false, "ready", ov_scope="all", seq=2)))
+    t.run_for(300.0)
+    t.draw()
+    let kept_at = match t.focused() {
       Some(n) => n.label
       None => "none"
     }
-    debug_assert(after == "Settings", "\{w}pt, at large (focus on General) -> About: the focus goes to the dialog itself, got '\{after}'")
-    debug_assert(tb.find("Source") is Some(_), "\{w}pt: About is shown")
-    tb.key(ui::key_enter)
-    tb.run_for(300.0)
-    tb.draw()
-    debug_assert(tb.find("Source") is Some(_), "\{w}pt: Enter after the About session must not press General and leave About")
-    tb.tab()
-    tb.run_for(300.0)
-    tb.draw()
     debug_assert(
-      tb.get(view::Role::TextField, label="Filter Settings").focused,
-      "\{w}pt: the first Tab after the About session lands on the search field",
+      kept_at == moved_to && !filter().focused && filter().value == "theme",
+      "at large, same seq refreshed: the focus stays on '\{moved_to}' and the filter keeps its words (focus '\{kept_at}', filter '\{filter().value}')",
     )
-    tb.dispose()
-  }
 
-  // 5. Settings at About (the focus on the dialog) replaced by Tab Search: the Settings that is going must not take
-  // the focus the new overlay's field was given.
-  let ks = SidebarStore::new(18820, fn(_, _) { () }, fn(_, _, _, _) { () })
-  // (`corners_held=false`, as other overlay tests in sidebar_test.pion build theirs: Tab Search rows' favicon
-  // corners are not this test's matter)
-  let tk = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ks) }, w=1280.0, h=900.0, theme=lg::ui_theme, corners_held=false)
-  tk.draw()
-  about_resend(tk, ks, "about", 1)
-  ks.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
-  tk.run_for(450.0)
-  tk.draw()
-  debug_assert(ks.tab_search_field.focused(), "Settings at About -> Tab Search: the Tab Search field has the focus")
-  tk.type_text("do")
-  debug_assert(ks.tab_search_field.text() == "do", "Settings at About -> Tab Search: typing goes into Tab Search, got '\{ks.tab_search_field.text()}'")
-  tk.dispose()
+    about_resend(t, store, "about", 3)
+    debug_assert(!filter().focused, "at large -> About: the new session takes the focus off the search field")
+    debug_assert(!about_filter_ring(t) && !about_filter_lit(t), "at large -> About: the search field draws no focus ring and is not lit")
+    let (_, _, ow, oh) = t.ime_rect()
+    debug_assert(ow == 0.0 && oh == 0.0, "at large -> About: no caret is left with the host's input method (w=\{ow} h=\{oh})")
+    debug_assert(filter().value == "", "at large -> About: the new session starts with an empty filter, got '\{filter().value}'")
+    t.type_text("zz")
+    debug_assert(filter().value == "", "at large -> About: typing must not filter About, got '\{filter().value}'")
+    debug_assert(t.find("Source") is Some(_), "at large -> About: About is shown, unfiltered")
+    // (the keyboard still reaches the field: the first Tab lands on it)
+    t.tab()
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(filter().focused && about_filter_ring(t), "at large -> About: the first Tab lands on the search field")
+    // (and a refresh of this same About session does not take the focus the person just gave the field)
+    store.apply_snapshot(parse_snapshot_json(about_snapshot(false, "ready", ov_scope="about", seq=3)))
+    t.run_for(300.0)
+    t.draw()
+    debug_assert(filter().focused && about_filter_ring(t), "About, same seq refreshed: the search field keeps the focus the person gave it")
+    lg::assert_apple_ui(t, label="zan-settings-session-focus")
+
+    // A session that replaces Settings with Ctrl+T gives the focus to that overlay's field, never back to the
+    // search field of the Settings that is going.
+    store.apply_snapshot(parse_snapshot_json(cmdt_caret_snapshot(false, seq=4)))
+    t.run_for(450.0)
+    t.draw()
+    let now_focused = match t.focused() {
+      Some(n) => n.label
+      None => "none"
+    }
+    debug_assert(now_focused == "Address Bar", "Settings -> Ctrl+T: the Ctrl+T field has the focus, got '\{now_focused}'")
+    t.type_text("q")
+    debug_assert(store.overlay_query_field.text() == "q", "Settings -> Ctrl+T: typing goes into the Ctrl+T field, got '\{store.overlay_query_field.text()}'")
+    t.dispose()
+
+    // 2. At large -> About, then Escape: Settings closes at once (no field holds the key).
+    let esc_calls : Array[String] = []
+    let es = SidebarStore::new(18802, fn(m, p) { esc_calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let te = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, es) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    te.draw()
+    about_resend(te, es, "all", 1)
+    debug_assert(te.get(view::Role::TextField, label="Filter Settings").focused, "session 1 (at large): the search field has the focus")
+    about_resend(te, es, "about", 2)
+    debug_assert(!te.get(view::Role::TextField, label="Filter Settings").focused, "at large -> About: focus off the search field")
+    esc_calls.clear()
+    te.key(ui::key_escape)
+    debug_assert(esc_calls.contains("overlayClose:{}"), "at large -> About: Escape closes Settings, host was asked: " + esc_calls.join(","))
+    te.dispose()
+
+    // 3. Settings at large replaced by Ctrl+T, closed, then opened at About: the search field stays unlit (no focus
+    // asked of it while it was going is handed to it as it comes back).
+    let hs = SidebarStore::new(18803, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let th = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, hs) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+    th.draw()
+    about_resend(th, hs, "all", 1)
+    hs.apply_snapshot(parse_snapshot_json(cmdt_caret_snapshot(false, seq=2)))
+    th.run_for(450.0)
+    th.draw()
+    hs.apply_snapshot(parse_snapshot_json(about_snapshot(false, "up-to-date", seq=2, open=false)))
+    th.run_for(450.0)
+    th.draw()
+    about_resend(th, hs, "about", 3)
+    debug_assert(!th.get(view::Role::TextField, label="Filter Settings").focused, "at large -> Ctrl+T -> closed -> About: the search field has no focus")
+    debug_assert(!about_filter_ring(th), "at large -> Ctrl+T -> closed -> About: the search field draws no ring")
+    let (_, _, hw, hh) = th.ime_rect()
+    debug_assert(hw == 0.0 && hh == 0.0, "at large -> Ctrl+T -> closed -> About: no caret for the host's input method (w=\{hw} h=\{hh})")
+    th.dispose()
+
+    // 4. The focus on a section's button (Tab from the search field) when the About session arrives, in the wide
+    // and the narrow (strip) layout: the new session takes the focus to the dialog itself, so Enter does not press
+    // the old button (back to General) and the first Tab lands on the search field.
+    let mut bid = 18810
+    for w in [1280.0, 480.0] {
+      bid += 1
+      let bs = SidebarStore::new(bid, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let tb = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, bs) }, w=w, h=900.0, theme=lg::ui_theme)
+      tb.draw()
+      about_resend(tb, bs, "all", 1)
+      tb.tab()
+      tb.run_for(300.0)
+      tb.draw()
+      let on_button = match tb.focused() {
+        Some(n) => n.label
+        None => "none"
+      }
+      debug_assert(on_button == "General", "\{w}pt, at large: Tab from the search field lands on General, got '\{on_button}'")
+      about_resend(tb, bs, "about", 2)
+      let after = match tb.focused() {
+        Some(n) => n.label
+        None => "none"
+      }
+      debug_assert(after == "Settings", "\{w}pt, at large (focus on General) -> About: the focus goes to the dialog itself, got '\{after}'")
+      debug_assert(tb.find("Source") is Some(_), "\{w}pt: About is shown")
+      tb.key(ui::key_enter)
+      tb.run_for(300.0)
+      tb.draw()
+      debug_assert(tb.find("Source") is Some(_), "\{w}pt: Enter after the About session must not press General and leave About")
+      tb.tab()
+      tb.run_for(300.0)
+      tb.draw()
+      debug_assert(
+        tb.get(view::Role::TextField, label="Filter Settings").focused,
+        "\{w}pt: the first Tab after the About session lands on the search field",
+      )
+      tb.dispose()
+    }
+
+    // 5. Settings at About (the focus on the dialog) replaced by Tab Search: the Settings that is going must not take
+    // the focus the new overlay's field was given.
+    let ks = SidebarStore::new(18820, fn(_, _) { () }, fn(_, _, _, _) { () })
+    // (`corners_held=false`, as other overlay tests in sidebar_test.pion build theirs: Tab Search rows' favicon
+    // corners are not this test's matter)
+    let tk = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, ks) }, w=1280.0, h=900.0, theme=lg::ui_theme, corners_held=false)
+    tk.draw()
+    about_resend(tk, ks, "about", 1)
+    ks.apply_overlay_only(OverlayState::{ open: true, seq: 2, intent: "command", ov_scope: "tabs", initial_query: "" })
+    tk.run_for(450.0)
+    tk.draw()
+    debug_assert(ks.tab_search_field.focused(), "Settings at About -> Tab Search: the Tab Search field has the focus")
+    tk.type_text("do")
+    debug_assert(ks.tab_search_field.text() == "do", "Settings at About -> Tab Search: typing goes into Tab Search, got '\{ks.tab_search_field.text()}'")
+    tk.dispose()
+  })
 }
 
 fn about_selected_face_y(t : ui::Tester, dark : Bool) -> Double {
@@ -391,53 +397,55 @@ fn about_selected_face_y(t : ui::Tester, dark : Bool) -> Double {
 }
 
 test "Settings opened directly at About aligns the sidebar selected capsule with About on the first frame and at rest (Light+Dark)" {
-  let mut id = 18850
-  for dark in [false, true] {
-    let tag = if dark { "dark" } else { "light" }
+  with_zan_test_globals(fn() {
+    let mut id = 18850
+    for dark in [false, true] {
+      let tag = if dark { "dark" } else { "light" }
 
-    // Case A: closed -> opened directly at scope="about" (real menu / Check for Updates flow).
-    id += 1
-    let store_a = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
-    let ta = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_a) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-    ta.draw()
-    store_a.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="about", seq=1, open=true)))
-    ta.frame(ms=16.0)
-    let (_, ay_first, _, _) = ta.get(view::Role::Button, label="About").rect
-    let face_first = about_selected_face_y(ta, dark)
-    debug_assert(
-      face_first >= 0.0 && (face_first - ay_first).abs() <= 1.0,
-      "\{tag} open-from-closed first frame: selected capsule y=\{face_first} must align with About row y=\{ay_first}",
-    )
-    ta.run_for(300.0)
-    ta.draw()
-    let (_, ay_rest, _, _) = ta.get(view::Role::Button, label="About").rect
-    let face_rest = about_selected_face_y(ta, dark)
-    debug_assert(
-      face_rest >= 0.0 && (face_rest - ay_rest).abs() <= 0.5,
-      "\{tag} open-from-closed at rest: selected capsule y=\{face_rest} must align with About row y=\{ay_rest}",
-    )
-    ta.dispose()
+      // Case A: closed -> opened directly at scope="about" (real menu / Check for Updates flow).
+      id += 1
+      let store_a = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let ta = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_a) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      ta.draw()
+      store_a.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="about", seq=1, open=true)))
+      ta.frame(ms=16.0)
+      let (_, ay_first, _, _) = ta.get(view::Role::Button, label="About").rect
+      let face_first = about_selected_face_y(ta, dark)
+      debug_assert(
+        face_first >= 0.0 && (face_first - ay_first).abs() <= 1.0,
+        "\{tag} open-from-closed first frame: selected capsule y=\{face_first} must align with About row y=\{ay_first}",
+      )
+      ta.run_for(300.0)
+      ta.draw()
+      let (_, ay_rest, _, _) = ta.get(view::Role::Button, label="About").rect
+      let face_rest = about_selected_face_y(ta, dark)
+      debug_assert(
+        face_rest >= 0.0 && (face_rest - ay_rest).abs() <= 0.5,
+        "\{tag} open-from-closed at rest: selected capsule y=\{face_rest} must align with About row y=\{ay_rest}",
+      )
+      ta.dispose()
 
-    // Case B: mounted while snapshot is already open at scope="about".
-    id += 1
-    let store_b = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
-    store_b.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="about", seq=1, open=true)))
-    let tb = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_b) }, w=1280.0, h=900.0, theme=lg::ui_theme)
-    tb.frame(ms=16.0)
-    let (_, by_first, _, _) = tb.get(view::Role::Button, label="About").rect
-    let b_face_first = about_selected_face_y(tb, dark)
-    debug_assert(
-      b_face_first >= 0.0 && (b_face_first - by_first).abs() <= 1.0,
-      "\{tag} initial-mount first frame: selected capsule y=\{b_face_first} must align with About row y=\{by_first}",
-    )
-    tb.run_for(300.0)
-    tb.draw()
-    let (_, by_rest, _, _) = tb.get(view::Role::Button, label="About").rect
-    let b_face_rest = about_selected_face_y(tb, dark)
-    debug_assert(
-      b_face_rest >= 0.0 && (b_face_rest - by_rest).abs() <= 0.5,
-      "\{tag} initial-mount at rest: selected capsule y=\{b_face_rest} must align with About row y=\{by_rest}",
-    )
-    tb.dispose()
-  }
+      // Case B: mounted while snapshot is already open at scope="about".
+      id += 1
+      let store_b = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+      store_b.apply_snapshot(parse_snapshot_json(about_snapshot(dark, "up-to-date", ov_scope="about", seq=1, open=true)))
+      let tb = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store_b) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+      tb.frame(ms=16.0)
+      let (_, by_first, _, _) = tb.get(view::Role::Button, label="About").rect
+      let b_face_first = about_selected_face_y(tb, dark)
+      debug_assert(
+        b_face_first >= 0.0 && (b_face_first - by_first).abs() <= 1.0,
+        "\{tag} initial-mount first frame: selected capsule y=\{b_face_first} must align with About row y=\{by_first}",
+      )
+      tb.run_for(300.0)
+      tb.draw()
+      let (_, by_rest, _, _) = tb.get(view::Role::Button, label="About").rect
+      let b_face_rest = about_selected_face_y(tb, dark)
+      debug_assert(
+        b_face_rest >= 0.0 && (b_face_rest - by_rest).abs() <= 0.5,
+        "\{tag} initial-mount at rest: selected capsule y=\{b_face_rest} must align with About row y=\{by_rest}",
+      )
+      tb.dispose()
+    }
+  })
 }

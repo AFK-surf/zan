@@ -1,0 +1,73 @@
+import "lg"
+import "shell_ui"
+import "signals"
+import "test_state"
+import "ui"
+
+/// The app override is separate from Invar's override. Favicon fixtures own
+/// their named profile scopes, so removing those scopes preserves other data.
+fn with_zan_test_globals(run : () -> Unit, favicon_scopes~ : Array[String] = []) -> Unit {
+  let appearance = zan_theme_override.untracked()
+  test_state::isolated(run, restore=fn() {
+    for ns in favicon_scopes { shell_ui::shell_site_icons_clear_scope(ns) }
+    zan_theme_override.set(appearance)
+  })
+}
+
+test "shared test state restores inherited, explicit light and explicit dark appearance" {
+  with_zan_test_globals(fn() {
+    zan_theme_override.set("dark")
+    for before in [None, Some(false), Some(true)] {
+      lg::set_dark(before)
+      with_zan_test_globals(fn() {
+        lg::set_dark(Some(before != Some(true)))
+        zan_theme_override.set("light")
+      })
+      debug_assert(lg::dark_override() == before, "scope must restore the exact override")
+      debug_assert(zan_theme_override.untracked() == "dark", "scope must restore Zan's override")
+    }
+  })
+}
+
+test "shared test state releases only the favicon scopes owned by each fixture" {
+  with_zan_test_globals(fn() {
+    shell_ui::shell_site_icon_put_scoped("p:test-outer", "outer.test", "outer-fixture", "outer".to_bytes())
+    with_zan_test_globals(fn() {
+      shell_ui::shell_site_icon_put_scoped("p:test-inner", "inner.test", "inner-fixture", "inner".to_bytes())
+      debug_assert(shell_ui::shell_site_icon_known_scoped("p:test-inner", "inner.test"), "inner fixture must be cached")
+    }, favicon_scopes=["p:test-inner"])
+    debug_assert(!shell_ui::shell_site_icon_known_scoped("p:test-inner", "inner.test"), "inner fixture must be released")
+    debug_assert(shell_ui::shell_site_icon_known_scoped("p:test-outer", "outer.test"), "outer fixture must survive")
+  }, favicon_scopes=["p:test-inner", "p:test-outer"])
+}
+
+fn with_zan_test_signal_checks(run : () -> Unit) -> Unit {
+  test_state::isolated(fn() {
+    let calls : Array[String] = []
+    signals::fanout_limit.v = 37
+    signals::on_fanout.v = Some(fn(_, _) { calls.push("fanout") })
+    signals::on_untracked_read.v = Some(fn(_) { calls.push("untracked") })
+    signals::on_effect_in_view.v = Some(fn(_) { calls.push("effect") })
+    run()
+    debug_assert(signals::fanout_limit.v == 37, "the caller's fan-out limit must survive")
+    calls.clear()
+    if signals::on_fanout.v is Some(fanout) { fanout(None, 38) }
+    if signals::on_untracked_read.v is Some(untracked) { untracked(signals::ReactiveNode::{ id: -1, gen: 0 }) }
+    if signals::on_effect_in_view.v is Some(effect) { effect("") }
+    debug_assert(calls == ["fanout", "untracked", "effect"], "the caller's check callbacks must survive")
+  })
+}
+
+test "reading and restoring test state preserves the caller's signal checks" {
+  with_zan_test_signal_checks(fn() {
+    let _ = lg::dark_override()
+  })
+  with_zan_test_signal_checks(fn() {
+    test_state::isolated(fn() {
+      debug_assert(signals::fanout_limit.v == 37, "the nested scope must inherit the caller's check")
+      let t = ui::Tester::tree(fn(_) { () }, fanout_limit=64)
+      debug_assert(signals::fanout_limit.v == 64, "the nested Tester must install its own fan-out limit")
+      t.dispose()
+    })
+  })
+}
