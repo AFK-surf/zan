@@ -1,22 +1,86 @@
-// Zen's `downloads-button` in the sidebar's foot, beside the Library: one press opens the Downloads page, and the
-// foot keeps every control whole, apart and readable from the narrowest sidebar (160pt) to a wide one.
+// Zen's `downloads-button` in the sidebar's foot, beside the Library: while anything downloads it carries a thin
+// progress line; a press opens the recent downloads above it, each with its state, its bytes and what can be done
+// with it, and All Downloads at the end. The foot keeps every control whole and apart from 160pt to 320pt.
 
 import "lg"
 import "ui"
 import "view"
 
-fn fd_snapshot() -> SidebarSnapshot {
+fn fd_snapshot(downloads~ : String = "") -> SidebarSnapshot {
+  let dl = if downloads == "" { "" } else { ",\"downloads\":" + downloads }
   parse_snapshot_json(
-    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-c\",\"name\":\"Media\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"sp-a\"}]}",
+    "{\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-a\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-a\",\"name\":\"Main\",\"profileId\":\"Default\"},{\"id\":\"sp-b\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-c\",\"name\":\"Media\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\",\"spaceId\":\"sp-a\"}]" + dl + "}",
   )
 }
 
-test "sidebar foot: Downloads opens the Downloads page in one press, beside the Library, whole and apart at 160/240/320pt" {
+fn fd_item(id : Int64, name : String, state : String, got : Int64, total : Int64, percent : Int, can_open~ : Bool = false, paused~ : Bool = false) -> String {
+  "{\"id\":\{id},\"filename\":\"\{name}\",\"url\":\"https://dl.example/\{name}\",\"state\":\"\{state}\",\"receivedBytes\":\{got},\"totalBytes\":\{total},\"percent\":\{percent},\"canOpen\":\{can_open},\"isPaused\":\{paused}}"
+}
+
+/// The four kinds of row: running at 42%, paused, finished (openable), cancelled; and one interrupted.
+fn fd_four(aggregate~ : Int = 42) -> String {
+  let items = [
+    fd_item(42L, "Zan-Setup-0.4.8-win32-x64.exe", "in_progress", 68000000L, 164887776L, 41),
+    fd_item(41L, "dataset-2026-q4.parquet", "in_progress", 68000000L, 164887776L, 41, paused=true),
+    fd_item(40L, "Quarterly Report.pdf", "complete", 2621440L, 2621440L, 100, can_open=true),
+    fd_item(39L, "photos-archive.zip", "cancelled", 1048576L, 9437184L, 11),
+    fd_item(38L, "broken-link.dmg", "interrupted", 0L, -1L, -1),
+  ]
+  "{\"activeCount\":2,\"aggregatePercent\":\{aggregate},\"items\":[" + items.join(",") + "]}"
+}
+
+fn fd_words(t : ui::Tester) -> String {
+  let out = StringBuilder()
+  out.write_string("|")
+  for w in t.drawn_words_found() {
+    let (_, _, _, txt, _) = w
+    out.write_string(txt + "|")
+  }
+  out.to_string()
+}
+
+fn fd_tester(store : SidebarStore, w : Double) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+}
+
+fn fd_audit(t : ui::Tester, label : String) -> Unit {
+  debug_assert(t.contrast_faults().length() == 0, label + " light contrast: " + t.contrast_faults().join("; "))
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label + " light")
+  lg::assert_apple_ui(t, label=label + " light")
+  lg::set_dark(Some(true))
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(t.contrast_faults().length() == 0, label + " dark contrast: " + t.contrast_faults().join("; "))
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=label + " dark")
+  lg::assert_apple_ui(t, label=label + " dark")
+  lg::set_dark(Some(false))
+  t.draw()
+  debug_assert(t.fanout_faults().length() == 0, label + ": no signal feeds more than 64: " + t.fanout_faults().join("; "))
+}
+
+test "downloads: the state line says each download's state and bytes" {
+  let it = DownloadItem::{ id: 42L, filename: "a", state: "in_progress", received_bytes: 68000000L, total_bytes: 164887776L, percent: 41, can_open: false, is_paused: false }
+  debug_assert(zan_dl_status(it) == "41% · 64.8 MB / 157.2 MB", zan_dl_status(it))
+  debug_assert(zan_dl_status(DownloadItem::{ ..it, is_paused: true }) == "Paused · 64.8 MB / 157.2 MB", "paused")
+  debug_assert(zan_dl_status(it, compact=true) == "41% · 64.8/157.2 MB", "compact")
+  debug_assert(zan_dl_status(DownloadItem::{ ..it, received_bytes: 900000L }, compact=true) == "41% · 879 KB / 157.2 MB", "compact, mixed units")
+  debug_assert(zan_dl_status(DownloadItem::{ ..it, percent: -1, total_bytes: -1L }) == "Downloading · 64.8 MB", "unknown size")
+  debug_assert(zan_dl_status(DownloadItem::{ ..it, state: "complete", received_bytes: 164887776L }) == "Completed · 157.2 MB", "complete")
+  debug_assert(zan_dl_status(DownloadItem::{ ..it, state: "interrupted" }) == "Interrupted", "interrupted")
+  debug_assert(zan_dl_status(DownloadItem::{ ..it, state: "cancelled" }) == "Cancelled", "cancelled")
+  // The snapshot's `downloads`, and the empty one when the host sends none.
+  let s = fd_snapshot(downloads=fd_four())
+  debug_assert(s.downloads.active_count == 2 && s.downloads.aggregate_percent == 42 && s.downloads.items.length() == 5, "parsed")
+  debug_assert(s.downloads.items[0].total_bytes == 164887776L && s.downloads.items[1].is_paused && s.downloads.items[2].can_open, "fields")
+  debug_assert(fd_snapshot().downloads == DownloadsState::empty(), "none sent: empty")
+}
+
+test "sidebar foot: Downloads sits beside the Library, whole and apart at 160/240/320pt, and shows progress only while downloading" {
   for w in [160.0, 240.0, 320.0] {
     let calls : Array[String] = []
-    let store = SidebarStore::new(5301, fn(m : String, p : String) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let store = SidebarStore::new(5301, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
     store.apply_snapshot(fd_snapshot())
-    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=w, h=720.0, theme=lg::ui_theme)
+    let t = fd_tester(store, w)
     t.draw()
     // Library, Downloads, the Spaces (as many as fit, else More Spaces), Create New: left to right, none over another.
     let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Library").rect
@@ -36,25 +100,214 @@ test "sidebar foot: Downloads opens the Downloads page in one press, beside the 
       }
     }
     debug_assert(spaces >= 2, "\{w}pt: the foot still shows the Spaces (saw \{spaces})")
-    debug_assert(t.contrast_faults().length() == 0, "\{w}pt light contrast: " + t.contrast_faults().join("; "))
-    lg::assert_apple_ui(t, label="foot downloads \{w} light")
-    lg::set_dark(Some(true))
-    t.draw()
-    debug_assert(t.contrast_faults().length() == 0, "\{w}pt dark contrast: " + t.contrast_faults().join("; "))
-    lg::assert_apple_ui(t, label="foot downloads \{w} dark")
-    lg::set_dark(Some(false))
-    t.draw()
+    debug_assert(t.query(view::Role::ProgressBar, label="Downloading") is None, "\{w}pt: idle, no progress line")
+    fd_audit(t, "foot idle \{w}")
 
-    calls.clear()
-    t.click(view::Role::Button, label="Downloads")
+    // Downloading at 42%: a progress line under the glyph, inside the button; unknown size: no number.
+    store.apply_snapshot(fd_snapshot(downloads=fd_four()))
     t.draw()
-    debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "\{w}pt: one press opens Downloads, no menu: " + calls.join(","))
-    debug_assert(store.context_menu_kind.get() == "", "\{w}pt: no menu opens")
-    // And by its accessibility action (VoiceOver / UIA), the same one call.
-    calls.clear()
-    t.act(view::Role::Button, view::Action::Activate, label="Downloads")
+    let bar = t.get(view::Role::ProgressBar, label="Downloading")
+    let (bx, by, bw, bh) = bar.rect
+    debug_assert(bar.value == "42%" && bar.range == Some((0.0, 42.0, 100.0)), "\{w}pt: says 42%, got '\{bar.value}'")
+    debug_assert(bx >= dx && bx + bw <= dx + dw && by >= dy + dh / 2.0 && by + bh <= dy + dh, "\{w}pt: the line lies in the button's lower half (\{bx},\{by} \{bw}x\{bh})")
+    fd_audit(t, "foot 42% \{w}")
+    store.apply_snapshot(fd_snapshot(downloads=fd_four(aggregate=-1)))
     t.draw()
-    debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "\{w}pt: Downloads by its action: " + calls.join(","))
+    t.run_for(300.0)
+    let unknown = t.get(view::Role::ProgressBar, label="Downloading")
+    debug_assert(unknown.value == "" && unknown.range is None, "\{w}pt: unknown size says no percent and no range")
+    fd_audit(t, "foot unknown \{w}")
     t.dispose()
   }
+}
+
+test "downloads popover: empty, it says so; All Downloads opens the Downloads page; Escape, the scrim and a second press close it" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(5302, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(fd_snapshot())
+  let t = fd_tester(store, 240.0)
+  t.draw()
+  calls.clear()
+  t.click(view::Role::Button, label="Downloads")
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(store.context_menu_kind.get() == "downloads" && calls.length() == 0, "a press opens the popover and sends nothing: " + calls.join(","))
+  debug_assert(fd_words(t).contains("|No recent downloads|"), "empty state: " + fd_words(t))
+  let (_, foot_y, _, _) = t.get(view::Role::Button, label="Downloads").rect
+  let (_, ay, _, ah) = t.get(view::Role::Button, label="All Downloads").rect
+  debug_assert(ay + ah <= foot_y - 6.0 && ay + ah >= foot_y - 40.0, "the card ends just above the button (All Downloads ends at \{ay + ah}, button at \{foot_y})")
+  fd_audit(t, "popover empty")
+  t.click(view::Role::Button, label="All Downloads")
+  t.draw()
+  debug_assert(calls == ["executeCommand:{\"command\":\"openDownloads\"}"], "All Downloads: " + calls.join(","))
+  debug_assert(store.context_menu_kind.get() == "", "All Downloads closes the popover")
+
+  t.click(view::Role::Button, label="Downloads")
+  t.draw()
+  t.click(view::Role::Button, label="Downloads")
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "second press closes")
+  t.act(view::Role::Button, view::Action::Activate, label="Downloads")
+  t.draw()
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "Escape closes")
+  t.act(view::Role::Button, view::Action::Activate, label="Downloads")
+  t.draw()
+  t.act(view::Role::Button, view::Action::Activate, label="Dismiss Context Menu")
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "the scrim closes")
+  t.dispose()
+}
+
+test "downloads popover: each row's state and actions send the host's five calls, whole from 180pt to 320pt" {
+  for w in [180.0, 240.0, 320.0] {
+    let calls : Array[String] = []
+    let store = SidebarStore::new(5303, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+    store.apply_snapshot(fd_snapshot(downloads=fd_four()))
+    let t = fd_tester(store, w)
+    t.draw()
+    t.click(view::Role::Button, label="Downloads")
+    t.draw()
+    t.run_for(200.0)
+    let text = fd_words(t)
+    let sizes = if w < 220.0 { "64.8/157.2 MB" } else { "64.8 MB / 157.2 MB" }
+    for s in ["41% · " + sizes, "Paused · " + sizes, "Completed · 2.5 MB", "Cancelled", "Interrupted"] {
+      debug_assert(text.contains("|" + s + "|"), "\{w}pt: shows '\{s}': " + text)
+    }
+    // Every row's buttons lie whole inside the window, none over another, beside the row's text.
+    let (_, foot_y, _, _) = t.get(view::Role::Button, label="Downloads").rect
+    let names = ["Pause Zan-Setup-0.4.8-win32-x64.exe", "Cancel Zan-Setup-0.4.8-win32-x64.exe", "Resume dataset-2026-q4.parquet", "Cancel dataset-2026-q4.parquet", "Show Quarterly Report.pdf in Folder", "Quarterly Report.pdf", "All Downloads"]
+    for name in names {
+      let (x, y, bw, bh) = t.get(view::Role::Button, label=name).rect
+      debug_assert(x >= 8.0 && x + bw <= w - 8.0 && y >= 8.0 && y + bh <= foot_y - 6.0 && bw >= 24.0, "\{w}pt: '\{name}' whole above the foot (\{x},\{y} \{bw}x\{bh})")
+    }
+    let (px, _, pw, _) = t.get(view::Role::Button, label="Pause Zan-Setup-0.4.8-win32-x64.exe").rect
+    let (cx, _, _, _) = t.get(view::Role::Button, label="Cancel Zan-Setup-0.4.8-win32-x64.exe").rect
+    debug_assert(px + pw <= cx, "\{w}pt: Pause then Cancel, apart")
+    // Rows that cannot be opened are not buttons, and carry no actions.
+    for name in ["photos-archive.zip", "broken-link.dmg", "Zan-Setup-0.4.8-win32-x64.exe"] {
+      debug_assert(t.query(view::Role::Button, label=name) is None, "\{w}pt: '\{name}' is not pressable")
+    }
+    debug_assert(t.query(view::Role::Button, has="photos-archive.zip") is None, "\{w}pt: a cancelled row has no actions")
+    // No label is cut so short it says nothing: each name keeps at least its first few letters.
+    for d in t.drawn_words_found() {
+      let (r, _, _, txt, _) = d
+      if txt.starts_with("41%") || txt.starts_with("Paused") || txt.starts_with("Completed") || txt == "All Downloads" {
+        let (ink_w, _) = ui::host_words_measure(txt, r.words_look, -1.0, 1.0)
+        debug_assert(r.w >= ink_w, "\{w}pt: '\{txt}' whole at \{w}pt (allotted=\{r.w} full=\{ink_w})")
+      }
+    }
+    fd_audit(t, "popover rows \{w}")
+
+    let press = fn(label : String) -> String {
+      calls.clear()
+      if store.context_menu_kind.get() != "downloads" {
+        t.click(view::Role::Button, label="Downloads")
+        t.draw()
+      }
+      t.click(view::Role::Button, label=label)
+      t.draw()
+      calls.join(",")
+    }
+    debug_assert(press("Pause Zan-Setup-0.4.8-win32-x64.exe") == "pauseDownload:{\"id\":42}", "\{w}pt pause")
+    debug_assert(press("Cancel Zan-Setup-0.4.8-win32-x64.exe") == "cancelDownload:{\"id\":42}", "\{w}pt cancel")
+    debug_assert(press("Resume dataset-2026-q4.parquet") == "resumeDownload:{\"id\":41}", "\{w}pt resume")
+    debug_assert(store.context_menu_kind.get() == "downloads", "\{w}pt: Pause/Resume/Cancel keep the popover open")
+    debug_assert(press("Show Quarterly Report.pdf in Folder") == "showDownloadInFolder:{\"id\":40}", "\{w}pt folder")
+    debug_assert(store.context_menu_kind.get() == "", "\{w}pt: Show in Folder closes it")
+    debug_assert(press("Quarterly Report.pdf") == "openDownloadItem:{\"id\":40}", "\{w}pt open")
+    debug_assert(store.context_menu_kind.get() == "", "\{w}pt: opening a download closes it")
+    // By accessibility action too.
+    t.click(view::Role::Button, label="Downloads")
+    t.draw()
+    calls.clear()
+    t.act(view::Role::Button, view::Action::Activate, label="Cancel dataset-2026-q4.parquet")
+    t.draw()
+    debug_assert(calls == ["cancelDownload:{\"id\":41}"], "\{w}pt: Cancel by its action: " + calls.join(","))
+    // A finished download whose file is gone (canOpen false) is not opened by a press on its row.
+    store.apply_snapshot(fd_snapshot(downloads="{\"activeCount\":0,\"aggregatePercent\":-1,\"items\":[" + fd_item(40L, "Quarterly Report.pdf", "complete", 2621440L, 2621440L, 100) + "]}"))
+    t.draw()
+    debug_assert(store.context_menu_kind.get() == "downloads", "\{w}pt: a new snapshot keeps the popover open")
+    debug_assert(t.query(view::Role::Button, label="Quarterly Report.pdf") is None, "\{w}pt: a gone file's row is not pressable")
+    debug_assert(t.query(view::Role::Button, label="Show Quarterly Report.pdf in Folder") is Some(_), "\{w}pt: but still shows its folder")
+    t.dispose()
+  }
+}
+
+test "downloads popover: an id past 2^31 reaches the host whole, and a shorter window keeps the card above the button" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(5305, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  let big = [
+    fd_item(4294967295L, "max.bin", "in_progress", 1048576L, 2097152L, 50),
+    fd_item(2147483648L, "past.pdf", "complete", 2621440L, 2621440L, 100, can_open=true),
+    fd_item(2147483647L, "edge.pdf", "complete", 2621440L, 2621440L, 100, can_open=true),
+  ]
+  store.apply_snapshot(fd_snapshot(downloads="{\"activeCount\":1,\"aggregatePercent\":50,\"items\":[" + big.join(",") + "]}"))
+  debug_assert(store.downloads.untracked().items[1].id == 2147483648L, "parsed whole")
+  let t = fd_tester(store, 240.0)
+  t.draw()
+  let press = fn(label : String) -> String {
+    calls.clear()
+    if store.context_menu_kind.get() != "downloads" { t.click(view::Role::Button, label="Downloads"); t.draw() }
+    t.click(view::Role::Button, label=label)
+    t.draw()
+    calls.join(",")
+  }
+  debug_assert(press("past.pdf") == "openDownloadItem:{\"id\":2147483648}", "2^31 opened whole: " + calls.join(","))
+  debug_assert(press("edge.pdf") == "openDownloadItem:{\"id\":2147483647}", "2^31-1")
+  debug_assert(press("Show past.pdf in Folder") == "showDownloadInFolder:{\"id\":2147483648}", "folder")
+  debug_assert(press("Pause max.bin") == "pauseDownload:{\"id\":4294967295}", "pause at 2^32-1")
+  debug_assert(press("Cancel max.bin") == "cancelDownload:{\"id\":4294967295}", "cancel at 2^32-1")
+  store.apply_snapshot(fd_snapshot(downloads="{\"activeCount\":1,\"aggregatePercent\":50,\"items\":[" + fd_item(4294967295L, "max.bin", "in_progress", 1048576L, 2097152L, 50, paused=true) + "]}"))
+  t.draw()
+  debug_assert(press("Resume max.bin") == "resumeDownload:{\"id\":4294967295}", "resume at 2^32-1")
+
+  // Open with five rows at 240x720, then the window shrinks to 180x470 (and back): the card ends above the button.
+  store.apply_snapshot(fd_snapshot(downloads=fd_four()))
+  t.draw()
+  if store.context_menu_kind.get() != "downloads" { t.click(view::Role::Button, label="Downloads"); t.draw() }
+  for size in [(180.0, 470.0), (240.0, 360.0), (320.0, 720.0)] {
+    let (w, h) = size
+    t.resize(w, h)
+    t.draw()
+    t.run_for(200.0)
+    debug_assert(store.context_menu_kind.get() == "downloads", "\{w}x\{h}: still open")
+    let (_, foot_y, _, _) = t.get(view::Role::Button, label="Downloads").rect
+    let (_, ay, _, ah) = t.get(view::Role::Button, label="All Downloads").rect
+    debug_assert(ay >= 8.0 && ay + ah <= foot_y - 6.0 && ay + ah >= foot_y - 40.0, "\{w}x\{h}: All Downloads (\{ay}..\{ay + ah}) just above the button at \{foot_y}")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="resized \{w}x\{h}")
+    debug_assert(t.scroll_faults().length() == 0, "\{w}x\{h}: " + t.scroll_faults().join("; "))
+  }
+  t.dispose()
+}
+
+test "downloads popover: keys open it on its first row, Tab moves along the actions, Escape gives the focus back to the button" {
+  let calls : Array[String] = []
+  let store = SidebarStore::new(5304, fn(m : String, p : String) { if m != "setFrameColor" { calls.push(m + ":" + p) } }, fn(_, _, _, _) { () })
+  store.apply_snapshot(fd_snapshot(downloads=fd_four()))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=720.0, platform=3, keys=3, theme=lg::ui_theme, fanout_limit=64)
+  t.draw()
+  t.act(view::Role::Button, view::Action::Focus, label="Downloads")
+  t.draw()
+  t.key(ui::key_code_enter)
+  t.draw()
+  t.run_for(200.0)
+  debug_assert(store.context_menu_kind.get() == "downloads", "Enter opens it")
+  let first = match t.focused() { Some(n) => n.label, None => "" }
+  debug_assert(first == "Pause Zan-Setup-0.4.8-win32-x64.exe", "the focus is on the first row's first action, got '\{first}'")
+  t.tab()
+  t.draw()
+  let second = match t.focused() { Some(n) => n.label, None => "" }
+  debug_assert(second == "Cancel Zan-Setup-0.4.8-win32-x64.exe", "Tab moves to Cancel, got '\{second}'")
+  calls.clear()
+  t.key(ui::key_code_enter)
+  t.draw()
+  debug_assert(calls == ["cancelDownload:{\"id\":42}"], "Enter on Cancel: " + calls.join(","))
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(store.context_menu_kind.get() == "", "Escape closes")
+  let back = match t.focused() { Some(n) => n.label, None => "" }
+  debug_assert(back == "Downloads", "the focus is back on Downloads, got '\{back}'")
+  t.dispose()
 }

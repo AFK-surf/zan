@@ -177,6 +177,33 @@ pub fn UpdateStatusState::empty() -> UpdateStatusState {
   }
 }
 
+/// One of the host's recent downloads (`downloads.items[]`): `state` is "in_progress", "complete",
+/// "interrupted" or "cancelled"; `percent` is -1 while the total size is unknown.
+#derive(Eq)
+pub struct DownloadItem {
+  pub id : Int64
+  pub filename : String
+  pub state : String
+  pub received_bytes : Int64
+  pub total_bytes : Int64
+  pub percent : Int
+  pub can_open : Bool
+  pub is_paused : Bool
+}
+
+/// The host's `downloads`: how many run, their joint percent (-1 unknown) and the recent ones,
+/// running first, at most 12.
+#derive(Eq)
+pub struct DownloadsState {
+  pub active_count : Int
+  pub aggregate_percent : Int
+  pub items : Array[DownloadItem]
+}
+
+pub fn DownloadsState::empty() -> DownloadsState {
+  DownloadsState::{ active_count: 0, aggregate_percent: -1, items: [] }
+}
+
 #derive(Eq)
 pub struct SidebarSnapshot {
   pub window_id : String
@@ -203,6 +230,7 @@ pub struct SidebarSnapshot {
   pub omnibox_matches : Array[OmniMatchItem]
   pub extensions : Array[ExtensionItem]
   pub update_status : UpdateStatusState
+  pub downloads : DownloadsState
   pub profiles : Array[ProfileItem]
   pub spaces : Array[SpaceItem]
   pub favorites : Array[FavoriteItem]
@@ -238,6 +266,7 @@ pub fn SidebarSnapshot::empty() -> SidebarSnapshot {
     omnibox_matches: [],
     extensions: [],
     update_status: UpdateStatusState::empty(),
+    downloads: DownloadsState::empty(),
     profiles: [],
     spaces: [],
     favorites: [],
@@ -1077,6 +1106,43 @@ fn sj_parse_extensions(j : SnapJson) -> Array[ExtensionItem] {
   out
 }
 
+fn sj_parse_downloads(j : SnapJson) -> DownloadsState {
+  if !sj_eat(j, 123) { sj_skip_value(j, 0); return DownloadsState::empty() }
+  let mut active_count = 0
+  let mut aggregate_percent = -1
+  let items : Array[DownloadItem] = []
+  let mut of = true
+  while sj_next_key(j, of) {
+    of = false
+    if sj_key_eq(j, "activeCount") { active_count = sj_read_int(j, 0) }
+    else if sj_key_eq(j, "aggregatePercent") { aggregate_percent = sj_read_int(j, -1) }
+    else if sj_key_eq(j, "items") && sj_eat(j, 91) {
+      let mut af = true
+      while sj_next_elem(j, af) {
+        af = false
+        if !sj_eat(j, 123) { sj_skip_value(j, 0); continue }
+        let mut it = DownloadItem::{ id: 0L, filename: "", state: "", received_bytes: 0L, total_bytes: -1L, percent: -1, can_open: false, is_paused: false }
+        let mut kf = true
+        while sj_next_key(j, kf) {
+          kf = false
+          if sj_key_eq(j, "id") { it = DownloadItem::{ ..it, id: sj_read_int64(j, 0L) } }
+          else if sj_key_eq(j, "filename") { it = DownloadItem::{ ..it, filename: sj_read_str(j, "") } }
+          else if sj_key_eq(j, "state") { it = DownloadItem::{ ..it, state: sj_read_str(j, "") } }
+          else if sj_key_eq(j, "receivedBytes") { it = DownloadItem::{ ..it, received_bytes: sj_read_int64(j, 0L) } }
+          else if sj_key_eq(j, "totalBytes") { it = DownloadItem::{ ..it, total_bytes: sj_read_int64(j, -1L) } }
+          else if sj_key_eq(j, "percent") { it = DownloadItem::{ ..it, percent: sj_read_int(j, -1) } }
+          else if sj_key_eq(j, "canOpen") { it = DownloadItem::{ ..it, can_open: sj_read_bool(j, false) } }
+          else if sj_key_eq(j, "isPaused") { it = DownloadItem::{ ..it, is_paused: sj_read_bool(j, false) } }
+          else { sj_skip_value(j, 0) }
+        }
+        if it.id > 0L && items.length() < 12 { items.push(it) }
+      }
+    }
+    else { sj_skip_value(j, 0) }
+  }
+  DownloadsState::{ active_count, aggregate_percent, items }
+}
+
 fn sj_parse_update_status(j : SnapJson) -> UpdateStatusState {
   if !sj_eat(j, 123) { sj_skip_value(j, 0); return UpdateStatusState::empty() }
   let mut state = "idle"
@@ -1152,6 +1218,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
   let mut omnibox_matches : Array[OmniMatchItem] = []
   let mut extensions : Array[ExtensionItem] = []
   let mut update_status = UpdateStatusState::empty()
+  let mut downloads = DownloadsState::empty()
   let mut profiles : Array[ProfileItem] = []
   let mut spaces : Array[SpaceItem] = []
   let mut favorites : Array[FavoriteItem] = []
@@ -1203,6 +1270,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     }
     else if sj_key_eq(j, "extensions") { extensions = sj_parse_extensions(j) }
     else if sj_key_eq(j, "updateStatus") { update_status = sj_parse_update_status(j) }
+    else if sj_key_eq(j, "downloads") { downloads = sj_parse_downloads(j) }
     else if sj_key_eq(j, "profiles") { profiles = sj_parse_profiles(j) }
     else if sj_key_eq(j, "spaces") { spaces = sj_parse_spaces(j) }
     else if sj_key_eq(j, "favorites") { favorites = sj_parse_favorites(j) }
@@ -1236,7 +1304,7 @@ pub fn parse_snapshot_packet(raw : String) -> SnapshotPacket {
     dark_mode, has_dark_mode, active_tab_id, active_url, active_security_level, can_go_back, can_go_forward,
     top_toolbar_visible, sidebar_expand_on_hover, split_active, sidebar_width,
     top_inset, leading_inset, overlay, omnibox_seq, omnibox_query, omnibox_matches,
-    extensions, update_status, profiles, spaces, favorites, folders,
+    extensions, update_status, downloads, profiles, spaces, favorites, folders,
     archived_total_count: if has_archived_total { archived_total } else { archived_tabs.length() },
     archived_tabs, tabs,
   })
@@ -1465,6 +1533,7 @@ pub struct SidebarStore {
   pub ntp_surface_active : signals::Ref[Bool]
   pub ntp_reset_epoch : signals::Signal[Int]
   pub update_status : signals::Signal[UpdateStatusState]
+  pub downloads : signals::Signal[DownloadsState]
   pub last_overlay_seq : signals::Ref[Int]
   pub overlay_profile_id : signals::Ref[String]
   pub overlay_query_field : ui::Field
@@ -1575,6 +1644,7 @@ pub fn SidebarStore::new(
     ntp_surface_active: signals::ref_new(false),
     ntp_reset_epoch: signals::signal(0),
     update_status: signals::signal(UpdateStatusState::empty()),
+    downloads: signals::signal(DownloadsState::empty()),
     last_overlay_seq: signals::ref_new(-1),
     overlay_profile_id: signals::ref_new(""),
     overlay_query_field: ui::Field::new(),
@@ -2476,7 +2546,8 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
     } else if ctx_kind == "fitem" && ctx_id.starts_with("fitem:") {
       self.folder_item_signals.contains(ctx_id)
     } else {
-      false
+      // (the recent downloads stay open while the host passes on each download's progress)
+      ctx_kind == "downloads"
     }
     if !still_exists {
       self.close_context_menu()
@@ -2563,6 +2634,9 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
   }
   if self.update_status.untracked() != snap.update_status {
     self.update_status.set(snap.update_status)
+  }
+  if self.downloads.untracked() != snap.downloads {
+    self.downloads.set(snap.downloads)
   }
   if snap.sidebar_width >= 0 {
     self.sidebar_occupies_space.set(snap.sidebar_width > 0)

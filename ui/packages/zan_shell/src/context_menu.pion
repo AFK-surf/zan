@@ -59,6 +59,10 @@ pub fn build_context_menu_surface(
         if kind == "app" {
           return if raw_y < 8.0 { 8.0 } else { raw_y }
         }
+        // (the recent downloads end just above the button, whose top is the anchor up from the window's foot)
+        if kind == "downloads" {
+          return zan_dl_card_top(store, h + raw_y)
+        }
         let max_top = if h - est_h - 8.0 > 8.0 { h - est_h - 8.0 } else { 8.0 }
         if raw_y < 8.0 { 8.0 } else if raw_y > max_top { max_top } else { raw_y }
       }
