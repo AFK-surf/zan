@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,21 @@ import (
 	"github.com/AFK-surf/zan/updater/internal/manifest"
 	"github.com/AFK-surf/zan/updater/internal/state"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type firstReadBody struct {
+	io.ReadCloser
+	once   *sync.Once
+	notify chan<- struct{}
+}
+
+func (b *firstReadBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.notify) })
+	return b.ReadCloser.Read(p)
+}
 
 func TestDownloadVerifiedReportsProgressThroughStatus(t *testing.T) {
 	half := make([]byte, 256*1024)
@@ -28,18 +45,45 @@ func TestDownloadVerifiedReportsProgressThroughStatus(t *testing.T) {
 	sum := sha256.Sum256(body)
 	total := int64(len(body))
 
+	firstRead := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(half)
 		w.(http.Flusher).Flush()
-		// Longer than progressInterval, so the second half is reported apart from the first.
-		time.Sleep(2 * progressInterval)
+		// Wait until downloadVerified starts reading the body (after os.CreateTemp
+		// and progressWriter initialization) before sleeping past progressInterval.
+		select {
+		case <-firstRead:
+		case <-r.Context().Done():
+			return
+		}
+		timer := time.NewTimer(2 * progressInterval)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
 		_, _ = w.Write(half)
 	}))
 	defer srv.Close()
 
 	var seen []state.UpdateStatus
 	onProgress := downloadStatus(func(st state.UpdateStatus) { seen = append(seen, st) }, "0.4.0", "delta", total)
-	path, err := downloadVerified(context.Background(), srv.Client(), srv.URL, "releases/0.4.0/x.zdelta", hex.EncodeToString(sum[:]), total, true, onProgress)
+	httpClient := *srv.Client()
+	baseTransport := httpClient.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	var signalOnce sync.Once
+	httpClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := baseTransport.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		resp.Body = &firstReadBody{ReadCloser: resp.Body, once: &signalOnce, notify: firstRead}
+		return resp, nil
+	})
+	path, err := downloadVerified(context.Background(), &httpClient, srv.URL, "releases/0.4.0/x.zdelta", hex.EncodeToString(sum[:]), total, true, onProgress)
 	if err != nil {
 		t.Fatal(err)
 	}
