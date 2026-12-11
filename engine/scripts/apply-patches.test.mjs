@@ -19,8 +19,9 @@ const ALREADY_PATCHED_STUBS = {
   "base/check.cc": "// ZAN_RELEASE_DUMP_SEVERITY\n",
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
-  "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_switches"\n',
-  "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_CRASH_BUBBLE_V2\n",
+  "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:crash_recovery"\n',
+  "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_RECOVERY_PROMPTS_V3\n",
+  "chrome/browser/ui/startup/startup_browser_creator_impl.cc": "// ZAN_NATIVE_CRASH_STARTUP\n",
   "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc": "// ZAN_VTS_MEMBER_BROWSER_V7\n",
   "chrome/browser/ui/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/browser_command_controller.cc": "// ZAN_SHORTCUT_INTERCEPT_V2\n",
@@ -485,41 +486,50 @@ test("apply-patches.mjs upgrades Windows compact topbar V3 -> V7 cleanly", () =>
   }
 });
 
-test("apply-patches.mjs suppresses and acknowledges crash bubble across cold, main-patched, and V1-patched infobar_utils.cc", () => {
+test("apply-patches.mjs suppresses native crash recovery prompts across supported infobar inputs", () => {
   const coldInfobar = `
 #include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"
 
-void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
+void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app, bool is_post_crash_launch) {
   if (!google_apis::HasAPIKeyConfigured()) {
     GoogleApiKeysInfoBarDelegate::Create();
   }
   const bool should_display_bubble =
       !is_web_app && HasPendingUncleanExit(browser->GetProfile());
+  if (base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {
+    ShowRestoreInfoBar();
+  }
 }
 `;
   const mainPatchedInfobar = `
 #include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 
-void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
+void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app, bool is_post_crash_launch) {
   if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR
     GoogleApiKeysInfoBarDelegate::Create();
   }
   const bool should_display_bubble =
       !is_web_app && HasPendingUncleanExit(browser->GetProfile());
+  if (base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {
+    ShowRestoreInfoBar();
+  }
 }
 `;
   const v1PatchedInfobar = `
 #include "chrome/browser/ui/startup/google_api_keys_infobar_delegate.h"
 #include "chrome/browser/ui/zan/zan_switches.h"
 
-void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
+void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app, bool is_post_crash_launch) {
   if (!zan::IsShellEnabled() && !google_apis::HasAPIKeyConfigured()) {  // ZAN_SUPPRESS_API_KEYS_INFOBAR
     GoogleApiKeysInfoBarDelegate::Create();
   }
   const bool should_display_bubble =
       !is_web_app && !zan::IsShellEnabled() &&  // ZAN_SUPPRESS_CRASH_BUBBLE_V1
       HasPendingUncleanExit(browser->GetProfile());
+  if (base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {
+    ShowRestoreInfoBar();
+  }
 }
 `;
   const commonStubs = {
@@ -530,6 +540,13 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "components/os_crypt/common/keychain_password_mac.mm": "// ZAN_MAC_KEYCHAIN_SERVICE_NAME\n",
   };
+  const startup = "chrome/browser/ui/startup/startup_browser_creator_impl.cc";
+  commonStubs[startup] = `#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"
+  SessionRestore::BehaviorBitmask restore_options =
+      restore_tabbed_browser ? SessionRestore::RESTORE_BROWSER : 0;
+  BrowserWindowInterface* browser = RestoreOrCreateBrowser(
+      tabs, behavior, restore_options, process_startup, is_post_crash_launch);
+`;
   const outputs = [];
   for (const initial of [coldInfobar, mainPatchedInfobar, v1PatchedInfobar]) {
     const dir = createFixtureTree({
@@ -539,13 +556,12 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app) {
     try {
       runApply(dir);
       const out = fs.readFileSync(path.join(dir, "chrome/browser/ui/startup/infobar_utils.cc"), "utf8");
-      assert.ok(out.includes('#include "chrome/browser/sessions/exit_type_service.h"'));
-      assert.ok(out.includes('#include "chrome/browser/ui/zan/zan_switches.h"'));
       assert.ok(out.includes("ZAN_SUPPRESS_API_KEYS_INFOBAR"));
-      assert.ok(out.includes("ZAN_SUPPRESS_CRASH_BUBBLE_V2"));
       assert.ok(out.includes("zan::IsTopToolbarHiddenByDefault()"));
-      assert.ok(out.includes("ExitTypeService::GetInstanceForProfile(browser->GetProfile())"));
+      assert.ok(out.includes("!(zan_suppress_crash_bubble && is_post_crash_launch)"));
       assert.ok(out.includes("CreateCrashedLock()"));
+      const launch = fs.readFileSync(path.join(dir, startup), "utf8");
+      assert.match(launch, /PlanCrashStartup\([\s\S]+?SYNCHRONOUS_RESTORE;[\s\S]+?restore_options =[\s\S]+?RestoreOrCreateBrowser\(/);
       outputs.push(out);
 
       // Second pass is idempotent
