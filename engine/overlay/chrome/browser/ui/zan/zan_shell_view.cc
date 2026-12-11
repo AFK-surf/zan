@@ -19,6 +19,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+#include "chrome/browser/ui/views/frame/shadow_frame_view.h"
 #include "chrome/browser/ui/zan/zan_extensions_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
@@ -37,6 +38,7 @@
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/gfx/geometry/point.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/resize_area_delegate.h"
 #include "url/gurl.h"
@@ -263,18 +265,32 @@ void ZanShellView::SetCaptionWidthInset(int caption_width) {
   SyncInsets();
 }
 
+void ZanShellView::SetFlyoutLayoutActive(bool active, ShadowFrameView* shadow) {
+  if (flyout_layout_active_ != active) {
+    flyout_layout_active_ = active;
+    SetFlyoutCornerRadii(0, 0, shadow);
+  }
+}
+
 void ZanShellView::SetFlyoutCornerRadii(int top_radius_dip,
-                                        int bottom_radius_dip) {
-  const int clamped_top = top_radius_dip > 0 ? top_radius_dip : 0;
-  const int clamped_bottom = bottom_radius_dip > 0 ? bottom_radius_dip : 0;
-  if (flyout_top_corner_radius_dip_ == clamped_top &&
-      flyout_bottom_corner_radius_dip_ == clamped_bottom) {
+                                        int bottom_radius_dip,
+                                        ShadowFrameView* shadow) {
+  const auto radii =
+      FlyoutCardRadii(flyout_layout_active_, top_radius_dip, bottom_radius_dip);
+#if BUILDFLAG(IS_WIN)
+  if (shadow) {
+    shadow->SetShadowCornerRadii(
+        gfx::RoundedCornersF(radii.top, radii.top, radii.bottom, radii.bottom));
+  }
+#endif
+  if (flyout_top_corner_radius_dip_ == radii.top &&
+      flyout_bottom_corner_radius_dip_ == radii.bottom) {
     return;
   }
-  flyout_top_corner_radius_dip_ = clamped_top;
-  flyout_bottom_corner_radius_dip_ = clamped_bottom;
+  flyout_top_corner_radius_dip_ = radii.top;
+  flyout_bottom_corner_radius_dip_ = radii.bottom;
   if (invar_sidebar_) {
-    invar_sidebar_->SetFlyoutCornerRadii(clamped_top, clamped_bottom);
+    invar_sidebar_->SetFlyoutCornerRadii(radii.top, radii.bottom);
   }
 }
 

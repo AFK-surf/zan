@@ -152,6 +152,12 @@ void TestSidebarThreeStateAndOccupiedWidth() {
 
   // 6) Physical trailing corner extraction from CustomCornersBackground::GetRoundedCornerRadii()
   //    for asymmetric kTopCorner=-1 (12 DIP) vs kBottomCorner=-0.5 (6 DIP) in LTR & RTL:
+  const auto settled = zan::FlyoutCardRadii(true, 8, 8);
+  assert(settled.top == 12 && settled.bottom == 12);
+  const auto asymmetric = zan::FlyoutCardRadii(true, 18, 3);
+  assert(asymmetric.top == 18 && asymmetric.bottom == 12);
+  const auto docked_radii = zan::FlyoutCardRadii(false, 18, 12);
+  assert(docked_radii.top == 0 && docked_radii.bottom == 0);
   const auto ltr_asym = zan::SelectTrailingCornerRadiiDip(0.0, 12.0, 6.0, 0.0, /*is_rtl=*/false);
   assert(ltr_asym.top == 12 && ltr_asym.bottom == 6);
   const auto rtl_asym = zan::SelectTrailingCornerRadiiDip(12.0, 0.0, 0.0, 6.0, /*is_rtl=*/true);

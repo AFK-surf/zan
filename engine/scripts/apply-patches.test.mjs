@@ -34,7 +34,15 @@ const ALREADY_PATCHED_STUBS = {
   "tools/grit/grit/node/message.py": "# ZAN_UI_BRANDING_STRINGS\n",
 };
 
+const TABBED_LAYOUT_TARGET = `source_set("browser_view_tabbed_layout_impl") {
+  deps = []
+}
+
+source_set("browser_frame_view") {
+}`;
+
 const M159_FRAME_BUILD_GN = `
+${TABBED_LAYOUT_TARGET}
 source_set("frame") {
   deps = [
     "//chrome/browser/ui/web_applications",
@@ -785,6 +793,7 @@ void VerticalTabStripRegionView::AnimateExpandOnHover(bool expand) {
 `;
 
   const preUnit0FrameGn = `
+${TABBED_LAYOUT_TARGET}
 source_set("frame") {
   deps = [
     "//chrome/browser/ui/web_applications",
@@ -972,7 +981,7 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(outVts.includes("is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0);"));
       assert.ok(outVts.includes("card_rect.height(), r.y(), r.height(), win_rect.x(), win_rect.width(),"));
       assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive("));
-      assert.ok(outVts.includes("zan_shell->SetFlyoutCornerRadii(0, 0);"));
+      assert.ok(outVts.includes("zan_shell->SetFlyoutLayoutActive(false, shadow_frame());"));
       assert.ok(browserView.includes("ZAN_WAVE9_MEMBER_LAYOUT_V7"));
       assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_PREHANDLE_V2"));
       assert.ok(browserView.includes("ZAN_WIN_TOGGLE_SIDEBAR_ACCEL_V3"));
@@ -986,7 +995,7 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
       assert.ok(repeatIdx >= 0 && findIdx >= 0 && repeatIdx < findIdx,
         "repeat swallow MUST exist and run before FindCommandIdForAccelerator rejects non-repeatable commands");
       assert.ok(browserView.includes("zan_shell->flyout_layout_active()"));
-      assert.ok(browserView.includes("zan_shell->SetFlyoutCornerRadii(flyout_radii.top, flyout_radii.bottom);"));
+      assert.ok(browserView.includes("vertical_tab_strip_region_view_->shadow_frame());"));
       const exitFnStart = outVts.indexOf("void VerticalTabStripRegionView::HandleMouseExited() {");
       assert.ok(exitFnStart >= 0, "HandleMouseExited must exist");
       const exitFnEnd = outVts.indexOf("\n}", exitFnStart);

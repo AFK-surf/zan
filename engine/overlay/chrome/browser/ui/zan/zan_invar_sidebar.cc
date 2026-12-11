@@ -1469,16 +1469,10 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
         (state_controller_ && state_controller_->IsCollapsed()) ||
         flyout_top_corner_radius_dip_ > 0 ||
         flyout_bottom_corner_radius_dip_ > 0;
-    const int eff_top_r =
-        flyout_layout ? std::max(flyout_top_corner_radius_dip_,
-                                 kZanFlyoutMinCornerRadiusDip)
-                      : flyout_top_corner_radius_dip_;
-    const int eff_bottom_r =
-        flyout_layout ? std::max(flyout_bottom_corner_radius_dip_,
-                                 kZanFlyoutMinCornerRadiusDip)
-                      : flyout_bottom_corner_radius_dip_;
-    SyncInvarNativeViewBoundsPlatform(host_view_, native_view, eff_top_r,
-                                      eff_bottom_r, flyout_active);
+    SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
+                                      flyout_top_corner_radius_dip_,
+                                      flyout_bottom_corner_radius_dip_,
+                                      flyout_active);
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
