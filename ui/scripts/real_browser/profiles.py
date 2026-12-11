@@ -7,15 +7,18 @@ import plistlib
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
 import websocket
 
 from crashpad import environment, no_dumps, verify_handler
+from userdata import read, scratch, settle
 
 NAME = "BrowserProfile"
 RENAMED = "RenamedProfile"
+# The crash handler outlives the browser and writes any last dump in that time.
+# It was gone 0.02 s (macOS) to 0.3 s (Windows) after the browser when measured.
+WIND_DOWN = 2
 
 
 def until(description, observe, proc=None, seconds=15):
@@ -31,16 +34,10 @@ def until(description, observe, proc=None, seconds=15):
 
 
 def catalog(profile):
-    state = profile / "Local State"
-    try:
-        raw = state.read_text(encoding="utf8")
-    except FileNotFoundError:
-        return {}
-    except PermissionError as error:
-        # A concurrent Chromium preference write briefly denies opens on Windows.
-        # Every successful assertion also requires a positive retained profile.
-        if sys.platform != "win32" or getattr(error, "winerror", None) not in (None, 5, 32, 33):
-            raise
+    # A concurrent Chromium preference write briefly denies opens on Windows.
+    # Every successful assertion also requires a positive retained profile.
+    raw = read(profile / "Local State")
+    if raw is None:
         return {}
     return json.loads(raw).get("profile", {}).get("info_cache", {})
 
@@ -213,10 +210,12 @@ def launch(exe, profile, lib):
     with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=environment(profile)) as proc:
         ws = None
         browser = None
+        failed = True
         try:
-            until("DevToolsActivePort", lambda: endpoint.is_file() and
-                  len(endpoint.read_text().splitlines()) >= 2, proc)
-            port, route = endpoint.read_text().splitlines()[:2]
+            def address():
+                lines = (read(endpoint) or "").splitlines()
+                return lines[:2] if len(lines) >= 2 else None
+            port, route = until("DevToolsActivePort", address, proc)
             ws = websocket.create_connection(f"ws://127.0.0.1:{port}{route}",
                                              timeout=8, suppress_origin=True)
             verify_handler(proc.pid, profile)
@@ -231,20 +230,28 @@ def launch(exe, profile, lib):
             browser.cdp("Browser.close")
             if proc.wait(timeout=12) != 0:
                 raise RuntimeError("Unclean shutdown")
-            no_dumps(profile)
-        except Exception:
-            print("Persisted fixture profiles at failure:",
-                  {k: v.get("name") for k, v in catalog(profile).items()}, flush=True)
-            if proc.poll() is None and sys.platform == "win32" and browser:
-                print("Visible native controls:", browser.desktop.labels(), flush=True)
-            no_dumps(profile)
-            raise
+            failed = False
         finally:
-            if ws:
-                ws.close()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+            def fixture():
+                if failed:
+                    print("Persisted fixture profiles at failure:",
+                          {k: v.get("name") for k, v in catalog(profile).items()}, flush=True)
+
+            def controls():
+                if failed and proc.poll() is None and sys.platform == "win32" and browser:
+                    print("Visible native controls:", browser.desktop.labels(), flush=True)
+
+            def end():
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+            def dumps():
+                time.sleep(WIND_DOWN)
+                no_dumps(profile)
+
+            # One closing sequence for every exit, with the dump check last.
+            settle(failed, fixture, controls, lambda: ws and ws.close(), end, dumps)
 
 
 def mac_executable(app):
@@ -279,8 +286,7 @@ def main():
           "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
           flush=True)
     start = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
-        profile = Path(directory)
+    with scratch("zan-profiles-") as profile:
         with launch(exe, profile, lib) as browser:
             browser.settings()
             original = until("original profile name",
