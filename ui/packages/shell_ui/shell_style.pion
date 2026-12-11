@@ -95,9 +95,25 @@ pub fn shell_mix(a : Int64, b : Int64, t : Double) -> Int64 {
   mix_channel(a, b, 24, t) | mix_channel(a, b, 16, t) | mix_channel(a, b, 8, t) | (a & 0xFFL)
 }
 
-///| Mixes two `0xRRGGBBAA` colors alpha and all (a translucent wash easing into another, as CSS transitions it).
+///| Mixes two `0xRRGGBBAA` colors alpha and all (a translucent wash easing into another), as CSS transitions them:
+///| on premultiplied channels, so each end weighs in by its own alpha and, laid over any backdrop, the mix is the
+///| plain blend of the two ends laid over it. (Mixed channel by channel, a clear or faint dark wash easing into
+///| the white selected card passed through a half-opaque gray: both rows of a tab switch flashed dark.)
 pub fn shell_mix_rgba(a : Int64, b : Int64, t : Double) -> Int64 {
-  mix_channel(a, b, 24, t) | mix_channel(a, b, 16, t) | mix_channel(a, b, 8, t) | mix_channel(a, b, 0, t)
+  let aa = (a & 0xFFL).to_double()
+  let ba = (b & 0xFFL).to_double()
+  let oa = aa + (ba - aa) * t
+  let alpha = (oa + 0.5).to_int64()
+  if alpha <= 0L {
+    return 0x00000000L
+  }
+  let ch = fn(shift : Int) -> Int64 {
+    let pa = ((a >> shift) & 0xFFL).to_double() * aa
+    let pb = ((b >> shift) & 0xFFL).to_double() * ba
+    let r = ((pa + (pb - pa) * t) / oa + 0.5).to_int64()
+    (if r < 0L { 0L } else if r > 255L { 255L } else { r }) << shift
+  }
+  ch(24) | ch(16) | ch(8) | (if alpha > 255L { 255L } else { alpha })
 }
 
 ///| The window frame color for a Space accent: a light paper or deep graphite carrying a little of the accent.
