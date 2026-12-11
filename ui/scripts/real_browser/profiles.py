@@ -279,6 +279,8 @@ def main():
           "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
           flush=True)
     start = time.monotonic()
+    from session_recovery import verify_recovery
+    verify_recovery(exe, lib, version, until)
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)
         with launch(exe, profile, lib) as browser:
