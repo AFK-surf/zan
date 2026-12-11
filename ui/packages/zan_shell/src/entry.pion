@@ -84,6 +84,7 @@ fn ensure_embed_started() -> Unit {
           }
         }
         return fn(root : view::View) -> Unit {
+          diagnostic_root(wid, root, kind)
           build_toast_view(root, toast_sig)
         }
       }
@@ -105,20 +106,24 @@ fn ensure_embed_started() -> Unit {
       }
       if kind == "overlay" {
         fn(root : view::View) -> Unit {
+          diagnostic_root(wid, root, kind)
           build_overlay_view(root, store)
         }
       } else if kind == "ntp" {
         fn(root : view::View) -> Unit {
+          diagnostic_root(wid, root, kind)
           build_ntp_view(root, store)
         }
       } else {
         fn(root : view::View) -> Unit {
+          diagnostic_root(wid, root, kind)
           build_sidebar_view(root, store)
         }
       }
     },
     theme=lg::ui_theme,
   )
+  diagnostic_begin()
 }
 
 pub extern "C" fn zan_pion_init() -> Int {
@@ -133,6 +138,7 @@ pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
   if wid <= 0 {
     return -1
   }
+  diagnostic_attach(wid, kind)
   if kind == "toast" {
     if !toasts_by_wid.contains(wid) {
       toasts_by_wid[wid] = signals::signal(ToastState::empty())
@@ -222,6 +228,7 @@ pub extern "C" fn zan_pion_set_insets(
 }
 
 pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
+  diagnostic_detach(surface_id)
   ui::embed_detach(surface_id)
   stores_by_wid.remove(surface_id)
   toasts_by_wid.remove(surface_id)

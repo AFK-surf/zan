@@ -8,6 +8,7 @@ c_sources = ["src/zan_invar_bridge.c"]
 cc_flags = ["-O2", "-I../../../engine/overlay/chrome/browser/ui/zan"]
 
 [dependencies]
+frame_log = { path = "../frame_log" }
 strs = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "strs-v0.1.0", subdir = "packages/strs" }
 codec = { path = "../../deps/invar/packages/codec" }
 collections = { path = "../../deps/invar/packages/collections" }

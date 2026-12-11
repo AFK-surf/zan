@@ -1,0 +1,26 @@
+import "lg"
+import "ui"
+import "view"
+
+test "diagnostic frame budgets follow refresh rate and exclude exact-budget frames" {
+  debug_assert(!diagnostic_late(8.332, diagnostic_budget(120.0)), "under 120 Hz budget")
+  debug_assert(!diagnostic_late(8.333, diagnostic_budget(120.0)), "equal to budget")
+  debug_assert(diagnostic_late(9.0, diagnostic_budget(120.0)) && diagnostic_budget(120.0) == 8333, "a missed 120 Hz frame")
+  debug_assert(!diagnostic_late(9.0, diagnostic_budget(60.0)), "same work fits the 60 Hz monitor")
+  debug_assert(diagnostic_late(17.0, diagnostic_budget(0.0)) && diagnostic_budget(0.0) == 16667, "unknown refresh uses nominal 60 Hz")
+}
+
+test "diagnostic preview text follows the Zan surface when it differs from the system" {
+  for system_dark in [false, true] {
+    lg::set_dark(Some(system_dark))
+    let t = ui::Tester::tree(fn(root : view::View) {
+      lg::provide_dark_by(root, fn() { Some(!system_dark) })
+      let _ = root.ground(view::Live::By(fn() { lg::surface_in(root).card }))
+      diagnostic_summary(root, fn() { "Diagnostic preview" })
+    }, w=320.0, h=80.0, theme=lg::ui_theme)
+    t.draw()
+    debug_assert(t.drawn_words_found().length() > 0, "preview text is visible")
+    t.assert_contrast(label="diagnostic preview opposite system theme")
+  }
+  lg::set_dark(None)
+}
