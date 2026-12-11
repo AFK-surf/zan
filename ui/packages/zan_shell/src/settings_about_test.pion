@@ -35,11 +35,11 @@ fn about_open(
 }
 
 /// The foot of the content pane (the dialog's glass shell keeps 8pt round it), and the foot of About's last row
-/// ("Source", a 44pt row with its label middled in it).
+/// ("Report an Issue", a 44pt row with its label middled in it).
 fn about_feet(t : ui::Tester, tag : String) -> (Double, Double) {
   let (_, dy, _, dh) = t.get(view::Role::Dialog, label="Settings").rect
-  let last = t.rect_of("Source")
-  debug_assert(last is Some(_), "\{tag}: About's last row (\"Source\") must be laid out, or nothing here is measured")
+  let last = t.rect_of("Report an Issue")
+  debug_assert(last is Some(_), "\{tag}: About's last row (\"Report an Issue\") must be laid out, or nothing here is measured")
   let (_, ly, _, lh) = last.unwrap_or((0.0, 0.0, 0.0, 0.0))
   (dy + dh - 8.0, ly + lh / 2.0 + 22.0)
 }
@@ -59,15 +59,15 @@ test "Settings About shows whole in its default dialog with its 24pt foot margin
       for card in t.drawn() {
         if card.y == top && card.y + card.h == row_foot && card.clips && card.radius == 12.0 {
           cards += 1
-          debug_assert(card.h == 89.0, "two 44pt rows and one 1pt separator")
+          debug_assert(card.h == 179.0, "four 44pt rows and three 1pt separators")
           let mut rules = 0
           for n in t.semantics() {
-            if n.role == view::Role::Separator && n.rect == (card.x, top + 44.0, card.w, 1.0) { rules += 1 }
+            if n.role == view::Role::Separator && n.rect.0 == card.x && n.rect.2 == card.w && n.rect.3 == 1.0 && n.rect.1 > top && n.rect.1 < row_foot { rules += 1 }
           }
-          debug_assert(rules == 1, "one full-width rule between License and Source")
+          debug_assert(rules == 3, "a full-width rule between each two of License, Source, Open-Source Notices and Report an Issue")
         }
       }
-      debug_assert(cards == 1, "License and Source share one 12pt rounded card")
+      debug_assert(cards == 1, "License, Source, Open-Source Notices and Report an Issue share one 12pt rounded card")
       debug_assert(
         row_foot + 24.0 <= pane_foot + 0.5,
         "\{tag}: About's last row must show whole with its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})",
@@ -102,6 +102,35 @@ test "Settings About shows whole in its default dialog with its 24pt foot margin
   lg::assert_apple_ui(ts, label="zan-settings-about-short", allow_large_overlay=true)
   ts.assert_shadow_clip(sigma=2.5, include_viewport=true, label="zan-settings-about-short")
   ts.dispose()
+
+  // 3. Common laptop heights (720, 768, 800pt): the dialog's glass stays within the default 45% of the window with
+  // no fault (its height yields to the window, About scrolling if it must), and an 800pt window still shows About whole.
+  for h in [720.0, 768.0, 800.0] {
+    for dark in [false, true] {
+      let tag = "1280x\{h} " + (if dark { "dark" } else { "light" })
+      let tw = about_open(18791, dark, "up-to-date", 1280.0, h)
+      let faults = lg::audit_glass(tw, label="zan-settings-about-" + tag)
+      debug_assert(faults.length() == 0, "\{tag}: Settings' glass must stay within 45% of the window with no fault: \{faults.join("; ")}")
+      if h == 800.0 {
+        let (pane_foot, row_foot) = about_feet(tw, tag)
+        debug_assert(row_foot + 24.0 <= pane_foot + 0.5, "\{tag}: About shows whole over its 24pt foot margin (row foot \{row_foot}, pane foot \{pane_foot})")
+      }
+      tw.dispose()
+    }
+  }
+}
+
+/// Whether the search capsule is lit as the focus's home (raised, its hairline drawn) in the last frame: what a focus
+/// the keyboard did not bring shows instead of the ring.
+fn about_filter_lit(t : ui::Tester) -> Bool {
+  let (dx, dy, _, _) = t.get(view::Role::Dialog, label="Settings").rect
+  for d in t.drawn() {
+    let (ew, ec) = d.edge
+    if ew > 0.0 && (ec & 0xFFL) > 0x20L && d.w >= 100.0 && d.x >= dx && d.x <= dx + 200.0 && d.y >= dy && d.y <= dy + 60.0 && d.h <= 40.0 {
+      return true
+    }
+  }
+  false
 }
 
 /// Whether the "Find a setting" capsule draws its focus ring in the last frame (the capsule itself, as wide as the
@@ -123,7 +152,7 @@ test "Settings opened at About leaves the search field alone (no focus, ring, or
   let t = about_open(18795, false, "up-to-date", 1280.0, 900.0, calls=calls)
   let filter = fn() -> ui::SemNode { t.get(view::Role::TextField, label="Filter Settings") }
   debug_assert(!filter().focused, "opened at About: the search field must not take the focus")
-  debug_assert(!about_filter_ring(t), "opened at About: the search field must not draw its focus ring")
+  debug_assert(!about_filter_ring(t) && !about_filter_lit(t), "opened at About: the search field must not draw its focus ring or be lit")
   let (_, _, aw, ah) = t.ime_rect()
   debug_assert(aw == 0.0 && ah == 0.0, "opened at About: no caret is given to the host's input method (w=\{aw} h=\{ah})")
   t.type_text("zz")
@@ -143,7 +172,10 @@ test "Settings opened at About leaves the search field alone (no focus, ring, or
   // Picking a section with the pointer leaves the keys with the field (a press beside a field does not take them).
   t.click(view::Role::Button, label="Shortcuts")
   t.draw()
-  debug_assert(filter().focused && about_filter_ring(t), "after picking Shortcuts the search field still has the focus and its ring")
+  debug_assert(
+    filter().focused && !about_filter_ring(t) && about_filter_lit(t),
+    "after picking Shortcuts the search field still has the focus, lit with its caret; the ring is the keyboard's, and the pointer moved last",
+  )
   t.type_text("x")
   debug_assert(filter().value == "mitx", "typing after picking a section still goes into the search field, got '\{filter().value}'")
 
@@ -168,7 +200,10 @@ test "Settings opened at About leaves the search field alone (no focus, ring, or
   // 3. Opened at large (Cmd+, or the menu: scope "all", on General): the search field has the focus, ready to type.
   let ta = about_open(18797, false, "up-to-date", 1280.0, 900.0, ov_scope="all")
   let all_filter = fn() -> ui::SemNode { ta.get(view::Role::TextField, label="Filter Settings") }
-  debug_assert(all_filter().focused && about_filter_ring(ta), "opened at large: the search field has the focus and shows its ring")
+  debug_assert(
+    all_filter().focused && about_filter_lit(ta) && !about_filter_ring(ta),
+    "opened at large: the search field has the focus, lit with its caret, and no ring (the keyboard did not bring it there)",
+  )
   ta.type_text("theme")
   debug_assert(all_filter().value == "theme", "opened at large: typing filters at once, got '\{all_filter().value}'")
   ta.dispose()
@@ -193,7 +228,7 @@ test "An open Settings follows each new session's focus rule both ways: About ->
 
   about_resend(t, store, "all", 2)
   debug_assert(filter().focused, "About -> at large: the new session gives the search field the focus")
-  debug_assert(about_filter_ring(t), "About -> at large: the focused search field shows its ring")
+  debug_assert(about_filter_lit(t) && !about_filter_ring(t), "About -> at large: the focused search field is lit, with no ring")
   let (_, _, iw, ih) = t.ime_rect()
   debug_assert(iw == 2.0 && ih > 0.0, "About -> at large: the host's input method is given the field's caret (w=\{iw} h=\{ih})")
   t.type_text("theme")
@@ -222,7 +257,7 @@ test "An open Settings follows each new session's focus rule both ways: About ->
 
   about_resend(t, store, "about", 3)
   debug_assert(!filter().focused, "at large -> About: the new session takes the focus off the search field")
-  debug_assert(!about_filter_ring(t), "at large -> About: the search field draws no focus ring")
+  debug_assert(!about_filter_ring(t) && !about_filter_lit(t), "at large -> About: the search field draws no focus ring and is not lit")
   let (_, _, ow, oh) = t.ime_rect()
   debug_assert(ow == 0.0 && oh == 0.0, "at large -> About: no caret is left with the host's input method (w=\{ow} h=\{oh})")
   debug_assert(filter().value == "", "at large -> About: the new session starts with an empty filter, got '\{filter().value}'")

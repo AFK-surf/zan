@@ -574,7 +574,7 @@ test "Stage 3A R2 probes: same-profile Space/Folder scoping, 240x480 8-favorites
   let t_sp = ui::Tester::tree(
     fn(root : view::View) -> Unit { build_overlay_view(root, sp_store) },
     w=960.0,
-    h=640.0,
+    h=800.0, // (tall enough for the dialog to show Spaces whole: it keeps to 75% of the window when 45% is too little)
     theme=lg::ui_theme,
     corners_held=false,
   )

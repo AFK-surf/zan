@@ -1,0 +1,177 @@
+// Settings motion, frame by frame at 16 ms: opening rises and fades in without a jump and comes to rest without
+// drifting; closing lets go of presses on its first frame; the selected face slides between pages without a jump, and
+// turned back half-way it goes back from where it is; under reduced motion nothing moves, it only fades.
+
+import "lg"
+import "ui"
+import "view"
+
+fn mo_snapshot(open : Bool, ov_scope : String, seq : Int) -> String {
+  "{\"windowId\":\"w-motion\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.4\"},\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"\{ov_scope}\",\"initialQuery\":\"\"}}"
+}
+
+/// The words `text` drawn largest in the last frame: (top, alpha), or (-1, 0) when not drawn.
+fn mo_words(t : ui::Tester, text : String) -> (Double, Double) {
+  let mut best = (-1.0, 0.0)
+  let mut best_h = 0.0
+  for d in t.drawn() {
+    if d.words == text && d.h > best_h {
+      best_h = d.h
+      best = (d.y, d.alpha)
+    }
+  }
+  best
+}
+
+/// The top of the sidebar's selected face (the sidebar's selected-tab wash, 32pt tall) in the last frame.
+fn mo_face_y(t : ui::Tester) -> Double {
+  let wash = shell_ui::shell_wash_strong(false)
+  for d in t.drawn() {
+    if d.ground == wash && d.h == 32.0 && d.w > 100.0 {
+      return d.y
+    }
+  }
+  -1.0
+}
+
+/// The middle (y) of the largest thing drawn of the dialog's size or more (its glass shell) in the last frame: the
+/// opening's scale leaves it where it is, only the rise moves it.
+fn mo_shell_mid(t : ui::Tester) -> Double {
+  let mut best = (0.0, -1.0)
+  for d in t.drawn() {
+    if d.w > 600.0 && d.w < 1000.0 && d.h > 400.0 && d.w * d.h > best.0 {
+      best = (d.w * d.h, d.y + d.h / 2.0)
+    }
+  }
+  best.1
+}
+
+fn mo_open(id : Int) -> (ui::Tester, SidebarStore) {
+  // (the host's answer to a close: the next snapshot has Settings shut, as the browser sends it)
+  let holder : Array[SidebarStore] = []
+  let store = SidebarStore::new(id, fn(m, _) {
+    if m == "overlayClose" && holder.length() > 0 {
+      holder[0].apply_snapshot(parse_snapshot_json(mo_snapshot(false, "about", 2)))
+    }
+  }, fn(_, _, _, _) { () })
+  holder.push(store)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+  t.draw()
+  store.apply_snapshot(parse_snapshot_json(mo_snapshot(false, "about", 1)))
+  t.run_for(100.0)
+  (t, store)
+}
+
+test "Settings opens rising and fading in, frame by frame, with no jump, and rests without drifting" {
+  let (t, store) = mo_open(19501)
+  store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
+  let ys : Array[Double] = []
+  let alphas : Array[Double] = []
+  let mids : Array[Double] = []
+  for _ in 0..<24 {
+    t.frame(ms=16.0)
+    mids.push(mo_shell_mid(t))
+    let (y, a) = mo_words(t, "Zan Browser")
+    if y >= 0.0 {
+      ys.push(y)
+      alphas.push(a)
+    }
+  }
+  debug_assert(ys.length() >= 20, "the title is drawn from the first frames on (\{ys.length()} of 24)")
+  let rest = ys[ys.length() - 1]
+  debug_assert(ys[0] > rest + 2.0, "it rises into place: first \{ys[0]}, at rest \{rest}")
+  debug_assert(mids[0] > mids[mids.length() - 1] + 4.0, "the shell itself rises (not only its scale): its middle first \{mids[0]}, at rest \{mids[mids.length() - 1]}")
+  let mut i = 1
+  while i < ys.length() {
+    let dy = ys[i - 1] - ys[i]
+    debug_assert(dy >= -0.01, "it never goes back down: frame \{i} \{ys[i - 1]} -> \{ys[i]}")
+    debug_assert(dy <= 4.0, "no jump between frames (the whole rise is 8pt): frame \{i} moved \{dy}")
+    debug_assert(alphas[i] >= alphas[i - 1] - 0.001, "it only fades in: frame \{i} \{alphas[i - 1]} -> \{alphas[i]}")
+    i += 1
+  }
+  for k in (ys.length() - 8)..<ys.length() {
+    debug_assert(ys[k] == rest, "at rest it does not drift: frame \{k} at \{ys[k]}, rest \{rest}")
+  }
+  t.dispose()
+}
+
+test "Settings closing lets go of presses on its first frame" {
+  let (t, store) = mo_open(19502)
+  store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
+  t.run_for(400.0)
+  t.draw()
+  let (gx, gy, gw, gh) = t.get(view::Role::Button, label="General").rect
+  let (cx, cy) = (gx + gw / 2.0, gy + gh / 2.0)
+  debug_assert(t.press_lands_at(cx, cy) == "pressed", "open: a press on General is the button's")
+  // (Escape: a person's close, played out)
+  t.key(ui::key_escape)
+  t.frame(ms=16.0)
+  let (_, a) = mo_words(t, "Zan Browser")
+  debug_assert(a > 0.0, "the first frame of closing still draws Settings going (alpha \{a})")
+  debug_assert(t.press_lands_at(cx, cy) != "pressed", "the first frame of closing: a press there no longer lands on Settings")
+  t.run_for(300.0)
+  t.draw()
+  let (gone, _) = mo_words(t, "Zan Browser")
+  debug_assert(gone < 0.0, "closed and gone after its 120ms")
+  t.dispose()
+}
+
+test "Settings: the selected face slides between pages with no jump, and turned back half-way goes back from where it is" {
+  let (t, store) = mo_open(19503)
+  store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "all", 2)))
+  t.run_for(400.0)
+  t.draw()
+  let start = mo_face_y(t)
+  debug_assert(start >= 0.0, "the selected face is drawn on General")
+  let ys : Array[Double] = [start]
+  t.click(view::Role::Button, label="About")
+  for _ in 0..<2 {
+    t.frame(ms=16.0)
+    ys.push(mo_face_y(t))
+  }
+  let turned_at = ys[ys.length() - 1]
+  debug_assert(turned_at > start + 8.0 && turned_at < start + 72.0 - 4.0, "after 2 frames it is on its way to About: \{start} -> \{turned_at}")
+  t.click(view::Role::Button, label="General")
+  for _ in 0..<20 {
+    t.frame(ms=16.0)
+    ys.push(mo_face_y(t))
+  }
+  let mut i = 1
+  while i < ys.length() {
+    let dy = (ys[i] - ys[i - 1]).abs()
+    // (two rows, 72pt, on the strong ease-out over 120ms: its first 16ms frame covers under half, 36pt; a jump is a
+    // frame covering most of it)
+    debug_assert(dy <= 36.0, "no jump between frames (About is 72pt from General): frame \{i} \{ys[i - 1]} -> \{ys[i]}")
+    i += 1
+  }
+  debug_assert((ys[3] - turned_at).abs() <= 36.0, "turned back, it goes from where it was: \{turned_at} -> \{ys[3]}")
+  debug_assert(ys[ys.length() - 1] == start, "it comes back to rest on General: \{ys[ys.length() - 1]} vs \{start}")
+  t.dispose()
+}
+
+test "Settings under reduced motion: nothing rises or slides, it only fades" {
+  ui::set_reduced_motion(Some(true))
+  let (t, store) = mo_open(19504)
+  store.apply_snapshot(parse_snapshot_json(mo_snapshot(true, "about", 2)))
+  let ys : Array[Double] = []
+  for _ in 0..<16 {
+    t.frame(ms=16.0)
+    let (y, _) = mo_words(t, "Zan Browser")
+    if y >= 0.0 {
+      ys.push(y)
+    }
+  }
+  t.run_for(300.0)
+  t.draw()
+  let (rest, _) = mo_words(t, "Zan Browser")
+  for y in ys {
+    debug_assert(y == rest, "reduced motion: the title never moves (\{y} vs \{rest})")
+  }
+  let start = mo_face_y(t)
+  t.click(view::Role::Button, label="Shortcuts")
+  t.frame(ms=16.0)
+  let next = mo_face_y(t)
+  debug_assert((next - start).abs() == 36.0, "reduced motion: the selected face is on Shortcuts in the first frame (\{start} -> \{next})")
+  ui::set_reduced_motion(None)
+  t.dispose()
+}

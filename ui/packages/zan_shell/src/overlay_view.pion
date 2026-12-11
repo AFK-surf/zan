@@ -1048,24 +1048,29 @@ fn ov_activate_tab_search_item(store : SidebarStore, it : proto::TabSearchItem) 
 }
 
 /// Flat non-glass text input pill inside Settings (solid `card_secondary`, hairline edge).
+/// The field of an add bar: the flat input without its own ground (the bar is its ground).
+fn ov_add_settings_input(parent : view::View, field : ui::Field, placeholder : String, label : String, submitted : (String) -> Unit) -> Unit {
+  ov_flat_settings_input(parent, field, placeholder, label, submitted, bare=true)
+}
+
 fn ov_flat_settings_input(
   parent : view::View,
   field : ui::Field,
   placeholder : String,
   label : String,
   submitted : (String) -> Unit,
+  bare~ : Bool = false,
 ) -> Unit {
   let _ = parent.box(fn(box : view::View) -> Unit {
     let _ = box
     .grow(view::Live::Is(1.0))
     .basis(view::Live::Is(Some(0.0)))
     .min_width(view::Live::Is(Some(120.0)))
-    .height(view::Live::Is(Some(32.0)))
+    .height(view::Live::Is(Some(28.0)))
     .padding(view::Live::Is((10.0, 4.0, 10.0, 4.0)))
     .radius(view::Live::Is(8.0))
     .clips(view::Live::Is(true))
-    .ground(view::Live::By(fn() { lg::surface_in(box).card_secondary }))
-    .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_in(box).separator) }))
+    .ground(view::Live::By(fn() { if bare { 0L } else { shell_ui::sk_fill(lg::is_dark_in(box)) } }))
     let _ = ui::field(
       box,
       field,
@@ -1074,7 +1079,7 @@ fn ov_flat_settings_input(
       max_lines=1,
       enter_sends=true,
       label=label,
-      colors_by=fn() { (lg::surface_in(box).ink, lg::surface_in(box).ink_tertiary, lg::surface_in(box).accent) },
+      colors_by=fn() { (lg::surface_in(box).ink, lg::surface_in(box).ink_secondary, lg::surface_in(box).accent) },
       submitted=submitted,
     )
   })
@@ -1089,10 +1094,11 @@ let ov_kw_spaces : String = "general spaces space workspace switch create delete
 let ov_kw_folders : String = "general folders folder create delete move tab"
 let ov_kw_favorites : String = "general favorites favorite star pin remove"
 let ov_kw_chromium : String = "general chromium settings privacy cookies search engine downloads passwords extensions"
+let ov_kw_extensions : String = "general extensions extension add-ons addons pin sidebar manage"
 
 fn ov_general_has_match(store : SidebarStore, query : String) -> Bool {
   let m = fn(kw : String) -> Bool { shell_ui::shell_settings_matches_filter(query, kw) }
-  if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_profiles) || m(ov_kw_spaces) || m(ov_kw_chromium) {
+  if m(ov_kw_appearance) || m(ov_kw_chrome) || m(ov_kw_profiles) || m(ov_kw_spaces) || m(ov_kw_chromium) || m(ov_kw_extensions) {
     return true
   }
   if !store.is_off_the_record.get() && (m(ov_kw_folders) || m(ov_kw_favorites)) {
@@ -1122,61 +1128,34 @@ fn build_zan_settings_extra_general(
   shell_ui::shell_settings_group(
     parent,
     "Appearance",
-    "Follows Chromium and system appearance when set to System.",
+    "",
     fn() { matches(ov_kw_appearance) },
     fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(
         g,
-        "appearance-filled",
+        "sun",
         "Theme",
         fn(tr : view::View) -> Unit {
-          let _ = tr.box(fn(row : view::View) -> Unit {
-            let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
-            for pair in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-              let (key, title) = pair
-              let _ = headless::button(
-                row,
-                fn() { "Theme: " + title },
-                fn(_e) -> Unit {
-                  let prev = store.theme_override.untracked()
-                  store.theme_override.set(key)
-                  if key == "dark" {
-                    lg::set_dark(Some(true))  // theme-global-ok: the person's app-wide Theme choice in Settings
-                  } else if key == "light" {
-                    lg::set_dark(Some(false))  // theme-global-ok: the person's app-wide Theme choice in Settings
-                  } else if prev == "dark" || prev == "light" {
-                    lg::set_dark(None)  // theme-global-ok: the person's app-wide Theme choice in Settings
-                  }
-                },
-                fn(b : view::View, btn : headless::Button) -> Unit {
-                  let active = fn() { store.theme_override.get() == key }
-                  let _ = b
-                  .height(view::Live::Is(Some(28.0)))
-                  .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-                  .radius(view::Live::Is(8.0))
-                  .center()
-                  .ground(view::Live::By(fn() {
-                    if active() {
-                      lg::surface_in(b).accent
-                    } else if btn.hovered() || btn.pressed() {
-                      lg::surface_in(b).row_hover
-                    } else {
-                      lg::surface_in(b).card_secondary
-                    }
-                  }))
-                  let _ = <ui::Text
-                    in={b}
-                    size={12.0}
-                    weight={500}
-                    color_by=>{if active() { 0xFFFFFFFFL } else { lg::surface_in(b).ink }}
-                    text={title}
-                  />
-                },
-              )
-            }
-          })
+          let _ = shell_ui::sk_segmented(
+            tr,
+            [("system", "System"), ("light", "Light"), ("dark", "Dark")],
+            fn() { store.theme_override.get() },
+            fn(key : String) -> Unit {
+              let prev = store.theme_override.untracked()
+              store.theme_override.set(key)
+              if key == "dark" {
+                lg::set_dark(Some(true))  // theme-global-ok: the person's app-wide Theme choice in Settings
+              } else if key == "light" {
+                lg::set_dark(Some(false))  // theme-global-ok: the person's app-wide Theme choice in Settings
+              } else if prev == "dark" || prev == "light" {
+                lg::set_dark(None)  // theme-global-ok: the person's app-wide Theme choice in Settings
+              }
+            },
+            "Theme: ",
+          )
         },
         group=0,
+        whole=true,
       )
     },
   )
@@ -1184,8 +1163,8 @@ fn build_zan_settings_extra_general(
   // 2. Chrome & Sidebar group.
   shell_ui::shell_settings_group(
     parent,
-    "Chrome & Sidebar",
-    "Configure Zan's top address bar and hover reveal.",
+    "Sidebar & Toolbar",
+    "A hidden sidebar slides out when the pointer reaches the window's edge.",
     fn() { matches(ov_kw_chrome) },
     fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(
@@ -1213,7 +1192,7 @@ fn build_zan_settings_extra_general(
       shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(
         g,
-        "sidebar-filled",
+        "sidebar",
         "Expand Sidebar on Hover",
         fn(tr : view::View) -> Unit {
           let _ = shell_ui::shell_settings_toggle(
@@ -1244,7 +1223,7 @@ fn build_zan_settings_extra_general(
       if store.is_off_the_record.get() {
         "Profile switching, renaming, and deletion are unavailable in Guest or Incognito windows."
       } else {
-        "Each Profile keeps isolated cookies, bookmarks, and Favorites while sharing one window."
+        "Each profile keeps its own cookies, history, bookmarks and Favorites."
       }
     },
     fn() { matches(ov_kw_profiles) },
@@ -1273,13 +1252,24 @@ fn build_zan_settings_extra_general(
       })
       g.show(fn() { !store.is_off_the_record.get() }, at_once=true, fn(list : view::View) -> Unit {
         let _ = list.gap(view::Live::Is(0.0))
+        // Which is in use, worked out once for the list: a switch wakes only the two rows it changes.
+        let in_use : signals::Keyed[String] = signals::keyed()
+        list.reacts(fn() {
+          let ids : Array[String] = []
+          for pid in store.profile_ids.get() {
+            if pid == store.active_profile_id.get() || store.profile_signal(pid).get().active {
+              ids.push(pid)
+            }
+          }
+          ids
+        }, fn(ids : Array[String]) { in_use.set(ids) })
         list.each(
           fn() { store.profile_ids.get() },
           fn(pid : String) { pid },
           fn(slot : view::View, pid_sig : signals::Signal[String]) -> Unit {
             let pid_now = fn() { pid_sig.get() }
             let pr_now = fn() { store.profile_signal(pid_now()).get() }
-            let is_active = fn() { pid_now() == store.active_profile_id.get() || pr_now().active }
+            let is_active = fn() { in_use.has(pid_now()) }
             let is_renaming = fn() { store.rename_profile_id.get() == pid_now() }
             let is_confirming = fn() { store.confirm_delete_profile_id.get() == pid_now() }
             let can_delete = fn() { store.profile_ids.get().length() > 1 }
@@ -1292,6 +1282,7 @@ fn build_zan_settings_extra_general(
               .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
               .gap(view::Live::Is(8.0))
 
+              let _ = shell_ui::sk_avatar(row, fn() { pr_now().name }, fn() { shell_ui::sk_avatar_ground(pid_now()) }, active_by=is_active)
               // Left side: name or inline flat rename field.
               row.show(fn() { !is_renaming() }, at_once=true, fn(lbl_wrap : view::View) -> Unit {
                 let _ = lbl_wrap
@@ -1304,17 +1295,9 @@ fn build_zan_settings_extra_general(
                 let _ = <ui::Text
                   in={lbl_wrap}
                   size={13.0}
-                  weight={500}
                   color_by=>{lg::surface_in(lbl_wrap).ink}
                   text_by=>{pr_now().name}
                 />.allow_ellipsis(view::Live::Is(true))
-                lbl_wrap.show(is_active, at_once=true, fn(badge : view::View) -> Unit {
-                  let _ = badge
-                  .padding(view::Live::Is((6.0, 2.0, 6.0, 2.0)))
-                  .radius(view::Live::Is(6.0))
-                  .ground(view::Live::By(fn() { lg::surface_in(badge).card_secondary }))
-                  let _ = <ui::Text in={badge} size={11.0} color_by=>{lg::surface_in(badge).ink_secondary} text="Active" />
-                })
               })
               row.show(is_renaming, at_once=true, fn(ren_wrap : view::View) -> Unit {
                 let _ = ren_wrap
@@ -1338,7 +1321,7 @@ fn build_zan_settings_extra_general(
                     }
                   },
                 )
-                let _ = shell_ui::shell_primary_btn(
+                let _ = shell_ui::shell_settings_primary(
                   ren_wrap,
                   fn() { "Save Rename Profile " + pr_now().name },
                   fn() {
@@ -1352,7 +1335,7 @@ fn build_zan_settings_extra_general(
                   },
                   text_by=fn() { "Save" },
                 )
-                let _ = shell_ui::shell_text_btn(
+                let _ = shell_ui::shell_settings_action(
                   ren_wrap,
                   fn() { "Cancel Rename Profile" },
                   fn() {
@@ -1367,18 +1350,22 @@ fn build_zan_settings_extra_general(
               // Right side: Switch / Rename / 2-step Delete.
               row.show(fn() { !is_renaming() }, at_once=true, fn(acts : view::View) -> Unit {
                 let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
+                acts.show(fn() { is_active() && !is_confirming() }, at_once=true, fn(sw : view::View) -> Unit {
+                  shell_ui::shell_settings_action_gap(sw)
+                })
                 acts.show(fn() { !is_active() && !is_confirming() }, at_once=true, fn(sw : view::View) -> Unit {
-                  let _ = shell_ui::shell_text_btn(
+                  let _ = shell_ui::shell_settings_icon_action(
                     sw,
                     fn() { "Switch to Profile " + pr_now().name },
                     fn() {
                       (store.invoke)("showProfileInWindow", json_obj_str("id", pid_sig.untracked()))
                     },
-                    text_by=fn() { "Switch" },
+                    "arrow-right",
+                    "Use this profile",
                   )
                 })
                 acts.show(fn() { !is_confirming() }, at_once=true, fn(rn : view::View) -> Unit {
-                  let _ = shell_ui::shell_text_btn(
+                  let _ = shell_ui::shell_settings_icon_action(
                     rn,
                     fn() { "Rename Profile " + pr_now().name },
                     fn() {
@@ -1388,23 +1375,29 @@ fn build_zan_settings_extra_general(
                       store.rename_profile_field.set(cur.name)
                       store.rename_profile_field.focus()
                     },
-                    text_by=fn() { "Rename" },
+                    "pen",
+                    "Rename",
                   )
                 })
+                acts.show(fn() { !can_delete() && !is_confirming() }, at_once=true, fn(dl : view::View) -> Unit {
+                  shell_ui::shell_settings_action_gap(dl)
+                })
                 acts.show(fn() { can_delete() && !is_confirming() }, at_once=true, fn(dl : view::View) -> Unit {
-                  let _ = shell_ui::shell_text_btn(
+                  let _ = shell_ui::shell_settings_icon_action(
                     dl,
                     fn() { "Delete Profile " + pr_now().name },
                     fn() {
                       ov_clear_settings_submodes(store)
                       store.confirm_delete_profile_id.set(pid_sig.untracked())
                     },
-                    text_by=fn() { "Delete" },
+                    "trash",
+                    "Delete",
+                    danger=true,
                   )
                 })
                 acts.show(is_confirming, at_once=true, fn(cf : view::View) -> Unit {
                   let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
-                  let _ = shell_ui::shell_danger_btn(
+                  let _ = shell_ui::shell_settings_danger(
                     cf,
                     fn() { "Confirm Delete Profile " + pr_now().name },
                     fn() {
@@ -1412,9 +1405,9 @@ fn build_zan_settings_extra_general(
                       store.confirm_delete_profile_id.set("")
                       (store.invoke)("deleteProfile", json_obj_str("id", target))
                     },
-                    text_by=fn() { "Confirm Delete" },
+                    text_by=fn() { "Delete" },
                   )
-                  let _ = shell_ui::shell_text_btn(
+                  let _ = shell_ui::shell_settings_action(
                     cf,
                     fn() { "Cancel Delete Profile" },
                     fn() { store.confirm_delete_profile_id.set("") },
@@ -1428,16 +1421,11 @@ fn build_zan_settings_extra_general(
           at_once=true,
         )
         // Add Profile row (flat input + primary button).
-        let _ = list.box(fn(add_row : view::View) -> Unit {
-          let _ = add_row
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-          .gap(view::Live::Is(8.0))
-          ov_flat_settings_input(
+        shell_ui::shell_settings_add_bar(list, fn(add_row : view::View) -> Unit {
+          ov_add_settings_input(
             add_row,
             store.new_profile_field,
-            "New profile name…",
+            "Add a profile",
             "New Profile Name",
             fn(v : String) -> Unit {
               let trimmed = v.trim()
@@ -1450,7 +1438,7 @@ fn build_zan_settings_extra_general(
               }
             },
           )
-          let _ = shell_ui::shell_primary_btn(
+          let _ = shell_ui::shell_settings_secondary(
             add_row,
             fn() { "Add Profile" },
             fn() {
@@ -1463,6 +1451,7 @@ fn build_zan_settings_extra_general(
                 (store.invoke)("createProfile", json_obj_str("name", trimmed))
               }
             },
+            text_by=fn() { "Add" },
           )
         })
       })
@@ -1473,48 +1462,36 @@ fn build_zan_settings_extra_general(
   shell_ui::shell_settings_group(
     parent,
     "Spaces",
-    "Organize pinned tabs and folders into separate workspaces.",
+    "",
     fn() { matches(ov_kw_spaces) },
     fn(g : view::View) -> Unit {
+      // The Space in use, worked out once for the list: the window's own when it is of the profile in use, else that
+      // profile's first; a switch wakes only the two rows it changes.
+      let in_use : signals::Keyed[String] = signals::keyed()
+      g.reacts(fn() -> String {
+        let active_pid = store.active_profile_id.get()
+        let cur = store.active_space_id.get()
+        let mut first_own = ""
+        for cand_id in store.space_ids.get() {
+          let pid = store.space_signal(cand_id).get().profile_id
+          if active_pid == "" || (if pid != "" { pid } else { "Default" }) == active_pid {
+            if cand_id == cur {
+              return cur
+            }
+            if first_own == "" {
+              first_own = cand_id
+            }
+          }
+        }
+        first_own
+      }, fn(sid : String) { in_use.set(if sid != "" { [sid] } else { [] }) })
       g.each(
         fn() { store.space_ids.get() },
         fn(sid : String) { sid },
         fn(slot : view::View, sid_sig : signals::Signal[String]) -> Unit {
           let sid_now = fn() { sid_sig.get() }
           let sp_now = fn() { store.space_signal(sid_now()).get() }
-          let is_active_space = fn() -> Bool {
-            let active_pid = store.active_profile_id.get()
-            let cur = store.active_space_id.get()
-            let sids = store.space_ids.get()
-            let sp_in_active_profile = fn(s : SpaceItem) -> Bool {
-              let pid = if s.profile_id != "" { s.profile_id } else { "Default" }
-              active_pid == "" || pid == active_pid
-            }
-            let sp = sp_now()
-            if !sp_in_active_profile(sp) {
-              return false
-            }
-            if cur != "" {
-              let mut cur_in_active_profile = false
-              for cand_id in sids {
-                if cand_id == cur && sp_in_active_profile(store.space_signal(cand_id).get()) {
-                  cur_in_active_profile = true
-                  break
-                }
-              }
-              if cur_in_active_profile {
-                return sid_now() == cur
-              }
-            }
-            let mut first_own = ""
-            for cand_id in sids {
-              if sp_in_active_profile(store.space_signal(cand_id).get()) {
-                first_own = cand_id
-                break
-              }
-            }
-            first_own != "" && sid_now() == first_own
-          }
+          let is_active_space = fn() { in_use.has(sid_now()) }
           let can_delete = fn() { store.space_ids.get().length() > 1 }
           let _ = slot.box(fn(row : view::View) -> Unit {
             let _ = row
@@ -1524,6 +1501,19 @@ fn build_zan_settings_extra_general(
             .min_height(view::Live::Is(Some(42.0)))
             .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
             .gap(view::Live::Is(8.0))
+            let _ = shell_ui::sk_avatar(
+              row,
+              fn() { sp_now().name },
+              fn() {
+                let ids = store.space_ids.get()
+                let mut i = 0
+                while i < ids.length() && ids[i] != sid_now() {
+                  i += 1
+                }
+                zan_space_accent_at(i)
+              },
+              active_by=is_active_space,
+            )
             let _ = row.box(fn(lbl : view::View) -> Unit {
               let _ = lbl
               .row(view::Live::Is(true))
@@ -1535,24 +1525,18 @@ fn build_zan_settings_extra_general(
               let _ = <ui::Text
                 in={lbl}
                 size={13.0}
-                weight={500}
                 color_by=>{lg::surface_in(lbl).ink}
                 text_by=>{sp_now().name}
               />.allow_ellipsis(view::Live::Is(true))
-              lbl.show(is_active_space, at_once=true, fn(badge : view::View) -> Unit {
-                let _ = badge
-                .padding(view::Live::Is((6.0, 2.0, 6.0, 2.0)))
-                .radius(view::Live::Is(5.0))
-                .rigid()
-                .ground(view::Live::By(fn() { lg::surface_in(badge).row_hover }))
-                let _ = <ui::Text in={badge} size={11.0} weight={500} color_by=>{lg::surface_in(badge).ink_secondary} text="Active" />
-              })
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
               let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
               let is_confirming_space = fn() { store.confirm_delete_space_id.get() == sid_now() }
+              acts.show(fn() { is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
+                shell_ui::shell_settings_action_gap(sw)
+              })
               acts.show(fn() { !is_active_space() && !is_confirming_space() }, at_once=true, fn(sw : view::View) -> Unit {
-                let _ = shell_ui::shell_text_btn(
+                let _ = shell_ui::shell_settings_icon_action(
                   sw,
                   fn() { "Switch to Space " + sp_now().name },
                   fn() {
@@ -1560,23 +1544,29 @@ fn build_zan_settings_extra_general(
                     let pid = if sp.profile_id != "" { sp.profile_id } else { "Default" }
                     (store.invoke)("showProfileInWindow", json_obj_space_switch(pid, sp.id))
                   },
-                  text_by=fn() { "Switch" },
+                  "arrow-right",
+                  "Switch to this space",
                 )
               })
+              acts.show(fn() { !can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
+                shell_ui::shell_settings_action_gap(dl)
+              })
               acts.show(fn() { can_delete() && !is_confirming_space() }, at_once=true, fn(dl : view::View) -> Unit {
-                let _ = shell_ui::shell_text_btn(
+                let _ = shell_ui::shell_settings_icon_action(
                   dl,
                   fn() { "Delete Space " + sp_now().name },
                   fn() {
                     ov_clear_settings_submodes(store)
                     store.confirm_delete_space_id.set(sid_sig.untracked())
                   },
-                  text_by=fn() { "Delete" },
+                  "trash",
+                  "Delete",
+                  danger=true,
                 )
               })
               acts.show(is_confirming_space, at_once=true, fn(cf : view::View) -> Unit {
                 let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
-                let _ = shell_ui::shell_danger_btn(
+                let _ = shell_ui::shell_settings_danger(
                   cf,
                   fn() { "Confirm Delete Space " + sp_now().name },
                   fn() {
@@ -1584,9 +1574,9 @@ fn build_zan_settings_extra_general(
                     store.confirm_delete_space_id.set("")
                     (store.invoke)("deleteSpace", json_obj_str("id", target))
                   },
-                  text_by=fn() { "Confirm Delete" },
+                  text_by=fn() { "Delete" },
                 )
-                let _ = shell_ui::shell_text_btn(
+                let _ = shell_ui::shell_settings_action(
                   cf,
                   fn() { "Cancel Delete Space" },
                   fn() { store.confirm_delete_space_id.set("") },
@@ -1599,16 +1589,11 @@ fn build_zan_settings_extra_general(
         },
         at_once=true,
       )
-      let _ = g.box(fn(add_row : view::View) -> Unit {
-        let _ = add_row
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-        .gap(view::Live::Is(8.0))
-        ov_flat_settings_input(
+      shell_ui::shell_settings_add_bar(g, fn(add_row : view::View) -> Unit {
+        ov_add_settings_input(
           add_row,
           store.new_space_field,
-          "New space name…",
+          "Add a space",
           "New Space Name",
           fn(v : String) -> Unit {
             let trimmed = v.trim()
@@ -1623,7 +1608,7 @@ fn build_zan_settings_extra_general(
             }
           },
         )
-        let _ = shell_ui::shell_primary_btn(
+        let _ = shell_ui::shell_settings_secondary(
           add_row,
           fn() { "Add Space" },
           fn() {
@@ -1638,7 +1623,7 @@ fn build_zan_settings_extra_general(
               (store.invoke)("createSpace", json_obj_str2("name", trimmed, "profileId", eff_pid))
             }
           },
-          text_by=fn() { "Add Space" },
+          text_by=fn() { "Add" },
         )
       })
     },
@@ -1648,7 +1633,7 @@ fn build_zan_settings_extra_general(
   shell_ui::shell_settings_group(
     parent,
     "Folders",
-    "Group pinned tabs in the active Space.",
+    "",
     fn() { !store.is_off_the_record.get() && matches(ov_kw_folders) },
     fn(g : view::View) -> Unit {
       g.each(
@@ -1665,19 +1650,19 @@ fn build_zan_settings_extra_general(
             .min_height(view::Live::Is(Some(42.0)))
             .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
             .gap(view::Live::Is(8.0))
+            shell_ui::shell_settings_row_glyph(row, shell_ui::ICON_FOLDER)
             let _ = row.box(fn(lbl : view::View) -> Unit {
               let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
               let _ = <ui::Text
                 in={lbl}
                 size={13.0}
-                weight={500}
                 color_by=>{lg::surface_in(lbl).ink}
                 text_by=>{fl_now().name}
               />.allow_ellipsis(view::Live::Is(true))
             })
             let _ = row.box(fn(acts : view::View) -> Unit {
               let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).rigid()
-              let _ = shell_ui::shell_text_btn(
+              let _ = shell_ui::shell_settings_icon_action(
                 acts,
                 fn() { "Add Active Tab to Folder " + fl_now().name },
                 fn() {
@@ -1687,13 +1672,16 @@ fn build_zan_settings_extra_general(
                     (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid_sig.untracked(), eff_sp))
                   }
                 },
-                text_by=fn() { "Add Active Tab" },
+                "folder-plus",
+                "Add the current tab",
               )
-              let _ = shell_ui::shell_text_btn(
+              let _ = shell_ui::shell_settings_icon_action(
                 acts,
                 fn() { "Delete Folder " + fl_now().name },
                 fn() { (store.invoke)("deleteFolder", json_obj_str("id", fid_sig.untracked())) },
-                text_by=fn() { "Delete" },
+                "trash",
+                "Delete",
+                danger=true,
               )
             })
           })
@@ -1701,24 +1689,19 @@ fn build_zan_settings_extra_general(
         },
         at_once=true,
       )
-      let _ = g.box(fn(add_row : view::View) -> Unit {
-        let _ = add_row
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-        .gap(view::Live::Is(8.0))
-        ov_flat_settings_input(
+      shell_ui::shell_settings_add_bar(g, fn(add_row : view::View) -> Unit {
+        ov_add_settings_input(
           add_row,
           store.new_folder_field,
-          "New folder name…",
+          "Add a folder",
           "New Folder Name",
           fn(v : String) -> Unit { zan_submit_new_folder(store, v) },
         )
-        let _ = shell_ui::shell_primary_btn(
+        let _ = shell_ui::shell_settings_secondary(
           add_row,
           fn() { "Add Folder" },
           fn() { zan_submit_new_folder(store, store.new_folder_field.text()) },
-          text_by=fn() { "Add Folder" },
+          text_by=fn() { "Add" },
         )
       })
     },
@@ -1728,7 +1711,7 @@ fn build_zan_settings_extra_general(
   shell_ui::shell_settings_group(
     parent,
     "Favorites",
-    "Pinned quick-access tiles at the top of the sidebar (up to 8 per Profile).",
+    "Up to 8 per profile, at the top of the sidebar.",
     fn() { !store.is_off_the_record.get() && matches(ov_kw_favorites) },
     fn(g : view::View) -> Unit {
       g.each(
@@ -1745,40 +1728,140 @@ fn build_zan_settings_extra_general(
             .min_height(view::Live::Is(Some(42.0)))
             .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
             .gap(view::Live::Is(8.0))
+            let _ = row.box(fn(ic : view::View) -> Unit {
+              let _ = ic.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0)).center()
+              let _ = shell_ui::shell_site_tile(
+                ic,
+                fn() { shell_ui::shell_url_parts(fav_now().url).0 },
+                size=20.0,
+                scope_by=fn() { store.favicon_scope.get() },
+              )
+            })
             let _ = row.box(fn(lbl : view::View) -> Unit {
               let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
               let _ = <ui::Text
                 in={lbl}
                 size={13.0}
-                weight={500}
                 color_by=>{lg::surface_in(lbl).ink}
                 text_by=>{fav_now().title}
               />.allow_ellipsis(view::Live::Is(true))
             })
-            let _ = shell_ui::shell_text_btn(
+            let _ = shell_ui::shell_settings_icon_action(
               row,
               fn() { "Remove Favorite " + fav_now().title },
               fn() { (store.invoke)("removeFavorite", json_obj_str("id", fid_sig.untracked())) },
-              text_by=fn() { "Remove" },
+              "close",
+              "Remove from Favorites",
+              danger=true,
             )
           })
           shell_ui::shell_settings_rule(slot)
         },
         at_once=true,
       )
-      let _ = g.box(fn(add_row : view::View) -> Unit {
-        let _ = add_row
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .lies_along(view::Live::Is(view::Lies::End))
-        .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-        let _ = shell_ui::shell_text_btn(
+      shell_ui::shell_settings_add_bar(g, fn(add_row : view::View) -> Unit {
+        // (as the other cards' add bars: what is added on the left, the button on the right)
+        let _ = add_row.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((10.0, 0.0, 0.0, 0.0)))
+          let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{lg::surface_in(lbl).ink_secondary} text="The current tab" />
+        })
+        let _ = shell_ui::shell_settings_secondary(
           add_row,
           fn() { "Favorite Current Tab" },
           fn() { (store.invoke)("addFavorite", "{}") },
-          text_by=fn() { "Favorite Current Tab" },
+          text_by=fn() { "Add" },
         )
       })
+    },
+  )
+
+  // 6. Extensions: each installed extension, shown in the sidebar's extension bar or not (`setExtensionPinned`), and
+  //    Chromium's extensions page.
+  shell_ui::shell_settings_group_dyn(
+    parent,
+    "Extensions",
+    fn() {
+      if store.extensions.get().length() == 0 { "No extensions are installed." } else { "Pinned extensions show in the sidebar." }
+    },
+    fn() { matches(ov_kw_extensions) },
+    fn(g : view::View) -> Unit {
+      // Each extension's icon, looked up once for the list in the window's favicon scope: a scope or list change wakes
+      // only the rows whose icon it changes.
+      shell_ui::shell_site_icons_ensure_registered()
+      let icons : signals::KeyedList[String, Option[(String, String, Int)]] = signals::keyed_list()
+      g.reacts(fn() {
+        let all : Array[(String, Option[(String, String, Int)])] = []
+        for e in store.extensions.get() {
+          match shell_ui::shell_site_icon_raw_scoped(store.favicon_scope.get(), e.icon_key) {
+            Some(k) => all.push((e.id, Some((k, "", 0))))
+            None => all.push((e.id, None))
+          }
+        }
+        all
+      }, fn(all : Array[(String, Option[(String, String, Int)])]) {
+        for p in all {
+          icons.put(p.0, p.1)
+        }
+      })
+      g.each(
+        fn() { store.extensions.get() },
+        fn(e : ExtensionItem) { e.id },
+        fn(slot : view::View, ext_sig : signals::Signal[ExtensionItem]) -> Unit {
+          let ext = fn() { ext_sig.get() }
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .min_height(view::Live::Is(Some(44.0)))
+            .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+            .gap(view::Live::Is(8.0))
+            // (its own icon where the host gives one, else its letter on a tile, as Favorites' sites)
+            let _ = row.box(fn(ic : view::View) -> Unit {
+              let _ = ic.width(view::Live::Is(Some(28.0))).height(view::Live::Is(Some(28.0))).shrink(view::Live::Is(0.0)).center()
+              let key_by = fn() { icons.get(ext().id).unwrap_or(None) }
+              ic.show(fn() { key_by().is_some() }, at_once=true, fn(img : view::View) -> Unit {
+                let _ = img
+                .width(view::Live::Is(Some(20.0)))
+                .height(view::Live::Is(Some(20.0)))
+                .radius(view::Live::Is(5.0))
+                .clips(view::Live::Is(true))
+                .image(view::Live::By(key_by))
+                .image_contains(view::Live::Is(true))
+              })
+              ic.show(fn() { key_by().is_none() }, at_once=true, fn(mono : view::View) -> Unit {
+                let _ = shell_ui::shell_site_tile(mono, fn() { ext().name }, size=20.0)
+              })
+            })
+            let _ = row.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              let _ = <ui::Text in={lbl} size={13.0} lines={1} color_by=>{lg::surface_in(lbl).ink} text_by=>{ext().name} />.allow_ellipsis(
+                view::Live::Is(true),
+              )
+            })
+            row.show(fn() { ext().can_pin }, at_once=true, fn(sw : view::View) -> Unit {
+              let _ = shell_ui::shell_settings_toggle(
+                sw,
+                fn() { ext().pinned },
+                fn(next : Bool) -> Unit { (store.invoke)("setExtensionPinned", json_obj_extension_pin(ext_sig.untracked().id, next)) },
+                fn() { "Pin " + ext().name + " in the sidebar: " + (if ext().pinned { "On" } else { "Off" }) },
+              )
+            })
+          })
+          shell_ui::shell_settings_rule(slot)
+        },
+        at_once=true,
+      )
+      shell_ui::shell_settings_press_row(
+        g,
+        "Manage Extensions",
+        "layers",
+        "Manage Extensions",
+        fn() { "" },
+        fn() {
+          (store.invoke)("executeCommand", json_obj_str("command", "openExtensions"))
+          ov_close(store)
+        },
+      )
     },
   )
 
@@ -1825,13 +1908,14 @@ fn ov_format_update_bytes(bytes : Int64) -> String {
 /// must stay whole in a 360pt window (the version and sizes go in the footnote).
 fn ov_update_status_label(u : UpdateStatusState) -> String {
   if u.state == "ready" {
-    if u.available_version != "" { "Ready · v" + u.available_version } else { "Update ready" }
+    if u.available_version != "" { "v" + u.available_version + " ready" } else { "Update ready" }
   } else if u.state == "checking" {
     "Checking…"
   } else if u.state == "downloading" {
     if u.total_bytes > 0L && u.downloaded_bytes >= 0L {
       let done = if u.downloaded_bytes > u.total_bytes { u.total_bytes } else { u.downloaded_bytes }
-      "Downloading · " + ((done * 100L) / u.total_bytes).to_string() + "%"
+      // (the bar beside it says it is a download; the version and size are in the footnote)
+      ((done * 100L) / u.total_bytes).to_string() + "%"
     } else {
       "Downloading…"
     }
@@ -1890,7 +1974,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
     fn(g : view::View) -> Unit {
       shell_ui::shell_settings_row(
         g,
-        "info-filled",
+        "info",
         "Version",
         fn(tr : view::View) -> Unit {
           let _ = <ui::Text
@@ -1909,7 +1993,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
       shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(
         g,
-        "sparkles-filled",
+        "refresh",
         "Updates",
         fn(tr : view::View) -> Unit {
           let _ = tr.box(fn(ctrl : view::View) -> Unit {
@@ -1919,6 +2003,17 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
             .height(view::Live::Is(Some(32.0)))
             .gap(view::Live::Is(8.0))
             .rigid()
+            ctrl.show(
+              fn() { store.update_status.get().state == "downloading" && store.update_status.get().total_bytes > 0L },
+              at_once=true,
+              fn(pw : view::View) -> Unit {
+                shell_ui::sk_progress(pw, fn() {
+                  let u = store.update_status.get()
+                  let done = if u.downloaded_bytes > u.total_bytes { u.total_bytes } else { u.downloaded_bytes }
+                  if u.total_bytes > 0L { done.to_double() / u.total_bytes.to_double() } else { 0.0 }
+                })
+              },
+            )
             ctrl.show(fn() { store.update_status.get().state != "ready" }, at_once=true, fn(st_wrap : view::View) -> Unit {
               let _ = <ui::Text
                 in={st_wrap}
@@ -1932,7 +2027,7 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               />
             })
             ctrl.show(fn() { store.update_status.get().state == "ready" }, at_once=true, fn(btn_wrap : view::View) -> Unit {
-              let _ = shell_ui::shell_primary_btn(
+              let _ = shell_ui::shell_settings_primary(
                 btn_wrap,
                 fn() { "Restart to Update" },
                 fn() { (store.invoke)("restartToUpdate", "{}") },
@@ -1946,11 +2041,11 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
               },
               at_once=true,
               fn(btn_wrap : view::View) -> Unit {
-                let _ = shell_ui::shell_text_btn(
+                let _ = shell_ui::shell_settings_secondary(
                   btn_wrap,
                   fn() { "Check for Updates" },
                   fn() { (store.invoke)("checkForUpdates", "{}") },
-                  text_by=fn() { "Check" },
+                  text_by=fn() { if store.update_status.get().state == "error" { "Retry" } else { "Check" } },
                 )
               },
             )
@@ -1963,10 +2058,10 @@ fn build_zan_settings_extra_about(parent : view::View, store : SidebarStore, q :
       shell_ui::shell_settings_rule(g)
       shell_ui::shell_settings_row(
         g,
-        "file-filled",
+        "file-text",
         "Release Notes",
         fn(tr : view::View) -> Unit {
-          let _ = shell_ui::shell_text_btn(
+          let _ = shell_ui::shell_settings_secondary(
             tr,
             fn() { "What's New" },
             fn() {
@@ -2675,6 +2770,10 @@ pub fn build_overlay_view(root : view::View, store : SidebarStore) -> Unit {
     extra_general=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_general(v, store, q) }),
     general_has_match=Some(fn(q : String) -> Bool { ov_general_has_match(store, q) }),
     extra_about=Some(fn(v : view::View, q : () -> String) -> Unit { build_zan_settings_extra_about(v, store, q) }),
+    open_url=Some(fn(url : String) -> Unit {
+      (store.invoke)("createTab", json_obj_str("url", url))
+      ov_close(store)
+    }),
     focus_filter=fn() { store.overlay_scope.untracked() == "all" },
     open_seq=fn() { store.overlay_seq.get() },
     banner=Some(fn(pane : view::View) -> Unit {

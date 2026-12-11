@@ -29,10 +29,10 @@ test "update status label: download percent, version, and plain fallbacks" {
     }
   }
   debug_assert(ov_update_status_label(st("checking", "", 0L, 0L)) == "Checking…", "checking")
-  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 0L, 2387324L)) == "Downloading · 0%", "0%")
-  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 1002676L, 2387324L)) == "Downloading · 41%", "41% rounds down")
-  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 2387324L, 2387324L)) == "Downloading · 100%", "100%")
-  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 9999999L, 2387324L)) == "Downloading · 100%", "never past 100%")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 0L, 2387324L)) == "0%", "0%")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 1002676L, 2387324L)) == "41%", "41% rounds down")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 2387324L, 2387324L)) == "100%", "100%")
+  debug_assert(ov_update_status_label(st("downloading", "0.4.0", 9999999L, 2387324L)) == "100%", "never past 100%")
   debug_assert(ov_update_status_label(st("downloading", "0.4.0", 500L, 0L)) == "Downloading…", "no total from an older host: no percent")
   debug_assert(ov_update_status_label(st("downloading", "", 0L, 0L)) == "Downloading…", "no version, no total")
   debug_assert(ov_update_status_label(st("installing", "0.4.0", 0L, 0L)) == "Preparing update…", "installing")
@@ -45,7 +45,7 @@ test "Settings About update card: progress from the host snapshot, no Check butt
   let states = [
     ("{\"state\":\"up-to-date\",\"currentVersion\":\"0.3.7\"}", "Up to date", true),
     ("{\"state\":\"checking\",\"currentVersion\":\"0.3.7\"}", "Checking…", false),
-    ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"delta\",\"downloadedBytes\":1002676,\"totalBytes\":2387324}", "Downloading · 41%", false),
+    ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"delta\",\"downloadedBytes\":1002676,\"totalBytes\":2387324}", "41%", false),
     ("{\"state\":\"downloading\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\",\"layer\":\"full\",\"downloadedBytes\":1002676}", "Downloading…", false),
     ("{\"state\":\"installing\",\"currentVersion\":\"0.3.7\",\"availableVersion\":\"0.4.0\"}", "Preparing update…", false),
     ("{\"state\":\"unsupported\",\"currentVersion\":\"\"}", "Dev build", false),
