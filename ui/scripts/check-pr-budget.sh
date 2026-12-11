@@ -190,25 +190,9 @@ if [ -f "$ROOT/ui/packages/zan_shell/src/sidebar_test.pion" ]; then
   fi
 fi
 
-# 4f. Win32 SDK header ordering: any C/C++ file including <commctrl.h> or <dwmapi.h>
-# must include <windows.h> first (Windows SDK 10.0.28000+ fails in prsht.h otherwise).
-python3 - "$ROOT" <<'PY'
-import pathlib, re, sys
-root = pathlib.Path(sys.argv[1])
-bad = []
-for p in sorted((root / "engine/overlay").rglob("*.cc")) + sorted((root / "engine/overlay").rglob("*.h")):
-    txt = p.read_text(encoding="utf-8", errors="replace")
-    m_dep = re.search(r'^\s*#include\s*<(commctrl|dwmapi|shellapi|shobjidl)\.h>', txt, re.M)
-    if not m_dep:
-        continue
-    m_win = re.search(r'^\s*#include\s*<windows\.h>', txt, re.M)
-    if not m_win or m_win.start() > m_dep.start():
-        bad.append(f"{p.relative_to(root)} includes <{m_dep.group(1)}.h> without prior <windows.h>")
-if bad:
-    for line in bad:
-        print(f"ERROR: {line}", file=sys.stderr)
-    sys.exit(1)
-PY
+# 4f. Win32 SDK header ordering: any C/C++/ObjC++ file under engine/overlay/ including a
+# <windows.h>-dependent Win32 SDK header must include <windows.h> first.
+python3 "$ROOT/ui/scripts/check_win_sdk_headers.py" "$ROOT"
 
 # 4g. PR commits must not be authored by a bot identity (skip GitHub synthetic merge commits).
 if [ "$BASE_OK" -eq 1 ]; then
