@@ -12,6 +12,7 @@ import time
 
 import websocket
 
+from address_search import check_search, search_provider
 from crashpad import environment, no_dumps, verify_handler
 
 NAME = "BrowserProfile"
@@ -194,7 +195,7 @@ def case_delete(browser, profile_id):
 
 
 @contextmanager
-def launch(exe, profile, lib):
+def launch(exe, profile, lib, search_base=None):
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -208,6 +209,9 @@ def launch(exe, profile, lib):
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
     else:
         args.append("--use-mock-keychain")
+    if search_base:
+        args.extend(["--google-base-url=" + search_base, "--no-proxy-server",
+                     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
     if lib:
         args.append("--zan-invar-lib=" + str(lib))
     with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=environment(profile)) as proc:
@@ -281,7 +285,8 @@ def main():
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zan-profiles-") as directory:
         profile = Path(directory)
-        with launch(exe, profile, lib) as browser:
+        with search_provider() as provider, launch(exe, profile, lib, search_base=provider[0]) as browser:
+            check_search(browser, until, provider)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
