@@ -2,7 +2,7 @@
 """Compiles the production `ZanVtsHelper` event and timer methods directly from
 `engine/scripts/apply-patches.mjs` under BOTH Cocoa (`IS_MAC=1`) and Aura
 (`IS_MAC=0`) builds and verifies:
-  1. Left-edge 2 DIP trigger works identically when window origin != (0, 0) on
+  1. Left-edge page-inset trigger works identically when window origin != (0, 0) on
      both Cocoa (window-local root_location -> ConvertPointFromWidget) and Aura
      (screen-space root_location -> ConvertPointFromScreen).
   2. Turning `IsExpandOnHoverEnabled()` OFF suppresses BOTH hover timer arming
@@ -306,7 +306,7 @@ int main() {
   assert(!h.outside_since_.has_value());
 
   // 5. Windowed mode vs maximized mode leading-edge hover trigger:
-  //    Windowed (maximized=false): x=-2 mousemove never expands; x=9 expands immediately;
+  //    Windowed (maximized=false): x=-2 mousemove never expands; x=7 expands immediately, x=8/9 stay on the page;
   //    kMouseExited crossing left edge (x=-2) also reveals immediately (Zen _getCrossedEdge parity),
   //    unless mouse button is held or window is maximized!
   h.expanded = false;
@@ -317,12 +317,16 @@ int main() {
   const int before_win = h.expand_calls;
 #if TEST_IS_MAC
   h.OnEvent({{-2, 300}, 0});
-  assert(h.expand_calls == before_win && !h.expanded);
+  h.OnEvent({{8, 300}, 0});
   h.OnEvent({{9, 300}, 0});
+  assert(h.expand_calls == before_win && !h.expanded);
+  h.OnEvent({{7, 300}, 0});
 #else
   h.OnEvent({{98, 300}, 0});
-  assert(h.expand_calls == before_win && !h.expanded);
+  h.OnEvent({{108, 300}, 0});
   h.OnEvent({{109, 300}, 0});
+  assert(h.expand_calls == before_win && !h.expanded);
+  h.OnEvent({{107, 300}, 0});
 #endif
   assert(h.expand_calls == before_win + 1 && h.expanded);
 
@@ -355,7 +359,7 @@ int main() {
 
   // Windowed outside-left 120 DIP keep-alive keeps flyout open at x=origin_x-80,
   // while x=origin_x-130 collapses cleanly after 150ms:
-  h.v.card.bounds = gfx::Rect{108, 8, 232, 784};
+  h.v.card.bounds = gfx::Rect{104, 4, 232, 792};
   h.outside_since_.reset();
   display::Screen::Get()->p = {20, 300};  // origin_x(100) - 80
   base::now = 700;
@@ -370,28 +374,28 @@ int main() {
   h.CheckFlyoutExit();
   assert(!h.expanded);
 
-  // Maximized mode uses a 6 DIP trigger strip [0, 6) matching the exact
-  // non-content inset border (zero webpage overlap), rejecting x=6/9 and kMouseExited:
+  // Maximized mode uses a 8 DIP trigger strip [0, 8) matching the exact
+  // non-content inset border (zero webpage overlap), rejecting x=8/9 and kMouseExited:
   h.v.w.maximized = true;
   const int before_max = h.expand_calls;
 #if TEST_IS_MAC
   h.OnEvent({{9, 300}, 0});
-  h.OnEvent({{6, 300}, 0});
+  h.OnEvent({{8, 300}, 0});
   h.OnEvent({{-2, 300}, 0, ui::EventType::kMouseExited});
   assert(h.expand_calls == before_max && !h.expanded);
-  h.OnEvent({{5, 300}, 0});
+  h.OnEvent({{7, 300}, 0});
 #else
   h.OnEvent({{109, 300}, 0});
-  h.OnEvent({{106, 300}, 0});
+  h.OnEvent({{108, 300}, 0});
   h.OnEvent({{98, 300}, 0, ui::EventType::kMouseExited});
   assert(h.expand_calls == before_max && !h.expanded);
-  h.OnEvent({{105, 300}, 0});
+  h.OnEvent({{107, 300}, 0});
 #endif
   assert(h.expand_calls == before_max + 1 && h.expanded);
 
-  // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[40, 792))
+  // Moving cursor into top caption reservation (e.g. reserved_top=32 -> card y=[36, 796))
   // collapses flyout cleanly after 150ms in BOTH windowed & maximized:
-  h.v.card.bounds = gfx::Rect{108, 40, 232, 752};
+  h.v.card.bounds = gfx::Rect{104, 36, 232, 760};
   for (bool is_max : {false, true}) {
     h.v.w.maximized = is_max;
     for (int y_margin : {4, 20, 31}) {
@@ -405,11 +409,11 @@ int main() {
       assert(!h.expanded);
     }
   }
-  // Inside actual laid-out card (y=40..791), leading 8 DIP gap (x=100, y=100),
-  // or the 8 DIP floating margin right above / below the card stays expanded:
+  // Inside actual laid-out card (y=36..795), leading 4 DIP gap (x=100, y=100),
+  // or the 4 DIP floating margin right above / below the card stays expanded:
   h.v.w.maximized = false;
   for (gfx::Point p : {gfx::Point{220, 40}, gfx::Point{100, 100},
-                       gfx::Point{220, 32}, gfx::Point{220, 796}}) {
+                       gfx::Point{220, 32}, gfx::Point{220, 799}}) {
     h.expanded = true;
     h.outside_since_.reset();
     display::Screen::Get()->p = p;
@@ -419,10 +423,10 @@ int main() {
     h.CheckFlyoutExit();
     assert(h.expanded);
   }
-  h.v.card.bounds = gfx::Rect{108, 8, 232, 784};
+  h.v.card.bounds = gfx::Rect{104, 4, 232, 792};
 
-  // Win11 0.3.6 (maximized, card top at y=8): the pointer thrown at the
-  // screen top on its way to the card's first-row buttons rests in the 8 DIP
+  // Win11 0.3.6 (maximized, card top at y=4): the pointer thrown at the
+  // screen top on its way to the card's first-row buttons rests in the 4 DIP
   // floating margin above the card. The exit poll (and upstream's mouse-exit
   // path, which asks the same question) must keep the flyout open there, in
   // the top-leading corner and along the bottom margin, but not past the
@@ -454,7 +458,7 @@ int main() {
   h.v.w.maximized = false;
   h.expanded = false;
 
-  // Fullscreen omits 6 DIP webpage inset -> tight 4 DIP trigger [0, 4), rejecting x=4/5:
+  // Fullscreen omits the webpage inset -> tight 4 DIP trigger [0, 4), rejecting x=4/5:
   h.v.w.maximized = false;
   h.v.w.fullscreen = true;
   const int before_fs = h.expand_calls;
@@ -741,6 +745,7 @@ class ZanShellView {
  public:
   bool flyout_layout_active() const { return flyout_layout_active_; }
   bool GetVisible() const { return visible_; }
+  void UpdateFlyoutShadowClip(ShadowFrameView*) const {}
   void SetFlyoutLayoutActive(bool, ShadowFrameView*);
   void SetFlyoutCornerRadii(int, int, ShadowFrameView*);
   bool flyout_layout_active_ = true, visible_ = true;
@@ -860,7 +865,9 @@ struct TabbedLayoutHarness {
     bool clip_content_for_animation = false;
     const int inset_amount = horizontal_layout.vertical_tab_strip_width -
                              GetVerticalTabStripContentOverlap();
-    params.InsetHorizontal(inset_amount, true);
+    const bool no_rail = horizontal_layout.vertical_tab_strip_width == 0 &&
+        views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId);
+    params.InsetHorizontal(no_rail ? 0 : inset_amount, true);
 ''' + tabbed_layout_snippet + r'''
     // Exact M159 SidePanel + shadow_box layout (lines 1152-1177):
     const bool side_panel_is_animating = (panel_mode != 0 && reveal > 0.0 && reveal < 1.0);
@@ -1101,7 +1108,18 @@ static std::function<void(HWND, HRGN)> g_on_set_window_rgn;
 static bool g_fail_next_unclip = false;
 static int g_unclip_attempts = 0;
 
-struct views_Widget { HWND hwnd = nullptr; };
+struct MockRoot {
+  gfx::Rect bounds{0,0,1000,800};
+  gfx::Rect GetLocalBounds() const { return bounds; }
+};
+struct views_Widget {
+  HWND hwnd = nullptr;
+  MockRoot root{};
+  MockRoot* GetRootView() { return &root; }
+};
+struct RECT { int left, top, right, bottom; };
+static RECT native_client{0,0,1000,800};
+BOOL GetClientRect(HWND, RECT* r) { *r = native_client; return TRUE; }
 namespace views {
 using Widget = views_Widget;
 class NativeViewHost {
@@ -1167,7 +1185,21 @@ BOOL UnhookWinEvent(HWINEVENTHOOK) {
   ++g_hook_uninstalls;
   return TRUE;
 }
-UINT GetDpiForWindow(HWND) { return 96; }
+UINT mock_dpi = 96;
+UINT GetDpiForWindow(HWND) { return mock_dpi; }
+namespace display::win {
+struct ScreenWin {
+  gfx::Rect DIPToClientRect(HWND, const gfx::Rect& rect) {
+    const double scale = mock_dpi / 96.0;
+    const int x = std::floor(rect.x() * scale);
+    const int y = std::floor(rect.y() * scale);
+    const int right = std::ceil((rect.x() + rect.width()) * scale);
+    const int bottom = std::ceil((rect.y() + rect.height()) * scale);
+    return gfx::Rect(x, y, right - x, bottom - y);
+  }
+};
+ScreenWin* GetScreenWin() { static ScreenWin screen; return &screen; }
+}  // namespace display::win
 void SetLastError(int) {}
 int GetLastError() { return 0; }
 bool g_fail_set_window_subclass = false;
@@ -1264,6 +1296,23 @@ int main() {
   PositionChildHwnd(&hostA, childA, 0, 0, false, false);
   assert(g_wins[childA].visible);
   assert(ChildHwndStates()[reinterpret_cast<uintptr_t>(childA)].applied.visible);
+  // An 800-DIP root may end on the 1199th physical pixel rather than
+  // the 1200th. Record the *actual* SetWindowPos rect under a mirrored layout.
+  for (const bool rtl : {false, true}) {
+    mock_dpi = 144;
+    native_client = {0,0,1499,1199};
+    base::i18n::g_is_rtl = rtl;
+    hostA.bounds = gfx::Rect(rtl ? 764 : 4, 4, 232, 792);
+    PositionChildHwnd(&hostA, childA, 12, 12, true, false);
+    const auto& observed = g_wins[childA];
+    assert(observed.y == 6 && native_client.bottom - (observed.y + observed.h) == 6);
+    assert((rtl ? native_client.right - (observed.x + observed.w) : observed.x) == 6);
+  }
+  mock_dpi = 96;
+  native_client = {0,0,1000,800};
+  base::i18n::g_is_rtl = false;
+  hostA.bounds = gfx::Rect(0,0,240,600);
+  PositionChildHwnd(&hostA, childA, 0, 0, false, false);
   // Repeating identical layout keeps it visible:
   PositionChildHwnd(&hostA, childA, 12, 12, true, false);
   assert(g_wins[childA].visible);
@@ -1997,6 +2046,8 @@ struct ZanShellView {
   bool visible = false;
   bool flyout_active = false;
   gfx::Rect rect{0, 0, 0, 0};
+  bool dom_fullscreen = false;
+  int GetFlyoutWindowInset() const { return dom_fullscreen ? 0 : 4; }
   int reserved_top_caption_height() const { return 0; }
   void SetFlyoutLayoutActive(bool a, void*) { flyout_active = a; }
   void SetFlyoutCornerRadii(int, int) {}
@@ -2353,6 +2404,12 @@ int main() {
     r.OnMouseMoved();
     assert(r.is_expanded_on_hover_ && r.hides == 0);
 
+    r.is_expanded_on_hover_ = false;
+    r.shell.dom_fullscreen = true;
+    kLeadingEdgeReveal(&r);
+    assert(r.reveals == 1 && !r.is_expanded_on_hover_);
+    r.shell.dom_fullscreen = false;
+
     // Real upstream locks still veto the reveal.
     r.is_expanded_on_hover_ = false;
     r.force_collapse_lock_count_ = 1;
@@ -2369,8 +2426,8 @@ int main() {
         auto& r = scene.r;
         scene.OpenFlyout();
         assert(r.region_w == 240 && r.shell.flyout_active);
-        assert(r.shell.rect.x() == 8 && r.shell.rect.y() == 8 &&
-               r.shell.rect.width() == 232 && r.shell.rect.height() == 784);
+        assert(r.shell.rect.x() == 4 && r.shell.rect.y() == 4 &&
+               r.shell.rect.width() == 232 && r.shell.rect.height() == 792);
 
         // Pin (recording 00:29.99, docked width 400 DIP).
         scene.ToggleSidebar(/*collapse=*/false);

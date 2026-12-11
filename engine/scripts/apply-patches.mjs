@@ -649,7 +649,8 @@ class ZanVtsHelper : public ui::EventObserver {
     if (card_view && card_view->GetVisible()) {
       card_rect = gfx::IntersectRects(r, card_view->GetBoundsInScreen());
     } else {
-      const int v_inset = zan::FlyoutCardVerticalInsetDip(r.height());
+      const int v_inset = zan::FlyoutWindowInset(
+          vts_->GetWidget() && vts_->GetWidget()->IsFullscreen(), false);
       card_rect = gfx::Rect(r.x(), r.y() + v_inset, r.width(),
                             std::max(0, r.height() - 2 * v_inset));
     }
@@ -849,6 +850,11 @@ ZanVtsHelpers() {
                               self->GetFocusManager()->GetFocusedView()))
                       << " locks=" << self->force_collapse_lock_count_ << "/"
                       << self->keep_current_state_lock_count_;
+              auto* shell = static_cast<zan::ZanShellView*>(
+                  self->GetViewByID(zan::kZanShellViewId));
+              if (!shell || shell->GetFlyoutWindowInset() == 0) {
+                return;
+              }
               if (!self->state_controller_->ShouldDisplayVerticalTabs() ||
                   !self->state_controller_->IsCollapsed() ||
                   !self->state_controller_->IsExpandOnHoverEnabled() ||
@@ -934,7 +940,7 @@ ${newHitBlock}`,
 
   // ZAN_VTS_MEMBER_BROWSER_V7: 0 DIP collapsed width (Arc/Zen full hide + 0px-reflow flyout),
   // smooth left-edge slide without <80 DIP pop, rounded trailing flyout card + soft shadow,
-  // windowed-mode 10 DIP + 4 DIP border-slop leading-edge hover reveal,
+  // page-inset leading-edge hover reveal with windowed border slop,
   // Space-colored BrowserView backdrop, and zero-width Route D member browsers.
   const v7MinAndPref = `gfx::Size VerticalTabStripRegionView::GetMinimumSize() const {
   if (zan::IsMemberBrowser(browser_view()->browser())) {  // ZAN_VTS_MEMBER_BROWSER_V7
@@ -1091,9 +1097,10 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
                 .value_or(0.0) > 0.0;
     const zan::SidebarShellLayout shell_layout = zan::ComputeSidebarShellLayout(
         bounds().width(), bounds().height(),
-        zan_shell->reserved_top_caption_height(), resize_area_width_,
+        flying_out ? 0 : zan_shell->reserved_top_caption_height(), resize_area_width_,
         uncollapsed_width(), tabs::kVerticalTabStripDefaultUncollapsedWidth,
-        is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0);
+        is_member, flying_out, IsAnimatingSize(), docking_flyout, 0, 0,
+        flying_out ? zan_shell->GetFlyoutWindowInset() : 0);
     if (!shell_layout.visible) {
       zan_shell->SetFlyoutLayoutActive(false, shadow_frame());
       zan_shell->SetVisible(false);
@@ -1242,6 +1249,7 @@ gfx::Size VerticalTabStripRegionView::CalculatePreferredSize(
     if (auto* zan_shell = GetViewByID(zan::kZanShellViewId);
         zan_shell && zan_shell->GetVisible()) {
       shadow_frame_->SetBoundsRect(zan_shell->bounds());
+      static_cast<zan::ZanShellView*>(zan_shell)->UpdateFlyoutShadowClip(shadow_frame());
     } else {
       shadow_frame_->SetBoundsRect(GetLocalBounds());
     }
@@ -4788,6 +4796,16 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
         );
       }
 
+      if (!r.includes("zan::kPageFrameInsetDip")) {
+        r = replaceOnce(r, '#include "chrome/browser/ui/zan/zan_hooks.h"',
+            '#include "chrome/browser/ui/zan/zan_frame_spacing.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"',
+            "multi_contents_view:frame_spacing_header");
+        r = replaceOnce(r, "? 6\n          : 0;", "? zan::kPageFrameInsetDip\n          : 0;",
+            "multi_contents_view:frame_spacing_top");
+        r = replaceOnce(r, "TLBR(zan_top_inset, 6, 6, 6)",
+            "TLBR(zan_top_inset, zan::kPageFrameInsetDip,\n                                         zan::kPageFrameInsetDip, zan::kPageFrameInsetDip)",
+            "multi_contents_view:frame_spacing_edges");
+      }
       return r;
     };
 
@@ -4967,9 +4985,48 @@ patchFile(
     out = replaceOnce(
       out,
       '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"',
-      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#if BUILDFLAG(IS_WIN)\n#include "chrome/browser/ui/zan/zan_switches.h"\n#endif',
+      '#include "chrome/browser/ui/views/frame/shadow_frame_view.h"\n#include "chrome/browser/ui/zan/zan_frame_spacing.h"\n#include "chrome/browser/ui/zan/zan_switches.h"',
       "tabbed_layout:flyout_shadow_includes"
     );
+    out = replaceOnce(out,
+        "    views().vertical_tab_strip_region_view->SetToolbarHeightForLayout(",
+        `    auto* region = views().vertical_tab_strip_region_view.get();
+    if (region->parent() == views().browser_view &&
+        region->GetWidget() && region->GetViewByID(zan::kZanShellViewId) &&
+        (region->is_expanded_on_hover() ||
+         layout_data_->vertical_tab_strip_animation.current_motion ==
+             TabStripAnimations::kCollapseOnHover)) {
+      // Proposed bounds of the actual window, expressed in logical BrowserView
+      // coordinates. Panels and inspected WebContents do not enter this layout.
+      auto* browser_view = views().browser_view.get();
+      auto* root = browser_view->GetWidget()->GetRootView();
+      const gfx::Rect client = browser_view->GetMirroredRect(
+          views::View::ConvertRectToTarget(root, browser_view, root->GetLocalBounds()));
+      int top = client.y();
+      if (delegate().IsToolbarVisible() && toolbar_bounds) {
+        int bar_bottom = toolbar_bounds->bottom();
+        if (delegate().IsBookmarkBarVisible()) {
+          if (auto bookmarks = layout.GetBoundsFor(views().bookmark_bar, browser_view)) {
+            bar_bottom = std::max(bar_bottom, bookmarks->bottom());
+          }
+        }
+        // The child adds half the separation. Its visible top is bar_bottom
+        // minus half the separation and its visible bottom is client.bottom()-4.
+        const int inset = zan::FlyoutWindowInset(region->GetWidget()->IsFullscreen(), false);
+        top = std::max(top, bar_bottom - 2 * inset);
+      }
+      auto& bounds = layout.children.at(region).bounds;
+      bounds = gfx::Rect(client.x(), top, bounds.width(),
+                         std::max(0, client.bottom() - top));
+    }
+    views().vertical_tab_strip_region_view->SetToolbarHeightForLayout(`,
+        "tabbed_layout:window_relative_flyout");
+    out = replaceOnce(out,
+        "      params.InsetHorizontal(inset_amount, /*leading=*/true);",
+        `      const bool no_rail = horizontal_layout.vertical_tab_strip_width == 0 &&
+          views().vertical_tab_strip_region_view->GetViewByID(zan::kZanShellViewId);
+      params.InsetHorizontal(no_rail ? 0 : inset_amount, /*leading=*/true);`,
+        "tabbed_layout:no_hidden_rail_overlap");
     out = replaceOnce(
       out,
       "      shadow_frame->SetShadowCornerRadius(vertical_tabs_bottom_corner_size);",
@@ -5195,7 +5252,7 @@ double ComputeZanHoverWidthFactor(double raw_hover_width,
         const int zan_collapsed_w =
             views().vertical_tab_strip_region_view->GetMinimumSize().width();
         unclipped_contents_region.Inset(gfx::Insets::TLBR(
-            0, zan_collapsed_w - GetVerticalTabStripContentOverlap(), 0, 0));
+            0, zan_collapsed_w == 0 ? 0 : zan_collapsed_w - GetVerticalTabStripContentOverlap(), 0, 0));
       } else {
         unclipped_contents_region.Inset(gfx::Insets::TLBR(
             0, inset_amount, 0, 0));

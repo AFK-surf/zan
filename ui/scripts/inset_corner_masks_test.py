@@ -6,7 +6,7 @@ Compiles and executes three production layers under `-std=c++20 -Wall -Wextra -W
      - Single-pane vs Split View vs Fullscreen vs custom image theme vs non-Aura enablement.
      - Visual (10 DIP) vs Aura hardware clip (8 DIP) separation at 45 deg (0.828 DIP / 1.24 px @ 150%)
        and x=8 (0.202 DIP / 0.303 px @ 150%), plus non-Aura fallback keeping full 10 DIP.
-     - Standard 6 DIP gutter (11x11 tiles), top-toolbar-visible (`container.y == 0`) bleed clamp,
+     - Standard 8 DIP gutter (11x11 tiles), top-toolbar-visible (`container.y == 0`) bleed clamp,
        narrow container radius clamp & zero tile overlap, RTL horizontal mirroring.
   2. Real production `zan_inset_corner_masks.cc`:
      - 4 compact LAYER_TEXTURED click-through a11y-invisible tiles, LTR & RTL `OnPaint`,
@@ -93,9 +93,9 @@ int main() {
   const double x8_gap = 10.0 - std::sqrt(100.0 - 4.0);
   check(std::fabs(x8_gap - 0.202041) < 0.001, "x=8 gap is ~0.202 DIP");
 
-  // 4. Standard 6 DIP gutter on all 4 sides (hidden top toolbar)
-  const zan::InsetRect host{0, 0, 1012, 812};
-  const zan::InsetRect container{6, 6, 1000, 800};
+  // 4. Standard 8 DIP gutter on all 4 sides (hidden top toolbar)
+  const zan::InsetRect host{0, 0, 1016, 816};
+  const zan::InsetRect container{8, 8, 1000, 800};
   const auto tiles = zan::ComputeCornerMaskTiles(host, container, 10.0f, true);
   for (int i = 0; i < 4; ++i) {
     check(tiles[i].visible, "All 4 corner tiles visible in standard inset");
@@ -108,28 +108,28 @@ int main() {
           "Tile strictly inside host bounds");
     check(tiles[i].radius == 10.0f, "Tile visual radius is 10 DIP");
   }
-  check(tiles[0].bounds_in_host == (zan::InsetRect{5, 5, 11, 11}),
+  check(tiles[0].bounds_in_host == (zan::InsetRect{7, 7, 11, 11}),
         "TopLeft bounds exact");
   check(tiles[0].container_in_tile == (zan::InsetRect{1, 1, 1000, 800}),
         "TopLeft container offset exact");
-  check(tiles[1].bounds_in_host == (zan::InsetRect{996, 5, 11, 11}),
+  check(tiles[1].bounds_in_host == (zan::InsetRect{998, 7, 11, 11}),
         "TopRight bounds exact");
-  check(tiles[2].bounds_in_host == (zan::InsetRect{5, 796, 11, 11}),
+  check(tiles[2].bounds_in_host == (zan::InsetRect{7, 798, 11, 11}),
         "BottomLeft bounds exact");
-  check(tiles[3].bounds_in_host == (zan::InsetRect{996, 796, 11, 11}),
+  check(tiles[3].bounds_in_host == (zan::InsetRect{998, 798, 11, 11}),
         "BottomRight bounds exact");
 
   // 5. Top toolbar visible (zan_top_inset == 0 -> container.y == 0)
-  const zan::InsetRect container_no_top{6, 0, 1000, 806};
+  const zan::InsetRect container_no_top{8, 0, 1000, 808};
   const auto tiles_no_top =
       zan::ComputeCornerMaskTiles(host, container_no_top, 10.0f, true);
-  check(tiles_no_top[0].bounds_in_host == (zan::InsetRect{5, 0, 11, 10}),
+  check(tiles_no_top[0].bounds_in_host == (zan::InsetRect{7, 0, 11, 10}),
         "TopLeft top bleed clamped to 0 when container.y == 0");
   check(tiles_no_top[0].container_in_tile.y == 0,
         "TopLeft container y offset is 0 when top bleed clamped");
-  check(tiles_no_top[1].bounds_in_host == (zan::InsetRect{996, 0, 11, 10}),
+  check(tiles_no_top[1].bounds_in_host == (zan::InsetRect{998, 0, 11, 10}),
         "TopRight top bleed clamped to 0 when container.y == 0");
-  check(tiles_no_top[2].bounds_in_host == (zan::InsetRect{5, 796, 11, 11}),
+  check(tiles_no_top[2].bounds_in_host == (zan::InsetRect{7, 798, 11, 11}),
         "BottomLeft keeps 1 DIP bottom bleed");
 
   // 6. Narrow container clamps radius and prevents tile overlap
