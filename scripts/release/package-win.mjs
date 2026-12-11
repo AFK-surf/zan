@@ -8,11 +8,14 @@
  * windowless Launch Zan.vbs & zan.cmd launchers with dedicated `%LOCALAPPDATA%\Zan\User Data`,
  * produces `Zan-<version>-win32-x64.zip`, and builds `Zan-Setup-<version>-win32-x64.exe`
  * (NSIS LZMA by default, or ZANSFX02 native GPU installer with `--installer-format sfx`).
+ * With the Certum SimplySign credentials of sign-win.mjs in the environment, every unsigned .exe/.dll of the
+ * payload is Authenticode-signed before the zip and the installer are built from it, the uninstaller while NSIS
+ * compiles, and Setup.exe before its .sha256 is written; without them the package is unsigned.
  *
  * Usage:
  *   node scripts/release/package-win.mjs [--version 0.3.3] [--out-dir dist/win32-x64]
  *     [--invar-lib ui/out/zan_invar_shell.dll] [--installer-format nsis|sfx] [--sfx-ui <exe>]
- *     [--skip-build] [--skip-installer]
+ *     [--skip-build] [--skip-installer] [--require-signing | --skip-signing]
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -21,6 +24,7 @@ import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { assertNativeGpuHost, assertNativeInvarLib, resolveHostEngineVersion } from "./native-host-check.mjs";
+import { createWinSigner, CREDENTIAL_ENV_KEYS } from "./sign-win.mjs";
 import { buildWinGoExe } from "./win-go-build.mjs";
 
 const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
@@ -56,6 +60,30 @@ const sfxUiPath = sfxUiArg
   : path.join(rootDir, "installer", "ui", "out", "zan-setup-ui.exe");
 const skipBuild = args.includes("--skip-build");
 const skipInstaller = args.includes("--skip-installer");
+
+let signer;
+try {
+  signer = createWinSigner({
+    requireSigning: args.includes("--require-signing"),
+    skipSigning: args.includes("--skip-signing"),
+  });
+  // A signature goes after the 144-byte ZANSFX02 trailer, and the stub looks for that trailer at the end of the file.
+  if (signer.enabled && installerFormat === "sfx" && !skipInstaller) {
+    throw new Error("Authenticode signing is not supported with --installer-format sfx; use the NSIS installer.");
+  }
+} catch (err) {
+  console.error(`ERROR: ${err.message}`);
+  process.exit(1);
+}
+// The signer keeps the credentials; nothing started from here on (engine sync, Go, tar, makensis) inherits them.
+for (const key of CREDENTIAL_ENV_KEYS) {
+  delete process.env[key];
+}
+console.log(
+  signer.enabled
+    ? "Authenticode signing: enabled (Certum SimplySign through Jsign)."
+    : `Authenticode signing: skipped (${signer.reason}); the package will be unsigned.`,
+);
 
 function run(cmd, cmdArgs, opts = {}) {
   execFileSync(cmd, cmdArgs, { stdio: "inherit", ...opts });
@@ -253,6 +281,9 @@ try {
     '@echo off\r\nif exist "%~dp0ZanLauncher.exe" (\r\n  start "" "%~dp0ZanLauncher.exe" %*\r\n) else (\r\n  start "" "%~dp0chrome.exe" --user-data-dir="%LOCALAPPDATA%\\Zan\\User Data" %*\r\n)\r\n',
   );
 
+  // The tree hash, the zip and the installer below must all be made from the signed files.
+  await signer.signTree(payloadDir);
+
   fs.mkdirSync(outDir, { recursive: true });
 
   if (fs.existsSync(path.join(updaterDir, "go.mod"))) {
@@ -342,8 +373,13 @@ try {
     if (process.env.ZAN_NSIS_SOLID_LZMA === "1") {
       nsisArgs.push("-DZAN_SOLID_LZMA");
     }
+    if (signer.enabled) {
+      nsisArgs.push(`-DUNINST_SIGN_CMD="${process.execPath}" "${path.join(scriptDir, "sign-win.mjs")}" --require-signing`);
+    }
     nsisArgs.push(nsiFile);
-    await runAsync(makensis, nsisArgs);
+    // makensis alone gets the credentials back, to hand them to the uninstaller hook it runs.
+    await runAsync(makensis, nsisArgs, { env: { ...process.env, ...signer.credentialEnv } });
+    await signer.signFiles([exeOut]);
     const exeSha = writeSha256(exeOut);
     console.log(`Packaged installer:    ${exeOut}`);
     console.log(`SHA-256:               ${exeSha}`);
