@@ -94,7 +94,7 @@ class Browser:
             return len(matches) == 1 and self.desktop.field_value(matches[0]) == value
         until("exact value in " + label, entered, self.proc)
 
-    def settings(self):
+    def settings(self, section="Profiles"):
         if sys.platform == "win32":
             # A newly activated Profile can have focus in its web contents.
             # Use the native sidebar rather than sending a shortcut to that page.
@@ -102,8 +102,8 @@ class Browser:
             self.click("Settings")
         else:
             self.desktop.settings()
-        self.fill("Filter Settings", "Profiles")
-        self.control("New Profile Name")
+        self.fill("Filter Settings", section)
+        self.control("New Space Name" if section == "Spaces" else "New Profile Name")
 
     def profile_id(self, name):
         return until("persisted profile " + name,
@@ -191,6 +191,71 @@ def case_delete(browser, profile_id):
                 and not browser.desktop.find("Rename Profile " + RENAMED))
     until("profile removed from UI and disk", removed, browser.proc)
     browser.check("delete")
+
+
+def stored_spaces(browser):
+    path = browser.profile / "Zan" / "global.json"
+    if not path.is_file():
+        return {}
+    return {s["id"]: s for s in json.loads(path.read_text(encoding="utf8"))["spaces"]}
+
+
+def case_create_spaces(browser):
+    browser.fill("Filter Settings", "Spaces")
+    new_spaces = {}
+    for name, submit in (("MorningSpace", "button"), ("AfternoonSpace", "return")):
+        browser.fill("New Space Name", name)
+        if submit == "button":
+            browser.click("Add Space")
+        else:
+            browser.desktop.enter(browser.control("New Space Name"))
+        space_id = until("saved space " + name, lambda: next(
+            (key for key, item in stored_spaces(browser).items()
+             if item["name"] == name and item["profileId"] == "Default"), None), browser.proc)
+        new_spaces[name] = space_id
+        browser.check("create space via " + submit)
+    for name in new_spaces:
+        browser.control("Delete Space " + name)
+    if len(set(new_spaces.values())) != 2:
+        raise AssertionError("The two created spaces must have distinct IDs")
+    return new_spaces
+
+
+def case_switch_spaces(browser):
+    # Only the inactive space exposes Switch. Make each one active in turn.
+    for target, other in (("AfternoonSpace", "MorningSpace"), ("MorningSpace", "AfternoonSpace")):
+        switch = "Switch to Space " + target
+        browser.click(switch)
+        until("switch left the old space", lambda: not browser.desktop.find(switch), browser.proc)
+        if not browser.desktop.find("Filter Settings"):
+            browser.settings("Spaces")
+        browser.control("Switch to Space " + other)
+        if browser.desktop.find("Switch to Space " + target):
+            raise AssertionError("Target space did not become active: " + target)
+        browser.check("switch to " + target)
+
+
+def case_delete_space(browser, new_spaces):
+    if browser.desktop.find("Filter Settings"):
+        browser.fill("Filter Settings", "Spaces")
+    else:
+        browser.settings("Spaces")
+    for name, space_id in new_spaces.items():
+        if stored_spaces(browser).get(space_id, {}).get("name") != name:
+            raise AssertionError("Created space did not survive restart: " + name)
+        browser.control("Delete Space " + name)
+    for label in ("Delete Space AfternoonSpace", "Confirm Delete Space AfternoonSpace"):
+        item = browser.control(label)
+        if sys.platform == "win32":
+            item.iface_invoke.Invoke()
+        else:
+            browser.desktop.click(item)
+    def removed():
+        spaces = stored_spaces(browser)
+        return (new_spaces["MorningSpace"] in spaces and new_spaces["AfternoonSpace"] not in spaces
+                and not browser.desktop.find("Delete Space AfternoonSpace"))
+    until("only the selected space was removed", removed, browser.proc)
+    browser.check("delete space")
 
 
 @contextmanager
@@ -288,9 +353,12 @@ def main():
             created = case_create(browser)
             case_rename(browser, created)
             case_switch(browser, original)
+            spaces = case_create_spaces(browser)
+            case_switch_spaces(browser)
         with launch(exe, profile, lib) as browser:
             browser.settings()
             case_delete(browser, created)
+            case_delete_space(browser, spaces)
         final = catalog(profile)
         if created in final or "Default" not in final:
             raise RuntimeError("Deleted profile persisted after shutdown")
