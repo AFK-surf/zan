@@ -1,0 +1,123 @@
+name: DIAG real browser Add Profile
+on:
+  push:
+    branches: [diag/profile-action-043]
+permissions:
+  contents: read
+jobs:
+  add-profile:
+    runs-on: windows-2022
+    timeout-minutes: 4
+    steps:
+      - name: Verify the published portable archive and start a fresh profile
+        shell: pwsh
+        run: |
+          $base = "https://zan-surf.pages.dev/r/"
+          $envelope = Invoke-RestMethod "${base}releases/0.4.3/manifest.json"
+          $m = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($envelope.signed)) | ConvertFrom-Json
+          $zip = $m.platforms.'win32-x64'.archive
+          if ($m.version -ne "0.4.3" -or $zip.url -ne "releases/0.4.3/Zan-0.4.3-win32-x64.zip") { throw "Unexpected release" }
+          curl.exe --fail --silent --show-error --location --retry 2 "${base}$($zip.url)" -o portable.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash portable.zip).Hash.ToLowerInvariant()
+          if ($hash -ne $zip.sha256 -or $hash -ne "8295961d604ee105e56b21ee6bcb30cd324940ac77808f5395d95f10226aa8f1") { throw "Hash mismatch" }
+          7z x portable.zip -oportable -bso0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -q pillow pywin32 comtypes
+      - name: Add a profile through the live Settings page
+        shell: pwsh
+        run: |
+          @'
+          import ctypes, json, os, subprocess, time
+          from pathlib import Path
+          import win32api, win32con as K, win32gui as G, win32process
+          import comtypes.client
+          from PIL import ImageGrab
+          ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+          comtypes.client.GetModule("UIAutomationCore.dll")
+          from comtypes.gen import UIAutomationClient as UIA
+          automation = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
+          out = Path("evidence")
+          out.mkdir(exist_ok=True)
+          root = Path(os.environ["RUNNER_TEMP"], "zan-profile-smoke")
+          exe, = Path("portable").rglob("chrome.exe")
+          log = out.resolve() / "chrome.log"
+          proc = subprocess.Popen([str(exe.resolve()), "--user-data-dir=" + str(root), "--no-first-run",
+                                   "--no-default-browser-check", "--disable-background-networking",
+                                   "--window-size=920,650", "--enable-logging", "--log-file=" + str(log), "about:blank"])
+          def wait(name, fn, timeout=15):
+              end = time.monotonic() + timeout
+              while time.monotonic() < end:
+                  value = fn()
+                  if value: return value
+                  time.sleep(.1)
+              raise RuntimeError("Timed out: " + name)
+          def windows(parent=None):
+              result = []
+              def visit(h, _):
+                  if G.IsWindowVisible(h) and win32process.GetWindowThreadProcessId(h)[1] == proc.pid:
+                      result.append(h)
+              if parent: G.EnumChildWindows(parent, visit, None)
+              else: G.EnumWindows(visit, None)
+              return result
+          def keys(*cs):
+              for c in cs: win32api.keybd_event(c,0,0,0)
+              for c in reversed(cs): win32api.keybd_event(c,0,K.KEYEVENTF_KEYUP,0)
+          def click(element):
+              r=element.CurrentBoundingRectangle
+              win32api.SetCursorPos(((r.left+r.right)//2,(r.top+r.bottom)//2))
+              win32api.mouse_event(K.MOUSEEVENTF_LEFTDOWN,0,0)
+              win32api.mouse_event(K.MOUSEEVENTF_LEFTUP,0,0)
+          def contains_profile():
+              path=root/"Local State"
+              if not path.exists(): return False
+              try:
+                  entries=json.loads(path.read_text("utf-8"))["profile"]["info_cache"]
+                  return any(v.get("name")=="Pixel" for v in entries.values())
+              except (KeyError,ValueError,OSError): return False
+          try:
+              top=wait("browser",lambda: next((h for h in windows() if G.GetClassName(h)=="Chrome_WidgetWin_1"), None))
+              G.SetWindowPos(top,K.HWND_TOP,25,25,920,650,K.SWP_SHOWWINDOW)
+              wait("sidebar",lambda:any(G.GetClassName(h)=="mbui" for h in windows(top)))
+              keys(K.VK_CONTROL,0xBC)
+              overlay=wait("Settings",lambda:next((h for h in windows() if h!=top and any(G.GetClassName(c)=="mbui" for c in windows(h))),None))
+              child=next(c for c in windows(overlay) if G.GetClassName(c)=="mbui")
+              tree=automation.ElementFromHandle(child)
+              def element(name):
+                  cond=automation.CreatePropertyCondition(UIA.UIA_NamePropertyId,name)
+                  return wait(name,lambda:tree.FindFirst(UIA.TreeScope_Descendants,cond))
+              time.sleep(1.5)
+              ImageGrab.grab().crop(G.GetWindowRect(overlay)).save(out/"settings-ready.png")
+              edit=element("New Profile Name")
+              box=edit.CurrentBoundingRectangle
+              print("EDIT BOUNDS",box.left,box.top,box.right,box.bottom,"overlay",G.GetWindowRect(overlay),flush=True)
+              edit.SetFocus()
+              time.sleep(.15)
+              keys(K.VK_SHIFT,ord("P"))
+              for c in "IXEL": keys(ord(c))
+              time.sleep(.4)
+              ImageGrab.grab().crop(G.GetWindowRect(overlay)).save(out/"before-add.png")
+              add=element("Add Profile")
+              box=add.CurrentBoundingRectangle
+              print("ADD BOUNDS",box.left,box.top,box.right,box.bottom,flush=True)
+              add.GetCurrentPattern(UIA.UIA_InvokePatternId).QueryInterface(UIA.IUIAutomationInvokePattern).Invoke()
+              wait("created profile or process exit",lambda: proc.poll() is not None or contains_profile(),25)
+              result={"exitCode":proc.poll(),"created":contains_profile(),"action":"Settings / General / Add Profile"}
+              print("PROFILE_ACTION",json.dumps(result),flush=True)
+              (out/"result.json").write_text(json.dumps(result))
+              if proc.poll() is not None or not result["created"]:
+                  if log.exists():
+                      for line in log.read_text("utf-8",errors="replace").splitlines():
+                          if "FATAL:" in line or "Check failed:" in line: print(line[:500])
+                  raise SystemExit("Add Profile did not leave the browser alive with a new profile")
+          finally:
+              if proc.poll() is None:
+                  for h in windows(): G.PostMessage(h,K.WM_CLOSE,0,0)
+          '@ | Set-Content -Encoding utf8 profile_action.py
+          python profile_action.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: add-profile-evidence
+          path: evidence/
+          retention-days: 7
