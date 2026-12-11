@@ -91,6 +91,7 @@ class ZanShellView : public views::View {
   // falls inside a drag strip reported by the native GPU sidebar surface.
   bool IsPointInDraggableRegion(const gfx::Point& point_in_shell_view) const;
   void SetDraggableRegion(SkRegion region);
+  bool HandleBrowserShortcut(const std::string& action);
 
   // views::View:
   void Layout(PassKey) override;
@@ -112,7 +113,6 @@ class ZanShellView : public views::View {
                                     const std::string& params_json);
   void OnWinFlyoutTextureDragRects(const ZanInvarRect* rects, uint32_t count);
 #endif
-  bool HandleBrowserShortcut(const std::string& action);
   void OnCopyCurrentUrlVerified(std::u16string expected,
                                 base::OnceCallback<void(bool)> done,
                                 std::u16string actual);
