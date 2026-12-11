@@ -2737,15 +2737,17 @@ fn build_sidebar_contents(
           if item.title != "" { visible_items[key] = (row_host.id(), item) }
         })
         let _ = row_host.owns(forget_item)
-        // The face: over its room at full height, fading and scaling with the row's way. A closing tab's face
-        // leaves (View::show's leave: no press, focus or accessibility from its first frame) while its room closes.
+        // The face: over its room at full height, fading and scaling with the row's way (Zen: opacity, scale 0.95
+        // and the room closing as one). A closing tab's face takes no press. (Not View::show's leave: under a list
+        // a show goes at once, as its key would, and a key closing its way binds at rest, so it could not fade.)
         let closing = fn() { row_way() is Some(way) && way.leaving is Some(_) }
-        row_host.show(fn() { !closing() }, leave=TAB_CLOSE_MS, fn(face : view::View) -> Unit {
+        let _ = row_host.box(fn(face : view::View) -> Unit {
           let _ = face
           .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(SP_2), None))
           .height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
           .alpha(view::Live::By(fn() { face_values.get().0 }))
           .scale(view::Live::By(fn() { 0.95 + 0.05 * face_values.get().0 }), moves_besides=false)
+          .presses(view::Live::By(fn() { !closing() }))
           let item_by = fn() -> ShellTabItem {
             if row_way() is Some(way) && way.leaving is Some(item) { item } else { item_memo.get() }
           }
