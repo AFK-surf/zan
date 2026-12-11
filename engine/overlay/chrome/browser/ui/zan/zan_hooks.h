@@ -70,6 +70,13 @@ bool IsMemberBrowser(const BrowserWindowInterface* browser);
 const BrowserWindowInterface* GetHostForMemberBrowser(
     const BrowserWindowInterface* browser);
 
+// Tracks whether a Route D host Browser currently has its content area hidden
+// because a member Profile window is active over it. Driven solely by
+// `ZanWindowGroup::SetHostContentVisible` and cleared on host teardown.
+void SetHostContentHiddenByRouteD(const BrowserWindowInterface* host,
+                                  bool hidden);
+bool IsHostContentHiddenByRouteD(const BrowserWindowInterface* host);
+
 // Registers a one-shot callback owned by a member Browser's
 // VerticalTabStripRegionView that mounts a full ZanShellView sidebar if that
 // member must be promoted to a standalone top-level window (e.g. when host

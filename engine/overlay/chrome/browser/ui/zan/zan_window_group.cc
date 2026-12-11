@@ -30,6 +30,7 @@
 #include "ui/base/base_window.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
+#include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 
 namespace zan {
@@ -253,6 +254,7 @@ ZanWindowGroup::ZanWindowGroup(BrowserWindowInterface* host)
 }
 
 ZanWindowGroup::~ZanWindowGroup() {
+  SetHostContentHiddenByRouteD(host_, false);
   view_observations_.RemoveAllObservations();
   hidden_host_web_views_.clear();
   host_contents_container_ = nullptr;
@@ -301,6 +303,7 @@ void ZanWindowGroup::SetHostContentVisible(bool visible) {
   if (!host_) {
     return;
   }
+  SetHostContentHiddenByRouteD(host_, !visible);
   BrowserView* bv = BrowserView::GetBrowserViewForBrowser(host_);
   if (!bv) {
     return;
@@ -339,12 +342,31 @@ void ZanWindowGroup::SetHostContentVisible(bool visible) {
           view_observations_.IsObservingSource(v)) {
         view_observations_.RemoveObservation(v);
       }
-      v->SetVisible(true);
+      auto* wv = views::AsViewClass<views::WebView>(v);
+      content::WebContents* wc = wv ? wv->web_contents() : nullptr;
+      if (ShouldShowHostWebViewOnRouteDRestore(wc != nullptr,
+                                               IsEmptyPlaceholderTab(wc))) {
+        v->SetVisible(true);
+      }
     }
   }
   hidden_host_web_views_.clear();
+  for (ContentsWebView* wv : bv->GetAllVisibleContentsWebViews()) {
+    if (!wv) {
+      continue;
+    }
+    content::WebContents* wc = wv->web_contents();
+    if (ShouldShowHostWebViewOnRouteDRestore(wc != nullptr,
+                                             IsEmptyPlaceholderTab(wc))) {
+      wv->SetVisible(true);
+    }
+  }
   if (views::WebView* active_wv = bv->GetActiveContentsWebView()) {
-    active_wv->SetVisible(true);
+    content::WebContents* wc = active_wv->web_contents();
+    if (ShouldShowHostWebViewOnRouteDRestore(wc != nullptr,
+                                             IsEmptyPlaceholderTab(wc))) {
+      active_wv->SetVisible(true);
+    }
   }
 }
 
@@ -700,6 +722,7 @@ void ZanWindowGroup::OnBrowserClosed(BrowserWindowInterface* browser) {
     return;
   }
   if (browser == host_) {
+    SetHostContentHiddenByRouteD(host_, false);
     view_observations_.RemoveAllObservations();
     hidden_host_web_views_.clear();
     host_contents_container_ = nullptr;

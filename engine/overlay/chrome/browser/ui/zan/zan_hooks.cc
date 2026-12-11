@@ -56,6 +56,11 @@ MemberHostMap() {
   return *map;
 }
 
+std::set<const BrowserWindowInterface*>& RouteDHiddenHosts() {
+  static base::NoDestructor<std::set<const BrowserWindowInterface*>> hosts;
+  return *hosts;
+}
+
 std::map<const BrowserWindowInterface*, base::OnceClosure>&
 MemberShellPromoters() {
   static base::NoDestructor<
@@ -447,6 +452,22 @@ void ClearEmptyPlaceholderTab(content::WebContents* contents) {
 
 bool IsEmptyPlaceholderTab(const content::WebContents* contents) {
   return contents && contents->GetUserData(kZanEmptyTabMarkerKey) != nullptr;
+}
+
+void SetHostContentHiddenByRouteD(const BrowserWindowInterface* host,
+                                  bool hidden) {
+  if (!host) {
+    return;
+  }
+  if (hidden) {
+    RouteDHiddenHosts().insert(host);
+  } else {
+    RouteDHiddenHosts().erase(host);
+  }
+}
+
+bool IsHostContentHiddenByRouteD(const BrowserWindowInterface* host) {
+  return host && RouteDHiddenHosts().contains(host);
 }
 
 bool ShouldKeepEmptyWindowOnLastTabClose(const BrowserWindowInterface* browser,

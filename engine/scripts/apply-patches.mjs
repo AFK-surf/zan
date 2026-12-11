@@ -4431,7 +4431,7 @@ def _ApplyZanBranding(name, msg):
 
 patchFile(
   "chrome/browser/ui/views/frame/multi_contents_view.cc",
-  "ZAN_ARC_INSET_FRAME_V5",
+  "ZAN_EMPTY_TAB_HIDE_CONTENT_V3",
   (src) => {
     const v4HelpersBlock = `namespace {
 #if defined(USE_AURA)
@@ -4650,6 +4650,32 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
     }
   }
 
+  // ZAN_EMPTY_TAB_HIDE_CONTENT_V3: Single-source-of-truth empty-state
+  // visibility. While a Route D member Profile is active over this Host
+  // (zan::IsHostContentHiddenByRouteD), Route D owns Host visibility and this
+  // gate never un-hides Host ContentsWebViews.
+  const bool host_hidden_by_route_d =
+      browser_view && zan::IsHostContentHiddenByRouteD(browser_view->browser());
+  for (const auto& ccv : containers) {
+    ContentsWebView* cw = ccv ? ccv->contents_view() : nullptr;
+    if (!cw) {
+      continue;
+    }
+    content::WebContents* wc = cw->web_contents();
+    const auto vis_op = zan::DecideEmptyContentsVisibilityOp(
+        zan::IsShellEnabled(),
+        browser_view && browser_view->GetIsNormalType(),
+        wc != nullptr,
+        zan::IsEmptyPlaceholderTab(wc),
+        cw->GetVisible(),
+        host_hidden_by_route_d);
+    if (vis_op == zan::EmptyContentsVisibilityOp::kHide) {
+      cw->SetVisible(false);
+    } else if (vis_op == zan::EmptyContentsVisibilityOp::kShow) {
+      cw->SetVisible(true);
+    }
+  }
+
   if (zan_inset && frame_color.has_value()) {
     for (const auto& ccv : containers) {
       ContentsWebView* cw = ccv ? ccv->contents_view() : nullptr;
@@ -4710,7 +4736,9 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
 
     const applyToV5 = (s) => {
       let r = s;
-      if (r.includes("// ZAN_ARC_INSET_FRAME_V4:")) {
+      if (r.includes("// ZAN_ARC_INSET_FRAME_V5:")) {
+        // Already at V5 marker; proceed to refresh helpers/insets to V3 empty-hide.
+      } else if (r.includes("// ZAN_ARC_INSET_FRAME_V4:")) {
         r = replaceOnce(
           r,
           "// ZAN_ARC_INSET_FRAME_V4:",
@@ -5132,7 +5160,7 @@ void SyncZanInsetFrameVisuals(MultiContentsView* self,
       return r;
     };
 
-    if (src.includes("ZAN_ARC_INSET_FRAME_V4") || src.includes("ZAN_ARC_INSET_FRAME_V3") || src.includes("ZAN_ARC_INSET_FRAME_V2") || src.includes("ZAN_ARC_INSET_FRAME_V1")) {
+    if (src.includes("ZAN_ARC_INSET_FRAME_V5") || src.includes("ZAN_ARC_INSET_FRAME_V4") || src.includes("ZAN_ARC_INSET_FRAME_V3") || src.includes("ZAN_ARC_INSET_FRAME_V2") || src.includes("ZAN_ARC_INSET_FRAME_V1")) {
       return applyToV5(src);
     }
 
