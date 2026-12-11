@@ -140,7 +140,7 @@ def check_active_profile_path(browser, expected_id):
     if settings_targets():
         raise RuntimeError("Unexpected existing settings tab in the fixture")
     browser.fill("Filter Settings", "Chromium")
-    browser.click("Open Chromium Settings")
+    browser.click("Open Passwords & Privacy in Chromium Settings")
     target, = until("Chromium settings tab opened from the active Profile", settings_targets, browser.proc)
     session = browser.cdp("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
     browser.cdp("Page.navigate", session=session, url="chrome://version/")

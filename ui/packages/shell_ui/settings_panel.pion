@@ -162,12 +162,14 @@ fn sp_ascii_lower(s : String) -> String {
 }
 
 let sp_kw_general : String = "general appearance theme light dark system chrome sidebar top address toolbar hover profiles rename delete spaces folders favorites chromium settings privacy search downloads"
-let sp_kw_about : String = "diagnostics diagnostic export slow frames about zan browser chromium m159 version license mit source github open-source notices credits report an issue bug feedback pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new"
+let sp_kw_about : String = "local diagnostics; preview export; diagnostics diagnostic export slow frames about zan browser chromium version license mit source github open-source notices credits report an issue bug feedback pion invar gpu software update updates check restart delta incremental changelog release notes what's new whats new"
 
 fn sp_kw_shortcuts() -> String {
   let sb = StringBuilder::new()
   sb.write_string("shortcuts keyboard keys")
   for g in sp_zan_shortcut_groups() {
+    sb.write_string(" ")
+    sb.write_string(sp_sentence_case(g.title))
     for it in g.items {
       sb.write_string(" ")
       sb.write_string(it.action)
@@ -427,7 +429,7 @@ fn sp_build_shortcuts(parent : view::View, q : () -> String) -> Unit {
   let mut gi = 0
   while gi < groups.length() {
     let grp = groups[gi]
-    let kw = "shortcuts keyboard " + grp.title
+    let kw = "shortcuts keyboard " + grp.title + " " + sp_sentence_case(grp.title)
     let footnote = if gi == groups.length() - 1 { "Shortcuts can't be customized yet." } else { "" }
     sp_group(
       parent,
@@ -927,16 +929,10 @@ pub fn build_settings_panel(
         lg::alpha(base, reveal.shown_on(scrim))
       }))
     })
-    // The dialog's box, then the layer its tips show in: made in that order before what the dialog holds is built, so
-    // the tips are drawn over the dialog and each icon button's tip has its layer as it is made.
     let tips = sk_tips_new(root)
     let body = dlg_wrap.box(fn(b : view::View) -> Unit {
       sp_tips.provide_is(b, Some(tips))
       let _ = b.over(view::Live::Is(true)).center()
-    })
-    let _ = dlg_wrap.box(fn(layer : view::View) -> Unit {
-      let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
-      tips.layer(layer)
     })
     let _ = headless::dialog(
       body,
@@ -1139,6 +1135,12 @@ pub fn build_settings_panel(
           },
           radius=shell_r,
         )
+        // The layer its tips show in, after the shell so they are drawn over it, and inside the dialog, which
+        // reads out only what it holds.
+        let _ = dlg_box.box(fn(layer : view::View) -> Unit {
+          let _ = layer.over(view::Live::Is(true)).points(view::Live::Is(false))
+          tips.layer(layer)
+        })
       },
       modal=true,
       close_on_escape=true,
