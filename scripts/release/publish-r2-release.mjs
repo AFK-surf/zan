@@ -34,7 +34,6 @@ import { buildAwsS3CpInvocation, buildAwsS3RmInvocation, resolveS3Credentials, s
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, "..", "..");
 const updaterDir = path.join(rootDir, "updater");
-const engineManifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
 
 const R2_BUCKET = process.env.ZAN_RELEASES_BUCKET || "zan-releases";
 const PUBLIC_BASE_URL = (process.env.ZAN_PUBLIC_RELEASE_BASE_URL || "https://zan-surf.pages.dev/r").replace(/\/$/, "");
@@ -52,6 +51,13 @@ function readFlag(name, fallback = "") {
 
 const version = readFlag("--version", "").replace(/^v/, "");
 const assetsDir = path.resolve(rootDir, readFlag("--assets-dir", "release-assets"));
+const engineManifestFlag = readFlag("--engine-manifest", "");
+const engineManifest = JSON.parse(
+  fs.readFileSync(
+    engineManifestFlag ? path.resolve(rootDir, engineManifestFlag) : path.join(rootDir, "engine-manifest.json"),
+    "utf8",
+  ),
+);
 const shellDirFlag = readFlag("--shell-dir", "");
 const shellDir = shellDirFlag ? path.resolve(rootDir, shellDirFlag) : "";
 const explicitMinBinaryVersion = readFlag("--min-binary-version", "").replace(/^v/, "");

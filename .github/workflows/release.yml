@@ -43,6 +43,9 @@ jobs:
     name: Resolve Release Version & Patch Budget
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
@@ -57,6 +60,7 @@ jobs:
       - name: Resolve & validate version
         id: ver
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
           INPUT_AFK_SIGN: ${{ inputs.use_afk_signing }}
@@ -83,6 +87,16 @@ jobs:
             RAW="${GITHUB_REF_NAME}"
           elif [[ -n "${INPUT_VERSION}" ]]; then
             RAW="${INPUT_VERSION}"
+          elif [[ -n "${REUSE_ID}" ]]; then
+            REUSE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_ID}" --jq '.head_sha // ""')"
+            if [[ ! "${REUSE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: run ${REUSE_ID} has invalid head_sha '${REUSE_SHA}'" >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${REUSE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${REUSE_SHA}"
+            fi
+            RAW="$(git show "${REUSE_SHA}:engine-manifest.json" | node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(0,'utf8')).appVersion || '0.3.3')")"
           else
             RAW="$(node -p "require('./engine-manifest.json').appVersion || '0.3.3'")"
           fi
@@ -98,6 +112,7 @@ jobs:
       - name: Run release script & patch unit tests
         run: |
           node --test engine/scripts/apply-patches.test.mjs scripts/release/zan-installer.test.mjs scripts/release/provision-profile-mac.test.mjs scripts/release/notary-mac.test.mjs scripts/release/packaging.test.mjs scripts/release/r2-state.test.mjs scripts/release/r2-s3.test.mjs scripts/release/publish-r2-release.test.mjs scripts/release/size-gate.test.mjs
+          bash .github/scripts/test-verify-reuse-run-sha.sh
 
   test-updater:
     name: Test Go Updater & R2 Proxy
@@ -608,20 +623,14 @@ jobs:
             fi
           done
 
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
-            if [[ "${RUN_SHA}" != "${TAG_SHA}" ]]; then
-              echo "ERROR: run ${REUSE_RUN_ID} headSha ${RUN_SHA} does not match existing tag ${TAG} (${TAG_SHA})" >&2
-              exit 1
-            fi
-          elif [[ "${RUN_SHA}" != "${TARGET_SHA}" ]]; then
-            echo "ERROR: run ${REUSE_RUN_ID} headSha ${RUN_SHA} does not match workflow sha ${TARGET_SHA} and tag ${TAG} does not exist" >&2
-            exit 1
-          fi
-          if ! diff -u <(git show "${RUN_SHA}:engine-manifest.json") engine-manifest.json; then
-            echo "ERROR: engine-manifest.json differs between reused run ${RUN_SHA} and workflow HEAD" >&2
-            exit 1
-          fi
+          RUN_SHA="${RUN_SHA}" \
+          TARGET_SHA="${TARGET_SHA}" \
+          TAG="${TAG}" \
+          WORKFLOW_REF="${GITHUB_REF}" \
+          TRUSTED_MAIN_REF="refs/remotes/origin/main" \
+          REUSE_RUN_ID="${REUSE_RUN_ID}" \
+          MANIFEST_OUT="${RUNNER_TEMP}/reused-engine-manifest.json" \
+            bash .github/scripts/verify-reuse-run-sha.sh
 
           # Bind exact non-expired artifact IDs from the verified run and unpack separately.
           ARTS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN_ID}/artifacts?per_page=100")"
@@ -641,15 +650,7 @@ jobs:
             art_digest="$(printf '%s' "$matches" | jq -r '.[0].digest // ""')"
             local zip_path="${RUNNER_TEMP}/${art_name}-${art_id}.zip"
             gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${art_id}/zip" > "${zip_path}"
-            if [[ "${art_digest}" == sha256:* ]]; then
-              local want_hex="${art_digest#sha256:}"
-              local got_hex
-              got_hex="$(sha256sum "${zip_path}" | awk '{print $1}')"
-              if [[ "${got_hex}" != "${want_hex}" ]]; then
-                echo "ERROR: artifact '${art_name}' (id=${art_id}) zip digest mismatch: got ${got_hex}, want ${want_hex}" >&2
-                exit 1
-              fi
-            fi
+            bash .github/scripts/verify-reuse-run-sha.sh --verify-zip-digest "${art_name}" "${art_id}" "${art_digest}" "${zip_path}"
             if unzip -Z1 "${zip_path}" | grep -qE '(^/|/|\.\.)'; then
               echo "ERROR: artifact '${art_name}' (id=${art_id}) contains nested or unsafe zip paths" >&2
               exit 1
@@ -660,7 +661,6 @@ jobs:
           }
           download_verified_artifact "zan-release-darwin-arm64" "stage-mac"
           download_verified_artifact "zan-release-win32-x64" "stage-win"
-          echo "artifact_sha=${RUN_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Verify release artifacts, version & SHA-256 sidecars
         env:
@@ -795,7 +795,7 @@ jobs:
           ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
         run: |
           set -euo pipefail
-          ENGINE_VER="$(node -p "require('./engine-manifest.json').engineVersion")"
+          ENGINE_VER="$(git show "${ARTIFACT_SHA}:engine-manifest.json" | node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(0,'utf8')).engineVersion)")"
           NOTES=$(printf '## Zan %s\n\n- **macOS (Apple Silicon)**: `Zan-%s-darwin-arm64.dmg` (drag to Applications; AFK Developer ID signed & notarized)\n- **Windows (x64 One-Click Installer)**: `Zan-Setup-%s-win32-x64.exe` (per-user install, no UAC prompt, Start Menu & Desktop shortcuts)\n- **Windows (x64 Portable)**: `Zan-%s-win32-x64.zip`\n- **Chromium Host**: `%s`\n- **Commit**: `%s`\n' "$VER" "$VER" "$VER" "$VER" "$ENGINE_VER" "$ARTIFACT_SHA")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
@@ -820,8 +820,12 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           ZAN_UPDATE_SIGNING_KEY: ${{ secrets.ZAN_UPDATE_SIGNING_KEY }}
           VER: ${{ needs.resolve-version.outputs.version }}
+          ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}
         run: |
           set -euo pipefail
+          MANIFEST_PATH="${RUNNER_TEMP}/release-engine-manifest.json"
+          git show "${ARTIFACT_SHA}:engine-manifest.json" > "${MANIFEST_PATH}"
           node scripts/release/publish-r2-release.mjs \
             --version "${VER}" \
-            --assets-dir release-assets
+            --assets-dir release-assets \
+            --engine-manifest "${MANIFEST_PATH}"
