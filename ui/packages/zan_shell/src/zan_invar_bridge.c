@@ -52,6 +52,7 @@ extern void zan_pion_invoke_reply(int32_t surface_id,
 extern void zan_pion_set_insets(int32_t surface_id,
                                 int32_t top_inset,
                                 int32_t leading_inset);
+extern void zan_pion_set_sidebar_corners(int32_t surface_id, int32_t top, int32_t bottom);
 extern void zan_pion_detach(int32_t surface_id);
 extern void zan_pion_tick(void);
 extern void zan_pion_set_host_pump(int32_t active);
@@ -93,6 +94,17 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
   if (!kind_cstr) {
     return -1;
   }
+#if defined(_WIN32)
+  // A test can opt other clear surfaces into opaque fallback. The sidebar
+  // requires strict alpha, so let its caller choose the ordinary opaque path.
+  if (clear_bg && strcmp(kind_cstr, "sidebar") == 0) {
+    const char* allow_opaque = getenv("MBUI_ALLOW_OPAQUE_CLEAR");
+    if (allow_opaque && *allow_opaque && *allow_opaque != '0') {
+      free(kind_cstr);
+      return -1;
+    }
+  }
+#endif
   int32_t sid = zan_pion_attach(kind_cstr, clear_bg);
   free(kind_cstr);
   if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
@@ -152,6 +164,14 @@ ZAN_INVAR_EXPORT void zan_invar_set_insets(int32_t surface_id,
     return;
   }
   zan_pion_set_insets(surface_id, top_inset, leading_inset);
+}
+
+ZAN_INVAR_EXPORT void zan_invar_set_sidebar_corners(int32_t surface_id,
+                                                    int32_t top,
+                                                    int32_t bottom) {
+  if (surface_id > 0 && surface_id < ZAN_MAX_SURFACES && g_hosts[surface_id].active) {
+    zan_pion_set_sidebar_corners(surface_id, top, bottom);
+  }
 }
 
 ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {

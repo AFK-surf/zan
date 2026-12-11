@@ -1109,7 +1109,7 @@ jobs:
           "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
           if errorlevel 1 exit /b 1
           dir ui\out\zan_invar_shell.dll
-          "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
+          "%CC%" -O2 -Iengine/overlay/chrome/browser/ui/zan ui/scripts/win_embed_smoke.c -lgdi32 -luser32 -lole32 -loleaut32 -luuid -Wl,/STACK:16777216 -o ui\out\win_embed_smoke.exe
           if errorlevel 1 exit /b 1
           dumpbin /headers ui\out\zan_invar_shell.dll | findstr /I "entry point subsystem characteristics"
           set "MBUI_NO_DCOMP=1"
@@ -1117,6 +1117,8 @@ jobs:
           ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --expect-clear-fail
           if errorlevel 1 exit /b 1
           set "MBUI_NO_DCOMP="
+          ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll --sidebar-corners
+          if errorlevel 1 exit /b 1
           set "MBUI_ALLOW_OPAQUE_CLEAR=1"
           ui\out\win_embed_smoke.exe ui\out\zan_invar_shell.dll
           set "RC=%ERRORLEVEL%"

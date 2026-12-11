@@ -1265,12 +1265,23 @@ bool ZanInvarSidebar::Init() {
   }
 
   constexpr char kKind[] = "sidebar";
-  surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
-                                 &GetHostVtable(), this);
+  auto attach_sidebar = [&] {
+#if BUILDFLAG(IS_WIN)
+    if (loader->set_sidebar_corners()) {
+      const int32_t id = loader->attach()(kKind, sizeof(kKind) - 1, 1,
+                                          &GetHostVtable(), this);
+      if (id > 0) {
+        composited_corners_ = true;
+        return id;
+      }
+    }
+#endif
+    return loader->attach()(kKind, sizeof(kKind) - 1, 0, &GetHostVtable(), this);
+  };
+  surface_id_ = attach_sidebar();
   while (surface_id_ <= 0 && (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
                               ZanToastWidget::ReclaimOneToast())) {
-    surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
-                                   &GetHostVtable(), this);
+    surface_id_ = attach_sidebar();
   }
   if (surface_id_ <= 0) {
     LOG(ERROR) << "[zan-invar] zan_invar_attach failed for window "
@@ -1382,6 +1393,10 @@ bool ZanInvarSidebar::Init() {
             weak_factory_.GetWeakPtr()));
   }
 
+  if (composited_corners_) {
+    loader->set_sidebar_corners()(surface_id_, flyout_top_corner_radius_dip_,
+                                  flyout_bottom_corner_radius_dip_);
+  }
   snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   SyncAllOpenTabFavicons();
@@ -1472,7 +1487,7 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
     SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
-                                      flyout_active);
+                                      flyout_active, composited_corners_);
 #if BUILDFLAG(IS_WIN)
     ZanWinVsyncPump::Get()->Kick(reinterpret_cast<uint64_t>(this));
 #endif
@@ -1489,6 +1504,10 @@ void ZanInvarSidebar::SetFlyoutCornerRadii(int top_radius_dip,
   }
   flyout_top_corner_radius_dip_ = clamped_top;
   flyout_bottom_corner_radius_dip_ = clamped_bottom;
+  if (composited_corners_) {
+    ZanInvarLoader::Get()->set_sidebar_corners()(surface_id_, clamped_top,
+                                                 clamped_bottom);
+  }
   OnHostBoundsChanged();
 }
 
@@ -3887,6 +3906,7 @@ void ZanInvarSidebar::DetachSurface() {
       ZanInvarLoader::Get()->detach()(surface_id_);
     }
     surface_id_ = -1;
+    composited_corners_ = false;
   }
 }
 

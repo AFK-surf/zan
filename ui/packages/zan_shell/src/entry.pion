@@ -221,6 +221,15 @@ pub extern "C" fn zan_pion_set_insets(
   }
 }
 
+pub extern "C" fn zan_pion_set_sidebar_corners(surface_id : Int, top : Int, bottom : Int) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) => ui::in_window(surface_id, fn() -> Unit {
+      store.flyout_radii.set((top.to_double(), bottom.to_double()))
+    })
+    None => ()
+  }
+}
+
 pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
   ui::embed_detach(surface_id)
   stores_by_wid.remove(surface_id)

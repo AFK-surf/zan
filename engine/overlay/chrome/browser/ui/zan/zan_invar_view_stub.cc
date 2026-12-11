@@ -13,7 +13,8 @@ void SyncInvarNativeViewBoundsPlatform(views::NativeViewHost* /*host*/,
                                        void* /*native_view*/,
                                        int /*flyout_top_radius_dip*/,
                                        int /*flyout_bottom_radius_dip*/,
-                                       bool /*flyout_active*/) {}
+                                       bool /*flyout_active*/,
+                                       bool /*composited_corners*/) {}
 
 void DetachInvarNativeViewPlatform(views::NativeViewHost* /*host*/,
                                    void* /*native_view*/) {}
