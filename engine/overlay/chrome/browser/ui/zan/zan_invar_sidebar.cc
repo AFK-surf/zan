@@ -1164,7 +1164,7 @@ void ZanInvarSidebar::OnSharedStoreRead(uint64_t seq,
               !valid_folder_ids.contains(pl.folder_id)) {
             pl.folder_id.clear();
           }
-          if (!valid_space_ids.empty() && !pl.space_id.empty() &&
+          if (!valid_space_ids.empty() &&
               !valid_space_ids.contains(pl.space_id)) {
             pl.space_id = first_profile_space;
           }

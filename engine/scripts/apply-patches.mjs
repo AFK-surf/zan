@@ -219,16 +219,16 @@ patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_
   )
 );
 
-patchFile("chrome/browser/ui/startup/BUILD.gn", '"//chrome/browser/ui/zan:zan_switches"', (src) =>
+patchFile("chrome/browser/ui/startup/BUILD.gn", '"//chrome/browser/ui/zan:crash_recovery"', (src) =>
   replaceOnce(
     src,
     '    deps += [\n      ":startup_tab",\n      "//apps",',
-    '    deps += [\n      ":startup_tab",\n      "//apps",\n      "//chrome/browser/ui/zan:zan_switches",',
-    "startup_build_gn:zan_switches_dep"
+    '    deps += [\n      ":startup_tab",\n      "//apps",\n      "//chrome/browser/ui/zan:crash_recovery",\n      "//chrome/browser/ui/zan:zan_switches",',
+    "startup_build_gn:crash_recovery_dep"
   )
 );
 
-patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_CRASH_BUBBLE_V2", (src) => {
+patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_RECOVERY_PROMPTS_V3", (src) => {
   let out = src;
   if (!out.includes("ZAN_SUPPRESS_API_KEYS_INFOBAR")) {
     out = replaceOnce(
@@ -286,7 +286,37 @@ patchFile("chrome/browser/ui/startup/infobar_utils.cc", "ZAN_SUPPRESS_CRASH_BUBB
       "infobar_utils:suppress_crash_bubble"
     );
   }
-  return out;
+  return replaceOnce(out,
+    "  if (base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {",
+    `  // ZAN_SUPPRESS_RECOVERY_PROMPTS_V3
+  if (!(zan_suppress_crash_bubble && is_post_crash_launch) &&
+      base::FeatureList::IsEnabled(features::kSessionRestoreInfobar)) {`,
+    "infobar_utils:suppress_recovery_infobar");
+});
+
+patchFile("chrome/browser/ui/startup/startup_browser_creator_impl.cc", "ZAN_NATIVE_CRASH_STARTUP", (src) => {
+  let out = replaceOnce(src, '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"',
+    '#include "chrome/browser/ui/startup/startup_browser_creator_impl.h"\n#include "chrome/browser/ui/zan/zan_crash_recovery.h"',
+    "startup_browser_creator_impl:crash_recovery_include");
+  const anchor = "  SessionRestore::BehaviorBitmask restore_options =\n";
+  return replaceOnce(out, anchor, `  // ZAN_NATIVE_CRASH_STARTUP
+  zan::CrashStartup zan_crash;
+  if (is_post_crash_launch &&
+      process_startup == chrome::startup::IsProcessStartup::kYes &&
+      is_first_run_ == chrome::startup::IsFirstRun::kNo &&
+      result.launch_result == LaunchResult::kNormally &&
+      StartupTabProviderImpl().HasCommandLineTabs(
+          *base::CommandLine::ForCurrentProcess(), cur_dir_) ==
+          CommandLineTabsPresent::kNo) {
+    zan_crash = zan::PlanCrashStartup(profile_, is_post_crash_launch,
+                                      restore_tabbed_browser && !IsKioskModeEnabled());
+  }
+  if (zan_crash.restore) {
+    behavior = BrowserOpenBehavior::SYNCHRONOUS_RESTORE;
+    tabs.clear();  // Only the synthetic crash NTP can reach this branch.
+  }
+
+` + anchor, "startup_browser_creator_impl:crash_recovery");
 });
 
 patchFile("chrome/browser/ui/views/frame/BUILD.gn", "ZAN_FRAME_DEPS_V6", (src) => {

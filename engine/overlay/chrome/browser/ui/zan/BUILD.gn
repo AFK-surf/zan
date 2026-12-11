@@ -1,3 +1,23 @@
+source_set("crash_recovery") {
+  public = [ "zan_crash_recovery.h" ]
+  sources = [
+    "zan_crash_history.h",
+    "zan_crash_recovery.cc",
+  ]
+  public_deps = [ "//chrome/browser/sessions" ]
+  deps = [
+    ":zan_switches",
+    "//base",
+    "//chrome/browser/headless",
+    "//chrome/browser/lifetime",
+    "//chrome/browser/profiles:profile",
+    "//chrome/browser/profiles/keep_alive",
+    "//chrome/common:constants",
+    "//components/prefs",
+    "//content/public/common",
+  ]
+}
+
 source_set("zan_switches") {
   public = [
     "zan_switches.h",
