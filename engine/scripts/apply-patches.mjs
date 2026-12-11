@@ -214,7 +214,7 @@ patchFile("chrome/browser/ui/tabs/tab_strip_prefs.cc", "// ZAN_DEFAULT_VERTICAL_
   replaceOnce(
     src,
     "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, false);",
-    "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, true);  // ZAN_DEFAULT_VERTICAL_TABS",
+    'registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, true);  // ZAN_DEFAULT_VERTICAL_TABS\n  registry->RegisterBooleanPref("zan.top_toolbar_visible", false);',
     "tab_strip_prefs:default_vertical_tabs"
   )
 );

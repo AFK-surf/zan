@@ -200,6 +200,7 @@ struct ZanInvarSidebar {
   void SyncAllOpenTabFavicons() {}
   void SyncExtensionsBridge() { ++extensions_sync_count; }
   void PushSnapshot() {}
+  void BindTopToolbarPreference(Profile*) {}
   void OnActiveProfileChanged(BrowserWindowInterface*, Profile*);
 };
 """

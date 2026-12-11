@@ -72,6 +72,7 @@
 #include "components/keyed_service/core/service_access_type.h"
 #include "components/omnibox/browser/autocomplete_classifier.h"
 #include "components/omnibox/browser/autocomplete_match.h"
+#include "components/prefs/pref_service.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/split_tabs/split_tab_visual_data.h"
@@ -99,6 +100,12 @@
 namespace zan {
 
 namespace {
+
+constexpr char kTopToolbarVisiblePref[] = "zan.top_toolbar_visible";
+
+PrefService* TopToolbarPrefsFor(Profile* profile) {
+  return profile && profile->IsRegularProfile() ? profile->GetPrefs() : nullptr;
+}
 
 struct ResolvedNav {
   GURL url;
@@ -1299,8 +1306,58 @@ void ZanInvarSidebar::ReconcileActiveSpaceId() {
   }
 }
 
+bool ZanInvarSidebar::TopToolbarPreferredVisible(
+    BrowserWindowInterface* browser) const {
+  const PrefService* prefs =
+      TopToolbarPrefsFor(browser ? browser->GetProfile() : nullptr);
+  if (!prefs) {
+    return !IsTopToolbarHiddenForBrowser(browser);
+  }
+  // A launch switch supplies the default until this Profile makes a choice.
+  return prefs->GetUserPrefValue(kTopToolbarVisiblePref)
+             ? prefs->GetBoolean(kTopToolbarVisiblePref)
+             : !IsTopToolbarHiddenByDefault();
+}
+
+void ZanInvarSidebar::ApplyTopToolbarPreference() {
+  const bool visible = TopToolbarPreferredVisible(browser_);
+  if (attached_to_host_view_) {
+    SetTopToolbarVisible(browser_, visible);
+  } else {
+    // Before widget attachment the first layout consumes the window hook.
+    SetTopToolbarHiddenForBrowser(browser_, !visible);
+  }
+}
+
+void ZanInvarSidebar::OnTopToolbarPreferenceChanged() {
+  ApplyTopToolbarPreference();
+  PushSnapshot();
+}
+
+void ZanInvarSidebar::BindTopToolbarPreference(Profile* profile) {
+  // Keep the host's own setting current even while its toolbar is suppressed.
+  PrefService* host_prefs = TopToolbarPrefsFor(browser_->GetProfile());
+  if (host_prefs && !toolbar_pref_.prefs()) {
+    toolbar_pref_.Init(host_prefs);
+    toolbar_pref_.Add(
+        kTopToolbarVisiblePref,
+        base::BindRepeating(&ZanInvarSidebar::OnTopToolbarPreferenceChanged,
+                            weak_factory_.GetWeakPtr()));
+    ApplyTopToolbarPreference();
+  }
+  member_toolbar_pref_.Reset();
+  PrefService* member_prefs = TopToolbarPrefsFor(profile);
+  if (member_prefs && member_prefs != host_prefs) {
+    member_toolbar_pref_.Init(member_prefs);
+    member_toolbar_pref_.Add(
+        kTopToolbarVisiblePref,
+        base::BindRepeating(&ZanInvarSidebar::PushSnapshot,
+                            weak_factory_.GetWeakPtr()));
+  }
+}
+
 void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
-                                             Profile* /*active_profile*/) {
+                                             Profile* active_profile) {
   if (host != browser_) {
     return;
   }
@@ -1337,6 +1394,7 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   RefreshSharedStoreState();
   SyncAllOpenTabFavicons();
   SyncExtensionsBridge();
+  BindTopToolbarPreference(active_profile);
   PushSnapshot();
 }
 
@@ -1363,6 +1421,7 @@ bool ZanInvarSidebar::Init() {
   if (browser_) {
     session_restored_subscription_ = SessionRestore::RegisterOnSessionRestoredCallback(
         base::BindRepeating(&ZanInvarSidebar::OnSessionRestored, weak_factory_.GetWeakPtr()));
+    BindTopToolbarPreference(GetActiveBrowser()->GetProfile());
     RebindActiveTabStripObserver();
     ImportSessionPlacements();
     if (auto* mgr = ZanWindowGroupManager::GetInstance()) {
@@ -2145,10 +2204,14 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       Reply(reply_surface_id, req_id, false, base::Value("missing_visible"));
       return;
     }
-    // Always target the top-level host browser (member browsers always hide
-    // their own top toolbar by Route D design).
-    const bool ok = SetTopToolbarVisible(browser_, *visible);
-    PushSnapshot();
+    bool ok = true;
+    if (PrefService* prefs = TopToolbarPrefsFor(active_browser->GetProfile())) {
+      prefs->SetBoolean(kTopToolbarVisiblePref, *visible);
+    } else {
+      // Private windows keep this choice only for their lifetime.
+      ok = SetTopToolbarVisible(browser_, *visible);
+      PushSnapshot();
+    }
     Reply(reply_surface_id, req_id, ok, base::Value(ok));
     return;
   }
@@ -3721,6 +3784,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
   snap.Set("topToolbarVisible",
            host_bv ? host_bv->IsToolbarVisible()
                    : !IsTopToolbarHiddenForBrowser(browser_));
+  snap.Set("topToolbarPreferredVisible",
+           TopToolbarPreferredVisible(GetActiveBrowser()));
+  snap.Set("topToolbarRequiresOwnWindow", GetActiveBrowser() != browser_);
   snap.Set("sidebarWidth",
            state_controller_
                ? OccupiedSidebarWidthDip(state_controller_->IsCollapsed(),

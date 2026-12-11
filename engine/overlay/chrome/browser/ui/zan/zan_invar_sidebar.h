@@ -26,6 +26,7 @@
 #include "chrome/browser/ui/zan/zan_shared_store.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
+#include "components/prefs/pref_change_registrar.h"
 
 class BrowserWindowInterface;
 class Profile;
@@ -198,6 +199,10 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void CancelPendingArchive(int tab_id);
   void RebindActiveSecurityObserver();
   void ScheduleCoalescedSnapshot();
+  bool TopToolbarPreferredVisible(BrowserWindowInterface* browser) const;
+  void ApplyTopToolbarPreference();
+  void OnTopToolbarPreferenceChanged();
+  void BindTopToolbarPreference(Profile* profile);
   void OnActiveProfileChanged(BrowserWindowInterface* host,
                               Profile* active_profile);
   void OnOmniboxResults(const std::string& profile_id,
@@ -298,6 +303,8 @@ class ZanInvarSidebar : public TabStripModelObserver,
   int update_check_poll_count_ = 0;
   UpdateStatusInfo cached_update_status_;
 
+  PrefChangeRegistrar toolbar_pref_;
+  PrefChangeRegistrar member_toolbar_pref_;
   base::CallbackListSubscription shared_store_subscription_;
   base::CallbackListSubscription window_group_subscription_;
   base::CallbackListSubscription collapse_subscription_;

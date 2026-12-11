@@ -392,6 +392,8 @@ for (const [name, directive] of [
 
 test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent", () => {
   const dir = createFixtureTree({
+    "chrome/browser/ui/tabs/tab_strip_prefs.cc":
+      "registry->RegisterBooleanPref(prefs::kVerticalTabsEnabled, false);\n",
     "chrome/browser/ui/views/frame/BUILD.gn": M159_FRAME_BUILD_GN,
     "chrome/browser/ui/views/frame/multi_contents_view.cc": M159_MULTI_CONTENTS_VIEW_CC,
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V1,
@@ -402,6 +404,9 @@ test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent"
   try {
     const out1 = runApply(dir);
     assert.ok(out1.includes("All Zan overlays and hooks applied."));
+
+    const tabPrefs = fs.readFileSync(path.join(dir, "chrome/browser/ui/tabs/tab_strip_prefs.cc"), "utf8");
+    assert.ok(tabPrefs.includes('registry->RegisterBooleanPref("zan.top_toolbar_visible", false);'));
 
     const frameGn = fs.readFileSync(path.join(dir, "chrome/browser/ui/views/frame/BUILD.gn"), "utf8");
     assert.ok(frameGn.includes("ZAN_FRAME_DEPS_V6"));
