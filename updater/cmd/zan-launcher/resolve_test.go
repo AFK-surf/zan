@@ -176,3 +176,32 @@ func TestResolveActiveAppDirStrictRejectsTraversalAndMissingPointer(t *testing.T
 		t.Fatalf("expected strictCurrent=true to reject empty version")
 	}
 }
+
+func TestResolveUpdaterExeNeverClimbsToParentDir(t *testing.T) {
+	// 1. Installed root launcher (<root>\ZanLauncher.exe) picks sibling <root>\zan-updater.exe.
+	root := t.TempDir()
+	appDir := filepath.Join(root, "Application")
+	writeFakeFile(t, filepath.Join(root, "zan-updater.exe"), "root-updater")
+	writeFakeFile(t, filepath.Join(appDir, "zan-updater.exe"), "app-updater")
+	if got := resolveUpdaterExe(root, appDir, true); got != filepath.Join(root, "zan-updater.exe") {
+		t.Fatalf("root launcher got %q, want sibling %q", got, filepath.Join(root, "zan-updater.exe"))
+	}
+
+	// 2. Portable directory named "Application" with an unrelated zan-updater.exe in its parent
+	// MUST stay inside Application\ and NEVER select the parent directory's zan-updater.exe.
+	parent := t.TempDir()
+	portableApp := filepath.Join(parent, "Application")
+	writeFakeFile(t, filepath.Join(parent, "zan-updater.exe"), "parent-outside-updater")
+	writeFakeFile(t, filepath.Join(portableApp, "zan-updater.exe"), "inside-portable-updater")
+	if got := resolveUpdaterExe(portableApp, portableApp, true); got != filepath.Join(portableApp, "zan-updater.exe") {
+		t.Fatalf("portable Application launcher got %q, want %q", got, filepath.Join(portableApp, "zan-updater.exe"))
+	}
+
+	// Even when Application\zan-updater.exe is absent, it MUST NOT climb to parent\zan-updater.exe.
+	if err := os.Remove(filepath.Join(portableApp, "zan-updater.exe")); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveUpdaterExe(portableApp, portableApp, true); got != filepath.Join(portableApp, "zan-updater.exe") {
+		t.Fatalf("portable Application launcher without local updater got %q, want %q", got, filepath.Join(portableApp, "zan-updater.exe"))
+	}
+}

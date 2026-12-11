@@ -329,6 +329,10 @@ VIAddVersionKey "InternalName" "Zan-Setup"
       Call ${UN}AssertSafeExistingObject
       StrCpy $R0 "$INSTDIR\ZanLauncher.exe.old"
       Call ${UN}AssertSafeExistingObject
+      StrCpy $R0 "$INSTDIR\zan-updater.exe"
+      Call ${UN}AssertSafeExistingObject
+      StrCpy $R0 "$INSTDIR\zan-updater.exe.old"
+      Call ${UN}AssertSafeExistingObject
       StrCpy $R0 "$INSTDIR\zan.ico"
       Call ${UN}AssertSafeExistingObject
       StrCpy $R0 "$INSTDIR\Uninstall.exe"
@@ -563,13 +567,18 @@ Section "Install" SecMain
     Goto stage_failed
   ${EndIf}
 
-  ; 6. Install fixed root ZanLauncher.exe, zan.ico, and Uninstall.exe
+  ; 6. Install fixed root ZanLauncher.exe, zan-updater.exe (outside Application\ so machine updates never lock swap), zan.ico, and Uninstall.exe
   SetOutPath "$INSTDIR"
   IfFileExists "$INSTDIR\ZanLauncher.exe" 0 write_launcher
     Delete "$INSTDIR\ZanLauncher.exe.old"
     Rename "$INSTDIR\ZanLauncher.exe" "$INSTDIR\ZanLauncher.exe.old"
   write_launcher:
   File "${STAGEDIR}\ZanLauncher.exe"
+  IfFileExists "$INSTDIR\zan-updater.exe" 0 write_updater
+    Delete "$INSTDIR\zan-updater.exe.old"
+    Rename "$INSTDIR\zan-updater.exe" "$INSTDIR\zan-updater.exe.old"
+  write_updater:
+  File "${STAGEDIR}\zan-updater.exe"
   File "${STAGEDIR}\zan.ico"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -635,6 +644,7 @@ Section "Install" SecMain
   IfFileExists "$INSTDIR\${APP_OLD}\*.*" 0 +2
     RMDir /r "$INSTDIR\${APP_OLD}"
   Delete "$INSTDIR\ZanLauncher.exe.old"
+  Delete "$INSTDIR\zan-updater.exe.old"
   Delete "$INSTDIR\${ZAN_STAGING_MARKER}"
   Delete "$INSTDIR\${ZAN_STAGING_MARKER}.tmp"
   Return
@@ -755,6 +765,16 @@ Section "Uninstall"
     Goto uninst_busy
   ${EndIf}
   StrCpy $R0 "$INSTDIR\ZanLauncher.exe.old"
+  Call un.DeleteFileChecked
+  ${If} $R1 != "1"
+    Goto uninst_busy
+  ${EndIf}
+  StrCpy $R0 "$INSTDIR\zan-updater.exe"
+  Call un.DeleteFileChecked
+  ${If} $R1 != "1"
+    Goto uninst_busy
+  ${EndIf}
+  StrCpy $R0 "$INSTDIR\zan-updater.exe.old"
   Call un.DeleteFileChecked
   ${If} $R1 != "1"
     Goto uninst_busy
