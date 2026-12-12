@@ -14,13 +14,11 @@ namespace zan {
 
 // Google-account / Google-service entries. Translate, QR code, Live Caption
 // and "Search <engine> for ..." (default search provider) stay.
-inline constexpr std::array<int, 21> kZanGoogleOnlyContextMenuIds = {
+inline constexpr std::array<int, 19> kZanGoogleOnlyContextMenuIds = {
     54034,  // IDC_CONTENT_CONTEXT_ASK_GOOGLE_ABOUT_THIS_PAGE
     50174,  // IDC_CONTENT_CONTEXT_LENS_REGION_SEARCH
     50127,  // IDC_CONTENT_CONTEXT_SEARCHLENSFORIMAGE
-    50124,  // IDC_CONTENT_CONTEXT_SEARCHWEBFORIMAGE
     50134,  // IDC_CONTENT_CONTEXT_SEARCHLENSFORVIDEOFRAME
-    50135,  // IDC_CONTENT_CONTEXT_SEARCHWEBFORVIDEOFRAME
     50234,  // IDC_CONTENT_CONTEXT_GLIC
     50235,  // IDC_CONTENT_CONTEXT_GLIC_SMART_SUGGESTION
     50128,  // IDC_CONTENT_CONTEXT_GLICSHAREIMAGE
