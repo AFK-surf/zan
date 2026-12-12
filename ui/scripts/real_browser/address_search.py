@@ -42,7 +42,7 @@ def search_provider():
             thread.join()
 
 
-def submit_address(browser, until, text, *, before_input=None):
+def submit_address(browser, until, text, *, before_input=None, before_return=None):
     desktop = browser.desktop
     field = None
 
@@ -68,6 +68,8 @@ def submit_address(browser, until, text, *, before_input=None):
         stage = "value"
         until("complete address in the same focused window", entered, browser.proc)
         stage = "return"
+        if before_return is not None:
+            before_return()
         if sys.platform == "darwin":
             desktop.key(36)
         else:
