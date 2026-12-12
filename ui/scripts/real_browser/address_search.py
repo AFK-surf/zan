@@ -42,17 +42,49 @@ def search_provider():
             thread.join()
 
 
+def submit_address(browser, until, text, *, before_input=None):
+    desktop = browser.desktop
+    field = None
+
+    def focused():
+        nonlocal field
+        field = desktop.focused_address()
+        return field
+
+    def entered():
+        if not focused() or field[0] != window:
+            raise RuntimeError("Address field lost focus or changed windows")
+        return field[1] == text
+
+    stage = "focus"
+    try:
+        window, previous = until("focused native address field", focused, browser.proc)
+        if previous == text:
+            raise RuntimeError("Fresh fixture already present before input")
+        stage = "input"
+        if before_input is not None:
+            before_input()
+        desktop.text(text)
+        stage = "value"
+        until("complete address in the same focused window", entered, browser.proc)
+        stage = "return"
+        if sys.platform == "darwin":
+            desktop.key(36)
+        else:
+            desktop.shortcut("{ENTER}")
+    except RuntimeError as error:
+        length = len(field[1] or "") if field else 0
+        raise RuntimeError(f"{error} (stage={stage} focused={field is not None} length={length}/{len(text)})") from error
+
+
 def check_search(browser, until, provider):
     base_url, query, title = provider
     def pages():
         return [t for t in browser.cdp("Target.getTargets")["targetInfos"] if t["type"] == "page"]
     original, = pages()
+    original_id = original["targetId"]
     browser.click("Address Bar")
-    browser.desktop.text(query)
-    if sys.platform == "darwin":
-        browser.desktop.key(36)
-    else:
-        browser.desktop.shortcut("{ENTER}")
+    submit_address(browser, until, query)
 
     def committed():
         targets = pages()
@@ -60,7 +92,7 @@ def check_search(browser, until, provider):
             raise AssertionError(f"Search changed the number of pages to {len(targets)}")
         target, = targets
         url = urlsplit(target["url"])
-        return (target["targetId"] == original["targetId"] and target["title"] == title
+        return (target["targetId"] == original_id and target["title"] == title
                 and url.scheme == "http" and url.netloc == urlsplit(base_url).netloc
                 and matches_search(url, query))
 
