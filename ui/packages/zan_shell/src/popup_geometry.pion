@@ -51,13 +51,20 @@ fn popup_work_area(raw : String) -> Option[PopupRect] {
   }
 }
 
+///| The most a menu's payload holds across the window's layers (zan_popup.h `kPopupPayloadBytes`, ASCII here: kinds
+///| and ids). A menu whose payload is longer is never sent: it stays the sidebar's own, whole (never cut short to the
+///| ids that fit, never one row's).
+let POPUP_PAYLOAD_BYTES : Int = 8192
+
+fn popup_payload(kind : String, target : String) -> String { json_obj_str2("kind", kind, "target", target) }
+
 fn popup_open_json(id : String, token : String, kind : String, target : String,
                    keyboard : Bool, anchor : PopupRect, placement : PopupRect) -> String {
   let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
   obj.set("popupId", codec::Json::string(id))
   obj.set("openerToken", codec::Json::string(token))
   obj.set("inputSource", codec::Json::string(if keyboard { "keyboard" } else { "pointer" }))
-  obj.set("payload", codec::Json::string(json_obj_str2("kind", kind, "target", target)))
+  obj.set("payload", codec::Json::string(popup_payload(kind, target)))
   obj.set("anchorLocalDip", anchor.json())
   obj.set("boundsLocalDip", placement.json())
   codec::Json::object(obj).stringify()
@@ -119,13 +126,14 @@ fn sj_popup_menu(j : SnapJson) -> Option[PopupMenuState] {
     else { sj_skip_value(j, 0) }
   }
   if window_id == "" || id == "" || generation <= 0 || area.w <= 0 || area.h <= 0 ||
-      bounds.w <= 0 || bounds.h <= 0 || payload.length() > 8192 { return None }
+      bounds.w <= 0 || bounds.h <= 0 || payload.length() > POPUP_PAYLOAD_BYTES { return None }
   if input_source != "keyboard" && input_source != "pointer" { return None }
   match codec::parse_json(payload) {
     Ok(codec::Json::Object(obj)) => {
       let kind = json_str(obj, "kind", "")
       let target = json_str(obj, "target", "")
-      if (kind != "folder" && kind != "tab") || target == "" { return None }
+      if (kind != "folder" && kind != "tab" && kind != "tabs") || target == "" { return None }
+      if kind == "tabs" && parse_batch_target(target) is None { return None }
       Some(PopupMenuState::{ window_id, id, generation, keyboard:input_source == "keyboard", kind, target, anchor, area, bounds })
     }
     _ => None

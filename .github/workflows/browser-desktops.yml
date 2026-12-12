@@ -88,13 +88,24 @@ jobs:
           platform: ${{ inputs.platform }}
           version: ${{ inputs.version }}
 
-      # A keeps the remaining 120s for subsequent suites on this desktop.
       - name: Run ${{ matrix.suite }}
+        id: suite
         timeout-minutes: ${{ matrix.suite == 'profiles' && 3 || 2 }}
         shell: bash
         env:
           SUITE: ${{ matrix.suite }}
         run: python ui/scripts/real_browser/profiles.py --suite "$SUITE" "$CANDIDATE_FLAG" "$CANDIDATE"
+
+      # Use the time left on desktop A, including shutdown and cleanup.
+      - name: Run multiselect
+        if: success() && matrix.suite == 'profiles' && inputs.version == ''
+        shell: bash
+        env:
+          ENGINE_EXE: ${{ steps.suite.outputs.engine_exe }}
+        run: |
+          set -euo pipefail
+          test "$CANDIDATE_FLAG" = --ui
+          python ui/scripts/real_browser/multiselect.py --exe "${ENGINE_EXE:?}" --ui "${CANDIDATE:?}"
 
       - name: Uninstall candidate
         if: always() && steps.install.outcome == 'success'

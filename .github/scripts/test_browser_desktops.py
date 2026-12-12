@@ -56,6 +56,25 @@ class DesktopTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "301s"):
             self.check(change=lambda js: js[1].update(completed_at=stamp(301)))
 
+    def test_multiselect_only_after_ci_profiles_within_wall(self):
+        for platform in ("darwin-arm64", "win32-x64"):
+            row, jobs = fixture(platform, skew=0)
+            steps = jobs[0]["steps"]
+            probe = step("Run multiselect", 180, 299)
+            jobs[0]["completed_at"] = stamp(300)
+            with redirect_stdout(io.StringIO()):
+                for extra in ([], [probe, probe], [dict(probe, conclusion="skipped")],
+                              [dict(probe, conclusion="failure")], [dict(probe, started_at=stamp(179))]):
+                    with self.assertRaises(ValueError):
+                        gates.check([dict(jobs[0], steps=steps + extra), jobs[1]], 42, 2, platform, row, False)
+                steps.append(probe)
+                gates.check(jobs, 42, 2, platform, row, False)
+                with self.assertRaisesRegex(ValueError, "Unexpected multiselect"):
+                    gates.check(jobs, 42, 2, platform, row, True)
+                jobs[0]["completed_at"] = stamp(301)
+                with self.assertRaisesRegex(ValueError, "301s"):
+                    gates.check(jobs, 42, 2, platform, row, False)
+
     def test_suite_budgets(self):
         for index, end in ((0, 181), (1, 291)):
             with self.assertRaisesRegex(ValueError, "exceeded"):

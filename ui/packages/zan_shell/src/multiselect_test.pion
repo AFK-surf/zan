@@ -1,0 +1,630 @@
+import "lg"
+import "ui"
+import "view"
+
+///| Notes (1, shown) and Alpha..Delta (2-5) in Today, Mail (7) pinned, Doc (6) and a saved link in the folder Reading.
+fn msel_snapshot(space : String, closed : Bool, active : Int, gone : Int, extra : String) -> String {
+  let tab = fn(id : Int, title : String, url : String, more : String) -> String {
+    if id == gone { return "" }
+    "{\"id\":" + id.to_string() + ",\"title\":\"" + title + "\",\"url\":\"" + url + "\",\"spaceId\":\"w\"" + more + "},"
+  }
+  let tabs = tab(7, "Mail", "https://mail.example/", ",\"pinned\":true") + tab(6, "Doc", "https://doc.example/", ",\"folderId\":\"f\"") +
+    tab(1, "Notes", "https://notes.example/", "") + tab(2, "Alpha", "https://alpha.example/", ",\"muted\":true") +
+    tab(3, "Beta", "https://beta.example/", "") + tab(4, "Gamma", "https://gamma.example/", "") + tab(5, "Delta", "about:blank", "")
+  "{\"windowId\":\"A\",\"activeTabId\":" + active.to_string() + ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"" + space +
+    "\",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"h\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+    "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\",\"collapsed\":" + closed.to_string() +
+    ",\"items\":[{\"id\":\"saved\",\"title\":\"Saved link\",\"url\":\"https://saved.example/\"}]}]," +
+    "\"tabs\":[" + tabs.slice(0, tabs.length() - 1) + "]" + extra + "}"
+}
+
+fn msel_click(t : ui::Tester, label : String, mods : Int) -> Unit {
+  let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
+  t.hold_mods(mods)
+  t.tap(x + 30.0, y + h / 2.0)
+  t.hold_mods(0)
+  t.run_for(120.0)
+}
+
+fn msel_ids(store : SidebarStore) -> String {
+  store.tab_selection.ids.untracked().join(",")
+}
+
+fn msel_methods(calls : Array[(String, String)], method : String) -> String {
+  let out : Array[String] = []
+  for c in calls {
+    if c.0 == method { out.push(c.1) }
+  }
+  out.join(" ")
+}
+
+test "multi-select: Cmd and Shift change the selection only, plain click, Escape and a drag end it, saved links never join" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(901, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    // Cmd: the shown tab comes along, no tab is shown instead.
+    msel_click(t, "Beta", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "1,3", "Cmd click selects Beta with Notes: " + msel_ids(store))
+    debug_assert(msel_methods(calls, "activateTab") == "", "Cmd click never switches the page")
+    // Shift: from the last Cmd-clicked row, in the drawn order, in place of the selection.
+    msel_click(t, "Delta", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "3,4,5", "Shift range Beta..Delta: " + msel_ids(store))
+    // Cmd+Shift upwards adds, crossing the folder and Pinned as drawn (Doc, Mail above Notes).
+    msel_click(t, "Doc", ui::mod_cmd | ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "6,7,1,2,3,4,5", "Cmd+Shift adds Doc..Beta in drawn order: " + msel_ids(store))
+    // Cmd on a selected row takes it out.
+    msel_click(t, "Notes", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "6,7,2,3,4,5", "Cmd takes Notes out, Notes still shown: " + msel_ids(store))
+    // A saved link not open never joins, and a modified click on it opens nothing.
+    calls.clear()
+    msel_click(t, "Saved link", ui::mod_cmd)
+    msel_click(t, "Saved link", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "6,7,2,3,4,5" && calls.length() == 0, "saved link: no join, no createTab: " + msel_ids(store))
+    // Escape ends it (nothing open over the sidebar).
+    t.key(ui::key_escape)
+    t.run_for(60.0)
+    debug_assert(msel_ids(store) == "", "Escape ends the selection")
+    // A plain click shows the tab and ends a selection.
+    msel_click(t, "Beta", ui::mod_cmd)
+    calls.clear()
+    msel_click(t, "Gamma", 0)
+    debug_assert(msel_ids(store) == "" && msel_methods(calls, "activateTab") == "{\"id\":4}", "plain click shows Gamma and ends it")
+    // Option/Alt alone is a plain click.
+    msel_click(t, "Beta", ui::mod_cmd)
+    calls.clear()
+    msel_click(t, "Alpha", ui::mod_alt)
+    debug_assert(msel_ids(store) == "" && msel_methods(calls, "activateTab") == "{\"id\":2}", "Option click is plain")
+    // A tap that comes too soon to close (0ms on the row's trailing edge) with Cmd toggles: it neither closes nor shows.
+    calls.clear()
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label="Beta").rect
+    t.move_to(bx + bw - 14.0, by + bh / 2.0)
+    t.hold_mods(ui::mod_cmd)
+    t.tap_once(bx + bw - 14.0, by + bh / 2.0)
+    t.hold_mods(0)
+    t.run_for(120.0)
+    debug_assert(msel_ids(store) == "1,3" && calls.length() == 0, "unarmed X with Cmd only toggles: " + msel_ids(store) + " " + calls.length().to_string())
+    // A drag moves one tab: the selection ends as it lifts.
+    let (gx, gy, _, gh) = t.get(view::Role::Button, label="Gamma").rect
+    t.drag(gx + 30.0, gy + gh / 2.0, gx + 30.0, gy + gh * 1.8, steps=12)
+    t.run_for(200.0)
+    debug_assert(msel_ids(store) == "", "a drag ends the selection")
+    t.dispose()
+  })
+}
+
+test "multi-select on Windows: Ctrl toggles, the Windows key does not" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(902, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme, platform=3)
+    t.run_for(250.0)
+    msel_click(t, "Gamma", ui::mod_ctrl)
+    debug_assert(msel_ids(store) == "1,4" && msel_methods(calls, "activateTab") == "", "Ctrl click selects: " + msel_ids(store))
+    msel_click(t, "Beta", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "" && msel_methods(calls, "activateTab") == "{\"id\":3}", "Win+click is a plain click")
+    t.dispose()
+  })
+}
+
+test "multi-select keeps only rows drawn: a tab closed, a folder folded, another Space" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(903, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    msel_click(t, "Doc", ui::mod_cmd)
+    msel_click(t, "Beta", ui::mod_cmd)
+    msel_click(t, "Gamma", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "6,1,3,4", "four selected: " + msel_ids(store))
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 3, "")))
+    t.run_for(120.0)
+    debug_assert(msel_ids(store) == "6,1,4", "Beta closed leaves it: " + msel_ids(store))
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", true, 1, 3, "")))
+    t.run_for(120.0)
+    debug_assert(msel_ids(store) == "1,4", "Reading folded hides Doc and it leaves: " + msel_ids(store))
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("h", true, 1, 3, "")))
+    t.run_for(120.0)
+    debug_assert(msel_ids(store) == "", "another Space: nothing of Work stays selected")
+    t.dispose()
+  })
+}
+
+test "multi-select menu: inside the selection it acts on all of it, outside on the row alone, and closes as the selection changes" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(904, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    let open_on = fn(label : String) {
+      let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(150.0)
+    }
+    msel_click(t, "Alpha", ui::mod_cmd)
+    msel_click(t, "Delta", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "2,3,4,5", "Alpha..Delta: " + msel_ids(store))
+    // Outside: the row alone, the selection kept.
+    open_on("Mail")
+    debug_assert(t.query(view::Role::Button, label="Close Tab") is Some(_) && t.query(view::Role::Button, label="Close 4 Tabs") is None, "outside: the one-tab menu")
+    calls.clear()
+    t.click(view::Role::Button, label="Close Tab")
+    t.run_for(120.0)
+    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":7}" && msel_ids(store) == "2,3,4,5", "outside: only Mail closes, selection kept")
+    // Inside: the batch menu, its rows by what the tabs share.
+    open_on("Gamma")
+    debug_assert(store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) == "2,3,4,5", "inside: batch kind and target")
+    let _ = t.get(view::Role::Button, label="Close 4 Tabs")
+    let _ = t.get(view::Role::Button, label="Mute Tabs")
+    let _ = t.get(view::Role::Button, label="Pin Tabs")
+    debug_assert(t.find("4 Tabs Selected") is Some(_), "the menu says how many it takes in")
+    t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="batch menu")
+    debug_assert(t.contrast_faults().length() == 0, "batch menu contrast")
+    lg::assert_no_nested_glass(t, label="batch menu")
+    calls.clear()
+    t.click(view::Role::Button, label="Pin Tabs")
+    t.run_for(120.0)
+    debug_assert(msel_methods(calls, "setTabPinned") ==
+      "{\"id\":2,\"pinned\":true} {\"id\":3,\"pinned\":true} {\"id\":4,\"pinned\":true} {\"id\":5,\"pinned\":true}",
+      "pins all four in order: " + msel_methods(calls, "setTabPinned"))
+    open_on("Gamma")
+    calls.clear()
+    t.click(view::Role::Button, label="Mute Tabs")
+    t.run_for(120.0)
+    debug_assert(msel_methods(calls, "setTabMuted") ==
+      "{\"id\":3,\"muted\":true} {\"id\":4,\"muted\":true} {\"id\":5,\"muted\":true}", "mutes only the unmuted: " + msel_methods(calls, "setTabMuted"))
+    open_on("Beta")
+    calls.clear()
+    t.click(view::Role::Button, label="Copy Links")
+    t.run_for(120.0)
+    let copied = msel_methods(calls, "copyText")
+    debug_assert(copied.contains("https://alpha.example/\\nhttps://beta.example/\\nhttps://gamma.example/\"") && copied.contains("Copied 3 links!"),
+      "copies the addresses in order, one a line, skipping about:blank: " + copied)
+    open_on("Beta")
+    t.click(view::Role::Button, label="Move to Folder")
+    t.run_for(100.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Move to Folder Reading")
+    t.run_for(120.0)
+    let moved = msel_methods(calls, "moveTabToFolder")
+    debug_assert(moved.contains("{\"id\":2,") && moved.contains("{\"id\":3,") && moved.contains("{\"id\":4,") && !moved.contains("{\"id\":5,"),
+      "files the tabs with an address only: " + moved)
+    // The selection changing closes an open batch menu.
+    open_on("Beta")
+    debug_assert(store.context_menu_kind.untracked() == "tabs", "batch menu open")
+    store.tab_selection.keep_only(["2", "3"])
+    t.run_for(100.0)
+    debug_assert(store.context_menu_kind.untracked() == "", "a changed selection closes the menu opened for the old one")
+    // Close: the shown tab last.
+    msel_click(t, "Notes", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "1,2,3", "Notes joins: " + msel_ids(store))
+    open_on("Alpha")
+    calls.clear()
+    t.click(view::Role::Button, label="Close 3 Tabs")
+    t.run_for(120.0)
+    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":2} {\"id\":3} {\"id\":1}", "closes the shown tab last: " + msel_methods(calls, "closeTab"))
+    t.dispose()
+  })
+}
+
+test "multi-select popup: the batch target travels whole, and the popup acts on all of it or on none" {
+  let anchor = PopupRect::{x:218, y:130, w:0, h:0}
+  let bounds = PopupRect::{x:210, y:122, w:212, h:500}
+  let packet = fn(target : String) {
+    let raw = popup_open_json("item", "opener", "tabs", target, false, anchor, bounds)
+    raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":8,\"workAreaLocalDip\":{\"x\":0,\"y\":0,\"w\":920,\"h\":720}}"
+  }
+  let target = fn(w : String, p : String, sp : String, ids : String) {
+    "{\"w\":\"" + w + "\",\"p\":\"" + p + "\",\"s\":\"" + sp + "\",\"ids\":\"" + ids + "\"}"
+  }
+  guard sj_popup_menu(SnapJson::new(packet(target("A", "Default", "w", "2,4")))) is Some(menu) else { panic("batch popup refused") }
+  debug_assert(menu.kind == "tabs" && batch_target_ids(menu.target) == "2,4", "batch target kept")
+  debug_assert(sj_popup_menu(SnapJson::new(packet(target("A", "Default", "w", "2")))) is None, "a batch of one is refused")
+  debug_assert(sj_popup_menu(SnapJson::new(packet(target("A", "Default", "w", "2,x")))) is None, "a broken batch is refused")
+  debug_assert(sj_popup_menu(SnapJson::new(packet("2,4"))) is None, "bare ids (no window, Profile, Space) are refused")
+  debug_assert(batch_close_order([2, 1, 3], 1) == [2, 3, 1] && batch_close_order([2, 3], 1) == [2, 3], "shown tab last")
+  // The popup's own store: all of the target still stands, or nothing is done and the popup closes itself.
+  let cases : Array[(String, String, Int)] = [
+    (target("A", "Default", "w", "2,4"), "{\"id\":2} {\"id\":4}", 0),
+    (target("A", "Default", "w", "2,4,99"), "", 1),
+    (target("A", "Default", "w", "2,3"), "", 1),
+    (target("A", "Other", "w", "2,4"), "", 1),
+    (target("A", "Default", "h", "2,4"), "", 1),
+    (target("B", "Default", "w", "2,4"), "", 1),
+  ]
+  for c in cases {
+    let (tg, want, closes) = c
+    with_zan_test_globals(fn() {
+      let calls : Array[(String, String)] = []
+      let store = SidebarStore::new(905, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+      store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 3, "")))
+      let t = ui::Tester::tree(fn(root) { build_overlay_view(root, store) }, w=212.0, h=500.0, theme=lg::ui_theme)
+      let overlay = ",\"overlay\":{\"intent\":\"popup\",\"open\":true,\"seq\":8,\"popup\":" + packet(tg) + "}"
+      store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 3, overlay)))
+      t.run_for(100.0)
+      if closes == 0 {
+        calls.clear()
+        t.click(view::Role::Button, label="Close 2 Tabs")
+        t.run_for(100.0)
+      }
+      debug_assert(msel_methods(calls, "closeTab") == want, tg + ": closes " + want + ", got " + msel_methods(calls, "closeTab"))
+      let mut acted = 0
+      for c in calls {
+        if c.0 != "popupClose" && c.0 != "popupUpdate" { acted += 1 }
+      }
+      let closed_itself = msel_methods(calls, "popupClose").contains("\"reason\":\"action\"")
+      if closes == 1 {
+        debug_assert(closed_itself && acted == 0, tg + ": a target that does not stand only closes the popup: " + msel_dump(calls))
+      }
+      t.dispose()
+    })
+  }
+}
+
+test "multi-select batch rows run what they say on every tab: unpin from the last up, unmute, take out of the folder" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(911, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let kept = ",\"pinned\":true,\"muted\":true,\"folderId\":\"f\",\"spaceId\":\"w\"}"
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"A\",\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\"," +
+        "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\"}]," +
+        "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://notes.example/\",\"spaceId\":\"w\"}," +
+        "{\"id\":11,\"title\":\"Eleven\",\"url\":\"https://e11.example/\"" + kept + "," +
+        "{\"id\":12,\"title\":\"Twelve\",\"url\":\"https://e12.example/\"" + kept + "," +
+        "{\"id\":13,\"title\":\"Thirteen\",\"url\":\"https://e13.example/\"" + kept + "]}",
+    ))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    msel_click(t, "Eleven", ui::mod_cmd)
+    msel_click(t, "Thirteen", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "11,12,13", "the three in Reading: " + msel_ids(store))
+    let do_row = fn(label : String) {
+      let (x, y, _, h) = t.get(view::Role::Button, label="Twelve").rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(150.0)
+      calls.clear()
+      if label == "Remove from Folder" {
+        t.click(view::Role::Button, label="Move to Folder")
+        t.run_for(100.0)
+      }
+      t.click(view::Role::Button, label=label)
+      t.run_for(120.0)
+    }
+    do_row("Unpin Tabs")
+    debug_assert(msel_methods(calls, "setTabPinned") ==
+      "{\"id\":13,\"pinned\":false} {\"id\":12,\"pinned\":false} {\"id\":11,\"pinned\":false}", "unpins all, last first: " + msel_methods(calls, "setTabPinned"))
+    do_row("Unmute Tabs")
+    debug_assert(msel_methods(calls, "setTabMuted") ==
+      "{\"id\":11,\"muted\":false} {\"id\":12,\"muted\":false} {\"id\":13,\"muted\":false}", "unmutes all: " + msel_methods(calls, "setTabMuted"))
+    do_row("Remove from Folder")
+    let out = msel_methods(calls, "moveTabToFolder")
+    debug_assert(out == "{\"id\":11,\"folderId\":\"\",\"spaceId\":\"w\"} {\"id\":12,\"folderId\":\"\",\"spaceId\":\"w\"} {\"id\":13,\"folderId\":\"\",\"spaceId\":\"w\"}",
+      "takes all three out: " + out)
+    t.dispose()
+  })
+}
+
+test "multi-select batch menu never outlives its target: a tab moved to another Space, another Profile, a folder folded" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(912, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    let moved = msel_swap(msel_snapshot("w", false, 1, 0, ""), "{\"id\":4,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"spaceId\":\"w\"", "{\"id\":4,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"spaceId\":\"h\"")
+    debug_assert(moved != msel_snapshot("w", false, 1, 0, ""), "fixture: Gamma moves to Home")
+    let other_profile = msel_swap(msel_snapshot("w", false, 1, 0, ""), "\"activeProfileId\":\"Default\"", "\"activeProfileId\":\"Other\"")
+    for case in [("moved", moved), ("profile", other_profile), ("folded", msel_snapshot("w", true, 1, 0, ""))] {
+      let (what, next) = case
+      store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+      t.run_for(100.0)
+      store.tab_selection.clear() |> ignore
+      msel_click(t, "Doc", ui::mod_cmd)
+      msel_click(t, "Gamma", ui::mod_cmd)
+      let (x, y, _, h) = t.get(view::Role::Button, label="Gamma").rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(150.0)
+      let opened = store.context_menu_target_id.untracked()
+      debug_assert(store.context_menu_kind.untracked() == "tabs" && batch_target_ids(opened) == "6,1,4", what + ": batch open on Doc, Notes, Gamma: " + batch_target_ids(opened))
+      calls.clear()
+      store.apply_snapshot(parse_snapshot_json(next))
+      t.run_for(120.0)
+      debug_assert(batch_verify(store, store.snapshot.untracked(), opened) is None, what + ": the old target no longer stands")
+      debug_assert(store.context_menu_kind.untracked() == "", what + ": the menu closed")
+      debug_assert(msel_methods(calls, "closeTab") == "" && msel_methods(calls, "setTabMuted") == "", what + ": nothing acted on")
+    }
+    t.dispose()
+  })
+}
+
+test "multi-select on a split pair: each half is a row of its own" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(906, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let split = ",\"inSplit\":true,\"splitId\":\"s1\""
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"A\",\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\",\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://notes.example/\",\"spaceId\":\"w\"}," +
+        "{\"id\":3,\"title\":\"Beta\",\"url\":\"https://beta.example/\",\"spaceId\":\"w\"" + split + "}," +
+        "{\"id\":4,\"title\":\"Gamma\",\"url\":\"https://gamma.example/\",\"spaceId\":\"w\"" + split + "}]}",
+    ))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    msel_click(t, "Gamma", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "1,4" && msel_methods(calls, "activateTab") == "", "Cmd on the right half selects it alone: " + msel_ids(store))
+    msel_click(t, "Notes", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "1,3,4", "Shift from Gamma to Notes takes both halves: " + msel_ids(store))
+    msel_click(t, "Beta", 0)
+    debug_assert(msel_ids(store) == "" && msel_methods(calls, "activateTab") == "{\"id\":3}", "a plain click on a half shows it and ends it")
+    t.dispose()
+  })
+}
+
+test "multi-select popup path: the batch menu crosses into the popup whole, and closes there when the selection changes" {
+  with_zan_test_globals(fn() {
+    let area = "{\"x\":0,\"y\":0,\"w\":920,\"h\":720}"
+    let caps = ",\"hostCaps\":{\"popupV1\":true}"
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(907, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, caps)))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    msel_click(t, "Beta", ui::mod_cmd)
+    msel_click(t, "Delta", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "3,4,5", "Beta..Delta: " + msel_ids(store))
+    let open_popup = fn(label : String, rid : Int64) {
+      calls.clear()
+      let (x, y, _, h) = t.get(view::Role::Button, label=label).rect
+      t.right_click(x + 30.0, y + h / 2.0)
+      t.run_for(100.0)
+      let seen : Array[String] = []
+      for c in calls { seen.push(c.0) }
+      debug_assert(calls.length() > 0 && calls[calls.length() - 1].0 == "popupGeometry", "asks the host's work area: " + label + " " + seen.join(","))
+      store.track_invoke(rid, "popupGeometry")
+      store.handle_invoke_reply(rid, true, area)
+      t.run_for(100.0)
+    }
+    open_popup("Gamma", 1L)
+    let (method, raw) = calls[calls.length() - 1]
+    debug_assert(method == "popupOpen", "opens the popup: " + method)
+    let packet = raw.slice(0, raw.length() - 1) + ",\"windowId\":\"A\",\"generation\":12,\"workAreaLocalDip\":" + area + "}"
+    guard sj_popup_menu(SnapJson::new(packet)) is Some(menu) else { panic("batch popup packet refused") }
+    debug_assert(menu.kind == "tabs" && batch_target_ids(menu.target) == "3,4,5", "the popup gets the whole selection in order: " + menu.kind + " " + menu.target)
+    guard parse_batch_target(menu.target) is Some(bt) else { panic("batch target") }
+    debug_assert(bt.window == "A" && bt.profile == "Default" && bt.space == "w", "with the window, Profile and Space it was made in")
+    store.track_invoke(2L, "popupOpen")
+    store.handle_invoke_reply(2L, true, "12")
+    t.run_for(100.0)
+    debug_assert(store.popup.presented.untracked() && t.query(view::Role::Region, label="Sidebar Context Menu") is None, "presented over the page")
+    // The selection changes while the popup is open (a Cmd click on another row): the popup is called off.
+    calls.clear()
+    msel_click(t, "Alpha", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "2,3,4,5", "Alpha joins: " + msel_ids(store))
+    debug_assert(store.context_menu_kind.untracked() == "" && !store.popup.presented.untracked(), "the menu for the old selection is gone")
+    debug_assert(msel_methods(calls, "popupClose").contains("\"generation\":12"), "the host is told to close it: " + msel_methods(calls, "popupClose"))
+    // (the host answers the close; only then may the next popup ask for its place)
+    store.track_invoke(3L, "popupClose")
+    store.handle_invoke_reply(3L, true, "true")
+    // A reply that comes for a menu whose selection changed before it opened never opens it.
+    open_popup("Gamma", 4L)
+    debug_assert(calls[calls.length() - 1].0 == "popupOpen", "second menu asks to open")
+    store.track_invoke(5L, "popupOpen")
+    // (Delta closes elsewhere before the host answers: it leaves the selection, the menu for the old one goes)
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 5, caps)))
+    t.run_for(100.0)
+    debug_assert(msel_ids(store) == "2,3,4", "Delta left the selection: " + msel_ids(store))
+    calls.clear()
+    store.handle_invoke_reply(5L, true, "13")
+    t.run_for(100.0)
+    debug_assert(!store.popup.presented.untracked() && store.context_menu_kind.untracked() == "", "a late reply never shows the old menu")
+    debug_assert(msel_methods(calls, "popupClose").contains("\"generation\":13"), "and the host closes what it opened: " + msel_methods(calls, "popupClose"))
+    t.dispose()
+  })
+}
+
+test "multi-select popup path: a selection too long for the layers' payload stays the sidebar's menu, whole" {
+  with_zan_test_globals(fn() {
+    let caps = ",\"hostCaps\":{\"popupV1\":true}"
+    let tabs : Array[String] = []
+    let ids : Array[String] = []
+    for i in 0..<800 {
+      let id = (1000000000 + i).to_string()
+      ids.push(id)
+      tabs.push("{\"id\":" + id + ",\"title\":\"Tab " + i.to_string() + "\",\"url\":\"https://t" + i.to_string() + ".example/\",\"spaceId\":\"w\"}")
+    }
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(908, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"A\",\"activeTabId\":1000000000,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\"," +
+        "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs.join(",") + "]" + caps + "}",
+    ))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    msel_click(t, "Tab 2", ui::mod_cmd)
+    store.tab_selection.anchor.v = ids[0]
+    store.tab_selection.press(shell_ui::ShellRowPress::Range, ids, "", ids[799])
+    debug_assert(store.tab_selection.ids.untracked().length() == 800, "all 800 selected")
+    debug_assert(popup_payload("tabs", msel_ids(store)).length() > POPUP_PAYLOAD_BYTES, "the fixture is past the limit")
+    calls.clear()
+    let (x, y, _, h) = t.get(view::Role::Button, label="Tab 2").rect
+    t.right_click(x + 30.0, y + h / 2.0)
+    t.run_for(150.0)
+    debug_assert(msel_methods(calls, "popupGeometry") == "" && msel_methods(calls, "popupOpen") == "", "never sent across: " + calls.length().to_string())
+    debug_assert(store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()).split(",").length() == 800, "the batch menu keeps all 800")
+    let _ = t.get(view::Role::Button, label="Close 800 Tabs")
+    t.dispose()
+  })
+}
+
+test "multi-select over 120 tabs: a range over all of them stays within the fan-out gate, and tabs closing one by one keep it in step" {
+  with_zan_test_globals(fn() {
+    let n = 120
+    let snap = fn(gone : Int) -> String {
+      let tabs : Array[String] = []
+      for i in 0..<n {
+        if i < gone { continue }
+        tabs.push("{\"id\":" + (i + 1).to_string() + ",\"title\":\"Tab " + i.to_string() + "\",\"url\":\"https://t" + i.to_string() + ".example/\",\"spaceId\":\"w\"}")
+      }
+      "{\"windowId\":\"A\",\"activeTabId\":" + (n).to_string() + ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\"," +
+        "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"tabs\":[" + tabs.join(",") + "]}"
+    }
+    let store = SidebarStore::new(909, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(snap(0)))
+    // (the default fanout_limit=64 and scroll_each_limit gates hold every frame below)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme, scroll_each_limit=50)
+    t.run_for(250.0)
+    msel_click(t, "Tab 0", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "1,120", "Tab 0 with the shown Tab 119: " + msel_ids(store))
+    // (Cmd+Shift to the last row, as a click there would: rows past the viewport are never mounted)
+    let order : Array[String] = []
+    for i in 1..=n { order.push(i.to_string()) }
+    store.tab_selection.press(shell_ui::ShellRowPress::AddRange, order, "", n.to_string())
+    t.run_for(120.0)
+    debug_assert(store.tab_selection.ids.untracked().length() == n, "all 120 selected: " + store.tab_selection.ids.untracked().length().to_string())
+    for gone in 1..=10 {
+      store.apply_snapshot(parse_snapshot_json(snap(gone)))
+      t.run_for(32.0)
+      let ids = store.tab_selection.ids.untracked()
+      debug_assert(ids.length() == n - gone && ids[0] == (gone + 1).to_string(), "the first \{gone} closed leave it, in order")
+    }
+    t.dispose()
+  })
+}
+
+test "multi-select batch: what a batch was given goes out whole even when the first tab's close comes back at once" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store_ref : Array[SidebarStore] = []
+    let closed : Array[Int] = []
+    let store = SidebarStore::new(910, fn(m, p) {
+      calls.push((m, p))
+      // (a host that answers inside the call: the tab is gone from the next snapshot before the loop goes on)
+      if m == "closeTab" && store_ref.length() > 0 {
+        let got = parse_tab_ids_str(p.slice(6, p.length() - 1))
+        if got.length() == 1 {
+          closed.push(got[0])
+          let gone = if closed.length() == 1 { got[0] } else { 0 }
+          store_ref[0].apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, gone, "")))
+        }
+      }
+    }, fn(_, _, _, _) { () })
+    store_ref.push(store)
+    store.apply_snapshot(parse_snapshot_json(msel_snapshot("w", false, 1, 0, "")))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    msel_click(t, "Notes", ui::mod_cmd)
+    msel_click(t, "Gamma", ui::mod_shift_key)
+    debug_assert(msel_ids(store) == "1,2,3,4", "Notes..Gamma: " + msel_ids(store))
+    let (x, y, _, h) = t.get(view::Role::Button, label="Beta").rect
+    t.right_click(x + 30.0, y + h / 2.0)
+    t.run_for(150.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Close 4 Tabs")
+    t.run_for(150.0)
+    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":2} {\"id\":3} {\"id\":4} {\"id\":1}",
+      "every tab of the batch, once, the shown one last, though Alpha's close came back first: " + msel_methods(calls, "closeTab"))
+    debug_assert(store.context_menu_kind.untracked() == "", "the menu is gone")
+    t.dispose()
+  })
+}
+
+fn msel_swap(s : String, a : String, b : String) -> String {
+  let parts : Array[String] = []
+  for part in s.split(a) { parts.push(part) }
+  parts.join(b)
+}
+
+fn msel_dump(calls : Array[(String, String)]) -> String {
+  let out : Array[String] = []
+  for c in calls { out.push(c.0 + ":" + c.1) }
+  out.join(" | ")
+}
+
+test "multi-select in a collapsed folder: the split pair it still draws can be acted on, nothing it folds away" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(913, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let tab = fn(id : Int, title : String, split : String) -> String {
+      "{\"id\":" + id.to_string() + ",\"title\":\"" + title + "\",\"url\":\"https://t" + id.to_string() + ".example/\",\"spaceId\":\"w\",\"folderId\":\"f\"" +
+        (if split != "" { ",\"inSplit\":true,\"splitId\":\"" + split + "\"" } else { "" }) + "}"
+    }
+    let snap = fn(active : Int, order : Array[String]) -> String {
+      "{\"windowId\":\"A\",\"activeTabId\":" + active.to_string() + ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\"," +
+        "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[{\"id\":\"f\",\"name\":\"Reading\",\"spaceId\":\"w\",\"collapsed\":true}]," +
+        "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://notes.example/\",\"spaceId\":\"w\"}," + order.join(",") + "]}"
+    }
+    let paired = [tab(21, "Left", "s1"), tab(22, "Right", "s1"), tab(23, "Third", "")]
+    let target = fn(ids : String) { "{\"w\":\"A\",\"p\":\"Default\",\"s\":\"w\",\"ids\":\"" + ids + "\"}" }
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    for shown in [21, 22] {
+      store.apply_snapshot(parse_snapshot_json(snap(shown, paired)))
+      t.run_for(200.0)
+      debug_assert(t.query(view::Role::Button, label="Third") is None, "the third is folded away")
+      store.tab_selection.clear() |> ignore
+      msel_click(t, if shown == 21 { "Right" } else { "Left" }, ui::mod_cmd)
+      debug_assert(msel_ids(store) == "21,22", "both halves selectable with \{shown} shown: " + msel_ids(store))
+      debug_assert(batch_verify(store, store.snapshot.untracked(), target("21,22")) is Some(_), "the drawn pair stands with \{shown} shown")
+      debug_assert(batch_verify(store, store.snapshot.untracked(), target("21,22,23")) is None, "the folded third never does")
+      let (x, y, _, h) = t.get(view::Role::Button, label="Left").rect
+      t.right_click(x + 20.0, y + h / 2.0)
+      t.run_for(150.0)
+      calls.clear()
+      t.click(view::Role::Button, label="Close 2 Tabs")
+      t.run_for(120.0)
+      let want = if shown == 21 { "{\"id\":22} {\"id\":21}" } else { "{\"id\":21} {\"id\":22}" }
+      debug_assert(msel_methods(calls, "closeTab") == want, "closes the pair, shown last: " + msel_methods(calls, "closeTab"))
+    }
+    // Not adjacent in the folder: only the shown one is drawn; a split dissolved: likewise.
+    store.apply_snapshot(parse_snapshot_json(snap(22, [tab(21, "Left", "s1"), tab(23, "Third", ""), tab(22, "Right", "s1")])))
+    t.run_for(150.0)
+    debug_assert(batch_verify(store, store.snapshot.untracked(), target("21,22")) is None, "not adjacent: the other half is folded away")
+    store.apply_snapshot(parse_snapshot_json(snap(22, [tab(21, "Left", ""), tab(22, "Right", ""), tab(23, "Third", "")])))
+    t.run_for(150.0)
+    debug_assert(batch_verify(store, store.snapshot.untracked(), target("21,22")) is None, "split dissolved: the other half is folded away")
+    debug_assert(msel_ids(store) == "22", "and the selection kept only what is drawn (the shown half): " + msel_ids(store))
+    t.dispose()
+  })
+}
+
+test "multi-select: a tab still naming a collapsed folder of another Space is drawn here and stands; one moved away does not" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let store = SidebarStore::new(915, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    let snap = fn(moved : Bool) -> String {
+      "{\"windowId\":\"A\",\"activeTabId\":1,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"w\"," +
+        "\"spaces\":[{\"id\":\"w\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"h\",\"name\":\"Home\",\"profileId\":\"Default\"}]," +
+        "\"folders\":[{\"id\":\"hf\",\"name\":\"Home Reading\",\"spaceId\":\"h\",\"collapsed\":true}]," +
+        "\"tabs\":[{\"id\":1,\"title\":\"Notes\",\"url\":\"https://notes.example/\",\"spaceId\":\"w\"}," +
+        "{\"id\":2,\"title\":\"Leftover\",\"url\":\"https://left.example/\",\"spaceId\":\"w\",\"folderId\":\"hf\"}," +
+        "{\"id\":3,\"title\":\"Beta\",\"url\":\"https://beta.example/\",\"spaceId\":\"" + (if moved { "h" } else { "w" }) + "\"}]}"
+    }
+    store.apply_snapshot(parse_snapshot_json(snap(false)))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, store) }, w=260.0, h=760.0, theme=lg::ui_theme)
+    t.run_for(250.0)
+    debug_assert(t.query(view::Role::Button, label="Leftover") is Some(_), "the leftover tab is drawn in Work")
+    msel_click(t, "Leftover", ui::mod_cmd)
+    msel_click(t, "Beta", ui::mod_cmd)
+    debug_assert(msel_ids(store) == "1,2,3", "Notes, Leftover, Beta: " + msel_ids(store))
+    let target = "{\"w\":\"A\",\"p\":\"Default\",\"s\":\"w\",\"ids\":\"1,2,3\"}"
+    debug_assert(batch_verify(store, store.snapshot.untracked(), target) is Some(_), "Home's collapsed folder folds nothing away in Work")
+    let (x, y, _, h) = t.get(view::Role::Button, label="Leftover").rect
+    t.right_click(x + 30.0, y + h / 2.0)
+    t.run_for(150.0)
+    calls.clear()
+    t.click(view::Role::Button, label="Close 3 Tabs")
+    t.run_for(120.0)
+    debug_assert(msel_methods(calls, "closeTab") == "{\"id\":2} {\"id\":3} {\"id\":1}", "the whole batch closes: " + msel_methods(calls, "closeTab"))
+    // Beta really moved to Home: the old target no longer stands, whole.
+    store.apply_snapshot(parse_snapshot_json(snap(true)))
+    t.run_for(120.0)
+    debug_assert(batch_verify(store, store.snapshot.untracked(), target) is None, "a tab moved away: the whole batch refused")
+    t.dispose()
+  })
+}

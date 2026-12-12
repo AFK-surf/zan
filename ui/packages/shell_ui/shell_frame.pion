@@ -79,6 +79,9 @@ pub struct ShellHostHooks {
   pub on_interactive_resize : Option[(Bool) -> Unit]
   ///| Tab id whose active card should snap to 1.0 immediately (e.g. successor after closing the active tab).
   pub active_tab_snap_id : Option[() -> String]
+  ///| The window's multi-selection of tab rows (Cmd/Ctrl and Shift clicks). Without it a click with them shows the
+  ///| tab as a plain one does.
+  pub tab_selection : Option[ShellTabSelection]
 }
 
 ///| What the sidebar's download row shows.
@@ -125,6 +128,7 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     on_interactive_resize: None,
     pane_loading: None,
     active_tab_snap_id: None,
+    tab_selection: None,
   }
 }
 
@@ -338,6 +342,9 @@ struct TabDrag {
   ghost_at : signals::Ref[(Double, Double, Double, Double)]
   ghost_title : signals::Ref[String]
   ghost_url : signals::Ref[String]
+  ///| Whether Pinned and the folders are folded away, as the list last told it (kept as data: a closure here would hold
+  ///| the sidebar it reads in a cycle with itself)
+  folded : signals::Ref[Bool]
 }
 
 let sidebar_rows : ui::Context[TabDrag] = ui::Context::new(fn() { TabDrag::new(0.0) })
@@ -394,6 +401,54 @@ fn TabDrag::new(edge : Double) -> TabDrag {
     ghost_at: view::ref_new((0.0, 0.0, 0.0, 0.0)),
     ghost_title: view::ref_new(""),
     ghost_url: view::ref_new(""),
+    folded: view::ref_new(false),
+  }
+}
+
+///| A press on tab row `id`, by the keys held as it went down (`mods`): a plain one shows the tab and ends any
+///| selection; Cmd/Ctrl and Shift ones change the selection only, never the tab shown (`shell_selection_after`), and
+///| do nothing on a row that cannot be selected (a saved link not open).
+fn shell_row_pressed(model : ShellModel, emit : (ShellIntent) -> Unit, hooks : Option[ShellHostHooks], dr : TabDrag,
+    id : String, mods : Int) -> Unit {
+  guard hooks is Some(h) && h.tab_selection is Some(sel) else {
+    emit(ShellIntent::SelectTab(id))
+    return
+  }
+  let press = shell_row_press_of(mods, proto::keys_are_macos(ui::platform()))
+  if press is ShellRowPress::Show {
+    sel.clear() |> ignore
+    sel.anchor.v = id
+    emit(ShellIntent::SelectTab(id))
+    return
+  }
+  sel.press(press, shell_selectable_order_now(model, dr), signals::untracked(model.active_tab_id), id)
+}
+
+///| The keys held as a row's press went down, kept until it is let go: what its press does goes by them (a key that
+///| presses the row reads them as it does).
+fn shell_row_press_mods(node : view::View) -> () -> Int {
+  let held : signals::Ref[Int] = ui::ref_new(-1)
+  node.reacts(fn() { node.pressed() }, fn(down : Bool) -> Unit {
+    held.v = if down { ui::mods_held() } else { -1 }
+  }, at_start=false)
+  fn() { if held.v >= 0 { held.v } else { ui::mods_held() } }
+}
+
+///| Whether the row of `id_by` is in the window's selection (followed; always false without one).
+fn shell_row_in_selection(hooks : Option[ShellHostHooks], id_by : () -> String) -> () -> Bool {
+  match hooks {
+    Some(h) => match h.tab_selection {
+      Some(sel) => fn() { sel.has(id_by()) }
+      None => fn() { false }
+    }
+    None => fn() { false }
+  }
+}
+
+///| Ends the window's selection, if there is one.
+fn shell_selection_end(hooks : Option[ShellHostHooks]) -> Unit {
+  if hooks is Some(h) && h.tab_selection is Some(sel) {
+    sel.clear() |> ignore
   }
 }
 
@@ -1161,6 +1216,7 @@ fn build_tab_row_by(
     let tid = row_id_c.get()
     tid != "" && dr.held_keyed.has(tid)
   }
+  let in_selection = shell_row_in_selection(hooks, fn() { row_id_c.get() })
   let _ = parent.box(fn(slot : view::View) -> Unit {
     let bound_id : signals::Ref[String] = ui::ref_new("")
     // (the button's press, lifted to the row: the wash is the row's)
@@ -1214,6 +1270,8 @@ fn build_tab_row_by(
     let press_t = shell_fade(slot, fn() { pressed.get() && !is_active() }, duration_ms=MO_KEY_MS)
     // Held in a drag: lifted (1.02 and the selected row's shadow) over MO_KEY_MS; it follows the pointer 1:1.
     let lift_t = shell_fade(slot, held, duration_ms=MO_KEY_MS)
+    // In the selection: the Space's tint and its ring over MO_KEY_MS (the tab shown keeps its own card besides).
+    let sel_t = shell_fade(slot, in_selection, duration_ms=MO_KEY_MS)
     let home = motion::NodeWay::new(0.0)
     let home_from = view::ref_new((0.0, 0.0))
     let sync_row_id = fn(next_id : String) -> Unit {
@@ -1380,13 +1438,19 @@ fn build_tab_row_by(
         let k = if a > l { a } else { l }
         let h = hover_t()
         let p = press_t()
-        if k <= 0.0 && h <= 0.0 && p <= 0.0 {
+        let s = sel_t()
+        if k <= 0.0 && h <= 0.0 && p <= 0.0 && s <= 0.0 {
           return 0x00000000L
         }
         let d = model.dark()
-        let rest = lg::alpha(shell_wash_hover(d), if h > p { h } else { p })
+        let hovered = lg::alpha(shell_wash_hover(d), if h > p { h } else { p })
+        let rest = if s <= 0.0 { hovered } else { lg::over(lg::alpha(shell_selection_tint(model), s), hovered) }
         // (only a row that is selected, or easing in or out of it, reads the Space's color: no Space-switch fanout)
         if k <= 0.0 { rest } else { shell_mix_rgba(rest, shell_tab_selected(model), k) }
+      }))
+      .edge(view::Live::By(fn() {
+        let s = sel_t()
+        if s <= 0.0 { (0.0, 0x00000000L) } else { (1.0, lg::alpha(shell_selection_ring(model), s)) }
       }))
       .shadow(view::Live::By(fn() {
         let a = act_t()
@@ -1412,14 +1476,16 @@ fn build_tab_row_by(
       tid != "" && dr.drop_foot_keyed.has(tid)
     })
 
+    let row_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
     let tab_button = headless::button(
       slot,
       tab_title,
       fn(_e) -> Unit {
         preview_close()
-        emit(ShellIntent::SelectTab(item_untracked().id))
+        shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (row_mods.v)())
       },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
+        row_mods.v = shell_row_press_mods(btn_v)
         // (a press lifts to the row wash and closes any hover preview at once)
         btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit {
           pressed.set(p)
@@ -1458,6 +1524,8 @@ fn build_tab_row_by(
             },
             lifted=fn() {
               preview_close()
+              // (a drag moves the one tab held: a selection left standing would say the others go with it)
+              shell_selection_end(hooks)
               match wash_v.v {
                 Some(w) => dr.ghost_at.v = w.laid_window_now()
                 None => ()
@@ -1566,6 +1634,8 @@ fn build_tab_row_by(
     // pointer coming back onto a row whose button stayed for its keyboard focus, selects the tab instead.
     slot.show(fn() { show_close() && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
       let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
+      // (a press that comes too soon to close is the row's, by the keys held with it)
+      let close_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
       let _ = close_wrap
       .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_0), Some(SP_0)))
       .center()
@@ -1575,13 +1645,15 @@ fn build_tab_row_by(
         fn(_e) -> Unit {
           if !armed_at_down.v {
             armed_at_down.v = true
-            emit(ShellIntent::SelectTab(item_untracked().id))
+            preview_close()
+            shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (close_mods.v)())
             return
           }
           shell_close_tab_by_pointer(item_untracked().id)
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
           close_id.v = Some(cb.id())
+          close_mods.v = shell_row_press_mods(cb)
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
               let from = pointed_from_frame.v
@@ -1694,6 +1766,113 @@ fn push_grouped_tab_keys(
   }
 }
 
+///| Every row key of the sidebar's list, in its order: folders (a collapsed one keeps only its active child), their tabs,
+///| Pinned (all of them away while `folded`), the divider, New Tab and Today; split pairs as one key. The one place
+///| that says what the list draws: the list is built from it and the selection is kept to it.
+fn sidebar_list_keys_of(model : ShellModel, folded : Bool, dragging : Bool, active_child : (String, String)) -> Array[String] {
+  let out : Array[String] = []
+  if !folded {
+    for f in (model.folders)() {
+      out.push("f:" + f.id)
+      if f.collapsed {
+        let (folder, child) = active_child
+        if folder == f.id {
+          let ftabs = sidebar_folder_tabs(model, f.id)
+          let mut pushed = false
+          let fn_len = ftabs.length()
+          let mut fi = 0
+          while fi < fn_len {
+            let a = ftabs[fi]
+            if !a.unloaded && !a.id.starts_with("fitem:") && a.split_id != "" && fi + 1 < fn_len {
+              let b = ftabs[fi + 1]
+              if !b.unloaded && !b.id.starts_with("fitem:") && b.split_id == a.split_id {
+                if a.id == child || b.id == child {
+                  out.push("fsp:" + a.id + "|" + b.id)
+                  pushed = true
+                  break
+                }
+                fi += 2
+                continue
+              }
+            }
+            fi += 1
+          }
+          if !pushed {
+            out.push("ft:" + child)
+          }
+        }
+      } else {
+        push_grouped_tab_keys(out, sidebar_folder_tabs(model, f.id), "ft:", "fsp:")
+      }
+    }
+    push_grouped_tab_keys(out, sidebar_pinned_tabs(model), "t:", "sp:")
+  }
+  let today_ids = (model.today_tab_ids)()
+  if model.folders().length() > 0 || sidebar_pinned_tabs(model).length() > 0 || dragging || today_ids.length() > 0 {
+    out.push("__div__")
+  }
+  out.push("__newtab__")
+  let today_n = today_ids.length()
+  let mut ti = 0
+  while ti < today_n {
+    let id_a = today_ids[ti]
+    let sp_a = match (model.tab_by_id)(id_a) {
+      Some(t) => t.split_id
+      None => ""
+    }
+    if sp_a != "" && ti + 1 < today_n {
+      let id_b = today_ids[ti + 1]
+      let sp_b = match (model.tab_by_id)(id_b) {
+        Some(t) => t.split_id
+        None => ""
+      }
+      if sp_b == sp_a {
+        out.push("sp:" + id_a + "|" + id_b)
+        ti += 2
+        continue
+      }
+    }
+    out.push("t:" + id_a)
+    ti += 1
+  }
+  out
+}
+
+///| The tabs a click can select, from the list's keys in their order: live tabs only (a saved link not open, or a
+///| Pinned tab closed, keeps no page to act on).
+fn shell_selectable_order(keys : Array[String], model : ShellModel) -> Array[String] {
+  let out : Array[String] = []
+  let take = fn(id : String) {
+    if !id.starts_with("fitem:") && (model.tab_by_id)(id) is Some(t) && !t.unloaded && !t.favorite {
+      out.push(id)
+    }
+  }
+  for key in keys {
+    if key.starts_with("t:") || key.starts_with("ft:") {
+      take(key.slice(if key.starts_with("ft:") { 3 } else { 2 }, key.length()))
+    } else if key.starts_with("sp:") || key.starts_with("fsp:") {
+      let body = key.slice(if key.starts_with("fsp:") { 4 } else { 3 }, key.length())
+      if split_pair_key_ids(body) is Some((a, b)) {
+        take(a)
+        take(b)
+      }
+    }
+  }
+  out
+}
+
+///| The selectable tabs as the list draws them now (not followed), for a press to range over.
+fn shell_selectable_order_now(model : ShellModel, dr : TabDrag) -> Array[String] {
+  signals::untracked(fn() {
+    let id = (model.active_tab_id)()
+    let active_child = match (model.tab_by_id)(id) {
+      Some(tab) => (tab.folder_id, id)
+      None => ("", "")
+    }
+    shell_selectable_order(sidebar_list_keys_of(model, dr.folded.v, false, active_child), model)
+  })
+}
+
 ///| Renders one half of a paired split-view sidebar row.
 fn build_split_tab_half(
   card : view::View,
@@ -1711,6 +1890,7 @@ fn build_split_tab_half(
   let loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
   let unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
   let tab_title = fn() -> String { item_by().title }
+  let in_selection = shell_row_in_selection(hooks, fn() { id_c.get() })
   let _ = card.box(fn(half : view::View) -> Unit {
     let bound_id : signals::Ref[String] = ui::ref_new("")
     let sync_half_id = fn(next_id : String) -> Unit {
@@ -1775,23 +1955,28 @@ fn build_split_tab_half(
     .radius(view::Live::Is(SHELL_SPLIT_SLOT_R))
     .clips(view::Live::Is(true))
     .ground(view::Live::By(fn() {
-      if !group_active() {
-        return 0x00000000L
-      }
       let d = model.dark()
-      if is_active() {
+      let own = if !group_active() {
+        0x00000000L
+      } else if is_active() {
         shell_split_slot_active_wash(d)
       } else if (half_pointed() || pressed.get()) && dr.id.get() == "" {
         shell_split_slot_hover_wash(d)
       } else {
         0x00000000L
       }
+      if in_selection() { lg::over(shell_selection_tint(model), own) } else { own }
     }))
+    .edge(view::Live::By(fn() {
+      if in_selection() { (1.0, shell_selection_ring(model)) } else { (0.0, 0x00000000L) }
+    }))
+    let half_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
     let half_btn = headless::button(
       half,
       tab_title,
-      fn(_e) -> Unit { emit(ShellIntent::SelectTab(item_untracked().id)) },
+      fn(_e) -> Unit { shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (half_mods.v)()) },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
+        half_mods.v = shell_row_press_mods(btn_v)
         btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit { pressed.set(p) }, at_start=false)
         shell_focus_ring(half, fn() { btn.focus_shown() }, SHELL_SPLIT_SLOT_R)
         let _ = btn_v
@@ -1848,6 +2033,7 @@ fn build_split_tab_half(
     // Compact hover-revealed close button: mounted strictly via `show` (NEVER `alpha=0`).
     half.show(fn() { show_close() && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
       let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
+      let close_mods : signals::Ref[() -> Int] = ui::ref_new(fn() { ui::mods_held() })
       let _ = close_wrap
       .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_2), Some(SP_0)))
       .center()
@@ -1857,13 +2043,14 @@ fn build_split_tab_half(
         fn(_e) -> Unit {
           if !armed_at_down.v {
             armed_at_down.v = true
-            emit(ShellIntent::SelectTab(item_untracked().id))
+            shell_row_pressed(model, emit, hooks, dr, item_untracked().id, (close_mods.v)())
             return
           }
           shell_close_tab_by_pointer(item_untracked().id)
         },
         fn(cb : view::View, btn : headless::Button) -> Unit {
           close_id.v = Some(cb.id())
+          close_mods.v = shell_row_press_mods(cb)
           cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
             if down {
               let from = pointed_from_frame.v
@@ -2819,72 +3006,15 @@ fn build_sidebar_contents(
       }
     })
     let sidebar_list_keys = fn() -> Array[String] {
-      let out : Array[String] = []
-      if !pinned_folded.get() {
-        for f in (model.folders)() {
-          out.push("f:" + f.id)
-          if f.collapsed {
-            let (folder, child) = active_child.get()
-            if folder == f.id {
-              let ftabs = sidebar_folder_tabs(model, f.id)
-              let mut pushed = false
-              let fn_len = ftabs.length()
-              let mut fi = 0
-              while fi < fn_len {
-                let a = ftabs[fi]
-                if !a.unloaded && !a.id.starts_with("fitem:") && a.split_id != "" && fi + 1 < fn_len {
-                  let b = ftabs[fi + 1]
-                  if !b.unloaded && !b.id.starts_with("fitem:") && b.split_id == a.split_id {
-                    if a.id == child || b.id == child {
-                      out.push("fsp:" + a.id + "|" + b.id)
-                      pushed = true
-                      break
-                    }
-                    fi += 2
-                    continue
-                  }
-                }
-                fi += 1
-              }
-              if !pushed {
-                out.push("ft:" + child)
-              }
-            }
-          } else {
-            push_grouped_tab_keys(out, sidebar_folder_tabs(model, f.id), "ft:", "fsp:")
-          }
-        }
-        push_grouped_tab_keys(out, sidebar_pinned_tabs(model), "t:", "sp:")
-      }
-      let today_ids = (model.today_tab_ids)()
-      if has_pinned() || dr.id.get() != "" || today_ids.length() > 0 {
-        out.push("__div__")
-      }
-      out.push("__newtab__")
-      let today_n = today_ids.length()
-      let mut ti = 0
-      while ti < today_n {
-        let id_a = today_ids[ti]
-        let sp_a = match (model.tab_by_id)(id_a) {
-          Some(t) => t.split_id
-          None => ""
-        }
-        if sp_a != "" && ti + 1 < today_n {
-          let id_b = today_ids[ti + 1]
-          let sp_b = match (model.tab_by_id)(id_b) {
-            Some(t) => t.split_id
-            None => ""
-          }
-          if sp_b == sp_a {
-            out.push("sp:" + id_a + "|" + id_b)
-            ti += 2
-            continue
-          }
-        }
-        out.push("t:" + id_a)
-        ti += 1
-      }
-      out
+      sidebar_list_keys_of(model, pinned_folded.get(), dr.id.get() != "", active_child.get())
+    }
+    scroll_host.reacts(fn() { pinned_folded.get() }, fn(f : Bool) -> Unit { dr.folded.v = f }, at_start=true)
+    // The selection keeps only the tabs drawn as the list changes (`shell_selectable_order`): a tab closed, moved to
+    // another Space or Profile, or folded away leaves it at once. Followed only while something is selected.
+    if hooks is Some(h) && h.tab_selection is Some(sel) {
+      scroll_host.reacts(fn() -> Array[String] {
+        if sel.ids().length() == 0 { [] } else { shell_selectable_order(sidebar_list_keys(), model) }
+      }, fn(order : Array[String]) -> Unit { sel.keep_only(order) }, at_start=true)
     }
     let sidebar_row_shape = fn(k : String) -> Int {
       if k.starts_with("t:") {
@@ -2979,17 +3109,7 @@ fn build_sidebar_contents(
       }
     }, at_start=false)
     let active_keyed_opt = Some(active_tab_keyed)
-    // Paper supplies the frame background only. Give its folders the browser accent,
-    // while keeping the folder color of a tinted Space.
-    let (px, py) = proto::paper_theme_spot
-    let paper = proto::space_theme_point_at(px, py).rgba
-    let folder_ink_c = signals::computed(fn(_prev) -> Int64 {
-      let color = shell_space_accent(model)
-      if color != paper { return color }
-      // Resolved AccentColor of the default Zen 1.25.1b profile (before face mixing
-      // and the SVG contrast filter). An explicit browser accent takes precedence.
-      lg::accent_override_now().unwrap_or(if model.dark() { 0x022954FFL } else { 0x1683FFFFL })
-    })
+    let folder_ink_c = signals::computed(fn(_prev) -> Int64 { shell_sidebar_accent(model) })
     let keep_sidebar_rows = fn() -> Array[String] {
       let hid = dr.id.get()
       if hid == "" {

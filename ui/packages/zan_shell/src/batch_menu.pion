@@ -1,0 +1,333 @@
+import "codec"
+import "collections"
+import "lg"
+import "shell_ui"
+import "signals"
+import "ui"
+import "view"
+
+///| What a batch menu was opened for: the selected tabs in the sidebar's order, and the window, Profile and Space they
+///| were selected in. It travels as the menu's target (`batch_target_of`), so the sidebar's own menu and the popup over
+///| the page hold the same thing, and nothing is done unless all of it still stands (`batch_verify`).
+pub struct BatchTarget {
+  window : String
+  profile : String
+  space : String
+  ids : Array[Int]
+}
+
+///| The batch target of `ids` (the selection, in order) as the window stands now.
+fn batch_target_of(snap : SidebarSnapshot, ids : Array[String]) -> String {
+  let obj : collections::OrderedMap[String, codec::Json] = collections::OrderedMap::new()
+  obj.set("w", codec::Json::string(snap.window_id))
+  obj.set("p", codec::Json::string(snap.active_profile_id))
+  obj.set("s", codec::Json::string(zan_effective_space_id(snap)))
+  obj.set("ids", codec::Json::string(ids.join(",")))
+  codec::Json::object(obj).stringify()
+}
+
+///| A batch target read back; None when it is not one, or holds fewer than two distinct tab ids.
+pub fn parse_batch_target(raw : String) -> Option[BatchTarget] {
+  match codec::parse_json(raw) {
+    Ok(codec::Json::Object(obj)) => {
+      let ids = parse_tab_ids_str(json_str(obj, "ids", ""))
+      if ids.length() < 2 { return None }
+      Some(BatchTarget::{ window: json_str(obj, "w", ""), profile: json_str(obj, "p", ""), space: json_str(obj, "s", ""), ids })
+    }
+    _ => None
+  }
+}
+
+///| The ids of a batch target, joined as the selection's are ("" when it is not one).
+fn batch_target_ids(raw : String) -> String {
+  match parse_batch_target(raw) {
+    Some(bt) => {
+      let out : Array[String] = []
+      for id in bt.ids { out.push(id.to_string()) }
+      out.join(",")
+    }
+    None => ""
+  }
+}
+
+///| The tabs a batch acts on, in its order, when every one of them still is what was selected: the same window,
+///| Profile and Space, and each a tab of that Space drawn in the sidebar now (not gone, not moved to another Space,
+///| not folded away in a collapsed folder). Any one short, and None: a batch never runs on what is left of it.
+pub fn batch_verify(store : SidebarStore, snap : SidebarSnapshot, raw : String) -> Option[Array[TabItem]] {
+  guard parse_batch_target(raw) is Some(bt) else { return None }
+  if snap.window_id != bt.window || snap.active_profile_id != bt.profile || zan_effective_space_id(snap) != bt.space {
+    return None
+  }
+  // (only the folders the sidebar lists in this Space fold anything away: a tab still naming a folder of another Space
+  // is drawn in Today or Pinned, model.pion)
+  let listed : Map[String, Bool] = Map::new()
+  for fid in store.folder_ids.untracked() {
+    listed.set(fid, true)
+  }
+  let collapsed : Map[String, Bool] = Map::new()
+  for f in snap.folders {
+    if f.collapsed && listed.contains(f.id) { collapsed.set(f.id, true) }
+  }
+  // (what a collapsed folder still draws, worked out once per folder the batch reaches)
+  let drawn : Map[String, Map[Int, Bool]] = Map::new()
+  let out : Array[TabItem] = []
+  for tid in bt.ids {
+    guard store.visible_tab_set.v.contains(tid) && store.tabs_by_id.v.get(tid) is Some(t) else { return None }
+    if t.folder_id != "" && collapsed.contains(t.folder_id) {
+      let shown = match drawn.get(t.folder_id) {
+        Some(m) => m
+        None => {
+          let m = batch_collapsed_drawn(store, t.folder_id, snap.active_tab_id)
+          drawn.set(t.folder_id, m)
+          m
+        }
+      }
+      if !shown.contains(tid) { return None }
+    }
+    out.push(t)
+  }
+  Some(out)
+}
+
+///| The tabs a collapsed folder still draws, by the sidebar's rule (`shell_ui` `sidebar_list_keys_of`): the tab shown
+///| when it is in the folder, or both halves of the split pair it is in (the two adjacent in the folder's order with
+///| the same split); none otherwise.
+fn batch_collapsed_drawn(store : SidebarStore, fid : String, shown : Int) -> Map[Int, Bool] {
+  let out : Map[Int, Bool] = Map::new()
+  let ids = store.folder_tabs_signal(fid).untracked()
+  let split_of = fn(id : Int) -> String {
+    match store.tabs_by_id.v.get(id) {
+      Some(t) => t.split_id
+      None => ""
+    }
+  }
+  let n = ids.length()
+  let mut i = 0
+  while i < n {
+    let a = ids[i]
+    let sa = split_of(a)
+    if sa != "" && i + 1 < n && split_of(ids[i + 1]) == sa {
+      if a == shown || ids[i + 1] == shown {
+        out.set(a, true)
+        out.set(ids[i + 1], true)
+        return out
+      }
+      i += 2
+      continue
+    }
+    if a == shown {
+      out.set(a, true)
+      return out
+    }
+    i += 1
+  }
+  out
+}
+
+///| Whether some of `tabs` can go into a folder (as one tab can: a page with an address, never off the record).
+fn batch_can_file(store : SidebarStore, tabs : Array[TabItem]) -> Bool {
+  if store.is_off_the_record.get() {
+    return false
+  }
+  let has_folders = store.folder_ids.get().length() > 0
+  for t in tabs {
+    if sidebar_url_is_copyable(t.url) && (has_folders || t.folder_id != "") {
+      return true
+    }
+  }
+  false
+}
+
+///| The order a batch closes in: the tab shown last, so none of the others (a page put to sleep among them) is shown
+///| and loaded on its way out.
+pub fn batch_close_order(ids : Array[Int], shown : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  for id in ids {
+    if id != shown {
+      out.push(id)
+    }
+  }
+  if ids.contains(shown) {
+    out.push(shown)
+  }
+  out
+}
+
+///| The menu of a right-click on a row of the selection: what it does reaches every tab selected, and only those.
+///| Zen's groups, kept to what several tabs share: where they are kept (folders, pinned), how they sound, their
+///| addresses, and closing them. Each row checks the whole target again as it is pressed (`batch_verify`) and acts on
+///| the ids it found then, fixed: a snapshot that comes back while they go out changes none of them.
+fn build_batch_menu_body(
+  bm : view::View, root : view::View, store : SidebarStore,
+  target_id_by : () -> String, close : () -> Unit, keys_by : () -> Bool,
+) -> Unit {
+  let arrows = sidebar_button_menu(bm)
+  let _ = bm.gap(view::Live::Is(1.0))
+  // (what the rows say: derived once per target and snapshot for every row, followed; a row's press checks again)
+  let tabs_c = signals::computed(fn(_prev) -> Array[TabItem] {
+    batch_verify(store, store.snapshot.get(), target_id_by()).unwrap_or([])
+  })
+  let tabs = fn() -> Array[TabItem] { tabs_c.get() }
+  // A target that no longer stands closes the menu, wherever it is (the sidebar's own menu also closes by the snapshot;
+  // a popup over the page has only this): never left open to act on what is left of it.
+  bm.reacts(fn() { tabs().length() == 0 }, fn(gone : Bool) -> Unit {
+    if gone { signals::after_flush(close) }
+  }, at_start=true)
+  // (what a row does: the target checked whole, then the ids it holds, fixed; nothing at all when it no longer stands)
+  let run = fn(act : (Array[TabItem]) -> Unit) {
+    match batch_verify(store, store.snapshot.untracked(), signals::untracked(target_id_by)) {
+      Some(list) => act(list)
+      None => ()
+    }
+    close()
+  }
+  let invoke_each = fn(method : String, ids : Array[Int], params : (Int) -> String) {
+    for tid in ids {
+      (store.invoke)(method, params(tid))
+    }
+  }
+  let ids_of = fn(list : Array[TabItem], keep : (TabItem) -> Bool) -> Array[Int] {
+    let out : Array[Int] = []
+    for t in list {
+      if keep(t) {
+        out.push(t.id)
+      }
+    }
+    out
+  }
+  // What the menu is about, above its rows: how many tabs it takes in.
+  let _ = bm.box(fn(cap : view::View) -> Unit {
+    let _ = cap.padding(view::Live::Is((10.0, 4.0, 10.0, 4.0))).points(view::Live::Is(false))
+    let _ = <ui::Text
+      in={cap}
+      size={11.0}
+      weight={500}
+      lines={1}
+      color_by=>{lg::surface_in(cap).ink_secondary}
+      text_by=>{tabs().length().to_string() + " Tabs Selected"}
+    />
+  })
+
+  // Group 1: where they are kept
+  bm.show(fn() { batch_can_file(store, tabs()) }, at_once=true, fn(fw : view::View) -> Unit {
+    let _ = fw.gap(view::Live::Is(1.0))
+    sidebar_ctx_row(
+      fw,
+      fn() { "Move to Folder" },
+      fn() { shell_ui::ICON_FOLDER },
+      fn() { store.context_menu_folders_open.set(!store.context_menu_folders_open.untracked()) },
+      trailing_by=Some(fn() { if store.context_menu_folders_open.get() { "▾" } else { "▸" } }),
+    )
+    fw.show(fn() { store.context_menu_folders_open.get() }, at_once=true, fn(sub : view::View) -> Unit {
+      let _ = sub
+      .gap(view::Live::Is(1.0))
+      .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
+      let fileable = fn(t : TabItem) { sidebar_url_is_copyable(t.url) }
+      build_folder_pick_list(sub, store, fn(fid) {
+        // (checked when every tab that can be filed is in it already)
+        let mut any = false
+        for t in tabs() {
+          if fileable(t) {
+            if t.folder_id != fid { return false }
+            any = true
+          }
+        }
+        any
+      }, fn(fid) {
+        run(fn(list) {
+          let sp = zan_effective_space_id(store.snapshot.untracked())
+          invoke_each("moveTabToFolder", ids_of(list, fn(t) { fileable(t) && t.folder_id != fid }), fn(tid) {
+            json_obj_move_tab_to_folder(tid, fid, sp)
+          })
+        })
+      })
+      sub.show(fn() { ids_of(tabs(), fn(t) { t.folder_id != "" }).length() > 0 }, at_once=true, fn(rmw : view::View) -> Unit {
+        sidebar_ctx_row(rmw, fn() { "Remove from Folder" }, fn() { shell_ui::ICON_CLOSE }, fn() {
+          run(fn(list) {
+            let sp = zan_effective_space_id(store.snapshot.untracked())
+            invoke_each("moveTabToFolder", ids_of(list, fn(t) { t.folder_id != "" }), fn(tid) {
+              json_obj_move_tab_to_folder(tid, "", sp)
+            })
+          })
+        })
+      })
+    })
+  })
+  // Pinned: any not pinned are pinned (in the sidebar's order, each after the last); all pinned, all let go (from the
+  // last up, as each goes to the top of Today, so they keep their order).
+  let any_unpinned = fn() { ids_of(tabs(), fn(t) { !t.pinned }).length() > 0 }
+  sidebar_ctx_row(
+    bm,
+    fn() { if any_unpinned() { "Pin Tabs" } else { "Unpin Tabs" } },
+    fn() { shell_ui::ICON_PIN },
+    fn() {
+      run(fn(list) {
+        let to_pin = ids_of(list, fn(t) { !t.pinned })
+        if to_pin.length() > 0 {
+          invoke_each("setTabPinned", to_pin, fn(tid) { json_obj_int_bool(tid, "pinned", true) })
+        } else {
+          let back : Array[Int] = []
+          let mut i = list.length() - 1
+          while i >= 0 {
+            back.push(list[i].id)
+            i -= 1
+          }
+          invoke_each("setTabPinned", back, fn(tid) { json_obj_int_bool(tid, "pinned", false) })
+        }
+      })
+    },
+  )
+
+  sidebar_ctx_divider(bm)
+
+  // Group 2: how they sound, and their addresses
+  let any_unmuted = fn() { ids_of(tabs(), fn(t) { !t.muted }).length() > 0 }
+  sidebar_ctx_row(
+    bm,
+    fn() { if any_unmuted() { "Mute Tabs" } else { "Unmute Tabs" } },
+    fn() { if any_unmuted() { shell_ui::ICON_VOLUME_MUTE } else { shell_ui::ICON_VOLUME } },
+    fn() {
+      run(fn(list) {
+        let to_mute = ids_of(list, fn(t) { !t.muted })
+        if to_mute.length() > 0 {
+          invoke_each("setTabMuted", to_mute, fn(tid) { json_obj_int_bool(tid, "muted", true) })
+        } else {
+          invoke_each("setTabMuted", ids_of(list, fn(_) { true }), fn(tid) { json_obj_int_bool(tid, "muted", false) })
+        }
+      })
+    },
+  )
+  bm.show(fn() { ids_of(tabs(), fn(t) { sidebar_url_is_copyable(t.url) }).length() > 0 }, at_once=true, fn(cp : view::View) -> Unit {
+    sidebar_ctx_row(cp, fn() { "Copy Links" }, fn() { shell_ui::ICON_COPY }, fn() {
+      run(fn(list) {
+        // (one address a line, in the sidebar's order, as Zen's Copy URL of a selection)
+        let urls : Array[String] = []
+        for t in list {
+          if sidebar_url_is_copyable(t.url) {
+            urls.push(t.url)
+          }
+        }
+        if urls.length() > 0 {
+          let said = if urls.length() == 1 { "Copied 1 link!" } else { "Copied " + urls.length().to_string() + " links!" }
+          (store.invoke)("copyText", json_obj_str2("text", urls.join("\n"), "toast", said))
+        }
+      })
+    })
+  })
+
+  sidebar_ctx_divider(bm)
+
+  // Group 3: closing them (each as its X closes it: a page that asks before it is left still asks)
+  sidebar_ctx_row(
+    bm,
+    fn() { "Close " + tabs().length().to_string() + " Tabs" },
+    fn() { shell_ui::ICON_CLOSE },
+    fn() {
+      run(fn(list) {
+        let order = batch_close_order(ids_of(list, fn(_) { true }), store.snapshot.untracked().active_tab_id)
+        invoke_each("closeTab", order, fn(tid) { json_obj_int("id", tid) })
+      })
+    },
+  )
+  sidebar_enter_menu(bm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
+}

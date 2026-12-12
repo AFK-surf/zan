@@ -118,6 +118,42 @@ pub fn shell_space_accent(model : ShellModel) -> Int64 {
   shell_space_theme(model).points[0].rgba
 }
 
+///| The active Space's own color, or None on Paper (which supplies the frame's ground only and has no color of its own).
+fn shell_space_tint(model : ShellModel) -> Option[Int64] {
+  let (px, py) = proto::paper_theme_spot
+  let color = shell_space_accent(model)
+  if color == proto::space_theme_point_at(px, py).rgba { None } else { Some(color) }
+}
+
+///| The folders' color: the Space's own, or on Paper the browser accent, else the resolved AccentColor of the default
+///| Zen 1.25.1b profile (before face mixing and the SVG contrast filter).
+fn shell_sidebar_accent(model : ShellModel) -> Int64 {
+  shell_space_tint(model).unwrap_or(
+    lg::accent_override_now().unwrap_or(if model.dark() { 0x022954FFL } else { 0x1683FFFFL }),
+  )
+}
+
+///| The color a selection of rows is marked with: the Space's own, or on Paper the system's selection accent
+///| (`lg::surface_for().accent`, the browser accent over it); lifted toward white in dark so a deep Space color still
+///| reads on the dark frame.
+fn shell_selection_hue(model : ShellModel) -> Int64 {
+  let d = model.dark()
+  let base = shell_space_tint(model).unwrap_or(lg::accent_override_now().unwrap_or(lg::surface_for(d).accent))
+  let clean = (base & 0xFFFFFF00L) | 0xFFL
+  if d { shell_mix(clean, 0xFFFFFFFFL, 0.20) } else { clean }
+}
+
+///| A selected row's tint (Cmd/Ctrl and Shift clicks): 12% / 22% of the selection color, under the hover wash.
+pub fn shell_selection_tint(model : ShellModel) -> Int64 {
+  lg::alpha(shell_selection_hue(model), if model.dark() { 0.22 } else { 0.12 })
+}
+
+///| A selected row's 1pt ring, kept by the tab shown too while it is in the selection: what the selection takes in,
+///| apart from the card that says which tab is shown.
+pub fn shell_selection_ring(model : ShellModel) -> Int64 {
+  lg::alpha(shell_selection_hue(model), if model.dark() { 0.70 } else { 0.55 })
+}
+
 ///| Wash for the selected sidebar row and raised surfaces: Zen's `--tab-background-color-selected` (measured on
 ///| Zen 1.25.1b: rgba(249, 252, 255, 0.80) light, rgba(198, 207, 216, 0.22) dark).
 pub fn shell_wash_strong(dark : Bool) -> Int64 {
