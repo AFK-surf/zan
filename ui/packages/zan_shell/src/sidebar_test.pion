@@ -7440,6 +7440,37 @@ test "empty state sidebar UI: Search placeholder, hidden Site Controls, no orpha
   })
 }
 
+test "unpinned Today divider slot stays stable from 1 to 2 tabs with zero orphan hairline at rest" {
+  with_zan_test_globals(fn() {
+    let has_hairline_between = fn(t : ui::Tester, top_y : Double, bot_y : Double) -> Bool {
+      for r in t.drawn_rects() {
+        let (_, y, w, h, c) = r
+        if (h - 1.0).abs() < 0.3 && w > 80.0 && y >= top_y && y <= bot_y && (c & 0xFFL) > 0L {
+          return true
+        }
+      }
+      false
+    }
+    let store = SidebarStore::new(890, fn(_, _) { () }, fn(_, _, _, _) { () })
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"win-div-slot\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"canGoBack\":true,\"canGoForward\":false,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"sp-work\"}]}",
+    ))
+    t.run_for(250.0)
+    let work_1 = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+    let nt_1 = t.get(view::Role::Button, label="New Tab").rect
+    debug_assert(!has_hairline_between(t, work_1.1 + work_1.3 - 2.0, nt_1.1 + 2.0), "1 unpinned Today tab at rest must not draw an orphan hairline")
+
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"windowId\":\"win-div-slot\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":2,\"activeUrl\":\"https://example.org/\",\"canGoBack\":true,\"canGoForward\":false,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://example.org/\",\"spaceId\":\"sp-work\"}]}",
+    ))
+    t.run_for(250.0)
+    let nt_2 = t.get(view::Role::Button, label="New Tab").rect
+    debug_assert((nt_2.1 - nt_1.1).abs() < 0.01, "New Tab Y must stay stable when adding 2nd unpinned Today tab (got \{nt_1.1} -> \{nt_2.1})")
+    t.dispose()
+  })
+}
+
 test "Address panel tripo: own sites before engine suggestions, no case twins, one ArrowDown to the site, and its URL shown from the start" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []

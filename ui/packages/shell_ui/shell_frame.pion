@@ -2602,7 +2602,7 @@ fn build_sidebar_contents(
           out.push("t:" + t.id)
         }
       }
-      if has_pinned() || dr.id.get() != "" || sidebar_today_clearable(model) {
+      if has_pinned() || dr.id.get() != "" || (model.today_tab_ids)().length() > 0 {
         out.push("__div__")
       }
       out.push("__newtab__")
