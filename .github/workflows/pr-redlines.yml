@@ -4,7 +4,8 @@ name: PR Red-Line & Patch Budget Gate
 # so changes anywhere in the repository (e.g. stray `.tsx`/`.jsx`, `shell/`, or
 # workflow edits) can never bypass zero-React/WebUI and <= 33 patch-budget checks.
 # In the merge queue it checks the queued group as it would land on main (merge_group.base_sha..head_sha); the
-# per-PR rules (the single-domain diff cap) stay with the pull request itself.
+# per-PR rules (the single-domain diff cap) stay with the pull request itself, and so does a push to main that lands
+# more than one commit (a batch the queue merged at once).
 on:
   pull_request:
   push:
@@ -58,6 +59,10 @@ jobs:
             push)
               if [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
                 BASE_REF="${PUSH_BEFORE_SHA}"
+                LANDED="$(git rev-list --count "${BASE_REF}..HEAD")"
+                if [ "${LANDED}" -gt 1 ]; then
+                  MODE_ARGS=(--merge-group)
+                fi
               else
                 BASE_REF="HEAD~1"
               fi
