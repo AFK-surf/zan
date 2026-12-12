@@ -227,7 +227,9 @@ enum class PageMenuKeyAct { kStay, kActivate, kCancel };
 template <typename Node>
 int PageMenuNextRow(const Node& node, int from, int step) {
   const int n = static_cast<int>(node.rows.size());
-  int i = from;
+  // Anything outside the rows counts as no row lit (no negative remainder, no
+  // overflow at INT_MAX).
+  int i = (from >= 0 && from < n) ? from : -1;
   for (int tries = 0; tries < n; ++tries) {
     i = (i < 0 && step < 0) ? n - 1 : (i + step + n) % n;
     if (PageMenuSelectable(node.rows.at(static_cast<size_t>(i)))) {
@@ -278,6 +280,20 @@ PageMenuKeyAct PageMenuApplyKey(const Node& root,
                                          : PageMenuKeyAct::kStay;
   }
   return PageMenuKeyAct::kStay;
+}
+
+// Whether the menu's keyboard hook takes a key: modifiers alone pass, and so
+// do chords (Ctrl/Alt/Win held) other than modifier+Enter, as the Pion level.
+inline bool PageMenuHookTakesKey(bool modifier_key, bool chord, bool enter) {
+  return !modifier_key && (!chord || enter);
+}
+
+// Whether a deferred activation still names the item that was chosen: the
+// model may have changed between the choice and ActivatedAt().
+template <typename Model>
+bool PageMenuTargetStillValid(const Model& model, size_t index, int id) {
+  return index < model.GetItemCount() && model.GetCommandIdAt(index) == id &&
+         model.IsVisibleAt(index) && model.IsEnabledAt(index);
 }
 
 // Pion's modifier bits (ui::mod_shift_key 1, mod_ctrl 2, mod_alt 4, mod_cmd 8)

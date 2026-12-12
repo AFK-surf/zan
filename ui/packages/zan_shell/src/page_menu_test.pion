@@ -21,6 +21,15 @@ fn pm_check(cond : Bool, msg : String) -> Unit {
   if !cond { panic("page menu: " + msg) }
 }
 
+test "page menu: modifiers map to Chromium's EF_* event flags" {
+  pm_check(page_menu_event_flags(0) == 0, "none")
+  pm_check(page_menu_event_flags(ui::mod_shift_key) == 2, "shift = EF_SHIFT_DOWN")
+  pm_check(page_menu_event_flags(ui::mod_ctrl) == 4, "ctrl = EF_CONTROL_DOWN")
+  pm_check(page_menu_event_flags(ui::mod_alt) == 8, "alt = EF_ALT_DOWN")
+  pm_check(page_menu_event_flags(ui::mod_cmd) == 16, "cmd = EF_COMMAND_DOWN")
+  pm_check(page_menu_event_flags(15) == 30, "all four")
+}
+
 test "page menu: arrows skip separators and disabled rows, and wrap" {
   let (p1, _) = page_menu_key(pm_state([]), ui::key_code_down)
   pm_check(p1 == [0], "down from nothing lights the first row")
@@ -204,7 +213,11 @@ test "page menu surface: hover lights a row at once and opens a submenu after it
       t.move_to(ix, iy)
       t.frame()
       t.click(view::Role::Button, label="Inspect")
-      pm_check(calls.has("pageMenuActivate", "[4]"), "a click activates Inspect's path")
+      pm_check(calls.has("pageMenuActivate", "[4],\"flags\":0"), "a click activates Inspect's path, no modifiers")
+      t.hold_mods(ui::mod_ctrl | ui::mod_shift_key)
+      t.click(view::Role::Button, label="Inspect")
+      t.hold_mods(0)
+      pm_check(calls.has("pageMenuActivate", "[4],\"flags\":6"), "Ctrl+Shift+click carries EF_CONTROL_DOWN | EF_SHIFT_DOWN")
       t.click(view::Role::Button, label="Forward")
       pm_check(!calls.has("pageMenuActivate", "[1]"), "a disabled row takes no click")
     })
@@ -253,7 +266,11 @@ test "page menu surface: keys move along the deepest level and a wheel on the sh
       t.key(ui::key_code_right)
       pm_check(state.get().path == [3, 0], "right opens it on Autofill")
       t.key(ui::key_code_enter)
-      pm_check(calls.has("pageMenuActivate", "[3,0]"), "enter activates Autofill")
+      pm_check(calls.has("pageMenuActivate", "[3,0],\"flags\":0"), "enter activates Autofill")
+      t.key(ui::key_code_enter, mods=ui::mod_cmd)
+      pm_check(calls.has("pageMenuActivate", "[3,0],\"flags\":16"), "Cmd+Enter carries EF_COMMAND_DOWN")
+      t.key(ui::key_code_down, mods=ui::mod_ctrl)
+      pm_check(state.get().path == [3, 0], "a chord on an arrow passes the menu by")
       t.key(ui::key_escape)
       t.key(ui::key_escape)
       pm_check(calls.count("pageMenuCancel") == 1, "escape closes the submenu, then the menu")

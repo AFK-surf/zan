@@ -5,6 +5,7 @@
 // page_menu.pion's page_menu_place.
 // Evidence tier: Mock host (ids from Real Chromium 160 chrome_command_ids.h).
 
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -255,6 +256,36 @@ void TestKeys() {
   Check(zan::PageMenuModsToEventFlags(15) == 30, "all four");
 }
 
+struct FakeModel {
+  std::vector<int> ids;
+  std::vector<bool> visible;
+  std::vector<bool> enabled;
+  size_t GetItemCount() const { return ids.size(); }
+  int GetCommandIdAt(size_t i) const { return ids.at(i); }
+  bool IsVisibleAt(size_t i) const { return visible.at(i); }
+  bool IsEnabledAt(size_t i) const { return enabled.at(i); }
+};
+
+void TestDeferredActivationAndHooks() {
+  FakeModel m{{100, 200, 300}, {true, true, true}, {true, true, true}};
+  Check(zan::PageMenuTargetStillValid(m, 1, 200), "chosen item still there");
+  // Item 100 removed before the deferred activation: index 1 is now 300.
+  FakeModel shifted{{200, 300}, {true, true}, {true, true}};
+  Check(!zan::PageMenuTargetStillValid(shifted, 1, 200), "index moved on");
+  Check(!zan::PageMenuTargetStillValid(shifted, 5, 200), "index past the end");
+  FakeModel hidden{{100, 200}, {true, false}, {true, true}};
+  Check(!zan::PageMenuTargetStillValid(hidden, 1, 200), "item hidden since");
+  FakeModel disabled{{100, 200}, {true, true}, {true, false}};
+  Check(!zan::PageMenuTargetStillValid(disabled, 1, 200), "item disabled since");
+
+  Check(zan::PageMenuHookTakesKey(false, false, false), "plain key taken");
+  Check(zan::PageMenuHookTakesKey(false, false, true), "plain Enter taken");
+  Check(zan::PageMenuHookTakesKey(false, true, true), "modifier+Enter taken");
+  Check(!zan::PageMenuHookTakesKey(false, true, false), "Ctrl+L/Ctrl+Down pass");
+  Check(!zan::PageMenuHookTakesKey(true, false, false), "a modifier alone passes");
+  Check(!zan::PageMenuHookTakesKey(true, true, false), "Shift with Ctrl held passes");
+}
+
 void TestEstimates() {
   const std::vector<Kind> kinds = {Kind::kCommand, Kind::kSeparator,
                                    Kind::kCommand};
@@ -270,13 +301,26 @@ void TestEstimates() {
 
 }  // namespace
 
+void TestNextRowBounds() {
+  TestNode node;
+  node.rows.push_back(R(Kind::kCommand));
+  node.rows.push_back(R(Kind::kSeparator));
+  node.rows.push_back(R(Kind::kCommand));
+  Check(zan::PageMenuNextRow(node, -10, 1) == 0, "from -10 down: first row");
+  Check(zan::PageMenuNextRow(node, -10, -1) == 2, "from -10 up: last row");
+  Check(zan::PageMenuNextRow(node, INT_MAX, 1) == 0, "from INT_MAX down");
+  Check(zan::PageMenuNextRow(node, INT_MAX, -1) == 2, "from INT_MAX up");
+}
+
 int main() {
+  TestNextRowBounds();
   TestItemTypes();
   TestGlyphs();
   TestSeparators();
   TestPaths();
   TestPlacement();
   TestKeys();
+  TestDeferredActivationAndHooks();
   TestEstimates();
   std::printf("CONTEXT_MENU_POLICY_OK: %d checks\n", g_checks);
   return 0;
