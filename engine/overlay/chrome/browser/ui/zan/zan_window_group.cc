@@ -24,6 +24,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
+#include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
@@ -333,6 +334,12 @@ void ZanWindowGroup::SetHostContentVisible(bool visible) {
       }
       active_wv->SetVisible(false);
     }
+    if (views::View* container = bv->contents_container()) {
+      if (views::View* empty_canvas =
+              container->GetViewByID(kZanEmptyCanvasViewId)) {
+        empty_canvas->SetVisible(false);
+      }
+    }
     return;
   }
 
@@ -367,6 +374,9 @@ void ZanWindowGroup::SetHostContentVisible(bool visible) {
                                              IsEmptyPlaceholderTab(wc))) {
       active_wv->SetVisible(true);
     }
+  }
+  if (views::View* container = bv->contents_container()) {
+    container->InvalidateLayout();
   }
 }
 

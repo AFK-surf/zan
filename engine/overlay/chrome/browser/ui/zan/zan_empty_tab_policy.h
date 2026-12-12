@@ -136,6 +136,76 @@ constexpr bool ShouldShowHostWebViewOnRouteDRestore(
   return has_web_contents && !web_view_is_placeholder;
 }
 
+// Fallback surface color for the empty-window inset canvas card when the frame
+// has no solid color (e.g. a custom image theme).
+inline constexpr uint32_t kZanFallbackEmptyCanvasColor = 0xFFF5F4F2u;
+
+struct EmptyCanvasCardInput {
+  bool shell_enabled = false;
+  bool is_normal_type = false;
+  bool is_fullscreen = false;
+  bool is_in_split = false;
+  bool host_hidden_by_route_d = false;
+  bool active_is_placeholder = false;
+};
+
+// Single-source-of-truth decision for whether MultiContentsView should show
+// the native rounded empty-window canvas card in place of the hidden empty
+// placeholder ContentsWebView.
+// - Hidden whenever Route D hides the Host (`host_hidden_by_route_d == true`).
+// - Hidden whenever a real tab is active (`!active_is_placeholder`).
+// - Shown only in normal, non-fullscreen, single-pane Zan inset windows.
+constexpr bool ShouldShowEmptyCanvasCard(
+    const EmptyCanvasCardInput& in) noexcept {
+  return in.shell_enabled && in.is_normal_type && !in.is_fullscreen &&
+         !in.is_in_split && !in.host_hidden_by_route_d &&
+         in.active_is_placeholder;
+}
+
+// Computes an opaque ARGB surface color for the empty-window inset canvas card
+// that separates cleanly from `frame_argb` across light, dark, pure-white, and
+// custom Space themes without harsh pure-white glare:
+// - Dark frames (luma < 128): subtle ~5.5% lift toward white (e.g. #19191C -> #262628).
+// - Near-white light frames (luma >= 246): subtle step down toward warm grey (#F6F5F4)
+//   so the card still separates from a #FFFFFF frame.
+// - Standard light frames (e.g. #EDEAE5 -> #F7F6F3, or tinted Space themes):
+//   soft 65% lift toward clean warm-neutral off-white (#FCFCFB).
+constexpr uint32_t ComputeEmptyCanvasSurfaceColor(uint32_t frame_argb) noexcept {
+  const uint32_t a = (frame_argb >> 24) & 0xFFu;
+  if (a != 0xFFu) {
+    return kZanFallbackEmptyCanvasColor;
+  }
+  const uint32_t r = (frame_argb >> 16) & 0xFFu;
+  const uint32_t g = (frame_argb >> 8) & 0xFFu;
+  const uint32_t b = frame_argb & 0xFFu;
+  const uint32_t luma = (r * 299u + g * 587u + b * 114u) / 1000u;
+
+  auto blend = [](uint32_t base, uint32_t target, uint32_t alpha) -> uint32_t {
+    return (base * (255u - alpha) + target * alpha + 127u) / 255u;
+  };
+
+  uint32_t out_r = r;
+  uint32_t out_g = g;
+  uint32_t out_b = b;
+  if (luma < 128u) {
+    constexpr uint32_t kDarkLiftAlpha = 14u;  // ~5.5% toward white
+    out_r = blend(r, 255u, kDarkLiftAlpha);
+    out_g = blend(g, 255u, kDarkLiftAlpha);
+    out_b = blend(b, 255u, kDarkLiftAlpha);
+  } else if (luma >= 246u) {
+    constexpr uint32_t kWhiteStepAlpha = 102u;  // 40% toward #E8E7E4
+    out_r = blend(r, 0xE8u, kWhiteStepAlpha);
+    out_g = blend(g, 0xE7u, kWhiteStepAlpha);
+    out_b = blend(b, 0xE4u, kWhiteStepAlpha);
+  } else {
+    constexpr uint32_t kLightLiftAlpha = 166u;  // ~65% toward #FCFCFB
+    out_r = blend(r, 0xFCu, kLightLiftAlpha);
+    out_g = blend(g, 0xFCu, kLightLiftAlpha);
+    out_b = blend(b, 0xFBu, kLightLiftAlpha);
+  }
+  return 0xFF000000u | (out_r << 16) | (out_g << 8) | out_b;
+}
+
 // Returns true when `StartupBrowserCreatorImpl::DetermineStartupTabs` /
 // `RestoreOrCreateBrowser` should suppress Chromium's synthetic default NTP
 // (distinct from user-configured startup URLs in prefs, which are never

@@ -509,7 +509,7 @@ SkColor BrowserFrameViewWin::GetFrameColor(
 `;
   const dir = createFixtureTree({
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": v8,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -542,7 +542,7 @@ SkColor BrowserFrameViewWin::GetFrameColor(
 test("apply-patches.mjs upgrades Windows compact topbar V3 -> V7 cleanly", () => {
   const dir = createFixtureTree({
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": M159_WIN_FRAME_V3,
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -615,7 +615,7 @@ void AddInfoBarsIfNecessary(Browser* browser, bool is_web_app, bool is_post_cras
 `;
   const commonStubs = {
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -1083,7 +1083,7 @@ bool BrowserView::AcceleratorPressed(const ui::Accelerator& accelerator) {
   return true;
 }
 `,
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -1259,7 +1259,7 @@ void BrowserCommandController::HandleCommandWithDisposition(
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1331,7 +1331,7 @@ test("apply-patches.mjs cleanly upgrades a warm pre-3C-2 tree (unpatching 2 lega
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1404,7 +1404,7 @@ test("unpatchLegacyWebUi surfaces non-ENOENT unlink errors instead of silently i
   const commonStubs = {
     ...ALREADY_PATCHED_STUBS,
     "chrome/browser/ui/views/frame/BUILD.gn": "# ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
@@ -1760,7 +1760,7 @@ void MultiContentsView::UpdateContentsBorderAndOverlay() {
   const v4WarmMcv = outPair[0]
     .replace("ZAN_ARC_INSET_FRAME_V5", "ZAN_ARC_INSET_FRAME_V4")
     .replace(
-      /  \/\/ ZAN_EMPTY_TAB_HIDE_CONTENT_V3:[\s\S]*?\n  \}\n\n/,
+      /  \/\/ ZAN_EMPTY_TAB_HIDE_CONTENT_V4:[\s\S]*?state->empty_canvas->SetVisible\(false\);\n  \}\n\n/,
       ""
     )
     .replace(
@@ -1934,7 +1934,7 @@ test("session journal rebuild and restore cover native window and per-tab extra 
         '      AppendURLsToBrowser(browser, startup_tabs_);\n' +
         '      browser->GetWindow()->Show();\n',
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",
@@ -2044,7 +2044,7 @@ BrowserWindowInterface* StartupBrowserCreatorImpl::RestoreOrCreateBrowser() {
 `;
   const dir = createFixtureTree({
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
-    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V3\n",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
     "chrome/app/chrome_main_delegate.cc": "// ZAN_AUTO_PIP_FEATURE_V3\n",
     "chrome/app/chrome_exe_main_mac.c": "// ZAN_LAUNCHER_TRAMPOLINE_V1\n",

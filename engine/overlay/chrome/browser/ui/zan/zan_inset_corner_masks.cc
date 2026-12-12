@@ -216,6 +216,97 @@ class ZanCornerMaskView : public views::View {
 BEGIN_METADATA(ZanCornerMaskView)
 END_METADATA
 
+ZanEmptyCanvasView::ZanEmptyCanvasView() {
+  SetID(kZanEmptyCanvasViewId);
+  SetPaintToLayer(ui::LAYER_TEXTURED);
+  layer()->SetFillsBoundsOpaquely(false);
+  SetCanProcessEventsWithinSubtree(false);
+  SetVisible(false);
+  GetViewAccessibility().SetIsInvisible(true);
+}
+
+void ZanEmptyCanvasView::UpdatePaintState(SkColor surface_color,
+                                          float visual_radius,
+                                          bool use_aa_corner_mask,
+                                          SkColor shadow_frame_color) {
+  if (surface_color_ == surface_color && visual_radius_ == visual_radius &&
+      use_aa_corner_mask_ == use_aa_corner_mask &&
+      shadow_frame_color_ == shadow_frame_color) {
+    return;
+  }
+  surface_color_ = surface_color;
+  visual_radius_ = visual_radius;
+  use_aa_corner_mask_ = use_aa_corner_mask;
+  shadow_frame_color_ = shadow_frame_color;
+  SchedulePaint();
+}
+
+void ZanEmptyCanvasView::SetCardRectInView(const InsetRect& card_in_view) {
+  if (card_in_view_ == card_in_view) {
+    return;
+  }
+  card_in_view_ = card_in_view;
+  SchedulePaint();
+}
+
+void ZanEmptyCanvasView::OnPaint(gfx::Canvas* canvas) {
+  const int w = width();
+  const int h = height();
+  if (w <= 0 || h <= 0 || SkColorGetA(surface_color_) != SK_AlphaOPAQUE) {
+    return;
+  }
+  const InsetRect logical_card =
+      card_in_view_.empty() ? InsetRect{0, 0, w, h} : card_in_view_;
+  const InsetRect card_rect =
+      MirrorContainerInTileForPaint(w, logical_card, base::i18n::IsRTL());
+  const float clip_radius =
+      ComputeHardwareClipRadius(visual_radius_, use_aa_corner_mask_);
+  const float max_radius =
+      std::min(static_cast<float>(card_rect.w),
+               static_cast<float>(card_rect.h)) *
+      0.5f;
+  const float r = std::min(clip_radius, max_radius);
+  // Align the card rect to the exact same whole device pixels that
+  // ZanCornerMaskView clips out, eliminating up to 0.75 px fractional-scale
+  // edge seams on odd DIP sizes (125% / 150% / 175%).
+  const InsetCardEdges edges =
+      SnapCardToDevicePixels(card_rect, canvas->image_scale());
+  const SkRRect card = SkRRect::MakeRectXY(
+      SkRect::MakeLTRB(edges.left, edges.top, edges.right, edges.bottom), r, r);
+
+  cc::PaintCanvas* sk_canvas = canvas->sk_canvas();
+  if (!use_aa_corner_mask_) {
+    // Non-Aura (macOS) or custom image theme: draw the exact same 0 3px 8px
+    // soft card shadow around the 10 DIP rounded card, without ever painting
+    // opaque corner fills over a custom image theme.
+    const SkColor shadow_ref =
+        SkColorGetA(shadow_frame_color_) == SK_AlphaOPAQUE
+            ? shadow_frame_color_
+            : surface_color_;
+    cc::DrawLooperBuilder looper;
+    looper.AddShadow(
+        SkPoint::Make(0.0f, static_cast<SkScalar>(kZanCardShadowOffsetY)),
+        kZanCardShadowSigma,
+        SkColor4f::FromColor(CardShadowColorForFrame(shadow_ref)),
+        cc::DrawLooper::kOverrideAlphaFlag);
+    cc::PaintFlags shadow_flags;
+    shadow_flags.setAntiAlias(true);
+    shadow_flags.setStyle(cc::PaintFlags::kFill_Style);
+    shadow_flags.setColor(SK_ColorBLACK);
+    shadow_flags.setLooper(looper.Detach());
+    sk_canvas->drawRRect(card, shadow_flags);
+  }
+
+  cc::PaintFlags flags;
+  flags.setAntiAlias(true);
+  flags.setStyle(cc::PaintFlags::kFill_Style);
+  flags.setColor(surface_color_);
+  sk_canvas->drawRRect(card, flags);
+}
+
+BEGIN_METADATA(ZanEmptyCanvasView)
+END_METADATA
+
 ZanInsetCornerMasks::ZanInsetCornerMasks() = default;
 ZanInsetCornerMasks::~ZanInsetCornerMasks() = default;
 
@@ -231,6 +322,16 @@ void ZanInsetCornerMasks::AttachToHost(views::View* host) {
       kZanInsetTopLeftTileViewId);
   pieces_[static_cast<size_t>(InsetCorner::kTopRight)]->SetID(
       kZanInsetTopRightTileViewId);
+}
+
+void ZanInsetCornerMasks::SetEmptyCanvasView(views::View* empty_canvas) {
+  if (empty_canvas_observation_.GetSource() != empty_canvas) {
+    empty_canvas_observation_.Reset();
+    if (empty_canvas) {
+      empty_canvas_observation_.Observe(empty_canvas);
+    }
+  }
+  RefreshContentHidden();
 }
 
 void ZanInsetCornerMasks::PopulateChildLayouts(
@@ -274,7 +375,7 @@ void ZanInsetCornerMasks::SyncFromAppliedLayout(
       web_view_observation_.Observe(web_view);
     }
   }
-  SetContentHidden(web_view && !web_view->GetVisible());
+  RefreshContentHidden();
   for (size_t i = 0; i < kPieceCount; ++i) {
     ZanCornerMaskView* piece = pieces_[i];
     if (!piece) {
@@ -303,15 +404,29 @@ void ZanInsetCornerMasks::SetColor(SkColor frame_color) {
 }
 
 void ZanInsetCornerMasks::OnViewVisibilityChanged(
-    views::View* observed_view,
+    views::View* /*observed_view*/,
     views::View* /*starting_view*/,
     bool /*visible*/) {
-  SetContentHidden(!observed_view->GetVisible());
+  RefreshContentHidden();
 }
 
-void ZanInsetCornerMasks::OnViewIsDeleting(views::View* /*observed_view*/) {
-  web_view_observation_.Reset();
-  SetContentHidden(false);
+void ZanInsetCornerMasks::OnViewIsDeleting(views::View* observed_view) {
+  if (web_view_observation_.GetSource() == observed_view) {
+    web_view_observation_.Reset();
+  }
+  if (empty_canvas_observation_.GetSource() == observed_view) {
+    empty_canvas_observation_.Reset();
+  }
+  RefreshContentHidden();
+}
+
+void ZanInsetCornerMasks::RefreshContentHidden() {
+  views::View* web_view = web_view_observation_.GetSource();
+  views::View* empty_canvas = empty_canvas_observation_.GetSource();
+  const bool web_visible = !web_view || web_view->GetVisible();
+  const bool empty_visible = empty_canvas && empty_canvas->GetVisible();
+  SetContentHidden(
+      !ShouldInsetCornerMasksPaintCard(web_visible, empty_visible));
 }
 
 void ZanInsetCornerMasks::SetContentHidden(bool hidden) {
@@ -324,6 +439,7 @@ void ZanInsetCornerMasks::SetContentHidden(bool hidden) {
 
 void ZanInsetCornerMasks::Detach() {
   web_view_observation_.Reset();
+  empty_canvas_observation_.Reset();
   for (size_t i = 0; i < kPieceCount; ++i) {
     pieces_[i] = nullptr;
   }
