@@ -29,12 +29,14 @@ import platform
 import subprocess
 import tempfile
 
+from patch_sources import patch_source
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
 MASKS_CC = ZAN_DIR / "zan_inset_corner_masks.cc"
 MASKS_H = ZAN_DIR / "zan_inset_corner_masks.h"
 BUILD_GN = ZAN_DIR / "BUILD.gn"
-APPLY_PATCHES = ROOT / "engine/scripts/apply-patches.mjs"
+MCV = "chrome/browser/ui/views/frame/multi_contents_view.cc"
 
 POLICY_HARNESS = r"""
 #include <cmath>
@@ -2220,8 +2222,8 @@ int main() {
 
 
 def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
-    """Extract and compile the REAL `v4HelpersBlock` from `apply-patches.mjs`."""
-    js = APPLY_PATCHES.read_text(encoding="utf-8")
+    """Extract and compile the REAL `v4HelpersBlock` from the declared multi_contents_view.cc patch."""
+    js = patch_source(MCV)
     marker = "const v4HelpersBlock = `"
     start = js.index(marker) + len(marker)
     end = js.index("`;\n\n    const applyToV5", start)

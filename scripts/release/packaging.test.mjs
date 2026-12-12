@@ -145,11 +145,9 @@ test("Stage 3C-2 completely removed tracked legacy React shell/ and WebUI C++ re
   ]) {
     assert.equal(fs.existsSync(path.join(rootDir, rel)), false, `${rel} must be deleted in Stage 3C-2`);
   }
-  const applySrc = fs.readFileSync(path.join(rootDir, "engine/scripts/apply-patches.mjs"), "utf8");
-  const patchedFiles = [...applySrc.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);
+  const patchedFiles = JSON.parse(fs.readFileSync(path.join(rootDir, "engine/patches/manifest.json"), "utf8")).upstreamPatches;
   assert.ok(!patchedFiles.includes("chrome/browser/ui/webui/chrome_web_ui_configs.cc"), "chrome_web_ui_configs.cc WebUI patch must be removed");
   assert.ok(!patchedFiles.includes("chrome/browser/ui/webui/BUILD.gn"), "chrome/browser/ui/webui/BUILD.gn WebUI patch must be removed");
-  assert.ok(patchedFiles.length <= 33, `Expected <= 33 authorized upstream patches, got ${patchedFiles.length}`);
 });
 
 test("zan_switches.cc marker survives real -O2 compilation (arm64/host) via external linkage + base::debug::Alias", () => {
@@ -428,7 +426,10 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check-pr-budget.sh"), path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_win_sdk_headers.py"), path.join(tmpRepo, "ui/scripts/check_win_sdk_headers.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/fetch-deps.sh"), path.join(tmpRepo, "ui/scripts/fetch-deps.sh"));
-    fs.copyFileSync(path.join(rootDir, "engine/scripts/apply-patches.mjs"), path.join(tmpRepo, "engine/scripts/apply-patches.mjs"));
+    for (const rel of ["engine/scripts/apply-patches.mjs", "engine/scripts/patch-manifest.mjs", "engine/scripts/patch-manifest.test.mjs",
+      "engine/scripts/verify-child-probe-binding.mjs", "engine/patches/manifest.json", "engine/overlay"]) {
+      fs.cpSync(path.join(rootDir, rel), path.join(tmpRepo, rel), { recursive: true });
+    }
     fs.writeFileSync(path.join(tmpRepo, "engine/scripts/probe-sample.mjs"), "// base\n");
     fs.writeFileSync(path.join(tmpRepo, "ui/deps.env"), "PION_REV=3173799045\nINVAR_REV=deadbeef1234567890abcdef1234567890abcdef\n");
     execFileSync("git", ["init", "-q"], { cwd: tmpRepo });

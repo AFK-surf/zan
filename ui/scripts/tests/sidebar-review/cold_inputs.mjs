@@ -1,13 +1,21 @@
 #!/usr/bin/env node
-// Print, as a JSON array, every pinned Chromium source file engine/scripts/apply-patches.mjs of the Zan tree at
-// <root> reads: the files it patches and the read-only sources its imported checks name (childProbeSources since
-// 2d4a07c). review.py's cold() materializes exactly this list, so a new read-only input is picked up where the
+// Print, as a JSON array, every pinned Chromium source file the Zan tree at <root> reads when patching: the
+// upstreamPatches and upstreamReadOnly of engine/patches/manifest.json, or for trees older than the manifest the
+// patchFile targets of engine/scripts/apply-patches.mjs and the read-only sources its imported checks name. review.py's cold() materializes exactly this list, so a new read-only input is picked up where the
 // applier declares it instead of in a copy kept here.
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 export async function coldInputs(root) {
+  // the declared surface (engine/patches/manifest.json) when the tree has one
+  const manifestPath = path.join(root, "engine/patches/manifest.json");
+  if (fs.existsSync(manifestPath)) {
+    const { upstreamPatches, upstreamReadOnly } = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    if (!Array.isArray(upstreamPatches) || upstreamPatches.length === 0 || !Array.isArray(upstreamReadOnly))
+      throw new Error("engine/patches/manifest.json lists no upstreamPatches/upstreamReadOnly");
+    return [...new Set([...upstreamPatches, ...upstreamReadOnly])].sort();
+  }
   const script = fs.readFileSync(path.join(root, "engine/scripts/apply-patches.mjs"), "utf8");
   // the same rule check-pr-budget.sh and verify-m159-patches.mjs count the patch surface by
   const patched = [...script.matchAll(/patchFile\(\s*"([^"]+)"/g)].map((m) => m[1]);

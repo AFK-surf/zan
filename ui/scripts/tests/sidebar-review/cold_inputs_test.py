@@ -91,6 +91,13 @@ class ColdInputs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'content/read_only.cc'):
             self.cold(self.tree())
 
+    def test_manifest_is_the_list_when_present(self):
+        root = self.tree()
+        (root / 'engine/patches').mkdir(parents=True)
+        (root / 'engine/patches/manifest.json').write_text(json.dumps(
+            {'upstreamPatches': ['base/patched.cc'], 'upstreamReadOnly': ['content/read_only.cc', 'content/undeclared.cc']}))
+        self.assertEqual(review.cold_inputs(root), ['base/patched.cc', 'content/read_only.cc', 'content/undeclared.cc'])
+
     def test_cli_mode_exit_codes(self):
         for extra, want in (('', 0), ('fs.readFileSync(path.join(src, "content/undeclared.cc"));', 2)):
             with self.subTest(extra=extra):
@@ -113,6 +120,8 @@ class ColdInputs(unittest.TestCase):
              'const m = await import(process.argv[1]); console.log(JSON.stringify(m.childProbeSources));',
              (ROOT / 'engine/scripts/verify-child-probe-binding.mjs').as_uri()])
         self.assertTrue(set(json.loads(probe)) <= set(files))
+        declared = json.loads((ROOT / 'engine/patches/manifest.json').read_text())
+        self.assertEqual(files, sorted(set(declared['upstreamPatches'] + declared['upstreamReadOnly'])))
         self.assertNotIn('patchFile', (HERE / 'review.py').read_text())
 
 

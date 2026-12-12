@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "apply": {
+    "kind": "node-entry",
+    "entry": "engine/scripts/apply-patches.mjs"
+  },
+  "upstreamPatches": [
+    "base/check.cc",
+    "chrome/browser/ui/tabs/tab_strip_prefs.cc",
+    "chrome/browser/ui/startup/BUILD.gn",
+    "chrome/browser/ui/startup/infobar_utils.cc",
+    "chrome/browser/ui/startup/startup_browser_creator_impl.cc",
+    "chrome/browser/ui/views/frame/BUILD.gn",
+    "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h",
+    "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h",
+    "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc",
+    "chrome/browser/ui/tabs/tab_strip_model.h",
+    "chrome/browser/ui/navigator/browser_navigator.cc",
+    "chrome/browser/ui/browser_commands.cc",
+    "chrome/browser/ui/BUILD.gn",
+    "chrome/browser/sessions/session_service_base.cc",
+    "chrome/browser/sessions/session_restore.cc",
+    "chrome/browser/ui/browser_tabrestore.cc",
+    "chrome/browser/ui/tabs/BUILD.gn",
+    "chrome/browser/ui/tabs/tab_strip_model.cc",
+    "chrome/browser/ui/browser_command_controller.cc",
+    "chrome/browser/ui/views/frame/browser_view.cc",
+    "chrome/browser/global_keyboard_shortcuts_mac.mm",
+    "chrome/browser/ui/views/frame/browser_caption_button_container_win.h",
+    "chrome/browser/ui/views/frame/browser_caption_button_container_win.cc",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.h",
+    "chrome/browser/ui/views/frame/browser_frame_view_win.cc",
+    "chrome/browser/webauthn/chrome_web_authentication_delegate.cc",
+    "components/os_crypt/common/keychain_password_mac.mm",
+    "chrome/app/chrome_exe_main_mac.c",
+    "chrome/browser/extensions/api/messaging/launch_context_posix.cc",
+    "tools/grit/grit/node/message.py",
+    "chrome/browser/ui/views/frame/multi_contents_view.cc",
+    "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc",
+    "chrome/app/chrome_main_delegate.cc"
+  ],
+  "upstreamReadOnly": [
+    "content/gpu/gpu_child_thread.cc",
+    "content/child/child_thread_impl.cc",
+    "content/child/browser_exposed_child_interfaces.cc",
+    "content/child/child_process_synthetic_trial_syncer.cc",
+    "content/renderer/browser_exposed_renderer_interfaces.cc"
+  ],
+  "legacyUnpatch": [
+    "chrome/browser/ui/webui/BUILD.gn",
+    "chrome/browser/ui/webui/chrome_web_ui_configs.cc"
+  ],
+  "overlay": {
+    "root": "engine/overlay",
+    "zanOwnedDirs": [
+      "chrome/app/theme/zan/",
+      "chrome/browser/ui/zan/"
+    ],
+    "upstreamOverwrites": [
+      "chrome/app/theme/chromium/win/chromium.ico"
+    ],
+    "upstreamDirAdditions": [
+      "chrome/browser/ui/tabs/zan_tab_lifecycle.cc",
+      "chrome/browser/ui/tabs/zan_tab_lifecycle.h"
+    ]
+  },
+  "retiredZanOverlayFiles": [
+    "zan_data_bridge.cc",
+    "zan_data_bridge.h",
+    "zan_extensions_bridge.cc",
+    "zan_extensions_bridge.h",
+    "zan_host_handler.cc",
+    "zan_host_handler.h",
+    "zan_page_bridge.cc",
+    "zan_page_bridge.h",
+    "zan_shell_data_source.cc",
+    "zan_shell_data_source.h",
+    "zan_shell_tag.cc",
+    "zan_shell_tag.h",
+    "zan_shell_ui.cc",
+    "zan_shell_ui.h"
+  ]
+}

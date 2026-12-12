@@ -1200,6 +1200,9 @@ jobs:
       - name: Offline cold input tests
         run: python3 -I -B ui/scripts/tests/sidebar-review/cold_inputs_test.py
 
+      - name: Hold the cold-apply write set and overlay claims to the manifest on the pinned Chromium commit
+        run: node engine/scripts/patch-manifest.mjs cold-check
+
       - name: Cold-apply the patches to the pinned Chromium inputs
         run: python3 -I -B ui/scripts/tests/sidebar-review/review.py --mode cold-inputs --repo . --head HEAD --out "$RUNNER_TEMP/sidebar-cold-inputs"
 

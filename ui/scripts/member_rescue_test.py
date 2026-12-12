@@ -41,6 +41,8 @@ import platform
 import subprocess
 import sys
 
+from patch_sources import patch_source
+
 ROOT = Path(__file__).resolve().parents[2]
 ZAN_DIR = ROOT / "engine/overlay/chrome/browser/ui/zan"
 GROUP_SRC = (ZAN_DIR / "zan_window_group.cc").read_text(encoding="utf-8")
@@ -52,7 +54,7 @@ def take(source: str, start: str, end: str) -> str:
     return source[idx : source.index(end, idx)]
 
 
-PATCHER = (ROOT / "engine/scripts/apply-patches.mjs").read_text(encoding="utf-8")
+PATCHER = patch_source("chrome/browser/ui/views/frame/browser_view.cc")
 TOOLBAR_PREFIX = json.loads(re.search(
     r'("bool BrowserView::IsToolbarVisible\(\) const \{[^"\n]+"),\n *"browser_view:is_toolbar_visible"',
     PATCHER,
