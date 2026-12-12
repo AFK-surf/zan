@@ -14,6 +14,14 @@
 //   node engine/scripts/gcp-win-incremental.mjs [--head REV] [--since REV] [--case ID] [--run-id ID] [--plan]
 //   node engine/scripts/gcp-win-incremental.mjs --cleanup --run-id ID
 //   node engine/scripts/gcp-win-incremental.mjs --sweep [--older-than-minutes N]
+//   ZAN_GCP_CI_SA=<ci account> node engine/scripts/gcp-win-incremental.mjs --bake --snapshot-name NAME [--head REV]
+//                                                                          [--bake-minutes N]
+//
+// --bake (project owner, locally, never in CI: it creates a snapshot, which the CI account cannot) runs the same
+// build without the CI deadline (the VM's own max run duration becomes --bake-minutes, default 150). Only when it is
+// green, the run's create-only check holds and the VM has shut down, it snapshots the disk as the new warm tree and
+// writes engine/gcp/win-warm.json (snapshot, base = the build record of --head) for a pull request; the VM and disk
+// are deleted either way, and the old snapshot is left alone.
 //
 // --since: the PR, merge group or push base; when nothing in the bundle changed since it (and the candidate still
 // fits the snapshot), there is nothing for this gate. --plan prints what would run without touching GCP. --case applies one of engine/gcp/cases.json and
@@ -199,6 +207,8 @@ export function judgeCase(testCase, result, log, expected) {
 
 // Gone means deleted now, or GCE says this very resource does not exist; any other error (credentials, permission,
 // quota, a typo) is a failure.
+export const SSD_QUOTA = /Quota 'SSD_TOTAL_GB' exceeded/;
+
 export function resourceNotFound(name) {
   return new RegExp(`The resource '[^']*/(?:instances|disks)/${name}' was not found`);
 }
@@ -215,9 +225,48 @@ export function cleanupRun(pin, runId, gcloud = (a) => spawnSync("gcloud", a, { 
   return failures;
 }
 
-function sweep(pin, olderThanMinutes) {
+// Whether GCE confirms that a run's VM and disk do not exist (null runId: that no zan-ci resource exists at all). Any
+// answer other than a clear "not found" or an empty list counts as "still there".
+export function resourcesGone(pin, runId, run = spawnSync) {
+  const scope = [`--project=${pin.project}`];
+  if (runId === null) {
+    for (const kind of ["instances", "disks"]) {
+      const r = run("gcloud", ["compute", kind, "list", ...scope, "--filter=labels.zan-ci=true", "--format=value(name)"], { encoding: "utf8" });
+      if (r.status !== 0 || r.stdout.trim()) return false;
+    }
+    return true;
+  }
+  const name = resourceName(runId);
+  for (const kind of ["instances", "disks"]) {
+    const r = run("gcloud", ["compute", kind, "describe", name, ...scope, `--zone=${pin.zone}`, "--format=value(name)"], { encoding: "utf8" });
+    if (!(r.status !== 0 && resourceNotFound(name).test(r.stderr ?? ""))) return false;
+  }
+  return true;
+}
+
+// The run id a live (unexpired) lease protects: null when there is no lease or it has expired (its resources are then
+// orphans), "*" when it cannot be read or is malformed (protect everything).
+export async function liveLeaseHolder(pin, { fetchImpl = fetch, token = gcsToken, now = Date.now } = {}) {
+  try {
+    const { bucket, name } = gcsObject(pin, LEASE);
+    const meta = await fetchImpl(`${GCS}/storage/v1/b/${bucket}/o/${encodeURIComponent(name)}`, { headers: { authorization: `Bearer ${await token()}` }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (meta.status === 404) return null;
+    if (!meta.ok) return "*";
+    const created = Date.parse((await meta.json())?.timeCreated);
+    const holder = parseLease(await gcsRead(pin, LEASE, { fetchImpl, token }));
+    if (!holder || !Number.isFinite(created)) return "*";
+    return now() > created + holder.ttlMinutes * 60_000 ? null : holder.runId;
+  } catch {
+    return "*";
+  }
+}
+
+async function sweep(pin, olderThanMinutes) {
   const cutoff = new Date(Date.now() - olderThanMinutes * 60_000).toISOString();
   const failures = [];
+  // A live lease's holder may be a long bake: never sweep its resources; an unreadable or malformed lease protects all.
+  const protect = await liveLeaseHolder(pin);
+  if (protect === "*") return ["the build lease is unreadable or malformed; nothing swept"];
   for (const kind of ["instances", "disks"]) {
     const list = spawnSync("gcloud", ["compute", kind, "list", `--project=${pin.project}`, `--filter=labels.zan-ci=true AND creationTimestamp<'${cutoff}'`, "--format=value(name,zone.basename())"], { encoding: "utf8" });
     if (list.status !== 0) {
@@ -226,6 +275,10 @@ function sweep(pin, olderThanMinutes) {
     }
     for (const line of list.stdout.split("\n").filter(Boolean)) {
       const [name, zone] = line.split(/\s+/);
+      if (protect && name === resourceName(protect)) {
+        console.log(`kept ${kind} ${name}: it belongs to the live lease holder`);
+        continue;
+      }
       const r = spawnSync("gcloud", ["compute", kind, "delete", name, `--project=${pin.project}`, `--zone=${zone}`, "--quiet", ...(kind === "instances" ? ["--delete-disks=all"] : [])], { encoding: "utf8" });
       console.log(`${gone(r, name) ? "deleted" : "FAILED to delete"} ${kind} ${name} (${zone})`);
       if (!gone(r, name)) failures.push(`${kind} ${name}: ${r.stderr.trim()}`);
@@ -244,6 +297,7 @@ export function gcsObject(pin, rel) {
 }
 
 const GCS = process.env.ZAN_GCS_ENDPOINT || "https://storage.googleapis.com";
+const FETCH_TIMEOUT_MS = 30_000;
 
 async function gcsToken() {
   const r = spawnSync("gcloud", ["auth", "print-access-token"], { encoding: "utf8" });
@@ -254,24 +308,189 @@ async function gcsToken() {
 export async function gcsUpload(pin, rel, file, { fetchImpl = fetch, token = gcsToken } = {}) {
   const { bucket, name } = gcsObject(pin, rel);
   const url = `${GCS}/upload/storage/v1/b/${bucket}/o?uploadType=media&ifGenerationMatch=0&name=${encodeURIComponent(name)}`;
-  const res = await fetchImpl(url, { method: "POST", headers: { authorization: `Bearer ${await token()}`, "content-type": "application/octet-stream" }, body: fs.readFileSync(file) });
-  if (!res.ok) throw new Error(`upload gs://${bucket}/${name}: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
+  const res = await fetchImpl(url, { method: "POST", headers: { authorization: `Bearer ${await token()}`, "content-type": "application/octet-stream" }, body: fs.readFileSync(file), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`upload gs://${bucket}/${name}: HTTP ${res.status}`);
+}
+
+// One build at a time across the repository (the project's SSD quota holds one warm disk): a run holds the lease
+// object ci/lease.json from before it creates its disk until its VM and disk are gone. The lease is taken with a
+// create-only write (ifGenerationMatch=0), so two runs cannot both hold it; a lease past its own ttl (a run that died
+// without releasing) is deleted by generation and taken over; a run that cannot get it in time is unverified.
+export const LEASE = "lease.json";
+
+// The lease holder as written, or null when the content is not a well-formed lease (empty, corrupt, a missing run id,
+// a ttl that is not a positive number of minutes). A malformed lease still blocks: it expires after MAX_LEASE_MINUTES.
+export const MAX_LEASE_MINUTES = 300;
+export function parseLease(text) {
+  let v;
+  try {
+    v = JSON.parse(text ?? "");
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== "object" || typeof v.runId !== "string" || !/^[a-z0-9-]{1,40}$/.test(v.runId)) return null;
+  if (typeof v.ttlMinutes !== "number" || !Number.isFinite(v.ttlMinutes) || v.ttlMinutes <= 0 || v.ttlMinutes > MAX_LEASE_MINUTES) return null;
+  return { runId: v.runId, ttlMinutes: v.ttlMinutes };
+}
+
+// Only `{ acquired: true, generation }` lets a run create a disk; anything else is `{ busy }`. An expired lease is taken
+// over only after predecessorGone(runId) confirms its VM and disk no longer exist (for a malformed lease, that no
+// zan-ci resource exists at all); otherwise the run stays blocked.
+export async function acquireLease(pin, runId, { ttlMinutes, until, fetchImpl = fetch, token = gcsToken, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = console.log, predecessorGone }) {
+  const { bucket, name } = gcsObject(pin, LEASE);
+  const enc = encodeURIComponent(name);
+  const auth = async () => ({ authorization: `Bearer ${await token()}` });
+  let lastWho = null;
+  try {
+    for (;;) {
+      if (now() >= until) return { busy: lastWho ?? "the lease wait budget ran out" };
+      const body = JSON.stringify({ runId, ttlMinutes, at: new Date(now()).toISOString() });
+      let put;
+      let createdGeneration = null;
+      try {
+        put = await fetchImpl(`${GCS}/upload/storage/v1/b/${bucket}/o?uploadType=media&ifGenerationMatch=0&name=${enc}`, { method: "POST", headers: { ...(await auth()), "content-type": "application/json" }, body, signal: budgetSignal(until, now) });
+        // The answer's body is part of the same uncertain step: a 200 whose body stalls or breaks leaves the outcome
+        // unknown just like a request that never answered.
+        if (put.ok) createdGeneration = (await put.json())?.generation ?? null;
+      } catch (err) {
+        if (!["TimeoutError", "AbortError", "SyntaxError", "TypeError"].includes(err.name)) throw err;
+        // The create may have landed after we stopped waiting: if the lease is ours, hand back its generation so the
+        // caller releases it and creates nothing.
+        const probe = { headers: await auth(), signal: AbortSignal.timeout(10_000) };
+        const meta = await fetchImpl(`${GCS}/storage/v1/b/${bucket}/o/${enc}`, probe).catch(() => null);
+        const generation = meta?.ok ? (await meta.json())?.generation : null;
+        const holder = generation ? parseLease(await gcsRead(pin, LEASE, { fetchImpl, token, until: now() + 10_000, now }).catch(() => null)) : null;
+        if (generation && holder?.runId === runId) return { late: true, generation: String(generation) };
+        return { busy: lastWho ?? "the lease wait budget ran out" };
+      }
+      if (put.ok) {
+        const generation = createdGeneration;
+        if (!generation) throw new Error("lease created without a generation");
+        // Taken, but after the budget: the caller releases it by generation and creates nothing.
+        if (now() > until) return { late: true, generation: String(generation) };
+        return { acquired: true, generation: String(generation) };
+      }
+      if (put.status !== 412) throw new Error(`lease: HTTP ${put.status}`);
+      const meta = await fetchImpl(`${GCS}/storage/v1/b/${bucket}/o/${enc}`, { headers: await auth(), signal: budgetSignal(until, now) });
+      if (meta.status === 404) continue;
+      if (!meta.ok) throw new Error(`lease metadata: HTTP ${meta.status}`);
+      const { generation, timeCreated } = (await meta.json()) ?? {};
+      const holder = parseLease(await gcsRead(pin, LEASE, { fetchImpl, token, until, now }));
+      const who = holder?.runId ?? "a malformed lease";
+      lastWho = who;
+      const created = Date.parse(timeCreated);
+      const expires = Number.isFinite(created) ? created + (holder?.ttlMinutes ?? MAX_LEASE_MINUTES) * 60_000 : Infinity;
+      if (generation && now() > expires) {
+        if (!(await predecessorGone(holder?.runId ?? null))) {
+          return { busy: `${who} (expired, but its VM or disk still exists)` };
+        }
+        log(`lease held by ${who} expired at ${new Date(expires).toISOString()} and its resources are gone; taking it over`);
+        const del = await fetchImpl(`${GCS}/storage/v1/b/${bucket}/o/${enc}?ifGenerationMatch=${generation}`, { method: "DELETE", headers: await auth(), signal: budgetSignal(until, now) });
+        if (!del.ok && del.status !== 404 && del.status !== 412) throw new Error(`lease takeover: HTTP ${del.status}`);
+        continue;
+      }
+      if (now() >= until) return { busy: who };
+      log(`waiting for the build lease held by ${who}`);
+      await sleep(Math.max(0, Math.min(20_000, until - now())));
+    }
+  } catch (err) {
+    if (err.name === "DeadlineError" || err.name === "TimeoutError") return { busy: lastWho ?? "the lease wait budget ran out" };
+    throw err;
+  }
+}
+
+// Synchronous, so a signal handler can release it too; only our own generation is deleted.
+export function releaseLeaseSync(pin, generation, run = spawnSync) {
+  const { bucket, name } = gcsObject(pin, LEASE);
+  const tok = run("gcloud", ["auth", "print-access-token"], { encoding: "utf8" });
+  if (tok.status !== 0) return `token: ${tok.stderr?.trim()}`;
+  // The token goes through curl's config on stdin, never argv.
+  const r = run("curl", ["-sS", "-K", "-", "-o", "/dev/null", "-w", "%{http_code}", "-X", "DELETE", `${GCS}/storage/v1/b/${bucket}/o/${encodeURIComponent(name)}?ifGenerationMatch=${generation}`], {
+    encoding: "utf8",
+    input: `header = "authorization: Bearer ${tok.stdout.trim()}"\n`,
+  });
+  const code = (r.stdout ?? "").trim();
+  return ["204", "200", "404", "412"].includes(code) ? null : `HTTP ${code || "?"}`;
+}
+
+// gcsRead that rides out transient failures (network errors, 408, 429, 5xx) with a bounded backoff; 403, 404 and
+// other answers are returned or thrown at once.
+export function isTransient(err) {
+  if (err.name === "DeadlineError") return false;
+  return !/HTTP \d+/.test(err.message) || /HTTP (408|429|5\d\d)\b/.test(err.message);
+}
+
+export async function gcsReadPatiently(pin, rel, { attempts = 6, until = Infinity, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), ...io } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return await gcsRead(pin, rel, { ...io, until, now });
+    } catch (err) {
+      const wait = Math.min(30_000, 2_000 * 2 ** i);
+      if (!isTransient(err) || i >= attempts || now() + wait >= until) throw err;
+      console.log(`transient GCS read failure (${err.message.match(/HTTP \d+/)?.[0] ?? err.name}); retry ${i}/${attempts - 1}`);
+      await sleep(wait);
+    }
+  }
 }
 
 // The object's text, or null when it does not exist yet; any other failure throws.
-export async function gcsRead(pin, rel, { fetchImpl = fetch, token = gcsToken } = {}) {
+// A fetch timeout no longer than what is left of `until`; past it, a DeadlineError (never retried).
+export function budgetSignal(until = Infinity, now = Date.now) {
+  const left = until - now();
+  if (left <= 0) {
+    const err = new Error("deadline passed");
+    err.name = "DeadlineError";
+    throw err;
+  }
+  return AbortSignal.timeout(Math.max(1, Math.min(FETCH_TIMEOUT_MS, left)));
+}
+
+export async function gcsRead(pin, rel, { fetchImpl = fetch, token = gcsToken, until = Infinity, now = Date.now } = {}) {
   const { bucket, name } = gcsObject(pin, rel);
-  const res = await fetchImpl(`${GCS}/storage/v1/b/${bucket}/o/${encodeURIComponent(name)}?alt=media`, { headers: { authorization: `Bearer ${await token()}` } });
+  const signal = budgetSignal(until, now);
+  const res = await fetchImpl(`${GCS}/storage/v1/b/${bucket}/o/${encodeURIComponent(name)}?alt=media`, { headers: { authorization: `Bearer ${await token()}` }, signal });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`read gs://${bucket}/${name}: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
+  if (!res.ok) throw new Error(`read gs://${bucket}/${name}: HTTP ${res.status}`);
   return res.text();
+}
+
+// Why a bake request is refused, or null. A bake creates a snapshot: the owner runs it locally, never CI.
+export function bakeRefusal({ bake, ci, testCase, snapshotName }) {
+  if (!bake) return null;
+  if (ci) return "--bake creates a snapshot and runs only locally with the project owner's credentials, never in CI";
+  if (testCase) return "--bake builds the candidate as is; it takes no --case";
+  if (!/^zan-win-m\d+(?:-[a-z0-9]+)+$/.test(snapshotName) || snapshotName.length > 63) return "--bake needs --snapshot-name zan-win-m<milestone>-<suffix> (lowercase, no trailing hyphen, at most 63 characters)";
+  return null;
+}
+
+// After a green bake run: wait until the VM has shut itself down (a consistent disk), snapshot the disk, and point
+// win-warm.json at it. Returns the new pin, or null with the reason printed.
+async function bakeSnapshot(pin, plan, snapshotName, headBuild, gcloud, gcloudAsync) {
+  const scope = [`--project=${pin.project}`, `--zone=${pin.zone}`];
+  for (let i = 0; i < 40; i++) {
+    const r = await gcloudAsync(["compute", "instances", "describe", plan.name, ...scope, "--format=value(status)"], { quiet: true });
+    if (r.status === 0 && r.stdout.trim() === "TERMINATED") {
+      await gcloud(["compute", "snapshots", "create", snapshotName, `--project=${pin.project}`, `--source-disk=${plan.name}`, `--source-disk-zone=${pin.zone}`, `--labels=zan-warm=true,zan-base=${headBuild.zanCommit.slice(0, 12)}`]);
+      const next = { ...pin, snapshot: snapshotName, base: headBuild };
+      fs.writeFileSync(path.join(repo, "engine/gcp/win-warm.json"), `${JSON.stringify(next, null, 2)}\n`);
+      return next;
+    }
+    await new Promise((res) => setTimeout(res, 15_000));
+  }
+  console.log(`::error::${plan.name} did not shut down within 10 minutes; no snapshot`);
+  return null;
+}
+
+// A result is accepted only while the run's deadline has not passed.
+export function resultInTime(now, deadline) {
+  return now <= deadline;
 }
 
 // Every run proves its outputs are create-only: a second write to RESULT.json through its own signed URL must get
 // 412. Returns true, or what happened instead.
-export async function overwriteRefused(url, fetchImpl = fetch) {
+export async function overwriteRefused(url, fetchImpl = fetch, until = Infinity) {
   try {
-    const res = await fetchImpl(url, { method: "PUT", headers: { "content-type": "application/octet-stream", "x-goog-if-generation-match": "0" }, body: "{}" });
+    const res = await fetchImpl(url, { method: "PUT", headers: { "content-type": "application/octet-stream", "x-goog-if-generation-match": "0" }, body: "{}", signal: budgetSignal(until) });
     return res.status === 412 ? true : `HTTP ${res.status}`;
   } catch (err) {
     return err.message;
@@ -297,7 +516,7 @@ async function main() {
   const flag = (n, d) => (args.indexOf(n) >= 0 ? args[args.indexOf(n) + 1] : d);
   const pin = loadPin();
   if (args.includes("--sweep")) {
-    const failures = sweep(pin, Number(flag("--older-than-minutes", "120")));
+    const failures = await sweep(pin, Number(flag("--older-than-minutes", "120")));
     for (const f of failures) console.log(`::error::${f}`);
     process.exit(failures.length ? 2 : 0);
   }
@@ -311,9 +530,18 @@ async function main() {
   }
 
   const head = flag("--head", "HEAD");
-  const since = flag("--since", "");
+  const bake = args.includes("--bake");
+  const since = bake ? "" : flag("--since", "");
   const testCase = flag("--case") ? loadCase(flag("--case")) : null;
-  const deadlineMinutes = Math.min(Number(flag("--deadline-minutes", "20")), pin.maxRunMinutes);
+  const snapshotName = flag("--snapshot-name", "");
+  const bakeProblem = bakeRefusal({ bake, ci: Boolean(process.env.GITHUB_ACTIONS), testCase, snapshotName });
+  if (bakeProblem) {
+    console.error(bakeProblem);
+    process.exit(2);
+  }
+  const runPin = bake ? { ...pin, maxRunMinutes: Number(flag("--bake-minutes", "150")) } : pin;
+  const leaseWaitMinutes = Number(flag("--lease-wait-minutes", bake ? "60" : "4"));
+  const deadlineMinutes = bake ? runPin.maxRunMinutes : Math.min(Number(flag("--deadline-minutes", "20")), pin.maxRunMinutes);
   const summary = [];
   const say = (line) => {
     console.log(line);
@@ -334,6 +562,10 @@ async function main() {
     changedSince = bundleChanges(repo, since, head);
   }
   const decision = decide({ mismatch: snapshotMismatch(pin, headBuild), changedSince, hasCase: Boolean(testCase) });
+  if (decision.action === "compile" && args.includes("--no-gcp")) {
+    say("**failed**: this change needs a Windows engine compile, but the GCP credentials (ZAN_GCP_WIF_PROVIDER, ZAN_GCP_CI_SA) are not configured.");
+    finish(1);
+  }
   if (decision.action !== "compile") {
     say(decision.action === "skip" ? `No bundled engine input changed since \`${since.slice(0, 12)}\`: nothing for this gate.` : `**unverified**: ${decision.why}.`);
     finish(decision.action === "skip" ? 0 : 2);
@@ -345,7 +577,8 @@ async function main() {
   const out = path.join(work, "out");
   fs.mkdirSync(out);
   stageInputs(repo, head, path.join(work, "stage"), testCase);
-  sh("tar", ["-czf", path.join(out, "bundle.tar.gz"), "-C", path.join(work, "stage"), "."]);
+  // macOS tar would add AppleDouble ._* entries, which the patch manifest check rejects as undeclared files.
+  sh("tar", ["-czf", path.join(out, "bundle.tar.gz"), "-C", path.join(work, "stage"), "."], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   const inputDigest = crypto.createHash("sha256").update(fs.readFileSync(path.join(out, "bundle.tar.gz"))).digest("hex");
   fs.copyFileSync(path.join(scriptDir, "gcp-win-incremental.ps1"), path.join(out, "gcp-win-incremental.ps1"));
   const expected = { runId, headSha: headBuild.zanCommit, inputDigest };
@@ -359,22 +592,55 @@ async function main() {
   };
   fs.writeFileSync(path.join(out, "params.json"), `${JSON.stringify(params, null, 2)}\n`);
   fs.writeFileSync(path.join(out, "startup.ps1"), startupScript());
-  const plan = gcloudPlan(pin, runId);
+  const plan = gcloudPlan(runPin, runId);
   plan.vm = plan.vm.map((a) => a.replaceAll("<out>", out));
   if (args.includes("--plan")) {
     console.log(JSON.stringify({ runId, changed, params, plan }, null, 2));
     process.exit(0);
   }
 
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return [];
-    cleaned = true;
-    return cleanupRun(pin, runId);
+  let lease = null;
+  let leasePending = null;
+  let inflight = null;
+  let cancelled = false;
+  let cleanupPromise = null;
+  const inflightWaitMs = Number(process.env.ZAN_INFLIGHT_WAIT_MS || 120_000);
+  // Deletes our VM and disk, then releases the lease only when GCE confirms both are gone. One cleanup per run: every
+  // signal and the `finally` await the same promise. A create still in flight is waited for first; if it does not
+  // settle in time its outcome is unknown, so the run reports a failure and keeps the lease.
+  const cleanup = () =>
+    (cleanupPromise ??= (async () => {
+      let unknown = false;
+      // A signal while the lease is being taken: learn whether it was, so it is released (or kept) like any other.
+      if (leasePending) {
+        const got = await Promise.race([leasePending.catch(() => null), new Promise((r) => setTimeout(() => r(undefined), inflightWaitMs))]);
+        if (got === undefined) unknown = true;
+        else if (got?.acquired === true && got.generation) lease = got;
+      }
+      if (inflight) {
+        const settled = await Promise.race([inflight.then(() => true, () => true), new Promise((r) => setTimeout(() => r(false), inflightWaitMs))]);
+        unknown = !settled;
+      }
+      const failures = cleanupRun(pin, runId);
+      if (unknown) failures.push(`a lease or create step for ${plan.name} was still in flight after ${inflightWaitMs / 1000}s; its outcome is unknown`);
+      else if (!failures.length && !resourcesGone(pin, runId)) failures.push(`${plan.name} still exists after delete`);
+      if (lease?.generation && !failures.length) {
+        const err = releaseLeaseSync(pin, lease.generation);
+        if (err) console.log(`::warning::could not release the build lease (it expires by itself): ${err}`);
+      } else if (lease?.generation) {
+        console.log("::warning::keeping the build lease: this run's resources are not confirmed gone");
+      }
+      return failures;
+    })());
+  // After every await of the main flow: once a signal arrived, never start another step (the handler cleans up and
+  // exits; this promise never settles).
+  const stopIfCancelled = async () => {
+    if (cancelled) await new Promise(() => {});
   };
   for (const sig of ["SIGTERM", "SIGINT"]) {
-    process.on(sig, () => {
-      const failures = cleanup();
+    process.on(sig, async () => {
+      cancelled = true;
+      const failures = await cleanup();
       console.log(failures.length ? `::error::cancelled; could not delete: ${failures.join("; ")}` : `cancelled; ${plan.name} deleted`);
       process.exit(sig === "SIGTERM" ? 143 : 130);
     });
@@ -400,42 +666,136 @@ async function main() {
   let log = "";
   let rewrite = null;
   let urls = null;
+  let baked = null;
+  let busy = null;
+  let late = false;
   let failures = [];
   const started = Date.now();
+  const deadlineAt = started + deadlineMinutes * 60_000;
+  // The lease wait and the quota wait share one budget, inside the run's deadline.
+  const waitUntil = Math.min(started + leaseWaitMinutes * 60_000, deadlineAt);
   try {
-    for (const n of INPUT_OBJECTS) await gcsUpload(pin, `${runId}/in/${n}`, path.join(out, n));
-    const minutes = pin.maxRunMinutes + 10;
+    for (const n of INPUT_OBJECTS) {
+      await gcsUpload(pin, `${runId}/in/${n}`, path.join(out, n));
+      await stopIfCancelled();
+    }
+    const minutes = runPin.maxRunMinutes + 10;
     urls = { get: signUrls(pin, plan.run, INPUT_OBJECTS, "GET", minutes), put: signUrls(pin, plan.run, OUTPUT_OBJECTS, "PUT", minutes) };
     fs.writeFileSync(path.join(out, "urls.json"), JSON.stringify(urls));
-    await gcloud(plan.disk);
-    await gcloud(plan.vm);
-    const deadline = started + deadlineMinutes * 60_000;
-    let next = 0;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 15_000));
-      while (next < PHASES.length) {
-        if ((await gcsRead(pin, `${runId}/out/${OUTPUT_OBJECTS[next]}`)) === null) break;
-        console.log(`[${Math.round((Date.now() - started) / 1000)}s] phase ${PHASES[next]}`);
-        next++;
-      }
-      const text = await gcsRead(pin, `${runId}/out/RESULT.json`);
-      if (text !== null) {
-        try {
-          result = JSON.parse(text.replace(/^\uFEFF/, ""));
-        } catch {
-          result = { malformed: text.slice(0, 200) };
-        }
+    leasePending = acquireLease(pin, runId, {
+      ttlMinutes: runPin.maxRunMinutes + 10,
+      until: waitUntil,
+      predecessorGone: async (holder) => resourcesGone(pin, holder),
+    });
+    const got = await leasePending;
+    leasePending = null;
+    if (got?.acquired === true && got.generation) lease = got;
+    else if (got?.late === true && got.generation) {
+      lease = { generation: got.generation };
+      busy = "the lease, taken only after the wait budget ran out";
+    } else busy = got?.busy || "a malformed lease answer";
+    await stopIfCancelled();
+  } finally {
+    if (busy) fs.rmSync(work, { recursive: true, force: true });
+  }
+  if (busy) {
+    // Nothing was created; a lease taken late is released by its generation once GCE confirms that.
+    const failures = await cleanup();
+    say(`**unverified**: no build lease within the budget (${busy}; one GCP build at a time); no VM was created${failures.length ? `, but cleanup reported: ${failures.join("; ")}` : ""}. Rerun when it is free.`);
+    finish(2);
+  }
+  let quotaBusy = null;
+  try {
+    // Defense in depth: a disk the lease does not know about (a run of older code, a manual one) can still hold the
+    // SSD quota. Wait for it within the lease budget instead of failing on it.
+    for (let attempt = 0; ; attempt++) {
+      await stopIfCancelled();
+      if (Date.now() >= (attempt ? waitUntil : deadlineAt)) {
+        quotaBusy = attempt ? "the SSD quota is held by another disk" : "the run's deadline passed before the disk was created";
         break;
       }
+      inflight = gcloudAsync(plan.disk, { quiet: true });
+      const r = await inflight;
+      inflight = null;
+      await stopIfCancelled();
+      if (r.status === 0) break;
+      if (!SSD_QUOTA.test(r.stderr)) {
+        process.stderr.write(r.stderr);
+        throw new Error(`gcloud compute disks create exited ${r.status}`);
+      }
+      if (Date.now() >= waitUntil) {
+        quotaBusy = "the SSD quota is held by another disk";
+        break;
+      }
+      console.log("SSD quota held by another disk; waiting");
+      await new Promise((res) => setTimeout(res, Math.max(0, Math.min(30_000, waitUntil - Date.now()))));
     }
-    log = (await gcsRead(pin, `${runId}/out/build.log`)) ?? "";
-    if (result) rewrite = await overwriteRefused(urls.put["RESULT.json"]);
+    if (!quotaBusy && Date.now() >= deadlineAt) quotaBusy = "the run's deadline passed before the VM was created";
+    if (!quotaBusy) {
+      await stopIfCancelled();
+      inflight = gcloud(plan.vm).catch((err) => err);
+      const vm = await inflight;
+      inflight = null;
+      await stopIfCancelled();
+      if (vm instanceof Error) throw vm;
+      const deadline = deadlineAt;
+      let next = 0;
+      // A bake polls for an hour or more from a workstation: its network may drop for minutes, which says nothing
+      // about the build, so it keeps polling until the deadline. CI gives up after the patient read's retries.
+      let readFailures = 0;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, Math.max(0, Math.min(15_000, deadline - Date.now()))));
+        await stopIfCancelled();
+        try {
+          while (next < PHASES.length) {
+            if ((await gcsReadPatiently(pin, `${runId}/out/${OUTPUT_OBJECTS[next]}`, { until: deadline })) === null) break;
+            console.log(`[${Math.round((Date.now() - started) / 1000)}s] phase ${PHASES[next]}`);
+            next++;
+          }
+          const text = await gcsReadPatiently(pin, `${runId}/out/RESULT.json`, { until: deadline });
+          await stopIfCancelled();
+          if (text !== null && !resultInTime(Date.now(), deadline)) {
+            late = true;
+            break;
+          }
+          if (text !== null) {
+            try {
+              result = JSON.parse(text.replace(/^\uFEFF/, ""));
+            } catch {
+              result = { malformed: text.slice(0, 200) };
+            }
+            break;
+          }
+          readFailures = 0;
+        } catch (err) {
+          if (err.name === "DeadlineError") break;
+          if (!bake || !isTransient(err) || ++readFailures > 40) throw err;
+          console.log(`polling failed (${err.message.match(/HTTP \d+/)?.[0] ?? err.name}); still waiting (${readFailures}/40)`);
+        }
+      }
+      // Diagnostics after the deadline get a short budget of their own; the verdict never waits on them.
+      const postUntil = Date.now() + 60_000;
+      log = (await gcsReadPatiently(pin, `${runId}/out/build.log`, { until: postUntil }).catch(() => null)) ?? "";
+      if (result) rewrite = await overwriteRefused(urls.put["RESULT.json"], fetch, postUntil);
+      await stopIfCancelled();
+      if (bake && rewrite === true && judgeResult(result, expected).verdict === "green") {
+        baked = await bakeSnapshot(pin, plan, snapshotName, headBuild, gcloud, gcloudAsync);
+      }
+    }
   } finally {
-    failures = cleanup();
+    failures = await cleanup();
     fs.rmSync(work, { recursive: true, force: true });
   }
 
   const elapsed = ((Date.now() - started) / 60_000).toFixed(1);
+  if (quotaBusy && !failures.length) {
+    say(`**unverified**: ${quotaBusy}; no VM was created (one GCP build at a time). Rerun when it is free.`);
+    finish(2);
+  }
+  if (late && !failures.length) {
+    say(`**unverified**: RESULT.json arrived after the ${deadlineMinutes}-min deadline and was not accepted.`);
+    finish(2);
+  }
   if (failures.length) {
     for (const f of failures) console.log(`::error::could not delete: ${f}`);
     say(`**unverified**: run \`${runId}\` (${elapsed} min) could not delete its resources: ${failures.join("; ")}. The workflow's cleanup step and \`--sweep\` retry.`);
@@ -452,6 +812,10 @@ async function main() {
       `**${verdict.verdict}** — ${verdict.why}` +
       (errors ? `\n\n\`\`\`\n${errors}\n\`\`\`` : ""),
   );
+  if (bake) {
+    say(baked ? `Baked snapshot \`${snapshotName}\` from \`${headBuild.zanCommit.slice(0, 12)}\`; engine/gcp/win-warm.json now points at it (open a PR).` : `**not baked**: no snapshot was created.`);
+    finish(baked ? 0 : 2);
+  }
   if (testCase) {
     const c = judgeCase(testCase, result, log, expected);
     say(`Acceptance case \`${testCase.id}\`: ${c.blocked ? "**blocked**" : "**NOT blocked**"} (${c.why}).`);
