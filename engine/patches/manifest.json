@@ -37,7 +37,11 @@
     "tools/grit/grit/node/message.py",
     "chrome/browser/ui/views/frame/multi_contents_view.cc",
     "chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc",
-    "chrome/app/chrome_main_delegate.cc"
+    "chrome/app/chrome_main_delegate.cc",
+    "chrome/browser/prefs/session_startup_pref.cc",
+    "chrome/browser/prefs/BUILD.gn",
+    "chrome/browser/ui/startup/startup_browser_creator.cc",
+    "chrome/browser/sessions/session_service.cc"
   ],
   "upstreamReadOnly": [
     "content/gpu/gpu_child_thread.cc",

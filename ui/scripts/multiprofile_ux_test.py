@@ -288,13 +288,19 @@ struct Profile {
   base::FilePath GetPath() const { return base::FilePath("/ud/" + id); }
 };
 
+struct MockBaseWindow {
+  bool visible = true;
+  bool IsVisible() const { return visible; }
+};
 struct BrowserWindowInterface {
   enum Type { TYPE_NORMAL, TYPE_POPUP };
   Profile* prof = nullptr;
   Type type = TYPE_NORMAL;
+  MockBaseWindow window = {};
   Profile* GetProfile() { return prof; }
   const Profile* GetProfile() const { return prof; }
   Type GetType() const { return type; }
+  MockBaseWindow* GetWindow() { return &window; }
 };
 
 namespace views {
@@ -418,7 +424,9 @@ inline void AddTabAt(BrowserWindowInterface*, const string&, int, bool) {}
 
 struct UnloadController {
   bool attempting_to_close = false;
+  bool delete_scheduled = false;
   bool is_attempting_to_close_browser() const { return attempting_to_close; }
+  bool is_delete_scheduled() const { return delete_scheduled; }
   static UnloadController* From(BrowserWindowInterface*) { return nullptr; }
 };
 
@@ -460,6 +468,17 @@ constexpr bool ShouldUseEmptyPlaceholderForEmptyBrowser(
     bool is_headless = false) noexcept {
   return shell_enabled && is_normal_type && !is_headless;
 }
+constexpr bool CanShowMember(bool is_delete_scheduled) noexcept {
+  return !is_delete_scheduled;
+}
+constexpr bool IsLiveMember(bool is_member, bool is_closing) noexcept {
+  return is_member && !is_closing;
+}
+constexpr bool IsHiddenLiveMember(bool is_member,
+                                  bool is_visible,
+                                  bool is_closing) noexcept {
+  return IsLiveMember(is_member, is_closing) && !is_visible;
+}
 
 bool IsShellEnabled() { return true; }
 bool IsTopToolbarHiddenByDefault() { return true; }
@@ -489,6 +508,9 @@ bool TryHandleBrowserShortcut(const BrowserWindowInterface*, int);
 void RegisterMemberBrowser(const BrowserWindowInterface*, const BrowserWindowInterface* = nullptr);
 void UnregisterMemberBrowser(const BrowserWindowInterface*);
 bool IsMemberBrowser(const BrowserWindowInterface*);
+bool IsHiddenLiveMemberBrowser(BrowserWindowInterface*);
+bool IsLiveMemberBrowser(BrowserWindowInterface*);
+bool CanShowMemberBrowser(BrowserWindowInterface*);
 const BrowserWindowInterface* GetHostForMemberBrowser(const BrowserWindowInterface*);
 void RegisterMemberShellPromoter(const BrowserWindowInterface*, base::OnceClosure);
 void UnregisterMemberShellPromoter(const BrowserWindowInterface*);
@@ -869,6 +891,30 @@ int main() {
   Expect(GetHostForMemberBrowser(&member) == nullptr,
          "1l: ClearTopToolbarStateForBrowser(host) clears dangling member->host entries");
   UnregisterShortcutHandler(&host, tok);
+  UnregisterMemberBrowser(&member);
+
+  // 1m. Session restore keeps filling a member hidden behind another profile
+  //     (and never shows it); hosts and visible members keep Chromium's path.
+  RegisterMemberBrowser(&member, &host);
+  member.window.visible = false;
+  Expect(IsHiddenLiveMemberBrowser(&member),
+         "1m: a hidden, registered member is a live restore target");
+  member.window.visible = true;
+  Expect(!IsHiddenLiveMemberBrowser(&member),
+         "1n: a visible member is not treated as hidden");
+  Expect(IsLiveMemberBrowser(&member) && !IsLiveMemberBrowser(&host),
+         "1n2: a member is a live restore target visible or not; a host never is");
+  Expect(CanShowMemberBrowser(&member),
+         "1n3: a member with no scheduled deletion stays showable");
+  host.window.visible = false;
+  Expect(!IsHiddenLiveMemberBrowser(&host),
+         "1o: a hidden host keeps Chromium's about-to-close semantics");
+  host.window.visible = true;
+  UnregisterMemberBrowser(&member);
+  member.window.visible = false;
+  Expect(!IsHiddenLiveMemberBrowser(&member),
+         "1p: an unregistered (closed) member is not a restore target");
+  member.window.visible = true;
 
   // =========================================================================
   // 2. [P1] Overlay dismisses when focus moves to active Member Widget

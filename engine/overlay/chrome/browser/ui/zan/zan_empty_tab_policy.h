@@ -237,6 +237,47 @@ constexpr bool ShouldUseEmptyPlaceholderForEmptyBrowser(
   return shell_enabled && is_normal_type && !is_headless;
 }
 
+// Returns true when a new Route D member window should start with the invisible
+// empty-window placeholder instead of `about:blank`: the member is about to
+// restore its profile's last session, whose tabs replace the placeholder.
+constexpr bool ShouldSeedRestoringMemberWithPlaceholder(
+    bool has_initial_url,
+    bool restoring_session) noexcept {
+  return !has_initial_url && restoring_session;
+}
+
+// Whether a Route D member, the first window of its profile, restores the
+// profile's last session: as configured after a clean exit, and after a crash
+// only when the crash-loop guard allows it (a first crash, never a second).
+constexpr bool ShouldRestoreMemberSession(bool restores_last_session,
+                                          bool last_exit_crashed,
+                                          bool crash_plan_restores) noexcept {
+  return last_exit_crashed ? crash_plan_restores : restores_last_session;
+}
+
+// Returns true for a Route D member that is not closing (e.g. waiting on
+// beforeunload), visible or not: the only target a member's restore may fill.
+constexpr bool IsLiveMember(bool is_member, bool is_closing) noexcept {
+  return is_member && !is_closing;
+}
+
+// Whether a Route D member may be shown (switched to, or re-shown with its
+// host). One waiting on a beforeunload prompt may: the prompt lives in it and
+// the close can still be cancelled. One whose deletion is scheduled may not.
+constexpr bool CanShowMember(bool is_delete_scheduled) noexcept {
+  return !is_delete_scheduled;
+}
+
+// Returns true for a Route D member hidden behind another profile: unlike
+// Chromium's other invisible browsers it is alive, so a session restore that
+// finishes after the user switched away still fills it, without showing or
+// activating it over the profile the user is on.
+constexpr bool IsHiddenLiveMember(bool is_member,
+                                  bool is_visible,
+                                  bool is_closing) noexcept {
+  return IsLiveMember(is_member, is_closing) && !is_visible;
+}
+
 }  // namespace zan
 
 #endif  // CHROME_BROWSER_UI_ZAN_ZAN_EMPTY_TAB_POLICY_H_

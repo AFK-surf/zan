@@ -10,6 +10,7 @@
 #include "base/containers/flat_map.h"
 #include "base/files/file_path.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/scoped_multi_source_observation.h"
 #include "base/scoped_observation.h"
@@ -144,6 +145,7 @@ class ZanWindowGroup : public views::WidgetObserver,
       member_widget_observations_{this};
   base::ScopedMultiSourceObservation<views::View, views::ViewObserver>
       view_observations_{this};
+  base::WeakPtrFactory<ZanWindowGroup> weak_factory_{this};
 };
 
 // Process-wide registry mapping each top-level host Browser to its

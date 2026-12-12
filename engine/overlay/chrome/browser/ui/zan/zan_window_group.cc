@@ -23,11 +23,14 @@
 #include "chrome/browser/ui/unload_controller.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/contents_web_view.h"
+#include "chrome/browser/ui/zan/zan_member_restore.h"
+#include "chrome/browser/ui/zan/zan_empty_tab_policy.h"
 #include "chrome/browser/ui/zan/zan_hooks.h"
 #include "chrome/browser/ui/zan/zan_inset_corner_policy.h"
 #include "chrome/browser/ui/zan/zan_invar_sidebar.h"
 #include "chrome/browser/ui/zan/zan_profile_gate.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "content/public/browser/web_contents.h"
 #include "ui/base/base_window.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view.h"
@@ -424,10 +427,18 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
     return nullptr;
   }
   if (auto it = members_.find(member_profile); it != members_.end()) {
-    return it->second.get();
+    return CanShowMemberBrowser(it->second.get()) ? it->second.get() : nullptr;
   }
   if (GetBrowserWindowCreationStatusForProfile(*member_profile) !=
       BrowserWindowInterface::CreationStatus::kOk) {
+    return nullptr;
+  }
+
+  // Decided before the member exists: its creation would acknowledge a crash.
+  // Planning after a crash may wait on the profile's prefs write.
+  base::WeakPtr<ZanWindowGroup> alive = weak_factory_.GetWeakPtr();
+  MemberRestorePlan restore_plan = PlanMemberRestore(member_profile);
+  if (!alive || !host_ || members_.contains(member_profile)) {
     return nullptr;
   }
 
@@ -456,6 +467,8 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
     if (!initial_bounds.IsEmpty()) {
       params.initial_bounds = initial_bounds;
     }
+    // The group restores the member itself (BeginMemberRestore below).
+    params.should_trigger_session_restore = false;
     member = CreateBrowserWindow(std::move(params));
     if (member) {
       RegisterMemberBrowser(member, host_);
@@ -464,6 +477,10 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
   if (!member || !member->GetTabStripModel()) {
     return nullptr;
   }
+  // Before the first tab, which would otherwise acknowledge a crash while the
+  // session is still unread.
+  const bool restoring = restore_plan.restore;
+  BeginMemberRestore(member, std::move(restore_plan));
 
   views::Widget* mw = WidgetForBrowser(member);
   if (!mw || !AttachAndConfigureMemberWindowPlatform(mw, host_widget)) {
@@ -478,9 +495,18 @@ BrowserWindowInterface* ZanWindowGroup::EnsureMember(
   }
 
   if (member->GetTabStripModel()->empty()) {
-    const GURL target =
-        initial_url.is_valid() ? initial_url : GURL("about:blank");
-    chrome::AddTabAt(member, target, -1, /*foreground=*/true);
+    if (ShouldSeedRestoringMemberWithPlaceholder(initial_url.is_valid(),
+                                                 restoring)) {
+      std::unique_ptr<content::WebContents> wc = content::WebContents::Create(
+          content::WebContents::CreateParams(member_profile));
+      MarkAsEmptyPlaceholderTab(wc.get());
+      member->GetTabStripModel()->AppendWebContents(std::move(wc),
+                                                    /*foreground=*/true);
+    } else {
+      const GURL target =
+          initial_url.is_valid() ? initial_url : GURL("about:blank");
+      chrome::AddTabAt(member, target, -1, /*foreground=*/true);
+    }
   }
 
   const gfx::Rect bounds = GetHostContentBoundsInScreen();
@@ -808,7 +834,8 @@ void ZanWindowGroup::OnWidgetVisibilityChanged(views::Widget* widget,
     HideMember(member);
   } else {
     SyncActiveMemberBounds();
-    if (views::Widget* mw = WidgetForBrowser(member)) {
+    if (views::Widget* mw = WidgetForBrowser(member);
+        mw && CanShowMemberBrowser(member)) {
       mw->Show();
     }
   }
@@ -994,6 +1021,7 @@ void ZanWindowGroupManager::NotifyActiveProfileChanged(
 }
 
 void ZanWindowGroupManager::OnBrowserClosed(BrowserWindowInterface* browser) {
+  DropMemberRestore(browser);
   if (!browser) {
     return;
   }

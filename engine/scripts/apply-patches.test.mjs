@@ -46,6 +46,10 @@ const ALREADY_PATCHED_STUBS = {
   "base/check.cc": "// ZAN_RELEASE_DUMP_SEVERITY\n",
   "chrome/VERSION": "MAJOR=159\nMINOR=0\nBUILD=8154\nPATCH=59\n",
   "chrome/browser/ui/tabs/tab_strip_prefs.cc": "// ZAN_DEFAULT_VERTICAL_TABS\n",
+  "chrome/browser/prefs/session_startup_pref.cc": "// ZAN_DEFAULT_CONTINUE_SESSION\n",
+  "chrome/browser/prefs/BUILD.gn": "# ZAN_PREFS_UTIL_ZAN_SWITCHES\n",
+  "chrome/browser/ui/startup/startup_browser_creator.cc": "// ZAN_SINGLE_WINDOW_PROFILE_STARTUP\n",
+  "chrome/browser/sessions/session_service.cc": "// ZAN_MEMBER_RESTORE_OWNED_BY_GROUP\n",
   "chrome/browser/ui/startup/BUILD.gn": '"//chrome/browser/ui/zan:zan_hooks"\n',
   "chrome/browser/ui/startup/infobar_utils.cc": "// ZAN_SUPPRESS_RECOVERY_PROMPTS_V3\n",
   "chrome/browser/ui/startup/startup_browser_creator_impl.cc": "// ZAN_STARTUP_EMPTY_PLACEHOLDER_V1\n",
@@ -426,6 +430,108 @@ for (const [name, directive] of [
     }
   });
 }
+
+test("a Route D member never triggers Chromium's implicit first-window restore", () => {
+  const service = [
+    '#include "chrome/browser/sessions/session_service.h"',
+    "",
+    "bool ShouldTriggerSessionRestoreForBrowser(BrowserWindowInterface* browser) {",
+    "#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)",
+    "  return true;",
+    "}",
+    "",
+  ].join("\n");
+  const dir = createFixtureTree({ ...APPLY_PATCH_MARKERS, "chrome/browser/sessions/session_service.cc": service });
+  try {
+    const want = service
+      .replace('session_service.h"\n', 'session_service.h"\n#include "chrome/browser/ui/zan/zan_hooks.h"\n')
+      .replace("BrowserWindowInterface* browser) {\n",
+        "BrowserWindowInterface* browser) {\n  // ZAN_MEMBER_RESTORE_OWNED_BY_GROUP\n" +
+          "  if (zan::IsMemberBrowser(browser)) {\n    return false;\n  }\n");
+    for (let pass = 0; pass < 2; ++pass) {
+      runApply(dir);
+      assert.equal(fs.readFileSync(path.join(dir, "chrome/browser/sessions/session_service.cc"), "utf8"), want);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("continue-session default and single-window profile startup cold-patch exactly and stay idempotent", () => {
+  const startupPref = [
+    '#include "chrome/browser/ui/ui_features.h"',
+    '#include "chrome/common/pref_names.h"',
+    '#include "components/pref_registry/pref_registry_syncable.h"',
+    "",
+    "// static",
+    "SessionStartupPref::Type SessionStartupPref::GetDefaultStartupType() {",
+    "#if BUILDFLAG(IS_CHROMEOS)",
+    "  return SessionStartupPref::LAST;",
+    "#else",
+    "  return SessionStartupPref::DEFAULT;",
+    "#endif",
+    "}",
+    "",
+  ].join("\n");
+  const prefsGn = [
+    'source_set("util_impl") {',
+    "  sources = [",
+    '    "session_startup_pref.cc",',
+    "  ]",
+    "",
+    "  deps = [",
+    '    ":util",',
+    '    "//base",',
+    '    "//chrome/browser/accessibility",',
+    "  ]",
+    "}",
+    "",
+  ].join("\n");
+  const creator = [
+    '#include "chrome/browser/ui/startup/startup_browser_creator.h"',
+    "",
+    "#include <stddef.h>",
+    "",
+    "  // - All of the last opened profiles fail to initialize.",
+    "  if (last_opened_profiles.empty() || was_windows_notification_launch) {",
+    "    if (CanOpenProfileOnStartup(profile_info)) {",
+    "",
+  ].join("\n");
+  const dir = createFixtureTree({
+    ...APPLY_PATCH_MARKERS,
+    "chrome/browser/prefs/session_startup_pref.cc": startupPref,
+    "chrome/browser/prefs/BUILD.gn": prefsGn,
+    "chrome/browser/ui/startup/startup_browser_creator.cc": creator,
+  });
+  try {
+    const expected = {
+      "chrome/browser/prefs/session_startup_pref.cc": startupPref
+        .replace('#include "chrome/common/pref_names.h"\n',
+          '#include "chrome/common/pref_names.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n')
+        .replace("GetDefaultStartupType() {\n",
+          "GetDefaultStartupType() {\n  // ZAN_DEFAULT_CONTINUE_SESSION\n" +
+            "  if (zan::IsShellEnabled()) {\n    return SessionStartupPref::LAST;\n  }\n"),
+      "chrome/browser/prefs/BUILD.gn": prefsGn.replace('    "//base",\n',
+        '    "//base",\n    # ZAN_PREFS_UTIL_ZAN_SWITCHES\n    "//chrome/browser/ui/zan:zan_switches",\n'),
+      "chrome/browser/ui/startup/startup_browser_creator.cc": creator
+        .replace('startup_browser_creator.h"\n',
+          'startup_browser_creator.h"\n#include "chrome/browser/ui/zan/zan_switches.h"\n')
+        .replace("  if (last_opened_profiles.empty() || was_windows_notification_launch) {\n",
+          "  // ZAN_SINGLE_WINDOW_PROFILE_STARTUP: open only the last used profile; the\n" +
+            "  // others load, restoring only their last session, when switched to.\n" +
+            "  if (last_opened_profiles.empty() || was_windows_notification_launch ||\n" +
+            "      zan::IsShellEnabled()) {\n"),
+    };
+    for (let pass = 0; pass < 2; ++pass) {
+      runApply(dir);
+      for (const [rel, want] of Object.entries(expected)) {
+        assert.equal(fs.readFileSync(path.join(dir, rel), "utf8"), want, `${rel} after pass ${pass + 1}`);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("apply-patches.mjs cold-patches Wave 6/7 M159 targets and is 2x idempotent", () => {
   const dir = createFixtureTree({
@@ -1995,6 +2101,30 @@ test("Windows branding overlay: win.gn selects a placeholder-free Zan BRANDING a
   );
 });
 
+// Upstream lines the Route D member restore edits of session_restore.cc anchor on.
+const MEMBER_RESTORE_ANCHORS = `    active_restorers.insert(this);
+  void OnBrowserClosed(BrowserWindowInterface* browser) override {
+    if (browser == browser_) {
+      if (log_event_) {
+        LogSessionServiceRestoreCanceledEvent(profile_);
+      }
+      delete this;
+    }
+  }
+  Profile* profile() { return profile_; }
+      return;
+    }
+
+    ProcessSessionWindowsAndNotify(&windows_, active_window_id_);
+  }
+      if (is_first_window && is_normal_window &&
+          ShouldRestoreToExistingBrowser()) {
+      bool close_active_tab = clobber_existing_tab_ && is_first_window &&
+                              is_normal_window && active_tab &&
+                              browser == browser_ && !window->tabs.empty();
+  raw_ptr<BrowserWindowInterface, DanglingUntriaged> browser_;
+`;
+
 test("session journal rebuild and restore cover native window and per-tab extra data", () => {
   const save = "chrome/browser/sessions/session_service_base.cc";
   const load = "chrome/browser/sessions/session_restore.cc";
@@ -2020,7 +2150,11 @@ test("session journal rebuild and restore cover native window and per-tab extra 
         '        startup_tabs_.emplace_back(chrome::ChromeUINewTabURLAsGURL());\n' +
         '      }\n' +
         '      AppendURLsToBrowser(browser, startup_tabs_);\n' +
-        '      browser->GetWindow()->Show();\n',
+        '      browser->GetWindow()->Show();\n' +
+        '    if (browser_to_activate) {\n      browser_to_activate->GetWindow()->Activate();\n    }\n' +
+        '           !browser_->GetProfile()->IsOffTheRecord() &&\n' +
+        '           browser_->GetWindow()->IsVisible();\n' +
+        MEMBER_RESTORE_ANCHORS,
     "chrome/browser/ui/views/frame/BUILD.gn": "// ZAN_FRAME_DEPS_V6\n",
     "chrome/browser/ui/views/frame/multi_contents_view.cc": "// ZAN_EMPTY_TAB_HIDE_CONTENT_V4\n",
     "chrome/browser/ui/views/frame/browser_frame_view_win.cc": "// ZAN_COMPACT_TOPBAR_WIN_V9\n",
@@ -2037,6 +2171,47 @@ test("session journal rebuild and restore cover native window and per-tab extra 
                  /RestoreTabPlacement\(web_contents.get\(\), extra_data\);[\s\S]+RestoreGlicState/);
     assert.match(read(load), /is_foreign_session_restore_ \? foreign_extra : tab.extra_data/);
     assert.match(read(load), /RestoreWindowSpace\(browser, window->extra_data\)/);
+    assert.ok(read(load).includes(
+      "           (browser_->GetWindow()->IsVisible() ||\n            zan::IsHiddenLiveMemberBrowser(browser_));"));
+    assert.ok(read(load).includes(
+      "    if (browser_to_activate && !zan_member_restore_ &&\n        !zan::IsHiddenLiveMemberBrowser(browser_to_activate)) {\n" +
+        "      browser_to_activate->GetWindow()->Activate();"));
+    const restored = read(load);
+    assert.ok(restored.includes('#include "chrome/browser/ui/zan/zan_member_restore.h"'));
+    assert.ok(restored.includes("  bool zan_member_restore_ = false;"));
+    assert.ok(restored.includes(
+      "    if (zan_member_restore_ && (!ShouldRestoreToExistingBrowser() ||\n" +
+        "                                !zan::IsLiveMemberBrowser(browser_))) {\n      CancelZanMemberRestore();\n      return;"),
+              "a closing member cancels whether visible or hidden, through the one cancel exit");
+    const cancelExit = restored.slice(restored.indexOf("  void CancelZanMemberRestore() {"));
+    const stop = cancelExit.indexOf("browser_collection_observation_.Reset();");
+    const invalidate = cancelExit.indexOf("weak_factory_.InvalidateWeakPtrs();");
+    const notify = cancelExit.indexOf("SessionRestore::on_session_restored_callbacks()->Notify(profile_, 0);");
+    const end = cancelExit.indexOf("delete this;");
+    assert.ok(stop >= 0 && stop < invalidate && invalidate < notify && notify < end,
+              "the cancel exit stops observing and drops pending reads before notifying, so a browser closed " +
+                "inside the notification cannot re-enter (one notification, one delete)");
+    assert.equal(restored.split("on_session_restored_callbacks()->Notify(profile_, 0)").length - 1, 1,
+                 "only the cancel exit notifies a cancelled member restore");
+    assert.ok(restored.includes("return window->window_id == active_window_id_ ? 0 : 1;"),
+              "the last active normal window leads the merge");
+    assert.ok(restored.includes(
+      "      if (zan_member_restore_ &&\n          (!is_normal_window || !ShouldRestoreToExistingBrowser() ||\n" +
+        "           !zan::IsLiveMemberBrowser(browser_))) {\n        continue;"),
+              "a member restore never creates a window, and stops filling a member that started closing");
+    assert.ok(restored.includes(
+      "    active_restorers.insert(this);\n    zan_member_restore_ = zan::IsMemberRestorePending(browser_);"),
+              "the restorer itself remembers it is a member restore, from construction");
+    assert.ok(restored.includes(
+      "      if (zan_member_restore_) {\n        CancelZanMemberRestore();\n        return;\n      }"),
+              "a member closed before its session is read still ends the restore ExitTypeService waits on");
+    assert.ok(restored.includes("    if (browser_to_activate && !zan_member_restore_ &&"),
+              "a member restore never activates");
+    assert.ok(restored.includes("          (!zan_member_restore_ || is_first_window)) {\n        zan::RestoreWindowSpace"),
+              "only the leading window sets the member's Space");
+    assert.ok(restored.includes("      if ((is_first_window || zan_member_restore_) && is_normal_window &&"));
+    assert.ok(restored.includes("                               zan::IsEmptyPlaceholderTab(active_tab));"),
+              "a member restore only ever clobbers the invisible placeholder");
     assert.match(runApply(dir), /already patched: chrome\/browser\/sessions\/session_restore.cc/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2297,7 +2472,12 @@ tab.user_agent_override, tab.extra_data,
       }
       AppendURLsToBrowser(browser, startup_tabs_);
       browser->GetWindow()->Show();
-`;
+    if (browser_to_activate) {
+      browser_to_activate->GetWindow()->Activate();
+    }
+           !browser_->GetProfile()->IsOffTheRecord() &&
+           browser_->GetWindow()->IsVisible();
+${MEMBER_RESTORE_ANCHORS}`;
   const dir = createFixtureTree({
     ...APPLY_PATCH_MARKERS,
     "chrome/browser/ui/startup/BUILD.gn": coldStartupBuild,

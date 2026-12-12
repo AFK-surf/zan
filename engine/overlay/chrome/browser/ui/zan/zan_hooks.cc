@@ -16,6 +16,7 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "ui/base/base_window.h"
 #include "url/gurl.h"
 
 namespace zan {
@@ -290,6 +291,29 @@ bool IsMemberBrowser(const BrowserWindowInterface* browser) {
     return true;
   }
   return pending && browser->GetProfile() == pending;
+}
+
+bool IsHiddenLiveMemberBrowser(BrowserWindowInterface* browser) {
+  if (!IsMemberBrowser(browser) || !browser->GetWindow()) {
+    return false;
+  }
+  const UnloadController* uc = UnloadController::From(browser);
+  return IsHiddenLiveMember(/*is_member=*/true, browser->GetWindow()->IsVisible(),
+                            uc && uc->is_attempting_to_close_browser());
+}
+
+bool CanShowMemberBrowser(BrowserWindowInterface* browser) {
+  const UnloadController* uc = browser ? UnloadController::From(browser) : nullptr;
+  return browser && CanShowMember(uc && uc->is_delete_scheduled());
+}
+
+bool IsLiveMemberBrowser(BrowserWindowInterface* browser) {
+  if (!IsMemberBrowser(browser)) {
+    return false;
+  }
+  const UnloadController* uc = UnloadController::From(browser);
+  return IsLiveMember(/*is_member=*/true,
+                      uc && uc->is_attempting_to_close_browser());
 }
 
 void RegisterMemberShellPromoter(const BrowserWindowInterface* browser,
