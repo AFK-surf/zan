@@ -92,7 +92,7 @@ class Browser:
             return matches[0] if matches else None
         return until(label, unique, self.proc)
 
-    def click(self, label, *, witness=None, invoke=False, before_dispatch=None):
+    def click(self, label, *, witness=None, invoke=False, preflight=None, before_dispatch=None):
         control = self.control(label, sidebar=witness is not None and witness[1] == "sidebar")
         TRACE.finish()
         scope = nullcontext()
@@ -107,6 +107,9 @@ class Browser:
                 if attr(control, "AXRole") != "AX" + role or label not in (attr(control, "AXTitle"), attr(control, "AXDescription")):
                     raise AssertionError(f"Unexpected native {role} for {label}")
             scope = TRACE.input(self, case, state, role, label, until)
+        # Finish CDP checks before entering the scope that samples the trace offset.
+        if preflight is not None:
+            preflight()
         with scope:
             if before_dispatch is not None:
                 before_dispatch()
@@ -640,6 +643,7 @@ def check_profiles(exe, lib):
                 check_tabs(browser, until)
             else:
                 check_navigation(browser, until, before_input=TRACE.finish)
+                app_menu.check_pages(browser, until, settings=True)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)

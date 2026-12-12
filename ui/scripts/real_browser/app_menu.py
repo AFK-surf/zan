@@ -1,19 +1,23 @@
-"""Exercise the Windows Zan menu entries which open Chromium browser pages."""
+"""Exercise Chromium pages opened from the Windows Zan menu and native Settings."""
 from urllib.parse import urlsplit
 
 
-def check_pages(browser, until):
+MENU = (("History", "history"), ("Downloads", "downloads"),
+        ("Bookmarks", "bookmarks"), ("Extensions", "extensions"))
+SETTINGS = (("Open History", "history"), ("Open Downloads", "downloads"),
+            ("Open Bookmarks", "bookmarks"), ("Open Passwords & Privacy in Chromium Settings", "settings"),
+            ("Close Settings", None))
+
+
+def check_pages(browser, until, *, settings=False):
     def pages():
-        return {t["targetId"]: t["url"] for t in browser.cdp("Target.getTargets")["targetInfos"]
+        return {t["targetId"]: (t["url"], t["title"]) for t in browser.cdp("Target.getTargets")["targetInfos"]
                 if t["type"] == "page"}
 
     def window(target):
         return browser.cdp("Browser.getWindowForTarget", targetId=target)["windowId"]
 
-    original, = pages()
-    original_window = window(original)
-    for label, host in (("History", "history"), ("Downloads", "downloads"),
-                        ("Bookmarks", "bookmarks"), ("Extensions", "extensions")):
+    def select_menu(label):
         browser.click("Zan Menu")
 
         def menu_item():
@@ -25,11 +29,43 @@ def check_pages(browser, until):
 
         until(label + " menu item", menu_item, browser.proc).iface_invoke.Invoke()
 
+    initial = pages()
+    original, = initial
+    original_window = window(original)
+
+    def unchanged():
+        if pages() != initial or window(original) != original_window:
+            raise AssertionError("Settings changed the original page or tab set")
+
+    for label, host in SETTINGS if settings else MENU:
+        if settings:
+            browser.open_settings()
+            browser.fill("Filter Settings", "Chromium")
+            if host is None:
+                browser.control("Open History")
+            browser.click(label, witness=("case_chromium_" + (host or "close"), "settings-chromium"),
+                          preflight=unchanged)
+
+            def dismissed():
+                if host is None:
+                    unchanged()
+                return not browser.desktop.find("Filter Settings") and not browser.desktop.find("Close Settings")
+
+            until(label + " dismissed Settings", dismissed, browser.proc)
+            if host is None:
+                browser.check("closed Settings without opening a page")
+                unchanged()
+                continue
+        else:
+            select_menu(label)
+
         def opened():
             current = pages()
             if original not in current or len(current) > 2:
-                raise AssertionError(f"{label} changed unrelated tabs: {current}")
-            for target, url in current.items():
+                raise AssertionError(f"{label} changed unrelated tabs")
+            if settings and (current[original] != initial[original] or window(original) != original_window):
+                raise AssertionError(f"{label} changed the original page or window")
+            for target, (url, _) in current.items():
                 parsed = urlsplit(url)
                 if target != original and (parsed.scheme, parsed.hostname) == ("chrome", host):
                     return target
@@ -43,7 +79,11 @@ def check_pages(browser, until):
                                  "document.readyState === 'complete' && document.title && location.origin")
             return result["result"].get("value") == "chrome://" + host
         until("committed document for " + label, document_loaded, browser.proc)
-        browser.check("Zan Menu opened chrome://" + host)
+        browser.check(("Settings" if settings else "Zan Menu") + " opened chrome://" + host)
+        if settings and (opened() != target or window(target) != original_window or not dismissed()):
+            raise AssertionError(f"{label} did not leave exactly the expected page and dismiss Settings")
         browser.cdp("Target.closeTarget", targetId=target)
         until("returned to the original tab after " + label,
               lambda: set(pages()) == {original}, browser.proc)
+        if settings:
+            unchanged()
