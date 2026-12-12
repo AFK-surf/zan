@@ -65,7 +65,7 @@ red in the expected phase with a matching log line. A green run fails the case a
 
 These are the minimum permissions. Nothing here is created by this repository. The exact commands, with rollback, are in the P1-1B setup script attached to PR #369.
 
-1. Create a Workload Identity pool `github` and an OIDC provider `zan` for `https://token.actions.githubusercontent.com`:
+1. Create a Workload Identity pool `github` and an OIDC provider `zan-ci` (GCP needs at least 4 characters) for `https://token.actions.githubusercontent.com`:
    - attribute mapping: `attribute.repository=assertion.repository,attribute.workflow_ref=assertion.workflow_ref`;
    - attribute condition: `assertion.repository == 'AFK-surf/zan' && assertion.workflow_ref.startsWith('AFK-surf/zan/.github/workflows/engine-compile-win.yml@')`.
 2. Create the CI service account `zan-engine-ci@code-kitchen-343607.iam.gserviceaccount.com`:
@@ -81,7 +81,7 @@ These are the minimum permissions. Nothing here is created by this repository. T
    - grant it `roles/iam.serviceAccountTokenCreator` **on itself only**, to sign the per-run URLs;
    - grant it `roles/storage.objectUser` on `gs://zan-build-code-kitchen-343607`, with the condition `resource.name.startsWith('projects/_/buckets/zan-build-code-kitchen-343607/objects/ci/')`.
 3. Set these repository variables (Variables, not Secrets; they are identifiers, not credentials):
-   - `ZAN_GCP_WIF_PROVIDER = projects/<number>/locations/global/workloadIdentityPools/github/providers/zan`
+   - `ZAN_GCP_WIF_PROVIDER = projects/<number>/locations/global/workloadIdentityPools/github/providers/zan-ci`
    - `ZAN_GCP_CI_SA = zan-engine-ci@code-kitchen-343607.iam.gserviceaccount.com`
 4. **In the same change**, make `Engine compile (win32-x64, GCP warm snapshot)` a required check for merges. Otherwise a due run that fails, is cancelled or never runs would not block the merge.
 5. Recommended: a budget alert on the project, and a daily `--sweep --older-than-minutes 120`.
