@@ -14,11 +14,9 @@
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "cc/paint/paint_flags.h"
-#include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/file_select_helper.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/profiles/profile.h"
-#include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/navigator/browser_navigator.h"
@@ -659,21 +657,34 @@ bool ZanPeekWidget::RequestClose() {
     return false;
   }
   if (browser_ && contents_ && contents_->NeedToFireBeforeUnload()) {
-    // Promote to an active real tab and invoke native tab close so Chromium's
-    // UnloadController shows the standard beforeunload confirmation dialog
-    // instead of silently discarding half-filled forms.
-    BrowserWindowInterface* browser = browser_.get();
+    // Promote to an active real tab and close that exact promoted WebContents
+    // so Chromium's UnloadController shows the standard beforeunload
+    // confirmation dialog without ever closing another active or selected tab
+    // if focus or selection changes before the posted task runs.
+    base::WeakPtr<content::WebContents> promoted = contents_->GetWeakPtr();
     if (PromoteToTab(/*activate=*/true)) {
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE,
           base::BindOnce(
               [](base::WeakPtr<ZanPeekWidget> self,
-                 BrowserWindowInterface* bwi) {
-                if (self && bwi) {
-                  chrome::ExecuteCommand(bwi, IDC_CLOSE_TAB);
+                 base::WeakPtr<content::WebContents> promoted_contents) {
+                if (!self || !self->browser_ || !promoted_contents) {
+                  return;
                 }
+                TabStripModel* model = self->browser_->GetTabStripModel();
+                if (!model) {
+                  return;
+                }
+                const int index =
+                    model->GetIndexOfWebContents(promoted_contents.get());
+                if (index == TabStripModel::kNoTab) {
+                  return;
+                }
+                model->CloseWebContentsAt(
+                    index, TabCloseTypes::CLOSE_USER_GESTURE |
+                               TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
               },
-              weak_factory_.GetWeakPtr(), browser));
+              weak_factory_.GetWeakPtr(), std::move(promoted)));
       return true;
     }
   }
