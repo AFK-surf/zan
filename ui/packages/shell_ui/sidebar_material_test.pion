@@ -1,0 +1,67 @@
+import "ui"
+import "view"
+
+test "sidebar Paper text and icons retain contrast through grain and translucent controls" {
+  for dark in [false, true] {
+    let (warm, cool) = sidebar_paper_colors(dark)
+    let ink = shell_frame_ink(dark)
+    let quiet = shell_frame_ink_secondary(dark)
+    let rest = sidebar_control_wash(dark, true)
+    let address_hover = if dark { 0xFFFFFF1AL } else { 0x00000014L }
+    let favorite_hover = if dark { 0xFFFFFF33L } else { 0x0000001AL }
+    for endpoint in [warm, cool] {
+      let darkest = shell_mix(endpoint, 0x000000FFL, ST_PAPER_GRAIN_MAX_ALPHA.to_double() / 255.0)
+      for bg in [endpoint, darkest] {
+        let dim = sidebar_dimmed_ink(dark, true)
+        let dim_opacity = (dim & 0xFFL).to_double() / 255.0
+        debug_assert(ui::contrast_ratio(shell_mix(bg, dim, dim_opacity), bg) >= 4.5, "workspace and New Tab text")
+        debug_assert(ui::contrast_ratio(quiet, bg) >= 3.0, "sidebar navigation icons")
+        for wash in [rest, address_hover, favorite_hover] {
+          let wash_opacity = (wash & 0xFFL).to_double() / 255.0
+          let face = shell_mix(bg, wash, wash_opacity)
+          let text = shell_mix(face, ink, (ink & 0xFFL).to_double() / 255.0)
+          if wash != favorite_hover {
+            debug_assert(ui::contrast_ratio(shell_mix(face, dim, dim_opacity), face) >= 4.5, "empty address text")
+          }
+          debug_assert(ui::contrast_ratio(text, face) >= 4.5, "address and Essentials text on the textured wash")
+          debug_assert(ui::contrast_ratio(quiet, face) >= 3.0, "address and Essentials icons on the textured wash")
+        }
+      }
+    }
+  }
+}
+
+test "sidebar grain covers and clips partial tiles while resizing" {
+  let min_width = shell_sidebar_min_width(inset=0.0)
+  let max_width = shell_sidebar_max_width(1200.0, inset=0.0)
+  for paper in [true, false] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.box(fn(grain : view::View) {
+        st_grain_tiles(grain, fn() {
+          let _ = root.laid_size_told()
+          root.laid_size()
+        }, fn() { 1.0 }, paper=paper)
+      })
+    }, w=300.0, h=701.0, scale=1.0, fanout_limit=64)
+    for w in [300.0, 240.0, 320.0, min_width, max_width, 300.0] {
+      for h in [701.0, 467.0] {
+        t.resize(w, h)
+        t.draw()
+        let images = t.drawn_images()
+        let clips = t.drawn_image_clips()
+        for p in [(w - 1.0, 100.0), (100.0, h - 1.0), (w - 1.0, h - 1.0)] {
+          let (x, y) = p
+          let mut count = 0
+          for i, image in images {
+            if image[0] <= x && x < image[0] + image[2] &&
+               image[1] <= y && y < image[1] + image[3] {
+              debug_assert(clips[i].0 == (0.0, 0.0, w, h), "grain is clipped to the sidebar")
+              count += 1
+            }
+          }
+          debug_assert(count == 1, "one grain tile covers the partial edge at \{w} × \{h}")
+        }
+      }
+    }
+  }
+}

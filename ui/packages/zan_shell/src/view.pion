@@ -198,7 +198,8 @@ pub fn zan_store_to_shell_model(
         id: sp.id,
         name: sp.name,
         accent_rgba: accent,
-        theme,
+        // An empty set of points marks the automatic Paper appearance.
+        theme: if idx == 0 { proto::SpaceTheme::{ ..theme, points: [] } } else { theme },
       })
       idx = idx + 1
     }
@@ -208,7 +209,7 @@ pub fn zan_store_to_shell_model(
         id: "default",
         name: "Default",
         accent_rgba: accent,
-        theme,
+        theme: proto::SpaceTheme::{ ..theme, points: [] },
       })
     }
     out

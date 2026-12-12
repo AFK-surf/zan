@@ -7651,3 +7651,36 @@ test "Command Palette New Tab switches directly to newTab overlay without closin
     "Command Palette New Tab must NOT emit trailing overlayClose: " + calls.join(","),
   )
 }
+
+test "default sidebar Paper material with Essentials, Pinned, Split View pair, and Today tabs passes Apple UI gates in light and dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      let dm = if dark { "true" } else { "false" }
+      let store = SidebarStore::new(9812, fn(_, _) { () }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"win-paper-split\",\"darkMode\":" + dm +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":101,\"activeUrl\":\"https://docs.example.com/guide\",\"canGoBack\":true,\"canGoForward\":false," +
+        "\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}]," +
+        "\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Mail\",\"url\":\"https://mail.example.com/\"},{\"id\":\"fav-2\",\"title\":\"Calendar\",\"url\":\"https://cal.example.com/\"},{\"id\":\"fav-3\",\"title\":\"Linear\",\"url\":\"https://linear.example.com/\"}]," +
+        "\"folders\":[]," +
+        "\"tabs\":[" +
+        "{\"id\":10,\"title\":\"Roadmap\",\"url\":\"https://roadmap.example.com/\",\"spaceId\":\"sp-work\",\"pinned\":true}," +
+        "{\"id\":101,\"title\":\"Docs Guide\",\"url\":\"https://docs.example.com/guide\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-pair-1\"}," +
+        "{\"id\":102,\"title\":\"API Ref\",\"url\":\"https://api.example.com/ref\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-pair-1\"}," +
+        "{\"id\":103,\"title\":\"Design Notes\",\"url\":\"https://notes.example.com/\",\"spaceId\":\"sp-work\"}" +
+        "]}",
+      ))
+      t.run_for(250.0)
+      debug_assert(t.drawn_images().length() >= 2, "default Paper space draws paper gradient and grain tiles")
+      lg::assert_apple_ui(t, label=if dark { "paper-split-dark" } else { "paper-split-light" })
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=if dark { "paper-split-shadow-dark" } else { "paper-split-shadow-light" })
+      // Hovering over the sidebar and split tab row stays contrast-clean.
+      let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Docs Guide").rect
+      t.move_to(lx + lw * 0.5, ly + lh * 0.5)
+      t.run_for(250.0)
+      debug_assert(t.contrast_faults().length() == 0, "paper split hover contrast_faults == 0")
+      t.dispose()
+    }
+  })
+}
