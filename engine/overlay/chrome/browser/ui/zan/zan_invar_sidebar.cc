@@ -1325,12 +1325,34 @@ bool ZanInvarSidebar::Init() {
   }
 
   constexpr char kKind[] = "sidebar";
-  surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
-                                 &GetHostVtable(), this);
+  // A Windows DLL that can fall back to opaque and say so gets a transparent
+  // card with antialiased corners; any other keeps the opaque one.
+  composed_ = false;
+#if BUILDFLAG(IS_WIN)
+  composited_corners_ = loader->HasCompositedSidebarSupport();
+#else
+  composited_corners_ = false;
+#endif
+  // A transparent attach that fails falls back, before any other surface is
+  // reclaimed, to main's opaque card with its hard region for good.
+  const auto attach_sidebar = [&] {
+    if (composited_corners_) {
+      const int32_t id = loader->attach_composited()(
+          kKind, sizeof(kKind) - 1, &GetHostVtable(), this,
+          &ZanInvarSidebar::OnComposedThunk);
+      if (id > 0) {
+        return id;
+      }
+      composited_corners_ = false;
+      composed_ = false;
+    }
+    return loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
+                            &GetHostVtable(), this);
+  };
+  surface_id_ = attach_sidebar();
   while (surface_id_ <= 0 && (ZanOverlayWidget::ReclaimOneHiddenOverlay() ||
                               ZanToastWidget::ReclaimOneToast())) {
-    surface_id_ = loader->attach()(kKind, sizeof(kKind) - 1, /*clear_bg=*/0,
-                                   &GetHostVtable(), this);
+    surface_id_ = attach_sidebar();
   }
   if (surface_id_ <= 0) {
     LOG(ERROR) << "[zan-invar] zan_invar_attach failed for window "
@@ -1453,6 +1475,10 @@ bool ZanInvarSidebar::Init() {
             weak_factory_.GetWeakPtr()));
   }
 
+  if (composited_corners_) {
+    loader->set_sidebar_corners()(surface_id_, flyout_top_corner_radius_dip_,
+                                  flyout_bottom_corner_radius_dip_);
+  }
   snapshot_gate_.Reset();
   loader->set_insets()(surface_id_, top_inset_, leading_inset_);
   SyncAllOpenTabFavicons();
@@ -1536,16 +1562,10 @@ void ZanInvarSidebar::OnHostBoundsChanged() {
   }
   void* native_view = ZanInvarLoader::Get()->native_view()(surface_id_);
   if (native_view) {
-    const bool flyout_layout = shell_view_ && shell_view_->flyout_layout_active();
-    const bool flyout_active =
-        flyout_layout ||
-        (state_controller_ && state_controller_->IsCollapsed()) ||
-        flyout_top_corner_radius_dip_ > 0 ||
-        flyout_bottom_corner_radius_dip_ > 0;
     SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
                                       flyout_top_corner_radius_dip_,
                                       flyout_bottom_corner_radius_dip_,
-                                      flyout_active);
+                                      FlyoutActive(), composed_);
 #if BUILDFLAG(IS_WIN)
     const bool using_tex = shell_view_ && shell_view_->IsUsingTextureHost();
     if (!using_tex) {
@@ -1571,7 +1591,37 @@ void ZanInvarSidebar::SetFlyoutCornerRadii(int top_radius_dip,
   }
   flyout_top_corner_radius_dip_ = clamped_top;
   flyout_bottom_corner_radius_dip_ = clamped_bottom;
+  if (composited_corners_ && surface_id_ > 0 &&
+      ZanInvarLoader::Get()->is_loaded()) {
+    ZanInvarLoader::Get()->set_sidebar_corners()(surface_id_, clamped_top,
+                                                 clamped_bottom);
+  }
   OnHostBoundsChanged();
+}
+
+bool ZanInvarSidebar::FlyoutActive() const {
+  return (shell_view_ && shell_view_->flyout_layout_active()) ||
+         (state_controller_ && state_controller_->IsCollapsed()) ||
+         flyout_top_corner_radius_dip_ > 0 ||
+         flyout_bottom_corner_radius_dip_ > 0;
+}
+
+void ZanInvarSidebar::OnComposed(bool composed) {
+  if (!composited_corners_ || composed_ == composed) {
+    return;
+  }
+  composed_ = composed;
+  // Only the region: no snapshot or other call back into the DLL mid-frame.
+  void* native_view =
+      attached_to_host_view_ && host_view_ && surface_id_ > 0
+          ? ZanInvarLoader::Get()->native_view()(surface_id_)
+          : nullptr;
+  if (native_view) {
+    SyncInvarNativeViewBoundsPlatform(host_view_, native_view,
+                                      flyout_top_corner_radius_dip_,
+                                      flyout_bottom_corner_radius_dip_,
+                                      FlyoutActive(), composed_);
+  }
 }
 
 // static
@@ -2431,6 +2481,15 @@ void ZanInvarSidebar::OnUnhandledKeyThunk(void* host_ctx,
     return;
   }
   static_cast<ZanInvarSidebar*>(host_ctx)->HandleUnhandledKey(key_code, mods);
+}
+
+// static
+void ZanInvarSidebar::OnComposedThunk(void* host_ctx,
+                                      int32_t /*surface_id*/,
+                                      int32_t composed) {
+  if (host_ctx) {
+    static_cast<ZanInvarSidebar*>(host_ctx)->OnComposed(composed != 0);
+  }
 }
 
 void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
@@ -4651,6 +4710,8 @@ void ZanInvarSidebar::DetachSurface() {
     }
     surface_id_ = -1;
   }
+  composited_corners_ = false;
+  composed_ = false;
 }
 
 }  // namespace zan

@@ -2,6 +2,7 @@
 // (`--no-main --emit-cdylib`), bridged by `src/zan_invar_bridge.c`.
 
 import "host"
+import "hostapi"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -27,6 +28,8 @@ extern "C" fn c_zan_bridge_set_drag_rect(
 
 extern "C" fn c_zan_bridge_discard_ime(surface_id : Int) -> Unit = "zan_bridge_discard_ime"
 
+extern "C" fn c_zan_bridge_composed(surface_id : Int, composed : Int) -> Unit = "zan_bridge_composed"
+
 pub fn zan_discard_surface_ime(surface_id : Int) -> Unit {
   c_zan_bridge_discard_ime(surface_id)
 }
@@ -37,6 +40,7 @@ let stores_by_wid : Map[Int, SidebarStore] = Map::new()
 let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
 let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
 let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
+let composed_hooks_by_wid : Map[Int, Int] = Map::new()
 
 fn build_tex_probe_view(root : view::View, pattern : signals::Signal[String]) -> Unit {
   let probe_color = fn(expected : Int64) -> Int64 {
@@ -240,14 +244,36 @@ fn register_attached_surface(wid : Int, kind : String) -> Unit {
   }
 }
 
+/// A surface attached transparent with an opaque fallback (`clear_bg` 2) says, in its own frame's `on_before_frame`
+/// and before that frame is drawn, whether it is composed: the host's window region and the store's corners follow.
+fn watch_composed(wid : Int) -> Unit {
+  guard stores_by_wid.get(wid) is Some(store) else { return }
+  let said : signals::Ref[Int] = signals::ref_new(-1)
+  composed_hooks_by_wid[wid] = ui::on_before_frame(fn() -> Unit {
+    if ui::current_window_id() != wid {
+      return
+    }
+    let now = if hostapi::render_composed(wid) { 1 } else { 0 }
+    if now == said.v {
+      return
+    }
+    said.v = now
+    c_zan_bridge_composed(wid, now)
+    store.composed.set(now == 1)
+  })
+}
+
 pub extern "C" fn zan_pion_attach(kind_cstr : Ptr, clear_bg : Int) -> Int {
   ensure_embed_started()
   let kind = cstr_to_str(kind_cstr)
-  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0)
+  let wid = ui::embed_attach(ptr_null(), kind, clear_bg=clear_bg != 0, opaque_fallback=clear_bg == 2)
   if wid <= 0 {
     return -1
   }
   register_attached_surface(wid, kind)
+  if clear_bg == 2 {
+    watch_composed(wid)
+  }
   wid
 }
 
@@ -360,7 +386,24 @@ pub extern "C" fn zan_pion_set_insets(
   }
 }
 
+pub extern "C" fn zan_pion_set_sidebar_corners(surface_id : Int, top_dip : Int, bottom_dip : Int) -> Unit {
+  match stores_by_wid.get(surface_id) {
+    Some(store) =>
+      ui::in_window(surface_id, fn() -> Unit {
+        store.flyout_radii.set((top_dip.to_double(), bottom_dip.to_double()))
+      })
+    None => ()
+  }
+}
+
 pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
+  match composed_hooks_by_wid.get(surface_id) {
+    Some(hook) => {
+      ui::remove_before_frame(hook)
+      composed_hooks_by_wid.remove(surface_id)
+    }
+    None => ()
+  }
   diagnostic_detach(surface_id)
   ui::embed_detach(surface_id)
   stores_by_wid.remove(surface_id)

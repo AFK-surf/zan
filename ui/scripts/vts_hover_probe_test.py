@@ -577,8 +577,12 @@ def run_flyout_region_probe(td: pathlib.Path, sanitize: list[str]) -> None:
       1) Asymmetric top/bottom trailing radii (LTR & RTL) produce distinct top/bottom
          rounded region calls without GDI leaks;
       2) Failed unclip (`SetWindowRgn(child, nullptr, TRUE) == 0`) keeps cache dirty so
-         the next sync retries and clears cleanly."""
+         the next sync retries and clears cleanly;
+      3) A transparent child's coverage region (`zan_win_flyout_region.h`) keeps exactly the
+         pixels each quarter circle touches at radii 1..40 px, leaves the outer corner pixel
+         out, and switching opaque <-> transparent at the same size reshapes the window."""
     win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
+    region_h = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
     body = win_src[win_src.index("struct FlyoutRgnState"):win_src.index("void PositionChildHwnd")]
     probe = r'''
 #include <algorithm>
@@ -622,10 +626,12 @@ static int g_set_rgn_calls = 0;
 static int g_fail_next_unclip = 0;
 static HRGN g_window_rgn = nullptr;
 static std::vector<std::pair<int, int>> g_round_radii;
+static std::vector<MockRgn> g_rects;
 
 HRGN CreateRectRgn(int l, int t, int r, int b) {
   auto* g = new MockRgn{g_next_id++, false, false, 1, l, t, r, b, 0, 0};
   g_rgns.push_back(g);
+  g_rects.push_back(*g);
   return g;
 }
 HRGN CreateRoundRectRgn(int l, int t, int r, int b, int w, int h) {
@@ -660,36 +666,76 @@ int SetWindowRgn(HWND /*child*/, HRGN rgn, BOOL /*redraw*/) {
   return 1;
 }
 
-''' + body + r'''
+''' + region_h + body + r'''
+
+// Whether pixel (x, row) of a top-left corner of radius r touches the quarter disc centred on (r, r).
+static bool Touches(int r, int x, int row) {
+  const double dx = std::max(0.0, static_cast<double>(r - (x + 1)));
+  const double dy = std::max(0.0, static_cast<double>(r - (row + 1)));
+  return dx * dx + dy * dy < static_cast<double>(r) * r;
+}
 
 int main() {
   HWND child = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
   // 1) LTR asymmetric top=18px, bottom=9px (e.g. 12/6 DIP @ 150% DPI):
   g_round_radii.clear();
-  SyncChildFlyoutRegion(child, 360, 1000, 18, 9, /*is_rtl=*/false);
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 9, /*is_rtl=*/false, /*coverage=*/false);
   assert(g_set_rgn_calls == 1 && g_window_rgn != nullptr);
   assert(g_round_radii.size() == 2 && g_round_radii[0].first == 18 && g_round_radii[1].first == 9);
 
   // Cache hit: identical asymmetric state does not recreate HRGN.
-  SyncChildFlyoutRegion(child, 360, 1000, 18, 9, /*is_rtl=*/false);
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 9, /*is_rtl=*/false, /*coverage=*/false);
   assert(g_set_rgn_calls == 1);
 
   // Changing bottom radius alone invalidates cache and updates HRGN.
   g_round_radii.clear();
-  SyncChildFlyoutRegion(child, 360, 1000, 18, 18, /*is_rtl=*/false);
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 18, /*is_rtl=*/false, /*coverage=*/false);
   assert(g_set_rgn_calls == 2 && g_round_radii.size() == 2 && g_round_radii[1].first == 18);
 
   // RTL asymmetric top=18px, bottom=0px (only top rounded -> 1 roundrect call + 1 rect call):
   g_round_radii.clear();
-  SyncChildFlyoutRegion(child, 360, 1000, 18, 0, /*is_rtl=*/true);
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 0, /*is_rtl=*/true, /*coverage=*/false);
   assert(g_set_rgn_calls == 3 && g_round_radii.size() == 1 && g_round_radii[0].first == 18);
 
   // Failed unclip retains cache so the next call retries and succeeds:
   g_fail_next_unclip = 1;
-  SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/true);
+  SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/true, /*coverage=*/false);
   assert(g_set_rgn_calls == 4 && g_window_rgn != nullptr);
-  SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/true);
+  SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/true, /*coverage=*/false);
   assert(g_set_rgn_calls == 5 && g_window_rgn == nullptr);
+
+  // 3) Coverage halves: one rect below the arc rows plus one span per row, each span starting at the first pixel the
+  //    quarter circle touches (mirrored on the right), the outer corner pixel never kept.
+  for (int r = 1; r <= 40; ++r) {
+    for (int top = 1; top >= 0; --top) {
+      g_rects.clear();
+      HRGN half = ZanFlyoutRegionHalf(200, 0, 100, r, top, 1);
+      assert(half && static_cast<int>(g_rects.size()) == r + 1);
+      assert(g_rects[0].l == 0 && g_rects[0].r == 200);
+      assert(top ? (g_rects[0].t == r && g_rects[0].b == 100) : (g_rects[0].t == 0 && g_rects[0].b == 100 - r));
+      for (int row = 0; row < r; ++row) {
+        const MockRgn& span = g_rects[row + 1];
+        int want = 0;
+        while (!Touches(r, want, row)) {
+          ++want;
+        }
+        assert(span.l == want && span.r == 200 - want && span.b == span.t + 1);
+        assert(span.t == (top ? row : 100 - row - 1));
+      }
+          assert(r < 4 || g_rects[1].l > 0);  // (the corner pixel touches the disc while r < sqrt 2 / (sqrt 2 - 1), about 3.4)
+      DeleteObject(half);
+    }
+  }
+  // Opaque -> transparent -> opaque at one size: each switch sets a new region, the same state does not.
+  const int calls_before = g_set_rgn_calls;
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 18, /*is_rtl=*/false, /*coverage=*/false);
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 18, /*is_rtl=*/false, /*coverage=*/true);
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 18, /*is_rtl=*/false, /*coverage=*/true);
+  assert(g_set_rgn_calls == calls_before + 2);
+  SyncChildFlyoutRegion(child, 360, 1000, 18, 18, /*is_rtl=*/false, /*coverage=*/false);
+  assert(g_set_rgn_calls == calls_before + 3);
+  SyncChildFlyoutRegion(child, 360, 1000, 0, 0, /*is_rtl=*/false, /*coverage=*/true);
+  assert(g_set_rgn_calls == calls_before + 4 && g_window_rgn == nullptr);
 
   // Every allocated HRGN must be cleanly deleted (zero GDI leaks).
   for (MockRgn* g : g_rgns) {
@@ -704,6 +750,123 @@ int main() {
     src.write_text(probe, encoding="utf-8")
     subprocess.run(
         [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, str(src), "-o", str(exe)],
+        check=True,
+    )
+    subprocess.run([str(exe)], check=True)
+
+
+def run_sidebar_attach_fallback_probe(td: pathlib.Path, sanitize: list[str]) -> None:
+    """Compile production `ZanInvarSidebar::Init`'s attach step from `zan_invar_sidebar.cc` against a mock loader:
+      1) a DLL with both composited exports attaches transparent once;
+      2) a transparent attach that fails falls back to main's opaque attach (clear_bg 0) before any overlay or toast
+         is reclaimed, and leaves the composited state cleared, so the card keeps main's hard region;
+      3) after such a fallback, reclaiming never retries the transparent attach;
+      4) an old DLL (no composited exports) only ever attaches opaque."""
+    src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_sidebar.cc").read_text(encoding="utf-8")
+    start = src.index('  constexpr char kKind[] = "sidebar";')
+    body = src[start:src.index("  if (surface_id_ <= 0) {", start)]
+    probe = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#define BUILDFLAG(flag) BUILDFLAG_##flag
+#define BUILDFLAG_IS_WIN 1
+
+struct ZanInvarHostVtable {};
+typedef void (*zan_invar_composed_fn)(void*, int32_t, int32_t);
+
+struct MockLoader {
+  bool support = false;
+  int32_t composited_rc = -1;
+  std::vector<int32_t> plain_rcs;
+  int reclaims = 0;
+  std::vector<std::string> calls{};
+  bool HasCompositedSidebarSupport() const { return support; }
+  static int32_t AttachComposited(const char*, uint32_t, const ZanInvarHostVtable*, void*, zan_invar_composed_fn fn);
+  static int32_t Attach(const char*, uint32_t, int32_t clear_bg, const ZanInvarHostVtable*, void*);
+  auto attach_composited() { return &AttachComposited; }
+  auto attach() { return &Attach; }
+};
+static MockLoader* g;
+int32_t MockLoader::AttachComposited(const char*, uint32_t, const ZanInvarHostVtable*, void*, zan_invar_composed_fn fn) {
+  assert(fn);
+  g->calls.push_back("composited");
+  return g->composited_rc;
+}
+int32_t MockLoader::Attach(const char*, uint32_t, int32_t clear_bg, const ZanInvarHostVtable*, void*) {
+  assert(clear_bg == 0);
+  g->calls.push_back("opaque");
+  const int32_t rc = g->plain_rcs.empty() ? -1 : g->plain_rcs.front();
+  if (!g->plain_rcs.empty()) g->plain_rcs.erase(g->plain_rcs.begin());
+  return rc;
+}
+struct ZanOverlayWidget {
+  static bool ReclaimOneHiddenOverlay() {
+    g->calls.push_back("reclaim");
+    return g->reclaims-- > 0;
+  }
+};
+struct ZanToastWidget {
+  static bool ReclaimOneToast() { return false; }
+};
+
+struct ZanInvarSidebar {
+  int32_t surface_id_ = -1;
+  bool composited_corners_ = false;
+  bool composed_ = true;
+  static const ZanInvarHostVtable& GetHostVtable() {
+    static ZanInvarHostVtable vt;
+    return vt;
+  }
+  static void OnComposedThunk(void*, int32_t, int32_t) {}
+  void Attach(MockLoader* loader) {
+''' + body + r'''
+  }
+};
+
+static ZanInvarSidebar Run(MockLoader& loader) {
+  g = &loader;
+  ZanInvarSidebar s;
+  s.Attach(&loader);
+  return s;
+}
+
+int main() {
+  using V = std::vector<std::string>;
+  {  // 1) transparent
+    MockLoader l{.support = true, .composited_rc = 7, .plain_rcs = {5}};
+    auto s = Run(l);
+    assert(s.surface_id_ == 7 && s.composited_corners_ && !s.composed_ && l.calls == V{"composited"});
+  }
+  {  // 2) transparent attach fails: opaque at once, nothing reclaimed, main's region
+    MockLoader l{.support = true, .composited_rc = -1, .plain_rcs = {5}, .reclaims = 1};
+    auto s = Run(l);
+    assert(s.surface_id_ == 5 && !s.composited_corners_ && !s.composed_);
+    assert((l.calls == V{"composited", "opaque"}));
+  }
+  {  // 3) both fail: reclaim, then opaque again, never transparent again
+    MockLoader l{.support = true, .composited_rc = -1, .plain_rcs = {-1, 6}, .reclaims = 1};
+    auto s = Run(l);
+    assert(s.surface_id_ == 6 && !s.composited_corners_);
+    assert((l.calls == V{"composited", "opaque", "reclaim", "opaque"}));
+  }
+  {  // 4) old DLL
+    MockLoader l{.support = false, .composited_rc = 7, .plain_rcs = {4}};
+    auto s = Run(l);
+    assert(s.surface_id_ == 4 && !s.composited_corners_ && l.calls == V{"opaque"});
+  }
+  std::puts("SIDEBAR_ATTACH_FALLBACK_OK");
+  return 0;
+}
+'''
+    src_path = td / "sidebar_attach_fallback_probe.cc"
+    exe = td / f"sidebar_attach_fallback_probe{EXE_EXT}"
+    src_path.write_text(probe, encoding="utf-8")
+    subprocess.run(
+        [CXX, "-std=c++20", "-Wall", "-Wextra", "-Werror", *sanitize, str(src_path), "-o", str(exe)],
         check=True,
     )
     subprocess.run([str(exe)], check=True)
@@ -1102,7 +1265,8 @@ def run_child_hwnd_serializer_probe(td: pathlib.Path, sanitize: list[str]) -> No
          and 0 leaked ChildFlyoutRegions / ChildHwndStates entries;
       7) NotifyMemberWindowRaisedPlatform while flyout is in-flight queues force_raise."""
     win_src = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_invar_view_win.cc").read_text(encoding="utf-8")
-    rgn_part = win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
+    rgn_part = (ROOT / "engine/overlay/chrome/browser/ui/zan/zan_win_flyout_region.h").read_text(encoding="utf-8")
+    rgn_part += win_src[win_src.index("struct FlyoutRgnState"):win_src.index("std::map<uintptr_t, ForwardedChildKeyTracker>")]
     pos_part = win_src[win_src.rindex("void PositionChildHwnd(views::NativeViewHost* host,"):win_src.index("void SyncInvarNativeViewBoundsPlatform")]
     detach_part = win_src[win_src.index("void DetachInvarNativeViewPlatform("):win_src.index("void FocusInvarNativeViewPlatform(")]
     probe = r'''
@@ -2971,12 +3135,13 @@ def main() -> int:
             subprocess.run(cmd, check=True)
             subprocess.run([str(exe)], check=True)
         run_flyout_region_probe(td_path, sanitize)
+        run_sidebar_attach_fallback_probe(td_path, sanitize)
         run_post_layout_radii_timing_probe(td_path, sanitize)
         run_child_hwnd_serializer_probe(td_path, sanitize)
         run_input_subclass_probe(td_path, sanitize)
         run_zen_curve_continuity_probe(td_path, sanitize)
         run_toggle_sidebar_probe(td_path, sanitize)
-    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar)")
+    print("VTS_HOVER_PROBE_TEST_PASS (mac_cocoa + win_aura, hover_off, drag_reject, lock_arbitration, asymmetric_flyout_rgn, sidebar_attach_fallback, post_layout_radii, child_hwnd_serializer, input_subclass, zen_curve_continuity, toggle_sidebar)")
     return 0
 
 

@@ -1,0 +1,61 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn card_root(t : ui::Tester, id : view::NodeId) -> Option[view::Drawn] {
+  for d in t.drawn() {
+    if d.id == id {
+      return Some(d)
+    }
+  }
+  None
+}
+
+test "Windows flyout card: corners only while composed, as the host gives them; square when docked or drawn opaque" {
+  with_zan_test_globals(fn() {
+    let store = SidebarStore::new(5311, fn(_, _) { () }, fn(_, _, _, _) { () })
+    store.apply_snapshot(parse_snapshot_json(
+      "{\"activeProfileId\":\"Default\",\"activeTabId\":1,\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\"}]}",
+    ))
+    let root_id : signals::Ref[Option[view::NodeId]] = signals::ref_new(None)
+    // (`corners_held=false`: the card keeps the radii and row insets its window region cut on main; only how its edge
+    // is drawn changes here, so the corner ladder of the rows in it is not this test's matter)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      root_id.v = Some(root.id())
+      build_sidebar_view(root, store)
+    }, w=240.0, h=720.0, platform=3, theme=lg::ui_theme, fanout_limit=64, corners_held=false)
+    t.run_for(200.0)
+    guard root_id.v is Some(id) else {
+      debug_assert(false, "the sidebar was built")
+      return
+    }
+    let look = fn(label : String) -> (Option[(Double, Double, Double, Double)], Bool) {
+      t.draw()
+      t.run_for(50.0)
+      match card_root(t, id) {
+        Some(d) => {
+          debug_assert(d.w == 240.0 && d.h == 720.0 && (d.ground & 0xFFL) == 0xFFL, label + ": the card is opaque, whole")
+          (d.corners, d.clips)
+        }
+        None => {
+          debug_assert(false, label + ": the card was drawn")
+          (None, false)
+        }
+      }
+    }
+    // Opaque fallback (or an old host): never rounded, whatever radii it was given.
+    store.flyout_radii.set((12.0, 12.0))
+    debug_assert(look("opaque") == (None, false), "opaque: square, its window region rounds it")
+    store.composed.set(true)
+    debug_assert(look("composed") == (Some((12.0, 12.0, 12.0, 12.0)), true), "composed: rounded and clipped")
+    store.flyout_radii.set((12.0, 0.0))
+    debug_assert(look("top only") == (Some((12.0, 12.0, 0.0, 0.0)), true), "top radius alone")
+    store.flyout_radii.set((0.0, 0.0))
+    debug_assert(look("docked") == (None, false), "docked: square, no clip")
+    store.flyout_radii.set((12.0, 12.0))
+    store.composed.set(false)
+    debug_assert(look("back to opaque") == (None, false), "DirectComposition lost: square again")
+    t.dispose()
+  })
+}

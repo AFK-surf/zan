@@ -12,6 +12,12 @@
 //    `"Top Address Toolbar: Hidden"` -> `IUIAutomationInvokePattern::Invoke`
 //    triggers `setTopToolbarVisible`!).
 // 5. Safe detach order (`SW_HIDE` + `SetParent(HWND_MESSAGE)` + `detach`).
+// `--sidebar-corners`: the floating sidebar card's top-left corner on the
+// screen over two parent colors, shaped as the browser shapes it
+// (`zan_win_flyout_region.h`): main's opaque card with a hard region, the
+// transparent card, docked, and one attached while DirectComposition is
+// unavailable that returns to transparency once it is back. With a shots dir it
+// also writes each stage over each parent color as a BMP of its own window.
 
 #define UNICODE
 #define _UNICODE
@@ -27,6 +33,7 @@
 #include <string.h>
 
 #include "zan_invar_abi.h"
+#include "zan_win_flyout_region.h"
 
 static int g_nav_count = 0;
 static int g_close_count = 0;
@@ -241,8 +248,296 @@ static int pred_uia_ready(void* ctx) {
   return 1;
 }
 
+// ---- --sidebar-corners ----
+
+#define CARD_W 232
+#define CARD_H 290
+#define CARD_R_DIP 12
+
+static const COLORREF kParentColors[2] = {RGB(200, 32, 56), RGB(32, 88, 208)};
+static HWND g_card = NULL;
+static int g_card_r = 0;          // the region's radius (px), 0 docked
+static int g_composed_said[8];
+static int g_composed_n = 0;
+
+// The browser's region: both halves, hard (opaque card) or coverage (transparent card).
+static void card_region(HWND child, int r, int coverage) {
+  if (r <= 0) {
+    SetWindowRgn(child, NULL, TRUE);
+    return;
+  }
+  HRGN top = ZanFlyoutRegionHalf(CARD_W, 0, CARD_H / 2, r, 1, coverage);
+  HRGN bottom = ZanFlyoutRegionHalf(CARD_W, CARD_H / 2, CARD_H, r, 0, coverage);
+  if (top && bottom && CombineRgn(top, top, bottom, RGN_OR) != ERROR &&
+      SetWindowRgn(child, top, TRUE)) {
+    top = NULL;
+  }
+  if (top) DeleteObject(top);
+  if (bottom) DeleteObject(bottom);
+}
+
+// As ZanInvarSidebar::OnComposed: inside the card's frame, before it is drawn.
+static void on_card_composed(void* host_ctx, int32_t sid, int32_t composed) {
+  (void)host_ctx;
+  (void)sid;
+  if (g_composed_n < 8) g_composed_said[g_composed_n] = composed;
+  g_composed_n++;
+  if (g_card) card_region(g_card, g_card_r, composed);
+}
+
+static int pred_composed_said(void* ctx) {
+  return g_composed_n >= *(const int*)ctx;
+}
+
+typedef struct {
+  int partial;         // corner pixels the parent shows through in part
+  int exterior_bg;     // the outer corner pixel is the parent's color, both times
+  int exterior_card;   // the outer corner pixel is the card's own over each parent color (docked: square; the
+                       // card's paper texture varies by a few levels from pixel to pixel)
+  int interior_same;   // the pixel at (r-1, r-1) is the card's alone, both times
+  int interior_known;  // ... and the card color main's opaque card showed there (not a black or empty frame)
+  int hit_parent;      // a click at the outer corner pixel reaches the parent
+  int hit_outer_card;  // ... or the card's own HWND (docked)
+  int hit_card;        // a click at (r/2, r/2) reaches the card's own HWND
+  COLORREF interior;
+} CornerLook;
+
+// The card's color at (r-1, r-1) as main's opaque card draws it ("before"); 0xFFFFFFFF until then.
+static COLORREF g_card_color = 0xFFFFFFFFu;
+
+static int near_color(COLORREF a, COLORREF b) {
+  return abs((int)GetRValue(a) - (int)GetRValue(b)) <= 8 && abs((int)GetGValue(a) - (int)GetGValue(b)) <= 8 &&
+         abs((int)GetBValue(a) - (int)GetBValue(b)) <= 8;
+}
+
+// Where --sidebar-corners writes what the screen shows of its own parent's client area, one 24-bit BMP per stage
+// and parent color (NULL: none written).
+static const char* g_shots_dir = NULL;
+
+static void save_client_bmp(HDC screen, HWND parent, const char* label, int phase) {
+  if (!g_shots_dir) return;
+  RECT rc;
+  POINT at = {0, 0};
+  if (!GetClientRect(parent, &rc) || !ClientToScreen(parent, &at)) return;
+  const int w = rc.right, h = rc.bottom, stride = ((w * 3) + 3) & ~3;
+  HDC mem = CreateCompatibleDC(screen);
+  BITMAPINFO bi = {0};
+  bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+  bi.bmiHeader.biWidth = w;
+  bi.bmiHeader.biHeight = h;  // (bottom-up, as a BMP file keeps it)
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 24;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* bits = NULL;
+  HBITMAP dib = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+  if (dib && bits) {
+    HGDIOBJ old = SelectObject(mem, dib);
+    BitBlt(mem, 0, 0, w, h, screen, at.x, at.y, SRCCOPY | CAPTUREBLT);
+    SelectObject(mem, old);
+    GdiFlush();
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%s\\%s-%s.bmp", g_shots_dir, label, phase ? "blue" : "red");
+    FILE* f = fopen(path, "wb");
+    if (f) {
+      BITMAPFILEHEADER fh = {0};
+      fh.bfType = 0x4D42;
+      fh.bfOffBits = sizeof(fh) + sizeof(bi.bmiHeader);
+      fh.bfSize = fh.bfOffBits + (DWORD)(stride * h);
+      fwrite(&fh, sizeof(fh), 1, f);
+      fwrite(&bi.bmiHeader, sizeof(bi.bmiHeader), 1, f);
+      fwrite(bits, (size_t)stride * (size_t)h, 1, f);
+      fclose(f);
+      printf("[corner] wrote %s (%dx%d, Windows screen pixels of the smoke's own window)\n", path, w, h);
+    }
+  }
+  if (dib) DeleteObject(dib);
+  if (mem) DeleteDC(mem);
+}
+
+// The r x r top-left corner over each parent color: how much of the parent shows through each pixel (percent).
+static CornerLook sample_corner(const char* label, HWND parent, int r, zan_invar_tick_fn tick) {
+  static COLORREF px[2][64 * 64];
+  CornerLook look = {0};
+  POINT origin = {0, 0};
+  ClientToScreen(g_card, &origin);
+  if (r > 64) r = 64;
+  for (int phase = 0; phase < 2; ++phase) {
+    HBRUSH brush = CreateSolidBrush(kParentColors[phase]);
+    SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, (LONG_PTR)brush);
+    RedrawWindow(parent, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+    for (int frame = 0; frame < 6; ++frame) {
+      tick();
+      pump_ms(40);
+    }
+    HDC screen = GetDC(NULL);
+    for (int y = 0; y < r; ++y)
+      for (int x = 0; x < r; ++x) px[phase][y * r + x] = GetPixel(screen, origin.x + x, origin.y + y);
+    save_client_bmp(screen, parent, label, phase);
+    ReleaseDC(NULL, screen);
+    SetClassLongPtrW(parent, GCLP_HBRBACKGROUND, 0);
+    DeleteObject(brush);
+  }
+  const int span = GetRValue(kParentColors[0]) - GetRValue(kParentColors[1]);
+  printf("[corner] %s r=%d: parent showing through, percent per pixel\n", label, r);
+  for (int y = 0; y < r; ++y) {
+    printf("[corner] %s", label);
+    for (int x = 0; x < r; ++x) {
+      const int shown = GetRValue(px[0][y * r + x]) - GetRValue(px[1][y * r + x]);
+      const int pct = (shown * 100 + span / 2) / span;
+      if (pct > 10 && pct < 90) look.partial++;
+      printf(" %3d", pct);
+    }
+    printf("\n");
+  }
+  const COLORREF in0 = px[0][r * r - 1], in1 = px[1][r * r - 1];
+  look.exterior_bg = px[0][0] == kParentColors[0] && px[1][0] == kParentColors[1];
+  look.exterior_card = near_color(px[0][0], in0) && near_color(px[1][0], in1);
+  look.interior = in0;
+  look.interior_same = in0 == in1;
+  if (g_card_color == 0xFFFFFFFFu) {
+    // (main's card: neither parent color, not black)
+    const int lit = GetRValue(in0) + GetGValue(in0) + GetBValue(in0) > 120;
+    if (look.interior_same && lit && !near_color(in0, kParentColors[0]) && !near_color(in0, kParentColors[1]))
+      g_card_color = in0;
+  }
+  look.interior_known = g_card_color != 0xFFFFFFFFu && near_color(in0, g_card_color) && near_color(in1, g_card_color);
+  POINT outer = origin;
+  POINT inner = {origin.x + r / 2, origin.y + r / 2};
+  HWND at_outer = WindowFromPoint(outer);
+  HWND at_inner = WindowFromPoint(inner);
+  look.hit_parent = at_outer == parent;
+  look.hit_outer_card = at_outer == g_card;
+  look.hit_card = at_inner == g_card;
+  printf("[corner] %s: partial %d/%d, outer %06lx/%06lx, inner %06lx/%06lx (card %06lx), hit outer %p (parent %p), "
+         "hit inner %p (card %p)\n",
+         label, look.partial, r * r, (unsigned long)px[0][0], (unsigned long)px[1][0], (unsigned long)in0,
+         (unsigned long)in1, (unsigned long)g_card_color, (void*)at_outer, (void*)parent, (void*)at_inner,
+         (void*)g_card);
+  fflush(stdout);
+  return look;
+}
+
+static HWND place_card(HWND parent, HWND child) {
+  SetParent(child, parent);
+  if (GetParent(child) != parent) return NULL;
+  SetWindowPos(child, HWND_TOP, 32, 32, CARD_W, CARD_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  return child;
+}
+
+static void park_card(HWND child, int32_t sid, zan_invar_detach_fn detach) {
+  ShowWindow(child, SW_HIDE);
+  SetWindowRgn(child, NULL, FALSE);
+  SetParent(child, HWND_MESSAGE);
+  detach(sid);
+  g_card = NULL;
+  pump_ms(60);
+}
+
+// Every stage shows the same one tab (sidebar_card_corners_test.pion and the Tester 2x renders use it too), whole.
+static const char kCardSnapshot[] =
+    "{\"activeProfileId\":\"Default\",\"activeTabId\":1,"
+    "\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://alpha.test/\"}]}";
+
+static int run_sidebar_corners(HMODULE dll, const ZanInvarHostVtable* vt, zan_invar_attach_fn attach,
+                               zan_invar_native_view_fn view, zan_invar_push_snapshot_fn push,
+                               zan_invar_detach_fn detach, zan_invar_tick_fn tick,
+                               const wchar_t* host_class) {
+  zan_invar_attach_composited_fn attach_composited =
+      (zan_invar_attach_composited_fn)GetProcAddress(dll, "zan_invar_attach_composited");
+  zan_invar_set_sidebar_corners_fn corners =
+      (zan_invar_set_sidebar_corners_fn)GetProcAddress(dll, "zan_invar_set_sidebar_corners");
+  if (!attach_composited || !corners) {
+    fprintf(stderr, "FAIL: zan_invar_attach_composited / zan_invar_set_sidebar_corners not exported\n");
+    return 0;
+  }
+  HWND parent = CreateWindowExW(WS_EX_TOPMOST, host_class, L"Sidebar corners", WS_POPUP | WS_VISIBLE, 40, 40, 320,
+                                400, NULL, NULL, GetModuleHandleW(NULL), NULL);
+  if (!parent) return 0;
+  const UINT dpi = GetDpiForWindow(parent);
+  const int r = CARD_R_DIP * (int)dpi / 96;  // (rounded down, as the browser's coverage region is)
+  g_card_color = 0xFFFFFFFFu;
+  printf("[corner] Mock host, Windows %u DPI, card radius %d DIP = %d px\n", dpi, CARD_R_DIP, r);
+
+  // Before (main): opaque card, hard region.
+  int32_t sid = attach("sidebar", 7, 0, vt, NULL);
+  g_card = sid > 0 ? place_card(parent, (HWND)view(sid)) : NULL;
+  if (!g_card) return 0;
+  push(sid, kCardSnapshot, (uint32_t)strlen(kCardSnapshot));
+  card_region(g_card, r, 0);
+  CornerLook before = sample_corner("before", parent, r, tick);
+  park_card(g_card, sid, detach);
+
+  // After: transparent card; its first frame says composed before it is drawn.
+  g_composed_n = 0;
+  sid = attach_composited("sidebar", 7, vt, NULL, on_card_composed);
+  g_card = sid > 0 ? place_card(parent, (HWND)view(sid)) : NULL;
+  if (!g_card) return 0;
+  g_card_r = r;
+  card_region(g_card, r, 0);  // (composed unknown till its first frame: as the browser starts)
+  corners(sid, CARD_R_DIP, CARD_R_DIP);
+  push(sid, kCardSnapshot, (uint32_t)strlen(kCardSnapshot));
+  int one = 1;
+  pump_until(pred_composed_said, &one, 3000);
+  const int after_said = g_composed_n == 1 && g_composed_said[0] == 1;
+  CornerLook after = sample_corner("after", parent, r, tick);
+  // Docked: no radii, no region.
+  g_card_r = 0;
+  corners(sid, 0, 0);
+  card_region(g_card, 0, 1);
+  CornerLook docked = sample_corner("docked", parent, r, tick);
+  park_card(g_card, sid, detach);
+
+  // DirectComposition unavailable as it is attached: opaque, square inside the hard region; then back.
+  SetEnvironmentVariableW(L"MBUI_NO_DCOMP", L"1");
+  g_composed_n = 0;
+  sid = attach_composited("sidebar", 7, vt, NULL, on_card_composed);
+  g_card = sid > 0 ? place_card(parent, (HWND)view(sid)) : NULL;
+  if (!g_card) return 0;
+  g_card_r = r;
+  card_region(g_card, r, 0);
+  corners(sid, CARD_R_DIP, CARD_R_DIP);
+  push(sid, kCardSnapshot, (uint32_t)strlen(kCardSnapshot));
+  pump_until(pred_composed_said, &one, 3000);
+  const int fallback_said = g_composed_n == 1 && g_composed_said[0] == 0;
+  CornerLook fallback = sample_corner("fallback", parent, r, tick);
+  SetEnvironmentVariableW(L"MBUI_NO_DCOMP", NULL);
+  int two = 2;
+  pump_until(pred_composed_said, &two, 5000);
+  const int recovered_said = g_composed_n == 2 && g_composed_said[1] == 1;
+  CornerLook recovered = sample_corner("recovered", parent, r, tick);
+  park_card(g_card, sid, detach);
+  DestroyWindow(parent);
+
+  const int ok =
+      before.partial == 0 && before.exterior_bg && before.interior_known && before.hit_parent && before.hit_card &&
+      after_said && after.partial >= 3 && after.exterior_bg && after.interior_known && after.hit_parent &&
+      after.hit_card && docked.partial == 0 && docked.exterior_card && docked.interior_known &&
+      docked.hit_outer_card && docked.hit_card && fallback_said && fallback.partial == 0 && fallback.exterior_bg &&
+      fallback.interior_known && fallback.hit_parent && fallback.hit_card && recovered_said &&
+      recovered.partial >= 3 && recovered.exterior_bg && recovered.interior_known && recovered.hit_parent &&
+      recovered.hit_card;
+  printf("{\"ok\":%s,\"afterComposedSaid\":%s,\"fallbackOpaqueSaid\":%s,\"recoveredComposedSaid\":%s,"
+         "\"partial\":{\"before\":%d,\"after\":%d,\"docked\":%d,\"fallback\":%d,\"recovered\":%d}}\n",
+         ok ? "true" : "false", after_said ? "true" : "false", fallback_said ? "true" : "false",
+         recovered_said ? "true" : "false", before.partial, after.partial, docked.partial, fallback.partial,
+         recovered.partial);
+  return ok;
+}
+
 static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// What the page menu's child is sent as it goes away (a thread WH_CALLWNDPROC hook: nothing installed on it).
+static HWND g_watched;
+static int g_watch_seq, g_capture_lost_at, g_destroyed_at;
+static LRESULT CALLBACK watch_child(int code, WPARAM wp, LPARAM lp) {
+  const CWPSTRUCT* m = (const CWPSTRUCT*)lp;
+  if (code == HC_ACTION && m && m->hwnd == g_watched) {
+    if (m->message == WM_CAPTURECHANGED && !g_capture_lost_at) g_capture_lost_at = ++g_watch_seq;
+    if (m->message == WM_DESTROY && !g_destroyed_at) g_destroyed_at = ++g_watch_seq;
+  }
+  return CallNextHookEx(NULL, code, wp, lp);
 }
 
 static int menu_measured(void* ctx) {
@@ -283,19 +578,41 @@ static int check_page_menu(HWND owner, const ZanInvarHostVtable* vt,
   SendMessageW(child, WM_LBUTTONUP, 0, row);
   int ok = GetFocus() == owner && GetCapture() != child &&
            g_menu_activations == 1 && g_menu_target;
+  // Pressed and not released as the menu goes away (the host parks it, then detaches): capture is let go before the
+  // window is destroyed, the window and its subclass are gone, and nothing is activated.
+  SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, row);
+  const int held = GetCapture() == child;
+  g_watched = child;
+  g_watch_seq = g_capture_lost_at = g_destroyed_at = 0;
+  HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, watch_child, NULL, GetCurrentThreadId());
   ShowWindow(child, SW_HIDE);
   SetParent(child, HWND_MESSAGE);
+  const int held_parked = GetCapture() == child;
   detach(sid);
+  if (hook) UnhookWindowsHookEx(hook);
+  g_watched = NULL;
+  const int let_go = hook && held && GetCapture() != child && !IsWindow(child) && g_capture_lost_at > 0 &&
+                     g_destroyed_at > g_capture_lost_at && g_menu_activations == 1;
+  printf("{\"pageMenuDetachPressed\":%s,\"held\":%s,\"heldParked\":%s,\"captureLostAt\":%d,\"destroyedAt\":%d}\n",
+         let_go ? "true" : "false", held ? "true" : "false", held_parked ? "true" : "false", g_capture_lost_at,
+         g_destroyed_at);
   DestroyWindow(popup);
-  return ok;
+  return ok && let_go;
 }
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail]\n", argv[0]);
+    fprintf(stderr, "usage: %s <path-to-zan_invar_shell.dll> [--expect-clear-fail|--sidebar-corners [shots dir]]\n", argv[0]);
     return 2;
   }
   int expect_clear_fail = (argc >= 3 && strcmp(argv[2], "--expect-clear-fail") == 0);
+  int sidebar_corners = (argc >= 3 && strcmp(argv[2], "--sidebar-corners") == 0);
+  if (sidebar_corners) {
+    SetProcessDPIAware();
+    if (argc >= 4 && (CreateDirectoryA(argv[3], NULL) || GetLastError() == ERROR_ALREADY_EXISTS)) {
+      g_shots_dir = argv[3];
+    }
+  }
 
   CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
@@ -338,12 +655,17 @@ int main(int argc, char** argv) {
     // With MBUI_NO_DCOMP=1 and NO MBUI_ALLOW_OPAQUE_CLEAR, clear_bg=1 MUST fail (-1)
     // rather than silently degrading to an opaque HWND swap chain!
     int32_t sid_fail = fn_attach("overlay", 7, 1, &vt, (void*)9);
-    printf("{\"ok\":%s,\"clearBgRejectedWithoutDComp\":%s,\"sid\":%d}\n",
+    // The transparent sidebar falls back to an opaque chain of its own instead.
+    zan_invar_attach_composited_fn fn_composited =
+        (zan_invar_attach_composited_fn)GetProcAddress(dll, "zan_invar_attach_composited");
+    int32_t sid_card = fn_composited ? fn_composited("sidebar", 7, &vt, NULL, on_card_composed) : -1;
+    if (sid_card > 0) fn_detach(sid_card);
+    printf("{\"ok\":%s,\"clearBgRejectedWithoutDComp\":%s,\"sid\":%d,\"compositedSidebarFallsBack\":%s}\n",
+           sid_fail <= 0 && sid_card > 0 ? "true" : "false",
            sid_fail <= 0 ? "true" : "false",
-           sid_fail <= 0 ? "true" : "false",
-           sid_fail);
+           sid_fail, sid_card > 0 ? "true" : "false");
     CoUninitialize();
-    return sid_fail <= 0 ? 0 : 1;
+    return sid_fail <= 0 && sid_card > 0 ? 0 : 1;
   }
 
   WNDCLASSEXW wc = {0};
@@ -352,6 +674,13 @@ int main(int argc, char** argv) {
   wc.hInstance = GetModuleHandleW(NULL);
   wc.lpszClassName = L"ZanWinEmbedSmokeHost";
   RegisterClassExW(&wc);
+
+  if (sidebar_corners) {
+    int ok = run_sidebar_corners(dll, &vt, fn_attach, fn_view, fn_push, fn_detach, fn_tick,
+                                 wc.lpszClassName);
+    CoUninitialize();
+    return ok ? 0 : 1;
+  }
 
   HWND host_side = CreateWindowExW(
       0, wc.lpszClassName, L"ZanSidebarHost", WS_OVERLAPPEDWINDOW,
