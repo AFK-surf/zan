@@ -11,6 +11,8 @@ import time
 
 import websocket
 
+import layout
+
 from crashpad import environment, no_dumps, verify_handler
 from userdata import read, scratch, settle
 
@@ -191,7 +193,7 @@ def case_delete(browser, profile_id):
 
 
 @contextmanager
-def launch(exe, profile, lib):
+def launch(exe, profile, lib, profile_id=None, title="Profile smoke"):
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -207,7 +209,9 @@ def launch(exe, profile, lib):
         args.append("--use-mock-keychain")
     if lib:
         args.append("--zan-invar-lib=" + str(lib))
-    with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=environment(profile)) as proc:
+    if profile_id is not None:
+        args.append("--profile-directory=" + profile_id)
+    with subprocess.Popen([*args, f"data:text/html,<title>{title}</title>"], env=environment(profile)) as proc:
         ws = None
         browser = None
         failed = True
@@ -224,7 +228,7 @@ def launch(exe, profile, lib):
             version = browser.cdp("Browser.getVersion")["product"].split("/")[-1]
             if version != Path("engine/VERSION").read_text().strip():
                 raise RuntimeError(f"Unexpected Chromium version: {version}")
-            browser.control("Address Bar")
+            browser.control("Create New")
             browser.check("startup")
             yield browser
             browser.cdp("Browser.close")
@@ -257,6 +261,49 @@ def launch(exe, profile, lib):
 def mac_executable(app):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     return app / "Contents/MacOS" / info["CFBundleExecutable"]
+
+
+def member_case(start, profile, until):
+    with start(profile_id="Default", title="Standalone A") as browser:
+        browser.settings()
+        original = until("original profile name",
+                         lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
+        member_id = case_create(browser)
+        browser.fill("Filter Settings", "Toolbar")
+        layout.set_toolbar(browser, until, True)
+        layout.set_toolbar(browser, until, False)
+    with start(profile_id=member_id, title="Standalone B") as browser:
+        layout.open_layout(browser)
+        layout.set_toolbar(browser, until, True)
+    with start(profile_id="Default", title="Route A") as browser:
+        layout.open_layout(browser)
+        layout.toolbar(browser, False)
+        layout.native_toolbar(browser, until, False)
+        browser.fill("Filter Settings", "Profiles")
+        mismatches = []
+        for name, previous, shown in ((NAME, original, True), (original, NAME, False)):
+            switch = "Switch to Profile " + name
+            browser.click(switch)
+            until("Profile switch", lambda: not browser.desktop.find(switch), browser.proc)
+            if not browser.desktop.find("Filter Settings"):
+                browser.settings()
+            browser.control("Switch to Profile " + previous)
+            if shown:
+                check_active_profile_path(browser, member_id)
+                pages = [t for t in browser.cdp("Target.getTargets")["targetInfos"] if t["type"] == "page"]
+                if not (any(t["title"] == "Route A" and t["url"].startswith("data:") for t in pages)
+                        and any(t["url"] == "chrome://version/" for t in pages)):
+                    raise AssertionError("Expected different host and member pages")
+            browser.fill("Filter Settings", "Toolbar")
+            actual = layout.switch_value(browser, layout.TOOLBAR, "Shown", "Hidden")
+            if actual != shown:
+                mismatches.append(f"active {name}: toolbar setting shown={actual}, expected {shown}")
+            print(f"active {name}: toolbar setting shown={actual}, expected {shown}", flush=True)
+            layout.native_toolbar(browser, until, False)
+            browser.check(f"active {name}: host address hidden")
+            browser.fill("Filter Settings", "Profiles")
+        if mismatches:
+            raise AssertionError(" / ".join(mismatches))
 
 
 def main():
@@ -309,6 +356,23 @@ def main():
                 raise RuntimeError("Deleted Profile returned in Settings after restart")
             check_active_profile_path(browser, "Default")
             browser.check("post-delete restart and surviving Profile")
+    failures = []
+    for name, run_case in (
+        ("restart", layout.restart_case),
+        ("fullscreen", layout.fullscreen_case),
+        ("member", member_case),
+    ):
+        with tempfile.TemporaryDirectory(prefix="zan-layout-" + name + "-") as directory:
+            profile = Path(directory)
+            def start(**kwargs):
+                return launch(exe, profile, lib, **kwargs)
+            try:
+                run_case(start, profile, until)
+            except Exception as error:
+                error.add_note("Toolbar case: " + name)
+                failures.append(error)
+    if failures:
+        raise ExceptionGroup("Native toolbar cases", failures)
     # Run the original shell mount, scoped New Tab and web navigation checks
     # against the very same binary and UI library used by the profile cases.
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
