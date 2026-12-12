@@ -805,6 +805,26 @@ Set-Content -Path '$t13Out' -Value 'PASS_T13_ALL' -Encoding UTF8
     }
     Write-Host "PASS T15c: concurrent installer refused with rc=4"
 
+    # T16: the real root zan-updater.exe machine-apply and the SFX Setups through the install-state rows:
+    # resume a half install, refuse 6-committed/8-half/7-candidate (both machine-apply and Setup by hand),
+    # record an unrecorded finished install without running Setup, refuse its replay.
+    Remove-IfExists $progDataZan
+    Assert-Eq (Invoke-Setup $e2eSetups["0.4.6"] "/S") 0 "T16: install 0.4.6 e2e bundle"
+    $env:ZAN_WIN_E2E_SFX47 = $e2eSetups["0.4.7"]
+    $env:ZAN_WIN_E2E_SFX48 = $e2eSetups["0.4.8"]
+    Push-Location $updaterDir
+    try {
+      & go test -v -count=1 ./internal/platform -run "^TestWindowsRealMachineApplyRowsE2E$"
+      Assert-Eq $LASTEXITCODE 0 "T16: machine-apply install-state rows E2E"
+    } finally {
+      Pop-Location
+      Remove-Item Env:ZAN_WIN_E2E_SFX47 -ErrorAction SilentlyContinue
+      Remove-Item Env:ZAN_WIN_E2E_SFX48 -ErrorAction SilentlyContinue
+    }
+    Uninstall-AndWait "T16"
+    Remove-IfExists $progDataZan
+    Write-Host "PASS T16: machine-apply resume / conflict / receipt / replay rows on the real root"
+
     # T14: Authenticode-signed SFX (self-signed certificate, signtool): the installer reads its payload back
     # behind the certificate table and installs the separately signed Uninstall.exe it carries.
     $signCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Zan CI Test Signing" -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(1)

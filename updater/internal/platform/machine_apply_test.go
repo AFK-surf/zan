@@ -91,10 +91,25 @@ func makeFakeMachineInstallRoot(t *testing.T, ver string) string {
 	if err := os.WriteFile(filepath.Join(appDir, "chrome.exe"), []byte("chrome"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(appDir, "zan-version.json"), []byte(`{"version":"`+ver+`","platform":"win32-x64"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	fakeSetupCommits(t, root, ver)
 	return root
+}
+
+// fakeSetupCommits leaves root as a finished Setup of ver does: tree, committed marker, no staging.
+func fakeSetupCommits(t *testing.T, root, ver string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(root, MachineAppDirName, "zan-version.json"), []byte(`{"version":"`+ver+`","platform":"win32-x64"}`), 0o644); err != nil {
+		t.Error(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".zan-installed"), []byte("zan="+ver+"\r\n"+MachineLayoutMarkerLine+"\r\n"), 0o644); err != nil {
+		t.Error(err)
+	}
+	for _, prog := range []string{"ZanLauncher.exe", "zan-updater.exe", "Uninstall.exe"} {
+		if err := os.WriteFile(filepath.Join(root, prog), []byte(prog+" "+ver), 0o755); err != nil {
+			t.Error(err)
+		}
+	}
+	_ = os.Remove(filepath.Join(root, MachineStagingMarkerFile))
 }
 
 func plainReadWM(path string, _ int64) ([]byte, error) { return os.ReadFile(path) }
@@ -186,10 +201,7 @@ func TestRunMachineApplyHappyPathPrivateCopyAndWatermark(t *testing.T) {
 			if readErr != nil || string(got) != string(payload) {
 				t.Errorf("private copy mismatch: err=%v len=%d", readErr, len(got))
 			}
-			// Simulate Setup upgrading Application\zan-version.json to 0.4.7.
-			if err := os.WriteFile(filepath.Join(root, MachineAppDirName, "zan-version.json"), []byte(`{"version":"0.4.7","platform":"win32-x64"}`), 0o644); err != nil {
-				t.Errorf("write upgraded zan-version.json: %v", err)
-			}
+			fakeSetupCommits(t, root, "0.4.7")
 			return 0, nil
 		},
 	})
@@ -284,8 +296,8 @@ func TestRunMachineApplyNegativeGuards(t *testing.T) {
 		t.Fatalf("tampered: code=%d err=%v execCalled=%v", code, err, execCalled)
 	}
 
-	// 5. Downgrade / same-version candidate (0.4.6 <= installed 0.4.6) MUST be rejected.
-	oldEnv, oldPinned, _ := makeTestSignedEnvelope(t, "0.4.6", payload, false)
+	// 5. A downgrade candidate (0.4.5 < installed 0.4.6) MUST be refused without running Setup.
+	oldEnv, oldPinned, _ := makeTestSignedEnvelope(t, "0.4.5", payload, false)
 	oldEnvPath := filepath.Join(userDir, "old.json")
 	_ = os.WriteFile(oldEnvPath, oldEnv, 0o600)
 	code, err = RunMachineApply(MachineApplyConfig{
@@ -294,7 +306,7 @@ func TestRunMachineApplyNegativeGuards(t *testing.T) {
 		ReadWatermarkFile: plainReadWM, WriteWatermarkFile: plainWriteWM,
 		CreatePrivateDir: mkPriv, ExecSetup: neverExec,
 	})
-	if code == 0 || !errors.Is(err, ErrWatermarkDowngrade) || execCalled {
+	if code != MachineConflictExitCode || !errors.Is(err, ErrMachineInstallConflict) || execCalled {
 		t.Fatalf("downgrade: code=%d err=%v execCalled=%v", code, err, execCalled)
 	}
 

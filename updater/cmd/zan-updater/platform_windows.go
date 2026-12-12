@@ -96,6 +96,10 @@ func runMachineApply(args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	selfExe, err := os.Executable()
+	if err != nil {
+		return 1, err
+	}
 	installRoot := filepath.Join(pf64, "Zan")
 	zanDataDir := filepath.Join(progData, "Zan")
 	updaterDataDir := filepath.Join(zanDataDir, "Updater")
@@ -119,7 +123,9 @@ func runMachineApply(args []string) (int, error) {
 		CreatePrivateDir: func() (string, error) {
 			return platform.CreateAdminPrivateDir(updaterDataDir)
 		},
-		ExecSetup: platform.ExecSetupProcess,
+		ExecSetup:       platform.ExecSetupProcess,
+		VerifySignedExe: platform.NewSignedExeVerifier(selfExe, testKeysBuild, nil),
+		TryInstallLock:  platform.TryMachineInstallerLock,
 	})
 }
 
