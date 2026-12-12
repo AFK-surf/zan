@@ -52,23 +52,34 @@ class DesktopInput:
             if error.hresult != -2147220991:
                 raise
 
-    def find(self, label):
+    def find(self, label, *, within=None, buttons_only=False):
         # Closing a native menu can invalidate its UIA provider between the
         # enumeration and bounds query. Require a fresh complete enumeration.
         for attempt in range(3):
             try:
-                return [el for root in self.roots() for el in root.descendants(title=label)
-                        if el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
+                roots = self.roots() if within is None else [within]
+                return [el for root in roots for el in root.descendants(title=label)
+                        if (not buttons_only or el.element_info.control_type == "Button")
+                        and el.is_visible() and el.rectangle().width() > 0 and el.rectangle().height() > 0]
             except COMError as error:
                 if error.hresult != -2147220991 or attempt == 2:
                     raise
                 time.sleep(.05)
 
-    def click(self, el, button="left"):
-        rect = el.rectangle()
-        hit = win32gui.WindowFromPoint((rect.mid_point().x, rect.mid_point().y))
-        if win32process.GetWindowThreadProcessId(hit)[1] != self.pid:
+    def require_own_point(self, point):
+        if win32process.GetWindowThreadProcessId(win32gui.WindowFromPoint(point))[1] != self.pid:
             raise RuntimeError("Control is obscured by another process")
+
+    def center(self, el):
+        point = el.rectangle().mid_point()
+        self.require_own_point((point.x, point.y))
+        return point.x, point.y
+
+    def hover(self, el):
+        mouse.move(coords=self.center(el))
+
+    def click(self, el, button="left"):
+        self.center(el)
         el.click_input(button=button)
 
     @staticmethod
@@ -77,9 +88,8 @@ class DesktopInput:
         return int(rect.left + rect.width() * .4), int(rect.top + rect.height() * height_fraction)
 
     def drag(self, start, end):
-        for point in (start, end):
-            if win32process.GetWindowThreadProcessId(win32gui.WindowFromPoint(point))[1] != self.pid:
-                raise RuntimeError("Another process obscured the tab drag")
+        self.require_own_point(start)
+        self.require_own_point(end)
         mouse.press(coords=start)
         try:
             for i in range(1, 9):
@@ -90,6 +100,8 @@ class DesktopInput:
 
     def context_menu(self, el):
         self.click(el, button="right")
+
+    right_click = context_menu
 
     def native_address_visible(self):
         windows = self.desktop.windows(process=self.pid, class_name="Chrome_WidgetWin_1",
@@ -172,6 +184,9 @@ class DesktopInput:
     def fill(self, el, value):
         self.click(el)
         self.text(value)
+
+    def enter(self, _control):
+        self.shortcut("{ENTER}")
 
 
 if __name__ == "__main__":

@@ -8,7 +8,12 @@ For a release, each desktop unpacks the same macOS app or silently installs the
 same Windows Setup. Windows uninstalls it after the checks.
 
 Desktop A runs `--suite profiles` (profiles, tabs and navigation) within 180 seconds
-of job start, including preparation. Desktop B has up to 180 seconds to prepare
+of job start, including preparation. CI then runs the multi-selection probe.
+In both CI and release, desktop A next runs `--suite sidebar` within 120 seconds
+using the same candidate and Python environment. A failure stops the remaining
+cases. Release skips the multi-selection probe.
+
+Desktop B has up to 180 seconds to prepare
 and 120 seconds to run `--suite layout` (restart, fullscreen and per-profile layout
 in a shared window). Each desktop uses isolated user data. The platform limit
 is 300 seconds from the first job start to the last desktop's completion,
@@ -17,9 +22,26 @@ start is reported separately. The 60-second warnings do not change these limits.
 
 Publishing checks the exact artifacts tested on both desktops. Reuse requires
 a successful release workflow's latest attempt, the original signing and source
-checks, and both suites and the wall-clock check on each platform. Older runs
+checks, and successful profiles, sidebar, layout and wall-clock checks on each platform. Older runs
 without this evidence, skipped steps and artifacts from another attempt are
 ineligible.
+
+Without `--suite`, `profiles.py` runs profiles then sidebar and stops on
+the first failure. Use `--suite profiles` for recovery, search, windows,
+tabs, Profiles and the Node navigation smoke. Run `--suite layout`
+separately to check saved toolbar and sidebar preferences across a restart,
+one toggle in fullscreen and separate profile choices in a shared window.
+Each layout case reports its duration.
+
+Use `--suite sidebar` for sidebar actions alone. It uses a separate temporary
+directory for two launches so the retained Profile windows cannot contribute
+duplicate sidebar controls.
+
+On the first launch, the sidebar suite opens the Windows menu pages, pins an
+extension, saves a Favorite, exercises folder disclosure and switches Spaces.
+After restart it verifies the saved IDs, deletes one Space and one folder,
+opens the pinned popup and unpins it, then reopens and removes the Favorite.
+A final disk read verifies removal after shutdown.
 
 Run from the repository root with the dependencies in `requirements.txt`.
 Pass `--ui` to `profiles.py` for the CI engine layout, or `--exe` for an

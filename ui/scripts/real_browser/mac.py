@@ -77,24 +77,35 @@ class DesktopInput:
             raise RuntimeError(f"Native AXPress failed: {error}")
 
     @staticmethod
-    def row_point(node, height_fraction=.5):
-        ok_point, point = AX.AXValueGetValue(attr(node, "AXPosition"), AX.kAXValueCGPointType, None)
-        ok_size, size = AX.AXValueGetValue(attr(node, "AXSize"), AX.kAXValueCGSizeType, None)
-        if not (ok_point and ok_size and size.width > 0 and size.height > 0):
-            raise RuntimeError("Cannot locate the native tab row")
-        return point.x + size.width * .4, point.y + size.height * height_fraction
+    def bounds(node):
+        point_ok, point = AX.AXValueGetValue(attr(node, "AXPosition"), AX.kAXValueCGPointType, None)
+        size_ok, size = AX.AXValueGetValue(attr(node, "AXSize"), AX.kAXValueCGSizeType, None)
+        if not (point_ok and size_ok and size.width > 0 and size.height > 0):
+            raise RuntimeError("Cannot locate the native control")
+        return point.x, point.y, size.width, size.height
 
-    def require_own_point(self, position):
+    def row_point(self, node, height_fraction=.5):
+        x, y, width, height = self.bounds(node)
+        return x + width * .4, y + height * height_fraction
+
+    def require_own_point(self, position, last=None):
         error, hit = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), *position, None)
-        if error or not hit or AX.AXUIElementGetPid(hit, None) != (0, self.pid):
+        pid = AX.AXUIElementGetPid(hit, None) if not error and hit else None
+        if last is not None:
+            last["hit"] = (position, error, pid, attr(hit, "AXRole") if pid else None)
+        if pid != (0, self.pid):
             raise RuntimeError(f"Test browser does not own point {position}")
+        return hit
+
+    def mouse(self, position, button, *events):
+        self.require_own_point(position)
+        for kind in events:
+            event = Q.CGEventCreateMouseEvent(None, kind, position, button)
+            Q.CGEventPost(Q.kCGHIDEventTap, event)
 
     def context_menu(self, node):
-        center = self.row_point(node)
-        self.require_own_point(center)
-        for kind in (Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp):
-            event = Q.CGEventCreateMouseEvent(None, kind, center, Q.kCGMouseButtonRight)
-            Q.CGEventPost(Q.kCGHIDEventTap, event)
+        self.mouse(self.row_point(node), Q.kCGMouseButtonRight,
+                   Q.kCGEventMouseMoved, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
 
     def drag(self, start, end):
         self.require_own_point(start)
@@ -283,3 +294,141 @@ class DesktopInput:
         self.key(0, Q.kCGEventFlagMaskCommand)
         for character in value:
             self.key(0, text=character)
+
+    def center(self, node):
+        x, y, width, height = self.bounds(node)
+        return x + width / 2, y + height / 2
+
+    def open_site_controls(self, until, proc):
+        # Popup target destruction can precede the native window handing focus back.
+        # Observe each move before sending the next, even if the cursor started on the field.
+        last = dict(window=None, frontmost=None, position=None, hit=None, candidates={})
+        path = []
+        owner = entered = None
+        address_sizes = last["addressSizes"] = []
+
+        def focused():
+            window = attr(self.app, "AXFocusedWindow")
+            main = attr(self.app, "AXMainWindow")
+            pid = AX.AXUIElementGetPid(window, None) if window else None
+            last.update(window=window and hash(window), main=main and hash(main),
+                        pid=pid, frontmost=attr(self.app, "AXFrontmost"))
+            if (window and window == main and pid == (0, self.pid) and last["frontmost"]
+                    and attr(window, "AXRole") == "AXWindow"):
+                if not owner or window == owner:
+                    return window
+            if owner:
+                raise RuntimeError("Lost main window focus during sidebar hover")
+
+        def check_hit(position, window, address):
+            last["hitWindow"] = None
+            hit = self.require_own_point(position, last)
+            # The content can be a native container. Inside the sidebar the hit
+            # must be the address button itself or one of its descendants.
+            seen = set()
+            matched = address is None
+            while hit and hit not in seen:
+                seen.add(hit)
+                role = attr(hit, "AXRole")
+                if role == "AXWindow":
+                    last["hitWindow"] = hash(hit)
+                    return matched and hit == window
+                if hit == address:
+                    matched = True
+                parent_window = attr(hit, "AXWindow")
+                if parent_window:
+                    last["hitWindow"] = hash(parent_window)
+                    if parent_window != window:
+                        return False
+                    if matched:
+                        return True
+                hit = attr(hit, "AXParent")
+            return False
+
+        def advance():
+            nonlocal owner, entered
+            point = Q.CGEventGetLocation(Q.CGEventCreate(None))
+            position = last["position"] = (point.x, point.y)
+            window = focused()
+            if not window:
+                return
+            sidebars = self.find("Sidebar")
+            counts = last["candidates"] = {"Sidebar": len(sidebars)}
+            if len(sidebars) != 1 or self.find("Sidebar", roots=[window]) != sidebars:
+                return
+            addresses = self.find("Address Bar", roots=sidebars, role="AXButton")
+            counts["Address Bar"] = len(addresses)
+            if len(addresses) != 1 or self.find("Address Bar", roots=[window], role="AXButton") != addresses:
+                return
+            address, = addresses
+            if entered is not None and address != entered:
+                raise RuntimeError("Address Bar changed during hover")
+            sx, sy, sw, sh = last["sidebar"] = self.bounds(sidebars[0])
+            x, y, w, h = last["address"] = self.bounds(address)
+            edge = sx + sw
+            wx, wy, ww, wh = last["bounds"] = self.bounds(window)
+            # Cross from the content centre, away from the top bar. The
+            # address shrinks from the right when its actions appear.
+            content = ((edge + wx + ww) / 2, wy + wh / 2)
+            # After entering, move within the same button even when it has
+            # already narrowed. An enter event alone does not set pointed_in.
+            target = (x + w / (4 if len(path) == 1 else 3), y + h / 2)
+
+            def on_path(point, button):
+                px, py = point
+                if not (wx < px < wx + ww and wy < py < wy + wh):
+                    return False
+                if button is None:
+                    return px > edge and check_hit(point, window, None)
+                return (sx < px < edge and sy < py < sy + sh and x < px < x + w and y < py < y + h
+                        and check_hit(point, window, button))
+
+            if path:
+                if any(abs(a - b) > 1 for a, b in zip(position, path[-1])):
+                    return
+                if not on_path(position, address if len(path) >= 2 else None):
+                    return
+            if len(address_sizes) == len(path):
+                address_sizes.append((w, h))
+            if len(path) < 3:
+                dest = last["destination"] = target if path else content
+                if len(path) == 2 and abs(dest[0] - position[0]) <= 1:
+                    raise RuntimeError("No distinct movement inside Address Bar")
+                if not on_path(dest, address if path else None) or focused() != window:
+                    return
+                owner = window
+                if len(path) == 1:
+                    entered = address
+                path.append(dest)
+                event = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, dest, Q.kCGMouseButtonLeft)
+                Q.CGEventPost(Q.kCGHIDEventTap, event)
+                return
+
+            controls = self.find("Site Controls", roots=sidebars, role="AXButton")
+            counts["Site Controls"] = [attr(node, "AXEnabled") for node in controls]
+            if len(controls) == 1 and counts["Site Controls"][0] and focused() == owner:
+                return controls[0]
+
+        try:
+            self.click(until("focused sidebar and enabled Site Controls", advance, proc))
+        except Exception:
+            # Include other roles and controls outside the sidebar for diagnosis only.
+            window = owner or attr(self.app, "AXFocusedWindow")
+            if window:
+                sidebars = self.find("Sidebar", roots=[window])
+                for scope, roots in (("windowRoles", [window]), ("sidebarRoles", sidebars)):
+                    roles = last[scope] = {"Address Bar": [], "Copy Current URL": [], "Site Controls": []}
+                    for node, role in self.nodes(roots):
+                        for label in {attr(node, "AXTitle"), attr(node, "AXDescription")}:
+                            if label in roles:
+                                roles[label].append(role)
+            print("Site Controls hover", path, last, flush=True)
+            raise
+
+    def right_click(self, node):
+        self.mouse(self.center(node), Q.kCGMouseButtonRight, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp)
+
+    def enter(self, node):
+        # A native click makes the field the AppKit first responder for Return.
+        self.mouse(self.center(node), Q.kCGMouseButtonLeft, Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp)
+        self.key(36)
