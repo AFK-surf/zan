@@ -331,10 +331,15 @@ export async function closeBrowserGracefully(browserWsUrl, child, exitPromise, t
     if (browserWsUrl) {
       browserCdp = new CdpClient(browserWsUrl);
       await browserCdp.connect({ enablePageDomains: false, timeoutMs: 5000 });
-      await Promise.race([
-        browserCdp.send("Browser.close", {}, 5000).catch(() => {}),
-        new Promise((r) => setTimeout(r, 3000)),
-      ]);
+      let closeTimer;
+      try {
+        await Promise.race([
+          browserCdp.send("Browser.close", {}, 5000).catch(() => {}),
+          new Promise((resolve) => { closeTimer = setTimeout(resolve, 3000); }),
+        ]);
+      } finally {
+        clearTimeout(closeTimer);
+      }
     } else if (child.exitCode === null) {
       child.kill("SIGTERM");
     }
@@ -342,18 +347,22 @@ export async function closeBrowserGracefully(browserWsUrl, child, exitPromise, t
     browserCdp?.close();
   }
 
-  const res = await Promise.race([
-    exitPromise,
-    new Promise((resolve) =>
-      setTimeout(() => {
-        if (child.exitCode === null) {
-          try {
-            child.kill("SIGKILL");
-          } catch {}
-        }
-        resolve({ code: -1, signal: "TIMEOUT" });
-      }, timeoutMs),
-    ),
-  ]);
-  return res;
+  let exitTimer;
+  try {
+    return await Promise.race([
+      exitPromise,
+      new Promise((resolve) => {
+        exitTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {}
+          }
+          resolve({ code: -1, signal: "TIMEOUT" });
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(exitTimer);
+  }
 }
