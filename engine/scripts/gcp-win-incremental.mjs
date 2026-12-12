@@ -1,0 +1,419 @@
+#!/usr/bin/env node
+// Windows engine compile gate: compile the candidate's engine sources incrementally on a throwaway GCP VM.
+//
+// The VM boots from a disk derived from the read-only warm snapshot in engine/gcp/win-warm.json (a Chromium M160 tree
+// last built at `base`). Only the win32-x64 engine inputs travel, as a bundle; the VM restores the warm tree, applies
+// them, regenerates and checks the GN graph, runs `autoninja -k 0 chrome` (header reverse dependencies, generated
+// headers, the raw-ptr plugin and the link run as in a release build) and verifies the binaries.
+//
+// Nothing is written back and the VM holds no credential: it runs without a service account and reaches GCS only
+// through V4 signed URLs for this run's objects (GET for its inputs, PUT for fresh output names it never overwrites).
+// The disk and the VM carry the run's labels; they are deleted in `finally`, on SIGTERM/SIGINT, by the workflow's
+// always() cleanup step, by GCE after maxRunMinutes (the VM), and by `--sweep` for anything older (cron).
+//
+//   node engine/scripts/gcp-win-incremental.mjs [--head REV] [--since REV] [--case ID] [--run-id ID] [--plan]
+//   node engine/scripts/gcp-win-incremental.mjs --cleanup --run-id ID
+//   node engine/scripts/gcp-win-incremental.mjs --sweep [--older-than-minutes N]
+//
+// --since: the PR, merge group or push base; when nothing in the bundle changed since it (and the candidate still
+// fits the snapshot), there is nothing for this gate. --plan prints what would run without touching GCP. --case applies one of engine/gcp/cases.json and
+// succeeds only if the gate turns red as the case expects.
+// Exit: 0 green, nothing to compile, or the case blocked as expected; 1 red, or the case not blocked; 2 unverified
+// (infrastructure, no or mismatched result, cleanup failure, or a candidate that needs a new snapshot).
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describeBuild, engineDrift, engineInputs, ensureCommit } from "./engine-build-id.mjs";
+
+const WIN_INPUTS = engineInputs("win32-x64");
+// What the VM needs to apply the patches whichever carrier engine/patches/manifest.json names (node-entry today,
+// git-apply with standard .patch files next): the bundle carries these too, when they exist at the candidate.
+export const CARRIER_FILES = ["engine/patches", "engine/scripts/patch-manifest.mjs", "engine/scripts/verify-child-probe-binding.mjs"];
+const BUNDLE_PATHS = [...new Set([...WIN_INPUTS, ...CARRIER_FILES])];
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const repo = path.resolve(scriptDir, "..", "..");
+
+export const PHASES = ["params", "restore", "bundle", "apply", "args", "gn_gen", "gn_check", "compile", "verify"];
+export const INPUT_OBJECTS = ["gcp-win-incremental.ps1", "params.json", "bundle.tar.gz"];
+export const OUTPUT_OBJECTS = [
+  ...PHASES.map((p, i) => `status-${String(i + 1).padStart(2, "0")}-${p}.json`),
+  "build.log",
+  "RESULT.json",
+];
+const OWNED_OVERLAY_DIRS = ["chrome/browser/ui/zan/", "chrome/app/theme/zan/"];
+
+export function loadPin(file = path.join(repo, "engine/gcp/win-warm.json")) {
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+export function loadCase(id, file = path.join(repo, "engine/gcp/cases.json")) {
+  const found = JSON.parse(fs.readFileSync(file, "utf8")).cases.find((c) => c.id === id);
+  if (!found) throw new Error(`unknown case ${id}`);
+  return found;
+}
+
+// Why a candidate cannot be judged on this snapshot, or null when it can.
+export function snapshotMismatch(pin, head) {
+  if (head.chromiumCommit !== pin.base.chromiumCommit) {
+    return `Chromium ${head.chromiumCommit} differs from the snapshot's ${pin.base.chromiumCommit}: bake a new snapshot`;
+  }
+  if (head.gnArgsSha256 !== pin.base.gnArgsSha256) {
+    return `args.gn ${head.gnArgsSha256.slice(0, 12)} differs from the snapshot's ${pin.base.gnArgsSha256.slice(0, 12)}: a new GN profile rebuilds every object; bake a new snapshot`;
+  }
+  return null;
+}
+
+function sh(cmd, args, opts = {}) {
+  return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 << 20, ...opts });
+}
+
+function existingInputs(repoDir, head) {
+  return BUNDLE_PATHS.filter((p) => spawnSync("git", ["-C", repoDir, "rev-parse", "--verify", "--quiet", `${head}:${p}`]).status === 0);
+}
+
+// Writes the candidate's win32-x64 engine inputs at `head` into `stage`, then applies the case's edits.
+export function stageInputs(repoDir, head, stage, testCase = null) {
+  fs.mkdirSync(stage, { recursive: true });
+  const tar = sh("git", ["-C", repoDir, "archive", "--format=tar", head, "--", ...existingInputs(repoDir, head)], {
+    encoding: "buffer",
+  });
+  sh("tar", ["-xf", "-", "-C", stage], { input: tar, stdio: ["pipe", "pipe", "pipe"] });
+  for (const step of testCase?.apply ?? []) {
+    if (step.revert) {
+      const diff = sh("git", ["-C", repoDir, "show", "--format=", "--binary", step.revert, "--", ...WIN_INPUTS]);
+      if (!diff.trim()) throw new Error(`case revert ${step.revert} touches no engine input`);
+      const r = spawnSync("git", ["apply", "-R", "--whitespace=nowarn", "-"], { cwd: stage, input: diff, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(`case revert ${step.revert} does not apply on ${head}: ${r.stderr.trim()}`);
+    } else if (step.edit) {
+      const file = path.join(stage, step.edit);
+      fs.writeFileSync(file, `${step.prepend ?? ""}${fs.readFileSync(file, "utf8")}${step.append ?? ""}`);
+    } else if (step.drop) {
+      fs.rmSync(path.join(stage, step.drop));
+    } else {
+      throw new Error(`unknown case step ${JSON.stringify(step)}`);
+    }
+  }
+}
+
+// Chromium paths outside the Zan-owned dirs that an overlay wrote on the snapshot (its base commit) or may write now
+// (the candidate's patch manifest): the VM restores each tracked one and deletes each untracked one before applying,
+// so a file the candidate dropped cannot linger on the warm disk.
+export function restorePaths(repoDir, baseCommit, head) {
+  const out = new Set();
+  const listed = sh("git", ["-C", repoDir, "ls-tree", "-r", "--name-only", baseCommit, "engine/overlay"]).split("\n");
+  for (const p of listed) {
+    const rel = p.replace(/^engine\/overlay\//, "");
+    if (rel && !OWNED_OVERLAY_DIRS.some((d) => rel.startsWith(d))) out.add(rel);
+  }
+  const manifest = spawnSync("git", ["-C", repoDir, "show", `${head}:engine/patches/manifest.json`], { encoding: "utf8" });
+  if (manifest.status === 0) {
+    const overlay = JSON.parse(manifest.stdout).overlay ?? {};
+    for (const p of [...(overlay.upstreamDirAdditions ?? []), ...(overlay.upstreamOverwrites ?? [])]) out.add(p);
+  }
+  return [...out].sort();
+}
+
+// Files of the bundle (win32-x64 engine inputs and the patch carrier) changed between `since` and `head`.
+export function bundleChanges(repoDir, since, head) {
+  return sh("git", ["-C", repoDir, "diff", "--no-renames", "--name-only", since, head, "--", ...BUNDLE_PATHS]).split("\n").filter(Boolean);
+}
+
+// What a run does before any GCP call. The snapshot check comes first, so a candidate that only moves the Chromium
+// pin or the GN args is unverified, never skipped; then a PR, group or push that changes nothing in the bundle skips.
+export function decide({ mismatch, changedSince, hasCase }) {
+  if (mismatch) return { action: "unverified", why: mismatch };
+  if (!hasCase && Array.isArray(changedSince) && changedSince.length === 0) return { action: "skip", why: "no bundled engine input changed" };
+  return { action: "compile", why: "" };
+}
+
+export function resourceName(runId) {
+  return `zan-ci-${runId}`;
+}
+
+export function gcloudPlan(pin, runId) {
+  const name = resourceName(runId);
+  const run = `${pin.gcsPrefix}/${runId}`;
+  const labels = `zan-ci=true,zan-ci-run=${runId}`;
+  const scope = [`--project=${pin.project}`, `--zone=${pin.zone}`];
+  return {
+    name,
+    run,
+    disk: ["compute", "disks", "create", name, ...scope, `--source-snapshot=${pin.snapshot}`, `--type=${pin.diskType}`, `--labels=${labels}`],
+    vm: [
+      "compute", "instances", "create", name, ...scope,
+      `--machine-type=${pin.machineType}`,
+      `--disk=name=${name},boot=yes,auto-delete=yes`,
+      "--no-service-account",
+      "--no-scopes",
+      `--labels=${labels}`,
+      `--max-run-duration=${pin.maxRunMinutes}m`,
+      "--instance-termination-action=DELETE",
+      "--metadata-from-file=windows-startup-script-ps1=<out>/startup.ps1,zan-ci-urls=<out>/urls.json",
+    ],
+    deleteVm: ["compute", "instances", "delete", name, ...scope, "--delete-disks=all", "--quiet"],
+    deleteDisk: ["compute", "disks", "delete", name, ...scope, "--quiet"],
+  };
+}
+
+export function startupScript() {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12",
+    "New-Item -ItemType Directory -Force -Path 'C:\\b\\ci' | Out-Null",
+    "$md = 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/zan-ci-urls'",
+    "Invoke-WebRequest -UseBasicParsing -Headers @{ 'Metadata-Flavor' = 'Google' } -Uri $md -OutFile 'C:\\b\\ci\\urls.json'",
+    "$urls = Get-Content -Raw 'C:\\b\\ci\\urls.json' | ConvertFrom-Json",
+    "Invoke-WebRequest -UseBasicParsing -Uri $urls.get.'gcp-win-incremental.ps1' -OutFile 'C:\\b\\ci\\gcp-win-incremental.ps1'",
+    "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\\b\\ci\\gcp-win-incremental.ps1' -Urls 'C:\\b\\ci\\urls.json'",
+    "",
+  ].join("\r\n");
+}
+
+// The verdict on a RESULT.json, typed strictly: only `ok === true` with `infra === false`, the last phase and this
+// run's identity (run id, candidate commit, bundle digest) is green; `infra` other than false is unverified first.
+export function judgeResult(result, expected) {
+  if (!result || typeof result !== "object") return { verdict: "unverified", why: "no RESULT.json" };
+  for (const k of ["runId", "headSha", "inputDigest"]) {
+    if (result[k] !== expected[k]) return { verdict: "unverified", why: `RESULT.json ${k} is ${JSON.stringify(result[k])}, expected ${expected[k]}` };
+  }
+  if (result.infra !== false) return { verdict: "unverified", why: `infrastructure failure in ${result.phase}: ${result.error}` };
+  if (result.ok === true && result.phase === PHASES.at(-1)) return { verdict: "green", why: "compiled, linked and verified the binaries" };
+  if (result.ok === false && PHASES.includes(result.phase)) return { verdict: "red", why: `red in ${result.phase}: ${result.error}` };
+  return { verdict: "unverified", why: `malformed RESULT.json (ok ${JSON.stringify(result.ok)}, phase ${JSON.stringify(result.phase)})` };
+}
+
+// Whether an acceptance case was blocked: the run must be red (not unverified) where and how the case expects.
+export function judgeCase(testCase, result, log, expected) {
+  const v = judgeResult(result, expected);
+  if (v.verdict === "green") return { blocked: false, why: "the gate came back green: a false green" };
+  if (v.verdict !== "red") return { blocked: false, why: `unverified: ${v.why}` };
+  for (const e of testCase.expect) {
+    if (result.phase !== e.phase) return { blocked: false, why: `red in ${result.phase}, expected ${e.phase}` };
+    if (!new RegExp(e.pattern).test(log)) return { blocked: false, why: `no log line matches ${e.pattern}` };
+  }
+  return { blocked: true, why: `red in ${result.phase} as expected` };
+}
+
+// Gone means deleted now, or GCE says this very resource does not exist; any other error (credentials, permission,
+// quota, a typo) is a failure.
+export const RESOURCE_NOT_FOUND = /The resource '[^']*\/(?:instances|disks)\/zan-ci-[a-z0-9-]+' was not found/;
+const gone = (r) => r.status === 0 || RESOURCE_NOT_FOUND.test(r.stderr ?? "");
+
+// Deletes this run's VM and disk; returns the failures (empty when both are gone).
+export function cleanupRun(pin, runId, gcloud = (a) => spawnSync("gcloud", a, { encoding: "utf8" })) {
+  const plan = gcloudPlan(pin, runId);
+  const failures = [];
+  for (const step of [plan.deleteVm, plan.deleteDisk]) {
+    const r = gcloud(step);
+    if (!gone(r)) failures.push(`${step.slice(0, 3).join(" ")} ${plan.name}: ${(r.stderr ?? "").trim()}`);
+  }
+  return failures;
+}
+
+function sweep(pin, olderThanMinutes) {
+  const cutoff = new Date(Date.now() - olderThanMinutes * 60_000).toISOString();
+  const failures = [];
+  for (const kind of ["instances", "disks"]) {
+    const list = spawnSync("gcloud", ["compute", kind, "list", `--project=${pin.project}`, `--filter=labels.zan-ci=true AND creationTimestamp<'${cutoff}'`, "--format=value(name,zone.basename())"], { encoding: "utf8" });
+    if (list.status !== 0) {
+      failures.push(`list ${kind}: ${list.stderr.trim()}`);
+      continue;
+    }
+    for (const line of list.stdout.split("\n").filter(Boolean)) {
+      const [name, zone] = line.split(/\s+/);
+      const r = spawnSync("gcloud", ["compute", kind, "delete", name, `--project=${pin.project}`, `--zone=${zone}`, "--quiet", ...(kind === "instances" ? ["--delete-disks=all"] : [])], { encoding: "utf8" });
+      console.log(`${gone(r) ? "deleted" : "FAILED to delete"} ${kind} ${name} (${zone})`);
+      if (!gone(r)) failures.push(`${kind} ${name}: ${r.stderr.trim()}`);
+    }
+  }
+  return failures;
+}
+
+function signUrls(pin, run, names, verb, minutes) {
+  const args = ["storage", "sign-url", ...names.map((n) => `${run}/${verb === "GET" ? "in" : "out"}/${n}`), `--http-verb=${verb}`, `--duration=${minutes}m`, "--format=json"];
+  if (process.env.ZAN_GCP_CI_SA) args.push(`--impersonate-service-account=${process.env.ZAN_GCP_CI_SA}`);
+  // An explicit region spares the bucket metadata lookup (storage.buckets.get, which the CI account lacks); PUTs are
+  // signed with if-generation-match 0, so GCS refuses a second write to the same name (412).
+  args.push(`--region=${pin.gcsRegion}`);
+  if (verb === "PUT") args.push("--headers=content-type=application/octet-stream,x-goog-if-generation-match=0");
+  const rows = JSON.parse(sh("gcloud", args));
+  const byName = {};
+  for (const row of rows) byName[row.resource.split("/").at(-1)] = row.signed_url;
+  for (const n of names) if (!byName[n]) throw new Error(`gcloud storage sign-url returned no URL for ${n}`);
+  return byName;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const flag = (n, d) => (args.indexOf(n) >= 0 ? args[args.indexOf(n) + 1] : d);
+  const pin = loadPin();
+  if (args.includes("--sweep")) {
+    const failures = sweep(pin, Number(flag("--older-than-minutes", "120")));
+    for (const f of failures) console.log(`::error::${f}`);
+    process.exit(failures.length ? 2 : 0);
+  }
+  const runId = flag("--run-id", `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`).toLowerCase();
+  if (!/^[a-z0-9-]{1,40}$/.test(runId)) throw new Error(`bad --run-id ${runId}`);
+  if (args.includes("--cleanup")) {
+    const failures = cleanupRun(pin, runId);
+    for (const f of failures) console.log(`::error::could not delete: ${f}`);
+    console.log(failures.length ? `cleanup of ${resourceName(runId)} FAILED` : `${resourceName(runId)}: no VM or disk left`);
+    process.exit(failures.length ? 2 : 0);
+  }
+
+  const head = flag("--head", "HEAD");
+  const since = flag("--since", "");
+  const testCase = flag("--case") ? loadCase(flag("--case")) : null;
+  const deadlineMinutes = Math.min(Number(flag("--deadline-minutes", "20")), pin.maxRunMinutes);
+  const summary = [];
+  const say = (line) => {
+    console.log(line);
+    summary.push(line);
+  };
+  const finish = (code) => {
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Engine compile (win32-x64)\n\n${summary.join("\n\n")}\n\n`);
+    }
+    process.exit(code);
+  };
+
+  ensureCommit(repo, pin.base.zanCommit, { fetch: true });
+  const headBuild = describeBuild(repo, head, "win32-x64");
+  let changedSince = null;
+  if (since && !/^0+$/.test(since)) {
+    ensureCommit(repo, since, { fetch: true });
+    changedSince = bundleChanges(repo, since, head);
+  }
+  const decision = decide({ mismatch: snapshotMismatch(pin, headBuild), changedSince, hasCase: Boolean(testCase) });
+  if (decision.action !== "compile") {
+    say(decision.action === "skip" ? `No bundled engine input changed since \`${since.slice(0, 12)}\`: nothing for this gate.` : `**unverified**: ${decision.why}.`);
+    finish(decision.action === "skip" ? 0 : 2);
+  }
+  const changed = engineDrift(repo, pin.base.zanCommit, head, "win32-x64");
+  say(`${changed.length} engine input file(s) differ from the snapshot baseline \`${pin.base.zanCommit.slice(0, 12)}\`${testCase ? `; acceptance case \`${testCase.id}\` applied on top` : ""}.`);
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-gcp-win-"));
+  const out = path.join(work, "out");
+  fs.mkdirSync(out);
+  stageInputs(repo, head, path.join(work, "stage"), testCase);
+  sh("tar", ["-czf", path.join(out, "bundle.tar.gz"), "-C", path.join(work, "stage"), "."]);
+  const inputDigest = crypto.createHash("sha256").update(fs.readFileSync(path.join(out, "bundle.tar.gz"))).digest("hex");
+  fs.copyFileSync(path.join(scriptDir, "gcp-win-incremental.ps1"), path.join(out, "gcp-win-incremental.ps1"));
+  const expected = { runId, headSha: headBuild.zanCommit, inputDigest };
+  const params = {
+    ...expected,
+    chromiumCommit: pin.base.chromiumCommit,
+    gnArgsSha256: pin.base.gnArgsSha256,
+    restorePaths: restorePaths(repo, pin.base.zanCommit, head),
+    phases: PHASES,
+    case: testCase?.id ?? "",
+  };
+  fs.writeFileSync(path.join(out, "params.json"), `${JSON.stringify(params, null, 2)}\n`);
+  fs.writeFileSync(path.join(out, "startup.ps1"), startupScript());
+  const plan = gcloudPlan(pin, runId);
+  plan.vm = plan.vm.map((a) => a.replaceAll("<out>", out));
+  if (args.includes("--plan")) {
+    console.log(JSON.stringify({ runId, changed, params, plan }, null, 2));
+    process.exit(0);
+  }
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return [];
+    cleaned = true;
+    return cleanupRun(pin, runId);
+  };
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => {
+      const failures = cleanup();
+      console.log(failures.length ? `::error::cancelled; could not delete: ${failures.join("; ")}` : `cancelled; ${plan.name} deleted`);
+      process.exit(sig === "SIGTERM" ? 143 : 130);
+    });
+  }
+
+  // Asynchronous, so SIGTERM/SIGINT reach the cleanup handler while a gcloud call is running.
+  const gcloudAsync = (a, { quiet = false } = {}) =>
+    new Promise((resolve) => {
+      const child = spawn("gcloud", a, { stdio: ["ignore", "pipe", quiet ? "pipe" : "inherit"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr?.on("data", (d) => (stderr += d));
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+      child.on("error", (err) => resolve({ status: -1, stdout, stderr: err.message }));
+    });
+  const gcloud = async (a) => {
+    const r = await gcloudAsync(a);
+    if (r.status !== 0) throw new Error(`gcloud ${a.slice(0, 3).join(" ")} exited ${r.status}`);
+    return r.stdout;
+  };
+  const quietly = (a) => gcloudAsync(a, { quiet: true });
+  let result = null;
+  let log = "";
+  let failures = [];
+  const started = Date.now();
+  try {
+    for (const n of INPUT_OBJECTS) await gcloud(["storage", "cp", path.join(out, n), `${plan.run}/in/${n}`]);
+    const minutes = pin.maxRunMinutes + 10;
+    const urls = { get: signUrls(pin, plan.run, INPUT_OBJECTS, "GET", minutes), put: signUrls(pin, plan.run, OUTPUT_OBJECTS, "PUT", minutes) };
+    fs.writeFileSync(path.join(out, "urls.json"), JSON.stringify(urls));
+    await gcloud(plan.disk);
+    await gcloud(plan.vm);
+    const deadline = started + deadlineMinutes * 60_000;
+    let next = 0;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15_000));
+      while (next < PHASES.length) {
+        const s = await quietly(["storage", "cat", `${plan.run}/out/${OUTPUT_OBJECTS[next]}`]);
+        if (s.status !== 0) break;
+        console.log(`[${Math.round((Date.now() - started) / 1000)}s] phase ${PHASES[next]}`);
+        next++;
+      }
+      const r = await quietly(["storage", "cat", `${plan.run}/out/RESULT.json`]);
+      if (r.status === 0) {
+        try {
+          result = JSON.parse(r.stdout.replace(/^\uFEFF/, ""));
+        } catch {
+          result = { malformed: r.stdout.slice(0, 200) };
+        }
+        break;
+      }
+    }
+    const l = await quietly(["storage", "cat", `${plan.run}/out/build.log`]);
+    if (l.status === 0) log = l.stdout;
+  } finally {
+    failures = cleanup();
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+
+  const elapsed = ((Date.now() - started) / 60_000).toFixed(1);
+  if (failures.length) {
+    for (const f of failures) console.log(`::error::could not delete: ${f}`);
+    say(`**unverified**: run \`${runId}\` (${elapsed} min) could not delete its resources: ${failures.join("; ")}. The workflow's cleanup step and \`--sweep\` retry.`);
+    finish(2);
+  }
+  const verdict = judgeResult(result, expected);
+  const errors = (Array.isArray(result?.errors) ? result.errors : []).map((e) => `    ${e}`).join("\n");
+  say(
+    `Run \`${runId}\` (${elapsed} min, compile ${result?.compileSeconds ?? "-"} s, ${result?.actions ?? "?"} ninja actions; VM and disk deleted): ` +
+      `**${verdict.verdict}** — ${verdict.why}` +
+      (errors ? `\n\n\`\`\`\n${errors}\n\`\`\`` : ""),
+  );
+  if (testCase) {
+    const c = judgeCase(testCase, result, log, expected);
+    say(`Acceptance case \`${testCase.id}\`: ${c.blocked ? "**blocked**" : "**NOT blocked**"} (${c.why}).`);
+    finish(c.blocked ? 0 : 1);
+  }
+  finish({ green: 0, red: 1 }[verdict.verdict] ?? 2);
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((err) => {
+    console.error(err.stack || String(err));
+    process.exit(2);
+  });
+}

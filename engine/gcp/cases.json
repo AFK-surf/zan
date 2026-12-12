@@ -1,0 +1,57 @@
+{
+  "_doc": "Acceptance cases for the Windows engine compile gate: each one is applied on top of the candidate's engine inputs and must turn the gate red in the named phase with a log line matching pattern. A case that comes back green, or red elsewhere, fails the acceptance run. engine-compile-win.yml runs one with workflow_dispatch case=<id>.",
+  "cases": [
+    {
+      "id": "raw-ptr-plugin",
+      "title": "#345: raw pointer fields in ZanInvarTextureViewWin ops structs (raw-ptr-plugin)",
+      "apply": [{ "revert": "5867e878d660a026f4369776e3a2affaab141a43" }],
+      "expect": [{ "phase": "compile", "pattern": "zan_invar_texture_view_win\\.cc\\(\\d+,\\d+\\): error: \\[chromium-rawptr\\]" }]
+    },
+    {
+      "id": "win-header-order",
+      "title": "#346: <knownfolders.h> before <windows.h> in zan_updater_bridge.cc (Windows SDK header order)",
+      "apply": [{ "revert": "6deba98de2aa86ec0668099fceffdfc450e4292d" }],
+      "expect": [{ "phase": "compile", "pattern": "knownfolders\\.h\\(\\d+,\\d+\\): error: unknown type name 'EXTERN_C'" }]
+    },
+    {
+      "id": "missing-gn-dep",
+      "title": "an overlay file includes a header of a target the zan targets do not depend on",
+      "apply": [
+        {
+          "edit": "engine/overlay/chrome/browser/ui/zan/zan_switches.cc",
+          "prepend": "#include \"components/crash/core/app/crashpad.h\"  // acceptance case: missing GN dep\n"
+        }
+      ],
+      "expect": [{ "phase": "gn_check", "pattern": "It is not in any dependency of" }]
+    },
+    {
+      "id": "undefined-symbol",
+      "title": "an overlay function is declared and called but never defined (only the link sees it)",
+      "apply": [
+        {
+          "edit": "engine/overlay/chrome/browser/ui/zan/zan_switches.cc",
+          "append": "\nnamespace zan {\nvoid ZanAcceptanceUndefinedSymbol();\nvoid ZanAcceptanceUndefinedCaller() { ZanAcceptanceUndefinedSymbol(); }\n}  // namespace zan\n"
+        }
+      ],
+      "expect": [{ "phase": "compile", "pattern": "lld-link: error: undefined symbol: .*ZanAcceptanceUndefinedSymbol" }]
+    },
+    {
+      "id": "missing-read-only-input",
+      "title": "a file apply-patches.mjs reads is missing from the bundle (an input the bundle must carry)",
+      "apply": [{ "drop": "ui/packages/shell_ui/shell_style.pion" }],
+      "expect": [{ "phase": "apply", "pattern": "shell_style\\.pion" }]
+    },
+    {
+      "id": "combined",
+      "title": "#345 and #346 together: both objects fail in one run (ninja -k 0)",
+      "apply": [
+        { "revert": "5867e878d660a026f4369776e3a2affaab141a43" },
+        { "revert": "6deba98de2aa86ec0668099fceffdfc450e4292d" }
+      ],
+      "expect": [
+        { "phase": "compile", "pattern": "zan_invar_texture_view_win\\.cc\\(\\d+,\\d+\\): error: \\[chromium-rawptr\\]" },
+        { "phase": "compile", "pattern": "knownfolders\\.h\\(\\d+,\\d+\\): error: unknown type name 'EXTERN_C'" }
+      ]
+    }
+  ]
+}
