@@ -126,11 +126,10 @@ pub fn page_menu_selectable(it : PageMenuItem) -> Bool {
 
 /// The rows of level `level` along `path`, or [] when that level is not open.
 pub fn page_menu_level_items(st : PageMenuState, level : Int) -> Array[PageMenuItem] {
-  if level < 0 { return [] }
+  if level < 0 || (level > 0 && level >= st.path.length()) { return [] }
   let mut items = st.items
   let mut k = 0
   while k < level {
-    if k >= st.path.length() { return [] }
     let i = st.path[k]
     if i < 0 || i >= items.length() || items[i].kind != Submenu || !page_menu_selectable(items[i]) { return [] }
     items = items[i].sub
@@ -293,12 +292,34 @@ pub fn page_menu_place(
   (x, y)
 }
 
+/// Whether separator at `index` separates two non-separator groups (collapses leading, trailing, and consecutive duplicates).
+pub fn page_menu_sep_shown(items : Array[PageMenuItem], index : Int) -> Bool {
+  if index <= 0 || index >= items.length() - 1 || items[index].kind != Separator { return false }
+  if items[index - 1].kind == Separator { return false }
+  let mut has_before = false
+  for j in 0..<index {
+    if items[j].kind != Separator {
+      has_before = true
+      break
+    }
+  }
+  if !has_before { return false }
+  for j in (index + 1)..<items.length() {
+    if items[j].kind != Separator { return true }
+  }
+  false
+}
+
 /// The top of row `index` inside its card (unscrolled).
 pub fn page_menu_row_top(items : Array[PageMenuItem], index : Int) -> Double {
   let mut y = PAGE_MENU_PAD
   let mut i = 0
   while i < index && i < items.length() {
-    y += (if items[i].kind == Separator { PAGE_MENU_SEP_H } else { PAGE_MENU_ROW_H }) + PAGE_MENU_GAP
+    if items[i].kind != Separator {
+      y += PAGE_MENU_ROW_H + PAGE_MENU_GAP
+    } else if page_menu_sep_shown(items, i) {
+      y += PAGE_MENU_SEP_H + PAGE_MENU_GAP
+    }
     i += 1
   }
   y
@@ -441,9 +462,9 @@ fn page_menu_state_of(mm : collections::OrderedMap[String, codec::Json]) -> Opti
     Some(codec::Json::False) => Some(false)
     _ => None
   }
-  // A level the path does not reach (past its length, or through a row that opens nothing) is no level of this model.
+  // A level the path does not reach (past its open depth, or through a row that opens nothing) is no level of this model.
   let st = PageMenuState::{ epoch, level, items, path, sub_rect, icon_scope, dark_mode }
-  if level > path.length() || (level > 0 && page_menu_level_items(st, level).length() == 0) { return None }
+  if level > 0 && page_menu_level_items(st, level).length() == 0 { return None }
   Some(st)
 }
 
@@ -464,8 +485,9 @@ fn page_menu_num(d : Double) -> String {
 }
 
 /// Which rows level `level` shows: the model (its epoch and size), the icon scope its bitmaps come from, and the path
-/// leading to that level.
+/// leading to that level (or "closed" when the level is no longer open).
 fn page_menu_level_key(st : PageMenuState, level : Int) -> String {
+  if level < 0 || (level > 0 && page_menu_level_items(st, level).length() == 0) { return "closed" }
   let sb = StringBuilder::new()
   sb.write_string("\{st.epoch}/\{st.items.length()}/\{st.icon_scope}")
   for k in 0..<level {
@@ -550,21 +572,25 @@ fn page_menu_row(
     .radius(12.0)
     .rigid()
     .ground(view::Live::By(fn() {
-      lg::over(sidebar_menu_ground_for(dark()), lg::alpha(lg::surface_in(b).ink, 0.09 * hover_t()))
+      let d = dark()
+      lg::over(sidebar_menu_ground_for(d), lg::alpha(lg::surface_for(d).ink, 0.09 * hover_t()))
     }))
-    .on_pointer_moved(on_moved)
     let role = if it.kind == Submenu { view::Role::MenuItem } else { view::Role::Button }
     let _ = b.says(Some(view::said(role, label=it.label)))
     if takes {
-      let _ = b.on_press(on_press)
+      let _ = b.on_pointer_moved(on_moved).on_press(on_press)
+    }
+    let disabled_ink = fn() -> Int64 {
+      let d = dark()
+      if d { lg::surface_for(true).ink_tertiary } else { 0x6E6E73FFL }
     }
     let ink = fn() -> Int64 {
-      let s = lg::surface_in(b)
-      if it.enabled { s.ink } else { s.ink_tertiary }
+      let s = lg::surface_for(dark())
+      if it.enabled { s.ink } else { disabled_ink() }
     }
     let ink2 = fn() -> Int64 {
-      let s = lg::surface_in(b)
-      if it.enabled { s.ink_secondary } else { s.ink_tertiary }
+      let s = lg::surface_for(dark())
+      if it.enabled { s.ink_secondary } else { disabled_ink() }
     }
     if icons {
       let icon = if (it.kind == Check || it.kind == Radio) && it.checked { shell_ui::ICON_CHECK } else { it.icon }
@@ -599,6 +625,17 @@ pub fn build_page_menu_card(
   level : Int,
   invoke : (String, String) -> Unit,
 ) -> view::View {
+  let cancel_pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  build_page_menu_card_with(parent, state, level, invoke, cancel_pending)
+}
+
+fn build_page_menu_card_with(
+  parent : view::View,
+  state : signals::Signal[PageMenuState],
+  level : Int,
+  invoke : (String, String) -> Unit,
+  cancel_pending : signals::Ref[() -> Unit],
+) -> view::View {
   // Where the pointer was at the last move over a row (this window's terms), the row it is over (-1: none), the
   // pending step's stop, the state this card set itself (to tell its own changes from others'), and the count of
   // changes that drop a pending step.
@@ -607,7 +644,7 @@ pub fn build_page_menu_card(
   let stop_pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let own : signals::Ref[Option[PageMenuState]] = signals::ref_new(None)
   let drops : signals::Ref[Int] = signals::ref_new(0)
-  let rows : signals::Ref[Array[view::View]] = signals::ref_new([])
+  let rows : signals::Ref[Array[Option[view::View]]] = signals::ref_new([])
   let reported : signals::Ref[String] = signals::ref_new("")
   let viewport : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let pending_reveal : signals::Ref[Int] = signals::ref_new(-1)
@@ -619,6 +656,7 @@ pub fn build_page_menu_card(
     (stop_pending.v)()
     stop_pending.v = fn() { () }
   }
+  cancel_pending.v = drop_pending
   // Sets the path as this card's own step; whether the menu is still the one it set once the host has heard it.
   let set_path = fn(path : Array[Int]) -> Bool {
     let st = state.get()
@@ -630,11 +668,13 @@ pub fn build_page_menu_card(
     state.get() == next
   }
   parent.box(fn(card : view::View) -> Unit {
-    let dark = fn() -> Bool { page_menu_dark(state.get(), lg::is_dark_in(card)) }
+    let dark_c = signals::computed(fn(_prev) -> Bool { page_menu_dark(state.get(), lg::is_dark_in(card)) })
+    dark_c.set_broadcast(true)
+    let dark = fn() -> Bool { dark_c.get() }
     // Whether the pointer is on row `i` where that row is drawn now (scrolled, or left for a separator, it is not).
     let pointer_on = fn(i : Int) -> Bool {
       if under.v != i || !card.pointer_within() || i < 0 || i >= rows.v.length() { return false }
-      let row = rows.v[i]
+      guard rows.v[i] is Some(row) else { return false }
       let (_, _, w, h) = row.placed_window_now()
       match row.pointer_here() {
         Some((x, y)) => x >= 0.0 && y >= 0.0 && x < w && y < h
@@ -653,6 +693,7 @@ pub fn build_page_menu_card(
     }
     let light_row = fn(i : Int) -> Unit {
       let st = state.get()
+      if level > 0 && page_menu_level_items(st, level).length() == 0 { return }
       if !set_path(page_menu_hover_path(st, level, i)) { return }
       let items = page_menu_level_items(state.get(), level)
       if i >= 0 && i < items.length() && items[i].kind == Submenu && page_menu_selectable(items[i]) {
@@ -667,13 +708,15 @@ pub fn build_page_menu_card(
     }
     let moved_over = fn(i : Int) -> Unit {
       under.v = i
+      let (cx, cy, _, _) = card.placed_window_now()
       let p = match card.pointer_here() {
-        Some(pt) => pt
+        Some((px, py)) => (px + cx, py + cy)
         None => last_pointer.v
       }
       let from = last_pointer.v
       last_pointer.v = p
       let st = state.get()
+      if level > 0 && page_menu_level_items(st, level).length() == 0 { return }
       let sub_open = level >= 0 && st.path.length() > level + 1 && st.path[level] != i
       if sub_open && page_menu_aims(from, p, st.sub_rect) {
         later(PAGE_MENU_AIM_MS, fn() {
@@ -729,7 +772,13 @@ pub fn build_page_menu_card(
         reported.v = ""
         return
       }
-      let (x, y, w, h) = rows.v[i].placed_window_now()
+      let (x, y, w, h) = match rows.v[i] {
+        Some(row) => row.placed_window_now()
+        None => {
+          reported.v = ""
+          return
+        }
+      }
       let shown = match viewport.v {
         Some(vp) => {
           let (_, vy, _, vh) = vp.placed_window_now()
@@ -796,19 +845,24 @@ pub fn build_page_menu_card(
           let st0 = state.untracked()
           let items = page_menu_level_items(st0, level)
           let icons = page_menu_has_icons(items)
-          let built : Array[view::View] = []
+          let built : Array[Option[view::View]] = []
           for i in 0..<items.length() {
             let it = items[i]
+            if it.kind == Separator && !page_menu_sep_shown(items, i) {
+              built.push(None)
+              continue
+            }
             let lit = fn() -> Bool {
               let st = state.get()
               level >= 0 && level < st.path.length() && st.path[level] == i
             }
-            built.push(page_menu_row(body, it, icons, st0.icon_scope, lit, dark,
+            built.push(Some(page_menu_row(body, it, icons, st0.icon_scope, lit, dark,
               fn() { moved_over(i) },
               fn() {
                 drop_pending()
                 if !page_menu_selectable(it) { return }
                 let st = state.get()
+                if level > 0 && page_menu_level_items(st, level).length() == 0 { return }
                 if it.kind == Submenu {
                   let _ = set_path(page_menu_open_path(PageMenuState::{ ..st, path: page_menu_hover_path(st, level, i) }, level))
                   return
@@ -817,7 +871,7 @@ pub fn build_page_menu_card(
                 path.push(i)
                 invoke("pageMenuActivate", page_menu_path_json(st.epoch, path))
               },
-            ))
+            )))
           }
           rows.v = built
           reported.v = ""
@@ -839,12 +893,19 @@ pub fn build_page_menu_level(
   let _ = root.fill().ground(0L).padding((PAGE_MENU_SHADOW_PAD, PAGE_MENU_SHADOW_PAD, PAGE_MENU_SHADOW_PAD, PAGE_MENU_SHADOW_PAD))
   .lines_up(Some(view::Along::Start))
   if level < 0 { return }
+  let cancel_pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let _ = root
-  .on_wheel(fn(_w) { invoke("pageMenuCancel", "{}") })
+  .on_wheel(fn(_w) {
+    (cancel_pending.v)()
+    invoke("pageMenuCancel", "{}")
+  })
   .on_key(fn(k) {
     if k.mods != 0 { return false }
     let st = state.get()
     let (path, act) = page_menu_key(st, k.code)
+    if path != st.path || act != Stay {
+      (cancel_pending.v)()
+    }
     if path != st.path {
       state.set(PageMenuState::{ ..st, path })
       invoke("pageMenuPath", page_menu_path_json(st.epoch, path))
@@ -856,5 +917,5 @@ pub fn build_page_menu_level(
     }
     true
   })
-  let _ = build_page_menu_card(root, state, level, invoke)
+  let _ = build_page_menu_card_with(root, state, level, invoke, cancel_pending)
 }
