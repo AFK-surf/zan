@@ -76,6 +76,7 @@
 #include "components/omnibox/browser/autocomplete_match.h"
 #include "components/prefs/pref_service.h"
 #include "components/sessions/content/session_tab_helper.h"
+#include "components/split_tabs/split_tab_id.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
 #include "components/zoom/zoom_controller.h"
@@ -4252,7 +4253,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
           continue;
         }
         const int tab_id = sessions::SessionTabHelper::IdForTab(wc).id();
-        const bool in_split = model->GetSplitForTab(i).has_value();
+        const std::optional<split_tabs::SplitTabId> split_id =
+            model->GetSplitForTab(i);
+        const bool in_split = split_id.has_value();
         base::DictValue entry;
         entry.Set("id", tab_id);
         entry.Set("title", base::UTF16ToUTF8(wc->GetTitle()));
@@ -4260,6 +4263,9 @@ base::DictValue ZanInvarSidebar::BuildSnapshot() const {
         entry.Set("url", url);
         entry.Set("pinned", model->IsTabPinned(i));
         entry.Set("inSplit", in_split);
+        if (split_id.has_value()) {
+          entry.Set("splitId", split_id->ToString());
+        }
         entry.Set("loading", wc->IsLoading());
         const auto prof_placements_it =
             tab_placements_by_profile_.find(active_profile_id);

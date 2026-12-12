@@ -482,8 +482,8 @@ test "shell_ui zero-global-theme: Settings pane+shadow, sidebar mount isolation,
 
     // 3. Dark sidebar dragged tab ghost keeps dark card ground + >=4.5:1 title contrast when global lg::is_dark() flips false!
     lg::set_dark(Some(true))
-    let tab1 = ShellTabItem::{ id: "1", title: "First Tab", url: "https://one.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: true, playing_audio: false, muted: false, loading: false, unloaded: false }
-    let tab2 = ShellTabItem::{ id: "2", title: "Second Tab", url: "https://two.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: false, playing_audio: false, muted: false, loading: false, unloaded: false }
+    let tab1 = ShellTabItem::{ id: "1", title: "First Tab", url: "https://one.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: true, playing_audio: false, muted: false, loading: false, split_id: "", unloaded: false }
+    let tab2 = ShellTabItem::{ id: "2", title: "Second Tab", url: "https://two.example/", folder_id: "", space_id: "sp-work", pinned: false, favorite: false, active: false, playing_audio: false, muted: false, loading: false, split_id: "", unloaded: false }
     let f_dr = ui::Field::new()
     let s_dr = signals::signal_by(proto::OmniSuggestState::empty(), same=fn(_a, _b) { false })
     let base_dr = ntp_test_model(f_dr, s_dr)

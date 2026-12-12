@@ -1,0 +1,280 @@
+// Offline Pion/Invar unit tests for sidebar side-by-side split-view tab cards.
+
+fn split_test_snapshot(
+  dark : Bool,
+  active_tab_id : Int,
+  width : Int,
+  tabs_json : String,
+  folders_json~ : String = "[]",
+) -> SidebarSnapshot {
+  let dk = if dark { "true" } else { "false" }
+  parse_snapshot_json(
+    "{\"windowId\":\"w-split-test\",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"faviconScope\":\"p:SplitTest\",\"darkMode\":\{dk},\"canGoBack\":true,\"canGoForward\":false,\"activeTabId\":\{active_tab_id},\"activeUrl\":\"https://api.example.com\",\"splitActive\":true,\"sidebarWidth\":\{width},\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":\{folders_json},\"tabs\":[\{tabs_json}]}",
+  )
+}
+
+test "Split tab group merges same splitId into one horizontal two-slot row, isolates distinct splitIds, and falls back for isolated or legacy inSplit tabs" {
+  with_zan_test_globals(fn() {
+    let tabs_json =
+      "{\"id\":100,\"title\":\"Plain Tab\",\"url\":\"https://plain.example\",\"spaceId\":\"sp-work\",\"inSplit\":false}," +
+      "{\"id\":101,\"title\":\"Alpha Left\",\"url\":\"https://a1.example\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-alpha\"}," +
+      "{\"id\":102,\"title\":\"Alpha Right\",\"url\":\"https://a2.example\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-alpha\"}," +
+      "{\"id\":103,\"title\":\"Beta Left\",\"url\":\"https://b1.example\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-beta\"}," +
+      "{\"id\":104,\"title\":\"Beta Right\",\"url\":\"https://b2.example\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-beta\"}," +
+      "{\"id\":105,\"title\":\"Solo Split\",\"url\":\"https://solo.example\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-solo\"}," +
+      "{\"id\":106,\"title\":\"Legacy Split\",\"url\":\"https://legacy.example\",\"spaceId\":\"sp-work\",\"inSplit\":true}"
+    let snap = split_test_snapshot(false, 101, 240, tabs_json)
+    debug_assert(snap.tabs.length() == 7, "all 7 tabs parsed")
+    debug_assert(snap.tabs[1].split_id == "sp-alpha" && snap.tabs[2].split_id == "sp-alpha", "sp-alpha parsed")
+    debug_assert(snap.tabs[3].split_id == "sp-beta" && snap.tabs[4].split_id == "sp-beta", "sp-beta parsed")
+    debug_assert(snap.tabs[6].in_split && snap.tabs[6].split_id == "", "legacy inSplit without splitId defaults to empty string")
+
+    let st = SidebarStore::new(1, fn(_, _) { () }, fn(_, _, _, _) { () })
+    st.apply_snapshot(snap)
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    let (a1x, a1y, a1w, a1h) = t.get(view::Role::Button, label="Alpha Left").rect
+    let (a2x, a2y, a2w, a2h) = t.get(view::Role::Button, label="Alpha Right").rect
+    let (b1x, b1y, b1w, b1h) = t.get(view::Role::Button, label="Beta Left").rect
+    let (b2x, b2y, b2w, b2h) = t.get(view::Role::Button, label="Beta Right").rect
+    let (_, sy, _, _) = t.get(view::Role::Button, label="Solo Split").rect
+    let (_, ly, _, _) = t.get(view::Role::Button, label="Legacy Split").rect
+
+    // Alpha pair shares one horizontal row with non-overlapping left/right boxes.
+    debug_assert((a1y - a2y).abs() < 1.0, "Alpha Left and Alpha Right must share one row Y")
+    debug_assert(a1x + a1w <= a2x + 0.5, "Alpha Left must sit strictly left of Alpha Right without overlap")
+    debug_assert(a1w > 60.0 && a2w > 60.0 && a1h >= 28.0 && a2h >= 28.0, "Alpha halves have valid geometry")
+
+    // Beta pair sits on its own row exactly one 40pt slot below Alpha (never merged with Alpha).
+    debug_assert((b1y - b2y).abs() < 1.0, "Beta Left and Beta Right must share one row Y")
+    debug_assert(b1x + b1w <= b2x + 0.5, "Beta Left must sit strictly left of Beta Right without overlap")
+    debug_assert((b1y - a1y - 40.0).abs() < 2.0, "Beta split row must be 40pt below Alpha split row")
+    debug_assert(b1w > 60.0 && b2w > 60.0 && b1h >= 28.0 && b2h >= 28.0, "Beta halves have valid geometry")
+
+    // Isolated splitId and legacy inSplit-without-splitId stay visible as ordinary rows below Beta.
+    debug_assert(sy > b1y + 20.0, "Solo Split falls back to its own row below Beta")
+    debug_assert(ly > sy + 20.0, "Legacy Split without splitId falls back to its own row below Solo")
+    debug_assert(t.fanout_faults().length() == 0, "split rows stay within fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split tab group interactions: click activates each half, right-click opens each context menu, hover reveals close with zero resting click-through" {
+  with_zan_test_globals(fn() {
+    let calls : Array[(String, String)] = []
+    let tabs_json =
+      "{\"id\":201,\"title\":\"Left Pane\",\"url\":\"https://left.example\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-pair\"}," +
+      "{\"id\":202,\"title\":\"Right Pane\",\"url\":\"https://right.example\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-pair\"}"
+    let st = SidebarStore::new(2, fn(m, p) { calls.push((m, p)) }, fn(_, _, _, _) { () })
+    st.apply_snapshot(split_test_snapshot(false, 201, 240, tabs_json))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=600.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    // Resting state: close buttons must NOT be mounted (zero alpha=0 click-through).
+    debug_assert(t.query(view::Role::Button, label="Close Left Pane") is None, "Close Left Pane must not exist while unhovered")
+    debug_assert(t.query(view::Role::Button, label="Close Right Pane") is None, "Close Right Pane must not exist while unhovered")
+
+    // Clicking right half activates tab 202; clicking left half activates tab 201.
+    let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Right Pane").rect
+    t.click(view::Role::Button, label="Right Pane")
+    t.draw()
+    let mut saw_202 = false
+    for c in calls {
+      if c.0 == "activateTab" && c.1 == "{\"id\":202}" { saw_202 = true }
+    }
+    debug_assert(saw_202, "clicking right half must invoke activateTab 202")
+
+    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Left Pane").rect
+    t.click(view::Role::Button, label="Left Pane")
+    t.draw()
+    let mut saw_201 = false
+    for c in calls {
+      if c.0 == "activateTab" && c.1 == "{\"id\":201}" { saw_201 = true }
+    }
+    debug_assert(saw_201, "clicking left half must invoke activateTab 201")
+
+    // Right-clicking each half targets that specific tab's context menu.
+    t.right_click(lx + lw * 0.4, ly + lh * 0.5)
+    t.run_for(100.0)
+    debug_assert(st.context_menu_kind.untracked() == "tab" && st.context_menu_target_id.untracked() == "201", "right-click left half opens tab 201 menu")
+    t.key(ui::key_escape)
+    t.run_for(100.0)
+
+    t.right_click(rx + rw * 0.4, ry + rh * 0.5)
+    t.run_for(100.0)
+    debug_assert(st.context_menu_kind.untracked() == "tab" && st.context_menu_target_id.untracked() == "202", "right-click right half opens tab 202 menu")
+    t.key(ui::key_escape)
+    t.run_for(100.0)
+
+    // Hovering left half mounts Close Left Pane (while Right remains unmounted) and clicking it after 2 frames closes tab 201.
+    t.move_to(lx + lw * 0.5, ly + lh * 0.5)
+    t.draw()
+    t.draw()
+    t.draw()
+    debug_assert(t.query(view::Role::Button, label="Close Left Pane") is Some(_), "hovering left half must mount Close Left Pane")
+    debug_assert(t.query(view::Role::Button, label="Close Right Pane") is None, "hovering left half must keep Close Right Pane unmounted")
+    t.click(view::Role::Button, label="Close Left Pane")
+    t.draw()
+    let mut closed_201 = false
+    for c in calls {
+      if c.0 == "closeTab" && c.1 == "{\"id\":201}" { closed_201 = true }
+    }
+    debug_assert(closed_201, "clicking hovered Close Left Pane must invoke closeTab 201")
+    debug_assert(t.fanout_faults().length() == 0, "split interactions stay within fanout <= 64")
+    t.dispose()
+  })
+}
+
+test "Split tab group craft & contrast gates pass in Light, Dark, Narrow 200pt, and collapsed folder active split" {
+  with_zan_test_globals(fn() {
+    let folders_json = "[{\"id\":\"fl-1\",\"name\":\"Research\",\"collapsed\":true,\"items\":[]}]"
+    let tabs_json =
+      "{\"id\":301,\"title\":\"Folder Split L\",\"url\":\"https://fl1.example\",\"spaceId\":\"sp-work\",\"folderId\":\"fl-1\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-fld\"}," +
+      "{\"id\":302,\"title\":\"Folder Split R\",\"url\":\"https://fl2.example\",\"spaceId\":\"sp-work\",\"folderId\":\"fl-1\",\"pinned\":true,\"inSplit\":true,\"splitId\":\"sp-fld\"}," +
+      "{\"id\":303,\"title\":\"API Reference Documentation\",\"url\":\"https://api.example.com\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-today-a\"}," +
+      "{\"id\":304,\"title\":\"Architecture Overview Map\",\"url\":\"https://maps.example.com\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-today-a\"}," +
+      "{\"id\":305,\"title\":\"Design System Tokens\",\"url\":\"https://design.example.com\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-today-b\"}," +
+      "{\"id\":306,\"title\":\"Layout Grid Specification\",\"url\":\"https://spec.example.com\",\"spaceId\":\"sp-work\",\"inSplit\":true,\"splitId\":\"sp-today-b\"}"
+
+    let cases : Array[(String, Bool, Double, Int)] = [
+      ("light-240-left", false, 240.0, 303),
+      ("light-240-right", false, 240.0, 304),
+      ("dark-240-left", true, 240.0, 303),
+      ("dark-240-right", true, 240.0, 304),
+      ("narrow-200-light", false, 200.0, 303),
+      ("narrow-200-dark", true, 200.0, 304),
+      ("collapsed-folder-active-split", false, 240.0, 301),
+    ]
+    for c in cases {
+      let (label, dark, width, active_id) = c
+      lg::set_dark(Some(dark))
+      let st = SidebarStore::new(3, fn(_, _) { () }, fn(_, _, _, _) { () })
+      st.apply_snapshot(split_test_snapshot(dark, active_id, width.to_int(), tabs_json, folders_json=folders_json))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=width, h=720.0, theme=lg::ui_theme, fanout_limit=64)
+      t.run_for(200.0)
+      lg::assert_apple_ui(t, label="split-tab-" + label)
+      let cf = t.contrast_faults()
+      debug_assert(cf.length() == 0, label + ": contrast_faults == 0, got: " + cf.join("; "))
+      debug_assert(t.fanout_faults().length() == 0, label + ": fanout <= 64")
+      if active_id == 301 {
+        let (fx1, fy1, fw1, _) = t.get(view::Role::Button, label="Folder Split L").rect
+        let (fx2, fy2, _, _) = t.get(view::Role::Button, label="Folder Split R").rect
+        debug_assert((fy1 - fy2).abs() < 1.0 && fx1 + fw1 <= fx2 + 0.5, "collapsed folder shows active split pair side-by-side")
+      }
+      t.dispose()
+    }
+  })
+}
+
+fn split_drag_tab(id : Int, split_id : String, pinned~ : Bool = false) -> TabItem {
+  TabItem::{
+    ..tm_tab(id, "Page\{id}"),
+    pinned,
+    in_split: split_id != "",
+    split_id,
+  }
+}
+
+test "Split tab group drag preserves split contiguity before and after pair swap in Today and Pinned" {
+  with_zan_test_globals(fn() {
+    let results : Array[String] = []
+    for pin in [false, true] {
+      let calls : Array[String] = []
+      let st = SidebarStore::new(373, fn(m, p) { if m == "moveTab" { calls.push(p) } }, fn(_, _, _, _) { () })
+      let a = split_drag_tab(1, "pair", pinned=pin)
+      let b = split_drag_tab(2, "pair", pinned=pin)
+      let c = split_drag_tab(3, "", pinned=pin)
+      let d = split_drag_tab(4, "", pinned=pin)
+      st.apply_snapshot(tm_snapshot([a, b, c, d]))
+      let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=640.0, theme=lg::ui_theme, fanout_limit=64)
+      t.run_for(200.0)
+      for rev in [false, true] {
+        if rev {
+          st.apply_snapshot(tm_snapshot([b, a, c, d]))
+          t.run_for(180.0)
+        }
+        let left = if rev { 2 } else { 1 }
+        let (x, y, w, h) = t.get(view::Role::Button, label="Page4").rect
+        let (u, v, j, k) = t.get(view::Role::Button, label="Page\{left}").rect
+        for bottom in [false, true] {
+          calls.clear()
+          let end_ratio = if bottom { 0.85 } else { 0.15 }
+          t.drag(x + w * 0.4, y + h * 0.5, u + j * 0.4, v + k * end_ratio, steps=12)
+          t.run_for(220.0)
+          let want = if bottom { 3 } else { left }
+          if !calls.contains("{\"id\":4,\"beforeId\":\{want}}") {
+            results.push("pin=\{pin} rev=\{rev} bottom=\{bottom} want=\{want} got=" + calls.join(","))
+          }
+        }
+      }
+      debug_assert(t.fanout_faults().length() == 0, "split drag stays <= 64 fanout")
+      t.dispose()
+    }
+    debug_assert(results.length() == 0, results.join("; "))
+  })
+}
+
+test "Split tab group hovered close button passes Apple UI, contrast=0, and fanout<=64 at 200pt and 240pt in Light and Dark" {
+  with_zan_test_globals(fn() {
+    for dark in [false, true] {
+      for width in [200.0, 240.0] {
+        lg::set_dark(Some(dark))
+        let st = SidebarStore::new(374, fn(_, _) { () }, fn(_, _, _, _) { () })
+        let a = TabItem::{ ..tm_tab(1, "Left"), split_id: "a", in_split: true }
+        let b = TabItem::{ ..tm_tab(2, "Right"), split_id: "a", in_split: true }
+        st.apply_snapshot(tm_snapshot([a, b], dark=dark))
+        let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=width, h=600.0, theme=lg::ui_theme, fanout_limit=64)
+        t.run_for(200.0)
+        lg::assert_apple_ui(t, label="split-close-rest")
+        let (x, y, w, h) = t.get(view::Role::Button, label="Left").rect
+        t.move_to(x + w * 0.4, y + h * 0.5)
+        t.run_for(100.0)
+        let (u, v, j, k) = t.get(view::Role::Button, label="Close Left").rect
+        t.move_to(u + j * 0.5, v + k * 0.5)
+        t.run_for(150.0)
+        lg::assert_apple_ui(t, label="split-close-hover")
+        debug_assert(t.contrast_faults().length() == 0, "hovered close button contrast == 0")
+        debug_assert(t.fanout_faults().length() == 0, "hovered close button fanout <= 64")
+        t.dispose()
+      }
+    }
+  })
+}
+
+test "Split tab group shell_middle_press closes the pointed half (left vs right) and resting tap cannot close" {
+  with_zan_test_globals(fn() {
+    let calls : Array[String] = []
+    let st = SidebarStore::new(375, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+    let a = TabItem::{ ..tm_tab(1, "Left"), in_split: true, split_id: "pair" }
+    let b = TabItem::{ ..tm_tab(2, "Right"), in_split: true, split_id: "pair" }
+    st.apply_snapshot(tm_snapshot([a, b]))
+    let t = ui::Tester::tree(fn(root) { build_sidebar_view(root, st) }, w=240.0, h=600.0, theme=lg::ui_theme, fanout_limit=64)
+    t.run_for(200.0)
+
+    // Middle press on right half closes tab 2 (not tab 1).
+    let (rx, ry, rw, rh) = t.get(view::Role::Button, label="Right").rect
+    t.move_to(rx + rw * 0.4, ry + rh * 0.5)
+    t.run_for(100.0)
+    calls.clear()
+    debug_assert(shell_ui::shell_middle_press(), "middle press on right half hits")
+    debug_assert(calls.contains("closeTab:{\"id\":2}") && !calls.contains("closeTab:{\"id\":1}"), "right half middle press closes tab 2: " + calls.join(","))
+
+    // Middle press on left half closes tab 1 (not tab 2).
+    let (lx, ly, lw, lh) = t.get(view::Role::Button, label="Left").rect
+    t.move_to(lx + lw * 0.4, ly + lh * 0.5)
+    t.run_for(100.0)
+    calls.clear()
+    debug_assert(shell_ui::shell_middle_press(), "middle press on left half hits")
+    debug_assert(calls.contains("closeTab:{\"id\":1}") && !calls.contains("closeTab:{\"id\":2}"), "left half middle press closes tab 1: " + calls.join(","))
+
+    // Single-frame tap on unhovered trailing close zone must not close either tab.
+    t.move_to(0.0, 0.0)
+    t.run_for(100.0)
+    calls.clear()
+    t.tap_once(rx + rw - 14.0, ry + rh * 0.5)
+    t.run_for(150.0)
+    debug_assert(!calls.contains("closeTab:{\"id\":1}") && !calls.contains("closeTab:{\"id\":2}"), "resting single-frame tap cannot close: " + calls.join(","))
+    t.dispose()
+  })
+}

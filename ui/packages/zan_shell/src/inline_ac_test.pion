@@ -9,6 +9,7 @@ fn mk_ac_tab(id : Int, title : String, url : String) -> TabItem {
     space_id: "sp1",
     folder_id: "",
     in_split: false,
+    split_id: "",
     loading: false,
     audible: false,
     muted: false,

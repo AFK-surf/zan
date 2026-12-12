@@ -64,6 +64,17 @@ pub let SHELL_ROW_SLOT_H : Double = 40.0
 ///| field, Essentials, folders. Invar draws a corner smooth 1.25 of its radius out (superellipse 1.5), so its 12 (the
 ///| ladder's block corner) is the drawn match for Zen's.
 pub let SHELL_ROW_R : Double = 12.0
+///| Split-tab group outer corner radius (`SHELL_ROW_R`), inner padding (3pt), and inner half-slot radius
+///| (matches the `lg` theme ladder minimum `[28, 20, 12]` and Zen's `--tab-border-radius`).
+pub let SHELL_SPLIT_GROUP_R : Double = SHELL_ROW_R
+pub let SHELL_SPLIT_GROUP_PAD : Double = 3.0
+pub let SHELL_SPLIT_SLOT_R : Double = SHELL_ROW_R
+///| Centered vertical hairline height between two halves of an inactive split-tab row.
+pub let SHELL_SPLIT_DIVIDER_H : Double = 16.0
+///| Minimum half-slot width to reveal the compact close button on hover (matches Zen's `min-width: 70px`).
+pub let SHELL_SPLIT_CLOSE_MIN_W : Double = 70.0
+///| Trailing title room reserved inside a hovered split-tab half while its compact close button is mounted.
+pub let SHELL_SPLIT_CLOSE_ROOM : Double = 22.0
 ///| How far a folder's rows sit in under its name (Zen's `--zen-folder-indent`).
 pub let SHELL_FOLDER_INDENT : Double = 14.0
 ///| (Frame measures built from the tokens live here, after them: a file's globals are made in order, another
@@ -182,6 +193,21 @@ pub fn shell_boost_mark() -> Int64 {
 ///| #101010 (light) or #E2E2E2 (dark).
 pub fn shell_wash_hover(dark : Bool) -> Int64 {
   if dark { 0xE2E2E212L } else { 0x10101012L }
+}
+
+///| Focused half-slot inset wash inside an active split-tab group card.
+pub fn shell_split_slot_active_wash(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF16L } else { 0x0E161E16L }
+}
+
+///| Subtle partner half-slot hover wash inside an active split-tab group card.
+pub fn shell_split_slot_hover_wash(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF0CL } else { 0x0E161E0CL }
+}
+
+///| Centered vertical divider ink between two halves of an inactive split-tab group row.
+pub fn shell_frame_divider(dark : Bool) -> Int64 {
+  if dark { 0xFFFFFF29L } else { 0x00000024L }
 }
 
 ///| Arc-style soft luminous Space-accent border ring for the active Favorite tile.
