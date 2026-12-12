@@ -78,9 +78,12 @@
 #include "components/sessions/content/session_tab_helper.h"
 #include "components/split_tabs/split_tab_visual_data.h"
 #include "components/tabs/public/tab_interface.h"
+#include "components/zoom/zoom_controller.h"
+#include "components/zoom/zoom_observer.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
+#include "third_party/blink/public/common/page/page_zoom.h"
 #include "third_party/metrics_proto/omnibox_event.pb.h"
 #include "third_party/skia/include/core/SkColor.h"
 #include "third_party/skia/include/core/SkRect.h"
@@ -399,9 +402,68 @@ class ZanInvarSidebar::PendingArchiveObserver
     }
   }
 
+  void WebContentsDestroyed() override {
+    Observe(nullptr);
+    if (ZanInvarSidebar* owner = owner_) {
+      const int tid = tab_id_;
+      owner->CommitPendingArchive(tid, /*transferred=*/false);
+    }
+  }
+
  private:
   raw_ptr<ZanInvarSidebar> owner_;
   int tab_id_;
+};
+
+class ZanInvarSidebar::PendingModelObserver : public TabStripModelObserver {
+ public:
+  PendingModelObserver(TabStripModel* model, ZanInvarSidebar* owner)
+      : owner_(owner) {
+    if (model) {
+      observation_.Observe(model);
+    }
+  }
+  ~PendingModelObserver() override = default;
+
+  void OnTabStripModelChanged(
+      TabStripModel* tab_strip_model,
+      const TabStripModelChange& change,
+      const TabStripSelectionChange& /*selection*/) override {
+    if (!owner_ || change.type() != TabStripModelChange::kRemoved) {
+      return;
+    }
+    ZanInvarSidebar* owner = owner_;
+    std::vector<std::pair<int, bool>> to_commit;
+    for (const auto& removed : change.GetRemove()->contents) {
+      if (!removed.contents) {
+        continue;
+      }
+      const int tid =
+          sessions::SessionTabHelper::IdForTab(removed.contents).id();
+      auto it = owner->pending_archives_.find(tid);
+      if (it != owner->pending_archives_.end() &&
+          it->second.source_model == tab_strip_model) {
+        to_commit.emplace_back(
+            tid, removed.remove_reason ==
+                     TabRemovedReason::kInsertedIntoOtherTabStrip);
+      }
+    }
+    for (const auto& [tid, transferred] : to_commit) {
+      owner->CommitPendingArchive(tid, transferred);
+    }
+  }
+
+  void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override {
+    observation_.Reset();
+    if (ZanInvarSidebar* owner = owner_) {
+      owner->ClearPendingArchivesForModel(tab_strip_model);
+    }
+  }
+
+ private:
+  base::ScopedObservation<TabStripModel, TabStripModelObserver> observation_{
+      this};
+  raw_ptr<ZanInvarSidebar> owner_;
 };
 
 class ZanInvarSidebar::ActiveSecurityObserver
@@ -419,6 +481,39 @@ class ZanInvarSidebar::ActiveSecurityObserver
   void WebContentsDestroyed() override { Observe(nullptr); }
 
  private:
+  raw_ptr<ZanInvarSidebar> owner_;
+};
+
+class ZanInvarSidebar::ActiveZoomObserver : public zoom::ZoomObserver {
+ public:
+  ActiveZoomObserver(zoom::ZoomController* controller,
+                     content::WebContents* wc,
+                     ZanInvarSidebar* owner)
+      : web_contents_(wc), owner_(owner) {
+    if (controller) {
+      observation_.Observe(controller);
+    }
+  }
+
+  content::WebContents* web_contents() const { return web_contents_.get(); }
+
+  void OnZoomControllerDestroyed(zoom::ZoomController* /*source*/) override {
+    observation_.Reset();
+    web_contents_ = nullptr;
+  }
+
+  void OnZoomChanged(
+      const zoom::ZoomController::ZoomChangedEventData& data) override {
+    if (owner_) {
+      owner_->OnActiveTabZoomChanged(data.web_contents, data.old_zoom_level,
+                                     data.new_zoom_level, data.can_show_bubble);
+    }
+  }
+
+ private:
+  base::ScopedObservation<zoom::ZoomController, zoom::ZoomObserver>
+      observation_{this};
+  raw_ptr<content::WebContents> web_contents_;
   raw_ptr<ZanInvarSidebar> owner_;
 };
 
@@ -462,7 +557,11 @@ ZanInvarSidebar::~ZanInvarSidebar() {
   }
   profile_storage_observation_.Reset();
   profile_manager_observation_.Reset();
+  active_zoom_observer_.reset();
   active_security_observer_.reset();
+  pending_model_observers_.clear();
+  pending_archives_.clear();
+  clear_today_batches_.clear();
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -608,17 +707,20 @@ void ZanInvarSidebar::RebindActiveTabStripObserver() {
   TabStripModel* next_model = active ? active->GetTabStripModel() : nullptr;
   if (observed_model_ == next_model) {
     RebindActiveSecurityObserver();
+    RebindActiveZoomObserver();
     return;
   }
   if (observed_model_) {
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
   }
+  active_zoom_observer_.reset();
   active_security_observer_.reset();
   if (next_model) {
     observed_model_ = next_model;
     observed_model_->AddObserver(this);
     RebindActiveSecurityObserver();
+    RebindActiveZoomObserver();
     const std::string pid = GetActiveProfileId();
     if (!pid.empty()) {
       for (int i = 0; i < observed_model_->count(); ++i) {
@@ -924,10 +1026,166 @@ void ZanInvarSidebar::CancelPendingArchive(int tab_id) {
   }
   PendingArchive pending = std::move(it->second);
   pending_archives_.erase(it);
+  PrunePendingModelObserver(pending.source_model);
+  if (pending.clear_today_batch_id != 0) {
+    OnClearTodayTabSettled(pending.clear_today_batch_id, /*closed=*/false);
+  }
   // User cancelled beforeunload: never write a ghost archive record, and clear
   // pending entry so a later unrelated close will not archive it either.
   Reply(pending.reply_surface_id, pending.req_id, false,
         base::Value("tab_close_cancelled"));
+}
+
+void ZanInvarSidebar::EnsurePendingModelObserved(TabStripModel* model) {
+  if (!model || pending_model_observers_.contains(model)) {
+    return;
+  }
+  pending_model_observers_[model] =
+      std::make_unique<PendingModelObserver>(model, this);
+}
+
+void ZanInvarSidebar::PrunePendingModelObserver(TabStripModel* model) {
+  if (!model) {
+    return;
+  }
+  for (const auto& [tid, pending] : pending_archives_) {
+    if (pending.source_model == model) {
+      return;
+    }
+  }
+  pending_model_observers_.erase(model);
+}
+
+void ZanInvarSidebar::ClearPendingArchivesForModel(
+    TabStripModel* tab_strip_model) {
+  if (!tab_strip_model) {
+    return;
+  }
+  for (auto it = pending_archives_.begin(); it != pending_archives_.end();) {
+    if (it->second.source_model == tab_strip_model) {
+      it->second.observer.reset();
+      it = pending_archives_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = clear_today_batches_.begin();
+       it != clear_today_batches_.end();) {
+    if (it->second.source_model == tab_strip_model) {
+      it = clear_today_batches_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  pending_model_observers_.erase(tab_strip_model);
+}
+
+void ZanInvarSidebar::CommitPendingArchive(int tab_id, bool transferred) {
+  auto it = pending_archives_.find(tab_id);
+  if (it == pending_archives_.end()) {
+    return;
+  }
+  PendingArchive pending = std::move(it->second);
+  pending_archives_.erase(it);
+  pending.observer.reset();
+  PrunePendingModelObserver(pending.source_model);
+  if (pending.clear_today_batch_id != 0) {
+    OnClearTodayTabSettled(pending.clear_today_batch_id,
+                           /*closed=*/!transferred);
+  }
+  if (transferred) {
+    // Tab was transferred live to another window (e.g. MoveTabsToExistingWindow
+    // during surviving-member rescue), NOT closed: never write a ghost archive.
+    Reply(pending.reply_surface_id, pending.req_id, false,
+          base::Value("tab_close_cancelled"));
+    return;
+  }
+  if (IsProfileDeletionCommitted(pending.profile_id, pending.profile_path)) {
+    Reply(pending.reply_surface_id, pending.req_id, false,
+          base::Value("profile_deleting"));
+    return;
+  }
+  if (IsBlankOrInternalNewTab(pending.url)) {
+    Reply(pending.reply_surface_id, pending.req_id, true, base::Value(true));
+    return;
+  }
+  auto* store = ZanSharedStore::GetInstance();
+  if (!store) {
+    Reply(pending.reply_surface_id, pending.req_id, false,
+          base::Value("profile_store_unavailable"));
+    return;
+  }
+  base::DictValue archived;
+  archived.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
+  archived.Set("url", pending.url);
+  archived.Set("title", pending.title.empty() ? pending.url : pending.title);
+  if (!pending.space_id.empty()) {
+    archived.Set("spaceId", pending.space_id);
+  }
+  archived.Set("archivedAt", base::Time::Now().InMillisecondsFSinceUnixEpoch());
+  store->WriteProfile(
+      pending.profile_id,
+      MakeCollectionUpsertPatch("archivedTabs", std::move(archived)),
+      reinterpret_cast<uintptr_t>(this),
+      base::BindOnce(
+          [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
+             std::string restore_pid, base::FilePath restore_profile_path,
+             std::string restore_url, bool ok, uint64_t /*ver*/,
+             std::string err, base::DictValue /*applied*/) {
+            if (!ok) {
+              // Roll back in the original Profile unless deletion has
+              // irreversibly committed (a cancellable beforeunload Stay
+              // keeps the Profile alive so the tab must not be dropped).
+              if (!IsProfileDeletionCommitted(restore_pid,
+                                              restore_profile_path)) {
+                if (ProfileManager* pm = g_browser_process
+                                             ? g_browser_process->profile_manager()
+                                             : nullptr) {
+                  if (Profile* rp = pm->GetProfileByPath(restore_profile_path)) {
+                    ReopenUrlInProfile(rp, restore_url,
+                                       /*foreground=*/false);
+                  }
+                }
+              }
+              if (self) {
+                self->Reply(sid, rid, false,
+                            base::Value(err.empty() ? "archive_write_failed"
+                                                    : err));
+              }
+              return;
+            }
+            if (self) {
+              self->Reply(sid, rid, true, base::Value(true));
+            }
+          },
+          weak_factory_.GetWeakPtr(), pending.reply_surface_id, pending.req_id,
+          pending.profile_id, pending.profile_path, pending.url));
+}
+
+void ZanInvarSidebar::OnClearTodayTabSettled(uint64_t batch_id, bool closed) {
+  auto it = clear_today_batches_.find(batch_id);
+  if (it == clear_today_batches_.end()) {
+    return;
+  }
+  if (closed) {
+    ++it->second.closed;
+  }
+  --it->second.remaining;
+  if (it->second.remaining > 0) {
+    return;
+  }
+  const int closed_count = it->second.closed;
+  const std::string batch_profile_id = std::move(it->second.profile_id);
+  clear_today_batches_.erase(it);
+  if (batch_profile_id == GetActiveProfileId() &&
+      ShouldShowClearTodayToast(closed_count, IsActiveHostWindow())) {
+#if BUILDFLAG(IS_MAC)
+    constexpr bool kIsMac = true;
+#else
+    constexpr bool kIsMac = false;
+#endif
+    ShowToastIfActive(FormatClearTodayToast(kIsMac));
+  }
 }
 
 void ZanInvarSidebar::ReconcileActiveSpaceId() {
@@ -1171,12 +1429,16 @@ bool ZanInvarSidebar::Init() {
   }
 
   if (state_controller_) {
+    collapse_toast_state_.was_collapsed_or_collapsing =
+        state_controller_->GetCollapseState() !=
+        tabs::VerticalTabStripCollapseState::kExpanded;
     collapse_subscription_ = state_controller_->RegisterOnCollapseChanged(
         base::BindRepeating(
             [](base::WeakPtr<ZanInvarSidebar> self,
-               tabs::VerticalTabStripCollapseState /*state*/) {
+               tabs::VerticalTabStripCollapseState state) {
               if (self) {
-                self->PushSnapshot();
+                self->OnSidebarCollapseChanged(
+                    state != tabs::VerticalTabStripCollapseState::kExpanded);
               }
             },
             weak_factory_.GetWeakPtr()));
@@ -1636,6 +1898,84 @@ void ZanInvarSidebar::RebindActiveSecurityObserver() {
   }
 }
 
+void ZanInvarSidebar::RebindActiveZoomObserver() {
+  content::WebContents* active_wc =
+      observed_model_ ? observed_model_->GetActiveWebContents() : nullptr;
+  if (active_zoom_observer_ &&
+      active_zoom_observer_->web_contents() == active_wc) {
+    return;
+  }
+  active_zoom_observer_.reset();
+  if (active_wc) {
+    if (auto* zoom_ctrl = zoom::ZoomController::FromWebContents(active_wc)) {
+      active_zoom_observer_ =
+          std::make_unique<ActiveZoomObserver>(zoom_ctrl, active_wc, this);
+    }
+  }
+}
+
+void ZanInvarSidebar::OnActiveTabZoomChanged(content::WebContents* wc,
+                                             double old_zoom_level,
+                                             double new_zoom_level,
+                                             bool can_show_bubble) {
+  ScheduleCoalescedSnapshot();
+  content::WebContents* active_wc =
+      observed_model_ ? observed_model_->GetActiveWebContents() : nullptr;
+  const GURL& visible = active_wc ? active_wc->GetVisibleURL() : GURL::EmptyGURL();
+  const GURL& url = (active_wc && !visible.is_valid())
+                        ? active_wc->GetLastCommittedURL()
+                        : visible;
+  const int old_percent = static_cast<int>(
+      std::lround(blink::ZoomLevelToZoomFactor(old_zoom_level) * 100.0));
+  const int new_percent = static_cast<int>(
+      std::lround(blink::ZoomLevelToZoomFactor(new_zoom_level) * 100.0));
+  ZoomToastInput input;
+  input.is_active_tab = (active_wc != nullptr && wc == active_wc);
+  input.is_active_host_window = IsActiveHostWindow();
+  input.is_empty_placeholder = IsEmptyPlaceholderTab(active_wc);
+  input.is_blank_or_internal_ntp = !url.is_valid() || url.IsAboutBlank() ||
+                                   IsAboutBlankSpec(url.spec()) ||
+                                   IsInternalNewTabUrlSpec(url.spec());
+  input.is_pdf_document =
+      active_wc && IsPdfMimeType(active_wc->GetContentsMimeType());
+  input.has_persistent_zoom_indicator = false;
+  input.sidebar_collapsed =
+      state_controller_ && state_controller_->IsCollapsed();
+  input.can_show_bubble = can_show_bubble;
+  input.old_zoom_percent = old_percent;
+  input.new_zoom_percent = new_percent;
+  if (ShouldShowZoomToast(input)) {
+    ShowToastIfActive(FormatZoomToast(new_percent));
+  }
+}
+
+void ZanInvarSidebar::MarkExplicitSidebarToggle(bool target_collapsed) {
+  zan::MarkExplicitSidebarToggle(collapse_toast_state_, target_collapsed);
+}
+
+void ZanInvarSidebar::OnSidebarCollapseChanged(
+    bool now_collapsed_or_collapsing) {
+  const bool is_fullscreen = shell_view_ && shell_view_->GetWidget() &&
+                             shell_view_->GetWidget()->IsFullscreen();
+  if (ShouldShowSidebarHiddenToast(collapse_toast_state_,
+                                   now_collapsed_or_collapsing,
+                                   IsActiveHostWindow(), is_fullscreen)) {
+#if BUILDFLAG(IS_MAC)
+    constexpr bool kIsMac = true;
+#else
+    constexpr bool kIsMac = false;
+#endif
+    ShowToastIfActive(FormatSidebarHiddenToast(kIsMac));
+  }
+  PushSnapshot();
+}
+
+void ZanInvarSidebar::ShowToastIfActive(const std::string& message) {
+  if (!message.empty() && shell_view_ && IsActiveHostWindow()) {
+    shell_view_->ShowToast(message);
+  }
+}
+
 void ZanInvarSidebar::ScheduleCoalescedSnapshot() {
   if (snapshot_gate_.RequestCoalesced()) {
     snapshot_coalesce_timer_.Start(
@@ -1771,10 +2111,12 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       favicon_pushed = true;
     }
     RebindActiveSecurityObserver();
+    RebindActiveZoomObserver();
   }
   if (selection.active_tab_changed()) {
     ZanInvarLoader::Get()->MarkAction(1);
     RebindActiveSecurityObserver();
+    RebindActiveZoomObserver();
   }
   if (selection.active_tab_changed() && selection.new_contents) {
     if (surface_id_ > 0 &&
@@ -1801,87 +2143,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       if (p_it != tab_placements_by_profile_.end()) {
         p_it->second.erase(tid);
       }
-      auto it = pending_archives_.find(tid);
-      if (it == pending_archives_.end()) {
-        continue;
-      }
-      PendingArchive pending = std::move(it->second);
-      pending_archives_.erase(it);
-      pending.observer.reset();
-      if (removed.remove_reason ==
-          TabRemovedReason::kInsertedIntoOtherTabStrip) {
-        // Tab was transferred live to another window (e.g. MoveTabsToExistingWindow
-        // during surviving-member rescue), NOT closed: never write a ghost archive.
-        Reply(pending.reply_surface_id, pending.req_id, false,
-              base::Value("tab_close_cancelled"));
-        continue;
-      }
-      if (IsProfileDeletionCommitted(pending.profile_id, pending.profile_path)) {
-        Reply(pending.reply_surface_id, pending.req_id, false,
-              base::Value("profile_deleting"));
-        continue;
-      }
-      if (IsBlankOrInternalNewTab(pending.url)) {
-        Reply(pending.reply_surface_id, pending.req_id, true,
-              base::Value(true));
-        continue;
-      }
-      auto* store = ZanSharedStore::GetInstance();
-      if (!store) {
-        Reply(pending.reply_surface_id, pending.req_id, false,
-              base::Value("profile_store_unavailable"));
-        continue;
-      }
-      base::DictValue archived;
-      archived.Set("id", base::Uuid::GenerateRandomV4().AsLowercaseString());
-      archived.Set("url", pending.url);
-      archived.Set("title",
-                   pending.title.empty() ? pending.url : pending.title);
-      if (!pending.space_id.empty()) {
-        archived.Set("spaceId", pending.space_id);
-      }
-      archived.Set("archivedAt",
-                   base::Time::Now().InMillisecondsFSinceUnixEpoch());
-      store->WriteProfile(
-          pending.profile_id,
-          MakeCollectionUpsertPatch("archivedTabs", std::move(archived)),
-          reinterpret_cast<uintptr_t>(this),
-          base::BindOnce(
-              [](base::WeakPtr<ZanInvarSidebar> self, int32_t sid, uint64_t rid,
-                 std::string restore_pid, base::FilePath restore_profile_path,
-                 std::string restore_url, bool ok, uint64_t /*ver*/,
-                 std::string err, base::DictValue /*applied*/) {
-                if (!ok) {
-                  // Roll back in the original Profile unless deletion has
-                  // irreversibly committed (a cancellable beforeunload Stay
-                  // keeps the Profile alive so the tab must not be dropped).
-                  if (!IsProfileDeletionCommitted(restore_pid,
-                                                  restore_profile_path)) {
-                    if (ProfileManager* pm =
-                            g_browser_process
-                                ? g_browser_process->profile_manager()
-                                : nullptr) {
-                      if (Profile* rp =
-                              pm->GetProfileByPath(restore_profile_path)) {
-                        ReopenUrlInProfile(rp, restore_url,
-                                           /*foreground=*/false);
-                      }
-                    }
-                  }
-                  if (self) {
-                    self->Reply(sid, rid, false,
-                                base::Value(err.empty() ? "archive_write_failed"
-                                                        : err));
-                  }
-                  return;
-                }
-                if (self) {
-                  self->Reply(sid, rid, true, base::Value(true));
-                }
-              },
-              weak_factory_.GetWeakPtr(), pending.reply_surface_id,
-              pending.req_id, pending.profile_id, pending.profile_path,
-              pending.url));
+      CommitPendingArchive(
+          tid, removed.remove_reason ==
+                   TabRemovedReason::kInsertedIntoOtherTabStrip);
     }
   }
   PushSnapshot();
@@ -1927,7 +2191,9 @@ void ZanInvarSidebar::OnSplitTabChanged(const SplitTabChange& /*change*/) {
 }
 
 void ZanInvarSidebar::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
+  ClearPendingArchivesForModel(tab_strip_model);
   if (observed_model_ == tab_strip_model) {
+    active_zoom_observer_.reset();
     active_security_observer_.reset();
     observed_model_->RemoveObserver(this);
     observed_model_ = nullptr;
@@ -2275,7 +2541,9 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
           cur = SidebarCollapseState::kExpanded;
           break;
       }
-      state_controller_->RequestCollapse(ComputeNextCollapsedOnToggle(cur));
+      const bool target_collapsed = ComputeNextCollapsedOnToggle(cur);
+      MarkExplicitSidebarToggle(target_collapsed);
+      state_controller_->RequestCollapse(target_collapsed);
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
     }
@@ -2608,10 +2876,24 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     int active = model->active_index();
-    if (active < 0 || active >= model->count() ||
-        IsEmptyPlaceholderTab(model->GetWebContentsAt(active)) ||
-        IsEmptyPlaceholderTab(model->GetWebContentsAt(*idx)) ||
-        model->GetSplitForTab(active).has_value()) {
+    const bool active_valid = active >= 0 && active < model->count();
+    const bool active_placeholder =
+        active_valid && IsEmptyPlaceholderTab(model->GetWebContentsAt(active));
+    const bool target_placeholder =
+        IsEmptyPlaceholderTab(model->GetWebContentsAt(*idx));
+    const bool active_in_split =
+        active_valid && model->GetSplitForTab(active).has_value();
+    if (!active_valid || active_placeholder || target_placeholder ||
+        active_in_split) {
+      if (ShouldShowSplitLimitToast({
+              .has_valid_active = active_valid,
+              .active_is_placeholder = active_placeholder,
+              .target_is_placeholder = target_placeholder,
+              .active_already_in_split = active_in_split,
+              .target_already_in_split = false,
+          })) {
+        ShowToastIfActive(FormatSplitLimitToast());
+      }
       Reply(reply_surface_id, req_id, false, base::Value("cannot_split"));
       return;
     }
@@ -2634,14 +2916,26 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         return;
       }
     }
-    if (active >= 0 && active < model->count() && partner >= 0 &&
-        partner < model->count() && partner != active &&
-        !model->GetSplitForTab(active).has_value() &&
-        !model->GetSplitForTab(partner).has_value()) {
+    const bool partner_valid = partner >= 0 && partner < model->count();
+    const bool partner_in_split =
+        partner_valid && model->GetSplitForTab(partner).has_value();
+    const bool active_now_in_split =
+        active_valid && model->GetSplitForTab(active).has_value();
+    if (active_valid && partner_valid && partner != active &&
+        !active_now_in_split && !partner_in_split) {
       model->AddToNewSplit({partner}, split_tabs::SplitTabVisualData(),
                            split_tabs::SplitTabCreatedSource::kToolbarButton);
       Reply(reply_surface_id, req_id, true, base::Value(true));
       return;
+    }
+    if (ShouldShowSplitLimitToast({
+            .has_valid_active = active_valid,
+            .active_is_placeholder = false,
+            .target_is_placeholder = false,
+            .active_already_in_split = active_now_in_split,
+            .target_already_in_split = partner_in_split,
+        })) {
+      ShowToastIfActive(FormatSplitLimitToast());
     }
     Reply(reply_surface_id, req_id, false, base::Value("cannot_split"));
     return;
@@ -2687,7 +2981,8 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
   if (method == "addFavorite" || method == "removeFavorite" ||
       method == "createFolder" || method == "toggleFolderCollapsed" ||
       method == "deleteFolder" || method == "moveTabToFolder" ||
-      method == "archiveTab" || method == "restoreArchivedTab") {
+      method == "archiveTab" || method == "clearToday" ||
+      method == "restoreArchivedTab") {
     Profile* prof = active_browser->GetProfile();
     const std::string pid = ProfileIdFor(prof);
     auto* store = ZanSharedStore::GetInstance();
@@ -2949,6 +3244,11 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
         Reply(reply_surface_id, req_id, false, base::Value("tab_not_found"));
         return;
       }
+      if (pending_archives_.contains(tid)) {
+        Reply(reply_surface_id, req_id, false,
+              base::Value("tab_archive_pending"));
+        return;
+      }
       std::string space_id = active_space_id_;
       if (auto p_it = tab_placements_by_profile_.find(pid);
           p_it != tab_placements_by_profile_.end()) {
@@ -2970,11 +3270,91 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       pending.space_id = space_id;
       pending.reply_surface_id = reply_surface_id;
       pending.req_id = req_id;
+      pending.source_model = model;
       pending.observer = std::make_unique<PendingArchiveObserver>(wc, this, tid);
       pending_archives_[tid] = std::move(pending);
+      EnsurePendingModelObserved(model);
       model->CloseWebContentsAt(
           *idx, TabCloseTypes::CLOSE_USER_GESTURE |
                     TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+      return;
+    }
+
+    if (method == "clearToday") {
+      const base::ListValue* raw_ids = params.FindList("ids");
+      std::vector<int> targets;
+      std::set<int> seen;
+      content::WebContents* active_wc = model->GetActiveWebContents();
+      const int active_tid =
+          active_wc ? sessions::SessionTabHelper::IdForTab(active_wc).id() : -1;
+      if (raw_ids) {
+        for (const base::Value& item : *raw_ids) {
+          if (!item.is_int()) {
+            continue;
+          }
+          const int tid = item.GetInt();
+          if (tid <= 0 || tid == active_tid || !seen.insert(tid).second ||
+              pending_archives_.contains(tid)) {
+            continue;
+          }
+          if (auto idx = FindTabIndexById(model, tid);
+              idx.has_value() && !model->IsTabPinned(*idx)) {
+            targets.push_back(tid);
+          }
+        }
+      }
+      if (targets.empty()) {
+        Reply(reply_surface_id, req_id, true, base::Value(0));
+        return;
+      }
+      const uint64_t batch_id = next_clear_today_batch_id_++;
+      clear_today_batches_[batch_id] = ClearTodayBatch{
+          static_cast<int>(targets.size()), 0, model, pid};
+      base::WeakPtr<ZanInvarSidebar> weak_self = weak_factory_.GetWeakPtr();
+      for (int tid : targets) {
+        if (!weak_self || !observed_model_ || observed_model_ != model) {
+          break;
+        }
+        auto idx = FindTabIndexById(model, tid);
+        if (!idx || *idx < 0 || *idx >= model->count()) {
+          OnClearTodayTabSettled(batch_id, /*closed=*/false);
+          continue;
+        }
+        content::WebContents* wc = model->GetWebContentsAt(*idx);
+        const std::string url = wc ? wc->GetVisibleURL().spec() : std::string();
+        const std::string title =
+            wc ? base::UTF16ToUTF8(wc->GetTitle()) : std::string();
+        std::string space_id = active_space_id_;
+        if (auto p_it = tab_placements_by_profile_.find(pid);
+            p_it != tab_placements_by_profile_.end()) {
+          if (auto pit = p_it->second.find(tid);
+              pit != p_it->second.end() && !pit->second.space_id.empty()) {
+            space_id = pit->second.space_id;
+          }
+        }
+        PendingArchive pending;
+        pending.tab_id = tid;
+        pending.profile_id = pid;
+        pending.profile_path = prof->GetPath();
+        pending.url = url;
+        pending.title = title;
+        pending.space_id = space_id;
+        pending.reply_surface_id = -1;
+        pending.req_id = 0;
+        pending.clear_today_batch_id = batch_id;
+        pending.source_model = model;
+        pending.observer =
+            std::make_unique<PendingArchiveObserver>(wc, this, tid);
+        pending_archives_[tid] = std::move(pending);
+        EnsurePendingModelObserved(model);
+        model->CloseWebContentsAt(
+            *idx, TabCloseTypes::CLOSE_USER_GESTURE |
+                      TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+      }
+      if (weak_self) {
+        weak_self->Reply(reply_surface_id, req_id, true,
+                         base::Value(static_cast<int>(targets.size())));
+      }
       return;
     }
 
@@ -3331,6 +3711,7 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
       return;
     }
     entry->SetLocalProfileName(name16, /*is_default_name=*/false);
+    ShowToastIfActive(FormatRenameToast(RenameTargetKind::kProfile));
     PushSnapshot();
     Reply(reply_surface_id, req_id, true, base::Value(true));
     return;

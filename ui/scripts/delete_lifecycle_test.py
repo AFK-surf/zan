@@ -912,16 +912,15 @@ struct SidebarHarness : public ProfileManagerObserver,
     uint64_t req_id = 1;
   };
   void RunPendingArchiveRemoval(PendingArchive pending, TabRemovedReason reason) {
-    struct { TabRemovedReason remove_reason; } removed{reason};
-    for (int once = 0; once < 1; ++once) {
+    const bool transferred =
+        reason == TabRemovedReason::kInsertedIntoOtherTabStrip;
 """
     + take(
         SIDEBAR_SRC,
-        "      if (removed.remove_reason ==",
-        "    }\n  }\n  PushSnapshot();",
+        "  if (transferred) {",
+        "\n}\n\nvoid ZanInvarSidebar::OnClearTodayTabSettled(",
     )
     + r"""
-    }
   }
 
   void RunRestoreRollback(string restore_pid, base::FilePath restore_profile_path,

@@ -636,10 +636,14 @@ fn handle_sidebar_intent(store : SidebarStore, intent : shell_ui::ShellIntent) -
     }
     shell_ui::ShellIntent::ClearToday => {
       let active_tid = store.active_tab_id.untracked()
+      let mut id_parts : Array[String] = []
       for tid in store.unpinned_ids.untracked() {
         if tid != active_tid {
-          (store.invoke)("archiveTab", json_obj_int("id", tid))
+          id_parts.push(tid.to_string())
         }
+      }
+      if id_parts.length() > 0 {
+        (store.invoke)("clearToday", "{\"ids\":[" + id_parts.join(",") + "]}")
       }
     }
     shell_ui::ShellIntent::MoveTab(id_str, container, before) => {

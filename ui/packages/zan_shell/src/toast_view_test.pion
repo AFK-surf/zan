@@ -84,3 +84,87 @@ fn check_toast_surface() -> Unit {
   }
   t.dispose()
 }
+
+test "Pion/Invar toast surface renders longest sidebar-hidden copy at real pad=24 host width with zero truncation, zero contrast faults, and unclipped shadow (negative-tested against old 340pt cap)" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(check_long_action_toast_surface)
+  })
+}
+
+fn measure_action_toast_glyphs(
+  msg : String,
+  width : Double,
+  dark : Bool,
+  rtl : Bool,
+  assert_apple : Bool,
+) -> Int {
+  let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
+  // Real host height with pad=24 is 36 + 2 * 24 = 84pt.
+  let t = ui::Tester::tree(
+    fn(r : view::View) -> Unit { build_toast_view(r, state) },
+    w=width,
+    h=84.0,
+    theme=lg::ui_theme,
+  )
+  let json = if dark {
+    "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":" + rtl.to_string() + ",\"pad\":24,\"darkMode\":true}}"
+  } else {
+    "{\"toastOnly\":true,\"toast\":{\"message\":\"" + msg + "\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":" + rtl.to_string() + ",\"pad\":24,\"darkMode\":false}}"
+  }
+  match parse_toast_only_json(json) {
+    Some(parsed) => state.set(parsed)
+    None => panic("parse_toast_only_json must decode pad=24 action toast payload")
+  }
+  t.draw()
+  if assert_apple {
+    lg::assert_apple_ui(t)
+  }
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="action toast pad=24")
+  let faults = t.contrast_faults()
+  if faults.length() > 0 {
+    panic("action toast contrast faults: " + faults.join("; "))
+  }
+  if t.find(msg) is None {
+    panic("action toast label must be rendered: " + msg)
+  }
+  let glyphs = t.glyphs_seen().length()
+  t.dispose()
+  glyphs
+}
+
+fn check_long_action_toast_surface() -> Unit {
+  let longest = "Sidebar hidden! Use Ctrl+Shift+S to bring it back."
+  for dark in [false, true] {
+    for rtl in [false, true] {
+      // Exact real host widths: EstimateToastPillWidthDip(msg) + 2 * pad(24).
+      for pair in [
+        (longest, 465.0),
+        ("Sidebar hidden! Hover edge or use ⌘K to show.", 439.0),
+        ("Tabs closed! Use Ctrl+Shift+T to undo.", 384.0),
+        ("Tabs closed! Use ⌘⇧T to undo.", 328.0),
+        ("Can't add more panels to the split view!", 394.0),
+        ("Profile renamed!", 226.0),
+        ("125%", 188.0),
+      ] {
+        let (msg, host_w) = pair
+        let full_glyphs = measure_action_toast_glyphs(msg, 768.0, dark, rtl, false)
+        let normal_glyphs = measure_action_toast_glyphs(msg, host_w, dark, rtl, true)
+        if normal_glyphs != full_glyphs || full_glyphs <= 0 {
+          panic("toast truncated at real host width \{host_w}: got \{normal_glyphs}, want \{full_glyphs} for " + msg)
+        }
+        if msg == longest {
+          // Negative control 1: old 340pt pill cap (340 + 48 = 388pt) MUST truncate.
+          let old_cap_glyphs = measure_action_toast_glyphs(msg, 388.0, dark, rtl, false)
+          if old_cap_glyphs >= full_glyphs {
+            panic("negative control failed: old 340pt cap (388pt) should truncate longest toast: \{old_cap_glyphs} vs \{full_glyphs}")
+          }
+          // Negative control 2: narrow 320pt window clamp MUST truncate.
+          let narrow_glyphs = measure_action_toast_glyphs(msg, 320.0, dark, rtl, false)
+          if narrow_glyphs >= full_glyphs || narrow_glyphs <= 0 {
+            panic("negative control failed: 320pt narrow clamp should truncate longest toast: \{narrow_glyphs} vs \{full_glyphs}")
+          }
+        }
+      }
+    }
+  }
+}

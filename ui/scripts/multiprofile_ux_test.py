@@ -66,6 +66,8 @@ HARNESS_CODE = (
 #include <utility>
 #include <vector>
 
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
+
 #define BUILDFLAG(x) 0
 
 using std::string;
@@ -660,12 +662,17 @@ struct RenameHarness {
   int snapshot_pushes = 0;
   bool last_ok = false;
   string last_err;
+  string last_toast;
   void PushSnapshot() { ++snapshot_pushes; }
+  void ShowToastIfActive(const string& msg) { last_toast = msg; }
   void Reply(int32_t, uint64_t, bool ok, const base::Value& v) {
     last_ok = ok;
     last_err = v.GetIfString() ? *v.GetIfString() : (ok ? "ok" : "err");
   }
   void InvokeRename(const base::DictValue& params) {
+    using zan::FormatRenameToast;
+    using zan::RenameTargetKind;
+    last_toast.clear();
     int32_t reply_surface_id = 1;
     uint64_t req_id = 1;
     const string method = "renameProfile";
@@ -945,18 +952,20 @@ int main() {
       {prof_b.GetPath(), u"Work", false, true},
       {base::FilePath("/ud/System"), u"System", true, true},
   };
-  RenameHarness rn{&host, &host, 0, false, ""};
+  RenameHarness rn{&host, &host, 0, false, "", ""};
   base::DictValue req;
   req.Set("id", "Profile 1");
   req.Set("name", "  Work Pro  ");
   rn.InvokeRename(req);
   Expect(rn.last_ok && pm.storage.entries[1].name == u"Work Pro" &&
-             !pm.storage.entries[1].is_default_name && rn.snapshot_pushes == 1,
-         "4a: valid renameProfile trims name, clears is_default_name, pushes snapshot");
+             !pm.storage.entries[1].is_default_name && rn.snapshot_pushes == 1 &&
+             rn.last_toast == "Profile renamed!",
+         "4a: valid renameProfile trims name, clears is_default_name, pushes snapshot, shows toast");
   req.Set("name", "   ");
   rn.InvokeRename(req);
-  Expect(!rn.last_ok && rn.last_err == "invalid_profile_rename",
-         "4b: ASCII whitespace-only rename rejected");
+  Expect(!rn.last_ok && rn.last_err == "invalid_profile_rename" &&
+             rn.last_toast.empty(),
+         "4b: ASCII whitespace-only rename rejected without toast");
   req.Set("name", "\xe3\x80\x80");  // U+3000 IDEOGRAPHIC SPACE
   rn.InvokeRename(req);
   Expect(!rn.last_ok && rn.last_err == "invalid_profile_rename",
@@ -2287,7 +2296,7 @@ int main() {
             else "overlay_focus_subclass_probe"
         )
         src_path.write_text(probe_src, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
         if platform.system() in ("Darwin", "Linux"):
             cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         cmd += [str(src_path), "-o", str(exe_path)]
@@ -2376,7 +2385,7 @@ int main() {
             else "overlay_omnibox_teardown_probe"
         )
         src_path.write_text(probe_src, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
         if platform.system() in ("Darwin", "Linux"):
             cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         cmd += [str(src_path), "-o", str(exe_path)]
@@ -2913,7 +2922,7 @@ def main() -> int:
             else "multiprofile_ux_test"
         )
         src.write_text(HARNESS_CODE, encoding="utf-8")
-        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror"]
+        cmd = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", f"-I{ROOT / 'engine/overlay'}"]
         if platform.system() in ("Darwin", "Linux"):
             cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         cmd += [str(src), "-o", str(exe)]
