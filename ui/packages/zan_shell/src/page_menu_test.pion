@@ -1,0 +1,290 @@
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn pm_test_items() -> Array[PageMenuItem] {
+  [
+    page_menu_cmd(1, "Back", accel="Alt+Left Arrow", icon="arrow-left"),
+    page_menu_cmd(2, "Forward", enabled=false, icon="arrow-right"),
+    page_menu_sep(),
+    page_menu_sub(3, "1Password", [page_menu_cmd(31, "Autofill"), page_menu_sep(), page_menu_cmd(32, "Open")], icon="img:ext-1password.zan"),
+    page_menu_cmd(4, "Inspect", icon="code"),
+  ]
+}
+
+fn pm_state(path : Array[Int]) -> PageMenuState {
+  PageMenuState::of(pm_test_items(), path~)
+}
+
+fn pm_check(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("page menu: " + msg) }
+}
+
+test "page menu: arrows skip separators and disabled rows, and wrap" {
+  let (p1, _) = page_menu_key(pm_state([]), ui::key_code_down)
+  pm_check(p1 == [0], "down from nothing lights the first row")
+  let (p2, _) = page_menu_key(pm_state(p1), ui::key_code_down)
+  pm_check(p2 == [3], "down skips the disabled row and the separator")
+  let (p3, _) = page_menu_key(pm_state([4]), ui::key_code_down)
+  pm_check(p3 == [0], "down wraps")
+  let (p4, _) = page_menu_key(pm_state([]), ui::key_code_up)
+  pm_check(p4 == [4], "up from nothing lights the last row")
+}
+
+test "page menu: right opens a submenu on its first row, left and escape close it, escape cancels" {
+  let (p1, a1) = page_menu_key(pm_state([3]), ui::key_code_right)
+  pm_check(p1 == [3, 0], "right opens the submenu on its first row")
+  pm_check(a1 == Stay, "right only moves")
+  pm_check(page_menu_depth(pm_state(p1)) == 2, "two levels open")
+  let (p2, _) = page_menu_key(pm_state(p1), ui::key_code_down)
+  pm_check(p2 == [3, 2], "down moves in the submenu")
+  let (p3, _) = page_menu_key(pm_state(p2), ui::key_code_left)
+  pm_check(p3 == [3], "left closes the submenu")
+  let (p4, a4) = page_menu_key(pm_state([3, -1]), ui::key_escape)
+  pm_check(p4 == [3] && a4 == Stay, "escape closes a submenu opened by hover")
+  let (_, a5) = page_menu_key(pm_state([3]), ui::key_escape)
+  pm_check(a5 == Cancel, "escape on the first level cancels")
+}
+
+test "page menu: enter activates a command by its path, not a disabled row" {
+  let (_, a1) = page_menu_key(pm_state([3, 2]), ui::key_code_enter)
+  pm_check(a1 == Activate([3, 2]), "enter activates the submenu row's path")
+  let (_, a2) = page_menu_key(pm_state([1]), ui::key_code_enter)
+  pm_check(a2 == Stay, "a disabled row is not activated")
+}
+
+test "page menu: hover keeps an open submenu on its own row and opens it without lighting a row" {
+  pm_check(page_menu_hover_path(pm_state([3, 0]), 0, 3) == [3, 0], "hovering the open submenu's row keeps it")
+  pm_check(page_menu_hover_path(pm_state([3, 0]), 0, 4) == [4], "hovering another row closes it")
+  pm_check(page_menu_hover_path(pm_state([3, 0]), 1, 2) == [3, 2], "hovering in the submenu")
+  pm_check(page_menu_open_path(pm_state([3]), 0) == [3, -1], "open by hover lights nothing")
+  pm_check(page_menu_open_path(pm_state([4]), 0) == [4], "a command opens nothing")
+}
+
+test "page menu: the aim triangle holds a pointer heading for the submenu, not one standing or turning away" {
+  let sub = (200.0, 40.0, 180.0, 160.0)
+  pm_check(page_menu_aims((150.0, 100.0), (170.0, 110.0), sub), "moving right and down toward the submenu")
+  pm_check(page_menu_aims((150.0, 100.0), (165.0, 90.0), sub), "moving right and up toward the submenu")
+  pm_check(!page_menu_aims((150.0, 100.0), (150.0, 100.0), sub), "a pointer standing still")
+  pm_check(!page_menu_aims((150.0, 100.0), (140.0, 130.0), sub), "moving away (left and down)")
+  pm_check(!page_menu_aims((150.0, 100.0), (152.0, 160.0), sub), "moving straight down past the triangle")
+  pm_check(!page_menu_aims((150.0, 100.0), (170.0, 110.0), (0.0, 0.0, 0.0, 0.0)), "no submenu")
+  pm_check(page_menu_aims((150.0, 100.0), (130.0, 110.0), (-100.0, 40.0, 180.0, 160.0)), "a submenu flipped to the left")
+}
+
+test "page menu: a card flips at the work area's right and bottom edges" {
+  let work = (0.0, 0.0, 1000.0, 800.0)
+  pm_check(page_menu_place((100.0, 100.0), (240.0, 300.0), work) == (100.0, 100.0), "room right and below")
+  pm_check(page_menu_place((900.0, 700.0), (240.0, 300.0), work) == (660.0, 400.0), "flips left and up")
+  pm_check(page_menu_place((900.0, 100.0), (240.0, 300.0), work, flip_x=700.0) == (460.0, 100.0), "a submenu flips to its row's left")
+  pm_check(page_menu_place((900.0, 700.0), (240.0, 300.0), work, row_h=30.0) == (660.0, 430.0), "a submenu lifts to end at its row's foot")
+  pm_check(page_menu_place((10.0, 10.0), (240.0, 900.0), work) == (10.0, 0.0), "taller than the work area: held at its top")
+}
+
+test "page menu: the icon column shows only where a row has an icon or a check" {
+  pm_check(page_menu_has_icons(pm_test_items()), "the page menu has icons")
+  pm_check(!page_menu_has_icons([page_menu_cmd(1, "Autofill"), page_menu_sep()]), "an extension's plain submenu")
+  pm_check(page_menu_has_icons([page_menu_check(1, "Spell check", true)]), "a check")
+}
+
+test "page menu: the host's snapshot parses into rows, a level, a path and the submenu's rect" {
+  let raw = "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":7,\"level\":1,\"path\":[1,0],\"subRect\":[10,20,230,90],\"iconScope\":\"p1\",\"darkMode\":true,\"items\":[{\"type\":\"command\",\"id\":1,\"label\":\"Back\",\"accel\":\"Alt+Left Arrow\"},{\"type\":\"submenu\",\"id\":2,\"label\":\"Ext\",\"icon\":\"img:4\",\"items\":[{\"type\":\"command\",\"id\":21,\"label\":\"Do\",\"enabled\":false}]}]}}"
+  match parse_page_menu_json(raw) {
+    Some(st) => {
+      pm_check(st.epoch == 7 && st.level == 1, "epoch and level")
+      pm_check(st.path == [1, 0], "path")
+      pm_check(st.sub_rect == (10.0, 20.0, 230.0, 90.0) && st.icon_scope == "p1", "subRect and iconScope")
+      pm_check(st.dark_mode == Some(true), "darkMode")
+      pm_check(st.items.length() == 2 && st.items[1].kind == Submenu, "rows")
+      pm_check(!st.items[1].sub[0].enabled, "a disabled submenu row")
+      pm_check(st.items[0].accel == "Alt+Left Arrow" && st.items[1].icon == "img:4", "accel and icon")
+      pm_check(page_menu_level_items(st, 1).length() == 1, "level 1 is the submenu's rows")
+    }
+    None => panic("page menu: the snapshot must parse")
+  }
+  pm_check(parse_page_menu_json("{\"toastOnly\":true}") is None, "a toast's snapshot is not the menu's")
+}
+
+fn pm_parse(menu : String) -> PageMenuState {
+  match parse_page_menu_json("{\"pageMenuOnly\":true,\"menu\":" + menu + "}") {
+    Some(st) => st
+    None => panic("page menu: a pageMenuOnly packet always parses")
+  }
+}
+
+test "page menu: a packet that does not hold empties the menu; a row that does not hold keeps its slot, inert" {
+  let rows = "\"items\":[{\"type\":\"command\",\"id\":1,\"label\":\"Back\"}]"
+  pm_check(pm_parse("{" + rows + "}").items.length() == 0, "no epoch")
+  pm_check(pm_parse("{\"epoch\":0," + rows + "}").items.length() == 0, "epoch 0")
+  pm_check(pm_parse("{\"epoch\":1.5," + rows + "}").items.length() == 0, "a fractional epoch")
+  pm_check(pm_parse("{\"epoch\":1,\"level\":-1," + rows + "}").items.length() == 0, "a level below 0")
+  pm_check(pm_parse("{\"epoch\":1,\"path\":[0.5]," + rows + "}").items.length() == 0, "a fractional path entry")
+  pm_check(pm_parse("{\"epoch\":1,\"path\":[-2]," + rows + "}").items.length() == 0, "a path entry below -1")
+  pm_check(pm_parse("{\"epoch\":1,\"subRect\":[1,2,3]," + rows + "}").items.length() == 0, "a short subRect")
+  pm_check(pm_parse("{\"epoch\":1,\"iconScope\":3," + rows + "}").items.length() == 0, "a number for iconScope")
+  pm_check(pm_parse("{\"epoch\":1," + rows + "}").items.length() == 1, "a packet that holds")
+  pm_check(pm_parse("{\"epoch\":1,\"level\":1,\"path\":[0]," + rows + "}").items.length() == 0, "a level the path does not open")
+  pm_check(pm_parse("{\"epoch\":1,\"level\":2,\"path\":[0]," + rows + "}").items.length() == 0, "a level past the path")
+  pm_check(parse_page_menu_json("{\"pageMenuOnly\":true,\"menu\":{\"epoch\":1,") is Some(cut) && cut.items.length() == 0, "a packet cut short empties the menu")
+  let blank = pm_parse("{\"epoch\":1,\"items\":[{},{\"type\":\"command\",\"label\":\"no id\"},{\"type\":\"command\",\"id\":3},{\"type\":\"separator\"}]}")
+  pm_check(blank.items.length() == 4 && blank.items[0].kind == Separator && blank.items[1].kind == Separator && blank.items[2].kind == Separator, "rows missing type, id or label are inert")
+  let st = pm_parse("{\"epoch\":1,\"path\":[0],\"items\":[null,{\"type\":\"bogus\",\"id\":7},{\"type\":\"command\",\"id\":8,\"label\":5},{\"type\":\"command\",\"id\":42,\"label\":\"X\"}]}")
+  pm_check(st.items.length() == 4, "every slot kept")
+  pm_check(st.items[0].kind == Separator && st.items[1].kind == Separator && st.items[2].kind == Separator, "inert slots")
+  pm_check(st.items[3].id == 42 && st.items[3].label == "X", "the good row keeps its index")
+  let (_, act) = page_menu_key(st, ui::key_code_enter)
+  pm_check(act == Stay, "an inert slot is never activated")
+  let t = pm_parse("{\"epoch\":1,\"items\":[{\"type\":\"title\",\"id\":1,\"label\":\"T\"},{\"type\":\"submenu\",\"id\":2,\"label\":\"E\",\"items\":[]}]}")
+  pm_check(!page_menu_selectable(t.items[0]) && !page_menu_selectable(t.items[1]), "a title and an empty submenu take nothing")
+}
+
+struct PmCalls {
+  calls : Array[(String, String)]
+}
+
+fn PmCalls::has(self : PmCalls, method : String, params : String) -> Bool {
+  for c in self.calls {
+    if c.0 == method && c.1.contains(params) { return true }
+  }
+  false
+}
+
+fn PmCalls::count(self : PmCalls, method : String) -> Int {
+  let mut n = 0
+  for c in self.calls {
+    if c.0 == method { n += 1 }
+  }
+  n
+}
+
+fn pm_tree(state : signals::Signal[PageMenuState], calls : PmCalls, w~ : Double = 280.0, h~ : Double = 200.0) -> ui::Tester {
+  ui::Tester::tree(
+    fn(r : view::View) -> Unit {
+      build_page_menu_level(r, state, fn(m : String, p : String) { calls.calls.push((m, p)) })
+    },
+    w~,
+    h~,
+    theme=lg::ui_theme,
+  )
+}
+
+fn pm_at(t : ui::Tester, label : String) -> (Double, Double) {
+  match t.find(label) {
+    Some(pt) => pt
+    None => panic("page menu: no row \{label}")
+  }
+}
+
+test "page menu surface: hover lights a row at once and opens a submenu after its delay; a click activates its path" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(pm_state([]))
+      let calls = PmCalls::{ calls: [] }
+      let t = pm_tree(state, calls)
+      t.draw()
+      lg::assert_apple_ui(t, label="page menu light")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="page menu light")
+      pm_check(calls.has("pageMenuMeasured", "\"level\":0"), "the card reports the window it wants")
+      let (bx, by) = pm_at(t, "Back")
+      t.move_to(bx, by)
+      t.frame()
+      pm_check(state.get().path == [0], "hover lights Back at once")
+      pm_check(calls.has("pageMenuPath", "[0]"), "the host hears the path")
+      let (ox, oy) = pm_at(t, "1Password")
+      t.move_to(ox - 20.0, oy)
+      t.frame()
+      pm_check(state.get().path == [3], "hover lights the submenu row")
+      t.run_for(PAGE_MENU_OPEN_MS - 100.0)
+      pm_check(state.get().path == [3], "the submenu waits for its delay")
+      t.run_for(200.0)
+      pm_check(state.get().path == [3, -1], "the submenu opens after its delay")
+      pm_check(calls.has("pageMenuRow", "\"index\":3"), "the host hears where the submenu's row is")
+      let (ix, iy) = pm_at(t, "Inspect")
+      t.move_to(ix, iy)
+      t.frame()
+      t.click(view::Role::Button, label="Inspect")
+      pm_check(calls.has("pageMenuActivate", "[4]"), "a click activates Inspect's path")
+      t.click(view::Role::Button, label="Forward")
+      pm_check(!calls.has("pageMenuActivate", "[1]"), "a disabled row takes no click")
+    })
+  })
+}
+
+test "page menu surface: a pointer aiming at the open submenu keeps it open over the rows it crosses" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(pm_state([]))
+      let calls = PmCalls::{ calls: [] }
+      let t = pm_tree(state, calls)
+      t.draw()
+      let (ox, oy) = pm_at(t, "1Password")
+      t.move_to(ox, oy)
+      t.frame()
+      t.run_for(PAGE_MENU_OPEN_MS + 50.0)
+      // The submenu's card hangs off the card's right edge, beside the 1Password row and the rows under it.
+      state.set(PageMenuState::{ ..state.get(), sub_rect: (276.0, oy - 20.0, 230.0, 120.0) })
+      let (ix, iy) = pm_at(t, "Inspect")
+      t.move_to(ox + 60.0, iy)
+      t.frame()
+      pm_check(state.get().path == [3, -1], "heading for the submenu across Inspect keeps it open")
+      t.run_for(PAGE_MENU_AIM_MS + 50.0)
+      pm_check(state.get().path == [4], "resting on Inspect lights it once the aim runs out")
+      t.move_to(ox, oy)
+      t.frame()
+      t.run_for(PAGE_MENU_OPEN_MS + 50.0)
+      t.move_to(ix - 40.0, iy)
+      t.frame()
+      pm_check(state.get().path == [4], "moving away from the submenu lights the row at once")
+    })
+  })
+}
+
+test "page menu surface: keys move along the deepest level and a wheel on the shadow room cancels" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(pm_state([]))
+      let calls = PmCalls::{ calls: [] }
+      let t = pm_tree(state, calls)
+      t.draw()
+      t.key(ui::key_code_down)
+      t.key(ui::key_code_down)
+      pm_check(state.get().path == [3], "down twice reaches 1Password")
+      t.key(ui::key_code_right)
+      pm_check(state.get().path == [3, 0], "right opens it on Autofill")
+      t.key(ui::key_code_enter)
+      pm_check(calls.has("pageMenuActivate", "[3,0]"), "enter activates Autofill")
+      t.key(ui::key_escape)
+      t.key(ui::key_escape)
+      pm_check(calls.count("pageMenuCancel") == 1, "escape closes the submenu, then the menu")
+      t.wheel(3.0, 3.0, 40.0)
+      pm_check(calls.count("pageMenuCancel") == 2, "a wheel on the clear shadow room cancels")
+      let (bx, by) = pm_at(t, "Back")
+      t.wheel(bx, by, 40.0)
+      pm_check(calls.count("pageMenuCancel") == 2, "a wheel on the card does not")
+    })
+  })
+}
+
+test "page menu surface: a submenu level draws its own rows tight without an icon column, in dark too" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(PageMenuState::{ ..PageMenuState::of(pm_test_items(), path=[3, 0], level=1), dark_mode: Some(true) })
+      let calls = PmCalls::{ calls: [] }
+      let t = pm_tree(state, calls, w=260.0, h=120.0)
+      t.draw()
+      lg::assert_apple_ui(t, label="page submenu dark")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="page submenu dark")
+      pm_check(t.find("Back") is None, "level 1 shows only the submenu's rows")
+      let (ax, _) = pm_at(t, "Autofill")
+      t.dispose()
+      // The same card with an icon row: its words start 26pt (16pt icon + 10pt gap) further in.
+      let iconed = signals::signal(PageMenuState::of([page_menu_cmd(1, "Autofill", icon="code")]))
+      let t2 = pm_tree(iconed, calls, w=260.0, h=120.0)
+      t2.draw()
+      let (ix, _) = pm_at(t2, "Autofill")
+      t2.dispose()
+      pm_check(ix - ax > 10.0, "no icon column: the submenu's words sit tighter (\{ax} vs \{ix} with icons)")
+    })
+  })
+}

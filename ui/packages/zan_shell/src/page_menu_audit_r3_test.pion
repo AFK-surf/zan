@@ -1,0 +1,112 @@
+// Edge cases of the page menu surface found in the third review of #372 (a key-lit row under a resting pointer, a
+// level opened by the keys whose row report waits for its scroll). Mock host, ui::Tester.
+import "ui"
+import "signals"
+import "view"
+import "lg"
+test "page menu audit r3: multi level nested selected scroll" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let root=PageMenuState::of([page_menu_sub(33,"Ext",r2audit_items())],path=[0])
+      let (p,_) = page_menu_key(root,ui::key_code_right)
+      pm_check(p==[0,15],"wrong key")
+      let state=signals::signal(PageMenuState::empty())
+      let calls=PmCalls::{calls:[]}
+      let t=ui::Tester::tree(fn(r:view::View)->Unit {
+        r.pick(fn() { state.get().level },fn(lv:view::View,_n:Int)->Unit {
+          let _=lv.fill()
+          build_page_menu_level(lv,state,fn(m:String,p:String){calls.calls.push((m,p))})
+        })
+      },w=280.0,h=200.0,theme=lg::ui_theme)
+      t.draw()
+      let (deep,_) = page_menu_key(PageMenuState::{..root,path:p},ui::key_code_right)
+      pm_check(deep==[0,15,0],"second right")
+      state.set(PageMenuState::{..root,level:1,path:deep})
+      t.draw()
+      t.run_for(400.0)
+      let (_,y)=pm_at(t,"Nested")
+      t.key(ui::key_code_enter)
+      pm_check(state.get().path==[0,15,0] && calls.has("pageMenuActivate","[0,15,0]") && y < 200.0 && y > 0.0,"center \{y} \{pm_edge_report(calls)}")
+    })
+  })
+}
+test "page menu audit r3: user wheel nested selected scroll" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let root=PageMenuState::of([page_menu_sub(33,"Ext",r2audit_items())],path=[0])
+      let (p,_) = page_menu_key(root,ui::key_code_right)
+      pm_check(p==[0,15],"wrong key")
+      let state=signals::signal(PageMenuState::empty())
+      let calls=PmCalls::{calls:[]}
+      let t=ui::Tester::tree(fn(r:view::View)->Unit {
+        r.pick(fn() { state.get().level },fn(lv:view::View,_n:Int)->Unit {
+          let _=lv.fill()
+          build_page_menu_level(lv,state,fn(m:String,p:String){calls.calls.push((m,p))})
+        })
+      },w=280.0,h=200.0,theme=lg::ui_theme)
+      t.draw()
+      state.set(PageMenuState::{..root,level:1,path:p})
+      t.draw()
+      t.run_for(400.0)
+      let (_,y)=pm_at(t,"Nested")
+      t.wheel(90.0,90.0,-100.0)
+      t.run_for(400.0)
+      let (_,ny)=pm_at(t,"Nested")
+      pm_check(ny > y && y < 200.0 && y > 0.0,"center \{y} \{pm_edge_report(calls)}")
+    })
+  })
+}
+test "page menu audit r3: same epoch anchor callback reentry" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let items=[page_menu_sub(1,"First",[page_menu_cmd(2,"Child")])]
+      for i in 0..<15 {items.push(page_menu_cmd(30+i,"Line\{i}"))}
+      let state=signals::signal(PageMenuState::of(items,path=[0,0]))
+      let calls=PmCalls::{calls:[]}
+      let t=ui::Tester::tree(fn(r:view::View)->Unit {
+        build_page_menu_level(r,state,fn(m:String,p:String){
+          calls.calls.push((m,p))
+          if m=="pageMenuRow" && p.contains("\"shown\":false") && state.get().path==[0,0] {
+            state.set(PageMenuState::{..state.get(),path:[2]})
+          }
+        })
+      },w=280.0,h=200.0,theme=lg::ui_theme)
+      t.draw()
+      t.wheel(90.0,90.0,70.0)
+      t.run_for(400.0)
+      t.key(ui::key_code_enter)
+      pm_check(state.get().epoch==1 && state.get().path==[2] && calls.has("pageMenuActivate","[2]"),pm_edge_report(calls))
+    })
+  })
+}
+
+
+test "page menu audit r3: pointer then keyboard wrap" {
+ pm_edge_tree(fn(t,state,calls) {
+   let items : Array[PageMenuItem]=[]
+   for i in 0..<16 { items.push(page_menu_cmd(i,"Item\{i}")) }
+   state.set(PageMenuState::of(items,epoch=4))
+   t.draw()
+   let (x,y)=pm_at(t,"Item0")
+   t.move_to(x,y)
+   t.frame()
+   t.key(ui::key_code_up)
+   t.draw()
+   t.run_for(300.0)
+   let (_,last)=pm_at(t,"Item15")
+   t.key(ui::key_code_down)
+   t.draw()
+   t.run_for(300.0)
+   let (_,first)=pm_at(t,"Item0")
+   t.key(ui::key_code_enter)
+   pm_check(calls.has("pageMenuActivate","[0]") && state.get().path==[0] && last>0.0 && last<200.0 && first>0.0 && first<200.0,"last \{last} first \{first} \{pm_edge_report(calls)}")
+ })
+}
+test "page menu audit r3: valid slot and invalid ancestors" {
+ let st=pm_parse("{\"epoch\":2,\"items\":[{\"id\":1,\"label\":\"X\"},{\"type\":\"command\",\"label\":\"Y\"},{\"type\":\"command\",\"id\":3},{\"type\":\"command\",\"id\":4,\"label\":\"ok\"}],\"path\":[]}")
+ let (p,_) = page_menu_key(st,ui::key_code_down)
+ pm_check(p==[3],"lost slot")
+ let bad=pm_parse("{\"epoch\":2,\"level\":1,\"path\":[0,0],\"items\":[{\"type\":\"submenu\",\"label\":\"Z\",\"id\":1,\"enabled\":false,\"items\":[{\"type\":\"command\",\"id\":4,\"label\":\"ok\"}]}]}")
+ pm_check(bad.items.length()==0,"disabled parent")
+}
+
