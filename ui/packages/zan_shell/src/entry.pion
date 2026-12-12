@@ -35,6 +35,7 @@ let embed_started : signals::Ref[Bool] = signals::ref_new(false)
 let next_req_id : signals::Ref[Int64] = signals::ref_new(1L)
 let stores_by_wid : Map[Int, SidebarStore] = Map::new()
 let toasts_by_wid : Map[Int, signals::Signal[ToastState]] = Map::new()
+let page_menus_by_wid : Map[Int, signals::Signal[PageMenuState]] = Map::new()
 let tex_probes_by_wid : Map[Int, signals::Signal[String]] = Map::new()
 
 fn build_tex_probe_view(root : view::View, pattern : signals::Signal[String]) -> Unit {
@@ -135,6 +136,27 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
       })
     }
   }
+  if kind == "context_menu" {
+    let menu_sig = match page_menus_by_wid.get(wid) {
+      Some(existing) => existing
+      None => {
+        let created = signals::signal(PageMenuState::empty())
+        page_menus_by_wid[wid] = created
+        created
+      }
+    }
+    return fn(root : view::View) -> Unit {
+      diagnostic_root(wid, root, kind)
+      // The host pushes a level's first snapshot before it shows the window; a level built before that (or a model
+      // rebuilt to another level) is built again for its own level.
+      root.pick(fn() { menu_sig.get().level }, fn(lv_root : view::View, _lv : Int) -> Unit {
+        let _ = lv_root.fill()
+        build_page_menu_level(lv_root, menu_sig, fn(method : String, params : String) -> Unit {
+          invoke_host(wid, method, params)
+        })
+      })
+    }
+  }
   let store = match stores_by_wid.get(wid) {
     Some(existing) => existing
     None => {
@@ -196,6 +218,12 @@ fn register_attached_surface(wid : Int, kind : String) -> Unit {
   if kind == "toast" {
     if !toasts_by_wid.contains(wid) {
       toasts_by_wid[wid] = signals::signal(ToastState::empty())
+    }
+    return
+  }
+  if kind == "context_menu" {
+    if !page_menus_by_wid.contains(wid) {
+      page_menus_by_wid[wid] = signals::signal(PageMenuState::empty())
     }
     return
   }
@@ -270,6 +298,17 @@ pub extern "C" fn zan_pion_push_snapshot(surface_id : Int, json_cstr : Ptr) -> U
     }
     None => ()
   }
+  match page_menus_by_wid.get(surface_id) {
+    Some(menu_sig) => {
+      // Anything else pushed to a menu's surface empties it: nothing of the menu it showed stays clickable.
+      let ms = parse_page_menu_json(raw).unwrap_or(PageMenuState::empty())
+      ui::in_window(surface_id, fn() -> Unit {
+        menu_sig.set(ms)
+      })
+      return
+    }
+    None => ()
+  }
   match stores_by_wid.get(surface_id) {
     Some(store) => {
       match parse_snapshot_packet(raw) {
@@ -324,6 +363,7 @@ pub extern "C" fn zan_pion_detach(surface_id : Int) -> Unit {
   ui::embed_detach(surface_id)
   stores_by_wid.remove(surface_id)
   toasts_by_wid.remove(surface_id)
+  page_menus_by_wid.remove(surface_id)
   if tex_probes_by_wid.length() > 0 {
     tex_probes_by_wid.remove(surface_id)
   }

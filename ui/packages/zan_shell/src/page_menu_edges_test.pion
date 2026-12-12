@@ -1,0 +1,290 @@
+// Edge cases of the page menu surface found in review of #372 (stale pending steps, row reports, packets that do not
+// hold, placement on a display left of the primary one, long labels, icon scopes). Mock host, ui::Tester.
+import "shell_ui"
+
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+fn pm_edge_tree(f : (ui::Tester, signals::Signal[PageMenuState], PmCalls) -> Unit) -> Unit {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(pm_state([]))
+      let calls = PmCalls::{calls: []}
+      let t = pm_tree(state, calls)
+      t.draw()
+      f(t, state, calls)
+    })
+  })
+}
+
+test "page menu edge: child path remains after aim and leave" {
+  pm_edge_tree(fn(t,state,calls) {
+    let (ox,oy) = pm_at(t, "1Password")
+    t.move_to(ox,oy)
+    t.frame()
+    t.run_for(350.0)
+    state.set(PageMenuState::{ ..state.get(), sub_rect: (276.0, oy - 20.0, 230.0, 120.0) })
+    let (_,iy) = pm_at(t, "Inspect")
+    t.move_to(ox+60.0, iy)
+    t.frame()
+    pm_check(state.get().path == [3,-1], "precondition")
+    t.leave()
+    state.set(PageMenuState::{ ..state.get(), path: [3,0] })
+    t.frame()
+    t.run_for(350.0)
+    let emitted = calls.has("pageMenuPath","[4]")
+    pm_check(state.get().path == [3,0], "child lost, emitted [4]=\{emitted}")
+  })
+}
+
+test "page menu edge: pointer leave cancels pending submenu" {
+  pm_edge_tree(fn(t,state,calls) {
+    let (ox,oy) = pm_at(t, "1Password")
+    t.move_to(ox,oy)
+    t.frame()
+    t.leave()
+    t.run_for(350.0)
+    pm_check(state.get().path == [3], "opened after leave")
+  })
+}
+
+test "page menu edge: right then esc sticks" {
+  pm_edge_tree(fn(t,state,calls) {
+    let (ox,oy) = pm_at(t, "1Password")
+    t.move_to(ox,oy)
+    t.frame()
+    t.key(ui::key_code_right)
+    t.key(ui::key_escape)
+    pm_check(state.get().path == [3], "precondition")
+    t.run_for(350.0)
+    pm_check(state.get().path == [3], "reopened after esc")
+  })
+}
+
+test "page menu edge: negative flip" {
+  let (x,_) = page_menu_place((-160.0,100.0),(260.0,300.0),(-1920.0,0.0,1920.0,1080.0),flip_x=-460.0)
+  pm_check(x == -720.0, "got x=\{x}")
+}
+
+test "page menu edge: bad item" {
+  match parse_page_menu_json("{\"pageMenuOnly\":true,\"menu\":{\"epoch\":1,\"items\":[null,{\"type\":\"command\",\"id\":42,\"label\":\"X\"}],\"path\":[0]}}") {
+    Some(st) => {
+      let (_,act) = page_menu_key(st,ui::key_code_enter)
+      pm_check(act != Activate([0]), "id=\{st.items[0].id} activated at null path")
+    }
+    None => ()
+  }
+}
+
+test "page menu edge: title" {
+  pm_edge_tree(fn(t,state,calls) {
+    let it = PageMenuItem::{ ..page_menu_cmd(7, "Title"), kind: Title }
+    state.set(PageMenuState::of([it],epoch=2))
+    t.draw()
+    t.click(view::Role::Button,label="Title")
+    pm_check(calls.count("pageMenuActivate")==0, "title activated")
+  })
+}
+
+test "page menu edge: zero model" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(PageMenuState::empty())
+      let calls = PmCalls::{calls: []}
+      let t = pm_tree(state, calls)
+      t.draw()
+      state.set(PageMenuState::of(pm_test_items(),epoch=0))
+      t.draw()
+      pm_check(t.find("Back") is Some(_), "zero invisible")
+    })
+  })
+}
+
+test "page menu edge: first reported row" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(pm_state([3]))
+      let calls = PmCalls::{calls: []}
+      let t = pm_tree(state, calls)
+      t.draw()
+      t.key(ui::key_code_right)
+      t.draw()
+      pm_check(calls.count("pageMenuRow")>0, "no anchor")
+    })
+  })
+}
+fn pm_edge_report(calls : PmCalls) -> String {
+  let sb = StringBuilder::new()
+  for c in calls.calls { sb.write_string(c.0 + c.1 + " ") }
+  sb.to_string()
+}
+
+test "page menu edge: offscreen" {
+  pm_edge_tree(fn(t,state,calls) {
+    let items : Array[PageMenuItem] = []
+    for i in 0..<15 { items.push(page_menu_cmd(i,"Line\{i}")) }
+    items.push(page_menu_sub(20,"Nested",[page_menu_cmd(21,"Title")]))
+    state.set(PageMenuState::of(items,epoch=2))
+    t.draw()
+    t.key(ui::key_code_up)
+    t.draw()
+    t.run_for(400.0)
+    t.key(ui::key_code_right)
+    t.draw()
+    let (_,ny) = pm_at(t,"Nested")
+    pm_check(ny < 200.0 && ny > 0.0, "position \{ny} \{pm_edge_report(calls)}")
+  })
+}
+
+test "page menu edge: scroll row" {
+  pm_edge_tree(fn(t,state,calls) {
+    let items : Array[PageMenuItem] = []
+    for i in 0..<15 { items.push(page_menu_cmd(i,"Line\{i}")) }
+    state.set(PageMenuState::of(items,epoch=2))
+    t.draw()
+    t.key(ui::key_code_down)
+    t.draw()
+    let (_,y0) = pm_at(t,"Line0")
+    t.wheel(90.0,90.0,70.0)
+    t.run_for(400.0)
+    let (_,y1) = pm_at(t,"Line0")
+    pm_check(y0 != y1 && (calls.count("pageMenuRow") > 1 || state.get().path != [0]), "position \{y0}->\{y1} \{pm_edge_report(calls)}")
+  })
+}
+
+test "page menu edge: empty submenu" {
+  let st = PageMenuState::of([page_menu_sub(3,"empty",[])],path=[0])
+  let (p,_) = page_menu_key(st, ui::key_code_right)
+  pm_check(p.length()==page_menu_depth(PageMenuState::{..st,path:p}),"inconsistent path")
+}
+test "page menu edge: long label" {
+  pm_edge_wide(fn(t,state,calls) {
+    let sb=StringBuilder::new()
+    for _ in 0..<1000 { sb.write_string("中文🤖X") }
+    state.set(PageMenuState::of([page_menu_cmd(1,sb.to_string(),accel="Ctrl+S",icon="img:not-yet")],epoch=2))
+    t.draw()
+    let (x,_) = pm_at(t,"Ctrl+S")
+    t.draw()
+    pm_check(x>0.0 && x<396.0,"x=\{x} \{pm_edge_report(calls)}")
+  })
+}
+fn pm_edge_wide(f : (ui::Tester, signals::Signal[PageMenuState], PmCalls) -> Unit) -> Unit {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(pm_state([]))
+      let calls = PmCalls::{calls: []}
+      let t = pm_tree(state, calls,w=396.0)
+      t.draw()
+      f(t, state, calls)
+    })
+  })
+}
+
+
+test "page menu edge: stale rebuild row" {
+  pm_edge_tree(fn(t,state,calls) {
+    state.set(PageMenuState::of([page_menu_sep(),page_menu_sub(2,"sub",[page_menu_cmd(3,"leaf")])],epoch=2,path=[1]))
+    t.draw()
+    let (_,y) = pm_at(t,"sub")
+    pm_check(calls.has("pageMenuRow","[16,24,"),"report y=\{y} \{pm_edge_report(calls)}")
+  })
+}
+
+
+test "page menu edge: invalid parsed negative" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      match parse_page_menu_json("{\"pageMenuOnly\":true,\"menu\":{\"epoch\":1,\"level\":-1,\"items\":[{\"type\":\"command\",\"id\":1,\"label\":\"Back\"}],\"path\":[]}}") {
+        Some(st) => {
+          let state = signals::signal(st)
+          let calls = PmCalls::{calls: []}
+          let t = pm_tree(state, calls)
+          t.draw()
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+test "page menu edge: initial real nested same epoch update" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let items = [page_menu_sub(1,"top",[page_menu_sub(2,"mid",[page_menu_cmd(3,"leaf")])])]
+      let state = signals::signal(PageMenuState::empty())
+      let calls = PmCalls::{calls: []}
+      let t = ui::Tester::tree(
+        fn(r : view::View) -> Unit {
+          r.pick(fn() { state.get().level },fn(root : view::View, _lv : Int) -> Unit {
+            let _ = root.fill()
+            build_page_menu_level(root,state,fn(m : String,p : String){ calls.calls.push((m,p)) })
+          })
+        },w=280.0,h=200.0,theme=lg::ui_theme)
+      t.draw()
+      state.set(PageMenuState::of(items,level=1,path=[0,0]))
+      t.draw()
+      t.key(ui::key_code_right)
+      t.draw()
+      pm_check(calls.count("pageMenuRow")>0, "nested \{pm_edge_report(calls)}")
+    })
+  })
+}
+
+test "page menu edge: reentry old hover switches new epoch" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let state = signals::signal(pm_state([]))
+      let calls = PmCalls::{calls: []}
+      let t = ui::Tester::tree(
+        fn(r : view::View) -> Unit {
+          build_page_menu_level(r,state,fn(m : String,p : String){
+            calls.calls.push((m,p))
+            if m=="pageMenuPath" && p=="{\"epoch\":1,\"path\":[3]}" { state.set(PageMenuState::of([page_menu_cmd(1,"a"),page_menu_cmd(2,"b"),page_menu_cmd(3,"c"),page_menu_sub(4,"NEW",[page_menu_cmd(5,"child")])],epoch=2,path=[3])) }
+          })
+        },w=280.0,h=200.0,theme=lg::ui_theme)
+      t.draw()
+      let (x,y)=pm_at(t,"1Password")
+      t.move_to(x,y)
+      t.frame()
+      t.run_for(350.0)
+      pm_check(state.get().path==[3], "changed \{pm_edge_report(calls)}")
+    })
+  })
+}
+
+test "page menu edge: new icon scope must not reuse old subscription" {
+  pm_edge_tree(fn(t,state,calls) {
+    let items = [page_menu_cmd(1,"Sample",icon="img:demo")]
+    state.set(PageMenuState::{ ..PageMenuState::of(items,epoch=6),icon_scope:"probe-old" })
+    t.draw()
+    state.set(PageMenuState::{ ..state.get(),icon_scope:"probe-new" })
+    t.draw()
+    let n0 = t.drawn_images().length()
+    shell_ui::shell_site_icon_put_scoped("probe-old","demo","oldhash","fake-png".to_bytes())
+    t.draw()
+    let n1 = t.drawn_images().length()
+    shell_ui::shell_site_icon_put_scoped("probe-new","demo","newhash","fake-png".to_bytes())
+    t.draw()
+    let n2 = t.drawn_images().length()
+    shell_ui::shell_site_icons_clear_scope("probe-old")
+    t.draw()
+    let n3 = t.drawn_images().length()
+    shell_ui::shell_site_icons_clear_scope("probe-new")
+    pm_check(n1==n0 && n2 > n0 && n3==n2,"images \{n0} -> \{n1} -> \{n2} -> \{n3}")
+  })
+}
+test "page menu edge: valid deep keys, empty root and bottom right" {
+  let items=[page_menu_sub(1,"top",[page_menu_sub(2,"mid",[page_menu_cmd(3,"leaf")])])]
+  let s=PageMenuState::of(items,path=[0,0])
+  let (p,_) = page_menu_key(s,ui::key_code_right)
+  pm_check(p==[0,0,0],"three levels")
+  let (_,a) = page_menu_key(PageMenuState::{..s,path:p},ui::key_code_enter)
+  pm_check(a==Activate([0,0,0]),"nested enter")
+  let (_,e) = page_menu_key(PageMenuState::empty(),ui::key_escape)
+  pm_check(e==Cancel,"empty root")
+  pm_check(page_menu_place((5000.0,9000.0),(260.0,300.0),(0.0,0.0,1280.0,720.0))==(1020.0,420.0),"clamp")
+  pm_check(page_menu_place((0.0,0.0),(260.0,300.0),(0.0,0.0,120.0,50.0))==(0.0,0.0),"oversize origin")
+}
+

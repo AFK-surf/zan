@@ -1,0 +1,122 @@
+// Edge cases of the page menu surface found in the second review of #372 (a row report answered with another menu,
+// a submenu opened by the keys on its first frame, the open delay checked against where the rows are drawn, packets
+// that do not hold). Mock host, ui::Tester.
+import "ui"
+import "signals"
+import "view"
+import "lg"
+
+test "page menu audit: separator cancels" {
+  pm_edge_tree(fn(t,state,calls) {
+    let (x,y)=pm_at(t,"1Password")
+    let (_,f)=pm_at(t,"Forward")
+    t.move_to(x,y)
+    t.frame()
+    t.move_to(x,(f+y)/2.0)
+    t.frame()
+    t.run_for(350.0)
+    pm_check(state.get().path.length() < 2,"from \{y} to \{(f+y)/2.0}: \{pm_edge_report(calls)}")
+  })
+}
+test "page menu audit: invalid blank command" {
+  let st = pm_parse("{\"epoch\":1,\"items\":[{}],\"path\":[0]}")
+  let (_,act) = page_menu_key(st,ui::key_code_enter)
+  pm_check(act != Activate([0]),"empty object activated")
+}
+test "page menu audit: invalid malformed JSON" {
+  pm_edge_tree(fn(t,state,calls) {
+    state.set(pm_state([0]))
+    t.draw()
+    match parse_page_menu_json("{\"pageMenuOnly\":true,\"menu\":") {
+      Some(ms) => state.set(ms)
+      None => ()
+    }
+    t.draw()
+    t.key(ui::key_code_enter)
+    pm_check(calls.count("pageMenuActivate")==0,pm_edge_report(calls))
+  })
+}
+test "page menu audit: invalid high level" {
+  let st=pm_parse("{\"epoch\":1,\"level\":10000,\"path\":[],\"items\":[{\"id\":1,\"label\":\"A\"}]}")
+  let k=page_menu_level_key(st,st.level)
+  pm_check(st.level==0,"unreachable level \{st.level} key bytes \{k.length()}")
+}
+fn r2audit_items() -> Array[PageMenuItem] {
+  let items : Array[PageMenuItem]=[]
+  for i in 0..<15 {items.push(page_menu_cmd(i,"Line\{i}",enabled=false))}
+  items.push(page_menu_sub(20,"Nested",[page_menu_cmd(21,"Title")]))
+  items
+}
+test "page menu audit: initial nested selected scroll" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let root=PageMenuState::of([page_menu_sub(33,"Ext",r2audit_items())],path=[0])
+      let (p,_) = page_menu_key(root,ui::key_code_right)
+      pm_check(p==[0,15],"wrong key")
+      let state=signals::signal(PageMenuState::empty())
+      let calls=PmCalls::{calls:[]}
+      let t=ui::Tester::tree(fn(r:view::View)->Unit {
+        r.pick(fn() { state.get().level },fn(lv:view::View,_n:Int)->Unit {
+          let _=lv.fill()
+          build_page_menu_level(lv,state,fn(m:String,p:String){calls.calls.push((m,p))})
+        })
+      },w=280.0,h=200.0,theme=lg::ui_theme)
+      t.draw()
+      state.set(PageMenuState::{..root,level:1,path:p})
+      t.draw()
+      t.run_for(400.0)
+      let (_,y)=pm_at(t,"Nested")
+      pm_check(y < 200.0 && y > 0.0,"center \{y} \{pm_edge_report(calls)}")
+    })
+  })
+}
+test "page menu audit: anchor callback reentry" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(fn() {
+      let items=[page_menu_sub(1,"First",[page_menu_cmd(2,"Child")])]
+      for i in 0..<15 {items.push(page_menu_cmd(30+i,"Line\{i}"))}
+      let state=signals::signal(PageMenuState::of(items,path=[0,0]))
+      let calls=PmCalls::{calls:[]}
+      let t=ui::Tester::tree(fn(r:view::View)->Unit {
+        build_page_menu_level(r,state,fn(m:String,p:String){
+          calls.calls.push((m,p))
+          if m=="pageMenuRow" && p.contains("\"shown\":false") && state.get().epoch==1 {
+            state.set(PageMenuState::of(pm_test_items(),epoch=2,path=[3,0]))
+          }
+        })
+      },w=280.0,h=200.0,theme=lg::ui_theme)
+      t.draw()
+      t.wheel(90.0,90.0,70.0)
+      t.run_for(400.0)
+      t.key(ui::key_code_enter)
+      pm_check(state.get().epoch==2 && state.get().path==[3,0] && calls.has("pageMenuActivate","[3,0]"),pm_edge_report(calls))
+    })
+  })
+}
+
+test "page menu audit: wheel while hover pending" {
+  pm_edge_tree(fn(t,state,calls) {
+    let items=pm_test_items()
+    for i in 0..<13 {items.push(page_menu_cmd(30+i,"Line\{i}"))}
+    state.set(PageMenuState::of(items,epoch=2))
+    t.draw()
+    let (x,y)=pm_at(t,"1Password")
+    t.move_to(x,y)
+    t.frame()
+    t.wheel(x,y,31.0)
+    t.run_for(400.0)
+    let (_,ny)=pm_at(t,"1Password")
+    let (_,iy)=pm_at(t,"Inspect")
+    pm_check(!calls.has("pageMenuPath","[3,-1]"),"pointer \{y}, submenu \{ny}, inspect \{iy} \{pm_edge_report(calls)}")
+  })
+}
+test "page menu audit: positive hover control" {
+  pm_edge_tree(fn(t,state,calls) {
+    let (x,y)=pm_at(t,"1Password")
+    t.move_to(x,y)
+    t.frame()
+    t.run_for(350.0)
+    pm_check(state.get().path == [3,-1],pm_edge_report(calls))
+  })
+}
+
