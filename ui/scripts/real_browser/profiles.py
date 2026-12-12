@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 import plistlib
 from pathlib import Path
 import subprocess
@@ -431,6 +432,9 @@ def main():
     subprocess.run(["node", "engine/scripts/e2e-real-engine.mjs", "--chromium-bin", str(exe),
                     "--address-panel", "--input-python", sys.executable,
                     *(["--invar-lib", str(lib)] if lib else [])], check=True)
+    if lib and (output := os.getenv("GITHUB_OUTPUT")):
+        with open(output, "a", encoding="utf-8") as stream:
+            print(f"engine_exe={exe.as_posix()}", file=stream)
     print(f"Real profile gate passed in {time.monotonic() - start:.1f}s")
 
 

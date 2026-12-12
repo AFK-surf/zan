@@ -1522,6 +1522,8 @@ pub let zan_theme_override : signals::Signal[String] = signals::signal("system")
 /// Per-surface fine-grained reactive sidebar state (one instance per Chromium window).
 pub struct SidebarStore {
   pub popup : PopupClient
+  ///| The tab rows selected with Cmd/Ctrl and Shift clicks (shared by the docked sidebar and its drawer).
+  pub tab_selection : shell_ui::ShellTabSelection
   pub surface_id : Int
   pub snapshot : signals::Signal[SidebarSnapshot]
   pub snapshot_rev : signals::Signal[Int]
@@ -1641,6 +1643,7 @@ pub fn SidebarStore::new(
   zan_theme_override.set_broadcast(true)
   SidebarStore::{
     popup:PopupClient::new(),
+    tab_selection:shell_ui::ShellTabSelection::new(),
     surface_id,
     snapshot: signals::signal(SidebarSnapshot::empty()),
     snapshot_rev: signals::signal(0),
@@ -1745,6 +1748,22 @@ pub fn SidebarStore::new(
     invoke,
     set_drag_rect,
   }
+}
+
+///| The ids of a batch menu's target (`"3,5,9"`, in the sidebar's order); empty when any part is not an id.
+pub fn parse_tab_ids_str(raw : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let seen : Map[Int, Bool] = Map::new()
+  for part in raw.split(",") {
+    match parse_tab_id_str(part) {
+      Some(tid) if !seen.contains(tid) => {
+        seen.set(tid, true)
+        out.push(tid)
+      }
+      _ => return []
+    }
+  }
+  out
 }
 
 pub fn parse_tab_id_str(raw : String) -> Option[Int] {
@@ -2685,6 +2704,10 @@ fn SidebarStore::apply_snapshot_inner(self : SidebarStore, snap : SidebarSnapsho
         Some(tid) => self.visible_tab_set.v.contains(tid)
         None => false
       }
+    } else if ctx_kind == "tabs" {
+      // (a batch menu stands only while all it was opened for still stands: one tab gone, moved or folded away, or
+      // another Profile or Space, and what it would do is no longer what was chosen)
+      batch_verify(self, snap, ctx_id) is Some(_)
     } else if ctx_kind == "folder" {
       has_str_id(cur_folders, ctx_id)
     } else if ctx_kind == "favorite" {

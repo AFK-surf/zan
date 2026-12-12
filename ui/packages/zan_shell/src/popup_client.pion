@@ -62,15 +62,16 @@ fn SidebarStore::select_context_menu(self : SidebarStore, kind : String, target 
 }
 
 fn SidebarStore::begin_popup(self : SidebarStore, kind : String, target : String,
-    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool) -> Unit {
+    button : view::View, root : view::View, x : Double, y : Double, keyboard : Bool, refocus_id~ : String = target) -> Unit {
   self.cancel_popup_request()
   let snap = self.snapshot.untracked()
-  if !snap.popup_capable { return }
+  if !snap.popup_capable || popup_payload(kind, target).length() > POPUP_PAYLOAD_BYTES { return }
   let (bx, by, bw, bh) = button.placed_window_now()
   let anchor = if keyboard {
     PopupRect::{x:bx.to_int(), y:by.to_int(), w:bw.ceil().to_int(), h:bh.ceil().to_int()}
   } else { PopupRect::{x:x.to_int(), y:y.to_int(), w:0, h:0} }
-  let refocus = shell_ui::sidebar_menu_refocus(button, kind, target)
+  // (a batch menu gives the focus back to the row it was opened from)
+  let refocus = shell_ui::sidebar_menu_refocus(button, if kind == "tabs" { "tab" } else { kind }, refocus_id)
   self.popup.epoch.v += 1
   self.popup.opening.v = Some(PopupAttempt::{
     id:popup_id(self.popup.epoch.v), epoch:self.popup.epoch.v, root, asked_geometry:false, window:snap.window_id, profile:snap.active_profile_id,
@@ -188,6 +189,9 @@ fn SidebarStore::restore_popup_focus(self : SidebarStore, req : PopupAttempt, sn
     let mut alive = false
     if req.kind == "tab" && parse_tab_id_str(req.target) is Some(id) {
       for tab in snap.tabs { if tab.id == id { alive = true; break } }
+    } else if req.kind == "tabs" {
+      // (the row it was opened from still stands: `refocus` finds it, or the sidebar itself takes the focus)
+      alive = true
     } else if req.kind == "folder" {
       for folder in snap.folders { if folder.id == req.target { alive = true; break } }
     }

@@ -104,11 +104,19 @@ def check(jobs, run, attempt, platform, row, release, publish=False):
                 <= seconds(prep, "started_at") <= seconds(prep, "completed_at")
                 <= ready <= finish <= end, f"Invalid {suite} timings")
         print(f"{platform} {suite}: queued {start - seconds(item, 'created_at'):g}s, "
-              f"prepare {ready-start:g}s, tests {finish-ready:g}s, cleanup {end-finish:g}s")
+              f"prepare {ready-start:g}s, tests {finish-ready:g}s, after suite {end-finish:g}s")
         require(ready - start <= 180, f"{suite} preparation exceeded 180s")
         require(finish - ready <= limit, f"{suite} exceeded {limit}s")
         if suite == "profiles":
             require(finish - start <= 180, "Profiles including preparation exceeded 180s")
+        if suite == "profiles" and not release:
+            probe = step(item, "Run multiselect")
+            begin, done = seconds(probe, "started_at"), seconds(probe, "completed_at")
+            require(finish <= begin <= done <= end, "Invalid multiselect timings")
+            print(f"{platform} multiselect: {done-begin:g}s")
+        else:
+            require(all(s["conclusion"] == "skipped" for s in item["steps"] if s["name"] == "Run multiselect"),
+                    "Unexpected multiselect run")
     wall = max(ends) - min(starts)
     print(f"{platform} artifact {row['id']} {row['digest']}: start skew {abs(starts[0]-starts[1]):g}s, wall {wall:g}s")
     require(wall <= 300, f"{platform} browser checks took {wall:g}s including setup and cleanup")

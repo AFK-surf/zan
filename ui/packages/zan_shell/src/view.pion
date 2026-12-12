@@ -1743,6 +1743,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let base_hooks = shell_ui::ShellHostHooks::empty()
   let hooks = shell_ui::ShellHostHooks::{
     ..base_hooks,
+    tab_selection: Some(store.tab_selection),
     active_tab_snap_id: Some(fn() {
       let id = store.snap_active_tab_id.v
       if id >= 0 { id.to_string() } else { "" }
@@ -1759,7 +1760,7 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       build_sidebar_folder_slots(sb, store)
     }),
     on_tab_context: Some(fn(raw_id : String, button : view::View, m : view::Menu, by_keys : Bool) -> Unit {
-      let next_kind = if raw_id.starts_with("fitem:") {
+      let mut next_kind = if raw_id.starts_with("fitem:") {
         "fitem"
       } else {
         match parse_tab_id_str(raw_id) {
@@ -1770,8 +1771,15 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       if next_kind == "" {
         return
       }
+      // (a right-click on a row of the selection acts on all of it; on any other row, on that row alone, the
+      // selection left as it is)
+      let mut target = raw_id
+      if next_kind == "tab" && store.tab_selection.holds_many(raw_id) {
+        next_kind = "tabs"
+        target = batch_target_of(store.snapshot.untracked(), store.tab_selection.ids.untracked())
+      }
       if store.context_menu_kind.untracked() == next_kind &&
-          store.context_menu_target_id.untracked() == raw_id {
+          store.context_menu_target_id.untracked() == target {
         store.close_context_menu()
         return
       }
@@ -1779,15 +1787,17 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
       store.archive_drawer_open.set(false)
       zan_close_inline_creators(store)
       store.context_menu_folders_open.set(false)
-      if next_kind == "tab" { menu_opener.v = Some((button.id(), by_keys)) }
+      let row_menu = next_kind == "tab" || next_kind == "tabs"
+      if row_menu { menu_opener.v = Some((button.id(), by_keys)) }
       let (_, row_y, _, _) = button.placed_window_now()
       store.context_menu_anchor_x.set(m.wx)
-      store.context_menu_anchor_y.set(if next_kind == "tab" { m.wy } else { row_y })
-      store.select_context_menu(next_kind, raw_id)
-      if next_kind == "tab" { store.begin_popup("tab", raw_id, button, root, m.wx, m.wy, by_keys) }
+      store.context_menu_anchor_y.set(if row_menu { m.wy } else { row_y })
+      store.select_context_menu(next_kind, target)
+      if row_menu { store.begin_popup(next_kind, target, button, root, m.wx, m.wy, by_keys, refocus_id=raw_id) }
     }),
     context_holds_button: Some(fn(id) {
-      menu_opener.v is Some((opener, true)) && opener == id && store.context_menu_kind.get() == "tab"
+      let kind = store.context_menu_kind.get()
+      menu_opener.v is Some((opener, true)) && opener == id && (kind == "tab" || kind == "tabs")
     }),
     on_favorite_context: Some(fn(fid : String, y : Double) -> Unit {
       if fid == "" {
@@ -1884,12 +1894,18 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
   let dismiss_context_menu = fn(escape : Bool) -> Unit {
     let kind = store.context_menu_kind.untracked()
     store.close_context_menu()
-    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "folder" || kind == "downloads") &&
+    if escape && (kind == "app" || kind == "spaces" || kind == "tab" || kind == "tabs" || kind == "folder" || kind == "downloads") &&
         menu_opener.v is Some((id, visible)) && root.tree.view_of(id) is Some(button) {
       button.ask_focus(visible=visible) |> ignore
     }
   }
   build_sidebar_context_menu(root, store, menu_opener, dismiss_context_menu)
+  // A batch menu is for the selection it was opened on: when that changes (a click, a tab gone), it closes.
+  root.reacts(fn() { store.tab_selection.ids().join(",") }, fn(now : String) -> Unit {
+    if store.context_menu_kind.untracked() == "tabs" && batch_target_ids(store.context_menu_target_id.untracked()) != now {
+      store.close_context_menu()
+    }
+  }, at_start=false)
   // Root Escape dismissal hierarchy for floating context menu and inline
   // sidebar sub-panels so pressing Escape closes them in LIFO order even when
   // focus is not inside a text input (while respecting IME preedit inside New
@@ -1926,6 +1942,10 @@ pub fn build_sidebar_view(root : view::View, store : SidebarStore) -> Unit {
         store.new_folder_open.set(false)
         store.new_folder_field.set("")
         store.status_notice.set("")
+        return true
+      }
+      // (last: whatever is open over the sidebar closes before the selection ends)
+      if store.tab_selection.clear() {
         return true
       }
     }

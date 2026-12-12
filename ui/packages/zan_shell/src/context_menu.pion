@@ -37,7 +37,7 @@ pub fn build_context_menu_surface(
       }))
       .stacked(view::Live::Is(50))
       .on_key(fn(k) {
-        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab") { return false }
+        if k.mods != 0 || k.code != ui::key_escape || (kind_by() != "folder" && kind_by() != "tab" && kind_by() != "tabs") { return false }
         context_menu_escape(store, kind_by(), target_id_by(), dismiss)
         true
       })
@@ -51,12 +51,12 @@ pub fn build_context_menu_surface(
 
       let anchored = fn() -> Bool {
         let kind = kind_by()
-        kind == "tab" || kind == "folder"
+        kind == "tab" || kind == "tabs" || kind == "folder"
       }
       let top_pad = fn() -> Double {
         let h = area_by().1
         let kind = kind_by()
-        let est_h = if kind == "tab" { 400.0 } else if kind == "app" { 372.0 } else if kind == "spaces" { 240.0 } else if kind == "library" || kind == "create" { 148.0 } else { 124.0 }
+        let est_h = if kind == "tab" || kind == "tabs" { 400.0 } else if kind == "app" { 372.0 } else if kind == "spaces" { 240.0 } else if kind == "library" || kind == "create" { 148.0 } else { 124.0 }
         let raw_y = anchor_by().1
         // (the app menu hangs under its button and scrolls in a short window: moved up it would
         // lie over the button, a second click on which must close it, not run its first row)
@@ -112,7 +112,7 @@ pub fn build_context_menu_surface(
           if measured is Some(report) {
             card.reacts(fn() { (kind_by(), target_id_by(), card.laid_size_told()) }, fn(state) {
               let (kind, _, size) = state
-              if (kind == "folder" || kind == "tab") && size is Some((_, h)) && h > 0.0 {
+              if (kind == "folder" || kind == "tab" || kind == "tabs") && size is Some((_, h)) && h > 0.0 {
                 report(h.ceil().to_int())
               }
             }, at_start=true)
@@ -137,7 +137,7 @@ pub fn build_context_menu_surface(
 
 fn context_menu_escape(store : SidebarStore, kind : String, target_id : String, dismiss : (Bool) -> Unit) -> Unit {
   if store.context_menu_folders_open.untracked() {
-    let folder_row_visible =
+    let folder_row_visible = (kind == "tabs" && batch_can_file(store, batch_verify(store, store.snapshot.untracked(), target_id).unwrap_or([]))) ||
       kind == "tab" &&
       !store.is_off_the_record.untracked() &&
       (match parse_tab_id_str(target_id) {
@@ -253,59 +253,15 @@ fn build_tab_folder_menu_body(
           let _ = sub
           .gap(view::Live::Is(1.0))
           .padding(view::Live::Is((12.0, 2.0, 0.0, 2.0)))
-          sub.show(fn() { store.folder_ids.get().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
-            let sub_scroll = view::Scroll::new()
-            let list_h = fn() -> Double {
-              let n = store.folder_ids.get().length()
-              let raw = n.to_double() * 29.0
-              if raw > 148.0 { 148.0 } else if raw < 28.0 { 28.0 } else { raw }
+          build_folder_pick_list(sub, store, fn(fid) { target_folder_keyed.has(fid) }, fn(fid) {
+            match parse_tab_id_str(signals::untracked(target_id_by)) {
+              Some(tid) => {
+                let eff_sp = zan_effective_space_id(store.snapshot.untracked())
+                (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
+              }
+              None => ()
             }
-            let _ = flist_wrap
-            .height(view::Live::By(fn() { Some(list_h()) }))
-            .clips(view::Live::Is(true))
-            .rigid()
-            let _ = flist_wrap.box(fn(vp : view::View) -> Unit {
-              let _ = vp
-              .scrolls_reused(
-                sub_scroll,
-                fn() { store.folder_ids.get() },
-                fn(row_host : view::View, fid_by : () -> String) -> Unit {
-                  sidebar_ctx_row(
-                    row_host,
-                    fn() {
-                      let fid = fid_by()
-                      if fid == "" { "" } else { store.folder_signal(fid).get().name }
-                    },
-                    fn() { shell_ui::ICON_FOLDER },
-                    fn() {
-                      let fid = signals::untracked(fid_by)
-                      if fid != "" {
-                        match parse_tab_id_str(signals::untracked(target_id_by)) {
-                          Some(tid) => {
-                            let eff_sp = zan_effective_space_id(store.snapshot.untracked())
-                            (store.invoke)("moveTabToFolder", json_obj_move_tab_to_folder(tid, fid, eff_sp))
-                          }
-                          None => ()
-                        }
-                      }
-                      close()
-                    },
-                    trailing_by=Some(fn() {
-                      let fid = fid_by()
-                      if fid != "" && target_folder_keyed.has(fid) { "✓" } else { "" }
-                    }),
-                    a11y_by=Some(fn() {
-                      let fid = fid_by()
-                      if fid == "" { "Move to Folder" } else { "Move to Folder " + store.folder_signal(fid).get().name }
-                    }),
-                  )
-                },
-                est=28.0,
-                gap=1.0,
-                slop=ui::touch_slop(),
-              )
-              .fill()
-            })
+            close()
           })
           sub.show(
             fn() {
@@ -564,6 +520,10 @@ fn build_tab_folder_menu_body(
     sidebar_enter_menu(tm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 
+  body.show(fn() { kind_by() == "tabs" }, at_once=true, fn(bm : view::View) -> Unit {
+    build_batch_menu_body(bm, root, store, target_id_by, close, keys_by)
+  })
+
   body.show(fn() { kind_by() == "folder" }, at_once=true, fn(fm : view::View) -> Unit {
     let arrows = sidebar_button_menu(fm)
     let confirm_id = signals::signal("")
@@ -614,4 +574,54 @@ fn build_tab_folder_menu_body(
     sidebar_enter_menu(fm, root, store, keys_by(), fn() { arrows.focus_first(visible=true) })
   })
 
+}
+
+///| The folders of the sidebar as rows of a menu (a short list that scrolls past five): pressing one hands its id to
+///| `pick`; `checked` marks the ones the menu's tabs are in already.
+fn build_folder_pick_list(sub : view::View, store : SidebarStore, checked : (String) -> Bool, pick : (String) -> Unit) -> Unit {
+  sub.show(fn() { store.folder_ids.get().length() > 0 }, at_once=true, fn(flist_wrap : view::View) -> Unit {
+    let sub_scroll = view::Scroll::new()
+    let list_h = fn() -> Double {
+      let n = store.folder_ids.get().length()
+      let raw = n.to_double() * 29.0
+      if raw > 148.0 { 148.0 } else if raw < 28.0 { 28.0 } else { raw }
+    }
+    let _ = flist_wrap
+    .height(view::Live::By(fn() { Some(list_h()) }))
+    .clips(view::Live::Is(true))
+    .rigid()
+    let _ = flist_wrap.box(fn(vp : view::View) -> Unit {
+      let _ = vp
+      .scrolls_reused(
+        sub_scroll,
+        fn() { store.folder_ids.get() },
+        fn(row_host : view::View, fid_by : () -> String) -> Unit {
+          sidebar_ctx_row(
+            row_host,
+            fn() {
+              let fid = fid_by()
+              if fid == "" { "" } else { store.folder_signal(fid).get().name }
+            },
+            fn() { shell_ui::ICON_FOLDER },
+            fn() {
+              let fid = signals::untracked(fid_by)
+              if fid != "" { pick(fid) }
+            },
+            trailing_by=Some(fn() {
+              let fid = fid_by()
+              if fid != "" && checked(fid) { "✓" } else { "" }
+            }),
+            a11y_by=Some(fn() {
+              let fid = fid_by()
+              if fid == "" { "Move to Folder" } else { "Move to Folder " + store.folder_signal(fid).get().name }
+            }),
+          )
+        },
+        est=28.0,
+        gap=1.0,
+        slop=ui::touch_slop(),
+      )
+      .fill()
+    })
+  })
 }
