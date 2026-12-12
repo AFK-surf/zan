@@ -17,7 +17,13 @@ directory is deleted at the end, retrying for up to ten seconds while the
 browser's children or another process still hold a file, then naming what
 remains and who holds it.
 It locates controls using macOS Accessibility or Windows UI Automation.
-CDP uses a local ephemeral port for observations and clean shutdown. The shell
+CDP uses a local ephemeral port to prepare test tabs, observe them and close the browser.
+The tab checks use native drag and menu actions to reorder, pin, unpin, close
+and restore a tab. On both silent and playing pages, Mute must update the
+speaker and the reopened menu on the same tab before any tab switch.
+The speaker gets two seconds from the Mute action, including menu dismissal.
+The menu gets two seconds from reopening. The silent page also checks mute
+and unmute across confirmed tab switches. The shell
 receives ordinary native input. Chromium's Local State supplies the persistent
 profile IDs and names. Chromium's built-in version page reports the active profile path.
 Every launch must have a live Crashpad handler reporting the isolated database. These tests require a desktop with input permission.

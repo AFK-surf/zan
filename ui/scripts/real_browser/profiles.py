@@ -13,6 +13,7 @@ import websocket
 
 from crashpad import environment, no_dumps, verify_handler
 from userdata import read, scratch, settle
+from tabs import check_tabs
 
 NAME = "BrowserProfile"
 RENAMED = "RenamedProfile"
@@ -288,6 +289,7 @@ def main():
     start = time.monotonic()
     with scratch("zan-profiles-") as profile:
         with launch(exe, profile, lib) as browser:
+            check_tabs(browser, until)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
