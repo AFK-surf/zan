@@ -34,6 +34,9 @@ static int g_activate_count = 0;
 static int g_toolbar_toggle_count = 0;
 static char g_last_nav[512];
 static float g_last_drag_w = 0.0f;
+static int g_menu_measured;
+static int g_menu_activations;
+static int g_menu_target;
 
 static void on_invoke_json(void* host_ctx,
                            uint64_t req_id,
@@ -46,7 +49,14 @@ static void on_invoke_json(void* host_ctx,
   if (!method) {
     return;
   }
-  if (method_len == 8 && memcmp(method, "navigate", 8) == 0) {
+  if (method_len == 16 && memcmp(method, "pageMenuMeasured", 16) == 0) {
+    g_menu_measured = 1;
+  } else if (method_len == 16 && memcmp(method, "pageMenuActivate", 16) == 0) {
+    const char expected[] = "{\"epoch\":7,\"path\":[1],\"flags\":0}";
+    ++g_menu_activations;
+    g_menu_target = params_len == sizeof(expected) - 1 &&
+                    memcmp(params_json, expected, sizeof(expected) - 1) == 0;
+  } else if (method_len == 8 && memcmp(method, "navigate", 8) == 0) {
     g_nav_count++;
     uint32_t n = params_len < sizeof(g_last_nav) - 1 ? params_len
                                                      : (uint32_t)(sizeof(g_last_nav) - 1);
@@ -233,6 +243,51 @@ static int pred_uia_ready(void* ctx) {
 
 static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int menu_measured(void* ctx) {
+  (void)ctx;
+  return g_menu_measured;
+}
+
+static int check_page_menu(HWND owner, const ZanInvarHostVtable* vt,
+                           zan_invar_attach_fn attach, zan_invar_native_view_fn view,
+                           zan_invar_push_snapshot_fn push, zan_invar_detach_fn detach) {
+  HWND popup = CreateWindowExW(WS_EX_NOACTIVATE, L"ZanWinEmbedSmokeHost", L"Menu",
+      WS_POPUP, 40, 40, 640, 320, owner, NULL, GetModuleHandleW(NULL), NULL);
+  if (!popup) return 0;
+  int32_t sid = attach("context_menu", 12, 1, vt, (void*)3);
+  HWND child = sid > 0 ? (HWND)view(sid) : NULL;
+  if (!child) return 0;
+  SetParent(child, popup);
+  SetWindowPos(child, NULL, 0, 0, 640, 320, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  const char snapshot[] =
+      "{\"pageMenuOnly\":true,\"menu\":{\"epoch\":7,\"level\":0,\"items\":["
+      "{\"type\":\"command\",\"id\":1,\"label\":\"Back\",\"enabled\":false},"
+      "{\"type\":\"command\",\"id\":2,\"label\":\"Reload\"}]}}";
+  push(sid, snapshot, sizeof(snapshot) - 1);
+  ShowWindow(popup, SW_SHOWNOACTIVATE);
+  if (!pump_until(menu_measured, NULL, 2500)) return 0;
+  SetFocus(owner);
+  UINT dpi = GetDpiForWindow(child);
+  LPARAM row = MAKELPARAM(MulDiv(90, dpi, 96), MulDiv(62, dpi, 96));
+  SendMessageW(child, WM_MOUSEMOVE, 0, row);
+  SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, row);
+  pump_ms(50);
+  // Chromium cancels the menu on deactivation, before the release can run.
+  if (GetFocus() != owner || GetCapture() != child || g_menu_activations) return 0;
+  ReleaseCapture();
+  SendMessageW(child, WM_LBUTTONUP, 0, row);
+  if (g_menu_activations) return 0;
+  SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, row);
+  SendMessageW(child, WM_LBUTTONUP, 0, row);
+  int ok = GetFocus() == owner && GetCapture() != child &&
+           g_menu_activations == 1 && g_menu_target;
+  ShowWindow(child, SW_HIDE);
+  SetParent(child, HWND_MESSAGE);
+  detach(sid);
+  DestroyWindow(popup);
+  return ok;
 }
 
 int main(int argc, char** argv) {
@@ -454,6 +509,12 @@ int main(int argc, char** argv) {
       tb_btn->lpVtbl->Release(tb_btn);
     }
     uia->lpVtbl->Release(uia);
+  }
+
+  if (!check_page_menu(host_side, &vt, fn_attach, fn_view, fn_push, fn_detach)) {
+    fprintf(stderr, "FAIL: page menu focus/capture or command (measured=%d, activations=%d, target=%d)\n",
+            g_menu_measured, g_menu_activations, g_menu_target);
+    return 1;
   }
 
   // Park sidebar on HWND_MESSAGE before detach (exact zan_invar_view_win.cc order).

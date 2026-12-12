@@ -11,6 +11,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commctrl.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <imm.h>
@@ -54,12 +55,54 @@ extern void* mb_embed_view(int32_t wid);
 
 typedef struct ZanHostSlot {
   int active;
+#if defined(_WIN32)
+  HWND menu_hwnd;
+  int menu_pressed;
+#endif
   ZanInvarHostVtable vtable;
   zan_invar_texture_ready_fn on_texture_ready;
   void* host_ctx;
 } ZanHostSlot;
 
 static ZanHostSlot g_hosts[ZAN_MAX_SURFACES];
+
+#if defined(_WIN32)
+// Invar's HWND calls SetFocus on button-down. In a non-activating menu
+// that deactivates Chromium and cancels the menu before the press can
+// finish. Keep capture and route the primary click through the embed API.
+static LRESULT CALLBACK menu_mouse(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                   UINT_PTR sid, DWORD_PTR data) {
+  (void)data;
+  ZanHostSlot* slot = &g_hosts[sid];
+  if (msg == WM_NCDESTROY) {
+    slot->menu_hwnd = NULL;
+    RemoveWindowSubclass(hwnd, menu_mouse, sid);
+  } else if (slot->active) {
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (msg == WM_CAPTURECHANGED && slot->menu_pressed) {
+      slot->menu_pressed = 0;
+      mb_embed_inject_pointer((int32_t)sid, 3, -1, -1, 0);
+    }
+    const int down = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK;
+    if (down || (msg == WM_LBUTTONUP && slot->menu_pressed)) {
+      const UINT dpi = GetDpiForWindow(hwnd);
+      const double scale = dpi ? dpi / 96.0 : 1.0;
+      if (down) {
+        SetCapture(hwnd);
+        slot->menu_pressed = 1;
+      } else {
+        slot->menu_pressed = 0;
+        if (GetCapture() == hwnd) ReleaseCapture();
+      }
+      mb_embed_inject_pointer((int32_t)sid, down ? 0 : 2,
+                              (short)LOWORD(lp) / scale,
+                              (short)HIWORD(lp) / scale, 0);
+      return 0;
+    }
+  }
+  return DefSubclassProc(hwnd, msg, wp, lp);
+}
+#endif
 
 // Implemented in Pion (`src/entry.pion`).
 extern int32_t zan_pion_init(void);
@@ -168,6 +211,17 @@ ZAN_INVAR_EXPORT int32_t zan_invar_attach(const char* surface_kind,
     return -1;
   }
   int32_t sid = zan_pion_attach(kind_cstr, clear_bg);
+#if defined(_WIN32)
+  if (sid > 0 && sid < ZAN_MAX_SURFACES && strcmp(kind_cstr, "context_menu") == 0) {
+    HWND hwnd = (HWND)mb_embed_view(sid);
+    if (!hwnd || !SetWindowSubclass(hwnd, menu_mouse, sid, 0)) {
+      zan_pion_detach(sid);
+      sid = -1;
+    } else {
+      g_hosts[sid].menu_hwnd = hwnd;
+    }
+  }
+#endif
   free(kind_cstr);
   if (sid <= 0 || sid >= ZAN_MAX_SURFACES) {
     return -1;
@@ -303,6 +357,13 @@ ZAN_INVAR_EXPORT void zan_invar_detach(int32_t surface_id) {
   if (surface_id <= 0 || surface_id >= ZAN_MAX_SURFACES) {
     return;
   }
+#if defined(_WIN32)
+  HWND menu = g_hosts[surface_id].menu_hwnd;
+  if (menu) {
+    RemoveWindowSubclass(menu, menu_mouse, surface_id);
+    if (GetCapture() == menu) ReleaseCapture();
+  }
+#endif
   // Clear host vtable BEFORE calling into Pion teardown so no callback can
   // reach a destroyed C++ ZanInvarSidebar instance.
   memset(&g_hosts[surface_id], 0, sizeof(g_hosts[surface_id]));
