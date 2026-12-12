@@ -15,7 +15,7 @@ Compiles and executes three production layers under `-std=c++20 -Wall -Wextra -W
        the pixel-snapped card, frame fill in corners, `0 3px 8px` shadow), light/dark shadow density,
        idempotent repaint skip, Space switch `SetColor`, real page -> empty window -> real page painting
        8 / 0 / 8 with no layout, and `Detach()`.
-  3. Real extracted `multi_contents_view.cc` V3 anonymous-namespace helpers from `apply-patches.mjs`:
+  3. Real extracted `multi_contents_view.cc` V3 anonymous-namespace helpers from `engine/patches/0004-sidebar-and-frame.patch`:
      - Compiles cleanly against M159 `MultiContentsView` class layout (no undeclared `kSplitViewContentRoundedCorners`).
      - Custom image theme (`LAYER_TEXTURED`) + opaque Space color returns `std::nullopt` (`mask=0`).
      - Per-pane transparent `SetBackgroundVisible(false)` is preserved when exiting inset/fullscreen.
@@ -2222,11 +2222,10 @@ int main() {
 
 
 def run_mcv_v4_helper_probe(compiler: str, tmp_path: pathlib.Path):
-    """Extract and compile the REAL `v4HelpersBlock` from the declared multi_contents_view.cc patch."""
+    """Extract and compile the REAL anonymous-namespace helpers the multi_contents_view.cc patch adds."""
     js = patch_source(MCV)
-    marker = "const v4HelpersBlock = `"
-    start = js.index(marker) + len(marker)
-    end = js.index("`;\n\n    const applyToV5", start)
+    start = js.index("namespace {\n#if defined(USE_AURA)\nconstexpr bool kZanUseAuraCornerMask = true;")
+    end = js.index("\n\nMultiContentsView::MultiContentsView(", start)
     helpers_cpp = js[start:end]
 
     probe_src = f"""

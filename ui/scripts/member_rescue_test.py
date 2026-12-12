@@ -32,8 +32,6 @@ and Astra R1 probes:
   7. Normal Host close (not deleting), OTR-safe host lookup, and clean teardown.
 """
 
-import json
-import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
@@ -55,10 +53,8 @@ def take(source: str, start: str, end: str) -> str:
 
 
 PATCHER = patch_source("chrome/browser/ui/views/frame/browser_view.cc")
-TOOLBAR_PREFIX = json.loads(re.search(
-    r'("bool BrowserView::IsToolbarVisible\(\) const \{[^"\n]+"),\n *"browser_view:is_toolbar_visible"',
-    PATCHER,
-).group(1))
+_TOOLBAR_START = "bool BrowserView::IsToolbarVisible() const {\n  // ZAN_HOST_TOOLBAR_OWNERSHIP"
+TOOLBAR_PREFIX = _TOOLBAR_START + PATCHER.split(_TOOLBAR_START, 1)[1].split("\n  }", 1)[0] + "\n  }"
 SHELL_SRC = (ZAN_DIR / "zan_shell_view.cc").read_text(encoding="utf-8")
 
 

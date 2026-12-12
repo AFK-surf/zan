@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkManifest, chromiumPin, coldApply, readManifest, surfaceTrend, upstreamSource } from "./patch-manifest.mjs";
+import { applyToTree, checkManifest, chromiumPin, coldApply, readManifest, surfaceTrend, upstreamSource } from "./patch-manifest.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepoDir = path.resolve(scriptDir, "..", "..");
@@ -52,7 +52,7 @@ const cacheDir = upstream.dir;
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-m159-verify-"));
 try {
-  const cold = coldApply(repoDir, manifest, work, upstream, pin);
+  const cold = await coldApply(repoDir, manifest, work, upstream, pin);
   if (cold.length > 0) throw new Error(`Cold apply wrote outside the manifest:\n  ${cold.join("\n  ")}`);
   // The parent at b91ae1f uses the pinned Chromium OnResize verbatim.
   const vts = "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc";
@@ -93,16 +93,12 @@ try {
   });
   if (geometry[0] !== geometry[1]) throw new Error("Fixed child geometry diverged from 0.4.5");
   console.log("12,044 fixed child samples matched the 0.4.5 policy.");
-  if (manifest.apply.kind === "node-entry") {
-    const pass2 = execFileSync(process.execPath, [path.join(repoDir, manifest.apply.entry), work], { encoding: "utf8" });
-    const nonIdempotent = pass2.split("\n").filter((l) => l.startsWith("patched:"));
-    if (nonIdempotent.length > 0) throw new Error(`Non-idempotent on pass 2: ${nonIdempotent.join(", ")}`);
-  } else {
-    // applied exactly once: every hunk reverses cleanly
-    execFileSync("git", ["apply", "--reverse", "--check", ...manifest.apply.patches.map((p) => path.join(repoDir, p))],
-      { cwd: work, stdio: "pipe", env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(work) } });
-  }
-  console.log(`OK: ${files.length} declared pinned Chromium (${tag}) files cold-patched (${manifest.apply.kind}), write set held to the manifest, applied exactly once.`);
+  // a second apply finds every patch applied and writes nothing
+  const pass2 = [];
+  await applyToTree(repoDir, work, (line) => pass2.push(line));
+  const rewritten = pass2.filter((l) => !l.startsWith("already applied:"));
+  if (rewritten.length > 0) throw new Error(`Not idempotent on pass 2: ${rewritten.join(", ")}`);
+  console.log(`OK: ${files.length} declared pinned Chromium (${tag}) files cold-patched, write set held to the manifest, 2x idempotent.`);
 } finally {
   fs.rmSync(work, { recursive: true, force: true });
 }

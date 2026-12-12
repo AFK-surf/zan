@@ -1,8 +1,16 @@
 {
   "schema": 1,
   "apply": {
-    "kind": "node-entry",
-    "entry": "engine/scripts/apply-patches.mjs"
+    "kind": "git-apply",
+    "patches": [
+      "engine/patches/0001-startup-and-crash.patch",
+      "engine/patches/0002-tabs-and-sessions.patch",
+      "engine/patches/0003-commands.patch",
+      "engine/patches/0004-sidebar-and-frame.patch",
+      "engine/patches/0005-windows-compact-header.patch",
+      "engine/patches/0006-mac-identity-and-branding.patch",
+      "engine/patches/0007-peek-entry-points.patch"
+    ]
   },
   "upstreamPatches": [
     "base/check.cc",

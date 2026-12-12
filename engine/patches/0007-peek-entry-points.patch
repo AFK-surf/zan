@@ -1,0 +1,237 @@
+diff --git a/chrome/browser/download/chrome_download_manager_delegate.cc b/chrome/browser/download/chrome_download_manager_delegate.cc
+index d13bb1f08edd551c181891390c736d3336f9fe58..25f1354a5bdac1f43bb161590cb3a068c71715db 100644
+--- a/chrome/browser/download/chrome_download_manager_delegate.cc
++++ b/chrome/browser/download/chrome_download_manager_delegate.cc
+@@ -201,6 +201,12 @@ using download::PathValidationResult;
+ using safe_browsing::DownloadFileType;
+ using ConnectionType = net::NetworkChangeNotifier::ConnectionType;
+ 
++// ZAN_ALT_CLICK_PEEK_V1: defined in chrome/browser/ui/zan/zan_peek_entry_points.cc.
++namespace zan {
++void ClaimDownloadForPeek(const download::DownloadUrlParameters& params);
++bool TakeDownloadForPeek(content::WebContents* web_contents, const GURL& url);
++}  // namespace zan
++
+ #if BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION)
+ using safe_browsing::DownloadProtectionService;
+ #endif
+@@ -1445,6 +1451,7 @@ void ChromeDownloadManagerDelegate::SanitizeDownloadParameters(
+       params->set_url(std::move(safe_url));
+     }
+   }
++  zan::ClaimDownloadForPeek(*params);
+ }
+ 
+ void ChromeDownloadManagerDelegate::OpenDownloadUsingPlatformHandler(
+@@ -2539,6 +2546,11 @@ void ChromeDownloadManagerDelegate::CheckDownloadAllowed(
+     std::optional<ui::PageTransition> page_transition,
+     content::CheckDownloadAllowedCallback check_download_allowed_cb) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
++  if (content_initiated &&
++      zan::TakeDownloadForPeek(web_contents_getter.Run(), url)) {
++    OnCheckDownloadAllowedFailed(std::move(check_download_allowed_cb));
++    return;
++  }
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+     BUILDFLAG(IS_MAC)
+   // Don't download pdf if it is a file URL, as that might cause an infinite
+diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+index 153960cb89bfbd762c85d466f52f1fe9461bc872..ea0af5848ba28262c46c20116663b86bb24fc244 100644
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -431,6 +431,16 @@ using extensions::Extension;
+ using extensions::MenuItem;
+ using extensions::MenuManager;
+ 
++// ZAN_OPEN_LINK_IN_PEEK_V1: defined in chrome/browser/ui/zan/zan_peek_entry_points.cc.
++namespace zan {
++inline constexpr int kZanOpenLinkInPeekCommandId = 50110;
++bool ShouldOfferPeekForLink(content::WebContents* source, const GURL& link_url);
++bool OpenLinkInPeek(content::WebContents* source,
++                    const GURL& url,
++                    const content::Referrer& referrer,
++                    const std::optional<url::Origin>& initiator_origin);
++}  // namespace zan
++
+ namespace {
+ 
+ constexpr int kMaxContentCustomCommands = 1000;
+@@ -1851,6 +1861,9 @@ void RenderViewContextMenu::RecordUsedItem(int id) {
+ }
+ 
+ void RenderViewContextMenu::RecordShownItem(int id, bool is_submenu) {
++  if (id == zan::kZanOpenLinkInPeekCommandId) {
++    return;
++  }
+   // The "RenderViewContextMenu.Shown" histogram is not recorded for submenus.
+   if (is_submenu) {
+     return;
+@@ -2107,6 +2120,12 @@ void RenderViewContextMenu::AppendLinkItems() {
+     }
+ #endif
+ 
++    if (show_open_in_new_tab &&
++        zan::ShouldOfferPeekForLink(source_web_contents_, params_.link_url)) {
++      menu_model_.AddItem(zan::kZanOpenLinkInPeekCommandId,
++                          u"Open link in Peek");
++    }
++
+     if (params_.link_url.is_valid()) {
+       AppendProtocolHandlerSubMenu();
+     }
+@@ -3659,6 +3678,11 @@ bool RenderViewContextMenu::IsCommandIdEnabled(int id) const {
+   bool isolated_mode_enabled =
+       enterprise_isolated_mode::IsolatedModeReplacesIncognito(GetProfile());
+ 
++  if (id == zan::kZanOpenLinkInPeekCommandId) {
++    return navigation_allowed && IsOpenLinkAllowedByDlp(params_.link_url) &&
++           zan::ShouldOfferPeekForLink(source_web_contents_, params_.link_url);
++  }
++
+   switch (id) {
+     case IDC_BACK:
+       return embedder_web_contents_->GetController().CanGoBack();
+@@ -4000,6 +4024,13 @@ void RenderViewContextMenu::OpenURLWithExtraHeaders(
+ }
+ 
+ void RenderViewContextMenu::ExecuteCommand(int id, int event_flags) {
++  if (id == zan::kZanOpenLinkInPeekCommandId) {
++    command_executed_ = true;
++    zan::OpenLinkInPeek(source_web_contents_, params_.link_url,
++                        CreateReferrer(params_.link_url, params_),
++                        params_.frame_origin);
++    return;
++  }
+   RenderViewContextMenuBase::ExecuteCommand(id, event_flags);
+   if (command_executed_) {
+     return;
+diff --git a/components/download/public/common/download_url_parameters.h b/components/download/public/common/download_url_parameters.h
+index bc20f0fe71fbb5b42371edd4846a91f32bb5fce5..1a693d062ded265504b5343fb9e844fe59281437 100644
+--- a/components/download/public/common/download_url_parameters.h
++++ b/components/download/public/common/download_url_parameters.h
+@@ -14,6 +14,7 @@
+ #include <vector>
+ 
+ #include "base/functional/callback.h"
++#include "base/time/time.h"
+ #include "base/types/optional_ref.h"
+ #include "base/types/pass_key.h"
+ #include "components/download/public/common/download_interrupt_reasons.h"
+@@ -299,6 +300,14 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadUrlParameters {
+     has_user_gesture_ = has_user_gesture;
+   }
+ 
++  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1: blink DownloadURLParams fields.
++  void set_is_hyperlink_navigation(bool is_hyperlink_navigation) {
++    is_hyperlink_navigation_ = is_hyperlink_navigation;
++  }
++  void set_input_start(base::TimeTicks input_start) {
++    input_start_ = input_start;
++  }
++
+   void set_render_process_host_id(int render_process_host_id) {
+     render_process_host_id_ = render_process_host_id;
+   }
+@@ -384,6 +393,8 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadUrlParameters {
+     return isolation_info_;
+   }
+   bool has_user_gesture() const { return has_user_gesture_; }
++  bool is_hyperlink_navigation() const { return is_hyperlink_navigation_; }
++  base::TimeTicks input_start() const { return input_start_; }
+   bool update_first_party_url_on_redirect() const {
+     return update_first_party_url_on_redirect_;
+   }
+@@ -449,6 +460,8 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadUrlParameters {
+   bool require_safety_checks_;
+   std::optional<net::IsolationInfo> isolation_info_;
+   bool has_user_gesture_;
++  bool is_hyperlink_navigation_ = false;
++  base::TimeTicks input_start_;
+   bool update_first_party_url_on_redirect_;
+   std::optional<network::PermissionsPolicy> permissions_policy_;
+   bool skip_service_worker_interception_;
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index 9789fd013a505155b181b7eb05ccca75d094fcc3..29a1fece4f288753de7310fc33ecf9226b6f5e1c 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -8331,6 +8331,10 @@ void RenderFrameHostImpl::DownloadURL(
+   parameters->set_content_initiated(true);
+   parameters->set_has_user_gesture(blink_parameters->has_user_gesture &&
+                                    HasTransientUserActivation());
++  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1 (renderer hints).
++  parameters->set_is_hyperlink_navigation(
++      blink_parameters->is_hyperlink_navigation);
++  parameters->set_input_start(blink_parameters->input_start);
+   parameters->set_suggested_name(
+       blink_parameters->suggested_name.value_or(std::u16string()));
+   parameters->set_prompt(blink_parameters->should_prompt_for_save_location);
+diff --git a/third_party/blink/public/mojom/frame/frame.mojom b/third_party/blink/public/mojom/frame/frame.mojom
+index 0f9d63e385edf6c2c8bc6ca57d987f2d5b3f1ef6..f8c02b2412831e0a098e83d33e242aa797b32858 100644
+--- a/third_party/blink/public/mojom/frame/frame.mojom
++++ b/third_party/blink/public/mojom/frame/frame.mojom
+@@ -163,6 +163,11 @@ struct DownloadURLParams {
+ 
+   // True when the download was preceded by a recent gesture from the user.
+   bool has_user_gesture = false;
++
++  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1: a followed link (request context
++  // HYPERLINK), and its navigation's input start (click event time).
++  bool is_hyperlink_navigation = false;
++  mojo_base.mojom.TimeTicks input_start;
+ };
+ 
+ // Actions browser can ask renderer to perform on a Plugin.
+diff --git a/third_party/blink/renderer/core/frame/local_frame.cc b/third_party/blink/renderer/core/frame/local_frame.cc
+index 4238b369e26cbcd9284fc8f9a24efdfd9e87bf74..e4377d6815012473691b1b1cd1fde61d5fe7136a 100644
+--- a/third_party/blink/renderer/core/frame/local_frame.cc
++++ b/third_party/blink/renderer/core/frame/local_frame.cc
+@@ -4105,6 +4105,11 @@ void LocalFrame::DownloadURL(
+   params->cross_origin_redirects = cross_origin_redirect_behavior;
+   params->blob_url_token = std::move(blob_url_token);
+   params->has_user_gesture = request.HasUserGesture();
++  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1
++  params->is_hyperlink_navigation =
++      request.GetRequestContext() ==
++      mojom::blink::RequestContextType::HYPERLINK;
++  params->input_start = request.ZanInputStartTime();
+ 
+   GetLocalFrameHostRemote().DownloadURL(std::move(params));
+ }
+diff --git a/third_party/blink/renderer/core/loader/frame_loader.cc b/third_party/blink/renderer/core/loader/frame_loader.cc
+index 8a00ee56f4396eabb39ac4f7732674ec92911566..cbf1f63e831b2dc825f889ed0e422ec0da57abd9 100644
+--- a/third_party/blink/renderer/core/loader/frame_loader.cc
++++ b/third_party/blink/renderer/core/loader/frame_loader.cc
+@@ -864,6 +864,8 @@ void FrameLoader::StartNavigation(FrameLoadRequest& request,
+   bool text_fragment_token = GetDocumentLoader()->ConsumeTextFragmentToken();
+ 
+   resource_request.SetHasTextFragmentToken(text_fragment_token);
++  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1
++  resource_request.SetZanInputStartTime(request.GetInputStartTime());
+ 
+   WebNavigationType navigation_type = DetermineNavigationType(
+       frame_load_type, resource_request.HttpBody() || request.Form(),
+diff --git a/third_party/blink/renderer/platform/loader/fetch/resource_request.h b/third_party/blink/renderer/platform/loader/fetch/resource_request.h
+index 6d2bf72445281c52d8e79cf3c0f4b86425e1e3f6..48465ad3d864a967f888335e8473d52add424be3 100644
+--- a/third_party/blink/renderer/platform/loader/fetch/resource_request.h
++++ b/third_party/blink/renderer/platform/loader/fetch/resource_request.h
+@@ -270,6 +270,12 @@ class PLATFORM_EXPORT ResourceRequestHead {
+   bool HasTextFragmentToken() const { return has_text_fragment_token_; }
+   void SetHasTextFragmentToken(bool);
+ 
++  // ZAN_DOWNLOAD_HYPERLINK_SIGNAL_V1: FrameLoadRequest::GetInputStartTime().
++  base::TimeTicks ZanInputStartTime() const { return zan_input_start_time_; }
++  void SetZanInputStartTime(base::TimeTicks time) {
++    zan_input_start_time_ = time;
++  }
++
+   // True if request shuold be downloaded to blob.
+   bool DownloadToBlob() const { return download_to_blob_; }
+   void SetDownloadToBlob(bool download_to_blob) {
+@@ -670,6 +676,7 @@ class PLATFORM_EXPORT ResourceRequestHead {
+   bool report_upload_progress_ : 1;
+   bool has_user_gesture_ : 1;
+   bool has_text_fragment_token_ : 1;
++  base::TimeTicks zan_input_start_time_;
+   bool download_to_blob_ : 1;
+   bool use_stream_on_response_ : 1;
+   bool keepalive_ : 1;

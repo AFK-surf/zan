@@ -426,8 +426,8 @@ test("pr-redlines.yml runs unconditionally with zero paths filter and check-pr-b
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check-pr-budget.sh"), path.join(tmpRepo, "ui/scripts/check-pr-budget.sh"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/check_win_sdk_headers.py"), path.join(tmpRepo, "ui/scripts/check_win_sdk_headers.py"));
     fs.copyFileSync(path.join(rootDir, "ui/scripts/fetch-deps.sh"), path.join(tmpRepo, "ui/scripts/fetch-deps.sh"));
-    for (const rel of ["engine/scripts/apply-patches.mjs", "engine/scripts/patch-manifest.mjs", "engine/scripts/patch-manifest.test.mjs",
-      "engine/scripts/verify-child-probe-binding.mjs", "engine/patches/manifest.json", "engine/overlay"]) {
+    for (const rel of ["engine/scripts/patch-manifest.mjs", "engine/scripts/patch-manifest.test.mjs",
+      "engine/scripts/verify-child-probe-binding.mjs", "engine/patches", "engine/overlay"]) {
       fs.cpSync(path.join(rootDir, rel), path.join(tmpRepo, rel), { recursive: true });
     }
     fs.writeFileSync(path.join(tmpRepo, "engine/scripts/probe-sample.mjs"), "// base\n");

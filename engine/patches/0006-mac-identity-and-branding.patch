@@ -1,0 +1,198 @@
+diff --git a/chrome/app/chrome_exe_main_mac.c b/chrome/app/chrome_exe_main_mac.c
+index 81c91012c7156f9c5d59864b629012dc1943bfff..8f1d0cc1ffae633718b54e3d1b529cbbe16c7da4 100644
+--- a/chrome/app/chrome_exe_main_mac.c
++++ b/chrome/app/chrome_exe_main_mac.c
+@@ -5,7 +5,12 @@
+ // The entry point for all Mac Chromium processes, including the outer app
+ // bundle (browser) and helper app (renderer and friends).
+ 
++#include <limits.h>
++#include <mach-o/dyld.h>
++#include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
+ 
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+@@ -17,7 +22,60 @@ __attribute__((constructor)) static void CheckAperitif() {
+   AperitifCheckInitialized();
+ }
+ 
++#if !defined(HELPER_EXECUTABLE)
++// ZAN_LAUNCHER_TRAMPOLINE_V1: Allows Zan.app to set CFBundleExecutable = Chromium
++// so macOS AMFI binds Contents/embedded.provisionprofile (Touch ID WebAuthn)
++// directly to the browser executable while delegating update/shell prep to ZanLauncher.
++__attribute__((used)) const char kZanLauncherTrampolineMarker[] =
++    "ZAN_LAUNCHER_TRAMPOLINE_V1";
++
++static void MaybeExecZanLauncher(int argc, char* argv[]) {
++  const char* done = getenv("ZAN_LAUNCHER_DONE");
++  if (done && strcmp(done, "1") == 0) {
++    unsetenv("ZAN_LAUNCHER_DONE");
++    unsetenv("ZAN_UPDATE_APPLIED");
++    return;
++  }
++  for (int i = 1; i < argc; ++i) {
++    const char* arg = argv[i];
++    if (arg && (strcmp(arg, "--version") == 0 || strcmp(arg, "--help") == 0 ||
++                strcmp(arg, "-h") == 0)) {
++      return;
++    }
++  }
++  char exec_buf[PATH_MAX];
++  uint32_t exec_sz = (uint32_t)sizeof(exec_buf);
++  if (_NSGetExecutablePath(exec_buf, &exec_sz) != 0) {
++    return;
++  }
++  char resolved_buf[PATH_MAX];
++  const char* self_path = realpath(exec_buf, resolved_buf);
++  if (!self_path) {
++    self_path = exec_buf;
++  }
++  const char* slash = strrchr(self_path, '/');
++  if (!slash || slash == self_path) {
++    return;
++  }
++  const size_t dir_len = (size_t)(slash - self_path);
++  static const char kSuffix[] = "/ZanLauncher";
++  if (dir_len + sizeof(kSuffix) > sizeof(exec_buf)) {
++    return;
++  }
++  char launcher_path[PATH_MAX];
++  memcpy(launcher_path, self_path, dir_len);
++  memcpy(launcher_path + dir_len, kSuffix, sizeof(kSuffix));
++  if (access(launcher_path, X_OK) != 0) {
++    return;
++  }
++  execv(launcher_path, argv);
++}
++#endif
++
+ __attribute__((visibility("default"))) int main(int argc, char* argv[]) {
++#if !defined(HELPER_EXECUTABLE)
++  MaybeExecZanLauncher(argc, argv);
++#endif
+   int rv = ChromeMain(argc, argv);
+ 
+   // exit, don't return from main, to avoid the apparent removal of main from
+diff --git a/chrome/browser/extensions/api/messaging/launch_context_posix.cc b/chrome/browser/extensions/api/messaging/launch_context_posix.cc
+index 686da413362f5b3acd72bd1cf78601fc5ad67c18..2dfbc624975a3a06339d935e311aaeb764405d8a 100644
+--- a/chrome/browser/extensions/api/messaging/launch_context_posix.cc
++++ b/chrome/browser/extensions/api/messaging/launch_context_posix.cc
+@@ -18,6 +18,8 @@
+ #include "build/chromeos_buildflags.h"
+ #include "chrome/browser/extensions/api/messaging/native_messaging_logging.h"
+ #include "chrome/common/chrome_paths.h"
++#include "base/base_paths.h"
++#include "build/build_config.h"
+ #include "net/base/file_stream.h"
+ 
+ namespace extensions {
+@@ -49,6 +51,29 @@ base::FilePath LaunchContext::FindManifest(const std::string& host_name,
+     result = FindManifestInDir(chrome::DIR_NATIVE_MESSAGING, host_name);
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // ZAN_MAC_CHROME_NATIVE_MESSAGING_FALLBACK
++  if (result.empty() && allow_user_level_hosts) {
++    base::FilePath home_dir;
++    if (base::PathService::Get(base::DIR_HOME, &home_dir)) {
++      base::FilePath candidate =
++          home_dir.AppendASCII("Library/Application Support/Google/Chrome/NativeMessagingHosts")
++              .Append(host_name + ".json");
++      if (base::PathExists(candidate)) {
++        result = candidate;
++      }
++    }
++  }
++  if (result.empty()) {
++    base::FilePath candidate =
++        base::FilePath("/Library/Google/Chrome/NativeMessagingHosts")
++            .Append(host_name + ".json");
++    if (base::PathExists(candidate)) {
++      result = candidate;
++    }
++  }
++#endif
++
+   if (result.empty()) {
+     error_message = "Can't find native messaging host " + host_name;
+   }
+diff --git a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+index b446fbbba63383dd57e653b093ed8a593798265a..20c3ed39b75561fce07d5a71e4421e5a3a806c99 100644
+--- a/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
++++ b/chrome/browser/webauthn/chrome_web_authentication_delegate.cc
+@@ -394,7 +394,7 @@ ChromeWebAuthenticationDelegate::TouchIdAuthenticatorConfig
+ ChromeWebAuthenticationDelegate::TouchIdAuthenticatorConfigForProfile(
+     Profile* profile) {
+   constexpr char kKeychainAccessGroup[] =
+-      MAC_TEAM_IDENTIFIER_STRING "." MAC_BUNDLE_IDENTIFIER_STRING ".webauthn";
++      "D9AAN3VJK8.surf.afk.zan.webauthn";  // ZAN_TOUCHID_KEYCHAIN_GROUP
+ 
+   std::string metadata_secret = profile->GetPrefs()->GetString(
+       webauthn::pref_names::kWebAuthnTouchIdMetadataSecretPrefName);
+diff --git a/components/os_crypt/common/keychain_password_mac.mm b/components/os_crypt/common/keychain_password_mac.mm
+index 212b93095214422112afd346e36cd2838891725b..e0a80ddc954f3d6531580954852af21591a01310 100644
+--- a/components/os_crypt/common/keychain_password_mac.mm
++++ b/components/os_crypt/common/keychain_password_mac.mm
+@@ -35,8 +35,8 @@ namespace {
+ const char kDefaultServiceName[] = "Chrome Safe Storage";
+ const char kDefaultAccountName[] = "Chrome";
+ #else
+-const char kDefaultServiceName[] = "Chromium Safe Storage";
+-const char kDefaultAccountName[] = "Chromium";
++const char kDefaultServiceName[] = "Zan Safe Storage";  // ZAN_MAC_KEYCHAIN_SERVICE_NAME
++const char kDefaultAccountName[] = "Zan";
+ #endif
+ 
+ // These values are persisted to logs. Entries should not be renumbered and
+diff --git a/tools/grit/grit/node/message.py b/tools/grit/grit/node/message.py
+index 74413e10aaeef9a863af3b0a6087f62ae4abcada..635bf878a0246a3ae3d799fdb1b72d55409e3a32 100644
+--- a/tools/grit/grit/node/message.py
++++ b/tools/grit/grit/node/message.py
+@@ -18,6 +18,32 @@ from grit import util
+ _ELLIPSIS_PATTERN = re.compile(r'(?<!\.)\.\.\.(?=$|\s)')
+ _ELLIPSIS_SYMBOL = '\u2026'  # Ellipsis
+ 
++# ZAN_UI_BRANDING_STRINGS
++# Rebrand user-facing "Chromium" UI strings to "Zan" across all locales at grit
++# translation output time (preserving original .xtb fingerprint IDs and keeping
++# Chromium Authors copyright, Chromium open source project attribution,
++# ChromiumOS, and developer/URL references intact).
++_ZAN_BRAND_SKIP_NAMES = frozenset({
++  'IDS_ABOUT_VERSION_COMPANY_NAME',
++  'IDS_ABOUT_VERSION_COPYRIGHT',
++  'IDS_PRODUCT_OS_NAME',
++  'IDS_SHORT_PRODUCT_OS_NAME',
++  'IDS_INSTALLED_PRODUCT_OS_NAME',
++  'IDS_ABOUT_CROS_VERSION_LICENSE',
++  'IDS_ABOUT_CROS_WITH_LINUX_VERSION_LICENSE',
++  'IDS_INTERNAL_DEBUG_PAGES_DISABLED_BODY',
++})
++_ZAN_BRAND_PATTERN = re.compile(
++  r'(?<![A-Za-z_.>])Chromium'
++  r'(?!(?:OS\b|\s+OS\b|\s+Authors\b|\s+open\s+source|\s+developers|\.[a-z]|<))'
++)
++
++
++def _ApplyZanBranding(name, msg):
++  if name in _ZAN_BRAND_SKIP_NAMES or 'COPYRIGHT' in name or 'CREDITS' in name:
++    return msg
++  return _ZAN_BRAND_PATTERN.sub('Zan', msg)
++
+ # Finds whitespace at the start and end of a string which can be multiline.
+ _WHITESPACE = re.compile(
+   r'(?P<start>\s*)(?P<body>.+?)(?P<end>\s*)\Z', re.DOTALL | re.MULTILINE
+@@ -291,7 +317,10 @@ class MessageNode(base.ContentNode):
+       msg = _ELLIPSIS_PATTERN.sub(_ELLIPSIS_SYMBOL, msg)
+     # Always remove all byte order marks (\uFEFF) https://crbug.com/1033305
+     msg = msg.replace('\ufeff', '')
+-    return msg.replace('[GRITLANGCODE]', lang)
++    msg = msg.replace('[GRITLANGCODE]', lang)
++    if 'Chromium' in msg:
++      msg = _ApplyZanBranding(self.attrs.get('name', ''), msg)
++    return msg
+ 
+   def NameOrOffset(self):
+     key = 'name' if 'name' in self.attrs else 'offset'

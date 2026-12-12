@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run frozen or current M160 sidebar checks without writing to the source checkout."""
-import argparse, base64, collections, csv, json, re, shutil, subprocess, sys, time
+import argparse, base64, collections, csv, json, os, re, shutil, subprocess, sys, time
 import urllib.request
 from pathlib import Path
 # Isolated Python omits the script directory from the import path.
@@ -26,11 +26,13 @@ def cold_inputs(root):
     if not files or not all(isinstance(f,str) and f for f in files):raise ValueError('empty Chromium input list')
     return files
 
-def fetch(url,attempts=4):
+def fetch(url,attempts=7):
     for attempt in range(attempts):
         try:
             with urllib.request.urlopen(url,timeout=45) as response:
-                return base64.b64decode(response.read(),validate=True)
+                data=base64.b64decode(response.read(),validate=True)
+            if not data:raise ValueError('empty body from gitiles')
+            return data
         except (OSError,ValueError):
             if attempt==attempts-1:raise
             time.sleep(2**attempt)
@@ -39,7 +41,11 @@ def cold(root,out,source,cache,fixture=True):
     manifest=json.loads((root/'engine-manifest.json').read_text())
     commit=manifest['chromiumCommit'];tag=manifest['chromiumVersion']
     if fixture and tag!='160.0.8195.19':raise ValueError(f'M160 fixture expects 160.0.8195.19, received {tag}')
-    script=root/'engine/scripts/apply-patches.mjs'
+    # the tree's own applier: standard patches through patch-manifest.mjs once its manifest says git-apply; before
+    # that (no manifest, or a node-entry one such as 355fcb9's) engine/scripts/apply-patches.mjs
+    carrier=root/'engine/scripts/patch-manifest.mjs'
+    declared_path=root/'engine/patches/manifest.json'
+    declared=declared_path.exists() and json.loads(declared_path.read_text()).get('apply',{}).get('kind')=='git-apply'
     files=set(cold_inputs(root))|{str(AREA),'chrome/VERSION'}
     patched=out/'chromium'; patched.mkdir()
     for rel in sorted(files):
@@ -59,7 +65,9 @@ def cold(root,out,source,cache,fixture=True):
         raise ValueError('Chromium source version differs from the manifest')
     log_path=out/'cold-patch.log'
     with log_path.open('w') as log:
-        applied=subprocess.run(['node',str(script),str(patched)],stdout=log,stderr=subprocess.STDOUT)
+        command=(['node',str(carrier),'apply','--repo',str(root),'--src',str(patched)] if declared
+                 else ['node',str(root/'engine/scripts/apply-patches.mjs'),str(patched)])
+        applied=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT)
     if applied.returncode:
         log=log_path.read_text(errors='replace')
         missing=sorted({Path(m).resolve().relative_to(patched.resolve()).as_posix()
@@ -74,7 +82,9 @@ def check_cold_inputs(repo,ref,out,source):
     root=out/'zan'
     sha=export(repo,ref,root)
     files=cold_inputs(root)
-    cold(root,out,source,out/'upstream',fixture=False)
+    # ZAN_UPSTREAM_CACHE: a <commit>/<path> cache shared with patch-manifest.mjs cold-check (CI keeps it between runs)
+    cache=Path(os.environ['ZAN_UPSTREAM_CACHE']) if os.environ.get('ZAN_UPSTREAM_CACHE') else out/'upstream'
+    cold(root,out,source,cache,fixture=False)
     summary=dict(mode='cold-inputs',revision=sha,chromium_inputs=len(files))
     (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
     print(json.dumps(summary));print('PASS',out)

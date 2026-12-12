@@ -7,7 +7,7 @@ on:
       - 'engine/overlay/chrome/browser/ui/zan/zan_shell_view.*'
       - 'engine/overlay/chrome/browser/ui/zan/zan_frame_spacing.h'
       - 'engine/overlay/chrome/browser/ui/zan/zan_switches.h'
-      - 'engine/scripts/apply-patches.mjs'
+      - 'engine/patches/**'
       - 'ui/scripts/window_padding_test*'
       - 'ui/scripts/win_window_padding_pixels.py'
       - '.github/workflows/win-window-padding.yml'

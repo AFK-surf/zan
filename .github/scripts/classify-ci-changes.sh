@@ -95,7 +95,7 @@ while IFS= read -r -d '' p; do
       ui=true
       browser=true
       ;;
-    engine/overlay/*|engine/scripts/apply-patches.mjs|engine/scripts/apply-patches.test.mjs)
+    engine/overlay/*|engine/patches/*|engine/scripts/patch-manifest.mjs|engine/scripts/patch-manifest.test.mjs)
       # What the engine is built from: the offline tests compile it (ui) and the Linux job checks its scripts
       # (updater), but the real browser cases run the released engine that engine-manifest.json names and see none of
       # it. test-classify-ci-changes.sh holds this arm and the one above to what the native UI and those cases read.
@@ -145,10 +145,10 @@ while IFS= read -r -d '' p; do
       ;;
   esac
   case "${p}" in
-    engine/scripts/*|engine/patches/*|engine/overlay/*|engine-manifest.json|ui/packages/shell_ui/*|ui/scripts/tests/sidebar-review/*)
+    engine/scripts/*|engine/patches/*|engine/overlay/*|engine-manifest.json|ui/scripts/tests/sidebar-review/*)
       # what review.py's cold() and patch-manifest.mjs cold-check read: the patch applier and every script beside it
-      # it may import, the declared surface and patches, the overlay it copies, the pinned Chromium commit, the shell
-      # spacing the applier bakes in, and the kit itself. test-classify-ci-changes.sh holds
+      # it may load, the declared surface and patches, the overlay it copies, the pinned Chromium commit, and the kit
+      # itself. test-classify-ci-changes.sh holds
       # this arm to the files the applier really reads.
       sidebar_cold=true
       ;;

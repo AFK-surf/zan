@@ -37,9 +37,9 @@
     },
     {
       "id": "missing-read-only-input",
-      "title": "a file apply-patches.mjs reads is missing from the bundle (an input the bundle must carry)",
-      "apply": [{ "drop": "ui/packages/shell_ui/shell_style.pion" }],
-      "expect": [{ "phase": "apply", "pattern": "shell_style\\.pion" }]
+      "title": "a patch engine/patches/manifest.json declares is missing from the bundle (an input the bundle must carry)",
+      "apply": [{ "drop": "engine/patches/0001-startup-and-crash.patch" }],
+      "expect": [{ "phase": "apply", "pattern": "apply\\.patches entry engine/patches/0001-startup-and-crash\\.patch is not an existing" }]
     },
     {
       "id": "combined",

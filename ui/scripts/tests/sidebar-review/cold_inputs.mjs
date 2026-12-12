@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Print, as a JSON array, every pinned Chromium source file the Zan tree at <root> reads when patching: the
 // upstreamPatches and upstreamReadOnly of engine/patches/manifest.json, or for trees older than the manifest the
-// patchFile targets of engine/scripts/apply-patches.mjs and the read-only sources its imported checks name. review.py's cold() materializes exactly this list, so a new read-only input is picked up where the
+// patchFile targets of engine/scripts/apply-patches.mjs and the read-only sources its imported checks name.
+// review.py's cold() materializes exactly this list, so a new read-only input is picked up where the
 // applier declares it instead of in a copy kept here.
 import fs from "node:fs";
 import path from "node:path";

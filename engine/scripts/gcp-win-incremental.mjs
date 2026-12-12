@@ -29,8 +29,8 @@ import { fileURLToPath } from "node:url";
 import { describeBuild, engineDrift, engineInputs, ensureCommit } from "./engine-build-id.mjs";
 
 const WIN_INPUTS = engineInputs("win32-x64");
-// What the VM needs to apply the patches whichever carrier engine/patches/manifest.json names (node-entry today,
-// git-apply with standard .patch files next): the bundle carries these too, when they exist at the candidate.
+// What the VM needs to apply the patches whichever carrier engine/patches/manifest.json names (git-apply with the
+// standard .patch files; node-entry at older candidates): the bundle carries these too, when they exist there.
 export const CARRIER_FILES = ["engine/patches", "engine/scripts/patch-manifest.mjs", "engine/scripts/verify-child-probe-binding.mjs"];
 const BUNDLE_PATHS = [...new Set([...WIN_INPUTS, ...CARRIER_FILES])];
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));

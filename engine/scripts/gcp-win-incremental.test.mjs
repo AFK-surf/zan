@@ -43,7 +43,8 @@ test("the pin names a read-only snapshot and a build record of its baseline", ()
   const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
   assert.equal(pin.base.chromiumCommit, manifest.chromiumCommit);
   if (hasCommit(rootDir, pin.base.zanCommit)) {
-    assert.deepEqual(describeBuild(rootDir, pin.base.zanCommit, "win32-x64"), pin.base);
+    // the snapshot was built from ac887be with the node applier: its record uses digest version 1
+    assert.deepEqual(describeBuild(rootDir, pin.base.zanCommit, "win32-x64", { schemaVersion: 1 }), pin.base);
   }
 });
 

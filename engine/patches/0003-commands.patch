@@ -1,0 +1,72 @@
+diff --git a/chrome/browser/global_keyboard_shortcuts_mac.mm b/chrome/browser/global_keyboard_shortcuts_mac.mm
+index 4e41528d09564f6b11c0d691565568c36aa25dc3..0289246a21cddf94046149bc73647470d82d4c17 100644
+--- a/chrome/browser/global_keyboard_shortcuts_mac.mm
++++ b/chrome/browser/global_keyboard_shortcuts_mac.mm
+@@ -151,6 +151,8 @@ const std::vector<KeyboardShortcutData>& GetShortcutsNotPresentInMainMenu() {
+       {true,  false, false, true,  kVK_UpArrow,           IDC_FOCUS_PREVIOUS_PANE},
+       {true,  true,  false, true,  kVK_ANSI_A,            IDC_FOCUS_INACTIVE_POPUP_FOR_ACCESSIBILITY},
+       {true,  false, false, true,  kVK_ANSI_R,            IDC_SHOW_READING_MODE_KEYBOARD},
++      // ZAN_MAC_CMD_K_SHORTCUT
++      {true,  false, false, false, kVK_ANSI_K,            IDC_FOCUS_SEARCH},
+     });
+     // clang-format on
+ 
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+index 3dacee3a721f7ea5be4066512a77c91a52cdec2b..6b887c3da7e93da3c7e40b6dd53543e5359b5cdb 100644
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -467,6 +467,7 @@ if (!is_android) {
+   source_set("browser_tabrestore") {
+     public = [ "browser_tabrestore.h" ]
+     public_deps = [
++      "//chrome/browser/ui/zan:session_placement",
+       "//base",
+       "//components/sessions",
+     ]
+@@ -666,6 +667,7 @@ if (!is_android) {
+     sources = [ "browser_command_controller.cc" ]
+     public_deps = [ ":browser_command_controller" ]
+     deps = [
++      "//chrome/browser/ui/zan:zan_hooks",
+       ":accelerator_table",
+       ":browser_actions",
+       ":browser_commands",
+@@ -772,10 +774,12 @@ if (!is_android) {
+     ]
+   }
+ 
++  # ZAN_UI_BUILD_GN_V2
+   source_set("browser_commands_impl") {
+     sources = [ "browser_commands.cc" ]
+     public_deps = [ ":browser_commands" ]
+     deps = [
++      "//chrome/browser/ui/zan:zan_hooks",
+       ":accelerator_utils_headers",
+       ":browser_command_controller",
+       ":browser_element_identifiers",
+diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
+index d9c2776a57968cffbb0c73a3412f603fe8dab504..9d4681ff28633aeb6cb54f83514662dffc33fe44 100644
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_command_controller.h"
++#include "chrome/browser/ui/zan/zan_hooks.h"
+ 
+ #include <algorithm>
+ #include <string>
+@@ -548,6 +549,13 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+ 
+   DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+ 
++  // ZAN_SHORTCUT_INTERCEPT_V2: Intercept BEFORE CommandActionUpdater
++  // dispatches M159 BrowserActions (which bypass HandleCommandWithDisposition
++  // for IDC_NEW_TAB, IDC_FOCUS_LOCATION, IDC_FOCUS_SEARCH, IDC_OPTIONS, etc.).
++  if (zan::TryHandleBrowserShortcut(browser_, id)) {
++    return true;
++  }
++
+   return command_updater_->ExecuteCommandWithDisposition(
+       id, disposition, std::move(context), time_stamp);
+ }

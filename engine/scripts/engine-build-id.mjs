@@ -11,7 +11,7 @@
 //   zanTree         that commit's root tree; a rebase-merged commit with the same tree built the same sources
 //   chromiumCommit  the upstream Chromium commit, as engine-manifest.json at zanCommit names it
 //   overlayDigest   git tree of engine/overlay (files copied into the Chromium checkout)
-//   patchDigest     sha256 over the patch applier and every file it reads outside engine/overlay
+//   patchDigest     sha256 over the patch carrier and every file it reads outside engine/overlay
 //   gnProfile       the args profile the host was generated with
 //   gnArgsSha256    sha256 of the args.gn gen-args.mjs writes for the platform and profile (what the warm tree compares)
 //   platform        darwin-arm64 or win32-x64
@@ -40,8 +40,16 @@ export const DIGESTS = {
       "ui/packages/shell_ui/shell_style.pion",
     ],
   },
+  // standard patches: the engine/patches tree (manifest and .patch files), the applier, the child probe check it runs
+  2: {
+    patchInputs: [
+      "engine/patches",
+      "engine/scripts/patch-manifest.mjs",
+      "engine/scripts/verify-child-probe-binding.mjs",
+    ],
+  },
 };
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const PATCH_INPUTS = DIGESTS[SCHEMA_VERSION].patchInputs;
 
 // Every path whose change can change the compiled host of `platform` built with GN profile `gnProfile`. A change

@@ -16,7 +16,7 @@ An open-source desktop browser inspired by [Arc](https://arc.net) and [Zen Brows
 ## Project Structure
 
 - `ui/` — Native GPU browser UI (`zan_shell`, `shell_ui`, `proto`) built with Pion + Invar (`libzan_invar_shell.dylib` / `zan_invar_shell.dll`).
-- `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ host overlay (`engine/overlay/chrome/browser/ui/zan/`), and idempotent patcher (`engine/scripts/apply-patches.mjs`). Chromium source is never committed to Git.
+- `engine/` — Chromium version pin (`engine/VERSION`), minimal C++ host overlay (`engine/overlay/chrome/browser/ui/zan/`), and standard patches (`engine/patches/*.patch`, applied with `node engine/scripts/patch-manifest.mjs apply --src <chromium/src>`). Chromium source is never committed to Git.
 - `updater/` — Cross-platform Go auto-updater (`zan-updater`), native launchers, and Windows single-file installer (`zan-setup`).
 - `installer/` — Native GPU Windows installer UI.
 - `site/` — Static download page and Cloudflare Pages R2 release proxy.

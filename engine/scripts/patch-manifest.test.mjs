@@ -6,56 +6,36 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  budget, checkManifest, chromiumPin, coldApply, gitPatchTargets, legacyDirectWrites, legacyRetired, legacyTargets,
-  readManifest, renderDelta, upstreamSource,
+  applyToTree, budget, checkManifest, chromiumPin, coldApply, gitPatchTargets, patchBlobs, readManifest, renderDelta,
+  upstreamSource,
 } from "./patch-manifest.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const COMMIT = "1".repeat(40);
+const blob = (text) => execFileSync("git", ["hash-object", "--stdin"], { input: text, encoding: "utf8" }).trim();
 
-const ENTRY = `import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-const chromiumSrc = process.argv[2];
-const RETIRED_ZAN_OVERLAY_FILES = ["zan_old.cc"];
-function patchFile(rel, marker, fn) {
-  const f = path.join(chromiumSrc, rel);
-  fs.writeFileSync(f, fn(fs.readFileSync(f, "utf8")));
+const X = "int x;\nint y;\n";
+// a standard patch as `git diff --full-index` writes it
+function diff(rel, before, after, body) {
+  return `diff --git a/${rel} b/${rel}\nindex ${blob(before)}..${blob(after)} 100644\n--- a/${rel}\n+++ b/${rel}\n${body}`;
 }
-fs.cpSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../overlay"), chromiumSrc, { recursive: true });
-patchFile("a/x.cc", "ZAN", (s) => s.replace("int x;", "int x;  // ZAN"));
-`;
-
-const PATCH = `diff --git a/a/x.cc b/a/x.cc
---- a/a/x.cc
-+++ b/a/x.cc
-@@ -1,2 +1,2 @@
--int x;
-+int x;  // ZAN
- int y;
-`;
-
-const PATCH_Y = `diff --git a/b/y.cc b/b/y.cc
---- a/b/y.cc
-+++ b/b/y.cc
-@@ -1 +1 @@
--int b;
-+int b;  // ZAN
-`;
+const patchX = (line = "int x;  // ZAN") =>
+  diff("a/x.cc", X, X.replace("int x;", line), `@@ -1,2 +1,2 @@\n-int x;\n+${line}\n int y;\n`);
+const PATCH = patchX();
+const PATCH_Y = diff("b/y.cc", "int b;\n", "int b;  // ZAN\n", "@@ -1 +1 @@\n-int b;\n+int b;  // ZAN\n");
 
 function manifest(extra = {}) {
   return {
     schema: 1,
-    apply: { kind: "node-entry", entry: "engine/scripts/apply-patches.mjs" },
+    apply: { kind: "git-apply", patches: ["engine/patches/zan.patch"] },
     upstreamPatches: ["a/x.cc"],
     upstreamReadOnly: ["r/ro.cc"],
-    legacyUnpatch: [],
+    legacyUnpatch: ["chrome/browser/ui/webui/BUILD.gn"],
     overlay: { root: "engine/overlay", zanOwnedDirs: ["chrome/browser/ui/zan/"], upstreamOverwrites: [], upstreamDirAdditions: [] },
     retiredZanOverlayFiles: ["zan_old.cc"],
     ...extra,
   };
 }
-const gitApply = (patches = ["engine/patches/zan.patch"]) => manifest({ apply: { kind: "git-apply", patches } });
 
 function write(dir, files) {
   for (const [rel, text] of Object.entries(files)) {
@@ -64,24 +44,28 @@ function write(dir, files) {
       continue;
     }
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
-    fs.writeFileSync(path.join(dir, rel), typeof text === "string" ? text : JSON.stringify(text, null, 2));
+    fs.writeFileSync(path.join(dir, rel), typeof text === "string" || Buffer.isBuffer(text) ? text : JSON.stringify(text, null, 2));
   }
 }
+
+const UPSTREAM = {
+  "chrome/VERSION": "MAJOR=160\nMINOR=0\nBUILD=1\nPATCH=2\n",
+  "chrome/app/icon.ico": "upstream icon",
+  "chrome/browser/ui/webui/BUILD.gn": "deps = [\n    \"//base\",\n]\n",
+  "a/x.cc": X,
+  "b/y.cc": "int b;\n",
+  "r/ro.cc": "int ro;\n",
+};
 
 function fixture(t, files = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-manifest-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   write(dir, {
     "engine-manifest.json": { chromiumVersion: "160.0.1.2", chromiumCommit: COMMIT },
-    "engine/scripts/apply-patches.mjs": ENTRY,
     "engine/overlay/chrome/browser/ui/zan/zan_new.h": "// new\n",
     "engine/patches/manifest.json": manifest(),
-    "upstream/chrome/VERSION": "MAJOR=160\nMINOR=0\nBUILD=1\nPATCH=2\n",
-    "upstream/chrome/app/optional.h": "// optional\n",
-    "upstream/a/x.cc": "int x;\nint y;\n",
-    "upstream/b/y.cc": "int b;\n",
-    "upstream/r/ro.cc": "int ro;\n",
-    "upstream/chrome/app/icon.ico": "upstream icon",
+    "engine/patches/zan.patch": PATCH,
+    ...Object.fromEntries(Object.entries(UPSTREAM).map(([rel, text]) => [`upstream/${rel}`, text])),
     ...files,
   });
   return dir;
@@ -98,45 +82,42 @@ function stage(dir, files) {
   run(dir, "add", "-A");
 }
 
-function cold(dir) {
+async function cold(dir) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "zan-cold-"));
   try {
     const pin = chromiumPin(dir);
-    return coldApply(dir, readManifest(dir), work, upstreamSource(pin, path.join(dir, "upstream")), pin);
+    return await coldApply(dir, readManifest(dir), work, upstreamSource(pin, path.join(dir, "upstream")), pin);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
 }
 
+function chromium(t, files = {}) {
+  const tree = fs.mkdtempSync(path.join(os.tmpdir(), "zan-tree-"));
+  t.after(() => fs.rmSync(tree, { recursive: true, force: true }));
+  write(tree, { ...UPSTREAM, ...files });
+  return tree;
+}
+
 const errorsOf = async (dir) => (await checkManifest(dir)).join("\n");
 
-test("the repository's declared patch surface matches what apply-patches.mjs and the overlay write", async () => {
+test("the repository's declared patch surface is what its patches and overlay write", async () => {
   assert.deepEqual(await checkManifest(repoRoot), []);
-});
-
-test("legacy entry parsing finds targets, retired names and direct tree writes of one or many segments", () => {
-  const src = `${ENTRY}path.join(srcRoot, "chrome/browser/ui/webui/BUILD.gn");\npath.join(chromiumSrc, ".zan-patch-state.json");
-path.join(chromiumSrc, "chrome", "VERSION");\npath.join(chromiumSrc, "chrome", "extra.txt");\n`;
-  assert.deepEqual(legacyTargets(src), ["a/x.cc"]);
-  assert.deepEqual(legacyRetired(src), ["zan_old.cc"]);
-  assert.deepEqual(legacyDirectWrites(src), ["chrome/browser/ui/webui/BUILD.gn", "chrome/extra.txt"]);
+  for (const rel of readManifest(repoRoot).apply.patches) {
+    for (const b of patchBlobs(fs.readFileSync(path.join(repoRoot, rel), "utf8"))) assert.ok(b.before && b.after, `${rel}: ${b.target}`);
+  }
 });
 
 test("a fixture that declares everything it writes passes the static and the cold check", async (t) => {
   const dir = fixture(t);
   assert.deepEqual(await checkManifest(dir), []);
-  assert.deepEqual(cold(dir), []);
+  assert.deepEqual(await cold(dir), []);
 });
 
 test("writing an upstream path the manifest does not declare fails the static check", async (t) => {
-  assert.match(await errorsOf(fixture(t, { "engine/scripts/apply-patches.mjs": `${ENTRY}patchFile("b/y.cc", "ZAN", (s) => s);\n` })),
-    /writes undeclared upstream path b\/y\.cc/);
+  assert.match(await errorsOf(fixture(t, { "engine/patches/zan.patch": PATCH + PATCH_Y })), /writes undeclared upstream path b\/y\.cc/);
   assert.match(await errorsOf(fixture(t, { "engine/patches/manifest.json": manifest({ upstreamPatches: ["a/x.cc", "b/y.cc"] }) })),
     /declares b\/y\.cc, which .* never writes/);
-  assert.match(await errorsOf(fixture(t, { "engine/scripts/apply-patches.mjs": `${ENTRY}fs.rmSync(path.join(chromiumSrc, "c/z.cc"));\n` })),
-    /touches undeclared upstream path c\/z\.cc/);
-  assert.match(await errorsOf(fixture(t, { "engine/scripts/apply-patches.mjs": `${ENTRY}fs.writeFileSync(path.join(chromiumSrc, "chrome", "extra.txt"), "x");\n` })),
-    /touches undeclared upstream path chrome\/extra\.txt/);
   assert.match(await errorsOf(fixture(t, { "engine/overlay/base/check.cc": "x" })), /base\/check\.cc writes an upstream path missing/);
   assert.match(await errorsOf(fixture(t, {
     "engine/overlay/a/x.cc": "x",
@@ -151,14 +132,15 @@ test("writing an upstream path the manifest does not declare fails the static ch
   fs.symlinkSync("zan_new.h", path.join(linked, "engine/overlay/chrome/browser/ui/zan/zan_alias.h"));
   assert.match(await errorsOf(linked), /zan_alias\.h is not a regular file/);
   assert.match(await errorsOf(fixture(t, { "engine/patches/manifest.json": manifest({ upstreamPatches: ["../a/x.cc"] }) })), /invalid path/);
+  assert.match(await errorsOf(fixture(t, { "engine/patches/manifest.json": manifest({ apply: { kind: "node-entry", entry: "x.mjs" } }) })),
+    /unknown apply\.kind "node-entry"/);
 });
 
-test("declared patches may only modify declared files, as git parses them", async (t) => {
-  const withPatch = (patch, extra = {}) => fixture(t, { "engine/patches/manifest.json": gitApply(), "engine/patches/zan.patch": patch, ...extra });
-  assert.deepEqual(await checkManifest(withPatch(PATCH)), []);
+test("declared patches may only modify declared files, as git parses them, with full index lines", async (t) => {
+  const withPatch = (patch, extra = {}) => fixture(t, { "engine/patches/zan.patch": patch, ...extra });
   assert.deepEqual(gitPatchTargets(PATCH), { targets: ["a/x.cc"], forbidden: [] });
 
-  const created = await errorsOf(withPatch(`${PATCH}diff --git a/b/new.cc b/b/new.cc\nnew file mode 100644\n--- /dev/null\n+++ b/b/new.cc\n@@ -0,0 +1 @@\n+int n;\n`));
+  const created = await errorsOf(withPatch(`${PATCH}diff --git a/b/new.cc b/b/new.cc\nnew file mode 100644\nindex ${"0".repeat(40)}..${blob("int n;\n")}\n--- /dev/null\n+++ b/b/new.cc\n@@ -0,0 +1 @@\n+int n;\n`));
   assert.match(created, /create mode 100644 b\/new\.cc/);
   assert.match(created, /undeclared upstream path b\/new\.cc/);
 
@@ -170,110 +152,196 @@ test("declared patches may only modify declared files, as git parses them", asyn
 
   assert.match(await errorsOf(withPatch(`${PATCH}diff --git a/a/x.cc\ngarbage\n`)), /unparseable by git apply|diff headers but git parsed/);
   assert.match(await errorsOf(withPatch(`${PATCH}diff --git a/a/x.cc b/a/x.cc\nold mode 100644\nnew mode 100755\n`)), /mode change|twice/);
+  assert.match(await errorsOf(withPatch(PATCH.replace(/^index .*\n/m, ""))), /without a full index line/);
   assert.match(await errorsOf(withPatch("padding\n".repeat(60) + PATCH)), /61-line preamble/);
   assert.match(await errorsOf(withPatch(PATCH, { "engine/patches/extra.patch": PATCH })), /engine\/patches\/extra\.patch is not listed/);
 });
 
-test("the cold check holds the real write set, overlay claims included, against pinned Chromium", (t) => {
-  const appended = (code) => fixture(t, { "engine/scripts/apply-patches.mjs": `${ENTRY}${code}\n` });
-  // computed paths the static scan cannot read
-  assert.match(cold(appended('fs.writeFileSync(path.join(chromiumSrc, ["chrome", "extra.txt"].join("/")), "x");')).join("\n"),
-    /chrome\/extra\.txt was created but is not an overlay file/);
-  assert.match(cold(appended('fs.rmSync(path.join(chromiumSrc, ["a", "x.cc"].join("/")));')).join("\n"), /a\/x\.cc was deleted/);
-  assert.match(cold(appended('fs.appendFileSync(path.join(chromiumSrc, ["r", "ro.cc"].join("/")), "x");')).join("\n"),
-    /r\/ro\.cc changed but is not a declared patch target/);
-  assert.match(cold(appended('fs.chmodSync(path.join(chromiumSrc, ["a", "x.cc"].join("/")), 0o755);')).join("\n"), /a\/x\.cc changed mode/);
-  assert.match(cold(appended('fs.appendFileSync(path.join(chromiumSrc, ["chrome/browser/ui/zan", "zan_new.h"].join("/")), "x");')).join("\n"),
-    /zan_new\.h differs from engine\/overlay/);
-  // a probe of an unseeded path that would write on a full tree, and a binary drift in a text target
-  const optional = cold(appended('const o = path.resolve(chromiumSrc, "chrome/app/optional.h"); if (fs.existsSync(o)) fs.appendFileSync(o, "// hook\\n");'));
-  assert.match(optional.join("\n"), /probed or touched undeclared tree path chrome\/app\/optional\.h/);
-  assert.match(cold(appended('fs.promises.stat(path.join(chromiumSrc, ["chrome", "app", "optional.h"].join("/"))).catch(() => {});')).join("\n"),
-    /undeclared tree path chrome\/app\/optional\.h/);
-  assert.match(cold(appended('fs.appendFileSync(path.join(chromiumSrc, ["a", "x.cc"].join("/")), Buffer.from([0]));')).join("\n"), /a\/x\.cc now holds NUL bytes/);
-  assert.match(cold(appended('for (const f of fs.readdirSync(path.resolve(chromiumSrc, "chrome/app"))) fs.appendFileSync(path.join(chromiumSrc, "chrome/app", f), "x");')).join("\n"),
-    /enumerated tree directory chrome\/app/);
-  assert.match(cold(appended('fs.promises.opendir(path.join(chromiumSrc, "chrome")).catch(() => {});')).join("\n"), /enumerated tree directory chrome$/m);
-  assert.match(cold(appended('fs.appendFileSync(path.join(chromiumSrc, ["chrome", "VERSION"].join("/")), "x");')).join("\n"),
-    /chrome\/VERSION changed but is not a declared patch target/);
+test("the cold check holds the write set and the overlay claims against pinned Chromium", async (t) => {
+  // a hunk whose new side carries a NUL byte into a text target
+  const nul = fixture(t, { "engine/patches/zan.patch": Buffer.from(patchX("int x;  // ZAN\0")) });
+  assert.match((await cold(nul)).join("\n"), /a\/x\.cc now holds NUL bytes|carrier failed/);
+  // a patch written against another Chromium
+  const stale = fixture(t, { "upstream/a/x.cc": "int x;\nint y;\nint z;\n" });
+  assert.match((await cold(stale)).join("\n"), /the carrier failed on the cold tree: patch preflight failed/);
 
   const claim = (overlay) => fixture(t, {
     "engine/overlay/chrome/app/icon.ico": "zan icon",
     "engine/patches/manifest.json": manifest({ overlay: { ...manifest().overlay, ...overlay } }),
   });
-  assert.deepEqual(cold(claim({ upstreamOverwrites: ["chrome/app/icon.ico"] })), []);
-  assert.match(cold(claim({ upstreamDirAdditions: ["chrome/app/icon.ico"] })).join("\n"), /upstreamDirAdditions chrome\/app\/icon\.ico already exists/);
+  assert.deepEqual(await cold(claim({ upstreamOverwrites: ["chrome/app/icon.ico"] })), []);
+  assert.match((await cold(claim({ upstreamDirAdditions: ["chrome/app/icon.ico"] }))).join("\n"), /upstreamDirAdditions chrome\/app\/icon\.ico already exists/);
   const absent = fixture(t, {
     "engine/overlay/chrome/app/new.ico": "zan icon",
     "engine/patches/manifest.json": manifest({ overlay: { ...manifest().overlay, upstreamOverwrites: ["chrome/app/new.ico"] } }),
   });
-  assert.match(cold(absent).join("\n"), /upstreamOverwrites chrome\/app\/new\.ico does not exist/);
-  assert.match(cold(fixture(t, { "upstream/chrome/browser/ui/zan/zan_new.h": "x" })).join("\n"), /zanOwnedDir chrome\/browser\/ui\/zan\/ exists/);
+  assert.match((await cold(absent)).join("\n"), /upstreamOverwrites chrome\/app\/new\.ico does not exist/);
+  assert.match((await cold(fixture(t, { "upstream/chrome/browser/ui/zan/zan_new.h": "x" }))).join("\n"), /zanOwnedDir chrome\/browser\/ui\/zan\/ exists/);
 });
 
-test("render-delta measures what ships and refuses a deleted target", async (t) => {
+test("apply: preflights every target, applies once, and clears what the WebUI shell and the node-entry applier left", async (t) => {
+  const dir = fixture(t);
+  const quiet = () => {};
+  const tree = chromium(t, {
+    "chrome/browser/ui/zan/zan_old.cc": "// retired\n",
+    "chrome/browser/ui/webui/BUILD.gn": "deps = [\n    \"//base\",\n    \"//chrome/browser/ui/zan\",\n]\n",
+    ".zan-patch-state.json": "{}\n",
+  });
+  const lines = [];
+  await applyToTree(dir, tree, (l) => lines.push(l));
+  assert.equal(fs.readFileSync(path.join(tree, "a/x.cc"), "utf8"), "int x;  // ZAN\nint y;\n");
+  assert.equal(fs.readFileSync(path.join(tree, "chrome/browser/ui/zan/zan_new.h"), "utf8"), "// new\n");
+  assert.ok(!fs.existsSync(path.join(tree, "chrome/browser/ui/zan/zan_old.cc")));
+  assert.ok(!fs.existsSync(path.join(tree, ".zan-patch-state.json")));
+  assert.equal(fs.readFileSync(path.join(tree, "chrome/browser/ui/webui/BUILD.gn"), "utf8"), UPSTREAM["chrome/browser/ui/webui/BUILD.gn"]);
+  assert.deepEqual(lines.filter((l) => l.startsWith("applied")), ["applied: engine/patches/zan.patch"]);
+
+  const again = [];
+  await applyToTree(dir, tree, (l) => again.push(l));
+  assert.deepEqual(again, ["already applied: engine/patches/zan.patch"]);
+
+  // an edited target (outside the hunk, too) stops the run before anything is written
+  fs.appendFileSync(path.join(tree, "a/x.cc"), "// local edit\n");
+  fs.rmSync(path.join(tree, "chrome/browser/ui/zan/zan_new.h"));
+  await assert.rejects(applyToTree(dir, tree, quiet), /patch preflight failed for engine\/patches\/zan\.patch \(no files modified\)[\s\S]*git checkout -- a\/x\.cc/);
+  assert.ok(!fs.existsSync(path.join(tree, "chrome/browser/ui/zan/zan_new.h")));
+
+  // a half-applied group names the targets to revert
+  const two = fixture(t, { "engine/patches/zan.patch": PATCH + PATCH_Y, "engine/patches/manifest.json": manifest({ upstreamPatches: ["a/x.cc", "b/y.cc"] }) });
+  const half = chromium(t, { "a/x.cc": "int x;  // ZAN\nint y;\n" });
+  await assert.rejects(applyToTree(two, half, quiet), /git checkout -- a\/x\.cc$/m);
+  await assert.rejects(applyToTree(dir, fs.mkdtempSync(path.join(os.tmpdir(), "zan-empty-")), quiet), /not a Chromium src checkout/);
+});
+
+test("apply writes nothing unless every patch renders exactly its index, every path is safe, and rolls back a failed write", async (t) => {
+  const quiet = () => {};
+  const snap = (dir) => {
+    const out = {};
+    const visit = (sub) => {
+      for (const e of fs.readdirSync(path.join(dir, sub), { withFileTypes: true })) {
+        const rel = path.join(sub, e.name);
+        const st = fs.lstatSync(path.join(dir, rel));
+        if (e.isDirectory()) visit(rel);
+        else out[rel] = `${st.mode}:${st.isSymbolicLink() ? fs.readlinkSync(path.join(dir, rel)) : fs.readFileSync(path.join(dir, rel), "hex")}`;
+      }
+    };
+    visit("");
+    return out;
+  };
+  const two = (second) => fixture(t, {
+    "engine/patches/a.patch": PATCH,
+    "engine/patches/b.patch": second,
+    "engine/patches/zan.patch": null,
+    "engine/patches/manifest.json": manifest({ upstreamPatches: ["a/x.cc", "b/y.cc"], apply: { kind: "git-apply", patches: ["engine/patches/a.patch", "engine/patches/b.patch"] } }),
+  });
+  const untouched = async (dir, tree, pattern) => {
+    const before = snap(tree);
+    await assert.rejects(applyToTree(dir, tree, quiet), pattern);
+    assert.deepEqual(snap(tree), before);
+  };
+
+  // the second patch's context does not match: the first is not written either, nor the old state removed
+  await untouched(two(PATCH_Y.replace(" int b;", " int c;").replace("-int b;", "-int c;")), chromium(t, { ".zan-patch-state.json": "{}\n" }),
+    /patch preflight failed/);
+  // a post-image edited without refreshing the full index renders to another blob
+  const edited = PATCH_Y.replace("+int b;  // ZAN", "+int b;  // ZAN, edited");
+  await untouched(two(edited), chromium(t), /b\/y\.cc renders to [0-9a-f]{40}, its index line says/);
+  assert.match((await cold(fixture(t, { "engine/patches/zan.patch": PATCH.replace("+int x;  // ZAN", "+int x;  // ZAN, edited") }))).join("\n"), /renders to/);
+  // a target whose mode differs from the patch's
+  const exec = chromium(t);
+  fs.chmodSync(path.join(exec, "a/x.cc"), 0o755);
+  await untouched(fixture(t), exec, /a\/x\.cc has mode 755, the patch says 100644/);
+  // a symbolic link on the way to a written path, to a file or through a directory, outside the tree
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "zan-outside-"));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(outside, "keep.h"), "untouched\n");
+  const linkedFile = chromium(t);
+  fs.mkdirSync(path.join(linkedFile, "chrome/browser/ui/zan"), { recursive: true });
+  fs.symlinkSync(path.join(outside, "keep.h"), path.join(linkedFile, "chrome/browser/ui/zan/zan_new.h"));
+  await untouched(fixture(t), linkedFile, /chrome\/browser\/ui\/zan\/zan_new\.h is a symbolic link/);
+  const linkedDir = chromium(t);
+  fs.symlinkSync(outside, path.join(linkedDir, "chrome/browser/ui/zan"), "dir");
+  await untouched(fixture(t), linkedDir, /chrome\/browser\/ui\/zan is a symbolic link/);
+  assert.equal(fs.readFileSync(path.join(outside, "keep.h"), "utf8"), "untouched\n");
+  assert.deepEqual(fs.readdirSync(outside), ["keep.h"]);
+
+  // a write that fails after others succeeded puts every byte and mode back
+  const locked = chromium(t);
+  fs.mkdirSync(path.join(locked, "chrome/browser/ui/zan"), { recursive: true });
+  fs.chmodSync(path.join(locked, "chrome/browser/ui/zan"), 0o555);
+  if (process.getuid?.() !== 0) await untouched(fixture(t), locked, /writing the tree failed and was rolled back/);
+  fs.chmodSync(path.join(locked, "chrome/browser/ui/zan"), 0o755);
+
+  // the last write (removing the old state file from a read-only tree root) fails after the patch target, itself
+  // read-only, and the overlay were swapped in: every one goes back by rename, bytes and modes intact, and a file
+  // named like a temp that this run did not create survives
+  const late = chromium(t, { ".zan-patch-state.json": "{}\n", "a/x.cc.zan-apply-1": "KEEP" });
+  fs.mkdirSync(path.join(late, "chrome/browser/ui/zan"));
+  fs.chmodSync(path.join(late, "a/x.cc"), 0o444);
+  fs.chmodSync(late, 0o555);
+  try {
+    if (process.getuid?.() !== 0) await untouched(fixture(t), late, /writing the tree failed and was rolled back: EACCES/);
+  } finally {
+    fs.chmodSync(late, 0o755);
+  }
+  const ok = chromium(t, { "a/x.cc.zan-apply-1": "KEEP" });
+  await applyToTree(fixture(t), ok, quiet);
+  assert.equal(fs.readFileSync(path.join(ok, "a/x.cc.zan-apply-1"), "utf8"), "KEEP");
+  assert.deepEqual(fs.readdirSync(path.join(ok, "a")).sort(), ["x.cc", "x.cc.zan-apply-1"]);
+});
+
+test("render-delta measures what ships", async (t) => {
   const dir = fixture(t);
   commit(dir);
   const upstream = path.join(dir, "upstream");
-  write(dir, { "engine/patches/manifest.json": gitApply(), "engine/patches/zan.patch": PATCH });
   const same = await renderDelta(dir, "HEAD", undefined, upstream);
   assert.equal(same.identicalTargets, "1/1");
   assert.deepEqual([same.added, same.removed, same.binary, same.changed, same.created, same.deleted], [0, 0, 0, [], [], []]);
 
-  write(dir, { "engine/patches/zan.patch": PATCH.replace("@@ -1,2 +1,2 @@", "@@ -1,2 +1,3 @@").replace(" int y;", "+// more\n int y;") });
+  write(dir, { "engine/patches/zan.patch": diff("a/x.cc", X, "int x;  // ZAN\n// more\nint y;\n", "@@ -1,2 +1,3 @@\n-int x;\n+int x;  // ZAN\n+// more\n int y;\n") });
   const more = await renderDelta(dir, "HEAD", undefined, upstream);
   assert.equal(more.identicalTargets, "0/1");
   assert.deepEqual([more.added, more.removed, more.changed], [1, 0, ["a/x.cc"]]);
-
-  write(dir, { "engine/patches/manifest.json": manifest(), "engine/patches/zan.patch": null,
-    "engine/scripts/apply-patches.mjs": `${ENTRY}fs.rmSync(path.join(chromiumSrc, ["a", "x.cc"].join("/")));\n` });
-  await assert.rejects(renderDelta(dir, "HEAD", undefined, upstream), /head cold apply: a\/x\.cc was deleted/);
 });
 
-test("budget: every path in one class, a carrier switch must be byte-identical, merge groups only report the cap", async (t) => {
+test("budget: every path in one class, a carrier change fails closed, merge groups only report the cap", async (t) => {
   const big = (n) => "x\n".repeat(n);
   const opts = (dir, extra = {}) => ({ upstreamDir: path.join(dir, "upstream"), ...extra });
 
   // a declared patch named like a probe smuggling 1,250 production lines elsewhere
-  const smuggle = fixture(t, { "engine/patches/manifest.json": gitApply(), "engine/patches/zan.patch": PATCH });
+  const smuggle = fixture(t);
   commit(smuggle);
   stage(smuggle, { "engine/patches/zan.patch": null, "engine/patches/probe.patch": PATCH,
-    "engine/patches/manifest.json": gitApply(["engine/patches/probe.patch"]), "lib/feature.js": big(1250) });
+    "engine/patches/manifest.json": manifest({ apply: { kind: "git-apply", patches: ["engine/patches/probe.patch"] } }), "lib/feature.js": big(1250) });
   const s = await budget(smuggle, "HEAD", opts(smuggle));
   assert.ok(s.effective >= 1250, s.lines.join("\n"));
   assert.match(s.errors.join("\n"), /exceeds AGENTS\.md §4 1200-line/);
 
-  const switched = (patch, extra = {}) => {
-    const dir = fixture(t);
-    commit(dir);
-    stage(dir, { "engine/patches/manifest.json": gitApply(), "engine/patches/zan.patch": patch, ...extra });
-    return dir;
-  };
-  // the format migration itself: 0 rendered lines, under the cap whatever the patch size
-  const ok = switched(PATCH, { "lib/runner.js": big(10) });
-  const r = await budget(ok, "HEAD", opts(ok));
-  assert.deepEqual(r.errors, []);
-  assert.equal(r.effective, r.sums.prod);
-  assert.match(r.lines.join("\n"), /"identicalTargets":"1\/1"/);
+  // .patch lines count as the diff they render
+  const grown = fixture(t);
+  commit(grown);
+  stage(grown, { "engine/patches/zan.patch": patchX("int x;  // ZAN, grown"), "lib/a.js": big(1199) });
+  const g1 = await budget(grown, "HEAD", opts(grown));
+  assert.deepEqual(g1.errors, [], g1.lines.join("\n"));
+  assert.equal(g1.effective, 1199 + 1);
 
-  // any rendered difference during a switch fails, however small
-  const drift = switched(PATCH.replace("int x;  // ZAN", "int x;  // ZAN!"));
-  assert.match((await budget(drift, "HEAD", opts(drift))).errors.join("\n"), /must render byte-identical/);
-  const sameVersionNewCommit = switched(PATCH, { "engine-manifest.json": { chromiumVersion: "160.0.1.2", chromiumCommit: "2".repeat(40) } });
-  assert.match((await budget(sameVersionNewCommit, "HEAD", opts(sameVersionNewCommit))).errors.join("\n"), /Chromium pin changed/);
-  const moreTargets = switched(PATCH + PATCH_Y, { "engine/patches/manifest.json": { ...gitApply(), upstreamPatches: ["a/x.cc", "b/y.cc"] } });
-  const mt = await budget(moreTargets, "HEAD", opts(moreTargets));
-  assert.match(mt.errors.join("\n"), /must render byte-identical/);
-  assert.match(mt.lines.join("\n"), /"sameTargets":false/);
+  // a pin change (same version, new commit) cannot be rendered: .patch lines count in full
+  const repinned = fixture(t);
+  commit(repinned);
+  stage(repinned, { "engine-manifest.json": { chromiumVersion: "160.0.1.2", chromiumCommit: "2".repeat(40) },
+    "engine/patches/zan.patch": patchX("int x;  // ZAN!"), "lib/a.js": big(1199) });
+  const rp = await budget(repinned, "HEAD", opts(repinned));
+  assert.match(rp.lines.join("\n"), /unavailable \(Chromium pin changed/);
+  assert.match(rp.errors.join("\n"), /exceeds/);
 
-  // a base entry with an optional hook on an unseeded path cannot be proven equivalent
-  const hooked = fixture(t, { "engine/scripts/apply-patches.mjs": `${ENTRY}const o = path.resolve(chromiumSrc, "chrome/app/optional.h"); if (fs.existsSync(o)) fs.appendFileSync(o, "x");\n` });
-  commit(hooked);
-  stage(hooked, { "engine/patches/manifest.json": gitApply(), "engine/patches/zan.patch": PATCH });
-  assert.match((await budget(hooked, "HEAD", opts(hooked))).errors.join("\n"), /could not be rendered: base cold apply: .*undeclared tree path chrome\/app\/optional\.h/);
+  // any change of carrier must be proven byte-identical; this ruler renders no other carrier, so it fails closed
+  const switched = fixture(t);
+  commit(switched);
+  stage(switched, { "engine/patches/manifest.json": manifest({ apply: { kind: "other", patches: ["engine/patches/zan.patch"] } }) });
+  assert.match((await budget(switched, "HEAD", opts(switched))).errors.join("\n"), /carrier switch git-apply -> other could not be rendered/);
+  assert.match((await budget(switched, "HEAD", opts(switched, { mergeGroup: true }))).errors.join("\n"), /carrier switch/);
 
-  // merge group: the cap only reports, the carrier equivalence still fails
-  assert.match((await budget(drift, "HEAD", opts(drift, { mergeGroup: true }))).errors.join("\n"), /must render byte-identical/);
+  // merge group: the cap only reports
   const wide = fixture(t);
   commit(wide);
   stage(wide, { "lib/a.js": big(1300) });
