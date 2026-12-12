@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -349,4 +349,130 @@ test("budget: every path in one class, a carrier change fails closed, merge grou
   assert.deepEqual(g.errors, []);
   assert.match(g.lines.join("\n"), /NOTE: merge group diff \(\+1300 lines\)/);
   assert.match((await budget(wide, "HEAD", opts(wide))).errors.join("\n"), /\+1300 lines/);
+});
+
+test("upstreamSource handles Gitiles 429->GitHub fallback, Contents API dir check, authoritative 404, and blob self-healing", async (t) => {
+  const hitsFile = path.join(os.tmpdir(), `zan-upstream-hits-${process.pid}-${Date.now()}.log`);
+  t.after(() => fs.rmSync(hitsFile, { force: true }));
+  const goodVersion = "MAJOR=160\nMINOR=0\nBUILD=8195\nPATCH=19\n";
+  const goodBlob = blob(goodVersion);
+  const serverScript = `
+    import fs from "node:fs";
+    import http from "node:http";
+    const [commit, hitsFile] = process.argv.slice(1);
+    const server = http.createServer((req, res) => {
+      fs.appendFileSync(hitsFile, req.method + " " + req.url + "\\n");
+      if (req.url === "/gitiles/" + commit + "/missing/file.cc?format=TEXT") {
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        res.end("Not Found");
+        return;
+      }
+      if (req.url.startsWith("/gitiles/")) {
+        res.writeHead(429, { "Content-Type": "text/plain" });
+        res.end("Too Many Requests");
+        return;
+      }
+      if (req.url === "/github/" + commit + "/chrome/VERSION") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("MAJOR=160\\nMINOR=0\\nBUILD=8195\\nPATCH=19\\n");
+        return;
+      }
+      if (req.url === "/github/" + commit + "/dirty/file.cc") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("CORRUPTED_MIRROR_BODY\\n");
+        return;
+      }
+      if (req.url === "/api/repos/chromium/chromium/contents/chrome/browser/ui?ref=" + commit) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("[]");
+        return;
+      }
+      if (req.url === "/api/repos/chromium/chromium/contents/chrome/browser/ui/zan?ref=" + commit) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      if (req.url === "/api/repos/chromium/chromium/contents/rate/limited?ref=" + commit) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+    server.listen(0, "127.0.0.1", () => process.stdout.write(String(server.address().port) + "\\n"));
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", serverScript, COMMIT, hitsFile], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => child.kill());
+  const port = await new Promise((resolve, reject) => {
+    let buf = "";
+    child.stdout.on("data", (d) => {
+      buf += d.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) resolve(Number(buf.slice(0, nl).trim()));
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => reject(new Error(`mock server exited early: ${code}`)));
+  });
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "zan-upstream-test-"));
+  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
+
+  const envKeys = ["ZAN_UPSTREAM_CACHE", "ZAN_GITILES_BASE", "ZAN_GITHUB_RAW_BASE", "ZAN_GITHUB_API_BASE", "ZAN_UPSTREAM_BACKOFF_MS"];
+  const prev = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  process.env.ZAN_UPSTREAM_CACHE = cacheDir;
+  process.env.ZAN_GITILES_BASE = `http://127.0.0.1:${port}/gitiles`;
+  process.env.ZAN_GITHUB_RAW_BASE = `http://127.0.0.1:${port}/github`;
+  process.env.ZAN_GITHUB_API_BASE = `http://127.0.0.1:${port}/api`;
+  process.env.ZAN_UPSTREAM_BACKOFF_MS = "0";
+  t.after(() => {
+    for (const k of envKeys) {
+      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
+    }
+  });
+
+  const readHits = () => (fs.existsSync(hitsFile) ? fs.readFileSync(hitsFile, "utf8").trim().split("\n").filter(Boolean) : []);
+  const src = upstreamSource({ version: "160.0.8195.19", commit: COMMIT });
+
+  // 1. Seed a dirty cached file with wrong blob SHA-1 -> fetch() must self-heal from mirror and cache verified bytes.
+  const cachedVer = path.join(src.dir, "chrome/VERSION");
+  fs.mkdirSync(path.dirname(cachedVer), { recursive: true });
+  fs.writeFileSync(cachedVer, "STALE_DIRTY_CACHE\n");
+  src.fetch(["chrome/VERSION"], new Map([["chrome/VERSION", goodBlob]]));
+  assert.equal(fs.readFileSync(cachedVer, "utf8"), goodVersion);
+  const hitsAfterFetch = readHits().length;
+
+  // 2. Second fetch with matching blob SHA-1 hits cache with zero network calls.
+  src.fetch(["chrome/VERSION"], new Map([["chrome/VERSION", goodBlob]]));
+  assert.equal(readHits().length, hitsAfterFetch);
+
+  // 3. Dirty mirror response (wrong blob SHA-1) must fail and NOT pollute cache.
+  assert.throws(
+    () => src.fetch(["dirty/file.cc"], new Map([["dirty/file.cc", goodBlob]])),
+    /blob SHA-1 mismatch/,
+  );
+  assert.equal(fs.existsSync(path.join(src.dir, "dirty/file.cc")), false);
+
+  // 4. Authoritative Gitiles 404 must fail immediately with zero retry and zero GitHub fallback.
+  const before404 = readHits().length;
+  assert.throws(() => src.fetch(["missing/file.cc"]), /gitiles returned 404/);
+  const hits404 = readHits().slice(before404);
+  assert.equal(hits404.length, 1);
+  assert.ok(hits404[0].includes("/gitiles/"));
+
+  // 5. has() uses GitHub Contents API on Gitiles 429: directory returns true, missing returns false, 403 throws.
+  assert.equal(src.has("chrome/VERSION"), true);
+  assert.equal(src.has("chrome/browser/ui"), true);
+  assert.equal(src.has("chrome/browser/ui/zan"), false);
+  assert.throws(() => src.has("rate/limited"), /github_api=403/);
+
+  // 6. No leftover .part-* temp files anywhere in cache dir.
+  const leftover = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(path.join(d, e.name));
+      else if (e.name.includes(".part-")) leftover.push(e.name);
+    }
+  };
+  walk(src.dir);
+  assert.deepEqual(leftover, []);
 });
