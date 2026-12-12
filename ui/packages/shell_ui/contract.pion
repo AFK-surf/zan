@@ -513,6 +513,8 @@ pub struct ShellTabItem {
   pub muted : Bool
   ///| The page is loading: the site tile turns into a spinner ring.
   pub loading : Bool
+  ///| Non-empty identifier shared by tabs in the same Chromium Split View group.
+  pub split_id : String
   ///| Its page is not loaded (a closed Pinned or Favorite tab keeps its entry): the row is drawn dimmed, and
   ///| pressing it loads the page again.
   pub unloaded : Bool
@@ -531,6 +533,7 @@ pub impl Eq for ShellTabItem {
     self.playing_audio == other.playing_audio &&
     self.muted == other.muted &&
     self.loading == other.loading &&
+    self.split_id == other.split_id &&
     self.unloaded == other.unloaded
   }
 }

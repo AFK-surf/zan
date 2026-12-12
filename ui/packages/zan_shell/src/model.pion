@@ -19,6 +19,7 @@ pub struct TabItem {
   pub folder_id : String
   pub pinned : Bool
   pub in_split : Bool
+  pub split_id : String
   pub loading : Bool
   pub audible : Bool
   pub muted : Bool
@@ -293,6 +294,7 @@ pub fn TabItem::empty(id : Int) -> TabItem {
     folder_id: "",
     pinned: false,
     in_split: false,
+    split_id: "",
     loading: false,
     audible: false,
     muted: false,
@@ -999,6 +1001,7 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
       let mut folder_id = ""
       let mut pinned = false
       let mut in_split = false
+      let mut split_id = ""
       let mut loading = false
       let mut audible = false
       let mut muted = false
@@ -1015,6 +1018,8 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
         else if kl == 7 && k0 == 115 && sj_key_eq(j, "spaceId") {
           space_id = sj_read_str_cached(j, last_space)
           if space_id != "" { last_space = space_id }
+        } else if kl == 7 && k0 == 115 && sj_key_eq(j, "splitId") {
+          split_id = sj_read_str(j, "")
         } else if kl == 7 && k0 == 105 && sj_key_eq(j, "inSplit") { in_split = sj_read_bool(j, false) }
         else if kl == 7 && k0 == 108 && sj_key_eq(j, "loading") { loading = sj_read_bool(j, false) }
         else if kl == 7 && k0 == 97 && sj_key_eq(j, "audible") { audible = sj_read_bool(j, false) }
@@ -1023,7 +1028,7 @@ fn sj_parse_tabs(j : SnapJson) -> Array[TabItem] {
           if folder_id != "" { last_folder = folder_id }
         } else { sj_skip_value(j, 0) }
       }
-      out.push(TabItem::{ id, title, url, space_id, folder_id, pinned, in_split, loading, audible, muted })
+      out.push(TabItem::{ id, title, url, space_id, folder_id, pinned, in_split, split_id, loading, audible, muted })
     } else { sj_skip_value(j, 0) }
   }
   out

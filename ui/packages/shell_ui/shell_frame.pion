@@ -817,11 +817,39 @@ fn sidebar_tab_folder_id(model : ShellModel, id : String) -> String {
 ///| Folders are container-membership drop zones only (no intra-folder insertion line).
 fn sidebar_drop_rows(model : ShellModel) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
-  for t in sidebar_pinned_tabs(model) {
-    out.push((proto::TAB_DROP_PINNED, t.id))
+  let ptabs = sidebar_pinned_tabs(model)
+  let pn = ptabs.length()
+  let mut pi = 0
+  while pi < pn {
+    let a = ptabs[pi]
+    out.push((proto::TAB_DROP_PINNED, a.id))
+    if a.split_id != "" && pi + 1 < pn && ptabs[pi + 1].split_id == a.split_id {
+      pi += 2
+    } else {
+      pi += 1
+    }
   }
-  for id in (model.today_tab_ids)() {
-    out.push((proto::TAB_DROP_TODAY, id))
+  let today_ids = (model.today_tab_ids)()
+  let tn = today_ids.length()
+  let mut ti = 0
+  while ti < tn {
+    let id_a = today_ids[ti]
+    out.push((proto::TAB_DROP_TODAY, id_a))
+    let sp_a = match (model.tab_by_id)(id_a) {
+      Some(t) => t.split_id
+      None => ""
+    }
+    if sp_a != "" && ti + 1 < tn {
+      let sp_b = match (model.tab_by_id)(today_ids[ti + 1]) {
+        Some(t) => t.split_id
+        None => ""
+      }
+      if sp_b == sp_a {
+        ti += 2
+        continue
+      }
+    }
+    ti += 1
   }
   out
 }
@@ -1839,6 +1867,435 @@ fn build_tab_row_by(
   })
 }
 
+///| Parses `"<left_id>|<right_id>"` from the body of a `"sp:"` or `"fsp:"` sidebar list key.
+fn split_pair_key_ids(body : String) -> Option[(String, String)] {
+  let n = body.length()
+  let mut sep = -1
+  let mut i = 0
+  while i < n {
+    if body.code_unit_at(i).to_int() == 0x7C {
+      sep = i
+      break
+    }
+    i += 1
+  }
+  if sep <= 0 || sep + 1 >= n {
+    return None
+  }
+  Some((body.slice(0, sep), body.slice(sep + 1, n)))
+}
+
+///| Pushes sidebar list keys for `tabs`, merging consecutive live tabs that share a non-empty `split_id`
+///| into a single two-slot split row (`split_prefix + left.id + "|" + right.id`).
+fn push_grouped_tab_keys(
+  out : Array[String],
+  tabs : Array[ShellTabItem],
+  single_prefix : String,
+  split_prefix : String,
+) -> Unit {
+  let n = tabs.length()
+  let mut i = 0
+  while i < n {
+    let a = tabs[i]
+    if a.unloaded || a.id.starts_with("fitem:") {
+      out.push("fi:" + a.id)
+      i += 1
+    } else if a.split_id != "" && i + 1 < n {
+      let b = tabs[i + 1]
+      if !b.unloaded && !b.id.starts_with("fitem:") && b.split_id == a.split_id {
+        out.push(split_prefix + a.id + "|" + b.id)
+        i += 2
+      } else {
+        out.push(single_prefix + a.id)
+        i += 1
+      }
+    } else {
+      out.push(single_prefix + a.id)
+      i += 1
+    }
+  }
+}
+
+///| Renders one half of a paired split-view sidebar row.
+fn build_split_tab_half(
+  card : view::View,
+  item_by : () -> ShellTabItem,
+  is_active : () -> Bool,
+  group_active : () -> Bool,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  dr : TabDrag,
+) -> Unit {
+  let item_untracked = fn() -> ShellTabItem { signals::untracked(item_by) }
+  let url_c = signals::computed(fn(_prev) -> String { item_by().url })
+  let loading_c = signals::computed(fn(_prev) -> Bool { item_by().loading })
+  let unloaded_c = signals::computed(fn(_prev) -> Bool { item_by().unloaded })
+  let tab_title = fn() -> String { item_by().title }
+  let _ = card.box(fn(half : view::View) -> Unit {
+    let pressed = signals::signal(false)
+    let closable : signals::Signal[Bool] = signals::signal(false)
+    let close_id : signals::Ref[Option[view::NodeId]] = ui::ref_new(None)
+    let pointed_from_frame : signals::Ref[Int] = ui::ref_new(-1)
+    let half_pointed = fn() -> Bool { half.pointed() || half.pointed_in() }
+    half.reacts(half_pointed, fn(on : Bool) -> Unit {
+      pointed_from_frame.v = if on { half.tree.frame_seq() } else { -1 }
+      closable.set(on)
+    })
+    let close_half = fn() -> Unit { emit(ShellIntent::CloseTab(item_untracked().id)) }
+    tab_close_rows.v.push((fn() { item_untracked().id }, half, close_half))
+    let _ = half.owns(fn() {
+      let keep : Array[(() -> String, view::View, () -> Unit)] = []
+      for r in tab_close_rows.v {
+        if r.1.alive() && r.1.id() != half.id() {
+          keep.push(r)
+        }
+      }
+      tab_close_rows.v = keep
+    })
+    let show_close = fn() -> Bool {
+      let (_, _, hw, _) = half.laid_window_now()
+      if hw > 0.0 && hw < SHELL_SPLIT_CLOSE_MIN_W {
+        return false
+      }
+      if closable.get() {
+        return true
+      }
+      guard close_id.v is Some(id) && half.tree.view_of(id) is Some(control) else { return false }
+      control.focus_shown() || (hooks is Some(h) && h.context_holds_button is Some(holds) && holds(id))
+    }
+    let _ = half
+    .grow(view::Live::Is(1.0))
+    .basis(view::Live::Is(Some(0.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .height(view::Live::Is(Some(SHELL_ROW_H - 2.0 * SHELL_SPLIT_GROUP_PAD)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .radius(view::Live::Is(SHELL_SPLIT_SLOT_R))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() {
+      if !group_active() {
+        return 0x00000000L
+      }
+      let d = model.dark()
+      if is_active() {
+        shell_split_slot_active_wash(d)
+      } else if (half_pointed() || pressed.get()) && dr.id.get() == "" {
+        shell_split_slot_hover_wash(d)
+      } else {
+        0x00000000L
+      }
+    }))
+    let half_btn = headless::button(
+      half,
+      tab_title,
+      fn(_e) -> Unit { emit(ShellIntent::SelectTab(item_untracked().id)) },
+      fn(btn_v : view::View, btn : headless::Button) -> Unit {
+        btn_v.reacts(fn() { btn.pressed() }, fn(p : Bool) -> Unit { pressed.set(p) }, at_start=false)
+        shell_focus_ring(half, fn() { btn.focus_shown() }, SHELL_SPLIT_SLOT_R)
+        let _ = btn_v
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(SHELL_ROW_H - 2.0 * SHELL_SPLIT_GROUP_PAD)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((SP_6, SP_0, SP_6, SP_0)))
+        .gap(view::Live::Is(SP_6))
+        let _ = btn_v.box(fn(tile_wrap : view::View) -> Unit {
+          let _ = tile_wrap.rigid()
+          shell_tab_tile(tile_wrap, model, fn() { url_c.get() }, fn() { loading_c.get() }, awaits_icon=fn() {
+            let u = url_c.get()
+            u.starts_with("https://") || u.starts_with("http://")
+          })
+        })
+        let _ = btn_v.box(fn(tw : view::View) -> Unit {
+          let _ = tw
+          .grow(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .row(view::Live::Is(true))
+          .padding(view::Live::By(fn() {
+            let close_room = if show_close() { SHELL_SPLIT_CLOSE_ROOM } else { SP_0 }
+            (SP_0, SP_0, close_room, SP_0)
+          }))
+          let _ = tw.box(fn(fw : view::View) -> Unit {
+            let _ = fw
+            .grow(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(0.0)))
+            .min_width(view::Live::Is(Some(0.0)))
+            .height(view::Live::Is(Some(SP_20)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .shrink(view::Live::Is(1.0))
+            .clips(view::Live::Is(true))
+            .lays_out_alone()
+            let words = <ui::Text
+              in={fw}
+              size={TX_BODY}
+              color_by=>{if unloaded_c.get() { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
+              text_by=>{tab_title()}
+            />
+            shell_fade_overflow(fw, words, soft=1.5 * TX_BODY)
+          })
+        })
+      },
+    )
+    if hooks is Some(h) && h.on_tab_context is Some(open) {
+      shell_context_trigger(half, half_btn, fn(control, m, by_keys) { open(item_untracked().id, control, m, by_keys) })
+    }
+    // Compact hover-revealed close button: mounted strictly via `show` (NEVER `alpha=0`).
+    half.show(fn() { show_close() && dr.id.get() == "" }, fn(close_wrap : view::View) -> Unit {
+      let armed_at_down : signals::Ref[Bool] = ui::ref_new(true)
+      let _ = close_wrap
+      .over(view::Live::Is(true), edges=(None, Some(SP_0), Some(SP_2), Some(SP_0)))
+      .center()
+      let _ = headless::button(
+        close_wrap,
+        fn() { "Close " + tab_title() },
+        fn(_e) -> Unit {
+          if !armed_at_down.v {
+            armed_at_down.v = true
+            emit(ShellIntent::SelectTab(item_untracked().id))
+            return
+          }
+          shell_close_tab_by_pointer(item_untracked().id)
+        },
+        fn(cb : view::View, btn : headless::Button) -> Unit {
+          close_id.v = Some(cb.id())
+          cb.reacts(fn() { cb.pressed() }, fn(down : Bool) -> Unit {
+            if down {
+              let from = pointed_from_frame.v
+              armed_at_down.v = from >= 0 && cb.tree.frame_seq() >= from + 2
+            } else {
+              armed_at_down.v = true
+            }
+          }, at_start=false)
+          let face_t = fn() -> Double { if btn.hovered() || btn.pressed() { 1.0 } else { 0.0 } }
+          let down_t = shell_fade(cb, fn() { btn.pressed() }, duration_ms=MO_KEY_MS)
+          let _ = cb
+          .width(view::Live::Is(Some(SP_24)))
+          .height(view::Live::Is(Some(SHELL_ROW_H - 2.0 * SHELL_SPLIT_GROUP_PAD)))
+          .center()
+          let _ = cb.box(fn(face : view::View) -> Unit {
+            let _ = face
+            .width(view::Live::Is(Some(SP_20)))
+            .height(view::Live::Is(Some(SP_20)))
+            .radius(view::Live::Is(SHELL_ROW_R))
+            .points(view::Live::Is(false))
+            .center()
+            .ground(view::Live::By(fn() {
+              lg::alpha(shell_frame_ink(model.dark()), 0.10 * face_t() + 0.10 * down_t())
+            }))
+            .lines(view::Live::By(fn() {
+              let ink = shell_frame_ink(model.dark())
+              let half_arm = 4.2
+              [
+                paint::line([(10.0 - half_arm, 10.0 - half_arm), (10.0 + half_arm, 10.0 + half_arm)], width=1.4, color=ink),
+                paint::line([(10.0 + half_arm, 10.0 - half_arm), (10.0 - half_arm, 10.0 + half_arm)], width=1.4, color=ink),
+              ]
+            }))
+            shell_press(face, fn() { btn.pressed() })
+            shell_focus_ring(face, fn() { btn.focus_shown() }, SHELL_ROW_R)
+          })
+        },
+      )
+    })
+  })
+}
+
+///| Renders a paired split-view sidebar row (`"sp:<left>|<right>"` or `"fsp:<left>|<right>"`),
+///| aligned 1:1 with Zen's `zen-split-group.inc.css` single-row side-by-side split card.
+fn build_split_tab_row_by(
+  parent : view::View,
+  left_by : () -> ShellTabItem,
+  right_by : () -> ShellTabItem,
+  model : ShellModel,
+  emit : (ShellIntent) -> Unit,
+  hooks : Option[ShellHostHooks],
+  dr : TabDrag,
+  indent~ : Double = SP_0,
+  list_scroll~ : Option[(view::Scroll, signals::Ref[Option[view::View]], signals::Ref[Bool])] = None,
+  active_keyed~ : Option[signals::Keyed[String]] = None,
+) -> Unit {
+  let left_untracked = fn() -> ShellTabItem { signals::untracked(left_by) }
+  let right_untracked = fn() -> ShellTabItem { signals::untracked(right_by) }
+  let left_id_c = signals::computed(fn(_prev) -> String { left_by().id })
+  let right_id_c = signals::computed(fn(_prev) -> String { right_by().id })
+  let left_active_flag_c = signals::computed(fn(_prev) -> Bool { left_by().active })
+  let right_active_flag_c = signals::computed(fn(_prev) -> Bool { right_by().active })
+  let is_tab_active = fn(flag_c : signals::Computed[Bool], id_c : signals::Computed[String]) -> Bool {
+    if flag_c.get() {
+      return true
+    }
+    let tid = id_c.get()
+    if tid == "" {
+      return false
+    }
+    match active_keyed {
+      Some(ak) => ak.has(tid)
+      None => (model.active_tab_id)() == tid
+    }
+  }
+  let left_active = fn() -> Bool { is_tab_active(left_active_flag_c, left_id_c) }
+  let right_active = fn() -> Bool { is_tab_active(right_active_flag_c, right_id_c) }
+  let group_active = fn() -> Bool { left_active() || right_active() }
+  let lead = dr.edge + indent
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let bound_left : signals::Ref[String] = ui::ref_new("")
+    let bound_right : signals::Ref[String] = ui::ref_new("")
+    let sync_pair_ids = fn(pair : (String, String)) -> Unit {
+      let (nl, nr) = pair
+      let pl = bound_left.v
+      let pr = bound_right.v
+      if pl == nl && pr == nr {
+        return
+      }
+      if pl != "" {
+        match dr.rows.get(pl) {
+          Some(v) if v.id() == slot.id() => dr.rows.remove(pl)
+          _ => ()
+        }
+      }
+      if pr != "" {
+        match dr.rows.get(pr) {
+          Some(v) if v.id() == slot.id() => dr.rows.remove(pr)
+          _ => ()
+        }
+      }
+      bound_left.v = nl
+      bound_right.v = nr
+      if nl != "" {
+        dr.rows.set(nl, slot)
+      }
+      if nr != "" {
+        dr.rows.set(nr, slot)
+      }
+    }
+    sync_pair_ids((left_untracked().id, right_untracked().id))
+    slot.reacts(fn() { (left_id_c.get(), right_id_c.get()) }, sync_pair_ids, at_start=false)
+    let _ = slot.owns(fn() {
+      let cur_l = bound_left.v
+      if cur_l != "" {
+        match dr.rows.get(cur_l) {
+          Some(v) if v.id() == slot.id() => dr.rows.remove(cur_l)
+          _ => ()
+        }
+      }
+      let cur_r = bound_right.v
+      if cur_r != "" {
+        match dr.rows.get(cur_r) {
+          Some(v) if v.id() == slot.id() => dr.rows.remove(cur_r)
+          _ => ()
+        }
+      }
+    })
+    let group_act_t = shell_fade(
+      slot,
+      group_active,
+      duration_ms=MO_KEY_MS,
+      instant_on=fn() {
+        match hooks {
+          Some(h) => match h.active_tab_snap_id {
+            Some(f) => {
+              let sid = f()
+              sid == left_untracked().id || sid == right_untracked().id
+            }
+            None => false
+          }
+          None => false
+        }
+      },
+    )
+    let group_hover_t = fn() -> Double {
+      if (slot.pointed() || slot.pointed_in()) && dr.id.get() == "" { 1.0 } else { 0.0 }
+    }
+    let _ = slot
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
+    match list_scroll {
+      Some((sc, vp_ref, list_built)) => {
+        let bring = fn() -> Unit {
+          let _ = slot.at_moment(slot.cause_at() + 1.0, fn() {
+            match vp_ref.v {
+              Some(vp) =>
+                if slot.was_placed() {
+                  shell_bring_row_into_sight(slot, sc, vp)
+                } else {
+                  let _ = slot.at_moment(slot.cause_at() + LIST_FADE_FRAME_MS, fn() { shell_bring_row_into_sight(slot, sc, vp) })
+                }
+              None => ()
+            }
+          })
+        }
+        if list_built.v && signals::untracked(group_active) {
+          bring()
+        }
+        slot.reacts(group_active, fn(on : Bool) -> Unit {
+          if on {
+            bring()
+          }
+        }, at_start=false)
+      }
+      None => ()
+    }
+    let _ = slot.box(fn(card : view::View) -> Unit {
+      let _ = card
+      .grow(view::Live::Is(1.0))
+      .basis(view::Live::Is(Some(0.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      .height(view::Live::Is(Some(SHELL_ROW_H)))
+      .margin(view::Live::Is((lead, SP_2, SP_0, SP_2)))
+      .padding(view::Live::Is((SHELL_SPLIT_GROUP_PAD, SHELL_SPLIT_GROUP_PAD, SHELL_SPLIT_GROUP_PAD, SHELL_SPLIT_GROUP_PAD)))
+      .radius(view::Live::Is(SHELL_SPLIT_GROUP_R))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .ground(view::Live::By(fn() {
+        let k = group_act_t()
+        let h = group_hover_t()
+        if k <= 0.0 && h <= 0.0 {
+          return 0x00000000L
+        }
+        let d = model.dark()
+        let rest = lg::alpha(shell_wash_hover(d), h)
+        if k <= 0.0 { rest } else { shell_mix_rgba(rest, shell_tab_selected(model), k) }
+      }))
+      .shadow(view::Live::By(fn() {
+        let k = group_act_t()
+        if k <= 0.0 {
+          (0.0, 0.0, 0x00000000L)
+        } else {
+          let (blur, dy, c) = shell_row_lift(model.dark())
+          (blur, dy, lg::alpha(c, k))
+        }
+      }))
+      .shadow_outside(view::Live::Is(true))
+      build_split_tab_half(card, left_by, left_active, group_active, model, emit, hooks, dr)
+      // Centered 1pt x 16pt divider between the two halves when inactive; transparent 1pt breathing gap when active.
+      let _ = card.box(fn(sep : view::View) -> Unit {
+        let _ = sep
+        .rigid()
+        .width(view::Live::Is(Some(1.0)))
+        .height(view::Live::Is(Some(SHELL_SPLIT_DIVIDER_H)))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() {
+          if group_active() { 0x00000000L } else { shell_frame_divider(model.dark()) }
+        }))
+      })
+      build_split_tab_half(card, right_by, right_active, group_active, model, emit, hooks, dr)
+    })
+    tab_drop_line(slot, lead + SP_8, fn() {
+      let tid = left_id_c.get()
+      tid != "" && dr.drop_before_keyed.has(tid)
+    })
+    tab_drop_line(slot, lead + SP_8, foot=true, fn() {
+      let tid = left_id_c.get()
+      tid != "" && dr.drop_foot_keyed.has(tid)
+    })
+  })
+}
+
 ///| The lifted copy of a held tab row: where the row's wash stood, following the pointer 1:1 down and up, at 1.02
 ///| with the selected row's shadow (eased in over MO_KEY_MS; none under reduced motion). It is laid over `sb`, not in
 ///| the tab list, so the list's scroll clip never cuts it: it is seen over the Favorites grid and past the list's
@@ -2587,27 +3044,64 @@ fn build_sidebar_contents(
           out.push("f:" + f.id)
           if f.collapsed {
             let (folder, child) = active_child.get()
-            if folder == f.id { out.push("ft:" + child) }
-          } else {
-            for t in sidebar_folder_tabs(model, f.id) {
-              if t.unloaded || t.id.starts_with("fitem:") {
-                out.push("fi:" + t.id)
-              } else {
-                out.push("ft:" + t.id)
+            if folder == f.id {
+              let ftabs = sidebar_folder_tabs(model, f.id)
+              let mut pushed = false
+              let fn_len = ftabs.length()
+              let mut fi = 0
+              while fi < fn_len {
+                let a = ftabs[fi]
+                if !a.unloaded && !a.id.starts_with("fitem:") && a.split_id != "" && fi + 1 < fn_len {
+                  let b = ftabs[fi + 1]
+                  if !b.unloaded && !b.id.starts_with("fitem:") && b.split_id == a.split_id {
+                    if a.id == child || b.id == child {
+                      out.push("fsp:" + a.id + "|" + b.id)
+                      pushed = true
+                      break
+                    }
+                    fi += 2
+                    continue
+                  }
+                }
+                fi += 1
+              }
+              if !pushed {
+                out.push("ft:" + child)
               }
             }
+          } else {
+            push_grouped_tab_keys(out, sidebar_folder_tabs(model, f.id), "ft:", "fsp:")
           }
         }
-        for t in sidebar_pinned_tabs(model) {
-          out.push("t:" + t.id)
-        }
+        push_grouped_tab_keys(out, sidebar_pinned_tabs(model), "t:", "sp:")
       }
-      if has_pinned() || dr.id.get() != "" || (model.today_tab_ids)().length() > 0 {
+      let today_ids = (model.today_tab_ids)()
+      if has_pinned() || dr.id.get() != "" || today_ids.length() > 0 {
         out.push("__div__")
       }
       out.push("__newtab__")
-      for tid in (model.today_tab_ids)() {
-        out.push("t:" + tid)
+      let today_n = today_ids.length()
+      let mut ti = 0
+      while ti < today_n {
+        let id_a = today_ids[ti]
+        let sp_a = match (model.tab_by_id)(id_a) {
+          Some(t) => t.split_id
+          None => ""
+        }
+        if sp_a != "" && ti + 1 < today_n {
+          let id_b = today_ids[ti + 1]
+          let sp_b = match (model.tab_by_id)(id_b) {
+            Some(t) => t.split_id
+            None => ""
+          }
+          if sp_b == sp_a {
+            out.push("sp:" + id_a + "|" + id_b)
+            ti += 2
+            continue
+          }
+        }
+        out.push("t:" + id_a)
+        ti += 1
       }
       out
     }
@@ -2622,12 +3116,31 @@ fn build_sidebar_contents(
         3
       } else if k == "__div__" {
         4
+      } else if k.starts_with("sp:") {
+        6
+      } else if k.starts_with("fsp:") {
+        7
       } else {
         5
       }
     }
     let sidebar_row_reuses = fn(k : String) -> Bool {
       k != "__div__" && k != "__newtab__"
+    }
+    let key_contains_tab = fn(key : String, aid : String) -> Bool {
+      if key == "t:" + aid || key == "ft:" + aid {
+        return true
+      }
+      if key.starts_with("sp:") || key.starts_with("fsp:") {
+        let prefix_len = if key.starts_with("fsp:") { 4 } else { 3 }
+        let body = key.slice(prefix_len, key.length())
+        match split_pair_key_ids(body) {
+          Some((a, b)) => a == aid || b == aid
+          None => false
+        }
+      } else {
+        false
+      }
     }
     scroll_host.reacts(model.active_tab_id, fn(aid : String) -> Unit {
       if aid != "" {
@@ -2638,10 +3151,8 @@ fn build_sidebar_contents(
             None => false
           }
           if !visible_now {
-            let k_top = "t:" + aid
-            let k_fld = "ft:" + aid
             for key in signals::untracked(sidebar_list_keys) {
-              if key == k_top || key == k_fld {
+              if key_contains_tab(key, aid) {
                 list_place.bring(key, offset=0.0 - SP_8)
                 break
               }
@@ -2722,6 +3233,7 @@ fn build_sidebar_contents(
       a.playing_audio == b.playing_audio &&
       a.muted == b.muted &&
       a.loading == b.loading &&
+      a.split_id == b.split_id &&
       a.unloaded == b.unloaded
     }
     let same_folder_item = fn(a : ShellFolderItem, b : ShellFolderItem) -> Bool {
@@ -2752,6 +3264,7 @@ fn build_sidebar_contents(
                 playing_audio: false,
                 muted: false,
                 loading: false,
+                split_id: "",
                 unloaded: is_unloaded_shape,
               }
             }
@@ -2760,6 +3273,68 @@ fn build_sidebar_contents(
         )
         let item_by = fn() -> ShellTabItem { item_memo.get() }
         build_tab_row_by(row_host, item_by, model, emit, hooks, dr, indent=indent, list_scroll=in_sight, active_keyed=active_keyed_opt)
+      } else if shape == 6 || shape == 7 {
+        let prefix_len = if shape == 6 { 3 } else { 4 }
+        let indent = if shape == 6 { SP_0 } else { SHELL_FOLDER_INDENT }
+        let empty_tab = fn(raw_id : String) -> ShellTabItem {
+          ShellTabItem::{
+            id: raw_id,
+            title: "",
+            url: "",
+            folder_id: "",
+            space_id: "",
+            pinned: shape == 7,
+            favorite: false,
+            active: false,
+            playing_audio: false,
+            muted: false,
+            loading: false,
+            split_id: "",
+            unloaded: false,
+          }
+        }
+        let left_memo = signals::computed_by(
+          fn(_prev) -> ShellTabItem {
+            let k = key_by()
+            let body = if k.length() > prefix_len { k.slice(prefix_len, k.length()) } else { "" }
+            let lid = match split_pair_key_ids(body) {
+              Some((a, _)) => a
+              None => ""
+            }
+            match (model.tab_by_id)(lid) {
+              Some(t) => t
+              None => empty_tab(lid)
+            }
+          },
+          same=same_tab_item,
+        )
+        let right_memo = signals::computed_by(
+          fn(_prev) -> ShellTabItem {
+            let k = key_by()
+            let body = if k.length() > prefix_len { k.slice(prefix_len, k.length()) } else { "" }
+            let rid = match split_pair_key_ids(body) {
+              Some((_, b)) => b
+              None => ""
+            }
+            match (model.tab_by_id)(rid) {
+              Some(t) => t
+              None => empty_tab(rid)
+            }
+          },
+          same=same_tab_item,
+        )
+        build_split_tab_row_by(
+          row_host,
+          fn() { left_memo.get() },
+          fn() { right_memo.get() },
+          model,
+          emit,
+          hooks,
+          dr,
+          indent=indent,
+          list_scroll=in_sight,
+          active_keyed=active_keyed_opt,
+        )
       } else if shape == 3 {
         let folder_memo = signals::computed_by(
           fn(_prev) -> ShellFolderItem {
@@ -2944,9 +3519,9 @@ fn build_sidebar_contents(
         make_sidebar_row,
         // (a tab opening or closing, told as a transition (SidebarStore::apply_snapshot): its row's way the list's,
         // as Zen's, drawn whole over the room it opens or closes)
-        uncut=fn(k) { sidebar_row_shape(k) == 0 },
-        comes_way=fn(k) { if sidebar_row_shape(k) == 0 { Some((TAB_OPEN_MS, tab_way_ease)) } else { None } },
-        goes_way=fn(k) { if sidebar_row_shape(k) == 0 { Some((TAB_CLOSE_MS, tab_way_ease)) } else { None } },
+        uncut=fn(k) { let s = sidebar_row_shape(k); s == 0 || s == 6 },
+        comes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_OPEN_MS, tab_way_ease)) } else { None } },
+        goes_way=fn(k) { let s = sidebar_row_shape(k); if s == 0 || s == 6 { Some((TAB_CLOSE_MS, tab_way_ease)) } else { None } },
         shape=sidebar_row_shape,
         reuses=sidebar_row_reuses,
         est=SHELL_ROW_SLOT_H,

@@ -284,6 +284,7 @@ pub fn zan_store_to_shell_model(
         playing_audio: t.audible,
         muted: t.muted,
         loading: t.loading,
+        split_id: t.split_id,
         unloaded: false,
       })
     }
@@ -312,6 +313,7 @@ pub fn zan_store_to_shell_model(
         playing_audio: t.audible,
         muted: t.muted,
         loading: t.loading,
+        split_id: t.split_id,
         unloaded: false,
       })
     }
@@ -329,6 +331,7 @@ pub fn zan_store_to_shell_model(
           playing_audio: false,
           muted: false,
           loading: false,
+          split_id: "",
           unloaded: true,
         })
       }
@@ -362,6 +365,7 @@ pub fn zan_store_to_shell_model(
                 playing_audio: false,
                 muted: false,
                 loading: false,
+                split_id: "",
                 unloaded: true,
               })
             }
@@ -395,6 +399,7 @@ pub fn zan_store_to_shell_model(
           playing_audio: t.audible,
           muted: t.muted,
           loading: t.loading,
+          split_id: t.split_id,
           unloaded: false,
         })
       }
@@ -420,6 +425,7 @@ pub fn zan_store_to_shell_model(
         playing_audio: t.audible,
         muted: t.muted,
         loading: t.loading,
+        split_id: t.split_id,
         unloaded: false,
       })
     }
@@ -442,6 +448,7 @@ pub fn zan_store_to_shell_model(
           playing_audio: t.audible,
           muted: t.muted,
           loading: t.loading,
+          split_id: t.split_id,
           unloaded: false,
         })
       }
@@ -459,6 +466,7 @@ pub fn zan_store_to_shell_model(
             playing_audio: false,
             muted: false,
             loading: false,
+            split_id: "",
             unloaded: true,
           })
         }
@@ -479,6 +487,7 @@ pub fn zan_store_to_shell_model(
         playing_audio: t.audible,
         muted: t.muted,
         loading: t.loading,
+        split_id: t.split_id,
         unloaded: false,
       })
     }
