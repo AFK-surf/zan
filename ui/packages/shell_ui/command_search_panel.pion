@@ -637,13 +637,30 @@ fn cmd_state_icon_label(item : Option[proto::TabSearchItem]) -> (String, String)
   }
 }
 
-fn cmd_state_slot_by(parent : view::View, state_by : () -> (String, String), dark_by? : () -> Bool) -> Unit {
+fn cmd_state_slot_by(
+  parent : view::View,
+  state_by : () -> (String, String),
+  dark_by? : () -> Bool,
+  collapse_empty~ : Bool = false,
+) -> Unit {
   let eff_dark = match dark_by {
     Some(f) => f
     None => fn() { lg::is_dark_in(parent) }
   }
   let _ = parent.box(fn(col : view::View) -> Unit {
-    let _ = col.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center().lays_out_alone()
+    if collapse_empty {
+      let _ = col
+      .width(view::Live::By(fn() { if state_by().0 != "" { Some(SP_16) } else { Some(SP_0) } }))
+      .height(view::Live::By(fn() { if state_by().0 != "" { Some(SP_16) } else { Some(SP_0) } }))
+      .margin(view::Live::By(fn() {
+        if state_by().0 != "" { (SP_0, SP_0, SP_0, SP_0) } else { (SP_0 - SP_10, SP_0, SP_0, SP_0) }
+      }))
+      .rigid()
+      .center()
+      .lays_out_alone()
+    } else {
+      let _ = col.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center().lays_out_alone()
+    }
     col.show(fn() { state_by().0 != "" }, fn(st : view::View) -> Unit {
       let _ = st
       .width(view::Live::Is(Some(SP_16)))
@@ -1241,6 +1258,22 @@ pub fn build_tab_search_overlay(
 
       let open_len = signals::computed(fn(_prev) -> Int { (props.results)().open_items.length() })
       let closed_len = signals::computed(fn(_prev) -> Int { (props.results)().closed_items.length() })
+      let has_open_space_col = signals::computed(fn(_prev) -> Bool {
+        for it in (props.results)().open_items {
+          if it.space_name != "" {
+            return true
+          }
+        }
+        false
+      })
+      let has_closed_space_col = signals::computed(fn(_prev) -> Bool {
+        for it in (props.results)().closed_items {
+          if it.space_name != "" {
+            return true
+          }
+        }
+        false
+      })
 
       // Scrollable results area (Open + Recently closed) constrained to short viewports,
       // keeping keyboard selection visible and resetting scroll cleanly on warm reopen.
@@ -1359,7 +1392,7 @@ pub fn build_tab_search_overlay(
             // (no gap or padding of the row's own: Switch meets Close, and Close reaches the fill's edge)
             .padding(view::Live::Is((SP_0, SP_0, SP_0, SP_0)))
             .gap(view::Live::Is(SP_0))
-            .radius(view::Live::Is(SP_12 + SP_2))
+            .radius(view::Live::Is(SP_6))
             .ground(view::Live::By(fn() {
               if is_selected() {
                 cmd_selected_fill(model.dark())
@@ -1440,7 +1473,7 @@ pub fn build_tab_search_overlay(
                     />
                   })
                 })
-                cmd_state_slot_by(main_b, fn() { sig_state.get() }, dark_by=model.dark)
+                cmd_state_slot_by(main_b, fn() { sig_state.get() }, dark_by=model.dark, collapse_empty=true)
                 cmd_space_label(
                   main_b,
                   fn() { sig_space_name.get() },
@@ -1448,6 +1481,7 @@ pub fn build_tab_search_overlay(
                     let a = sig_space_acc.get()
                     if a != 0L { a } else { lg::surface_for(model.dark()).accent }
                   },
+                  when=fn() { has_open_space_col.get() },
                   dark_by=model.dark,
                 )
               },
@@ -1594,7 +1628,7 @@ pub fn build_tab_search_overlay(
                 .rigid()
                 .padding(view::Live::Is((SP_8, SP_6, SP_4, SP_6)))
                 .gap(view::Live::Is(SP_10))
-                .radius(view::Live::Is(SP_12 + SP_2))
+                .radius(view::Live::Is(SP_6))
                 .ground(view::Live::By(fn() {
                   if is_selected() {
                     cmd_selected_fill(model.dark())
@@ -1636,6 +1670,7 @@ pub fn build_tab_search_overlay(
                     let a = sig_space_acc.get()
                     if a != 0L { a } else { lg::surface_for(model.dark()).ink_tertiary }
                   },
+                  when=fn() { has_closed_space_col.get() },
                   dark_by=model.dark,
                 )
                 // Says what the row does: Enter or a click reopens it.
