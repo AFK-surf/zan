@@ -11,7 +11,9 @@ import time
 
 import websocket
 
+from address_search import check_search, search_provider
 from crashpad import environment, no_dumps, verify_handler
+from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
 from tabs import check_tabs
 
@@ -118,6 +120,31 @@ def case_create(browser):
     return profile_id
 
 
+def switch_rename_editor(browser, original, second):
+    browser.click("Rename Profile " + NAME)
+    browser.fill("Rename Profile", "Unsaved draft")
+    print("Secondary Profile draft open; moving to active Profile", flush=True)
+    browser.click("Rename Profile " + original)
+
+    def transferred():
+        # Both rows use the same field label. The old row releases it before
+        # the new one opens on the next signal flush.
+        find = browser.desktop.find
+        if len(find("Save Rename Profile " + original)) != 1 or find("Save Rename Profile " + NAME):
+            return False
+        fields = find("Rename Profile")
+        return len(fields) == 1 and browser.desktop.field_value(fields[0]) == original
+
+    until("one rename editor showing the active Profile's own name", transferred, browser.proc)
+    changed = "HandoffHome"
+    browser.fill("Rename Profile", changed)
+    browser.click("Save Rename Profile " + original)
+    if browser.profile_id(changed) != "Default" or browser.profile_id(NAME) != second:
+        raise AssertionError("Editor handoff wrote a different Profile")
+    browser.check("editor moved to active Profile; both persisted identities verified")
+    return changed
+
+
 def case_rename(browser, profile_id):
     browser.click("Rename Profile " + NAME)
     browser.fill("Rename Profile", RENAMED)
@@ -192,7 +219,7 @@ def case_delete(browser, profile_id):
 
 
 @contextmanager
-def launch(exe, profile, lib):
+def launch(exe, profile, lib, *, search_base=None):
     if sys.platform == "darwin":
         from mac import DesktopInput
     else:
@@ -206,6 +233,9 @@ def launch(exe, profile, lib):
         args.extend(["--use-angle=d3d11-warp", "--ignore-gpu-blocklist"])
     else:
         args.append("--use-mock-keychain")
+    if search_base:
+        args.extend(["--google-base-url=" + search_base, "--no-proxy-server",
+                     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"])
     if lib:
         args.append("--zan-invar-lib=" + str(lib))
     with subprocess.Popen([*args, "data:text/html,<title>Profile smoke</title>"], env=environment(profile)) as proc:
@@ -287,6 +317,10 @@ def main():
           "UI SHA256", hashlib.sha256((lib or packaged_lib).read_bytes()).hexdigest(),
           flush=True)
     start = time.monotonic()
+    with scratch("zan-search-") as profile, search_provider() as provider:
+        with launch(exe, profile, lib, search_base=provider[0]) as browser:
+            check_search(browser, until, provider)
+            check_windows(browser, until)
     with scratch("zan-profiles-") as profile:
         with launch(exe, profile, lib) as browser:
             check_tabs(browser, until)
@@ -294,6 +328,7 @@ def main():
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
             created = case_create(browser)
+            original = switch_rename_editor(browser, original, created)
             case_rename(browser, created)
             case_switch(browser, original)
         with launch(exe, profile, lib) as browser:
