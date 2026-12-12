@@ -232,47 +232,135 @@ export function chromiumPin(repoDir) {
 }
 
 const GITILES = "https://chromium.googlesource.com/chromium/src/+";
+const GITHUB_RAW = "https://raw.githubusercontent.com/chromium/chromium";
+const GITHUB_API = "https://api.github.com";
 
-// Pinned Chromium sources: a local snapshot (tests, offline trees) or gitiles at the pinned commit.
+function sleepMs(ms) {
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function uniquePartPath(cached) {
+  return `${cached}.part-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+}
+
+// Pinned Chromium sources: a local snapshot (tests, offline trees) or gitiles at the pinned commit
+// with fallback to the official GitHub chromium/chromium mirror at the same 40-char commit SHA.
 export function upstreamSource(pin, upstreamDir) {
   if (upstreamDir) {
     return { dir: upstreamDir, fetch() {}, has: (rel) => fs.existsSync(path.join(upstreamDir, rel)) };
   }
   // ZAN_UPSTREAM_CACHE: a <commit>/<path> cache shared with review.py --mode cold-inputs (CI keeps it between runs)
   const dir = process.env.ZAN_UPSTREAM_CACHE ? path.join(process.env.ZAN_UPSTREAM_CACHE, pin.commit) : path.join(os.tmpdir(), `zan-upstream-${pin.commit}`);
+  const gitiles = (process.env.ZAN_GITILES_BASE || GITILES).replace(/\/+$/, "");
+  const githubRaw = (process.env.ZAN_GITHUB_RAW_BASE || GITHUB_RAW).replace(/\/+$/, "");
+  const githubApi = (process.env.ZAN_GITHUB_API_BASE || GITHUB_API).replace(/\/+$/, "");
+  const backoff = process.env.ZAN_UPSTREAM_BACKOFF_MS !== undefined ? Number(process.env.ZAN_UPSTREAM_BACKOFF_MS) : 1000;
   fs.mkdirSync(dir, { recursive: true });
   return {
     dir,
-    fetch(rels) {
+    fetch(rels, expectedBlobs) {
+      const checkBlob = (rel, bytes) => {
+        const want = expectedBlobs?.get(rel);
+        if (!want) return;
+        const got = gitBlobId(bytes);
+        if (got !== want) throw new Error(`upstream blob SHA-1 mismatch for ${rel}: got ${got}, expected ${want}`);
+      };
       for (const rel of rels) {
         const cached = path.join(dir, rel);
-        if (fs.existsSync(cached) && fs.statSync(cached).size > 0) continue;
+        if (fs.existsSync(cached) && fs.statSync(cached).size > 0) {
+          const want = expectedBlobs?.get(rel);
+          if (!want || gitBlobId(fs.readFileSync(cached)) === want) continue;
+          // Self-heal a corrupted/dirty cached entry before re-fetching.
+          fs.rmSync(cached, { force: true });
+        }
         fs.mkdirSync(path.dirname(cached), { recursive: true });
-        // a dropped connection can still end in exit 0 with an empty or cut body: only a whole base64 body is kept
-        const part = `${cached}.part-${process.pid}`;
-        let body = "";
-        for (let attempt = 0; ; attempt++) {
+        // a dropped connection can still end in exit 0 with an empty or cut body: only a whole verified body is kept
+        let bytes = null;
+        let lastErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const part = uniquePartPath(cached);
           try {
-            execFileSync("curl", ["-fsSL", "--retry", "6", "-o", part, `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { stdio: "pipe" });
-            body = fs.readFileSync(part, "utf8").replace(/\s+/g, "");
-            if (body && body.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(body)) break;
-            throw new Error(`gitiles sent ${body.length ? "a malformed" : "an empty"} body for ${rel}`);
+            const code = execFileSync("curl", ["-sSL", "--max-time", "30", "-o", part, "-w", "%{http_code}", `${gitiles}/${pin.commit}/${rel}?format=TEXT`], { encoding: "utf8" }).trim();
+            if (code === "404") {
+              const err = new Error(`gitiles returned 404 for ${rel} at ${pin.commit}`);
+              err.authoritative404 = true;
+              throw err;
+            }
+            if (code !== "200") throw new Error(`gitiles answered ${code} for ${rel} at ${pin.commit}`);
+            const body = fs.readFileSync(part, "utf8").replace(/\s+/g, "");
+            if (!body || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) {
+              throw new Error(`gitiles sent ${body.length ? "a malformed" : "an empty"} body for ${rel}`);
+            }
+            const decoded = Buffer.from(body, "base64");
+            checkBlob(rel, decoded);
+            bytes = decoded;
+            break;
           } catch (err) {
-            if (attempt === 5) throw err;
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000 * 2 ** attempt);
+            if (err?.authoritative404) throw err;
+            lastErr = err;
+            if (attempt < 1) sleepMs(backoff * 2 ** attempt);
           } finally {
             fs.rmSync(part, { force: true });
           }
         }
-        fs.writeFileSync(part, Buffer.from(body, "base64"));
-        fs.renameSync(part, cached);
+        if (!bytes) {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const part = uniquePartPath(cached);
+            try {
+              const code = execFileSync("curl", ["-sSL", "--max-time", "30", "-o", part, "-w", "%{http_code}", `${githubRaw}/${pin.commit}/${rel}`], { encoding: "utf8" }).trim();
+              if (code !== "200") throw new Error(`github mirror answered ${code} for ${rel} at ${pin.commit}`);
+              const raw = fs.readFileSync(part);
+              if (raw.length === 0) throw new Error(`github mirror sent an empty body for ${rel}`);
+              checkBlob(rel, raw);
+              bytes = raw;
+              break;
+            } catch (err) {
+              lastErr = err;
+              if (attempt < 2) sleepMs(backoff * 2 ** attempt);
+            } finally {
+              fs.rmSync(part, { force: true });
+            }
+          }
+        }
+        if (!bytes) throw lastErr;
+        const part = uniquePartPath(cached);
+        try {
+          fs.writeFileSync(part, bytes);
+          fs.renameSync(part, cached);
+        } finally {
+          fs.rmSync(part, { force: true });
+        }
       }
     },
     has(rel) {
-      const code = execFileSync("curl", ["-sS", "--retry", "6", "-o", "/dev/null", "-w", "%{http_code}", `${GITILES}/${pin.commit}/${rel}?format=TEXT`], { encoding: "utf8" }).trim();
-      if (code === "200") return true;
-      if (code === "404") return false;
-      throw new Error(`gitiles answered ${code} for ${rel} at ${pin.commit}`);
+      const cleanRel = rel.replace(/^\/+|\/+$/g, "");
+      const cached = path.join(dir, cleanRel);
+      if (fs.existsSync(cached)) {
+        const st = fs.statSync(cached);
+        if (st.isFile() && st.size > 0) return true;
+      }
+      let gitilesCode = "err";
+      try {
+        gitilesCode = execFileSync("curl", ["-sS", "--max-time", "20", "-o", "/dev/null", "-w", "%{http_code}", `${gitiles}/${pin.commit}/${cleanRel}?format=TEXT`], { encoding: "utf8" }).trim();
+        if (gitilesCode === "200") return true;
+        if (gitilesCode === "404") return false;
+      } catch {}
+      // GitHub raw returns 404 for directories; Contents API returns 200 for both files and directories.
+      const headers = ["-H", "Accept: application/vnd.github+json", "-H", "User-Agent: zan-ci"];
+      const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+      if (token) headers.push("-H", `Authorization: Bearer ${token}`);
+      let apiCode = "err";
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          apiCode = execFileSync("curl", ["-sS", "--max-time", "20", ...headers, "-o", "/dev/null", "-w", "%{http_code}", `${githubApi}/repos/chromium/chromium/contents/${cleanRel}?ref=${pin.commit}`], { encoding: "utf8" }).trim();
+          if (apiCode === "200") return true;
+          if (apiCode === "404") return false;
+        } catch {
+          apiCode = "err";
+        }
+        if (attempt < 2) sleepMs(backoff * 2 ** attempt);
+      }
+      throw new Error(`upstream check failed for ${cleanRel} at ${pin.commit} (gitiles=${gitilesCode}, github_api=${apiCode})`);
     },
   };
 }
@@ -534,7 +622,17 @@ export async function applyToTree(repoDir, tree, log = console.log) {
 export async function coldApply(snapDir, manifest, work, src, pin) {
   // the real VERSION and the warm-tree cleanup targets are seeded too: the cold run must leave them as Chromium has them
   const inputs = [...new Set([...manifest.upstreamPatches, ...manifest.upstreamReadOnly, ...manifest.legacyUnpatch, VERSION_REL])];
-  src.fetch(inputs);
+  const expectedBlobs = new Map();
+  if (manifest.apply?.kind === "git-apply") {
+    for (const rel of manifest.apply.patches ?? []) {
+      const file = path.join(snapDir, rel);
+      if (!fs.existsSync(file)) continue;
+      for (const b of patchBlobs(fs.readFileSync(file, "utf8"))) {
+        if (b.target && b.before && !expectedBlobs.has(b.target)) expectedBlobs.set(b.target, b.before);
+      }
+    }
+  }
+  src.fetch(inputs, expectedBlobs);
   seedTree(work, src.dir, inputs);
   const before = snapshot(work);
   try {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run frozen or current M160 sidebar checks without writing to the source checkout."""
-import argparse, base64, collections, csv, json, os, re, shutil, subprocess, sys, time
-import urllib.request
+import argparse, base64, collections, csv, http.client, json, os, re, secrets, shutil, subprocess, sys, time
+import urllib.error, urllib.request
 from pathlib import Path
 # Isolated Python omits the script directory from the import path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,20 +26,46 @@ def cold_inputs(root):
     if not files or not all(isinstance(f,str) and f for f in files):raise ValueError('empty Chromium input list')
     return files
 
-def fetch(url,attempts=7):
+GITILES='https://chromium.googlesource.com/chromium/src/+'
+GITHUB_RAW='https://raw.githubusercontent.com/chromium/chromium'
+
+def _check_commit_sha(commit):
+    if not isinstance(commit,str) or not re.fullmatch(r'[0-9a-f]{40}',commit):
+        raise ValueError(f'engine-manifest.json needs a 40-char lowercase hex chromiumCommit, got {commit!r}')
+
+def fetch(url,attempts=7,decode_base64=True,backoff=1.0,stop_on_404=False):
     for attempt in range(attempts):
         try:
             with urllib.request.urlopen(url,timeout=45) as response:
-                data=base64.b64decode(response.read(),validate=True)
-            if not data:raise ValueError('empty body from gitiles')
+                raw=response.read()
+                data=base64.b64decode(raw,validate=True) if decode_base64 else raw
+            if not data:raise ValueError('empty body from upstream')
             return data
-        except (OSError,ValueError):
+        except urllib.error.HTTPError as err:
+            if stop_on_404 and err.code==404:raise
             if attempt==attempts-1:raise
-            time.sleep(2**attempt)
+            if backoff>0:time.sleep(backoff*(2**attempt))
+        except (OSError,ValueError,http.client.HTTPException):
+            if attempt==attempts-1:raise
+            if backoff>0:time.sleep(backoff*(2**attempt))
+
+def fetch_upstream(commit,rel):
+    _check_commit_sha(commit)
+    gitiles=os.environ.get('ZAN_GITILES_BASE',GITILES).rstrip('/')
+    github_raw=os.environ.get('ZAN_GITHUB_RAW_BASE',GITHUB_RAW).rstrip('/')
+    backoff=float(os.environ['ZAN_UPSTREAM_BACKOFF_MS'])/1000.0 if 'ZAN_UPSTREAM_BACKOFF_MS' in os.environ else 1.0
+    try:
+        return fetch(f'{gitiles}/{commit}/{rel}?format=TEXT',attempts=2,decode_base64=True,backoff=backoff,stop_on_404=True)
+    except urllib.error.HTTPError as err:
+        if err.code==404:raise
+        return fetch(f'{github_raw}/{commit}/{rel}',attempts=3,decode_base64=False,backoff=backoff)
+    except (OSError,ValueError,http.client.HTTPException):
+        return fetch(f'{github_raw}/{commit}/{rel}',attempts=3,decode_base64=False,backoff=backoff)
 
 def cold(root,out,source,cache,fixture=True):
     manifest=json.loads((root/'engine-manifest.json').read_text())
     commit=manifest['chromiumCommit'];tag=manifest['chromiumVersion']
+    _check_commit_sha(commit)
     if fixture and tag!='160.0.8195.19':raise ValueError(f'M160 fixture expects 160.0.8195.19, received {tag}')
     # the tree's own applier: standard patches through patch-manifest.mjs once its manifest says git-apply; before
     # that (no manifest, or a node-entry one such as 355fcb9's) engine/scripts/apply-patches.mjs
@@ -55,9 +81,14 @@ def cold(root,out,source,cache,fixture=True):
             else:data=(source/rel).read_bytes()
         else:
             key=cache/commit/rel
-            if not key.exists():
+            if not key.exists() or key.stat().st_size==0:
                 key.parent.mkdir(parents=True,exist_ok=True)
-                key.write_bytes(fetch(f'https://chromium.googlesource.com/chromium/src/+/{commit}/{rel}?format=TEXT'))
+                part=key.with_name(f'{key.name}.part-{os.getpid()}-{secrets.token_hex(6)}')
+                try:
+                    part.write_bytes(fetch_upstream(commit,rel))
+                    os.replace(part,key)
+                finally:
+                    part.unlink(missing_ok=True)
             data=key.read_bytes()
         f.write_bytes(data)
     version=dict(l.split('=',1) for l in (patched/'chrome/VERSION').read_text().splitlines() if '=' in l)

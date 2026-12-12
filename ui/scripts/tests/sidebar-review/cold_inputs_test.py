@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Offline checks of review.py's cold patch inputs: a fake Zan tree and Chromium snapshot, no network."""
+import http.client
+import http.server
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -123,6 +128,84 @@ class ColdInputs(unittest.TestCase):
         declared = json.loads((ROOT / 'engine/patches/manifest.json').read_text())
         self.assertEqual(files, sorted(set(declared['upstreamPatches'] + declared['upstreamReadOnly'])))
         self.assertNotIn('patchFile', (HERE / 'review.py').read_text())
+
+    def test_fetch_upstream_fallback_404_incomplete_read_and_sha_validation(self):
+        commit = 'a' * 40
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == f'/gitiles/{commit}/missing/file.cc?format=TEXT':
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b'Not Found')
+                    return
+                if self.path == f'/gitiles/{commit}/truncated/file.cc?format=TEXT':
+                    self.send_response(200)
+                    self.send_header('Content-Length', '100')
+                    self.end_headers()
+                    self.wfile.write(b'partial')
+                    return
+                if self.path.startswith('/gitiles/'):
+                    self.send_response(429)
+                    self.end_headers()
+                    self.wfile.write(b'Too Many Requests')
+                    return
+                if self.path in (f'/github/{commit}/chrome/VERSION', f'/github/{commit}/truncated/file.cc'):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'MAJOR=160\nMINOR=0\nBUILD=8195\nPATCH=19\n')
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        old = {k: os.environ.get(k) for k in ('ZAN_GITILES_BASE', 'ZAN_GITHUB_RAW_BASE', 'ZAN_UPSTREAM_BACKOFF_MS')}
+        os.environ['ZAN_GITILES_BASE'] = f'http://127.0.0.1:{port}/gitiles'
+        os.environ['ZAN_GITHUB_RAW_BASE'] = f'http://127.0.0.1:{port}/github'
+        os.environ['ZAN_UPSTREAM_BACKOFF_MS'] = '0'
+
+        def restore():
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.addCleanup(restore)
+
+        # 1. HTTP 429 falls back to GitHub mirror.
+        data = review.fetch_upstream(commit, 'chrome/VERSION')
+        self.assertEqual(data, b'MAJOR=160\nMINOR=0\nBUILD=8195\nPATCH=19\n')
+        self.assertTrue(any(h.startswith('/gitiles/') for h in hits))
+        self.assertIn(f'/github/{commit}/chrome/VERSION', hits)
+
+        # 2. Authoritative Gitiles HTTP 404 raises immediately with no retry and no GitHub fallback.
+        before_404 = len(hits)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            review.fetch_upstream(commit, 'missing/file.cc')
+        self.assertEqual(ctx.exception.code, 404)
+        self.assertEqual(hits[before_404:], [f'/gitiles/{commit}/missing/file.cc?format=TEXT'])
+
+        # 3. IncompleteRead from Gitiles triggers fallback to GitHub mirror.
+        before_trunc = len(hits)
+        data2 = review.fetch_upstream(commit, 'truncated/file.cc')
+        self.assertEqual(data2, b'MAJOR=160\nMINOR=0\nBUILD=8195\nPATCH=19\n')
+        self.assertIn(f'/github/{commit}/truncated/file.cc', hits[before_trunc:])
+
+        # 4. Non-40-char hex commit SHA is rejected before any network call.
+        with self.assertRaisesRegex(ValueError, '40-char'):
+            review.fetch_upstream('not-a-sha', 'chrome/VERSION')
 
 
 if __name__ == '__main__':
