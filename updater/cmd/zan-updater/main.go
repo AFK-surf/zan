@@ -112,7 +112,7 @@ func runCheck(args []string) error {
 	if machine {
 		machineState = platform.ReadMachineInstallState(instRoot)
 	}
-	bv, err := platform.ReadBundleVersion(verFile)
+	bv, err := readCheckBundleVersion(verFile, machine)
 	if err != nil {
 		if machineState.Committed == "" {
 			return fmt.Errorf("read %s: %w", verFile, err)
@@ -158,6 +158,17 @@ func runCheck(args []string) error {
 		_ = waitAndApplyOnExit(paths, *res.Pending, *watchPID)
 	}
 	return nil
+}
+
+// readCheckBundleVersion reads zan-version.json for `zan-updater check`.
+// Windows machine installs enforce the 32-byte ZANSFX02 trailer ceiling via
+// ReadBundleVersion so Setup, state inspection and updater agree; non-machine
+// installs (macOS and user-mode) allow longer preview version strings.
+func readCheckBundleVersion(verFile string, machine bool) (state.BundleVersion, error) {
+	if machine {
+		return platform.ReadBundleVersion(verFile)
+	}
+	return platform.ReadBundleVersionFile(verFile)
 }
 
 // committedBundleVersion: in a machine install the version .zan-installed

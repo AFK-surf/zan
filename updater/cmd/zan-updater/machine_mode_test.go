@@ -315,3 +315,21 @@ func TestSettleUpToDateMachineVersionPrefix(t *testing.T) {
 		t.Fatalf("resume of a finished v-prefixed install not cleared: %+v, %v", kept, err)
 	}
 }
+
+func TestReadCheckBundleVersionMachineVsUser(t *testing.T) {
+	verFile := filepath.Join(t.TempDir(), "zan-version.json")
+	longPreview := "0.4.10-preview.20261212.abcdef123456"
+	if err := os.WriteFile(verFile, []byte("\xef\xbb\xbf"+`{"version":"`+longPreview+`","platform":"darwin-arm64"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bv, err := readCheckBundleVersion(verFile, false)
+	if err != nil {
+		t.Fatalf("non-machine check must accept >32B preview version: %v", err)
+	}
+	if bv.Version != longPreview {
+		t.Fatalf("got version %q, want %q", bv.Version, longPreview)
+	}
+	if _, err := readCheckBundleVersion(verFile, true); err == nil {
+		t.Fatalf("machine check must still enforce 32-byte Windows SFX limit")
+	}
+}

@@ -77,3 +77,55 @@ func TestValidateMachineAppDir(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, appDir)
 	}
 }
+
+func TestReadBundleVersionFileAndSFXLimit(t *testing.T) {
+	dir := t.TempDir()
+
+	// >32-byte macOS preview version: accepted by ReadBundleVersionFile, rejected by ReadBundleVersion (32B SFX ceiling).
+	longPreview := "0.4.10-preview.20261212.abcdef123456"
+	if len(longPreview) <= 32 {
+		t.Fatalf("test fixture %q must exceed 32 bytes", longPreview)
+	}
+	longPath := filepath.Join(dir, "long-preview.json")
+	writeTestFile(t, longPath, "\xef\xbb\xbf"+`{"version":"`+longPreview+`","platform":"darwin-arm64"}`)
+	bv, err := ReadBundleVersionFile(longPath)
+	if err != nil {
+		t.Fatalf("ReadBundleVersionFile rejected >32B preview with BOM: %v", err)
+	}
+	if bv.Version != longPreview || bv.Platform != "darwin-arm64" {
+		t.Fatalf("got %+v, want version=%q platform=darwin-arm64", bv, longPreview)
+	}
+	if _, err := ReadBundleVersion(longPath); err == nil {
+		t.Fatalf("ReadBundleVersion must still enforce 32-byte Windows SFX ceiling for %q", longPreview)
+	}
+
+	// Exact 32-byte boundary with UTF-8 BOM: accepted by both.
+	exact32 := "0.4.10-preview.20261212.abcdef12"
+	if len(exact32) != 32 {
+		t.Fatalf("test fixture %q must be 32 bytes, got %d", exact32, len(exact32))
+	}
+	exactPath := filepath.Join(dir, "exact32.json")
+	writeTestFile(t, exactPath, "\xef\xbb\xbf"+`{"version":"`+exact32+`","platform":"win32-x64"}`)
+	if got, err := ReadBundleVersion(exactPath); err != nil || got.Version != exact32 {
+		t.Fatalf("ReadBundleVersion(exact32) = (%+v, %v), want version=%q", got, err, exact32)
+	}
+	if got, err := ReadBundleVersionFile(exactPath); err != nil || got.Version != exact32 {
+		t.Fatalf("ReadBundleVersionFile(exact32) = (%+v, %v), want version=%q", got, err, exact32)
+	}
+
+	// Empty / whitespace-only versions: rejected by both.
+	for name, body := range map[string]string{
+		"empty":      `{"version":""}`,
+		"whitespace": `{"version":"   "}`,
+		"missing":    `{"platform":"darwin-arm64"}`,
+	} {
+		p := filepath.Join(dir, name+".json")
+		writeTestFile(t, p, body)
+		if _, err := ReadBundleVersionFile(p); err == nil {
+			t.Fatalf("ReadBundleVersionFile(%s) expected error, got nil", name)
+		}
+		if _, err := ReadBundleVersion(p); err == nil {
+			t.Fatalf("ReadBundleVersion(%s) expected error, got nil", name)
+		}
+	}
+}

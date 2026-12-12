@@ -81,15 +81,33 @@ func MachineAppLayoutRoot(dir string) (string, bool) {
 	return root, true
 }
 
-// ReadBundleVersion reads and validates a zan-version.json file, tolerating a
-// leading UTF-8 BOM so state inspection, validation and Setup agree.
-func ReadBundleVersion(path string) (state.BundleVersion, error) {
+// ReadBundleVersionFile decodes a zan-version.json file, tolerating a leading
+// UTF-8 BOM, and verifies that it carries a non-empty version string. Unlike
+// ReadBundleVersion (used by Windows machine-install / SFX paths), it does not
+// impose the 32-byte ZANSFX02 trailer ceiling so longer preview versions on
+// macOS and user-mode installs are accepted.
+func ReadBundleVersionFile(path string) (state.BundleVersion, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return state.BundleVersion{}, err
 	}
 	var bv state.BundleVersion
 	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")), &bv); err != nil {
+		return state.BundleVersion{}, err
+	}
+	if strings.TrimSpace(bv.Version) == "" {
+		return state.BundleVersion{}, fmt.Errorf("empty version in %s", path)
+	}
+	return bv, nil
+}
+
+// ReadBundleVersion reads and validates a Windows machine/SFX zan-version.json
+// file, tolerating a leading UTF-8 BOM and enforcing installer.ValidateVersion
+// (including the 32-byte ZANSFX02 trailer ceiling) so state inspection,
+// validation and Setup agree.
+func ReadBundleVersion(path string) (state.BundleVersion, error) {
+	bv, err := ReadBundleVersionFile(path)
+	if err != nil {
 		return state.BundleVersion{}, err
 	}
 	if err := installer.ValidateVersion(bv.Version); err != nil {
