@@ -143,6 +143,7 @@ jobs:
             node --check engine/scripts/patch-manifest.mjs
             node --check engine/scripts/verify-m159-patches.mjs
             node --check engine/scripts/e2e-cdp-client.mjs
+            node --test engine/scripts/e2e-cdp-client.test.mjs
             node --check engine/scripts/e2e-ax-helper.mjs
             node --check engine/scripts/probe-window-group.mjs
             node --check engine/scripts/e2e-real-engine.mjs
