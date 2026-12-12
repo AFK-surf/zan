@@ -10,6 +10,7 @@ import time
 
 EXTRA_CC_SRCS = {
     "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
+    "peek_motion_policy_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
 WORKERS = 4
 # Builds the real updater with Go: a minute or more where no Go build cache was restored, so it never starts last.

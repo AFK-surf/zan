@@ -113,6 +113,7 @@ gate_dir = os.environ["GATE_DIR"]
 base_cxx = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", *san, f"-I{root}/engine/overlay"]
 extra_cc_srcs = {
     "profile_gate_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
+    "peek_motion_policy_test.cc": [f"{root}/engine/overlay/chrome/browser/ui/zan/zan_peek_motion_policy.cc"],
 }
 cc_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.cc"))
 py_tests = sorted(glob.glob(f"{root}/ui/scripts/*_test.py"))

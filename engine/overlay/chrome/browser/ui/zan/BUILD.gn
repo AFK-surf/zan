@@ -183,6 +183,8 @@ source_set("zan") {
     "zan_overlay_widget.h",
     "zan_peek_entry_points.cc",
     "zan_peek_entry_points.h",
+    "zan_peek_motion_policy.cc",
+    "zan_peek_motion_policy.h",
     "zan_peek_policy.h",
     "zan_peek_widget.cc",
     "zan_peek_widget.h",
