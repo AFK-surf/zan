@@ -439,9 +439,7 @@ pub fn shell_frame_icon_btn(
     disabled=disabled,
     fn(b : view::View, btn : headless::Button) -> Unit {
       let hover_t = shell_fade(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
-      // Active and disabled ease like the hover (Back / Forward turn on and off on nearly every navigation).
       let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
-      let dis_t = shell_fade(b, disabled)
       let _ = b
       .width(view::Live::Is(Some(SP_32)))
       .height(view::Live::Is(Some(SP_40)))
@@ -464,8 +462,11 @@ pub fn shell_frame_icon_btn(
           size=IC_MD,
           color_by=fn() {
             let d = model.dark()
-            let ink = shell_mix(shell_frame_ink_secondary(d), lg::surface_for(d).ink, act_t())
-            shell_mix(ink, lg::alpha(shell_frame_ink_tertiary(d), 0.55), dis_t())
+            if disabled() {
+              lg::alpha(shell_frame_ink_tertiary(d), 0.40)
+            } else {
+              shell_mix(shell_frame_ink_secondary(d), lg::surface_for(d).ink, act_t())
+            }
           },
         )
       })

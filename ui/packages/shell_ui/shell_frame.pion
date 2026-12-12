@@ -1897,6 +1897,7 @@ fn sidebar_plain_row(
   on_menu~ : Option[(view::View, view::Menu, Bool) -> Unit] = None,
   weight~ : Int = 400,
   secondary~ : Bool = false,
+  card~ : () -> Bool = fn() { false },
   edge~ : Double = SP_0,
   strong~ : () -> Bool = fn() { false },
   made~ : (view::View) -> Unit = fn(_v : view::View) { () },
@@ -1929,8 +1930,13 @@ fn sidebar_plain_row(
         .radius(view::Live::Is(SHELL_ROW_R))
         .ground(view::Live::By(fn() {
           let d = model.dark()
-          lg::over(lg::alpha(shell_wash_hover(d), hover_t()), lg::alpha(shell_wash_strong(d), strong_t()))
+          let hover_w = lg::over(lg::alpha(shell_wash_hover(d), hover_t()), lg::alpha(shell_wash_strong(d), strong_t()))
+          if card() { lg::over(shell_tab_selected(model), hover_w) } else { hover_w }
         }))
+        .shadow(view::Live::By(fn() {
+          if card() { shell_row_lift(model.dark()) } else { (0.0, 0.0, 0x00000000L) }
+        }))
+        .shadow_outside(view::Live::Is(true))
         // The keyboard ring goes round the drawn row, not the press area that reaches the window edge.
         shell_focus_ring(wash, fn() { btn.focus_shown() }, SHELL_ROW_R)
       })
@@ -1951,7 +1957,7 @@ fn sidebar_plain_row(
           in={tw}
           size={TX_ROW}
           weight={weight}
-          color_by=>{if secondary { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
+          color_by=>{if secondary && !card() { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
           text_by=>{label()}
         />.allow_ellipsis(view::Live::Is(true))
       })
@@ -2021,29 +2027,40 @@ fn build_address_capsule(
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .padding(view::Live::Is((SP_10, SP_0, SP_4, SP_0)))
         .gap(view::Live::Is(SP_10))
-        // Zen's identity icon: the site's own icon on a page that has one; a warning shield on plain http, a globe on
-        // the browser's own pages.
+        // Zen's identity icon: search magnifier when empty/no active tab, the site's own icon on HTTPS, a warning
+        // shield on plain HTTP, and a globe on real internal URLs (e.g. `chrome://settings/`).
         let sec_c = signals::computed(fn(_prev) -> OmniboxSecurity { model.omnibox_security() })
+        let addr_empty = signals::computed(fn(_prev) -> Bool {
+          model.active_tab_id() == "" || model.active_url().trim() == ""
+        })
         let _ = btn_v.box(fn(ic : view::View) -> Unit {
           let _ = ic.width(view::Live::Is(Some(SP_16))).height(view::Live::Is(Some(SP_16))).rigid().center()
-          ic.show(fn() { sec_c.get() is OmniboxSecurity::SecureHttps }, at_once=true, fn(fv : view::View) -> Unit {
+          ic.show(fn() { !addr_empty.get() && sec_c.get() is OmniboxSecurity::SecureHttps }, at_once=true, fn(fv : view::View) -> Unit {
             // (laid over its 16pt slot: a mark hung in the field's end, its own 4pt corner, not the field's)
             let _ = fv.over(view::Live::Is(true))
             let _ = shell_favicon_tile(fv, model.active_url, size=SP_16, scope_by=model.favicon_scope, alone=false, dark_by=model.dark)
           })
-          ic.show(fn() { !(sec_c.get() is OmniboxSecurity::SecureHttps) }, at_once=true, fn(gl : view::View) -> Unit {
+          ic.show(fn() { addr_empty.get() || !(sec_c.get() is OmniboxSecurity::SecureHttps) }, at_once=true, fn(gl : view::View) -> Unit {
             let _ = shell_icon_by(
               gl,
               fn() {
-                match sec_c.get() {
-                  OmniboxSecurity::InsecureHttp => ICON_SHIELD
-                  OmniboxSecurity::EditingSearch => ICON_SEARCH
-                  _ => ICON_GLOBE
+                if addr_empty.get() {
+                  ICON_SEARCH
+                } else {
+                  match sec_c.get() {
+                    OmniboxSecurity::InsecureHttp => ICON_SHIELD
+                    OmniboxSecurity::EditingSearch => ICON_SEARCH
+                    _ => ICON_GLOBE
+                  }
                 }
               },
               size=IC_MD,
               color_by=fn() {
-                if sec_c.get() is OmniboxSecurity::InsecureHttp { lg::surface_for(model.dark()).warning } else { shell_frame_ink_secondary(model.dark()) }
+                if !addr_empty.get() && sec_c.get() is OmniboxSecurity::InsecureHttp {
+                  lg::surface_for(model.dark()).warning
+                } else {
+                  shell_frame_ink_secondary(model.dark())
+                }
               },
             )
           })
@@ -2063,10 +2080,14 @@ fn build_address_capsule(
             in={tw}
             size={TX_ROW}
             weight={500}
-            color_by=>{shell_frame_ink(model.dark())}
+            color_by=>{if addr_empty.get() { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
             text_by=>{
-              let (h, rest) = shell_url_parts(model.active_url())
-              if h == "" { rest } else { h }
+              if addr_empty.get() {
+                "Search..."
+              } else {
+                let (h, rest) = shell_url_parts(model.active_url())
+                if h == "" { rest } else { h }
+              }
             }
           />
           shell_fade_overflow(tw, words)
@@ -2100,7 +2121,7 @@ fn build_address_capsule(
           )
           match h.on_site_info {
             Some(open) => {
-              let _ = acts.box(fn(si : view::View) -> Unit {
+              acts.show(fn() { model.active_tab_id() != "" }, at_once=true, fn(si : view::View) -> Unit {
                 let _ = si.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).rigid()
                 let slot : signals::Ref[Option[view::View]] = ui::ref_new(None)
                 let button = shell_capsule_btn(si, fn() { model.dark() }, fn() { "Site Controls" }, fn() {
@@ -2581,7 +2602,9 @@ fn build_sidebar_contents(
           out.push("t:" + t.id)
         }
       }
-      out.push("__div__")
+      if has_pinned() || dr.id.get() != "" || sidebar_today_clearable(model) {
+        out.push("__div__")
+      }
       out.push("__newtab__")
       for tid in (model.today_tab_ids)() {
         out.push("t:" + tid)
@@ -2863,7 +2886,15 @@ fn build_sidebar_contents(
             .fill()
             .height(view::Live::Is(Some(1.0)))
             .margin(view::Live::By(fn() { (15.0, SP_0, if clear_c.get() { 56.0 } else { 3.0 }, SP_0) }))
-            .ground(view::Live::By(fn() { if model.dark() { 0xFFFFFF1AL } else { 0x0000001AL } }))
+            .ground(view::Live::By(fn() {
+              if !has_pinned() && !clear_c.get() && dr.id.get() == "" {
+                0x00000000L
+              } else if model.dark() {
+                0xFFFFFF1AL
+              } else {
+                0x0000001AL
+              }
+            }))
           })
           build_today_clear(divider, model, emit, fn() { clear_c.get() })
           // A drop on the empty Pinned area (the upper half of the divider) pins the tab.
@@ -2873,14 +2904,23 @@ fn build_sidebar_contents(
           })
         })
       } else {
-        // Zen's New Tab (`#tabs-newtab-button`, at the top of the unpinned tabs): the dimmed ink, the 0.985 press.
+        // Zen's New Tab (`#tabs-newtab-button`, at the top of the unpinned tabs): raised primary card when the Space
+        // has no tabs at all, reverting to the quiet secondary row as soon as any tab exists.
+        let empty_space_c = signals::computed(fn(_prev) -> Bool {
+          model.active_tab_id() == "" &&
+          model.folders().length() == 0 &&
+          sidebar_pinned_tabs(model).length() == 0 &&
+          (model.today_tab_ids)().length() == 0
+        })
         sidebar_plain_row(
           row_host,
           model,
           fn() { "New Tab" },
           fn() { emit(ShellIntent::NewTab) },
           fn(lead : view::View) -> Unit {
-            let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() { shell_frame_ink_secondary(model.dark()) })
+            let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() {
+              if empty_space_c.get() { shell_frame_ink(model.dark()) } else { shell_frame_ink_secondary(model.dark()) }
+            })
           },
           made=fn(row : view::View) -> Unit {
             let _ = row.on_middle(fn(event) {
@@ -2890,6 +2930,7 @@ fn build_sidebar_contents(
             })
           },
           secondary=true,
+          card=fn() { empty_space_c.get() },
           edge=edge,
           sinks=true,
         )

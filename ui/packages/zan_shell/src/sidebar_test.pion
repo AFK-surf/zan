@@ -7333,6 +7333,113 @@ test "empty window state disables Back, Forward, and Reload and keeps Essentials
   })
 }
 
+test "empty state sidebar UI: Search placeholder, hidden Site Controls, no orphan divider, New Tab primary card, and Clear unclipped" {
+  with_zan_test_globals(fn() {
+    let has_hairline_between = fn(t : ui::Tester, top_y : Double, bot_y : Double) -> Bool {
+      for r in t.drawn_rects() {
+        let (_, y, w, h, c) = r
+        if (h - 1.0).abs() < 0.3 && w > 80.0 && y >= top_y && y <= bot_y && (c & 0xFFL) > 0L {
+          return true
+        }
+      }
+      false
+    }
+    let has_row_card = fn(t : ui::Tester, row_rect : (Double, Double, Double, Double)) -> Bool {
+      let (_, ry, _, rh) = row_rect
+      for r in t.drawn_rects() {
+        let (_, y, w, h, c) = r
+        if w > 180.0 && h >= 32.0 && h <= 38.0 && y >= ry - 1.0 && y + h <= ry + rh + 1.0 && (c & 0xFFL) >= 0x30L {
+          return true
+        }
+      }
+      false
+    }
+    for dark in [false, true] {
+      let dm = if dark { "true" } else { "false" }
+      let calls : Array[String] = []
+      let store = SidebarStore::new(889, fn(m, p) { calls.push(m + ":" + p) }, fn(_, _, _, _) { () })
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_sidebar_view(root, store) }, w=240.0, h=640.0, theme=lg::ui_theme)
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"win-emp-ui\",\"darkMode\":" + dm +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":-1,\"activeUrl\":\"\",\"canGoBack\":false,\"canGoForward\":false,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[]}",
+      ))
+      t.run_for(250.0)
+      // 1. Address bar shows Search... placeholder and hides Site Controls at rest and on hover.
+      debug_assert(t.find("Search...") is Some(_), "empty state address bar must show Search...")
+      debug_assert(t.query(view::Role::Button, label="Site Controls") is None, "empty state at rest must hide Site Controls")
+      // 2. No orphan divider and no 22pt gap between Work header and New Tab.
+      let work_r = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+      let nt_r = t.get(view::Role::Button, label="New Tab").rect
+      debug_assert(!has_hairline_between(t, work_r.1 + work_r.3 - 2.0, nt_r.1 + 2.0), "empty state must not draw an orphan divider hairline")
+      debug_assert((nt_r.1 - (work_r.1 + work_r.3)).abs() < 4.0, "empty state New Tab sits directly below Work header without a 22pt gap")
+      // 3. New Tab renders as a raised card in empty Space and passes contrast/shadow gates.
+      debug_assert(has_row_card(t, nt_r), "empty Space New Tab must render with primary card surface")
+      debug_assert(t.contrast_faults().length() == 0, "empty state contrast_faults == 0")
+      t.assert_shadow_clip(sigma=2.5, include_viewport=true, label=if dark { "empty-ui-dark" } else { "empty-ui-light" })
+      // Hovering sidebar in empty state keeps Site Controls hidden and zero orphan hairline.
+      t.move_to(120.0, 300.0)
+      t.run_for(250.0)
+      debug_assert(t.query(view::Role::Button, label="Site Controls") is None, "empty state hover must keep Site Controls hidden")
+      debug_assert(t.query(view::Role::Button, label="Clear Today tabs") is None, "empty state hover must not show Clear")
+      debug_assert(!has_hairline_between(t, work_r.1 + work_r.3 - 2.0, nt_r.1 + 2.0), "empty state hover must not draw an orphan divider")
+
+      // 4. Internal URL with active tab keeps URL display + Site Controls and reverts New Tab to quiet row.
+      t.move_to(400.0, 300.0)
+      t.run_for(250.0)
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"win-emp-ui\",\"darkMode\":" + dm +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"activeUrl\":\"chrome://settings/\",\"canGoBack\":false,\"canGoForward\":false,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Settings\",\"url\":\"chrome://settings/\",\"spaceId\":\"sp-work\"}]}",
+      ))
+      t.run_for(250.0)
+      debug_assert(t.find("Search...") is None && t.find("chrome:") is Some(_), "internal URL must display real URL rather than Search...")
+      let nt_with_tab = t.get(view::Role::Button, label="New Tab").rect
+      debug_assert(!has_row_card(t, nt_with_tab), "New Tab reverts to quiet row once Space has a tab")
+      t.move_to(120.0, 300.0)
+      t.run_for(250.0)
+      debug_assert(t.query(view::Role::Button, label="Site Controls") is Some(_), "active internal tab reveals Site Controls on hover")
+
+      // 5. Unpinned space with 2 Today tabs: no orphan hairline at rest; hover reveals unclipped Clear + Site Controls.
+      t.move_to(400.0, 300.0)
+      t.run_for(250.0)
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"win-emp-ui\",\"darkMode\":" + dm +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"canGoBack\":true,\"canGoForward\":false,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"sp-work\"},{\"id\":2,\"title\":\"Beta\",\"url\":\"https://example.org/\",\"spaceId\":\"sp-work\"}]}",
+      ))
+      t.run_for(250.0)
+      let work_u = t.get(view::Role::Button, label="Hide Pinned Tabs of Work").rect
+      let nt_u = t.get(view::Role::Button, label="New Tab").rect
+      debug_assert(!has_hairline_between(t, work_u.1 + work_u.3 - 2.0, nt_u.1 + 2.0), "unpinned Today space at rest must not draw orphan hairline")
+      t.move_to(120.0, 300.0)
+      t.run_for(250.0)
+      let clear_node = t.get(view::Role::Button, label="Clear Today tabs")
+      let (cx, cy, cw, ch) = clear_node.rect
+      let (sl, st, sr, sb) = t.seen_bounds_of(clear_node)
+      debug_assert(ch >= 21.5 && cx >= sl - 0.01 && cy >= st - 0.01 && cx + cw <= sr + 0.01 && cy + ch <= sb + 0.01, "Clear Today tabs must render whole and unclipped")
+      debug_assert(t.query(view::Role::Button, label="Site Controls") is Some(_), "unpinned Today space reveals Site Controls on hover")
+      debug_assert(t.contrast_faults().length() == 0, "unpinned Today hover contrast_faults == 0")
+
+      // 6. Pointer staying hovered over sidebar across empty -> single HTTPS tab must never replay 150ms acts fade-in
+      //    (0ms / 8ms / steady all pass contrast_faults == 0 in light and dark).
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"win-emp-ui\",\"darkMode\":" + dm +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":-1,\"activeUrl\":\"\",\"canGoBack\":false,\"canGoForward\":false,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[]}",
+      ))
+      t.run_for(250.0)
+      store.apply_snapshot(parse_snapshot_json(
+        "{\"windowId\":\"win-emp-ui\",\"darkMode\":" + dm +
+        ",\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"activeUrl\":\"https://example.com/\",\"canGoBack\":true,\"canGoForward\":false,\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"}],\"favorites\":[],\"folders\":[],\"tabs\":[{\"id\":1,\"title\":\"Alpha\",\"url\":\"https://example.com/\",\"spaceId\":\"sp-work\"}]}",
+      ))
+      t.draw()
+      debug_assert(t.contrast_faults().length() == 0, "hovered empty->tab 0ms contrast_faults: " + t.contrast_faults().join(","))
+      t.frame(ms=8.0)
+      debug_assert(t.contrast_faults().length() == 0, "hovered empty->tab 8ms contrast_faults: " + t.contrast_faults().join(","))
+      t.run_for(250.0)
+      debug_assert(t.contrast_faults().length() == 0, "hovered empty->tab steady contrast_faults: " + t.contrast_faults().join(","))
+      t.dispose()
+    }
+  })
+}
+
 test "Address panel tripo: own sites before engine suggestions, no case twins, one ArrowDown to the site, and its URL shown from the start" {
   with_zan_test_globals(fn() {
     let calls : Array[String] = []
