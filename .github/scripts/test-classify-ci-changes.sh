@@ -1050,11 +1050,11 @@ git -C "${RL}" -c user.name=t -c user.email=t@example.com commit -q -m base
 RL_BASE="$(git -C "${RL}" rev-parse HEAD)"
 git -C "${RL}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m group
 RL_HEAD="$(git -C "${RL}" rev-parse HEAD)"
-redlines() { # <want exit> <want args> <env...>
+redlines() { # <want exit: 0, or 1 for any failure> <want args> <env...>
   local want_rc="$1" want_args="$2" got rc=0
   shift 2
   got="$(cd "${RL}" && env -i PATH="${PATH}" HOME="${HOME}" "$@" bash -e "${WORK}/redlines-run.sh" 2>/dev/null)" || rc=$?
-  if [[ "${rc}" -ne "${want_rc}" ]] || { [[ "${want_rc}" -eq 0 ]] && [[ "${got}" != "${want_args}" ]]; }; then
+  if [[ "$(( rc != 0 ))" -ne "${want_rc}" ]] || { [[ "${want_rc}" -eq 0 ]] && [[ "${got}" != "${want_args}" ]]; }; then
     fail "pr-redlines.yml base for $*: exit ${rc} args '${got}', want exit ${want_rc} args '${want_args}'"
   fi
   PASS_COUNT=$((PASS_COUNT + 1))
@@ -1067,6 +1067,47 @@ redlines 0 "--require-base ${RL_BASE}" EVENT_NAME=pull_request PR_BASE_SHA="${RL
 redlines 0 "--require-base ${RL_BASE}" EVENT_NAME=push PUSH_BEFORE_SHA="${RL_BASE}"
 redlines 0 "--require-base HEAD~1" EVENT_NAME=push PUSH_BEFORE_SHA=0000000000000000000000000000000000000000
 redlines 1 "" EVENT_NAME=workflow_dispatch PR_BASE_SHA="${RL_BASE}"
+# a push that lands two commits (the queue merged a batch) is held like the merge group it came from; one commit is not
+git -C "${RL}" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "second pr of the batch"
+redlines 0 "--require-base --merge-group ${RL_BASE}" EVENT_NAME=push PUSH_BEFORE_SHA="${RL_BASE}"
+redlines 0 "--require-base ${RL_HEAD}" EVENT_NAME=push PUSH_BEFORE_SHA="${RL_HEAD}"
+redlines 1 "" EVENT_NAME=push PUSH_BEFORE_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+
+# the same against the real check-pr-budget.sh on a copy of this repository: a batch of two +700-line PRs pushed to
+# main passes (the per-PR cap is reported), one +1,400-line commit still fails it, and a .tsx in the batch fails
+RB="${WORK}/redlines-batch"
+rm -rf "${RB}"
+git clone -q --shared --no-checkout "${ROOT}" "${RB}"
+git -C "${RB}" checkout -q --detach "$(git -C "${ROOT}" rev-parse HEAD)"
+RB_BASE="$(git -C "${RB}" rev-parse HEAD)"
+rb_commit() { # <file> <lines> [message]
+  mkdir -p "${RB}/$(dirname -- "$1")"
+  seq 1 "$2" | sed 's/^/batch line /' >> "${RB}/$1"
+  git -C "${RB}" add -- "$1"
+  git -C "${RB}" -c user.name="Peng Xiao" -c user.email=pengxiao@outlook.com commit -q -m "${3:-batch}"
+}
+rb_run() { # <want exit> <name>
+  local rc=0
+  (cd "${RB}" && env -i PATH="${PATH}" HOME="${HOME}" EVENT_NAME=push PUSH_BEFORE_SHA="${RB_BASE}" \
+    bash -e "${WORK}/redlines-run.sh") > "${WORK}/redlines-batch.log" 2>&1 || rc=$?
+  if [[ "${rc}" -ne "$1" ]]; then
+    fail "pr-redlines.yml with check-pr-budget.sh ($2): exit ${rc}, want $1
+$(tail -5 "${WORK}/redlines-batch.log")"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+rb_commit docs/batch-a.txt 700 "first pr"
+rb_commit docs/batch-b.txt 700 "second pr"
+rb_run 0 "two +700-line PRs pushed together"
+grep -q '^NOTE: merge group diff (+1400 lines)' "${WORK}/redlines-batch.log" || fail "the batch push did not report the cap"
+git -C "${RB}" reset -q --hard "${RB_BASE}"
+rb_commit docs/batch-c.txt 1400 "one large pr"
+rb_run 1 "one +1,400-line commit"
+git -C "${RB}" reset -q --hard "${RB_BASE}"
+rb_commit docs/batch-a.txt 700 "first pr"
+rb_commit ui/sample.tsx 3 "second pr"
+rb_run 1 "a .tsx in the batch"
+grep -q 'zero-React red line violated' "${WORK}/redlines-batch.log" || fail "the batch .tsx was not refused as a red line"
 
 # 18. integration-required.py judged on toJSON(needs) as Actions hands it over: a due job must succeed, a job not due
 #     must be skipped, and a failed or malformed classification, a cancellation, a due job skipped, a job that ran
