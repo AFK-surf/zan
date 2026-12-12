@@ -2353,13 +2353,13 @@ fn sidebar_plain_row(
   leading : (view::View) -> Unit,
   on_menu~ : Option[(view::View, view::Menu, Bool) -> Unit] = None,
   weight~ : Int = 400,
-  secondary~ : Bool = false,
+  secondary_ink~ : Option[() -> Int64] = None,
   card~ : () -> Bool = fn() { false },
   edge~ : Double = SP_0,
   strong~ : () -> Bool = fn() { false },
   made~ : (view::View) -> Unit = fn(_v : view::View) { () },
   icon~ : Double = SP_16,
-  icon_in~ : Double = SP_10,
+  icon_in~ : () -> Double = fn() { SP_10 },
   gap~ : Double = SP_10,
   sinks~ : Bool = false,
 ) -> Unit {
@@ -2375,7 +2375,7 @@ fn sidebar_plain_row(
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .min_height(view::Live::Is(Some(SHELL_ROW_SLOT_H)))
-      .padding(view::Live::Is((edge + icon_in, SP_0, SP_8, SP_0)))
+      .padding(view::Live::By(fn() { (edge + icon_in(), SP_0, SP_8, SP_0) }))
       .gap(view::Live::Is(gap))
       if sinks {
         shell_press(fh, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
@@ -2414,7 +2414,16 @@ fn sidebar_plain_row(
           in={tw}
           size={TX_ROW}
           weight={weight}
-          color_by=>{if secondary && !card() { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
+          color_by=>{
+            if card() {
+              shell_frame_ink(model.dark())
+            } else {
+              match secondary_ink {
+                Some(ink) => ink()
+                None => shell_frame_ink(model.dark())
+              }
+            }
+          }
           text_by=>{label()}
         />.allow_ellipsis(view::Live::Is(true))
       })
@@ -2422,7 +2431,7 @@ fn sidebar_plain_row(
   )
 }
 
-///| The address field on the frame (Zen's sidebar `#urlbar`): a 36pt borderless field with 14pt corners on the frame's
+///| The address field on the frame (Zen's sidebar `#urlbar`): a 36pt borderless field with 8pt corners on the frame's
 ///| element wash (deeper while hovered), the site's icon and its bare host (13.75pt 500, faded out at its end).
 ///| Pressing it opens the command palette. While `revealed` holds (Zen's implicit hover: the pointer anywhere over the
 ///| sidebar, or the keys in the field) the page's two actions fade in at its end over 150ms: Copy URL for a page that
@@ -2433,6 +2442,8 @@ fn build_address_capsule(
   emit : (ShellIntent) -> Unit,
   hooks : Option[ShellHostHooks],
   revealed~ : () -> Bool = fn() { true },
+  sidebar_paper~ : () -> Bool = fn() { false },
+  windows_flyout~ : () -> Bool = fn() { false },
 ) -> Unit {
   let _ = parent.box(fn(cap : view::View) -> Unit {
     let controls_open = match hooks {
@@ -2456,11 +2467,11 @@ fn build_address_capsule(
     let _ = cap.box(fn(wash : view::View) -> Unit {
       let _ = wash
       .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
-      .radius(view::Live::Is(SHELL_ROW_R))
+      .radius(view::Live::Is(SP_8))
       .points(view::Live::Is(false))
       .ground(view::Live::By(fn() {
         let d = model.dark()
-        shell_mix_rgba(shell_wash(d), if d { 0xFFFFFF1AL } else { 0x00000014L }, hover_t())
+        shell_mix_rgba(sidebar_control_wash(d, sidebar_paper()), if d { 0xFFFFFF1AL } else { 0x00000014L }, hover_t())
       }))
     })
     match hooks {
@@ -2476,13 +2487,13 @@ fn build_address_capsule(
       fn(_e) -> Unit { emit(ShellIntent::OmniboxFocus) },
       fn(btn_v : view::View, btn : headless::Button) -> Unit {
         // The ring goes round the whole capsule (what a person sees as the address field).
-        shell_focus_ring(cap, fn() { btn.focus_shown() }, SHELL_ROW_R)
+        shell_focus_ring(cap, fn() { btn.focus_shown() }, SP_8)
         let _ = btn_v
         .fill()
         .height(view::Live::Is(Some(SHELL_ADDRESS_H)))
         .row(view::Live::Is(true))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .padding(view::Live::Is((SP_10, SP_0, SP_4, SP_0)))
+        .padding(view::Live::By(fn() { (if windows_flyout() { 7.0 } else { SP_10 }, SP_0, SP_4, SP_0) }))
         .gap(view::Live::Is(SP_10))
         // Zen's identity icon: search magnifier when empty/no active tab, the site's own icon on HTTPS, a warning
         // shield on plain HTTP, and a globe on real internal URLs (e.g. `chrome://settings/`).
@@ -2533,21 +2544,23 @@ fn build_address_capsule(
           .shrink(view::Live::Is(1.0))
           .clips(view::Live::Is(true))
           .lays_out_alone()
-          let words = <ui::Text
-            in={tw}
-            size={TX_ROW}
-            weight={500}
-            color_by=>{if addr_empty.get() { shell_frame_ink_secondary(model.dark()) } else { shell_frame_ink(model.dark()) }}
-            text_by=>{
-              if addr_empty.get() {
-                "Search..."
-              } else {
-                let (h, rest) = shell_url_parts(model.active_url())
-                if h == "" { rest } else { h }
+          tw.pick(fn() { addr_empty.get() }, at_once=true, fn(label : view::View, placeholder : Bool) -> Unit {
+            let words = <ui::Text
+              in={label}
+              size={TX_ROW}
+              weight={if placeholder { 400 } else { 500 }}
+              color_by=>{if placeholder { sidebar_dimmed_ink(model.dark(), sidebar_paper()) } else { shell_frame_ink(model.dark()) }}
+              text_by=>{
+                if placeholder {
+                  "Search..."
+                } else {
+                  let (h, rest) = shell_url_parts(model.active_url())
+                  if h == "" { rest } else { h }
+                }
               }
-            }
-          />
-          shell_fade_overflow(tw, words)
+            />
+            shell_fade_overflow(tw, words)
+          })
         })
         match hooks {
           Some(h) => match h.address_inline_slot {
@@ -2742,6 +2755,8 @@ fn build_sidebar_contents(
   top_trailing_slot~ : Option[(view::View) -> Unit] = None,
   top_trailing_reserved~ : Option[() -> Double] = None,
   hovered~ : () -> Bool = fn() { false },
+  sidebar_paper~ : () -> Bool = fn() { false },
+  windows_flyout~ : () -> Bool = fn() { false },
 ) -> Unit {
   // Tab drag state shared by every row of this sidebar. `edge`: the room between the window edge and the rows
   // that still takes their presses (the docked sidebar's inset; 0 in the drawer).
@@ -2775,7 +2790,7 @@ fn build_sidebar_contents(
   }
 
   // 2. Essentials (Zen's `.zen-essentials-container`): the columns Zen's grid takes (`shell_essentials_cols`), each
-  //    tile 46pt tall with 14pt corners, 8pt apart (Zen's 4pt gap and each tile's 2pt margin: here 4pt round each).
+  //    tile 46pt tall with 8pt corners, 8pt apart (Zen's 4pt gap and each tile's 2pt margin: here 4pt round each).
   sb.show(fn() { model.favorites().length() > 0 }, fn(fav_grid : view::View) -> Unit {
     dr.favs.v = Some(fav_grid)
     let drop_t = shell_fade(fav_grid, fn() { dr.id.get() != "" && dr.target.get() == proto::TAB_DROP_FAVORITES }, duration_ms=MO_KEY_MS)
@@ -2787,8 +2802,11 @@ fn build_sidebar_contents(
     .row(view::Live::Is(true))
     .wraps(view::Live::Is(Some(SP_0)))
     .rigid()
-    .margin(view::Live::Is((SP_0 - SP_4, SP_4, SP_0 - SP_4, SP_0)))
-    .radius(view::Live::Is(SHELL_ROW_R + SP_4))
+    .margin(view::Live::By(fn() {
+      let inset = if windows_flyout() { 3.0 } else { SP_0 }
+      (inset - SP_4, if windows_flyout() { 3.0 } else { SP_4 }, SP_0 - SP_4, SP_0)
+    }))
+    .radius(view::Live::Is(SP_8 + SP_4))
     .ground(view::Live::By(fn() { lg::alpha(shell_wash_hover(model.dark()), drop_t()) }))
     fav_grid.each(
       model.favorites,
@@ -2806,17 +2824,17 @@ fn build_sidebar_contents(
             // The open one is Zen's `essentials-favicon-bg` tile: the site's own color glowing 2pt round a plate.
             let act_t = shell_fade(tile, fn() { fav_sig.get().active }, duration_ms=MO_KEY_MS)
             let _ = tile.fill().height(view::Live::Is(Some(46.0))).center()
-            shell_focus_ring(tile, fn() { btn.focus_shown() }, SHELL_ROW_R)
+            shell_focus_ring(tile, fn() { btn.focus_shown() }, SP_8)
             shell_press(tile, fn() { btn.pressed() }, sink=MO_ROW_PRESS_SINK)
             let _ = tile.box(fn(wash : view::View) -> Unit {
               let _ = wash
               .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), Some(SP_0), Some(SP_0)))
-              .radius(view::Live::Is(SHELL_ROW_R))
+              .radius(view::Live::Is(SP_8))
               .points(view::Live::Is(false))
               .ground(view::Live::By(fn() {
                 let d = model.dark()
                 let h = hover_t()
-                let rest = shell_mix_rgba(shell_wash(d), if d { 0xFFFFFF33L } else { 0x0000001AL }, h)
+                let rest = shell_mix_rgba(sidebar_control_wash(d, sidebar_paper()), if d { 0xFFFFFF33L } else { 0x0000001AL }, h)
                 let a = act_t()
                 if a <= 0.0 {
                   rest
@@ -2913,7 +2931,7 @@ fn build_sidebar_contents(
   })
 
   // 2b. The Space's name over its pinned tabs (Zen's `.zen-current-workspace-indicator`): 44pt, 17pt in from the
-  //     window edge, 13pt semibold in the dimmed ink. A press folds the pinned tabs and folders away and back (Zen's
+  //     window edge, 13pt in the dimmed ink. A press folds the pinned tabs and folders away and back (Zen's
   //     collapsed pinned tabs: a chevron says which while it is hovered or folded, the name making way for it); a
   //     right-click opens the Space's settings.
   let pinned_folded = signals::signal(false)
@@ -2934,7 +2952,7 @@ fn build_sidebar_contents(
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .height(view::Live::Is(Some(44.0)))
       .rigid()
-      .padding(view::Live::Is((9.0, SP_0, SP_8, SP_0)))
+      .padding(view::Live::By(fn() { (if windows_flyout() { SP_12 } else { 9.0 }, SP_0, SP_8, SP_0) }))
       let _ = h.box(fn(wash : view::View) -> Unit {
         let _ = wash
         .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_4), Some(SP_0), Some(SP_4)))
@@ -2944,9 +2962,9 @@ fn build_sidebar_contents(
         shell_focus_ring(wash, fn() { btn.focus_shown() }, SHELL_ROW_R)
       })
       let _ = h.box(fn(chev : view::View) -> Unit {
-        let _ = chev.over(view::Live::Is(true), edges=(Some(9.0), Some(14.0), None, None)).alpha(view::Live::By(chev_t))
+        let _ = chev.over(view::Live::Is(true), edges=(Some(9.0), Some(14.0), None, None)).offset(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0) })).alpha(view::Live::By(chev_t))
         let _ = shell_icon_by(chev, fn() { if pinned_folded.get() { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN } }, size=IC_MD, color_by=fn() {
-          shell_frame_ink_secondary(model.dark())
+          sidebar_dimmed_ink(model.dark(), sidebar_paper())
         })
       })
       let _ = h.box(fn(nw : view::View) -> Unit {
@@ -2955,9 +2973,9 @@ fn build_sidebar_contents(
         let _ = <ui::Text
           in={nw}
           size={TX_BODY}
-          weight={600}
+          weight={500}
           lines={1}
-          color_by=>{shell_frame_ink_secondary(model.dark())}
+          color_by=>{sidebar_dimmed_ink(model.dark(), sidebar_paper())}
           text_by=>{shell_space_name(model)}
         />.allow_ellipsis(view::Live::Is(true))
       })
@@ -3431,7 +3449,7 @@ fn build_sidebar_contents(
           }),
           weight=600,
           icon=28.0,
-          icon_in=SP_2,
+          icon_in=fn() { SP_2 },
           gap=SP_4,
         )
       } else if shape == 4 {
@@ -3494,7 +3512,7 @@ fn build_sidebar_contents(
           fn() { emit(ShellIntent::NewTab) },
           fn(lead : view::View) -> Unit {
             let _ = shell_icon(lead, ICON_PLUS, size=IC_MD, color_by=fn() {
-              if empty_space_c.get() { shell_frame_ink(model.dark()) } else { shell_frame_ink_secondary(model.dark()) }
+              if empty_space_c.get() { shell_frame_ink(model.dark()) } else { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }
             })
           },
           made=fn(row : view::View) -> Unit {
@@ -3504,9 +3522,11 @@ fn build_sidebar_contents(
               }
             })
           },
-          secondary=true,
+          secondary_ink=Some(fn() { sidebar_dimmed_ink(model.dark(), sidebar_paper()) }),
           card=fn() { empty_space_c.get() },
           edge=edge,
+          icon_in=fn() { if windows_flyout() { 13.0 } else { SP_10 } },
+          gap=9.0,
           sinks=true,
         )
       }
@@ -4111,6 +4131,8 @@ pub fn build_embedded_sidebar(
 ) -> Unit {
   let model = shell_model_with_space_mode(model)
   let tabs_scroll = view::Scroll::new()
+  let windows_flyout = fn() { ui::platform() == 3 && !(model.dock)().sidebar_open }
+  let toolbar_height = fn() { if windows_flyout() { 36.0 } else { SHELL_TOP_ROW_H } }
   let frame_built : signals::Ref[Bool] = ui::ref_new(false)
   let eff_leading_inset = fn() -> Double {
     match leading_inset {
@@ -4126,20 +4148,18 @@ pub fn build_embedded_sidebar(
     None => fn() { SHELL_DOCKED_TRAILING_INSET }
   }
   let eff_top_inset = fn() -> Double {
-    match top_inset {
-      Some(f) => {
-        let v = f()
-        if v > 0.0 { v } else { 0.0 }
-      }
-      None => SP_0
-    }
+    let native = match top_inset { Some(f) => f(); None => SP_0 }
+    let minimum = if windows_flyout() { SP_8 } else { SP_0 }
+    if native > minimum { native } else { minimum }
   }
 
   lg::provide_dark_by(root, fn() { Some((model.dark)()) })
 
   let frame_stops = shell_frame_stops_shown(root, model, fn() { frame_built.v })
   let _ = root.ground(view::Live::By(fn() { frame_stops()[0] })).fill()
-  build_space_theme_ground(root, model, stops_by=frame_stops)
+  let paper = signals::computed(fn(_) -> Bool { shell_space_uses_sidebar_paper(model) })
+  let sidebar_paper = fn() { paper.get() }
+  build_space_theme_ground(root, model, stops_by=frame_stops, sidebar_paper=sidebar_paper)
 
   let _ = root.box(fn(sb : view::View) -> Unit {
     // (8pt from the window edge to every row, as Zen's 6pt toolbox padding and 2pt tab margin; 2pt on the page side,
@@ -4158,7 +4178,7 @@ pub fn build_embedded_sidebar(
     let _ = sb.box(fn(top : view::View) -> Unit {
       let _ = top
       .row(view::Live::Is(true))
-      .height(view::Live::Is(Some(SHELL_TOP_ROW_H)))
+      .height(view::Live::By(fn() { Some(toolbar_height()) }))
       .margin(view::Live::Is((SP_0, SP_0, SP_0, SP_4)))
       .shrink(view::Live::Is(0.0))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -4186,7 +4206,7 @@ pub fn build_embedded_sidebar(
         .grow(view::Live::Is(1.0))
         .basis(view::Live::Is(Some(0.0)))
         .min_width(view::Live::Is(Some(0.0)))
-        .height(view::Live::Is(Some(SHELL_TOP_ROW_H)))
+        .height(view::Live::By(fn() { Some(toolbar_height()) }))
         match on_drag_rect {
           Some(report_drag) => {
             let extra_right = match top_trailing_reserved {
@@ -4200,9 +4220,9 @@ pub fn build_embedded_sidebar(
             spacer.reacts(fn() {
               let buttons = extra_right()
               let trailing = eff_trailing_inset() + (if buttons > 0.0 { buttons } else { 0.0 })
-              ((root.window_w(), eff_leading_inset(), eff_top_inset(), trailing), extra_left())
-            }, fn(state : ((Double, Double, Double, Double), Double)) -> Unit {
-              let (quad, ext_l) = state
+              ((root.window_w(), eff_leading_inset(), eff_top_inset(), trailing), extra_left(), toolbar_height())
+            }, fn(state : ((Double, Double, Double, Double), Double, Double)) -> Unit {
+              let (quad, ext_l, row_h) = state
               let (ww, inset, top_y, ext_r) = quad
               let eff_w = if ww > 0.0 { ww } else { 240.0 }
               let lead = if inset > SP_8 { inset } else { SP_8 }
@@ -4210,7 +4230,7 @@ pub fn build_embedded_sidebar(
               let rx = lead + (if ext_l > 0.0 { ext_l } else { 0.0 }) + SP_32
               let reserved_right = SP_32 * 3.0 + ext_r
               let rw = if eff_w > rx + reserved_right { eff_w - rx - reserved_right } else { 0.0 }
-              report_drag(rx, top_y, rw, SHELL_TOP_ROW_H)
+              report_drag(rx, top_y, rw, row_h)
             })
           }
           None => ()
@@ -4267,10 +4287,13 @@ pub fn build_embedded_sidebar(
         bar_trailing_slot=bar_trailing_slot,
         bar_reserved=bar_reserved,
         hovered=fn() { sb_hovered.get() },
+        sidebar_paper=sidebar_paper,
+        windows_flyout=windows_flyout,
         address=Some(fn(p : view::View) -> Unit {
           p.show(addr_visible, at_once=true, fn(row : view::View) -> Unit {
-            let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H))).margin(view::Live::Is((SP_0, SP_0, SP_0, 1.0)))
-            build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() })
+            let _ = row.row(view::Live::Is(true)).rigid().height(view::Live::Is(Some(SHELL_ADDRESS_H)))
+            .margin(view::Live::By(fn() { (if windows_flyout() { 3.0 } else { SP_0 }, SP_0, SP_0, 1.0) }))
+            build_address_capsule(row, model, emit, hooks, revealed=fn() { sb_hovered.get() }, sidebar_paper=sidebar_paper, windows_flyout=windows_flyout)
           })
         }),
       )

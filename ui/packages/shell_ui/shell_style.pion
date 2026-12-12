@@ -179,6 +179,18 @@ pub fn shell_wash(dark : Bool) -> Int64 {
   if dark { 0xE1E5EA22L } else { 0x0E161E12L }
 }
 
+///| The default Paper sidebar's 7% tinted ink wash leaves the paper texture visible.
+fn sidebar_control_wash(dark : Bool, paper : Bool) -> Int64 {
+  if paper && !dark { 0x221D1712L } else { shell_wash(dark) }
+}
+
+///| Zen uses 63% effective toolbar ink for the workspace and New Tab labels.
+///| Paper's dimmed ink uses 70% to retain 4.5:1 over the darkest grain and wash.
+fn sidebar_dimmed_ink(dark : Bool, paper : Bool) -> Int64 {
+  if !paper { return shell_frame_ink_secondary(dark) }
+  if dark { 0xF5EDE4B3L } else { 0x241B12B3L }
+}
+
 ///| Ink of words on the frame (tab titles, the address, folder names): Zen's toolbar ink, 0.9 of its color.
 pub fn shell_frame_ink(dark : Bool) -> Int64 {
   if dark { 0xE1E5EAE6L } else { 0x0E161EE6L }

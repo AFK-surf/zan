@@ -1,7 +1,7 @@
 ///| Space themes on the window frame, and the theme editor (Arc's Space theme picker in Shell 3 style).
 ///|
 ///| Frame: one color point paints the frame flat (exactly the old accent tint at the default intensity); two or
-///| three paint a soft gradient, built from solid layers under `View::fades` (Invar has no gradient primitive).
+///| three paint a soft gradient, built from solid layers under `View::fades`. The default sidebar Paper has its own gradient.
 ///| Intensity scales how much of the theme mixes into the paper / graphite, held back where it would cost the
 ///| sidebar inks their 4.5:1 contrast. Grain is a tiled noise picture over the frame, under the page card; its
 ///| strength is the layer's opacity, so moving the grain slider never lays anything out again. A Space set to
@@ -16,6 +16,7 @@
 ///| every close a person makes from it); a handle being added or removed is 0.9 and a fade over ST_POINT_MS; under
 ///| reduced motion they only fade.
 
+import "color"
 import "dmath"
 import "headless"
 import "lg"
@@ -44,6 +45,9 @@ let ST_POINT_MS : Double = 150.0
 let ST_KEY_COMMIT_MS : Double = 250.0
 let ST_KEY_STEP : Double = 0.02
 let ST_GRAIN_KEY : String = "fv-space-theme-grain"
+let ST_PAPER_GRAIN_KEY : String = "zan-sidebar-paper-grain"
+let ST_PAPER_GRAIN_TILE : Double = 155.0
+let ST_PAPER_GRAIN_MAX_ALPHA : Int64 = 21L
 ///| Strongest the grain layer is drawn (grain 1.0): a texture under the inks, never a pattern over them.
 let ST_GRAIN_MAX_ALPHA : Double = 0.5
 let ST_RING : Double = 3.0 // SP_6 / 2: the handle's white ring, the wave's stroke, a dial tick
@@ -88,6 +92,21 @@ fn st_theme_of_item(it : ShellSpaceItem) -> proto::SpaceTheme {
   } else {
     it.theme
   }
+}
+
+///| Paper without explicit theme points uses the default sidebar material.
+fn shell_space_uses_sidebar_paper(model : ShellModel) -> Bool {
+  let sid = model.active_space_id()
+  if space_theme_preview.get() is Some((psid, t)) && psid == sid && !t.is_unset() {
+    return false
+  }
+  if space_theme_draft.get() is Some(t) && !t.is_unset() { return false }
+  let (x, y) = proto::paper_theme_spot
+  let paper = proto::space_theme_point_at(x, y).rgba
+  for item in model.spaces() {
+    if item.id == sid { return item.theme.is_unset() && item.accent_rgba == paper }
+  }
+  false
 }
 
 ///| The active Space's theme as drawn now: the preview while it is being edited, else its own (an accent-only
@@ -291,7 +310,9 @@ pub fn shell_space_frame_base(model : ShellModel) -> Int64 {
 // ============================================================================
 
 let st_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
-let st_grain_hook : signals::Ref[Int] = signals::ref_new(-1)
+let st_paper_grain_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
+let st_paper_light_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
+let st_paper_dark_png : signals::Ref[Option[Bytes]] = signals::ref_new(None)
 
 ///| The grain tile's PNG, made once: sparse speckles, dark and light, at low opacity.
 fn st_grain_bytes() -> Bytes {
@@ -326,34 +347,111 @@ fn st_grain_bytes() -> Bytes {
   }
 }
 
-fn st_grain_register() -> Unit {
-  if ui::image_bytes_for(ST_GRAIN_KEY).is_none() {
-    ui::add_image(ST_GRAIN_KEY, st_grain_bytes())
+///| Fixed black noise at the Windows reference's 150% density. Its low mean
+///| preserves the warm highlights while the per-pixel alpha gives the paper texture.
+fn st_paper_grain_bytes() -> Bytes {
+  if st_paper_grain_png.v is Some(png) { return png }
+  let size = 232
+  let rgba = FixedArray::make(size * size * 4, 0 as Byte)
+  let mut state = 0x396F7A19L
+  for i in 0..<(size * size) {
+    state = state ^ ((state << 13) & 0xFFFFFFFFL)
+    state = state ^ (state >> 17)
+    state = state ^ ((state << 5) & 0xFFFFFFFFL)
+    if (state & 0xFFL) < 80L {
+      let alpha = ST_PAPER_GRAIN_MAX_ALPHA - ((state >> 8) & 0x3L)
+      rgba[i * 4 + 3] = alpha.to_int().to_byte()
+    }
   }
+  let png = pixels::png(size, size, rgba)
+  st_paper_grain_png.v = Some(png)
+  png
 }
 
-///| Makes the grain tile ahead of its first use (the editor calls it as it opens, so the first grain move does not
-///| wait on it).
+///| Prepares the Space editor's grain before the first move of its slider.
 pub fn shell_grain_prepare() -> Unit {
   let _ = st_grain_bytes()
 }
 
-///| The grain tile's image key. Registered now, and again before any frame that finds it gone (a host may reset
-///| its pictures, as the offscreen renderer does after building the tree): one map lookup a frame, only while the
-///| grain layer is mounted (`st_grain_release` as it goes).
-fn st_grain_image() -> String {
-  st_grain_register()
-  // Registered anew on each mount (a host or test that cleared its hooks leaves a stale id: removing it is a no-op).
-  st_grain_release()
-  st_grain_hook.v = ui::on_before_frame(st_grain_register)
-  ST_GRAIN_KEY
+fn st_grain_tiles(
+  gr : view::View,
+  size : () -> (Double, Double),
+  alpha : () -> Double,
+  paper~ : Bool = false,
+) -> Unit {
+  let key = if paper { ST_PAPER_GRAIN_KEY } else { ST_GRAIN_KEY }
+  let tile_size = if paper { ST_PAPER_GRAIN_TILE } else { ST_GRAIN_TILE }
+  let image = if paper { st_paper_grain_bytes } else { st_grain_bytes }
+  let register = fn() {
+    if !ui::has_image(key) { ui::add_image(key, image()) }
+  }
+  register()
+  let hook = ui::on_before_frame(register)
+  let _ = gr.owns(fn() { ui::remove_before_frame(hook) })
+  let _ = gr
+  .over(view::Live::Is(true))
+  .clips(view::Live::Is(true))
+  .points(view::Live::Is(false))
+  .alpha(view::Live::By(alpha))
+  gr.each(
+    fn() -> Array[(Int, Int)] {
+      let (w, h) = size()
+      let cols = (w / tile_size).ceil().to_int()
+      let rows = (h / tile_size).ceil().to_int()
+      let out : Array[(Int, Int)] = []
+      for row in 0..<rows {
+        for col in 0..<cols { out.push((col, row)) }
+      }
+      out
+    },
+    fn(at : (Int, Int)) -> String { "\{at.0}:\{at.1}" },
+    fn(tile : view::View, at : signals::Signal[(Int, Int)]) -> Unit {
+      let (col, row) = at.untracked()
+      let _ = tile
+      .over_xy(col.to_double() * tile_size, row.to_double() * tile_size)
+      .width(view::Live::Is(Some(tile_size)))
+      .height(view::Live::Is(Some(tile_size)))
+      .points(view::Live::Is(false))
+      .image(view::Live::Is(Some((key, "", 0))))
+    },
+    at_once=true,
+  )
 }
 
-fn st_grain_release() -> Unit {
-  if st_grain_hook.v >= 0 {
-    ui::remove_before_frame(st_grain_hook.v)
-    st_grain_hook.v = -1
+///| The light palette is fitted before the noise layer. In dark appearance the
+///| warm tint fades into neutral charcoal, following the dark underlay.
+fn sidebar_paper_colors(dark : Bool) -> (Int64, Int64) {
+  if dark { (0x392F2BFFL, 0x191919FFL) } else { (0xF9DDC1FFL, 0xD5EAFFFFL) }
+}
+
+fn sidebar_paper_png(dark : Bool) -> Bytes {
+  let cache = if dark { st_paper_dark_png } else { st_paper_light_png }
+  if cache.v is Some(png) { return png }
+  let (warm, cool) = sidebar_paper_colors(dark)
+  let stops : Array[Int64] = []
+  for i in 0..<12 {
+    let t = dmath::min(1.0, i.to_double() / (11.0 * 0.75))
+    stops.push(color::mix_rgba_oklab(cool, t, warm))
   }
+  let w = 80
+  let h = 160
+  let rgba = FixedArray::make(w * h * 4, 255 as Byte)
+  for y in 0..<h {
+    for x in 0..<w {
+      // Project the 465 × 1056 crop into the reference 1630 × 1056 window's gradient span.
+      let t = dmath::max(0.0, x.to_double() / 79.0 * 0.24255 + y.to_double() / 159.0 * 0.23119 - 0.04071)
+      let stop = t * 11.0
+      let i = stop.to_int()
+      let rgb = shell_mix(stops[i], stops[i + 1], stop - i.to_double())
+      let at = (y * w + x) * 4
+      rgba[at] = ((rgb >> 24) & 255L).to_int().to_byte()
+      rgba[at + 1] = ((rgb >> 16) & 255L).to_int().to_byte()
+      rgba[at + 2] = ((rgb >> 8) & 255L).to_int().to_byte()
+    }
+  }
+  let png = pixels::png(w, h, rgba)
+  cache.v = Some(png)
+  png
 }
 
 ///| How strong the grain layer is drawn for a grain setting (0..1): at most ST_GRAIN_MAX_ALPHA.
@@ -364,8 +462,13 @@ pub fn shell_grain_alpha(grain : Double) -> Double {
 
 ///| Mounts the theme's gradient and grain under everything else on the frame root (call it right after the root's
 ///| ground, before any other child): solid layers faded across the window paint the extra stops, and the grain is a
-///| wrap of noise tiles. Both are placed once per window size; colors and strengths only repaint.
-pub fn build_space_theme_ground(root : view::View, model : ShellModel, stops_by? : () -> Array[Int64]) -> Unit {
+///| grid of noise tiles clipped to the frame. Both are placed once per window size; colors and strengths only repaint.
+pub fn build_space_theme_ground(
+  root : view::View,
+  model : ShellModel,
+  stops_by? : () -> Array[Int64],
+  sidebar_paper~ : () -> Bool = fn() { false },
+) -> Unit {
   let stops = match stops_by {
     Some(f) => f
     None => fn() -> Array[Int64] { shell_space_frame_stops(model) }
@@ -408,47 +511,28 @@ pub fn build_space_theme_ground(root : view::View, model : ShellModel, stops_by?
         }))
       })
     })
-    // Grain: tiles of one noise picture; the slider moves only the layer's opacity. A Space switch eases it with
-    // the frame tint (MO_KEY_MS on `shell_ease`), so the grain never jumps while the colors fade; a live edit in
-    // the theme editor moves it at once.
-    let grain_a = shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=shell_space_theme_editing)
-    layer.show(fn() { grain_a() > 0.0 }, fn(gr : view::View) -> Unit {
-      let key = st_grain_image()
-      let _ = gr.on_leaving(st_grain_release)
-      let _ = gr
+    layer.show(sidebar_paper, at_once=true, fn(paper : view::View) -> Unit {
+      let key = fn(dark : Bool) { if dark { "zan-sidebar-paper-dark" } else { "zan-sidebar-paper-light" } }
+      let register = fn() {
+        let dark = model.dark()
+        let k = key(dark)
+        if !ui::has_image(k) { ui::add_image(k, sidebar_paper_png(dark)) }
+      }
+      paper.reacts(model.dark, fn(_dark : Bool) { register() })
+      let hook = ui::on_before_frame(register)
+      let _ = paper.owns(fn() { ui::remove_before_frame(hook) })
+      let _ = paper
       .over(view::Live::Is(true))
       .points(view::Live::Is(false))
-      .row(view::Live::Is(true))
-      .wrap_on()
-      .alpha(view::Live::By(grain_a))
-      let tiles = fn() -> Int {
-        let (w, h) = size()
-        let cols = (w / ST_GRAIN_TILE).ceil().to_int() + 1
-        let rows = (h / ST_GRAIN_TILE).ceil().to_int() + 1
-        let n = cols * rows
-        if n < 1 { 1 } else { n }
-      }
-      gr.each(
-        fn() -> Array[Int] {
-          let out : Array[Int] = []
-          let n = tiles()
-          let mut i = 0
-          while i < n {
-            out.push(i)
-            i += 1
-          }
-          out
-        },
-        fn(k : Int) -> String { k.to_string() },
-        fn(tile : view::View, _k : signals::Signal[Int]) -> Unit {
-          let _ = tile
-          .width(view::Live::Is(Some(ST_GRAIN_TILE)))
-          .height(view::Live::Is(Some(ST_GRAIN_TILE)))
-          .shrink(view::Live::Is(0.0))
-          .points(view::Live::Is(false))
-          .image(view::Live::Is(Some((key, "", 0))))
-        },
-      )
+      .image(view::Live::By(fn() { Some((key(model.dark()), "", 0)) }))
+      let _ = paper.box(fn(grain : view::View) {
+        st_grain_tiles(grain, size, fn() { 1.0 }, paper=true)
+      })
+    })
+    // The custom Space's own grain strength follows its settings.
+    let grain_a = shell_follow(layer, fn() { shell_grain_alpha(shell_space_theme(model).grain) }, instant=shell_space_theme_editing)
+    layer.show(fn() { grain_a() > 0.0 }, fn(gr : view::View) {
+      st_grain_tiles(gr, size, grain_a)
     })
   })
 }
