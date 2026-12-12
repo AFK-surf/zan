@@ -5,6 +5,9 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
+  # The merge queue builds each queued group on the main it would land on; Integration Required judges that result.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -25,6 +28,7 @@ jobs:
       ui: ${{ steps.filter.outputs.ui }}
       browser: ${{ steps.filter.outputs.browser }}
       leak_long: ${{ steps.filter.outputs.leak_long }}
+      sidebar_cold: ${{ steps.filter.outputs.sidebar_cold }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,7 +43,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
         run: bash .github/scripts/classify-ci-changes.sh
 
   updater:
@@ -1176,3 +1181,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-ui-pion-cas-v2-${WIN_TC_ID}-"
+
+  sidebar-cold-inputs:
+    # review.py's cold() materializes the pinned Chromium files the patch applier's one input list names and applies
+    # the patches to them; a file the applier reads that the list misses (2d4a07c's read-only probe sources) fails here.
+    name: Sidebar Review Cold Inputs
+    needs: changes
+    if: needs.changes.outputs.sidebar_cold == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Offline cold input tests
+        run: python3 -I -B ui/scripts/tests/sidebar-review/cold_inputs_test.py
+
+      - name: Cold-apply the patches to the pinned Chromium inputs
+        run: python3 -I -B ui/scripts/tests/sidebar-review/review.py --mode cold-inputs --repo . --head HEAD --out "$RUNNER_TEMP/sidebar-cold-inputs"
+
+  integration-required:
+    # The one check the main ruleset requires of this workflow. It always runs: it passes only when the classification
+    # succeeded, every job it switched on succeeded, and every other job was skipped as planned
+    # (.github/scripts/integration-required.py, held to this file by test-classify-ci-changes.sh).
+    name: Integration Required
+    needs: [changes, updater, updater-win, win-installer-smoke, native-ui, native-ui-win, sidebar-cold-inputs]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Judge the jobs against the classification
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: python3 -I -B .github/scripts/integration-required.py

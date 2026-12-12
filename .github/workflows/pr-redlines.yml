@@ -3,10 +3,14 @@ name: PR Red-Line & Patch Budget Gate
 # Unconditional on every PR and push to main (intentionally no path filter)
 # so changes anywhere in the repository (e.g. stray `.tsx`/`.jsx`, `shell/`, or
 # workflow edits) can never bypass zero-React/WebUI and <= 33 patch-budget checks.
+# In the merge queue it checks the queued group as it would land on main (merge_group.base_sha..head_sha); the
+# per-PR rules (the single-domain diff cap) stay with the pull request itself.
 on:
   pull_request:
   push:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -31,15 +35,36 @@ jobs:
 
       - name: Enforce zero-React/WebUI red lines & <= 33 patch budget
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
-          if [ -n "${PR_BASE_SHA}" ]; then
-            BASE_REF="${PR_BASE_SHA}"
-          elif [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
-            BASE_REF="${PUSH_BEFORE_SHA}"
-          else
-            BASE_REF="HEAD~1"
-          fi
-          bash ui/scripts/check-pr-budget.sh --require-base "${BASE_REF}"
+          MODE_ARGS=()
+          case "${EVENT_NAME}" in
+            pull_request)
+              BASE_REF="${PR_BASE_SHA}"
+              ;;
+            merge_group)
+              BASE_REF="${MERGE_GROUP_BASE_SHA}"
+              if [ -z "${BASE_REF}" ] || [ "$(git rev-parse HEAD)" != "${MERGE_GROUP_HEAD_SHA}" ]; then
+                echo "ERROR: merge_group base '${BASE_REF}' missing, or HEAD is not merge_group.head_sha '${MERGE_GROUP_HEAD_SHA}'" >&2
+                exit 1
+              fi
+              MODE_ARGS=(--merge-group)
+              ;;
+            push)
+              if [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+                BASE_REF="${PUSH_BEFORE_SHA}"
+              else
+                BASE_REF="HEAD~1"
+              fi
+              ;;
+            *)
+              echo "ERROR: no diff base for event '${EVENT_NAME}'" >&2
+              exit 1
+              ;;
+          esac
+          bash ui/scripts/check-pr-budget.sh --require-base "${MODE_ARGS[@]}" "${BASE_REF}"

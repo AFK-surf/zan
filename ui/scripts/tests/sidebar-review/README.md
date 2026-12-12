@@ -17,6 +17,7 @@ python3 -I "$KIT/review.py" --repo . --mode presentation --base 5e0c190 --head 2
 - **presentation** 逐帧检查浮出卡片标志、快照里实发的字段与绘制留白，并把两份 host 记录交叉投给两份 UI，验证两个混装方向。给声明展示态但不改宽度的 PR 使用。
 - **geometry** 对照两版固定态全程，检查悬浮及钉住各帧的选中行宽、稳定宽度和受限窗口末帧，另核查真实横向分配和固定拖动。给 B2 使用。
 - **drag** 在 geometry 基础上加失捕获、退场、RTL、移动屏幕原点及绝对调宽 RPC。固定事件始终与基线对拍。父版若已有未解决的 pin 抖动，summary 会分别列出几何和输入失败。
+- **cold-inputs** 只把 `--head` 冷打到输入清单列出的固定 Chromium 文件上（`cold_inputs.mjs`：补丁目标加补丁器引用的只读源码，如 `childProbeSources`），不需要 `--base` 和 Invar。CI 的 Sidebar Review Cold Inputs 跑这一项和 `cold_inputs_test.py`。
 - Chromium 源码可为本地 Git 仓（按清单 commit 读对象），也可为可信的同版本干净文件快照；省略路径时按清单中的 Chromium commit 从 Gitiles 取所需文件。Invar 路径校验钉住的 Git SHA。宿主符号或 Pion 接口改名后，需更新对应抽取器；工具保留生成的 C++ 供逐行核对。
 
 ### 读取结果
