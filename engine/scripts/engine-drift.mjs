@@ -21,9 +21,16 @@ import { fileURLToPath } from "node:url";
 import { PLATFORMS, checkArtifact, checkRebinding, checkRecord, engineDrift, ensureCommit, showAt } from "./engine-build-id.mjs";
 
 const args = process.argv.slice(2);
+const VALUED = ["--head", "--platform", "--manifest", "--baseline"];
+for (const [i, a] of args.entries()) {
+  if (VALUED.includes(a) && (i + 1 >= args.length || args[i + 1].startsWith("--"))) {
+    console.error(`${a} needs a value`);
+    process.exit(2);
+  }
+}
 function flag(name, fallback) {
   const i = args.indexOf(name);
-  return i >= 0 && i + 1 < args.length ? args[i + 1] : fallback;
+  return i >= 0 ? args[i + 1] : fallback;
 }
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const manifestPath = path.resolve(repo, flag("--manifest", "engine-manifest.json"));
@@ -73,7 +80,7 @@ for (const platform of PLATFORMS) {
     if (report.problems.length) {
       report.status = "invalid";
     } else {
-      report.drift = engineDrift(repo, artifact.build.zanCommit, head, platform);
+      report.drift = engineDrift(repo, artifact.build.zanCommit, head, platform, artifact.build.gnProfile);
       if (headPin !== artifact.build.chromiumCommit) report.drift.unshift(`Chromium pin ${artifact.build.chromiumCommit} -> ${headPin}`);
       report.status = report.drift.length ? "drift" : "current";
     }

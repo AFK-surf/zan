@@ -13,7 +13,7 @@
 //   overlayDigest   git tree of engine/overlay (files copied into the Chromium checkout)
 //   patchDigest     sha256 over the patch applier and every file it reads outside engine/overlay
 //   gnProfile       the args profile the host was generated with
-//   gnArgsSha256    sha256 of the args.gn gen-args.mjs writes for the platform (what the warm tree compares)
+//   gnArgsSha256    sha256 of the args.gn gen-args.mjs writes for the platform and profile (what the warm tree compares)
 //   platform        darwin-arm64 or win32-x64
 // The fields from zanCommit on are recomputed from git, so a record is checked against the repository, and
 // checkRecord binds it to its artifact and to the manifest that names it.
@@ -21,12 +21,13 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { mergeArgs, profileFiles } from "./gen-args.mjs";
 
 export const PLATFORMS = ["darwin-arm64", "win32-x64"];
 const GN_PLATFORM = { "darwin-arm64": "mac", "win32-x64": "win" };
 export const SOURCES = ["backfill", "receipt"];
 // Profiles a record may name. A profile becomes allowed together with the gen-args.mjs support that builds it.
-export const GN_PROFILES = ["default"];
+export const GN_PROFILES = ["default", "release"];
 
 // Digest algorithms, frozen once published: a new input to the applier gets a new version, so records already in
 // engine-manifest.json keep verifying.
@@ -43,21 +44,22 @@ export const DIGESTS = {
 export const SCHEMA_VERSION = 1;
 export const PATCH_INPUTS = DIGESTS[SCHEMA_VERSION].patchInputs;
 
-// Every path whose change can change the compiled host of `platform`. A change here that is not in the host's build
-// record is engine source the published host was not built from.
-export function engineInputs(platform) {
+// Every path whose change can change the compiled host of `platform` built with GN profile `gnProfile`. A change
+// here that is not in the host's build record is engine source the published host was not built from.
+export function engineInputs(platform, gnProfile = "default") {
   if (!GN_PLATFORM[platform]) throw new Error(`unknown platform ${platform} (expected ${PLATFORMS.join(" or ")})`);
   return [
     "engine/VERSION",
     "engine/gn/common.gn",
     `engine/gn/${GN_PLATFORM[platform]}.gn`,
+    ...profileFiles(gnProfile, GN_PLATFORM[platform]).map((f) => `engine/gn/${f}`),
     "engine/overlay",
     "engine/scripts/gen-args.mjs",
     ...PATCH_INPUTS,
   ];
 }
-// Union over platforms: what a bundle for any host carries.
-export const ENGINE_INPUTS = [...new Set(PLATFORMS.flatMap(engineInputs))];
+// Union over platforms and profiles: what a bundle for any host carries.
+export const ENGINE_INPUTS = [...new Set(PLATFORMS.flatMap((p) => GN_PROFILES.flatMap((g) => engineInputs(p, g))))];
 
 export const BUILD_FIELDS = [
   "zanCommit",
@@ -111,11 +113,6 @@ export function showAt(repo, commit, file) {
   return git(repo, ["show", `${commit}:${file}`]);
 }
 
-// Same content gen-args.mjs writes: common.gn and the platform profile, each without trailing whitespace.
-export function mergeGnArgs(common, plat) {
-  return `${common.trimEnd()}\n${plat.trimEnd()}\n`;
-}
-
 export function describeBuild(repo, rev, platform, { gnProfile = "default", schemaVersion = SCHEMA_VERSION } = {}) {
   if (!GN_PLATFORM[platform]) throw new Error(`unknown platform ${platform} (expected ${PLATFORMS.join(" or ")})`);
   if (!GN_PROFILES.includes(gnProfile)) throw new Error(`GN profile ${gnProfile} is not one of ${GN_PROFILES.join(", ")}`);
@@ -129,9 +126,12 @@ export function describeBuild(repo, rev, platform, { gnProfile = "default", sche
   for (const file of algo.patchInputs) {
     patchHash.update(`${file} ${blobAt(repo, zanCommit, file) ?? "absent"}\n`);
   }
-  const gnArgs = mergeGnArgs(
+  const profile = profileFiles(gnProfile, GN_PLATFORM[platform]).map((f) => `engine/gn/${f}`);
+  if (profile.length && !blobAt(repo, zanCommit, profile[0])) throw new Error(`GN profile ${gnProfile} is missing at ${zanCommit}`);
+  const gnArgs = mergeArgs(
     showAt(repo, zanCommit, "engine/gn/common.gn"),
     showAt(repo, zanCommit, `engine/gn/${GN_PLATFORM[platform]}.gn`),
+    profile.filter((f) => blobAt(repo, zanCommit, f)).map((f) => showAt(repo, zanCommit, f)),
   );
   const manifest = JSON.parse(showAt(repo, zanCommit, "engine-manifest.json"));
   if (!/^[0-9a-f]{40}$/.test(manifest.chromiumCommit || "")) {
@@ -150,8 +150,8 @@ export function describeBuild(repo, rev, platform, { gnProfile = "default", sche
 }
 
 // A full record for an artifact: the git-derived fields plus what binds them to the artifact.
-export function recordFor(repo, rev, platform, artifactSha256, source) {
-  return { schemaVersion: SCHEMA_VERSION, source, artifactSha256, ...describeBuild(repo, rev, platform) };
+export function recordFor(repo, rev, platform, artifactSha256, source, gnProfile = "default") {
+  return { schemaVersion: SCHEMA_VERSION, source, artifactSha256, ...describeBuild(repo, rev, platform, { gnProfile }) };
 }
 
 // Every reason the record of `platform`'s artifact in `manifest` cannot be trusted as written: its shape, its binding
@@ -180,7 +180,7 @@ export function checkRecord(repo, manifest, platform) {
   want("chromiumCommit", record.chromiumCommit === manifest.chromiumCommit, `recorded ${record.chromiumCommit}, manifest pins ${manifest.chromiumCommit}`);
   want("gnProfile", GN_PROFILES.includes(record.gnProfile), `${record.gnProfile} is not one of ${GN_PROFILES.join(", ")}`);
   if (problems.length) return problems;
-  const actual = describeBuild(repo, record.zanCommit, platform, { schemaVersion: record.schemaVersion });
+  const actual = describeBuild(repo, record.zanCommit, platform, { gnProfile: record.gnProfile, schemaVersion: record.schemaVersion });
   for (const k of BUILD_FIELDS) want(k, actual[k] === record[k], `recorded ${record[k]}, git says ${actual[k]}`);
   return problems;
 }
@@ -191,7 +191,7 @@ export const SHA256_RE = /^[0-9a-f]{64}$/;
 export function checkArtifact(manifest, platform) {
   const artifact = manifest?.artifacts?.[platform];
   if (!artifact) return [{ field: "artifact", detail: `no ${platform} artifact` }];
-  if (!SHA256_RE.test(artifact.sha256 ?? "")) return [{ field: "sha256", detail: `${JSON.stringify(artifact.sha256)} is not 64 lowercase hex digits` }];
+  if (typeof artifact.sha256 !== "string" || !SHA256_RE.test(artifact.sha256)) return [{ field: "sha256", detail: `${JSON.stringify(artifact.sha256)} is not 64 lowercase hex digits` }];
   return [];
 }
 
@@ -218,8 +218,8 @@ export function checkRebinding(base, head, platform) {
 }
 
 // Engine input files of `platform` that differ between the commit a host was built from and `head`.
-export function engineDrift(repo, fromCommit, head = "HEAD", platform = "win32-x64") {
-  const out = git(repo, ["diff", "--no-renames", "--name-only", "-z", fromCommit, head, "--", ...engineInputs(platform)]);
+export function engineDrift(repo, fromCommit, head = "HEAD", platform = "win32-x64", gnProfile = "default") {
+  const out = git(repo, ["diff", "--no-renames", "--name-only", "-z", fromCommit, head, "--", ...engineInputs(platform, gnProfile)]);
   return out.split("\0").filter(Boolean).sort();
 }
 
@@ -233,12 +233,13 @@ if (isMain) {
   const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const platform = flag("--platform");
   const source = flag("--source", "receipt");
-  if (args[0] !== "describe" || !PLATFORMS.includes(platform) || !SOURCES.includes(source) || !flag("--artifact-sha256")) {
+  const gnProfile = flag("--gn-profile", "default");
+  if (!GN_PROFILES.includes(gnProfile) || args[0] !== "describe" || !PLATFORMS.includes(platform) || !SOURCES.includes(source) || !flag("--artifact-sha256")) {
     console.error(
-      "Usage: node engine/scripts/engine-build-id.mjs describe --platform <darwin-arm64|win32-x64> --artifact-sha256 <hex> [--commit REV] [--source receipt|backfill]",
+      "Usage: node engine/scripts/engine-build-id.mjs describe --platform <darwin-arm64|win32-x64> --artifact-sha256 <hex> [--commit REV] [--source receipt|backfill] [--gn-profile default|release]",
     );
     process.exit(2);
   }
-  const record = recordFor(repo, flag("--commit", "HEAD"), platform, flag("--artifact-sha256"), source);
+  const record = recordFor(repo, flag("--commit", "HEAD"), platform, flag("--artifact-sha256"), source, gnProfile);
   process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
 }
