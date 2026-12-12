@@ -6,8 +6,11 @@
 #include <optional>
 #include <string>
 
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
+#include "build/build_config.h"
 #include "ui/views/widget/widget_observer.h"
 
 namespace views {
@@ -32,8 +35,14 @@ class ZanToastWidget : public views::WidgetObserver {
   void Show(views::Widget* anchor_widget,
             const std::string& message,
             std::optional<uint32_t> space_frame_argb,
-            int top_inset_dip = 0);
+            int top_inset_dip = 0,
+            std::string action_kind = std::string(),
+            std::optional<int> action_tab_id = std::nullopt,
+            base::OnceClosure on_action = base::OnceClosure());
   void Dismiss();
+  void DismissActionToast();
+  void DismissIfActionTab(int tab_id);
+  std::optional<int> action_tab_id() const { return action_tab_id_; }
 
   // Dismisses the oldest active transient toast to free an Invar surface slot
   // when a primary sidebar or overlay attaches at the 32-surface cap.
@@ -45,6 +54,20 @@ class ZanToastWidget : public views::WidgetObserver {
                              const gfx::Rect& new_bounds) override;
 
  private:
+#if BUILDFLAG(IS_WIN)
+  class ToastPointerRelayHost;
+#endif
+  static void OnInvokeJsonThunk(void* host_ctx,
+                                uint64_t req_id,
+                                const char* method,
+                                uint32_t method_len,
+                                const char* params_json,
+                                uint32_t params_len);
+  void HandleInvokeJson(const std::string& method);
+  void RelayPointerToInvar(int32_t kind, double x, double y, int32_t button);
+  bool AcceptsPointerRelay() const {
+    return widget_accept_events_ && invar_surface_id_ > 0;
+  }
   void RegisterActiveToast();
   void UnregisterActiveToast();
   void DetachInvarSurface();
@@ -56,11 +79,17 @@ class ZanToastWidget : public views::WidgetObserver {
   raw_ptr<views::NativeViewHost> invar_host_ = nullptr;
   int32_t invar_surface_id_ = -1;
   bool invar_attached_ = false;
+  bool widget_accept_events_ = false;
   std::string message_;
   std::optional<uint32_t> space_frame_argb_;
   int top_inset_dip_ = 0;
   int last_pad_dip_ = -1;
+  std::string action_kind_;
+  std::optional<int> action_tab_id_;
+  base::OnceClosure on_action_;
+  uint64_t show_generation_ = 0;
   base::OneShotTimer dismiss_timer_;
+  base::WeakPtrFactory<ZanToastWidget> weak_factory_{this};
 };
 
 }  // namespace zan

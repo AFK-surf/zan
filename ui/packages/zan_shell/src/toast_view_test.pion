@@ -168,3 +168,131 @@ fn check_long_action_toast_surface() -> Unit {
     }
   }
 }
+
+test "Interactive background-tab toast renders switch-to-tab button, fires toastAction callback on click, and passes Apple UI & contrast=0 in LTR/RTL light/dark" {
+  with_zan_test_signal_checks(fn() {
+    with_zan_test_globals(check_interactive_background_tab_toast)
+  })
+}
+
+fn check_interactive_background_tab_toast() -> Unit {
+  let state : signals::Signal[ToastState] = signals::signal(ToastState::empty())
+  let fired : Array[String] = []
+  // 258pt pill + 24pt shadow pad on each side = 306pt x 84pt window.
+  let t = ui::Tester::tree(
+    fn(r : view::View) -> Unit {
+      build_toast_view(r, state, on_action=fn(kind : String, tab_id : Int) -> Unit {
+        fired.push(kind + ":" + tab_id.to_string())
+      })
+    },
+    w=306.0,
+    h=84.0,
+    theme=lg::ui_theme,
+  )
+
+  // 1. Plain toast has no interactive "Switch to tab" button.
+  let plain_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"Copied current URL!\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":24,\"darkMode\":false}}"
+  match parse_toast_only_json(plain_json) {
+    Some(parsed) => {
+      if parsed.action_kind != "" || parsed.action_tab_id != 0 {
+        panic("plain toast must have empty action_kind")
+      }
+      state.set(parsed)
+    }
+    None => panic("plain toast JSON must parse")
+  }
+  t.draw()
+  match t.query(view::Role::Button, label="Switch to tab") {
+    Some(_) => panic("plain toast must not mount interactive Switch to tab button")
+    None => ()
+  }
+
+  // 2. LTR default amber background-tab toast with switch_tab action.
+  let ltr_bg_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"New background tab opened!\",\"fill\":3899352319,\"ink\":336860671,\"badge\":4294967078,\"border\":40,\"rtl\":false,\"pad\":24,\"darkMode\":false,\"actionKind\":\"switch_tab\",\"actionTabId\":42}}"
+  match parse_toast_only_json(ltr_bg_json) {
+    Some(parsed) => {
+      if parsed.action_kind != "switch_tab" || parsed.action_tab_id != 42 {
+        panic("interactive LTR toast JSON fields mismatch")
+      }
+      state.set(parsed)
+    }
+    None => panic("interactive LTR toast JSON must parse")
+  }
+  t.draw()
+  lg::assert_apple_ui(t, label="bg-tab toast LTR amber")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="bg-tab toast LTR amber pad=24")
+  let c_ltr = t.contrast_faults()
+  if c_ltr.length() > 0 {
+    panic("LTR interactive toast contrast faults: " + c_ltr.join("; "))
+  }
+  let (lx, _ly) = match t.find("New background tab opened!") {
+    Some(pt) => pt
+    None => panic("LTR interactive toast label must be rendered")
+  }
+  let (bx, by) = match t.query(view::Role::Button, label="Switch to tab") {
+    Some(n) => (n.rect.0 + n.rect.2 * 0.5, n.rect.1 + n.rect.3 * 0.5)
+    None => panic("LTR interactive toast button must be rendered")
+  }
+  if bx <= lx {
+    panic("LTR interactive toast button must sit right of label: lx=\{lx} bx=\{bx}")
+  }
+  t.tap(bx, by)
+  t.draw()
+  if fired.length() != 1 || fired[0] != "switch_tab:42" {
+    panic("clicking LTR switch button must fire switch_tab:42, got: " + fired.join(","))
+  }
+
+  // 3. Consecutive background tab open updates actionTabId to latest tab (99).
+  state.set(ToastState::{ ..state.get(), action_tab_id: 99 })
+  t.draw()
+  t.tap(bx, by)
+  t.draw()
+  if fired.length() != 2 || fired[1] != "switch_tab:99" {
+    panic("second click must fire latest tab id switch_tab:99, got: " + fired.join(","))
+  }
+
+  // 4. RTL dark navy Space fill: button moves to leading (left) edge, contrast=0, click works.
+  let rtl_bg_json = "{\"toastOnly\":true,\"toast\":{\"message\":\"New background tab opened!\",\"fill\":507153151,\"ink\":4294967295,\"badge\":36,\"border\":4294967086,\"rtl\":true,\"pad\":24,\"darkMode\":true,\"actionKind\":\"switch_tab\",\"actionTabId\":55}}"
+  match parse_toast_only_json(rtl_bg_json) {
+    Some(parsed) => state.set(parsed)
+    None => panic("interactive RTL toast JSON must parse")
+  }
+  t.draw()
+  lg::assert_apple_ui(t, label="bg-tab toast RTL dark navy")
+  t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="bg-tab toast RTL dark navy pad=24")
+  let c_rtl = t.contrast_faults()
+  if c_rtl.length() > 0 {
+    panic("RTL interactive toast contrast faults: " + c_rtl.join("; "))
+  }
+  let (rlx, _rly) = match t.find("New background tab opened!") {
+    Some(pt) => pt
+    None => panic("RTL interactive toast label must be rendered")
+  }
+  let (rbx, rby) = match t.query(view::Role::Button, label="Switch to tab") {
+    Some(n) => (n.rect.0 + n.rect.2 * 0.5, n.rect.1 + n.rect.3 * 0.5)
+    None => panic("RTL interactive toast button must be rendered")
+  }
+  if rbx >= rlx {
+    panic("RTL interactive toast button must sit left of label: rbx=\{rbx} rlx=\{rlx}")
+  }
+  t.tap(rbx, rby)
+  t.draw()
+  if fired.length() != 3 || fired[2] != "switch_tab:55" {
+    panic("clicking RTL switch button must fire switch_tab:55, got: " + fired.join(","))
+  }
+
+  // 5. Reverting to plain toast unmounts interactive button (no invisible click target).
+  state.set(ToastState::{ ..state.get(), action_kind: "", action_tab_id: 0 })
+  t.draw()
+  match t.query(view::Role::Button, label="Switch to tab") {
+    Some(_) => panic("reverting to plain toast must unmount Switch to tab button")
+    None => ()
+  }
+  t.tap(rbx, rby)
+  t.draw()
+  if fired.length() != 3 {
+    panic("clicking plain toast badge area must not fire action callback")
+  }
+
+  t.dispose()
+}

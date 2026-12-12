@@ -877,6 +877,8 @@ static MigrationGateStub& GlobalProfileMigrationGate() {
 
 struct DualHostStandIn {
   struct Placement { std::string space_id; };
+  struct ShellView { void DismissActionToast() {} };
+  ShellView* shell_view_ = nullptr;
   int events = 0;
   int rejects = 0;
   int resolves = 0;

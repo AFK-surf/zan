@@ -126,7 +126,13 @@ fn resolve_surface_builder(wid : Int, kind : String) -> (view::View) -> Unit {
     }
     return fn(root : view::View) -> Unit {
       diagnostic_root(wid, root, kind)
-      build_toast_view(root, toast_sig)
+      build_toast_view(root, toast_sig, on_action=fn(action_kind : String, tab_id : Int) -> Unit {
+        invoke_host(
+          wid,
+          "toastAction",
+          "{\"kind\":\"" + action_kind + "\",\"tabId\":" + tab_id.to_string() + "}",
+        )
+      })
     }
   }
   let store = match stores_by_wid.get(wid) {

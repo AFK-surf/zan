@@ -2402,7 +2402,7 @@ def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
     assert "ZanToastWidget::ReclaimOneToast()" in sidebar_cc
     assert "ZanToastWidget::ReclaimOneToast()" in overlay_cc
     assert "ZanOverlayWidget::ReclaimOneHiddenOverlay()" in toast_cc
-    vt_start = toast_cc.index("const ZanInvarHostVtable& GetToastInvarVtable()")
+    vt_start = toast_cc.index("const ZanInvarHostVtable& GetToastInvarVtable(")
     vt_end = toast_cc.index("\n}", vt_start) + 2
     attach_start = toast_cc.index('constexpr char kKind[] = "toast";')
     attach_end = toast_cc.index("RegisterActiveToast();", attach_start)
@@ -2417,6 +2417,8 @@ def run_toast_widget_abi_and_teardown_probe(cxx: str) -> None:
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
@@ -2493,11 +2495,17 @@ struct ZanToastWidget {
   std::unique_ptr<views::Widget> widget_;
   void* invar_host_ = this;
   int32_t invar_surface_id_ = -1;
+  bool widget_accept_events_ = false;
   int last_pad_dip_ = 8;
+  std::string action_kind_;
+  std::optional<int> action_tab_id_;
+  struct FakeClosure { void Reset() {} } on_action_;
+  uint64_t show_generation_ = 0;
   bool next_reposition_ok = true;
   Timer dismiss_timer_;
   int dismiss_calls = 0;
   int detach_calls = 0;
+  static void OnInvokeJsonThunk(void*, uint64_t, const char*, uint32_t, const char*, uint32_t) {}
   void Dismiss() { ++dismiss_calls; if (invar_surface_id_ > 0) { DetachInvarSurface(); } }
   void DetachInvarSurface() { ++detach_calls; if (invar_surface_id_ > 0) { --g_active_slots; } invar_surface_id_ = -1; }
   bool Reposition() { return next_reposition_ok; }

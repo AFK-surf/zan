@@ -146,6 +146,7 @@ class ZanInvarSidebar : public TabStripModelObserver {
     return rows;
   }
   int surface_id_ = 1;
+  bool initial_snapshot_pushed_ = false;
   zan::ZanSnapshotGate snapshot_gate_;
   FakeTimer snapshot_coalesce_timer_;
   struct Shell { void NotifyOverlaySnapshotUpdated(const base::DictValue&) {} };

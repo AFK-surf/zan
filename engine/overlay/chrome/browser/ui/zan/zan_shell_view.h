@@ -65,6 +65,12 @@ class ZanShellView : public views::View {
                           const std::string& scope,
                           const std::string& initial_query = std::string());
   void ShowToast(const std::string& message);
+  void ShowActionToast(const std::string& message,
+                       const std::string& action_kind,
+                       int action_tab_id,
+                       base::OnceClosure on_action);
+  void DismissActionToast();
+  void DismissToastIfActionTab(int tab_id);
   void CopyCurrentUrl(base::OnceCallback<void(bool)> done);
   void NotifyOverlaySnapshotUpdated(const base::DictValue& base_snapshot);
 #if BUILDFLAG(IS_WIN)

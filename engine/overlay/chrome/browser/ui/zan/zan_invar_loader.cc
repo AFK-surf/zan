@@ -144,6 +144,8 @@ bool ZanInvarLoader::EnsureLoaded() {
                         &set_host_pump_);
   ResolveOptionalSymbol(lib_handle_, "zan_invar_put_site_icon",
                         &put_site_icon_);
+  ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_pointer",
+                        &inject_pointer_);
   if (IsWinTextureEmbedEnabled()) {
     ResolveOptionalSymbol(lib_handle_, "zan_invar_attach_texture",
                           &attach_texture_);
@@ -153,8 +155,6 @@ bool ZanInvarLoader::EnsureLoaded() {
                           &set_texture_visible_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_release_texture_slot",
                           &release_texture_slot_);
-    ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_pointer",
-                          &inject_pointer_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_inject_wheel",
                           &inject_wheel_);
     ResolveOptionalSymbol(lib_handle_, "zan_invar_get_cursor", &get_cursor_);

@@ -165,6 +165,8 @@ constexpr size_t kMaxFavoritesPerProfile = 8;
 struct Profile {};
 struct BrowserWindowInterface {};
 struct ZanInvarSidebar {
+  struct ShellView { void DismissActionToast() {} };
+  ShellView* shell_view_ = nullptr;
   BrowserWindowInterface* browser_ = nullptr;
   string active;
   string active_space_id_;
@@ -222,6 +224,8 @@ struct TabPlacement {
 };
 
 struct DeleteRestoreSidebar {
+  struct ShellView { void DismissActionToast() {} };
+  ShellView* shell_view_ = nullptr;
   L cached_spaces_;
   string active_space_id_ = "lab";
   base::flat_map<string, base::flat_map<int, TabPlacement>>

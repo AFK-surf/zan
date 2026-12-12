@@ -874,6 +874,58 @@ void TestCopyUrlToastPolicy() {
          100 + zan::kZanToastMarginTopDip - zan::kZanToastShadowPadDip);
 }
 
+void TestBackgroundTabToastPolicy() {
+  zan::BackgroundTabToastInput ok;
+  ok.is_insert = true;
+  ok.inserted_count = 1;
+  ok.active_tab_changed = false;
+  ok.inserted_is_placeholder = false;
+  ok.has_other_real_active_tab = true;
+  ok.is_normal_browser = true;
+  ok.is_active_window = true;
+  ok.is_restoring_session = false;
+  ok.initial_snapshot_pushed = true;
+  ok.sidebar_collapsed = true;
+  assert(zan::ShouldShowBackgroundTabToast(ok));
+
+  // Sidebar pinned/expanded: new tab visibly slides into sidebar -> no toast.
+  { auto t = ok; t.sidebar_collapsed = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  // Foreground tab open -> no toast.
+  { auto t = ok; t.active_tab_changed = true; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  // Batch / session restore / non-insert -> no toast.
+  { auto t = ok; t.is_insert = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  { auto t = ok; t.inserted_count = 0; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  { auto t = ok; t.inserted_count = 2; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  { auto t = ok; t.is_restoring_session = true; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  { auto t = ok; t.initial_snapshot_pushed = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  // Empty placeholder / first tab / non-normal / inactive window -> no toast.
+  { auto t = ok; t.inserted_is_placeholder = true; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  { auto t = ok; t.has_other_real_active_tab = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  { auto t = ok; t.is_normal_browser = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+  { auto t = ok; t.is_active_window = false; assert(!zan::ShouldShowBackgroundTabToast(t)); }
+
+  // Action toast duration vs plain notification toast duration.
+  assert(zan::ToastDurationMs(/*has_action=*/false) == zan::kZanToastDurationMs);
+  assert(zan::ToastDurationMs(/*has_action=*/true) == zan::kZanToastActionDurationMs);
+  assert(zan::kZanToastActionDurationMs > zan::kZanToastDurationMs);
+
+  // Width estimator accommodates "New background tab opened!".
+  const int bg_w = zan::EstimateToastPillWidthDip(zan::kZanBackgroundTabToastMessage);
+  assert(bg_w >= 240 && bg_w <= zan::kZanToastMaxWidthDip);
+
+  // Consecutive background tab opens update target; switching to or closing
+  // that target dismisses the toast, while unrelated tabs do not.
+  std::optional<int> tracked = 101;
+  assert(!zan::ShouldDismissBackgroundTabToastOnActivate(tracked, 99));
+  assert(!zan::ShouldDismissBackgroundTabToastOnRemove(tracked, 99));
+  tracked = 102;  // second Ctrl/Cmd+Click refreshes target
+  assert(!zan::ShouldDismissBackgroundTabToastOnActivate(tracked, 101));
+  assert(zan::ShouldDismissBackgroundTabToastOnActivate(tracked, 102));
+  assert(zan::ShouldDismissBackgroundTabToastOnRemove(tracked, 102));
+  assert(!zan::ShouldDismissBackgroundTabToastOnActivate(std::nullopt, 102));
+  assert(!zan::ShouldDismissBackgroundTabToastOnRemove(tracked, 0));
+}
+
 }  // namespace
 
 int main() {
@@ -890,6 +942,7 @@ int main() {
   TestExtensionsPolicyOrderingBudgetAndAnchor();
   TestUpdaterPolicyPathResolutionAndDeltaSavings();
   TestCopyUrlToastPolicy();
-  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url toast policy)\n");
+  TestBackgroundTabToastPolicy();
+  std::printf("win_layout_policy_test: PASS (endpoint rounding, 3-state sidebar, page-inset trigger, header contrast, 16ms snapshot gate, child HWND placement + member Z-epoch + retry, overlay base flush, child HWND shortcut forwarding, favicon host/hash parity, omnibox policy, extensions policy, updater policy, copy-url & background-tab toast policy)\n");
   return 0;
 }

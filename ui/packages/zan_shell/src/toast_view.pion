@@ -3,6 +3,7 @@
 
 import "codec"
 import "collections"
+import "headless"
 import "lg"
 import "shell_ui"
 import "signals"
@@ -19,6 +20,8 @@ pub struct ToastState {
   pub rtl : Bool
   pub pad : Double
   pub dark_mode : Option[Bool]
+  pub action_kind : String
+  pub action_tab_id : Int
 }
 
 pub fn ToastState::empty() -> ToastState {
@@ -31,6 +34,8 @@ pub fn ToastState::empty() -> ToastState {
     rtl: false,
     pad: 8.0,
     dark_mode: None,
+    action_kind: "",
+    action_tab_id: 0,
   }
 }
 
@@ -67,6 +72,8 @@ pub fn parse_toast_only_json(raw : String) -> Option[ToastState] {
             rtl: json_bool(tm, "rtl", false),
             pad: pad_d,
             dark_mode,
+            action_kind: json_str(tm, "actionKind", ""),
+            action_tab_id: json_int(tm, "actionTabId", 0),
           })
         }
         _ => Some(ToastState::empty())
@@ -142,8 +149,108 @@ pub fn toast_shadow(pad : Double, dark~ : Bool = false) -> (Double, Double, Int6
   (s, dy, if dark { 0x00000066L } else { 0x0000002EL })
 }
 
-/// Mounts the Zan non-activating, click-through toast pill in Pion + Invar.
-pub fn build_toast_view(root : view::View, state : signals::Signal[ToastState]) -> Unit {
+fn toast_uses_dark_ink(s : ToastState) -> Bool {
+  // Dark ink (0x141414FF) has low red channel (< 128); light ink (0xFFFFFFFF) has high red.
+  ((s.ink_rgba >> 24) & 0xFFL) < 128L
+}
+
+fn toast_action_btn_fill(s : ToastState, hovered : Bool, pressed : Bool) -> Int64 {
+  if toast_uses_dark_ink(s) {
+    // Warm/light pill with dark ink: crisp elevated light button (Zen style),
+    // strictly increasing contrast with dark ink across every Space color.
+    if pressed {
+      lg::over(s.fill_rgba, 0xFFFFFFB8L)
+    } else if hovered {
+      0xFFFFFFFFL
+    } else {
+      lg::over(s.fill_rgba, 0xFFFFFFDCL)
+    }
+  } else {
+    // Dark pill with white ink: crisp recessed dark button with light rim,
+    // strictly increasing contrast with white ink across every Space color.
+    if pressed {
+      lg::over(s.fill_rgba, 0x0000006BL)
+    } else if hovered {
+      lg::over(s.fill_rgba, 0x00000052L)
+    } else {
+      lg::over(s.fill_rgba, 0x00000038L)
+    }
+  }
+}
+
+fn toast_action_btn_border(s : ToastState) -> Int64 {
+  if toast_uses_dark_ink(s) {
+    0x00000024L
+  } else {
+    0xFFFFFF38L
+  }
+}
+
+fn build_toast_action_button(
+  parent : view::View,
+  state : signals::Signal[ToastState],
+  on_action : (String, Int) -> Unit,
+) -> Unit {
+  let _ = headless::button(
+    parent,
+    fn() { "Switch to tab" },
+    fn(_v) {
+      let s = state.get()
+      if s.action_kind != "" {
+        on_action(s.action_kind, s.action_tab_id)
+      }
+    },
+    fn(b : view::View, btn : headless::Button) -> Unit {
+      let _ = b
+      .width(view::Live::Is(Some(28.0)))
+      .height(view::Live::Is(Some(28.0)))
+      .radius(view::Live::Is(12.0))
+      .rigid()
+      .center()
+      .ground(view::Live::By(fn() {
+        toast_action_btn_fill(state.get(), btn.hovered(), btn.pressed())
+      }))
+      .edge(view::Live::By(fn() {
+        (1.0, toast_action_btn_border(state.get()))
+      }))
+      .focus_ring(view::Live::By(fn() {
+        Some((2.0, 0.0, state.get().ink_rgba))
+      }))
+      .ring_inset(true)
+      shell_ui::shell_press(b, fn() { btn.pressed() })
+      let _ = shell_ui::shell_icon(
+        b,
+        shell_ui::ICON_TAB,
+        size=14.0,
+        color_by=fn() { state.get().ink_rgba },
+      )
+    },
+  )
+}
+
+fn build_toast_trailing(
+  parent : view::View,
+  state : signals::Signal[ToastState],
+  on_action : (String, Int) -> Unit,
+) -> Unit {
+  parent.show(fn() { state.get().action_kind == "" }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.rigid().points(view::Live::Is(false))
+    build_toast_badge(slot, state)
+  })
+  parent.show(fn() { state.get().action_kind != "" }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.rigid().points(view::Live::Is(false))
+    build_toast_action_button(slot, state, on_action)
+  })
+}
+
+/// Mounts the Zan non-activating toast pill in Pion + Invar.
+/// Plain notifications stay click-through with a check badge; action toasts
+/// (e.g. `action_kind = "switch_tab"`) expose a crisp interactive trailing button.
+pub fn build_toast_view(
+  root : view::View,
+  state : signals::Signal[ToastState],
+  on_action~ : (String, Int) -> Unit = fn(_kind, _tab_id) { () },
+) -> Unit {
   let _ = root
   .fill()
   .ground(view::Live::Is(0L))
@@ -192,12 +299,12 @@ pub fn build_toast_view(root : view::View, state : signals::Signal[ToastState]) 
       // button and label never overlap on any platform.
       pill.show(fn() { state.get().rtl }, at_once=true, fn(rtl_badge : view::View) -> Unit {
         let _ = rtl_badge.rigid().points(view::Live::Is(false))
-        build_toast_badge(rtl_badge, state)
+        build_toast_trailing(rtl_badge, state, on_action)
       })
       build_toast_label(pill, state)
       pill.show(fn() { !state.get().rtl }, at_once=true, fn(ltr_badge : view::View) -> Unit {
         let _ = ltr_badge.rigid().points(view::Live::Is(false))
-        build_toast_badge(ltr_badge, state)
+        build_toast_trailing(ltr_badge, state, on_action)
       })
     })
   })
