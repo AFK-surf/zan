@@ -617,6 +617,8 @@ struct ZanInvarSidebar {
     std::unique_ptr<int> observer;
     string profile_id = {};
     base::FilePath profile_path = {};
+    uint64_t clear_today_batch_id = 0;
+    TabStripModel* source_model = nullptr;
   };
   BrowserWindowInterface* browser_ = nullptr;
   string active_profile_override_;
@@ -627,6 +629,9 @@ struct ZanInvarSidebar {
   std::map<int, PendingArchive> pending_archives_;
   int archive_write_count = 0;
   string last_reply_err;
+
+  void OnClearTodayTabSettled(uint64_t, bool) {}
+  void PrunePendingModelObserver(TabStripModel*) {}
 
   void Reply(int32_t, uint64_t, bool, const base::Value& v) {
     if (const string* s = v.GetIfString()) last_reply_err = *s;
@@ -651,6 +656,17 @@ struct ZanInvarSidebar {
     ).split("{\n", 1)[1]
     + r"""
 
+  void CommitPendingArchive(int tab_id, bool transferred) {
+"""
+    + take(
+        SIDEBAR_SRC,
+        "void ZanInvarSidebar::CommitPendingArchive(int tab_id, bool transferred) {",
+        "  if (IsBlankOrInternalNewTab(pending.url)) {",
+    ).split("{\n", 1)[1]
+    + r"""
+    ++archive_write_count;
+  }
+
   void SimulateRemoveTab(const string& active_pid,
                          content::WebContents* wc,
                          TabRemovedReason reason) {
@@ -660,16 +676,13 @@ struct ZanInvarSidebar {
     } removed{wc, reason};
     auto p_it = tab_placements_by_profile_.find(active_pid);
     const int tid = sessions::SessionTabHelper::IdForTab(removed.contents).id();
-    for (int once = 0; once < 1; ++once) {
 """
     + take(
         SIDEBAR_SRC,
         "      if (p_it != tab_placements_by_profile_.end()) {",
-        "      if (IsBlankOrInternalNewTab(pending.url)) {",
+        "    }\n  }\n  PushSnapshot();",
     )
     + r"""
-      ++archive_write_count;
-    }
   }
 
   void SimulateRebindDrain(TabStripModel* next_model) {

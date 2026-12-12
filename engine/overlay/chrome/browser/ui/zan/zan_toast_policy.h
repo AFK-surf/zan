@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace zan {
@@ -16,7 +17,7 @@ inline constexpr int kZanToastHeightDip = 36;
 inline constexpr int kZanToastCornerRadiusDip = 12;
 inline constexpr int kZanToastShadowPadDip = 24;
 inline constexpr int kZanToastMinWidthDip = 140;
-inline constexpr int kZanToastMaxWidthDip = 340;
+inline constexpr int kZanToastMaxWidthDip = 460;
 inline constexpr int kZanToastDurationMs = 1800;
 
 // Warm amber fallback matching Arc/Zen toast styling when no Space color is set.
@@ -261,6 +262,167 @@ inline bool ShouldCopyTabUrl(std::string_view url) {
     return false;
   }
   return true;
+}
+
+// Returns true when `mime_type` identifies a PDF document (ignoring any
+// trailing MIME parameters such as "; charset=utf-8" and ASCII case).
+inline bool IsPdfMimeType(std::string_view mime_type) {
+  const size_t semi = mime_type.find(';');
+  std::string_view media =
+      semi == std::string_view::npos ? mime_type : mime_type.substr(0, semi);
+  while (!media.empty() && (media.front() == ' ' || media.front() == '\t')) {
+    media.remove_prefix(1);
+  }
+  while (!media.empty() && (media.back() == ' ' || media.back() == '\t')) {
+    media.remove_suffix(1);
+  }
+  constexpr std::string_view kPdf = "application/pdf";
+  if (media.size() != kPdf.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < kPdf.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(media[i]);
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<unsigned char>(c + ('a' - 'A'));
+    }
+    if (static_cast<char>(c) != kPdf[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct ZoomToastInput {
+  bool is_active_tab = false;
+  bool is_active_host_window = false;
+  bool is_empty_placeholder = false;
+  bool is_blank_or_internal_ntp = false;
+  bool is_pdf_document = false;
+  bool has_persistent_zoom_indicator = false;
+  bool sidebar_collapsed = false;
+  bool can_show_bubble = false;
+  int old_zoom_percent = 100;
+  int new_zoom_percent = 100;
+};
+
+// Suppresses zoom toasts on tab switches, initial loads, navigation default-zoom
+// restores (`can_show_bubble == false`), blank/NTP/placeholder/PDF tabs, no-op
+// zoom changes, and when a persistent zoom indicator is already visible.
+inline bool ShouldShowZoomToast(const ZoomToastInput& in) {
+  if (!in.is_active_tab || !in.is_active_host_window || !in.can_show_bubble) {
+    return false;
+  }
+  if (in.is_empty_placeholder || in.is_blank_or_internal_ntp ||
+      in.is_pdf_document) {
+    return false;
+  }
+  if (in.has_persistent_zoom_indicator && !in.sidebar_collapsed) {
+    return false;
+  }
+  if (in.new_zoom_percent <= 0 || in.old_zoom_percent == in.new_zoom_percent) {
+    return false;
+  }
+  return true;
+}
+
+inline std::string FormatZoomToast(int zoom_percent) {
+  if (zoom_percent <= 0) {
+    return std::string();
+  }
+  return std::to_string(zoom_percent) + "%";
+}
+
+inline bool ShouldShowClearTodayToast(int closed_count,
+                                      bool is_active_host_window) {
+  return closed_count >= 1 && is_active_host_window;
+}
+
+// Reopen Closed Tab (`IDC_RESTORE_TAB`) is bound to Cmd+Shift+T on macOS and
+// Ctrl+Shift+T on Windows/Linux (matches `settings_panel.pion` &
+// `zan_win_layout_policy.h`).
+inline std::string FormatClearTodayToast(bool is_mac) {
+  return is_mac ? "Tabs closed! Use \xE2\x8C\x98\xE2\x87\xA7T to undo."
+                : "Tabs closed! Use Ctrl+Shift+T to undo.";
+}
+
+struct SidebarCollapseToastState {
+  bool was_collapsed_or_collapsing = false;
+  bool explicit_toggle_pending = false;
+};
+
+inline void MarkExplicitSidebarToggle(SidebarCollapseToastState& state,
+                                      bool target_collapsed) {
+  state.explicit_toggle_pending = target_collapsed;
+}
+
+// Emits the sidebar-hidden hint only on a fresh `expanded -> collapsed` edge
+// caused by dragging the sidebar narrow (not an explicit Toggle Sidebar action,
+// not animation completion `collapsing -> collapsed`, and not fullscreen).
+inline bool ShouldShowSidebarHiddenToast(SidebarCollapseToastState& state,
+                                         bool now_collapsed_or_collapsing,
+                                         bool is_active_host_window,
+                                         bool is_fullscreen) {
+  if (!now_collapsed_or_collapsing) {
+    state.was_collapsed_or_collapsing = false;
+    state.explicit_toggle_pending = false;
+    return false;
+  }
+  if (state.was_collapsed_or_collapsing) {
+    return false;
+  }
+  state.was_collapsed_or_collapsing = true;
+  const bool was_explicit = state.explicit_toggle_pending;
+  state.explicit_toggle_pending = false;
+  return !was_explicit && is_active_host_window && !is_fullscreen;
+}
+
+// Toggle Sidebar (`IDC_TOGGLE_VERTICAL_TABS`) is bound to Ctrl+Shift+S on
+// Windows/Linux (`apply-patches.mjs` & `zan_win_layout_policy.h`). macOS has
+// no dedicated Toggle Sidebar keyboard shortcut in Zan, so hint hovering the
+// edge or Command Bar (`Cmd+K`).
+inline std::string FormatSidebarHiddenToast(bool is_mac) {
+  return is_mac ? "Sidebar hidden! Hover edge or use \xE2\x8C\x98K to show."
+                : "Sidebar hidden! Use Ctrl+Shift+S to bring it back.";
+}
+
+struct SplitLimitToastInput {
+  bool has_valid_active = false;
+  bool active_is_placeholder = false;
+  bool target_is_placeholder = false;
+  bool active_already_in_split = false;
+  bool target_already_in_split = false;
+};
+
+// Shows the split-limit toast only when splitting fails because the active or
+// target tab is already in a split view (not for empty/placeholder/no-partner).
+inline bool ShouldShowSplitLimitToast(const SplitLimitToastInput& in) {
+  if (!in.has_valid_active || in.active_is_placeholder ||
+      in.target_is_placeholder) {
+    return false;
+  }
+  return in.active_already_in_split || in.target_already_in_split;
+}
+
+inline std::string FormatSplitLimitToast() {
+  return "Can't add more panels to the split view!";
+}
+
+enum class RenameTargetKind {
+  kProfile,
+  kSpace,
+  kTab,
+};
+
+inline std::string FormatRenameToast(RenameTargetKind kind) {
+  switch (kind) {
+    case RenameTargetKind::kProfile:
+      return "Profile renamed!";
+    case RenameTargetKind::kSpace:
+      return "Space renamed!";
+    case RenameTargetKind::kTab:
+      return "Tab renamed!";
+  }
+  return std::string();
 }
 
 }  // namespace zan

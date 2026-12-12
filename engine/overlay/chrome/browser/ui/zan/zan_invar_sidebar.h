@@ -24,6 +24,7 @@
 #include "chrome/common/chrome_version.h"
 #include "chrome/browser/ui/zan/zan_invar_abi.h"
 #include "chrome/browser/ui/zan/zan_shared_store.h"
+#include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "chrome/browser/ui/zan/zan_updater_policy.h"
 #include "chrome/browser/ui/zan/zan_win_layout_policy.h"
 #include "components/prefs/pref_change_registrar.h"
@@ -43,6 +44,10 @@ struct FaviconImageResult;
 
 namespace views {
 class NativeViewHost;
+}
+
+namespace zoom {
+class ZoomController;
 }
 
 namespace zan {
@@ -91,6 +96,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void OnHostBoundsChanged();
   void SetInsets(int top_inset, int leading_inset);
   void SetFlyoutCornerRadii(int top_radius_dip, int bottom_radius_dip);
+  void MarkExplicitSidebarToggle(bool target_collapsed);
   void PushSnapshot();
   bool HasPendingSnapshot() const {
     return snapshot_coalesce_timer_.IsRunning() ||
@@ -205,7 +211,19 @@ class ZanInvarSidebar : public TabStripModelObserver,
                                 uint64_t req_id,
                                 bool copied);
   void CancelPendingArchive(int tab_id);
+  void CommitPendingArchive(int tab_id, bool transferred);
+  void EnsurePendingModelObserved(TabStripModel* model);
+  void PrunePendingModelObserver(TabStripModel* model);
+  void ClearPendingArchivesForModel(TabStripModel* tab_strip_model);
+  void OnClearTodayTabSettled(uint64_t batch_id, bool closed);
   void RebindActiveSecurityObserver();
+  void RebindActiveZoomObserver();
+  void OnActiveTabZoomChanged(content::WebContents* wc,
+                              double old_zoom_level,
+                              double new_zoom_level,
+                              bool can_show_bubble);
+  void OnSidebarCollapseChanged(bool now_collapsed_or_collapsing);
+  void ShowToastIfActive(const std::string& message);
   void ScheduleCoalescedSnapshot();
   bool TopToolbarPreferredVisible(BrowserWindowInterface* browser) const;
   void ApplyTopToolbarPreference();
@@ -263,7 +281,9 @@ class ZanInvarSidebar : public TabStripModelObserver,
   int flyout_bottom_corner_radius_dip_ = 0;
 
   class PendingArchiveObserver;
+  class PendingModelObserver;
   class ActiveSecurityObserver;
+  class ActiveZoomObserver;
 
   struct TabPlacement {
     std::string space_id;
@@ -284,7 +304,16 @@ class ZanInvarSidebar : public TabStripModelObserver,
     std::string space_id;
     int32_t reply_surface_id = -1;
     uint64_t req_id = 0;
+    uint64_t clear_today_batch_id = 0;
+    raw_ptr<TabStripModel> source_model = nullptr;
     std::unique_ptr<PendingArchiveObserver> observer;
+  };
+
+  struct ClearTodayBatch {
+    int remaining = 0;
+    int closed = 0;
+    raw_ptr<TabStripModel> source_model = nullptr;
+    std::string profile_id;
   };
 
   base::CallbackListSubscription session_restored_subscription_;
@@ -301,6 +330,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   base::flat_map<std::string, base::flat_map<int, TabPlacement>>
       tab_placements_by_profile_;
   std::unique_ptr<ActiveSecurityObserver> active_security_observer_;
+  std::unique_ptr<ActiveZoomObserver> active_zoom_observer_;
   std::set<std::string> restoring_archive_ids_;
   std::set<std::string> requested_favicon_hosts_;
   std::set<std::string> requested_omnibox_favicon_urls_;
@@ -313,6 +343,11 @@ class ZanInvarSidebar : public TabStripModelObserver,
   std::string cached_omnibox_query_;
   base::ListValue cached_omnibox_matches_;
   base::flat_map<int, PendingArchive> pending_archives_;
+  base::flat_map<TabStripModel*, std::unique_ptr<PendingModelObserver>>
+      pending_model_observers_;
+  base::flat_map<uint64_t, ClearTodayBatch> clear_today_batches_;
+  uint64_t next_clear_today_batch_id_ = 1;
+  SidebarCollapseToastState collapse_toast_state_;
   uint64_t shared_read_seq_ = 0;
   uint64_t show_profile_seq_ = 0;
   uint64_t update_status_seq_ = 0;

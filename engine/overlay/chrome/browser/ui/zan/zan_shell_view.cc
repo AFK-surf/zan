@@ -615,7 +615,11 @@ bool ZanShellView::HandleBrowserShortcut(const std::string& action) {
           cur = SidebarCollapseState::kExpanded;
           break;
       }
-      state_controller_->RequestCollapse(ComputeNextCollapsedOnToggle(cur));
+      const bool target_collapsed = ComputeNextCollapsedOnToggle(cur);
+      if (invar_sidebar_) {
+        invar_sidebar_->MarkExplicitSidebarToggle(target_collapsed);
+      }
+      state_controller_->RequestCollapse(target_collapsed);
       return true;
     }
     return false;

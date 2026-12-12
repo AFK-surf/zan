@@ -5350,7 +5350,7 @@ test "Zen 1.25.1b parity: 3x2 Essentials, 14pt folder indent, 2em title fade, ho
     t.move_to(120.0, 700.0)
     t.run_for(250.0)
     t.click(view::Role::Button, label="Clear Today tabs")
-    debug_assert(calls.contains("archiveTab:{\"id\":104}") && !calls.contains("archiveTab:{\"id\":103}"), "Clear archives the Today tabs but the shown one")
+    debug_assert(calls.contains("clearToday:{\"ids\":[104]}") && !calls.contains("clearToday:{\"ids\":[103]}"), "Clear archives the Today tabs but the shown one")
 
     // 4. The foot shows every Space (the open one too) and a press switches; the Space's name heads the pinned area.
     for lbl in ["Space Work", "Space Research", "Space Media", "Library", "Create New"] {
@@ -5502,7 +5502,7 @@ test "PR #148 R2 Astra probes: ShouldCopyTabUrl NTP parity, fade-in first-frame 
     debug_assert(calls.length() == 0, "hold-across-fade-in Clear click must be suppressed: " + calls.join(","))
     // Now already visible (alpha >= 0.5): normal click archives tab 104!
     t.click(view::Role::Button, label="Clear Today tabs")
-    debug_assert(calls.contains("archiveTab:{\"id\":104}"), "visible Clear click archives Today tab 104")
+    debug_assert(calls.contains("clearToday:{\"ids\":[104]}"), "visible Clear click archives Today tab 104")
     // Same frame-1 click AND 250ms hold-across-fade-in guard for Site Controls (default strict corner gate ON!).
     calls.clear()
     t.move_to(400.0, 300.0)
