@@ -119,4 +119,112 @@ test "page menu audit: positive hover control" {
     pm_check(state.get().path == [3,-1],pm_edge_report(calls))
   })
 }
-
+test "page menu audit: closed child level is inert and Escape unmounts it" {
+  let closed = pm_parse("{\"epoch\":1,\"level\":1,\"path\":[0],\"items\":[{\"type\":\"submenu\",\"id\":7,\"label\":\"Top\",\"items\":[{\"type\":\"command\",\"id\":8,\"label\":\"Child\"}]}]}")
+  pm_check(closed.items.length() == 0 && page_menu_level_items(closed, 1).length() == 0, "closed level packet must be empty")
+  let state = signals::signal(PageMenuState::of(pm_test_items(), path=[3, 0], level=1))
+  let calls = PmCalls::{ calls: [] }
+  let t = pm_tree(state, calls)
+  t.draw()
+  pm_check(t.find("Autofill") is Some(_), "open child level must render")
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  pm_check(t.find("Autofill") is None, "closed child level must unmount rows")
+  pm_check(!calls.has("pageMenuActivate", "[3,0]"), pm_edge_report(calls))
+  t.dispose()
+}
+test "page menu audit: cancel drops pending open and aim timers" {
+  pm_edge_tree(fn(t, state, calls) {
+    let (x, y) = pm_at(t, "1Password")
+    t.move_to(x, y)
+    t.frame()
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    pm_check(calls.count("pageMenuCancel") == 1 && !calls.has("pageMenuPath", "[3,-1]"), pm_edge_report(calls))
+  })
+  pm_edge_tree(fn(t, state, calls) {
+    let (x, y) = pm_at(t, "1Password")
+    t.move_to(x, y)
+    t.frame()
+    t.wheel(3.0, 3.0, 45.0)
+    t.run_for(400.0)
+    pm_check(calls.count("pageMenuCancel") == 1 && !calls.has("pageMenuPath", "[3,-1]"), pm_edge_report(calls))
+  })
+  pm_edge_tree(fn(t, state, calls) {
+    let (ox, oy) = pm_at(t, "1Password")
+    t.move_to(ox, oy)
+    t.frame()
+    t.run_for(350.0)
+    state.set(PageMenuState::{ ..state.get(), sub_rect: (276.0, oy - 20.0, 230.0, 120.0) })
+    let (_, iy) = pm_at(t, "Inspect")
+    t.move_to(ox + 60.0, iy)
+    t.frame()
+    pm_check(state.get().path == [3, -1], "aim precondition")
+    t.wheel(3.0, 3.0, 45.0)
+    t.run_for(420.0)
+    pm_check(calls.count("pageMenuCancel") == 1 && !calls.has("pageMenuPath", "[4]"), pm_edge_report(calls))
+  })
+}
+test "page menu audit: aim triangle uses window coordinates" {
+  pm_edge_tree(fn(t, state, calls) {
+    let items = [page_menu_cmd(9, "First"), page_menu_cmd(10, "Cross"), page_menu_sub(11, "Open", [page_menu_cmd(12, "Leaf")])]
+    state.set(PageMenuState::of(items, epoch=2))
+    t.draw()
+    let (_, oy) = pm_at(t, "Open")
+    let (_, cy) = pm_at(t, "Cross")
+    let (x, _, w, _) = t.get(view::Role::Menu, label="Page Context Menu").rect
+    let sub = (x + w - 4.0, oy - 46.0, 220.0, 93.0)
+    let a = x + w - 128.0
+    let b = a + 92.0
+    t.move_to(a, oy)
+    t.run_for(350.0)
+    pm_check(state.get().path == [2, -1], "submenu not open")
+    state.set(PageMenuState::{ ..state.get(), sub_rect: sub })
+    t.frame()
+    t.move_to(b, cy)
+    t.frame()
+    pm_check(state.get().path == [2, -1], "aim lost in window coordinates: \{pm_edge_report(calls)}")
+  })
+}
+test "page menu audit: separator normalization keeps host indices" {
+  pm_edge_tree(fn(t, state, calls) {
+    let items = [page_menu_sep(), page_menu_cmd(1, "A"), page_menu_sep(), page_menu_sep(), page_menu_cmd(2, "B"), page_menu_sep()]
+    state.set(PageMenuState::of(items, epoch=2))
+    t.run_for(300.0)
+    let mut lines = 0
+    for rect in t.drawn_rects() {
+      let (_, _, w, h, _) = rect
+      if w > 100.0 && h == 1.0 { lines += 1 }
+    }
+    pm_check(lines == 1, "expected 1 separator line, got \{lines}")
+    pm_check(page_menu_row_top(items, 1) == PAGE_MENU_PAD, "leading separator must not shift first row")
+    t.click(view::Role::Button, label="B")
+    pm_check(calls.has("pageMenuActivate", "[4]"), "B must keep host index 4: \{pm_edge_report(calls)}")
+  })
+}
+test "page menu audit: disabled hover and light/dark contrast" {
+  pm_edge_tree(fn(t, state, calls) {
+    let (x, y) = pm_at(t, "Forward")
+    t.move_to(x, y)
+    t.run_for(400.0)
+    t.key(ui::key_code_enter)
+    pm_check(calls.count("pageMenuActivate") == 0 && !calls.has("pageMenuPath", "[1]"), pm_edge_report(calls))
+  })
+  let pairs = [(false, false), (true, true), (false, true), (true, false)]
+  for pair in pairs {
+    let (sys_dark, menu_dark) = pair
+    with_zan_test_signal_checks(fn() {
+      with_zan_test_globals(fn() {
+        let state = signals::signal(PageMenuState::{ ..pm_state([0]), dark_mode: Some(menu_dark) })
+        let t = ui::Tester::tree(fn(r : view::View) {
+          build_page_menu_level(r, state, fn(_, _) { () })
+        }, w=320.0, h=200.0, dark=sys_dark, theme=lg::ui_theme)
+        t.run_for(400.0)
+        t.assert_shadow_clip(sigma=2.5, include_viewport=true, label="menu")
+        lg::assert_apple_ui(t, label="menu")
+        t.assert_contrast(label="menu")
+        t.dispose()
+      })
+    })
+  }
+}

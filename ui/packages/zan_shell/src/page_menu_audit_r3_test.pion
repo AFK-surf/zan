@@ -109,4 +109,3 @@ test "page menu audit r3: valid slot and invalid ancestors" {
  let bad=pm_parse("{\"epoch\":2,\"level\":1,\"path\":[0,0],\"items\":[{\"type\":\"submenu\",\"label\":\"Z\",\"id\":1,\"enabled\":false,\"items\":[{\"type\":\"command\",\"id\":4,\"label\":\"ok\"}]}]}")
  pm_check(bad.items.length()==0,"disabled parent")
 }
-
