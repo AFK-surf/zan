@@ -20,6 +20,7 @@ jobs:
     timeout-minutes: 3
     outputs:
       updater: ${{ steps.filter.outputs.updater }}
+      updater_win: ${{ steps.filter.outputs.updater_win }}
       installer: ${{ steps.filter.outputs.installer }}
       ui: ${{ steps.filter.outputs.ui }}
       browser: ${{ steps.filter.outputs.browser }}
@@ -28,6 +29,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # On every run, whatever changed: what the classifier leaves off is held to what the jobs it switches really
+      # read, and a change to the reader (a real browser script, the native bridge) starts no other job that would say.
+      - name: Hold the classifier to the repository
+        run: bash .github/scripts/test-classify-ci-changes.sh
       - name: Classify changed paths
         id: filter
         env:
@@ -168,7 +173,7 @@ jobs:
   updater-win:
     name: Go Updater Tests (Windows)
     needs: changes
-    if: needs.changes.outputs.updater == 'true'
+    if: needs.changes.outputs.updater_win == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -815,7 +820,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ui == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: macos-15
-    timeout-minutes: 10
+    # 8m20s has been seen with the long leak gate and the real browser cases both due: 15 leaves a slow runner room.
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: write # ci-prune-caches.sh deletes superseded main CAS caches
@@ -1073,6 +1079,32 @@ jobs:
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-${{ steps.deps.outputs.invar_rev }}-
             zan-win-ui-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
             zan-win-pion-cas-v2-${{ env.WIN_TC_ID }}-${{ steps.deps.outputs.pion_rev }}-
+
+      # The offline tests build the real zan-updater.exe once (updater_wire_parity_test.py). With the updater jobs' Go
+      # and the build cache they save on main, that is a compile of the updater's own packages and a link instead of
+      # a cold build of the standard library on every run. Restore only: the updater jobs keep the cache.
+      - uses: actions/setup-go@v5
+        id: setup-go
+        with:
+          go-version-file: updater/go.mod
+          cache: false
+
+      - name: Locate Go module & build caches
+        id: go-env
+        shell: bash
+        run: |
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module & build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.go-env.outputs.mod }}
+            ${{ steps.go-env.outputs.build }}
+          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
+          restore-keys: |
+            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         shell: cmd

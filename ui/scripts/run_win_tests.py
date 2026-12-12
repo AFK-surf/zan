@@ -6,55 +6,73 @@ import glob
 import os
 import subprocess
 import sys
+import time
 
 EXTRA_CC_SRCS = {
     "profile_gate_test.cc": ["engine/overlay/chrome/browser/ui/zan/zan_profile_gate.cc"],
 }
+WORKERS = 4
+# Builds the real updater with Go: a minute or more where no Go build cache was restored, so it never starts last.
+RUN_FIRST = ("updater_wire_parity_test.py",)
 
 
-def run_cmds(cmds: list[list[str]]) -> tuple[int, str]:
+def run_cmds(cmds: list[list[str]]) -> tuple[int, str, float]:
+    started = time.monotonic()
     chunks: list[str] = []
+    rc = 0
     for cmd in cmds:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         if proc.stdout:
             chunks.append(proc.stdout)
         if proc.returncode != 0:
-            return proc.returncode, "".join(chunks)
-    return 0, "".join(chunks)
+            rc = proc.returncode
+            break
+    return rc, "".join(chunks), time.monotonic() - started
 
 
 def main() -> int:
+    started = time.monotonic()
     cxx = os.environ["CXX"]
     os.makedirs(os.path.join("ui", "out"), exist_ok=True)
     base_cxx = [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Iengine/overlay"]
     cc_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.cc")))
     py_tests = sorted(glob.glob(os.path.join("ui", "scripts", "*_test.py")))
 
-    tasks: list[tuple[str, list[list[str]]]] = []
+    tasks: list[tuple[str, str, list[list[str]]]] = []
     for src in cc_tests:
         base = os.path.basename(src)
         name = base[:-3]
         exe = os.path.join("ui", "out", f"{name}.exe")
         srcs = [*EXTRA_CC_SRCS.get(base, []), src]
-        tasks.append((name, [[*base_cxx, *srcs, "-o", exe], [exe]]))
+        tasks.append((name, src, [[*base_cxx, *srcs, "-o", exe], [exe]]))
     for script in py_tests:
-        tasks.append((script.replace("\\", "/"), [[sys.executable, script]]))
+        tasks.append((script.replace("\\", "/"), script, [[sys.executable, script]]))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [(name, executor.submit(run_cmds, cmds)) for name, cmds in tasks]
-        results = [(name, fut.result()) for name, fut in futures]
+    # Started longest first as far as that can be told (RUN_FIRST, then the largest source: the long harnesses are the
+    # big files), since one left for last runs on alone after the others are done; reported in the order discovered.
+    def start_order(task: tuple[str, str, list[list[str]]]) -> tuple[bool, int]:
+        return os.path.basename(task[1]) not in RUN_FIRST, -os.path.getsize(task[1])
 
-    failed = 0
-    for name, (rc, output) in results:
-        print(f"=== {name} (rc={rc}) ===", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as executor:
+        futures = {name: executor.submit(run_cmds, cmds) for name, _, cmds in sorted(tasks, key=start_order)}
+        results = [(name, futures[name].result()) for name, _, _ in tasks]
+
+    failed = []
+    for name, (rc, output, seconds) in results:
+        print(f"=== {name} (rc={rc}, {seconds:.1f}s) ===", flush=True)
         if output:
             print(output, end="", flush=True)
         if rc != 0:
-            failed += 1
+            failed.append(name)
 
+    slowest = ", ".join(
+        f"{name} {seconds:.1f}s" for name, (_, _, seconds) in sorted(results, key=lambda r: -r[1][2])[:5]
+    )
+    timing = f"{WORKERS}-way parallel on {os.cpu_count()} CPUs, {time.monotonic() - started:.1f}s; slowest: {slowest}"
     if failed:
+        print(f"WIN_OFFLINE_TESTS_FAILED: {len(failed)}/{len(results)} failed: {', '.join(failed)} ({timing})", flush=True)
         return 1
-    print(f"WIN_OFFLINE_TESTS_OK: {len(results)}/{len(results)} passed (auto-discovered)", flush=True)
+    print(f"WIN_OFFLINE_TESTS_OK: {len(results)}/{len(results)} passed (auto-discovered, {timing})", flush=True)
     return 0
 
 

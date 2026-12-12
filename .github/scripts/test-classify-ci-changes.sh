@@ -53,6 +53,12 @@ assert_case() {
   local want_ui="$8"
   local want_browser="$9"
   local want_leak_long="${10:-false}"
+  # the updater column says true (both updater jobs), false (neither) or linux (the Linux job without the Windows one)
+  local want_updater_win="${want_updater}"
+  if [[ "${want_updater}" == "linux" ]]; then
+    want_updater=true
+    want_updater_win=false
+  fi
 
   local out_file="${WORK}/out.txt"
   : > "${out_file}"
@@ -66,8 +72,8 @@ assert_case() {
 
   local got want
   got="$(cat "${out_file}")"
-  want="$(printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s' \
-    "${want_updater}" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}")"
+  want="$(printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s' \
+    "${want_updater}" "${want_updater_win}" "${want_installer}" "${want_ui}" "${want_browser}" "${want_leak_long}")"
   if [[ "${got}" != "${want}" ]]; then
     fail "${name}: got:
 ${got}
@@ -96,10 +102,10 @@ assert_case "push-main-winres" push "" "${BASE_SHA}" "${HEAD}" true true false f
 HEAD="$(commit_paths installer/ui/src/main.pion)"
 assert_case "pr-installer-no-ui" pull_request "${BASE_SHA}" "" "${HEAD}" true true false false
 
-# 2b. scripts/release/native-host-check.mjs -> updater + ui + browser; other scripts/release/* -> updater + installer
+# 2b. scripts/release/native-host-check.mjs -> Linux updater + ui + browser; other scripts/release/* -> updater + installer
 HEAD="$(commit_paths scripts/release/native-host-check.mjs)"
-assert_case "pr-release-native-host-check" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true
-assert_case "push-main-release-native-host-check" push "" "${BASE_SHA}" "${HEAD}" true false true true
+assert_case "pr-release-native-host-check" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
+assert_case "push-main-release-native-host-check" push "" "${BASE_SHA}" "${HEAD}" linux false true true
 
 HEAD="$(commit_paths scripts/release/win-go-build.mjs)"
 assert_case "push-main-win-go-build" push "" "${BASE_SHA}" "${HEAD}" true true false false
@@ -117,7 +123,7 @@ assert_case "pr-installer-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" fals
 assert_case "push-main-installer-deps-env" push "" "${BASE_SHA}" "${HEAD}" false true true true
 
 # 4. ui/* -> ui + browser (all packages & scripts, including non-ASCII UTF-8 and newline paths);
-#    verify-native-ui.sh -> updater too (it answers leak_long, which the checks of section 11 run by updater hold)
+#    verify-native-ui.sh -> the Linux updater too (it answers leak_long, which the checks of section 11 it runs hold)
 HEAD="$(commit_paths ui/packages/zan_shell/src/sidebar.pion)"
 assert_case "pr-ui-zan-shell" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
 
@@ -128,7 +134,7 @@ HEAD="$(commit_paths ui/packages/proto/ui_contracts.pion)"
 assert_case "pr-ui-proto" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
 
 HEAD="$(commit_paths ui/scripts/verify-native-ui.sh)"
-assert_case "pr-ui-verify-script" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true true
+assert_case "pr-ui-verify-script" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true true
 
 HEAD="$(commit_paths "ui/packages/zan_shell/src/侧栏.pion")"
 assert_case "pr-ui-non-ascii-path" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
@@ -139,31 +145,122 @@ HEAD="$(commit_paths "${NL_PATH}")"
 assert_case "pr-ui-newline-path" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
 assert_case "push-main-ui-newline-path" push "" "${BASE_SHA}" "${HEAD}" false false true true
 
-# 5. engine/* & engine-manifest.json -> updater + ui + browser
+# 5. engine/* & engine-manifest.json -> Linux updater + ui, never the Windows updater job; browser for what the real
+#    browser cases read (the ABI headers zan_*_abi.h, engine/VERSION, engine/scripts/* but the patch applier,
+#    engine-manifest.json) and for any other engine path not known to be engine source
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h)"
-assert_case "pr-engine-invar-abi" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true true
-assert_case "push-main-engine-invar-abi" push "" "${BASE_SHA}" "${HEAD}" true false true true true
+assert_case "pr-engine-invar-abi" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true true
+assert_case "push-main-engine-invar-abi" push "" "${BASE_SHA}" "${HEAD}" linux false true true true
+for ABI in engine/overlay/chrome/browser/ui/zan/zan_diag_abi.h engine/overlay/chrome/browser/ui/zan/zan_next_abi.h; do
+  HEAD="$(commit_paths "${ABI}")"
+  assert_case "pr-engine-abi-${ABI}" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
+  assert_case "push-main-engine-abi-${ABI}" push "" "${BASE_SHA}" "${HEAD}" linux false true true
+done
 
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_session_placement.cc)"
-assert_case "pr-engine-session-placement" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true
+assert_case "pr-engine-session-placement" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false
 
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_crash_recovery.cc)"
-assert_case "push-main-engine-crash-recovery" push "" "${BASE_SHA}" "${HEAD}" true false true true
+assert_case "push-main-engine-crash-recovery" push "" "${BASE_SHA}" "${HEAD}" linux false true false
 
 HEAD="$(commit_paths engine/scripts/sync-engine.mjs)"
-assert_case "pr-engine-sync-engine" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true
-assert_case "push-main-engine-sync-engine" push "" "${BASE_SHA}" "${HEAD}" true false true true
+assert_case "pr-engine-sync-engine" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
+assert_case "push-main-engine-sync-engine" push "" "${BASE_SHA}" "${HEAD}" linux false true true
 
 HEAD="$(commit_paths engine-manifest.json)"
-assert_case "pr-engine-manifest" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true
+assert_case "pr-engine-manifest" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
 
 HEAD="$(commit_paths engine/VERSION)"
-assert_case "pr-engine-version" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true
-assert_case "push-main-engine-version" push "" "${BASE_SHA}" "${HEAD}" true false true true
+assert_case "pr-engine-version" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
+assert_case "push-main-engine-version" push "" "${BASE_SHA}" "${HEAD}" linux false true true
 
-# 6. Classifier script & its test -> updater only (runs test-classify-ci-changes.sh)
+# 5b. Engine source (engine/overlay/* but the ABI headers, and the patch applier with its test) -> no browser:
+#     headers, build files and assets as much as .cc, in any mix with offline tests, and names that only look like
+#     an ABI header's
+for SOURCE in engine/overlay/chrome/browser/ui/zan/zan_inset_corner_masks.h engine/overlay/chrome/browser/ui/zan/BUILD.gn \
+  engine/overlay/chrome/browser/ui/zan/zan_abi_notes.h engine/overlay/chrome/browser/ui/zan/zan_diag_abi.h.in \
+  engine/overlay/chrome/browser/ui/tabs/zan_diag_abi.h engine/overlay/chrome/browser/ui/zan/diag_abi.h \
+  engine/overlay/chrome/browser/ui/zan/zan_invar_view_mac.mm engine/overlay/chrome/browser/ui/tabs/tab_strip_model.cc \
+  engine/overlay/chrome/app/theme/zan/product_logo.svg engine/scripts/apply-patches.mjs engine/scripts/apply-patches.test.mjs \
+  "engine/overlay/chrome/browser/ui/zan/嵌入.h" $'engine/overlay/chrome/browser/ui/zan/line1\nline2.h'; do
+  HEAD="$(commit_paths "${SOURCE}")"
+  assert_case "pr-engine-source-${SOURCE}" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false
+  assert_case "push-main-engine-source-${SOURCE}" push "" "${BASE_SHA}" "${HEAD}" linux false true false
+done
+HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/BUILD.gn engine/overlay/chrome/browser/ui/zan/zan_inset_corner_masks.cc \
+  engine/overlay/chrome/browser/ui/zan/zan_inset_corner_masks.h engine/overlay/chrome/browser/ui/zan/zan_inset_corner_policy.h \
+  engine/scripts/apply-patches.mjs engine/scripts/apply-patches.test.mjs ui/scripts/compact_header_policy_test.py \
+  ui/scripts/inset_corner_masks_test.py)"
+assert_case "pr-engine-source-with-offline-tests" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false
+
+#     what is left of engine/ keeps the browser: the other scripts (the cases run sync-engine and e2e-real-engine, and a
+#     script nobody has looked at yet is not known to be out of them), build arguments, patches, and names that only
+#     begin like the patch applier's
+for KEPT in engine/scripts/e2e-real-engine.mjs engine/scripts/e2e-cdp-client.mjs engine/scripts/e2e-ax-helper.mjs \
+  engine/scripts/new-tool.mjs engine/scripts/apply-patches.mjs.bak engine/scripts/apply-patches-win.mjs \
+  engine/scripts/lib/apply-patches.mjs engine/gn/win.gn engine/patches/0001-zan.patch engine/overlay.txt; do
+  HEAD="$(commit_paths "${KEPT}")"
+  assert_case "pr-engine-keeps-browser-${KEPT}" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
+done
+#     one path that keeps the browser among engine source keeps it; so does an ABI header renamed to an ordinary one
+HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc engine/scripts/e2e-real-engine.mjs)"
+assert_case "pr-engine-source-and-e2e-script" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
+HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc ui/packages/zan_shell/src/sidebar.pion)"
+assert_case "pr-engine-source-and-ui-package" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true true
+HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_shell_view.cc updater/cmd/zan-updater/main.go)"
+assert_case "pr-engine-source-and-updater" pull_request "${BASE_SHA}" "" "${HEAD}" true true true false
+git -C "${REPO}" checkout -q -f "${BASE_SHA}"
+git -C "${REPO}" clean -fdq
+mkdir -p "${REPO}/engine/overlay/chrome/browser/ui/zan"
+printf 'typedef struct ZanInvarAbi ZanInvarAbi;\nvoid zan_attach(void);\nvoid zan_detach(void);\nvoid zan_frame(void);\n' \
+  > "${REPO}/engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h"
+git -C "${REPO}" add engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h
+git -C "${REPO}" commit -q -m "add the ABI header before rename"
+PRE_RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+git -C "${REPO}" mv engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h engine/overlay/chrome/browser/ui/zan/zan_embed_surface.h
+git -C "${REPO}" commit -q -m "rename the ABI header"
+POST_RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+assert_case "pr-engine-abi-renamed" pull_request "${PRE_RENAME_SHA}" "" "${POST_RENAME_SHA}" linux false true true true
+assert_case "push-main-engine-abi-renamed" push "" "${PRE_RENAME_SHA}" "${POST_RENAME_SHA}" linux false true true true
+
+# 5c. An offline test beside its runners (ui/scripts/*_test.{py,cc,cc.in}) -> ui without browser; anything below
+#     ui/scripts/ (real_browser/ is what the cases run), and every other script, keeps it
+for OFFLINE in ui/scripts/store_io_test.py ui/scripts/win_layout_policy_test.cc ui/scripts/window_padding_test.cc.in \
+  ui/scripts/real_browser_userdata_test.py "ui/scripts/侧栏_test.py" $'ui/scripts/line1\nline2_test.cc'; do
+  HEAD="$(commit_paths "${OFFLINE}")"
+  assert_case "pr-offline-test-${OFFLINE}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true false
+  assert_case "push-main-offline-test-${OFFLINE}" push "" "${BASE_SHA}" "${HEAD}" false false true false
+done
+for KEPT in ui/scripts/real_browser/profiles.py ui/scripts/real_browser/userdata_test.py ui/scripts/real_browser/deep/probe_test.cc \
+  ui/scripts/helpers/shared_test.py ui/scripts/run_win_tests.py ui/scripts/win_embed_smoke.c ui/scripts/appkit_smoke.m \
+  ui/scripts/fetch-deps.sh ui/scripts/check-pr-budget.sh ui/scripts/store_io_test.py.bak ui/scripts/store_io_test.pyc \
+  ui/scripts/store_io_tests.py ui/scripts/window_padding_test.cc.inc ui/packages/zan_shell/src/store_test.py \
+  ui/scriptsx_test.py; do
+  HEAD="$(commit_paths "${KEPT}")"
+  assert_case "pr-ui-keeps-browser-${KEPT}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
+done
+HEAD="$(commit_paths ui/scripts/store_io_test.py ui/scripts/real_browser/profiles.py)"
+assert_case "pr-offline-test-and-real-browser" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true
+HEAD="$(commit_paths ui/scripts/store_io_test.py ui/deps.env)"
+assert_case "pr-offline-test-and-deps-env" pull_request "${BASE_SHA}" "" "${HEAD}" false true true true true
+#     an offline test moved under real_browser/ is a change to real_browser/ (and one moved out of it too)
+git -C "${REPO}" checkout -q -f "${BASE_SHA}"
+git -C "${REPO}" clean -fdq
+mkdir -p "${REPO}/ui/scripts/real_browser"
+printf 'import unittest\n\n\nclass ProbeTest(unittest.TestCase):\n    def test_probe(self):\n        self.assertTrue(True)\n' \
+  > "${REPO}/ui/scripts/probe_test.py"
+git -C "${REPO}" add ui/scripts/probe_test.py
+git -C "${REPO}" commit -q -m "add an offline test before rename"
+PRE_RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+git -C "${REPO}" mv ui/scripts/probe_test.py ui/scripts/real_browser/probe_test.py
+git -C "${REPO}" commit -q -m "move the test under real_browser"
+POST_RENAME_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+assert_case "pr-offline-test-moved-into-real-browser" pull_request "${PRE_RENAME_SHA}" "" "${POST_RENAME_SHA}" false false true true
+assert_case "pr-offline-test-moved-out-of-real-browser" pull_request "${POST_RENAME_SHA}" "" "${PRE_RENAME_SHA}" false false true true
+
+# 6. Classifier script & its test -> the Linux updater only (it runs test-classify-ci-changes.sh)
 HEAD="$(commit_paths .github/scripts/classify-ci-changes.sh .github/scripts/test-classify-ci-changes.sh)"
-assert_case "pr-classifier-self" pull_request "${BASE_SHA}" "" "${HEAD}" true false false false
+assert_case "pr-classifier-self" pull_request "${BASE_SHA}" "" "${HEAD}" linux false false false
 
 # 7. Fail-closed negative controls: unknown root file, new action, ci.yml, release.yml -> all jobs true
 #    (leak_long is no job: the diff is known here, and only ci.yml of these is one of the long leak gate's paths)
@@ -240,7 +337,7 @@ for NEIGHBOUR in ui/packages/proto/pion.toml ui/packages/zan_shell/src/entry_tes
   assert_case "pr-leak-short-${NEIGHBOUR}" pull_request "${BASE_SHA}" "" "${HEAD}" false false true true false
 done
 HEAD="$(commit_paths engine/overlay/chrome/browser/ui/zan/zan_invar_abi.hh)"
-assert_case "pr-leak-short-engine-neighbour" pull_request "${BASE_SHA}" "" "${HEAD}" true false true true false
+assert_case "pr-leak-short-engine-neighbour" pull_request "${BASE_SHA}" "" "${HEAD}" linux false true false false
 
 # one listed path among others, and names git would quote without -z (not ASCII, a newline) under frame_log/
 HEAD="$(commit_paths docs/notes.md updater/go.mod ui/packages/zan_shell/src/entry.pion)"
@@ -358,7 +455,401 @@ if "          ZAN_LEAK_LONG: ${{ needs.changes.outputs.leak_long == 'true' && '1
 m_upd = re.search(r"(?m)^  updater:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd or "ui/scripts/updater_wire_parity_test.py" not in m_upd.group("body"):
     sys.exit("ci.yml updater job must run ui/scripts/updater_wire_parity_test.py")
+
+# updater_win and browser reach what they switch on, and the changes job runs this file on every run, before it
+# classifies (sections 13 and 14 count on that: a change to what reads a file starts no other job that runs them)
+if "      updater_win: ${{ steps.filter.outputs.updater_win }}\n" not in text:
+    sys.exit("ci.yml changes job must output updater_win from the classifier step")
+m_changes = re.search(r"(?m)^  changes:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
+held_step = "        run: bash .github/scripts/test-classify-ci-changes.sh\n"
+classify_step = "        run: bash .github/scripts/classify-ci-changes.sh\n"
+if not m_changes or not 0 <= m_changes.group("body").find(held_step) < m_changes.group("body").find(classify_step):
+    sys.exit("ci.yml changes job must run test-classify-ci-changes.sh as a step of its own before it classifies")
+if re.search(r"(?m)^ +if:", m_changes.group("body")) or "continue-on-error" in m_changes.group("body"):
+    sys.exit("ci.yml changes job and its steps must run unconditionally and stop on a failure")
+if "    if: needs.changes.outputs.updater == 'true'\n" not in m_upd.group("body"):
+    sys.exit("ci.yml updater must keep if: needs.changes.outputs.updater == 'true'")
+if "bash .github/scripts/test-classify-ci-changes.sh" not in m_upd.group("body"):
+    sys.exit("ci.yml updater job must run .github/scripts/test-classify-ci-changes.sh")
+m_upd_win = re.search(r"(?m)^  updater-win:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
+if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win.group("body"):
+    sys.exit("ci.yml updater-win must run on if: needs.changes.outputs.updater_win == 'true'")
+browser_step = (
+    "      - name: Run real browser profile cases\n"
+    "        if: needs.changes.outputs.browser == 'true'\n"
+)
+for job, m_job in (("native-ui", m_mac), ("native-ui-win", m_win)):
+    if m_job.group("body").count(browser_step) != 1 or m_job.group("body").count("./.github/actions/real-browser") != 1:
+        sys.exit(f"ci.yml {job} must run the real browser cases once, on needs.changes.outputs.browser == 'true'")
+
+# native-ui-win builds the updater in its offline tests from the Go build cache the updater jobs save: the same key,
+# and no save of its own
+go_key = re.search(r"(?m)^          key: (zan-go-v1-.+)$", m_upd_win.group("body"))
+if not go_key or f"          key: {go_key.group(1)}\n" not in m_win.group("body"):
+    sys.exit("ci.yml native-ui-win must restore the Go cache under the key updater-win saves")
+if "steps.go-cache" in m_win.group("body") or "go-version-file: updater/go.mod" not in m_win.group("body"):
+    sys.exit("ci.yml native-ui-win must set up updater/go.mod's Go and only restore the Go cache")
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
+
+# 13. The classifier's narrow arms held to the repository as it is. Each file the native library and its harnesses
+#     include from engine/, each file the real browser cases read, and each file the Windows updater job reads from
+#     outside its own trees must, changed alone, still switch on what uses it. The changes job runs this file on every
+#     pull request and push, so an arm gone stale fails the change that would have made it so.
+cat > "${WORK}/held_scan.py" <<'PY'
+"""Print `<output>\t<path>` for every file that what <output> switches on reads: held_scan.py <root> [--repository]."""
+import ast, posixpath, re, shlex, subprocess, sys
+
+root = sys.argv[1]
+listed = subprocess.run(["git", "-C", root, "ls-files", "-z"], check=True, capture_output=True).stdout
+tracked = {p for p in listed.decode("utf-8").split("\0") if p}
+dirs = {p[:i] for p in tracked for i, c in enumerate(p) if c == "/"}
+
+def text(path):
+    try:
+        with open(posixpath.join(root, path), encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+def slashed(s):
+    return re.sub(r"/+", "/", s.replace("\\", "/"))
+
+def known(s, base):
+    """The file or directory that a path names, read from the root or from beside the file that names it."""
+    s = slashed(s)
+    found = set()
+    if not s:
+        return found
+    for t in (re.sub(r"^(?:\.{1,2}/)+", "", s), posixpath.normpath(posixpath.join(posixpath.dirname(base), s))):
+        t = t.strip("/")
+        if t in tracked:
+            found.add(t)
+        elif t in dirs:
+            found.add(t + "/a-file-of-this-directory")
+    return found
+
+def spelled(s):
+    """Repository paths spelled out anywhere in a text, in a comment as much as in code."""
+    found = set()
+    for token in re.findall(r"(?:engine|ui|scripts|updater|installer)/[\w./-]*|engine-manifest\.json", slashed(s)):
+        token = token.rstrip("./")
+        if token in tracked:
+            found.add(token)
+        elif token in dirs:
+            found.add(token + "/a-file-of-this-directory")
+    return found
+
+LITERAL = r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')"""
+JOINED = re.compile(LITERAL + r"(?:[\s)]*[,/][\s(]*" + LITERAL + r")+")
+JOINS = re.compile(r"\b(?:Join|join|resolve|relative|Path|PurePath|PurePosixPath|PureWindowsPath|URL)\s*\(|\bJoin-Path\b")
+DYNAMIC_MODULES = {"importlib", "runpy", "imp", "pkgutil", "zipimport"}
+DYNAMIC_NAMES = {"__import__", "exec", "eval", "execfile"}
+
+def arguments(body, start):
+    """What follows a join: its parentheses' contents, or with none (Join-Path) the rest of its line."""
+    if body[start - 1] != "(":
+        end = body.find("\n", start)
+        return body[start:end if end >= 0 else len(body)]
+    depth, i = 1, start
+    while i < len(body) and depth:
+        depth += {"(": 1, ")": -1}.get(body[i], 0)
+        i += 1
+    return body[start:i - 1]
+
+def modules(path, body):
+    """The repository's own modules that a Python file imports, wherever its sys.path may find them."""
+    try:
+        tree = ast.parse(body)
+    except SyntaxError as error:
+        sys.exit(f"{path} cannot be parsed, so what it imports cannot be told: {error}")
+    names = set()
+    for node in ast.walk(tree):  # the code as parsed: a comment or a string that says importlib imports nothing
+        if isinstance(node, ast.Import):
+            names |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            names.add(node.module or "")
+            names |= {f"{node.module or ''}.{alias.name}".strip(".") for alias in node.names}
+        used = getattr(node, "id", None) or getattr(node, "attr", None)  # exec, builtins.exec, x.__import__
+        if isinstance(node, ast.ImportFrom):  # from builtins import __import__ as load
+            used = next((alias.name for alias in node.names if alias.name in DYNAMIC_NAMES), None)
+        elif isinstance(node, ast.Attribute) and used != "__import__":
+            used = used if getattr(node.value, "id", "") in ("builtins", "__builtins__") else None
+        if used in DYNAMIC_NAMES:
+            sys.exit(f"{path} uses {used}, which imports or runs code by a computed name")
+    if DYNAMIC_MODULES & {name.split(".")[0] for name in names}:
+        sys.exit(f"{path} imports import machinery, which imports by a computed name this scan cannot follow")
+    found = set()
+    for name in filter(None, names):
+        for suffix in (name.replace(".", "/") + ".py", name.replace(".", "/") + "/__init__.py"):
+            found |= {p for p in tracked if p == suffix or p.endswith("/" + suffix)}
+    return found
+
+def named(path):
+    """Every repository file and directory that a file names: spelled out, joined from pieces, or imported."""
+    body = text(path)
+    found = spelled(body)
+    literals = lambda s: [m[1:-1] for m in re.findall(LITERAL, s)]
+    for run in JOINED.finditer(body):  # "..", "engine", "VERSION" and Path("engine") / "VERSION" alike
+        joined = "/".join(literals(run.group(0)))
+        found |= spelled(joined) | known(joined, path)
+    for join in JOINS.finditer(body):  # one piece among variables: Join(root, "engine", name)
+        for piece in literals(arguments(body, join.end())):
+            found |= known(piece, path)
+    for literal in literals(body):  # "./sibling.mjs", "../../scripts/release/x.mjs"
+        if literal.startswith(("./", "../", ".\\", "..\\")):
+            found |= known(literal, path)
+    if path.endswith(".py"):
+        found |= modules(path, body)
+    return found
+
+def reach(roots, unread=()):
+    """Everything read from the roots on; unread holds (file, tree) pairs for a tree that file names but leaves alone."""
+    seen, todo = set(), set(roots)
+    while todo:
+        path = todo.pop()
+        if path not in seen:
+            seen.add(path)
+            if path in tracked and not path.endswith(".md"):  # documentation names files without reading them
+                left = tuple(tree for by, tree in unread if by == path)
+                todo |= {name for name in named(path) if not name.startswith(left)} - seen
+    return seen
+
+# the native library and its harnesses: C-family sources of ui/packages and beside the runners (the offline tests
+# compile engine source on purpose and are no part of either). A header is found by its name, whichever brackets
+# include it and whatever directory the compiler is given.
+engine_by_name = {}
+for p in tracked:
+    if p.startswith("engine/"):
+        engine_by_name.setdefault(posixpath.basename(p), set()).add(p)
+
+def engine_includes(path):
+    found = set()
+    for rest in re.findall(r"(?m)^[ \t]*#[ \t]*(?:include|include_next|import)\b[ \t]*(.*)$", text(path)):
+        match = re.match(r'"([^"]+)"|<([^>]+)>', rest)
+        if not match:
+            sys.exit(f"{path} includes `{rest.strip()}`, a name this scan cannot read")
+        found |= engine_by_name.get(posixpath.basename(slashed(match.group(1) or match.group(2))), set())
+    return found
+
+c_family = (".c", ".h", ".m", ".mm", ".cc", ".cpp", ".hpp")
+native = [
+    p for p in tracked
+    if p.endswith(c_family)
+    and (p.startswith("ui/packages/") or (posixpath.dirname(p) == "ui/scripts" and "_test." not in p))
+]
+included, todo = set(), set().union(*map(engine_includes, native))
+while todo:
+    header = todo.pop()
+    if header not in included:
+        included.add(header)
+        todo |= engine_includes(header) - included
+
+browser_roots = {p for p in tracked if p.startswith(("ui/scripts/real_browser/", ".github/actions/real-browser/"))}
+own = ("updater/", "installer/", "scripts/release/")
+updater_win_roots = {p for p in tracked if p.startswith("updater/") and p.endswith((".go", ".mod"))}
+updater_win_roots.add("scripts/release/test-win-machine-installer.ps1")
+
+# sync-engine.mjs builds zan-updater from updater/ to apply a delta and for nothing else, and the real browser cases
+# sync with --no-delta: updater/ is theirs to leave alone only while a line that runs it is found, in whatever file
+# of theirs it is (the action, a script the action runs), and every such line says --no-delta.
+SYNC = "engine/scripts/sync-engine.mjs"
+
+def sync_line(line):
+    """None for a line that runs no sync (a comment may name it), else whether it is one sync passed --no-delta."""
+    try:
+        words = shlex.shlex(line, posix=True, punctuation_chars=True)  # a shell's words: comments off, operators apart
+        words.whitespace_split = True
+        words = list(words)
+    except ValueError:
+        return False  # a quote left open: not a line whose words can be told
+    runs = [i for i, word in enumerate(words) if "sync-engine.mjs" in word]
+    if not runs:
+        return None
+    arguments = words[runs[0] + 1:]
+    for i, word in enumerate(arguments):  # its own arguments end where an operator starts the next command
+        if word and not word.strip(";&|()<>"):
+            arguments = arguments[:i]
+            break
+    return len(runs) == 1 and "--no-delta" in arguments
+
+syncs = [
+    sync_line(line) for p in reach(browser_roots) if p in tracked and p != SYNC and not p.endswith(".md")
+    for line in text(p).splitlines() if "sync-engine.mjs" in line
+]
+syncs = [said for said in syncs if said is not None]
+no_delta = [(SYNC, "updater/")] if syncs and all(syncs) else []
+
+held = {("browser", p) for p in included | reach(browser_roots, no_delta)}
+held |= {("updater_win", p) for p in reach(updater_win_roots) if not p.startswith(own)}
+if "--repository" in sys.argv[2:]:  # the scan itself, held to what is known to be read today
+    for must in (
+        "engine/overlay/chrome/browser/ui/zan/zan_invar_abi.h", "engine/VERSION", "engine-manifest.json",
+        "engine/scripts/sync-engine.mjs", "engine/scripts/e2e-real-engine.mjs", "scripts/release/native-host-check.mjs",
+    ):
+        if ("browser", must) not in held:
+            sys.exit(f"the scan of what the native UI and the real browser cases read no longer finds {must}")
+    if "scripts/release/zan-installer.nsi" not in reach(updater_win_roots):
+        sys.exit("the scan of what the Windows updater job reads no longer finds scripts/release/zan-installer.nsi")
+for key, path in sorted(held):
+    if not path.endswith(".md"):  # documentation switches nothing on, wherever it is
+        print(f"{key}\t{path}")
+PY
+python3 "${WORK}/held_scan.py" "${ROOT}" --repository > "${WORK}/held.txt"
+HELD_COUNT=0
+while IFS=$'\t' read -r HELD_KEY HELD_PATH; do
+  HEAD="$(commit_paths "${HELD_PATH}")"
+  HELD_OUT="$(EVENT_NAME=pull_request PR_BASE_SHA="${BASE_SHA}" PUSH_BEFORE_SHA="" HEAD_SHA="${HEAD}" REPO_DIR="${REPO}" \
+    GITHUB_OUTPUT="" bash "${SCRIPT}" 2>/dev/null)"
+  if ! grep -qx "${HELD_KEY}=true" <<< "${HELD_OUT}"; then
+    fail "${HELD_PATH} is read by what ${HELD_KEY} switches on, but a change to it alone leaves ${HELD_KEY} off:
+${HELD_OUT}"
+  fi
+  HELD_COUNT=$((HELD_COUNT + 1))
+done < "${WORK}/held.txt"
+PASS_COUNT=$((PASS_COUNT + HELD_COUNT))
+
+# 14. The scan of section 13 held to the ways a file gets read, on a repository made for it: a header in angle
+#     brackets and one reached through another, a Python module imported by name, and a path put together from
+#     pieces (in Go, Python, JavaScript and PowerShell) are each found; what the scan cannot follow stops it.
+SCAN="${WORK}/scan"
+mkdir -p "${SCAN}"
+git -C "${SCAN}" init -q
+scan_file() { # <path> <line>...
+  local rel="$1"
+  shift
+  mkdir -p "${SCAN}/$(dirname -- "${rel}")"
+  printf '%s\n' "$@" > "${SCAN}/${rel}"
+  git -C "${SCAN}" add -- "${rel}"
+}
+ZAN_DIR=engine/overlay/chrome/browser/ui/zan
+for REL in engine/VERSION engine-manifest.json "${ZAN_DIR}/zan_invar_abi.h" "${ZAN_DIR}/zan_angle.h" "${ZAN_DIR}/zan_inner.h" \
+  "${ZAN_DIR}/zan_unused.h" "${ZAN_DIR}/zan_pieces.cc" "${ZAN_DIR}/zan_slash.cc" engine/scripts/apply-patches.mjs \
+  engine/scripts/tool.mjs engine/gn/win.gn ui/deps.env ui/scripts/by_name_test.py ui/scripts/by_from_test.py \
+  ui/scripts/pkg/__init__.py ui/scripts/unread_test.py scripts/release/zan-installer.nsi updater/go.mod; do
+  scan_file "${REL}" "fixture"
+done
+scan_file "${ZAN_DIR}/zan_quoted.h" '#include "zan_inner.h"'
+scan_file ui/packages/zan_shell/src/zan_invar_bridge.c '#include <zan_angle.h>' '#  include "zan_quoted.h"' \
+  '#import "zan_invar_abi.h"' '#include <stdint.h>'
+scan_file ui/scripts/real_browser/userdata.py 'import os' 'import by_name_test as by_name' \
+  'from by_from_test import value' 'from pkg import anything' 'from pathlib import Path' \
+  'PIECES = Path("engine") / "overlay" / "chrome" / "browser" / "ui" / "zan" / "zan_pieces.cc"' \
+  'SLASH = os.path.join("engine", "overlay/chrome/browser/ui/zan", "zan_slash.cc")' \
+  'def under(name):' '    return os.path.join(os.getcwd(), "engine", "gn", name)' \
+  '# importlib, __import__ and exec() said in a comment import nothing' \
+  'NOTE = "nor does a string that says importlib.import_module(unread_test) or eval(x)"'
+scan_file engine/scripts/e2e-real-engine.mjs 'import "./apply-patches.mjs";' \
+  'const version = path.resolve(SCRIPT_DIR, "..", "VERSION");'
+scan_file engine/scripts/sync-engine.mjs 'const updaterDir = path.join(rootDir, "updater");'
+scan_file .github/actions/real-browser/action.yml 'run: node engine/scripts/e2e-real-engine.mjs && node engine/scripts/tool.mjs' \
+  'run: node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta'
+scan_file updater/internal/winres/winres_test.go 'package winres' \
+  'var version = filepath.Join("..", "..", "..", "engine", "VERSION")' \
+  'func under(root, name string) string { return filepath.Join(root, "ui", name) }' \
+  'var own = filepath.Join("..", "..", "..", "scripts", "release", "zan-installer.nsi")'
+scan_file scripts/release/test-win-machine-installer.ps1 '$manifest = Join-Path $repoRoot "engine-manifest.json"'
+python3 "${WORK}/held_scan.py" "${SCAN}" > "${WORK}/scanned.txt"
+SCAN_WANT="$(printf '%s\n' \
+  "browser .github/actions/real-browser/action.yml" \
+  "browser engine/VERSION" \
+  "browser engine/a-file-of-this-directory" \
+  "browser engine/gn/a-file-of-this-directory" \
+  "browser ${ZAN_DIR}/zan_angle.h" \
+  "browser ${ZAN_DIR}/zan_inner.h" \
+  "browser ${ZAN_DIR}/zan_invar_abi.h" \
+  "browser ${ZAN_DIR}/zan_pieces.cc" \
+  "browser ${ZAN_DIR}/zan_quoted.h" \
+  "browser ${ZAN_DIR}/zan_slash.cc" \
+  "browser engine/scripts/apply-patches.mjs" \
+  "browser engine/scripts/e2e-real-engine.mjs" \
+  "browser engine/scripts/sync-engine.mjs" \
+  "browser engine/scripts/tool.mjs" \
+  "browser ui/scripts/by_from_test.py" \
+  "browser ui/scripts/by_name_test.py" \
+  "browser ui/scripts/pkg/__init__.py" \
+  "browser ui/scripts/real_browser/userdata.py" \
+  "updater_win engine-manifest.json" \
+  "updater_win engine/VERSION" \
+  "updater_win engine/a-file-of-this-directory" \
+  "updater_win scripts/a-file-of-this-directory" \
+  "updater_win ui/a-file-of-this-directory")"
+SCAN_GOT="$(tr '\t' ' ' < "${WORK}/scanned.txt")"
+if [[ "$(LC_ALL=C sort <<< "${SCAN_GOT}")" != "$(LC_ALL=C sort <<< "${SCAN_WANT}")" ]]; then
+  fail "the scan of what is read finds, on its own fixture:
+${SCAN_GOT}
+want:
+${SCAN_WANT}"
+fi
+PASS_COUNT=$((PASS_COUNT + 1))
+scan_stops() { # <what must stop the scan> <path> <line>...: with that file added the scan fails and says so
+  local text="$1" rel="$2" out rc=0
+  shift
+  scan_file "$@"
+  out="$(python3 "${WORK}/held_scan.py" "${SCAN}" 2>&1 >/dev/null)" || rc=$?
+  git -C "${SCAN}" rm -q -f -- "${rel}"
+  if [[ "${rc}" -eq 0 || "${out}" != *"${text}"* ]]; then
+    fail "the scan must stop on ${rel} with '${text}': it exited ${rc} saying: ${out}"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+scan_stops "a name this scan cannot read" ui/packages/zan_shell/src/computed.c '#include ZAN_HEADER_NAME'
+scan_stops "cannot be parsed" ui/scripts/real_browser/broken.py 'def broken(:'
+scan_stops "by a computed name" ui/scripts/real_browser/dynamic.py 'import importlib' 'importlib.import_module("by_name" + "_test")'
+scan_stops "by a computed name" ui/scripts/real_browser/dunder.py 'unread = __import__("unread" + "_test")'
+scan_stops "by a computed name" ui/scripts/real_browser/machinery.py 'from importlib import import_module as load'
+scan_stops "by a computed name" ui/scripts/real_browser/builtin.py 'import builtins' 'load = builtins.__import__'
+scan_stops "by a computed name" ui/scripts/real_browser/executed.py 'exec("import unread" + "_test")'
+scan_stops "by a computed name" ui/scripts/real_browser/renamed.py 'from builtins import __import__ as load' \
+  'unread = load("unread" + "_test")'
+scan_stops "by a computed name" ui/scripts/real_browser/qualified.py 'import builtins' \
+  'builtins.exec("import unread" + "_test")'
+#     A sync without --no-delta applies a delta with the updater built from updater/, which the cases then read:
+#     whether they run it themselves or through a script of theirs, and updater/ stays unread only while a line that
+#     runs the sync is found and says --no-delta (no such line found is no reason to leave updater/ alone).
+scan_reads_updater() { # <yes|no> <what the fixture is>
+  local found=no
+  if python3 "${WORK}/held_scan.py" "${SCAN}" | grep -qx $'browser\tupdater/a-file-of-this-directory'; then found=yes; fi
+  if [[ "${found}" != "$1" ]]; then
+    fail "with $2, that the real browser cases read updater/ must be $1: the scan says ${found}"
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+scan_reads_updater no "the action syncing with --no-delta"
+scan_file ui/scripts/real_browser/resync.py 'import subprocess' 'subprocess.run(["node", "engine/scripts/sync-engine.mjs"])'
+scan_reads_updater yes "a second, direct sync without --no-delta"
+git -C "${SCAN}" rm -q -f -- ui/scripts/real_browser/resync.py
+ACTION_LINE='run: node engine/scripts/e2e-real-engine.mjs && node engine/scripts/tool.mjs'
+scan_file .github/actions/real-browser/action.yml "${ACTION_LINE}" 'run: bash ui/scripts/sync-browser-engine.sh "$platform"'
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1"'
+scan_reads_updater yes "the only sync in a helper script, without --no-delta"
+scan_file ui/scripts/sync-browser-engine.sh 'node engine/scripts/sync-engine.mjs --platform "$1" --no-delta'
+scan_reads_updater no "the only sync in a helper script, with --no-delta"
+scan_file ui/scripts/sync-browser-engine.sh 'node "$(dirname "$0")/../../engine/scripts/sync-engine.mjs" --platform "$1" \' '  --no-delta'
+scan_reads_updater yes "a helper whose sync line does not itself say --no-delta"
+#     --no-delta counts as a word the one sync on its line is passed: not in a comment, not as part of another word,
+#     not passed to another command, and not to one of two syncs
+SYNC_RUN='node engine/scripts/sync-engine.mjs --platform "$1"'
+scan_file ui/scripts/sync-browser-engine.sh "${SYNC_RUN} # omit --no-delta for an incremental sync"
+scan_reads_updater yes "--no-delta only in the comment after a helper's sync"
+scan_file ui/scripts/sync-browser-engine.sh "${SYNC_RUN} --no-delta && node engine/scripts/sync-engine.mjs --platform other"
+scan_reads_updater yes "two syncs on a line and --no-delta on one"
+scan_file ui/scripts/sync-browser-engine.sh "${SYNC_RUN}; echo --no-delta"
+scan_reads_updater yes "--no-delta passed to the command after the sync"
+scan_file ui/scripts/sync-browser-engine.sh "${SYNC_RUN} --no-delta-later"
+scan_reads_updater yes "--no-delta as the start of another word"
+scan_file ui/scripts/sync-browser-engine.sh "${SYNC_RUN} '--no-delta' # full archive"
+scan_reads_updater no "--no-delta quoted, with a comment after it"
+scan_file ui/scripts/sync-browser-engine.sh '# sync-engine.mjs takes --platform' "${SYNC_RUN} --no-delta | tee sync.log"
+scan_reads_updater no "a comment naming the sync beside one sync with --no-delta"
+scan_file ui/scripts/sync-browser-engine.sh '# node engine/scripts/sync-engine.mjs --no-delta is run by something else'
+scan_reads_updater yes "the sync named in a comment and no line found that runs it"
+git -C "${SCAN}" rm -q -f -- ui/scripts/sync-browser-engine.sh
+scan_file .github/actions/real-browser/action.yml "${ACTION_LINE}" \
+  'run: node engine/scripts/sync-engine.mjs --platform "$platform" --no-delta'
+python3 "${WORK}/held_scan.py" "${SCAN}" > "${WORK}/rescanned.txt"
+if ! cmp -s "${WORK}/scanned.txt" "${WORK}/rescanned.txt"; then
+  fail "the scan's fixture did not come back to what it was after the cases that stop it"
+fi
 
 echo "test-classify-ci-changes: PASS (${PASS_COUNT} checks, bulk_bytes=${BULK_BYTES})"
