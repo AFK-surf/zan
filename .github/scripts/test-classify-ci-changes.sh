@@ -484,7 +484,7 @@ held_step = "        run: bash .github/scripts/test-classify-ci-changes.sh\n"
 classify_step = "        run: bash .github/scripts/classify-ci-changes.sh\n"
 if not m_changes or not 0 <= m_changes.group("body").find(held_step) < m_changes.group("body").find(classify_step):
     sys.exit("ci.yml changes job must run test-classify-ci-changes.sh as a step of its own before it classifies")
-if re.search(r"(?m)^ +if:", m_changes.group("body")) or "continue-on-error" in m_changes.group("body"):
+if re.search(r"(?m)^ +if:(?!\s*always\(\)\s*$)", m_changes.group("body")) or "continue-on-error" in m_changes.group("body"):
     sys.exit("ci.yml changes job and its steps must run unconditionally and stop on a failure")
 if "    if: needs.changes.outputs.updater == 'true'\n" not in m_upd.group("body"):
     sys.exit("ci.yml updater must keep if: needs.changes.outputs.updater == 'true'")

@@ -48,7 +48,7 @@ jobs:
   resolve-version:
     name: Resolve Release Version & Patch Budget
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     permissions:
       contents: read
       actions: read
@@ -58,6 +58,10 @@ jobs:
       reuse_run_id: ${{ steps.ver.outputs.reuse_run_id }}
       win_signing_required: ${{ steps.winsign.outputs.required }}
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -135,13 +139,29 @@ jobs:
         if: ${{ steps.ver.outputs.reuse_run_id == '' }}
         run: node engine/scripts/engine-drift.mjs --fetch
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "resolve-version took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::resolve-version took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   test-updater:
     name: Test Go Updater & R2 Proxy
     needs: [resolve-version]
     if: ${{ needs.resolve-version.outputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 3
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
@@ -164,6 +184,18 @@ jobs:
         if: hashFiles('site/test/r2-proxy.test.mjs') != ''
         run: node --test site/test/r2-proxy.test.mjs
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "test-updater took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::test-updater took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   macos-arm64:
     name: macOS arm64 (Native GPU UI + DMG + AFK Signing)
     needs: [resolve-version, test-updater]
@@ -179,6 +211,10 @@ jobs:
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
       REQUIRE_AFK_SIGNING: ${{ (github.event_name == 'push' || inputs.use_afk_signing != false) && '1' || '0' }}
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
@@ -311,6 +347,18 @@ jobs:
           path: dist/darwin-arm64
           retention-days: 14
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "macos-arm64 took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::macos-arm64 took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   windows-x64:
     name: Windows x64 (Native GPU UI + Installer + Portable Zip)
     needs: [resolve-version, test-updater]
@@ -324,6 +372,10 @@ jobs:
       ZAN_VERSION: ${{ needs.resolve-version.outputs.version }}
       ZAN_R2_TOKEN: ${{ secrets.ZAN_R2_TOKEN }}
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Configure Git LF
         shell: bash
         run: |
@@ -592,6 +644,18 @@ jobs:
           path: dist/win32-x64
           retention-days: 14
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "windows-x64 took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::windows-x64 took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   publish-release:
     name: Tag & Publish R2 Incremental Feed
     needs: [resolve-version, test-updater, macos-arm64, windows-x64]
@@ -612,6 +676,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -927,3 +995,15 @@ jobs:
             --version "${VER}" \
             --assets-dir release-assets \
             --engine-manifest "${MANIFEST_PATH}"
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "publish-release took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::publish-release took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi

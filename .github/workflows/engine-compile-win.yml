@@ -43,6 +43,10 @@ jobs:
       contents: read
       checks: write
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Parse the VM script
@@ -77,6 +81,18 @@ jobs:
             fi
           done
 
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "status took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::status took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
+
   compile:
     name: Engine compile (win32-x64, GCP warm snapshot)
     if: >-
@@ -88,6 +104,10 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Record job start
+        shell: bash
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -121,3 +141,15 @@ jobs:
         if: always()
         timeout-minutes: 2
         run: node engine/scripts/gcp-win-incremental.mjs --cleanup --run-id "gh${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${JOB_START_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+            ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+            echo "compile took ${ELAPSED}s"
+            if [ "$ELAPSED" -gt 60 ]; then
+              echo "::warning title=CI duration > 60s::compile took ${ELAPSED}s (target <= 60s)"
+            fi
+          fi
