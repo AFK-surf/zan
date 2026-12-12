@@ -16,8 +16,11 @@ runs:
         VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        python -m pip install --disable-pip-version-check -r ui/scripts/real_browser/requirements.txt
+        install_requirements() {
+          python -m pip install --disable-pip-version-check -r ui/scripts/real_browser/requirements.txt
+        }
         if [[ -n "$VERSION" ]]; then
+          install_requirements
           flag=--exe
           if [[ "$RUNNER_OS" == Windows ]]; then
             candidate="C:/Program Files/Zan/Application/chrome.exe"
@@ -25,14 +28,26 @@ runs:
             candidate="$RUNNER_TEMP/Zan.app"
           fi
         else
+          install_requirements & pip_pid=$!
+          (
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              . .github/scripts/ensure-win-unzip.sh
+            fi
+            node engine/scripts/sync-engine.mjs --platform "$PLATFORM" --no-delta
+          ) & sync_pid=$!
+
+          # Reap both children even if one fails under errexit.
+          status=0
+          wait "$pip_pid" || status=$?
+          wait "$sync_pid" || status=$?
+          if (( status )); then exit "$status"; fi
+
           flag=--ui
           if [[ "$RUNNER_OS" == Windows ]]; then
-            . .github/scripts/ensure-win-unzip.sh
             candidate=ui/out/zan_invar_shell.dll
           else
             candidate=ui/out/libzan_invar_shell.dylib
           fi
-          node engine/scripts/sync-engine.mjs --platform "$PLATFORM" --no-delta
         fi
         echo "CANDIDATE_FLAG=$flag" >> "$GITHUB_ENV"
         echo "CANDIDATE=$candidate" >> "$GITHUB_ENV"

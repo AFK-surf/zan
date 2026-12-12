@@ -234,6 +234,41 @@ class DesktopTest(unittest.TestCase):
                     ["bash", "-ec", mock + script + "\nprintenv ZAN_GIT_BASH", "test", path + suffix], text=True)
                 self.assertEqual(result.strip(), "C:" + path + ".exe")
 
+    def test_browser_preparation_waits_for_both_ci_tasks(self):
+        action = Path(__file__).resolve().parents[1] / "actions/real-browser/action.yml"
+        script = action.read_text().split("run: |\n", 1)[1]
+        mock = r'''
+            VERSION=$1 pip_rc=$2 sync_rc=$3
+            RUNNER_OS=macOS PLATFORM=darwin-arm64 RUNNER_TEMP=$PWD GITHUB_ENV=env
+            # Both tasks must start before either can finish.
+            mkfifo pip sync
+            exec 3<>pip 4<>sync
+            python() {
+                if [[ -z "$VERSION" ]]; then
+                    echo ready >&3
+                    read -rt 5 <&4 || return 99
+                fi
+                return "$pip_rc"
+            }
+            node() {
+                [[ -z "$VERSION" ]] || return 98
+                echo ready >&4
+                read -rt 5 <&3 || return 99
+                return "$sync_rc"
+            }
+        '''
+        for version, pip, sync in [("", 0, 0), ("", 7, 0), ("", 0, 8), ("", 7, 8), ("1", 0, 8), ("1", 7, 0)]:
+            with self.subTest(version=version, pip=pip, sync=sync), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(["bash", "-ec", mock + script, "test", version, str(pip), str(sync)],
+                                        cwd=tmp, timeout=15)
+                env = Path(tmp, "env")
+                if pip or (not version and sync):
+                    self.assertIn(result.returncode, {pip, sync} - {0})
+                    self.assertFalse(env.exists())
+                else:
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn("CANDIDATE_FLAG=" + ("--exe" if version else "--ui"), env.read_text())
+
     def test_ci_and_release_share_only_the_tested_artifact(self):
         workflows = Path(__file__).resolve().parents[1] / "workflows"
         desktop = (workflows / "browser-desktops.yml").read_text()
