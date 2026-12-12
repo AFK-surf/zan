@@ -36,6 +36,15 @@ class DesktopInput:
         return [root for root in self.roots()
                 if window and (window == root.handle or win32gui.IsChild(window, root.handle))]
 
+    def sidebar_buttons(self, label):
+        window = win32gui.GetForegroundWindow()
+        groups = [el for root in self.foreground_roots(window)
+                  for el in root.descendants(title="Sidebar", control_type="Group") if el.is_visible()]
+        if len(groups) > 1:
+            raise RuntimeError("Ambiguous sidebar in foreground window")
+        buttons = self.find(label, within=groups[0], buttons_only=True) if groups else []
+        return buttons if win32gui.GetForegroundWindow() == window else []
+
     def focused_address(self):
         window = win32gui.GetForegroundWindow()
         try:

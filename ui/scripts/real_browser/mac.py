@@ -18,6 +18,16 @@ class DesktopInput:
         AX.AXUIElementSetMessagingTimeout(self.app, 1.0)
         AX.AXUIElementSetAttributeValue(self.app, "AXEnhancedUserInterface", True)
 
+    def sidebar_buttons(self, label):
+        window = attr(self.app, "AXFocusedWindow")
+        if not window or not attr(self.app, "AXFrontmost"):
+            return []
+        groups = self.find("Sidebar", roots=[window], role="AXGroup")
+        if len(groups) > 1:
+            raise RuntimeError("Ambiguous sidebar in focused window")
+        buttons = self.find(label, roots=groups, role="AXButton")
+        return buttons if attr(self.app, "AXFocusedWindow") == window and attr(self.app, "AXFrontmost") else []
+
     def focused_address(self):
         window = attr(self.app, "AXFocusedWindow")
         if not window or not attr(self.app, "AXFrontmost"):

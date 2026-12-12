@@ -22,6 +22,7 @@ from session_recovery import verify_recovery
 from runtime_inventory import ActionTrace
 from window_actions import exercise as check_windows
 from userdata import read, scratch, settle
+from sidebar_navigation import exercise as check_navigation, only_page
 from tabs import check_tabs
 
 TRACE = ActionTrace()
@@ -83,16 +84,16 @@ class Browser:
         no_dumps(self.profile)
         print(stage, roles, flush=True)
 
-    def control(self, label):
+    def control(self, label, *, sidebar=False):
         def unique():
-            matches = self.desktop.find(label)
+            matches = self.desktop.sidebar_buttons(label) if sidebar else self.desktop.find(label)
             if len(matches) > 1:
                 raise RuntimeError(f"Ambiguous visible native control: {label}")
             return matches[0] if matches else None
         return until(label, unique, self.proc)
 
-    def click(self, label, *, witness=None, invoke=False):
-        control = self.control(label)
+    def click(self, label, *, witness=None, invoke=False, before_dispatch=None):
+        control = self.control(label, sidebar=witness is not None and witness[1] == "sidebar")
         TRACE.finish()
         scope = nullcontext()
         if witness and TRACE.enabled:
@@ -107,6 +108,8 @@ class Browser:
                     raise AssertionError(f"Unexpected native {role} for {label}")
             scope = TRACE.input(self, case, state, role, label, until)
         with scope:
+            if before_dispatch is not None:
+                before_dispatch()
             if invoke and sys.platform == "win32":
                 control.iface_invoke.Invoke()
             else:
@@ -627,12 +630,16 @@ def check_profiles(exe, lib):
         verify_recovery(exe, lib, until)
         with scratch("zan-search-") as profile, search_provider() as provider:
             with launch(exe, profile, lib, search_base=provider[0]) as browser:
+                original_id = only_page(browser)["targetId"]
                 check_search(browser, until, provider)
                 check_windows(browser, until)
+                check_navigation(browser, until, before_input=TRACE.finish, original_id=original_id)
     with scratch("zan-profiles-") as profile:
         with launch(exe, profile, lib) as browser:
             if not TRACE.enabled:
                 check_tabs(browser, until)
+            else:
+                check_navigation(browser, until, before_input=TRACE.finish)
             browser.settings()
             original = until("original profile name",
                              lambda: catalog(profile).get("Default", {}).get("name"), browser.proc)
