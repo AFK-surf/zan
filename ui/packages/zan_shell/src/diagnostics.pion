@@ -108,9 +108,17 @@ fn diagnostic_wait(row : view::View, sid : Int, label : signals::Signal[String],
 }
 
 fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
-  let phase = signals::signal(-2)
+  build_diagnostics_row_with(g, store, signals::signal(-2))
+}
+
+fn build_diagnostics_row_with(g : view::View, store : SidebarStore, phase : signals::Signal[Int]) -> Unit {
   let summary = signals::signal("")
   let page = signals::signal(0)
+  let stack_diag = fn() -> Bool {
+    let _ = g.laid_size_told()
+    let ww = g.window_w()
+    ww > 96.0 && ww < 420.0
+  }
   shell_ui::shell_settings_row(g, "zap", "Local diagnostics", fn(tr : view::View) -> Unit {
     let name = fn() -> String {
       let p = phase.get()
@@ -132,7 +140,7 @@ fn build_diagnostics_row(g : view::View, store : SidebarStore) -> Unit {
       }
       diagnostic_wait(tr, store.surface_id, summary, phase)
     }, text_by=name)
-  }, group=1)
+  }, group=1, whole=true, stack_by=stack_diag)
   g.show(fn() { summary.get() != "" }, at_once=true, fn(box : view::View) -> Unit {
     let _ = box.padding((12.0, 8.0, 12.0, 10.0))
     diagnostic_summary(box, fn() { summary.get() })
