@@ -1,0 +1,43 @@
+name: Setup Go with Cached Module and Build Directories
+description: Installs Go from updater/go.mod and restores GOMODCACHE/GOCACHE (main pushes save separately).
+outputs:
+  mod:
+    description: Path returned by `go env GOMODCACHE`
+    value: ${{ steps.go-env.outputs.mod }}
+  build:
+    description: Path returned by `go env GOCACHE`
+    value: ${{ steps.go-env.outputs.build }}
+  cache-hit:
+    description: Whether the exact Go cache key matched
+    value: ${{ steps.go-cache.outputs.cache-hit }}
+  cache-primary-key:
+    description: Primary cache key used for restore/save
+    value: ${{ steps.go-cache.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      id: setup-go
+      with:
+        go-version-file: updater/go.mod
+        # setup-go's own cache also saves from pull requests (~165 MB per PR ref); restore/save it below instead.
+        cache: false
+
+    - name: Locate Go module & build caches
+      id: go-env
+      shell: bash
+      run: |
+        echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+        echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+    # PRs restore only; main pushes save.
+    - name: Restore Go module & build cache
+      id: go-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ steps.go-env.outputs.mod }}
+          ${{ steps.go-env.outputs.build }}
+        key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
+        restore-keys: |
+          zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-

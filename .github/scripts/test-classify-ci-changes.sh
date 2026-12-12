@@ -405,7 +405,7 @@ done
 
 # 12. Verify ci.yml draft vs ready gating & ready_for_review trigger, and that leak_long reaches the leak gate
 python3 - "${CI_YML}" <<'PY'
-import re, sys
+import os, re, sys
 
 text = open(sys.argv[1], encoding="utf-8").read()
 
@@ -504,13 +504,17 @@ for job, m_job in (("native-ui", m_mac), ("native-ui-win", m_win)):
     if m_job.group("body").count(browser_step) != 1 or m_job.group("body").count("./.github/actions/real-browser") != 1:
         sys.exit(f"ci.yml {job} must run the real browser cases once, on needs.changes.outputs.browser == 'true'")
 
-# native-ui-win builds the updater in its offline tests from the Go build cache the updater jobs save: the same key,
-# and no save of its own
-go_key = re.search(r"(?m)^          key: (zan-go-v1-.+)$", m_upd_win.group("body"))
-if not go_key or f"          key: {go_key.group(1)}\n" not in m_win.group("body"):
-    sys.exit("ci.yml native-ui-win must restore the Go cache under the key updater-win saves")
-if "steps.go-cache" in m_win.group("body") or "go-version-file: updater/go.mod" not in m_win.group("body"):
-    sys.exit("ci.yml native-ui-win must set up updater/go.mod's Go and only restore the Go cache")
+# native-ui-win builds the updater in its offline tests from the Go build cache the updater jobs save: the same
+# composite action (same key and updater/go.mod), and no save of its own
+go_action = open(os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "actions/setup-go-cached/action.yml"), encoding="utf-8").read()
+if "go-version-file: updater/go.mod" not in go_action or not re.search(r"(?m)^        key: zan-go-v1-", go_action):
+    sys.exit("setup-go-cached/action.yml must set up updater/go.mod's Go and restore under zan-go-v1-")
+if "actions/cache/save" in go_action:
+    sys.exit("setup-go-cached/action.yml must only restore the Go cache (never save)")
+if "./.github/actions/setup-go-cached" not in m_upd_win.group("body") or "./.github/actions/setup-go-cached" not in m_win.group("body"):
+    sys.exit("ci.yml updater-win and native-ui-win must share ./.github/actions/setup-go-cached")
+if "steps.go-cache" in m_win.group("body") or "steps.setup-go" in m_win.group("body"):
+    sys.exit("ci.yml native-ui-win must only restore the Go cache (no save)")
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
 
@@ -1036,7 +1040,7 @@ PASS_COUNT=$((PASS_COUNT + 1))
 # base (with --merge-group), never HEAD~1, and a stop when the base is missing, HEAD is not the group's head, or the
 # event is one it does not know
 python3 - "${ROOT}/.github/workflows/pr-redlines.yml" > "${WORK}/redlines-run.sh" <<'PY'
-import re, sys
+import os, re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r"(?m)^      - name: Enforce [^\n]*\n(?:        (?!run:).*\n)*        run: \|\n(?P<body>(?:          .*\n|\n)+)", text)
 if not m:

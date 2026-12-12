@@ -70,31 +70,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - name: Setup Go & restore cache
         id: setup-go
-        with:
-          go-version-file: updater/go.mod
-          # setup-go's own cache also saves from pull requests (~165 MB per PR ref); restore/save it below instead.
-          cache: false
-
-      - name: Locate Go module & build caches
-        id: go-env
-        shell: bash
-        run: |
-          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      # PRs restore only; main pushes save.
-      - name: Restore Go module & build cache
-        id: go-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
-          restore-keys: |
-            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
+        uses: ./.github/actions/setup-go-cached
 
       - uses: actions/setup-node@v4
         with:
@@ -184,13 +162,13 @@ jobs:
           echo "STATIC_GLASS_GATE_PASS"
 
       - name: Save Go module & build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+            ${{ steps.setup-go.outputs.mod }}
+            ${{ steps.setup-go.outputs.build }}
+          key: ${{ steps.setup-go.outputs.cache-primary-key }}
 
   updater-win:
     name: Go Updater Tests (Windows)
@@ -201,31 +179,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - name: Setup Go & restore cache
         id: setup-go
-        with:
-          go-version-file: updater/go.mod
-          # setup-go's own cache also saves from pull requests (~165 MB per PR ref); restore/save it below instead.
-          cache: false
-
-      - name: Locate Go module & build caches
-        id: go-env
-        shell: bash
-        run: |
-          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      # PRs restore only; main pushes save.
-      - name: Restore Go module & build cache
-        id: go-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
-          restore-keys: |
-            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
+        uses: ./.github/actions/setup-go-cached
 
       - name: Test & Vet Go Updater & Installer (Windows)
         working-directory: updater
@@ -257,13 +213,13 @@ jobs:
           & "$PWD\scripts\release\test-win-machine-installer.ps1"
 
       - name: Save Go module & build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+            ${{ steps.setup-go.outputs.mod }}
+            ${{ steps.setup-go.outputs.build }}
+          key: ${{ steps.setup-go.outputs.cache-primary-key }}
 
   updater-win-sfx:
     # The same acceptance suite against the machine-scope ZANSFX02 installer, plus NSIS <-> SFX upgrades
@@ -276,32 +232,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        id: setup-go
-        with:
-          go-version-file: updater/go.mod
-          cache: false
+      - name: Setup Go & restore cache
+        uses: ./.github/actions/setup-go-cached
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-
-      - name: Locate Go module & build caches
-        id: go-env
-        shell: bash
-        run: |
-          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Go module & build cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
-          restore-keys: |
-            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 
       - name: Setup NSIS 3.12 (SHA-256 verified)
         shell: bash
@@ -349,111 +285,18 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-go@v5
+      - name: Setup Go & restore cache
         id: setup-go
-        with:
-          go-version-file: updater/go.mod
-          # setup-go's own cache also saves from pull requests (~165 MB per PR ref); restore/save it below instead.
-          cache: false
-
-      - name: Locate Go module & build caches
-        id: go-env
-        shell: bash
-        run: |
-          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      # PRs restore only; main pushes save.
-      - name: Restore Go module & build cache
-        id: go-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
-          restore-keys: |
-            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
+        uses: ./.github/actions/setup-go-cached
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
 
-      - name: Restore bootstrapped Windows pionc toolchain
-        id: pion-cache
-        uses: actions/cache/restore@v4
+      - name: Setup bootstrapped Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
         with:
-          path: |
-            .pion/out/pionc_win_s3.exe
-            .pion/out/qbe.exe
-          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
-
-      - name: Checkout pinned AFK-surf/pion (bootstrap only)
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AFK-surf/pion
-          ref: ${{ steps.deps.outputs.pion_rev }}
-          path: .pion
-          persist-credentials: false
-
-      - name: Checkout pinned AFK-surf/pion runtime headers (cached toolchain)
-        if: steps.pion-cache.outputs.cache-hit == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AFK-surf/pion
-          ref: ${{ steps.deps.outputs.pion_rev }}
-          path: .pion-rt
-          sparse-checkout: runtime
-          filter: blob:none
-          persist-credentials: false
-
-      - name: Setup MSYS2 for pion bootstrap
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          cache: false
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-python
-            gzip
-            diffutils
-
-      - name: Bootstrap pinned pionc_win_s3.exe (Windows amd64_win)
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        run: |
-          set -eu
-          OUT_DIR="$PWD/.pion/out"
-          RT_DIR="$PWD/.pion/runtime"
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          mkdir -p "$OUT_DIR"
-          CC=gcc sh .pion/scripts/build-qbe.sh "$OUT_DIR/qbe.exe"
-          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
-            -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
-          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
-            -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
-          ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
-          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/seed.ssa"
-          "$OUT_DIR/qbe.exe" -t amd64_win -o "$TMP_DIR/pionc0.s" "$TMP_DIR/seed.ssa"
-          gcc -Wa,-mbig-obj -c "$TMP_DIR/pionc0.s" -o "$TMP_DIR/pionc0.o"
-          gcc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$TMP_DIR/pionc0.exe"
-          (cd .pion && PION_QBE="$OUT_DIR/qbe.exe" PION_TARGET=amd64_win PION_CACHE_DIR="$TMP_DIR/cas" \
-            "$TMP_DIR/pionc0.exe" build --emit-ssa "$TMP_DIR/s3.ssa" --emit-obj "$TMP_DIR/s3.o" compiler/src/core compiler/src/cli)
-          test -s "$TMP_DIR/s3.o"
-          gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
-          "$OUT_DIR/pionc_win_s3.exe" --version
-
-      - name: Save bootstrapped Windows pionc toolchain (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .pion/out/pionc_win_s3.exe
-            .pion/out/qbe.exe
-          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
       - name: Checkout pinned AFK-surf/invar
         uses: actions/checkout@v4
@@ -886,13 +729,13 @@ jobs:
         run: sh .github/scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "zan-win-pion-cas-v2-${WIN_TC_ID}-"
 
       - name: Save Go module & build cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-go.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+            ${{ steps.setup-go.outputs.mod }}
+            ${{ steps.setup-go.outputs.build }}
+          key: ${{ steps.setup-go.outputs.cache-primary-key }}
 
   native-ui:
     name: Native GPU UI (Pion+Invar macOS Tests & AppKit Smoke)
@@ -1057,81 +900,10 @@ jobs:
           echo "pion_rev=${PION_REV}" >> "$GITHUB_OUTPUT"
           echo "invar_rev=${INVAR_REV}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore bootstrapped Windows pionc toolchain
-        id: pion-cache
-        uses: actions/cache/restore@v4
+      - name: Setup bootstrapped Windows pionc toolchain
+        uses: ./.github/actions/setup-win-pion
         with:
-          path: |
-            .pion/out/pionc_win_s3.exe
-            .pion/out/qbe.exe
-          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
-
-      - name: Checkout pinned AFK-surf/pion (bootstrap only)
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AFK-surf/pion
-          ref: ${{ steps.deps.outputs.pion_rev }}
-          path: .pion
-          persist-credentials: false
-
-      - name: Checkout pinned AFK-surf/pion runtime headers (cached toolchain)
-        if: steps.pion-cache.outputs.cache-hit == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AFK-surf/pion
-          ref: ${{ steps.deps.outputs.pion_rev }}
-          path: .pion-rt
-          sparse-checkout: runtime
-          filter: blob:none
-          persist-credentials: false
-
-      - name: Setup MSYS2 for pion bootstrap
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          cache: false
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-python
-            gzip
-            diffutils
-
-      - name: Bootstrap pinned pionc_win_s3.exe (Windows amd64_win)
-        if: steps.pion-cache.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        run: |
-          set -eu
-          OUT_DIR="$PWD/.pion/out"
-          RT_DIR="$PWD/.pion/runtime"
-          TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          mkdir -p "$OUT_DIR"
-          CC=gcc sh .pion/scripts/build-qbe.sh "$OUT_DIR/qbe.exe"
-          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
-            -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt.o"
-          gcc -std=c11 -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident \
-            -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$OUT_DIR/pion_cli.o"
-          ar rcs "$OUT_DIR/libpionrt_cli.a" "$OUT_DIR/pion_rt.o" "$OUT_DIR/pion_cli.o"
-          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP_DIR/seed.ssa"
-          "$OUT_DIR/qbe.exe" -t amd64_win -o "$TMP_DIR/pionc0.s" "$TMP_DIR/seed.ssa"
-          gcc -Wa,-mbig-obj -c "$TMP_DIR/pionc0.s" -o "$TMP_DIR/pionc0.o"
-          gcc "$TMP_DIR/pionc0.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$TMP_DIR/pionc0.exe"
-          (cd .pion && PION_QBE="$OUT_DIR/qbe.exe" PION_TARGET=amd64_win PION_CACHE_DIR="$TMP_DIR/cas" \
-            "$TMP_DIR/pionc0.exe" build --emit-ssa "$TMP_DIR/s3.ssa" --emit-obj "$TMP_DIR/s3.o" compiler/src/core compiler/src/cli)
-          test -s "$TMP_DIR/s3.o"
-          gcc "$TMP_DIR/s3.o" "$OUT_DIR/libpionrt_cli.a" -lm -lws2_32 -Wl,--stack,16777216 -o "$OUT_DIR/pionc_win_s3.exe"
-          "$OUT_DIR/pionc_win_s3.exe" --version
-
-      - name: Save bootstrapped Windows pionc toolchain (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.pion-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            .pion/out/pionc_win_s3.exe
-            .pion/out/qbe.exe
-          key: zan-pion-windows-x64-${{ steps.deps.outputs.pion_rev }}
+          pion_rev: ${{ steps.deps.outputs.pion_rev }}
 
       - name: Checkout pinned Invar
         shell: bash
@@ -1162,28 +934,8 @@ jobs:
       # The offline tests build the real zan-updater.exe once (updater_wire_parity_test.py). With the updater jobs' Go
       # and the build cache they save on main, that is a compile of the updater's own packages and a link instead of
       # a cold build of the standard library on every run. Restore only: the updater jobs keep the cache.
-      - uses: actions/setup-go@v5
-        id: setup-go
-        with:
-          go-version-file: updater/go.mod
-          cache: false
-
-      - name: Locate Go module & build caches
-        id: go-env
-        shell: bash
-        run: |
-          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Go module & build cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ steps.go-env.outputs.mod }}
-            ${{ steps.go-env.outputs.build }}
-          key: zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('updater/go.sum') }}
-          restore-keys: |
-            zan-go-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
+      - name: Setup Go & restore cache
+        uses: ./.github/actions/setup-go-cached
 
       - name: Test, build zan_invar_shell.dll, and run real Win32 child-HWND embed smoke
         shell: cmd
