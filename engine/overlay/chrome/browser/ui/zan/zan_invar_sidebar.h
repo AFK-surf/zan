@@ -240,6 +240,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
   void SyncDownloadObserver();
   void OnDownloadsChanged();
   void OnDownloadToast(const std::string& message);
+  void ActivateTabById(int tab_id);
   bool IsActiveHostWindow() const;
 
   void HandleInvokeJson(uint64_t req_id,
@@ -272,6 +273,7 @@ class ZanInvarSidebar : public TabStripModelObserver,
 
   int32_t surface_id_ = -1;
   bool attached_to_host_view_ = false;
+  bool initial_snapshot_pushed_ = false;
 #if BUILDFLAG(IS_WIN)
   bool legacy_snapshot_dirty_ = false;
 #endif

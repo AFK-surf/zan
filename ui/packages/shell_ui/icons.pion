@@ -62,6 +62,7 @@ pub let ICON_ARROW_DOWN : String = "arrow-down"
 pub let ICON_LINK : String = "link"
 pub let ICON_ARCHIVE : String = "archive"
 pub let ICON_USER : String = "user"
+pub let ICON_TAB : String = "tab"
 
 ///| All icon names referenced anywhere in `shell_ui`.
 ///| Unit tests assert every entry produces non-empty vector geometry from `packages/icons`.
@@ -121,6 +122,7 @@ pub fn shell_icon_names() -> Array[String] {
     ICON_LINK,
     ICON_ARCHIVE,
     ICON_USER,
+    ICON_TAB,
   ]
 }
 

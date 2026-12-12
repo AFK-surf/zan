@@ -156,6 +156,13 @@ ZanShellView::~ZanShellView() {
 }
 
 void ZanShellView::ShowToast(const std::string& message) {
+  ShowActionToast(message, std::string(), 0, base::OnceClosure());
+}
+
+void ZanShellView::ShowActionToast(const std::string& message,
+                                   const std::string& action_kind,
+                                   int action_tab_id,
+                                   base::OnceClosure on_action) {
   if (!toast_ || message.empty()) {
     return;
   }
@@ -171,8 +178,22 @@ void ZanShellView::ShowToast(const std::string& message) {
   if (!anchor || anchor->IsClosed()) {
     return;
   }
+  std::optional<int> tab_id =
+      action_kind.empty() ? std::nullopt : std::optional<int>(action_tab_id);
   toast_->Show(anchor, message, GetFrameColorForBrowser(browser_),
-               top_caption_inset_);
+               top_caption_inset_, action_kind, tab_id, std::move(on_action));
+}
+
+void ZanShellView::DismissActionToast() {
+  if (toast_) {
+    toast_->DismissActionToast();
+  }
+}
+
+void ZanShellView::DismissToastIfActionTab(int tab_id) {
+  if (toast_) {
+    toast_->DismissIfActionTab(tab_id);
+  }
 }
 
 void ZanShellView::CopyCurrentUrl(base::OnceCallback<void(bool)> done) {

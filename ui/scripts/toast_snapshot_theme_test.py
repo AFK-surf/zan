@@ -144,6 +144,8 @@ class ZanToastWidget {{
   int32_t invar_surface_id_ = 42;
   std::string message_ = "Copied current URL!";
   std::optional<uint32_t> space_frame_argb_;
+  std::string action_kind_;
+  std::optional<int> action_tab_id_;
   void PushToastSnapshot(int pad_dip);
 }};
 
@@ -179,6 +181,15 @@ int main() {{
   toast.PushToastSnapshot(8);
   assert(g_last_json.find("\\"darkMode\\"") == std::string::npos);
   assert(g_last_json.find("\\"toastOnly\\":true") != std::string::npos);
+  assert(g_last_json.find("\\"actionKind\\"") == std::string::npos);
+
+  // 4. Interactive background-tab toast emits actionKind + actionTabId.
+  toast.message_ = std::string(kZanBackgroundTabToastMessage);
+  toast.action_kind_ = "switch_tab";
+  toast.action_tab_id_ = 77;
+  toast.PushToastSnapshot(24);
+  assert(g_last_json.find("\\"actionKind\\":\\"switch_tab\\"") != std::string::npos);
+  assert(g_last_json.find("\\"actionTabId\\":77") != std::string::npos);
 
   std::cout << "TOAST_SNAPSHOT_THEME_PASS\\n";
   return 0;

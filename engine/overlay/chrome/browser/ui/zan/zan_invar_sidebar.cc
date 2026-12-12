@@ -1273,6 +1273,9 @@ void ZanInvarSidebar::OnActiveProfileChanged(BrowserWindowInterface* host,
   if (host != browser_) {
     return;
   }
+  if (shell_view_) {
+    shell_view_->DismissActionToast();
+  }
   RebindActiveTabStripObserver();
   // Clear cached per-Profile collections from previous Profile immediately
   // until the new Profile's ZanSharedStore read resolves, preventing bleed.
@@ -1367,6 +1370,9 @@ bool ZanInvarSidebar::Init() {
                     if (del_sid && fb_sid && !del_sid->empty()) {
                       if (self->active_space_id_ == *del_sid) {
                         self->active_space_id_ = *fb_sid;
+                        if (self->shell_view_) {
+                          self->shell_view_->DismissActionToast();
+                        }
                       }
                       for (auto& [pid_key, pmap] :
                            self->tab_placements_by_profile_) {
@@ -1707,6 +1713,7 @@ void ZanInvarSidebar::PushSnapshot() {
   if (shell_view_) {
     shell_view_->NotifyOverlaySnapshotUpdated(snap);
   }
+  initial_snapshot_pushed_ = true;
 }
 
 std::string ZanInvarSidebar::GetFaviconScopeKey() const {
@@ -2020,6 +2027,43 @@ void ZanInvarSidebar::OnTabStripModelChanged(
         favicon_pushed = true;
       }
     }
+    const auto& inserted_contents = change.GetInsert()->contents;
+    if (shell_view_ && inserted_contents.size() == 1 &&
+        inserted_contents[0].contents) {
+      content::WebContents* ins_wc = inserted_contents[0].contents;
+      content::WebContents* active_wc =
+          tab_strip_model ? tab_strip_model->GetActiveWebContents() : nullptr;
+      BrowserWindowInterface* active_browser = GetActiveBrowser();
+      Profile* profile =
+          active_browser ? active_browser->GetProfile() : nullptr;
+      BackgroundTabToastInput toast_in;
+      toast_in.is_insert = true;
+      toast_in.inserted_count = static_cast<int>(inserted_contents.size());
+      toast_in.active_tab_changed = selection.active_tab_changed();
+      toast_in.inserted_is_placeholder = IsEmptyPlaceholderTab(ins_wc);
+      toast_in.has_other_real_active_tab =
+          active_wc && active_wc != ins_wc && !IsEmptyPlaceholderTab(active_wc);
+      toast_in.is_normal_browser =
+          active_browser &&
+          active_browser->GetType() == BrowserWindowInterface::TYPE_NORMAL;
+      toast_in.is_active_window = IsActiveHostWindow();
+      toast_in.is_restoring_session =
+          !profile || SessionRestore::IsRestoring(profile);
+      toast_in.initial_snapshot_pushed = initial_snapshot_pushed_;
+      toast_in.sidebar_collapsed =
+          state_controller_ && state_controller_->IsCollapsed();
+      if (ShouldShowBackgroundTabToast(toast_in)) {
+        const int bg_tab_id =
+            sessions::SessionTabHelper::IdForTab(ins_wc).id();
+        if (bg_tab_id > 0) {
+          shell_view_->ShowActionToast(
+              std::string(kZanBackgroundTabToastMessage), "switch_tab",
+              bg_tab_id,
+              base::BindOnce(&ZanInvarSidebar::ActivateTabById,
+                             weak_factory_.GetWeakPtr(), bg_tab_id));
+        }
+      }
+    }
     if (inserted_real && tab_strip_model) {
       std::vector<base::WeakPtr<content::WebContents>> placeholder_wcs;
       for (int i = 0; i < tab_strip_model->count(); ++i) {
@@ -2119,6 +2163,11 @@ void ZanInvarSidebar::OnTabStripModelChanged(
     RebindActiveZoomObserver();
   }
   if (selection.active_tab_changed() && selection.new_contents) {
+    if (shell_view_) {
+      const int active_tid =
+          sessions::SessionTabHelper::IdForTab(selection.new_contents).id();
+      shell_view_->DismissToastIfActionTab(active_tid);
+    }
     if (surface_id_ > 0 &&
         SyncFaviconForWebContents(selection.new_contents, favicon_scope)) {
       favicon_pushed = true;
@@ -2140,6 +2189,9 @@ void ZanInvarSidebar::OnTabStripModelChanged(
       ForgetFaviconSource(removed.contents);
       const int tid =
           sessions::SessionTabHelper::IdForTab(removed.contents).id();
+      if (shell_view_) {
+        shell_view_->DismissToastIfActionTab(tid);
+      }
       if (p_it != tab_placements_by_profile_.end()) {
         p_it->second.erase(tid);
       }
@@ -2379,6 +2431,10 @@ void ZanInvarSidebar::HandleInvokeJson(uint64_t req_id,
                       self->browser_);
               const bool ok = group && group->ShowProfile(loaded, url);
               if (ok && !requested_space_id.empty()) {
+                if (self->active_space_id_ != requested_space_id &&
+                    self->shell_view_) {
+                  self->shell_view_->DismissActionToast();
+                }
                 self->active_space_id_ = requested_space_id;
               }
               self->RebindActiveTabStripObserver();
@@ -4028,6 +4084,34 @@ bool ZanInvarSidebar::IsActiveHostWindow() const {
 
 void ZanInvarSidebar::OnDownloadToast(const std::string& message) {
   if (!message.empty() && IsActiveHostWindow()) shell_view_->ShowToast(message);
+}
+
+void ZanInvarSidebar::ActivateTabById(int tab_id) {
+  BrowserWindowInterface* active = GetActiveBrowser();
+  TabStripModel* model = active ? active->GetTabStripModel() : nullptr;
+  if (!model) {
+    return;
+  }
+  auto idx = FindTabIndexById(model, tab_id);
+  if (!idx || *idx < 0 || *idx >= model->count()) {
+    return;
+  }
+  bool space_changed = false;
+  const std::string active_pid = GetActiveProfileId();
+  if (auto p_it = tab_placements_by_profile_.find(active_pid);
+      p_it != tab_placements_by_profile_.end()) {
+    if (auto t_it = p_it->second.find(tab_id);
+        t_it != p_it->second.end() && !t_it->second.space_id.empty() &&
+        t_it->second.space_id != active_space_id_) {
+      active_space_id_ = t_it->second.space_id;
+      SaveWindowSpace(active, active_space_id_);
+      space_changed = true;
+    }
+  }
+  model->ActivateTabAt(*idx);
+  if (space_changed) {
+    PushSnapshot();
+  }
 }
 
 void ZanInvarSidebar::HandleUnhandledKey(uint32_t /*key_code*/,

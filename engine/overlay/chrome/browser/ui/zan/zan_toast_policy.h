@@ -19,6 +19,9 @@ inline constexpr int kZanToastShadowPadDip = 24;
 inline constexpr int kZanToastMinWidthDip = 140;
 inline constexpr int kZanToastMaxWidthDip = 460;
 inline constexpr int kZanToastDurationMs = 1800;
+inline constexpr int kZanToastActionDurationMs = 3000;
+inline constexpr std::string_view kZanBackgroundTabToastMessage =
+    "New background tab opened!";
 
 // Warm amber fallback matching Arc/Zen toast styling when no Space color is set.
 inline constexpr uint32_t kZanToastDefaultFillArgb = 0xFFE87A14u;
@@ -423,6 +426,51 @@ inline std::string FormatRenameToast(RenameTargetKind kind) {
       return "Tab renamed!";
   }
   return std::string();
+}
+
+// Inputs for deciding whether a TabStripModel change should surface the
+// interactive "New background tab opened!" toast. Matches Zen's compact-mode
+// rule: only notify when the sidebar is collapsed (so the new tab row is not
+// already visible sliding into a pinned sidebar), a single real tab is inserted
+// in the background of an active normal browser window that already has another
+// real active tab, and the window is past initial startup / session restore.
+struct BackgroundTabToastInput {
+  bool is_insert = false;
+  int inserted_count = 0;
+  bool active_tab_changed = false;
+  bool inserted_is_placeholder = false;
+  bool has_other_real_active_tab = false;
+  bool is_normal_browser = false;
+  bool is_active_window = false;
+  bool is_restoring_session = false;
+  bool initial_snapshot_pushed = false;
+  bool sidebar_collapsed = false;
+};
+
+inline bool ShouldShowBackgroundTabToast(const BackgroundTabToastInput& in) {
+  return in.is_insert && in.inserted_count == 1 && !in.active_tab_changed &&
+         !in.inserted_is_placeholder && in.has_other_real_active_tab &&
+         in.is_normal_browser && in.is_active_window &&
+         !in.is_restoring_session && in.initial_snapshot_pushed &&
+         in.sidebar_collapsed;
+}
+
+inline int ToastDurationMs(bool has_action) {
+  return has_action ? kZanToastActionDurationMs : kZanToastDurationMs;
+}
+
+inline bool ShouldDismissBackgroundTabToastOnActivate(
+    std::optional<int> toast_tab_id,
+    int newly_active_tab_id) {
+  return toast_tab_id.has_value() && newly_active_tab_id > 0 &&
+         *toast_tab_id == newly_active_tab_id;
+}
+
+inline bool ShouldDismissBackgroundTabToastOnRemove(
+    std::optional<int> toast_tab_id,
+    int removed_tab_id) {
+  return toast_tab_id.has_value() && removed_tab_id > 0 &&
+         *toast_tab_id == removed_tab_id;
 }
 
 }  // namespace zan

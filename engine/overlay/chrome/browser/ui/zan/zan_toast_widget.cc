@@ -26,6 +26,7 @@
 #include "chrome/browser/ui/zan/zan_toast_policy.h"
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
+#include "ui/events/event.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/widget/widget.h"
@@ -39,18 +40,84 @@ std::vector<ZanToastWidget*>& ActiveToasts() {
   return *active;
 }
 
-const ZanInvarHostVtable& GetToastInvarVtable() {
-  static constexpr ZanInvarHostVtable kVtable = {
+const ZanInvarHostVtable& GetToastInvarVtable(
+    decltype(ZanInvarHostVtable::invoke_json) invoke_fn) {
+  static ZanInvarHostVtable vtable = {
       sizeof(ZanInvarHostVtable),
       0u,
       /*invoke_json=*/nullptr,
       /*set_drag_rects=*/nullptr,
       /*on_unhandled_key=*/nullptr,
   };
-  return kVtable;
+  vtable.invoke_json = invoke_fn;
+  return vtable;
 }
 
 }  // namespace
+
+#if BUILDFLAG(IS_WIN)
+// Thin NativeViewHost subclass that forwards Views mouse events into Invar via
+// `zan_invar_inject_pointer` while keeping the child HWND click-through
+// (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` + disabled) so Win32 `WM_LBUTTONDOWN`
+// never hits Invar's `SetFocus(h)` and never steals browser keyboard focus.
+class ZanToastWidget::ToastPointerRelayHost : public views::NativeViewHost {
+ public:
+  explicit ToastPointerRelayHost(base::WeakPtr<ZanToastWidget> owner)
+      : owner_(std::move(owner)) {
+    SetFocusBehavior(views::View::FocusBehavior::NEVER);
+  }
+  ToastPointerRelayHost(const ToastPointerRelayHost&) = delete;
+  ToastPointerRelayHost& operator=(const ToastPointerRelayHost&) = delete;
+  ~ToastPointerRelayHost() override = default;
+
+  void OnMouseEntered(const ui::MouseEvent& event) override {
+    if (owner_ && owner_->AcceptsPointerRelay()) {
+      owner_->RelayPointerToInvar(/*kind=*/1, event.x(), event.y(),
+                                  /*button=*/0);
+    }
+  }
+  void OnMouseMoved(const ui::MouseEvent& event) override {
+    if (owner_ && owner_->AcceptsPointerRelay()) {
+      owner_->RelayPointerToInvar(/*kind=*/1, event.x(), event.y(),
+                                  /*button=*/0);
+    }
+  }
+  void OnMouseExited(const ui::MouseEvent& /*event*/) override {
+    if (owner_ && owner_->AcceptsPointerRelay()) {
+      owner_->RelayPointerToInvar(/*kind=*/7, -1.0, -1.0, /*button=*/0);
+    }
+  }
+  bool OnMousePressed(const ui::MouseEvent& event) override {
+    if (!owner_ || !owner_->AcceptsPointerRelay() ||
+        !event.IsOnlyLeftMouseButton()) {
+      return false;
+    }
+    owner_->RelayPointerToInvar(/*kind=*/0, event.x(), event.y(), /*button=*/0);
+    return true;
+  }
+  bool OnMouseDragged(const ui::MouseEvent& event) override {
+    if (!owner_ || !owner_->AcceptsPointerRelay()) {
+      return false;
+    }
+    owner_->RelayPointerToInvar(/*kind=*/1, event.x(), event.y(), /*button=*/0);
+    return true;
+  }
+  void OnMouseReleased(const ui::MouseEvent& event) override {
+    if (owner_ && owner_->AcceptsPointerRelay()) {
+      owner_->RelayPointerToInvar(/*kind=*/2, event.x(), event.y(),
+                                  /*button=*/0);
+    }
+  }
+  void OnMouseCaptureLost() override {
+    if (owner_ && owner_->AcceptsPointerRelay()) {
+      owner_->RelayPointerToInvar(/*kind=*/3, -1.0, -1.0, /*button=*/0);
+    }
+  }
+
+ private:
+  base::WeakPtr<ZanToastWidget> owner_;
+};
+#endif
 
 ZanToastWidget::ZanToastWidget() = default;
 
@@ -102,10 +169,63 @@ void ZanToastWidget::DetachInvarSurface() {
   }
 }
 
+// static
+void ZanToastWidget::OnInvokeJsonThunk(void* host_ctx,
+                                       uint64_t /*req_id*/,
+                                       const char* method,
+                                       uint32_t method_len,
+                                       const char* /*params_json*/,
+                                       uint32_t /*params_len*/) {
+  if (!host_ctx || !method || method_len == 0) {
+    return;
+  }
+  auto* self = static_cast<ZanToastWidget*>(host_ctx);
+  self->HandleInvokeJson(std::string(method, method_len));
+}
+
+void ZanToastWidget::HandleInvokeJson(const std::string& method) {
+  if (method != "toastAction" || !on_action_) {
+    return;
+  }
+  dismiss_timer_.Stop();
+  action_kind_.clear();
+  action_tab_id_.reset();
+  const uint64_t expected_gen = show_generation_;
+  base::OnceClosure cb = std::move(on_action_);
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](base::WeakPtr<ZanToastWidget> self, uint64_t gen,
+             base::OnceClosure action) {
+            if (action) {
+              std::move(action).Run();
+            }
+            if (self && self->show_generation_ == gen) {
+              self->Dismiss();
+            }
+          },
+          weak_factory_.GetWeakPtr(), expected_gen, std::move(cb)));
+}
+
+void ZanToastWidget::RelayPointerToInvar(int32_t kind,
+                                         double x,
+                                         double y,
+                                         int32_t button) {
+  ZanInvarLoader* loader = ZanInvarLoader::Get();
+  if (invar_surface_id_ <= 0 || !loader->is_loaded() ||
+      !loader->inject_pointer()) {
+    return;
+  }
+  loader->inject_pointer()(invar_surface_id_, kind, x, y, button);
+}
+
 void ZanToastWidget::Show(views::Widget* anchor_widget,
                           const std::string& message,
                           std::optional<uint32_t> space_frame_argb,
-                          int top_inset_dip) {
+                          int top_inset_dip,
+                          std::string action_kind,
+                          std::optional<int> action_tab_id,
+                          base::OnceClosure on_action) {
   if (!anchor_widget || anchor_widget->IsClosed() || message.empty()) {
     return;
   }
@@ -118,14 +238,22 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
   if (!IsInvarUiEnabled() || !loader->EnsureLoaded() || !loader->is_loaded()) {
     return;
   }
-  if (anchor_widget_ != anchor_widget) {
+  const bool want_accept_events = !action_kind.empty();
+  if (anchor_widget_ != anchor_widget ||
+      (widget_ && widget_accept_events_ != want_accept_events)) {
     Dismiss();
+  }
+  if (anchor_widget_ != anchor_widget) {
     anchor_widget_ = anchor_widget;
     anchor_widget_->AddObserver(this);
   }
   message_ = message;
   space_frame_argb_ = space_frame_argb;
   top_inset_dip_ = std::max(0, top_inset_dip);
+  action_kind_ = std::move(action_kind);
+  action_tab_id_ = action_kind_.empty() ? std::nullopt : action_tab_id;
+  on_action_ = action_kind_.empty() ? base::OnceClosure() : std::move(on_action);
+  ++show_generation_;
   last_pad_dip_ = -1;
 
   if (!widget_) {
@@ -136,7 +264,7 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
     params.parent = anchor_widget_->GetNativeView();
     params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
     params.activatable = views::Widget::InitParams::Activatable::kNo;
-    params.accept_events = false;
+    params.accept_events = want_accept_events;
 #if BUILDFLAG(IS_WIN)
     params.dont_show_in_taskbar = true;
 #endif
@@ -144,20 +272,27 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
     params.name = "ZanToastWidget";
     widget_->Init(std::move(params));
     widget_->AddObserver(this);
+    widget_accept_events_ = want_accept_events;
+#if BUILDFLAG(IS_WIN)
+    invar_host_ = widget_->SetContentsView(
+        std::make_unique<ToastPointerRelayHost>(weak_factory_.GetWeakPtr()));
+#else
     invar_host_ =
         widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
+#endif
   }
 
   if (invar_surface_id_ <= 0) {
     constexpr char kKind[] = "toast";
+    const auto& vtable = GetToastInvarVtable(&ZanToastWidget::OnInvokeJsonThunk);
     invar_surface_id_ = loader->attach()(
         kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
-        &GetToastInvarVtable(), this);
+        &vtable, this);
     while (invar_surface_id_ <= 0 &&
            ZanOverlayWidget::ReclaimOneHiddenOverlay()) {
       invar_surface_id_ = loader->attach()(
           kKind, static_cast<uint32_t>(sizeof(kKind) - 1), /*clear_bg=*/1,
-          &GetToastInvarVtable(), this);
+          &vtable, this);
     }
     if (invar_surface_id_ <= 0) {
       Dismiss();
@@ -199,9 +334,10 @@ void ZanToastWidget::Show(views::Widget* anchor_widget,
     }
   }
 
-  dismiss_timer_.Start(FROM_HERE, base::Milliseconds(kZanToastDurationMs),
-                       base::BindOnce(&ZanToastWidget::Dismiss,
-                                      base::Unretained(this)));
+  dismiss_timer_.Start(
+      FROM_HERE,
+      base::Milliseconds(ToastDurationMs(!action_kind_.empty())),
+      base::BindOnce(&ZanToastWidget::Dismiss, base::Unretained(this)));
 }
 
 void ZanToastWidget::PushToastSnapshot(int pad_dip) {
@@ -218,6 +354,12 @@ void ZanToastWidget::PushToastSnapshot(int pad_dip) {
   toast.Set("border", static_cast<double>(ArgbToRgba(colors.border_argb)));
   toast.Set("rtl", base::i18n::IsRTL());
   toast.Set("pad", pad_dip);
+  if (!action_kind_.empty()) {
+    toast.Set("actionKind", action_kind_);
+    if (action_tab_id_.has_value()) {
+      toast.Set("actionTabId", *action_tab_id_);
+    }
+  }
   if (anchor_widget_) {
     if (const ui::ColorProvider* cp = anchor_widget_->GetColorProvider()) {
       toast.Set("darkMode",
@@ -239,7 +381,12 @@ void ZanToastWidget::PushToastSnapshot(int pad_dip) {
 }
 
 void ZanToastWidget::Dismiss() {
+  ++show_generation_;
   dismiss_timer_.Stop();
+  action_kind_.clear();
+  action_tab_id_.reset();
+  on_action_.Reset();
+  widget_accept_events_ = false;
   if (anchor_widget_) {
     anchor_widget_->RemoveObserver(this);
     anchor_widget_ = nullptr;
@@ -256,6 +403,18 @@ void ZanToastWidget::Dismiss() {
   }
 }
 
+void ZanToastWidget::DismissActionToast() {
+  if (!action_kind_.empty()) {
+    Dismiss();
+  }
+}
+
+void ZanToastWidget::DismissIfActionTab(int tab_id) {
+  if (ShouldDismissBackgroundTabToastOnActivate(action_tab_id_, tab_id)) {
+    Dismiss();
+  }
+}
+
 void ZanToastWidget::OnWidgetDestroying(views::Widget* widget) {
   if (widget == anchor_widget_) {
     Dismiss();
@@ -265,7 +424,12 @@ void ZanToastWidget::OnWidgetDestroying(views::Widget* widget) {
     // Never synchronously CloseNow()/reset() widget_ while inside its own
     // HandleWidgetDestroying() observer notification stack (matches
     // ZanOverlayWidget::OnWidgetDestroying).
+    ++show_generation_;
     dismiss_timer_.Stop();
+    action_kind_.clear();
+    action_tab_id_.reset();
+    on_action_.Reset();
+    widget_accept_events_ = false;
     if (anchor_widget_) {
       anchor_widget_->RemoveObserver(this);
       anchor_widget_ = nullptr;
