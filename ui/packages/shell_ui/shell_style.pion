@@ -29,7 +29,6 @@ pub let SP_32 : Double = 32.0
 pub let SP_40 : Double = 40.0
 pub let SP_48 : Double = 48.0
 pub let SP_64 : Double = 64.0
-pub let SP_80 : Double = 80.0
 pub let SP_96 : Double = 96.0
 pub let SP_128 : Double = 128.0
 pub let SP_160 : Double = 160.0
@@ -41,7 +40,6 @@ pub let TX_BODY : Double = 13.0
 pub let TX_CALLOUT : Double = 15.0
 pub let TX_HEADLINE : Double = 17.0
 pub let TX_TITLE3 : Double = 22.0
-pub let TX_TITLE1 : Double = 28.0
 ///| A sidebar row's words (tab titles, the address, folders, New Tab): Zen's 13.75px tab font on macOS.
 pub let TX_ROW : Double = 13.75
 
@@ -50,8 +48,6 @@ pub let IC_SM : Double = 12.0
 pub let IC_MD : Double = 16.0
 pub let IC_LG : Double = 20.0
 
-///| Gap between the window edge, the sidebar and the page card.
-pub let SHELL_FRAME_GAP : Double = SP_8
 ///| Height of the sidebar's top row (traffic lights + navigation buttons) and of the compact toolbar.
 pub let SHELL_TOP_ROW_H : Double = SP_40
 ///| Address field height (sidebar and compact toolbar): Zen's `--urlbar-height` (36px).
@@ -77,19 +73,9 @@ pub let SHELL_SPLIT_CLOSE_MIN_W : Double = 70.0
 pub let SHELL_SPLIT_CLOSE_ROOM : Double = 22.0
 ///| How far a folder's rows sit in under its name (Zen's `--zen-folder-indent`).
 pub let SHELL_FOLDER_INDENT : Double = 14.0
-///| (Frame measures built from the tokens live here, after them: a file's globals are made in order, another
-///| file's may be made before these tokens are.)
-///| How far the split divider's drag target reaches past the 6pt gap over each card (24pt in all). Little over the
-///| primary card, whose overlay scrollbar runs down its trailing edge (a drag there scrolls that page); the rest
-///| over the secondary card's leading edge, where pages keep a margin.
-pub let SHELL_SPLIT_HIT_LEAD : Double = SP_2
-pub let SHELL_SPLIT_HIT_TRAIL : Double = SP_24 - proto::SPLIT_DIVIDER_WIDTH - SHELL_SPLIT_HIT_LEAD
 ///| The room a hovered tab keeps clear at its trailing edge for the close button (its 32pt less the row's own 6pt
 ///| trailing padding, plus the button's 2pt inset): the title's box ends at the button's leading edge.
 pub let SHELL_TAB_CLOSE_ROOM : Double = SP_32 - SP_6 + SP_2
-///| How far before its (hover-shortened) end a hovered tab's title fades to nothing: it is gone at the close
-///| button's leading edge, never under the X.
-pub let SHELL_TAB_TITLE_FADE : Double = SP_16
 ///| Command palette width (Address Bar while editing): 4 x 160.
 pub let SHELL_PALETTE_W : Double = SP_160 * 4.0
 
@@ -127,37 +113,9 @@ pub fn shell_mix_rgba(a : Int64, b : Int64, t : Double) -> Int64 {
   ch(24) | ch(16) | ch(8) | (if alpha > 255L { 255L } else { alpha })
 }
 
-///| The window frame color for a Space accent: a light paper or deep graphite carrying a little of the accent.
-pub fn shell_frame_tint(accent : Int64, dark : Bool) -> Int64 {
-  if dark {
-    shell_mix(0x1B1B1BFFL, accent, 0.10)
-  } else {
-    shell_mix(0xEBEBEBFFL, accent, 0.11)
-  }
-}
-
-///| Whether shortcut labels use the macOS glyphs (`⌘T`) or the Linux/Windows words (`Ctrl+T`). Matches how the
-///| app decodes keys (`proto::keys_are_macos`, the one test every decoding site uses), so a label never names a
-///| chord that does nothing.
-pub fn shell_keys_mac() -> Bool {
-  proto::keys_are_macos(ui::keys_system())
-}
-
-///| Back and Forward as the platform's keys: `⌘[  ⌘]` on macOS, `Alt+Left  Alt+Right` elsewhere (Ctrl+[ / ] work
-///| too, but Alt+arrows are what Linux and Windows browsers name).
-pub fn shell_back_forward_label(is_mac : Bool) -> String {
-  if is_mac { "⌘[  ⌘]" } else { "Alt+Left  Alt+Right" }
-}
-
 ///| Active Space accent: its theme's first color (falls back to system blue).
 pub fn shell_space_accent(model : ShellModel) -> Int64 {
   shell_space_theme(model).points[0].rgba
-}
-
-///| Frame color of the active Space: its theme's first stop (the whole frame for a one-color theme, the left edge
-///| of a gradient; see `build_space_theme_ground`).
-pub fn shell_frame_color(model : ShellModel) -> Int64 {
-  shell_space_frame_base(model)
 }
 
 ///| Wash for the selected sidebar row and raised surfaces: Zen's `--tab-background-color-selected` (measured on
@@ -194,11 +152,6 @@ fn sidebar_dimmed_ink(dark : Bool, paper : Bool) -> Int64 {
 ///| Ink of words on the frame (tab titles, the address, folder names): Zen's toolbar ink, 0.9 of its color.
 pub fn shell_frame_ink(dark : Bool) -> Int64 {
   if dark { 0xE1E5EAE6L } else { 0x0E161EE6L }
-}
-
-///| The mark of an active Site Boost (a state worth seeing, so it has a color: the system purple Boosts use).
-pub fn shell_boost_mark() -> Int64 {
-  0xAF52DEFFL
 }
 
 ///| Hover wash for rows and icon buttons on the frame: Zen's `--toolbarbutton-background-color-hover`, 7% of
@@ -262,29 +215,10 @@ pub fn shell_essential_glow(model : ShellModel, fav : ShellFavoriteItem) -> Int6
   }
 }
 
-///| Soft frosted veil behind Arc Peek overlays (matches Arc's airy chrome-tinted wash on the recessed primary card).
-pub fn shell_peek_veil(dark : Bool) -> Int64 {
-  if dark { 0x0A0B0FA4L } else { 0xF2F3F7A8L }
-}
-
-///| Warm coral tint for destructive close-button hover states (Arc Peek floating Close & tab close).
-pub fn shell_close_hover_ink(dark : Bool) -> Int64 {
-  if dark { 0xFF6B6BFFL } else { 0xD9383AFFL }
-}
-
-pub fn shell_close_hover_wash(dark : Bool) -> Int64 {
-  if dark { 0xFF5A5A26L } else { 0xE5484D18L }
-}
-
 ///| Lift shadow for the selected row (one soft layer, never on hover): Zen's `--tab-box-shadow-selected`,
 ///| 0 0.8px 1.5px at 15% (light) / 5% (dark) black.
 pub fn shell_row_lift(dark : Bool) -> (Double, Double, Int64) {
   if dark { (0.75, 0.8, 0x0000000DL) } else { (0.75, 0.8, 0x00000026L) }
-}
-
-///| Shadow of the page card over the frame (light & crisp: ~0 4px 20px rgba(0,0,0,0.08..0.22), Gaussian sigma = 10pt).
-pub fn shell_card_shadow(dark : Bool) -> (Double, Double, Int64) {
-  if dark { (10.0, SP_4, 0x00000038L) } else { (10.0, SP_4, 0x00000014L) }
 }
 
 ///| Ink on the frame (secondary labels, idle icons): a touch more contrast than `ink_secondary` over the tint.
@@ -302,11 +236,6 @@ pub fn shell_frame_ink_tertiary(dark : Bool) -> Int64 {
 ///| 4.0:1). Fills, toggles, selection, icons and focus rings keep `lg::surface().accent`.
 pub fn shell_accent_text_for(dark : Bool) -> Int64 {
   if dark { 0x4DA3FFFFL } else { 0x0066CCFFL }
-}
-
-///| The positive (green) state as the color of words ("Live call"): 0x1E7B34 is 5.3:1 on white.
-pub fn shell_positive_text_for(dark : Bool) -> Int64 {
-  if dark { 0x30D158FFL } else { 0x1E7B34FFL }
 }
 
 let SHELL_TILE_PALETTE_RAW : Array[Int64] = [
@@ -395,35 +324,6 @@ pub fn shell_tile_glyph(size : Double) -> Double {
 ///| Monogram letter size inside a tile of edge `size`.
 pub fn shell_tile_letter(size : Double) -> Double {
   if size <= SP_16 { TX_CAPTION } else if size <= SP_24 { TX_FOOTNOTE } else { TX_CALLOUT }
-}
-
-///| A rounded-square glyph tile, monochrome (DESIGN.md section 3): a neutral tile (`mono_tile_ground`) with the
-///| glyph in ink. This is every list's and header's tile; a category is told by its glyph and label, not a color.
-///| `size` is the tile edge.
-pub fn shell_glyph_tile(parent : view::View, icon_name : String, size~ : Double = SP_24) -> view::View {
-  mono_tile(parent, fn() { icon_name }, size=size, round=false)
-}
-
-///| A glyph tile that carries a meaning in its color: white glyph on `color_by`. Only for security state (a
-///| warning, an insecure connection), a destructive action (red), or a color the person chose (a Space's accent).
-///| Never for a list's identity: use `shell_glyph_tile`.
-pub fn shell_tint_tile(
-  parent : view::View,
-  icon_name : String,
-  color_by : () -> Int64,
-  size~ : Double = SP_24,
-) -> view::View {
-  parent.box(fn(tile : view::View) -> Unit {
-    let _ = tile
-    .width(view::Live::Is(Some(size)))
-    .height(view::Live::Is(Some(size)))
-    .shrink(view::Live::Is(0.0))
-    .radius(view::Live::Is(shell_tile_radius(size)))
-    .ground(view::Live::By(color_by))
-    .points(view::Live::Is(false))
-    .center()
-    let _ = shell_icon(tile, icon_name, size=shell_tile_glyph(size), color_by=fn() { 0xFFFFFFFFL })
-  })
 }
 
 ///| A site tile: the site's icon when the host sent one, else its monogram in a stable per-host color
@@ -695,19 +595,11 @@ pub fn shell_url_parts(url : String) -> (String, String) {
 ///| Durations (ms). Literals: package lets in other files read these only inside functions.
 ///| Keyboard-initiated, high-frequency (address palette, command bar, tab switch, focus washes): <= 120.
 pub let MO_KEY_MS : Double = 100.0
-///| Crisp selection highlight handoff inside palettes and segmented strips.
-pub let MO_SELECT_MS : Double = 65.0
 ///| The one hover / focus wash speed across the shell (sidebar rows, icon buttons, rows, chips): <= 160.
 pub let MO_HOVER_MS : Double = 120.0
 ///| Asymmetric hover timings (emil-design-eng): crisp 90ms enter, silky 140ms release.
 pub let MO_HOVER_IN_MS : Double = 90.0
 pub let MO_HOVER_OUT_MS : Double = 140.0
-///| Quick Window floating overlay enter / exit / promote timings (Apple spring physics).
-pub let MO_LITTLE_ARC_MS : Double = 240.0
-pub let MO_LITTLE_ARC_OUT_MS : Double = 120.0
-pub let MO_LITTLE_ARC_PROMOTE_MS : Double = 160.0
-pub let MO_LITTLE_ARC_SCALE : Double = 0.72
-pub let MO_LITTLE_ARC_RISE : Double = 28.0
 ///| Press feedback: the face sinks over MO_PRESS_MS (the person's act) and the release (the system's answer)
 ///| snaps back faster, over MO_RELEASE_MS.
 pub let MO_PRESS_MS : Double = 160.0
@@ -716,9 +608,6 @@ pub let MO_RELEASE_MS : Double = 100.0
 pub let MO_PRESS_SINK : Double = 0.03
 ///| How far a pressed sidebar row sinks: Zen's `--zen-active-tab-scale` on macOS (0.985, `scale 0.1s ease`).
 pub let MO_ROW_PRESS_SINK : Double = 0.015
-///| Tooltip-class hover cards (tab hover preview), first one only.
-pub let MO_TIP_MS : Double = 120.0
-pub let MO_TIP_SCALE : Double = 0.98
 ///| How long after a hover card closes the next one still opens at once (no fade: "instant after the first").
 pub let MO_TIP_WARM_MS : Double = 400.0
 ///| How long the pointer rests on a tab row before its hover preview opens (the first one; warm ones open at once).
@@ -729,15 +618,6 @@ pub let MO_POP_OUT_MS : Double = 100.0
 ///| Modal dialogs (centered).
 pub let MO_DIALOG_MS : Double = 200.0
 pub let MO_DIALOG_OUT_MS : Double = 100.0
-///| Peek card entering over the page: scale and scrim over MO_PEEK_MS, the card's opacity front-loaded over
-///| MO_PEEK_FADE_MS so the card and the page under it are seen on top of each other for only a few frames.
-pub let MO_PEEK_MS : Double = 200.0
-pub let MO_PEEK_FADE_MS : Double = 100.0
-///| The new pane fading in when Split View opens from one pane (opacity only; its size never animates).
-pub let MO_SPLIT_MS : Double = 180.0
-///| The narrow-window sidebar drawer (Cmd+S): opacity and a small slide, in over MO_KEY_MS, out over
-///| MO_POP_OUT_MS; how far it slides in from (pt).
-pub let MO_DRAWER_NUDGE : Double = 12.0
 ///| Reduced motion: opacity keeps easing (gentler, not zero), capped at this; scale and offset are dropped.
 pub let MO_REDUCED_MS : Double = 150.0
 ///| Start scales (never 0): popovers / sheets, dialogs, Peek.
@@ -745,13 +625,6 @@ pub let MO_POP_SCALE : Double = 0.97
 pub let MO_DIALOG_SCALE : Double = 0.98
 ///| Progress past which a growing scale is drawn at exactly 1.
 pub let MO_SCALE_LANDS : Double = 0.98
-pub let MO_PEEK_SCALE : Double = 0.97
-///| The page-load line (`shell_page_progress`): while a load runs it creeps toward MO_LOAD_CREEP of the card's
-///| width over MO_LOAD_CREEP_MS (eased out: quick at first, then waiting on the page); when the load ends it runs
-///| to the end and fades over MO_HOVER_MS. No host fraction comes over the wire, so this is the honest shape.
-pub let MO_LOAD_CREEP_MS : Double = 2400.0
-pub let MO_LOAD_CREEP : Double = 0.8
-
 ///| Strong ease-out for every enter and exit: cubic-bezier(0.23, 1, 0.32, 1).
 pub fn shell_ease_out() -> (Double) -> Double {
   motion::cubic_bezier(0.23, 1.0, 0.32, 1.0)
@@ -760,27 +633,6 @@ pub fn shell_ease_out() -> (Double) -> Double {
 ///| Crisp exponential ease-out for floating sheets and overlays: cubic-bezier(0.22, 1, 0.36, 1).
 pub fn shell_ease_emil() -> (Double) -> Double {
   motion::cubic_bezier(0.22, 1.0, 0.36, 1.0)
-}
-
-///| Apple SwiftUI-calibrated damped spring for Peek and Quick Window expansion (matched frame-by-frame to Arc's 60fps
-///| reference: ratio=0.80 yields a whisper-subtle ~1.5% spring peak -> ~0.8% scale micro-bounce before settling cleanly).
-pub fn shell_spring_window() -> motion::Spec {
-  motion::spring(ratio=0.80, stiffness=440.0, threshold=0.001)
-}
-
-///| Critically-smooth spring for Arc Peek's subtle primary-card Z-depth recession (~150ms, zero bounce).
-pub fn shell_spring_recede() -> motion::Spec {
-  motion::spring(ratio=0.96, stiffness=520.0, threshold=0.001)
-}
-
-///| Staggered Apple spring for Peek's outside floating circular action rail (emerges once card blooms past ~80%).
-pub fn shell_spring_rail() -> motion::Spec {
-  motion::spring(ratio=0.80, stiffness=540.0, threshold=0.001, delay=65.0)
-}
-
-///| Smooth spring handoff when Quick Window promotes into a full Space tab.
-pub fn shell_spring_promote() -> motion::Spec {
-  motion::spring(ratio=0.92, stiffness=480.0, threshold=0.001)
 }
 
 ///| Snappy micro-damped Apple spring for popovers, menus, and dialogs: peaks near ~115ms with a whisper-subtle
@@ -861,15 +713,6 @@ pub fn shell_desktop_toggle(
       })
     },
   )
-}
-
-///| Runs a real closed-form spring on `way`; under reduced motion snaps transforms cleanly without bounce.
-pub fn shell_go_spring(way : motion::NodeWay, n : view::View, to : Double, spec : motion::Spec) -> Unit {
-  if ui::reduced_motion() {
-    way.put(to)
-  } else {
-    way.go(n, to, spec)
-  }
 }
 
 ///| CSS `ease` for hover and color changes (washes, rings, inks): cubic-bezier(0.25, 0.1, 0.25, 1).
@@ -1025,32 +868,6 @@ pub fn shell_reveal(
     let _ = v.carries_until(fn() -> Double { way.ends_at() })
   }
   ShellReveal::{ way, fade, node: v, from_scale, enter_ms, fade_ms: f_ms, spring }
-}
-
-///| Puts it at rest, shown, at once (a hover card swapping to another tab mid-way through its first fade; a
-///| state that is not an entrance, such as Split View turning into Peek).
-pub fn ShellReveal::settle(self : ShellReveal) -> Unit {
-  if !self.node.leaving() {
-    self.way.put(1.0)
-    match self.fade {
-      Some(fw) => fw.put(1.0)
-      None => ()
-    }
-  }
-}
-
-///| Plays the enter again from 0, for a surface that stays mounted and comes in on a state change (Peek, the
-///| new Split View pane).
-pub fn ShellReveal::replay(self : ShellReveal) -> Unit {
-  self.way.put(0.0)
-  shell_go(self.way, self.node, 1.0, self.enter_ms)
-  match self.fade {
-    Some(fw) => {
-      fw.put(0.0)
-      shell_go(fw, self.node, 1.0, self.fade_ms)
-    }
-    None => ()
-  }
 }
 
 ///| `close` told as a person's act within `v` (`view::transition`): the app's views move only for a cause, so a
@@ -1264,12 +1081,6 @@ pub fn shell_divider_color_for(dark : Bool) -> Int64 {
   if dark { 0xFFFFFF22L } else { 0x0000001CL }
 }
 
-///| High-contrast secondary ink for menu shortcuts, captions, subtitles, and metadata.
-pub fn shell_ink_muted_for(dark : Bool) -> Int64 {
-  let s = lg::surface_for(dark)
-  shell_mix(s.ink, s.ink_secondary, 0.34)
-}
-
 ///| Edge-to-edge full-bleed 1pt divider (zero horizontal gap at either end).
 pub fn shell_full_divider(parent : view::View, pad_top~ : Double = SP_0, pad_bottom~ : Double = SP_0) -> Unit {
   let _ = parent.box(fn(rule : view::View) -> Unit {
@@ -1287,73 +1098,6 @@ pub fn shell_full_divider(parent : view::View, pad_top~ : Double = SP_0, pad_bot
 ///| icon buttons, Space dots).
 pub fn shell_state_wash(dark : Bool, hover : Double, active : Double) -> Int64 {
   lg::over(lg::alpha(shell_wash_hover(dark), hover * (1.0 - active)), lg::alpha(shell_wash_strong(dark), active))
-}
-
-///| A flat icon button for panel content and floating glass (popover close, Peek header, media play): a 32pt
-///| square with no face at rest, `lg::surface().row_hover` eased in over MO_HOVER_MS on hover, a 0.97 press
-///| (`shell_press`), active (neutral resting fill, accent ink) and disabled (tertiary ink, no wash, no press)
-///| eased the same way. The one face every shell icon button uses, so a popover's X and a panel's X feel alike.
-pub fn shell_icon_face_btn(
-  parent : view::View,
-  label : () -> String,
-  on_press : () -> Unit,
-  icon_by : () -> String,
-  color_by? : () -> Int64,
-  active~ : () -> Bool = fn() { false },
-  disabled~ : () -> Bool = fn() { false },
-  danger~ : Bool = false,
-  content? : (view::View) -> Unit,
-) -> view::View {
-  headless::button(
-    parent,
-    label,
-    fn(_e) -> Unit {
-      if !disabled() {
-        on_press()
-      }
-    },
-    disabled=disabled,
-    fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_fade_asym(b, fn() { (btn.hovered() || btn.pressed()) && !disabled() })
-      let act_t = shell_fade(b, active, duration_ms=MO_KEY_MS)
-      let dis_t = shell_fade(b, disabled)
-      let _ = b
-      .width(view::Live::Is(Some(SP_32)))
-      .height(view::Live::Is(Some(SP_32)))
-      .shrink(view::Live::Is(0.0))
-      // (round, as the lg button it replaces: inside a panel a round face is concentric with any corner)
-      .radius(view::Live::Is(SP_16))
-      .center()
-      .focus_ring(view::Live::By(fn() {
-        let t = ui::tree_theme()
-        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
-      }))
-      .ground(view::Live::By(fn() {
-        let d = lg::is_dark_in(b)
-        let s = lg::surface_for(d)
-        let hover = if danger { s.danger_bg } else { s.row_hover }
-        let rest = if d { 0xFFFFFF22L } else { 0x00000016L }
-        let a = act_t()
-        lg::over(lg::alpha(hover, hover_t() * (1.0 - a)), lg::alpha(rest, a))
-      }))
-      shell_press(b, fn() { btn.pressed() && !disabled() })
-      match content {
-        Some(f) => f(b)
-        None => {
-          let _ = shell_icon_by(b, icon_by, size=IC_MD, color_by=fn() {
-            let s = lg::surface_in(b)
-            let eff_col = match color_by {
-              Some(f) => f()
-              None => s.ink_secondary
-            }
-            let base = if danger { shell_mix(eff_col, s.danger, hover_t()) } else { eff_col }
-            let ink = shell_mix(base, s.accent, act_t())
-            shell_mix(ink, s.ink_tertiary, dis_t())
-          })
-        }
-      }
-    },
-  )
 }
 
 ///| A flat accent text button for dialogs and sheets (Cancel, Done): 32pt tall, 12pt side padding, the row hover
@@ -1406,55 +1150,6 @@ pub fn shell_text_btn(
         color_by=>{shell_mix(eff_ink(), lg::surface_in(b).ink_tertiary, dis_t())}
         text_by=>{shown()}
       />
-    },
-  )
-}
-
-///| A solid accent button (the one primary action of a dialog or sheet): 32pt tall, 16pt side padding, white
-///| ink; a light overlay eased in on hover, a darker one over MO_PRESS_MS while pressed, and the 0.97 press.
-pub fn shell_primary_btn(
-  parent : view::View,
-  label : () -> String,
-  on_press : () -> Unit,
-  text_by? : () -> String,
-  disabled~ : () -> Bool = fn() { false },
-) -> view::View {
-  let shown = match text_by {
-    Some(f) => f
-    None => label
-  }
-  headless::button(
-    parent,
-    label,
-    fn(_e) -> Unit {
-      if !disabled() {
-        on_press()
-      }
-    },
-    disabled=disabled,
-    fn(b : view::View, btn : headless::Button) -> Unit {
-      let hover_t = shell_fade(b, fn() { btn.hovered() && !btn.pressed() && !disabled() })
-      let press_t = shell_fade(b, fn() { btn.pressed() && !disabled() }, duration_ms=MO_PRESS_MS)
-      let dis_t = shell_fade(b, disabled)
-      let _ = b
-      .height(view::Live::Is(Some(SP_32)))
-      .min_width(view::Live::Is(Some(SP_32)))
-      .padding(view::Live::Is((SP_16, SP_0, SP_16, SP_0)))
-      .shrink(view::Live::Is(0.0))
-      .radius(view::Live::Is(SP_8))
-      .center()
-      .focus_ring(view::Live::By(fn() {
-        let t = ui::tree_theme()
-        Some((t.focus_w, t.focus_gap, if lg::is_dark_in(b) { lg::dark.accent } else { lg::light.accent }))
-      }))
-      .ground(view::Live::By(fn() {
-        let s = lg::surface_in(b)
-        let base = shell_mix(s.accent, s.separator_strong, dis_t())
-        let lit = shell_mix(base, 0xFFFFFFFFL, 0.12 * hover_t())
-        shell_mix(lit, 0x000000FFL, 0.14 * press_t())
-      }))
-      shell_press(b, fn() { btn.pressed() && !disabled() })
-      let _ = <ui::Text in={b} size={TX_BODY} weight={500} color_by=>{0xFFFFFFFFL} text_by=>{shown()} />
     },
   )
 }
@@ -1544,54 +1239,6 @@ pub fn shell_follow(
     let p = way.shown(v)
     if p >= 1.0 { value() } else { from.v + (to.v - from.v) * p }
   }
-}
-
-///| `shell_follow` for a color.
-pub fn shell_follow_color(
-  v : view::View,
-  value : () -> Int64,
-  ms~ : Double = MO_KEY_MS,
-  instant~ : () -> Bool = fn() -> Bool { false },
-) -> () -> Int64 {
-  let start = signals::untracked(value)
-  let from = ui::ref_new(start)
-  let to = ui::ref_new(start)
-  let way = motion::NodeWay::new(1.0)
-  v.reacts(value, fn(now : Int64) -> Unit {
-    let p = way.shown(v)
-    if signals::untracked(instant) {
-      from.v = now
-      to.v = now
-      way.put(1.0)
-      return
-    }
-    from.v = if p >= 1.0 { to.v } else { shell_mix(from.v, to.v, p) }
-    to.v = now
-    way.put(0.0)
-    shell_go(way, v, 1.0, ms, ease=shell_ease())
-  }, at_start=false)
-  fn() -> Int64 {
-    let p = way.shown(v)
-    if p >= 1.0 { value() } else { shell_mix(from.v, to.v, p) }
-  }
-}
-
-///| A confirmation as `on` turns true (a page bookmarked): progress 0 -> 1 over MO_POP_MS on the strong ease-out
-///| from that moment, kept as a fade under reduced motion; 1 at once as built and when `on` turns false (turning
-///| something off is not confirmed with motion). `confirms` is asked as `on` turns true: whether the person's own act
-///| turned it so (read once there); where it says no (`on` true because the page or the tab changed to one already
-///| so: a switch from the keyboard, back/forward), it is at rest at once, so no keyboard path replays it.
-pub fn shell_pop_in(v : view::View, on : () -> Bool, confirms~ : () -> Bool = fn() { true }) -> () -> Double {
-  let way = motion::NodeWay::new(1.0)
-  v.reacts(on, fn(now : Bool) -> Unit {
-    if now && confirms() {
-      way.put(0.0)
-      shell_go(way, v, 1.0, MO_POP_MS)
-    } else {
-      way.put(1.0)
-    }
-  }, at_start=false)
-  fn() -> Double { way.shown(v) }
 }
 
 /// Animate a layout height when a toolbar row wraps or unwraps.

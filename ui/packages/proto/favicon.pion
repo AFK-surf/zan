@@ -1,7 +1,5 @@
 ///| Site icon (favicon) host key and content hash helpers (MIT, adapted from Farview proto).
 
-pub let FAVICON_MISS_HASH : String = "-"
-
 fn fav_lower(s : String) -> String {
   let n = s.length()
   let mut has_upper = false

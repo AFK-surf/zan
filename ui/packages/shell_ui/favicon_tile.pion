@@ -47,13 +47,6 @@ pub let SHELL_SITE_ICON_MISS : String = "-" // proto::FAVICON_MISS_HASH
 // whether a host that answers every site (an icon or a miss) is on: only then does a live tab's tile wait
 let fav_host_answers : signals::Ref[Bool] = ui::ref_new(false)
 
-///| Says the shell is fed by a host that answers every site it loads with its icon or a miss
-///| (`SHELL_SITE_ICON_MISS`): live tabs' tiles then wait for that answer on a neutral plate. Off (tests, scenes, an
-///| old host): letter tiles at once, as before.
-pub fn shell_site_icons_answered(on : Bool) -> Unit {
-  fav_host_answers.v = on
-}
-
 ///| How long a live tab's tile waits for a host that says nothing either way (an old host; a page whose head never
 ///| comes in) before it gives the letter tile its color: ms.
 let FAV_AWAIT_MS : Double = 4000.0
@@ -393,11 +386,6 @@ pub fn shell_site_icon_raw_scoped(ns : String, raw_key : String) -> Option[Strin
   }
 }
 
-///| The image key of a site's icon in the default unscoped cache (tracked).
-pub fn shell_site_icon(host : String) -> Option[String] {
-  shell_site_icon_scoped("", host)
-}
-
 ///| Whether the shell knows the site's answer within `ns`: its icon or an explicit miss (tracked).
 pub fn shell_site_icon_known_scoped(ns : String, host : String) -> Bool {
   let k = proto::favicon_host_key(host)
@@ -407,11 +395,6 @@ pub fn shell_site_icon_known_scoped(ns : String, host : String) -> Bool {
   let sk = fav_scoped_key(ns, k)
   fav_watch_site(sk)
   fav_by_site.contains(sk) || fav_missed.contains(sk)
-}
-
-///| Whether the shell knows the site's answer in the default unscoped cache (tracked).
-pub fn shell_site_icon_known(host : String) -> Bool {
-  shell_site_icon_known_scoped("", host)
 }
 
 ///| Registers the icons again before a frame that finds them gone (a host or the offscreen renderer resets its

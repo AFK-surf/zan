@@ -7,11 +7,7 @@ pub let TAB_SEARCH_MAX_CLOSED : Int = 4
 pub let SETTINGS_SIDEBAR_W_MIN : Double = 180.0
 pub let SETTINGS_SIDEBAR_W_MAX : Double = 480.0
 
-pub let SPLIT_RATIO_MIN : Double = 0.25
-pub let SPLIT_RATIO_MAX : Double = 0.75
 pub let SPLIT_RATIO_DEFAULT : Double = 0.5
-pub let SPLIT_DIVIDER_WIDTH : Double = 6.0
-
 pub let TAB_DROP_TODAY : String = "today"
 pub let TAB_DROP_PINNED : String = "pinned"
 pub let TAB_DROP_FAVORITES : String = "favorites"
@@ -35,75 +31,6 @@ pub fn shortcut_shift_mod_label(is_macos : Bool, key : String) -> String {
 
 pub fn shortcut_alt_mod_label(is_macos : Bool, key : String) -> String {
   if is_macos { "⌥⌘" + key } else { "Ctrl+Alt+" + key }
-}
-
-pub fn omni_ascii_lower(s : String) -> String {
-  let b = s.to_bytes()
-  let n = b.length()
-  let out = Bytes::new(n)
-  let mut i = 0
-  while i < n {
-    let c = b[i].to_int() & 0xFF
-    out[i] = if c >= 65 && c <= 90 { (c + 32).to_byte() } else { b[i] }
-    i = i + 1
-  }
-  out.to_string()
-}
-
-pub fn normalize_space_accent(raw : String) -> String {
-  let s = raw.trim()
-  let start = if s.starts_with("#") { 1 } else { 0 }
-  if s.length() - start != 6 {
-    return "#2563EB"
-  }
-  let out = Bytes::new(7)
-  out[0] = 0x23.to_byte()
-  let mut i = 0
-  while i < 6 {
-    let c = s.code_unit_at(start + i).to_int()
-    if c >= 0x30 && c <= 0x39 {
-      out[1 + i] = c.to_byte()
-    } else if c >= 0x41 && c <= 0x46 {
-      out[1 + i] = c.to_byte()
-    } else if c >= 0x61 && c <= 0x66 {
-      out[1 + i] = (c - 32).to_byte()
-    } else {
-      return "#2563EB"
-    }
-    i = i + 1
-  }
-  out.to_string()
-}
-
-fn ws_hex_nibble(c : Int) -> Int {
-  if c >= 0x30 && c <= 0x39 {
-    c - 0x30
-  } else if c >= 0x41 && c <= 0x46 {
-    c - 0x41 + 10
-  } else if c >= 0x61 && c <= 0x66 {
-    c - 0x61 + 10
-  } else {
-    -1
-  }
-}
-
-pub fn workspace_accent_color(accent : String) -> Int64 {
-  let s = accent.trim()
-  let start = if s.starts_with("#") { 1 } else { 0 }
-  if s.length() - start != 6 {
-    return 0x2563EBFFL
-  }
-  let mut rgb = 0L
-  let mut i = 0
-  while i < 6 {
-    let nib = ws_hex_nibble(s.code_unit_at(start + i).to_int())
-    if nib < 0 {
-      return 0x2563EBFFL
-    }
-    rgb = (rgb << 4) | nib.to_int64()
-    i = i + 1
-  }
-  (rgb << 8) | 0xFFL
 }
 
 // --- Command Bar ---
@@ -240,43 +167,6 @@ pub fn omni_suggest_utf8_lower(s : String) -> String {
 
 pub fn omnibox_safe_display_url(raw_url : String) -> String {
   raw_url
-}
-
-pub fn omnibox_display_host(raw_url : String) -> String {
-  let mut s = raw_url.trim()
-  let lower = omni_ascii_lower(s)
-  if lower.starts_with("https://") {
-    s = s.slice(8, s.length())
-  } else if lower.starts_with("http://") {
-    s = s.slice(7, s.length())
-  }
-  let l2 = omni_ascii_lower(s)
-  if l2.starts_with("www.") && s.length() > 4 {
-    s = s.slice(4, s.length())
-  }
-  while s.length() > 1 && s.ends_with("/") {
-    s = s.slice(0, s.length() - 1)
-  }
-  s
-}
-
-pub fn split_pane_display_host(url : String) -> String {
-  let raw = omnibox_display_host(url)
-  if raw == "" {
-    let t = url.trim()
-    return if t != "" { t } else { "about:blank" }
-  }
-  let mut cut = raw.length()
-  let mut i = 0
-  while i < raw.length() {
-    let c = raw.code_unit_at(i).to_int()
-    if c == 0x2F || c == 0x3F || c == 0x23 {
-      cut = i
-      break
-    }
-    i = i + 1
-  }
-  if cut > 0 { raw.slice(0, cut) } else { raw }
 }
 
 // --- Tab Search ---

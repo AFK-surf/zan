@@ -28,33 +28,13 @@ import "signals"
 import "ui"
 import "view"
 
-// Literals with their token (package lets initialize in file order).
-let ST_PANEL_W : Double = 320.0 // SP_160 * 2
-let ST_CANVAS : Double = 304.0 // SP_160 + SP_128 + SP_16
-let ST_HANDLE_HIT : Double = 32.0 // SP_32
-let ST_HANDLE : Double = 24.0 // SP_24
-let ST_DIAL : Double = 64.0 // SP_64
-let ST_WAVE_W : Double = 224.0 // ST_CANVAS - ST_DIAL - SP_16
-let ST_THUMB_W : Double = 20.0 // SP_20
-let ST_ROW_H : Double = 48.0 // SP_48
 let ST_GRAIN_TILE : Double = 256.0 // SP_128 * 2
-let ST_PER_PAGE : Int = 7
-let ST_DIAL_SWEEP : Double = 5.235987755982988 // 300 degrees
-let ST_DIAL_TICKS : Int = 25
-let ST_POINT_MS : Double = 150.0
-let ST_KEY_COMMIT_MS : Double = 250.0
-let ST_KEY_STEP : Double = 0.02
 let ST_GRAIN_KEY : String = "fv-space-theme-grain"
 let ST_PAPER_GRAIN_KEY : String = "zan-sidebar-paper-grain"
 let ST_PAPER_GRAIN_TILE : Double = 155.0
 let ST_PAPER_GRAIN_MAX_ALPHA : Int64 = 21L
 ///| Strongest the grain layer is drawn (grain 1.0): a texture under the inks, never a pattern over them.
 let ST_GRAIN_MAX_ALPHA : Double = 0.5
-let ST_RING : Double = 3.0 // SP_6 / 2: the handle's white ring, the wave's stroke, a dial tick
-let ST_HAIR : Double = 1.0 // lg::hairline_w at 1x: rims of the dial and swatches
-let ST_DOT : Double = 1.5 // ST_RING / 2: a dial tick's half
-let ST_EST_H : Double = 500.0 // name row + canvas + presets + grain row + padding, before it is measured
-
 // ============================================================================
 // Live preview (what the frame paints while the editor changes a theme)
 // ============================================================================
@@ -298,11 +278,6 @@ pub fn shell_frame_stops_shown(root : view::View, model : ShellModel, built : ()
       st_mix_stops(from.v, to.v, p)
     }
   }
-}
-
-///| The frame's base color (point 0's stop): what `shell_frame_color` paints.
-pub fn shell_space_frame_base(model : ShellModel) -> Int64 {
-  shell_space_frame_stops(model)[0]
 }
 
 // ============================================================================

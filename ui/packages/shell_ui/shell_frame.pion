@@ -26,27 +26,13 @@ import "signals"
 import "ui"
 import "view"
 
-///| Height of the toolbar row shown above the page when the sidebar is not docked.
-///| Overlays anchored "below the toolbar" use this as their top offset in every layout.
-pub let SHELL_TITLEBAND_H : Double = 40.0 // SP_40 (literal: package-level lets initialize in file order)
-pub let SHELL_PILL_H : Double = 32.0 // SP_32
 pub let SHELL_SIDEBAR_W_WIDE : Double = 240.0 // SP_160 + SP_80
 pub let SHELL_SIDEBAR_W_NARROW : Double = 208.0 // SP_160 + SP_48
 pub let SHELL_SIDEBAR_BREAKPOINT : Double = 720.0
-pub let SHELL_COMPACT_BREAKPOINT : Double = 560.0
 // Keep the trailing edge of the caption drag region aligned with the row content.
 pub let SHELL_DOCKED_TRAILING_INSET : Double = SP_2
 pub let SHELL_FLYOUT_TRAILING_INSET : Double = SP_8
-pub let SHELL_CANVAS_GAP : Double = 8.0 // SP_8
 pub let SHELL_TRAFFIC_LIGHT_INSET : Double = 80.0 // SP_80
-///| Trailing room kept clear in the 40pt toolbar for the app's own top-right window controls on Windows/Linux
-///| (SP_8 lead + 3 * SP_32 buttons + 2 * SP_2 gaps + SP_8 right edge = 116pt).
-pub let SHELL_WINDOW_KEYS_ROOM : Double = 116.0 // SP_8 + 3*SP_32 + 2*SP_2 + SP_8
-///| Minimum draggable titleband room kept on each side of the centered address capsule on Windows/Linux when docked.
-pub let SHELL_WIN_BAND_DRAG_MIN : Double = 48.0 // SP_48
-pub let SHELL_SPLIT_BAR_H : Double = 0.0 // SP_0
-pub let SHELL_PEEK_BAR_H : Double = 40.0 // SP_40
-
 ///| Optional production host hooks for `build_shell_frame`.
 ///| Keeps `shell_ui` 100% pure (zero host/net/stage/wire dependencies) while allowing
 ///| `pion/cmd/app` to plug in live top strips, bottom docks, context menus, and badges.
@@ -107,10 +93,6 @@ pub struct ShellDownloadActivity {
   pub failed : Bool
 }
 
-pub fn ShellDownloadActivity::none() -> ShellDownloadActivity {
-  ShellDownloadActivity::{ visible: false, name: "", more: 0, progress: -1.0, done: false, failed: false }
-}
-
 pub fn ShellHostHooks::empty() -> ShellHostHooks {
   ShellHostHooks::{
     on_address_bar_view: None,
@@ -144,42 +126,6 @@ pub fn ShellHostHooks::empty() -> ShellHostHooks {
     pane_loading: None,
     active_tab_snap_id: None,
   }
-}
-
-fn shell_pane_label(url : String, title : String) -> String {
-  let host = proto::split_pane_display_host(url)
-  if host != "" && host != "file:" && host != "about:blank" {
-    return host
-  }
-  let t = title.trim()
-  if t != "" {
-    return t
-  }
-  let u = url.trim()
-  let mut last_slash = -1
-  let mut i = 0
-  while i < u.length() {
-    if u.code_unit_at(i).to_int() == 0x2F {
-      last_slash = i
-    }
-    i += 1
-  }
-  if last_slash >= 0 && last_slash + 1 < u.length() {
-    let base = u.slice(last_slash + 1, u.length())
-    if base != "" {
-      return base
-    }
-  }
-  if host != "" { host } else { "about:blank" }
-}
-
-///| Computes the page card corner radius concentrically from the window corner radius,
-///| preserving a crisp GPU-clipped rounded card corner on both macOS and Windows.
-pub fn shell_canvas_radius() -> Double {
-  let win_r = ui::tree_corner_roots_now().window
-  let outer = if win_r > 0.0 { win_r } else { SP_20 }
-  let r = lg::concentric(outer, SHELL_CANVAS_GAP)
-  if r < SP_12 { SP_12 } else { r }
 }
 
 ///| Minimum docked sidebar width (pt): `proto::SETTINGS_SIDEBAR_W_MIN` normally, and at least
@@ -226,98 +172,12 @@ pub fn shell_sidebar_width(
   }
 }
 
-///| Whether the sidebar is docked (on the frame, carrying the navigation row and the address field).
-pub fn shell_sidebar_docked(dock : DockState, window_w : Double) -> Bool {
-  dock.sidebar_open && window_w >= SHELL_SIDEBAR_BREAKPOINT
-}
-
 ///| Whether the current platform draws its own top-right window buttons (Minimize / Maximize / Close) when
 ///| `window_inset` removes the system title bar: Windows (3) and Linux (5). macOS (0) uses system traffic lights.
 pub fn shell_platform_owns_window_keys() -> Bool {
   let p = ui::platform()
   p == 3 || p == 5
 }
-
-///| Whether the live window draws its own top-right window controls (Windows/Linux with an inset window, not fullscreen).
-pub fn shell_live_window_keys_own() -> Bool {
-  ui::window_inset_now() && shell_platform_owns_window_keys()
-}
-
-///| Whether the shell frame draws its own top-right window controls (supports deterministic test/shot override).
-pub fn shell_window_keys_own(model : ShellModel) -> Bool {
-  if !shell_platform_owns_window_keys() {
-    return false
-  }
-  match model.window_inset_override {
-    Some(px) => px > 0.0
-    None => ui::window_inset_now()
-  }
-}
-
-///| Whether this shell frame currently owns an inset fused titleband (Windows/Linux custom window controls or macOS
-///| inset traffic lights).
-pub fn shell_inset_active(model : ShellModel) -> Bool {
-  shell_window_keys_own(model) || shell_traffic_light_inset(model) > 0.0
-}
-
-///| Maximum width of the centered address capsule inside the Windows/Linux 40pt fused top bar: capped at
-///| `SHELL_PALETTE_W`, and reserves at least `SHELL_WIN_BAND_DRAG_MIN` (48pt) of draggable titleband on each side
-///| when docked (or when collapsed with room to spare) while keeping the capsule at least 224pt wide when possible.
-fn shell_win_band_capsule_max_w(avail : Double, docked : Bool) -> Double {
-  let min_cap = SP_160 + SP_64
-  let reserve = if docked || avail >= SP_160 + SP_128 {
-    2.0 * SHELL_WIN_BAND_DRAG_MIN
-  } else {
-    SP_0
-  }
-  let target = avail - reserve
-  let desired = if reserve > 0.0 && target < min_cap { min_cap } else { target }
-  let capped = if desired > avail { avail } else { desired }
-  let clamped = if capped > SHELL_PALETTE_W { SHELL_PALETTE_W } else { capped }
-  if clamped > SP_128 { clamped } else if avail > SP_0 { avail } else { SP_128 }
-}
-
-///| Window-space `(x, w)` of the centered address capsule in the Windows/Linux 40pt fused top bar for a given
-///| window width, dock state and sidebar width. Shared by FLIP motion so sidebar toggling glides monotonically
-///| from old to new bounds without ever jumping or overlapping window controls or sidebar navigation.
-fn shell_win_band_capsule_rect(window_w : Double, docked : Bool, sb_w : Double) -> (Double, Double) {
-  let row_left = if docked { sb_w + SP_8 } else { SP_8 + shell_toolbar_lead_w(window_w) }
-  let avail0 = window_w - row_left - SHELL_WINDOW_KEYS_ROOM
-  let avail = if avail0 > SP_128 { avail0 } else { SP_128 }
-  let w = shell_win_band_capsule_max_w(avail, docked)
-  (row_left + (avail - w) * 0.5, w)
-}
-
-///| Window y where the page column's content (top strip, page card, overlays anchored "below the toolbar") starts:
-///| `SHELL_CANVAS_GAP` while the sidebar is docked on macOS/non-inset (no toolbar), `SHELL_TITLEBAND_H` when the
-///| toolbar row shows (window narrower than 720pt or sidebar hidden) or when Windows/Linux draws its own top-right
-///| window controls in a fused 40pt titleband above the page card.
-pub fn shell_content_top_for(
-  dock : DockState,
-  window_w : Double,
-  own_window_keys~ : Bool = shell_live_window_keys_own(),
-) -> Double {
-  if shell_sidebar_docked(dock, window_w) && !own_window_keys { SHELL_CANVAS_GAP } else { SHELL_TITLEBAND_H }
-}
-
-///| `shell_content_top_for` for a `ShellModel`.
-pub fn shell_content_top(model : ShellModel, window_w : Double) -> Double {
-  shell_content_top_for(model.dock(), window_w, own_window_keys=shell_window_keys_own(model))
-}
-
-///| Whether the toolbar row (sidebar not docked) carries Forward and Reload; below 560pt it keeps Toggle and Back.
-pub fn shell_toolbar_shows_forward(window_w : Double) -> Bool {
-  window_w >= SHELL_COMPACT_BREAKPOINT
-}
-
-///| Width of the toolbar row in front of the address field: its buttons (32pt each, SP_4 apart; Forward and Reload
-///| touch) and the address row's SP_4 lead. Mirrors the toolbar built in `build_shell_frame_with_probe`.
-fn shell_toolbar_lead_w(window_w : Double) -> Double {
-  let base = SP_32 + SP_4 + SP_32 + SP_4
-  let fwd = if shell_toolbar_shows_forward(window_w) { SP_32 + SP_32 + SP_4 } else { SP_0 }
-  base + fwd + SP_4
-}
-
 
 ///| The live macOS traffic-light clearance for callers without a `ShellModel` (no test override).
 ///| Always 0 on Windows and Linux, where window controls sit at the top-right instead.
@@ -337,18 +197,6 @@ pub fn shell_traffic_light_inset(model : ShellModel) -> Double {
   }
 }
 
-///| Flat icon button used inside floating glass (Peek header, capture sheet): the shell's icon face.
-fn bar_icon_btn(
-  parent : view::View,
-  label : String,
-  icon_name : String,
-  on_press : () -> Unit,
-  active~ : () -> Bool = fn() { false },
-  disabled~ : () -> Bool = fn() { false },
-) -> Unit {
-  let _ = shell_icon_face_btn(parent, fn() { label }, on_press, fn() { icon_name }, active=active, disabled=disabled)
-}
-
 fn shell_space_name(model : ShellModel) -> String {
   let sid = model.active_space_id()
   let list = model.spaces()
@@ -361,54 +209,6 @@ fn shell_space_name(model : ShellModel) -> String {
   }
   "Work"
 }
-
-///| The page-load line of one page card: 2pt along the card's top edge in the Space accent, inside the card's
-///| rounded clip and laid over the page, so the card and its Stage keep their frame when a load starts or ends.
-///| It fades in (MO_HOVER_MS) and creeps toward MO_LOAD_CREEP of the width (MO_LOAD_CREEP_MS, eased out); when
-///| the load ends it runs to the end while it fades out; a load starting during that fade takes it up from where it
-///| is. Reduced motion: full width, opacity only. Already loading when built: shown at once.
-fn shell_page_progress(card : view::View, model : ShellModel, loading : () -> Bool) -> Unit {
-  let shown = shell_fade(card, loading)
-  let reach = motion::NodeWay::new(if signals::untracked(loading) { MO_LOAD_CREEP } else { 0.0 })
-  card.reacts(loading, fn(on : Bool) -> Unit {
-    if ui::reduced_motion() {
-      reach.put(1.0)
-    } else if on {
-      // A load that starts while the last one's line still fades out (a redirect, a link pressed as a load ends)
-      // takes the line up where it is: the fade turns back, and the width never jumps back to 0 under it.
-      let cur = reach.shown(card)
-      if signals::untracked(shown) <= 0.0 {
-        reach.put(0.0)
-        reach.go(card, MO_LOAD_CREEP, shell_spec(MO_LOAD_CREEP_MS))
-      } else if cur < MO_LOAD_CREEP {
-        reach.go(card, MO_LOAD_CREEP, shell_spec(MO_LOAD_CREEP_MS))
-      } else {
-        reach.put(cur)
-      }
-    } else {
-      reach.go(card, 1.0, shell_spec(MO_HOVER_MS))
-    }
-  }, at_start=false)
-  let _ = card.box(fn(bar : view::View) -> Unit {
-    let _ = bar
-    .over(view::Live::Is(true), edges=(Some(SP_0), Some(SP_0), None, None))
-    .height(view::Live::Is(Some(SP_2)))
-    .width(view::Live::By(fn() {
-      let _ = card.laid_size_told()
-      let (_, _, cw, _) = card.placed_window_now()
-      Some(cw * reach.shown(card))
-    }))
-    .points(view::Live::Is(false))
-    .says(view::Live::By(fn() {
-      if loading() || shown() > 0.0 { Some(view::said(view::Role::Group, label="Page Loading")) } else { None }
-    }))
-    .alpha(view::Live::By(shown))
-    .ground(view::Live::By(fn() { lg::alpha(shell_space_accent(model), 0.8) }))
-  })
-}
-
-///| How close to the middle a Split View drag holds at exactly 0.5 (the soft detent).
-let SPLIT_DETENT : Double = 0.015
 
 /// Zen animates both folder faces independently of the timing of the child rows.
 let folder_icon_ease : (Double) -> Double = motion::cubic_bezier(0.42, 0.0, 0.0, 1.0)
@@ -539,9 +339,6 @@ struct TabDrag {
   ghost_url : signals::Ref[String]
 }
 
-///| How an unloaded tab's tile and title are drawn (alpha).
-pub let TAB_UNLOADED_ALPHA : Double = 0.55
-
 ///| How far a press moves before it drags the tab (pt).
 let TAB_DRAG_SLOP : Double = 4.0 // SP_4
 
@@ -610,11 +407,6 @@ pub fn shell_tab_drag_cancel() -> Bool {
   }
 }
 
-///| Stands for a drag in progress that `cancel` calls off (tests of an app's key handling, which has no pointer).
-pub fn shell_tab_drag_hold_for_test(cancel : () -> Unit) -> Unit {
-  tab_drag_live.v = Some(cancel)
-}
-
 fn TabDrag::clear(self : TabDrag) -> Unit {
   tab_drag_live.v = None
   signals::start_batch()
@@ -654,41 +446,13 @@ fn TabDrag::sync_drop_keyed(self : TabDrag, model : ShellModel, hid : String, c 
   }
 }
 
-///| The tab rows of a folder, the Pinned area and Today, as the sidebar draws them (one filter for drawing,
-///| hit-testing a drag and its drop line).
-fn sidebar_space_tab(model : ShellModel, t : ShellTabItem) -> Bool {
-  let sid = model.active_space_id()
-  t.space_id == sid || t.space_id == ""
-}
-
 fn sidebar_folder_tabs(model : ShellModel, fid : String) -> Array[ShellTabItem] {
   (model.folder_tabs)(fid)
-}
-
-fn sidebar_has_folder(model : ShellModel, fid : String) -> Bool {
-  for f in model.folders() {
-    if f.id == fid {
-      return true
-    }
-  }
-  false
 }
 
 ///| Top-level Pinned tabs: pinned, not a favorite, in no folder the sidebar draws.
 fn sidebar_pinned_tabs(model : ShellModel) -> Array[ShellTabItem] {
   (model.pinned_tabs)()
-}
-
-///| Today: neither pinned nor a favorite.
-fn sidebar_today_tabs(model : ShellModel) -> Array[ShellTabItem] {
-  let out : Array[ShellTabItem] = []
-  for id in (model.today_tab_ids)() {
-    match (model.tab_by_id)(id) {
-      Some(t) => out.push(t)
-      None => ()
-    }
-  }
-  out
 }
 
 ///| Whether a Clear has a Today tab to close: one that is not the tab shown (the host keeps that one, `today_clear`).
@@ -791,17 +555,6 @@ fn build_today_clear(divider : view::View, model : ShellModel, emit : (ShellInte
       },
     )
   })
-}
-
-///| Where a tab row is drawn: its folder's container, Pinned or Today (`proto::TAB_DROP_*`).
-fn sidebar_row_container(model : ShellModel, t : ShellTabItem) -> String {
-  if t.folder_id != "" && sidebar_has_folder(model, t.folder_id) {
-    proto::TAB_DROP_FOLDER + t.folder_id
-  } else if t.pinned {
-    proto::TAB_DROP_PINNED
-  } else {
-    proto::TAB_DROP_TODAY
-  }
 }
 
 ///| Folder ID that owns tab `id` ("" when not in a folder).
@@ -2697,45 +2450,6 @@ pub fn shell_capsule_btn(
   )
 }
 
-///| The 24pt face of a small icon button in the address field or on the frame (Page Controls, More, the
-///| bookmarks overflow): no face at rest, the hover wash while `hovered` or `pressed` holds (`shell_fade`), the
-///| selected wash while `active`, and the 0.97 press (`shell_press`) on the face only, so the 32pt hit target
-///| around it never scales. One look and one press rule for every such trigger.
-fn shell_menu_trigger_face(
-  b : view::View,
-  model : ShellModel,
-  icon_name : String,
-  hovered : () -> Bool,
-  pressed : () -> Bool,
-  active~ : () -> Bool = fn() { false },
-  focused~ : () -> Bool = fn() { false },
-) -> Unit {
-  let hover_t = shell_fade(b, fn() { hovered() || pressed() })
-  let _ = b.box(fn(face : view::View) -> Unit {
-    let _ = face
-    .width(view::Live::Is(Some(SP_24)))
-    .height(view::Live::Is(Some(SP_24)))
-    .radius(view::Live::Is(SP_6))
-    .points(view::Live::Is(false))
-    .center()
-    .ground(view::Live::By(fn() {
-      if active() {
-        shell_wash_strong(model.dark())
-      } else {
-        lg::alpha(shell_wash_hover(model.dark()), hover_t())
-      }
-    }))
-    shell_press(face, pressed)
-    shell_focus_ring(face, focused, SP_6)
-    let _ = shell_icon(
-      face,
-      icon_name,
-      size=IC_MD,
-      color_by=fn() { if active() { lg::surface_for(model.dark()).ink } else { shell_frame_ink_secondary(model.dark()) } },
-    )
-  })
-}
-
 ///| Builds the sidebar contents (keyed `View::each` throughout). Shared between the docked sidebar
 ///| (`w >= 720`, `include_top_row = true`) and the narrow floating drawer (`w < 720`).
 fn build_sidebar_contents(
@@ -3569,86 +3283,6 @@ fn build_sidebar_contents(
 
   // 6. The held tab row, drawn last over the whole sidebar (outside the tab list's clip).
   build_tab_drag_ghost(sb, model, dr)
-}
-
-///| Instagram-style sliding dot carousel geometry for the bottom Space bar.
-///| Returns `(dot_center_x, scale, alpha, interactive, vis_count, pitch)` for `target_id`:
-///| - Active Space collapses (`scale = 0`, `alpha = 0`, `interactive = false`) at its neighbor boundary so
-///|   switching Spaces smoothly morphs it out while the previously active Space springs in.
-///| - Up to 4 visible remaining Spaces sit in a compact sliding carousel (`22/20/18/15pt` pitch, max 60pt total
-///|   width) so the default 240pt sidebar preserves readable Profile + Archive pills while every visible Space
-///|   keeps a real accessible `headless::button`.
-let space_dot_max_vis : Int = 4
-let space_dot_ms : Double = 220.0
-
-fn space_dot_pitch_for(rem_count : Int) -> Double {
-  if rem_count <= 1 {
-    22.0
-  } else if rem_count == 2 {
-    19.0
-  } else if rem_count == 3 {
-    16.0
-  } else {
-    14.0
-  }
-}
-
-pub fn space_dot_metrics(
-  spaces : Array[ShellSpaceItem],
-  active_id : String,
-  target_id : String,
-) -> (Double, Double, Double, Bool, Int, Double) {
-  let total = spaces.length()
-  let mut active_idx = -1
-  let mut target_idx = -1
-  let mut i = 0
-  while i < total {
-    if spaces[i].id == active_id {
-      active_idx = i
-    }
-    if spaces[i].id == target_id {
-      target_idx = i
-    }
-    i += 1
-  }
-  let rem_count = if active_idx >= 0 { total - 1 } else { total }
-  if rem_count <= 0 || target_idx < 0 {
-    return (11.0, 0.0, 0.0, false, 0, 22.0)
-  }
-  let pitch = space_dot_pitch_for(rem_count)
-  let vis_count = if rem_count <= space_dot_max_vis { rem_count } else { space_dot_max_vis }
-  let anchor_raw = if active_idx < 0 { 0 } else if active_idx >= rem_count { rem_count - 1 } else { active_idx }
-  let max_start = rem_count - vis_count
-  let mut win_start = anchor_raw - (vis_count / 2)
-  if win_start < 0 {
-    win_start = 0
-  }
-  if win_start > max_start {
-    win_start = max_start
-  }
-  let half_p = pitch / 2.0
-  if target_idx == active_idx {
-    let boundary_rel = active_idx.to_double() - 0.5 - win_start.to_double()
-    return (half_p + boundary_rel * pitch, 0.0, 0.0, false, vis_count, pitch)
-  }
-  let rem_idx = if active_idx >= 0 && target_idx > active_idx { target_idx - 1 } else { target_idx }
-  let rel = rem_idx - win_start
-  let cx = half_p + rel.to_double() * pitch
-  if rel < 0 || rel >= vis_count {
-    return (cx, 0.0, 0.0, false, vis_count, pitch)
-  }
-  if rem_count <= space_dot_max_vis {
-    return (cx, 1.0, 1.0, true, vis_count, pitch)
-  }
-  let left_taper = win_start > 0
-  let right_taper = win_start + vis_count < rem_count
-  if left_taper && rel == 0 {
-    (cx, 0.65, 0.68, true, vis_count, pitch)
-  } else if right_taper && rel == vis_count - 1 {
-    (cx, 0.65, 0.68, true, vis_count, pitch)
-  } else {
-    (cx, 1.0, 1.0, true, vis_count, pitch)
-  }
 }
 
 ///| The sidebar's foot (Zen's `#zen-sidebar-foot-buttons`, 32pt, 4pt apart): the host's button at its start, every
