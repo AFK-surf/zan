@@ -19,6 +19,7 @@ SURFACES = {
     "site-controls": "sidebar",
     "virtual-top": "sidebar",
     "virtual-bottom": "sidebar",
+    "settings-chromium": "overlay",
     "settings-create": "overlay",
     "settings-profiles": "overlay",
     "settings-rename-secondary": "overlay",

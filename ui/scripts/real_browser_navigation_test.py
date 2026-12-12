@@ -2,9 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPConnection
+import os
 from pathlib import Path
 import socket
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest import mock
@@ -168,6 +170,159 @@ class SearchTest(unittest.TestCase):
                 with socket.create_connection((url.hostname, url.port), timeout=5):
                     self.assertTrue(accepted.wait(5))
                     worker.submit(provider.close).result(timeout=5)
+
+
+class SettingsPagesTest(unittest.TestCase):
+    pages = {"Open History": "history", "Open Downloads": "downloads", "Open Bookmarks": "bookmarks",
+             "Open Passwords & Privacy in Chromium Settings": "settings", "Close Settings": None}
+
+    def exercise(self, platform, fault=None, inject=None):
+        original = dict(type="page", targetId="original", url="http://127.0.0.1/", title="Original")
+        tabs = [original]
+        closed, clicked, events = [], [], []
+        desktop = mock.Mock()
+        visible = False
+        armed = False
+        delayed = False
+
+        def emit(label):
+            with (browser.profile / "native-actions.tsv").open("a") as log:
+                if self.pages[label]:
+                    print("overlay\tdirect\texecuteCommand", file=log)
+                print("overlay\tdirect\toverlayClose", file=log)
+
+        def cdp(method, **args):
+            nonlocal armed, delayed
+            if method == "Target.getTargets":
+                return {"targetInfos": tabs}
+            if method == "Browser.getWindowForTarget":
+                # The last preflight response can race with a previous overlay action.
+                if armed:
+                    armed = False
+                    emit(inject)
+                    events.append("preflight write")
+                    delayed = fault == "late effect"
+                return {"windowId": 2 if fault == "window" and args["targetId"] != "original" else 1}
+            if method == "Target.attachToTarget":
+                return {"sessionId": args["targetId"]}
+            if method == "Runtime.evaluate":
+                host = args["session"]
+                return {"result": {"value": False if fault == "incomplete" else "chrome://" + host}}
+            if method == "Target.closeTarget":
+                self.assertNotEqual(args["targetId"], "original")
+                closed.append(args["targetId"])
+                tabs.remove(next(t for t in tabs if t["targetId"] == args["targetId"]))
+                return {}
+            self.fail(method)
+
+        def find(label):
+            if not visible and label in ("Close Settings", "Filter Settings"):
+                return [1] if fault == label else []
+            if fault == "early" and label == "Open History":
+                tabs.append(dict(original, targetId="early", url="chrome://history/"))
+            item = mock.Mock()
+            item.element_info.control_type = "Button"
+
+            def title():
+                nonlocal armed
+                armed = label == inject
+                return label
+
+            item.window_text.side_effect = title
+            item.label = label
+            return [item, item] if fault == "duplicate" and label == "Open History" else [item]
+
+        def show():
+            nonlocal visible
+            visible = True
+
+        def effect(label):
+            nonlocal visible
+            visible = False
+            host = self.pages[label]
+            if host or fault == "close opened":
+                dest = "downloads" if fault == "wrong" else host
+                tabs.append(dict(original, targetId=dest, url=f"chrome://{dest}/"))
+            if fault == "extra":
+                tabs.append(dict(original, targetId="extra"))
+            if fault == "replaced":
+                original["url"] = "about:blank"
+
+        def click(item):
+            label = item.label
+            if label == "Zan Menu":
+                return
+            if label == "Settings":
+                return show()
+            clicked.append(label)
+            if label == inject:
+                events.append("click")
+                if fault == "late effect":
+                    return
+                events.append("click effect")
+            else:
+                emit(label)
+            effect(label)
+
+        def wait(label, get, proc):
+            nonlocal delayed
+            if delayed:
+                delayed = False
+                events.append("late effect")
+                effect(inject)
+            value = get()
+            if not value:
+                raise TimeoutError(label)
+            return value
+
+        def attr(item, key):
+            return item.window_text() if key == "AXTitle" else "AXButton" if key == "AXRole" else ""
+
+        desktop.find.side_effect = find
+        desktop.settings.side_effect = show
+        desktop.click.side_effect = click
+        desktop.field_value.return_value = "Chromium"
+        with TemporaryDirectory() as directory, mock.patch.object(sys, "platform", platform), \
+                mock.patch.dict(sys.modules, mac=mock.Mock(attr=attr)), \
+                mock.patch.dict(os.environ, ZAN_REQUIRE_ACTION_TRACE="1"), \
+                mock.patch.multiple(profiles, TRACE=profiles.ActionTrace(), until=wait):
+            browser = profiles.Browser(None, Path(directory), None, desktop, "Original")
+            browser.cdp = cdp
+            browser.check = mock.Mock()
+            if inject:
+                methods = "executeCommand,overlayClose" if self.pages[inject] else "overlayClose"
+                with self.assertRaisesRegex(TimeoutError, f"^overlay emitted {methods} after {inject}$"):
+                    profiles.app_menu.check_pages(browser, wait, settings=True)
+                self.assertEqual(events, ["preflight write", "click", fault])
+                self.assertEqual(clicked[-1], inject)
+                return
+            profiles.app_menu.check_pages(browser, wait, settings=True)
+            profiles.TRACE.finish()
+            self.assertEqual({row[0] for row in profiles.TRACE.observed},
+                             {"case_chromium_" + (host or "close") for host in self.pages.values()})
+        self.assertEqual(closed, ["history", "downloads", "bookmarks", "settings"])
+        self.assertEqual([c.args[1] for c in desktop.fill.call_args_list], ["Chromium"] * 5)
+        self.assertEqual(clicked, list(self.pages))
+
+    def test_each_settings_row_and_close(self):
+        for platform in ("darwin", "win32"):
+            self.exercise(platform)
+
+    def test_preflight_write_cannot_supply_the_click_receipt(self):
+        for platform in ("darwin", "win32"):
+            for fault in ("late effect", "click effect"):
+                for label in self.pages:
+                    with self.subTest(platform=platform, fault=fault, label=label):
+                        self.exercise(platform, fault, label)
+
+    def test_reject_wrong_settings_outcomes(self):
+        for fault, reason in [("early", "tab set"), ("wrong", "browser page"), ("window", "different window"),
+                              ("incomplete", "committed document"), ("replaced", "original page"),
+                              ("extra", "unrelated tabs"), ("close opened", "tab set"),
+                              ("duplicate", "Ambiguous visible native control"),
+                              ("Filter Settings", "dismissed Settings"), ("Close Settings", "dismissed Settings")]:
+            with self.subTest(fault=fault), self.assertRaisesRegex((TimeoutError, AssertionError, RuntimeError), reason):
+                self.exercise("darwin", fault)
 
 
 class HandoffTest(unittest.TestCase):

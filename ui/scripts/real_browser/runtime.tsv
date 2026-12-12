@@ -201,3 +201,13 @@ local	virtual-top	Button/Downloads	0	activate	-
 local	virtual-top	Button/Hide Pinned Tabs of Work	0	activate	-
 local	virtual-top	Button/Library	0	activate	-
 local	virtual-top	Button/Zan Menu	0	activate	-
+local	settings-chromium	TextField/Filter Settings	0	activate	-
+local	settings-chromium	Button/Clear	0	activate	-
+local	settings-chromium	Button/General	0	activate	-
+local	settings-chromium	Button/Shortcuts	0	activate	-
+local	settings-chromium	Button/About	0	activate	-
+case_chromium_close	settings-chromium	Button/Close Settings	0	activate	overlayClose
+case_chromium_history	settings-chromium	Button/Open History	0	activate	executeCommand,overlayClose
+case_chromium_downloads	settings-chromium	Button/Open Downloads	0	activate	executeCommand,overlayClose
+case_chromium_bookmarks	settings-chromium	Button/Open Bookmarks	0	activate	executeCommand,overlayClose
+case_chromium_settings	settings-chromium	Button/Open Passwords & Privacy in Chromium Settings	0	activate	executeCommand,overlayClose

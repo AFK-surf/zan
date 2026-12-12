@@ -5,7 +5,7 @@ import "view"
 
 // Rebuild the same real surface before each action; e.g. choosing a menu row
 // closes the menu, and may otherwise change the meaning of later node IDs.
-fn inventory_mount(state : String, calls : Array[String]) -> ui::Tester {
+fn inventory_mount(state : String, calls : Array[String], payloads~ : Array[String] = []) -> ui::Tester {
   if state == "page-menu" || state == "toast" {
     let menu = signals::signal(pm_state([]))
     let toast = signals::signal(ToastState::{ ..ToastState::empty(), message: "New tab", action_kind: "switch_tab", action_tab_id: 42, pad: 24.0 })
@@ -23,7 +23,10 @@ fn inventory_mount(state : String, calls : Array[String]) -> ui::Tester {
     calls.clear()
     return t
   }
-  let store = SidebarStore::new(6110, fn(method, _params) { calls.push(method) }, fn(_, _, _, _) { () })
+  let store = SidebarStore::new(6110, fn(method, params) {
+    calls.push(method)
+    if state == "settings-chromium" { payloads.push(params) }
+  }, fn(_, _, _, _) { () })
   let settings = state.starts_with("settings")
   let t = ui::Tester::tree(fn(root : view::View) -> Unit {
     if settings { build_overlay_view(root, store) }
@@ -31,7 +34,8 @@ fn inventory_mount(state : String, calls : Array[String]) -> ui::Tester {
     else { build_sidebar_view(root, store) }
   }, w=if settings { 940.0 } else { 280.0 }, h=800.0, platform=3, keys=3, theme=lg::ui_theme)
   if settings {
-    let profiles = if state == "settings-create" {
+    let chromium = state == "settings-chromium"
+    let profiles = if state == "settings-create" || chromium {
       "[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true}]"
     } else if state == "settings-rename-secondary" {
       "[{\"id\":\"Default\",\"name\":\"Home\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"BrowserProfile\"}]"
@@ -40,8 +44,8 @@ fn inventory_mount(state : String, calls : Array[String]) -> ui::Tester {
     }
     store.apply_snapshot(parse_snapshot_json("{\"activeProfileId\":\"Default\",\"overlay\":{\"open\":true,\"seq\":1,\"intent\":\"settings\"},\"profiles\":" + profiles + "}"))
     t.draw()
-    t.act(view::Role::TextField, view::Action::SetText("Profiles"), label="Filter Settings")
-    if state != "settings-profiles" {
+    t.act(view::Role::TextField, view::Action::SetText(if chromium { "Chromium" } else { "Profiles" }), label="Filter Settings")
+    if !chromium && state != "settings-profiles" {
       t.act(view::Role::TextField, view::Action::SetText("BrowserProfile"), label="New Profile Name")
     }
     if state == "settings-rename-secondary" {
@@ -101,7 +105,7 @@ fn inventory_matches(nodes : Array[ui::SemNode], role : view::Role, label : Stri
 }
 
 fn inventory_actions(world : World) -> Unit {
-  for state in ["sidebar", "app-menu", "tab-menu", "settings-create", "settings-profiles", "settings-rename-secondary", "settings-delete", "virtual-top", "virtual-bottom", "new-tab-page", "page-menu", "toast", "site-controls"] {
+  for state in ["sidebar", "app-menu", "tab-menu", "settings-create", "settings-profiles", "settings-rename-secondary", "settings-delete", "settings-chromium", "virtual-top", "virtual-bottom", "new-tab-page", "page-menu", "toast", "site-controls"] {
     let calls : Array[String] = []
     let initial = inventory_mount(state, calls)
     let nodes = inventory_activatable(initial.semantics())
@@ -145,11 +149,26 @@ fn inventory_actions(world : World) -> Unit {
       let path = node.role.to_string() + "/" + node.label
       let ordinal = seen.get(path).unwrap_or(0)
       seen[path] = ordinal + 1
-      let fresh = inventory_mount(state, calls)
+      let payloads : Array[String] = []
+      let fresh = inventory_mount(state, calls, payloads=payloads)
+      payloads.clear()
       let matches = inventory_matches(fresh.semantics(), node.role, node.label)
       debug_assert(ordinal < matches.length(), "Unstable native tree: " + state + "/" + path)
       fresh.act_on(matches[ordinal], view::Action::Activate)
       fresh.draw()
+      if state == "settings-chromium" {
+        let command = match node.label {
+          "Open History" => "openHistory"
+          "Open Downloads" => "openDownloads"
+          "Open Bookmarks" => "openBookmarks"
+          "Open Passwords & Privacy in Chromium Settings" => "openSettings"
+          _ => ""
+        }
+        if command != "" {
+          debug_assert(calls.join(",") == "executeCommand,overlayClose", "Settings command order: " + path)
+          debug_assert(payloads[0] == "{\"command\":\"" + command + "\"}" && payloads[1] == "{}", "Settings command payload: " + path)
+        }
+      }
       io_println(world, "ZAN_ENTRY\t" + state + "\t" + path + "\t" + ordinal.to_string() + "\tactivate\t" + (if calls.length() > 0 { calls.join(",") } else { "-" }))
       fresh.dispose()
     }
