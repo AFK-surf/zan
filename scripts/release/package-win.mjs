@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Package standalone Windows x64 portable zip + one-click NSIS installer (Zan-Setup-<ver>-win32-x64.exe).
+ * Package standalone Windows x64 portable zip + one-click installer (Zan-Setup-<ver>-win32-x64.exe).
  *
  * Downloads the pinned win32-x64 Chromium M159 host from engine-manifest.json (SHA-256 verified,
  * staged on the same volume as .engine/ to avoid cross-drive renameSync failures on Windows),
  * embeds `zan_invar_shell.dll` (Pion + Invar native GPU UI) alongside `chrome.exe`, writes
  * windowless Launch Zan.vbs & zan.cmd launchers with dedicated `%LOCALAPPDATA%\Zan\User Data`,
  * produces `Zan-<version>-win32-x64.zip`, and builds `Zan-Setup-<version>-win32-x64.exe`
- * (NSIS LZMA by default, or ZANSFX02 native GPU installer with `--installer-format sfx`).
+ * (the per-machine ZANSFX02 native GPU installer by default, or the NSIS one with `--installer-format nsis`).
  * With the Certum SimplySign credentials of sign-win.mjs in the environment, every unsigned .exe/.dll of the
  * payload is Authenticode-signed before the zip and the installer are built from it, the uninstaller while NSIS
  * compiles (for ZANSFX02: the uninstaller and the embedded UI before they are packed), and Setup.exe before its
@@ -55,7 +55,7 @@ const invarLibPath = path.resolve(
 );
 const chromiumDirArg = readFlag("--chromium-dir", process.env.ZAN_CHROMIUM_DIR || "");
 const engineVersionOverride = readFlag("--engine-version", process.env.ZAN_ENGINE_VERSION || "");
-const installerFormat = readFlag("--installer-format", process.env.ZAN_WIN_INSTALLER_FORMAT || "nsis").toLowerCase();
+const installerFormat = readFlag("--installer-format", process.env.ZAN_WIN_INSTALLER_FORMAT || "sfx").toLowerCase();
 const sfxUiArg = readFlag("--sfx-ui", process.env.ZAN_SFX_UI || "");
 const sfxUiPath = sfxUiArg
   ? path.resolve(rootDir, sfxUiArg)
@@ -330,7 +330,8 @@ try {
     if (installerFormat === "sfx") {
       console.log(`Building ZANSFX02 native GPU installer (${path.basename(exeOut)}) ...`);
       // Signs the uninstaller and the UI it packs, then the installer, and reads the signed installer back.
-      await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, signer });
+      // The release installer is the per-machine one: %ProgramFiles%\Zan, the layout zan-installer.nsi installs.
+      await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer });
       const exeSha = writeSha256(exeOut);
       console.log(`Packaged installer:    ${exeOut}`);
       console.log(`SHA-256:               ${exeSha}`);

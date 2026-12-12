@@ -15,6 +15,7 @@ extern int32_t zan_launch_exe_wait(const char* exe_utf8, int exe_len,
                                    int32_t timeout_ms, int strict_current);
 extern int32_t zan_launch_installed(const char* dir_utf8, int dir_len);
 extern void zan_launch_reset_pending(void);
+extern void zan_launch_fault_for_test(int fault);
 
 static int count_lines(const char* path) {
   FILE* f = NULL;
@@ -29,9 +30,9 @@ static int count_lines(const char* path) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 12) {
+  if (argc != 13) {
     fprintf(stderr,
-            "usage: %s ok 126 127 ntstatus slow_ok slow_fail env_check work_dir strict_dir cnt1 cnt2\n",
+            "usage: %s ok 126 127 ntstatus slow_ok slow_fail env_check work_dir strict_dir cnt1 cnt2 admin_probe\n",
             argv[0]);
     return 2;
   }
@@ -46,6 +47,7 @@ int main(int argc, char** argv) {
   const char* strict_dir = argv[9];
   const char* cnt1 = argv[10];
   const char* cnt2 = argv[11];
+  const char* exe_admin = argv[12];
   int dlen = (int)strlen(dir);
 
   // 1. Invalid inputs & missing binary
@@ -70,6 +72,12 @@ int main(int argc, char** argv) {
   assert(zan_launch_exe_wait(exe_env, (int)strlen(exe_env), dir, dlen, 5000, 0) == 9);
   assert(zan_launch_exe_wait(exe_env, (int)strlen(exe_env), dir, dlen, 5000, 1) == 0);
   assert(zan_launch_installed(strict_dir, (int)strlen(strict_dir)) == 0);
+  // Also force the standard-token path (inherits _ZAN_UNDERSCORE_PROBE from parent)
+  // so uppercase-ordinal sorting against '_' is always exercised even on desktops with Explorer.
+  zan_launch_fault_for_test(2);
+  assert(zan_launch_exe_wait(exe_env, (int)strlen(exe_env), dir, dlen, 5000, 0) == 9);
+  assert(zan_launch_exe_wait(exe_env, (int)strlen(exe_env), dir, dlen, 5000, 1) == 0);
+  zan_launch_fault_for_test(0);
   char parent_val[16] = {0};
   DWORD n = GetEnvironmentVariableA("ZAN_LAUNCHER_STRICT_CURRENT", parent_val, sizeof(parent_val));
   assert(n == 1 && parent_val[0] == '0');
@@ -102,6 +110,50 @@ int main(int argc, char** argv) {
   int32_t f3 = zan_launch_exe_wait(exe_slow_fail, (int)strlen(exe_slow_fail), dir, dlen, 5000, 0);
   assert(f3 == 126);
   assert(count_lines(cnt2) == 2);
+
+  // 7. The launcher never runs as administrator, also from an elevated installer:
+  // the probe exits 0 only without admin rights and at medium integrity or below.
+  // ZAN_PB_REQUIRE_ELEVATED=1 (the CI runner) asserts the parent really is elevated.
+  {
+    HANDLE t = NULL;
+    TOKEN_ELEVATION e = {0};
+    DWORD n = 0;
+    int elevated = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t) &&
+                   GetTokenInformation(t, TokenElevation, &e, sizeof(e), &n) && e.TokenIsElevated;
+    if (t) CloseHandle(t);
+    char req[8] = {0};
+    if (GetEnvironmentVariableA("ZAN_PB_REQUIRE_ELEVATED", req, sizeof(req)) && strcmp(req, "1") == 0) {
+      assert(elevated);
+    }
+    int32_t rc = zan_launch_exe_wait(exe_admin, (int)strlen(exe_admin), dir, dlen, 5000, 0);
+    printf("WIN_PIPE_BRIDGE_DEELEVATE parent_elevated=%d child_rc=%d\n", elevated, (int)rc);
+    assert(rc == 0);
+    assert(zan_launch_exe_wait(exe_admin, (int)strlen(exe_admin), dir, dlen, 5000, 1) == 0);
+
+    // 8. Fail closed. Faults (bits of pipe_bridge.c's ZAN_FAULT_*): 1 own token unreadable,
+    // 2 shell token unreadable, 4 medium SID, 8 setting medium integrity, 16 the final token
+    // check, 32 starting with the shell token, 64 shell token belongs to another user SID.
+    // A launch either runs the probe unelevated (rc 0) or does not start (-1); never 7/8.
+    struct { int fault; int expect_if_elevated; int expect_if_not; } cases[] = {
+        {1, 0, 0},       // own token unknown: treated as elevated, demoted launch still works
+        {2, 0, 0},       // no usable shell token: the standard-user copy
+        {32, 0, 0},      // shell launch fails for same user SID: falls back to standard-user copy
+        {32 | 64, -1, 0},     // shell launch fails for a different user SID: fail closed, never wrong profile
+        {1 | 32 | 64, -1, -1},  // cross-account fail-closed even when parent token is unreadable
+        {2 | 4, -1, 0},  // no shell token and no medium SID: nothing elevated starts
+        {2 | 8, -1, 0},  // no shell token and integrity not lowered
+        {16, -1, 0},     // no token passes the final check
+        {1 | 2 | 4, -1, -1},  // also from an unelevated parent whose token cannot be read
+        {1 | 16, -1, -1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      zan_launch_fault_for_test(cases[i].fault);
+      int32_t frc = zan_launch_exe_wait(exe_admin, (int)strlen(exe_admin), dir, dlen, 5000, 0);
+      printf("WIN_PIPE_BRIDGE_FAULT fault=%d child_rc=%d\n", cases[i].fault, (int)frc);
+      assert(frc == (elevated ? cases[i].expect_if_elevated : cases[i].expect_if_not));
+    }
+    zan_launch_fault_for_test(0);
+  }
 
   zan_launch_reset_pending();
   printf("WIN_PIPE_BRIDGE_LAUNCH_MATRIX_PASS\n");

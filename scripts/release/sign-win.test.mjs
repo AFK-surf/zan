@@ -547,7 +547,7 @@ test("package-win.mjs signs the payload before hashing and packing it, and Setup
   // The ZANSFX02 installer goes through the same signer, in this process: packWinSfx signs what it packs and
   // the installer, and nothing it starts is handed the credentials.
   assert.ok(!src.includes("not supported with --installer-format sfx"), "a signed ZANSFX02 installer is no longer refused");
-  const packSfx = at("await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, signer });");
+  const packSfx = at('await packWinSfx({ src: payloadDir, version, outPath: exeOut, uiExe: sfxUiPath, scope: "machine", signer });');
   assert.ok(signTree < packSfx && packSfx < at("writeSha256(exeOut)", packSfx), "the ZANSFX02 installer is packed from the signed payload and signed before its .sha256 is written");
   assert.ok(!src.includes('"package-win-sfx.mjs")'), "package-win-sfx.mjs is not started as a process of its own, which would need the credentials");
 

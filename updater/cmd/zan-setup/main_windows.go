@@ -200,6 +200,9 @@ func launchEmbeddedUI(exePath string, tr installer.Trailer, opts setupOptions, d
 		"ZAN_INSTALL_DESKTOP="+desktopVal,
 		"ZAN_INSTALL_DEFAULT_BROWSER="+defaultBrowserVal,
 	)
+	if machineScope() {
+		cmd.Env = append(cmd.Env, "ZAN_INSTALL_SCOPE=machine")
+	}
 	return cmd.Run()
 }
 

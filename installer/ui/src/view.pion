@@ -10,11 +10,15 @@ import "view"
 // Invar hostapi::window_act action code 3 = close window (macOS & Windows).
 let window_act_close : Int = 3
 
-/// Build the reactive installer view tree connected to `worker`.
+/// Build the reactive installer view tree connected to `worker`. The content
+/// takes the height it needs, the same margins above and below on every page;
+/// `on_height` is told that height (window included) whenever it changes, for
+/// the window to take it.
 pub fn build_installer_view(
   root : view::View,
   cfg : InstallerConfig,
   worker : ui::Worker[InstallerCmd, InstallerEv],
+  on_height? : (Double) -> Unit,
 ) -> Unit {
   let phase = signals::signal(cfg.initial_phase)
   let progress = signals::signal(cfg.initial_progress)
@@ -109,17 +113,50 @@ pub fn build_installer_view(
     }
   }
 
+  let primary_button = fn(
+    parent : view::View,
+    label : String,
+    on_press : () -> Unit,
+  ) -> Unit {
+    let _ = parent.box(fn(slot : view::View) -> Unit {
+      slot.pick(
+        fn() -> Bool { lg::is_dark_in(root) },
+        fn(inner : view::View, d : Bool) -> Unit {
+          <lg::Button
+            in={inner}
+            prominent
+            tint={lg::prominent_accent_fill(lg::surface_for(d).accent, high_contrast=true, dark=d)}
+            label={label}
+            on_press={on_press}
+          />
+        },
+        at_once=true,
+      )
+    })
+  }
+
   root.ground(fn() { lg::surface_in(root).canvas })
 
-  <ui::Col in={root} fill pad_x={24.0} pad_y={16.0} gap={14.0}>
+  <ui::Col in={root} rigid pad_x={24.0} pad_y={16.0} gap={14.0} children={fn(shell : view::View) -> Unit {
+    match on_height {
+      Some(tell) =>
+        shell.reacts(fn() -> Double {
+          match shell.laid_size_told() {
+            Some((_, h)) => h
+            None => 0.0
+          }
+        }, fn(h : Double) -> Unit { if h > 0.0 { tell(h) } })
+      None => ()
+    }
+
     // 1. Frameless draggable top strip (zero system titlebar chrome)
-    <ui::Row align={.Middle} height={36.0} rigid>
+    <ui::Row in={shell} align={.Middle} height={36.0} rigid>
       <ui::Row align={.Middle} gap={8.0} fill moves_window>
         <ui::Text
           text="Zan Setup"
           size={12.0}
           weight={500}
-          color_by=>{lg::surface_in(root).ink_tertiary}
+          color_by=>{lg::surface_in(root).ink_secondary}
         />
       </ui::Row>
       <lg::Button
@@ -135,13 +172,13 @@ pub fn build_installer_view(
     </ui::Row>
 
     // 2. Compact Arc-style Hero identity header
-    <ui::Row align={.Middle} gap={14.0} rigid>
+    <ui::Row in={shell} align={.Middle} gap={14.0} rigid>
       <ui::Row
         width={48.0}
         height={48.0}
         radius={14.0}
         center
-        bg_by=>{lg::surface_in(root).accent}
+        bg_by=>{lg::prominent_accent_fill(lg::surface_in(root).accent, high_contrast=true, dark=lg::is_dark_in(root))}
       >
         <ui::Text text="Z" size={22.0} weight={700} color={0xFFFFFFFFL} />
       </ui::Row>
@@ -154,7 +191,11 @@ pub fn build_installer_view(
           color_by=>{lg::surface_in(root).ink}
         />
         <ui::Text
-          text="v\{cfg.version} · \{cfg.engine_label} · Single-window browser"
+          text={if cfg.machine_scope {
+            "v\{cfg.version} · \{cfg.engine_label} · For everyone on this PC"
+          } else {
+            "v\{cfg.version} · \{cfg.engine_label} · Single-window browser"
+          }}
           size={12.0}
           weight={400}
           color_by=>{lg::surface_in(root).ink_secondary}
@@ -163,13 +204,13 @@ pub fn build_installer_view(
     </ui::Row>
 
     // 3. Phase-driven clean Apple Content Surface body
-    <ui::Col fill children={fn(body : view::View) -> Unit {
+    <ui::Col in={shell} rigid children={fn(body : view::View) -> Unit {
           body.pick(
             fn() -> InstallPhase { phase.get() },
             fn(slot : view::View, current : InstallPhase) -> Unit {
               match current {
                 InstallPhase::Ready => {
-                  <ui::Col in={slot} fill gap={14.0}>
+                  <ui::Col in={slot} gap={14.0}>
                     <lg::SurfaceCard radius={16.0} pad={16.0} gap={12.0} label="Install Options">
                       <ui::Row align={.Middle} gap={8.0} rigid>
                         <ui::Text
@@ -220,25 +261,20 @@ pub fn build_installer_view(
                       </ui::Row>
                     </lg::SurfaceCard>
 
-                    <ui::Spacer />
-
-                    <ui::Row align={.Middle} gap={10.0} rigid>
-                      <ui::Spacer />
+                    <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
+                      <ui::Spacer in={row} />
                       <lg::Button
+                        in={row}
                         flat
                         label="Cancel"
                         on_press=>{close_window()}
                       />
-                      <lg::Button
-                        prominent
-                        label="Install Zan"
-                        on_press=>{start_install()}
-                      />
-                    </ui::Row>
+                      primary_button(row, "Install Zan", start_install)
+                    }} />
                   </ui::Col>
                 }
                 InstallPhase::Installing => {
-                  <ui::Col in={slot} fill gap={14.0}>
+                  <ui::Col in={slot} gap={14.0}>
                     <lg::SurfaceCard radius={16.0} pad={18.0} gap={14.0} label="Install Progress">
                       <ui::Row align={.Middle} gap={8.0} rigid>
                         <ui::Text
@@ -268,20 +304,18 @@ pub fn build_installer_view(
                       />
                     </lg::SurfaceCard>
 
-                    <ui::Spacer />
-
                     <ui::Row align={.Middle} rigid>
                       <ui::Text
-                        text="Installing in your user folder — no UAC prompt needed."
+                        text={if cfg.machine_scope { "Installing for everyone on this PC, in Program Files." } else { "Installing in your user folder — no UAC prompt needed." }}
                         size={11.0}
                         weight={400}
-                        color_by=>{lg::surface_in(root).ink_tertiary}
+                        color_by=>{lg::surface_in(root).ink_secondary}
                       />
                     </ui::Row>
                   </ui::Col>
                 }
                 InstallPhase::Done => {
-                  <ui::Col in={slot} fill gap={14.0}>
+                  <ui::Col in={slot} gap={14.0}>
                     <lg::SurfaceCard radius={16.0} pad={18.0} gap={12.0} label="Install Complete">
                       <ui::Row align={.Middle} gap={10.0} rigid>
                         <lg::Icon kind={.Check} size={18.0} color_by=>{lg::surface_in(root).positive} />
@@ -301,25 +335,20 @@ pub fn build_installer_view(
                       />
                     </lg::SurfaceCard>
 
-                    <ui::Spacer />
-
-                    <ui::Row align={.Middle} gap={10.0} rigid>
-                      <ui::Spacer />
+                    <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
+                      <ui::Spacer in={row} />
                       <lg::Button
+                        in={row}
                         flat
                         label="Close"
                         on_press=>{close_window()}
                       />
-                      <lg::Button
-                        prominent
-                        label="Launch Zan"
-                        on_press=>{launch_zan()}
-                      />
-                    </ui::Row>
+                      primary_button(row, "Launch Zan", launch_zan)
+                    }} />
                   </ui::Col>
                 }
                 InstallPhase::Failed => {
-                  <ui::Col in={slot} fill gap={14.0}>
+                  <ui::Col in={slot} gap={14.0}>
                     <lg::SurfaceCard radius={16.0} pad={16.0} gap={10.0} label="Install Error">
                       <ui::Row align={.Middle} gap={8.0} rigid>
                         <lg::Icon kind={.Info} size={16.0} color_by=>{lg::surface_in(root).danger} />
@@ -339,26 +368,22 @@ pub fn build_installer_view(
                       />
                     </lg::SurfaceCard>
 
-                    <ui::Spacer />
-
-                    <ui::Row align={.Middle} gap={10.0} rigid>
+                    <ui::Row align={.Middle} gap={10.0} rigid children={fn(row : view::View) -> Unit {
                       <lg::Button
+                        in={row}
                         flat
                         label="Options"
                         on_press=>{phase.set(InstallPhase::Ready)}
                       />
-                      <ui::Spacer />
+                      <ui::Spacer in={row} />
                       <lg::Button
+                        in={row}
                         flat
                         label="Close"
                         on_press=>{close_window()}
                       />
-                      <lg::Button
-                        prominent
-                        label="Try Again"
-                        on_press=>{retry_after_failure()}
-                      />
-                    </ui::Row>
+                      primary_button(row, "Try Again", retry_after_failure)
+                    }} />
                   </ui::Col>
                 }
               }
@@ -366,5 +391,5 @@ pub fn build_installer_view(
             at_once=true,
           )
         }} />
-  </ui::Col>
+  }} />
 }

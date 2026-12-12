@@ -39,11 +39,9 @@ permissions:
   contents: read
 
 env:
-  NSIS_VER: "3.12"
-  NSIS_SHA256: 56581f90db321581c5381193d796fffcf2d24b2f8fed2160a6c6a3baa67f2c4f
   # Jsign's CERTUMCLOUD keystore (Certum SimplySign) is only in the unreleased 8.0, so every signing run builds
   # Jsign from this commit of ebourg/jsign (a cached jar would not be checked against it); once 8.0 is out,
-  # download its release jar and pin the SHA-256 like NSIS above.
+  # download its release jar and pin its SHA-256.
   JSIGN_REV: 60d95025dcafe1e7450c66d3128992951cac93d5
 
 jobs:
@@ -461,27 +459,16 @@ jobs:
           "%PIONC%" build --no-main --emit-cdylib ui\out\zan_invar_shell.dll ui/packages/zan_shell
           if errorlevel 1 exit /b 1
           dir ui\out\zan_invar_shell.dll
-
-      - name: Cache NSIS ${{ env.NSIS_VER }}
-        id: nsis-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}\nsis-tools
-          key: zan-win-nsis-${{ env.NSIS_VER }}
-
-      - name: Setup NSIS ${{ env.NSIS_VER }} (SHA-256 verified)
-        shell: bash
-        run: |
-          set -euo pipefail
-          TOOLS="$RUNNER_TEMP/nsis-tools"
-          mkdir -p "$TOOLS"
-          if [ ! -f "$TOOLS/nsis-$NSIS_VER/makensis.exe" ]; then
-            curl -sSfL --retry 3 -o "$RUNNER_TEMP/nsis.zip" \
-              "https://sourceforge.net/projects/nsis/files/NSIS%203/$NSIS_VER/nsis-$NSIS_VER.zip/download"
-            echo "$NSIS_SHA256  $RUNNER_TEMP/nsis.zip" | sha256sum -c -
-            python -m zipfile -e "$(cygpath -w "$RUNNER_TEMP/nsis.zip")" "$(cygpath -w "$TOOLS")"
-          fi
-          cygpath -w "$TOOLS/nsis-$NSIS_VER" >> "$GITHUB_PATH"
+          rem The Setup's own native GPU interface (installer/ui), on the same pinned Invar as the shell
+          rem (installer/deps.env and ui/deps.env name one revision, held together by verify-native-ui.sh).
+          if not exist installer\deps mkdir installer\deps
+          if not exist installer\deps\invar mklink /J installer\deps\invar "%CD%\ui\deps\invar"
+          if errorlevel 1 exit /b 1
+          "%PIONC%" test installer/ui
+          if errorlevel 1 exit /b 1
+          "%PIONC%" build -o ui\out\zan-setup-ui.exe installer/ui
+          if errorlevel 1 exit /b 1
+          dir ui\out\zan-setup-ui.exe
 
       - name: Setup Java for Jsign
         if: steps.winsign.outputs.enabled == '1'
@@ -526,6 +513,8 @@ jobs:
             --version "${ZAN_VERSION}" \
             --out-dir dist/win32-x64 \
             --invar-lib ui/out/zan_invar_shell.dll \
+            --installer-format sfx \
+            --sfx-ui ui/out/zan-setup-ui.exe \
             --skip-build \
             "${SIGNING_ARG}"
 
@@ -552,8 +541,8 @@ jobs:
             throw "HKLM DisplayVersion mismatch: got '$dispVer', want '$($env:ZAN_VERSION)'"
           }
 
-      # Uninstall.exe is signed inside Setup.exe while NSIS compiles it and only exists once installed, so this
-      # is where its signature is seen. The reuse_run_id path asks for this step by name.
+      # Uninstall.exe is the separately signed copy the ZANSFX02 Setup carries in its payload and only installs,
+      # so this is where its signature is seen on disk. The reuse_run_id path asks for this step by name.
       - name: Verify Authenticode signatures of Setup.exe and the installed files
         if: steps.winsign.outputs.enabled == '1'
         shell: bash
@@ -594,7 +583,7 @@ jobs:
           if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zan") {
             throw "Uninstall left HKLM Uninstall key behind"
           }
-          Write-Host "Windows NSIS Setup.exe PF64 silent install & uninstall smoke test PASSED."
+          Write-Host "Windows ZANSFX02 Setup.exe PF64 silent install & uninstall smoke test PASSED."
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4

@@ -94,6 +94,132 @@ test "all 4 phases pass Apple UI audit in BOTH light and dark at exact 480x344 w
   lg::set_dark(None)
 }
 
+test "per-machine Setup says it installs for everyone in Program Files" {
+  for dark in [false, true] {
+    lg::set_dark(Some(dark))
+    let suffix = if dark { "dark" } else { "light" }
+    let worker = ui::Worker::inline(handle_cmd_test_sim)
+    let cfg = InstallerConfig::{
+      ..InstallerConfig::default(),
+      default_dir: "C:\\Program Files\\Zan",
+      machine_scope: true,
+    }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_installer_view(root, cfg, worker) },
+      w=480.0,
+      h=344.0,
+      theme=lg::ui_theme,
+    )
+    debug_assert(t.find("C:\\Program Files\\Zan").is_some(), "Program Files destination shown")
+    debug_assert(t.find("v0.3.4 · Chromium · For everyone on this PC").is_some(), "machine scope shown")
+    debug_assert(t.find("v0.3.4 · Chromium · Single-window browser").is_none(), "no per-user wording")
+    lg::assert_apple_ui(t, label="installer_machine_ready_\{suffix}")
+    t.dispose()
+
+    let installing = InstallerConfig::{ ..cfg, initial_phase: InstallPhase::Installing, initial_progress: 0.4 }
+    let t1 = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_installer_view(root, installing, worker) },
+      w=480.0,
+      h=344.0,
+      theme=lg::ui_theme,
+    )
+    debug_assert(t1.find("Installing for everyone on this PC, in Program Files.").is_some(), "machine footer shown")
+    debug_assert(t1.find("Installing in your user folder — no UAC prompt needed.").is_none(), "no per-user footer")
+    lg::assert_apple_ui(t1, label="installer_machine_installing_\{suffix}")
+    t1.dispose()
+    worker.close()
+  }
+  lg::set_dark(None)
+}
+
+test "all 16 combinations (machine/user x light/dark x 4 phases) pass WCAG assert_contrast" {
+  for machine in [true, false] {
+    let scope_name = if machine { "machine" } else { "user" }
+    let base = InstallerConfig::{
+      ..InstallerConfig::default(),
+      default_dir: if machine { "C:\\Program Files\\Zan" } else { InstallerConfig::default().default_dir },
+      machine_scope: machine,
+    }
+    let pages = [
+      ("ready", base),
+      ("installing", InstallerConfig::{
+        ..base,
+        initial_phase: InstallPhase::Installing,
+        initial_progress: 0.64,
+        initial_stage: "Unpacking Zan engine",
+        initial_detail: "Extracting Chromium M159 & verifying SHA-256",
+      }),
+      ("done", InstallerConfig::{ ..base, initial_phase: InstallPhase::Done, initial_progress: 1.0 }),
+      ("failed", InstallerConfig::{
+        ..base,
+        initial_phase: InstallPhase::Failed,
+        initial_error: "Destination folder is read-only. Close running Zan windows or choose Options.",
+      }),
+    ]
+    for dark in [false, true] {
+      lg::set_dark(Some(dark))
+      let mode = if dark { "dark" } else { "light" }
+      let worker = ui::Worker::inline(handle_cmd_test_sim)
+      for page in pages {
+        let (phase_name, cfg) = page
+        let lbl = "installer_contrast_\{scope_name}_\{mode}_\{phase_name}"
+        let t = ui::Tester::tree(
+          fn(root : view::View) -> Unit { build_installer_view(root, cfg, worker) },
+          w=480.0,
+          h=344.0,
+          theme=lg::ui_theme,
+        )
+        t.assert_contrast(label=lbl)
+        lg::assert_apple_ui(t, label=lbl)
+        t.dispose()
+      }
+      worker.close()
+    }
+  }
+  lg::set_dark(None)
+}
+
+test "every page asks the window for the height of its content, the same margins on each" {
+  let worker = ui::Worker::inline(handle_cmd_test_sim)
+  let base = InstallerConfig::{ ..InstallerConfig::default(), default_dir: "C:\\Program Files\\Zan", machine_scope: true }
+  let pages = [
+    ("ready", base),
+    ("installing", InstallerConfig::{ ..base, initial_phase: InstallPhase::Installing, initial_progress: 0.64 }),
+    ("done", InstallerConfig::{ ..base, initial_phase: InstallPhase::Done, initial_progress: 1.0 }),
+    ("error", InstallerConfig::{ ..base, initial_phase: InstallPhase::Failed, initial_error: "Destination folder is read-only." }),
+  ]
+  let mut ready_h = 0.0
+  for page in pages {
+    let (name, cfg) = page
+    let mut asked = 0.0
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_installer_view(root, cfg, worker, on_height=fn(h : Double) -> Unit { asked = h }) },
+      w=480.0,
+      h=600.0,
+      theme=lg::ui_theme,
+    )
+    t.frame(ms=16.0)
+    t.dispose()
+    let h = asked
+    debug_assert(h > 150.0 && h <= 344.0, "\{name} asks for \{h}")
+    if name == "ready" {
+      ready_h = h
+    } else {
+      debug_assert(h < ready_h, "\{name} (\{h}) is shorter than ready (\{ready_h})")
+    }
+    // At exactly that height nothing is cut off and the audit passes.
+    let t1 = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_installer_view(root, cfg, worker) },
+      w=480.0,
+      h=h,
+      theme=lg::ui_theme,
+    )
+    lg::assert_apple_ui(t1, label="installer_fit_\{name}")
+    t1.dispose()
+  }
+  worker.close()
+}
+
 test "cancel emits window_act(3) close and Launch failure transitions to Failed without closing" {
   let mut last_act = -1
   // Test Cancel sends window_act(3) (wrap Tester's installed host AFTER Tester::tree)
