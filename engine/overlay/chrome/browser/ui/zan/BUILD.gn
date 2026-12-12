@@ -159,6 +159,8 @@ source_set("zan") {
     "zan_context_menu_filter.h",
     "zan_context_menu_filter_policy.h",
     "zan_context_menu_policy.h",
+    "zan_context_menu_widget.cc",
+    "zan_context_menu_widget.h",
     "zan_diag_abi.h",
     "zan_download_observer.cc",
     "zan_download_observer.h",
@@ -302,6 +304,7 @@ source_set("zan") {
     "//ui/color",
     "//ui/color:color_headers",
     "//ui/compositor",
+    "//ui/display",
     "//ui/events",
     "//ui/events:event_constants",
     "//ui/events:events_base",
@@ -337,7 +340,6 @@ source_set("zan") {
       "//gpu/command_buffer/common",
       "//gpu/config",
       "//ui/aura",
-      "//ui/display",
     ]
     libs = [
       "comctl32.lib",

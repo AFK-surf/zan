@@ -1,0 +1,157 @@
+// The page menu's Windows input hooks (the IS_WIN block of
+// zan_context_menu_widget.cc, put in by context_menu_hooks_test.py) on a mock
+// Win32 + base: which keys the menu takes, which chords pass, an outside press
+// eaten with its button-up, and the hooks dropped once idle.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+#include "chrome/browser/ui/zan/zan_context_menu_policy.h"
+
+// --- Win32 mocks ---
+using WPARAM = uintptr_t; using LPARAM = intptr_t; using LRESULT = intptr_t;
+using UINT = unsigned; using DWORD = unsigned long; using SHORT = short;
+struct HHOOK__ {}; using HHOOK = HHOOK__*;
+#define CALLBACK
+#define HC_ACTION 0
+#define KF_UP 0x8000
+#define HIWORD(l) ((unsigned)(((uintptr_t)(l) >> 16) & 0xFFFF))
+enum { VK_RETURN = 0x0D, VK_SHIFT = 0x10, VK_CONTROL, VK_MENU, VK_ESCAPE = 0x1B, VK_LEFT = 0x25, VK_UP, VK_RIGHT, VK_DOWN,
+       VK_LWIN = 0x5B, VK_RWIN, VK_LSHIFT = 0xA0, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_L = 0x4C, VK_TAB = 0x09 };
+enum { WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP, WM_RBUTTONDOWN = 0x204, WM_RBUTTONUP, WM_MBUTTONDOWN = 0x207, WM_MBUTTONUP,
+       WM_MOUSEWHEEL = 0x20A, WM_XBUTTONDOWN = 0x20B, WM_XBUTTONUP, WM_MOUSEHWHEEL = 0x20E, WM_NCLBUTTONDOWN = 0xA1,
+       WM_NCLBUTTONUP, WM_NCRBUTTONDOWN = 0xA4, WM_NCRBUTTONUP, WM_NCMBUTTONDOWN = 0xA7, WM_NCMBUTTONUP, WM_MOUSEMOVE = 0x200 };
+static bool g_held[256];
+static int g_unhooks = 0, g_next = 0;
+static HHOOK__ g_hook_objs[2];
+SHORT GetKeyState(int vk) { return g_held[vk & 0xFF] ? static_cast<SHORT>(0x8000) : 0; }
+LRESULT CallNextHookEx(HHOOK, int, WPARAM, LPARAM) { ++g_next; return 0; }
+bool UnhookWindowsHookEx(HHOOK) { ++g_unhooks; return true; }
+
+// --- base mocks ---
+namespace base {
+template <typename T> class WeakPtr {
+ public:
+  WeakPtr() = default;
+  WeakPtr(std::nullptr_t) {}
+  WeakPtr(std::shared_ptr<T*> p) : p_(p) {}
+  T* get() const { auto s = p_.lock(); return s ? *s : nullptr; }
+  T* operator->() const { return get(); }
+  explicit operator bool() const { return get() != nullptr; }
+ private:
+  std::weak_ptr<T*> p_;
+};
+template <typename T> struct NoDestructor { T v; T& operator*() { return v; } };
+template <typename Sig> class OnceCallback;
+template <typename R, typename... A> class OnceCallback<R(A...)> {
+ public:
+  template <typename F> OnceCallback(F f) : f_(std::move(f)) {}
+  R Run(A... a) && { return f_(a...); }
+ private:
+  std::function<R(A...)> f_;
+};
+template <typename F, typename... A> auto BindOnce(F f, A... a) {
+  return [f, a...](auto&&... rest) mutable { return f(a..., std::forward<decltype(rest)>(rest)...); };
+}
+std::deque<std::function<void()>> g_tasks;
+struct SequencedTaskRunner {
+  static SequencedTaskRunner* GetCurrentDefault() { static SequencedTaskRunner r; return &r; }
+  template <typename F> void PostTask(int, F f) { g_tasks.push_back(std::function<void()>(std::move(f))); }
+};
+}  // namespace base
+#define FROM_HERE 0
+
+namespace zan {
+class ZanContextMenuWidget {
+ public:
+  bool IsOpen() const { return open; }
+  bool PointerOutside() const { return outside; }
+  void HandleKey(PageMenuKey k, int flags) { keys.push_back({k, flags}); }
+  void Cancel() { ++cancels; open = false; }
+  bool open = true, outside = false;
+  int cancels = 0;
+  std::vector<std::pair<PageMenuKey, int>> keys;
+};
+/* HOOKS */
+}  // namespace zan
+
+using namespace zan;
+static int g_checks = 0;
+static void Check(bool ok, const char* what) { ++g_checks; if (!ok) { std::fprintf(stderr, "CONTEXT_MENU_HOOKS_FAIL: %s\n", what); std::exit(1); } }
+static void RunTasks() { while (!base::g_tasks.empty()) { auto t = std::move(base::g_tasks.front()); base::g_tasks.pop_front(); t(); } }
+static LPARAM Down() { return 0; }
+static LPARAM Up() { return static_cast<LPARAM>(KF_UP) << 16; }
+
+int main() {
+  ZanContextMenuWidget menu;
+  auto owner = std::make_shared<ZanContextMenuWidget*>(&menu);
+  MenuInputHooks& h = Hooks();
+  h.menu = base::WeakPtr<ZanContextMenuWidget>(owner);
+  h.keyboard = &g_hook_objs[0];
+  h.mouse = &g_hook_objs[1];
+
+  Check(MenuKeyboardHook(HC_ACTION, VK_DOWN, Down()) == 1, "Down eaten");
+  Check(MenuKeyboardHook(HC_ACTION, VK_DOWN, Up()) == 1, "Down's key-up eaten");
+  Check(MenuKeyboardHook(HC_ACTION, VK_L, Down()) == 1, "a plain letter eaten");
+  RunTasks();
+  Check(menu.keys.size() == 1 && menu.keys[0].first == PageMenuKey::kDown && menu.keys[0].second == 0, "Down handled once");
+  Check(MenuKeyboardHook(HC_ACTION, VK_SHIFT, Down()) == 0, "Shift alone passes");
+  g_held[VK_CONTROL] = true;
+  Check(MenuKeyboardHook(HC_ACTION, VK_DOWN, Down()) == 0, "Ctrl+Down passes");
+  Check(MenuKeyboardHook(HC_ACTION, VK_L, Down()) == 0, "Ctrl+L passes");
+  Check(MenuKeyboardHook(HC_ACTION, VK_RETURN, Down()) == 1, "Ctrl+Enter taken");
+  RunTasks();
+  Check(menu.keys.size() == 2 && menu.keys[1].first == PageMenuKey::kEnter && menu.keys[1].second == (1 << 2), "Ctrl+Enter carries EF_CONTROL_DOWN");
+  g_held[VK_CONTROL] = false;
+  g_held[VK_MENU] = true;
+  Check(MenuKeyboardHook(HC_ACTION, VK_TAB, Down()) == 0, "Alt+Tab passes");
+  g_held[VK_MENU] = false;
+  g_held[VK_SHIFT] = true;
+  Check(MenuKeyboardHook(HC_ACTION, VK_RETURN, Down()) == 1, "Shift+Enter taken");
+  g_held[VK_SHIFT] = false;
+  RunTasks();
+  Check(menu.keys.back().second == (1 << 1), "Shift+Enter carries EF_SHIFT_DOWN");
+
+  // Mouse: inside passes, an outside press is eaten with its button-up.
+  Check(MenuMouseHook(HC_ACTION, WM_LBUTTONDOWN, 0) == 0, "press inside passes");
+  menu.outside = true;
+  Check(MenuMouseHook(HC_ACTION, WM_MOUSEMOVE, 0) == 0, "a move outside passes");
+  Check(MenuMouseHook(HC_ACTION, WM_LBUTTONDOWN, 0) == 1 && h.eat_up == WM_LBUTTONUP, "outside press eaten");
+  RunTasks();
+  Check(menu.cancels == 1, "outside press cancels");
+  // The menu closed: StopWatchingInput's part (menu cleared, keyboard hook goes).
+  h.menu = nullptr;
+  UnhookIfIdle();
+  Check(h.keyboard == nullptr && h.mouse != nullptr, "mouse hook waits for the button-up");
+  Check(MenuMouseHook(HC_ACTION, WM_LBUTTONUP, 0) == 1, "its button-up eaten");
+  Check(h.mouse == nullptr && h.eat_up == 0 && g_unhooks == 2, "then unhooked");
+
+  // A lost button-up: a new press after close clears it and is not eaten.
+  h.mouse = &g_hook_objs[1];
+  h.eat_up = WM_RBUTTONUP;
+  Check(MenuMouseHook(HC_ACTION, WM_LBUTTONDOWN, 0) == 0 && h.eat_up == 0 && h.mouse == nullptr, "lost button-up cleared");
+  // A wheel outside cancels without a button-up to eat.
+  ZanContextMenuWidget m2;
+  m2.outside = true;
+  auto owner2 = std::make_shared<ZanContextMenuWidget*>(&m2);
+  h.menu = base::WeakPtr<ZanContextMenuWidget>(owner2);
+  h.mouse = &g_hook_objs[1];
+  Check(MenuMouseHook(HC_ACTION, WM_MOUSEWHEEL, 0) == 1 && h.eat_up == 0, "wheel outside eaten");
+  RunTasks();
+  Check(m2.cancels == 1, "wheel outside cancels");
+  // The menu gone before the task ran: nothing runs.
+  m2.open = true;
+  Check(MenuMouseHook(HC_ACTION, WM_RBUTTONDOWN, 0) == 1, "press outside eaten");
+  owner2.reset();
+  RunTasks();
+  Check(m2.cancels == 1, "a destroyed menu is not touched");
+  std::printf("CONTEXT_MENU_HOOKS_OK: %d checks\n", g_checks);
+  return 0;
+}

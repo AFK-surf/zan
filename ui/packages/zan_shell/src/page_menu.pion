@@ -17,8 +17,9 @@
 //   every layout that moves it (first layout, a rebuild, a scroll); `shown` false when the row is scrolled out of the
 //   card's view (its submenu is closed then).
 // - `pageMenuMeasured {"level","w","h"}`: the window this level's card wants, shadow room included.
-// - `pageMenuActivate {"epoch","path"}`: run the item. The host checks `epoch` and the whole path against its model
-//   before it calls `ActivatedAt`.
+// - `pageMenuActivate {"epoch","path","flags"}`: run the item; `flags` are the modifiers held on the click or Enter as
+//   `ui::EF_*` bits (page_menu_event_flags), for `ActivatedAt`'s event flags. The host checks `epoch` and the whole
+//   path against its model before it calls `ActivatedAt`.
 // - `pageMenuCancel {}`: close the whole menu. A wheel turned anywhere outside the menu's windows, a click outside,
 //   deactivation and navigation cancel on the host's side.
 
@@ -479,6 +480,20 @@ fn page_menu_path_json(epoch : Int, path : Array[Int]) -> String {
   sb.to_string()
 }
 
+/// Modifiers (ui::mod_shift_key, mod_ctrl, mod_alt, mod_cmd) as Chromium's `ui::EF_*` bits: EF_SHIFT_DOWN 1 << 1,
+/// EF_CONTROL_DOWN 1 << 2, EF_ALT_DOWN 1 << 3, EF_COMMAND_DOWN 1 << 4 (ui/events/event_constants.h).
+pub fn page_menu_event_flags(mods : Int) -> Int {
+  (if (mods & ui::mod_shift_key) != 0 { 2 } else { 0 }) +
+  (if (mods & ui::mod_ctrl) != 0 { 4 } else { 0 }) +
+  (if (mods & ui::mod_alt) != 0 { 8 } else { 0 }) +
+  (if (mods & ui::mod_cmd) != 0 { 16 } else { 0 })
+}
+
+fn page_menu_activate_json(epoch : Int, path : Array[Int], mods : Int) -> String {
+  let p = page_menu_path_json(epoch, path)
+  p.slice(0, p.length() - 1) + ",\"flags\":\{page_menu_event_flags(mods)}}"
+}
+
 fn page_menu_num(d : Double) -> String {
   let r = (d * 100.0).round() / 100.0
   if r == r.floor() { r.to_int().to_string() } else { r.to_string() }
@@ -869,7 +884,7 @@ fn build_page_menu_card_with(
                 }
                 let path = page_menu_prefix(st.path, level)
                 path.push(i)
-                invoke("pageMenuActivate", page_menu_path_json(st.epoch, path))
+                invoke("pageMenuActivate", page_menu_activate_json(st.epoch, path, ui::mods_held()))
               },
             )))
           }
@@ -900,7 +915,8 @@ pub fn build_page_menu_level(
     invoke("pageMenuCancel", "{}")
   })
   .on_key(fn(k) {
-    if k.mods != 0 { return false }
+    // A modifier only rides on Enter (Shift+Enter, Ctrl+Enter: the item's event flags); other chords pass.
+    if k.mods != 0 && k.code != ui::key_code_enter { return false }
     let st = state.get()
     let (path, act) = page_menu_key(st, k.code)
     if path != st.path || act != Stay {
@@ -911,7 +927,7 @@ pub fn build_page_menu_level(
       invoke("pageMenuPath", page_menu_path_json(st.epoch, path))
     }
     match act {
-      Activate(p) => invoke("pageMenuActivate", page_menu_path_json(st.epoch, p))
+      Activate(p) => invoke("pageMenuActivate", page_menu_activate_json(st.epoch, p, k.mods))
       Cancel => invoke("pageMenuCancel", "{}")
       Stay => ()
     }
