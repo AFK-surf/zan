@@ -41,6 +41,14 @@ JOBS = {
         "needs.changes.outputs.ui == 'true'",
         lambda o, event, draft: o["ui"],
     ),
+    "browser-mac": (
+        "needs.changes.outputs.browser == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)",
+        lambda o, event, draft: o["browser"] and (event != "pull_request" or not draft),
+    ),
+    "browser-win": (
+        "needs.changes.outputs.browser == 'true'",
+        lambda o, event, draft: o["browser"],
+    ),
     "sidebar-cold-inputs": (
         "needs.changes.outputs.sidebar_cold == 'true'",
         lambda o, event, draft: o["sidebar_cold"],

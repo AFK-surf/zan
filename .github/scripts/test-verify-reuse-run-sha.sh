@@ -177,20 +177,17 @@ done
 
 # 11. Verify release.yml retains all security invariants and uses fail-closed helpers
 python3 - "${RELEASE_YML}" <<'PY'
-import json
-import re
-import subprocess
 import sys
 text = open(sys.argv[1], encoding="utf-8").read()
 required_snippets = [
     "Import AFK Developer ID signing keychain",
     "Package, sign, and notarize Zan.app & Zan.dmg",
-    "Verify packaged browser profile actions",
-    "Verify packaged browser layout actions",
+    "needs.browser-mac.result == 'success' && needs.browser-win.result == 'success'",
+    'select(.status == "completed" and .conclusion == "success") | .run_attempt',
+    'python3 .github/scripts/browser_desktops.py stage "$SOURCE_RUN" "$SOURCE_ATTEMPT"',
     'WORKFLOW_REF="${GITHUB_REF}"',
     'TRUSTED_MAIN_REF="refs/remotes/origin/main"',
     "bash .github/scripts/verify-reuse-run-sha.sh",
-    'bash .github/scripts/verify-reuse-run-sha.sh --verify-zip-digest "${art_name}" "${art_id}" "${art_digest}" "${zip_path}"',
     'git show "${ARTIFACT_SHA}:engine-manifest.json"',
     '--engine-manifest "${MANIFEST_PATH}"',
     'ARTIFACT_SHA: ${{ steps.reuse.outputs.artifact_sha || github.sha }}',
@@ -198,40 +195,13 @@ required_snippets = [
 for snippet in required_snippets:
     if snippet not in text:
         sys.exit(f"release.yml missing required invariant: {snippet!r}")
-for package in ("${{ runner.temp }}/Zan.app", "C:/Program Files/Zan/Application/chrome.exe"):
-    actions = []
-    for suite, minutes in (("profile", 3), ("layout", 2)):
-        step = (f"      - name: Verify packaged browser {suite} actions\n"
-                f"        timeout-minutes: {minutes}\n"
-                "        uses: ./.github/actions/real-browser\n"
-                "        with:\n"
-                f"          package: {package}\n")
-        if suite == "layout":
-            step += "          suite: layout\n"
-        actions.append(step)
-    if text.count("\n".join(actions)) != 1:
-        sys.exit(f"Missing ordered profile and layout checks for {package}")
-# Exercise the workflow's actual jq predicate for both packages.
-query, = [q for q in re.findall(r"jq -e '([^']+)'", text) if "Verify packaged browser profile actions" in q]
-jobs = [{"name": name, "steps": [{"name": f"Verify packaged browser {suite} actions", "conclusion": "success"}
-                                for suite in ("profile", "layout")]}
-        for name in ("macOS arm64 (Native GPU UI + DMG + AFK Signing)",
-                     "Windows x64 (Native GPU UI + Installer + Portable Zip)")]
-def check(expected):
-    result = subprocess.run(["jq", "-e", query], input=json.dumps({"jobs": jobs}), text=True, stdout=subprocess.PIPE)
-    if result.returncode != expected:
-        sys.exit(f"Unexpected packaged browser reuse decision: {result.returncode} for {jobs}")
-check(0)
-for job in jobs:
-    for step in job["steps"]:
-        step["conclusion"] = "skipped"
-        check(1)
-        step["conclusion"] = "success"
 if 'diff -u <(git show "${RUN_SHA}:engine-manifest.json") engine-manifest.json' in text:
     sys.exit("release.yml must not require HEAD engine-manifest.json to equal RUN_SHA")
 if 'if [[ "${art_digest}" == sha256:* ]]; then' in text:
     sys.exit("release.yml must not silently skip missing/non-sha256 artifact digests")
 PY
 PASS_COUNT=$((PASS_COUNT + 1))
+
+python3 -B "${HERE}/test_browser_desktops.py"
 
 echo "test-verify-reuse-run-sha: PASS (${PASS_COUNT} checks)"

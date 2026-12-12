@@ -14,7 +14,7 @@
 # Outputs: updater, updater_win, installer, ui, browser, sidebar_cold (which jobs and steps run) and leak_long (see the
 # end of this script). updater is the Linux job (Go tests, Node script checks, test-classify-ci-changes.sh); updater_win is the
 # Windows one (Go tests and the PF64 machine installer), built from updater/, installer/ and scripts/release/ alone.
-# browser is the real browser cases at the end of both native UI jobs. sidebar_cold is the cold patch input check of
+# browser is the real browser cases on two desktops after each native UI job. sidebar_cold is the cold patch input check of
 # ui/scripts/tests/sidebar-review (review.py --mode cold-inputs), for what the patch applier and that kit read.
 set -euo pipefail
 

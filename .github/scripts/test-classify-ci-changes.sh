@@ -496,19 +496,15 @@ if not m_upd_win or "    if: needs.changes.outputs.updater_win == 'true'\n" not 
 m_upd_win_sfx = re.search(r"(?m)^  updater-win-sfx:\n(?P<body>(?:(?:    .*|)\n)+?)(?=^  [a-zA-Z0-9_-]+:|\Z)", text)
 if not m_upd_win_sfx or "    if: needs.changes.outputs.updater_win == 'true'\n" not in m_upd_win_sfx.group("body"):
     sys.exit("ci.yml updater-win-sfx must run on if: needs.changes.outputs.updater_win == 'true'")
-for job, m_job in (("native-ui", m_mac), ("native-ui-win", m_win)):
+for job, m_job, platform, lib in (("native-ui", m_mac, "darwin-arm64", "libzan_invar_shell.dylib"),
+                                  ("native-ui-win", m_win, "win32-x64", "zan_invar_shell.dll")):
     body = m_job.group("body")
-    browser_steps = []
-    for suite, minutes in (("profile", 3), ("layout", 2)):
-        step = (f"      - name: Run real browser {suite} cases\n"
-                "        if: needs.changes.outputs.browser == 'true'\n"
-                f"        timeout-minutes: {minutes}\n"
-                "        uses: ./.github/actions/real-browser\n")
-        if suite == "layout":
-            step += "        with:\n          suite: layout\n"
-        browser_steps.append(step)
-    if body.count("./.github/actions/real-browser") != 2 or "\n".join(browser_steps) not in body:
-        sys.exit(f"ci.yml {job} must run profiles then layout once each on browser changes")
+    upload = ("      - name: Upload browser candidate\n        id: candidate\n"
+              "        if: needs.changes.outputs.browser == 'true'\n        uses: actions/upload-artifact@v4\n"
+              "        with:\n          name: zan-browser-" + platform + "-attempt-${{ github.run_attempt }}\n"
+              f"          path: ui/out/{lib}\n          if-no-files-found: error\n")
+    if body.count(upload) != 1 or "./.github/actions/real-browser" in body:
+        sys.exit(f"ci.yml {job} must upload one tested library for its two desktops")
 
 # native-ui-win builds the updater in its offline tests from the Go build cache the updater jobs save: the same
 # composite action (same key and updater/go.mod), and no save of its own
@@ -926,7 +922,7 @@ for ON in engine/scripts/verify-child-probe-binding.mjs engine/scripts/new-check
   engine/scripts/patch-manifest.mjs engine/patches/manifest.json engine/patches/0001-zan.patch \
   engine/overlay/chrome/browser/ui/zan/zan_heartbeat.cc engine/overlay/chrome/app/theme/chromium/win/chromium.ico engine-manifest.json ui/scripts/tests/sidebar-review/review.py \
   ui/scripts/tests/sidebar-review/cold_inputs.mjs ui/scripts/tests/sidebar-review/cold_inputs_test.py \
-  unknown-root-config.toml .github/workflows/ci.yml .github/actions/new-browser-action/action.yml; do
+  unknown-root-config.toml .github/workflows/ci.yml .github/workflows/browser-desktops.yml .github/scripts/browser_desktops.py .github/actions/new-browser-action/action.yml; do
   HEAD="$(commit_paths "${ON}")"
   assert_cold "sidebar-cold-on-${ON}" pull_request "${BASE_SHA}" "${HEAD}" true
 done
@@ -1031,8 +1027,9 @@ for job, expr in spec.items():
     m_if = re.search(r"(?m)^    if: (.+)$", jobs[job])
     if not m_if or m_if.group(1).strip() != expr:
         sys.exit(f"ci.yml {job} if: {m_if and m_if.group(1)!r} differs from what integration-required.py assumes: {expr!r}")
-    if not re.search(r"(?m)^    needs: changes$", jobs[job]):
-        sys.exit(f"ci.yml {job} must need changes alone (its if: reads the classification)")
+    needs_line = {"browser-mac": "[changes, native-ui]", "browser-win": "[changes, native-ui-win]"}.get(job, "changes")
+    if f"    needs: {needs_line}\n" not in jobs[job]:
+        sys.exit(f"ci.yml {job} must need {needs_line}")
 outputs = set(re.findall(r"(?m)^      ([a-z_]+): \$\{\{ steps\.filter\.outputs\.\1 \}\}$", changes))
 judged = set(json.loads(subprocess.check_output([sys.executable, "-c",
     "import importlib.util,json,sys;s=importlib.util.spec_from_file_location('j',sys.argv[1]);m=importlib.util.module_from_spec(s);"
@@ -1128,11 +1125,11 @@ grep -q 'zero-React red line violated' "${WORK}/redlines-batch.log" || fail "the
 python3 - "${JUDGE}" <<'PY'
 import json, os, subprocess, sys
 judge = sys.argv[1]
-JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-win", "sidebar-cold-inputs")
+JOBS = ("updater", "updater-win", "updater-win-sfx", "win-installer-smoke", "native-ui", "native-ui-win", "browser-mac", "browser-win", "sidebar-cold-inputs")
 FALSE = dict(updater="false", updater_win="false", installer="false", ui="false", browser="false", leak_long="false",
              sidebar_cold="false")
 DUE = {"updater": "updater", "updater-win": "updater_win", "updater-win-sfx": "updater_win", "win-installer-smoke": "installer", "native-ui": "ui",
-       "native-ui-win": "ui", "sidebar-cold-inputs": "sidebar_cold"}
+       "native-ui-win": "ui", "browser-mac": "browser", "browser-win": "browser", "sidebar-cold-inputs": "sidebar_cold"}
 
 def needs(outputs=None, changes="success", **results):
     outputs = {**FALSE, **(outputs or {})}
@@ -1152,10 +1149,14 @@ ALL = {k: "true" for k in FALSE}
 cases = [
     ("everything due and green", needs(ALL), {}, 0),
     ("docs only: every job skipped as planned", needs(), {}, 0),
-    ("ui only: the two native UI jobs green, the rest skipped", needs({"ui": "true", "browser": "true"}), {}, 0),
+    ("ui and browser: both platforms and their browser gates pass", needs({"ui": "true", "browser": "true"}), {}, 0),
     ("merge group: everything due and green", needs(ALL), {"event": "merge_group", "draft": ""}, 0),
     ("push: everything due and green", needs(ALL), {"event": "push", "draft": ""}, 0),
     ("draft pull request: native-ui skipped as planned", needs({"ui": "true"}, native_ui="skipped"), {"draft": "true"}, 0),
+    ("draft skips only the Mac desktop gate", needs(ALL, native_ui="skipped", browser_mac="skipped"), {"draft": "true"}, 0),
+    ("Windows desktop missing on draft", needs(ALL, native_ui="skipped", browser_mac="skipped", browser_win="skipped"), {"draft": "true"}, 1),
+    ("Mac desktop skipped", needs(ALL, browser_mac="skipped"), {}, 1),
+    ("Windows desktop failed", needs(ALL, browser_win="failure"), {}, 1),
     ("classification failed", needs(changes="failure"), {}, 1),
     ("classification cancelled", needs(changes="cancelled"), {}, 1),
     ("classification skipped", needs(changes="skipped"), {}, 1),
