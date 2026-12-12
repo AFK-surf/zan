@@ -35,15 +35,6 @@ pub enum PageLayout {
   Peek
 }
 
-///| Explicit handoff action for Secondary `Stage` across `Single <-> Split <-> Peek`.
-#derive(Eq)
-pub enum SecondaryStageHandoff {
-  KeepUnmounted
-  MountFresh
-  ReuseSharedStage
-  UnmountClean
-}
-
 ///| Address bar security / mode indicator (strictly reactive).
 #derive(Eq)
 pub enum OmniboxSecurity {
@@ -72,96 +63,6 @@ pub fn PageLayoutState::default() -> PageLayoutState {
     split_ratio: proto::SPLIT_RATIO_DEFAULT,
     panes_swapped: false,
   }
-}
-
-pub fn PageLayoutState::has_secondary(self : PageLayoutState) -> Bool {
-  match self.layout {
-    PageLayout::Single => false
-    PageLayout::Split | PageLayout::Peek => true
-  }
-}
-
-///| Computes the Secondary `Stage` handoff when changing `PageLayout`.
-///| Guarantees `Peek <-> Split` reuses the shared Secondary `Stage` (0 remounts).
-pub fn secondary_stage_handoff(from : PageLayout, to : PageLayout) -> SecondaryStageHandoff {
-  match (from, to) {
-    (PageLayout::Single, PageLayout::Single) => SecondaryStageHandoff::KeepUnmounted
-    (PageLayout::Single, PageLayout::Split) | (PageLayout::Single, PageLayout::Peek) => SecondaryStageHandoff::MountFresh
-    (PageLayout::Split, PageLayout::Single) | (PageLayout::Peek, PageLayout::Single) => SecondaryStageHandoff::UnmountClean
-    _ => SecondaryStageHandoff::ReuseSharedStage
-  }
-}
-
-pub fn PageLayoutState::with_layout(
-  self : PageLayoutState,
-  next : PageLayout,
-) -> (PageLayoutState, SecondaryStageHandoff) {
-  let handoff = secondary_stage_handoff(self.layout, next)
-  let next_active = match next {
-    PageLayout::Single => PaneId::Primary
-    _ => self.active_pane
-  }
-  (
-    PageLayoutState::{ ..self, layout: next, active_pane: next_active },
-    handoff,
-  )
-}
-
-pub fn PageLayoutState::toggle_split(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
-  match self.layout {
-    PageLayout::Split => self.with_layout(PageLayout::Single)
-    PageLayout::Single | PageLayout::Peek => self.with_layout(PageLayout::Split)
-  }
-}
-
-pub fn PageLayoutState::open_peek(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
-  self.with_layout(PageLayout::Peek)
-}
-
-pub fn PageLayoutState::promote_peek_to_split(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
-  self.with_layout(PageLayout::Split)
-}
-
-pub fn PageLayoutState::demote_split_to_peek(self : PageLayoutState) -> (PageLayoutState, SecondaryStageHandoff) {
-  self.with_layout(PageLayout::Peek)
-}
-
-pub fn PageLayoutState::swap_panes(self : PageLayoutState) -> PageLayoutState {
-  if !(self.layout is PageLayout::Split) {
-    return self
-  }
-  PageLayoutState::{ ..self, panes_swapped: !self.panes_swapped }
-}
-
-pub fn PageLayoutState::set_surface(
-  self : PageLayoutState,
-  pane : PaneId,
-  surface : PaneSurface,
-) -> PageLayoutState {
-  match pane {
-    PaneId::Primary => PageLayoutState::{ ..self, primary_surface: surface }
-    PaneId::Secondary => PageLayoutState::{ ..self, secondary_surface: surface }
-  }
-}
-
-pub fn PageLayoutState::active_surface(self : PageLayoutState) -> PaneSurface {
-  match self.active_pane {
-    PaneId::Primary => self.primary_surface
-    PaneId::Secondary => self.secondary_surface
-  }
-}
-
-pub fn PageLayoutState::set_ratio(self : PageLayoutState, ratio : Double) -> PageLayoutState {
-  let clamped = if ratio != ratio {
-    proto::SPLIT_RATIO_DEFAULT
-  } else if ratio < proto::SPLIT_RATIO_MIN {
-    proto::SPLIT_RATIO_MIN
-  } else if ratio > proto::SPLIT_RATIO_MAX {
-    proto::SPLIT_RATIO_MAX
-  } else {
-    ratio
-  }
-  PageLayoutState::{ ..self, split_ratio: clamped }
 }
 
 // ============================================================================
@@ -243,13 +144,6 @@ pub fn ExclusiveState::is_open(self : ExclusiveState) -> Bool {
   !(self.active is ExclusiveKind::None)
 }
 
-pub fn ExclusiveState::is_modal(self : ExclusiveState) -> Bool {
-  match self.active {
-    ExclusiveKind::Dialog | ExclusiveKind::Sheet | ExclusiveKind::TabSearch | ExclusiveKind::CommandBar => true
-    _ => false
-  }
-}
-
 pub fn ExclusiveState::open(
   self : ExclusiveState,
   kind : ExclusiveKind,
@@ -272,13 +166,6 @@ pub fn ExclusiveState::open(
   }
 }
 
-pub fn ExclusiveState::open_nested(self : ExclusiveState, kind : ExclusiveKind) -> ExclusiveState {
-  if self.active is ExclusiveKind::None || kind is ExclusiveKind::None {
-    return self
-  }
-  ExclusiveState::{ ..self, nested: kind }
-}
-
 ///| Begins exit animation: retains `leaving_kind` payload for visual exit while
 ///| immediately releasing pointer interception on the very first frame (`intercepts_pointer = false`).
 pub fn ExclusiveState::begin_close(self : ExclusiveState) -> ExclusiveState {
@@ -296,10 +183,6 @@ pub fn ExclusiveState::begin_close(self : ExclusiveState) -> ExclusiveState {
   }
 }
 
-pub fn ExclusiveState::finish_exit(self : ExclusiveState) -> ExclusiveState {
-  ExclusiveState::{ ..self, leaving_kind: ExclusiveKind::None }
-}
-
 ///| Semantic kind for Layer 4 Toast notifications.
 #derive(Eq)
 pub enum ToastKind {
@@ -307,20 +190,6 @@ pub enum ToastKind {
   Info
   Warning
   Error
-}
-
-///| Maps legacy string toast tags from `cmd/app` onto semantic `ToastKind`.
-pub fn toast_kind_from_tag(tag : String) -> ToastKind {
-  let k = tag.trim()
-  if k == "error" || k == "fail" || k == "danger" {
-    ToastKind::Error
-  } else if k == "warning" || k == "warn" {
-    ToastKind::Warning
-  } else if k == "success" || k == "copy" || k == "bookmark" || k == "fav" || k == "download" || k == "pin" || k == "folder" {
-    ToastKind::Success
-  } else {
-    ToastKind::Info
-  }
 }
 
 ///| Layer 4: Passive notifications & non-modal surfaces.
@@ -359,29 +228,6 @@ pub fn PassiveState::empty() -> PassiveState {
   }
 }
 
-///| Returns whether `CaptureSheet` currently participates in keyboard focus order.
-///| Exits focus order whenever ANY `Exclusive` overlay is open.
-pub fn capture_sheet_in_focus_order(
-  exclusive : ExclusiveState,
-  passive : PassiveState,
-) -> Bool {
-  passive.capture_sheet_open && !exclusive.is_open()
-}
-
-///| Dismisses the topmost interactive `Passive` layer when no `Exclusive` is open.
-pub fn dismiss_top_passive(passive : PassiveState) -> (PassiveState, Bool) {
-  if passive.capture_sheet_open {
-    return (PassiveState::{ ..passive, capture_sheet_open: false }, true)
-  }
-  if passive.perf_hud_open {
-    return (PassiveState::{ ..passive, perf_hud_open: false }, true)
-  }
-  if passive.toast_visible {
-    return (PassiveState::{ ..passive, toast_visible: false }, true)
-  }
-  (passive, false)
-}
-
 // ============================================================================
 // 3. Omnibox Stale-Response Dropper State Machine (Astra #4)
 // ============================================================================
@@ -406,62 +252,6 @@ pub fn OmniboxRequestGate::new() -> OmniboxRequestGate {
     pending_query: None,
     latest_desired: "",
     generation: 0,
-  }
-}
-
-///| Schedules a query when the user types in the Omnibox.
-///| Returns `(next_gate, query_to_dispatch_now)`.
-pub fn OmniboxRequestGate::submit_query(
-  self : OmniboxRequestGate,
-  query : String,
-) -> (OmniboxRequestGate, Option[String]) {
-  let q = query.trim()
-  let gen = self.generation + 1
-  if q == "" {
-    return (
-      OmniboxRequestGate::{
-        suggestions_open: false,
-        in_flight: self.in_flight,
-        pending_query: None,
-        latest_desired: "",
-        generation: gen,
-      },
-      None,
-    )
-  }
-  match self.in_flight {
-    None => (
-      OmniboxRequestGate::{
-        suggestions_open: true,
-        in_flight: Some(q),
-        pending_query: None,
-        latest_desired: q,
-        generation: gen,
-      },
-      Some(q),
-    )
-    Some(_) => (
-      OmniboxRequestGate::{
-        suggestions_open: true,
-        in_flight: self.in_flight,
-        pending_query: Some(q),
-        latest_desired: q,
-        generation: gen,
-      },
-      None,
-    )
-  }
-}
-
-///| Closes the suggestion popup: clears pending query and marks any in-flight
-///| response stale so late arrivals are dropped.
-pub fn OmniboxRequestGate::close_suggestions(self : OmniboxRequestGate) -> OmniboxRequestGate {
-  OmniboxRequestGate::{
-    suggestions_open: false,
-    in_flight: self.in_flight,
-    pending_query: None,
-    latest_desired: "",
-    generation: self.generation + 1,
   }
 }
 

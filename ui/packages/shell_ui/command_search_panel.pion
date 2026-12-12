@@ -136,16 +136,6 @@ pub fn command_bar_icon_name(item : proto::CommandBarItem) -> String {
   }
 }
 
-///| Tile ground for a Command Bar item: the neutral tile, or a Space's own accent on its row.
-fn command_bar_tile_color(item : proto::CommandBarItem, dark : Bool) -> Int64 {
-  // Monochrome (DESIGN.md section 3): a command is told by its glyph and title. The one color kept is a Space's
-  // own accent on a Space row (the color the person chose for it).
-  match item.kind {
-    proto::CommandKind::SwitchSpace if item.accent != 0L => item.accent
-    _ => mono_tile_ground_for(dark)
-  }
-}
-
 ///| The trailing action a Command Bar row names (Arc's "Switch to Tab" + arrow pill); "" for commands, which show
 ///| their shortcut instead.
 fn command_bar_action_label(item : proto::CommandBarItem) -> String {
@@ -157,49 +147,6 @@ fn command_bar_action_label(item : proto::CommandBarItem) -> String {
     proto::CommandKind::SearchWeb => "Search"
     proto::CommandKind::Action => ""
   }
-}
-
-///| Section caption for a Command Bar item (rows arrive ranked and grouped by kind).
-fn command_bar_section(item : proto::CommandBarItem) -> String {
-  match item.kind {
-    proto::CommandKind::SwitchTab => "Tabs"
-    proto::CommandKind::SwitchSpace | proto::CommandKind::NewSpace => "Spaces"
-    proto::CommandKind::Action => "Commands"
-    proto::CommandKind::NavigateUrl | proto::CommandKind::SearchWeb => "Web"
-  }
-}
-
-///| Splits a shortcut label into its keys: `Ctrl+Shift+A` -> `Ctrl` `Shift` `A`, `⇧⌘A` -> `⇧` `⌘` `A`.
-fn command_bar_shortcut_keys(s : String) -> Array[String] {
-  let out : Array[String] = []
-  if s == "" {
-    return out
-  }
-  if s.contains("+") && s.length() > 1 {
-    let mut start = 0
-    let mut i = 0
-    while i < s.length() {
-      if s.code_unit_at(i).to_int() == 0x2B && i > start {
-        out.push(s.slice(start, i))
-        start = i + 1
-      }
-      i += 1
-    }
-    if start < s.length() {
-      out.push(s.slice(start, s.length()))
-    }
-    return out
-  }
-  // One key per character (UTF-8: a lead byte and its continuation bytes stay together).
-  let mut j = 0
-  while j < s.length() {
-    let c = s.code_unit_at(j).to_int()
-    let n = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
-    let end = if j + n > s.length() { s.length() } else { j + n }
-    out.push(s.slice(j, end))
-    j = end
-  }
-  out
 }
 
 ///| The bare host of a display URL (`github.com/rust-lang/rust/pulls` -> `github.com`): rows name the site,
@@ -248,30 +195,9 @@ fn cmd_host(display : String) -> String {
 ///| a shared token is left to its owner.
 let CMD_SELECTED_DARK : Int64 = 0x0A84FF3DL
 let CMD_SELECTED_LIGHT : Int64 = 0x007AFF26L
-let CMD_TINT_LIGHT : Int64 = 0xFBFBFDF0L
-
 ///| Selected-row fill, the same blue wash as the address palette.
 fn cmd_selected_fill(dark : Bool) -> Int64 {
   if dark { CMD_SELECTED_DARK } else { CMD_SELECTED_LIGHT }
-}
-
-///| A glyph tile whose glyph and color follow the row's data (slots are reused as results change).
-fn cmd_glyph_tile_by(parent : view::View, icon_by : () -> String, color_by : () -> Int64) -> Unit {
-  let _ = parent.box(fn(tile : view::View) -> Unit {
-    let _ = tile
-    .width(view::Live::Is(Some(SP_24)))
-    .height(view::Live::Is(Some(SP_24)))
-    .shrink(view::Live::Is(0.0))
-    .radius(view::Live::Is(shell_tile_radius(SP_24)))
-    .ground(view::Live::By(color_by))
-    .points(view::Live::Is(false))
-    .center()
-    // Ink on the neutral tile, white on a Space's color.
-    let _ = shell_icon_by(tile, icon_by, size=shell_tile_glyph(SP_24), color_by=fn() {
-      let dark = lg::is_dark_in(tile)
-      if color_by() == mono_tile_ground_for(dark) { lg::surface_for(dark).ink } else { 0xFFFFFFFFL }
-    })
-  })
 }
 
 ///| One keycap pill (`⌘`, `Shift`, `K`).
@@ -310,26 +236,6 @@ fn cmd_icon_keycap(parent : view::View, icon_name : String, dark_by? : () -> Boo
     .ground(view::Live::By(fn() { lg::surface_for(eff_dark()).card_secondary }))
     .edge(view::Live::By(fn() { (lg::hairline_w, lg::surface_for(eff_dark()).separator) }))
     let _ = shell_icon(kc, icon_name, size=IC_SM, color_by=fn() { lg::surface_for(eff_dark()).ink_secondary })
-  })
-}
-
-///| A run of keycaps for a shortcut label that can change (up to 4 keys).
-///| Mounted only when there is a shortcut, so a row without one gets no trailing gap.
-fn cmd_shortcut_keycaps(parent : view::View, shortcut_by : () -> String) -> Unit {
-  parent.show(fn() { shortcut_by() != "" }, fn(keys : view::View) -> Unit {
-    let _ = keys.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(SP_2)).rigid()
-    let mut k = 0
-    while k < 4 {
-      let ki = k
-      keys.show(fn() { ki < command_bar_shortcut_keys(shortcut_by()).length() }, fn(slot : view::View) -> Unit {
-        let _ = slot.rigid()
-        cmd_keycap(slot, fn() {
-          let parts = command_bar_shortcut_keys(shortcut_by())
-          if ki < parts.length() { parts[ki] } else { "" }
-        })
-      })
-      k += 1
-    }
   })
 }
 
@@ -671,12 +577,6 @@ fn cmd_state_slot_by(
       let _ = shell_icon_by(st, fn() { state_by().0 }, size=IC_SM, color_by=fn() { lg::surface_for(eff_dark()).ink_secondary })
     })
   })
-}
-
-///| An open tab's state in one fixed 16pt column: one glyph (Playing before Favorite before Pinned) named
-///| with every state that applies, so the column stays straight and nothing is lost to assistive tech.
-fn cmd_state_slot(parent : view::View, item_by : () -> Option[proto::TabSearchItem]) -> Unit {
-  cmd_state_slot_by(parent, fn() { cmd_state_icon_label(item_by()) })
 }
 
 ///| Palette top: 20% down the window, capped so an 8-row palette (~468pt tall) stays inside short viewports
