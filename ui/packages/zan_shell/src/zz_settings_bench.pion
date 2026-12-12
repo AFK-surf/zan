@@ -1,0 +1,120 @@
+// Settings benchmarks (`pionc bench ui/packages/zan_shell --filter settings`): what opening Settings and moving between
+// its pages costs on the render thread, on the same window and host snapshot as the Settings tests. Each name says
+// what one iteration does: "first frame" is one 16 ms frame; "settled" runs 300 ms of frames after the step, so a
+// motion that step starts (the 200 ms opening, the 120 ms close, a page's entry) is all in it; a page "round trip" is
+// two clicks, there and back.
+
+import "lg"
+import "ui"
+import "view"
+
+fn sb_snapshot(open : Bool, seq : Int) -> String {
+  "{\"windowId\":\"w-bench\",\"darkMode\":false,\"activeProfileId\":\"Default\",\"activeSpaceId\":\"sp-work\",\"activeTabId\":1,\"profiles\":[{\"id\":\"Default\",\"name\":\"Work\",\"active\":true},{\"id\":\"Profile 1\",\"name\":\"Personal\",\"active\":false}],\"spaces\":[{\"id\":\"sp-work\",\"name\":\"Work\",\"profileId\":\"Default\"},{\"id\":\"sp-read\",\"name\":\"Reading\",\"profileId\":\"Default\"}],\"favorites\":[{\"id\":\"fav-1\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}],\"folders\":[{\"id\":\"fld-1\",\"name\":\"Research\",\"spaceId\":\"sp-work\",\"collapsed\":false}],\"tabs\":[{\"id\":1,\"title\":\"Docs\",\"url\":\"https://docs.example.com\",\"spaceId\":\"sp-work\"}],\"updateStatus\":{\"state\":\"up-to-date\",\"currentVersion\":\"0.4.4\"},\"overlay\":{\"open\":\{open},\"seq\":\{seq},\"intent\":\"settings\",\"scope\":\"all\",\"initialQuery\":\"\"}}"
+}
+
+fn sb_open(id : Int) -> (ui::Tester, SidebarStore) {
+  let store = SidebarStore::new(id, fn(_, _) { () }, fn(_, _, _, _) { () })
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_overlay_view(root, store) }, w=1280.0, h=900.0, theme=lg::ui_theme)
+  t.draw()
+  (t, store)
+}
+
+bench "settings open for one frame, then closed and settled (the opening cut short)" {
+  let (t, store) = sb_open(19101)
+  let mut seq = 0
+  bench_loop {
+    seq += 1
+    store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, seq)))
+    t.frame(ms=16.0)
+    store.apply_snapshot(parse_snapshot_json(sb_snapshot(false, seq)))
+    t.run_for(300.0)
+  }
+  t.dispose()
+}
+
+bench "settings page round trip General, Shortcuts, General: each click settled" {
+  let (t, store) = sb_open(19102)
+  store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, 1)))
+  t.run_for(300.0)
+  bench_loop {
+    t.click(view::Role::Button, label="Shortcuts")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="General")
+    t.run_for(300.0)
+  }
+  t.dispose()
+}
+
+bench "settings open: its first frame, then the host's close and its first frame" {
+  let (t, store) = sb_open(19103)
+  let mut seq = 0
+  bench_loop {
+    seq += 1
+    store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, seq)))
+    t.frame(ms=16.0)
+    store.apply_snapshot(parse_snapshot_json(sb_snapshot(false, seq)))
+    t.frame(ms=16.0)
+  }
+  t.dispose()
+}
+
+bench "settings page round trip General, Shortcuts, General: the first frame after each of the two clicks" {
+  let (t, store) = sb_open(19105)
+  store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, 1)))
+  t.run_for(300.0)
+  bench_loop {
+    t.click(view::Role::Button, label="Shortcuts")
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label="General")
+    t.frame(ms=16.0)
+  }
+  t.dispose()
+}
+
+bench "settings idle frame on General" {
+  let (t, store) = sb_open(19104)
+  store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, 1)))
+  t.run_for(300.0)
+  bench_loop {
+    t.frame(ms=16.0)
+  }
+  t.dispose()
+}
+
+bench "settings page round trip Shortcuts, About, Shortcuts: each click settled" {
+  let (t, store) = sb_open(19106)
+  store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, 1)))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label="Shortcuts")
+  t.run_for(300.0)
+  bench_loop {
+    t.click(view::Role::Button, label="About")
+    t.run_for(300.0)
+    t.click(view::Role::Button, label="Shortcuts")
+    t.run_for(300.0)
+  }
+  t.dispose()
+}
+
+bench "settings General settled, then 300 ms with nothing" {
+  let (t, store) = sb_open(19107)
+  store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, 1)))
+  t.run_for(300.0)
+  bench_loop {
+    t.run_for(300.0)
+  }
+  t.dispose()
+}
+
+bench "settings open settled (its whole 200 ms opening), then closed and settled" {
+  let (t, store) = sb_open(19108)
+  let mut seq = 0
+  bench_loop {
+    seq += 1
+    store.apply_snapshot(parse_snapshot_json(sb_snapshot(true, seq)))
+    t.run_for(300.0)
+    store.apply_snapshot(parse_snapshot_json(sb_snapshot(false, seq)))
+    t.run_for(300.0)
+  }
+  t.dispose()
+}
