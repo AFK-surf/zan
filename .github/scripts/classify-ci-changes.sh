@@ -10,7 +10,10 @@
 #   REPO_DIR         git repository root (defaults to ".")
 #   GITHUB_OUTPUT    if set, outputs are appended here; otherwise printed to stdout
 #
-# Outputs: updater, installer, ui, browser (which jobs run) and leak_long (see the end of this script).
+# Outputs: updater, updater_win, installer, ui, browser (which jobs and steps run) and leak_long (see the end of this
+# script). updater is the Linux job (Go tests, Node script checks, test-classify-ci-changes.sh); updater_win is the
+# Windows one (Go tests and the PF64 machine installer), built from updater/, installer/ and scripts/release/ alone.
+# browser is the real browser cases at the end of both native UI jobs.
 set -euo pipefail
 
 EVENT_NAME="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
@@ -24,19 +27,19 @@ CHANGED_RAW="$(mktemp)"
 trap 'rm -f "${CHANGED_RAW}"' EXIT
 
 emit_outputs() {
-  local updater="$1" installer="$2" ui="$3" browser="$4" leak_long="$5"
+  local updater="$1" updater_win="$2" installer="$3" ui="$4" browser="$5" leak_long="$6"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
-      "${updater}" "${installer}" "${ui}" "${browser}" "${leak_long}" >> "${GITHUB_OUTPUT}"
+    printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
+      "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}" >> "${GITHUB_OUTPUT}"
   else
-    printf 'updater=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
-      "${updater}" "${installer}" "${ui}" "${browser}" "${leak_long}"
+    printf 'updater=%s\nupdater_win=%s\ninstaller=%s\nui=%s\nbrowser=%s\nleak_long=%s\n' \
+      "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}"
   fi
 }
 
 fallback_all_true() {
   echo "Fallback to full CI matrix: $1" >&2
-  emit_outputs true true true true true
+  emit_outputs true true true true true true
   exit 0
 }
 
@@ -62,6 +65,7 @@ fi
 git -C "${REPO_DIR}" diff -z --no-renames --name-only "${BASE_SHA}" "${HEAD_SHA}" > "${CHANGED_RAW}"
 
 updater=false
+updater_win=false
 installer=false
 ui=false
 browser=false
@@ -79,6 +83,19 @@ while IFS= read -r -d '' p; do
       ui=true
       browser=true
       ;;
+    engine/overlay/chrome/browser/ui/zan/zan_*_abi.h)
+      # the ABI headers (embed, diagnostics): the engine files the native library and its harnesses are built from
+      updater=true
+      ui=true
+      browser=true
+      ;;
+    engine/overlay/*|engine/scripts/apply-patches.mjs|engine/scripts/apply-patches.test.mjs)
+      # What the engine is built from: the offline tests compile it (ui) and the Linux job checks its scripts
+      # (updater), but the real browser cases run the released engine that engine-manifest.json names and see none of
+      # it. test-classify-ci-changes.sh holds this arm and the one above to what the native UI and those cases read.
+      updater=true
+      ui=true
+      ;;
     engine/*|engine-manifest.json|scripts/release/native-host-check.mjs)
       updater=true
       ui=true
@@ -86,6 +103,7 @@ while IFS= read -r -d '' p; do
       ;;
     updater/*|installer/*|scripts/release/*)
       updater=true
+      updater_win=true
       installer=true
       ;;
     ui/scripts/verify-native-ui.sh)
@@ -93,6 +111,14 @@ while IFS= read -r -d '' p; do
       updater=true
       ui=true
       browser=true
+      ;;
+    ui/scripts/*_test.py|ui/scripts/*_test.cc|ui/scripts/*_test.cc.in)
+      # an offline test beside its runners: both native UI jobs run it and the real browser cases never read it
+      # (a path below ui/scripts/, real_browser/ among them, is not one of these)
+      ui=true
+      case "${p#ui/scripts/}" in
+        */*) browser=true ;;
+      esac
       ;;
     ui/*)
       ui=true
@@ -104,6 +130,7 @@ while IFS= read -r -d '' p; do
     *)
       # Fail-closed: any unknown path, ci.yml, release.yml, .github/actions/*, other .github/scripts/*, etc.
       updater=true
+      updater_win=true
       installer=true
       ui=true
       browser=true
@@ -123,4 +150,4 @@ if bash "${REPO_DIR}/ui/scripts/verify-native-ui.sh" --leak-long-not-due "${BASE
   leak_long=false
 fi
 
-emit_outputs "${updater}" "${installer}" "${ui}" "${browser}" "${leak_long}"
+emit_outputs "${updater}" "${updater_win}" "${installer}" "${ui}" "${browser}" "${leak_long}"
