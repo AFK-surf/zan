@@ -134,3 +134,56 @@ test("download hyperlink signal: mojom -> blink -> content -> DownloadUrlParamet
   assert.ok(entry.includes(".is_hyperlink_navigation = params.is_hyperlink_navigation(),"));
   assert.ok(entry.includes("arm->Claim(params.input_start(),"));
 });
+
+// The page context menu (G27c): the Invar seam and Google-only filter in the Views menu, the filter in the Cocoa one.
+
+test("the Views page menu: Invar seam on Windows, Google-only filter on every Views platform", () => {
+  const views = postImage("chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc");
+  // Declarations match the overlay; the filter's sit outside the Windows-only part.
+  const decls = views.slice(views.indexOf("namespace zan {"), views.indexOf("}  // namespace zan"));
+  for (const [decl, file] of [
+    ["void HideGoogleOnlyPageContextMenuItems(ui::SimpleMenuModel* menu_model);", "zan_context_menu_filter.h"],
+    ["std::unique_ptr<ToolkitDelegateViews> CreateInvarContextMenuToolkitDelegate();", "zan_context_menu_delegate.h"],
+    ["bool MaybeRunInvarContextMenu(RenderViewContextMenuBase::ToolkitDelegate* delegate, views::Widget* parent, const gfx::Point& screen_point, ui::SimpleMenuModel* model, content::WebContents* source);", "zan_context_menu_delegate.h"],
+    ["std::optional<gfx::Rect> GetInvarContextMenuBounds( RenderViewContextMenuBase::ToolkitDelegate* delegate);", "zan_context_menu_delegate.h"],
+  ]) {
+    assert.ok(squash(decls).includes(decl), decl);
+    assert.ok(squash(overlay(file)).includes(decl), `${file}: ${decl}`);
+  }
+  assert.ok(decls.indexOf("bool IsShellEnabled();") < decls.indexOf("#if BUILDFLAG(IS_WIN)"));
+  assert.ok(decls.indexOf("HideGoogleOnlyPageContextMenuItems") < decls.indexOf("#if BUILDFLAG(IS_WIN)"));
+  assert.ok(decls.indexOf("#if BUILDFLAG(IS_WIN)") < decls.indexOf("CreateInvarContextMenuToolkitDelegate"));
+  assert.equal(views.split("#if BUILDFLAG(IS_WIN)").length - 1, 4);
+  assert.equal(views.split("zan::").length - 1, 6);
+
+  // The Zan delegate is Windows-only; the native one stays the default.
+  assert.ok(views.includes("      bidi_submenu_model_(this) {\n#if BUILDFLAG(IS_WIN)\n  if (zan::IsShellEnabled()) {\n" +
+    "    set_toolkit_delegate(zan::CreateInvarContextMenuToolkitDelegate());\n    return;\n  }\n#endif\n" +
+    "  set_toolkit_delegate(std::make_unique<ToolkitDelegateViews>());\n"));
+  // Invar first, the native RunMenuAt as the fallback.
+  assert.ok(views.includes("  if (zan::MaybeRunInvarContextMenu(toolkit_delegate(), parent, point,\n" +
+    "                                    &menu_model_, GetWebContents())) {\n    return;\n  }\n#endif\n" +
+    "  static_cast<ToolkitDelegateViews*>(toolkit_delegate())\n      ->RunMenuAt(parent, point, type);\n"));
+  // The filter (not Windows-only) and the native rebuild come before the empty check and RunMenuAt.
+  const hide = views.indexOf("  if (zan::IsShellEnabled()) {\n    zan::HideGoogleOnlyPageContextMenuItems(&menu_model_);\n" +
+    "    toolkit_delegate()->RebuildMenu();\n  }\n\n  // Don't show empty menus.\n");
+  assert.ok(hide > 0);
+  assert.ok(!views.slice(views.lastIndexOf("\n\n", hide), hide).includes("#if"));
+  // When Invar took the menu, observers hear its bounds and the native menu_view() is never read.
+  assert.ok(views.includes("  RunMenuAt(top_level_widget, screen_point, params().source_type);\n\n#if BUILDFLAG(IS_WIN)\n" +
+    "  // The Invar menu took it: no native MenuItemView to observe.\n  if (std::optional<gfx::Rect> zan_bounds =\n" +
+    "          zan::GetInvarContextMenuBounds(toolkit_delegate())) {\n    for (auto& observer : observers_) {\n" +
+    "      observer.OnContextMenuShown(params_, *zan_bounds);\n    }\n    return;\n  }\n#endif\n\n" +
+    "  auto* submenu_view = static_cast<ToolkitDelegateViews*>(toolkit_delegate())\n"));
+});
+
+test("the Cocoa page menu hides the Google-only items before Show() builds the NSMenu", () => {
+  const mac = postImage("chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm");
+  const decl = "void HideGoogleOnlyPageContextMenuItems(ui::SimpleMenuModel* menu_model);";
+  assert.ok(mac.includes(decl) && overlay("zan_context_menu_filter.h").includes(decl));
+  assert.ok(mac.includes("namespace zan {\nbool IsShellEnabled();\n" + decl + "\n}  // namespace zan\n\nnamespace {\n"));
+  // After the headless early return, before the NSMenu controller is made (the .mm diff carries -U5 for this).
+  assert.ok(mac.includes("  if (!widget || headless::IsHeadlessMode()) {\n    return;\n  }\n\n" +
+    "  if (zan::IsShellEnabled()) {\n    zan::HideGoogleOnlyPageContextMenuItems(&menu_model_);\n  }\n\n" +
+    "  menu_controller_delegate_ = [[MenuControllerCocoaDelegateImpl alloc]\n"));
+});

@@ -1,0 +1,124 @@
+diff --git a/chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc b/chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc
+index 63e1a2ab7fbc579f94edab8740bb06036ee7bc97..d68c2f441a137065365ddd80a638dc39c49c8df5 100644
+--- a/chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc
++++ b/chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc
+@@ -44,6 +44,23 @@
+ 
+ using content::WebContents;
+ 
++// ZAN_INVAR_CONTEXT_MENU_V1: defined in chrome/browser/ui/zan/zan_switches.cc,
++// zan_context_menu_filter.cc and zan_context_menu_delegate.cc.
++namespace zan {
++bool IsShellEnabled();
++void HideGoogleOnlyPageContextMenuItems(ui::SimpleMenuModel* menu_model);
++#if BUILDFLAG(IS_WIN)
++std::unique_ptr<ToolkitDelegateViews> CreateInvarContextMenuToolkitDelegate();
++bool MaybeRunInvarContextMenu(RenderViewContextMenuBase::ToolkitDelegate* delegate,
++                              views::Widget* parent,
++                              const gfx::Point& screen_point,
++                              ui::SimpleMenuModel* model,
++                              content::WebContents* source);
++std::optional<gfx::Rect> GetInvarContextMenuBounds(
++    RenderViewContextMenuBase::ToolkitDelegate* delegate);
++#endif
++}  // namespace zan
++
+ class RenderViewContextMenuViews::SubmenuViewObserver
+     : public views::ViewObserver,
+       public views::WidgetObserver {
+@@ -128,6 +145,12 @@ RenderViewContextMenuViews::RenderViewContextMenuViews(
+                             is_paste_enabled,
+                             is_paste_and_match_style_enabled),
+       bidi_submenu_model_(this) {
++#if BUILDFLAG(IS_WIN)
++  if (zan::IsShellEnabled()) {
++    set_toolkit_delegate(zan::CreateInvarContextMenuToolkitDelegate());
++    return;
++  }
++#endif
+   set_toolkit_delegate(std::make_unique<ToolkitDelegateViews>());
+ }
+ 
+@@ -148,6 +171,13 @@ std::unique_ptr<RenderViewContextMenuViews> RenderViewContextMenuViews::Create(
+ void RenderViewContextMenuViews::RunMenuAt(views::Widget* parent,
+                                            const gfx::Point& point,
+                                            ui::mojom::MenuSourceType type) {
++#if BUILDFLAG(IS_WIN)
++  // A page inside Peek passes the Peek widget as `parent`.
++  if (zan::MaybeRunInvarContextMenu(toolkit_delegate(), parent, point,
++                                    &menu_model_, GetWebContents())) {
++    return;
++  }
++#endif
+   static_cast<ToolkitDelegateViews*>(toolkit_delegate())
+       ->RunMenuAt(parent, point, type);
+ }
+@@ -414,6 +444,13 @@ void RenderViewContextMenuViews::Show() {
+     return;
+   }
+ 
++  // Zan: hide the Google-only items, then rebuild the native menu Init()
++  // already built from the model (also what the Invar menu reads).
++  if (zan::IsShellEnabled()) {
++    zan::HideGoogleOnlyPageContextMenuItems(&menu_model_);
++    toolkit_delegate()->RebuildMenu();
++  }
++
+   // Don't show empty menus.
+   if (menu_model().GetItemCount() == 0) {
+     return;
+@@ -433,6 +470,17 @@ void RenderViewContextMenuViews::Show() {
+   base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop allow;
+   RunMenuAt(top_level_widget, screen_point, params().source_type);
+ 
++#if BUILDFLAG(IS_WIN)
++  // The Invar menu took it: no native MenuItemView to observe.
++  if (std::optional<gfx::Rect> zan_bounds =
++          zan::GetInvarContextMenuBounds(toolkit_delegate())) {
++    for (auto& observer : observers_) {
++      observer.OnContextMenuShown(params_, *zan_bounds);
++    }
++    return;
++  }
++#endif
++
+   auto* submenu_view = static_cast<ToolkitDelegateViews*>(toolkit_delegate())
+                            ->menu_view()
+                            ->GetSubmenu();
+diff --git a/chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm b/chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm
+index 10829d1e5930ce9f1b9deb4027b9ba7361ecb358..5ece2d561ddc19b9e3f0d0366d51453227cc8f13 100644
+--- a/chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm
++++ b/chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.mm
+@@ -22,10 +22,17 @@
+ #import "ui/menus/cocoa/menu_controller.h"
+ #include "ui/views/controls/menu/menu_controller_cocoa_delegate_params.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+ #include "ui/views/widget/widget.h"
+ 
++// ZAN_CONTEXT_MENU_FILTER_MAC_V1: defined in chrome/browser/ui/zan/zan_switches.cc
++// and zan_context_menu_filter.cc.
++namespace zan {
++bool IsShellEnabled();
++void HideGoogleOnlyPageContextMenuItems(ui::SimpleMenuModel* menu_model);
++}  // namespace zan
++
+ namespace {
+ 
+ // Retrieves an NSMenuItem which has the specified command_id. This function
+ // traverses the given |model| in the depth-first order. When this function
+ // finds an item whose command_id is the same as the given |command_id|, it
+@@ -80,10 +87,14 @@ void RenderViewContextMenuMacCocoa::Show() {
+ 
+   if (!widget || headless::IsHeadlessMode()) {
+     return;
+   }
+ 
++  if (zan::IsShellEnabled()) {
++    zan::HideGoogleOnlyPageContextMenuItems(&menu_model_);
++  }
++
+   menu_controller_delegate_ = [[MenuControllerCocoaDelegateImpl alloc]
+       initWithParams:MenuControllerParamsForWidget(widget)];
+   menu_controller_ =
+       [[MenuControllerCocoa alloc] initWithModel:&menu_model_
+                                    isContextMenu:YES
