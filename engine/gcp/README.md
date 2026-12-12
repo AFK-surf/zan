@@ -39,13 +39,19 @@ what that host lacks).
    - The driver deletes the VM and disk in `finally` and on SIGTERM/SIGINT.
    - The workflow's `if: always()` step deletes them again by name, so cancellation and timeouts are covered.
    - A delete counts as done only if it succeeded, or if GCE reports that this very `zan-ci-<run>` instance or disk was not found. Any other error (credentials, permission, quota) is a failure that exits non-zero; such a run never says "deleted".
-   - Older leftovers: `node engine/scripts/gcp-win-incremental.mjs --sweep --older-than-minutes 120` deletes every `zan-ci=true` instance and disk older than that (for a daily cron).
+   - Older leftovers: `node engine/scripts/gcp-win-incremental.mjs --sweep --older-than-minutes 120` deletes every `zan-ci=true` instance and disk older than that (for a daily cron). It never touches the resources of a live lease's holder, such as a long bake, and it sweeps nothing while the lease is unreadable or malformed.
 
 A run writes no snapshot, image, release artifact or R2 object, and the VM holds no credential.
 
 Warm incremental builds of this tree took 90–196 s for 750-ish ninja actions on `c2d-highcpu-32`; a cold build took 97 min. Not measured yet: boot time from a disk restored from the snapshot, since such a disk loads its blocks on first read. The driver waits at most 18 min, so the 25-min job keeps time for cleanup; P1-1B measures it.
 
-The workflow runs, without path filters, on every `pull_request`, every `push` to main, `merge_group` (`checks_requested`) and `workflow_dispatch`. A required check always starts, and it finishes in seconds when nothing in the bundle changed.
+## One build at a time
+
+The project's `SSD_TOTAL_GB` quota (500 GB in us-central1) holds one 400 GB warm disk, and the owner decided against raising it. So at most one GCP build runs at a time, enforced at two layers:
+- **Where builds run.** The compile job runs in the merge queue (`merge_group`), on the exact commit main will get, and on `workflow_dispatch`. There it always runs: without GCP credentials it fails whenever a compile is due, rather than being skipped, because a required check accepts a skip. A pull request reports the status lanes ("deferred to the merge queue"), and its compile job is skipped, which a required check accepts. A push to main is not compiled again, because the merge group already built that commit. Configure the merge queue to build one group at a time.
+- **The build lease.** Before it creates a disk, every run, including a `--bake`, takes `gs://…/ci/lease.json` with a create-only write (`ifGenerationMatch=0`). It releases the lease by generation only after its VM and disk are gone; a failed delete keeps it. Only a well-formed lease (a run id and a positive `ttlMinutes`) can expire on its holder's ttl; an empty or corrupt one still blocks and expires only after 300 min. An expired lease is taken over only after GCE confirms its holder's `zan-ci-<run>` VM and disk are gone (for a malformed one, that no `zan-ci` resource exists); otherwise the run stays blocked. A run releases its lease only once GCE confirms its own VM and disk are gone, after waiting out a create still in flight when a signal arrives. A CI run that cannot get the lease within `--lease-wait-minutes` (4) is **unverified** without creating anything, and never races the quota. GitHub's own `concurrency` is not used for this: it keeps one pending run and cancels the rest.
+
+No path filters: the workflow runs on every `pull_request` and `merge_group` and finishes in seconds when nothing in the bundle changed.
 
 ## Acceptance cases (`cases.json`)
 
@@ -92,7 +98,26 @@ Residual risk: anyone who can push a branch to this repository can change this w
 
 ## Baking a new snapshot
 
-A new snapshot is needed when the Chromium version, `engine/gn` (including a `symbol_level` change) or a large
-overlay change makes runs slow. Bake it by hand: a full build at a main commit, snapshot the boot disk, delete the VM.
-Then update `win-warm.json` in its own PR, with `base` set to `node engine/scripts/engine-build-id.mjs describe
---platform win32-x64 --commit <that commit>`. CI never writes a snapshot.
+A new snapshot is needed when the Chromium version or `engine/gn` changes (the gate then says so and stays unverified), or when main's engine changes rebuild so much of the warm tree that a run no longer finishes in the 18-min window. A patch to a widely included Chromium header (a `.mojom`, `resource_request.h`) does that.
+
+The project owner bakes the snapshot locally; CI never does, because only the owner may create snapshots. The owner signs the run's URLs as the CI account, which needs this one binding (granted 2026-12-12; to revoke it, run the same command with `remove-iam-policy-binding`):
+
+```sh
+gcloud iam service-accounts add-iam-policy-binding zan-engine-ci@code-kitchen-343607.iam.gserviceaccount.com \
+  --project code-kitchen-343607 --member user:<owner> --role roles/iam.serviceAccountTokenCreator
+```
+
+The bake itself (use the owner's account through `CLOUDSDK_CORE_ACCOUNT`, not the global gcloud config):
+
+```sh
+ZAN_GCP_CI_SA=zan-engine-ci@code-kitchen-343607.iam.gserviceaccount.com \
+  node engine/scripts/gcp-win-incremental.mjs --bake --head origin/main \
+  --snapshot-name zan-win-m160-slim-warm-<yyyymmdd>-<short sha>
+```
+
+The command:
+1. Waits for the build lease (up to 60 min), then runs the same build from the current snapshot with no CI deadline. The VM's max run duration is `--bake-minutes`, 150 by default.
+2. Only if the result is green, the create-only check holds, and the VM has shut down: snapshots the disk and rewrites `win-warm.json` (`snapshot`, and `base` set to the build record of `--head`).
+3. Deletes the VM and disk either way, and leaves the old snapshot alone.
+
+Commit the new `win-warm.json` in its own PR.

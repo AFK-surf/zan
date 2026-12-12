@@ -12,8 +12,18 @@ import {
   PHASES,
   resourceNotFound,
   gcsRead,
+  gcsReadPatiently,
   gcsUpload,
   overwriteRefused,
+  resultInTime,
+  budgetSignal,
+  bakeRefusal,
+  acquireLease,
+  parseLease,
+  resourcesGone,
+  liveLeaseHolder,
+  SSD_QUOTA,
+  releaseLeaseSync,
   cleanupRun,
   decide,
   gcloudPlan,
@@ -43,8 +53,8 @@ test("the pin names a read-only snapshot and a build record of its baseline", ()
   const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "engine-manifest.json"), "utf8"));
   assert.equal(pin.base.chromiumCommit, manifest.chromiumCommit);
   if (hasCommit(rootDir, pin.base.zanCommit)) {
-    // the snapshot was built from ac887be with the node applier: its record uses digest version 1
-    assert.deepEqual(describeBuild(rootDir, pin.base.zanCommit, "win32-x64", { schemaVersion: 1 }), pin.base);
+    // baked from 544a7ad with the standard patches: its record uses the current digest version
+    assert.deepEqual(describeBuild(rootDir, pin.base.zanCommit, "win32-x64"), pin.base);
   }
 });
 
@@ -239,10 +249,13 @@ test("every acceptance case stages on this tree and changes what it says", () =>
 test("engine-compile-win.yml: every PR, merge groups, cleanup always, never a pass for an unverified lane", () => {
   const wf = fs.readFileSync(path.join(rootDir, ".github/workflows/engine-compile-win.yml"), "utf8");
   assert.doesNotMatch(wf, /^\s+paths(-ignore)?:/m, "no path filters: a required check must always start");
-  assert.match(wf, /\n  pull_request:\n  push:\n    branches: \[main\]\n/);
+  assert.match(wf, /\n  pull_request:\n  merge_group:\n/);
+  assert.doesNotMatch(wf, /\n  push:/, "a push to main is the merge group's commit, compiled already");
+  assert.match(wf, /\n    if: github\.event_name != 'pull_request'\n/);
+  assert.match(wf, /deferred to the merge queue/);
   assert.match(wf, /\n  merge_group:\n    types: \[checks_requested\]\n/);
   assert.match(wf, /github\.event\.merge_group\.base_sha/);
-  assert.match(wf, /- name: Delete this run's VM and disk\n        if: always\(\)\n/);
+  assert.match(wf, /- name: Delete this run's VM and disk\n        if: always\(\) && vars\.ZAN_GCP_WIF_PROVIDER != '' && vars\.ZAN_GCP_CI_SA != ''\n/);
   assert.match(wf, /--cleanup --run-id "gh\$\{GITHUB_RUN_ID\}-\$\{GITHUB_RUN_ATTEMPT\}"/);
   assert.match(wf, /--deadline-minutes 18/);
   assert.match(wf, /macOS host compile\|unverified \(runner not provisioned\)/);
@@ -261,7 +274,8 @@ test("a cancelled run deletes its VM and disk, and a failed delete is never repo
 echo "$*" >> "${log}"
 case "$*" in
   *"sign-url"*) node -e 'console.log(JSON.stringify(process.argv.slice(1).filter((a) => a.startsWith("gs://")).map((a) => ({ resource: a, signed_url: "https://x/" + a }))))' -- "$@";;
-  *"instances create"*) touch "${bin}/creating"; sleep 30;;
+  *"instances create"*) touch "${bin}/creating"; sleep 3;;
+  *"describe"*) echo "ERROR: The resource 'projects/p/zones/z/$2/$4' was not found" >&2; exit 1;;
   *"disks delete"*) [ -n "$DISK_DENY" ] && { echo PERMISSION_DENIED >&2; exit 2; }; exit 0;;
   *) exit 0;;
 esac
@@ -273,7 +287,7 @@ esac
     req.resume();
     req.on("end", () => {
       res.statusCode = req.method === "POST" ? 200 : 404;
-      res.end("{}");
+      res.end('{"generation":"1"}');
     });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -285,7 +299,7 @@ esac
     child.stdout.on("data", (d) => (out += d));
     for (let i = 0; i < 200 && !fs.existsSync(path.join(bin, "creating")); i++) await new Promise((r) => setTimeout(r, 100));
     child.kill("SIGTERM");
-    const code = await new Promise((r) => child.on("close", r));
+    const code = await new Promise((r) => child.on("exit", r));
     assert.equal(code, 143, out);
     const calls = fs.readFileSync(log, "utf8");
     assert.match(calls, /compute instances delete zan-ci-cancel1 /);
@@ -308,4 +322,342 @@ test("the VM applies the patches with the carrier engine/patches/manifest.json n
   assert.match(ps1, /elseif \(\$kind -eq "node-entry"\)/);
   assert.match(ps1, /throw "unknown patch carrier/);
   assert.match(ps1, /Must \$carrier\r?\n\s+Must \$carrier/);
+});
+
+test("--bake runs only locally for the owner, never with a case, and only under a warm-snapshot name", () => {
+  const ok = { bake: true, ci: false, testCase: null, snapshotName: "zan-win-m160-slim-warm-20261212-main-4c36a88" };
+  assert.equal(bakeRefusal({ ...ok, bake: false, ci: true }), null);
+  assert.equal(bakeRefusal(ok), null);
+  assert.match(bakeRefusal({ ...ok, ci: true }), /never in CI/);
+  assert.match(bakeRefusal({ ...ok, testCase: { id: "x" } }), /takes no --case/);
+  for (const bad of ["", "prod-disk", "zan-win-m160-UPPER", "zan-win-m160-", "zan-win-m160-a-", `zan-win-m160-${"a".repeat(60)}`]) assert.match(bakeRefusal({ ...ok, snapshotName: bad }), /--snapshot-name/);
+  const r = spawnSync(process.execPath, [path.join(scriptDir, "gcp-win-incremental.mjs"), "--bake", "--snapshot-name", ok.snapshotName, "--plan"], {
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_ACTIONS: "true" },
+  });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /never in CI/);
+  const wf = fs.readFileSync(path.join(rootDir, ".github/workflows/engine-compile-win.yml"), "utf8");
+  assert.doesNotMatch(wf, /--bake|snapshots create/);
+});
+
+test("the build lease: create-only acquire, strict holder, takeover only when the predecessor is gone", async () => {
+  const pin = loadPin();
+  let clock = Date.parse("2026-12-12T10:00:00Z");
+  const now = () => clock;
+  const sleep = async (ms) => {
+    clock += ms;
+  };
+  const make = (state) => {
+    const calls = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method ?? "GET";
+      calls.push(`${method} ${url.replace(/^.*\/b\/zan-build-code-kitchen-343607\/o/, "")}`);
+      if (method === "POST") {
+        if (!url.includes("ifGenerationMatch=0")) throw new Error("lease writes must be create-only");
+        if (state.text !== undefined) return { ok: false, status: 412, text: async () => "" };
+        state.text = init.body;
+        state.generation = "7";
+        return { ok: true, status: 200, json: async () => ({ generation: "7" }) };
+      }
+      if (method === "DELETE") {
+        assert.match(url, new RegExp(`ifGenerationMatch=${state.generation}$`));
+        state.text = undefined;
+        return { ok: true, status: 204, text: async () => "" };
+      }
+      if (url.includes("alt=media")) return { ok: true, status: 200, text: async () => state.text };
+      return { ok: true, status: 200, json: async () => ({ generation: state.generation, timeCreated: state.created }) };
+    };
+    return { calls, fetchImpl, state };
+  };
+  const gone = [];
+  const opts = (f, predecessorGone = async (who) => (gone.push(who), true)) => ({
+    ttlMinutes: 50, until: clock + 4 * 60_000, fetchImpl: f.fetchImpl, token: async () => "t", now, sleep, log: () => {}, predecessorGone,
+  });
+  const lease = (v) => JSON.stringify(v);
+
+  const free = make({});
+  assert.deepEqual(await acquireLease(pin, "r1", opts(free)), { acquired: true, generation: "7" });
+  assert.match(free.calls[0], /^POST \?uploadType=media&ifGenerationMatch=0&name=ci%2Flease\.json$/);
+
+  const held = make({ text: lease({ runId: "gh1-1", ttlMinutes: 50 }), generation: "3", created: new Date(clock).toISOString() });
+  assert.deepEqual(await acquireLease(pin, "r2", opts(held)), { busy: "gh1-1" });
+  assert.ok(!held.calls.some((c) => c.startsWith("DELETE")), "a live lease is never taken");
+
+  for (const bad of [lease({ runId: "", ttlMinutes: 50 }), lease({ runId: "x", ttlMinutes: -5 }), "null", "", "{", lease({ runId: "x", ttlMinutes: "50" }), lease({ runId: "x", ttlMinutes: 9999 })]) {
+    clock = Date.parse("2026-12-12T10:00:00Z");
+    const m = make({ text: bad, generation: "3", created: new Date(clock - 120 * 60_000).toISOString() });
+    const r = await acquireLease(pin, "r4", opts(m));
+    assert.equal(r.acquired, undefined, `${bad} must block`);
+    assert.match(r.busy, /malformed/);
+    assert.ok(!m.calls.some((c) => c.startsWith("DELETE")), `${bad} is not taken over before ${300} min`);
+  }
+
+  clock = Date.parse("2026-12-12T10:00:00Z");
+  const stillThere = make({ text: lease({ runId: "dead", ttlMinutes: 50 }), generation: "3", created: new Date(clock - 51 * 60_000).toISOString() });
+  const blocked = await acquireLease(pin, "r5", opts(stillThere, async () => false));
+  assert.match(blocked.busy, /dead \(expired, but its VM or disk still exists\)/);
+  assert.ok(!stillThere.calls.some((c) => c.startsWith("DELETE")));
+
+  const stale = make({ text: lease({ runId: "dead", ttlMinutes: 50 }), generation: "3", created: new Date(clock - 51 * 60_000).toISOString() });
+  assert.deepEqual(await acquireLease(pin, "r3", opts(stale)), { acquired: true, generation: "7" });
+  assert.ok(stale.calls.some((c) => c === "DELETE /ci%2Flease.json?ifGenerationMatch=3"));
+  assert.equal(gone.at(-1), "dead");
+
+  const malformedOld = make({ text: "{", generation: "4", created: new Date(clock - 301 * 60_000).toISOString() });
+  assert.deepEqual(await acquireLease(pin, "r6", opts(malformedOld)), { acquired: true, generation: "7" });
+  assert.equal(gone.at(-1), null, "a malformed expired lease is taken only when no zan-ci resource exists");
+
+  const runs = [];
+  const fakeRun = (cmd, args, o) => (runs.push({ argv: [cmd, ...args].join(" "), input: o?.input }), cmd === "gcloud" ? { status: 0, stdout: "secret-token\n" } : { status: 0, stdout: "204" });
+  assert.equal(releaseLeaseSync(pin, "7", fakeRun), null);
+  assert.match(runs[1].argv, /curl -sS -K - .*-X DELETE .*ci%2Flease\.json\?ifGenerationMatch=7$/);
+  assert.doesNotMatch(runs[1].argv, /secret-token/, "the token never reaches argv");
+  assert.match(runs[1].input, /header = "authorization: Bearer secret-token"/);
+  assert.equal(releaseLeaseSync(pin, "7", (cmd) => (cmd === "gcloud" ? { status: 0, stdout: "t" } : { status: 0, stdout: "403", stderr: "body with secrets" })), "HTTP 403");
+});
+
+test("parseLease, resourcesGone and liveLeaseHolder treat anything unclear as held", async () => {
+  assert.deepEqual(parseLease('{"runId":"gh1-1","ttlMinutes":50,"at":"x"}'), { runId: "gh1-1", ttlMinutes: 50 });
+  for (const bad of ["null", "[]", '{"runId":"","ttlMinutes":5}', '{"runId":"A","ttlMinutes":5}', '{"runId":"a","ttlMinutes":0}']) assert.equal(parseLease(bad), null, bad);
+  const pin = loadPin();
+  const nf = (kind) => ({ status: 1, stderr: `ERROR: The resource 'projects/p/zones/z/${kind}/zan-ci-old' was not found` });
+  assert.equal(resourcesGone(pin, "old", (c, a) => nf(a[1])), true);
+  assert.equal(resourcesGone(pin, "old", (c, a) => (a[1] === "instances" ? nf("instances") : { status: 0, stdout: "zan-ci-old" })), false);
+  assert.equal(resourcesGone(pin, "old", () => ({ status: 1, stderr: "ERROR: (gcloud) credential file not found" })), false);
+  assert.equal(resourcesGone(pin, null, () => ({ status: 0, stdout: "" })), true);
+  assert.equal(resourcesGone(pin, null, (c, a) => ({ status: 0, stdout: a[1] === "disks" ? "zan-ci-x" : "" })), false);
+  const t0 = Date.parse("2026-12-12T10:00:00Z");
+  const io = (meta, text) => ({
+    token: async () => "t",
+    now: () => t0,
+    fetchImpl: async (url) => (url.includes("alt=media") ? { ok: true, status: 200, text: async () => text } : meta),
+  });
+  const metaAt = (min) => ({ ok: true, status: 200, json: async () => ({ timeCreated: new Date(t0 - min * 60_000).toISOString() }) });
+  assert.equal(await liveLeaseHolder(pin, io({ ok: false, status: 404 }, null)), null);
+  assert.equal(await liveLeaseHolder(pin, io(metaAt(10), '{"runId":"bake-1","ttlMinutes":160}')), "bake-1");
+  assert.equal(await liveLeaseHolder(pin, io(metaAt(200), '{"runId":"bake-1","ttlMinutes":160}')), null);
+  assert.equal(await liveLeaseHolder(pin, io(metaAt(10), "{")), "*");
+  assert.equal(await liveLeaseHolder(pin, io({ ok: false, status: 403 }, null)), "*");
+});
+
+test("merge groups and dispatches never skip the compile job; without GCP a due compile fails", () => {
+  const wf = fs.readFileSync(path.join(rootDir, ".github/workflows/engine-compile-win.yml"), "utf8");
+  const job = wf.slice(wf.indexOf("  compile:"));
+  assert.match(job, /\n    if: github\.event_name != 'pull_request'\n/);
+  assert.match(job, /if \[\[ "\$\{GCP_CONFIGURED\}" != true \]\]; then args\+=\(--no-gcp\); fi/);
+  const src = fs.readFileSync(path.join(scriptDir, "gcp-win-incremental.mjs"), "utf8");
+  assert.match(src, /decision\.action === "compile" && args\.includes\("--no-gcp"\)\) \{\n\s+say\("\*\*failed\*\*/);
+  assert.match(src, /if \(got\?\.acquired === true && got\.generation\) lease = got;/);
+});
+
+test("the bundle carries no AppleDouble ._* entries when built on macOS", () => {
+  const src = fs.readFileSync(path.join(scriptDir, "gcp-win-incremental.mjs"), "utf8");
+  assert.match(src, /sh\("tar", \["-czf", path\.join\(out, "bundle\.tar\.gz"\)[^\n]*COPYFILE_DISABLE: "1"/);
+});
+
+test("polling reads ride out network errors, 429 and 5xx, but not 403", async () => {
+  const pin = loadPin();
+  const seq = (answers) => async () => {
+    const a = answers.shift();
+    if (a === "net") throw new TypeError("fetch failed");
+    return { ok: a === 200, status: a, text: async () => (a === 200 ? "ok" : "err") };
+  };
+  const quiet = { sleep: async () => {}, token: async () => "t" };
+  assert.equal(await gcsReadPatiently(pin, "x", { ...quiet, fetchImpl: seq(["net", 503, 429, 200]) }), "ok");
+  assert.equal(await gcsReadPatiently(pin, "x", { ...quiet, fetchImpl: seq(["net", 404]) }), null);
+  await assert.rejects(gcsReadPatiently(pin, "x", { ...quiet, fetchImpl: seq([403]) }), /HTTP 403/);
+  await assert.rejects(gcsReadPatiently(pin, "x", { ...quiet, attempts: 3, fetchImpl: seq(["net", "net", "net"]) }), /fetch failed/);
+  const src = fs.readFileSync(path.join(scriptDir, "gcp-win-incremental.mjs"), "utf8");
+});
+
+test("a disk the lease does not know about makes a run wait for the SSD quota, then report unverified", () => {
+  assert.ok(SSD_QUOTA.test("ERROR: (gcloud.compute.disks.create) Could not fetch resource:\n - Quota 'SSD_TOTAL_GB' exceeded.  Limit: 500.0 in region us-central1."));
+  const src = fs.readFileSync(path.join(scriptDir, "gcp-win-incremental.mjs"), "utf8");
+  assert.match(src, /if \(!SSD_QUOTA\.test\(r\.stderr\)\)/);
+  assert.match(src, /quotaBusy = "the SSD quota is held by another disk"/);
+  assert.match(src, /\*\*unverified\*\*: \$\{quotaBusy\}/);
+});
+
+// A driver run against a fake gcloud (each call logged with its time) and a fake GCS that records lease deletes.
+async function harness({ diskSleep = 0, vmSleep = 0, env: extra = {}, args = [], postDelayMs = 0, stallBody = false }) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "zan-fake-gcloud-"));
+  const log = path.join(bin, "calls.log");
+  fs.writeFileSync(
+    path.join(bin, "gcloud"),
+    `#!/bin/bash
+echo "$(node -e 'process.stdout.write(String(Date.now()))') $*" >> "${log}"
+case "$*" in
+  *"sign-url"*) node -e 'console.log(JSON.stringify(process.argv.slice(1).filter((a) => a.startsWith("gs://")).map((a) => ({ resource: a, signed_url: "https://x/" + a }))))' -- "$@";;
+  *"auth print-access-token"*) echo t;;
+  *"disks create"*) touch "${bin}/disk"; sleep ${diskSleep}; echo "$(node -e 'process.stdout.write(String(Date.now()))') DONE disks create" >> "${log}";;
+  *"instances create"*) touch "${bin}/vm"; sleep ${vmSleep};;
+  *"describe"*) echo "ERROR: The resource 'projects/p/zones/z/$2/$4' was not found" >&2; exit 1;;
+  *) exit 0;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const http = await import("node:http");
+  const gcs = [];
+  let lease = null;
+  const server = http.createServer((req, res) => {
+    gcs.push(`${req.method} ${req.url}`);
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const isLease = req.url.includes("lease.json");
+      if (isLease && req.method === "POST") {
+        // The object lands at once; the answer may come late.
+        if (lease) {
+          res.statusCode = 412;
+          return res.end("{}");
+        }
+        lease = { body, generation: "1", timeCreated: new Date().toISOString() };
+        if (stallBody) {
+          // 200 and half a body, then nothing: the client must treat the outcome as unknown.
+          res.writeHead(200, { "content-type": "application/json" });
+          res.write('{"generat');
+          return;
+        }
+        return setTimeout(() => {
+          res.statusCode = 200;
+          res.end('{"generation":"1"}');
+        }, postDelayMs);
+      }
+      if (isLease && req.method === "DELETE") {
+        lease = null;
+        res.statusCode = 204;
+        return res.end();
+      }
+      if (isLease && req.method === "GET" && lease) {
+        res.statusCode = 200;
+        return res.end(req.url.includes("alt=media") ? lease.body : JSON.stringify({ generation: lease.generation, timeCreated: lease.timeCreated }));
+      }
+      res.statusCode = req.method === "POST" ? 200 : 404;
+      res.end('{"generation":"1"}');
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_STEP_SUMMARY: "", ZAN_GCS_ENDPOINT: `http://127.0.0.1:${server.address().port}`, ...extra };
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, [path.join(scriptDir, "gcp-win-incremental.mjs"), "--run-id", "h1", ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  const waitFor = async (file) => {
+    for (let i = 0; i < 300 && !fs.existsSync(path.join(bin, file)); i++) await new Promise((r) => setTimeout(r, 50));
+  };
+  const exited = new Promise((r) => child.on("exit", r));
+  return {
+    child,
+    waitFor,
+    done: async () => {
+      const code = await exited;
+      await new Promise((r) => setTimeout(r, 200));
+      const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+      server.close();
+      fs.rmSync(bin, { recursive: true, force: true });
+      return { code, out, calls, gcs };
+    },
+  };
+}
+
+test("late: a signal during disks create never lets the run start instances create", { skip: process.platform === "win32" }, async () => {
+  const h = await harness({ diskSleep: 2 });
+  await h.waitFor("disk");
+  h.child.kill("SIGTERM");
+  const { code, out, calls, gcs } = await h.done();
+  assert.equal(code, 143, out);
+  assert.doesNotMatch(calls, /instances create/, "no step starts after the signal");
+  const doneAt = Number(calls.match(/(\d+) DONE disks create/)?.[1]);
+  const delAt = Number(calls.match(/(\d+) compute disks delete zan-ci-h1/)?.[1]);
+  assert.ok(doneAt && delAt && delAt >= doneAt, "the disk delete waits for the create in flight");
+  assert.match(out, /cancelled; zan-ci-h1 deleted/);
+  assert.ok(gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json")), "the lease is released once both are confirmed gone");
+});
+
+test("timeout: a create that outlives the in-flight wait keeps the lease and is never reported deleted", { skip: process.platform === "win32" }, async () => {
+  const h = await harness({ diskSleep: 3, env: { ZAN_INFLIGHT_WAIT_MS: "300" } });
+  await h.waitFor("disk");
+  h.child.kill("SIGTERM");
+  const { code, out, gcs } = await h.done();
+  assert.equal(code, 143, out);
+  assert.match(out, /outcome is unknown/);
+  assert.match(out, /keeping the build lease/);
+  assert.doesNotMatch(out, /cancelled; zan-ci-h1 deleted/);
+  assert.ok(!gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json")), "the lease is kept");
+});
+
+test("double: SIGTERM then SIGINT share one cleanup and exit only after it finished", { skip: process.platform === "win32" }, async () => {
+  const h = await harness({ diskSleep: 2 });
+  await h.waitFor("disk");
+  h.child.kill("SIGTERM");
+  await new Promise((r) => setTimeout(r, 150));
+  h.child.kill("SIGINT");
+  const { code, out, calls } = await h.done();
+  assert.ok(code === 143 || code === 130, `exit ${code}`);
+  assert.equal(calls.match(/compute instances delete zan-ci-h1/g)?.length, 1, "one cleanup");
+  assert.equal(calls.match(/compute disks delete zan-ci-h1/g)?.length, 1, "one cleanup");
+  assert.match(calls, /compute disks describe zan-ci-h1/, "the exit came after the cleanup confirmed the resources gone");
+  assert.doesNotMatch(calls, /instances create/);
+});
+
+test("deadline: results past it are refused, and no request starts once it has passed", () => {
+  assert.equal(resultInTime(60_000, 60_000), true);
+  assert.equal(resultInTime(62_000, 60_000), false);
+  assert.throws(() => budgetSignal(1_000, () => 1_000), (e) => e.name === "DeadlineError");
+  const sig = budgetSignal(10_500, () => 10_000);
+  assert.ok(sig instanceof AbortSignal);
+});
+
+test("lease budget: checked at the top of every round, and a lease granted after it is released and creates nothing", async () => {
+  const pin = loadPin();
+  let clock = 1_000_000;
+  const calls = [];
+  const base = { ttlMinutes: 50, token: async () => "t", now: () => clock, sleep: async (ms) => (clock += ms), log: () => {}, predecessorGone: async () => true };
+  const spent = await acquireLease(pin, "r1", { ...base, until: clock, fetchImpl: async (u) => (calls.push(u), { ok: true, json: async () => ({ generation: "1" }) }) });
+  assert.match(spent.busy, /budget ran out/);
+  assert.equal(calls.length, 0, "no request once the budget is spent");
+  const late = await acquireLease(pin, "r2", {
+    ...base,
+    until: clock + 1_000,
+    fetchImpl: async (u, init) => {
+      assert.ok(init.signal instanceof AbortSignal, "every lease request is bounded");
+      clock += 2_000;
+      return { ok: true, status: 200, json: async () => ({ generation: "9" }) };
+    },
+  });
+  assert.deepEqual(late, { late: true, generation: "9" });
+  clock = 1_000_000;
+  const aborted = await acquireLease(pin, "r3", {
+    ...base,
+    until: clock + 1_000,
+    fetchImpl: async (u, init) => {
+      if (init.method === "POST") {
+        const err = new Error("timed out");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      if (u.includes("alt=media")) return { ok: true, status: 200, text: async () => '{"runId":"r3","ttlMinutes":50}' };
+      return { ok: true, status: 200, json: async () => ({ generation: "11", timeCreated: new Date(clock).toISOString() }) };
+    },
+  });
+  assert.deepEqual(aborted, { late: true, generation: "11" }, "a create that landed after the abort is recognised as ours");
+});
+
+test("late 200 on the CLI: zero disks, zero VMs, the lease released by its generation, exit 2", { skip: process.platform === "win32" }, async () => {
+  const h = await harness({ args: ["--lease-wait-minutes", "0.06"], postDelayMs: 6000 });
+  const { code, out, calls, gcs } = await h.done();
+  assert.equal(code, 2, out);
+  assert.doesNotMatch(calls, /disks create|instances create/);
+  assert.ok(gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json") && g.includes("ifGenerationMatch=1")), gcs.join("\n"));
+  assert.match(out, /\*\*unverified\*\*: no build lease within the budget \(the lease, taken only after the wait budget ran out/);
+});
+
+test("a 200 whose body stalls is an unknown outcome: zero disks, zero VMs, the lease released by generation, exit 2", { skip: process.platform === "win32" }, async () => {
+  const h = await harness({ args: ["--lease-wait-minutes", "0.06"], stallBody: true });
+  const { code, out, calls, gcs } = await h.done();
+  assert.equal(code, 2, out);
+  assert.doesNotMatch(calls, /disks create|instances create/);
+  assert.ok(gcs.some((g) => g.startsWith("DELETE") && g.includes("lease.json") && g.includes("ifGenerationMatch=1")), gcs.join("\n"));
 });

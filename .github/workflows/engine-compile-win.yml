@@ -4,20 +4,21 @@ name: Engine compile (Windows, GCP)
 # snapshot (engine/gcp/win-warm.json; engine/scripts/gcp-win-incremental.mjs says how). The real browser cases run the
 # published host and compile none of this.
 #
-# Until the repository variables ZAN_GCP_WIF_PROVIDER and ZAN_GCP_CI_SA are set, the compile job is skipped and the
-# status job records it as a neutral `unverified` check, never as a pass. macOS host compile has no runner yet and is
-# always recorded as `unverified (runner not provisioned)`.
+# Without the repository variables ZAN_GCP_WIF_PROVIDER and ZAN_GCP_CI_SA, the status job records a neutral
+# `unverified` lane, and in a merge group or dispatch the compile job fails whenever a compile is due (never a skip, which
+# a required check would accept). macOS host compile has no runner yet and is always recorded as
+# `unverified (runner not provisioned)`.
 #
 # Turning the credentials on (P1-1B) must, in the same change, make `Engine compile (win32-x64, GCP warm snapshot)`
 # required for merges (branch protection / merge queue), so that a due run that fails, is cancelled or never runs
 # blocks the merge instead of being ignored.
 
 on:
-  # No path filters: the compile check may be required for merges, and a required check that never starts would keep
-  # a docs-only PR pending forever. The driver decides in seconds, before any VM, whether the bundle changed.
+  # One GCP build at a time (the project's SSD quota holds one warm disk; engine/gcp/README.md). The compile runs in
+  # the merge queue, which builds one group at a time, on the exact commit main will get; a pull request gets the
+  # status lanes only and its compile job is skipped, and a push to main is not compiled again. No path filters: a
+  # required check must always report. The driver's build lease serializes everything else (dispatches, bakes).
   pull_request:
-  push:
-    branches: [main]
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
@@ -61,14 +62,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
           GCP_CONFIGURED: ${{ vars.ZAN_GCP_WIF_PROVIDER != '' && vars.ZAN_GCP_CI_SA != '' }}
-          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
           lanes=("macOS host compile|unverified (runner not provisioned)|No macOS runner compiles the engine yet; the real browser cases on macOS run the published host.")
           if [[ "$GCP_CONFIGURED" != true ]]; then
             lanes+=("Engine compile (win32-x64)|unverified (GCP credentials not configured)|Set the repository variables ZAN_GCP_WIF_PROVIDER and ZAN_GCP_CI_SA (engine/gcp/README.md) to run the GCP compile.")
-          elif [[ "$FORK" == true ]]; then
-            lanes+=("Engine compile (win32-x64)|unverified (pull request from a fork)|A fork gets no OIDC token; a maintainer reruns the branch from this repository.")
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            lanes+=("Engine compile (win32-x64) on this PR|deferred to the merge queue|One GCP build at a time: the merge queue compiles the exact commit main will get, so a pull request is not compiled here.")
           fi
           for lane in "${lanes[@]}"; do
             IFS='|' read -r name title text <<< "$lane"
@@ -95,9 +95,9 @@ jobs:
 
   compile:
     name: Engine compile (win32-x64, GCP warm snapshot)
-    if: >-
-      vars.ZAN_GCP_WIF_PROVIDER != '' && vars.ZAN_GCP_CI_SA != '' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # Skipped only on pull requests (the merge queue compiles). In a merge group or a dispatch the job always runs, so
+    # a required check is never satisfied by a skip: without GCP credentials it fails whenever a compile is due.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -117,28 +117,32 @@ jobs:
           node-version: 24
 
       - uses: google-github-actions/auth@v2
+        if: vars.ZAN_GCP_WIF_PROVIDER != '' && vars.ZAN_GCP_CI_SA != ''
         with:
           workload_identity_provider: ${{ vars.ZAN_GCP_WIF_PROVIDER }}
           service_account: ${{ vars.ZAN_GCP_CI_SA }}
 
       - uses: google-github-actions/setup-gcloud@v2
+        if: vars.ZAN_GCP_WIF_PROVIDER != '' && vars.ZAN_GCP_CI_SA != ''
 
       - name: Compile on a throwaway VM from the warm snapshot
         timeout-minutes: 22
         env:
           CASE: ${{ inputs.case }}
-          SINCE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          SINCE: ${{ github.event.merge_group.base_sha }}
           ZAN_GCP_CI_SA: ${{ vars.ZAN_GCP_CI_SA }}
+          GCP_CONFIGURED: ${{ vars.ZAN_GCP_WIF_PROVIDER != '' && vars.ZAN_GCP_CI_SA != '' }}
         run: |
           set -euo pipefail
           args=(--head HEAD --run-id "gh${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --deadline-minutes 18)
+          if [[ "${GCP_CONFIGURED}" != true ]]; then args+=(--no-gcp); fi
           if [[ -n "${CASE}" ]]; then args+=(--case "${CASE}"); elif [[ -n "${SINCE}" ]]; then args+=(--since "${SINCE}"); fi
           node engine/scripts/gcp-win-incremental.mjs "${args[@]}"
 
       # Runs even when the job was cancelled or the step above timed out: this run's VM and disk by name; fails if
       # either is left.
       - name: Delete this run's VM and disk
-        if: always()
+        if: always() && vars.ZAN_GCP_WIF_PROVIDER != '' && vars.ZAN_GCP_CI_SA != ''
         timeout-minutes: 2
         run: node engine/scripts/gcp-win-incremental.mjs --cleanup --run-id "gh${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
