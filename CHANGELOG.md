@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-12
+
+### Added
+- Preview a web link without leaving the current page. Choose **Open link in Peek** from its context menu, or hold Alt on Windows or Option on macOS while clicking the link.
+- On Windows, web pages now use Zan's native context menu. Tab and folder menus in the sidebar can extend over the page.
+
+### Changed
+- Zan now reopens your last session by default. Existing startup preferences and managed policies still take precedence. Other profiles restore their tabs when you switch to them.
+- Drag the edge of the floating sidebar to resize it without pinning it. The handle appears on hover, and the floating and pinned views share the same width.
+- Split View shows paired tabs side by side in the sidebar. Opening and closing tabs moves neighboring rows smoothly.
+- The Windows installer now uses Zan's native interface and adjusts its height to fit each step. It installs for all users and starts the browser without administrator privileges.
+
+### Engine
+- Rebuilt both hosts on Chromium `160.0.8195.19` with Pion `6e7ad618` and Invar `bc1ecbe1`.
+
 ## [0.4.9] - 2026-12-12
 
 ### Engine
